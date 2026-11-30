@@ -96,6 +96,39 @@ impl BytecodeMem {
         }))
     }
 
+    /// Deep-copy this linear memory window (bytes, dynamic `mapped` extent, per-page protections,
+    /// and read-only ranges) for `fork()` (`#3202`). Zero pages stay unallocated in the new
+    /// sparse `Region`.
+    pub fn clone_snapshot(&self) -> Arc<BytecodeMem> {
+        let prots = self.prots.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mapped = self.mapped();
+        let new_region = Arc::new(Region::new(self.reserved, PAGE_SIZE));
+        let mut buf = [0u8; PAGE_SIZE as usize];
+        let mut off = 0u64;
+        for &prot in &prots {
+            if off >= mapped {
+                break;
+            }
+            if prot != PageProt::None {
+                let len = (mapped - off).min(PAGE_SIZE) as usize;
+                self.region.read_into(off, &mut buf[..len]);
+                if buf[..len].iter().any(|&b| b != 0) {
+                    new_region.write_from(off, &buf[..len]);
+                }
+            }
+            off += PAGE_SIZE;
+        }
+        Arc::new(BytecodeMem {
+            region: new_region,
+            reserved_log2: self.reserved_log2,
+            reserved: self.reserved,
+            mapped: AtomicU64::new(mapped),
+            prots: RwLock::new(prots),
+            readonly_ranges: self.readonly_ranges.clone(),
+            null_guard: self.null_guard,
+        })
+    }
+
     #[inline]
     pub fn region(&self) -> &Arc<Region> {
         &self.region

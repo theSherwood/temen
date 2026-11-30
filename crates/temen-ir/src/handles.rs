@@ -201,6 +201,15 @@ impl<T> Table<T> {
             .filter_map(|(slot, s)| s.entry.as_ref().map(|e| (slot, e)))
     }
 
+    /// The live entries, with their packed generational handles, in slot order.
+    pub fn iter_live(&self) -> impl Iterator<Item = (i32, &T)> {
+        self.slots.iter().enumerate().filter_map(|(slot, s)| {
+            s.entry
+                .as_ref()
+                .map(|e| (pack(slot as u32, s.generation), e))
+        })
+    }
+
     /// Whether no entry is live.
     pub fn is_idle(&self) -> bool {
         self.slots.iter().all(|s| s.entry.is_none())

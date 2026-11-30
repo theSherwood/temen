@@ -5,10 +5,11 @@
 //! tables.
 
 use core::sync::atomic::Ordering;
-use temen_ir::{IntTy, LoadOp, Ordering as IrOrdering, StoreOp};
+use temen_ir::{IntTy, LoadOp, Ordering as IrOrdering, StoreOp, ValType};
 use temen_kernel::sync::AtomicU64;
 use temen_kernel::{
     ContextExit, FuelCell, PageProt, PollFlags, Step, Trap, TypeId, YieldReason, MAX_CAP_ARGS,
+    MAX_SIG_HANDLER_NEST,
 };
 use temen_mask::Window;
 use temen_mem::Region;
@@ -188,6 +189,9 @@ pub struct ExecState {
     setjmps: Vec<SetJmpCheckpoint>,
     next_setjmp_token: u64,
     scratch_moves: Vec<Reg>,
+    /// 1-indexed `frames.len()` depth of each live injected async upcall frame (e.g. POSIX signal
+    /// handler). Popped on normal `Return` or unwound past by `LongJmp` (`Step::UpcallFinished`).
+    upcall_frames: Vec<usize>,
 }
 
 impl ExecState {
@@ -217,7 +221,55 @@ impl ExecState {
             setjmps: Vec::new(),
             next_setjmp_token: 0x5E71_0001,
             scratch_moves: Vec::new(),
+            upcall_frames: Vec::new(),
         })
+    }
+
+    /// Current async upcall nesting depth on this context (capped at `MAX_SIG_HANDLER_NEST`).
+    #[inline]
+    pub fn upcall_depth(&self) -> usize {
+        self.upcall_frames.len()
+    }
+
+    /// Inject an async upcall frame (`void handler(int)` = `(i64 alt_data_sp, i32 arg) -> ()`)
+    /// on top of the current frame so normal return resumes the interrupted instruction and
+    /// `longjmp` can unwind cleanly out to an enclosing `setjmp`.
+    ///
+    /// Returns `Ok(true)` if the frame was pushed, `Ok(false)` if `func_idx` is invalid or has a
+    /// mismatched signature (caller drops the delivery cleanly and calls `upcall_finished`), or
+    /// `Err(Trap::StackOverflow)` if the call stack is full.
+    pub fn inject_upcall(
+        &mut self,
+        code: &Code,
+        func_idx: u32,
+        arg: i64,
+        alt_data_sp: u64,
+        max_call_depth: usize,
+    ) -> Result<bool, Trap> {
+        let Some(callee) = code.funcs.get(func_idx as usize) else {
+            return Ok(false);
+        };
+        let want_ty = TypeId::of_sig(&[ValType::I64, ValType::I32], &[]);
+        if callee.type_id != want_ty {
+            return Ok(false);
+        }
+        if self.frames.len() >= max_call_depth {
+            return Err(Trap::StackOverflow);
+        }
+        let new_base = self.regs.len();
+        self.regs
+            .resize(new_base + callee.num_regs as usize, Reg::default());
+        self.regs[new_base] = Reg::from_i64(alt_data_sp as i64);
+        self.regs[new_base + 1] = Reg::from_i32(arg as i32);
+        self.frames.push(Frame {
+            func: func_idx,
+            pc: 0,
+            base_reg: new_base,
+            ret_dst: usize::MAX,
+        });
+        self.entry_pending_safepoint = false;
+        self.upcall_frames.push(self.frames.len());
+        Ok(true)
     }
 
     /// Prepare a fresh `GuestFiber` entry (`(i64, i64) -> i64`) binding `arg0`; the first
@@ -371,9 +423,17 @@ pub fn step(
 ) -> Step {
     let mut quantum = cfg.quantum.max(1);
 
+    let poll_mask = |state: &ExecState| -> u64 {
+        if state.upcall_frames.len() >= MAX_SIG_HANDLER_NEST {
+            !PollFlags::UPCALL
+        } else {
+            u64::MAX
+        }
+    };
+
     // Charge initial entry safepoint once before running the first instruction.
     if state.entry_pending_safepoint {
-        let p = poll_word.load(Ordering::Relaxed);
+        let p = poll_word.load(Ordering::Relaxed) & poll_mask(state);
         if p != 0 {
             return Step::Yield(YieldReason::Poll(PollFlags(p)));
         }
@@ -385,7 +445,7 @@ pub fn step(
 
     macro_rules! safepoint {
         ($restore_pc:expr) => {{
-            let p = poll_word.load(Ordering::Relaxed);
+            let p = poll_word.load(Ordering::Relaxed) & poll_mask(state);
             if p != 0 {
                 if let Some(fr) = state.frames.last_mut() {
                     fr.pc = $restore_pc;
@@ -862,6 +922,12 @@ pub fn step(
                 }
                 // Discard any checkpoints deeper than the target frame, keep target reusable.
                 state.setjmps.truncate(pos + 1);
+                let crossed_upcalls = state
+                    .upcall_frames
+                    .iter()
+                    .filter(|&&d| d > cp.frame_depth)
+                    .count() as u32;
+                state.upcall_frames.retain(|&d| d <= cp.frame_depth);
                 state.frames.truncate(cp.frame_depth);
                 let target_frame = state.frames.last_mut().unwrap();
                 let target_base = target_frame.base_reg;
@@ -870,6 +936,9 @@ pub fn step(
                 state.regs[target_base..target_base + cp.saved_regs.len()]
                     .copy_from_slice(&cp.saved_regs);
                 state.regs[cp.dst_reg] = Reg::from_i32(jump_val);
+                if crossed_upcalls > 0 {
+                    return Step::UpcallFinished(crossed_upcalls);
+                }
             }
 
             // ---- Calls & capability dispatch ----
@@ -1020,10 +1089,17 @@ pub fn step(
                 vals_start,
                 vals_len,
             } => {
+                let popped_depth = state.frames.len();
                 let finished = state.frames.pop().unwrap();
                 // Prune any setjmp checkpoints created in the returning frame.
                 let new_depth = state.frames.len();
                 state.setjmps.retain(|c| c.frame_depth <= new_depth);
+
+                if state.upcall_frames.last() == Some(&popped_depth) {
+                    state.upcall_frames.pop();
+                    state.regs.truncate(base);
+                    return Step::UpcallFinished(1);
+                }
 
                 let v_start = vals_start as usize;
                 let v_len = vals_len as usize;

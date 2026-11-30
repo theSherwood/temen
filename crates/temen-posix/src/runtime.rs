@@ -1,0 +1,892 @@
+//! Stage 2c (`#3202`): Native `temen-runtime` integration for `temen-posix` via the 4-hook
+//! [`LifecycleHooks`] trait, [`DomainControl`], [`WaitIndex`], and [`CapHandler::call_ex`].
+//!
+//! Shares ONE [`World`] / [`Proc`] / [`Ctx::dispatch_common`] implementation with the legacy
+//! `temen-interp` compatibility shim (Invariant 15) while using ZERO `SignalSource` closures on
+//! the `temen-runtime` path.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use temen_interp::{GuestMem as InterpGuestMem, Trap as InterpTrap};
+use temen_ir::cap_id;
+use temen_kernel::{
+    CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem as KernelGuestMem,
+    LifecycleHooks, Trap as KernelTrap, WaitIndex, WaitKey, WaitableId, WakeReason,
+};
+use temen_runtime::{
+    CapHandler, CapResult, CloneDomainPlan, Engine, ExecImageSource, ForkedTwin, GrantKind,
+    InitialGrant, ReplaceImagePlan, RunConfig, SpawnProcessPlan, TwinFactory,
+};
+
+use crate::{
+    named_group, new_posix, px_vtable, read_guest_path, read_guest_words, rooted, Command,
+    CorePipeToken, Ctx, FdEntry, Posix, Proc, ProcEntry, ProcessFiles, Staged, Terminal, World,
+    EAGAIN, ECHILD, EFAULT, EINVAL, ENOMEM, OP_EXECVE, OP_FORK, OP_PSPAWN, OP_READ, OP_WAIT,
+    OP_WAIT4, OP_WAITPID, PID_MAX, PSPAWN_CHDIR, PSPAWN_CLOSE, PSPAWN_DUP2, PSPAWN_MAX_ACTIONS,
+    SIGCHLD, SIGKILL, SIGTTIN, SIG_DFL, SIG_IGN, UNMASKABLE, WCONTINUED, WNOHANG, WUNTRACED,
+};
+
+/// Distinct namespace for `temen-posix`-owned `WaitableId`s (well below `temen-runtime`'s
+/// `1 << 62` internal waitables).
+static NEXT_POSIX_WAITABLE: AtomicU64 = AtomicU64::new(1u64 << 48);
+
+pub(crate) fn alloc_posix_waitable() -> WaitableId {
+    WaitableId(NEXT_POSIX_WAITABLE.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Zero-duplication adapter bridging `temen_kernel::GuestMem` into `temen_interp::GuestMem` so
+/// every [`Ctx`] syscall implementation serves both `temen-runtime` and legacy `temen-interp`
+/// through one code path (Invariant 15).
+struct KernelMemAdapter<'a>(&'a dyn KernelGuestMem);
+
+impl InterpGuestMem for KernelMemAdapter<'_> {
+    fn read_bytes(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
+        let len_usize = usize::try_from(len).ok()?;
+        let end = ptr.checked_add(len)?;
+        if end > self.0.window_size() {
+            return None;
+        }
+        let mut buf = vec![0u8; len_usize];
+        self.0.read_bytes(ptr, &mut buf).ok()?;
+        Some(buf)
+    }
+
+    fn write_bytes(&mut self, ptr: u64, data: &[u8]) -> Option<()> {
+        self.0.write_bytes(ptr, data).ok()
+    }
+
+    fn window_size(&self) -> u64 {
+        self.0.reserved_size().max(self.0.window_size())
+    }
+}
+
+fn map_trap(t: InterpTrap) -> KernelTrap {
+    match t {
+        InterpTrap::Exit(c) => KernelTrap::Exit(c),
+        InterpTrap::CapFault => KernelTrap::CapFault,
+        InterpTrap::OutOfFuel => KernelTrap::OutOfFuel,
+        InterpTrap::MemoryFault | InterpTrap::Malformed => KernelTrap::MemoryFault,
+        InterpTrap::DivByZero => KernelTrap::DivByZero,
+        InterpTrap::IntOverflow => KernelTrap::IntOverflow,
+        InterpTrap::IndirectCallType => KernelTrap::IndirectCallType,
+        InterpTrap::StackOverflow => KernelTrap::StackOverflow,
+        InterpTrap::Unreachable => KernelTrap::Unreachable,
+        _ => KernelTrap::CapFault,
+    }
+}
+
+fn apply_exec_commit(
+    proc_: &Arc<Mutex<Proc>>,
+    new_argv: Vec<String>,
+    new_heap: Option<(u64, u64)>,
+    remap_pairs: &[(i32, i32)],
+) {
+    let mut p = proc_.lock().unwrap_or_else(|e| e.into_inner());
+    p.pending_exec = None;
+    p.pending_exec_image = None;
+    p.pending_exec_heap = None;
+    p.args = new_argv;
+    if let Some((base, end)) = new_heap {
+        p.heap_next = base;
+        p.heap_end = end;
+        p.free_list.clear();
+        p.allocated.clear();
+        p.env_ptrs.clear();
+    }
+    // Old image's signal-handler frames are gone with it; mask itself survives exec (POSIX).
+    p.handler_mask_stack.clear();
+    let tokens = p
+        .fds
+        .iter()
+        .flatten()
+        .filter_map(|e| match e {
+            FdEntry::CorePipe(t) => Some(t.as_ref()),
+            _ => None,
+        })
+        .chain(p.term_in.as_ref());
+    let moves: Vec<(&CorePipeToken, i32)> = tokens
+        .filter_map(|t| {
+            let cur = t.get();
+            let (_, nh) = remap_pairs.iter().find(|(o, _)| *o == cur)?;
+            Some((t, *nh))
+        })
+        .collect();
+    for (t, nh) in moves {
+        t.handle.store(nh, Ordering::Relaxed);
+    }
+    p.recharge_tables();
+    p.arm_signals();
+}
+
+/// 4-hook [`LifecycleHooks`] implementation for one POSIX process running on `temen-runtime`.
+pub struct PosixHooks {
+    world: Arc<Mutex<World>>,
+    proc_: Arc<Mutex<Proc>>,
+    pid: i32,
+}
+
+impl PosixHooks {
+    fn new(world: Arc<Mutex<World>>, proc_: Arc<Mutex<Proc>>, pid: i32) -> Arc<PosixHooks> {
+        Arc::new(PosixHooks { world, proc_, pid })
+    }
+}
+
+impl LifecycleHooks for PosixHooks {
+    fn take_upcall(&self, _domain: DomainId) -> Option<(u32, i64, u64)> {
+        let mut st = self.proc_.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stopped_sig.is_some() || st.sig_stack_base == 0 {
+            if let Some(ref ctl) = st.rt_ctl {
+                ctl.disarm_upcall();
+            }
+            return None;
+        }
+        let sp = st.sig_stack_base;
+        loop {
+            let deliverable = st.sig_pending & !st.sig_mask;
+            if deliverable == 0 {
+                if let Some(ref ctl) = st.rt_ctl {
+                    ctl.disarm_upcall();
+                }
+                return None;
+            }
+            let s = deliverable.trailing_zeros() as i32;
+            st.sig_pending &= !(1u64 << s);
+            let handler = st.sig_handler.get(&s).copied().unwrap_or(SIG_DFL);
+            if handler > SIG_IGN {
+                st.note_delivery_flags(s);
+                let saved = st.sig_mask;
+                st.handler_mask_stack.push(saved);
+                let sa = st.sig_action_mask.get(&s).copied().unwrap_or(0);
+                st.sig_mask = (saved | (1u64 << s) | sa) & !UNMASKABLE;
+                st.arm_signals();
+                return Some((handler as u32, i64::from(s), sp));
+            }
+        }
+    }
+
+    fn upcall_finished(&self, _domain: DomainId) {
+        let fire = {
+            let mut st = self.proc_.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(saved) = st.handler_mask_stack.pop() {
+                st.sig_mask = saved & !UNMASKABLE;
+            }
+            let kill = st.dispatch_default_actions();
+            st.arm_signals();
+            kill
+        };
+        if let Some(f) = fire {
+            f();
+        }
+    }
+
+    fn should_restart_park(&self, _domain: DomainId) -> bool {
+        self.proc_
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restart_ok
+    }
+
+    fn on_domain_exit(&self, _domain: DomainId, exit: &ContextExit) {
+        let (term_sig, pgid, ppid) = {
+            let c = self.proc_.lock().unwrap_or_else(|e| e.into_inner());
+            (c.term_sig, c.pgid, c.ppid)
+        };
+        let encoded: i32 = match term_sig {
+            Some(sig) => sig & 0x7f,
+            None => match exit {
+                ContextExit::Exited(code) => (code & 0xff) << 8,
+                ContextExit::Returned(vals) => {
+                    ((vals.first().copied().unwrap_or(0) & 0xff) << 8) as i32
+                }
+                ContextExit::Trapped(KernelTrap::Exit(code)) => (code & 0xff) << 8,
+                ContextExit::Trapped(KernelTrap::Killed) => SIGKILL & 0x7f,
+                ContextExit::Trapped(_) => (128 & 0xff) << 8,
+            },
+        };
+        let (parent_sig_wake, parent_chld_wake) = {
+            let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+            if self.pid != 1 {
+                w.procs.insert(
+                    self.pid,
+                    ProcEntry::Zombie {
+                        status: encoded,
+                        pgid,
+                        ppid,
+                    },
+                );
+            }
+            // POSIX: reparent orphaned live children to pid 1 (init).
+            let self_pid = self.pid;
+            for (&other_pid, entry) in w.procs.iter() {
+                if other_pid == self_pid {
+                    continue;
+                }
+                if let ProcEntry::Live(child) = entry {
+                    let mut cp = child.lock().unwrap_or_else(|e| e.into_inner());
+                    if cp.ppid == self_pid {
+                        cp.ppid = 1;
+                    }
+                }
+            }
+            match w.procs.get(&ppid) {
+                Some(ProcEntry::Live(parent)) => {
+                    let mut pp = parent.lock().unwrap_or_else(|e| e.into_inner());
+                    let sig_wake = pp.deliver_signal(SIGCHLD);
+                    let chld_wake = pp.rt_ctl.clone().map(|c| (c, pp.chld_waitable));
+                    (sig_wake, chld_wake)
+                }
+                _ => (None, None),
+            }
+        };
+        if let Some((ctl, waitable)) = parent_chld_wake {
+            ctl.notify_object_all(waitable, WakeReason::Ready);
+        }
+        if let Some(f) = parent_sig_wake {
+            f();
+        }
+    }
+}
+
+/// [`CapHandler`] implementation for one POSIX process running on `temen-runtime`.
+pub struct PosixCapHandler {
+    world: Arc<Mutex<World>>,
+    proc_: Arc<Mutex<Proc>>,
+}
+
+impl PosixCapHandler {
+    fn new(world: Arc<Mutex<World>>, proc_: Arc<Mutex<Proc>>) -> Arc<PosixCapHandler> {
+        Arc::new(PosixCapHandler { world, proc_ })
+    }
+}
+
+fn has_matching_live_child(w: &World, self_pid: i32, pid_filter: i64) -> bool {
+    let group = named_group(pid_filter);
+    w.procs.iter().any(|(&tpid, e)| {
+        let ProcEntry::Live(t) = e else {
+            return false;
+        };
+        if tpid == self_pid {
+            return false;
+        }
+        let tp = t.lock().unwrap_or_else(|e| e.into_inner());
+        tp.ppid == self_pid
+            && (pid_filter == -1
+                || (pid_filter > 0 && i64::from(tpid) == pid_filter)
+                || (pid_filter < -1 && group == Some(tp.pgid)))
+    })
+}
+
+fn has_matching_waitpid_event(w: &World, self_pid: i32, pid_filter: i64, opts: i64) -> bool {
+    let group = named_group(pid_filter);
+    for (&tpid, e) in w.procs.iter() {
+        if tpid == self_pid {
+            continue;
+        }
+        match e {
+            ProcEntry::Zombie { pgid, ppid, .. } => {
+                if *ppid == self_pid
+                    && (pid_filter == -1
+                        || (pid_filter > 0 && i64::from(tpid) == pid_filter)
+                        || (pid_filter < -1 && group == Some(*pgid)))
+                {
+                    return true;
+                }
+            }
+            ProcEntry::Live(t) if (opts & (WUNTRACED | WCONTINUED)) != 0 => {
+                let tp = t.lock().unwrap_or_else(|e| e.into_inner());
+                let matches_filter = pid_filter == -1
+                    || (pid_filter > 0 && i64::from(tpid) == pid_filter)
+                    || (pid_filter < -1 && group == Some(tp.pgid));
+                if matches_filter
+                    && (((opts & WUNTRACED) != 0 && tp.stop_fresh)
+                        || ((opts & WCONTINUED) != 0 && tp.cont_fresh))
+                {
+                    return true;
+                }
+            }
+            ProcEntry::Live(_) => {}
+        }
+    }
+    false
+}
+
+fn make_rt_fork_factory(world: Arc<Mutex<World>>, parent: Arc<Mutex<Proc>>) -> TwinFactory {
+    Box::new(
+        move |pid: i32, _dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
+            let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
+            if w.procs.len() >= PID_MAX {
+                return None;
+            }
+            let mut child = parent.lock().unwrap_or_else(|e| e.into_inner()).fork()?;
+            child.pid = pid;
+            child.core_task = true;
+            child.rt_ctl = Some(ctl);
+            let child_arc = Arc::new(Mutex::new(child));
+            w.procs.insert(pid, ProcEntry::Live(Arc::clone(&child_arc)));
+            drop(w);
+
+            let hooks = PosixHooks::new(Arc::clone(&world), Arc::clone(&child_arc), pid);
+            let caps = PosixCapHandler::new(Arc::clone(&world), child_arc);
+            let abandon_world = Arc::clone(&world);
+            let abandon: Box<dyn FnOnce() + Send> = Box::new(move || {
+                abandon_world
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .procs
+                    .remove(&pid);
+            });
+            Some(ForkedTwin {
+                hooks,
+                caps,
+                abandon: Some(abandon),
+            })
+        },
+    )
+}
+
+struct PreparedExec {
+    source: ExecImageSource,
+    args_blob: Vec<u8>,
+    new_argv: Vec<String>,
+    new_heap: Option<(u64, u64)>,
+}
+
+fn staged_to_exec_source(staged: Staged, proc_: &mut Proc) -> Result<PreparedExec, Staged> {
+    let source = match staged {
+        Staged::Image(temen_interp::ExecCmd::Granted(h)) => ExecImageSource::GrantedHandle(h),
+        Staged::Image(temen_interp::ExecCmd::Staged) => {
+            let Some(bytes) = proc_.pending_exec_image.take() else {
+                return Err(Staged::Image(temen_interp::ExecCmd::Staged));
+            };
+            ExecImageSource::EncodedBytes(bytes)
+        }
+        Staged::Compiled(eng) => ExecImageSource::Compiled(eng),
+        other @ Staged::Host(_, _) => return Err(other),
+    };
+    let (args_blob, new_argv) = proc_.pending_exec.take().unwrap_or_default();
+    let new_heap = proc_.pending_exec_heap.take();
+    proc_.recharge_tables();
+    Ok(PreparedExec {
+        source,
+        args_blob,
+        new_argv,
+        new_heap,
+    })
+}
+
+impl CapHandler for PosixCapHandler {
+    fn call(
+        &self,
+        domain: DomainId,
+        ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn KernelGuestMem>,
+    ) -> CapOutcome {
+        match self.call_ex(domain, ctx, handle, type_id, op, args, mem) {
+            CapResult::Kernel(o) => o,
+            CapResult::ReplaceImage(_) | CapResult::CloneDomain(_) | CapResult::SpawnProcess(_) => {
+                CapOutcome::Ready(vec![crate::ENOSYS])
+            }
+        }
+    }
+
+    fn call_ex(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn KernelGuestMem>,
+    ) -> CapResult {
+        if type_id != cap_id::HOST_PROC {
+            return CapResult::Kernel(CapOutcome::Trap(KernelTrap::CapFault));
+        }
+
+        let mut adapter = mem.map(KernelMemAdapter);
+        let mem_dyn: Option<&mut dyn InterpGuestMem> =
+            adapter.as_mut().map(|a| a as &mut dyn InterpGuestMem);
+
+        let (result, wakes) = {
+            let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+            let mut p = self.proc_.lock().unwrap_or_else(|e| e.into_inner());
+            p.waiting_waitpid = None;
+            let mut st = Ctx {
+                w: &mut w,
+                p: &mut p,
+                wake_after: Vec::new(),
+            };
+
+            let out = match op {
+                OP_FORK => {
+                    if st.w.procs.len() >= PID_MAX {
+                        CapResult::Kernel(CapOutcome::Ready(vec![EAGAIN]))
+                    } else {
+                        CapResult::CloneDomain(CloneDomainPlan {
+                            fork_factory: make_rt_fork_factory(
+                                Arc::clone(&self.world),
+                                Arc::clone(&self.proc_),
+                            ),
+                            child_pid: None,
+                        })
+                    }
+                }
+                OP_EXECVE => match mem_dyn {
+                    None => CapResult::Kernel(CapOutcome::Trap(KernelTrap::MemoryFault)),
+                    Some(m) => {
+                        let path_ptr = *args.first().unwrap_or(&0) as u64;
+                        let argv_ptr = *args.get(1).unwrap_or(&0) as u64;
+                        let envp_ptr = *args.get(2).unwrap_or(&0) as u64;
+                        match read_guest_path(m, path_ptr) {
+                            Err(e) => CapResult::Kernel(CapOutcome::Ready(vec![e])),
+                            Ok(path) => match st.stage_exec(&path, argv_ptr, envp_ptr, m) {
+                                Err(e) => CapResult::Kernel(CapOutcome::Ready(vec![e])),
+                                Ok(Staged::Host(run, argv)) => {
+                                    let code = run(&argv, &mut ProcessFiles(&mut st));
+                                    CapResult::Kernel(CapOutcome::Trap(KernelTrap::Exit(code)))
+                                }
+                                Ok(staged) => match staged_to_exec_source(staged, st.p) {
+                                    Ok(PreparedExec {
+                                        source,
+                                        args_blob,
+                                        new_argv,
+                                        new_heap,
+                                    }) => {
+                                        let proc_for_commit = Arc::clone(&self.proc_);
+                                        let proc_for_rb = Arc::clone(&self.proc_);
+                                        CapResult::ReplaceImage(ReplaceImagePlan {
+                                            source,
+                                            args_blob: Some(args_blob),
+                                            keep_handles: None,
+                                            on_commit: Box::new(move |remap| {
+                                                apply_exec_commit(
+                                                    &proc_for_commit,
+                                                    new_argv,
+                                                    new_heap,
+                                                    remap,
+                                                );
+                                            }),
+                                            on_rollback: Some(Box::new(move || {
+                                                let mut p = proc_for_rb
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                p.pending_exec = None;
+                                                p.pending_exec_image = None;
+                                                p.pending_exec_heap = None;
+                                                p.recharge_tables();
+                                            })),
+                                        })
+                                    }
+                                    Err(_) => CapResult::Kernel(CapOutcome::Ready(vec![EINVAL])),
+                                },
+                            },
+                        }
+                    }
+                },
+                OP_PSPAWN => match mem_dyn {
+                    None => CapResult::Kernel(CapOutcome::Trap(KernelTrap::MemoryFault)),
+                    Some(m) => self.handle_rt_pspawn(&mut st, args, m),
+                },
+                OP_READ
+                    if *args.first().unwrap_or(&-1) == 0
+                        && st.w.terminal.as_ref().is_some_and(|t| t.rt_mode)
+                        && matches!(st.fd(0), Some(FdEntry::Stdin)) =>
+                {
+                    self.handle_rt_terminal_read(&mut st, args, mem_dyn)
+                }
+                OP_WAITPID | OP_WAIT | OP_WAIT4 => {
+                    let (pid_filter, opts, res) = match op {
+                        OP_WAIT => (
+                            -1i64,
+                            0i64,
+                            st.waitpid(&[-1, *args.first().unwrap_or(&0), 0], mem_dyn),
+                        ),
+                        OP_WAIT4 => (
+                            *args.first().unwrap_or(&-1),
+                            *args.get(2).unwrap_or(&0),
+                            st.wait4(args, mem_dyn),
+                        ),
+                        _ => (
+                            *args.first().unwrap_or(&-1),
+                            *args.get(2).unwrap_or(&0),
+                            st.waitpid(args, mem_dyn),
+                        ),
+                    };
+                    match res {
+                        Ok(val)
+                            if val == ECHILD
+                                && (opts & WNOHANG) == 0
+                                && has_matching_live_child(st.w, st.p.pid, pid_filter) =>
+                        {
+                            st.p.waiting_waitpid = Some((pid_filter, opts));
+                            CapResult::Kernel(CapOutcome::Park {
+                                key: WaitKey::Object(st.p.chld_waitable),
+                                deadline: None,
+                                interruptible: true,
+                            })
+                        }
+                        Ok(val) => CapResult::Kernel(CapOutcome::Ready(vec![val])),
+                        Err(t) => CapResult::Kernel(CapOutcome::Trap(map_trap(t))),
+                    }
+                }
+                _ => match st.dispatch_common(op, args, mem_dyn) {
+                    Ok(v) => CapResult::Kernel(CapOutcome::Ready(vec![v])),
+                    Err(t) => CapResult::Kernel(CapOutcome::Trap(map_trap(t))),
+                },
+            };
+
+            let wakes = std::mem::take(&mut st.wake_after);
+            (out, wakes)
+        };
+
+        // `temen-runtime` holds no engine locks across `CapHandler::call_ex` and `DomainControl`
+        // never acquires `World`/`Proc`, so deferred signal/pause/kill actions run inline in
+        // exact program order (zero detached-thread race, #1259).
+        for wk in wakes {
+            wk();
+        }
+        result
+    }
+
+    fn still_waiting(&self, key: WaitKey) -> bool {
+        let w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+        let p = self.proc_.lock().unwrap_or_else(|e| e.into_inner());
+        if key == WaitKey::Object(p.chld_waitable) {
+            let Some((pid_filter, opts)) = p.waiting_waitpid else {
+                return false;
+            };
+            if has_matching_waitpid_event(&w, p.pid, pid_filter, opts) {
+                return false;
+            }
+            return has_matching_live_child(&w, p.pid, pid_filter);
+        }
+        if let Some(ref term) = w.terminal {
+            if term.rt_mode && key == WaitKey::Object(term.rt_waitable) {
+                if p.stopped_sig.is_some() {
+                    return true;
+                }
+                let empty = term
+                    .input_backing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                return empty && term.input_writers.load(Ordering::SeqCst) > 0;
+            }
+        }
+        false
+    }
+}
+
+impl PosixCapHandler {
+    fn handle_rt_terminal_read(
+        &self,
+        st: &mut Ctx<'_>,
+        args: &[i64],
+        mem: Option<&mut dyn InterpGuestMem>,
+    ) -> CapResult {
+        let Some(mem) = mem else {
+            return CapResult::Kernel(CapOutcome::Trap(KernelTrap::MemoryFault));
+        };
+        let buf = *args.get(1).unwrap_or(&0) as u64;
+        let len = (*args.get(2).unwrap_or(&0)).max(0) as usize;
+        st.tty_background_check(SIGTTIN);
+        let term = st.w.terminal.as_ref().expect("checked rt_mode");
+        let waitable = term.rt_waitable;
+        if st.p.stopped_sig.is_some() {
+            // Stopped by SIGTTIN (or already stopped): park on `waitable` so `WaitIndex`
+            // immediately observes `paused_domains` (`RegisteredPark::Paused`) and parks at the
+            // pause gate without consuming any terminal bytes.
+            return CapResult::Kernel(CapOutcome::Park {
+                key: WaitKey::Object(waitable),
+                deadline: None,
+                interruptible: true,
+            });
+        }
+        let mut backing = term.input_backing.lock().unwrap_or_else(|e| e.into_inner());
+        if !backing.is_empty() {
+            let n = len.min(backing.len());
+            let mut chunk = Vec::with_capacity(n);
+            for _ in 0..n {
+                if let Some(b) = backing.pop_front() {
+                    chunk.push(b);
+                }
+            }
+            drop(backing);
+            if mem.write_bytes(buf, &chunk).is_none() {
+                return CapResult::Kernel(CapOutcome::Trap(KernelTrap::MemoryFault));
+            }
+            return CapResult::Kernel(CapOutcome::Ready(vec![chunk.len() as i64]));
+        }
+        drop(backing);
+        if term.input_writers.load(Ordering::SeqCst) == 0 {
+            // One-shot `^D` EOF (#1926): restore writer count so subsequent prompt reads block.
+            term.input_writers.store(1, Ordering::SeqCst);
+            return CapResult::Kernel(CapOutcome::Ready(vec![0]));
+        }
+        CapResult::Kernel(CapOutcome::Park {
+            key: WaitKey::Object(waitable),
+            deadline: None,
+            interruptible: true,
+        })
+    }
+
+    fn handle_rt_pspawn(
+        &self,
+        st: &mut Ctx<'_>,
+        args: &[i64],
+        mem: &mut dyn InterpGuestMem,
+    ) -> CapResult {
+        if st.w.procs.len() >= PID_MAX {
+            return CapResult::Kernel(CapOutcome::Ready(vec![EAGAIN]));
+        }
+        let at = *args.first().unwrap_or(&0) as u64;
+        let Some(&[path_ptr, argv_ptr, envp_ptr, acts_ptr, nacts]) =
+            read_guest_words(mem, at, 5).as_deref()
+        else {
+            return CapResult::Kernel(CapOutcome::Ready(vec![EFAULT]));
+        };
+        if nacts > PSPAWN_MAX_ACTIONS {
+            return CapResult::Kernel(CapOutcome::Ready(vec![EINVAL]));
+        }
+        let Some(acts) = read_guest_words(mem, acts_ptr, nacts * 4) else {
+            return CapResult::Kernel(CapOutcome::Ready(vec![EFAULT]));
+        };
+        let path = match read_guest_path(mem, path_ptr) {
+            Ok(p) => p,
+            Err(e) => return CapResult::Kernel(CapOutcome::Ready(vec![e])),
+        };
+        let Some(mut child) = st.p.fork() else {
+            return CapResult::Kernel(CapOutcome::Ready(vec![EAGAIN]));
+        };
+        let mut cx = Ctx {
+            w: &mut *st.w,
+            p: &mut child,
+            wake_after: Vec::new(),
+        };
+        for a in acts.chunks_exact(4) {
+            let (fd, arg) = (a[1] as i64, a[2] as i64);
+            match a[0] {
+                PSPAWN_CLOSE => {
+                    cx.close(&[fd]);
+                }
+                PSPAWN_DUP2 => {
+                    let r = cx.dup2(&[fd, arg]);
+                    if r < 0 {
+                        return CapResult::Kernel(CapOutcome::Ready(vec![r]));
+                    }
+                }
+                PSPAWN_CHDIR => match read_guest_path(mem, a[3]) {
+                    Ok(dir) => {
+                        let cwd = cx.join_cwd(&dir);
+                        if !cx.p.chdir(cwd) {
+                            return CapResult::Kernel(CapOutcome::Ready(vec![ENOMEM]));
+                        }
+                    }
+                    Err(e) => return CapResult::Kernel(CapOutcome::Ready(vec![e])),
+                },
+                _ => return CapResult::Kernel(CapOutcome::Ready(vec![EINVAL])),
+            }
+        }
+        let staged = match cx.stage_exec(&path, argv_ptr, envp_ptr, mem) {
+            Ok(s) => s,
+            Err(e) => return CapResult::Kernel(CapOutcome::Ready(vec![e])),
+        };
+        if let Staged::Host(run, argv) = staged {
+            let status = run(&argv, &mut ProcessFiles(&mut cx));
+            let pgid = child.pgid;
+            let pid = st.w.mint_pid();
+            st.w.procs.insert(
+                pid,
+                ProcEntry::Zombie {
+                    status: (status & 0xff) << 8,
+                    pgid,
+                    ppid: st.p.pid,
+                },
+            );
+            if let Some(f) = st.p.deliver_signal(SIGCHLD) {
+                st.wake_after.push(f);
+            }
+            return CapResult::Kernel(CapOutcome::Ready(vec![i64::from(pid)]));
+        }
+
+        let Ok(PreparedExec {
+            source,
+            args_blob,
+            new_argv,
+            new_heap,
+        }) = staged_to_exec_source(staged, &mut child)
+        else {
+            return CapResult::Kernel(CapOutcome::Ready(vec![EINVAL]));
+        };
+
+        let staged_child = Arc::new(Mutex::new(Some(child)));
+        let minted_slot: Arc<Mutex<Option<Arc<Mutex<Proc>>>>> = Arc::new(Mutex::new(None));
+        let world_for_factory = Arc::clone(&self.world);
+        let minted_for_factory = Arc::clone(&minted_slot);
+        let fork_factory: TwinFactory = Box::new(
+            move |pid: i32, _dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
+                let mut child = staged_child
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()?;
+                child.pid = pid;
+                child.core_task = true;
+                child.rt_ctl = Some(ctl);
+                let child_arc = Arc::new(Mutex::new(child));
+                {
+                    let mut w = world_for_factory.lock().unwrap_or_else(|e| e.into_inner());
+                    if w.procs.len() >= PID_MAX {
+                        return None;
+                    }
+                    w.procs.insert(pid, ProcEntry::Live(Arc::clone(&child_arc)));
+                }
+                *minted_for_factory.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Arc::clone(&child_arc));
+                let hooks =
+                    PosixHooks::new(Arc::clone(&world_for_factory), Arc::clone(&child_arc), pid);
+                let caps = PosixCapHandler::new(Arc::clone(&world_for_factory), child_arc);
+                let abandon_world = Arc::clone(&world_for_factory);
+                let abandon: Box<dyn FnOnce() + Send> = Box::new(move || {
+                    abandon_world
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .procs
+                        .remove(&pid);
+                });
+                Some(ForkedTwin {
+                    hooks,
+                    caps,
+                    abandon: Some(abandon),
+                })
+            },
+        );
+        let minted_for_commit = Arc::clone(&minted_slot);
+        CapResult::SpawnProcess(SpawnProcessPlan {
+            fork_factory,
+            image: ReplaceImagePlan {
+                source,
+                args_blob: Some(args_blob),
+                keep_handles: None,
+                on_commit: Box::new(move |remap| {
+                    if let Some(child_proc) = minted_for_commit
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        apply_exec_commit(&child_proc, new_argv, new_heap, remap);
+                    }
+                }),
+                on_rollback: None,
+            },
+            child_pid: None,
+        })
+    }
+}
+
+impl Posix {
+    /// Construct a fresh [`Posix`] personality ready to wire onto `temen-runtime` via
+    /// [`Posix::configure_run`] (zero `temen-interp::Host` or `SignalSource` required).
+    pub fn new_runtime(heap_base: u64, heap_end: u64, stdin: Vec<u8>) -> Posix {
+        new_posix(heap_base, heap_end, stdin)
+    }
+
+    /// Enable the interactive controlling terminal directly on `temen-runtime` (`WaitIndex`-backed
+    /// blocking `read(0)`, line discipline, `^C`/`^Z`/`^D`, and `#1171` stopped-reader withholding).
+    pub fn enable_terminal_runtime(&self) {
+        let (lflag, cc) = Terminal::default_termios();
+        let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+        w.terminal = Some(Terminal {
+            lflag,
+            cc,
+            vmin: 1,
+            vtime: 0,
+            rows: 24,
+            cols: 80,
+            input_handle: 0,
+            input_backing: Arc::new(Mutex::new(VecDeque::new())),
+            input_writers: Arc::new(AtomicUsize::new(1)),
+            input_pipe: 0,
+            canon_buf: Vec::new(),
+            rt_mode: true,
+            rt_waitable: alloc_posix_waitable(),
+        });
+    }
+
+    /// Register a pre-compiled `temen-runtime` [`Engine`] at `path` as an executable for
+    /// `execve` and `pspawn` (also visible to `stat` with mode `0o755`).
+    pub fn register_runtime_executable(&self, path: &str, engine: Engine) {
+        let win_log2 = engine.memory_size_log2().unwrap_or(0);
+        let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+        let file = rooted(path);
+        w.register_executable(&file, Command::Compiled { engine, win_log2 });
+    }
+
+    /// Build the root process's 4-hook [`PosixHooks`] for `temen-runtime`.
+    pub fn runtime_hooks(&self) -> Arc<PosixHooks> {
+        PosixHooks::new(Arc::clone(&self.world), Arc::clone(&self.root), 1)
+    }
+
+    /// Build the root process's [`PosixCapHandler`] for `temen-runtime`.
+    pub fn runtime_cap_handler(&self) -> Arc<PosixCapHandler> {
+        PosixCapHandler::new(Arc::clone(&self.world), Arc::clone(&self.root))
+    }
+
+    /// Configure `cfg` to run a guest under this POSIX personality on `temen-runtime`:
+    /// installs [`PosixHooks`], [`PosixCapHandler`], the `"posix"` [`GrantKind::HostVtable`]
+    /// capability (binding `__px_*` imports automatically across root, `execve`, and `pspawn`),
+    /// the root domain's [`DomainControl`] wiring, and `external_wake` when a terminal is active.
+    pub fn configure_run(&self, cfg: &mut RunConfig) {
+        cfg.hooks = self.runtime_hooks();
+        cfg.caps = self.runtime_cap_handler();
+        let vtable = Arc::new(px_vtable());
+        cfg.initial_grants.push(InitialGrant {
+            name: "posix".to_string(),
+            kind: GrantKind::HostVtable {
+                type_id: cap_id::HOST_PROC,
+                inner_handle: 0,
+                vtable,
+            },
+        });
+        let root = Arc::clone(&self.root);
+        let prev_cb = cfg.on_domain_created.take();
+        cfg.on_domain_created = Some(Arc::new(move |dom_id, ctl| {
+            {
+                let mut p = root.lock().unwrap_or_else(|e| e.into_inner());
+                p.core_task = true;
+                p.rt_ctl = Some(ctl.clone());
+                if p.stopped_sig.is_some() {
+                    ctl.set_paused(true);
+                }
+                p.arm_signals();
+            }
+            if let Some(ref prev) = prev_cb {
+                prev(dom_id, ctl);
+            }
+        }));
+        if self
+            .world
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminal
+            .is_some()
+        {
+            cfg.external_wake = true;
+        }
+    }
+
+    /// Return the root process's [`DomainControl`] once attached to a `temen-runtime` run
+    /// (useful for external host control / tests).
+    pub fn root_domain_control(&self) -> Option<DomainControl> {
+        self.root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rt_ctl
+            .clone()
+    }
+}

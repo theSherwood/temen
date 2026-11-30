@@ -10,11 +10,11 @@ use temen_kernel::{
     CapOutcome, ContextExit, ContextId, DomainId, GuestMem, Limits, PageProt, Trap, WaitKey,
     WaitableId,
 };
-use temen_runtime::{run_module, CapHandler, RunConfig, RunMode};
+use temen_runtime::{run, run_module, CapHandler, RunConfig, RunMode};
 use temen_text::parse_module;
 
 #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
-use temen_runtime::{compile_cranelift_with_mode, run, run_cranelift};
+use temen_runtime::{compile_cranelift_with_mode, run_cranelift};
 
 fn parse(src: &str) -> Module {
     parse_module(src).unwrap_or_else(|e| panic!("parse failed: {e:?}\n{src}"))
@@ -3033,4 +3033,1016 @@ block 0 () {
         },
     );
     let _ = errno::EPIPE;
+}
+
+// ---- Stage 2c (`#3202`): LifecycleHooks, DomainControl, interrupted parks, process ops ----------
+
+#[test]
+fn stage2c_wakeable_pause_gate_and_killed_vs_out_of_fuel() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use temen_kernel::{DomainControl, DomainId, LifecycleHooks, Trap, WakeReason};
+    use temen_runtime::{CapHandler, CapResult, GrantKind, InitialGrant};
+
+    struct PauseCap {
+        ctl: Arc<Mutex<Option<DomainControl>>>,
+        paused_once: AtomicBool,
+        kill_mode: bool,
+        ticks: AtomicU32,
+    }
+
+    impl CapHandler for PauseCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> CapOutcome {
+            match op {
+                // op 0: trigger pause (and spawn external unpauser) or kill
+                0 => {
+                    let ctl = self.ctl.lock().unwrap().clone().expect("ctl installed");
+                    if self.kill_mode {
+                        ctl.kill();
+                    } else if !self.paused_once.swap(true, Ordering::AcqRel) {
+                        ctl.set_paused(true);
+                        let ctl2 = ctl.clone();
+                        std::thread::spawn(move || {
+                            // Unpause from an external host thread; Carrier wakes via Condvar/doorbell.
+                            ctl2.set_paused(false);
+                        });
+                    }
+                    CapOutcome::Ready(vec![1])
+                }
+                // op 1: bump tick counter after resume
+                1 => {
+                    let v = self.ticks.fetch_add(1, Ordering::AcqRel) + 1;
+                    CapOutcome::Ready(vec![i64::from(v)])
+                }
+                _ => CapOutcome::Trap(Trap::CapFault),
+            }
+        }
+    }
+
+    // Guest calls cap op 0 (triggers pause or kill), runs a small loop so poll safepoint fires,
+    // then calls cap op 1 and returns 78.
+    let prog = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh = i32.const 1048576
+  v0 = call.cap 9 0 () -> (i64) vh ()
+  vi0 = i64.const 0
+  br 1 (vi0)
+}
+block 1 (vi: i64) {
+  v1 = i64.const 1
+  vlim = i64.const 20
+  vn = i64.add vi v1
+  vc = i64.lt_s vn vlim
+  br_if vc 1 (vn) 2 ()
+}
+block 2 () {
+  vh = i32.const 1048576
+  vt = call.cap 9 1 () -> (i64) vh ()
+  v77 = i64.const 77
+  vr = i64.add v77 vt
+  return vr
+}
+}
+"#,
+    );
+
+    // Part A: real wakeable pause gate resumes cleanly and returns 78 on every engine.
+    run_all_engines_with_grants(
+        &prog,
+        &[],
+        |mode, _clif| {
+            let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
+            let ctl_cb = Arc::clone(&ctl_slot);
+            let caps = Arc::new(PauseCap {
+                ctl: ctl_slot,
+                paused_once: AtomicBool::new(false),
+                kill_mode: false,
+                ticks: AtomicU32::new(0),
+            });
+            RunConfig {
+                mode,
+                external_wake: true,
+                caps,
+                initial_grants: vec![InitialGrant {
+                    name: "ctrl".into(),
+                    kind: GrantKind::Host {
+                        type_id: 9,
+                        inner_handle: 0,
+                    },
+                }],
+                on_domain_created: Some(Arc::new(move |_, ctl| {
+                    *ctl_cb.lock().unwrap() = Some(ctl);
+                })),
+                ..RunConfig::default()
+            }
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Returned(vec![78]), "{label}");
+        },
+    );
+
+    // Part B: `DomainControl::kill()` yields `Trap::Killed` (distinct from `Trap::OutOfFuel`)
+    // AND delivers `Trap::Killed` to `LifecycleHooks::on_domain_exit`!
+    struct ExitRecorder(Arc<Mutex<Option<ContextExit>>>);
+    impl LifecycleHooks for ExitRecorder {
+        fn on_domain_exit(&self, _domain: DomainId, exit: &ContextExit) {
+            *self.0.lock().unwrap() = Some(exit.clone());
+        }
+    }
+
+    let modes: Vec<(&str, RunMode, bool)> = {
+        #[allow(unused_mut)]
+        let mut v = vec![
+            ("bc-coop", RunMode::Cooperative, false),
+            ("bc-par", RunMode::Parallel, false),
+        ];
+        #[cfg(feature = "cranelift")]
+        v.push(("cranelift", RunMode::Parallel, true));
+        v
+    };
+    for (label, mode, clif) in modes {
+        let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
+        let ctl_cb = Arc::clone(&ctl_slot);
+        let observed_exit: Arc<Mutex<Option<ContextExit>>> = Arc::new(Mutex::new(None));
+        let caps = Arc::new(PauseCap {
+            ctl: ctl_slot,
+            paused_once: AtomicBool::new(false),
+            kill_mode: true,
+            ticks: AtomicU32::new(0),
+        });
+        let cfg = RunConfig {
+            mode,
+            caps,
+            hooks: Arc::new(ExitRecorder(Arc::clone(&observed_exit))),
+            initial_grants: vec![InitialGrant {
+                name: "ctrl".into(),
+                kind: GrantKind::Host {
+                    type_id: 9,
+                    inner_handle: 0,
+                },
+            }],
+            on_domain_created: Some(Arc::new(move |_, ctl| {
+                *ctl_cb.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&prog, clif), 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            ContextExit::Trapped(Trap::Killed),
+            "{label}: kill() must produce Trap::Killed, not OutOfFuel"
+        );
+        assert_eq!(
+            *observed_exit.lock().unwrap(),
+            Some(ContextExit::Trapped(Trap::Killed)),
+            "{label}: on_domain_exit must observe Trap::Killed"
+        );
+    }
+    let _ = (
+        CapResult::Kernel(CapOutcome::Ready(vec![])),
+        WakeReason::Ready,
+    );
+}
+
+#[test]
+fn stage2c_upcall_injection_nesting_cap_and_longjmp_unwind() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use temen_kernel::{DomainControl, DomainId, LifecycleHooks, Trap, MAX_SIG_HANDLER_NEST};
+    use temen_runtime::{CapHandler, GrantKind, InitialGrant};
+
+    struct SigHooks {
+        queue: Mutex<Vec<(u32, i64, u64)>>,
+        active: AtomicU32,
+        max_depth: AtomicU32,
+        finished: AtomicU32,
+    }
+
+    impl LifecycleHooks for SigHooks {
+        fn take_upcall(&self, _domain: DomainId) -> Option<(u32, i64, u64)> {
+            let up = self.queue.lock().unwrap().pop()?;
+            let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_depth.fetch_max(cur, Ordering::AcqRel);
+            Some(up)
+        }
+
+        fn upcall_finished(&self, _domain: DomainId) {
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            self.finished.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    struct ArmCap {
+        ctl: Arc<Mutex<Option<DomainControl>>>,
+        hooks: Arc<SigHooks>,
+    }
+
+    impl CapHandler for ArmCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> CapOutcome {
+            match op {
+                // op 0: enqueue upcall(func_idx, arg, alt_sp) and arm PollFlags::UPCALL
+                0 => {
+                    let func_idx = args[0] as u32;
+                    let arg = args[1];
+                    let sp = args[2] as u64;
+                    self.hooks.queue.lock().unwrap().push((func_idx, arg, sp));
+                    self.ctl.lock().unwrap().as_ref().unwrap().arm_upcall();
+                    CapOutcome::Ready(vec![0])
+                }
+                // op 1: enqueue `count` upcalls atomically and arm PollFlags::UPCALL once
+                1 => {
+                    let func_idx = args[0] as u32;
+                    let count = args[1].max(0) as usize;
+                    let sp = args[2] as u64;
+                    {
+                        let mut q = self.hooks.queue.lock().unwrap();
+                        for i in 0..count {
+                            q.push((func_idx, i as i64, sp));
+                        }
+                    }
+                    self.ctl.lock().unwrap().as_ref().unwrap().arm_upcall();
+                    CapOutcome::Ready(vec![0])
+                }
+                _ => CapOutcome::Trap(Trap::CapFault),
+            }
+        }
+    }
+
+    // Func 0:
+    //   Phase 1: arms upcall(1, arg=10, sp=49152) -> handler runs normally, stores 10 at [32768],
+    //            returns cleanly -> `upcall_finished` fires once.
+    //   Phase 2: setjmp at [32800], arms upcall(1, arg=2, sp=49152) -> handler executes
+    //            `longjmp(32800, 99)` -> `upcall_finished` fires on unwind!
+    //   Phase 3: atomically queues 18 upcalls on func 2 (which loops to hit safepoint)
+    //            -> `MAX_SIG_HANDLER_NEST` (16) caps active nesting without clearing UPCALL!
+    let prog = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh = i32.const 1048576
+  vf1 = i64.const 1
+  va10 = i64.const 10
+  vsp = i64.const 49152
+  vr0 = call.cap 9 0 (i64, i64, i64) -> (i64) vh (vf1, va10, vsp)
+  v0 = i64.const 0
+  br 1 (v0)
+}
+block 1 (vi: i64) {
+  v1 = i64.const 1
+  v4 = i64.const 4
+  vn = i64.add vi v1
+  vc = i64.lt_s vn v4
+  br_if vc 1 (vn) 2 ()
+}
+block 2 () {
+  vjb = i64.const 32800
+  vsj = setjmp vjb
+  vzero = i32.const 0
+  vis0 = i32.eq vsj vzero
+  br_if vis0 3 () 5 (vsj)
+}
+block 3 () {
+  vh = i32.const 1048576
+  vf1 = i64.const 1
+  va2 = i64.const 2
+  vsp = i64.const 49152
+  vr1 = call.cap 9 0 (i64, i64, i64) -> (i64) vh (vf1, va2, vsp)
+  v0b = i64.const 0
+  br 4 (v0b)
+}
+block 4 (vj: i64) {
+  v1b = i64.const 1
+  vn2 = i64.add vj v1b
+  vlim = i64.const 100
+  vzero = i32.const 0
+  vc2 = i64.lt_s vn2 vlim
+  br_if vc2 4 (vn2) 5 (vzero)
+}
+block 5 (vland: i32) {
+  vh = i32.const 1048576
+  vf2 = i64.const 2
+  v18 = i64.const 18
+  vsp = i64.const 49152
+  vrk = call.cap 9 1 (i64, i64, i64) -> (i64) vh (vf2, v18, vsp)
+  v0d = i64.const 0
+  br 6 (v0d, vland)
+}
+block 6 (vm: i64, vland: i32) {
+  v1d = i64.const 1
+  v10 = i64.const 10
+  vnm = i64.add vm v1d
+  vcm = i64.lt_s vnm v10
+  br_if vcm 6 (vnm, vland) 7 (vland)
+}
+block 7 (vland: i32) {
+  vp1 = i64.const 32768
+  vgot10 = i64.load vp1
+  vland64 = i64.extend_i32_s vland
+  vp3 = i64.const 32784
+  vnest_cnt = i64.load vp3
+  v1000 = i64.const 1000
+  v100 = i64.const 100
+  t1 = i64.mul vgot10 v1000
+  t2 = i64.mul vland64 v100
+  t3 = i64.add t1 t2
+  t4 = i64.add t3 vnest_cnt
+  return t4
+}
+}
+func (i64, i32) -> () {
+block 0 (vsp: i64, vsig: i32) {
+  v2 = i32.const 2
+  vis2 = i32.eq vsig v2
+  br_if vis2 1 () 2 (vsig)
+}
+block 1 () {
+  vjb = i64.const 32800
+  v99 = i32.const 99
+  longjmp vjb v99
+  unreachable
+}
+block 2 (vsig: i32) {
+  vp = i64.const 32768
+  vs64 = i64.extend_i32_s vsig
+  i64.store vp vs64
+  return
+}
+}
+func (i64, i32) -> () {
+block 0 (vsp: i64, vsig: i32) {
+  vp = i64.const 32784
+  v1 = i64.const 1
+  vold = i64.atomic.rmw.add vp v1
+  v0 = i64.const 0
+  br 1 (v0)
+}
+block 1 (vi: i64) {
+  v1b = i64.const 1
+  v3 = i64.const 3
+  vn = i64.add vi v1b
+  vc = i64.lt_s vn v3
+  br_if vc 1 (vn) 2 ()
+}
+block 2 () {
+  return
+}
+}
+"#,
+    );
+
+    let modes: Vec<(&str, RunMode, bool)> = {
+        #[allow(unused_mut)]
+        let mut v = vec![
+            ("bc-coop", RunMode::Cooperative, false),
+            ("bc-par", RunMode::Parallel, false),
+        ];
+        #[cfg(all(feature = "cranelift", unix))]
+        v.push(("cranelift", RunMode::Parallel, true));
+        v
+    };
+    #[cfg(all(feature = "cranelift", not(unix), not(target_arch = "wasm32")))]
+    assert!(
+        temen_runtime::compile_cranelift(&prog).is_err(),
+        "non-unix Cranelift should fail closed on setjmp"
+    );
+    for (label, mode, clif) in modes {
+        let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
+        let ctl_cb = Arc::clone(&ctl_slot);
+        let hooks = Arc::new(SigHooks {
+            queue: Mutex::new(Vec::new()),
+            active: AtomicU32::new(0),
+            max_depth: AtomicU32::new(0),
+            finished: AtomicU32::new(0),
+        });
+        let caps = Arc::new(ArmCap {
+            ctl: ctl_slot,
+            hooks: Arc::clone(&hooks),
+        });
+        let cfg = RunConfig {
+            mode,
+            hooks: Arc::clone(&hooks) as Arc<dyn LifecycleHooks>,
+            caps,
+            initial_grants: vec![InitialGrant {
+                name: "sig".into(),
+                kind: GrantKind::Host {
+                    type_id: 9,
+                    inner_handle: 0,
+                },
+            }],
+            on_domain_created: Some(Arc::new(move |_, ctl| {
+                *ctl_cb.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&prog, clif), 0, &[], cfg);
+        assert_eq!(out.exit, ContextExit::Returned(vec![19918]), "{label}");
+        assert_eq!(
+            hooks.active.load(Ordering::Acquire),
+            0,
+            "{label}: active balanced to 0"
+        );
+        assert_eq!(
+            hooks.finished.load(Ordering::Acquire),
+            20,
+            "{label}: all 20 upcalls (normal + longjmp + 18 nested) called upcall_finished"
+        );
+        assert!(
+            hooks.max_depth.load(Ordering::Acquire) as usize <= MAX_SIG_HANDLER_NEST,
+            "{label}: max_depth {} exceeded MAX_SIG_HANDLER_NEST ({MAX_SIG_HANDLER_NEST})",
+            hooks.max_depth.load(Ordering::Acquire)
+        );
+        assert_eq!(
+            hooks.max_depth.load(Ordering::Acquire) as usize,
+            MAX_SIG_HANDLER_NEST,
+            "{label}: nesting cap reached exactly MAX_SIG_HANDLER_NEST ({MAX_SIG_HANDLER_NEST})"
+        );
+    }
+}
+
+#[test]
+fn stage2c_interrupted_park_eintr_sa_restart_and_longjmp() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use temen_ir::errno;
+    use temen_kernel::{DomainControl, DomainId, LifecycleHooks, Trap, WaitKey, WaitableId};
+    use temen_runtime::{CapHandler, GrantKind, InitialGrant};
+
+    const PARK_WAITABLE: WaitableId = WaitableId(777);
+
+    struct ParkHooks {
+        restart: AtomicBool,
+        queued: Mutex<Option<(u32, i64, u64)>>,
+        finished: AtomicU32,
+        ready: Arc<AtomicBool>,
+    }
+
+    impl LifecycleHooks for ParkHooks {
+        fn take_upcall(&self, _domain: DomainId) -> Option<(u32, i64, u64)> {
+            self.queued.lock().unwrap().take()
+        }
+
+        fn upcall_finished(&self, _domain: DomainId) {
+            self.finished.fetch_add(1, Ordering::AcqRel);
+            if self.restart.load(Ordering::Acquire) {
+                // Make the restarted syscall succeed immediately on re-execution!
+                self.ready.store(true, Ordering::Release);
+            }
+        }
+
+        fn should_restart_park(&self, _domain: DomainId) -> bool {
+            self.restart.load(Ordering::Acquire)
+        }
+    }
+
+    struct ParkCap {
+        ctl: Arc<Mutex<Option<DomainControl>>>,
+        hooks: Arc<ParkHooks>,
+        ready: Arc<AtomicBool>,
+    }
+
+    impl CapHandler for ParkCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> CapOutcome {
+            match op {
+                // op 0: block until `ready` is true; spawn external interrupter with (func_idx, sig, restart)
+                0 => {
+                    if self.ready.load(Ordering::Acquire) {
+                        return CapOutcome::Ready(vec![42]);
+                    }
+                    let func_idx = args[0] as u32;
+                    let sig = args[1];
+                    let restart = args[2] != 0;
+                    self.hooks.restart.store(restart, Ordering::Release);
+                    *self.hooks.queued.lock().unwrap() = Some((func_idx, sig, 49152));
+                    let ctl = self.ctl.lock().unwrap().clone().expect("ctl installed");
+                    std::thread::spawn(move || {
+                        ctl.arm_upcall();
+                        ctl.interrupt_parks();
+                    });
+                    CapOutcome::Park {
+                        key: WaitKey::Object(PARK_WAITABLE),
+                        deadline: None,
+                        interruptible: true,
+                    }
+                }
+                // op 1: reset ready flag
+                1 => {
+                    self.ready.store(false, Ordering::Release);
+                    CapOutcome::Ready(vec![0])
+                }
+                _ => CapOutcome::Trap(Trap::CapFault),
+            }
+        }
+
+        fn still_waiting(&self, key: WaitKey) -> bool {
+            key == WaitKey::Object(PARK_WAITABLE) && !self.ready.load(Ordering::Acquire)
+        }
+    }
+
+    // Tests all 3 cases sequentially in one run:
+    //   1. Interrupt with restart=0 -> handler runs (stores sig=2 at [32768]), park returns -EINTR (-4).
+    //   2. Interrupt with restart=1 -> handler runs, upcall_finished sets ready=true, park restarts and returns 42!
+    //   3. Interrupt with handler calling longjmp(32800, 77) -> lands at setjmp with 77 and upcall_finished fires!
+    let prog = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh = i32.const 1048576
+  vf1 = i64.const 1
+  vsig2 = i64.const 2
+  v0 = i64.const 0
+  v1 = i64.const 1
+  vr_eintr = call.cap 9 0 (i64, i64, i64) -> (i64) vh (vf1, vsig2, v0)
+  vrst = call.cap 9 1 () -> (i64) vh ()
+  vr_restart = call.cap 9 0 (i64, i64, i64) -> (i64) vh (vf1, vsig2, v1)
+  vrst2 = call.cap 9 1 () -> (i64) vh ()
+  ; Save vr_eintr and vr_restart in memory across setjmp/longjmp!
+  vp_e = i64.const 32784
+  vp_r = i64.const 32792
+  i64.store vp_e vr_eintr
+  i64.store vp_r vr_restart
+  vjb = i64.const 32800
+  vsj = setjmp vjb
+  vz = i32.const 0
+  vis0 = i32.eq vsj vz
+  br_if vis0 1 () 2 (vsj)
+}
+block 1 () {
+  vh = i32.const 1048576
+  vf1 = i64.const 1
+  vsig3 = i64.const 3
+  v0 = i64.const 0
+  vdead = call.cap 9 0 (i64, i64, i64) -> (i64) vh (vf1, vsig3, v0)
+  vneg = i32.const -1
+  br 2 (vneg)
+}
+block 2 (vlj: i32) {
+  vlj64 = i64.extend_i32_s vlj
+  vp = i64.const 32768
+  vp_e = i64.const 32784
+  vp_r = i64.const 32792
+  vgotsig = i64.load vp
+  vr_eintr = i64.load vp_e
+  vr_restart = i64.load vp_r
+  s1 = i64.add vr_eintr vr_restart
+  s2 = i64.add s1 vlj64
+  s3 = i64.add s2 vgotsig
+  return s3
+}
+}
+func (i64, i32) -> () {
+block 0 (vsp: i64, vsig: i32) {
+  v3 = i32.const 3
+  vis3 = i32.eq vsig v3
+  br_if vis3 1 () 2 (vsig)
+}
+block 1 () {
+  vjb = i64.const 32800
+  v77 = i32.const 77
+  longjmp vjb v77
+  unreachable
+}
+block 2 (vsig: i32) {
+  vp = i64.const 32768
+  vs64 = i64.extend_i32_s vsig
+  i64.store vp vs64
+  return
+}
+}
+"#,
+    );
+
+    let modes: Vec<(&str, RunMode, bool)> = {
+        #[allow(unused_mut)]
+        let mut v = vec![
+            ("bc-coop", RunMode::Cooperative, false),
+            ("bc-par", RunMode::Parallel, false),
+        ];
+        #[cfg(all(feature = "cranelift", unix))]
+        v.push(("cranelift", RunMode::Parallel, true));
+        v
+    };
+    #[cfg(all(feature = "cranelift", not(unix), not(target_arch = "wasm32")))]
+    assert!(
+        temen_runtime::compile_cranelift(&prog).is_err(),
+        "non-unix Cranelift should fail closed on setjmp"
+    );
+    for (label, mode, clif) in modes {
+        let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
+        let ctl_cb = Arc::clone(&ctl_slot);
+        let ready = Arc::new(AtomicBool::new(false));
+        let hooks = Arc::new(ParkHooks {
+            restart: AtomicBool::new(false),
+            queued: Mutex::new(None),
+            finished: AtomicU32::new(0),
+            ready: Arc::clone(&ready),
+        });
+        let caps = Arc::new(ParkCap {
+            ctl: ctl_slot,
+            hooks: Arc::clone(&hooks),
+            ready,
+        });
+        let cfg = RunConfig {
+            mode,
+            external_wake: true,
+            hooks: Arc::clone(&hooks) as Arc<dyn LifecycleHooks>,
+            caps,
+            initial_grants: vec![InitialGrant {
+                name: "park".into(),
+                kind: GrantKind::Host {
+                    type_id: 9,
+                    inner_handle: 0,
+                },
+            }],
+            on_domain_created: Some(Arc::new(move |_, ctl| {
+                *ctl_cb.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&prog, clif), 0, &[], cfg);
+        assert_eq!(out.exit, ContextExit::Returned(vec![117]), "{label}");
+        assert_eq!(
+            hooks.finished.load(Ordering::Acquire),
+            3,
+            "{label}: all 3 interrupted parks fired upcall_finished"
+        );
+    }
+    let _ = errno::EINTR;
+}
+
+#[test]
+fn stage2c_transactional_execve_pspawn_and_bytecode_fork() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use temen_ir::errno;
+    use temen_kernel::{
+        DomainControl, DomainId, LifecycleHooks, Trap, WaitKey, WaitableId, WakeReason,
+    };
+    use temen_runtime::{
+        CapHandler, CapResult, CloneDomainPlan, Engine, ExecImageSource, ForkedTwin, GrantKind,
+        InitialGrant, NoopCapHandler, ReplaceImagePlan, SpawnProcessPlan,
+    };
+
+    // Target image for execve and pspawn: reads `args_blob[0]` at `module_args_base()`
+    // (`POWERBOX_NULL_GUARD + POWERBOX_ARGS_BASE` = 16384) and returns 500 + args_blob[0].
+    let args_base = temen_ir::module_args_base();
+    let target_src = format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vp = i64.const {args_base}
+  vb = i32.load8_u vp
+  vb64 = i64.extend_i32_u vb
+  v500 = i64.const 500
+  vr = i64.add v500 vb64
+  return vr
+}}
+}}
+"#
+    );
+    let target_mod = parse(&target_src);
+
+    const CHILD_WAIT: WaitableId = WaitableId(888);
+
+    struct ChildHooks {
+        parent_ctl: DomainControl,
+        child_result: Arc<AtomicI64>,
+    }
+    impl LifecycleHooks for ChildHooks {
+        fn on_domain_exit(&self, _domain: DomainId, exit: &ContextExit) {
+            let v = match exit {
+                ContextExit::Returned(vals) => vals.first().copied().unwrap_or(-1),
+                _ => -99,
+            };
+            self.child_result.store(v, Ordering::Release);
+            self.parent_ctl
+                .notify_object_all(CHILD_WAIT, WakeReason::Ready);
+        }
+    }
+
+    struct ProcCap {
+        target: Engine,
+        ctl: Arc<Mutex<Option<DomainControl>>>,
+        rolled_back: Arc<AtomicBool>,
+        committed: Arc<AtomicBool>,
+        child_result: Arc<AtomicI64>,
+    }
+
+    impl CapHandler for ProcCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> CapOutcome {
+            CapOutcome::Ready(vec![errno::ENOSYS])
+        }
+
+        fn call_ex(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> CapResult {
+            match op {
+                // op 0: failing execve (invalid module bytes without ModuleLoader -> -EACCES, rollback!)
+                0 => {
+                    let rb = Arc::clone(&self.rolled_back);
+                    let cm = Arc::clone(&self.committed);
+                    CapResult::ReplaceImage(ReplaceImagePlan {
+                        source: ExecImageSource::EncodedBytes(Arc::from(
+                            b"not-a-module".as_slice(),
+                        )),
+                        args_blob: None,
+                        keep_handles: None,
+                        on_commit: Box::new(move |_| {
+                            cm.store(true, Ordering::Release);
+                        }),
+                        on_rollback: Some(Box::new(move || {
+                            rb.store(true, Ordering::Release);
+                        })),
+                    })
+                }
+                // op 1: pspawn target_mod with args_blob = [7]
+                1 => {
+                    let pctl = self.ctl.lock().unwrap().clone().expect("parent ctl");
+                    let cres = Arc::clone(&self.child_result);
+                    CapResult::SpawnProcess(SpawnProcessPlan {
+                        fork_factory: Box::new(move |_pid, _dom, _cctl, _waits| {
+                            Some(ForkedTwin {
+                                hooks: Arc::new(ChildHooks {
+                                    parent_ctl: pctl.clone(),
+                                    child_result: Arc::clone(&cres),
+                                }),
+                                caps: Arc::new(NoopCapHandler),
+                                abandon: None,
+                            })
+                        }),
+                        image: ReplaceImagePlan {
+                            source: ExecImageSource::Compiled(self.target.clone()),
+                            args_blob: Some(vec![7]),
+                            keep_handles: None,
+                            on_commit: Box::new(|_| {}),
+                            on_rollback: None,
+                        },
+                        child_pid: None,
+                    })
+                }
+                // op 2: wait for spawned child
+                2 => {
+                    let v = self.child_result.load(Ordering::Acquire);
+                    if v != 0 {
+                        CapResult::Kernel(CapOutcome::Ready(vec![v]))
+                    } else {
+                        CapResult::Kernel(CapOutcome::Park {
+                            key: WaitKey::Object(CHILD_WAIT),
+                            deadline: None,
+                            interruptible: true,
+                        })
+                    }
+                }
+                // op 3: committing execve into target_mod with args_blob = [23]
+                3 => {
+                    let cm = Arc::clone(&self.committed);
+                    CapResult::ReplaceImage(ReplaceImagePlan {
+                        source: ExecImageSource::Compiled(self.target.clone()),
+                        args_blob: Some(vec![23]),
+                        keep_handles: None,
+                        on_commit: Box::new(move |_| {
+                            cm.store(true, Ordering::Release);
+                        }),
+                        on_rollback: None,
+                    })
+                }
+                // op 4: fork()
+                4 => {
+                    let pctl = self.ctl.lock().unwrap().clone().expect("parent ctl");
+                    let cres = Arc::clone(&self.child_result);
+                    CapResult::CloneDomain(CloneDomainPlan {
+                        fork_factory: Box::new(move |_pid, _dom, _cctl, _waits| {
+                            Some(ForkedTwin {
+                                hooks: Arc::new(ChildHooks {
+                                    parent_ctl: pctl.clone(),
+                                    child_result: Arc::clone(&cres),
+                                }),
+                                caps: Arc::new(NoopCapHandler),
+                                abandon: None,
+                            })
+                        }),
+                        child_pid: None,
+                    })
+                }
+                _ => CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)),
+            }
+        }
+
+        fn still_waiting(&self, key: WaitKey) -> bool {
+            key == WaitKey::Object(CHILD_WAIT) && self.child_result.load(Ordering::Acquire) == 0
+        }
+    }
+
+    // Caller runs:
+    //   1. failing execve -> gets -EACCES (-13), caller memory [32768] untouched
+    //   2. pspawn target_mod([7]) + wait -> gets 507
+    //   3. committing execve target_mod([23]) -> replaces image and exits with 523!
+    let caller_exec_pspawn = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh = i32.const 1048576
+  vp = i64.const 32768
+  v99 = i64.const 99
+  i64.store vp v99
+  vfail = call.cap 9 0 () -> (i64) vh ()
+  vpid = call.cap 9 1 () -> (i64) vh ()
+  vcval = call.cap 9 2 () -> (i64) vh ()
+  vstill = i64.load vp
+  vsum1 = i64.add vfail vcval
+  vsum2 = i64.add vsum1 vstill
+  vexp = i64.const 593
+  vok = i64.eq vsum2 vexp
+  br_if vok 1 () 2 (vsum2)
+}
+block 1 () {
+  vh = i32.const 1048576
+  vr = call.cap 9 3 () -> (i64) vh ()
+  return vr
+}
+block 2 (vsum2: i64) {
+  return vsum2
+}
+}
+"#,
+    );
+
+    let modes: Vec<(&str, RunMode, bool)> = {
+        #[allow(unused_mut)]
+        let mut v = vec![
+            ("bc-coop", RunMode::Cooperative, false),
+            ("bc-par", RunMode::Parallel, false),
+        ];
+        #[cfg(feature = "cranelift")]
+        v.push(("cranelift", RunMode::Parallel, true));
+        v
+    };
+    for (label, mode, clif) in &modes {
+        let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
+        let ctl_cb = Arc::clone(&ctl_slot);
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicBool::new(false));
+        let child_result = Arc::new(AtomicI64::new(0));
+        let caps = Arc::new(ProcCap {
+            target: compile_engine(&target_mod, *clif),
+            ctl: ctl_slot,
+            rolled_back: Arc::clone(&rolled_back),
+            committed: Arc::clone(&committed),
+            child_result: Arc::clone(&child_result),
+        });
+        let cfg = RunConfig {
+            mode: *mode,
+            caps,
+            initial_grants: vec![InitialGrant {
+                name: "proc".into(),
+                kind: GrantKind::Host {
+                    type_id: 9,
+                    inner_handle: 0,
+                },
+            }],
+            on_domain_created: Some(Arc::new(move |_, ctl| {
+                *ctl_cb.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&caller_exec_pspawn, *clif), 0, &[], cfg);
+        assert_eq!(out.exit, ContextExit::Returned(vec![523]), "{label}");
+        assert!(rolled_back.load(Ordering::Acquire), "{label}: rollback ran");
+        assert!(committed.load(Ordering::Acquire), "{label}: commit ran");
+        assert_eq!(
+            child_result.load(Ordering::Acquire),
+            507,
+            "{label}: pspawn child exited 507"
+        );
+    }
+
+    // Fork test: Bytecode (Coop & Parallel) returns pid > 0 to parent and 0 to twin with private
+    // memory; Cranelift returns -ENOSYS cleanly!
+    let fork_prog = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh = i32.const 1048576
+  vp = i64.const 32768
+  v10 = i64.const 10
+  i64.store vp v10
+  vpid = call.cap 9 4 () -> (i64) vh ()
+  v0 = i64.const 0
+  vis_child = i64.eq vpid v0
+  br_if vis_child 1 () 2 (vpid)
+}
+block 1 () {
+  vp = i64.const 32768
+  v999 = i64.const 999
+  i64.store vp v999
+  vcv = i64.load vp
+  return vcv
+}
+block 2 (vpid: i64) {
+  v0 = i64.const 0
+  vis_err = i64.lt_s vpid v0
+  br_if vis_err 3 (vpid) 4 ()
+}
+block 3 (vpid: i64) {
+  return vpid
+}
+block 4 () {
+  vh = i32.const 1048576
+  vp = i64.const 32768
+  vcres = call.cap 9 2 () -> (i64) vh ()
+  vpv = i64.load vp
+  vsum = i64.add vcres vpv
+  return vsum
+}
+}
+"#,
+    );
+
+    for (label, mode, clif) in &modes {
+        let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
+        let ctl_cb = Arc::clone(&ctl_slot);
+        let child_result = Arc::new(AtomicI64::new(0));
+        let caps = Arc::new(ProcCap {
+            target: compile_engine(&target_mod, *clif),
+            ctl: ctl_slot,
+            rolled_back: Arc::new(AtomicBool::new(false)),
+            committed: Arc::new(AtomicBool::new(false)),
+            child_result: Arc::clone(&child_result),
+        });
+        let cfg = RunConfig {
+            mode: *mode,
+            caps,
+            initial_grants: vec![InitialGrant {
+                name: "proc".into(),
+                kind: GrantKind::Host {
+                    type_id: 9,
+                    inner_handle: 0,
+                },
+            }],
+            on_domain_created: Some(Arc::new(move |_, ctl| {
+                *ctl_cb.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&fork_prog, *clif), 0, &[], cfg);
+        if *clif {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![errno::ENOSYS]),
+                "{label}: Cranelift fork returns -ENOSYS until Stage 2d durable fork"
+            );
+        } else {
+            assert_eq!(out.exit, ContextExit::Returned(vec![1009]), "{label}");
+        }
+    }
 }

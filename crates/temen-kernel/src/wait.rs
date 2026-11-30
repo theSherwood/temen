@@ -165,14 +165,23 @@ pub struct WaiterSpec {
 struct WaiterEntry {
     spec: WaiterSpec,
     slot: Arc<WaitSlot>,
+    /// Set when a `WakeReason::Ready` notify skipped this waiter because its domain was paused
+    /// (`#1171`), so `set_domain_paused(domain, false)` re-admits it cleanly on `SIGCONT`.
+    missed_ready: bool,
 }
 
 /// What [`WaitIndex::register_futex`] or [`WaitIndex::register_object`] returns to the Caller.
 pub enum RegisteredPark {
-    /// Did not park (e.g., futex word was not equal -> `1`).
+    /// Did not park (e.g., futex word was not equal -> `1`, or object already ready -> `0`).
     Immediate(i64),
+    /// Did not park because `spec.interruptible` was set and an interrupt was already pending
+    /// under the `WaitIndex` lock (`^C` race closure, `#3202`).
+    Interrupted,
+    /// Did not park because `spec.domain` is already paused (`PollFlags::PAUSED`); the caller
+    /// should enter the pause gate instead of blocking on `key`.
+    Paused,
     /// Waiter is parked in the queue; `slot` will receive the [`WakeReason`].
-    /// If `spec.kind == ContextKind::GuestFiber`, the caller must yield `FIBER_PARKED` (status 2)
+    /// If `spec.kind == ContextKind::GuestFiber`, the caller must yield `FIBER_PARKED` (status 3)
     /// without blocking the Carrier OS thread.
     Parked {
         slot: Arc<WaitSlot>,
@@ -184,10 +193,18 @@ pub enum RegisteredPark {
 /// (e.g., to push a woken cooperative Context or `GuestFiber` back onto a runnable queue).
 pub type WakeCallback = std::sync::Arc<dyn Fn(WaiterSpec, WakeReason) + Send + Sync>;
 
+struct WaitState {
+    queues: HashMap<WaitKey, VecDeque<WaiterEntry>>,
+    /// Domains currently paused (`DomainControl::set_paused(true)`). Protected by the same lock
+    /// as `queues` so `#1171` stopped-reader withholding in `notify` needs zero extra locks and has
+    /// zero lock-ordering cycles.
+    paused_domains: std::collections::HashSet<DomainId>,
+}
+
 /// Unified wait table shared by all domains in a runtime instance.
 pub struct WaitIndex {
     stripes: FutexStripes,
-    queues: Mutex<HashMap<WaitKey, VecDeque<WaiterEntry>>>,
+    state: Mutex<WaitState>,
     on_wake: Option<WakeCallback>,
 }
 
@@ -203,35 +220,63 @@ impl WaitIndex {
     pub fn new(on_wake: Option<WakeCallback>) -> WaitIndex {
         WaitIndex {
             stripes: FutexStripes::default(),
-            queues: Mutex::new(HashMap::new()),
+            state: Mutex::new(WaitState {
+                queues: HashMap::new(),
+                paused_domains: std::collections::HashSet::new(),
+            }),
             on_wake,
         }
     }
 
-    /// Dekker-ordered futex registration:
-    /// 1. Under `queues` lock, count in on `stripes` + `fence(SeqCst)`.
-    /// 2. Run `check_eq()` to verify the guest word still equals `expected` (and domain is not
-    ///    already terminal — callers pass that check inside `check_eq` or check `poll_flags` after
-    ///    the fence!).
-    /// 3. If not equal, count out immediately and return `RegisteredPark::Immediate(1)`.
-    /// 4. If equal, enqueue FIFO waiter and return `RegisteredPark::Parked`.
+    /// Dekker-ordered futex registration (no interrupt-pending check).
     pub fn register_futex<F>(&self, key: WaitKey, spec: WaiterSpec, check_eq: F) -> RegisteredPark
     where
         F: FnOnce() -> bool,
     {
-        let mut queues = lock_unpoisoned(&self.queues);
+        self.register_futex_checked(key, spec, check_eq, || false)
+    }
+
+    /// Dekker-ordered futex registration with atomic under-lock `interrupt_pending` check (`^C`
+    /// race closure) and `#1171` paused-domain check:
+    /// 1. Under `state` lock, count in on `stripes` + `fence(SeqCst)`.
+    /// 2. Run `check_eq()` to verify the guest word still equals `expected`.
+    /// 3. If `spec.domain` is paused, count out and return `RegisteredPark::Paused`.
+    /// 4. If `spec.interruptible && interrupt_pending()`, count out and return
+    ///    `RegisteredPark::Interrupted`.
+    /// 5. Otherwise enqueue FIFO waiter and return `RegisteredPark::Parked`.
+    pub fn register_futex_checked<F, I>(
+        &self,
+        key: WaitKey,
+        spec: WaiterSpec,
+        check_eq: F,
+        interrupt_pending: I,
+    ) -> RegisteredPark
+    where
+        F: FnOnce() -> bool,
+        I: FnOnce() -> bool,
+    {
+        let mut st = lock_unpoisoned(&self.state);
         self.stripes.enter(&key);
         if !check_eq() {
             self.stripes.leave(&key);
             return RegisteredPark::Immediate(1);
         }
+        if st.paused_domains.contains(&spec.domain) {
+            self.stripes.leave(&key);
+            return RegisteredPark::Paused;
+        }
+        if spec.interruptible && interrupt_pending() {
+            self.stripes.leave(&key);
+            return RegisteredPark::Interrupted;
+        }
         let slot = WaitSlot::new();
         let entry = WaiterEntry {
             spec,
             slot: Arc::clone(&slot),
+            missed_ready: false,
         };
-        queues.entry(key).or_default().push_back(entry);
-        drop(queues);
+        st.queues.entry(key).or_default().push_back(entry);
+        drop(st);
         let decision = if spec.kind == ContextKind::GuestFiber {
             ParkDecision::YieldFiber
         } else {
@@ -251,7 +296,24 @@ impl WaitIndex {
     where
         F: FnOnce() -> bool,
     {
-        let mut queues = lock_unpoisoned(&self.queues);
+        self.register_object_checked(key, spec, still_waiting, || false)
+    }
+
+    /// Register a waiter on a kernel waitable object (`WaitKey::Object(id)`), checking both
+    /// `still_waiting()` and (when `spec.interruptible`) `interrupt_pending()` under the queue
+    /// lock so neither a concurrent signal nor a concurrent `^C` interrupt can be lost (`#3202`).
+    pub fn register_object_checked<F, I>(
+        &self,
+        key: WaitKey,
+        spec: WaiterSpec,
+        still_waiting: F,
+        interrupt_pending: I,
+    ) -> RegisteredPark
+    where
+        F: FnOnce() -> bool,
+        I: FnOnce() -> bool,
+    {
+        let mut st = lock_unpoisoned(&self.state);
         let is_futex = matches!(key, WaitKey::Futex { .. });
         if is_futex {
             self.stripes.enter(&key);
@@ -262,13 +324,26 @@ impl WaitIndex {
             }
             return RegisteredPark::Immediate(0);
         }
+        if st.paused_domains.contains(&spec.domain) {
+            if is_futex {
+                self.stripes.leave(&key);
+            }
+            return RegisteredPark::Paused;
+        }
+        if spec.interruptible && interrupt_pending() {
+            if is_futex {
+                self.stripes.leave(&key);
+            }
+            return RegisteredPark::Interrupted;
+        }
         let slot = WaitSlot::new();
         let entry = WaiterEntry {
             spec,
             slot: Arc::clone(&slot),
+            missed_ready: false,
         };
-        queues.entry(key).or_default().push_back(entry);
-        drop(queues);
+        st.queues.entry(key).or_default().push_back(entry);
+        drop(st);
         let decision = if spec.kind == ContextKind::GuestFiber {
             ParkDecision::YieldFiber
         } else {
@@ -281,6 +356,11 @@ impl WaitIndex {
     ///
     /// For `WaitKey::Futex`, checks the lock-free stripe counter first (Dekker `fence(SeqCst)` +
     /// load): if 0, returns `0` immediately without touching the queue mutex (`#2989`).
+    ///
+    /// `#1171` stopped-reader withholding: when `reason == WakeReason::Ready`, waiters whose
+    /// domain is currently paused (`paused_domains`) are skipped (recording `missed_ready = true`)
+    /// so a stopped process cannot steal a data-arrival wake from a running sibling; resuming the
+    /// domain (`set_domain_paused(domain, false)`) re-admits any skipped waiter cleanly.
     pub fn notify(&self, key: WaitKey, count: u32, reason: WakeReason) -> u32 {
         if count == 0 {
             return 0;
@@ -290,12 +370,21 @@ impl WaitIndex {
         }
         let mut woken: Vec<WaiterEntry> = Vec::new();
         {
-            let mut queues = lock_unpoisoned(&self.queues);
+            let mut st = lock_unpoisoned(&self.state);
+            let withhold_paused = reason == WakeReason::Ready && !st.paused_domains.is_empty();
+            let WaitState {
+                queues,
+                paused_domains,
+            } = &mut *st;
             if let Some(q) = queues.get_mut(&key) {
-                while woken.len() < count as usize {
-                    let Some(entry) = q.pop_front() else {
-                        break;
-                    };
+                let mut idx = 0;
+                while woken.len() < count as usize && idx < q.len() {
+                    if withhold_paused && paused_domains.contains(&q[idx].spec.domain) {
+                        q[idx].missed_ready = true;
+                        idx += 1;
+                        continue;
+                    }
+                    let entry = q.remove(idx).unwrap();
                     self.stripes.leave(&key);
                     woken.push(entry);
                 }
@@ -304,16 +393,7 @@ impl WaitIndex {
                 }
             }
         }
-        let mut n = 0u32;
-        for entry in woken {
-            if entry.slot.wake(reason) {
-                n += 1;
-                if let Some(cb) = &self.on_wake {
-                    cb(entry.spec, reason);
-                }
-            }
-        }
-        n
+        self.deliver_wakes(woken, reason)
     }
 
     /// Wake *all* waiters on `key` with `reason` (e.g., thread exit / object completion).
@@ -321,19 +401,124 @@ impl WaitIndex {
         self.notify(key, u32::MAX, reason)
     }
 
+    /// Record whether `domain` is paused (`#1171` stopped-reader withholding).
+    ///
+    /// - When `paused == true`: inserts `domain` into `paused_domains` and wakes every currently
+    ///   parked waiter belonging to `domain` with `WakeReason::Paused` so they enter the pause
+    ///   gate immediately.
+    /// - When `paused == false`: removes `domain` from `paused_domains` and wakes any queued
+    ///   waiter of `domain` that missed a `WakeReason::Ready` notification while stopped.
+    pub fn set_domain_paused(&self, domain: DomainId, paused: bool) -> u32 {
+        let mut woken: Vec<WaiterEntry> = Vec::new();
+        let reason = if paused {
+            WakeReason::Paused
+        } else {
+            WakeReason::Ready
+        };
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            if paused {
+                st.paused_domains.insert(domain);
+                let mut empty_keys = Vec::new();
+                for (&key, q) in st.queues.iter_mut() {
+                    let mut i = 0;
+                    while i < q.len() {
+                        if q[i].spec.domain == domain {
+                            let entry = q.remove(i).unwrap();
+                            self.stripes.leave(&key);
+                            woken.push(entry);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if q.is_empty() {
+                        empty_keys.push(key);
+                    }
+                }
+                for k in empty_keys {
+                    st.queues.remove(&k);
+                }
+            } else {
+                st.paused_domains.remove(&domain);
+                let mut empty_keys = Vec::new();
+                for (&key, q) in st.queues.iter_mut() {
+                    let mut i = 0;
+                    while i < q.len() {
+                        if q[i].spec.domain == domain && q[i].missed_ready {
+                            let entry = q.remove(i).unwrap();
+                            self.stripes.leave(&key);
+                            woken.push(entry);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if q.is_empty() {
+                        empty_keys.push(key);
+                    }
+                }
+                for k in empty_keys {
+                    st.queues.remove(&k);
+                }
+            }
+        }
+        let n = self.deliver_wakes(woken, reason);
+        if !paused && n == 0 {
+            if let Some(cb) = &self.on_wake {
+                cb(
+                    WaiterSpec {
+                        domain,
+                        ctx: ContextId(0),
+                        kind: ContextKind::Root,
+                        interruptible: false,
+                    },
+                    WakeReason::Ready,
+                );
+            }
+        }
+        n
+    }
+
+    /// Mark `domain` paused in `WaitIndex` WITHOUT waking already-parked waiters (used in tests
+    /// and when withholding wakes for an already-queued reader).
+    pub fn mark_domain_paused_only(&self, domain: DomainId, paused: bool) -> u32 {
+        if !paused {
+            return self.set_domain_paused(domain, false);
+        }
+        lock_unpoisoned(&self.state).paused_domains.insert(domain);
+        0
+    }
+
+    /// Remove `domain` from `paused_domains` when it terminates so dead IDs are never retained.
+    pub fn clear_domain_paused(&self, domain: DomainId) {
+        let was_paused = lock_unpoisoned(&self.state).paused_domains.remove(&domain);
+        if was_paused {
+            if let Some(cb) = &self.on_wake {
+                cb(
+                    WaiterSpec {
+                        domain,
+                        ctx: ContextId(0),
+                        kind: ContextKind::Root,
+                        interruptible: false,
+                    },
+                    WakeReason::Revoked,
+                );
+            }
+        }
+    }
+
     /// Remove a specific waiter (e.g., on timeout) if it is still queued, returning `true` if
     /// removed before any notifier popped it.
     pub fn cancel(&self, key: WaitKey, ctx: ContextId, reason: WakeReason) -> bool {
         let removed = {
-            let mut queues = lock_unpoisoned(&self.queues);
+            let mut st = lock_unpoisoned(&self.state);
             let mut found = None;
-            if let Some(q) = queues.get_mut(&key) {
+            if let Some(q) = st.queues.get_mut(&key) {
                 if let Some(pos) = q.iter().position(|e| e.spec.ctx == ctx) {
                     found = q.remove(pos);
                     self.stripes.leave(&key);
                 }
                 if q.is_empty() {
-                    queues.remove(&key);
+                    st.queues.remove(&key);
                 }
             }
             found
@@ -362,9 +547,9 @@ impl WaitIndex {
     ) -> u32 {
         let mut woken: Vec<WaiterEntry> = Vec::new();
         {
-            let mut queues = lock_unpoisoned(&self.queues);
+            let mut st = lock_unpoisoned(&self.state);
             let mut empty_keys = Vec::new();
-            for (&key, q) in queues.iter_mut() {
+            for (&key, q) in st.queues.iter_mut() {
                 let mut i = 0;
                 while i < q.len() {
                     let matches_domain = q[i].spec.domain == domain;
@@ -382,9 +567,13 @@ impl WaitIndex {
                 }
             }
             for k in empty_keys {
-                queues.remove(&k);
+                st.queues.remove(&k);
             }
         }
+        self.deliver_wakes(woken, reason)
+    }
+
+    fn deliver_wakes(&self, woken: Vec<WaiterEntry>, reason: WakeReason) -> u32 {
         let mut n = 0u32;
         for entry in woken {
             if entry.slot.wake(reason) {
@@ -400,8 +589,8 @@ impl WaitIndex {
     /// Number of currently parked waiters belonging to `domain` (used by `#2967` last-sleeper
     /// deadlock settle).
     pub fn parked_count(&self, domain: DomainId) -> usize {
-        let queues = lock_unpoisoned(&self.queues);
-        queues
+        let st = lock_unpoisoned(&self.state);
+        st.queues
             .values()
             .flat_map(|q| q.iter())
             .filter(|e| e.spec.domain == domain)
@@ -410,8 +599,8 @@ impl WaitIndex {
 
     /// Total parked waiters across all keys (for diagnostics and tests).
     pub fn total_parked(&self) -> usize {
-        let queues = lock_unpoisoned(&self.queues);
-        queues.values().map(VecDeque::len).sum()
+        let st = lock_unpoisoned(&self.state);
+        st.queues.values().map(VecDeque::len).sum()
     }
 
     #[cfg(test)]
@@ -529,5 +718,47 @@ mod tests {
     fn stripe_is_cache_line_aligned() {
         assert_eq!(std::mem::align_of::<Stripe>(), 128);
         assert_eq!(std::mem::size_of::<Stripe>(), 128);
+    }
+
+    #[test]
+    fn stopped_reader_withholding_and_interrupt_pending() {
+        let idx = WaitIndex::default();
+        let k = WaitKey::Object(WaitableId(42));
+        let stopped_dom = WaiterSpec {
+            domain: DomainId(10),
+            ctx: ContextId(0),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+        let running_dom = WaiterSpec {
+            domain: DomainId(11),
+            ctx: ContextId(0),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+        let slot_stopped = match idx.register_object(k, stopped_dom, || true) {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => unreachable!(),
+        };
+        let slot_running = match idx.register_object(k, running_dom, || true) {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => unreachable!(),
+        };
+        // Mark domain 10 paused without popping it: a single Ready notify must skip domain 10 and
+        // wake domain 11 instead (#1171).
+        idx.mark_domain_paused_only(DomainId(10), true);
+        assert_eq!(idx.notify(k, 1, WakeReason::Ready), 1);
+        assert_eq!(slot_stopped.poll(), None);
+        assert_eq!(slot_running.poll(), Some(WakeReason::Ready));
+
+        // Unpausing domain 10 re-admits the withheld waiter with WakeReason::Ready.
+        assert_eq!(idx.set_domain_paused(DomainId(10), false), 1);
+        assert_eq!(slot_stopped.poll(), Some(WakeReason::Ready));
+
+        // Under-lock interrupt_pending returns RegisteredPark::Interrupted immediately.
+        assert!(matches!(
+            idx.register_object_checked(k, running_dom, || true, || true),
+            RegisteredPark::Interrupted
+        ));
     }
 }

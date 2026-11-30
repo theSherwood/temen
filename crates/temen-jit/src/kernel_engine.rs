@@ -101,6 +101,13 @@ pub struct KernelVmCtx {
     pub stack_limit: u64,
     /// Offset 104: pointer to per-Context `KernelSetJmpTable` (`null` on non-`setjmp_rt` builds).
     pub setjmp_table: *mut c_void,
+    /// Offset 112: per-Context async upcall nesting depth (capped at `MAX_SIG_HANDLER_NEST = 16`).
+    pub upcall_depth: core::sync::atomic::AtomicU32,
+    /// Host-only C-ABI entry trampoline table (`CompiledKernelModule::trampolines`), used by
+    /// `invoke_upcall` to cross from `extern "C"` into `CallConv::Tail` guest signal handlers.
+    pub trampolines: *const *const u8,
+    /// Number of entries in `trampolines` (`== m.funcs.len()`).
+    pub trampolines_len: usize,
 }
 
 const OFF_DOMAIN_POLL: i32 = 0;
@@ -135,6 +142,23 @@ impl KernelVmCtx {
                 .compare_exchange(0, trap.code(), Ordering::AcqRel, Ordering::Acquire);
     }
 
+    /// Record a clean host unwind (`trap_code::HOST_UNWIND`, e.g. committed `execve`).
+    #[inline]
+    pub fn raise_host_unwind(&self) {
+        let _ = self.trap_code.compare_exchange(
+            0,
+            temen_ir::trap_code::HOST_UNWIND,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Whether this context unwound cleanly for an image replacement (`HOST_UNWIND`).
+    #[inline]
+    pub fn is_host_unwind(&self) -> bool {
+        self.trap_code.load(Ordering::Acquire) == temen_ir::trap_code::HOST_UNWIND
+    }
+
     /// Read any recorded software trap on this context.
     #[inline]
     pub fn take_trap(&self) -> Option<Trap> {
@@ -157,6 +181,31 @@ impl KernelVmCtx {
     }
 }
 
+/// Outcome of [`KernelBridge::cap_call`] returned to `krt_cap_call`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BridgeCapOutcome {
+    /// Completed normally with result words already written into `results`.
+    Ready,
+    /// Interrupted while parked (`WakeReason::Interrupted`): invoke optional pending async upcall
+    /// directly on the active stack (so `longjmp` unwinds cleanly), then restart if `restart` is
+    /// `true` (`SA_RESTART`) or write `-EINTR` otherwise.
+    Interrupted {
+        upcall: Option<(u32, i64, u64)>,
+        restart: bool,
+    },
+    /// Unwind this execution cleanly without trapping (`execve` image replacement).
+    HostUnwind,
+}
+
+/// Result of [`CompiledKernelModule::run_entry_ex`], distinguishing normal return, trap, and
+/// clean `HostUnwind` (`execve`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum KernelRunOutcome {
+    Returned(Vec<i64>),
+    Trapped(Trap),
+    HostUnwind,
+}
+
 /// Runtime callbacks implemented by `temen-runtime` (`DomainWorld`) and invoked from compiled
 /// native Cranelift code via `extern "C"` thunks.
 ///
@@ -164,8 +213,18 @@ impl KernelVmCtx {
 /// `temen-jit` acyclic with `temen-runtime` (red-team refinement #1) and `temen-runtime`
 /// `#![forbid(unsafe_code)]`.
 pub trait KernelBridge: Send + Sync {
-    /// Handle non-zero `PollFlags` observed at a safepoint.
-    fn on_poll(&self, flags: u64, fuel: &mut FuelCell) -> Result<(), Trap>;
+    /// Handle non-zero `PollFlags` observed at a safepoint on a context currently `upcall_depth`
+    /// async upcalls deep. Returns `Ok(Some((func_idx, arg, alt_data_sp)))` if an upcall should
+    /// be invoked at this safepoint.
+    fn on_poll(
+        &self,
+        flags: u64,
+        upcall_depth: u32,
+        fuel: &mut FuelCell,
+    ) -> Result<Option<(u32, i64, u64)>, Trap>;
+
+    /// Called when an injected async upcall returns normally or is unwound past by `longjmp`.
+    fn on_upcall_finished(&self) {}
 
     /// Refill `fuel` from the domain's `BudgetTree` and charge 1 unit for the current safepoint.
     fn on_fuel_refill(&self, fuel: &mut FuelCell) -> Result<(), Trap>;
@@ -210,7 +269,8 @@ pub trait KernelBridge: Send + Sync {
     fn fiber_suspend(&self, val: i64) -> Result<i64, Trap>;
 
     /// `call.cap`: dispatch capability call; write results into `results`. Receives the active
-    /// Carrier's `FuelCell` so `CapOutcome::Park` can refund/re-draw fuel across blocking waits.
+    /// Carrier's `FuelCell` and current `upcall_depth` so `CapOutcome::Park` can handle fuel,
+    /// `^C` interruption + pending upcall delivery, `SA_RESTART`, and `execve` `HostUnwind`.
     #[allow(clippy::too_many_arguments)]
     fn cap_call(
         &self,
@@ -219,8 +279,9 @@ pub trait KernelBridge: Send + Sync {
         op: u32,
         args: &[i64],
         results: &mut [i64],
+        upcall_depth: u32,
         fuel: &mut FuelCell,
-    ) -> Result<(), Trap>;
+    ) -> Result<BridgeCapOutcome, Trap>;
 }
 
 /// Thin stack/heap holder whose address lives in `KernelVmCtx.runtime_ctx`.
@@ -630,14 +691,44 @@ impl CompiledKernelModule {
         carrier_tls: &mut i64,
         bridge: Arc<dyn KernelBridge>,
     ) -> Result<Vec<i64>, Trap> {
+        match self.run_entry_ex(
+            func_idx,
+            args,
+            memory,
+            domain_poll,
+            fuel,
+            carrier_tls,
+            bridge,
+        ) {
+            KernelRunOutcome::Returned(v) => Ok(v),
+            KernelRunOutcome::Trapped(t) => Err(t),
+            KernelRunOutcome::HostUnwind => Err(Trap::Killed),
+        }
+    }
+
+    /// Execute `func_idx(args)` under hardware guard recovery, distinguishing normal return,
+    /// trap, and clean `HostUnwind` (committed `execve`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_entry_ex(
+        &self,
+        func_idx: u32,
+        args: &[i64],
+        memory: &KernelMemory,
+        domain_poll: &AtomicU64,
+        fuel: &mut FuelCell,
+        carrier_tls: &mut i64,
+        bridge: Arc<dyn KernelBridge>,
+    ) -> KernelRunOutcome {
         let idx = func_idx as usize;
-        let &(nparams, nresults) = self.func_arities.get(idx).ok_or(Trap::IndirectCallType)?;
+        let Some(&(nparams, nresults)) = self.func_arities.get(idx) else {
+            return KernelRunOutcome::Trapped(Trap::IndirectCallType);
+        };
         if args.len() != usize::from(nparams) {
-            return Err(Trap::IndirectCallType);
+            return KernelRunOutcome::Trapped(Trap::IndirectCallType);
         }
         let tramp = self.trampolines[idx];
         if tramp.is_null() {
-            return Err(Trap::IndirectCallType);
+            return KernelRunOutcome::Trapped(Trap::IndirectCallType);
         }
         let holder = KernelBridgeHolder { bridge };
         let mut setjmp_table = KernelSetJmpTable::new();
@@ -657,6 +748,9 @@ impl CompiledKernelModule {
             carrier_tls: carrier_tls as *mut i64,
             stack_limit: current_stack_limit(),
             setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
+            upcall_depth: core::sync::atomic::AtomicU32::new(0),
+            trampolines: self.trampolines.as_ptr(),
+            trampolines_len: self.trampolines.len(),
         };
         let saved_fiber_depth = active_fiber_depth();
         // SAFETY: `holder`, `setjmp_table`, `args`, `results`, `memory`, `domain_poll`, `fuel`,
@@ -674,12 +768,15 @@ impl CompiledKernelModule {
         // orphaned thread-local active-fiber frames immediately.
         truncate_active_fibers(saved_fiber_depth);
         if faulted {
-            return Err(Trap::MemoryFault);
+            return KernelRunOutcome::Trapped(Trap::MemoryFault);
+        }
+        if vmctx.is_host_unwind() {
+            return KernelRunOutcome::HostUnwind;
         }
         if let Some(trap) = vmctx.take_trap() {
-            return Err(trap);
+            return KernelRunOutcome::Trapped(trap);
         }
-        Ok(results)
+        KernelRunOutcome::Returned(results)
     }
 
     /// Execute an animated/pure offer handler (`OFFER_TRANSPORT.md` / `#3201`) on the calling
@@ -741,6 +838,9 @@ impl CompiledKernelModule {
             carrier_tls: carrier_tls as *mut i64,
             stack_limit: current_stack_limit(),
             setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
+            upcall_depth: core::sync::atomic::AtomicU32::new(0),
+            trampolines: self.trampolines.as_ptr(),
+            trampolines_len: self.trampolines.len(),
         };
         let _fault_guard = mem::FaultRangeGuard::enter(&memory.window);
         // SAFETY: `tramp` has the `Entry` ABI; all pointers remain pinned for the duration of the
@@ -1039,6 +1139,9 @@ impl KernelFiber {
             carrier_tls: core::ptr::null_mut(),
             stack_limit: 0,
             setjmp_table: setjmp_table as *mut c_void,
+            upcall_depth: core::sync::atomic::AtomicU32::new(0),
+            trampolines: module.trampolines.as_ptr(),
+            trampolines_len: module.trampolines.len(),
         }));
         let yield_slot = Box::into_raw(Box::new(FiberYieldSlot {
             kind: core::cell::Cell::new(YIELD_KIND_NONE),
@@ -1196,11 +1299,61 @@ unsafe fn bridge_of(vmctx: &KernelVmCtx) -> &dyn KernelBridge {
     holder.bridge.as_ref()
 }
 
+/// Invoke an async upcall handler (`void handler(int)` = `(i64 alt_data_sp, i32 arg) -> ()`)
+/// directly on the active native stack so `longjmp` out of the handler (e.g. Bash
+/// `throw_to_top_level`) unwinds cleanly to an enclosing `setjmp` frame with zero Rust Drop values
+/// held across the call.
+unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_data_sp: u64) {
+    let ctx = &*vmctx;
+    let want_ty = TypeId::of_sig(&[ValType::I64, ValType::I32], &[]).0;
+    if ctx.fn_table.is_null() || ctx.trampolines.is_null() {
+        bridge_of(ctx).on_upcall_finished();
+        return;
+    }
+    let idx = func_idx as usize;
+    if idx >= ctx.trampolines_len {
+        bridge_of(ctx).on_upcall_finished();
+        return;
+    }
+    let entry = *ctx.fn_table.add(idx);
+    let tramp = *ctx.trampolines.add(idx);
+    if entry.code_ptr.is_null() || tramp.is_null() || entry.type_id != want_ty {
+        bridge_of(ctx).on_upcall_finished();
+        return;
+    }
+    ctx.upcall_depth.fetch_add(1, Ordering::Relaxed);
+    // Cross from Rust `extern "C"` into the guest function's `CallConv::Tail` ABI via the
+    // Cranelift-compiled entry trampoline (`ktramp_{idx}`): calling `entry.code_ptr` directly as
+    // `extern "C"` corrupts the stack/frame on architectures where `CallConv::Tail` differs from
+    // the platform C ABI (notably `aarch64-apple-darwin`).
+    let args = [alt_data_sp as i64, i64::from(arg as i32)];
+    let mut results = [0i64; 1];
+    let f: unsafe extern "C" fn(*const i64, *mut i64, *mut u8, *const c_void, *mut i64) =
+        core::mem::transmute(tramp);
+    f(
+        args.as_ptr(),
+        results.as_mut_ptr(),
+        ctx.mem_base,
+        ctx.fn_table as *const c_void,
+        vmctx as *mut i64,
+    );
+    // Normal return (did not longjmp): pop upcall depth and notify personality to restore mask.
+    (*vmctx).upcall_depth.fetch_sub(1, Ordering::Relaxed);
+    bridge_of(&*vmctx).on_upcall_finished();
+}
+
 unsafe extern "C" fn krt_on_poll(vmctx: *mut KernelVmCtx, flags: u64) {
     let ctx = &*vmctx;
     let fuel = &mut *ctx.fuel;
-    if let Err(t) = bridge_of(ctx).on_poll(flags, fuel) {
-        ctx.raise_trap(t);
+    let depth = ctx.upcall_depth.load(Ordering::Relaxed);
+    match bridge_of(ctx).on_poll(flags, depth, fuel) {
+        Ok(None) => {}
+        Ok(Some((func_idx, arg, alt_data_sp))) => {
+            invoke_upcall(vmctx, func_idx, arg, alt_data_sp);
+        }
+        Err(t) => {
+            ctx.raise_trap(t);
+        }
     }
 }
 
@@ -1334,7 +1487,6 @@ unsafe extern "C" fn krt_cap_call(
     nresults: u32,
 ) {
     let ctx = &*vmctx;
-    let fuel = &mut *ctx.fuel;
     let args = if nargs == 0 {
         &[]
     } else {
@@ -1345,8 +1497,35 @@ unsafe extern "C" fn krt_cap_call(
     } else {
         core::slice::from_raw_parts_mut(res_ptr, (nresults as usize).min(MAX_CAP_ARGS))
     };
-    if let Err(t) = bridge_of(ctx).cap_call(handle, type_id, op, args, res, fuel) {
-        ctx.raise_trap(t);
+    loop {
+        let fuel = &mut *ctx.fuel;
+        let depth = ctx.upcall_depth.load(Ordering::Relaxed);
+        match bridge_of(ctx).cap_call(handle, type_id, op, args, res, depth, fuel) {
+            Ok(BridgeCapOutcome::Ready) => break,
+            Ok(BridgeCapOutcome::HostUnwind) => {
+                ctx.raise_host_unwind();
+                break;
+            }
+            Ok(BridgeCapOutcome::Interrupted { upcall, restart }) => {
+                if let Some((fi, arg, sp)) = upcall {
+                    invoke_upcall(vmctx, fi, arg, sp);
+                }
+                if ctx.trap_code.load(Ordering::Acquire) != 0 {
+                    break;
+                }
+                if restart {
+                    continue;
+                }
+                if !res.is_empty() {
+                    res[0] = temen_ir::errno::EINTR;
+                }
+                break;
+            }
+            Err(t) => {
+                ctx.raise_trap(t);
+                break;
+            }
+        }
     }
 }
 
@@ -1449,6 +1628,7 @@ mod ksetjmp {
     struct Checkpoint {
         token: u64,
         fp: usize,
+        upcall_depth: u32,
         env: Box<JmpBufCell>,
     }
 
@@ -1466,17 +1646,19 @@ mod ksetjmp {
             }
         }
 
-        fn push(&mut self, token: u64, fp: usize) -> *mut c_void {
+        fn push(&mut self, token: u64, fp: usize, upcall_depth: u32) -> *mut c_void {
             if self.live == self.slots.len() {
                 self.slots.push(Checkpoint {
                     token,
                     fp,
+                    upcall_depth,
                     env: JmpBufCell::boxed(),
                 });
             } else {
                 let c = &mut self.slots[self.live];
                 c.token = token;
                 c.fp = fp;
+                c.upcall_depth = upcall_depth;
             }
             self.live += 1;
             self.slots[self.live - 1].env.as_ptr()
@@ -1570,7 +1752,7 @@ mod ksetjmp {
         }
         let tbl = &mut *(ctx.setjmp_table as *mut KernelSetJmpTable);
         tbl.leave((fp as usize).saturating_sub(1));
-        tbl.push(token, fp as usize)
+        tbl.push(token, fp as usize, ctx.upcall_depth.load(Ordering::Relaxed))
     }
 
     pub(super) unsafe extern "C" fn krt_setjmp_leave(vmctx: *mut KernelVmCtx, fp: u64) {
@@ -1605,8 +1787,17 @@ mod ksetjmp {
             ctx.raise_trap(Trap::Malformed);
             return;
         }
+        let target_upcall_depth = tbl.slots[idx].upcall_depth;
         let env = tbl.slots[idx].env.as_ptr();
         tbl.leave(target_fp.saturating_sub(1));
+        let cur_upcall_depth = ctx.upcall_depth.load(Ordering::Relaxed);
+        if cur_upcall_depth > target_upcall_depth {
+            ctx.upcall_depth
+                .store(target_upcall_depth, Ordering::Relaxed);
+            for _ in 0..(cur_upcall_depth - target_upcall_depth) {
+                super::bridge_of(ctx).on_upcall_finished();
+            }
+        }
         let rv = if val == 0 { 1 } else { val };
         _longjmp(env, rv);
     }
@@ -4011,8 +4202,13 @@ mod tests {
     struct StubBridge;
 
     impl KernelBridge for StubBridge {
-        fn on_poll(&self, _flags: u64, _fuel: &mut FuelCell) -> Result<(), Trap> {
-            Ok(())
+        fn on_poll(
+            &self,
+            _flags: u64,
+            _upcall_depth: u32,
+            _fuel: &mut FuelCell,
+        ) -> Result<Option<(u32, i64, u64)>, Trap> {
+            Ok(None)
         }
         fn on_fuel_refill(&self, _fuel: &mut FuelCell) -> Result<(), Trap> {
             Err(Trap::OutOfFuel)
@@ -4059,8 +4255,9 @@ mod tests {
             _op: u32,
             _args: &[i64],
             _results: &mut [i64],
+            _upcall_depth: u32,
             _fuel: &mut FuelCell,
-        ) -> Result<(), Trap> {
+        ) -> Result<BridgeCapOutcome, Trap> {
             Err(Trap::CapFault)
         }
     }

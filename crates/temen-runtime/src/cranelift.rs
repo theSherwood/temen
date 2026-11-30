@@ -11,21 +11,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use temen_jit::kernel_engine::{
-    park_current_fiber, suspend_current_fiber, CompiledKernelModule, KernelBridge, KernelFiber,
-    KernelFiberStep, KernelMemory,
+    park_current_fiber, suspend_current_fiber, BridgeCapOutcome, CompiledKernelModule,
+    KernelBridge, KernelFiber, KernelFiberStep, KernelMemory, KernelRunOutcome,
 };
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
     CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, FiberResumeClaim, FuelCell,
-    LaneGuard, ParkDecision, PollFlags, Trap, TypeId, WaitKey, WaitSlot, WaiterSpec, WakeReason,
-    ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_TIMED_OUT,
+    LaneGuard, ParkDecision, PollAction, PollFlags, Trap, TypeId, WaitKey, WaitSlot, WaiterSpec,
+    WakeReason, ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL,
+    WAIT_OK, WAIT_TIMED_OUT,
 };
 
 use crate::driver::{
     wake_to_futex_status, Deadline, DomainWorld, FiberParkInfo, FiberRecord, ThreadJoinLookup,
 };
-use crate::powerbox::dispatch_cap_call;
-use crate::Engine;
+use crate::powerbox::{dispatch_cap_call, execute_replace_image, execute_spawn_process};
+use crate::{CapResult, Engine};
 
 struct CarrierFrame {
     carrier_id: CarrierId,
@@ -124,19 +125,22 @@ impl CraneliftBridge {
     }
 
     #[inline]
-    fn compiled(&self) -> &Arc<CompiledKernelModule> {
-        match self.world.engine {
-            Engine::Cranelift(ref c) => c,
+    fn compiled(&self) -> Arc<CompiledKernelModule> {
+        let img = self.world.image();
+        match img.engine {
+            Engine::Cranelift(ref c) => Arc::clone(c),
             Engine::Bytecode(_) => unreachable!("CraneliftBridge on Engine::Bytecode"),
         }
     }
 
     #[inline]
-    fn kernel_mem(&self) -> &Arc<KernelMemory> {
-        self.world
-            .kernel_mem
-            .as_ref()
-            .expect("Engine::Cranelift always initializes KernelMemory")
+    fn kernel_mem(&self) -> Arc<KernelMemory> {
+        let img = self.world.image();
+        Arc::clone(
+            img.kernel_mem
+                .as_ref()
+                .expect("Engine::Cranelift always initializes KernelMemory"),
+        )
     }
 
     fn terminal_trap(&self, fallback: Trap) -> Trap {
@@ -144,6 +148,15 @@ impl CraneliftBridge {
             Some(ContextExit::Trapped(t)) => t,
             _ => fallback,
         }
+    }
+
+    fn terminal_fallback(&self) -> Trap {
+        let fallback = if self.world.domain.poll_flags().contains(PollFlags::KILL) {
+            Trap::Killed
+        } else {
+            Trap::OutOfFuel
+        };
+        self.terminal_trap(fallback)
     }
 
     fn release_single_for_park(&self) {
@@ -159,6 +172,69 @@ impl CraneliftBridge {
                 .is_err()
             {
                 std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Park the Carrier on `Domain::pause_cv` (zero busy-spin) while `PollFlags::PAUSED` is set,
+    /// refunding Carrier fuel while stopped and redrawing on resume.
+    fn wait_pause_gate(&self, fuel: &mut FuelCell) -> Result<(), Trap> {
+        self.fuel_world.refund_fuel(fuel);
+        self.release_single_for_park();
+        let resumed = self.world.domain.wait_while_paused();
+        self.reacquire_single_after_park();
+        if !resumed {
+            return Err(self.terminal_fallback());
+        }
+        if !self.fuel_world.draw_fuel(fuel) && self.fuel_world.metered {
+            self.fuel_world
+                .ctl
+                .end(ContextExit::Trapped(Trap::OutOfFuel));
+            return Err(Trap::OutOfFuel);
+        }
+        Ok(())
+    }
+
+    /// Resolve an interrupted `cap_call` park (`WakeReason::Interrupted` or
+    /// `RegisteredPark::Interrupted`): evaluate `PollAction::Upcall` + `should_restart_park`.
+    /// Returns `Ok(Some(outcome))` if the call should return `Interrupted` to `krt_cap_call`,
+    /// or `Ok(None)` if the call should re-check its condition (e.g. resumed after pause or
+    /// spurious/ignored signal).
+    fn resolve_cap_interrupt(
+        &self,
+        upcall_depth: u32,
+        fuel: &mut FuelCell,
+    ) -> Result<Option<BridgeCapOutcome>, Trap> {
+        let flags = self.world.domain.poll_flags();
+        if flags.contains(PollFlags::ENDED) || flags.contains(PollFlags::KILL) {
+            return Err(self.terminal_fallback());
+        }
+        match self
+            .world
+            .domain
+            .evaluate_poll(flags, upcall_depth as usize)
+        {
+            PollAction::Continue => Ok(None),
+            PollAction::Terminate(t) => Err(self.terminal_trap(t)),
+            PollAction::Freeze => Err(self.terminal_trap(Trap::OutOfFuel)),
+            PollAction::Pause => {
+                self.wait_pause_gate(fuel)?;
+                Ok(None)
+            }
+            PollAction::Upcall {
+                func_idx,
+                arg,
+                alt_data_sp,
+            } => {
+                let restart = self
+                    .world
+                    .domain
+                    .hooks()
+                    .should_restart_park(self.world.domain.id);
+                Ok(Some(BridgeCapOutcome::Interrupted {
+                    upcall: Some((func_idx, arg, alt_data_sp)),
+                    restart,
+                }))
             }
         }
     }
@@ -192,7 +268,10 @@ impl CraneliftBridge {
             None => slot.wait_blocking(),
         };
         self.reacquire_single_after_park();
-        if !self.fuel_world.draw_fuel(fuel) && self.fuel_world.metered {
+        if !matches!(reason, WakeReason::Paused)
+            && !self.fuel_world.draw_fuel(fuel)
+            && self.fuel_world.metered
+        {
             let exit = ContextExit::Trapped(Trap::OutOfFuel);
             self.fuel_world.ctl.end(exit);
             return Err(Trap::OutOfFuel);
@@ -202,29 +281,39 @@ impl CraneliftBridge {
 }
 
 impl KernelBridge for CraneliftBridge {
-    fn on_poll(&self, flags: u64, fuel: &mut FuelCell) -> Result<(), Trap> {
-        let pf = PollFlags(flags);
-        if pf.contains(PollFlags::ENDED) {
-            return Err(self.terminal_trap(Trap::OutOfFuel));
+    fn on_poll(
+        &self,
+        flags: u64,
+        upcall_depth: u32,
+        fuel: &mut FuelCell,
+    ) -> Result<Option<(u32, i64, u64)>, Trap> {
+        let mut pf = PollFlags(flags);
+        loop {
+            match self.world.domain.evaluate_poll(pf, upcall_depth as usize) {
+                PollAction::Continue => return Ok(None),
+                PollAction::Terminate(t) => return Err(self.terminal_trap(t)),
+                PollAction::Freeze => return Err(self.terminal_trap(Trap::OutOfFuel)),
+                PollAction::Upcall {
+                    func_idx,
+                    arg,
+                    alt_data_sp,
+                } => return Ok(Some((func_idx, arg, alt_data_sp))),
+                PollAction::Pause => {
+                    self.wait_pause_gate(fuel)?;
+                    pf = self.world.domain.poll_flags();
+                    if pf.is_empty() {
+                        return Ok(None);
+                    }
+                }
+            }
         }
-        if pf.contains(PollFlags::PAUSED) {
-            self.fuel_world.refund_fuel(fuel);
-            while self.world.domain.poll_flags().contains(PollFlags::PAUSED)
-                && !self.world.domain.poll_flags().contains(PollFlags::ENDED)
-            {
-                std::thread::yield_now();
-            }
-            if self.world.domain.poll_flags().contains(PollFlags::ENDED) {
-                return Err(self.terminal_trap(Trap::OutOfFuel));
-            }
-            if !self.fuel_world.draw_fuel(fuel) && self.fuel_world.metered {
-                self.fuel_world
-                    .ctl
-                    .end(ContextExit::Trapped(Trap::OutOfFuel));
-                return Err(Trap::OutOfFuel);
-            }
-        }
-        Ok(())
+    }
+
+    fn on_upcall_finished(&self) {
+        self.world
+            .domain
+            .hooks()
+            .upcall_finished(self.world.domain.id);
     }
 
     fn on_fuel_refill(&self, fuel: &mut FuelCell) -> Result<(), Trap> {
@@ -277,43 +366,65 @@ impl KernelBridge for CraneliftBridge {
             kind,
             interruptible: true,
         };
-        match self.world.waits.register_futex(key, spec, || {
-            self.world.check_futex_eq(addr, expected, width64)
-        }) {
-            RegisteredPark::Immediate(_) => {
-                if self.world.domain.poll_flags().contains(PollFlags::ENDED) {
-                    return Err(self.terminal_trap(Trap::OutOfFuel));
+        loop {
+            match self.world.waits.register_futex_checked(
+                key,
+                spec,
+                || self.world.check_futex_eq(addr, expected, width64),
+                || owner_world.domain.is_interrupt_pending(),
+            ) {
+                RegisteredPark::Immediate(_) => {
+                    let pf = self.world.domain.poll_flags();
+                    if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                        return Err(self.terminal_fallback());
+                    }
+                    if pf.contains(PollFlags::PAUSED) {
+                        self.wait_pause_gate(fuel)?;
+                        continue;
+                    }
+                    return Ok(WAIT_NOT_EQUAL);
                 }
-                Ok(WAIT_NOT_EQUAL)
-            }
-            RegisteredPark::Parked { slot, decision } => {
-                if decision == ParkDecision::YieldFiber {
-                    // Record park metadata on the fiber's owning domain (`fuel_world`) BEFORE
-                    // yielding; `fiber_resume` stores the suspended `KernelFiber` back FIRST and
-                    // calls `mark_fiber_parked` SECOND.
-                    {
-                        let mut fibers =
-                            owner_world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(rec) = fibers.get_mut(&ctx) {
-                            rec.parked = Some(FiberParkInfo {
-                                key,
-                                slot,
-                                deadline,
-                                ctx,
-                                reexec_on_wake: false,
-                            });
+                RegisteredPark::Paused => {
+                    self.wait_pause_gate(fuel)?;
+                    continue;
+                }
+                RegisteredPark::Interrupted => {
+                    return Ok(WAIT_OK);
+                }
+                RegisteredPark::Parked { slot, decision } => {
+                    if decision == ParkDecision::YieldFiber {
+                        // Record park metadata on the fiber's owning domain (`fuel_world`) BEFORE
+                        // yielding; `fiber_resume` stores the suspended `KernelFiber` back FIRST and
+                        // calls `mark_fiber_parked` SECOND.
+                        {
+                            let mut fibers =
+                                owner_world.fibers.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(rec) = fibers.get_mut(&ctx) {
+                                rec.parked = Some(FiberParkInfo {
+                                    key,
+                                    slot,
+                                    deadline,
+                                    ctx,
+                                    reexec_on_wake: false,
+                                });
+                            }
                         }
+                        self.release_single_for_park();
+                        let wake_val = park_current_fiber().ok_or(Trap::FiberFault)?;
+                        self.reacquire_single_after_park();
+                        let pf = self.world.domain.poll_flags();
+                        if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                            return Err(self.terminal_fallback());
+                        }
+                        return Ok(wake_val as i32);
+                    } else {
+                        let reason = self.block_carrier_on_slot(key, ctx, &slot, deadline, fuel)?;
+                        if matches!(reason, WakeReason::Paused) {
+                            self.wait_pause_gate(fuel)?;
+                            continue;
+                        }
+                        return wake_to_futex_status(reason).map_err(|t| self.terminal_trap(t));
                     }
-                    self.release_single_for_park();
-                    let wake_val = park_current_fiber().ok_or(Trap::FiberFault)?;
-                    self.reacquire_single_after_park();
-                    if self.world.domain.poll_flags().contains(PollFlags::ENDED) {
-                        return Err(self.terminal_trap(Trap::OutOfFuel));
-                    }
-                    Ok(wake_val as i32)
-                } else {
-                    let reason = self.block_carrier_on_slot(key, ctx, &slot, deadline, fuel)?;
-                    wake_to_futex_status(reason).map_err(|t| self.terminal_trap(t))
                 }
             }
         }
@@ -392,17 +503,28 @@ impl KernelBridge for CraneliftBridge {
                         kind,
                         interruptible: true,
                     };
-                    match self.world.waits.register_object(key, spec, || {
-                        self.world.domain.poll_flags().is_empty()
-                            && matches!(
-                                self.world.lookup_thread_join(handle),
-                                ThreadJoinLookup::Running(_)
-                            )
-                    }) {
-                        RegisteredPark::Immediate(_) => {
-                            if self.world.domain.poll_flags().contains(PollFlags::ENDED) {
-                                return Err(self.terminal_trap(Trap::OutOfFuel));
+                    match self.world.waits.register_object_checked(
+                        key,
+                        spec,
+                        || {
+                            let pf = self.world.domain.poll_flags();
+                            !pf.contains(PollFlags::ENDED)
+                                && !pf.contains(PollFlags::KILL)
+                                && matches!(
+                                    self.world.lookup_thread_join(handle),
+                                    ThreadJoinLookup::Running(_)
+                                )
+                        },
+                        || false,
+                    ) {
+                        RegisteredPark::Immediate(_) | RegisteredPark::Interrupted => {
+                            let pf = self.world.domain.poll_flags();
+                            if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                                return Err(self.terminal_fallback());
                             }
+                        }
+                        RegisteredPark::Paused => {
+                            self.wait_pause_gate(fuel)?;
                         }
                         RegisteredPark::Parked { slot, decision } => {
                             if decision == ParkDecision::YieldFiber {
@@ -422,16 +544,23 @@ impl KernelBridge for CraneliftBridge {
                                 self.release_single_for_park();
                                 let _ = park_current_fiber().ok_or(Trap::FiberFault)?;
                                 self.reacquire_single_after_park();
-                                if self.world.domain.poll_flags().contains(PollFlags::ENDED) {
-                                    return Err(self.terminal_trap(Trap::OutOfFuel));
+                                let pf = self.world.domain.poll_flags();
+                                if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                                    return Err(self.terminal_fallback());
                                 }
                             } else {
                                 let reason =
                                     self.block_carrier_on_slot(key, ctx, &slot, None, fuel)?;
+                                if matches!(reason, WakeReason::Paused) {
+                                    self.wait_pause_gate(fuel)?;
+                                    continue;
+                                }
+                                let pf = self.world.domain.poll_flags();
                                 if matches!(reason, WakeReason::Revoked)
-                                    || self.world.domain.poll_flags().contains(PollFlags::ENDED)
+                                    || pf.contains(PollFlags::ENDED)
+                                    || pf.contains(PollFlags::KILL)
                                 {
-                                    return Err(self.terminal_trap(Trap::OutOfFuel));
+                                    return Err(self.terminal_fallback());
                                 }
                             }
                         }
@@ -446,10 +575,10 @@ impl KernelBridge for CraneliftBridge {
         let slot_idx = ((func_idx as u64) & compiled.fn_table_mask) as u32;
         let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge::new(Arc::clone(&self.world)));
         let kfiber = KernelFiber::try_new(
-            Arc::clone(compiled),
+            compiled,
             slot_idx,
             arg0,
-            Arc::clone(self.kernel_mem()),
+            self.kernel_mem(),
             self.world.domain.poll_word(),
             bridge,
         )
@@ -624,8 +753,9 @@ impl KernelBridge for CraneliftBridge {
         op: u32,
         args: &[i64],
         results: &mut [i64],
+        upcall_depth: u32,
         fuel: &mut FuelCell,
-    ) -> Result<(), Trap> {
+    ) -> Result<BridgeCapOutcome, Trap> {
         let (ctx, kind) = current_ctx_and_kind();
         let carrier_id = current_carrier_id();
         let mut inline_tls = i64::from(carrier_id.0);
@@ -643,20 +773,52 @@ impl KernelBridge for CraneliftBridge {
                 &mut inline_tls,
                 true,
             ) {
-                CapOutcome::Ready(vals) => {
+                CapResult::ReplaceImage(plan) => match execute_replace_image(&self.world, plan) {
+                    Ok((entry_func, entry_args)) => {
+                        *self
+                            .world
+                            .pending_exec_entry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some((entry_func, entry_args));
+                        return Ok(BridgeCapOutcome::HostUnwind);
+                    }
+                    Err(err_code) => {
+                        if let Some(dst) = results.first_mut() {
+                            *dst = err_code;
+                        }
+                        return Ok(BridgeCapOutcome::Ready);
+                    }
+                },
+                CapResult::CloneDomain(_plan) => {
+                    // Stage 2d (`#3203`) connects Cranelift JIT `fork()` via `temen-durable`
+                    // freeze/thaw; return `-ENOSYS` cleanly without leaking any twin.
+                    if let Some(dst) = results.first_mut() {
+                        *dst = temen_ir::errno::ENOSYS;
+                    }
+                    return Ok(BridgeCapOutcome::Ready);
+                }
+                CapResult::SpawnProcess(plan) => {
+                    let pid_or_err = execute_spawn_process(&self.world, plan);
+                    if let Some(dst) = results.first_mut() {
+                        *dst = pid_or_err;
+                    }
+                    return Ok(BridgeCapOutcome::Ready);
+                }
+                CapResult::Kernel(CapOutcome::Ready(vals)) => {
                     for (dst, &src) in results.iter_mut().zip(vals.iter()) {
                         *dst = src;
                     }
-                    return Ok(());
+                    return Ok(BridgeCapOutcome::Ready);
                 }
-                CapOutcome::Trap(t) => return Err(t),
-                CapOutcome::Park {
+                CapResult::Kernel(CapOutcome::Trap(t)) => return Err(t),
+                CapResult::Kernel(CapOutcome::Park {
                     key,
                     deadline: dl_ns,
                     interruptible,
-                } => {
-                    if self.world.domain.poll_flags().contains(PollFlags::ENDED) {
-                        return Err(self.terminal_trap(Trap::OutOfFuel));
+                }) => {
+                    let pf = self.world.domain.poll_flags();
+                    if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                        return Err(self.terminal_fallback());
                     }
                     let deadline = dl_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
                     let owner_world = if kind == ContextKind::GuestFiber {
@@ -670,12 +832,29 @@ impl KernelBridge for CraneliftBridge {
                         kind,
                         interruptible,
                     };
-                    match self.world.waits.register_object(key, spec, || {
-                        self.world.domain.poll_flags().is_empty() && self.world.still_waiting(key)
-                    }) {
+                    match self.world.waits.register_object_checked(
+                        key,
+                        spec,
+                        || {
+                            let pf = self.world.domain.poll_flags();
+                            !pf.contains(PollFlags::ENDED)
+                                && !pf.contains(PollFlags::KILL)
+                                && self.world.still_waiting(key)
+                        },
+                        || owner_world.domain.is_interrupt_pending(),
+                    ) {
                         RegisteredPark::Immediate(_) => {
-                            if self.world.domain.poll_flags().contains(PollFlags::ENDED) {
-                                return Err(self.terminal_trap(Trap::OutOfFuel));
+                            let pf = self.world.domain.poll_flags();
+                            if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                                return Err(self.terminal_fallback());
+                            }
+                        }
+                        RegisteredPark::Paused => {
+                            self.wait_pause_gate(fuel)?;
+                        }
+                        RegisteredPark::Interrupted => {
+                            if let Some(outcome) = self.resolve_cap_interrupt(upcall_depth, fuel)? {
+                                return Ok(outcome);
                             }
                         }
                         RegisteredPark::Parked { slot, decision } => {
@@ -698,16 +877,35 @@ impl KernelBridge for CraneliftBridge {
                                 self.release_single_for_park();
                                 let _ = park_current_fiber().ok_or(Trap::FiberFault)?;
                                 self.reacquire_single_after_park();
-                                if self.world.domain.poll_flags().contains(PollFlags::ENDED) {
-                                    return Err(self.terminal_trap(Trap::OutOfFuel));
+                                let pf = self.world.domain.poll_flags();
+                                if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                                    return Err(self.terminal_fallback());
                                 }
                             } else {
                                 let reason =
                                     self.block_carrier_on_slot(key, ctx, &slot, deadline, fuel)?;
-                                if matches!(reason, WakeReason::Revoked)
-                                    && self.world.domain.poll_flags().contains(PollFlags::ENDED)
-                                {
-                                    return Err(self.terminal_trap(Trap::OutOfFuel));
+                                match reason {
+                                    WakeReason::Paused => {
+                                        self.wait_pause_gate(fuel)?;
+                                    }
+                                    WakeReason::Interrupted => {
+                                        if let Some(outcome) =
+                                            self.resolve_cap_interrupt(upcall_depth, fuel)?
+                                        {
+                                            return Ok(outcome);
+                                        }
+                                    }
+                                    WakeReason::Revoked => {
+                                        let pf = self.world.domain.poll_flags();
+                                        if pf.contains(PollFlags::ENDED)
+                                            || pf.contains(PollFlags::KILL)
+                                        {
+                                            return Err(self.terminal_fallback());
+                                        }
+                                    }
+                                    WakeReason::Ready
+                                    | WakeReason::Timeout
+                                    | WakeReason::Freeze => {}
                                 }
                             }
                         }
@@ -732,13 +930,13 @@ pub(crate) fn run_cranelift_inline(
     single_busy: Option<&Arc<AtomicBool>>,
     ctx_kind: ContextKind,
 ) -> Result<Vec<i64>, Trap> {
-    let compiled = match target_world.engine {
+    let img = target_world.image();
+    let compiled = match img.engine {
         Engine::Cranelift(ref c) => Arc::clone(c),
         Engine::Bytecode(_) => unreachable!(),
     };
     let kmem = Arc::clone(
-        target_world
-            .kernel_mem
+        img.kernel_mem
             .as_ref()
             .expect("Engine::Cranelift initializes KernelMemory"),
     );
@@ -773,16 +971,17 @@ fn run_cranelift_thread(
     arg0: i64,
     arg1: i64,
 ) {
-    let compiled = match world.engine {
+    let img = world.image();
+    let compiled = match img.engine {
         Engine::Cranelift(ref c) => Arc::clone(c),
         Engine::Bytecode(_) => unreachable!(),
     };
     let kmem = Arc::clone(
-        world
-            .kernel_mem
+        img.kernel_mem
             .as_ref()
             .expect("Engine::Cranelift initializes KernelMemory"),
     );
+    drop(img);
     let _guard = install_carrier(carrier_id, ctx, ContextKind::Thread);
     let mut fuel = world.make_fuel_cell();
     let mut tls = i64::from(carrier_id.0);
@@ -808,45 +1007,75 @@ fn run_cranelift_thread(
     world.finish_thread(slot, exit);
 }
 
-/// Top-level `Engine::Cranelift` driver entry point invoked by [`crate::driver::run_entry`] and
-/// §14 spawned child domains.
+/// Top-level `Engine::Cranelift` driver entry point invoked by [`crate::driver::run_entry`],
+/// §14 spawned child domains, and `pspawn` processes. Loops on [`KernelRunOutcome::HostUnwind`]
+/// to support transactional in-place `execve` image replacement.
 pub(crate) fn run_cranelift_entry(
     world: &Arc<DomainWorld>,
     entry_func: u32,
     args: &[i64],
 ) -> ContextExit {
-    let compiled = match world.engine {
-        Engine::Cranelift(ref c) => Arc::clone(c),
-        Engine::Bytecode(_) => unreachable!(),
-    };
-    let kmem = Arc::clone(
-        world
-            .kernel_mem
-            .as_ref()
-            .expect("Engine::Cranelift initializes KernelMemory"),
-    );
     let _guard = install_carrier(CarrierId(0), ContextId(0), ContextKind::Root);
     let mut fuel = world.make_fuel_cell();
     let mut tls = 0i64;
     let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge::new(Arc::clone(world)));
+    let mut cur_entry = entry_func;
+    let mut cur_args = args.to_vec();
 
-    let res = compiled.run_entry(
-        entry_func,
-        args,
-        &kmem,
-        world.domain.poll_word(),
-        &mut fuel,
-        &mut tls,
-        bridge,
-    );
-    world.refund_fuel(&mut fuel);
-    let root_exit = match res {
-        Ok(vals) => ContextExit::Returned(vals),
-        Err(t) => world
-            .domain
-            .terminal_exit()
-            .unwrap_or(ContextExit::Trapped(t)),
+    let root_exit = loop {
+        let img = world.image();
+        let compiled = match img.engine {
+            Engine::Cranelift(ref c) => Arc::clone(c),
+            Engine::Bytecode(_) => unreachable!(),
+        };
+        let kmem = Arc::clone(
+            img.kernel_mem
+                .as_ref()
+                .expect("Engine::Cranelift initializes KernelMemory"),
+        );
+        drop(img);
+
+        match compiled.run_entry_ex(
+            cur_entry,
+            &cur_args,
+            &kmem,
+            world.domain.poll_word(),
+            &mut fuel,
+            &mut tls,
+            Arc::clone(&bridge),
+        ) {
+            KernelRunOutcome::Returned(vals) => break ContextExit::Returned(vals),
+            KernelRunOutcome::Trapped(t) => {
+                break world
+                    .domain
+                    .terminal_exit()
+                    .unwrap_or(ContextExit::Trapped(t));
+            }
+            KernelRunOutcome::HostUnwind => {
+                let next = world
+                    .pending_exec_entry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                match next {
+                    Some((next_entry, next_args)) => {
+                        cur_entry = next_entry;
+                        cur_args = next_args;
+                        tls = 0;
+                        continue;
+                    }
+                    None => {
+                        break world
+                            .domain
+                            .terminal_exit()
+                            .unwrap_or(ContextExit::Trapped(Trap::OutOfFuel));
+                    }
+                }
+            }
+        }
     };
+
+    world.refund_fuel(&mut fuel);
     // Invariant 6: root completion ends the domain, closes its ServeQueue, notifies any parent
     // joiner, kills non-detached children, and joins all sibling OS threads before returning.
     world.finish_domain(root_exit.clone());
