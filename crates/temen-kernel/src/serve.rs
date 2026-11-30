@@ -1,0 +1,316 @@
+//! Bounded live-callee offer queue (`ServeQueue`) for `svc.poll` / `svc.wait` (`#3201`,
+//! `OFFER_TRANSPORT.md` §3).
+//!
+//! Each domain owns one `ServeQueue` with a fixed capacity (`SVC_QUEUE_CAP = 64`) and a dedicated
+//! `inbox_waitable: WaitableId`.
+//! - Cross-domain callers enqueue a [`SvcRequest`] containing their own `reply_waitable` and park
+//!   on `WaitKey::Object(reply_waitable)` via [`WaitIndex`].
+//! - The server domain dequeues via `try_pop()` (for `svc.poll` / `svc.wait`), runs the target
+//!   `impl_export` op as a [`crate::ContextKind::ServeHandler`], and delivers its reply via
+//!   [`ServeQueue::complete`].
+//! - When the server domain ends (returns, traps, or is killed — Invariant 6), [`ServeQueue::close`]
+//!   atomically rejects future enqueues, fails every queued and in-flight request with `-EPIPE`,
+//!   and wakes all parked callers and `svc.wait` waiters.
+//! - Lock discipline: `ServeQueue`'s mutex is NEVER held across calls into `WaitIndex`; `WaitIndex`
+//!   may call `ServeQueue::should_wait_inbox()` inside `register_object`'s `still_waiting` hook,
+//!   establishing a strict one-way lock order (`WaitIndex::queues -> ServeQueue::inner`) with zero
+//!   deadlock cycles and zero lost wakeups (Loom-verified).
+
+use std::collections::VecDeque;
+
+use crate::sync::{lock_unpoisoned, Arc, Mutex};
+use crate::types::{CallId, Trap, WaitKey, WaitableId, WakeReason};
+use crate::wait::WaitIndex;
+
+/// Bounded per-domain live-serve inbox capacity (matches `OFFER_TRANSPORT.md` and `temen-interp`).
+pub const SVC_QUEUE_CAP: usize = 64;
+
+/// Reply delivered from a server domain's `ServeHandler` back to a parked live-offer caller.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SvcReply {
+    /// Handler returned normally with scalar result words.
+    Ok(Vec<i64>),
+    /// Transport/lifecycle error (e.g. `-EPIPE` on server death or `-EINVAL`).
+    Err(i64),
+    /// Handler trapped (caller observes `-EPIPE` per Invariant 5 / death-is-revocation).
+    Trapped(Trap),
+}
+
+/// Shared one-shot reply cell between a live-offer caller and the server domain.
+pub struct SvcReplySlot {
+    reply: Mutex<Option<SvcReply>>,
+}
+
+impl SvcReplySlot {
+    pub fn new() -> Arc<SvcReplySlot> {
+        Arc::new(SvcReplySlot {
+            reply: Mutex::new(None),
+        })
+    }
+
+    /// True while no reply has been delivered yet (used as `WaitIndex::register_object`'s
+    /// `still_waiting` predicate).
+    pub fn is_pending(&self) -> bool {
+        lock_unpoisoned(&self.reply).is_none()
+    }
+
+    /// Deliver `reply` once. Returns `true` if this call populated the slot (first writer wins).
+    pub fn set(&self, reply: SvcReply) -> bool {
+        let mut g = lock_unpoisoned(&self.reply);
+        if g.is_some() {
+            return false;
+        }
+        *g = Some(reply);
+        true
+    }
+
+    /// Non-blocking take/clone of the delivered reply, if ready.
+    pub fn take(&self) -> Option<SvcReply> {
+        lock_unpoisoned(&self.reply).clone()
+    }
+}
+
+/// One queued live-callee offer invocation waiting to be served by `svc.poll` / `svc.wait`.
+pub struct SvcRequest {
+    pub call_id: CallId,
+    pub export_idx: u32,
+    pub op: u32,
+    pub args: Vec<i64>,
+    pub reply_waitable: WaitableId,
+    pub reply: Arc<SvcReplySlot>,
+}
+
+struct InFlight {
+    call_id: CallId,
+    reply_waitable: WaitableId,
+    reply: Arc<SvcReplySlot>,
+}
+
+struct ServeQueueInner {
+    queue: VecDeque<SvcRequest>,
+    in_flight: Vec<InFlight>,
+    closed: bool,
+    next_call_id: u64,
+}
+
+/// Per-domain live-callee serve inbox (`svc.poll` / `svc.wait`).
+pub struct ServeQueue {
+    inbox_waitable: WaitableId,
+    inner: Mutex<ServeQueueInner>,
+}
+
+impl ServeQueue {
+    pub fn new(inbox_waitable: WaitableId) -> Arc<ServeQueue> {
+        Arc::new(ServeQueue {
+            inbox_waitable,
+            inner: Mutex::new(ServeQueueInner {
+                queue: VecDeque::new(),
+                in_flight: Vec::new(),
+                closed: false,
+                next_call_id: 1,
+            }),
+        })
+    }
+
+    /// Waitable key that `svc.wait` parks on while the inbox is empty and open.
+    #[inline]
+    pub fn inbox_waitable(&self) -> WaitableId {
+        self.inbox_waitable
+    }
+
+    /// True if the queue is currently empty and open (safe to use inside `WaitIndex::register_object`).
+    pub fn should_wait_inbox(&self) -> bool {
+        let g = lock_unpoisoned(&self.inner);
+        !g.closed && g.queue.is_empty()
+    }
+
+    /// True if this serve queue has been closed (server domain ended).
+    pub fn is_closed(&self) -> bool {
+        lock_unpoisoned(&self.inner).closed
+    }
+
+    /// Enqueue a cross-domain live-offer call and wake one `svc.wait` waiter.
+    ///
+    /// Returns `Err(temen_ir::errno::EPIPE)` if the server domain is already closed, or
+    /// `Err(temen_ir::errno::EAGAIN)` if the bounded queue (`SVC_QUEUE_CAP`) is full.
+    pub fn enqueue(
+        &self,
+        waits: &WaitIndex,
+        export_idx: u32,
+        op: u32,
+        args: Vec<i64>,
+        reply_waitable: WaitableId,
+    ) -> Result<(CallId, Arc<SvcReplySlot>), i64> {
+        let (call_id, reply) = {
+            let mut g = lock_unpoisoned(&self.inner);
+            if g.closed {
+                return Err(temen_ir::errno::EPIPE);
+            }
+            if g.queue.len() >= SVC_QUEUE_CAP {
+                return Err(temen_ir::errno::EAGAIN);
+            }
+            let call_id = CallId(g.next_call_id);
+            g.next_call_id += 1;
+            let reply = SvcReplySlot::new();
+            g.queue.push_back(SvcRequest {
+                call_id,
+                export_idx,
+                op,
+                args,
+                reply_waitable,
+                reply: Arc::clone(&reply),
+            });
+            (call_id, reply)
+        };
+        waits.notify(WaitKey::Object(self.inbox_waitable), 1, WakeReason::Ready);
+        Ok((call_id, reply))
+    }
+
+    /// Non-blocking dequeue of the next pending live-offer request (`svc.poll` / `svc.wait`).
+    ///
+    /// Marks the dequeued request as in-flight so if the server domain dies before calling
+    /// [`Self::complete`], [`Self::close`] still fails and wakes the caller with `-EPIPE`.
+    pub fn try_pop(&self) -> Result<Option<SvcRequest>, i64> {
+        let mut g = lock_unpoisoned(&self.inner);
+        if let Some(req) = g.queue.pop_front() {
+            g.in_flight.push(InFlight {
+                call_id: req.call_id,
+                reply_waitable: req.reply_waitable,
+                reply: Arc::clone(&req.reply),
+            });
+            return Ok(Some(req));
+        }
+        if g.closed {
+            return Err(temen_ir::errno::EPIPE);
+        }
+        Ok(None)
+    }
+
+    /// Complete an in-flight request with `reply` and wake the parked caller.
+    pub fn complete(&self, waits: &WaitIndex, req: &SvcRequest, reply: SvcReply) {
+        {
+            let mut g = lock_unpoisoned(&self.inner);
+            if let Some(pos) = g.in_flight.iter().position(|f| f.call_id == req.call_id) {
+                g.in_flight.swap_remove(pos);
+            }
+        }
+        let reason = match reply {
+            SvcReply::Ok(_) => WakeReason::Ready,
+            SvcReply::Err(_) | SvcReply::Trapped(_) => WakeReason::Revoked,
+        };
+        req.reply.set(reply);
+        waits.notify_all(WaitKey::Object(req.reply_waitable), reason);
+    }
+
+    /// Close this serve queue on server domain termination (Invariant 6: death-is-revocation).
+    ///
+    /// Fails every queued and in-flight request with `-EPIPE` and wakes every parked caller and
+    /// `svc.wait` waiter. Idempotent.
+    pub fn close(&self, waits: &WaitIndex) {
+        let (queued, in_flight) = {
+            let mut g = lock_unpoisoned(&self.inner);
+            if g.closed {
+                return;
+            }
+            g.closed = true;
+            let queued: Vec<SvcRequest> = g.queue.drain(..).collect();
+            let in_flight: Vec<InFlight> = std::mem::take(&mut g.in_flight);
+            (queued, in_flight)
+        };
+        for req in queued {
+            req.reply.set(SvcReply::Err(temen_ir::errno::EPIPE));
+            waits.notify_all(WaitKey::Object(req.reply_waitable), WakeReason::Revoked);
+        }
+        for flight in in_flight {
+            flight.reply.set(SvcReply::Err(temen_ir::errno::EPIPE));
+            waits.notify_all(WaitKey::Object(flight.reply_waitable), WakeReason::Revoked);
+        }
+        waits.notify_all(WaitKey::Object(self.inbox_waitable), WakeReason::Revoked);
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::types::{ContextId, ContextKind, DomainId};
+    use crate::wait::{RegisteredPark, WaiterSpec};
+
+    #[test]
+    fn enqueue_pop_complete_and_capacity_limit() {
+        let waits = WaitIndex::default();
+        let q = ServeQueue::new(WaitableId(100));
+
+        let (cid, slot) = q
+            .enqueue(&waits, 0, 2, vec![10, 20], WaitableId(200))
+            .unwrap();
+        assert_eq!(cid, CallId(1));
+        assert!(slot.is_pending());
+
+        let req = q.try_pop().unwrap().expect("request queued");
+        assert_eq!(req.call_id, cid);
+        assert_eq!(req.export_idx, 0);
+        assert_eq!(req.op, 2);
+        assert_eq!(req.args, vec![10, 20]);
+
+        q.complete(&waits, &req, SvcReply::Ok(vec![30]));
+        assert!(!slot.is_pending());
+        assert_eq!(slot.take(), Some(SvcReply::Ok(vec![30])));
+
+        // Fill queue to SVC_QUEUE_CAP and verify backpressure (-EAGAIN).
+        for i in 0..SVC_QUEUE_CAP {
+            q.enqueue(&waits, 0, 0, vec![i as i64], WaitableId(300 + i as u64))
+                .unwrap();
+        }
+        assert_eq!(
+            q.enqueue(&waits, 0, 0, vec![], WaitableId(999)).err(),
+            Some(temen_ir::errno::EAGAIN)
+        );
+    }
+
+    #[test]
+    fn close_revokes_queued_and_in_flight_callers_with_epipe() {
+        let waits = WaitIndex::default();
+        let q = ServeQueue::new(WaitableId(100));
+
+        let (_, slot_inflight) = q.enqueue(&waits, 0, 0, vec![], WaitableId(201)).unwrap();
+        let (_, slot_queued) = q.enqueue(&waits, 0, 1, vec![], WaitableId(202)).unwrap();
+
+        // Pop the first request so it is in-flight; leave the second queued.
+        let _inflight = q.try_pop().unwrap().unwrap();
+
+        let caller_spec = WaiterSpec {
+            domain: DomainId(1),
+            ctx: ContextId(0),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+        let w1 = match waits.register_object(WaitKey::Object(WaitableId(201)), caller_spec, || {
+            slot_inflight.is_pending()
+        }) {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => panic!("expected parked"),
+        };
+        let w2 = match waits.register_object(WaitKey::Object(WaitableId(202)), caller_spec, || {
+            slot_queued.is_pending()
+        }) {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => panic!("expected parked"),
+        };
+
+        q.close(&waits);
+        assert_eq!(w1.poll(), Some(WakeReason::Revoked));
+        assert_eq!(w2.poll(), Some(WakeReason::Revoked));
+        assert_eq!(
+            slot_inflight.take(),
+            Some(SvcReply::Err(temen_ir::errno::EPIPE))
+        );
+        assert_eq!(
+            slot_queued.take(),
+            Some(SvcReply::Err(temen_ir::errno::EPIPE))
+        );
+        assert_eq!(
+            q.enqueue(&waits, 0, 0, vec![], WaitableId(203)).err(),
+            Some(temen_ir::errno::EPIPE)
+        );
+    }
+}

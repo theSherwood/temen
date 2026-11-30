@@ -944,7 +944,7 @@ pub fn step(
                 args_start,
                 args_len,
             } => {
-                let h = r!(handle).i32();
+                let h = handle.map(|hr| r!(hr).i32()).unwrap_or(0);
                 let mut args = [0i64; MAX_CAP_ARGS];
                 let a_start = args_start as usize;
                 let a_len = (args_len as usize).min(MAX_CAP_ARGS);
