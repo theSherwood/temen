@@ -103,6 +103,11 @@ pub struct KernelVmCtx {
     pub setjmp_table: *mut c_void,
     /// Offset 112: per-Context async upcall nesting depth (capped at `MAX_SIG_HANDLER_NEST = 16`).
     pub upcall_depth: core::sync::atomic::AtomicU32,
+    /// Host-only C-ABI entry trampoline table (`CompiledKernelModule::trampolines`), used by
+    /// `invoke_upcall` to cross from `extern "C"` into `CallConv::Tail` guest signal handlers.
+    pub trampolines: *const *const u8,
+    /// Number of entries in `trampolines` (`== m.funcs.len()`).
+    pub trampolines_len: usize,
 }
 
 const OFF_DOMAIN_POLL: i32 = 0;
@@ -744,6 +749,8 @@ impl CompiledKernelModule {
             stack_limit: current_stack_limit(),
             setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
             upcall_depth: core::sync::atomic::AtomicU32::new(0),
+            trampolines: self.trampolines.as_ptr(),
+            trampolines_len: self.trampolines.len(),
         };
         let saved_fiber_depth = active_fiber_depth();
         // SAFETY: `holder`, `setjmp_table`, `args`, `results`, `memory`, `domain_poll`, `fuel`,
@@ -832,6 +839,8 @@ impl CompiledKernelModule {
             stack_limit: current_stack_limit(),
             setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
             upcall_depth: core::sync::atomic::AtomicU32::new(0),
+            trampolines: self.trampolines.as_ptr(),
+            trampolines_len: self.trampolines.len(),
         };
         let _fault_guard = mem::FaultRangeGuard::enter(&memory.window);
         // SAFETY: `tramp` has the `Entry` ABI; all pointers remain pinned for the duration of the
@@ -1131,6 +1140,8 @@ impl KernelFiber {
             stack_limit: 0,
             setjmp_table: setjmp_table as *mut c_void,
             upcall_depth: core::sync::atomic::AtomicU32::new(0),
+            trampolines: module.trampolines.as_ptr(),
+            trampolines_len: module.trampolines.len(),
         }));
         let yield_slot = Box::into_raw(Box::new(FiberYieldSlot {
             kind: core::cell::Cell::new(YIELD_KIND_NONE),
@@ -1295,20 +1306,37 @@ unsafe fn bridge_of(vmctx: &KernelVmCtx) -> &dyn KernelBridge {
 unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_data_sp: u64) {
     let ctx = &*vmctx;
     let want_ty = TypeId::of_sig(&[ValType::I64, ValType::I32], &[]).0;
-    if ctx.fn_table.is_null() {
+    if ctx.fn_table.is_null() || ctx.trampolines.is_null() {
         bridge_of(ctx).on_upcall_finished();
         return;
     }
-    let slot = (func_idx as usize) & (ctx.fn_table_mask as usize);
-    let entry = *ctx.fn_table.add(slot);
-    if entry.code_ptr.is_null() || entry.type_id != want_ty {
+    let idx = func_idx as usize;
+    if idx >= ctx.trampolines_len {
+        bridge_of(ctx).on_upcall_finished();
+        return;
+    }
+    let entry = *ctx.fn_table.add(idx);
+    let tramp = *ctx.trampolines.add(idx);
+    if entry.code_ptr.is_null() || tramp.is_null() || entry.type_id != want_ty {
         bridge_of(ctx).on_upcall_finished();
         return;
     }
     ctx.upcall_depth.fetch_add(1, Ordering::Relaxed);
-    let handler: unsafe extern "C" fn(*mut KernelVmCtx, i64, i32) =
-        core::mem::transmute(entry.code_ptr);
-    handler(vmctx, alt_data_sp as i64, arg as i32);
+    // Cross from Rust `extern "C"` into the guest function's `CallConv::Tail` ABI via the
+    // Cranelift-compiled entry trampoline (`ktramp_{idx}`): calling `entry.code_ptr` directly as
+    // `extern "C"` corrupts the stack/frame on architectures where `CallConv::Tail` differs from
+    // the platform C ABI (notably `aarch64-apple-darwin`).
+    let args = [alt_data_sp as i64, i64::from(arg as i32)];
+    let mut results = [0i64; 1];
+    let f: unsafe extern "C" fn(*const i64, *mut i64, *mut u8, *const c_void, *mut i64) =
+        core::mem::transmute(tramp);
+    f(
+        args.as_ptr(),
+        results.as_mut_ptr(),
+        ctx.mem_base,
+        ctx.fn_table as *const c_void,
+        vmctx as *mut i64,
+    );
     // Normal return (did not longjmp): pop upcall depth and notify personality to restore mask.
     (*vmctx).upcall_depth.fetch_sub(1, Ordering::Relaxed);
     bridge_of(&*vmctx).on_upcall_finished();
