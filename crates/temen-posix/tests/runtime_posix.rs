@@ -111,7 +111,7 @@ block 4 () {
 
     let mut parent = parse(
         r#"
-memory 16
+memory 17
 type 0 (i64) -> (i64)
 type 1 (i64, i64, i64, i64) -> (i64)
 type 2 (i64, i64, i64) -> (i64)
@@ -122,11 +122,11 @@ import 2 func "__px_execve" 2
 import 3 func "__px_exit" 3
 func () -> (i64) {
 block 0 () {
-  vreq = i64.const 36864
+  vreq = i64.const 49152
   vpath = i64.const 32768
-  vargv1 = i64.const 36928
-  venvp = i64.const 36960
-  vacts = i64.const 36992
+  vargv1 = i64.const 49216
+  venvp = i64.const 49248
+  vacts = i64.const 49280
   v1 = i64.const 1
   v0 = i64.const 0
   vs_worker = i64.const 32784
@@ -148,7 +148,7 @@ block 0 () {
   i64.store vreq v1 offset=32
   vpid = call.import 0 (vreq)
   vm1 = i64.const -1
-  vst_ptr = i64.const 37056
+  vst_ptr = i64.const 49344
   vw = call.import 1 (vm1, vst_ptr, v0, v0)
   vst = i32.load vst_ptr
   vexp_st = i32.const 10752
@@ -157,8 +157,8 @@ block 0 () {
 }
 block 1 () {
   vs_miss = i64.const 32832
-  vargv1 = i64.const 36928
-  venvp = i64.const 36960
+  vargv1 = i64.const 49216
+  venvp = i64.const 49248
   verr = call.import 2 (vs_miss, vargv1, venvp)
   v_enoent = i64.const -2
   verr_ok = i64.eq verr v_enoent
@@ -166,8 +166,8 @@ block 1 () {
 }
 block 2 () {
   vpath = i64.const 32768
-  vargv2 = i64.const 37120
-  venvp = i64.const 36960
+  vargv2 = i64.const 49408
+  venvp = i64.const 49248
   vs_worker = i64.const 32784
   vs_execd = i64.const 32848
   v0 = i64.const 0
@@ -217,7 +217,7 @@ block 3 () {
     });
 
     for (label, mode, clif) in all_modes() {
-        let posix = Posix::new_runtime(49152, 65536, Vec::new());
+        let posix = Posix::new_runtime(65536, 131072, Vec::new());
         posix.register_runtime_executable("/bin/worker", compile_engine(&worker, clif));
         let mut cfg = RunConfig {
             mode,
@@ -264,7 +264,7 @@ block 0 () {
 
     let mut parent = parse(
         r#"
-memory 16
+memory 17
 type 0 () -> (i64)
 type 1 (i64, i64, i64) -> (i64)
 type 2 (i64) -> ()
@@ -277,7 +277,7 @@ import 4 func "__px_getppid" 0
 import 5 func "__px_exit" 2
 func () -> (i64) {
 block 0 () {
-  vp = i64.const 40960
+  vp = i64.const 49152
   v123 = i64.const 123
   i64.store vp v123
   v0 = i64.const 0
@@ -292,13 +292,13 @@ block 1 () {
   br_if vok 2 () 3 ()
 }
 block 2 () {
-  vp = i64.const 40960
+  vp = i64.const 49152
   v0 = i64.const 0
   v999 = i64.const 999
   i64.store vp v999
   vpath = i64.const 32768
-  vargv = i64.const 41000
-  venvp = i64.const 41024
+  vargv = i64.const 49216
+  venvp = i64.const 49248
   i64.store vargv vpath offset=0
   i64.store vargv v0 offset=8
   i64.store venvp v0 offset=0
@@ -320,8 +320,8 @@ block 5 (vpid: i64) {
 }
 block 6 (vpid: i64) {
   v0 = i64.const 0
-  vp = i64.const 40960
-  vst_ptr = i64.const 41100
+  vp = i64.const 49152
+  vst_ptr = i64.const 49280
   vw = call.import 2 (vpid, vst_ptr, v0)
   vst = i32.load vst_ptr
   vpriv = i64.load vp
@@ -348,7 +348,7 @@ block 6 (vpid: i64) {
     });
 
     for (label, mode, clif) in all_modes() {
-        let posix = Posix::new_runtime(49152, 65536, Vec::new());
+        let posix = Posix::new_runtime(65536, 131072, Vec::new());
         posix.register_runtime_executable("/bin/child", compile_engine(&child_bin, clif));
         let mut cfg = RunConfig {
             mode,
@@ -418,7 +418,7 @@ block 3 () {
 
     let mut parent = parse(
         r#"
-memory 16
+memory 17
 type 0 (i64) -> (i64)
 type 1 (i64, i64, i64) -> (i64)
 type 2 (i64, i64) -> (i64)
@@ -427,10 +427,10 @@ import 1 func "__px_waitpid" 1
 import 2 func "__px_kill" 2
 func () -> (i64) {
 block 0 () {
-  vreq = i64.const 36864
+  vreq = i64.const 49152
   vpath = i64.const 32768
-  vargv = i64.const 36928
-  venvp = i64.const 36960
+  vargv = i64.const 49216
+  venvp = i64.const 49248
   v0 = i64.const 0
   i64.store vargv vpath offset=0
   i64.store vargv v0 offset=8
@@ -443,21 +443,21 @@ block 0 () {
   vpid = call.import 0 (vreq)
 
   vm1 = i64.const -1
-  vst1_ptr = i64.const 37000
+  vst1_ptr = i64.const 49280
   vwuntraced = i64.const 2
   vw1 = call.import 1 (vm1, vst1_ptr, vwuntraced)
   vst1 = i32.load vst1_ptr
 
   vsigcont = i64.const 18
   vk1 = call.import 2 (vpid, vsigcont)
-  vst2_ptr = i64.const 37008
+  vst2_ptr = i64.const 49288
   vwcont = i64.const 8
   vw2 = call.import 1 (vpid, vst2_ptr, vwcont)
   vst2 = i32.load vst2_ptr
 
   vsigterm = i64.const 15
   vk2 = call.import 2 (vpid, vsigterm)
-  vst3_ptr = i64.const 37016
+  vst3_ptr = i64.const 49296
   vw3 = call.import 1 (vpid, vst3_ptr, v0)
   vst3 = i32.load vst3_ptr
 
@@ -478,7 +478,7 @@ block 0 () {
     });
 
     for (label, mode, clif) in all_modes() {
-        let posix = Posix::new_runtime(49152, 65536, Vec::new());
+        let posix = Posix::new_runtime(65536, 131072, Vec::new());
         posix.register_runtime_executable("/bin/job", compile_engine(&child_bin, clif));
         let mut cfg = RunConfig {
             mode,
@@ -498,7 +498,7 @@ block 0 () {
 fn runtime_posix_interactive_terminal_ctrl_c_longjmp_and_stopped_reader_1171() {
     let mut term_guest = parse(
         r#"
-memory 16
+memory 17
 type 0 (i64, i64) -> (i64)
 type 1 (i64, i64, i64) -> (i64)
 import 0 func "__px_sigaltstack" 0
@@ -507,13 +507,13 @@ import 2 func "__px_read" 1
 import 3 func "__px_write" 1
 func () -> (i64) {
 block 0 () {
-  vsp = i64.const 45056
+  vsp = i64.const 57344
   vsz = i64.const 4096
   vsa = call.import 0 (vsp, vsz)
   vsigint = i64.const 2
   vf2 = i64.const 2
   vsig = call.import 1 (vsigint, vf2)
-  vjb = i64.const 36864
+  vjb = i64.const 49152
   vsj = setjmp vjb
   vz = i32.const 0
   vis0 = i32.eq vsj vz
@@ -525,7 +525,7 @@ block 1 () {
   v1 = i64.const 1
   vwr = call.import 3 (vfd1, vpr, v1)
   vfd0 = i64.const 0
-  vbuf = i64.const 37000
+  vbuf = i64.const 49408
   v64 = i64.const 64
   vdead = call.import 2 (vfd0, vbuf, v64)
   vneg = i32.const -1
@@ -537,7 +537,7 @@ block 2 (vland: i32) {
   vpc = i64.const 32776
   vwc = call.import 3 (vfd1, vpc, v1)
   vfd0b = i64.const 0
-  vbufb = i64.const 37000
+  vbufb = i64.const 49408
   v64b = i64.const 64
   vn = call.import 2 (vfd0b, vbufb, v64b)
   vwline = call.import 3 (vfd1, vbufb, vn)
@@ -553,7 +553,7 @@ block 0 () {
 }
 func (i64, i32) -> () {
 block 0 (vsp: i64, vsig: i32) {
-  vjb = i64.const 36864
+  vjb = i64.const 49152
   v55 = i32.const 55
   longjmp vjb v55
   unreachable
@@ -573,7 +573,15 @@ block 0 (vsp: i64, vsig: i32) {
     });
 
     for (label, mode, clif) in all_modes() {
-        let posix = Posix::new_runtime(49152, 65536, Vec::new());
+        #[cfg(all(not(unix), not(target_arch = "wasm32")))]
+        if clif {
+            assert!(
+                temen_runtime::compile_cranelift(&term_guest).is_err(),
+                "{label}: non-unix Cranelift should fail closed on setjmp"
+            );
+            continue;
+        }
+        let posix = Posix::new_runtime(65536, 131072, Vec::new());
         posix.enable_terminal_runtime();
         let posix_feeder = posix.clone();
         let done = Arc::new(AtomicBool::new(false));
@@ -619,7 +627,7 @@ block 0 (vsp: i64, vsig: i32) {
     // steal terminal input deposited while stopped; the running parent reads it cleanly instead!
     let mut reader_child = parse(
         r#"
-memory 16
+memory 17
 type 0 (i64, i64, i64) -> (i64)
 import 0 func "__px_read" 0
 import 1 func "__px_write" 0
@@ -632,7 +640,7 @@ block 0 () {
   vocreat = i64.const 65
   vfd_r = call.import 2 (vpr, v6, vocreat)
   vfd0 = i64.const 0
-  vbuf = i64.const 37000
+  vbuf = i64.const 49152
   v64 = i64.const 64
   vn = call.import 0 (vfd0, vbuf, v64)
   ; If we ever stole bytes, write "STOLE" so parent/test fails!
@@ -658,7 +666,7 @@ block 0 () {
 
     let mut parent_1171 = parse(
         r#"
-memory 16
+memory 17
 type 0 (i64) -> (i64)
 type 1 (i64, i64) -> (i64)
 type 2 (i64, i64, i64) -> (i64)
@@ -670,10 +678,10 @@ import 4 func "__px_write" 2
 import 5 func "__px_open" 2
 func () -> (i64) {
 block 0 () {
-  vreq = i64.const 36864
+  vreq = i64.const 49152
   vpath = i64.const 32768
-  vargv = i64.const 36928
-  venvp = i64.const 36960
+  vargv = i64.const 49216
+  venvp = i64.const 49248
   v0 = i64.const 0
   i64.store vargv vpath offset=0
   i64.store vargv v0 offset=8
@@ -700,7 +708,7 @@ block 2 (vpid: i64) {
   v0 = i64.const 0
   vsigstop = i64.const 19
   vk1 = call.import 1 (vpid, vsigstop)
-  vst_ptr = i64.const 37000
+  vst_ptr = i64.const 49280
   vwuntraced = i64.const 2
   vw1 = call.import 2 (vpid, vst_ptr, vwuntraced)
   vfd1 = i64.const 1
@@ -709,7 +717,7 @@ block 2 (vpid: i64) {
   vws = call.import 4 (vfd1, vps, v1)
   ; Parent reads "ok\n" from terminal (must NOT be stolen by stopped child!)
   vfd0 = i64.const 0
-  vbuf = i64.const 37064
+  vbuf = i64.const 49344
   v64 = i64.const 64
   vn = call.import 3 (vfd0, vbuf, v64)
   ; Cleanly kill stopped child with SIGKILL and reap
@@ -738,7 +746,7 @@ block 2 (vpid: i64) {
     });
 
     for (label, mode, clif) in all_modes() {
-        let posix = Posix::new_runtime(49152, 65536, Vec::new());
+        let posix = Posix::new_runtime(65536, 131072, Vec::new());
         posix.enable_terminal_runtime();
         posix.register_runtime_executable("/bin/reader", compile_engine(&reader_child, clif));
         let posix_feeder = posix.clone();

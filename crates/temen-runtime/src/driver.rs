@@ -1770,8 +1770,10 @@ fn drive_cooperative(root_world: &Arc<DomainWorld>, root_exec: ExecState) -> Con
 
     struct ParkedCoop {
         entry: CoopEntry,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         key: WaitKey,
         slot: Arc<WaitSlot>,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         deadline: Option<Deadline>,
         kind: ParkKind,
     }
@@ -1819,6 +1821,7 @@ fn drive_cooperative(root_world: &Arc<DomainWorld>, root_exec: ExecState) -> Con
         // 1. Poll any parked cooperative tasks whose WaitSlot became ready or deadline elapsed.
         let mut i = 0;
         while i < parked.len() {
+            #[allow(unused_mut)]
             let mut ready_reason = parked[i].slot.poll();
             #[cfg(not(target_arch = "wasm32"))]
             if ready_reason.is_none() {

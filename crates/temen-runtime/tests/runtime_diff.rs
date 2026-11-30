@@ -3418,10 +3418,15 @@ block 2 () {
             ("bc-coop", RunMode::Cooperative, false),
             ("bc-par", RunMode::Parallel, false),
         ];
-        #[cfg(feature = "cranelift")]
+        #[cfg(all(feature = "cranelift", unix))]
         v.push(("cranelift", RunMode::Parallel, true));
         v
     };
+    #[cfg(all(feature = "cranelift", not(unix), not(target_arch = "wasm32")))]
+    assert!(
+        temen_runtime::compile_cranelift(&prog).is_err(),
+        "non-unix Cranelift should fail closed on setjmp"
+    );
     for (label, mode, clif) in modes {
         let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
         let ctl_cb = Arc::clone(&ctl_slot);
@@ -3644,10 +3649,15 @@ block 2 (vsig: i32) {
             ("bc-coop", RunMode::Cooperative, false),
             ("bc-par", RunMode::Parallel, false),
         ];
-        #[cfg(feature = "cranelift")]
+        #[cfg(all(feature = "cranelift", unix))]
         v.push(("cranelift", RunMode::Parallel, true));
         v
     };
+    #[cfg(all(feature = "cranelift", not(unix), not(target_arch = "wasm32")))]
+    assert!(
+        temen_runtime::compile_cranelift(&prog).is_err(),
+        "non-unix Cranelift should fail closed on setjmp"
+    );
     for (label, mode, clif) in modes {
         let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
         let ctl_cb = Arc::clone(&ctl_slot);
