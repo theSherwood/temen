@@ -17,14 +17,16 @@
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::types::{F32, F64, I16, I32, I64, I8};
+use cranelift_codegen::ir::types::{
+    F32, F32X4, F64, F64X2, I16, I16X8, I32, I32X4, I64, I64X2, I8, I8X16,
+};
 use cranelift_codegen::ir::{
-    AbiParam, AtomicRmwOp as ClifRmwOp, Block as ClifBlock, BlockArg, Endianness, FuncRef,
-    InstBuilder, JumpTableData, MemFlags, SigRef, Signature, StackSlotData, StackSlotKind, Type,
-    Value,
+    AbiParam, AtomicRmwOp as ClifRmwOp, Block as ClifBlock, BlockArg, ConstantData, Endianness,
+    FuncRef, InstBuilder, JumpTableData, MemFlags, SigRef, Signature, StackSlotData, StackSlotKind,
+    Type, Value,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
@@ -33,11 +35,12 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use temen_ir::{
-    AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FBinOp, FCmpOp, FUnOp, FloatTy, Func, FuncType,
-    Inst, IntTy, IntUnOp, Module as IrModule, Ordering as IrOrdering, Terminator, TypeEntry,
+    AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FCmpOp, FloatTy, Func, FuncType, Inst, IntTy,
+    IntUnOp, Module as IrModule, Ordering as IrOrdering, Terminator, TypeEntry, VBitBinOp, VCvtOp,
+    VFCmpOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp, VShape, VShiftOp,
     ValIdx, ValType,
 };
-use temen_kernel::{FuelCell, Trap, TypeId, MAX_CAP_ARGS};
+use temen_kernel::{FuelCell, GuestMem, PageProt, PageRun, Trap, TypeId, MAX_CAP_ARGS};
 
 use crate::mem::{self, GuestWindow, Prot};
 
@@ -78,8 +81,8 @@ pub struct KernelVmCtx {
     pub mem_base: *mut u8,
     /// Offset 32: domain window reservation length in bytes (power of two; also `guard_offset`).
     pub mem_reserved: u64,
-    /// Offset 40: domain window backed/mapped length in bytes.
-    pub mem_mapped: u64,
+    /// Offset 40: pointer to domain window backed/mapped length `AtomicU64`.
+    pub mem_mapped: *const AtomicU64,
     /// Offset 48: unified dispatch table base (`*const FnTableEntry`).
     pub fn_table: *const FnTableEntry,
     /// Offset 56: `next_pow2(nfuncs) - 1` function-table index mask.
@@ -92,6 +95,11 @@ pub struct KernelVmCtx {
     pub trap_code: AtomicI64,
     /// Offset 88: pointer to active Carrier's `tls: i64` (`vcpu.tls.get`/`set`).
     pub carrier_tls: *mut i64,
+    /// Offset 96: software stack-overflow low bound (`0` = inert; else traps `StackOverflow`
+    /// when `SP - RED_ZONE < stack_limit`).
+    pub stack_limit: u64,
+    /// Offset 104: pointer to per-Context `KernelSetJmpTable` (`null` on non-`setjmp_rt` builds).
+    pub setjmp_table: *mut c_void,
 }
 
 const OFF_DOMAIN_POLL: i32 = 0;
@@ -102,6 +110,7 @@ const OFF_FN_TABLE: i32 = 48;
 const OFF_FN_TABLE_MASK: i32 = 56;
 const OFF_TRAP_CODE: i32 = 80;
 const OFF_CARRIER_TLS: i32 = 88;
+const OFF_STACK_LIMIT: i32 = 96;
 
 const _: () = {
     assert!(core::mem::offset_of!(KernelVmCtx, domain_poll) == OFF_DOMAIN_POLL as usize);
@@ -112,6 +121,7 @@ const _: () = {
     assert!(core::mem::offset_of!(KernelVmCtx, fn_table_mask) == OFF_FN_TABLE_MASK as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, trap_code) == OFF_TRAP_CODE as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, carrier_tls) == OFF_CARRIER_TLS as usize);
+    assert!(core::mem::offset_of!(KernelVmCtx, stack_limit) == OFF_STACK_LIMIT as usize);
     assert!(core::mem::size_of::<FnTableEntry>() == 16);
 };
 
@@ -132,6 +142,16 @@ impl KernelVmCtx {
             None
         } else {
             Trap::from_code(code)
+        }
+    }
+
+    /// Read live mapped window length in bytes.
+    #[inline]
+    pub(crate) unsafe fn mapped_bytes(&self) -> u64 {
+        if self.mem_mapped.is_null() {
+            0
+        } else {
+            (*self.mem_mapped).load(Ordering::Acquire)
         }
     }
 }
@@ -188,7 +208,8 @@ pub trait KernelBridge: Send + Sync {
     /// returning the next resume's delivered argument.
     fn fiber_suspend(&self, val: i64) -> Result<i64, Trap>;
 
-    /// `call.cap`: dispatch capability call; write results into `results`.
+    /// `call.cap`: dispatch capability call; write results into `results`. Receives the active
+    /// Carrier's `FuelCell` so `CapOutcome::Park` can refund/re-draw fuel across blocking waits.
     #[allow(clippy::too_many_arguments)]
     fn cap_call(
         &self,
@@ -197,6 +218,7 @@ pub trait KernelBridge: Send + Sync {
         op: u32,
         args: &[i64],
         results: &mut [i64],
+        fuel: &mut FuelCell,
     ) -> Result<(), Trap>;
 }
 
@@ -209,7 +231,8 @@ pub struct KernelBridgeHolder {
 pub struct KernelMemory {
     window: GuestWindow,
     reserved: u64,
-    mapped: u64,
+    mapped: AtomicU64,
+    prots: Mutex<Vec<PageProt>>,
 }
 
 // SAFETY: `GuestWindow` is an OS virtual memory mapping with no thread affinity; concurrent guest
@@ -221,10 +244,22 @@ impl KernelMemory {
     /// Allocate a hardware guard-paged window for `size_log2`, seed `initial_data`, apply
     /// read-only page protections, and install the Invariant 13 `POWERBOX_NULL_GUARD`.
     pub fn try_new(size_log2: u8, initial_data: &[KernelInitialData]) -> Option<Arc<KernelMemory>> {
-        let bytes = 1usize.checked_shl(u32::from(size_log2))?;
+        Self::try_new_growable(size_log2, size_log2, initial_data)
+    }
+
+    /// Allocate a growable hardware guard-paged window backed for `initial_log2` inside a virtual
+    /// reservation of `reserved_log2` (`>= initial_log2`).
+    pub fn try_new_growable(
+        initial_log2: u8,
+        reserved_log2: u8,
+        initial_data: &[KernelInitialData],
+    ) -> Option<Arc<KernelMemory>> {
+        let initial_bytes = 1usize.checked_shl(u32::from(initial_log2))?;
+        let reserved_bytes = 1usize.checked_shl(u32::from(reserved_log2.max(initial_log2)))?;
         let page = mem::page_size();
-        let alloc_reserved = bytes.max(page);
-        let mut window = GuestWindow::try_new(bytes, alloc_reserved)?;
+        let p_u64 = page as u64;
+        let alloc_reserved = reserved_bytes.max(page);
+        let mut window = GuestWindow::try_new(initial_bytes, alloc_reserved)?;
         {
             let slice = window.rw_mut();
             for d in initial_data {
@@ -236,28 +271,39 @@ impl KernelMemory {
                 slice[start..end].copy_from_slice(&d.bytes);
             }
         }
+        let npages = (initial_bytes as u64).div_ceil(p_u64) as usize;
+        let mut prots = vec![PageProt::Rw; npages];
         // Apply read-only protections on read-only data segments (page-aligned spans).
         for d in initial_data {
             if d.readonly && !d.bytes.is_empty() {
-                let p_u64 = page as u64;
                 let aligned_off = d.offset & !(p_u64 - 1);
                 let end = d.offset.checked_add(d.bytes.len() as u64)?;
                 let aligned_len = (end - aligned_off).div_ceil(p_u64) * p_u64;
                 if !window.protect(aligned_off, aligned_len, Prot::Ro) {
                     return None;
                 }
+                let first_pg = (aligned_off / p_u64) as usize;
+                let last_pg = ((aligned_off + aligned_len) / p_u64) as usize;
+                for p in prots.iter_mut().take(last_pg.min(npages)).skip(first_pg) {
+                    *p = PageProt::Ro;
+                }
             }
         }
         // Invariant 13 (#1094): unconditionally unmap [0, POWERBOX_NULL_GUARD) when the window is
         // at least that large.
         let guard = temen_ir::module_null_guard();
-        if guard > 0 && guard <= bytes as u64 {
+        if guard > 0 && guard <= initial_bytes as u64 {
             let _ = window.seed_null_guard(guard);
+            let guard_pages = (guard / p_u64) as usize;
+            for p in prots.iter_mut().take(guard_pages.min(npages)) {
+                *p = PageProt::None;
+            }
         }
         Some(Arc::new(KernelMemory {
             window,
-            reserved: bytes as u64,
-            mapped: bytes as u64,
+            reserved: reserved_bytes as u64,
+            mapped: AtomicU64::new(initial_bytes as u64),
+            prots: Mutex::new(prots),
         }))
     }
 
@@ -266,7 +312,8 @@ impl KernelMemory {
         Arc::new(KernelMemory {
             window: GuestWindow::try_new(0, 0).expect("empty GuestWindow"),
             reserved: 0,
-            mapped: 0,
+            mapped: AtomicU64::new(0),
+            prots: Mutex::new(Vec::new()),
         })
     }
 
@@ -282,30 +329,48 @@ impl KernelMemory {
 
     #[inline]
     pub fn mapped(&self) -> u64 {
-        self.mapped
+        self.mapped.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mapped_ptr(&self) -> *const AtomicU64 {
+        &self.mapped as *const AtomicU64
+    }
+
+    #[inline]
+    fn access_window(&self) -> crate::Window {
+        crate::Window {
+            base: self.window.base(),
+            mapped: self.mapped(),
+            reserved: self.reserved.max(mem::page_size() as u64),
+            pages: 0,
+            page_miss: None,
+            fn_table: core::ptr::null(),
+        }
     }
 
     /// Atomic load from a naturally-aligned, in-bounds guest offset (used by `WaitIndex` futex
     /// compare predicates in `temen-runtime`).
     pub fn atomic_load(&self, addr: u64, width64: bool) -> Option<u64> {
         let width = if width64 { 8u64 } else { 4u64 };
+        let mapped = self.mapped();
         let guard = temen_ir::module_null_guard();
-        if guard > 0 && guard <= self.mapped && addr < guard {
+        if guard > 0 && guard <= mapped && addr < guard {
             return None;
         }
-        if !addr.is_multiple_of(width) || addr.checked_add(width).is_none_or(|e| e > self.mapped) {
+        if !addr.is_multiple_of(width) || addr.checked_add(width).is_none_or(|e| e > mapped) {
             return None;
         }
-        // SAFETY: `[addr, addr+width)` is committed and naturally aligned inside `self.window`.
+        // SAFETY: `[addr, addr+width)` is committed and naturally aligned inside `self.window`;
+        // `try_load_in` recovers cleanly if the page was dynamically unmapped (`Prot::None`).
         unsafe {
             let ptr = self.window.base().add(addr as usize);
-            if width64 {
-                let a = &*(ptr as *const AtomicU64);
-                Some(a.load(Ordering::SeqCst))
-            } else {
-                let a = &*(ptr as *const core::sync::atomic::AtomicU32);
-                Some(u64::from(a.load(Ordering::SeqCst)))
-            }
+            mem::try_load_in(
+                self.window.base(),
+                self.reserved.max(mem::page_size() as u64) as usize,
+                ptr,
+                width as u32,
+            )
         }
     }
 
@@ -332,6 +397,160 @@ impl KernelMemory {
             fn_table as *const c_void,
             vmctx as *mut i64,
         )
+    }
+}
+
+impl GuestMem for KernelMemory {
+    fn window_size(&self) -> u64 {
+        self.mapped()
+    }
+
+    fn reserved_size(&self) -> u64 {
+        self.reserved
+    }
+
+    fn page_size(&self) -> u64 {
+        mem::page_size() as u64
+    }
+
+    fn read_bytes(&self, offset: u64, out: &mut [u8]) -> Result<(), Trap> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let mapped = self.mapped();
+        let end = offset
+            .checked_add(out.len() as u64)
+            .ok_or(Trap::MemoryFault)?;
+        if end > mapped || self.window.base().is_null() {
+            return Err(Trap::MemoryFault);
+        }
+        mem::install_guard();
+        let w = self.access_window();
+        // SAFETY: `offset + out.len() <= mapped <= reserved`; `try_access` catches unmapped/NULL
+        // page faults cleanly as `false`.
+        let ok = unsafe {
+            let mut acc = mem::Access::Copy {
+                dst: out.as_mut_ptr(),
+                src: self.window.base().add(offset as usize),
+                len: out.len(),
+            };
+            mem::try_access(&w, &mut acc)
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(Trap::MemoryFault)
+        }
+    }
+
+    fn write_bytes(&self, offset: u64, src: &[u8]) -> Result<(), Trap> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let mapped = self.mapped();
+        let end = offset
+            .checked_add(src.len() as u64)
+            .ok_or(Trap::MemoryFault)?;
+        if end > mapped || self.window.base().is_null() {
+            return Err(Trap::MemoryFault);
+        }
+        mem::install_guard();
+        let w = self.access_window();
+        // SAFETY: `offset + src.len() <= mapped <= reserved`; `try_access` catches RO/unmapped/NULL
+        // page faults cleanly as `false`.
+        let ok = unsafe {
+            let mut acc = mem::Access::Copy {
+                dst: self.window.base().add(offset as usize),
+                src: src.as_ptr(),
+                len: src.len(),
+            };
+            mem::try_access(&w, &mut acc)
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(Trap::MemoryFault)
+        }
+    }
+
+    fn protect(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), Trap> {
+        if len == 0 {
+            return Ok(());
+        }
+        let page = self.page_size();
+        if !offset.is_multiple_of(page) || !len.is_multiple_of(page) {
+            return Err(Trap::MemoryFault);
+        }
+        let end = offset.checked_add(len).ok_or(Trap::MemoryFault)?;
+        let mut prots = self.prots.lock().unwrap_or_else(|e| e.into_inner());
+        let mapped = self.mapped();
+        if end > mapped {
+            return Err(Trap::MemoryFault);
+        }
+        let hw = match prot {
+            PageProt::None => Prot::None,
+            PageProt::Ro => Prot::Ro,
+            PageProt::Rw => Prot::Rw,
+        };
+        if !self.window.protect(offset, len, hw) {
+            return Err(Trap::MemoryFault);
+        }
+        let first = (offset / page) as usize;
+        let last = (end / page) as usize;
+        for p in prots.iter_mut().take(last).skip(first) {
+            *p = prot;
+        }
+        Ok(())
+    }
+
+    fn grow(&self, new_size: u64) -> Result<u64, Trap> {
+        let page = self.page_size();
+        let mut prots = self.prots.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.mapped();
+        if new_size <= old {
+            return Ok(old);
+        }
+        let rounded = new_size
+            .checked_add(page - 1)
+            .map(|x| x & !(page - 1))
+            .ok_or(Trap::MemoryFault)?;
+        if rounded > self.reserved || self.window.base().is_null() {
+            return Err(Trap::MemoryFault);
+        }
+        let commit_off = old
+            .checked_add(page - 1)
+            .map(|x| x & !(page - 1))
+            .ok_or(Trap::MemoryFault)?;
+        if rounded > commit_off && !self.window.commit_range(commit_off, rounded - commit_off) {
+            return Err(Trap::MemoryFault);
+        }
+        let target_pages = (rounded / page) as usize;
+        if target_pages > prots.len() {
+            prots.resize(target_pages, PageProt::Rw);
+        }
+        self.mapped.store(rounded, Ordering::Release);
+        Ok(old)
+    }
+
+    fn page_runs(&self) -> Vec<PageRun> {
+        let page = self.page_size();
+        let prots = self.prots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runs: Vec<PageRun> = Vec::new();
+        for (i, &prot) in prots.iter().enumerate() {
+            let start = (i as u64) * page;
+            if let Some(last) = runs.last_mut() {
+                if last.prot == prot {
+                    last.len += page;
+                    continue;
+                }
+            }
+            runs.push(PageRun {
+                start,
+                len: page,
+                prot,
+            });
+        }
+        runs
     }
 }
 
@@ -413,7 +632,11 @@ impl CompiledKernelModule {
             return Err(Trap::IndirectCallType);
         }
         let tramp = self.trampolines[idx];
+        if tramp.is_null() {
+            return Err(Trap::IndirectCallType);
+        }
         let holder = KernelBridgeHolder { bridge };
+        let mut setjmp_table = KernelSetJmpTable::new();
         let mut results = vec![0i64; usize::from(nresults)];
         let mut vmctx = KernelVmCtx {
             domain_poll: domain_poll as *const AtomicU64,
@@ -421,17 +644,19 @@ impl CompiledKernelModule {
             runtime_ctx: (&holder as *const KernelBridgeHolder) as *mut c_void,
             mem_base: memory.base(),
             mem_reserved: memory.reserved(),
-            mem_mapped: memory.mapped(),
+            mem_mapped: memory.mapped_ptr(),
             fn_table: self.fn_table.as_ptr(),
             fn_table_mask: self.fn_table_mask,
             pages: core::ptr::null(),
             got: core::ptr::null(),
             trap_code: AtomicI64::new(0),
             carrier_tls: carrier_tls as *mut i64,
+            stack_limit: current_stack_limit(),
+            setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
         };
         let saved_fiber_depth = active_fiber_depth();
-        // SAFETY: `holder`, `args`, `results`, `memory`, `domain_poll`, `fuel`, `carrier_tls`,
-        // and `vmctx` are all pinned on the current stack frame for the entire guarded call.
+        // SAFETY: `holder`, `setjmp_table`, `args`, `results`, `memory`, `domain_poll`, `fuel`,
+        // `carrier_tls`, and `vmctx` are all pinned on the current stack frame for the guarded call.
         let faulted = unsafe {
             memory.run_guarded(
                 tramp,
@@ -474,6 +699,9 @@ impl CompiledKernelModule {
             return Err(Trap::IndirectCallType);
         }
         let tramp = self.trampolines[idx];
+        if tramp.is_null() {
+            return Err(Trap::IndirectCallType);
+        }
         let args = [arg0, arg1];
         let mut results = [0i64; 1];
         let f: unsafe extern "C" fn(*const i64, *mut i64, *mut u8, *const c_void, *mut i64) =
@@ -611,6 +839,32 @@ pub enum KernelFiberStep {
     Trapped(Trap),
 }
 
+/// Compute the software stack-overflow low bound for a `run_entry` invocation on the calling stack:
+/// if currently inside a [`KernelFiber`], use that fiber's `stack_low()`, otherwise the OS thread's
+/// `stack_check::thread_limit()`.
+#[inline]
+fn current_stack_limit() -> u64 {
+    #[cfg(fiber_rt)]
+    {
+        let sp = crate::stack_check::stack_pointer();
+        let fiber_low = ACTIVE_FIBERS.with(|s| {
+            let b = s.borrow();
+            let f = b.last()?;
+            // SAFETY: `f.yielder` is live for the active fiber frame on this thread.
+            let low = unsafe { (*f.yielder).stack_low() };
+            if low != 0 && sp >= low && sp <= low.saturating_add(KERNEL_FIBER_STACK_BYTES as u64) {
+                Some(low)
+            } else {
+                None
+            }
+        });
+        if let Some(low) = fiber_low {
+            return low;
+        }
+    }
+    crate::stack_check::thread_limit()
+}
+
 /// Owned migratable native guest fiber over `temen_fiber::Fiber` + stable `Box<KernelVmCtx>`.
 ///
 /// Because `vmctx` has a stable heap address for the fiber's lifetime, any Carrier OS thread can
@@ -622,6 +876,7 @@ pub struct KernelFiber {
     vmctx: *mut KernelVmCtx,
     bridge_holder: *mut KernelBridgeHolder,
     yield_slot: *mut FiberYieldSlot,
+    setjmp_table: *mut KernelSetJmpTable,
     _memory: Arc<KernelMemory>,
     _module: Arc<CompiledKernelModule>,
     started: bool,
@@ -629,7 +884,7 @@ pub struct KernelFiber {
 
 // SAFETY: `Domain::claim_fiber_resume` enforces exclusive single-Carrier access to `KernelFiber`
 // whenever it is running or migrated; `temen_fiber::Fiber` is `Send`, and `vmctx` /
-// `bridge_holder` / `yield_slot` are exclusively owned by this `KernelFiber`.
+// `bridge_holder` / `yield_slot` / `setjmp_table` are exclusively owned by this `KernelFiber`.
 #[cfg(fiber_rt)]
 unsafe impl Send for KernelFiber {}
 
@@ -638,12 +893,13 @@ impl Drop for KernelFiber {
     fn drop(&mut self) {
         // Drop the `Fiber` stack FIRST before freeing the allocations its closure references.
         self.fiber.take();
-        // SAFETY: all three pointers were created via `Box::into_raw` in `try_new` and are no
+        // SAFETY: all four pointers were created via `Box::into_raw` in `try_new` and are no
         // longer aliased once `self.fiber` has been dropped.
         unsafe {
             drop(Box::from_raw(self.vmctx));
             drop(Box::from_raw(self.yield_slot));
             drop(Box::from_raw(self.bridge_holder));
+            drop(Box::from_raw(self.setjmp_table));
         }
     }
 }
@@ -666,19 +922,22 @@ impl KernelFiber {
             return Err(Trap::IndirectCallType);
         }
         let bridge_holder = Box::into_raw(Box::new(KernelBridgeHolder { bridge }));
+        let setjmp_table = Box::into_raw(Box::new(KernelSetJmpTable::new()));
         let vmctx = Box::into_raw(Box::new(KernelVmCtx {
             domain_poll: domain_poll as *const AtomicU64,
             fuel: core::ptr::null_mut(),
             runtime_ctx: bridge_holder as *mut c_void,
             mem_base: memory.base(),
             mem_reserved: memory.reserved(),
-            mem_mapped: memory.mapped(),
+            mem_mapped: memory.mapped_ptr(),
             fn_table: module.fn_table.as_ptr(),
             fn_table_mask: module.fn_table_mask,
             pages: core::ptr::null(),
             got: core::ptr::null(),
             trap_code: AtomicI64::new(0),
             carrier_tls: core::ptr::null_mut(),
+            stack_limit: 0,
+            setjmp_table: setjmp_table as *mut c_void,
         }));
         let yield_slot = Box::into_raw(Box::new(FiberYieldSlot {
             kind: core::cell::Cell::new(YIELD_KIND_NONE),
@@ -709,6 +968,9 @@ impl KernelFiber {
             // SAFETY: `vm_ptr` points into `KernelFiber.vmctx`, which outlives `KernelFiber.fiber`
             // (`Drop` releases `fiber` first) and has fresh `fuel` / `carrier_tls` written by the
             // resuming Carrier before each `resume`.
+            unsafe {
+                (*vm_ptr).stack_limit = y.stack_low();
+            }
             match unsafe { mod_clone.call_fiber_entry(func_idx, vm_ptr, arg0, first_arg as i64) } {
                 Ok(v) => v as u64,
                 Err(t) => {
@@ -719,11 +981,12 @@ impl KernelFiber {
                 }
             }
         }) else {
-            // SAFETY: `fiber` was never created; free the three boxes before returning error.
+            // SAFETY: `fiber` was never created; free the four boxes before returning error.
             unsafe {
                 drop(Box::from_raw(vmctx));
                 drop(Box::from_raw(yield_slot));
                 drop(Box::from_raw(bridge_holder));
+                drop(Box::from_raw(setjmp_table));
             }
             return Err(Trap::FiberFault);
         };
@@ -733,6 +996,7 @@ impl KernelFiber {
             vmctx,
             bridge_holder,
             yield_slot,
+            setjmp_table,
             _memory: memory,
             _module: module,
             started: false,
@@ -967,6 +1231,7 @@ unsafe extern "C" fn krt_cap_call(
     nresults: u32,
 ) {
     let ctx = &*vmctx;
+    let fuel = &mut *ctx.fuel;
     let args = if nargs == 0 {
         &[]
     } else {
@@ -977,7 +1242,7 @@ unsafe extern "C" fn krt_cap_call(
     } else {
         core::slice::from_raw_parts_mut(res_ptr, (nresults as usize).min(MAX_CAP_ARGS))
     };
-    if let Err(t) = bridge_of(ctx).cap_call(handle, type_id, op, args, res) {
+    if let Err(t) = bridge_of(ctx).cap_call(handle, type_id, op, args, res, fuel) {
         ctx.raise_trap(t);
     }
 }
@@ -987,19 +1252,19 @@ unsafe extern "C" fn krt_mem_copy(vmctx: *mut KernelVmCtx, dst: u64, src: u64, l
         return;
     }
     let ctx = &*vmctx;
-    let win =
-        temen_mask::Window::with_mapped(ctx.mem_reserved.trailing_zeros() as u8, ctx.mem_mapped);
+    let mapped = ctx.mapped_bytes();
+    let win = temen_mask::Window::with_mapped(ctx.mem_reserved.trailing_zeros() as u8, mapped);
     if win.span_checked(src, len).is_none()
         || win.span_checked(dst, len).is_none()
-        || src.checked_add(len).is_none_or(|e| e > ctx.mem_mapped)
-        || dst.checked_add(len).is_none_or(|e| e > ctx.mem_mapped)
+        || src.checked_add(len).is_none_or(|e| e > mapped)
+        || dst.checked_add(len).is_none_or(|e| e > mapped)
     {
         ctx.raise_trap(Trap::MemoryFault);
         return;
     }
     let w = crate::Window {
         base: ctx.mem_base,
-        mapped: ctx.mem_mapped,
+        mapped,
         reserved: ctx.mem_reserved.max(mem::page_size() as u64),
         pages: 0,
         page_miss: None,
@@ -1020,17 +1285,15 @@ unsafe extern "C" fn krt_mem_fill(vmctx: *mut KernelVmCtx, dst: u64, val: i32, l
         return;
     }
     let ctx = &*vmctx;
-    let win =
-        temen_mask::Window::with_mapped(ctx.mem_reserved.trailing_zeros() as u8, ctx.mem_mapped);
-    if win.span_checked(dst, len).is_none()
-        || dst.checked_add(len).is_none_or(|e| e > ctx.mem_mapped)
-    {
+    let mapped = ctx.mapped_bytes();
+    let win = temen_mask::Window::with_mapped(ctx.mem_reserved.trailing_zeros() as u8, mapped);
+    if win.span_checked(dst, len).is_none() || dst.checked_add(len).is_none_or(|e| e > mapped) {
         ctx.raise_trap(Trap::MemoryFault);
         return;
     }
     let w = crate::Window {
         base: ctx.mem_base,
-        mapped: ctx.mem_mapped,
+        mapped,
         reserved: ctx.mem_reserved.max(mem::page_size() as u64),
         pages: 0,
         page_miss: None,
@@ -1046,6 +1309,218 @@ unsafe extern "C" fn krt_mem_fill(vmctx: *mut KernelVmCtx, dst: u64, val: i32, l
     }
 }
 
+// ---- Per-Context `setjmp` / `longjmp` table (works across Root, OS threads, and KernelFibers) --
+
+#[cfg(setjmp_rt)]
+mod ksetjmp {
+    use super::*;
+    use std::cell::UnsafeCell;
+    use std::os::raw::c_int;
+
+    extern "C" {
+        fn _longjmp(env: *mut c_void, val: c_int) -> !;
+    }
+
+    static KTOKEN: AtomicU64 = AtomicU64::new(1);
+
+    #[repr(C, align(16))]
+    struct JmpBufCell(UnsafeCell<[u8; 512]>);
+
+    // SAFETY: Each `KernelSetJmpTable` is exclusively owned by a single `KernelVmCtx` (either
+    // stack-local in `run_entry` or migrated exclusively with a `KernelFiber`).
+    unsafe impl Send for JmpBufCell {}
+
+    impl JmpBufCell {
+        fn boxed() -> Box<Self> {
+            Box::new(Self(UnsafeCell::new([0u8; 512])))
+        }
+        fn as_ptr(&self) -> *mut c_void {
+            self.0.get().cast()
+        }
+    }
+
+    thread_local! {
+        static KSCRATCH: Box<JmpBufCell> = JmpBufCell::boxed();
+    }
+
+    struct Checkpoint {
+        token: u64,
+        fp: usize,
+        env: Box<JmpBufCell>,
+    }
+
+    /// Per-Context checkpoint stack for `setjmp`/`longjmp`.
+    pub(super) struct KernelSetJmpTable {
+        slots: Vec<Checkpoint>,
+        live: usize,
+    }
+
+    impl KernelSetJmpTable {
+        pub(super) fn new() -> Self {
+            Self {
+                slots: Vec::new(),
+                live: 0,
+            }
+        }
+
+        fn push(&mut self, token: u64, fp: usize) -> *mut c_void {
+            if self.live == self.slots.len() {
+                self.slots.push(Checkpoint {
+                    token,
+                    fp,
+                    env: JmpBufCell::boxed(),
+                });
+            } else {
+                let c = &mut self.slots[self.live];
+                c.token = token;
+                c.fp = fp;
+            }
+            self.live += 1;
+            self.slots[self.live - 1].env.as_ptr()
+        }
+
+        fn leave(&mut self, fp: usize) {
+            let deeper = self.slots[..self.live]
+                .iter()
+                .rev()
+                .take_while(|c| c.fp <= fp)
+                .count();
+            self.live -= deeper;
+        }
+    }
+
+    unsafe fn guest_store_u64(ctx: &KernelVmCtx, at: u64, val: u64) -> bool {
+        let mapped = ctx.mapped_bytes();
+        let guard = temen_ir::module_null_guard();
+        if (guard > 0 && guard <= mapped && at < guard)
+            || at.checked_add(8).is_none_or(|e| e > mapped)
+            || ctx.mem_base.is_null()
+        {
+            ctx.raise_trap(Trap::MemoryFault);
+            return false;
+        }
+        let w = crate::Window {
+            base: ctx.mem_base,
+            mapped,
+            reserved: ctx.mem_reserved.max(mem::page_size() as u64),
+            pages: 0,
+            page_miss: None,
+            fn_table: ctx.fn_table as *const u8,
+        };
+        let bytes = val.to_le_bytes();
+        let mut acc = mem::Access::Copy {
+            dst: ctx.mem_base.add(at as usize),
+            src: bytes.as_ptr(),
+            len: 8,
+        };
+        let ok = mem::try_access(&w, &mut acc);
+        if !ok {
+            ctx.raise_trap(Trap::MemoryFault);
+        }
+        ok
+    }
+
+    unsafe fn guest_load_u64(ctx: &KernelVmCtx, at: u64) -> Option<u64> {
+        let mapped = ctx.mapped_bytes();
+        let guard = temen_ir::module_null_guard();
+        if (guard > 0 && guard <= mapped && at < guard)
+            || at.checked_add(8).is_none_or(|e| e > mapped)
+            || ctx.mem_base.is_null()
+        {
+            ctx.raise_trap(Trap::MemoryFault);
+            return None;
+        }
+        let w = crate::Window {
+            base: ctx.mem_base,
+            mapped,
+            reserved: ctx.mem_reserved.max(mem::page_size() as u64),
+            pages: 0,
+            page_miss: None,
+            fn_table: ctx.fn_table as *const u8,
+        };
+        let mut bytes = [0u8; 8];
+        let mut acc = mem::Access::Copy {
+            dst: bytes.as_mut_ptr(),
+            src: ctx.mem_base.add(at as usize),
+            len: 8,
+        };
+        if !mem::try_access(&w, &mut acc) {
+            ctx.raise_trap(Trap::MemoryFault);
+            return None;
+        }
+        Some(u64::from_le_bytes(bytes))
+    }
+
+    pub(super) unsafe extern "C" fn krt_setjmp_slot(
+        vmctx: *mut KernelVmCtx,
+        fp: u64,
+        buf: u64,
+    ) -> *mut c_void {
+        let ctx = &*vmctx;
+        let token = KTOKEN.fetch_add(1, Ordering::Relaxed);
+        if !guest_store_u64(ctx, buf, token) {
+            return KSCRATCH.with(|s| s.as_ptr());
+        }
+        if ctx.setjmp_table.is_null() {
+            ctx.raise_trap(Trap::Malformed);
+            return KSCRATCH.with(|s| s.as_ptr());
+        }
+        let tbl = &mut *(ctx.setjmp_table as *mut KernelSetJmpTable);
+        tbl.leave((fp as usize).saturating_sub(1));
+        tbl.push(token, fp as usize)
+    }
+
+    pub(super) unsafe extern "C" fn krt_setjmp_leave(vmctx: *mut KernelVmCtx, fp: u64) {
+        let ctx = &*vmctx;
+        if !ctx.setjmp_table.is_null() {
+            let tbl = &mut *(ctx.setjmp_table as *mut KernelSetJmpTable);
+            tbl.leave(fp as usize);
+        }
+    }
+
+    pub(super) unsafe extern "C" fn krt_longjmp(
+        vmctx: *mut KernelVmCtx,
+        fp: u64,
+        buf: u64,
+        val: c_int,
+    ) {
+        let ctx = &*vmctx;
+        let Some(token) = guest_load_u64(ctx, buf) else {
+            return;
+        };
+        if ctx.setjmp_table.is_null() {
+            ctx.raise_trap(Trap::Malformed);
+            return;
+        }
+        let tbl = &mut *(ctx.setjmp_table as *mut KernelSetJmpTable);
+        let Some(idx) = tbl.slots[..tbl.live].iter().rposition(|c| c.token == token) else {
+            ctx.raise_trap(Trap::Malformed);
+            return;
+        };
+        let target_fp = tbl.slots[idx].fp;
+        if target_fp < fp as usize {
+            ctx.raise_trap(Trap::Malformed);
+            return;
+        }
+        let env = tbl.slots[idx].env.as_ptr();
+        tbl.leave(target_fp.saturating_sub(1));
+        let rv = if val == 0 { 1 } else { val };
+        _longjmp(env, rv);
+    }
+}
+
+#[cfg(not(setjmp_rt))]
+mod ksetjmp {
+    pub(super) struct KernelSetJmpTable;
+    impl KernelSetJmpTable {
+        pub(super) fn new() -> Self {
+            Self
+        }
+    }
+}
+
+use ksetjmp::KernelSetJmpTable;
+
 // ---- Cranelift lowering ------------------------------------------------------------------------
 
 #[inline]
@@ -1055,7 +1530,7 @@ fn clif_ty(t: ValType) -> Result<Type, KernelCompileError> {
         ValType::I64 => Ok(I64),
         ValType::F32 => Ok(F32),
         ValType::F64 => Ok(F64),
-        ValType::V128 => Err(KernelCompileError::Unsupported("v128")),
+        ValType::V128 => Ok(I8X16),
     }
 }
 
@@ -1096,6 +1571,14 @@ struct HostThunks {
     cap_call: FuncId,
     mem_copy: FuncId,
     mem_fill: FuncId,
+    #[cfg(setjmp_rt)]
+    setjmp_slot: FuncId,
+    #[cfg(setjmp_rt)]
+    setjmp_leave: FuncId,
+    #[cfg(setjmp_rt)]
+    longjmp: FuncId,
+    #[cfg(setjmp_rt)]
+    setjmp: FuncId,
 }
 
 struct LocalThunks {
@@ -1111,6 +1594,14 @@ struct LocalThunks {
     cap_call: FuncRef,
     mem_copy: FuncRef,
     mem_fill: FuncRef,
+    #[cfg(setjmp_rt)]
+    setjmp_slot: FuncRef,
+    #[cfg(setjmp_rt)]
+    setjmp_leave: FuncRef,
+    #[cfg(setjmp_rt)]
+    longjmp: FuncRef,
+    #[cfg(setjmp_rt)]
+    setjmp: FuncRef,
 }
 
 /// Compile a verified [`IrModule`] into a [`CompiledKernelModule`] using `bound_mode`.
@@ -1153,6 +1644,16 @@ pub fn compile_kernel_module(
     builder.symbol("krt_cap_call", krt_cap_call as *const u8);
     builder.symbol("krt_mem_copy", krt_mem_copy as *const u8);
     builder.symbol("krt_mem_fill", krt_mem_fill as *const u8);
+    #[cfg(setjmp_rt)]
+    {
+        builder.symbol("krt_setjmp_slot", ksetjmp::krt_setjmp_slot as *const u8);
+        builder.symbol("krt_setjmp_leave", ksetjmp::krt_setjmp_leave as *const u8);
+        builder.symbol("krt_longjmp", ksetjmp::krt_longjmp as *const u8);
+        builder.symbol(
+            "krt_libc_setjmp",
+            crate::setjmp_rt::setjmp_addr() as *const u8,
+        );
+    }
 
     let mut jit = crate::code_ranges::arena_module(builder)
         .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
@@ -1202,6 +1703,14 @@ pub fn compile_kernel_module(
         )?,
         mem_copy: decl_host(&mut jit, "krt_mem_copy", &[I64, I64, I64, I64], &[])?,
         mem_fill: decl_host(&mut jit, "krt_mem_fill", &[I64, I64, I32, I64], &[])?,
+        #[cfg(setjmp_rt)]
+        setjmp_slot: decl_host(&mut jit, "krt_setjmp_slot", &[I64, I64, I64], &[I64])?,
+        #[cfg(setjmp_rt)]
+        setjmp_leave: decl_host(&mut jit, "krt_setjmp_leave", &[I64, I64], &[])?,
+        #[cfg(setjmp_rt)]
+        longjmp: decl_host(&mut jit, "krt_longjmp", &[I64, I64, I64, I32], &[])?,
+        #[cfg(setjmp_rt)]
+        setjmp: decl_host(&mut jit, "krt_libc_setjmp", &[I64], &[I32])?,
     };
 
     // Declare all guest functions with `CallConv::Tail` and hidden param 0 = `vmctx: I64`.
@@ -1260,6 +1769,14 @@ pub fn compile_kernel_module(
             cap_call: jit.declare_func_in_func(host.cap_call, &mut ctx.func),
             mem_copy: jit.declare_func_in_func(host.mem_copy, &mut ctx.func),
             mem_fill: jit.declare_func_in_func(host.mem_fill, &mut ctx.func),
+            #[cfg(setjmp_rt)]
+            setjmp_slot: jit.declare_func_in_func(host.setjmp_slot, &mut ctx.func),
+            #[cfg(setjmp_rt)]
+            setjmp_leave: jit.declare_func_in_func(host.setjmp_leave, &mut ctx.func),
+            #[cfg(setjmp_rt)]
+            longjmp: jit.declare_func_in_func(host.longjmp, &mut ctx.func),
+            #[cfg(setjmp_rt)]
+            setjmp: jit.declare_func_in_func(host.setjmp, &mut ctx.func),
         };
         let local_funcs: Vec<FuncRef> = func_ids
             .iter()
@@ -1281,10 +1798,16 @@ pub fn compile_kernel_module(
             .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
     }
 
-    // Build C-ABI entry trampolines matching `mem::Entry` for each function so `run_guarded` can
-    // enter any function cleanly.
-    let mut tramp_ids: Vec<FuncId> = Vec::with_capacity(m.funcs.len());
+    // Build C-ABI entry trampolines matching `mem::Entry` for each scalar-signature function so
+    // `run_guarded` can enter any function cleanly. Functions with `v128` params/results are
+    // internal-only (callable via `call` / `call.dyn` / tail calls; `run_entry` returns
+    // `Trap::IndirectCallType`).
+    let mut tramp_ids: Vec<Option<FuncId>> = Vec::with_capacity(m.funcs.len());
     for (idx, f) in m.funcs.iter().enumerate() {
+        if f.params.contains(&ValType::V128) || f.results.contains(&ValType::V128) {
+            tramp_ids.push(None);
+            continue;
+        }
         let mut sig = Signature::new(c_cc);
         for _ in 0..5 {
             sig.params.push(AbiParam::new(I64));
@@ -1344,7 +1867,7 @@ pub fn compile_kernel_module(
         }
         jit.define_function(tid, &mut ctx)
             .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
-        tramp_ids.push(tid);
+        tramp_ids.push(Some(tid));
     }
 
     jit.finalize_definitions()
@@ -1368,7 +1891,7 @@ pub fn compile_kernel_module(
     }
     let trampolines: Vec<*const u8> = tramp_ids
         .iter()
-        .map(|&id| jit.get_finalized_function(id))
+        .map(|id| id.map_or(core::ptr::null(), |tid| jit.get_finalized_function(tid)))
         .collect();
     let initial_data = m
         .data
@@ -1407,6 +1930,12 @@ struct LowerCtx<'a> {
     /// `BoundMode::DynamicVmCtx`, keyed by `need = width + offset`.
     dyn_limits: std::collections::HashMap<u64, Variable>,
     poll_ptr: Variable,
+    /// Frame pointer variable for functions using `setjmp`/`longjmp`.
+    #[cfg_attr(not(setjmp_rt), allow(dead_code))]
+    fp_var: Option<Variable>,
+    /// True when the function contains `Inst::SetJmp`, so every exit drops this frame's checkpoints.
+    #[cfg_attr(not(setjmp_rt), allow(dead_code))]
+    setjmp_leave: bool,
     trap_blk: ClifBlock,
     unwind_blk: ClifBlock,
 }
@@ -1427,6 +1956,7 @@ fn collect_mem_needs(f: &Func) -> Vec<u64> {
             match inst {
                 Inst::Load { op, offset, .. } => add(*offset, op.info().2),
                 Inst::Store { op, offset, .. } => add(*offset, op.info().2),
+                Inst::V128Load { offset, .. } | Inst::V128Store { offset, .. } => add(*offset, 16),
                 Inst::AtomicLoad { ty, offset, .. }
                 | Inst::AtomicStore { ty, offset, .. }
                 | Inst::AtomicRmw { ty, offset, .. }
@@ -1451,6 +1981,18 @@ fn lower_func(
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), KernelCompileError> {
+    let has_setjmp = f
+        .blocks
+        .iter()
+        .any(|blk| blk.insts.iter().any(|i| matches!(i, Inst::SetJmp { .. })));
+    let uses_setjmp = has_setjmp
+        || f.blocks
+            .iter()
+            .any(|blk| blk.insts.iter().any(|i| matches!(i, Inst::LongJmp { .. })));
+    if uses_setjmp && !cfg!(setjmp_rt) {
+        return Err(KernelCompileError::Unsupported("setjmp"));
+    }
+
     let ret_tys: Vec<Type> = f
         .results
         .iter()
@@ -1468,6 +2010,7 @@ fn lower_func(
     let mem_base_var = b.declare_var(I64);
     let mem_guard_var = b.declare_var(I64);
     let poll_ptr_var = b.declare_var(I64);
+    let fp_var = uses_setjmp.then(|| b.declare_var(I64));
 
     // Pre-create one CLIF block per IR block, plus dedicated trap/unwind blocks.
     let entry_setup = b.create_block();
@@ -1485,13 +2028,39 @@ fn lower_func(
     b.append_block_param(trap_blk, I64);
     let unwind_blk = b.create_block();
 
-    // Entry setup block: load vmctx, mem_base, mem_reserved, mem_guard, poll_ptr, and hoist each
-    // distinct `DynamicVmCtx` exclusive limit `usub_sat(mem_reserved, need - 1)` once.
+    // Entry setup block: load vmctx, check stack limit before any host call, then load mem_base,
+    // mem_reserved, mem_guard, poll_ptr, and hoist each distinct `DynamicVmCtx` exclusive limit.
     b.switch_to_block(entry_setup);
     b.seal_block(entry_setup);
     let entry_params: Vec<Value> = b.block_params(entry_setup).to_vec();
     let vmctx_val = entry_params[0];
     b.def_var(vmctx_var, vmctx_val);
+
+    // Always-on software stack-overflow check (STACK_GUARD.md): runs before any host call or
+    // safepoint so unbounded recursion traps `Trap::StackOverflow` cleanly on both thread and
+    // fiber stacks.
+    {
+        let limit = b
+            .ins()
+            .load(I64, MemFlags::trusted(), vmctx_val, OFF_STACK_LIMIT);
+        let sp = b.ins().get_stack_pointer(I64);
+        let guard = b.ins().iadd_imm(sp, -(crate::stack_check::RED_ZONE as i64));
+        let ov = b.ins().icmp(IntCC::UnsignedLessThan, guard, limit);
+        let stack_ov = b.create_block();
+        let stack_ok = b.create_block();
+        b.ins().brif(ov, stack_ov, &[], stack_ok, &[]);
+        b.switch_to_block(stack_ov);
+        b.set_cold_block(stack_ov);
+        let tc = b.ins().iconst(I64, Trap::StackOverflow.code());
+        b.ins().jump(trap_blk, &[BlockArg::Value(tc)]);
+        b.switch_to_block(stack_ok);
+    }
+
+    if let Some(fv) = fp_var {
+        let fp = b.ins().get_frame_pointer(I64);
+        b.def_var(fv, fp);
+    }
+
     let poll_ptr = b
         .ins()
         .load(I64, MemFlags::trusted(), vmctx_val, OFF_DOMAIN_POLL);
@@ -1545,6 +2114,8 @@ fn lower_func(
         mem_guard: mem_guard_var,
         dyn_limits,
         poll_ptr: poll_ptr_var,
+        fp_var,
+        setjmp_leave: has_setjmp,
         trap_blk,
         unwind_blk,
     };
@@ -1562,12 +2133,11 @@ fn lower_func(
     // Track per-block SSA values as Variables so captures from any dominating ancestor block work
     // seamlessly across CFG diamonds and loops.
     let mut block_vars: Vec<Vec<Variable>> = Vec::with_capacity(f.blocks.len());
-    for (bi, blk) in f.blocks.iter().enumerate() {
+    for (bi, _blk) in f.blocks.iter().enumerate() {
         let mut vars = Vec::with_capacity(val_types[bi].len());
         for &vt in &val_types[bi] {
             vars.push(b.declare_var(clif_ty(vt)?));
         }
-        let _ = blk;
         block_vars.push(vars);
     }
 
@@ -1587,7 +2157,14 @@ fn lower_func(
         }
 
         let mut next_slot = vals.len();
-        for inst in &blk.insts {
+        for (inst_idx, inst) in blk.insts.iter().enumerate() {
+            if let Inst::SetJmp { buf } = inst {
+                let r = emit_setjmp(&mut b, &lctx, f, bi, inst_idx, *buf, &mut vals, &block_vars)?;
+                b.def_var(block_vars[bi][next_slot], r);
+                vals.push(r);
+                next_slot += 1;
+                continue;
+            }
             let produced = lower_inst(&mut b, &lctx, inst, &vals)?;
             for v in produced {
                 b.def_var(block_vars[bi][next_slot], v);
@@ -1609,6 +2186,7 @@ fn lower_func(
 
     b.switch_to_block(unwind_blk);
     b.set_cold_block(unwind_blk);
+    emit_setjmp_leave(&mut b, &lctx);
     let zeros: Vec<Value> = ret_tys.iter().map(|&t| zero_val(&mut b, t)).collect();
     b.ins().return_(&zeros);
 
@@ -1617,13 +2195,196 @@ fn lower_func(
     Ok(())
 }
 
+/// Drop this frame's `setjmp` checkpoints before returning, tail-calling, or unwinding.
+fn emit_setjmp_leave(b: &mut FunctionBuilder, lctx: &LowerCtx) {
+    #[cfg(setjmp_rt)]
+    {
+        if lctx.setjmp_leave {
+            if let Some(fv) = lctx.fp_var {
+                let vm = b.use_var(lctx.vmctx);
+                let fp = b.use_var(fv);
+                b.ins().call(lctx.thunks.setjmp_leave, &[vm, fp]);
+            }
+        }
+    }
+    #[cfg(not(setjmp_rt))]
+    {
+        let _ = (b, lctx);
+    }
+}
+
+/// Emit `Inst::SetJmp` with `#2537`/`#2652` explicit stack-slot laundering of every live IR value,
+/// ancestor capture variable, and context variable across the inline `_setjmp(slot)` call.
+#[allow(clippy::too_many_arguments)]
+fn emit_setjmp(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    f: &Func,
+    bi: usize,
+    inst_idx: usize,
+    buf: ValIdx,
+    vals: &mut [Value],
+    block_vars: &[Vec<Variable>],
+) -> Result<Value, KernelCompileError> {
+    #[cfg(not(setjmp_rt))]
+    {
+        let _ = (b, lctx, f, bi, inst_idx, buf, vals, block_vars);
+        Err(KernelCompileError::Unsupported("setjmp"))
+    }
+    #[cfg(setjmp_rt)]
+    {
+        const STRIDE: usize = 16; // 16-byte aligned so v128 values fit natively.
+        let bufv = vals[buf as usize];
+        let blk = &f.blocks[bi];
+
+        // 1. Collect live local values in `blk` (used after `inst_idx` or captured by any block).
+        let mut live_local = std::collections::BTreeSet::new();
+        let defined = vals.len();
+        let mut note = |v: &u32| {
+            let i = *v as usize;
+            if i < defined {
+                live_local.insert(i);
+            }
+        };
+        for inst in &blk.insts[inst_idx + 1..] {
+            inst.for_each_operand(&mut note);
+        }
+        blk.term.for_each_operand(&mut note);
+        for other in &f.blocks {
+            for &(ab, av) in &other.captures {
+                if ab as usize == bi && (av as usize) < defined {
+                    live_local.insert(av as usize);
+                }
+            }
+        }
+
+        // 2. Collect strict ancestors of `bi` so we can launder ancestor `block_vars` captured by
+        //    any block dominated by `bi`.
+        let mut strict_ancestors = std::collections::BTreeSet::new();
+        {
+            let mut cur = bi;
+            while cur != 0 {
+                let p = f.blocks[cur].parent as usize;
+                strict_ancestors.insert(p);
+                cur = p;
+            }
+        }
+        let mut live_anc_vars: Vec<Variable> = Vec::new();
+        let mut seen_anc = std::collections::BTreeSet::new();
+        for (other_i, other) in f.blocks.iter().enumerate() {
+            // Check if `bi` dominates `other_i`.
+            let mut dom = false;
+            let mut cur = other_i;
+            loop {
+                if cur == bi {
+                    dom = true;
+                    break;
+                }
+                if cur == 0 {
+                    break;
+                }
+                cur = f.blocks[cur].parent as usize;
+            }
+            if !dom {
+                continue;
+            }
+            for &(ab, av) in &other.captures {
+                let abu = ab as usize;
+                if strict_ancestors.contains(&abu) && seen_anc.insert((abu, av as usize)) {
+                    live_anc_vars.push(block_vars[abu][av as usize]);
+                }
+            }
+        }
+
+        // 3. Collect LowerCtx variables (including hoisted `DynamicVmCtx` limits and `fp_var`).
+        let mut ctx_vars = vec![lctx.vmctx, lctx.mem_base, lctx.mem_guard, lctx.poll_ptr];
+        if let Some(fv) = lctx.fp_var {
+            ctx_vars.push(fv);
+        }
+        let mut lim_keys: Vec<u64> = lctx.dyn_limits.keys().copied().collect();
+        lim_keys.sort_unstable();
+        for k in lim_keys {
+            ctx_vars.push(lctx.dyn_limits[&k]);
+        }
+
+        let local_list: Vec<(usize, Type)> = live_local
+            .into_iter()
+            .map(|i| (i, b.func.dfg.value_type(vals[i])))
+            .collect();
+        let mut anc_saved: Vec<(Variable, Type, Value)> = Vec::with_capacity(live_anc_vars.len());
+        for var in live_anc_vars {
+            let v = b.use_var(var);
+            anc_saved.push((var, b.func.dfg.value_type(v), v));
+        }
+        let mut ctx_saved: Vec<(Variable, Type, Value)> = Vec::with_capacity(ctx_vars.len());
+        for var in ctx_vars {
+            let v = b.use_var(var);
+            ctx_saved.push((var, b.func.dfg.value_type(v), v));
+        }
+
+        let total = local_list.len() + anc_saved.len() + ctx_saved.len();
+        let slot = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (total * STRIDE) as u32,
+            4,
+        ));
+        let mut k = 0usize;
+        for &(i, _) in &local_list {
+            b.ins().stack_store(vals[i], slot, (k * STRIDE) as i32);
+            k += 1;
+        }
+        for &(_, _, v) in &anc_saved {
+            b.ins().stack_store(v, slot, (k * STRIDE) as i32);
+            k += 1;
+        }
+        for &(_, _, v) in &ctx_saved {
+            b.ins().stack_store(v, slot, (k * STRIDE) as i32);
+            k += 1;
+        }
+
+        // 4. Allocate checkpoint slot and call libc `_setjmp` inline in this guest frame.
+        let vm = b.use_var(lctx.vmctx);
+        let fp = b.use_var(lctx.fp_var.expect("fp_var for SetJmp"));
+        let c1 = b.ins().call(lctx.thunks.setjmp_slot, &[vm, fp, bufv]);
+        let jbuf = b.inst_results(c1)[0];
+        let c2 = b.ins().call(lctx.thunks.setjmp, &[jbuf]);
+        let r = b.inst_results(c2)[0];
+
+        // 5. Reload all laundered values and redefine SSA Variables before reading vmctx trap.
+        let mut k = 0usize;
+        for &(i, ty) in &local_list {
+            let v = b.ins().stack_load(ty, slot, (k * STRIDE) as i32);
+            vals[i] = v;
+            b.def_var(block_vars[bi][i], v);
+            k += 1;
+        }
+        for &(var, ty, _) in &anc_saved {
+            let v = b.ins().stack_load(ty, slot, (k * STRIDE) as i32);
+            b.def_var(var, v);
+            k += 1;
+        }
+        for &(var, ty, _) in &ctx_saved {
+            let v = b.ins().stack_load(ty, slot, (k * STRIDE) as i32);
+            b.def_var(var, v);
+            k += 1;
+        }
+
+        emit_check_trap(b, lctx);
+        Ok(r)
+    }
+}
+
 fn zero_val(b: &mut FunctionBuilder, ty: Type) -> Value {
-    match ty {
-        I32 => b.ins().iconst(I32, 0),
-        I64 => b.ins().iconst(I64, 0),
-        F32 => b.ins().f32const(0.0),
-        F64 => b.ins().f64const(0.0),
-        _ => b.ins().iconst(ty, 0),
+    if ty == F32 {
+        b.ins().f32const(0.0)
+    } else if ty == F64 {
+        b.ins().f64const(0.0)
+    } else if ty.is_vector() {
+        let bytes = vec![0u8; ty.bytes() as usize];
+        let zc = b.func.dfg.constants.insert(ConstantData::from(&bytes[..]));
+        b.ins().vconst(ty, zc)
+    } else {
+        b.ins().iconst(ty, 0)
     }
 }
 
@@ -1947,28 +2708,10 @@ fn lower_inst(
             a,
             b: bv,
         } => {
-            let r = match op {
-                FBinOp::Add => b.ins().fadd(v(*a), v(*bv)),
-                FBinOp::Sub => b.ins().fsub(v(*a), v(*bv)),
-                FBinOp::Mul => b.ins().fmul(v(*a), v(*bv)),
-                FBinOp::Div => b.ins().fdiv(v(*a), v(*bv)),
-                FBinOp::Min => b.ins().fmin(v(*a), v(*bv)),
-                FBinOp::Max => b.ins().fmax(v(*a), v(*bv)),
-                FBinOp::Copysign => b.ins().fcopysign(v(*a), v(*bv)),
-            };
-            vec![r]
+            vec![crate::float_bin(b, *op, v(*a), v(*bv))]
         }
         Inst::FUn { ty: _, op, a } => {
-            let r = match op {
-                FUnOp::Abs => b.ins().fabs(v(*a)),
-                FUnOp::Neg => b.ins().fneg(v(*a)),
-                FUnOp::Sqrt => b.ins().sqrt(v(*a)),
-                FUnOp::Ceil => b.ins().ceil(v(*a)),
-                FUnOp::Floor => b.ins().floor(v(*a)),
-                FUnOp::Trunc => b.ins().trunc(v(*a)),
-                FUnOp::Nearest => b.ins().nearest(v(*a)),
-            };
-            vec![r]
+            vec![crate::float_un(b, *op, v(*a))]
         }
         Inst::Fma { ty: _, a, b: bv, c } => {
             vec![b.ins().fma(v(*a), v(*bv), v(*c))]
@@ -2351,7 +3094,476 @@ fn lower_inst(
             res
         }
 
-        _ => return Err(KernelCompileError::Unsupported("stage2-or-simd-op")),
+        // ---- `longjmp` (`setjmp` is handled directly in `lower_func` for stack-slot laundering) --
+        Inst::LongJmp { buf, val } => {
+            #[cfg(not(setjmp_rt))]
+            {
+                let _ = (buf, val);
+                return Err(KernelCompileError::Unsupported("setjmp"));
+            }
+            #[cfg(setjmp_rt)]
+            {
+                let vm = b.use_var(lctx.vmctx);
+                let fp = b.use_var(lctx.fp_var.expect("fp_var for LongJmp"));
+                b.ins()
+                    .call(lctx.thunks.longjmp, &[vm, fp, v(*buf), v(*val)]);
+                emit_check_trap(b, lctx);
+                vec![]
+            }
+        }
+
+        // ---- §17 SIMD (`v128` — all 34 ops, reusing `crate::vec_ty`/`vcast`/`float_bin`) ----
+        Inst::ConstV128(bytes) => {
+            let c = b.func.dfg.constants.insert(ConstantData::from(&bytes[..]));
+            vec![b.ins().vconst(I8X16, c)]
+        }
+        Inst::V128Load { addr, offset, .. } => {
+            let phys = emit_confine(b, lctx, v(*addr), *offset, 16);
+            vec![b.ins().load(I8X16, mem_flags(), phys, 0)]
+        }
+        Inst::V128Store {
+            addr,
+            value,
+            offset,
+            ..
+        } => {
+            let phys = emit_confine(b, lctx, v(*addr), *offset, 16);
+            b.ins().store(mem_flags(), v(*value), phys, 0);
+            vec![]
+        }
+        Inst::Splat { shape, a } => {
+            let s = v(*a);
+            let lane = crate::lane_clif(*shape);
+            let s = if b.func.dfg.value_type(s) == lane {
+                s
+            } else if lane == I8 || lane == I16 {
+                b.ins().ireduce(lane, s)
+            } else {
+                s
+            };
+            let rv = b.ins().splat(crate::vec_ty(*shape), s);
+            vec![crate::vcast(b, rv, I8X16)]
+        }
+        Inst::ExtractLane {
+            shape,
+            lane,
+            signed,
+            a,
+        } => {
+            let xv = crate::vcast(b, v(*a), crate::vec_ty(*shape));
+            let raw = b.ins().extractlane(xv, *lane);
+            let r = match shape {
+                VShape::I8x16 | VShape::I16x8 => {
+                    if *signed {
+                        b.ins().sextend(I32, raw)
+                    } else {
+                        b.ins().uextend(I32, raw)
+                    }
+                }
+                _ => raw,
+            };
+            vec![r]
+        }
+        Inst::ReplaceLane {
+            shape,
+            lane,
+            a,
+            b: rb,
+        } => {
+            let xv = crate::vcast(b, v(*a), crate::vec_ty(*shape));
+            let s = v(*rb);
+            let lty = crate::lane_clif(*shape);
+            let s = if b.func.dfg.value_type(s) == lty {
+                s
+            } else if lty == I8 || lty == I16 {
+                b.ins().ireduce(lty, s)
+            } else {
+                s
+            };
+            let r = b.ins().insertlane(xv, s, *lane);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VIntBin {
+            shape,
+            op,
+            a,
+            b: rb,
+        } => {
+            let ty = crate::vec_ty(*shape);
+            let x = crate::vcast(b, v(*a), ty);
+            let y = crate::vcast(b, v(*rb), ty);
+            let r = match op {
+                VIntBinOp::Add => b.ins().iadd(x, y),
+                VIntBinOp::Sub => b.ins().isub(x, y),
+                VIntBinOp::Mul if *shape == VShape::I8x16 => {
+                    let (xl, yl) = (b.ins().uwiden_low(x), b.ins().uwiden_low(y));
+                    let (xh, yh) = (b.ins().uwiden_high(x), b.ins().uwiden_high(y));
+                    let pl = b.ins().imul(xl, yl);
+                    let ph = b.ins().imul(xh, yh);
+                    let m = b.ins().iconst(I16, 0x00ff);
+                    let mask = b.ins().splat(I16X8, m);
+                    let pl = b.ins().band(pl, mask);
+                    let ph = b.ins().band(ph, mask);
+                    b.ins().unarrow(pl, ph)
+                }
+                VIntBinOp::Mul => b.ins().imul(x, y),
+                VIntBinOp::MinS if *shape == VShape::I64x2 => {
+                    let m = b.ins().icmp(IntCC::SignedLessThan, x, y);
+                    b.ins().bitselect(m, x, y)
+                }
+                VIntBinOp::MinU if *shape == VShape::I64x2 => {
+                    let m = b.ins().icmp(IntCC::UnsignedLessThan, x, y);
+                    b.ins().bitselect(m, x, y)
+                }
+                VIntBinOp::MaxS if *shape == VShape::I64x2 => {
+                    let m = b.ins().icmp(IntCC::SignedGreaterThan, x, y);
+                    b.ins().bitselect(m, x, y)
+                }
+                VIntBinOp::MaxU if *shape == VShape::I64x2 => {
+                    let m = b.ins().icmp(IntCC::UnsignedGreaterThan, x, y);
+                    b.ins().bitselect(m, x, y)
+                }
+                VIntBinOp::MinS => b.ins().smin(x, y),
+                VIntBinOp::MinU => b.ins().umin(x, y),
+                VIntBinOp::MaxS => b.ins().smax(x, y),
+                VIntBinOp::MaxU => b.ins().umax(x, y),
+            };
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VIntCmp {
+            shape,
+            op,
+            a,
+            b: rb,
+        } => {
+            let ty = crate::vec_ty(*shape);
+            let x = crate::vcast(b, v(*a), ty);
+            let y = crate::vcast(b, v(*rb), ty);
+            let cc = match op {
+                VICmpOp::Eq => IntCC::Equal,
+                VICmpOp::Ne => IntCC::NotEqual,
+                VICmpOp::LtS => IntCC::SignedLessThan,
+                VICmpOp::LtU => IntCC::UnsignedLessThan,
+                VICmpOp::GtS => IntCC::SignedGreaterThan,
+                VICmpOp::GtU => IntCC::UnsignedGreaterThan,
+                VICmpOp::LeS => IntCC::SignedLessThanOrEqual,
+                VICmpOp::LeU => IntCC::UnsignedLessThanOrEqual,
+                VICmpOp::GeS => IntCC::SignedGreaterThanOrEqual,
+                VICmpOp::GeU => IntCC::UnsignedGreaterThanOrEqual,
+            };
+            let r = b.ins().icmp(cc, x, y);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VShift { shape, op, a, amt } => {
+            let ty = crate::vec_ty(*shape);
+            let x = crate::vcast(b, v(*a), ty);
+            let bits = (shape.lane_bytes() * 8) as i64;
+            let sh = b.ins().band_imm(v(*amt), bits - 1);
+            let r = match op {
+                VShiftOp::Shl => b.ins().ishl(x, sh),
+                VShiftOp::ShrU => b.ins().ushr(x, sh),
+                VShiftOp::ShrS => b.ins().sshr(x, sh),
+            };
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VIntUn { shape, op, a } => {
+            let ty = crate::vec_ty(*shape);
+            let x = crate::vcast(b, v(*a), ty);
+            let r = match op {
+                VIntUnOp::Abs => b.ins().iabs(x),
+                VIntUnOp::Neg => b.ins().ineg(x),
+            };
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VPopcnt { a } => vec![b.ins().popcnt(v(*a))],
+        Inst::VAvgr { shape, a, b: rb } => {
+            let ty = crate::vec_ty(*shape);
+            let x = crate::vcast(b, v(*a), ty);
+            let y = crate::vcast(b, v(*rb), ty);
+            let r = b.ins().avg_round(x, y);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VDot { a, b: rb } => {
+            let x = crate::vcast(b, v(*a), I16X8);
+            let y = crate::vcast(b, v(*rb), I16X8);
+            let xl = b.ins().swiden_low(x);
+            let xh = b.ins().swiden_high(x);
+            let yl = b.ins().swiden_low(y);
+            let yh = b.ins().swiden_high(y);
+            let pl = b.ins().imul(xl, yl);
+            let ph = b.ins().imul(xh, yh);
+            let r = b.ins().iadd_pairwise(pl, ph);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VDotI8 { a, b: rb } => {
+            let x = crate::vcast(b, v(*a), I8X16);
+            let y = crate::vcast(b, v(*rb), I8X16);
+            let xl = b.ins().swiden_low(x);
+            let xh = b.ins().swiden_high(x);
+            let yl = b.ins().swiden_low(y);
+            let yh = b.ins().swiden_high(y);
+            let pl = b.ins().imul(xl, yl);
+            let ph = b.ins().imul(xh, yh);
+            let r = b.ins().iadd_pairwise(pl, ph);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VExtMul {
+            shape,
+            op,
+            a,
+            b: rb,
+        } => {
+            let (low, signed) = op.parts();
+            let src = crate::vec_ty(
+                shape
+                    .narrower()
+                    .expect("verifier ensures a narrower source"),
+            );
+            let x = crate::vcast(b, v(*a), src);
+            let y = crate::vcast(b, v(*rb), src);
+            let (wx, wy) = match (low, signed) {
+                (true, true) => (b.ins().swiden_low(x), b.ins().swiden_low(y)),
+                (false, true) => (b.ins().swiden_high(x), b.ins().swiden_high(y)),
+                (true, false) => (b.ins().uwiden_low(x), b.ins().uwiden_low(y)),
+                (false, false) => (b.ins().uwiden_high(x), b.ins().uwiden_high(y)),
+            };
+            let r = b.ins().imul(wx, wy);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VExtAddPairwise { shape, signed, a } => {
+            let src = crate::vec_ty(
+                shape
+                    .narrower()
+                    .expect("verifier ensures a narrower source"),
+            );
+            let x = crate::vcast(b, v(*a), src);
+            let (lo, hi) = if *signed {
+                (b.ins().swiden_low(x), b.ins().swiden_high(x))
+            } else {
+                (b.ins().uwiden_low(x), b.ins().uwiden_high(x))
+            };
+            let r = b.ins().iadd_pairwise(lo, hi);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VQ15MulrSat { a, b: rb } => {
+            let x = crate::vcast(b, v(*a), I16X8);
+            let y = crate::vcast(b, v(*rb), I16X8);
+            let r = b.ins().sqmul_round_sat(x, y);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VFma {
+            shape,
+            neg,
+            a,
+            b: rb,
+            c,
+        } => {
+            let ty = crate::vec_ty(*shape);
+            let xa = crate::vcast(b, v(*a), ty);
+            let x = if *neg { b.ins().fneg(xa) } else { xa };
+            let y = crate::vcast(b, v(*rb), ty);
+            let z = crate::vcast(b, v(*c), ty);
+            let r = b.ins().fma(x, y, z);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VSatBin {
+            shape,
+            op,
+            a,
+            b: rb,
+        } => {
+            let ty = crate::vec_ty(*shape);
+            let x = crate::vcast(b, v(*a), ty);
+            let y = crate::vcast(b, v(*rb), ty);
+            let r = match op {
+                VSatBinOp::AddS => b.ins().sadd_sat(x, y),
+                VSatBinOp::AddU => b.ins().uadd_sat(x, y),
+                VSatBinOp::SubS => b.ins().ssub_sat(x, y),
+                VSatBinOp::SubU => b.ins().usub_sat(x, y),
+            };
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VWiden { shape, op, a } => {
+            let src_ty =
+                crate::vec_ty(shape.narrower().expect("verifier ensures a narrower shape"));
+            let x = crate::vcast(b, v(*a), src_ty);
+            let (low, signed) = op.parts();
+            let r = match (low, signed) {
+                (true, true) => b.ins().swiden_low(x),
+                (false, true) => b.ins().swiden_high(x),
+                (true, false) => b.ins().uwiden_low(x),
+                (false, false) => b.ins().uwiden_high(x),
+            };
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VNarrow {
+            shape,
+            op,
+            a,
+            b: rb,
+        } => {
+            let src_ty = crate::vec_ty(shape.wider().expect("verifier ensures a wider source"));
+            let x = crate::vcast(b, v(*a), src_ty);
+            let y = crate::vcast(b, v(*rb), src_ty);
+            let r = match op {
+                VNarrowOp::S => b.ins().snarrow(x, y),
+                VNarrowOp::U => b.ins().unarrow(x, y),
+            };
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VConvert { op, a } => {
+            let raw = v(*a);
+            let r = match op {
+                VCvtOp::F32x4ConvertI32x4S => {
+                    let x = crate::vcast(b, raw, I32X4);
+                    b.ins().fcvt_from_sint(F32X4, x)
+                }
+                VCvtOp::F32x4ConvertI32x4U => {
+                    let x = crate::vcast(b, raw, I32X4);
+                    b.ins().fcvt_from_uint(F32X4, x)
+                }
+                VCvtOp::I32x4TruncSatF32x4S => {
+                    let x = crate::vcast(b, raw, F32X4);
+                    b.ins().fcvt_to_sint_sat(I32X4, x)
+                }
+                VCvtOp::I32x4TruncSatF32x4U => {
+                    let x = crate::vcast(b, raw, F32X4);
+                    b.ins().fcvt_to_uint_sat(I32X4, x)
+                }
+                VCvtOp::F32x4DemoteF64x2Zero => {
+                    let x = crate::vcast(b, raw, F64X2);
+                    b.ins().fvdemote(x)
+                }
+                VCvtOp::F64x2PromoteLowF32x4 => {
+                    let x = crate::vcast(b, raw, F32X4);
+                    b.ins().fvpromote_low(x)
+                }
+                VCvtOp::F64x2ConvertLowI32x4S => {
+                    let x = crate::vcast(b, raw, I32X4);
+                    let w = b.ins().swiden_low(x);
+                    b.ins().fcvt_from_sint(F64X2, w)
+                }
+                VCvtOp::F64x2ConvertLowI32x4U => {
+                    let x = crate::vcast(b, raw, I32X4);
+                    let w = b.ins().uwiden_low(x);
+                    b.ins().fcvt_from_uint(F64X2, w)
+                }
+                VCvtOp::I32x4TruncSatF64x2SZero => {
+                    let x = crate::vcast(b, raw, F64X2);
+                    let conv = b.ins().fcvt_to_sint_sat(I64X2, x);
+                    let zc = b
+                        .func
+                        .dfg
+                        .constants
+                        .insert(ConstantData::from(&[0u8; 16][..]));
+                    let zero = b.ins().vconst(I64X2, zc);
+                    b.ins().snarrow(conv, zero)
+                }
+                VCvtOp::I32x4TruncSatF64x2UZero => {
+                    let x = crate::vcast(b, raw, F64X2);
+                    let conv = b.ins().fcvt_to_uint_sat(I64X2, x);
+                    let zc = b
+                        .func
+                        .dfg
+                        .constants
+                        .insert(ConstantData::from(&[0u8; 16][..]));
+                    let zero = b.ins().vconst(I64X2, zc);
+                    b.ins().uunarrow(conv, zero)
+                }
+            };
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VAnyTrue { a } => {
+            let t = b.ins().vany_true(v(*a));
+            vec![b.ins().uextend(I32, t)]
+        }
+        Inst::VAllTrue { shape, a } => {
+            let x = crate::vcast(b, v(*a), crate::vec_ty(*shape));
+            let t = b.ins().vall_true(x);
+            vec![b.ins().uextend(I32, t)]
+        }
+        Inst::VBitmask { shape, a } => {
+            let x = crate::vcast(b, v(*a), crate::vec_ty(*shape));
+            vec![b.ins().vhigh_bits(I32, x)]
+        }
+        Inst::VFloatCmp {
+            shape,
+            op,
+            a,
+            b: rb,
+        } => {
+            let ty = crate::vec_ty(*shape);
+            let x = crate::vcast(b, v(*a), ty);
+            let y = crate::vcast(b, v(*rb), ty);
+            let cc = match op {
+                VFCmpOp::Eq => FloatCC::Equal,
+                VFCmpOp::Ne => FloatCC::NotEqual,
+                VFCmpOp::Lt => FloatCC::LessThan,
+                VFCmpOp::Gt => FloatCC::GreaterThan,
+                VFCmpOp::Le => FloatCC::LessThanOrEqual,
+                VFCmpOp::Ge => FloatCC::GreaterThanOrEqual,
+            };
+            let r = b.ins().fcmp(cc, x, y);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VFloatBin {
+            shape,
+            op,
+            a,
+            b: rb,
+        } => {
+            let ty = crate::vec_ty(*shape);
+            let x = crate::vcast(b, v(*a), ty);
+            let y = crate::vcast(b, v(*rb), ty);
+            let r = crate::float_bin(b, crate::vf_bin(*op), x, y);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VFloatUn { shape, op, a } => {
+            let ty = crate::vec_ty(*shape);
+            let x = crate::vcast(b, v(*a), ty);
+            let r = crate::float_un(b, crate::vf_un(*op), x);
+            vec![crate::vcast(b, r, I8X16)]
+        }
+        Inst::VPMinMax {
+            shape,
+            op,
+            a,
+            b: rb,
+        } => {
+            let ty = crate::vec_ty(*shape);
+            let xc = v(*a);
+            let yc = v(*rb);
+            let x = crate::vcast(b, xc, ty);
+            let y = crate::vcast(b, yc, ty);
+            let mask = match op {
+                VPMinMaxOp::Pmin => b.ins().fcmp(FloatCC::LessThan, y, x),
+                VPMinMaxOp::Pmax => b.ins().fcmp(FloatCC::LessThan, x, y),
+            };
+            let m = crate::vcast(b, mask, I8X16);
+            vec![b.ins().bitselect(m, yc, xc)]
+        }
+        Inst::VBitBin { op, a, b: rb } => {
+            let x = v(*a);
+            let y = v(*rb);
+            let r = match op {
+                VBitBinOp::And => b.ins().band(x, y),
+                VBitBinOp::Or => b.ins().bor(x, y),
+                VBitBinOp::Xor => b.ins().bxor(x, y),
+                VBitBinOp::AndNot => b.ins().band_not(x, y),
+            };
+            vec![r]
+        }
+        Inst::VNot { a } => vec![b.ins().bnot(v(*a))],
+        Inst::Bitselect { a, b: rb, mask } => {
+            vec![b.ins().bitselect(v(*mask), v(*a), v(*rb))]
+        }
+        Inst::Shuffle { lanes, a, b: rb } => {
+            let imm = b.func.dfg.immediates.push(ConstantData::from(&lanes[..]));
+            vec![b.ins().shuffle(v(*a), v(*rb), imm)]
+        }
+        Inst::Swizzle { a, b: rb } => vec![b.ins().swizzle(v(*a), v(*rb))],
+
+        _ => return Err(KernelCompileError::Unsupported("stage2-op")),
     };
     Ok(out)
 }
@@ -2520,10 +3732,12 @@ fn lower_term(
                 .jump(clif_blocks[default.0 as usize], &edge_args(&default.1));
         }
         Terminator::Return(rvals) => {
+            emit_setjmp_leave(b, lctx);
             let rv: Vec<Value> = rvals.iter().map(|&a| v(a)).collect();
             b.ins().return_(&rv);
         }
         Terminator::ReturnCall { func, args } => {
+            emit_setjmp_leave(b, lctx);
             let vm = b.use_var(lctx.vmctx);
             let mut call_args = Vec::with_capacity(1 + args.len());
             call_args.push(vm);
@@ -2534,6 +3748,7 @@ fn lower_term(
                 .return_call(lctx.local_funcs[*func as usize], &call_args);
         }
         Terminator::ReturnCallIndirect { ty, idx, args } => {
+            emit_setjmp_leave(b, lctx);
             let ft = func_sig(lctx.m, *ty)?;
             let (code_ptr, sig_ref) = emit_indirect_resolve(b, lctx, v(*idx), ft)?;
             let vm = b.use_var(lctx.vmctx);
@@ -2608,6 +3823,7 @@ mod tests {
             _op: u32,
             _args: &[i64],
             _results: &mut [i64],
+            _fuel: &mut FuelCell,
         ) -> Result<(), Trap> {
             Err(Trap::CapFault)
         }

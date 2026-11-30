@@ -11,7 +11,7 @@
 //! - Internal process-wide host caps (`max_mappings` for `vm.max_map_count`, `max_fds` for
 //!   `RLIMIT_NOFILE`) live outside the guest-visible budget tree in `temen-mem` / fd wrappers.
 
-use crate::sync::{lock_unpoisoned, Mutex};
+use crate::sync::{lock_unpoisoned, Arc, Mutex};
 
 /// Opaque index of a node in a [`BudgetTree`]. Node `0` is always the run's root grant.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -55,7 +55,7 @@ pub struct BudgetSnapshot {
     pub used_fuel: u64,
     pub used_tasks: u64,
     pub used_lanes: u32,
-    pub granted_lanes: u32,
+    pub closed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -66,8 +66,7 @@ struct Node {
     used_fuel: u64,
     used_tasks: u64,
     used_lanes: u32,
-    /// Sum of `lanes` ceilings granted to direct children (`<= limits.lanes`, Invariant 3 D66).
-    granted_lanes: u32,
+    closed: bool,
 }
 
 /// Thread-safe tree of budget nodes shared by a runtime instance and all its domains.
@@ -86,28 +85,26 @@ impl BudgetTree {
                 used_fuel: 0,
                 used_tasks: 0,
                 used_lanes: 0,
-                granted_lanes: 0,
+                closed: false,
             }]),
         }
     }
 
     /// Mint a child budget node under `parent`, clamping `requested` ceilings to `parent`'s
-    /// ceilings. Returns `None` if `parent` does not exist or has insufficient ungranted D66 lanes
-    /// (`parent.granted_lanes + clamped_lanes > parent.limits.lanes`).
+    /// ceilings. Deducts nothing (Invariant 3: ceilings may overcommit; actual charges & D66
+    /// lane acquisitions enforce every ancestor's ceiling all-or-nothing).
     pub fn split(&self, parent: BudgetId, requested: Limits) -> Option<BudgetId> {
         let mut nodes = lock_unpoisoned(&self.nodes);
         let p = nodes.get(parent.0 as usize)?;
+        if p.closed {
+            return None;
+        }
         let clamped = Limits {
             mem: requested.mem.min(p.limits.mem),
             fuel: requested.fuel.min(p.limits.fuel),
             tasks: requested.tasks.min(p.limits.tasks),
             lanes: requested.lanes.min(p.limits.lanes),
         };
-        let new_granted = p.granted_lanes.checked_add(clamped.lanes)?;
-        if new_granted > p.limits.lanes {
-            return None;
-        }
-        nodes[parent.0 as usize].granted_lanes = new_granted;
         let id = BudgetId(nodes.len() as u32);
         nodes.push(Node {
             parent: Some(parent),
@@ -116,9 +113,80 @@ impl BudgetTree {
             used_fuel: 0,
             used_tasks: 0,
             used_lanes: 0,
-            granted_lanes: 0,
+            closed: false,
         });
         Some(id)
+    }
+
+    /// Raise `target`'s ceilings toward `new_limits` using `holder`'s authority (Invariant 3).
+    ///
+    /// Succeeds only when `target` is strictly a descendant of `holder` (never a peer or ancestor,
+    /// which would spend `holder`'s ceiling twice), neither is closed, and each dimension is
+    /// clamped to `holder`'s ceiling and never lowered below `target`'s existing ceiling.
+    pub fn transfer(&self, holder: BudgetId, target: BudgetId, new_limits: Limits) -> bool {
+        if holder == target {
+            return false;
+        }
+        let mut nodes = lock_unpoisoned(&self.nodes);
+        let Some(h) = nodes.get(holder.0 as usize) else {
+            return false;
+        };
+        if h.closed {
+            return false;
+        }
+        let holder_limits = h.limits;
+        let Some(t) = nodes.get(target.0 as usize) else {
+            return false;
+        };
+        if t.closed {
+            return false;
+        }
+        // Verify `holder` is a strict ancestor of `target`.
+        let mut cur = t.parent;
+        let mut is_descendant = false;
+        while let Some(anc) = cur {
+            if anc == holder {
+                is_descendant = true;
+                break;
+            }
+            cur = nodes.get(anc.0 as usize).and_then(|n| n.parent);
+        }
+        if !is_descendant {
+            return false;
+        }
+        let t_mut = &mut nodes[target.0 as usize];
+        t_mut.limits.mem = t_mut.limits.mem.max(new_limits.mem.min(holder_limits.mem));
+        t_mut.limits.fuel = t_mut
+            .limits
+            .fuel
+            .max(new_limits.fuel.min(holder_limits.fuel));
+        t_mut.limits.tasks = t_mut
+            .limits
+            .tasks
+            .max(new_limits.tasks.min(holder_limits.tasks));
+        t_mut.limits.lanes = t_mut
+            .limits
+            .lanes
+            .max(new_limits.lanes.min(holder_limits.lanes));
+        true
+    }
+
+    /// Close a non-root budget handle (`Budget.close`). Refuses to close `BudgetId::ROOT`.
+    /// Existing live charges stay charged until the owning window/task/lane ends; no new child
+    /// nodes can be split from a closed node.
+    pub fn close(&self, id: BudgetId) -> bool {
+        if id == BudgetId::ROOT {
+            return false;
+        }
+        let mut nodes = lock_unpoisoned(&self.nodes);
+        let Some(n) = nodes.get_mut(id.0 as usize) else {
+            return false;
+        };
+        if n.closed {
+            return false;
+        }
+        n.closed = true;
+        true
     }
 
     /// Lower a node's ceilings (e.g., on durable thaw re-hosting — Invariant 3 never raises
@@ -135,8 +203,20 @@ impl BudgetTree {
         true
     }
 
-    /// Minimum remaining room along the ancestry chain from `id` to root.
+    /// Minimum remaining room along the ancestry chain from `id` to root (full host view,
+    /// including `BudgetId::ROOT`'s fuel).
     pub fn remaining(&self, id: BudgetId) -> Option<Limits> {
+        self.remaining_inner(id, true)
+    }
+
+    /// Guest-visible remaining room along the ancestry chain (`Budget.read`, Invariant 3 / `#2337`):
+    /// hides `BudgetId::ROOT`'s remaining fuel because each engine draws fuel chunks on its own
+    /// schedule, while bounding `mem`, `tasks`, and `lanes` by every level including root.
+    pub fn read_guest(&self, id: BudgetId) -> Option<Limits> {
+        self.remaining_inner(id, false)
+    }
+
+    fn remaining_inner(&self, id: BudgetId, include_root_fuel: bool) -> Option<Limits> {
         let nodes = lock_unpoisoned(&self.nodes);
         let mut cur = Some(id);
         let mut room = Limits {
@@ -150,7 +230,9 @@ impl BudgetTree {
             let n = nodes.get(nid.0 as usize)?;
             visited = true;
             room.mem = room.mem.min(n.limits.mem.saturating_sub(n.used_mem));
-            room.fuel = room.fuel.min(n.limits.fuel.saturating_sub(n.used_fuel));
+            if include_root_fuel || nid != BudgetId::ROOT {
+                room.fuel = room.fuel.min(n.limits.fuel.saturating_sub(n.used_fuel));
+            }
             room.tasks = room.tasks.min(n.limits.tasks.saturating_sub(n.used_tasks));
             room.lanes = room.lanes.min(n.limits.lanes.saturating_sub(n.used_lanes));
             cur = n.parent;
@@ -288,8 +370,11 @@ impl BudgetTree {
         }
     }
 
-    /// Acquire one D66 execution lane along the ancestry chain from `id` to root.
-    pub fn acquire_lane(&self, id: BudgetId) -> bool {
+    /// Acquire `count` D66 execution lanes along the ancestry chain from `id` to root (all or nothing).
+    pub fn acquire_lanes(&self, id: BudgetId, count: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
         let mut nodes = lock_unpoisoned(&self.nodes);
         let chain = collect_chain(&nodes, id);
         if chain.is_empty() {
@@ -297,27 +382,43 @@ impl BudgetTree {
         }
         for &idx in &chain {
             let n = &nodes[idx];
-            if n.used_lanes >= n.limits.lanes {
+            if n.used_lanes
+                .checked_add(count)
+                .is_none_or(|t| t > n.limits.lanes)
+            {
                 return false;
             }
         }
         for &idx in &chain {
-            nodes[idx].used_lanes += 1;
+            nodes[idx].used_lanes += count;
         }
         true
     }
 
-    /// Release one D66 execution lane back up the ancestry chain.
-    pub fn release_lane(&self, id: BudgetId) {
+    /// Acquire one D66 execution lane along the ancestry chain from `id` to root.
+    pub fn acquire_lane(&self, id: BudgetId) -> bool {
+        self.acquire_lanes(id, 1)
+    }
+
+    /// Release `count` D66 execution lanes back up the ancestry chain.
+    pub fn release_lanes(&self, id: BudgetId, count: u32) {
+        if count == 0 {
+            return;
+        }
         let mut nodes = lock_unpoisoned(&self.nodes);
         let mut cur = Some(id);
         while let Some(nid) = cur {
             let Some(n) = nodes.get_mut(nid.0 as usize) else {
                 break;
             };
-            n.used_lanes = n.used_lanes.saturating_sub(1);
+            n.used_lanes = n.used_lanes.saturating_sub(count);
             cur = n.parent;
         }
+    }
+
+    /// Release one D66 execution lane back up the ancestry chain.
+    pub fn release_lane(&self, id: BudgetId) {
+        self.release_lanes(id, 1);
     }
 
     /// Snapshot all nodes (for durability / inspection).
@@ -334,9 +435,86 @@ impl BudgetTree {
                 used_fuel: n.used_fuel,
                 used_tasks: n.used_tasks,
                 used_lanes: n.used_lanes,
-                granted_lanes: n.granted_lanes,
+                closed: n.closed,
             })
             .collect()
+    }
+}
+
+/// One bounded host-buffer allocator charging `Budget.mem` (`#3187` §7, replaces `BUDGET_CHANNEL`).
+///
+/// Every capability host buffer (pipes, stdout/stderr, memfs, sockets, offer queues) allocates
+/// its byte charge through `CapPool`; dropping a [`CapAlloc`] automatically refunds `Budget.mem`.
+#[derive(Clone)]
+pub struct CapPool {
+    budgets: Arc<BudgetTree>,
+    budget: BudgetId,
+}
+
+impl CapPool {
+    pub fn new(budgets: Arc<BudgetTree>, budget: BudgetId) -> CapPool {
+        CapPool { budgets, budget }
+    }
+
+    #[inline]
+    pub fn budget(&self) -> BudgetId {
+        self.budget
+    }
+
+    /// Reserve `bytes` of host-buffer memory against `self.budget`, returning an RAII [`CapAlloc`].
+    pub fn try_alloc(&self, bytes: u64) -> Option<CapAlloc> {
+        if !self.budgets.charge_mem(self.budget, bytes) {
+            return None;
+        }
+        Some(CapAlloc {
+            budgets: Arc::clone(&self.budgets),
+            budget: self.budget,
+            bytes,
+        })
+    }
+}
+
+/// RAII host-buffer charge against `BudgetTree.mem`; refunds on [`Drop`].
+pub struct CapAlloc {
+    budgets: Arc<BudgetTree>,
+    budget: BudgetId,
+    bytes: u64,
+}
+
+impl CapAlloc {
+    #[inline]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Grow this allocation by `extra` bytes (all-or-nothing against `BudgetTree.mem`).
+    pub fn try_grow(&mut self, extra: u64) -> bool {
+        let Some(next) = self.bytes.checked_add(extra) else {
+            return false;
+        };
+        if !self.budgets.charge_mem(self.budget, extra) {
+            return false;
+        }
+        self.bytes = next;
+        true
+    }
+
+    /// Release `freed` bytes (clamped to `self.bytes`) back to `BudgetTree.mem`.
+    pub fn shrink(&mut self, freed: u64) {
+        let actual = freed.min(self.bytes);
+        if actual > 0 {
+            self.bytes -= actual;
+            self.budgets.refund_mem(self.budget, actual);
+        }
+    }
+}
+
+impl Drop for CapAlloc {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budgets.refund_mem(self.budget, self.bytes);
+            self.bytes = 0;
+        }
     }
 }
 
@@ -366,7 +544,7 @@ mod tests {
             tasks: 4,
             lanes: 4,
         });
-        // Two children each given 800 mem (overcommitted relative to parent's 1000) and 2 lanes each.
+        // Two children each given 800 mem and 3 lanes (overcommitted relative to parent's 1000/4).
         let c1 = tree
             .split(
                 BudgetId::ROOT,
@@ -374,7 +552,7 @@ mod tests {
                     mem: 800,
                     fuel: 400,
                     tasks: 3,
-                    lanes: 2,
+                    lanes: 3,
                 },
             )
             .unwrap();
@@ -385,22 +563,10 @@ mod tests {
                     mem: 800,
                     fuel: 400,
                     tasks: 3,
-                    lanes: 2,
+                    lanes: 3,
                 },
             )
             .unwrap();
-        // A third child requesting 1 lane fails D66 sum check (2 + 2 + 1 > 4).
-        assert!(tree
-            .split(
-                BudgetId::ROOT,
-                Limits {
-                    mem: 100,
-                    fuel: 100,
-                    tasks: 1,
-                    lanes: 1,
-                },
-            )
-            .is_none());
 
         assert!(tree.charge_mem(c1, 700));
         // c2 has 800 local room, but root only has 300 left -> all-or-nothing refusal.
@@ -409,6 +575,104 @@ mod tests {
         assert!(tree.charge_mem(c2, 300));
         tree.refund_mem(c1, 700);
         assert_eq!(tree.remaining(BudgetId::ROOT).unwrap().mem, 700);
+
+        // Overcommitted lanes are enforced at acquire_lanes time (first-to-acquire wins, bounded by root).
+        assert!(tree.acquire_lanes(c1, 3));
+        assert!(!tree.acquire_lanes(c2, 2)); // 3 + 2 > root's 4
+        assert!(tree.acquire_lanes(c2, 1));
+        tree.release_lanes(c1, 3);
+        assert!(tree.acquire_lanes(c2, 2)); // now 1 + 2 = 3 <= c2's 3 and <= root's 4
+    }
+
+    #[test]
+    fn transfer_raises_descendant_only_and_close_blocks_further_splits() {
+        let tree = BudgetTree::new(Limits {
+            mem: 1000,
+            fuel: 500,
+            tasks: 10,
+            lanes: 4,
+        });
+        let c1 = tree
+            .split(
+                BudgetId::ROOT,
+                Limits {
+                    mem: 200,
+                    fuel: 100,
+                    tasks: 2,
+                    lanes: 1,
+                },
+            )
+            .unwrap();
+        let c2 = tree
+            .split(
+                BudgetId::ROOT,
+                Limits {
+                    mem: 200,
+                    fuel: 100,
+                    tasks: 2,
+                    lanes: 1,
+                },
+            )
+            .unwrap();
+        // Peer transfer is rejected (Invariant 3).
+        assert!(!tree.transfer(c1, c2, Limits::default()));
+        // Ancestor transfer raises c1 clamped to root.
+        assert!(tree.transfer(
+            BudgetId::ROOT,
+            c1,
+            Limits {
+                mem: 9999,
+                fuel: 300,
+                tasks: 5,
+                lanes: 2,
+            }
+        ));
+        assert_eq!(tree.remaining(c1).unwrap().mem, 1000);
+        assert_eq!(tree.remaining(c1).unwrap().fuel, 300);
+        // Close prevents future splits from c1, without closing root.
+        assert!(!tree.close(BudgetId::ROOT));
+        assert!(tree.close(c1));
+        assert!(!tree.close(c1));
+        assert!(tree.split(c1, Limits::default()).is_none());
+    }
+
+    #[test]
+    fn read_guest_hides_root_fuel_and_cap_pool_refunds_on_drop() {
+        let tree = Arc::new(BudgetTree::new(Limits {
+            mem: 1024,
+            fuel: 100,
+            tasks: 4,
+            lanes: 2,
+        }));
+        // Guest reading root sees unlimited fuel (#2337), while host sees 100.
+        assert_eq!(tree.remaining(BudgetId::ROOT).unwrap().fuel, 100);
+        assert_eq!(tree.read_guest(BudgetId::ROOT).unwrap().fuel, u64::MAX);
+
+        let child = tree
+            .split(
+                BudgetId::ROOT,
+                Limits {
+                    mem: 512,
+                    fuel: 60,
+                    tasks: 2,
+                    lanes: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(tree.read_guest(child).unwrap().fuel, 60);
+
+        let pool = CapPool::new(Arc::clone(&tree), child);
+        {
+            let mut a = pool.try_alloc(300).unwrap();
+            assert!(!a.try_grow(300)); // exceeds child's 512
+            assert!(a.try_grow(200));
+            assert_eq!(tree.remaining(child).unwrap().mem, 12);
+            a.shrink(100);
+            assert_eq!(tree.remaining(child).unwrap().mem, 112);
+        }
+        // Dropped `CapAlloc` refunds all remaining bytes.
+        assert_eq!(tree.remaining(child).unwrap().mem, 512);
+        assert_eq!(tree.remaining(BudgetId::ROOT).unwrap().mem, 1024);
     }
 
     #[test]

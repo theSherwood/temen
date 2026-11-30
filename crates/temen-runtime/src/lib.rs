@@ -16,6 +16,7 @@
 #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
 mod cranelift;
 pub mod driver;
+pub mod mem;
 
 use std::sync::Arc;
 use temen_bytecode::{compile_module, Code, CompileError};
@@ -23,11 +24,12 @@ use temen_ir::Module;
 use temen_kernel::{
     CapOutcome, ContextExit, ContextId, DomainId, LifecycleHooks, Limits, NoopLifecycleHooks, Trap,
 };
-use temen_mem::Region;
 use temen_verify::{verify_module, VerifyError};
 
 pub use driver::{DomainWorld, RunOutput};
+pub use mem::BytecodeMem;
 pub use temen_kernel;
+pub use temen_kernel::{GuestMem, PageProt, PageRun};
 
 /// Closed set of execution engines (Decision 5).
 #[derive(Clone)]
@@ -48,6 +50,9 @@ pub enum RunMode {
 }
 
 /// Host capability dispatch hook for `call.cap` (Stage 2 plugs in the full powerbox & offer wire).
+///
+/// Receives the domain's safe [`GuestMem`] handle uniformly across both `Engine::Bytecode` and
+/// `Engine::Cranelift` (`None` only for memoryless modules).
 pub trait CapHandler: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn call(
@@ -58,8 +63,14 @@ pub trait CapHandler: Send + Sync {
         type_id: u32,
         op: u32,
         args: &[i64],
-        mem: Option<&Region>,
+        mem: Option<&dyn GuestMem>,
     ) -> CapOutcome;
+
+    /// Re-check whether a [`CapOutcome::Park`] wait on `key` is still unmet. Invoked under the
+    /// `WaitIndex` shard lock before parking so a concurrent wake cannot be lost.
+    fn still_waiting(&self, _key: temen_kernel::WaitKey) -> bool {
+        true
+    }
 }
 
 /// Default capability handler when no capabilities are granted: fails closed with `CapFault`.
@@ -74,7 +85,7 @@ impl CapHandler for NoopCapHandler {
         _type_id: u32,
         _op: u32,
         _args: &[i64],
-        _mem: Option<&Region>,
+        _mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
         CapOutcome::Trap(Trap::CapFault)
     }
@@ -90,6 +101,9 @@ pub struct RunConfig {
     pub quantum: u32,
     /// Execution Carrier mode (`Cooperative` or `Parallel`).
     pub mode: RunMode,
+    /// Optional virtual-address reservation ceiling (`log2` bytes, `>= module.memory.size_log2`)
+    /// so capabilities can extend guest memory via [`GuestMem::grow`].
+    pub reserved_size_log2: Option<u8>,
     /// 4 OS-neutral lifecycle hooks (default: [`NoopLifecycleHooks`]).
     pub hooks: Arc<dyn LifecycleHooks>,
     /// Capability handler for `call.cap` (default: [`NoopCapHandler`]).
@@ -103,6 +117,7 @@ impl Default for RunConfig {
             fuel_chunk: 4096,
             quantum: 256,
             mode: RunMode::Cooperative,
+            reserved_size_log2: None,
             hooks: Arc::new(NoopLifecycleHooks),
             caps: Arc::new(NoopCapHandler),
         }

@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 use temen_ir::{IntTy, LoadOp, Ordering as IrOrdering, StoreOp};
 use temen_kernel::sync::AtomicU64;
 use temen_kernel::{
-    ContextExit, FuelCell, PollFlags, Step, Trap, TypeId, YieldReason, MAX_CAP_ARGS,
+    ContextExit, FuelCell, PageProt, PollFlags, Step, Trap, TypeId, YieldReason, MAX_CAP_ARGS,
 };
 use temen_mask::Window;
 use temen_mem::Region;
@@ -17,7 +17,9 @@ use crate::compile::{BcOp, BranchEdge, Code, CompiledFunc};
 use crate::ops::{
     bin32, bin64, cast, cmp32, cmp64, convert, extract_lane, fbin32, fbin64, fcmp32, fcmp64,
     fto_i_sat, fto_i_trap, fun32, fun64, i_to_f, intun32, intun64, replace_lane, rmw_op, splat,
-    vbit_bin, vfloat_bin, vint_bin, vshuffle, vswizzle, Reg,
+    vall_true, vany_true, vavgr, vbit_bin, vbitmask, vconvert, vdot, vdot_i8, vextadd_pairwise,
+    vextmul, vfloat_bin, vfloat_cmp, vfloat_un, vfma, vint_bin, vint_cmp, vint_un, vnarrow,
+    vpminmax, vpopcnt, vq15mulr_sat, vsat_bin, vshift, vshuffle, vswizzle, vwiden, Reg,
 };
 
 /// Default call-frame depth cap (prevents unbounded host stack/Vec growth on infinite recursion).
@@ -46,8 +48,10 @@ impl Default for StepConfig {
 pub struct MemView<'a> {
     pub region: Option<&'a Region>,
     pub window: Option<Window>,
-    /// Inclusive-exclusive `[start, end)` byte ranges marked read-only (data segments).
+    /// Inclusive-exclusive `[start, end)` byte ranges marked read-only (sub-page const data).
     pub readonly_ranges: &'a [(u64, u64)],
+    /// Optional per-4 KiB-page protection table (overrides `Rw` for dynamic `protect`/`unmap`).
+    pub page_prots: Option<&'a [PageProt]>,
     /// Invariant 13 NULL-guard extent (`[0, null_guard)` is unmapped and traps `MemoryFault`).
     pub null_guard: u64,
 }
@@ -57,8 +61,29 @@ impl<'a> MemView<'a> {
         region: None,
         window: None,
         readonly_ranges: &[],
+        page_prots: None,
         null_guard: 0,
     };
+
+    #[inline]
+    fn check_page_prots(&self, eff: u64, len: u64, write: bool) -> Result<(), Trap> {
+        let Some(prots) = self.page_prots else {
+            return Ok(());
+        };
+        if len == 0 {
+            return Ok(());
+        }
+        let first = (eff >> 12) as usize;
+        let last = ((eff + len - 1) >> 12) as usize;
+        for pg in first..=last {
+            match prots.get(pg).copied().unwrap_or(PageProt::None) {
+                PageProt::None => return Err(Trap::MemoryFault),
+                PageProt::Ro if write => return Err(Trap::MemoryFault),
+                PageProt::Ro | PageProt::Rw => {}
+            }
+        }
+        Ok(())
+    }
 
     #[inline]
     fn check_read(&self, addr: u64, offset: u64, width: u32) -> Result<(&'a Region, u64), Trap> {
@@ -69,12 +94,14 @@ impl<'a> MemView<'a> {
         if eff < self.null_guard {
             return Err(Trap::MemoryFault);
         }
+        self.check_page_prots(eff, u64::from(width), false)?;
         Ok((region, eff))
     }
 
     #[inline]
     fn check_write(&self, addr: u64, offset: u64, width: u32) -> Result<(&'a Region, u64), Trap> {
         let (region, eff) = self.check_read(addr, offset, width)?;
+        self.check_page_prots(eff, u64::from(width), true)?;
         let end = eff + u64::from(width);
         for &(ro_start, ro_end) in self.readonly_ranges {
             if eff < ro_end && end > ro_start {
@@ -100,6 +127,7 @@ impl<'a> MemView<'a> {
         if end > win.mapped() {
             return Err(Trap::MemoryFault);
         }
+        self.check_page_prots(eff, len, write)?;
         if write {
             for &(ro_start, ro_end) in self.readonly_ranges {
                 if eff < ro_end && end > ro_start {
@@ -364,15 +392,21 @@ pub fn step(
                 }
                 return Step::Yield(YieldReason::Poll(PollFlags(p)));
             }
+            if quantum == 0 {
+                if let Some(fr) = state.frames.last_mut() {
+                    fr.pc = $restore_pc;
+                }
+                return Step::Yield(YieldReason::Quantum);
+            }
             if !fuel.charge_one() {
                 if let Some(fr) = state.frames.last_mut() {
                     fr.pc = $restore_pc;
                 }
                 return Step::Yield(YieldReason::FuelRefill);
             }
-            quantum -= 1;
-            if quantum == 0 {
-                return Step::Yield(YieldReason::Quantum);
+            #[allow(unused_assignments)]
+            {
+                quantum -= 1;
             }
         }};
     }
@@ -820,11 +854,11 @@ pub fn step(
                     }
                 };
                 let Some(pos) = state.setjmps.iter().rposition(|c| c.token == token) else {
-                    return Step::Finished(ContextExit::Trapped(Trap::FiberFault));
+                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 };
                 let cp = state.setjmps[pos].clone();
                 if cp.frame_depth == 0 || cp.frame_depth > state.frames.len() {
-                    return Step::Finished(ContextExit::Trapped(Trap::FiberFault));
+                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 }
                 // Discard any checkpoints deeper than the target frame, keep target reusable.
                 state.setjmps.truncate(pos + 1);
@@ -1136,6 +1170,82 @@ pub fn step(
             }
             BcOp::Shuffle { dst, lanes, a, b } => w!(dst, vshuffle(&lanes, r!(a), r!(b))),
             BcOp::Swizzle { dst, a, b } => w!(dst, vswizzle(r!(a), r!(b))),
+            // ---- Extended SIMD ----
+            BcOp::VIntCmp {
+                dst,
+                shape,
+                op,
+                a,
+                b,
+            } => w!(dst, vint_cmp(shape, op, r!(a), r!(b))),
+            BcOp::VFloatCmp {
+                dst,
+                shape,
+                op,
+                a,
+                b,
+            } => w!(dst, vfloat_cmp(shape, op, r!(a), r!(b))),
+            BcOp::VShift {
+                dst,
+                shape,
+                op,
+                a,
+                amt,
+            } => w!(dst, vshift(shape, op, r!(a), r!(amt).i32() as u32)),
+            BcOp::VIntUn { dst, shape, op, a } => w!(dst, vint_un(shape, op, r!(a))),
+            BcOp::VSatBin {
+                dst,
+                shape,
+                op,
+                a,
+                b,
+            } => w!(dst, vsat_bin(shape, op, r!(a), r!(b))),
+            BcOp::VWiden { dst, shape, op, a } => w!(dst, vwiden(shape, op, r!(a))),
+            BcOp::VNarrow {
+                dst,
+                shape,
+                op,
+                a,
+                b,
+            } => w!(dst, vnarrow(shape, op, r!(a), r!(b))),
+            BcOp::VConvert { dst, op, a } => w!(dst, vconvert(op, r!(a))),
+            BcOp::VPMinMax {
+                dst,
+                shape,
+                op,
+                a,
+                b,
+            } => w!(dst, vpminmax(shape, op, r!(a), r!(b))),
+            BcOp::VPopcnt { dst, a } => w!(dst, vpopcnt(r!(a))),
+            BcOp::VAvgr { dst, shape, a, b } => w!(dst, vavgr(shape, r!(a), r!(b))),
+            BcOp::VDot { dst, a, b } => w!(dst, vdot(r!(a), r!(b))),
+            BcOp::VDotI8 { dst, a, b } => w!(dst, vdot_i8(r!(a), r!(b))),
+            BcOp::VExtMul {
+                dst,
+                shape,
+                op,
+                a,
+                b,
+            } => w!(dst, vextmul(shape, op, r!(a), r!(b))),
+            BcOp::VExtAddPairwise {
+                dst,
+                shape,
+                signed,
+                a,
+            } => w!(dst, vextadd_pairwise(shape, signed, r!(a))),
+            BcOp::VQ15MulrSat { dst, a, b } => w!(dst, vq15mulr_sat(r!(a), r!(b))),
+            BcOp::VFma {
+                dst,
+                shape,
+                neg,
+                a,
+                b,
+                c,
+            } => w!(dst, vfma(shape, neg, r!(a), r!(b), r!(c))),
+            BcOp::VAnyTrue { dst, a } => w!(dst, vany_true(r!(a))),
+            BcOp::VAllTrue { dst, shape, a } => w!(dst, vall_true(shape, r!(a))),
+            BcOp::VBitmask { dst, shape, a } => w!(dst, vbitmask(shape, r!(a))),
+            BcOp::VFloatUn { dst, shape, op, a } => w!(dst, vfloat_un(shape, op, r!(a))),
         }
     }
 }
@@ -1167,6 +1277,7 @@ mod tests {
             region: region.as_ref(),
             window,
             readonly_ranges: &ro,
+            page_prots: None,
             null_guard: 0,
         };
         let mut state = ExecState::new_entry(&code, 0, args).expect("entry");
