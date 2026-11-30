@@ -129,6 +129,38 @@ impl BytecodeMem {
         })
     }
 
+    /// Restore this window's mapped extent, page protections, and non-zero bytes in-place from a
+    /// previously captured [`Self::clone_snapshot`] (used by debugger checkpoint-ladder rollback).
+    pub fn restore_from(&self, snap: &BytecodeMem) {
+        let old_mapped = self.mapped();
+        let snap_mapped = snap.mapped();
+        let snap_prots = snap.prots.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let max_pages = old_mapped.max(snap_mapped).div_ceil(PAGE_SIZE);
+        let zeros = [0u8; PAGE_SIZE as usize];
+        let mut buf = [0u8; PAGE_SIZE as usize];
+        for idx in 0..max_pages {
+            let off = idx * PAGE_SIZE;
+            if off < snap_mapped {
+                let len = (snap_mapped - off).min(PAGE_SIZE) as usize;
+                let prot = snap_prots
+                    .get(idx as usize)
+                    .copied()
+                    .unwrap_or(PageProt::Rw);
+                if prot != PageProt::None {
+                    snap.region.read_into(off, &mut buf[..len]);
+                    self.region.write_from(off, &buf[..len]);
+                } else {
+                    self.region.write_from(off, &zeros[..len]);
+                }
+            } else if off < old_mapped {
+                let len = (old_mapped - off).min(PAGE_SIZE) as usize;
+                self.region.write_from(off, &zeros[..len]);
+            }
+        }
+        self.mapped.store(snap_mapped, Ordering::Release);
+        *self.prots.write().unwrap_or_else(|e| e.into_inner()) = snap_prots;
+    }
+
     #[inline]
     pub fn region(&self) -> &Arc<Region> {
         &self.region

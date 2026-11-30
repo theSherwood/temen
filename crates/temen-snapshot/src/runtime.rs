@@ -1,0 +1,922 @@
+//! Canonical engine-neutral snapshot codec for `temen-runtime` (`FORMAT_VERSION = 56`, `#3203`).
+//!
+//! Pure `#![forbid(unsafe_code)]`, wasm32-clean, zero `temen-interp` dependency.
+//! Uses the unified `WIRE.md` `KIND_SNAPSHOT` container with `FORMAT_VERSION` and ascending
+//! canonical TLV sections:
+//! - `0`: Header (module digest, window geometry, declared `ShadowArena`, root SP/TLS)
+//! - `1`: Sparse `PageMap` (`ReadWrite` with zero-page elision, `ReadOnly`, `Unmapped`, `Backed` — `#2628`)
+//! - `2`: Active contexts (threads, fibers with exact `(slot, gen)`, `ServeHandler`s — `#2804`, `#2533`)
+//! - `3`: 3-dim + fuel/lanes `BudgetTree` (`#2533`, untrusted ceilings validated on thaw per Invariant 3 `#3100`)
+//! - `4`: Cut-internal `SharedRegion`s (`#2533`)
+//! - `5`: Cut-internal `Pipe`s with buffered bytes & closure flags (`#2533`)
+//! - `6`: Recursive §14 detached children (`#2533`, capped at `MAX_DETACHED_DEPTH = 64`)
+//! - `7`: Live fork twins (`#2533`)
+
+use crate::{FORMAT_VERSION, PAGE};
+use temen_encode::wire;
+use temen_ir::durable_abi::ShadowArena;
+
+/// Wire header flag bit distinguishing the Stage 2d `temen-runtime` TLV layout from the legacy
+/// `temen-interp` layout during the Stage 2 transition (deleted in Stage 3 `#3191`).
+const RUNTIME_HEADER_FLAGS: u32 = 0x0001;
+
+/// Maximum recursive detached-child / twin nesting depth (DoS guard).
+pub const MAX_DETACHED_DEPTH: usize = 64;
+
+const TAG_HEADER: u64 = 0;
+const TAG_PAGES: u64 = 1;
+const TAG_CONTEXTS: u64 = 2;
+const TAG_BUDGETS: u64 = 3;
+const TAG_REGIONS: u64 = 4;
+const TAG_PIPES: u64 = 5;
+const TAG_DETACHED: u64 = 6;
+const TAG_TWINS: u64 = 7;
+
+const PAGE_RW: u8 = 0;
+const PAGE_RO: u8 = 1;
+const PAGE_UNMAPPED: u8 = 2;
+const PAGE_BACKED: u8 = 3;
+const PAGE_HAS_BYTES: u8 = 0x80;
+
+/// Errors returned by [`decode_runtime_artifact`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeSnapshotError {
+    BadMagic,
+    UnsupportedVersion(u16),
+    Truncated,
+    Malformed(&'static str),
+    DepthExceeded,
+    DigestMismatch,
+    BudgetRefused(&'static str),
+}
+
+impl core::fmt::Display for RuntimeSnapshotError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BadMagic => write!(f, "bad snapshot magic or kind"),
+            Self::UnsupportedVersion(v) => {
+                write!(
+                    f,
+                    "unsupported snapshot version {v} (expected {FORMAT_VERSION})"
+                )
+            }
+            Self::Truncated => write!(f, "truncated snapshot artifact"),
+            Self::Malformed(msg) => write!(f, "malformed snapshot artifact: {msg}"),
+            Self::DepthExceeded => write!(f, "snapshot detached-child nesting depth exceeded"),
+            Self::DigestMismatch => write!(f, "snapshot module digest mismatch"),
+            Self::BudgetRefused(msg) => write!(f, "snapshot budget ceiling refused: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeSnapshotError {}
+
+/// Per-4KiB-page state captured in [`RuntimeArtifact::pages`] (`#2628`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageSnapState {
+    /// Read-write page (`None` = all-zero elided page; `Some(4096B)` = non-zero content).
+    ReadWrite(Option<Vec<u8>>),
+    /// Read-only page (`None` = all-zero; `Some(4096B)` = non-zero content).
+    ReadOnly(Option<Vec<u8>>),
+    /// Unmapped / `PROT_NONE` hole.
+    Unmapped,
+    /// Page aliased to cut-internal `SharedRegion` `region_idx` at `offset`.
+    Backed {
+        region_idx: u32,
+        offset: u64,
+        writable: bool,
+    },
+}
+
+/// One sparse 4 KiB page entry (`page_idx` is in 4 KiB units).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageSnap {
+    pub page_idx: u64,
+    pub state: PageSnapState,
+}
+
+/// Captured live spawned thread context (`#2533`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadSnap {
+    pub ctx_id: u32,
+    pub entry_func: u32,
+    pub arg: i64,
+    pub durable_slot: u32,
+    pub sp: u64,
+    pub tls: i64,
+}
+
+/// Captured live `GuestFiber` context preserving its exact generational handle `(slot, gen)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FiberSnap {
+    pub slot: u32,
+    pub gen: u32,
+    pub entry_func: u32,
+    pub arg0: i64,
+    pub durable_slot: u32,
+    pub sp: u64,
+    pub tls: i64,
+}
+
+/// Captured live `ServeHandler` context with its uniform durable shadow slot (`#2804`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServeHandlerSnap {
+    pub ticket: u64,
+    pub func_idx: u32,
+    pub durable_slot: u32,
+    pub sp: u64,
+    pub tls: i64,
+}
+
+/// Captured 3-dim (`mem`, `channel`, `spawn`) + `fuel` + D66 `lanes` budget node (`#2533`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BudgetNodeSnap {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub mem_cap: u64,
+    pub mem_used: u64,
+    pub channel_cap: u64,
+    pub channel_used: u64,
+    pub spawn_cap: u32,
+    pub spawn_used: u32,
+    pub fuel_cap: u64,
+    pub fuel_used: u64,
+    pub lane_cap: u32,
+}
+
+/// Captured cut-internal `SharedRegion` (`#2533`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionSnap {
+    pub id: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// Captured cut-internal `Pipe` (`#2533`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipeSnap {
+    pub id: u64,
+    pub cap: u32,
+    pub buffered: Vec<u8>,
+    pub read_closed: bool,
+    pub write_closed: bool,
+}
+
+/// Captured live §14 detached child domain (`#2533`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetachedChildSnap {
+    pub child_handle: i32,
+    pub budget_id: u32,
+    pub entry_func: u32,
+    pub artifact: Box<RuntimeArtifact>,
+}
+
+/// Captured live fork twin process domain (`#2533`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwinSnap {
+    pub pid: i32,
+    pub entry_func: u32,
+    pub artifact: Box<RuntimeArtifact>,
+}
+
+/// Complete engine-neutral durable snapshot artifact for `temen-runtime`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeArtifact {
+    pub module_digest: [u8; 32],
+    pub reserved_log2: u8,
+    pub mapped_bytes: u64,
+    pub shadow: Option<ShadowArena>,
+    pub root_sp: u64,
+    pub root_tls: i64,
+    pub pages: Vec<PageSnap>,
+    pub threads: Vec<ThreadSnap>,
+    pub fibers: Vec<FiberSnap>,
+    pub serve_handlers: Vec<ServeHandlerSnap>,
+    pub budgets: Vec<BudgetNodeSnap>,
+    pub regions: Vec<RegionSnap>,
+    pub pipes: Vec<PipeSnap>,
+    pub detached_children: Vec<DetachedChildSnap>,
+    pub twins: Vec<TwinSnap>,
+}
+
+// ---- Canonical LEB128 / TLV primitives ---------------------------------------------------------
+
+fn put_uleb(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_uleb(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn put_section(out: &mut Vec<u8>, tag: u64, body_fn: impl FnOnce(&mut Vec<u8>)) {
+    let mut body = Vec::new();
+    body_fn(&mut body);
+    put_uleb(out, tag);
+    put_uleb(out, body.len() as u64);
+    out.extend_from_slice(&body);
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], RuntimeSnapshotError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(RuntimeSnapshotError::Truncated)?;
+        if end > self.buf.len() {
+            return Err(RuntimeSnapshotError::Truncated);
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> Result<u8, RuntimeSnapshotError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u64_le(&mut self) -> Result<u64, RuntimeSnapshotError> {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn i64_le(&mut self) -> Result<i64, RuntimeSnapshotError> {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(self.take(8)?);
+        Ok(i64::from_le_bytes(b))
+    }
+
+    fn uleb(&mut self) -> Result<u64, RuntimeSnapshotError> {
+        let mut acc: u64 = 0;
+        let mut shift: u32 = 0;
+        loop {
+            let b = self.u8()?;
+            if shift == 63 && b > 1 {
+                return Err(RuntimeSnapshotError::Malformed("uleb overflow"));
+            }
+            acc |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                // Canonical minimal LEB128: multi-byte encoding must not have trailing zero byte.
+                if shift > 0 && b == 0 {
+                    return Err(RuntimeSnapshotError::Malformed("non-canonical uleb"));
+                }
+                return Ok(acc);
+            }
+            shift += 7;
+            if shift > 63 {
+                return Err(RuntimeSnapshotError::Malformed("uleb too long"));
+            }
+        }
+    }
+
+    fn u32_uleb(&mut self) -> Result<u32, RuntimeSnapshotError> {
+        u32::try_from(self.uleb()?).map_err(|_| RuntimeSnapshotError::Malformed("u32 overflow"))
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8], RuntimeSnapshotError> {
+        let len = self.uleb()? as usize;
+        self.take(len)
+    }
+
+    fn expect_end(&self) -> Result<(), RuntimeSnapshotError> {
+        if self.at_end() {
+            Ok(())
+        } else {
+            Err(RuntimeSnapshotError::Malformed("trailing section bytes"))
+        }
+    }
+}
+
+/// Encode a [`RuntimeArtifact`] into canonical `FORMAT_VERSION = 56` `KIND_SNAPSHOT` wire bytes.
+pub fn encode_runtime_artifact(art: &RuntimeArtifact) -> Vec<u8> {
+    encode_at(art, 0)
+}
+
+fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    wire::write_header(
+        &mut out,
+        wire::KIND_SNAPSHOT,
+        FORMAT_VERSION,
+        RUNTIME_HEADER_FLAGS,
+    );
+
+    // Section 0 — Header.
+    put_section(&mut out, TAG_HEADER, |b| {
+        b.extend_from_slice(&art.module_digest);
+        b.push(art.reserved_log2);
+        put_uleb(b, art.mapped_bytes);
+        match art.shadow {
+            Some(sh) => {
+                b.push(1);
+                put_uleb(b, sh.base);
+                put_uleb(b, sh.end);
+                put_uleb(b, sh.stride);
+            }
+            None => b.push(0),
+        }
+        put_u64(b, art.root_sp);
+        put_i64(b, art.root_tls);
+    });
+
+    // Section 1 — Sparse PageMap (`#2628`).
+    put_section(&mut out, TAG_PAGES, |b| {
+        let mut sorted = art.pages.clone();
+        sorted.sort_by_key(|p| p.page_idx);
+        put_uleb(b, sorted.len() as u64);
+        for p in &sorted {
+            put_uleb(b, p.page_idx);
+            match &p.state {
+                PageSnapState::ReadWrite(None) => b.push(PAGE_RW),
+                PageSnapState::ReadWrite(Some(bytes)) => {
+                    if bytes.iter().all(|&x| x == 0) {
+                        b.push(PAGE_RW);
+                    } else {
+                        b.push(PAGE_RW | PAGE_HAS_BYTES);
+                        debug_assert_eq!(bytes.len(), PAGE);
+                        b.extend_from_slice(bytes);
+                    }
+                }
+                PageSnapState::ReadOnly(None) => b.push(PAGE_RO),
+                PageSnapState::ReadOnly(Some(bytes)) => {
+                    if bytes.iter().all(|&x| x == 0) {
+                        b.push(PAGE_RO);
+                    } else {
+                        b.push(PAGE_RO | PAGE_HAS_BYTES);
+                        debug_assert_eq!(bytes.len(), PAGE);
+                        b.extend_from_slice(bytes);
+                    }
+                }
+                PageSnapState::Unmapped => b.push(PAGE_UNMAPPED),
+                PageSnapState::Backed {
+                    region_idx,
+                    offset,
+                    writable,
+                } => {
+                    b.push(PAGE_BACKED);
+                    put_uleb(b, u64::from(*region_idx));
+                    put_uleb(b, *offset);
+                    b.push(u8::from(*writable));
+                }
+            }
+        }
+    });
+
+    // Section 2 — Active contexts (threads, fibers, ServeHandlers `#2804`).
+    if !art.threads.is_empty() || !art.fibers.is_empty() || !art.serve_handlers.is_empty() {
+        put_section(&mut out, TAG_CONTEXTS, |b| {
+            put_uleb(b, art.threads.len() as u64);
+            for t in &art.threads {
+                put_uleb(b, u64::from(t.ctx_id));
+                put_uleb(b, u64::from(t.entry_func));
+                put_i64(b, t.arg);
+                put_uleb(b, u64::from(t.durable_slot));
+                put_u64(b, t.sp);
+                put_i64(b, t.tls);
+            }
+            put_uleb(b, art.fibers.len() as u64);
+            for f in &art.fibers {
+                put_uleb(b, u64::from(f.slot));
+                put_uleb(b, u64::from(f.gen));
+                put_uleb(b, u64::from(f.entry_func));
+                put_i64(b, f.arg0);
+                put_uleb(b, u64::from(f.durable_slot));
+                put_u64(b, f.sp);
+                put_i64(b, f.tls);
+            }
+            put_uleb(b, art.serve_handlers.len() as u64);
+            for h in &art.serve_handlers {
+                put_uleb(b, h.ticket);
+                put_uleb(b, u64::from(h.func_idx));
+                put_uleb(b, u64::from(h.durable_slot));
+                put_u64(b, h.sp);
+                put_i64(b, h.tls);
+            }
+        });
+    }
+
+    // Section 3 — 3-dim + fuel/lanes BudgetTree (root depth only).
+    if depth == 0 && !art.budgets.is_empty() {
+        put_section(&mut out, TAG_BUDGETS, |b| {
+            put_uleb(b, art.budgets.len() as u64);
+            for n in &art.budgets {
+                put_uleb(b, u64::from(n.id));
+                match n.parent {
+                    Some(p) => {
+                        b.push(1);
+                        put_uleb(b, u64::from(p));
+                    }
+                    None => b.push(0),
+                }
+                put_uleb(b, n.mem_cap);
+                put_uleb(b, n.mem_used);
+                put_uleb(b, n.channel_cap);
+                put_uleb(b, n.channel_used);
+                put_uleb(b, u64::from(n.spawn_cap));
+                put_uleb(b, u64::from(n.spawn_used));
+                put_uleb(b, n.fuel_cap);
+                put_uleb(b, n.fuel_used);
+                put_uleb(b, u64::from(n.lane_cap));
+            }
+        });
+    }
+
+    // Section 4 — Cut-internal SharedRegions (root depth only).
+    if depth == 0 && !art.regions.is_empty() {
+        put_section(&mut out, TAG_REGIONS, |b| {
+            put_uleb(b, art.regions.len() as u64);
+            for r in &art.regions {
+                put_uleb(b, r.id);
+                put_bytes(b, &r.bytes);
+            }
+        });
+    }
+
+    // Section 5 — Cut-internal Pipes.
+    if !art.pipes.is_empty() {
+        put_section(&mut out, TAG_PIPES, |b| {
+            put_uleb(b, art.pipes.len() as u64);
+            for p in &art.pipes {
+                put_uleb(b, p.id);
+                put_uleb(b, u64::from(p.cap));
+                put_bytes(b, &p.buffered);
+                b.push(u8::from(p.read_closed) | (u8::from(p.write_closed) << 1));
+            }
+        });
+    }
+
+    // Section 6 — Recursive §14 detached children.
+    if !art.detached_children.is_empty() {
+        put_section(&mut out, TAG_DETACHED, |b| {
+            put_uleb(b, art.detached_children.len() as u64);
+            for c in &art.detached_children {
+                put_i64(b, i64::from(c.child_handle));
+                put_uleb(b, u64::from(c.budget_id));
+                put_uleb(b, u64::from(c.entry_func));
+                let child_bytes = encode_at(&c.artifact, depth + 1);
+                put_bytes(b, &child_bytes);
+            }
+        });
+    }
+
+    // Section 7 — Live fork twins.
+    if !art.twins.is_empty() {
+        put_section(&mut out, TAG_TWINS, |b| {
+            put_uleb(b, art.twins.len() as u64);
+            for tw in &art.twins {
+                put_i64(b, i64::from(tw.pid));
+                put_uleb(b, u64::from(tw.entry_func));
+                let twin_bytes = encode_at(&tw.artifact, depth + 1);
+                put_bytes(b, &twin_bytes);
+            }
+        });
+    }
+
+    out
+}
+
+/// Strictly decode and validate an untrusted `FORMAT_VERSION = 56` [`RuntimeArtifact`].
+pub fn decode_runtime_artifact(bytes: &[u8]) -> Result<RuntimeArtifact, RuntimeSnapshotError> {
+    decode_at(bytes, 0)
+}
+
+fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnapshotError> {
+    if depth > MAX_DETACHED_DEPTH {
+        return Err(RuntimeSnapshotError::DepthExceeded);
+    }
+    let (hdr, payload) = wire::read_header(bytes).map_err(|e| match e {
+        wire::HeaderError::Truncated => RuntimeSnapshotError::Truncated,
+        wire::HeaderError::BadMagic => RuntimeSnapshotError::BadMagic,
+    })?;
+    if hdr.kind != wire::KIND_SNAPSHOT {
+        return Err(RuntimeSnapshotError::BadMagic);
+    }
+    if hdr.version != FORMAT_VERSION {
+        return Err(RuntimeSnapshotError::UnsupportedVersion(hdr.version));
+    }
+    if hdr.flags != RUNTIME_HEADER_FLAGS {
+        return Err(RuntimeSnapshotError::Malformed("unexpected snapshot flags"));
+    }
+
+    let mut r = Reader::new(payload);
+    let mut prev_tag: Option<u64> = None;
+    let mut header_seen = false;
+
+    let mut module_digest = [0u8; 32];
+    let mut reserved_log2 = 0u8;
+    let mut mapped_bytes = 0u64;
+    let mut shadow = None;
+    let mut root_sp = 0u64;
+    let mut root_tls = 0i64;
+    let mut pages = Vec::new();
+    let mut threads = Vec::new();
+    let mut fibers = Vec::new();
+    let mut serve_handlers = Vec::new();
+    let mut budgets = Vec::new();
+    let mut regions = Vec::new();
+    let mut pipes = Vec::new();
+    let mut detached_children = Vec::new();
+    let mut twins = Vec::new();
+
+    while !r.at_end() {
+        let tag = r.uleb()?;
+        if tag > TAG_TWINS || prev_tag.is_some_and(|p| tag <= p) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "unknown or non-ascending section tag",
+            ));
+        }
+        prev_tag = Some(tag);
+        let body = r.bytes()?;
+        let mut sr = Reader::new(body);
+
+        match tag {
+            TAG_HEADER => {
+                module_digest.copy_from_slice(sr.take(32)?);
+                reserved_log2 = sr.u8()?;
+                if reserved_log2 > 56 {
+                    return Err(RuntimeSnapshotError::Malformed("reserved_log2 > 56"));
+                }
+                mapped_bytes = sr.uleb()?;
+                let has_shadow = sr.u8()?;
+                shadow = match has_shadow {
+                    0 => None,
+                    1 => {
+                        let base = sr.uleb()?;
+                        let end = sr.uleb()?;
+                        let stride = sr.uleb()?;
+                        if stride == 0 || end < base {
+                            return Err(RuntimeSnapshotError::Malformed("invalid shadow arena"));
+                        }
+                        Some(ShadowArena { base, end, stride })
+                    }
+                    _ => return Err(RuntimeSnapshotError::Malformed("bad shadow flag")),
+                };
+                root_sp = sr.u64_le()?;
+                root_tls = sr.i64_le()?;
+                sr.expect_end()?;
+                header_seen = true;
+            }
+            TAG_PAGES => {
+                if !header_seen {
+                    return Err(RuntimeSnapshotError::Malformed("pages before header"));
+                }
+                let count = sr.uleb()? as usize;
+                let mut prev_page: Option<u64> = None;
+                for _ in 0..count {
+                    let page_idx = sr.uleb()?;
+                    if prev_page.is_some_and(|p| page_idx <= p) {
+                        return Err(RuntimeSnapshotError::Malformed("non-ascending page_idx"));
+                    }
+                    prev_page = Some(page_idx);
+                    let tag_b = sr.u8()?;
+                    let has_bytes = tag_b & PAGE_HAS_BYTES != 0;
+                    let kind = tag_b & !PAGE_HAS_BYTES;
+                    let state = match kind {
+                        PAGE_RW => {
+                            if has_bytes {
+                                PageSnapState::ReadWrite(Some(sr.take(PAGE)?.to_vec()))
+                            } else {
+                                PageSnapState::ReadWrite(None)
+                            }
+                        }
+                        PAGE_RO => {
+                            if has_bytes {
+                                PageSnapState::ReadOnly(Some(sr.take(PAGE)?.to_vec()))
+                            } else {
+                                PageSnapState::ReadOnly(None)
+                            }
+                        }
+                        PAGE_UNMAPPED => {
+                            if has_bytes {
+                                return Err(RuntimeSnapshotError::Malformed(
+                                    "unmapped page carries bytes",
+                                ));
+                            }
+                            PageSnapState::Unmapped
+                        }
+                        PAGE_BACKED => {
+                            if has_bytes {
+                                return Err(RuntimeSnapshotError::Malformed(
+                                    "backed page carries inline bytes",
+                                ));
+                            }
+                            let region_idx = sr.u32_uleb()?;
+                            let offset = sr.uleb()?;
+                            let w = sr.u8()?;
+                            if w > 1 {
+                                return Err(RuntimeSnapshotError::Malformed("bad writable bit"));
+                            }
+                            PageSnapState::Backed {
+                                region_idx,
+                                offset,
+                                writable: w != 0,
+                            }
+                        }
+                        _ => return Err(RuntimeSnapshotError::Malformed("unknown page prot tag")),
+                    };
+                    pages.push(PageSnap { page_idx, state });
+                }
+                sr.expect_end()?;
+            }
+            TAG_CONTEXTS => {
+                let nthreads = sr.uleb()? as usize;
+                for _ in 0..nthreads {
+                    threads.push(ThreadSnap {
+                        ctx_id: sr.u32_uleb()?,
+                        entry_func: sr.u32_uleb()?,
+                        arg: sr.i64_le()?,
+                        durable_slot: sr.u32_uleb()?,
+                        sp: sr.u64_le()?,
+                        tls: sr.i64_le()?,
+                    });
+                }
+                let nfibers = sr.uleb()? as usize;
+                for _ in 0..nfibers {
+                    fibers.push(FiberSnap {
+                        slot: sr.u32_uleb()?,
+                        gen: sr.u32_uleb()?,
+                        entry_func: sr.u32_uleb()?,
+                        arg0: sr.i64_le()?,
+                        durable_slot: sr.u32_uleb()?,
+                        sp: sr.u64_le()?,
+                        tls: sr.i64_le()?,
+                    });
+                }
+                let nhandlers = sr.uleb()? as usize;
+                for _ in 0..nhandlers {
+                    serve_handlers.push(ServeHandlerSnap {
+                        ticket: sr.uleb()?,
+                        func_idx: sr.u32_uleb()?,
+                        durable_slot: sr.u32_uleb()?,
+                        sp: sr.u64_le()?,
+                        tls: sr.i64_le()?,
+                    });
+                }
+                sr.expect_end()?;
+            }
+            TAG_BUDGETS => {
+                if depth != 0 {
+                    return Err(RuntimeSnapshotError::Malformed("budgets at depth > 0"));
+                }
+                let n = sr.uleb()? as usize;
+                for _ in 0..n {
+                    let id = sr.u32_uleb()?;
+                    let parent = match sr.u8()? {
+                        0 => None,
+                        1 => Some(sr.u32_uleb()?),
+                        _ => return Err(RuntimeSnapshotError::Malformed("bad budget parent flag")),
+                    };
+                    budgets.push(BudgetNodeSnap {
+                        id,
+                        parent,
+                        mem_cap: sr.uleb()?,
+                        mem_used: sr.uleb()?,
+                        channel_cap: sr.uleb()?,
+                        channel_used: sr.uleb()?,
+                        spawn_cap: sr.u32_uleb()?,
+                        spawn_used: sr.u32_uleb()?,
+                        fuel_cap: sr.uleb()?,
+                        fuel_used: sr.uleb()?,
+                        lane_cap: sr.u32_uleb()?,
+                    });
+                }
+                sr.expect_end()?;
+            }
+            TAG_REGIONS => {
+                if depth != 0 {
+                    return Err(RuntimeSnapshotError::Malformed("regions at depth > 0"));
+                }
+                let n = sr.uleb()? as usize;
+                for _ in 0..n {
+                    let id = sr.uleb()?;
+                    let bytes = sr.bytes()?.to_vec();
+                    regions.push(RegionSnap { id, bytes });
+                }
+                sr.expect_end()?;
+            }
+            TAG_PIPES => {
+                let n = sr.uleb()? as usize;
+                for _ in 0..n {
+                    let id = sr.uleb()?;
+                    let cap = sr.u32_uleb()?;
+                    let buffered = sr.bytes()?.to_vec();
+                    let flags = sr.u8()?;
+                    if flags > 3 {
+                        return Err(RuntimeSnapshotError::Malformed("bad pipe flags"));
+                    }
+                    pipes.push(PipeSnap {
+                        id,
+                        cap,
+                        buffered,
+                        read_closed: flags & 1 != 0,
+                        write_closed: flags & 2 != 0,
+                    });
+                }
+                sr.expect_end()?;
+            }
+            TAG_DETACHED => {
+                let n = sr.uleb()? as usize;
+                for _ in 0..n {
+                    let child_handle = i32::try_from(sr.i64_le()?)
+                        .map_err(|_| RuntimeSnapshotError::Malformed("child_handle overflow"))?;
+                    let budget_id = sr.u32_uleb()?;
+                    let entry_func = sr.u32_uleb()?;
+                    let sub = sr.bytes()?;
+                    let artifact = Box::new(decode_at(sub, depth + 1)?);
+                    detached_children.push(DetachedChildSnap {
+                        child_handle,
+                        budget_id,
+                        entry_func,
+                        artifact,
+                    });
+                }
+                sr.expect_end()?;
+            }
+            TAG_TWINS => {
+                let n = sr.uleb()? as usize;
+                for _ in 0..n {
+                    let pid = i32::try_from(sr.i64_le()?)
+                        .map_err(|_| RuntimeSnapshotError::Malformed("twin pid overflow"))?;
+                    let entry_func = sr.u32_uleb()?;
+                    let sub = sr.bytes()?;
+                    let artifact = Box::new(decode_at(sub, depth + 1)?);
+                    twins.push(TwinSnap {
+                        pid,
+                        entry_func,
+                        artifact,
+                    });
+                }
+                sr.expect_end()?;
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    if !header_seen {
+        return Err(RuntimeSnapshotError::Malformed("missing header section"));
+    }
+
+    Ok(RuntimeArtifact {
+        module_digest,
+        reserved_log2,
+        mapped_bytes,
+        shadow,
+        root_sp,
+        root_tls,
+        pages,
+        threads,
+        fibers,
+        serve_handlers,
+        budgets,
+        regions,
+        pipes,
+        detached_children,
+        twins,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_artifact_canonical_roundtrip_and_fail_closed() {
+        let mut page_data = vec![0u8; PAGE];
+        page_data[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+
+        let art = RuntimeArtifact {
+            module_digest: [0xAB; 32],
+            reserved_log2: 18,
+            mapped_bytes: 131_072,
+            shadow: Some(ShadowArena::new(16384, 32768)),
+            root_sp: 16480,
+            root_tls: 77,
+            pages: vec![
+                PageSnap {
+                    page_idx: 0,
+                    state: PageSnapState::Unmapped,
+                },
+                PageSnap {
+                    page_idx: 4,
+                    state: PageSnapState::ReadWrite(Some(page_data.clone())),
+                },
+                PageSnap {
+                    page_idx: 8,
+                    state: PageSnapState::ReadOnly(Some(page_data)),
+                },
+                PageSnap {
+                    page_idx: 12,
+                    state: PageSnapState::Backed {
+                        region_idx: 0,
+                        offset: 4096,
+                        writable: true,
+                    },
+                },
+            ],
+            threads: vec![ThreadSnap {
+                ctx_id: 1,
+                entry_func: 2,
+                arg: 99,
+                durable_slot: 1,
+                sp: 20528,
+                tls: 123,
+            }],
+            fibers: vec![FiberSnap {
+                slot: 0,
+                gen: 3,
+                entry_func: 4,
+                arg0: 55,
+                durable_slot: 2,
+                sp: 24624,
+                tls: 0,
+            }],
+            serve_handlers: vec![ServeHandlerSnap {
+                ticket: 7,
+                func_idx: 5,
+                durable_slot: 3,
+                sp: 28720,
+                tls: 0,
+            }],
+            budgets: vec![BudgetNodeSnap {
+                id: 0,
+                parent: None,
+                mem_cap: 1 << 20,
+                mem_used: 131_072,
+                channel_cap: 1 << 16,
+                channel_used: 4096,
+                spawn_cap: 8,
+                spawn_used: 2,
+                fuel_cap: 100_000,
+                fuel_used: 500,
+                lane_cap: 4,
+            }],
+            regions: vec![RegionSnap {
+                id: 1,
+                bytes: vec![0xEE; 4096],
+            }],
+            pipes: vec![PipeSnap {
+                id: 1,
+                cap: 4096,
+                buffered: b"hello".to_vec(),
+                read_closed: false,
+                write_closed: true,
+            }],
+            detached_children: vec![],
+            twins: vec![],
+        };
+
+        let bytes = encode_runtime_artifact(&art);
+        let decoded = decode_runtime_artifact(&bytes).expect("decode v56 runtime artifact");
+        assert_eq!(decoded, art);
+        assert_eq!(
+            encode_runtime_artifact(&decoded),
+            bytes,
+            "canonical re-encode must be byte-identical"
+        );
+
+        // Fail closed on wrong version or truncation.
+        let mut bad_ver = bytes.clone();
+        bad_ver[10] = 55;
+        bad_ver[11] = 0;
+        assert_eq!(
+            decode_runtime_artifact(&bad_ver),
+            Err(RuntimeSnapshotError::UnsupportedVersion(55))
+        );
+        assert_eq!(
+            decode_runtime_artifact(&bytes[..bytes.len() - 1]),
+            Err(RuntimeSnapshotError::Truncated)
+        );
+    }
+}

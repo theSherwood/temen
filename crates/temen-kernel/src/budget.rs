@@ -461,6 +461,71 @@ impl BudgetTree {
             })
             .collect()
     }
+
+    /// Restore a [`BudgetTree`] from durable snapshots, failing closed if any untrusted node
+    /// claims a ceiling above `host_root_limits` (root) or above its parent's ceiling (child),
+    /// or if restored usage exceeds its ceiling (Invariant 3 `#3100`).
+    pub fn restore_from_snapshots(
+        snaps: &[BudgetSnapshot],
+        host_root_limits: Limits,
+    ) -> Result<BudgetTree, &'static str> {
+        if snaps.is_empty() {
+            return Ok(BudgetTree::new(host_root_limits));
+        }
+        let mut nodes: Vec<Node> = Vec::with_capacity(snaps.len());
+        for (idx, s) in snaps.iter().enumerate() {
+            if s.id.0 as usize != idx {
+                return Err("non-contiguous budget node ids");
+            }
+            let ceiling = if idx == 0 {
+                if s.parent.is_some() {
+                    return Err("root budget node must have no parent");
+                }
+                host_root_limits
+            } else {
+                let Some(p) = s.parent else {
+                    return Err("non-root budget node missing parent");
+                };
+                if (p.0 as usize) >= idx {
+                    return Err("budget node parent must precede child");
+                }
+                nodes[p.0 as usize].limits
+            };
+            if s.limits.mem > ceiling.mem {
+                return Err("restored mem ceiling exceeds host/parent grant");
+            }
+            if s.limits.fuel > ceiling.fuel {
+                return Err("restored fuel ceiling exceeds host/parent grant");
+            }
+            if s.limits.tasks > ceiling.tasks {
+                return Err("restored task ceiling exceeds host/parent grant");
+            }
+            if s.limits.lanes > ceiling.lanes {
+                return Err("restored lane ceiling exceeds host/parent grant");
+            }
+            if s.used_mem > s.limits.mem {
+                return Err("restored mem usage exceeds ceiling");
+            }
+            if s.used_tasks > s.limits.tasks {
+                return Err("restored task usage exceeds ceiling");
+            }
+            if s.used_fuel > s.limits.fuel {
+                return Err("restored fuel usage exceeds ceiling");
+            }
+            nodes.push(Node {
+                parent: s.parent,
+                limits: s.limits,
+                used_mem: s.used_mem,
+                used_fuel: s.used_fuel,
+                used_tasks: s.used_tasks,
+                used_lanes: 0, // lanes are re-acquired live by restored Carriers
+                closed: s.closed,
+            });
+        }
+        Ok(BudgetTree {
+            nodes: Mutex::new(nodes),
+        })
+    }
 }
 
 /// One bounded host-buffer allocator charging `Budget.mem` (`#3187` §7, replaces `BUDGET_CHANNEL`).

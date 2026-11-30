@@ -1585,7 +1585,16 @@ dependencies = [
  "temen-kernel",
  "temen-mask",
  "temen-mem",
+ "temen-snapshot",
  "temen-verify",
+]
+
+[[package]]
+name = "temen-snapshot"
+version = "0.0.0"
+dependencies = [
+ "temen-encode",
+ "temen-ir",
 ]
 
 [[package]]

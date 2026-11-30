@@ -25,10 +25,12 @@ temen-mask.workspace = true
 temen-mem.workspace = true
 temen-kernel.workspace = true
 temen-bytecode.workspace = true
+temen-snapshot = { path = "../temen-snapshot", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 temen-jit = { workspace = true, optional = true }
 
 [dev-dependencies]
+temen-durable.workspace = true
 temen-text.workspace = true
 temen-interp.workspace = true

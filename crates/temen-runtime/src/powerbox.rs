@@ -270,7 +270,14 @@ impl Runtime {
         mode: RunMode,
         external_wake: bool,
     ) -> Arc<Runtime> {
-        let budgets = Arc::new(BudgetTree::new(limits));
+        Self::new_with_budgets(Arc::new(BudgetTree::new(limits)), mode, external_wake)
+    }
+
+    pub fn new_with_budgets(
+        budgets: Arc<BudgetTree>,
+        mode: RunMode,
+        external_wake: bool,
+    ) -> Arc<Runtime> {
         let domains: Arc<Mutex<HashMap<DomainId, Weak<Domain>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let coop_doorbell = Arc::new((Mutex::new(0u64), Condvar::new()));
@@ -1242,10 +1249,39 @@ fn run_serve_request(
         return CapOutcome::Ready(vec![1]);
     };
 
+    // #2804: uniform durable shadow-slot allocation for `ServeHandler` (returns `-EAGAIN` on
+    // bounded `ShadowArena` exhaustion).
+    let durable_slot = match world.alloc_and_init_shadow_slot() {
+        Ok(s) => s,
+        Err(e) => {
+            world.serve.complete(&world.waits, &req, SvcReply::Err(e));
+            return CapOutcome::Ready(vec![e]);
+        }
+    };
     let ctx_kind = ContextKind::ServeHandler(req.call_id);
-    match run_inline_func(
-        world, world, func_idx, &req.args, fuel, tls, carrier_id, parallel, None, ctx_kind, false,
-    ) {
+    let handler_ctx = world.domain.register_context(ctx_kind, durable_slot);
+    let outcome = run_inline_func(
+        world,
+        world,
+        func_idx,
+        &req.args,
+        fuel,
+        tls,
+        carrier_id,
+        parallel,
+        None,
+        ctx_kind,
+        durable_slot,
+        false,
+    );
+    if crate::durable::is_window_unwinding(world) {
+        if let Some(slot) = durable_slot {
+            world.record_unwound_serve_handler(req.call_id.0, func_idx, *tls, slot);
+        }
+        return CapOutcome::Ready(vec![0]);
+    }
+    world.domain.finish_context(handler_ctx);
+    match outcome {
         InlineOutcome::Returned(vals) => {
             world.serve.complete(&world.waits, &req, SvcReply::Ok(vals));
             CapOutcome::Ready(vec![1])
@@ -1572,18 +1608,26 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
         // op 10: `detach(child) -> 0 | -EBADF`
         10 => {
             let child_h = *args.first().unwrap_or(&0) as i32;
-            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-            match pb.children.name(child_h) {
-                Named::Forged => CapOutcome::Trap(Trap::ThreadFault),
-                Named::Spent => CapOutcome::Ready(vec![errno::EBADF]),
-                Named::Live(slot) => {
-                    if let Some(c) = pb.children.retire(slot) {
-                        pb.owned_children
-                            .retain(|ch| ch.domain.id != c.world.domain.id);
+            let detached = {
+                let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+                match pb.children.name(child_h) {
+                    Named::Forged => return CapOutcome::Trap(Trap::ThreadFault),
+                    Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
+                    Named::Live(slot) => {
+                        if let Some(c) = pb.children.retire(slot) {
+                            pb.owned_children
+                                .retain(|ch| ch.domain.id != c.world.domain.id);
+                            Some(c.world)
+                        } else {
+                            None
+                        }
                     }
-                    CapOutcome::Ready(vec![0])
                 }
+            };
+            if let Some(ch) = detached {
+                world.record_detached_child(ch);
             }
+            CapOutcome::Ready(vec![0])
         }
 
         // op 12: `kill(child) -> 0 | -EBADF`
@@ -1943,6 +1987,7 @@ fn invoke_offer_entry(
                 parallel,
                 None,
                 kind,
+                pure_world.domain.shadow_arena().map(|_| 0u32),
                 false,
             );
             pure_world.finish_domain(ContextExit::Returned(Vec::new()));
@@ -2068,6 +2113,7 @@ fn invoke_animated_offer(
             parallel,
             single_busy.as_ref(),
             kind,
+            provider.world.domain.shadow_arena().map(|_| 0u32),
             allow_park_handback,
         )
     };
@@ -2124,7 +2170,7 @@ fn invoke_live_offer(
     caller_world: &Arc<DomainWorld>,
     carrier_id: CarrierId,
     ctx: ContextId,
-    kind: ContextKind,
+    _kind: ContextKind,
     live: &Arc<LiveOffer>,
     mapped_op: u32,
     args: &[i64],
@@ -2136,10 +2182,19 @@ fn invoke_live_offer(
         return CapOutcome::Trap(Trap::CapFault);
     };
 
-    // Re-entrant self-call (#2742 / #2842): target is our own domain -> execute synchronously
-    // inline rather than deadlocking on our own ServeQueue!
+    // Re-entrant self-call (#2742 / #2842 / #2804): target is our own domain -> execute
+    // synchronously inline on its own durable shadow slot (returning `-EAGAIN` if the bounded
+    // `ShadowArena` slot pool is exhausted) rather than deadlocking or aliasing slot 0!
     if live.target.domain.id == caller_world.domain.id {
-        return match run_inline_func(
+        let durable_slot = match caller_world.alloc_and_init_shadow_slot() {
+            Ok(s) => s,
+            Err(e) => return CapOutcome::Ready(vec![e]),
+        };
+        let self_kind = ContextKind::ServeHandler(temen_kernel::CallId(0));
+        let handler_ctx = caller_world
+            .domain
+            .register_context(self_kind, durable_slot);
+        let outcome = run_inline_func(
             caller_world,
             caller_world,
             func_idx,
@@ -2149,9 +2204,18 @@ fn invoke_live_offer(
             carrier_id,
             parallel,
             None,
-            kind,
+            self_kind,
+            durable_slot,
             false,
-        ) {
+        );
+        if crate::durable::is_window_unwinding(caller_world) {
+            if let Some(slot) = durable_slot {
+                caller_world.record_unwound_serve_handler(0, func_idx, *tls, slot);
+            }
+            return CapOutcome::Ready(vec![0]);
+        }
+        caller_world.domain.finish_context(handler_ctx);
+        return match outcome {
             InlineOutcome::Returned(vals) => CapOutcome::Ready(vals),
             InlineOutcome::Trapped(t) => CapOutcome::Trap(t),
             InlineOutcome::Parked { .. } => CapOutcome::Ready(vec![errno::EAGAIN]),
@@ -2602,6 +2666,7 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
         parent.reserved_size_log2,
         twin.caps,
     );
+    child_world.init_durable_window();
     // Launch child running `prepared.entry_func(prepared.entry_args)`.
     crate::driver::spawn_process_domain(
         parent,
@@ -2710,6 +2775,144 @@ pub(crate) fn execute_fork_bytecode(
     );
     // Keep `abandon` unused on success path (only invoked if pre-launch failed).
     let _ = twin.abandon;
+    parent.record_fork_twin(pid, Arc::clone(&child_world));
     crate::driver::spawn_forked_bytecode_domain(parent, child_world, child_exec, lane_guard);
+    i64::from(pid)
+}
+
+/// Execute durable `fork` on `Engine::Cranelift` (`#3203`): after the parent unwound its live
+/// stack into shadow slot `0`, snapshot the parent's `KernelMemory` (`PageMap` + unwound shadow
+/// frames), inject leaf reply `0` into the child's shadow slot `0` and `STATE_REWINDING` into its
+/// thaw word, launch the child rewinding from `entry_func(entry_args)` with `parent_tls`, and
+/// return `child_pid` (or `-errno` on failure) for the caller to inject into the parent's leaf
+/// reply before rewinding the parent!
+#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+pub(crate) fn execute_fork_cranelift(
+    parent: &Arc<DomainWorld>,
+    entry_func: u32,
+    entry_args: &[i64],
+    parent_tls: i64,
+    plan: CloneDomainPlan,
+) -> i64 {
+    use temen_ir::durable_abi::{STATE_NORMAL, STATE_REWINDING};
+    use temen_kernel::GuestMem;
+
+    let CloneDomainPlan {
+        fork_factory,
+        child_pid,
+    } = plan;
+    let Some(shadow) = parent.domain.shadow_arena() else {
+        return errno::ENOSYS;
+    };
+    let parent_img = parent.image();
+    let compiled = match &parent_img.engine {
+        Engine::Cranelift(c) => Arc::clone(c),
+        Engine::Bytecode(_) => return errno::ENOSYS,
+    };
+    let Some(ref parent_kmem) = parent_img.kernel_mem else {
+        return errno::ENOSYS;
+    };
+    let budget = parent.domain.budget;
+    let mem_bytes = parent_kmem.window_size();
+
+    // 1. Charge tasks, memory, and D66 lane before calling `fork_factory`.
+    if !parent.budgets.charge_tasks(budget, 1) {
+        return errno::EAGAIN;
+    }
+    if mem_bytes > 0 && !parent.budgets.charge_mem(budget, mem_bytes) {
+        parent.budgets.refund_tasks(budget, 1);
+        return errno::ENOMEM;
+    }
+    let Some(lane_guard) = LaneGuard::acquire(&parent.budgets, budget) else {
+        parent.budgets.refund_mem(budget, mem_bytes);
+        parent.budgets.refund_tasks(budget, 1);
+        return errno::EAGAIN;
+    };
+
+    // 2. Snapshot parent `KernelMemory` (preserving grown extent, RO/Unmapped pages, and the
+    //    unwound durable shadow stack in slot 0!) onto a fresh blank `KernelMemory`.
+    let (mapped, pages) = crate::durable::snapshot_guest_mem(parent_kmem.as_ref(), &[]);
+    let res_log2 = parent_kmem.reserved_size().trailing_zeros() as u8;
+    let init_log2 = compiled
+        .memory_size_log2
+        .unwrap_or_else(|| mapped.max(4096).next_power_of_two().trailing_zeros() as u8)
+        .min(res_log2);
+    let Some(child_kmem) =
+        temen_jit::kernel_engine::KernelMemory::try_new_growable(init_log2, res_log2, &[])
+    else {
+        drop(lane_guard);
+        parent.budgets.refund_mem(budget, mem_bytes);
+        parent.budgets.refund_tasks(budget, 1);
+        return errno::ENOMEM;
+    };
+    if crate::durable::restore_guest_mem(child_kmem.as_ref(), mapped, &pages, &[]).is_err() {
+        drop(lane_guard);
+        parent.budgets.refund_mem(budget, mem_bytes);
+        parent.budgets.refund_tasks(budget, 1);
+        return errno::ENOMEM;
+    }
+
+    // Arm the child's shadow arena for rewind with `fork()` leaf reply = 0.
+    let _ = crate::durable::write_freeze_state(child_kmem.as_ref(), shadow, STATE_NORMAL);
+    let _ = crate::durable::write_thaw_state(child_kmem.as_ref(), shadow, 0, STATE_REWINDING);
+    let _ = crate::durable::inject_leaf_reply_mem(child_kmem.as_ref(), shadow, 0, 0);
+
+    let child_pb = parent
+        .powerbox
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone_for_fork();
+
+    // 3. Mint child `Domain` with `LateHooks` and invoke `fork_factory`.
+    let pid = child_pid.unwrap_or_else(|| parent.runtime.alloc_pid());
+    let late_hooks = LateHooks::new();
+    let hooks_dyn: Arc<dyn temen_kernel::LifecycleHooks> = late_hooks.clone();
+    let child_id = parent.runtime.alloc_domain_id();
+    let child_dom = Domain::new(child_id, budget, hooks_dyn);
+    parent.runtime.register_domain(&child_dom);
+    let child_ctl =
+        temen_kernel::DomainControl::new(Arc::clone(&child_dom), Arc::clone(&parent.waits));
+
+    let Some(twin) = fork_factory(pid, child_id, child_ctl.clone(), Arc::clone(&parent.waits))
+    else {
+        parent.runtime.unregister_domain(child_id);
+        drop(lane_guard);
+        parent.budgets.refund_mem(budget, mem_bytes);
+        parent.budgets.refund_tasks(budget, 1);
+        return errno::EAGAIN;
+    };
+    late_hooks.set(twin.hooks);
+
+    let child_image = DomainImage {
+        engine: Engine::Cranelift(compiled),
+        bytecode_mem: None,
+        kernel_mem: Some(child_kmem),
+        initial_mem_bytes: mem_bytes,
+    };
+    let child_world = DomainWorld::from_prepared(
+        Arc::clone(&parent.runtime),
+        child_dom,
+        child_ctl,
+        child_image,
+        child_pb,
+        parent.fuel_chunk,
+        parent.quantum,
+        parent.reserved_size_log2,
+        twin.caps,
+    );
+    let _ = twin.abandon;
+    parent.record_fork_twin(pid, Arc::clone(&child_world));
+
+    let child_args = entry_args.to_vec();
+    let jh = std::thread::spawn(move || {
+        let _lane = lane_guard;
+        let _ = crate::cranelift::run_cranelift_entry_with_tls(
+            &child_world,
+            entry_func,
+            &child_args,
+            parent_tls,
+        );
+    });
+    parent.runtime.push_process_thread(jh);
     i64::from(pid)
 }

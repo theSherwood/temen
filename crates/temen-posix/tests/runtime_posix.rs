@@ -784,3 +784,217 @@ block 2 (vpid: i64) {
         );
     }
 }
+
+/// Stage 2d (`#3203`): Cranelift durable `fork()` + `execve()` + `waitpid()` end-to-end on
+/// `temen-posix` (`temen-durable` unwind + leaf-reply injection + rewind).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn runtime_posix_durable_cranelift_fork_exec_waitpid() {
+    let mut child_bin = parse(
+        r#"
+memory 16
+type 0 (i64, i64, i64) -> (i64)
+type 1 (i64) -> ()
+import 0 func "__px_write" 0
+import 1 func "__px_exit" 1
+func () -> (i64) {
+block 0 () {
+  vfd1 = i64.const 1
+  vp = i64.const 32768
+  vlen = i64.const 6
+  vw = call.import 0 (vfd1, vp, vlen)
+  v7 = i64.const 7
+  call.import 1 (v7)
+  return v7
+}
+}
+"#,
+    );
+    child_bin.data.push(temen_ir::Data {
+        offset: 32768,
+        readonly: true,
+        bytes: b"CHILD\n".to_vec(),
+    });
+
+    // Parent declares a shadow arena (`[32768, 49152)`), keeping static data at `65536` and
+    // private scratch at `81920` cleanly outside the shadow arena!
+    let mut parent = parse(
+        r#"
+memory 17 shadow 32768 49152
+type 0 () -> (i64)
+type 1 (i64, i64, i64) -> (i64)
+type 2 (i64) -> ()
+type 3 (i64) -> (i64)
+import 0 func "__px_fork" 3
+import 1 func "__px_execve" 1
+import 2 func "__px_waitpid" 1
+import 3 func "__px_write" 1
+import 4 func "__px_getppid" 0
+import 5 func "__px_exit" 2
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 81920
+  v123 = i64.const 123
+  i64.store vp v123
+  v0 = i64.const 0
+  vpid = call.import 0 (v0)
+  vis_child = i64.eq vpid v0
+  br_if vis_child 1 () 4 (vpid)
+}
+block 1 () {
+  vppid = call.import 4 ()
+  v1 = i64.const 1
+  vok = i64.eq vppid v1
+  br_if vok 2 () 3 ()
+}
+block 2 () {
+  vp = i64.const 81920
+  v0 = i64.const 0
+  v999 = i64.const 999
+  i64.store vp v999
+  vpath = i64.const 65536
+  vargv = i64.const 81984
+  venvp = i64.const 82016
+  i64.store vargv vpath offset=0
+  i64.store vargv v0 offset=8
+  i64.store venvp v0 offset=0
+  vr = call.import 1 (vpath, vargv, venvp)
+  return vr
+}
+block 3 () {
+  v91 = i64.const 91
+  call.import 5 (v91)
+  return v91
+}
+block 4 (vpid: i64) {
+  v0 = i64.const 0
+  vp = i64.const 81920
+  vst_ptr = i64.const 82048
+  vw = call.import 2 (vpid, vst_ptr, v0)
+  vst = i32.load vst_ptr
+  vpriv = i64.load vp
+  vst64 = i64.extend_i32_u vst
+  vsum = i64.add vpriv vst64
+  vfd1 = i64.const 1
+  vpmsg = i64.const 65552
+  vlen = i64.const 7
+  vwr = call.import 3 (vfd1, vpmsg, vlen)
+  return vsum
+}
+}
+"#,
+    );
+    parent.data.push(temen_ir::Data {
+        offset: 65536,
+        readonly: true,
+        bytes: b"/bin/child\0".to_vec(),
+    });
+    parent.data.push(temen_ir::Data {
+        offset: 65552,
+        readonly: true,
+        bytes: b"PARENT\n".to_vec(),
+    });
+    let durable_parent =
+        temen_durable::transform_module_assume_confined(&parent).expect("durable transform");
+    temen_verify::verify_module(&durable_parent).expect("verify durable parent");
+
+    let posix = Posix::new_runtime(98304, 131072, Vec::new());
+    posix.register_runtime_executable("/bin/child", compile_engine(&child_bin, true));
+    let mut cfg = RunConfig {
+        mode: RunMode::Parallel,
+        ..RunConfig::default()
+    };
+    posix.configure_run(&mut cfg);
+    let out = run(compile_engine(&durable_parent, true), 0, &[], cfg);
+    // 123 + (7 << 8) = 1915
+    assert_eq!(out.exit, ContextExit::Returned(vec![1915]));
+    assert_eq!(
+        String::from_utf8(posix.stdout()).unwrap(),
+        "CHILD\nPARENT\n",
+        "Cranelift durable fork + execve + waitpid output"
+    );
+}
+
+/// Stage 2d (`#3203`, closing `#2554`): run POSIX `pipe()` + `fork()` + `waitpid()` live inside
+/// `RuntimeDebugSession` — zero `Declined` traps!
+#[test]
+fn runtime_posix_debug_session_fork_pipe_waitpid_2554() {
+    let mut prog = parse(
+        r#"
+memory 17
+type 0 (i64) -> (i64)
+type 1 (i64, i64, i64) -> (i64)
+type 2 (i64) -> ()
+import 0 func "__px_pipe" 0
+import 1 func "__px_fork" 0
+import 2 func "__px_write" 1
+import 3 func "__px_read" 1
+import 4 func "__px_close" 0
+import 5 func "__px_waitpid" 1
+import 6 func "__px_exit" 2
+func () -> (i64) {
+block 0 () {
+  vfds = i64.const 49152
+  vp_res = call.import 0 (vfds)
+  vrfd32 = i32.load vfds offset=0
+  vwfd32 = i32.load vfds offset=4
+  vrfd = i64.extend_i32_s vrfd32
+  vwfd = i64.extend_i32_s vwfd32
+  v0 = i64.const 0
+  vpid = call.import 1 (v0)
+  vis_child = i64.eq vpid v0
+  br_if vis_child 1 (vrfd, vwfd) 2 (vpid, vrfd, vwfd)
+}
+block 1 (vrfd: i64, vwfd: i64) {
+  vc1 = call.import 4 (vrfd)
+  vmsg = i64.const 32768
+  v4 = i64.const 4
+  vw = call.import 2 (vwfd, vmsg, v4)
+  vc2 = call.import 4 (vwfd)
+  v0 = i64.const 0
+  call.import 6 (v0)
+  return v0
+}
+block 2 (vpid: i64, vrfd: i64, vwfd: i64) {
+  vc1 = call.import 4 (vwfd)
+  vst = i64.const 49280
+  v0 = i64.const 0
+  vw = call.import 5 (vpid, vst, v0)
+  vbuf = i64.const 49200
+  v16 = i64.const 16
+  vn = call.import 3 (vrfd, vbuf, v16)
+  vfd1 = i64.const 1
+  vw_out = call.import 2 (vfd1, vbuf, vn)
+  vc2 = call.import 4 (vrfd)
+  return vn
+}
+}
+"#,
+    );
+    prog.data.push(temen_ir::Data {
+        offset: 32768,
+        readonly: true,
+        bytes: b"PIPE".to_vec(),
+    });
+
+    let posix = Posix::new_runtime(65536, 131072, Vec::new());
+    let mut cfg = RunConfig {
+        mode: RunMode::Cooperative,
+        ..RunConfig::default()
+    };
+    posix.configure_run(&mut cfg);
+    let mut dbg = temen_runtime::RuntimeDebugSession::new(
+        compile_bytecode(&prog).expect("compile"),
+        0,
+        &[],
+        cfg,
+    )
+    .expect("debug session");
+
+    assert_eq!(
+        dbg.run_until_stop(),
+        temen_runtime::DebugStop::Exited(ContextExit::Returned(vec![4])),
+        "RuntimeDebugSession ran POSIX pipe + fork + waitpid live (#2554)"
+    );
+    assert_eq!(String::from_utf8(posix.stdout()).unwrap(), "PIPE");
+}

@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["interp"]
+interp = ["dep:temen-interp"]
+
 [dependencies]
 temen-ir.workspace = true
 temen-encode.workspace = true
-temen-interp.workspace = true
+temen-interp = { workspace = true, optional = true }
 
 [dev-dependencies]
 temen-fs.workspace = true

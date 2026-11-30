@@ -23,6 +23,11 @@ use crate::types::{
     CarrierId, ContextExit, ContextId, ContextKind, ContextState, DomainId, LifecycleHooks,
     PollAction, PollFlags, Trap, WaitKey, WaitableId, WakeReason, MAX_SIG_HANDLER_NEST,
 };
+
+/// Returned by [`Domain::try_alloc_durable_slot`] when a durable domain's bounded `ShadowArena`
+/// slot pool has no free slots left (`#2804`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ShadowArenaExhausted;
 use crate::wait::WaitIndex;
 
 /// Default no-op lifecycle hooks (used when no personality such as `temen-posix` is attached).
@@ -181,6 +186,11 @@ struct DomainTable {
     next_fiber_gen: u32,
     terminal: Option<ContextExit>,
     paused: bool,
+    /// Declared durable shadow arena for this domain (`Memory.shadow`), if any.
+    shadow: Option<temen_ir::durable_abi::ShadowArena>,
+    /// Bitmask of allocated shadow-arena slots (`bit s == 1` => slot `s` is live). Slot `0` is
+    /// permanently owned by `ContextKind::Root` when `shadow.is_some()`.
+    durable_slots: u64,
 }
 
 /// One isolation domain: one window identity, one lifetime (Invariant 6), one shared safepoint
@@ -227,6 +237,8 @@ impl Domain {
                 next_fiber_gen: 1,
                 terminal: None,
                 paused: false,
+                shadow: None,
+                durable_slots: 0,
             }),
             pause_cv: Condvar::new(),
             hooks,
@@ -262,6 +274,89 @@ impl Domain {
         self.multi_carrier.store(true, Ordering::Release);
     }
 
+    /// Configure (or clear, e.g. on `execve`) the declared durable [`ShadowArena`] for this domain.
+    /// When `Some(arena)` with `arena.contexts() > 0`, slot `0` is permanently assigned to `Root`.
+    pub fn configure_shadow(&self, shadow: Option<temen_ir::durable_abi::ShadowArena>) {
+        let mut t = lock_unpoisoned(&self.table);
+        let active = shadow.filter(|a| a.contexts() > 0);
+        t.shadow = active;
+        t.durable_slots = if active.is_some() { 1 } else { 0 };
+        if let Some(root) = t.contexts.first_mut() {
+            root.durable_slot = active.map(|_| 0);
+        }
+    }
+
+    /// Return the domain's declared durable [`ShadowArena`], if any.
+    pub fn shadow_arena(&self) -> Option<temen_ir::durable_abi::ShadowArena> {
+        lock_unpoisoned(&self.table).shadow
+    }
+
+    /// Allocate a bounded durable shadow-arena slot for a non-root context (`Thread`,
+    /// `GuestFiber`, or `ServeHandler` — `#2804`).
+    ///
+    /// - Non-durable domain (`shadow == None`): returns `Ok(None)`.
+    /// - Durable domain with a free slot in `1..contexts.min(64)`: marks it live and returns
+    ///   `Ok(Some(slot))`.
+    /// - Durable domain whose shadow-arena slots are exhausted: returns `Err(ShadowArenaExhausted)`
+    ///   so callers fail probeably (`-EAGAIN` for `ServeHandler`, `ThreadFault` for
+    ///   `thread.spawn`, `FiberFault` for `cont.new`).
+    pub fn try_alloc_durable_slot(&self) -> Result<Option<u32>, ShadowArenaExhausted> {
+        let mut t = lock_unpoisoned(&self.table);
+        let Some(arena) = t.shadow else {
+            return Ok(None);
+        };
+        let cap = arena
+            .contexts()
+            .min(temen_ir::durable_abi::MAX_SHADOW_CONTEXTS) as u32;
+        for slot in 1..cap {
+            let bit = 1u64 << slot;
+            if t.durable_slots & bit == 0 {
+                t.durable_slots |= bit;
+                return Ok(Some(slot));
+            }
+        }
+        Err(ShadowArenaExhausted)
+    }
+
+    /// Reserve a specific shadow-arena `slot` (used on thaw to restore captured slot assignments).
+    pub fn reserve_durable_slot(&self, slot: u32) -> bool {
+        let mut t = lock_unpoisoned(&self.table);
+        let Some(arena) = t.shadow else {
+            return false;
+        };
+        let cap = arena
+            .contexts()
+            .min(temen_ir::durable_abi::MAX_SHADOW_CONTEXTS) as u32;
+        if slot == 0 || slot >= cap {
+            return false;
+        }
+        let bit = 1u64 << slot;
+        if t.durable_slots & bit != 0 {
+            return false;
+        }
+        t.durable_slots |= bit;
+        true
+    }
+
+    /// Release a previously allocated non-root shadow-arena slot back to the pool.
+    pub fn free_durable_slot(&self, slot: u32) {
+        if slot == 0 || slot >= 64 {
+            return;
+        }
+        let mut t = lock_unpoisoned(&self.table);
+        t.durable_slots &= !(1u64 << slot);
+    }
+
+    /// Compute the guest-memory base offset for `slot` (`0` if non-durable or `slot == None`).
+    pub fn durable_shadow_base(&self, slot: Option<u32>) -> u64 {
+        let Some(s) = slot else {
+            return 0;
+        };
+        lock_unpoisoned(&self.table)
+            .shadow
+            .map_or(0, |a| a.region_base(s as usize))
+    }
+
     /// Register a new `Thread` or `ServeHandler` context in this domain.
     pub fn register_context(&self, kind: ContextKind, durable_slot: Option<u32>) -> ContextId {
         let mut t = lock_unpoisoned(&self.table);
@@ -277,6 +372,19 @@ impl Domain {
             self.promote_multi_carrier();
         }
         id
+    }
+
+    /// Mark a non-root context finished and automatically release its durable shadow slot.
+    pub fn finish_context(&self, ctx: ContextId) {
+        let mut t = lock_unpoisoned(&self.table);
+        if let Some(m) = t.contexts.get_mut(ctx.0 as usize) {
+            m.state = ContextState::Done;
+            if let Some(slot) = m.durable_slot.take() {
+                if slot > 0 && slot < 64 {
+                    t.durable_slots &= !(1u64 << slot);
+                }
+            }
+        }
     }
 
     /// Allocate a new `GuestFiber` context and generational handle (`[0:8][gen:32][slot:24]`).
@@ -432,6 +540,66 @@ impl Domain {
         false
     }
 
+    /// Restore a thawed `GuestFiber` at its exact generational handle `(slot, gen)` so handles
+    /// spilled inside the guest's durable shadow frames remain valid after thaw.
+    pub fn restore_fiber(
+        &self,
+        slot: u32,
+        gen: u32,
+        durable_slot: Option<u32>,
+    ) -> Option<(ContextId, i64)> {
+        if gen == 0 {
+            return None;
+        }
+        let mut t = lock_unpoisoned(&self.table);
+        let idx = slot as usize;
+        if idx >= t.fibers.len() {
+            t.fibers.resize_with(idx + 1, || None);
+            t.fiber_issued_gen.resize(idx + 1, 0);
+        }
+        if t.fibers[idx].is_some() {
+            return None;
+        }
+        let ctx = ContextId(t.next_ctx);
+        t.next_ctx += 1;
+        t.contexts.push(ContextMeta {
+            id: ctx,
+            kind: ContextKind::GuestFiber,
+            state: ContextState::Suspended,
+            durable_slot,
+        });
+        t.fibers[idx] = Some(FiberEntry {
+            gen,
+            ctx,
+            state: FiberSlotState::Suspended,
+        });
+        if gen > t.fiber_issued_gen[idx] {
+            t.fiber_issued_gen[idx] = gen;
+        }
+        if gen >= t.next_fiber_gen {
+            t.next_fiber_gen = gen.wrapping_add(1).max(1);
+        }
+        t.free_fiber_slots.retain(|&s| s != slot);
+        Some((ctx, pack_fiber_handle(slot, gen)))
+    }
+
+    /// Snapshot live fiber handles `(slot, gen, ctx, durable_slot)` for durable freeze capture.
+    pub fn live_fibers(&self) -> Vec<(u32, u32, ContextId, Option<u32>)> {
+        let t = lock_unpoisoned(&self.table);
+        t.fibers
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                let e = entry.as_ref()?;
+                let dslot = t
+                    .contexts
+                    .get(e.ctx.0 as usize)
+                    .and_then(|m| m.durable_slot);
+                Some((slot as u32, e.gen, e.ctx, dslot))
+            })
+            .collect()
+    }
+
     /// Mark a `GuestFiber` completed and recycle its slot with a fresh generation so stale handles
     /// return `Spent` (`-EBADF`, `#2667`) and unissued handles trap `FiberFault`.
     pub fn finish_fiber(&self, handle: i64) -> bool {
@@ -451,6 +619,11 @@ impl Domain {
         t.free_fiber_slots.push(slot);
         if let Some(m) = t.contexts.get_mut(ctx.0 as usize) {
             m.state = ContextState::Done;
+            if let Some(dslot) = m.durable_slot.take() {
+                if dslot > 0 && dslot < 64 {
+                    t.durable_slots &= !(1u64 << dslot);
+                }
+            }
         }
         true
     }
@@ -487,6 +660,12 @@ impl Domain {
         self.poll_flags().contains(PollFlags::PAUSED)
     }
 
+    /// True if a durable freeze quiesce has been requested on this domain.
+    #[inline]
+    pub fn is_freezing(&self) -> bool {
+        self.poll_flags().contains(PollFlags::FREEZE)
+    }
+
     /// True if a deliverable async upcall is armed on this domain (`^C` pre-park race check).
     #[inline]
     pub fn is_interrupt_pending(&self) -> bool {
@@ -495,16 +674,17 @@ impl Domain {
     }
 
     /// Block the calling OS-thread Carrier on this domain's real `Condvar` pause gate until
-    /// `DomainControl::set_paused(false)`, `end()`, or `kill()` wakes it (replacing busy-spin).
+    /// `DomainControl::set_paused(false)`, `trigger_freeze()`, `end()`, or `kill()` wakes it.
     ///
-    /// Returns `true` if the domain resumed normally, `false` if the domain ended or was killed
-    /// while paused.
+    /// Returns `true` if the domain resumed normally (or is unwinding for freeze), `false` if the
+    /// domain ended or was killed while paused.
     pub fn wait_while_paused(&self) -> bool {
         let mut t = lock_unpoisoned(&self.table);
         while t.paused
             && t.terminal.is_none()
             && !self.poll_flags().contains(PollFlags::KILL)
             && !self.poll_flags().contains(PollFlags::ENDED)
+            && !self.poll_flags().contains(PollFlags::FREEZE)
         {
             t = wait_unpoisoned(&self.pause_cv, t);
         }
@@ -603,6 +783,28 @@ impl DomainControl {
             }
         }
         self.waits.set_domain_paused(self.domain.id, paused);
+    }
+
+    /// Request a durable freeze quiesce on this domain: sets `PollFlags::FREEZE`, wakes any
+    /// paused Carriers out of the pause gate, and wakes all parked waiters in this domain with
+    /// [`WakeReason::Freeze`] so every context unwinds cleanly into its shadow slot.
+    pub fn trigger_freeze(&self) -> u32 {
+        {
+            let _t = lock_unpoisoned(&self.domain.table);
+            self.domain
+                .poll
+                .fetch_or(PollFlags::FREEZE, Ordering::Release);
+            self.domain.pause_cv.notify_all();
+        }
+        self.waits
+            .wake_domain(self.domain.id, WakeReason::Freeze, false)
+    }
+
+    /// Clear `PollFlags::FREEZE` (e.g., after a domain completes an internal checkpoint or thaw).
+    pub fn clear_freeze(&self) {
+        self.domain
+            .poll
+            .fetch_and(!PollFlags::FREEZE, Ordering::Release);
     }
 
     /// Verb 2: interrupt all interruptible parks in this domain (`^C` / `-EINTR`).
@@ -790,5 +992,57 @@ mod tests {
             domain.evaluate_poll(domain.poll_flags(), 0),
             PollAction::Terminate(Trap::Exit(7))
         );
+    }
+
+    #[test]
+    fn durable_shadow_slot_pool_and_freeze_verbs() {
+        let waits = Arc::new(WaitIndex::default());
+        let domain = Domain::new(DomainId(6), BudgetId::ROOT, Arc::new(NoopLifecycleHooks));
+        let ctl = DomainControl::new(Arc::clone(&domain), Arc::clone(&waits));
+
+        // Non-durable domain yields Ok(None) without error.
+        assert_eq!(domain.try_alloc_durable_slot(), Ok(None));
+
+        // Configure a 3-slot shadow arena: slot 0 = Root, slots 1 & 2 = allocatable.
+        let arena = temen_ir::durable_abi::ShadowArena::new(16384, 16384 + 3 * 4096);
+        domain.configure_shadow(Some(arena));
+        assert_eq!(domain.durable_shadow_base(Some(0)), 16384);
+
+        let s1 = domain.try_alloc_durable_slot().unwrap().unwrap();
+        let s2 = domain.try_alloc_durable_slot().unwrap().unwrap();
+        assert_eq!((s1, s2), (1, 2));
+        assert_eq!(domain.durable_shadow_base(Some(s1)), 16384 + 4096);
+        // Exhaustion returns Err(()) so ServeHandler returns -EAGAIN (#2804).
+        assert_eq!(domain.try_alloc_durable_slot(), Err(ShadowArenaExhausted));
+
+        // Register a ServeHandler on s1 and finish it -> slot 1 is automatically freed!
+        let h_ctx = domain.register_context(ContextKind::ServeHandler(crate::CallId(1)), Some(s1));
+        domain.finish_context(h_ctx);
+        assert_eq!(domain.try_alloc_durable_slot(), Ok(Some(1)));
+
+        // Fiber finishing releases its slot too.
+        let (_fctx, fhandle) = domain.create_fiber(Some(s2));
+        assert!(domain.finish_fiber(fhandle));
+        assert_eq!(domain.try_alloc_durable_slot(), Ok(Some(2)));
+
+        // Restoring a fiber preserves its exact (slot, gen) handle.
+        let (rctx, rhandle) = domain.restore_fiber(4, 9, None).unwrap();
+        assert_eq!(
+            domain.claim_fiber_resume(rhandle, CarrierId(0)),
+            FiberResumeClaim::Claimed {
+                ctx: rctx,
+                wake: None
+            }
+        );
+
+        // `trigger_freeze` sets PollFlags::FREEZE and clears cleanly.
+        ctl.trigger_freeze();
+        assert!(domain.is_freezing());
+        assert_eq!(
+            domain.evaluate_poll(domain.poll_flags(), 0),
+            PollAction::Freeze
+        );
+        ctl.clear_freeze();
+        assert!(!domain.is_freezing());
     }
 }
