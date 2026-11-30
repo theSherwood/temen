@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use temen_bytecode::ExecState;
 use temen_encode::decode_module as decode_ir;
@@ -19,14 +19,18 @@ use temen_ir::{
 };
 use temen_kernel::{
     BudgetId, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, Domain,
-    DomainId, FuelCell, LaneGuard, Limits, MemSpaceId, ServeQueue, SvcReply, SvcReplySlot,
-    SvcRequest, Trap, WaitIndex, WaitKey, WaitableId, WaiterSpec, WakeReason,
+    DomainId, FuelCell, GuestMem, LaneGuard, LateHooks, Limits, MemSpaceId, ServeQueue, SvcReply,
+    SvcReplySlot, SvcRequest, Trap, WaitIndex, WaitKey, WaitableId, WaiterSpec, WakeReason,
 };
 
 use crate::driver::{
-    run_inline_func, spawn_child_domain, DomainWorld, InlineOutcome, InlineParkKind,
+    run_inline_func, spawn_child_domain, DomainImage, DomainWorld, InlineOutcome, InlineParkKind,
 };
-use crate::{compile_bytecode, BuildError, Engine, RunConfig, RunMode};
+use crate::mem::BytecodeMem;
+use crate::{
+    compile_bytecode, BuildError, CapResult, CloneDomainPlan, Engine, ExecImageSource,
+    ReplaceImagePlan, RunConfig, RunMode, SpawnProcessPlan,
+};
 
 /// Bounded spawn grant record count & name length (matching `temen-interp` `#2349`).
 pub const MAX_SPAWN_GRANTS: u64 = 64;
@@ -82,6 +86,14 @@ pub enum GrantKind {
     },
     /// Named host capability forwarded to `RunConfig::caps`.
     Host { type_id: u32, inner_handle: i32 },
+    /// Named host capability carrying an op-ordered vtable `(op_names, op_sigs)` (e.g.
+    /// `temen-posix`'s `cap_vtable()`) so any `__px_*`-linked module binds through the unified
+    /// signature-checked `Powerbox::bind_imports` path across root, `execve`, and `pspawn`.
+    HostVtable {
+        type_id: u32,
+        inner_handle: i32,
+        vtable: Arc<(Vec<String>, Vec<FuncType>)>,
+    },
 }
 
 /// Pure stateless guest offer (`OfferEntry.state = None` in `OFFER_TRANSPORT.md`).
@@ -133,7 +145,11 @@ pub enum CapKind {
     PureOffer(Arc<PureOffer>),
     AnimatedOffer(Arc<AnimatedProvider>),
     LiveOffer(Arc<LiveOffer>),
-    Host { type_id: u32, inner_handle: i32 },
+    Host {
+        type_id: u32,
+        inner_handle: i32,
+        vtable: Option<Arc<(Vec<String>, Vec<FuncType>)>>,
+    },
 }
 
 /// One live §14 child domain tracked in a parent's child table (`temen_ir::handles::Table`).
@@ -230,21 +246,36 @@ pub struct Runtime {
     pub budgets: Arc<BudgetTree>,
     pub waits: Arc<WaitIndex>,
     pub mode: RunMode,
+    pub external_wake: bool,
     domains: Arc<Mutex<HashMap<DomainId, Weak<Domain>>>>,
     ifaces: Mutex<IfaceInterner>,
     next_domain: AtomicU32,
+    next_pid: AtomicU32,
     next_waitable: AtomicU64,
     next_mem_space: AtomicU64,
     pub(crate) coop_inbox: Mutex<VecDeque<CoopSpawn>>,
+    coop_doorbell: Arc<(Mutex<u64>, Condvar)>,
     wait_checks: Mutex<HashMap<WaitKey, WaitCheck>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    process_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl Runtime {
     pub fn new(limits: Limits, mode: RunMode) -> Arc<Runtime> {
+        Self::new_with_external_wake(limits, mode, false)
+    }
+
+    pub fn new_with_external_wake(
+        limits: Limits,
+        mode: RunMode,
+        external_wake: bool,
+    ) -> Arc<Runtime> {
         let budgets = Arc::new(BudgetTree::new(limits));
         let domains: Arc<Mutex<HashMap<DomainId, Weak<Domain>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let coop_doorbell = Arc::new((Mutex::new(0u64), Condvar::new()));
         let doms_for_wake = Arc::clone(&domains);
+        let bell_for_wake = Arc::clone(&coop_doorbell);
         let on_wake = Arc::new(move |spec: WaiterSpec, reason: WakeReason| {
             if spec.kind == ContextKind::GuestFiber {
                 let dom = doms_for_wake
@@ -256,24 +287,110 @@ impl Runtime {
                     d.wake_fiber_by_ctx(spec.ctx, reason);
                 }
             }
+            let (lock, cv) = &*bell_for_wake;
+            let mut gen = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *gen = gen.wrapping_add(1);
+            cv.notify_all();
         });
         let waits = Arc::new(WaitIndex::new(Some(on_wake)));
         Arc::new(Runtime {
             budgets,
             waits,
             mode,
+            external_wake,
             domains,
             ifaces: Mutex::new(IfaceInterner::default()),
             next_domain: AtomicU32::new(0),
+            next_pid: AtomicU32::new(2),
             next_waitable: AtomicU64::new(RUNTIME_WAITABLE_BASE),
             next_mem_space: AtomicU64::new(1),
             coop_inbox: Mutex::new(VecDeque::new()),
+            coop_doorbell,
             wait_checks: Mutex::new(HashMap::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            process_threads: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Snapshot the current cooperative doorbell generation before checking runnable/parked state.
+    pub(crate) fn doorbell_epoch(&self) -> u64 {
+        *self
+            .coop_doorbell
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Block the cooperative Carrier until an external wake (`WaitIndex::notify`, `interrupt_parks`,
+    /// `set_paused(false)`, `end`, `kill`) advances the doorbell past `seen_epoch`.
+    pub(crate) fn wait_doorbell(&self, seen_epoch: u64) {
+        let (lock, cv) = &*self.coop_doorbell;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *g == seen_epoch {
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Block the cooperative Carrier until either the doorbell advances past `seen_epoch` or
+    /// `dur` elapses.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn wait_doorbell_timeout(&self, seen_epoch: u64, dur: std::time::Duration) {
+        let (lock, cv) = &*self.coop_doorbell;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == seen_epoch {
+            let _ = cv.wait_timeout(g, dur);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn push_process_thread(&self, jh: std::thread::JoinHandle<()>) {
+        self.process_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(jh);
+    }
+
+    /// Terminate any remaining live domains in this runtime (called on root exit so orphaned
+    /// background processes cannot outlive the root run or hang `join_process_threads`).
+    pub(crate) fn shutdown_all_domains(&self) {
+        let live: Vec<Arc<Domain>> = {
+            let map = self.domains.lock().unwrap_or_else(|e| e.into_inner());
+            map.values().filter_map(Weak::upgrade).collect()
+        };
+        for dom in live {
+            if dom.terminal_exit().is_none() {
+                let ctl = temen_kernel::DomainControl::new(dom, Arc::clone(&self.waits));
+                ctl.kill();
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn join_process_threads(&self) {
+        loop {
+            let handles: Vec<_> = {
+                let mut g = self
+                    .process_threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *g)
+            };
+            if handles.is_empty() {
+                break;
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        }
     }
 
     pub fn alloc_domain_id(&self) -> DomainId {
         DomainId(self.next_domain.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Allocate a monotonic process ID (`2, 3, ...`; root is `1`).
+    pub fn alloc_pid(&self) -> i32 {
+        self.next_pid.fetch_add(1, Ordering::Relaxed) as i32
     }
 
     pub fn alloc_waitable(&self) -> WaitableId {
@@ -376,20 +493,42 @@ impl Powerbox {
         Ok(handle)
     }
 
-    /// Auto-bind all declared module `imports` from named grants already in this powerbox.
-    /// Returns `Err(unbound_name)` if any `ImportMode::Required` import lacks a covering grant.
+    /// Auto-bind all declared module `imports` from named grants or vtable-equipped host
+    /// capabilities already in this powerbox. Returns `Err(unbound_name)` if any
+    /// `ImportMode::Required` import lacks a covering grant.
     pub fn bind_imports(&mut self, engine: &Engine) -> Result<(), String> {
         let imports = engine.imports();
-        self.import_bindings.resize(imports.len(), None);
+        self.import_bindings = vec![None; imports.len()];
         for (i, im) in imports.iter().enumerate() {
             let Some(req_ops) = engine.import_named_ops(i as u32) else {
                 return Err(im.name.clone());
             };
-            let bound = self.names.get(&im.name).copied().and_then(|h| {
+            // 1. Direct named offer match (`names[im.name]`).
+            let mut bound = self.names.get(&im.name).copied().and_then(|h| {
                 let (_, entry) = self.caps.get_live(h)?;
                 let remap = entry_covers_ops(entry, &req_ops)?;
                 Some((h, remap))
             });
+            // 2. Host vtable match (e.g. `temen-posix`'s `__px_*` op vtable on `HOST_PROC`).
+            if bound.is_none() && req_ops.len() == 1 {
+                let (ref req_name, ref req_sig) = req_ops[0];
+                for (h, entry) in self.caps.iter_live() {
+                    if let CapKind::Host {
+                        vtable: Some(ref vt),
+                        ..
+                    } = entry.kind
+                    {
+                        if let Some(op_idx) =
+                            vt.0.iter()
+                                .zip(vt.1.iter())
+                                .position(|(n, s)| n == req_name && s == req_sig)
+                        {
+                            bound = Some((h, vec![op_idx as u32]));
+                            break;
+                        }
+                    }
+                }
+            }
             if let Some(b) = bound {
                 self.import_bindings[i] = Some(b);
             } else if im.mode == ImportMode::Required {
@@ -397,6 +536,72 @@ impl Powerbox {
             }
         }
         Ok(())
+    }
+
+    /// Clone capability grants and import bindings for a `fork()` twin (child starts with empty
+    /// `children` / `owned_children` since existing children belong to the parent).
+    pub fn clone_for_fork(&self) -> Powerbox {
+        let mut next = Powerbox::new(self.import_bindings.len());
+        let mut remap: HashMap<i32, i32> = HashMap::new();
+        for (old_h, entry) in self.caps.iter_live() {
+            if let Ok(new_h) = next.caps.issue(entry.clone()) {
+                remap.insert(old_h, new_h);
+            }
+        }
+        next.active = self.active;
+        for (name, &old_h) in &self.names {
+            if let Some(&new_h) = remap.get(&old_h) {
+                next.names.insert(name.clone(), new_h);
+            }
+        }
+        for (slot, b) in self.import_bindings.iter().enumerate() {
+            if let Some((old_h, op_map)) = b {
+                if let Some(&new_h) = remap.get(old_h) {
+                    next.import_bindings[slot] = Some((new_h, op_map.clone()));
+                }
+            }
+        }
+        next
+    }
+
+    /// Build a fresh `Powerbox` for a committed `execve` / `pspawn`, carrying all non-ephemeral
+    /// capabilities plus any handle explicitly listed in `keep_handles`, and returning
+    /// `(old_handle, new_handle)` remap pairs for every carried capability.
+    pub fn carry_for_exec(
+        &self,
+        keep_handles: Option<&[i32]>,
+        n_imports: usize,
+    ) -> (Powerbox, Vec<(i32, i32)>) {
+        let mut next = Powerbox::new(n_imports);
+        let mut pairs: Vec<(i32, i32)> = Vec::new();
+        let mut remap: HashMap<i32, i32> = HashMap::new();
+        for (old_h, entry) in self.caps.iter_live() {
+            let carry = match keep_handles {
+                None => true,
+                Some(keeps) => {
+                    // Always carry personalities (`Host { vtable: Some(_) }`) and built-ins;
+                    // filter plain un-vtabled `Host` handles against `keeps`.
+                    match &entry.kind {
+                        CapKind::Host { vtable: None, .. } => keeps.contains(&old_h),
+                        _ => true,
+                    }
+                }
+            };
+            if !carry {
+                continue;
+            }
+            if let Ok(new_h) = next.caps.issue(entry.clone()) {
+                next.active = true;
+                remap.insert(old_h, new_h);
+                pairs.push((old_h, new_h));
+            }
+        }
+        for (name, &old_h) in &self.names {
+            if let Some(&new_h) = remap.get(&old_h) {
+                next.names.insert(name.clone(), new_h);
+            }
+        }
+        (next, pairs)
     }
 }
 
@@ -550,6 +755,20 @@ pub(crate) fn materialize_grant(
             kind: CapKind::Host {
                 type_id: *type_id,
                 inner_handle: *inner_handle,
+                vtable: None,
+            },
+        }),
+        GrantKind::HostVtable {
+            type_id,
+            inner_handle,
+            vtable,
+        } => Ok(CapEntry {
+            type_id: *type_id,
+            label,
+            kind: CapKind::Host {
+                type_id: *type_id,
+                inner_handle: *inner_handle,
+                vtable: Some(Arc::clone(vtable)),
             },
         }),
         GrantKind::PureOffer { engine, export_idx } => {
@@ -637,13 +856,12 @@ fn make_live_offer_entry(
     export_idx: u32,
     label: Option<String>,
 ) -> Result<CapEntry, i64> {
-    let imp = target
-        .engine
+    let eng = target.engine();
+    let imp = eng
         .impl_exports()
         .get(export_idx as usize)
         .ok_or(errno::EINVAL)?;
-    let ops = target
-        .engine
+    let ops = eng
         .interface_named_ops(imp.interface)
         .ok_or(errno::EINVAL)?;
     let type_id = runtime.intern_iface(&ops);
@@ -675,15 +893,17 @@ pub(crate) fn dispatch_cap_call(
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
-) -> CapOutcome {
+) -> CapResult {
     // 1. Reflection & self-service (`CAP_SELF_TYPE_ID`).
     if type_id == CAP_SELF_TYPE_ID {
-        return dispatch_self(world, carrier_id, ctx, op, args, fuel, tls, parallel);
+        return CapResult::Kernel(dispatch_self(
+            world, carrier_id, ctx, op, args, fuel, tls, parallel,
+        ));
     }
 
     // 2. Runtime rebind (`Inst::ImportAttach`).
     if type_id == CAP_IMPORT_ATTACH_TYPE_ID {
-        return dispatch_import_attach(world, op, args);
+        return CapResult::Kernel(dispatch_import_attach(world, op, args));
     }
 
     // 3. Bound import call (`Inst::CallImport` / `Inst::CallSym`).
@@ -702,7 +922,7 @@ pub(crate) fn dispatch_cap_call(
                 })
         };
         let Some((entry, mapped_op)) = binding else {
-            return CapOutcome::Trap(Trap::CapFault);
+            return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
         };
         return invoke_offer_entry(
             world, carrier_id, ctx, kind, &entry, mapped_op, args, fuel, tls, parallel,
@@ -713,8 +933,9 @@ pub(crate) fn dispatch_cap_call(
     if type_id == CAP_DYN_TYPE_ID {
         let ty_idx = op & 0xFFFF;
         let op_idx = (op >> 16) as usize;
-        let Some(req_ops) = world.engine.interface_named_ops(ty_idx) else {
-            return CapOutcome::Trap(Trap::CapFault);
+        let eng = world.engine();
+        let Some(req_ops) = eng.interface_named_ops(ty_idx) else {
+            return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
         };
         let resolved = {
             let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -728,7 +949,7 @@ pub(crate) fn dispatch_cap_call(
             }
         };
         let Some((entry, mapped_op)) = resolved else {
-            return CapOutcome::Trap(Trap::CapFault);
+            return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
         };
         return invoke_offer_entry(
             world, carrier_id, ctx, kind, &entry, mapped_op, args, fuel, tls, parallel,
@@ -750,34 +971,35 @@ pub(crate) fn dispatch_cap_call(
     match lookup {
         (_, Named::Live(_), Some(entry)) => {
             if entry.type_id != type_id {
-                return CapOutcome::Trap(Trap::CapFault);
+                return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
             }
             dispatch_powerbox_entry(
                 world, carrier_id, ctx, kind, handle, &entry, op, args, fuel, tls, parallel,
             )
         }
-        (_, Named::Spent, _) => CapOutcome::Ready(vec![errno::EBADF]),
+        (_, Named::Spent, _) => CapResult::Kernel(CapOutcome::Ready(vec![errno::EBADF])),
         (active, Named::Forged, _) => {
             let is_builtin = matches!(
                 type_id,
                 cap_id::INSTANTIATOR | cap_id::MODULE_LOADER | cap_id::MODULE | cap_id::BUDGET
             );
             if active && is_builtin {
-                return CapOutcome::Trap(Trap::CapFault);
+                return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
             }
             // Fall through to embedder-provided `RunConfig::caps` (preserves all direct-CapHandler
             // tests and custom host capabilities).
-            world.caps.call(
+            let mem_arc = world.guest_mem_arc();
+            world.caps.call_ex(
                 world.domain.id,
                 ctx,
                 handle,
                 type_id,
                 op,
                 args,
-                world.guest_mem(),
+                mem_arc.as_deref(),
             )
         }
-        _ => CapOutcome::Trap(Trap::CapFault),
+        _ => CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)),
     }
 }
 
@@ -818,7 +1040,7 @@ fn dispatch_self(
         }
         // op 2: `self.resolve(ptr, len) -> handle | -EINVAL | -EFAULT`
         2 => {
-            let Some(mem) = world.guest_mem() else {
+            let Some(mem) = world.guest_mem_arc() else {
                 return CapOutcome::Ready(vec![errno::EFAULT]);
             };
             let ptr = *args.first().unwrap_or(&0) as u64;
@@ -856,7 +1078,7 @@ fn dispatch_self(
             };
             let len = label.len() as u64;
             if len <= cap {
-                let Some(mem) = world.guest_mem() else {
+                let Some(mem) = world.guest_mem_arc() else {
                     return CapOutcome::Ready(vec![errno::EFAULT]);
                 };
                 if mem.write_bytes(ptr, label.as_bytes()).is_err() {
@@ -928,7 +1150,7 @@ fn dispatch_self(
             }
             let len = buf.len() as u64;
             if len <= cap {
-                let Some(mem) = world.guest_mem() else {
+                let Some(mem) = world.guest_mem_arc() else {
                     return CapOutcome::Ready(vec![errno::EFAULT]);
                 };
                 if mem.write_bytes(ptr, &buf).is_err() {
@@ -946,7 +1168,8 @@ fn dispatch_self(
         packed => match packed & 0xFF {
             6 => {
                 let ty = packed >> 8;
-                let Some(ops) = world.engine.interface_named_ops(ty) else {
+                let eng = world.engine();
+                let Some(ops) = eng.interface_named_ops(ty) else {
                     return CapOutcome::Trap(Trap::CapFault);
                 };
                 let id = world.runtime.intern_iface(&ops);
@@ -955,7 +1178,8 @@ fn dispatch_self(
             7 => {
                 let ty = packed >> 8;
                 let h = *args.first().unwrap_or(&0) as i32;
-                let Some(req_ops) = world.engine.interface_named_ops(ty) else {
+                let eng = world.engine();
+                let Some(req_ops) = eng.interface_named_ops(ty) else {
                     return CapOutcome::Trap(Trap::CapFault);
                 };
                 let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -1006,8 +1230,8 @@ fn run_serve_request(
     tls: &mut i64,
     parallel: bool,
 ) -> CapOutcome {
-    let func_idx = world
-        .engine
+    let eng = world.engine();
+    let func_idx = eng
         .impl_exports()
         .get(req.export_idx as usize)
         .and_then(|ie| ie.ops.get(req.op as usize).copied());
@@ -1045,13 +1269,14 @@ fn run_serve_request(
 
 fn dispatch_import_attach(world: &Arc<DomainWorld>, import_idx: u32, args: &[i64]) -> CapOutcome {
     let slot = import_idx as usize;
-    let Some(im) = world.engine.imports().get(slot) else {
+    let eng = world.engine();
+    let Some(im) = eng.imports().get(slot) else {
         return CapOutcome::Trap(Trap::CapFault);
     };
     if im.mode != ImportMode::Rebindable {
         return CapOutcome::Trap(Trap::CapFault);
     }
-    let Some(req_ops) = world.engine.import_named_ops(import_idx) else {
+    let Some(req_ops) = eng.import_named_ops(import_idx) else {
         return CapOutcome::Trap(Trap::CapFault);
     };
     let new_handle = *args.first().unwrap_or(&0) as i32;
@@ -1084,24 +1309,28 @@ fn dispatch_powerbox_entry(
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
-) -> CapOutcome {
+) -> CapResult {
     match &entry.kind {
-        CapKind::Instantiator => dispatch_instantiator(world, op, args),
-        CapKind::ModuleLoader => dispatch_module_loader(world, op, args),
-        CapKind::Module(engine) => dispatch_module_cap(engine, op),
-        CapKind::Budget(bid) => dispatch_budget(world, handle, *bid, op, args),
+        CapKind::Instantiator => CapResult::Kernel(dispatch_instantiator(world, op, args)),
+        CapKind::ModuleLoader => CapResult::Kernel(dispatch_module_loader(world, op, args)),
+        CapKind::Module(engine) => CapResult::Kernel(dispatch_module_cap(engine, op)),
+        CapKind::Budget(bid) => CapResult::Kernel(dispatch_budget(world, handle, *bid, op, args)),
         CapKind::Host {
             type_id,
             inner_handle,
-        } => world.caps.call(
-            world.domain.id,
-            ctx,
-            *inner_handle,
-            *type_id,
-            op,
-            args,
-            world.guest_mem(),
-        ),
+            ..
+        } => {
+            let mem_arc = world.guest_mem_arc();
+            world.caps.call_ex(
+                world.domain.id,
+                ctx,
+                *inner_handle,
+                *type_id,
+                op,
+                args,
+                mem_arc.as_deref(),
+            )
+        }
         CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
             invoke_offer_entry(
                 world, carrier_id, ctx, kind, entry, op, args, fuel, tls, parallel,
@@ -1116,7 +1345,7 @@ fn dispatch_module_loader(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Ca
     if op != 0 {
         return CapOutcome::Trap(Trap::CapFault);
     }
-    let Some(mem) = world.guest_mem() else {
+    let Some(mem) = world.guest_mem_arc() else {
         return CapOutcome::Ready(vec![errno::EFAULT]);
     };
     let ptr = *args.first().unwrap_or(&0) as u64;
@@ -1131,7 +1360,8 @@ fn dispatch_module_loader(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Ca
     let Ok(module) = decode_ir(&bytes) else {
         return CapOutcome::Ready(vec![errno::EINVAL]);
     };
-    let Ok(compiled) = world.engine.compile_same(&module) else {
+    let eng = world.engine();
+    let Ok(compiled) = eng.compile_same(&module) else {
         return CapOutcome::Ready(vec![errno::EINVAL]);
     };
     let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -1441,7 +1671,7 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
 }
 
 fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcome {
-    let Some(mem) = world.guest_mem() else {
+    let Some(mem) = world.guest_mem_arc() else {
         return CapOutcome::Ready(vec![errno::EFAULT]);
     };
     let mut rec_bytes = [0u8; SPAWN_REC_LEN];
@@ -1663,11 +1893,28 @@ fn invoke_offer_entry(
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
-) -> CapOutcome {
+) -> CapResult {
     match &entry.kind {
+        CapKind::Host {
+            type_id,
+            inner_handle,
+            ..
+        } => {
+            let mem_arc = caller_world.guest_mem_arc();
+            caller_world.caps.call_ex(
+                caller_world.domain.id,
+                ctx,
+                *inner_handle,
+                *type_id,
+                mapped_op,
+                args,
+                mem_arc.as_deref(),
+            )
+        }
+
         CapKind::PureOffer(pure) => {
             let Some(&func_idx) = pure.func_indices.get(mapped_op as usize) else {
-                return CapOutcome::Trap(Trap::CapFault);
+                return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
             };
             // Pure offer: stateless fresh domain world per call, caller pays fuel.
             let pure_world = match DomainWorld::new_in_runtime(
@@ -1683,7 +1930,7 @@ fn invoke_offer_entry(
                 Vec::new(),
             ) {
                 Ok(w) => w,
-                Err(_) => return CapOutcome::Ready(vec![errno::ENOMEM]),
+                Err(_) => return CapResult::Kernel(CapOutcome::Ready(vec![errno::ENOMEM])),
             };
             let out = run_inline_func(
                 &pure_world,
@@ -1699,15 +1946,15 @@ fn invoke_offer_entry(
                 false,
             );
             pure_world.finish_domain(ContextExit::Returned(Vec::new()));
-            match out {
+            CapResult::Kernel(match out {
                 InlineOutcome::Returned(vals) => CapOutcome::Ready(vals),
                 InlineOutcome::Trapped(Trap::OutOfFuel) => CapOutcome::Trap(Trap::OutOfFuel),
                 InlineOutcome::Trapped(_) => CapOutcome::Ready(vec![errno::EPIPE]),
                 InlineOutcome::Parked { .. } => CapOutcome::Ready(vec![errno::EAGAIN]),
-            }
+            })
         }
 
-        CapKind::AnimatedOffer(provider) => invoke_animated_offer(
+        CapKind::AnimatedOffer(provider) => CapResult::Kernel(invoke_animated_offer(
             caller_world,
             carrier_id,
             ctx,
@@ -1718,9 +1965,9 @@ fn invoke_offer_entry(
             fuel,
             tls,
             parallel,
-        ),
+        )),
 
-        CapKind::LiveOffer(live) => invoke_live_offer(
+        CapKind::LiveOffer(live) => CapResult::Kernel(invoke_live_offer(
             caller_world,
             carrier_id,
             ctx,
@@ -1731,9 +1978,9 @@ fn invoke_offer_entry(
             fuel,
             tls,
             parallel,
-        ),
+        )),
 
-        _ => CapOutcome::Trap(Trap::CapFault),
+        _ => CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)),
     }
 }
 
@@ -1973,4 +2220,496 @@ fn invoke_live_offer(
         deadline: None,
         interruptible: true,
     }
+}
+
+// ---- Stage 2c (#3202): Transactional Process Ops (`execve`, `fork`, `pspawn`) ------------------
+
+impl Engine {
+    pub(crate) fn func_param_count(&self, func_idx: u32) -> Option<usize> {
+        match self {
+            Engine::Bytecode(c) => c
+                .funcs
+                .get(func_idx as usize)
+                .map(|f| f.num_params as usize),
+            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            Engine::Cranelift(c) => c
+                .func_arities
+                .get(func_idx as usize)
+                .map(|&(p, _)| usize::from(p)),
+        }
+    }
+}
+
+/// Phase-1 validated replacement image ready to commit atomically on `execve` or `pspawn`.
+pub(crate) struct PreparedExecImage {
+    pub image: DomainImage,
+    pub powerbox: Powerbox,
+    pub remap_pairs: Vec<(i32, i32)>,
+    pub entry_func: u32,
+    pub entry_args: Vec<i64>,
+}
+
+/// Resolve entry arguments for an exec'd / spawned module (`()` -> `[]`; `(i64)` -> `[host_proc_h]`).
+fn resolve_exec_entry_args(
+    engine: &Engine,
+    powerbox: &Powerbox,
+    entry_func: u32,
+) -> Result<Vec<i64>, i64> {
+    match engine.func_param_count(entry_func) {
+        Some(0) => Ok(Vec::new()),
+        Some(1) => {
+            let h = powerbox
+                .caps
+                .iter_live()
+                .find_map(|(h, e)| {
+                    matches!(
+                        e.kind,
+                        CapKind::Host {
+                            type_id: cap_id::HOST_PROC,
+                            ..
+                        }
+                    )
+                    .then_some(h)
+                })
+                .unwrap_or(0);
+            Ok(vec![i64::from(h)])
+        }
+        _ => Err(errno::ENOEXEC),
+    }
+}
+
+/// Phase 1 of transactional `execve` / `pspawn`: resolve target image, enforce `ModuleLoader`
+/// confinement, validate window fit, build fresh carried `Powerbox` + strict import bindings,
+/// allocate & seed guest memory (with optional `args_blob`), and charge memory budget.
+///
+/// Touches **zero** live state of `caller_world` — on `Err(errno)`, the caller is completely
+/// unchanged (after invoking `plan.on_rollback` if present).
+pub(crate) fn prepare_exec_image(
+    caller_world: &Arc<DomainWorld>,
+    source: &ExecImageSource,
+    args_blob: Option<&[u8]>,
+    keep_handles: Option<&[i32]>,
+    charge_budget: bool,
+) -> Result<PreparedExecImage, i64> {
+    let caller_eng = caller_world.engine();
+    // 1. Resolve & compile target `Engine`.
+    let target_engine = match source {
+        ExecImageSource::GrantedHandle(h) => {
+            let pb = caller_world
+                .powerbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match pb.caps.get_live(*h) {
+                Some((_, entry)) => match &entry.kind {
+                    CapKind::Module(eng) => eng.clone(),
+                    _ => return Err(errno::ENOENT),
+                },
+                None => return Err(errno::ENOENT),
+            }
+        }
+        ExecImageSource::EncodedBytes(bytes) => {
+            let has_loader = {
+                let pb = caller_world
+                    .powerbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let found = pb
+                    .caps
+                    .iter_live()
+                    .any(|(_, e)| matches!(e.kind, CapKind::ModuleLoader));
+                found
+            };
+            if !has_loader {
+                return Err(errno::EACCES);
+            }
+            let module = decode_ir(bytes).map_err(|_| errno::ENOEXEC)?;
+            caller_eng
+                .compile_same(&module)
+                .map_err(|_| errno::ENOEXEC)?
+        }
+        ExecImageSource::Compiled(eng) => eng.clone(),
+    };
+
+    // 2. Validate window fit against caller's reservation / current window size (`-E2BIG`).
+    let caller_cap_bytes = caller_world
+        .guest_mem_arc()
+        .map_or(u64::MAX, |m| m.reserved_size().max(m.window_size()));
+    if let Some(cmd_log2) = target_engine.memory_size_log2() {
+        let cmd_bytes = 1u64.checked_shl(u32::from(cmd_log2)).ok_or(errno::E2BIG)?;
+        if cmd_bytes > caller_cap_bytes {
+            return Err(errno::E2BIG);
+        }
+    }
+
+    // 3. Build carried `Powerbox` + strict import binding (`-EINVAL` on unbound required import).
+    let (mut new_pb, remap_pairs) = {
+        let pb = caller_world
+            .powerbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pb.carry_for_exec(keep_handles, target_engine.imports().len())
+    };
+    if new_pb.bind_imports(&target_engine).is_err() {
+        return Err(errno::EINVAL);
+    }
+
+    let entry_func = target_engine.child_entry_func();
+    let entry_args = resolve_exec_entry_args(&target_engine, &new_pb, entry_func)?;
+
+    // 4. Allocate fresh guest memory and write optional `args_blob` at `module_args_base()`.
+    let budget = caller_world.domain.budget;
+    let mut bytecode_mem = None;
+    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    let mut kernel_mem = None;
+    let mut mem_bytes = 0u64;
+
+    match &target_engine {
+        Engine::Bytecode(code) => {
+            if let Some(size_log2) = code.memory_size_log2 {
+                let bytes = 1u64.checked_shl(u32::from(size_log2)).ok_or(errno::E2BIG)?;
+                if charge_budget && !caller_world.budgets.charge_mem(budget, bytes) {
+                    return Err(errno::ENOMEM);
+                }
+                mem_bytes = bytes;
+                let res_log2 = caller_world
+                    .reserved_size_log2
+                    .unwrap_or(size_log2)
+                    .max(size_log2);
+                match BytecodeMem::new(size_log2, res_log2, &code.initial_data) {
+                    Ok(m) => {
+                        if let Some(blob) = args_blob {
+                            if m.write_bytes(temen_ir::module_args_base(), blob).is_err() {
+                                if charge_budget {
+                                    caller_world.budgets.refund_mem(budget, bytes);
+                                }
+                                return Err(errno::E2BIG);
+                            }
+                        }
+                        bytecode_mem = Some(m);
+                    }
+                    Err(_) => {
+                        if charge_budget {
+                            caller_world.budgets.refund_mem(budget, bytes);
+                        }
+                        return Err(errno::ENOMEM);
+                    }
+                }
+            }
+        }
+        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        Engine::Cranelift(compiled) => {
+            if let Some(size_log2) = compiled.memory_size_log2 {
+                let bytes = 1u64.checked_shl(u32::from(size_log2)).ok_or(errno::E2BIG)?;
+                if charge_budget && !caller_world.budgets.charge_mem(budget, bytes) {
+                    return Err(errno::ENOMEM);
+                }
+                mem_bytes = bytes;
+                let res_log2 = caller_world
+                    .reserved_size_log2
+                    .unwrap_or(size_log2)
+                    .max(size_log2);
+                let Some(kmem) = temen_jit::kernel_engine::KernelMemory::try_new_growable(
+                    size_log2,
+                    res_log2,
+                    &compiled.initial_data,
+                ) else {
+                    if charge_budget {
+                        caller_world.budgets.refund_mem(budget, bytes);
+                    }
+                    return Err(errno::ENOMEM);
+                };
+                if let Some(blob) = args_blob {
+                    if kmem
+                        .write_bytes(temen_ir::module_args_base(), blob)
+                        .is_err()
+                    {
+                        if charge_budget {
+                            caller_world.budgets.refund_mem(budget, bytes);
+                        }
+                        return Err(errno::E2BIG);
+                    }
+                }
+                kernel_mem = Some(kmem);
+            }
+        }
+    }
+
+    Ok(PreparedExecImage {
+        image: DomainImage {
+            engine: target_engine,
+            bytecode_mem,
+            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            kernel_mem,
+            initial_mem_bytes: mem_bytes,
+        },
+        powerbox: new_pb,
+        remap_pairs,
+        entry_func,
+        entry_args,
+    })
+}
+
+/// Execute transactional 2-phase `execve` on `world`. On `Ok((entry_func, entry_args))`, Phase 2
+/// has committed (new engine/memory/powerbox installed and `plan.on_commit` invoked); on
+/// `Err(errno)`, `plan.on_rollback` ran and `world` is completely untouched.
+pub(crate) fn execute_replace_image(
+    world: &Arc<DomainWorld>,
+    plan: ReplaceImagePlan,
+) -> Result<(u32, Vec<i64>), i64> {
+    let ReplaceImagePlan {
+        source,
+        args_blob,
+        keep_handles,
+        on_commit,
+        on_rollback,
+    } = plan;
+    // Charge delta carefully: charge new memory during Phase 1, then refund old memory on commit.
+    // If the budget is tight enough that old + new wouldn't fit simultaneously, fall back to
+    // charging only the positive delta (safe because Phase 1 frees on rollback).
+    let old_bytes = world.image().initial_mem_bytes;
+    let prepared = match prepare_exec_image(
+        world,
+        &source,
+        args_blob.as_deref(),
+        keep_handles.as_deref(),
+        false,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(rb) = on_rollback {
+                rb();
+            }
+            return Err(e);
+        }
+    };
+    let new_bytes = prepared.image.initial_mem_bytes;
+    if new_bytes > old_bytes
+        && !world
+            .budgets
+            .charge_mem(world.domain.budget, new_bytes - old_bytes)
+    {
+        if let Some(rb) = on_rollback {
+            rb();
+        }
+        return Err(errno::ENOMEM);
+    }
+    // Phase 2 — infallible commit!
+    on_commit(&prepared.remap_pairs);
+    world.commit_exec_image(prepared.image, prepared.powerbox, old_bytes, new_bytes);
+    Ok((prepared.entry_func, prepared.entry_args))
+}
+
+/// Execute `pspawn` uniformly across `Engine::Bytecode` (Cooperative & Parallel) and
+/// `Engine::Cranelift`: Phase-1 validates & builds the child image first, mints the child domain
+/// via `fork_factory`, commits `image.on_commit`, and launches the child domain.
+pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProcessPlan) -> i64 {
+    let SpawnProcessPlan {
+        fork_factory,
+        image,
+        child_pid,
+    } = plan;
+    let ReplaceImagePlan {
+        source,
+        args_blob,
+        keep_handles,
+        on_commit,
+        on_rollback,
+    } = image;
+
+    // 1. Validate & build child image before allocating task/pid/twin state.
+    let prepared = match prepare_exec_image(
+        parent,
+        &source,
+        args_blob.as_deref(),
+        keep_handles.as_deref(),
+        true,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(rb) = on_rollback {
+                rb();
+            }
+            return e;
+        }
+    };
+    let mem_bytes = prepared.image.initial_mem_bytes;
+    let budget = parent.domain.budget;
+
+    // 2. Reserve task & (in Parallel/Cranelift mode) D66 lane budget.
+    if !parent.budgets.charge_tasks(budget, 1) {
+        parent.budgets.refund_mem(budget, mem_bytes);
+        if let Some(rb) = on_rollback {
+            rb();
+        }
+        return errno::EAGAIN;
+    }
+    let needs_lane = match parent.runtime.mode {
+        RunMode::Cooperative => false,
+        #[cfg(not(target_arch = "wasm32"))]
+        RunMode::Parallel => true,
+    };
+    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    let needs_lane = needs_lane || matches!(prepared.image.engine, Engine::Cranelift(_));
+    let lane_guard = if needs_lane {
+        match LaneGuard::acquire(&parent.budgets, budget) {
+            Some(g) => Some(g),
+            None => {
+                parent.budgets.refund_tasks(budget, 1);
+                parent.budgets.refund_mem(budget, mem_bytes);
+                if let Some(rb) = on_rollback {
+                    rb();
+                }
+                return errno::EAGAIN;
+            }
+        }
+    } else {
+        None
+    };
+
+    // 3. Mint child `Domain` with `LateHooks`, call `fork_factory`, install twin hooks/caps.
+    let pid = child_pid.unwrap_or_else(|| parent.runtime.alloc_pid());
+    let late_hooks = LateHooks::new();
+    let hooks_dyn: Arc<dyn temen_kernel::LifecycleHooks> = late_hooks.clone();
+    let child_id = parent.runtime.alloc_domain_id();
+    let child_dom = Domain::new(child_id, budget, hooks_dyn);
+    parent.runtime.register_domain(&child_dom);
+    let child_ctl =
+        temen_kernel::DomainControl::new(Arc::clone(&child_dom), Arc::clone(&parent.waits));
+
+    let Some(twin) = fork_factory(pid, child_id, child_ctl.clone(), Arc::clone(&parent.waits))
+    else {
+        parent.runtime.unregister_domain(child_id);
+        drop(lane_guard);
+        parent.budgets.refund_tasks(budget, 1);
+        parent.budgets.refund_mem(budget, mem_bytes);
+        if let Some(rb) = on_rollback {
+            rb();
+        }
+        return errno::EAGAIN;
+    };
+    late_hooks.set(twin.hooks);
+
+    // 4. Commit staged spawn state on the twin, build `DomainWorld`, and launch!
+    on_commit(&prepared.remap_pairs);
+    let child_world = DomainWorld::from_prepared(
+        Arc::clone(&parent.runtime),
+        child_dom,
+        child_ctl,
+        prepared.image,
+        prepared.powerbox,
+        parent.fuel_chunk,
+        parent.quantum,
+        parent.reserved_size_log2,
+        twin.caps,
+    );
+    // Launch child running `prepared.entry_func(prepared.entry_args)`.
+    crate::driver::spawn_process_domain(
+        parent,
+        child_world,
+        prepared.entry_func,
+        prepared.entry_args,
+        lane_guard,
+    );
+    i64::from(pid)
+}
+
+/// Execute `fork` on `Engine::Bytecode` (Cooperative & Parallel): clones memory, powerbox, and
+/// `ExecState`, invokes `fork_factory` with `abandon` rollback, launches the twin returning `0`,
+/// and returns `child_pid` to the parent.
+pub(crate) fn execute_fork_bytecode(
+    parent: &Arc<DomainWorld>,
+    parent_exec: &ExecState,
+    plan: CloneDomainPlan,
+) -> i64 {
+    let CloneDomainPlan {
+        fork_factory,
+        child_pid,
+    } = plan;
+    let parent_img = parent.image();
+    let code = match &parent_img.engine {
+        Engine::Bytecode(c) => c,
+        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        Engine::Cranelift(_) => return temen_ir::errno::ENOSYS,
+    };
+    let budget = parent.domain.budget;
+    let mem_bytes = parent_img.initial_mem_bytes;
+
+    // 1. Charge tasks, memory, and (in Parallel mode) D66 lane before calling `fork_factory`.
+    if !parent.budgets.charge_tasks(budget, 1) {
+        return errno::EAGAIN;
+    }
+    if mem_bytes > 0 && !parent.budgets.charge_mem(budget, mem_bytes) {
+        parent.budgets.refund_tasks(budget, 1);
+        return errno::ENOMEM;
+    }
+    let needs_lane = match parent.runtime.mode {
+        RunMode::Cooperative => false,
+        #[cfg(not(target_arch = "wasm32"))]
+        RunMode::Parallel => true,
+    };
+    let lane_guard = if needs_lane {
+        match LaneGuard::acquire(&parent.budgets, budget) {
+            Some(g) => Some(g),
+            None => {
+                parent.budgets.refund_mem(budget, mem_bytes);
+                parent.budgets.refund_tasks(budget, 1);
+                return errno::EAGAIN;
+            }
+        }
+    } else {
+        None
+    };
+
+    // 2. Clone memory snapshot, powerbox, and execution state (`0` delivered to twin).
+    let child_bmem = parent_img.bytecode_mem.as_ref().map(|m| m.clone_snapshot());
+    let child_pb = parent
+        .powerbox
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone_for_fork();
+    let mut child_exec = parent_exec.clone();
+    child_exec.deliver_results(&[0]);
+
+    // 3. Mint child `Domain` with `LateHooks` and invoke `fork_factory`.
+    let pid = child_pid.unwrap_or_else(|| parent.runtime.alloc_pid());
+    let late_hooks = LateHooks::new();
+    let hooks_dyn: Arc<dyn temen_kernel::LifecycleHooks> = late_hooks.clone();
+    let child_id = parent.runtime.alloc_domain_id();
+    let child_dom = Domain::new(child_id, budget, hooks_dyn);
+    parent.runtime.register_domain(&child_dom);
+    let child_ctl =
+        temen_kernel::DomainControl::new(Arc::clone(&child_dom), Arc::clone(&parent.waits));
+
+    let Some(twin) = fork_factory(pid, child_id, child_ctl.clone(), Arc::clone(&parent.waits))
+    else {
+        parent.runtime.unregister_domain(child_id);
+        drop(lane_guard);
+        parent.budgets.refund_mem(budget, mem_bytes);
+        parent.budgets.refund_tasks(budget, 1);
+        return errno::EAGAIN;
+    };
+    late_hooks.set(twin.hooks);
+
+    let child_image = DomainImage {
+        engine: Engine::Bytecode(Arc::clone(code)),
+        bytecode_mem: child_bmem,
+        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        kernel_mem: None,
+        initial_mem_bytes: mem_bytes,
+    };
+    let child_world = DomainWorld::from_prepared(
+        Arc::clone(&parent.runtime),
+        child_dom,
+        child_ctl,
+        child_image,
+        child_pb,
+        parent.fuel_chunk,
+        parent.quantum,
+        parent.reserved_size_log2,
+        twin.caps,
+    );
+    // Keep `abandon` unused on success path (only invoked if pre-launch failed).
+    let _ = twin.abandon;
+    crate::driver::spawn_forked_bytecode_domain(parent, child_world, child_exec, lane_guard);
+    i64::from(pid)
 }

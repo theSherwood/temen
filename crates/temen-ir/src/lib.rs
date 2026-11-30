@@ -466,6 +466,8 @@ pub mod trap_code {
     /// Reserved, JIT-internal: a function the Cranelift JIT compiled during the run failed to
     /// compile (#2594). The run returns the compile's error. Never surfaced to a guest.
     pub const COMPILE_FAILED: i64 = 16;
+    /// Terminated externally by a fatal signal or `DomainControl::kill()` (distinct from `OUT_OF_FUEL`).
+    pub const KILLED: i64 = 17;
 
     /// The code for an exit with guest status `status`.
     pub const fn exit(status: i32) -> i64 {

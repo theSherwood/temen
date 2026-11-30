@@ -23,7 +23,8 @@ use std::sync::Arc;
 use temen_bytecode::{compile_module, Code, CompileError};
 use temen_ir::Module;
 use temen_kernel::{
-    CapOutcome, ContextExit, ContextId, DomainId, LifecycleHooks, Limits, NoopLifecycleHooks, Trap,
+    CapOutcome, ContextExit, ContextId, DomainControl, DomainId, LifecycleHooks, Limits,
+    NoopLifecycleHooks, Trap, WaitIndex,
 };
 use temen_verify::{verify_module, VerifyError};
 
@@ -51,7 +52,85 @@ pub enum RunMode {
     Parallel,
 }
 
-/// Host capability dispatch hook for `call.cap` (Stage 2 plugs in the full powerbox & offer wire).
+/// Source of the replacement executable image for a transactional `execve` / `pspawn`.
+#[derive(Clone)]
+pub enum ExecImageSource {
+    /// Pre-granted `cap_id::MODULE` handle in the calling domain's powerbox.
+    GrantedHandle(i32),
+    /// Raw encoded `.temen` module bytes (e.g., a compiled memfs file); requires a
+    /// `cap_id::MODULE_LOADER` capability in the calling domain's powerbox (else `-EACCES`).
+    EncodedBytes(Arc<[u8]>),
+    /// Pre-compiled [`Engine`] supplied directly by the personality / embedder.
+    Compiled(Engine),
+}
+
+/// Callback invoked once on transactional image replacement commit with `(old_handle, new_handle)`
+/// remap pairs.
+pub type ExecCommitFn = Box<dyn FnOnce(&[(i32, i32)]) + Send>;
+
+/// Callback invoked when a transactional process op rolls back before committing.
+pub type RollbackFn = Box<dyn FnOnce() + Send>;
+
+/// Two-phase transactional image replacement plan (`execve` / `pspawn` — `#3202`).
+///
+/// Phase 1 validates the target image, window fit, memory budget, carried handles, and strict
+/// import bindings on fresh allocations without mutating the calling domain. Phase 2 invokes
+/// `on_commit` with `(old_handle, new_handle)` remap pairs **only** once admission has succeeded;
+/// on any failure `on_rollback` runs (if present) and the caller receives `-errno` unchanged.
+pub struct ReplaceImagePlan {
+    pub source: ExecImageSource,
+    /// Optional packed args/envp blob written at `temen_ir::module_args_base()`.
+    pub args_blob: Option<Vec<u8>>,
+    /// Optional set of capability handles to keep across `execve`; `None` carries all handles.
+    pub keep_handles: Option<Vec<i32>>,
+    /// Invoked once on commit with `(old_handle, new_handle)` pairs (rebases `brk`, clears
+    /// handler mask stack, commits `argv`, remaps kept handles).
+    pub on_commit: ExecCommitFn,
+    /// Invoked if Phase 1 validation or admission fails before commit.
+    pub on_rollback: Option<RollbackFn>,
+}
+
+/// Per-twin hooks and capability handler returned by a personality's `fork_factory` (`#3202`).
+pub struct ForkedTwin {
+    pub hooks: Arc<dyn LifecycleHooks>,
+    pub caps: Arc<dyn CapHandler>,
+    /// Invoked if the runtime fails to start the child after `fork_factory` ran (rollback).
+    pub abandon: Option<RollbackFn>,
+}
+
+/// Factory signature minting per-process hooks/caps for a `fork` or `pspawn` child.
+pub type TwinFactory =
+    Box<dyn FnOnce(i32, DomainId, DomainControl, Arc<WaitIndex>) -> Option<ForkedTwin> + Send>;
+
+/// Plan for cloning the calling domain (`fork` — `#3202`).
+pub struct CloneDomainPlan {
+    pub fork_factory: TwinFactory,
+    /// Optional explicit child PID (`None` lets `Runtime` allocate monotonically starting at 2).
+    pub child_pid: Option<i32>,
+}
+
+/// Plan for spawning a new process domain running a fresh image (`pspawn` — `#3202`).
+pub struct SpawnProcessPlan {
+    pub fork_factory: TwinFactory,
+    pub image: ReplaceImagePlan,
+    /// Optional explicit child PID (`None` lets `Runtime` allocate monotonically starting at 2).
+    pub child_pid: Option<i32>,
+}
+
+/// Extended capability call outcome supporting `temen-runtime` domain process ops alongside
+/// standard [`CapOutcome`].
+pub enum CapResult {
+    /// Standard kernel outcome (`Ready`, `Park`, `Trap`).
+    Kernel(CapOutcome),
+    /// Two-phase transactional image replacement (`execve`).
+    ReplaceImage(ReplaceImagePlan),
+    /// Clone the calling domain (`fork`): returns `child_pid` in parent, `0` in child.
+    CloneDomain(CloneDomainPlan),
+    /// Spawn a new process domain running a fresh image (`pspawn`): returns `child_pid`.
+    SpawnProcess(SpawnProcessPlan),
+}
+
+/// Host capability dispatch hook for `call.cap`.
 ///
 /// Receives the domain's safe [`GuestMem`] handle uniformly across both `Engine::Bytecode` and
 /// `Engine::Cranelift` (`None` only for memoryless modules).
@@ -67,6 +146,22 @@ pub trait CapHandler: Send + Sync {
         args: &[i64],
         mem: Option<&dyn GuestMem>,
     ) -> CapOutcome;
+
+    /// Extended dispatch allowing personalities (`temen-posix`) to request domain-level process
+    /// ops (`ReplaceImage` / `CloneDomain` / `SpawnProcess`). Defaults to [`Self::call`].
+    #[allow(clippy::too_many_arguments)]
+    fn call_ex(
+        &self,
+        domain: DomainId,
+        ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapResult {
+        CapResult::Kernel(self.call(domain, ctx, handle, type_id, op, args, mem))
+    }
 
     /// Re-check whether a [`CapOutcome::Park`] wait on `key` is still unmet. Invoked under the
     /// `WaitIndex` shard lock before parking so a concurrent wake cannot be lost.
@@ -93,6 +188,10 @@ impl CapHandler for NoopCapHandler {
     }
 }
 
+/// Callback invoked once when the root [`DomainWorld`] is constructed, handing the embedder /
+/// personality its [`DomainControl`] before execution begins.
+pub type OnDomainCreated = Arc<dyn Fn(DomainId, DomainControl) + Send + Sync>;
+
 /// Configuration for running a compiled [`Engine`] module in a [`DomainWorld`].
 pub struct RunConfig {
     /// 3-dimension durable budget ceiling (`mem`, `fuel`, `tasks`) + D66 `lanes`.
@@ -112,6 +211,14 @@ pub struct RunConfig {
     pub caps: Arc<dyn CapHandler>,
     /// Initial powerbox grants installed into the root domain (Stage 2b, `#3201`).
     pub initial_grants: Vec<InitialGrant>,
+    /// Optional hook receiving `(root_domain_id, root_ctl)` before the root begins executing
+    /// (lets personalities like `temen-posix` drive `set_paused`, `interrupt_parks`, `arm_upcall`,
+    /// `kill`, and object notifications cleanly).
+    pub on_domain_created: Option<OnDomainCreated>,
+    /// When `true`, `RunMode::Cooperative` waits on the runtime doorbell instead of settling as a
+    /// deadlock when all domains are parked/paused (used for interactive terminals / external
+    /// signal feeders).
+    pub external_wake: bool,
 }
 
 impl Default for RunConfig {
@@ -125,6 +232,8 @@ impl Default for RunConfig {
             hooks: Arc::new(NoopLifecycleHooks),
             caps: Arc::new(NoopCapHandler),
             initial_grants: Vec::new(),
+            on_domain_created: None,
+            external_wake: false,
         }
     }
 }

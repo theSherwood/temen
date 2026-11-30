@@ -16,10 +16,12 @@
 //!   when woken so *any* Carrier can claim and resume it exclusively (`FiberResumeClaim::Claimed`).
 
 use crate::budget::BudgetId;
-use crate::sync::{lock_unpoisoned, Arc, AtomicBool, AtomicU64, Mutex, Ordering};
+use crate::sync::{
+    lock_unpoisoned, wait_unpoisoned, Arc, AtomicBool, AtomicU64, Condvar, Mutex, Ordering,
+};
 use crate::types::{
     CarrierId, ContextExit, ContextId, ContextKind, ContextState, DomainId, LifecycleHooks,
-    PollAction, PollFlags, Trap, WaitKey, WakeReason,
+    PollAction, PollFlags, Trap, WaitKey, WaitableId, WakeReason, MAX_SIG_HANDLER_NEST,
 };
 use crate::wait::WaitIndex;
 
@@ -27,6 +29,52 @@ use crate::wait::WaitIndex;
 pub struct NoopLifecycleHooks;
 
 impl LifecycleHooks for NoopLifecycleHooks {}
+
+/// Late-bound [`LifecycleHooks`] wrapper (`OnceLock`-backed, lock-free after `set()`).
+///
+/// Lets a personality construct its `LifecycleHooks` implementation holding a [`DomainControl`]
+/// for the very [`Domain`] those hooks attach to (used by root setup, `fork`, and `pspawn`).
+#[derive(Default)]
+pub struct LateHooks {
+    inner: std::sync::OnceLock<std::sync::Arc<dyn LifecycleHooks>>,
+}
+
+impl LateHooks {
+    pub fn new() -> std::sync::Arc<LateHooks> {
+        std::sync::Arc::new(LateHooks {
+            inner: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Install the concrete [`LifecycleHooks`] once before the domain starts executing.
+    pub fn set(&self, hooks: std::sync::Arc<dyn LifecycleHooks>) -> bool {
+        self.inner.set(hooks).is_ok()
+    }
+}
+
+impl LifecycleHooks for LateHooks {
+    fn take_upcall(&self, domain: DomainId) -> Option<(u32, i64, u64)> {
+        self.inner.get()?.take_upcall(domain)
+    }
+
+    fn upcall_finished(&self, domain: DomainId) {
+        if let Some(h) = self.inner.get() {
+            h.upcall_finished(domain);
+        }
+    }
+
+    fn should_restart_park(&self, domain: DomainId) -> bool {
+        self.inner
+            .get()
+            .is_some_and(|h| h.should_restart_park(domain))
+    }
+
+    fn on_domain_exit(&self, domain: DomainId, exit: &ContextExit) {
+        if let Some(h) = self.inner.get() {
+            h.on_domain_exit(domain, exit);
+        }
+    }
+}
 
 /// Slot bit width for 64-bit fiber handles (`[tag:8][gen:32][slot:24]` — Invariant 11).
 const FIBER_SLOT_BITS: u32 = 24;
@@ -147,6 +195,8 @@ pub struct Domain {
     /// `true` (`Release`) before a second Carrier begins executing in this domain.
     multi_carrier: AtomicBool,
     table: Mutex<DomainTable>,
+    /// Real wakeable pause gate (`DomainControl::set_paused(false)` / `end()` / `kill()` notify).
+    pause_cv: Condvar,
     hooks: std::sync::Arc<dyn LifecycleHooks>,
 }
 
@@ -178,6 +228,7 @@ impl Domain {
                 terminal: None,
                 paused: false,
             }),
+            pause_cv: Condvar::new(),
             hooks,
         })
     }
@@ -414,31 +465,69 @@ impl Domain {
     pub fn record_terminal(&self, exit: ContextExit) -> bool {
         let first = {
             let mut t = lock_unpoisoned(&self.table);
-            if t.terminal.is_some() {
+            let first = if t.terminal.is_some() {
                 false
             } else {
                 t.terminal = Some(exit.clone());
                 true
-            }
+            };
+            self.poll.fetch_or(PollFlags::ENDED, Ordering::Release);
+            self.pause_cv.notify_all();
+            first
         };
-        self.poll.fetch_or(PollFlags::ENDED, Ordering::Release);
         if first {
             self.hooks.on_domain_exit(self.id, &exit);
         }
         first
     }
 
-    /// Interpret non-zero [`PollFlags`] observed at a safepoint.
-    pub fn evaluate_poll(&self, flags: PollFlags) -> PollAction {
+    /// True if this domain is currently paused (`DomainControl::set_paused(true)`).
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.poll_flags().contains(PollFlags::PAUSED)
+    }
+
+    /// True if a deliverable async upcall is armed on this domain (`^C` pre-park race check).
+    #[inline]
+    pub fn is_interrupt_pending(&self) -> bool {
+        let f = self.poll_flags();
+        f.contains(PollFlags::UPCALL) && !f.contains(PollFlags::PAUSED)
+    }
+
+    /// Block the calling OS-thread Carrier on this domain's real `Condvar` pause gate until
+    /// `DomainControl::set_paused(false)`, `end()`, or `kill()` wakes it (replacing busy-spin).
+    ///
+    /// Returns `true` if the domain resumed normally, `false` if the domain ended or was killed
+    /// while paused.
+    pub fn wait_while_paused(&self) -> bool {
+        let mut t = lock_unpoisoned(&self.table);
+        while t.paused
+            && t.terminal.is_none()
+            && !self.poll_flags().contains(PollFlags::KILL)
+            && !self.poll_flags().contains(PollFlags::ENDED)
+        {
+            t = wait_unpoisoned(&self.pause_cv, t);
+        }
+        t.terminal.is_none()
+            && !self.poll_flags().contains(PollFlags::KILL)
+            && !self.poll_flags().contains(PollFlags::ENDED)
+    }
+
+    /// Interpret non-zero [`PollFlags`] observed at a safepoint on a context currently nested
+    /// `upcall_depth` async upcalls deep.
+    ///
+    /// When `upcall_depth >= MAX_SIG_HANDLER_NEST`, `PollFlags::UPCALL` is **left set** for
+    /// sibling contexts and `PollAction::Continue` is returned without calling `take_upcall`.
+    pub fn evaluate_poll(&self, flags: PollFlags, upcall_depth: usize) -> PollAction {
         if flags.contains(PollFlags::ENDED) {
             let trap = self
                 .terminal_exit()
                 .and_then(|e| e.as_trap())
-                .unwrap_or(Trap::OutOfFuel);
+                .unwrap_or(Trap::Killed);
             return PollAction::Terminate(trap);
         }
         if flags.contains(PollFlags::KILL) {
-            return PollAction::Terminate(Trap::OutOfFuel);
+            return PollAction::Terminate(Trap::Killed);
         }
         if flags.contains(PollFlags::FREEZE) {
             return PollAction::Freeze;
@@ -447,6 +536,11 @@ impl Domain {
             return PollAction::Pause;
         }
         if flags.contains(PollFlags::UPCALL) {
+            if upcall_depth >= MAX_SIG_HANDLER_NEST {
+                // Per-context ceiling reached: do NOT clear domain-wide UPCALL so siblings can
+                // still consume deliverable upcalls (`#3202`).
+                return PollAction::Continue;
+            }
             if let Some((func_idx, arg, alt_data_sp)) = self.hooks.take_upcall(self.id) {
                 return PollAction::Upcall {
                     func_idx,
@@ -483,24 +577,32 @@ impl DomainControl {
         self.domain.id
     }
 
+    /// Access the shared [`WaitIndex`] (e.g., for personality-owned waitable object notifications).
+    pub fn waits(&self) -> &Arc<WaitIndex> {
+        &self.waits
+    }
+
     /// Verb 1: pause or resume all contexts in this domain (job control `SIGSTOP`/`SIGCONT`,
     /// debugger pause, or freeze quiesce).
+    ///
+    /// Uses a real wakeable `Condvar` gate on [`Domain`] and updates [`WaitIndex`]'s
+    /// `paused_domains` set (`#1171` stopped-reader withholding).
     pub fn set_paused(&self, paused: bool) {
         {
             let mut t = lock_unpoisoned(&self.domain.table);
             t.paused = paused;
+            if paused {
+                self.domain
+                    .poll
+                    .fetch_or(PollFlags::PAUSED, Ordering::Release);
+            } else {
+                self.domain
+                    .poll
+                    .fetch_and(!PollFlags::PAUSED, Ordering::Release);
+                self.domain.pause_cv.notify_all();
+            }
         }
-        if paused {
-            self.domain
-                .poll
-                .fetch_or(PollFlags::PAUSED, Ordering::Release);
-            self.waits
-                .wake_domain(self.domain.id, WakeReason::Paused, false);
-        } else {
-            self.domain
-                .poll
-                .fetch_and(!PollFlags::PAUSED, Ordering::Release);
-        }
+        self.waits.set_domain_paused(self.domain.id, paused);
     }
 
     /// Verb 2: interrupt all interruptible parks in this domain (`^C` / `-EINTR`).
@@ -517,20 +619,45 @@ impl DomainControl {
             .fetch_or(PollFlags::UPCALL, Ordering::Release);
     }
 
+    /// Clear `PollFlags::UPCALL` when a personality masks or clears all deliverable upcalls.
+    pub fn disarm_upcall(&self) {
+        self.domain
+            .poll
+            .fetch_and(!PollFlags::UPCALL, Ordering::Release);
+    }
+
+    /// Wake all waiters on a personality-owned waitable object with `reason` (e.g.,
+    /// `WakeReason::Ready` for `waitpid(WUNTRACED|WCONTINUED)` or `feed_terminal`).
+    pub fn notify_object_all(&self, id: WaitableId, reason: WakeReason) -> u32 {
+        self.waits.notify_all(WaitKey::Object(id), reason)
+    }
+
+    /// Wake up to `count` FIFO waiters on a personality-owned waitable object with `reason`.
+    pub fn notify_object(&self, id: WaitableId, count: u32, reason: WakeReason) -> u32 {
+        self.waits.notify(WaitKey::Object(id), count, reason)
+    }
+
     /// Verb 4: terminate this domain with `exit` (Invariant 6: one lifetime) and revoke all
     /// domain waiters so none can hang.
     pub fn end(&self, exit: ContextExit) -> bool {
         let first = self.domain.record_terminal(exit);
+        self.waits.clear_domain_paused(self.domain.id);
         self.waits
             .wake_domain(self.domain.id, WakeReason::Revoked, false);
         first
     }
 
-    /// Arm a kill / epoch interrupt on this domain.
+    /// Arm a fatal external kill on this domain (terminates with [`Trap::Killed`], distinct from
+    /// [`Trap::OutOfFuel`]).
     pub fn kill(&self) {
-        self.domain
-            .poll
-            .fetch_or(PollFlags::KILL, Ordering::Release);
+        {
+            let _t = lock_unpoisoned(&self.domain.table);
+            self.domain
+                .poll
+                .fetch_or(PollFlags::KILL, Ordering::Release);
+            self.domain.pause_cv.notify_all();
+        }
+        self.waits.clear_domain_paused(self.domain.id);
         self.waits
             .wake_domain(self.domain.id, WakeReason::Revoked, false);
     }
@@ -630,15 +757,37 @@ mod tests {
         assert!(domain.poll_flags().is_empty());
         ctl.set_paused(true);
         assert!(domain.poll_flags().contains(PollFlags::PAUSED));
-        assert_eq!(domain.evaluate_poll(domain.poll_flags()), PollAction::Pause);
+        assert_eq!(
+            domain.evaluate_poll(domain.poll_flags(), 0),
+            PollAction::Pause
+        );
         ctl.set_paused(false);
         assert!(domain.poll_flags().is_empty());
+
+        // `kill()` reports Trap::Killed (distinct from Trap::OutOfFuel).
+        let dom_k = Domain::new(DomainId(4), BudgetId::ROOT, Arc::new(NoopLifecycleHooks));
+        let ctl_k = DomainControl::new(Arc::clone(&dom_k), Arc::clone(&waits));
+        ctl_k.kill();
+        assert_eq!(
+            dom_k.evaluate_poll(dom_k.poll_flags(), 0),
+            PollAction::Terminate(Trap::Killed)
+        );
+
+        // `upcall_depth >= MAX_SIG_HANDLER_NEST` leaves `PollFlags::UPCALL` armed for siblings.
+        let dom_u = Domain::new(DomainId(5), BudgetId::ROOT, Arc::new(NoopLifecycleHooks));
+        let ctl_u = DomainControl::new(Arc::clone(&dom_u), Arc::clone(&waits));
+        ctl_u.arm_upcall();
+        assert_eq!(
+            dom_u.evaluate_poll(dom_u.poll_flags(), MAX_SIG_HANDLER_NEST),
+            PollAction::Continue
+        );
+        assert!(dom_u.poll_flags().contains(PollFlags::UPCALL));
 
         assert!(ctl.end(ContextExit::Exited(7)));
         assert!(!ctl.end(ContextExit::Trapped(Trap::Unreachable)));
         assert_eq!(domain.terminal_exit(), Some(ContextExit::Exited(7)));
         assert_eq!(
-            domain.evaluate_poll(domain.poll_flags()),
+            domain.evaluate_poll(domain.poll_flags(), 0),
             PollAction::Terminate(Trap::Exit(7))
         );
     }

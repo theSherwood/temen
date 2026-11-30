@@ -36,7 +36,7 @@ mod loom_tests;
 pub use budget::{BudgetId, BudgetSnapshot, BudgetTree, CapAlloc, CapPool, LaneGuard, Limits};
 pub use domain::{
     pack_fiber_handle, unpack_fiber_handle, ContextMeta, Domain, DomainControl, FiberPoll,
-    FiberResumeClaim, FiberSlotState, HandleSlot, NoopLifecycleHooks,
+    FiberResumeClaim, FiberSlotState, HandleSlot, LateHooks, NoopLifecycleHooks,
 };
 pub use mem::{GuestMem, HostMemCaps, PageProt, PageRun};
 pub use serve::{ServeQueue, SvcReply, SvcReplySlot, SvcRequest, SVC_QUEUE_CAP};
@@ -44,6 +44,7 @@ pub use types::{
     CallId, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, ContextState, DomainId,
     FuelCell, KernelOps, LifecycleHooks, MemSpaceId, ParkDecision, PollAction, PollFlags, Step,
     Trap, TypeId, WaitKey, WaitableId, WakeReason, YieldReason, ERRNO_EBADF, FIBER_PARKED,
-    FIBER_RETURNED, FIBER_SUSPENDED, MAX_CAP_ARGS, WAIT_NOT_EQUAL, WAIT_OK, WAIT_TIMED_OUT,
+    FIBER_RETURNED, FIBER_SUSPENDED, MAX_CAP_ARGS, MAX_SIG_HANDLER_NEST, WAIT_NOT_EQUAL, WAIT_OK,
+    WAIT_TIMED_OUT,
 };
 pub use wait::{WaitIndex, WaitSlot, WaiterSpec, STRIPES};

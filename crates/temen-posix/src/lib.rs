@@ -35,7 +35,9 @@ use temen_interp::{
 };
 use temen_ir::ResolvedCap;
 
+mod runtime;
 mod state;
+pub use runtime::{PosixCapHandler, PosixHooks};
 pub use state::StateError;
 
 /// Op numbers on the shared `HOST_PROC` handle; [`resolve`] maps libc names to these.
@@ -637,6 +639,11 @@ fn names_cost<'a>(names: impl IntoIterator<Item = &'a String>) -> u64 {
 enum Command {
     /// A granted command `Module`: its handle and its declared window.
     Module { handle: i32, win_log2: u8 },
+    /// A pre-compiled `temen-runtime` engine registered via [`Posix::register_runtime_executable`].
+    Compiled {
+        engine: temen_runtime::Engine,
+        win_log2: u8,
+    },
     /// A command the embedder implements natively ([`Posix::register_host_command`]).
     Host(HostCommand),
 }
@@ -659,6 +666,7 @@ pub trait CommandFiles {
 /// which is the caller's to run with its argv.
 enum Staged {
     Image(temen_interp::ExecCmd),
+    Compiled(temen_runtime::Engine),
     Host(HostCommand, Vec<String>),
 }
 
@@ -666,6 +674,8 @@ enum Staged {
 enum ExecTarget {
     /// A registered command: the granted `Module` handle the registry names it by.
     Command(i32),
+    /// A pre-compiled `temen-runtime` engine.
+    Compiled(temen_runtime::Engine),
     /// A command the embedder implements natively.
     Host(HostCommand),
     /// #763 — a program the process built: the bytes of a memfs file holding a runnable module's
@@ -1089,6 +1099,12 @@ struct Terminal {
     input_pipe: u32,
     /// The canonical-mode line under construction (flushed to the backing on `\n`/`VEOF`).
     canon_buf: Vec<u8>,
+    /// Stage 2c (`#3202`): `true` when driven directly by `temen-runtime` (`WaitIndex`) rather
+    /// than legacy `temen-interp` pipe tag redirects.
+    rt_mode: bool,
+    /// Stage 2c (`#3202`): `WaitableId` notified (`WakeReason::Ready`) on data/EOF arrival in
+    /// `feed_terminal` so parked terminal readers wake cleanly without `-EINTR`.
+    rt_waitable: temen_kernel::WaitableId,
 }
 
 /// #1496 — the `TERM` name an interactive embedder exports alongside [`TERMCAP_ENTRY`]. Not `dumb`:
@@ -1633,6 +1649,15 @@ struct Proc {
     /// [`CorePipeToken`] discipline the fd table's adopted pipe ends follow. `None` = fall back
     /// to the world handle (a pre-terminal process).
     term_in: Option<CorePipeToken>,
+    /// Stage 2c (`#3202`): `temen-runtime` domain control handle for this process (replaces the
+    /// legacy `SignalSource` closure bag on the `temen-runtime` path).
+    rt_ctl: Option<temen_kernel::DomainControl>,
+    /// Stage 2c (`#3202`): `WaitableId` notified (`WakeReason::Ready`) whenever any child of this
+    /// process exits, stops (`WUNTRACED`), or continues (`WCONTINUED`).
+    chld_waitable: temen_kernel::WaitableId,
+    /// Stage 2c (`#3202`): active blocking `waitpid(pid, opts)` filter while this process is
+    /// parked on `chld_waitable` (consulted by `PosixCapHandler::still_waiting`).
+    waiting_waitpid: Option<(i64, i64)>,
 }
 
 /// One dispatch's view over the two personality lock domains — the shared [`World`] and the calling
@@ -1964,6 +1989,8 @@ impl Posix {
             input_writers: writers,
             input_pipe: pipe,
             canon_buf: Vec::new(),
+            rt_mode: false,
+            rt_waitable: runtime::alloc_posix_waitable(),
         });
         // #797 interactive rung 2 — the ROOT's own terminal token (`h` was minted in its
         // powerbox); forks clone it, execs re-point it (see [`Proc::term_in`]).
@@ -1985,6 +2012,7 @@ impl Posix {
         let mut kills: Vec<(i32, i32)> = Vec::new();
         type PipeWake = Arc<dyn Fn(u32) + Send + Sync>;
         let mut wake: Option<(PipeWake, u32)> = None;
+        let mut rt_wake: Option<(temen_kernel::DomainControl, temen_kernel::WaitableId)> = None;
         {
             let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
             let fg = w.fg_pgid;
@@ -2026,13 +2054,13 @@ impl Posix {
                 if b == term.cc[2] {
                     // VERASE
                     if term.canon_buf.pop().is_some() && echo {
-                        out.extend_from_slice(b" ");
+                        out.extend_from_slice(b"\x08 \x08");
                     }
                 } else if b == term.cc[3] {
                     // VKILL
                     for _ in 0..term.canon_buf.len() {
                         if echo {
-                            out.extend_from_slice(b" ");
+                            out.extend_from_slice(b"\x08 \x08");
                         }
                     }
                     term.canon_buf.clear();
@@ -2078,6 +2106,7 @@ impl Posix {
                 }
             }
             let pipe = term.input_pipe;
+            let rt_waitable = term.rt_waitable;
             // The data wake fires only when something changed for a reader — a deposit or the
             // EOF close. A pure-signal feed (`^C` alone) must NOT wake the park: the reader
             // would re-admit, find nothing, and re-park — racing the kill's EINTR sweep into a
@@ -2090,10 +2119,16 @@ impl Posix {
                 if let Some(pw) = p.pipe_wake.as_ref() {
                     wake = Some((Arc::clone(pw), pipe));
                 }
+                if let Some(ctl) = p.rt_ctl.as_ref() {
+                    rt_wake = Some((ctl.clone(), rt_waitable));
+                }
             }
         }
         if let Some((pw, pipe)) = wake {
             pw(pipe); // data arrival (or the EOF close): re-admit parked readers
+        }
+        if let Some((ctl, waitable)) = rt_wake {
+            ctl.notify_object_all(waitable, temen_kernel::WakeReason::Ready);
         }
         for (pid, sig) in kills {
             self.kill_pid(pid, sig);
@@ -2296,15 +2331,16 @@ impl Posix {
         // `waitpid(WUNTRACED/WCONTINUED)` even when the parent has no async SIGCHLD delivery armed
         // (bash: no sigaltstack), so its blocked `waitpid` re-runs and reports the fresh stop. #1213 —
         // the re-scan (`chld_wake`), not the EINTR `wake`, so a plain reap is not spuriously interrupted.
-        let (wake, run_wake) = {
+        let (wake, run_wake, rt_chld) = {
             let w = self.world.lock().unwrap_or_else(|e| e.into_inner());
             match w.procs.get(&ppid) {
                 Some(ProcEntry::Live(t)) => {
                     let mut tp = t.lock().unwrap_or_else(|e| e.into_inner());
                     tp.reap_wake = true; // #1171 — one-shot reap re-check edge for the coop sweep
-                    (tp.deliver_signal(SIGCHLD), tp.chld_wake.clone())
+                    let rt_c = tp.rt_ctl.clone().map(|c| (c, tp.chld_waitable));
+                    (tp.deliver_signal(SIGCHLD), tp.chld_wake.clone(), rt_c)
                 }
-                _ => (None, None),
+                _ => (None, None, None),
             }
         };
         if let Some(f) = wake {
@@ -2312,6 +2348,9 @@ impl Posix {
         }
         if let Some(w) = run_wake {
             w();
+        }
+        if let Some((ctl, waitable)) = rt_chld {
+            ctl.notify_object_all(waitable, temen_kernel::WakeReason::Ready);
         }
     }
 }
@@ -3335,6 +3374,9 @@ fn new_proc(heap_base: u64, heap_end: u64) -> Proc {
         pending_spawn: None,
         core_task: false,
         term_in: None,
+        rt_ctl: None,
+        chld_waitable: runtime::alloc_posix_waitable(),
+        waiting_waitpid: None,
     };
     // Unbound until the personality is: what it holds is charged at its grant ([`Posix::bind`]).
     p.recharge_tables();
@@ -3346,6 +3388,86 @@ fn new_proc(heap_base: u64, heap_end: u64) -> Proc {
 fn px_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("TEMEN_PX_TRACE").is_some())
+}
+
+impl Ctx<'_> {
+    /// Unified single-path POSIX syscall dispatch shared by BOTH `temen-runtime`
+    /// ([`runtime::PosixCapHandler`]) and the legacy `temen-interp` shim ([`handler`]) per
+    /// Invariant 15.
+    fn dispatch_common(
+        &mut self,
+        op: u32,
+        args: &[i64],
+        mem: Option<&mut dyn GuestMem>,
+    ) -> Result<i64, Trap> {
+        match op {
+            OP_WRITE => self.write(args, mem),
+            OP_READ => self.read(args, mem),
+            OP_MALLOC => Ok(self.malloc(args)),
+            OP_FREE => {
+                self.free(args);
+                Ok(0)
+            }
+            OP_EXIT => Err(Trap::Exit(args.first().copied().unwrap_or(0) as i32)),
+            OP_OPEN => self.open(args, mem),
+            OP_CLOSE => Ok(self.close(args)),
+            OP_LSEEK => Ok(self.lseek(args)),
+            OP_UNLINK => self.unlink(args, mem),
+            OP_MKDIR => self.mkdir(args, mem),
+            OP_RENAME => self.rename(args, mem),
+            OP_RMDIR => self.rmdir(args, mem),
+            OP_STAT => self.stat(args, mem),
+            OP_FSTAT => self.fstat(args, mem),
+            OP_STATP => self.statp(args, mem),
+            OP_OPENDIR => self.opendir(args, mem),
+            OP_READDIR => self.readdir(args, mem),
+            OP_CLOSEDIR => Ok(self.closedir(args)),
+            OP_ARGC => Ok(self.p.args.len() as i64),
+            OP_ARGV => self.argv(args, mem),
+            OP_EXEC_LOOKUP => self.exec_lookup(args, mem),
+            OP_EXEC_STDOUT => Ok(self.w.exec_stdout_handle as i64),
+            OP_EXEC_STDIN => self.exec_stdin(args, mem),
+            OP_EXEC_WIN => self.exec_win(args),
+            OP_PIPE => self.pipe(args, mem),
+            OP_PIPE_ADOPT => self.pipe_adopt(args, mem),
+            OP_EXEC_RESOLVE => self.exec_resolve(args, mem),
+            OP_EXECVE => self.execve(args, mem),
+            OP_WAIT4 => self.wait4(args, mem),
+            OP_PSPAWN => self.pspawn(args, mem),
+            OP_TCGETATTR => self.tcgetattr(args, mem),
+            OP_TCSETATTR => self.tcsetattr(args, mem),
+            OP_TCGETWINSIZE => self.tcgetwinsize(args, mem),
+            OP_TTYNAME => self.ttyname(args, mem),
+            OP_DUP2 => Ok(self.dup2(args)),
+            OP_DUP => Ok(self.dup(args)),
+            OP_FCNTL => Ok(self.fcntl(args)),
+            OP_WAITPID => self.waitpid(args, mem),
+            OP_WAIT => self.waitpid(&[-1, *args.first().unwrap_or(&0), 0], mem),
+            OP_SIGNAL => Ok(self.signal(args)),
+            OP_KILL => Ok(self.kill(args)),
+            OP_SIGCHECK => Ok(self.sigcheck()),
+            OP_SIGPROCMASK => self.sigprocmask(args, mem),
+            OP_SIGACTION => self.sigaction(args, mem),
+            OP_SIGALTSTACK => Ok(self.sigaltstack(args)),
+            OP_GETCWD => self.getcwd(args, mem),
+            OP_CHDIR => self.chdir(args, mem),
+            OP_GETENV => self.getenv(args, mem),
+            OP_SETENV => self.setenv(args, mem),
+            OP_GETENV_R => self.getenv_r(args, mem),
+            OP_UNSETENV => self.unsetenv(args, mem),
+            OP_ENVIRON => self.environ(args, mem),
+            OP_CLOCK => Ok(self.clock(args)),
+            OP_GETPID => Ok(self.p.pid as i64),
+            OP_SETPGID => Ok(self.setpgid(args)),
+            OP_GETPGID => Ok(self.getpgid(args)),
+            OP_TCGETPGRP => Ok(self.tcgetpgrp(args)),
+            OP_TCSETPGRP => Ok(self.tcsetpgrp(args)),
+            OP_ISATTY => Ok(self.isatty(args)),
+            OP_GETPPID => Ok(self.p.ppid as i64),
+            OP_FORK => Ok(self.fork_request()),
+            _ => Err(Trap::CapFault),
+        }
+    }
 }
 
 /// Build the POSIX [`HostProc`] handler for one process: the shared [`World`] + this process's
@@ -3383,73 +3505,7 @@ fn handler(world: Arc<Mutex<World>>, proc_: Arc<Mutex<Proc>>) -> HostProc {
                     eprintln!("[px] op={op} args={args:?}");
                 }
             }
-            let res = match op {
-                OP_WRITE => st.write(args, mem),
-                OP_READ => st.read(args, mem),
-                OP_MALLOC => Ok(st.malloc(args)),
-                OP_FREE => {
-                    st.free(args);
-                    Ok(0)
-                }
-                OP_EXIT => Err(Trap::Exit(args.first().copied().unwrap_or(0) as i32)),
-                OP_OPEN => st.open(args, mem),
-                OP_CLOSE => Ok(st.close(args)),
-                OP_LSEEK => Ok(st.lseek(args)),
-                OP_UNLINK => st.unlink(args, mem),
-                OP_MKDIR => st.mkdir(args, mem),
-                OP_RENAME => st.rename(args, mem),
-                OP_RMDIR => st.rmdir(args, mem),
-                OP_STAT => st.stat(args, mem),
-                OP_FSTAT => st.fstat(args, mem),
-                OP_STATP => st.statp(args, mem),
-                OP_OPENDIR => st.opendir(args, mem),
-                OP_READDIR => st.readdir(args, mem),
-                OP_CLOSEDIR => Ok(st.closedir(args)),
-                OP_ARGC => Ok(st.p.args.len() as i64),
-                OP_ARGV => st.argv(args, mem),
-                OP_EXEC_LOOKUP => st.exec_lookup(args, mem),
-                OP_EXEC_STDOUT => Ok(st.w.exec_stdout_handle as i64),
-                OP_EXEC_STDIN => st.exec_stdin(args, mem),
-                OP_EXEC_WIN => st.exec_win(args),
-                OP_PIPE => st.pipe(args, mem),
-                OP_PIPE_ADOPT => st.pipe_adopt(args, mem),
-                OP_EXEC_RESOLVE => st.exec_resolve(args, mem),
-                OP_EXECVE => st.execve(args, mem),
-                OP_WAIT4 => st.wait4(args, mem),
-                OP_PSPAWN => st.pspawn(args, mem),
-                OP_TCGETATTR => st.tcgetattr(args, mem),
-                OP_TCSETATTR => st.tcsetattr(args, mem),
-                OP_TCGETWINSIZE => st.tcgetwinsize(args, mem),
-                OP_TTYNAME => st.ttyname(args, mem),
-                OP_DUP2 => Ok(st.dup2(args)),
-                OP_DUP => Ok(st.dup(args)),
-                OP_FCNTL => Ok(st.fcntl(args)),
-                OP_WAITPID => st.waitpid(args, mem),
-                OP_WAIT => st.waitpid(&[-1, *args.first().unwrap_or(&0), 0], mem),
-                OP_SIGNAL => Ok(st.signal(args)),
-                OP_KILL => Ok(st.kill(args)),
-                OP_SIGCHECK => Ok(st.sigcheck()),
-                OP_SIGPROCMASK => st.sigprocmask(args, mem),
-                OP_SIGACTION => st.sigaction(args, mem),
-                OP_SIGALTSTACK => Ok(st.sigaltstack(args)),
-                OP_GETCWD => st.getcwd(args, mem),
-                OP_CHDIR => st.chdir(args, mem),
-                OP_GETENV => st.getenv(args, mem),
-                OP_SETENV => st.setenv(args, mem),
-                OP_GETENV_R => st.getenv_r(args, mem),
-                OP_UNSETENV => st.unsetenv(args, mem),
-                OP_ENVIRON => st.environ(args, mem),
-                OP_CLOCK => Ok(st.clock(args)),
-                OP_GETPID => Ok(st.p.pid as i64),
-                OP_SETPGID => Ok(st.setpgid(args)),
-                OP_GETPGID => Ok(st.getpgid(args)),
-                OP_TCGETPGRP => Ok(st.tcgetpgrp(args)),
-                OP_TCSETPGRP => Ok(st.tcsetpgrp(args)),
-                OP_ISATTY => Ok(st.isatty(args)),
-                OP_GETPPID => Ok(st.p.ppid as i64),
-                OP_FORK => Ok(st.fork_request()),
-                _ => Err(Trap::CapFault),
-            };
+            let res = st.dispatch_common(op, args, mem);
             if px_trace() && op == OP_READ {
                 eprintln!("[px] read -> {res:?}");
             }
@@ -3507,6 +3563,36 @@ impl Proc {
     /// the right direction — for the caller to run **after its locks drop** ([`Ctx::wake_after`] /
     /// the embedder paths). A missing stop closure degrades to bookkeeping-only (see
     /// [`Proc::stop`]).
+    fn stop_fire(&self, stopped: bool) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        if let Some(ctl) = self.rt_ctl.clone() {
+            return Some(Arc::new(move || {
+                ctl.set_paused(stopped);
+            }));
+        }
+        self.stop
+            .clone()
+            .map(|f| -> Arc<dyn Fn() + Send + Sync> { Arc::new(move || f(stopped)) })
+    }
+
+    fn kill_fire(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        if let Some(ctl) = self.rt_ctl.clone() {
+            return Some(Arc::new(move || {
+                ctl.kill();
+            }));
+        }
+        self.kill.clone()
+    }
+
+    fn upcall_wake_fire(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        if let Some(ctl) = self.rt_ctl.clone() {
+            return Some(Arc::new(move || {
+                ctl.arm_upcall();
+                ctl.interrupt_parks();
+            }));
+        }
+        self.wake.clone()
+    }
+
     fn deliver_signal(&mut self, sig: i32) -> Option<Arc<dyn Fn() + Send + Sync>> {
         let disposition = |p: &Proc, s: i32| p.sig_handler.get(&s).copied().unwrap_or(SIG_DFL);
         match sig {
@@ -3522,6 +3608,8 @@ impl Proc {
                 if disposition(self, SIGCONT) > SIG_IGN {
                     self.sig_pending |= 1 << SIGCONT;
                     self.note_delivery_flags(SIGCONT); // #796 SA_RESTART
+                }
+                if was_stopped || disposition(self, SIGCONT) > SIG_IGN {
                     self.arm_signals();
                 }
                 if was_stopped {
@@ -3531,11 +3619,9 @@ impl Proc {
                     if let Some(kf) = self.dispatch_default_actions() {
                         return Some(kf);
                     }
-                    self.stop
-                        .clone()
-                        .map(|f| -> Arc<dyn Fn() + Send + Sync> { Arc::new(move || f(false)) })
+                    self.stop_fire(false)
                 } else if self.deliverable_now() {
-                    self.wake.clone()
+                    self.upcall_wake_fire()
                 } else {
                     None
                 }
@@ -3549,7 +3635,7 @@ impl Proc {
                     self.note_delivery_flags(sig); // #796 SA_RESTART
                     self.arm_signals();
                     if self.deliverable_now() {
-                        self.wake.clone()
+                        self.upcall_wake_fire()
                     } else {
                         None
                     }
@@ -3578,7 +3664,7 @@ impl Proc {
                     // so it is set before the deferred `kill` wake runs; the wake only pokes vCPUs to
                     // observe the already-set flag.
                     self.fire_kill_apply();
-                    return self.kill.clone();
+                    return self.kill_fire();
                 }
                 // Caught: pend + arm. A stopped process holds delivery until continued
                 // ([`SignalDoor::take_deliverable`]'s gate).
@@ -3586,7 +3672,7 @@ impl Proc {
                 self.note_delivery_flags(sig); // #796 SA_RESTART
                 self.arm_signals();
                 if self.deliverable_now() {
-                    self.wake.clone()
+                    self.upcall_wake_fire()
                 } else {
                     None
                 }
@@ -3625,7 +3711,7 @@ impl Proc {
                 self.sig_pending &= !(1u64 << s);
                 self.term_sig = Some(s);
                 self.fire_kill_apply(); // #1259 — publish term_flag synchronously before the deferred wake
-                return self.kill.clone();
+                return self.kill_fire();
             }
         }
         None
@@ -3645,9 +3731,7 @@ impl Proc {
         // under this `Proc` lock even while the engine holds the domain's `Host` lock; the reorder that
         // wedged #1213 came from deferring this store onto a per-call thread.
         self.fire_stop_apply(true);
-        self.stop
-            .clone()
-            .map(|f| -> Arc<dyn Fn() + Send + Sync> { Arc::new(move || f(true)) })
+        self.stop_fire(true)
     }
 
     /// #1259 — fire the inline stop/continue mirror-apply (`stop_depth ± 1`) synchronously, if the
@@ -3671,6 +3755,13 @@ impl Proc {
     fn arm_signals(&self) {
         if self.sig_stack_base != 0 {
             self.sig_armed.store(true, Ordering::Relaxed);
+        }
+        if let Some(ref ctl) = self.rt_ctl {
+            if self.deliverable_now() {
+                ctl.arm_upcall();
+            } else {
+                ctl.disarm_upcall();
+            }
         }
     }
 
@@ -3778,6 +3869,9 @@ impl Proc {
             // #797 — the twin's own terminal token: same handle value (the twin's cloned
             // powerbox table keeps it valid), its own cell (an exec re-points per-process).
             term_in: self.term_in.as_ref().map(|t| CorePipeToken::new(t.get())),
+            rt_ctl: None,
+            chld_waitable: runtime::alloc_posix_waitable(),
+            waiting_waitpid: None,
         };
         twin.held = twin.tables_cost();
         twin.tables.resize(twin.held).then_some(twin)
@@ -4899,6 +4993,12 @@ impl Ctx<'_> {
             if let Some(w) = self.p.chld_wake.clone() {
                 self.wake_after.push(w);
             }
+            if let Some(ctl) = self.p.rt_ctl.clone() {
+                let cw = self.p.chld_waitable;
+                self.wake_after.push(Arc::new(move || {
+                    ctl.notify_object_all(cw, temen_kernel::WakeReason::Ready);
+                }));
+            }
             return;
         }
         if let Some(ProcEntry::Live(t)) = self.w.procs.get(&ppid) {
@@ -4909,6 +5009,12 @@ impl Ctx<'_> {
             }
             if let Some(w) = tp.chld_wake.clone() {
                 self.wake_after.push(w);
+            }
+            if let Some(ctl) = tp.rt_ctl.clone() {
+                let cw = tp.chld_waitable;
+                self.wake_after.push(Arc::new(move || {
+                    ctl.notify_object_all(cw, temen_kernel::WakeReason::Ready);
+                }));
             }
         }
     }
@@ -5696,8 +5802,8 @@ impl Ctx<'_> {
             // A built program has no handle to report: a guest that drives `__vm_exec_module`
             // itself promotes it through its own `ModuleLoader` (`from_bytes`). No exec follows
             // this answer, so the re-base the resolve stashed goes too.
-            // Nor has a host command, which only an `execve` runs.
-            Ok((ExecTarget::Image(_) | ExecTarget::Host(_), _)) => {
+            // Nor has a host command or pre-compiled runtime executable, which only an `execve` runs.
+            Ok((ExecTarget::Image(_) | ExecTarget::Host(_) | ExecTarget::Compiled(_), _)) => {
                 self.p.pending_exec_heap = None;
                 EACCES
             }
@@ -5727,6 +5833,9 @@ impl Ctx<'_> {
         let found = if let Some((_, command)) = registered {
             match command {
                 Command::Module { handle, win_log2 } => (ExecTarget::Command(*handle), *win_log2),
+                Command::Compiled { engine, win_log2 } => {
+                    (ExecTarget::Compiled(engine.clone()), *win_log2)
+                }
                 // No image, so no heap to re-base.
                 Command::Host(run) => return Ok((ExecTarget::Host(Arc::clone(run)), 0)),
             }
@@ -5739,8 +5848,12 @@ impl Ctx<'_> {
         // Stash the command's heap re-base for the exec this resolve precedes (consumed by the
         // exec-remap hook on commit; overwritten by any later resolve, so a PATH walk's misses and
         // a refused exec never leave a stale re-base behind).
-        let end = 1u64 << found.1.min(63);
-        self.p.pending_exec_heap = Some((end / 4 * 3, end));
+        if found.1 > 0 {
+            let end = 1u64 << found.1.min(63);
+            self.p.pending_exec_heap = Some((end / 4 * 3, end));
+        } else {
+            self.p.pending_exec_heap = None;
+        }
         Ok(found)
     }
 
@@ -5782,6 +5895,7 @@ impl Ctx<'_> {
             // A host command runs here, to completion, and the process exits with its status: what
             // an image-replace with the command would come to, with no image to replace.
             Ok(Staged::Host(run, argv)) => Err(Trap::Exit(run(&argv, &mut ProcessFiles(self)))),
+            Ok(Staged::Compiled(_)) => Ok(ENOSYS),
             Ok(Staged::Image(cmd)) => {
                 req(temen_interp::ParkEvent::ExecSelf { cmd });
                 Ok(ENOSYS)
@@ -5815,7 +5929,7 @@ impl Ctx<'_> {
         // of its declared memory inside THIS window's reservation (#2332), so a command declaring
         // more memory than that cannot run. `window_size` is the bound `exec_image` admits against.
         let win = mem.window_size();
-        if win == 0 || cmd_wl >= 64 || (1u64 << cmd_wl) > win {
+        if cmd_wl > 0 && (win == 0 || cmd_wl >= 64 || (1u64 << cmd_wl) > win) {
             return Err(E2BIG);
         }
         let (Some(argv), Some(envp)) = (
@@ -5862,14 +5976,15 @@ impl Ctx<'_> {
             return Err(ENOMEM);
         }
         self.p.pending_exec = staged;
-        Ok(Staged::Image(match target {
-            ExecTarget::Command(h) => temen_interp::ExecCmd::Granted(h),
+        Ok(match target {
+            ExecTarget::Command(h) => Staged::Image(temen_interp::ExecCmd::Granted(h)),
+            ExecTarget::Compiled(eng) => Staged::Compiled(eng),
             ExecTarget::Image(bytes) => {
                 self.p.pending_exec_image = Some(bytes);
-                temen_interp::ExecCmd::Staged
+                Staged::Image(temen_interp::ExecCmd::Staged)
             }
             ExecTarget::Host(_) => unreachable!("returned above"),
-        }))
+        })
     }
 
     /// [`OP_PSPAWN`] — `pspawn(req)`: stage the new process and ask the engine to start it.
@@ -5958,6 +6073,7 @@ impl Ctx<'_> {
                 let _ = self.p.deliver_signal(SIGCHLD);
                 Ok(pid as i64)
             }
+            Staged::Compiled(_) => Ok(ENOSYS),
             Staged::Image(cmd) => {
                 self.p.pending_spawn = Some(Box::new(child));
                 req(temen_interp::ParkEvent::SpawnSelf { cmd });

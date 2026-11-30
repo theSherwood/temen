@@ -1392,6 +1392,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
+name = "temen-bytecode"
+version = "0.0.0"
+dependencies = [
+ "libm",
+ "temen-ir",
+ "temen-kernel",
+ "temen-mask",
+ "temen-mem",
+]
+
+[[package]]
 name = "temen-durable"
 version = "0.0.0"
 dependencies = [
@@ -1530,7 +1541,9 @@ dependencies = [
  "temen-encode",
  "temen-interp",
  "temen-ir",
+ "temen-kernel",
  "temen-posix-abi",
+ "temen-runtime",
 ]
 
 [[package]]
@@ -1560,6 +1573,19 @@ dependencies = [
  "temen-text",
  "temen-verify",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "temen-runtime"
+version = "0.0.0"
+dependencies = [
+ "temen-bytecode",
+ "temen-encode",
+ "temen-ir",
+ "temen-kernel",
+ "temen-mask",
+ "temen-mem",
+ "temen-verify",
 ]
 
 [[package]]

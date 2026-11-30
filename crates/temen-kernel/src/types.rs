@@ -117,6 +117,8 @@ pub enum Trap {
     FiberFault,
     ThreadFault,
     Malformed,
+    /// Terminated externally by a fatal signal or `DomainControl::kill()` (distinct from `OutOfFuel`).
+    Killed,
 }
 
 impl Trap {
@@ -136,6 +138,7 @@ impl Trap {
             Trap::FiberFault => "FiberFault",
             Trap::ThreadFault => "ThreadFault",
             Trap::Malformed => "Malformed",
+            Trap::Killed => "Killed",
         }
     }
 
@@ -155,6 +158,7 @@ impl Trap {
             Trap::OutOfFuel => trap_code::OUT_OF_FUEL,
             Trap::Malformed => trap_code::MALFORMED,
             Trap::StackOverflow => trap_code::STACK_OVERFLOW,
+            Trap::Killed => trap_code::KILLED,
         }
     }
 
@@ -175,6 +179,7 @@ impl Trap {
             trap_code::OUT_OF_FUEL => Some(Trap::OutOfFuel),
             trap_code::MALFORMED => Some(Trap::Malformed),
             trap_code::STACK_OVERFLOW => Some(Trap::StackOverflow),
+            trap_code::KILLED => Some(Trap::Killed),
             _ => None,
         }
     }
@@ -390,6 +395,9 @@ pub enum YieldReason {
 /// Maximum scalar argument count for a capability call (matches `temen_ir::CAP_MAX_ARITY`).
 pub const MAX_CAP_ARGS: usize = temen_ir::CAP_MAX_ARITY;
 
+/// Per-Context ceiling on nested async upcall frames (e.g., POSIX signal handlers, `#796` / `#3202`).
+pub const MAX_SIG_HANDLER_NEST: usize = 16;
+
 /// Standard guest-visible `cont.resume` status codes (`DESIGN.md` §12, `#2667`).
 pub const FIBER_SUSPENDED: i32 = 0;
 pub const FIBER_RETURNED: i32 = 1;
@@ -447,6 +455,9 @@ pub enum Step {
         deadline: Option<u64>,
         interruptible: bool,
     },
+    /// One or more injected async upcall frames returned normally or were unwound past by
+    /// `longjmp`; Carrier must call `LifecycleHooks::upcall_finished` `count` times.
+    UpcallFinished(u32),
 }
 
 /// Outcome of a synchronous or parking capability call invoked via [`KernelOps::call_cap`].
@@ -587,6 +598,7 @@ mod tests {
             Trap::FiberFault,
             Trap::ThreadFault,
             Trap::Malformed,
+            Trap::Killed,
         ];
         for t in traps {
             assert_eq!(Trap::from_code(t.code()), Some(t), "round-trip for {t:?}");

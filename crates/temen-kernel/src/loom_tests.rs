@@ -96,6 +96,7 @@ fn loom_domain_end_never_strands_parking_waiter() {
                 RegisteredPark::Parked { slot, .. } => {
                     assert_eq!(slot.wait_blocking(), WakeReason::Revoked);
                 }
+                RegisteredPark::Interrupted | RegisteredPark::Paused => unreachable!(),
             }
         });
 
@@ -206,6 +207,7 @@ fn loom_serve_queue_enqueue_vs_wait_no_lost_wake() {
                 RegisteredPark::Parked { slot, .. } => {
                     assert_eq!(slot.wait_blocking(), WakeReason::Ready);
                 }
+                RegisteredPark::Interrupted | RegisteredPark::Paused => unreachable!(),
             }
             let req = s_q.try_pop().unwrap().expect("request must be visible");
             s_q.complete(&s_waits, &req, crate::serve::SvcReply::Ok(vec![99]));
@@ -231,6 +233,7 @@ fn loom_serve_queue_enqueue_vs_wait_no_lost_wake() {
                 RegisteredPark::Parked { slot, .. } => {
                     assert_eq!(slot.wait_blocking(), WakeReason::Ready);
                 }
+                RegisteredPark::Interrupted | RegisteredPark::Paused => unreachable!(),
             }
             assert_eq!(
                 reply_slot.take(),
@@ -272,6 +275,7 @@ fn loom_serve_queue_close_never_strands_caller() {
                         RegisteredPark::Parked { slot, .. } => {
                             assert_eq!(slot.wait_blocking(), WakeReason::Revoked);
                         }
+                        RegisteredPark::Interrupted | RegisteredPark::Paused => unreachable!(),
                     }
                     assert_eq!(
                         reply_slot.take(),
@@ -289,6 +293,119 @@ fn loom_serve_queue_close_never_strands_caller() {
 
         client.join().unwrap();
         closer.join().unwrap();
+        assert_eq!(waits.total_parked(), 0);
+    });
+}
+
+/// Model 6 (`#3202`): `^C` race — `arm_upcall` + `interrupt_parks` racing `register_object_checked`
+/// with `domain.is_interrupt_pending()` under `WaitIndex`'s lock. Under every interleaving, the
+/// waiter either observes `RegisteredPark::Interrupted` immediately or is woken with
+/// `WakeReason::Interrupted` (never stranded).
+#[test]
+fn loom_ctrl_c_interrupt_pending_never_strands_waiter() {
+    loom::model(|| {
+        let waits = Arc::new(WaitIndex::default());
+        let domain = Domain::new(
+            DomainId(0),
+            BudgetId::ROOT,
+            std::sync::Arc::new(NoopLifecycleHooks),
+        );
+        let ctl = DomainControl::new(Arc::clone(&domain), Arc::clone(&waits));
+        let key = WaitKey::Object(crate::types::WaitableId(55));
+
+        let w_waits = Arc::clone(&waits);
+        let w_dom = Arc::clone(&domain);
+        let waiter = thread::spawn(move || {
+            let spec = WaiterSpec {
+                domain: DomainId(0),
+                ctx: ContextId(0),
+                kind: ContextKind::Root,
+                interruptible: true,
+            };
+            match w_waits.register_object_checked(
+                key,
+                spec,
+                || true,
+                || w_dom.is_interrupt_pending(),
+            ) {
+                RegisteredPark::Interrupted => {}
+                RegisteredPark::Parked { slot, .. } => {
+                    assert_eq!(slot.wait_blocking(), WakeReason::Interrupted);
+                }
+                _ => unreachable!(),
+            }
+        });
+
+        let signaler = thread::spawn(move || {
+            ctl.arm_upcall();
+            ctl.interrupt_parks();
+        });
+
+        waiter.join().unwrap();
+        signaler.join().unwrap();
+        assert_eq!(waits.total_parked(), 0);
+    });
+}
+
+/// Model 7 (`#3202` / `#1171`): real wakeable pause gate — Thread A races parking on an object
+/// while Thread B executes `set_paused(true)` followed by `set_paused(false)` + `notify(Ready)`.
+/// Under every interleaving, Thread A enters/exits `wait_while_paused()` cleanly and never strands.
+#[test]
+fn loom_pause_gate_and_unpause_never_deadlocks() {
+    loom::model(|| {
+        let waits = Arc::new(WaitIndex::default());
+        let domain = Domain::new(
+            DomainId(0),
+            BudgetId::ROOT,
+            std::sync::Arc::new(NoopLifecycleHooks),
+        );
+        let ctl = DomainControl::new(Arc::clone(&domain), Arc::clone(&waits));
+        let ready = Arc::new(AtomicU64::new(0));
+        let key = WaitKey::Object(crate::types::WaitableId(66));
+
+        let w_waits = Arc::clone(&waits);
+        let w_dom = Arc::clone(&domain);
+        let w_ready = Arc::clone(&ready);
+        let waiter = thread::spawn(move || {
+            let spec = WaiterSpec {
+                domain: DomainId(0),
+                ctx: ContextId(0),
+                kind: ContextKind::Root,
+                interruptible: true,
+            };
+            loop {
+                match w_waits.register_object_checked(
+                    key,
+                    spec,
+                    || w_ready.load(Ordering::Acquire) == 0,
+                    || false,
+                ) {
+                    RegisteredPark::Immediate(_) => break,
+                    RegisteredPark::Paused => {
+                        assert!(w_dom.wait_while_paused());
+                    }
+                    RegisteredPark::Parked { slot, .. } => match slot.wait_blocking() {
+                        WakeReason::Ready => break,
+                        WakeReason::Paused => {
+                            assert!(w_dom.wait_while_paused());
+                        }
+                        other => panic!("unexpected wake: {other:?}"),
+                    },
+                    RegisteredPark::Interrupted => unreachable!(),
+                }
+            }
+            assert_eq!(w_ready.load(Ordering::Acquire), 1);
+        });
+
+        let ctrl = thread::spawn(move || {
+            ctl.set_paused(true);
+            ready.store(1, Ordering::Release);
+            ctl.notify_object_all(crate::types::WaitableId(66), WakeReason::Ready);
+            ctl.set_paused(false);
+        });
+
+        waiter.join().unwrap();
+        ctrl.join().unwrap();
         assert_eq!(waits.total_parked(), 0);
     });
 }
