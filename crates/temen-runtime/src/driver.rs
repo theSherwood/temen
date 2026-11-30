@@ -151,6 +151,7 @@ impl ThreadTable {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ThreadJoinLookup {
     Finished(ContextExit),
     Running(WaitableId),
@@ -1101,6 +1102,21 @@ impl DomainWorld {
         }
     }
 
+    /// Pure read-only check for whether `handle` still refers to a running (unexited, unjoined)
+    /// thread. Used inside `WaitIndex::register_object_checked` predicates so a thread exiting
+    /// concurrently between initial `lookup_thread_join` and park registration never has its
+    /// `joined` flag prematurely consumed and its exit value discarded.
+    pub(crate) fn is_thread_running(&self, handle: i32) -> bool {
+        let (slot, gen) = unpack_thread_handle(handle);
+        if gen == 0 {
+            return false;
+        }
+        let tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        tbl.slots
+            .get(slot as usize)
+            .is_some_and(|r| r.gen == gen && !r.joined && r.exit.is_none())
+    }
+
     pub(crate) fn finish_thread(&self, ctx: ContextId, slot: u16, exit: ContextExit) {
         if crate::durable::is_window_unwinding(self) && !exit.is_domain_terminal() {
             // Thread unwound cleanly into its durable shadow slot for a freeze snapshot:
@@ -1948,16 +1964,9 @@ fn step_carrier_once(
                             interruptible: false,
                         };
                         let still_waiting = || {
-                            if !world.domain.poll_flags().is_empty()
-                                || crate::durable::is_window_unwinding(world)
-                            {
-                                return false;
-                            }
-                            let (slot, gen) = unpack_thread_handle(handle);
-                            let tbl = world.threads.lock().unwrap_or_else(|e| e.into_inner());
-                            tbl.slots
-                                .get(slot as usize)
-                                .is_some_and(|r| r.gen == gen && r.exit.is_none())
+                            world.domain.poll_flags().is_empty()
+                                && !crate::durable::is_window_unwinding(world)
+                                && world.is_thread_running(handle)
                         };
                         match world
                             .waits
@@ -3980,4 +3989,43 @@ pub(crate) fn run_thawed_entry(
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compile_bytecode, RunConfig};
+
+    #[test]
+    fn thread_join_park_predicate_never_consumes_finished_exit() {
+        let m = temen_text::parse_module(
+            "memory 16\nfunc () -> (i64) {\nblock 0 () {\n  v0 = i64.const 0\n  return v0\n}\n}\n",
+        )
+        .unwrap();
+        let eng = compile_bytecode(&m).unwrap();
+        let world = DomainWorld::new(eng, RunConfig::default()).unwrap();
+        let ctx = world.domain.register_context(ContextKind::Thread, None);
+        let (handle, slot) = world.threads.lock().unwrap().alloc(WaitableId(1));
+
+        // 1. Initial join lookup sees the thread still Running.
+        assert!(matches!(
+            world.lookup_thread_join(handle),
+            ThreadJoinLookup::Running(_)
+        ));
+        assert!(world.is_thread_running(handle));
+
+        // 2. Thread finishes right before `register_object_checked` runs its predicate!
+        world.finish_thread(ctx, slot, ContextExit::Returned(vec![143]));
+
+        // 3. The pure read-only predicate returns `false` WITHOUT consuming `joined`!
+        assert!(!world.is_thread_running(handle));
+
+        // 4. Re-looping `lookup_thread_join` MUST still receive `Finished([143])`, NOT `Spent`!
+        assert_eq!(
+            world.lookup_thread_join(handle),
+            ThreadJoinLookup::Finished(ContextExit::Returned(vec![143]))
+        );
+        // 5. Only the *second* join observes `Spent` (-EBADF).
+        assert_eq!(world.lookup_thread_join(handle), ThreadJoinLookup::Spent);
+    }
 }

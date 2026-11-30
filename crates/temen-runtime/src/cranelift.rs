@@ -594,10 +594,7 @@ impl KernelBridge for CraneliftBridge {
                                 && !pf.contains(PollFlags::KILL)
                                 && !pf.contains(PollFlags::FREEZE)
                                 && !crate::durable::is_window_unwinding(&self.world)
-                                && matches!(
-                                    self.world.lookup_thread_join(handle),
-                                    ThreadJoinLookup::Running(_)
-                                )
+                                && self.world.is_thread_running(handle)
                         },
                         || false,
                     ) {

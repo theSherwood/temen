@@ -1367,12 +1367,7 @@ impl RuntimeDebugSession {
                     match task.world.waits.register_object_checked(
                         key,
                         spec,
-                        || {
-                            matches!(
-                                task.world.lookup_thread_join(handle),
-                                crate::driver::ThreadJoinLookup::Running(_)
-                            )
-                        },
+                        || task.world.is_thread_running(handle),
                         || false,
                     ) {
                         RegisteredPark::Parked { slot, .. } => {
