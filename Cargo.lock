@@ -987,6 +987,7 @@ dependencies = [
 name = "temen-posix"
 version = "0.0.0"
 dependencies = [
+ "temen-durable",
  "temen-encode",
  "temen-interp",
  "temen-ir",
@@ -1036,6 +1037,7 @@ name = "temen-runtime"
 version = "0.0.0"
 dependencies = [
  "temen-bytecode",
+ "temen-durable",
  "temen-encode",
  "temen-interp",
  "temen-ir",
@@ -1043,6 +1045,7 @@ dependencies = [
  "temen-kernel",
  "temen-mask",
  "temen-mem",
+ "temen-snapshot",
  "temen-text",
  "temen-verify",
 ]

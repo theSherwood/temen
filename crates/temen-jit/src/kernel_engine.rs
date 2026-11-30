@@ -103,6 +103,8 @@ pub struct KernelVmCtx {
     pub setjmp_table: *mut c_void,
     /// Offset 112: per-Context async upcall nesting depth (capped at `MAX_SIG_HANDLER_NEST = 16`).
     pub upcall_depth: core::sync::atomic::AtomicU32,
+    /// Offset 120: per-Context durable shadow-region base (`Inst::DurableShadowBase`, `#3203`).
+    pub durable_shadow_base: u64,
     /// Host-only C-ABI entry trampoline table (`CompiledKernelModule::trampolines`), used by
     /// `invoke_upcall` to cross from `extern "C"` into `CallConv::Tail` guest signal handlers.
     pub trampolines: *const *const u8,
@@ -119,6 +121,7 @@ const OFF_FN_TABLE_MASK: i32 = 56;
 const OFF_TRAP_CODE: i32 = 80;
 const OFF_CARRIER_TLS: i32 = 88;
 const OFF_STACK_LIMIT: i32 = 96;
+const OFF_DURABLE_SHADOW_BASE: i32 = 120;
 
 const _: () = {
     assert!(core::mem::offset_of!(KernelVmCtx, domain_poll) == OFF_DOMAIN_POLL as usize);
@@ -130,6 +133,9 @@ const _: () = {
     assert!(core::mem::offset_of!(KernelVmCtx, trap_code) == OFF_TRAP_CODE as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, carrier_tls) == OFF_CARRIER_TLS as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, stack_limit) == OFF_STACK_LIMIT as usize);
+    assert!(
+        core::mem::offset_of!(KernelVmCtx, durable_shadow_base) == OFF_DURABLE_SHADOW_BASE as usize
+    );
     assert!(core::mem::size_of::<FnTableEntry>() == 16);
 };
 
@@ -654,12 +660,19 @@ pub struct CompiledKernelModule {
     pub trampolines: Vec<*const u8>,
     pub func_arities: Vec<(u16, u8)>,
     pub memory_size_log2: Option<u8>,
+    /// Declared durable shadow arena (`Memory.shadow`), if this module is durable-instrumented.
+    pub shadow: Option<temen_ir::durable_abi::ShadowArena>,
     pub initial_data: Vec<KernelInitialData>,
     pub exports: Vec<(String, u32)>,
     pub types: Vec<TypeEntry>,
     pub imports: Vec<Import>,
     pub impl_exports: Vec<ImplExport>,
     pub bound_mode: BoundMode,
+    /// Machine-code source ranges for DWARF/GDB registration (`#3203`), empty without `-g`.
+    src_ranges: Vec<crate::SrcRange>,
+    src_files: Vec<String>,
+    func_names: std::collections::HashMap<u32, String>,
+    debug_types: Vec<temen_ir::TypeDef>,
 }
 
 // SAFETY: `JITModule`'s finalized code pages are immutable and executable from any OS thread.
@@ -667,6 +680,55 @@ unsafe impl Send for CompiledKernelModule {}
 unsafe impl Sync for CompiledKernelModule {}
 
 impl CompiledKernelModule {
+    /// Synthesize an in-memory ELF64 object containing `.text` (NOBITS at live JIT code address),
+    /// `.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_frame`, and `.symtab` for GDB/LLDB
+    /// JIT registration (`#3203`). Empty when the module was compiled without `DebugInfo`.
+    pub fn elf_object(&self) -> Vec<u8> {
+        if self.src_ranges.is_empty() {
+            return Vec::new();
+        }
+        let mut per_fn: std::collections::BTreeMap<u32, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        for r in &self.src_ranges {
+            let e = per_fn.entry(r.func).or_insert((r.lo, r.hi));
+            e.0 = e.0.min(r.lo);
+            e.1 = e.1.max(r.hi);
+        }
+        let mut funcs: Vec<(u32, u64, u64)> = per_fn
+            .into_iter()
+            .map(|(f, (lo, hi))| (f, lo, hi))
+            .collect();
+        funcs.sort_by_key(|&(_, lo, _)| lo);
+        let code_base = funcs.iter().map(|f| f.1).min().unwrap_or(0);
+        let code_end = funcs.iter().map(|f| f.2).max().unwrap_or(0);
+        let (info, abbrev, loc) =
+            crate::dwarf::debug_info(&funcs, &self.debug_types, &[], &self.func_names);
+        let line = crate::dwarf::debug_line(&self.src_ranges, &self.src_files);
+        let frame = crate::dwarf::debug_frame(&funcs);
+        crate::gdb::build_elf(
+            code_base,
+            code_end.saturating_sub(code_base),
+            &funcs,
+            &self.func_names,
+            &info,
+            &abbrev,
+            &line,
+            &loc,
+            &frame,
+        )
+    }
+
+    /// Register this module's JIT code + DWARF with gdb/lldb via the GDB JIT interface (`#3203`).
+    /// The returned [`crate::gdb::GdbRegistration`] unregisters cleanly on drop. Returns `None`
+    /// when the module carries no debug locations.
+    pub fn register_with_gdb(&self) -> Option<crate::gdb::GdbRegistration> {
+        let elf = self.elf_object();
+        if elf.is_empty() {
+            return None;
+        }
+        Some(crate::gdb::GdbRegistration::register(elf))
+    }
+
     /// Check whether `func_idx` exists and matches canonical `TypeId::thread_entry()` or
     /// `TypeId::fiber_entry()`.
     #[inline]
@@ -676,6 +738,14 @@ impl CompiledKernelModule {
             return None;
         }
         Some(TypeId(self.fn_table[idx].type_id))
+    }
+
+    /// Number of parameters declared by `func_idx`.
+    #[inline]
+    pub fn func_num_params(&self, func_idx: u32) -> Option<usize> {
+        self.func_arities
+            .get(func_idx as usize)
+            .map(|&(p, _)| p as usize)
     }
 
     /// Execute `func_idx(args)` under the OS hardware guard (`SIGSEGV`/VEH) on the calling
@@ -698,6 +768,7 @@ impl CompiledKernelModule {
             domain_poll,
             fuel,
             carrier_tls,
+            0,
             bridge,
         ) {
             KernelRunOutcome::Returned(v) => Ok(v),
@@ -717,6 +788,7 @@ impl CompiledKernelModule {
         domain_poll: &AtomicU64,
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
+        durable_shadow_base: u64,
         bridge: Arc<dyn KernelBridge>,
     ) -> KernelRunOutcome {
         let idx = func_idx as usize;
@@ -749,6 +821,7 @@ impl CompiledKernelModule {
             stack_limit: current_stack_limit(),
             setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
             upcall_depth: core::sync::atomic::AtomicU32::new(0),
+            durable_shadow_base,
             trampolines: self.trampolines.as_ptr(),
             trampolines_len: self.trampolines.len(),
         };
@@ -784,7 +857,7 @@ impl CompiledKernelModule {
     /// caller's `fuel` (caller-pays).
     ///
     /// - When on an OS thread stack (`!in_kernel_fiber()`), pushes a nested hardware guard via
-    ///   [`Self::run_entry`] (`#3167`) so a provider `MemoryFault` unwinds only the provider and
+    ///   [`Self::run_entry_ex`] (`#3167`) so a provider `MemoryFault` unwinds only the provider and
     ///   returns `Err(Trap::MemoryFault)` without killing the caller.
     /// - When inside a [`KernelFiber`] (`in_kernel_fiber()`), swaps the active Carrier guard's
     ///   `[lo, hi)` fault range in place via `FaultRangeGuard` with **zero** nested `sigsetjmp`
@@ -798,18 +871,24 @@ impl CompiledKernelModule {
         domain_poll: &AtomicU64,
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
+        durable_shadow_base: u64,
         bridge: Arc<dyn KernelBridge>,
     ) -> Result<Vec<i64>, Trap> {
         if !in_kernel_fiber() {
-            return self.run_entry(
+            return match self.run_entry_ex(
                 func_idx,
                 args,
                 memory,
                 domain_poll,
                 fuel,
                 carrier_tls,
+                durable_shadow_base,
                 bridge,
-            );
+            ) {
+                KernelRunOutcome::Returned(v) => Ok(v),
+                KernelRunOutcome::Trapped(t) => Err(t),
+                KernelRunOutcome::HostUnwind => Err(Trap::Killed),
+            };
         }
         let idx = func_idx as usize;
         let &(nparams, nresults) = self.func_arities.get(idx).ok_or(Trap::IndirectCallType)?;
@@ -839,6 +918,7 @@ impl CompiledKernelModule {
             stack_limit: current_stack_limit(),
             setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
             upcall_depth: core::sync::atomic::AtomicU32::new(0),
+            durable_shadow_base,
             trampolines: self.trampolines.as_ptr(),
             trampolines_len: self.trampolines.len(),
         };
@@ -1108,12 +1188,14 @@ impl Drop for KernelFiber {
 #[cfg(fiber_rt)]
 impl KernelFiber {
     /// Create a fresh unstarted [`KernelFiber`] targeting `func_idx(arg0, first_resume_val)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         module: Arc<CompiledKernelModule>,
         func_idx: u32,
         arg0: i64,
         memory: Arc<KernelMemory>,
         domain_poll: &AtomicU64,
+        durable_shadow_base: u64,
         bridge: Arc<dyn KernelBridge>,
     ) -> Result<KernelFiber, Trap> {
         let idx = func_idx as usize;
@@ -1140,6 +1222,7 @@ impl KernelFiber {
             stack_limit: 0,
             setjmp_table: setjmp_table as *mut c_void,
             upcall_depth: core::sync::atomic::AtomicU32::new(0),
+            durable_shadow_base,
             trampolines: module.trampolines.as_ptr(),
             trampolines_len: module.trampolines.len(),
         }));
@@ -1270,12 +1353,14 @@ pub struct KernelFiber;
 
 #[cfg(not(fiber_rt))]
 impl KernelFiber {
+    #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         _module: Arc<CompiledKernelModule>,
         _func_idx: u32,
         _arg0: i64,
         _memory: Arc<KernelMemory>,
         _domain_poll: &AtomicU64,
+        _durable_shadow_base: u64,
         _bridge: Arc<dyn KernelBridge>,
     ) -> Result<KernelFiber, Trap> {
         Err(Trap::FiberFault)
@@ -2035,6 +2120,17 @@ pub fn compile_kernel_module(
         .and_then(|mem| 1u64.checked_shl(u32::from(mem.size_log2)))
         .unwrap_or(0);
 
+    let srcloc_map: Option<std::collections::HashMap<(u32, u32, u32), u32>> =
+        m.debug_info.as_ref().map(|di| {
+            let mut map = std::collections::HashMap::with_capacity(di.locs.len());
+            for (li, l) in di.locs.iter().enumerate() {
+                map.entry((l.func, l.block, l.inst)).or_insert(li as u32);
+            }
+            map
+        });
+    type RawFuncSrcLocs = (u32, Vec<(u32, u32, u32)>);
+    let mut raw_srclocs: Vec<RawFuncSrcLocs> = Vec::new();
+
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut ctx = jit.make_context();
 
@@ -2079,17 +2175,34 @@ pub fn compile_kernel_module(
 
         lower_func(
             m,
+            idx as u32,
             f,
             &local_funcs,
             &local_thunks,
             bound_mode,
             baked_reserved,
+            srcloc_map.as_ref(),
             &mut ctx.func,
             &mut fb_ctx,
         )?;
 
         jit.define_function(func_ids[idx], &mut ctx)
             .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
+
+        if srcloc_map.is_some() {
+            if let Some(cc) = ctx.compiled_code() {
+                let ranges: Vec<(u32, u32, u32)> = cc
+                    .buffer
+                    .get_srclocs_sorted()
+                    .iter()
+                    .filter(|s| !s.loc.is_default())
+                    .map(|s| (s.start, s.end, s.loc.bits()))
+                    .collect();
+                if !ranges.is_empty() {
+                    raw_srclocs.push((idx as u32, ranges));
+                }
+            }
+        }
     }
 
     // Build C-ABI entry trampolines matching `mem::Entry` for each scalar-signature function so
@@ -2167,6 +2280,40 @@ pub fn compile_kernel_module(
     jit.finalize_definitions()
         .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
 
+    let (src_ranges, src_files, func_names, debug_types) = match m.debug_info.as_ref() {
+        Some(di) => {
+            let mut ranges = Vec::new();
+            for (fi, rs) in &raw_srclocs {
+                let base = jit.get_finalized_function(func_ids[*fi as usize]) as u64;
+                for &(start, end, loc) in rs {
+                    if let Some(l) = di.locs.get(loc as usize) {
+                        ranges.push(crate::SrcRange {
+                            lo: base + u64::from(start),
+                            hi: base + u64::from(end),
+                            func: l.func,
+                            file: l.file,
+                            line: l.line,
+                            col: l.col,
+                        });
+                    }
+                }
+            }
+            ranges.sort_by_key(|r| r.lo);
+            let names = di
+                .func_names
+                .iter()
+                .map(|fn_info| (fn_info.func, fn_info.name.clone()))
+                .collect();
+            (ranges, di.files.clone(), names, di.types.clone())
+        }
+        None => (
+            Vec::new(),
+            Vec::new(),
+            std::collections::HashMap::new(),
+            Vec::new(),
+        ),
+    };
+
     let table_len = m.funcs.len().max(1).next_power_of_two();
     let fn_table_mask = (table_len - 1) as u64;
     let mut fn_table = Vec::with_capacity(table_len);
@@ -2205,12 +2352,17 @@ pub fn compile_kernel_module(
         trampolines,
         func_arities,
         memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
+        shadow: m.memory.as_ref().and_then(|mem| mem.shadow),
         initial_data,
         exports,
         types: m.types.clone(),
         imports: m.imports.clone(),
         impl_exports: m.impl_exports.clone(),
         bound_mode,
+        src_ranges,
+        src_files,
+        func_names,
+        debug_types,
     })
 }
 
@@ -2270,11 +2422,13 @@ fn collect_mem_needs(f: &Func) -> Vec<u64> {
 #[allow(clippy::too_many_arguments)]
 fn lower_func(
     m: &IrModule,
+    func_idx: u32,
     f: &Func,
     local_funcs: &[FuncRef],
     thunks: &LocalThunks,
     bound_mode: BoundMode,
     baked_reserved: u64,
+    srclocs: Option<&std::collections::HashMap<(u32, u32, u32), u32>>,
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), KernelCompileError> {
@@ -2455,6 +2609,11 @@ fn lower_func(
 
         let mut next_slot = vals.len();
         for (inst_idx, inst) in blk.insts.iter().enumerate() {
+            if let Some(map) = srclocs {
+                if let Some(&loc) = map.get(&(func_idx, bi as u32, inst_idx as u32)) {
+                    b.set_srcloc(cranelift_codegen::ir::SourceLoc::new(loc));
+                }
+            }
             if let Inst::SetJmp { buf } = inst {
                 let r = emit_setjmp(&mut b, &lctx, f, bi, inst_idx, *buf, &mut vals, &block_vars)?;
                 b.def_var(block_vars[bi][next_slot], r);
@@ -3932,6 +4091,12 @@ fn lower_inst(
             vec![b.ins().shuffle(v(*a), v(*rb), imm)]
         }
         Inst::Swizzle { a, b: rb } => vec![b.ins().swizzle(v(*a), v(*rb))],
+        Inst::DurableShadowBase => {
+            let vm = b.use_var(lctx.vmctx);
+            vec![b
+                .ins()
+                .load(I64, MemFlags::trusted(), vm, OFF_DURABLE_SHADOW_BASE)]
+        }
 
         _ => return Err(KernelCompileError::Unsupported("stage2-op")),
     };

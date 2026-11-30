@@ -607,6 +607,10 @@ pub enum BcOp {
         op: VFloatUnOp,
         a: u32,
     },
+    /// Read the active context's durable shadow-region base (`Inst::DurableShadowBase`, `#3203`).
+    DurableShadowBase {
+        dst: u32,
+    },
 }
 
 /// One compiled function in [`Code`].
@@ -620,6 +624,11 @@ pub struct CompiledFunc {
     pub edges: Vec<BranchEdge>,
     pub moves: Vec<RegMove>,
     pub arg_regs: Vec<u32>,
+    /// 1:1 with `ops`: `(block, inst)` IR location for every bytecode PC (`inst == block.insts.len()`
+    /// for terminators), used by the debugger and trap backtraces (`#3203`).
+    pub pc_to_ir: Vec<(u32, u32)>,
+    /// Per-block SSA `ValIdx -> reg` map retained for `debug.var` (`Ssa`, `SsaList`, `WindowVia`).
+    pub val_regs: Vec<Vec<u32>>,
 }
 
 /// Initial static data segment copied into a fresh domain window.
@@ -637,6 +646,10 @@ pub struct Code {
     pub func_type_ids: Vec<TypeId>,
     pub fn_table_mask: u32,
     pub memory_size_log2: Option<u8>,
+    /// Declared durable shadow arena (`Memory.shadow`), if this module is durable-instrumented.
+    pub shadow: Option<temen_ir::durable_abi::ShadowArena>,
+    /// Optional module debug info (`Module.debug_info`) for `IrPc` / `debug.var` inspection.
+    pub debug_info: Option<std::sync::Arc<temen_ir::DebugInfo>>,
     pub initial_data: Vec<InitialData>,
     pub exports: Vec<(String, u32)>,
     pub types: Vec<TypeEntry>,
@@ -708,6 +721,8 @@ pub fn compile_module(m: &Module) -> Result<Code, CompileError> {
         func_type_ids,
         fn_table_mask,
         memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
+        shadow: m.memory.as_ref().and_then(|mem| mem.shadow),
+        debug_info: m.debug_info.clone().map(std::sync::Arc::new),
         initial_data,
         exports,
         types: m.types.clone(),
@@ -796,6 +811,7 @@ fn compile_func(
     // Pass 2: emit instructions per block, recording each block's starting PC and pending
     // branch edge targets to patch in Pass 3.
     let mut ops: Vec<BcOp> = Vec::new();
+    let mut pc_to_ir: Vec<(u32, u32)> = Vec::new();
     let mut edges: Vec<BranchEdge> = Vec::new();
     let mut edge_targets: Vec<u32> = Vec::new();
     let mut moves: Vec<RegMove> = Vec::new();
@@ -843,7 +859,7 @@ fn compile_func(
         let mut cursor = b.params.len() + b.captures.len();
         let r = |v: ValIdx| map[v as usize];
 
-        for inst in &b.insts {
+        for (ii, inst) in b.insts.iter().enumerate() {
             let nres = inst_result_count(m, inst, func_results)?;
             let dst = if nres > 0 { map[cursor] } else { 0 };
             cursor += nres as usize;
@@ -1553,13 +1569,14 @@ fn compile_func(
                     }
                 }
 
-                // Link-form / Stage-2d ops (exhaustively matched — zero silent fallthrough).
+                // Link-form ops (exhaustively matched — zero silent fallthrough).
                 Inst::DataSym(_) | Inst::DataSelf { .. } | Inst::DataTop | Inst::RefSym { .. } => {
                     return Err(CompileError::Unsupported("link-form op"))
                 }
-                Inst::DurableShadowBase => return Err(CompileError::Unsupported("stage2-op")),
+                Inst::DurableShadowBase => BcOp::DurableShadowBase { dst },
             };
             ops.push(bc);
+            pc_to_ir.push((bi as u32, ii as u32));
         }
 
         let term = match &b.term {
@@ -1667,6 +1684,7 @@ fn compile_func(
             Terminator::Unreachable => BcOp::Unreachable,
         };
         ops.push(term);
+        pc_to_ir.push((bi as u32, b.insts.len() as u32));
     }
 
     // Pass 3: patch branch target PCs now that every block's PC is known.
@@ -1683,5 +1701,7 @@ fn compile_func(
         edges,
         moves,
         arg_regs,
+        pc_to_ir,
+        val_regs,
     })
 }

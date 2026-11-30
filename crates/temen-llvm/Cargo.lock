@@ -909,6 +909,7 @@ dependencies = [
  "temen-kernel",
  "temen-mask",
  "temen-mem",
+ "temen-snapshot",
  "temen-verify",
 ]
 

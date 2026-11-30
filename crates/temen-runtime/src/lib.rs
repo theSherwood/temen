@@ -15,7 +15,9 @@
 
 #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
 mod cranelift;
+pub mod debug;
 pub mod driver;
+pub mod durable;
 pub mod mem;
 pub mod powerbox;
 
@@ -28,11 +30,16 @@ use temen_kernel::{
 };
 use temen_verify::{verify_module, VerifyError};
 
+pub use debug::{
+    CapTape, CapTapeRecord, DebugStop, DebugThreadInfo, RuntimeDebugSession, SchedTape,
+};
 pub use driver::{DomainWorld, RunOutput};
+pub use durable::{module_digest, thaw, thaw_with_args, BackedMapping};
 pub use mem::BytecodeMem;
 pub use powerbox::{GrantKind, InitialGrant, OfferPolicy, Runtime};
 pub use temen_kernel;
 pub use temen_kernel::{GuestMem, PageProt, PageRun};
+pub use temen_snapshot::runtime::{RuntimeArtifact, RuntimeSnapshotError};
 
 /// Closed set of execution engines (Decision 5).
 #[derive(Clone)]
@@ -40,6 +47,37 @@ pub enum Engine {
     Bytecode(Arc<Code>),
     #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
     Cranelift(Arc<temen_jit::kernel_engine::CompiledKernelModule>),
+}
+
+impl Engine {
+    /// Declared durable [`temen_ir::durable_abi::ShadowArena`] of this compiled module, if any.
+    pub fn shadow(&self) -> Option<temen_ir::durable_abi::ShadowArena> {
+        match self {
+            Engine::Bytecode(c) => c.shadow,
+            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            Engine::Cranelift(c) => c.shadow,
+        }
+    }
+
+    /// Synthesize an in-memory ELF64 + DWARF object for GDB/LLDB JIT registration (`#3203`).
+    /// Empty for `Engine::Bytecode` or non-`-g` Cranelift modules.
+    pub fn elf_object(&self) -> Vec<u8> {
+        match self {
+            Engine::Bytecode(_) => Vec::new(),
+            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            Engine::Cranelift(c) => c.elf_object(),
+        }
+    }
+
+    /// Register `Engine::Cranelift` JIT code + DWARF with gdb/lldb via the GDB JIT interface
+    /// (`#3203`). Unregisters cleanly when the returned guard is dropped.
+    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    pub fn register_with_gdb(&self) -> Option<temen_jit::gdb::GdbRegistration> {
+        match self {
+            Engine::Bytecode(_) => None,
+            Engine::Cranelift(c) => c.register_with_gdb(),
+        }
+    }
 }
 
 /// How Carriers execute concurrent contexts in a domain.
@@ -219,6 +257,9 @@ pub struct RunConfig {
     /// deadlock when all domains are parked/paused (used for interactive terminals / external
     /// signal feeders).
     pub external_wake: bool,
+    /// Optional 32-byte module digest (`module_digest(&instrumented_module)`) bound into any
+    /// captured durable snapshot artifact (`#3203`).
+    pub module_digest: Option<[u8; 32]>,
 }
 
 impl Default for RunConfig {
@@ -234,6 +275,7 @@ impl Default for RunConfig {
             initial_grants: Vec::new(),
             on_domain_created: None,
             external_wake: false,
+            module_digest: None,
         }
     }
 }

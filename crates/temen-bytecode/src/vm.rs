@@ -192,6 +192,8 @@ pub struct ExecState {
     /// 1-indexed `frames.len()` depth of each live injected async upcall frame (e.g. POSIX signal
     /// handler). Popped on normal `Return` or unwound past by `LongJmp` (`Step::UpcallFinished`).
     upcall_frames: Vec<usize>,
+    /// Per-context durable shadow-region base (`Inst::DurableShadowBase`, `#3203`).
+    durable_shadow_base: u64,
 }
 
 impl ExecState {
@@ -222,7 +224,101 @@ impl ExecState {
             next_setjmp_token: 0x5E71_0001,
             scratch_moves: Vec::new(),
             upcall_frames: Vec::new(),
+            durable_shadow_base: 0,
         })
+    }
+
+    /// Set the guest-memory durable shadow-region base returned by `Inst::DurableShadowBase`.
+    #[inline]
+    pub fn set_durable_shadow_base(&mut self, base: u64) {
+        self.durable_shadow_base = base;
+    }
+
+    /// Return the guest-memory durable shadow-region base for this context (`0` if non-durable).
+    #[inline]
+    pub fn durable_shadow_base(&self) -> u64 {
+        self.durable_shadow_base
+    }
+
+    /// Current call-stack depth (`0` when finished).
+    #[inline]
+    pub fn frame_depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Current `(func, pc)` of the top frame, if any.
+    #[inline]
+    pub fn current_pc(&self) -> Option<(u32, u32)> {
+        self.frames.last().map(|f| (f.func, f.pc))
+    }
+
+    /// Current `(func, block, inst)` IR PC of the top frame, if any.
+    pub fn current_ir_pc(&self, code: &Code) -> Option<crate::debug::IrPc> {
+        let fr = self.frames.last()?;
+        let cf = code.funcs.get(fr.func as usize)?;
+        let &(block, inst) = cf.pc_to_ir.get(fr.pc as usize)?;
+        Some(crate::debug::IrPc {
+            func: fr.func,
+            block,
+            inst,
+        })
+    }
+
+    /// Full call stack of `IrPc`s from top frame (`0`) down to root.
+    pub fn frames_ir(&self, code: &Code) -> Vec<crate::debug::IrPc> {
+        self.frames
+            .iter()
+            .rev()
+            .filter_map(|fr| {
+                let cf = code.funcs.get(fr.func as usize)?;
+                let pc = (fr.pc as usize).min(cf.pc_to_ir.len().saturating_sub(1));
+                let &(block, inst) = cf.pc_to_ir.get(pc)?;
+                Some(crate::debug::IrPc {
+                    func: fr.func,
+                    block,
+                    inst,
+                })
+            })
+            .collect()
+    }
+
+    /// Read register `reg` in frame `frame_from_top` (`0` = innermost/active frame).
+    pub fn read_frame_reg(&self, frame_from_top: usize, reg: u32) -> Option<Reg> {
+        let idx = self.frames.len().checked_sub(1 + frame_from_top)?;
+        let fr = self.frames.get(idx)?;
+        self.regs.get(fr.base_reg + reg as usize).copied()
+    }
+
+    /// Write register `reg` in frame `frame_from_top` (`0` = innermost/active frame).
+    pub fn write_frame_reg(&mut self, frame_from_top: usize, reg: u32, val: Reg) -> bool {
+        let Some(idx) = self.frames.len().checked_sub(1 + frame_from_top) else {
+            return false;
+        };
+        let Some(fr) = self.frames.get(idx) else {
+            return false;
+        };
+        let slot = fr.base_reg + reg as usize;
+        if let Some(r) = self.regs.get_mut(slot) {
+            *r = val;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Read SSA value `(block, val_idx)` in frame `frame_from_top` using `CompiledFunc::val_regs`.
+    pub fn read_ssa(
+        &self,
+        code: &Code,
+        frame_from_top: usize,
+        block: u32,
+        val_idx: u32,
+    ) -> Option<Reg> {
+        let idx = self.frames.len().checked_sub(1 + frame_from_top)?;
+        let fr = self.frames.get(idx)?;
+        let cf = code.funcs.get(fr.func as usize)?;
+        let &reg = cf.val_regs.get(block as usize)?.get(val_idx as usize)?;
+        self.regs.get(fr.base_reg + reg as usize).copied()
     }
 
     /// Current async upcall nesting depth on this context (capped at `MAX_SIG_HANDLER_NEST`).
@@ -413,6 +509,32 @@ fn atomic_width(ty: IntTy) -> u32 {
 /// - `carrier_tls` is the executing Carrier's per-vCPU TLS word (so migrated fibers see their new
 ///   Carrier's TLS word on `vcpu.tls.get`/`set`).
 pub fn step(
+    code: &Code,
+    state: &mut ExecState,
+    mem: &MemView<'_>,
+    fuel: &mut FuelCell,
+    poll_word: &AtomicU64,
+    carrier_tls: &mut i64,
+    cfg: StepConfig,
+) -> Step {
+    step_inner::<false>(code, state, mem, fuel, poll_word, carrier_tls, cfg)
+}
+
+/// Step at most **one** bytecode instruction through the identical [`step`] execution loop
+/// (Invariant 15 & Invariant 9b: zero debug overhead on the hot path, bit-identical semantics).
+pub fn step_one(
+    code: &Code,
+    state: &mut ExecState,
+    mem: &MemView<'_>,
+    fuel: &mut FuelCell,
+    poll_word: &AtomicU64,
+    carrier_tls: &mut i64,
+    cfg: StepConfig,
+) -> Step {
+    step_inner::<true>(code, state, mem, fuel, poll_word, carrier_tls, cfg)
+}
+
+fn step_inner<const SINGLE_STEP: bool>(
     code: &Code,
     state: &mut ExecState,
     mem: &MemView<'_>,
@@ -1322,6 +1444,12 @@ pub fn step(
             BcOp::VAllTrue { dst, shape, a } => w!(dst, vall_true(shape, r!(a))),
             BcOp::VBitmask { dst, shape, a } => w!(dst, vbitmask(shape, r!(a))),
             BcOp::VFloatUn { dst, shape, op, a } => w!(dst, vfloat_un(shape, op, r!(a))),
+            BcOp::DurableShadowBase { dst } => {
+                w!(dst, Reg::from_i64(state.durable_shadow_base as i64))
+            }
+        }
+        if SINGLE_STEP {
+            return Step::Yield(YieldReason::Quantum);
         }
     }
 }
