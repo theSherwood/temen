@@ -17,6 +17,8 @@ pub use temen_verify as verify;
 /// embedder that enables `run` needs only this one crate.
 #[cfg(feature = "run")]
 pub use temen_run as run;
+#[cfg(feature = "run")]
+pub use temen_runtime as runtime;
 
 use temen_interp::Value;
 use temen_ir::{FuncIdx, Module, ValType};

@@ -70,6 +70,7 @@ temen-wasm-jit = { path = "crates/temen-wasm-jit" }
 temen-parity = { path = "crates/temen-parity" }
 temen-kernel = { path = "crates/temen-kernel" }
 temen-bytecode = { path = "crates/temen-bytecode" }
+temen-runtime = { path = "crates/temen-runtime" }
 
 # Changing any profile below? Bump `RUST_CACHE_EPOCH` in `.github/workflows/ci.yml` in the same
 # change. CI's dependency caches are not keyed on this file, so without the bump every job keeps

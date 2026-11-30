@@ -27,7 +27,7 @@ temen-kernel.workspace = true
 temen-bytecode.workspace = true
 temen-snapshot = { path = "../temen-snapshot", default-features = false }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 temen-jit = { workspace = true, optional = true }
 
 [dev-dependencies]

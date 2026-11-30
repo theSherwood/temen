@@ -11,10 +11,11 @@ publish = false
 [features]
 # Passthrough to temen-fiber's ASan fiber-switch annotations and freed-stack poisoning (the sanitizer job).
 asan = ["temen-jit/asan"]
-# The embedding front door (#918): `pub use temen_run` so a consumer reaches the runtime (instantiate
-# + powerbox + JIT) through this one umbrella crate. **Off by default** — the default build stays the
-# dependency-free, auditable pipeline core (see the comment above). Opt in with `--features run`.
-run = ["dep:temen-run"]
+# The embedding front door (#918, #3204): `pub use temen_run` + `pub use temen_runtime` so a
+# consumer reaches the runtime (instantiate + powerbox + bytecode/Cranelift) through this one
+# umbrella crate. **Off by default** — the default build stays the dependency-free, auditable
+# pipeline core (see the comment above). Opt in with `--features run`.
+run = ["dep:temen-run", "dep:temen-runtime"]
 
 [dependencies]
 temen-ir.workspace = true
@@ -22,9 +23,10 @@ temen-text.workspace = true
 temen-encode.workspace = true
 temen-verify.workspace = true
 temen-interp.workspace = true
-# Optional embedding runtime, gated by the `run` feature (see [features]); keeps the default core
+# Optional embedding runtimes, gated by the `run` feature (see [features]); keeps the default core
 # dependency-free. Also a dev-dependency below (the differential tests use it unconditionally).
 temen-run = { path = "../temen-run", optional = true }
+temen-runtime = { workspace = true, optional = true }
 
 [[bin]]
 name = "temen-bench"

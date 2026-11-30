@@ -494,27 +494,48 @@ fn run_at(ptr: *const u8, len: usize, args: &[Value]) -> i64 {
             return 0;
         }
     };
-    let mut fuel = DEFAULT_FUEL;
-    let mut host = run_host(); // deny-all powerbox (compute-only)
-    match bytecode::compile_and_run_with_host(&m, 0, args, &mut fuel, &mut host) {
-        None => {
-            set(STATUS_UNSUPPORTED);
-            0
-        }
-        Some(Err(_)) => {
-            set(STATUS_TRAP);
-            0
-        }
-        Some(Ok(vals)) => match vals.first() {
-            Some(Value::I64(x)) => {
+    let raw_args: Vec<i64> = args
+        .iter()
+        .map(|v| match *v {
+            Value::I32(x) => x as i64,
+            Value::I64(x) => x,
+            Value::F32(x) => x.to_bits() as i64,
+            Value::F64(x) => x.to_bits() as i64,
+            Value::Ref(x) => x as i64,
+            Value::V128(b) => i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        })
+        .collect();
+    let Ok(eng) = temen_runtime::compile_bytecode(&m) else {
+        set(STATUS_UNSUPPORTED);
+        return 0;
+    };
+    let cfg = temen_runtime::RunConfig {
+        limits: temen_kernel::Limits {
+            fuel: DEFAULT_FUEL,
+            ..temen_kernel::Limits::default()
+        },
+        mode: temen_runtime::RunMode::Cooperative,
+        ..temen_runtime::RunConfig::default()
+    };
+    let out = temen_runtime::run(eng, 0, &raw_args, cfg);
+    match out.exit {
+        temen_kernel::ContextExit::Returned(vals) => {
+            if matches!(
+                m.funcs.first().and_then(|f| f.results.first()),
+                Some(temen_ir::ValType::I64)
+            ) && !vals.is_empty()
+            {
                 set(STATUS_OK);
-                *x
-            }
-            _ => {
+                vals[0]
+            } else {
                 set(STATUS_BAD_RESULT);
                 0
             }
-        },
+        }
+        temen_kernel::ContextExit::Trapped(_) | temen_kernel::ContextExit::Exited(_) => {
+            set(STATUS_TRAP);
+            0
+        }
     }
 }
 
@@ -605,43 +626,50 @@ pub extern "C" fn temen_run_bench(
     // takes just `n`. Coerce each value to the declared param type (i32 vs i64 `n`); pad any extra
     // params with 0 of their type.
     let supplied: &[i64] = if f.params.len() >= 2 { &[sp, n] } else { &[n] };
-    let args: Vec<Value> = f
+    let raw_args: Vec<i64> = f
         .params
         .iter()
         .enumerate()
         .map(|(i, ty)| {
             let raw = supplied.get(i).copied().unwrap_or(0);
             match ty {
-                temen_ir::ValType::I32 => Value::I32(raw as i32),
-                _ => Value::I64(raw),
+                temen_ir::ValType::I32 => (raw as i32) as i64,
+                _ => raw,
             }
         })
         .collect();
-    let mut fuel = DEFAULT_FUEL;
-    let mut host = run_host(); // deny-all powerbox (compute-only)
-    match bytecode::compile_and_run_with_host(&m, func, &args, &mut fuel, &mut host) {
-        None => {
-            set(STATUS_UNSUPPORTED);
-            0
-        }
-        Some(Err(_)) => {
-            set(STATUS_TRAP);
-            0
-        }
-        Some(Ok(vals)) => match vals.first() {
-            Some(Value::I64(x)) => {
+    let Ok(eng) = temen_runtime::compile_bytecode(&m) else {
+        set(STATUS_UNSUPPORTED);
+        return 0;
+    };
+    let cfg = temen_runtime::RunConfig {
+        limits: temen_kernel::Limits {
+            fuel: DEFAULT_FUEL,
+            ..temen_kernel::Limits::default()
+        },
+        mode: temen_runtime::RunMode::Cooperative,
+        ..temen_runtime::RunConfig::default()
+    };
+    let out = temen_runtime::run(eng, func, &raw_args, cfg);
+    match out.exit {
+        temen_kernel::ContextExit::Returned(vals) => match (f.results.first(), vals.first()) {
+            (Some(temen_ir::ValType::I64), Some(&x)) => {
                 set(STATUS_OK);
-                *x
+                x
             }
-            Some(Value::I32(x)) => {
+            (Some(temen_ir::ValType::I32), Some(&x)) => {
                 set(STATUS_OK);
-                *x as i64
+                (x as i32) as i64
             }
             _ => {
                 set(STATUS_BAD_RESULT);
                 0
             }
         },
+        temen_kernel::ContextExit::Trapped(_) | temen_kernel::ContextExit::Exited(_) => {
+            set(STATUS_TRAP);
+            0
+        }
     }
 }
 
@@ -673,21 +701,37 @@ pub extern "C" fn temen_run_shared(
     let Ok(m) = temen_encode::decode_module(bytes) else {
         return i64::MIN;
     };
+    let Ok(eng) = temen_runtime::compile_bytecode(&m) else {
+        return i64::MIN;
+    };
     // SAFETY: the host guarantees `[win_ptr, win_size)` is a live `temen_alloc`ed region of this linear
     // memory used solely as this guest window for the call. The `unsafe` borrow lives here in the
     // embedder; the engine stays `#![forbid(unsafe_code)]` and just takes the `Arc<Region>`.
-    let back =
-        std::sync::Arc::new(unsafe { temen_interp::Region::shared(win_ptr, win_size as u64) });
+    let back = std::sync::Arc::new(unsafe { temen_mem::Region::shared(win_ptr, win_size as u64) });
     let arity = m.funcs.first().map_or(0, |f| f.params.len());
-    let args: &[Value] = if arity >= 1 { &[Value::I64(arg)] } else { &[] };
-    let mut fuel = DEFAULT_FUEL;
-    match bytecode::compile_and_run_capture_over(&m, 0, args, &mut fuel, &[], back) {
-        Some((Ok(vals), _)) => match vals.first() {
-            Some(Value::I64(x)) => *x,
-            Some(Value::I32(x)) => *x as i64,
-            _ => i64::MIN,
+    let args: &[i64] = if arity >= 1 { &[arg] } else { &[] };
+    let cfg = temen_runtime::RunConfig {
+        limits: temen_kernel::Limits {
+            fuel: DEFAULT_FUEL,
+            ..temen_kernel::Limits::default()
         },
-        _ => i64::MIN,
+        mode: temen_runtime::RunMode::Cooperative,
+        external_region: Some(back),
+        ..temen_runtime::RunConfig::default()
+    };
+    let out = temen_runtime::run(eng, 0, args, cfg);
+    match out.exit {
+        temen_kernel::ContextExit::Returned(vals) => {
+            match (
+                m.funcs.first().and_then(|f| f.results.first()),
+                vals.first(),
+            ) {
+                (Some(temen_ir::ValType::I64), Some(&x)) => x,
+                (Some(temen_ir::ValType::I32), Some(&x)) => (x as i32) as i64,
+                _ => i64::MIN,
+            }
+        }
+        temen_kernel::ContextExit::Trapped(_) | temen_kernel::ContextExit::Exited(_) => i64::MIN,
     }
 }
 
@@ -2134,10 +2178,9 @@ pub extern "C" fn temen_x2_run() -> i32 {
     };
     let ran = match ev {
         bytecode::CoopEvent::CapPark { id } => {
-            let words = s
-                .io
-                .and_then(|io| cap_park_words(&io.caps, &io.requests, id))
-                .unwrap_or_default();
+            let words =
+                s.io.and_then(|io| cap_park_words(&io.caps, &io.requests, id))
+                    .unwrap_or_default();
             // SAFETY: the read-back slot is this Worker's while it pumps the run.
             unsafe { *core::ptr::addr_of_mut!(CAP_REQUEST) = words };
             return COOP_RUN_CAP_PARK;
@@ -4059,8 +4102,7 @@ fn onramp_fs_run(
         Err(status) => return PbOutcome::refused(status),
     };
     host.stdin = stdin.to_vec();
-    let compiled =
-        compiled.or_else(|| bytecode::compile_reserved(&std::sync::Arc::new(m.clone())));
+    let compiled = compiled.or_else(|| bytecode::compile_reserved(&std::sync::Arc::new(m.clone())));
     let Some(compiled) = compiled else {
         return PbOutcome::refused(STATUS_UNSUPPORTED);
     };
@@ -5052,28 +5094,63 @@ pub struct CapOutcome {
 /// bytes of memory after the run. Shared verbatim by the wasm [`temen_run_capture`] export and the
 /// native `gencorpus` ground truth, so the differential compares identical logic.
 pub fn capture_exec(m: &temen_ir::Module, init: &[u8], arg: i64) -> CapOutcome {
-    let mut fuel = DEFAULT_FUEL;
-    match bytecode::compile_and_run_capture(m, 0, &[Value::I64(arg)], &mut fuel, init) {
-        None => CapOutcome {
+    let Ok(eng) = temen_runtime::compile_bytecode(m) else {
+        return CapOutcome {
             status: STATUS_UNSUPPORTED,
             value: 0,
             snapshot: Vec::new(),
+        };
+    };
+    let cfg = temen_runtime::RunConfig {
+        limits: temen_kernel::Limits {
+            fuel: DEFAULT_FUEL,
+            ..temen_kernel::Limits::default()
         },
-        Some((r, snapshot)) => {
-            let (status, value) = match r {
-                Err(_) => (STATUS_TRAP, 0),
-                Ok(vals) => match vals.first() {
-                    Some(Value::I64(x)) => (STATUS_OK, *x),
-                    Some(Value::I32(x)) => (STATUS_OK, *x as i64),
-                    _ => (STATUS_BAD_RESULT, 0),
-                },
-            };
-            CapOutcome {
-                status,
-                value,
-                snapshot,
+        mode: temen_runtime::RunMode::Cooperative,
+        init_mem: (!init.is_empty()).then(|| init.to_vec()),
+        ..temen_runtime::RunConfig::default()
+    };
+    let out = temen_runtime::run(eng, 0, &[arg], cfg);
+    let snapshot = match out.memory.as_deref() {
+        Some(mem) if !init.is_empty() => {
+            let len = init.len().min(mem.window_size() as usize);
+            let mut buf = vec![0u8; len];
+            for run in mem.page_runs() {
+                if run.prot == temen_kernel::PageProt::None {
+                    continue;
+                }
+                let start = run.start as usize;
+                if start >= len {
+                    continue;
+                }
+                let end = (run.start.saturating_add(run.len) as usize).min(len);
+                if end > start {
+                    let _ = mem.read_bytes(start as u64, &mut buf[start..end]);
+                }
+            }
+            buf
+        }
+        _ => Vec::new(),
+    };
+    let (status, value) = match out.exit {
+        temen_kernel::ContextExit::Returned(vals) => {
+            match (
+                m.funcs.first().and_then(|f| f.results.first()),
+                vals.first(),
+            ) {
+                (Some(temen_ir::ValType::I64), Some(&x)) => (STATUS_OK, x),
+                (Some(temen_ir::ValType::I32), Some(&x)) => (STATUS_OK, (x as i32) as i64),
+                _ => (STATUS_BAD_RESULT, 0),
             }
         }
+        temen_kernel::ContextExit::Trapped(_) | temen_kernel::ContextExit::Exited(_) => {
+            (STATUS_TRAP, 0)
+        }
+    };
+    CapOutcome {
+        status,
+        value,
+        snapshot,
     }
 }
 
@@ -9478,12 +9555,11 @@ pub extern "C" fn temen_durable_thaw_resume(
         return 0;
     };
     temen_durable::begin_thaw(&mut rwin, arena, 0); // clear the freeze word, set context 0 REWINDING
-    // A growable backing of the restored image's length, pre-filled with it — the bytes
-    // `run_over_grown` resumes over; `seed_pages` re-establishes the map. #3100: not the
-    // reservation, which the artifact names: past the image the window grows by `map`, which charges
-    // the run's `mem` grant first, as a fresh run's does.
-    let Some(back) =
-        temen_interp::Region::growable(rwin.len() as u64, temen_snapshot::PAGE as u64)
+                                                    // A growable backing of the restored image's length, pre-filled with it — the bytes
+                                                    // `run_over_grown` resumes over; `seed_pages` re-establishes the map. #3100: not the
+                                                    // reservation, which the artifact names: past the image the window grows by `map`, which charges
+                                                    // the run's `mem` grant first, as a fresh run's does.
+    let Some(back) = temen_interp::Region::growable(rwin.len() as u64, temen_snapshot::PAGE as u64)
     else {
         set(STATUS_UNSUPPORTED);
         return 0;
@@ -9491,8 +9567,8 @@ pub extern "C" fn temen_durable_thaw_resume(
     let back = std::sync::Arc::new(back);
     back.write_from(0, &rwin);
     drop(rwin); // the backing holds it now: one copy of the span, not two
-    // A §13 region page (`Backed`) needs the region re-aliased, which this byte-backed resume
-    // doesn't do — refuse it rather than resume over a private copy.
+                // A §13 region page (`Backed`) needs the region re-aliased, which this byte-backed resume
+                // doesn't do — refuse it rather than resume over a private copy.
     let Some(entries) = rprots
         .iter()
         .enumerate()
@@ -12099,7 +12175,12 @@ mod foreign_mem {
     /// # Safety
     /// `src` is valid for `len` bytes of reads (`ForeignOps::write`).
     #[no_mangle]
-    pub unsafe extern "C" fn temen_foreign_write_words(id: u32, off: u64, src: *const u8, len: usize) {
+    pub unsafe extern "C" fn temen_foreign_write_words(
+        id: u32,
+        off: u64,
+        src: *const u8,
+        len: usize,
+    ) {
         let store = ops(id).store;
         // SAFETY: the caller's contract.
         let data = unsafe { core::slice::from_raw_parts(src, len) };

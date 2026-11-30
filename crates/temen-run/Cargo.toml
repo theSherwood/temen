@@ -44,6 +44,8 @@ temen-fs.workspace = true
 # world (powerbox caps, `__vm_host_call`) can reach the process/fd/signal ABI (POSIX.md).
 temen-posix.workspace = true
 temen-jit.workspace = true
+temen-kernel.workspace = true
+temen-runtime.workspace = true
 # The partial-evaluation on-ramp (§20c): the `--specialize` path turns an interpreter + a fixed
 # program into a compiled residual (a pure `Module → Module` transform; the residual is re-verified).
 temen-peval.workspace = true

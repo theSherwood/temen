@@ -14,7 +14,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::time::{Duration, Instant};
 
 pub use temen_bytecode::debug::{
@@ -186,10 +186,10 @@ enum DebugParkKind {
 
 struct ParkedDebugTask {
     task: DebugTask,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     key: WaitKey,
     slot: Arc<WaitSlot>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     deadline: Option<Deadline>,
     kind: DebugParkKind,
 }
@@ -235,7 +235,7 @@ impl RuntimeDebugSession {
         cfg.mode = RunMode::Cooperative;
         let code = match &engine {
             Engine::Bytecode(c) => Arc::clone(c),
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(_) => return Err(Trap::CapFault),
         };
         let root_world = DomainWorld::new(engine, cfg)?;
@@ -723,7 +723,7 @@ impl RuntimeDebugSession {
         while i < self.parked.len() {
             #[allow(unused_mut)]
             let mut ready_reason = self.parked[i].slot.poll();
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             if ready_reason.is_none() {
                 if let Some(dl) = self.parked[i].deadline {
                     if Instant::now() >= dl {
@@ -1042,10 +1042,10 @@ impl RuntimeDebugSession {
                     self.maybe_checkpoint();
                     return DebugStop::Step;
                 }
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 let deadline = (timeout_ns > 0)
                     .then(|| Instant::now() + Duration::from_nanos(timeout_ns as u64));
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(target_family = "wasm")]
                 let deadline = (timeout_ns > 0).then_some(timeout_ns as u64);
 
                 let spec = WaiterSpec {
@@ -1146,7 +1146,7 @@ impl RuntimeDebugSession {
                             arg0,
                             durable_slot,
                             exec: fexec,
-                            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+                            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
                             kfiber: None,
                             started: false,
                             parked: None,
@@ -1529,9 +1529,9 @@ impl RuntimeDebugSession {
                             kind: task.kind,
                             interruptible,
                         };
-                        #[cfg(not(target_arch = "wasm32"))]
+                        #[cfg(not(target_family = "wasm"))]
                         let deadline = dl_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
-                        #[cfg(target_arch = "wasm32")]
+                        #[cfg(target_family = "wasm")]
                         let deadline = dl_ns;
                         match task.world.waits.register_object_checked(
                             key,
@@ -1574,9 +1574,9 @@ impl RuntimeDebugSession {
                     kind: task.kind,
                     interruptible,
                 };
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 let deadline = dl_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(target_family = "wasm")]
                 let deadline = dl_ns;
                 match task.world.waits.register_object_checked(
                     key,

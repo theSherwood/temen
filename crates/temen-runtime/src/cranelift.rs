@@ -1311,6 +1311,27 @@ pub(crate) fn run_cranelift_entry_with_tls(
     args: &[i64],
     initial_tls: i64,
 ) -> ContextExit {
+    run_cranelift_entry_inner(world, entry_func, args, initial_tls, true)
+}
+
+/// Run a single call against a persistent [`crate::DomainSession`] on `Engine::Cranelift`,
+/// keeping `world` alive across normal `Returned` exits (`#3204`).
+pub(crate) fn run_cranelift_session_call(
+    world: &Arc<DomainWorld>,
+    entry_func: u32,
+    args: &[i64],
+    initial_tls: i64,
+) -> ContextExit {
+    run_cranelift_entry_inner(world, entry_func, args, initial_tls, false)
+}
+
+fn run_cranelift_entry_inner(
+    world: &Arc<DomainWorld>,
+    entry_func: u32,
+    args: &[i64],
+    initial_tls: i64,
+    finish_on_return: bool,
+) -> ContextExit {
     let root_slot = world.domain.shadow_arena().map(|_| 0u32);
     let _guard = install_carrier(CarrierId(0), ContextId(0), ContextKind::Root, root_slot);
     let mut fuel = world.make_fuel_cell();
@@ -1417,9 +1438,11 @@ pub(crate) fn run_cranelift_entry_with_tls(
     };
 
     world.refund_fuel(&mut fuel);
-    // Invariant 6: root completion ends the domain, closes its ServeQueue, notifies any parent
-    // joiner, kills non-detached children, and joins all sibling OS threads before returning.
-    world.finish_domain(root_exit.clone());
-    world.join_all_os_threads();
+    if finish_on_return || root_exit.is_domain_terminal() {
+        // Invariant 6: root completion ends the domain, closes its ServeQueue, notifies any parent
+        // joiner, kills non-detached children, and joins all sibling OS threads before returning.
+        world.finish_domain(root_exit.clone());
+        world.join_all_os_threads();
+    }
     world.domain.terminal_exit().unwrap_or(root_exit)
 }
