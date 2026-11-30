@@ -19,6 +19,7 @@ op-oracle = []
 
 [dependencies]
 temen-ir.workspace = true
+temen-encode.workspace = true
 temen-verify.workspace = true
 temen-mask.workspace = true
 temen-mem.workspace = true

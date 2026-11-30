@@ -1582,3 +1582,1455 @@ block 0 (vn: i64) {
         },
     );
 }
+
+// =================================================================================================
+// Stage 2b (#3201): §14 detached children, D66 lanes, import/reflection ops, animated offers,
+// and live-callee serving (`svc.poll` / `svc.wait`) — cross-engine parity.
+// =================================================================================================
+
+fn run_all_engines_with_grants(
+    m: &Module,
+    args: &[i64],
+    make_cfg: impl Fn(RunMode, bool) -> RunConfig,
+    check: impl Fn(&str, &temen_runtime::RunOutput),
+) {
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let out = run_module(m, 0, args, make_cfg(mode, false)).expect("run bytecode");
+        check(&format!("Bytecode({mode:?})"), &out);
+    }
+    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    {
+        let out =
+            run_cranelift(m, 0, args, make_cfg(RunMode::Parallel, true)).expect("run cranelift");
+        check("Cranelift", &out);
+    }
+}
+
+fn compile_engine(m: &Module, cranelift: bool) -> temen_runtime::Engine {
+    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    if cranelift {
+        return temen_runtime::compile_cranelift(m).expect("compile cranelift");
+    }
+    let _ = cranelift;
+    temen_runtime::compile_bytecode(m).expect("compile bytecode")
+}
+
+#[test]
+fn stage2b_children_lifecycle_module_loader_trap_isolation_and_grant() {
+    use temen_ir::{errno, trap_code, SpawnRec};
+    use temen_runtime::{GrantKind, InitialGrant};
+
+    // 1. Child that returns 42 cleanly.
+    let good_child = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v = i64.const 42
+  return v
+}
+}
+"#,
+    );
+    let good_child_bytes = temen_encode::encode_module(&good_child);
+
+    // 2. Child that traps DivByZero (must NOT trap parent — Invariant 5!).
+    let trap_child = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  va = i64.const 10
+  vb = i64.const 0
+  vc = i64.div_s va vb
+  return vc
+}
+}
+"#,
+    );
+
+    // 3. Looping child (killed by parent via `Instantiator.kill`).
+    let loop_child = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  br 1 (vz)
+}
+block 1 (vi: i64) {
+  v1 = i64.const 1
+  vn = i64.add vi v1
+  br 1 (vn)
+}
+}
+"#,
+    );
+
+    // Parent embeds `good_child_bytes` at offset 8192 in its own memory, loads it via
+    // `ModuleLoader.from_bytes`, checks `Module.window()`, spawns + joins it (and checks spent
+    // `-EBADF`), spawns + joins `trap_child` (asserting `DIV_BY_ZERO`), spawns + kills + joins
+    // `loop_child`, and spawns + detaches another `good_child`.
+    let mut parent = parse(
+        r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (vlen: i64) {
+  vh0 = i32.const 0
+  vp_inst = i64.const 16384
+  vl_inst = i64.const 4
+  vh_inst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_inst, vl_inst)
+  vp_ld = i64.const 16400
+  vl_ld = i64.const 6
+  vh_ld = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_ld, vl_ld)
+  vp_trap = i64.const 16416
+  vl_trap = i64.const 4
+  vh_trap_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_trap, vl_trap)
+  vp_loop = i64.const 16432
+  vl_loop = i64.const 4
+  vh_loop_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_loop, vl_loop)
+
+  vbytes_ptr = i64.const 20480
+  vh_good_mod = call.cap 7 0 (i64, i64) -> (i32) vh_ld (vbytes_ptr, vlen)
+  vwin = call.cap 8 1 () -> (i64) vh_good_mod ()
+
+  vrec = i64.const 32768
+  vpager = i32.const -1
+  i32.store vrec vpager offset=4
+  i32.store vrec vh_good_mod offset=8
+  i32.store vrec vpager offset=48
+
+  vc1 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vs1, vv1 = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc1)
+  vspent, vzero = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc1)
+
+  i32.store vrec vh_trap_mod offset=8
+  vc2 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vs2, vv2 = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc2)
+
+  i32.store vrec vh_loop_mod offset=8
+  vc3 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vh_good_64 = i64.extend_i32_s vh_good_mod
+  vgranted = call.cap 6 19 (i32, i64) -> (i32) vh_inst (vc3, vh_good_64)
+  vkill = call.cap 6 12 (i32) -> (i32) vh_inst (vc3)
+  vpoll3 = call.cap 6 9 (i32) -> (i32) vh_inst (vc3)
+  vs3, vv3 = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc3)
+
+  i32.store vrec vh_good_mod offset=8
+  vc4 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vdet = call.cap 6 10 (i32) -> (i32) vh_inst (vc4)
+  vdet_poll = call.cap 6 9 (i32) -> (i32) vh_inst (vc4)
+
+  vout = i64.const 40960
+  i64.store vout vwin offset=0
+  i64.store vout vs1 offset=8
+  i64.store vout vv1 offset=16
+  i64.store vout vspent offset=24
+  i64.store vout vs2 offset=32
+  vpoll3_64 = i64.extend_i32_s vpoll3
+  i64.store vout vpoll3_64 offset=40
+  i64.store vout vs3 offset=48
+  vdet_64 = i64.extend_i32_s vdet
+  i64.store vout vdet_64 offset=56
+  vdet_poll_64 = i64.extend_i32_s vdet_poll
+  i64.store vout vdet_poll_64 offset=64
+  vgranted_64 = i64.extend_i32_s vgranted
+  i64.store vout vgranted_64 offset=72
+  return vv1
+}
+}
+"#,
+    );
+    parent.data.push(temen_ir::Data {
+        offset: 16384,
+        readonly: true,
+        bytes: b"inst".to_vec(),
+    });
+    parent.data.push(temen_ir::Data {
+        offset: 16400,
+        readonly: true,
+        bytes: b"loader".to_vec(),
+    });
+    parent.data.push(temen_ir::Data {
+        offset: 16416,
+        readonly: true,
+        bytes: b"trap".to_vec(),
+    });
+    parent.data.push(temen_ir::Data {
+        offset: 16432,
+        readonly: true,
+        bytes: b"loop".to_vec(),
+    });
+    parent.data.push(temen_ir::Data {
+        offset: 20480,
+        readonly: true,
+        bytes: good_child_bytes.clone(),
+    });
+    let _ = SpawnRec::default();
+
+    run_all_engines_with_grants(
+        &parent,
+        &[good_child_bytes.len() as i64],
+        |mode, clif| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "loader".into(),
+                    kind: GrantKind::ModuleLoader,
+                },
+                InitialGrant {
+                    name: "trap".into(),
+                    kind: GrantKind::Module(compile_engine(&trap_child, clif)),
+                },
+                InitialGrant {
+                    name: "loop".into(),
+                    kind: GrantKind::Module(compile_engine(&loop_child, clif)),
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Returned(vec![42]), "{label}");
+            let gm = out.memory.as_ref().expect("memory present");
+            let read_i64 = |off: u64| {
+                let mut b = [0u8; 8];
+                gm.read_bytes(40960 + off, &mut b).unwrap();
+                i64::from_le_bytes(b)
+            };
+            assert_eq!(read_i64(0), 16, "{label}: Module.window");
+            assert_eq!(read_i64(8), 0, "{label}: good_child status");
+            assert_eq!(read_i64(16), 42, "{label}: good_child value");
+            assert_eq!(read_i64(24), errno::EBADF, "{label}: spent join -> -EBADF");
+            assert_eq!(
+                read_i64(32),
+                trap_code::DIV_BY_ZERO,
+                "{label}: trapped child status"
+            );
+            assert_eq!(read_i64(40), 2, "{label}: killed child poll == 2 (trapped)");
+            assert_eq!(
+                read_i64(48),
+                trap_code::THREAD_FAULT,
+                "{label}: killed child join status"
+            );
+            assert_eq!(read_i64(56), 0, "{label}: detach status");
+            assert_eq!(
+                read_i64(64),
+                errno::EBADF,
+                "{label}: poll after detach -> -EBADF"
+            );
+            assert!(
+                read_i64(72) > 0,
+                "{label}: Instantiator.grant returned positive child handle"
+            );
+        },
+    );
+
+    // Forged child handle traps `Trap::ThreadFault` on all engines.
+    let mut forged_join = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp = i64.const 16384
+  vl = i64.const 4
+  vh_inst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  vbad = i32.const 99999
+  vs, vv = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vbad)
+  return vs
+}
+}
+"#,
+    );
+    forged_join.data.push(temen_ir::Data {
+        offset: 16384,
+        readonly: true,
+        bytes: b"inst".to_vec(),
+    });
+    run_all_engines_with_grants(
+        &forged_join,
+        &[],
+        |mode, _| RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Trapped(Trap::ThreadFault), "{label}");
+        },
+    );
+}
+
+#[test]
+fn stage2b_d66_lanes_and_self_parallelism() {
+    use temen_ir::errno;
+    use temen_runtime::{GrantKind, InitialGrant};
+
+    // Child blocks in `svc.wait` until killed by parent.
+    let waiting_child = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vr = svc.wait vh0
+  return vr
+}
+}
+"#,
+    );
+
+    let mut parent = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpar = call.cap 4294967295 19 () -> (i64) vh0 ()
+  vp_inst = i64.const 16384
+  vl_inst = i64.const 4
+  vh_inst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_inst, vl_inst)
+  vp_mod = i64.const 16400
+  vl_mod = i64.const 4
+  vh_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_mod, vl_mod)
+
+  vrec = i64.const 32768
+  vm1 = i32.const -1
+  i32.store vrec vm1 offset=4
+  i32.store vrec vh_mod offset=8
+  i32.store vrec vm1 offset=48
+
+  ; Lanes = 2: root holds lane 1; child 1 takes lane 2 -> succeeds!
+  vc1 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  ; While child 1 holds lane 2, spawning child 2 must refuse with -EAGAIN (-11)!
+  vc2 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  ; Kill & join child 1 -> releases lane 2
+  vk = call.cap 6 12 (i32) -> (i32) vh_inst (vc1)
+  vs1, vv1 = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc1)
+
+  vout = i64.const 40960
+  i64.store vout vpar offset=0
+  vc1_64 = i64.extend_i32_s vc1
+  vc2_64 = i64.extend_i32_s vc2
+  i64.store vout vc1_64 offset=8
+  i64.store vout vc2_64 offset=16
+  return vpar
+}
+}
+"#,
+    );
+    parent.data.push(temen_ir::Data {
+        offset: 16384,
+        readonly: true,
+        bytes: b"inst".to_vec(),
+    });
+    parent.data.push(temen_ir::Data {
+        offset: 16400,
+        readonly: true,
+        bytes: b"wait".to_vec(),
+    });
+
+    // Test on Parallel Bytecode + Cranelift (real OS-thread D66 lane acquisition).
+    let out_par = run_module(
+        &parent,
+        0,
+        &[],
+        RunConfig {
+            mode: RunMode::Parallel,
+            limits: Limits {
+                lanes: 2,
+                ..Limits::default()
+            },
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "wait".into(),
+                    kind: GrantKind::Module(compile_engine(&waiting_child, false)),
+                },
+            ],
+            ..RunConfig::default()
+        },
+    )
+    .expect("run bytecode parallel");
+    assert_eq!(out_par.exit, ContextExit::Returned(vec![2]));
+    {
+        let gm = out_par.memory.as_ref().unwrap();
+        let mut b = [0u8; 8];
+        gm.read_bytes(40960 + 8, &mut b).unwrap();
+        assert!(i64::from_le_bytes(b) > 0, "first child acquired lane 2");
+        gm.read_bytes(40960 + 16, &mut b).unwrap();
+        assert_eq!(
+            i64::from_le_bytes(b),
+            errno::EAGAIN,
+            "second concurrent child refused with -EAGAIN under lanes=2"
+        );
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    {
+        let out_clif = run_cranelift(
+            &parent,
+            0,
+            &[],
+            RunConfig {
+                mode: RunMode::Parallel,
+                limits: Limits {
+                    lanes: 2,
+                    ..Limits::default()
+                },
+                initial_grants: vec![
+                    InitialGrant {
+                        name: "inst".into(),
+                        kind: GrantKind::Instantiator,
+                    },
+                    InitialGrant {
+                        name: "wait".into(),
+                        kind: GrantKind::Module(compile_engine(&waiting_child, true)),
+                    },
+                ],
+                ..RunConfig::default()
+            },
+        )
+        .expect("run cranelift");
+        assert_eq!(out_clif.exit, ContextExit::Returned(vec![2]));
+        let gm = out_clif.memory.as_ref().unwrap();
+        let mut b = [0u8; 8];
+        gm.read_bytes(40960 + 8, &mut b).unwrap();
+        assert!(i64::from_le_bytes(b) > 0);
+        gm.read_bytes(40960 + 16, &mut b).unwrap();
+        assert_eq!(i64::from_le_bytes(b), errno::EAGAIN);
+    }
+}
+
+#[test]
+fn stage2b_import_reflection_ops_structural_subtyping_and_rebind() {
+    use temen_runtime::{GrantKind, InitialGrant};
+
+    // Provider exports a wider interface `{ alpha, beta, gamma }`!
+    let wide_provider = parse(
+        r#"
+type 0 (i64) -> (i64)
+type 1 interface { alpha: 0, beta: 0, gamma: 0 }
+export 0 interface "wide" 1 { 0, 1, 2 }
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v1 = i64.const 100
+  vr = i64.add vx v1
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v2 = i64.const 200
+  vr = i64.add vx v2
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v3 = i64.const 300
+  vr = i64.add vx v3
+  return vr
+}
+}
+"#,
+    );
+
+    // Second provider implements `{ beta }` with +1000 so we can test `import.attach` rebind!
+    let alt_provider = parse(
+        r#"
+type 0 (i64) -> (i64)
+type 1 interface { beta: 0 }
+export 0 interface "alt" 1 { 0 }
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v1000 = i64.const 1000
+  vr = i64.add vx v1000
+  return vr
+}
+}
+"#,
+    );
+
+    // Consumer imports narrow `{ beta }` (structural subtyping remap from wide's op 1!),
+    // declares a `rebindable` import slot 1, and exercises all reflection ops:
+    // `CallImport`, `CallImportDyn`, `ImportAttach`, `CapSelfTypeId`, `CapSelfCovers`,
+    // `self.count`, `self.get`, `self.resolve`, `self.label`, `self.list`, `fuel.remaining`.
+    let mut consumer = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { beta: 0 }
+type 2 interface { missing: 0 }
+import 0 interface "wide" 1
+import 1 interface "dyn_slot" 1 rebindable
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  v5 = i64.const 5
+
+  ; 1) Bound CallImport through structural subtyping remap: wide.beta(5) = 205
+  vr1 = call.import 0.beta (v5)
+
+  ; 2) Reflection: self.resolve("alt"), self.covers(alt, 1) == 1, self.covers(alt, 2) == 0
+  vp_alt = i64.const 16384
+  vl_alt = i64.const 3
+  vh_alt = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_alt, vl_alt)
+  vcov_yes = self.covers vh_alt 1
+  vcov_no = self.covers vh_alt 2
+  vtid = self.type_id 1
+
+  ; 3) Dynamic call via CallImportDyn: alt.beta(5) = 1005
+  vr2 = call.import.dyn 1.beta vh_alt (v5)
+
+  ; 4) Runtime rebind via ImportAttach: attach alt to slot 1, then call.import 1.beta(5) = 1005
+  vatt = import.attach 1 vh_alt
+  vr3 = call.import 1.beta (v5)
+
+  ; 5) self.count, self.label, self.list, fuel.remaining
+  vcnt = call.cap 4294967295 0 () -> (i32) vh0 ()
+  vbuf = i64.const 32768
+  vcap = i64.const 128
+  vlab_len = call.cap 4294967295 3 (i32, i64, i64) -> (i32) vh0 (vh_alt, vbuf, vcap)
+  vlist_buf = i64.const 33024
+  vlist_len = call.cap 4294967295 17 (i64, i64) -> (i32) vh0 (vlist_buf, vcap)
+  vfuel = call.cap 4294967295 13 () -> (i64) vh0 ()
+
+  vout = i64.const 40960
+  vcov_yes_64 = i64.extend_i32_s vcov_yes
+  vcov_no_64 = i64.extend_i32_s vcov_no
+  vtid_64 = i64.extend_i32_s vtid
+  vatt_64 = i64.extend_i32_s vatt
+  vcnt_64 = i64.extend_i32_s vcnt
+  vlab_64 = i64.extend_i32_s vlab_len
+  vlist_64 = i64.extend_i32_s vlist_len
+  i64.store vout vcov_yes_64 offset=0
+  i64.store vout vcov_no_64 offset=8
+  i64.store vout vtid_64 offset=16
+  i64.store vout vatt_64 offset=24
+  i64.store vout vcnt_64 offset=32
+  i64.store vout vlab_64 offset=40
+  i64.store vout vlist_64 offset=48
+  i64.store vout vfuel offset=56
+
+  vs1 = i64.add vr1 vr2
+  vs2 = i64.add vs1 vr3
+  return vs2
+}
+}
+"#,
+    );
+    consumer.data.push(temen_ir::Data {
+        offset: 16384,
+        readonly: true,
+        bytes: b"alt".to_vec(),
+    });
+
+    // 205 + 1005 + 1005 = 2215
+    run_all_engines_with_grants(
+        &consumer,
+        &[],
+        |mode, clif| RunConfig {
+            mode,
+            limits: Limits {
+                fuel: 50_000,
+                ..Limits::default()
+            },
+            initial_grants: vec![
+                InitialGrant {
+                    name: "wide".into(),
+                    kind: GrantKind::PureOffer {
+                        engine: compile_engine(&wide_provider, clif),
+                        export_idx: 0,
+                    },
+                },
+                InitialGrant {
+                    name: "alt".into(),
+                    kind: GrantKind::PureOffer {
+                        engine: compile_engine(&alt_provider, clif),
+                        export_idx: 0,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Returned(vec![2215]), "{label}");
+            let gm = out.memory.as_ref().unwrap();
+            let read_i64 = |off: u64| {
+                let mut b = [0u8; 8];
+                gm.read_bytes(40960 + off, &mut b).unwrap();
+                i64::from_le_bytes(b)
+            };
+            assert_eq!(read_i64(0), 1, "{label}: covers(alt, beta) == 1");
+            assert_eq!(read_i64(8), 0, "{label}: covers(alt, missing) == 0");
+            assert!(read_i64(16) >= 1000, "{label}: interned type_id >= 1000");
+            assert_eq!(read_i64(24), 0, "{label}: import.attach == 0");
+            assert_eq!(read_i64(32), 2, "{label}: self.count == 2");
+            assert_eq!(read_i64(40), 3, "{label}: self.label('alt').len == 3");
+            assert!(read_i64(48) > 0, "{label}: self.list wrote rows");
+            assert!(
+                read_i64(56) > 0 && read_i64(56) < 50_000,
+                "{label}: fuel.remaining tracks burn"
+            );
+            let mut lab = [0u8; 3];
+            gm.read_bytes(32768, &mut lab).unwrap();
+            assert_eq!(&lab, b"alt", "{label}: label bytes match");
+        },
+    );
+}
+
+#[test]
+fn stage2b_animated_offers_pure_single_threaded_fault_isolation_and_park() {
+    use temen_ir::errno;
+    use temen_runtime::{GrantKind, InitialGrant, OfferPolicy};
+
+    // Stateful counter provider (persistent window, offsets >= 32768 outside NULL guard):
+    //   op 0 `inc(delta) -> new_val` (atomic add at offset 32768)
+    //   op 1 `fault() -> i64` (reads NULL guard at offset 0 -> MemoryFault!)
+    //   op 2 `wait_then_read() -> i64` (parks on futex at 32776 until 1, then returns [32784])
+    //   op 3 `wake_with(val) -> i64` (writes val at 32784, stores 1 at 32776, memory.notify)
+    let provider = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 () -> (i64)
+type 2 interface { inc: 0, fault: 1, wait_then_read: 1, wake_with: 0 }
+export 0 interface "svc" 2 { 0, 1, 2, 3 }
+func (i64) -> (i64) {
+block 0 (vd: i64) {
+  vp = i64.const 32768
+  vold = i64.atomic.rmw.add vp vd
+  vnew = i64.add vold vd
+  return vnew
+}
+}
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 0
+  vx = i64.load v0
+  return vx
+}
+}
+func () -> (i64) {
+block 0 () {
+  vf = i64.const 32776
+  v0 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait vf v0 vinf
+  vp = i64.const 32784
+  vval = i64.load vp
+  return vval
+}
+}
+func (i64) -> (i64) {
+block 0 (vval: i64) {
+  vp = i64.const 32784
+  i64.store vp vval
+  vf = i64.const 32776
+  v1 = i32.const 1
+  i32.atomic.store vf v1
+  vn = atomic.notify vf v1
+  vr = i64.extend_i32_s vn
+  return vr
+}
+}
+"#,
+    );
+
+    // 1. PureOffer is stateless (inc(5) returns 5 twice), while AnimatedOffer persists (5, 12)
+    //    and isolates a provider MemoryFault as `-EPIPE` without killing caller!
+    let client_basic = parse(
+        r#"
+type 0 (i64) -> (i64)
+type 1 () -> (i64)
+type 2 interface { inc: 0, fault: 1, wait_then_read: 1, wake_with: 0 }
+import 0 interface "pure" 2
+import 1 interface "anim" 2
+func () -> (i64) {
+block 0 () {
+  v5 = i64.const 5
+  v7 = i64.const 7
+  vp1 = call.import 0.inc (v5)
+  vp2 = call.import 0.inc (v5)
+  va1 = call.import 1.inc (v5)
+  va2 = call.import 1.inc (v7)
+  ; Trigger hardware MemoryFault inside animated provider -> returns -EPIPE (-32), caller lives!
+  vf1 = call.import 1.fault ()
+  ; Subsequent call to poisoned provider also returns -EPIPE (-32)
+  vf2 = call.import 1.inc (v5)
+  ; Checksum: vp1(5) + vp2(5) + va1(5) + va2(12) + vf1(-32) + vf2(-32) = -37
+  s1 = i64.add vp1 vp2
+  s2 = i64.add s1 va1
+  s3 = i64.add s2 va2
+  s4 = i64.add s3 vf1
+  s5 = i64.add s4 vf2
+  return s5
+}
+}
+"#,
+    );
+    run_all_engines_with_grants(
+        &client_basic,
+        &[],
+        |mode, clif| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "pure".into(),
+                    kind: GrantKind::PureOffer {
+                        engine: compile_engine(&provider, clif),
+                        export_idx: 0,
+                    },
+                },
+                InitialGrant {
+                    name: "anim".into(),
+                    kind: GrantKind::AnimatedOffer {
+                        engine: compile_engine(&provider, clif),
+                        export_idx: 0,
+                        policy: Some(OfferPolicy::Single),
+                        limits: None,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Returned(vec![-37]), "{label}");
+        },
+    );
+
+    // 2. AnimatedOffer `Single` mid-run `OfferParked` handback + fiber call (zero nested
+    //    sigsetjmp on Cranelift `#3158`!):
+    //    Fiber calls `anim.wait_then_read()`, parks inside provider (`OfferParked` releases `busy`!),
+    //    main thread calls `anim.wake_with(777)` (admitted into the SAME Single provider!),
+    //    then resumes fiber with `cont.resume.block` -> fiber receives 777!
+    let client_park_handback = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 () -> (i64)
+type 2 interface { inc: 0, fault: 1, wait_then_read: 1, wake_with: 0 }
+import 0 interface "anim" 2
+func () -> (i64) {
+block 0 () {
+  vf = ref.func 1
+  vz = i64.const 0
+  vk = cont.new vf vz
+  vs1, vv1 = cont.resume vk vz
+  ; Fiber parked inside Single provider (`vs1 == 3`, `FIBER_PARKED`) and released `busy`!
+  v777 = i64.const 777
+  vwoke = call.import 0.wake_with (v777)
+  vs2, vv2 = cont.resume.block vk vz
+  ; Expect vs1(3) * 10000 + vs2(1) * 1000 + vv2(777) = 31777
+  v10000 = i64.const 10000
+  v1000 = i64.const 1000
+  vs1_64 = i64.extend_i32_s vs1
+  vs2_64 = i64.extend_i32_s vs2
+  t1 = i64.mul vs1_64 v10000
+  t2 = i64.mul vs2_64 v1000
+  t3 = i64.add t1 t2
+  t4 = i64.add t3 vv2
+  return t4
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vr = call.import 0.wait_then_read ()
+  return vr
+}
+}
+"#,
+    );
+    run_all_engines_with_grants(
+        &client_park_handback,
+        &[],
+        |mode, clif| RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "anim".into(),
+                kind: GrantKind::AnimatedOffer {
+                    engine: compile_engine(&provider, clif),
+                    export_idx: 0,
+                    policy: Some(OfferPolicy::Single),
+                    limits: None,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Returned(vec![31777]), "{label}");
+        },
+    );
+
+    // 3. AnimatedOffer `Threaded` policy: 2 concurrent OS threads each call `inc(1)` 50 times ->
+    //    exact atomic total = 100 on Parallel Bytecode + Cranelift!
+    let client_threaded = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 () -> (i64)
+type 2 interface { inc: 0, fault: 1, wait_then_read: 1, wake_with: 0 }
+import 0 interface "tanim" 2
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  v50 = i64.const 50
+  vt = thread.spawn 1 v50 vz
+  vr_self = call 1 (v50, vz)
+  vst, vr_peer = thread.join vt
+  vfinal = call.import 0.inc (vz)
+  return vfinal
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vn: i64, vu: i64) {
+  vz = i64.const 0
+  br 1 (vz)
+}
+block 1 (vi: i64, vn = 0.vn) {
+  vlt = i64.lt_s vi vn
+  br_if vlt 2 () 3 ()
+}
+block 2 in 1 (vi = 1.vi) {
+  v1 = i64.const 1
+  vx = call.import 0.inc (v1)
+  vn1 = i64.add vi v1
+  br 1 (vn1)
+}
+block 3 in 1 () {
+  vz = i64.const 0
+  return vz
+}
+}
+"#,
+    );
+    run_all_engines_with_grants(
+        &client_threaded,
+        &[],
+        |mode, clif| RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "tanim".into(),
+                kind: GrantKind::AnimatedOffer {
+                    engine: compile_engine(&provider, clif),
+                    export_idx: 0,
+                    policy: Some(OfferPolicy::Threaded),
+                    limits: None,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Returned(vec![100]), "{label}");
+        },
+    );
+
+    // 4. Caller-pays fuel inside animated offer: tight fuel budget traps `OutOfFuel` on caller!
+    let client_fuel = parse(
+        r#"
+type 0 (i64) -> (i64)
+type 1 () -> (i64)
+type 2 interface { inc: 0, fault: 1, wait_then_read: 1, wake_with: 0 }
+import 0 interface "anim" 2
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  br 1 (vz)
+}
+block 1 (vi: i64) {
+  v1 = i64.const 1
+  vx = call.import 0.inc (v1)
+  vn = i64.add vi v1
+  br 1 (vn)
+}
+}
+"#,
+    );
+    run_all_engines_with_grants(
+        &client_fuel,
+        &[],
+        |mode, clif| RunConfig {
+            mode,
+            limits: Limits {
+                fuel: 50,
+                ..Limits::default()
+            },
+            fuel_chunk: 16,
+            initial_grants: vec![InitialGrant {
+                name: "anim".into(),
+                kind: GrantKind::AnimatedOffer {
+                    engine: compile_engine(&provider, clif),
+                    export_idx: 0,
+                    policy: Some(OfferPolicy::Single),
+                    limits: None,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Trapped(Trap::OutOfFuel), "{label}");
+        },
+    );
+    let _ = errno::EPIPE;
+}
+
+#[test]
+fn stage2b_live_callee_serving_child_offer_grant_live_reentrant_and_epipe() {
+    use temen_ir::{errno, GRANT_SERVE_LIVE_TAG};
+    use temen_runtime::{GrantKind, InitialGrant};
+
+    // 1. Live server child: serves 2 requests via `svc.wait`, accumulating state in its window,
+    //    then returns the accumulated sum!
+    let server_child = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { add: 0 }
+export 0 interface "calc" 1 { 1 }
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vs1 = svc.wait vh0
+  vs2 = svc.wait vh0
+  vp = i64.const 32768
+  vsum = i64.load vp
+  return vsum
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vp = i64.const 32768
+  vold = i64.load vp
+  vnew = i64.add vold vx
+  i64.store vp vnew
+  return vnew
+}
+}
+"#,
+    );
+
+    // Parent spawns `server_child`, calls `Instantiator.child_offer(child, 0)`, invokes `add(10)`
+    // and `add(32)` via `CallImportDyn`, then calls `add(99)` AFTER server exits (observing
+    // `-EPIPE` death-is-revocation!), and also performs a re-entrant self-call via `export.handle 0`
+    // (`#2742` / `#2842`)!
+    let mut parent_calls_child = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { add: 0 }
+export 0 interface "self_calc" 1 { 1 }
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp_inst = i64.const 16384
+  vl_inst = i64.const 4
+  vh_inst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_inst, vl_inst)
+  vp_srv = i64.const 16400
+  vl_srv = i64.const 3
+  vh_srv_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_srv, vl_srv)
+
+  ; Re-entrant self-call via `export.handle 0` (#2742 / #2842): must NOT deadlock!
+  vh_self = export.handle 0
+  v7 = i64.const 7
+  vself_res = call.import.dyn 1.add vh_self (v7)
+
+  ; Spawn live server child
+  vrec = i64.const 32768
+  vm1 = i32.const -1
+  i32.store vrec vm1 offset=4
+  i32.store vrec vh_srv_mod offset=8
+  i32.store vrec vm1 offset=48
+  vc = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+
+  ; Mint live-callee offer via `Instantiator.child_offer(vc, 0)` (op 14)
+  vz = i64.const 0
+  vh_live = call.cap 6 14 (i32, i64) -> (i32) vh_inst (vc, vz)
+
+  ; Call live child twice: add(10) -> 10, add(32) -> 42
+  v10 = i64.const 10
+  v32 = i64.const 32
+  vr1 = call.import.dyn 1.add vh_live (v10)
+  vr2 = call.import.dyn 1.add vh_live (v32)
+
+  ; Join child -> (0, 42)
+  vst, vchild_ret = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc)
+
+  ; Call dead server's live offer -> `-EPIPE` (-32) (death-is-revocation!)
+  v99 = i64.const 99
+  vr_dead = call.import.dyn 1.add vh_live (v99)
+
+  ; Checksum: vself_res(700) + vr1(10) + vr2(42) + vchild_ret(42) + vr_dead(-32) = 762
+  s1 = i64.add vself_res vr1
+  s2 = i64.add s1 vr2
+  s3 = i64.add s2 vchild_ret
+  s4 = i64.add s3 vr_dead
+  return s4
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v100 = i64.const 100
+  vr = i64.mul vx v100
+  return vr
+}
+}
+"#,
+    );
+    parent_calls_child.data.push(temen_ir::Data {
+        offset: 16384,
+        readonly: true,
+        bytes: b"inst".to_vec(),
+    });
+    parent_calls_child.data.push(temen_ir::Data {
+        offset: 16400,
+        readonly: true,
+        bytes: b"srv".to_vec(),
+    });
+
+    run_all_engines_with_grants(
+        &parent_calls_child,
+        &[],
+        |mode, clif| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "srv".into(),
+                    kind: GrantKind::Module(compile_engine(&server_child, clif)),
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Returned(vec![762]), "{label}");
+        },
+    );
+
+    // 2. Child calls parent via `GRANT_SERVE_LIVE_TAG | 0` in `SpawnRec` while parent serves
+    //    from a `GuestFiber` (`svc.wait` parking non-blockingly in a fiber -> `FIBER_PARKED`!)
+    let client_child = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { dbl: 0 }
+import 0 interface "host_svc" 1
+func () -> (i64) {
+block 0 () {
+  v21 = i64.const 21
+  vr = call.import 0.dbl (v21)
+  return vr
+}
+}
+"#,
+    );
+
+    let mut parent_serves_child = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { dbl: 0 }
+export 0 interface "host_svc" 1 { 2 }
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp_inst = i64.const 16384
+  vl_inst = i64.const 4
+  vh_inst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_inst, vl_inst)
+  vp_cli = i64.const 16400
+  vl_cli = i64.const 3
+  vh_cli_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_cli, vl_cli)
+
+  ; Build 16-byte grant record at 36864: { name_off: 16416 ("host_svc"), name_len: 8, handle: GRANT_SERVE_LIVE_TAG | 0, pad: 0 }
+  vg = i64.const 36864
+  vnoff = i32.const 16416
+  vnlen = i32.const 8
+  vtag = i32.const -2147483648
+  i32.store vg vnoff offset=0
+  i32.store vg vnlen offset=4
+  i32.store vg vtag offset=8
+
+  ; Build SpawnRec at 32768 with grants_ptr=36864, grants_n=1
+  vrec = i64.const 32768
+  vm1 = i32.const -1
+  v1 = i64.const 1
+  i32.store vrec vm1 offset=4
+  i32.store vrec vh_cli_mod offset=8
+  i64.store vrec vg offset=16
+  i64.store vrec v1 offset=24
+  i32.store vrec vm1 offset=48
+
+  ; Spawn client child
+  vc = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+
+  ; Serve the child's request inside a GuestFiber (`cont.resume.block` drives `svc.wait`)!
+  vf = ref.func 1
+  vz = i64.const 0
+  vk = cont.new vf vz
+  vfs, vfv = cont.resume.block vk vz
+
+  ; Join child -> expect (0, 42)
+  vst, vret = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc)
+  return vret
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vh0 = i32.const 0
+  vs = svc.wait vh0
+  return vs
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v2 = i64.const 2
+  vr = i64.mul vx v2
+  return vr
+}
+}
+"#,
+    );
+    assert_eq!(GRANT_SERVE_LIVE_TAG, 0x8000_0000);
+    parent_serves_child.data.push(temen_ir::Data {
+        offset: 16384,
+        readonly: true,
+        bytes: b"inst".to_vec(),
+    });
+    parent_serves_child.data.push(temen_ir::Data {
+        offset: 16400,
+        readonly: true,
+        bytes: b"cli".to_vec(),
+    });
+    parent_serves_child.data.push(temen_ir::Data {
+        offset: 16416,
+        readonly: true,
+        bytes: b"host_svc".to_vec(),
+    });
+
+    run_all_engines_with_grants(
+        &parent_serves_child,
+        &[],
+        |mode, clif| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "cli".into(),
+                    kind: GrantKind::Module(compile_engine(&client_child, clif)),
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Returned(vec![42]), "{label}");
+        },
+    );
+    let _ = errno::EPIPE;
+}
+
+struct BarrierCap {
+    entered: AtomicBool,
+    release: AtomicBool,
+}
+
+impl CapHandler for BarrierCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        _args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        match op {
+            // op 0: signal entered & spin-wait until released (keeps Single provider `busy == true`)
+            0 => {
+                self.entered.store(true, Ordering::Release);
+                while !self.release.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                CapOutcome::Ready(vec![1])
+            }
+            // op 1: wait until thread 1 has entered provider
+            1 => {
+                while !self.entered.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                CapOutcome::Ready(vec![1])
+            }
+            // op 2: release thread 1
+            2 => {
+                self.release.store(true, Ordering::Release);
+                CapOutcome::Ready(vec![1])
+            }
+            _ => CapOutcome::Trap(Trap::CapFault),
+        }
+    }
+}
+
+#[test]
+fn stage2b_single_busy_eagain_budget_cap_svc_poll_and_server_trap_epipe() {
+    use temen_ir::errno;
+    use temen_kernel::BudgetId;
+    use temen_runtime::{GrantKind, InitialGrant, OfferPolicy};
+
+    // 1. Deterministic `OfferPolicy::Single` try-enter `-EAGAIN`:
+    //    Thread 1 enters Single provider op 0 (`hold()`), signals BarrierCap op 0 while holding
+    //    `busy == true`; main thread waits on BarrierCap op 1, calls `ping()` -> MUST observe
+    //    `-EAGAIN` (-11), releases Thread 1, joins Thread 1, then calls `ping()` -> 99!
+    let busy_provider = parse(
+        r#"
+type 0 () -> (i64)
+type 1 interface { hold: 0, ping: 0 }
+export 0 interface "busy" 1 { 0, 1 }
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vr = call.cap 77 0 () -> (i64) vh0 ()
+  return vr
+}
+}
+func () -> (i64) {
+block 0 () {
+  v99 = i64.const 99
+  return v99
+}
+}
+"#,
+    );
+    let busy_client = parse(
+        r#"
+memory 16
+type 0 () -> (i64)
+type 1 interface { hold: 0, ping: 0 }
+import 0 interface "busy" 1
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vz = i64.const 0
+  vt = thread.spawn 1 vz vz
+  vw = call.cap 77 1 () -> (i64) vh0 ()
+  veagain = call.import 0.ping ()
+  vrel = call.cap 77 2 () -> (i64) vh0 ()
+  vst, vtr = thread.join vt
+  vok = call.import 0.ping ()
+  ; Expect veagain(-11) * 1000 + vok(99) = -10901
+  v1000 = i64.const 1000
+  tp = i64.mul veagain v1000
+  ts = i64.add tp vok
+  return ts
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vr = call.import 0.hold ()
+  return vr
+}
+}
+"#,
+    );
+    // Run on Parallel Bytecode + Cranelift (true concurrent OS threads).
+    {
+        let barrier = Arc::new(BarrierCap {
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+        let out = run_module(
+            &busy_client,
+            0,
+            &[],
+            RunConfig {
+                mode: RunMode::Parallel,
+                caps: barrier,
+                initial_grants: vec![InitialGrant {
+                    name: "busy".into(),
+                    kind: GrantKind::AnimatedOffer {
+                        engine: compile_engine(&busy_provider, false),
+                        export_idx: 0,
+                        policy: Some(OfferPolicy::Single),
+                        limits: None,
+                    },
+                }],
+                ..RunConfig::default()
+            },
+        )
+        .expect("run bytecode parallel");
+        assert_eq!(out.exit, ContextExit::Returned(vec![-10901]));
+    }
+    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    {
+        let barrier = Arc::new(BarrierCap {
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+        let out = run_cranelift(
+            &busy_client,
+            0,
+            &[],
+            RunConfig {
+                mode: RunMode::Parallel,
+                caps: barrier,
+                initial_grants: vec![InitialGrant {
+                    name: "busy".into(),
+                    kind: GrantKind::AnimatedOffer {
+                        engine: compile_engine(&busy_provider, true),
+                        export_idx: 0,
+                        policy: Some(OfferPolicy::Single),
+                        limits: None,
+                    },
+                }],
+                ..RunConfig::default()
+            },
+        )
+        .expect("run cranelift");
+        assert_eq!(out.exit, ContextExit::Returned(vec![-10901]));
+    }
+
+    // 2. Budget cap (`split`, `read`, `transfer`, `close` -> spent `-EBADF`), `svc.poll` when
+    //    empty (`0`), and live server trapping inside ServeHandler -> client observes `-EPIPE`
+    //    without dying!
+    let trapping_server = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { boom: 0 }
+export 0 interface "srv" 1 { 1 }
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vs = svc.wait vh0
+  return vs
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vz = i64.const 0
+  vr = i64.div_s vx vz
+  return vr
+}
+}
+"#,
+    );
+
+    let mut host_prog = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { boom: 0 }
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  ; svc.poll when inbox empty -> 0
+  vpoll_empty = svc.poll vh0
+
+  vp_inst = i64.const 16384
+  vl_inst = i64.const 4
+  vh_inst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_inst, vl_inst)
+  vp_bud = i64.const 16400
+  vl_bud = i64.const 6
+  vh_bud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_bud, vl_bud)
+  vp_srv = i64.const 16416
+  vl_srv = i64.const 3
+  vh_srv = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_srv, vl_srv)
+
+  ; Budget.split(fuel=1000, mem=1048576, tasks=4) -> sub handle
+  vf1000 = i64.const 1000
+  vm1m = i64.const 1048576
+  vt4 = i64.const 4
+  vh_sub = call.cap 14 0 (i64, i64, i64) -> (i32) vh_bud (vf1000, vm1m, vt4)
+  ; Budget.read(field=0 fuel) -> 1000
+  v0 = i64.const 0
+  vr_fuel1 = call.cap 14 1 (i64) -> (i64) vh_sub (v0)
+  ; Budget.transfer(sub, fuel=2500, mem=1048576, tasks=4) -> 0
+  vsub64 = i64.extend_i32_s vh_sub
+  vf2500 = i64.const 2500
+  vtr = call.cap 14 2 (i64, i64, i64, i64) -> (i64) vh_bud (vsub64, vf2500, vm1m, vt4)
+  vr_fuel2 = call.cap 14 1 (i64) -> (i64) vh_sub (v0)
+  ; Budget.close(sub) -> 0, then read(sub) -> -EBADF (-9)
+  vcls = call.cap 14 3 () -> (i64) vh_sub ()
+  vr_spent = call.cap 14 1 (i64) -> (i64) vh_sub (v0)
+
+  ; Spawn trapping_server, call boom(1) -> server traps DivByZero inside ServeHandler,
+  ; caller cleanly receives -EPIPE (-32) without dying!
+  vrec = i64.const 32768
+  vm1 = i32.const -1
+  i32.store vrec vm1 offset=4
+  i32.store vrec vh_srv offset=8
+  i32.store vrec vm1 offset=48
+  vc = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vh_live = call.cap 6 14 (i32, i64) -> (i32) vh_inst (vc, v0)
+  v1 = i64.const 1
+  vboom = call.import.dyn 1.boom vh_live (v1)
+  vst, vjv = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc)
+
+  ; Checksum: vpoll_empty(0) + vr_fuel1(1000) + vr_fuel2(2500) + vr_spent(-9) + vboom(-32) = 3459
+  s1 = i64.add vpoll_empty vr_fuel1
+  s2 = i64.add s1 vr_fuel2
+  s3 = i64.add s2 vr_spent
+  s4 = i64.add s3 vboom
+  return s4
+}
+}
+"#,
+    );
+    host_prog.data.push(temen_ir::Data {
+        offset: 16384,
+        readonly: true,
+        bytes: b"inst".to_vec(),
+    });
+    host_prog.data.push(temen_ir::Data {
+        offset: 16400,
+        readonly: true,
+        bytes: b"budget".to_vec(),
+    });
+    host_prog.data.push(temen_ir::Data {
+        offset: 16416,
+        readonly: true,
+        bytes: b"srv".to_vec(),
+    });
+
+    run_all_engines_with_grants(
+        &host_prog,
+        &[],
+        |mode, clif| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(BudgetId::ROOT),
+                },
+                InitialGrant {
+                    name: "srv".into(),
+                    kind: GrantKind::Module(compile_engine(&trapping_server, clif)),
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Returned(vec![3459]), "{label}");
+        },
+    );
+    let _ = errno::EPIPE;
+}

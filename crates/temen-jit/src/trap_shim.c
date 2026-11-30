@@ -66,6 +66,22 @@ TEMEN_TLS_ACCESSOR static void temen_scope_set(struct temen_scope *s) {
     g_scope = s;
 }
 
+/* Stage 2b (#3201 / #3158): swap the active guarded scope's [lo, hi) fault range in place without
+ * opening a nested sigsetjmp frame (safe on any stack, including a migratable KernelFiber).
+ * Returns 1 if an active scope was updated (storing its previous range in *old_lo and *old_hi), or 0
+ * if no guarded scope is currently armed. */
+TEMEN_TLS_ACCESSOR int temen_swap_fault_range(uintptr_t lo, uintptr_t hi,
+                                              uintptr_t *old_lo, uintptr_t *old_hi) {
+    struct temen_scope *s = g_scope;
+    if (!s)
+        return 0;
+    *old_lo = s->lo;
+    *old_hi = s->hi;
+    s->lo = lo;
+    s->hi = hi;
+    return 1;
+}
+
 /* The trap-time backtrace capture *state* and the frame-pointer walk live in `trap_capture.c` (shared
  * with the windows VEH and the explicit-trap helper). The signal handler below extracts the faulting
  * `(pc, fp)` from the ucontext and hands them to `temen_store_trap_frame`, which walks the chain and

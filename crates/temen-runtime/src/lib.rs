@@ -17,6 +17,7 @@
 mod cranelift;
 pub mod driver;
 pub mod mem;
+pub mod powerbox;
 
 use std::sync::Arc;
 use temen_bytecode::{compile_module, Code, CompileError};
@@ -28,6 +29,7 @@ use temen_verify::{verify_module, VerifyError};
 
 pub use driver::{DomainWorld, RunOutput};
 pub use mem::BytecodeMem;
+pub use powerbox::{GrantKind, InitialGrant, OfferPolicy, Runtime};
 pub use temen_kernel;
 pub use temen_kernel::{GuestMem, PageProt, PageRun};
 
@@ -108,6 +110,8 @@ pub struct RunConfig {
     pub hooks: Arc<dyn LifecycleHooks>,
     /// Capability handler for `call.cap` (default: [`NoopCapHandler`]).
     pub caps: Arc<dyn CapHandler>,
+    /// Initial powerbox grants installed into the root domain (Stage 2b, `#3201`).
+    pub initial_grants: Vec<InitialGrant>,
 }
 
 impl Default for RunConfig {
@@ -120,6 +124,7 @@ impl Default for RunConfig {
             reserved_size_log2: None,
             hooks: Arc::new(NoopLifecycleHooks),
             caps: Arc::new(NoopCapHandler),
+            initial_grants: Vec::new(),
         }
     }
 }

@@ -563,6 +563,41 @@ pub(crate) unsafe fn run_guarded_kernel(
     pal::run_guarded(f, args, results, mem_base, fn_table, vmctx, lo, hi)
 }
 
+/// Stage 2b (#3201 / #3158): swap the active guarded scope's `[lo, hi)` fault range in place,
+/// returning `Some((old_lo, old_hi))` if a guarded scope is currently armed.
+#[cfg(not(loom))]
+#[inline]
+pub(crate) fn swap_fault_range_raw(lo: usize, hi: usize) -> Option<(usize, usize)> {
+    pal::swap_fault_range(lo, hi)
+}
+
+/// RAII guard that swaps the active guarded scope's `[lo, hi)` fault range to `window` without
+/// opening a nested `sigsetjmp` frame (`#3158`), restoring the previous range on `Drop`.
+#[cfg(not(loom))]
+pub(crate) struct FaultRangeGuard {
+    prev: Option<(usize, usize)>,
+}
+
+#[cfg(not(loom))]
+impl FaultRangeGuard {
+    #[inline]
+    pub(crate) fn enter(window: &GuestWindow) -> FaultRangeGuard {
+        let (lo, hi) = window.fault_range();
+        FaultRangeGuard {
+            prev: pal::swap_fault_range(lo, hi),
+        }
+    }
+}
+
+#[cfg(not(loom))]
+impl Drop for FaultRangeGuard {
+    fn drop(&mut self) {
+        if let Some((lo, hi)) = self.prev {
+            let _ = pal::swap_fault_range(lo, hi);
+        }
+    }
+}
+
 /// The trap code a caught guard fault reports.
 pub(crate) const FAULT_TRAP: i64 = TrapKind::MemoryFault as i64;
 
@@ -945,6 +980,26 @@ mod pal {
             lo: usize,
             hi: usize,
         ) -> i32;
+        #[cfg(not(loom))]
+        fn temen_swap_fault_range(
+            lo: usize,
+            hi: usize,
+            old_lo: *mut usize,
+            old_hi: *mut usize,
+        ) -> i32;
+    }
+
+    #[cfg(not(loom))]
+    pub(super) fn swap_fault_range(lo: usize, hi: usize) -> Option<(usize, usize)> {
+        let mut old_lo = 0usize;
+        let mut old_hi = 0usize;
+        // SAFETY: `temen_swap_fault_range` only touches the calling thread's TLS `g_scope` and
+        // writes valid stack locals when returning 1.
+        if unsafe { temen_swap_fault_range(lo, hi, &mut old_lo, &mut old_hi) } != 0 {
+            Some((old_lo, old_hi))
+        } else {
+            None
+        }
     }
 
     /// Run `f(arg)` with a fault in `[lo, hi)` recovered to here (#2996, `trap_shim.c`); `false` if
@@ -1476,19 +1531,37 @@ mod pal {
     /// may switch stacks) resolves the thread-local on the thread running then, not through an
     /// address kept from before.
     #[inline(never)]
-    fn guard_top() -> *const Frame {
+    fn guard_top() -> *mut Frame {
         GUARD.with(|g| g.get())
     }
 
     /// Make `s` the innermost open guarded call's frame on this thread ([`guard_top`]'s rule).
     #[inline(never)]
-    fn set_guard_top(s: *const Frame) {
+    fn set_guard_top(s: *mut Frame) {
         GUARD.with(|g| g.set(s));
+    }
+
+    /// Swap the active guarded scope's `[lo, hi)` fault range in place (`#3158` / `#3201`).
+    #[cfg(not(loom))]
+    #[inline(never)]
+    pub(super) fn swap_fault_range(lo: usize, hi: usize) -> Option<(usize, usize)> {
+        let top = guard_top();
+        if top.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null `GUARD` points to a live stack-local `Frame` owned by `run_guarded`
+        // on the current thread; the VEH only reads it synchronously on an exception.
+        unsafe {
+            let old = ((*top).lo, (*top).hi);
+            (*top).lo = lo;
+            (*top).hi = hi;
+            Some(old)
+        }
     }
 
     thread_local! {
         // The innermost open guarded call's frame (null ⇒ no guarded call). See [`guard_top`].
-        static GUARD: Cell<*const Frame> = const { Cell::new(core::ptr::null()) };
+        static GUARD: Cell<*mut Frame> = const { Cell::new(core::ptr::null_mut()) };
         // #2996 — the active host access's window range + saved registers (`try_call`).
         static TRY: Cell<Option<Frame>> = const { Cell::new(None) };
         // §5 W3 trap-time backtrace: the faulting `(pc, frame-pointer-chain return addresses)` the VEH
@@ -1811,8 +1884,8 @@ mod pal {
             xmm: [[0; 2]; 10],
         };
         let jb_ptr: *mut JmpBuf = &mut jb;
-        let scope = Frame { jb: jb_ptr, lo, hi };
-        set_guard_top(&scope);
+        let mut scope = Frame { jb: jb_ptr, lo, hi };
+        set_guard_top(&mut scope);
         // SAFETY: `f` honours the `Entry` ABI (the caller's contract); `jb` and `scope` outlive the
         // call, and the VEH reads them only while `scope` is linked.
         let tripped = temen_win_guarded_call(f, a, r, m, t, tc, jb_ptr) != 0;
@@ -1881,6 +1954,10 @@ mod pal {
         _hi: usize,
     ) -> bool {
         false
+    }
+    #[cfg(not(loom))]
+    pub(super) fn swap_fault_range(_lo: usize, _hi: usize) -> Option<(usize, usize)> {
+        None
     }
 }
 

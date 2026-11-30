@@ -35,10 +35,11 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use temen_ir::{
-    AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FCmpOp, FloatTy, Func, FuncType, Inst, IntTy,
-    IntUnOp, Module as IrModule, Ordering as IrOrdering, Terminator, TypeEntry, VBitBinOp, VCvtOp,
-    VFCmpOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp, VShape, VShiftOp,
-    ValIdx, ValType,
+    AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FCmpOp, FloatTy, Func, FuncType, ImplExport, Import,
+    Inst, IntTy, IntUnOp, Module as IrModule, Ordering as IrOrdering, Terminator, TypeEntry,
+    VBitBinOp, VCvtOp, VFCmpOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp,
+    VShape, VShiftOp, ValIdx, ValType, CAP_DYN_TYPE_ID, CAP_IMPORT_ATTACH_TYPE_ID,
+    CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID,
 };
 use temen_kernel::{FuelCell, GuestMem, PageProt, PageRun, Trap, TypeId, MAX_CAP_ARGS};
 
@@ -594,6 +595,9 @@ pub struct CompiledKernelModule {
     pub memory_size_log2: Option<u8>,
     pub initial_data: Vec<KernelInitialData>,
     pub exports: Vec<(String, u32)>,
+    pub types: Vec<TypeEntry>,
+    pub imports: Vec<Import>,
+    pub impl_exports: Vec<ImplExport>,
     pub bound_mode: BoundMode,
 }
 
@@ -678,6 +682,87 @@ impl CompiledKernelModule {
         Ok(results)
     }
 
+    /// Execute an animated/pure offer handler (`OFFER_TRANSPORT.md` / `#3201`) on the calling
+    /// Carrier using the provider's `memory`, `domain_poll`, and `bridge` while keeping the
+    /// caller's `fuel` (caller-pays).
+    ///
+    /// - When on an OS thread stack (`!in_kernel_fiber()`), pushes a nested hardware guard via
+    ///   [`Self::run_entry`] (`#3167`) so a provider `MemoryFault` unwinds only the provider and
+    ///   returns `Err(Trap::MemoryFault)` without killing the caller.
+    /// - When inside a [`KernelFiber`] (`in_kernel_fiber()`), swaps the active Carrier guard's
+    ///   `[lo, hi)` fault range in place via `FaultRangeGuard` with **zero** nested `sigsetjmp`
+    ///   scopes (`#3158`), so the provider may suspend/park and migrate freely across Carriers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_animated_entry(
+        &self,
+        func_idx: u32,
+        args: &[i64],
+        memory: &KernelMemory,
+        domain_poll: &AtomicU64,
+        fuel: &mut FuelCell,
+        carrier_tls: &mut i64,
+        bridge: Arc<dyn KernelBridge>,
+    ) -> Result<Vec<i64>, Trap> {
+        if !in_kernel_fiber() {
+            return self.run_entry(
+                func_idx,
+                args,
+                memory,
+                domain_poll,
+                fuel,
+                carrier_tls,
+                bridge,
+            );
+        }
+        let idx = func_idx as usize;
+        let &(nparams, nresults) = self.func_arities.get(idx).ok_or(Trap::IndirectCallType)?;
+        if args.len() != usize::from(nparams) {
+            return Err(Trap::IndirectCallType);
+        }
+        let tramp = self.trampolines[idx];
+        if tramp.is_null() {
+            return Err(Trap::IndirectCallType);
+        }
+        let holder = KernelBridgeHolder { bridge };
+        let mut setjmp_table = KernelSetJmpTable::new();
+        let mut results = vec![0i64; usize::from(nresults)];
+        let mut vmctx = KernelVmCtx {
+            domain_poll: domain_poll as *const AtomicU64,
+            fuel: fuel as *mut FuelCell,
+            runtime_ctx: (&holder as *const KernelBridgeHolder) as *mut c_void,
+            mem_base: memory.base(),
+            mem_reserved: memory.reserved(),
+            mem_mapped: memory.mapped_ptr(),
+            fn_table: self.fn_table.as_ptr(),
+            fn_table_mask: self.fn_table_mask,
+            pages: core::ptr::null(),
+            got: core::ptr::null(),
+            trap_code: AtomicI64::new(0),
+            carrier_tls: carrier_tls as *mut i64,
+            stack_limit: current_stack_limit(),
+            setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
+        };
+        let _fault_guard = mem::FaultRangeGuard::enter(&memory.window);
+        // SAFETY: `tramp` has the `Entry` ABI; all pointers remain pinned for the duration of the
+        // call, and `_fault_guard` swaps the Carrier's TLS fault range to `memory.window` without
+        // opening a nested `sigsetjmp` frame on the fiber stack (`#3158`).
+        unsafe {
+            let f: unsafe extern "C" fn(*const i64, *mut i64, *mut u8, *const c_void, *mut i64) =
+                core::mem::transmute(tramp);
+            f(
+                args.as_ptr(),
+                results.as_mut_ptr(),
+                memory.base(),
+                self.fn_table.as_ptr() as *const c_void,
+                (&mut vmctx as *mut KernelVmCtx) as *mut i64,
+            );
+        }
+        if let Some(trap) = vmctx.take_trap() {
+            return Err(trap);
+        }
+        Ok(results)
+    }
+
     /// Direct raw-ABI fiber entry trampoline: invokes `trampolines[slot](vmctx, arg0, arg1)`
     /// after verifying canonical `TypeId::fiber_entry()`.
     ///
@@ -743,6 +828,7 @@ unsafe impl Send for FiberYieldSlot {}
 struct ActiveFiberFrame {
     yielder: *const temen_fiber::Yielder,
     yield_slot: *const FiberYieldSlot,
+    fiber_fault_range: (usize, usize),
 }
 
 #[cfg(fiber_rt)]
@@ -788,14 +874,23 @@ pub fn suspend_current_fiber(val: i64) -> Option<i64> {
     {
         let frame = ACTIVE_FIBERS.with(|s| {
             let b = s.borrow();
-            b.last().map(|f| (f.yielder, f.yield_slot))
+            b.last()
+                .map(|f| (f.yielder, f.yield_slot, f.fiber_fault_range))
         })?;
-        // SAFETY: `frame.yielder` and `frame.yield_slot` live on the active fiber's stack/box and
-        // remain valid until this `suspend` returns.
-        unsafe {
+        // If an animated offer swapped the Carrier's fault range on this fiber stack, restore the
+        // fiber's own window range before yielding and re-apply the saved range on resume (even
+        // if resumed on a different Carrier OS thread).
+        let saved_range = mem::swap_fault_range_raw(frame.2 .0, frame.2 .1);
+        // SAFETY: `frame.0` (`yielder`) and `frame.1` (`yield_slot`) live on the active fiber's
+        // stack/box and remain valid until this `suspend` returns.
+        let resumed = unsafe {
             (*frame.1).kind.set(YIELD_KIND_SUSPEND);
-            Some((*frame.0).suspend(val as u64) as i64)
+            (*frame.0).suspend(val as u64) as i64
+        };
+        if let Some((lo, hi)) = saved_range {
+            let _ = mem::swap_fault_range_raw(lo, hi);
         }
+        Some(resumed)
     }
     #[cfg(not(fiber_rt))]
     {
@@ -812,13 +907,19 @@ pub fn park_current_fiber() -> Option<i64> {
     {
         let frame = ACTIVE_FIBERS.with(|s| {
             let b = s.borrow();
-            b.last().map(|f| (f.yielder, f.yield_slot))
+            b.last()
+                .map(|f| (f.yielder, f.yield_slot, f.fiber_fault_range))
         })?;
-        // SAFETY: `frame.yielder` and `frame.yield_slot` live for the active fiber's duration.
-        unsafe {
+        let saved_range = mem::swap_fault_range_raw(frame.2 .0, frame.2 .1);
+        // SAFETY: `frame.0` and `frame.1` live for the active fiber's duration.
+        let resumed = unsafe {
             (*frame.1).kind.set(YIELD_KIND_PARK);
-            Some((*frame.0).suspend(0) as i64)
+            (*frame.0).suspend(0) as i64
+        };
+        if let Some((lo, hi)) = saved_range {
+            let _ = mem::swap_fault_range_raw(lo, hi);
         }
+        Some(resumed)
     }
     #[cfg(not(fiber_rt))]
     {
@@ -944,6 +1045,7 @@ impl KernelFiber {
         }));
         let vmctx_addr = vmctx as usize;
         let slot_addr = yield_slot as usize;
+        let fiber_fault_range = memory.window.fault_range();
         let mod_clone = Arc::clone(&module);
 
         let Some(fiber) = temen_fiber::Fiber::new(KERNEL_FIBER_STACK_BYTES, move |y, first_arg| {
@@ -961,6 +1063,7 @@ impl KernelFiber {
                 s.borrow_mut().push(ActiveFiberFrame {
                     yielder: y_ptr,
                     yield_slot: s_ptr,
+                    fiber_fault_range,
                 });
             });
             let _guard = ActiveGuard;
@@ -1913,6 +2016,9 @@ pub fn compile_kernel_module(
         memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
         initial_data,
         exports,
+        types: m.types.clone(),
+        imports: m.imports.clone(),
+        impl_exports: m.impl_exports.clone(),
         bound_mode,
     })
 }
@@ -3048,50 +3154,123 @@ fn lower_inst(
         }
         Inst::CapCall(c) => {
             let ft = func_sig(lctx.m, c.sig)?;
-            let nargs = c.args.len();
-            let nresults = ft.results.len();
-            let args_ptr = if nargs == 0 {
-                b.ins().iconst(I64, 0)
-            } else {
-                let slot = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    (nargs * 8) as u32,
-                    3,
-                ));
-                for (i, (&pt, &arg)) in ft.params.iter().zip(c.args.iter()).enumerate() {
-                    let wide = widen_to_i64(b, pt, v(arg));
-                    b.ins().stack_store(wide, slot, (i * 8) as i32);
-                }
-                b.ins().stack_addr(I64, slot, 0)
-            };
-            let (res_slot, res_ptr) = if nresults == 0 {
-                (None, b.ins().iconst(I64, 0))
-            } else {
-                let slot = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    (nresults * 8) as u32,
-                    3,
-                ));
-                (Some(slot), b.ins().stack_addr(I64, slot, 0))
-            };
-            let vm = b.use_var(lctx.vmctx);
-            let tid = b.ins().iconst(I32, i64::from(c.type_id));
-            let op = b.ins().iconst(I32, i64::from(c.op));
-            let na = b.ins().iconst(I32, nargs as i64);
-            let nr = b.ins().iconst(I32, nresults as i64);
-            b.ins().call(
-                lctx.thunks.cap_call,
-                &[vm, v(c.handle), tid, op, args_ptr, na, res_ptr, nr],
-            );
-            emit_check_trap(b, lctx);
-            let mut res = Vec::with_capacity(nresults);
-            if let Some(slot) = res_slot {
-                for (i, &rt) in ft.results.iter().enumerate() {
-                    let wide = b.ins().stack_load(I64, slot, (i * 8) as i32);
-                    res.push(narrow_from_i64(b, rt, wide)?);
-                }
-            }
-            res
+            let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
+            emit_cap_call(
+                b,
+                lctx,
+                v(c.handle),
+                c.type_id,
+                c.op,
+                &args,
+                &ft.params,
+                &ft.results,
+            )?
+        }
+        Inst::CallImport(c) => {
+            let ft = lctx
+                .m
+                .import_op_sig(c.import, c.op)
+                .ok_or(KernelCompileError::InvalidTypeRef(c.import))?;
+            let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
+            let zero = b.ins().iconst(I32, 0);
+            emit_cap_call(
+                b,
+                lctx,
+                zero,
+                CAP_IMPORT_TYPE_ID,
+                c.import | (c.op << 16),
+                &args,
+                &ft.params,
+                &ft.results,
+            )?
+        }
+        Inst::CallSym(c) => {
+            let ft = lctx
+                .m
+                .import_op_sig(c.import, 0)
+                .ok_or(KernelCompileError::InvalidTypeRef(c.import))?;
+            let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
+            let zero = b.ins().iconst(I32, 0);
+            emit_cap_call(
+                b,
+                lctx,
+                zero,
+                CAP_IMPORT_TYPE_ID,
+                c.import,
+                &args,
+                &ft.params,
+                &ft.results,
+            )?
+        }
+        Inst::CallImportDyn(c) => {
+            let ft = lctx
+                .m
+                .interface_ops(c.ty)
+                .and_then(|ops| ops.get(c.op as usize).copied())
+                .ok_or(KernelCompileError::InvalidTypeRef(c.ty))?;
+            let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
+            emit_cap_call(
+                b,
+                lctx,
+                v(c.handle),
+                CAP_DYN_TYPE_ID,
+                c.ty | (c.op << 16),
+                &args,
+                &ft.params,
+                &ft.results,
+            )?
+        }
+        Inst::ExportHandle { export } => {
+            let zero = b.ins().iconst(I32, 0);
+            emit_cap_call(
+                b,
+                lctx,
+                zero,
+                CAP_SELF_TYPE_ID,
+                8 | (*export << 8),
+                &[],
+                &[],
+                &[ValType::I32],
+            )?
+        }
+        Inst::ImportAttach { import, handle } => {
+            let zero = b.ins().iconst(I32, 0);
+            emit_cap_call(
+                b,
+                lctx,
+                zero,
+                CAP_IMPORT_ATTACH_TYPE_ID,
+                *import,
+                &[v(*handle)],
+                &[ValType::I32],
+                &[ValType::I32],
+            )?
+        }
+        Inst::CapSelfTypeId { ty } => {
+            let zero = b.ins().iconst(I32, 0);
+            emit_cap_call(
+                b,
+                lctx,
+                zero,
+                CAP_SELF_TYPE_ID,
+                6 | (*ty << 8),
+                &[],
+                &[],
+                &[ValType::I32],
+            )?
+        }
+        Inst::CapSelfCovers { handle, ty } => {
+            let zero = b.ins().iconst(I32, 0);
+            emit_cap_call(
+                b,
+                lctx,
+                zero,
+                CAP_SELF_TYPE_ID,
+                7 | (*ty << 8),
+                &[v(*handle)],
+                &[ValType::I32],
+                &[ValType::I32],
+            )?
         }
 
         // ---- `longjmp` (`setjmp` is handled directly in `lower_func` for stack-slot laundering) --
@@ -3566,6 +3745,63 @@ fn lower_inst(
         _ => return Err(KernelCompileError::Unsupported("stage2-op")),
     };
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cap_call(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    handle: Value,
+    type_id: u32,
+    cap_op: u32,
+    args: &[Value],
+    param_tys: &[ValType],
+    result_tys: &[ValType],
+) -> Result<Vec<Value>, KernelCompileError> {
+    let nargs = args.len();
+    let nresults = result_tys.len();
+    let args_ptr = if nargs == 0 {
+        b.ins().iconst(I64, 0)
+    } else {
+        let slot = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (nargs * 8) as u32,
+            3,
+        ));
+        for (i, (&pt, &arg)) in param_tys.iter().zip(args.iter()).enumerate() {
+            let wide = widen_to_i64(b, pt, arg);
+            b.ins().stack_store(wide, slot, (i * 8) as i32);
+        }
+        b.ins().stack_addr(I64, slot, 0)
+    };
+    let (res_slot, res_ptr) = if nresults == 0 {
+        (None, b.ins().iconst(I64, 0))
+    } else {
+        let slot = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (nresults * 8) as u32,
+            3,
+        ));
+        (Some(slot), b.ins().stack_addr(I64, slot, 0))
+    };
+    let vm = b.use_var(lctx.vmctx);
+    let tid = b.ins().iconst(I32, i64::from(type_id));
+    let op = b.ins().iconst(I32, i64::from(cap_op));
+    let na = b.ins().iconst(I32, nargs as i64);
+    let nr = b.ins().iconst(I32, nresults as i64);
+    b.ins().call(
+        lctx.thunks.cap_call,
+        &[vm, handle, tid, op, args_ptr, na, res_ptr, nr],
+    );
+    emit_check_trap(b, lctx);
+    let mut res = Vec::with_capacity(nresults);
+    if let Some(slot) = res_slot {
+        for (i, &rt) in result_tys.iter().enumerate() {
+            let wide = b.ins().stack_load(I64, slot, (i * 8) as i32);
+            res.push(narrow_from_i64(b, rt, wide)?);
+        }
+    }
+    Ok(res)
 }
 
 fn widen_to_i64(b: &mut FunctionBuilder, ty: ValType, val: Value) -> Value {

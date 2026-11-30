@@ -1034,6 +1034,7 @@ name = "temen-runtime"
 version = "0.0.0"
 dependencies = [
  "temen-bytecode",
+ "temen-encode",
  "temen-interp",
  "temen-ir",
  "temen-jit",

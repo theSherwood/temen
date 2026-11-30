@@ -10,9 +10,11 @@
 
 use temen_ir::{
     AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FBinOp, FCmpOp, FToI, FUnOp, FloatTy, Func,
-    FuncType, IToF, Inst, IntTy, IntUnOp, LoadOp, Module, Ordering as IrOrdering, StoreOp,
-    Terminator, TypeEntry, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp,
-    VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp, VShape, VShiftOp, VWidenOp, ValIdx,
+    FuncType, IToF, ImplExport, Import, Inst, IntTy, IntUnOp, LoadOp, Module,
+    Ordering as IrOrdering, StoreOp, Terminator, TypeEntry, VBitBinOp, VCvtOp, VFCmpOp,
+    VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp,
+    VShape, VShiftOp, VWidenOp, ValIdx, CAP_DYN_TYPE_ID, CAP_IMPORT_ATTACH_TYPE_ID,
+    CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID,
 };
 use temen_kernel::TypeId;
 
@@ -371,7 +373,7 @@ pub enum BcOp {
         nresults: u8,
         type_id: u32,
         op: u32,
-        handle: u32,
+        handle: Option<u32>,
         args_start: u32,
         args_len: u16,
     },
@@ -637,6 +639,9 @@ pub struct Code {
     pub memory_size_log2: Option<u8>,
     pub initial_data: Vec<InitialData>,
     pub exports: Vec<(String, u32)>,
+    pub types: Vec<TypeEntry>,
+    pub imports: Vec<Import>,
+    pub impl_exports: Vec<ImplExport>,
 }
 
 impl Code {
@@ -705,6 +710,9 @@ pub fn compile_module(m: &Module) -> Result<Code, CompileError> {
         memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
         initial_data,
         exports,
+        types: m.types.clone(),
+        imports: m.imports.clone(),
+        impl_exports: m.impl_exports.clone(),
     })
 }
 
@@ -722,6 +730,22 @@ fn inst_result_count(m: &Module, inst: &Inst, func_results: &[u8]) -> Result<u32
         Inst::Call { func, .. } => u32::from(*func_results.get(*func as usize).unwrap_or(&0)),
         Inst::CallIndirect(c) => func_sig(m, c.ty)?.results.len() as u32,
         Inst::CapCall(c) => func_sig(m, c.sig)?.results.len() as u32,
+        Inst::CallImport(c) => m
+            .import_op_sig(c.import, c.op)
+            .ok_or(CompileError::InvalidTypeRef(c.import))?
+            .results
+            .len() as u32,
+        Inst::CallSym(c) => m
+            .import_op_sig(c.import, 0)
+            .ok_or(CompileError::InvalidTypeRef(c.import))?
+            .results
+            .len() as u32,
+        Inst::CallImportDyn(c) => m
+            .interface_ops(c.ty)
+            .and_then(|v| v.get(c.op as usize).copied())
+            .ok_or(CompileError::InvalidTypeRef(c.ty))?
+            .results
+            .len() as u32,
         Inst::ContResume { .. } | Inst::ThreadJoin { .. } => 2,
         _ => 1,
     })
@@ -1217,7 +1241,7 @@ fn compile_func(
                         nresults: ft.results.len() as u8,
                         type_id: c.type_id,
                         op: c.op,
-                        handle: r(c.handle),
+                        handle: Some(r(c.handle)),
                         args_start,
                         args_len,
                     }
@@ -1427,19 +1451,113 @@ fn compile_func(
                     a: r(*a),
                 },
 
-                // Link-form / Stage-2b-2d ops (exhaustively matched — zero silent fallthrough).
-                Inst::CallSym(_)
-                | Inst::DataSym(_)
-                | Inst::DataSelf { .. }
-                | Inst::DataTop
-                | Inst::RefSym { .. } => return Err(CompileError::Unsupported("link-form op")),
-                Inst::CallImport(_)
-                | Inst::CallImportDyn(_)
-                | Inst::ExportHandle { .. }
-                | Inst::ImportAttach { .. }
-                | Inst::CapSelfTypeId { .. }
-                | Inst::CapSelfCovers { .. }
-                | Inst::DurableShadowBase => return Err(CompileError::Unsupported("stage2-op")),
+                // Import and reflection ops (Stage 2b, #3201) — lower directly to `BcOp::CapCall`
+                // using `temen_ir`'s canonical wire packings (matching `temen-jit` and `temen-interp`).
+                Inst::CallImport(c) => {
+                    let ft = m
+                        .import_op_sig(c.import, c.op)
+                        .ok_or(CompileError::InvalidTypeRef(c.import))?;
+                    let args_start = arg_regs.len() as u32;
+                    for &a in &c.args {
+                        arg_regs.push(r(a));
+                    }
+                    BcOp::CapCall {
+                        dst,
+                        nresults: ft.results.len() as u8,
+                        type_id: CAP_IMPORT_TYPE_ID,
+                        op: c.import | (c.op << 16),
+                        handle: None,
+                        args_start,
+                        args_len: c.args.len() as u16,
+                    }
+                }
+                Inst::CallSym(c) => {
+                    let ft = m
+                        .import_op_sig(c.import, 0)
+                        .ok_or(CompileError::InvalidTypeRef(c.import))?;
+                    let args_start = arg_regs.len() as u32;
+                    for &a in &c.args {
+                        arg_regs.push(r(a));
+                    }
+                    BcOp::CapCall {
+                        dst,
+                        nresults: ft.results.len() as u8,
+                        type_id: CAP_IMPORT_TYPE_ID,
+                        op: c.import,
+                        handle: None,
+                        args_start,
+                        args_len: c.args.len() as u16,
+                    }
+                }
+                Inst::CallImportDyn(c) => {
+                    let ft = m
+                        .interface_ops(c.ty)
+                        .and_then(|v| v.get(c.op as usize).copied())
+                        .ok_or(CompileError::InvalidTypeRef(c.ty))?;
+                    let args_start = arg_regs.len() as u32;
+                    for &a in &c.args {
+                        arg_regs.push(r(a));
+                    }
+                    BcOp::CapCall {
+                        dst,
+                        nresults: ft.results.len() as u8,
+                        type_id: CAP_DYN_TYPE_ID,
+                        op: c.ty | (c.op << 16),
+                        handle: Some(r(c.handle)),
+                        args_start,
+                        args_len: c.args.len() as u16,
+                    }
+                }
+                Inst::ExportHandle { export } => BcOp::CapCall {
+                    dst,
+                    nresults: 1,
+                    type_id: CAP_SELF_TYPE_ID,
+                    op: 8 | (*export << 8),
+                    handle: None,
+                    args_start: 0,
+                    args_len: 0,
+                },
+                Inst::ImportAttach { import, handle } => {
+                    let args_start = arg_regs.len() as u32;
+                    arg_regs.push(r(*handle));
+                    BcOp::CapCall {
+                        dst,
+                        nresults: 1,
+                        type_id: CAP_IMPORT_ATTACH_TYPE_ID,
+                        op: *import,
+                        handle: None,
+                        args_start,
+                        args_len: 1,
+                    }
+                }
+                Inst::CapSelfTypeId { ty } => BcOp::CapCall {
+                    dst,
+                    nresults: 1,
+                    type_id: CAP_SELF_TYPE_ID,
+                    op: 6 | (*ty << 8),
+                    handle: None,
+                    args_start: 0,
+                    args_len: 0,
+                },
+                Inst::CapSelfCovers { handle, ty } => {
+                    let args_start = arg_regs.len() as u32;
+                    arg_regs.push(r(*handle));
+                    BcOp::CapCall {
+                        dst,
+                        nresults: 1,
+                        type_id: CAP_SELF_TYPE_ID,
+                        op: 7 | (*ty << 8),
+                        handle: None,
+                        args_start,
+                        args_len: 1,
+                    }
+                }
+
+                // Link-form / Stage-2d ops (exhaustively matched — zero silent fallthrough).
+                Inst::DataSym(_) | Inst::DataSelf { .. } | Inst::DataTop | Inst::RefSym { .. } => {
+                    return Err(CompileError::Unsupported("link-form op"))
+                }
+                Inst::DurableShadowBase => return Err(CompileError::Unsupported("stage2-op")),
             };
             ops.push(bc);
         }

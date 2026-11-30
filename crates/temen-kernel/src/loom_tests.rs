@@ -180,3 +180,115 @@ fn loom_multi_carrier_latch_happens_before() {
         t1.join().unwrap();
     });
 }
+
+/// Model 5a: `ServeQueue` inbox wait vs. concurrent `enqueue` — proves zero lock-order cycles
+/// and zero lost wakeups between `WaitIndex::register_object(should_wait_inbox)` and
+/// `ServeQueue::enqueue`.
+#[test]
+fn loom_serve_queue_enqueue_vs_wait_no_lost_wake() {
+    loom::model(|| {
+        let waits = Arc::new(WaitIndex::default());
+        let q = crate::serve::ServeQueue::new(crate::types::WaitableId(77));
+
+        let s_waits = Arc::clone(&waits);
+        let s_q = Arc::clone(&q);
+        let server = thread::spawn(move || {
+            let spec = WaiterSpec {
+                domain: DomainId(0),
+                ctx: ContextId(0),
+                kind: ContextKind::Root,
+                interruptible: true,
+            };
+            match s_waits.register_object(WaitKey::Object(s_q.inbox_waitable()), spec, || {
+                s_q.should_wait_inbox()
+            }) {
+                RegisteredPark::Immediate(_) => {}
+                RegisteredPark::Parked { slot, .. } => {
+                    assert_eq!(slot.wait_blocking(), WakeReason::Ready);
+                }
+            }
+            let req = s_q.try_pop().unwrap().expect("request must be visible");
+            s_q.complete(&s_waits, &req, crate::serve::SvcReply::Ok(vec![99]));
+        });
+
+        let c_waits = Arc::clone(&waits);
+        let c_q = Arc::clone(&q);
+        let client = thread::spawn(move || {
+            let reply_w = crate::types::WaitableId(88);
+            let (_, reply_slot) = c_q
+                .enqueue(&c_waits, 0, 0, vec![1], reply_w)
+                .expect("queue open");
+            let spec = WaiterSpec {
+                domain: DomainId(1),
+                ctx: ContextId(0),
+                kind: ContextKind::Root,
+                interruptible: true,
+            };
+            match c_waits
+                .register_object(WaitKey::Object(reply_w), spec, || reply_slot.is_pending())
+            {
+                RegisteredPark::Immediate(_) => {}
+                RegisteredPark::Parked { slot, .. } => {
+                    assert_eq!(slot.wait_blocking(), WakeReason::Ready);
+                }
+            }
+            assert_eq!(
+                reply_slot.take(),
+                Some(crate::serve::SvcReply::Ok(vec![99]))
+            );
+        });
+
+        server.join().unwrap();
+        client.join().unwrap();
+        assert_eq!(waits.total_parked(), 0);
+    });
+}
+
+/// Model 5b: `ServeQueue::close` racing a client enqueue + reply park — proves death-is-revocation
+/// never strands a caller even if `close` fires between `enqueue` and `register_object`.
+#[test]
+fn loom_serve_queue_close_never_strands_caller() {
+    loom::model(|| {
+        let waits = Arc::new(WaitIndex::default());
+        let q = crate::serve::ServeQueue::new(crate::types::WaitableId(77));
+
+        let c_waits = Arc::clone(&waits);
+        let c_q = Arc::clone(&q);
+        let client = thread::spawn(move || {
+            let reply_w = crate::types::WaitableId(88);
+            match c_q.enqueue(&c_waits, 0, 0, vec![1], reply_w) {
+                Err(e) => assert_eq!(e, temen_ir::errno::EPIPE),
+                Ok((_, reply_slot)) => {
+                    let spec = WaiterSpec {
+                        domain: DomainId(1),
+                        ctx: ContextId(0),
+                        kind: ContextKind::Root,
+                        interruptible: true,
+                    };
+                    match c_waits
+                        .register_object(WaitKey::Object(reply_w), spec, || reply_slot.is_pending())
+                    {
+                        RegisteredPark::Immediate(_) => {}
+                        RegisteredPark::Parked { slot, .. } => {
+                            assert_eq!(slot.wait_blocking(), WakeReason::Revoked);
+                        }
+                    }
+                    assert_eq!(
+                        reply_slot.take(),
+                        Some(crate::serve::SvcReply::Err(temen_ir::errno::EPIPE))
+                    );
+                }
+            }
+        });
+
+        let k_waits = Arc::clone(&waits);
+        let k_q = Arc::clone(&q);
+        let closer = thread::spawn(move || {
+            k_q.close(&k_waits);
+        });
+
+        client.join().unwrap();
+        closer.join().unwrap();
+        assert_eq!(waits.total_parked(), 0);
+    });
+}

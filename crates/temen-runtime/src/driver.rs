@@ -6,21 +6,25 @@
 //! Carrier-owned fuel metering (Decision 30), and domain-wide termination (Invariant 6).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 use crate::mem::BytecodeMem;
+use crate::powerbox::{
+    dispatch_cap_call, materialize_grant, CapEntry, CoopSpawn, PendingAnimatedCall,
+    PendingLiveCall, Powerbox, Runtime, WaitCheck,
+};
 use crate::{CapHandler, Engine, RunConfig, RunMode};
 use temen_bytecode::{step as bc_step, Code, ExecState, MemView, StepConfig};
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
     BudgetId, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, Domain,
-    DomainControl, DomainId, FiberResumeClaim, FuelCell, GuestMem, MemSpaceId, ParkDecision,
-    PollAction, PollFlags, Step, Trap, TypeId, WaitIndex, WaitKey, WaitSlot, WaitableId,
-    WaiterSpec, WakeReason, YieldReason, ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED,
-    FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_OK, WAIT_TIMED_OUT,
+    DomainControl, FiberResumeClaim, FuelCell, GuestMem, LaneGuard, LifecycleHooks, MemSpaceId,
+    ParkDecision, PollAction, PollFlags, ServeQueue, Step, Trap, TypeId, WaitIndex, WaitKey,
+    WaitSlot, WaitableId, WaiterSpec, WakeReason, YieldReason, ERRNO_EBADF, FIBER_PARKED,
+    FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_OK, WAIT_TIMED_OUT,
 };
 
 /// Result of running a domain entry to completion.
@@ -110,10 +114,12 @@ pub(crate) enum ThreadJoinLookup {
 
 /// Live runtime state of one domain (shared across all Carriers executing contexts in it).
 pub struct DomainWorld {
+    pub runtime: Arc<Runtime>,
     pub domain: Arc<Domain>,
     pub waits: Arc<WaitIndex>,
     pub budgets: Arc<BudgetTree>,
     pub ctl: DomainControl,
+    pub serve: Arc<ServeQueue>,
     pub(crate) engine: Engine,
     pub(crate) bytecode_mem: Option<Arc<BytecodeMem>>,
     #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
@@ -121,11 +127,17 @@ pub struct DomainWorld {
     has_guest_mem: bool,
     pub(crate) mem_space: MemSpaceId,
     pub(crate) caps: Arc<dyn CapHandler>,
-    fuel_chunk: u64,
-    quantum: u32,
+    pub(crate) powerbox: Mutex<Powerbox>,
+    pub(crate) pending_live_calls: Mutex<HashMap<ContextId, PendingLiveCall>>,
+    pub(crate) pending_animated: Mutex<HashMap<ContextId, PendingAnimatedCall>>,
+    join_waitable: Mutex<Option<WaitableId>>,
+    initial_mem_bytes: u64,
+    cleaned: AtomicBool,
+    pub(crate) fuel_chunk: u64,
+    pub(crate) quantum: u32,
+    pub(crate) reserved_size_log2: Option<u8>,
     pub(crate) metered: bool,
     pub(crate) next_carrier: AtomicU32,
-    next_waitable: AtomicU64,
     pub(crate) fibers: Mutex<HashMap<ContextId, FiberRecord>>,
     pub(crate) threads: Mutex<ThreadTable>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -133,47 +145,108 @@ pub struct DomainWorld {
 }
 
 impl DomainWorld {
-    /// Instantiate a fresh [`DomainWorld`] for `engine` under `cfg`.
+    /// Instantiate a fresh root [`DomainWorld`] for `engine` under `cfg`.
     pub fn new(engine: Engine, cfg: RunConfig) -> Result<Arc<DomainWorld>, Trap> {
-        let metered = cfg.limits.fuel != u64::MAX;
-        let budgets = Arc::new(BudgetTree::new(cfg.limits));
+        let runtime = Runtime::new(cfg.limits, cfg.mode);
+        let mut grants = Vec::with_capacity(cfg.initial_grants.len());
+        for g in &cfg.initial_grants {
+            let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg)?;
+            grants.push((g.name.clone(), entry));
+        }
+        Self::new_in_runtime(
+            runtime,
+            engine,
+            BudgetId::ROOT,
+            None,
+            cfg.fuel_chunk,
+            cfg.quantum,
+            cfg.reserved_size_log2,
+            cfg.hooks,
+            cfg.caps,
+            grants,
+        )
+    }
 
-        // Charge initial linear memory window + root task against the 3-dimension BudgetTree.
+    /// Instantiate a [`DomainWorld`] inside an existing multi-domain [`Runtime`] (used for root,
+    /// §14 children, animated providers, and pure offers).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_in_runtime(
+        runtime: Arc<Runtime>,
+        engine: Engine,
+        budget: BudgetId,
+        size_override: Option<u8>,
+        fuel_chunk: u64,
+        quantum: u32,
+        reserved_size_log2: Option<u8>,
+        hooks: Arc<dyn LifecycleHooks>,
+        caps: Arc<dyn CapHandler>,
+        grants: Vec<(String, CapEntry)>,
+    ) -> Result<Arc<DomainWorld>, Trap> {
+        let metered = runtime
+            .budgets
+            .remaining(budget)
+            .is_some_and(|l| l.fuel != u64::MAX);
+
+        // Build & validate powerbox imports BEFORE allocating memory/tasks so unbound required
+        // imports fail cleanly without leaking budget charges.
+        let mut powerbox = Powerbox::new(engine.imports().len());
+        for (name, entry) in grants {
+            powerbox
+                .insert(entry, Some(&name))
+                .map_err(|_| Trap::CapFault)?;
+        }
+        if powerbox.bind_imports(&engine).is_err() {
+            return Err(Trap::CapFault);
+        }
+
         let mut bytecode_mem = None;
         #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
         let mut kernel_mem = None;
         let mut has_guest_mem = false;
+        let mut initial_mem_bytes = 0u64;
 
         match &engine {
             Engine::Bytecode(code) => {
-                if let Some(size_log2) = code.memory_size_log2 {
+                if let Some(size_log2) = size_override.or(code.memory_size_log2) {
                     let bytes = 1u64
                         .checked_shl(u32::from(size_log2))
                         .ok_or(Trap::MemoryFault)?;
-                    if !budgets.charge_mem(BudgetId::ROOT, bytes) {
+                    if !runtime.budgets.charge_mem(budget, bytes) {
                         return Err(Trap::MemoryFault);
                     }
-                    let res_log2 = cfg.reserved_size_log2.unwrap_or(size_log2).max(size_log2);
-                    bytecode_mem = Some(BytecodeMem::new(size_log2, res_log2, &code.initial_data)?);
-                    has_guest_mem = true;
+                    initial_mem_bytes = bytes;
+                    let res_log2 = reserved_size_log2.unwrap_or(size_log2).max(size_log2);
+                    match BytecodeMem::new(size_log2, res_log2, &code.initial_data) {
+                        Ok(m) => {
+                            bytecode_mem = Some(m);
+                            has_guest_mem = true;
+                        }
+                        Err(t) => {
+                            runtime.budgets.refund_mem(budget, bytes);
+                            return Err(t);
+                        }
+                    }
                 }
             }
             #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
             Engine::Cranelift(compiled) => {
-                if let Some(size_log2) = compiled.memory_size_log2 {
+                if let Some(size_log2) = size_override.or(compiled.memory_size_log2) {
                     let bytes = 1u64
                         .checked_shl(u32::from(size_log2))
                         .ok_or(Trap::MemoryFault)?;
-                    if !budgets.charge_mem(BudgetId::ROOT, bytes) {
+                    if !runtime.budgets.charge_mem(budget, bytes) {
                         return Err(Trap::MemoryFault);
                     }
-                    let res_log2 = cfg.reserved_size_log2.unwrap_or(size_log2).max(size_log2);
-                    let kmem = temen_jit::kernel_engine::KernelMemory::try_new_growable(
+                    initial_mem_bytes = bytes;
+                    let res_log2 = reserved_size_log2.unwrap_or(size_log2).max(size_log2);
+                    let Some(kmem) = temen_jit::kernel_engine::KernelMemory::try_new_growable(
                         size_log2,
                         res_log2,
                         &compiled.initial_data,
-                    )
-                    .ok_or(Trap::MemoryFault)?;
+                    ) else {
+                        runtime.budgets.refund_mem(budget, bytes);
+                        return Err(Trap::MemoryFault);
+                    };
                     kernel_mem = Some(kmem);
                     has_guest_mem = true;
                 } else {
@@ -182,40 +255,45 @@ impl DomainWorld {
             }
         }
 
-        if !budgets.charge_tasks(BudgetId::ROOT, 1) {
+        if !runtime.budgets.charge_tasks(budget, 1) {
+            runtime.budgets.refund_mem(budget, initial_mem_bytes);
             return Err(Trap::ThreadFault);
         }
 
-        let domain = Domain::new(DomainId(0), BudgetId::ROOT, cfg.hooks);
-
-        // Wire `WaitIndex`'s `on_wake` hook to promote woken `GuestFiber`s to `WakeReady` so any
-        // Carrier can claim and resume them (including across OS threads).
-        let dom_for_wake = Arc::clone(&domain);
-        let on_wake = Arc::new(move |spec: WaiterSpec, reason: WakeReason| {
-            if spec.kind == ContextKind::GuestFiber {
-                dom_for_wake.wake_fiber_by_ctx(spec.ctx, reason);
-            }
-        });
-        let waits = Arc::new(WaitIndex::new(Some(on_wake)));
+        let domain_id = runtime.alloc_domain_id();
+        let domain = Domain::new(domain_id, budget, hooks);
+        runtime.register_domain(&domain);
+        let waits = Arc::clone(&runtime.waits);
+        let budgets = Arc::clone(&runtime.budgets);
         let ctl = DomainControl::new(Arc::clone(&domain), Arc::clone(&waits));
+        let serve = ServeQueue::new(runtime.alloc_waitable());
+        let mem_space = runtime.alloc_mem_space();
 
         Ok(Arc::new(DomainWorld {
+            runtime,
             domain,
             waits,
             budgets,
             ctl,
+            serve,
             engine,
             bytecode_mem,
             #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
             kernel_mem,
             has_guest_mem,
-            mem_space: MemSpaceId(1),
-            caps: cfg.caps,
-            fuel_chunk: cfg.fuel_chunk.max(1),
-            quantum: cfg.quantum.max(1),
+            mem_space,
+            caps,
+            powerbox: Mutex::new(powerbox),
+            pending_live_calls: Mutex::new(HashMap::new()),
+            pending_animated: Mutex::new(HashMap::new()),
+            join_waitable: Mutex::new(None),
+            initial_mem_bytes,
+            cleaned: AtomicBool::new(false),
+            fuel_chunk: fuel_chunk.max(1),
+            quantum: quantum.max(1),
+            reserved_size_log2,
             metered,
             next_carrier: AtomicU32::new(1),
-            next_waitable: AtomicU64::new(1),
             fibers: Mutex::new(HashMap::new()),
             threads: Mutex::new(ThreadTable::new()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -223,8 +301,49 @@ impl DomainWorld {
         }))
     }
 
+    pub(crate) fn set_join_waitable(&self, w: WaitableId) {
+        *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
+    }
+
+    /// Domain-wide teardown (Invariant 6): record terminal exit, revoke domain waiters, close the
+    /// live-callee `ServeQueue` (`-EPIPE`), notify any parent `join`, kill non-detached children,
+    /// and refund this domain's initial memory & root task charges once.
+    pub(crate) fn finish_domain(&self, exit: ContextExit) {
+        self.ctl.end(exit);
+        self.serve.close(&self.waits);
+        self.runtime
+            .unregister_wait_check(WaitKey::Object(self.serve.inbox_waitable()));
+        if let Some(jw) = *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) {
+            self.runtime.unregister_wait_check(WaitKey::Object(jw));
+            self.waits
+                .notify_all(WaitKey::Object(jw), WakeReason::Ready);
+        }
+        let owned: Vec<Arc<DomainWorld>> = {
+            let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut pb.owned_children)
+        };
+        for child in owned {
+            child.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+        }
+        if !self.cleaned.swap(true, Ordering::AcqRel) {
+            self.runtime.unregister_domain(self.domain.id);
+            self.budgets
+                .refund_mem(self.domain.budget, self.initial_mem_bytes);
+            self.budgets.refund_tasks(self.domain.budget, 1);
+        }
+    }
+
+    /// Unified `still_waiting` check for `WaitIndex::register_object`: checks runtime-owned
+    /// waitables (`ChildExit`, `ServeInbox`, `ServeReply`, `FutexEq`) before falling back to
+    /// embedder `CapHandler::still_waiting`.
+    pub(crate) fn still_waiting(&self, key: WaitKey) -> bool {
+        self.runtime
+            .still_waiting(key)
+            .unwrap_or_else(|| self.caps.still_waiting(key))
+    }
+
     #[inline]
-    fn code(&self) -> &Arc<Code> {
+    pub(crate) fn code(&self) -> &Arc<Code> {
         match self.engine {
             Engine::Bytecode(ref code) => code,
             #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
@@ -265,7 +384,7 @@ impl DomainWorld {
     }
 
     pub(crate) fn alloc_waitable(&self) -> WaitableId {
-        WaitableId(self.next_waitable.fetch_add(1, Ordering::Relaxed))
+        self.runtime.alloc_waitable()
     }
 
     pub(crate) fn draw_fuel(&self, cell: &mut FuelCell) -> bool {
@@ -749,7 +868,9 @@ fn step_carrier_once(
                                         return CarrierPause::Finished(exit);
                                     }
                                 }
-                            } else if matches!(reason, WakeReason::Revoked) {
+                            } else if matches!(reason, WakeReason::Revoked)
+                                && world.domain.poll_flags().contains(PollFlags::ENDED)
+                            {
                                 let exit = world
                                     .domain
                                     .terminal_exit()
@@ -831,6 +952,19 @@ fn step_carrier_once(
                     world.ctl.end(exit.clone());
                     return CarrierPause::Finished(exit);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                let lane_guard = if parallel {
+                    match LaneGuard::acquire(&world.budgets, world.domain.budget) {
+                        Some(g) => Some(g),
+                        None => {
+                            let exit = ContextExit::Trapped(Trap::ThreadFault);
+                            world.ctl.end(exit.clone());
+                            return CarrierPause::Finished(exit);
+                        }
+                    }
+                } else {
+                    None
+                };
                 if !world.budgets.charge_tasks(world.domain.budget, 1) {
                     let exit = ContextExit::Trapped(Trap::ThreadFault);
                     world.ctl.end(exit.clone());
@@ -860,6 +994,7 @@ fn step_carrier_once(
                     let w = Arc::clone(world);
                     let cid = CarrierId(dense_tls as u32);
                     let jh = std::thread::spawn(move || {
+                        let _lane = lane_guard;
                         let child_task = CarrierTask::new_thread(ctx, slot, exec, dense_tls);
                         drive_parallel_task(&w, cid, child_task);
                     });
@@ -972,14 +1107,18 @@ fn step_carrier_once(
                 nargs,
                 nresults: _,
             } => {
-                match world.caps.call(
-                    world.domain.id,
+                match dispatch_cap_call(
+                    world,
+                    carrier_id,
                     task.ctx,
+                    task.kind,
                     handle,
                     type_id,
                     op,
                     &args[..nargs as usize],
-                    world.guest_mem(),
+                    fuel,
+                    &mut task.tls,
+                    parallel,
                 ) {
                     CapOutcome::Ready(vals) => task.exec.deliver_results(&vals),
                     CapOutcome::Trap(t) => {
@@ -1011,7 +1150,7 @@ fn step_carrier_once(
                         let deadline = dl_ns;
 
                         match world.waits.register_object(key, spec, || {
-                            world.domain.poll_flags().is_empty() && world.caps.still_waiting(key)
+                            world.domain.poll_flags().is_empty() && world.still_waiting(key)
                         }) {
                             RegisteredPark::Immediate(_) => {
                                 task.exec.rewind_for_reexec();
@@ -1179,8 +1318,12 @@ fn drive_parallel_task(
                         }
                     },
                     ParkKind::Reexec => {
-                        // Already rewound to re-execute cleanly on wake.
-                        if matches!(reason, WakeReason::Revoked) {
+                        // Already rewound to re-execute cleanly on wake. Only treat `Revoked` as
+                        // fatal when *our own* domain ended (a remote live-offer server dying wakes
+                        // us with `Revoked` so re-execution observes `-EPIPE` cleanly!).
+                        if matches!(reason, WakeReason::Revoked)
+                            && world.domain.poll_flags().contains(PollFlags::ENDED)
+                        {
                             let exit = world
                                 .domain
                                 .terminal_exit()
@@ -1200,25 +1343,49 @@ fn drive_parallel_task(
     exit
 }
 
-/// Cooperative single-Carrier round-robin driver (native + wasm32/wasm64 clean, with `#2967`
-/// last-sleeper deadlock settle).
-fn drive_cooperative(world: &Arc<DomainWorld>, root_exec: ExecState) -> ContextExit {
-    struct ParkedCoop {
+/// Multi-domain cooperative single-Carrier round-robin driver (native + wasm32/wasm64 clean, with
+/// `#2967` last-sleeper deadlock settle and Stage 2b child-domain + live-serve scheduling).
+fn drive_cooperative(root_world: &Arc<DomainWorld>, root_exec: ExecState) -> ContextExit {
+    struct CoopEntry {
+        world: Arc<DomainWorld>,
         task: CarrierTask,
+        fuel: FuelCell,
+    }
+
+    struct ParkedCoop {
+        entry: CoopEntry,
         key: WaitKey,
         slot: Arc<WaitSlot>,
         deadline: Option<Deadline>,
         kind: ParkKind,
     }
 
-    let mut runnable: VecDeque<CarrierTask> = VecDeque::new();
+    let root_id = root_world.domain.id;
+    let runtime = Arc::clone(&root_world.runtime);
+    let mut runnable: VecDeque<CoopEntry> = VecDeque::new();
     let mut parked: Vec<ParkedCoop> = Vec::new();
-    runnable.push_back(CarrierTask::new_root(root_exec));
+    runnable.push_back(CoopEntry {
+        world: Arc::clone(root_world),
+        task: CarrierTask::new_root(root_exec),
+        fuel: root_world.make_fuel_cell(),
+    });
 
-    let mut fuel = world.make_fuel_cell();
     let carrier_id = CarrierId(0);
 
     let root_exit = loop {
+        // 0. Drain any §14 child domains newly spawned in Cooperative mode.
+        {
+            let mut inbox = runtime.coop_inbox.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(spawn) = inbox.pop_front() {
+                let fuel = spawn.world.make_fuel_cell();
+                runnable.push_back(CoopEntry {
+                    world: spawn.world,
+                    task: CarrierTask::new_root(spawn.exec),
+                    fuel,
+                });
+            }
+        }
+
         // 1. Poll any parked cooperative tasks whose WaitSlot became ready or deadline elapsed.
         let mut i = 0;
         while i < parked.len() {
@@ -1228,7 +1395,10 @@ fn drive_cooperative(world: &Arc<DomainWorld>, root_exec: ExecState) -> ContextE
                 if let Some(dl) = parked[i].deadline {
                     if Instant::now() >= dl {
                         let p = &parked[i];
-                        if world.waits.cancel(p.key, p.task.ctx, WakeReason::Timeout) {
+                        if runtime
+                            .waits
+                            .cancel(p.key, p.entry.task.ctx, WakeReason::Timeout)
+                        {
                             ready_reason = Some(WakeReason::Timeout);
                         } else {
                             ready_reason = p.slot.poll().or(Some(WakeReason::Timeout));
@@ -1241,22 +1411,40 @@ fn drive_cooperative(world: &Arc<DomainWorld>, root_exec: ExecState) -> ContextE
                 match p.kind {
                     ParkKind::Futex => match wake_to_futex_status(reason) {
                         Ok(st) => {
-                            p.task.exec.deliver_i32(st);
-                            runnable.push_back(p.task);
+                            p.entry.task.exec.deliver_i32(st);
+                            runnable.push_back(p.entry);
                         }
                         Err(t) => {
-                            let exit = world
+                            let exit = p
+                                .entry
+                                .world
                                 .domain
                                 .terminal_exit()
                                 .unwrap_or(ContextExit::Trapped(t));
-                            world.ctl.end(exit.clone());
-                            if p.task.kind == ContextKind::Root {
+                            p.entry.world.refund_fuel(&mut p.entry.fuel);
+                            p.entry.world.finish_domain(exit);
+                            if p.entry.world.domain.id == root_id
+                                && p.entry.task.kind == ContextKind::Root
+                            {
                                 break;
                             }
                         }
                     },
                     ParkKind::Reexec => {
-                        runnable.push_back(p.task);
+                        if matches!(reason, WakeReason::Revoked)
+                            && p.entry.world.domain.poll_flags().contains(PollFlags::ENDED)
+                        {
+                            let exit = p
+                                .entry
+                                .world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(Trap::OutOfFuel));
+                            p.entry.world.refund_fuel(&mut p.entry.fuel);
+                            p.entry.world.finish_domain(exit);
+                        } else {
+                            runnable.push_back(p.entry);
+                        }
                     }
                 }
             } else {
@@ -1264,12 +1452,12 @@ fn drive_cooperative(world: &Arc<DomainWorld>, root_exec: ExecState) -> ContextE
             }
         }
 
-        if let Some(exit) = world.domain.terminal_exit() {
+        if let Some(exit) = root_world.domain.terminal_exit() {
             break exit;
         }
 
         // 2. If no task is runnable, either sleep until earliest deadline or settle deadlock (#2967).
-        let Some(mut task) = runnable.pop_front() else {
+        let Some(mut entry) = runnable.pop_front() else {
             if parked.is_empty() {
                 break ContextExit::Trapped(Trap::ThreadFault);
             }
@@ -1284,26 +1472,51 @@ fn drive_cooperative(world: &Arc<DomainWorld>, root_exec: ExecState) -> ContextE
                     continue;
                 }
             }
-            // #2967: every live context is parked with no external bell and no finite timeout ->
+            // #2967: every live context across all domains is parked with no finite timeout ->
             // deterministic deadlock settle (`Trap::ThreadFault`).
             let exit = ContextExit::Trapped(Trap::ThreadFault);
-            world.ctl.end(exit.clone());
+            root_world.finish_domain(exit.clone());
             break exit;
         };
 
+        // Drop tasks belonging to a child domain that was already killed/terminated.
+        if entry.world.domain.poll_flags().contains(PollFlags::ENDED)
+            && entry.world.domain.id != root_id
+        {
+            entry.world.refund_fuel(&mut entry.fuel);
+            if let Some(slot) = entry.task.thread_slot {
+                let exit = entry
+                    .world
+                    .domain
+                    .terminal_exit()
+                    .unwrap_or(ContextExit::Trapped(Trap::ThreadFault));
+                entry.world.finish_thread(slot, exit);
+            }
+            continue;
+        }
+
         // 3. Step the selected task for one cooperative quantum.
-        match step_carrier_once(world, carrier_id, &mut task, &mut fuel, false) {
+        match step_carrier_once(
+            &entry.world,
+            carrier_id,
+            &mut entry.task,
+            &mut entry.fuel,
+            false,
+        ) {
             CarrierPause::Finished(exit) => {
-                if let Some(slot) = task.thread_slot {
-                    world.finish_thread(slot, exit);
+                if let Some(slot) = entry.task.thread_slot {
+                    entry.world.refund_fuel(&mut entry.fuel);
+                    entry.world.finish_thread(slot, exit);
                 } else {
-                    // Root finished -> terminate domain (Invariant 6).
-                    world.ctl.end(exit.clone());
-                    break exit;
+                    entry.world.refund_fuel(&mut entry.fuel);
+                    entry.world.finish_domain(exit.clone());
+                    if entry.world.domain.id == root_id {
+                        break exit;
+                    }
                 }
             }
             CarrierPause::Yielded => {
-                runnable.push_back(task);
+                runnable.push_back(entry);
             }
             CarrierPause::SpawnCoop {
                 ctx,
@@ -1311,8 +1524,14 @@ fn drive_cooperative(world: &Arc<DomainWorld>, root_exec: ExecState) -> ContextE
                 exec,
                 tls,
             } => {
-                runnable.push_back(task);
-                runnable.push_back(CarrierTask::new_thread(ctx, slot, exec, tls));
+                let child_fuel = entry.world.make_fuel_cell();
+                let child_world = Arc::clone(&entry.world);
+                runnable.push_back(entry);
+                runnable.push_back(CoopEntry {
+                    world: child_world,
+                    task: CarrierTask::new_thread(ctx, slot, exec, tls),
+                    fuel: child_fuel,
+                });
             }
             CarrierPause::BlockOn {
                 key,
@@ -1321,7 +1540,7 @@ fn drive_cooperative(world: &Arc<DomainWorld>, root_exec: ExecState) -> ContextE
                 kind,
             } => {
                 parked.push(ParkedCoop {
-                    task,
+                    entry,
                     key,
                     slot,
                     deadline,
@@ -1331,8 +1550,425 @@ fn drive_cooperative(world: &Arc<DomainWorld>, root_exec: ExecState) -> ContextE
         }
     };
 
-    world.refund_fuel(&mut fuel);
+    // Refund unburned fuel on any remaining tasks and finish root domain cleanly.
+    for mut e in runnable {
+        e.world.refund_fuel(&mut e.fuel);
+    }
+    for mut p in parked {
+        p.entry.world.refund_fuel(&mut p.entry.fuel);
+    }
+    root_world.finish_domain(root_exit.clone());
     root_exit
+}
+
+// ---- Inline function execution (PureOffer, AnimatedOffer, LiveOffer self-call, ServeHandler) ---
+
+#[derive(Clone, Copy)]
+pub(crate) enum InlineParkKind {
+    Futex,
+    Reexec,
+}
+
+pub(crate) enum InlineOutcome {
+    Returned(Vec<i64>),
+    Trapped(Trap),
+    Parked {
+        exec: ExecState,
+        key: WaitKey,
+        deadline: Option<u64>,
+        interruptible: bool,
+        park_kind: InlineParkKind,
+    },
+}
+
+/// Run `func_idx(args)` inline on the calling Carrier against `target_world` while charging fuel
+/// against `fuel_world` (caller-pays for pure/animated offers; server-pays for `ServeHandler`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_inline_func(
+    target_world: &Arc<DomainWorld>,
+    fuel_world: &Arc<DomainWorld>,
+    func_idx: u32,
+    args: &[i64],
+    fuel: &mut FuelCell,
+    tls: &mut i64,
+    carrier_id: CarrierId,
+    parallel: bool,
+    single_busy: Option<&Arc<AtomicBool>>,
+    ctx_kind: ContextKind,
+    allow_park_handback: bool,
+) -> InlineOutcome {
+    match &target_world.engine {
+        Engine::Bytecode(code) => {
+            let exec = match ExecState::new_entry(code, func_idx, args) {
+                Ok(e) => e,
+                Err(t) => return InlineOutcome::Trapped(t),
+            };
+            resume_inline_bytecode(
+                target_world,
+                fuel_world,
+                exec,
+                fuel,
+                tls,
+                carrier_id,
+                parallel,
+                single_busy,
+                ctx_kind,
+                allow_park_handback,
+            )
+        }
+        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        Engine::Cranelift(_) => match crate::cranelift::run_cranelift_inline(
+            target_world,
+            fuel_world,
+            func_idx,
+            args,
+            fuel,
+            tls,
+            single_busy,
+            ctx_kind,
+        ) {
+            Ok(vals) => InlineOutcome::Returned(vals),
+            Err(t) => InlineOutcome::Trapped(t),
+        },
+    }
+}
+
+/// Execute (or resume after `OfferParked`) a Bytecode `ExecState` inline on the calling Carrier.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resume_inline_bytecode(
+    target_world: &Arc<DomainWorld>,
+    fuel_world: &Arc<DomainWorld>,
+    mut exec: ExecState,
+    fuel: &mut FuelCell,
+    tls: &mut i64,
+    carrier_id: CarrierId,
+    parallel: bool,
+    single_busy: Option<&Arc<AtomicBool>>,
+    ctx_kind: ContextKind,
+    allow_park_handback: bool,
+) -> InlineOutcome {
+    let code = target_world.code();
+    let cfg = StepConfig {
+        quantum: u32::MAX,
+        max_call_depth: temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
+    };
+    let inline_ctx = ContextId(0);
+
+    loop {
+        let s = if let Some(ref bmem) = target_world.bytecode_mem {
+            bmem.with_mem_view(|mem| {
+                bc_step(
+                    code,
+                    &mut exec,
+                    mem,
+                    fuel,
+                    target_world.domain.poll_word(),
+                    tls,
+                    cfg,
+                )
+            })
+        } else {
+            bc_step(
+                code,
+                &mut exec,
+                &MemView::NONE,
+                fuel,
+                target_world.domain.poll_word(),
+                tls,
+                cfg,
+            )
+        };
+
+        match s {
+            Step::Finished(ContextExit::Returned(vals)) => return InlineOutcome::Returned(vals),
+            Step::Finished(ContextExit::Trapped(t)) => return InlineOutcome::Trapped(t),
+            Step::Finished(ContextExit::Exited(code)) => {
+                return InlineOutcome::Trapped(Trap::Exit(code));
+            }
+            Step::Yield(YieldReason::Quantum) => continue,
+            Step::Yield(YieldReason::FuelRefill) => {
+                if !fuel_world.draw_fuel(fuel) {
+                    return InlineOutcome::Trapped(Trap::OutOfFuel);
+                }
+            }
+            Step::Yield(YieldReason::Poll(flags)) => {
+                match target_world.domain.evaluate_poll(flags) {
+                    PollAction::Continue => continue,
+                    PollAction::Terminate(t) => return InlineOutcome::Trapped(t),
+                    PollAction::Pause | PollAction::Freeze => {
+                        return InlineOutcome::Trapped(Trap::OutOfFuel);
+                    }
+                    PollAction::Upcall { .. } => {
+                        target_world
+                            .domain
+                            .hooks()
+                            .upcall_finished(target_world.domain.id);
+                    }
+                }
+            }
+            Step::FutexNotify { addr, count } => {
+                let key = WaitKey::Futex {
+                    space: target_world.mem_space,
+                    offset: addr,
+                };
+                let woken = target_world.waits.notify(key, count, WakeReason::Ready);
+                exec.deliver_i32(woken as i32);
+            }
+            Step::FutexWait {
+                addr,
+                expected,
+                width64,
+                timeout_ns,
+            } => {
+                let key = WaitKey::Futex {
+                    space: target_world.mem_space,
+                    offset: addr,
+                };
+                if timeout_ns == 0 {
+                    let eq = target_world.check_futex_eq(addr, expected, width64);
+                    exec.deliver_i32(if eq { WAIT_TIMED_OUT } else { WAIT_NOT_EQUAL });
+                    continue;
+                }
+                if allow_park_handback {
+                    // Mid-run `OfferParked` handback: register `FutexEq` check so the caller's
+                    // outer `WaitIndex::register_object` checks Dekker-safely without lost wakes!
+                    if !target_world.check_futex_eq(addr, expected, width64) {
+                        exec.deliver_i32(WAIT_NOT_EQUAL);
+                        continue;
+                    }
+                    target_world.runtime.register_wait_check(
+                        key,
+                        WaitCheck::FutexEq {
+                            world: Arc::clone(target_world),
+                            addr,
+                            expected,
+                            width64,
+                        },
+                    );
+                    let deadline = (timeout_ns > 0).then_some(timeout_ns as u64);
+                    return InlineOutcome::Parked {
+                        exec,
+                        key,
+                        deadline,
+                        interruptible: true,
+                        park_kind: InlineParkKind::Futex,
+                    };
+                }
+                let spec = WaiterSpec {
+                    domain: target_world.domain.id,
+                    ctx: inline_ctx,
+                    kind: ContextKind::Root,
+                    interruptible: true,
+                };
+                match target_world.waits.register_futex(key, spec, || {
+                    target_world.check_futex_eq(addr, expected, width64)
+                }) {
+                    RegisteredPark::Immediate(_) => {
+                        exec.deliver_i32(WAIT_NOT_EQUAL);
+                    }
+                    RegisteredPark::Parked { slot, .. } => {
+                        fuel_world.refund_fuel(fuel);
+                        if let Some(busy) = single_busy {
+                            busy.store(false, Ordering::Release);
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let reason = if timeout_ns > 0 {
+                            match slot
+                                .wait_timeout_blocking(Duration::from_nanos(timeout_ns as u64))
+                            {
+                                Some(r) => r,
+                                None => {
+                                    if target_world.waits.cancel(
+                                        key,
+                                        inline_ctx,
+                                        WakeReason::Timeout,
+                                    ) {
+                                        WakeReason::Timeout
+                                    } else {
+                                        slot.poll().unwrap_or(WakeReason::Timeout)
+                                    }
+                                }
+                            }
+                        } else {
+                            slot.wait_blocking()
+                        };
+                        #[cfg(target_arch = "wasm32")]
+                        let reason = slot.wait_blocking();
+
+                        if let Some(busy) = single_busy {
+                            while busy
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                            {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                std::thread::yield_now();
+                            }
+                        }
+                        if !fuel_world.draw_fuel(fuel) && fuel_world.metered {
+                            return InlineOutcome::Trapped(Trap::OutOfFuel);
+                        }
+                        match wake_to_futex_status(reason) {
+                            Ok(st) => exec.deliver_i32(st),
+                            Err(t) => return InlineOutcome::Trapped(t),
+                        }
+                    }
+                }
+            }
+            Step::CallCap {
+                handle,
+                type_id,
+                op,
+                args,
+                nargs,
+                ..
+            } => {
+                match dispatch_cap_call(
+                    target_world,
+                    carrier_id,
+                    inline_ctx,
+                    ctx_kind,
+                    handle,
+                    type_id,
+                    op,
+                    &args[..nargs as usize],
+                    fuel,
+                    tls,
+                    parallel,
+                ) {
+                    CapOutcome::Ready(vals) => exec.deliver_results(&vals),
+                    CapOutcome::Trap(t) => return InlineOutcome::Trapped(t),
+                    CapOutcome::Park {
+                        key,
+                        deadline,
+                        interruptible,
+                    } => {
+                        if allow_park_handback {
+                            exec.rewind_for_reexec();
+                            return InlineOutcome::Parked {
+                                exec,
+                                key,
+                                deadline,
+                                interruptible,
+                                park_kind: InlineParkKind::Reexec,
+                            };
+                        }
+                        let spec = WaiterSpec {
+                            domain: target_world.domain.id,
+                            ctx: inline_ctx,
+                            kind: ContextKind::Root,
+                            interruptible,
+                        };
+                        match target_world.waits.register_object(key, spec, || {
+                            target_world.domain.poll_flags().is_empty()
+                                && target_world.still_waiting(key)
+                        }) {
+                            RegisteredPark::Immediate(_) => {
+                                exec.rewind_for_reexec();
+                            }
+                            RegisteredPark::Parked { slot, .. } => {
+                                fuel_world.refund_fuel(fuel);
+                                if let Some(busy) = single_busy {
+                                    busy.store(false, Ordering::Release);
+                                }
+                                let _ = slot.wait_blocking();
+                                if let Some(busy) = single_busy {
+                                    while busy
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_err()
+                                    {
+                                        #[cfg(not(target_arch = "wasm32"))]
+                                        std::thread::yield_now();
+                                    }
+                                }
+                                if !fuel_world.draw_fuel(fuel) && fuel_world.metered {
+                                    return InlineOutcome::Trapped(Trap::OutOfFuel);
+                                }
+                                exec.rewind_for_reexec();
+                            }
+                        }
+                    }
+                }
+            }
+            Step::FiberNew { .. }
+            | Step::FiberResume { .. }
+            | Step::FiberSuspend { .. }
+            | Step::ThreadSpawn { .. }
+            | Step::ThreadJoin { .. }
+            | Step::Park { .. } => {
+                return InlineOutcome::Trapped(Trap::FiberFault);
+            }
+        }
+    }
+}
+
+/// Launch a newly instantiated §14 child domain (in Cooperative mode via `runtime.coop_inbox`, or
+/// in Parallel / Cranelift mode on its own OS thread holding its D66 [`LaneGuard`]).
+pub(crate) fn spawn_child_domain(
+    parent: &Arc<DomainWorld>,
+    child: Arc<DomainWorld>,
+    lane_guard: Option<LaneGuard>,
+) {
+    let entry_func = child.engine.child_entry_func();
+    match &child.engine {
+        Engine::Bytecode(code) => {
+            let child_exec = match ExecState::new_entry(code, entry_func, &[]) {
+                Ok(e) => e,
+                Err(t) => {
+                    child.finish_domain(ContextExit::Trapped(t));
+                    return;
+                }
+            };
+            match parent.runtime.mode {
+                RunMode::Cooperative => {
+                    let _ = lane_guard;
+                    parent
+                        .runtime
+                        .coop_inbox
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(CoopSpawn {
+                            world: child,
+                            exec: child_exec,
+                        });
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                RunMode::Parallel => {
+                    let jh = std::thread::spawn(move || {
+                        let _lane = lane_guard;
+                        let exit = drive_parallel_task(
+                            &child,
+                            CarrierId(0),
+                            CarrierTask::new_root(child_exec),
+                        );
+                        child.finish_domain(exit);
+                        child.join_all_os_threads();
+                    });
+                    parent
+                        .os_threads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(jh);
+                }
+            }
+        }
+        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        Engine::Cranelift(_) => {
+            let jh = std::thread::spawn(move || {
+                let _lane = lane_guard;
+                let _ = crate::cranelift::run_cranelift_entry(&child, entry_func, &[]);
+            });
+            parent
+                .os_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(jh);
+        }
+    }
 }
 
 /// Top-level entry point called by [`crate::run`].
@@ -1349,11 +1985,25 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
         }
     };
 
+    // Reserve the root Carrier's D66 execution lane for the duration of the run.
+    let _root_lane = match LaneGuard::acquire(&world.budgets, world.domain.budget) {
+        Some(g) => g,
+        None => {
+            world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+            return RunOutput {
+                exit: ContextExit::Trapped(Trap::ThreadFault),
+                fuel_used: 0,
+                memory: world.guest_mem_arc(),
+            };
+        }
+    };
+
     let exit = match &world.engine {
         Engine::Bytecode(_) => {
             let root_exec = match ExecState::new_entry(world.code(), entry_func, args) {
                 Ok(e) => e,
                 Err(t) => {
+                    world.finish_domain(ContextExit::Trapped(t));
                     return RunOutput {
                         exit: ContextExit::Trapped(t),
                         fuel_used: 0,
@@ -1367,9 +2017,9 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                 RunMode::Parallel => {
                     let root_exit =
                         drive_parallel_task(&world, CarrierId(0), CarrierTask::new_root(root_exec));
-                    // Invariant 6: root completion ends the domain and joins all spawned sibling OS
-                    // threads before returning, so zero background threads outlive the run.
-                    world.ctl.end(root_exit.clone());
+                    // Invariant 6: root completion ends the domain, closes its ServeQueue, kills
+                    // non-detached children, and joins all spawned OS threads before returning.
+                    world.finish_domain(root_exit.clone());
                     world.join_all_os_threads();
                     world.domain.terminal_exit().unwrap_or(root_exit)
                 }

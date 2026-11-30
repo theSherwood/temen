@@ -421,6 +421,28 @@ impl BudgetTree {
         self.release_lanes(id, 1);
     }
 
+    /// Effective D66 parallelism ceiling along the ancestry chain from `id` to root
+    /// (`min(n.limits.lanes)` — reported to guests via `self.parallelism` op 19).
+    pub fn lanes_cap(&self, id: BudgetId) -> u32 {
+        let nodes = lock_unpoisoned(&self.nodes);
+        let mut cur = Some(id);
+        let mut cap = u32::MAX;
+        let mut visited = false;
+        while let Some(nid) = cur {
+            let Some(n) = nodes.get(nid.0 as usize) else {
+                return 0;
+            };
+            visited = true;
+            cap = cap.min(n.limits.lanes);
+            cur = n.parent;
+        }
+        if visited {
+            cap
+        } else {
+            0
+        }
+    }
+
     /// Snapshot all nodes (for durability / inspection).
     pub fn snapshot(&self) -> Vec<BudgetSnapshot> {
         let nodes = lock_unpoisoned(&self.nodes);
@@ -515,6 +537,36 @@ impl Drop for CapAlloc {
             self.budgets.refund_mem(self.budget, self.bytes);
             self.bytes = 0;
         }
+    }
+}
+
+/// RAII D66 execution lane reservation against [`BudgetTree`]; releases automatically on [`Drop`].
+pub struct LaneGuard {
+    budgets: Arc<BudgetTree>,
+    budget: BudgetId,
+}
+
+impl LaneGuard {
+    /// Acquire one D66 execution lane from `budgets` as an RAII guard.
+    pub fn acquire(budgets: &Arc<BudgetTree>, id: BudgetId) -> Option<LaneGuard> {
+        if !budgets.acquire_lane(id) {
+            return None;
+        }
+        Some(LaneGuard {
+            budgets: Arc::clone(budgets),
+            budget: id,
+        })
+    }
+
+    #[inline]
+    pub fn budget(&self) -> BudgetId {
+        self.budget
+    }
+}
+
+impl Drop for LaneGuard {
+    fn drop(&mut self) {
+        self.budgets.release_lane(self.budget);
     }
 }
 
