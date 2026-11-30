@@ -11,25 +11,23 @@ use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
+use crate::mem::BytecodeMem;
+use crate::{CapHandler, Engine, RunConfig, RunMode};
 use temen_bytecode::{step as bc_step, Code, ExecState, MemView, StepConfig};
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
     BudgetId, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, Domain,
-    DomainControl, DomainId, FiberResumeClaim, FuelCell, MemSpaceId, ParkDecision, PollAction,
-    Step, Trap, TypeId, WaitIndex, WaitKey, WaitSlot, WaitableId, WaiterSpec, WakeReason,
-    YieldReason, ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL,
-    WAIT_OK, WAIT_TIMED_OUT,
+    DomainControl, DomainId, FiberResumeClaim, FuelCell, GuestMem, MemSpaceId, ParkDecision,
+    PollAction, PollFlags, Step, Trap, TypeId, WaitIndex, WaitKey, WaitSlot, WaitableId,
+    WaiterSpec, WakeReason, YieldReason, ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED,
+    FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_OK, WAIT_TIMED_OUT,
 };
-use temen_mask::Window;
-use temen_mem::Region;
-
-use crate::{CapHandler, Engine, RunConfig, RunMode};
 
 /// Result of running a domain entry to completion.
 pub struct RunOutput {
     pub exit: ContextExit,
     pub fuel_used: u64,
-    pub memory: Option<Arc<Region>>,
+    pub memory: Option<Arc<dyn GuestMem>>,
 }
 
 /// Generational 32-bit thread handle packing (`[gen:16][slot:16]`, generation >= 1).
@@ -117,12 +115,10 @@ pub struct DomainWorld {
     pub budgets: Arc<BudgetTree>,
     pub ctl: DomainControl,
     pub(crate) engine: Engine,
-    pub(crate) region: Option<Arc<Region>>,
+    pub(crate) bytecode_mem: Option<Arc<BytecodeMem>>,
     #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
     pub(crate) kernel_mem: Option<Arc<temen_jit::kernel_engine::KernelMemory>>,
-    window: Option<Window>,
-    readonly_ranges: Vec<(u64, u64)>,
-    null_guard: u64,
+    has_guest_mem: bool,
     pub(crate) mem_space: MemSpaceId,
     pub(crate) caps: Arc<dyn CapHandler>,
     fuel_chunk: u64,
@@ -143,12 +139,10 @@ impl DomainWorld {
         let budgets = Arc::new(BudgetTree::new(cfg.limits));
 
         // Charge initial linear memory window + root task against the 3-dimension BudgetTree.
-        let mut region = None;
-        let mut window = None;
-        let mut readonly_ranges = Vec::new();
-        let mut null_guard = 0u64;
+        let mut bytecode_mem = None;
         #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
         let mut kernel_mem = None;
+        let mut has_guest_mem = false;
 
         match &engine {
             Engine::Bytecode(code) => {
@@ -159,29 +153,9 @@ impl DomainWorld {
                     if !budgets.charge_mem(BudgetId::ROOT, bytes) {
                         return Err(Trap::MemoryFault);
                     }
-                    let reg = Arc::new(Region::new(bytes, 4096));
-                    for d in &code.initial_data {
-                        if d.offset
-                            .checked_add(d.bytes.len() as u64)
-                            .is_none_or(|end| end > bytes)
-                        {
-                            return Err(Trap::MemoryFault);
-                        }
-                        reg.write_from(d.offset, &d.bytes);
-                        if d.readonly && !d.bytes.is_empty() {
-                            readonly_ranges.push((d.offset, d.offset + d.bytes.len() as u64));
-                        }
-                    }
-                    // Invariant 13 (#1094): unconditionally guard [0, POWERBOX_NULL_GUARD) when
-                    // the window is at least that large, matching `Mem::seed_null_guard`.
-                    let guard = temen_ir::module_null_guard();
-                    null_guard = if guard > 0 && guard <= bytes {
-                        guard
-                    } else {
-                        0
-                    };
-                    region = Some(reg);
-                    window = Some(Window::new(size_log2));
+                    let res_log2 = cfg.reserved_size_log2.unwrap_or(size_log2).max(size_log2);
+                    bytecode_mem = Some(BytecodeMem::new(size_log2, res_log2, &code.initial_data)?);
+                    has_guest_mem = true;
                 }
             }
             #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
@@ -193,12 +167,15 @@ impl DomainWorld {
                     if !budgets.charge_mem(BudgetId::ROOT, bytes) {
                         return Err(Trap::MemoryFault);
                     }
-                    let kmem = temen_jit::kernel_engine::KernelMemory::try_new(
+                    let res_log2 = cfg.reserved_size_log2.unwrap_or(size_log2).max(size_log2);
+                    let kmem = temen_jit::kernel_engine::KernelMemory::try_new_growable(
                         size_log2,
+                        res_log2,
                         &compiled.initial_data,
                     )
                     .ok_or(Trap::MemoryFault)?;
                     kernel_mem = Some(kmem);
+                    has_guest_mem = true;
                 } else {
                     kernel_mem = Some(temen_jit::kernel_engine::KernelMemory::empty());
                 }
@@ -228,12 +205,10 @@ impl DomainWorld {
             budgets,
             ctl,
             engine,
-            region,
+            bytecode_mem,
             #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
             kernel_mem,
-            window,
-            readonly_ranges,
-            null_guard,
+            has_guest_mem,
             mem_space: MemSpaceId(1),
             caps: cfg.caps,
             fuel_chunk: cfg.fuel_chunk.max(1),
@@ -257,14 +232,36 @@ impl DomainWorld {
         }
     }
 
+    /// Borrow the domain's safe [`GuestMem`] handle uniformly across `Engine::Bytecode` and
+    /// `Engine::Cranelift` (`None` for memoryless modules).
     #[inline]
-    fn mem_view(&self) -> MemView<'_> {
-        MemView {
-            region: self.region.as_deref(),
-            window: self.window,
-            readonly_ranges: &self.readonly_ranges,
-            null_guard: self.null_guard,
+    pub fn guest_mem(&self) -> Option<&dyn GuestMem> {
+        if !self.has_guest_mem {
+            return None;
         }
+        if let Some(ref bmem) = self.bytecode_mem {
+            return Some(bmem.as_ref());
+        }
+        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        if let Some(ref kmem) = self.kernel_mem {
+            return Some(kmem.as_ref());
+        }
+        None
+    }
+
+    /// Clone an owned `Arc<dyn GuestMem>` handle for the domain's memory (`None` if memoryless).
+    pub fn guest_mem_arc(&self) -> Option<Arc<dyn GuestMem>> {
+        if !self.has_guest_mem {
+            return None;
+        }
+        if let Some(ref bmem) = self.bytecode_mem {
+            return Some(Arc::clone(bmem) as Arc<dyn GuestMem>);
+        }
+        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        if let Some(ref kmem) = self.kernel_mem {
+            return Some(Arc::clone(kmem) as Arc<dyn GuestMem>);
+        }
+        None
     }
 
     pub(crate) fn alloc_waitable(&self) -> WaitableId {
@@ -303,11 +300,14 @@ impl DomainWorld {
         if !self.domain.poll_flags().is_empty() {
             return false;
         }
-        if let Some(ref reg) = self.region {
+        if let Some(ref bmem) = self.bytecode_mem {
+            let Some(got) = bmem.atomic_load(addr, width64) else {
+                return false;
+            };
             return if width64 {
-                reg.atomic_load(addr, 8) == expected as u64
+                got == expected as u64
             } else {
-                (reg.atomic_load(addr, 4) as u32) == (expected as u32)
+                (got as u32) == (expected as u32)
             };
         }
         #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
@@ -508,22 +508,35 @@ fn step_carrier_once(
     parallel: bool,
 ) -> CarrierPause {
     let code = world.code();
-    let mem = world.mem_view();
     let cfg = StepConfig {
         quantum: if parallel { u32::MAX } else { world.quantum },
         max_call_depth: temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
     };
 
     loop {
-        let s = bc_step(
-            code,
-            &mut task.exec,
-            &mem,
-            fuel,
-            world.domain.poll_word(),
-            &mut task.tls,
-            cfg,
-        );
+        let s = if let Some(ref bmem) = world.bytecode_mem {
+            bmem.with_mem_view(|mem| {
+                bc_step(
+                    code,
+                    &mut task.exec,
+                    mem,
+                    fuel,
+                    world.domain.poll_word(),
+                    &mut task.tls,
+                    cfg,
+                )
+            })
+        } else {
+            bc_step(
+                code,
+                &mut task.exec,
+                &MemView::NONE,
+                fuel,
+                world.domain.poll_word(),
+                &mut task.tls,
+                cfg,
+            )
+        };
 
         match s {
             Step::Finished(exit) => {
@@ -966,7 +979,7 @@ fn step_carrier_once(
                     type_id,
                     op,
                     &args[..nargs as usize],
-                    world.region.as_deref(),
+                    world.guest_mem(),
                 ) {
                     CapOutcome::Ready(vals) => task.exec.deliver_results(&vals),
                     CapOutcome::Trap(t) => {
@@ -979,6 +992,13 @@ fn step_carrier_once(
                         deadline: dl_ns,
                         interruptible,
                     } => {
+                        if world.domain.poll_flags().contains(PollFlags::ENDED) {
+                            let exit = world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(Trap::OutOfFuel));
+                            return CarrierPause::Finished(exit);
+                        }
                         let spec = WaiterSpec {
                             domain: world.domain.id,
                             ctx: task.ctx,
@@ -990,18 +1010,61 @@ fn step_carrier_once(
                         #[cfg(target_arch = "wasm32")]
                         let deadline = dl_ns;
 
-                        if let RegisteredPark::Parked { slot, .. } =
-                            world.waits.register_object(key, spec, || true)
-                        {
-                            task.exec.rewind_for_reexec();
-                            return CarrierPause::BlockOn {
-                                key,
-                                slot,
-                                deadline,
-                                kind: ParkKind::Reexec,
-                            };
+                        match world.waits.register_object(key, spec, || {
+                            world.domain.poll_flags().is_empty() && world.caps.still_waiting(key)
+                        }) {
+                            RegisteredPark::Immediate(_) => {
+                                task.exec.rewind_for_reexec();
+                            }
+                            RegisteredPark::Parked { slot, decision } => {
+                                if decision == ParkDecision::YieldFiber {
+                                    let active =
+                                        task.fiber_stack.pop().expect("GuestFiber has resumer");
+                                    let mut fiber_exec =
+                                        std::mem::replace(&mut task.exec, active.resumer_exec);
+                                    fiber_exec.rewind_for_reexec();
+                                    {
+                                        let mut fibers =
+                                            world.fibers.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Some(rec) = fibers.get_mut(&active.ctx) {
+                                            rec.exec = Some(fiber_exec);
+                                            rec.parked = Some(FiberParkInfo {
+                                                key,
+                                                slot: Arc::clone(&slot),
+                                                deadline,
+                                                ctx: active.ctx,
+                                                reexec_on_wake: true,
+                                            });
+                                        }
+                                    }
+                                    let parked = world.domain.mark_fiber_parked(active.handle, key);
+                                    task.ctx = active.resumer_ctx;
+                                    task.kind = active.resumer_kind;
+                                    if !parked {
+                                        task.exec.rewind_for_reexec();
+                                        continue;
+                                    }
+                                    if active.block {
+                                        task.exec.rewind_for_reexec();
+                                        return CarrierPause::BlockOn {
+                                            key,
+                                            slot,
+                                            deadline,
+                                            kind: ParkKind::Reexec,
+                                        };
+                                    }
+                                    task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
+                                    continue;
+                                }
+                                task.exec.rewind_for_reexec();
+                                return CarrierPause::BlockOn {
+                                    key,
+                                    slot,
+                                    deadline,
+                                    kind: ParkKind::Reexec,
+                                };
+                            }
                         }
-                        task.exec.rewind_for_reexec();
                     }
                 }
             }
@@ -1294,7 +1357,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                     return RunOutput {
                         exit: ContextExit::Trapped(t),
                         fuel_used: 0,
-                        memory: world.region.clone(),
+                        memory: world.guest_mem_arc(),
                     };
                 }
             };
@@ -1326,6 +1389,6 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
     RunOutput {
         exit,
         fuel_used,
-        memory: world.region.clone(),
+        memory: world.guest_mem_arc(),
     }
 }

@@ -252,7 +252,14 @@ impl WaitIndex {
         F: FnOnce() -> bool,
     {
         let mut queues = lock_unpoisoned(&self.queues);
+        let is_futex = matches!(key, WaitKey::Futex { .. });
+        if is_futex {
+            self.stripes.enter(&key);
+        }
         if !still_waiting() {
+            if is_futex {
+                self.stripes.leave(&key);
+            }
             return RegisteredPark::Immediate(0);
         }
         let slot = WaitSlot::new();

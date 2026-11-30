@@ -2,7 +2,8 @@
 
 use temen_ir::{
     AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FBinOp, FCmpOp, FToI, FUnOp, FloatTy, IToF, IntTy,
-    IntUnOp, VBitBinOp, VFloatBinOp, VIntBinOp, VShape,
+    IntUnOp, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp, VIntUnOp,
+    VNarrowOp, VPMinMaxOp, VSatBinOp, VShape, VShiftOp, VWidenOp,
 };
 use temen_kernel::Trap;
 use temen_mem::RmwOp;
@@ -642,4 +643,524 @@ pub fn vfloat_bin(shape: VShape, op: VFloatBinOp, a: Reg, b: Reg) -> Option<Reg>
         }
         _ => None,
     }
+}
+
+// ---- Extended SIMD helpers (bit-identical to temen-interp oracle) ------------------------------
+
+#[inline]
+fn lane_read(v: &[u8; 16], lane: usize, bytes: usize) -> u64 {
+    let mut x = 0u64;
+    for k in 0..bytes {
+        x |= (v[lane * bytes + k] as u64) << (8 * k);
+    }
+    x
+}
+
+#[inline]
+fn lane_write(v: &mut [u8; 16], lane: usize, bytes: usize, x: u64) {
+    for k in 0..bytes {
+        v[lane * bytes + k] = (x >> (8 * k)) as u8;
+    }
+}
+
+#[inline]
+fn lane_sext(x: u64, bytes: usize) -> i64 {
+    let bits = bytes * 8;
+    if bits >= 64 {
+        x as i64
+    } else {
+        let shift = 64 - bits;
+        ((x << shift) as i64) >> shift
+    }
+}
+
+pub fn vint_cmp(shape: VShape, op: VICmpOp, a: Reg, b: Reg) -> Reg {
+    let ba = a.v128();
+    let bb = b.v128();
+    let bytes = shape.lane_bytes() as usize;
+    let mut o = [0u8; 16];
+    for i in 0..shape.lanes() as usize {
+        let xu = lane_read(&ba, i, bytes);
+        let yu = lane_read(&bb, i, bytes);
+        let (xs, ys) = (lane_sext(xu, bytes), lane_sext(yu, bytes));
+        let t = match op {
+            VICmpOp::Eq => xu == yu,
+            VICmpOp::Ne => xu != yu,
+            VICmpOp::LtS => xs < ys,
+            VICmpOp::LtU => xu < yu,
+            VICmpOp::GtS => xs > ys,
+            VICmpOp::GtU => xu > yu,
+            VICmpOp::LeS => xs <= ys,
+            VICmpOp::LeU => xu <= yu,
+            VICmpOp::GeS => xs >= ys,
+            VICmpOp::GeU => xu >= yu,
+        };
+        lane_write(&mut o, i, bytes, if t { u64::MAX } else { 0 });
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vfloat_cmp(shape: VShape, op: VFCmpOp, a: Reg, b: Reg) -> Reg {
+    let ba = a.v128();
+    let bb = b.v128();
+    let mut o = [0u8; 16];
+    match shape {
+        VShape::F32x4 => {
+            for i in 0..4 {
+                let x = f32::from_bits(lane_read(&ba, i, 4) as u32);
+                let y = f32::from_bits(lane_read(&bb, i, 4) as u32);
+                let t = match op {
+                    VFCmpOp::Eq => x == y,
+                    VFCmpOp::Ne => x != y,
+                    VFCmpOp::Lt => x < y,
+                    VFCmpOp::Gt => x > y,
+                    VFCmpOp::Le => x <= y,
+                    VFCmpOp::Ge => x >= y,
+                };
+                lane_write(&mut o, i, 4, if t { u64::MAX } else { 0 });
+            }
+        }
+        VShape::F64x2 => {
+            for i in 0..2 {
+                let x = f64::from_bits(lane_read(&ba, i, 8));
+                let y = f64::from_bits(lane_read(&bb, i, 8));
+                let t = match op {
+                    VFCmpOp::Eq => x == y,
+                    VFCmpOp::Ne => x != y,
+                    VFCmpOp::Lt => x < y,
+                    VFCmpOp::Gt => x > y,
+                    VFCmpOp::Le => x <= y,
+                    VFCmpOp::Ge => x >= y,
+                };
+                lane_write(&mut o, i, 8, if t { u64::MAX } else { 0 });
+            }
+        }
+        _ => {}
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vshift(shape: VShape, op: VShiftOp, a: Reg, amt: u32) -> Reg {
+    let ba = a.v128();
+    let bytes = shape.lane_bytes() as usize;
+    let sh = amt & (bytes as u32 * 8 - 1);
+    let mut o = [0u8; 16];
+    for i in 0..shape.lanes() as usize {
+        let x = lane_read(&ba, i, bytes);
+        let r = match op {
+            VShiftOp::Shl => x << sh,
+            VShiftOp::ShrU => x >> sh,
+            VShiftOp::ShrS => (lane_sext(x, bytes) >> sh) as u64,
+        };
+        lane_write(&mut o, i, bytes, r);
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vint_un(shape: VShape, op: VIntUnOp, a: Reg) -> Reg {
+    let ba = a.v128();
+    let bytes = shape.lane_bytes() as usize;
+    let mut o = [0u8; 16];
+    for i in 0..shape.lanes() as usize {
+        let x = lane_sext(lane_read(&ba, i, bytes), bytes);
+        let r = match op {
+            VIntUnOp::Abs => x.wrapping_abs(),
+            VIntUnOp::Neg => x.wrapping_neg(),
+        };
+        lane_write(&mut o, i, bytes, r as u64);
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vsat_bin(shape: VShape, op: VSatBinOp, a: Reg, b: Reg) -> Reg {
+    let ba = a.v128();
+    let bb = b.v128();
+    let bytes = shape.lane_bytes() as usize;
+    let bits = bytes as u32 * 8;
+    let max_u = (1i128 << bits) - 1;
+    let max_s = (1i128 << (bits - 1)) - 1;
+    let min_s = -(1i128 << (bits - 1));
+    let mut o = [0u8; 16];
+    for i in 0..shape.lanes() as usize {
+        let (xu, yu) = (
+            lane_read(&ba, i, bytes) as i128,
+            lane_read(&bb, i, bytes) as i128,
+        );
+        let (xs, ys) = (
+            lane_sext(lane_read(&ba, i, bytes), bytes) as i128,
+            lane_sext(lane_read(&bb, i, bytes), bytes) as i128,
+        );
+        let r = match op {
+            VSatBinOp::AddU => (xu + yu).min(max_u),
+            VSatBinOp::SubU => (xu - yu).max(0),
+            VSatBinOp::AddS => (xs + ys).clamp(min_s, max_s),
+            VSatBinOp::SubS => (xs - ys).clamp(min_s, max_s),
+        };
+        lane_write(&mut o, i, bytes, r as u64);
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vwiden(out: VShape, op: VWidenOp, a: Reg) -> Reg {
+    let ba = a.v128();
+    let (low, signed) = op.parts();
+    let out_bytes = out.lane_bytes() as usize;
+    let src_bytes = out_bytes / 2;
+    let n = out.lanes() as usize;
+    let base = if low { 0 } else { n };
+    let mut o = [0u8; 16];
+    for i in 0..n {
+        let s = lane_read(&ba, base + i, src_bytes);
+        let v = if signed {
+            lane_sext(s, src_bytes) as u64
+        } else {
+            s
+        };
+        lane_write(&mut o, i, out_bytes, v);
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vnarrow(out: VShape, op: VNarrowOp, a: Reg, b: Reg) -> Reg {
+    let ba = a.v128();
+    let bb = b.v128();
+    let out_bytes = out.lane_bytes() as usize;
+    let src = out.wider().expect("verified narrow shape");
+    let src_bytes = src.lane_bytes() as usize;
+    let src_lanes = src.lanes() as usize;
+    let bits = out_bytes as u32 * 8;
+    let (min, max) = match op {
+        VNarrowOp::S => (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1),
+        VNarrowOp::U => (0i128, (1i128 << bits) - 1),
+    };
+    let mut o = [0u8; 16];
+    for i in 0..src_lanes {
+        let s = lane_sext(lane_read(&ba, i, src_bytes), src_bytes) as i128;
+        lane_write(&mut o, i, out_bytes, s.clamp(min, max) as u64);
+    }
+    for i in 0..src_lanes {
+        let s = lane_sext(lane_read(&bb, i, src_bytes), src_bytes) as i128;
+        lane_write(&mut o, src_lanes + i, out_bytes, s.clamp(min, max) as u64);
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vconvert(op: VCvtOp, a: Reg) -> Reg {
+    let ba = a.v128();
+    let mut o = [0u8; 16];
+    match op {
+        VCvtOp::F32x4ConvertI32x4S => {
+            for i in 0..4 {
+                let x = lane_read(&ba, i, 4) as u32 as i32;
+                lane_write(&mut o, i, 4, (x as f32).to_bits() as u64);
+            }
+        }
+        VCvtOp::F32x4ConvertI32x4U => {
+            for i in 0..4 {
+                let x = lane_read(&ba, i, 4) as u32;
+                lane_write(&mut o, i, 4, (x as f32).to_bits() as u64);
+            }
+        }
+        VCvtOp::I32x4TruncSatF32x4S => {
+            for i in 0..4 {
+                let x = f32::from_bits(lane_read(&ba, i, 4) as u32);
+                lane_write(&mut o, i, 4, (x as i32) as u32 as u64);
+            }
+        }
+        VCvtOp::I32x4TruncSatF32x4U => {
+            for i in 0..4 {
+                let x = f32::from_bits(lane_read(&ba, i, 4) as u32);
+                lane_write(&mut o, i, 4, (x as u32) as u64);
+            }
+        }
+        VCvtOp::F32x4DemoteF64x2Zero => {
+            for i in 0..2 {
+                let x = f64::from_bits(lane_read(&ba, i, 8));
+                lane_write(&mut o, i, 4, (x as f32).to_bits() as u64);
+            }
+        }
+        VCvtOp::F64x2PromoteLowF32x4 => {
+            for i in 0..2 {
+                let x = f32::from_bits(lane_read(&ba, i, 4) as u32);
+                lane_write(&mut o, i, 8, (x as f64).to_bits());
+            }
+        }
+        VCvtOp::F64x2ConvertLowI32x4S => {
+            for i in 0..2 {
+                let x = lane_read(&ba, i, 4) as u32 as i32;
+                lane_write(&mut o, i, 8, (x as f64).to_bits());
+            }
+        }
+        VCvtOp::F64x2ConvertLowI32x4U => {
+            for i in 0..2 {
+                let x = lane_read(&ba, i, 4) as u32;
+                lane_write(&mut o, i, 8, (x as f64).to_bits());
+            }
+        }
+        VCvtOp::I32x4TruncSatF64x2SZero => {
+            for i in 0..2 {
+                let x = f64::from_bits(lane_read(&ba, i, 8));
+                lane_write(&mut o, i, 4, (x as i32) as u32 as u64);
+            }
+        }
+        VCvtOp::I32x4TruncSatF64x2UZero => {
+            for i in 0..2 {
+                let x = f64::from_bits(lane_read(&ba, i, 8));
+                lane_write(&mut o, i, 4, (x as u32) as u64);
+            }
+        }
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vpminmax(shape: VShape, op: VPMinMaxOp, a: Reg, b: Reg) -> Reg {
+    let ba = a.v128();
+    let bb = b.v128();
+    let mut o = [0u8; 16];
+    match shape {
+        VShape::F32x4 => {
+            for i in 0..4 {
+                let x = f32::from_bits(lane_read(&ba, i, 4) as u32);
+                let y = f32::from_bits(lane_read(&bb, i, 4) as u32);
+                let r = match op {
+                    VPMinMaxOp::Pmin => {
+                        if y < x {
+                            y
+                        } else {
+                            x
+                        }
+                    }
+                    VPMinMaxOp::Pmax => {
+                        if x < y {
+                            y
+                        } else {
+                            x
+                        }
+                    }
+                };
+                lane_write(&mut o, i, 4, r.to_bits() as u64);
+            }
+        }
+        VShape::F64x2 => {
+            for i in 0..2 {
+                let x = f64::from_bits(lane_read(&ba, i, 8));
+                let y = f64::from_bits(lane_read(&bb, i, 8));
+                let r = match op {
+                    VPMinMaxOp::Pmin => {
+                        if y < x {
+                            y
+                        } else {
+                            x
+                        }
+                    }
+                    VPMinMaxOp::Pmax => {
+                        if x < y {
+                            y
+                        } else {
+                            x
+                        }
+                    }
+                };
+                lane_write(&mut o, i, 8, r.to_bits());
+            }
+        }
+        _ => {}
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vpopcnt(a: Reg) -> Reg {
+    let v = a.v128();
+    let mut o = [0u8; 16];
+    for i in 0..16 {
+        o[i] = v[i].count_ones() as u8;
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vavgr(shape: VShape, a: Reg, b: Reg) -> Reg {
+    let ba = a.v128();
+    let bb = b.v128();
+    let bytes = shape.lane_bytes() as usize;
+    let mut o = [0u8; 16];
+    for i in 0..shape.lanes() as usize {
+        let x = lane_read(&ba, i, bytes);
+        let y = lane_read(&bb, i, bytes);
+        lane_write(&mut o, i, bytes, (x + y + 1) >> 1);
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vdot(a: Reg, b: Reg) -> Reg {
+    let ba = a.v128();
+    let bb = b.v128();
+    let mut o = [0u8; 16];
+    for i in 0..4 {
+        let a0 = lane_sext(lane_read(&ba, 2 * i, 2), 2) as i32;
+        let a1 = lane_sext(lane_read(&ba, 2 * i + 1, 2), 2) as i32;
+        let b0 = lane_sext(lane_read(&bb, 2 * i, 2), 2) as i32;
+        let b1 = lane_sext(lane_read(&bb, 2 * i + 1, 2), 2) as i32;
+        let r = a0.wrapping_mul(b0).wrapping_add(a1.wrapping_mul(b1));
+        lane_write(&mut o, i, 4, r as u32 as u64);
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vdot_i8(a: Reg, b: Reg) -> Reg {
+    let ba = a.v128();
+    let bb = b.v128();
+    let mut o = [0u8; 16];
+    for j in 0..8 {
+        let a0 = lane_sext(lane_read(&ba, 2 * j, 1), 1) as i32;
+        let a1 = lane_sext(lane_read(&ba, 2 * j + 1, 1), 1) as i32;
+        let b0 = lane_sext(lane_read(&bb, 2 * j, 1), 1) as i32;
+        let b1 = lane_sext(lane_read(&bb, 2 * j + 1, 1), 1) as i32;
+        let r = a0 * b0 + a1 * b1;
+        lane_write(&mut o, j, 2, r as u16 as u64);
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vextmul(out: VShape, op: VWidenOp, a: Reg, b: Reg) -> Reg {
+    let ba = a.v128();
+    let bb = b.v128();
+    let (low, signed) = op.parts();
+    let out_bytes = out.lane_bytes() as usize;
+    let src_bytes = out_bytes / 2;
+    let n = out.lanes() as usize;
+    let base = if low { 0 } else { n };
+    let widen = |raw: u64| -> i128 {
+        if signed {
+            lane_sext(raw, src_bytes) as i128
+        } else {
+            raw as i128
+        }
+    };
+    let mut o = [0u8; 16];
+    for i in 0..n {
+        let x = widen(lane_read(&ba, base + i, src_bytes));
+        let y = widen(lane_read(&bb, base + i, src_bytes));
+        lane_write(&mut o, i, out_bytes, (x * y) as u64);
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vextadd_pairwise(out: VShape, signed: bool, a: Reg) -> Reg {
+    let ba = a.v128();
+    let out_bytes = out.lane_bytes() as usize;
+    let src_bytes = out_bytes / 2;
+    let n = out.lanes() as usize;
+    let widen = |raw: u64| -> i128 {
+        if signed {
+            lane_sext(raw, src_bytes) as i128
+        } else {
+            raw as i128
+        }
+    };
+    let mut o = [0u8; 16];
+    for i in 0..n {
+        let lo = widen(lane_read(&ba, 2 * i, src_bytes));
+        let hi = widen(lane_read(&ba, 2 * i + 1, src_bytes));
+        lane_write(&mut o, i, out_bytes, (lo + hi) as u64);
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vq15mulr_sat(a: Reg, b: Reg) -> Reg {
+    let ba = a.v128();
+    let bb = b.v128();
+    let mut o = [0u8; 16];
+    for i in 0..8 {
+        let x = lane_sext(lane_read(&ba, i, 2), 2);
+        let y = lane_sext(lane_read(&bb, i, 2), 2);
+        let r = (x * y + 0x4000) >> 15;
+        let sat = r.clamp(i16::MIN as i64, i16::MAX as i64);
+        lane_write(&mut o, i, 2, sat as u16 as u64);
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vfma(shape: VShape, neg: bool, a: Reg, b: Reg, c: Reg) -> Reg {
+    let ba = a.v128();
+    let bb = b.v128();
+    let bc = c.v128();
+    let mut o = [0u8; 16];
+    match shape {
+        VShape::F32x4 => {
+            for i in 0..4 {
+                let mut x = f32::from_bits(lane_read(&ba, i, 4) as u32);
+                let y = f32::from_bits(lane_read(&bb, i, 4) as u32);
+                let z = f32::from_bits(lane_read(&bc, i, 4) as u32);
+                if neg {
+                    x = -x;
+                }
+                lane_write(&mut o, i, 4, libm::fmaf(x, y, z).to_bits() as u64);
+            }
+        }
+        VShape::F64x2 => {
+            for i in 0..2 {
+                let mut x = f64::from_bits(lane_read(&ba, i, 8));
+                let y = f64::from_bits(lane_read(&bb, i, 8));
+                let z = f64::from_bits(lane_read(&bc, i, 8));
+                if neg {
+                    x = -x;
+                }
+                lane_write(&mut o, i, 8, libm::fma(x, y, z).to_bits());
+            }
+        }
+        _ => {}
+    }
+    Reg::from_v128(o)
+}
+
+pub fn vany_true(a: Reg) -> Reg {
+    Reg::from_i32((a.0 != 0) as i32)
+}
+
+pub fn vall_true(shape: VShape, a: Reg) -> Reg {
+    let ba = a.v128();
+    let bytes = shape.lane_bytes() as usize;
+    let ok = (0..shape.lanes() as usize).all(|i| lane_read(&ba, i, bytes) != 0);
+    Reg::from_i32(ok as i32)
+}
+
+pub fn vbitmask(shape: VShape, a: Reg) -> Reg {
+    let ba = a.v128();
+    let bytes = shape.lane_bytes() as usize;
+    let top = bytes as u32 * 8 - 1;
+    let mut m = 0i32;
+    for i in 0..shape.lanes() as usize {
+        m |= (((lane_read(&ba, i, bytes) >> top) & 1) as i32) << i;
+    }
+    Reg::from_i32(m)
+}
+
+pub fn vfloat_un(shape: VShape, op: VFloatUnOp, a: Reg) -> Reg {
+    let ba = a.v128();
+    let fop = match op {
+        VFloatUnOp::Abs => FUnOp::Abs,
+        VFloatUnOp::Neg => FUnOp::Neg,
+        VFloatUnOp::Sqrt => FUnOp::Sqrt,
+        VFloatUnOp::Ceil => FUnOp::Ceil,
+        VFloatUnOp::Floor => FUnOp::Floor,
+        VFloatUnOp::Trunc => FUnOp::Trunc,
+        VFloatUnOp::Nearest => FUnOp::Nearest,
+    };
+    let mut o = [0u8; 16];
+    match shape {
+        VShape::F32x4 => {
+            for i in 0..4 {
+                let x = f32::from_bits(lane_read(&ba, i, 4) as u32);
+                lane_write(&mut o, i, 4, fun32(fop, x).to_bits() as u64);
+            }
+        }
+        VShape::F64x2 => {
+            for i in 0..2 {
+                let x = f64::from_bits(lane_read(&ba, i, 8));
+                lane_write(&mut o, i, 8, fun64(fop, x).to_bits());
+            }
+        }
+        _ => {}
+    }
+    Reg::from_v128(o)
 }

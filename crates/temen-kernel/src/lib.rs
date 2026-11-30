@@ -24,6 +24,7 @@
 
 pub mod budget;
 pub mod domain;
+pub mod mem;
 pub mod sync;
 pub mod types;
 pub mod wait;
@@ -31,11 +32,12 @@ pub mod wait;
 #[cfg(all(test, loom))]
 mod loom_tests;
 
-pub use budget::{BudgetId, BudgetSnapshot, BudgetTree, Limits};
+pub use budget::{BudgetId, BudgetSnapshot, BudgetTree, CapAlloc, CapPool, Limits};
 pub use domain::{
     pack_fiber_handle, unpack_fiber_handle, ContextMeta, Domain, DomainControl, FiberPoll,
     FiberResumeClaim, FiberSlotState, HandleSlot, NoopLifecycleHooks,
 };
+pub use mem::{GuestMem, HostMemCaps, PageProt, PageRun};
 pub use types::{
     CallId, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, ContextState, DomainId,
     FuelCell, KernelOps, LifecycleHooks, MemSpaceId, ParkDecision, PollAction, PollFlags, Step,

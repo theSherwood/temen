@@ -11,7 +11,8 @@
 use temen_ir::{
     AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FBinOp, FCmpOp, FToI, FUnOp, FloatTy, Func,
     FuncType, IToF, Inst, IntTy, IntUnOp, LoadOp, Module, Ordering as IrOrdering, StoreOp,
-    Terminator, TypeEntry, VBitBinOp, VFloatBinOp, VIntBinOp, VShape, ValIdx,
+    Terminator, TypeEntry, VBitBinOp, VCvtOp, VFCmpOp, VFloatBinOp, VFloatUnOp, VICmpOp, VIntBinOp,
+    VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp, VShape, VShiftOp, VWidenOp, ValIdx,
 };
 use temen_kernel::TypeId;
 
@@ -477,6 +478,132 @@ pub enum BcOp {
         dst: u32,
         a: u32,
         b: u32,
+    },
+    // ---- Extended SIMD ----
+    VIntCmp {
+        dst: u32,
+        shape: VShape,
+        op: VICmpOp,
+        a: u32,
+        b: u32,
+    },
+    VFloatCmp {
+        dst: u32,
+        shape: VShape,
+        op: VFCmpOp,
+        a: u32,
+        b: u32,
+    },
+    VShift {
+        dst: u32,
+        shape: VShape,
+        op: VShiftOp,
+        a: u32,
+        amt: u32,
+    },
+    VIntUn {
+        dst: u32,
+        shape: VShape,
+        op: VIntUnOp,
+        a: u32,
+    },
+    VSatBin {
+        dst: u32,
+        shape: VShape,
+        op: VSatBinOp,
+        a: u32,
+        b: u32,
+    },
+    VWiden {
+        dst: u32,
+        shape: VShape,
+        op: VWidenOp,
+        a: u32,
+    },
+    VNarrow {
+        dst: u32,
+        shape: VShape,
+        op: VNarrowOp,
+        a: u32,
+        b: u32,
+    },
+    VConvert {
+        dst: u32,
+        op: VCvtOp,
+        a: u32,
+    },
+    VPMinMax {
+        dst: u32,
+        shape: VShape,
+        op: VPMinMaxOp,
+        a: u32,
+        b: u32,
+    },
+    VPopcnt {
+        dst: u32,
+        a: u32,
+    },
+    VAvgr {
+        dst: u32,
+        shape: VShape,
+        a: u32,
+        b: u32,
+    },
+    VDot {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    VDotI8 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    VExtMul {
+        dst: u32,
+        shape: VShape,
+        op: VWidenOp,
+        a: u32,
+        b: u32,
+    },
+    VExtAddPairwise {
+        dst: u32,
+        shape: VShape,
+        signed: bool,
+        a: u32,
+    },
+    VQ15MulrSat {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    VFma {
+        dst: u32,
+        shape: VShape,
+        neg: bool,
+        a: u32,
+        b: u32,
+        c: u32,
+    },
+    VAnyTrue {
+        dst: u32,
+        a: u32,
+    },
+    VAllTrue {
+        dst: u32,
+        shape: VShape,
+        a: u32,
+    },
+    VBitmask {
+        dst: u32,
+        shape: VShape,
+        a: u32,
+    },
+    VFloatUn {
+        dst: u32,
+        shape: VShape,
+        op: VFloatUnOp,
+        a: u32,
     },
 }
 
@@ -1173,8 +1300,134 @@ fn compile_func(
                     a: r(*a),
                     b: r(*b),
                 },
+                // Extended SIMD
+                Inst::VIntCmp { shape, op, a, b } => BcOp::VIntCmp {
+                    dst,
+                    shape: *shape,
+                    op: *op,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::VFloatCmp { shape, op, a, b } => BcOp::VFloatCmp {
+                    dst,
+                    shape: *shape,
+                    op: *op,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::VShift { shape, op, a, amt } => BcOp::VShift {
+                    dst,
+                    shape: *shape,
+                    op: *op,
+                    a: r(*a),
+                    amt: r(*amt),
+                },
+                Inst::VIntUn { shape, op, a } => BcOp::VIntUn {
+                    dst,
+                    shape: *shape,
+                    op: *op,
+                    a: r(*a),
+                },
+                Inst::VSatBin { shape, op, a, b } => BcOp::VSatBin {
+                    dst,
+                    shape: *shape,
+                    op: *op,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::VWiden { shape, op, a } => BcOp::VWiden {
+                    dst,
+                    shape: *shape,
+                    op: *op,
+                    a: r(*a),
+                },
+                Inst::VNarrow { shape, op, a, b } => BcOp::VNarrow {
+                    dst,
+                    shape: *shape,
+                    op: *op,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::VConvert { op, a } => BcOp::VConvert {
+                    dst,
+                    op: *op,
+                    a: r(*a),
+                },
+                Inst::VPMinMax { shape, op, a, b } => BcOp::VPMinMax {
+                    dst,
+                    shape: *shape,
+                    op: *op,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::VPopcnt { a } => BcOp::VPopcnt { dst, a: r(*a) },
+                Inst::VAvgr { shape, a, b } => BcOp::VAvgr {
+                    dst,
+                    shape: *shape,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::VDot { a, b } => BcOp::VDot {
+                    dst,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::VDotI8 { a, b } => BcOp::VDotI8 {
+                    dst,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::VExtMul { shape, op, a, b } => BcOp::VExtMul {
+                    dst,
+                    shape: *shape,
+                    op: *op,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::VExtAddPairwise { shape, signed, a } => BcOp::VExtAddPairwise {
+                    dst,
+                    shape: *shape,
+                    signed: *signed,
+                    a: r(*a),
+                },
+                Inst::VQ15MulrSat { a, b } => BcOp::VQ15MulrSat {
+                    dst,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::VFma {
+                    shape,
+                    neg,
+                    a,
+                    b,
+                    c,
+                } => BcOp::VFma {
+                    dst,
+                    shape: *shape,
+                    neg: *neg,
+                    a: r(*a),
+                    b: r(*b),
+                    c: r(*c),
+                },
+                Inst::VAnyTrue { a } => BcOp::VAnyTrue { dst, a: r(*a) },
+                Inst::VAllTrue { shape, a } => BcOp::VAllTrue {
+                    dst,
+                    shape: *shape,
+                    a: r(*a),
+                },
+                Inst::VBitmask { shape, a } => BcOp::VBitmask {
+                    dst,
+                    shape: *shape,
+                    a: r(*a),
+                },
+                Inst::VFloatUn { shape, op, a } => BcOp::VFloatUn {
+                    dst,
+                    shape: *shape,
+                    op: *op,
+                    a: r(*a),
+                },
 
-                // Link-form / Stage-2 / extended SIMD ops fail closed in Stage 1b.
+                // Link-form / Stage-2b-2d ops (exhaustively matched — zero silent fallthrough).
                 Inst::CallSym(_)
                 | Inst::DataSym(_)
                 | Inst::DataSelf { .. }
@@ -1187,7 +1440,6 @@ fn compile_func(
                 | Inst::CapSelfTypeId { .. }
                 | Inst::CapSelfCovers { .. }
                 | Inst::DurableShadowBase => return Err(CompileError::Unsupported("stage2-op")),
-                _ => return Err(CompileError::Unsupported("extended-simd-op")),
             };
             ops.push(bc);
         }

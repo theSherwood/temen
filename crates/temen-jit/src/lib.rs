@@ -1495,7 +1495,7 @@ fn clif_ty(t: ValType) -> Type {
 }
 
 /// The shape-specific CLIF vector type for a lane op (all 128-bit).
-fn vec_ty(shape: VShape) -> Type {
+pub(crate) fn vec_ty(shape: VShape) -> Type {
     match shape {
         VShape::I8x16 => I8X16,
         VShape::I16x8 => I16X8,
@@ -1507,7 +1507,7 @@ fn vec_ty(shape: VShape) -> Type {
 }
 
 /// The CLIF **lane** type for a shape (the scalar a lane holds in CLIF).
-fn lane_clif(shape: VShape) -> Type {
+pub(crate) fn lane_clif(shape: VShape) -> Type {
     match shape {
         VShape::I8x16 => I8,
         VShape::I16x8 => I16,
@@ -1520,7 +1520,7 @@ fn lane_clif(shape: VShape) -> Type {
 
 /// Reinterpret a 128-bit vector value to another 128-bit vector type (a no-op bitcast,
 /// little-endian lane order). Used to move between the canonical `I8X16` and a shape type.
-fn vcast(b: &mut FunctionBuilder, v: Value, to: Type) -> Value {
+pub(crate) fn vcast(b: &mut FunctionBuilder, v: Value, to: Type) -> Value {
     if b.func.dfg.value_type(v) == to {
         return v;
     }
@@ -14325,7 +14325,7 @@ fn encode_slot(b: &mut FunctionBuilder, v: Value) -> Value {
 
 /// Map a vector float op to the scalar [`FBinOp`]/[`FUnOp`] so vector lanes lower exactly
 /// like scalars (§17/D58).
-fn vf_bin(op: VFloatBinOp) -> FBinOp {
+pub(crate) fn vf_bin(op: VFloatBinOp) -> FBinOp {
     match op {
         VFloatBinOp::Add => FBinOp::Add,
         VFloatBinOp::Sub => FBinOp::Sub,
@@ -14335,7 +14335,7 @@ fn vf_bin(op: VFloatBinOp) -> FBinOp {
         VFloatBinOp::Max => FBinOp::Max,
     }
 }
-fn vf_un(op: VFloatUnOp) -> FUnOp {
+pub(crate) fn vf_un(op: VFloatUnOp) -> FUnOp {
     match op {
         VFloatUnOp::Abs => FUnOp::Abs,
         VFloatUnOp::Neg => FUnOp::Neg,
@@ -14347,7 +14347,7 @@ fn vf_un(op: VFloatUnOp) -> FUnOp {
     }
 }
 
-fn float_bin(b: &mut FunctionBuilder, op: FBinOp, x: Value, y: Value) -> Value {
+pub(crate) fn float_bin(b: &mut FunctionBuilder, op: FBinOp, x: Value, y: Value) -> Value {
     match op {
         FBinOp::Add => b.ins().fadd(x, y),
         FBinOp::Sub => b.ins().fsub(x, y),
@@ -14402,7 +14402,7 @@ fn canonicalize_nan(b: &mut FunctionBuilder, r: Value) -> Value {
     }
 }
 
-fn float_un(b: &mut FunctionBuilder, op: FUnOp, x: Value) -> Value {
+pub(crate) fn float_un(b: &mut FunctionBuilder, op: FUnOp, x: Value) -> Value {
     match op {
         FUnOp::Abs => b.ins().fabs(x),
         FUnOp::Neg => b.ins().fneg(x),

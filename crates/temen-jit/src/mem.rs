@@ -175,6 +175,25 @@ impl GuestWindow {
         unsafe { pal::protect(self.base.add(start), end - start, prot) }
     }
 
+    /// Commit `[offset, offset+len)` read/write within the existing virtual reservation (used by
+    /// `KernelMemory::grow`). Both `offset` and `len` must be page-aligned and within the
+    /// reservation (excluding the trailing guard page).
+    #[must_use]
+    pub(crate) fn commit_range(&self, offset: u64, len: u64) -> bool {
+        if self.base.is_null() || len == 0 {
+            return len == 0;
+        }
+        let max = self.total.saturating_sub(trailing_guard());
+        let Some(end) = (offset as usize).checked_add(len as usize) else {
+            return false;
+        };
+        if end > max {
+            return false;
+        }
+        // SAFETY: `[base+offset, base+end)` lies wholly inside the reserved window before guard.
+        unsafe { pal::commit_rw(self.base.add(offset as usize), len as usize) }
+    }
+
     /// Re-establish a captured page map on a freshly seeded window (DURABILITY.md §12.3): one
     /// [`crate::WindowProt`] per [`crate::DURABLE_SNAPSHOT_PAGE`] of `init` from the window's start,
     /// then each page of `tail` (#2427: those the window holds past `init`). In the first `mapped`
@@ -440,7 +459,6 @@ fn guarded(call: impl FnOnce() -> bool) -> bool {
 
 /// Install the guard on the calling (worker) thread. Idempotent; the handler is process-wide but its
 /// recovery state is thread-local, so each worker arms independently.
-#[cfg(fiber_rt)]
 pub(crate) fn install_guard() {
     pal::install_guard();
 }

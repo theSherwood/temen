@@ -570,21 +570,82 @@ impl KernelBridge for CraneliftBridge {
         op: u32,
         args: &[i64],
         results: &mut [i64],
+        fuel: &mut FuelCell,
     ) -> Result<(), Trap> {
-        let (ctx, _) = current_ctx_and_kind();
-        match self
-            .world
-            .caps
-            .call(self.world.domain.id, ctx, handle, type_id, op, args, None)
-        {
-            CapOutcome::Ready(vals) => {
-                for (dst, &src) in results.iter_mut().zip(vals.iter()) {
-                    *dst = src;
+        let (ctx, kind) = current_ctx_and_kind();
+        loop {
+            match self.world.caps.call(
+                self.world.domain.id,
+                ctx,
+                handle,
+                type_id,
+                op,
+                args,
+                self.world.guest_mem(),
+            ) {
+                CapOutcome::Ready(vals) => {
+                    for (dst, &src) in results.iter_mut().zip(vals.iter()) {
+                        *dst = src;
+                    }
+                    return Ok(());
                 }
-                Ok(())
+                CapOutcome::Trap(t) => return Err(t),
+                CapOutcome::Park {
+                    key,
+                    deadline: dl_ns,
+                    interruptible,
+                } => {
+                    if self.world.domain.poll_flags().contains(PollFlags::ENDED) {
+                        return Err(self.terminal_trap(Trap::OutOfFuel));
+                    }
+                    let deadline = dl_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
+                    let spec = WaiterSpec {
+                        domain: self.world.domain.id,
+                        ctx,
+                        kind,
+                        interruptible,
+                    };
+                    match self.world.waits.register_object(key, spec, || {
+                        self.world.domain.poll_flags().is_empty()
+                            && self.world.caps.still_waiting(key)
+                    }) {
+                        RegisteredPark::Immediate(_) => {
+                            if self.world.domain.poll_flags().contains(PollFlags::ENDED) {
+                                return Err(self.terminal_trap(Trap::OutOfFuel));
+                            }
+                        }
+                        RegisteredPark::Parked { slot, decision } => {
+                            if decision == ParkDecision::YieldFiber {
+                                {
+                                    let mut fibers =
+                                        self.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(rec) = fibers.get_mut(&ctx) {
+                                        rec.parked = Some(FiberParkInfo {
+                                            key,
+                                            slot,
+                                            deadline,
+                                            ctx,
+                                            reexec_on_wake: true,
+                                        });
+                                    }
+                                }
+                                let _ = park_current_fiber().ok_or(Trap::FiberFault)?;
+                                if self.world.domain.poll_flags().contains(PollFlags::ENDED) {
+                                    return Err(self.terminal_trap(Trap::OutOfFuel));
+                                }
+                            } else {
+                                let reason =
+                                    self.block_carrier_on_slot(key, ctx, &slot, deadline, fuel)?;
+                                if matches!(reason, WakeReason::Revoked)
+                                    || self.world.domain.poll_flags().contains(PollFlags::ENDED)
+                                {
+                                    return Err(self.terminal_trap(Trap::OutOfFuel));
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            CapOutcome::Trap(t) => Err(t),
-            CapOutcome::Park { .. } => Err(Trap::CapFault),
         }
     }
 }
