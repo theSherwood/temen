@@ -47,7 +47,7 @@ fn parse_durable(src: &str) -> (Module, [u8; 32]) {
 fn push_str(m: &mut Module, offset: u64, s: &[u8]) {
     m.data.push(Data {
         offset,
-        readonly: true,
+        readonly: false,
         bytes: s.to_vec(),
     });
 }
@@ -177,11 +177,11 @@ block 0 () {
   vr_prot = call.import 2 (vg, v64k, vro)
   vread_ro = i64.load vg
 
-  ; 3) ShadowArena fencing: shadow is [32768, 65536), so protect/unmap/map over 32768 -> -EINVAL (-22)
+  ; 3) ShadowArena fencing: shadow is [32768, 65536), so protect/unmap over 32768 (16 KiB, aligned on 4K & 16K hosts) -> -EINVAL (-22)
   vshad = i64.const 32768
-  v4k = i64.const 4096
-  vr_shad_prot = call.cap 5 2 (i64, i64, i32) -> (i64) vmh (vshad, v4k, vro)
-  vr_shad_unmap = call.cap 5 1 (i64, i64) -> (i64) vmh (vshad, v4k)
+  v16k = i64.const 16384
+  vr_shad_prot = call.cap 5 2 (i64, i64, i32) -> (i64) vmh (vshad, v16k, vro)
+  vr_shad_unmap = call.cap 5 1 (i64, i64) -> (i64) vmh (vshad, v16k)
 
   ; 4) sub(393216, 16) attenuation (64 KiB sub-space): mapping at relative off=0 succeeds, off=65536 -> -EINVAL (-22)
   vsub_base = i64.const 393216
