@@ -128,7 +128,10 @@ impl WaitSlot {
     }
 
     /// Attach an untimed blocking carrier counter to this slot if not yet woken.
-    /// Returns `Some(new_count)` if attached, or `None` if the slot was already woken.
+    /// Returns `Some(new_value)` — the exact atomic post-increment `u64` value (so callers may
+    /// pack `(live_carriers << 32) | blocked_carriers` in one `AtomicU64` and observe a
+    /// linearizable snapshot of both counts at the moment of attachment, `#3214`) — or `None` if
+    /// the slot was already woken.
     pub fn attach_untimed_carrier(&self, counter: &Arc<AtomicU64>) -> Option<u64> {
         let mut g = lock_unpoisoned(&self.state);
         if g.reason.is_some() {
@@ -796,5 +799,40 @@ mod tests {
             idx.register_object_checked(k, running_dom, || true, || true),
             RegisteredPark::Interrupted
         ));
+    }
+
+    /// #3214 — Pin the exact forced interleaving that caused false-positive `Trap::ThreadFault`
+    /// deadlocks when `live_carriers` and `untimed_blocked_carriers` were separate atomics:
+    /// 1. Joiner attaches to an unwoken slot while worker is live (`live = 2, blocked: 0 -> 1`).
+    /// 2. Worker wakes the slot (`blocked: 1 -> 0`) and exits (`live: 2 -> 1`).
+    /// 3. Joiner inspects the atomic `(live, blocked)` snapshot returned by `attach_untimed_carrier`:
+    ///    it sees `(2, 1)` (`blocked < live`) rather than comparing stale `blocked = 1` against
+    ///    post-exit `live = 1`, and worker's `fetch_sub(1 << 32)` sees `(1, 0)` (`blocked < live`).
+    #[test]
+    fn packed_untimed_carrier_snapshot_prevents_wake_exit_toctou() {
+        let state = Arc::new(AtomicU64::new(2u64 << 32)); // live = 2, blocked = 0
+        let slot = WaitSlot::new();
+
+        // Step 1: joiner attaches while worker is still live.
+        let packed = slot
+            .attach_untimed_carrier(&state)
+            .expect("slot not yet woken");
+        // Step 2 (forced interleaving before joiner inspects `packed`): worker wakes slot and exits.
+        assert!(slot.wake(WakeReason::Ready));
+        let prev = state.fetch_sub(1u64 << 32, Ordering::SeqCst);
+        let worker_rem_live = ((prev >> 32) as u32).saturating_sub(1);
+        let worker_blocked = prev as u32;
+        assert_eq!((worker_rem_live, worker_blocked), (1, 0));
+        assert!(worker_blocked < worker_rem_live);
+
+        // Step 3: joiner inspects its atomic snapshot from step 1 — no false-positive deadlock!
+        let joiner_live = (packed >> 32) as u32;
+        let joiner_blocked = packed as u32;
+        assert_eq!((joiner_live, joiner_blocked), (2, 1));
+        assert!(joiner_blocked < joiner_live);
+
+        // Final counter state is clean: live = 1, blocked = 0.
+        slot.detach_untimed_carrier();
+        assert_eq!(state.load(Ordering::SeqCst), 1u64 << 32);
     }
 }
