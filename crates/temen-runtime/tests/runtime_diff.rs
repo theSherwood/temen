@@ -13,7 +13,7 @@ use temen_kernel::{
 use temen_runtime::{run, run_module, CapHandler, RunConfig, RunMode};
 use temen_text::parse_module;
 
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 use temen_runtime::{compile_cranelift_with_mode, run_cranelift};
 
 fn parse(src: &str) -> Module {
@@ -96,7 +96,7 @@ fn diff_against_interp(src: &str, args: &[i64], want_fuel_match: bool) {
         );
     }
 
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     {
         for bmode in [
             temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
@@ -135,7 +135,7 @@ fn run_all_engines(
         let out = run_module(m, 0, args, make_cfg(mode)).expect("run bytecode");
         check(&format!("Bytecode({mode:?})"), &out);
     }
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     {
         let out = run_cranelift(m, 0, args, make_cfg(RunMode::Parallel)).expect("run cranelift");
         check("Cranelift", &out);
@@ -1105,7 +1105,7 @@ block 0 (vbuf: i64, vval: i32) {
                     false,
                 );
             }
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             assert!(
                 compile_cranelift_with_mode(&m, temen_jit::kernel_engine::BoundMode::DynamicVmCtx)
                     .is_err(),
@@ -1598,7 +1598,7 @@ fn run_all_engines_with_grants(
         let out = run_module(m, 0, args, make_cfg(mode, false)).expect("run bytecode");
         check(&format!("Bytecode({mode:?})"), &out);
     }
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     {
         let out =
             run_cranelift(m, 0, args, make_cfg(RunMode::Parallel, true)).expect("run cranelift");
@@ -1607,7 +1607,7 @@ fn run_all_engines_with_grants(
 }
 
 fn compile_engine(m: &Module, cranelift: bool) -> temen_runtime::Engine {
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     if cranelift {
         return temen_runtime::compile_cranelift(m).expect("compile cranelift");
     }
@@ -1976,7 +1976,7 @@ block 0 () {
         );
     }
 
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     {
         let out_clif = run_cranelift(
             &parent,
@@ -2875,7 +2875,7 @@ block 0 (va: i64, vb: i64) {
         .expect("run bytecode parallel");
         assert_eq!(out.exit, ContextExit::Returned(vec![-10901]));
     }
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     {
         let barrier = Arc::new(BarrierCap {
             entered: AtomicBool::new(false),
@@ -3422,7 +3422,7 @@ block 2 () {
         v.push(("cranelift", RunMode::Parallel, true));
         v
     };
-    #[cfg(all(feature = "cranelift", not(unix), not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(unix), not(target_family = "wasm")))]
     assert!(
         temen_runtime::compile_cranelift(&prog).is_err(),
         "non-unix Cranelift should fail closed on setjmp"
@@ -3653,7 +3653,7 @@ block 2 (vsig: i32) {
         v.push(("cranelift", RunMode::Parallel, true));
         v
     };
-    #[cfg(all(feature = "cranelift", not(unix), not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(unix), not(target_family = "wasm")))]
     assert!(
         temen_runtime::compile_cranelift(&prog).is_err(),
         "non-unix Cranelift should fail closed on setjmp"

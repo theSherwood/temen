@@ -9,13 +9,13 @@ use temen_durable::{transform_module_assume_confined, ShadowArena};
 use temen_kernel::{
     CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, Limits, PageProt,
 };
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 use temen_kernel::{NoopLifecycleHooks, WaitIndex};
 use temen_runtime::{
     compile_bytecode, module_digest, run, thaw, CapHandler, Engine, RunConfig, RunMode,
     RuntimeSnapshotError,
 };
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 use temen_runtime::{CapResult, CloneDomainPlan, ForkedTwin};
 use temen_snapshot::runtime::{
     decode_runtime_artifact, encode_runtime_artifact, PipeSnap, RegionSnap,
@@ -32,11 +32,11 @@ fn parse_durable(src: &str) -> (temen_ir::Module, [u8; 32]) {
 
 fn compile_engine(m: &temen_ir::Module, cranelift: bool) -> Engine {
     if cranelift {
-        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         {
             return temen_runtime::compile_cranelift(m).expect("compile cranelift");
         }
-        #[cfg(not(all(feature = "cranelift", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
         unreachable!("cranelift unavailable on this target");
     }
     compile_bytecode(m).expect("compile bytecode")
@@ -45,9 +45,9 @@ fn compile_engine(m: &temen_ir::Module, cranelift: bool) -> Engine {
 fn all_modes() -> Vec<(&'static str, RunMode, bool)> {
     #[allow(unused_mut)]
     let mut v = vec![("bc-coop", RunMode::Cooperative, false)];
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     v.push(("bc-par", RunMode::Parallel, false));
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     v.push(("cranelift", RunMode::Parallel, true));
     v
 }
@@ -536,7 +536,7 @@ block 0 (a0: i64, a1: i64) {
     }
 }
 
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 #[test]
 fn cranelift_durable_fork_and_dwarf_gdb_registration() {
     // 1. Cranelift durable `fork()` (`#3203`):

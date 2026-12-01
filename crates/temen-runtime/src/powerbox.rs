@@ -256,7 +256,7 @@ pub struct Runtime {
     pub(crate) coop_inbox: Mutex<VecDeque<CoopSpawn>>,
     coop_doorbell: Arc<(Mutex<u64>, Condvar)>,
     wait_checks: Mutex<HashMap<WaitKey, WaitCheck>>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     process_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -314,7 +314,7 @@ impl Runtime {
             coop_inbox: Mutex::new(VecDeque::new()),
             coop_doorbell,
             wait_checks: Mutex::new(HashMap::new()),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             process_threads: Mutex::new(Vec::new()),
         })
     }
@@ -340,7 +340,7 @@ impl Runtime {
 
     /// Block the cooperative Carrier until either the doorbell advances past `seen_epoch` or
     /// `dur` elapses.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn wait_doorbell_timeout(&self, seen_epoch: u64, dur: std::time::Duration) {
         let (lock, cv) = &*self.coop_doorbell;
         let g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -349,12 +349,22 @@ impl Runtime {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn push_process_thread(&self, jh: std::thread::JoinHandle<()>) {
         self.process_threads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(jh);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn live_domain_count(&self) -> usize {
+        self.domains
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|w| w.strong_count() > 0)
+            .count()
     }
 
     /// Terminate any remaining live domains in this runtime (called on root exit so orphaned
@@ -372,7 +382,7 @@ impl Runtime {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn join_process_threads(&self) {
         loop {
             let handles: Vec<_> = {
@@ -390,6 +400,9 @@ impl Runtime {
             }
         }
     }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn join_process_threads(&self) {}
 
     pub fn alloc_domain_id(&self) -> DomainId {
         DomainId(self.next_domain.fetch_add(1, Ordering::Relaxed))
@@ -636,7 +649,7 @@ impl Engine {
     pub fn types(&self) -> &[TypeEntry] {
         match self {
             Engine::Bytecode(c) => &c.types,
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => &c.types,
         }
     }
@@ -644,7 +657,7 @@ impl Engine {
     pub fn imports(&self) -> &[Import] {
         match self {
             Engine::Bytecode(c) => &c.imports,
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => &c.imports,
         }
     }
@@ -652,7 +665,7 @@ impl Engine {
     pub fn impl_exports(&self) -> &[ImplExport] {
         match self {
             Engine::Bytecode(c) => &c.impl_exports,
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => &c.impl_exports,
         }
     }
@@ -660,7 +673,7 @@ impl Engine {
     pub fn memory_size_log2(&self) -> Option<u8> {
         match self {
             Engine::Bytecode(c) => c.memory_size_log2,
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => c.memory_size_log2,
         }
     }
@@ -668,7 +681,7 @@ impl Engine {
     pub fn export_func(&self, name: &str) -> Option<u32> {
         match self {
             Engine::Bytecode(c) => c.export_func(name),
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => c
                 .exports
                 .iter()
@@ -718,7 +731,7 @@ impl Engine {
     pub fn compile_same(&self, module: &temen_ir::Module) -> Result<Engine, BuildError> {
         match self {
             Engine::Bytecode(_) => compile_bytecode(module),
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => crate::compile_cranelift_with_mode(module, c.bound_mode),
         }
     }
@@ -901,6 +914,20 @@ pub(crate) fn dispatch_cap_call(
     tls: &mut i64,
     parallel: bool,
 ) -> CapResult {
+    // 0. Embedder-owned external powerbox bridge (`temen-run` Stage 2e cutover).
+    if world.caps.handles_external_powerbox() && !(type_id == CAP_SELF_TYPE_ID && op == 13) {
+        let mem_arc = world.guest_mem_arc();
+        return world.caps.call_ex(
+            world.domain.id,
+            ctx,
+            handle,
+            type_id,
+            op,
+            args,
+            mem_arc.as_deref(),
+        );
+    }
+
     // 1. Reflection & self-service (`CAP_SELF_TYPE_ID`).
     if type_id == CAP_SELF_TYPE_ID {
         return CapResult::Kernel(dispatch_self(
@@ -1829,7 +1856,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     // 5. Enforce D66 parallelism lane before spawning concurrent OS-thread child.
     let is_parallel_child = match &child_engine {
         Engine::Bytecode(_) => !matches!(world.runtime.mode, RunMode::Cooperative),
-        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         Engine::Cranelift(_) => true,
     };
     let lane_guard = if is_parallel_child {
@@ -2295,7 +2322,7 @@ impl Engine {
                 .funcs
                 .get(func_idx as usize)
                 .map(|f| f.num_params as usize),
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => c
                 .func_arities
                 .get(func_idx as usize)
@@ -2423,7 +2450,7 @@ pub(crate) fn prepare_exec_image(
     // 4. Allocate fresh guest memory and write optional `args_blob` at `module_args_base()`.
     let budget = caller_world.domain.budget;
     let mut bytecode_mem = None;
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     let mut kernel_mem = None;
     let mut mem_bytes = 0u64;
 
@@ -2460,7 +2487,7 @@ pub(crate) fn prepare_exec_image(
                 }
             }
         }
-        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         Engine::Cranelift(compiled) => {
             if let Some(size_log2) = compiled.memory_size_log2 {
                 let bytes = 1u64.checked_shl(u32::from(size_log2)).ok_or(errno::E2BIG)?;
@@ -2502,7 +2529,7 @@ pub(crate) fn prepare_exec_image(
         image: DomainImage {
             engine: target_engine,
             bytecode_mem,
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             kernel_mem,
             initial_mem_bytes: mem_bytes,
         },
@@ -2609,10 +2636,10 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
     }
     let needs_lane = match parent.runtime.mode {
         RunMode::Cooperative => false,
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         RunMode::Parallel => true,
     };
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     let needs_lane = needs_lane || matches!(prepared.image.engine, Engine::Cranelift(_));
     let lane_guard = if needs_lane {
         match LaneGuard::acquire(&parent.budgets, budget) {
@@ -2693,7 +2720,7 @@ pub(crate) fn execute_fork_bytecode(
     let parent_img = parent.image();
     let code = match &parent_img.engine {
         Engine::Bytecode(c) => c,
-        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         Engine::Cranelift(_) => return temen_ir::errno::ENOSYS,
     };
     let budget = parent.domain.budget;
@@ -2709,7 +2736,7 @@ pub(crate) fn execute_fork_bytecode(
     }
     let needs_lane = match parent.runtime.mode {
         RunMode::Cooperative => false,
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         RunMode::Parallel => true,
     };
     let lane_guard = if needs_lane {
@@ -2758,7 +2785,7 @@ pub(crate) fn execute_fork_bytecode(
     let child_image = DomainImage {
         engine: Engine::Bytecode(Arc::clone(code)),
         bytecode_mem: child_bmem,
-        #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         kernel_mem: None,
         initial_mem_bytes: mem_bytes,
     };
@@ -2786,7 +2813,7 @@ pub(crate) fn execute_fork_bytecode(
 /// thaw word, launch the child rewinding from `entry_func(entry_args)` with `parent_tls`, and
 /// return `child_pid` (or `-errno` on failure) for the caller to inject into the parent's leaf
 /// reply before rewinding the parent!
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub(crate) fn execute_fork_cranelift(
     parent: &Arc<DomainWorld>,
     entry_func: u32,

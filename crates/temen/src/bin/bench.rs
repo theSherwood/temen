@@ -185,15 +185,19 @@ fn pingpong_work() {
     // kernel route, whose tasks park on executor 2's parks, so its blocks are counted too (#2985).
     type Lane = (&'static str, fn(&ir::Module), bool);
     #[cfg(feature = "run")]
-    let jit: Option<Lane> = Some(("jit", lane_jit, true));
+    let extra: &[Lane] = &[
+        ("jit", lane_jit, true),
+        ("rt-pump", lane_rt_pump, false),
+        ("rt-par", lane_rt_par, false),
+    ];
     #[cfg(not(feature = "run"))]
-    let jit: Option<Lane> = None;
+    let extra: &[Lane] = &[];
     let lanes: [Lane; 3] = [
         ("tree-walker", lane_tree_walker, false),
         ("pump", lane_pump, false),
         ("parallel", lane_parallel, true),
     ];
-    for (name, lane, counts_blocks) in lanes.into_iter().chain(jit) {
+    for (name, lane, counts_blocks) in lanes.into_iter().chain(extra.iter().copied()) {
         let step = baked_per_iter(&work_alone(10_000), 20, 220, lane) / 10_000.0;
         let count = ((WORK_NS as f64 / step) as u64).max(1);
         let work = baked_per_iter(&work_alone(count), 20, 120, lane);
@@ -269,7 +273,7 @@ fn lane_parallel(m: &ir::Module) {
     std::hint::black_box(run_parallel_args(m, &[]));
 }
 
-/// `temen-run`'s JIT backend, with fuel unmetered: the kernel route for a module with a §12 op (#2958).
+/// `temen-run`'s JIT backend, with fuel unmetered: executes through `temen-runtime` (`Engine::Cranelift`).
 #[cfg(feature = "run")]
 fn lane_jit(m: &ir::Module) {
     let inst = temen_run::instantiate(m.clone()).expect("the JIT instantiates the kernel");
@@ -277,6 +281,26 @@ fn lane_jit(m: &ir::Module) {
     config.limits.fuel = Some(u64::MAX);
     let run = inst.run_with_caps(temen_run::Backend::Jit, &config, &[]);
     std::hint::black_box(run.expect("the JIT runs the kernel").outcome);
+}
+
+#[cfg(feature = "run")]
+fn lane_rt_pump(m: &ir::Module) {
+    let eng = temen::runtime::compile_bytecode(m).expect("temen-runtime compiles bytecode");
+    let cfg = temen::runtime::RunConfig {
+        mode: temen::runtime::RunMode::Cooperative,
+        ..temen::runtime::RunConfig::default()
+    };
+    std::hint::black_box(temen::runtime::run(eng, 0, &[], cfg).exit);
+}
+
+#[cfg(feature = "run")]
+fn lane_rt_par(m: &ir::Module) {
+    let eng = temen::runtime::compile_bytecode(m).expect("temen-runtime compiles bytecode");
+    let cfg = temen::runtime::RunConfig {
+        mode: temen::runtime::RunMode::Parallel,
+        ..temen::runtime::RunConfig::default()
+    };
+    std::hint::black_box(temen::runtime::run(eng, 0, &[], cfg).exit);
 }
 
 /// Per-iteration ns of `src` on today's Cranelift JIT, with `--features run`.

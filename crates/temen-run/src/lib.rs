@@ -59,7 +59,10 @@ mod jit_proc;
 pub mod jit_kernel;
 pub use jit_proc::JitCodeCache;
 pub mod posix;
+mod runtime_bridge;
 pub use held::hold;
+#[doc(hidden)]
+pub use runtime_bridge::runtime_cutover_count;
 use temen_jit::{CompiledModule, JitFrameLoc, JitOutcome, Parks, TrapKind};
 pub use temen_peval::{SpecArg, SpecConfig};
 
@@ -6680,20 +6683,27 @@ pub fn run_powerbox_with_host(
 /// for those (they compile per call anyway). This keeps the reused-native-code TCB surface small and
 /// its soundness argument the same one the one-shot non-locked path already makes.
 pub struct PowerboxProgram {
-    /// The instance whose fixed §3e grants are replayed onto the per-run host (`grant_caps`).
-    inst: Instance,
-    /// Guest window size in bytes (0 when the module declares no memory), for window-scoped grants.
-    win: u64,
-    /// The powerbox host, **boxed so its heap address is stable**: that address was baked as the
-    /// `call.cap` ctx (and is read by [`fast_cap_resolver`]) when `cm` was compiled, so it must not
-    /// move. Only its *contents* are reset between runs.
-    host: Box<Host>,
-    /// The module compiled once against `&*host`. Boxed so its address (registered as the native
-    /// re-entry ctx each run) is stable across moves of the `PowerboxProgram`.
-    cm: Box<CompiledModule>,
-    /// #2113 — the fuel cell `cm`'s code charges, boxed so its baked address is stable: each run
-    /// re-arms it from the run's own node.
-    fuel: Box<temen_jit::FuelCell>,
+    inner: PowerboxProgramInner,
+}
+
+enum PowerboxProgramInner {
+    Runtime(runtime_bridge::RuntimePowerboxProgram),
+    Legacy {
+        /// The instance whose fixed §3e grants are replayed onto the per-run host (`grant_caps`).
+        inst: Instance,
+        /// Guest window size in bytes (0 when the module declares no memory), for window-scoped grants.
+        win: u64,
+        /// The powerbox host, **boxed so its heap address is stable**: that address was baked as the
+        /// `call.cap` ctx (and is read by [`fast_cap_resolver`]) when `cm` was compiled, so it must not
+        /// move. Only its *contents* are reset between runs.
+        host: Box<Host>,
+        /// The module compiled once against `&*host`. Boxed so its address (registered as the native
+        /// re-entry ctx each run) is stable across moves of the `PowerboxProgram`.
+        cm: Box<CompiledModule>,
+        /// #2113 — the fuel cell `cm`'s code charges, boxed so its baked address is stable: each run
+        /// re-arms it from the run's own node.
+        fuel: Box<temen_jit::FuelCell>,
+    },
 }
 
 impl PowerboxProgram {
@@ -6734,6 +6744,11 @@ impl PowerboxProgram {
             binding: None,
             hooks: None,
         };
+        if let Some(rt) = runtime_bridge::RuntimePowerboxProgram::try_compile(&inst, win) {
+            return Ok(PowerboxProgram {
+                inner: PowerboxProgramInner::Runtime(rt),
+            });
+        }
         // The powerbox host, boxed for a stable address = the baked `call.cap` ctx (also read by
         // `fast_cap_resolver`). Granted here so the host is in the same shape the one-shot path
         // compiles against, and so `jit_hosts_fibers()` is known below. `run` resets these contents
@@ -6771,11 +6786,13 @@ impl PowerboxProgram {
         cm.set_grant_child_hooks(Some(production_grant_hooks(cc)));
         cm.set_window_ready(Some(cc.window_ready()));
         Ok(PowerboxProgram {
-            inst,
-            win,
-            host,
-            cm,
-            fuel,
+            inner: PowerboxProgramInner::Legacy {
+                inst,
+                win,
+                host,
+                cm,
+                fuel,
+            },
         })
     }
 
@@ -6783,47 +6800,57 @@ impl PowerboxProgram {
     /// (`outcome` + captured `stdout`/`stderr`) that `run_powerbox(module, stdin)` would, but without
     /// recompiling. The host is reset to a fresh powerbox first, so each call is independent.
     pub fn run(&mut self, stdin: &[u8]) -> Result<Run, String> {
+        let PowerboxProgramInner::Legacy {
+            inst,
+            win,
+            host,
+            cm,
+            fuel,
+        } = &mut self.inner
+        else {
+            let PowerboxProgramInner::Runtime(rt) = &mut self.inner else {
+                unreachable!()
+            };
+            return rt.run(stdin);
+        };
         // Reset the powerbox host **in place** — the box (hence the baked ctx address) is preserved,
         // only the contents change: fresh stdin/stdout/stderr and caps re-granted in the same
         // deterministic order (so the handle values the guest sees match what it saw when compiled).
-        *self.host = Host::new();
-        self.host.stdin = stdin.to_vec();
-        self.inst.grant_caps(&mut self.host, self.win);
+        **host = Host::new();
+        host.stdin = stdin.to_vec();
+        inst.grant_caps(host, *win);
         // #2113 — the run's window and main vCPU, charged to its node, and the default fuel its code
         // draws from it, as `run_powerbox`'s.
-        let window = RootWindow::fresh(&self.inst.module, temen_ir::default_reserved_log2());
-        let Some(node) = self
-            .host
-            .begin_activation(temen_interp::DEFAULT_FUEL, window)
-        else {
+        let window = RootWindow::fresh(&inst.module, temen_ir::default_reserved_log2());
+        let Some(node) = host.begin_activation(temen_interp::DEFAULT_FUEL, window) else {
             return Err(no_room_for_run());
         };
-        self.fuel.rearm(Some(Arc::new(HostNode(node))));
+        fuel.rearm(Some(Arc::new(HostNode(node))));
         // No argv/env buffer: the cached path serves the plain compute powerbox (stdin in, stdout
         // out), exactly like `run_powerbox`, which passes no args. `run_raw` seeds nothing extra.
-        // SAFETY: `self.host` is the same boxed allocation whose address was baked as `cm`'s ctx at
-        // compile time; `self.cm` is not moved during the call (we hold `&mut self`). No watchdog is
+        // SAFETY: `host` is the same boxed allocation whose address was baked as `cm`'s ctx at
+        // compile time; `cm` is not moved during the call (we hold `&mut self`). No watchdog is
         // armed, matching `run_powerbox` (as opposed to `run_powerbox_cfg` with a deadline).
-        let jr = unsafe { powerbox_run_prebuilt(&mut self.cm, &mut self.host, &[], None) };
-        self.fuel.rearm(None); // what the run drew and did not burn goes back to its node
+        let jr = unsafe { powerbox_run_prebuilt(cm, host, &[], None) };
+        fuel.rearm(None); // what the run drew and did not burn goes back to its node
         let jr = jr.map_err(|e| format!("JIT run failed: {e:?}"))?;
         // Fold a guest trap into an `Err` with its backtrace + trapping fiber, exactly as `jit_run`.
         if let JitOutcome::Trapped(kind) = jr.outcome {
             let msg = trapped_message(kind, jr.trap_fiber, &jr.backtrace);
             return Err(trap_err_with_output(
                 msg,
-                &self.host.stdout_bytes(),
-                &self.host.stderr_bytes(),
+                &host.stdout_bytes(),
+                &host.stderr_bytes(),
             ));
         }
-        let folded = outcome_from_jit(&self.inst.module.funcs[0].results, jr.outcome);
+        let folded = outcome_from_jit(&inst.module.funcs[0].results, jr.outcome);
         let outcome = match folded {
             Ok(o) => o,
             Err(e) => {
                 return Err(trap_err_with_output(
                     e,
-                    &self.host.stdout_bytes(),
-                    &self.host.stderr_bytes(),
+                    &host.stdout_bytes(),
+                    &host.stderr_bytes(),
                 ))
             }
         };
@@ -6832,9 +6859,9 @@ impl PowerboxProgram {
             // #1234: **not** `host.stdout` — the first stdio-inheriting child spawn moves this
             // host's buffer into a shared sink, so the drain has to go through the accessor or a
             // guest that sandboxed anything reads back as silent.
-            stdout: self.host.take_stdout(),
-            stderr: self.host.take_stderr(),
-            notes: self.host.take_notes(),
+            stdout: host.take_stdout(),
+            stderr: host.take_stderr(),
+            notes: host.take_notes(),
         })
     }
 }
@@ -6946,6 +6973,9 @@ pub fn run_kernel(module: &Module, args: &[i64], limits: &Limits) -> Result<Vec<
     // direct library caller can't skip the verifier. Idempotent vs an already-verified module.
     temen_verify::verify_module(module)
         .map_err(|e| format!("verification failed (fail-closed): {e:?}"))?;
+    if let Some(res) = runtime_bridge::try_run_kernel(module, args, limits) {
+        return res;
+    }
     let mut host = Host::new();
     let (outcome, _, results) =
         jit_run(module, 0, args, &mut host, limits, None, None, false, None)?;
@@ -7951,13 +7981,19 @@ impl RunConfig {
     /// `None` when neither `args` nor `env` is set. Seeded *before* the module's data segments (which
     /// live at/above `POWERBOX_ARGS_END`), so the two never overlap. The single source for the
     /// powerbox args layout (shared by `Instance::run`/`run_diff` and the `run_powerbox*` wrappers).
-    fn init_mem(&self) -> Result<Option<Vec<u8>>, String> {
+    fn args_blob(&self) -> Result<Option<Vec<u8>>, String> {
         if self.args.is_empty() && self.env.is_empty() {
             return Ok(None);
         }
         let args: Vec<&[u8]> = self.args.iter().map(|v| v.as_slice()).collect();
         let env: Vec<&[u8]> = self.env.iter().map(|v| v.as_slice()).collect();
-        let blob = build_args_blob(&args, &env)?;
+        build_args_blob(&args, &env).map(Some)
+    }
+
+    fn init_mem(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(blob) = self.args_blob()? else {
+            return Ok(None);
+        };
         // #964/#1094: every module reads its args at the guarded base — place the blob where the
         // module's own `_start` looks (`module_args_base`).
         let base = temen_ir::module_args_base() as usize;
@@ -9301,6 +9337,15 @@ impl Instance {
     /// I/O closures. The CLI's interactive mode installs a lazy stdin source and a stdout tee here
     /// (`Host::set_stdin_source` / `set_stream_tee`); an embedder can set any other per-run host
     /// policy the same way. `None` is exactly `run_with_caps`.
+    fn has_offers(&self) -> bool {
+        self.binding.as_ref().is_some_and(|b| {
+            b.imports
+                .map
+                .values()
+                .any(|c| c.offer.is_some() || c.unbound)
+        })
+    }
+
     pub fn run_with_caps_and_host(
         &self,
         backend: Backend,
@@ -9311,6 +9356,7 @@ impl Instance {
         let owned = self.window_override(config);
         let m = owned.as_ref().unwrap_or(&self.module);
         let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
+        let args_blob = config.args_blob()?;
         let init_mem = config.init_mem()?;
 
         // §3.6 behavioral parity (narrowed by I36 slice 3): a **serve-qualified** module (service
@@ -9331,8 +9377,44 @@ impl Instance {
         if matches!(backend, Backend::Bytecode) {
             host.set_workers(1);
         }
+        let has_host_setup = host_setup.is_some();
         if let Some(setup) = host_setup {
             setup(&mut host);
+        }
+        let legacy_jit_kernel =
+            has_host_setup && jit_kernel::admit(m, &host, config.jit_code.is_some()).is_ok();
+        if !legacy_jit_kernel
+            && config.jit_code.is_none()
+            && matches!(backend, Backend::Bytecode | Backend::Jit)
+        {
+            match runtime_bridge::try_run_instance(
+                backend,
+                m,
+                host,
+                &config.limits,
+                args_blob,
+                self.has_offers(),
+                false,
+            ) {
+                runtime_bridge::TryRunOutcome::Ran(Ok((outcome, mut host))) => {
+                    return Ok(Run {
+                        outcome,
+                        stdout: host.take_stdout(),
+                        stderr: host.take_stderr(),
+                        notes: host.take_notes(),
+                    });
+                }
+                runtime_bridge::TryRunOutcome::Ran(Err((e, host))) => {
+                    return Err(trap_err_with_output(
+                        e,
+                        &host.stdout_bytes(),
+                        &host.stderr_bytes(),
+                    ));
+                }
+                runtime_bridge::TryRunOutcome::Declined(returned_host) => {
+                    host = *returned_host;
+                }
+            }
         }
         let mut trap_bt: Vec<temen_interp::IrPc> = Vec::new();
         let folded = match backend {
@@ -9438,9 +9520,38 @@ impl Instance {
         let owned = self.window_override(config);
         let m = owned.as_ref().unwrap_or(&self.module);
         let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
+        let args_blob = config.args_blob()?;
         let init_mem = config.init_mem()?;
 
         let mut host = self.powerbox_host(config, win, extra_caps);
+        match runtime_bridge::try_run_instance(
+            Backend::Bytecode,
+            m,
+            host,
+            &config.limits,
+            args_blob,
+            self.has_offers(),
+            true,
+        ) {
+            runtime_bridge::TryRunOutcome::Ran(Ok((outcome, mut host))) => {
+                return Ok(Run {
+                    outcome,
+                    stdout: host.take_stdout(),
+                    stderr: host.take_stderr(),
+                    notes: host.take_notes(),
+                });
+            }
+            runtime_bridge::TryRunOutcome::Ran(Err((e, host))) => {
+                return Err(trap_err_with_output(
+                    e,
+                    &host.stdout_bytes(),
+                    &host.stderr_bytes(),
+                ));
+            }
+            runtime_bridge::TryRunOutcome::Declined(returned_host) => {
+                host = *returned_host;
+            }
+        }
         let mut fuel = config.limits.fuel();
         let cap = temen_interp::bytecode::compile_and_run_capture_over_parallel_with_host(
             m,
@@ -9889,8 +10000,17 @@ fn run_capture_on(
 /// **not** persisted yet. Exports use the convention `(i64 sp, <args…>) -> <results…>`: `call_export`
 /// supplies a fresh `sp` (the powerbox data-stack base) and appends the caller's `args`.
 pub struct Session {
-    module: Module,
     backend: Backend,
+    inner: SessionInner,
+}
+
+enum SessionInner {
+    Runtime(Box<runtime_bridge::RuntimeSession>),
+    Legacy(Box<LegacySession>),
+}
+
+struct LegacySession {
+    module: Module,
     host: Host,
     /// The persisted window image (low `REACTOR_SNAP_CAP` bytes), round-tripped each call.
     snap: Vec<u8>,
@@ -9899,29 +10019,42 @@ pub struct Session {
 }
 
 impl Session {
+    fn snap_slice(&self) -> &[u8] {
+        match &self.inner {
+            SessionInner::Runtime(rt) => rt.snap(),
+            SessionInner::Legacy(leg) => &leg.snap,
+        }
+    }
+
     /// Call exported function `name` with `args`, returning its results. The window (globals, stash,
     /// BSS) and granted capability handles persist from prior calls. `Err` on a missing export, a
     /// trap, or an `Exit`.
     pub fn call_export(&mut self, name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
-        let fidx = self
+        let SessionInner::Legacy(leg) = &mut self.inner else {
+            let SessionInner::Runtime(rt) = &mut self.inner else {
+                unreachable!()
+            };
+            return rt.call_export(name, args);
+        };
+        let fidx = leg
             .module
             .resolve_export(name)
             .ok_or_else(|| format!("no export named `{name}`"))?;
         // Reactor calling convention: export is `(i64 sp, <args…>)` — supply a fresh data-stack base
         // above the persistent globals, then the caller's args.
         let mut call_args = Vec::with_capacity(args.len() + 1);
-        call_args.push(Value::I64(self.entry_sp as i64));
+        call_args.push(Value::I64(leg.entry_sp as i64));
         call_args.extend_from_slice(args);
-        let (outcome, snap) = run_capture_on(
+        let (outcome, new_snap) = run_capture_on(
             self.backend,
-            &self.module,
+            &leg.module,
             fidx,
             &call_args,
-            &self.snap,
-            &mut self.host,
-            &self.limits,
+            &leg.snap,
+            &mut leg.host,
+            &leg.limits,
         )?;
-        self.snap = snap;
+        leg.snap = new_snap;
         match outcome {
             Outcome::Returned(v) => Ok(v),
             Outcome::Exited(code) => Err(format!("export `{name}` called Exit({code})")),
@@ -9934,11 +10067,17 @@ impl Session {
     }
     /// Bytes the guest has written to stdout across all calls so far.
     pub fn stdout(&self) -> Vec<u8> {
-        self.host.stdout_bytes()
+        match &self.inner {
+            SessionInner::Runtime(rt) => rt.stdout(),
+            SessionInner::Legacy(leg) => leg.host.stdout_bytes(),
+        }
     }
     /// Bytes the guest has written to stderr across all calls so far.
     pub fn stderr(&self) -> &[u8] {
-        &self.host.stderr
+        match &self.inner {
+            SessionInner::Runtime(rt) => rt.stderr(),
+            SessionInner::Legacy(leg) => &leg.host.stderr,
+        }
     }
 }
 
@@ -9964,12 +10103,9 @@ impl DiffSession {
         for s in &mut self.sessions {
             let backend = s.backend;
             let results = s.call_export(name, args)?;
-            let prefix = s
-                .snap
-                .get(..persist.min(s.snap.len()))
-                .unwrap_or(&[])
-                .to_vec();
-            let stdout = s.host.stdout_bytes();
+            let snap = s.snap_slice();
+            let prefix = snap.get(..persist.min(snap.len())).unwrap_or(&[]).to_vec();
+            let stdout = s.stdout();
             match &agreed {
                 None => agreed = Some((results, prefix, stdout)),
                 Some((r0, w0, o0)) => {
@@ -10022,17 +10158,41 @@ impl Instance {
         host.set_handoff(config.handoff);
         self.grant_caps(&mut host, win);
 
+        if matches!(backend, Backend::Bytecode | Backend::Jit) {
+            match runtime_bridge::RuntimeSession::try_start(
+                backend,
+                &module,
+                host,
+                &config.limits,
+                entry_sp,
+                self.has_offers(),
+            ) {
+                runtime_bridge::TryStartSession::Started(Ok(rt)) => {
+                    return Ok(Session {
+                        backend,
+                        inner: SessionInner::Runtime(rt),
+                    });
+                }
+                runtime_bridge::TryStartSession::Started(Err(e)) => return Err(e),
+                runtime_bridge::TryStartSession::Declined(returned_host) => {
+                    host = *returned_host;
+                }
+            }
+        }
+
         // Run `_start` (func 0) once: run the module's initializer against the installed import
         // bindings. Capture the resulting window image as the session's persistent state.
         let (_init, snap) =
             run_capture_on(backend, &module, 0, &[], &[], &mut host, &config.limits)?;
         Ok(Session {
-            module,
             backend,
-            host,
-            snap,
-            entry_sp,
-            limits: config.limits.clone(),
+            inner: SessionInner::Legacy(Box::new(LegacySession {
+                module,
+                host,
+                snap,
+                entry_sp,
+                limits: config.limits.clone(),
+            })),
         })
     }
 
@@ -10047,10 +10207,8 @@ impl Instance {
         // The post-`_start` persistent window must already agree across backends.
         let persist = (entry_sp as usize).min(REACTOR_SNAP_CAP);
         let prefix = |s: &Session| {
-            s.snap
-                .get(..persist.min(s.snap.len()))
-                .unwrap_or(&[])
-                .to_vec()
+            let snap = s.snap_slice();
+            snap.get(..persist.min(snap.len())).unwrap_or(&[]).to_vec()
         };
         let base = prefix(&sessions[0]);
         for s in &sessions[1..] {

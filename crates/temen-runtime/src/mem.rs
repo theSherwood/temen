@@ -36,6 +36,23 @@ impl BytecodeMem {
         reserved_log2: u8,
         initial_data: &[InitialData],
     ) -> Result<Arc<BytecodeMem>, Trap> {
+        let res_log2 = reserved_log2.max(initial_log2);
+        let reserved_bytes = 1u64
+            .checked_shl(u32::from(res_log2))
+            .ok_or(Trap::MemoryFault)?;
+        let region = Arc::new(Region::new(reserved_bytes, PAGE_SIZE));
+        Self::new_over_region(region, initial_log2, res_log2, initial_data)
+    }
+
+    /// Wrap an embedder-supplied [`temen_mem::Region`] (e.g. `browser/`'s `Region::Foreign` or
+    /// `Region::shared`) as a [`BytecodeMem`] implementing [`GuestMem`], seeding `initial_data`,
+    /// read-only segments, and the Invariant 13 `POWERBOX_NULL_GUARD`.
+    pub fn new_over_region(
+        region: Arc<Region>,
+        initial_log2: u8,
+        reserved_log2: u8,
+        initial_data: &[InitialData],
+    ) -> Result<Arc<BytecodeMem>, Trap> {
         let initial_bytes = 1u64
             .checked_shl(u32::from(initial_log2))
             .ok_or(Trap::MemoryFault)?;
@@ -43,7 +60,10 @@ impl BytecodeMem {
         let reserved_bytes = 1u64
             .checked_shl(u32::from(res_log2))
             .ok_or(Trap::MemoryFault)?;
-        let region = Arc::new(Region::new(reserved_bytes, PAGE_SIZE));
+        if region.len() < initial_bytes {
+            return Err(Trap::MemoryFault);
+        }
+        let reserved_bytes = reserved_bytes.min(region.len()).max(initial_bytes);
 
         let npages = initial_bytes.div_ceil(PAGE_SIZE) as usize;
         let mut prots = vec![PageProt::Rw; npages];

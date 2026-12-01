@@ -826,6 +826,7 @@ impl CompiledKernelModule {
             trampolines_len: self.trampolines.len(),
         };
         let saved_fiber_depth = active_fiber_depth();
+        let saved_running_depth = running_kfiber_depth();
         // SAFETY: `holder`, `setjmp_table`, `args`, `results`, `memory`, `domain_poll`, `fuel`,
         // `carrier_tls`, and `vmctx` are all pinned on the current stack frame for the guarded call.
         let faulted = unsafe {
@@ -837,9 +838,11 @@ impl CompiledKernelModule {
                 &mut vmctx as *mut KernelVmCtx,
             )
         };
-        // If a hardware `SIGSEGV`/VEH unwound across a nested `KernelFiber::resume`, trim any
-        // orphaned thread-local active-fiber frames immediately.
+        // If a hardware `SIGSEGV`/VEH unwound across a nested `KernelFiber::resume_owned`, trim any
+        // orphaned thread-local active-fiber frames and drop the orphaned `KernelFiber`s (freeing
+        // their native stacks and releasing their `Arc<dyn KernelBridge>`).
         truncate_active_fibers(saved_fiber_depth);
+        truncate_running_kfibers(saved_running_depth);
         if faulted {
             return KernelRunOutcome::Trapped(Trap::MemoryFault);
         }
@@ -1015,6 +1018,15 @@ struct ActiveFiberFrame {
 std::thread_local! {
     static ACTIVE_FIBERS: core::cell::RefCell<Vec<ActiveFiberFrame>> =
         const { core::cell::RefCell::new(Vec::new()) };
+    /// Running [`KernelFiber`]s owned across [`KernelFiber::resume_owned`] on this Carrier OS
+    /// thread. Each entry is boxed for stable heap address across nested resumes (a nested
+    /// `cont.resume` may grow the `Vec` while the outer frame holds a pointer to its entry). If a
+    /// hardware `SIGSEGV`/VEH `siglongjmp`s out of a fiber straight back to
+    /// [`CompiledKernelModule::run_entry_ex`], `truncate_running_kfibers` drops every orphaned
+    /// `KernelFiber` (freeing its native stack and releasing its `Arc<dyn KernelBridge>`).
+    #[allow(clippy::vec_box)]
+    static RUNNING_KFIBERS: core::cell::RefCell<Vec<Box<KernelFiber>>> =
+        const { core::cell::RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -1034,6 +1046,38 @@ fn truncate_active_fibers(depth: usize) {
     #[cfg(fiber_rt)]
     {
         ACTIVE_FIBERS.with(|s| s.borrow_mut().truncate(depth));
+    }
+    #[cfg(not(fiber_rt))]
+    {
+        let _ = depth;
+    }
+}
+
+#[inline]
+fn running_kfiber_depth() -> usize {
+    #[cfg(fiber_rt)]
+    {
+        RUNNING_KFIBERS.with(|s| s.borrow().len())
+    }
+    #[cfg(not(fiber_rt))]
+    {
+        0
+    }
+}
+
+#[inline]
+fn truncate_running_kfibers(depth: usize) {
+    #[cfg(fiber_rt)]
+    {
+        let orphaned: Vec<Box<KernelFiber>> = RUNNING_KFIBERS.with(|s| {
+            let mut v = s.borrow_mut();
+            if v.len() > depth {
+                v.drain(depth..).collect()
+            } else {
+                Vec::new()
+            }
+        });
+        drop(orphaned);
     }
     #[cfg(not(fiber_rt))]
     {
@@ -1346,6 +1390,32 @@ impl KernelFiber {
             }
         }
     }
+
+    /// Resume `self` while stashing its ownership in the Carrier's thread-local
+    /// `RUNNING_KFIBERS` stack so a hardware `SIGSEGV`/VEH `siglongjmp` unwinding past the
+    /// caller's stack frame still drops `self` cleanly in [`CompiledKernelModule::run_entry_ex`].
+    pub fn resume_owned(
+        self,
+        val: i64,
+        fuel: &mut FuelCell,
+        carrier_tls: &mut i64,
+    ) -> (Option<KernelFiber>, KernelFiberStep) {
+        let mut boxed = Box::new(self);
+        let ptr: *mut KernelFiber = &mut *boxed;
+        RUNNING_KFIBERS.with(|s| s.borrow_mut().push(boxed));
+        // SAFETY: `boxed` lives on the heap inside `RUNNING_KFIBERS` at a stable address for the
+        // entire call (nested resumes may grow the `Vec`, not move the boxed `KernelFiber`), and
+        // `Domain::claim_fiber_resume` guarantees exclusive single-Carrier access.
+        let step = unsafe { (*ptr).resume(val, fuel, carrier_tls) };
+        let boxed = RUNNING_KFIBERS.with(|s| s.borrow_mut().pop());
+        match step {
+            KernelFiberStep::Suspended(_) | KernelFiberStep::Parked => (boxed.map(|b| *b), step),
+            KernelFiberStep::Complete(_) | KernelFiberStep::Trapped(_) => {
+                drop(boxed);
+                (None, step)
+            }
+        }
+    }
 }
 
 #[cfg(not(fiber_rt))]
@@ -1373,6 +1443,15 @@ impl KernelFiber {
         _carrier_tls: &mut i64,
     ) -> KernelFiberStep {
         KernelFiberStep::Trapped(Trap::FiberFault)
+    }
+
+    pub fn resume_owned(
+        self,
+        _val: i64,
+        _fuel: &mut FuelCell,
+        _carrier_tls: &mut i64,
+    ) -> (Option<KernelFiber>, KernelFiberStep) {
+        (None, KernelFiberStep::Trapped(Trap::FiberFault))
     }
 }
 

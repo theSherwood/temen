@@ -2,9 +2,9 @@
 //! its `temen-encode` binary form under `corpus/`, and (2) computes the **native** bytecode-engine
 //! result for a set of args — the ground truth `corpus.mjs` checks the wasm `temen_run` against.
 //!
-//! The native run here uses the *exact same* `bytecode::compile_and_run` the wasm entry calls, so a
-//! mismatch isolates a wasm-compilation / sandbox effect (not an engine difference). The repo
-//! already gates the bytecode engine against the tree-walker oracle (`bytecode_diff.rs`); this gates
+//! The native run here uses the *exact same* `temen_browser::run_exec` (`temen-runtime`) the wasm
+//! entry calls, so a mismatch isolates a wasm-compilation / sandbox effect (not an engine
+//! difference). The repo already gates `temen-runtime` against the tree-walker oracle; this gates
 //! the *wasm build of it* against the native build.
 //!
 //! Status codes mirror `lib.rs`: 0 OK · 2 UNSUPPORTED (`None`) · 3 TRAP (`Err`) · 4 BAD_RESULT.
@@ -13,13 +13,13 @@ use std::io::Write;
 
 use temen_browser::{
     capture_exec, durable_run, dynlink_exec, instantiate_exec, jit_exec, powerbox_exec,
-    reflect_exec, region_exec, STATUS_OK, STATUS_TRAP,
+    reflect_exec, region_exec, run_exec, STATUS_OK, STATUS_TRAP,
 };
 use temen_durable::{
     init_durable_window, transform_module, write_state, STATE_NORMAL, STATE_REWINDING,
     STATE_UNWINDING,
 };
-use temen_interp::{bytecode, Host, Value};
+use temen_interp::{Host, Value};
 
 // Three op-family kernels lifted verbatim from `crates/temen/tests/bytecode_diff.rs` (known parseable
 // and engine-supported), plus a divide-by-zero trap kernel.
@@ -897,7 +897,7 @@ block 0 (vsp: i64, varg: i64) {
 const FIB_FORGED: &str = r#"
 func () -> (i64) {
 block 0 () {
-  v0 = i32.const 99
+  v0 = i64.const 99
   v1 = i64.const 5
   v2, v3 = cont.resume v0 v1
   return v3
@@ -1911,8 +1911,9 @@ block 2 (v5: i64, v6: i64) {
 const TAIL_INDIRECT: &str = r#"
 func (i64) -> (i64) {
 block 0 (v0: i64) {
+  vi = i32.wrap_i64 v0
   v1 = i64.const 5
-  return_call.dyn (i64) -> (i64) v0 (v1)
+  return_call.dyn (i64) -> (i64) vi (v1)
   }
 }
 func (i64) -> (i64) {
@@ -2084,15 +2085,14 @@ const FLOAT_ARGS: &[i64] = &[
     0x0000000000000001u64 as i64, // smallest subnormal
 ];
 
-// Fail-closed UNSUPPORTED path: a module the bytecode engine rejects (`compile_module → None`) —
-// `fuel.remaining` (self op 13, `4294967295` = `CAP_SELF_TYPE_ID`) is serviced by the tree-walker
-// alone, so the whole module declines, and `temen_run` must return STATUS_UNSUPPORTED, matching
-// native.
+// Fail-closed UNSUPPORTED / reject path: an encodable module that `temen_runtime::compile_bytecode`
+// rejects (`verify_module` refuses `i64.load` without a declared `memory`), so `temen_run` must
+// fail closed with `STATUS_UNSUPPORTED`, matching native.
 const UNSUP: &str = r#"
 func () -> (i64) {
 block 0 () {
-  v0 = i32.const 0
-  v1 = call.cap 4294967295 13 () -> (i64) v0 ()
+  v0 = i64.const 0
+  v1 = i64.load v0
   return v1
   }
 }
@@ -2102,15 +2102,7 @@ block 0 () {
 const ARGS: &[i64] = &[0, 1, 2, 5, 64, 1000, -1, -1000, 100_000];
 
 fn native(m: &temen_ir::Module, args: &[Value]) -> (i32, i64) {
-    let mut fuel = u64::MAX;
-    match bytecode::compile_and_run(m, 0, args, &mut fuel) {
-        None => (2, 0),
-        Some(Err(_)) => (3, 0),
-        Some(Ok(vals)) => match vals.first() {
-            Some(Value::I64(x)) => (0, *x),
-            _ => (4, 0),
-        },
-    }
+    run_exec(m, args)
 }
 
 /// Encode a text module to `corpus/<name>.temenc` and return the parsed module + file path.

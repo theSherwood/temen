@@ -85,20 +85,30 @@ impl FutexStripes {
     }
 }
 
+struct WaitSlotState {
+    reason: Option<WakeReason>,
+    /// Optional domain untimed-blocked-carrier counter decremented inside `wake()` before `wake()`
+    /// returns to the notifier, enabling race-free last-sleeper deadlock detection.
+    untimed_carrier: Option<Arc<AtomicU64>>,
+}
+
 /// Per-park synchronization cell shared between a parked waiter and its notifier.
 ///
 /// For a blocking Carrier (`Root` / `Thread` / `ServeHandler`), the Carrier waits on `cv` until
 /// `reason` becomes `Some(...)`. For a `GuestFiber` or cooperative Carrier, the caller polls
 /// `take_reason()` or registers an optional wake callback (via the runtime's runnable queue).
 pub struct WaitSlot {
-    state: Mutex<Option<WakeReason>>,
+    state: Mutex<WaitSlotState>,
     cv: Condvar,
 }
 
 impl WaitSlot {
     pub fn new() -> Arc<WaitSlot> {
         Arc::new(WaitSlot {
-            state: Mutex::new(None),
+            state: Mutex::new(WaitSlotState {
+                reason: None,
+                untimed_carrier: None,
+            }),
             cv: Condvar::new(),
         })
     }
@@ -106,26 +116,52 @@ impl WaitSlot {
     /// Deliver `reason` once. Returns `true` if this call performed the wake (first writer wins).
     pub fn wake(&self, reason: WakeReason) -> bool {
         let mut g = lock_unpoisoned(&self.state);
-        if g.is_some() {
+        if g.reason.is_some() {
             return false;
         }
-        *g = Some(reason);
+        g.reason = Some(reason);
+        if let Some(counter) = g.untimed_carrier.take() {
+            counter.fetch_sub(1, Ordering::SeqCst);
+        }
         self.cv.notify_one();
         true
     }
 
+    /// Attach an untimed blocking carrier counter to this slot if not yet woken.
+    /// Returns `Some(new_count)` if attached, or `None` if the slot was already woken.
+    pub fn attach_untimed_carrier(&self, counter: &Arc<AtomicU64>) -> Option<u64> {
+        let mut g = lock_unpoisoned(&self.state);
+        if g.reason.is_some() {
+            return None;
+        }
+        if g.untimed_carrier.is_some() {
+            return Some(counter.load(Ordering::SeqCst));
+        }
+        g.untimed_carrier = Some(Arc::clone(counter));
+        Some(counter.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    /// Detach any still-attached untimed carrier counter (idempotent; no-op if `wake()` already
+    /// decremented it).
+    pub fn detach_untimed_carrier(&self) {
+        let mut g = lock_unpoisoned(&self.state);
+        if let Some(counter) = g.untimed_carrier.take() {
+            counter.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     /// Non-blocking check for whether this slot has already been woken.
     pub fn poll(&self) -> Option<WakeReason> {
-        *lock_unpoisoned(&self.state)
+        lock_unpoisoned(&self.state).reason
     }
 
     /// Block the current OS thread until woken (used by Parallel Carrier for non-fiber contexts).
     pub fn wait_blocking(&self) -> WakeReason {
         let mut g = lock_unpoisoned(&self.state);
-        while g.is_none() {
+        while g.reason.is_none() {
             g = wait_unpoisoned(&self.cv, g);
         }
-        g.unwrap()
+        g.reason.unwrap()
     }
 
     /// Block the current OS thread until woken or `timeout` elapses (real builds only).
@@ -134,7 +170,7 @@ impl WaitSlot {
         let deadline = std::time::Instant::now() + timeout;
         let mut g = lock_unpoisoned(&self.state);
         loop {
-            if let Some(r) = *g {
+            if let Some(r) = g.reason {
                 return Some(r);
             }
             let now = std::time::Instant::now();
@@ -143,7 +179,7 @@ impl WaitSlot {
             }
             let (ng, timed_out) = crate::sync::wait_timeout_unpoisoned(&self.cv, g, deadline - now);
             g = ng;
-            if let Some(r) = *g {
+            if let Some(r) = g.reason {
                 return Some(r);
             }
             if timed_out {

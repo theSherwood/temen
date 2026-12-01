@@ -51,6 +51,10 @@ callprof = ["temen-interp/callprof"]
 
 [dependencies]
 temen-interp = { path = "../crates/temen-interp" }
+temen-kernel = { path = "../crates/temen-kernel" }
+# Stage 2e (#3204): unified runtime (bytecode engine + kernel scheduler, wasm32/wasm64-clean,
+# `#![forbid(unsafe_code)]`, Cranelift disabled via `default-features = false`).
+temen-runtime = { path = "../crates/temen-runtime", default-features = false }
 # `Region::Foreign` + the substrate differential (#1284): the browser fills the `ForeignOps` table with
 # the `temen_host.foreign_*` JS imports and self-tests it in real Chromium.
 temen-mem    = { path = "../crates/temen-mem" }

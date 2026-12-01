@@ -13,13 +13,14 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 mod cranelift;
 pub mod debug;
 pub mod driver;
 pub mod durable;
 pub mod mem;
 pub mod powerbox;
+pub mod std_caps;
 
 use std::sync::Arc;
 use temen_bytecode::{compile_module, Code, CompileError};
@@ -33,10 +34,11 @@ use temen_verify::{verify_module, VerifyError};
 pub use debug::{
     CapTape, CapTapeRecord, DebugStop, DebugThreadInfo, RuntimeDebugSession, SchedTape,
 };
-pub use driver::{DomainWorld, RunOutput};
+pub use driver::{CoopPump, DomainSession, DomainWorld, PumpStep, RunOutput};
 pub use durable::{module_digest, thaw, thaw_with_args, BackedMapping};
 pub use mem::BytecodeMem;
 pub use powerbox::{GrantKind, InitialGrant, OfferPolicy, Runtime};
+pub use std_caps::{CapRouter, StdPowerbox};
 pub use temen_kernel;
 pub use temen_kernel::{GuestMem, PageProt, PageRun};
 pub use temen_snapshot::runtime::{RuntimeArtifact, RuntimeSnapshotError};
@@ -45,7 +47,7 @@ pub use temen_snapshot::runtime::{RuntimeArtifact, RuntimeSnapshotError};
 #[derive(Clone)]
 pub enum Engine {
     Bytecode(Arc<Code>),
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     Cranelift(Arc<temen_jit::kernel_engine::CompiledKernelModule>),
 }
 
@@ -54,7 +56,7 @@ impl Engine {
     pub fn shadow(&self) -> Option<temen_ir::durable_abi::ShadowArena> {
         match self {
             Engine::Bytecode(c) => c.shadow,
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => c.shadow,
         }
     }
@@ -64,14 +66,14 @@ impl Engine {
     pub fn elf_object(&self) -> Vec<u8> {
         match self {
             Engine::Bytecode(_) => Vec::new(),
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => c.elf_object(),
         }
     }
 
     /// Register `Engine::Cranelift` JIT code + DWARF with gdb/lldb via the GDB JIT interface
     /// (`#3203`). Unregisters cleanly when the returned guard is dropped.
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub fn register_with_gdb(&self) -> Option<temen_jit::gdb::GdbRegistration> {
         match self {
             Engine::Bytecode(_) => None,
@@ -86,7 +88,7 @@ pub enum RunMode {
     /// Single-threaded cooperative round-robin Carrier (works identically on native and wasm64).
     Cooperative,
     /// Multi-threaded 1:1 OS-thread Carriers for `thread.spawn` sharing one `Domain` & `WaitIndex`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     Parallel,
 }
 
@@ -206,6 +208,14 @@ pub trait CapHandler: Send + Sync {
     fn still_waiting(&self, _key: temen_kernel::WaitKey) -> bool {
         true
     }
+
+    /// Returns `true` when this [`CapHandler`] owns an external embedder powerbox / import table
+    /// (e.g. `temen-run`'s Stage 2e cutover bridge), delegating `CAP_IMPORT_TYPE_ID` /
+    /// `CAP_SELF_TYPE_ID` / `CAP_DYN_TYPE_ID` / `CAP_IMPORT_ATTACH_TYPE_ID` directly to
+    /// [`Self::call_ex`]. Defaults to `false` (strict fail-closed `Powerbox` binding).
+    fn handles_external_powerbox(&self) -> bool {
+        false
+    }
 }
 
 /// Default capability handler when no capabilities are granted: fails closed with `CapFault`.
@@ -240,9 +250,23 @@ pub struct RunConfig {
     pub quantum: u32,
     /// Execution Carrier mode (`Cooperative` or `Parallel`).
     pub mode: RunMode,
+    /// Optional window size override (`log2` bytes) replacing the module's declared `memory.size_log2`.
+    pub memory_size_log2: Option<u8>,
     /// Optional virtual-address reservation ceiling (`log2` bytes, `>= module.memory.size_log2`)
     /// so capabilities can extend guest memory via [`GuestMem::grow`].
     pub reserved_size_log2: Option<u8>,
+    /// Optional low-window initial memory prefix seeded before entry (after `initial_data`, skipping
+    /// the NULL guard page).
+    pub init_mem: Option<Vec<u8>>,
+    /// Optional §3e packed `argv`/`envp` blob seeded at `temen_ir::module_args_base()` before root
+    /// entry.
+    pub args_blob: Option<Vec<u8>>,
+    /// Optional pre-allocated [`temen_mem::Region`] (e.g. `browser/` `Region::Foreign` or
+    /// `Region::shared`) mounted directly as the backing window for `Engine::Bytecode`.
+    pub external_region: Option<Arc<temen_mem::Region>>,
+    /// Optional wall-clock deadline enforced via `DomainControl::kill()` on native targets.
+    #[cfg(not(target_family = "wasm"))]
+    pub deadline: Option<std::time::Duration>,
     /// 4 OS-neutral lifecycle hooks (default: [`NoopLifecycleHooks`]).
     pub hooks: Arc<dyn LifecycleHooks>,
     /// Capability handler for `call.cap` (default: [`NoopCapHandler`]).
@@ -269,7 +293,13 @@ impl Default for RunConfig {
             fuel_chunk: 4096,
             quantum: 256,
             mode: RunMode::Cooperative,
+            memory_size_log2: None,
             reserved_size_log2: None,
+            init_mem: None,
+            args_blob: None,
+            external_region: None,
+            #[cfg(not(target_family = "wasm"))]
+            deadline: None,
             hooks: Arc::new(NoopLifecycleHooks),
             caps: Arc::new(NoopCapHandler),
             initial_grants: Vec::new(),
@@ -285,7 +315,7 @@ impl Default for RunConfig {
 pub enum BuildError {
     Verify(VerifyError),
     Compile(CompileError),
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     Cranelift(temen_jit::kernel_engine::KernelCompileError),
 }
 
@@ -294,7 +324,7 @@ impl std::fmt::Display for BuildError {
         match self {
             BuildError::Verify(e) => write!(f, "verify error: {e:?}"),
             BuildError::Compile(e) => write!(f, "compile error: {e}"),
-            #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             BuildError::Cranelift(e) => write!(f, "cranelift compile error: {e}"),
         }
     }
@@ -311,13 +341,13 @@ pub fn compile_bytecode(module: &Module) -> Result<Engine, BuildError> {
 
 /// Verify `module` and compile it to `Engine::Cranelift` with default entry-hoisted
 /// `BoundMode::DynamicVmCtx` (Stage 1d `#3197`, Stage 4 PIC-ready).
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub fn compile_cranelift(module: &Module) -> Result<Engine, BuildError> {
     compile_cranelift_with_mode(module, temen_jit::kernel_engine::BoundMode::DynamicVmCtx)
 }
 
 /// Verify `module` and compile it to `Engine::Cranelift` with an explicit [`BoundMode`].
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub fn compile_cranelift_with_mode(
     module: &Module,
     mode: temen_jit::kernel_engine::BoundMode,
@@ -345,7 +375,7 @@ pub fn run_module(
 }
 
 /// Verify, compile to `Engine::Cranelift`, and run `entry_func(args)` with `cfg`.
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub fn run_cranelift(
     module: &Module,
     entry_func: u32,

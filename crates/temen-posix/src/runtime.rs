@@ -843,7 +843,11 @@ impl Posix {
     /// the root domain's [`DomainControl`] wiring, and `external_wake` when a terminal is active.
     pub fn configure_run(&self, cfg: &mut RunConfig) {
         cfg.hooks = self.runtime_hooks();
-        cfg.caps = self.runtime_cap_handler();
+        let prev_caps = Arc::clone(&cfg.caps);
+        let mut router = temen_runtime::CapRouter::new();
+        router.route_handle(cap_id::HOST_PROC, 0, self.runtime_cap_handler());
+        router.with_fallback(prev_caps);
+        cfg.caps = Arc::new(router);
         let vtable = Arc::new(px_vtable());
         cfg.initial_grants.push(InitialGrant {
             name: "posix".to_string(),
