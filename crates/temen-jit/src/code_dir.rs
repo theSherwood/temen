@@ -708,10 +708,12 @@ mod tests {
                 .expect("module");
             let ids = crate::declare_all_funcs(&mut jit, &m.funcs).expect("declare");
             let guest = crate::validate::Guest {
+                abi: crate::validate::Abi::Legacy,
                 window: None,
                 table: 1,
                 types: &[],
                 own: &[0],
+                type_hashes: &[],
             };
             let res = poisoned
                 .replay(

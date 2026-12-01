@@ -148,10 +148,12 @@ impl Code {
     /// What the machine-code validator checks the module's code against.
     pub(crate) fn guest(&self) -> validate::Guest<'_> {
         validate::Guest {
+            abi: validate::Abi::Legacy,
             window: self.window,
             table: self.table,
             types: &self.type_contracts,
             own: &self.own,
+            type_hashes: &[],
         }
     }
 

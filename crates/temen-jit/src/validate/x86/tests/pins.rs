@@ -65,6 +65,7 @@ fn index_spill(store: &[u8], load: &[u8]) -> Vec<Finding> {
 /// The module of CVE-2023-26489: wasm's 32-bit window, a 4 GiB reservation with its guard at 2^32,
 /// where a 33-bit index escapes.
 const G4: Guest<'static> = Guest {
+    abi: Abi::Legacy,
     window: Some(WindowLayout {
         mask: 0xFFFF_FFFF,
         guard_offset: 1 << 32,
@@ -73,6 +74,7 @@ const G4: Guest<'static> = Guest {
     table: 0,
     types: &[],
     own: &[],
+    type_hashes: &[],
 };
 
 /// A callee that takes the context in its second argument register (rsi): a host function.
