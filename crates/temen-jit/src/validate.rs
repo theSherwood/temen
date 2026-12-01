@@ -819,6 +819,10 @@ pub(crate) mod x86 {
         regs: [Fact; 16],
         slots: Vec<Slot>,
         copies: [Option<CopyOf>; 16],
+        /// Cross-block affine slot-to-slot ties `(dst, src, disp)` (`src < dst`), meaning
+        /// `slot[dst] == slot[src] + disp` (when Cranelift spills both a base and an offset index
+        /// across a block boundary). Sorted by `dst` so `src` is always resolved first.
+        slot_copies: Vec<(i16, i16, i32)>,
         checked: bool,
     }
 
@@ -830,6 +834,7 @@ pub(crate) mod x86 {
                 regs: [Fact::Unknown; 16],
                 slots: Vec::new(),
                 copies: [None; 16],
+                slot_copies: Vec::new(),
                 checked: false,
             }
         }
@@ -856,6 +861,7 @@ pub(crate) mod x86 {
                     fact: Fact::RetAddr,
                 }],
                 copies: [None; 16],
+                slot_copies: Vec::new(),
                 checked: false,
             }
         }
@@ -874,19 +880,55 @@ pub(crate) mod x86 {
                     slots.push(Slot { off: s.off, fact });
                 }
             }
-            // A register stays tied to a slot only if it is tied to that slot on both paths.
-            let copies = std::array::from_fn(|r| {
-                (self.copies[r] == other.copies[r])
-                    .then_some(self.copies[r])
-                    .flatten()
+            // A register stays tied if both paths imply the same tie — including when one path
+            // names an equivalent slot via `slot_copies` (`slot[a] == slot[b] + k`).
+            let copies = std::array::from_fn(|r| match (self.copies[r], other.copies[r]) {
+                (a, b) if a == b => a,
+                (Some(CopyOf::Slot(o, d)), _) if other.reg_slot_disp(r, o) == Some(d) => {
+                    Some(CopyOf::Slot(o, d))
+                }
+                (_, Some(CopyOf::Slot(o, d))) if self.reg_slot_disp(r, o) == Some(d) => {
+                    Some(CopyOf::Slot(o, d))
+                }
+                _ => None,
             });
+            // A slot-to-slot tie survives only if both paths carry the identical tie.
+            let slot_copies = self
+                .slot_copies
+                .iter()
+                .copied()
+                .filter(|t| other.slot_copies.contains(t))
+                .collect();
             // The check dominates a point only if it dominates on both incoming paths.
             State {
                 regs,
                 slots,
                 copies,
+                slot_copies,
                 checked: self.checked && other.checked,
             }
+        }
+        /// Canonical `(root_slot, offset)` for `o` under `self.slot_copies`, such that
+        /// `slot[o] == slot[root_slot] + offset`.
+        fn slot_root(&self, o: i16) -> (i16, i32) {
+            match self.slot_copies.iter().find(|&&(dst, _, _)| dst == o) {
+                Some(&(_, src, disp)) if src < o => (src, disp),
+                _ => (o, 0),
+            }
+        }
+        /// If `self` proves `reg[r] == slot[target] + disp`, return `Some(disp)`.
+        fn reg_slot_disp(&self, r: usize, target: i16) -> Option<i32> {
+            let CopyOf::Slot(o, d) = self.copies[r]? else {
+                return None;
+            };
+            if o == target {
+                return Some(d);
+            }
+            let (r1, d1) = self.slot_root(o);
+            let (r2, d2) = self.slot_root(target);
+            (r1 == r2)
+                .then(|| d.checked_add(d1)?.checked_sub(d2))
+                .flatten()
         }
         /// The fact spilled to the 8-byte slot at `off`, or `Unknown` if no slot is tracked there.
         fn slot_get(&self, off: i64) -> Fact {
@@ -965,12 +1007,20 @@ pub(crate) mod x86 {
                 .slots
                 .iter()
                 .all(|s| out.slot_get(s.off).meet(s.fact) == s.fact)
-            // A register-slot tie, like `checked`, may be asserted only where the out-state has it.
+            // A register tie, like `checked`, may be asserted only where the out-state implies it.
             && inn
                 .copies
                 .iter()
-                .zip(&out.copies)
-                .all(|(i, o)| i.is_none() || i == o)
+                .enumerate()
+                .all(|(r, i)| match *i {
+                    None => true,
+                    Some(CopyOf::Slot(o, d)) => out.reg_slot_disp(r, o) == Some(d),
+                    Some(c) => out.copies[r] == Some(c),
+                })
+            && inn
+                .slot_copies
+                .iter()
+                .all(|t| out.slot_copies.contains(t))
             // `checked` is a fact too: a proposal may assert it only where the out-state has it.
             && (!inn.checked || out.checked)
     }
@@ -2054,6 +2104,38 @@ pub(crate) mod x86 {
         // both of one source). Each expression gets one id, so two instructions computing it share a
         // symbolic value and are a known constant apart, which the `cmov` rule then confines (#2858).
         let mut vn: Vec<(Vn, u32)> = Vec::new();
+        // Cross-block slot-to-slot affine ties (`slot[dst] == slot[src] + disp`, `src < dst`):
+        // seed `slot_vals` before register ties so both share the same symbolic id.
+        for &(dst, src, disp) in &state.slot_copies {
+            if src >= dst {
+                continue;
+            }
+            let (dst, src, disp) = (i64::from(dst), i64::from(src), i64::from(disp));
+            if slot_vals.iter().any(|&(o, _)| o == dst) {
+                continue;
+            }
+            let base = match slot_vals.iter().find(|&&(o, _)| o == src) {
+                Some(&(_, s)) => s,
+                None => {
+                    let s = Sym {
+                        id: next_id,
+                        off: 0,
+                    };
+                    next_id += 1;
+                    slot_vals.push((src, s));
+                    s
+                }
+            };
+            if let Some(total) = base.off.checked_add(disp) {
+                slot_vals.push((
+                    dst,
+                    Sym {
+                        id: base.id,
+                        off: total,
+                    },
+                ));
+            }
+        }
         // The identity the in-state carries across the edge (`State::copies`): a register tied to
         // `Slot(off, disp)` holds `slot[off] + disp`; one tied to `Reg(base, disp)` (`base < r`)
         // holds `sym[base] + disp`. Iterating `r` in ascending order guarantees `sym[base]` is
@@ -2727,24 +2809,33 @@ pub(crate) mod x86 {
                 sc_cmp = false;
             }
         }
-        // Carry the identity out: prefer a tie to a frame slot (`slot[o] + disp`); otherwise tie to
-        // the lowest-numbered register `base < r` sharing the same symbolic id (`reg[base] + disp`).
+        // Carry the identity out: prefer a register's incoming slot representative (when still valid)
+        // so extra spills or `slot_copies` inside a loop never flip a register's tie across a meet;
+        // otherwise pick any matching frame slot, or the lowest-numbered register `base < r`.
+        let in_copies = state.copies;
         state.copies = std::array::from_fn(|r| {
             let sr = sym[r];
-            slot_vals
-                .iter()
-                .find_map(|&(o, s)| {
-                    (s.id == sr.id)
-                        .then(|| {
-                            let off = i16::try_from(o).ok()?;
-                            let disp = sr
-                                .off
-                                .checked_sub(s.off)
-                                .and_then(|d| i32::try_from(d).ok())?;
-                            Some(CopyOf::Slot(off, disp))
-                        })
-                        .flatten()
+            let tie_slot = |o: i64, s: Sym| {
+                (s.id == sr.id)
+                    .then(|| {
+                        let off = i16::try_from(o).ok()?;
+                        let disp = sr
+                            .off
+                            .checked_sub(s.off)
+                            .and_then(|d| i32::try_from(d).ok())?;
+                        Some(CopyOf::Slot(off, disp))
+                    })
+                    .flatten()
+            };
+            in_copies[r]
+                .and_then(|c| match c {
+                    CopyOf::Slot(prev_o, _) => slot_vals
+                        .iter()
+                        .find(|&&(o, _)| o == i64::from(prev_o))
+                        .and_then(|&(o, s)| tie_slot(o, s)),
+                    CopyOf::Reg(..) => None,
                 })
+                .or_else(|| slot_vals.iter().find_map(|&(o, s)| tie_slot(o, s)))
                 .or_else(|| {
                     (0..r).find_map(|base| {
                         let sb = sym[base];
@@ -2760,6 +2851,27 @@ pub(crate) mod x86 {
                     })
                 })
         });
+        let mut sorted_slots = slot_vals;
+        sorted_slots.sort_by_key(|&(o, _)| o);
+        state.slot_copies = sorted_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(o, sd))| {
+                let dst = i16::try_from(o).ok()?;
+                sorted_slots[..idx].iter().find_map(|&(bo, sb)| {
+                    (sb.id == sd.id && bo < o)
+                        .then(|| {
+                            let src = i16::try_from(bo).ok()?;
+                            let disp = sd
+                                .off
+                                .checked_sub(sb.off)
+                                .and_then(|d| i32::try_from(d).ok())?;
+                            Some((dst, src, disp))
+                        })
+                        .flatten()
+                })
+            })
+            .collect();
         // Two terminating branches refine one out-edge.
         let mut taken = state.clone();
         let mut fall = state;
@@ -8451,6 +8563,69 @@ pub(crate) mod x86 {
             assert!(
                 f.is_empty(),
                 "cross-block affine reg copy was rejected: {f:?}"
+            );
+        }
+
+        /// Cross-block affine slot-to-slot tie (`State::slot_copies`): block 0 spills a base into
+        /// `[rsp]` and `base + 0x20` into `[rsp + 8]`, then overwrites the live registers; block 1
+        /// reloads both slots for D63 (`cmp [rsp + 8], bound; cmova ([rsp] + 0x38), guard`).
+        /// Also verifies that clobbering `[rsp + 8]` breaks the tie and rejects the access.
+        #[test]
+        fn cross_block_affine_slot_copy_ties_d63() {
+            // Block 0:
+            //   sub rsp, 0x18
+            //   mov [rsp], r8
+            //   lea r9, [r8 + 0x20]
+            //   mov [rsp + 8], r9
+            //   xor r8d, r8d; xor r9d, r9d
+            //   test r10, r10; jne block1
+            //   add rsp, 0x18; ret
+            // Block 1:
+            //   mov rax, [rsp]
+            //   add rax, 0x38
+            //   mov r8, [rsp + 8]
+            //   movabs r11, 0x20_0000_0000
+            //   cmp r8, 0x1000
+            //   cmova rax, r11
+            //   mov eax, [rdi + rax]
+            //   add rsp, 0x18; ret
+            let bytes = [
+                0x48, 0x83, 0xec, 0x18, // sub rsp, 0x18
+                0x4c, 0x89, 0x04, 0x24, // mov [rsp], r8
+                0x4d, 0x8d, 0x48, 0x20, // lea r9, [r8 + 0x20]
+                0x4c, 0x89, 0x4c, 0x24, 0x08, // mov [rsp + 8], r9
+                0x45, 0x31, 0xc0, // xor r8d, r8d
+                0x45, 0x31, 0xc9, // xor r9d, r9d
+                0x4d, 0x85, 0xd2, // test r10, r10
+                0x75, 0x05, // jne +5 (to block 1)
+                0x48, 0x83, 0xc4, 0x18, // add rsp, 0x18
+                0xc3, // ret
+                // block 1:
+                0x48, 0x8b, 0x04, 0x24, // mov rax, [rsp]
+                0x48, 0x83, 0xc0, 0x38, // add rax, 0x38
+                0x4c, 0x8b, 0x44, 0x24, 0x08, // mov r8, [rsp + 8]
+                0x49, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
+                0x00, // movabs r11, 0x20_0000_0000
+                0x49, 0x81, 0xf8, 0x00, 0x10, 0x00, 0x00, // cmp r8, 0x1000
+                0x49, 0x0f, 0x47, 0xc3, // cmova rax, r11
+                0x8b, 0x04, 0x07, // mov eax, [rdi + rax]
+                0x48, 0x83, 0xc4, 0x18, // add rsp, 0x18
+                0xc3, // ret
+            ];
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "cross-block affine slot copy was rejected: {f:?}"
+            );
+
+            // Soundness: if `[rsp + 8]` stores an unrelated register (`r10`) instead of `r9`, the
+            // two slots share no symbolic id and the window access must be rejected.
+            let mut bad = bytes;
+            bad[14] = 0x54; // mov [rsp + 8], r10 (ModRM reg = 2 instead of 1)
+            let f = check(&bad, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "unconfined index"),
+                "unrelated slot pair was erroneously accepted: {f:?}"
             );
         }
     }
