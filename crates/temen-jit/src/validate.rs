@@ -802,18 +802,36 @@ pub(crate) mod x86 {
     /// whether the prologue's stack-overflow check (`emit_stack_check`, I5) has run on every path
     /// here. `checked` starts false, is set on the safe edge of the recognized check, and meets by
     /// AND, so it holds only where the check dominates — the condition a `call` is required to meet.
-    /// A cross-block symbolic identity carried in [`State::copies`]: either a frame slot plus a
-    /// constant displacement (`slot[off] + disp`), or a lower-numbered register plus a constant
-    /// displacement (`reg[base] + disp`, with `base < r` so ties are acyclic).
+    /// A live location at a block boundary that a cross-block affine identity can refer to.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum Atom {
+        Slot(i16),
+        Reg(u8),
+    }
+
+    /// A cross-block symbolic identity carried in [`State::copies`]:
+    /// - `Slot(off, disp)`: `slot[off] + disp`
+    /// - `Reg(base, disp)`: `reg[base] + disp` (`base < r` so ties are acyclic)
+    /// - `Lin { base, index, scale, disp }`: `base + index * scale + disp` (`scale` in `{1, 2, 4, 8}`,
+    ///   with `base` and `index` non-`Lin` live locations; for `scale == 1`, `base <= index`
+    ///   canonically), so a hoisted `[b + i*s]` compared by D63 stays tied across block splits to a
+    ///   later rematerialized `[b + i*s + d]`.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum CopyOf {
         Slot(i16, i32),
         Reg(u8, i32),
+        Lin {
+            base: Option<Atom>,
+            index: Atom,
+            scale: u8,
+            disp: i32,
+        },
     }
 
-    /// `copies[r]` records a cross-block affine identity for register `r` — either `slot[off] + disp`
-    /// or `reg[base] + disp` (`base < r`) — so D63's `cmp` and `cmov` still see they share a base
-    /// value when Cranelift splits the address computation or reload across a block boundary (#2788).
+    /// `copies[r]` records a cross-block affine identity for register `r` — `slot[off] + disp`,
+    /// `reg[base] + disp` (`base < r`), or `base + index * scale + disp` — so D63's `cmp` and
+    /// `cmov` still see they share a base value when Cranelift splits the address computation or
+    /// reload across a block boundary (#2788).
     #[derive(Clone, PartialEq, Eq)]
     struct State {
         regs: [Fact; 16],
@@ -881,7 +899,8 @@ pub(crate) mod x86 {
                 }
             }
             // A register stays tied if both paths imply the same tie — including when one path
-            // names an equivalent slot via `slot_copies` (`slot[a] == slot[b] + k`).
+            // names an equivalent slot via `slot_copies` (`slot[a] == slot[b] + k`), or when one
+            // path has a constant operand that collapses `Lin` to a simpler `Slot`/`Reg`/`Const`.
             let copies = std::array::from_fn(|r| match (self.copies[r], other.copies[r]) {
                 (a, b) if a == b => a,
                 (Some(CopyOf::Slot(o, d)), _) if other.reg_slot_disp(r, o) == Some(d) => {
@@ -890,6 +909,28 @@ pub(crate) mod x86 {
                 (_, Some(CopyOf::Slot(o, d))) if self.reg_slot_disp(r, o) == Some(d) => {
                     Some(CopyOf::Slot(o, d))
                 }
+                (
+                    Some(
+                        c @ CopyOf::Lin {
+                            base,
+                            index,
+                            scale,
+                            disp,
+                        },
+                    ),
+                    _,
+                ) if other.implies_lin(r, base, index, scale, disp) => Some(c),
+                (
+                    _,
+                    Some(
+                        c @ CopyOf::Lin {
+                            base,
+                            index,
+                            scale,
+                            disp,
+                        },
+                    ),
+                ) if self.implies_lin(r, base, index, scale, disp) => Some(c),
                 _ => None,
             });
             // A slot-to-slot tie survives only if both paths carry the identical tie.
@@ -929,6 +970,79 @@ pub(crate) mod x86 {
             (r1 == r2)
                 .then(|| d.checked_add(d1)?.checked_sub(d2))
                 .flatten()
+        }
+        /// Whether `self` proves `reg[r] == base + index * scale + disp` (mod 2^64): either
+        /// directly via `self.copies[r]`, or because one operand is a known `Fact::Const` in
+        /// `self` and the remaining single-atom identity holds.
+        fn implies_lin(
+            &self,
+            r: usize,
+            base: Option<Atom>,
+            index: Atom,
+            scale: u8,
+            disp: i32,
+        ) -> bool {
+            if self.copies[r]
+                == Some(CopyOf::Lin {
+                    base,
+                    index,
+                    scale,
+                    disp,
+                })
+            {
+                return true;
+            }
+            let atom_const = |a: Atom| -> Option<i64> {
+                let f = match a {
+                    Atom::Reg(reg) => self.regs[usize::from(reg)],
+                    Atom::Slot(o) => self.slot_get(i64::from(o)),
+                };
+                match f {
+                    Fact::Const(k) => Some(k),
+                    _ => None,
+                }
+            };
+            let matches_atom_disp = |a: Atom, d: i64| -> bool {
+                let Ok(d32) = i32::try_from(d) else {
+                    return false;
+                };
+                match a {
+                    Atom::Slot(o) => self.reg_slot_disp(r, o) == Some(d32),
+                    Atom::Reg(reg) => {
+                        (usize::from(reg) == r && d32 == 0)
+                            || self.copies[r] == Some(CopyOf::Reg(reg, d32))
+                            || d32.checked_neg().is_some_and(|nd| {
+                                self.copies[usize::from(reg)] == Some(CopyOf::Reg(r as u8, nd))
+                            })
+                    }
+                }
+            };
+            if let Some(k) = atom_const(index) {
+                let total = k
+                    .wrapping_mul(i64::from(scale))
+                    .wrapping_add(i64::from(disp));
+                match base {
+                    Some(b) => {
+                        if matches_atom_disp(b, total) {
+                            return true;
+                        }
+                    }
+                    None => {
+                        if self.regs[r] == Fact::Const(total) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if scale == 1 {
+                if let Some(k) = base.and_then(atom_const) {
+                    let total = k.wrapping_add(i64::from(disp));
+                    if matches_atom_disp(index, total) {
+                        return true;
+                    }
+                }
+            }
+            false
         }
         /// The fact spilled to the 8-byte slot at `off`, or `Unknown` if no slot is tracked there.
         fn slot_get(&self, off: i64) -> Fact {
@@ -1015,6 +1129,12 @@ pub(crate) mod x86 {
                 .all(|(r, i)| match *i {
                     None => true,
                     Some(CopyOf::Slot(o, d)) => out.reg_slot_disp(r, o) == Some(d),
+                    Some(CopyOf::Lin {
+                        base,
+                        index,
+                        scale,
+                        disp,
+                    }) => out.implies_lin(r, base, index, scale, disp),
                     Some(c) => out.copies[r] == Some(c),
                 })
             && inn
@@ -2136,27 +2256,30 @@ pub(crate) mod x86 {
                 ));
             }
         }
-        // The identity the in-state carries across the edge (`State::copies`): a register tied to
-        // `Slot(off, disp)` holds `slot[off] + disp`; one tied to `Reg(base, disp)` (`base < r`)
-        // holds `sym[base] + disp`. Iterating `r` in ascending order guarantees `sym[base]` is
-        // already resolved.
+        // The identity the in-state carries across the edge (`State::copies`):
+        // 1. `Slot(off, disp)` holds `slot[off] + disp`.
+        // 2. Non-`Lin` `Reg(base, disp)` (`base < r`) holds `sym[base] + disp`.
+        // 3. `Lin { base, index, scale, disp }` holds `base + index * scale + disp` via `vn`
+        //    (referencing only slots and non-`Lin` registers, so seeding is acyclic).
+        // 4. `Reg(base, disp)` whose `base` is `Lin` (or `Lin`-derived) follows `sym[base] + disp`.
+        fn slot_sym(slot_vals: &mut Vec<(i64, Sym)>, next_id: &mut u32, off: i64) -> Sym {
+            if let Some(&(_, s)) = slot_vals.iter().find(|&&(o, _)| o == off) {
+                return s;
+            }
+            let s = Sym {
+                id: *next_id,
+                off: 0,
+            };
+            *next_id += 1;
+            slot_vals.push((off, s));
+            s
+        }
+        let mut lin_mask = 0u16;
         for (r, tie) in state.copies.iter().enumerate() {
             match *tie {
                 Some(CopyOf::Slot(off, disp)) => {
-                    let (off, disp) = (i64::from(off), i64::from(disp));
-                    let base = match slot_vals.iter().find(|&&(o, _)| o == off) {
-                        Some(&(_, s)) => s,
-                        None => {
-                            let s = Sym {
-                                id: next_id,
-                                off: 0,
-                            };
-                            next_id += 1;
-                            slot_vals.push((off, s));
-                            s
-                        }
-                    };
-                    if let Some(total) = base.off.checked_add(disp) {
+                    let base = slot_sym(&mut slot_vals, &mut next_id, i64::from(off));
+                    if let Some(total) = base.off.checked_add(i64::from(disp)) {
                         sym[r] = Sym {
                             id: base.id,
                             off: total,
@@ -2164,15 +2287,105 @@ pub(crate) mod x86 {
                     }
                 }
                 Some(CopyOf::Reg(base, disp)) if usize::from(base) < r => {
-                    let b = sym[usize::from(base)];
-                    if let Some(total) = b.off.checked_add(i64::from(disp)) {
-                        sym[r] = Sym {
-                            id: b.id,
-                            off: total,
-                        };
+                    if (lin_mask & bit(base)) != 0 {
+                        lin_mask |= bit(r as u8);
+                    } else {
+                        let b = sym[usize::from(base)];
+                        if let Some(total) = b.off.checked_add(i64::from(disp)) {
+                            sym[r] = Sym {
+                                id: b.id,
+                                off: total,
+                            };
+                        }
                     }
                 }
+                Some(CopyOf::Lin { .. }) => {
+                    lin_mask |= bit(r as u8);
+                }
                 _ => {}
+            }
+        }
+        if lin_mask != 0 {
+            for (r, tie) in state.copies.iter().enumerate() {
+                let Some(CopyOf::Lin {
+                    base,
+                    index,
+                    scale,
+                    disp,
+                }) = *tie
+                else {
+                    continue;
+                };
+                let seeded = {
+                    let mut atom_sym = |a: Atom| -> Option<Sym> {
+                        match a {
+                            Atom::Slot(off) => {
+                                Some(slot_sym(&mut slot_vals, &mut next_id, i64::from(off)))
+                            }
+                            Atom::Reg(reg)
+                                if usize::from(reg) != r && (lin_mask & bit(reg)) == 0 =>
+                            {
+                                Some(sym[usize::from(reg)])
+                            }
+                            _ => None,
+                        }
+                    };
+                    atom_sym(index).and_then(|si| {
+                        if scale == 1 {
+                            base.and_then(&mut atom_sym).and_then(|sb| {
+                                let off =
+                                    sb.off.checked_add(si.off)?.checked_add(i64::from(disp))?;
+                                let key = Vn::Sum(sb.id.min(si.id), sb.id.max(si.id));
+                                Some((key, off))
+                            })
+                        } else if matches!(scale, 2 | 4 | 8) {
+                            si.off
+                                .checked_mul(i64::from(scale))
+                                .and_then(|scaled_off| match base {
+                                    Some(b) => {
+                                        let sb = atom_sym(b)?;
+                                        let off = scaled_off
+                                            .checked_add(sb.off)?
+                                            .checked_add(i64::from(disp))?;
+                                        let key = Vn::Scaled {
+                                            base: Some(sb.id),
+                                            index: si.id,
+                                            scale,
+                                        };
+                                        Some((key, off))
+                                    }
+                                    None => {
+                                        let off = scaled_off.checked_add(i64::from(disp))?;
+                                        let key = Vn::Scaled {
+                                            base: None,
+                                            index: si.id,
+                                            scale,
+                                        };
+                                        Some((key, off))
+                                    }
+                                })
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some((key, off)) = seeded {
+                    let id = value_number(&mut vn, &mut next_id, key);
+                    sym[r] = Sym { id, off };
+                }
+            }
+            for (r, tie) in state.copies.iter().enumerate() {
+                if let Some(CopyOf::Reg(base, disp)) = *tie {
+                    if usize::from(base) < r && (lin_mask & bit(base)) != 0 {
+                        let b = sym[usize::from(base)];
+                        if let Some(total) = b.off.checked_add(i64::from(disp)) {
+                            sym[r] = Sym {
+                                id: b.id,
+                                off: total,
+                            };
+                        }
+                    }
+                }
             }
         }
         let last = insns.last().map(|&(p, _)| p);
@@ -2833,7 +3046,7 @@ pub(crate) mod x86 {
                         .iter()
                         .find(|&&(o, _)| o == i64::from(prev_o))
                         .and_then(|&(o, s)| tie_slot(o, s)),
-                    CopyOf::Reg(..) => None,
+                    CopyOf::Reg(..) | CopyOf::Lin { .. } => None,
                 })
                 .or_else(|| slot_vals.iter().find_map(|&(o, s)| tie_slot(o, s)))
                 .or_else(|| {
@@ -2851,6 +3064,156 @@ pub(crate) mod x86 {
                     })
                 })
         });
+        if !vn.is_empty() {
+            let find_atom =
+                |target_id: u32, prefer: Option<Atom>, self_r: usize| -> Option<(Atom, i64)> {
+                    if let Some(a) = prefer {
+                        let matched = match a {
+                            Atom::Slot(o) => slot_vals
+                                .iter()
+                                .find(|&&(so, s)| so == i64::from(o) && s.id == target_id)
+                                .map(|&(_, s)| (a, s.off)),
+                            Atom::Reg(reg)
+                                if usize::from(reg) != self_r
+                                    && sym[usize::from(reg)].id == target_id =>
+                            {
+                                Some((a, sym[usize::from(reg)].off))
+                            }
+                            _ => None,
+                        };
+                        if matched.is_some() {
+                            return matched;
+                        }
+                    }
+                    slot_vals
+                        .iter()
+                        .find_map(|&(o, s)| {
+                            (s.id == target_id)
+                                .then(|| Some((Atom::Slot(i16::try_from(o).ok()?), s.off)))
+                                .flatten()
+                        })
+                        .or_else(|| {
+                            (0..16).find_map(|reg| {
+                                (reg != self_r && sym[reg].id == target_id)
+                                    .then_some((Atom::Reg(reg as u8), sym[reg].off))
+                            })
+                        })
+                };
+            for r in 0..16 {
+                if state.copies[r].is_some() {
+                    continue;
+                }
+                let sr = sym[r];
+                let Some(&(key, _)) = vn.iter().find(|&&(_, id)| id == sr.id) else {
+                    continue;
+                };
+                let prev = match in_copies[r] {
+                    Some(CopyOf::Lin { base, index, .. }) => Some((base, index)),
+                    _ => None,
+                };
+                state.copies[r] = match key {
+                    Vn::Sum(id_a, id_b) => {
+                        let (pa, pb) = match prev {
+                            Some((Some(p1), p2)) => {
+                                let p1_is_a = match p1 {
+                                    Atom::Slot(o) => slot_vals
+                                        .iter()
+                                        .any(|&(so, s)| so == i64::from(o) && s.id == id_a),
+                                    Atom::Reg(reg) => sym[usize::from(reg)].id == id_a,
+                                };
+                                if p1_is_a {
+                                    (Some(p1), Some(p2))
+                                } else {
+                                    (Some(p2), Some(p1))
+                                }
+                            }
+                            _ => (None, None),
+                        };
+                        find_atom(id_a, pa, r).zip(find_atom(id_b, pb, r)).and_then(
+                            |((a1, o1), (a2, o2))| {
+                                let disp = sr
+                                    .off
+                                    .checked_sub(o1)?
+                                    .checked_sub(o2)
+                                    .and_then(|d| i32::try_from(d).ok())?;
+                                let (base, index) = if a1 <= a2 { (a1, a2) } else { (a2, a1) };
+                                Some(CopyOf::Lin {
+                                    base: Some(base),
+                                    index,
+                                    scale: 1,
+                                    disp,
+                                })
+                            },
+                        )
+                    }
+                    Vn::Scaled {
+                        base: Some(id_b),
+                        index: id_i,
+                        scale,
+                    } => {
+                        let (pb, pi) = prev.map_or((None, None), |(b, i)| (b, Some(i)));
+                        find_atom(id_b, pb, r).zip(find_atom(id_i, pi, r)).and_then(
+                            |((ab, ob), (ai, oi))| {
+                                let scaled_oi = oi.checked_mul(i64::from(scale))?;
+                                let disp = sr
+                                    .off
+                                    .checked_sub(ob)?
+                                    .checked_sub(scaled_oi)
+                                    .and_then(|d| i32::try_from(d).ok())?;
+                                Some(CopyOf::Lin {
+                                    base: Some(ab),
+                                    index: ai,
+                                    scale,
+                                    disp,
+                                })
+                            },
+                        )
+                    }
+                    Vn::Scaled {
+                        base: None,
+                        index: id_i,
+                        scale,
+                    } => {
+                        let pi = prev.map(|(_, i)| i);
+                        find_atom(id_i, pi, r).and_then(|(ai, oi)| {
+                            let scaled_oi = oi.checked_mul(i64::from(scale))?;
+                            let disp = sr
+                                .off
+                                .checked_sub(scaled_oi)
+                                .and_then(|d| i32::try_from(d).ok())?;
+                            Some(CopyOf::Lin {
+                                base: None,
+                                index: ai,
+                                scale,
+                                disp,
+                            })
+                        })
+                    }
+                    Vn::Mask(..) => None,
+                };
+            }
+            let mut out_lin_mask = 0u16;
+            for (r, tie) in state.copies.iter().enumerate() {
+                match *tie {
+                    Some(CopyOf::Lin { .. }) => out_lin_mask |= bit(r as u8),
+                    Some(CopyOf::Reg(base, _)) if (out_lin_mask & bit(base)) != 0 => {
+                        out_lin_mask |= bit(r as u8);
+                    }
+                    _ => {}
+                }
+            }
+            if out_lin_mask != 0 {
+                for tie in &mut state.copies {
+                    if let Some(CopyOf::Lin { base, index, .. }) = *tie {
+                        let bad =
+                            |a: Atom| matches!(a, Atom::Reg(reg) if (out_lin_mask & bit(reg)) != 0);
+                        if base.is_some_and(bad) || bad(index) {
+                            *tie = None;
+                        }
+                    }
+                }
+            }
+        }
         let mut sorted_slots = slot_vals;
         sorted_slots.sort_by_key(|&(o, _)| o);
         state.slot_copies = sorted_slots
@@ -8626,6 +8989,100 @@ pub(crate) mod x86 {
             assert!(
                 has(&f, "unconfined index"),
                 "unrelated slot pair was erroneously accepted: {f:?}"
+            );
+        }
+
+        /// Cross-block scaled linear tie (`CopyOf::Lin`) + `implies_lin` across a loop:
+        /// block 1 hoists `r11 = [rsp] + r9 * 4` (with `r9 = 0` on entry and `r9 += 1` on the
+        /// back-edge, so round 1's constant-folded `Slot` meets round 2's `Lin`), clobbers the
+        /// base register `rax`, and branches to block 2 which reloads `[rsp]` and rematerializes
+        /// `[rax + r9*4 + 0x20]` for D63 while comparing `r11`. Also verifies that clobbering
+        /// either `[rsp]` or `r9` between the hoist and the rematerialization rejects the access.
+        #[test]
+        fn cross_block_lin_scaled_copy_ties_d63() {
+            // Preheader (offset 0, 11 bytes):
+            //   0:  sub rsp, 0x18              (4)
+            //   4:  mov [rsp], r8              (4)
+            //   8:  xor r9d, r9d               (3)  r9 = Const(0) on round 1
+            // Loop header / Block 1 (offset 11, 21 bytes):
+            //   11: mov rax, [rsp]             (4)
+            //   15: lea r11, [rax + r9*4]      (4)  r11 = slot[-24] + r9 * 4
+            //   19: xor eax, eax               (2)  clobber base reg
+            //   21: nop                        (1)  (padding so negative test can overwrite with 3-byte xor r9d, r9d)
+            //   22: test r10, r10              (3)
+            //   25: jne +5                     (2)  -> offset 32 (Block 2)
+            //   27: add rsp, 0x18              (4)
+            //   31: ret                        (1)
+            // Block 2 (offset 32, 46 bytes):
+            //   32: mov rax, [rsp]             (4)
+            //   36: lea rax, [rax + r9*4 + 0x20] (5)
+            //   41: movabs rcx, 0x20_0000_0000 (10)
+            //   51: cmp r11, 0x1000            (7)
+            //   58: cmova rax, rcx             (4)
+            //   62: mov eax, [rdi + rax]       (3)
+            //   65: add r9, 1                  (4)  widens r9 across loop back-edge
+            //   69: test r10, r10              (3)
+            //   72: jne -63                    (2)  74 - 63 = 11 (Block 1)
+            //   74: add rsp, 0x18              (4)
+            //   78: ret                        (1)
+            let bytes: [u8; 79] = [
+                0x48, 0x83, 0xec, 0x18, // sub rsp, 0x18
+                0x4c, 0x89, 0x04, 0x24, // mov [rsp], r8
+                0x45, 0x31, 0xc9, // xor r9d, r9d
+                // Block 1 (offset 11):
+                0x48, 0x8b, 0x04, 0x24, // mov rax, [rsp]
+                0x4e, 0x8d, 0x1c, 0x88, // lea r11, [rax + r9*4]
+                0x31, 0xc0, // xor eax, eax
+                0x90, // nop
+                0x4d, 0x85, 0xd2, // test r10, r10
+                0x75, 0x05, // jne +5 (to offset 32)
+                0x48, 0x83, 0xc4, 0x18, // add rsp, 0x18
+                0xc3, // ret
+                // Block 2 (offset 32):
+                0x48, 0x8b, 0x04, 0x24, // mov rax, [rsp]
+                0x4a, 0x8d, 0x44, 0x88, 0x20, // lea rax, [rax + r9*4 + 0x20]
+                0x48, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
+                0x00, // movabs rcx, 0x20_0000_0000
+                0x49, 0x81, 0xfb, 0x00, 0x10, 0x00, 0x00, // cmp r11, 0x1000
+                0x48, 0x0f, 0x47, 0xc1, // cmova rax, rcx
+                0x8b, 0x04, 0x07, // mov eax, [rdi + rax]
+                0x49, 0x83, 0xc1, 0x01, // add r9, 1
+                0x4d, 0x85, 0xd2, // test r10, r10
+                0x75, 0xc1, // jne -63 (to offset 11)
+                0x48, 0x83, 0xc4, 0x18, // add rsp, 0x18
+                0xc3, // ret
+            ];
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "cross-block scaled linear copy was rejected: {f:?}"
+            );
+
+            // Soundness 1: clobbering the index register `r9` after computing `r11` must break
+            // `r11`'s `CopyOf::Lin` tie and reject the window access in block 2.
+            let mut bad_idx = bytes;
+            bad_idx[19] = 0x45;
+            bad_idx[20] = 0x31;
+            bad_idx[21] = 0xc9; // xor r9d, r9d (replaces `xor eax, eax; nop`)
+            let f = check(&bad_idx, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "unconfined index"),
+                "clobbered index register was erroneously accepted: {f:?}"
+            );
+
+            // Soundness 2: overwriting `[rsp]` with an unrelated register (`r10`) in block 1 after
+            // computing `r11` must break `r11`'s `CopyOf::Lin` tie and reject the window access.
+            let mut bad_slot = Vec::from(bytes);
+            // Insert `mov [rsp], r10` (`4c 89 14 24`, 4 bytes) right before `test r10, r10` at 22,
+            // adjusting `jne +5` (still +5) and the back-edge `jne -63` -> `jne -67` (`0xbd`).
+            bad_slot.splice(22..22, [0x4c, 0x89, 0x14, 0x24]);
+            let back = bad_slot.len() - 6; // imm8 of back-edge `jne`
+            assert_eq!(bad_slot[back], 0xc1);
+            bad_slot[back] = 0xbd; // -67
+            let f = check(&bad_slot, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "unconfined index"),
+                "clobbered base slot was erroneously accepted: {f:?}"
             );
         }
     }
