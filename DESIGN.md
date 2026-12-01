@@ -256,23 +256,36 @@ Escape-freedom decomposes into five sub-invariants; their conjunction is the the
 | **I4 IR totality** — no UB; every op = defined value or defined trap | IR semantics (JIT + interpreter) + verifier | differential JIT-vs-interpreter |
 | **I5 Stack integrity** — control stack unreachable by confinement; data overflow → guard fault | runtime (placement) + JIT (stack probes) | guard-page + stack-clash tests |
 
-### Checking what the backend emits — the machine-code validator (#2481)
-**Status:** shadow mode. It runs under the fuzzers and `TEMEN_JIT_VALIDATE` and logs what it finds.
-Today it checks fresh compiles for the allowlist, the machine CFG (jump tables included), every
-relocation and every call's callee contract, and in guest functions every memory access against its
-region's extent — the window, vmctx and its cells, the fn table, rodata, and now the function's own
-frame: a stack access stays within `[rsp, 0)` or the incoming stack-argument area, an `sret`
-return-area write within the result slots the caller granted, and every exit restores `rsp` and the
-callee-saved registers. It also checks **I5**: the prologue's software stack-overflow check
-(`SP − RED_ZONE < limit → trap`) is present and dominates the body's calls, and no frame descends
-more than `RED_ZONE` below entry — the frame-size bound `STACK_GUARD.md` deferred, which the
-validator can enforce because it reads the final `sub rsp` that Cranelift's `CompiledCode` doesn't
-expose. #2603's PRs 3b–4 add the per-argument and trampoline contracts and a default-deny decoder.
-At the flip (PR 5), a function runs only if its machine code passes, whether
-freshly compiled or replayed from a `CodeDir` (D71). `Correct(JIT)` then becomes Correct(our CLIF
-generation and lowering) ∧ Correct(validator). Cranelift's backend, the instruction selection,
-register allocation and encoding where its published escapes were (CVE-2021-32629, CVE-2023-26489),
-leaves the escape-TCB for I1, I2 and I5, and so does the code cache.
+### Checking what the backend emits — the machine-code validator (#2481, #2536)
+**Status:** fail-closed on x86-64 SysV (#2603 PR 5 / #2536). Windows x86-64 (#2820, Win64 ABI) and
+aarch64 (#2642, no decoder yet) pass through the same gate unchecked until their contracts land
+(#2603 D6). Every `JITModule::define_function_bytes` call goes through `validate::define_checked`,
+which accepts only a `CheckedCode` constructed by `validate::check_compiled` or
+`validate::check_bytes` — covering fresh compiles, lazy compiles and lazy entry copies, trampolines,
+and `CodeDir` replays (D71). On a fresh compile, a rejection returns `JitError::Rejected(String)`.
+On a `CodeDir` replay, every replayed function is validated before any is defined; a rejection is a
+cache miss that leaves the module untouched and falls back to a fresh compile (which overwrites the
+bad cache entry).
+
+It checks code with a default-deny decoder (#2856) for the allowlist, the machine CFG (jump tables
+included), every relocation and every call's callee contract (including per-argument host-call
+contracts, #2534), and in guest functions every memory access against its region's extent — the
+window, vmctx and its cells, the fn table, rodata, and the function's own frame: a stack access
+stays within `[rsp, 0)` or the incoming stack-argument area, an `sret` return-area write within the
+result slots the caller granted, and every exit restores `rsp` and the callee-saved registers. It
+also checks **I5**: the prologue's software stack-overflow check (`SP − RED_ZONE < limit → trap`) is
+present and dominates the body's calls, and no frame descends more than `RED_ZONE` below entry — the
+frame-size bound `STACK_GUARD.md` deferred, which the validator can enforce because it reads the
+final `sub rsp` that Cranelift's `CompiledCode` doesn't expose.
+
+Trampolines (`define_verified`: buffer-ABI entry, serve, fiber/thread, and fuel-refill thunks) stay
+`Entry::Host` under fail-closed: they are host-called, fixed-shape, non-adversarial wrappers whose
+arguments are host pointers (`args`/`results` buffers, `*mut VmCtx`) rather than guest context
+registers, and they are never replayed from `CodeDir`; they still pass the default-deny decoder,
+allowlist, CFG, and relocation checks. `Correct(JIT)` on x86-64 SysV is now
+Correct(our CLIF generation and lowering) ∧ Correct(validator). Cranelift's backend, the instruction
+selection, register allocation and encoding where its published escapes were (CVE-2021-32629,
+CVE-2023-26489), leaves the escape-TCB for I1, I2 and I5, and so does the code cache.
 
 **The claim.** Accepted ⟹ for every execution that enters the function in a state satisfying its
 entry contract:
@@ -436,14 +449,24 @@ found (#2603):
   taken for a write makes a constant load look like a store to rodata, which would refuse correct
   code once the validator fails closed (#2813). EVEX has its own read table, since EVEX puts stores
   in opcode slots where VEX has loads. A Cranelift upgrade that adds an encoding the decoder does
-  not model fails that test, not a user's compile.
+  not model fails that test, not a user's compile. The oracle checks the **complement** too: a
+  vector-map form Cranelift's encoder emits in no `(map, mandatory-prefix, opcode)` combination must
+  decode as rejected, so the decoder's allowlist of emitted opcodes cannot drift wider than the
+  encoder (#2856).
+- The vector maps (`0F`/`0F38`/`0F3A`, legacy and VEX/EVEX) are **default-deny**: an opcode in no
+  `(map, prefix, opcode)` Cranelift emits is rejected by a hand-written allowlist, not classified by
+  the permissive vector default, so an unmodeled form (a wide store read as a narrow one, a GP-writer
+  read as XMM-only) is never admitted on the decoder's word once the gate fails closed (#2856, hole
+  17). Legacy and VEX share the allowlist — the same key is the same operation, and a cross-encoding
+  key is `#UD` — while EVEX, which remaps the slots, has its own.
 - A form whose address isn't `[base + index·scale + disp]` (fs/gs, `0x67`, `xlat`, `bt* [mem], reg`)
   is rejected, not modeled; so is an EVEX compressed-`disp8` operand, whose scale is a per-form
   property the bytes don't carry (Cranelift's pool/stack operands use `disp0`/`disp32`), a 16-bit
-  push or pop and `pushf`/`popf`, which move rsp where the transfer models no change, and the
+  push or pop and `pushf`/`popf`, which move rsp where the transfer models no change, the
   `fxsave`/`xsave` family (`0F AE` memory forms), which access a span the decoder does not size
-  (Cranelift emits only the register-form fences there). Each is a form Cranelift's lowering never
-  emits, so rejecting it costs real code nothing.
+  (Cranelift emits only the register-form fences there), and the one-byte segment push/pop and BCD
+  opcodes invalid in 64-bit mode. Each is a form Cranelift's lowering never emits, so rejecting it
+  costs real code nothing.
 - The native frame is confined by the overflow check (I5), not the window mask. The check is
   recognized by the facts it compares — a stack pointer `RED_ZONE` below the current `rsp` against
   `stack_limit` — so both the `mov r,rsp; add r,-RED_ZONE` and `lea r,[rsp−RED_ZONE]` forms qualify;

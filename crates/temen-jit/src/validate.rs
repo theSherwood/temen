@@ -1,48 +1,38 @@
-//! #2481 — a validator over the **machine code** the Cranelift backend emits, the layer nothing else
-//! checks (`temen-verify` checks the IR; Cranelift's verifier checks CLIF; neither sees instruction
-//! selection, register allocation, or encoding — where Cranelift's published sandbox escapes came
-//! from). It decodes the bytes itself and never trusts Cranelift's view of them.
+//! #2481 / #2536 — a fail-closed validator over the **machine code** the Cranelift backend emits,
+//! the layer nothing else checks (`temen-verify` checks the IR; Cranelift's verifier checks CLIF;
+//! neither sees instruction selection, register allocation, or encoding — where Cranelift's
+//! published sandbox escapes came from). It decodes the bytes itself and never trusts Cranelift's
+//! view of them.
 //!
-//! **x86-64, shadow mode.** A hand-rolled decoder (owned in-tree so a codegen surprise is patched
-//! here, not upstream) walks each emitted function. The validator rejects anything outside an
-//! allowlist, recovers the machine CFG and checks every relocation, and runs an abstract
-//! interpretation over the CFG that gives every call its callee's contract and re-proves every memory
-//! access lands in a known region, within its extent — a window access through a D63-confined or
-//! bounded index stays within the reservation. Only a linear check of the state proposed for each
-//! block is trusted (`x86::check`); the claim it carries, and why it holds, are in DESIGN §2a.
+//! **x86-64 SysV, fail-closed.** A hand-rolled default-deny decoder (owned in-tree so a codegen
+//! surprise is patched here, not upstream) walks each emitted or replayed function. The validator
+//! rejects anything outside an allowlist, recovers the machine CFG and checks every relocation, and
+//! runs an abstract interpretation over the CFG that gives every call its callee's contract and
+//! re-proves every memory access lands in a known region, within its extent — a window access
+//! through a D63-confined or bounded index stays within the reservation. Only a linear check of the
+//! state proposed for each block is trusted (`x86::check`); the claim it carries, and why it holds,
+//! are in DESIGN §2a.
 //!
-//! It is **shadow mode**: a disagreement is logged and counted, never fatal. #2603 is the plan to
-//! fail closed (the frame and I5, host-call contracts #2534, one gate for every code origin #2536);
-//! aarch64 is #2642. The decoder is cross-checked against iced-x86 (a
-//! dev-dependency, never in the product) on real compiled modules — see the `x86::tests` below.
+//! Every `JITModule::define_function_bytes` call goes through [`define_checked`], which accepts
+//! only a [`CheckedCode`] produced by [`check_compiled`] or [`check_bytes`]. On x86-64 SysV, a
+//! validation failure rejects the compile (`JitError::Rejected`) or turns a [`CodeDir`](crate::CodeDir)
+//! replay into a cache miss. Windows x86-64 (#2820, Win64 ABI) and aarch64 (#2642, no decoder yet)
+//! pass through the same gate unchecked until their contracts land (#2603 D6). The decoder is
+//! cross-checked against iced-x86 (a dev-dependency, never in the product) on real compiled modules
+//! — see the `x86::tests` below.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-
-/// Whether the machine-code validator runs. False on a production compile (so it costs nothing) and
-/// on targets it does not cover yet (only x86-64; aarch64 is #2642). True under the fuzzers and when
-/// `TEMEN_JIT_VALIDATE` is set. Cached.
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(target_arch = "x86_64")
-            && (cfg!(fuzzing) || std::env::var_os("TEMEN_JIT_VALIDATE").is_some())
-    })
+/// Whether the machine-code validator is enforced on this target: fail-closed on x86-64 SysV
+/// (#2536 / #2603 D6); Windows x86-64 (#2820) and aarch64 (#2642) stay unchecked until their
+/// contracts land.
+pub(crate) const fn enforced() -> bool {
+    cfg!(all(target_arch = "x86_64", not(target_os = "windows")))
 }
 
 /// Whether a compile gathers what the validator checks code against, each callee's contract: when
-/// the validator runs, and when a test or the mutation test (#2799) captures the code to check it.
-pub(crate) fn gathers_facts() -> bool {
-    enabled() || cfg!(any(test, feature = "validator-mutants"))
-}
-
-/// How many shadow-mode disagreements have been seen this process (so a fuzz run can assert the
-/// count stayed at the baseline the corpus is known clean against, and a human sees a total).
-static DISAGREEMENTS: AtomicU64 = AtomicU64::new(0);
-
-/// The running disagreement count (#2481 shadow mode).
-pub(crate) fn disagreement_count() -> u64 {
-    DISAGREEMENTS.load(Ordering::Relaxed)
+/// the validator is enforced, and when a test or the mutation test (#2799) captures the code to
+/// check it.
+pub(crate) const fn gathers_facts() -> bool {
+    enforced() || cfg!(any(test, feature = "validator-mutants"))
 }
 
 /// The module's §4 window geometry (a per-compile hint, #2603): the confinement mask
@@ -121,7 +111,13 @@ pub(crate) enum ArgTag {
     JmpBuf,
     /// The context's fuel cell (`Cell::Fuel`, read from `vmctx`), which the refill and `remaining`
     /// functions read and write. Only the x86-64 validator's contracts for them name it.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(not(target_os = "windows"), test, feature = "validator-mutants")
+        )),
+        allow(dead_code)
+    )]
     FuelCell,
     /// This function's frame pointer, the address of its saved `rbp` just below the return address,
     /// which the `-g` trap capture walks the frame chain from.
@@ -132,7 +128,14 @@ pub(crate) enum ArgTag {
 /// stack arguments it may read above the return address (its own `Contract::pops`, `None` when the
 /// convention doesn't pin them), and, when it returns more than `MAX_REG_RESULTS` results, the
 /// number of result slots it writes through the caller's `sret` pointer (in r8). A trampoline's is
-/// `Frame::UNKNOWN`: no stack extent until #2603 PR 3b gives it a contract.
+/// `Frame::UNKNOWN`: no stack extent (trampolines stay `Entry::Host`; see DESIGN §2a).
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Frame {
     pub stack_args: Option<u32>,
@@ -209,8 +212,14 @@ fn tail_stack_args(sig: &cranelift_codegen::ir::Signature) -> Option<u32> {
 /// `kind`'s) and the contract of the callee it names, `None` for anything the module doesn't allow
 /// code to name. What runs at patched bytes is not what the validator reads, so no fact is ever
 /// taken from them (#2603).
-// Only the x86-64 validator reads a relocation (aarch64's is #2642).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+// Only the x86-64 validator reads a relocation (Windows is #2820, aarch64 is #2642).
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reloc {
     pub at: u32,
@@ -222,7 +231,13 @@ pub(crate) struct Reloc {
 impl Reloc {
     /// How many bytes it patches. A kind this table doesn't size is taken as 8, the widest x86-64
     /// relocation field: over-covering is sound.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(not(target_os = "windows"), test, feature = "validator-mutants")
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn len(&self) -> usize {
         use cranelift_codegen::binemit::Reloc as R;
         match self.kind {
@@ -241,6 +256,13 @@ impl Reloc {
 /// what it names — `callee(id)` for a function the module declares, a libcall's from its signature
 /// under `cc` (one that takes guest pointers has none, [`libcall_contract`]), and `None` for anything
 /// else (data, a linker symbol, an offset in a function).
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn relocs(
     relocs: &[cranelift_module::ModuleReloc],
     callee: &dyn Fn(u32) -> Option<Contract>,
@@ -269,6 +291,13 @@ pub(crate) fn relocs(
 /// `memcmp`) take raw pointers no tag can prove are the window's, so they have none, and a call to
 /// one is a finding: compiled code reaches guest memory in bulk only through the host helpers,
 /// which confine the spans themselves (#2534). The rest take values only.
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
 fn libcall_contract(
     lc: cranelift_codegen::ir::LibCall,
     cc: cranelift_codegen::isa::CallConv,
@@ -284,8 +313,14 @@ fn libcall_contract(
 /// window's geometry (`None` for a memoryless module), how many entries the fn table holds, the
 /// contract of a function of each type id, which a `call.dyn` whose type check matched reaches, and
 /// the type id of each own function, whose record slot `i` holds for the table's life (#2594).
-// Only the x86-64 validator reads the facts (aarch64's is #2642).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+// Only the x86-64 validator reads the facts (Windows is #2820, aarch64 is #2642).
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Guest<'a> {
     pub window: Option<WindowLayout>,
@@ -296,31 +331,153 @@ pub(crate) struct Guest<'a> {
 
 /// What the validator knows of a function's entry (#2603). A guest function enters with its context
 /// params in `sig_from`'s registers, in its module's [`Guest`] facts. A trampoline is called by the
-/// host, under the host's ABI with its own arguments; until #2603 PR 3 gives each one a contract, it
-/// gets the decode and control-flow layers but not the memory policy, which would otherwise read its
-/// arguments as a guest's context params.
+/// host, under the host's ABI with its own arguments; it stays `Entry::Host` under fail-closed
+/// (decode + allowlist + CFG + relocations, without the guest memory policy; see DESIGN §2a).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Entry<'a> {
-    // Only the x86-64 validator reads the facts (aarch64's is #2642).
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    // Only the x86-64 validator reads the facts (Windows is #2820, aarch64 is #2642).
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(not(target_os = "windows"), test, feature = "validator-mutants")
+        )),
+        allow(dead_code)
+    )]
     Guest(&'a Guest<'a>),
     Host,
 }
 
-/// Validate one emitted function's `bytes` against its relocations and what is known of its
-/// `entry`. Shadow mode: every problem is logged and counted, never returned.
-pub(crate) fn shadow_check(bytes: &[u8], relocs: &[Reloc], entry: Entry, frame: Frame) {
-    #[cfg(target_arch = "x86_64")]
-    for f in x86::check(bytes, relocs, entry, frame) {
-        // Count every disagreement (a fuzz run asserts the total), but cap the logging so a bad
-        // decode on every module can't swamp a fuzzer's stderr.
-        let n = DISAGREEMENTS.fetch_add(1, Ordering::Relaxed);
-        if n < 64 {
-            eprintln!("jit-validate(x86-64): {} at +0x{:x}", f.why, f.at);
+/// Backing bytes of a validated function ([`CheckedCode`]).
+enum CheckedBytes<'a> {
+    Compiled(Box<cranelift_codegen::CompiledCode>),
+    Borrowed(&'a [u8]),
+}
+
+/// Machine code and relocations that have passed the validator gate (`#2536`), or on targets where
+/// validation is not yet enforced ([`enforced`] is `false`: Windows `#2820`, aarch64 `#2642`),
+/// passed through the same single gate.
+///
+/// Fields are private to `validate`, so [`check_compiled`] and [`check_bytes`] are the sole
+/// constructors and [`define_checked`] is the sole caller of
+/// [`JITModule::define_function_bytes`](cranelift_jit::JITModule::define_function_bytes).
+pub(crate) struct CheckedCode<'a> {
+    align: u64,
+    bytes: CheckedBytes<'a>,
+    relocs: Vec<cranelift_module::ModuleReloc>,
+}
+
+impl<'a> CheckedCode<'a> {
+    pub(crate) fn align(&self) -> u64 {
+        self.align
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match &self.bytes {
+            CheckedBytes::Compiled(c) => c.code_buffer(),
+            CheckedBytes::Borrowed(b) => b,
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (bytes, relocs, entry, frame);
+
+    pub(crate) fn relocs(&self) -> &[cranelift_module::ModuleReloc] {
+        &self.relocs
+    }
+
+    /// The underlying [`CompiledCode`] when this value came from [`check_compiled`].
+    pub(crate) fn compiled(&self) -> Option<&cranelift_codegen::CompiledCode> {
+        match &self.bytes {
+            CheckedBytes::Compiled(c) => Some(c),
+            CheckedBytes::Borrowed(_) => None,
+        }
+    }
+
+    /// Take the underlying [`CompiledCode`] when this value came from [`check_compiled`].
+    pub(crate) fn into_compiled(self) -> Option<cranelift_codegen::CompiledCode> {
+        match self.bytes {
+            CheckedBytes::Compiled(c) => Some(*c),
+            CheckedBytes::Borrowed(_) => None,
+        }
+    }
+}
+
+/// Run the x86-64 SysV validator when [`enforced`] is true; format findings into a rejection
+/// message on any violation.
+fn verify(
+    bytes: &[u8],
+    relocs: &[cranelift_module::ModuleReloc],
+    entry: Entry,
+    callee: &dyn Fn(u32) -> Option<Contract>,
+    cc: cranelift_codegen::isa::CallConv,
+    frame: Frame,
+) -> Result<(), String> {
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    {
+        let checked = self::relocs(relocs, callee, cc);
+        let findings = x86::check(bytes, &checked, entry, frame);
+        if !findings.is_empty() {
+            let mut msg = String::from("machine-code validator rejected function:");
+            for f in findings.iter().take(8) {
+                use std::fmt::Write;
+                let _ = write!(msg, " {} at +0x{:x};", f.why, f.at);
+            }
+            if findings.len() > 8 {
+                use std::fmt::Write;
+                let _ = write!(msg, " (+{} more)", findings.len() - 8);
+            }
+            return Err(msg);
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_os = "windows"))))]
+    let _ = (bytes, relocs, entry, callee, cc, frame);
+    Ok(())
+}
+
+/// Validate a freshly compiled function and wrap it in [`CheckedCode`] (#2536).
+pub(crate) fn check_compiled(
+    code: cranelift_codegen::CompiledCode,
+    relocs: Vec<cranelift_module::ModuleReloc>,
+    entry: Entry,
+    callee: &dyn Fn(u32) -> Option<Contract>,
+    cc: cranelift_codegen::isa::CallConv,
+    frame: Frame,
+) -> Result<CheckedCode<'static>, String> {
+    verify(code.code_buffer(), &relocs, entry, callee, cc, frame)?;
+    Ok(CheckedCode {
+        align: code.buffer.alignment as u64,
+        bytes: CheckedBytes::Compiled(Box::new(code)),
+        relocs,
+    })
+}
+
+/// Validate borrowed machine-code bytes (e.g. replayed from a [`CodeDir`](crate::CodeDir) or a
+/// relocated lazy-entry copy) and wrap them in [`CheckedCode`] (#2536).
+pub(crate) fn check_bytes<'a>(
+    align: u64,
+    bytes: &'a [u8],
+    relocs: Vec<cranelift_module::ModuleReloc>,
+    entry: Entry,
+    callee: &dyn Fn(u32) -> Option<Contract>,
+    cc: cranelift_codegen::isa::CallConv,
+    frame: Frame,
+) -> Result<CheckedCode<'a>, String> {
+    verify(bytes, &relocs, entry, callee, cc, frame)?;
+    Ok(CheckedCode {
+        align,
+        bytes: CheckedBytes::Borrowed(bytes),
+        relocs,
+    })
+}
+
+/// The sole caller of `JITModule::define_function_bytes` (#2536): only a [`CheckedCode`] produced
+/// by [`check_compiled`] or [`check_bytes`] can be installed into a JIT module.
+pub(crate) fn define_checked(
+    module: &mut cranelift_jit::JITModule,
+    id: cranelift_module::FuncId,
+    code: &CheckedCode<'_>,
+) -> Result<(), crate::JitError> {
+    use cranelift_module::Module;
+    module
+        .define_function_bytes(id, code.align(), code.bytes(), code.relocs())
+        .map_err(|e| crate::JitError::Backend(e.to_string()))
 }
 
 // --- test-only capture of real compiled code ---
@@ -388,7 +545,10 @@ pub(crate) fn take_capture() -> Vec<CapturedFn> {
     CAPTURE.with(|c| c.borrow_mut().take().unwrap_or_default())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(target_os = "windows"), test, feature = "validator-mutants")
+))]
 pub(crate) mod x86 {
     //! The x86-64 instruction decoder (length + operands + control-transfer + allowlist
     //! classification), the machine-CFG recovery and abstract dataflow (#2535), and the
@@ -498,6 +658,11 @@ pub(crate) mod x86 {
         /// #2534 — the host `jmp_buf` a [`Ret::JmpBuf`] call returned. Code may only hand it to
         /// `_setjmp` ([`ArgTag::JmpBuf`]); it addresses nothing the code itself may access.
         JmpBuf,
+        /// The function's entry return address (at `[0, 8)` on entry). A tail call whose callee
+        /// takes a different stack-argument size reads it from `[0, 8)` and relocates it to
+        /// `[delta, delta + 8)`; `exit_restores` requires `RetAddr` at `[rsp, rsp + 8)` on every
+        /// exit so no return or tail call can run with a forged return address.
+        RetAddr,
         /// No information.
         Unknown,
     }
@@ -599,14 +764,15 @@ pub(crate) mod x86 {
                 !touches || (lo == s.off && hi == lo + 8 && fact.meet(s.fact) == s.fact)
             }
             FrameWrite::Anywhere => false,
-            FrameWrite::DataAnywhere => matches!(s.fact, Fact::Saved(_)),
+            FrameWrite::DataAnywhere => matches!(s.fact, Fact::Saved(_) | Fact::RetAddr),
         })
     }
 
     /// The slots a `_setjmp`'s second return can keep, given every write the function makes to its
     /// frame: on a re-entry each slot holds its latest write, from wherever in the function, so it
     /// keeps the fact all of its writes imply (the meet over them). That is the JIT's `setjmp` save
-    /// area, which only the stores before the call write, and the prologue's callee-saved saves.
+    /// area, which only the stores before the call write, the prologue's callee-saved saves, and
+    /// the entry return address at offset `0` unless overwritten.
     fn reentry_facts(writes: &[FrameWrite]) -> Vec<Slot> {
         let mut slots: Vec<Slot> = Vec::new();
         for &w in writes {
@@ -636,16 +802,45 @@ pub(crate) mod x86 {
     /// whether the prologue's stack-overflow check (`emit_stack_check`, I5) has run on every path
     /// here. `checked` starts false, is set on the safe edge of the recognized check, and meets by
     /// AND, so it holds only where the check dominates — the condition a `call` is required to meet.
-    /// `copies[r] = Some(off)` says register `r` holds the 8-byte value the frame slot at entry-relative
-    /// offset `off` holds — the block-local identity `transfer_block` tracks (two reloads of one spill
-    /// are one value), carried across an edge so a `cmp` of a register at a block's entry and a
-    /// `cmov` of a reload of the same spill inside it are one value to the D63 rule (#2788 — Cranelift
-    /// rematerializes a reload at a loop header, where every edge into it has just reloaded the slot).
+    /// A live location at a block boundary that a cross-block affine identity can refer to.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum Atom {
+        Slot(i16),
+        Reg(u8),
+    }
+
+    /// A cross-block symbolic identity carried in [`State::copies`]:
+    /// - `Slot(off, disp)`: `slot[off] + disp`
+    /// - `Reg(base, disp)`: `reg[base] + disp` (`base < r` so ties are acyclic)
+    /// - `Lin { base, index, scale, disp }`: `base + index * scale + disp` (`scale` in `{1, 2, 4, 8}`,
+    ///   with `base` and `index` non-`Lin` live locations; for `scale == 1`, `base <= index`
+    ///   canonically), so a hoisted `[b + i*s]` compared by D63 stays tied across block splits to a
+    ///   later rematerialized `[b + i*s + d]`.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum CopyOf {
+        Slot(i16, i32),
+        Reg(u8, i32),
+        Lin {
+            base: Option<Atom>,
+            index: Atom,
+            scale: u8,
+            disp: i32,
+        },
+    }
+
+    /// `copies[r]` records a cross-block affine identity for register `r` — `slot[off] + disp`,
+    /// `reg[base] + disp` (`base < r`), or `base + index * scale + disp` — so D63's `cmp` and
+    /// `cmov` still see they share a base value when Cranelift splits the address computation or
+    /// reload across a block boundary (#2788).
     #[derive(Clone, PartialEq, Eq)]
     struct State {
         regs: [Fact; 16],
         slots: Vec<Slot>,
-        copies: [Option<i16>; 16],
+        copies: [Option<CopyOf>; 16],
+        /// Cross-block affine slot-to-slot ties `(dst, src, disp)` (`src < dst`), meaning
+        /// `slot[dst] == slot[src] + disp` (when Cranelift spills both a base and an offset index
+        /// across a block boundary). Sorted by `dst` so `src` is always resolved first.
+        slot_copies: Vec<(i16, i16, i32)>,
         checked: bool,
     }
 
@@ -657,6 +852,7 @@ pub(crate) mod x86 {
                 regs: [Fact::Unknown; 16],
                 slots: Vec::new(),
                 copies: [None; 16],
+                slot_copies: Vec::new(),
                 checked: false,
             }
         }
@@ -678,8 +874,12 @@ pub(crate) mod x86 {
             }
             State {
                 regs,
-                slots: Vec::new(),
+                slots: vec![Slot {
+                    off: 0,
+                    fact: Fact::RetAddr,
+                }],
                 copies: [None; 16],
+                slot_copies: Vec::new(),
                 checked: false,
             }
         }
@@ -698,19 +898,151 @@ pub(crate) mod x86 {
                     slots.push(Slot { off: s.off, fact });
                 }
             }
-            // A register stays tied to a slot only if it is tied to that slot on both paths.
-            let copies = std::array::from_fn(|r| {
-                (self.copies[r] == other.copies[r])
-                    .then_some(self.copies[r])
-                    .flatten()
+            // A register stays tied if both paths imply the same tie — including when one path
+            // names an equivalent slot via `slot_copies` (`slot[a] == slot[b] + k`), or when one
+            // path has a constant operand that collapses `Lin` to a simpler `Slot`/`Reg`/`Const`.
+            let copies = std::array::from_fn(|r| match (self.copies[r], other.copies[r]) {
+                (a, b) if a == b => a,
+                (Some(CopyOf::Slot(o, d)), _) if other.reg_slot_disp(r, o) == Some(d) => {
+                    Some(CopyOf::Slot(o, d))
+                }
+                (_, Some(CopyOf::Slot(o, d))) if self.reg_slot_disp(r, o) == Some(d) => {
+                    Some(CopyOf::Slot(o, d))
+                }
+                (
+                    Some(
+                        c @ CopyOf::Lin {
+                            base,
+                            index,
+                            scale,
+                            disp,
+                        },
+                    ),
+                    _,
+                ) if other.implies_lin(r, base, index, scale, disp) => Some(c),
+                (
+                    _,
+                    Some(
+                        c @ CopyOf::Lin {
+                            base,
+                            index,
+                            scale,
+                            disp,
+                        },
+                    ),
+                ) if self.implies_lin(r, base, index, scale, disp) => Some(c),
+                _ => None,
             });
+            // A slot-to-slot tie survives only if both paths carry the identical tie.
+            let slot_copies = self
+                .slot_copies
+                .iter()
+                .copied()
+                .filter(|t| other.slot_copies.contains(t))
+                .collect();
             // The check dominates a point only if it dominates on both incoming paths.
             State {
                 regs,
                 slots,
                 copies,
+                slot_copies,
                 checked: self.checked && other.checked,
             }
+        }
+        /// Canonical `(root_slot, offset)` for `o` under `self.slot_copies`, such that
+        /// `slot[o] == slot[root_slot] + offset`.
+        fn slot_root(&self, o: i16) -> (i16, i32) {
+            match self.slot_copies.iter().find(|&&(dst, _, _)| dst == o) {
+                Some(&(_, src, disp)) if src < o => (src, disp),
+                _ => (o, 0),
+            }
+        }
+        /// If `self` proves `reg[r] == slot[target] + disp`, return `Some(disp)`.
+        fn reg_slot_disp(&self, r: usize, target: i16) -> Option<i32> {
+            let CopyOf::Slot(o, d) = self.copies[r]? else {
+                return None;
+            };
+            if o == target {
+                return Some(d);
+            }
+            let (r1, d1) = self.slot_root(o);
+            let (r2, d2) = self.slot_root(target);
+            (r1 == r2)
+                .then(|| d.checked_add(d1)?.checked_sub(d2))
+                .flatten()
+        }
+        /// Whether `self` proves `reg[r] == base + index * scale + disp` (mod 2^64): either
+        /// directly via `self.copies[r]`, or because one operand is a known `Fact::Const` in
+        /// `self` and the remaining single-atom identity holds.
+        fn implies_lin(
+            &self,
+            r: usize,
+            base: Option<Atom>,
+            index: Atom,
+            scale: u8,
+            disp: i32,
+        ) -> bool {
+            if self.copies[r]
+                == Some(CopyOf::Lin {
+                    base,
+                    index,
+                    scale,
+                    disp,
+                })
+            {
+                return true;
+            }
+            let atom_const = |a: Atom| -> Option<i64> {
+                let f = match a {
+                    Atom::Reg(reg) => self.regs[usize::from(reg)],
+                    Atom::Slot(o) => self.slot_get(i64::from(o)),
+                };
+                match f {
+                    Fact::Const(k) => Some(k),
+                    _ => None,
+                }
+            };
+            let matches_atom_disp = |a: Atom, d: i64| -> bool {
+                let Ok(d32) = i32::try_from(d) else {
+                    return false;
+                };
+                match a {
+                    Atom::Slot(o) => self.reg_slot_disp(r, o) == Some(d32),
+                    Atom::Reg(reg) => {
+                        (usize::from(reg) == r && d32 == 0)
+                            || self.copies[r] == Some(CopyOf::Reg(reg, d32))
+                            || d32.checked_neg().is_some_and(|nd| {
+                                self.copies[usize::from(reg)] == Some(CopyOf::Reg(r as u8, nd))
+                            })
+                    }
+                }
+            };
+            if let Some(k) = atom_const(index) {
+                let total = k
+                    .wrapping_mul(i64::from(scale))
+                    .wrapping_add(i64::from(disp));
+                match base {
+                    Some(b) => {
+                        if matches_atom_disp(b, total) {
+                            return true;
+                        }
+                    }
+                    None => {
+                        if self.regs[r] == Fact::Const(total) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if scale == 1 {
+                if let Some(k) = base.and_then(atom_const) {
+                    let total = k.wrapping_add(i64::from(disp));
+                    if matches_atom_disp(index, total) {
+                        return true;
+                    }
+                }
+            }
+            false
         }
         /// The fact spilled to the 8-byte slot at `off`, or `Unknown` if no slot is tracked there.
         fn slot_get(&self, off: i64) -> Fact {
@@ -735,39 +1067,46 @@ pub(crate) mod x86 {
         fn clear_slots(&mut self) {
             self.slots.clear();
         }
-        /// Drop the data spill slots but keep the callee-saved save slots (`Saved(r)`). A call that
-        /// is passed a frame pointer may have the host write through it, so a spilled pointer no
-        /// longer holds; but the callee-saved save area is the function's own prologue/epilogue real
-        /// estate, its address never handed to a callee, so its slots survive every call (#2603 PR
-        /// 3). PR 3b's per-argument host contracts replace this with exactly which slot a call writes.
+        /// Drop the data spill slots but keep the callee-saved save slots (`Saved(r)`) and the
+        /// return address (`RetAddr`). A call that is passed a frame pointer may have the host
+        /// write through it, so a spilled pointer no longer holds; but the callee-saved save area
+        /// and return address are the function's own prologue/epilogue real estate, never handed
+        /// to a callee, so those slots survive every call (#2603 PR 3).
         fn clear_data_slots(&mut self) {
-            self.slots.retain(|e| matches!(e.fact, Fact::Saved(_)));
-        }
-        /// Loop-header widening (#2535): the standard widening operator, `self ∇ prev`, with `prev` the
-        /// header's in-state from the previous round. A fact whose value can grow each iteration must
-        /// drop to `Unknown` once it grows, or the fixpoint might not settle. Only `WinPtr` grows — a
-        /// loop that strides a window pointer (`add winptr, stride`) raises its offset every round
-        /// ([`addr_fact`] → `WinPtr(off + stride)`), so a `WinPtr` whose offset **rose since last
-        /// round** is dropped. A `WinPtr` held at the same offset is loop-invariant (a window base kept
-        /// live across the loop) and **survives**: dropping it unconditionally — as this did before —
-        /// loses the fact for the post-loop access through it, a false disagreement the shadow
-        /// validator logs today and a rejection once the gate fails closed (#2536). A `Bounded` does
-        /// **not** grow: it comes only from an `and` mask or a byte zero-extend, a constant bound
-        /// re-established each iteration — `add`/`sub` on a `Bounded` yields `Unknown`, never a wider
-        /// bound — so it never widens. The context-param and `Confined` facts are loop-invariant;
-        /// `meet` still weakens a fact a back edge disagrees on, and `verify` rejects any proposal the
-        /// round cap cut short, so this stays sound and terminating.
-        fn widen_against(&mut self, prev: Option<&State>) {
-            // A `WinPtr` strides iff its offset is strictly above the previous round's at the same
-            // place; a newly-`WinPtr` slot/reg (no prior `WinPtr` there) is not yet growing.
-            let grew = |new: &Fact, old: Option<Fact>| matches!((new, old), (Fact::WinPtr(a), Some(Fact::WinPtr(b))) if *a > b);
-            for (r, f) in self.regs.iter_mut().enumerate() {
-                if grew(f, prev.map(|p| p.regs[r])) {
-                    *f = Fact::Unknown;
-                }
-            }
             self.slots
-                .retain(|e| !grew(&e.fact, prev.map(|p| p.slot_get(e.off))));
+                .retain(|e| matches!(e.fact, Fact::Saved(_) | Fact::RetAddr));
+        }
+        /// Loop-header widening (#2535): the standard widening operator, `prev ∇ self`, with `prev`
+        /// the header's in-state from the previous round. Any numeric fact whose bound/offset grew
+        /// strictly since `prev` is widened so the fixpoint terminates in a finite number of steps
+        /// while invariant facts survive: `WinPtr`, `Confined`, and `LowByte` drop to `Unknown`,
+        /// and a growing `Bounded` widens first to `W32` (preserving 32-bit window-index bounds
+        /// across loops) and then to `Unknown`.
+        fn widen_against(&mut self, prev: Option<&State>) {
+            let widen = |new: Fact, old: Option<Fact>| match (new, old) {
+                (Fact::WinPtr(a), Some(Fact::WinPtr(b))) if a > b => Fact::Unknown,
+                (Fact::Bounded(a), Some(Fact::Bounded(b))) if a > b => {
+                    if a <= W32 && b < W32 {
+                        Fact::Bounded(W32)
+                    } else {
+                        Fact::Unknown
+                    }
+                }
+                (Fact::Confined { bound: a, .. }, Some(Fact::Confined { bound: b, .. }))
+                    if a > b =>
+                {
+                    Fact::Unknown
+                }
+                (Fact::LowByte(a), Some(Fact::LowByte(b))) if a > b => Fact::Unknown,
+                _ => new,
+            };
+            for (r, f) in self.regs.iter_mut().enumerate() {
+                *f = widen(*f, prev.map(|p| p.regs[r]));
+            }
+            for e in &mut self.slots {
+                e.fact = widen(e.fact, prev.map(|p| p.slot_get(e.off)));
+            }
+            self.slots.retain(|e| e.fact != Fact::Unknown);
         }
     }
 
@@ -782,12 +1121,26 @@ pub(crate) mod x86 {
                 .slots
                 .iter()
                 .all(|s| out.slot_get(s.off).meet(s.fact) == s.fact)
-            // A register-slot tie, like `checked`, may be asserted only where the out-state has it.
+            // A register tie, like `checked`, may be asserted only where the out-state implies it.
             && inn
                 .copies
                 .iter()
-                .zip(&out.copies)
-                .all(|(i, o)| i.is_none() || i == o)
+                .enumerate()
+                .all(|(r, i)| match *i {
+                    None => true,
+                    Some(CopyOf::Slot(o, d)) => out.reg_slot_disp(r, o) == Some(d),
+                    Some(CopyOf::Lin {
+                        base,
+                        index,
+                        scale,
+                        disp,
+                    }) => out.implies_lin(r, base, index, scale, disp),
+                    Some(c) => out.copies[r] == Some(c),
+                })
+            && inn
+                .slot_copies
+                .iter()
+                .all(|t| out.slot_copies.contains(t))
             // `checked` is a fact too: a proposal may assert it only where the out-state has it.
             && (!inn.checked || out.checked)
     }
@@ -1023,7 +1376,13 @@ pub(crate) mod x86 {
         let Some(r) = d.operands.rm_reg else {
             return Err("indirect jmp through memory".into());
         };
-        let out = transfer_block(insns, State::top(), None, ctx, false, None).fall;
+        // Seed `rsp` at an arbitrary block-local origin `0` so two reloads of the same spill slot
+        // inside the block (e.g. Cranelift reloading a spilled `br_table` index for `cmp` and
+        // `cmov`) tie as one value. Any store through an unverified base clears `slots`/`slot_vals`
+        // in `slot_effect`, keeping this sound even standalone.
+        let mut start = State::top();
+        start.regs[reg::RSP as usize] = Fact::Stack(Some(0));
+        let out = transfer_block(insns, start, None, ctx, false, None).fall;
         let Fact::TableTarget { at, n } = out.regs[r as usize & 15] else {
             return Err(format!(
                 "indirect jmp through r{r}, which holds no jump-table target"
@@ -1247,7 +1606,14 @@ pub(crate) mod x86 {
             if round > 0 {
                 states = propose(cfg, at);
             }
-            let mut writes = Vec::new();
+            let mut writes = vec![(
+                0,
+                FrameWrite::At {
+                    lo: 0,
+                    hi: 8,
+                    fact: Fact::RetAddr,
+                },
+            )];
             for (i, s) in states.iter().enumerate() {
                 if let Some(s) = s {
                     transfer_block(
@@ -1303,7 +1669,14 @@ pub(crate) mod x86 {
                         });
                     }
                 }
-                if let Some(mut s) = cur {
+                if let Some(cur) = cur {
+                    // Enforce monotonicity: `in_st[i]` can only move down the lattice (meeting
+                    // with `prev` also keeps `prev`'s slot order and prevents a widened header
+                    // from bouncing back up to a narrower fact and oscillating).
+                    let mut s = match &in_st[i] {
+                        Some(prev) => prev.meet(&cur),
+                        None => cur,
+                    };
                     if is_header[i] {
                         s.widen_against(in_st[i].as_ref());
                     }
@@ -1475,16 +1848,56 @@ pub(crate) mod x86 {
         }
     }
 
-    /// Check that a function exit restores `rsp` to the return address (`Stack(Some(0))`) and every
-    /// callee-saved register to its entry value (`Saved(r)`). A `Saved` reaches here through the
-    /// spill slot the prologue saved it to and the epilogue reloaded it from.
-    fn exit_restores(out: &State, at: usize, findings: &mut Vec<Finding>) {
-        if out.regs[reg::RSP as usize] != Fact::Stack(Some(0)) {
+    /// The entry-relative `rsp` offset expected at exit terminator `d`: `self_pops - exit_pops`,
+    /// where `exit_pops` is `0` for `ret` (`0xC3`), `imm16` for `ret imm16` (`0xC2`, including a
+    /// Tail-CC function whose prologue pre-grew its outgoing tail-call stack area and relocated the
+    /// return address), or `callee.pops` for a direct/indirect tail call. Either way, the caller's
+    /// caller observes `rsp = 8 + self_pops` on return.
+    fn exit_rsp(d: &Decoded, pos: usize, state: &State, ctx: Ctx) -> i64 {
+        let exit_pops = match d.kind {
+            Kind::Ret => {
+                if d.imm_len == 2 {
+                    let end = pos + d.len;
+                    ctx.bytes
+                        .get(end - 2..end)
+                        .filter(|_| !ctx.patched(end - 2, 2))
+                        .map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])))
+                } else {
+                    Some(0)
+                }
+            }
+            Kind::DirectJmp { .. } => ctx
+                .call_reloc(pos, d)
+                .and_then(|r| r.callee)
+                .and_then(|c| c.pops),
+            Kind::IndirectJmp => indirect_callee(state, d, ctx).and_then(|c| c.pops),
+            _ => None,
+        };
+        match (ctx.frame.stack_args, exit_pops) {
+            (Some(mine), Some(theirs)) => i64::from(mine) - i64::from(theirs),
+            _ => 0,
+        }
+    }
+
+    /// Check that a function exit restores `rsp` to `want_rsp` (`self_pops - exit_pops`), leaves
+    /// the intact entry return address (`Fact::RetAddr`) at `[want_rsp, want_rsp + 8)`, and
+    /// restores every callee-saved register to its entry value (`Saved(r)`).
+    fn exit_restores(out: &State, at: usize, want_rsp: i64, findings: &mut Vec<Finding>) {
+        if out.regs[reg::RSP as usize] != Fact::Stack(Some(want_rsp)) {
             findings.push(Finding {
                 at,
                 why: format!(
-                    "exit with rsp not restored to the return address ({:?})",
+                    "exit with rsp not restored to the return address ({:?}, expected Stack(Some({want_rsp})))",
                     out.regs[reg::RSP as usize]
+                ),
+            });
+        }
+        if out.slot_get(want_rsp) != Fact::RetAddr {
+            findings.push(Finding {
+                at,
+                why: format!(
+                    "exit without intact return address at rsp offset {want_rsp} ({:?})",
+                    out.slot_get(want_rsp)
                 ),
             });
         }
@@ -1653,7 +2066,12 @@ pub(crate) mod x86 {
     /// value `r & k` (the input's symbolic value and the mask).
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Vn {
-        Sum(Sym, Sym),
+        Sum(u32, u32),
+        Scaled {
+            base: Option<u32>,
+            index: u32,
+            scale: u8,
+        },
         Mask(Sym, i64),
     }
 
@@ -1806,14 +2224,167 @@ pub(crate) mod x86 {
         // both of one source). Each expression gets one id, so two instructions computing it share a
         // symbolic value and are a known constant apart, which the `cmov` rule then confines (#2858).
         let mut vn: Vec<(Vn, u32)> = Vec::new();
-        // The identity the in-state carries across the edge (`State::copies`): a register tied to a
-        // slot holds the slot's value, so the slot starts as that register's value, and registers
-        // tied to one slot start as one value.
+        // Cross-block slot-to-slot affine ties (`slot[dst] == slot[src] + disp`, `src < dst`):
+        // seed `slot_vals` before register ties so both share the same symbolic id.
+        for &(dst, src, disp) in &state.slot_copies {
+            if src >= dst {
+                continue;
+            }
+            let (dst, src, disp) = (i64::from(dst), i64::from(src), i64::from(disp));
+            if slot_vals.iter().any(|&(o, _)| o == dst) {
+                continue;
+            }
+            let base = match slot_vals.iter().find(|&&(o, _)| o == src) {
+                Some(&(_, s)) => s,
+                None => {
+                    let s = Sym {
+                        id: next_id,
+                        off: 0,
+                    };
+                    next_id += 1;
+                    slot_vals.push((src, s));
+                    s
+                }
+            };
+            if let Some(total) = base.off.checked_add(disp) {
+                slot_vals.push((
+                    dst,
+                    Sym {
+                        id: base.id,
+                        off: total,
+                    },
+                ));
+            }
+        }
+        // The identity the in-state carries across the edge (`State::copies`):
+        // 1. `Slot(off, disp)` holds `slot[off] + disp`.
+        // 2. Non-`Lin` `Reg(base, disp)` (`base < r`) holds `sym[base] + disp`.
+        // 3. `Lin { base, index, scale, disp }` holds `base + index * scale + disp` via `vn`
+        //    (referencing only slots and non-`Lin` registers, so seeding is acyclic).
+        // 4. `Reg(base, disp)` whose `base` is `Lin` (or `Lin`-derived) follows `sym[base] + disp`.
+        fn slot_sym(slot_vals: &mut Vec<(i64, Sym)>, next_id: &mut u32, off: i64) -> Sym {
+            if let Some(&(_, s)) = slot_vals.iter().find(|&&(o, _)| o == off) {
+                return s;
+            }
+            let s = Sym {
+                id: *next_id,
+                off: 0,
+            };
+            *next_id += 1;
+            slot_vals.push((off, s));
+            s
+        }
+        let mut lin_mask = 0u16;
         for (r, tie) in state.copies.iter().enumerate() {
-            if let Some(off) = tie.map(i64::from) {
-                match slot_vals.iter().find(|&&(o, _)| o == off) {
-                    Some(&(_, s)) => sym[r] = s,
-                    None => slot_vals.push((off, sym[r])),
+            match *tie {
+                Some(CopyOf::Slot(off, disp)) => {
+                    let base = slot_sym(&mut slot_vals, &mut next_id, i64::from(off));
+                    if let Some(total) = base.off.checked_add(i64::from(disp)) {
+                        sym[r] = Sym {
+                            id: base.id,
+                            off: total,
+                        };
+                    }
+                }
+                Some(CopyOf::Reg(base, disp)) if usize::from(base) < r => {
+                    if (lin_mask & bit(base)) != 0 {
+                        lin_mask |= bit(r as u8);
+                    } else {
+                        let b = sym[usize::from(base)];
+                        if let Some(total) = b.off.checked_add(i64::from(disp)) {
+                            sym[r] = Sym {
+                                id: b.id,
+                                off: total,
+                            };
+                        }
+                    }
+                }
+                Some(CopyOf::Lin { .. }) => {
+                    lin_mask |= bit(r as u8);
+                }
+                _ => {}
+            }
+        }
+        if lin_mask != 0 {
+            for (r, tie) in state.copies.iter().enumerate() {
+                let Some(CopyOf::Lin {
+                    base,
+                    index,
+                    scale,
+                    disp,
+                }) = *tie
+                else {
+                    continue;
+                };
+                let seeded = {
+                    let mut atom_sym = |a: Atom| -> Option<Sym> {
+                        match a {
+                            Atom::Slot(off) => {
+                                Some(slot_sym(&mut slot_vals, &mut next_id, i64::from(off)))
+                            }
+                            Atom::Reg(reg)
+                                if usize::from(reg) != r && (lin_mask & bit(reg)) == 0 =>
+                            {
+                                Some(sym[usize::from(reg)])
+                            }
+                            _ => None,
+                        }
+                    };
+                    atom_sym(index).and_then(|si| {
+                        if scale == 1 {
+                            base.and_then(&mut atom_sym).and_then(|sb| {
+                                let off =
+                                    sb.off.checked_add(si.off)?.checked_add(i64::from(disp))?;
+                                let key = Vn::Sum(sb.id.min(si.id), sb.id.max(si.id));
+                                Some((key, off))
+                            })
+                        } else if matches!(scale, 2 | 4 | 8) {
+                            si.off
+                                .checked_mul(i64::from(scale))
+                                .and_then(|scaled_off| match base {
+                                    Some(b) => {
+                                        let sb = atom_sym(b)?;
+                                        let off = scaled_off
+                                            .checked_add(sb.off)?
+                                            .checked_add(i64::from(disp))?;
+                                        let key = Vn::Scaled {
+                                            base: Some(sb.id),
+                                            index: si.id,
+                                            scale,
+                                        };
+                                        Some((key, off))
+                                    }
+                                    None => {
+                                        let off = scaled_off.checked_add(i64::from(disp))?;
+                                        let key = Vn::Scaled {
+                                            base: None,
+                                            index: si.id,
+                                            scale,
+                                        };
+                                        Some((key, off))
+                                    }
+                                })
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some((key, off)) = seeded {
+                    let id = value_number(&mut vn, &mut next_id, key);
+                    sym[r] = Sym { id, off };
+                }
+            }
+            for (r, tie) in state.copies.iter().enumerate() {
+                if let Some(CopyOf::Reg(base, disp)) = *tie {
+                    if usize::from(base) < r && (lin_mask & bit(base)) != 0 {
+                        let b = sym[usize::from(base)];
+                        if let Some(total) = b.off.checked_add(i64::from(disp)) {
+                            sym[r] = Sym {
+                                id: b.id,
+                                off: total,
+                            };
+                        }
+                    }
                 }
             }
         }
@@ -1824,18 +2395,19 @@ pub(crate) mod x86 {
                 mem_policy(pos, &d, &state, ctx, f);
                 frame_bound(&state, pos, f);
                 // Leaving the function (a `ret` or a tail call, this block's terminator) must restore
-                // `rsp` to the return address and every callee-saved register (claim item 4). Checked
-                // against the state *before* the terminator, since `ret` then clobbers `rsp` (it pops
-                // the return address). A tail callee inherits the restored registers and restores
-                // them on its own exit.
+                // `rsp` to the return address (`0` for `ret`, or `self_pops - callee_pops` for a tail
+                // call adjusting outgoing stack arguments), keep the entry return address intact at
+                // `[rsp, rsp + 8)`, and restore every callee-saved register (claim item 4). Checked
+                // against the state *before* the terminator, since `ret` then clobbers `rsp`.
                 if exit && Some(pos) == last {
-                    exit_restores(&state, pos, f);
+                    let want_rsp = exit_rsp(&d, pos, &state, ctx);
+                    exit_restores(&state, pos, want_rsp, f);
                 }
             }
             let end = pos + d.len;
             // An immediate the linker patches is not the value that runs.
             let imm_ok = !ctx.patched(end - usize::from(d.imm_len), usize::from(d.imm_len));
-            let written = writes_of(&d);
+            let mut written = writes_of(&d);
             // The registers the semantic below sets precisely; every other register the instruction
             // writes becomes `Unknown`.
             let mut defined = 0u16;
@@ -1902,7 +2474,7 @@ pub(crate) mod x86 {
             // sum, which [`pairs`] gives one value per operand pair so two such sums are related
             // (#2858). `None` when no single tracked value plus a constant fits.
             let lea_tie: Option<Sym> = match (d.eff, d.operands.mem) {
-                (Eff::Lea { full: true, .. }, Some(m)) if !m.rip => {
+                (Eff::Lea { w: 8, .. }, Some(m)) if !m.rip => {
                     let k = |r: u8| konst(&state, Opnd::Reg(r), 8).map(|v| v as i64);
                     // `sym_of(r) + o`, when it doesn't overflow.
                     let tie = |r: u8, o: i64| {
@@ -1915,25 +2487,75 @@ pub(crate) mod x86 {
                             match k(i).and_then(|x| x.checked_mul(i64::from(m.scale))) {
                                 Some(x) => x.checked_add(m.disp).and_then(|o| tie(b, o)),
                                 // `[b + i]` (scale 1): a constant operand folds into the other; two
-                                // non-constant operands form the sum `pairs` ties.
+                                // non-constant operands form the sum `vn` ties.
                                 None if m.scale == 1 => match k(b) {
                                     Some(x) => x.checked_add(m.disp).and_then(|o| tie(i, o)),
                                     None => {
                                         let (a, c) = (sym_of(b), sym_of(i));
-                                        // `a + b == b + a`, so order the key canonically.
-                                        let key = if (a.id, a.off) <= (c.id, c.off) {
-                                            Vn::Sum(a, c)
-                                        } else {
-                                            Vn::Sum(c, a)
-                                        };
-                                        let id = value_number(&mut vn, &mut next_id, key);
-                                        Some(Sym { id, off: m.disp })
+                                        a.off
+                                            .checked_add(c.off)
+                                            .and_then(|o| o.checked_add(m.disp))
+                                            .map(|off| {
+                                                let key = Vn::Sum(a.id.min(c.id), a.id.max(c.id));
+                                                let id = value_number(&mut vn, &mut next_id, key);
+                                                Sym { id, off }
+                                            })
                                     }
                                 },
-                                None => None,
+                                // `[b + i*s + disp]` (scale 2/4/8): value-numbered so D63's
+                                // `[b + i*s]` compare ties to `[b + i*s + disp]`'s index.
+                                None => {
+                                    let si = sym_of(i);
+                                    let scaled_off = si.off.checked_mul(i64::from(m.scale));
+                                    match k(b) {
+                                        Some(x) => scaled_off
+                                            .and_then(|o| o.checked_add(x))
+                                            .and_then(|o| o.checked_add(m.disp))
+                                            .map(|off| {
+                                                let key = Vn::Scaled {
+                                                    base: None,
+                                                    index: si.id,
+                                                    scale: m.scale,
+                                                };
+                                                let id = value_number(&mut vn, &mut next_id, key);
+                                                Sym { id, off }
+                                            }),
+                                        None => {
+                                            let sb = sym_of(b);
+                                            scaled_off
+                                                .and_then(|o| o.checked_add(sb.off))
+                                                .and_then(|o| o.checked_add(m.disp))
+                                                .map(|off| {
+                                                    let key = Vn::Scaled {
+                                                        base: Some(sb.id),
+                                                        index: si.id,
+                                                        scale: m.scale,
+                                                    };
+                                                    let id =
+                                                        value_number(&mut vn, &mut next_id, key);
+                                                    Sym { id, off }
+                                                })
+                                        }
+                                    }
+                                }
                             }
                         }
                         (None, Some(i)) if m.scale == 1 => tie(i, m.disp),
+                        (None, Some(i)) => {
+                            let si = sym_of(i);
+                            si.off
+                                .checked_mul(i64::from(m.scale))
+                                .and_then(|o| o.checked_add(m.disp))
+                                .map(|off| {
+                                    let key = Vn::Scaled {
+                                        base: None,
+                                        index: si.id,
+                                        scale: m.scale,
+                                    };
+                                    let id = value_number(&mut vn, &mut next_id, key);
+                                    Sym { id, off }
+                                })
+                        }
                         _ => None,
                     }
                 }
@@ -2057,7 +2679,32 @@ pub(crate) mod x86 {
                     };
                     set(&mut state, dst, f);
                 }
-                Eff::Wr32 { dst } => set(&mut state, dst, Fact::Bounded(W32)),
+                Eff::ImulImm { dst, src, imm } => {
+                    // 64-bit `imul dst, src, imm`: a non-negative immediate preserves a bound when
+                    // the product cannot carry out (`v < n ⇒ v·k ≤ (n−1)·k`).
+                    let f = if !imm_ok {
+                        Fact::Unknown
+                    } else if imm == 0 {
+                        Fact::Const(0)
+                    } else {
+                        match fact(&state, src) {
+                            Fact::Const(c) => Fact::Const(c.wrapping_mul(imm)),
+                            Fact::Bounded(n) if n > 0 && imm > 0 => (n - 1)
+                                .checked_mul(imm as u64)
+                                .and_then(|m| m.checked_add(1))
+                                .map_or(Fact::Unknown, Fact::Bounded),
+                            _ => Fact::Unknown,
+                        }
+                    };
+                    set(&mut state, dst, f);
+                }
+                Eff::Wr32(mask) => {
+                    for r in 0..16u8 {
+                        if (mask & (1 << r)) != 0 {
+                            set(&mut state, r, Fact::Bounded(W32));
+                        }
+                    }
+                }
                 Eff::Cmov { dst, cc, w } => {
                     let src = d.operands.rm_reg;
                     let f = cmov_fact(
@@ -2072,8 +2719,8 @@ pub(crate) mod x86 {
                     );
                     set(&mut state, dst, f);
                 }
-                Eff::Lea { dst, full: false } => set(&mut state, dst, Fact::Unknown),
-                Eff::Lea { dst, full: true } => {
+                Eff::Lea { dst, w: 4 } => set(&mut state, dst, Fact::Bounded(W32)),
+                Eff::Lea { dst, w: 8 } => {
                     let f = match d.operands.mem {
                         // A patched displacement names a symbol, not the function's rodata.
                         Some(m) if m.rip => {
@@ -2084,6 +2731,7 @@ pub(crate) mod x86 {
                     };
                     set(&mut state, dst, f);
                 }
+                Eff::Lea { dst, .. } => set(&mut state, dst, Fact::Unknown),
                 Eff::LoadReg { dst } => {
                     let f = d
                         .operands
@@ -2294,6 +2942,7 @@ pub(crate) mod x86 {
                     _ => Fact::Unknown,
                 };
                 set(&mut state, reg::RSP, rsp);
+                written = c.clobbers | bit(reg::RSP);
                 defined |= !c.clobbers;
             }
             for r in 0..16u8 {
@@ -2324,13 +2973,22 @@ pub(crate) mod x86 {
                     Some((dst, Some(s)))
                 }),
                 Eff::MovReg { dst, src } => Some((dst, Some(sym_of(src)))),
-                Eff::Lea { dst, full: true } => lea_tie.map(|s| (dst, Some(s))),
+                Eff::Lea { dst, w: 8 } => lea_tie.map(|s| (dst, Some(s))),
                 Eff::Alu { dst, alu, src } => match (alu, alu_k, src, dst_k) {
                     (Alu::Add, Some(k), ..) => Some((dst, offset(dst, Some(k)))),
                     (Alu::Sub, Some(k), ..) => Some((dst, offset(dst, k.checked_neg()))),
                     // A destination holding a constant `c`: `dst + s` is `s + c`. D63 compares
                     // `v = x − k` and selects `x + c'`, computed as `mov r, c'; add r, x` (#2799).
                     (Alu::Add, None, Opnd::Reg(s), Some(c)) => Some((dst, offset(s, Some(c)))),
+                    // Two non-constant registers: `dst + s` shares `Vn::Sum` with `lea [dst + s + disp]`.
+                    (Alu::Add, None, Opnd::Reg(s), None) => {
+                        let (a, c) = (sym_of(dst), sym_of(s));
+                        a.off.checked_add(c.off).map(|off| {
+                            let key = Vn::Sum(a.id.min(c.id), a.id.max(c.id));
+                            let id = value_number(&mut vn, &mut next_id, key);
+                            (dst, Some(Sym { id, off }))
+                        })
+                    }
                     // `and r, k` masks `r` — a deterministic function of `r`, so two `and`s of one
                     // value with the same mask are equal (D63 masks both its compared and its index,
                     // #2858). Value-numbered by the input value and the mask.
@@ -2364,14 +3022,219 @@ pub(crate) mod x86 {
                 sc_cmp = false;
             }
         }
-        // Carry the identity out: a register that still holds a frame slot's value (the slot's
-        // symbolic value, which every write to the register or the slot replaces) stays tied to it.
+        // Carry the identity out: prefer a register's incoming slot representative (when still valid)
+        // so extra spills or `slot_copies` inside a loop never flip a register's tie across a meet;
+        // otherwise pick any matching frame slot, or the lowest-numbered register `base < r`.
+        let in_copies = state.copies;
         state.copies = std::array::from_fn(|r| {
-            slot_vals
-                .iter()
-                .find(|&&(_, s)| s == sym[r])
-                .and_then(|&(o, _)| i16::try_from(o).ok())
+            let sr = sym[r];
+            let tie_slot = |o: i64, s: Sym| {
+                (s.id == sr.id)
+                    .then(|| {
+                        let off = i16::try_from(o).ok()?;
+                        let disp = sr
+                            .off
+                            .checked_sub(s.off)
+                            .and_then(|d| i32::try_from(d).ok())?;
+                        Some(CopyOf::Slot(off, disp))
+                    })
+                    .flatten()
+            };
+            in_copies[r]
+                .and_then(|c| match c {
+                    CopyOf::Slot(prev_o, _) => slot_vals
+                        .iter()
+                        .find(|&&(o, _)| o == i64::from(prev_o))
+                        .and_then(|&(o, s)| tie_slot(o, s)),
+                    CopyOf::Reg(..) | CopyOf::Lin { .. } => None,
+                })
+                .or_else(|| slot_vals.iter().find_map(|&(o, s)| tie_slot(o, s)))
+                .or_else(|| {
+                    (0..r).find_map(|base| {
+                        let sb = sym[base];
+                        (sb.id == sr.id)
+                            .then(|| {
+                                let disp = sr
+                                    .off
+                                    .checked_sub(sb.off)
+                                    .and_then(|d| i32::try_from(d).ok())?;
+                                Some(CopyOf::Reg(base as u8, disp))
+                            })
+                            .flatten()
+                    })
+                })
         });
+        if !vn.is_empty() {
+            let find_atom =
+                |target_id: u32, prefer: Option<Atom>, self_r: usize| -> Option<(Atom, i64)> {
+                    if let Some(a) = prefer {
+                        let matched = match a {
+                            Atom::Slot(o) => slot_vals
+                                .iter()
+                                .find(|&&(so, s)| so == i64::from(o) && s.id == target_id)
+                                .map(|&(_, s)| (a, s.off)),
+                            Atom::Reg(reg)
+                                if usize::from(reg) != self_r
+                                    && sym[usize::from(reg)].id == target_id =>
+                            {
+                                Some((a, sym[usize::from(reg)].off))
+                            }
+                            _ => None,
+                        };
+                        if matched.is_some() {
+                            return matched;
+                        }
+                    }
+                    slot_vals
+                        .iter()
+                        .find_map(|&(o, s)| {
+                            (s.id == target_id)
+                                .then(|| Some((Atom::Slot(i16::try_from(o).ok()?), s.off)))
+                                .flatten()
+                        })
+                        .or_else(|| {
+                            (0..16).find_map(|reg| {
+                                (reg != self_r && sym[reg].id == target_id)
+                                    .then_some((Atom::Reg(reg as u8), sym[reg].off))
+                            })
+                        })
+                };
+            for r in 0..16 {
+                if state.copies[r].is_some() {
+                    continue;
+                }
+                let sr = sym[r];
+                let Some(&(key, _)) = vn.iter().find(|&&(_, id)| id == sr.id) else {
+                    continue;
+                };
+                let prev = match in_copies[r] {
+                    Some(CopyOf::Lin { base, index, .. }) => Some((base, index)),
+                    _ => None,
+                };
+                state.copies[r] = match key {
+                    Vn::Sum(id_a, id_b) => {
+                        let (pa, pb) = match prev {
+                            Some((Some(p1), p2)) => {
+                                let p1_is_a = match p1 {
+                                    Atom::Slot(o) => slot_vals
+                                        .iter()
+                                        .any(|&(so, s)| so == i64::from(o) && s.id == id_a),
+                                    Atom::Reg(reg) => sym[usize::from(reg)].id == id_a,
+                                };
+                                if p1_is_a {
+                                    (Some(p1), Some(p2))
+                                } else {
+                                    (Some(p2), Some(p1))
+                                }
+                            }
+                            _ => (None, None),
+                        };
+                        find_atom(id_a, pa, r).zip(find_atom(id_b, pb, r)).and_then(
+                            |((a1, o1), (a2, o2))| {
+                                let disp = sr
+                                    .off
+                                    .checked_sub(o1)?
+                                    .checked_sub(o2)
+                                    .and_then(|d| i32::try_from(d).ok())?;
+                                let (base, index) = if a1 <= a2 { (a1, a2) } else { (a2, a1) };
+                                Some(CopyOf::Lin {
+                                    base: Some(base),
+                                    index,
+                                    scale: 1,
+                                    disp,
+                                })
+                            },
+                        )
+                    }
+                    Vn::Scaled {
+                        base: Some(id_b),
+                        index: id_i,
+                        scale,
+                    } => {
+                        let (pb, pi) = prev.map_or((None, None), |(b, i)| (b, Some(i)));
+                        find_atom(id_b, pb, r).zip(find_atom(id_i, pi, r)).and_then(
+                            |((ab, ob), (ai, oi))| {
+                                let scaled_oi = oi.checked_mul(i64::from(scale))?;
+                                let disp = sr
+                                    .off
+                                    .checked_sub(ob)?
+                                    .checked_sub(scaled_oi)
+                                    .and_then(|d| i32::try_from(d).ok())?;
+                                Some(CopyOf::Lin {
+                                    base: Some(ab),
+                                    index: ai,
+                                    scale,
+                                    disp,
+                                })
+                            },
+                        )
+                    }
+                    Vn::Scaled {
+                        base: None,
+                        index: id_i,
+                        scale,
+                    } => {
+                        let pi = prev.map(|(_, i)| i);
+                        find_atom(id_i, pi, r).and_then(|(ai, oi)| {
+                            let scaled_oi = oi.checked_mul(i64::from(scale))?;
+                            let disp = sr
+                                .off
+                                .checked_sub(scaled_oi)
+                                .and_then(|d| i32::try_from(d).ok())?;
+                            Some(CopyOf::Lin {
+                                base: None,
+                                index: ai,
+                                scale,
+                                disp,
+                            })
+                        })
+                    }
+                    Vn::Mask(..) => None,
+                };
+            }
+            let mut out_lin_mask = 0u16;
+            for (r, tie) in state.copies.iter().enumerate() {
+                match *tie {
+                    Some(CopyOf::Lin { .. }) => out_lin_mask |= bit(r as u8),
+                    Some(CopyOf::Reg(base, _)) if (out_lin_mask & bit(base)) != 0 => {
+                        out_lin_mask |= bit(r as u8);
+                    }
+                    _ => {}
+                }
+            }
+            if out_lin_mask != 0 {
+                for tie in &mut state.copies {
+                    if let Some(CopyOf::Lin { base, index, .. }) = *tie {
+                        let bad =
+                            |a: Atom| matches!(a, Atom::Reg(reg) if (out_lin_mask & bit(reg)) != 0);
+                        if base.is_some_and(bad) || bad(index) {
+                            *tie = None;
+                        }
+                    }
+                }
+            }
+        }
+        let mut sorted_slots = slot_vals;
+        sorted_slots.sort_by_key(|&(o, _)| o);
+        state.slot_copies = sorted_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(o, sd))| {
+                let dst = i16::try_from(o).ok()?;
+                sorted_slots[..idx].iter().find_map(|&(bo, sb)| {
+                    (sb.id == sd.id && bo < o)
+                        .then(|| {
+                            let src = i16::try_from(bo).ok()?;
+                            let disp = sd
+                                .off
+                                .checked_sub(sb.off)
+                                .and_then(|d| i32::try_from(d).ok())?;
+                            Some((dst, src, disp))
+                        })
+                        .flatten()
+                })
+            })
+            .collect();
         // Two terminating branches refine one out-edge.
         let mut taken = state.clone();
         let mut fall = state;
@@ -2684,7 +3547,32 @@ pub(crate) mod x86 {
         if !writes_memory(d) {
             return None;
         }
-        let Some(off) = frame_addr(state, &m)? else {
+        let Some(off_opt) = frame_addr(state, &m) else {
+            // A write through a proven non-stack region cannot alias the stack; any other
+            // (unverified/unknown) base might, so drop tracked slots (keeping `table_targets`
+            // sound even without layer 3).
+            let disjoint = m.rip
+                || [m.base, m.index].into_iter().flatten().any(|r| {
+                    matches!(
+                        state.regs[r as usize & 15],
+                        Fact::MemBase
+                            | Fact::WinPtr(_)
+                            | Fact::Vmctx
+                            | Fact::Cell(_)
+                            | Fact::ReturnArea(_)
+                            | Fact::FnTableBase
+                            | Fact::Record(_)
+                            | Fact::PageTable
+                            | Fact::RipRel(_)
+                    )
+                });
+            if !disjoint {
+                state.clear_slots();
+                return Some(FrameWrite::Anywhere);
+            }
+            return None;
+        };
+        let Some(off) = off_opt else {
             state.clear_slots();
             return Some(FrameWrite::Anywhere);
         };
@@ -2730,13 +3618,13 @@ pub(crate) mod x86 {
             | Eff::Alu { dst, .. }
             | Eff::Shr { dst, .. }
             | Eff::Shl { dst, .. }
-            | Eff::Wr32 { dst }
+            | Eff::ImulImm { dst, .. }
             | Eff::Cmov { dst, .. } => bit(dst),
             Eff::Push { .. } => bit(reg::RSP),
             Eff::Pop { dst } => bit(reg::RSP) | dst.map_or(0, bit),
             Eff::WrReg => d.operands.reg.map_or(0, bit),
             Eff::WrRm => d.operands.rm_reg.map_or(0, bit),
-            Eff::Wr(m) => m,
+            Eff::Wr(m) | Eff::Wr32(m) => m,
         };
         let implicit = match d.kind {
             Kind::DirectCall | Kind::IndirectCall => SYSV_CLOBBERS | bit(reg::RSP),
@@ -2878,9 +3766,12 @@ pub(crate) mod x86 {
             };
             let top = off.saturating_add(width as i64);
             let args = i64::from(ctx.frame.stack_args.unwrap_or(0));
-            let in_frame = top <= 0;
-            let in_args = off >= 8 && top <= 8 + args;
-            if !(off >= cur && (in_frame || in_args)) {
+            // `[cur, 0)` is the function's own frame; `[0, 8)` is the entry return address (which a
+            // tail call with a different stack-argument size reads to relocate and, when growing
+            // outgoing args, overwrites with outgoing arguments — `exit_restores` requires
+            // `Fact::RetAddr` at the exit `rsp`, so no return or tail call can run with a forged
+            // return address); `[8, 8 + args)` is the incoming stack-argument area.
+            if !(off >= cur && top <= 8 + args) {
                 flag(format!(
                     "stack {} [{off}, {top}) is outside the frame [{cur}, {})",
                     if write { "write" } else { "read" },
@@ -3113,8 +4004,9 @@ pub(crate) mod x86 {
         /// `setcc dst8`: writes 0 or 1 to `dst`'s low byte, leaving the rest of it.
         SetByte { dst: u8 },
         /// `lea dst, [mem]` — computes an address into `dst` (does **not** dereference). Only a 64-bit
-        /// one (`full`) yields a pointer; a narrower one truncates, so `dst` holds an unknown value.
-        Lea { dst: u8, full: bool },
+        /// one (`w == 8`) yields a pointer; a 32-bit one (`w == 4`) zero-extends to `< 2^32`; a 16-bit
+        /// one merges the low 16 bits and clobbers.
+        Lea { dst: u8, w: u8 },
         /// A 64-bit `add`/`sub`/`and dst, src`, `src` an immediate, a register, or a memory operand
         /// (the function's constant pool holds a mask too wide for an `imm32`).
         Alu { dst: u8, alu: Alu, src: Opnd },
@@ -3127,11 +4019,14 @@ pub(crate) mod x86 {
         /// the shift cannot overflow, `v < n ⇒ v << by < ((n − 1) << by) + 1`. A scaled index is
         /// formed this way (#2815). Other 64-bit shifts clobber `dst` (`WrRm`).
         Shl { dst: u8, by: u8 },
-        /// A 32-bit ALU or shift write of the register `dst`, which zero-extends: `dst < 2^32`, even
-        /// when the op wraps, which is what lets a lowering elide D63 for an index computed in 32
-        /// bits (#2815). Only for forms that are never 8-bit: a byte or 16-bit write keeps the
-        /// register's upper bits, so it stays a clobber (`WrRm`/`WrReg`).
-        Wr32 { dst: u8 },
+        /// A 64-bit `imul dst, src, imm`: preserves `Bounded` when `imm > 0` and `(n - 1) * imm`
+        /// does not overflow `u64` (e.g. stride scaling of a zero-extended 32-bit index).
+        ImulImm { dst: u8, src: u8, imm: i64 },
+        /// A 32-bit GP write of the registers in the mask, which zero-extends each to `< 2^32`, even
+        /// when the op wraps — what lets a lowering elide D63 for an index computed in 32 bits
+        /// (#2815). Only for forms that are never 8-bit: a byte or 16-bit write keeps the
+        /// register's upper bits, so it stays a clobber (`WrRm`/`WrReg`/`Wr`).
+        Wr32(u16),
         /// A 32- or 64-bit `cmp lhs, rhs` (it computes `lhs − rhs`), or a `test r, r`, which sets the
         /// flags `cmp r, 0` does. Writes only the flags.
         Cmp { w: u8, lhs: Opnd, rhs: Opnd },
@@ -3225,7 +4120,7 @@ pub(crate) mod x86 {
     };
 
     /// Decode the instruction at `bytes[start..]`. Returns [`UNDECODABLE`] (length 0) for an encoding
-    /// not modelled yet or a truncated instruction — a logged disagreement in shadow mode.
+    /// not modelled yet or a truncated instruction — rejected by the policy.
     pub(crate) fn decode(bytes: &[u8], start: usize) -> Decoded {
         let mut c = Cursor { bytes, pos: start };
         decode_inner(&mut c, start).unwrap_or(UNDECODABLE)
@@ -3384,11 +4279,17 @@ pub(crate) mod x86 {
     enum EffIntent {
         /// Writes no GP register (flags-only, control flow, SSE/vector, fences, nops).
         NoGp,
-        /// Writes `operands.reg` with an unmodeled value (`op reg, r/m`).
+        /// Writes `operands.reg` with an unmodeled value (`op reg, r/m`), including byte forms.
         WrReg,
+        /// Non-byte `op reg, r/m`: 32-bit form (`osz == 4`) zero-extends to `< 2^32`.
+        WrRegZext,
+        /// `imul reg, r/m, imm` (`69`/`6B`): 64-bit register form preserves bounds; 32-bit zero-extends.
+        ImulImm,
         /// Writes `operands.rm_reg` (a register r/m) with an unmodeled value; a memory r/m writes
         /// memory, no GP register.
         WrRm,
+        /// Non-byte `op r/m, ...`: 32-bit register form (`osz == 4`, `!mem`) zero-extends to `< 2^32`.
+        WrRmZext,
         /// Writes a fixed implicit GP mask (`mul`/`div` → rax,rdx; `pop r`/`xchg eax,r`; …).
         Wr(u16),
         /// `mov reg, r/m` — a GP-GP move (fact copy) or a load.
@@ -3432,7 +4333,7 @@ pub(crate) mod x86 {
         /// a byte operation), so never a tracked value.
         ByteAluImm,
         /// `0xF6/0xF7 /digit` — test (writes flags), not/neg (writes r/m), or mul/div (writes rax,rdx).
-        Group3(u8),
+        Group3 { digit: u8, byte: bool },
         /// `0xFF /digit` — inc/dec (writes r/m), push r/m, or call/jmp (no GP write of their own).
         Group5(u8),
         /// `cmovcc reg, r/m`, `cc` its condition.
@@ -3454,8 +4355,9 @@ pub(crate) mod x86 {
     /// may carry one; a narrower write truncates, zero-extends or merges, and therefore *clobbers* the
     /// destination. The exceptions, each exact, are 32-bit writes, which zero-extend: a `mov r, imm`
     /// gives a known value, a reg-reg `mov` keeps a bounded source's bound (#2784), a `cmp`/`cmov`
-    /// pair confines what the `cmov` selects (#2603), and an ALU or shift write is below `2^32`
-    /// (#2815). `osz` is the prefixes' operand size, which a byte opcode ignores, so the last applies
+    /// pair confines what the `cmov` selects (#2603), and any non-byte 32-bit GP write (`lea`, ALU,
+    /// shift, `imul`, `div`, `not`/`neg`, `inc`/`dec`, `movsx`, …) is below `2^32` (#2815). `osz`
+    /// is the prefixes' operand size, which a byte opcode ignores, so 32-bit zero-extension applies
     /// only to intents that are never byte forms.
     fn resolve_eff(intent: EffIntent, ops: &Operands, osz: u8, immv: i64) -> Eff {
         use EffIntent as I;
@@ -3469,13 +4371,20 @@ pub(crate) mod x86 {
         match intent {
             I::NoGp => Eff::NoGp,
             I::WrReg => Eff::WrReg,
+            I::WrRegZext => match (reg, osz) {
+                (Some(dst), 4) => Eff::Wr32(bit(dst)),
+                _ => Eff::WrReg,
+            },
             I::WrRm => Eff::WrRm,
+            I::WrRmZext => match (rm, mem, osz) {
+                (Some(dst), false, 4) => Eff::Wr32(bit(dst)),
+                (_, false, _) => Eff::WrRm,
+                _ => Eff::NoGp,
+            },
             I::Wr(m) => Eff::Wr(m),
-            // A narrower `lea` truncates the address, so it is no pointer (#2603 hole 7).
-            I::Lea => reg.map_or(Eff::NoGp, |dst| Eff::Lea {
-                dst,
-                full: osz == 8,
-            }),
+            // A 64-bit `lea` computes a pointer; a 32-bit `lea` zero-extends to `< 2^32`; a 16-bit
+            // `lea` merges the low 16 bits and clobbers (#2603 hole 7).
+            I::Lea => reg.map_or(Eff::NoGp, |dst| Eff::Lea { dst, w: osz }),
             // Only a full-width load can restore a tracked fact (#2603 hole 5).
             I::MovToReg => match (reg, rm, mem) {
                 (Some(dst), _, true) if osz == 8 => Eff::LoadReg { dst },
@@ -3511,12 +4420,12 @@ pub(crate) mod x86 {
                     src: Opnd::Reg(src),
                 },
                 (_, _, true, _) => Eff::NoGp, // RMW on memory (access checked); no GP write
-                (Some(dst), _, false, _) if osz == 4 => Eff::Wr32 { dst },
+                (Some(dst), _, false, _) if osz == 4 => Eff::Wr32(bit(dst)),
                 _ => Eff::WrRm, // 64-bit or/adc/sbb/xor, or 16-bit (keeps the upper bits): clobber
             },
             I::AluRegRm(alu) => match (reg, rm_opnd, alu) {
                 (Some(dst), Some(src), Some(alu)) if osz == 8 => Eff::Alu { dst, alu, src },
-                (Some(dst), _, _) if osz == 4 => Eff::Wr32 { dst },
+                (Some(dst), _, _) if osz == 4 => Eff::Wr32(bit(dst)),
                 _ => Eff::WrReg,
             },
             // `test r, r` sets every flag a condition reads as `cmp r, 0` does: ZF and SF from `r`, CF
@@ -3555,9 +4464,10 @@ pub(crate) mod x86 {
                 },
                 _ => Eff::WrReg,
             },
-            I::Movsxd => match (reg, mem) {
-                (Some(dst), true) if osz == 8 => Eff::LoadSx32 { dst },
-                _ => Eff::WrReg, // the register form, or without REX.W a plain 32-bit move
+            I::Movsxd => match (reg, mem, osz) {
+                (Some(dst), true, 8) => Eff::LoadSx32 { dst },
+                (Some(dst), _, 4) => Eff::Wr32(bit(dst)), // without REX.W: 32-bit move, zero-extends
+                _ => Eff::WrReg,
             },
             I::CmpRegRm => match (reg, rm_opnd) {
                 (Some(r), Some(rhs)) if modeled => Eff::Cmp {
@@ -3594,7 +4504,7 @@ pub(crate) mod x86 {
                         alu,
                         src: Opnd::Imm(immv as u64),
                     },
-                    (false, 4, _, Some(dst)) => Eff::Wr32 { dst },
+                    (false, 4, _, Some(dst)) => Eff::Wr32(bit(dst)),
                     (false, ..) => Eff::WrRm, // 64-bit or/adc/sbb/xor, or 16-bit: clobber r/m
                 }
             }
@@ -3603,14 +4513,27 @@ pub(crate) mod x86 {
             I::ShiftCl => shift_eff(None, ops, osz),
             I::ByteAluImm if mem => Eff::NoGp,
             I::ByteAluImm => Eff::WrRm,
-            I::Group3(digit) => match digit {
-                0 | 1 => Eff::NoGp,                // test r/m, imm — flags only
-                4..=7 => Eff::Wr(bit(0) | bit(2)), // mul/imul/div/idiv → rax, rdx
+            I::ImulImm => match (osz, reg, rm, mem) {
+                (8, Some(dst), Some(src), false) => Eff::ImulImm {
+                    dst,
+                    src,
+                    imm: immv,
+                },
+                (4, Some(dst), ..) => Eff::Wr32(bit(dst)),
+                _ => Eff::WrReg,
+            },
+            I::Group3 { digit, byte } => match digit {
+                0 | 1 => Eff::NoGp,                              // test r/m, imm — flags only
+                4..=7 if byte => Eff::Wr(bit(0)), // 8-bit mul/imul/div/idiv → ax (al/ah) only, never rdx
+                4..=7 if osz == 4 => Eff::Wr32(bit(0) | bit(2)), // 32-bit mul/imul/div/idiv → eax, edx
+                4..=7 => Eff::Wr(bit(0) | bit(2)), // 16/64-bit mul/imul/div/idiv → ax:dx / rax:rdx
                 _ if mem => Eff::NoGp,             // not/neg [mem]
-                _ => Eff::WrRm,                    // not/neg r/m
+                _ if !byte && osz == 4 => rm.map_or(Eff::NoGp, |dst| Eff::Wr32(bit(dst))), // not/neg r32
+                _ => Eff::WrRm, // not/neg r8/r16/r64
             },
             I::Group5(digit) => match digit {
-                0 | 1 if !mem => Eff::WrRm, // inc/dec r/m register
+                0 | 1 if !mem && osz == 4 => rm.map_or(Eff::NoGp, |dst| Eff::Wr32(bit(dst))), // inc/dec r32
+                0 | 1 if !mem => Eff::WrRm, // inc/dec r16/r64
                 6 => Eff::Push {
                     src: rm.filter(|_| !mem),
                 }, // push r/m
@@ -3641,7 +4564,7 @@ pub(crate) mod x86 {
             (_, true, ..) => Eff::NoGp,
             (Some((5, by)), false, 4 | 8, Some(dst)) => Eff::Shr { dst, by, w: osz },
             (Some((4, by)), false, 8, Some(dst)) => Eff::Shl { dst, by },
-            (_, false, 4, Some(dst)) => Eff::Wr32 { dst },
+            (_, false, 4, Some(dst)) => Eff::Wr32(bit(dst)),
             (_, false, _, Some(_)) => Eff::WrRm,
             _ => Eff::NoGp,
         }
@@ -3911,7 +4834,7 @@ pub(crate) mod x86 {
                 Some(if digit == 7 { d.reads() } else { d })
             }
             // ModRM + imm8.
-            0x6B => finish_modrm(c, start, p, 1, Normal, E::WrReg).map(|d| d.width(w)), // imul r, r/m, imm8
+            0x6B => finish_modrm(c, start, p, 1, Normal, E::ImulImm).map(|d| d.width(w).reads()), // imul r, r/m, imm8
             0xC0 => finish_modrm(c, start, p, 1, Normal, E::WrRm).map(|d| d.width(w)), // shift r/m8, imm8
             0xC1 => {
                 // shift r/m, imm8 — the ModRM.reg field (`digit`) picks the shift ([`shift_eff`]).
@@ -3920,7 +4843,9 @@ pub(crate) mod x86 {
             }
             0xC6 => keep(finish_modrm(c, start, p, 1, Normal, E::WrRm)).map(|d| d.width(1)), // mov r/m8, imm8
             // ModRM + immZ.
-            0x69 => finish_modrm(c, start, p, imm_z(p), Normal, E::WrReg).map(|d| d.width(w)), // imul r, r/m, immZ
+            0x69 => {
+                finish_modrm(c, start, p, imm_z(p), Normal, E::ImulImm).map(|d| d.width(w).reads())
+            } // imul r, r/m, immZ
             0xC7 => {
                 keep(finish_modrm(c, start, p, imm_z(p), Normal, E::MovImmToRm)).map(|d| d.width(w))
             }
@@ -3950,11 +4875,35 @@ pub(crate) mod x86 {
                 let r = (op & 0x07) | (u8::from(p.rex_b) << 3);
                 Some(one(c, start, Normal, Eff::Wr(bit(0) | bit(r))))
             }
-            0x98 => Some(one(c, start, Normal, Eff::Wr(bit(0)))), // cwde/cdqe → rax
-            0x99 => Some(one(c, start, Normal, Eff::Wr(bit(2)))), // cwd/cdq/cqo → rdx
-            // nops, flag ops, invalid-in-64 legacy: no tracked GP write.
-            0x06 | 0x07 | 0x0E | 0x16 | 0x17 | 0x1E | 0x1F | 0x27 | 0x2F | 0x37 | 0x3F | 0x90
-            | 0x9B | 0x9E | 0x9F | 0xF5 | 0xF8 | 0xF9 | 0xFC | 0xFD => {
+            0x98 => {
+                let eff = if p.osz() == 4 {
+                    Eff::Wr32(bit(0))
+                } else {
+                    Eff::Wr(bit(0))
+                };
+                Some(one(c, start, Normal, eff))
+            } // cwde/cdqe → rax
+            0x99 => {
+                let eff = if p.osz() == 4 {
+                    Eff::Wr32(bit(2))
+                } else {
+                    Eff::Wr(bit(2))
+                };
+                Some(one(c, start, Normal, eff))
+            } // cwd/cdq/cqo → rdx
+            // The one-byte segment push/pop and BCD ops, invalid in 64-bit mode (they `#UD`).
+            // Cranelift never emits them, so a default-deny decoder rejects them rather than model a
+            // trapping byte as a nop (#2856, #2603 hole 17).
+            0x06 | 0x07 | 0x0E | 0x16 | 0x17 | 0x1E | 0x1F | 0x27 | 0x2F | 0x37 | 0x3F => {
+                Some(one(
+                    c,
+                    start,
+                    Forbidden("invalid-in-64-bit one-byte opcode"),
+                    Eff::NoGp,
+                ))
+            }
+            // nops and flag ops: no tracked GP write, no memory.
+            0x90 | 0x9B | 0x9E | 0x9F | 0xF5 | 0xF8 | 0xF9 | 0xFC | 0xFD => {
                 Some(one(c, start, Normal, Eff::NoGp))
             }
             // `pushf`/`popf` move rsp by 8, but this decoder would track no change — the same rsp
@@ -3982,7 +4931,7 @@ pub(crate) mod x86 {
             // The 32-bit forms zero-extend, as every 32-bit ALU write does (#2815).
             0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 => {
                 let eff = if p.osz() == 4 {
-                    Eff::Wr32 { dst: 0 }
+                    Eff::Wr32(bit(0))
                 } else {
                     Eff::Wr(bit(0))
                 };
@@ -4049,7 +4998,10 @@ pub(crate) mod x86 {
             p,
             imm_bytes,
             Kind::Normal,
-            EffIntent::Group3(digit),
+            EffIntent::Group3 {
+                digit,
+                byte: imm == 1,
+            },
         )?
         .width(w);
         // test (`/0`,`/1`) and mul/imul/div/idiv (`/4`..`/7`) only read the r/m; not/neg write it.
@@ -4104,32 +5056,34 @@ pub(crate) mod x86 {
                     .map(|d| d.width(1))
             }
             // movzx r, r/m — bounded by its source's width (a 16-bit destination keeps its upper
-            // bits, so it only clobbers); movsx r, r/m — sign-extended, so only a clobber.
+            // bits, so it only clobbers); movsx r, r/m — sign-extended to operand width (so a 32-bit
+            // destination zero-extends to `< 2^32`).
             0xB6 | 0xB7 | 0xBE | 0xBF => {
                 let w = if op2 & 1 == 0 { 1 } else { 2 };
                 let intent = if op2 <= 0xB7 {
                     E::Movzx(w, !p.rex)
                 } else {
-                    E::WrReg
+                    E::WrRegZext
                 };
                 return keep(finish_modrm(c, start, p, 0, Normal, intent))
                     .map(|d| d.width(w).reads());
             }
-            // popcnt r, r/m (`F3 0F B8`) — a GP result.
+            // popcnt r, r/m (`F3 0F B8`) — a GP result (32-bit form zero-extends).
             0xB8 if p.rep == 0xF3 => {
-                return finish_modrm(c, start, p, 0, Normal, E::WrReg)
+                return finish_modrm(c, start, p, 0, Normal, E::WrRegZext)
                     .map(|d| d.width(osz).reads());
             }
             0xAF | 0xBC | 0xBD => {
-                // imul r, r/m; bsf/bsr r, r/m (tzcnt/lzcnt under F3)
-                return finish_modrm(c, start, p, 0, Normal, E::WrReg).map(|d| d.width(osz));
+                // imul r, r/m; bsf/bsr r, r/m (tzcnt/lzcnt under F3) — memory operand is read-only.
+                return finish_modrm(c, start, p, 0, Normal, E::WrRegZext)
+                    .map(|d| d.width(osz).reads());
             }
-            // shld/shrd r/m, r, (imm8|cl) — write the r/m.
+            // shld/shrd r/m, r, (imm8|cl) — write the r/m (32-bit register form zero-extends).
             0xA4 | 0xAC => {
-                return finish_modrm(c, start, p, 1, Normal, E::WrRm).map(|d| d.width(osz))
+                return finish_modrm(c, start, p, 1, Normal, E::WrRmZext).map(|d| d.width(osz))
             }
             0xA5 | 0xAD => {
-                return finish_modrm(c, start, p, 0, Normal, E::WrRm).map(|d| d.width(osz))
+                return finish_modrm(c, start, p, 0, Normal, E::WrRmZext).map(|d| d.width(osz))
             }
             // bt/bts/btr/btc r/m, reg: with a memory operand the register is a *signed bit offset*
             // into memory, reaching `[mem + (reg >> 3)]` far past the operand the policy checks
@@ -4197,18 +5151,24 @@ pub(crate) mod x86 {
                 };
                 return finish_modrm(c, start, p, 0, kind, E::NoGp);
             }
-            // bswap r32/r64 (`0F C8+r`): byte-reverses a GP register in place (no memory, no flags).
+            // bswap r32/r64 (`0F C8+r`): byte-reverses a GP register in place (no memory, no flags);
+            // 32-bit form (`!rex_w`) zero-extends to `< 2^32`.
             0xC8..=0xCF => {
                 let r = (op2 & 0x07) | (u8::from(p.rex_b) << 3);
-                return Some(one(c, start, Normal, Eff::Wr(bit(r))).keep_flags());
+                let eff = if p.rex_w {
+                    Eff::Wr(bit(r))
+                } else {
+                    Eff::Wr32(bit(r))
+                };
+                return Some(one(c, start, Normal, eff).keep_flags());
             }
             _ => {}
         }
         // The rest of the 0F map: SSE/SSE2 float+int vector ops and the SSE moves. All take a ModRM
         // and, in the `imm8` group, a trailing byte; none has a modeled ALU effect. `vector` stamps
-        // the memory direction/width, then `vec_gp_writes` adds the GP destination for the handful
-        // that write one (`cvt*2si` `2C`/`2D`, `movmsk` `50`, `pmovmskb` `D7`, `movd/q`-store `7E`,
-        // `pextrw` `C5`) — the rest are XMM-only.
+        // the memory direction/width, then `vec_gp_writes` + `vec_gp_eff` add the GP destination
+        // for the handful that write one (`cvt*2si` `2C`/`2D`, `movmsk` `50`, `pmovmskb` `D7`,
+        // `movd/q`-store `7E`, `pextrw` `C5`) — 32-bit forms zero-extend, matching `vex_body`.
         let d = match op2 {
             0x70..=0x73 | 0xC2 | 0xC4 | 0xC5 | 0xC6 => {
                 finish_modrm(c, start, p, 1, Normal, E::NoGp)?
@@ -4221,14 +5181,13 @@ pub(crate) mod x86 {
             _ => finish_modrm(c, start, p, 0, Normal, E::NoGp)?,
         }
         .vector(op2, p);
+        if !vec_allowed(Map::Of, pp_of(p), op2) {
+            return Some(gate_vec(d, false));
+        }
         let gp = vec_gp_writes(Map::Of, op2, p, &d.operands);
-        Some(if gp != 0 {
-            Decoded {
-                eff: Eff::Wr(gp),
-                ..d
-            }
-        } else {
-            d
+        Some(Decoded {
+            eff: vec_gp_eff(gp, p, d.eff),
+            ..d
         })
     }
 
@@ -4251,6 +5210,81 @@ pub(crate) mod x86 {
             0xE0..=0xE5 | 0xE8..=0xEF | 0xF0..=0xF6 | 0xF8..=0xFE => true,
             0x7E => p.rep == 0xF3, // movq xmm, xmm/m64; without F3 it stores a GP or xmm value
             _ => false,
+        }
+    }
+
+    /// The mandatory-prefix code the vector allowlist keys on: `0` none, `1` `66`, `2` `F3`, `3`
+    /// `F2`. `F3`/`F2` (the `rep` field) outrank `66`, as a mandatory prefix does.
+    fn pp_of(p: &Pfx) -> u8 {
+        match p.rep {
+            0xF3 => 2,
+            0xF2 => 3,
+            _ => u8::from(p.op66),
+        }
+    }
+
+    /// Whether Cranelift's x64 encoder emits a form at this `(map, pp, op)` in a **legacy or VEX**
+    /// encoding — the decoder's vector-map allowlist (#2856, #2603 hole 17). A vector decode whose
+    /// `(map, pp, op)` is not listed is a form the decoder does not model, so [`gate_vec`] rejects it
+    /// rather than let the permissive vector default classify it: an unmodeled form could be a wide
+    /// store read as a narrow one, or a GP-writer read as XMM-only, admitted on the decoder's word
+    /// once the gate fails closed (#2536). Legacy and VEX share one list — the same `(map, pp, op)`
+    /// is the same operation in both, so the shared classification models it the same way, and a
+    /// legacy encoding of a VEX-only key (or the reverse) is `#UD` on hardware and so cannot run.
+    /// EVEX reuses VEX's opcode slots for different operations, so it has its own list
+    /// ([`evex_allowed`]). The completeness oracle checks this against Cranelift's DSL both ways:
+    /// every emitted form is listed, and a sampled non-emitted form is rejected, so the list cannot
+    /// drift from the encoder.
+    #[rustfmt::skip]
+    fn vec_allowed(map: Map, pp: u8, op: u8) -> bool {
+        match map {
+            // 0F map (SSE/SSE2/AVX), by mandatory prefix: none, 66, F3, F2.
+            Map::Of => match pp {
+                0 => matches!(op, 0x10 | 0x11 | 0x14 | 0x15 | 0x16 | 0x1F | 0x28 | 0x29 | 0x2E | 0x50..=0x5F | 0xC2 | 0xC6),
+                1 => matches!(op, 0x10 | 0x11 | 0x14 | 0x1F | 0x28 | 0x29 | 0x2E | 0x50 | 0x51 | 0x54..=0x5A | 0x5C..=0x5F | 0x60..=0x76 | 0x7E | 0x7F | 0xC2 | 0xC4 | 0xC5 | 0xC6 | 0xD1..=0xD5 | 0xD7..=0xDF | 0xE0..=0xE6 | 0xE8..=0xEF | 0xF1..=0xF5 | 0xF8..=0xFE),
+                2 => matches!(op, 0x10 | 0x11 | 0x2A | 0x2C | 0x2D | 0x51 | 0x52 | 0x53 | 0x58..=0x5F | 0x6F | 0x70 | 0x7F | 0xC2 | 0xE6),
+                3 => matches!(op, 0x10 | 0x11 | 0x12 | 0x2A | 0x2C | 0x2D | 0x51 | 0x58 | 0x59 | 0x5A | 0x5C..=0x5F | 0x70 | 0xC2),
+                _ => false,
+            },
+            Map::Of38 => match pp {
+                0 => matches!(op, 0xF2 | 0xF3 | 0xF5),
+                1 => matches!(op, 0x00 | 0x01 | 0x02 | 0x04 | 0x0B | 0x10 | 0x14 | 0x15 | 0x17 | 0x18 | 0x1C..=0x1E | 0x20..=0x25 | 0x28 | 0x29 | 0x2B | 0x30..=0x35 | 0x37..=0x40 | 0x58 | 0x59 | 0x78 | 0x79 | 0x98..=0x9F | 0xA8..=0xAF | 0xB8..=0xBF | 0xF7),
+                2 => op == 0xF7,
+                3 => matches!(op, 0xF6 | 0xF7),
+                _ => false,
+            },
+            Map::Of3a => match pp {
+                1 => matches!(op, 0x08..=0x0B | 0x0E | 0x0F | 0x14..=0x17 | 0x20..=0x22 | 0x4A..=0x4C),
+                3 => op == 0xF0,
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether Cranelift's x64 encoder emits a form at this `(map, pp, op)` in an **EVEX** encoding —
+    /// the AVX-512 allowlist, separate from [`vec_allowed`] because EVEX puts stores in slots where
+    /// VEX has loads, so the two maps' opcodes cannot be shared (#2856). A handful of 128-bit element
+    /// ops; the oracle checks it against the DSL like `vec_allowed`.
+    fn evex_allowed(map: Map, pp: u8, op: u8) -> bool {
+        match (map, pp) {
+            (Map::Of, 1) => matches!(op, 0x58 | 0x72 | 0x73 | 0xD2 | 0xD3 | 0xE2 | 0xF2 | 0xF3),
+            (Map::Of, 3) => op == 0x7A,
+            (Map::Of38, 1) => matches!(op, 0x1E | 0x1F | 0x40 | 0x54 | 0x75),
+            _ => false,
+        }
+    }
+
+    /// Reject a vector decode the allowlist does not list: keep its length (so the block walk stays in
+    /// sync and reports this one form, not a cascade) but mark it `Forbidden`, so the policy rejects
+    /// it (#2856).
+    fn gate_vec(d: Decoded, allowed: bool) -> Decoded {
+        if allowed {
+            d
+        } else {
+            Decoded {
+                kind: Kind::Forbidden("vector form outside the modeled set"),
+                ..d
+            }
         }
     }
 
@@ -4397,13 +5431,15 @@ pub(crate) mod x86 {
     fn decode_0f38(c: &mut Cursor, start: usize, p: &Pfx) -> Option<Decoded> {
         let op = c.next()?; // opcode in the 0F38 map — ModRM, no immediate
         let d = finish_modrm(c, start, p, 0, Kind::Normal, EffIntent::NoGp)?;
-        Some(apply_vec_class(d, Map::Of38, op, p))
+        let d = apply_vec_class(d, Map::Of38, op, p);
+        Some(gate_vec(d, vec_allowed(Map::Of38, pp_of(p), op)))
     }
 
     fn decode_0f3a(c: &mut Cursor, start: usize, p: &Pfx) -> Option<Decoded> {
         let op = c.next()?; // opcode in the 0F3A map — all have ModRM + imm8
         let d = finish_modrm(c, start, p, 1, Kind::Normal, EffIntent::NoGp)?;
-        Some(apply_vec_class(d, Map::Of3a, op, p))
+        let d = apply_vec_class(d, Map::Of3a, op, p);
+        Some(gate_vec(d, vec_allowed(Map::Of3a, pp_of(p), op)))
     }
 
     /// Stamp a decoded vector-map instruction with its memory direction/width ([`vec_mem_0f38_3a`])
@@ -4420,15 +5456,14 @@ pub(crate) mod x86 {
         }
     }
 
-    /// The effect of a VEX/EVEX form that writes the GP registers `gp` (`eff` when it writes none):
-    /// one written without `W` is a 32-bit write, which zero-extends ([`Eff::Wr32`]) — a BMI shift
-    /// or `andn` of an index, a lane extract (#2799). Any other GP write clobbers.
+    /// The effect of a vector/BMI form that writes the GP registers `gp` (`eff` when it writes
+    /// none): every 32-bit GP destination written without `REX.W` zero-extends ([`Eff::Wr32`]) —
+    /// a BMI shift/andn/mulx of an index, a lane extract, or a float→i32 convert (#2799). Any 64-bit
+    /// GP write clobbers.
     fn vec_gp_eff(gp: u16, p: &Pfx, eff: Eff) -> Eff {
         match gp {
             0 => eff,
-            _ if !p.rex_w && gp.count_ones() == 1 => Eff::Wr32 {
-                dst: gp.trailing_zeros() as u8,
-            },
+            _ if !p.rex_w => Eff::Wr32(gp),
             _ => Eff::Wr(gp),
         }
     }
@@ -4443,6 +5478,7 @@ pub(crate) mod x86 {
             ..vex_pp_l(b1)
         };
         vex_body(c, start, &p, Map::Of, op)
+            .map(|d| gate_vec(d, vec_allowed(Map::Of, pp_of(&p), op)))
     }
 
     fn decode_vex3(c: &mut Cursor, start: usize) -> Option<Decoded> {
@@ -4464,7 +5500,7 @@ pub(crate) mod x86 {
             3 => Map::Of3a,
             _ => return Some(UNDECODABLE),
         };
-        vex_body(c, start, &p, map, op)
+        vex_body(c, start, &p, map, op).map(|d| gate_vec(d, vec_allowed(map, pp_of(&p), op)))
     }
 
     fn decode_evex(c: &mut Cursor, start: usize) -> Option<Decoded> {
@@ -4506,14 +5542,15 @@ pub(crate) mod x86 {
         // down-convert accesses less, so `16 << L'L` bounds every access (`0`, unknown, for the
         // reserved L'L). The VEX tables' widths and directions don't carry over ([`evex_reads`]).
         let d = vex_body(c, start, &p, map, op)?;
-        Some(Decoded {
+        let d = Decoded {
             width: match (p2 >> 5) & 0x03 {
                 ll @ 0..=2 => 16 << ll,
                 _ => 0,
             },
             reads_only: evex_reads(map, op, &p),
             ..d
-        })
+        };
+        Some(gate_vec(d, evex_allowed(map, pp_of(&p), op)))
     }
 
     /// Whether an EVEX instruction only reads its memory operand: exactly the AVX-512 forms
@@ -4691,6 +5728,31 @@ pub(crate) mod x86 {
             validate::arm_capture();
             let _ = compile(&m, 0).expect("compile");
             validate::take_capture()
+        }
+
+        /// #2856 — the decoder is reject-by-default in the vector maps and the one-byte map's
+        /// invalid-in-64 slots: a form Cranelift's encoder never emits is `Forbidden`, never modeled
+        /// on the decoder's word. (The allowlist's completeness against the DSL is the oracle's; this
+        /// pins the shapes the issue named, and that an emitted form still decodes.)
+        #[test]
+        fn reject_by_default_outside_the_modeled_set() {
+            let forbidden =
+                |b: &[u8]| matches!(decode(b, 0).kind, Kind::Forbidden(_) | Kind::Undecodable);
+            // The undefined 0F-map opcode the #2799 pins surfaced (iced rejects it too).
+            assert!(forbidden(&[0x0F, 0x04, 0xC0]));
+            // 3DNow! (`0F 0F /r ib`): the fallback used to read it as a 3-byte vector op.
+            assert!(forbidden(&[0x0F, 0x0F, 0xC0, 0x00]));
+            // Non-emitted 0F38 / 0F3A opcodes.
+            assert!(forbidden(&[0x66, 0x0F, 0x38, 0x05, 0xC0]));
+            assert!(forbidden(&[0x66, 0x0F, 0x3A, 0x05, 0xC0, 0x00]));
+            // The one-byte segment push/pop and BCD ops, invalid in 64-bit mode.
+            for op in [
+                0x06u8, 0x07, 0x0E, 0x16, 0x17, 0x1E, 0x1F, 0x27, 0x2F, 0x37, 0x3F,
+            ] {
+                assert!(forbidden(&[op]), "one-byte {op:#04x} not rejected");
+            }
+            // But an emitted vector form still decodes: `addps xmm0, xmm1`.
+            assert_eq!(decode(&[0x0F, 0x58, 0xC1], 0).kind, Kind::Normal);
         }
 
         /// iced-x86's decode of the one instruction at `bytes[at..]`, or `None` if iced rejects it.
@@ -4877,6 +5939,12 @@ pub(crate) mod x86 {
                                     assert_eq!(insn.op1_kind(), OpKind::Memory, "{}", at("alu src"))
                                 }
                             }
+                        }
+                        Eff::ImulImm { dst, src, imm } => {
+                            assert_eq!(insn.mnemonic(), Mnemonic::Imul, "{}", at("imul op"));
+                            assert_eq!(gp(insn.op0_register()), Some(dst), "{}", at("imul dst"));
+                            assert_eq!(gp(insn.op1_register()), Some(src), "{}", at("imul src"));
+                            assert_eq!(imm as u64, insn.immediate(2), "{}", at("imul imm"));
                         }
                         Eff::LoadReg { .. } => {
                             assert_eq!(insn.memory_size().size(), 8, "{}", at("load width"));
@@ -5889,7 +6957,7 @@ pub(crate) mod x86 {
                 s.copies[9], None,
                 "the honest proposal ties nothing at the join"
             );
-            s.copies[9] = Some(-0x10); // the spill `[rsp+8]`, after `sub rsp, 0x18`
+            s.copies[9] = Some(CopyOf::Slot(-0x10, 0)); // the spill `[rsp+8]`, after `sub rsp, 0x18`
             lie[join] = Some(s);
             let mut f = Vec::new();
             verify(&cfg, &lie, &[], ctx, &mut f);
@@ -7598,6 +8666,424 @@ pub(crate) mod x86 {
                 Frame::UNKNOWN,
             );
             assert!(has(&f, "past the reservation"), "{f:?}");
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        #[test]
+        fn gate_rejects_forbidden_bytes_and_accepts_clean_host_ret() {
+            use cranelift_codegen::isa::CallConv;
+            let ok = super::super::check_bytes(
+                16,
+                &[0xc3], // ret
+                Vec::new(),
+                Entry::Host,
+                &|_| None,
+                CallConv::SystemV,
+                Frame::UNKNOWN,
+            );
+            assert!(ok.is_ok(), "clean ret was rejected: {:?}", ok.err());
+
+            for (name, bytes) in [
+                ("syscall", &[0x0f, 0x05, 0xc3][..]),
+                ("invalid-in-64 (0x06)", &[0x06, 0xc3][..]),
+            ] {
+                let err = super::super::check_bytes(
+                    16,
+                    bytes,
+                    Vec::new(),
+                    Entry::Host,
+                    &|_| None,
+                    CallConv::SystemV,
+                    Frame::UNKNOWN,
+                )
+                .err()
+                .unwrap_or_else(|| panic!("fail-closed gate accepted {name}"));
+                assert!(
+                    err.contains("machine-code validator rejected function"),
+                    "{name}: unexpected message {err}"
+                );
+            }
+        }
+
+        /// 32-bit `lea` (`osz == 4`) zero-extends its GP destination to `< 2^32`, allowing elided
+        /// D63 window accesses on a 4 GiB reservation (`saxpy_f32x4`), while 16-bit `lea` merges
+        /// the upper 48 bits and stays unconfined.
+        #[test]
+        fn lea_32bit_zero_extends_to_u32_bound() {
+            let big = Some(WindowLayout {
+                mask: (1u64 << 32) - 1,
+                guard_offset: 1u64 << 32,
+                pages: 0,
+            });
+            let g = Guest { window: big, ..G };
+            // lea eax, [r8*4 + 0x4020]; mov eax, [rdi + rax]; ret
+            let ok32 = [
+                0x42, 0x8d, 0x04, 0x85, 0x20, 0x40, 0x00, 0x00, // lea eax, [r8*4 + 0x4020]
+                0x8b, 0x04, 0x07, // mov eax, [rdi + rax]
+                0xc3, // ret
+            ];
+            let f = check(&ok32, &[], Entry::Guest(&g), Frame::UNKNOWN);
+            assert!(f.is_empty(), "32-bit lea index was flagged: {f:?}");
+
+            // 16-bit lea (`66` prefix) keeps upper 48 bits of rax -> must be rejected!
+            let bad16 = [
+                0x66, 0x42, 0x8d, 0x04, 0x85, 0x20, 0x40, 0x00,
+                0x00, // lea ax, [r8*4 + 0x4020]
+                0x8b, 0x04, 0x07, // mov eax, [rdi + rax]
+                0xc3, // ret
+            ];
+            let f = check(&bad16, &[], Entry::Guest(&g), Frame::UNKNOWN);
+            assert!(has(&f, "unconfined index"), "16-bit lea accepted: {f:?}");
+        }
+
+        /// Cranelift's Tail-CC prologue pre-grows the stack when a function tail-calls a callee
+        /// with more stack arguments: it reads the return address from `[0, 8)`, relocates it to
+        /// `[-delta, -delta + 8)`, and exits via `ret (self_pops + delta)` (`0xC2`). Overwriting
+        /// the return address with a non-`RetAddr` value is still rejected.
+        #[test]
+        fn tail_cc_relocated_ret_addr_and_forged_ret_addr_rejection() {
+            let frame = Frame {
+                stack_args: Some(0),
+                sret_results: None,
+            };
+            // Prologue pre-grows by 16 bytes, moves return address from [0, 8) to [-16, -8),
+            // returns with `ret 0x10` at rsp = -16 (caller sees rsp = -16 + 8 + 16 = +8).
+            let ok = [
+                0x48, 0x83, 0xec, 0x10, // sub rsp, 0x10       (rsp = -16)
+                0x48, 0x8b, 0x44, 0x24,
+                0x10, // mov rax, [rsp+0x10] (load RetAddr from [0, 8))
+                0x48, 0x89, 0x04, 0x24, // mov [rsp], rax      (store RetAddr to [-16, -8))
+                0xc2, 0x10, 0x00, // ret 0x10
+            ];
+            let f = check(&ok, &[], Entry::Guest(&G), frame);
+            assert!(
+                f.is_empty(),
+                "valid Tail-CC relocated return address was flagged: {f:?}"
+            );
+
+            // Forged return address: overwrites [0, 8) with guest register r8 before `ret`.
+            let forged = [
+                0x48, 0x83, 0xec, 0x10, // sub rsp, 0x10
+                0x4c, 0x89, 0x44, 0x24, 0x10, // mov [rsp+0x10], r8  (clobbers [0, 8)!)
+                0x48, 0x83, 0xc4, 0x10, // add rsp, 0x10
+                0xc3, // ret
+            ];
+            let f = check(&forged, &[], Entry::Guest(&G), frame);
+            assert!(
+                has(&f, "without intact return address"),
+                "forged return address was accepted: {f:?}"
+            );
+
+            // Wrong `ret imm16` pop count: pops 0x10 with rsp still at 0 (leaks 16 bytes of caller stack).
+            let bad_pops = [0xc2, 0x10, 0x00]; // ret 0x10 at rsp = 0
+            let f = check(&bad_pops, &[], Entry::Guest(&G), frame);
+            assert!(
+                has(&f, "rsp not restored"),
+                "mismatched ret imm16 was accepted: {f:?}"
+            );
+        }
+
+        /// Loop-header widening in `propose` must be monotonic and converge on loops that grow a
+        /// `Bounded` value (e.g. `shl`) across iterations without oscillating past the round cap.
+        #[test]
+        fn propose_converges_monotonically_on_growing_bounded_loop() {
+            // mov eax, 1; loop: shl rax, 1; test r8, r8; jne loop; ret
+            let bytes = [
+                0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1  (Bounded(2))
+                0x48, 0xd1, 0xe0, // shl rax, 1  (grows bound each iteration)
+                0x4d, 0x85, 0xc0, // test r8, r8
+                0x75, 0xf8, // jne -8 (back to shl)
+                0xc3, // ret
+            ];
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "growing Bounded loop failed to converge cleanly: {f:?}"
+            );
+        }
+
+        /// D63 confinement where Cranelift rematerializes a scaled address `[b + i*4]` for the
+        /// compare and `[b + i*4 + disp]` for the confined index (seen in Lua/Nim compiles).
+        #[test]
+        fn lea_scaled_sum_ties_d63_compare_and_index() {
+            // lea rsi, [r14 + rdx*4]
+            // lea r8,  [r14 + rdx*4 + 0x28]
+            // movabs r9, 0x20_0000_0000   (WIN's guard_offset)
+            // mov eax, 0xffd7
+            // cmp rsi, rax
+            // cmova r8, r9
+            // mov eax, [rdi + r8]
+            // ret
+            let bytes = [
+                0x49, 0x8d, 0x34, 0x96, // lea rsi, [r14 + rdx*4]
+                0x4d, 0x8d, 0x44, 0x96, 0x28, // lea r8, [r14 + rdx*4 + 0x28]
+                0x49, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
+                0x00, // movabs r9, 0x20_0000_0000
+                0xb8, 0xd7, 0xff, 0x00, 0x00, // mov eax, 0xffd7
+                0x48, 0x39, 0xc6, // cmp rsi, rax
+                0x4d, 0x0f, 0x47, 0xc1, // cmova r8, r9
+                0x42, 0x8b, 0x04, 0x07, // mov eax, [rdi + r8]
+                0xc3, // ret
+            ];
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(f.is_empty(), "scaled LEA D63 pair was rejected: {f:?}");
+
+            // Soundness: mismatched scale (rdx*8 instead of rdx*4) must NOT tie and must be rejected.
+            let mut bad = bytes;
+            bad[7] = 0xd6; // SIB: scale=8 (11), index=rdx (010), base=r14 (110)
+            let f = check(&bad, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "unconfined index"),
+                "mismatched-scale LEA pair was erroneously accepted: {f:?}"
+            );
+        }
+
+        /// 64-bit `imul r, r, imm` with a small positive immediate scales a 32-bit zero-extended
+        /// bound inside the 128 GiB reservation, while a negative immediate drops the bound.
+        #[test]
+        fn imul_imm_scales_bounded_index_and_rejects_negative() {
+            // mov eax, r9d; imul rax, rax, 24; mov edx, [rdi + rax + 0x20]; ret
+            let bytes = [
+                0x41, 0x8b, 0xc1, // mov eax, r9d (Bounded(2^32))
+                0x48, 0x6b, 0xc0,
+                0x18, // imul rax, rax, 24 (Bounded(24 * 2^32 - 23) < 128 GiB)
+                0x8b, 0x54, 0x07, 0x20, // mov edx, [rdi + rax + 0x20]
+                0xc3, // ret
+            ];
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(f.is_empty(), "bounded imul was rejected: {f:?}");
+
+            // Negative immediate (`-1`) must drop the bound and reject the access.
+            let mut bad = bytes;
+            bad[6] = 0xff; // imm8 = -1
+            let f = check(&bad, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "unconfined index"),
+                "negative imul was erroneously accepted: {f:?}"
+            );
+        }
+
+        /// 8-bit `mul r/m8` (`0xF6 /4`) writes `ax` only and must leave `rdx` (e.g. holding D63's
+        /// guard offset) intact.
+        #[test]
+        fn f6_8bit_mul_preserves_rdx_guard_offset() {
+            // movabs rdx, 0x20_0000_0000; mul r8b; cmp r9, 0x1000; cmovae r9, rdx; mov eax, [rdi + r9]; ret
+            let bytes = [
+                0x48, 0xba, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
+                0x00, // movabs rdx, 0x20_0000_0000
+                0x41, 0xf6, 0xe0, // mul r8b (writes ax only, NOT rdx)
+                0x49, 0x81, 0xf9, 0x00, 0x10, 0x00, 0x00, // cmp r9, 0x1000
+                0x4c, 0x0f, 0x43, 0xca, // cmovae r9, rdx
+                0x42, 0x8b, 0x04, 0x0f, // mov eax, [rdi + r9]
+                0xc3, // ret
+            ];
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(f.is_empty(), "8-bit mul clobbered rdx: {f:?}");
+        }
+
+        /// Two-register `add dst, src` shares `Vn::Sum` with `lea [dst + src + disp]` for D63.
+        #[test]
+        fn add_reg_reg_ties_with_lea_sum_for_d63() {
+            // mov r10, r8; add r10, r9; lea rax, [r8 + r9 + 0x20];
+            // movabs r11, 0x20_0000_0000; cmp r10, 0x1000; cmova rax, r11;
+            // mov eax, [rdi + rax]; ret
+            let bytes = [
+                0x4d, 0x89, 0xc2, // mov r10, r8
+                0x4d, 0x01, 0xca, // add r10, r9
+                0x4b, 0x8d, 0x44, 0x08, 0x20, // lea rax, [r8 + r9 + 0x20]
+                0x49, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
+                0x00, // movabs r11, 0x20_0000_0000
+                0x49, 0x81, 0xfa, 0x00, 0x10, 0x00, 0x00, // cmp r10, 0x1000
+                0x49, 0x0f, 0x47, 0xc3, // cmova rax, r11
+                0x8b, 0x04, 0x07, // mov eax, [rdi + rax]
+                0xc3, // ret
+            ];
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(f.is_empty(), "add/lea sum pair was rejected: {f:?}");
+        }
+
+        /// Cross-block affine register tie (`CopyOf::Reg`): `lea r8, [r9 + 0x20]` in block 0 stays
+        /// tied to `r9` across a branch into block 1 where D63 compares `r8` and selects `r9 + 0x40`.
+        #[test]
+        fn cross_block_affine_reg_copy_ties_d63() {
+            // Block 0: lea r8, [r9 + 0x20]; test r10, r10; jne +1; ret
+            // Block 1: lea rax, [r9 + 0x40]; movabs r11, 0x20_0000_0000;
+            //          cmp r8, 0x1000; cmova rax, r11; mov eax, [rdi + rax]; ret
+            let bytes = [
+                0x4d, 0x8d, 0x41, 0x20, // lea r8, [r9 + 0x20]
+                0x4d, 0x85, 0xd2, // test r10, r10
+                0x75, 0x01, // jne +1 (to block 1)
+                0xc3, // ret
+                0x49, 0x8d, 0x41, 0x40, // lea rax, [r9 + 0x40]
+                0x49, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
+                0x00, // movabs r11, 0x20_0000_0000
+                0x49, 0x81, 0xf8, 0x00, 0x10, 0x00, 0x00, // cmp r8, 0x1000
+                0x49, 0x0f, 0x47, 0xc3, // cmova rax, r11
+                0x8b, 0x04, 0x07, // mov eax, [rdi + rax]
+                0xc3, // ret
+            ];
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "cross-block affine reg copy was rejected: {f:?}"
+            );
+        }
+
+        /// Cross-block affine slot-to-slot tie (`State::slot_copies`): block 0 spills a base into
+        /// `[rsp]` and `base + 0x20` into `[rsp + 8]`, then overwrites the live registers; block 1
+        /// reloads both slots for D63 (`cmp [rsp + 8], bound; cmova ([rsp] + 0x38), guard`).
+        /// Also verifies that clobbering `[rsp + 8]` breaks the tie and rejects the access.
+        #[test]
+        fn cross_block_affine_slot_copy_ties_d63() {
+            // Block 0:
+            //   sub rsp, 0x18
+            //   mov [rsp], r8
+            //   lea r9, [r8 + 0x20]
+            //   mov [rsp + 8], r9
+            //   xor r8d, r8d; xor r9d, r9d
+            //   test r10, r10; jne block1
+            //   add rsp, 0x18; ret
+            // Block 1:
+            //   mov rax, [rsp]
+            //   add rax, 0x38
+            //   mov r8, [rsp + 8]
+            //   movabs r11, 0x20_0000_0000
+            //   cmp r8, 0x1000
+            //   cmova rax, r11
+            //   mov eax, [rdi + rax]
+            //   add rsp, 0x18; ret
+            let bytes = [
+                0x48, 0x83, 0xec, 0x18, // sub rsp, 0x18
+                0x4c, 0x89, 0x04, 0x24, // mov [rsp], r8
+                0x4d, 0x8d, 0x48, 0x20, // lea r9, [r8 + 0x20]
+                0x4c, 0x89, 0x4c, 0x24, 0x08, // mov [rsp + 8], r9
+                0x45, 0x31, 0xc0, // xor r8d, r8d
+                0x45, 0x31, 0xc9, // xor r9d, r9d
+                0x4d, 0x85, 0xd2, // test r10, r10
+                0x75, 0x05, // jne +5 (to block 1)
+                0x48, 0x83, 0xc4, 0x18, // add rsp, 0x18
+                0xc3, // ret
+                // block 1:
+                0x48, 0x8b, 0x04, 0x24, // mov rax, [rsp]
+                0x48, 0x83, 0xc0, 0x38, // add rax, 0x38
+                0x4c, 0x8b, 0x44, 0x24, 0x08, // mov r8, [rsp + 8]
+                0x49, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
+                0x00, // movabs r11, 0x20_0000_0000
+                0x49, 0x81, 0xf8, 0x00, 0x10, 0x00, 0x00, // cmp r8, 0x1000
+                0x49, 0x0f, 0x47, 0xc3, // cmova rax, r11
+                0x8b, 0x04, 0x07, // mov eax, [rdi + rax]
+                0x48, 0x83, 0xc4, 0x18, // add rsp, 0x18
+                0xc3, // ret
+            ];
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "cross-block affine slot copy was rejected: {f:?}"
+            );
+
+            // Soundness: if `[rsp + 8]` stores an unrelated register (`r10`) instead of `r9`, the
+            // two slots share no symbolic id and the window access must be rejected.
+            let mut bad = bytes;
+            bad[14] = 0x54; // mov [rsp + 8], r10 (ModRM reg = 2 instead of 1)
+            let f = check(&bad, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "unconfined index"),
+                "unrelated slot pair was erroneously accepted: {f:?}"
+            );
+        }
+
+        /// Cross-block scaled linear tie (`CopyOf::Lin`) + `implies_lin` across a loop:
+        /// block 1 hoists `r11 = [rsp] + r9 * 4` (with `r9 = 0` on entry and `r9 += 1` on the
+        /// back-edge, so round 1's constant-folded `Slot` meets round 2's `Lin`), clobbers the
+        /// base register `rax`, and branches to block 2 which reloads `[rsp]` and rematerializes
+        /// `[rax + r9*4 + 0x20]` for D63 while comparing `r11`. Also verifies that clobbering
+        /// either `[rsp]` or `r9` between the hoist and the rematerialization rejects the access.
+        #[test]
+        fn cross_block_lin_scaled_copy_ties_d63() {
+            // Preheader (offset 0, 11 bytes):
+            //   0:  sub rsp, 0x18              (4)
+            //   4:  mov [rsp], r8              (4)
+            //   8:  xor r9d, r9d               (3)  r9 = Const(0) on round 1
+            // Loop header / Block 1 (offset 11, 21 bytes):
+            //   11: mov rax, [rsp]             (4)
+            //   15: lea r11, [rax + r9*4]      (4)  r11 = slot[-24] + r9 * 4
+            //   19: xor eax, eax               (2)  clobber base reg
+            //   21: nop                        (1)  (padding so negative test can overwrite with 3-byte xor r9d, r9d)
+            //   22: test r10, r10              (3)
+            //   25: jne +5                     (2)  -> offset 32 (Block 2)
+            //   27: add rsp, 0x18              (4)
+            //   31: ret                        (1)
+            // Block 2 (offset 32, 46 bytes):
+            //   32: mov rax, [rsp]             (4)
+            //   36: lea rax, [rax + r9*4 + 0x20] (5)
+            //   41: movabs rcx, 0x20_0000_0000 (10)
+            //   51: cmp r11, 0x1000            (7)
+            //   58: cmova rax, rcx             (4)
+            //   62: mov eax, [rdi + rax]       (3)
+            //   65: add r9, 1                  (4)  widens r9 across loop back-edge
+            //   69: test r10, r10              (3)
+            //   72: jne -63                    (2)  74 - 63 = 11 (Block 1)
+            //   74: add rsp, 0x18              (4)
+            //   78: ret                        (1)
+            let bytes: [u8; 79] = [
+                0x48, 0x83, 0xec, 0x18, // sub rsp, 0x18
+                0x4c, 0x89, 0x04, 0x24, // mov [rsp], r8
+                0x45, 0x31, 0xc9, // xor r9d, r9d
+                // Block 1 (offset 11):
+                0x48, 0x8b, 0x04, 0x24, // mov rax, [rsp]
+                0x4e, 0x8d, 0x1c, 0x88, // lea r11, [rax + r9*4]
+                0x31, 0xc0, // xor eax, eax
+                0x90, // nop
+                0x4d, 0x85, 0xd2, // test r10, r10
+                0x75, 0x05, // jne +5 (to offset 32)
+                0x48, 0x83, 0xc4, 0x18, // add rsp, 0x18
+                0xc3, // ret
+                // Block 2 (offset 32):
+                0x48, 0x8b, 0x04, 0x24, // mov rax, [rsp]
+                0x4a, 0x8d, 0x44, 0x88, 0x20, // lea rax, [rax + r9*4 + 0x20]
+                0x48, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
+                0x00, // movabs rcx, 0x20_0000_0000
+                0x49, 0x81, 0xfb, 0x00, 0x10, 0x00, 0x00, // cmp r11, 0x1000
+                0x48, 0x0f, 0x47, 0xc1, // cmova rax, rcx
+                0x8b, 0x04, 0x07, // mov eax, [rdi + rax]
+                0x49, 0x83, 0xc1, 0x01, // add r9, 1
+                0x4d, 0x85, 0xd2, // test r10, r10
+                0x75, 0xc1, // jne -63 (to offset 11)
+                0x48, 0x83, 0xc4, 0x18, // add rsp, 0x18
+                0xc3, // ret
+            ];
+            let f = check(&bytes, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "cross-block scaled linear copy was rejected: {f:?}"
+            );
+
+            // Soundness 1: clobbering the index register `r9` after computing `r11` must break
+            // `r11`'s `CopyOf::Lin` tie and reject the window access in block 2.
+            let mut bad_idx = bytes;
+            bad_idx[19] = 0x45;
+            bad_idx[20] = 0x31;
+            bad_idx[21] = 0xc9; // xor r9d, r9d (replaces `xor eax, eax; nop`)
+            let f = check(&bad_idx, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "unconfined index"),
+                "clobbered index register was erroneously accepted: {f:?}"
+            );
+
+            // Soundness 2: overwriting `[rsp]` with an unrelated register (`r10`) in block 1 after
+            // computing `r11` must break `r11`'s `CopyOf::Lin` tie and reject the window access.
+            let mut bad_slot = Vec::from(bytes);
+            // Insert `mov [rsp], r10` (`4c 89 14 24`, 4 bytes) right before `test r10, r10` at 22,
+            // adjusting `jne +5` (still +5) and the back-edge `jne -63` -> `jne -67` (`0xbd`).
+            bad_slot.splice(22..22, [0x4c, 0x89, 0x14, 0x24]);
+            let back = bad_slot.len() - 6; // imm8 of back-edge `jne`
+            assert_eq!(bad_slot[back], 0xc1);
+            bad_slot[back] = 0xbd; // -67
+            let f = check(&bad_slot, &[], Entry::Guest(&G), Frame::UNKNOWN);
+            assert!(
+                has(&f, "unconfined index"),
+                "clobbered base slot was erroneously accepted: {f:?}"
+            );
         }
     }
 }

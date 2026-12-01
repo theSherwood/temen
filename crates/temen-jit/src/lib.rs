@@ -90,7 +90,7 @@ mod dwarf;
 pub mod gdb; // W5 JIT/DWARF tier (Stage 2c): in-memory ELF wrapper + the GDB JIT registration interface
 mod lazy;
 mod mem; // guest-window allocation + the §4/§5 guard-page / detect-and-kill handler // W5 JIT/DWARF tier: synthesize DWARF from the Stage 1 machine-address → source map
-mod validate; // #2481 — machine-code validator over the emitted bytes (slice 1: x86-64, shadow mode)
+mod validate; // #2481 / #2536 — fail-closed machine-code validator over emitted/replayed bytes (x86-64 SysV)
 
 // JIT fiber runtime (§12): host-side fiber table + `extern "C"` thunks for `cont.new`/`resume`/
 // `suspend`, on top of the `temen-fiber` stack-switch substrate. Available where `temen_fiber::supported()`.
@@ -739,6 +739,8 @@ pub enum JitError {
     Malformed,
     /// Cranelift rejected the generated CLIF or failed to compile it.
     Backend(String),
+    /// The fail-closed machine-code validator (#2536) rejected the emitted bytes.
+    Rejected(String),
 }
 
 /// What a JIT'd run produced: either the result slots, or a **trap** with a kind code.
@@ -1555,14 +1557,6 @@ fn float_clif_ty(t: FloatTy) -> Type {
 pub fn compile_and_run(m: &IrModule, func: FuncIdx, args: &[i64]) -> Result<JitOutcome, JitError> {
     // No host: an empty powerbox, so any `call.cap` is an inert CapFault (like `run`).
     compile_and_run_with_host(m, func, args, empty_cap_thunk, core::ptr::null_mut())
-}
-
-/// #2481 — the running count of shadow-mode machine-code-validator disagreements this process, so a
-/// test or the fuzz lane can assert the compiled corpus stays clean against the policy. `0` when the
-/// validator is disabled (a production build, or a target slice 1 does not cover). See `validate`.
-#[doc(hidden)]
-pub fn jit_validate_disagreements() -> u64 {
-    validate::disagreement_count()
 }
 
 /// #2799 — the machine-code validator's accept-direction mutation test: compile `m` with the
@@ -4748,7 +4742,7 @@ impl CompiledModule {
         if let (Some((dir, key)), Codegen::Compile(Some(emitted))) = (kept, &codegen) {
             dir.keep(&key, emitted);
         }
-        if replay.is_none() {
+        if matches!(codegen, Codegen::Compile(_)) {
             MODULE_COMPILES.fetch_add(1, Ordering::Relaxed);
         }
         let module = match entries {
@@ -7723,9 +7717,9 @@ fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, JitError> {
         .map_err(|e| JitError::Backend(e.to_string()))
 }
 
-/// What a worker hands back for one function: its code and relocations, the error of its lowering
-/// or compile, or the payload of a panic in either.
-type CompiledFn = std::thread::Result<Result<(CompiledCode, Vec<ModuleReloc>), JitError>>;
+/// What a worker hands back for one function: its validated code and relocations, the error of its
+/// lowering, compile, or validation, or the payload of a panic in any of them.
+type CompiledFn = std::thread::Result<Result<validate::CheckedCode<'static>, JitError>>;
 
 /// Build a guest function's CLIF with `lower` and compile it as function `id`, in a context of its
 /// own, catching a panic in Cranelift: what each compile path's workers do per function (#2482,
@@ -7751,7 +7745,6 @@ fn compile_fn(
             callee,
             sret,
         )
-        .map_err(JitError::Backend)
     }))
 }
 
@@ -7763,7 +7756,9 @@ fn compile_fn(
 /// ISA alone, so the module's code is the same on any number of threads; a function whose lowering
 /// or compile fails or panics fails or panics here, at its function, as it would on one thread.
 /// `code` says where the code comes from: the compile, which keeps it while its record holds code,
-/// or code a [`CodeDir`] kept, defined as is (temen#2452). Returns the bytes of code defined.
+/// or code a [`CodeDir`] kept, validated and defined as is (temen#2452, #2536) — if replayed code
+/// fails validation, it is treated as a cache miss and replaced by a fresh compile. Returns the
+/// bytes of code defined.
 fn define_funcs(
     module: &mut JITModule,
     ids: &[FuncId],
@@ -7776,13 +7771,25 @@ fn define_funcs(
     // r8. `None` for a register-result function. Built from the IR, where the result list is known.
     sret: &(dyn Fn(usize) -> Option<u32> + Sync),
 ) -> Result<usize, JitError> {
-    let keep = match code {
-        Codegen::Replay(kept, imports) => return kept.replay(module, ids, imports),
-        Codegen::Compile(keep) => keep,
-    };
-    let isa = jit_isa()?;
+    // The callee contracts a call names, which the validator checks each call against (and, per
+    // function, its stack-pop count — the frame's incoming stack-argument bytes). Built before the
+    // replay branch so a replayed function is validated against the same contracts a fresh compile is
+    // (#2536): replayed `CodeDir` code reaches the validator here, not only fresh compiles.
     let contracts = callee_contracts(module);
     let callee = &|id: u32| contracts.get(id as usize).copied().flatten();
+    if let Codegen::Replay(kept, imports) = code {
+        if let Some(bytes) = kept.replay(module, ids, imports, guest, callee, sret)? {
+            return Ok(bytes);
+        }
+        // #2536 — replayed code failed the validator: fall through to a fresh compile and record
+        // its emitted bytes so the caller overwrites the bad entry in its `CodeDir`.
+        *code = Codegen::Compile(Some(EmittedCode::default()));
+    }
+    let keep = match code {
+        Codegen::Compile(keep) => keep,
+        Codegen::Replay(..) => unreachable!(),
+    };
+    let isa = jit_isa()?;
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .clamp(1, ids.len().max(1));
@@ -7808,20 +7815,17 @@ fn define_funcs(
         // Define, in order, every function compiled so far.
         let mut define = |module: &mut JITModule, done: &mut [Option<CompiledFn>]| {
             while let Some(out) = done.get_mut(next).and_then(Option::take) {
-                let (code, relocs) = match out {
+                let checked = match out {
                     Ok(compiled) => compiled?,
                     Err(panic) => std::panic::resume_unwind(panic),
                 };
-                let align = code.buffer.alignment as u64;
-                module
-                    .define_function_bytes(ids[next], align, code.code_buffer(), &relocs)
-                    .map_err(|e| JitError::Backend(e.to_string()))?;
+                validate::define_checked(module, ids[next], &checked)?;
                 #[cfg(test)]
-                record_emitted(module, code.code_buffer(), &relocs);
+                record_emitted(module, checked.bytes(), checked.relocs());
                 #[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
                 validate::capture_code(|| validate::CapturedFn {
-                    code: code.code_buffer().to_vec(),
-                    relocs: validate::relocs(&relocs, callee, isa.default_call_conv()),
+                    code: checked.bytes().to_vec(),
+                    relocs: validate::relocs(checked.relocs(), callee, isa.default_call_conv()),
                     window: guest.window,
                     table: guest.table,
                     types: guest.types.to_vec(),
@@ -7829,14 +7833,21 @@ fn define_funcs(
                     contract: callee(ids[next].as_u32()),
                     sret_results: sret(next),
                 });
-                let kept = keep
-                    .as_mut()
-                    .is_some_and(|k| k.push(module, ids, align, code.code_buffer(), &relocs));
+                let kept = keep.as_mut().is_some_and(|k| {
+                    k.push(
+                        module,
+                        ids,
+                        checked.align(),
+                        checked.bytes(),
+                        checked.relocs(),
+                    )
+                });
                 if !kept {
                     *keep = None;
                 }
-                bytes += code.code_buffer().len();
-                defined(module, &code, &relocs, next);
+                bytes += checked.bytes().len();
+                let code = checked.compiled().ok_or(JitError::Malformed)?;
+                defined(module, code, checked.relocs(), next);
                 next += 1;
             }
             Ok::<(), JitError>(())
@@ -7863,9 +7874,9 @@ fn define_funcs(
 /// on the CLIF temen lowered, before Cranelift's passes rely on it being well formed, and on the CLIF
 /// those passes hand the backend. A lowering bug that makes malformed CLIF fails the compile there,
 /// and so does a pass that breaks it. With debug assertions and under the fuzzers, [`jit_isa`]'s
-/// `enable_verifier` also runs the verifier after each pass. Returns the code with the relocations
-/// that link it as function `id`. The machine-code validator (#2481) checks the code against those
-/// relocations and the contract `callee` gives each function a call names.
+/// `enable_verifier` also runs the verifier after each pass. Returns a validated
+/// [`validate::CheckedCode`] (#2536), or [`JitError::Rejected`] if the machine-code validator
+/// rejects the emitted bytes.
 fn compile_verified(
     isa: &dyn cranelift_codegen::isa::TargetIsa,
     ctx: &mut cranelift_codegen::Context,
@@ -7873,17 +7884,17 @@ fn compile_verified(
     entry: validate::Entry,
     callee: &(dyn Fn(u32) -> Option<validate::Contract> + Sync),
     sret_results: Option<u32>,
-) -> Result<(CompiledCode, Vec<ModuleReloc>), String> {
+) -> Result<validate::CheckedCode<'static>, JitError> {
     let mut ctrl = cranelift_codegen::control::ControlPlane::default();
     ctx.verify(isa)
-        .map_err(|e| format!("CLIF verifier, on the lowered CLIF: {e}"))?;
+        .map_err(|e| JitError::Backend(format!("CLIF verifier, on the lowered CLIF: {e}")))?;
     ctx.optimize(isa, &mut ctrl)
-        .map_err(|e| cranelift_module::ModuleError::from(e).to_string())?;
+        .map_err(|e| JitError::Backend(cranelift_module::ModuleError::from(e).to_string()))?;
     ctx.verify(isa)
-        .map_err(|e| format!("CLIF verifier, after Cranelift's passes: {e}"))?;
+        .map_err(|e| JitError::Backend(format!("CLIF verifier, after Cranelift's passes: {e}")))?;
     let code = isa
         .compile_function(&ctx.func, &ctx.domtree, ctx.want_disasm, &mut ctrl)
-        .map_err(|e| cranelift_module::ModuleError::from(e).to_string())?;
+        .map_err(|e| JitError::Backend(cranelift_module::ModuleError::from(e).to_string()))?;
     let code = code.apply_params(&ctx.func.params);
     let relocs: Vec<ModuleReloc> = code
         .buffer
@@ -7891,22 +7902,16 @@ fn compile_verified(
         .iter()
         .map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, id))
         .collect();
-    // #2481 — shadow-mode machine-code validation: check the emitted bytes against the policy and
-    // log any disagreement, but never reject. `enabled()` is false on a production compile, so this
-    // is inert there. `entry` says what is known of the function's entry: a guest function's window
-    // geometry, which the window-access policy re-proves against, or a trampoline's host ABI (#2603).
-    if validate::enabled() {
-        let checked = validate::relocs(&relocs, callee, isa.default_call_conv());
-        // #2603 PR 3 — the function's own frame: the stack-argument bytes it may read above its
-        // return address (its own `Contract::pops`), and, when it returns via `sret`, the count of
-        // result slots it writes through the caller's area pointer in r8.
-        let frame = validate::Frame {
-            stack_args: callee(id.as_u32()).and_then(|c| c.pops),
-            sret_results,
-        };
-        validate::shadow_check(code.code_buffer(), &checked, entry, frame);
-    }
-    Ok((code, relocs))
+    // #2536 — fail-closed machine-code validation (x86-64 SysV): check the emitted bytes against
+    // the policy before wrapping in `CheckedCode`. `entry` says what is known of the function's
+    // entry: a guest function's window geometry, which the window-access policy re-proves against,
+    // or a trampoline's host ABI (#2603).
+    let frame = validate::Frame {
+        stack_args: callee(id.as_u32()).and_then(|c| c.pops),
+        sret_results,
+    };
+    validate::check_compiled(code, relocs, entry, callee, isa.default_call_conv(), frame)
+        .map_err(JitError::Rejected)
 }
 
 /// #2603 — the contract of a function of each type id in `distinct` (its [`sig_from`]), which the
@@ -8237,23 +8242,15 @@ fn define_verified(
     ctx: &mut cranelift_codegen::Context,
 ) -> Result<CompiledCode, JitError> {
     // Trampolines (cap thunks, fuel refill) are called under the host's ABI, not a guest function's
-    // entry contract, so they get the validator's decode and control-flow layers only (#2603 PR 3).
+    // entry contract, so they stay `Entry::Host` under fail-closed (decode + allowlist + CFG +
+    // relocations, without the guest memory policy; see DESIGN §2a).
     let contracts = callee_contracts(module);
     let callee = |id: u32| contracts.get(id as usize).copied().flatten();
-    let (code, relocs) =
-        compile_verified(module.isa(), ctx, id, validate::Entry::Host, &callee, None)
-            .map_err(JitError::Backend)?;
-    module
-        .define_function_bytes(
-            id,
-            code.buffer.alignment as u64,
-            code.code_buffer(),
-            &relocs,
-        )
-        .map_err(|e| JitError::Backend(e.to_string()))?;
+    let checked = compile_verified(module.isa(), ctx, id, validate::Entry::Host, &callee, None)?;
+    validate::define_checked(module, id, &checked)?;
     #[cfg(test)]
-    record_emitted(module, code.code_buffer(), &relocs);
-    Ok(code)
+    record_emitted(module, checked.bytes(), checked.relocs());
+    checked.into_compiled().ok_or(JitError::Malformed)
 }
 
 #[cfg(test)]
@@ -8848,10 +8845,10 @@ mod compile_verified_tests {
         let isa = jit_isa().unwrap();
         let mut ctx = cranelift_codegen::Context::for_function(malformed(&*isa));
         let host = validate::Entry::Host;
-        let Err(err) =
+        let Err(JitError::Backend(err)) =
             compile_verified(&*isa, &mut ctx, FuncId::from_u32(0), host, &|_| None, None)
         else {
-            panic!("malformed CLIF compiled");
+            panic!("malformed CLIF compiled or failed with non-Backend error");
         };
         assert!(
             err.starts_with("CLIF verifier, on the lowered CLIF"),
@@ -8901,12 +8898,12 @@ mod compile_verified_tests {
         let isa = jit_isa().unwrap();
         let mut ours = cranelift_codegen::Context::for_function(summing(&*isa));
         let host = validate::Entry::Host;
-        let (code, _) =
+        let checked =
             compile_verified(&*isa, &mut ours, FuncId::from_u32(0), host, &|_| None, None).unwrap();
         let mut theirs = cranelift_codegen::Context::for_function(summing(&*isa));
         let want = theirs.compile(&*isa, &mut Default::default()).unwrap();
-        assert_eq!(code.code_buffer(), want.code_buffer());
-        assert_eq!(code.buffer.relocs().len(), want.buffer.relocs().len());
+        assert_eq!(checked.bytes(), want.code_buffer());
+        assert_eq!(checked.relocs().len(), want.buffer.relocs().len());
     }
 }
 
@@ -9276,8 +9273,9 @@ fn compile_child_windowed(
         dir.keep(&key, emitted);
     }
     // PROCESS.md S1: a child module was actually JIT-compiled. Counting successful compiles is what
-    // lets a test prove a child ran compiled; code a `CodeDir` kept is defined, not compiled.
-    if replay.is_none() {
+    // lets a test prove a child ran compiled; code a `CodeDir` kept is defined, not compiled (a
+    // rejected replay falls back to `Codegen::Compile` and is counted).
+    if matches!(codegen, Codegen::Compile(_)) {
         CHILD_COMPILES.fetch_add(1, Ordering::Relaxed);
     }
     Ok(CompiledModule {

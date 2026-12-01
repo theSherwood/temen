@@ -258,8 +258,8 @@ struct Linked {
     failed: bool,
 }
 
-/// A function's compiled bytes, their alignment, and their relocations.
-type Emitted = (Vec<u8>, u64, Vec<ModuleReloc>);
+/// A function's validated machine code and relocations.
+type Emitted = validate::CheckedCode<'static>;
 
 /// What a worker takes next.
 enum Job {
@@ -345,8 +345,8 @@ impl Lazy {
         }
     }
 
-    /// Lower and compile function `f`: lazily (through code words, under its lazy id) or for the
-    /// linked copy (linked, under its own id).
+    /// Lower, compile, and validate function `f`: lazily (through code words, under its lazy id)
+    /// or for the linked copy (linked, under its own id).
     fn emit(&self, f: usize, words: bool) -> Result<Emitted, String> {
         let code = &self.code;
         #[cfg(test)]
@@ -357,26 +357,19 @@ impl Lazy {
             build_clif(&plan, &mut ctx.func, &code.funcs[f], f as u32)
         };
         let callee = |id: u32| code.callee(id);
-        let (compiled, relocs) =
-            compile_fn(&*self.isa, id, lower, &code.guest(), &callee, code.sret(f))
-                .map_err(|_| format!("compiling function {f} panicked"))?
-                .map_err(|e| format!("compiling function {f}: {e:?}"))?;
-        Ok((
-            compiled.code_buffer().to_vec(),
-            compiled.buffer.alignment as u64,
-            relocs,
-        ))
+        compile_fn(&*self.isa, id, lower, &code.guest(), &callee, code.sret(f))
+            .map_err(|_| format!("compiling function {f} panicked"))?
+            .map_err(|e| format!("compiling function {f}: {e:?}"))
     }
 
     /// Compile function `f` lazily, define it, and publish it over its lazy entry.
     fn compile(&self, f: u32) -> Result<(), String> {
         let i = f as usize;
-        let (bytes, align, relocs) = self.emit(i, true)?;
+        let checked = self.emit(i, true)?;
         let id = self.code.lazy_ids[i];
         let addr = {
             let mut jit = self.arena.lock();
-            jit.define_function_bytes(id, align, &bytes, &relocs)
-                .map_err(|e| e.to_string())?;
+            validate::define_checked(&mut jit, id, &checked).map_err(|e| format!("{e:?}"))?;
             jit.finalize_definitions().map_err(|e| e.to_string())?;
             jit.get_finalized_function(id) as u64
         };
@@ -392,9 +385,8 @@ impl Lazy {
         let mut jit = self.arena.lock();
         #[cfg(test)]
         assert_ne!(self.code.fault, Some(Fault::Publish), "a test's fault");
-        for (&id, (bytes, align, relocs)) in ids.iter().zip(&code) {
-            jit.define_function_bytes(id, *align, bytes, relocs)
-                .map_err(|e| e.to_string())?;
+        for (&id, checked) in ids.iter().zip(&code) {
+            validate::define_checked(&mut jit, id, checked).map_err(|e| format!("{e:?}"))?;
         }
         jit.finalize_definitions().map_err(|e| e.to_string())?;
         for (record, &id) in self.records.own.iter().zip(ids) {
@@ -755,7 +747,9 @@ impl Entries {
         plan: &LowerPlan,
         guest: &validate::Guest,
     ) -> Result<usize, JitError> {
-        let mut built: Vec<Option<Emitted>> = (0..self.templates.len()).map(|_| None).collect();
+        type TemplateBytes = (Vec<u8>, u64, Vec<ModuleReloc>);
+        let mut built: Vec<Option<TemplateBytes>> =
+            (0..self.templates.len()).map(|_| None).collect();
         let mut bytes = super::define_funcs(
             module,
             &self.templates,
@@ -774,6 +768,9 @@ impl Entries {
                 uses_sret(r).then_some(r.len() as u32)
             },
         )?;
+        let contracts = super::callee_contracts(module);
+        let callee = |id: u32| contracts.get(id as usize).copied().flatten();
+        let cc = module.isa().default_call_conv();
         for (f, &copy) in self.copies.iter().enumerate() {
             let t = self.sig_of[f];
             let (code, align, relocs) = built[t].as_ref().ok_or(JitError::Malformed)?;
@@ -793,10 +790,23 @@ impl Entries {
                     addend: r.addend,
                 })
                 .collect();
-            module
-                .define_function_bytes(copy, *align, code, &relocs)
-                .map_err(|e| JitError::Backend(e.to_string()))?;
-            bytes += code.len();
+            let r = &self.sigs[t].results;
+            let frame = validate::Frame {
+                stack_args: callee(copy.as_u32()).and_then(|c| c.pops),
+                sret_results: uses_sret(r).then_some(r.len() as u32),
+            };
+            let checked = validate::check_bytes(
+                *align,
+                code,
+                relocs,
+                validate::Entry::Guest(guest),
+                &callee,
+                cc,
+                frame,
+            )
+            .map_err(JitError::Rejected)?;
+            validate::define_checked(module, copy, &checked)?;
+            bytes += checked.bytes().len();
         }
         Ok(bytes)
     }
