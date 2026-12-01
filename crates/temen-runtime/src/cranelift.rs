@@ -588,15 +588,27 @@ impl KernelBridge for CraneliftBridge {
         let w = Arc::clone(&self.world);
         let carrier_guard = self.world.enter_spawned_carrier();
         let jh = std::thread::spawn(move || {
-            let _lane = lane_guard;
             let _carrier = carrier_guard;
-            run_cranelift_thread_ex(w, cid, ctx, slot, func_idx, arg0, arg1, tls, shadow_base);
+            run_cranelift_thread_ex(
+                w,
+                cid,
+                ctx,
+                slot,
+                func_idx,
+                arg0,
+                arg1,
+                tls,
+                shadow_base,
+                Some(lane_guard),
+            );
         });
-        self.world
+        let mut os_threads = self
+            .world
             .os_threads
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(jh);
+            .unwrap_or_else(|e| e.into_inner());
+        os_threads.retain(|h| !h.is_finished());
+        os_threads.push(jh);
         Ok(handle)
     }
 
@@ -1297,6 +1309,7 @@ pub(crate) fn run_cranelift_thread_ex(
     arg1: i64,
     mut tls: i64,
     durable_shadow_base: u64,
+    lane_guard: Option<LaneGuard>,
 ) {
     let img = world.image();
     let compiled = match img.engine {
@@ -1342,6 +1355,9 @@ pub(crate) fn run_cranelift_thread_ex(
             .terminal_exit()
             .unwrap_or(ContextExit::Trapped(Trap::OutOfFuel)),
     };
+    // Release the D66 lane *before* `finish_thread` publishes `rec.exit = Some(...)` so a joiner
+    // waking from `thread.join` can immediately re-spawn under an exact lane ceiling (#3214).
+    drop(lane_guard);
     world.finish_thread(ctx, slot, exit);
 }
 

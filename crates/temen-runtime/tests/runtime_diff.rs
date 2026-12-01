@@ -4046,3 +4046,65 @@ block 4 () {
         }
     }
 }
+
+/// #3214 — `thread.join` returning must strictly happen-after the finished thread has both
+/// released its D66 lane (`LaneGuard`) and refunded its `tasks` budget. With exact ceilings
+/// (`lanes: 2, tasks: 2` — 1 for root, 1 for a single worker), a tight `spawn -> join` loop must
+/// never observe `Trap::ThreadFault` on either Parallel Bytecode or Cranelift.
+#[test]
+fn thread_join_releases_lane_and_task_budget_before_returning() {
+    let prog = parse(
+        r#"
+func () -> (i64) {
+block 0 () {
+  vn = i64.const 200
+  vs = i64.const 0
+  br 1(vn, vs)
+}
+block 1 (vi: i64, vsum: i64) {
+  vz = i64.eqz vi
+  br_if vz 3(vsum) 2(vi, vsum)
+}
+block 2 (vj: i64, vsum: i64) {
+  vsp = i64.const 0
+  vt = thread.spawn 1 vsp vj
+  vst, vv = thread.join vt
+  vsum2 = i64.add vsum vv
+  vone = i64.const 1
+  vk = i64.sub vj vone
+  br 1(vk, vsum2)
+}
+block 3 (vfin: i64) {
+  return vfin
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, va: i64) {
+  return va
+}
+}
+"#,
+    );
+    let expected = 200 * 201 / 2;
+    let modes = [
+        ("bytecode-parallel", RunMode::Parallel, false),
+        ("cranelift", RunMode::Parallel, true),
+    ];
+    for (label, mode, clif) in modes {
+        let cfg = RunConfig {
+            mode,
+            limits: Limits {
+                tasks: 2,
+                lanes: 2,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&prog, clif), 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![expected]),
+            "{label}: tight spawn-join loop under exact (lanes=2, tasks=2) cap"
+        );
+    }
+}

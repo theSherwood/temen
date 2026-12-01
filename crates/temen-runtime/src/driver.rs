@@ -215,10 +215,14 @@ pub struct DomainWorld {
     pub(crate) detached_children: Mutex<Vec<Arc<DomainWorld>>>,
     pub(crate) fork_twins: Mutex<Vec<(i32, Arc<DomainWorld>)>>,
     pub(crate) captured_snapshot: Mutex<Option<Vec<u8>>>,
+    /// Packed `(live_carriers: u32) << 32 | (untimed_blocked_carriers: u32)` for linearizable
+    /// parallel deadlock detection (#1639 / #3214). Packing both counters in one `AtomicU64` lets
+    /// `WaitSlot::attach_untimed_carrier` (`fetch_add(1)`) and `leave_spawned_carrier`
+    /// (`fetch_sub(1 << 32)`) read an atomic snapshot of `(live, blocked)` at their exact
+    /// linearization points, eliminating the TOCTOU false-positive deadlock when a worker wakes
+    /// its joiner and exits between the joiner's `attach` and `live` load.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    pub(crate) live_carriers: AtomicU64,
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    pub(crate) untimed_blocked_carriers: Arc<AtomicU64>,
+    pub(crate) carrier_state: Arc<AtomicU64>,
     pub(crate) has_deadline: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) os_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -501,8 +505,7 @@ impl DomainWorld {
             detached_children: Mutex::new(Vec::new()),
             fork_twins: Mutex::new(Vec::new()),
             captured_snapshot: Mutex::new(None),
-            live_carriers: AtomicU64::new(1),
-            untimed_blocked_carriers: Arc::new(AtomicU64::new(0)),
+            carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
             has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             os_threads: Mutex::new(Vec::new()),
@@ -575,8 +578,7 @@ impl DomainWorld {
             detached_children: Mutex::new(Vec::new()),
             fork_twins: Mutex::new(Vec::new()),
             captured_snapshot: Mutex::new(None),
-            live_carriers: AtomicU64::new(1),
-            untimed_blocked_carriers: Arc::new(AtomicU64::new(0)),
+            carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
             has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             os_threads: Mutex::new(Vec::new()),
@@ -1171,6 +1173,10 @@ impl DomainWorld {
         }
         self.remove_durable_thread(ctx);
         self.domain.finish_context(ctx);
+        // Refund the task budget strictly *before* publishing `rec.exit = Some(...)` under
+        // `self.threads` so any joiner that observes completion via `thread.join` (acquire on
+        // `self.threads`) is guaranteed to see the refunded slot if it immediately re-spawns (#3214).
+        self.budgets.refund_tasks(self.domain.budget, 1);
         let waitable = {
             let mut tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = tbl.table.get_mut(slot as usize) {
@@ -1180,7 +1186,6 @@ impl DomainWorld {
                 None
             }
         };
-        self.budgets.refund_tasks(self.domain.budget, 1);
         if exit.is_domain_terminal() {
             self.ctl.end(exit);
         } else if let Some(waitable) = waitable {
@@ -1265,7 +1270,7 @@ impl DomainWorld {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn enter_spawned_carrier(self: &Arc<Self>) -> SpawnedCarrierGuard {
-        self.live_carriers.fetch_add(1, Ordering::SeqCst);
+        self.carrier_state.fetch_add(1u64 << 32, Ordering::SeqCst);
         SpawnedCarrierGuard {
             world: Arc::clone(self),
         }
@@ -1273,23 +1278,22 @@ impl DomainWorld {
 
     #[cfg(not(target_family = "wasm"))]
     fn leave_spawned_carrier(&self) {
-        let prev = self.live_carriers.fetch_sub(1, Ordering::SeqCst);
-        let remaining = prev.saturating_sub(1);
-        if remaining > 0
-            && self.untimed_blocked_carriers.load(Ordering::SeqCst) >= remaining
-            && self.can_detect_parallel_deadlock()
-        {
+        let prev = self.carrier_state.fetch_sub(1u64 << 32, Ordering::SeqCst);
+        let remaining = ((prev >> 32) as u32).saturating_sub(1);
+        let blocked = prev as u32;
+        if remaining > 0 && blocked >= remaining && self.can_detect_parallel_deadlock() {
             self.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
         }
     }
 
     /// Block an OS-thread carrier on an untimed [`WaitSlot`], settling with [`Trap::ThreadFault`]
     /// immediately if every live carrier in the domain is blocked untimed with no external wake,
-    /// no deadline watchdog, and no sibling domain (`#1639` / `#3204`).
+    /// no deadline watchdog, and no sibling domain (`#1639` / `#3204` / `#3214`).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn wait_slot_untimed(&self, slot: &Arc<WaitSlot>) -> Result<WakeReason, Trap> {
-        if let Some(blocked) = slot.attach_untimed_carrier(&self.untimed_blocked_carriers) {
-            let live = self.live_carriers.load(Ordering::SeqCst);
+        if let Some(packed) = slot.attach_untimed_carrier(&self.carrier_state) {
+            let live = (packed >> 32) as u32;
+            let blocked = packed as u32;
             if blocked >= live && self.can_detect_parallel_deadlock() {
                 slot.detach_untimed_carrier();
                 self.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
@@ -2080,17 +2084,14 @@ fn step_carrier_once(
                     let carrier_guard = world.enter_spawned_carrier();
                     let cid = CarrierId(dense_tls as u32);
                     let jh = std::thread::spawn(move || {
-                        let _lane = lane_guard;
                         let _carrier = carrier_guard;
                         let child_task =
                             CarrierTask::new_thread(ctx, slot, durable_slot, exec, dense_tls);
-                        drive_parallel_task(&w, cid, child_task);
+                        drive_parallel_task(&w, cid, child_task, lane_guard);
                     });
-                    world
-                        .os_threads
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(jh);
+                    let mut os_threads = world.os_threads.lock().unwrap_or_else(|e| e.into_inner());
+                    os_threads.retain(|h| !h.is_finished());
+                    os_threads.push(jh);
                     continue;
                 }
 
@@ -2435,6 +2436,7 @@ fn drive_parallel_task(
     world: &Arc<DomainWorld>,
     carrier_id: CarrierId,
     mut task: CarrierTask,
+    lane_guard: Option<LaneGuard>,
 ) -> (ContextExit, i64) {
     let mut fuel = world.make_fuel_cell();
     let exit = loop {
@@ -2630,6 +2632,9 @@ fn drive_parallel_task(
         }
     };
     world.refund_fuel(&mut fuel);
+    // Release the D66 lane *before* `finish_thread` publishes `rec.exit = Some(...)` so a joiner
+    // waking from `thread.join` can immediately re-spawn under an exact lane ceiling (#3214).
+    drop(lane_guard);
     if let Some(slot) = task.thread_slot {
         world.finish_thread(task.ctx, slot, exit.clone());
     }
@@ -3496,9 +3501,8 @@ pub(crate) fn spawn_child_domain(
                 #[cfg(not(target_family = "wasm"))]
                 RunMode::Parallel => {
                     let jh = std::thread::spawn(move || {
-                        let _lane = lane_guard;
                         let task = CarrierTask::new_root(&child, child_exec);
-                        let (exit, _) = drive_parallel_task(&child, CarrierId(0), task);
+                        let (exit, _) = drive_parallel_task(&child, CarrierId(0), task, lane_guard);
                         child.finish_domain(exit);
                         child.join_all_os_threads();
                     });
@@ -3581,9 +3585,8 @@ pub(crate) fn spawn_forked_bytecode_domain(
         #[cfg(not(target_family = "wasm"))]
         RunMode::Parallel => {
             let jh = std::thread::spawn(move || {
-                let _lane = lane_guard;
                 let task = CarrierTask::new_root(&child, child_exec);
-                let (exit, _) = drive_parallel_task(&child, CarrierId(0), task);
+                let (exit, _) = drive_parallel_task(&child, CarrierId(0), task, lane_guard);
                 child.finish_domain(exit);
                 child.join_all_os_threads();
             });
@@ -3725,7 +3728,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                 #[cfg(not(target_family = "wasm"))]
                 RunMode::Parallel => {
                     let (root_exit, root_tls) =
-                        drive_parallel_task(&world, CarrierId(0), root_task);
+                        drive_parallel_task(&world, CarrierId(0), root_task, None);
                     if crate::durable::is_window_unwinding(&world) {
                         world
                             .waits
@@ -4175,7 +4178,7 @@ pub(crate) fn run_thawed_entry(
                         let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
                         let jh = std::thread::spawn(move || {
                             let _carrier = carrier_guard;
-                            let _ = drive_parallel_task(&w, cid, task);
+                            let _ = drive_parallel_task(&w, cid, task, None);
                         });
                         world
                             .os_threads
@@ -4205,6 +4208,7 @@ pub(crate) fn run_thawed_entry(
                         0,
                         tls,
                         shadow_base,
+                        None,
                     );
                 });
                 world
@@ -4235,7 +4239,7 @@ pub(crate) fn run_thawed_entry(
                 #[cfg(not(target_family = "wasm"))]
                 RunMode::Parallel => {
                     let (root_exit, root_tls) =
-                        drive_parallel_task(&world, CarrierId(0), root_task);
+                        drive_parallel_task(&world, CarrierId(0), root_task, None);
                     if crate::durable::is_window_unwinding(&world) {
                         world
                             .waits
@@ -4369,7 +4373,7 @@ impl DomainSession {
                     }
                     #[cfg(not(target_family = "wasm"))]
                     RunMode::Parallel => {
-                        let (exit, _) = drive_parallel_task(&self.world, CarrierId(0), task);
+                        let (exit, _) = drive_parallel_task(&self.world, CarrierId(0), task, None);
                         if exit.is_domain_terminal() {
                             self.world.finish_domain(exit.clone());
                             self.world.join_all_os_threads();
