@@ -305,13 +305,14 @@ fn is_window_refused(module: &Module, out: &temen_runtime::RunOutput) -> bool {
         && out.exit == ContextExit::Trapped(KernelTrap::MemoryFault)
 }
 
-/// Read the low `cap` bytes of guest memory from a `temen_kernel::GuestMem`, skipping `PageProt::None`
-/// pages (including the NULL guard page) which remain zeroed — matching `REACTOR_SNAP_CAP` semantics.
+/// Read the low `min(reserved, max(mapped, cap))` bytes of guest memory from a
+/// `temen_kernel::GuestMem`, skipping `PageProt::None` pages (including the NULL guard page) and
+/// zero-filling any unmapped tail up to `cap` — matching `temen_interp::Mem::snapshot_window`.
 fn snapshot_low_window(mem: Option<&dyn GuestMem>, cap: usize) -> Vec<u8> {
     let Some(mem) = mem else {
         return Vec::new();
     };
-    let len = (mem.window_size() as usize).min(cap);
+    let len = mem.reserved_size().min(mem.window_size().max(cap as u64)) as usize;
     let mut snap = vec![0u8; len];
     for run in mem.page_runs() {
         if run.prot == PageProt::None {

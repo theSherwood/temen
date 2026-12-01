@@ -1061,8 +1061,45 @@ impl RuntimeDebugSession {
                     || task.world.domain.is_interrupt_pending(),
                 ) {
                     RegisteredPark::Immediate(_) => {
-                        task.exec.deliver_i32(WAIT_NOT_EQUAL);
-                        self.runnable.push_back(task);
+                        if task.kind == ContextKind::GuestFiber {
+                            let active = task.fiber_stack.pop().expect("GuestFiber has resumer");
+                            if active.block {
+                                task.fiber_stack.push(active);
+                                task.exec.deliver_i32(WAIT_NOT_EQUAL);
+                                self.runnable.push_back(task);
+                            } else {
+                                let slot = temen_kernel::WaitSlot::new();
+                                slot.wake(WakeReason::NotEqual);
+                                let fiber_exec =
+                                    std::mem::replace(&mut task.exec, active.resumer_exec);
+                                {
+                                    let mut fibers =
+                                        task.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(rec) = fibers.get_mut(&active.ctx) {
+                                        rec.exec = Some(fiber_exec);
+                                        rec.parked = Some(FiberParkInfo {
+                                            key,
+                                            slot,
+                                            deadline: None,
+                                            ctx: active.ctx,
+                                            reexec_on_wake: false,
+                                        });
+                                    }
+                                }
+                                let _ = task.world.domain.mark_fiber_parked(active.handle, key);
+                                let _ = task
+                                    .world
+                                    .domain
+                                    .wake_fiber_by_ctx(active.ctx, WakeReason::NotEqual);
+                                task.ctx = active.resumer_ctx;
+                                task.kind = active.resumer_kind;
+                                task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
+                                self.runnable.push_back(task);
+                            }
+                        } else {
+                            task.exec.deliver_i32(WAIT_NOT_EQUAL);
+                            self.runnable.push_back(task);
+                        }
                     }
                     RegisteredPark::Paused => {
                         task.exec.rewind_for_reexec();
@@ -1313,17 +1350,27 @@ impl RuntimeDebugSession {
                 };
                 texec.set_durable_shadow_base(task.world.durable_shadow_base(durable_slot));
                 drop(img);
-                let tctx = task
-                    .world
-                    .domain
-                    .register_context(ContextKind::Thread, durable_slot);
                 let waitable = task.world.alloc_waitable();
-                let (handle, slot) = task
+                let alloc_res = task
                     .world
                     .threads
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .alloc(waitable);
+                let (handle, slot) = match alloc_res {
+                    Ok(pair) => pair,
+                    Err(t) => {
+                        if let Some(s) = durable_slot {
+                            task.world.domain.free_durable_slot(s);
+                        }
+                        task.world.budgets.refund_tasks(task.world.domain.budget, 1);
+                        return self.handle_task_finished(task, ContextExit::Trapped(t), root_id);
+                    }
+                };
+                let tctx = task
+                    .world
+                    .domain
+                    .register_context(ContextKind::Thread, durable_slot);
                 let dense_tls = task.world.next_carrier.fetch_add(1, Ordering::Relaxed) as i64;
                 task.exec.deliver_i32(handle);
                 let child_task =

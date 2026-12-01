@@ -351,6 +351,9 @@ pub enum WaitKey {
 pub enum WakeReason {
     /// Notified (`memory.notify`) or waitable object became ready.
     Ready,
+    /// Futex expected value did not match (`WAIT_NOT_EQUAL`) — staged on a `GuestFiber` so a
+    /// non-blocking `cont.resume` observes one transient `FIBER_PARKED` before `WAIT_NOT_EQUAL`.
+    NotEqual,
     /// Guest-stated deadline elapsed.
     Timeout,
     /// Interrupted by `DomainControl::interrupt_parks()` (`-EINTR`).

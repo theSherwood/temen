@@ -357,6 +357,16 @@ impl Runtime {
             .push(jh);
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn live_domain_count(&self) -> usize {
+        self.domains
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|w| w.strong_count() > 0)
+            .count()
+    }
+
     /// Terminate any remaining live domains in this runtime (called on root exit so orphaned
     /// background processes cannot outlive the root run or hang `join_process_threads`).
     pub(crate) fn shutdown_all_domains(&self) {
@@ -390,6 +400,9 @@ impl Runtime {
             }
         }
     }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn join_process_threads(&self) {}
 
     pub fn alloc_domain_id(&self) -> DomainId {
         DomainId(self.next_domain.fetch_add(1, Ordering::Relaxed))
