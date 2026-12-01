@@ -611,7 +611,7 @@ fn d63_subtract(f: &Func) -> Vec<Mutant> {
         bytes[pos..pos + d.len].copy_from_slice(&sub);
         let n = decode(&bytes, pos);
         let is_sub = matches!(n.eff, Eff::Alu { dst, alu: Alu::Sub, .. } if dst == lhs)
-            || n.eff == Eff::Wr32 { dst: lhs };
+            || n.eff == Eff::Wr32(bit(lhs));
         if n.len == d.len && is_sub {
             out.push(Mutant {
                 at: pos,
@@ -929,7 +929,7 @@ fn call_argument(f: &Func) -> Vec<Mutant> {
                     let meant = |n: &Decoded| n.eff == Eff::MovReg { dst, src: x };
                     v.and_then(|v| f.rewrite(wpos, &v, meant, what(x)))
                 }
-                Eff::Lea { dst, full: true } if dst == r => {
+                Eff::Lea { dst, w: 8 } if dst == r => {
                     let Some(m) = wd.operands.mem.filter(|m| m.base.is_some() && !m.rip) else {
                         continue;
                     };

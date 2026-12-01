@@ -58,3 +58,102 @@ fn fail_closed_validator_accepts_clean_cranelift_output() {
         }
     }
 }
+
+fn parse_registry_blob(mut data: &[u8]) -> Vec<(&str, &[u8])> {
+    let take_u32 = |d: &mut &[u8]| -> u32 {
+        let v = u32::from_le_bytes(d[..4].try_into().unwrap());
+        *d = &d[4..];
+        v
+    };
+    let n = take_u32(&mut data) as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let nlen = take_u32(&mut data) as usize;
+        let name = std::str::from_utf8(&data[..nlen]).unwrap();
+        data = &data[nlen..];
+        let vlen = take_u32(&mut data) as usize;
+        let val = &data[..vlen];
+        data = &data[vlen..];
+        out.push((name, val));
+    }
+    out
+}
+
+#[test]
+fn fail_closed_validator_accepts_committed_assets() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../browser/web/assets");
+    let assets = [
+        "forth.temen",
+        "uxn.temen",
+        "chibicc.temen",
+        "temen-leng.temen",
+        "lua_snapshot.temen",
+        "micropython_snapshot.temen",
+        "qjs_repl.temen",
+    ];
+    let mut failures = Vec::new();
+    for name in assets {
+        let bytes = std::fs::read(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"));
+        let m =
+            temen_encode::decode_module(&bytes).unwrap_or_else(|e| panic!("decode {name}: {e:?}"));
+        match temen_jit::compile(&m, 0) {
+            Ok(cm) => {
+                if cm.compiles_lazily() && !cm.wait_linked() {
+                    failures.push(format!("{name}: background whole-module compile failed"));
+                }
+            }
+            Err(e) => failures.push(format!("{name}: {e:?}")),
+        }
+    }
+    // Also compile the committed Nim toolchain binaries (nimony, nifmake, nimsem, nifler2, shoggoth).
+    let gz = std::fs::read(root.join("nimony.blob.gz")).expect("read nimony.blob.gz");
+    if let Ok(mut child) = std::process::Command::new("gzip")
+        .arg("-dc")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+    {
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&gz);
+            });
+        }
+        let out = child.wait_with_output().expect("gzip wait");
+        assert!(out.status.success(), "gzip -dc failed");
+        let top = parse_registry_blob(&out.stdout);
+        let cmds_blob = top
+            .iter()
+            .find(|&&(k, _)| k == "commands")
+            .expect("commands entry")
+            .1;
+        let mut seen = std::collections::HashSet::new();
+        for (name, val) in parse_registry_blob(cmds_blob) {
+            if name.ends_with("/sh") || !val.starts_with(b"TMN") {
+                continue;
+            }
+            let base = name.rsplit('/').next().unwrap_or(name);
+            if !seen.insert(base.to_string()) {
+                continue;
+            }
+            let m =
+                temen_encode::decode_module(val).unwrap_or_else(|e| panic!("decode {base}: {e:?}"));
+            match temen_jit::compile(&m, 0) {
+                Ok(cm) => {
+                    if cm.compiles_lazily() && !cm.wait_linked() {
+                        failures.push(format!(
+                            "nimony.blob/{base}: background whole-module compile failed"
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("nimony.blob/{base}: {e:?}")),
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "fail-closed validator rejected committed asset(s):\n{}",
+        failures.join("\n")
+    );
+}
