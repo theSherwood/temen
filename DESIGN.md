@@ -256,23 +256,36 @@ Escape-freedom decomposes into five sub-invariants; their conjunction is the the
 | **I4 IR totality** — no UB; every op = defined value or defined trap | IR semantics (JIT + interpreter) + verifier | differential JIT-vs-interpreter |
 | **I5 Stack integrity** — control stack unreachable by confinement; data overflow → guard fault | runtime (placement) + JIT (stack probes) | guard-page + stack-clash tests |
 
-### Checking what the backend emits — the machine-code validator (#2481)
-**Status:** shadow mode. It runs under the fuzzers and `TEMEN_JIT_VALIDATE` and logs what it finds.
-Today it checks fresh compiles for the allowlist, the machine CFG (jump tables included), every
-relocation and every call's callee contract, and in guest functions every memory access against its
-region's extent — the window, vmctx and its cells, the fn table, rodata, and now the function's own
-frame: a stack access stays within `[rsp, 0)` or the incoming stack-argument area, an `sret`
-return-area write within the result slots the caller granted, and every exit restores `rsp` and the
-callee-saved registers. It also checks **I5**: the prologue's software stack-overflow check
-(`SP − RED_ZONE < limit → trap`) is present and dominates the body's calls, and no frame descends
-more than `RED_ZONE` below entry — the frame-size bound `STACK_GUARD.md` deferred, which the
-validator can enforce because it reads the final `sub rsp` that Cranelift's `CompiledCode` doesn't
-expose. #2603's PRs 3b–4 add the per-argument and trampoline contracts and a default-deny decoder.
-At the flip (PR 5), a function runs only if its machine code passes, whether
-freshly compiled or replayed from a `CodeDir` (D71). `Correct(JIT)` then becomes Correct(our CLIF
-generation and lowering) ∧ Correct(validator). Cranelift's backend, the instruction selection,
-register allocation and encoding where its published escapes were (CVE-2021-32629, CVE-2023-26489),
-leaves the escape-TCB for I1, I2 and I5, and so does the code cache.
+### Checking what the backend emits — the machine-code validator (#2481, #2536)
+**Status:** fail-closed on x86-64 SysV (#2603 PR 5 / #2536). Windows x86-64 (#2820, Win64 ABI) and
+aarch64 (#2642, no decoder yet) pass through the same gate unchecked until their contracts land
+(#2603 D6). Every `JITModule::define_function_bytes` call goes through `validate::define_checked`,
+which accepts only a `CheckedCode` constructed by `validate::check_compiled` or
+`validate::check_bytes` — covering fresh compiles, lazy compiles and lazy entry copies, trampolines,
+and `CodeDir` replays (D71). On a fresh compile, a rejection returns `JitError::Rejected(String)`.
+On a `CodeDir` replay, every replayed function is validated before any is defined; a rejection is a
+cache miss that leaves the module untouched and falls back to a fresh compile (which overwrites the
+bad cache entry).
+
+It checks code with a default-deny decoder (#2856) for the allowlist, the machine CFG (jump tables
+included), every relocation and every call's callee contract (including per-argument host-call
+contracts, #2534), and in guest functions every memory access against its region's extent — the
+window, vmctx and its cells, the fn table, rodata, and the function's own frame: a stack access
+stays within `[rsp, 0)` or the incoming stack-argument area, an `sret` return-area write within the
+result slots the caller granted, and every exit restores `rsp` and the callee-saved registers. It
+also checks **I5**: the prologue's software stack-overflow check (`SP − RED_ZONE < limit → trap`) is
+present and dominates the body's calls, and no frame descends more than `RED_ZONE` below entry — the
+frame-size bound `STACK_GUARD.md` deferred, which the validator can enforce because it reads the
+final `sub rsp` that Cranelift's `CompiledCode` doesn't expose.
+
+Trampolines (`define_verified`: buffer-ABI entry, serve, fiber/thread, and fuel-refill thunks) stay
+`Entry::Host` under fail-closed: they are host-called, fixed-shape, non-adversarial wrappers whose
+arguments are host pointers (`args`/`results` buffers, `*mut VmCtx`) rather than guest context
+registers, and they are never replayed from `CodeDir`; they still pass the default-deny decoder,
+allowlist, CFG, and relocation checks. `Correct(JIT)` on x86-64 SysV is now
+Correct(our CLIF generation and lowering) ∧ Correct(validator). Cranelift's backend, the instruction
+selection, register allocation and encoding where its published escapes were (CVE-2021-32629,
+CVE-2023-26489), leaves the escape-TCB for I1, I2 and I5, and so does the code cache.
 
 **The claim.** Accepted ⟹ for every execution that enters the function in a state satisfying its
 entry contract:

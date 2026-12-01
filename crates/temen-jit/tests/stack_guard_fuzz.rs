@@ -54,8 +54,13 @@
     )
 ))]
 
-use temen_jit::{compile_and_run, JitOutcome, TrapKind};
+use temen_jit::{compile_and_run, JitError, JitOutcome, TrapKind};
 use temen_text::parse_module;
+
+/// Whether this target enforces the fail-closed machine-code validator (#2536 / #2603 D6), which
+/// rejects any function whose frame descends more than `RED_ZONE` (16 KiB) below entry at compile
+/// time rather than letting it run.
+const VALIDATOR_ENFORCED: bool = cfg!(all(target_arch = "x86_64", not(target_os = "windows")));
 
 /// splitmix64 — deterministic, dependency-free PRNG so the CI seeds are reproducible.
 struct Rng(u64);
@@ -227,18 +232,22 @@ block 0 (v0: i64, v1: i64) {{
     format!("{root}{entry}{func2}")
 }
 
-/// Core soundness property: an overflowing fiber, at *every* frame size, must trap `StackOverflow`
-/// and never `MemoryFault` (nor crash) — either would prove a frame reached the guard page past the
-/// software check.
+/// Core soundness property: an overflowing fiber, at *every* frame size, must either be rejected at
+/// compile time by the fail-closed validator's `RED_ZONE` frame-size bound (I5, DESIGN §2a) or trap
+/// `StackOverflow` — never `MemoryFault` (nor crash), either of which would prove a frame reached
+/// the guard page past the software check.
 #[test]
 fn overflow_always_traps_stack_overflow_never_memory_fault() {
     let mut rng = Rng(0xF1BE_57AC_C0DE_0001);
-    // Always exercise the past-RED_ZONE regime (2048 i64 slots ≈ 16 KiB) plus a spread below it. The
-    // random samples stay <= 1024 slots: regalloc over the large-N frames dominates compile time, and
-    // the two past-RED_ZONE anchors (plus the frame-scaling control) already cover the > 16 KiB case.
-    let anchors = [2usize, 32, 256, 1024, 2048, 2200];
+    // Exercise small frames, large valid frames just under `RED_ZONE` (1500 i64 slots ≈ 12 KiB),
+    // and past-RED_ZONE frames (2048/2200 slots > 16 KiB). On x86-64 SysV the fail-closed validator
+    // rejects the > 16 KiB frames at compile time (`JitError::Rejected`), enforcing the I5 bound
+    // STACK_GUARD.md deferred; on targets not yet behind the validator they must still trap
+    // `StackOverflow`.
+    let anchors = [2usize, 32, 256, 1024, 1500, 2048, 2200];
     let mut n_big = 0usize;
-    for i in 0..18usize {
+    let mut n_rejected = 0usize;
+    for i in 0..19usize {
         let n = if i < anchors.len() {
             anchors[i]
         } else {
@@ -249,9 +258,21 @@ fn overflow_always_traps_stack_overflow_never_memory_fault() {
         }
         let src = build_module(&build_func2(n, false), 0);
         let m = parse_module(&src).unwrap_or_else(|e| panic!("N={n}: parse failed: {e:?}"));
-        match compile_and_run(&m, 0, &[]).expect("jit compile/run") {
-            JitOutcome::Trapped(TrapKind::StackOverflow) => {}
-            JitOutcome::Trapped(TrapKind::MemoryFault) => panic!(
+        match compile_and_run(&m, 0, &[]) {
+            Ok(JitOutcome::Trapped(TrapKind::StackOverflow)) => {
+                assert!(
+                    !(VALIDATOR_ENFORCED && n >= 2048),
+                    "N={n}: frame exceeded RED_ZONE (16 KiB) but fail-closed validator accepted it"
+                );
+            }
+            Err(JitError::Rejected(msg)) if VALIDATOR_ENFORCED && n >= 2048 => {
+                assert!(
+                    msg.contains("past the red zone"),
+                    "N={n}: expected red-zone rejection, got {msg}"
+                );
+                n_rejected += 1;
+            }
+            Ok(JitOutcome::Trapped(TrapKind::MemoryFault)) => panic!(
                 "GUARD HOLE (N={n}): overflow hit the hardware guard page (MemoryFault) — a frame \
                  wrote below usable_low before the software prologue check fired"
             ),
@@ -262,23 +283,29 @@ fn overflow_always_traps_stack_overflow_never_memory_fault() {
         n_big > 0,
         "sweep must include frames at/past RED_ZONE (>= 2048 slots)"
     );
+    if VALIDATOR_ENFORCED {
+        assert_eq!(
+            n_rejected, n_big,
+            "every past-RED_ZONE frame must be rejected at compile time on x86-64 SysV"
+        );
+    }
 }
 
-/// Frame-scaling positive control (refutes sinking/rematerialization): a *terminating* recursion with
-/// base case at depth 40 but a 2200-slot frame must overflow — 40 × (a multi-KiB frame) exceeds the
-/// 256 KiB control stack. If the chain were sunk past the call / collapsed (frame ≈ 0), 40 shallow
-/// frames would fit and this would *return*. So `StackOverflow` here is evidence the `N`-slot chain
-/// occupies real frame space — i.e. the sweep above genuinely reaches the past-`RED_ZONE` regime.
+/// Frame-scaling positive control (refutes sinking/rematerialization): a *terminating* recursion
+/// with base case at depth 40 and a large valid frame (1500 slots ≈ 12 KiB < `RED_ZONE`) must
+/// overflow — 40 × 12 KiB ≈ 480 KiB exceeds the 256 KiB control stack. If the chain were sunk past
+/// the call / collapsed (frame ≈ 0), 40 shallow frames would fit and this would *return*. So
+/// `StackOverflow` here is evidence the `N`-slot chain occupies real frame space.
 #[test]
 fn frame_scaling_large_frame_at_modest_depth_overflows() {
-    let src = build_module(&build_func2(2200, true), 40);
+    let src = build_module(&build_func2(1500, true), 40);
     let m = parse_module(&src).expect("parse");
     match compile_and_run(&m, 0, &[]).expect("jit compile/run") {
         JitOutcome::Trapped(TrapKind::StackOverflow) => {}
         JitOutcome::Returned(_) => panic!(
-            "frame did NOT scale with N: depth-40 recursion with a 2200-slot chain returned, so the \
+            "frame did NOT scale with N: depth-40 recursion with a 1500-slot chain returned, so the \
              chain was sunk/collapsed rather than spilled — the frame-size sweep is not reaching \
-             large frames and its RED_ZONE coverage claim is hollow"
+             large frames"
         ),
         other => panic!("expected StackOverflow, got {other:?}"),
     }

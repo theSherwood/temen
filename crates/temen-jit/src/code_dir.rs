@@ -19,19 +19,19 @@ use std::sync::Arc;
 
 /// The code a compile emitted for the module's functions, in definition order: what a
 /// [`CodeDir`] keeps.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct EmittedCode {
     funcs: Vec<EmittedFn>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct EmittedFn {
     align: u64,
     bytes: Vec<u8>,
     relocs: Vec<EmittedReloc>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct EmittedReloc {
     offset: u32,
     kind: Reloc,
@@ -40,7 +40,7 @@ struct EmittedReloc {
 }
 
 /// What a relocation names, by what a later process can bind it by.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Target {
     /// Function `i` of the module, which every compile declares `i`th ([`crate::declare_all_funcs`]).
     Func(u32),
@@ -141,9 +141,12 @@ impl EmittedCode {
                 })
     }
 
-    /// Define the module's functions, which `module` declared as `ids`, from this code, as a compile
-    /// defines the code it emits; what [`Self::fits`] checked is assumed. Returns the bytes of code
-    /// defined.
+    /// Validate and define the module's functions, which `module` declared as `ids`, from this
+    /// code, as a compile defines the code it emits; what [`Self::fits`] checked is assumed.
+    ///
+    /// Every replayed function is validated before any is defined (#2536): if any fails the
+    /// validator, `module` is left with no functions defined and `Ok(None)` is returned so the
+    /// caller treats the kept file as a cache miss and falls back to a fresh compile.
     pub(crate) fn replay(
         &self,
         module: &mut JITModule,
@@ -155,9 +158,10 @@ impl EmittedCode {
         guest: &crate::validate::Guest,
         callee: &dyn Fn(u32) -> Option<crate::validate::Contract>,
         sret: &dyn Fn(usize) -> Option<u32>,
-    ) -> Result<usize, JitError> {
+    ) -> Result<Option<usize>, JitError> {
         let backend = |e: cranelift_module::ModuleError| JitError::Backend(e.to_string());
         let cc = module.isa().default_call_conv();
+        let mut checked = Vec::with_capacity(self.funcs.len());
         let mut bytes = 0;
         for (i, (f, &id)) in self.funcs.iter().zip(ids).enumerate() {
             let mut relocs = Vec::with_capacity(f.relocs.len());
@@ -186,29 +190,31 @@ impl EmittedCode {
                     addend: r.addend,
                 });
             }
-            // #2536 — check the replayed bytes, as a fresh compile is checked. The kept code is an
-            // own (guest) function, so it enters in its module's context contract; its frame is its
-            // own stack-pop count and `sret` result count. Shadow mode: logged, never fatal, until
-            // the flip routes every define site through one gate.
-            if crate::validate::enabled() {
-                let checked = crate::validate::relocs(&relocs, callee, cc);
-                let frame = crate::validate::Frame {
-                    stack_args: callee(id.as_u32()).and_then(|c| c.pops),
-                    sret_results: sret(i),
-                };
-                crate::validate::shadow_check(
-                    &f.bytes,
-                    &checked,
-                    crate::validate::Entry::Guest(guest),
-                    frame,
-                );
-            }
-            module
-                .define_function_bytes(id, f.align, &f.bytes, &relocs)
-                .map_err(backend)?;
+            // #2536 — check the replayed bytes before defining any function. Kept code is an own
+            // (guest) function, so it enters in its module's context contract; a rejection is a
+            // cache miss (`Ok(None)`), leaving `module` untouched for a fresh compile.
+            let frame = crate::validate::Frame {
+                stack_args: callee(id.as_u32()).and_then(|c| c.pops),
+                sret_results: sret(i),
+            };
+            let Ok(code) = crate::validate::check_bytes(
+                f.align,
+                &f.bytes,
+                relocs,
+                crate::validate::Entry::Guest(guest),
+                callee,
+                cc,
+                frame,
+            ) else {
+                return Ok(None);
+            };
             bytes += f.bytes.len();
+            checked.push((id, code));
         }
-        Ok(bytes)
+        for (id, code) in &checked {
+            crate::validate::define_checked(module, *id, code)?;
+        }
+        Ok(Some(bytes))
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
@@ -643,6 +649,101 @@ mod tests {
             None,
             "code kept by another build of temen, or for another CPU"
         );
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[test]
+    fn poisoned_code_dir_replay_falls_back_to_fresh_compile_and_heals_cache() {
+        let path =
+            std::env::temp_dir().join(format!("temen-jit-poisoned-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let dir = CodeDir::open(&path).expect("open");
+
+        let m = temen_text::parse_module(
+            "func (i64) -> (i64) {\nblock 0 (v0: i64) {\n  v1 = i64.const 1\n  \
+             v2 = i64.add v0 v1\n  return v2\n  }\n}\n",
+        )
+        .expect("parse");
+        let digest = [0x5a; 32];
+        let reserved_log2 = temen_ir::default_reserved_log2();
+        let key = root_key(&digest, 0, [false, false, false, false], reserved_log2, 0);
+
+        let compile = || {
+            crate::CompiledModule::compile_kept(
+                Some((&dir, digest)),
+                &m,
+                0,
+                crate::empty_cap_thunk,
+                core::ptr::null_mut(),
+                reserved_log2,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
+                false,
+            )
+        };
+
+        // 1. Cold compile populates the cache with valid, validated machine code.
+        let mut cm1 = compile().expect("cold compile");
+        assert_eq!(
+            cm1.run(&[41], None, None).expect("run 1").0,
+            crate::JitOutcome::Returned(vec![42])
+        );
+        let good = dir.load(&key).expect("cold compile kept code");
+
+        // 2. Tamper with the cached file: valid checksum/stamp/key/fits, but injects `syscall`.
+        let mut poisoned = good.clone();
+        poisoned.funcs[0].bytes = vec![0x0f, 0x05, 0xc3];
+        poisoned.funcs[0].relocs.clear();
+        dir.keep(&key, &poisoned);
+        assert_eq!(dir.load(&key), Some(poisoned.clone()));
+
+        // Direct `replay` must return `Ok(None)` (cache miss), not define poisoned code.
+        {
+            let mut jit = crate::new_jit_module(crate::Imports::NONE, &crate::FastClaims::new())
+                .expect("module");
+            let ids = crate::declare_all_funcs(&mut jit, &m.funcs).expect("declare");
+            let guest = crate::validate::Guest {
+                window: None,
+                table: 1,
+                types: &[],
+                own: &[0],
+            };
+            let res = poisoned
+                .replay(
+                    &mut jit,
+                    &ids,
+                    &crate::Imports::NONE,
+                    &guest,
+                    &|_| None,
+                    &|_| None,
+                )
+                .expect("replay returned Err instead of cache miss");
+            assert_eq!(res, None, "poisoned code must be rejected as a cache miss");
+        }
+
+        // 3. Re-compiling against the poisoned dir falls back to a fresh compile, runs cleanly,
+        //    and overwrites the poisoned cache file with fresh validated code.
+        let mut cm2 = compile().expect("fallback compile after poisoned replay");
+        assert_eq!(
+            cm2.run(&[41], None, None).expect("run 2").0,
+            crate::JitOutcome::Returned(vec![42])
+        );
+        let healed = dir.load(&key).expect("healed cache entry");
+        assert_ne!(healed, poisoned, "poisoned cache entry must be overwritten");
+        assert_eq!(healed.funcs[0].bytes, good.funcs[0].bytes);
+
+        // 4. Subsequent compile replays the healed cache cleanly.
+        let mut cm3 = compile().expect("healed replay compile");
+        assert_eq!(
+            cm3.run(&[41], None, None).expect("run 3").0,
+            crate::JitOutcome::Returned(vec![42])
+        );
+
         let _ = std::fs::remove_dir_all(&path);
     }
 }

@@ -1,48 +1,38 @@
-//! #2481 — a validator over the **machine code** the Cranelift backend emits, the layer nothing else
-//! checks (`temen-verify` checks the IR; Cranelift's verifier checks CLIF; neither sees instruction
-//! selection, register allocation, or encoding — where Cranelift's published sandbox escapes came
-//! from). It decodes the bytes itself and never trusts Cranelift's view of them.
+//! #2481 / #2536 — a fail-closed validator over the **machine code** the Cranelift backend emits,
+//! the layer nothing else checks (`temen-verify` checks the IR; Cranelift's verifier checks CLIF;
+//! neither sees instruction selection, register allocation, or encoding — where Cranelift's
+//! published sandbox escapes came from). It decodes the bytes itself and never trusts Cranelift's
+//! view of them.
 //!
-//! **x86-64, shadow mode.** A hand-rolled decoder (owned in-tree so a codegen surprise is patched
-//! here, not upstream) walks each emitted function. The validator rejects anything outside an
-//! allowlist, recovers the machine CFG and checks every relocation, and runs an abstract
-//! interpretation over the CFG that gives every call its callee's contract and re-proves every memory
-//! access lands in a known region, within its extent — a window access through a D63-confined or
-//! bounded index stays within the reservation. Only a linear check of the state proposed for each
-//! block is trusted (`x86::check`); the claim it carries, and why it holds, are in DESIGN §2a.
+//! **x86-64 SysV, fail-closed.** A hand-rolled default-deny decoder (owned in-tree so a codegen
+//! surprise is patched here, not upstream) walks each emitted or replayed function. The validator
+//! rejects anything outside an allowlist, recovers the machine CFG and checks every relocation, and
+//! runs an abstract interpretation over the CFG that gives every call its callee's contract and
+//! re-proves every memory access lands in a known region, within its extent — a window access
+//! through a D63-confined or bounded index stays within the reservation. Only a linear check of the
+//! state proposed for each block is trusted (`x86::check`); the claim it carries, and why it holds,
+//! are in DESIGN §2a.
 //!
-//! It is **shadow mode**: a disagreement is logged and counted, never fatal. #2603 is the plan to
-//! fail closed (the frame and I5, host-call contracts #2534, one gate for every code origin #2536);
-//! aarch64 is #2642. The decoder is cross-checked against iced-x86 (a
-//! dev-dependency, never in the product) on real compiled modules — see the `x86::tests` below.
+//! Every `JITModule::define_function_bytes` call goes through [`define_checked`], which accepts
+//! only a [`CheckedCode`] produced by [`check_compiled`] or [`check_bytes`]. On x86-64 SysV, a
+//! validation failure rejects the compile (`JitError::Rejected`) or turns a [`CodeDir`](crate::CodeDir)
+//! replay into a cache miss. Windows x86-64 (#2820, Win64 ABI) and aarch64 (#2642, no decoder yet)
+//! pass through the same gate unchecked until their contracts land (#2603 D6). The decoder is
+//! cross-checked against iced-x86 (a dev-dependency, never in the product) on real compiled modules
+//! — see the `x86::tests` below.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-
-/// Whether the machine-code validator runs. False on a production compile (so it costs nothing) and
-/// on targets it does not cover yet (only x86-64; aarch64 is #2642). True under the fuzzers and when
-/// `TEMEN_JIT_VALIDATE` is set. Cached.
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(target_arch = "x86_64")
-            && (cfg!(fuzzing) || std::env::var_os("TEMEN_JIT_VALIDATE").is_some())
-    })
+/// Whether the machine-code validator is enforced on this target: fail-closed on x86-64 SysV
+/// (#2536 / #2603 D6); Windows x86-64 (#2820) and aarch64 (#2642) stay unchecked until their
+/// contracts land.
+pub(crate) const fn enforced() -> bool {
+    cfg!(all(target_arch = "x86_64", not(target_os = "windows")))
 }
 
 /// Whether a compile gathers what the validator checks code against, each callee's contract: when
-/// the validator runs, and when a test or the mutation test (#2799) captures the code to check it.
-pub(crate) fn gathers_facts() -> bool {
-    enabled() || cfg!(any(test, feature = "validator-mutants"))
-}
-
-/// How many shadow-mode disagreements have been seen this process (so a fuzz run can assert the
-/// count stayed at the baseline the corpus is known clean against, and a human sees a total).
-static DISAGREEMENTS: AtomicU64 = AtomicU64::new(0);
-
-/// The running disagreement count (#2481 shadow mode).
-pub(crate) fn disagreement_count() -> u64 {
-    DISAGREEMENTS.load(Ordering::Relaxed)
+/// the validator is enforced, and when a test or the mutation test (#2799) captures the code to
+/// check it.
+pub(crate) const fn gathers_facts() -> bool {
+    enforced() || cfg!(any(test, feature = "validator-mutants"))
 }
 
 /// The module's §4 window geometry (a per-compile hint, #2603): the confinement mask
@@ -121,7 +111,13 @@ pub(crate) enum ArgTag {
     JmpBuf,
     /// The context's fuel cell (`Cell::Fuel`, read from `vmctx`), which the refill and `remaining`
     /// functions read and write. Only the x86-64 validator's contracts for them name it.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(not(target_os = "windows"), test, feature = "validator-mutants")
+        )),
+        allow(dead_code)
+    )]
     FuelCell,
     /// This function's frame pointer, the address of its saved `rbp` just below the return address,
     /// which the `-g` trap capture walks the frame chain from.
@@ -132,7 +128,14 @@ pub(crate) enum ArgTag {
 /// stack arguments it may read above the return address (its own `Contract::pops`, `None` when the
 /// convention doesn't pin them), and, when it returns more than `MAX_REG_RESULTS` results, the
 /// number of result slots it writes through the caller's `sret` pointer (in r8). A trampoline's is
-/// `Frame::UNKNOWN`: no stack extent until #2603 PR 3b gives it a contract.
+/// `Frame::UNKNOWN`: no stack extent (trampolines stay `Entry::Host`; see DESIGN §2a).
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Frame {
     pub stack_args: Option<u32>,
@@ -209,8 +212,14 @@ fn tail_stack_args(sig: &cranelift_codegen::ir::Signature) -> Option<u32> {
 /// `kind`'s) and the contract of the callee it names, `None` for anything the module doesn't allow
 /// code to name. What runs at patched bytes is not what the validator reads, so no fact is ever
 /// taken from them (#2603).
-// Only the x86-64 validator reads a relocation (aarch64's is #2642).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+// Only the x86-64 validator reads a relocation (Windows is #2820, aarch64 is #2642).
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reloc {
     pub at: u32,
@@ -222,7 +231,13 @@ pub(crate) struct Reloc {
 impl Reloc {
     /// How many bytes it patches. A kind this table doesn't size is taken as 8, the widest x86-64
     /// relocation field: over-covering is sound.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(not(target_os = "windows"), test, feature = "validator-mutants")
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn len(&self) -> usize {
         use cranelift_codegen::binemit::Reloc as R;
         match self.kind {
@@ -241,6 +256,13 @@ impl Reloc {
 /// what it names — `callee(id)` for a function the module declares, a libcall's from its signature
 /// under `cc` (one that takes guest pointers has none, [`libcall_contract`]), and `None` for anything
 /// else (data, a linker symbol, an offset in a function).
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn relocs(
     relocs: &[cranelift_module::ModuleReloc],
     callee: &dyn Fn(u32) -> Option<Contract>,
@@ -269,6 +291,13 @@ pub(crate) fn relocs(
 /// `memcmp`) take raw pointers no tag can prove are the window's, so they have none, and a call to
 /// one is a finding: compiled code reaches guest memory in bulk only through the host helpers,
 /// which confine the spans themselves (#2534). The rest take values only.
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
 fn libcall_contract(
     lc: cranelift_codegen::ir::LibCall,
     cc: cranelift_codegen::isa::CallConv,
@@ -284,8 +313,14 @@ fn libcall_contract(
 /// window's geometry (`None` for a memoryless module), how many entries the fn table holds, the
 /// contract of a function of each type id, which a `call.dyn` whose type check matched reaches, and
 /// the type id of each own function, whose record slot `i` holds for the table's life (#2594).
-// Only the x86-64 validator reads the facts (aarch64's is #2642).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+// Only the x86-64 validator reads the facts (Windows is #2820, aarch64 is #2642).
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Guest<'a> {
     pub window: Option<WindowLayout>,
@@ -296,31 +331,153 @@ pub(crate) struct Guest<'a> {
 
 /// What the validator knows of a function's entry (#2603). A guest function enters with its context
 /// params in `sig_from`'s registers, in its module's [`Guest`] facts. A trampoline is called by the
-/// host, under the host's ABI with its own arguments; until #2603 PR 3 gives each one a contract, it
-/// gets the decode and control-flow layers but not the memory policy, which would otherwise read its
-/// arguments as a guest's context params.
+/// host, under the host's ABI with its own arguments; it stays `Entry::Host` under fail-closed
+/// (decode + allowlist + CFG + relocations, without the guest memory policy; see DESIGN §2a).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Entry<'a> {
-    // Only the x86-64 validator reads the facts (aarch64's is #2642).
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    // Only the x86-64 validator reads the facts (Windows is #2820, aarch64 is #2642).
+    #[cfg_attr(
+        not(all(
+            target_arch = "x86_64",
+            any(not(target_os = "windows"), test, feature = "validator-mutants")
+        )),
+        allow(dead_code)
+    )]
     Guest(&'a Guest<'a>),
     Host,
 }
 
-/// Validate one emitted function's `bytes` against its relocations and what is known of its
-/// `entry`. Shadow mode: every problem is logged and counted, never returned.
-pub(crate) fn shadow_check(bytes: &[u8], relocs: &[Reloc], entry: Entry, frame: Frame) {
-    #[cfg(target_arch = "x86_64")]
-    for f in x86::check(bytes, relocs, entry, frame) {
-        // Count every disagreement (a fuzz run asserts the total), but cap the logging so a bad
-        // decode on every module can't swamp a fuzzer's stderr.
-        let n = DISAGREEMENTS.fetch_add(1, Ordering::Relaxed);
-        if n < 64 {
-            eprintln!("jit-validate(x86-64): {} at +0x{:x}", f.why, f.at);
+/// Backing bytes of a validated function ([`CheckedCode`]).
+enum CheckedBytes<'a> {
+    Compiled(Box<cranelift_codegen::CompiledCode>),
+    Borrowed(&'a [u8]),
+}
+
+/// Machine code and relocations that have passed the validator gate (`#2536`), or on targets where
+/// validation is not yet enforced ([`enforced`] is `false`: Windows `#2820`, aarch64 `#2642`),
+/// passed through the same single gate.
+///
+/// Fields are private to `validate`, so [`check_compiled`] and [`check_bytes`] are the sole
+/// constructors and [`define_checked`] is the sole caller of
+/// [`JITModule::define_function_bytes`](cranelift_jit::JITModule::define_function_bytes).
+pub(crate) struct CheckedCode<'a> {
+    align: u64,
+    bytes: CheckedBytes<'a>,
+    relocs: Vec<cranelift_module::ModuleReloc>,
+}
+
+impl<'a> CheckedCode<'a> {
+    pub(crate) fn align(&self) -> u64 {
+        self.align
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match &self.bytes {
+            CheckedBytes::Compiled(c) => c.code_buffer(),
+            CheckedBytes::Borrowed(b) => b,
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (bytes, relocs, entry, frame);
+
+    pub(crate) fn relocs(&self) -> &[cranelift_module::ModuleReloc] {
+        &self.relocs
+    }
+
+    /// The underlying [`CompiledCode`] when this value came from [`check_compiled`].
+    pub(crate) fn compiled(&self) -> Option<&cranelift_codegen::CompiledCode> {
+        match &self.bytes {
+            CheckedBytes::Compiled(c) => Some(c),
+            CheckedBytes::Borrowed(_) => None,
+        }
+    }
+
+    /// Take the underlying [`CompiledCode`] when this value came from [`check_compiled`].
+    pub(crate) fn into_compiled(self) -> Option<cranelift_codegen::CompiledCode> {
+        match self.bytes {
+            CheckedBytes::Compiled(c) => Some(*c),
+            CheckedBytes::Borrowed(_) => None,
+        }
+    }
+}
+
+/// Run the x86-64 SysV validator when [`enforced`] is true; format findings into a rejection
+/// message on any violation.
+fn verify(
+    bytes: &[u8],
+    relocs: &[cranelift_module::ModuleReloc],
+    entry: Entry,
+    callee: &dyn Fn(u32) -> Option<Contract>,
+    cc: cranelift_codegen::isa::CallConv,
+    frame: Frame,
+) -> Result<(), String> {
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+    {
+        let checked = self::relocs(relocs, callee, cc);
+        let findings = x86::check(bytes, &checked, entry, frame);
+        if !findings.is_empty() {
+            let mut msg = String::from("machine-code validator rejected function:");
+            for f in findings.iter().take(8) {
+                use std::fmt::Write;
+                let _ = write!(msg, " {} at +0x{:x};", f.why, f.at);
+            }
+            if findings.len() > 8 {
+                use std::fmt::Write;
+                let _ = write!(msg, " (+{} more)", findings.len() - 8);
+            }
+            return Err(msg);
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_os = "windows"))))]
+    let _ = (bytes, relocs, entry, callee, cc, frame);
+    Ok(())
+}
+
+/// Validate a freshly compiled function and wrap it in [`CheckedCode`] (#2536).
+pub(crate) fn check_compiled(
+    code: cranelift_codegen::CompiledCode,
+    relocs: Vec<cranelift_module::ModuleReloc>,
+    entry: Entry,
+    callee: &dyn Fn(u32) -> Option<Contract>,
+    cc: cranelift_codegen::isa::CallConv,
+    frame: Frame,
+) -> Result<CheckedCode<'static>, String> {
+    verify(code.code_buffer(), &relocs, entry, callee, cc, frame)?;
+    Ok(CheckedCode {
+        align: code.buffer.alignment as u64,
+        bytes: CheckedBytes::Compiled(Box::new(code)),
+        relocs,
+    })
+}
+
+/// Validate borrowed machine-code bytes (e.g. replayed from a [`CodeDir`](crate::CodeDir) or a
+/// relocated lazy-entry copy) and wrap them in [`CheckedCode`] (#2536).
+pub(crate) fn check_bytes<'a>(
+    align: u64,
+    bytes: &'a [u8],
+    relocs: Vec<cranelift_module::ModuleReloc>,
+    entry: Entry,
+    callee: &dyn Fn(u32) -> Option<Contract>,
+    cc: cranelift_codegen::isa::CallConv,
+    frame: Frame,
+) -> Result<CheckedCode<'a>, String> {
+    verify(bytes, &relocs, entry, callee, cc, frame)?;
+    Ok(CheckedCode {
+        align,
+        bytes: CheckedBytes::Borrowed(bytes),
+        relocs,
+    })
+}
+
+/// The sole caller of `JITModule::define_function_bytes` (#2536): only a [`CheckedCode`] produced
+/// by [`check_compiled`] or [`check_bytes`] can be installed into a JIT module.
+pub(crate) fn define_checked(
+    module: &mut cranelift_jit::JITModule,
+    id: cranelift_module::FuncId,
+    code: &CheckedCode<'_>,
+) -> Result<(), crate::JitError> {
+    use cranelift_module::Module;
+    module
+        .define_function_bytes(id, code.align(), code.bytes(), code.relocs())
+        .map_err(|e| crate::JitError::Backend(e.to_string()))
 }
 
 // --- test-only capture of real compiled code ---
@@ -388,7 +545,10 @@ pub(crate) fn take_capture() -> Vec<CapturedFn> {
     CAPTURE.with(|c| c.borrow_mut().take().unwrap_or_default())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(target_os = "windows"), test, feature = "validator-mutants")
+))]
 pub(crate) mod x86 {
     //! The x86-64 instruction decoder (length + operands + control-transfer + allowlist
     //! classification), the machine-CFG recovery and abstract dataflow (#2535), and the
@@ -3225,7 +3385,7 @@ pub(crate) mod x86 {
     };
 
     /// Decode the instruction at `bytes[start..]`. Returns [`UNDECODABLE`] (length 0) for an encoding
-    /// not modelled yet or a truncated instruction — a logged disagreement in shadow mode.
+    /// not modelled yet or a truncated instruction — rejected by the policy.
     pub(crate) fn decode(bytes: &[u8], start: usize) -> Decoded {
         let mut c = Cursor { bytes, pos: start };
         decode_inner(&mut c, start).unwrap_or(UNDECODABLE)
@@ -4329,8 +4489,8 @@ pub(crate) mod x86 {
     }
 
     /// Reject a vector decode the allowlist does not list: keep its length (so the block walk stays in
-    /// sync and shadow mode logs this one form, not a cascade) but mark it `Forbidden`, so the policy
-    /// rejects it (#2856).
+    /// sync and reports this one form, not a cascade) but mark it `Forbidden`, so the policy rejects
+    /// it (#2856).
     fn gate_vec(d: Decoded, allowed: bool) -> Decoded {
         if allowed {
             d
@@ -7715,6 +7875,43 @@ pub(crate) mod x86 {
                 Frame::UNKNOWN,
             );
             assert!(has(&f, "past the reservation"), "{f:?}");
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        #[test]
+        fn gate_rejects_forbidden_bytes_and_accepts_clean_host_ret() {
+            use cranelift_codegen::isa::CallConv;
+            let ok = super::super::check_bytes(
+                16,
+                &[0xc3], // ret
+                Vec::new(),
+                Entry::Host,
+                &|_| None,
+                CallConv::SystemV,
+                Frame::UNKNOWN,
+            );
+            assert!(ok.is_ok(), "clean ret was rejected: {:?}", ok.err());
+
+            for (name, bytes) in [
+                ("syscall", &[0x0f, 0x05, 0xc3][..]),
+                ("invalid-in-64 (0x06)", &[0x06, 0xc3][..]),
+            ] {
+                let err = super::super::check_bytes(
+                    16,
+                    bytes,
+                    Vec::new(),
+                    Entry::Host,
+                    &|_| None,
+                    CallConv::SystemV,
+                    Frame::UNKNOWN,
+                )
+                .err()
+                .unwrap_or_else(|| panic!("fail-closed gate accepted {name}"));
+                assert!(
+                    err.contains("machine-code validator rejected function"),
+                    "{name}: unexpected message {err}"
+                );
+            }
         }
     }
 }

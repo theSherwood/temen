@@ -1,18 +1,15 @@
-//! #2481 — end-to-end check of the shadow-mode machine-code validator through the real compile path.
+//! #2481 / #2536 — end-to-end check of the fail-closed machine-code validator through the real
+//! compile path.
 //!
-//! The temen-jit unit tests cross-check the decoder against iced-x86 on captured bytes; this drives
-//! the production hook (`compile_verified` → `validate::shadow_check`, gated by `TEMEN_JIT_VALIDATE`)
-//! over a spread of modules and asserts the validator finds nothing to disagree with on clean
-//! Cranelift output. A disagreement would mean either a decoder gap (teach it the encoding) or a
-//! real policy violation; in shadow mode it is logged and counted, never fatal, so this test is how
-//! slice 1 fails loudly in CI if the count moves off zero.
-//!
-//! This is its own test binary and sets the environment before the first compile, so the cached
-//! `validate::enabled()` observes it.
+//! The temen-jit unit tests cross-check the decoder against iced-x86 on captured bytes and verify
+//! rejection of forbidden instructions and tampered `CodeDir` replays; this drives the production
+//! fail-closed gate (`compile_verified` → `validate::check_compiled` → `validate::define_checked`)
+//! over a spread of modules and asserts every clean Cranelift compile is accepted and runs without
+//! returning `JitError::Rejected`.
 
 #![cfg(all(unix, target_arch = "x86_64"))]
 
-use temen_jit::{compile_and_run, jit_validate_disagreements};
+use temen_jit::{compile_and_run, JitError};
 use temen_text::parse_module;
 
 /// A spread of modules exercising the instruction families Cranelift emits: integer ALU, the
@@ -47,21 +44,17 @@ const MODULES: &[&str] = &[
 ];
 
 #[test]
-fn shadow_validator_is_clean_on_cranelift_output() {
-    // SAFETY: set before the first compile in this (dedicated) test binary, so the cached
-    // `validate::enabled()` reads it. Single-threaded reach here (no compile ran yet).
-    unsafe { std::env::set_var("TEMEN_JIT_VALIDATE", "1") };
-
+fn fail_closed_validator_accepts_clean_cranelift_output() {
     for (i, src) in MODULES.iter().enumerate() {
         let m = parse_module(src).unwrap_or_else(|e| panic!("parse module {i}: {e:?}"));
-        // A no-host run: any result/trap is fine — we only care that the compile ran the validator.
-        let _ = compile_and_run(&m, 0, &[0]);
+        let n_params = m.funcs[0].params.len();
+        let args = vec![0i64; n_params];
+        match compile_and_run(&m, 0, &args) {
+            Ok(_) => {}
+            Err(JitError::Rejected(msg)) => {
+                panic!("fail-closed validator rejected clean Cranelift output on module {i}: {msg}")
+            }
+            Err(e) => panic!("unexpected compile error on module {i}: {e:?}"),
+        }
     }
-
-    let n = jit_validate_disagreements();
-    assert_eq!(
-        n, 0,
-        "machine-code validator reported {n} disagreement(s) on clean Cranelift output \
-         (see the jit-validate log lines above): a decoder gap or a real policy violation"
-    );
 }
