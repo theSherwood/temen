@@ -10,7 +10,8 @@
 //!   across every engine through `&dyn GuestMem` with zero `unsafe` in `temen-runtime`.
 
 use crate::sync::{AtomicU64, Ordering};
-use crate::Trap;
+use crate::{MemSpaceId, Trap};
+use std::sync::Arc as StdArc;
 
 /// Effective access protection for a guest page range.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,6 +33,81 @@ pub struct PageRun {
     pub prot: PageProt,
 }
 
+/// Contiguous span of guest window pages aliased to a §13 `SharedRegion` (for durable R4
+/// co-snapshots and cross-domain aliasing inspection).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BackedRun {
+    pub win_start: u64,
+    pub len: u64,
+    pub region_id: u64,
+    pub region_off: u64,
+    pub writable: bool,
+}
+
+/// Safe, engine-agnostic handle to a §13 `SharedRegion` backing store (`#![forbid(unsafe_code)]`).
+///
+/// Implemented in `temen-runtime` over `temen_mem::SharedMem` so `Engine::Bytecode` aliases it
+/// via safe byte/atomic methods while `Engine::Cranelift` aliases `os_fd()` / `os_section()`
+/// directly into hardware `GuestWindow` pages.
+pub trait SharedBacking: Send + Sync {
+    /// Runtime-unique monotonic identifier of this shared region.
+    fn region_id(&self) -> u64;
+
+    /// Canonical [`MemSpaceId`] keying `WaitKey::Futex` across every aliased mapping of this region.
+    fn mem_space(&self) -> MemSpaceId;
+
+    /// Logical byte length of the region.
+    fn len(&self) -> u64;
+
+    /// Returns `true` if `len() == 0`.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// True if host actors outside the VM (e.g. a host file mapping) may mutate bytes concurrently,
+    /// disqualifying the region from R4 durable co-snapshots.
+    fn outside_writers(&self) -> bool {
+        false
+    }
+
+    /// Copy `out.len()` bytes starting at `off` into `out` (out-of-bounds tail reads zero).
+    fn read_into(&self, off: u64, out: &mut [u8]);
+
+    /// Copy `src` starting at `off` into the region (out-of-bounds tail ignored).
+    fn write_from(&self, off: u64, src: &[u8]);
+
+    /// SeqCst atomic load of `width` (1, 2, 4, or 8) bytes at aligned `off`.
+    fn atomic_load(&self, off: u64, width: u32) -> u64;
+
+    /// SeqCst atomic store of `width` (1, 2, 4, or 8) bytes at aligned `off`.
+    fn atomic_store(&self, off: u64, width: u32, val: u64);
+
+    /// SeqCst atomic RMW returning the previous value (`op`: 0=Add, 1=Sub, 2=And, 3=Or, 4=Xor, 5=Xchg).
+    fn atomic_rmw(&self, off: u64, width: u32, op: u8, val: u64) -> u64;
+
+    /// SeqCst atomic compare-exchange returning the previous value.
+    fn atomic_cmpxchg(&self, off: u64, width: u32, expected: u64, replacement: u64) -> u64;
+
+    /// Unix `memfd`/`shm` fd for hardware `MAP_SHARED | MAP_FIXED` aliasing (`None` on non-Unix).
+    fn os_fd(&self) -> Option<i32> {
+        None
+    }
+
+    /// Windows section `HANDLE` for hardware `MapViewOfFile3` aliasing (`None` on non-Windows).
+    fn os_section(&self) -> Option<isize> {
+        None
+    }
+
+    /// Snapshot the full logical contents `[0, len)` into a byte buffer.
+    fn snapshot_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.len() as usize];
+        if !out.is_empty() {
+            self.read_into(0, &mut out);
+        }
+        out
+    }
+}
+
 /// Safe, engine-agnostic interface to a domain's linear memory window.
 pub trait GuestMem: Send + Sync {
     /// Current backed/mapped byte extent (`[0, window_size)`).
@@ -42,6 +118,12 @@ pub trait GuestMem: Send + Sync {
 
     /// Protection / growth granularity in bytes (power of two, typically 4096 or 16384).
     fn page_size(&self) -> u64;
+
+    /// Shared-region mapping alignment granularity in bytes (`page_size()` on Unix/wasm,
+    /// 64 KiB `dwAllocationGranularity` on Windows).
+    fn region_page_size(&self) -> u64 {
+        self.page_size()
+    }
 
     /// Copy `out.len()` guest bytes starting at `offset` into `out`.
     /// Traps `MemoryFault` if out of bounds, unmapped, or inside the NULL guard.
@@ -61,6 +143,61 @@ pub trait GuestMem: Send + Sync {
 
     /// Describe the current protection layout of `[0, window_size)` as contiguous [`PageRun`]s.
     fn page_runs(&self) -> Vec<PageRun>;
+
+    /// Resolve a guest linear address to its canonical `(MemSpaceId, offset)` futex identity:
+    /// if the page at `addr` is aliased to a §13 `SharedRegion`, returns `(region.mem_space(),
+    /// region_off + addr % page_size)`; otherwise returns `(default_space, addr)`.
+    fn futex_key(&self, addr: u64, default_space: MemSpaceId) -> (MemSpaceId, u64) {
+        (default_space, addr)
+    }
+
+    /// `AddressSpace` op 0 (`map`): sparsely commit & zero-fill anonymous pages over
+    /// `[offset, offset + len)` (rounded up to whole pages) with `prot`, rejecting `-EEXIST`
+    /// over any `SharedRegion`-aliased page and enforcing NULL-guard and `ShadowArena` fences.
+    /// Returns `Ok(())` or a negative errno (`-EINVAL`, `-EEXIST`, `-ENOMEM`).
+    fn map_anon(&self, _offset: u64, _len: u64, _prot: PageProt) -> Result<(), i64> {
+        Err(temen_ir::errno::EINVAL)
+    }
+
+    /// `AddressSpace` op 1 / `SharedRegion` op 1 (`unmap`): zero & decommit `[offset, offset + len)`,
+    /// dropping any `SharedRegion` aliases and setting protection to `PageProt::None`.
+    fn unmap_range(&self, _offset: u64, _len: u64) -> Result<(), i64> {
+        Err(temen_ir::errno::EINVAL)
+    }
+
+    /// `AddressSpace` op 2 (`protect`): update protection of `[offset, offset + len)` without
+    /// zeroing; preserves `SharedRegion` aliases when granting read/write (drops alias on `None`),
+    /// and commits tail anonymous pages when granting access past current `window_size()`.
+    fn protect_range(&self, _offset: u64, _len: u64, _prot: PageProt) -> Result<(), i64> {
+        Err(temen_ir::errno::EINVAL)
+    }
+
+    /// `SharedRegion` op 0 (`map`): alias `backing[region_off .. region_off + len)` into
+    /// window `[win_off .. win_off + len)` with `writable` permission.
+    fn map_region(
+        &self,
+        _win_off: u64,
+        _region_off: u64,
+        _len: u64,
+        _writable: bool,
+        _backing: StdArc<dyn SharedBacking>,
+    ) -> Result<(), i64> {
+        Err(temen_ir::errno::EINVAL)
+    }
+
+    /// True if any page of this window is currently aliased to `region_id` (used by
+    /// `SharedRegion` op 5 `close` -> `-EBUSY`).
+    fn maps_region(&self, _region_id: u64) -> bool {
+        false
+    }
+
+    /// Describe all contiguous spans of pages currently aliased to §13 `SharedRegion`s.
+    fn backed_runs(&self) -> Vec<BackedRun> {
+        Vec::new()
+    }
+
+    /// Record the domain's declared durable `ShadowArena` so page ops fence it per Invariant 16.
+    fn set_shadow_arena(&self, _shadow: Option<temen_ir::durable_abi::ShadowArena>) {}
 }
 
 /// Process-wide internal host caps outside the guest-visible 3-dimension `BudgetTree` (`#3187` §7).

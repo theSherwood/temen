@@ -387,10 +387,7 @@ impl KernelBridge for CraneliftBridge {
         }
         let deadline =
             (timeout_ns > 0).then(|| Instant::now() + Duration::from_nanos(timeout_ns as u64));
-        let key = WaitKey::Futex {
-            space: self.world.mem_space,
-            offset: addr,
-        };
+        let key = self.world.futex_key(addr);
         let (ctx, kind) = current_ctx_and_kind();
         let owner_world = if kind == ContextKind::GuestFiber {
             &self.fuel_world
@@ -519,10 +516,7 @@ impl KernelBridge for CraneliftBridge {
         if self.kernel_mem().atomic_load(addr, false).is_none() {
             return Err(Trap::MemoryFault);
         }
-        let key = WaitKey::Futex {
-            space: self.world.mem_space,
-            offset: addr,
-        };
+        let key = self.world.futex_key(addr);
         let woken = self.world.waits.notify(key, count, WakeReason::Ready);
         Ok(woken as i32)
     }

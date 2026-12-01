@@ -543,7 +543,7 @@ impl DomainWorld {
         let budgets = Arc::clone(&runtime.budgets);
         let serve = ServeQueue::new(runtime.alloc_waitable());
         let mem_space = runtime.alloc_mem_space();
-        Arc::new(DomainWorld {
+        let world = Arc::new(DomainWorld {
             runtime,
             domain,
             waits,
@@ -582,12 +582,28 @@ impl DomainWorld {
             has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             os_threads: Mutex::new(Vec::new()),
-        })
+        });
+        if let (Some(shadow), Some(mem)) = (world.domain.shadow_arena(), world.guest_mem_arc()) {
+            mem.set_shadow_arena(Some(shadow));
+        }
+        world
+    }
+
+    /// Resolve guest linear address `addr` to its canonical `WaitKey::Futex` (routing through
+    /// any aliased §13 `SharedRegion`'s canonical `MemSpaceId` + region offset).
+    #[inline]
+    pub(crate) fn futex_key(&self, addr: u64) -> WaitKey {
+        let (space, offset) = match self.guest_mem_arc() {
+            Some(mem) => mem.futex_key(addr, self.mem_space),
+            None => (self.mem_space, addr),
+        };
+        WaitKey::Futex { space, offset }
     }
 
     /// Initialize slot 0 and global control words in the guest window if this domain is durable.
     pub(crate) fn init_durable_window(&self) {
         if let (Some(shadow), Some(mem)) = (self.domain.shadow_arena(), self.guest_mem_arc()) {
+            mem.set_shadow_arena(Some(shadow));
             let _ = crate::durable::init_durable_window_mem(mem.as_ref(), shadow);
         }
     }
@@ -953,6 +969,9 @@ impl DomainWorld {
             })
             .collect();
 
+        if crate::durable::validate_durable_cut(self).is_err() {
+            return;
+        }
         let art = crate::durable::capture_domain_artifact(
             self,
             root_tls,
@@ -1264,6 +1283,7 @@ impl DomainWorld {
     #[cfg(not(target_family = "wasm"))]
     fn can_detect_parallel_deadlock(&self) -> bool {
         !self.runtime.external_wake
+            && !self.runtime.has_in_flight_offloads()
             && !self.has_deadline.load(Ordering::Relaxed)
             && self.runtime.live_domain_count() <= 1
     }
@@ -1674,10 +1694,7 @@ fn step_carrier_once(
             }
 
             Step::FutexNotify { addr, count } => {
-                let key = WaitKey::Futex {
-                    space: world.mem_space,
-                    offset: addr,
-                };
+                let key = world.futex_key(addr);
                 let woken = world.waits.notify(key, count, WakeReason::Ready);
                 task.exec.deliver_i32(woken as i32);
             }
@@ -1693,10 +1710,7 @@ fn step_carrier_once(
                     task.exec.deliver_i32(temen_ir::durable_abi::WAIT_FROZEN);
                     continue;
                 }
-                let key = WaitKey::Futex {
-                    space: world.mem_space,
-                    offset: addr,
-                };
+                let key = world.futex_key(addr);
                 if timeout_ns == 0 {
                     let eq = world.check_futex_eq(addr, expected, width64);
                     task.exec
@@ -2917,7 +2931,7 @@ fn drive_cooperative_ex(
                     continue;
                 }
             }
-            if runtime.external_wake {
+            if runtime.external_wake || runtime.has_in_flight_offloads() {
                 runtime.wait_doorbell(epoch);
                 continue;
             }
@@ -3255,10 +3269,7 @@ pub(crate) fn resume_inline_bytecode(
                 }
             }
             Step::FutexNotify { addr, count } => {
-                let key = WaitKey::Futex {
-                    space: target_world.mem_space,
-                    offset: addr,
-                };
+                let key = target_world.futex_key(addr);
                 let woken = target_world.waits.notify(key, count, WakeReason::Ready);
                 exec.deliver_i32(woken as i32);
             }
@@ -3268,10 +3279,7 @@ pub(crate) fn resume_inline_bytecode(
                 width64,
                 timeout_ns,
             } => {
-                let key = WaitKey::Futex {
-                    space: target_world.mem_space,
-                    offset: addr,
-                };
+                let key = target_world.futex_key(addr);
                 if timeout_ns == 0 {
                     let eq = target_world.check_futex_eq(addr, expected, width64);
                     exec.deliver_i32(if eq { WAIT_TIMED_OUT } else { WAIT_NOT_EQUAL });
@@ -3807,7 +3815,50 @@ pub(crate) fn run_thawed_entry(
     let mode = cfg.mode;
     let runtime = Runtime::new_with_budgets(budgets, mode, cfg.external_wake);
 
-    // 2. Materialize initial grants and validate powerbox imports.
+    // 1b. Reconstruct cut-internal `RuntimeSharedRegion`s and `PipeState`s once for the cut,
+    //     bounding total region bytes against restoring `cfg.limits.mem` (Invariant 3 `#3100`).
+    let mut total_region_bytes: u64 = 0;
+    for r in &art.regions {
+        total_region_bytes = total_region_bytes
+            .checked_add(r.bytes.len() as u64)
+            .ok_or(RuntimeSnapshotError::BudgetRefused("region size overflow"))?;
+    }
+    if total_region_bytes > cfg.limits.mem {
+        return Err(RuntimeSnapshotError::BudgetRefused(
+            "snapshot regions exceed host mem limit",
+        ));
+    }
+    let mut live_regions: Vec<Arc<crate::region::RuntimeSharedRegion>> =
+        Vec::with_capacity(art.regions.len());
+    for r in &art.regions {
+        let rid = runtime.alloc_region_id();
+        let space = runtime.alloc_shared_mem_space();
+        let reg = crate::region::RuntimeSharedRegion::from_bytes(&r.bytes, rid, space, false)
+            .map_err(|_| RuntimeSnapshotError::Malformed("failed to allocate thawed region"))?;
+        live_regions.push(reg);
+    }
+    let mut live_pipes: Vec<Arc<crate::region::PipeState>> = Vec::with_capacity(art.pipes.len());
+    for p in &art.pipes {
+        let pid = runtime.alloc_pipe_id();
+        let pipe = crate::region::PipeState::new(
+            pid,
+            p.cap as usize,
+            runtime.alloc_waitable(),
+            runtime.alloc_waitable(),
+        );
+        if !p.buffered.is_empty() {
+            let _ = pipe.try_write(&p.buffered);
+        }
+        if p.read_closed {
+            pipe.close_read();
+        }
+        if p.write_closed {
+            pipe.close_write();
+        }
+        live_pipes.push(pipe);
+    }
+
+    // 2. Materialize initial grants, merge captured durable handles, and validate powerbox imports.
     let mut grants = Vec::with_capacity(cfg.initial_grants.len());
     for g in &cfg.initial_grants {
         let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg)
@@ -3820,6 +3871,79 @@ pub(crate) fn run_thawed_entry(
             .insert(entry, Some(&name))
             .map_err(|_| RuntimeSnapshotError::Malformed("failed to insert thaw grant"))?;
     }
+    for dh in &art.handles {
+        if let Some(ref name) = dh.name {
+            if powerbox.names.contains_key(name) {
+                continue;
+            }
+        }
+        let (type_id, kind) = match &dh.kind {
+            temen_snapshot::runtime::DurableHandleKind::AddressSpace { base, size } => (
+                temen_ir::cap_id::ADDRESS_SPACE,
+                crate::powerbox::CapKind::AddressSpace {
+                    base: *base,
+                    size: *size,
+                },
+            ),
+            temen_snapshot::runtime::DurableHandleKind::SharedRegion { region_idx } => {
+                let reg = live_regions
+                    .get(*region_idx as usize)
+                    .ok_or(RuntimeSnapshotError::Malformed("handle region_idx OOB"))?;
+                (
+                    temen_ir::cap_id::SHARED_REGION,
+                    crate::powerbox::CapKind::SharedRegion(Arc::clone(reg)),
+                )
+            }
+            temen_snapshot::runtime::DurableHandleKind::RegionPost {
+                region_idx,
+                off,
+                badge,
+            } => {
+                let reg = live_regions
+                    .get(*region_idx as usize)
+                    .ok_or(RuntimeSnapshotError::Malformed("post region_idx OOB"))?;
+                if !reg.post_fits(u64::from(*off)) {
+                    return Err(RuntimeSnapshotError::Malformed("post out of region bounds"));
+                }
+                (
+                    temen_ir::cap_id::SHARED_REGION,
+                    crate::powerbox::CapKind::RegionPost {
+                        region: Arc::clone(reg),
+                        off: *off,
+                        badge: *badge,
+                    },
+                )
+            }
+            temen_snapshot::runtime::DurableHandleKind::FreezeAuthority => (
+                temen_ir::cap_id::FREEZE_AUTHORITY,
+                crate::powerbox::CapKind::FreezeAuthority,
+            ),
+            temen_snapshot::runtime::DurableHandleKind::Budget { budget_id } => (
+                temen_ir::cap_id::BUDGET,
+                crate::powerbox::CapKind::Budget(BudgetId(*budget_id)),
+            ),
+            temen_snapshot::runtime::DurableHandleKind::PipeEnd { pipe_idx, is_write } => {
+                let pipe = live_pipes
+                    .get(*pipe_idx as usize)
+                    .ok_or(RuntimeSnapshotError::Malformed("handle pipe_idx OOB"))?;
+                (
+                    temen_ir::cap_id::STREAM,
+                    crate::powerbox::CapKind::PipeEnd {
+                        pipe: Arc::clone(pipe),
+                        is_write: *is_write,
+                    },
+                )
+            }
+        };
+        let entry = crate::powerbox::CapEntry {
+            type_id,
+            label: dh.name.clone(),
+            kind,
+        };
+        powerbox
+            .insert(entry, dh.name.as_deref())
+            .map_err(|_| RuntimeSnapshotError::Malformed("failed to restore durable handle"))?;
+    }
     if powerbox.bind_imports(&engine).is_err() {
         return Err(RuntimeSnapshotError::Malformed(
             "failed to bind imports on thaw",
@@ -3827,7 +3951,8 @@ pub(crate) fn run_thawed_entry(
     }
 
     // 3. Allocate a BLANK window (`&[]` — NO `initial_data` overlay, `#2511`/`#2628`) sized to
-    //    hold the snapshot's `mapped_bytes` and `reserved_log2`, then restore the full `PageMap`!
+    //    hold the snapshot's `mapped_bytes` and `reserved_log2`, then restore the full `PageMap`
+    //    (re-aliasing live `SharedRegion`s via `map_region`)!
     let mut bytecode_mem = None;
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     let mut kernel_mem = None;
@@ -3849,6 +3974,7 @@ pub(crate) fn run_thawed_entry(
                 .next_power_of_two()
                 .trailing_zeros() as u8,
         );
+    let live_opt = (!live_regions.is_empty()).then_some(live_regions.as_slice());
 
     match &engine {
         Engine::Bytecode(_) => {
@@ -3856,11 +3982,12 @@ pub(crate) fn run_thawed_entry(
                 let m = BytecodeMem::new(init_log2, res_log2, &[]).map_err(|_| {
                     RuntimeSnapshotError::Malformed("failed to allocate thawed BytecodeMem")
                 })?;
-                crate::durable::restore_guest_mem(
+                crate::durable::restore_guest_mem_with_regions(
                     m.as_ref(),
                     art.mapped_bytes,
                     &art.pages,
                     &art.regions,
+                    live_opt,
                 )?;
                 bytecode_mem = Some(m);
             }
@@ -3876,11 +4003,12 @@ pub(crate) fn run_thawed_entry(
                 .ok_or(RuntimeSnapshotError::Malformed(
                     "failed to allocate thawed KernelMemory",
                 ))?;
-                crate::durable::restore_guest_mem(
+                crate::durable::restore_guest_mem_with_regions(
                     km.as_ref(),
                     art.mapped_bytes,
                     &art.pages,
                     &art.regions,
+                    live_opt,
                 )?;
                 kernel_mem = Some(km);
             } else {
@@ -3889,11 +4017,12 @@ pub(crate) fn run_thawed_entry(
         }
     }
 
-    // 4. Construct thawed root `DomainWorld` with `STATE_NORMAL` freeze word and `STATE_REWINDING`
-    //    on slot 0.
+    // 4. Construct thawed root `DomainWorld` with `STATE_NORMAL` freeze word, `STATE_REWINDING`
+    //    on slot 0, and restored `Attestation`.
     let domain_id = runtime.alloc_domain_id();
     let domain = Domain::new(domain_id, BudgetId::ROOT, cfg.hooks);
     domain.configure_shadow(Some(shadow));
+    domain.set_attestation(temen_kernel::Attestation::from_packed(art.attestation));
     runtime.register_domain(&domain);
     let ctl = DomainControl::new(Arc::clone(&domain), Arc::clone(&runtime.waits));
     let image = DomainImage {

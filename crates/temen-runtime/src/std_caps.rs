@@ -247,7 +247,6 @@ impl StdPowerbox {
             ("stderr", cap_id::STREAM, STD_HANDLE_STDERR),
             ("exit", cap_id::EXIT, STD_HANDLE_EXIT),
             ("clock", cap_id::CLOCK, STD_HANDLE_CLOCK),
-            ("memory", cap_id::ADDRESS_SPACE, STD_HANDLE_MEMORY),
         ];
         for (name, type_id, inner_handle) in grants {
             if !cfg.initial_grants.iter().any(|g| g.name == name) {
@@ -259,6 +258,15 @@ impl StdPowerbox {
                     },
                 });
             }
+        }
+        if !cfg.initial_grants.iter().any(|g| g.name == "memory") {
+            cfg.initial_grants.push(InitialGrant {
+                name: "memory".to_string(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            });
         }
 
         let prev_caps = Arc::clone(&cfg.caps);

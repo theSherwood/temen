@@ -1,30 +1,68 @@
-//! Safe [`GuestMem`] implementation for `Engine::Bytecode` (`#3200`).
+//! Safe [`GuestMem`] implementation for `Engine::Bytecode` (`#3200` / `#3191`).
 //!
 //! Wraps [`temen_mem::Region`] (lazy `mmap` on unix, lock-free `Sparse`/`Paged` on wasm/windows)
-//! with dynamic `mapped` length tracking and per-4 KiB-page [`PageProt`] permissions so
-//! `Engine::Bytecode` and `Engine::Cranelift` expose the exact same [`GuestMem`] contract to
-//! capabilities and embedders (`#![forbid(unsafe_code)]`).
+//! with dynamic `mapped` length tracking, per-page [`PageProt`] permissions, and §13
+//! `SharedRegion` page aliases ([`BackedPage`]) so `Engine::Bytecode` and `Engine::Cranelift`
+//! expose the exact same [`GuestMem`] contract to capabilities and embedders
+//! (`#![forbid(unsafe_code)]`).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use temen_bytecode::compile::InitialData;
-use temen_bytecode::MemView;
-use temen_kernel::{GuestMem, PageProt, PageRun, Trap};
+use temen_bytecode::{BackedPage, MemView};
+use temen_ir::durable_abi::ShadowArena;
+use temen_ir::errno;
+use temen_kernel::{BackedRun, GuestMem, MemSpaceId, PageProt, PageRun, SharedBacking, Trap};
 use temen_mask::Window;
-use temen_mem::Region;
+use temen_mem::{host_page_size, host_region_granularity, Region};
 
-const PAGE_SIZE: u64 = 4096;
+struct MemState {
+    prots: Vec<PageProt>,
+    backed: BTreeMap<u64, BackedPage>,
+    shadow: Option<ShadowArena>,
+}
 
 /// Safe linear-memory window backing `Engine::Bytecode` and implementing [`GuestMem`].
 pub struct BytecodeMem {
     region: Arc<Region>,
+    page_size: u64,
     reserved_log2: u8,
     reserved: u64,
     mapped: AtomicU64,
-    prots: RwLock<Vec<PageProt>>,
+    state: RwLock<MemState>,
     readonly_ranges: Vec<(u64, u64)>,
     null_guard: u64,
+}
+
+fn validate_page_range(
+    off: u64,
+    len: u64,
+    reserved: u64,
+    null_guard: u64,
+    page: u64,
+    shadow: Option<ShadowArena>,
+) -> Result<(u64, u64, u64), i64> {
+    if len == 0 || !off.is_multiple_of(page) || off < null_guard {
+        return Err(errno::EINVAL);
+    }
+    let end = off.checked_add(len).ok_or(errno::EINVAL)?;
+    let rounded_end = end
+        .checked_add(page - 1)
+        .map(|x| x & !(page - 1))
+        .ok_or(errno::EINVAL)?;
+    if rounded_end > reserved {
+        return Err(errno::EINVAL);
+    }
+    let first = off / page;
+    let last = (rounded_end / page) - 1;
+    if let Some(sh) = shadow {
+        if sh.fences(first, last, page) {
+            return Err(errno::EINVAL);
+        }
+    }
+    Ok((first, last, rounded_end))
 }
 
 impl BytecodeMem {
@@ -36,11 +74,12 @@ impl BytecodeMem {
         reserved_log2: u8,
         initial_data: &[InitialData],
     ) -> Result<Arc<BytecodeMem>, Trap> {
+        let page = host_page_size();
         let res_log2 = reserved_log2.max(initial_log2);
         let reserved_bytes = 1u64
             .checked_shl(u32::from(res_log2))
             .ok_or(Trap::MemoryFault)?;
-        let region = Arc::new(Region::new(reserved_bytes, PAGE_SIZE));
+        let region = Arc::new(Region::new(reserved_bytes, page));
         Self::new_over_region(region, initial_log2, res_log2, initial_data)
     }
 
@@ -53,6 +92,7 @@ impl BytecodeMem {
         reserved_log2: u8,
         initial_data: &[InitialData],
     ) -> Result<Arc<BytecodeMem>, Trap> {
+        let page = host_page_size();
         let initial_bytes = 1u64
             .checked_shl(u32::from(initial_log2))
             .ok_or(Trap::MemoryFault)?;
@@ -65,7 +105,7 @@ impl BytecodeMem {
         }
         let reserved_bytes = reserved_bytes.min(region.len()).max(initial_bytes);
 
-        let npages = initial_bytes.div_ceil(PAGE_SIZE) as usize;
+        let npages = initial_bytes.div_ceil(page) as usize;
         let mut prots = vec![PageProt::Rw; npages];
         let mut readonly_ranges = Vec::new();
 
@@ -80,12 +120,10 @@ impl BytecodeMem {
             region.write_from(d.offset, &d.bytes);
             if d.readonly && !d.bytes.is_empty() {
                 readonly_ranges.push((d.offset, end));
-                // Also mark page-aligned spans in `prots` so `page_runs()` reports them matching
-                // `KernelMemory`.
-                let aligned_off = d.offset & !(PAGE_SIZE - 1);
-                let aligned_end = end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-                let first_pg = (aligned_off / PAGE_SIZE) as usize;
-                let last_pg = (aligned_end / PAGE_SIZE) as usize;
+                let aligned_off = d.offset & !(page - 1);
+                let aligned_end = end.div_ceil(page) * page;
+                let first_pg = (aligned_off / page) as usize;
+                let last_pg = (aligned_end / page) as usize;
                 for p in prots.iter_mut().take(last_pg.min(npages)).skip(first_pg) {
                     *p = PageProt::Ro;
                 }
@@ -96,7 +134,7 @@ impl BytecodeMem {
         // large.
         let guard = temen_ir::module_null_guard();
         let null_guard = if guard > 0 && guard <= initial_bytes {
-            let guard_pages = (guard / PAGE_SIZE) as usize;
+            let guard_pages = (guard / page) as usize;
             for p in prots.iter_mut().take(guard_pages.min(npages)) {
                 *p = PageProt::None;
             }
@@ -107,78 +145,97 @@ impl BytecodeMem {
 
         Ok(Arc::new(BytecodeMem {
             region,
+            page_size: page,
             reserved_log2: res_log2,
             reserved: reserved_bytes,
             mapped: AtomicU64::new(initial_bytes),
-            prots: RwLock::new(prots),
+            state: RwLock::new(MemState {
+                prots,
+                backed: BTreeMap::new(),
+                shadow: None,
+            }),
             readonly_ranges,
             null_guard,
         }))
     }
 
-    /// Deep-copy this linear memory window (bytes, dynamic `mapped` extent, per-page protections,
-    /// and read-only ranges) for `fork()` (`#3202`). Zero pages stay unallocated in the new
-    /// sparse `Region`.
+    /// Deep-copy anonymous pages and preserve §13 `SharedRegion` aliases for `fork()` (`#3202`).
+    /// Zero anonymous pages stay unallocated in the new sparse `Region`.
     pub fn clone_snapshot(&self) -> Arc<BytecodeMem> {
-        let prots = self.prots.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let page = self.page_size;
         let mapped = self.mapped();
-        let new_region = Arc::new(Region::new(self.reserved, PAGE_SIZE));
-        let mut buf = [0u8; PAGE_SIZE as usize];
+        let new_region = Arc::new(Region::new(self.reserved, page));
+        let mut buf = vec![0u8; page as usize];
         let mut off = 0u64;
-        for &prot in &prots {
+        for (idx, &prot) in st.prots.iter().enumerate() {
             if off >= mapped {
                 break;
             }
-            if prot != PageProt::None {
-                let len = (mapped - off).min(PAGE_SIZE) as usize;
+            if prot != PageProt::None && !st.backed.contains_key(&(idx as u64)) {
+                let len = (mapped - off).min(page) as usize;
                 self.region.read_into(off, &mut buf[..len]);
                 if buf[..len].iter().any(|&b| b != 0) {
                     new_region.write_from(off, &buf[..len]);
                 }
             }
-            off += PAGE_SIZE;
+            off += page;
         }
         Arc::new(BytecodeMem {
             region: new_region,
+            page_size: page,
             reserved_log2: self.reserved_log2,
             reserved: self.reserved,
             mapped: AtomicU64::new(mapped),
-            prots: RwLock::new(prots),
+            state: RwLock::new(MemState {
+                prots: st.prots.clone(),
+                backed: st.backed.clone(),
+                shadow: st.shadow,
+            }),
             readonly_ranges: self.readonly_ranges.clone(),
             null_guard: self.null_guard,
         })
     }
 
-    /// Restore this window's mapped extent, page protections, and non-zero bytes in-place from a
-    /// previously captured [`Self::clone_snapshot`] (used by debugger checkpoint-ladder rollback).
+    /// Restore this window's mapped extent, page protections, backed aliases, and non-zero bytes
+    /// in-place from a previously captured [`Self::clone_snapshot`] (debugger rollback).
     pub fn restore_from(&self, snap: &BytecodeMem) {
+        let page = self.page_size;
         let old_mapped = self.mapped();
         let snap_mapped = snap.mapped();
-        let snap_prots = snap.prots.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let max_pages = old_mapped.max(snap_mapped).div_ceil(PAGE_SIZE);
-        let zeros = [0u8; PAGE_SIZE as usize];
-        let mut buf = [0u8; PAGE_SIZE as usize];
+        let snap_st = snap.state.read().unwrap_or_else(|e| e.into_inner());
+        let snap_prots = snap_st.prots.clone();
+        let snap_backed = snap_st.backed.clone();
+        let snap_shadow = snap_st.shadow;
+        drop(snap_st);
+
+        let max_pages = old_mapped.max(snap_mapped).div_ceil(page);
+        let zeros = vec![0u8; page as usize];
+        let mut buf = vec![0u8; page as usize];
         for idx in 0..max_pages {
-            let off = idx * PAGE_SIZE;
+            let off = idx * page;
             if off < snap_mapped {
-                let len = (snap_mapped - off).min(PAGE_SIZE) as usize;
+                let len = (snap_mapped - off).min(page) as usize;
                 let prot = snap_prots
                     .get(idx as usize)
                     .copied()
                     .unwrap_or(PageProt::Rw);
-                if prot != PageProt::None {
+                if prot != PageProt::None && !snap_backed.contains_key(&idx) {
                     snap.region.read_into(off, &mut buf[..len]);
                     self.region.write_from(off, &buf[..len]);
                 } else {
                     self.region.write_from(off, &zeros[..len]);
                 }
             } else if off < old_mapped {
-                let len = (old_mapped - off).min(PAGE_SIZE) as usize;
+                let len = (old_mapped - off).min(page) as usize;
                 self.region.write_from(off, &zeros[..len]);
             }
         }
         self.mapped.store(snap_mapped, Ordering::Release);
-        *self.prots.write().unwrap_or_else(|e| e.into_inner()) = snap_prots;
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.prots = snap_prots;
+        st.backed = snap_backed;
+        st.shadow = snap_shadow;
     }
 
     #[inline]
@@ -191,24 +248,28 @@ impl BytecodeMem {
         self.mapped.load(Ordering::Acquire)
     }
 
-    /// Borrow a [`MemView`] holding a shared read guard on page protections for one bytecode step.
+    /// Borrow a [`MemView`] holding a shared read guard on page state for one bytecode step.
     /// The read guard is dropped as soon as `f` returns, so capability handlers invoked between
-    /// steps can call [`GuestMem::protect`] and [`GuestMem::grow`] without deadlocking.
+    /// steps can call [`GuestMem::protect`], [`GuestMem::grow`], or [`GuestMem::map_region`]
+    /// without deadlocking.
     #[inline]
     pub(crate) fn with_mem_view<R>(&self, f: impl FnOnce(&MemView<'_>) -> R) -> R {
-        let prots = self.prots.read().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mapped = self.mapped();
         let view = MemView {
             region: Some(self.region.as_ref()),
             window: Some(Window::with_mapped(self.reserved_log2, mapped)),
             readonly_ranges: &self.readonly_ranges,
-            page_prots: Some(prots.as_slice()),
+            page_prots: Some(st.prots.as_slice()),
             null_guard: self.null_guard,
+            page_size: self.page_size,
+            backed_pages: (!st.backed.is_empty()).then_some(&st.backed),
         };
         f(&view)
     }
 
-    /// Checked atomic load for `WaitIndex` futex compare predicates.
+    /// Checked atomic load for `WaitIndex` futex compare predicates (routing backed pages through
+    /// their `SharedBacking`).
     pub(crate) fn atomic_load(&self, addr: u64, width64: bool) -> Option<u64> {
         let width = if width64 { 8u64 } else { 4u64 };
         let mapped = self.mapped();
@@ -218,13 +279,19 @@ impl BytecodeMem {
         {
             return None;
         }
-        let prots = self.prots.read().unwrap_or_else(|e| e.into_inner());
-        let pg = (addr / PAGE_SIZE) as usize;
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let pg = addr / self.page_size;
         if matches!(
-            prots.get(pg).copied().unwrap_or(PageProt::None),
+            st.prots.get(pg as usize).copied().unwrap_or(PageProt::None),
             PageProt::None
         ) {
             return None;
+        }
+        if let Some(bp) = st.backed.get(&pg) {
+            return Some(
+                bp.backing
+                    .atomic_load(bp.region_off + addr % self.page_size, width as u32),
+            );
         }
         Some(self.region.atomic_load(addr, width as u32))
     }
@@ -244,8 +311,8 @@ impl BytecodeMem {
         if offset < self.null_guard || end > mapped {
             return Err(Trap::MemoryFault);
         }
-        let first = (offset / PAGE_SIZE) as usize;
-        let last = ((end - 1) / PAGE_SIZE) as usize;
+        let first = (offset / self.page_size) as usize;
+        let last = ((end - 1) / self.page_size) as usize;
         for pg in first..=last {
             match prots.get(pg).copied().unwrap_or(PageProt::None) {
                 PageProt::None => return Err(Trap::MemoryFault),
@@ -274,16 +341,39 @@ impl GuestMem for BytecodeMem {
     }
 
     fn page_size(&self) -> u64 {
-        PAGE_SIZE
+        self.page_size
+    }
+
+    fn region_page_size(&self) -> u64 {
+        host_region_granularity()
     }
 
     fn read_bytes(&self, offset: u64, out: &mut [u8]) -> Result<(), Trap> {
         if out.is_empty() {
             return Ok(());
         }
-        let prots = self.prots.read().unwrap_or_else(|e| e.into_inner());
-        self.check_span_prots(&prots, offset, out.len() as u64, false)?;
-        self.region.read_into(offset, out);
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        self.check_span_prots(&st.prots, offset, out.len() as u64, false)?;
+        if st.backed.is_empty() {
+            self.region.read_into(offset, out);
+            return Ok(());
+        }
+        let page = self.page_size;
+        let mut cur = offset;
+        let mut done = 0usize;
+        while done < out.len() {
+            let pg = cur / page;
+            let pg_off = cur % page;
+            let chunk = ((page - pg_off) as usize).min(out.len() - done);
+            if let Some(bp) = st.backed.get(&pg) {
+                bp.backing
+                    .read_into(bp.region_off + pg_off, &mut out[done..done + chunk]);
+            } else {
+                self.region.read_into(cur, &mut out[done..done + chunk]);
+            }
+            cur += chunk as u64;
+            done += chunk;
+        }
         Ok(())
     }
 
@@ -291,9 +381,28 @@ impl GuestMem for BytecodeMem {
         if src.is_empty() {
             return Ok(());
         }
-        let prots = self.prots.read().unwrap_or_else(|e| e.into_inner());
-        self.check_span_prots(&prots, offset, src.len() as u64, true)?;
-        self.region.write_from(offset, src);
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        self.check_span_prots(&st.prots, offset, src.len() as u64, true)?;
+        if st.backed.is_empty() {
+            self.region.write_from(offset, src);
+            return Ok(());
+        }
+        let page = self.page_size;
+        let mut cur = offset;
+        let mut done = 0usize;
+        while done < src.len() {
+            let pg = cur / page;
+            let pg_off = cur % page;
+            let chunk = ((page - pg_off) as usize).min(src.len() - done);
+            if let Some(bp) = st.backed.get(&pg) {
+                bp.backing
+                    .write_from(bp.region_off + pg_off, &src[done..done + chunk]);
+            } else {
+                self.region.write_from(cur, &src[done..done + chunk]);
+            }
+            cur += chunk as u64;
+            done += chunk;
+        }
         Ok(())
     }
 
@@ -301,60 +410,292 @@ impl GuestMem for BytecodeMem {
         if len == 0 {
             return Ok(());
         }
-        if !offset.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) {
+        let page = self.page_size;
+        if !offset.is_multiple_of(page) || !len.is_multiple_of(page) {
             return Err(Trap::MemoryFault);
         }
         let end = offset.checked_add(len).ok_or(Trap::MemoryFault)?;
-        let mut prots = self.prots.write().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         if end > self.mapped() {
             return Err(Trap::MemoryFault);
         }
-        let first = (offset / PAGE_SIZE) as usize;
-        let last = (end / PAGE_SIZE) as usize;
-        for p in prots.iter_mut().take(last).skip(first) {
-            *p = prot;
+        let first = (offset / page) as usize;
+        let last = (end / page) as usize;
+        for pg in first..last {
+            if let Some(slot) = st.prots.get_mut(pg) {
+                *slot = prot;
+            }
+            let pg_u64 = pg as u64;
+            match prot {
+                PageProt::None => {
+                    st.backed.remove(&pg_u64);
+                }
+                PageProt::Ro => {
+                    if let Some(bp) = st.backed.get_mut(&pg_u64) {
+                        bp.writable = false;
+                    }
+                }
+                PageProt::Rw => {
+                    if let Some(bp) = st.backed.get_mut(&pg_u64) {
+                        bp.writable = true;
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     fn grow(&self, new_size: u64) -> Result<u64, Trap> {
-        let mut prots = self.prots.write().unwrap_or_else(|e| e.into_inner());
+        let page = self.page_size;
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let old = self.mapped();
         if new_size <= old {
             return Ok(old);
         }
         let rounded = new_size
-            .checked_add(PAGE_SIZE - 1)
-            .map(|x| x & !(PAGE_SIZE - 1))
+            .checked_add(page - 1)
+            .map(|x| x & !(page - 1))
             .ok_or(Trap::MemoryFault)?;
         if rounded > self.reserved {
             return Err(Trap::MemoryFault);
         }
-        let target_pages = (rounded / PAGE_SIZE) as usize;
-        if target_pages > prots.len() {
-            prots.resize(target_pages, PageProt::Rw);
+        let target_pages = (rounded / page) as usize;
+        if target_pages > st.prots.len() {
+            st.prots.resize(target_pages, PageProt::Rw);
         }
         self.mapped.store(rounded, Ordering::Release);
         Ok(old)
     }
 
     fn page_runs(&self) -> Vec<PageRun> {
-        let prots = self.prots.read().unwrap_or_else(|e| e.into_inner());
+        let page = self.page_size;
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut runs: Vec<PageRun> = Vec::new();
-        for (i, &prot) in prots.iter().enumerate() {
-            let start = (i as u64) * PAGE_SIZE;
+        for (i, &prot) in st.prots.iter().enumerate() {
+            let start = (i as u64) * page;
             if let Some(last) = runs.last_mut() {
                 if last.prot == prot {
-                    last.len += PAGE_SIZE;
+                    last.len += page;
                     continue;
                 }
             }
             runs.push(PageRun {
                 start,
-                len: PAGE_SIZE,
+                len: page,
                 prot,
             });
         }
         runs
+    }
+
+    fn futex_key(&self, addr: u64, default_space: MemSpaceId) -> (MemSpaceId, u64) {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let pg = addr / self.page_size;
+        if let Some(bp) = st.backed.get(&pg) {
+            return (
+                bp.backing.mem_space(),
+                bp.region_off + addr % self.page_size,
+            );
+        }
+        (default_space, addr)
+    }
+
+    fn map_anon(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
+        let page = self.page_size;
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let (first, last, rounded_end) =
+            validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)?;
+        for pg in first..=last {
+            if st.backed.contains_key(&pg) {
+                return Err(errno::EEXIST);
+            }
+        }
+        let span_len = (last - first + 1) * page;
+        if prot == PageProt::None {
+            let cur_mapped = self.mapped();
+            let zero_end = rounded_end.min(cur_mapped);
+            if zero_end > offset {
+                self.region.zero(offset, zero_end - offset);
+            }
+            let lim = (st.prots.len() as u64).min(last + 1);
+            for pg in first..lim {
+                st.prots[pg as usize] = PageProt::None;
+            }
+            return Ok(());
+        }
+        let target_pages = (rounded_end / page) as usize;
+        if target_pages > st.prots.len() {
+            st.prots.resize(target_pages, PageProt::None);
+        }
+        self.region.zero(offset, span_len);
+        for pg in first..=last {
+            st.prots[pg as usize] = prot;
+        }
+        let old = self.mapped();
+        if rounded_end > old {
+            self.mapped.store(rounded_end, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn unmap_range(&self, offset: u64, len: u64) -> Result<(), i64> {
+        let page = self.page_size;
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let (first, last, rounded_end) =
+            validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)?;
+        let cur_mapped = self.mapped();
+        for pg in first..=last {
+            let was_backed = st.backed.remove(&pg).is_some();
+            let pg_off = pg * page;
+            if !was_backed && pg_off < cur_mapped {
+                let zlen = (cur_mapped - pg_off).min(page);
+                self.region.zero(pg_off, zlen);
+            }
+            if (pg as usize) < st.prots.len() {
+                st.prots[pg as usize] = PageProt::None;
+            }
+        }
+        let _ = rounded_end;
+        Ok(())
+    }
+
+    fn protect_range(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
+        let page = self.page_size;
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let (first, last, rounded_end) =
+            validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)?;
+        if prot != PageProt::None {
+            let target_pages = (rounded_end / page) as usize;
+            if target_pages > st.prots.len() {
+                st.prots.resize(target_pages, PageProt::None);
+            }
+            let old = self.mapped();
+            if rounded_end > old {
+                self.mapped.store(rounded_end, Ordering::Release);
+            }
+        }
+        for pg in first..=last {
+            if (pg as usize) < st.prots.len() {
+                st.prots[pg as usize] = prot;
+            }
+            match prot {
+                PageProt::None => {
+                    st.backed.remove(&pg);
+                }
+                PageProt::Ro => {
+                    if let Some(bp) = st.backed.get_mut(&pg) {
+                        bp.writable = false;
+                    }
+                }
+                PageProt::Rw => {
+                    if let Some(bp) = st.backed.get_mut(&pg) {
+                        bp.writable = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn map_region(
+        &self,
+        win_off: u64,
+        region_off: u64,
+        len: u64,
+        writable: bool,
+        backing: Arc<dyn SharedBacking>,
+    ) -> Result<(), i64> {
+        let page = self.page_size;
+        let gran = self.region_page_size();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let (first, last, rounded_end) = validate_page_range(
+            win_off,
+            len,
+            self.reserved,
+            self.null_guard,
+            page,
+            st.shadow,
+        )?;
+        if !region_off.is_multiple_of(page) {
+            return Err(errno::EINVAL);
+        }
+        if gran > page
+            && (!win_off.is_multiple_of(gran)
+                || !region_off.is_multiple_of(gran)
+                || !len.is_multiple_of(gran))
+        {
+            return Err(errno::EINVAL);
+        }
+        match region_off.checked_add(len) {
+            Some(end) if end <= backing.len() => {}
+            _ => return Err(errno::EINVAL),
+        }
+        let target_pages = (rounded_end / page) as usize;
+        if target_pages > st.prots.len() {
+            st.prots.resize(target_pages, PageProt::None);
+        }
+        let prot = if writable { PageProt::Rw } else { PageProt::Ro };
+        let cur_mapped = self.mapped();
+        for pg in first..=last {
+            let pg_off = pg * page;
+            if !st.backed.contains_key(&pg) && pg_off < cur_mapped {
+                let zlen = (cur_mapped - pg_off).min(page);
+                self.region.zero(pg_off, zlen);
+            }
+            let rel = (pg - first) * page;
+            st.backed.insert(
+                pg,
+                BackedPage {
+                    backing: Arc::clone(&backing),
+                    region_off: region_off + rel,
+                    writable,
+                },
+            );
+            st.prots[pg as usize] = prot;
+        }
+        if rounded_end > cur_mapped {
+            self.mapped.store(rounded_end, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn maps_region(&self, region_id: u64) -> bool {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        st.backed
+            .values()
+            .any(|bp| bp.backing.region_id() == region_id)
+    }
+
+    fn backed_runs(&self) -> Vec<BackedRun> {
+        let page = self.page_size;
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut runs: Vec<BackedRun> = Vec::new();
+        for (&pg, bp) in &st.backed {
+            let win_start = pg * page;
+            let rid = bp.backing.region_id();
+            if let Some(last) = runs.last_mut() {
+                if last.win_start + last.len == win_start
+                    && last.region_id == rid
+                    && last.region_off + last.len == bp.region_off
+                    && last.writable == bp.writable
+                {
+                    last.len += page;
+                    continue;
+                }
+            }
+            runs.push(BackedRun {
+                win_start,
+                len: page,
+                region_id: rid,
+                region_off: bp.region_off,
+                writable: bp.writable,
+            });
+        }
+        runs
+    }
+
+    fn set_shadow_arena(&self, shadow: Option<ShadowArena>) {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.shadow = shadow;
     }
 }

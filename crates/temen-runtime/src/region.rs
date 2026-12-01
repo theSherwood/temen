@@ -1,0 +1,423 @@
+//! Runtime §13 `SharedRegion`, intra-domain `Pipe`, and test `Blocking` capability states
+//! (`#3191` / `#3187`).
+//!
+//! Pure `#![forbid(unsafe_code)]`, wasm32/wasm64-clean. Wraps `temen_mem::SharedMem` with
+//! `BudgetTree` + `HostMemCaps` RAII refund-on-drop accounting (Invariant 3).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use temen_kernel::{
+    BudgetId, BudgetTree, ContextId, DomainId, HostMemCaps, MemSpaceId, SharedBacking, WaitableId,
+};
+use temen_mem::{RmwOp, SharedMem};
+
+/// Maximum guest-mintable `SharedRegion` length (256 MiB, matching `temen-interp` `#21056`).
+pub const MAX_MINTED_REGION: u64 = 256 << 20;
+
+/// Default bounded FIFO capacity for intra-domain `CAP_SELF` op 16 pipes (64 KiB).
+pub const DEFAULT_PIPE_CAP: usize = 64 * 1024;
+
+struct BudgetRefund {
+    budgets: Weak<BudgetTree>,
+    budget_id: BudgetId,
+    host_caps: Arc<HostMemCaps>,
+    charged_bytes: u64,
+}
+
+impl Drop for BudgetRefund {
+    fn drop(&mut self) {
+        if let Some(tree) = self.budgets.upgrade() {
+            tree.refund_mem(self.budget_id, self.charged_bytes);
+        }
+        self.host_caps.refund_maps(1);
+        self.host_caps.refund_va(self.charged_bytes);
+    }
+}
+
+/// Live §13 `SharedRegion` backing owned by `temen-runtime` (`Arc`-shared across mappings,
+/// `RegionPost`s, detached children, and fork twins).
+pub struct RuntimeSharedRegion {
+    mem: SharedMem,
+    region_id: u64,
+    mem_space: MemSpaceId,
+    outside_writers: bool,
+    _refund: Option<BudgetRefund>,
+}
+
+impl RuntimeSharedRegion {
+    /// Allocate a guest-minted `SharedRegion` of `len` bytes, charging `BudgetTree::mem` +
+    /// `HostMemCaps::{maps, va}` with RAII refund when the last `Arc` drops.
+    pub fn try_mint_charged(
+        len: u64,
+        region_id: u64,
+        mem_space: MemSpaceId,
+        budgets: &Arc<BudgetTree>,
+        budget_id: BudgetId,
+        host_caps: &Arc<HostMemCaps>,
+    ) -> Result<Arc<RuntimeSharedRegion>, i64> {
+        use temen_ir::errno;
+        if len == 0 || len > MAX_MINTED_REGION {
+            return Err(errno::EINVAL);
+        }
+        if !budgets.charge_mem(budget_id, len) {
+            return Err(errno::ENOMEM);
+        }
+        if !host_caps.try_charge_maps(1) {
+            budgets.refund_mem(budget_id, len);
+            return Err(errno::ENOMEM);
+        }
+        if !host_caps.try_charge_va(len) {
+            host_caps.refund_maps(1);
+            budgets.refund_mem(budget_id, len);
+            return Err(errno::ENOMEM);
+        }
+        let refund = BudgetRefund {
+            budgets: Arc::downgrade(budgets),
+            budget_id,
+            host_caps: Arc::clone(host_caps),
+            charged_bytes: len,
+        };
+        let mem = SharedMem::try_new(len as usize).map_err(|_| errno::ENOMEM)?;
+        Ok(Arc::new(RuntimeSharedRegion {
+            mem,
+            region_id,
+            mem_space,
+            outside_writers: false,
+            _refund: Some(refund),
+        }))
+    }
+
+    /// Allocate an embedder-supplied or thawed `SharedRegion` initialized from `bytes`.
+    pub fn from_bytes(
+        bytes: &[u8],
+        region_id: u64,
+        mem_space: MemSpaceId,
+        outside_writers: bool,
+    ) -> Result<Arc<RuntimeSharedRegion>, i64> {
+        let mem = SharedMem::from_bytes(bytes).map_err(|_| temen_ir::errno::ENOMEM)?;
+        Ok(Arc::new(RuntimeSharedRegion {
+            mem,
+            region_id,
+            mem_space,
+            outside_writers,
+            _refund: None,
+        }))
+    }
+
+    /// Allocate a zeroed embedder-supplied `SharedRegion` of `len` bytes.
+    pub fn try_new_embedder(
+        len: u64,
+        region_id: u64,
+        mem_space: MemSpaceId,
+        outside_writers: bool,
+    ) -> Result<Arc<RuntimeSharedRegion>, i64> {
+        if len == 0 || len > MAX_MINTED_REGION {
+            return Err(temen_ir::errno::EINVAL);
+        }
+        let mem = SharedMem::try_new(len as usize).map_err(|_| temen_ir::errno::ENOMEM)?;
+        Ok(Arc::new(RuntimeSharedRegion {
+            mem,
+            region_id,
+            mem_space,
+            outside_writers,
+            _refund: None,
+        }))
+    }
+
+    /// Validate that a `RegionPost` control block `(u64 bits at off, u32 seq at off + 8)` fits
+    /// cleanly inside this region.
+    #[inline]
+    pub fn post_fits(&self, off: u64) -> bool {
+        off <= u64::from(u32::MAX)
+            && off.is_multiple_of(8)
+            && off.checked_add(12).is_some_and(|e| e <= self.mem.len())
+    }
+}
+
+impl SharedBacking for RuntimeSharedRegion {
+    #[inline]
+    fn region_id(&self) -> u64 {
+        self.region_id
+    }
+
+    #[inline]
+    fn mem_space(&self) -> MemSpaceId {
+        self.mem_space
+    }
+
+    #[inline]
+    fn len(&self) -> u64 {
+        self.mem.len()
+    }
+
+    #[inline]
+    fn outside_writers(&self) -> bool {
+        self.outside_writers
+    }
+
+    #[inline]
+    fn read_into(&self, off: u64, out: &mut [u8]) {
+        self.mem.read_into(off, out);
+    }
+
+    #[inline]
+    fn write_from(&self, off: u64, src: &[u8]) {
+        self.mem.write_from(off, src);
+    }
+
+    #[inline]
+    fn atomic_load(&self, off: u64, width: u32) -> u64 {
+        self.mem.atomic_load(off, width)
+    }
+
+    #[inline]
+    fn atomic_store(&self, off: u64, width: u32, val: u64) {
+        self.mem.atomic_store(off, width, val);
+    }
+
+    #[inline]
+    fn atomic_rmw(&self, off: u64, width: u32, op: u8, val: u64) -> u64 {
+        let rmw = match op {
+            0 => RmwOp::Add,
+            1 => RmwOp::Sub,
+            2 => RmwOp::And,
+            3 => RmwOp::Or,
+            4 => RmwOp::Xor,
+            _ => RmwOp::Xchg,
+        };
+        self.mem.atomic_rmw(off, width, rmw, val)
+    }
+
+    #[inline]
+    fn atomic_cmpxchg(&self, off: u64, width: u32, expected: u64, replacement: u64) -> u64 {
+        self.mem.atomic_cmpxchg(off, width, expected, replacement)
+    }
+
+    #[inline]
+    fn os_fd(&self) -> Option<i32> {
+        self.mem.os_fd()
+    }
+
+    #[inline]
+    fn os_section(&self) -> Option<isize> {
+        self.mem.os_section()
+    }
+
+    #[inline]
+    fn snapshot_bytes(&self) -> Vec<u8> {
+        self.mem.snapshot_bytes()
+    }
+}
+
+// ---- `cap_id::BLOCKING` (test offload / parking capability) ------------------------------------
+
+/// Pending offloaded `Blocking.work` call for a `(DomainId, ContextId, handle)` key so rewound
+/// parks (Invariant 7) deliver the completed result without re-running the offloaded work.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) struct BlockingJob {
+    pub(crate) waitable: WaitableId,
+    pub(crate) result: Mutex<Option<i64>>,
+}
+
+/// Shared state for a `cap_id::BLOCKING` capability (`op 0: work(arg) -> i64`).
+///
+/// Explicitly non-durable: freezing a domain that holds a live `Blocking` handle is refused.
+pub struct BlockingState {
+    pub block_for: Duration,
+    #[cfg(not(target_family = "wasm"))]
+    pub rendezvous: Option<Arc<std::sync::Barrier>>,
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) pending: Mutex<HashMap<(DomainId, ContextId, i32), Arc<BlockingJob>>>,
+}
+
+impl BlockingState {
+    /// Construct a `BlockingState` sleeping `block_for` per offloaded call.
+    pub fn new(block_for: Duration) -> Arc<BlockingState> {
+        Arc::new(BlockingState {
+            block_for,
+            #[cfg(not(target_family = "wasm"))]
+            rendezvous: None,
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            pending: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Construct a `BlockingState` synchronizing `n` concurrent callers on a barrier before
+    /// sleeping `block_for` (used by overlap/concurrency tests).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn with_rendezvous(block_for: Duration, parties: usize) -> Arc<BlockingState> {
+        Arc::new(BlockingState {
+            block_for,
+            rendezvous: Some(Arc::new(std::sync::Barrier::new(parties.max(1)))),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            pending: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Peak concurrent active workers observed on this capability.
+    pub fn max_active(&self) -> usize {
+        self.max_active.load(Ordering::Acquire)
+    }
+
+    /// True when this capability can execute inline without offloading to a worker thread.
+    pub fn is_inline(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.block_for.is_zero() && self.rendezvous.is_none()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            true
+        }
+    }
+
+    /// Execute one unit of `Blocking.work(arg)` and return the Knuth LCG result.
+    pub fn run_work(&self, arg: i64) -> i64 {
+        let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut prev = self.max_active.load(Ordering::Acquire);
+        while cur > prev {
+            match self.max_active.compare_exchange_weak(
+                prev,
+                cur,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if let Some(ref bar) = self.rendezvous {
+                bar.wait();
+            }
+            if !self.block_for.is_zero() {
+                std::thread::sleep(self.block_for);
+            }
+        }
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        arg.wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407)
+    }
+}
+
+// ---- Intra-domain `CAP_SELF` op 16 `pipe` FIFO -------------------------------------------------
+
+struct PipeInner {
+    buf: VecDeque<u8>,
+    cap: usize,
+    read_closed: bool,
+    write_closed: bool,
+}
+
+/// Bounded in-memory byte FIFO backing `CAP_SELF` op 16 (`pipe(fds_ptr)`).
+pub struct PipeState {
+    pub id: u64,
+    pub readable_waitable: WaitableId,
+    pub writable_waitable: WaitableId,
+    inner: Mutex<PipeInner>,
+}
+
+impl PipeState {
+    pub fn new(
+        id: u64,
+        cap: usize,
+        readable_waitable: WaitableId,
+        writable_waitable: WaitableId,
+    ) -> Arc<PipeState> {
+        Arc::new(PipeState {
+            id,
+            readable_waitable,
+            writable_waitable,
+            inner: Mutex::new(PipeInner {
+                buf: VecDeque::new(),
+                cap: cap.max(1),
+                read_closed: false,
+                write_closed: false,
+            }),
+        })
+    }
+
+    /// Try to read up to `out.len()` bytes. Returns `Some(n)` (`0` on EOF when write end closed),
+    /// or `None` when empty with write end still open (caller should park on `readable_waitable`).
+    pub fn try_read(&self, out: &mut [u8]) -> Option<usize> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if out.is_empty() {
+            return Some(0);
+        }
+        if !st.buf.is_empty() {
+            let n = out.len().min(st.buf.len());
+            for slot in out.iter_mut().take(n) {
+                *slot = st.buf.pop_front().unwrap();
+            }
+            return Some(n);
+        }
+        if st.write_closed {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Try to write up to `src.len()` bytes. Returns `Ok(n)`, `Err(true)` if read end closed
+    /// (`-EPIPE`), or `Err(false)` if full with read end open (caller should park on
+    /// `writable_waitable`).
+    pub fn try_write(&self, src: &[u8]) -> Result<usize, bool> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.read_closed {
+            return Err(true);
+        }
+        if src.is_empty() {
+            return Ok(0);
+        }
+        let room = st.cap.saturating_sub(st.buf.len());
+        if room == 0 {
+            return Err(false);
+        }
+        let n = src.len().min(room);
+        st.buf.extend(&src[..n]);
+        Ok(n)
+    }
+
+    pub fn close_read(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_closed = true;
+    }
+
+    pub fn close_write(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_closed = true;
+    }
+
+    pub fn still_waiting_readable(&self) -> bool {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.buf.is_empty() && !st.write_closed
+    }
+
+    pub fn still_waiting_writable(&self) -> bool {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.buf.len() >= st.cap && !st.read_closed
+    }
+
+    pub fn snapshot(&self) -> temen_snapshot::runtime::PipeSnap {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        temen_snapshot::runtime::PipeSnap {
+            id: self.id,
+            cap: st.cap as u32,
+            buffered: st.buf.iter().copied().collect(),
+            read_closed: st.read_closed,
+            write_closed: st.write_closed,
+        }
+    }
+}

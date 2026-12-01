@@ -57,7 +57,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+pub mod shared_mem;
 pub mod wasm_foreign;
+
+pub use shared_mem::{host_page_size, host_region_granularity, SharedMem};
 
 /// The six read-modify-write operations (§12), mirrored from `temen_ir::AtomicRmwOp` without taking a
 /// dependency on the IR crate (this crate sits below it). Each returns the **old** value.

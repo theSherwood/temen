@@ -31,6 +31,14 @@ const TAG_REGIONS: u64 = 4;
 const TAG_PIPES: u64 = 5;
 const TAG_DETACHED: u64 = 6;
 const TAG_TWINS: u64 = 7;
+const TAG_HANDLES: u64 = 8;
+
+const HANDLE_ADDRESS_SPACE: u8 = 0;
+const HANDLE_SHARED_REGION: u8 = 1;
+const HANDLE_REGION_POST: u8 = 2;
+const HANDLE_FREEZE_AUTHORITY: u8 = 3;
+const HANDLE_BUDGET: u8 = 4;
+const HANDLE_PIPE_END: u8 = 5;
 
 const PAGE_RW: u8 = 0;
 const PAGE_RO: u8 = 1;
@@ -48,6 +56,7 @@ pub enum RuntimeSnapshotError {
     DepthExceeded,
     DigestMismatch,
     BudgetRefused(&'static str),
+    NonDurable(&'static str),
 }
 
 impl core::fmt::Display for RuntimeSnapshotError {
@@ -65,6 +74,7 @@ impl core::fmt::Display for RuntimeSnapshotError {
             Self::DepthExceeded => write!(f, "snapshot detached-child nesting depth exceeded"),
             Self::DigestMismatch => write!(f, "snapshot module digest mismatch"),
             Self::BudgetRefused(msg) => write!(f, "snapshot budget ceiling refused: {msg}"),
+            Self::NonDurable(msg) => write!(f, "non-durable resource blocks snapshot: {msg}"),
         }
     }
 }
@@ -161,6 +171,38 @@ pub struct PipeSnap {
     pub write_closed: bool,
 }
 
+/// Durable capability binding kind carried in `TAG_HANDLES` (`#3191`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DurableHandleKind {
+    AddressSpace {
+        base: u64,
+        size: u64,
+    },
+    SharedRegion {
+        region_idx: u32,
+    },
+    RegionPost {
+        region_idx: u32,
+        off: u32,
+        badge: u64,
+    },
+    FreezeAuthority,
+    Budget {
+        budget_id: u32,
+    },
+    PipeEnd {
+        pipe_idx: u32,
+        is_write: bool,
+    },
+}
+
+/// Captured live durable capability handle in a domain's powerbox (`#3191`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DurableHandleSnap {
+    pub name: Option<String>,
+    pub kind: DurableHandleKind,
+}
+
 /// Captured live §14 detached child domain (`#2533`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetachedChildSnap {
@@ -187,6 +229,7 @@ pub struct RuntimeArtifact {
     pub shadow: Option<ShadowArena>,
     pub root_sp: u64,
     pub root_tls: i64,
+    pub attestation: i32,
     pub pages: Vec<PageSnap>,
     pub threads: Vec<ThreadSnap>,
     pub fibers: Vec<FiberSnap>,
@@ -196,6 +239,7 @@ pub struct RuntimeArtifact {
     pub pipes: Vec<PipeSnap>,
     pub detached_children: Vec<DetachedChildSnap>,
     pub twins: Vec<TwinSnap>,
+    pub handles: Vec<DurableHandleSnap>,
 }
 
 // ---- Canonical LEB128 / TLV primitives ---------------------------------------------------------
@@ -349,6 +393,7 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         }
         put_u64(b, art.root_sp);
         put_i64(b, art.root_tls);
+        b.extend_from_slice(&art.attestation.to_le_bytes());
     });
 
     // Section 1 — Sparse PageMap (`#2628`).
@@ -504,6 +549,55 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         });
     }
 
+    // Section 8 — Durable capability handles (`#3191`).
+    if !art.handles.is_empty() {
+        put_section(&mut out, TAG_HANDLES, |b| {
+            put_uleb(b, art.handles.len() as u64);
+            for h in &art.handles {
+                match &h.name {
+                    Some(name) => {
+                        b.push(1);
+                        put_bytes(b, name.as_bytes());
+                    }
+                    None => b.push(0),
+                }
+                match &h.kind {
+                    DurableHandleKind::AddressSpace { base, size } => {
+                        b.push(HANDLE_ADDRESS_SPACE);
+                        put_uleb(b, *base);
+                        put_uleb(b, *size);
+                    }
+                    DurableHandleKind::SharedRegion { region_idx } => {
+                        b.push(HANDLE_SHARED_REGION);
+                        put_uleb(b, u64::from(*region_idx));
+                    }
+                    DurableHandleKind::RegionPost {
+                        region_idx,
+                        off,
+                        badge,
+                    } => {
+                        b.push(HANDLE_REGION_POST);
+                        put_uleb(b, u64::from(*region_idx));
+                        put_uleb(b, u64::from(*off));
+                        put_u64(b, *badge);
+                    }
+                    DurableHandleKind::FreezeAuthority => {
+                        b.push(HANDLE_FREEZE_AUTHORITY);
+                    }
+                    DurableHandleKind::Budget { budget_id } => {
+                        b.push(HANDLE_BUDGET);
+                        put_uleb(b, u64::from(*budget_id));
+                    }
+                    DurableHandleKind::PipeEnd { pipe_idx, is_write } => {
+                        b.push(HANDLE_PIPE_END);
+                        put_uleb(b, u64::from(*pipe_idx));
+                        b.push(u8::from(*is_write));
+                    }
+                }
+            }
+        });
+    }
+
     out
 }
 
@@ -540,6 +634,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut shadow = None;
     let mut root_sp = 0u64;
     let mut root_tls = 0i64;
+    let mut attestation = 1i32;
     let mut pages = Vec::new();
     let mut threads = Vec::new();
     let mut fibers = Vec::new();
@@ -549,10 +644,11 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut pipes = Vec::new();
     let mut detached_children = Vec::new();
     let mut twins = Vec::new();
+    let mut handles = Vec::new();
 
     while !r.at_end() {
         let tag = r.uleb()?;
-        if tag > TAG_TWINS || prev_tag.is_some_and(|p| tag <= p) {
+        if tag > TAG_HANDLES || prev_tag.is_some_and(|p| tag <= p) {
             return Err(RuntimeSnapshotError::Malformed(
                 "unknown or non-ascending section tag",
             ));
@@ -585,6 +681,9 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 };
                 root_sp = sr.u64_le()?;
                 root_tls = sr.i64_le()?;
+                let att_bytes = sr.take(4)?;
+                attestation =
+                    i32::from_le_bytes([att_bytes[0], att_bytes[1], att_bytes[2], att_bytes[3]]);
                 sr.expect_end()?;
                 header_seen = true;
             }
@@ -780,6 +879,66 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 }
                 sr.expect_end()?;
             }
+            TAG_HANDLES => {
+                let n = sr.uleb()? as usize;
+                for _ in 0..n {
+                    let has_name = sr.u8()?;
+                    let name = match has_name {
+                        0 => None,
+                        1 => {
+                            let raw = sr.bytes()?;
+                            let s = core::str::from_utf8(raw).map_err(|_| {
+                                RuntimeSnapshotError::Malformed("non-utf8 handle name")
+                            })?;
+                            Some(s.to_string())
+                        }
+                        _ => return Err(RuntimeSnapshotError::Malformed("bad handle name flag")),
+                    };
+                    let kind_tag = sr.u8()?;
+                    let kind = match kind_tag {
+                        HANDLE_ADDRESS_SPACE => DurableHandleKind::AddressSpace {
+                            base: sr.uleb()?,
+                            size: sr.uleb()?,
+                        },
+                        HANDLE_SHARED_REGION => DurableHandleKind::SharedRegion {
+                            region_idx: sr.u32_uleb()?,
+                        },
+                        HANDLE_REGION_POST => {
+                            let region_idx = sr.u32_uleb()?;
+                            let off = sr.u32_uleb()?;
+                            let badge = sr.u64_le()?;
+                            if badge == 0 || !off.is_multiple_of(8) {
+                                return Err(RuntimeSnapshotError::Malformed("invalid region post"));
+                            }
+                            DurableHandleKind::RegionPost {
+                                region_idx,
+                                off,
+                                badge,
+                            }
+                        }
+                        HANDLE_FREEZE_AUTHORITY => DurableHandleKind::FreezeAuthority,
+                        HANDLE_BUDGET => DurableHandleKind::Budget {
+                            budget_id: sr.u32_uleb()?,
+                        },
+                        HANDLE_PIPE_END => {
+                            let pipe_idx = sr.u32_uleb()?;
+                            let is_write = match sr.u8()? {
+                                0 => false,
+                                1 => true,
+                                _ => {
+                                    return Err(RuntimeSnapshotError::Malformed(
+                                        "bad pipe end flag",
+                                    ));
+                                }
+                            };
+                            DurableHandleKind::PipeEnd { pipe_idx, is_write }
+                        }
+                        _ => return Err(RuntimeSnapshotError::Malformed("unknown handle kind")),
+                    };
+                    handles.push(DurableHandleSnap { name, kind });
+                }
+                sr.expect_end()?;
+            }
             _ => unreachable!(),
         }
     }
@@ -795,6 +954,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         shadow,
         root_sp,
         root_tls,
+        attestation,
         pages,
         threads,
         fibers,
@@ -804,6 +964,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         pipes,
         detached_children,
         twins,
+        handles,
     })
 }
 
@@ -823,6 +984,7 @@ mod tests {
             shadow: Some(ShadowArena::new(16384, 32768)),
             root_sp: 16480,
             root_tls: 77,
+            attestation: 1 | (1 << 9),
             pages: vec![
                 PageSnap {
                     page_idx: 0,
@@ -895,6 +1057,31 @@ mod tests {
             }],
             detached_children: vec![],
             twins: vec![],
+            handles: vec![
+                DurableHandleSnap {
+                    name: Some("memory".into()),
+                    kind: DurableHandleKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                DurableHandleSnap {
+                    name: Some("freeze".into()),
+                    kind: DurableHandleKind::FreezeAuthority,
+                },
+                DurableHandleSnap {
+                    name: Some("ring".into()),
+                    kind: DurableHandleKind::SharedRegion { region_idx: 0 },
+                },
+                DurableHandleSnap {
+                    name: None,
+                    kind: DurableHandleKind::RegionPost {
+                        region_idx: 0,
+                        off: 16,
+                        badge: 0x04,
+                    },
+                },
+            ],
         };
 
         let bytes = encode_runtime_artifact(&art);

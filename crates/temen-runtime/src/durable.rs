@@ -7,20 +7,25 @@
 //! `FORMAT_VERSION = 56` artifact — including cross-engine freeze-on-Bytecode → thaw-on-Cranelift
 //! and vice versa.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use temen_encode::{digest256, encode_module};
 use temen_ir::durable_abi::{ShadowArena, REISSUE_IN_REGION_OFF, STATE_NORMAL, STATE_UNWINDING};
 use temen_ir::Module;
-use temen_kernel::{BudgetId, BudgetSnapshot, BudgetTree, GuestMem, Limits, PageProt, Trap};
+use temen_kernel::{
+    BudgetId, BudgetSnapshot, BudgetTree, GuestMem, Limits, PageProt, SharedBacking, Trap,
+};
 use temen_snapshot::runtime::{
-    decode_runtime_artifact, encode_runtime_artifact, BudgetNodeSnap, DetachedChildSnap, FiberSnap,
-    PageSnap, PageSnapState, RegionSnap, RuntimeArtifact, RuntimeSnapshotError, ServeHandlerSnap,
-    ThreadSnap, TwinSnap,
+    decode_runtime_artifact, encode_runtime_artifact, BudgetNodeSnap, DetachedChildSnap,
+    DurableHandleKind, DurableHandleSnap, FiberSnap, PageSnap, PageSnapState, RegionSnap,
+    RuntimeArtifact, RuntimeSnapshotError, ServeHandlerSnap, ThreadSnap, TwinSnap,
 };
 use temen_snapshot::PAGE;
 
 use crate::driver::{run_thawed_entry, DomainWorld, RunOutput};
+use crate::powerbox::CapKind;
+use crate::region::RuntimeSharedRegion;
 use crate::{Engine, RunConfig};
 
 /// Canonical 32-byte digest of a verified/instrumented [`Module`], bound into durable snapshot
@@ -254,6 +259,19 @@ pub fn restore_guest_mem(
     pages: &[PageSnap],
     regions: &[RegionSnap],
 ) -> Result<(), RuntimeSnapshotError> {
+    restore_guest_mem_with_regions(mem, mapped_bytes, pages, regions, None)
+}
+
+/// Like [`restore_guest_mem`], but when `live_regions` is `Some`, re-aliases every contiguous
+/// `PageSnapState::Backed` run directly onto the live [`RuntimeSharedRegion`] via
+/// [`GuestMem::map_region`] so cross-mapping and cross-domain aliasing survives thaw (`#3191`).
+pub fn restore_guest_mem_with_regions(
+    mem: &dyn GuestMem,
+    mapped_bytes: u64,
+    pages: &[PageSnap],
+    regions: &[RegionSnap],
+    live_regions: Option<&[Arc<RuntimeSharedRegion>]>,
+) -> Result<(), RuntimeSnapshotError> {
     let page = PAGE as u64;
     if mapped_bytes > mem.reserved_size() {
         return Err(RuntimeSnapshotError::Malformed(
@@ -267,8 +285,6 @@ pub fn restore_guest_mem(
 
     let host_page = mem.page_size().max(page);
     let host_pages = (mapped_bytes.div_ceil(host_page)) as usize;
-    // Start with every non-NULL-guard host page RW so we can write restored bytes before applying
-    // final ReadOnly / None protections.
     let guard = temen_ir::module_null_guard();
     let null_guard = if guard > 0 && guard <= mapped_bytes {
         guard
@@ -281,13 +297,11 @@ pub fn restore_guest_mem(
         *p = PageProt::None;
     }
 
-    // Track per-host-page desired protection when 4 KiB snapshot pages coalesce onto 16 KiB host
-    // pages: any writable 4 KiB sub-page keeps the host page RW; all-None => None; else Ro.
     let mut saw_rw = vec![false; host_pages];
     let mut saw_ro = vec![false; host_pages];
     let mut saw_none = vec![false; host_pages];
+    let mut is_live_backed = vec![false; host_pages];
 
-    // Ensure all non-guard host pages are temporarily RW before populating bytes.
     if mapped_bytes > null_guard {
         let rw_start = null_guard.div_ceil(host_page) * host_page;
         let rw_end = (mapped_bytes / host_page) * host_page;
@@ -298,6 +312,8 @@ pub fn restore_guest_mem(
 
     let total_4k = (mapped_bytes / page) as usize;
     let mut explicit_4k = vec![false; total_4k];
+    // `(win_off, region_idx, region_off, writable)` for live re-aliasing.
+    let mut live_backed_pages: Vec<(u64, u32, u64, bool)> = Vec::new();
 
     for p in pages {
         let off = p
@@ -351,16 +367,23 @@ pub fn restore_guest_mem(
                         "backed span exceeds region bytes",
                     ));
                 }
-                if *writable {
-                    saw_rw[hp] = true;
+                if live_regions.is_some() {
+                    is_live_backed[hp] = true;
+                    if off >= null_guard {
+                        live_backed_pages.push((off, *region_idx, *offset, *writable));
+                    }
                 } else {
-                    saw_ro[hp] = true;
-                }
-                if off >= null_guard {
-                    mem.write_bytes(off, &reg.bytes[*offset as usize..end as usize])
-                        .map_err(|_| {
-                            RuntimeSnapshotError::Malformed("write_bytes failed on Backed page")
-                        })?;
+                    if *writable {
+                        saw_rw[hp] = true;
+                    } else {
+                        saw_ro[hp] = true;
+                    }
+                    if off >= null_guard {
+                        mem.write_bytes(off, &reg.bytes[*offset as usize..end as usize])
+                            .map_err(|_| {
+                                RuntimeSnapshotError::Malformed("write_bytes failed on Backed page")
+                            })?;
+                    }
                 }
             }
         }
@@ -375,8 +398,11 @@ pub fn restore_guest_mem(
         }
     }
 
-    // Apply final host-page protections.
+    // Apply final host-page protections on non-live-backed pages first.
     for hp in 0..host_pages {
+        if is_live_backed[hp] {
+            continue;
+        }
         let off = (hp as u64) * host_page;
         if off < null_guard {
             final_prots[hp] = PageProt::None;
@@ -390,6 +416,33 @@ pub fn restore_guest_mem(
         if final_prots[hp] != PageProt::Rw && off + host_page <= mapped_bytes {
             mem.protect(off, host_page, final_prots[hp])
                 .map_err(|_| RuntimeSnapshotError::Malformed("protect failed on restored page"))?;
+        }
+    }
+
+    // Re-alias contiguous `PageSnapState::Backed` runs onto live `RuntimeSharedRegion`s.
+    if let Some(live) = live_regions {
+        live_backed_pages.sort_by_key(|x| x.0);
+        let mut runs: Vec<(u64, u32, u64, u64, bool)> = Vec::new();
+        for (win_off, ridx, roff, writable) in live_backed_pages {
+            if let Some(last) = runs.last_mut() {
+                if last.0 + last.3 == win_off
+                    && last.1 == ridx
+                    && last.2 + last.3 == roff
+                    && last.4 == writable
+                {
+                    last.3 += page;
+                    continue;
+                }
+            }
+            runs.push((win_off, ridx, roff, page, writable));
+        }
+        for (win_off, ridx, roff, len, writable) in runs {
+            let reg = live
+                .get(ridx as usize)
+                .ok_or(RuntimeSnapshotError::Malformed("live region_idx OOB"))?;
+            let backing: Arc<dyn SharedBacking> = Arc::clone(reg) as Arc<dyn SharedBacking>;
+            mem.map_region(win_off, roff, len, writable, backing)
+                .map_err(|_| RuntimeSnapshotError::Malformed("map_region failed on thaw"))?;
         }
     }
 
@@ -445,6 +498,70 @@ pub fn restore_budget_tree(
         .map_err(RuntimeSnapshotError::BudgetRefused)
 }
 
+/// Validate R4 cut-closure and durability preconditions before encoding a durable snapshot:
+/// - refuses if any domain in the cut holds a live non-durable `cap_id::BLOCKING` handle;
+/// - refuses if any `SharedRegion` in the cut has `outside_writers()` (`OutsideWriters`);
+/// - refuses if any `SharedRegion` in the cut has an external `Arc` holder outside the cut
+///   (`HolderOutsideCut`, Invariant 14 R4).
+pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotError> {
+    let mut regions: BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)> = BTreeMap::new();
+    let mut stack: Vec<Arc<DomainWorld>> = Vec::new();
+
+    let inspect_one = |w: &DomainWorld,
+                       regs: &mut BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)>,
+                       children_out: &mut Vec<Arc<DomainWorld>>|
+     -> Result<(), RuntimeSnapshotError> {
+        let pb = w.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+        if pb.has_blocking_handle() {
+            return Err(RuntimeSnapshotError::NonDurable("live Blocking handle"));
+        }
+        for (_, entry) in pb.caps.live() {
+            match &entry.kind {
+                CapKind::SharedRegion(r) | CapKind::RegionPost { region: r, .. } => {
+                    if r.outside_writers() {
+                        return Err(RuntimeSnapshotError::NonDurable(
+                            "SharedRegion has outside writers",
+                        ));
+                    }
+                    let e = regs
+                        .entry(r.region_id())
+                        .or_insert_with(|| (Arc::clone(r), 0));
+                    e.1 += 1;
+                }
+                _ => {}
+            }
+        }
+        if let Some(mem) = w.guest_mem_arc() {
+            let page = mem.page_size().max(1);
+            for run in mem.backed_runs() {
+                let npages = (run.len / page) as usize;
+                if let Some(e) = regs.get_mut(&run.region_id) {
+                    e.1 += npages;
+                }
+            }
+        }
+        for c in &pb.owned_children {
+            children_out.push(Arc::clone(c));
+        }
+        Ok(())
+    };
+
+    inspect_one(world, &mut regions, &mut stack)?;
+    while let Some(child) = stack.pop() {
+        inspect_one(&child, &mut regions, &mut stack)?;
+    }
+
+    for (reg, cut_refs) in regions.values() {
+        // `+ 1` accounts for our own temporary `Arc` stored inside `regions`.
+        if Arc::strong_count(reg) > cut_refs + 1 {
+            return Err(RuntimeSnapshotError::NonDurable(
+                "SharedRegion held outside snapshot cut",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Capture a quiesced durable [`DomainWorld`] into canonical `FORMAT_VERSION = 56` wire bytes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_domain_artifact(
@@ -457,7 +574,93 @@ pub(crate) fn capture_domain_artifact(
     twins: Vec<TwinSnap>,
 ) -> RuntimeArtifact {
     let shadow = world.domain.shadow_arena();
-    let backed = world.backed_mappings_snapshot();
+    let (mut regions, mut pipes) = world.snapshot_cut_resources();
+    let mut region_id_to_idx: BTreeMap<u64, u32> = BTreeMap::new();
+    for (idx, r) in regions.iter().enumerate() {
+        region_id_to_idx.insert(r.id, idx as u32);
+    }
+    let mut pipe_id_to_idx: BTreeMap<u64, u32> = BTreeMap::new();
+    for (idx, p) in pipes.iter().enumerate() {
+        pipe_id_to_idx.insert(p.id, idx as u32);
+    }
+
+    // Snapshot durable powerbox handles, collecting any live `RuntimeSharedRegion`s & `PipeState`s.
+    let handles: Vec<DurableHandleSnap> = {
+        let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (_, entry) in pb.caps.live() {
+            let kind = match &entry.kind {
+                CapKind::AddressSpace { base, size } => DurableHandleKind::AddressSpace {
+                    base: *base,
+                    size: *size,
+                },
+                CapKind::SharedRegion(r) => {
+                    let ridx = *region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
+                        let idx = regions.len() as u32;
+                        regions.push(RegionSnap {
+                            id: r.region_id(),
+                            bytes: r.snapshot_bytes(),
+                        });
+                        idx
+                    });
+                    DurableHandleKind::SharedRegion { region_idx: ridx }
+                }
+                CapKind::RegionPost { region, off, badge } => {
+                    let ridx = *region_id_to_idx
+                        .entry(region.region_id())
+                        .or_insert_with(|| {
+                            let idx = regions.len() as u32;
+                            regions.push(RegionSnap {
+                                id: region.region_id(),
+                                bytes: region.snapshot_bytes(),
+                            });
+                            idx
+                        });
+                    DurableHandleKind::RegionPost {
+                        region_idx: ridx,
+                        off: *off,
+                        badge: *badge,
+                    }
+                }
+                CapKind::FreezeAuthority => DurableHandleKind::FreezeAuthority,
+                CapKind::Budget(bid) => DurableHandleKind::Budget { budget_id: bid.0 },
+                CapKind::PipeEnd { pipe, is_write } => {
+                    let pidx = *pipe_id_to_idx.entry(pipe.id).or_insert_with(|| {
+                        let idx = pipes.len() as u32;
+                        pipes.push(pipe.snapshot());
+                        idx
+                    });
+                    DurableHandleKind::PipeEnd {
+                        pipe_idx: pidx,
+                        is_write: *is_write,
+                    }
+                }
+                _ => continue,
+            };
+            out.push(DurableHandleSnap {
+                name: entry.label.clone(),
+                kind,
+            });
+        }
+        out
+    };
+
+    let mut backed = world.backed_mappings_snapshot();
+    if let Some(mem) = world.guest_mem_arc() {
+        let snap_page = PAGE as u64;
+        for run in mem.backed_runs() {
+            if let Some(&ridx) = region_id_to_idx.get(&run.region_id) {
+                backed.push(BackedMapping {
+                    start_page: run.win_start / snap_page,
+                    num_pages: run.len / snap_page,
+                    region_idx: ridx,
+                    region_offset: run.region_off,
+                    writable: run.writable,
+                });
+            }
+        }
+    }
+
     let (mapped_bytes, pages, reserved_log2, root_sp) = match world.guest_mem_arc() {
         Some(mem) => {
             let (m, p) = snapshot_guest_mem(mem.as_ref(), &backed);
@@ -468,7 +671,6 @@ pub(crate) fn capture_domain_artifact(
         None => (0, Vec::new(), 0, 0),
     };
     let budgets = snapshot_budget_tree(&world.budgets);
-    let (regions, pipes) = world.snapshot_cut_resources();
     RuntimeArtifact {
         module_digest: world.module_digest.unwrap_or([0u8; 32]),
         reserved_log2,
@@ -476,6 +678,7 @@ pub(crate) fn capture_domain_artifact(
         shadow,
         root_sp,
         root_tls,
+        attestation: world.domain.attestation().packed(),
         pages,
         threads,
         fibers,
@@ -485,6 +688,7 @@ pub(crate) fn capture_domain_artifact(
         pipes,
         detached_children,
         twins,
+        handles,
     }
 }
 

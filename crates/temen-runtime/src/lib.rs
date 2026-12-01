@@ -20,6 +20,7 @@ pub mod driver;
 pub mod durable;
 pub mod mem;
 pub mod powerbox;
+pub mod region;
 pub mod std_caps;
 
 use std::sync::Arc;
@@ -38,10 +39,13 @@ pub use driver::{CoopPump, DomainSession, DomainWorld, PumpStep, RunOutput};
 pub use durable::{module_digest, thaw, thaw_with_args, BackedMapping};
 pub use mem::BytecodeMem;
 pub use powerbox::{GrantKind, InitialGrant, OfferPolicy, Runtime};
+pub use region::{BlockingState, PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
 pub use std_caps::{CapRouter, StdPowerbox};
 pub use temen_kernel;
-pub use temen_kernel::{GuestMem, PageProt, PageRun};
-pub use temen_snapshot::runtime::{RuntimeArtifact, RuntimeSnapshotError};
+pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
+pub use temen_snapshot::runtime::{
+    DurableHandleKind, DurableHandleSnap, RuntimeArtifact, RuntimeSnapshotError,
+};
 
 /// Closed set of execution engines (Decision 5).
 #[derive(Clone)]

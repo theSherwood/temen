@@ -200,8 +200,8 @@ impl CapHandler for PageMapSetupCap {
     ) -> CapOutcome {
         let mem = mem.expect("guest memory present");
         if op == 0 && self.freeze_now.swap(false, Ordering::AcqRel) {
-            // Grow from 128 KiB -> 192 KiB and write into the grown region (0x20000).
-            mem.grow(196_608).expect("grow to 192 KiB");
+            // Grow from 128 KiB -> 256 KiB (0x40000) and write into the grown region (0x20000).
+            mem.grow(262_144).expect("grow to 256 KiB");
             mem.write_bytes(0x20000, b"GROWN_OK").expect("write grown");
             // 16 KiB-aligned RO page [0x10000, 0x14000) (safe on both 4 KiB Linux/Win and 16 KiB macOS).
             mem.write_bytes(0x10000, b"READONLY")
@@ -218,7 +218,7 @@ impl CapHandler for PageMapSetupCap {
         }
         if op == 1 && self.check_after_thaw {
             // Verify grown window extent & contents.
-            assert_eq!(mem.window_size(), 196_608, "grown extent restored");
+            assert_eq!(mem.window_size(), 262_144, "grown extent restored");
             let mut buf = [0u8; 8];
             mem.read_bytes(0x20000, &mut buf).expect("read grown");
             assert_eq!(&buf, b"GROWN_OK");
@@ -266,7 +266,7 @@ block 0 () {
         let setup_cb = Arc::clone(&setup);
         let cfg = RunConfig {
             mode: src_mode,
-            reserved_size_log2: Some(18), // 256 KiB reservation so grow(192 KiB) fits
+            reserved_size_log2: Some(18), // 256 KiB reservation so grow(256 KiB) fits
             module_digest: Some(digest),
             caps: setup,
             on_domain_created: Some(Arc::new(move |_id, ctl| {
@@ -281,25 +281,28 @@ block 0 () {
                 .expect("expected snapshot after PageMap freeze"),
         )
         .expect("decode v56 artifact");
-        assert_eq!(art.mapped_bytes, 196_608, "{src_label}: mapped_bytes");
+        assert_eq!(art.mapped_bytes, 262_144, "{src_label}: mapped_bytes");
 
-        // Also inject a cut `SharedRegion` + `Backed` page at 0x18000 (page index 24) to verify
-        // Backed page restoration on thaw (`#2628` / `#2533`).
-        let mut reg_bytes = vec![0u8; 4096];
+        // Also inject a 64 KiB cut `SharedRegion` + `Backed` run at 0x30000 (pages 48..64,
+        // 64 KiB-aligned for Linux 4K, macOS 16K, and Windows 64K `MapViewOfFile3` granularity)
+        // to verify live Backed region restoration on thaw (`#2628` / `#2533`).
+        let mut reg_bytes = vec![0u8; 65_536];
         reg_bytes[..9].copy_from_slice(b"BACKED_OK");
         art.regions.push(RegionSnap {
             id: 7,
             bytes: reg_bytes,
         });
-        art.pages.retain(|p| p.page_idx != 24);
-        art.pages.push(temen_snapshot::runtime::PageSnap {
-            page_idx: 24,
-            state: temen_snapshot::runtime::PageSnapState::Backed {
-                region_idx: 0,
-                offset: 0,
-                writable: true,
-            },
-        });
+        art.pages.retain(|p| !(48..64).contains(&p.page_idx));
+        for i in 0..16u64 {
+            art.pages.push(temen_snapshot::runtime::PageSnap {
+                page_idx: 48 + i,
+                state: temen_snapshot::runtime::PageSnapState::Backed {
+                    region_idx: 0,
+                    offset: i * 4096,
+                    writable: true,
+                },
+            });
+        }
         art.pages.sort_by_key(|p| p.page_idx);
         let bytes = encode_runtime_artifact(&art);
 
@@ -325,7 +328,7 @@ block 0 () {
             );
             let mem = thawed.memory.expect("thawed memory");
             let mut backed_buf = [0u8; 9];
-            mem.read_bytes(24 * 4096, &mut backed_buf)
+            mem.read_bytes(48 * 4096, &mut backed_buf)
                 .expect("read backed page");
             assert_eq!(&backed_buf, b"BACKED_OK", "{src_label} -> {dst_label}");
         }

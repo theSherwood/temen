@@ -18,15 +18,19 @@ use temen_ir::{
     GRANT_SERVE_LIVE_TAG, SPAWN_REC_LEN,
 };
 use temen_kernel::{
-    BudgetId, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, Domain,
-    DomainId, FuelCell, GuestMem, LaneGuard, LateHooks, Limits, MemSpaceId, ServeQueue, SvcReply,
-    SvcReplySlot, SvcRequest, Trap, WaitIndex, WaitKey, WaitableId, WaiterSpec, WakeReason,
+    Attestation, BudgetId, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind,
+    Domain, DomainId, FuelCell, GuestMem, HostMemCaps, LaneGuard, LateHooks, Limits, MemSpaceId,
+    PageProt, ServeQueue, SharedBacking, SvcReply, SvcReplySlot, SvcRequest, Trap, WaitIndex,
+    WaitKey, WaitableId, WaiterSpec, WakeReason,
 };
 
 use crate::driver::{
     run_inline_func, spawn_child_domain, DomainImage, DomainWorld, InlineOutcome, InlineParkKind,
 };
 use crate::mem::BytecodeMem;
+#[cfg(not(target_family = "wasm"))]
+use crate::region::BlockingJob;
+use crate::region::{BlockingState, PipeState, RuntimeSharedRegion, DEFAULT_PIPE_CAP};
 use crate::{
     compile_bytecode, BuildError, CapResult, CloneDomainPlan, Engine, ExecImageSource,
     ReplaceImagePlan, RunConfig, RunMode, SpawnProcessPlan,
@@ -40,7 +44,8 @@ pub const MAX_GRANT_NAME: usize = 256;
 const IFACE_ID_BASE: u32 = 1000;
 
 /// High-bit namespace reserved for `temen-runtime`-owned waitables (`ChildExit`, `ServeInbox`,
-/// `ServeReply`, `FutexEq`) so they cannot collide with embedder `CapHandler` `WaitableId`s.
+/// `ServeReply`, `FutexEq`, `BlockingJob`, `Pipe`) so they cannot collide with embedder
+/// `CapHandler` `WaitableId`s.
 const RUNTIME_WAITABLE_BASE: u64 = 1u64 << 62;
 
 /// Concurrency admission policy for an animated library offer (`OFFER_TRANSPORT.md`, D58/7.4).
@@ -72,6 +77,21 @@ pub enum GrantKind {
     Module(Engine),
     /// Explicit budget handle (`cap_id::BUDGET`).
     Budget(BudgetId),
+    /// Linear-memory address-space authority (`cap_id::ADDRESS_SPACE`), optionally attenuated to
+    /// `[base, base + size)`. Whole-window grant is `{ base: 0, size: u64::MAX }`.
+    AddressSpace { base: u64, size: u64 },
+    /// §13 shared-memory region (`cap_id::SHARED_REGION`).
+    SharedRegion(Arc<RuntimeSharedRegion>),
+    /// §13 region-post doorbell (`cap_id::SHARED_REGION`, op 7 `signal` / op 5 `close`).
+    RegionPost {
+        region: Arc<RuntimeSharedRegion>,
+        off: u32,
+        badge: u64,
+    },
+    /// Attenuating freeze authority (`cap_id::FREEZE_AUTHORITY`, Invariant 14 R1).
+    FreezeAuthority,
+    /// Test-only offloaded blocking capability (`cap_id::BLOCKING`, explicitly non-durable).
+    Blocking(Arc<BlockingState>),
     /// Stateless pure guest offer (`OFFER_TRANSPORT.md` row 1): fresh empty world per call.
     PureOffer { engine: Engine, export_idx: u32 },
     /// Stateful animated library offer (`OFFER_TRANSPORT.md` row 2): persistent `DomainWorld`,
@@ -142,6 +162,22 @@ pub enum CapKind {
     ModuleLoader,
     Module(Engine),
     Budget(BudgetId),
+    AddressSpace {
+        base: u64,
+        size: u64,
+    },
+    SharedRegion(Arc<RuntimeSharedRegion>),
+    RegionPost {
+        region: Arc<RuntimeSharedRegion>,
+        off: u32,
+        badge: u64,
+    },
+    FreezeAuthority,
+    Blocking(Arc<BlockingState>),
+    PipeEnd {
+        pipe: Arc<PipeState>,
+        is_write: bool,
+    },
     PureOffer(Arc<PureOffer>),
     AnimatedOffer(Arc<AnimatedProvider>),
     LiveOffer(Arc<LiveOffer>),
@@ -184,6 +220,10 @@ pub(crate) enum WaitCheck {
     ChildExit(Arc<Domain>),
     ServeInbox(Arc<ServeQueue>),
     ServeReply(Arc<SvcReplySlot>),
+    #[cfg(not(target_family = "wasm"))]
+    BlockingJob(Arc<BlockingJob>),
+    PipeReadable(Arc<PipeState>),
+    PipeWritable(Arc<PipeState>),
     FutexEq {
         world: Arc<DomainWorld>,
         addr: u64,
@@ -198,6 +238,14 @@ impl WaitCheck {
             WaitCheck::ChildExit(dom) => dom.terminal_exit().is_none(),
             WaitCheck::ServeInbox(q) => q.should_wait_inbox(),
             WaitCheck::ServeReply(slot) => slot.is_pending(),
+            #[cfg(not(target_family = "wasm"))]
+            WaitCheck::BlockingJob(job) => job
+                .result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            WaitCheck::PipeReadable(p) => p.still_waiting_readable(),
+            WaitCheck::PipeWritable(p) => p.still_waiting_writable(),
             WaitCheck::FutexEq {
                 world,
                 addr,
@@ -226,6 +274,11 @@ impl IfaceInterner {
         self.by_key.insert(key, id);
         id
     }
+
+    fn ops_for_id(&self, id: u32) -> Option<&[(String, FuncType)]> {
+        let idx = id.checked_sub(IFACE_ID_BASE)? as usize;
+        self.by_id.get(idx).map(Vec::as_slice)
+    }
 }
 
 /// Structural interface coverage check (`req` covered by `prov`?): returns the op-index remap
@@ -244,6 +297,7 @@ pub fn coverage_remap(req: &[(String, FuncType)], prov: &[(String, FuncType)]) -
 /// Shared multi-domain runtime backing a root domain and all its spawned children / providers.
 pub struct Runtime {
     pub budgets: Arc<BudgetTree>,
+    pub host_caps: Arc<HostMemCaps>,
     pub waits: Arc<WaitIndex>,
     pub mode: RunMode,
     pub external_wake: bool,
@@ -253,12 +307,17 @@ pub struct Runtime {
     next_pid: AtomicU32,
     next_waitable: AtomicU64,
     next_mem_space: AtomicU64,
+    next_pipe_id: AtomicU64,
+    in_flight_offloads: std::sync::atomic::AtomicUsize,
     pub(crate) coop_inbox: Mutex<VecDeque<CoopSpawn>>,
     coop_doorbell: Arc<(Mutex<u64>, Condvar)>,
     wait_checks: Mutex<HashMap<WaitKey, WaitCheck>>,
     #[cfg(not(target_family = "wasm"))]
     process_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
+
+static GLOBAL_REGION_ID: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_SHARED_MEM_SPACE: AtomicU64 = AtomicU64::new(1u64 << 48);
 
 impl Runtime {
     pub fn new(limits: Limits, mode: RunMode) -> Arc<Runtime> {
@@ -302,6 +361,7 @@ impl Runtime {
         let waits = Arc::new(WaitIndex::new(Some(on_wake)));
         Arc::new(Runtime {
             budgets,
+            host_caps: Arc::new(HostMemCaps::default()),
             waits,
             mode,
             external_wake,
@@ -311,12 +371,32 @@ impl Runtime {
             next_pid: AtomicU32::new(2),
             next_waitable: AtomicU64::new(RUNTIME_WAITABLE_BASE),
             next_mem_space: AtomicU64::new(1),
+            next_pipe_id: AtomicU64::new(1),
+            in_flight_offloads: std::sync::atomic::AtomicUsize::new(0),
             coop_inbox: Mutex::new(VecDeque::new()),
             coop_doorbell,
             wait_checks: Mutex::new(HashMap::new()),
             #[cfg(not(target_family = "wasm"))]
             process_threads: Mutex::new(Vec::new()),
         })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn begin_offload(&self) {
+        self.in_flight_offloads.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn end_offload(&self) {
+        self.in_flight_offloads.fetch_sub(1, Ordering::AcqRel);
+        let (lock, cv) = &*self.coop_doorbell;
+        let mut gen = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *gen = gen.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    pub(crate) fn has_in_flight_offloads(&self) -> bool {
+        self.in_flight_offloads.load(Ordering::Acquire) > 0
     }
 
     /// Snapshot the current cooperative doorbell generation before checking runnable/parked state.
@@ -421,6 +501,34 @@ impl Runtime {
         MemSpaceId(self.next_mem_space.fetch_add(1, Ordering::Relaxed))
     }
 
+    /// Allocate a process-global monotonic `SharedRegion` ID so embedder-minted regions never
+    /// collide with guest-minted regions across runtimes (R4 cut-closure + durable codec).
+    pub fn alloc_region_id(&self) -> u64 {
+        GLOBAL_REGION_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Allocate a process-global monotonic `MemSpaceId` for a `SharedRegion` (high bit space
+    /// `>= 2^48`, disjoint from per-runtime domain `MemSpaceId`s).
+    pub fn alloc_shared_mem_space(&self) -> MemSpaceId {
+        MemSpaceId(GLOBAL_SHARED_MEM_SPACE.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn alloc_pipe_id(&self) -> u64 {
+        self.next_pipe_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Allocate a fresh embedder-supplied §13 `SharedRegion` registered with a unique `region_id`
+    /// and canonical `MemSpaceId`.
+    pub fn alloc_shared_region(
+        &self,
+        len: u64,
+        outside_writers: bool,
+    ) -> Result<Arc<RuntimeSharedRegion>, i64> {
+        let rid = self.alloc_region_id();
+        let space = self.alloc_shared_mem_space();
+        RuntimeSharedRegion::try_new_embedder(len, rid, space, outside_writers)
+    }
+
     pub fn register_domain(&self, dom: &Arc<Domain>) {
         self.domains
             .lock()
@@ -440,6 +548,14 @@ impl Runtime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .intern(ops)
+    }
+
+    pub fn iface_ops(&self, id: u32) -> Option<Vec<(String, FuncType)>> {
+        self.ifaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ops_for_id(id)
+            .map(<[(String, FuncType)]>::to_vec)
     }
 
     pub(crate) fn register_wait_check(&self, key: WaitKey, check: WaitCheck) {
@@ -513,6 +629,20 @@ impl Powerbox {
         Ok(handle)
     }
 
+    /// True if this domain currently holds a live `cap_id::FREEZE_AUTHORITY` grant (Invariant 14 R1).
+    pub fn holds_freeze_authority(&self) -> bool {
+        self.caps
+            .live()
+            .any(|(_, e)| matches!(e.kind, CapKind::FreezeAuthority))
+    }
+
+    /// True if this domain holds any live non-durable `cap_id::BLOCKING` handle.
+    pub fn has_blocking_handle(&self) -> bool {
+        self.caps
+            .live()
+            .any(|(_, e)| matches!(e.kind, CapKind::Blocking(_)))
+    }
+
     /// Auto-bind all declared module `imports` from named grants or vtable-equipped host
     /// capabilities already in this powerbox. Returns `Err(unbound_name)` if any
     /// `ImportMode::Required` import lacks a covering grant.
@@ -546,6 +676,25 @@ impl Powerbox {
                             bound = Some((h, vec![op_idx as u32]));
                             break;
                         }
+                    }
+                }
+            }
+            // 3. Built-in `AddressSpace` named imports (`vm_map`/`vm_unmap`/`vm_protect`/`vm_page_size`).
+            if bound.is_none() {
+                let addr_op = match im.name.as_str() {
+                    "vm_map" => Some(0u32),
+                    "vm_unmap" => Some(1u32),
+                    "vm_protect" => Some(2u32),
+                    "vm_page_size" => Some(3u32),
+                    _ => None,
+                };
+                if let Some(op_idx) = addr_op {
+                    if let Some((h, _)) = self
+                        .caps
+                        .iter_live()
+                        .find(|(_, e)| matches!(e.kind, CapKind::AddressSpace { .. }))
+                    {
+                        bound = Some((h, vec![op_idx]));
                     }
                 }
             }
@@ -766,6 +915,38 @@ pub(crate) fn materialize_grant(
             label,
             kind: CapKind::Budget(*bid),
         }),
+        GrantKind::AddressSpace { base, size } => Ok(CapEntry {
+            type_id: cap_id::ADDRESS_SPACE,
+            label,
+            kind: CapKind::AddressSpace {
+                base: *base,
+                size: *size,
+            },
+        }),
+        GrantKind::SharedRegion(reg) => Ok(CapEntry {
+            type_id: cap_id::SHARED_REGION,
+            label,
+            kind: CapKind::SharedRegion(Arc::clone(reg)),
+        }),
+        GrantKind::RegionPost { region, off, badge } => Ok(CapEntry {
+            type_id: cap_id::SHARED_REGION,
+            label,
+            kind: CapKind::RegionPost {
+                region: Arc::clone(region),
+                off: *off,
+                badge: *badge,
+            },
+        }),
+        GrantKind::FreezeAuthority => Ok(CapEntry {
+            type_id: cap_id::FREEZE_AUTHORITY,
+            label,
+            kind: CapKind::FreezeAuthority,
+        }),
+        GrantKind::Blocking(st) => Ok(CapEntry {
+            type_id: cap_id::BLOCKING,
+            label,
+            kind: CapKind::Blocking(Arc::clone(st)),
+        }),
         GrantKind::Host {
             type_id,
             inner_handle,
@@ -952,14 +1133,24 @@ pub(crate) fn dispatch_cap_call(
                 .and_then(|(h, remap)| {
                     let &mapped = remap.get(op_idx)?;
                     let (_, entry) = pb.caps.get_live(*h)?;
-                    Some((entry.clone(), mapped))
+                    Some((*h, entry.clone(), mapped))
                 })
         };
-        let Some((entry, mapped_op)) = binding else {
+        let Some((bound_handle, entry, mapped_op)) = binding else {
             return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
         };
-        return invoke_offer_entry(
-            world, carrier_id, ctx, kind, &entry, mapped_op, args, fuel, tls, parallel,
+        return dispatch_powerbox_entry(
+            world,
+            carrier_id,
+            ctx,
+            kind,
+            bound_handle,
+            &entry,
+            mapped_op,
+            args,
+            fuel,
+            tls,
+            parallel,
         );
     }
 
@@ -1015,7 +1206,13 @@ pub(crate) fn dispatch_cap_call(
         (active, Named::Forged, _) => {
             let is_builtin = matches!(
                 type_id,
-                cap_id::INSTANTIATOR | cap_id::MODULE_LOADER | cap_id::MODULE | cap_id::BUDGET
+                cap_id::INSTANTIATOR
+                    | cap_id::MODULE_LOADER
+                    | cap_id::MODULE
+                    | cap_id::BUDGET
+                    | cap_id::SHARED_REGION
+                    | cap_id::FREEZE_AUTHORITY
+                    | cap_id::BLOCKING
             );
             if active && is_builtin {
                 return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
@@ -1039,6 +1236,18 @@ pub(crate) fn dispatch_cap_call(
 
 // ---- `CAP_SELF_TYPE_ID` reflection & live-callee serving (`svc.poll` / `svc.wait`) -------------
 
+fn val_type_schema_code(t: temen_ir::ValType) -> u8 {
+    match t {
+        temen_ir::ValType::I32 => 0,
+        temen_ir::ValType::I64 => 1,
+        temen_ir::ValType::F32 => 2,
+        temen_ir::ValType::F64 => 3,
+        temen_ir::ValType::Ref => 4,
+        temen_ir::ValType::Cap => 5,
+        temen_ir::ValType::V128 => 6,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_self(
     world: &Arc<DomainWorld>,
@@ -1057,18 +1266,18 @@ fn dispatch_self(
             let count = pb.caps.live().count() as i64;
             CapOutcome::Ready(vec![count])
         }
-        // op 1: `self.get(idx) -> (handle, type_id)`
+        // op 1: `self.get(idx) -> (handle, type_id)` (OOB -> `Trap::Malformed`, matching oracle)
         1 => {
             let idx = *args.first().unwrap_or(&-1);
             if idx < 0 {
-                return CapOutcome::Ready(vec![errno::EINVAL, 0]);
+                return CapOutcome::Trap(Trap::Malformed);
             }
             let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
             let res = if let Some((slot, entry)) = pb.caps.live().nth(idx as usize) {
                 let h = pb.caps.handle(slot);
                 CapOutcome::Ready(vec![i64::from(h), i64::from(entry.type_id)])
             } else {
-                CapOutcome::Ready(vec![errno::EINVAL, 0])
+                CapOutcome::Trap(Trap::Malformed)
             };
             res
         }
@@ -1121,6 +1330,23 @@ fn dispatch_self(
             }
             CapOutcome::Ready(vec![len as i64])
         }
+        // op 4: `self.attest() -> i32` (`tier | window_exposed<<8 | freeze_exposed<<9`)
+        4 => CapOutcome::Ready(vec![i64::from(world.domain.attestation().packed())]),
+        // op 5: `self.provenance(h) -> i32` (`0` = host/builtin, `>=1` = offer domain id, dead/forged -> CapFault)
+        5 => {
+            let h = *args.first().unwrap_or(&0) as i32;
+            let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((_, entry)) = pb.caps.get_live(h) else {
+                return CapOutcome::Trap(Trap::CapFault);
+            };
+            let prov: i64 = match &entry.kind {
+                CapKind::AnimatedOffer(a) => i64::from(a.world.domain.id.0.saturating_add(1)),
+                CapKind::LiveOffer(l) => i64::from(l.target.domain.id.0.saturating_add(1)),
+                CapKind::PureOffer(_) => 1,
+                _ => 0,
+            };
+            CapOutcome::Ready(vec![prov])
+        }
         // op 9: `svc.poll() -> 1 | 0 | -EPIPE`
         9 => match world.serve.try_pop() {
             Ok(Some(req)) => run_serve_request(world, carrier_id, req, fuel, tls, parallel),
@@ -1160,6 +1386,64 @@ fn dispatch_self(
             let total = budget_rem.saturating_add(fuel.remaining);
             CapOutcome::Ready(vec![total.min(i64::MAX as u64) as i64])
         }
+        // op 16: `self.pipe(fds_ptr) -> 0 | -EFAULT | -EMFILE`
+        16 => {
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapOutcome::Ready(vec![errno::EFAULT]);
+            };
+            let fds_ptr = *args.first().unwrap_or(&0) as u64;
+            let pipe_id = world.runtime.alloc_pipe_id();
+            let r_wid = world.runtime.alloc_waitable();
+            let w_wid = world.runtime.alloc_waitable();
+            let pipe = PipeState::new(pipe_id, DEFAULT_PIPE_CAP, r_wid, w_wid);
+            let (r_h, w_h) = {
+                let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(r_h) = pb.insert(
+                    CapEntry {
+                        type_id: cap_id::STREAM,
+                        label: None,
+                        kind: CapKind::PipeEnd {
+                            pipe: Arc::clone(&pipe),
+                            is_write: false,
+                        },
+                    },
+                    None,
+                ) else {
+                    return CapOutcome::Ready(vec![errno::EMFILE]);
+                };
+                let Ok(w_h) = pb.insert(
+                    CapEntry {
+                        type_id: cap_id::STREAM,
+                        label: None,
+                        kind: CapKind::PipeEnd {
+                            pipe: Arc::clone(&pipe),
+                            is_write: true,
+                        },
+                    },
+                    None,
+                ) else {
+                    if let Named::Live(slot) = pb.caps.name(r_h) {
+                        pb.caps.retire(slot);
+                    }
+                    return CapOutcome::Ready(vec![errno::EMFILE]);
+                };
+                (r_h, w_h)
+            };
+            let mut out = [0u8; 8];
+            out[0..4].copy_from_slice(&r_h.to_le_bytes());
+            out[4..8].copy_from_slice(&w_h.to_le_bytes());
+            if mem.write_bytes(fds_ptr, &out).is_err() {
+                let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+                if let Named::Live(slot) = pb.caps.name(r_h) {
+                    pb.caps.retire(slot);
+                }
+                if let Named::Live(slot) = pb.caps.name(w_h) {
+                    pb.caps.retire(slot);
+                }
+                return CapOutcome::Ready(vec![errno::EFAULT]);
+            }
+            CapOutcome::Ready(vec![0])
+        }
         // op 17: `self.list(ptr, cap) -> len | -EFAULT` (packed `{h:i32, tid:u32, len:u32, bytes}`)
         17 => {
             let ptr = *args.first().unwrap_or(&0) as u64;
@@ -1181,6 +1465,38 @@ fn dispatch_self(
                 buf.extend_from_slice(&tid.to_le_bytes());
                 buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
                 buf.extend_from_slice(name.as_bytes());
+            }
+            let len = buf.len() as u64;
+            if len <= cap {
+                let Some(mem) = world.guest_mem_arc() else {
+                    return CapOutcome::Ready(vec![errno::EFAULT]);
+                };
+                if mem.write_bytes(ptr, &buf).is_err() {
+                    return CapOutcome::Ready(vec![errno::EFAULT]);
+                }
+            }
+            CapOutcome::Ready(vec![len as i64])
+        }
+        // op 18: `self.schema(tid, ptr, cap) -> len | -EINVAL | -EFAULT`
+        18 => {
+            let tid = *args.first().unwrap_or(&0) as u32;
+            let ptr = *args.get(1).unwrap_or(&0) as u64;
+            let cap = *args.get(2).unwrap_or(&0) as u64;
+            let Some(ops) = world.runtime.iface_ops(tid) else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let mut buf = Vec::new();
+            for (name, sig) in &ops {
+                buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(&(sig.params.len() as u32).to_le_bytes());
+                for &p in &sig.params {
+                    buf.push(val_type_schema_code(p));
+                }
+                buf.extend_from_slice(&(sig.results.len() as u32).to_le_bytes());
+                for &r in &sig.results {
+                    buf.push(val_type_schema_code(r));
+                }
             }
             let len = buf.len() as u64;
             if len <= cap {
@@ -1222,7 +1538,7 @@ fn dispatch_self(
                         let entry = pb.caps.get(slot).unwrap();
                         i64::from(entry_covers_ops(entry, &req_ops).is_some())
                     }
-                    Named::Spent | Named::Forged => 0,
+                    Named::Spent | Named::Forged => errno::EBADF,
                 };
                 CapOutcome::Ready(vec![covers])
             }
@@ -1378,6 +1694,22 @@ fn dispatch_powerbox_entry(
         CapKind::ModuleLoader => CapResult::Kernel(dispatch_module_loader(world, op, args)),
         CapKind::Module(engine) => CapResult::Kernel(dispatch_module_cap(engine, op)),
         CapKind::Budget(bid) => CapResult::Kernel(dispatch_budget(world, handle, *bid, op, args)),
+        CapKind::AddressSpace { base, size } => {
+            CapResult::Kernel(dispatch_address_space(world, *base, *size, op, args))
+        }
+        CapKind::SharedRegion(reg) => {
+            CapResult::Kernel(dispatch_shared_region(world, handle, reg, op, args))
+        }
+        CapKind::RegionPost { region, off, badge } => CapResult::Kernel(dispatch_region_post(
+            world, handle, region, *off, *badge, op,
+        )),
+        CapKind::FreezeAuthority => CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL])),
+        CapKind::Blocking(st) => {
+            CapResult::Kernel(dispatch_blocking(world, ctx, handle, st, op, args))
+        }
+        CapKind::PipeEnd { pipe, is_write } => {
+            CapResult::Kernel(dispatch_pipe_end(world, handle, pipe, *is_write, op, args))
+        }
         CapKind::Host {
             type_id,
             inner_handle,
@@ -1399,6 +1731,477 @@ fn dispatch_powerbox_entry(
                 world, carrier_id, ctx, kind, entry, op, args, fuel, tls, parallel,
             )
         }
+    }
+}
+
+// ---- `AddressSpace` (cap_id 5), `SharedRegion` / `RegionPost` (cap_id 4), `Blocking` (10), `Pipe` -
+
+fn decode_as_prot(bits: i64) -> Option<PageProt> {
+    match bits {
+        0 => Some(PageProt::None),
+        1 => Some(PageProt::Ro),
+        2 | 3 => Some(PageProt::Rw),
+        _ => None,
+    }
+}
+
+fn confine_subrange(base: u64, size: u64, off: u64, len: u64) -> Option<u64> {
+    let end = off.checked_add(len)?;
+    if end > size {
+        return None;
+    }
+    base.checked_add(off)
+}
+
+fn dispatch_address_space(
+    world: &Arc<DomainWorld>,
+    base: u64,
+    size: u64,
+    op: u32,
+    args: &[i64],
+) -> CapOutcome {
+    match op {
+        // op 0: `map(off, len, prot) -> 0 | -errno`
+        0 => {
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let off = *args.first().unwrap_or(&0) as u64;
+            let len = *args.get(1).unwrap_or(&0) as u64;
+            let Some(prot) = decode_as_prot(*args.get(2).unwrap_or(&3)) else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let Some(at) = confine_subrange(base, size, off, len) else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            match mem.map_anon(at, len, prot) {
+                Ok(()) => CapOutcome::Ready(vec![0]),
+                Err(e) => CapOutcome::Ready(vec![e]),
+            }
+        }
+        // op 1: `unmap(off, len) -> 0 | -errno`
+        1 => {
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let off = *args.first().unwrap_or(&0) as u64;
+            let len = *args.get(1).unwrap_or(&0) as u64;
+            let Some(at) = confine_subrange(base, size, off, len) else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            match mem.unmap_range(at, len) {
+                Ok(()) => CapOutcome::Ready(vec![0]),
+                Err(e) => CapOutcome::Ready(vec![e]),
+            }
+        }
+        // op 2: `protect(off, len, prot) -> 0 | -errno`
+        2 => {
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let off = *args.first().unwrap_or(&0) as u64;
+            let len = *args.get(1).unwrap_or(&0) as u64;
+            let Some(prot) = decode_as_prot(*args.get(2).unwrap_or(&0)) else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let Some(at) = confine_subrange(base, size, off, len) else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            match mem.protect_range(at, len, prot) {
+                Ok(()) => CapOutcome::Ready(vec![0]),
+                Err(e) => CapOutcome::Ready(vec![e]),
+            }
+        }
+        // op 3: `page_size() -> i64`
+        3 => {
+            let ps = world
+                .guest_mem_arc()
+                .map_or_else(temen_mem::host_page_size, |m| m.page_size());
+            CapOutcome::Ready(vec![ps as i64])
+        }
+        // op 4: `sub(off, size_log2) -> handle | -EINVAL | -EMFILE`
+        4 => {
+            let off = *args.first().unwrap_or(&0) as u64;
+            let log2 = *args.get(1).unwrap_or(&-1);
+            if !(0..64).contains(&log2) {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            }
+            let child_size = 1u64 << (log2 as u32);
+            if child_size > size || (off & (child_size - 1)) != 0 {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            }
+            let Some(new_base) = confine_subrange(base, size, off, child_size) else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = CapEntry {
+                type_id: cap_id::ADDRESS_SPACE,
+                label: None,
+                kind: CapKind::AddressSpace {
+                    base: new_base,
+                    size: child_size,
+                },
+            };
+            match pb.insert(entry, None) {
+                Ok(h) => CapOutcome::Ready(vec![i64::from(h)]),
+                Err(e) => CapOutcome::Ready(vec![e]),
+            }
+        }
+        // op 5: `create_region(len) -> handle | -EINVAL | -ENOMEM | -EMFILE`
+        5 => {
+            let len_i64 = *args.first().unwrap_or(&0);
+            if len_i64 <= 0 {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            }
+            let rid = world.runtime.alloc_region_id();
+            let space = world.runtime.alloc_shared_mem_space();
+            let reg = match RuntimeSharedRegion::try_mint_charged(
+                len_i64 as u64,
+                rid,
+                space,
+                &world.budgets,
+                world.domain.budget,
+                &world.runtime.host_caps,
+            ) {
+                Ok(r) => r,
+                Err(e) => return CapOutcome::Ready(vec![e]),
+            };
+            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = CapEntry {
+                type_id: cap_id::SHARED_REGION,
+                label: None,
+                kind: CapKind::SharedRegion(reg),
+            };
+            match pb.insert(entry, None) {
+                Ok(h) => CapOutcome::Ready(vec![i64::from(h)]),
+                Err(e) => CapOutcome::Ready(vec![e]),
+            }
+        }
+        _ => CapOutcome::Ready(vec![errno::EINVAL]),
+    }
+}
+
+fn dispatch_shared_region(
+    world: &Arc<DomainWorld>,
+    handle: i32,
+    region: &Arc<RuntimeSharedRegion>,
+    op: u32,
+    args: &[i64],
+) -> CapOutcome {
+    match op {
+        // op 0: `map(win_off, region_off, len, prot) -> 0 | -errno`
+        0 => {
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let win_off = *args.first().unwrap_or(&0) as u64;
+            let region_off = *args.get(1).unwrap_or(&0) as u64;
+            let len = *args.get(2).unwrap_or(&0) as u64;
+            let prot = *args.get(3).unwrap_or(&0) as i32;
+            const PROT_READ: i32 = 1;
+            const PROT_WRITE: i32 = 2;
+            if (prot & PROT_READ) == 0 || (prot & !(PROT_READ | PROT_WRITE)) != 0 {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            }
+            let writable = (prot & PROT_WRITE) != 0;
+            let backing: Arc<dyn SharedBacking> = Arc::clone(region) as Arc<dyn SharedBacking>;
+            match mem.map_region(win_off, region_off, len, writable, backing) {
+                Ok(()) => CapOutcome::Ready(vec![0]),
+                Err(e) => CapOutcome::Ready(vec![e]),
+            }
+        }
+        // op 1: `unmap(win_off, len) -> 0 | -errno`
+        1 => {
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let win_off = *args.first().unwrap_or(&0) as u64;
+            let len = *args.get(1).unwrap_or(&0) as u64;
+            match mem.unmap_range(win_off, len) {
+                Ok(()) => CapOutcome::Ready(vec![0]),
+                Err(e) => CapOutcome::Ready(vec![e]),
+            }
+        }
+        // op 2: `len() -> i64`
+        2 => CapOutcome::Ready(vec![region.len() as i64]),
+        // op 3: `page_size() -> i64` (shared-region mapping granularity)
+        3 => {
+            let gran = world
+                .guest_mem_arc()
+                .map_or_else(temen_mem::host_region_granularity, |m| m.region_page_size());
+            CapOutcome::Ready(vec![gran as i64])
+        }
+        // op 5: `close() -> 0 | -EBUSY`
+        5 => {
+            if world
+                .guest_mem_arc()
+                .is_some_and(|m| m.maps_region(region.region_id()))
+            {
+                return CapOutcome::Ready(vec![errno::EBUSY]);
+            }
+            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            if let Named::Live(slot) = pb.caps.name(handle) {
+                pb.caps.retire(slot);
+            }
+            CapOutcome::Ready(vec![0])
+        }
+        // op 6: `post(off, badge) -> handle | -EINVAL | -EMFILE`
+        6 => {
+            let off = *args.first().unwrap_or(&0) as u64;
+            let badge = *args.get(1).unwrap_or(&0) as u64;
+            if badge == 0 || !region.post_fits(off) {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            }
+            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = CapEntry {
+                type_id: cap_id::SHARED_REGION,
+                label: None,
+                kind: CapKind::RegionPost {
+                    region: Arc::clone(region),
+                    off: off as u32,
+                    badge,
+                },
+            };
+            match pb.insert(entry, None) {
+                Ok(h) => CapOutcome::Ready(vec![i64::from(h)]),
+                Err(e) => CapOutcome::Ready(vec![e]),
+            }
+        }
+        // op 4 retired (#1511) & unknown ops -> -EINVAL
+        _ => CapOutcome::Ready(vec![errno::EINVAL]),
+    }
+}
+
+fn dispatch_region_post(
+    world: &Arc<DomainWorld>,
+    handle: i32,
+    region: &Arc<RuntimeSharedRegion>,
+    off: u32,
+    badge: u64,
+    op: u32,
+) -> CapOutcome {
+    match op {
+        // op 7: `signal() -> 0` (atomic OR badge at `off`, atomic +1 seq at `off + 8`, wake futex)
+        7 => {
+            region.atomic_rmw(u64::from(off), 8, 3 /* Or */, badge);
+            region.atomic_rmw(u64::from(off) + 8, 4, 0 /* Add */, 1);
+            world.waits.notify(
+                WaitKey::Futex {
+                    space: region.mem_space(),
+                    offset: u64::from(off) + 8,
+                },
+                u32::MAX,
+                WakeReason::Ready,
+            );
+            CapOutcome::Ready(vec![0])
+        }
+        // op 5: `close() -> 0`
+        5 => {
+            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            if let Named::Live(slot) = pb.caps.name(handle) {
+                pb.caps.retire(slot);
+            }
+            CapOutcome::Ready(vec![0])
+        }
+        _ => CapOutcome::Ready(vec![errno::EINVAL]),
+    }
+}
+
+fn dispatch_blocking(
+    world: &Arc<DomainWorld>,
+    ctx: ContextId,
+    handle: i32,
+    state: &Arc<BlockingState>,
+    op: u32,
+    args: &[i64],
+) -> CapOutcome {
+    if op != 0 {
+        return CapOutcome::Ready(vec![errno::EINVAL]);
+    }
+    // §12.8 4A.7 freeze-landed fail-closed gate: refuse blocking work if a durable freeze is unwinding.
+    if crate::durable::is_window_unwinding(world) {
+        return CapOutcome::Trap(Trap::ThreadFault);
+    }
+    let arg = *args.first().unwrap_or(&0);
+    if state.is_inline() {
+        return CapOutcome::Ready(vec![state.run_work(arg)]);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let key_id = (world.domain.id, ctx, handle);
+        let existing = state
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key_id)
+            .cloned();
+        if let Some(job) = existing {
+            let done = *job.result.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(val) = done {
+                state
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key_id);
+                world
+                    .runtime
+                    .unregister_wait_check(WaitKey::Object(job.waitable));
+                return CapOutcome::Ready(vec![val]);
+            }
+            return CapOutcome::Park {
+                key: WaitKey::Object(job.waitable),
+                deadline: None,
+                interruptible: true,
+            };
+        }
+        let wid = world.runtime.alloc_waitable();
+        let job = Arc::new(BlockingJob {
+            waitable: wid,
+            result: Mutex::new(None),
+        });
+        state
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key_id, Arc::clone(&job));
+        world.runtime.register_wait_check(
+            WaitKey::Object(wid),
+            WaitCheck::BlockingJob(Arc::clone(&job)),
+        );
+        let st_bg = Arc::clone(state);
+        let job_bg = Arc::clone(&job);
+        let waits_bg = Arc::clone(&world.waits);
+        let runtime_bg = Arc::clone(&world.runtime);
+        world.runtime.begin_offload();
+        std::thread::spawn(move || {
+            let res = st_bg.run_work(arg);
+            *job_bg.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            waits_bg.notify(WaitKey::Object(wid), u32::MAX, WakeReason::Ready);
+            runtime_bg.end_offload();
+        });
+        CapOutcome::Park {
+            key: WaitKey::Object(wid),
+            deadline: None,
+            interruptible: true,
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (ctx, handle);
+        CapOutcome::Ready(vec![state.run_work(arg)])
+    }
+}
+
+fn dispatch_pipe_end(
+    world: &Arc<DomainWorld>,
+    handle: i32,
+    pipe: &Arc<PipeState>,
+    is_write: bool,
+    op: u32,
+    args: &[i64],
+) -> CapOutcome {
+    match (is_write, op) {
+        // read(ptr, len) -> n | 0 (EOF) | -EFAULT | Park
+        (false, 0) => {
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapOutcome::Ready(vec![errno::EFAULT]);
+            };
+            let ptr = *args.first().unwrap_or(&0) as u64;
+            let len = (*args.get(1).unwrap_or(&0)).max(0) as usize;
+            if len == 0 {
+                return CapOutcome::Ready(vec![0]);
+            }
+            let mut buf = vec![0u8; len.min(DEFAULT_PIPE_CAP)];
+            match pipe.try_read(&mut buf) {
+                Some(n) => {
+                    if n > 0 {
+                        if mem.write_bytes(ptr, &buf[..n]).is_err() {
+                            return CapOutcome::Ready(vec![errno::EFAULT]);
+                        }
+                        world.waits.notify(
+                            WaitKey::Object(pipe.writable_waitable),
+                            u32::MAX,
+                            WakeReason::Ready,
+                        );
+                    }
+                    CapOutcome::Ready(vec![n as i64])
+                }
+                None => {
+                    let key = WaitKey::Object(pipe.readable_waitable);
+                    world
+                        .runtime
+                        .register_wait_check(key, WaitCheck::PipeReadable(Arc::clone(pipe)));
+                    CapOutcome::Park {
+                        key,
+                        deadline: None,
+                        interruptible: true,
+                    }
+                }
+            }
+        }
+        // write(ptr, len) -> n | -EPIPE | -EFAULT | Park
+        (true, 1) => {
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapOutcome::Ready(vec![errno::EFAULT]);
+            };
+            let ptr = *args.first().unwrap_or(&0) as u64;
+            let len = (*args.get(1).unwrap_or(&0)).max(0) as usize;
+            if len == 0 {
+                return CapOutcome::Ready(vec![0]);
+            }
+            let mut buf = vec![0u8; len.min(DEFAULT_PIPE_CAP)];
+            if mem.read_bytes(ptr, &mut buf).is_err() {
+                return CapOutcome::Ready(vec![errno::EFAULT]);
+            }
+            match pipe.try_write(&buf) {
+                Ok(n) => {
+                    if n > 0 {
+                        world.waits.notify(
+                            WaitKey::Object(pipe.readable_waitable),
+                            u32::MAX,
+                            WakeReason::Ready,
+                        );
+                    }
+                    CapOutcome::Ready(vec![n as i64])
+                }
+                Err(true) => CapOutcome::Ready(vec![errno::EPIPE]),
+                Err(false) => {
+                    let key = WaitKey::Object(pipe.writable_waitable);
+                    world
+                        .runtime
+                        .register_wait_check(key, WaitCheck::PipeWritable(Arc::clone(pipe)));
+                    CapOutcome::Park {
+                        key,
+                        deadline: None,
+                        interruptible: true,
+                    }
+                }
+            }
+        }
+        // close() -> 0
+        (_, 2) => {
+            if is_write {
+                pipe.close_write();
+                world.waits.notify(
+                    WaitKey::Object(pipe.readable_waitable),
+                    u32::MAX,
+                    WakeReason::Ready,
+                );
+            } else {
+                pipe.close_read();
+                world.waits.notify(
+                    WaitKey::Object(pipe.writable_waitable),
+                    u32::MAX,
+                    WakeReason::Ready,
+                );
+            }
+            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            if let Named::Live(slot) = pb.caps.name(handle) {
+                pb.caps.retire(slot);
+            }
+            CapOutcome::Ready(vec![0])
+        }
+        _ => CapOutcome::Ready(vec![errno::EBADF]),
     }
 }
 
@@ -1756,8 +2559,9 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         return CapOutcome::Trap(Trap::CapFault);
     }
 
-    // 1. Resolve module handle and optional budget handle from caller's powerbox.
-    let (child_engine, child_budget) = {
+    // 1. Resolve module handle, optional budget handle, optional pre-map SharedRegion, and
+    //    parent's freeze authority from caller's powerbox.
+    let (child_engine, child_budget, premap_region, parent_freeze) = {
         let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
         let eng = match pb.caps.name(rec.modh) {
             Named::Forged => return CapOutcome::Trap(Trap::CapFault),
@@ -1779,10 +2583,32 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
                 },
             }
         };
-        (eng, bid)
+        let premap = if rec.region == -1 {
+            None
+        } else {
+            match pb.caps.name(rec.region) {
+                Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
+                    CapKind::SharedRegion(r) => Some(Arc::clone(r)),
+                    _ => return CapOutcome::Trap(Trap::CapFault),
+                },
+                Named::Forged | Named::Spent => return CapOutcome::Trap(Trap::CapFault),
+            }
+        };
+        let freeze = pb.holds_freeze_authority();
+        (eng, bid, premap, freeze)
     };
 
-    // 2. Validate window size override.
+    // 1b. Invariant 14 R1 durable detached-spawn admission check (before budget/lane charges so
+    //     refusal charges nothing).
+    let parent_durable = world.domain.shadow_arena().is_some();
+    if parent_durable && child_engine.shadow().is_none() {
+        return CapOutcome::Ready(vec![errno::ENOEXEC]);
+    }
+    if parent_durable && !parent_freeze {
+        return CapOutcome::Ready(vec![errno::EPERM]);
+    }
+
+    // 2. Validate window size override and optional `SpawnRec` pre-map geometry.
     let size_override = if rec.size_log2 == 0 {
         None
     } else if (12..=32).contains(&rec.size_log2) {
@@ -1796,6 +2622,26 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     } else {
         return CapOutcome::Ready(vec![errno::EINVAL]);
     };
+    if let Some(ref reg) = premap_region {
+        let Some(child_log2) = size_override.or_else(|| child_engine.memory_size_log2()) else {
+            return CapOutcome::Ready(vec![errno::EINVAL]);
+        };
+        let Some(child_size) = 1u64.checked_shl(u32::from(child_log2)) else {
+            return CapOutcome::Ready(vec![errno::EINVAL]);
+        };
+        let gran = mem.region_page_size();
+        let len = reg.len();
+        if len == 0
+            || !rec.child_off.is_multiple_of(gran)
+            || rec.child_off < temen_ir::module_null_guard()
+            || rec
+                .child_off
+                .checked_add(len)
+                .is_none_or(|end| end > child_size)
+        {
+            return CapOutcome::Ready(vec![errno::EINVAL]);
+        }
+    }
 
     // 3. Parse named grant records from caller's guest memory (16 bytes each).
     let mut child_grants: Vec<(String, CapEntry)> = Vec::with_capacity(rec.grants_n as usize);
@@ -1890,6 +2736,38 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         Err(Trap::CapFault) => return CapOutcome::Ready(vec![errno::ENOENT]),
         Err(_) => return CapOutcome::Ready(vec![errno::EINVAL]),
     };
+    let parent_att = world.domain.attestation();
+    child_world.domain.set_attestation(Attestation {
+        tier: parent_att.tier,
+        window_exposed: false,
+        freeze_exposed: parent_durable && parent_freeze,
+    });
+    // 6b. Stage & map pre-mapped `SharedRegion` into child window before launch.
+    if let Some(reg) = premap_region {
+        let map_res = child_world
+            .guest_mem_arc()
+            .ok_or(errno::EINVAL)
+            .and_then(|cm| {
+                let backing: Arc<dyn SharedBacking> = Arc::clone(&reg) as Arc<dyn SharedBacking>;
+                cm.map_region(rec.child_off, 0, reg.len(), true, backing)
+            });
+        if let Err(e) = map_res {
+            child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+            return CapOutcome::Ready(vec![e]);
+        }
+        let mut cpb = child_world
+            .powerbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = cpb.insert(
+            CapEntry {
+                type_id: cap_id::SHARED_REGION,
+                label: None,
+                kind: CapKind::SharedRegion(reg),
+            },
+            None,
+        );
+    }
     child_world.set_join_waitable(join_waitable);
 
     // 7. Register child handle in parent's table before launching execution.
@@ -2872,12 +3750,15 @@ pub(crate) fn execute_fork_cranelift(
         parent.budgets.refund_tasks(budget, 1);
         return errno::ENOMEM;
     };
-    if crate::durable::restore_guest_mem(child_kmem.as_ref(), mapped, &pages, &[]).is_err() {
+    if crate::durable::restore_guest_mem(child_kmem.as_ref(), mapped, &pages, &[]).is_err()
+        || parent_kmem.clone_aliases_into(&child_kmem).is_err()
+    {
         drop(lane_guard);
         parent.budgets.refund_mem(budget, mem_bytes);
         parent.budgets.refund_tasks(budget, 1);
         return errno::ENOMEM;
     }
+    child_kmem.set_shadow_arena(Some(shadow));
 
     // Arm the child's shadow arena for rewind with `fork()` leaf reply = 0.
     let _ = crate::durable::write_freeze_state(child_kmem.as_ref(), shadow, STATE_NORMAL);

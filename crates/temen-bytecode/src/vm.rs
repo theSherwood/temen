@@ -5,11 +5,13 @@
 //! tables.
 
 use core::sync::atomic::Ordering;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use temen_ir::{IntTy, LoadOp, Ordering as IrOrdering, StoreOp, ValType};
 use temen_kernel::sync::AtomicU64;
 use temen_kernel::{
-    ContextExit, FuelCell, PageProt, PollFlags, Step, Trap, TypeId, YieldReason, MAX_CAP_ARGS,
-    MAX_SIG_HANDLER_NEST,
+    ContextExit, FuelCell, PageProt, PollFlags, SharedBacking, Step, Trap, TypeId, YieldReason,
+    MAX_CAP_ARGS, MAX_SIG_HANDLER_NEST,
 };
 use temen_mask::Window;
 use temen_mem::Region;
@@ -45,16 +47,29 @@ impl Default for StepConfig {
     }
 }
 
+/// One page of a domain's linear memory window aliased to a §13 `SharedRegion`.
+#[derive(Clone)]
+pub struct BackedPage {
+    pub backing: Arc<dyn SharedBacking>,
+    pub region_off: u64,
+    pub writable: bool,
+}
+
 /// Borrowed view of a domain's linear memory window for one VM step.
 pub struct MemView<'a> {
     pub region: Option<&'a Region>,
     pub window: Option<Window>,
     /// Inclusive-exclusive `[start, end)` byte ranges marked read-only (sub-page const data).
     pub readonly_ranges: &'a [(u64, u64)],
-    /// Optional per-4 KiB-page protection table (overrides `Rw` for dynamic `protect`/`unmap`).
+    /// Optional per-page protection table (overrides `Rw` for dynamic `protect`/`unmap`).
     pub page_prots: Option<&'a [PageProt]>,
     /// Invariant 13 NULL-guard extent (`[0, null_guard)` is unmapped and traps `MemoryFault`).
     pub null_guard: u64,
+    /// Virtual-memory page size (power of two, matches `GuestMem::page_size()`).
+    pub page_size: u64,
+    /// Optional map from page index (`eff / page_size`) to a §13 `SharedRegion` alias (`None` on
+    /// the common unaliased fast path).
+    pub backed_pages: Option<&'a BTreeMap<u64, BackedPage>>,
 }
 
 impl<'a> MemView<'a> {
@@ -64,7 +79,18 @@ impl<'a> MemView<'a> {
         readonly_ranges: &[],
         page_prots: None,
         null_guard: 0,
+        page_size: 4096,
+        backed_pages: None,
     };
+
+    #[inline]
+    fn page(&self) -> u64 {
+        if self.page_size.is_power_of_two() {
+            self.page_size
+        } else {
+            4096
+        }
+    }
 
     #[inline]
     fn check_page_prots(&self, eff: u64, len: u64, write: bool) -> Result<(), Trap> {
@@ -74,8 +100,9 @@ impl<'a> MemView<'a> {
         if len == 0 {
             return Ok(());
         }
-        let first = (eff >> 12) as usize;
-        let last = ((eff + len - 1) >> 12) as usize;
+        let page = self.page();
+        let first = (eff / page) as usize;
+        let last = ((eff + len - 1) / page) as usize;
         for pg in first..=last {
             match prots.get(pg).copied().unwrap_or(PageProt::None) {
                 PageProt::None => return Err(Trap::MemoryFault),
@@ -145,6 +172,183 @@ impl<'a> MemView<'a> {
             return Err(Trap::MemoryFault);
         };
         win.checked(addr, 0, width).ok_or(Trap::MemoryFault)
+    }
+
+    #[inline]
+    fn read_bytes_raw(&self, region: &Region, eff: u64, out: &mut [u8]) {
+        let Some(backed) = self.backed_pages else {
+            region.read_into(eff, out);
+            return;
+        };
+        let page = self.page();
+        let mut cur = eff;
+        let mut done = 0usize;
+        while done < out.len() {
+            let pg = cur / page;
+            let pg_off = cur % page;
+            let chunk = ((page - pg_off) as usize).min(out.len() - done);
+            if let Some(bp) = backed.get(&pg) {
+                bp.backing
+                    .read_into(bp.region_off + pg_off, &mut out[done..done + chunk]);
+            } else {
+                region.read_into(cur, &mut out[done..done + chunk]);
+            }
+            cur += chunk as u64;
+            done += chunk;
+        }
+    }
+
+    #[inline]
+    fn write_bytes_raw(&self, region: &Region, eff: u64, src: &[u8]) {
+        let Some(backed) = self.backed_pages else {
+            region.write_from(eff, src);
+            return;
+        };
+        let page = self.page();
+        let mut cur = eff;
+        let mut done = 0usize;
+        while done < src.len() {
+            let pg = cur / page;
+            let pg_off = cur % page;
+            let chunk = ((page - pg_off) as usize).min(src.len() - done);
+            if let Some(bp) = backed.get(&pg) {
+                bp.backing
+                    .write_from(bp.region_off + pg_off, &src[done..done + chunk]);
+            } else {
+                region.write_from(cur, &src[done..done + chunk]);
+            }
+            cur += chunk as u64;
+            done += chunk;
+        }
+    }
+
+    #[inline]
+    fn read_word_raw(&self, region: &Region, eff: u64, width: u32) -> u64 {
+        if self.backed_pages.is_none() {
+            return region.read_word(eff, width);
+        }
+        let mut buf = [0u8; 8];
+        self.read_bytes_raw(region, eff, &mut buf[..width as usize]);
+        u64::from_le_bytes(buf)
+    }
+
+    #[inline]
+    fn write_word_raw(&self, region: &Region, eff: u64, width: u32, val: u64) {
+        if self.backed_pages.is_none() {
+            region.write_word(eff, width, val);
+            return;
+        }
+        let bytes = val.to_le_bytes();
+        self.write_bytes_raw(region, eff, &bytes[..width as usize]);
+    }
+
+    #[inline]
+    fn copy_within_raw(&self, region: &Region, d: u64, s: u64, n: u64) {
+        if self.backed_pages.is_none() {
+            region.copy_within(d, s, n);
+            return;
+        }
+        // Snapshot source first so overlapping aliases across two mappings of the same
+        // `SharedRegion` preserve exact `memmove` semantics.
+        let mut tmp = vec![0u8; n as usize];
+        self.read_bytes_raw(region, s, &mut tmp);
+        self.write_bytes_raw(region, d, &tmp);
+    }
+
+    #[inline]
+    fn fill_raw(&self, region: &Region, d: u64, n: u64, b: u8) {
+        if self.backed_pages.is_none() {
+            region.fill(d, n, b);
+            return;
+        }
+        let page = self.page();
+        let buf = [b; 4096];
+        let mut cur = d;
+        let mut rem = n;
+        while rem > 0 {
+            let pg = cur / page;
+            let pg_off = cur % page;
+            let chunk = (page - pg_off).min(rem);
+            if let Some(bp) = self.backed_pages.and_then(|m| m.get(&pg)) {
+                let mut left = chunk;
+                let mut roff = bp.region_off + pg_off;
+                while left > 0 {
+                    let k = (left as usize).min(buf.len());
+                    bp.backing.write_from(roff, &buf[..k]);
+                    roff += k as u64;
+                    left -= k as u64;
+                }
+            } else {
+                region.fill(cur, chunk, b);
+            }
+            cur += chunk;
+            rem -= chunk;
+        }
+    }
+
+    #[inline]
+    fn atomic_load_raw(&self, region: &Region, eff: u64, width: u32) -> u64 {
+        if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
+            return bp
+                .backing
+                .atomic_load(bp.region_off + eff % self.page(), width);
+        }
+        region.atomic_load(eff, width)
+    }
+
+    #[inline]
+    fn atomic_store_raw(&self, region: &Region, eff: u64, width: u32, val: u64) {
+        if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
+            bp.backing
+                .atomic_store(bp.region_off + eff % self.page(), width, val);
+            return;
+        }
+        region.atomic_store(eff, width, val);
+    }
+
+    #[inline]
+    fn atomic_rmw_raw(
+        &self,
+        region: &Region,
+        eff: u64,
+        width: u32,
+        op: temen_ir::AtomicRmwOp,
+        val: u64,
+    ) -> u64 {
+        if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
+            let code = match op {
+                temen_ir::AtomicRmwOp::Add => 0,
+                temen_ir::AtomicRmwOp::Sub => 1,
+                temen_ir::AtomicRmwOp::And => 2,
+                temen_ir::AtomicRmwOp::Or => 3,
+                temen_ir::AtomicRmwOp::Xor => 4,
+                temen_ir::AtomicRmwOp::Xchg => 5,
+            };
+            return bp
+                .backing
+                .atomic_rmw(bp.region_off + eff % self.page(), width, code, val);
+        }
+        region.atomic_rmw(eff, width, rmw_op(op), val)
+    }
+
+    #[inline]
+    fn atomic_cmpxchg_raw(
+        &self,
+        region: &Region,
+        eff: u64,
+        width: u32,
+        expected: u64,
+        replacement: u64,
+    ) -> u64 {
+        if let Some(bp) = self.backed_pages.and_then(|m| m.get(&(eff / self.page()))) {
+            return bp.backing.atomic_cmpxchg(
+                bp.region_off + eff % self.page(),
+                width,
+                expected,
+                replacement,
+            );
+        }
+        region.atomic_cmpxchg(eff, width, expected, replacement)
     }
 }
 
@@ -464,33 +668,33 @@ impl ExecState {
 }
 
 #[inline]
-fn load_val(region: &Region, eff: u64, op: LoadOp) -> Reg {
+fn load_val(mem: &MemView<'_>, region: &Region, eff: u64, op: LoadOp) -> Reg {
     match op {
-        LoadOp::I32 => Reg::from_i32(region.read_word(eff, 4) as u32 as i32),
-        LoadOp::I64 => Reg::from_i64(region.read_word(eff, 8) as i64),
-        LoadOp::F32 => Reg::from_f32_bits(region.read_word(eff, 4) as u32),
-        LoadOp::F64 => Reg::from_f64_bits(region.read_word(eff, 8)),
-        LoadOp::I32_8S => Reg::from_i32(region.byte(eff) as i8 as i32),
-        LoadOp::I32_8U => Reg::from_i32(region.byte(eff) as i32),
-        LoadOp::I32_16S => Reg::from_i32(region.read_word(eff, 2) as u16 as i16 as i32),
-        LoadOp::I32_16U => Reg::from_i32(region.read_word(eff, 2) as u16 as i32),
-        LoadOp::I64_8S => Reg::from_i64(region.byte(eff) as i8 as i64),
-        LoadOp::I64_8U => Reg::from_i64(region.byte(eff) as i64),
-        LoadOp::I64_16S => Reg::from_i64(region.read_word(eff, 2) as u16 as i16 as i64),
-        LoadOp::I64_16U => Reg::from_i64(region.read_word(eff, 2) as u16 as i64),
-        LoadOp::I64_32S => Reg::from_i64(region.read_word(eff, 4) as u32 as i32 as i64),
-        LoadOp::I64_32U => Reg::from_i64(region.read_word(eff, 4) as u32 as i64),
+        LoadOp::I32 => Reg::from_i32(mem.read_word_raw(region, eff, 4) as u32 as i32),
+        LoadOp::I64 => Reg::from_i64(mem.read_word_raw(region, eff, 8) as i64),
+        LoadOp::F32 => Reg::from_f32_bits(mem.read_word_raw(region, eff, 4) as u32),
+        LoadOp::F64 => Reg::from_f64_bits(mem.read_word_raw(region, eff, 8)),
+        LoadOp::I32_8S => Reg::from_i32(mem.read_word_raw(region, eff, 1) as u8 as i8 as i32),
+        LoadOp::I32_8U => Reg::from_i32(mem.read_word_raw(region, eff, 1) as u8 as i32),
+        LoadOp::I32_16S => Reg::from_i32(mem.read_word_raw(region, eff, 2) as u16 as i16 as i32),
+        LoadOp::I32_16U => Reg::from_i32(mem.read_word_raw(region, eff, 2) as u16 as i32),
+        LoadOp::I64_8S => Reg::from_i64(mem.read_word_raw(region, eff, 1) as u8 as i8 as i64),
+        LoadOp::I64_8U => Reg::from_i64(mem.read_word_raw(region, eff, 1) as u8 as i64),
+        LoadOp::I64_16S => Reg::from_i64(mem.read_word_raw(region, eff, 2) as u16 as i16 as i64),
+        LoadOp::I64_16U => Reg::from_i64(mem.read_word_raw(region, eff, 2) as u16 as i64),
+        LoadOp::I64_32S => Reg::from_i64(mem.read_word_raw(region, eff, 4) as u32 as i32 as i64),
+        LoadOp::I64_32U => Reg::from_i64(mem.read_word_raw(region, eff, 4) as u32 as i64),
     }
 }
 
 #[inline]
-fn store_val(region: &Region, eff: u64, op: StoreOp, val: Reg) {
+fn store_val(mem: &MemView<'_>, region: &Region, eff: u64, op: StoreOp, val: Reg) {
     match op {
-        StoreOp::I32 | StoreOp::F32 => region.write_word(eff, 4, val.0 as u64),
-        StoreOp::I64 | StoreOp::F64 => region.write_word(eff, 8, val.0 as u64),
-        StoreOp::I32_8 | StoreOp::I64_8 => region.set_byte(eff, val.0 as u8),
-        StoreOp::I32_16 | StoreOp::I64_16 => region.write_word(eff, 2, val.0 as u64),
-        StoreOp::I64_32 => region.write_word(eff, 4, val.0 as u64),
+        StoreOp::I32 | StoreOp::F32 => mem.write_word_raw(region, eff, 4, val.0 as u64),
+        StoreOp::I64 | StoreOp::F64 => mem.write_word_raw(region, eff, 8, val.0 as u64),
+        StoreOp::I32_8 | StoreOp::I64_8 => mem.write_word_raw(region, eff, 1, val.0 as u64),
+        StoreOp::I32_16 | StoreOp::I64_16 => mem.write_word_raw(region, eff, 2, val.0 as u64),
+        StoreOp::I64_32 => mem.write_word_raw(region, eff, 4, val.0 as u64),
     }
 }
 
@@ -720,7 +924,7 @@ fn step_inner<const SINGLE_STEP: bool>(
             } => {
                 let width = op.info().2;
                 match mem.check_read(r!(addr).u64(), offset, width) {
-                    Ok((region, eff)) => w!(dst, load_val(region, eff, op)),
+                    Ok((region, eff)) => w!(dst, load_val(mem, region, eff, op)),
                     Err(t) => return Step::Finished(ContextExit::Trapped(t)),
                 }
             }
@@ -732,7 +936,7 @@ fn step_inner<const SINGLE_STEP: bool>(
             } => {
                 let width = op.info().2;
                 match mem.check_write(r!(addr).u64(), offset, width) {
-                    Ok((region, eff)) => store_val(region, eff, op, r!(val)),
+                    Ok((region, eff)) => store_val(mem, region, eff, op, r!(val)),
                     Err(t) => return Step::Finished(ContextExit::Trapped(t)),
                 }
             }
@@ -755,7 +959,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                 match mem.check_span(d, n, true) {
                     Ok(region) => {
                         if n > 0 {
-                            region.copy_within(d, s, n);
+                            mem.copy_within_raw(region, d, s, n);
                         }
                     }
                     Err(t) => return Step::Finished(ContextExit::Trapped(t)),
@@ -768,7 +972,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                 match mem.check_span(d, n, true) {
                     Ok(region) => {
                         if n > 0 {
-                            region.fill(d, n, b);
+                            mem.fill_raw(region, d, n, b);
                         }
                     }
                     Err(t) => return Step::Finished(ContextExit::Trapped(t)),
@@ -788,7 +992,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                         if eff % u64::from(width) != 0 {
                             return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
                         }
-                        let v = region.atomic_load(eff, width);
+                        let v = mem.atomic_load_raw(region, eff, width);
                         w!(
                             dst,
                             match ty {
@@ -812,7 +1016,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                         if eff % u64::from(width) != 0 {
                             return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
                         }
-                        region.atomic_store(eff, width, r!(val).u64());
+                        mem.atomic_store_raw(region, eff, width, r!(val).u64());
                     }
                     Err(t) => return Step::Finished(ContextExit::Trapped(t)),
                 }
@@ -831,7 +1035,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                         if eff % u64::from(width) != 0 {
                             return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
                         }
-                        let old = region.atomic_rmw(eff, width, rmw_op(op), r!(val).u64());
+                        let old = mem.atomic_rmw_raw(region, eff, width, op, r!(val).u64());
                         w!(
                             dst,
                             match ty {
@@ -857,7 +1061,8 @@ fn step_inner<const SINGLE_STEP: bool>(
                         if eff % u64::from(width) != 0 {
                             return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
                         }
-                        let old = region.atomic_cmpxchg(
+                        let old = mem.atomic_cmpxchg_raw(
+                            region,
                             eff,
                             width,
                             r!(expected).u64(),
@@ -1009,7 +1214,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                 };
                 let token = state.next_setjmp_token;
                 state.next_setjmp_token = state.next_setjmp_token.wrapping_add(1).max(1);
-                region.write_word(eff, 8, token);
+                mem.write_word_raw(region, eff, 8, token);
                 let frame_depth = state.frames.len();
                 let saved_regs = state.regs[base..base + f.num_regs as usize].to_vec();
                 state.setjmps.push(SetJmpCheckpoint {
@@ -1026,7 +1231,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                     Ok(x) => x,
                     Err(t) => return Step::Finished(ContextExit::Trapped(t)),
                 };
-                let token = region.read_word(eff, 8);
+                let token = mem.read_word_raw(region, eff, 8);
                 let jump_val = {
                     let v = r!(val).i32();
                     if v == 0 {
@@ -1310,7 +1515,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                 match mem.check_read(r!(addr).u64(), offset, 16) {
                     Ok((region, eff)) => {
                         let mut bytes = [0u8; 16];
-                        region.read_into(eff, &mut bytes);
+                        mem.read_bytes_raw(region, eff, &mut bytes);
                         w!(dst, Reg::from_v128(bytes));
                     }
                     Err(t) => return Step::Finished(ContextExit::Trapped(t)),
@@ -1320,7 +1525,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                 match mem.check_write(r!(addr).u64(), offset, 16) {
                     Ok((region, eff)) => {
                         let bytes = r!(val).v128();
-                        region.write_from(eff, &bytes);
+                        mem.write_bytes_raw(region, eff, &bytes);
                     }
                     Err(t) => return Step::Finished(ContextExit::Trapped(t)),
                 }
@@ -1483,6 +1688,8 @@ mod tests {
             readonly_ranges: &ro,
             page_prots: None,
             null_guard: 0,
+            page_size: 4096,
+            backed_pages: None,
         };
         let mut state = ExecState::new_entry(&code, 0, args).expect("entry");
         let mut fuel = match fuel_limit {
