@@ -57,6 +57,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+pub mod wasm_foreign;
+
 /// The six read-modify-write operations (§12), mirrored from `temen_ir::AtomicRmwOp` without taking a
 /// dependency on the IR crate (this crate sits below it). Each returns the **old** value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

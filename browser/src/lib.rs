@@ -12043,139 +12043,43 @@ pub extern "C" fn temen_coop_close() {
 // its Node harnesses).
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 mod foreign_mem {
-    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    use temen_mem::ForeignOps;
-
-    #[link(wasm_import_module = "temen_host")]
-    extern "C" {
-        fn foreign_mint(desc: *const u8, initial_pages: u32, maximum_pages: u32) -> i32;
-        fn foreign_release(id: u32);
-    }
-
-    /// The table slots each foreign memory's functions take: one per `ForeignOps` field, in field
-    /// order (see `web/foreign-mem.js`).
-    const FOREIGN_SLOTS: u32 = 8;
-    /// Where foreign memory 0's slots start in this instance's function table: the table's length when
-    /// the agent adopted the instance. The same for every instance of this build, so one value serves
-    /// every agent on this engine memory. Until it is set it is `UNSET`, from which every slot lies past
-    /// the end of any table, so an access then traps at the call rather than reaching another function.
-    static SLOT0: AtomicU32 = AtomicU32::new(UNSET);
-    const UNSET: u32 = 1 << 31;
-
-    /// Set where the foreign memories' slots start in this instance's table (`slot0`). 1 = taken, or
-    /// already this value; 0 = refused: another agent set a different one, which only a different
-    /// build on the same engine memory could do, or `slot0` is 0, the null function's index.
+    /// Set where the foreign memories' slots start in this instance's table (`slot0`).
     #[no_mangle]
     pub extern "C" fn temen_foreign_slots(slot0: u32) -> u32 {
-        if slot0 == 0 {
-            return 0;
-        }
-        match SLOT0.compare_exchange(UNSET, slot0, Relaxed, Relaxed) {
-            Ok(_) => 1,
-            Err(held) => u32::from(held == slot0),
-        }
+        temen_mem::wasm_foreign::register_slots(slot0)
     }
 
-    /// The next foreign memory id. A static lives in the engine's shared memory, so every agent of it
-    /// draws from this one counter: an id names one memory among them all, and a memory one agent
-    /// registers from another (a Worker its thread's, the page a child's it serves) never meets one
-    /// it minted itself (#1414 5d).
-    static NEXT_ID: AtomicU32 = AtomicU32::new(0);
-
-    /// A fresh foreign memory id ([`NEXT_ID`]), for `registerForeign` in `web/foreign-mem.js`.
+    /// A fresh foreign memory id, for `registerForeign` in `web/foreign-mem.js`.
     #[no_mangle]
     pub extern "C" fn temen_foreign_next_id() -> u32 {
-        NEXT_ID.fetch_add(1, Relaxed)
+        temen_mem::wasm_foreign::next_id()
     }
 
-    /// Foreign memory `id`'s table: its accessor's functions, by their slots in this instance's table.
-    /// A region over it leaves it registered when it drops: whoever registered it lets it go, the
-    /// page or a Worker it was handed to. A region over a memory minted for it owns it instead
-    /// ([`mint`]).
-    pub fn ops(id: u32) -> ForeignOps {
-        // Never 0, the null function pointer: `SLOT0` is not, and a slot past `u32::MAX` saturates.
-        let slot = |k: u32| {
-            let at = u64::from(SLOT0.load(Relaxed)) + u64::from(id) * u64::from(FOREIGN_SLOTS);
-            u32::try_from(at + u64::from(k)).unwrap_or(u32::MAX) as usize
-        };
-        // SAFETY: a wasm32 function pointer is its index in this instance's table, and a call through
-        // one checks the callee's type. Before the engine names `id`, the agent fills memory `id`'s
-        // slots with its functions, each of exactly the type of the field it serves; a slot that holds
-        // anything else (an unregistered id's empty one, or one past the table's end) traps at the call
-        // rather than running it.
-        unsafe {
-            ForeignOps {
-                read: core::mem::transmute::<usize, _>(slot(0)),
-                write: core::mem::transmute::<usize, _>(slot(1)),
-                load: core::mem::transmute::<usize, _>(slot(2)),
-                store: core::mem::transmute::<usize, _>(slot(3)),
-                fill: core::mem::transmute::<usize, _>(slot(4)),
-                copy_within: core::mem::transmute::<usize, _>(slot(5)),
-                atomic: core::mem::transmute::<usize, _>(slot(6)),
-                grow: core::mem::transmute::<usize, _>(slot(7)),
-                release: keep,
-            }
-        }
-    }
-
-    extern "C" fn keep(_: u32) {}
-
-    /// The region that owned memory `id` is gone: this agent lets the memory go, and with it the
-    /// memory's slots in its table, or zeroes it and keeps it for a later mint (`retireForeign` in
-    /// `web/foreign-mem.js`).
-    extern "C" fn release(id: u32) {
-        // SAFETY: no cdylib memory is touched.
-        unsafe { foreign_release(id) }
-    }
-
-    /// Mint a window memory in this agent (#1286, #1414 5d): `header`, then a window of `initial`
-    /// bytes that can grow to `maximum` (with the header, at most what a wasm32 memory holds),
-    /// registered with the header's end as the region's base, and the region over the window, which
-    /// owns the memory. The memory is fresh, or a spare: one a dropped region gave back, zeroed,
-    /// with the same header and maximum. `None` if the agent refused (the `WebAssembly.Memory`
-    /// constructor threw — address-space / limits — or the agent adopted no engine instance), or
-    /// the window cannot fit.
+    /// Mint a window memory in this agent (#1286, #1414 5d) through the audited
+    /// `temen_mem::wasm_foreign` seam (F3 / #3191).
     pub fn mint(
         header: &super::WindowHeader,
         initial: u64,
         maximum: u64,
     ) -> Option<temen_mem::Region> {
-        let base = u64::from(header.base);
-        let pages = |bytes: u64| u32::try_from(bytes.div_ceil(super::WASM_PAGE)).ok();
-        let initial_pages = pages(base.checked_add(initial)?)?;
-        let maximum_pages = pages(base.saturating_add(maximum).min(super::WASM32_MAX))?;
         let desc = header.desc();
-        // SAFETY: `desc` is a live buffer the call only reads.
-        let id = unsafe { foreign_mint(desc.as_ptr(), initial_pages, maximum_pages) };
-        let id = u32::try_from(id).ok()?;
-        let ops = ForeignOps { release, ..ops(id) };
-        Some(temen_mem::Region::foreign(id, initial, ops))
+        temen_mem::wasm_foreign::mint_window(&desc, u64::from(header.base), initial, maximum)
     }
 
-    /// The `read` slot where the agent has no multi-memory: a span out of foreign memory `id`, through
-    /// its 8-byte and 1-byte loads.
+    /// The `read` slot where the agent has no multi-memory: a span out of foreign memory `id`,
+    /// through its 8-byte and 1-byte loads.
     ///
     /// # Safety
     /// `dst` is valid for `len` bytes of writes (`ForeignOps::read`).
     #[no_mangle]
     pub unsafe extern "C" fn temen_foreign_read_words(id: u32, off: u64, dst: *mut u8, len: usize) {
-        let load = ops(id).load;
-        // SAFETY: the caller's contract.
+        // SAFETY: the caller's contract (`ForeignOps::read`).
         let out = unsafe { core::slice::from_raw_parts_mut(dst, len) };
-        let mut at = off;
-        let mut words = out.chunks_exact_mut(8);
-        for w in &mut words {
-            w.copy_from_slice(&load(id, at, 8).to_le_bytes());
-            at += 8;
-        }
-        for b in words.into_remainder() {
-            *b = load(id, at, 1) as u8;
-            at += 1;
-        }
+        temen_mem::wasm_foreign::read_words(id, off, out);
     }
 
-    /// The `write` slot where the agent has no multi-memory: a span into foreign memory `id`, through
-    /// its 8-byte and 1-byte stores.
+    /// The `write` slot where the agent has no multi-memory: a span into foreign memory `id`,
+    /// through its 8-byte and 1-byte stores.
     ///
     /// # Safety
     /// `src` is valid for `len` bytes of reads (`ForeignOps::write`).
@@ -12186,19 +12090,9 @@ mod foreign_mem {
         src: *const u8,
         len: usize,
     ) {
-        let store = ops(id).store;
-        // SAFETY: the caller's contract.
+        // SAFETY: the caller's contract (`ForeignOps::write`).
         let data = unsafe { core::slice::from_raw_parts(src, len) };
-        let (mut at, words) = (off, data.chunks_exact(8));
-        let rest = words.remainder();
-        for w in words {
-            store(id, at, 8, u64::from_le_bytes(w.try_into().unwrap()));
-            at += 8;
-        }
-        for &b in rest {
-            store(id, at, 1, u64::from(b));
-            at += 1;
-        }
+        temen_mem::wasm_foreign::write_words(id, off, data);
     }
 }
 
@@ -12230,9 +12124,7 @@ pub const HEADER_DESC_BYTES: u64 = 64;
 /// The bytes of a context's env cell and its call scratch, the table after them.
 const CONTEXT_ENV_BYTES: u64 = 4096;
 const _: () = assert!(temen_wasm_jit::ENV_CELL_BYTES as u64 <= CONTEXT_ENV_BYTES);
-const WASM_PAGE: u64 = 65536;
-/// What a wasm32 memory can hold.
-const WASM32_MAX: u64 = 1 << 32;
+use temen_mem::wasm_foreign::{WASM32_MAX, WASM_PAGE};
 
 impl WindowHeader {
     /// The header of a window that grows to at most `maximum` bytes, with one context (the window's
@@ -12279,10 +12171,10 @@ impl WindowHeader {
 }
 
 /// A `Region::Foreign` over the page-registered memory `id` with `len` addressable bytes, which leaves
-/// the memory registered when it drops ([`foreign_mem::ops`]).
+/// the memory registered when it drops ([`temen_mem::wasm_foreign::foreign_region`]).
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 pub fn foreign_region(id: u32, len: u64) -> temen_mem::Region {
-    temen_mem::Region::foreign(id, len, foreign_mem::ops(id))
+    temen_mem::wasm_foreign::foreign_region(id, len)
 }
 
 /// **Self-test** of the Foreign seam over a real second `WebAssembly.Memory`: `temen_mem::differential`
@@ -12322,26 +12214,20 @@ pub extern "C" fn temen_foreign_poke(id: u32, off: u32, val: u32) {
 
 /// **Per-access cost probe** for the decline-path gate (#1284): `iters` seeded accesses, returning a
 /// checksum the page compares across backings. `kind` 0/1 = one `write_word` + one `read_word` (8-byte,
-/// aligned — the bytecode interpreter's path) over a flat `Shared` buffer / the Foreign memory `id`;
+/// aligned — the bytecode interpreter's path) over a flat `Owned` buffer / the Foreign memory `id`;
 /// 2/3 = one `set_byte` + one `byte` (the tree-walker's path) over the same two; 4/5 = one 8-byte
 /// atomic fetch-add; 6/7 = one 64-byte `write_from` + one `read_into`. The page times each.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_foreign_bench(id: u32, size: u32, kind: u32, iters: u32) -> u64 {
     let size = size as u64;
-    let layout = Layout::from_size_align(size as usize, 8).unwrap();
-    // SAFETY: an 8-aligned zeroed buffer of `size` bytes, freed below once `shared` is dropped.
-    let base = unsafe { std::alloc::alloc_zeroed(layout) };
-    assert!(!base.is_null());
-    // SAFETY: `base` is `size` valid 8-aligned bytes used only through `shared` in this scope.
-    let shared = unsafe { temen_mem::Region::shared(base, size) };
     let region = if kind & 1 == 0 {
-        &shared
+        temen_mem::Region::owned_zeroed(size, 4096).expect("bench region allocation")
     } else {
-        &*Box::leak(Box::new(foreign_region(id, size)))
+        foreign_region(id, size)
     };
     // Both backings start from an all-zero image so the seeded stream yields the same checksum (the
-    // Foreign memory persists across calls; the Shared buffer is fresh).
+    // Foreign memory persists across calls; the Owned buffer is fresh).
     region.zero(0, size);
     let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(kind >> 1);
     let mut sum = 0u64;
@@ -12366,9 +12252,6 @@ pub extern "C" fn temen_foreign_bench(id: u32, size: u32, kind: u32, iters: u32)
             sum = sum.wrapping_add(u64::from(span[7]));
         }
     }
-    drop(shared);
-    // SAFETY: same layout; `shared` dropped above.
-    unsafe { std::alloc::dealloc(base, layout) };
     sum
 }
 

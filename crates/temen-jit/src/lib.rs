@@ -77,7 +77,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleReloc};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use temen_ir::bounds::{in_window, ub_at, ub_of, UB_TOP};
+use temen_ir::bounds::{ub_of, UB_TOP};
 use temen_ir::cap_id;
 use temen_ir::{
     AtomicRmwOp, BinOp, Block, CastOp, ConvOp, Data, FBinOp, FCmpOp, FUnOp, FloatTy, Func, FuncIdx,
@@ -11240,7 +11240,6 @@ fn lower_block(
     // one — and the single-value tail's `ubs.push` is the only hand-placed growth. `size` confines
     // via `mask` (= size−1).
     let mut ubs: Vec<u64> = vec![UB_TOP; vals.len()];
-    let size = lower.mask.wrapping_add(1);
     // #2147 — the bounds checks this block shares with the blocks that dominate it (D74).
     checked.enter(block_idx, blk.parent as usize);
 
@@ -11658,8 +11657,18 @@ fn lower_block(
             // §12.8 thaw fail-closed (a re-issued wait that would park on the single worker traps
             // `ThreadFault`).
             let w = atomic_width(*ty);
-            let addr = get(&vals, *addr)?;
-            let phys = mask_addr(b, lower, addr, 0, false, w);
+            let addr_val = get(&vals, *addr)?;
+            let phys = confine_gate::confine(
+                b,
+                lower,
+                checked,
+                &ubs,
+                &vals,
+                *addr,
+                0,
+                w,
+                ConfineMode::ForceExact,
+            )?;
             guard_atomic_align(b, lower, phys, w); // misaligned wait traps (like the other atomics)
                                                    // #2164 — a wait reads its word, and a word on an unsupplied page faults it: fatal on
                                                    // every engine, never paged.
@@ -11677,7 +11686,7 @@ fn lower_block(
                 lower.callees,
                 b,
                 HostFn::ThreadWait,
-                &[vmctx, addr, exp, width, to],
+                &[vmctx, addr_val, exp, width, to],
             )?;
             emit_trap_propagate(b, lower, Callee::Host);
             vals.push(b.inst_results(call)[0]);
@@ -11842,14 +11851,18 @@ fn lower_block(
                 b.ins().vconst(I8X16, c)
             }
             Inst::V128Load { addr, offset, .. } => {
-                // The 16-byte masked access — the lone escape-TCB delta SIMD adds (§17/D58).
-                debug_assert_eq!(
-                    ubs.len(),
-                    vals.len(),
-                    "ubs/vals lockstep (mask-elision, #893)"
-                );
-                let elide = in_window(ub_at(&ubs, *addr), *offset, 16, size);
-                let phys = mask_addr(b, lower, get(&vals, *addr)?, *offset, elide, 16);
+                // The 16-byte confined access — the lone escape-TCB delta SIMD adds (§17/D58).
+                let phys = confine_gate::confine(
+                    b,
+                    lower,
+                    checked,
+                    &ubs,
+                    &vals,
+                    *addr,
+                    *offset,
+                    16,
+                    ConfineMode::ElideExact,
+                )?;
                 emit_page_check(b, lower, phys, 16, 0);
                 b.ins().load(I8X16, mem_flags(), phys, 0)
             }
@@ -11859,13 +11872,17 @@ fn lower_block(
                 offset,
                 ..
             } => {
-                debug_assert_eq!(
-                    ubs.len(),
-                    vals.len(),
-                    "ubs/vals lockstep (mask-elision, #893)"
-                );
-                let elide = in_window(ub_at(&ubs, *addr), *offset, 16, size);
-                let phys = mask_addr(b, lower, get(&vals, *addr)?, *offset, elide, 16);
+                let phys = confine_gate::confine(
+                    b,
+                    lower,
+                    checked,
+                    &ubs,
+                    &vals,
+                    *addr,
+                    *offset,
+                    16,
+                    ConfineMode::ElideExact,
+                )?;
                 emit_page_check(b, lower, phys, 16, PAGE_MISS_WRITE);
                 b.ins().store(mem_flags(), get(&vals, *value)?, phys, 0);
                 continue; // store produces no value
@@ -12360,18 +12377,17 @@ fn lower_block(
             Inst::Load {
                 op, addr, offset, ..
             } => {
-                debug_assert_eq!(
-                    ubs.len(),
-                    vals.len(),
-                    "ubs/vals lockstep (mask-elision, #893)"
-                );
-                let elide = in_window(ub_at(&ubs, *addr), *offset, op.info().2, size);
-                let a = get(&vals, *addr)?;
-                let phys = if elide {
-                    mask_addr(b, lower, a, *offset, true, op.info().2)
-                } else {
-                    checked.confine(b, lower, a, *offset, op.info().2)
-                };
+                let phys = confine_gate::confine(
+                    b,
+                    lower,
+                    checked,
+                    &ubs,
+                    &vals,
+                    *addr,
+                    *offset,
+                    op.info().2,
+                    ConfineMode::ElideOrShare,
+                )?;
                 emit_page_check(b, lower, phys, op.info().2, 0);
                 lower_load(b, *op, phys)
             }
@@ -12382,18 +12398,17 @@ fn lower_block(
                 offset,
                 ..
             } => {
-                debug_assert_eq!(
-                    ubs.len(),
-                    vals.len(),
-                    "ubs/vals lockstep (mask-elision, #893)"
-                );
-                let elide = in_window(ub_at(&ubs, *addr), *offset, op.info().2, size);
-                let a = get(&vals, *addr)?;
-                let phys = if elide {
-                    mask_addr(b, lower, a, *offset, true, op.info().2)
-                } else {
-                    checked.confine(b, lower, a, *offset, op.info().2)
-                };
+                let phys = confine_gate::confine(
+                    b,
+                    lower,
+                    checked,
+                    &ubs,
+                    &vals,
+                    *addr,
+                    *offset,
+                    op.info().2,
+                    ConfineMode::ElideOrShare,
+                )?;
                 emit_page_check(b, lower, phys, op.info().2, PAGE_MISS_WRITE);
                 lower_store(b, *op, phys, get(&vals, *value)?);
                 continue; // store produces no value
@@ -12406,7 +12421,7 @@ fn lower_block(
             // block's constant lengths is loads and stores instead ([`copy_inline`]); a zero-length
             // one is inert, as the helper makes it.
             Inst::MemCopy { dst, src, len } | Inst::MemMove { dst, src, len } => {
-                let short = checked.consts.get(&get(&vals, *len)?).copied();
+                let short = checked.const_i64(get(&vals, *len)?);
                 if let Some(n) =
                     short.filter(|n| lower.mask != 0 && (0..=INLINE_COPY_MAX).contains(n))
                 {
@@ -12450,13 +12465,17 @@ fn lower_block(
                 ty, addr, offset, ..
             } => {
                 let w = atomic_width(*ty);
-                debug_assert_eq!(
-                    ubs.len(),
-                    vals.len(),
-                    "ubs/vals lockstep (mask-elision, #893)"
-                );
-                let elide = in_window(ub_at(&ubs, *addr), *offset, w, size);
-                let phys = mask_addr(b, lower, get(&vals, *addr)?, *offset, elide, w);
+                let phys = confine_gate::confine(
+                    b,
+                    lower,
+                    checked,
+                    &ubs,
+                    &vals,
+                    *addr,
+                    *offset,
+                    w,
+                    ConfineMode::ElideExact,
+                )?;
                 guard_atomic_align(b, lower, phys, w);
                 emit_page_check(b, lower, phys, w, 0);
                 b.ins().atomic_load(int_clif_ty(*ty), atomic_flags(), phys)
@@ -12469,13 +12488,17 @@ fn lower_block(
                 ..
             } => {
                 let w = atomic_width(*ty);
-                debug_assert_eq!(
-                    ubs.len(),
-                    vals.len(),
-                    "ubs/vals lockstep (mask-elision, #893)"
-                );
-                let elide = in_window(ub_at(&ubs, *addr), *offset, w, size);
-                let phys = mask_addr(b, lower, get(&vals, *addr)?, *offset, elide, w);
+                let phys = confine_gate::confine(
+                    b,
+                    lower,
+                    checked,
+                    &ubs,
+                    &vals,
+                    *addr,
+                    *offset,
+                    w,
+                    ConfineMode::ElideExact,
+                )?;
                 guard_atomic_align(b, lower, phys, w);
                 emit_page_check(b, lower, phys, w, PAGE_MISS_WRITE);
                 b.ins()
@@ -12491,13 +12514,17 @@ fn lower_block(
                 ..
             } => {
                 let w = atomic_width(*ty);
-                debug_assert_eq!(
-                    ubs.len(),
-                    vals.len(),
-                    "ubs/vals lockstep (mask-elision, #893)"
-                );
-                let elide = in_window(ub_at(&ubs, *addr), *offset, w, size);
-                let phys = mask_addr(b, lower, get(&vals, *addr)?, *offset, elide, w);
+                let phys = confine_gate::confine(
+                    b,
+                    lower,
+                    checked,
+                    &ubs,
+                    &vals,
+                    *addr,
+                    *offset,
+                    w,
+                    ConfineMode::ElideExact,
+                )?;
                 guard_atomic_align(b, lower, phys, w);
                 emit_page_check(b, lower, phys, w, PAGE_MISS_WRITE);
                 b.ins().atomic_rmw(
@@ -12517,13 +12544,17 @@ fn lower_block(
                 ..
             } => {
                 let w = atomic_width(*ty);
-                debug_assert_eq!(
-                    ubs.len(),
-                    vals.len(),
-                    "ubs/vals lockstep (mask-elision, #893)"
-                );
-                let elide = in_window(ub_at(&ubs, *addr), *offset, w, size);
-                let phys = mask_addr(b, lower, get(&vals, *addr)?, *offset, elide, w);
+                let phys = confine_gate::confine(
+                    b,
+                    lower,
+                    checked,
+                    &ubs,
+                    &vals,
+                    *addr,
+                    *offset,
+                    w,
+                    ConfineMode::ElideExact,
+                )?;
                 guard_atomic_align(b, lower, phys, w); // type is inferred from the operands
                 emit_page_check(b, lower, phys, w, PAGE_MISS_WRITE);
                 b.ins().atomic_cas(
@@ -13716,315 +13747,386 @@ fn guard_offset_of(win_reserved: u64) -> u64 {
     (win_reserved + page - 1) & !(page - 1)
 }
 
-/// How far past `reserved` an access may reach and still fault on the window's trailing guard
-/// ([`mem::trailing_guard`], DESIGN.md D67), when that guard starts exactly at `reserved`: a window
-/// whose reservation is page-aligned. `0` otherwise (an unaligned reservation shares its last page
-/// with the window), and then [`CheckedBases`] checks every access exactly, as [`mask_addr`] does.
-fn guard_reach(lower: &Lower) -> u64 {
-    let reserved = lower.mask.wrapping_add(1);
-    let guard_at_reserved = lower.mask != 0
-        && reserved != 0
-        && reserved.is_multiple_of(mem::page_size() as u64)
-        && lower.guard_offset == reserved;
-    if guard_at_reserved {
-        mem::trailing_guard() as u64
-    } else {
-        0
+/// Single audited confinement gate for `temen-jit` (INVARIANTS #2 / F3 / #3191).
+///
+/// Module privacy enforces that `temen_ir::bounds::{in_window, ub_at}`, `mask_addr`, and
+/// `CheckedBases::confine_non_elided` are unreachable outside this module: every guest memory
+/// access in `lower_block` and `copy_inline` must route through [`confine_gate::confine`].
+mod confine_gate {
+    use super::{
+        get, mem, BinOp, Func, FunctionBuilder, HashMap, Inst, InstBuilder, IntCC, IntTy, JitError,
+        Lower, Value, I64, I8,
+    };
+    use temen_ir::bounds::{in_window, ub_at};
+
+    /// How a guest memory access is confined through [`confine`].
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ConfineMode {
+        /// Bound-proof elision allowed, and non-elided accesses may share a D74 check point
+        /// (`Load`, `Store`, `copy_inline`).
+        ElideOrShare,
+        /// Bound-proof elision allowed; non-elided accesses emit an exact standalone check
+        /// (`V128Load`, `V128Store`, `Atomic*`).
+        ElideExact,
+        /// Always emit an exact standalone check without bound-proof elision (`MemoryWait`).
+        ForceExact,
     }
-}
 
-/// #2147 — the bounds checks a function's loads and stores share. A **check point** is an access
-/// whose own address `a` is tested against the reservation alone: `a ≥ reserved` redirects the base to
-/// the guard page (`select_spectre_guard`, as [`mask_addr`] redirects), and the access's offset and
-/// width fall within [`guard_reach`]. A later access whose address adds a constant to the same
-/// **root** value — `d ≥ 0` past the check point's, with `d + offset + width` within the reach —
-/// takes the checked base plus a constant, and tests nothing.
-///
-/// Exact, not approximate. If the check point's `a < reserved`, the later address is `a + d` with no
-/// wrap (`a + d < reserved + page`), so it is the interpreter's address, and whatever of the access
-/// lies past `reserved` lies on the guard page and faults there, at that access, where the
-/// interpreter's `checked_reserved` faults it. If `a ≥ reserved`, the check point itself faulted
-/// first. Under misspeculation the check point's base is the guard page's, so every access derived
-/// from it stays on that page.
-///
-/// A check point serves the rest of its IR block and every block that block dominates (D74): the
-/// IR block's CLIF blocks form a chain each of which dominates the next, every path into a block it
-/// dominates leaves it through its terminator, and a block starts from the check points of its
-/// dominance-certificate parent, as a forwarded param or a capture takes the parent's value. So the
-/// check point ran on every path to a later access, and its base dominates the access. A `_setjmp`
-/// ends every check point ([`Self::forget`]): a base live across it could come back from a spill
-/// slot the longjmp path reused (#2537, #2652).
-///
-/// A store that straddles `reserved` writes nothing before it faults only on hardware that never
-/// tears a faulting store: x86-64 guarantees it, Arm and RISC-V don't. [`mask_addr`] already relies
-/// on the same at `mapped` and at every page the guest protects (#2162). Stores share checks anyway:
-/// with a check of their own, a store's address is a different value from a load's at the same
-/// address, and Cranelift can no longer forward the stored value to the load.
-struct CheckedBases {
-    /// [`guard_reach`]: `0` checks every access exactly.
-    reach: i128,
-    /// The function's `i64.const` values.
-    consts: HashMap<Value, i64>,
-    /// A value the function computes as `root + c` by adding (or subtracting) constants.
-    roots: HashMap<Value, (Value, i128)>,
-    /// The check points usable in the block being lowered: one per root, the latest.
-    points: Vec<CheckPoint>,
-    /// Each lowered IR block's check points at its end, which the blocks it dominates start from.
-    /// `None` in a function that calls `setjmp`: there a base inherited from a dominator could have
-    /// crossed a `_setjmp` on another path into the block.
-    exits: Option<Vec<Vec<CheckPoint>>>,
-}
-
-#[derive(Clone)]
-struct CheckPoint {
-    root: Value,
-    /// The check point's address is `root + c`.
-    c: i128,
-    /// `mem_base + (a ≥ reserved ? guard_offset : a)`.
-    base: Value,
-}
-
-impl CheckedBases {
-    fn new(lower: &Lower, f: &Func) -> CheckedBases {
-        CheckedBases {
-            reach: i128::from(guard_reach(lower)),
-            consts: HashMap::new(),
-            roots: HashMap::new(),
-            points: Vec::new(),
-            exits: (!f.uses_setjmp()).then(|| vec![Vec::new(); f.blocks.len()]),
+    /// Single confinement entry point for every JIT memory access (INVARIANTS #2 / F3 / #3191).
+    ///
+    /// Owns the `ubs`/`vals` lockstep check, the [`in_window`] elision decision, D74 check-point
+    /// reuse (`CheckedBases`), and the D63 branchless spectre-guard lowering (`mask_addr`) in one
+    /// audited place so no call site can compute `elide` or bypass confinement independently.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn confine(
+        b: &mut FunctionBuilder,
+        lower: &Lower,
+        checked: &mut CheckedBases,
+        ubs: &[u64],
+        vals: &[Value],
+        addr_idx: u32,
+        offset: u64,
+        width: u32,
+        mode: ConfineMode,
+    ) -> Result<Value, JitError> {
+        debug_assert_eq!(
+            ubs.len(),
+            vals.len(),
+            "ubs/vals lockstep (mask-elision, #893)"
+        );
+        let addr = get(vals, addr_idx)?;
+        let size = lower.mask.wrapping_add(1);
+        let elide =
+            mode != ConfineMode::ForceExact && in_window(ub_at(ubs, addr_idx), offset, width, size);
+        if elide {
+            Ok(mask_addr(b, lower, addr, offset, true, width))
+        } else if mode == ConfineMode::ElideOrShare {
+            Ok(checked.confine_non_elided(b, lower, addr, offset, width))
+        } else {
+            Ok(mask_addr(b, lower, addr, offset, false, width))
         }
     }
 
-    /// Start IR block `block`, which `parent` dominates (its dominance-certificate parent; the
-    /// entry block names itself): it starts from the check points the parent ended with.
-    fn enter(&mut self, block: usize, parent: usize) {
-        self.points = match &self.exits {
-            Some(exits) if parent < block => exits[parent].clone(),
-            _ => Vec::new(),
-        };
-    }
-
-    /// End IR block `block`, keeping its check points for the blocks it dominates.
-    fn leave(&mut self, block: usize) {
-        let points = std::mem::take(&mut self.points);
-        if let Some(exits) = &mut self.exits {
-            exits[block] = points;
+    /// How far past `reserved` an access may reach and still fault on the window's trailing guard
+    /// ([`mem::trailing_guard`], DESIGN.md D67), when that guard starts exactly at `reserved`: a
+    /// window whose reservation is page-aligned. `0` otherwise (an unaligned reservation shares its
+    /// last page with the window), and then [`CheckedBases`] checks every access exactly, as
+    /// [`mask_addr`] does.
+    fn guard_reach(lower: &Lower) -> u64 {
+        let reserved = lower.mask.wrapping_add(1);
+        let guard_at_reserved = lower.mask != 0
+            && reserved != 0
+            && reserved.is_multiple_of(mem::page_size() as u64)
+            && lower.guard_offset == reserved;
+        if guard_at_reserved {
+            mem::trailing_guard() as u64
+        } else {
+            0
         }
     }
 
-    /// End every check point, at a `_setjmp` (see the type's docs).
-    fn forget(&mut self) {
-        self.points.clear();
+    /// #2147 — the bounds checks a function's loads and stores share. A **check point** is an
+    /// access whose own address `a` is tested against the reservation alone: `a ≥ reserved`
+    /// redirects the base to the guard page (`select_spectre_guard`, as [`mask_addr`] redirects),
+    /// and the access's offset and width fall within [`guard_reach`]. A later access whose address
+    /// adds a constant to the same **root** value — `d ≥ 0` past the check point's, with
+    /// `d + offset + width` within the reach — takes the checked base plus a constant, and tests
+    /// nothing.
+    ///
+    /// Exact, not approximate. If the check point's `a < reserved`, the later address is `a + d`
+    /// with no wrap (`a + d < reserved + page`), so it is the interpreter's address, and whatever
+    /// of the access lies past `reserved` lies on the guard page and faults there, at that access,
+    /// where the interpreter's `checked_reserved` faults it. If `a ≥ reserved`, the check point
+    /// itself faulted first. Under misspeculation the check point's base is the guard page's, so
+    /// every access derived from it stays on that page.
+    ///
+    /// A check point serves the rest of its IR block and every block that block dominates (D74):
+    /// the IR block's CLIF blocks form a chain each of which dominates the next, every path into a
+    /// block it dominates leaves it through its terminator, and a block starts from the check
+    /// points of its dominance-certificate parent, as a forwarded param or a capture takes the
+    /// parent's value. So the check point ran on every path to a later access, and its base
+    /// dominates the access. A `_setjmp` ends every check point ([`Self::forget`]): a base live
+    /// across it could come back from a spill slot the longjmp path reused (#2537, #2652).
+    ///
+    /// A store that straddles `reserved` writes nothing before it faults only on hardware that
+    /// never tears a faulting store: x86-64 guarantees it, Arm and RISC-V don't. [`mask_addr`]
+    /// already relies on the same at `mapped` and at every page the guest protects (#2162). Stores
+    /// share checks anyway: with a check of their own, a store's address is a different value from
+    /// a load's at the same address, and Cranelift can no longer forward the stored value to the
+    /// load.
+    pub(super) struct CheckedBases {
+        /// [`guard_reach`]: `0` checks every access exactly.
+        reach: i128,
+        /// The function's `i64.const` values.
+        consts: HashMap<Value, i64>,
+        /// A value the function computes as `root + c` by adding (or subtracting) constants.
+        roots: HashMap<Value, (Value, i128)>,
+        /// The check points usable in the block being lowered: one per root, the latest.
+        points: Vec<CheckPoint>,
+        /// Each lowered IR block's check points at its end, which the blocks it dominates start
+        /// from. `None` in a function that calls `setjmp`: there a base inherited from a dominator
+        /// could have crossed a `_setjmp` on another path into the block.
+        exits: Option<Vec<Vec<CheckPoint>>>,
     }
 
-    /// Record what `v`, the value `inst` defines, adds to a root. `vals` holds the block's values
-    /// before `v`.
-    fn note(&mut self, v: Value, inst: &Inst, vals: &[Value]) {
-        let val = |i: u32| vals.get(i as usize).copied();
-        match *inst {
-            Inst::ConstI64(k) => {
-                self.consts.insert(v, k);
+    #[derive(Clone)]
+    struct CheckPoint {
+        root: Value,
+        /// The check point's address is `root + c`.
+        c: i128,
+        /// `mem_base + (a ≥ reserved ? guard_offset : a)`.
+        base: Value,
+    }
+
+    impl CheckedBases {
+        pub(super) fn new(lower: &Lower, f: &Func) -> CheckedBases {
+            CheckedBases {
+                reach: i128::from(guard_reach(lower)),
+                consts: HashMap::new(),
+                roots: HashMap::new(),
+                points: Vec::new(),
+                exits: (!f.uses_setjmp()).then(|| vec![Vec::new(); f.blocks.len()]),
             }
-            Inst::IntBin {
-                ty: IntTy::I64,
-                op: BinOp::Add,
-                a,
-                b,
-            } => {
-                let (Some(a), Some(b)) = (val(a), val(b)) else {
-                    return;
-                };
-                if let Some(&k) = self.consts.get(&b) {
-                    self.roots.insert(v, self.root_of(a, k));
-                } else if let Some(&k) = self.consts.get(&a) {
-                    self.roots.insert(v, self.root_of(b, k));
+        }
+
+        /// Constant `i64` value of `v`, if `v` was defined by `i64.const`.
+        pub(super) fn const_i64(&self, v: Value) -> Option<i64> {
+            self.consts.get(&v).copied()
+        }
+
+        /// Start IR block `block`, which `parent` dominates (its dominance-certificate parent; the
+        /// entry block names itself): it starts from the check points the parent ended with.
+        pub(super) fn enter(&mut self, block: usize, parent: usize) {
+            self.points = match &self.exits {
+                Some(exits) if parent < block => exits[parent].clone(),
+                _ => Vec::new(),
+            };
+        }
+
+        /// End IR block `block`, keeping its check points for the blocks it dominates.
+        pub(super) fn leave(&mut self, block: usize) {
+            let points = std::mem::take(&mut self.points);
+            if let Some(exits) = &mut self.exits {
+                exits[block] = points;
+            }
+        }
+
+        /// End every check point, at a `_setjmp` (see the type's docs).
+        pub(super) fn forget(&mut self) {
+            self.points.clear();
+        }
+
+        /// Record what `v`, the value `inst` defines, adds to a root. `vals` holds the block's
+        /// values before `v`.
+        pub(super) fn note(&mut self, v: Value, inst: &Inst, vals: &[Value]) {
+            let val = |i: u32| vals.get(i as usize).copied();
+            match *inst {
+                Inst::ConstI64(k) => {
+                    self.consts.insert(v, k);
+                }
+                Inst::IntBin {
+                    ty: IntTy::I64,
+                    op: BinOp::Add,
+                    a,
+                    b,
+                } => {
+                    let (Some(a), Some(b)) = (val(a), val(b)) else {
+                        return;
+                    };
+                    if let Some(&k) = self.consts.get(&b) {
+                        self.roots.insert(v, self.root_of(a, k));
+                    } else if let Some(&k) = self.consts.get(&a) {
+                        self.roots.insert(v, self.root_of(b, k));
+                    }
+                }
+                Inst::IntBin {
+                    ty: IntTy::I64,
+                    op: BinOp::Sub,
+                    a,
+                    b,
+                } => {
+                    let (Some(a), Some(b)) = (val(a), val(b)) else {
+                        return;
+                    };
+                    if let Some(&k) = self.consts.get(&b) {
+                        self.roots.insert(v, self.root_of(a, -i128::from(k)));
+                    }
+                }
+                // The immediate forms add the same constants (#2585).
+                Inst::IntBinImm {
+                    ty: IntTy::I64,
+                    op: BinOp::Add,
+                    a,
+                    imm,
+                } => {
+                    if let Some(a) = val(a) {
+                        self.roots.insert(v, self.root_of(a, imm));
+                    }
+                }
+                Inst::IntBinImm {
+                    ty: IntTy::I64,
+                    op: BinOp::Sub,
+                    a,
+                    imm,
+                } => {
+                    if let Some(a) = val(a) {
+                        self.roots.insert(v, self.root_of(a, -i128::from(imm)));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        /// `v + k` as `(root, c)`.
+        fn root_of(&self, v: Value, k: impl Into<i128>) -> (Value, i128) {
+            let (root, c) = self.roots.get(&v).copied().unwrap_or((v, 0));
+            (root, c + k.into())
+        }
+
+        /// The physical address of a non-elided `width`-byte access at `addr` + `offset`.
+        fn confine_non_elided(
+            &mut self,
+            b: &mut FunctionBuilder,
+            lower: &Lower,
+            addr: Value,
+            offset: u64,
+            width: u32,
+        ) -> Value {
+            let reach = self.reach;
+            let span = i128::from(offset) + i128::from(width);
+            if span > reach {
+                return mask_addr(b, lower, addr, offset, false, width);
+            }
+            let (root, c) = self.root_of(addr, 0);
+            if let Some(p) = self.points.iter().find(|p| p.root == root) {
+                let d = c - p.c;
+                if d >= 0 && d + span <= reach {
+                    let base = p.base;
+                    return b.ins().iadd_imm(base, (d + i128::from(offset)) as i64);
                 }
             }
-            Inst::IntBin {
-                ty: IntTy::I64,
-                op: BinOp::Sub,
-                a,
-                b,
-            } => {
-                let (Some(a), Some(b)) = (val(a), val(b)) else {
-                    return;
-                };
-                if let Some(&k) = self.consts.get(&b) {
-                    self.roots.insert(v, self.root_of(a, -i128::from(k)));
-                }
+            let reserved = b.ins().iconst(I64, lower.mask.wrapping_add(1) as i64);
+            let oob = b
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, addr, reserved);
+            let guard = b.ins().iconst(I64, lower.guard_offset as i64);
+            let confined = b.ins().select_spectre_guard(oob, guard, addr);
+            let mem_base = b.use_var(lower.mem_var);
+            let base = b.ins().iadd(mem_base, confined);
+            let point = CheckPoint { root, c, base };
+            match self.points.iter_mut().find(|p| p.root == root) {
+                Some(p) => *p = point,
+                None => self.points.push(point),
             }
-            // The immediate forms add the same constants (#2585).
-            Inst::IntBinImm {
-                ty: IntTy::I64,
-                op: BinOp::Add,
-                a,
-                imm,
-            } => {
-                if let Some(a) = val(a) {
-                    self.roots.insert(v, self.root_of(a, imm));
-                }
+            if offset == 0 {
+                base
+            } else {
+                b.ins().iadd_imm(base, offset as i64)
             }
-            Inst::IntBinImm {
-                ty: IntTy::I64,
-                op: BinOp::Sub,
-                a,
-                imm,
-            } => {
-                if let Some(a) = val(a) {
-                    self.roots.insert(v, self.root_of(a, -i128::from(imm)));
-                }
-            }
-            _ => {}
         }
     }
 
-    /// `v + k` as `(root, c)`.
-    fn root_of(&self, v: Value, k: impl Into<i128>) -> (Value, i128) {
-        let (root, c) = self.roots.get(&v).copied().unwrap_or((v, 0));
-        (root, c + k.into())
-    }
-
-    /// The physical address of a non-elided `width`-byte access at `addr` + `offset`.
-    fn confine(
-        &mut self,
+    /// The §4 confinement lowering (invariant I1, **branchless confinement**, D63): bounds-test the
+    /// final effective address `addr + offset` against `reserved − offset − width`, then
+    /// `select_spectre_guard(oob, guard_offset, addr + offset)` and add the base, giving the physical
+    /// address `mem_base + (oob ? guard_offset : addr + offset)`. An out-of-bounds access is redirected
+    /// to `guard_offset` — the offset of the window's trailing guard page (`round_up(win_reserved,
+    /// page)`) — so the access *itself* faults there (`MemoryFault`, the architectural fault, mirroring
+    /// `temen_mask::Window::checked`), with no per-access branch. The
+    /// `select_spectre_guard` is also a speculation barrier: a misspeculated OOB access likewise receives
+    /// `guard_offset`, confining it to the guard — the Spectre-v1 hardening (§4, D63; supersedes the D38
+    /// `trapnz` + `& mask` clamp).
+    ///
+    /// When `elide` is set the check and clamp are both dropped — but **only** the caller's
+    /// [`in_window`] proof (the address is provably `< size`) may set it, so the unclamped
+    /// `addr + offset` already stays in `[0, size)` (a proven bound holds speculatively too:
+    /// the proof is over data dependencies, e.g. `(i & K)*W`). This is the
+    /// elide-when-provably-bounded half of §1a (D36–D38); a wrong proof is a confinement
+    /// escape, caught by the escape-oracle (final-memory differential, §18).
+    fn mask_addr(
         b: &mut FunctionBuilder,
         lower: &Lower,
         addr: Value,
         offset: u64,
+        elide: bool,
         width: u32,
     ) -> Value {
-        let reach = self.reach;
-        let span = i128::from(offset) + i128::from(width);
-        if span > reach {
-            return mask_addr(b, lower, addr, offset, false, width);
-        }
-        let (root, c) = self.root_of(addr, 0);
-        if let Some(p) = self.points.iter().find(|p| p.root == root) {
-            let d = c - p.c;
-            if d >= 0 && d + span <= reach {
-                let base = p.base;
-                return b.ins().iadd_imm(base, (d + i128::from(offset)) as i64);
-            }
-        }
-        let reserved = b.ins().iconst(I64, lower.mask.wrapping_add(1) as i64);
-        let oob = b
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, addr, reserved);
-        let guard = b.ins().iconst(I64, lower.guard_offset as i64);
-        let confined = b.ins().select_spectre_guard(oob, guard, addr);
-        let mem_base = b.use_var(lower.mem_var);
-        let base = b.ins().iadd(mem_base, confined);
-        let point = CheckPoint { root, c, base };
-        match self.points.iter_mut().find(|p| p.root == root) {
-            Some(p) => *p = point,
-            None => self.points.push(point),
-        }
-        if offset == 0 {
-            base
+        // Fold the immediate only when non-zero, so an offset-0 access keeps a minimal address
+        // expression (helps Cranelift's GVN / store-to-load forwarding recognize equal addresses).
+        let eff = if offset == 0 {
+            addr
         } else {
-            b.ins().iadd_imm(base, offset as i64)
+            let off = b.ins().iconst(I64, offset as i64);
+            b.ins().iadd(addr, off)
+        };
+        // A non-elided access is confined by a bounds test + a branchless spectre-guard redirect (invariant
+        // I1, **branchless confinement**, §4/D63): the access `[addr+offset, addr+offset+width)` must lie in
+        // the reserved domain `[0, reserved)`, else a clear `MemoryFault` fires *at the offending access*
+        // (vs the old mask silently wrapping a wild access to some other in-window byte). The bounds test
+        // compares the dynamic `addr` against the compile-time constant `reserved - offset - width`, so it
+        // never itself overflows; an out-of-bounds address is redirected (via `select_spectre_guard`, no
+        // branch) to the enclosing window's trailing guard page and faults there. Within the reservation,
+        // the committed-ness of `[0, mapped)` (and any page the guest `grow`s into the tail) is enforced by
+        // the `PROT_NONE` guard region — a stray `[mapped, reserved)` access faults there. This mirrors the
+        // interpreter's `confine_checked` (reserved-domain bound) + `check_prot` (per-page) — the redirect
+        // is invisible to that mirror (it only fires on an access the interpreter also faults; the
+        // interpreter doesn't speculate) — so the two agree on the same fault under the §18 escape oracle.
+        // Elided accesses (proven `< reserved`) need no check. The no-memory / degenerate `mask == 0`
+        // case keeps the mask (a 1-byte / memoryless window has no reservation to bound against).
+        if !elide && lower.mask != 0 {
+            // `reserved = mask + 1` (a power of two ≤ 2^63); the reservation this window is confined to.
+            let reserved = lower.mask.wrapping_add(1);
+            let need = (width as u64).saturating_add(offset);
+            // Out-of-bounds test: `addr > reserved − offset − width` ⇒ some byte of the access falls
+            // outside `[0, reserved)`. The compare is against a compile-time constant, so it never itself
+            // overflows.
+            let oob = match reserved.checked_sub(need) {
+                Some(limit) => {
+                    let lim = b.ins().iconst(I64, limit as i64);
+                    b.ins().icmp(IntCC::UnsignedGreaterThan, addr, lim)
+                }
+                // `offset + width` alone exceeds the reservation ⇒ no `addr` is in-bounds; always fault.
+                None => b.ins().iconst(I8, 1),
+            };
+            // **Branchless confinement** (invariant I1, D63), matching Wasmtime's spectre-guarded heap.
+            // No `trapnz`: `select_spectre_guard(oob, guard_offset, …)` redirects an out-of-bounds access
+            // to `guard_offset` — the offset of the **window's trailing guard page** from `mem_base` — so
+            // the load/store *itself* faults there (SIGSEGV → `MemoryFault`, unwound by the guard handler
+            // like any in-window guard fault), with no per-access branch.
+            //
+            // `guard_offset = round_up(win_reserved, page)` is always `PROT_NONE` (`GuestWindow` maps
+            // `[round_up(mapped,page), round_up(reserved,page)+page)` inaccessible), and
+            // `win_reserved == reserved`, so this is the window's own guard.
+            //
+            // `select_spectre_guard` is a **speculation barrier** (a data-dependent cmov, not a predicted
+            // branch): a *misspeculated* OOB access also receives `guard_offset`, so it can never
+            // speculatively read past the window — the same Spectre-v1 confinement the old AND mask gave,
+            // via the identical primitive Wasmtime uses (in-process nesting is defense-in-depth, not a
+            // promised Spectre boundary — DESIGN.md §2a). Dropping the per-access branch **and** the
+            // memory-operand AND (a 40-bit mask is not an x86 immediate, so it was a RIP-relative load each
+            // access) closes the residual array-kernel gap to Wasmtime-w64 (matmul 1.06→0.94,
+            // matmul_eb 1.34→0.97 temen÷wt64; see the `confine` harness / DESIGN.md §4). The
+            // clear-`MemoryFault`-at-the-offending-access property of §4/D38 is preserved — only the
+            // mechanism (guard-page fault vs `ud2`) differs.
+            let guard = b.ins().iconst(I64, lower.guard_offset as i64);
+            let confined = b.ins().select_spectre_guard(oob, guard, eff);
+            let base = b.use_var(lower.mem_var);
+            return b.ins().iadd(base, confined);
         }
+        // Elided (proven in-window) or the degenerate `mask == 0` (memoryless) path: no bounds check, and
+        // the mask kept only for `mask == 0`.
+        let confined = if elide {
+            eff
+        } else {
+            let m = b.ins().iconst(I64, lower.mask as i64);
+            b.ins().band(eff, m)
+        };
+        let base = b.use_var(lower.mem_var);
+        b.ins().iadd(base, confined)
     }
 }
 
-/// The §4 confinement lowering (invariant I1, **branchless confinement**, D63): bounds-test the
-/// final effective address `addr + offset` against `reserved − offset − width`, then
-/// `select_spectre_guard(oob, guard_offset, addr + offset)` and add the base, giving the physical
-/// address `mem_base + (oob ? guard_offset : addr + offset)`. An out-of-bounds access is redirected
-/// to `guard_offset` — the offset of the window's trailing guard page (`round_up(win_reserved,
-/// page)`) — so the access *itself* faults there (`MemoryFault`, the architectural fault, mirroring
-/// `temen_mask::Window::checked`), with no per-access branch. The
-/// `select_spectre_guard` is also a speculation barrier: a misspeculated OOB access likewise receives
-/// `guard_offset`, confining it to the guard — the Spectre-v1 hardening (§4, D63; supersedes the D38
-/// `trapnz` + `& mask` clamp).
-///
-/// When `elide` is set the check and clamp are both dropped — but **only** the caller's
-/// [`in_window`] proof (the address is provably `< size`) may set it, so the unclamped
-/// `addr + offset` already stays in `[0, size)` (a proven bound holds speculatively too:
-/// the proof is over data dependencies, e.g. `(i & K)*W`). This is the
-/// elide-when-provably-bounded half of §1a (D36–D38); a wrong proof is a confinement
-/// escape, caught by the escape-oracle (final-memory differential, §18).
-fn mask_addr(
-    b: &mut FunctionBuilder,
-    lower: &Lower,
-    addr: Value,
-    offset: u64,
-    elide: bool,
-    width: u32,
-) -> Value {
-    // Fold the immediate only when non-zero, so an offset-0 access keeps a minimal address
-    // expression (helps Cranelift's GVN / store-to-load forwarding recognize equal addresses).
-    let eff = if offset == 0 {
-        addr
-    } else {
-        let off = b.ins().iconst(I64, offset as i64);
-        b.ins().iadd(addr, off)
-    };
-    // A non-elided access is confined by a bounds test + a branchless spectre-guard redirect (invariant
-    // I1, **branchless confinement**, §4/D63): the access `[addr+offset, addr+offset+width)` must lie in
-    // the reserved domain `[0, reserved)`, else a clear `MemoryFault` fires *at the offending access*
-    // (vs the old mask silently wrapping a wild access to some other in-window byte). The bounds test
-    // compares the dynamic `addr` against the compile-time constant `reserved - offset - width`, so it
-    // never itself overflows; an out-of-bounds address is redirected (via `select_spectre_guard`, no
-    // branch) to the enclosing window's trailing guard page and faults there. Within the reservation,
-    // the committed-ness of `[0, mapped)` (and any page the guest `grow`s into the tail) is enforced by
-    // the `PROT_NONE` guard region — a stray `[mapped, reserved)` access faults there. This mirrors the
-    // interpreter's `confine_checked` (reserved-domain bound) + `check_prot` (per-page) — the redirect
-    // is invisible to that mirror (it only fires on an access the interpreter also faults; the
-    // interpreter doesn't speculate) — so the two agree on the same fault under the §18 escape oracle.
-    // Elided accesses (proven `< reserved`) need no check. The no-memory / degenerate `mask == 0`
-    // case keeps the mask (a 1-byte / memoryless window has no reservation to bound against).
-    if !elide && lower.mask != 0 {
-        // `reserved = mask + 1` (a power of two ≤ 2^63); the reservation this window is confined to.
-        let reserved = lower.mask.wrapping_add(1);
-        let need = (width as u64).saturating_add(offset);
-        // Out-of-bounds test: `addr > reserved − offset − width` ⇒ some byte of the access falls
-        // outside `[0, reserved)`. The compare is against a compile-time constant, so it never itself
-        // overflows.
-        let oob = match reserved.checked_sub(need) {
-            Some(limit) => {
-                let lim = b.ins().iconst(I64, limit as i64);
-                b.ins().icmp(IntCC::UnsignedGreaterThan, addr, lim)
-            }
-            // `offset + width` alone exceeds the reservation ⇒ no `addr` is in-bounds; always fault.
-            None => b.ins().iconst(I8, 1),
-        };
-        // **Branchless confinement** (invariant I1, D63), matching Wasmtime's spectre-guarded heap.
-        // No `trapnz`: `select_spectre_guard(oob, guard_offset, …)` redirects an out-of-bounds access
-        // to `guard_offset` — the offset of the **window's trailing guard page** from `mem_base` — so
-        // the load/store *itself* faults there (SIGSEGV → `MemoryFault`, unwound by the guard handler
-        // like any in-window guard fault), with no per-access branch.
-        //
-        // `guard_offset = round_up(win_reserved, page)` is always `PROT_NONE` (`GuestWindow` maps
-        // `[round_up(mapped,page), round_up(reserved,page)+page)` inaccessible), and
-        // `win_reserved == reserved`, so this is the window's own guard.
-        //
-        // `select_spectre_guard` is a **speculation barrier** (a data-dependent cmov, not a predicted
-        // branch): a *misspeculated* OOB access also receives `guard_offset`, so it can never
-        // speculatively read past the window — the same Spectre-v1 confinement the old AND mask gave,
-        // via the identical primitive Wasmtime uses (in-process nesting is defense-in-depth, not a
-        // promised Spectre boundary — DESIGN.md §2a). Dropping the per-access branch **and** the
-        // memory-operand AND (a 40-bit mask is not an x86 immediate, so it was a RIP-relative load each
-        // access) closes the residual array-kernel gap to Wasmtime-w64 (matmul 1.06→0.94,
-        // matmul_eb 1.34→0.97 temen÷wt64; see the `confine` harness / DESIGN.md §4). The
-        // clear-`MemoryFault`-at-the-offending-access property of §4/D38 is preserved — only the
-        // mechanism (guard-page fault vs `ud2`) differs.
-        let guard = b.ins().iconst(I64, lower.guard_offset as i64);
-        let confined = b.ins().select_spectre_guard(oob, guard, eff);
-        let base = b.use_var(lower.mem_var);
-        return b.ins().iadd(base, confined);
-    }
-    // Elided (proven in-window) or the degenerate `mask == 0` (memoryless) path: no bounds check, and
-    // the mask kept only for `mask == 0`.
-    let confined = if elide {
-        eff
-    } else {
-        let m = b.ins().iconst(I64, lower.mask as i64);
-        b.ins().band(eff, m)
-    };
-    let base = b.use_var(lower.mem_var);
-    b.ins().iadd(base, confined)
-}
+use confine_gate::{CheckedBases, ConfineMode};
 
 /// §2.2 / #2164 — a demand-paged child's **page check** of a `len`-byte access at `phys`, emitted after
 /// the access's confinement (and, for an atomic, its alignment check: the interpreters' order). An
@@ -14149,17 +14251,28 @@ fn copy_inline(
     src: u32,
     n: u32,
 ) -> Result<(), JitError> {
-    let size = lower.mask.wrapping_add(1);
-    let mut confine = |b: &mut FunctionBuilder, idx: u32| -> Result<Value, JitError> {
-        let a = get(vals, idx)?;
-        Ok(if in_window(ub_at(ubs, idx), 0, n, size) {
-            mask_addr(b, lower, a, 0, true, n)
-        } else {
-            checked.confine(b, lower, a, 0, n)
-        })
-    };
-    let s = confine(b, src)?;
-    let d = confine(b, dst)?;
+    let s = confine_gate::confine(
+        b,
+        lower,
+        checked,
+        ubs,
+        vals,
+        src,
+        0,
+        n,
+        ConfineMode::ElideOrShare,
+    )?;
+    let d = confine_gate::confine(
+        b,
+        lower,
+        checked,
+        ubs,
+        vals,
+        dst,
+        0,
+        n,
+        ConfineMode::ElideOrShare,
+    )?;
     // #2164: the source's pages, then the destination's, as the interpreters check a copy's spans.
     emit_page_check(b, lower, s, n, 0);
     emit_page_check(b, lower, d, n, PAGE_MISS_WRITE);
