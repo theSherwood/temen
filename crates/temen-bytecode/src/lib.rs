@@ -22,4 +22,4 @@ pub use debug::{
     MemAccess, MemWatch, ValueSite, ValueWatch, VarValue, WatchKind,
 };
 pub use ops::Reg;
-pub use vm::{step, step_one, ExecState, MemView, StepConfig};
+pub use vm::{step, step_one, BackedPage, ExecState, MemView, StepConfig};

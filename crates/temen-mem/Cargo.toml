@@ -13,6 +13,17 @@ publish = false
 # temen-mask.
 
 [target.'cfg(unix)'.dependencies]
-# Anonymous lazy `mmap` for the demand-zeroed region. Unix only; other targets (Windows) fall back
-# to the page-table (`BTreeMap`) backing, which is single-threaded-only.
+# Anonymous lazy `mmap` for the demand-zeroed region and `memfd_create`/`shm_open` for §13
+# `SharedMem` backings.
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Windows pagefile-backed sections (`CreateFileMappingW`/`MapViewOfFile`) and `GetSystemInfo`
+# for §13 `SharedMem` backings and allocation granularity.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+] }
+

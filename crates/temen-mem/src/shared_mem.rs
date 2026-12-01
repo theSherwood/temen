@@ -1,0 +1,670 @@
+//! OS-backed §13 `SharedRegion` storage (`#3191` / `#3187`).
+//!
+//! Encapsulates platform shared-memory objects so `temen-kernel` and `temen-runtime` remain
+//! `#![forbid(unsafe_code)]`:
+//! - **Unix:** anonymous `memfd_create` (Linux/Android) or immediately-unlinked `shm_open`
+//!   (macOS/BSD), sized to whole host pages and mapped `MAP_SHARED` into the host for software
+//!   accesses and hardware atomics, while exposing `os_fd()` for hardware `MAP_SHARED | MAP_FIXED`
+//!   aliasing into `GuestWindow`.
+//! - **Windows:** anonymous `CreateFileMappingW(INVALID_HANDLE_VALUE, ...)` pagefile section sized
+//!   to whole allocation granules (64 KiB) and mapped into the host via `MapViewOfFile`, while
+//!   exposing `os_section()` for hardware `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` aliasing.
+//! - **Wasm / other:** safe [`crate::Region`] backing (no OS fd/section).
+
+use crate::RmwOp;
+
+/// Host virtual-memory page size (bytes, power of two).
+#[inline]
+pub fn host_page_size() -> u64 {
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CACHED: AtomicU64 = AtomicU64::new(0);
+        let v = CACHED.load(Ordering::Relaxed);
+        if v != 0 {
+            return v;
+        }
+        // SAFETY: `sysconf(_SC_PAGESIZE)` reads a process-constant OS parameter.
+        let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let p = if p > 0 && (p as u64).is_power_of_two() {
+            p as u64
+        } else {
+            4096
+        };
+        CACHED.store(p, Ordering::Relaxed);
+        p
+    }
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CACHED: AtomicU64 = AtomicU64::new(0);
+        let v = CACHED.load(Ordering::Relaxed);
+        if v != 0 {
+            return v;
+        }
+        // SAFETY: `GetSystemInfo` writes a POD `SYSTEM_INFO` struct.
+        let p = unsafe {
+            let mut info: windows_sys::Win32::System::SystemInformation::SYSTEM_INFO =
+                core::mem::zeroed();
+            windows_sys::Win32::System::SystemInformation::GetSystemInfo(&mut info);
+            let ps = u64::from(info.dwPageSize);
+            if ps > 0 && ps.is_power_of_two() {
+                ps
+            } else {
+                4096
+            }
+        };
+        CACHED.store(p, Ordering::Relaxed);
+        p
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        4096
+    }
+}
+
+/// Host shared-region mapping granularity (bytes, power of two): equals [`host_page_size`] on
+/// Unix/wasm, and `dwAllocationGranularity` (64 KiB) on Windows (`MapViewOfFile3` requirement).
+#[inline]
+pub fn host_region_granularity() -> u64 {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CACHED: AtomicU64 = AtomicU64::new(0);
+        let v = CACHED.load(Ordering::Relaxed);
+        if v != 0 {
+            return v;
+        }
+        // SAFETY: `GetSystemInfo` writes a POD `SYSTEM_INFO` struct.
+        let g = unsafe {
+            let mut info: windows_sys::Win32::System::SystemInformation::SYSTEM_INFO =
+                core::mem::zeroed();
+            windows_sys::Win32::System::SystemInformation::GetSystemInfo(&mut info);
+            let ag = u64::from(info.dwAllocationGranularity);
+            if ag > 0 && ag.is_power_of_two() {
+                ag
+            } else {
+                65536
+            }
+        };
+        CACHED.store(g, Ordering::Relaxed);
+        g
+    }
+    #[cfg(not(windows))]
+    {
+        host_page_size()
+    }
+}
+
+/// Hardware-atomic helper on a host `MAP_SHARED` / `MapViewOfFile` pointer covering `[0, len)`.
+///
+/// # Safety
+/// `ptr` must be page-aligned and point to a readable/writable mapping of at least `len` bytes
+/// for the duration of the call.
+#[cfg(any(unix, windows))]
+unsafe fn ptr_atomic_load(ptr: *mut u8, len: usize, off: u64, width: u32) -> u64 {
+    use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
+    let (off, w) = (off as usize, width as usize);
+    if !matches!(w, 1 | 2 | 4 | 8)
+        || !off.is_multiple_of(w)
+        || off.checked_add(w).is_none_or(|e| e > len)
+    {
+        return 0;
+    }
+    // SAFETY: bounds and alignment checked above.
+    let p = unsafe { ptr.add(off) };
+    match w {
+        1 => u64::from(unsafe { AtomicU8::from_ptr(p).load(SeqCst) }),
+        2 => u64::from(unsafe { AtomicU16::from_ptr(p.cast::<u16>()).load(SeqCst) }),
+        4 => u64::from(unsafe { AtomicU32::from_ptr(p.cast::<u32>()).load(SeqCst) }),
+        _ => unsafe { AtomicU64::from_ptr(p.cast::<u64>()).load(SeqCst) },
+    }
+}
+
+/// # Safety
+/// Same as [`ptr_atomic_load`].
+#[cfg(any(unix, windows))]
+unsafe fn ptr_atomic_store(ptr: *mut u8, len: usize, off: u64, width: u32, val: u64) {
+    use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
+    let (off, w) = (off as usize, width as usize);
+    if !matches!(w, 1 | 2 | 4 | 8)
+        || !off.is_multiple_of(w)
+        || off.checked_add(w).is_none_or(|e| e > len)
+    {
+        return;
+    }
+    // SAFETY: bounds and alignment checked above.
+    let p = unsafe { ptr.add(off) };
+    match w {
+        1 => unsafe { AtomicU8::from_ptr(p).store(val as u8, SeqCst) },
+        2 => unsafe { AtomicU16::from_ptr(p.cast::<u16>()).store(val as u16, SeqCst) },
+        4 => unsafe { AtomicU32::from_ptr(p.cast::<u32>()).store(val as u32, SeqCst) },
+        _ => unsafe { AtomicU64::from_ptr(p.cast::<u64>()).store(val, SeqCst) },
+    }
+}
+
+/// # Safety
+/// Same as [`ptr_atomic_load`].
+#[cfg(any(unix, windows))]
+unsafe fn ptr_atomic_rmw(
+    ptr: *mut u8,
+    len: usize,
+    off: u64,
+    width: u32,
+    op: RmwOp,
+    val: u64,
+) -> u64 {
+    use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
+    let (off, w) = (off as usize, width as usize);
+    if !matches!(w, 1 | 2 | 4 | 8)
+        || !off.is_multiple_of(w)
+        || off.checked_add(w).is_none_or(|e| e > len)
+    {
+        return 0;
+    }
+    // SAFETY: bounds and alignment checked above.
+    let p = unsafe { ptr.add(off) };
+    macro_rules! do_rmw {
+        ($a:ty, $t:ty) => {{
+            let a = unsafe { <$a>::from_ptr(p.cast::<$t>()) };
+            let v = val as $t;
+            let old = match op {
+                RmwOp::Add => a.fetch_add(v, SeqCst),
+                RmwOp::Sub => a.fetch_sub(v, SeqCst),
+                RmwOp::And => a.fetch_and(v, SeqCst),
+                RmwOp::Or => a.fetch_or(v, SeqCst),
+                RmwOp::Xor => a.fetch_xor(v, SeqCst),
+                RmwOp::Xchg => a.swap(v, SeqCst),
+            };
+            u64::from(old)
+        }};
+    }
+    match w {
+        1 => do_rmw!(AtomicU8, u8),
+        2 => do_rmw!(AtomicU16, u16),
+        4 => do_rmw!(AtomicU32, u32),
+        _ => do_rmw!(AtomicU64, u64),
+    }
+}
+
+/// # Safety
+/// Same as [`ptr_atomic_load`].
+#[cfg(any(unix, windows))]
+unsafe fn ptr_atomic_cmpxchg(
+    ptr: *mut u8,
+    len: usize,
+    off: u64,
+    width: u32,
+    expected: u64,
+    replacement: u64,
+) -> u64 {
+    use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
+    let (off, w) = (off as usize, width as usize);
+    if !matches!(w, 1 | 2 | 4 | 8)
+        || !off.is_multiple_of(w)
+        || off.checked_add(w).is_none_or(|e| e > len)
+    {
+        return 0;
+    }
+    // SAFETY: bounds and alignment checked above.
+    let p = unsafe { ptr.add(off) };
+    macro_rules! do_cas {
+        ($a:ty, $t:ty) => {{
+            let a = unsafe { <$a>::from_ptr(p.cast::<$t>()) };
+            let res = a.compare_exchange(expected as $t, replacement as $t, SeqCst, SeqCst);
+            u64::from(match res {
+                Ok(old) | Err(old) => old,
+            })
+        }};
+    }
+    match w {
+        1 => do_cas!(AtomicU8, u8),
+        2 => do_cas!(AtomicU16, u16),
+        4 => do_cas!(AtomicU32, u32),
+        _ => do_cas!(AtomicU64, u64),
+    }
+}
+
+/// # Safety
+/// `ptr` must point to a valid mapping of `[0, len)` bytes for the duration of the call.
+#[cfg(any(unix, windows))]
+unsafe fn ptr_read_into(ptr: *mut u8, len: usize, off: u64, out: &mut [u8]) {
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    let start = off as usize;
+    for (i, dst) in out.iter_mut().enumerate() {
+        let Some(idx) = start.checked_add(i) else {
+            *dst = 0;
+            continue;
+        };
+        if idx < len {
+            // SAFETY: `idx < len` and `ptr` maps `[0, len)` via relaxed byte atomic (defined
+            // even under concurrent guest data races).
+            *dst = unsafe { AtomicU8::from_ptr(ptr.add(idx)).load(Relaxed) };
+        } else {
+            *dst = 0;
+        }
+    }
+}
+
+/// # Safety
+/// `ptr` must point to a valid writable mapping of `[0, len)` bytes for the duration of the call.
+#[cfg(any(unix, windows))]
+unsafe fn ptr_write_from(ptr: *mut u8, len: usize, off: u64, src: &[u8]) {
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    let start = off as usize;
+    for (i, &b) in src.iter().enumerate() {
+        let Some(idx) = start.checked_add(i) else {
+            break;
+        };
+        if idx < len {
+            // SAFETY: `idx < len` and `ptr` maps `[0, len)` RW via relaxed byte atomic.
+            unsafe { AtomicU8::from_ptr(ptr.add(idx)).store(b, Relaxed) };
+        }
+    }
+}
+
+// ================================ Platform SharedMem ================================
+
+#[cfg(unix)]
+mod imp {
+    use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    pub struct SharedMem {
+        fd: OwnedFd,
+        ptr: *mut u8,
+        cap: usize,
+        len: usize,
+    }
+
+    // SAFETY: `fd`/`ptr` refer to a process-wide shared-memory mapping with no thread affinity.
+    // All reads/writes use atomic accesses so concurrent guest races never cause host UB.
+    unsafe impl Send for SharedMem {}
+    unsafe impl Sync for SharedMem {}
+
+    fn create_region_fd(cap: usize) -> std::io::Result<OwnedFd> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // SAFETY: valid NUL-terminated name; returns a fresh owned fd or -1.
+        let raw = unsafe { libc::memfd_create(c"temen_region".as_ptr(), libc::MFD_CLOEXEC) };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let raw = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let uniq = ((std::process::id() as u64) << 24) ^ SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = format!("/temen{uniq:x}\0");
+            // SAFETY: valid NUL-terminated name; O_EXCL creates a fresh object.
+            let raw = unsafe {
+                libc::shm_open(
+                    name.as_ptr() as *const libc::c_char,
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                    0o600 as libc::c_int,
+                )
+            };
+            if raw >= 0 {
+                // SAFETY: immediately unlink so the fd alone owns the anonymous object.
+                unsafe { libc::shm_unlink(name.as_ptr() as *const libc::c_char) };
+            }
+            raw
+        };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a fresh owned fd.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: size the fresh object once before any mmap.
+        if unsafe { libc::ftruncate(raw, cap as libc::off_t) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(fd)
+    }
+
+    impl SharedMem {
+        pub fn try_new(len: usize) -> Result<SharedMem, i32> {
+            let page = host_page_size() as usize;
+            let cap = len
+                .max(1)
+                .div_ceil(page)
+                .checked_mul(page)
+                .ok_or(libc::ENOMEM)?;
+            let fd = create_region_fd(cap).map_err(|e| e.raw_os_error().unwrap_or(libc::ENOMEM))?;
+            // SAFETY: maps `[0, cap)` RW of our fresh fd into host VA.
+            let ptr = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    cap,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                let err = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::ENOMEM);
+                return Err(err);
+            }
+            Ok(SharedMem {
+                fd,
+                ptr: ptr as *mut u8,
+                cap,
+                len,
+            })
+        }
+
+        #[inline]
+        pub fn len(&self) -> u64 {
+            self.len as u64
+        }
+
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        #[inline]
+        pub fn read_into(&self, off: u64, out: &mut [u8]) {
+            // SAFETY: `self.ptr` maps `[0, self.cap)` with `self.len <= self.cap`.
+            unsafe { ptr_read_into(self.ptr, self.len, off, out) }
+        }
+
+        #[inline]
+        pub fn write_from(&self, off: u64, src: &[u8]) {
+            // SAFETY: `self.ptr` maps `[0, self.cap)` RW with `self.len <= self.cap`.
+            unsafe { ptr_write_from(self.ptr, self.len, off, src) }
+        }
+
+        #[inline]
+        pub fn atomic_load(&self, off: u64, width: u32) -> u64 {
+            // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)`.
+            unsafe { ptr_atomic_load(self.ptr, self.len, off, width) }
+        }
+
+        #[inline]
+        pub fn atomic_store(&self, off: u64, width: u32, val: u64) {
+            // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)` RW.
+            unsafe { ptr_atomic_store(self.ptr, self.len, off, width, val) }
+        }
+
+        #[inline]
+        pub fn atomic_rmw(&self, off: u64, width: u32, op: RmwOp, val: u64) -> u64 {
+            // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)` RW.
+            unsafe { ptr_atomic_rmw(self.ptr, self.len, off, width, op, val) }
+        }
+
+        #[inline]
+        pub fn atomic_cmpxchg(&self, off: u64, width: u32, expected: u64, replacement: u64) -> u64 {
+            // SAFETY: `self.ptr` is page-aligned and maps `[0, self.len)` RW.
+            unsafe { ptr_atomic_cmpxchg(self.ptr, self.len, off, width, expected, replacement) }
+        }
+
+        #[inline]
+        pub fn os_fd(&self) -> Option<i32> {
+            Some(self.fd.as_raw_fd())
+        }
+
+        #[inline]
+        pub fn os_section(&self) -> Option<isize> {
+            None
+        }
+    }
+
+    impl Drop for SharedMem {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` is the host `mmap` of `self.cap` bytes created in `try_new`.
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.cap);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use core::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+        MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+    };
+
+    pub struct SharedMem {
+        section: HANDLE,
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    // SAFETY: process-wide section mapping with atomic accesses; no thread affinity.
+    unsafe impl Send for SharedMem {}
+    unsafe impl Sync for SharedMem {}
+
+    impl SharedMem {
+        pub fn try_new(len: usize) -> Result<SharedMem, i32> {
+            let gran = host_region_granularity() as usize;
+            let cap = len.max(1).div_ceil(gran).checked_mul(gran).ok_or(12)?; // ENOMEM
+            let hi = ((cap as u64) >> 32) as u32;
+            let lo = (cap as u64 & 0xffff_ffff) as u32;
+            // SAFETY: creates an unnamed pagefile-backed RW section of `cap` bytes.
+            let section = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    core::ptr::null(),
+                    PAGE_READWRITE,
+                    hi,
+                    lo,
+                    core::ptr::null(),
+                )
+            };
+            if section.is_null() {
+                return Err(12); // ENOMEM
+            }
+            // SAFETY: maps the full section RW into host VA.
+            let view = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, cap) };
+            if view.Value.is_null() {
+                // SAFETY: close section on error.
+                unsafe { CloseHandle(section) };
+                return Err(12);
+            }
+            Ok(SharedMem {
+                section,
+                ptr: view.Value as *mut u8,
+                len,
+            })
+        }
+
+        #[inline]
+        pub fn len(&self) -> u64 {
+            self.len as u64
+        }
+
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        #[inline]
+        pub fn read_into(&self, off: u64, out: &mut [u8]) {
+            // SAFETY: `self.ptr` maps `[0, cap)` with `self.len <= cap`.
+            unsafe { ptr_read_into(self.ptr, self.len, off, out) }
+        }
+
+        #[inline]
+        pub fn write_from(&self, off: u64, src: &[u8]) {
+            // SAFETY: `self.ptr` maps `[0, cap)` RW with `self.len <= cap`.
+            unsafe { ptr_write_from(self.ptr, self.len, off, src) }
+        }
+
+        #[inline]
+        pub fn atomic_load(&self, off: u64, width: u32) -> u64 {
+            // SAFETY: `self.ptr` is 64 KiB-aligned and maps `[0, self.len)`.
+            unsafe { ptr_atomic_load(self.ptr, self.len, off, width) }
+        }
+
+        #[inline]
+        pub fn atomic_store(&self, off: u64, width: u32, val: u64) {
+            // SAFETY: `self.ptr` is 64 KiB-aligned and maps `[0, self.len)` RW.
+            unsafe { ptr_atomic_store(self.ptr, self.len, off, width, val) }
+        }
+
+        #[inline]
+        pub fn atomic_rmw(&self, off: u64, width: u32, op: RmwOp, val: u64) -> u64 {
+            // SAFETY: `self.ptr` is 64 KiB-aligned and maps `[0, self.len)` RW.
+            unsafe { ptr_atomic_rmw(self.ptr, self.len, off, width, op, val) }
+        }
+
+        #[inline]
+        pub fn atomic_cmpxchg(&self, off: u64, width: u32, expected: u64, replacement: u64) -> u64 {
+            // SAFETY: `self.ptr` is 64 KiB-aligned and maps `[0, self.len)` RW.
+            unsafe { ptr_atomic_cmpxchg(self.ptr, self.len, off, width, expected, replacement) }
+        }
+
+        #[inline]
+        pub fn os_fd(&self) -> Option<i32> {
+            None
+        }
+
+        #[inline]
+        pub fn os_section(&self) -> Option<isize> {
+            Some(self.section as isize)
+        }
+    }
+
+    impl Drop for SharedMem {
+        fn drop(&mut self) {
+            // SAFETY: unmap host view then close section handle owned by `self`.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.ptr as *mut c_void,
+                });
+                CloseHandle(self.section);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod imp {
+    use super::*;
+    use crate::Region;
+
+    pub struct SharedMem {
+        region: Region,
+        len: u64,
+    }
+
+    impl SharedMem {
+        pub fn try_new(len: usize) -> Result<SharedMem, i32> {
+            let len_u64 = len as u64;
+            Ok(SharedMem {
+                region: Region::new(len_u64.max(1), 4096),
+                len: len_u64,
+            })
+        }
+
+        #[inline]
+        pub fn len(&self) -> u64 {
+            self.len
+        }
+
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        #[inline]
+        pub fn read_into(&self, off: u64, out: &mut [u8]) {
+            self.region.read_into(off, out);
+        }
+
+        #[inline]
+        pub fn write_from(&self, off: u64, src: &[u8]) {
+            self.region.write_from(off, src);
+        }
+
+        #[inline]
+        pub fn atomic_load(&self, off: u64, width: u32) -> u64 {
+            self.region.atomic_load(off, width)
+        }
+
+        #[inline]
+        pub fn atomic_store(&self, off: u64, width: u32, val: u64) {
+            self.region.atomic_store(off, width, val);
+        }
+
+        #[inline]
+        pub fn atomic_rmw(&self, off: u64, width: u32, op: RmwOp, val: u64) -> u64 {
+            self.region.atomic_rmw(off, width, op, val)
+        }
+
+        #[inline]
+        pub fn atomic_cmpxchg(&self, off: u64, width: u32, expected: u64, replacement: u64) -> u64 {
+            self.region
+                .atomic_cmpxchg(off, width, expected, replacement)
+        }
+
+        #[inline]
+        pub fn os_fd(&self) -> Option<i32> {
+            None
+        }
+
+        #[inline]
+        pub fn os_section(&self) -> Option<isize> {
+            None
+        }
+    }
+}
+
+pub use imp::SharedMem;
+
+impl SharedMem {
+    /// Allocate a fresh [`SharedMem`] initialized with `bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<SharedMem, i32> {
+        let m = Self::try_new(bytes.len())?;
+        if !bytes.is_empty() {
+            m.write_from(0, bytes);
+        }
+        Ok(m)
+    }
+
+    /// Snapshot the full logical contents `[0, len)` into a `Vec<u8>`.
+    pub fn snapshot_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.len() as usize];
+        if !out.is_empty() {
+            self.read_into(0, &mut out);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_mem_rw_and_atomics() {
+        let m = SharedMem::try_new(8192).expect("alloc shared mem");
+        assert_eq!(m.len(), 8192);
+        #[cfg(unix)]
+        assert!(m.os_fd().is_some());
+        #[cfg(windows)]
+        assert!(m.os_section().is_some());
+
+        m.write_from(16, b"hello");
+        let mut buf = [0u8; 5];
+        m.read_into(16, &mut buf);
+        assert_eq!(&buf, b"hello");
+
+        assert_eq!(m.atomic_rmw(0, 8, RmwOp::Or, 0x0f), 0);
+        assert_eq!(m.atomic_rmw(0, 8, RmwOp::Or, 0xf0), 0x0f);
+        assert_eq!(m.atomic_load(0, 8), 0xff);
+        assert_eq!(m.atomic_rmw(8, 4, RmwOp::Add, 1), 0);
+        assert_eq!(m.atomic_cmpxchg(8, 4, 1, 7), 1);
+        assert_eq!(m.atomic_load(8, 4), 7);
+
+        let snap = m.snapshot_bytes();
+        let m2 = SharedMem::from_bytes(&snap).expect("restore shared mem");
+        assert_eq!(m2.atomic_load(0, 8), 0xff);
+        assert_eq!(m2.atomic_load(8, 4), 7);
+    }
+}

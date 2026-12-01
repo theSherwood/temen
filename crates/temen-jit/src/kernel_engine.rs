@@ -17,6 +17,7 @@
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -34,14 +35,18 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
+use temen_ir::durable_abi::ShadowArena;
 use temen_ir::{
-    AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FCmpOp, FloatTy, Func, FuncType, ImplExport, Import,
-    Inst, IntTy, IntUnOp, Module as IrModule, Ordering as IrOrdering, Terminator, TypeEntry,
-    VBitBinOp, VCvtOp, VFCmpOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp, VSatBinOp,
-    VShape, VShiftOp, ValIdx, ValType, CAP_DYN_TYPE_ID, CAP_IMPORT_ATTACH_TYPE_ID,
+    errno, AtomicRmwOp, BinOp, CastOp, CmpOp, ConvOp, FCmpOp, FloatTy, Func, FuncType, ImplExport,
+    Import, Inst, IntTy, IntUnOp, Module as IrModule, Ordering as IrOrdering, Terminator,
+    TypeEntry, VBitBinOp, VCvtOp, VFCmpOp, VICmpOp, VIntBinOp, VIntUnOp, VNarrowOp, VPMinMaxOp,
+    VSatBinOp, VShape, VShiftOp, ValIdx, ValType, CAP_DYN_TYPE_ID, CAP_IMPORT_ATTACH_TYPE_ID,
     CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID,
 };
-use temen_kernel::{FuelCell, GuestMem, PageProt, PageRun, Trap, TypeId, MAX_CAP_ARGS};
+use temen_kernel::{
+    BackedRun, FuelCell, GuestMem, MemSpaceId, PageProt, PageRun, SharedBacking, Trap, TypeId,
+    MAX_CAP_ARGS,
+};
 
 use crate::mem::{self, GuestWindow, Prot};
 
@@ -295,12 +300,54 @@ pub struct KernelBridgeHolder {
     pub bridge: Arc<dyn KernelBridge>,
 }
 
+struct KernelBackedPage {
+    backing: Arc<dyn SharedBacking>,
+    region_off: u64,
+    writable: bool,
+}
+
+struct KernelMemState {
+    prots: Vec<PageProt>,
+    backed: BTreeMap<u64, KernelBackedPage>,
+    shadow: Option<ShadowArena>,
+}
+
+fn validate_kernel_page_range(
+    off: u64,
+    len: u64,
+    reserved: u64,
+    null_guard: u64,
+    page: u64,
+    shadow: Option<ShadowArena>,
+) -> Result<(u64, u64, u64), i64> {
+    if len == 0 || !off.is_multiple_of(page) || off < null_guard {
+        return Err(errno::EINVAL);
+    }
+    let end = off.checked_add(len).ok_or(errno::EINVAL)?;
+    let rounded_end = end
+        .checked_add(page - 1)
+        .map(|x| x & !(page - 1))
+        .ok_or(errno::EINVAL)?;
+    if rounded_end > reserved {
+        return Err(errno::EINVAL);
+    }
+    let first = off / page;
+    let last = (rounded_end / page) - 1;
+    if let Some(sh) = shadow {
+        if sh.fences(first, last, page) {
+            return Err(errno::EINVAL);
+        }
+    }
+    Ok((first, last, rounded_end))
+}
+
 /// Hardware guard-paged linear memory window for `Engine::Cranelift` (reuses `mem::GuestWindow`).
 pub struct KernelMemory {
     window: GuestWindow,
     reserved: u64,
     mapped: AtomicU64,
-    prots: Mutex<Vec<PageProt>>,
+    null_guard: u64,
+    state: Mutex<KernelMemState>,
 }
 
 // SAFETY: `GuestWindow` is an OS virtual memory mapping with no thread affinity; concurrent guest
@@ -360,18 +407,26 @@ impl KernelMemory {
         // Invariant 13 (#1094): unconditionally unmap [0, POWERBOX_NULL_GUARD) when the window is
         // at least that large.
         let guard = temen_ir::module_null_guard();
-        if guard > 0 && guard <= initial_bytes as u64 {
+        let null_guard = if guard > 0 && guard <= initial_bytes as u64 {
             let _ = window.seed_null_guard(guard);
             let guard_pages = (guard / p_u64) as usize;
             for p in prots.iter_mut().take(guard_pages.min(npages)) {
                 *p = PageProt::None;
             }
-        }
+            guard
+        } else {
+            0
+        };
         Some(Arc::new(KernelMemory {
             window,
             reserved: reserved_bytes as u64,
             mapped: AtomicU64::new(initial_bytes as u64),
-            prots: Mutex::new(prots),
+            null_guard,
+            state: Mutex::new(KernelMemState {
+                prots,
+                backed: BTreeMap::new(),
+                shadow: None,
+            }),
         }))
     }
 
@@ -381,8 +436,60 @@ impl KernelMemory {
             window: GuestWindow::try_new(0, 0).expect("empty GuestWindow"),
             reserved: 0,
             mapped: AtomicU64::new(0),
-            prots: Mutex::new(Vec::new()),
+            null_guard: 0,
+            state: Mutex::new(KernelMemState {
+                prots: Vec::new(),
+                backed: BTreeMap::new(),
+                shadow: None,
+            }),
         })
+    }
+
+    /// Re-alias all §13 `SharedRegion` mappings from `self` into `dst` (used by `fork()`).
+    pub fn clone_aliases_into(&self, dst: &KernelMemory) -> Result<(), i64> {
+        struct AliasSpan {
+            win_off: u64,
+            region_off: u64,
+            len: u64,
+            writable: bool,
+            backing: Arc<dyn SharedBacking>,
+        }
+        let page = self.page_size();
+        let spans: Vec<AliasSpan> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out: Vec<AliasSpan> = Vec::new();
+            for (&pg, bp) in &st.backed {
+                let win_off = pg * page;
+                if let Some(last) = out.last_mut() {
+                    if last.win_off + last.len == win_off
+                        && last.backing.region_id() == bp.backing.region_id()
+                        && last.region_off + last.len == bp.region_off
+                        && last.writable == bp.writable
+                    {
+                        last.len += page;
+                        continue;
+                    }
+                }
+                out.push(AliasSpan {
+                    win_off,
+                    region_off: bp.region_off,
+                    len: page,
+                    writable: bp.writable,
+                    backing: Arc::clone(&bp.backing),
+                });
+            }
+            out
+        };
+        for span in spans {
+            dst.map_region(
+                span.win_off,
+                span.region_off,
+                span.len,
+                span.writable,
+                span.backing,
+            )?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -422,7 +529,7 @@ impl KernelMemory {
     pub fn atomic_load(&self, addr: u64, width64: bool) -> Option<u64> {
         let width = if width64 { 8u64 } else { 4u64 };
         let mapped = self.mapped();
-        let guard = temen_ir::module_null_guard();
+        let guard = self.null_guard;
         if guard > 0 && guard <= mapped && addr < guard {
             return None;
         }
@@ -479,6 +586,10 @@ impl GuestMem for KernelMemory {
 
     fn page_size(&self) -> u64 {
         mem::page_size() as u64
+    }
+
+    fn region_page_size(&self) -> u64 {
+        mem::region_granularity() as u64
     }
 
     fn read_bytes(&self, offset: u64, out: &mut [u8]) -> Result<(), Trap> {
@@ -550,7 +661,7 @@ impl GuestMem for KernelMemory {
             return Err(Trap::MemoryFault);
         }
         let end = offset.checked_add(len).ok_or(Trap::MemoryFault)?;
-        let mut prots = self.prots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mapped = self.mapped();
         if end > mapped {
             return Err(Trap::MemoryFault);
@@ -560,20 +671,42 @@ impl GuestMem for KernelMemory {
             PageProt::Ro => Prot::Ro,
             PageProt::Rw => Prot::Rw,
         };
-        if !self.window.protect(offset, len, hw) {
+        if prot == PageProt::None {
+            if self.window.unmap_to_none(offset, len).is_err() {
+                return Err(Trap::MemoryFault);
+            }
+        } else if !self.window.protect(offset, len, hw) {
             return Err(Trap::MemoryFault);
         }
         let first = (offset / page) as usize;
         let last = (end / page) as usize;
-        for p in prots.iter_mut().take(last).skip(first) {
-            *p = prot;
+        for pg in first..last {
+            if let Some(p) = st.prots.get_mut(pg) {
+                *p = prot;
+            }
+            let pg_u64 = pg as u64;
+            match prot {
+                PageProt::None => {
+                    st.backed.remove(&pg_u64);
+                }
+                PageProt::Ro => {
+                    if let Some(bp) = st.backed.get_mut(&pg_u64) {
+                        bp.writable = false;
+                    }
+                }
+                PageProt::Rw => {
+                    if let Some(bp) = st.backed.get_mut(&pg_u64) {
+                        bp.writable = true;
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     fn grow(&self, new_size: u64) -> Result<u64, Trap> {
         let page = self.page_size();
-        let mut prots = self.prots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let old = self.mapped();
         if new_size <= old {
             return Ok(old);
@@ -593,8 +726,8 @@ impl GuestMem for KernelMemory {
             return Err(Trap::MemoryFault);
         }
         let target_pages = (rounded / page) as usize;
-        if target_pages > prots.len() {
-            prots.resize(target_pages, PageProt::Rw);
+        if target_pages > st.prots.len() {
+            st.prots.resize(target_pages, PageProt::Rw);
         }
         self.mapped.store(rounded, Ordering::Release);
         Ok(old)
@@ -602,9 +735,9 @@ impl GuestMem for KernelMemory {
 
     fn page_runs(&self) -> Vec<PageRun> {
         let page = self.page_size();
-        let prots = self.prots.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut runs: Vec<PageRun> = Vec::new();
-        for (i, &prot) in prots.iter().enumerate() {
+        for (i, &prot) in st.prots.iter().enumerate() {
             let start = (i as u64) * page;
             if let Some(last) = runs.last_mut() {
                 if last.prot == prot {
@@ -619,6 +752,252 @@ impl GuestMem for KernelMemory {
             });
         }
         runs
+    }
+
+    fn futex_key(&self, addr: u64, default_space: MemSpaceId) -> (MemSpaceId, u64) {
+        let page = self.page_size();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pg = addr / page;
+        if let Some(bp) = st.backed.get(&pg) {
+            return (bp.backing.mem_space(), bp.region_off + addr % page);
+        }
+        (default_space, addr)
+    }
+
+    fn map_anon(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
+        let page = self.page_size();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, last, rounded_end) = validate_kernel_page_range(
+            offset,
+            len,
+            self.reserved,
+            self.null_guard,
+            page,
+            st.shadow,
+        )?;
+        for pg in first..=last {
+            if st.backed.contains_key(&pg) {
+                return Err(errno::EEXIST);
+            }
+        }
+        let span_len = (last - first + 1) * page;
+        if prot == PageProt::None {
+            let cur_mapped = self.mapped();
+            let unmap_end = rounded_end.min(cur_mapped);
+            if unmap_end > offset {
+                self.window.unmap_to_none(offset, unmap_end - offset)?;
+            }
+            let lim = (st.prots.len() as u64).min(last + 1);
+            for pg in first..lim {
+                st.prots[pg as usize] = PageProt::None;
+            }
+            return Ok(());
+        }
+        let hw = match prot {
+            PageProt::Rw => Prot::Rw,
+            PageProt::Ro => Prot::Ro,
+            PageProt::None => Prot::None,
+        };
+        self.window.map_anon_zeroed(offset, span_len, hw)?;
+        let target_pages = (rounded_end / page) as usize;
+        if target_pages > st.prots.len() {
+            st.prots.resize(target_pages, PageProt::None);
+        }
+        for pg in first..=last {
+            st.prots[pg as usize] = prot;
+        }
+        let old = self.mapped();
+        if rounded_end > old {
+            self.mapped.store(rounded_end, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn unmap_range(&self, offset: u64, len: u64) -> Result<(), i64> {
+        let page = self.page_size();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, last, _rounded_end) = validate_kernel_page_range(
+            offset,
+            len,
+            self.reserved,
+            self.null_guard,
+            page,
+            st.shadow,
+        )?;
+        let span_len = (last - first + 1) * page;
+        self.window.unmap_to_none(offset, span_len)?;
+        for pg in first..=last {
+            st.backed.remove(&pg);
+            if (pg as usize) < st.prots.len() {
+                st.prots[pg as usize] = PageProt::None;
+            }
+        }
+        Ok(())
+    }
+
+    fn protect_range(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
+        let page = self.page_size();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, last, rounded_end) = validate_kernel_page_range(
+            offset,
+            len,
+            self.reserved,
+            self.null_guard,
+            page,
+            st.shadow,
+        )?;
+        let span_len = (last - first + 1) * page;
+        if prot == PageProt::None {
+            self.window.unmap_to_none(offset, span_len)?;
+            for pg in first..=last {
+                st.backed.remove(&pg);
+                if (pg as usize) < st.prots.len() {
+                    st.prots[pg as usize] = PageProt::None;
+                }
+            }
+            return Ok(());
+        }
+        let hw = match prot {
+            PageProt::Rw => Prot::Rw,
+            PageProt::Ro => Prot::Ro,
+            PageProt::None => Prot::None,
+        };
+        // Commit any unbacked/tail pages in `[first..=last]` without zeroing already-committed or
+        // backed pages, then apply the requested protection.
+        let old = self.mapped();
+        if rounded_end > old {
+            let commit_start = offset.max(old);
+            if rounded_end > commit_start
+                && !self
+                    .window
+                    .commit_range(commit_start, rounded_end - commit_start)
+            {
+                return Err(errno::ENOMEM);
+            }
+        }
+        if !self.window.protect(offset, span_len, hw) {
+            return Err(errno::ENOMEM);
+        }
+        let target_pages = (rounded_end / page) as usize;
+        if target_pages > st.prots.len() {
+            st.prots.resize(target_pages, PageProt::None);
+        }
+        for pg in first..=last {
+            st.prots[pg as usize] = prot;
+            if let Some(bp) = st.backed.get_mut(&pg) {
+                bp.writable = prot == PageProt::Rw;
+            }
+        }
+        if rounded_end > old {
+            self.mapped.store(rounded_end, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn map_region(
+        &self,
+        win_off: u64,
+        region_off: u64,
+        len: u64,
+        writable: bool,
+        backing: Arc<dyn SharedBacking>,
+    ) -> Result<(), i64> {
+        let page = self.page_size();
+        let gran = self.region_page_size();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, last, rounded_end) = validate_kernel_page_range(
+            win_off,
+            len,
+            self.reserved,
+            self.null_guard,
+            page,
+            st.shadow,
+        )?;
+        if !region_off.is_multiple_of(page) {
+            return Err(errno::EINVAL);
+        }
+        if gran > page
+            && (!win_off.is_multiple_of(gran)
+                || !region_off.is_multiple_of(gran)
+                || !len.is_multiple_of(gran))
+        {
+            return Err(errno::EINVAL);
+        }
+        match region_off.checked_add(len) {
+            Some(end) if end <= backing.len() => {}
+            _ => return Err(errno::EINVAL),
+        }
+        let span_len = (last - first + 1) * page;
+        self.window.map_shared(
+            win_off,
+            span_len,
+            region_off,
+            writable,
+            backing.os_fd(),
+            backing.os_section(),
+        )?;
+        let target_pages = (rounded_end / page) as usize;
+        if target_pages > st.prots.len() {
+            st.prots.resize(target_pages, PageProt::None);
+        }
+        let prot = if writable { PageProt::Rw } else { PageProt::Ro };
+        for pg in first..=last {
+            let rel = (pg - first) * page;
+            st.backed.insert(
+                pg,
+                KernelBackedPage {
+                    backing: Arc::clone(&backing),
+                    region_off: region_off + rel,
+                    writable,
+                },
+            );
+            st.prots[pg as usize] = prot;
+        }
+        let old = self.mapped();
+        if rounded_end > old {
+            self.mapped.store(rounded_end, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn maps_region(&self, region_id: u64) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.backed
+            .values()
+            .any(|bp| bp.backing.region_id() == region_id)
+    }
+
+    fn backed_runs(&self) -> Vec<BackedRun> {
+        let page = self.page_size();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runs: Vec<BackedRun> = Vec::new();
+        for (&pg, bp) in &st.backed {
+            let win_start = pg * page;
+            let rid = bp.backing.region_id();
+            if let Some(last) = runs.last_mut() {
+                if last.win_start + last.len == win_start
+                    && last.region_id == rid
+                    && last.region_off + last.len == bp.region_off
+                    && last.writable == bp.writable
+                {
+                    last.len += page;
+                    continue;
+                }
+            }
+            runs.push(BackedRun {
+                win_start,
+                len: page,
+                region_id: rid,
+                region_off: bp.region_off,
+                writable: bp.writable,
+            });
+        }
+        runs
+    }
+
+    fn set_shadow_arena(&self, shadow: Option<ShadowArena>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.shadow = shadow;
     }
 }
 

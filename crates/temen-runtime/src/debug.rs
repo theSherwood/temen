@@ -1013,10 +1013,7 @@ impl RuntimeDebugSession {
             }
 
             Step::FutexNotify { addr, count } => {
-                let key = WaitKey::Futex {
-                    space: task.world.mem_space,
-                    offset: addr,
-                };
+                let key = task.world.futex_key(addr);
                 let woken = task.world.waits.notify(key, count, WakeReason::Ready);
                 task.exec.deliver_i32(woken as i32);
                 self.runnable.push_back(task);
@@ -1030,10 +1027,7 @@ impl RuntimeDebugSession {
                 width64,
                 timeout_ns,
             } => {
-                let key = WaitKey::Futex {
-                    space: task.world.mem_space,
-                    offset: addr,
-                };
+                let key = task.world.futex_key(addr);
                 if timeout_ns == 0 {
                     let eq = task.world.check_futex_eq(addr, expected, width64);
                     task.exec

@@ -30,6 +30,50 @@ pub struct MemSpaceId(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct CallId(pub u64);
 
+/// Non-interposable provenance attestation reported by `CAP_SELF` op 4 (`self.attest`,
+/// Invariant 10 & Invariant 14 R1).
+///
+/// Bit layout (matching `temen-interp`):
+/// - bits 0..8: isolation `tier` (`1` = default single-process software/hardware sandbox)
+/// - bit 8: `window_exposed` (`true` when an ancestor holds a §2.2 pager over this domain's window)
+/// - bit 9: `freeze_exposed` (`true` when a durable ancestor holds freeze authority over this domain)
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Attestation {
+    pub tier: u8,
+    pub window_exposed: bool,
+    pub freeze_exposed: bool,
+}
+
+impl Default for Attestation {
+    fn default() -> Attestation {
+        Attestation {
+            tier: 1,
+            window_exposed: false,
+            freeze_exposed: false,
+        }
+    }
+}
+
+impl Attestation {
+    /// Pack into the guest-visible `i32` format returned by `CAP_SELF` op 4.
+    #[inline]
+    pub const fn packed(self) -> i32 {
+        (self.tier as i32)
+            | ((self.window_exposed as i32) << 8)
+            | ((self.freeze_exposed as i32) << 9)
+    }
+
+    /// Unpack from the durable snapshot / guest `i32` representation.
+    #[inline]
+    pub const fn from_packed(raw: i32) -> Attestation {
+        Attestation {
+            tier: (raw & 0xff) as u8,
+            window_exposed: (raw & (1 << 8)) != 0,
+            freeze_exposed: (raw & (1 << 9)) != 0,
+        }
+    }
+}
+
 /// Canonical 64-bit structural hash of a [`FuncType`] (Invariant 10).
 ///
 /// Identical across independently compiled modules and Stage 4 compile-once PIC shared libraries,

@@ -191,6 +191,8 @@ struct DomainTable {
     /// Bitmask of allocated shadow-arena slots (`bit s == 1` => slot `s` is live). Slot `0` is
     /// permanently owned by `ContextKind::Root` when `shadow.is_some()`.
     durable_slots: u64,
+    /// Non-interposable provenance attestation (`CAP_SELF` op 4).
+    attestation: crate::types::Attestation,
 }
 
 /// One isolation domain: one window identity, one lifetime (Invariant 6), one shared safepoint
@@ -239,10 +241,21 @@ impl Domain {
                 paused: false,
                 shadow: None,
                 durable_slots: 0,
+                attestation: crate::types::Attestation::default(),
             }),
             pause_cv: Condvar::new(),
             hooks,
         })
+    }
+
+    /// Return this domain's non-interposable [`crate::types::Attestation`].
+    pub fn attestation(&self) -> crate::types::Attestation {
+        lock_unpoisoned(&self.table).attestation
+    }
+
+    /// Set this domain's [`crate::types::Attestation`] (called on child spawn or durable thaw).
+    pub fn set_attestation(&self, attestation: crate::types::Attestation) {
+        lock_unpoisoned(&self.table).attestation = attestation;
     }
 
     /// Access the shared safepoint poll word (`VmCtx.domain_poll` points here).

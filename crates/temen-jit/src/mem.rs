@@ -194,6 +194,293 @@ impl GuestWindow {
         unsafe { pal::commit_rw(self.base.add(offset as usize), len as usize) }
     }
 
+    /// Map/commit `[offset, offset+len)` as fresh zeroed anonymous pages with protection `prot`.
+    /// Both `offset` and `len` must be page-aligned and within the reservation before the guard.
+    pub(crate) fn map_anon_zeroed(&self, offset: u64, len: u64, prot: Prot) -> Result<(), i64> {
+        use temen_ir::errno;
+        if self.base.is_null() || len == 0 {
+            return if len == 0 { Ok(()) } else { Err(errno::EINVAL) };
+        }
+        let max = self.total.saturating_sub(trailing_guard());
+        let end = (offset as usize)
+            .checked_add(len as usize)
+            .ok_or(errno::EINVAL)?;
+        if end > max {
+            return Err(errno::EINVAL);
+        }
+        #[cfg(unix)]
+        {
+            let hw = match prot {
+                Prot::Rw => libc::PROT_READ | libc::PROT_WRITE,
+                Prot::Ro => libc::PROT_READ,
+                Prot::None => libc::PROT_NONE,
+            };
+            // SAFETY: `[base+offset, base+end)` lies inside our reservation before the guard.
+            // `MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED` replaces any prior anonymous pages with
+            // fresh zero-filled pages at `hw` protection.
+            let p = unsafe {
+                libc::mmap(
+                    self.base.add(offset as usize) as *mut c_void,
+                    len as usize,
+                    hw,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ENOMEM) => errno::ENOMEM,
+                    _ => errno::EINVAL,
+                });
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: `[base+offset, base+end)` lies inside our reservation before the guard.
+            unsafe {
+                let ptr = self.base.add(offset as usize);
+                if !pal::commit_rw(ptr, len as usize) {
+                    return Err(errno::ENOMEM);
+                }
+                core::ptr::write_bytes(ptr, 0, len as usize);
+                if prot != Prot::Rw && !pal::protect(ptr, len as usize, prot) {
+                    return Err(errno::ENOMEM);
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = prot;
+            Err(errno::EINVAL)
+        }
+    }
+
+    /// Unmap `[offset, offset+len)` back to fresh inaccessible anonymous pages (dropping any
+    /// §13 shared-region aliases and zeroing prior anonymous contents).
+    pub(crate) fn unmap_to_none(&self, offset: u64, len: u64) -> Result<(), i64> {
+        use temen_ir::errno;
+        if self.base.is_null() || len == 0 {
+            return if len == 0 { Ok(()) } else { Err(errno::EINVAL) };
+        }
+        let max = self.total.saturating_sub(trailing_guard());
+        let end = (offset as usize)
+            .checked_add(len as usize)
+            .ok_or(errno::EINVAL)?;
+        if end > max {
+            return Err(errno::EINVAL);
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: `[base+offset, base+end)` lies inside our reservation before the guard.
+            let p = unsafe {
+                libc::mmap(
+                    self.base.add(offset as usize) as *mut c_void,
+                    len as usize,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ENOMEM) => errno::ENOMEM,
+                    _ => errno::EINVAL,
+                });
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{
+                UnmapViewOfFile2, VirtualQuery, MEMORY_BASIC_INFORMATION,
+                MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_MAPPED, MEM_PRESERVE_PLACEHOLDER,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            // SAFETY: `[base+offset, base+end)` lies inside our reservation before the guard.
+            unsafe {
+                let proc = GetCurrentProcess();
+                let mut addr = self.base.add(offset as usize) as usize;
+                let limit = self.base.add(end) as usize;
+                while addr < limit {
+                    let mut mbi: MEMORY_BASIC_INFORMATION = core::mem::zeroed();
+                    if VirtualQuery(
+                        addr as *const c_void,
+                        &mut mbi,
+                        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    ) == 0
+                    {
+                        return Err(errno::EINVAL);
+                    }
+                    let region_base = mbi.BaseAddress as usize;
+                    let region_end = region_base + mbi.RegionSize;
+                    let b = limit.min(region_end);
+                    if mbi.Type == MEM_MAPPED {
+                        if UnmapViewOfFile2(
+                            proc,
+                            MEMORY_MAPPED_VIEW_ADDRESS {
+                                Value: region_base as *mut c_void,
+                            },
+                            MEM_PRESERVE_PLACEHOLDER,
+                        ) == 0
+                        {
+                            return Err(errno::EINVAL);
+                        }
+                    } else if mbi.State == MEM_COMMIT && b > addr {
+                        let span = b - addr;
+                        if pal::commit_rw(addr as *mut u8, span) {
+                            core::ptr::write_bytes(addr as *mut u8, 0, span);
+                        }
+                        if !pal::protect(addr as *mut u8, span, Prot::None) {
+                            return Err(errno::ENOMEM);
+                        }
+                    }
+                    addr = if region_end > addr {
+                        region_end
+                    } else {
+                        addr + page_size()
+                    };
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(errno::EINVAL)
+        }
+    }
+
+    /// Alias an OS shared-memory object (`os_fd` on Unix, `os_section` on Windows) at
+    /// `region_off` into window `[offset, offset+len)` with `writable` permission.
+    pub(crate) fn map_shared(
+        &self,
+        offset: u64,
+        len: u64,
+        region_off: u64,
+        writable: bool,
+        os_fd: Option<i32>,
+        os_section: Option<isize>,
+    ) -> Result<(), i64> {
+        use temen_ir::errno;
+        if self.base.is_null() || len == 0 {
+            return Err(errno::EINVAL);
+        }
+        let max = self.total.saturating_sub(trailing_guard());
+        let end = (offset as usize)
+            .checked_add(len as usize)
+            .ok_or(errno::EINVAL)?;
+        if end > max {
+            return Err(errno::EINVAL);
+        }
+        #[cfg(unix)]
+        {
+            let _ = os_section;
+            let fd = os_fd.ok_or(errno::EINVAL)?;
+            let hw = if writable {
+                libc::PROT_READ | libc::PROT_WRITE
+            } else {
+                libc::PROT_READ
+            };
+            // SAFETY: `[base+offset, base+end)` lies inside our reservation before the guard;
+            // caller holds `Arc<dyn SharedBacking>` keeping `fd` alive while mapped.
+            let p = unsafe {
+                libc::mmap(
+                    self.base.add(offset as usize) as *mut c_void,
+                    len as usize,
+                    hw,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    fd,
+                    region_off as libc::off_t,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ENOMEM) => errno::ENOMEM,
+                    _ => errno::EINVAL,
+                });
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::System::Memory::{
+                MapViewOfFile3, UnmapViewOfFile2, VirtualFree, VirtualQuery,
+                MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MEM_MAPPED,
+                MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY,
+                PAGE_READWRITE,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let _ = os_fd;
+            let gran = region_granularity() as u64;
+            if !offset.is_multiple_of(gran)
+                || !region_off.is_multiple_of(gran)
+                || !len.is_multiple_of(gran)
+            {
+                return Err(errno::EINVAL);
+            }
+            let section = os_section.ok_or(errno::EINVAL)? as HANDLE;
+            let flags = if writable {
+                PAGE_READWRITE
+            } else {
+                PAGE_READONLY
+            };
+            // SAFETY: `[base+offset, base+end)` lies inside our placeholder reservation before the guard.
+            let proc = unsafe { GetCurrentProcess() };
+            for i in 0..(len / gran) {
+                let addr = unsafe { self.base.add((offset + i * gran) as usize) };
+                let roff = region_off + i * gran;
+                unsafe {
+                    let mut mbi: MEMORY_BASIC_INFORMATION = core::mem::zeroed();
+                    if VirtualQuery(
+                        addr as *const c_void,
+                        &mut mbi,
+                        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    ) != 0
+                        && mbi.Type == MEM_MAPPED
+                    {
+                        UnmapViewOfFile2(
+                            proc,
+                            MEMORY_MAPPED_VIEW_ADDRESS {
+                                Value: mbi.BaseAddress,
+                            },
+                            MEM_PRESERVE_PLACEHOLDER,
+                        );
+                    } else {
+                        VirtualFree(
+                            addr as *mut c_void,
+                            gran as usize,
+                            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                        );
+                    }
+                    let view = MapViewOfFile3(
+                        section,
+                        proc,
+                        addr as *const c_void,
+                        roff,
+                        gran as usize,
+                        MEM_REPLACE_PLACEHOLDER,
+                        flags,
+                        core::ptr::null_mut(),
+                        0,
+                    );
+                    if view.Value.is_null() {
+                        return Err(errno::ENOMEM);
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (region_off, writable, os_fd, os_section);
+            Err(errno::EINVAL)
+        }
+    }
+
     /// Re-establish a captured page map on a freshly seeded window (DURABILITY.md §12.3): one
     /// [`crate::WindowProt`] per [`crate::DURABLE_SNAPSHOT_PAGE`] of `init` from the window's start,
     /// then each page of `tail` (#2427: those the window holds past `init`). In the first `mapped`
@@ -906,6 +1193,38 @@ pub(crate) fn page_size() -> usize {
             page
         }
         page => page,
+    }
+}
+
+/// Shared-region mapping granularity: equals [`page_size`] on Unix and `dwAllocationGranularity`
+/// (64 KiB) on Windows (`MapViewOfFile3` placement alignment).
+pub(crate) fn region_granularity() -> usize {
+    #[cfg(windows)]
+    {
+        static GRAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        match GRAN.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => {
+                // SAFETY: `GetSystemInfo` writes a POD `SYSTEM_INFO` struct.
+                let g = unsafe {
+                    let mut info: windows_sys::Win32::System::SystemInformation::SYSTEM_INFO =
+                        core::mem::zeroed();
+                    windows_sys::Win32::System::SystemInformation::GetSystemInfo(&mut info);
+                    let ag = info.dwAllocationGranularity as usize;
+                    if ag > 0 && ag.is_power_of_two() {
+                        ag
+                    } else {
+                        65536
+                    }
+                };
+                GRAN.store(g, core::sync::atomic::Ordering::Relaxed);
+                g
+            }
+            g => g,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        page_size()
     }
 }
 
