@@ -314,6 +314,26 @@ fn libcall_contract(
 /// contract of a function of each type id, which a `call.dyn` whose type check matched reaches, and
 /// the type id of each own function, whose record slot `i` holds for the table's life (#2594).
 // Only the x86-64 validator reads the facts (Windows is #2820, aarch64 is #2642).
+/// Guest entry ABI checked by the x86-64 SysV validator.
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Abi {
+    /// Legacy `lib.rs` 4-register Tail-CC ABI (`rdi = mem_base`, `rsi = fn_table`, `rdx = vmctx`,
+    /// `rcx = stack_limit`).
+    Legacy,
+    /// `kernel_engine.rs` single-register `KernelVmCtx` Tail-CC ABI (`rdi = vmctx`).
+    /// When `dynamic_window` is true (`BoundMode::DynamicVmCtx`), window accesses must be proven
+    /// against runtime `mem_reserved` (`DynConfined` / `DynWinPtr` / `MemGuard`) rather than a
+    /// compile-time baked `WindowLayout`.
+    Kernel { dynamic_window: bool },
+}
+
 #[cfg_attr(
     not(all(
         target_arch = "x86_64",
@@ -323,10 +343,13 @@ fn libcall_contract(
 )]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Guest<'a> {
+    pub abi: Abi,
     pub window: Option<WindowLayout>,
     pub table: u64,
     pub types: &'a [Option<Contract>],
     pub own: &'a [u32],
+    /// Canonical 64-bit structural `TypeId` hashes aligned with `types` for [`Abi::Kernel`].
+    pub type_hashes: &'a [u64],
 }
 
 /// What the validator knows of a function's entry (#2603). A guest function enters with its context
@@ -467,6 +490,47 @@ pub(crate) fn check_bytes<'a>(
     })
 }
 
+/// Verify CLIF, optimize, compile via `isa`, collect relocations, and run [`check_compiled`]
+/// (#2536). Shared by both `lib.rs` and `kernel_engine.rs` so every JIT compilation path goes
+/// through the same single gate.
+pub(crate) fn compile_verified(
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+    ctx: &mut cranelift_codegen::Context,
+    id: cranelift_module::FuncId,
+    entry: Entry,
+    callee: &(dyn Fn(u32) -> Option<Contract> + Sync),
+    sret_results: Option<u32>,
+) -> Result<CheckedCode<'static>, crate::JitError> {
+    let mut ctrl = cranelift_codegen::control::ControlPlane::default();
+    ctx.verify(isa).map_err(|e| {
+        crate::JitError::Backend(format!("CLIF verifier, on the lowered CLIF: {e}"))
+    })?;
+    ctx.optimize(isa, &mut ctrl).map_err(|e| {
+        crate::JitError::Backend(cranelift_module::ModuleError::from(e).to_string())
+    })?;
+    ctx.verify(isa).map_err(|e| {
+        crate::JitError::Backend(format!("CLIF verifier, after Cranelift's passes: {e}"))
+    })?;
+    let code = isa
+        .compile_function(&ctx.func, &ctx.domtree, ctx.want_disasm, &mut ctrl)
+        .map_err(|e| {
+            crate::JitError::Backend(cranelift_module::ModuleError::from(e).to_string())
+        })?;
+    let code = code.apply_params(&ctx.func.params);
+    let relocs: Vec<cranelift_module::ModuleReloc> = code
+        .buffer
+        .relocs()
+        .iter()
+        .map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, id))
+        .collect();
+    let frame = Frame {
+        stack_args: callee(id.as_u32()).and_then(|c| c.pops),
+        sret_results,
+    };
+    check_compiled(code, relocs, entry, callee, isa.default_call_conv(), frame)
+        .map_err(crate::JitError::Rejected)
+}
+
 /// The sole caller of `JITModule::define_function_bytes` (#2536): only a [`CheckedCode`] produced
 /// by [`check_compiled`] or [`check_bytes`] can be installed into a JIT module.
 pub(crate) fn define_checked(
@@ -506,10 +570,12 @@ impl CapturedFn {
     /// The module facts it was compiled against.
     pub fn guest(&self) -> Guest<'_> {
         Guest {
+            abi: Abi::Legacy,
             window: self.window,
             table: self.table,
             types: &self.types,
             own: &self.own,
+            type_hashes: &[],
         }
     }
 }
@@ -554,7 +620,9 @@ pub(crate) mod x86 {
     //! classification), the machine-CFG recovery and abstract dataflow (#2535), and the
     //! memory-access confinement policy (#2535/#2603) they feed.
 
-    use super::{ArgTag, Contract, Entry, Frame, Guest, Reloc, Ret, WindowLayout, SYSV_CLOBBERS};
+    use super::{
+        Abi, ArgTag, Contract, Entry, Frame, Guest, Reloc, Ret, WindowLayout, SYSV_CLOBBERS,
+    };
 
     /// A machine-code policy disagreement: `why`, at byte offset `at` in the function.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -663,6 +731,24 @@ pub(crate) mod x86 {
         /// `[delta, delta + 8)`; `exit_restores` requires `RetAddr` at `[rsp, rsp + 8)` on every
         /// exit so no return or tail call can run with a forged return address.
         RetAddr,
+        /// Exact runtime `KernelVmCtx.mem_reserved` (`R`), loaded under `Abi::Kernel`.
+        MemReserved,
+        /// Exact runtime `guard_offset = max(R, page_size)` (`umax(MemReserved, page_size)`):
+        /// `[mem_base + guard_offset, mem_base + guard_offset + trailing_guard)` is always inside
+        /// the trailing `PROT_NONE` guard region.
+        MemGuard,
+        /// Dynamic exclusive upper bound `L <= R.saturating_sub(sub)` (`sub = .0`), computed from
+        /// `MemReserved` by saturating subtraction for `BoundMode::DynamicVmCtx`.
+        DynLimit(u64),
+        /// Dynamic D63-confined window byte index with margin `.0 >= 1`: either
+        /// `v + margin <= R` (without wrapping) or `v == guard_offset`.
+        DynConfined(u64),
+        /// Dynamic window pointer `mem_base + v` where `v` is `DynConfined(margin)` (`margin = .0 >= 1`).
+        DynWinPtr(u64),
+        /// Multiple of 16 in `[0, entries * 16)` (produced by `shl Bounded(n), 4` for 16-byte
+        /// `FnTableEntry` indexing under `Abi::Kernel`). When `ty == Some(t)`, a `cmp` against
+        /// `[fn_table + off + 8]` proved this slot holds a function of type `t`.
+        TableOff16 { entries: u64, ty: Option<u32> },
         /// No information.
         Unknown,
     }
@@ -674,6 +760,17 @@ pub(crate) mod x86 {
             match (self, other) {
                 (a, b) if a == b => a,
                 (Fact::Bounded(a), Fact::Bounded(b)) => Fact::Bounded(a.max(b)),
+                (
+                    Fact::TableOff16 { entries: a, ty: t1 },
+                    Fact::TableOff16 { entries: b, ty: t2 },
+                ) => Fact::TableOff16 {
+                    entries: a.max(b),
+                    ty: if t1 == t2 { t1 } else { None },
+                },
+                (Fact::TableOff16 { entries: a, .. }, Fact::Bounded(b))
+                | (Fact::Bounded(b), Fact::TableOff16 { entries: a, .. }) => a
+                    .checked_mul(16)
+                    .map_or(Fact::Unknown, |x| Fact::Bounded(x.max(b))),
                 (Fact::Confined { bound: a, guard: g }, Fact::Confined { bound: b, guard: h })
                     if g == h =>
                 {
@@ -691,6 +788,19 @@ pub(crate) mod x86 {
                     bound: a.max(b),
                     guard: g,
                 },
+                (Fact::TableOff16 { entries: a, .. }, Fact::Confined { bound: b, guard: g })
+                | (Fact::Confined { bound: b, guard: g }, Fact::TableOff16 { entries: a, .. }) => {
+                    a.checked_mul(16).map_or(Fact::Unknown, |x| Fact::Confined {
+                        bound: x.max(b),
+                        guard: g,
+                    })
+                }
+                (Fact::MemReserved, Fact::DynLimit(_)) | (Fact::DynLimit(_), Fact::MemReserved) => {
+                    Fact::DynLimit(0)
+                }
+                (Fact::DynLimit(a), Fact::DynLimit(b)) => Fact::DynLimit(a.min(b)),
+                (Fact::DynConfined(a), Fact::DynConfined(b)) => Fact::DynConfined(a.min(b)),
+                (Fact::DynWinPtr(a), Fact::DynWinPtr(b)) => Fact::DynWinPtr(a.min(b)),
                 (Fact::Stack(_), Fact::Stack(_)) => Fact::Stack(None),
                 // A low-byte bound joins whatever bounds the other side's low byte: a `setcc` on one
                 // path and a constant on another still leave a byte below the larger bound.
@@ -722,6 +832,12 @@ pub(crate) mod x86 {
         /// #2488 — the domain's end word (`VmCtx`'s `end`): read by the check after a host call and
         /// by a loop's poll, and compared-and-swapped by a raise.
         End,
+        /// `KernelVmCtx.domain_poll`: read-only 8-byte `AtomicU64` safepoint poll word.
+        Poll,
+        /// `KernelVmCtx.fuel`: Carrier-owned `temen_kernel::FuelCell` (read/write 8 bytes at +0).
+        KernelFuel,
+        /// `KernelVmCtx.carrier_tls`: Carrier-owned `tls: i64` slot (read/write 8 bytes at +0).
+        CarrierTls,
     }
 
     // The tracked spill slots live in a `Vec` (see `State::slots`) keyed by entry-relative offset, so
@@ -841,6 +957,10 @@ pub(crate) mod x86 {
         /// `slot[dst] == slot[src] + disp` (when Cranelift spills both a base and an offset index
         /// across a block boundary). Sorted by `dst` so `src` is always resolved first.
         slot_copies: Vec<(i16, i16, i32)>,
+        /// Cross-block linear slot ties `(dst, CopyOf::Lin { base, index, scale, disp })` where
+        /// `base` and `index` are strictly `Atom::Slot`s (leaf slots not in `slot_lin`), recording
+        /// spilled sums/scaled-sums `slot[dst] == base + index * scale + disp`.
+        slot_lin: Vec<(i16, CopyOf)>,
         checked: bool,
     }
 
@@ -853,22 +973,37 @@ pub(crate) mod x86 {
                 slots: Vec::new(),
                 copies: [None; 16],
                 slot_copies: Vec::new(),
+                slot_lin: Vec::new(),
                 checked: false,
             }
         }
-        /// The entry ABI: the four context params in their argument registers, the `sret` pointer in
-        /// r8 when the function returns through one, each callee-saved register holding its own entry
-        /// value, `rsp` at the return address, everything else unknown, no slots.
+        /// Legacy entry ABI helper (used by tests); production uses [`Self::entry_abi`].
+        #[cfg(test)]
         fn entry(frame: Frame) -> State {
+            Self::entry_abi(frame, Abi::Legacy)
+        }
+        /// The entry ABI: for `Abi::Legacy`, the four context params in their argument registers
+        /// plus optional `sret` in `r8`; for `Abi::Kernel`, `KernelVmCtx` in `rdi` (from which
+        /// `mem_base`, `fn_table`, `stack_limit`, etc. are loaded). In both ABIs, each callee-saved
+        /// register holds its own entry value, `rsp` is at the return address, and slot `0` holds
+        /// `Fact::RetAddr`.
+        fn entry_abi(frame: Frame, abi: Abi) -> State {
             let mut regs = [Fact::Unknown; 16];
-            regs[reg::RDI as usize] = Fact::MemBase;
-            regs[reg::RSI as usize] = Fact::FnTableBase;
-            regs[reg::RDX as usize] = Fact::Vmctx;
-            regs[reg::RCX as usize] = Fact::StackLimit;
-            regs[reg::RSP as usize] = Fact::Stack(Some(0));
-            if let Some(n) = frame.sret_results {
-                regs[reg::R8 as usize] = Fact::ReturnArea(n);
+            match abi {
+                Abi::Legacy => {
+                    regs[reg::RDI as usize] = Fact::MemBase;
+                    regs[reg::RSI as usize] = Fact::FnTableBase;
+                    regs[reg::RDX as usize] = Fact::Vmctx;
+                    regs[reg::RCX as usize] = Fact::StackLimit;
+                    if let Some(n) = frame.sret_results {
+                        regs[reg::R8 as usize] = Fact::ReturnArea(n);
+                    }
+                }
+                Abi::Kernel { .. } => {
+                    regs[reg::RDI as usize] = Fact::Vmctx;
+                }
             }
+            regs[reg::RSP as usize] = Fact::Stack(Some(0));
             for r in reg::CALLEE_SAVED {
                 regs[r as usize] = Fact::Saved(r);
             }
@@ -880,6 +1015,7 @@ pub(crate) mod x86 {
                 }],
                 copies: [None; 16],
                 slot_copies: Vec::new(),
+                slot_lin: Vec::new(),
                 checked: false,
             }
         }
@@ -903,6 +1039,12 @@ pub(crate) mod x86 {
             // path has a constant operand that collapses `Lin` to a simpler `Slot`/`Reg`/`Const`.
             let copies = std::array::from_fn(|r| match (self.copies[r], other.copies[r]) {
                 (a, b) if a == b => a,
+                (Some(CopyOf::Reg(b, d)), _) if other.reg_reg_disp(r, b) == Some(d) => {
+                    Some(CopyOf::Reg(b, d))
+                }
+                (_, Some(CopyOf::Reg(b, d))) if self.reg_reg_disp(r, b) == Some(d) => {
+                    Some(CopyOf::Reg(b, d))
+                }
                 (Some(CopyOf::Slot(o, d)), _) if other.reg_slot_disp(r, o) == Some(d) => {
                     Some(CopyOf::Slot(o, d))
                 }
@@ -931,7 +1073,24 @@ pub(crate) mod x86 {
                         },
                     ),
                 ) if self.implies_lin(r, base, index, scale, disp) => Some(c),
-                _ => None,
+                // Two paths may tie `r` via different slot roots that still share a common
+                // intermediate slot, or both prove `r == reg[b] + d` for a lower register `b < r`.
+                _ => self
+                    .slot_copies
+                    .iter()
+                    .chain(&other.slot_copies)
+                    .flat_map(|&(d, s, _)| [d, s])
+                    .find_map(|o| {
+                        let d = self.reg_slot_disp(r, o)?;
+                        (other.reg_slot_disp(r, o) == Some(d)).then_some(CopyOf::Slot(o, d))
+                    })
+                    .or_else(|| {
+                        (0..r).find_map(|b| {
+                            let d = self.reg_reg_disp(r, b as u8)?;
+                            (other.reg_reg_disp(r, b as u8) == Some(d))
+                                .then_some(CopyOf::Reg(b as u8, d))
+                        })
+                    }),
             });
             // A slot-to-slot tie survives only if both paths carry the identical tie.
             let slot_copies = self
@@ -940,14 +1099,74 @@ pub(crate) mod x86 {
                 .copied()
                 .filter(|t| other.slot_copies.contains(t))
                 .collect();
+            let mut slot_lin: Vec<(i16, CopyOf)> = self
+                .slot_lin
+                .iter()
+                .copied()
+                .filter(|&(dst, tie)| other.implies_slot_lin(dst, tie))
+                .collect();
+            for &(dst, tie) in &other.slot_lin {
+                if !slot_lin.iter().any(|&(d, _)| d == dst) && self.implies_slot_lin(dst, tie) {
+                    slot_lin.push((dst, tie));
+                }
+            }
+            slot_lin.sort_by_key(|&(dst, _)| dst);
             // The check dominates a point only if it dominates on both incoming paths.
             State {
                 regs,
                 slots,
                 copies,
                 slot_copies,
+                slot_lin,
                 checked: self.checked && other.checked,
             }
+        }
+        /// Whether `self` proves `slot[dst] == base + index * scale + disp`: either directly via
+        /// `self.slot_lin`, or because one slot operand is a known `Fact::Const` in `self` and the
+        /// remaining single-slot affine identity holds via `slot_copies`.
+        fn implies_slot_lin(&self, dst: i16, tie: CopyOf) -> bool {
+            if self.slot_lin.contains(&(dst, tie)) {
+                return true;
+            }
+            let CopyOf::Lin {
+                base,
+                index: Atom::Slot(i_off),
+                scale,
+                disp,
+            } = tie
+            else {
+                return false;
+            };
+            let slot_const = |o: i16| match self.slot_get(i64::from(o)) {
+                Fact::Const(k) => Some(k),
+                _ => None,
+            };
+            let slot_matches = |src: i16, d: i64| -> bool {
+                let (r1, d1) = self.slot_root(dst);
+                let (r2, d2) = self.slot_root(src);
+                r1 == r2 && i64::from(d1).checked_sub(i64::from(d2)) == Some(d)
+            };
+            if let Some(k) = slot_const(i_off) {
+                let total = k
+                    .wrapping_mul(i64::from(scale))
+                    .wrapping_add(i64::from(disp));
+                match base {
+                    Some(Atom::Slot(b_off)) if slot_matches(b_off, total) => return true,
+                    None if self.slot_get(i64::from(dst)) == Fact::Const(total) => return true,
+                    _ => {}
+                }
+            }
+            if scale == 1 {
+                if let Some(Atom::Slot(b_off)) = base {
+                    if let Some(k) = slot_const(b_off) {
+                        let total = k.wrapping_add(i64::from(disp));
+                        if slot_matches(i_off, total) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
         }
         /// Canonical `(root_slot, offset)` for `o` under `self.slot_copies`, such that
         /// `slot[o] == slot[root_slot] + offset`.
@@ -971,9 +1190,63 @@ pub(crate) mod x86 {
                 .then(|| d.checked_add(d1)?.checked_sub(d2))
                 .flatten()
         }
+        /// If `self` proves `reg[r] == reg[target] + disp`, return `Some(disp)`.
+        /// Covers direct `CopyOf::Reg` ties, two registers sharing a common `CopyOf::Reg` root
+        /// (e.g. before a call clobbers a lower-numbered scratch root), and two registers tied to
+        /// equivalent frame slots.
+        fn reg_reg_disp(&self, r: usize, target: u8) -> Option<i32> {
+            let t = usize::from(target);
+            if r == t {
+                return Some(0);
+            }
+            let reg_root = |x: usize| match self.copies[x] {
+                Some(CopyOf::Reg(b, d)) => (b, d),
+                _ => (x as u8, 0),
+            };
+            let (b1, d1) = reg_root(r);
+            let (b2, d2) = reg_root(t);
+            if b1 == b2 {
+                return d1.checked_sub(d2);
+            }
+            if let (Some(CopyOf::Slot(o1, d1)), Some(CopyOf::Slot(o2, d2))) =
+                (self.copies[r], self.copies[t])
+            {
+                let (s1, sd1) = self.slot_root(o1);
+                let (s2, sd2) = self.slot_root(o2);
+                if s1 == s2 {
+                    return d1.checked_add(sd1)?.checked_sub(d2)?.checked_sub(sd2);
+                }
+            }
+            None
+        }
+        /// If `self` proves `a1 == a2 + k`, return `Some(k)`.
+        fn atom_diff(&self, a1: Atom, a2: Atom) -> Option<i64> {
+            if a1 == a2 {
+                return Some(0);
+            }
+            match (a1, a2) {
+                (Atom::Reg(r1), Atom::Reg(r2)) => {
+                    self.reg_reg_disp(usize::from(r1), r2).map(i64::from)
+                }
+                (Atom::Reg(r1), Atom::Slot(o2)) => {
+                    self.reg_slot_disp(usize::from(r1), o2).map(i64::from)
+                }
+                (Atom::Slot(o1), Atom::Reg(r2)) => self
+                    .reg_slot_disp(usize::from(r2), o1)
+                    .and_then(|d| i64::from(d).checked_neg()),
+                (Atom::Slot(o1), Atom::Slot(o2)) => {
+                    let (s1, d1) = self.slot_root(o1);
+                    let (s2, d2) = self.slot_root(o2);
+                    (s1 == s2)
+                        .then(|| i64::from(d1).checked_sub(i64::from(d2)))
+                        .flatten()
+                }
+            }
+        }
         /// Whether `self` proves `reg[r] == base + index * scale + disp` (mod 2^64): either
-        /// directly via `self.copies[r]`, or because one operand is a known `Fact::Const` in
-        /// `self` and the remaining single-atom identity holds.
+        /// directly via `self.copies[r]` (allowing equivalent `Reg`/`Slot` atom substitution), or
+        /// because one operand is a known `Fact::Const` in `self` and the remaining single-atom
+        /// identity holds.
         fn implies_lin(
             &self,
             r: usize,
@@ -982,15 +1255,49 @@ pub(crate) mod x86 {
             scale: u8,
             disp: i32,
         ) -> bool {
-            if self.copies[r]
-                == Some(CopyOf::Lin {
-                    base,
-                    index,
-                    scale,
-                    disp,
-                })
+            if let Some(CopyOf::Lin {
+                base: b1,
+                index: i1,
+                scale: s1,
+                disp: d1,
+            }) = self.copies[r]
             {
-                return true;
+                if s1 == scale {
+                    if b1 == base && i1 == index && d1 == disp {
+                        return true;
+                    }
+                    let d1 = i64::from(d1);
+                    let d2 = i64::from(disp);
+                    if scale == 1 {
+                        if let (Some(b1), Some(b2)) = (b1, base) {
+                            let pair = |x1, x2, y1, y2| {
+                                let kx = self.atom_diff(x1, x2)?;
+                                let ky = self.atom_diff(y1, y2)?;
+                                Some(d1.checked_add(kx)?.checked_add(ky)? == d2)
+                            };
+                            if pair(b1, b2, i1, index) == Some(true)
+                                || pair(b1, index, i1, b2) == Some(true)
+                            {
+                                return true;
+                            }
+                        }
+                    } else if let Some(ki) = self.atom_diff(i1, index) {
+                        let kb = match (b1, base) {
+                            (None, None) => Some(0),
+                            (Some(b1), Some(b2)) => self.atom_diff(b1, b2),
+                            _ => None,
+                        };
+                        if let Some(kb) = kb {
+                            if ki
+                                .checked_mul(i64::from(scale))
+                                .and_then(|s| d1.checked_add(kb)?.checked_add(s))
+                                == Some(d2)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
             let atom_const = |a: Atom| -> Option<i64> {
                 let f = match a {
@@ -1092,11 +1399,18 @@ pub(crate) mod x86 {
                         Fact::Unknown
                     }
                 }
+                (
+                    Fact::TableOff16 { entries: a, .. },
+                    Some(Fact::TableOff16 { entries: b, .. }),
+                ) if a > b => Fact::Unknown,
                 (Fact::Confined { bound: a, .. }, Some(Fact::Confined { bound: b, .. }))
                     if a > b =>
                 {
                     Fact::Unknown
                 }
+                (Fact::DynLimit(a), Some(Fact::DynLimit(b))) if a < b => Fact::Unknown,
+                (Fact::DynConfined(a), Some(Fact::DynConfined(b))) if a < b => Fact::Unknown,
+                (Fact::DynWinPtr(a), Some(Fact::DynWinPtr(b))) if a < b => Fact::Unknown,
                 (Fact::LowByte(a), Some(Fact::LowByte(b))) if a > b => Fact::Unknown,
                 _ => new,
             };
@@ -1128,6 +1442,7 @@ pub(crate) mod x86 {
                 .enumerate()
                 .all(|(r, i)| match *i {
                     None => true,
+                    Some(CopyOf::Reg(b, d)) => out.reg_reg_disp(r, b) == Some(d),
                     Some(CopyOf::Slot(o, d)) => out.reg_slot_disp(r, o) == Some(d),
                     Some(CopyOf::Lin {
                         base,
@@ -1135,12 +1450,15 @@ pub(crate) mod x86 {
                         scale,
                         disp,
                     }) => out.implies_lin(r, base, index, scale, disp),
-                    Some(c) => out.copies[r] == Some(c),
                 })
             && inn
                 .slot_copies
                 .iter()
                 .all(|t| out.slot_copies.contains(t))
+            && inn
+                .slot_lin
+                .iter()
+                .all(|&(dst, tie)| out.implies_slot_lin(dst, tie))
             // `checked` is a fact too: a proposal may assert it only where the out-state has it.
             && (!inn.checked || out.checked)
     }
@@ -1162,10 +1480,12 @@ pub(crate) mod x86 {
     /// The facts of no module: what the decode and control-flow layers run under for a trampoline,
     /// which the memory policy doesn't check yet.
     const NO_GUEST: Guest<'static> = Guest {
+        abi: Abi::Legacy,
         window: None,
         table: 0,
         types: &[],
         own: &[],
+        type_hashes: &[],
     };
 
     impl Ctx<'_> {
@@ -1477,7 +1797,12 @@ pub(crate) mod x86 {
                         l.guard_offset
                     ));
                 }
-                Some(f @ (Fact::Confined { .. } | Fact::Bounded(_) | Fact::Const(_))) => {
+                Some(
+                    f @ (Fact::Confined { .. }
+                    | Fact::Bounded(_)
+                    | Fact::TableOff16 { .. }
+                    | Fact::Const(_)),
+                ) => {
                     let Some(max) = max_value(f) else {
                         return Err("window access through a negative constant index".into());
                     };
@@ -1498,6 +1823,51 @@ pub(crate) mod x86 {
         ))
     }
 
+    /// Remaining safe byte margin for a dynamic-bound window address (`BoundMode::DynamicVmCtx`):
+    /// `[mem_base + DynConfined(m) + disp]`, `[mem_base + MemGuard + disp]`, or
+    /// `[DynWinPtr(rem) + disp]`. `Ok(Some(rem))` guarantees every access of width `<= rem` lands
+    /// inside `[mem_base, mem_base + R)` on the in-bounds path AND inside the trailing `PROT_NONE`
+    /// guard page on the OOB path. `Ok(None)`: not a dynamic window address.
+    fn dyn_window_margin(
+        m: &Mem,
+        state: &State,
+        window: Option<WindowLayout>,
+    ) -> Result<Option<u64>, String> {
+        let fact = |r: Option<u8>| r.map(|x| state.regs[x as usize & 15]);
+        let (base_f, index_f) = (fact(m.base), fact(m.index));
+        let guard_cap = crate::mem::trailing_guard() as u64;
+        let cap = match (base_f, index_f, m.scale) {
+            (Some(Fact::DynWinPtr(rem)), None, _) => rem,
+            (Some(Fact::MemBase), Some(Fact::DynConfined(margin)), 1)
+            | (Some(Fact::DynConfined(margin)), Some(Fact::MemBase), 1) => margin.min(guard_cap),
+            (Some(Fact::MemBase), Some(Fact::MemGuard), 1)
+            | (Some(Fact::MemGuard), Some(Fact::MemBase), 1) => guard_cap,
+            (Some(Fact::DynWinPtr(_)), Some(_), _)
+            | (_, Some(Fact::DynWinPtr(_)), _)
+            | (Some(Fact::MemBase), Some(Fact::DynConfined(_) | Fact::MemGuard), _)
+            | (Some(Fact::DynConfined(_) | Fact::MemGuard), Some(Fact::MemBase), _) => {
+                return Err("dynamic window access with unsupported index or scale".into());
+            }
+            _ => return Ok(None),
+        };
+        if window.is_none() {
+            return Err("window access in a module with no window".into());
+        }
+        if m.disp < 0 {
+            return Err(format!(
+                "window access with a negative displacement -0x{:x}",
+                m.disp.unsigned_abs()
+            ));
+        }
+        let Some(rem) = cap.checked_sub(m.disp as u64) else {
+            return Err(format!(
+                "dynamic window displacement +0x{:x} exceeds proven margin 0x{cap:x}",
+                m.disp
+            ));
+        };
+        Ok(Some(rem))
+    }
+
     /// The bound below which the low byte of a register holding `f` lies: the byte is at most the
     /// whole value, and below 256. `256` when nothing bounds it.
     fn low_byte(f: Fact) -> u16 {
@@ -1512,6 +1882,7 @@ pub(crate) mod x86 {
         match f {
             Fact::Confined { bound, guard } => Some(bound.saturating_sub(1).max(guard)),
             Fact::Bounded(ub) => ub.checked_sub(1),
+            Fact::TableOff16 { entries: n, .. } if n > 0 => n.checked_mul(16)?.checked_sub(1),
             Fact::Const(c) => u64::try_from(c).ok(),
             _ => None,
         }
@@ -1660,7 +2031,7 @@ pub(crate) mod x86 {
         for _ in 0..nb * 4 + 8 {
             let mut changed = false;
             for i in 0..nb {
-                let mut cur = (i == 0).then(|| State::entry(ctx.frame));
+                let mut cur = (i == 0).then(|| State::entry_abi(ctx.frame, ctx.guest.abi));
                 for &p in &preds[i] {
                     if let Some(e) = out_st[p].as_ref().and_then(|po| cfg.edge(po, p, i)) {
                         cur = Some(match cur {
@@ -1727,7 +2098,7 @@ pub(crate) mod x86 {
         if !states
             .first()
             .and_then(Option::as_ref)
-            .is_some_and(|s| implies(&State::entry(ctx.frame), s))
+            .is_some_and(|s| implies(&State::entry_abi(ctx.frame, ctx.guest.abi), s))
         {
             findings.push(Finding {
                 at: 0,
@@ -2103,6 +2474,7 @@ pub(crate) mod x86 {
     struct Side {
         sym: Option<Sym>,
         konst: Option<u64>,
+        fact: Fact,
     }
 
     impl Cmp {
@@ -2133,8 +2505,9 @@ pub(crate) mod x86 {
     /// it under `k + c`, `v ≤ k` under `k + c + 1`. With `cmp v, k` those conditions are `b` and `be`;
     /// with `cmp k, v`, `a` and `ae`; a `cmov` that keeps its old value tests their negations (the
     /// low bit flipped). A 32-bit `cmov` zero-extends what it selects, so the same holds of the 64-bit
-    /// result while `k + c` fits in 32 bits. Anything else — another condition, an unknown bound, a
-    /// side that isn't the compared value — is `Unknown`.
+    /// result while `k + c` fits in 32 bits. Under `BoundMode::DynamicVmCtx`, 64-bit `cmov` also
+    /// derives `MemGuard` (`umax(MemReserved, page_size)`), `DynLimit` (`mem_reserved.saturating_sub(k)`),
+    /// and `DynConfined` (dynamic D63 redirecting to `MemGuard`). Anything else is `Unknown`.
     fn cmov_fact(
         flags: Option<Cmp>,
         w: u8,
@@ -2161,29 +2534,135 @@ pub(crate) mod x86 {
                 .flatten()
                 .and_then(|c| u64::try_from(c).ok())
         };
+        // Whether `s` equals `v - k` (`k >= 0`).
+        let below = |s: Sym, v: Sym, k: u64| {
+            i64::try_from(k)
+                .ok()
+                .is_some_and(|ki| s.id == v.id && v.off.checked_sub(s.off) == Some(ki))
+        };
         // The bound of `[0, k + c)` (`[0, k + c]` when `incl`), if it fits in `w` bits.
         let limit = |k: u64, c: u64, incl: bool| {
             let b = k.checked_add(c)?.checked_add(u64::from(incl))?;
             (w == 8 || b <= 1 << 32).then_some(b)
         };
-        // (the compared side, the constant side, the conditions meaning `v < k` and `v ≤ k`)
+        // (the compared side, the bound side, the conditions meaning `v < bound` and `v ≤ bound`)
         for (var, bound, lt, le) in [(f.lhs, f.rhs, 0x2u8, 0x6u8), (f.rhs, f.lhs, 0x7, 0x3)] {
-            let (Some(v), Some(k)) = (var.sym, bound.konst) else {
-                continue;
-            };
-            // Takes `src = v + c` while the condition holds, else keeps the constant old value.
             let taken = [(lt, false), (le, true)];
-            if let (Some(c), Some(guard)) = (src.and_then(|s| above(s, v)), konst(old)) {
-                let incl = taken.iter().find(|&&(x, _)| x == cc).map(|&(_, i)| i);
-                if let Some(bound) = incl.and_then(|i| limit(k, c, i)) {
-                    return Fact::Confined { bound, guard };
+            let (ge, gt) = (lt ^ 1, le ^ 1);
+            // 1. Static D63 / br_table clamp against constant bound `k`.
+            if let (Some(v), Some(k)) = (var.sym, bound.konst) {
+                if let (Some(c), Some(guard)) = (src.and_then(|s| above(s, v)), konst(old)) {
+                    let incl = taken.iter().find(|&&(x, _)| x == cc).map(|&(_, i)| i);
+                    if let Some(bound) = incl.and_then(|i| limit(k, c, i)) {
+                        return Fact::Confined { bound, guard };
+                    }
+                }
+                if let (Some(c), Some(guard)) = (above(dst, v), konst(src_fact)) {
+                    let incl = taken.iter().find(|&&(x, _)| x ^ 1 == cc).map(|&(_, i)| i);
+                    if let Some(bound) = incl.and_then(|i| limit(k, c, i)) {
+                        return Fact::Confined { bound, guard };
+                    }
                 }
             }
-            // Keeps `dst = v + c` unless the negated condition holds, then takes the constant `src`.
-            if let (Some(c), Some(guard)) = (above(dst, v), konst(src_fact)) {
-                let incl = taken.iter().find(|&&(x, _)| x ^ 1 == cc).map(|&(_, i)| i);
-                if let Some(bound) = incl.and_then(|i| limit(k, c, i)) {
-                    return Fact::Confined { bound, guard };
+            if w != 8 {
+                continue;
+            }
+            // 2. DynamicVmCtx guard offset: `umax(MemReserved, page_size) -> MemGuard`.
+            let page = crate::mem::page_size() as u64;
+            if var.fact == Fact::MemReserved && bound.konst == Some(page) {
+                let takes_mem = src_fact == Fact::MemReserved
+                    && konst(old) == Some(page)
+                    && (cc == ge || cc == gt);
+                let keeps_mem = old == Fact::MemReserved
+                    && konst(src_fact) == Some(page)
+                    && (cc == lt || cc == le);
+                if takes_mem || keeps_mem {
+                    return Fact::MemGuard;
+                }
+            }
+            // 3. DynamicVmCtx saturating subtraction: `R.saturating_sub(sub) -> DynLimit`.
+            let base_sub = match var.fact {
+                Fact::MemReserved => Some(0u64),
+                Fact::DynLimit(s) => Some(s),
+                _ => None,
+            };
+            if let (Some(v), Some(bsub), Some(sub)) = (var.sym, base_sub, bound.konst) {
+                let takes_diff = src.is_some_and(|s| below(s, v, sub))
+                    && konst(old) == Some(0)
+                    && (cc == ge || cc == gt);
+                let keeps_diff =
+                    below(dst, v, sub) && konst(src_fact) == Some(0) && (cc == lt || cc == le);
+                if takes_diff || keeps_diff {
+                    if let Some(total) = bsub.checked_add(sub) {
+                        return Fact::DynLimit(total);
+                    }
+                }
+                // Cranelift lowers `R >= 1` (`usub_sat(R, 1)`) as `test R, R; cmovne (R - 1)`
+                // (or `cmove 0`): `R != 0 ? R - 1 : 0` == `R.saturating_sub(1)`.
+                if sub == 0 {
+                    let takes_one =
+                        src.is_some_and(|s| below(s, v, 1)) && konst(old) == Some(0) && cc == 0x5;
+                    let keeps_one = below(dst, v, 1) && konst(src_fact) == Some(0) && cc == 0x4;
+                    if takes_one || keeps_one {
+                        if let Some(total) = bsub.checked_add(1) {
+                            return Fact::DynLimit(total);
+                        }
+                    }
+                }
+            }
+            // 4. DynamicVmCtx D63 confinement: `v < DynLimit(sub)` selects `v + c`, else `MemGuard`.
+            // Handles both register addresses (`var.sym == Some(v)`) and constant addresses
+            // (`cmp excl_lim, K; cmov ... Const(K + c), MemGuard`).
+            let lim_sub = match bound.fact {
+                Fact::MemReserved => Some(0u64),
+                Fact::DynLimit(s) => Some(s),
+                _ => None,
+            };
+            if let Some(sub) = lim_sub {
+                let above_var = |cand_sym: Option<Sym>, cand_fact: Fact| -> Option<u64> {
+                    if let Some(v) = var.sym {
+                        if let Some(c) = cand_sym.and_then(|s| above(s, v)) {
+                            return Some(c);
+                        }
+                    }
+                    if let Some(k) = var.konst {
+                        if let Some(val) = konst(cand_fact) {
+                            return val.checked_sub(k);
+                        }
+                    }
+                    None
+                };
+                let dyn_margin = |c: u64, incl: bool| -> Option<u64> {
+                    let m = if incl {
+                        sub.checked_sub(c)?
+                    } else {
+                        sub.checked_sub(c)?.checked_add(1)?
+                    };
+                    (m >= 1).then_some(m)
+                };
+                if let Some(c) = above_var(src, src_fact) {
+                    if old == Fact::MemGuard {
+                        let incl = taken
+                            .iter()
+                            .find(|&&(x, _)| x == cc)
+                            .map(|&(_, i)| i)
+                            .or_else(|| (var.konst == Some(0) && cc == 0x5).then_some(false));
+                        if let Some(m) = incl.and_then(|i| dyn_margin(c, i)) {
+                            return Fact::DynConfined(m);
+                        }
+                    }
+                }
+                if let Some(c) = above_var(Some(dst), old) {
+                    if src_fact == Fact::MemGuard {
+                        let incl = taken
+                            .iter()
+                            .find(|&&(x, _)| x ^ 1 == cc)
+                            .map(|&(_, i)| i)
+                            .or_else(|| (var.konst == Some(0) && cc == 0x4).then_some(false));
+                        if let Some(m) = incl.and_then(|i| dyn_margin(c, i)) {
+                            return Fact::DynConfined(m);
+                        }
+                    }
                 }
             }
         }
@@ -2209,9 +2688,10 @@ pub(crate) mod x86 {
         });
         let mut next_id = 16u32;
         let mut flags: Option<Cmp> = None;
-        // Whether the live `flags` were set by the stack-overflow check `cmp (rsp − RED_ZONE),
-        // stack_limit` (I5): the terminating `jb` to the trap then marks the fall-through `checked`.
-        let mut sc_cmp = false;
+        // Whether the live `flags` were set by the stack-overflow check comparing `rsp − RED_ZONE`
+        // against `stack_limit` (I5): `Some(false)` for `cmp guard, limit`, `Some(true)` for
+        // `cmp limit, guard`.
+        let mut sc_cmp: Option<bool> = None;
         // The last record type id the block loaded: the loaded value, and the record it reads (the
         // value of the register that holds the record's address).
         let mut type_id: Option<(Sym, Sym)> = None;
@@ -2274,6 +2754,90 @@ pub(crate) mod x86 {
             slot_vals.push((off, s));
             s
         }
+        fn seed_lin_key(sb: Option<Sym>, si: Sym, scale: u8, disp: i32) -> Option<(Vn, i64)> {
+            if scale == 1 {
+                let sb = sb?;
+                let off = sb.off.checked_add(si.off)?.checked_add(i64::from(disp))?;
+                Some((Vn::Sum(sb.id.min(si.id), sb.id.max(si.id)), off))
+            } else if matches!(scale, 2 | 4 | 8) {
+                let scaled_off = si.off.checked_mul(i64::from(scale))?;
+                match sb {
+                    Some(sb) => {
+                        let off = scaled_off
+                            .checked_add(sb.off)?
+                            .checked_add(i64::from(disp))?;
+                        Some((
+                            Vn::Scaled {
+                                base: Some(sb.id),
+                                index: si.id,
+                                scale,
+                            },
+                            off,
+                        ))
+                    }
+                    None => {
+                        let off = scaled_off.checked_add(i64::from(disp))?;
+                        Some((
+                            Vn::Scaled {
+                                base: None,
+                                index: si.id,
+                                scale,
+                            },
+                            off,
+                        ))
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        // Cross-block spilled linear ties (`slot[dst] == slot_base + slot_index * scale + disp`):
+        // resolve in dependency order (leaf slots first, then dependents) so multi-level sums
+        // (e.g. `s3 = (s1 + s2) + s4`) seed acyclically regardless of frame offset order.
+        let mut pending_lin: Vec<(i16, CopyOf)> = state.slot_lin.clone();
+        loop {
+            let mut next_pending = Vec::new();
+            let mut progressed = false;
+            for (dst, tie) in pending_lin.iter().copied() {
+                let CopyOf::Lin {
+                    base,
+                    index: Atom::Slot(i_off),
+                    scale,
+                    disp,
+                } = tie
+                else {
+                    continue;
+                };
+                let dst64 = i64::from(dst);
+                if slot_vals.iter().any(|&(o, _)| o == dst64) || i_off == dst {
+                    continue;
+                }
+                let b_off = match base {
+                    None => None,
+                    Some(Atom::Slot(o)) if o != dst => Some(o),
+                    _ => continue,
+                };
+                let waiting = |o: i16| {
+                    pending_lin.iter().any(|&(pd, _)| pd == o)
+                        && !slot_vals.iter().any(|&(so, _)| so == i64::from(o))
+                };
+                if waiting(i_off) || b_off.is_some_and(waiting) {
+                    next_pending.push((dst, tie));
+                    continue;
+                }
+                let si = slot_sym(&mut slot_vals, &mut next_id, i64::from(i_off));
+                let sb = b_off.map(|bo| slot_sym(&mut slot_vals, &mut next_id, i64::from(bo)));
+                if let Some((key, off)) = seed_lin_key(sb, si, scale, disp) {
+                    let id = value_number(&mut vn, &mut next_id, key);
+                    slot_vals.push((dst64, Sym { id, off }));
+                    progressed = true;
+                }
+            }
+            if !progressed || next_pending.is_empty() {
+                break;
+            }
+            pending_lin = next_pending;
+        }
         let mut lin_mask = 0u16;
         for (r, tie) in state.copies.iter().enumerate() {
             match *tie {
@@ -2305,78 +2869,17 @@ pub(crate) mod x86 {
                 _ => {}
             }
         }
-        if lin_mask != 0 {
+        let mut pending = lin_mask;
+        while pending != 0 {
+            let mut progressed = false;
             for (r, tie) in state.copies.iter().enumerate() {
-                let Some(CopyOf::Lin {
-                    base,
-                    index,
-                    scale,
-                    disp,
-                }) = *tie
-                else {
+                if (pending & bit(r as u8)) == 0 {
                     continue;
-                };
-                let seeded = {
-                    let mut atom_sym = |a: Atom| -> Option<Sym> {
-                        match a {
-                            Atom::Slot(off) => {
-                                Some(slot_sym(&mut slot_vals, &mut next_id, i64::from(off)))
-                            }
-                            Atom::Reg(reg)
-                                if usize::from(reg) != r && (lin_mask & bit(reg)) == 0 =>
-                            {
-                                Some(sym[usize::from(reg)])
-                            }
-                            _ => None,
-                        }
-                    };
-                    atom_sym(index).and_then(|si| {
-                        if scale == 1 {
-                            base.and_then(&mut atom_sym).and_then(|sb| {
-                                let off =
-                                    sb.off.checked_add(si.off)?.checked_add(i64::from(disp))?;
-                                let key = Vn::Sum(sb.id.min(si.id), sb.id.max(si.id));
-                                Some((key, off))
-                            })
-                        } else if matches!(scale, 2 | 4 | 8) {
-                            si.off
-                                .checked_mul(i64::from(scale))
-                                .and_then(|scaled_off| match base {
-                                    Some(b) => {
-                                        let sb = atom_sym(b)?;
-                                        let off = scaled_off
-                                            .checked_add(sb.off)?
-                                            .checked_add(i64::from(disp))?;
-                                        let key = Vn::Scaled {
-                                            base: Some(sb.id),
-                                            index: si.id,
-                                            scale,
-                                        };
-                                        Some((key, off))
-                                    }
-                                    None => {
-                                        let off = scaled_off.checked_add(i64::from(disp))?;
-                                        let key = Vn::Scaled {
-                                            base: None,
-                                            index: si.id,
-                                            scale,
-                                        };
-                                        Some((key, off))
-                                    }
-                                })
-                        } else {
-                            None
-                        }
-                    })
-                };
-                if let Some((key, off)) = seeded {
-                    let id = value_number(&mut vn, &mut next_id, key);
-                    sym[r] = Sym { id, off };
                 }
-            }
-            for (r, tie) in state.copies.iter().enumerate() {
-                if let Some(CopyOf::Reg(base, disp)) = *tie {
-                    if usize::from(base) < r && (lin_mask & bit(base)) != 0 {
+                match *tie {
+                    Some(CopyOf::Reg(base, disp))
+                        if usize::from(base) < r && (pending & bit(base)) == 0 =>
+                    {
                         let b = sym[usize::from(base)];
                         if let Some(total) = b.off.checked_add(i64::from(disp)) {
                             sym[r] = Sym {
@@ -2384,8 +2887,42 @@ pub(crate) mod x86 {
                                 off: total,
                             };
                         }
+                        pending &= !bit(r as u8);
+                        progressed = true;
                     }
+                    Some(CopyOf::Lin {
+                        base,
+                        index,
+                        scale,
+                        disp,
+                    }) => {
+                        let ready = |a: Atom| match a {
+                            Atom::Slot(_) => true,
+                            Atom::Reg(reg) => usize::from(reg) != r && (pending & bit(reg)) == 0,
+                        };
+                        if !(base.is_none_or(ready) && ready(index)) {
+                            continue;
+                        }
+                        let mut atom_sym = |a: Atom| match a {
+                            Atom::Slot(off) => {
+                                slot_sym(&mut slot_vals, &mut next_id, i64::from(off))
+                            }
+                            Atom::Reg(reg) => sym[usize::from(reg)],
+                        };
+                        let si = atom_sym(index);
+                        let sb = base.map(&mut atom_sym);
+                        if let Some((key, off)) = seed_lin_key(sb, si, scale, disp) {
+                            let id = value_number(&mut vn, &mut next_id, key);
+                            sym[r] = Sym { id, off };
+                        }
+                        pending &= !bit(r as u8);
+                        progressed = true;
+                    }
+                    _ => {}
                 }
+            }
+            if !progressed {
+                break;
             }
         }
         let last = insns.last().map(|&(p, _)| p);
@@ -2565,21 +3102,25 @@ pub(crate) mod x86 {
                 state.regs[r as usize & 15] = f;
                 defined |= bit(r);
             };
+            let mk_side = |state: &State, o: Opnd, w: u8| Side {
+                sym: match o {
+                    Opnd::Reg(r) if w >= 4 => Some(sym_of(r)),
+                    _ => None,
+                },
+                konst: konst(state, o, w),
+                fact: match o {
+                    Opnd::Reg(r) if w == 8 => fact(state, r),
+                    _ => Fact::Unknown,
+                },
+            };
             match d.eff {
                 Eff::Cmp { w, lhs, rhs } => {
                     // A byte compare says nothing of the register beyond its low byte, so it names
                     // no value for a refinement or a `cmov` to bound; only its constants count.
-                    let side = |o: Opnd| Side {
-                        sym: match o {
-                            Opnd::Reg(r) if w >= 4 => Some(sym_of(r)),
-                            _ => None,
-                        },
-                        konst: konst(&state, o, w),
-                    };
                     flags = Some(Cmp {
                         w,
-                        lhs: side(lhs),
-                        rhs: side(rhs),
+                        lhs: mk_side(&state, lhs, w),
+                        rhs: mk_side(&state, rhs, w),
                     });
                     // The overflow check compares a stack pointer `RED_ZONE` below the current `rsp`
                     // (`emit_stack_check`'s `rsp − RED_ZONE`) against `stack_limit`. Match on the
@@ -2591,10 +3132,26 @@ pub(crate) mod x86 {
                                     if rsp.checked_sub(s) == Some(RED_ZONE)))
                         };
                         let limit = |o: Opnd| matches!(o, Opnd::Reg(r) if fact(&state, r) == Fact::StackLimit);
-                        guard(lhs) && limit(rhs)
+                        if guard(lhs) && limit(rhs) {
+                            Some(false)
+                        } else if limit(lhs) && guard(rhs) {
+                            Some(true)
+                        } else {
+                            None
+                        }
                     } else {
-                        false
+                        None
                     };
+                }
+                Eff::TestReg { w, lhs, rhs } => {
+                    // `test r1, r2` on two registers carrying the same symbolic value (e.g., two
+                    // reloads of a spilled `MemReserved`) sets ZF/SF identically to `cmp r1, 0`.
+                    flags = (sym_of(lhs) == sym_of(rhs)).then(|| Cmp {
+                        w,
+                        lhs: mk_side(&state, Opnd::Reg(lhs), w),
+                        rhs: mk_side(&state, Opnd::Imm(0), w),
+                    });
+                    sc_cmp = None;
                 }
                 Eff::MovReg { dst, src } => {
                     let f = fact(&state, src);
@@ -2617,6 +3174,17 @@ pub(crate) mod x86 {
                     set(&mut state, dst, f);
                 }
                 Eff::Alu { dst, alu, src } => {
+                    // 64-bit `sub dst, src` sets CF/ZF identically to `cmp dst, src` (read before
+                    // `dst` is updated), which Cranelift uses for `usub_sat(mem_reserved, k)`.
+                    // For any other `sub`, clear `flags` so unrelated subtractions never feed `cmov`.
+                    if alu == Alu::Sub {
+                        flags = (fact(&state, dst) == Fact::MemReserved).then(|| Cmp {
+                            w: 8,
+                            lhs: mk_side(&state, Opnd::Reg(dst), 8),
+                            rhs: mk_side(&state, src, 8),
+                        });
+                        sc_cmp = None;
+                    }
                     // `add`/`sub` compute the address `[dst ± src]` does.
                     let sum = |index: Option<u8>, disp: i64| {
                         let m = Mem {
@@ -2650,6 +3218,9 @@ pub(crate) mod x86 {
                             k.checked_neg().map_or(Fact::Unknown, |k| sum(None, k))
                         }
                         (Alu::Add, None, Opnd::Reg(s)) => sum(Some(s), 0),
+                        // Cranelift regalloc can split `xor r, r` into `mov s, r; xor r, s` (two
+                        // registers carrying the same symbolic value), which still yields 0.
+                        (Alu::Xor, _, Opnd::Reg(s)) if sym_of(dst) == sym_of(s) => Fact::Const(0),
                         _ => Fact::Unknown,
                     };
                     set(&mut state, dst, f);
@@ -2670,9 +3241,23 @@ pub(crate) mod x86 {
                 }
                 Eff::Shl { dst, by } => {
                     // So does a left shift that cannot carry out: `v < n ⇒ v·2^by ≤ (n−1)·2^by`.
+                    // Under `Abi::Kernel`, a shift by 4 of a table-bounded index also proves
+                    // 16-byte alignment (`TableOff16`) for 16-byte `FnTableEntry` indexing.
                     let f = match fact(&state, dst) {
-                        Fact::Bounded(n) if n > 0 => (n - 1)
-                            .checked_mul(1 << by)
+                        Fact::Bounded(n)
+                            if matches!(ctx.guest.abi, Abi::Kernel { .. })
+                                && by == 4
+                                && n > 0
+                                && n <= ctx.guest.table
+                                && n.checked_mul(16).is_some() =>
+                        {
+                            Fact::TableOff16 {
+                                entries: n,
+                                ty: None,
+                            }
+                        }
+                        f @ (Fact::Bounded(_) | Fact::TableOff16 { .. }) => max_value(f)
+                            .and_then(|m| m.checked_mul(1 << by))
                             .and_then(|m| m.checked_add(1))
                             .map_or(Fact::Unknown, Fact::Bounded),
                         _ => Fact::Unknown,
@@ -2689,10 +3274,12 @@ pub(crate) mod x86 {
                     } else {
                         match fact(&state, src) {
                             Fact::Const(c) => Fact::Const(c.wrapping_mul(imm)),
-                            Fact::Bounded(n) if n > 0 && imm > 0 => (n - 1)
-                                .checked_mul(imm as u64)
-                                .and_then(|m| m.checked_add(1))
-                                .map_or(Fact::Unknown, Fact::Bounded),
+                            f @ (Fact::Bounded(_) | Fact::TableOff16 { .. }) if imm > 0 => {
+                                max_value(f)
+                                    .and_then(|m| m.checked_mul(imm as u64))
+                                    .and_then(|m| m.checked_add(1))
+                                    .map_or(Fact::Unknown, Fact::Bounded)
+                            }
                             _ => Fact::Unknown,
                         }
                     };
@@ -2733,6 +3320,13 @@ pub(crate) mod x86 {
                 }
                 Eff::Lea { dst, .. } => set(&mut state, dst, Fact::Unknown),
                 Eff::LoadReg { dst } => {
+                    if matches!(ctx.guest.abi, Abi::Kernel { .. }) {
+                        loaded_type_id = d
+                            .operands
+                            .mem
+                            .and_then(|m| record_of_type_id(&state, &m, &sym, &ctx.guest))
+                            .map(|r| (dst, r));
+                    }
                     let f = d
                         .operands
                         .mem
@@ -2740,11 +3334,13 @@ pub(crate) mod x86 {
                     set(&mut state, dst, f);
                 }
                 Eff::LoadZx32 { dst } => {
-                    loaded_type_id = d
-                        .operands
-                        .mem
-                        .and_then(|m| record_of_type_id(&state, &m, &sym))
-                        .map(|r| (dst, r));
+                    if ctx.guest.abi == Abi::Legacy {
+                        loaded_type_id = d
+                            .operands
+                            .mem
+                            .and_then(|m| record_of_type_id(&state, &m, &sym, &ctx.guest))
+                            .map(|r| (dst, r));
+                    }
                     set(&mut state, dst, Fact::Unknown);
                 }
                 Eff::Zext { dst, bound, low } => {
@@ -3017,9 +3613,13 @@ pub(crate) mod x86 {
             if let Some((dst, entry)) = loaded_type_id {
                 type_id = Some((sym[dst as usize & 15], entry));
             }
-            if !matches!(d.eff, Eff::Cmp { .. }) && !d.keeps_flags {
+            if !matches!(
+                d.eff,
+                Eff::Cmp { .. } | Eff::TestReg { .. } | Eff::Alu { alu: Alu::Sub, .. }
+            ) && !d.keeps_flags
+            {
                 flags = None;
-                sc_cmp = false;
+                sc_cmp = None;
             }
         }
         // Carry the identity out: prefer a register's incoming slot representative (when still valid)
@@ -3192,25 +3792,50 @@ pub(crate) mod x86 {
                     Vn::Mask(..) => None,
                 };
             }
-            let mut out_lin_mask = 0u16;
+            // Keep every `CopyOf::Lin` that resolves acyclically in topological order; drop only
+            // ties that participate in a cycle (guaranteeing the block-entry pass resolves all).
+            let mut resolved = 0u16;
             for (r, tie) in state.copies.iter().enumerate() {
-                match *tie {
-                    Some(CopyOf::Lin { .. }) => out_lin_mask |= bit(r as u8),
-                    Some(CopyOf::Reg(base, _)) if (out_lin_mask & bit(base)) != 0 => {
-                        out_lin_mask |= bit(r as u8);
-                    }
-                    _ => {}
+                if !matches!(tie, Some(CopyOf::Lin { .. }))
+                    && !matches!(
+                        tie,
+                        Some(CopyOf::Reg(b, _)) if usize::from(*b) < r && (resolved & bit(*b)) == 0
+                    )
+                {
+                    resolved |= bit(r as u8);
                 }
             }
-            if out_lin_mask != 0 {
-                for tie in &mut state.copies {
-                    if let Some(CopyOf::Lin { base, index, .. }) = *tie {
-                        let bad =
-                            |a: Atom| matches!(a, Atom::Reg(reg) if (out_lin_mask & bit(reg)) != 0);
-                        if base.is_some_and(bad) || bad(index) {
-                            *tie = None;
-                        }
+            loop {
+                let mut progressed = false;
+                for (r, tie) in state.copies.iter().enumerate() {
+                    if (resolved & bit(r as u8)) != 0 {
+                        continue;
                     }
+                    let ready = match *tie {
+                        Some(CopyOf::Reg(b, _)) if usize::from(b) < r => (resolved & bit(b)) != 0,
+                        Some(CopyOf::Lin { base, index, .. }) => {
+                            let ok = |a: Atom| match a {
+                                Atom::Slot(_) => true,
+                                Atom::Reg(reg) => {
+                                    usize::from(reg) != r && (resolved & bit(reg)) != 0
+                                }
+                            };
+                            base.is_none_or(ok) && ok(index)
+                        }
+                        _ => true,
+                    };
+                    if ready {
+                        resolved |= bit(r as u8);
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            for (r, tie) in state.copies.iter_mut().enumerate() {
+                if (resolved & bit(r as u8)) == 0 {
+                    *tie = None;
                 }
             }
         }
@@ -3235,15 +3860,103 @@ pub(crate) mod x86 {
                 })
             })
             .collect();
+        state.slot_lin = if vn.is_empty() {
+            Vec::new()
+        } else {
+            let vn_rank = |id: u32| vn.iter().position(|&(_, vid)| vid == id);
+            let find_slot_atom =
+                |target_id: u32, self_o: i64, self_rank: usize| -> Option<(Atom, i64)> {
+                    if vn_rank(target_id).is_some_and(|r| r >= self_rank) {
+                        return None;
+                    }
+                    sorted_slots.iter().find_map(|&(o, s)| {
+                        (o != self_o && s.id == target_id)
+                            .then(|| Some((Atom::Slot(i16::try_from(o).ok()?), s.off)))
+                            .flatten()
+                    })
+                };
+            sorted_slots
+                .iter()
+                .filter_map(|&(o, sr)| {
+                    let dst = i16::try_from(o).ok()?;
+                    if state.slot_copies.iter().any(|&(d, _, _)| d == dst) {
+                        return None;
+                    }
+                    let self_rank = vn_rank(sr.id)?;
+                    let key = vn[self_rank].0;
+                    let tie = match key {
+                        Vn::Sum(id_a, id_b) => find_slot_atom(id_a, o, self_rank)
+                            .zip(find_slot_atom(id_b, o, self_rank))
+                            .and_then(|((a1, o1), (a2, o2))| {
+                                let disp = sr
+                                    .off
+                                    .checked_sub(o1)?
+                                    .checked_sub(o2)
+                                    .and_then(|d| i32::try_from(d).ok())?;
+                                let (base, index) = if a1 <= a2 { (a1, a2) } else { (a2, a1) };
+                                Some(CopyOf::Lin {
+                                    base: Some(base),
+                                    index,
+                                    scale: 1,
+                                    disp,
+                                })
+                            }),
+                        Vn::Scaled {
+                            base: Some(id_b),
+                            index: id_i,
+                            scale,
+                        } => find_slot_atom(id_b, o, self_rank)
+                            .zip(find_slot_atom(id_i, o, self_rank))
+                            .and_then(|((ab, ob), (ai, oi))| {
+                                let scaled_oi = oi.checked_mul(i64::from(scale))?;
+                                let disp = sr
+                                    .off
+                                    .checked_sub(ob)?
+                                    .checked_sub(scaled_oi)
+                                    .and_then(|d| i32::try_from(d).ok())?;
+                                Some(CopyOf::Lin {
+                                    base: Some(ab),
+                                    index: ai,
+                                    scale,
+                                    disp,
+                                })
+                            }),
+                        Vn::Scaled {
+                            base: None,
+                            index: id_i,
+                            scale,
+                        } => find_slot_atom(id_i, o, self_rank).and_then(|(ai, oi)| {
+                            let scaled_oi = oi.checked_mul(i64::from(scale))?;
+                            let disp = sr
+                                .off
+                                .checked_sub(scaled_oi)
+                                .and_then(|d| i32::try_from(d).ok())?;
+                            Some(CopyOf::Lin {
+                                base: None,
+                                index: ai,
+                                scale,
+                                disp,
+                            })
+                        }),
+                        Vn::Mask(..) => None,
+                    }?;
+                    Some((dst, tie))
+                })
+                .collect()
+        };
         // Two terminating branches refine one out-edge.
         let mut taken = state.clone();
         let mut fall = state;
         let term = insns.last().map(|&(_, d)| d.kind);
-        // The stack-overflow check `cmp (rsp − RED_ZONE), stack_limit; jb trap` proves, on the
-        // not-below (fall-through) edge, that the running frame is below the limit — so the rest of
-        // the function is dominated by the check (I5).
-        if sc_cmp && matches!(term, Some(Kind::DirectJcc { cc: 0x2, .. })) {
-            fall.checked = true;
+        // The stack-overflow check comparing `(rsp − RED_ZONE)` against `stack_limit` proves on the
+        // `guard >= limit` edge that the running frame is within the limit — so the rest of the
+        // function is dominated by the check (I5).
+        if let (Some(flipped), Some(Kind::DirectJcc { cc, .. })) = (sc_cmp, term) {
+            match (flipped, cc) {
+                (false, 0x2) | (true, 0x7) => fall.checked = true,
+                (false, 0x3) | (true, 0x6) => taken.checked = true,
+                _ => {}
+            }
         }
         // A block that ends `cmp type_id, T; je` (or `jne`) proves, on the edge where they are equal,
         // that the record it read the type id from is a function of type `T`: every register still
@@ -3257,11 +3970,20 @@ pub(crate) mod x86 {
             Some((loaded, record)),
         ) = (term, flags, type_id)
         {
-            if let Some(ty) = compared_type(f, loaded) {
+            if let Some(ty) = compared_type(f, loaded, &ctx.guest) {
                 let refine = |s: &mut State| {
                     for (fa, &sy) in s.regs.iter_mut().zip(&sym) {
-                        if matches!(*fa, Fact::Record(_)) && sy == record {
-                            *fa = Fact::Record(Some(ty));
+                        if sy == record {
+                            match *fa {
+                                Fact::Record(_) => *fa = Fact::Record(Some(ty)),
+                                Fact::TableOff16 { entries, .. } => {
+                                    *fa = Fact::TableOff16 {
+                                        entries,
+                                        ty: Some(ty),
+                                    };
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 };
@@ -3336,24 +4058,63 @@ pub(crate) mod x86 {
         decided: Option<bool>,
     }
 
-    /// The record `mov r32, [m]` reads the type id of, if `m` is a record's first field: the value
-    /// of the register holding its address.
-    fn record_of_type_id(state: &State, m: &Mem, sym: &[Sym; 16]) -> Option<Sym> {
+    /// The record (or kernel `TableOff16` byte offset) `mov` reads the type id of, if `m` addresses
+    /// a record's type-id field (`+0` under `Abi::Legacy`, `+8` under `Abi::Kernel` — either via a
+    /// materialized `Record` pointer or folded `[FnTableBase + TableOff16 + 8]`): its symbolic id.
+    fn record_of_type_id(state: &State, m: &Mem, sym: &[Sym; 16], guest: &Guest) -> Option<Sym> {
         let b = m.base?;
-        let is_record = matches!(state.regs[b as usize & 15], Fact::Record(_));
-        (is_record && m.index.is_none() && m.disp == 0).then(|| sym[b as usize & 15])
+        let bf = state.regs[b as usize & 15];
+        match guest.abi {
+            Abi::Legacy => (matches!(bf, Fact::Record(_)) && m.index.is_none() && m.disp == 0)
+                .then(|| sym[b as usize & 15]),
+            Abi::Kernel { .. } => {
+                if matches!(bf, Fact::Record(_)) && m.index.is_none() && m.disp == 8 {
+                    return Some(sym[b as usize & 15]);
+                }
+                if m.scale == 1 && m.disp == 8 {
+                    let i = m.index?;
+                    let ifact = state.regs[i as usize & 15];
+                    match (bf, ifact) {
+                        (Fact::FnTableBase, Fact::TableOff16 { entries, .. })
+                            if entries <= guest.table =>
+                        {
+                            return Some(sym[i as usize & 15]);
+                        }
+                        (Fact::TableOff16 { entries, .. }, Fact::FnTableBase)
+                            if entries <= guest.table =>
+                        {
+                            return Some(sym[b as usize & 15]);
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            }
+        }
     }
 
-    /// The type id a compare tests the loaded type id `loaded` against: the other side's constant.
-    fn compared_type(f: Cmp, loaded: Sym) -> Option<u32> {
+    /// The type index a compare tests the loaded type id `loaded` against: under `Abi::Legacy`,
+    /// the compared `u32` constant directly; under `Abi::Kernel`, the index into `guest.types`
+    /// matching the compared 64-bit structural `TypeId` hash (`u32::MAX` for an unmatched hash,
+    /// which is an unreachable dead-edge sentinel like `NO_MATCH`).
+    fn compared_type(f: Cmp, loaded: Sym, guest: &Guest) -> Option<u32> {
         let k = if f.lhs.sym == Some(loaded) {
-            f.rhs.konst
+            f.rhs.konst?
         } else if f.rhs.sym == Some(loaded) {
-            f.lhs.konst
+            f.lhs.konst?
         } else {
-            None
+            return None;
         };
-        k.and_then(|k| u32::try_from(k).ok())
+        match guest.abi {
+            Abi::Legacy => u32::try_from(k).ok(),
+            Abi::Kernel { .. } => Some(
+                guest
+                    .type_hashes
+                    .iter()
+                    .position(|&h| h == k)
+                    .map_or(u32::MAX, |i| i as u32),
+            ),
+        }
     }
 
     /// The contract of the fuel cell's refill (a `PreserveAll` trampoline with no result) and of its
@@ -3384,21 +4145,51 @@ pub(crate) mod x86 {
         if let Some(Some(off)) = frame_addr(state, m) {
             return state.slot_get(off);
         }
-        if let Some(Ok(at)) = table_reach(m, state) {
-            // A slot at a fixed offset (no index) that an own function holds names that function's
-            // record for the table's life (#2594): a direct call's callee, of the function's type.
-            let own = m.index.is_none().then(|| guest.own.get((at / 8) as usize));
-            return Fact::Record(own.flatten().copied());
+        if guest.abi == Abi::Legacy {
+            if let Some(Ok(at)) = table_reach(m, state) {
+                // A slot at a fixed offset (no index) that an own function holds names that function's
+                // record for the table's life (#2594): a direct call's callee, of the function's type.
+                let own = m.index.is_none().then(|| guest.own.get((at / 8) as usize));
+                return Fact::Record(own.flatten().copied());
+            }
         }
         let fact = |r: Option<u8>| r.map(|x| state.regs[x as usize & 15]);
         let (base, index) = (fact(m.base), fact(m.index));
-        match (base, index, m.disp) {
-            (Some(Fact::Record(Some(ty))), None, 8) => Fact::FnPtr(ty),
-            (Some(Fact::Vmctx), None, d) => vmctx_field(d).map_or(Fact::Unknown, |f| f.1),
-            (Some(Fact::Cell(Cell::Fuel)), None, d) if d == i64::from(crate::fuel::REFILL_OFF) => {
+        match (base, index, m.disp, guest.abi) {
+            (Some(Fact::Record(Some(ty))), None, 8, Abi::Legacy)
+            | (Some(Fact::Record(Some(ty))), None, 0, Abi::Kernel { .. }) => Fact::FnPtr(ty),
+            (
+                Some(Fact::FnTableBase),
+                Some(Fact::TableOff16 {
+                    entries,
+                    ty: Some(ty),
+                }),
+                0,
+                Abi::Kernel { .. },
+            )
+            | (
+                Some(Fact::TableOff16 {
+                    entries,
+                    ty: Some(ty),
+                }),
+                Some(Fact::FnTableBase),
+                0,
+                Abi::Kernel { .. },
+            ) if m.scale == 1 && entries <= guest.table => Fact::FnPtr(ty),
+            (Some(Fact::FnTableBase), None, d, Abi::Kernel { .. }) if d >= 0 && d % 16 == 0 => {
+                guest
+                    .own
+                    .get((d as u64 / 16) as usize)
+                    .copied()
+                    .map_or(Fact::Unknown, Fact::FnPtr)
+            }
+            (Some(Fact::Vmctx), None, d, _) => vmctx_field(d, guest).map_or(Fact::Unknown, |f| f.1),
+            (Some(Fact::Cell(Cell::Fuel)), None, d, _)
+                if d == i64::from(crate::fuel::REFILL_OFF) =>
+            {
                 Fact::FnAddr(FUEL_REFILL)
             }
-            (Some(Fact::Cell(Cell::Fuel)), None, d)
+            (Some(Fact::Cell(Cell::Fuel)), None, d, _)
                 if d == i64::from(crate::fuel::REMAINING_OFF) =>
             {
                 Fact::FnAddr(FUEL_REMAINING)
@@ -3429,22 +4220,53 @@ pub(crate) mod x86 {
         })
     }
 
-    /// A vmctx field compiled code may access at offset `disp`: whether it may write it (only the
-    /// stop word, offset 0), and what an 8-byte load of it yields — a host cell compiled code reads.
-    /// `None` for any other offset: the runtime objects a host function acts on (the powerbox, the
-    /// scheduler, …) it reads from the context itself (#2534), so code never loads one.
-    fn vmctx_field(disp: i64) -> Option<(bool, Fact)> {
-        use crate::vmctx as v;
-        Some(match disp {
-            0 => (true, Fact::Unknown),
-            d if d == i64::from(v::FUEL) => (false, Fact::Cell(Cell::Fuel)),
-            d if d == i64::from(v::EPOCH) => (false, Fact::Cell(Cell::Epoch)),
-            d if d == i64::from(v::SIG_ARMED) => (false, Fact::Cell(Cell::SigArmed)),
-            d if d == i64::from(v::END) => (false, Fact::Cell(Cell::End)),
-            // #2164 — the demand-paged access table (read by `emit_page_check`).
-            d if d == i64::from(v::PAGES) => (false, Fact::PageTable),
-            _ => return None,
-        })
+    /// A vmctx field compiled code may access at offset `disp`: whether it may write it, and what
+    /// an 8-byte load of it yields. `None` for any other offset: host-internal fields (the
+    /// powerbox, `runtime_ctx`, `trampolines`, …) are read only by host functions (#2534).
+    fn vmctx_field(disp: i64, guest: &Guest) -> Option<(bool, Fact)> {
+        match guest.abi {
+            Abi::Legacy => {
+                use crate::vmctx as v;
+                Some(match disp {
+                    0 => (true, Fact::Unknown),
+                    d if d == i64::from(v::FUEL) => (false, Fact::Cell(Cell::Fuel)),
+                    d if d == i64::from(v::EPOCH) => (false, Fact::Cell(Cell::Epoch)),
+                    d if d == i64::from(v::SIG_ARMED) => (false, Fact::Cell(Cell::SigArmed)),
+                    d if d == i64::from(v::END) => (false, Fact::Cell(Cell::End)),
+                    // #2164 — the demand-paged access table (read by `emit_page_check`).
+                    d if d == i64::from(v::PAGES) => (false, Fact::PageTable),
+                    _ => return None,
+                })
+            }
+            #[cfg(not(loom))]
+            Abi::Kernel { .. } => {
+                use crate::kernel_engine as k;
+                Some(match disp {
+                    d if d == i64::from(k::OFF_DOMAIN_POLL) => (false, Fact::Cell(Cell::Poll)),
+                    d if d == i64::from(k::OFF_FUEL) => (false, Fact::Cell(Cell::KernelFuel)),
+                    d if d == i64::from(k::OFF_MEM_BASE) => (false, Fact::MemBase),
+                    d if d == i64::from(k::OFF_MEM_RESERVED) => (false, Fact::MemReserved),
+                    d if d == i64::from(k::OFF_FN_TABLE) => (false, Fact::FnTableBase),
+                    d if d == i64::from(k::OFF_FN_TABLE_MASK) => (
+                        false,
+                        if guest.table.is_power_of_two() {
+                            Fact::Const((guest.table - 1) as i64)
+                        } else {
+                            Fact::Unknown
+                        },
+                    ),
+                    d if d == i64::from(k::OFF_TRAP_CODE) => (true, Fact::Unknown),
+                    d if d == i64::from(k::OFF_CARRIER_TLS) => {
+                        (false, Fact::Cell(Cell::CarrierTls))
+                    }
+                    d if d == i64::from(k::OFF_STACK_LIMIT) => (false, Fact::StackLimit),
+                    d if d == i64::from(k::OFF_DURABLE_SHADOW_BASE) => (false, Fact::Unknown),
+                    _ => return None,
+                })
+            }
+            #[cfg(loom)]
+            Abi::Kernel { .. } => None,
+        }
     }
 
     /// The fields of a host cell compiled code may access: `(offset, width, writable)`.
@@ -3460,6 +4282,9 @@ pub(crate) mod x86 {
             Cell::Epoch => &[(0, 8, false)],
             Cell::SigArmed => &[(0, 1, false)],
             Cell::End => &[(0, 8, true)],
+            Cell::Poll => &[(0, 8, false)],
+            Cell::KernelFuel => &[(0, 8, true)],
+            Cell::CarrierTls => &[(0, 8, true)],
         }
     }
 
@@ -3529,6 +4354,7 @@ pub(crate) mod x86 {
                     | Eff::LoadZx32 { .. }
                     | Eff::WrReg
                     | Eff::Cmp { .. }
+                    | Eff::TestReg { .. }
                     | Eff::Cmov { .. }
                     | Eff::Lea { .. }
                     | Eff::Push { .. }
@@ -3557,6 +4383,7 @@ pub(crate) mod x86 {
                         state.regs[r as usize & 15],
                         Fact::MemBase
                             | Fact::WinPtr(_)
+                            | Fact::DynWinPtr(_)
                             | Fact::Vmctx
                             | Fact::Cell(_)
                             | Fact::ReturnArea(_)
@@ -3605,7 +4432,7 @@ pub(crate) mod x86 {
     /// the tests.
     fn writes_of(d: &Decoded) -> u16 {
         let eff = match d.eff {
-            Eff::NoGp | Eff::Cmp { .. } | Eff::StoreReg { .. } => 0,
+            Eff::NoGp | Eff::Cmp { .. } | Eff::TestReg { .. } | Eff::StoreReg { .. } => 0,
             Eff::MovImm { dst, .. }
             | Eff::MovReg { dst, .. }
             | Eff::Mov32 { dst, .. }
@@ -3660,6 +4487,53 @@ pub(crate) mod x86 {
                     .checked_add(1)
             })
             .flatten();
+        // `Abi::Kernel` 16-byte `FnTableEntry` address: `fn_table + TableOff16` (or a constant
+        // aligned slot offset `< table * 16`) produces `Fact::Record(ty)`.
+        if matches!(ctx.guest.abi, Abi::Kernel { .. }) {
+            let kernel_rec = match (base, index, m.scale, m.disp) {
+                (Some(Fact::FnTableBase), Some(Fact::TableOff16 { entries: n, ty }), 1, 0)
+                | (Some(Fact::TableOff16 { entries: n, ty }), Some(Fact::FnTableBase), 1, 0)
+                    if n <= ctx.guest.table =>
+                {
+                    Some(Fact::Record(ty))
+                }
+                (Some(Fact::FnTableBase), None, _, d)
+                    if d >= 0 && d % 16 == 0 && (d as u64) / 16 < ctx.guest.table =>
+                {
+                    let own = ctx.guest.own.get((d as u64 / 16) as usize).copied();
+                    Some(Fact::Record(own))
+                }
+                (Some(Fact::FnTableBase), Some(Fact::Const(k)), 1, d)
+                | (Some(Fact::Const(k)), Some(Fact::FnTableBase), 1, d) => {
+                    k.checked_add(d).and_then(|off| {
+                        (off >= 0 && off % 16 == 0 && (off as u64) / 16 < ctx.guest.table).then(
+                            || {
+                                let own = ctx.guest.own.get((off as u64 / 16) as usize).copied();
+                                Fact::Record(own)
+                            },
+                        )
+                    })
+                }
+                _ => None,
+            };
+            if let Some(f) = kernel_rec {
+                return f;
+            }
+        }
+        let dyn_win = dyn_window_margin(m, state, ctx.guest.window)
+            .ok()
+            .flatten()
+            .filter(|&rem| rem >= 1);
+        let static_win = if matches!(
+            ctx.guest.abi,
+            Abi::Kernel {
+                dynamic_window: true
+            }
+        ) {
+            Ok(None)
+        } else {
+            window_offset(m, state, ctx.guest.window)
+        };
         match (base, index, konst(base), konst(index)) {
             (.., Some(b), Some(i)) => Fact::Const(
                 b.wrapping_add(i.wrapping_mul(i64::from(m.scale)))
@@ -3671,13 +4545,10 @@ pub(crate) mod x86 {
             {
                 Fact::TableTarget { at, n }
             }
-            _ => match (
-                sum,
-                window_offset(m, state, ctx.guest.window),
-                frame_addr(state, m),
-            ) {
+            _ => match (sum, dyn_win, static_win, frame_addr(state, m)) {
                 (Some(n), ..) => Fact::Bounded(n),
-                (_, Ok(Some(off)), _) => Fact::WinPtr(off),
+                (_, Some(rem), ..) => Fact::DynWinPtr(rem),
+                (_, _, Ok(Some(off)), _) => Fact::WinPtr(off),
                 (.., Some(Some(off))) => Fact::Stack(Some(off)),
                 (.., Some(None)) if m.index.is_none() => Fact::Stack(None),
                 _ => Fact::Unknown,
@@ -3795,19 +4666,13 @@ pub(crate) mod x86 {
             }
             return;
         }
-        // Window: re-prove the largest offset from `mem_base` the access can reach stays within the
-        // reservation, whose top is `guard_offset + page` (everything below is mapped or guard).
-        match window_offset(&mem, state, ctx.guest.window) {
-            Ok(Some(off)) => {
-                let page = crate::mem::trailing_guard() as u64;
-                let reach = ctx
-                    .guest
-                    .window
-                    .map_or(0, |l| l.guard_offset.saturating_add(page));
-                let top = off.saturating_add(width);
-                if top > reach {
+        // Dynamic-bound window access (`BoundMode::DynamicVmCtx`): proven against runtime
+        // `mem_reserved` + trailing guard, independent of any compile-time reservation constant.
+        match dyn_window_margin(&mem, state, ctx.guest.window) {
+            Ok(Some(rem)) => {
+                if width > rem {
                     flag(format!(
-                        "window access reaches +0x{top:x}, past the reservation +0x{reach:x}"
+                        "dynamic window access of {width} bytes exceeds proven margin 0x{rem:x}"
                     ));
                 }
                 return;
@@ -3818,7 +4683,77 @@ pub(crate) mod x86 {
             }
             Ok(None) => {}
         }
-        // The fn table: one whole 8-byte slot, read.
+        // Static-bound window access: re-prove the largest offset from `mem_base` stays within the
+        // reservation `[0, guard_offset + page)`. Disabled under `dynamic_window: true`, where
+        // runtime `mem_reserved` may be smaller than the module's declared size.
+        if matches!(
+            ctx.guest.abi,
+            Abi::Kernel {
+                dynamic_window: true
+            }
+        ) {
+            if matches!(base_f, Some(Fact::MemBase | Fact::WinPtr(_)))
+                || (mem.scale == 1 && matches!(index_f, Some(Fact::MemBase | Fact::WinPtr(_))))
+            {
+                flag(
+                    "dynamic-bound window access is not confined by DynamicVmCtx D63 sequence"
+                        .into(),
+                );
+                return;
+            }
+        } else {
+            match window_offset(&mem, state, ctx.guest.window) {
+                Ok(Some(off)) => {
+                    let page = crate::mem::trailing_guard() as u64;
+                    let reach = ctx
+                        .guest
+                        .window
+                        .map_or(0, |l| l.guard_offset.saturating_add(page));
+                    let top = off.saturating_add(width);
+                    if top > reach {
+                        flag(format!(
+                            "window access reaches +0x{top:x}, past the reservation +0x{reach:x}"
+                        ));
+                    }
+                    return;
+                }
+                Err(why) => {
+                    flag(why);
+                    return;
+                }
+                Ok(None) => {}
+            }
+        }
+        // The fn table: 8-byte record-pointer slots under `Abi::Legacy`, or 16-byte inline
+        // `{ code_ptr: +0, type_id: +8 }` entries under `Abi::Kernel` (read-only).
+        if matches!(ctx.guest.abi, Abi::Kernel { .. })
+            && (base_f == Some(Fact::FnTableBase) || index_f == Some(Fact::FnTableBase))
+        {
+            let size = ctx.guest.table.saturating_mul(16);
+            let ok = match (base_f, index_f, mem.scale, mem.disp) {
+                (Some(Fact::FnTableBase), None, _, d)
+                    if d >= 0 && d % 8 == 0 && (d as u64).saturating_add(8) <= size =>
+                {
+                    true
+                }
+                (Some(Fact::FnTableBase), Some(Fact::TableOff16 { entries: n, .. }), 1, 0 | 8)
+                | (Some(Fact::TableOff16 { entries: n, .. }), Some(Fact::FnTableBase), 1, 0 | 8)
+                    if n <= ctx.guest.table =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if write {
+                flag("write to the fn table".into());
+            } else if width != 8 || !ok {
+                flag(format!(
+                    "kernel fn-table access of {width} bytes at +0x{:x} is out of bounds or unaligned",
+                    mem.disp
+                ));
+            }
+            return;
+        }
         if let Some(reach) = table_reach(&mem, state) {
             let size = ctx.guest.table.saturating_mul(8);
             match reach {
@@ -3835,7 +4770,11 @@ pub(crate) mod x86 {
         }
         // A record a slot names: its type id or its code pointer, read.
         if let Some(Fact::Record(_)) = base_f {
-            if mem.index.is_some() || !matches!((mem.disp, width), (0, 4) | (8, 8)) {
+            let valid_field = match ctx.guest.abi {
+                Abi::Legacy => matches!((mem.disp, width), (0, 4) | (8, 8)),
+                Abi::Kernel { .. } => matches!((mem.disp, width), (0, 8) | (8, 8)),
+            };
+            if mem.index.is_some() || !valid_field {
                 flag(format!(
                     "record access of {width} bytes at +0x{:x} is neither its type id nor its code \
                      pointer",
@@ -3880,7 +4819,9 @@ pub(crate) mod x86 {
         }
         // vmctx and the host cells it points to: one field each, at a fixed offset.
         let fields: Option<Vec<(i64, u8, bool)>> = match base_f {
-            Some(Fact::Vmctx) => vmctx_field(mem.disp).map(|(w, _)| vec![(mem.disp, 8, w)]),
+            Some(Fact::Vmctx) => {
+                vmctx_field(mem.disp, &ctx.guest).map(|(w, _)| vec![(mem.disp, 8, w)])
+            }
             Some(Fact::Cell(c)) => Some(cell_fields(c).to_vec()),
             _ => None,
         };
@@ -3949,16 +4890,18 @@ pub(crate) mod x86 {
         Add,
         Sub,
         And,
+        Xor,
     }
 
     impl Alu {
         /// The op an ALU group's `digit` (its ModRM.reg field, or bits 3–5 of a one-byte opcode)
-        /// names, if the transfer models it: or/adc/sbb/xor/cmp aren't.
+        /// names, if the transfer models it: or/adc/sbb/cmp aren't.
         fn of(digit: u8) -> Option<Alu> {
             match digit {
                 0 => Some(Alu::Add),
                 4 => Some(Alu::And),
                 5 => Some(Alu::Sub),
+                6 => Some(Alu::Xor),
                 _ => None,
             }
         }
@@ -4030,6 +4973,9 @@ pub(crate) mod x86 {
         /// A 32- or 64-bit `cmp lhs, rhs` (it computes `lhs − rhs`), or a `test r, r`, which sets the
         /// flags `cmp r, 0` does. Writes only the flags.
         Cmp { w: u8, lhs: Opnd, rhs: Opnd },
+        /// A 32- or 64-bit `test lhs, rhs` on distinct GP registers — equivalent to `cmp lhs, 0`
+        /// when both registers hold the same symbolic value (e.g. two reloads of a spill slot).
+        TestReg { w: u8, lhs: u8, rhs: u8 },
         /// A 32- or 64-bit `cmovcc dst, src` (`src` in `operands`), `cc` its condition (`0F 40+cc`).
         /// Conditional, so always a write of `dst`.
         Cmov { dst: u8, cc: u8, w: u8 },
@@ -4435,6 +5381,11 @@ pub(crate) mod x86 {
                     w: osz,
                     lhs: Opnd::Reg(r),
                     rhs: Opnd::Imm(0),
+                },
+                (Some(r), Some(s), false) if modeled => Eff::TestReg {
+                    w: osz,
+                    lhs: r,
+                    rhs: s,
                 },
                 _ => Eff::NoGp,
             },
@@ -5920,6 +6871,7 @@ pub(crate) mod x86 {
                                 Alu::Add => Mnemonic::Add,
                                 Alu::Sub => Mnemonic::Sub,
                                 Alu::And => Mnemonic::And,
+                                Alu::Xor => Mnemonic::Xor,
                             };
                             assert_eq!(insn.mnemonic(), op, "{}", at("alu op"));
                             assert_eq!(gp(insn.op0_register()), Some(dst), "{}", at("alu dst"));
@@ -6399,10 +7351,12 @@ pub(crate) mod x86 {
         /// The module the hand-assembled guest functions below belong to: [`WIN`]'s window, a
         /// four-entry fn table, and two function types — type 0 pops nothing, type 1 pops 16 bytes.
         const G: Guest<'static> = Guest {
+            abi: Abi::Legacy,
             window: WIN,
             table: 4,
             types: &[Some(TAIL0), Some(TAIL16)],
             own: &[],
+            type_hashes: &[],
         };
 
         /// The length of the overflow-check prologue [`checked`] prepends.
@@ -9083,6 +10037,452 @@ pub(crate) mod x86 {
             assert!(
                 has(&f, "unconfined index"),
                 "clobbered base slot was erroneously accepted: {f:?}"
+            );
+        }
+
+        /// `Abi::Kernel { dynamic_window: true }` (`BoundMode::DynamicVmCtx`): proves dynamic
+        /// `umax(mem_reserved, page_size)` / `usub_sat(mem_reserved, need - 1)` / `cmovae`
+        /// confinement (including Cranelift's zero-address `test excl_lim, excl_lim; cmove`),
+        /// rejects accesses wider than the proven margin, and rejects static/unconfined offsets.
+        #[cfg(not(loom))]
+        #[test]
+        fn kernel_abi_dynamic_vmctx_window_access() {
+            use crate::kernel_engine as ke;
+            let kg = Guest {
+                abi: Abi::Kernel {
+                    dynamic_window: true,
+                },
+                ..G
+            };
+            let page = (crate::mem::page_size() as u32).to_le_bytes();
+            let mut prefix = Vec::new();
+            prefix.extend_from_slice(&[
+                0x48,
+                0x8b,
+                0x77,
+                ke::OFF_MEM_BASE as u8, // mov rsi, [rdi + OFF_MEM_BASE]
+                0x48,
+                0x8b,
+                0x57,
+                ke::OFF_MEM_RESERVED as u8, // mov rdx, [rdi + OFF_MEM_RESERVED]
+                0xb8,
+                page[0],
+                page[1],
+                page[2],
+                page[3], // mov eax, page_size
+                0x48,
+                0x39,
+                0xc2, // cmp rdx, rax
+                0x48,
+                0x0f,
+                0x43,
+                0xc2, // cmovae rax, rdx       (rax = MemGuard)
+                0x45,
+                0x31,
+                0xc9, // xor r9d, r9d          (r9 = Const(0))
+                0x48,
+                0x89,
+                0xd1, // mov rcx, rdx
+                0x48,
+                0x83,
+                0xe9,
+                0x07, // sub rcx, 7            (sets CF on borrow)
+                0x49,
+                0x0f,
+                0x42,
+                0xc9, // cmovb rcx, r9         (rcx = DynLimit(7))
+            ]);
+
+            // Positive 1: variable index `r8` confined with margin 8, 8-byte load.
+            let mut ok_var = prefix.clone();
+            ok_var.extend_from_slice(&[
+                0x49, 0x39, 0xc8, // cmp r8, rcx
+                0x4c, 0x0f, 0x43, 0xc0, // cmovae r8, rax        (r8 = DynConfined(8))
+                0x4a, 0x8b, 0x04, 0x06, // mov rax, [rsi + r8]
+                0xc3, // ret
+            ]);
+            let f = check(&ok_var, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(f.is_empty(), "DynamicVmCtx variable load rejected: {f:?}");
+
+            // Positive 2: zero-address `test excl_lim, excl_lim; cmove` optimization.
+            let mut ok_zero = prefix.clone();
+            ok_zero.extend_from_slice(&[
+                0x45, 0x31, 0xc0, // xor r8d, r8d          (r8 = Const(0))
+                0x48, 0x85, 0xc9, // test rcx, rcx
+                0x4c, 0x0f, 0x44, 0xc0, // cmove r8, rax         (r8 = DynConfined(8))
+                0x4a, 0x8b, 0x04, 0x06, // mov rax, [rsi + r8]
+                0xc3, // ret
+            ]);
+            let f = check(&ok_zero, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "DynamicVmCtx zero-address load rejected: {f:?}"
+            );
+
+            // Negative 1: 16-byte `movups` with only 8-byte proven margin.
+            let mut too_wide = prefix;
+            too_wide.extend_from_slice(&[
+                0x49, 0x39, 0xc8, // cmp r8, rcx
+                0x4c, 0x0f, 0x43, 0xc0, // cmovae r8, rax        (r8 = DynConfined(8))
+                0x42, 0x0f, 0x10, 0x04, 0x06, // movups xmm0, [rsi + r8] (16 bytes > 8!)
+                0xc3, // ret
+            ]);
+            let f = check(&too_wide, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                has(&f, "exceeds proven margin"),
+                "over-wide DynamicVmCtx load was accepted: {f:?}"
+            );
+
+            // Negative 2: static constant offset bypasses runtime `mem_reserved` under DynamicVmCtx.
+            let static_off = [
+                0x48,
+                0x8b,
+                0x77,
+                ke::OFF_MEM_BASE as u8, // mov rsi, [rdi + OFF_MEM_BASE]
+                0x48,
+                0x8b,
+                0x46,
+                0x10, // mov rax, [rsi + 0x10]
+                0xc3, // ret
+            ];
+            let f = check(&static_off, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                has(&f, "not confined by DynamicVmCtx"),
+                "static window offset under DynamicVmCtx was accepted: {f:?}"
+            );
+        }
+
+        /// `Abi::Kernel` `KernelVmCtx` field policy: allows reading/writing only the documented
+        /// JIT-visible fields and rejects host-internal pointers (`runtime_ctx`, `trampolines`)
+        /// and writes to read-only fields (`mem_base`, `mem_reserved`, `fn_table`).
+        #[cfg(not(loom))]
+        #[test]
+        fn kernel_abi_vmctx_field_policy() {
+            use crate::kernel_engine as ke;
+            let kg = Guest {
+                abi: Abi::Kernel {
+                    dynamic_window: false,
+                },
+                ..G
+            };
+            let ok = [
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_DOMAIN_POLL as u8, // mov rax, [rdi + OFF_DOMAIN_POLL]
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_FUEL as u8, // mov rax, [rdi + OFF_FUEL]
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_MEM_BASE as u8, // mov rax, [rdi + OFF_MEM_BASE]
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_MEM_RESERVED as u8, // mov rax, [rdi + OFF_MEM_RESERVED]
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_FN_TABLE as u8, // mov rax, [rdi + OFF_FN_TABLE]
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_FN_TABLE_MASK as u8, // mov rax, [rdi + OFF_FN_TABLE_MASK]
+                0x48,
+                0x89,
+                0x47,
+                ke::OFF_TRAP_CODE as u8, // mov [rdi + OFF_TRAP_CODE], rax (AtomicI64, writable)
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_CARRIER_TLS as u8, // mov rax, [rdi + OFF_CARRIER_TLS]
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_STACK_LIMIT as u8, // mov rax, [rdi + OFF_STACK_LIMIT]
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_DURABLE_SHADOW_BASE as u8, // mov rax, [rdi + OFF_DURABLE_SHADOW_BASE]
+                0xc3,                              // ret
+            ];
+            let f = check(&ok, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "permitted KernelVmCtx accesses rejected: {f:?}"
+            );
+
+            // Host-internal fields must be rejected even on read.
+            for (name, bytes) in [
+                ("runtime_ctx (+16)", &[0x48, 0x8b, 0x47, 0x10, 0xc3][..]),
+                ("setjmp_table (+104)", &[0x48, 0x8b, 0x47, 0x68, 0xc3][..]),
+                (
+                    "trampolines (+128)",
+                    &[0x48, 0x8b, 0x87, 0x80, 0x00, 0x00, 0x00, 0xc3][..],
+                ),
+            ] {
+                let f = check(bytes, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+                assert!(
+                    has(&f, "is no field compiled code may access"),
+                    "{name} read was accepted: {f:?}"
+                );
+            }
+
+            // Read-only fields must be rejected on write.
+            for (name, off) in [
+                ("mem_base", ke::OFF_MEM_BASE as u8),
+                ("mem_reserved", ke::OFF_MEM_RESERVED as u8),
+                ("fn_table", ke::OFF_FN_TABLE as u8),
+            ] {
+                let bytes = [0x48, 0x89, 0x47, off, 0xc3];
+                let f = check(&bytes, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+                assert!(
+                    has(&f, "write to the read-only host field"),
+                    "{name} write was accepted: {f:?}"
+                );
+            }
+        }
+
+        /// `Abi::Kernel` folded `[FnTableBase + TableOff16 + 8]` / `[FnTableBase + TableOff16 + 0]`
+        /// indirect dispatch: accepts type-checked `call.dyn` after stack check, rejects missing
+        /// `type_id` check, out-of-bounds table mask, and writes to the fn table.
+        #[cfg(not(loom))]
+        #[test]
+        fn kernel_abi_fn_table_folded_indirect_call() {
+            use crate::kernel_engine as ke;
+            const TYPE_HASH: u64 = 0x1122_3344_5566_7788;
+            const CALL_CONTRACT: Contract = Contract {
+                clobbers: SYSV_CLOBBERS,
+                pops: Some(0),
+                args: &[ArgTag::Vmctx],
+                safepoint: false,
+                ret: Ret::Unknown,
+            };
+            let types = [Some(CALL_CONTRACT)];
+            let hashes = [TYPE_HASH];
+            let kg = Guest {
+                abi: Abi::Kernel {
+                    dynamic_window: false,
+                },
+                window: G.window,
+                table: 4,
+                types: &types,
+                own: &[],
+                type_hashes: &hashes,
+            };
+            let h = TYPE_HASH.to_le_bytes();
+            let ok = [
+                // Stack-overflow check dominating the call:
+                0x48,
+                0x8b,
+                0x57,
+                ke::OFF_STACK_LIMIT as u8, // 0:  mov rdx, [rdi + OFF_STACK_LIMIT]
+                0x48,
+                0x8d,
+                0x84,
+                0x24,
+                0x00,
+                0xc0,
+                0xff,
+                0xff, // 4:  lea rax, [rsp - 0x4000]
+                0x48,
+                0x39,
+                0xd0, // 12: cmp rax, rdx
+                0x72,
+                0x26, // 15: jb +38 (to offset 55 = ret)
+                // Folded fn-table lookup + type_id check + indirect call:
+                0x48,
+                0x8b,
+                0x57,
+                ke::OFF_FN_TABLE as u8, // 17: mov rdx, [rdi + OFF_FN_TABLE]
+                0x48,
+                0x83,
+                0xe1,
+                0x03, // 21: and rcx, 3            (Bounded(4))
+                0x48,
+                0xc1,
+                0xe1,
+                0x04, // 25: shl rcx, 4            (TableOff16 { entries: 4 })
+                0x4c,
+                0x8b,
+                0x44,
+                0x0a,
+                0x08, // 29: mov r8, [rdx + rcx + 8] (type_id)
+                0x48,
+                0xb8,
+                h[0],
+                h[1],
+                h[2],
+                h[3],
+                h[4],
+                h[5],
+                h[6],
+                h[7], // 34: movabs rax, TYPE_HASH
+                0x49,
+                0x39,
+                0xc0, // 44: cmp r8, rax
+                0x75,
+                0x06, // 47: jne +6 (to offset 55 = ret)
+                0x48,
+                0x8b,
+                0x04,
+                0x0a, // 49: mov rax, [rdx + rcx]  (code_ptr)
+                0xff,
+                0xd0, // 53: call rax
+                0xc3, // 55: ret
+            ];
+            let f = check(&ok, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                f.is_empty(),
+                "folded kernel call.dyn sequence rejected: {f:?}"
+            );
+
+            // Negative 1: bypassing the `jne` leaves `TableOff16.ty == None` -> rejected.
+            let mut unchecked = ok;
+            unchecked[47] = 0x90;
+            unchecked[48] = 0x90;
+            let f = check(&unchecked, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                has(&f, "indirect call to an unidentified callee"),
+                "unchecked kernel call.dyn was accepted: {f:?}"
+            );
+
+            // Negative 2: mask wider than `guest.table` (`and rcx, 7` => 8 > 4) -> rejected.
+            let mut oob_mask = ok;
+            oob_mask[24] = 0x07;
+            let f = check(&oob_mask, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                has(&f, "out of bounds or unaligned"),
+                "OOB kernel fn-table mask was accepted: {f:?}"
+            );
+
+            // Negative 3: writing to the fn table -> rejected.
+            let write_tbl = [
+                0x48,
+                0x8b,
+                0x57,
+                ke::OFF_FN_TABLE as u8, // mov rdx, [rdi + OFF_FN_TABLE]
+                0x48,
+                0x83,
+                0xe1,
+                0x03, // and rcx, 3
+                0x48,
+                0xc1,
+                0xe1,
+                0x04, // shl rcx, 4
+                0x48,
+                0x89,
+                0x04,
+                0x0a, // mov [rdx + rcx], rax
+                0xc3, // ret
+            ];
+            let f = check(&write_tbl, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                has(&f, "write to the fn table"),
+                "kernel fn-table write was accepted: {f:?}"
+            );
+        }
+
+        /// `Abi::Kernel` host thunk contracts (exemplified by `krt_cap_call(vmctx, buf, ...)`):
+        /// accepts a caller-owned `StackSlot` buffer and entry `Vmctx`, rejects a forged buffer or
+        /// forged `Vmctx`.
+        #[cfg(not(loom))]
+        #[test]
+        fn kernel_abi_host_thunk_arg_contracts() {
+            use crate::kernel_engine as ke;
+            const CAP_CALL: Contract = Contract {
+                clobbers: SYSV_CLOBBERS,
+                pops: Some(0),
+                args: &[
+                    ArgTag::Vmctx,
+                    ArgTag::StackSlot {
+                        len: 128,
+                        write: true,
+                    },
+                ],
+                safepoint: false,
+                ret: Ret::Unknown,
+            };
+            let kg = Guest {
+                abi: Abi::Kernel {
+                    dynamic_window: false,
+                },
+                ..G
+            };
+            let ok = [
+                // Stack-overflow check:
+                0x48,
+                0x8b,
+                0x57,
+                ke::OFF_STACK_LIMIT as u8, // 0:  mov rdx, [rdi + OFF_STACK_LIMIT]
+                0x48,
+                0x8d,
+                0x84,
+                0x24,
+                0x00,
+                0xc0,
+                0xff,
+                0xff, // 4:  lea rax, [rsp - 0x4000]
+                0x48,
+                0x39,
+                0xd0, // 12: cmp rax, rdx
+                0x72,
+                0x19, // 15: jb +25 (to offset 42 = ret)
+                // Allocate 128-byte buffer (+8 alignment), pass rsi = rsp, call krt_cap_call:
+                0x48,
+                0x81,
+                0xec,
+                0x88,
+                0x00,
+                0x00,
+                0x00, // 17: sub rsp, 0x88
+                0x48,
+                0x89,
+                0xe6, // 24: mov rsi, rsp
+                0x90,
+                0x90,
+                0x90, // 27: nop; nop; nop (slot for negative override)
+                0xe8,
+                0x00,
+                0x00,
+                0x00,
+                0x00, // 30: call rel32 (reloc at 31)
+                0x48,
+                0x81,
+                0xc4,
+                0x88,
+                0x00,
+                0x00,
+                0x00, // 35: add rsp, 0x88
+                0xc3, // 42: ret
+            ];
+            let relocs = [Reloc {
+                at: 31,
+                kind: cranelift_codegen::binemit::Reloc::X86CallPCRel4,
+                addend: -4,
+                callee: Some(CAP_CALL),
+            }];
+            let f = check(&ok, &relocs, Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(f.is_empty(), "valid krt_cap_call was rejected: {f:?}");
+
+            // Negative 1: forged buffer pointer (`mov rsi, r8` overwrites `rsi`).
+            let mut bad_buf = ok;
+            bad_buf[27..30].copy_from_slice(&[0x4c, 0x89, 0xc6]); // mov rsi, r8
+            let f = check(&bad_buf, &relocs, Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                has(&f, "call argument 1"),
+                "forged krt_cap_call buffer was accepted: {f:?}"
+            );
+
+            // Negative 2: forged vmctx (`mov rdi, r8` overwrites `rdi`).
+            let mut bad_vmctx = ok;
+            bad_vmctx[27..30].copy_from_slice(&[0x4c, 0x89, 0xc7]); // mov rdi, r8
+            let f = check(&bad_vmctx, &relocs, Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                has(&f, "call argument 0"),
+                "forged krt_cap_call vmctx was accepted: {f:?}"
             );
         }
     }

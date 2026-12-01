@@ -4443,6 +4443,7 @@ impl CompiledModule {
         let dyn_contracts = type_contracts(&distinct);
         let own = own_type_ids(&m.funcs, &distinct);
         let guest = validate::Guest {
+            abi: validate::Abi::Legacy,
             window: (mask != 0).then(|| validate::WindowLayout {
                 mask,
                 guard_offset: guard_offset_of(win_reserved as u64),
@@ -4451,6 +4452,7 @@ impl CompiledModule {
             table: table_len as u64,
             types: &dyn_contracts,
             own: &own,
+            type_hashes: &[],
         };
         let plan = LowerPlan {
             callees: &callees,
@@ -6398,6 +6400,7 @@ impl CompiledModule {
         // types.
         let dyn_contracts = type_contracts(&self.distinct);
         let guest = validate::Guest {
+            abi: validate::Abi::Legacy,
             window: (self.mask != 0).then(|| validate::WindowLayout {
                 mask: self.mask,
                 guard_offset: guard_offset_of(self.win_reserved as u64),
@@ -6412,6 +6415,7 @@ impl CompiledModule {
             types: &dyn_contracts,
             // A unit's direct calls are linked: its code reads no slot without a type check.
             own: &[],
+            type_hashes: &[],
         };
         let plan = LowerPlan {
             callees: &callees,
@@ -7885,33 +7889,7 @@ fn compile_verified(
     callee: &(dyn Fn(u32) -> Option<validate::Contract> + Sync),
     sret_results: Option<u32>,
 ) -> Result<validate::CheckedCode<'static>, JitError> {
-    let mut ctrl = cranelift_codegen::control::ControlPlane::default();
-    ctx.verify(isa)
-        .map_err(|e| JitError::Backend(format!("CLIF verifier, on the lowered CLIF: {e}")))?;
-    ctx.optimize(isa, &mut ctrl)
-        .map_err(|e| JitError::Backend(cranelift_module::ModuleError::from(e).to_string()))?;
-    ctx.verify(isa)
-        .map_err(|e| JitError::Backend(format!("CLIF verifier, after Cranelift's passes: {e}")))?;
-    let code = isa
-        .compile_function(&ctx.func, &ctx.domtree, ctx.want_disasm, &mut ctrl)
-        .map_err(|e| JitError::Backend(cranelift_module::ModuleError::from(e).to_string()))?;
-    let code = code.apply_params(&ctx.func.params);
-    let relocs: Vec<ModuleReloc> = code
-        .buffer
-        .relocs()
-        .iter()
-        .map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, id))
-        .collect();
-    // #2536 — fail-closed machine-code validation (x86-64 SysV): check the emitted bytes against
-    // the policy before wrapping in `CheckedCode`. `entry` says what is known of the function's
-    // entry: a guest function's window geometry, which the window-access policy re-proves against,
-    // or a trampoline's host ABI (#2603).
-    let frame = validate::Frame {
-        stack_args: callee(id.as_u32()).and_then(|c| c.pops),
-        sret_results,
-    };
-    validate::check_compiled(code, relocs, entry, callee, isa.default_call_conv(), frame)
-        .map_err(JitError::Rejected)
+    validate::compile_verified(isa, ctx, id, entry, callee, sret_results)
 }
 
 /// #2603 — the contract of a function of each type id in `distinct` (its [`sig_from`]), which the
@@ -9114,6 +9092,7 @@ fn compile_child_windowed(
     let dyn_contracts = type_contracts(&distinct);
     let own = own_type_ids(funcs, &distinct);
     let guest = validate::Guest {
+        abi: validate::Abi::Legacy,
         window: (mask != 0).then(|| validate::WindowLayout {
             mask,
             guard_offset: guard_offset_of(reserved),
@@ -9123,6 +9102,7 @@ fn compile_child_windowed(
         table: fn_table_mask + 1,
         types: &dyn_contracts,
         own: &own,
+        type_hashes: &[],
     };
     let plan = LowerPlan {
         callees: &callees,

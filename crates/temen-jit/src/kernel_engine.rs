@@ -112,16 +112,16 @@ pub struct KernelVmCtx {
     pub trampolines_len: usize,
 }
 
-const OFF_DOMAIN_POLL: i32 = 0;
-const OFF_FUEL: i32 = 8;
-const OFF_MEM_BASE: i32 = 24;
-const OFF_MEM_RESERVED: i32 = 32;
-const OFF_FN_TABLE: i32 = 48;
-const OFF_FN_TABLE_MASK: i32 = 56;
-const OFF_TRAP_CODE: i32 = 80;
-const OFF_CARRIER_TLS: i32 = 88;
-const OFF_STACK_LIMIT: i32 = 96;
-const OFF_DURABLE_SHADOW_BASE: i32 = 120;
+pub(crate) const OFF_DOMAIN_POLL: i32 = 0;
+pub(crate) const OFF_FUEL: i32 = 8;
+pub(crate) const OFF_MEM_BASE: i32 = 24;
+pub(crate) const OFF_MEM_RESERVED: i32 = 32;
+pub(crate) const OFF_FN_TABLE: i32 = 48;
+pub(crate) const OFF_FN_TABLE_MASK: i32 = 56;
+pub(crate) const OFF_TRAP_CODE: i32 = 80;
+pub(crate) const OFF_CARRIER_TLS: i32 = 88;
+pub(crate) const OFF_STACK_LIMIT: i32 = 96;
+pub(crate) const OFF_DURABLE_SHADOW_BASE: i32 = 120;
 
 const _: () = {
     assert!(core::mem::offset_of!(KernelVmCtx, domain_poll) == OFF_DOMAIN_POLL as usize);
@@ -636,6 +636,7 @@ pub enum KernelCompileError {
     Unsupported(&'static str),
     InvalidTypeRef(u32),
     Backend(String),
+    Rejected(String),
 }
 
 impl std::fmt::Display for KernelCompileError {
@@ -646,6 +647,7 @@ impl std::fmt::Display for KernelCompileError {
             }
             KernelCompileError::InvalidTypeRef(t) => write!(f, "invalid type index {t}"),
             KernelCompileError::Backend(msg) => write!(f, "cranelift backend error: {msg}"),
+            KernelCompileError::Rejected(msg) => write!(f, "validator rejected code: {msg}"),
         }
     }
 }
@@ -1639,27 +1641,29 @@ unsafe extern "C" fn krt_fiber_suspend(vmctx: *mut KernelVmCtx, val: i64) -> i64
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Capability call thunk: 6 integer register arguments (`rdi..r9` on SysV) with a single combined
+/// `[i64; MAX_CAP_ARGS]` caller frame slot (`buf`) carrying arguments in and results out, so the
+/// validator verifies `buf` via `ArgTag::StackSlot` (#3212 / #2534).
 unsafe extern "C" fn krt_cap_call(
     vmctx: *mut KernelVmCtx,
+    buf: *mut i64,
     handle: i32,
     type_id: u32,
     op: u32,
-    args_ptr: *const i64,
-    nargs: u32,
-    res_ptr: *mut i64,
-    nresults: u32,
+    counts: u64,
 ) {
     let ctx = &*vmctx;
-    let args = if nargs == 0 {
-        &[]
-    } else {
-        core::slice::from_raw_parts(args_ptr, (nargs as usize).min(MAX_CAP_ARGS))
-    };
+    let nargs = ((counts as u32) as usize).min(MAX_CAP_ARGS);
+    let nresults = (((counts >> 32) as u32) as usize).min(MAX_CAP_ARGS);
+    let mut args_copy = [0i64; MAX_CAP_ARGS];
+    if nargs != 0 {
+        args_copy[..nargs].copy_from_slice(core::slice::from_raw_parts(buf, nargs));
+    }
+    let args = &args_copy[..nargs];
     let res = if nresults == 0 {
         &mut []
     } else {
-        core::slice::from_raw_parts_mut(res_ptr, (nresults as usize).min(MAX_CAP_ARGS))
+        core::slice::from_raw_parts_mut(buf, nresults)
     };
     loop {
         let fuel = &mut *ctx.fuel;
@@ -2156,7 +2160,7 @@ pub fn compile_kernel_module(
         cap_call: decl_host(
             &mut jit,
             "krt_cap_call",
-            &[I64, I32, I32, I32, I64, I32, I64, I32],
+            &[I64, I64, I32, I32, I32, I64],
             &[],
         )?,
         mem_copy: decl_host(&mut jit, "krt_mem_copy", &[I64, I64, I64, I64], &[])?,
@@ -2198,6 +2202,33 @@ pub fn compile_kernel_module(
         .as_ref()
         .and_then(|mem| 1u64.checked_shl(u32::from(mem.size_log2)))
         .unwrap_or(0);
+
+    // Build validator contracts for all declared functions (16 `krt_*` host thunks + guest
+    // functions) and the module's `validate::Guest` facts (#3212).
+    let table_len = m.funcs.len().max(1).next_power_of_two();
+    let contracts = kernel_callee_contracts(&jit);
+    let callee = |id: u32| contracts.get(id as usize).copied().flatten();
+    let type_contracts = kernel_type_contracts(m, &type_ids)?;
+    let window = m.memory.as_ref().map(|_| crate::validate::WindowLayout {
+        mask: baked_reserved.saturating_sub(1),
+        guard_offset: baked_reserved.max(mem::page_size() as u64),
+        pages: 0,
+    });
+    let guest = crate::validate::Guest {
+        abi: crate::validate::Abi::Kernel {
+            dynamic_window: bound_mode == BoundMode::DynamicVmCtx,
+        },
+        window,
+        table: table_len as u64,
+        types: &type_contracts.contracts,
+        own: &type_contracts.own,
+        type_hashes: &type_contracts.hashes,
+    };
+    let map_jit_err = |e: crate::JitError| match e {
+        crate::JitError::Rejected(msg) => KernelCompileError::Rejected(msg),
+        crate::JitError::Backend(msg) => KernelCompileError::Backend(msg),
+        other => KernelCompileError::Backend(format!("{other:?}")),
+    };
 
     let srcloc_map: Option<std::collections::HashMap<(u32, u32, u32), u32>> =
         m.debug_info.as_ref().map(|di| {
@@ -2265,11 +2296,19 @@ pub fn compile_kernel_module(
             &mut fb_ctx,
         )?;
 
-        jit.define_function(func_ids[idx], &mut ctx)
-            .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
+        let checked = crate::validate::compile_verified(
+            jit.isa(),
+            &mut ctx,
+            func_ids[idx],
+            crate::validate::Entry::Guest(&guest),
+            &callee,
+            None,
+        )
+        .map_err(map_jit_err)?;
+        crate::validate::define_checked(&mut jit, func_ids[idx], &checked).map_err(map_jit_err)?;
 
         if srcloc_map.is_some() {
-            if let Some(cc) = ctx.compiled_code() {
+            if let Some(cc) = checked.compiled() {
                 let ranges: Vec<(u32, u32, u32)> = cc
                     .buffer
                     .get_srclocs_sorted()
@@ -2351,8 +2390,16 @@ pub fn compile_kernel_module(
             b.ins().return_(&[]);
             b.finalize();
         }
-        jit.define_function(tid, &mut ctx)
-            .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
+        let checked = crate::validate::compile_verified(
+            jit.isa(),
+            &mut ctx,
+            tid,
+            crate::validate::Entry::Host,
+            &callee,
+            None,
+        )
+        .map_err(map_jit_err)?;
+        crate::validate::define_checked(&mut jit, tid, &checked).map_err(map_jit_err)?;
         tramp_ids.push(Some(tid));
     }
 
@@ -2393,7 +2440,6 @@ pub fn compile_kernel_module(
         ),
     };
 
-    let table_len = m.funcs.len().max(1).next_power_of_two();
     let fn_table_mask = (table_len - 1) as u64;
     let mut fn_table = Vec::with_capacity(table_len);
     for idx in 0..table_len {
@@ -2445,6 +2491,113 @@ pub fn compile_kernel_module(
     })
 }
 
+/// Validator contracts for every function declared in `kernel_engine`'s `JITModule` (#3212).
+fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Contract>> {
+    use crate::validate::{ArgTag, Ret};
+    const STATUS: ArgTag = ArgTag::StackSlot {
+        len: 8,
+        write: true,
+    };
+    const CAP_BUF: ArgTag = ArgTag::StackSlot {
+        len: (MAX_CAP_ARGS * 8) as u32,
+        write: true,
+    };
+    let mut out = Vec::new();
+    if crate::validate::gathers_facts() {
+        for (id, decl) in module.declarations().get_functions() {
+            let i = id.as_u32() as usize;
+            if out.len() <= i {
+                out.resize(i + 1, None);
+            }
+            let mut c = crate::validate::contract(&decl.signature);
+            if let (Some(c), Some(name)) = (c.as_mut(), decl.name.as_deref()) {
+                c.args = match name {
+                    n if n.starts_with("kf_") => &[ArgTag::Vmctx],
+                    "krt_on_poll" | "krt_fuel_refill" | "krt_futex_wait" | "krt_futex_notify"
+                    | "krt_thread_spawn" | "krt_fiber_new" | "krt_fiber_suspend"
+                    | "krt_mem_copy" | "krt_mem_fill" => &[ArgTag::Vmctx],
+                    "krt_thread_join" => &[ArgTag::Vmctx, ArgTag::Any, STATUS],
+                    "krt_fiber_resume" => {
+                        &[ArgTag::Vmctx, ArgTag::Any, ArgTag::Any, ArgTag::Any, STATUS]
+                    }
+                    "krt_cap_call" => &[ArgTag::Vmctx, CAP_BUF],
+                    "krt_setjmp_slot" | "krt_setjmp_leave" | "krt_longjmp" => {
+                        &[ArgTag::Vmctx, ArgTag::FramePointer]
+                    }
+                    "krt_libc_setjmp" => &[ArgTag::JmpBuf],
+                    _ => &[],
+                };
+                c.ret = match name {
+                    "krt_setjmp_slot" => Ret::JmpBuf,
+                    "krt_libc_setjmp" => Ret::Twice,
+                    _ => Ret::Unknown,
+                };
+            }
+            out[i] = c;
+        }
+    }
+    out
+}
+
+/// Deduplicated structural type hashes, validator call contracts, and per-function own type
+/// indices for `Abi::Kernel` indirect dispatch validation (#3212).
+struct KernelTypeContracts {
+    hashes: Vec<u64>,
+    contracts: Vec<Option<crate::validate::Contract>>,
+    own: Vec<u32>,
+}
+
+fn kernel_type_contracts(
+    m: &IrModule,
+    func_type_ids: &[TypeId],
+) -> Result<KernelTypeContracts, KernelCompileError> {
+    if !crate::validate::gathers_facts() {
+        return Ok(KernelTypeContracts {
+            hashes: Vec::new(),
+            contracts: Vec::new(),
+            own: Vec::new(),
+        });
+    }
+    let mut hashes: Vec<u64> = Vec::new();
+    let mut contracts: Vec<Option<crate::validate::Contract>> = Vec::new();
+    let mut intern =
+        |hash: u64, params: &[ValType], results: &[ValType]| -> Result<u32, KernelCompileError> {
+            if let Some(pos) = hashes.iter().position(|&h| h == hash) {
+                return Ok(pos as u32);
+            }
+            let mut sig = Signature::new(CallConv::Tail);
+            sig.params.push(AbiParam::new(I64));
+            for &p in params {
+                sig.params.push(AbiParam::new(clif_ty(p)?));
+            }
+            for &r in results {
+                sig.returns.push(AbiParam::new(clif_ty(r)?));
+            }
+            let mut c = crate::validate::contract(&sig);
+            if let Some(c) = c.as_mut() {
+                c.args = &[crate::validate::ArgTag::Vmctx];
+            }
+            let idx = hashes.len() as u32;
+            hashes.push(hash);
+            contracts.push(c);
+            Ok(idx)
+        };
+    let mut own = Vec::with_capacity(m.funcs.len());
+    for (f, &tid) in m.funcs.iter().zip(func_type_ids) {
+        own.push(intern(tid.0, &f.params, &f.results)?);
+    }
+    for entry in &m.types {
+        if let TypeEntry::Func(ft) = entry {
+            let _ = intern(TypeId::of_func_type(ft).0, &ft.params, &ft.results)?;
+        }
+    }
+    Ok(KernelTypeContracts {
+        hashes,
+        contracts,
+        own,
+    })
+}
+
 struct LowerCtx<'a> {
     m: &'a IrModule,
     local_funcs: &'a [FuncRef],
@@ -2458,6 +2611,8 @@ struct LowerCtx<'a> {
     /// `BoundMode::DynamicVmCtx`, keyed by `need = width + offset`.
     dyn_limits: std::collections::HashMap<u64, Variable>,
     poll_ptr: Variable,
+    /// Shared per-function `[i64; MAX_CAP_ARGS]` marshalling buffer for `krt_cap_call`.
+    cap_buf: core::cell::Cell<Option<cranelift_codegen::ir::StackSlot>>,
     /// Frame pointer variable for functions using `setjmp`/`longjmp`.
     #[cfg_attr(not(setjmp_rt), allow(dead_code))]
     fp_var: Option<Variable>,
@@ -2582,7 +2737,10 @@ fn lower_func(
         b.switch_to_block(stack_ov);
         b.set_cold_block(stack_ov);
         let tc = b.ins().iconst(I64, Trap::StackOverflow.code());
-        b.ins().jump(trap_blk, &[BlockArg::Value(tc)]);
+        b.ins()
+            .store(MemFlags::trusted(), tc, vmctx_val, OFF_TRAP_CODE);
+        let zeros: Vec<Value> = ret_tys.iter().map(|&t| zero_val(&mut b, t)).collect();
+        b.ins().return_(&zeros);
         b.switch_to_block(stack_ok);
     }
 
@@ -2644,6 +2802,7 @@ fn lower_func(
         mem_guard: mem_guard_var,
         dyn_limits,
         poll_ptr: poll_ptr_var,
+        cap_buf: core::cell::Cell::new(None),
         fp_var,
         setjmp_leave: has_setjmp,
         trap_blk,
@@ -2982,7 +3141,13 @@ fn emit_confine(
 ) -> Value {
     let base = b.use_var(lctx.mem_base);
     let Some(need) = (width as u64).checked_add(offset) else {
-        let guard = b.use_var(lctx.mem_guard);
+        let guard = match lctx.bound_mode {
+            BoundMode::BakedImmediate => {
+                let guard_off = lctx.baked_reserved.max(mem::page_size() as u64);
+                b.ins().iconst(I64, guard_off as i64)
+            }
+            BoundMode::DynamicVmCtx => b.use_var(lctx.mem_guard),
+        };
         return b.ins().iadd(base, guard);
     };
     let eff = if offset == 0 {
@@ -4195,46 +4360,37 @@ fn emit_cap_call(
 ) -> Result<Vec<Value>, KernelCompileError> {
     let nargs = args.len();
     let nresults = result_tys.len();
-    let args_ptr = if nargs == 0 {
-        b.ins().iconst(I64, 0)
-    } else {
-        let slot = b.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            (nargs * 8) as u32,
-            3,
-        ));
-        for (i, (&pt, &arg)) in param_tys.iter().zip(args.iter()).enumerate() {
-            let wide = widen_to_i64(b, pt, arg);
-            b.ins().stack_store(wide, slot, (i * 8) as i32);
+    let slot = match lctx.cap_buf.get() {
+        Some(s) => s,
+        None => {
+            let s = b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (MAX_CAP_ARGS * 8) as u32,
+                3,
+            ));
+            lctx.cap_buf.set(Some(s));
+            s
         }
-        b.ins().stack_addr(I64, slot, 0)
     };
-    let (res_slot, res_ptr) = if nresults == 0 {
-        (None, b.ins().iconst(I64, 0))
-    } else {
-        let slot = b.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            (nresults * 8) as u32,
-            3,
-        ));
-        (Some(slot), b.ins().stack_addr(I64, slot, 0))
-    };
+    for (i, (&pt, &arg)) in param_tys.iter().zip(args.iter()).enumerate() {
+        let wide = widen_to_i64(b, pt, arg);
+        b.ins().stack_store(wide, slot, (i * 8) as i32);
+    }
+    let buf_ptr = b.ins().stack_addr(I64, slot, 0);
     let vm = b.use_var(lctx.vmctx);
     let tid = b.ins().iconst(I32, i64::from(type_id));
     let op = b.ins().iconst(I32, i64::from(cap_op));
-    let na = b.ins().iconst(I32, nargs as i64);
-    let nr = b.ins().iconst(I32, nresults as i64);
+    let counts_imm = (nargs as u64) | ((nresults as u64) << 32);
+    let counts = b.ins().iconst(I64, counts_imm as i64);
     b.ins().call(
         lctx.thunks.cap_call,
-        &[vm, handle, tid, op, args_ptr, na, res_ptr, nr],
+        &[vm, buf_ptr, handle, tid, op, counts],
     );
     emit_check_trap(b, lctx);
     let mut res = Vec::with_capacity(nresults);
-    if let Some(slot) = res_slot {
-        for (i, &rt) in result_tys.iter().enumerate() {
-            let wide = b.ins().stack_load(I64, slot, (i * 8) as i32);
-            res.push(narrow_from_i64(b, rt, wide)?);
-        }
+    for (i, &rt) in result_tys.iter().enumerate() {
+        let wide = b.ins().stack_load(I64, slot, (i * 8) as i32);
+        res.push(narrow_from_i64(b, rt, wide)?);
     }
     Ok(res)
 }
@@ -4284,7 +4440,6 @@ fn emit_indirect_resolve(
     let slot = b.ins().band(idx64, mask);
     let byte_off = b.ins().ishl_imm(slot, 4); // size_of::<FnTableEntry>() == 16
     let entry_ptr = b.ins().iadd(tbl, byte_off);
-    let code_ptr = b.ins().load(I64, MemFlags::trusted(), entry_ptr, 0);
     let got_tid = b.ins().load(I64, MemFlags::trusted(), entry_ptr, 8);
     let want_tid = b.ins().iconst(I64, TypeId::of_func_type(ft).0 as i64);
     let ok = b.ins().icmp(IntCC::Equal, got_tid, want_tid);
@@ -4298,6 +4453,7 @@ fn emit_indirect_resolve(
     b.ins().jump(lctx.trap_blk, &[BlockArg::Value(tc)]);
 
     b.switch_to_block(good_blk);
+    let code_ptr = b.ins().load(I64, MemFlags::trusted(), entry_ptr, 0);
     let mut sig = Signature::new(CallConv::Tail);
     sig.params.push(AbiParam::new(I64));
     for &p in &ft.params {

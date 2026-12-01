@@ -157,3 +157,42 @@ fn fail_closed_validator_accepts_committed_assets() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn fail_closed_validator_accepts_kernel_engine_assets() {
+    use temen_jit::kernel_engine::{compile_kernel_module, BoundMode};
+    let modes = [BoundMode::BakedImmediate, BoundMode::DynamicVmCtx];
+
+    for (i, src) in MODULES.iter().enumerate() {
+        let m = parse_module(src).unwrap_or_else(|e| panic!("parse module {i}: {e:?}"));
+        for mode in modes {
+            compile_kernel_module(&m, mode).unwrap_or_else(|e| {
+                panic!("kernel_engine ({mode:?}) rejected clean module {i}: {e}")
+            });
+        }
+    }
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../browser/web/assets");
+    let assets = [
+        "forth.temen",
+        "uxn.temen",
+        "chibicc.temen",
+        "temen-leng.temen",
+    ];
+    let mut failures = Vec::new();
+    for name in assets {
+        let bytes = std::fs::read(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"));
+        let m =
+            temen_encode::decode_module(&bytes).unwrap_or_else(|e| panic!("decode {name}: {e:?}"));
+        for mode in modes {
+            if let Err(e) = compile_kernel_module(&m, mode) {
+                failures.push(format!("{name} ({mode:?}): {e}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "kernel_engine fail-closed validator rejected committed asset(s):\n{}",
+        failures.join("\n")
+    );
+}
