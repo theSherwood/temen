@@ -480,20 +480,10 @@ pub extern "C" fn temen_status() -> i32 {
     unsafe { LAST_STATUS }
 }
 
-/// Decode the `len` bytes at `ptr` as an Temen IR module, run function 0 on the bytecode engine with
-/// `args` and a deny-all `Host`, and return its first `i64` result (`0` on any non-`OK` status —
-/// read [`temen_status`] to disambiguate). Sets [`LAST_STATUS`]. Shared by [`temen_run`]/[`temen_run0`].
-fn run_at(ptr: *const u8, len: usize, args: &[Value]) -> i64 {
-    let set = |s: i32| unsafe { LAST_STATUS = s };
-    // SAFETY: the host guarantees `[ptr, ptr+len)` is a live `temen_alloc`ation it just filled.
-    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-    let m = match temen_encode::decode_module(bytes) {
-        Ok(m) => m,
-        Err(_) => {
-            set(STATUS_DECODE_ERR);
-            return 0;
-        }
-    };
+/// Execute function 0 of `m` on `temen_runtime` (`Engine::Bytecode`, `RunMode::Cooperative`)
+/// with `args` and a deny-all capability set, returning `(status, value)` matching the
+/// [`temen_run`] / [`temen_run0`] ABI. Shared by the wasm entry points and native `gencorpus`.
+pub fn run_exec(m: &temen_ir::Module, args: &[Value]) -> (i32, i64) {
     let raw_args: Vec<i64> = args
         .iter()
         .map(|v| match *v {
@@ -505,9 +495,8 @@ fn run_at(ptr: *const u8, len: usize, args: &[Value]) -> i64 {
             Value::V128(b) => i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
         })
         .collect();
-    let Ok(eng) = temen_runtime::compile_bytecode(&m) else {
-        set(STATUS_UNSUPPORTED);
-        return 0;
+    let Ok(eng) = temen_runtime::compile_bytecode(m) else {
+        return (STATUS_UNSUPPORTED, 0);
     };
     let cfg = temen_runtime::RunConfig {
         limits: temen_kernel::Limits {
@@ -525,18 +514,34 @@ fn run_at(ptr: *const u8, len: usize, args: &[Value]) -> i64 {
                 Some(temen_ir::ValType::I64)
             ) && !vals.is_empty()
             {
-                set(STATUS_OK);
-                vals[0]
+                (STATUS_OK, vals[0])
             } else {
-                set(STATUS_BAD_RESULT);
-                0
+                (STATUS_BAD_RESULT, 0)
             }
         }
         temen_kernel::ContextExit::Trapped(_) | temen_kernel::ContextExit::Exited(_) => {
-            set(STATUS_TRAP);
-            0
+            (STATUS_TRAP, 0)
         }
     }
+}
+
+/// Decode the `len` bytes at `ptr` as an Temen IR module, run function 0 on `temen_runtime` with
+/// `args` and a deny-all `Host`, and return its first `i64` result (`0` on any non-`OK` status —
+/// read [`temen_status`] to disambiguate). Sets [`LAST_STATUS`]. Shared by [`temen_run`]/[`temen_run0`].
+fn run_at(ptr: *const u8, len: usize, args: &[Value]) -> i64 {
+    let set = |s: i32| unsafe { LAST_STATUS = s };
+    // SAFETY: the host guarantees `[ptr, ptr+len)` is a live `temen_alloc`ation it just filled.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let m = match temen_encode::decode_module(bytes) {
+        Ok(m) => m,
+        Err(_) => {
+            set(STATUS_DECODE_ERR);
+            return 0;
+        }
+    };
+    let (status, val) = run_exec(&m, args);
+    set(status);
+    val
 }
 
 /// Run the encoded module at `[ptr, ptr+len)` passing a single `i64` argument (the common shape).
