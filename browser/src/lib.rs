@@ -62,12 +62,8 @@ pub extern "C" fn run_roundtrip() -> i64 {
     let Ok(m2) = temen_encode::decode_module(&bytes) else {
         return i64::MIN;
     };
-    let mut fuel = DEFAULT_FUEL;
-    match bytecode::compile_and_run(&m2, 0, &[Value::I64(1)], &mut fuel) {
-        Some(Ok(vals)) => match vals.first() {
-            Some(Value::I64(x)) => *x,
-            _ => i64::MIN,
-        },
+    match run_exec(&m2, &[Value::I64(1)]) {
+        (STATUS_OK, x) => x,
         _ => i64::MIN,
     }
 }
@@ -100,26 +96,23 @@ block 3 (v17: i64) {
 }
 "#;
 
-/// Parse the embedded guest, run it on the bytecode engine with arg `n`, return its i64 result.
+/// Parse the embedded guest, run it on `temen-runtime` with arg `n`, return its i64 result.
 /// `i64::MIN` is the in-band failure sentinel (parse/compile/trap).
 #[no_mangle]
 pub extern "C" fn run_guest(n: i64) -> i64 {
     let Ok(m) = temen_text::parse_module(ALU) else {
         return i64::MIN;
     };
-    let mut fuel = DEFAULT_FUEL;
-    match bytecode::compile_and_run(&m, 0, &[Value::I64(n)], &mut fuel) {
-        Some(Ok(vals)) => match vals.first() {
-            Some(Value::I64(x)) => *x,
-            _ => i64::MIN,
-        },
+    match run_exec(&m, &[Value::I64(n)]) {
+        (STATUS_OK, x) => x,
         _ => i64::MIN,
     }
 }
 
 /// A self-contained **concurrency** smoke probe: 8 vCPUs each `atomic.rmw.add` a shared counter
-/// 500× on the bytecode engine's cooperative `drive`, returning `4000` on every interleaving.
+/// 500× on `temen-runtime`'s cooperative scheduler, returning `4000` on every interleaving.
 /// No host imports — usable via `wasmtime --invoke run_threads` to exercise the scheduler on wasm64.
+/// Keeps its counter (`16384`) and handle table (`16400..`) above the `#1094` NULL guard.
 const THREADS: &str = r#"
 memory 16
 func () -> (i64) {
@@ -137,7 +130,7 @@ block 2 (v4: i64) {
   v6 = thread.spawn 1 v5 v5
   v7 = i64.const 4
   v8 = i64.mul v4 v7
-  v9 = i64.const 16
+  v9 = i64.const 16400
   v10 = i64.add v9 v8
   i32.store v10 v6
   v11 = i64.const 1
@@ -156,7 +149,7 @@ block 4 (v14: i64) {
 block 5 (v17: i64) {
   v18 = i64.const 4
   v19 = i64.mul v17 v18
-  v20 = i64.const 16
+  v20 = i64.const 16400
   v21 = i64.add v20 v19
   v22 = i32.load v21
   v23_st, v23 = thread.join v22
@@ -165,7 +158,7 @@ block 5 (v17: i64) {
   br 4(v25)
 }
 block 6 () {
-  v26 = i64.const 0
+  v26 = i64.const 16384
   v27 = i64.atomic.load v26
   return v27
   }
@@ -180,7 +173,7 @@ block 1 (v1: i64) {
   br_if v3 3() 2(v1)
 }
 block 2 (v4: i64) {
-  v5 = i64.const 0
+  v5 = i64.const 16384
   v6 = i64.const 1
   v7 = i64.atomic.rmw.add v5 v6
   v8 = i64.const -1
@@ -200,12 +193,8 @@ pub extern "C" fn run_threads() -> i64 {
     let Ok(m) = temen_text::parse_module(THREADS) else {
         return i64::MIN;
     };
-    let mut fuel = DEFAULT_FUEL;
-    match bytecode::compile_and_run(&m, 0, &[], &mut fuel) {
-        Some(Ok(vals)) => match vals.first() {
-            Some(Value::I64(x)) => *x,
-            _ => i64::MIN,
-        },
+    match run_exec(&m, &[]) {
+        (STATUS_OK, x) => x,
         _ => i64::MIN,
     }
 }

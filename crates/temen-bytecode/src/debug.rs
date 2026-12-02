@@ -124,115 +124,74 @@ fn int_width(ty: IntTy) -> u64 {
     }
 }
 
-/// Inspect the upcoming bytecode op at `state.current_pc()` to report any guest memory access
-/// it will perform (for hardware-free memory watchpoints).
-///
-/// For `MemCopy` / `MemMove`, returns up to two accesses (`[src_read, dst_write]`).
-pub fn inspect_mem_access(code: &Code, state: &ExecState) -> [Option<MemAccess>; 2] {
-    let Some((func, pc)) = state.current_pc() else {
-        return [None, None];
-    };
-    let Some(cf) = code.funcs.get(func as usize) else {
-        return [None, None];
-    };
-    let Some(op) = cf.ops.get(pc as usize) else {
-        return [None, None];
-    };
+/// Structured memory-access event emitted before an op touches guest memory (drives `MemModel`,
+/// `RaceModel`, watchpoints, and undo-journal pre-image capture through one single decoder —
+/// Invariant 15).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemEvent {
+    Load { addr: u64, width: u8 },
+    Store { addr: u64, width: u8 },
+    Copy { dst: u64, src: u64, len: u64 },
+    Fill { dst: u64, len: u64 },
+    AtomicLoad { addr: u64, width: u8 },
+    AtomicStore { addr: u64, width: u8 },
+    AtomicRmw { addr: u64, width: u8 },
+    AtomicCmpxchg { addr: u64, width: u8 },
+}
+
+/// Inspect the upcoming bytecode op at `state.current_pc()` to classify any guest memory event it
+/// will perform.
+pub fn inspect_mem_event(code: &Code, state: &ExecState) -> Option<MemEvent> {
+    let (func, pc) = state.current_pc()?;
+    let cf = code.funcs.get(func as usize)?;
+    let op = cf.ops.get(pc as usize)?;
     let reg_u64 = |r: u32| state.read_frame_reg(0, r).map(|v| v.i64() as u64);
 
     match *op {
         BcOp::Load {
             op, addr, offset, ..
-        } => {
-            let Some(a) = reg_u64(addr) else {
-                return [None, None];
-            };
-            [
-                Some(MemAccess {
-                    addr: a.wrapping_add(offset),
-                    len: load_width(op),
-                    write: false,
-                }),
-                None,
-            ]
-        }
+        } => Some(MemEvent::Load {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: load_width(op) as u8,
+        }),
         BcOp::Store {
             op, addr, offset, ..
-        } => {
-            let Some(a) = reg_u64(addr) else {
-                return [None, None];
-            };
-            [
-                Some(MemAccess {
-                    addr: a.wrapping_add(offset),
-                    len: store_width(op),
-                    write: true,
-                }),
-                None,
-            ]
-        }
+        } => Some(MemEvent::Store {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: store_width(op) as u8,
+        }),
         BcOp::AtomicLoad {
             ty, addr, offset, ..
-        } => {
-            let Some(a) = reg_u64(addr) else {
-                return [None, None];
-            };
-            [
-                Some(MemAccess {
-                    addr: a.wrapping_add(offset),
-                    len: int_width(ty),
-                    write: false,
-                }),
-                None,
-            ]
-        }
+        } => Some(MemEvent::AtomicLoad {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: int_width(ty) as u8,
+        }),
         BcOp::AtomicStore {
             ty, addr, offset, ..
-        }
-        | BcOp::AtomicRmw {
+        } => Some(MemEvent::AtomicStore {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: int_width(ty) as u8,
+        }),
+        BcOp::AtomicRmw {
             ty, addr, offset, ..
-        }
-        | BcOp::AtomicCmpxchg {
+        } => Some(MemEvent::AtomicRmw {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: int_width(ty) as u8,
+        }),
+        BcOp::AtomicCmpxchg {
             ty, addr, offset, ..
-        } => {
-            let Some(a) = reg_u64(addr) else {
-                return [None, None];
-            };
-            [
-                Some(MemAccess {
-                    addr: a.wrapping_add(offset),
-                    len: int_width(ty),
-                    write: true,
-                }),
-                None,
-            ]
-        }
-        BcOp::V128Load { addr, offset, .. } => {
-            let Some(a) = reg_u64(addr) else {
-                return [None, None];
-            };
-            [
-                Some(MemAccess {
-                    addr: a.wrapping_add(offset),
-                    len: 16,
-                    write: false,
-                }),
-                None,
-            ]
-        }
-        BcOp::V128Store { addr, offset, .. } => {
-            let Some(a) = reg_u64(addr) else {
-                return [None, None];
-            };
-            [
-                Some(MemAccess {
-                    addr: a.wrapping_add(offset),
-                    len: 16,
-                    write: true,
-                }),
-                None,
-            ]
-        }
+        } => Some(MemEvent::AtomicCmpxchg {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: int_width(ty) as u8,
+        }),
+        BcOp::V128Load { addr, offset, .. } => Some(MemEvent::Load {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: 16,
+        }),
+        BcOp::V128Store { addr, offset, .. } => Some(MemEvent::Store {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: 16,
+        }),
         BcOp::MemCopy {
             dst_addr,
             src_addr,
@@ -242,39 +201,82 @@ pub fn inspect_mem_access(code: &Code, state: &ExecState) -> [Option<MemAccess>;
             dst_addr,
             src_addr,
             len,
-        } => {
-            let (Some(d), Some(s), Some(l)) = (reg_u64(dst_addr), reg_u64(src_addr), reg_u64(len))
-            else {
-                return [None, None];
-            };
-            [
+        } => Some(MemEvent::Copy {
+            dst: reg_u64(dst_addr)?,
+            src: reg_u64(src_addr)?,
+            len: reg_u64(len)?,
+        }),
+        BcOp::MemFill { dst_addr, len, .. } => Some(MemEvent::Fill {
+            dst: reg_u64(dst_addr)?,
+            len: reg_u64(len)?,
+        }),
+        _ => None,
+    }
+}
+
+impl MemEvent {
+    /// Project a decoded [`MemEvent`] into up to two [`MemAccess`] descriptors for watchpoint
+    /// matching (`[src_read, dst_write]` for bulk copy/move; `[write, read]` for atomic RMW).
+    pub fn to_accesses(self) -> [Option<MemAccess>; 2] {
+        match self {
+            MemEvent::Load { addr, width } | MemEvent::AtomicLoad { addr, width } => [
                 Some(MemAccess {
-                    addr: s,
-                    len: l,
+                    addr,
+                    len: u64::from(width),
                     write: false,
                 }),
+                None,
+            ],
+            MemEvent::Store { addr, width } | MemEvent::AtomicStore { addr, width } => [
                 Some(MemAccess {
-                    addr: d,
-                    len: l,
-                    write: true,
-                }),
-            ]
-        }
-        BcOp::MemFill { dst_addr, len, .. } => {
-            let (Some(d), Some(l)) = (reg_u64(dst_addr), reg_u64(len)) else {
-                return [None, None];
-            };
-            [
-                Some(MemAccess {
-                    addr: d,
-                    len: l,
+                    addr,
+                    len: u64::from(width),
                     write: true,
                 }),
                 None,
-            ]
+            ],
+            MemEvent::AtomicRmw { addr, width } | MemEvent::AtomicCmpxchg { addr, width } => [
+                Some(MemAccess {
+                    addr,
+                    len: u64::from(width),
+                    write: true,
+                }),
+                Some(MemAccess {
+                    addr,
+                    len: u64::from(width),
+                    write: false,
+                }),
+            ],
+            MemEvent::Copy { dst, src, len } => [
+                Some(MemAccess {
+                    addr: src,
+                    len,
+                    write: false,
+                }),
+                Some(MemAccess {
+                    addr: dst,
+                    len,
+                    write: true,
+                }),
+            ],
+            MemEvent::Fill { dst, len } => [
+                Some(MemAccess {
+                    addr: dst,
+                    len,
+                    write: true,
+                }),
+                None,
+            ],
         }
-        _ => [None, None],
     }
+}
+
+/// Inspect the upcoming bytecode op at `state.current_pc()` to report any guest memory access
+/// it will perform (for hardware-free memory watchpoints).
+///
+/// For `MemCopy` / `MemMove`, returns up to two accesses (`[src_read, dst_write]`).
+pub fn inspect_mem_access(code: &Code, state: &ExecState) -> [Option<MemAccess>; 2] {
+    inspect_mem_event(code, state).map_or([None, None], MemEvent::to_accesses)
 }
 
 /// Match a user-supplied source path against a `DebugInfo` file entry (exact, path-suffix, or
@@ -292,8 +294,9 @@ fn file_matches(entry: &str, query: &str) -> bool {
     false
 }
 
-/// Resolve a `(file, line)` breakpoint to the first IR PC on or after `line` in a matching file.
-pub fn bind_line(di: &DebugInfo, file: &str, line: u32) -> Option<IrPc> {
+/// Resolve a `(file, line)` breakpoint to `(bound_line, IrPc)` on or after `line` in a matching
+/// file.
+pub fn bind_line_with_line(di: &DebugInfo, file: &str, line: u32) -> Option<(u32, IrPc)> {
     let mut best: Option<(u32, IrPc)> = None;
     for loc in &di.locs {
         let Some(f) = di.files.get(loc.file as usize) else {
@@ -311,7 +314,20 @@ pub fn bind_line(di: &DebugInfo, file: &str, line: u32) -> Option<IrPc> {
             best = Some((loc.line, pc));
         }
     }
-    best.map(|(_, pc)| pc)
+    best
+}
+
+/// Resolve a `(file, line)` breakpoint to the first IR PC on or after `line` in a matching file.
+pub fn bind_line(di: &DebugInfo, file: &str, line: u32) -> Option<IrPc> {
+    bind_line_with_line(di, file, line).map(|(_, pc)| pc)
+}
+
+/// Look up the `-g` source name of `func` in `di`, if recorded.
+pub fn func_name(di: &DebugInfo, func: u32) -> Option<&str> {
+    di.func_names
+        .iter()
+        .find(|f| f.func == func)
+        .map(|f| f.name.as_str())
 }
 
 /// Reverse lookup: source `(file, line, col)` at `pc` (nearest-preceding `Loc` in the same
@@ -452,6 +468,108 @@ pub fn var_addr(
         VarLoc::Fixed { addr } => Some(*addr),
         VarLoc::Tls { off } => di.tls_addr(tls, *off),
         VarLoc::Ssa { .. } | VarLoc::SsaList(_) => None,
+    }
+}
+
+/// Mutate source variable `name` in `frame_from_top` (`0` = innermost active frame), supporting
+/// **all 6** [`VarLoc`] forms. For memory-resident variables, writes the low `width.min(8)` bytes
+/// of `value` (little-endian). Returns `false` if the variable is out of scope or unwritable.
+#[allow(clippy::too_many_arguments)]
+pub fn write_var(
+    code: &Code,
+    state: &mut ExecState,
+    mem: Option<&dyn GuestMem>,
+    tls: i64,
+    frame_from_top: usize,
+    name: &str,
+    value: i64,
+    width: usize,
+) -> bool {
+    let Some(di) = code.debug_info.as_deref() else {
+        return false;
+    };
+    let pcs = state.frames_ir(code);
+    let Some(&pc) = pcs.get(frame_from_top) else {
+        return false;
+    };
+    let Some(var) = pick_var(di, pc.func, name, pc.block, pc.inst) else {
+        return false;
+    };
+
+    let window_write = |addr: u64| -> bool {
+        let Some(m) = mem else {
+            return false;
+        };
+        let n = width.min(8);
+        if n == 0 {
+            return false;
+        }
+        let bytes = value.to_le_bytes();
+        m.write_bytes(addr, &bytes[..n]).is_ok()
+    };
+
+    match &var.loc {
+        VarLoc::Ssa { value: val_idx } => state.write_ssa(
+            code,
+            frame_from_top,
+            pc.block,
+            *val_idx,
+            Reg::from_i64(value),
+        ),
+        VarLoc::SsaList(locs) => {
+            let Some(val_idx) = loclist_value(locs, pc.block, pc.inst) else {
+                return false;
+            };
+            state.write_ssa(
+                code,
+                frame_from_top,
+                pc.block,
+                val_idx,
+                Reg::from_i64(value),
+            )
+        }
+        VarLoc::Window { off } => {
+            let Some(sp) = state
+                .read_frame_reg(frame_from_top, 0)
+                .map(|r| r.i64() as u64)
+            else {
+                return false;
+            };
+            window_write(sp.wrapping_add(*off as u64))
+        }
+        VarLoc::WindowVia { base, off } => {
+            let Some(base_idx) = loclist_value(base, pc.block, pc.inst) else {
+                return false;
+            };
+            let Some(base_val) = state
+                .read_ssa(code, frame_from_top, pc.block, base_idx)
+                .map(|r| r.i64() as u64)
+            else {
+                return false;
+            };
+            window_write(base_val.wrapping_add(*off as u64))
+        }
+        VarLoc::Fixed { addr } => window_write(*addr),
+        VarLoc::Tls { off } => di.tls_addr(tls, *off).is_some_and(window_write),
+    }
+}
+
+/// Resolve an SSA-resident source variable `name` in `frame_from_top` into a `(func, ValueSite)`
+/// target for [`ValueWatch`] (`None` for memory-resident or unknown variables).
+pub fn resolve_value_watch(
+    code: &Code,
+    state: &ExecState,
+    frame_from_top: usize,
+    name: &str,
+) -> Option<(u32, ValueSite)> {
+    let di = code.debug_info.as_deref()?;
+    let pcs = state.frames_ir(code);
+    let pc = *pcs.get(frame_from_top)?;
+    let var = pick_var(di, pc.func, name, pc.block, pc.inst)?;
+    match &var.loc {
+        VarLoc::Ssa { value } => Some((pc.func, ValueSite::Single(*value))),
+        VarLoc::SsaList(locs) => Some((pc.func, ValueSite::List(locs.clone()))),
+        _ => None,
     }
 }
 

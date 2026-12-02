@@ -20,8 +20,9 @@ pub use compile::{
     compile_module, compile_module_with_ref_slots, Code, CompileError, CompiledFunc,
 };
 pub use debug::{
-    bind_line, inspect_mem_access, poll_value_watch, read_var, source_loc, var_addr, IrPc,
-    MemAccess, MemWatch, ValueSite, ValueWatch, VarValue, WatchKind,
+    bind_line, bind_line_with_line, func_name, inspect_mem_access, inspect_mem_event,
+    poll_value_watch, read_var, resolve_value_watch, source_loc, var_addr, write_var, IrPc,
+    MemAccess, MemEvent, MemWatch, ValueSite, ValueWatch, VarValue, WatchKind,
 };
 pub use ops::Reg;
 pub use vm::{

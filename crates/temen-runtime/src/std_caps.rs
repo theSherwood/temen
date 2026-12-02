@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use temen_ir::{cap_id, errno};
 use temen_kernel::{
-    CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, PageProt, Trap, WaitKey,
+    CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, PageProt, Trap,
+    WaitIndex, WaitKey, WaitableId, WakeReason,
 };
 
 use crate::powerbox::{GrantKind, InitialGrant};
@@ -133,6 +134,26 @@ pub const STD_HANDLE_EXIT: i32 = 4;
 pub const STD_HANDLE_CLOCK: i32 = 5;
 pub const STD_HANDLE_MEMORY: i32 = 6;
 
+/// Distinct waitable namespace for `StdPowerbox` / `DeclaredCapHub` parks (disjoint from
+/// `temen-posix`'s `1 << 48` and `temen-runtime` internal `1 << 62`).
+static NEXT_STD_WAITABLE: AtomicU64 = AtomicU64::new(1u64 << 50);
+
+fn alloc_std_waitable() -> WaitableId {
+    WaitableId(NEXT_STD_WAITABLE.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Captured stream state of a [`StdPowerbox`] for deterministic debugger checkpoint / rewind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StdStreamSnapshot {
+    pub stdin_pos: usize,
+    pub stdin_closed: bool,
+    pub stdout: Vec<u8>,
+    pub stdout_closed: bool,
+    pub stderr: Vec<u8>,
+    pub stderr_closed: bool,
+    pub exit_code: Option<i32>,
+}
+
 type StreamTeeFn = Box<dyn Fn(&[u8]) + Send + Sync>;
 type StdinSourceFn = Box<dyn FnMut() -> Option<Vec<u8>> + Send>;
 
@@ -140,6 +161,8 @@ struct StdState {
     stdin: Vec<u8>,
     stdin_pos: usize,
     stdin_closed: bool,
+    stdin_blocking: bool,
+    stdin_parked: bool,
     stdin_source: Option<StdinSourceFn>,
     stdout: Vec<u8>,
     stdout_closed: bool,
@@ -155,6 +178,7 @@ struct StdState {
 /// `AddressSpace`) for `temen-runtime` (`#3204`).
 pub struct StdPowerbox {
     state: Mutex<StdState>,
+    stdin_waitable: WaitableId,
     #[cfg(not(target_family = "wasm"))]
     start: std::time::Instant,
     clock_offset_ns: AtomicU64,
@@ -169,6 +193,8 @@ impl StdPowerbox {
                 stdin,
                 stdin_pos: 0,
                 stdin_closed: false,
+                stdin_blocking: false,
+                stdin_parked: false,
                 stdin_source: None,
                 stdout: Vec::new(),
                 stdout_closed: false,
@@ -179,11 +205,82 @@ impl StdPowerbox {
                 exit_code: None,
                 ctl: None,
             }),
+            stdin_waitable: alloc_std_waitable(),
             #[cfg(not(target_family = "wasm"))]
             start: std::time::Instant::now(),
             clock_offset_ns: AtomicU64::new(0),
             fixed_clock_ns: AtomicI64::new(-1),
         })
+    }
+
+    /// Arm blocking stdin (DAP W4): when `on`, a `stdin.read` on an empty buffer parks on
+    /// [`Self::stdin_waitable`] instead of returning `0` (EOF) until [`Self::provide_stdin`] feeds
+    /// bytes.
+    pub fn set_stdin_blocking(&self, on: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stdin_blocking = on;
+    }
+
+    /// The [`WaitableId`] used when blocking `stdin.read` parks.
+    pub fn stdin_waitable(&self) -> WaitableId {
+        self.stdin_waitable
+    }
+
+    /// Returns `true` if a guest is currently parked waiting for [`Self::provide_stdin`].
+    pub fn is_stdin_parked(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stdin_parked
+    }
+
+    /// Append bytes to `stdin` and wake any waiter parked on [`Self::stdin_waitable`].
+    pub fn provide_stdin(&self, bytes: &[u8], waits: Option<&WaitIndex>) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stdin.extend_from_slice(bytes);
+            if !bytes.is_empty() {
+                st.stdin_parked = false;
+            }
+        }
+        if !bytes.is_empty() {
+            if let Some(w) = waits {
+                w.notify(
+                    WaitKey::Object(self.stdin_waitable),
+                    u32::MAX,
+                    WakeReason::Ready,
+                );
+            }
+        }
+    }
+
+    /// Snapshot captured stream outputs and `stdin` cursor for debugger checkpoints.
+    pub fn snapshot_streams(&self) -> StdStreamSnapshot {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        StdStreamSnapshot {
+            stdin_pos: st.stdin_pos,
+            stdin_closed: st.stdin_closed,
+            stdout: st.stdout.clone(),
+            stdout_closed: st.stdout_closed,
+            stderr: st.stderr.clone(),
+            stderr_closed: st.stderr_closed,
+            exit_code: st.exit_code,
+        }
+    }
+
+    /// Restore captured stream outputs and `stdin` cursor from a debugger checkpoint.
+    pub fn restore_streams(&self, snap: &StdStreamSnapshot) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stdin_pos = snap.stdin_pos.min(st.stdin.len());
+        st.stdin_closed = snap.stdin_closed;
+        st.stdin_parked = false;
+        st.stdout = snap.stdout.clone();
+        st.stdout_closed = snap.stdout_closed;
+        st.stderr = snap.stderr.clone();
+        st.stderr_closed = snap.stderr_closed;
+        st.exit_code = snap.exit_code;
     }
 
     /// Pin `Clock.now` to a deterministic value (`>= 0`) plus [`Self::advance_clock_ns`] deltas
@@ -387,8 +484,17 @@ impl CapHandler for StdPowerbox {
                         let avail = st.stdin.len().saturating_sub(st.stdin_pos);
                         let n = len.min(avail);
                         if n == 0 {
+                            if st.stdin_blocking {
+                                st.stdin_parked = true;
+                                return CapOutcome::Park {
+                                    key: WaitKey::Object(self.stdin_waitable),
+                                    deadline: None,
+                                    interruptible: true,
+                                };
+                            }
                             return CapOutcome::Ready(vec![0]);
                         }
+                        st.stdin_parked = false;
                         let slice = &st.stdin[st.stdin_pos..st.stdin_pos + n];
                         if mem.write_bytes(ptr, slice).is_err() {
                             return CapOutcome::Ready(vec![errno::EFAULT]);
@@ -507,6 +613,156 @@ impl CapHandler for StdPowerbox {
             }
             _ => CapOutcome::Trap(Trap::CapFault),
         }
+    }
+
+    fn still_waiting(&self, key: WaitKey) -> bool {
+        if key == WaitKey::Object(self.stdin_waitable) {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            return st.stdin_pos >= st.stdin.len() && !st.stdin_closed;
+        }
+        true
+    }
+}
+
+/// One in-flight host-completed capability request parked via [`DeclaredCapHub`] (DAP `hostCaps`
+/// `#1366`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclaredCapRequest {
+    pub id: u64,
+    pub name: String,
+    pub op: u32,
+    pub args: Vec<i64>,
+    pub waitable: WaitableId,
+}
+
+type CallerKey = (DomainId, ContextId, i32, u32);
+
+#[derive(Default)]
+struct DeclaredCapState {
+    next_id: u64,
+    pending: HashMap<u64, (CallerKey, DeclaredCapRequest)>,
+    active_by_caller: HashMap<CallerKey, u64>,
+    completed: HashMap<CallerKey, i64>,
+}
+
+/// Session-scoped hub for DAP declared host-completed capabilities (`hostCaps`, `#1366`):
+/// each registered capability parks the calling guest on a unique [`WaitableId`], surfaces
+/// `(id, name, op, args)` to the debugger, and resumes once [`Self::provide_cap`] supplies the
+/// answer.
+#[derive(Default)]
+pub struct DeclaredCapHub {
+    state: Mutex<DeclaredCapState>,
+}
+
+impl DeclaredCapHub {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Build a [`CapHandler`] for declared host capability `name`.
+    pub fn handler(self: &Arc<Self>, name: impl Into<String>) -> Arc<dyn CapHandler> {
+        Arc::new(DeclaredCapHandler {
+            hub: Arc::clone(self),
+            name: name.into(),
+        })
+    }
+
+    /// Return the first outstanding parked request, if any (ordered by lowest request `id`).
+    pub fn pending_request(&self) -> Option<DeclaredCapRequest> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending
+            .values()
+            .min_by_key(|(_, req)| req.id)
+            .map(|(_, req)| req.clone())
+    }
+
+    /// Look up an outstanding parked request by `id`.
+    pub fn get(&self, id: u64) -> Option<DeclaredCapRequest> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending.get(&id).map(|(_, req)| req.clone())
+    }
+
+    /// Look up an outstanding parked request by its `WaitKey`.
+    pub fn by_wait_key(&self, key: WaitKey) -> Option<DeclaredCapRequest> {
+        let WaitKey::Object(wid) = key else {
+            return None;
+        };
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending
+            .values()
+            .find(|(_, req)| req.waitable == wid)
+            .map(|(_, req)| req.clone())
+    }
+
+    /// Answer an outstanding parked capability call `id` with `value` and wake its waiter.
+    pub fn provide_cap(&self, id: u64, value: i64, waits: Option<&WaitIndex>) -> bool {
+        let req = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((caller, req)) = st.pending.remove(&id) else {
+                return false;
+            };
+            st.active_by_caller.remove(&caller);
+            st.completed.insert(caller, value);
+            req
+        };
+        if let Some(w) = waits {
+            w.notify(WaitKey::Object(req.waitable), u32::MAX, WakeReason::Ready);
+        }
+        true
+    }
+}
+
+struct DeclaredCapHandler {
+    hub: Arc<DeclaredCapHub>,
+    name: String,
+}
+
+impl CapHandler for DeclaredCapHandler {
+    fn call(
+        &self,
+        domain: DomainId,
+        ctx: ContextId,
+        handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        let caller = (domain, ctx, handle, op);
+        let mut st = self.hub.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(val) = st.completed.remove(&caller) {
+            return CapOutcome::Ready(vec![val]);
+        }
+        let waitable = if let Some(&id) = st.active_by_caller.get(&caller) {
+            st.pending[&id].1.waitable
+        } else {
+            st.next_id += 1;
+            let id = st.next_id;
+            let waitable = alloc_std_waitable();
+            let req = DeclaredCapRequest {
+                id,
+                name: self.name.clone(),
+                op,
+                args: args.to_vec(),
+                waitable,
+            };
+            st.pending.insert(id, (caller, req));
+            st.active_by_caller.insert(caller, id);
+            waitable
+        };
+        CapOutcome::Park {
+            key: WaitKey::Object(waitable),
+            deadline: None,
+            interruptible: true,
+        }
+    }
+
+    fn still_waiting(&self, key: WaitKey) -> bool {
+        let WaitKey::Object(wid) = key else {
+            return true;
+        };
+        let st = self.hub.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending.values().any(|(_, req)| req.waitable == wid)
     }
 }
 

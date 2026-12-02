@@ -667,6 +667,15 @@ impl Domain {
         first
     }
 
+    /// Clear `terminal` and `ENDED`/`KILL` poll flags when a deterministic debugger rewinds past
+    /// an earlier exit or trap (`RuntimeDebugSession::undo_to` / `seek`).
+    pub fn clear_terminal_for_rewind(&self) {
+        let mut t = lock_unpoisoned(&self.table);
+        t.terminal = None;
+        self.poll
+            .fetch_and(!(PollFlags::ENDED | PollFlags::KILL), Ordering::Release);
+    }
+
     /// True if this domain is currently paused (`DomainControl::set_paused(true)`).
     #[inline]
     pub fn is_paused(&self) -> bool {
