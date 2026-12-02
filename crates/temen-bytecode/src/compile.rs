@@ -655,6 +655,8 @@ pub struct Code {
     pub types: Vec<TypeEntry>,
     pub imports: Vec<Import>,
     pub impl_exports: Vec<ImplExport>,
+    /// Durable tainted function signatures populated by `temen-runtime` for durable modules.
+    pub tainted_sigs: Vec<FuncType>,
 }
 
 impl Code {
@@ -688,6 +690,17 @@ fn func_sig(m: &Module, ty: u32) -> Result<&FuncType, CompileError> {
 
 /// Compile a verified [`Module`] into [`Code`].
 pub fn compile_module(m: &Module) -> Result<Code, CompileError> {
+    compile_module_with_ref_slots(m, None)
+}
+
+/// Compile a verified [`Module`] or §22 guest-JIT unit into [`Code`].
+///
+/// When `ref_func_slots` is `Some`, `Inst::RefFunc { func }` lowers to `ref_func_slots[func]`
+/// (the unit's reserved slots in the domain's dispatch table, DESIGN.md §22 "Unit-own funcrefs").
+pub fn compile_module_with_ref_slots(
+    m: &Module,
+    ref_func_slots: Option<&[u32]>,
+) -> Result<Code, CompileError> {
     let func_results: Vec<u8> = m.funcs.iter().map(|f| f.results.len() as u8).collect();
     let func_type_ids: Vec<TypeId> = m
         .funcs
@@ -702,6 +715,7 @@ pub fn compile_module(m: &Module) -> Result<Code, CompileError> {
             f,
             &func_results,
             func_type_ids[idx],
+            ref_func_slots,
         )?);
     }
     let fn_table_mask = (m.funcs.len().max(1).next_power_of_two() - 1) as u32;
@@ -728,6 +742,7 @@ pub fn compile_module(m: &Module) -> Result<Code, CompileError> {
         types: m.types.clone(),
         imports: m.imports.clone(),
         impl_exports: m.impl_exports.clone(),
+        tainted_sigs: Vec::new(),
     })
 }
 
@@ -772,6 +787,7 @@ fn compile_func(
     f: &Func,
     func_results: &[u8],
     type_id: TypeId,
+    ref_func_slots: Option<&[u32]>,
 ) -> Result<CompiledFunc, CompileError> {
     if f.blocks.is_empty() {
         return Err(CompileError::EmptyFunc(func_idx));
@@ -870,7 +886,12 @@ fn compile_func(
                 Inst::ConstF32(bits) => BcOp::ConstF32 { dst, bits: *bits },
                 Inst::ConstF64(bits) => BcOp::ConstF64 { dst, bits: *bits },
                 Inst::ConstV128(bytes) => BcOp::ConstV128 { dst, bytes: *bytes },
-                Inst::RefFunc { func } => BcOp::RefFunc { dst, func: *func },
+                Inst::RefFunc { func } => {
+                    let slot = ref_func_slots
+                        .and_then(|slots| slots.get(*func as usize).copied())
+                        .unwrap_or(*func);
+                    BcOp::RefFunc { dst, func: slot }
+                }
 
                 Inst::IntBin {
                     ty: IntTy::I32,

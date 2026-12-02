@@ -11,14 +11,17 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(not(target_family = "wasm"))]
 use std::time::{Duration, Instant};
 
+use crate::jit::{DomainJitState, JitDurableMode, JitGrantConfig, RuntimeJitTable};
 use crate::mem::BytecodeMem;
 use crate::powerbox::{
     dispatch_cap_call, execute_fork_bytecode, execute_replace_image, execute_spawn_process,
-    materialize_grant, CapEntry, CoopSpawn, PendingAnimatedCall, PendingLiveCall, Powerbox,
-    Runtime, WaitCheck,
+    materialize_grant, CapEntry, CapKind, CoopSpawn, DispatchOutcome, PendingAnimatedCall,
+    PendingLiveCall, Powerbox, Runtime, WaitCheck,
 };
 use crate::{CapHandler, CapResult, Engine, RunConfig, RunMode};
-use temen_bytecode::{step as bc_step, Code, ExecState, MemView, StepConfig};
+use temen_bytecode::{
+    step_with_table as bc_step_with_table, BytecodeFnTable, Code, ExecState, MemView, StepConfig,
+};
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
     BudgetId, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, Domain,
@@ -196,6 +199,7 @@ pub struct DomainWorld {
     pub(crate) mem_space: MemSpaceId,
     pub(crate) caps: Arc<dyn CapHandler>,
     pub(crate) powerbox: Mutex<Powerbox>,
+    pub(crate) jit: Mutex<DomainJitState>,
     pub(crate) pending_live_calls: Mutex<HashMap<ContextId, PendingLiveCall>>,
     pub(crate) pending_animated: Mutex<HashMap<ContextId, PendingAnimatedCall>>,
     join_waitable: Mutex<Option<WaitableId>>,
@@ -462,6 +466,10 @@ impl DomainWorld {
         let ctl = DomainControl::new(Arc::clone(&domain), Arc::clone(&waits));
         let serve = ServeQueue::new(runtime.alloc_waitable());
         let mem_space = runtime.alloc_mem_space();
+        let domain_mem_log2 = size_override.or_else(|| engine.memory_size_log2());
+        let mut jit_state = DomainJitState::empty();
+        bind_staged_jit_grants(&mut powerbox, &engine, domain_mem_log2, &mut jit_state);
+
         let image = DomainImage {
             engine,
             bytecode_mem,
@@ -486,6 +494,7 @@ impl DomainWorld {
             mem_space,
             caps,
             powerbox: Mutex::new(powerbox),
+            jit: Mutex::new(jit_state),
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
@@ -522,7 +531,7 @@ impl DomainWorld {
         domain: Arc<Domain>,
         ctl: DomainControl,
         mut image: DomainImage,
-        powerbox: Powerbox,
+        mut powerbox: Powerbox,
         fuel_chunk: u64,
         quantum: u32,
         reserved_size_log2: Option<u8>,
@@ -535,6 +544,14 @@ impl DomainWorld {
         if let Some(shadow) = image.engine.shadow() {
             domain.configure_shadow(Some(shadow));
         }
+        let domain_mem_log2 = image.engine.memory_size_log2();
+        let mut jit_state = DomainJitState::empty();
+        bind_staged_jit_grants(
+            &mut powerbox,
+            &image.engine,
+            domain_mem_log2,
+            &mut jit_state,
+        );
         let metered = runtime
             .budgets
             .remaining(domain.budget)
@@ -559,6 +576,7 @@ impl DomainWorld {
             mem_space,
             caps,
             powerbox: Mutex::new(powerbox),
+            jit: Mutex::new(jit_state),
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
@@ -587,6 +605,66 @@ impl DomainWorld {
             mem.set_shadow_arena(Some(shadow));
         }
         world
+    }
+
+    /// Return this domain's mutable [`BytecodeFnTable`] if §22 Guest-JIT dispatch slots were
+    /// reserved (`table_log2 > 0`).
+    #[inline]
+    pub(crate) fn bytecode_fn_table(&self) -> Option<Arc<BytecodeFnTable>> {
+        self.jit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytecode_fn_table
+            .clone()
+    }
+
+    /// Look up a compiled bytecode §22 unit by `unit_id >= 1`.
+    pub(crate) fn bytecode_jit_unit(&self, unit_id: u32) -> Option<Arc<Code>> {
+        let jit = self.jit.lock().unwrap_or_else(|e| e.into_inner());
+        jit.get_unit_by_id(unit_id)
+            .and_then(|u| u.code.as_bytecode().cloned())
+    }
+
+    /// Return this domain's mutable [`KernelFnTable`] if §22 Guest-JIT dispatch slots were
+    /// reserved (`table_log2 > 0`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    #[inline]
+    pub(crate) fn kernel_fn_table(&self) -> Option<Arc<temen_jit::kernel_engine::KernelFnTable>> {
+        self.jit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kernel_fn_table
+            .clone()
+    }
+
+    /// Look up a compiled Cranelift §22 unit by `unit_id >= 1`.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn cranelift_jit_unit(
+        &self,
+        unit_id: u32,
+    ) -> Option<Arc<temen_jit::kernel_engine::CompiledKernelModule>> {
+        let jit = self.jit.lock().unwrap_or_else(|e| e.into_inner());
+        jit.get_unit_by_id(unit_id)
+            .and_then(|u| u.code.as_cranelift().cloned())
+    }
+
+    /// Allocate a fresh §22 [`RuntimeJitTable`] inside this domain bound to its own linear memory
+    /// size (used when re-granting `cap_id::JIT` into a live §14 child via `Instantiator.grant`).
+    pub(crate) fn alloc_jit_table(&self, config: JitGrantConfig) -> u32 {
+        let eng = self.engine();
+        let mem_log2 = self
+            .guest_mem_arc()
+            .map(|m| m.window_size().trailing_zeros() as u8)
+            .or_else(|| eng.memory_size_log2());
+        let mut jit = self.jit.lock().unwrap_or_else(|e| e.into_inner());
+        // Do not lazily allocate a new dispatch table on an already-running domain:
+        // Cranelift entries bind `(fn_table_ptr, fn_table_mask)` in `KernelVmCtx` at startup,
+        // so creating a late table would diverge between Bytecode and Cranelift (Invariant 9).
+        // `compile`/`invoke`/`release`/`unit_info` work regardless; `install` uses any table
+        // provisioned at spawn and returns `-ENOSPC` uniformly on every engine if none was.
+        let idx = jit.tables.len() as u32;
+        jit.tables.push(RuntimeJitTable::new(mem_log2, config));
+        idx
     }
 
     /// Resolve guest linear address `addr` to its canonical `WaitKey::Futex` (routing through
@@ -829,6 +907,7 @@ impl DomainWorld {
             quantum: u32::MAX,
             max_call_depth: temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
         };
+        let fn_table = self.bytecode_fn_table();
         for (ctx, slot, was_parked, mut exec) in to_unwind {
             if was_parked {
                 let _ = crate::durable::write_reissue_flag(bmem.as_ref(), shadow, slot as usize);
@@ -839,8 +918,9 @@ impl DomainWorld {
             let mut fuel = FuelCell::unlimited();
             let mut tls = 0i64;
             let _ = bmem.with_mem_view(|mem| {
-                bc_step(
+                bc_step_with_table(
                     code,
+                    fn_table.as_deref(),
                     &mut exec,
                     mem,
                     &mut fuel,
@@ -1003,12 +1083,22 @@ impl DomainWorld {
             new_image.kernel_mem = Some(temen_jit::kernel_engine::KernelMemory::empty());
         }
         let new_shadow = new_image.engine.shadow();
+        let new_mem_log2 = new_image.engine.memory_size_log2();
+        let mut new_powerbox = new_powerbox;
+        let mut new_jit = DomainJitState::empty();
+        bind_staged_jit_grants(
+            &mut new_powerbox,
+            &new_image.engine,
+            new_mem_log2,
+            &mut new_jit,
+        );
         {
             let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
             let owned = std::mem::take(&mut pb.owned_children);
             *pb = new_powerbox;
             pb.owned_children = owned;
         }
+        *self.jit.lock().unwrap_or_else(|e| e.into_inner()) = new_jit;
         {
             let mut img = self.image.write().unwrap_or_else(|e| e.into_inner());
             *img = Arc::new(new_image);
@@ -1536,6 +1626,48 @@ fn handle_cap_interrupted(
 }
 
 /// Advance `task` on `carrier_id` using ONE shared state-transition loop for both Cooperative and
+/// Bind every staged `CapKind::Jit { table_idx: u32::MAX, config }` in `powerbox` to a fresh
+/// `RuntimeJitTable` inside `jit` bound to this domain's linear memory size (`mem_log2`), and
+/// initialize the domain's mutable dispatch table when `config.table_log2 > 0`.
+fn bind_staged_jit_grants(
+    powerbox: &mut Powerbox,
+    engine: &Engine,
+    mem_log2: Option<u8>,
+    jit: &mut DomainJitState,
+) {
+    let staged: Vec<(usize, JitGrantConfig)> = powerbox
+        .caps
+        .live()
+        .filter_map(|(slot, entry)| match entry.kind {
+            CapKind::Jit {
+                table_idx: u32::MAX,
+                config,
+            } => Some((slot, config)),
+            _ => None,
+        })
+        .collect();
+    let max_log2 = staged
+        .iter()
+        .map(|(_, cfg)| cfg.table_log2)
+        .max()
+        .unwrap_or(0);
+    if max_log2 > 0 {
+        jit.init_fn_table(engine, max_log2);
+    }
+    for (slot, config) in staged {
+        let idx = jit.tables.len() as u32;
+        jit.tables.push(RuntimeJitTable::new(mem_log2, config));
+        if let Some(entry) = powerbox.caps.get_mut(slot) {
+            if let CapKind::Jit {
+                ref mut table_idx, ..
+            } = entry.kind
+            {
+                *table_idx = idx;
+            }
+        }
+    }
+}
+
 /// Parallel modes.
 fn step_carrier_once(
     world: &Arc<DomainWorld>,
@@ -1563,10 +1695,12 @@ fn step_carrier_once(
             host_steps = host_steps.saturating_add(1);
         }
         let code = img.code();
+        let fn_table = world.bytecode_fn_table();
         let s = if let Some(ref bmem) = img.bytecode_mem {
             bmem.with_mem_view(|mem| {
-                bc_step(
+                bc_step_with_table(
                     code,
+                    fn_table.as_deref(),
                     &mut task.exec,
                     mem,
                     fuel,
@@ -1576,8 +1710,9 @@ fn step_carrier_once(
                 )
             })
         } else {
-            bc_step(
+            bc_step_with_table(
                 code,
+                fn_table.as_deref(),
                 &mut task.exec,
                 &MemView::NONE,
                 fuel,
@@ -1850,8 +1985,25 @@ fn step_carrier_once(
 
             Step::FiberNew { func_idx, arg0 } => {
                 // Mask func_idx into the function table (§3c); signature is checked at first resume
-                // (or right here if out of range / wrong type -> FiberFault on resume).
-                let slot_idx = func_idx & code.fn_table_mask;
+                // (or right here if out of range / wrong type -> IndirectCallType on resume).
+                let (slot_idx, mut fiber_exec) = if let Some(ref tbl) = fn_table {
+                    let mask = (tbl.len() - 1) as u32;
+                    let slot_idx = func_idx & mask;
+                    let fe = tbl.resolve_slot(slot_idx).and_then(|(uc, uid, fidx)| {
+                        if uid == 0 {
+                            ExecState::new_fiber_entry(code, fidx, arg0).ok()
+                        } else {
+                            ExecState::new_unit_fiber_entry(uc, uid, fidx, arg0).ok()
+                        }
+                    });
+                    (slot_idx, fe)
+                } else {
+                    let slot_idx = func_idx & code.fn_table_mask;
+                    (
+                        slot_idx,
+                        ExecState::new_fiber_entry(code, slot_idx, arg0).ok(),
+                    )
+                };
                 let durable_slot = match world.alloc_and_init_shadow_slot() {
                     Ok(s) => s,
                     Err(_) => {
@@ -1860,7 +2012,6 @@ fn step_carrier_once(
                         return CarrierPause::Finished(exit);
                     }
                 };
-                let mut fiber_exec = ExecState::new_fiber_entry(code, slot_idx, arg0).ok();
                 if let Some(ref mut fe) = fiber_exec {
                     fe.set_durable_shadow_base(world.durable_shadow_base(durable_slot));
                 }
@@ -2002,11 +2153,25 @@ fn step_carrier_once(
             }
 
             Step::ThreadSpawn {
+                unit_id,
                 func_idx,
                 arg0,
                 arg1,
             } => {
-                let Some(f) = code.funcs.get(func_idx as usize) else {
+                let unit_code = if unit_id == 0 {
+                    None
+                } else {
+                    match world.bytecode_jit_unit(unit_id) {
+                        Some(uc) => Some(uc),
+                        None => {
+                            let exit = ContextExit::Trapped(Trap::ThreadFault);
+                            world.ctl.end(exit.clone());
+                            return CarrierPause::Finished(exit);
+                        }
+                    }
+                };
+                let target_code: &Code = unit_code.as_deref().unwrap_or(code);
+                let Some(f) = target_code.funcs.get(func_idx as usize) else {
                     let exit = ContextExit::Trapped(Trap::ThreadFault);
                     world.ctl.end(exit.clone());
                     return CarrierPause::Finished(exit);
@@ -2043,7 +2208,11 @@ fn step_carrier_once(
                         return CarrierPause::Finished(exit);
                     }
                 };
-                let mut exec = match ExecState::new_entry(code, func_idx, &[arg0, arg1]) {
+                let exec = match unit_code {
+                    Some(uc) => ExecState::new_unit_entry(uc, unit_id, func_idx, &[arg0, arg1]),
+                    None => ExecState::new_entry(code, func_idx, &[arg0, arg1]),
+                };
+                let mut exec = match exec {
                     Ok(e) => e,
                     Err(t) => {
                         if let Some(s) = durable_slot {
@@ -2220,9 +2389,9 @@ fn step_carrier_once(
                 op,
                 args,
                 nargs,
-                nresults: _,
+                nresults,
             } => {
-                match dispatch_cap_call(
+                let cap_res = match dispatch_cap_call(
                     world,
                     carrier_id,
                     task.ctx,
@@ -2231,10 +2400,32 @@ fn step_carrier_once(
                     type_id,
                     op,
                     &args[..nargs as usize],
+                    nresults,
                     fuel,
                     &mut task.tls,
                     parallel,
                 ) {
+                    DispatchOutcome::InvokeJitUnit(unit) => {
+                        let Some(unit_code) = unit.code.as_bytecode().cloned() else {
+                            let exit = ContextExit::Trapped(Trap::CapFault);
+                            world.ctl.end(exit.clone());
+                            return CarrierPause::Finished(exit);
+                        };
+                        if let Err(t) = task.exec.push_invoke_frame(
+                            unit_code,
+                            unit.unit_id,
+                            &args[1..nargs as usize],
+                            cfg.max_call_depth,
+                        ) {
+                            let exit = ContextExit::Trapped(t);
+                            world.ctl.end(exit.clone());
+                            return CarrierPause::Finished(exit);
+                        }
+                        continue;
+                    }
+                    DispatchOutcome::Result(res) => res,
+                };
+                match cap_res {
                     CapResult::ReplaceImage(plan) => match execute_replace_image(world, plan) {
                         Ok((entry_func, entry_args)) => {
                             img = world.image();
@@ -3200,10 +3391,12 @@ pub(crate) fn resume_inline_bytecode(
     let inline_ctx = ContextId(0);
 
     loop {
+        let fn_table = target_world.bytecode_fn_table();
         let s = if let Some(ref bmem) = img.bytecode_mem {
             bmem.with_mem_view(|mem| {
-                bc_step(
+                bc_step_with_table(
                     code,
+                    fn_table.as_deref(),
                     &mut exec,
                     mem,
                     fuel,
@@ -3213,8 +3406,9 @@ pub(crate) fn resume_inline_bytecode(
                 )
             })
         } else {
-            bc_step(
+            bc_step_with_table(
                 code,
+                fn_table.as_deref(),
                 &mut exec,
                 &MemView::NONE,
                 fuel,
@@ -3378,9 +3572,9 @@ pub(crate) fn resume_inline_bytecode(
                 op,
                 args,
                 nargs,
-                ..
+                nresults,
             } => {
-                match dispatch_cap_call(
+                let cap_res = match dispatch_cap_call(
                     target_world,
                     carrier_id,
                     inline_ctx,
@@ -3389,10 +3583,28 @@ pub(crate) fn resume_inline_bytecode(
                     type_id,
                     op,
                     &args[..nargs as usize],
+                    nresults,
                     fuel,
                     tls,
                     parallel,
                 ) {
+                    DispatchOutcome::InvokeJitUnit(unit) => {
+                        let Some(unit_code) = unit.code.as_bytecode().cloned() else {
+                            return InlineOutcome::Trapped(Trap::CapFault);
+                        };
+                        if let Err(t) = exec.push_invoke_frame(
+                            unit_code,
+                            unit.unit_id,
+                            &args[1..nargs as usize],
+                            cfg.max_call_depth,
+                        ) {
+                            return InlineOutcome::Trapped(t);
+                        }
+                        continue;
+                    }
+                    DispatchOutcome::Result(res) => res,
+                };
+                match cap_res {
                     CapResult::Kernel(CapOutcome::Ready(vals)) => {
                         target_world.maybe_activate_pending_freeze();
                         exec.deliver_results(&vals);
@@ -3858,6 +4070,19 @@ pub(crate) fn run_thawed_entry(
         live_pipes.push(pipe);
     }
 
+    // 1b. Reconstruct and re-verify §22 Guest-JIT tables/units from `TAG_JIT` (`#3191`).
+    let restored_jit = if art.jit_table_log2 > 0 || !art.jit_tables.is_empty() {
+        Some(DomainJitState::restore_from_snapshot(
+            &engine,
+            true,
+            engine.tainted_sigs(),
+            art.jit_table_log2,
+            &art.jit_tables,
+        )?)
+    } else {
+        None
+    };
+
     // 2. Materialize initial grants, merge captured durable handles, and validate powerbox imports.
     let mut grants = Vec::with_capacity(cfg.initial_grants.len());
     for g in &cfg.initial_grants {
@@ -3872,11 +4097,6 @@ pub(crate) fn run_thawed_entry(
             .map_err(|_| RuntimeSnapshotError::Malformed("failed to insert thaw grant"))?;
     }
     for dh in &art.handles {
-        if let Some(ref name) = dh.name {
-            if powerbox.names.contains_key(name) {
-                continue;
-            }
-        }
         let (type_id, kind) = match &dh.kind {
             temen_snapshot::runtime::DurableHandleKind::AddressSpace { base, size } => (
                 temen_ir::cap_id::ADDRESS_SPACE,
@@ -3934,15 +4154,80 @@ pub(crate) fn run_thawed_entry(
                     },
                 )
             }
+            temen_snapshot::runtime::DurableHandleKind::Jit { table_idx } => {
+                let tsnap = art
+                    .jit_tables
+                    .get(*table_idx as usize)
+                    .ok_or(RuntimeSnapshotError::Malformed("jit handle table_idx OOB"))?;
+                let durable_mode = JitDurableMode::from_u8(tsnap.durable_mode)
+                    .ok_or(RuntimeSnapshotError::Malformed("bad jit durable_mode"))?;
+                let config = JitGrantConfig::new(art.jit_table_log2)
+                    .with_durable_mode(durable_mode)
+                    .with_quota(tsnap.units_left, tsnap.bytes_left);
+                (
+                    temen_ir::cap_id::JIT,
+                    crate::powerbox::CapKind::Jit {
+                        table_idx: *table_idx,
+                        config,
+                    },
+                )
+            }
+            temen_snapshot::runtime::DurableHandleKind::JitCode {
+                table_idx,
+                unit_idx,
+            } => {
+                let tsnap = art.jit_tables.get(*table_idx as usize).ok_or(
+                    RuntimeSnapshotError::Malformed("jit_code handle table_idx OOB"),
+                )?;
+                if (*unit_idx as usize) >= tsnap.units.len() {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "jit_code handle unit_idx OOB",
+                    ));
+                }
+                (
+                    temen_ir::cap_id::JIT_CODE,
+                    crate::powerbox::CapKind::JitCode {
+                        table_idx: *table_idx,
+                        unit_idx: *unit_idx,
+                    },
+                )
+            }
         };
+        if let Some(ref name) = dh.name {
+            if let Some(&existing_h) = powerbox.names.get(name) {
+                // If caller re-supplied `"jit"` in `cfg.initial_grants`, bind that existing slot
+                // to the restored `TAG_JIT` table instead of creating a fresh empty table.
+                if let crate::powerbox::CapKind::Jit { table_idx, config } = kind {
+                    if let Some((slot, _)) = powerbox.caps.get_live(existing_h) {
+                        if let Some(entry) = powerbox.caps.get_mut(slot) {
+                            entry.kind = crate::powerbox::CapKind::Jit { table_idx, config };
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         let entry = crate::powerbox::CapEntry {
             type_id,
             label: dh.name.clone(),
             kind,
         };
-        powerbox
-            .insert(entry, dh.name.as_deref())
-            .map_err(|_| RuntimeSnapshotError::Malformed("failed to restore durable handle"))?;
+        let slot = temen_ir::handles::slot_of(dh.handle);
+        let gen = temen_ir::handles::generation_of(dh.handle).max(1);
+        let pinned_h = if dh.handle >= 0 && powerbox.caps.get(slot).is_none() {
+            let s = powerbox.caps.slot_mut(slot);
+            s.generation = s.generation.max(gen);
+            s.entry = Some(entry);
+            powerbox.active = true;
+            powerbox.caps.handle(slot)
+        } else {
+            powerbox
+                .insert(entry, None)
+                .map_err(|_| RuntimeSnapshotError::Malformed("failed to restore durable handle"))?
+        };
+        if let Some(ref name) = dh.name {
+            powerbox.names.insert(name.clone(), pinned_h);
+        }
     }
     if powerbox.bind_imports(&engine).is_err() {
         return Err(RuntimeSnapshotError::Malformed(
@@ -4043,6 +4328,9 @@ pub(crate) fn run_thawed_entry(
         Some(res_log2),
         cfg.caps,
     );
+    if let Some(jit_state) = restored_jit {
+        *world.jit.lock().unwrap_or_else(|e| e.into_inner()) = jit_state;
+    }
     if let Some(cb) = cfg.on_domain_created {
         cb(world.domain.id, world.ctl.clone());
     }
@@ -4082,6 +4370,7 @@ pub(crate) fn run_thawed_entry(
         .map_err(|_| RuntimeSnapshotError::Malformed("failed to set root STATE_REWINDING"))?;
 
     // 5. Restore all captured `GuestFiber`s (preserving handles, durable slots, and `STATE_REWINDING`).
+    let thaw_bc_table = world.bytecode_fn_table();
     for f in &art.fibers {
         if !domain.reserve_durable_slot(f.durable_slot) {
             return Err(RuntimeSnapshotError::Malformed(
@@ -4107,7 +4396,17 @@ pub(crate) fn run_thawed_entry(
         let shadow_base = world.durable_shadow_base(Some(f.durable_slot));
         match &engine {
             Engine::Bytecode(code) => {
-                let mut fexec = ExecState::new_fiber_entry(code, f.entry_func, f.arg0).ok();
+                let mut fexec = if let Some(ref tbl) = thaw_bc_table {
+                    tbl.resolve_slot(f.entry_func).and_then(|(uc, uid, fidx)| {
+                        if uid == 0 {
+                            ExecState::new_fiber_entry(code, fidx, f.arg0).ok()
+                        } else {
+                            ExecState::new_unit_fiber_entry(uc, uid, fidx, f.arg0).ok()
+                        }
+                    })
+                } else {
+                    ExecState::new_fiber_entry(code, f.entry_func, f.arg0).ok()
+                };
                 let mut started = false;
                 if let Some(ref mut fe) = fexec {
                     fe.set_durable_shadow_base(shadow_base);
@@ -4125,8 +4424,9 @@ pub(crate) fn run_thawed_entry(
                             };
                             loop {
                                 let step = bmem.with_mem_view(|m| {
-                                    bc_step(
+                                    bc_step_with_table(
                                         code,
+                                        thaw_bc_table.as_deref(),
                                         fe,
                                         m,
                                         &mut fuel,
@@ -4332,6 +4632,7 @@ pub(crate) fn run_thawed_entry(
                         cid,
                         tctx,
                         tslot,
+                        0,
                         func_idx,
                         arg0,
                         0,

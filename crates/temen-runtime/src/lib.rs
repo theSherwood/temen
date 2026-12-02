@@ -18,6 +18,7 @@ mod cranelift;
 pub mod debug;
 pub mod driver;
 pub mod durable;
+pub mod jit;
 pub mod mem;
 pub mod powerbox;
 pub mod region;
@@ -37,6 +38,7 @@ pub use debug::{
 };
 pub use driver::{CoopPump, DomainSession, DomainWorld, PumpStep, RunOutput};
 pub use durable::{module_digest, thaw, thaw_with_args, BackedMapping};
+pub use jit::{JitDurableMode, JitGrantConfig, DEFAULT_JIT_MAX_BLOB_BYTES, DEFAULT_JIT_MAX_UNITS};
 pub use mem::BytecodeMem;
 pub use powerbox::{GrantKind, InitialGrant, OfferPolicy, Runtime};
 pub use region::{BlockingState, PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
@@ -44,7 +46,8 @@ pub use std_caps::{CapRouter, StdPowerbox};
 pub use temen_kernel;
 pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
 pub use temen_snapshot::runtime::{
-    DurableHandleKind, DurableHandleSnap, RuntimeArtifact, RuntimeSnapshotError,
+    DurableHandleKind, DurableHandleSnap, JitTableSnap, JitUnitSnap, RuntimeArtifact,
+    RuntimeSnapshotError,
 };
 
 /// Closed set of execution engines (Decision 5).
@@ -62,6 +65,16 @@ impl Engine {
             Engine::Bytecode(c) => c.shadow,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => c.shadow,
+        }
+    }
+
+    /// Durable tainted function signatures of this compiled module (used by the §22 durable
+    /// install fence). Empty for non-durable modules.
+    pub fn tainted_sigs(&self) -> &[temen_ir::FuncType] {
+        match self {
+            Engine::Bytecode(c) => &c.tainted_sigs,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(c) => &c.tainted_sigs,
         }
     }
 
@@ -314,6 +327,42 @@ impl Default for RunConfig {
     }
 }
 
+impl RunConfig {
+    /// Grant the §22 Guest-JIT capability (`"jit"`, `cap_id::JIT`) with `table_log2` dispatch
+    /// table reservation (`0` = no `install` room, `<= MAX_TABLE_LOG2`).
+    pub fn with_jit(mut self, table_log2: u8) -> Self {
+        self.initial_grants.push(InitialGrant {
+            name: "jit".to_string(),
+            kind: GrantKind::Jit(JitGrantConfig::new(table_log2)),
+        });
+        self
+    }
+
+    /// Grant §22 Guest-JIT with custom [`JitGrantConfig`] (custom quotas or durable mode).
+    pub fn with_jit_config(mut self, config: JitGrantConfig) -> Self {
+        self.initial_grants.push(InitialGrant {
+            name: "jit".to_string(),
+            kind: GrantKind::Jit(config),
+        });
+        self
+    }
+
+    /// Grant §22 Guest-JIT with strict durable instrumentation (`temen_durable::transform_module`).
+    pub fn with_jit_durable(self, table_log2: u8) -> Self {
+        self.with_jit_config(
+            JitGrantConfig::new(table_log2).with_durable_mode(JitDurableMode::Strict),
+        )
+    }
+
+    /// Grant §22 Guest-JIT with cooperating-toolchain durable instrumentation
+    /// (`temen_durable::transform_module_assume_confined`).
+    pub fn with_jit_durable_confined(self, table_log2: u8) -> Self {
+        self.with_jit_config(
+            JitGrantConfig::new(table_log2).with_durable_mode(JitDurableMode::AssumeConfined),
+        )
+    }
+}
+
 /// Failure when verifying or compiling a [`Module`] into an [`Engine`].
 #[derive(Debug)]
 pub enum BuildError {
@@ -339,7 +388,10 @@ impl std::error::Error for BuildError {}
 /// Verify `module` and compile it to `Engine::Bytecode`.
 pub fn compile_bytecode(module: &Module) -> Result<Engine, BuildError> {
     verify_module(module).map_err(BuildError::Verify)?;
-    let code = compile_module(module).map_err(BuildError::Compile)?;
+    let mut code = compile_module(module).map_err(BuildError::Compile)?;
+    if module.memory.and_then(|mc| mc.shadow).is_some() {
+        code.tainted_sigs = temen_durable::tainted_signatures_of(&module.funcs, &module.types);
+    }
     Ok(Engine::Bytecode(Arc::new(code)))
 }
 
@@ -357,8 +409,11 @@ pub fn compile_cranelift_with_mode(
     mode: temen_jit::kernel_engine::BoundMode,
 ) -> Result<Engine, BuildError> {
     verify_module(module).map_err(BuildError::Verify)?;
-    let compiled = temen_jit::kernel_engine::compile_kernel_module(module, mode)
+    let mut compiled = temen_jit::kernel_engine::compile_kernel_module(module, mode)
         .map_err(BuildError::Cranelift)?;
+    if module.memory.and_then(|mc| mc.shadow).is_some() {
+        compiled.tainted_sigs = temen_durable::tainted_signatures_of(&module.funcs, &module.types);
+    }
     Ok(Engine::Cranelift(Arc::new(compiled)))
 }
 

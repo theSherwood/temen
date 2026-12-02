@@ -16,7 +16,7 @@
 //!   benchmark dynamic bounds directly for Stage 4 compile-once PIC shared libraries.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -61,17 +61,288 @@ pub enum BoundMode {
     DynamicVmCtx,
 }
 
-/// Unified indirect dispatch table entry (canonical 64-bit structural `TypeId`, Invariant 10).
+/// Immutable indirect dispatch record (`#2680`): `type_id` at `+0` (canonical 64-bit structural
+/// [`TypeId`], Invariant 10) and `code_ptr` at `+8`.
+///
+/// Each dispatch table slot holds an `AtomicPtr<KernelFnRecord>`. `call.dyn` performs **one** load
+/// of the slot pointer, checks `record.type_id` at `+0`, and calls `record.code_ptr` at `+8`.
+/// Because records are immutable and live for the table's lifetime, concurrent `Jit.install` /
+/// `Jit.uninstall` on another thread can never pair one install's `type_id` with another's
+/// `code_ptr`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct FnTableEntry {
-    pub code_ptr: *const u8,
+pub struct KernelFnRecord {
     pub type_id: u64,
+    pub code_ptr: *const u8,
 }
 
-// SAFETY: code pointers point into immutable finalized JIT memory; `type_id` is plain data.
-unsafe impl Send for FnTableEntry {}
-unsafe impl Sync for FnTableEntry {}
+// SAFETY: `code_ptr` points into immutable finalized JIT memory; `type_id` is plain data.
+unsafe impl Send for KernelFnRecord {}
+unsafe impl Sync for KernelFnRecord {}
+
+/// Static padding record for empty / uninstalled dispatch table slots. Its `type_id` is
+/// [`TypeId::PADDING`] (never produced by [`TypeId::of_sig`]), so every `call.dyn` of it traps
+/// `Trap::IndirectCallType` before reading `code_ptr`.
+static KERNEL_PADDING_RECORD: KernelFnRecord = KernelFnRecord {
+    type_id: TypeId::PADDING.0,
+    code_ptr: core::ptr::null(),
+};
+
+enum KernelSlotMeta {
+    Occupied {
+        module: Arc<CompiledKernelModule>,
+        func_idx: u32,
+    },
+    Reserved,
+}
+
+struct KernelFnTableState {
+    /// Append-only heap-allocated records for installed §22 units; each `Box` gives a stable
+    /// address across `Vec` growth and is never freed while this table lives so racing
+    /// `call.dyn` readers never dereference moved or freed memory (`#2680`).
+    #[allow(clippy::vec_box)]
+    installed_records: Vec<Box<KernelFnRecord>>,
+    /// Per-slot ownership metadata for `cont.new`, `invoke_upcall`, `uninstall`, and slot reuse.
+    slot_meta: Vec<Option<KernelSlotMeta>>,
+}
+
+/// Per-domain mutable indirect dispatch table (`#2680`) for `Engine::Cranelift`.
+///
+/// Holds a boxed slice of `AtomicPtr<KernelFnRecord>` whose address never moves while running code
+/// dispatches through it. Slots `0..n_own` hold the base module's immutable own functions; slots
+/// `n_own..len` are available for §22 `Jit.install` / `ref.func` placement and `Jit.uninstall`.
+pub struct KernelFnTable {
+    slots: Box<[AtomicPtr<KernelFnRecord>]>,
+    n_own: usize,
+    base: Arc<CompiledKernelModule>,
+    state: Mutex<KernelFnTableState>,
+}
+
+// SAFETY: `slots` only ever point to `&KERNEL_PADDING_RECORD`, `base.own_records`, or heap-boxed
+// records retained in `state.installed_records` for the lifetime of `KernelFnTable`.
+unsafe impl Send for KernelFnTable {}
+unsafe impl Sync for KernelFnTable {}
+
+impl KernelFnTable {
+    /// Allocate a fresh per-domain dispatch table seeded with `base`'s own functions and padded to
+    /// `max(next_pow2(base.nfuncs.max(1)), 1 << table_log2)` slots.
+    pub fn new(base: Arc<CompiledKernelModule>, table_log2: u8) -> Arc<KernelFnTable> {
+        let clamped_log2 = table_log2.min(temen_ir::MAX_TABLE_LOG2);
+        let min_len = 1usize << clamped_log2;
+        let n_own = base.own_records.len();
+        let len = n_own.max(1).next_power_of_two().max(min_len);
+        let pad_ptr = &KERNEL_PADDING_RECORD as *const KernelFnRecord as *mut KernelFnRecord;
+        let slots: Box<[AtomicPtr<KernelFnRecord>]> = (0..len)
+            .map(|i| {
+                let p = base.own_records.get(i).map_or(pad_ptr, |r| {
+                    r as *const KernelFnRecord as *mut KernelFnRecord
+                });
+                AtomicPtr::new(p)
+            })
+            .collect();
+        let mut slot_meta = Vec::with_capacity(len);
+        for i in 0..len {
+            if i < n_own {
+                slot_meta.push(Some(KernelSlotMeta::Occupied {
+                    module: Arc::clone(&base),
+                    func_idx: i as u32,
+                }));
+            } else if table_log2 == 0 {
+                slot_meta.push(Some(KernelSlotMeta::Reserved));
+            } else {
+                slot_meta.push(None);
+            }
+        }
+        Arc::new(KernelFnTable {
+            slots,
+            n_own,
+            base,
+            state: Mutex::new(KernelFnTableState {
+                installed_records: Vec::new(),
+                slot_meta,
+            }),
+        })
+    }
+
+    #[inline]
+    pub fn base_ptr(&self) -> *const AtomicPtr<KernelFnRecord> {
+        self.slots.as_ptr()
+    }
+
+    #[inline]
+    pub fn mask(&self) -> u64 {
+        (self.slots.len() - 1) as u64
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline]
+    pub fn n_own(&self) -> usize {
+        self.n_own
+    }
+
+    #[inline]
+    pub fn base_module(&self) -> &Arc<CompiledKernelModule> {
+        &self.base
+    }
+
+    /// Install `module.own_records[func_idx]` into the first free padding slot `>= n_own`,
+    /// publishing the immutable [`KernelFnRecord`] pointer with `Ordering::Release` (`#2680`).
+    pub fn install(&self, module: Arc<CompiledKernelModule>, func_idx: u32) -> Option<u32> {
+        let rec = *module.own_records.get(func_idx as usize)?;
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = (self.n_own..self.slots.len()).find(|&i| st.slot_meta[i].is_none())?;
+        let boxed = Box::new(rec);
+        let ptr = (&*boxed as *const KernelFnRecord) as *mut KernelFnRecord;
+        st.installed_records.push(boxed);
+        st.slot_meta[slot] = Some(KernelSlotMeta::Occupied { module, func_idx });
+        self.slots[slot].store(ptr, Ordering::Release);
+        Some(slot as u32)
+    }
+
+    /// Install `module.own_records[func_idx]` at an explicit slot `>= n_own` (used on thaw to
+    /// reproduce exact pre-freeze `call.dyn` slot indices).
+    pub fn install_at(&self, slot: u32, module: Arc<CompiledKernelModule>, func_idx: u32) -> bool {
+        let idx = slot as usize;
+        if idx < self.n_own || idx >= self.slots.len() {
+            return false;
+        }
+        let Some(&rec) = module.own_records.get(func_idx as usize) else {
+            return false;
+        };
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.slot_meta[idx].is_some() {
+            return false;
+        }
+        let boxed = Box::new(rec);
+        let ptr = (&*boxed as *const KernelFnRecord) as *mut KernelFnRecord;
+        st.installed_records.push(boxed);
+        st.slot_meta[idx] = Some(KernelSlotMeta::Occupied { module, func_idx });
+        self.slots[idx].store(ptr, Ordering::Release);
+        true
+    }
+
+    /// Atomically reserve `count` free padding slots `>= n_own` before compiling a §22 unit that
+    /// uses `ref.func` (DESIGN.md §22 "Unit-own funcrefs"). Reserved slots keep pointing at
+    /// `KERNEL_PADDING_RECORD` until [`Self::publish_reserved_slots`] fills them.
+    pub fn reserve_slots(&self, count: usize) -> Option<Vec<u32>> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let free: Vec<usize> = (self.n_own..self.slots.len())
+            .filter(|&i| st.slot_meta[i].is_none())
+            .take(count)
+            .collect();
+        if free.len() < count {
+            return None;
+        }
+        for &s in &free {
+            st.slot_meta[s] = Some(KernelSlotMeta::Reserved);
+        }
+        Some(free.into_iter().map(|s| s as u32).collect())
+    }
+
+    /// Reserve explicit slot indices (used on thaw for units with persisted `ref_slots`).
+    pub fn reserve_exact_slots(&self, slots: &[u32]) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        for &s in slots {
+            let idx = s as usize;
+            if idx < self.n_own || idx >= self.slots.len() || st.slot_meta[idx].is_some() {
+                return false;
+            }
+        }
+        for i in 0..slots.len() {
+            if slots[i + 1..].contains(&slots[i]) {
+                return false;
+            }
+        }
+        for &s in slots {
+            st.slot_meta[s as usize] = Some(KernelSlotMeta::Reserved);
+        }
+        true
+    }
+
+    /// Release previously reserved slots if unit compilation or data-image write fails.
+    pub fn cancel_reserved_slots(&self, slots: &[u32]) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        for &s in slots {
+            let idx = s as usize;
+            if idx >= self.n_own
+                && idx < self.slots.len()
+                && matches!(st.slot_meta[idx], Some(KernelSlotMeta::Reserved))
+            {
+                st.slot_meta[idx] = None;
+            }
+        }
+    }
+
+    /// Publish all functions of `module` into its reserved slots (`slots[i]` -> `module.funcs[i]`).
+    pub fn publish_reserved_slots(&self, slots: &[u32], module: Arc<CompiledKernelModule>) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        for (fi, &s) in slots.iter().enumerate() {
+            let idx = s as usize;
+            if idx >= self.n_own && idx < self.slots.len() {
+                if let Some(&rec) = module.own_records.get(fi) {
+                    let boxed = Box::new(rec);
+                    let ptr = (&*boxed as *const KernelFnRecord) as *mut KernelFnRecord;
+                    st.installed_records.push(boxed);
+                    st.slot_meta[idx] = Some(KernelSlotMeta::Occupied {
+                        module: Arc::clone(&module),
+                        func_idx: fi as u32,
+                    });
+                    self.slots[idx].store(ptr, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Clear an installed slot `>= n_own` back to `KERNEL_PADDING_RECORD` with `Ordering::Release`.
+    pub fn uninstall(&self, slot: u32) -> bool {
+        let idx = slot as usize;
+        if idx < self.n_own || idx >= self.slots.len() {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !matches!(st.slot_meta[idx], Some(KernelSlotMeta::Occupied { .. })) {
+            return false;
+        }
+        let pad_ptr = &KERNEL_PADDING_RECORD as *const KernelFnRecord as *mut KernelFnRecord;
+        self.slots[idx].store(pad_ptr, Ordering::Release);
+        st.slot_meta[idx] = None;
+        true
+    }
+
+    /// Resolve a live dispatch slot to its owning `(CompiledKernelModule, func_idx)` (for
+    /// `cont.new(funcref)` over both base functions and installed §22 units).
+    pub fn resolve_slot(&self, slot: u32) -> Option<(Arc<CompiledKernelModule>, u32)> {
+        let idx = slot as usize;
+        if idx >= self.slots.len() {
+            return None;
+        }
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match st.slot_meta.get(idx)? {
+            Some(KernelSlotMeta::Occupied { module, func_idx }) => {
+                Some((Arc::clone(module), *func_idx))
+            }
+            _ => None,
+        }
+    }
+
+    /// Structural [`TypeId`] currently installed at `slot`, or `None` if OOB / padding.
+    pub fn slot_type_id(&self, slot: u32) -> Option<TypeId> {
+        let p = self.slots.get(slot as usize)?.load(Ordering::Acquire);
+        // SAFETY: every slot points to `&KERNEL_PADDING_RECORD` or an immutable record living for
+        // the lifetime of `self`.
+        let tid = unsafe { (*p).type_id };
+        (tid != TypeId::PADDING.0).then_some(TypeId(tid))
+    }
+}
 
 /// Lean per-Carrier execution context passed as hidden parameter 0 (`vmctx`) to every compiled
 /// guest function (`#3187` comment 1 + red-team refinement #2).
@@ -89,9 +360,9 @@ pub struct KernelVmCtx {
     pub mem_reserved: u64,
     /// Offset 40: pointer to domain window backed/mapped length `AtomicU64`.
     pub mem_mapped: *const AtomicU64,
-    /// Offset 48: unified dispatch table base (`*const FnTableEntry`).
-    pub fn_table: *const FnTableEntry,
-    /// Offset 56: `next_pow2(nfuncs) - 1` function-table index mask.
+    /// Offset 48: unified `#2680` atomic dispatch table base (`*const AtomicPtr<KernelFnRecord>`).
+    pub fn_table: *const AtomicPtr<KernelFnRecord>,
+    /// Offset 56: `fn_table.len() - 1` function-table index mask (power of two minus 1).
     pub fn_table_mask: u64,
     /// Offset 64: optional demand-paged access table (`null` when not demand-paged).
     pub pages: *const AtomicU8,
@@ -141,7 +412,9 @@ const _: () = {
     assert!(
         core::mem::offset_of!(KernelVmCtx, durable_shadow_base) == OFF_DURABLE_SHADOW_BASE as usize
     );
-    assert!(core::mem::size_of::<FnTableEntry>() == 16);
+    assert!(core::mem::size_of::<KernelFnRecord>() == 16);
+    assert!(core::mem::offset_of!(KernelFnRecord, type_id) == 0);
+    assert!(core::mem::offset_of!(KernelFnRecord, code_ptr) == 8);
 };
 
 impl KernelVmCtx {
@@ -206,6 +479,12 @@ pub enum BridgeCapOutcome {
     },
     /// Unwind this execution cleanly without trapping (`execve` image replacement).
     HostUnwind,
+    /// Decision 31 (#3155): invoke a §22 guest-JIT unit's entry trampoline directly on the active
+    /// native stack (same `vmctx`, same `KernelFiber`, same `setjmp` table, zero nested hardware
+    /// guard, zero lock held across the call). `tramp` is a valid `Entry` trampoline address
+    /// obtained from [`CompiledKernelModule::entry_trampoline_addr`] whose module outlives the
+    /// domain; `args_offset` is the first unit argument index inside `args` (`1` for `Jit.invoke`).
+    InvokeUnit { tramp: usize, args_offset: usize },
 }
 
 /// Result of [`CompiledKernelModule::run_entry_ex`], distinguishing normal return, trap, and
@@ -254,8 +533,9 @@ pub trait KernelBridge: Send + Sync {
     /// `memory.notify`: wake up to `count` waiters on `addr`.
     fn futex_notify(&self, addr: u64, count: u32) -> Result<i32, Trap>;
 
-    /// `thread.spawn`: start a concurrent OS thread running `func_idx(arg0, arg1)`.
-    fn thread_spawn(&self, func_idx: u32, arg0: i64, arg1: i64) -> Result<i32, Trap>;
+    /// `thread.spawn`: start a concurrent OS thread running `func_idx(arg0, arg1)` in module/unit
+    /// `unit_id` (`0` = base module, `>= 1` = §22 guest-JIT unit).
+    fn thread_spawn(&self, unit_id: u32, func_idx: u32, arg0: i64, arg1: i64) -> Result<i32, Trap>;
 
     /// `thread.join`: wait for `handle`; returns `(status, exit_val)` where `status` is `0` or
     /// `-EBADF`.
@@ -560,7 +840,7 @@ impl KernelMemory {
         code: *const u8,
         args: *const i64,
         results: *mut i64,
-        fn_table: *const FnTableEntry,
+        fn_table: *const AtomicPtr<KernelFnRecord>,
         vmctx: *mut KernelVmCtx,
     ) -> bool {
         mem::run_guarded_kernel(
@@ -1036,7 +1316,11 @@ impl std::error::Error for KernelCompileError {}
 /// Immutable finalized Cranelift native code artifact for `Engine::Cranelift`.
 pub struct CompiledKernelModule {
     _jit: crate::code_ranges::NewModule,
-    pub fn_table: Box<[FnTableEntry]>,
+    /// Immutable dispatch records for this module's own functions (`0..m.funcs.len()`).
+    pub own_records: Box<[KernelFnRecord]>,
+    /// Default immutable 8-byte atomic slot table (used when no per-domain `KernelFnTable` is
+    /// installed, zero allocation on the common path).
+    default_slots: Box<[AtomicPtr<KernelFnRecord>]>,
     pub fn_table_mask: u64,
     pub trampolines: Vec<*const u8>,
     pub func_arities: Vec<(u16, u8)>,
@@ -1049,6 +1333,8 @@ pub struct CompiledKernelModule {
     pub imports: Vec<Import>,
     pub impl_exports: Vec<ImplExport>,
     pub bound_mode: BoundMode,
+    /// Durable tainted function signatures populated by `temen-runtime` for durable modules.
+    pub tainted_sigs: Vec<temen_ir::FuncType>,
     /// Machine-code source ranges for DWARF/GDB registration (`#3203`), empty without `-g`.
     src_ranges: Vec<crate::SrcRange>,
     src_files: Vec<String>,
@@ -1056,7 +1342,9 @@ pub struct CompiledKernelModule {
     debug_types: Vec<temen_ir::TypeDef>,
 }
 
-// SAFETY: `JITModule`'s finalized code pages are immutable and executable from any OS thread.
+// SAFETY: `JITModule`'s finalized code pages are immutable and executable from any OS thread;
+// `default_slots` only point to `own_records` (pinned inside the `Box` for `self`'s lifetime) or
+// `&KERNEL_PADDING_RECORD`.
 unsafe impl Send for CompiledKernelModule {}
 unsafe impl Sync for CompiledKernelModule {}
 
@@ -1110,15 +1398,12 @@ impl CompiledKernelModule {
         Some(crate::gdb::GdbRegistration::register(elf))
     }
 
-    /// Check whether `func_idx` exists and matches canonical `TypeId::thread_entry()` or
-    /// `TypeId::fiber_entry()`.
+    /// Check whether `func_idx` exists and return its canonical structural [`TypeId`].
     #[inline]
     pub fn func_type_id(&self, func_idx: u32) -> Option<TypeId> {
-        let idx = func_idx as usize;
-        if idx >= self.func_arities.len() {
-            return None;
-        }
-        Some(TypeId(self.fn_table[idx].type_id))
+        self.own_records
+            .get(func_idx as usize)
+            .map(|r| TypeId(r.type_id))
     }
 
     /// Number of parameters declared by `func_idx`.
@@ -1127,6 +1412,19 @@ impl CompiledKernelModule {
         self.func_arities
             .get(func_idx as usize)
             .map(|&(p, _)| p as usize)
+    }
+
+    /// `(nparams, nresults)` of `funcs[0]` (entry function of a §22 guest-JIT unit).
+    #[inline]
+    pub fn entry_arity(&self) -> Option<(u16, u8)> {
+        self.func_arities.first().copied()
+    }
+
+    /// Raw entry trampoline address for `funcs[0]` (`0` if absent or non-scalar), for Decision 31
+    /// (`BridgeCapOutcome::InvokeUnit`) without requiring `unsafe` in `temen-runtime`.
+    #[inline]
+    pub fn entry_trampoline_addr(&self) -> usize {
+        self.trampolines.first().copied().map_or(0, |p| p as usize)
     }
 
     /// Execute `func_idx(args)` under the OS hardware guard (`SIGSEGV`/VEH) on the calling
@@ -1142,7 +1440,7 @@ impl CompiledKernelModule {
         carrier_tls: &mut i64,
         bridge: Arc<dyn KernelBridge>,
     ) -> Result<Vec<i64>, Trap> {
-        match self.run_entry_ex(
+        match self.run_entry_with_table(
             func_idx,
             args,
             memory,
@@ -1150,6 +1448,7 @@ impl CompiledKernelModule {
             fuel,
             carrier_tls,
             0,
+            None,
             bridge,
         ) {
             KernelRunOutcome::Returned(v) => Ok(v),
@@ -1158,8 +1457,7 @@ impl CompiledKernelModule {
         }
     }
 
-    /// Execute `func_idx(args)` under hardware guard recovery, distinguishing normal return,
-    /// trap, and clean `HostUnwind` (committed `execve`).
+    /// Execute `func_idx(args)` under hardware guard recovery using this module's default table.
     #[allow(clippy::too_many_arguments)]
     pub fn run_entry_ex(
         &self,
@@ -1170,6 +1468,34 @@ impl CompiledKernelModule {
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
         durable_shadow_base: u64,
+        bridge: Arc<dyn KernelBridge>,
+    ) -> KernelRunOutcome {
+        self.run_entry_with_table(
+            func_idx,
+            args,
+            memory,
+            domain_poll,
+            fuel,
+            carrier_tls,
+            durable_shadow_base,
+            None,
+            bridge,
+        )
+    }
+
+    /// Execute `func_idx(args)` under hardware guard recovery, optionally binding a per-domain
+    /// mutable [`KernelFnTable`] (for §22 `Jit.install`/`uninstall` + `ref.func` dispatch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_entry_with_table(
+        &self,
+        func_idx: u32,
+        args: &[i64],
+        memory: &KernelMemory,
+        domain_poll: &AtomicU64,
+        fuel: &mut FuelCell,
+        carrier_tls: &mut i64,
+        durable_shadow_base: u64,
+        fn_table: Option<&KernelFnTable>,
         bridge: Arc<dyn KernelBridge>,
     ) -> KernelRunOutcome {
         let idx = func_idx as usize;
@@ -1183,6 +1509,20 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return KernelRunOutcome::Trapped(Trap::IndirectCallType);
         }
+        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len) = match fn_table {
+            Some(ft) => (
+                ft.base_ptr(),
+                ft.mask(),
+                ft.base_module().trampolines.as_ptr(),
+                ft.base_module().trampolines.len(),
+            ),
+            None => (
+                self.default_slots.as_ptr(),
+                self.fn_table_mask,
+                self.trampolines.as_ptr(),
+                self.trampolines.len(),
+            ),
+        };
         let holder = KernelBridgeHolder { bridge };
         let mut setjmp_table = KernelSetJmpTable::new();
         let mut results = vec![0i64; usize::from(nresults)];
@@ -1193,8 +1533,8 @@ impl CompiledKernelModule {
             mem_base: memory.base(),
             mem_reserved: memory.reserved(),
             mem_mapped: memory.mapped_ptr(),
-            fn_table: self.fn_table.as_ptr(),
-            fn_table_mask: self.fn_table_mask,
+            fn_table: tbl_ptr,
+            fn_table_mask: tbl_mask,
             pages: core::ptr::null(),
             got: core::ptr::null(),
             trap_code: AtomicI64::new(0),
@@ -1203,8 +1543,8 @@ impl CompiledKernelModule {
             setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
             upcall_depth: core::sync::atomic::AtomicU32::new(0),
             durable_shadow_base,
-            trampolines: self.trampolines.as_ptr(),
-            trampolines_len: self.trampolines.len(),
+            trampolines: tramp_ptr,
+            trampolines_len: tramp_len,
         };
         let saved_fiber_depth = active_fiber_depth();
         let saved_running_depth = running_kfiber_depth();
@@ -1215,7 +1555,7 @@ impl CompiledKernelModule {
                 tramp,
                 args.as_ptr(),
                 results.as_mut_ptr(),
-                self.fn_table.as_ptr(),
+                tbl_ptr,
                 &mut vmctx as *mut KernelVmCtx,
             )
         };
@@ -1239,13 +1579,6 @@ impl CompiledKernelModule {
     /// Execute an animated/pure offer handler (`OFFER_TRANSPORT.md` / `#3201`) on the calling
     /// Carrier using the provider's `memory`, `domain_poll`, and `bridge` while keeping the
     /// caller's `fuel` (caller-pays).
-    ///
-    /// - When on an OS thread stack (`!in_kernel_fiber()`), pushes a nested hardware guard via
-    ///   [`Self::run_entry_ex`] (`#3167`) so a provider `MemoryFault` unwinds only the provider and
-    ///   returns `Err(Trap::MemoryFault)` without killing the caller.
-    /// - When inside a [`KernelFiber`] (`in_kernel_fiber()`), swaps the active Carrier guard's
-    ///   `[lo, hi)` fault range in place via `FaultRangeGuard` with **zero** nested `sigsetjmp`
-    ///   scopes (`#3158`), so the provider may suspend/park and migrate freely across Carriers.
     #[allow(clippy::too_many_arguments)]
     pub fn run_animated_entry(
         &self,
@@ -1258,8 +1591,35 @@ impl CompiledKernelModule {
         durable_shadow_base: u64,
         bridge: Arc<dyn KernelBridge>,
     ) -> Result<Vec<i64>, Trap> {
+        self.run_animated_entry_with_table(
+            func_idx,
+            args,
+            memory,
+            domain_poll,
+            fuel,
+            carrier_tls,
+            durable_shadow_base,
+            None,
+            bridge,
+        )
+    }
+
+    /// Animated offer handler entry with optional per-domain [`KernelFnTable`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_animated_entry_with_table(
+        &self,
+        func_idx: u32,
+        args: &[i64],
+        memory: &KernelMemory,
+        domain_poll: &AtomicU64,
+        fuel: &mut FuelCell,
+        carrier_tls: &mut i64,
+        durable_shadow_base: u64,
+        fn_table: Option<&KernelFnTable>,
+        bridge: Arc<dyn KernelBridge>,
+    ) -> Result<Vec<i64>, Trap> {
         if !in_kernel_fiber() {
-            return match self.run_entry_ex(
+            return match self.run_entry_with_table(
                 func_idx,
                 args,
                 memory,
@@ -1267,6 +1627,7 @@ impl CompiledKernelModule {
                 fuel,
                 carrier_tls,
                 durable_shadow_base,
+                fn_table,
                 bridge,
             ) {
                 KernelRunOutcome::Returned(v) => Ok(v),
@@ -1283,6 +1644,20 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return Err(Trap::IndirectCallType);
         }
+        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len) = match fn_table {
+            Some(ft) => (
+                ft.base_ptr(),
+                ft.mask(),
+                ft.base_module().trampolines.as_ptr(),
+                ft.base_module().trampolines.len(),
+            ),
+            None => (
+                self.default_slots.as_ptr(),
+                self.fn_table_mask,
+                self.trampolines.as_ptr(),
+                self.trampolines.len(),
+            ),
+        };
         let holder = KernelBridgeHolder { bridge };
         let mut setjmp_table = KernelSetJmpTable::new();
         let mut results = vec![0i64; usize::from(nresults)];
@@ -1293,8 +1668,8 @@ impl CompiledKernelModule {
             mem_base: memory.base(),
             mem_reserved: memory.reserved(),
             mem_mapped: memory.mapped_ptr(),
-            fn_table: self.fn_table.as_ptr(),
-            fn_table_mask: self.fn_table_mask,
+            fn_table: tbl_ptr,
+            fn_table_mask: tbl_mask,
             pages: core::ptr::null(),
             got: core::ptr::null(),
             trap_code: AtomicI64::new(0),
@@ -1303,8 +1678,8 @@ impl CompiledKernelModule {
             setjmp_table: (&mut setjmp_table as *mut KernelSetJmpTable) as *mut c_void,
             upcall_depth: core::sync::atomic::AtomicU32::new(0),
             durable_shadow_base,
-            trampolines: self.trampolines.as_ptr(),
-            trampolines_len: self.trampolines.len(),
+            trampolines: tramp_ptr,
+            trampolines_len: tramp_len,
         };
         let _fault_guard = mem::FaultRangeGuard::enter(&memory.window);
         // SAFETY: `tramp` has the `Entry` ABI; all pointers remain pinned for the duration of the
@@ -1317,7 +1692,7 @@ impl CompiledKernelModule {
                 args.as_ptr(),
                 results.as_mut_ptr(),
                 memory.base(),
-                self.fn_table.as_ptr() as *const c_void,
+                tbl_ptr as *const c_void,
                 (&mut vmctx as *mut KernelVmCtx) as *mut i64,
             );
         }
@@ -1340,10 +1715,10 @@ impl CompiledKernelModule {
         arg1: i64,
     ) -> Result<i64, Trap> {
         let idx = func_idx as usize;
-        if idx >= self.func_arities.len() {
+        if idx >= self.own_records.len() {
             return Err(Trap::IndirectCallType);
         }
-        let entry = &self.fn_table[idx];
+        let entry = &self.own_records[idx];
         if entry.type_id != TypeId::fiber_entry().0 {
             return Err(Trap::IndirectCallType);
         }
@@ -1585,6 +1960,7 @@ pub struct KernelFiber {
     setjmp_table: *mut KernelSetJmpTable,
     _memory: Arc<KernelMemory>,
     _module: Arc<CompiledKernelModule>,
+    _fn_table: Option<Arc<KernelFnTable>>,
     started: bool,
 }
 
@@ -1612,7 +1988,8 @@ impl Drop for KernelFiber {
 
 #[cfg(fiber_rt)]
 impl KernelFiber {
-    /// Create a fresh unstarted [`KernelFiber`] targeting `func_idx(arg0, first_resume_val)`.
+    /// Create a fresh unstarted [`KernelFiber`] targeting `func_idx(arg0, first_resume_val)` using
+    /// `module`'s default function table.
     #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         module: Arc<CompiledKernelModule>,
@@ -1623,12 +2000,52 @@ impl KernelFiber {
         durable_shadow_base: u64,
         bridge: Arc<dyn KernelBridge>,
     ) -> Result<KernelFiber, Trap> {
+        Self::try_new_with_table(
+            module,
+            func_idx,
+            arg0,
+            memory,
+            domain_poll,
+            durable_shadow_base,
+            None,
+            bridge,
+        )
+    }
+
+    /// Create a fresh unstarted [`KernelFiber`] targeting `module.funcs[func_idx]`, dispatching
+    /// indirect calls through `fn_table` when provided (supports fibers whose entry is an installed
+    /// §22 guest-JIT unit function).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_table(
+        module: Arc<CompiledKernelModule>,
+        func_idx: u32,
+        arg0: i64,
+        memory: Arc<KernelMemory>,
+        domain_poll: &AtomicU64,
+        durable_shadow_base: u64,
+        fn_table: Option<Arc<KernelFnTable>>,
+        bridge: Arc<dyn KernelBridge>,
+    ) -> Result<KernelFiber, Trap> {
         let idx = func_idx as usize;
-        if idx >= module.func_arities.len()
-            || module.fn_table[idx].type_id != TypeId::fiber_entry().0
+        if idx >= module.own_records.len()
+            || module.own_records[idx].type_id != TypeId::fiber_entry().0
         {
             return Err(Trap::IndirectCallType);
         }
+        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len) = match fn_table.as_deref() {
+            Some(ft) => (
+                ft.base_ptr(),
+                ft.mask(),
+                ft.base_module().trampolines.as_ptr(),
+                ft.base_module().trampolines.len(),
+            ),
+            None => (
+                module.default_slots.as_ptr(),
+                module.fn_table_mask,
+                module.trampolines.as_ptr(),
+                module.trampolines.len(),
+            ),
+        };
         let bridge_holder = Box::into_raw(Box::new(KernelBridgeHolder { bridge }));
         let setjmp_table = Box::into_raw(Box::new(KernelSetJmpTable::new()));
         let vmctx = Box::into_raw(Box::new(KernelVmCtx {
@@ -1638,8 +2055,8 @@ impl KernelFiber {
             mem_base: memory.base(),
             mem_reserved: memory.reserved(),
             mem_mapped: memory.mapped_ptr(),
-            fn_table: module.fn_table.as_ptr(),
-            fn_table_mask: module.fn_table_mask,
+            fn_table: tbl_ptr,
+            fn_table_mask: tbl_mask,
             pages: core::ptr::null(),
             got: core::ptr::null(),
             trap_code: AtomicI64::new(0),
@@ -1648,8 +2065,8 @@ impl KernelFiber {
             setjmp_table: setjmp_table as *mut c_void,
             upcall_depth: core::sync::atomic::AtomicU32::new(0),
             durable_shadow_base,
-            trampolines: module.trampolines.as_ptr(),
-            trampolines_len: module.trampolines.len(),
+            trampolines: tramp_ptr,
+            trampolines_len: tramp_len,
         }));
         let yield_slot = Box::into_raw(Box::new(FiberYieldSlot {
             kind: core::cell::Cell::new(YIELD_KIND_NONE),
@@ -1713,6 +2130,7 @@ impl KernelFiber {
             setjmp_table,
             _memory: memory,
             _module: module,
+            _fn_table: fn_table,
             started: false,
         })
     }
@@ -1817,6 +2235,20 @@ impl KernelFiber {
         Err(Trap::FiberFault)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_table(
+        _module: Arc<CompiledKernelModule>,
+        _func_idx: u32,
+        _arg0: i64,
+        _memory: Arc<KernelMemory>,
+        _domain_poll: &AtomicU64,
+        _durable_shadow_base: u64,
+        _fn_table: Option<Arc<KernelFnTable>>,
+        _bridge: Arc<dyn KernelBridge>,
+    ) -> Result<KernelFiber, Trap> {
+        Err(Trap::FiberFault)
+    }
+
     pub fn resume(
         &mut self,
         _val: i64,
@@ -1860,7 +2292,8 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
         bridge_of(ctx).on_upcall_finished();
         return;
     }
-    let entry = *ctx.fn_table.add(idx);
+    let rec_ptr = (*ctx.fn_table.add(idx)).load(Ordering::Acquire);
+    let entry = *rec_ptr;
     let tramp = *ctx.trampolines.add(idx);
     if entry.code_ptr.is_null() || tramp.is_null() || entry.type_id != want_ty {
         bridge_of(ctx).on_upcall_finished();
@@ -1941,12 +2374,14 @@ unsafe extern "C" fn krt_futex_notify(vmctx: *mut KernelVmCtx, addr: u64, count:
 
 unsafe extern "C" fn krt_thread_spawn(
     vmctx: *mut KernelVmCtx,
-    func_idx: u32,
+    target: u64,
     arg0: i64,
     arg1: i64,
 ) -> i32 {
     let ctx = &*vmctx;
-    match bridge_of(ctx).thread_spawn(func_idx, arg0, arg1) {
+    let unit_id = (target >> 32) as u32;
+    let func_idx = target as u32;
+    match bridge_of(ctx).thread_spawn(unit_id, func_idx, arg0, arg1) {
         Ok(h) => h,
         Err(t) => {
             ctx.raise_trap(t);
@@ -2045,12 +2480,37 @@ unsafe extern "C" fn krt_cap_call(
         core::slice::from_raw_parts_mut(buf, nresults)
     };
     loop {
-        let fuel = &mut *ctx.fuel;
-        let depth = ctx.upcall_depth.load(Ordering::Relaxed);
-        match bridge_of(ctx).cap_call(handle, type_id, op, args, res, depth, fuel) {
+        let outcome = {
+            let fuel = &mut *ctx.fuel;
+            let depth = ctx.upcall_depth.load(Ordering::Relaxed);
+            bridge_of(ctx).cap_call(handle, type_id, op, args, res, depth, fuel)
+        };
+        match outcome {
             Ok(BridgeCapOutcome::Ready) => break,
             Ok(BridgeCapOutcome::HostUnwind) => {
                 ctx.raise_host_unwind();
+                break;
+            }
+            Ok(BridgeCapOutcome::InvokeUnit { tramp, args_offset }) => {
+                if tramp == 0 || args_offset > args.len() {
+                    ctx.raise_trap(Trap::CapFault);
+                    break;
+                }
+                let unit_args = &args[args_offset..];
+                let f: unsafe extern "C" fn(
+                    *const i64,
+                    *mut i64,
+                    *mut u8,
+                    *const c_void,
+                    *mut i64,
+                ) = core::mem::transmute(tramp);
+                f(
+                    unit_args.as_ptr(),
+                    buf,
+                    ctx.mem_base,
+                    ctx.fn_table as *const c_void,
+                    vmctx as *mut i64,
+                );
                 break;
             }
             Ok(BridgeCapOutcome::Interrupted { upcall, restart }) => {
@@ -2450,6 +2910,20 @@ pub fn compile_kernel_module(
     m: &IrModule,
     bound_mode: BoundMode,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
+    compile_kernel_unit(m, bound_mode, 0, None)
+}
+
+/// Compile a verified base module (`unit_id == 0`) or §22 guest-JIT unit (`unit_id >= 1`) into a
+/// [`CompiledKernelModule`], validating every function fail-closed through `validate::define_checked`.
+///
+/// When `ref_func_slots` is `Some`, `Inst::RefFunc { func }` lowers to `ref_func_slots[func]`
+/// (the unit's reserved slots in the domain's [`KernelFnTable`], DESIGN.md §22 "Unit-own funcrefs").
+pub fn compile_kernel_unit(
+    m: &IrModule,
+    bound_mode: BoundMode,
+    unit_id: u32,
+    ref_func_slots: Option<&[u32]>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("is_pic", "false")
@@ -2526,7 +3000,7 @@ pub fn compile_kernel_module(
             &[I32],
         )?,
         futex_notify: decl_host(&mut jit, "krt_futex_notify", &[I64, I64, I32], &[I32])?,
-        thread_spawn: decl_host(&mut jit, "krt_thread_spawn", &[I64, I32, I64, I64], &[I32])?,
+        thread_spawn: decl_host(&mut jit, "krt_thread_spawn", &[I64, I64, I64, I64], &[I32])?,
         thread_join: decl_host(&mut jit, "krt_thread_join", &[I64, I32, I64], &[I64])?,
         fiber_new: decl_host(&mut jit, "krt_fiber_new", &[I64, I32, I64], &[I64])?,
         fiber_resume: decl_host(
@@ -2670,6 +3144,8 @@ pub fn compile_kernel_module(
             &local_thunks,
             bound_mode,
             baked_reserved,
+            unit_id,
+            ref_func_slots,
             srcloc_map.as_ref(),
             &mut ctx.func,
             &mut fb_ctx,
@@ -2820,20 +3296,21 @@ pub fn compile_kernel_module(
     };
 
     let fn_table_mask = (table_len - 1) as u64;
-    let mut fn_table = Vec::with_capacity(table_len);
-    for idx in 0..table_len {
-        if idx < m.funcs.len() {
-            fn_table.push(FnTableEntry {
-                code_ptr: jit.get_finalized_function(func_ids[idx]),
-                type_id: type_ids[idx].0,
+    let own_records: Box<[KernelFnRecord]> = (0..m.funcs.len())
+        .map(|idx| KernelFnRecord {
+            type_id: type_ids[idx].0,
+            code_ptr: jit.get_finalized_function(func_ids[idx]),
+        })
+        .collect();
+    let pad_ptr = &KERNEL_PADDING_RECORD as *const KernelFnRecord as *mut KernelFnRecord;
+    let default_slots: Box<[AtomicPtr<KernelFnRecord>]> = (0..table_len)
+        .map(|idx| {
+            let p = own_records.get(idx).map_or(pad_ptr, |r| {
+                r as *const KernelFnRecord as *mut KernelFnRecord
             });
-        } else {
-            fn_table.push(FnTableEntry {
-                code_ptr: core::ptr::null(),
-                type_id: 0,
-            });
-        }
-    }
+            AtomicPtr::new(p)
+        })
+        .collect();
     let trampolines: Vec<*const u8> = tramp_ids
         .iter()
         .map(|id| id.map_or(core::ptr::null(), |tid| jit.get_finalized_function(tid)))
@@ -2851,7 +3328,8 @@ pub fn compile_kernel_module(
 
     Ok(CompiledKernelModule {
         _jit: jit,
-        fn_table: fn_table.into_boxed_slice(),
+        own_records,
+        default_slots,
         fn_table_mask,
         trampolines,
         func_arities,
@@ -2863,6 +3341,7 @@ pub fn compile_kernel_module(
         imports: m.imports.clone(),
         impl_exports: m.impl_exports.clone(),
         bound_mode,
+        tainted_sigs: Vec::new(),
         src_ranges,
         src_files,
         func_names,
@@ -2983,6 +3462,8 @@ struct LowerCtx<'a> {
     thunks: &'a LocalThunks,
     bound_mode: BoundMode,
     baked_reserved: u64,
+    unit_id: u32,
+    ref_func_slots: Option<&'a [u32]>,
     vmctx: Variable,
     mem_base: Variable,
     mem_guard: Variable,
@@ -3041,6 +3522,8 @@ fn lower_func(
     thunks: &LocalThunks,
     bound_mode: BoundMode,
     baked_reserved: u64,
+    unit_id: u32,
+    ref_func_slots: Option<&[u32]>,
     srclocs: Option<&std::collections::HashMap<(u32, u32, u32), u32>>,
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
@@ -3176,6 +3659,8 @@ fn lower_func(
         thunks,
         bound_mode,
         baked_reserved,
+        unit_id,
+        ref_func_slots,
         vmctx: vmctx_var,
         mem_base: mem_base_var,
         mem_guard: mem_guard_var,
@@ -3716,7 +4201,13 @@ fn lower_inst(
         Inst::ConstI64(c) => vec![b.ins().iconst(I64, *c)],
         Inst::ConstF32(bits) => vec![b.ins().f32const(f32::from_bits(*bits))],
         Inst::ConstF64(bits) => vec![b.ins().f64const(f64::from_bits(*bits))],
-        Inst::RefFunc { func } => vec![b.ins().iconst(I32, i64::from(*func))],
+        Inst::RefFunc { func } => {
+            let slot = lctx
+                .ref_func_slots
+                .and_then(|slots| slots.get(*func as usize).copied())
+                .unwrap_or(*func);
+            vec![b.ins().iconst(I32, i64::from(slot))]
+        }
 
         Inst::IntBin { ty, op, a, b: rhs } => {
             vec![lower_int_bin(b, lctx, *ty, *op, v(*a), v(*rhs))]
@@ -4044,10 +4535,12 @@ fn lower_inst(
         // ---- Threads & fibers ----
         Inst::ThreadSpawn { func, arg0, arg1 } => {
             let vm = b.use_var(lctx.vmctx);
-            let fidx = b.ins().iconst(I32, i64::from(*func));
-            let call = b
-                .ins()
-                .call(lctx.thunks.thread_spawn, &[vm, fidx, v(*arg0), v(*arg1)]);
+            let target = (u64::from(lctx.unit_id) << 32) | u64::from(*func);
+            let target_v = b.ins().iconst(I64, target as i64);
+            let call = b.ins().call(
+                lctx.thunks.thread_spawn,
+                &[vm, target_v, v(*arg0), v(*arg1)],
+            );
             let res = b.inst_results(call)[0];
             emit_check_trap(b, lctx);
             vec![res]
@@ -4817,9 +5310,13 @@ fn emit_indirect_resolve(
         .load(I64, MemFlags::trusted(), vm, OFF_FN_TABLE_MASK);
     let idx64 = b.ins().uextend(I64, idx);
     let slot = b.ins().band(idx64, mask);
-    let byte_off = b.ins().ishl_imm(slot, 4); // size_of::<FnTableEntry>() == 16
-    let entry_ptr = b.ins().iadd(tbl, byte_off);
-    let got_tid = b.ins().load(I64, MemFlags::trusted(), entry_ptr, 8);
+    // `#2680`: each slot holds an `AtomicPtr<KernelFnRecord>` (8 bytes). One load gives an
+    // immutable record pointer so `type_id` (+0) and `code_ptr` (+8) always agree under concurrent
+    // `Jit.install` / `Jit.uninstall`.
+    let byte_off = b.ins().imul_imm(slot, 8);
+    let slot_ptr = b.ins().iadd(tbl, byte_off);
+    let rec_ptr = b.ins().load(I64, MemFlags::trusted(), slot_ptr, 0);
+    let got_tid = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 0);
     let want_tid = b.ins().iconst(I64, TypeId::of_func_type(ft).0 as i64);
     let ok = b.ins().icmp(IntCC::Equal, got_tid, want_tid);
     let good_blk = b.create_block();
@@ -4832,7 +5329,7 @@ fn emit_indirect_resolve(
     b.ins().jump(lctx.trap_blk, &[BlockArg::Value(tc)]);
 
     b.switch_to_block(good_blk);
-    let code_ptr = b.ins().load(I64, MemFlags::trusted(), entry_ptr, 0);
+    let code_ptr = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 8);
     let mut sig = Signature::new(CallConv::Tail);
     sig.params.push(AbiParam::new(I64));
     for &p in &ft.params {
@@ -5005,7 +5502,13 @@ mod tests {
         fn futex_notify(&self, _addr: u64, _count: u32) -> Result<i32, Trap> {
             Err(Trap::MemoryFault)
         }
-        fn thread_spawn(&self, _func_idx: u32, _arg0: i64, _arg1: i64) -> Result<i32, Trap> {
+        fn thread_spawn(
+            &self,
+            _unit_id: u32,
+            _func_idx: u32,
+            _arg0: i64,
+            _arg1: i64,
+        ) -> Result<i32, Trap> {
             Err(Trap::ThreadFault)
         }
         fn thread_join(&self, _handle: i32, _fuel: &mut FuelCell) -> Result<(i64, i64), Trap> {

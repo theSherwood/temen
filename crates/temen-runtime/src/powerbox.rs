@@ -27,6 +27,10 @@ use temen_kernel::{
 use crate::driver::{
     run_inline_func, spawn_child_domain, DomainImage, DomainWorld, InlineOutcome, InlineParkKind,
 };
+use crate::jit::{
+    compile_unit_for_engine, unit_uses_ref_func, validate_and_link_unit, write_data_image,
+    JitDurableMode, JitGrantConfig, RuntimeJitUnit,
+};
 use crate::mem::BytecodeMem;
 #[cfg(not(target_family = "wasm"))]
 use crate::region::BlockingJob;
@@ -47,6 +51,13 @@ const IFACE_ID_BASE: u32 = 1000;
 /// `ServeReply`, `FutexEq`, `BlockingJob`, `Pipe`) so they cannot collide with embedder
 /// `CapHandler` `WaitableId`s.
 const RUNTIME_WAITABLE_BASE: u64 = 1u64 << 62;
+
+/// Outcome of [`dispatch_cap_call`]: either a standard [`CapResult`] or Decision 31 (`#3155`)
+/// direct invocation of a compiled §22 guest-JIT unit on the active Context / Carrier stack.
+pub(crate) enum DispatchOutcome {
+    Result(CapResult),
+    InvokeJitUnit(Arc<RuntimeJitUnit>),
+}
 
 /// Concurrency admission policy for an animated library offer (`OFFER_TRANSPORT.md`, D58/7.4).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,6 +103,8 @@ pub enum GrantKind {
     FreezeAuthority,
     /// Test-only offloaded blocking capability (`cap_id::BLOCKING`, explicitly non-durable).
     Blocking(Arc<BlockingState>),
+    /// §22 Guest-JIT capability (`cap_id::JIT`, opt-in).
+    Jit(JitGrantConfig),
     /// Stateless pure guest offer (`OFFER_TRANSPORT.md` row 1): fresh empty world per call.
     PureOffer { engine: Engine, export_idx: u32 },
     /// Stateful animated library offer (`OFFER_TRANSPORT.md` row 2): persistent `DomainWorld`,
@@ -174,6 +187,16 @@ pub enum CapKind {
     },
     FreezeAuthority,
     Blocking(Arc<BlockingState>),
+    Jit {
+        /// Index into this domain's `DomainJitState::tables` (`u32::MAX` while staged before
+        /// `DomainWorld` binds the table to the domain's memory size).
+        table_idx: u32,
+        config: JitGrantConfig,
+    },
+    JitCode {
+        table_idx: u32,
+        unit_idx: u32,
+    },
     PipeEnd {
         pipe: Arc<PipeState>,
         is_write: bool,
@@ -698,6 +721,28 @@ impl Powerbox {
                     }
                 }
             }
+            // 4. Built-in §22 `Jit` named imports (`vm_jit_*`).
+            if bound.is_none() {
+                let jit_op = match im.name.as_str() {
+                    "vm_jit_compile" => Some(0u32),
+                    "vm_jit_invoke2" => Some(1u32),
+                    "vm_jit_release" => Some(2u32),
+                    "vm_jit_install" => Some(3u32),
+                    "vm_jit_uninstall" => Some(4u32),
+                    "vm_jit_compile_linked" => Some(5u32),
+                    "vm_jit_unit_info" => Some(6u32),
+                    _ => None,
+                };
+                if let Some(op_idx) = jit_op {
+                    if let Some((h, _)) = self
+                        .caps
+                        .iter_live()
+                        .find(|(_, e)| matches!(e.kind, CapKind::Jit { .. }))
+                    {
+                        bound = Some((h, vec![op_idx]));
+                    }
+                }
+            }
             if let Some(b) = bound {
                 self.import_bindings[i] = Some(b);
             } else if im.mode == ImportMode::Required {
@@ -745,6 +790,9 @@ impl Powerbox {
         let mut pairs: Vec<(i32, i32)> = Vec::new();
         let mut remap: HashMap<i32, i32> = HashMap::new();
         for (old_h, entry) in self.caps.iter_live() {
+            if matches!(entry.kind, CapKind::JitCode { .. }) {
+                continue;
+            }
             let carry = match keep_handles {
                 None => true,
                 Some(keeps) => {
@@ -759,7 +807,14 @@ impl Powerbox {
             if !carry {
                 continue;
             }
-            if let Ok(new_h) = next.caps.issue(entry.clone()) {
+            let mut cloned = entry.clone();
+            if let CapKind::Jit {
+                ref mut table_idx, ..
+            } = cloned.kind
+            {
+                *table_idx = u32::MAX;
+            }
+            if let Ok(new_h) = next.caps.issue(cloned) {
                 next.active = true;
                 remap.insert(old_h, new_h);
                 pairs.push((old_h, new_h));
@@ -947,6 +1002,14 @@ pub(crate) fn materialize_grant(
             label,
             kind: CapKind::Blocking(Arc::clone(st)),
         }),
+        GrantKind::Jit(cfg) => Ok(CapEntry {
+            type_id: cap_id::JIT,
+            label,
+            kind: CapKind::Jit {
+                table_idx: u32::MAX,
+                config: *cfg,
+            },
+        }),
         GrantKind::Host {
             type_id,
             inner_handle,
@@ -1091,14 +1154,15 @@ pub(crate) fn dispatch_cap_call(
     type_id: u32,
     op: u32,
     args: &[i64],
+    nresults: u8,
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
-) -> CapResult {
+) -> DispatchOutcome {
     // 0. Embedder-owned external powerbox bridge (`temen-run` Stage 2e cutover).
     if world.caps.handles_external_powerbox() && !(type_id == CAP_SELF_TYPE_ID && op == 13) {
         let mem_arc = world.guest_mem_arc();
-        return world.caps.call_ex(
+        return DispatchOutcome::Result(world.caps.call_ex(
             world.domain.id,
             ctx,
             handle,
@@ -1106,19 +1170,19 @@ pub(crate) fn dispatch_cap_call(
             op,
             args,
             mem_arc.as_deref(),
-        );
+        ));
     }
 
     // 1. Reflection & self-service (`CAP_SELF_TYPE_ID`).
     if type_id == CAP_SELF_TYPE_ID {
-        return CapResult::Kernel(dispatch_self(
+        return DispatchOutcome::Result(CapResult::Kernel(dispatch_self(
             world, carrier_id, ctx, op, args, fuel, tls, parallel,
-        ));
+        )));
     }
 
     // 2. Runtime rebind (`Inst::ImportAttach`).
     if type_id == CAP_IMPORT_ATTACH_TYPE_ID {
-        return CapResult::Kernel(dispatch_import_attach(world, op, args));
+        return DispatchOutcome::Result(CapResult::Kernel(dispatch_import_attach(world, op, args)));
     }
 
     // 3. Bound import call (`Inst::CallImport` / `Inst::CallSym`).
@@ -1137,7 +1201,7 @@ pub(crate) fn dispatch_cap_call(
                 })
         };
         let Some((bound_handle, entry, mapped_op)) = binding else {
-            return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
+            return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
         };
         return dispatch_powerbox_entry(
             world,
@@ -1148,6 +1212,7 @@ pub(crate) fn dispatch_cap_call(
             &entry,
             mapped_op,
             args,
+            nresults,
             fuel,
             tls,
             parallel,
@@ -1160,7 +1225,7 @@ pub(crate) fn dispatch_cap_call(
         let op_idx = (op >> 16) as usize;
         let eng = world.engine();
         let Some(req_ops) = eng.interface_named_ops(ty_idx) else {
-            return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
+            return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
         };
         let resolved = {
             let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -1174,11 +1239,16 @@ pub(crate) fn dispatch_cap_call(
             }
         };
         let Some((entry, mapped_op)) = resolved else {
-            return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
+            return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
         };
-        return invoke_offer_entry(
+        return DispatchOutcome::Result(invoke_offer_entry(
             world, carrier_id, ctx, kind, &entry, mapped_op, args, fuel, tls, parallel,
-        );
+        ));
+    }
+
+    // `JitCode` tokens have no callable ops; they are passed to `cap_id::JIT` (`invoke`/`release`/`install`).
+    if type_id == cap_id::JIT_CODE {
+        return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
     }
 
     // 5. Powerbox lookup for explicit `call.cap` handles.
@@ -1196,13 +1266,18 @@ pub(crate) fn dispatch_cap_call(
     match lookup {
         (_, Named::Live(_), Some(entry)) => {
             if entry.type_id != type_id {
-                return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::CapFault,
+                )));
             }
             dispatch_powerbox_entry(
-                world, carrier_id, ctx, kind, handle, &entry, op, args, fuel, tls, parallel,
+                world, carrier_id, ctx, kind, handle, &entry, op, args, nresults, fuel, tls,
+                parallel,
             )
         }
-        (_, Named::Spent, _) => CapResult::Kernel(CapOutcome::Ready(vec![errno::EBADF])),
+        (_, Named::Spent, _) => {
+            DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![errno::EBADF])))
+        }
         (active, Named::Forged, _) => {
             let is_builtin = matches!(
                 type_id,
@@ -1213,14 +1288,18 @@ pub(crate) fn dispatch_cap_call(
                     | cap_id::SHARED_REGION
                     | cap_id::FREEZE_AUTHORITY
                     | cap_id::BLOCKING
+                    | cap_id::JIT
+                    | cap_id::JIT_CODE
             );
             if active && is_builtin {
-                return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::CapFault,
+                )));
             }
             // Fall through to embedder-provided `RunConfig::caps` (preserves all direct-CapHandler
             // tests and custom host capabilities).
             let mem_arc = world.guest_mem_arc();
-            world.caps.call_ex(
+            DispatchOutcome::Result(world.caps.call_ex(
                 world.domain.id,
                 ctx,
                 handle,
@@ -1228,9 +1307,9 @@ pub(crate) fn dispatch_cap_call(
                 op,
                 args,
                 mem_arc.as_deref(),
-            )
+            ))
         }
-        _ => CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)),
+        _ => DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault))),
     }
 }
 
@@ -1685,38 +1764,55 @@ fn dispatch_powerbox_entry(
     entry: &CapEntry,
     op: u32,
     args: &[i64],
+    nresults: u8,
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
-) -> CapResult {
+) -> DispatchOutcome {
     match &entry.kind {
-        CapKind::Instantiator => CapResult::Kernel(dispatch_instantiator(world, op, args)),
-        CapKind::ModuleLoader => CapResult::Kernel(dispatch_module_loader(world, op, args)),
-        CapKind::Module(engine) => CapResult::Kernel(dispatch_module_cap(engine, op)),
-        CapKind::Budget(bid) => CapResult::Kernel(dispatch_budget(world, handle, *bid, op, args)),
-        CapKind::AddressSpace { base, size } => {
-            CapResult::Kernel(dispatch_address_space(world, *base, *size, op, args))
+        CapKind::Instantiator => {
+            DispatchOutcome::Result(CapResult::Kernel(dispatch_instantiator(world, op, args)))
         }
-        CapKind::SharedRegion(reg) => {
-            CapResult::Kernel(dispatch_shared_region(world, handle, reg, op, args))
+        CapKind::ModuleLoader => {
+            DispatchOutcome::Result(CapResult::Kernel(dispatch_module_loader(world, op, args)))
         }
-        CapKind::RegionPost { region, off, badge } => CapResult::Kernel(dispatch_region_post(
-            world, handle, region, *off, *badge, op,
+        CapKind::Module(engine) => {
+            DispatchOutcome::Result(CapResult::Kernel(dispatch_module_cap(engine, op)))
+        }
+        CapKind::Budget(bid) => DispatchOutcome::Result(CapResult::Kernel(dispatch_budget(
+            world, handle, *bid, op, args,
+        ))),
+        CapKind::AddressSpace { base, size } => DispatchOutcome::Result(CapResult::Kernel(
+            dispatch_address_space(world, *base, *size, op, args),
         )),
-        CapKind::FreezeAuthority => CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL])),
-        CapKind::Blocking(st) => {
-            CapResult::Kernel(dispatch_blocking(world, ctx, handle, st, op, args))
+        CapKind::SharedRegion(reg) => DispatchOutcome::Result(CapResult::Kernel(
+            dispatch_shared_region(world, handle, reg, op, args),
+        )),
+        CapKind::RegionPost { region, off, badge } => DispatchOutcome::Result(CapResult::Kernel(
+            dispatch_region_post(world, handle, region, *off, *badge, op),
+        )),
+        CapKind::FreezeAuthority => {
+            DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL])))
         }
-        CapKind::PipeEnd { pipe, is_write } => {
-            CapResult::Kernel(dispatch_pipe_end(world, handle, pipe, *is_write, op, args))
+        CapKind::Blocking(st) => DispatchOutcome::Result(CapResult::Kernel(dispatch_blocking(
+            world, ctx, handle, st, op, args,
+        ))),
+        CapKind::Jit { table_idx, .. } => {
+            dispatch_jit_cap(world, *table_idx as usize, op, args, nresults)
         }
+        CapKind::JitCode { .. } => {
+            DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)))
+        }
+        CapKind::PipeEnd { pipe, is_write } => DispatchOutcome::Result(CapResult::Kernel(
+            dispatch_pipe_end(world, handle, pipe, *is_write, op, args),
+        )),
         CapKind::Host {
             type_id,
             inner_handle,
             ..
         } => {
             let mem_arc = world.guest_mem_arc();
-            world.caps.call_ex(
+            DispatchOutcome::Result(world.caps.call_ex(
                 world.domain.id,
                 ctx,
                 *inner_handle,
@@ -1724,13 +1820,353 @@ fn dispatch_powerbox_entry(
                 op,
                 args,
                 mem_arc.as_deref(),
-            )
+            ))
         }
         CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
-            invoke_offer_entry(
+            DispatchOutcome::Result(invoke_offer_entry(
                 world, carrier_id, ctx, kind, entry, op, args, fuel, tls, parallel,
-            )
+            ))
         }
+    }
+}
+
+// ---- §22 Guest-JIT capability dispatch (`cap_id::JIT` = 11, `cap_id::JIT_CODE` = 12) ----------
+
+fn read_guest_slice(mem: Option<&dyn GuestMem>, ptr: u64, len: u64) -> Result<Vec<u8>, i64> {
+    if len == 0 {
+        if let Some(m) = mem {
+            let mut empty = [];
+            m.read_bytes(ptr, &mut empty).map_err(|_| errno::EFAULT)?;
+        }
+        return Ok(Vec::new());
+    }
+    let Some(m) = mem else {
+        return Err(errno::EFAULT);
+    };
+    let end = ptr.checked_add(len).ok_or(errno::EFAULT)?;
+    if end > m.window_size() {
+        return Err(errno::EFAULT);
+    }
+    let mut buf = vec![0u8; len as usize];
+    m.read_bytes(ptr, &mut buf).map_err(|_| errno::EFAULT)?;
+    Ok(buf)
+}
+
+fn dispatch_jit_cap(
+    world: &Arc<DomainWorld>,
+    table_idx: usize,
+    op: u32,
+    args: &[i64],
+    nresults: u8,
+) -> DispatchOutcome {
+    let arg = |i: usize| *args.get(i).unwrap_or(&0) as u64;
+    match op {
+        // op 0: `compile(ir_ptr, ir_len) -> code_h | -errno`
+        0 => DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![
+            jit_compile_impl(world, table_idx, arg(0), arg(1), 0, 0, false),
+        ]))),
+
+        // op 1: `invoke(code_h, args...) -> results...` (Decision 31 #3155)
+        1 => {
+            let Some(&raw_code_h) = args.first() else {
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::CapFault,
+                )));
+            };
+            let code_h = raw_code_h as i32;
+            let unit_idx = {
+                let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+                match pb.caps.get_live(code_h) {
+                    Some((
+                        _,
+                        CapEntry {
+                            kind:
+                                CapKind::JitCode {
+                                    table_idx: code_tbl,
+                                    unit_idx,
+                                },
+                            ..
+                        },
+                    )) if (*code_tbl as usize) == table_idx => *unit_idx,
+                    _ => {
+                        return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                            Trap::CapFault,
+                        )));
+                    }
+                }
+            };
+            let unit = {
+                let jit = world.jit.lock().unwrap_or_else(|e| e.into_inner());
+                jit.tables
+                    .get(table_idx)
+                    .and_then(|t| t.units.get(unit_idx as usize))
+                    .cloned()
+            };
+            let Some(unit) = unit else {
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::CapFault,
+                )));
+            };
+            let (nparams, unit_nresults) = unit.code.entry_arity();
+            if args.len() != 1 + (nparams as usize) || nresults != unit_nresults {
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::CapFault,
+                )));
+            }
+            DispatchOutcome::InvokeJitUnit(unit)
+        }
+
+        // op 2: `release(code_h) -> 0 | -EINVAL` (revokes handle; live frames keep code alive)
+        2 => {
+            let Some(&raw_code_h) = args.first() else {
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![
+                    errno::EINVAL,
+                ])));
+            };
+            let code_h = raw_code_h as i32;
+            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let ok = match pb.caps.name(code_h) {
+                Named::Live(slot) => match pb.caps.get(slot).map(|e| &e.kind) {
+                    Some(CapKind::JitCode {
+                        table_idx: code_tbl,
+                        ..
+                    }) if (*code_tbl as usize) == table_idx => {
+                        pb.caps.retire(slot);
+                        true
+                    }
+                    _ => false,
+                },
+                Named::Spent | Named::Forged => false,
+            };
+            let res = if ok { 0 } else { errno::EINVAL };
+            DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![res])))
+        }
+
+        // op 3: `install(code_h) -> slot | -ENOSPC`
+        3 => {
+            let Some(&raw_code_h) = args.first() else {
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::CapFault,
+                )));
+            };
+            let code_h = raw_code_h as i32;
+            let unit_idx = {
+                let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+                match pb.caps.get_live(code_h) {
+                    Some((
+                        _,
+                        CapEntry {
+                            kind:
+                                CapKind::JitCode {
+                                    table_idx: code_tbl,
+                                    unit_idx,
+                                },
+                            ..
+                        },
+                    )) if (*code_tbl as usize) == table_idx => *unit_idx,
+                    _ => {
+                        return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                            Trap::CapFault,
+                        )));
+                    }
+                }
+            };
+            let mut jit = world.jit.lock().unwrap_or_else(|e| e.into_inner());
+            let res = match jit.install_unit(table_idx, unit_idx) {
+                Some(slot) => i64::from(slot),
+                None => errno::ENOSPC,
+            };
+            DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![res])))
+        }
+
+        // op 4: `uninstall(slot) -> 0 | -EINVAL`
+        4 => {
+            let slot_raw = *args.first().unwrap_or(&-1);
+            let res = if slot_raw < 0 || slot_raw > i64::from(u32::MAX) {
+                errno::EINVAL
+            } else {
+                let mut jit = world.jit.lock().unwrap_or_else(|e| e.into_inner());
+                if jit.uninstall_slot(table_idx, slot_raw as u32) {
+                    0
+                } else {
+                    errno::EINVAL
+                }
+            };
+            DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![res])))
+        }
+
+        // op 5: `compile_linked(ir_ptr, ir_len, sym_ptr, sym_len) -> code_h | -errno`
+        5 => DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![
+            jit_compile_impl(world, table_idx, arg(0), arg(1), arg(2), arg(3), true),
+        ]))),
+
+        // op 6: `unit_info(ir_ptr, ir_len, buf_ptr, buf_cap) -> len | -errno`
+        6 => {
+            let mem_arc = world.guest_mem_arc();
+            let ir = match read_guest_slice(mem_arc.as_deref(), arg(0), arg(1)) {
+                Ok(b) => b,
+                Err(e) => {
+                    return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![e])));
+                }
+            };
+            let Ok(info) = temen_encode::unit_info(&ir) else {
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![
+                    errno::EINVAL,
+                ])));
+            };
+            let buf_ptr = arg(2);
+            let buf_cap = arg(3);
+            if (info.len() as u64) <= buf_cap {
+                let Some(ref m) = mem_arc else {
+                    return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![
+                        errno::EFAULT,
+                    ])));
+                };
+                if m.write_bytes(buf_ptr, &info).is_err() {
+                    return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![
+                        errno::EFAULT,
+                    ])));
+                }
+            }
+            DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(
+                vec![info.len() as i64],
+            )))
+        }
+
+        _ => DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault))),
+    }
+}
+
+fn jit_compile_impl(
+    world: &Arc<DomainWorld>,
+    table_idx: usize,
+    ir_ptr: u64,
+    ir_len: u64,
+    sym_ptr: u64,
+    sym_len: u64,
+    linked: bool,
+) -> i64 {
+    let mem_arc = world.guest_mem_arc();
+    let window_size = mem_arc.as_deref().map_or(0, |m| m.window_size());
+    if ir_len > 0 && ir_ptr.checked_add(ir_len).is_none_or(|e| e > window_size) {
+        return errno::EFAULT;
+    }
+    if linked && sym_len > 0 && sym_ptr.checked_add(sym_len).is_none_or(|e| e > window_size) {
+        return errno::EFAULT;
+    }
+
+    let domain_is_durable = world.domain.shadow_arena().is_some();
+
+    // Check & charge attempt byte quota before allocating host buffers (Invariant 3).
+    let (mem_log2, durable_mode) = {
+        let mut jit = world.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tbl) = jit.tables.get_mut(table_idx) else {
+            return errno::EINVAL;
+        };
+        if domain_is_durable && tbl.durable_mode == JitDurableMode::Disabled {
+            return errno::EINVAL;
+        }
+        let attempt_bytes = if linked {
+            ir_len.saturating_add(sym_len)
+        } else {
+            ir_len
+        };
+        if tbl.units_left == 0 || attempt_bytes > tbl.bytes_left {
+            return errno::ENOMEM;
+        }
+        tbl.bytes_left -= ir_len;
+        (tbl.mem_log2, tbl.durable_mode)
+    };
+
+    let ir = match read_guest_slice(mem_arc.as_deref(), ir_ptr, ir_len) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let sym = if linked {
+        match read_guest_slice(mem_arc.as_deref(), sym_ptr, sym_len) {
+            Ok(b) => b,
+            Err(e) => return e,
+        }
+    } else {
+        Vec::new()
+    };
+
+    let engine = world.engine();
+    let (module, data) = match validate_and_link_unit(
+        &ir,
+        mem_log2,
+        &sym,
+        domain_is_durable,
+        durable_mode,
+        engine.tainted_sigs(),
+    ) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+
+    let uses_ref = unit_uses_ref_func(&module.funcs);
+    let unit_ir = temen_encode::encode_module(&module);
+
+    let unit_idx = {
+        let mut jit = world.jit.lock().unwrap_or_else(|e| e.into_inner());
+        if jit.tables.get(table_idx).is_none_or(|t| t.units_left == 0) {
+            return errno::ENOMEM;
+        }
+        let ref_slots = if uses_ref {
+            let Some(slots) = jit.reserve_ref_slots(module.funcs.len()) else {
+                return errno::ENOSPC;
+            };
+            Some(slots)
+        } else {
+            None
+        };
+        let unit_id = jit.next_unit_id();
+        let code = match compile_unit_for_engine(&engine, &module, unit_id, ref_slots.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(ref slots) = ref_slots {
+                    jit.cancel_ref_slots(slots);
+                }
+                return e;
+            }
+        };
+        // Write placed data image LAST (after every check & compile passed) so a refused unit
+        // never mutates guest memory.
+        if let Some(ref image) = data {
+            let ok = mem_arc
+                .as_deref()
+                .is_some_and(|m| write_data_image(m, image).is_ok());
+            if !ok {
+                if let Some(ref slots) = ref_slots {
+                    jit.cancel_ref_slots(slots);
+                }
+                return errno::EFAULT;
+            }
+        }
+        jit.tables[table_idx].units_left -= 1;
+        let unit = Arc::new(RuntimeJitUnit {
+            unit_id,
+            unit_ir,
+            ref_slots,
+            code,
+        });
+        jit.commit_unit(table_idx, unit)
+    };
+
+    let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+    match pb.insert(
+        CapEntry {
+            type_id: cap_id::JIT_CODE,
+            label: None,
+            kind: CapKind::JitCode {
+                table_idx: table_idx as u32,
+                unit_idx,
+            },
+        },
+        None,
+    ) {
+        Ok(h) => i64::from(h),
+        Err(e) => e,
     }
 }
 
@@ -2530,6 +2966,19 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
             if child_world.domain.terminal_exit().is_some() {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
+            let mut cap_entry = cap_entry;
+            match cap_entry.kind {
+                CapKind::JitCode { .. } => {
+                    return CapOutcome::Ready(vec![errno::EINVAL]);
+                }
+                CapKind::Jit {
+                    ref mut table_idx,
+                    config,
+                } => {
+                    *table_idx = child_world.alloc_jit_table(config);
+                }
+                _ => {}
+            }
             let mut child_pb = child_world
                 .powerbox
                 .lock()
@@ -2683,6 +3132,17 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
                 Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
                 Named::Live(slot) => {
                     let mut cloned = pb.caps.get(slot).unwrap().clone();
+                    match cloned.kind {
+                        CapKind::JitCode { .. } => {
+                            return CapOutcome::Ready(vec![errno::EINVAL]);
+                        }
+                        CapKind::Jit {
+                            ref mut table_idx, ..
+                        } => {
+                            *table_idx = u32::MAX;
+                        }
+                        _ => {}
+                    }
                     cloned.label = Some(name.clone());
                     cloned
                 }
@@ -3678,6 +4138,15 @@ pub(crate) fn execute_fork_bytecode(
         parent.reserved_size_log2,
         twin.caps,
     );
+    {
+        let child_eng = child_world.engine();
+        let cloned_jit = parent
+            .jit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone_for_fork(&child_eng);
+        *child_world.jit.lock().unwrap_or_else(|e| e.into_inner()) = cloned_jit;
+    }
     // Keep `abandon` unused on success path (only invoked if pre-launch failed).
     let _ = twin.abandon;
     parent.record_fork_twin(pid, Arc::clone(&child_world));
@@ -3808,6 +4277,15 @@ pub(crate) fn execute_fork_cranelift(
         parent.reserved_size_log2,
         twin.caps,
     );
+    {
+        let child_eng = child_world.engine();
+        let cloned_jit = parent
+            .jit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone_for_fork(&child_eng);
+        *child_world.jit.lock().unwrap_or_else(|e| e.into_inner()) = cloned_jit;
+    }
     let _ = twin.abandon;
     parent.record_fork_twin(pid, Arc::clone(&child_world));
 

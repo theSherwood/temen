@@ -16,10 +16,15 @@ pub mod debug;
 pub mod ops;
 pub mod vm;
 
-pub use compile::{compile_module, Code, CompileError, CompiledFunc};
+pub use compile::{
+    compile_module, compile_module_with_ref_slots, Code, CompileError, CompiledFunc,
+};
 pub use debug::{
     bind_line, inspect_mem_access, poll_value_watch, read_var, source_loc, var_addr, IrPc,
     MemAccess, MemWatch, ValueSite, ValueWatch, VarValue, WatchKind,
 };
 pub use ops::Reg;
-pub use vm::{step, step_one, BackedPage, ExecState, MemView, StepConfig};
+pub use vm::{
+    step, step_one, step_one_with_table, step_with_table, BackedPage, BytecodeFnTable, ExecState,
+    MemView, StepConfig,
+};

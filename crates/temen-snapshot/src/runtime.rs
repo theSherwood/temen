@@ -11,6 +11,8 @@
 //! - `5`: Cut-internal `Pipe`s with buffered bytes & closure flags (`#2533`)
 //! - `6`: Recursive §14 detached children (`#2533`, capped at `MAX_DETACHED_DEPTH = 64`)
 //! - `7`: Live fork twins (`#2533`)
+//! - `8`: Durable capability handles (`#3191`)
+//! - `9`: §22 Guest-JIT tables, compiled unit IR, and installed dispatch slots (`#3191`)
 
 use crate::{FORMAT_VERSION, PAGE};
 use temen_encode::wire;
@@ -32,6 +34,7 @@ const TAG_PIPES: u64 = 5;
 const TAG_DETACHED: u64 = 6;
 const TAG_TWINS: u64 = 7;
 const TAG_HANDLES: u64 = 8;
+const TAG_JIT: u64 = 9;
 
 const HANDLE_ADDRESS_SPACE: u8 = 0;
 const HANDLE_SHARED_REGION: u8 = 1;
@@ -39,6 +42,8 @@ const HANDLE_REGION_POST: u8 = 2;
 const HANDLE_FREEZE_AUTHORITY: u8 = 3;
 const HANDLE_BUDGET: u8 = 4;
 const HANDLE_PIPE_END: u8 = 5;
+const HANDLE_JIT: u8 = 6;
+const HANDLE_JIT_CODE: u8 = 7;
 
 const PAGE_RW: u8 = 0;
 const PAGE_RO: u8 = 1;
@@ -194,13 +199,47 @@ pub enum DurableHandleKind {
         pipe_idx: u32,
         is_write: bool,
     },
+    Jit {
+        table_idx: u32,
+    },
+    JitCode {
+        table_idx: u32,
+        unit_idx: u32,
+    },
 }
 
 /// Captured live durable capability handle in a domain's powerbox (`#3191`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DurableHandleSnap {
+    pub handle: i32,
     pub name: Option<String>,
     pub kind: DurableHandleKind,
+}
+
+/// Captured compiled §22 guest-JIT unit (`TAG_JIT`, `#3191`).
+///
+/// Stores the validated, linked canonical IR bytes (`unit_ir`) so thaw always re-decodes and
+/// re-verifies against the domain's memory size and recompiles for whichever engine (`Bytecode` or
+/// `Cranelift`) thaws the artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JitUnitSnap {
+    pub unit_ir: Vec<u8>,
+    /// Reserved per-function `ref.func` dispatch slots (`slots[fi]` for each function in
+    /// `unit_ir`), if the unit used `Inst::RefFunc`.
+    pub ref_slots: Option<Vec<u32>>,
+}
+
+/// Captured §22 `JitTable` state (`TAG_JIT`, `#3191`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JitTableSnap {
+    pub mem_log2: Option<u8>,
+    pub units_left: u32,
+    pub bytes_left: u64,
+    /// `0` = Disabled, `1` = Strict (transformed), `2` = AssumeConfined (transformed).
+    pub durable_mode: u8,
+    pub units: Vec<JitUnitSnap>,
+    /// Live `(slot, unit_idx)` entries installed via `Jit.install` (canonical ascending `slot`).
+    pub installed: Vec<(u32, u32)>,
 }
 
 /// Captured live §14 detached child domain (`#2533`).
@@ -240,6 +279,8 @@ pub struct RuntimeArtifact {
     pub detached_children: Vec<DetachedChildSnap>,
     pub twins: Vec<TwinSnap>,
     pub handles: Vec<DurableHandleSnap>,
+    pub jit_table_log2: u8,
+    pub jit_tables: Vec<JitTableSnap>,
 }
 
 // ---- Canonical LEB128 / TLV primitives ---------------------------------------------------------
@@ -554,6 +595,7 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         put_section(&mut out, TAG_HANDLES, |b| {
             put_uleb(b, art.handles.len() as u64);
             for h in &art.handles {
+                put_uleb(b, u64::from(h.handle.max(0) as u32));
                 match &h.name {
                     Some(name) => {
                         b.push(1);
@@ -593,6 +635,59 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                         put_uleb(b, u64::from(*pipe_idx));
                         b.push(u8::from(*is_write));
                     }
+                    DurableHandleKind::Jit { table_idx } => {
+                        b.push(HANDLE_JIT);
+                        put_uleb(b, u64::from(*table_idx));
+                    }
+                    DurableHandleKind::JitCode {
+                        table_idx,
+                        unit_idx,
+                    } => {
+                        b.push(HANDLE_JIT_CODE);
+                        put_uleb(b, u64::from(*table_idx));
+                        put_uleb(b, u64::from(*unit_idx));
+                    }
+                }
+            }
+        });
+    }
+
+    // Section 9 — §22 Guest-JIT tables, compiled unit IR, and installed dispatch slots (`#3191`).
+    if art.jit_table_log2 != 0 || !art.jit_tables.is_empty() {
+        put_section(&mut out, TAG_JIT, |b| {
+            b.push(art.jit_table_log2);
+            put_uleb(b, art.jit_tables.len() as u64);
+            for t in &art.jit_tables {
+                match t.mem_log2 {
+                    Some(m) => {
+                        b.push(1);
+                        b.push(m);
+                    }
+                    None => b.push(0),
+                }
+                put_uleb(b, u64::from(t.units_left));
+                put_uleb(b, t.bytes_left);
+                b.push(t.durable_mode);
+                put_uleb(b, t.units.len() as u64);
+                for u in &t.units {
+                    put_bytes(b, &u.unit_ir);
+                    match &u.ref_slots {
+                        Some(slots) => {
+                            b.push(1);
+                            put_uleb(b, slots.len() as u64);
+                            for &s in slots {
+                                put_uleb(b, u64::from(s));
+                            }
+                        }
+                        None => b.push(0),
+                    }
+                }
+                let mut sorted_installed = t.installed.clone();
+                sorted_installed.sort_by_key(|&(slot, _)| slot);
+                put_uleb(b, sorted_installed.len() as u64);
+                for (slot, unit_idx) in sorted_installed {
+                    put_uleb(b, u64::from(slot));
+                    put_uleb(b, u64::from(unit_idx));
                 }
             }
         });
@@ -645,10 +740,12 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut detached_children = Vec::new();
     let mut twins = Vec::new();
     let mut handles = Vec::new();
+    let mut jit_table_log2 = 0u8;
+    let mut jit_tables = Vec::new();
 
     while !r.at_end() {
         let tag = r.uleb()?;
-        if tag > TAG_HANDLES || prev_tag.is_some_and(|p| tag <= p) {
+        if tag > TAG_JIT || prev_tag.is_some_and(|p| tag <= p) {
             return Err(RuntimeSnapshotError::Malformed(
                 "unknown or non-ascending section tag",
             ));
@@ -882,6 +979,10 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
             TAG_HANDLES => {
                 let n = sr.uleb()? as usize;
                 for _ in 0..n {
+                    let raw_handle = sr.u32_uleb()?;
+                    let handle = i32::try_from(raw_handle).map_err(|_| {
+                        RuntimeSnapshotError::Malformed("durable handle exceeds i32::MAX")
+                    })?;
                     let has_name = sr.u8()?;
                     let name = match has_name {
                         0 => None,
@@ -933,9 +1034,94 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                             };
                             DurableHandleKind::PipeEnd { pipe_idx, is_write }
                         }
+                        HANDLE_JIT => DurableHandleKind::Jit {
+                            table_idx: sr.u32_uleb()?,
+                        },
+                        HANDLE_JIT_CODE => DurableHandleKind::JitCode {
+                            table_idx: sr.u32_uleb()?,
+                            unit_idx: sr.u32_uleb()?,
+                        },
                         _ => return Err(RuntimeSnapshotError::Malformed("unknown handle kind")),
                     };
-                    handles.push(DurableHandleSnap { name, kind });
+                    handles.push(DurableHandleSnap { handle, name, kind });
+                }
+                sr.expect_end()?;
+            }
+            TAG_JIT => {
+                jit_table_log2 = sr.u8()?;
+                if jit_table_log2 > temen_ir::MAX_TABLE_LOG2 {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "jit_table_log2 exceeds MAX_TABLE_LOG2",
+                    ));
+                }
+                let ntables = sr.uleb()? as usize;
+                for _ in 0..ntables {
+                    let mem_log2 = match sr.u8()? {
+                        0 => None,
+                        1 => {
+                            let m = sr.u8()?;
+                            if m > 56 {
+                                return Err(RuntimeSnapshotError::Malformed("jit mem_log2 > 56"));
+                            }
+                            Some(m)
+                        }
+                        _ => return Err(RuntimeSnapshotError::Malformed("bad jit mem_log2 flag")),
+                    };
+                    let units_left = sr.u32_uleb()?;
+                    let bytes_left = sr.uleb()?;
+                    let durable_mode = sr.u8()?;
+                    if durable_mode > 2 {
+                        return Err(RuntimeSnapshotError::Malformed("bad jit durable_mode"));
+                    }
+                    let nunits = sr.uleb()? as usize;
+                    let mut units = Vec::with_capacity(nunits.min(1024));
+                    for _ in 0..nunits {
+                        let unit_ir = sr.bytes()?.to_vec();
+                        let ref_slots = match sr.u8()? {
+                            0 => None,
+                            1 => {
+                                let nslots = sr.uleb()? as usize;
+                                let mut slots = Vec::with_capacity(nslots.min(1024));
+                                for _ in 0..nslots {
+                                    slots.push(sr.u32_uleb()?);
+                                }
+                                Some(slots)
+                            }
+                            _ => {
+                                return Err(RuntimeSnapshotError::Malformed(
+                                    "bad jit ref_slots flag",
+                                ));
+                            }
+                        };
+                        units.push(JitUnitSnap { unit_ir, ref_slots });
+                    }
+                    let ninstalled = sr.uleb()? as usize;
+                    let mut installed = Vec::with_capacity(ninstalled.min(1024));
+                    let mut prev_slot: Option<u32> = None;
+                    for _ in 0..ninstalled {
+                        let slot = sr.u32_uleb()?;
+                        if prev_slot.is_some_and(|p| slot <= p) {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "non-ascending jit installed slot",
+                            ));
+                        }
+                        prev_slot = Some(slot);
+                        let unit_idx = sr.u32_uleb()?;
+                        if (unit_idx as usize) >= units.len() {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "jit installed unit_idx out of range",
+                            ));
+                        }
+                        installed.push((slot, unit_idx));
+                    }
+                    jit_tables.push(JitTableSnap {
+                        mem_log2,
+                        units_left,
+                        bytes_left,
+                        durable_mode,
+                        units,
+                        installed,
+                    });
                 }
                 sr.expect_end()?;
             }
@@ -945,6 +1131,35 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
 
     if !header_seen {
         return Err(RuntimeSnapshotError::Malformed("missing header section"));
+    }
+
+    // Fail closed if any `Jit` / `JitCode` handle references a table or unit that does not exist.
+    for h in &handles {
+        match h.kind {
+            DurableHandleKind::Jit { table_idx } => {
+                if (table_idx as usize) >= jit_tables.len() {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "jit handle table_idx out of range",
+                    ));
+                }
+            }
+            DurableHandleKind::JitCode {
+                table_idx,
+                unit_idx,
+            } => {
+                let Some(tbl) = jit_tables.get(table_idx as usize) else {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "jit_code handle table_idx out of range",
+                    ));
+                };
+                if (unit_idx as usize) >= tbl.units.len() {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "jit_code handle unit_idx out of range",
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
 
     Ok(RuntimeArtifact {
@@ -965,6 +1180,8 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         detached_children,
         twins,
         handles,
+        jit_table_log2,
+        jit_tables,
     })
 }
 
@@ -1059,6 +1276,7 @@ mod tests {
             twins: vec![],
             handles: vec![
                 DurableHandleSnap {
+                    handle: 0,
                     name: Some("memory".into()),
                     kind: DurableHandleKind::AddressSpace {
                         base: 0,
@@ -1066,14 +1284,17 @@ mod tests {
                     },
                 },
                 DurableHandleSnap {
+                    handle: 1,
                     name: Some("freeze".into()),
                     kind: DurableHandleKind::FreezeAuthority,
                 },
                 DurableHandleSnap {
+                    handle: 2,
                     name: Some("ring".into()),
                     kind: DurableHandleKind::SharedRegion { region_idx: 0 },
                 },
                 DurableHandleSnap {
+                    handle: 3,
                     name: None,
                     kind: DurableHandleKind::RegionPost {
                         region_idx: 0,
@@ -1081,7 +1302,32 @@ mod tests {
                         badge: 0x04,
                     },
                 },
+                DurableHandleSnap {
+                    handle: 4,
+                    name: Some("jit".into()),
+                    kind: DurableHandleKind::Jit { table_idx: 0 },
+                },
+                DurableHandleSnap {
+                    handle: 5,
+                    name: None,
+                    kind: DurableHandleKind::JitCode {
+                        table_idx: 0,
+                        unit_idx: 0,
+                    },
+                },
             ],
+            jit_table_log2: 6,
+            jit_tables: vec![JitTableSnap {
+                mem_log2: Some(18),
+                units_left: 4095,
+                bytes_left: (1 << 26) - 128,
+                durable_mode: 1,
+                units: vec![JitUnitSnap {
+                    unit_ir: b"unit-ir-payload".to_vec(),
+                    ref_slots: Some(vec![8, 9]),
+                }],
+                installed: vec![(10, 0)],
+            }],
         };
 
         let bytes = encode_runtime_artifact(&art);
@@ -1105,5 +1351,29 @@ mod tests {
             decode_runtime_artifact(&bytes[..bytes.len() - 1]),
             Err(RuntimeSnapshotError::Truncated)
         );
+
+        // Fail closed on `jit_table_log2 > MAX_TABLE_LOG2` and out-of-range JIT handles.
+        let mut bad_log2 = art.clone();
+        bad_log2.jit_table_log2 = temen_ir::MAX_TABLE_LOG2 + 1;
+        let bad_log2_bytes = encode_runtime_artifact(&bad_log2);
+        assert!(matches!(
+            decode_runtime_artifact(&bad_log2_bytes),
+            Err(RuntimeSnapshotError::Malformed(_))
+        ));
+
+        let mut bad_handle = art;
+        bad_handle.handles.push(DurableHandleSnap {
+            handle: 6,
+            name: None,
+            kind: DurableHandleKind::JitCode {
+                table_idx: 0,
+                unit_idx: 99,
+            },
+        });
+        let bad_handle_bytes = encode_runtime_artifact(&bad_handle);
+        assert!(matches!(
+            decode_runtime_artifact(&bad_handle_bytes),
+            Err(RuntimeSnapshotError::Malformed(_))
+        ));
     }
 }
