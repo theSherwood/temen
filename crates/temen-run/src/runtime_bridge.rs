@@ -36,9 +36,18 @@ use crate::{Backend, HostCap, Instance, Limits, Outcome, Run, RunConfig};
 /// Used by `tests/runtime_cutover.rs` to assert cutover paths actually run on `temen-runtime`.
 static RUNTIME_CUTOVER_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic diagnostic counter incremented each time a capability call falls back through
+/// `ExternalProcAdapter` instead of running as a native `CapHandler`.
+static EXTERNAL_PROC_ADAPTER_CALLS: AtomicU64 = AtomicU64::new(0);
+
 #[doc(hidden)]
 pub fn runtime_cutover_count() -> u64 {
     RUNTIME_CUTOVER_COUNT.load(Ordering::Acquire)
+}
+
+#[doc(hidden)]
+pub fn external_proc_adapter_calls() -> u64 {
+    EXTERNAL_PROC_ADAPTER_CALLS.load(Ordering::Acquire)
 }
 
 fn note_cutover() {
@@ -47,6 +56,7 @@ fn note_cutover() {
 
 pub(crate) type IfaceGrantFn = Arc<dyn Fn(&mut Host, u64) -> i32 + Send + Sync>;
 pub(crate) type ExternalProcFactory = Arc<dyn Fn() -> HostProc + Send + Sync>;
+pub(crate) type CapHandlerFactory = Arc<dyn Fn() -> Arc<dyn CapHandler> + Send + Sync>;
 
 /// Native `temen-runtime` grant descriptor attached to built-in [`HostCap`] constructors so
 /// `temen-run` constructs a real `temen-runtime::Powerbox` without instantiating `temen_interp::Host`.
@@ -82,8 +92,17 @@ pub(crate) enum RuntimeGrant {
         shape: Arc<Vec<(String, temen_ir::FuncType)>>,
         grant: IfaceGrantFn,
     },
-    /// External `HostProc` callback (`mem_fs`, `host_fs`, `exec`, `net_cap`, `temen-capi`
-    /// callbacks) routed through a thin `CapHandler` (NOT `handles_external_powerbox()`).
+    /// Native `temen-runtime` [`CapHandler`] capability (`mem_fs`, `host_fs`, `exec`, `net_cap`,
+    /// `temen-capi` callbacks, `HostCap::cap_handler`) dispatched directly on `CapRouter` using
+    /// `temen_kernel::GuestMem` with zero `ExternalProcAdapter` overhead.
+    CapHandler {
+        op: u32,
+        make: CapHandlerFactory,
+        /// Non-`None` when multiple import names share one powerbox handle.
+        shared_key: Option<usize>,
+    },
+    /// Legacy external `HostProc` callback routed through `ExternalProcAdapter` (only for caller-
+    /// provided `HostCap::host_proc` closures not yet migrated to `HostCap::cap_handler`).
     ExternalProc {
         op: u32,
         make: ExternalProcFactory,
@@ -204,6 +223,7 @@ impl CapHandler for ExternalProcAdapter {
         args: &[i64],
         mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
+        EXTERNAL_PROC_ADAPTER_CALLS.fetch_add(1, Ordering::AcqRel);
         let mut f = self.proc_fn.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = [0i64; 8];
         let mut adapter = mem.map(KernelMemAdapter);
@@ -424,6 +444,58 @@ struct NativeRunSetup {
     outputs: NativeOutputs,
 }
 
+/// Shared `HOST_PROC` registration for both native [`RuntimeGrant::CapHandler`] and legacy
+/// [`RuntimeGrant::ExternalProc`] (Invariant 15: single handle-allocation and `shared_key`
+/// deduplication path).
+#[allow(clippy::too_many_arguments)]
+fn wire_host_proc_handler(
+    name: &str,
+    op: u32,
+    shared_key: Option<usize>,
+    for_import_slot: bool,
+    make_handler: impl FnOnce() -> Arc<dyn CapHandler>,
+    cfg: &mut RuntimeConfig,
+    router: &mut CapRouter,
+    shared_handles: &mut HashMap<usize, (String, i32)>,
+    next_inner_handle: &mut i32,
+) -> Option<ImportSlotRule> {
+    let grant_name = if let Some(key) = shared_key {
+        if let Some((existing_name, _)) = shared_handles.get(&key) {
+            if name != existing_name {
+                cfg.grant_aliases
+                    .push((name.to_string(), existing_name.clone()));
+            }
+            existing_name.clone()
+        } else {
+            let inner = *next_inner_handle;
+            *next_inner_handle += 1;
+            router.route_handle(cap_id::HOST_PROC, inner, make_handler());
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::HOST_PROC,
+                    inner_handle: inner,
+                },
+            });
+            shared_handles.insert(key, (name.to_string(), inner));
+            name.to_string()
+        }
+    } else {
+        let inner = *next_inner_handle;
+        *next_inner_handle += 1;
+        router.route_handle(cap_id::HOST_PROC, inner, make_handler());
+        cfg.initial_grants.push(InitialGrant {
+            name: name.to_string(),
+            kind: GrantKind::Host {
+                type_id: cap_id::HOST_PROC,
+                inner_handle: inner,
+            },
+        });
+        name.to_string()
+    };
+    for_import_slot.then_some(ImportSlotRule::NamedOp { grant_name, op })
+}
+
 /// Install one `HostCap` into `cfg` + `router`, returning `Some(Some(ImportSlotRule))` if it needs
 /// an explicit manifest slot rule, `Some(None)` if auto-bound via `Powerbox::bind_imports`, or
 /// `None` if this `HostCap` is an opaque legacy `HostCap::custom` that cannot run natively yet.
@@ -559,57 +631,40 @@ fn wire_host_cap(
             // Grouped HostVtable auto-binds via `Powerbox::bind_imports_with_rules` step 1.
             Some(None)
         }
+        RuntimeGrant::CapHandler {
+            op,
+            make,
+            shared_key,
+        } => Some(wire_host_proc_handler(
+            name,
+            *op,
+            *shared_key,
+            for_import_slot,
+            || (make)(),
+            cfg,
+            router,
+            shared_handles,
+            next_inner_handle,
+        )),
         RuntimeGrant::ExternalProc {
             op,
             make,
             shared_key,
-        } => {
-            let grant_name = if let Some(key) = shared_key {
-                if let Some((existing_name, _)) = shared_handles.get(key) {
-                    if name != existing_name {
-                        cfg.grant_aliases
-                            .push((name.to_string(), existing_name.clone()));
-                    }
-                    existing_name.clone()
-                } else {
-                    let inner = *next_inner_handle;
-                    *next_inner_handle += 1;
-                    let adapter = Arc::new(ExternalProcAdapter {
-                        proc_fn: Mutex::new((make)()),
-                    });
-                    router.route_handle(cap_id::HOST_PROC, inner, adapter);
-                    cfg.initial_grants.push(InitialGrant {
-                        name: name.to_string(),
-                        kind: GrantKind::Host {
-                            type_id: cap_id::HOST_PROC,
-                            inner_handle: inner,
-                        },
-                    });
-                    shared_handles.insert(*key, (name.to_string(), inner));
-                    name.to_string()
-                }
-            } else {
-                let inner = *next_inner_handle;
-                *next_inner_handle += 1;
-                let adapter = Arc::new(ExternalProcAdapter {
+        } => Some(wire_host_proc_handler(
+            name,
+            *op,
+            *shared_key,
+            for_import_slot,
+            || {
+                Arc::new(ExternalProcAdapter {
                     proc_fn: Mutex::new((make)()),
-                });
-                router.route_handle(cap_id::HOST_PROC, inner, adapter);
-                cfg.initial_grants.push(InitialGrant {
-                    name: name.to_string(),
-                    kind: GrantKind::Host {
-                        type_id: cap_id::HOST_PROC,
-                        inner_handle: inner,
-                    },
-                });
-                name.to_string()
-            };
-            let rule = for_import_slot.then_some(ImportSlotRule::NamedOp {
-                grant_name,
-                op: *op,
-            });
-            Some(rule)
-        }
+                }) as Arc<dyn CapHandler>
+            },
+            cfg,
+            router,
+            shared_handles,
+            next_inner_handle,
+        )),
         RuntimeGrant::Posix { posix, terminal } => {
             if posix_attached.is_some() {
                 return None;
@@ -872,6 +927,24 @@ pub(crate) fn try_run_instance_native(
     extra_caps: &[(&str, HostCap)],
     parallel: bool,
 ) -> Option<Result<Run, String>> {
+    try_run_instance_native_with_stdio(
+        backend, inst, module, config, args_blob, extra_caps, parallel, false,
+    )
+}
+
+/// Like [`try_run_instance_native`], optionally wiring live interactive host stdin/stdout onto
+/// [`StdPowerbox`] (for `temen-run --interactive`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_run_instance_native_with_stdio(
+    backend: Backend,
+    inst: &Instance,
+    module: &Module,
+    config: &RunConfig,
+    args_blob: Option<Vec<u8>>,
+    extra_caps: &[(&str, HostCap)],
+    parallel: bool,
+    live_stdio: bool,
+) -> Option<Result<Run, String>> {
     if config.jit_code.is_some() || matches!(backend, Backend::TreeWalk) {
         return None;
     }
@@ -886,6 +959,19 @@ pub(crate) fn try_run_instance_native(
         extra_caps,
         parallel,
     )?;
+    if live_stdio {
+        use std::io::{BufRead, Write};
+        setup.outputs.std_pb.set_stdin_source(|| {
+            let mut line = Vec::new();
+            let _ = std::io::stdin().lock().read_until(b'\n', &mut line);
+            Some(line)
+        });
+        setup.outputs.std_pb.set_stdout_tee(|bytes| {
+            let mut out = std::io::stdout().lock();
+            out.write_all(bytes).ok();
+            out.flush().ok();
+        });
+    }
     let _pool = match PoolGuard::acquire(module) {
         Ok(p) => p,
         Err(e) => return Some(Err(e)),

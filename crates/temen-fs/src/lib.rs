@@ -20,6 +20,50 @@ use temen_interp::{
     GuestMem, HostBuffer, HostCharge, HostProc, HostProcGrant, NodeRef, ProcHandler,
 };
 use temen_ir::errno::*;
+use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem as KernelGuestMem};
+use temen_runtime::CapHandler;
+
+/// Internal guest-memory view shared by native `temen_kernel::GuestMem` and legacy
+/// `temen_interp::GuestMem` so the fs wire protocol has one implementation (Invariant 15).
+trait FsMem {
+    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>>;
+    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()>;
+}
+
+struct KernelFsMem<'a>(&'a dyn KernelGuestMem);
+
+impl FsMem for KernelFsMem<'_> {
+    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; len as usize];
+        self.0.read_bytes(ptr, &mut buf).ok()?;
+        Some(buf)
+    }
+    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
+        self.0.write_bytes(ptr, bytes).ok()
+    }
+}
+
+struct InterpFsMem<'a>(&'a mut dyn GuestMem);
+
+impl FsMem for InterpFsMem<'_> {
+    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
+        self.0.read_bytes(ptr, len)
+    }
+    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
+        self.0.write_bytes(ptr, bytes)
+    }
+}
+
+struct InterpFsMemRef<'a>(&'a dyn GuestMem);
+
+impl FsMem for InterpFsMemRef<'_> {
+    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
+        self.0.read_bytes(ptr, len)
+    }
+    fn write_slice(&mut self, _ptr: u64, _bytes: &[u8]) -> Option<()> {
+        None
+    }
+}
 
 pub const FS_OPEN: u32 = 0;
 pub const FS_READ: u32 = 1;
@@ -144,16 +188,12 @@ pub fn stat_bytes(
     b
 }
 
-/// Read a guest path (window `ptr`/`len`) as UTF-8. `-EFAULT` on an out-of-window range, `-EINVAL`
-/// on non-UTF-8 or an unreasonable length, `-EACCES` on a path that could name anything outside the
-/// granted root (absolute, `..`, or empty) — enforced by **both** backends so the protocol semantics
-/// are backend-independent (a differential runs identically on `mem_fs` and `host_fs`).
-pub fn read_path(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<String, i64> {
+fn read_path_mem(mem: Option<&dyn FsMem>, ptr: i64, len: i64) -> Result<String, i64> {
     let mem = mem.ok_or(EFAULT)?;
     if !(0..=4096).contains(&len) || ptr < 0 {
         return Err(EINVAL);
     }
-    let bytes = mem.read_bytes(ptr as u64, len as u64).ok_or(EFAULT)?;
+    let bytes = mem.read_slice(ptr as u64, len as u64).ok_or(EFAULT)?;
     let path = String::from_utf8(bytes).map_err(|_| EINVAL)?;
     let p = Path::new(&path);
     if path.is_empty()
@@ -164,6 +204,25 @@ pub fn read_path(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<Strin
         return Err(EACCES);
     }
     Ok(path)
+}
+
+/// Read a guest path (window `ptr`/`len`) as UTF-8. `-EFAULT` on an out-of-window range, `-EINVAL`
+/// on non-UTF-8 or an unreasonable length, `-EACCES` on a path that could name anything outside the
+/// granted root (absolute, `..`, or empty) — enforced by **both** backends so the protocol semantics
+/// are backend-independent (a differential runs identically on `mem_fs` and `host_fs`).
+pub fn read_path(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<String, i64> {
+    let adapter = mem.map(InterpFsMemRef);
+    read_path_mem(adapter.as_ref().map(|a| a as &dyn FsMem), ptr, len)
+}
+
+/// Native `temen_kernel::GuestMem` counterpart of [`read_path`].
+pub fn read_path_kernel(
+    mem: Option<&dyn KernelGuestMem>,
+    ptr: i64,
+    len: i64,
+) -> Result<String, i64> {
+    let adapter = mem.map(KernelFsMem);
+    read_path_mem(adapter.as_ref().map(|a| a as &dyn FsMem), ptr, len)
 }
 
 /// Allocate a file descriptor, **reserving 0/1/2** (the POSIX stdin/stdout/stderr slots) so files
@@ -201,11 +260,8 @@ fn names_cost(names: &[String]) -> u64 {
 /// range as large as the guest's window never costs the host more than this (#2306).
 pub const COPY_CHUNK: usize = 64 << 10;
 
-/// #2306 — write `len` bytes into the guest at `buf`, a [`COPY_CHUNK`] at a time, each piece zeroed
-/// and then filled by `fill(offset into the copy, piece)`: a copy as large as the guest's window
-/// never costs the host more than one piece. `false` at the first piece outside the window.
-pub fn copy_to_guest(
-    mem: &mut dyn GuestMem,
+fn copy_to_guest_mem(
+    mem: &mut dyn FsMem,
     buf: u64,
     len: u64,
     mut fill: impl FnMut(u64, &mut [u8]),
@@ -216,12 +272,34 @@ pub fn copy_to_guest(
         let n = (len - at).min(COPY_CHUNK as u64) as usize;
         piece[..n].fill(0);
         fill(at, &mut piece[..n]);
-        if mem.write_bytes(buf + at, &piece[..n]).is_none() {
+        if mem.write_slice(buf + at, &piece[..n]).is_none() {
             return false;
         }
         at += n as u64;
     }
     true
+}
+
+/// #2306 — write `len` bytes into the guest at `buf`, a [`COPY_CHUNK`] at a time, each piece zeroed
+/// and then filled by `fill(offset into the copy, piece)`: a copy as large as the guest's window
+/// never costs the host more than one piece. `false` at the first piece outside the window.
+pub fn copy_to_guest(
+    mem: &mut dyn GuestMem,
+    buf: u64,
+    len: u64,
+    fill: impl FnMut(u64, &mut [u8]),
+) -> bool {
+    copy_to_guest_mem(&mut InterpFsMem(mem), buf, len, fill)
+}
+
+/// Native `temen_kernel::GuestMem` counterpart of [`copy_to_guest`].
+pub fn copy_to_guest_kernel(
+    mem: &dyn KernelGuestMem,
+    buf: u64,
+    len: u64,
+    fill: impl FnMut(u64, &mut [u8]),
+) -> bool {
+    copy_to_guest_mem(&mut KernelFsMem(mem), buf, len, fill)
 }
 
 /// One open file: a shared byte buffer (kept alive independently of the name table, so a `remove`
@@ -283,8 +361,8 @@ impl MemMapping {
     /// Copy the whole mapping from the guest window back into its file, growing the file if the
     /// mapping reaches past its end: `false` when the file cannot grow to hold it (#2306). Nothing
     /// to copy without a window, or if the range can't be read.
-    fn write_back(&self, mem: Option<&dyn GuestMem>) -> bool {
-        let Some(bytes) = mem.and_then(|m| m.read_bytes(self.base, self.len)) else {
+    fn write_back(&self, mem: Option<&dyn FsMem>) -> bool {
+        let Some(bytes) = mem.and_then(|m| m.read_slice(self.base, self.len)) else {
             return true;
         };
         let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -698,11 +776,21 @@ impl MemFsState {
     }
 
     fn handle(&mut self, op: u32, args: &[i64], mem: Option<&mut dyn GuestMem>) -> i64 {
+        let mut adapter = mem.map(InterpFsMem);
+        self.handle_mem(op, args, adapter.as_mut().map(|a| a as &mut dyn FsMem))
+    }
+
+    fn handle_kernel(&mut self, op: u32, args: &[i64], mem: Option<&dyn KernelGuestMem>) -> i64 {
+        let mut adapter = mem.map(KernelFsMem);
+        self.handle_mem(op, args, adapter.as_mut().map(|a| a as &mut dyn FsMem))
+    }
+
+    fn handle_mem(&mut self, op: u32, args: &[i64], mem: Option<&mut dyn FsMem>) -> i64 {
         let mut mem = mem;
         let a = |i: usize| args.get(i).copied().unwrap_or(0);
         match op {
             FS_OPEN => {
-                let path = match read_path(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let path = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
@@ -769,7 +857,7 @@ impl MemFsState {
                     let Some(m) = mem.as_deref_mut() else {
                         return EFAULT;
                     };
-                    if m.write_bytes(buf as u64, &data[o.pos..o.pos + n]).is_none() {
+                    if m.write_slice(buf as u64, &data[o.pos..o.pos + n]).is_none() {
                         return EFAULT;
                     }
                 }
@@ -792,7 +880,7 @@ impl MemFsState {
                     return EINVAL;
                 }
                 let bytes = match mem.as_deref() {
-                    Some(m) => match m.read_bytes(buf as u64, len as u64) {
+                    Some(m) => match m.read_slice(buf as u64, len as u64) {
                         Some(b) => b,
                         None => return EFAULT,
                     },
@@ -855,7 +943,7 @@ impl MemFsState {
                 0
             }
             FS_REMOVE => {
-                let path = match read_path(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let path = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
@@ -866,11 +954,11 @@ impl MemFsState {
                 0
             }
             FS_RENAME => {
-                let from = match read_path(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let from = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
-                let to = match read_path(mem.as_deref(), a(2), a(3)).map(|p| norm(&p)) {
+                let to = match read_path_mem(mem.as_deref(), a(2), a(3)).map(|p| norm(&p)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
@@ -946,7 +1034,7 @@ impl MemFsState {
                 // Copy the file region into the guest buffer (zero-fill past EOF, like a file-backed
                 // mmap of a hole).
                 let d = data.lock().unwrap_or_else(|e| e.into_inner());
-                let copied = copy_to_guest(m, buf as u64, len as u64, |at, piece| {
+                let copied = copy_to_guest_mem(m, buf as u64, len as u64, |at, piece| {
                     let from =
                         usize::try_from(foff as u64 + at).map_or(d.len(), |f| f.min(d.len()));
                     let n = piece.len().min(d.len() - from);
@@ -983,7 +1071,7 @@ impl MemFsState {
                 let Some(m) = mem.as_deref() else {
                     return EFAULT;
                 };
-                let Some(bytes) = m.read_bytes(buf as u64, n as u64) else {
+                let Some(bytes) = m.read_slice(buf as u64, n as u64) else {
                     return EFAULT;
                 };
                 if self.crash_barrier() {
@@ -1015,7 +1103,7 @@ impl MemFsState {
             }
             FS_CRASH_ARM => arm_crash(self.crash.as_mut(), a(0)),
             FS_STAT => {
-                let key = match read_path(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let key = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
@@ -1041,14 +1129,14 @@ impl MemFsState {
                 let Some(m) = mem.as_deref_mut() else {
                     return EFAULT;
                 };
-                if m.write_bytes(a(2) as u64, &buf).is_some() {
+                if m.write_slice(a(2) as u64, &buf).is_some() {
                     0
                 } else {
                     EFAULT
                 }
             }
             FS_MKDIR => {
-                let key = match read_path(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let key = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
@@ -1062,7 +1150,7 @@ impl MemFsState {
                 0
             }
             FS_RMDIR => {
-                let key = match read_path(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let key = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
@@ -1082,7 +1170,7 @@ impl MemFsState {
                 0
             }
             FS_OPENDIR => {
-                let key = match read_path(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let key = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
@@ -1125,7 +1213,7 @@ impl MemFsState {
                 let Some(m) = mem else {
                     return EFAULT;
                 };
-                if m.write_bytes(ptr as u64, name.as_bytes()).is_some() {
+                if m.write_slice(ptr as u64, name.as_bytes()).is_some() {
                     name.len() as i64
                 } else {
                     EFAULT
@@ -1140,7 +1228,7 @@ impl MemFsState {
                 0
             }
             FS_REPLACE => {
-                let path = match read_path(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let path = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
@@ -1150,7 +1238,7 @@ impl MemFsState {
                 }
                 let Some(bytes) = mem
                     .as_deref()
-                    .and_then(|m| m.read_bytes(buf as u64, len as u64))
+                    .and_then(|m| m.read_slice(buf as u64, len as u64))
                 else {
                     return EFAULT;
                 };
@@ -1318,6 +1406,15 @@ impl MemFsHandle {
         ) as HostProc
     }
 
+    /// Native `temen-runtime` [`CapHandler`] over this live store (every handler minted here
+    /// shares the same underlying store, using `temen_kernel::GuestMem` directly).
+    pub fn cap_handler(&self) -> Arc<dyn CapHandler> {
+        Arc::new(MemFsCapHandler {
+            st: self.0.clone(),
+            op_in_arg0: false,
+        })
+    }
+
     /// This store as the state of a capability over it (#1455's pair, #1699), so a checkpoint, a
     /// moment, a cap tape and a §12 artifact all carry it, and an in-session rewind puts it back.
     /// One definition of the store's state, read every way.
@@ -1465,6 +1562,46 @@ pub fn vm_fs_handler(fs: &MemFsHandle) -> HostProc {
             inner(op, rest, out, mem, minter)
         },
     )
+}
+
+struct MemFsCapHandler {
+    st: Arc<Mutex<MemFsState>>,
+    op_in_arg0: bool,
+}
+
+impl CapHandler for MemFsCapHandler {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn KernelGuestMem>,
+    ) -> CapOutcome {
+        let (actual_op, actual_args) = if self.op_in_arg0 {
+            args.split_first()
+                .map(|(o, r)| (*o as u32, r))
+                .unwrap_or((0, &[][..]))
+        } else {
+            (op, args)
+        };
+        let r = self
+            .st
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle_kernel(actual_op, actual_args, mem);
+        CapOutcome::Ready(vec![r])
+    }
+}
+
+/// Native `temen-runtime` [`CapHandler`] for the `vm_fs` seam (op in `args[0]`, arguments after).
+pub fn vm_fs_cap_handler(fs: &MemFsHandle) -> Arc<dyn CapHandler> {
+    Arc::new(MemFsCapHandler {
+        st: fs.0.clone(),
+        op_in_arg0: true,
+    })
 }
 
 /// A filesystem seed: `(files as (relative-path, bytes), directory relative-paths)`. The material both

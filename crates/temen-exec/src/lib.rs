@@ -19,9 +19,53 @@
 //! it to `HostCap::host_proc`, and the browser cdylib grants the `HostProc` directly on its Host.
 //! The node is the grantee's, which pays for the output its jobs hold (#2306).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use temen_interp::{GuestMem, HostBuffer, HostCharge, HostProc, NodeRef, TABLE_ENTRY};
 use temen_ir::errno::*;
+use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem as KernelGuestMem};
+use temen_runtime::CapHandler;
+
+/// Internal guest-memory view shared by native `temen_kernel::GuestMem` and legacy
+/// `temen_interp::GuestMem` so the exec wire protocol has one implementation (Invariant 15).
+trait ExecMem {
+    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>>;
+    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()>;
+}
+
+struct KernelExecMem<'a>(&'a dyn KernelGuestMem);
+
+impl ExecMem for KernelExecMem<'_> {
+    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; len as usize];
+        self.0.read_bytes(ptr, &mut buf).ok()?;
+        Some(buf)
+    }
+    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
+        self.0.write_bytes(ptr, bytes).ok()
+    }
+}
+
+struct InterpExecMem<'a>(&'a mut dyn GuestMem);
+
+impl ExecMem for InterpExecMem<'_> {
+    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
+        self.0.read_bytes(ptr, len)
+    }
+    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
+        self.0.write_bytes(ptr, bytes)
+    }
+}
+
+struct InterpExecMemRef<'a>(&'a dyn GuestMem);
+
+impl ExecMem for InterpExecMemRef<'_> {
+    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
+        self.0.read_bytes(ptr, len)
+    }
+    fn write_slice(&mut self, _ptr: u64, _bytes: &[u8]) -> Option<()> {
+        None
+    }
+}
 
 /// `run(argv_ptr, argv_len, stdin_ptr, stdin_len) -> job | -errno` — spawn with `argv`
 /// (NUL-separated bytes, `argv[0]` the program) and `stdin` fed to it; v1 runs the job to
@@ -39,15 +83,12 @@ pub const EXEC_STATUS: u32 = 3;
 /// `close(job) -> 0 | -errno` — release the job handle.
 pub const EXEC_CLOSE: u32 = 4;
 
-/// Parse the wire `argv`: NUL-separated byte strings, no trailing NUL required, each a
-/// non-empty UTF-8 token. `argv[0]` is the program. Empty argv or a non-UTF-8 token is
-/// `-EINVAL`; an unreadable buffer is `-EFAULT`.
-pub fn read_argv(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<Vec<String>, i64> {
+fn read_argv_mem(mem: Option<&dyn ExecMem>, ptr: i64, len: i64) -> Result<Vec<String>, i64> {
     let mem = mem.ok_or(EFAULT)?;
     if !(1..=65536).contains(&len) || ptr < 0 {
         return Err(EINVAL);
     }
-    let bytes = mem.read_bytes(ptr as u64, len as u64).ok_or(EFAULT)?;
+    let bytes = mem.read_slice(ptr as u64, len as u64).ok_or(EFAULT)?;
     let argv: Vec<String> = bytes
         .split(|&b| b == 0)
         .filter(|t| !t.is_empty())
@@ -59,8 +100,7 @@ pub fn read_argv(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<Vec<S
     Ok(argv)
 }
 
-/// Read a guest byte buffer (`stdin` payload); `len == 0` is an empty stdin, not an error.
-pub fn read_bytes(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<Vec<u8>, i64> {
+fn read_bytes_mem(mem: Option<&dyn ExecMem>, ptr: i64, len: i64) -> Result<Vec<u8>, i64> {
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -68,7 +108,41 @@ pub fn read_bytes(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<Vec<
     if len < 0 || ptr < 0 {
         return Err(EINVAL);
     }
-    mem.read_bytes(ptr as u64, len as u64).ok_or(EFAULT)
+    mem.read_slice(ptr as u64, len as u64).ok_or(EFAULT)
+}
+
+/// Parse the wire `argv`: NUL-separated byte strings, no trailing NUL required, each a
+/// non-empty UTF-8 token. `argv[0]` is the program. Empty argv or a non-UTF-8 token is
+/// `-EINVAL`; an unreadable buffer is `-EFAULT`.
+pub fn read_argv(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<Vec<String>, i64> {
+    let adapter = mem.map(InterpExecMemRef);
+    read_argv_mem(adapter.as_ref().map(|a| a as &dyn ExecMem), ptr, len)
+}
+
+/// Native `temen_kernel::GuestMem` counterpart of [`read_argv`].
+pub fn read_argv_kernel(
+    mem: Option<&dyn KernelGuestMem>,
+    ptr: i64,
+    len: i64,
+) -> Result<Vec<String>, i64> {
+    let adapter = mem.map(KernelExecMem);
+    read_argv_mem(adapter.as_ref().map(|a| a as &dyn ExecMem), ptr, len)
+}
+
+/// Read a guest byte buffer (`stdin` payload); `len == 0` is an empty stdin, not an error.
+pub fn read_bytes(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<Vec<u8>, i64> {
+    let adapter = mem.map(InterpExecMemRef);
+    read_bytes_mem(adapter.as_ref().map(|a| a as &dyn ExecMem), ptr, len)
+}
+
+/// Native `temen_kernel::GuestMem` counterpart of [`read_bytes`].
+pub fn read_bytes_kernel(
+    mem: Option<&dyn KernelGuestMem>,
+    ptr: i64,
+    len: i64,
+) -> Result<Vec<u8>, i64> {
+    let adapter = mem.map(KernelExecMem);
+    read_bytes_mem(adapter.as_ref().map(|a| a as &dyn ExecMem), ptr, len)
 }
 
 /// One completed job: captured output with read cursors + the exit code. v1 jobs are complete
@@ -98,6 +172,14 @@ impl JobTable {
         JobTable {
             jobs: Vec::new(),
             slots: HostCharge::new(Some(payer.clone())),
+        }
+    }
+
+    /// An empty table for native `temen-runtime` handlers (no legacy `temen_interp::NodeRef`).
+    pub fn new_untracked() -> JobTable {
+        JobTable {
+            jobs: Vec::new(),
+            slots: HostCharge::new(None),
         }
     }
 
@@ -134,8 +216,7 @@ impl JobTable {
         }
     }
 
-    /// Dispatch a non-`run` op (`read_out`/`read_err`/`status`/`close`).
-    pub fn handle(&mut self, op: u32, args: &[i64], mem: Option<&mut dyn GuestMem>) -> i64 {
+    fn handle_mem(&mut self, op: u32, args: &[i64], mem: Option<&mut dyn ExecMem>) -> i64 {
         let job_idx = match args.first() {
             Some(&j) if j >= 0 && (j as usize) < self.jobs.len() => j as usize,
             _ => return EBADF,
@@ -159,7 +240,7 @@ impl JobTable {
                     return 0; // EOF
                 }
                 let Some(mem) = mem else { return EFAULT };
-                if mem.write_bytes(ptr as u64, &buf[*pos..*pos + n]).is_none() {
+                if mem.write_slice(ptr as u64, &buf[*pos..*pos + n]).is_none() {
                     return EFAULT;
                 }
                 *pos += n;
@@ -174,6 +255,24 @@ impl JobTable {
             _ => EINVAL,
         }
     }
+
+    /// Dispatch a non-`run` op (`read_out`/`read_err`/`status`/`close`) over legacy `GuestMem`.
+    pub fn handle(&mut self, op: u32, args: &[i64], mem: Option<&mut dyn GuestMem>) -> i64 {
+        let mut adapter = mem.map(InterpExecMem);
+        self.handle_mem(op, args, adapter.as_mut().map(|a| a as &mut dyn ExecMem))
+    }
+
+    /// Dispatch a non-`run` op (`read_out`/`read_err`/`status`/`close`) natively over
+    /// `temen_kernel::GuestMem`.
+    pub fn handle_kernel(
+        &mut self,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn KernelGuestMem>,
+    ) -> i64 {
+        let mut adapter = mem.map(KernelExecMem);
+        self.handle_mem(op, args, adapter.as_mut().map(|a| a as &mut dyn ExecMem))
+    }
 }
 
 /// One scripted entry: an argv **prefix** and the result any matching `run` yields.
@@ -183,6 +282,48 @@ pub struct ScriptedEntry {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit: i64,
+}
+
+struct ScriptedExecCap {
+    table: Arc<Vec<ScriptedEntry>>,
+    jobs: Mutex<JobTable>,
+}
+
+impl CapHandler for ScriptedExecCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn KernelGuestMem>,
+    ) -> CapOutcome {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut adapter = mem.map(KernelExecMem);
+        let ret = scripted_dispatch_mem(
+            &self.table,
+            &mut jobs,
+            op,
+            args,
+            adapter.as_mut().map(|a| a as &mut dyn ExecMem),
+        );
+        CapOutcome::Ready(vec![ret])
+    }
+}
+
+/// Native `temen-runtime` [`CapHandler`] factory for the deterministic **scripted** backend.
+pub fn scripted_exec_cap_handler(
+    table: Vec<ScriptedEntry>,
+) -> impl Fn() -> Arc<dyn CapHandler> + Send + Sync + 'static {
+    let table = Arc::new(table);
+    move || {
+        Arc::new(ScriptedExecCap {
+            table: Arc::clone(&table),
+            jobs: Mutex::new(JobTable::new_untracked()),
+        }) as Arc<dyn CapHandler>
+    }
 }
 
 /// A `make` builder for the deterministic **scripted** backend (EXEC.md): `run` matches the
@@ -204,26 +345,34 @@ pub fn scripted_exec_handler(
                   out: &mut [i64],
                   mem: Option<&mut dyn GuestMem>,
                   _minter: Option<&mut dyn temen_interp::RegionMinter>| {
+                let mut adapter = mem.map(InterpExecMem);
                 temen_interp::put_results(
                     out,
-                    &[scripted_dispatch(&table, &mut jobs, op, args, mem)],
+                    &[scripted_dispatch_mem(
+                        &table,
+                        &mut jobs,
+                        op,
+                        args,
+                        adapter.as_mut().map(|a| a as &mut dyn ExecMem),
+                    )],
                 )
             },
         ) as HostProc
     }
 }
 
-fn scripted_dispatch(
+fn scripted_dispatch_mem(
     table: &[ScriptedEntry],
     jobs: &mut JobTable,
     op: u32,
     args: &[i64],
-    mem: Option<&mut dyn GuestMem>,
+    mem: Option<&mut dyn ExecMem>,
 ) -> i64 {
     if op != EXEC_RUN {
-        return jobs.handle(op, args, mem);
+        return jobs.handle_mem(op, args, mem);
     }
-    match run_args(args, mem.as_deref()) {
+    let mem_ref: Option<&dyn ExecMem> = mem.as_deref().map(|m| m as &dyn ExecMem);
+    match run_args_mem(args, mem_ref) {
         Ok((argv, _stdin)) => {
             let hit = table
                 .iter()
@@ -247,14 +396,28 @@ fn scripted_dispatch(
     }
 }
 
-/// Decode `run`'s `(argv_ptr, argv_len, stdin_ptr, stdin_len)` into `(argv, stdin_bytes)` —
-/// shared by both backends so the wire shape cannot drift.
-pub fn run_args(args: &[i64], mem: Option<&dyn GuestMem>) -> Result<(Vec<String>, Vec<u8>), i64> {
+fn run_args_mem(args: &[i64], mem: Option<&dyn ExecMem>) -> Result<(Vec<String>, Vec<u8>), i64> {
     let (&ap, &al, &sp, &sl) = match (args.first(), args.get(1), args.get(2), args.get(3)) {
         (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
         _ => return Err(EINVAL),
     };
-    let argv = read_argv(mem, ap, al)?;
-    let stdin = read_bytes(mem, sp, sl)?;
+    let argv = read_argv_mem(mem, ap, al)?;
+    let stdin = read_bytes_mem(mem, sp, sl)?;
     Ok((argv, stdin))
+}
+
+/// Decode `run`'s `(argv_ptr, argv_len, stdin_ptr, stdin_len)` into `(argv, stdin_bytes)` —
+/// shared by both backends so the wire shape cannot drift.
+pub fn run_args(args: &[i64], mem: Option<&dyn GuestMem>) -> Result<(Vec<String>, Vec<u8>), i64> {
+    let adapter = mem.map(InterpExecMemRef);
+    run_args_mem(args, adapter.as_ref().map(|a| a as &dyn ExecMem))
+}
+
+/// Native `temen_kernel::GuestMem` counterpart of [`run_args`].
+pub fn run_args_kernel(
+    args: &[i64],
+    mem: Option<&dyn KernelGuestMem>,
+) -> Result<(Vec<String>, Vec<u8>), i64> {
+    let adapter = mem.map(KernelExecMem);
+    run_args_mem(args, adapter.as_ref().map(|a| a as &dyn ExecMem))
 }

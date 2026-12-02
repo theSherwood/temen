@@ -798,9 +798,10 @@ name = "temen-capi"
 version = "0.0.0"
 dependencies = [
  "temen-encode",
- "temen-interp",
  "temen-ir",
+ "temen-kernel",
  "temen-run",
+ "temen-runtime",
  "temen-text",
 ]
 
@@ -837,6 +838,8 @@ version = "0.0.0"
 dependencies = [
  "temen-interp",
  "temen-ir",
+ "temen-kernel",
+ "temen-runtime",
 ]
 
 [[package]]
@@ -854,6 +857,8 @@ dependencies = [
  "temen-encode",
  "temen-interp",
  "temen-ir",
+ "temen-kernel",
+ "temen-runtime",
 ]
 
 [[package]]

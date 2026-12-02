@@ -89,5 +89,7 @@ fn posix_cap_inner(
 pub fn net_cap(posix: &Posix) -> HostCap {
     // The memnet's queues are the personality's, paid for by the domain its posix cap is granted to.
     let make = temen_posix::net_cap_factory(posix);
+    let p = posix.clone();
     HostCap::host_proc(0, move |_, _| Some(make()))
+        .with_runtime_cap_handler(0, move || temen_posix::net_cap_handler(&p))
 }

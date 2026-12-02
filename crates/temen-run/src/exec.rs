@@ -18,15 +18,18 @@ use crate::Descriptor;
 use crate::{Backend, HostCap, Instance, Limits, Outcome, RunConfig};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use temen_interp::{CapState, GuestMem, HostBuffer, HostProc, NodeRef, Value};
+use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem as KernelGuestMem};
+use temen_runtime::CapHandler;
 
 /// The deterministic **scripted** backend as a [`HostCap`]: a `(argv-prefix → {stdout, stderr,
 /// exit})` table, no host processes. What differential tests and wasm/browser embedders grant.
 pub fn scripted_exec(table: Vec<ScriptedEntry>) -> HostCap {
-    let make = temen_exec::scripted_exec_handler(table);
+    let make = temen_exec::scripted_exec_handler(table.clone());
     // Each handler keeps a job table the guest drains output from: `Uncaptured` (#1699).
     HostCap::host_proc(0, move |payer, _| Some((make(payer), CapState::Uncaptured)))
+        .with_runtime_cap_handler(0, temen_exec::scripted_exec_cap_handler(table))
 }
 
 /// The **real subprocess** backend: spawn via the host, attenuated by an explicit program
@@ -37,9 +40,16 @@ pub fn scripted_exec(table: Vec<ScriptedEntry>) -> HostCap {
 /// the POSIX-shell way (0-255; signal death as `128 + signo`).
 pub fn host_exec(allowlist: &[&str]) -> HostCap {
     let allow: Arc<Vec<String>> = Arc::new(allowlist.iter().map(|s| s.to_string()).collect());
+    let allow_rt = Arc::clone(&allow);
     let make = host_exec_handler(allow);
     // Each handler keeps a job table the guest drains output from: `Uncaptured` (#1699).
     HostCap::host_proc(0, move |payer, _| Some((make(payer), CapState::Uncaptured)))
+        .with_runtime_cap_handler(0, move || {
+            Arc::new(HostExecCapHandler {
+                allow: Arc::clone(&allow_rt),
+                jobs: Mutex::new(JobTable::new_untracked()),
+            })
+        })
 }
 
 /// One program in a [`domain_exec`] registry: the name a `run`'s `argv[0]` selects (exact
@@ -85,6 +95,8 @@ pub fn domain_exec_with_fs(programs: Vec<DomainProgram>, child_fs: HostCap) -> H
 fn domain_exec_inner(programs: Vec<DomainProgram>, child_fs: Option<HostCap>) -> HostCap {
     let programs = Arc::new(programs);
     let child_fs = Arc::new(child_fs);
+    let programs_rt = Arc::clone(&programs);
+    let child_fs_rt = Arc::clone(&child_fs);
     HostCap::host_proc(0, move |payer, _| {
         let programs = Arc::clone(&programs);
         let child_fs = Arc::clone(&child_fs);
@@ -111,6 +123,49 @@ fn domain_exec_inner(programs: Vec<DomainProgram>, child_fs: Option<HostCap>) ->
         // A job table the guest drains output from: `Uncaptured` (#1699).
         Some((h, CapState::Uncaptured))
     })
+    .with_runtime_cap_handler(0, move || {
+        Arc::new(DomainExecCapHandler {
+            programs: Arc::clone(&programs_rt),
+            child_fs: Arc::clone(&child_fs_rt),
+            jobs: Mutex::new(JobTable::new_untracked()),
+        })
+    })
+}
+
+struct DomainExecCapHandler {
+    programs: Arc<Vec<DomainProgram>>,
+    child_fs: Arc<Option<HostCap>>,
+    jobs: Mutex<JobTable>,
+}
+
+impl CapHandler for DomainExecCapHandler {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn KernelGuestMem>,
+    ) -> CapOutcome {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let r = if op != EXEC_RUN {
+            jobs.handle_kernel(op, args, mem)
+        } else {
+            match run_args_kernel(args, mem) {
+                Ok((argv, stdin)) => domain_dispatch_run(
+                    &self.programs,
+                    (*self.child_fs).as_ref(),
+                    &mut jobs,
+                    argv,
+                    stdin,
+                ),
+                Err(e) => e,
+            }
+        };
+        CapOutcome::Ready(vec![r])
+    }
 }
 
 fn domain_dispatch(
@@ -128,6 +183,16 @@ fn domain_dispatch(
         Ok(x) => x,
         Err(e) => return e,
     };
+    domain_dispatch_run(programs, child_fs, jobs, argv, stdin)
+}
+
+fn domain_dispatch_run(
+    programs: &[DomainProgram],
+    child_fs: Option<&HostCap>,
+    jobs: &mut JobTable,
+    argv: Vec<String>,
+    stdin: Vec<u8>,
+) -> i64 {
     let Some(p) = programs.iter().find(|p| p.name == argv[0]) else {
         return EPERM; // outside the registry: refused, not a trap
     };
@@ -173,6 +238,35 @@ fn domain_dispatch(
     }
 }
 
+struct HostExecCapHandler {
+    allow: Arc<Vec<String>>,
+    jobs: Mutex<JobTable>,
+}
+
+impl CapHandler for HostExecCapHandler {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn KernelGuestMem>,
+    ) -> CapOutcome {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let r = if op != EXEC_RUN {
+            jobs.handle_kernel(op, args, mem)
+        } else {
+            match run_args_kernel(args, mem) {
+                Ok((argv, stdin)) => host_dispatch_run(&self.allow, &mut jobs, argv, stdin),
+                Err(e) => e,
+            }
+        };
+        CapOutcome::Ready(vec![r])
+    }
+}
+
 fn host_exec_handler(
     allow: Arc<Vec<String>>,
 ) -> impl Fn(&NodeRef) -> HostProc + Send + Sync + 'static {
@@ -205,6 +299,15 @@ fn host_dispatch(
         Ok(x) => x,
         Err(e) => return e,
     };
+    host_dispatch_run(allow, jobs, argv, stdin)
+}
+
+fn host_dispatch_run(
+    allow: &[String],
+    jobs: &mut JobTable,
+    argv: Vec<String>,
+    stdin: Vec<u8>,
+) -> i64 {
     if !allow.is_empty() && !allow.iter().any(|a| a == &argv[0]) {
         return EPERM; // outside the allowlist: refused, not a trap
     }

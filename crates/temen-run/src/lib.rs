@@ -62,7 +62,7 @@ pub mod posix;
 mod runtime_bridge;
 pub use held::hold;
 #[doc(hidden)]
-pub use runtime_bridge::runtime_cutover_count;
+pub use runtime_bridge::{external_proc_adapter_calls, runtime_cutover_count};
 use temen_jit::{CompiledModule, JitFrameLoc, JitOutcome, Parks, TrapKind};
 pub use temen_peval::{SpecArg, SpecConfig};
 
@@ -6628,6 +6628,63 @@ pub fn run_powerbox_with_host(
     inst.run_with_caps_and_host(Backend::Jit, &config, &[], host_setup)
 }
 
+/// Interactive variant of [`run_powerbox_cfg`] for `temen-run --interactive`: wires host stdin
+/// (one line at a time) and a flushing stdout tee directly onto `temen-runtime`'s [`StdPowerbox`],
+/// falling back to [`run_powerbox_with_host`] only if the module requires an unmigrated legacy
+/// feature (e.g. durable shadow memory or `limits.{channel,maps}`).
+pub fn run_powerbox_interactive(
+    module: &Module,
+    args: &[&[u8]],
+    env: &[&[u8]],
+    limits: Limits,
+) -> Result<Run, String> {
+    temen_verify::verify_module(module)
+        .map_err(|e| format!("verification failed (fail-closed): {e:?}"))?;
+    validate_powerbox_manifest(module)?;
+    let inst = Instance {
+        module: Arc::new(module.clone()),
+        binding: None,
+        hooks: None,
+    };
+    let config = RunConfig {
+        limits: limits.clone(),
+        stdin: Vec::new(),
+        memory_size_log2: None,
+        args: args.iter().map(|s| s.to_vec()).collect(),
+        env: env.iter().map(|s| s.to_vec()).collect(),
+        ..RunConfig::default()
+    };
+    let args_blob = config.args_blob()?;
+    if let Some(res) = runtime_bridge::try_run_instance_native_with_stdio(
+        Backend::Jit,
+        &inst,
+        module,
+        &config,
+        args_blob,
+        &[],
+        false,
+        true,
+    ) {
+        return res;
+    }
+    use std::io::{BufRead, Write};
+    let mut live_stdio = |host: &mut Host| {
+        host.set_stdin_source(Box::new(|| {
+            let mut line = Vec::new();
+            let _ = std::io::stdin().lock().read_until(b'\n', &mut line);
+            Some(line)
+        }));
+        host.set_stream_tee(Box::new(|role, bytes: &[u8]| {
+            if role == temen_interp::StreamRole::Out {
+                let mut out = std::io::stdout().lock();
+                out.write_all(bytes).ok();
+                out.flush().ok();
+            }
+        }));
+    };
+    run_powerbox_with_host(module, &[], args, env, limits, Some(&mut live_stdio))
+}
+
 /// **A powerbox program compiled once, run many times** — the build-once/run-many split for the §3e
 /// powerbox path. [`run_powerbox`] JIT-compiles the whole module on *every* call (~ms of Cranelift
 /// codegen, dominating small programs); a caller that runs the same module against many inputs — the
@@ -8130,6 +8187,140 @@ pub enum Mint {
     Inherit,
 }
 
+/// Thin `temen_interp::GuestMem` -> `temen_kernel::GuestMem` adapter used ONLY when a native
+/// [`HostCap::cap_handler`] runs on the legacy `Backend::TreeWalk` oracle so one `CapHandler`
+/// serves all backends (Invariant 15). Never constructed on `temen-runtime` (`Bytecode` / `Jit`).
+struct InterpMemAsKernelMem<'a>(std::sync::Mutex<&'a mut dyn temen_interp::GuestMem>);
+
+// SAFETY: `InterpMemAsKernelMem` is constructed on the stack strictly for the duration of one
+// synchronous `CapHandler::call` invocation on the TreeWalk oracle thread, and the inner `Mutex`
+// serializes all accesses to the borrowed `GuestMem`. Every `temen_interp::GuestMem` in TreeWalk
+// (`Mem`, `SoleMem`, `WindowMem`, `RecordingMem`) holds only owned memory/buffers with no `!Send`
+// thread-local state.
+unsafe impl Send for InterpMemAsKernelMem<'_> {}
+unsafe impl Sync for InterpMemAsKernelMem<'_> {}
+
+impl temen_kernel::GuestMem for InterpMemAsKernelMem<'_> {
+    fn window_size(&self) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .window_size()
+    }
+
+    fn reserved_size(&self) -> u64 {
+        self.window_size()
+    }
+
+    fn page_size(&self) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .page_size()
+            .max(1) as u64
+    }
+
+    fn read_bytes(&self, offset: u64, out: &mut [u8]) -> Result<(), temen_kernel::Trap> {
+        let bytes = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_bytes(offset, out.len() as u64)
+            .ok_or(temen_kernel::Trap::MemoryFault)?;
+        out.copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    fn write_bytes(&self, offset: u64, src: &[u8]) -> Result<(), temen_kernel::Trap> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_bytes(offset, src)
+            .ok_or(temen_kernel::Trap::MemoryFault)
+    }
+
+    fn protect(
+        &self,
+        offset: u64,
+        len: u64,
+        prot: temen_kernel::PageProt,
+    ) -> Result<(), temen_kernel::Trap> {
+        let bits = match prot {
+            temen_kernel::PageProt::None => 0,
+            temen_kernel::PageProt::Ro => 1,
+            temen_kernel::PageProt::Rw => 3,
+        };
+        let rc = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .protect(offset, len, bits);
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(temen_kernel::Trap::MemoryFault)
+        }
+    }
+
+    fn grow(&self, new_size: u64) -> Result<u64, temen_kernel::Trap> {
+        let prev = self.window_size();
+        if new_size <= prev {
+            Ok(prev)
+        } else {
+            Err(temen_kernel::Trap::MemoryFault)
+        }
+    }
+
+    fn page_runs(&self) -> Vec<temen_kernel::PageRun> {
+        Vec::new()
+    }
+}
+
+fn map_kernel_trap_to_interp(t: temen_kernel::Trap) -> temen_interp::Trap {
+    match t {
+        temen_kernel::Trap::OutOfFuel | temen_kernel::Trap::Killed => temen_interp::Trap::OutOfFuel,
+        temen_kernel::Trap::DivByZero => temen_interp::Trap::DivByZero,
+        temen_kernel::Trap::IntOverflow => temen_interp::Trap::IntOverflow,
+        temen_kernel::Trap::MemoryFault => temen_interp::Trap::MemoryFault,
+        temen_kernel::Trap::StackOverflow => temen_interp::Trap::StackOverflow,
+        temen_kernel::Trap::IndirectCallType => temen_interp::Trap::IndirectCallType,
+        temen_kernel::Trap::Unreachable => temen_interp::Trap::Unreachable,
+        temen_kernel::Trap::BadConversion => temen_interp::Trap::BadConversion,
+        temen_kernel::Trap::CapFault => temen_interp::Trap::CapFault,
+        temen_kernel::Trap::Exit(code) => temen_interp::Trap::Exit(code),
+        temen_kernel::Trap::FiberFault => temen_interp::Trap::FiberFault,
+        temen_kernel::Trap::ThreadFault => temen_interp::Trap::ThreadFault,
+        temen_kernel::Trap::Malformed => temen_interp::Trap::Malformed,
+    }
+}
+
+fn cap_handler_as_host_proc(handler: Arc<dyn temen_runtime::CapHandler>) -> HostProc {
+    Box::new(
+        move |op: u32,
+              args: &[i64],
+              out: &mut [i64],
+              mem: Option<&mut dyn temen_interp::GuestMem>,
+              _minter: Option<&mut dyn temen_interp::RegionMinter>| {
+            let adapter = mem.map(|m| InterpMemAsKernelMem(std::sync::Mutex::new(m)));
+            let mem_arg: Option<&dyn temen_kernel::GuestMem> =
+                adapter.as_ref().map(|a| a as &dyn temen_kernel::GuestMem);
+            match handler.call(
+                temen_kernel::DomainId(0),
+                temen_kernel::ContextId(0),
+                0,
+                cap_id::HOST_PROC,
+                op,
+                args,
+                mem_arg,
+            ) {
+                temen_kernel::CapOutcome::Ready(vals) => temen_interp::put_results(out, &vals),
+                temen_kernel::CapOutcome::Trap(t) => Err(map_kernel_trap_to_interp(t)),
+                temen_kernel::CapOutcome::Park { .. } => Err(temen_interp::Trap::CapFault),
+            }
+        },
+    )
+}
+
 #[derive(Clone)]
 pub struct HostCap {
     type_id: u32,
@@ -8381,6 +8572,69 @@ impl HostCap {
             runtime_grant: Some(runtime_bridge::RuntimeGrant::AddressSpace { op }),
         }
     }
+
+    /// A **host-defined** capability implemented directly as a `temen-runtime` [`CapHandler`]
+    /// using `temen_kernel::GuestMem` — runs natively on `temen-runtime` (`Bytecode` and `Jit`)
+    /// with zero `ExternalProcAdapter` or `temen_interp::HostProc` indirection.
+    ///
+    /// Also provides a thin `temen_interp::GuestMem` -> `temen_kernel::GuestMem` bridge so
+    /// `Backend::TreeWalk` oracle differential runs execute the exact same handler (Invariant 15).
+    pub fn cap_handler(
+        op: u32,
+        make: impl Fn() -> Arc<dyn temen_runtime::CapHandler> + Send + Sync + 'static,
+    ) -> HostCap {
+        let make = Arc::new(make);
+        let rt_make = Arc::clone(&make);
+        HostCap {
+            type_id: cap_id::HOST_PROC,
+            op,
+            grant: Arc::new(move |h, _| {
+                let fork: temen_interp::HostProcFork = Arc::new({
+                    let make = Arc::clone(&make);
+                    move |_pid| {
+                        let proc_fn = cap_handler_as_host_proc(make());
+                        Some(temen_interp::ForkedProc::shared(
+                            ProcHandler::Sync(proc_fn),
+                            temen_interp::CapState::Uncaptured,
+                        ))
+                    }
+                });
+                let proc_fn = cap_handler_as_host_proc(make());
+                h.grant_host_proc(
+                    HostProcGrant::new(
+                        ProcHandler::Sync(proc_fn),
+                        temen_interp::CapState::Uncaptured,
+                    )
+                    .forkable(fork),
+                )
+            }),
+            unbound: false,
+            offer: None,
+            iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::CapHandler {
+                op,
+                make: rt_make,
+                shared_key: None,
+            }),
+        }
+    }
+
+    /// Attach a native `temen-runtime` [`CapHandler`] factory to an existing [`HostCap`] so
+    /// `Bytecode`/`Jit` runs dispatch directly through `CapRouter` with zero `ExternalProcAdapter`
+    /// while legacy `TreeWalk` / `Host` installs retain their payer-charged `HostProc`.
+    pub(crate) fn with_runtime_cap_handler(
+        mut self,
+        op: u32,
+        make: impl Fn() -> Arc<dyn temen_runtime::CapHandler> + Send + Sync + 'static,
+    ) -> HostCap {
+        self.runtime_grant = Some(runtime_bridge::RuntimeGrant::CapHandler {
+            op,
+            make: Arc::new(make),
+            shared_key: None,
+        });
+        self
+    }
+
     /// A **host-defined** capability (iface [`cap_id::HOST_PROC`]) — arbitrary semantics behind a named
     /// import, the wasm-like escape hatch. `op` is the operation this name selects; `make` builds a
     /// fresh handler per host (called once per backend, so it must be re-buildable). The handler is
@@ -8827,6 +9081,7 @@ pub use temen_interp::MemEvent;
 
 /// A per-host memory-hook handler: observe each [`MemEvent`]; return `Err(Trap)` to veto — the run
 /// aborts with that trap, with ordinary backend-identical cap-trap semantics.
+pub use temen_interp::Trap as MemHookTrap;
 pub type MemHookFn = Box<dyn FnMut(MemEvent) -> Result<(), Trap> + Send>;
 
 /// The hook binding a hooked [`Instance`] carries: a re-buildable handler factory (called once per

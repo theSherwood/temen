@@ -24,7 +24,7 @@
 //! (`--emit-text`), or run as a kernel. See `--help`.
 
 use std::hash::{BuildHasher, RandomState};
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,8 +32,8 @@ use std::{env, fs, process};
 
 use temen_ir::Module;
 use temen_run::{
-    is_named_powerbox_entry, run_kernel, run_powerbox_with_host, specialize_module, Limits,
-    Outcome, SpecArg, SpecializeOpts, Value,
+    is_named_powerbox_entry, run_kernel, run_powerbox_cfg, run_powerbox_interactive,
+    specialize_module, Limits, Outcome, SpecArg, SpecializeOpts, Value,
 };
 use temen_verify::verify_module;
 
@@ -207,26 +207,14 @@ fn try_main() -> Result<(), String> {
                 .chain(guest_args.iter().map(|s| s.as_bytes()))
                 .collect()
         };
-        // Interactive: the guest's `read` pulls the real stdin a line at a time as it asks (a lazy
-        // `Host` stdin source), and each `write` to its stdout goes straight to the real stream (a
-        // tee, flushed per write) — the run still captures stdout, so it is *not* echoed again below.
-        let mut live_stdio = |host: &mut temen_interp::Host| {
-            host.set_stdin_source(Box::new(|| {
-                let mut line = Vec::new();
-                let _ = std::io::stdin().lock().read_until(b'\n', &mut line);
-                Some(line)
-            }));
-            host.set_stream_tee(Box::new(|role, bytes: &[u8]| {
-                if role == temen_interp::StreamRole::Out {
-                    let mut out = std::io::stdout().lock();
-                    out.write_all(bytes).ok();
-                    out.flush().ok();
-                }
-            }));
+        // Interactive: the guest's `read` pulls the real stdin a line at a time, and each `write`
+        // to its stdout goes straight to the real stream (a tee, flushed per write) — the run
+        // still captures stdout, so it is *not* echoed again below.
+        let run = if interactive {
+            run_powerbox_interactive(&module, &argv, &[], limits)?
+        } else {
+            run_powerbox_cfg(&module, &stdin, &argv, &[], limits)?
         };
-        let host_setup: Option<&mut dyn FnMut(&mut temen_interp::Host)> =
-            interactive.then_some(&mut live_stdio);
-        let run = run_powerbox_with_host(&module, &stdin, &argv, &[], limits, host_setup)?;
         // Flush captured output to the real streams (process::exit skips destructors, so flush
         // explicitly), then terminate with the guest's exit code.
         let mut out = std::io::stdout().lock();

@@ -15,3 +15,5 @@ publish = false
 temen-ir.workspace = true
 temen-interp.workspace = true
 temen-encode = { path = "../temen-encode" }
+temen-kernel.workspace = true
+temen-runtime = { path = "../temen-runtime", default-features = false }

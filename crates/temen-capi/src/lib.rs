@@ -23,11 +23,13 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::time::Duration;
 
-use temen_interp::{GuestMem, HostProc, Trap};
+use std::sync::Arc;
+use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem, Trap};
 use temen_run::{
     instantiate, instantiate_with_imports, Backend, HostCap, Imports, Instance, Limits, MemEvent,
     MemHookFn, Outcome, Run, RunConfig, Value,
 };
+use temen_runtime::CapHandler;
 
 // ----------------------------------------------------------------------------
 // Status codes
@@ -213,11 +215,11 @@ pub type TemenHostProc = extern "C" fn(
 /// callback gets exactly the §7 confinement the built-in `Stream`/`Memory` caps do. The wrapped
 /// borrow is live only during the callback; retaining the pointer past it is a use-after-free.
 ///
-/// Holds a raw `*mut dyn GuestMem` (no lifetime param, so it appears in the C ABI as a plain opaque
-/// pointer). The pointee is the live window borrow for the in-flight callback; the accessors below
-/// reconstitute it only while C is calling back into us (single-threaded w.r.t. this borrow).
+/// Holds a raw `*const dyn GuestMem` (no lifetime param, so it appears in the C ABI as a plain
+/// opaque pointer). The pointee is the live window borrow for the in-flight callback; the accessors
+/// below reconstitute it only while C is calling back into us.
 pub struct TemenGuestMem {
-    mem: *mut dyn GuestMem,
+    mem: *const dyn GuestMem,
 }
 
 /// Copy `len` bytes from guest window offset `ptr` into `dst`. Returns [`TEMEN_OK`] on success, or
@@ -241,13 +243,10 @@ pub unsafe extern "C" fn temen_guest_read(
         return TEMEN_ERR_FAILED;
     }
     let m = &*shim.mem;
-    match m.read_bytes(ptr, len as u64) {
-        Some(bytes) => {
-            // `read_bytes` guarantees `bytes.len() == len` on success.
-            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len);
-            TEMEN_OK
-        }
-        None => TEMEN_ERR_FAILED,
+    let out = std::slice::from_raw_parts_mut(dst, len);
+    match m.read_bytes(ptr, out) {
+        Ok(()) => TEMEN_OK,
+        Err(_) => TEMEN_ERR_FAILED,
     }
 }
 
@@ -265,17 +264,17 @@ pub unsafe extern "C" fn temen_guest_write(
     src: *const u8,
     len: usize,
 ) -> i32 {
-    let Some(shim) = mem.as_mut() else {
+    let Some(shim) = mem.as_ref() else {
         return TEMEN_ERR_FAILED;
     };
     if src.is_null() {
         return TEMEN_ERR_FAILED;
     }
     let data = std::slice::from_raw_parts(src, len);
-    let m = &mut *shim.mem;
+    let m = &*shim.mem;
     match m.write_bytes(ptr, data) {
-        Some(()) => TEMEN_OK,
-        None => TEMEN_ERR_FAILED,
+        Ok(()) => TEMEN_OK,
+        Err(_) => TEMEN_ERR_FAILED,
     }
 }
 
@@ -355,6 +354,52 @@ pub unsafe extern "C" fn temen_imports_provide_clock(
     provide(i, name, HostCap::clock())
 }
 
+struct CapiHostProc {
+    f: TemenHostProc,
+    ctx: CtxPtr,
+}
+
+impl CapHandler for CapiHostProc {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        let mut buf = [0i64; TEMEN_MAX_RESULTS];
+        // Wrap the guest window (if any) so the C callback can read/write it bounds-checked, via
+        // `temen_guest_read`/`temen_guest_write`. The shim lives on this stack frame for the call
+        // only; the pointer it hands C is dangling the instant `f` returns (documented contract).
+        let mut shim = mem.map(|m| TemenGuestMem {
+            // SAFETY: erase the borrow's lifetime to carry it through the opaque C handle. The
+            // pointer is dereferenced (by `temen_guest_read`/`write`) only during this in-flight
+            // callback, while `m`'s borrow is live.
+            mem: unsafe { std::mem::transmute::<&dyn GuestMem, *const dyn GuestMem>(m) },
+        });
+        let mem_ptr = shim
+            .as_mut()
+            .map_or(ptr::null_mut(), |s| s as *mut TemenGuestMem);
+        let n = (self.f)(
+            self.ctx.0,
+            op,
+            args.as_ptr(),
+            args.len(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            mem_ptr,
+        );
+        if n < 0 {
+            return CapOutcome::Trap(Trap::CapFault);
+        }
+        let n = (n as usize).min(buf.len());
+        CapOutcome::Ready(buf[..n].to_vec())
+    }
+}
+
 /// Bind `name` to a **host-defined** capability implemented by the C callback `f` (operation `op`,
 /// opaque `ctx`). The guest reaches it as `call.sym "<name>"`.
 ///
@@ -371,58 +416,7 @@ pub unsafe extern "C" fn temen_imports_provide_host_proc(
     ctx: *mut c_void,
 ) -> i32 {
     let ctx = CtxPtr(ctx);
-    // `make` is called once per backend host; each builds a fresh `HostProc` that trampolines into `f`.
-    // #1699 — `ctx` is C state nothing here can serialize: `Uncaptured`, so a freeze refuses the
-    // capability rather than thaw it with its state lost.
-    let cap = HostCap::host_proc(
-        op,
-        move |_, _| -> Option<(HostProc, temen_interp::CapState)> {
-            let ctx = ctx;
-            let h: HostProc = Box::new(
-                move |op,
-                      args,
-                      out: &mut [i64],
-                      mem,
-                      _minter: Option<&mut dyn temen_interp::RegionMinter>| {
-                    // Force whole-`ctx` capture (the `Send`/`Sync` wrapper), not the disjoint `ctx.0` field
-                    // (a bare `*mut c_void`, which isn't `Send`) — Rust 2021 edition capture.
-                    let ctx = ctx;
-                    let mut buf = [0i64; TEMEN_MAX_RESULTS];
-                    // Wrap the guest window (if any) so the C callback can read/write it bounds-checked, via
-                    // `temen_guest_read`/`temen_guest_write`. The shim lives on this stack frame for the call only;
-                    // the pointer it hands C is dangling the instant `f` returns (documented contract).
-                    let mut shim = mem.map(|m| TemenGuestMem {
-                        // SAFETY: erase the borrow's lifetime to carry it through the opaque C handle. The
-                        // pointer is dereferenced (by `temen_guest_read`/`write`) only during this in-flight
-                        // callback, while `m`'s borrow is live and otherwise untouched — no aliasing.
-                        mem: unsafe {
-                            std::mem::transmute::<&mut dyn GuestMem, *mut dyn GuestMem>(m)
-                        },
-                    });
-                    let mem_ptr = shim
-                        .as_mut()
-                        .map_or(ptr::null_mut(), |s| s as *mut TemenGuestMem);
-                    let n = f(
-                        ctx.0,
-                        op,
-                        args.as_ptr(),
-                        args.len(),
-                        buf.as_mut_ptr(),
-                        buf.len(),
-                        mem_ptr,
-                    );
-                    if n < 0 {
-                        return Err(Trap::CapFault);
-                    }
-                    let n = (n as usize).min(buf.len());
-                    // The C contract keeps its own `TEMEN_MAX_RESULTS`-slot buffer, whatever the call
-                    // declares; the call's slots take what fits (#2319).
-                    temen_interp::put_results(out, &buf[..n])
-                },
-            );
-            Some((h, temen_interp::CapState::Uncaptured))
-        },
-    );
+    let cap = HostCap::cap_handler(op, move || Arc::new(CapiHostProc { f, ctx }));
     provide(i, name, cap)
 }
 
@@ -578,7 +572,7 @@ pub unsafe extern "C" fn temen_instance_with_mem_hooks(
                 let ctx = ctx;
                 let cev = c_mem_event(ev);
                 if hook(ctx.0, &cev as *const TemenMemEvent) != 0 {
-                    return Err(Trap::CapFault);
+                    return Err(temen_run::MemHookTrap::CapFault);
                 }
                 Ok(())
             })
