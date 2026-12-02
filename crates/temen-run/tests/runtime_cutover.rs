@@ -4,10 +4,16 @@
 //! execute through `temen-runtime` (`Engine::Bytecode` & `Engine::Cranelift`) and preserve full
 //! `HostCap` compatibility (`mem_fs`, custom `HostProc`, streams, exit, args/env).
 
+use std::sync::{Arc, Mutex};
 use temen_run::{
-    instantiate, parse_module, run_kernel, run_powerbox, run_powerbox_cfg, runtime_cutover_count,
-    Backend, HostCap, Limits, Outcome, PowerboxProgram, RunConfig, Value,
+    external_proc_adapter_calls, instantiate, parse_module, run_kernel, run_powerbox,
+    run_powerbox_cfg, runtime_cutover_count, Backend, HostCap, Limits, Outcome, PowerboxProgram,
+    RunConfig, Value,
 };
+
+/// Serializes tests that exercise legacy `HostCap::host_proc` against tests asserting zero
+/// `ExternalProcAdapter` calls so parallel `cargo test` threads never race on the global counter.
+static ADAPTER_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn run_kernel_executes_on_temen_runtime() {
@@ -117,6 +123,7 @@ block 0 () {{
 
 #[test]
 fn instance_run_with_caps_and_parallel_execute_on_temen_runtime() {
+    let _guard = ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Guest resolves custom HostCap "adder" via self.resolve(name) (CAP_SELF op 2) and invokes op 0.
     let m = parse_module(
         r#"
@@ -540,4 +547,307 @@ debug.loc 0 0 2 0 42 5
             "{backend:?} must carry -g source backtrace: {err}"
         );
     }
+}
+
+#[test]
+fn stage3b2_native_cap_handlers_bypass_external_proc_adapter() {
+    let _guard = ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Direct `HostCap::cap_handler` reading & mutating guest memory via `temen_kernel::GuestMem`,
+    //    verified across Bytecode, Cranelift, and TreeWalk (`run_diff`).
+    struct UpperHandler;
+    impl temen_runtime::CapHandler for UpperHandler {
+        fn call(
+            &self,
+            _domain: temen_kernel::DomainId,
+            _ctx: temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            args: &[i64],
+            mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> temen_kernel::CapOutcome {
+            let Some(mem) = mem else {
+                return temen_kernel::CapOutcome::Trap(temen_kernel::Trap::MemoryFault);
+            };
+            let ptr = args[0] as u64;
+            let len = args[1] as usize;
+            let mut buf = vec![0u8; len];
+            if mem.read_bytes(ptr, &mut buf).is_err() {
+                return temen_kernel::CapOutcome::Trap(temen_kernel::Trap::MemoryFault);
+            }
+            for b in &mut buf {
+                b.make_ascii_uppercase();
+            }
+            if mem.write_bytes(ptr, &buf).is_err() {
+                return temen_kernel::CapOutcome::Trap(temen_kernel::Trap::MemoryFault);
+            }
+            temen_kernel::CapOutcome::Ready(vec![len as i64])
+        }
+    }
+
+    let m_upper = parse_module(
+        r#"
+memory 16
+data 32768 "upper"
+data 32784 "stdout"
+data 32800 "hi!"
+func () -> (i64) {
+block 0 () {
+  vh_self = i32.const 0
+  vp_u = i64.const 32768
+  vn_u = i64.const 5
+  vh_u64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_u, vn_u)
+  vh_u = i32.wrap_i64 vh_u64
+  vp_o = i64.const 32784
+  vn_o = i64.const 6
+  vh_o64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_o, vn_o)
+  vh_o = i32.wrap_i64 vh_o64
+  vp = i64.const 32800
+  vlen = i64.const 3
+  vn = call.cap 13 0 (i64, i64) -> (i64) vh_u (vp, vlen)
+  vw = call.cap 0 1 (i64, i64) -> (i64) vh_o (vp, vn)
+  return vw
+}
+}
+"#,
+    )
+    .expect("parse upper");
+    let inst_upper = instantiate(m_upper).expect("inst upper");
+    let cap_upper = HostCap::cap_handler(0, || Arc::new(UpperHandler));
+
+    let ext_before = external_proc_adapter_calls();
+    for backend in [Backend::Bytecode, Backend::Jit, Backend::TreeWalk] {
+        let cut_before = runtime_cutover_count();
+        let r = inst_upper
+            .run_with_caps(
+                backend,
+                &RunConfig::default(),
+                &[("upper", cap_upper.clone())],
+            )
+            .expect("upper run");
+        assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(3)]));
+        assert_eq!(r.stdout, b"HI!");
+        if !matches!(backend, Backend::TreeWalk) {
+            assert!(runtime_cutover_count() > cut_before);
+        }
+    }
+    assert_eq!(
+        external_proc_adapter_calls(),
+        ext_before,
+        "HostCap::cap_handler must never touch ExternalProcAdapter"
+    );
+
+    // 2. `mem_fs`, `mem_fs_shared_cap`, and `host_fs`: open, write, seek, read, close.
+    let m_fs = parse_module(
+        r#"
+memory 16
+data 32768 "fs"
+data 32784 "stdout"
+data 32800 "note.txt"
+data 32816 "hello"
+func () -> (i64) {
+block 0 () {
+  vh_self = i32.const 0
+  vp_fs = i64.const 32768
+  vn_fs = i64.const 2
+  vh_fs64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_fs, vn_fs)
+  vh_fs = i32.wrap_i64 vh_fs64
+  vp_out = i64.const 32784
+  vn_out = i64.const 6
+  vh_out64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_out, vn_out)
+  vh_out = i32.wrap_i64 vh_out64
+  vp_path = i64.const 32800
+  vn_path = i64.const 8
+  vflags = i64.const 19
+  vfd = call.cap 13 0 (i64, i64, i64) -> (i64) vh_fs (vp_path, vn_path, vflags)
+  vp_data = i64.const 32816
+  vn_data = i64.const 5
+  vw = call.cap 13 2 (i64, i64, i64) -> (i64) vh_fs (vfd, vp_data, vn_data)
+  vz = i64.const 0
+  vs = call.cap 13 3 (i64, i64, i64) -> (i64) vh_fs (vfd, vz, vz)
+  vp_buf = i64.const 33000
+  vr = call.cap 13 1 (i64, i64, i64) -> (i64) vh_fs (vfd, vp_buf, vn_data)
+  vc = call.cap 13 4 (i64) -> (i64) vh_fs (vfd)
+  vo = call.cap 0 1 (i64, i64) -> (i64) vh_out (vp_buf, vr)
+  return vo
+}
+}
+"#,
+    )
+    .expect("parse fs");
+    let inst_fs = instantiate(m_fs).expect("inst fs");
+    let shared_handle = temen_run::fs::MemFsHandle::new(false);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("temen_stage3b2_host_fs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir temp host_fs");
+
+    let ext_before = external_proc_adapter_calls();
+    for (label, cap) in [
+        ("mem_fs", temen_run::fs::mem_fs()),
+        (
+            "mem_fs_shared",
+            temen_run::fs::mem_fs_shared_cap(&shared_handle),
+        ),
+        ("host_fs", temen_run::fs::host_fs(tmp_dir.clone())),
+    ] {
+        for backend in [Backend::Bytecode, Backend::Jit] {
+            let cut_before = runtime_cutover_count();
+            let r = inst_fs
+                .run_with_caps(backend, &RunConfig::default(), &[("fs", cap.clone())])
+                .unwrap_or_else(|e| panic!("{label} on {backend:?}: {e}"));
+            assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(5)]));
+            assert_eq!(r.stdout, b"hello");
+            assert!(runtime_cutover_count() > cut_before);
+        }
+    }
+    let (files, _) = shared_handle.seed();
+    assert!(
+        files
+            .iter()
+            .any(|(k, v)| k == "note.txt" && v.as_slice() == b"hello"),
+        "mem_fs_shared_cap writes must persist on MemFsHandle"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(
+        external_proc_adapter_calls(),
+        ext_before,
+        "mem_fs / mem_fs_shared_cap / host_fs must never touch ExternalProcAdapter"
+    );
+
+    // 3. `scripted_exec` and `domain_exec` via native `CapHandler`.
+    let m_exec = parse_module(
+        r#"
+memory 16
+data 32768 "exec"
+data 32784 "stdout"
+data 32800 "greet"
+func () -> (i64) {
+block 0 () {
+  vh_self = i32.const 0
+  vp_ex = i64.const 32768
+  vn_ex = i64.const 4
+  vh_ex64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_ex, vn_ex)
+  vh_ex = i32.wrap_i64 vh_ex64
+  vp_out = i64.const 32784
+  vn_out = i64.const 6
+  vh_out64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_out, vn_out)
+  vh_out = i32.wrap_i64 vh_out64
+  vp_cmd = i64.const 32800
+  vn_cmd = i64.const 5
+  vz = i64.const 0
+  vjob = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh_ex (vp_cmd, vn_cmd, vz, vz)
+  vp_buf = i64.const 33000
+  vcap = i64.const 64
+  vn = call.cap 13 1 (i64, i64, i64) -> (i64) vh_ex (vjob, vp_buf, vcap)
+  vw = call.cap 0 1 (i64, i64) -> (i64) vh_out (vp_buf, vn)
+  vst = call.cap 13 3 (i64) -> (i64) vh_ex (vjob)
+  vc = call.cap 13 4 (i64) -> (i64) vh_ex (vjob)
+  return vst
+}
+}
+"#,
+    )
+    .expect("parse exec");
+    let inst_exec = instantiate(m_exec).expect("inst exec");
+
+    let cap_scripted = temen_run::exec::scripted_exec(vec![temen_run::exec::ScriptedEntry {
+        argv_prefix: vec!["greet".into()],
+        stdout: b"yo".to_vec(),
+        stderr: Vec::new(),
+        exit: 11,
+    }]);
+
+    let child_mod = parse_module(
+        r#"
+memory 16
+data 32768 "stdout"
+data 32784 "yo"
+func () -> (i64) {
+block 0 () {
+  vh_self = i32.const 0
+  vp_o = i64.const 32768
+  vn_o = i64.const 6
+  vh_o64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp_o, vn_o)
+  vh_o = i32.wrap_i64 vh_o64
+  vp = i64.const 32784
+  vn = i64.const 2
+  vw = call.cap 0 1 (i64, i64) -> (i64) vh_o (vp, vn)
+  vrc = i64.const 11
+  return vrc
+}
+}
+"#,
+    )
+    .expect("parse child");
+    let cap_domain = temen_run::exec::domain_exec(vec![temen_run::exec::DomainProgram {
+        name: "greet".into(),
+        instance: Arc::new(instantiate(child_mod).expect("inst child")),
+        limits: Limits::default(),
+    }]);
+
+    let ext_before = external_proc_adapter_calls();
+    for (label, cap) in [("scripted_exec", cap_scripted), ("domain_exec", cap_domain)] {
+        for backend in [Backend::Bytecode, Backend::Jit] {
+            let cut_before = runtime_cutover_count();
+            let r = inst_exec
+                .run_with_caps(backend, &RunConfig::default(), &[("exec", cap.clone())])
+                .unwrap_or_else(|e| panic!("{label} on {backend:?}: {e}"));
+            assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(11)]));
+            assert_eq!(r.stdout, b"yo");
+            assert!(runtime_cutover_count() > cut_before);
+        }
+    }
+    assert_eq!(
+        external_proc_adapter_calls(),
+        ext_before,
+        "scripted_exec and domain_exec must never touch ExternalProcAdapter"
+    );
+
+    // 4. `posix::net_cap` via native `temen_posix::net_cap_handler`.
+    let m_net = parse_module(
+        r#"
+memory 16
+data 32768 "net"
+func () -> (i64) {
+block 0 () {
+  vh_self = i32.const 0
+  vp = i64.const 32768
+  vn = i64.const 3
+  vh64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp, vn)
+  vh = i32.wrap_i64 vh64
+  vbadfd = i64.const 999
+  vhow = i64.const 2
+  vrc = call.cap 13 3 (i64, i64) -> (i64) vh (vbadfd, vhow)
+  return vrc
+}
+}
+"#,
+    )
+    .expect("parse net");
+    let inst_net = instantiate(m_net).expect("inst net");
+    let (pcap, posix) = temen_run::posix::posix_cap(0, 0, Vec::new());
+    let ncap = temen_run::posix::net_cap(&posix);
+    let ext_before = external_proc_adapter_calls();
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let cut_before = runtime_cutover_count();
+        let r = inst_net
+            .run_with_caps(
+                backend,
+                &RunConfig::default(),
+                &[("posix", pcap.clone()), ("net", ncap.clone())],
+            )
+            .unwrap_or_else(|e| panic!("net_cap on {backend:?}: {e}"));
+        assert_eq!(
+            r.outcome,
+            Outcome::Returned(vec![Value::I64(temen_ir::errno::EBADF)])
+        );
+        assert!(runtime_cutover_count() > cut_before);
+    }
+    assert_eq!(
+        external_proc_adapter_calls(),
+        ext_before,
+        "posix::net_cap must never touch ExternalProcAdapter"
+    );
 }

@@ -134,11 +134,13 @@ pub const STD_HANDLE_CLOCK: i32 = 5;
 pub const STD_HANDLE_MEMORY: i32 = 6;
 
 type StreamTeeFn = Box<dyn Fn(&[u8]) + Send + Sync>;
+type StdinSourceFn = Box<dyn FnMut() -> Option<Vec<u8>> + Send>;
 
 struct StdState {
     stdin: Vec<u8>,
     stdin_pos: usize,
     stdin_closed: bool,
+    stdin_source: Option<StdinSourceFn>,
     stdout: Vec<u8>,
     stdout_closed: bool,
     stderr: Vec<u8>,
@@ -167,6 +169,7 @@ impl StdPowerbox {
                 stdin,
                 stdin_pos: 0,
                 stdin_closed: false,
+                stdin_source: None,
                 stdout: Vec::new(),
                 stdout_closed: false,
                 stderr: Vec::new(),
@@ -192,6 +195,16 @@ impl StdPowerbox {
     /// Advance the virtual clock offset by `delta_ns` nanoseconds.
     pub fn advance_clock_ns(&self, delta_ns: u64) {
         self.clock_offset_ns.fetch_add(delta_ns, Ordering::AcqRel);
+    }
+
+    /// Install a lazy `stdin` refill callback invoked whenever a guest `stdin.read` exhausts the
+    /// buffered bytes (e.g. `temen-run --interactive` reading one line at a time from host stdin).
+    /// Returning `None` or an empty `Vec` signals EOF.
+    pub fn set_stdin_source(&self, src: impl FnMut() -> Option<Vec<u8>> + Send + 'static) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stdin_source = Some(Box::new(src));
     }
 
     /// Install a live tee callback invoked whenever guest writes to `stdout`.
@@ -360,6 +373,17 @@ impl CapHandler for StdPowerbox {
                         if len == 0 {
                             return CapOutcome::Ready(vec![0]);
                         }
+                        if st.stdin_pos >= st.stdin.len() {
+                            if let Some(ref mut src) = st.stdin_source {
+                                if let Some(more) = src() {
+                                    if !more.is_empty() {
+                                        st.stdin.clear();
+                                        st.stdin.extend_from_slice(&more);
+                                        st.stdin_pos = 0;
+                                    }
+                                }
+                            }
+                        }
                         let avail = st.stdin.len().saturating_sub(st.stdin_pos);
                         let n = len.min(avail);
                         if n == 0 {
@@ -483,5 +507,62 @@ impl CapHandler for StdPowerbox {
             }
             _ => CapOutcome::Trap(Trap::CapFault),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mem::BytecodeMem;
+    use temen_kernel::GuestMem;
+
+    #[test]
+    fn stdin_source_refills_lazily_and_tees_stdout() {
+        let pb = StdPowerbox::new(Vec::new());
+        let mut lines = std::collections::VecDeque::from(vec![b"hi\n".to_vec(), b"bye\n".to_vec()]);
+        pb.set_stdin_source(move || lines.pop_front());
+        let teed = Arc::new(Mutex::new(Vec::new()));
+        let teed_cb = Arc::clone(&teed);
+        pb.set_stdout_tee(move |b| teed_cb.lock().unwrap().extend_from_slice(b));
+
+        let mem = BytecodeMem::new(16, 16, &[]).expect("mem");
+        let call = |h: i32, op: u32, ptr: u64, len: u64| {
+            pb.call(
+                DomainId(0),
+                ContextId(0),
+                h,
+                cap_id::STREAM,
+                op,
+                &[ptr as i64, len as i64],
+                Some(mem.as_ref() as &dyn GuestMem),
+            )
+        };
+
+        // First read pulls "hi\n" (3 bytes).
+        assert_eq!(
+            call(STD_HANDLE_STDIN, 0, 32768, 16),
+            CapOutcome::Ready(vec![3])
+        );
+        let mut buf = [0u8; 3];
+        mem.read_bytes(32768, &mut buf).unwrap();
+        assert_eq!(&buf, b"hi\n");
+
+        // Echo to stdout and verify tee + capture both see it.
+        assert_eq!(
+            call(STD_HANDLE_STDOUT, 1, 32768, 3),
+            CapOutcome::Ready(vec![3])
+        );
+        assert_eq!(pb.stdout(), b"hi\n");
+        assert_eq!(&*teed.lock().unwrap(), b"hi\n");
+
+        // Second read pulls "bye\n" (4 bytes), third read hits EOF (0).
+        assert_eq!(
+            call(STD_HANDLE_STDIN, 0, 32768, 16),
+            CapOutcome::Ready(vec![4])
+        );
+        assert_eq!(
+            call(STD_HANDLE_STDIN, 0, 32768, 16),
+            CapOutcome::Ready(vec![0])
+        );
     }
 }

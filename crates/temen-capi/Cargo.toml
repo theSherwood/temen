@@ -18,5 +18,6 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 temen-ir.workspace = true
 temen-text.workspace = true
 temen-encode.workspace = true
-temen-interp.workspace = true
+temen-kernel.workspace = true
+temen-runtime = { path = "../temen-runtime", default-features = false }
 temen-run = { path = "../temen-run" }

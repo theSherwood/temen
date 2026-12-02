@@ -37,7 +37,7 @@ use temen_ir::ResolvedCap;
 
 mod runtime;
 mod state;
-pub use runtime::{PosixCapHandler, PosixHooks};
+pub use runtime::{net_cap_handler, PosixCapHandler, PosixHooks};
 pub use state::StateError;
 
 /// Op numbers on the shared `HOST_PROC` handle; [`resolve`] maps libc names to these.
@@ -3263,27 +3263,37 @@ pub fn net_cap_factory(posix: &Posix) -> impl Fn() -> (HostProc, CapState) + Sen
     }
 }
 
+pub(crate) fn net_dispatch(
+    world: &Arc<Mutex<World>>,
+    proc_: &Arc<Mutex<Proc>>,
+    op: u32,
+    args: &[i64],
+    mem: Option<&mut dyn GuestMem>,
+) -> Result<i64, Trap> {
+    let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = proc_.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = Ctx {
+        w: &mut w,
+        p: &mut p,
+        wake_after: Vec::new(),
+    };
+    match op {
+        NET_CONNECT => st.net_connect(args, mem),
+        NET_BIND => st.net_bind(args, mem),
+        NET_ACCEPT => st.net_accept(args, mem),
+        NET_SHUTDOWN => Ok(st.net_shutdown(args)),
+        NET_RESOLVE => st.net_resolve(args, mem),
+        _ => Err(Trap::CapFault),
+    }
+}
+
 /// Build the `net` capability's [`HostProc`] handler over shared `inner`: the tiny authority surface
 /// (connect / bind / accept / shutdown / resolve). An unknown op is a clean `CapFault`.
 fn net_handler(world: Arc<Mutex<World>>, proc_: Arc<Mutex<Proc>>) -> HostProc {
     Box::new(
         move |op, args, out, mem, _minter: Option<&mut dyn temen_interp::RegionMinter>| {
-            let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
-            let mut p = proc_.lock().unwrap_or_else(|e| e.into_inner());
-            let mut st = Ctx {
-                w: &mut w,
-                p: &mut p,
-                wake_after: Vec::new(),
-            };
-            let r = match op {
-                NET_CONNECT => st.net_connect(args, mem),
-                NET_BIND => st.net_bind(args, mem),
-                NET_ACCEPT => st.net_accept(args, mem),
-                NET_SHUTDOWN => Ok(st.net_shutdown(args)),
-                NET_RESOLVE => st.net_resolve(args, mem),
-                _ => Err(Trap::CapFault),
-            };
-            put_results(out, &[r?])
+            let r = net_dispatch(&world, &proc_, op, args, mem)?;
+            put_results(out, &[r])
         },
     )
 }

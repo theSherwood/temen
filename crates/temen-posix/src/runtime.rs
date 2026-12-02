@@ -894,3 +894,38 @@ impl Posix {
             .clone()
     }
 }
+
+struct NetCapHandler {
+    world: Arc<Mutex<World>>,
+    root: Arc<Mutex<Proc>>,
+}
+
+impl CapHandler for NetCapHandler {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn KernelGuestMem>,
+    ) -> CapOutcome {
+        let mut adapter = mem.map(KernelMemAdapter);
+        let mem_arg: Option<&mut dyn InterpGuestMem> =
+            adapter.as_mut().map(|a| a as &mut dyn InterpGuestMem);
+        match crate::net_dispatch(&self.world, &self.root, op, args, mem_arg) {
+            Ok(r) => CapOutcome::Ready(vec![r]),
+            Err(t) => CapOutcome::Trap(map_trap(t)),
+        }
+    }
+}
+
+/// Native `temen-runtime` [`CapHandler`] for the `net` capability over an existing [`Posix`]
+/// personality (POSIX.md §5a), sharing the same dispatch as [`crate::net_cap_factory`].
+pub fn net_cap_handler(posix: &Posix) -> Arc<dyn CapHandler> {
+    Arc::new(NetCapHandler {
+        world: Arc::clone(&posix.world),
+        root: Arc::clone(&posix.root),
+    })
+}
