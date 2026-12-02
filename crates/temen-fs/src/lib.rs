@@ -1594,6 +1594,10 @@ impl CapHandler for MemFsCapHandler {
             .handle_kernel(actual_op, actual_args, mem);
         CapOutcome::Ready(vec![r])
     }
+
+    fn reexec_on_replay(&self, _handle: i32, _type_id: u32, _op: u32) -> bool {
+        true
+    }
 }
 
 /// Native `temen-runtime` [`CapHandler`] for the `vm_fs` seam (op in `args[0]`, arguments after).

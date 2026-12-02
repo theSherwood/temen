@@ -93,7 +93,7 @@ block 2 (v5: i32) {
 }
 block 3 (v6: i32, v7: i32) {
   v8 = i32.add v7 v6
-  v9 = i32.const 16384
+  v9 = i64.const 16384
   i32.store v9 v8
   v10 = i32.const -1
   v11 = i32.add v6 v10
@@ -741,9 +741,9 @@ block 6 (va6: i32) {
   }
 }";
 
-/// The `memory` capability's handle in the on-ramp powerbox: the fourth grant of the §3e prefix
-/// (slot 3, first generation).
-const MEMORY_HANDLE: i32 = (1 << 10) | 3;
+/// The `memory` capability's handle in the on-ramp powerbox (`StdPowerbox::configure_run` §3e
+/// prefix: `stdin=0, stdout=1, stderr=2, exit=3, clock=4, memory=5`, first generation).
+const MEMORY_HANDLE: i32 = (1 << 10) | 5;
 
 /// The clock, the stack, and every value [`REGION_LOOP`] keeps: the window counter, both region
 /// handles, and the region counter read through the alias.

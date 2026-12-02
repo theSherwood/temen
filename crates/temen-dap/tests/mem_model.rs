@@ -47,7 +47,7 @@ fn model_run(src: &str) -> Arc<Mutex<MemModel>> {
     let model = Arc::new(Mutex::new(MemModel::new(MemModelCfg::default())));
     let feed = Arc::clone(&model);
     let sink: SharedSink = Arc::new(Mutex::new(
-        move |c: u64, t: usize, e: temen_interp::MemEvent| {
+        move |c: u64, t: usize, e: temen_dap::MemEvent| {
             feed.lock()
                 .unwrap_or_else(|x| x.into_inner())
                 .observe(c, t, e)
@@ -110,7 +110,7 @@ fn model_state_is_seek_consistent() {
         let model = Arc::new(Mutex::new(MemModel::new(MemModelCfg::default())));
         let feed = Arc::clone(&model);
         let sink: SharedSink = Arc::new(Mutex::new(
-            move |c: u64, t: usize, e: temen_interp::MemEvent| {
+            move |c: u64, t: usize, e: temen_dap::MemEvent| {
                 feed.lock()
                     .unwrap_or_else(|x| x.into_inner())
                     .observe(c, t, e)
@@ -158,7 +158,7 @@ fn model_state_is_seek_consistent_after_a_bulk_write() {
         let model = Arc::new(Mutex::new(MemModel::new(MemModelCfg::default())));
         let feed = Arc::clone(&model);
         let sink: SharedSink = Arc::new(Mutex::new(
-            move |c: u64, t: usize, e: temen_interp::MemEvent| {
+            move |c: u64, t: usize, e: temen_dap::MemEvent| {
                 feed.lock()
                     .unwrap_or_else(|x| x.into_inner())
                     .observe(c, t, e)

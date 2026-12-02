@@ -35,8 +35,9 @@ mod loom_tests;
 
 pub use budget::{BudgetId, BudgetSnapshot, BudgetTree, CapAlloc, CapPool, LaneGuard, Limits};
 pub use domain::{
-    pack_fiber_handle, unpack_fiber_handle, ContextMeta, Domain, DomainControl, FiberPoll,
-    FiberResumeClaim, FiberSlotState, HandleSlot, LateHooks, NoopLifecycleHooks,
+    pack_fiber_handle, unpack_fiber_handle, ContextMeta, Domain, DomainControl,
+    DomainTableSnapshot, FiberPoll, FiberResumeClaim, FiberSlotState, HandleSlot, LateHooks,
+    NoopLifecycleHooks,
 };
 pub use mem::{BackedRun, GuestMem, HostMemCaps, PageProt, PageRun, SharedBacking};
 pub use serve::{ServeQueue, SvcReply, SvcReplySlot, SvcRequest, SVC_QUEUE_CAP};

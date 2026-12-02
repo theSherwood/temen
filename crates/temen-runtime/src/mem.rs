@@ -79,8 +79,12 @@ impl BytecodeMem {
         let reserved_bytes = 1u64
             .checked_shl(u32::from(res_log2))
             .ok_or(Trap::MemoryFault)?;
-        let region = Arc::new(Region::new(reserved_bytes, page));
-        Self::new_over_region(region, initial_log2, res_log2, initial_data)
+        let region = if initial_log2 > 26 {
+            Region::sparse(reserved_bytes).unwrap_or_else(|| Region::new(reserved_bytes, page))
+        } else {
+            Region::new(reserved_bytes, page)
+        };
+        Self::new_over_region(Arc::new(region), initial_log2, res_log2, initial_data)
     }
 
     /// Wrap an embedder-supplied [`temen_mem::Region`] (e.g. `browser/`'s `Region::Foreign` or
@@ -165,14 +169,21 @@ impl BytecodeMem {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let page = self.page_size;
         let mapped = self.mapped();
-        let new_region = Arc::new(Region::new(self.reserved, page));
+        let new_region = Arc::new(if mapped > (1u64 << 26) {
+            Region::sparse(self.reserved).unwrap_or_else(|| Region::new(self.reserved, page))
+        } else {
+            Region::new(self.reserved, page)
+        });
         let mut buf = vec![0u8; page as usize];
         let mut off = 0u64;
         for (idx, &prot) in st.prots.iter().enumerate() {
             if off >= mapped {
                 break;
             }
-            if prot != PageProt::None && !st.backed.contains_key(&(idx as u64)) {
+            if prot != PageProt::None
+                && !st.backed.contains_key(&(idx as u64))
+                && !self.region.is_unallocated_at(off)
+            {
                 let len = (mapped - off).min(page) as usize;
                 self.region.read_into(off, &mut buf[..len]);
                 if buf[..len].iter().any(|&b| b != 0) {
@@ -221,12 +232,18 @@ impl BytecodeMem {
                     .copied()
                     .unwrap_or(PageProt::Rw);
                 if prot != PageProt::None && !snap_backed.contains_key(&idx) {
-                    snap.region.read_into(off, &mut buf[..len]);
-                    self.region.write_from(off, &buf[..len]);
-                } else {
+                    if snap.region.is_unallocated_at(off) {
+                        if !self.region.is_unallocated_at(off) {
+                            self.region.write_from(off, &zeros[..len]);
+                        }
+                    } else {
+                        snap.region.read_into(off, &mut buf[..len]);
+                        self.region.write_from(off, &buf[..len]);
+                    }
+                } else if !self.region.is_unallocated_at(off) && off >= self.null_guard {
                     self.region.write_from(off, &zeros[..len]);
                 }
-            } else if off < old_mapped {
+            } else if off < old_mapped && !self.region.is_unallocated_at(off) {
                 let len = (old_mapped - off).min(page) as usize;
                 self.region.write_from(off, &zeros[..len]);
             }
@@ -236,6 +253,69 @@ impl BytecodeMem {
         st.prots = snap_prots;
         st.backed = snap_backed;
         st.shadow = snap_shadow;
+    }
+
+    /// Snapshot the current bytes of every `SharedBacking`-aliased page so debugger rollback can
+    /// restore §13 shared-region writes alongside anonymous window pages.
+    pub fn snapshot_backed_bytes(&self) -> Vec<(Arc<dyn SharedBacking>, u64, Vec<u8>)> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let page = self.page_size as usize;
+        let mut out = Vec::with_capacity(st.backed.len());
+        for bp in st.backed.values() {
+            let mut buf = vec![0u8; page];
+            bp.backing.read_into(bp.region_off, &mut buf);
+            if buf.iter().any(|&b| b != 0) {
+                out.push((Arc::clone(&bp.backing), bp.region_off, buf));
+            } else {
+                out.push((Arc::clone(&bp.backing), bp.region_off, Vec::new()));
+            }
+        }
+        out
+    }
+
+    /// Restore previously captured `SharedBacking`-aliased page contents (debugger rollback).
+    pub fn restore_backed_bytes(&self, backed: &[(Arc<dyn SharedBacking>, u64, Vec<u8>)]) {
+        let zeros = vec![0u8; self.page_size as usize];
+        for (backing, off, data) in backed {
+            if data.is_empty() {
+                backing.write_from(*off, &zeros);
+            } else {
+                backing.write_from(*off, data);
+            }
+        }
+    }
+
+    /// Debugger inspection read over `[0, mapped)` — reads data-segment / variable bytes even
+    /// within the NULL guard prefix without weakening guest memory confinement (Invariant 13).
+    pub fn read_bytes_debug(&self, offset: u64, out: &mut [u8]) -> Result<(), Trap> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(out.len() as u64)
+            .ok_or(Trap::MemoryFault)?;
+        if end > self.mapped() {
+            return Err(Trap::MemoryFault);
+        }
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let page = self.page_size;
+        let mut cur = offset;
+        let mut dst_off = 0usize;
+        while dst_off < out.len() {
+            let pg = cur / page;
+            let pg_off = cur % page;
+            let chunk = ((page - pg_off) as usize).min(out.len() - dst_off);
+            if let Some(bp) = st.backed.get(&pg) {
+                bp.backing
+                    .read_into(bp.region_off + pg_off, &mut out[dst_off..dst_off + chunk]);
+            } else {
+                self.region
+                    .read_into(cur, &mut out[dst_off..dst_off + chunk]);
+            }
+            cur += chunk as u64;
+            dst_off += chunk;
+        }
+        Ok(())
     }
 
     #[inline]

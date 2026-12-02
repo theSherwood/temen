@@ -279,19 +279,18 @@ pub fn inspect_mem_access(code: &Code, state: &ExecState) -> [Option<MemAccess>;
     inspect_mem_event(code, state).map_or([None, None], MemEvent::to_accesses)
 }
 
-/// Match a user-supplied source path against a `DebugInfo` file entry (exact, path-suffix, or
-/// basename).
-fn file_matches(entry: &str, query: &str) -> bool {
-    if entry == query {
-        return true;
-    }
-    if entry.ends_with(query) {
-        let prefix_len = entry.len() - query.len();
-        if prefix_len == 0 || matches!(entry.as_bytes()[prefix_len - 1], b'/' | b'\\') {
-            return true;
-        }
+fn suffix_path_match(haystack: &str, needle: &str) -> bool {
+    if haystack.ends_with(needle) {
+        let prefix_len = haystack.len() - needle.len();
+        return prefix_len == 0 || matches!(haystack.as_bytes()[prefix_len - 1], b'/' | b'\\');
     }
     false
+}
+
+/// Match a user-supplied source path against a `DebugInfo` file entry (exact, symmetric
+/// path-suffix, or basename).
+fn file_matches(entry: &str, query: &str) -> bool {
+    entry == query || suffix_path_match(entry, query) || suffix_path_match(query, entry)
 }
 
 /// Resolve a `(file, line)` breakpoint to `(bound_line, IrPc)` on or after `line` in a matching

@@ -24,6 +24,7 @@ pub mod models;
 pub mod races;
 pub use backend::{BytecodeBackend, Debuggee, SharedSink};
 pub use json::{parse, Json};
+pub use temen_runtime::debug::{BlockedOn, JournalPolicy, MemEvent, SchedTraceEvent};
 
 /// The DAP server: protocol state + (after `launch`) a debug [`Session`]. Drive it by feeding parsed
 /// request objects to [`handle`](DapServer::handle), or run the wire loop with [`run_stdio`].
@@ -509,13 +510,12 @@ impl DapServer {
             .then(|| Arc::new(Mutex::new(races::RaceModel::new())));
         if let Some(model) = &race_model {
             let feed = Arc::clone(model);
-            let sink: backend::SharedSchedSink = Arc::new(Mutex::new(
-                move |ev: &temen_interp::bytecode::SchedTraceEvent| {
+            let sink: backend::SharedSchedSink =
+                Arc::new(Mutex::new(move |ev: &SchedTraceEvent| {
                     feed.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .observe_sched(ev)
-                },
-            ));
+                }));
             if !inspector.set_sched_sink(sink) {
                 return (false, Json::Null, vec![]);
             }
@@ -523,8 +523,8 @@ impl DapServer {
         // One access sink feeds every model armed (the engine has one).
         if mem_model.is_some() || race_model.is_some() {
             let (mem, race) = (mem_model.clone(), race_model.clone());
-            let sink: SharedSink = Arc::new(Mutex::new(
-                move |clock: u64, task: usize, ev: temen_interp::MemEvent| {
+            let sink: SharedSink =
+                Arc::new(Mutex::new(move |clock: u64, task: usize, ev: MemEvent| {
                     if let Some(m) = &mem {
                         m.lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -535,8 +535,7 @@ impl DapServer {
                             .unwrap_or_else(|e| e.into_inner())
                             .observe(clock, task, ev);
                     }
-                },
-            ));
+                }));
             if !inspector.set_access_sink(sink) {
                 return (false, Json::Null, vec![]); // fail-closed: no sink on this engine
             }
@@ -1513,7 +1512,7 @@ impl DapServer {
             .map(|(t, on)| {
                 let id = ("id", Json::i(t as i64 + 1));
                 match on {
-                    temen_interp::bytecode::BlockedOn::Futex(addr) => {
+                    BlockedOn::Futex(addr) => {
                         let value = s
                             .inspector
                             .read_window(addr, 4)
@@ -1522,7 +1521,7 @@ impl DapServer {
                             .map_or(Json::Null, |b| Json::i(i64::from(u32::from_le_bytes(b))));
                         Json::obj(vec![id, ("futex", Json::i(addr as i64)), ("value", value)])
                     }
-                    temen_interp::bytecode::BlockedOn::Join(child) => {
+                    BlockedOn::Join(child) => {
                         Json::obj(vec![id, ("joins", Json::i(child as i64 + 1))])
                     }
                 }
@@ -1829,7 +1828,7 @@ impl DapServer {
         let pos = |i: &dyn Debuggee| if scheduled { i.turn() } else { i.clock() };
         let target = pos(session.inspector.as_ref());
         session.inspector.seek(0);
-        let mut prev: Option<u64> = None;
+        let mut prev: Option<(u64, Option<u64>)> = None;
         while let Stop::Break { reason, pc } = session.inspector.run_until_stop() {
             let t = pos(session.inspector.as_ref());
             if t >= target {
@@ -1840,14 +1839,17 @@ impl DapServer {
             // reasons (watchpoints, call.cap) always count.
             let fires = !matches!(reason, StopReason::Breakpoint) || session.condition_holds(pc);
             if fires {
-                prev = Some(t);
+                prev = Some((t, session.inspector.stopped_task()));
             }
         }
-        let (landed, reason) = match prev {
-            Some(t) => (t, "breakpoint"),
-            None => (0, "entry"), // no earlier breakpoint: rewound to the start
+        let (landed, landed_task, reason) = match prev {
+            Some((t, task)) => (t, task, "breakpoint"),
+            None => (0, None, "entry"), // no earlier breakpoint: rewound to the start
         };
         session.inspector.seek(landed);
+        if let Some(task) = landed_task {
+            let _ = session.inspector.select_task(task);
+        }
         let tid = session
             .inspector
             .stopped_task()

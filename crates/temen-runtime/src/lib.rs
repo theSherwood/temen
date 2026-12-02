@@ -235,6 +235,14 @@ pub trait CapHandler: Send + Sync {
     fn handles_external_powerbox(&self) -> bool {
         false
     }
+
+    /// Whether a call to `(handle, type_id, op)` must re-execute against rewound host/memory
+    /// state during deterministic debugger replay (`true` for side-effecting or memory-writing
+    /// capabilities like `Stream`, `MemFs`, `Exit`, `DeclaredCapHub`; `false` for pure scalar
+    /// inputs like `Clock` whose return values are replayed from `CapTape`).
+    fn reexec_on_replay(&self, _handle: i32, _type_id: u32, _op: u32) -> bool {
+        false
+    }
 }
 
 /// Default capability handler when no capabilities are granted: fails closed with `CapFault`.

@@ -21,7 +21,7 @@ data 8 "\x07\x00\x00\x00"
 data 12 "\x09\x00\x00\x00"
 func (i32) -> (i32) {
 block 0 (v0: i32) {
-  v1 = i32.const 8
+  v1 = i64.const 8
   v2 = i32.load v1
   v3 = i32.add v0 v2
   return v3

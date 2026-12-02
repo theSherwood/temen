@@ -281,6 +281,13 @@ impl BudgetTree {
         }
     }
 
+    /// Current `mem` usage recorded on budget node `id` (for deterministic debugger checkpoint
+    /// accounting restore).
+    pub fn used_mem(&self, id: BudgetId) -> u64 {
+        let nodes = lock_unpoisoned(&self.nodes);
+        nodes.get(id.0 as usize).map_or(0, |n| n.used_mem)
+    }
+
     /// All-or-nothing charge of `count` live tasks up the ancestry chain from `id`.
     pub fn charge_tasks(&self, id: BudgetId, count: u64) -> bool {
         if count == 0 {

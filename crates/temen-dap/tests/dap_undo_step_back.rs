@@ -38,7 +38,7 @@ block 2 (v5: i32) {
 }
 block 3 (v6: i32, v7: i32) {
   v8 = i32.add v7 v6
-  v9 = i32.const 16384
+  v9 = i64.const 16384
   i32.store v9 v8
   v10 = i32.const -1
   v11 = i32.add v6 v10
@@ -149,11 +149,7 @@ fn a_disarmed_journal_falls_back_to_replay() {
 #[test]
 fn a_bounded_journal_hands_the_far_targets_back_to_replay() {
     let mut b = backend(400);
-    b.set_journal_policy(temen_interp::journal::JournalPolicy {
-        // No coalescing: this loop stores to one *fixed* address, so level 2 would collapse the whole
-        // history to a single 4-byte entry and the budget below would never bite. (It didn't, the
-        // first time this test was written — the drop path it exists to cover was never reached.)
-        fine_turns: u64::MAX,
+    b.set_journal_policy(temen_dap::JournalPolicy {
         byte_budget: 512, // ~128 of this loop's 4-byte stores
         ..Default::default()
     });

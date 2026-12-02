@@ -286,14 +286,14 @@ block 2 () {
   vwn = call.sym "vm_fs" (i64, i64, i64, i64, i64) -> (i64) vh (vwrite, vfd, vwbuf2, vone2, vzero)
   br 3(vh, vfd, vzero)
 }
-block 3 (vh3: i64, vfd3: i64, vk: i64) {
+block 3 (vh3: i32, vfd3: i64, vk: i64) {
   vlim3 = i64.const 400
   vone3 = i64.const 1
   vk1 = i64.add vk vone3
   vlt3 = i64.lt_u vk1 vlim3
   br_if vlt3 3(vh3, vfd3, vk1) 4(vh3, vfd3)
 }
-block 4 (vh4: i64, vfd4: i64) {
+block 4 (vh4: i32, vfd4: i64) {
   vz4 = i64.const 0
   vone4 = i64.const 1
   vseek = i64.const 3

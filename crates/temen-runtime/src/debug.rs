@@ -11,7 +11,7 @@
 //! - Records deterministic [`CapTape`] + [`SchedTape`] alongside a checkpoint ladder
 //!   (`CHECKPOINT_STRIDE = 1024`) for `step_back()` and `seek(turn)`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
@@ -27,16 +27,19 @@ use temen_bytecode::{Code, ExecState, MemView, StepConfig};
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
     CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, DomainControl, DomainId,
-    FiberResumeClaim, FuelCell, GuestMem, PageRun, ParkDecision, PollAction, PollFlags, Step, Trap,
-    TypeId, WaitKey, WaitSlot, WaiterSpec, WakeReason, YieldReason, ERRNO_EBADF, FIBER_PARKED,
-    FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_TIMED_OUT,
+    DomainTableSnapshot, FiberResumeClaim, FuelCell, GuestMem, PageRun, ParkDecision, PollAction,
+    PollFlags, SharedBacking, Step, Trap, TypeId, WaitKey, WaitSlot, WaiterSpec, WakeReason,
+    YieldReason, ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL,
+    WAIT_TIMED_OUT,
 };
 
-use crate::driver::{wake_to_futex_status, Deadline, DomainWorld, FiberParkInfo, FiberRecord};
+use crate::driver::{
+    wake_to_futex_status, Deadline, DomainWorld, FiberParkInfo, FiberRecord, ThreadTable,
+};
 use crate::mem::BytecodeMem;
 use crate::powerbox::{
-    dispatch_cap_call, execute_fork_bytecode, execute_replace_image, execute_spawn_process,
-    DispatchOutcome,
+    classify_cap_for_replay, dispatch_cap_call, execute_fork_bytecode, execute_replace_image,
+    execute_spawn_process, DispatchOutcome, Powerbox,
 };
 use crate::{CapResult, Engine, RunConfig, RunMode};
 
@@ -152,12 +155,12 @@ pub struct MemMapInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduledWrite {
     Window {
-        domain: DomainId,
+        module: u32,
         addr: u64,
         bytes: Vec<u8>,
     },
     Var {
-        domain: DomainId,
+        module: u32,
         ctx: ContextId,
         frame: usize,
         name: String,
@@ -300,13 +303,37 @@ enum DebugParkKind {
 
 struct ParkedDebugTask {
     task: DebugTask,
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     key: WaitKey,
     slot: Arc<WaitSlot>,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     deadline: Option<Deadline>,
     kind: DebugParkKind,
     blocked: Option<BlockedOn>,
+    interruptible: bool,
+}
+
+struct SavedParkedTask {
+    task: DebugTask,
+    key: WaitKey,
+    deadline: Option<Deadline>,
+    kind: DebugParkKind,
+    blocked: Option<BlockedOn>,
+    interruptible: bool,
+}
+
+type BackedPageSnap = (Arc<dyn SharedBacking>, u64, Vec<u8>);
+
+struct DomainCheckpoint {
+    world: Arc<DomainWorld>,
+    mem: Option<Arc<BytecodeMem>>,
+    backed_bytes: Vec<BackedPageSnap>,
+    used_mem: u64,
+    grown_mem_bytes: u64,
+    next_carrier: u32,
+    domain_table: DomainTableSnapshot,
+    threads: ThreadTable,
+    fibers: HashMap<ContextId, FiberRecord>,
+    powerbox: Powerbox,
 }
 
 type ExtraStateBox = Arc<dyn std::any::Any + Send + Sync>;
@@ -315,9 +342,13 @@ type ExtraRestoreFn = Box<dyn Fn(&dyn std::any::Any) + Send>;
 
 struct Checkpoint {
     turn: u64,
-    tasks: Vec<DebugTask>,
-    mem_snaps: Vec<(Arc<DomainWorld>, Arc<BytecodeMem>)>,
+    runnable: Vec<DebugTask>,
+    paused: Vec<DebugTask>,
+    parked: Vec<SavedParkedTask>,
+    domains: Vec<DomainCheckpoint>,
+    domain_modules: Vec<(DomainId, Arc<DomainWorld>)>,
     selected: (DomainId, ContextId),
+    sched_rng: u64,
     extra_states: Vec<ExtraStateBox>,
 }
 
@@ -337,6 +368,7 @@ struct UndoSegment {
     turn: u64,
     tasks: Vec<DebugTask>,
     selected: (DomainId, ContextId),
+    sched_rng: u64,
     extra_states: Vec<ExtraStateBox>,
 }
 
@@ -432,6 +464,9 @@ pub struct RuntimeDebugSession {
     checkpoints: Vec<Checkpoint>,
     extra_hooks: Vec<ExtraStateHook>,
     exited: Option<ContextExit>,
+    /// Retained root task after trap/exit so post-mortem `stackTrace`, `variables`, and `evaluate`
+    /// can inspect the faulting/exiting frame until rewound.
+    finished_root: Option<DebugTask>,
     replaying: bool,
     /// Suppress re-triggering the exact same breakpoint twice at the same turn.
     last_bp_turn: Option<u64>,
@@ -449,6 +484,12 @@ pub struct RuntimeDebugSession {
     /// Optional deterministic scheduler seed (PRNG state over `runnable`).
     sched_seed: Option<u64>,
     sched_rng: u64,
+    /// When `true` (DAP mode) and `sched_seed` is `None`, rotate deterministically across
+    /// runnable tasks every `DEBUG_QUANTUM` turns (lowest-index within the first quantum).
+    lowest_index_sched: bool,
+    /// When `true` (during non-`singleThread` `step_over`/`step_out`), share turns 1-for-1 across
+    /// runnable tasks so stepping over a spin-wait on another thread's flag always terminates.
+    stepping_round_robin: bool,
     /// Concrete forced switches `(turn, ctx_id)` replayed across `seek`.
     forced_switches: Vec<(u64, u64)>,
     /// Recorded debugger state writes `(turn, write)` replayed across `seek`.
@@ -459,6 +500,17 @@ pub struct RuntimeDebugSession {
     journal: UndoJournal,
     undo_steps: usize,
     replay_steps: usize,
+    /// Incremental `(turn, ctx_id, depth, has_source_loc)` history for O(1) depth-aware
+    /// `step_back` target search (replaces the legacy O(N) probe replay).
+    stoppable_history: Vec<(u64, u64, usize, bool)>,
+    /// Deterministic `module_id -> (DomainId, DomainWorld)` registry (module 0 = root; module 1+ =
+    /// spawned child domains, `#2239`).
+    domain_modules: Vec<(DomainId, Arc<DomainWorld>)>,
+    /// Module-scoped breakpoints `(module_id, pc)` bound from `set_line_breakpoints` (`#2239`).
+    domain_breakpoints: HashSet<(u32, IrPc)>,
+    /// Source-line breakpoint requests `(file, lines)` automatically bound into newly spawned
+    /// child modules as they arrive (`#2239`).
+    line_bps: Vec<(String, Vec<u32>)>,
 }
 
 impl RuntimeDebugSession {
@@ -480,6 +532,7 @@ impl RuntimeDebugSession {
         let root_exec = ExecState::new_entry(&code, entry_func, args)?;
         let root_task = DebugTask::new_root(Arc::clone(&root_world), root_exec);
         let selected = (root_world.domain.id, ContextId(0));
+        let domain_modules = vec![(root_world.domain.id, Arc::clone(&root_world))];
         let mut runnable = VecDeque::new();
         runnable.push_back(root_task);
 
@@ -499,6 +552,7 @@ impl RuntimeDebugSession {
             checkpoints: Vec::new(),
             extra_hooks: Vec::new(),
             exited: None,
+            finished_root: None,
             replaying: false,
             last_bp_turn: None,
             last_mem_watch_turn: None,
@@ -509,12 +563,18 @@ impl RuntimeDebugSession {
             single_thread: false,
             sched_seed: None,
             sched_rng: 0,
+            lowest_index_sched: false,
+            stepping_round_robin: false,
             forced_switches: Vec::new(),
             scheduled_writes: Vec::new(),
             last_ran: None,
             journal: UndoJournal::new(true),
             undo_steps: 0,
             replay_steps: 0,
+            stoppable_history: Vec::new(),
+            domain_modules,
+            domain_breakpoints: HashSet::new(),
+            line_bps: Vec::new(),
         };
         sess.save_checkpoint();
         sess.save_undo_segment();
@@ -570,6 +630,116 @@ impl RuntimeDebugSession {
 
     pub fn clear_breakpoints(&mut self) {
         self.breakpoints.clear();
+        self.domain_breakpoints.clear();
+        self.line_bps.clear();
+    }
+
+    /// Returns `true` if `pc` (in the selected domain's module) is a breakpoint.
+    pub fn is_breakpoint(&self, pc: IrPc) -> bool {
+        let m = self.selected_module();
+        self.breakpoints.contains(&pc) || self.domain_breakpoints.contains(&(m, pc))
+    }
+
+    /// Suppress re-triggering a breakpoint at the current turn so `continue` makes progress
+    /// after `seek` or `undo_to` lands on a breakpoint op.
+    pub fn arm_breakpoint_skip(&mut self) {
+        self.last_bp_turn = Some(self.turn);
+    }
+
+    /// Replace source `file`'s line breakpoints with `lines`, binding across the root module and
+    /// all currently known child modules (and auto-binding any future spawned child modules, `#2239`).
+    pub fn set_line_breakpoints(&mut self, file: &str, lines: Vec<u32>) -> Vec<Option<u32>> {
+        self.line_bps.retain(|(f, _)| f != file);
+        if !lines.is_empty() {
+            self.line_bps.push((file.to_string(), lines.clone()));
+        }
+        self.rebuild_domain_breakpoints();
+        lines
+            .iter()
+            .map(|&line| {
+                self.domain_modules.iter().find_map(|(_, w)| {
+                    let img = w.image();
+                    let di = img.code().debug_info.as_deref()?;
+                    bind_line_with_line(di, file, line).map(|(bound_line, _)| bound_line)
+                })
+            })
+            .collect()
+    }
+
+    fn module_id_for_domain(&self, dom: DomainId) -> u32 {
+        self.domain_modules
+            .iter()
+            .position(|(d, _)| *d == dom)
+            .unwrap_or(0) as u32
+    }
+
+    fn register_domain_module(&mut self, world: &Arc<DomainWorld>) -> u32 {
+        if let Some(pos) = self
+            .domain_modules
+            .iter()
+            .position(|(d, _)| *d == world.domain.id)
+        {
+            return pos as u32;
+        }
+        let id = self.domain_modules.len() as u32;
+        self.domain_modules
+            .push((world.domain.id, Arc::clone(world)));
+        self.rebind_line_breakpoints_for(id, world);
+        id
+    }
+
+    fn rebind_line_breakpoints_for(&mut self, mod_id: u32, world: &Arc<DomainWorld>) {
+        let img = world.image();
+        let Some(di) = img.code().debug_info.as_deref() else {
+            return;
+        };
+        for (file, lines) in &self.line_bps {
+            for &line in lines {
+                if let Some((_, pc)) = bind_line_with_line(di, file, line) {
+                    self.domain_breakpoints.insert((mod_id, pc));
+                }
+            }
+        }
+    }
+
+    fn rebuild_domain_breakpoints(&mut self) {
+        self.domain_breakpoints.clear();
+        let mods: Vec<(u32, Arc<DomainWorld>)> = self
+            .domain_modules
+            .iter()
+            .enumerate()
+            .map(|(i, (_, w))| (i as u32, Arc::clone(w)))
+            .collect();
+        for (id, w) in mods {
+            self.rebind_line_breakpoints_for(id, &w);
+        }
+    }
+
+    /// Return the `-g` [`temen_ir::DebugInfo`] for module index `module` (`0` = root, `1+` = child
+    /// domains).
+    pub fn debug_info_for(&self, module: u32) -> Option<Arc<temen_ir::DebugInfo>> {
+        let (_, w) = self.domain_modules.get(module as usize)?;
+        w.image().code().debug_info.clone()
+    }
+
+    /// Module index (`0` = root, `1+` = child domain) of the currently selected task.
+    pub fn selected_module(&self) -> u32 {
+        self.module_id_for_domain(self.selected.0)
+    }
+
+    /// Recorded `(turn, ctx_id, frame_depth, has_source_loc)` history of executed turns.
+    pub fn stoppable_history(&self) -> &[(u64, u64, usize, bool)] {
+        &self.stoppable_history
+    }
+
+    /// Terminal exit of the root domain, if it has finished.
+    pub fn exited(&self) -> Option<&ContextExit> {
+        self.exited.as_ref()
+    }
+
+    /// Context IDs currently in the runnable queue (in scheduling order).
+    pub fn runnable_ctxs(&self) -> Vec<u64> {
+        self.runnable.iter().map(|t| u64::from(t.ctx.0)).collect()
     }
 
     /// Bind a source `(file, line)` to the first matching [`IrPc`] in the selected domain's
@@ -635,6 +805,7 @@ impl RuntimeDebugSession {
             .or_else(|| self.runnable.front())
             .or_else(|| self.paused.first())
             .or_else(|| self.parked.first().map(|p| &p.task))
+            .or(self.finished_root.as_ref())
     }
 
     pub fn current_ir_pc(&self) -> Option<IrPc> {
@@ -666,6 +837,18 @@ impl RuntimeDebugSession {
         let task = self.selected_task()?;
         let img = task.world.image();
         let code = img.code();
+        if let Some(ref bmem) = img.bytecode_mem {
+            let dbg_mem = DebugMemReader(bmem);
+            return read_var(
+                code,
+                &task.exec,
+                Some(&dbg_mem),
+                task.tls,
+                frame_depth,
+                name,
+                width,
+            );
+        }
         let mem_arc = task.world.guest_mem_arc();
         read_var(
             code,
@@ -687,8 +870,18 @@ impl RuntimeDebugSession {
     }
 
     pub fn read_window(&self, offset: u64, len: usize) -> Result<Vec<u8>, Trap> {
-        let task = self.selected_task().ok_or(Trap::MemoryFault)?;
-        let mem = task.world.guest_mem_arc().ok_or(Trap::MemoryFault)?;
+        let world = self
+            .selected_task()
+            .map(|t| &t.world)
+            .unwrap_or(&self.root_world);
+        let img = world.image();
+        if let Some(ref bmem) = img.bytecode_mem {
+            let mut buf = vec![0u8; len];
+            bmem.read_bytes_debug(offset, &mut buf)?;
+            return Ok(buf);
+        }
+        drop(img);
+        let mem = world.guest_mem_arc().ok_or(Trap::MemoryFault)?;
         let mut buf = vec![0u8; len];
         mem.read_bytes(offset, &mut buf)?;
         Ok(buf)
@@ -794,6 +987,24 @@ impl RuntimeDebugSession {
     pub fn set_sched_seed(&mut self, seed: Option<u64>) {
         self.sched_seed = seed;
         self.sched_rng = seed.unwrap_or(0).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        if self.turn == 0 {
+            if let Some(cp) = self.checkpoints.first_mut() {
+                if cp.turn == 0 {
+                    cp.sched_rng = self.sched_rng;
+                }
+            }
+            if let Some(seg) = self.journal.segments.front_mut() {
+                if seg.turn == 0 {
+                    seg.sched_rng = self.sched_rng;
+                }
+            }
+        }
+    }
+
+    /// When `on`, always schedule the lowest-index runnable `(DomainId, ContextId)` task when
+    /// unseeded (matching DAP's deterministic default policy).
+    pub fn set_lowest_index_sched(&mut self, on: bool) {
+        self.lowest_index_sched = on;
     }
 
     /// Force the scheduler to pick `target_ctx` (or the next runnable thread other than the front
@@ -817,6 +1028,11 @@ impl RuntimeDebugSession {
             .iter()
             .filter_map(|p| p.blocked.map(|b| (u64::from(p.task.ctx.0), b)))
             .collect()
+    }
+
+    /// Return the currently selected `(DomainId, ContextId)`.
+    pub fn selected_thread(&self) -> (DomainId, ContextId) {
+        self.selected
     }
 
     /// Return the `(DomainId, ContextId)` that stepped most recently.
@@ -847,8 +1063,11 @@ impl RuntimeDebugSession {
 
     /// Guest linear-memory layout snapshot for DAP `memoryMap`.
     pub fn mem_map_info(&self) -> Option<MemMapInfo> {
-        let task = self.selected_task()?;
-        let mem = task.world.guest_mem_arc()?;
+        let world = self
+            .selected_task()
+            .map(|t| &t.world)
+            .unwrap_or(&self.root_world);
+        let mem = world.guest_mem_arc()?;
         Some(MemMapInfo {
             page_size: mem.page_size(),
             mapped: mem.window_size(),
@@ -874,6 +1093,7 @@ impl RuntimeDebugSession {
         }) else {
             return false;
         };
+        let module = self.module_id_for_domain(domain);
         let mut old = vec![0u8; bytes.len()];
         let had_old = mem.read_bytes(offset, &mut old).is_ok();
         if mem.write_bytes(offset, bytes).is_err() {
@@ -885,7 +1105,7 @@ impl RuntimeDebugSession {
         self.scheduled_writes.push((
             self.turn,
             ScheduledWrite::Window {
-                domain,
+                module,
                 addr: offset,
                 bytes: bytes.to_vec(),
             },
@@ -897,12 +1117,13 @@ impl RuntimeDebugSession {
     /// the write so time-travel `seek` replays it deterministically at the current turn.
     pub fn write_var(&mut self, frame_depth: usize, name: &str, value: i64, width: usize) -> bool {
         let target = self.selected;
+        let module = self.module_id_for_domain(target.0);
         let ok = self.apply_var_write(target.0, target.1, frame_depth, name, value, width, true);
         if ok {
             self.scheduled_writes.push((
                 self.turn,
                 ScheduledWrite::Var {
-                    domain: target.0,
+                    module,
                     ctx: target.1,
                     frame: frame_depth,
                     name: name.to_string(),
@@ -984,11 +1205,11 @@ impl RuntimeDebugSession {
         for w in due {
             match w {
                 ScheduledWrite::Window {
-                    domain,
+                    module,
                     addr,
                     bytes,
                 } => {
-                    if let Some(world) = self.find_world(domain) {
+                    if let Some(world) = self.find_world_by_module(module) {
                         if let Some(mem) = world.guest_mem_arc() {
                             if self.journal.armed && !bytes.is_empty() {
                                 let mut old = vec![0u8; bytes.len()];
@@ -1002,29 +1223,27 @@ impl RuntimeDebugSession {
                     }
                 }
                 ScheduledWrite::Var {
-                    domain,
+                    module,
                     ctx,
                     frame,
                     name,
                     value,
                     width,
                 } => {
-                    let _ = self.apply_var_write(domain, ctx, frame, &name, value, width, false);
+                    if let Some((domain, _)) = self.domain_modules.get(module as usize) {
+                        let domain = *domain;
+                        let _ =
+                            self.apply_var_write(domain, ctx, frame, &name, value, width, false);
+                    }
                 }
             }
         }
     }
 
-    fn find_world(&self, domain: DomainId) -> Option<Arc<DomainWorld>> {
-        if self.root_world.domain.id == domain {
-            return Some(Arc::clone(&self.root_world));
-        }
-        self.runnable
-            .iter()
-            .chain(self.paused.iter())
-            .chain(self.parked.iter().map(|p| &p.task))
-            .find(|t| t.world.domain.id == domain)
-            .map(|t| Arc::clone(&t.world))
+    fn find_world_by_module(&self, module: u32) -> Option<Arc<DomainWorld>> {
+        self.domain_modules
+            .get(module as usize)
+            .map(|(_, w)| Arc::clone(w))
     }
 
     /// Register an external state capture/restore hook (e.g. `StdPowerbox` streams or
@@ -1100,6 +1319,7 @@ impl RuntimeDebugSession {
         let seg_turn = self.journal.segments[seg_idx].turn;
         let seg_tasks = self.journal.segments[seg_idx].tasks.clone();
         let seg_selected = self.journal.segments[seg_idx].selected;
+        let seg_rng = self.journal.segments[seg_idx].sched_rng;
         let seg_extra = self.journal.segments[seg_idx].extra_states.clone();
 
         // Revert every journaled memory write at or after `seg_turn` in reverse order.
@@ -1139,7 +1359,9 @@ impl RuntimeDebugSession {
         }
         self.turn = seg_turn;
         self.selected = seg_selected;
+        self.sched_rng = seg_rng;
         self.exited = None;
+        self.finished_root = None;
         self.last_bp_turn = None;
         self.last_mem_watch_turn = None;
         self.last_fault_addr = None;
@@ -1148,7 +1370,7 @@ impl RuntimeDebugSession {
         // journal so consecutive `step_back()` calls continue to hit the undo path.
         self.replaying = true;
         while self.turn < target_turn {
-            match self.step_one_turn(false) {
+            match self.step_one_turn(false, false) {
                 DebugStop::Step => continue,
                 _ => break,
             }
@@ -1190,6 +1412,7 @@ impl RuntimeDebugSession {
             turn: self.turn,
             tasks,
             selected: self.selected,
+            sched_rng: self.sched_rng,
             extra_states,
         });
     }
@@ -1205,7 +1428,13 @@ impl RuntimeDebugSession {
 
     /// Execute a single IR instruction on the next runnable task.
     pub fn step_in(&mut self) -> DebugStop {
-        self.step_one_turn(false)
+        self.step_one_turn(false, true)
+    }
+
+    /// Execute a single IR instruction while honoring breakpoints and watchpoints (for budgeted
+    /// `run_until_turn` loops).
+    pub fn step_checking_traps(&mut self) -> DebugStop {
+        self.step_one_turn(true, true)
     }
 
     /// Execute until control returns to the same or shallower call frame on the selected task (or
@@ -1216,22 +1445,35 @@ impl RuntimeDebugSession {
             .map(|t| t.exec.frame_depth())
             .unwrap_or(0);
         let target = self.selected;
-        loop {
-            match self.step_one_turn(true) {
+        let prev_rr = self.stepping_round_robin;
+        self.stepping_round_robin = !self.single_thread;
+        let mut target_stepped = false;
+        let res = loop {
+            if !target_stepped {
+                self.arm_breakpoint_skip();
+            }
+            match self.step_one_turn(true, true) {
                 DebugStop::Step => {
-                    if let Some(t) = self.selected_task() {
-                        if (t.world.domain.id, t.ctx) == target
-                            && t.exec.frame_depth() <= start_depth
-                        {
-                            return DebugStop::Step;
+                    if self.last_ran == Some(target) {
+                        target_stepped = true;
+                        if let Some(t) = self.selected_task() {
+                            if (t.world.domain.id, t.ctx) == target
+                                && t.exec.frame_depth() <= start_depth
+                            {
+                                break DebugStop::Step;
+                            }
+                        } else {
+                            break DebugStop::Step;
                         }
-                    } else {
-                        return DebugStop::Step;
+                    } else if self.selected_task().is_none() {
+                        break DebugStop::Step;
                     }
                 }
-                other => return other,
+                other => break other,
             }
-        }
+        };
+        self.stepping_round_robin = prev_rr;
+        res
     }
 
     /// Execute until the selected task returns from its current call frame (depth < start_depth).
@@ -1244,28 +1486,41 @@ impl RuntimeDebugSession {
             return self.run_until_stop();
         }
         let target = self.selected;
-        loop {
-            match self.step_one_turn(true) {
+        let prev_rr = self.stepping_round_robin;
+        self.stepping_round_robin = !self.single_thread;
+        let mut target_stepped = false;
+        let res = loop {
+            if !target_stepped {
+                self.arm_breakpoint_skip();
+            }
+            match self.step_one_turn(true, true) {
                 DebugStop::Step => {
-                    if let Some(t) = self.selected_task() {
-                        if (t.world.domain.id, t.ctx) == target
-                            && t.exec.frame_depth() < start_depth
-                        {
-                            return DebugStop::Step;
+                    if self.last_ran == Some(target) {
+                        target_stepped = true;
+                        if let Some(t) = self.selected_task() {
+                            if (t.world.domain.id, t.ctx) == target
+                                && t.exec.frame_depth() < start_depth
+                            {
+                                break DebugStop::Step;
+                            }
+                        } else {
+                            break DebugStop::Step;
                         }
-                    } else {
-                        return DebugStop::Step;
+                    } else if self.selected_task().is_none() {
+                        break DebugStop::Step;
                     }
                 }
-                other => return other,
+                other => break other,
             }
-        }
+        };
+        self.stepping_round_robin = prev_rr;
+        res
     }
 
     /// Continue running until a breakpoint, watchpoint, idle/paused state, or domain exit.
     pub fn run_until_stop(&mut self) -> DebugStop {
         loop {
-            match self.step_one_turn(true) {
+            match self.step_one_turn(true, true) {
                 DebugStop::Step => continue,
                 other => return other,
             }
@@ -1275,7 +1530,7 @@ impl RuntimeDebugSession {
     /// Run forward until `self.turn() == target_turn` (or an earlier stop condition).
     pub fn run_until_turn(&mut self, target_turn: u64) -> DebugStop {
         while self.turn < target_turn {
-            match self.step_one_turn(false) {
+            match self.step_one_turn(false, false) {
                 DebugStop::Step => continue,
                 other => return other,
             }
@@ -1319,7 +1574,7 @@ impl RuntimeDebugSession {
         self.save_undo_segment();
         self.replaying = true;
         while self.turn < target_turn {
-            match self.step_one_turn(false) {
+            match self.step_one_turn(false, false) {
                 DebugStop::Step => continue,
                 other => {
                     self.replaying = false;
@@ -1333,60 +1588,190 @@ impl RuntimeDebugSession {
     }
 
     fn save_checkpoint(&mut self) {
-        let mut tasks: Vec<DebugTask> = Vec::new();
-        let mut seen_worlds: Vec<Arc<DomainWorld>> = Vec::new();
-        for t in self.runnable.iter().chain(self.paused.iter()) {
-            tasks.push(t.clone());
-            if !seen_worlds.iter().any(|w| w.domain.id == t.world.domain.id) {
-                seen_worlds.push(Arc::clone(&t.world));
+        let mut seen_worlds: Vec<Arc<DomainWorld>> = vec![Arc::clone(&self.root_world)];
+        let mut record_world = |w: &Arc<DomainWorld>| {
+            if !seen_worlds.iter().any(|s| s.domain.id == w.domain.id) {
+                seen_worlds.push(Arc::clone(w));
             }
-        }
-        for p in &self.parked {
-            tasks.push(p.task.clone());
-            if !seen_worlds
-                .iter()
-                .any(|w| w.domain.id == p.task.world.domain.id)
-            {
-                seen_worlds.push(Arc::clone(&p.task.world));
-            }
-        }
-        let mut mem_snaps = Vec::new();
+        };
+        let runnable: Vec<DebugTask> = self
+            .runnable
+            .iter()
+            .map(|t| {
+                record_world(&t.world);
+                t.clone()
+            })
+            .collect();
+        let paused: Vec<DebugTask> = self
+            .paused
+            .iter()
+            .map(|t| {
+                record_world(&t.world);
+                t.clone()
+            })
+            .collect();
+        let parked: Vec<SavedParkedTask> = self
+            .parked
+            .iter()
+            .map(|p| {
+                record_world(&p.task.world);
+                SavedParkedTask {
+                    task: p.task.clone(),
+                    key: p.key,
+                    deadline: p.deadline,
+                    kind: p.kind,
+                    blocked: p.blocked,
+                    interruptible: p.interruptible,
+                }
+            })
+            .collect();
+        let mut domains = Vec::with_capacity(seen_worlds.len());
         for w in seen_worlds {
-            let img = w.image();
-            if let Some(ref bmem) = img.bytecode_mem {
-                mem_snaps.push((w, bmem.clone_snapshot()));
-            }
+            let (mem, backed_bytes) = {
+                let img = w.image();
+                match img.bytecode_mem.as_ref() {
+                    Some(bmem) => (Some(bmem.clone_snapshot()), bmem.snapshot_backed_bytes()),
+                    None => (None, Vec::new()),
+                }
+            };
+            let used_mem = w.budgets.used_mem(w.domain.budget);
+            let grown_mem_bytes = *w.grown_mem_bytes.lock().unwrap_or_else(|e| e.into_inner());
+            let next_carrier = w.next_carrier.load(Ordering::Relaxed);
+            let domain_table = w.domain.snapshot_table_for_debug();
+            let threads = w.threads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let fibers = w
+                .fibers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(&ctx, rec)| (ctx, rec.clone_for_bytecode_debug()))
+                .collect();
+            let powerbox = w.powerbox.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            domains.push(DomainCheckpoint {
+                world: w,
+                mem,
+                backed_bytes,
+                used_mem,
+                grown_mem_bytes,
+                next_carrier,
+                domain_table,
+                threads,
+                fibers,
+                powerbox,
+            });
         }
         let extra_states = self.capture_extra_states();
         self.checkpoints.push(Checkpoint {
             turn: self.turn,
-            tasks,
-            mem_snaps,
+            runnable,
+            paused,
+            parked,
+            domains,
+            domain_modules: self.domain_modules.clone(),
             selected: self.selected,
+            sched_rng: self.sched_rng,
             extra_states,
         });
     }
 
     fn restore_checkpoint(&mut self, idx: usize) {
         let cp = &self.checkpoints[idx];
-        for (w, snap) in &cp.mem_snaps {
-            let img = w.image();
-            if let Some(ref bmem) = img.bytecode_mem {
-                bmem.restore_from(snap);
+        for d in &cp.domains {
+            d.world
+                .waits
+                .wake_domain(d.world.domain.id, WakeReason::Revoked, false);
+            if let Some(ref snap) = d.mem {
+                let img = d.world.image();
+                if let Some(ref bmem) = img.bytecode_mem {
+                    bmem.restore_from(snap);
+                    if !d.backed_bytes.is_empty() {
+                        bmem.restore_backed_bytes(&d.backed_bytes);
+                    }
+                }
             }
+            let cur_used = d.world.budgets.used_mem(d.world.domain.budget);
+            if cur_used > d.used_mem {
+                d.world
+                    .budgets
+                    .refund_mem(d.world.domain.budget, cur_used - d.used_mem);
+            } else if d.used_mem > cur_used {
+                let _ = d
+                    .world
+                    .budgets
+                    .charge_mem(d.world.domain.budget, d.used_mem - cur_used);
+            }
+            *d.world
+                .grown_mem_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = d.grown_mem_bytes;
+            d.world
+                .next_carrier
+                .store(d.next_carrier, Ordering::Relaxed);
+            d.world.domain.clear_terminal_for_rewind();
+            d.world.domain.restore_table_for_debug(&d.domain_table);
+            *d.world.threads.lock().unwrap_or_else(|e| e.into_inner()) = d.threads.clone();
+            *d.world.fibers.lock().unwrap_or_else(|e| e.into_inner()) = d
+                .fibers
+                .iter()
+                .map(|(&ctx, rec)| (ctx, rec.clone_for_bytecode_debug()))
+                .collect();
+            *d.world.powerbox.lock().unwrap_or_else(|e| e.into_inner()) = d.powerbox.clone();
         }
         let extra = cp.extra_states.clone();
+        self.domain_modules = cp.domain_modules.clone();
         self.root_world.domain.clear_terminal_for_rewind();
         self.runnable.clear();
         self.paused.clear();
         self.parked.clear();
-        for t in &cp.tasks {
+        for t in &cp.runnable {
             t.world.domain.clear_terminal_for_rewind();
             self.runnable.push_back(t.clone());
         }
+        for t in &cp.paused {
+            t.world.domain.clear_terminal_for_rewind();
+            self.paused.push(t.clone());
+        }
+        for sp in &cp.parked {
+            sp.task.world.domain.clear_terminal_for_rewind();
+            let spec = WaiterSpec {
+                domain: sp.task.world.domain.id,
+                ctx: sp.task.ctx,
+                kind: sp.task.kind,
+                interruptible: sp.interruptible,
+            };
+            let reg = match sp.key {
+                WaitKey::Futex { .. } => {
+                    sp.task
+                        .world
+                        .waits
+                        .register_futex_checked(sp.key, spec, || true, || false)
+                }
+                WaitKey::Object(_) => {
+                    sp.task
+                        .world
+                        .waits
+                        .register_object_checked(sp.key, spec, || true, || false)
+                }
+            };
+            if let RegisteredPark::Parked { slot, .. } = reg {
+                self.parked.push(ParkedDebugTask {
+                    task: sp.task.clone(),
+                    key: sp.key,
+                    slot,
+                    deadline: sp.deadline,
+                    kind: sp.kind,
+                    blocked: sp.blocked,
+                    interruptible: sp.interruptible,
+                });
+            } else {
+                self.runnable.push_back(sp.task.clone());
+            }
+        }
         self.turn = cp.turn;
         self.selected = cp.selected;
+        self.sched_rng = cp.sched_rng;
         self.exited = None;
+        self.finished_root = None;
         self.last_bp_turn = None;
         self.last_mem_watch_turn = None;
         self.last_fault_addr = None;
@@ -1396,6 +1781,7 @@ impl RuntimeDebugSession {
         for (hook, snap) in self.extra_hooks.iter().zip(extra.iter()) {
             (hook.restore)(snap.as_ref());
         }
+        self.rebuild_domain_breakpoints();
     }
 
     // ---- Internal Single-Step Engine -----------------------------------------------------------
@@ -1412,6 +1798,7 @@ impl RuntimeDebugSession {
             inbox.drain(..).collect()
         };
         for sp in spawns {
+            self.register_domain_module(&sp.world);
             self.runnable
                 .push_back(DebugTask::new_root(sp.world, sp.exec));
         }
@@ -1474,7 +1861,7 @@ impl RuntimeDebugSession {
                     });
                 }
                 if matches!(reason, WakeReason::Paused) {
-                    if matches!(p.kind, DebugParkKind::Futex | DebugParkKind::CapCall) {
+                    if matches!(p.kind, DebugParkKind::Futex) {
                         p.task.exec.rewind_for_reexec();
                     }
                     self.paused.push(p.task);
@@ -1496,8 +1883,13 @@ impl RuntimeDebugSession {
                             p.task.world.finish_domain(exit);
                         }
                     },
-                    DebugParkKind::Reexec | DebugParkKind::CapCall => {
+                    DebugParkKind::Reexec => {
                         p.task.exec.rewind_for_reexec();
+                        self.runnable.push_back(p.task);
+                    }
+                    DebugParkKind::CapCall => {
+                        // Already rewound before parking so `current_ir_pc()` points at the call
+                        // while parked.
                         self.runnable.push_back(p.task);
                     }
                 }
@@ -1544,6 +1936,17 @@ impl RuntimeDebugSession {
                 return self.runnable.remove(pos);
             }
         }
+        // Non-singleThread step shares turns 1-for-1 across runnable tasks so stepping over a
+        // spin-wait on another thread's flag always terminates.
+        if self.stepping_round_robin && self.runnable.len() > 1 {
+            let mut order: Vec<usize> = (0..self.runnable.len()).collect();
+            order.sort_by_key(|&i| {
+                let t = &self.runnable[i];
+                (t.world.domain.id.0, t.ctx.0)
+            });
+            let idx = order[(self.turn as usize) % order.len()];
+            return self.runnable.remove(idx);
+        }
         // Seeded deterministic PRNG pick over `runnable`.
         if self.sched_seed.is_some() && self.runnable.len() > 1 {
             // SplitMix64 step for deterministic, cross-platform scheduling variation.
@@ -1556,10 +1959,22 @@ impl RuntimeDebugSession {
             let idx = (x as usize) % self.runnable.len();
             return self.runnable.remove(idx);
         }
+        if self.lowest_index_sched && self.runnable.len() > 1 {
+            // Deterministic cooperative preemption quantum: lowest-index runnable within the first
+            // quantum, then rotates across runnable tasks so spin-waits and deadlocks settle.
+            const DEBUG_QUANTUM: u64 = 1 << 16;
+            let mut order: Vec<usize> = (0..self.runnable.len()).collect();
+            order.sort_by_key(|&i| {
+                let t = &self.runnable[i];
+                (t.world.domain.id.0, t.ctx.0)
+            });
+            let idx = order[((self.turn / DEBUG_QUANTUM) as usize) % order.len()];
+            return self.runnable.remove(idx);
+        }
         self.runnable.pop_front()
     }
 
-    fn step_one_turn(&mut self, check_traps: bool) -> DebugStop {
+    fn step_one_turn(&mut self, check_pre_traps: bool, check_post_watches: bool) -> DebugStop {
         if let Some(ref exit) = self.exited {
             return DebugStop::Exited(exit.clone());
         }
@@ -1573,6 +1988,13 @@ impl RuntimeDebugSession {
             self.journal.truncate_after(self.turn);
             if self.sched_tape.turns.len() > self.turn as usize {
                 self.sched_tape.turns.truncate(self.turn as usize);
+            }
+            while self
+                .stoppable_history
+                .last()
+                .is_some_and(|&(t, ..)| t >= self.turn)
+            {
+                self.stoppable_history.pop();
             }
         }
         if !self.scheduled_writes.is_empty() {
@@ -1600,17 +2022,21 @@ impl RuntimeDebugSession {
         self.selected = (task.world.domain.id, task.ctx);
         let cur_turn = self.turn;
         let task_idx = task.ctx.0 as usize;
+        let mod_id = self.module_id_for_domain(task.world.domain.id);
         let img = task.world.image();
         let code = img.code();
+        let cur_pc = task.exec.current_ir_pc(code);
 
         // Single-decode memory inspection shared by watchpoints, access_sink, fault_addr, and
         // undo-journal pre-image capture (Invariant 15).
         let mem_ev = inspect_mem_event(code, &task.exec);
 
         // Pre-instruction breakpoint & memory watchpoint checks.
-        if check_traps {
-            if let Some(pc) = task.exec.current_ir_pc(code) {
-                if self.breakpoints.contains(&pc) && self.last_bp_turn != Some(cur_turn) {
+        if check_pre_traps {
+            if let Some(pc) = cur_pc {
+                let bp_hit = self.breakpoints.contains(&pc)
+                    || self.domain_breakpoints.contains(&(mod_id, pc));
+                if bp_hit && self.last_bp_turn != Some(cur_turn) {
                     self.last_bp_turn = Some(cur_turn);
                     drop(img);
                     self.runnable.push_front(task);
@@ -1681,6 +2107,19 @@ impl RuntimeDebugSession {
         self.last_ran = Some((task.world.domain.id, task.ctx));
         if !self.replaying {
             self.sched_tape.record(task.world.domain.id, task.ctx);
+            if let Some(pc) = cur_pc {
+                let sourced = code
+                    .debug_info
+                    .as_deref()
+                    .and_then(|di| source_loc(di, pc))
+                    .is_some();
+                self.stoppable_history.push((
+                    cur_turn,
+                    u64::from(task.ctx.0),
+                    task.exec.frame_depth(),
+                    sourced,
+                ));
+            }
         }
         self.emit_sched(SchedTraceEvent::Turn {
             turn: cur_turn,
@@ -1738,7 +2177,7 @@ impl RuntimeDebugSession {
                     func,
                 });
             }
-        } else if depth_after < depth_before {
+        } else if depth_after < depth_before && depth_after > 0 {
             self.emit_sched(SchedTraceEvent::Return {
                 turn: cur_turn,
                 task: task_idx,
@@ -1754,7 +2193,7 @@ impl RuntimeDebugSession {
                 let hit_val = self.poll_value_watches(&task);
                 self.runnable.push_back(task);
                 self.maybe_checkpoint();
-                if check_traps {
+                if check_post_watches {
                     if let Some((id, value)) = hit_val {
                         return DebugStop::ValueWatch { id, value };
                     }
@@ -2020,6 +2459,7 @@ impl RuntimeDebugSession {
                                     deadline,
                                     kind: DebugParkKind::Reexec,
                                     blocked: Some(BlockedOn::Futex(addr)),
+                                    interruptible: true,
                                 });
                             } else {
                                 task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
@@ -2038,6 +2478,7 @@ impl RuntimeDebugSession {
                                 deadline,
                                 kind: DebugParkKind::Futex,
                                 blocked: Some(BlockedOn::Futex(addr)),
+                                interruptible: true,
                             });
                         }
                     }
@@ -2163,6 +2604,7 @@ impl RuntimeDebugSession {
                                     deadline,
                                     kind: DebugParkKind::Reexec,
                                     blocked: None,
+                                    interruptible: true,
                                 });
                                 self.maybe_checkpoint();
                                 return DebugStop::Step;
@@ -2295,6 +2737,11 @@ impl RuntimeDebugSession {
                     .world
                     .domain
                     .register_context(ContextKind::Thread, durable_slot);
+                task.world
+                    .threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_ctx(slot, tctx);
                 let dense_tls = task.world.next_carrier.fetch_add(1, Ordering::Relaxed) as i64;
                 task.exec.deliver_i32(handle);
                 let child_task =
@@ -2310,76 +2757,86 @@ impl RuntimeDebugSession {
                 DebugStop::Step
             }
 
-            Step::ThreadJoin { handle } => match task.world.lookup_thread_join(handle) {
-                crate::driver::ThreadJoinLookup::Finished(exit) => match exit {
-                    ContextExit::Returned(v) => {
-                        self.emit_sched(SchedTraceEvent::Join {
-                            turn: cur_turn,
-                            task: task_idx,
-                            child: handle as usize,
-                        });
-                        task.exec
-                            .deliver_results(&[0, v.first().copied().unwrap_or(0)]);
+            Step::ThreadJoin { handle } => {
+                let child_ctx = task
+                    .world
+                    .threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .ctx_of(handle)
+                    .map_or(handle as usize, |c| c.0 as usize);
+                match task.world.lookup_thread_join(handle) {
+                    crate::driver::ThreadJoinLookup::Finished(exit) => match exit {
+                        ContextExit::Returned(v) => {
+                            self.emit_sched(SchedTraceEvent::Join {
+                                turn: cur_turn,
+                                task: task_idx,
+                                child: child_ctx,
+                            });
+                            task.exec
+                                .deliver_results(&[0, v.first().copied().unwrap_or(0)]);
+                            self.runnable.push_back(task);
+                            self.maybe_checkpoint();
+                            DebugStop::Step
+                        }
+                        other => self.handle_task_finished(task, other, root_id),
+                    },
+                    crate::driver::ThreadJoinLookup::Spent => {
+                        task.exec.deliver_results(&[i64::from(ERRNO_EBADF), 0]);
                         self.runnable.push_back(task);
                         self.maybe_checkpoint();
                         DebugStop::Step
                     }
-                    other => self.handle_task_finished(task, other, root_id),
-                },
-                crate::driver::ThreadJoinLookup::Spent => {
-                    task.exec.deliver_results(&[i64::from(ERRNO_EBADF), 0]);
-                    self.runnable.push_back(task);
-                    self.maybe_checkpoint();
-                    DebugStop::Step
-                }
-                crate::driver::ThreadJoinLookup::Fault => self.handle_task_finished(
-                    task,
-                    ContextExit::Trapped(Trap::ThreadFault),
-                    root_id,
-                ),
-                crate::driver::ThreadJoinLookup::Running(waitable) => {
-                    let key = WaitKey::Object(waitable);
-                    let spec = WaiterSpec {
-                        domain: task.world.domain.id,
-                        ctx: task.ctx,
-                        kind: task.kind,
-                        interruptible: false,
-                    };
-                    match task.world.waits.register_object_checked(
-                        key,
-                        spec,
-                        || task.world.is_thread_running(handle),
-                        || false,
-                    ) {
-                        RegisteredPark::Parked { slot, .. } => {
-                            self.emit_sched(SchedTraceEvent::ParkJoin {
-                                turn: cur_turn,
-                                task: task_idx,
-                                child: handle as usize,
-                            });
-                            task.exec.rewind_for_reexec();
-                            self.parked.push(ParkedDebugTask {
-                                task,
-                                key,
-                                slot,
-                                deadline: None,
-                                kind: DebugParkKind::Reexec,
-                                blocked: Some(BlockedOn::Join(handle as u64)),
-                            });
+                    crate::driver::ThreadJoinLookup::Fault => self.handle_task_finished(
+                        task,
+                        ContextExit::Trapped(Trap::ThreadFault),
+                        root_id,
+                    ),
+                    crate::driver::ThreadJoinLookup::Running(waitable) => {
+                        let key = WaitKey::Object(waitable);
+                        let spec = WaiterSpec {
+                            domain: task.world.domain.id,
+                            ctx: task.ctx,
+                            kind: task.kind,
+                            interruptible: false,
+                        };
+                        match task.world.waits.register_object_checked(
+                            key,
+                            spec,
+                            || task.world.is_thread_running(handle),
+                            || false,
+                        ) {
+                            RegisteredPark::Parked { slot, .. } => {
+                                self.emit_sched(SchedTraceEvent::ParkJoin {
+                                    turn: cur_turn,
+                                    task: task_idx,
+                                    child: child_ctx,
+                                });
+                                task.exec.rewind_for_reexec();
+                                self.parked.push(ParkedDebugTask {
+                                    task,
+                                    key,
+                                    slot,
+                                    deadline: None,
+                                    kind: DebugParkKind::Reexec,
+                                    blocked: Some(BlockedOn::Join(child_ctx as u64)),
+                                    interruptible: false,
+                                });
+                            }
+                            RegisteredPark::Paused => {
+                                task.exec.rewind_for_reexec();
+                                self.paused.push(task);
+                            }
+                            RegisteredPark::Immediate(_) | RegisteredPark::Interrupted => {
+                                task.exec.rewind_for_reexec();
+                                self.runnable.push_back(task);
+                            }
                         }
-                        RegisteredPark::Paused => {
-                            task.exec.rewind_for_reexec();
-                            self.paused.push(task);
-                        }
-                        RegisteredPark::Immediate(_) | RegisteredPark::Interrupted => {
-                            task.exec.rewind_for_reexec();
-                            self.runnable.push_back(task);
-                        }
+                        self.maybe_checkpoint();
+                        DebugStop::Step
                     }
-                    self.maybe_checkpoint();
-                    DebugStop::Step
                 }
-            },
+            }
 
             Step::CallCap {
                 handle,
@@ -2389,8 +2846,14 @@ impl RuntimeDebugSession {
                 nargs,
                 nresults,
             } => {
-                // In deterministic replay mode, replay recorded `CapTape` results if present!
-                if self.replaying {
+                let (reexec, inv_journal) =
+                    classify_cap_for_replay(&task.world, handle, type_id, op);
+                if inv_journal {
+                    self.journal.clear(cur_turn.saturating_add(1));
+                }
+                // In deterministic replay mode, replay recorded `CapTape` scalar results when the
+                // capability does not need to re-execute against rewound host/memory state.
+                if self.replaying && !reexec {
                     if let Some(vals) =
                         self.cap_tape
                             .lookup(cur_turn, task.world.domain.id, task.ctx)
@@ -2442,6 +2905,7 @@ impl RuntimeDebugSession {
                 };
                 match cap_res {
                     CapResult::ReplaceImage(plan) => {
+                        self.journal.clear(cur_turn.saturating_add(1));
                         match execute_replace_image(&task.world, plan) {
                             Ok((entry_func, entry_args)) => {
                                 let img = task.world.image();
@@ -2475,6 +2939,7 @@ impl RuntimeDebugSession {
                         }
                     }
                     CapResult::CloneDomain(plan) => {
+                        self.journal.clear(cur_turn.saturating_add(1));
                         // #2554: live `fork()` through `DomainWorld` — never `Declined`!
                         let pid_or_err = execute_fork_bytecode(&task.world, &task.exec, plan);
                         if !self.replaying {
@@ -2492,6 +2957,7 @@ impl RuntimeDebugSession {
                         self.runnable.push_back(task);
                     }
                     CapResult::SpawnProcess(plan) => {
+                        self.journal.clear(cur_turn.saturating_add(1));
                         let pid_or_err = execute_spawn_process(&task.world, plan);
                         if !self.replaying {
                             self.cap_tape.record(CapTapeRecord {
@@ -2523,7 +2989,7 @@ impl RuntimeDebugSession {
                         let hit_val = self.poll_value_watches(&task);
                         self.runnable.push_back(task);
                         self.maybe_checkpoint();
-                        if check_traps {
+                        if check_post_watches {
                             if let Some((id, value)) = hit_val {
                                 return DebugStop::ValueWatch { id, value };
                             }
@@ -2555,6 +3021,7 @@ impl RuntimeDebugSession {
                             || task.world.domain.is_interrupt_pending(),
                         ) {
                             RegisteredPark::Parked { slot, .. } => {
+                                task.exec.rewind_for_reexec();
                                 self.parked.push(ParkedDebugTask {
                                     task,
                                     key,
@@ -2562,6 +3029,7 @@ impl RuntimeDebugSession {
                                     deadline,
                                     kind: DebugParkKind::CapCall,
                                     blocked: None,
+                                    interruptible,
                                 });
                             }
                             RegisteredPark::Paused => {
@@ -2608,6 +3076,7 @@ impl RuntimeDebugSession {
                             deadline,
                             kind: DebugParkKind::Reexec,
                             blocked: None,
+                            interruptible,
                         });
                     }
                     RegisteredPark::Paused => self.paused.push(task),
@@ -2653,6 +3122,7 @@ impl RuntimeDebugSession {
         root_id: DomainId,
     ) -> DebugStop {
         task.world.refund_fuel(&mut task.fuel);
+        let exit = task.world.domain.terminal_exit().unwrap_or(exit);
         if let Some(slot) = task.thread_slot {
             let waker = task.ctx.0 as usize;
             let turn = self.turn.saturating_sub(1);
@@ -2674,10 +3144,50 @@ impl RuntimeDebugSession {
             if task.world.domain.id == root_id {
                 self.root_world.runtime.shutdown_all_domains();
                 self.exited = Some(exit.clone());
+                self.finished_root = Some(task);
                 DebugStop::Exited(exit)
             } else {
                 DebugStop::Step
             }
         }
+    }
+}
+
+/// Thin debugger-only [`GuestMem`] view that routes `read_bytes` through
+/// [`BytecodeMem::read_bytes_debug`] so `read_var` can inspect variables at low offsets without
+/// weakening guest memory confinement (Invariant 13).
+struct DebugMemReader<'a>(&'a BytecodeMem);
+
+impl GuestMem for DebugMemReader<'_> {
+    fn window_size(&self) -> u64 {
+        self.0.window_size()
+    }
+
+    fn reserved_size(&self) -> u64 {
+        self.0.reserved_size()
+    }
+
+    fn page_size(&self) -> u64 {
+        self.0.page_size()
+    }
+
+    fn read_bytes(&self, offset: u64, out: &mut [u8]) -> Result<(), Trap> {
+        self.0.read_bytes_debug(offset, out)
+    }
+
+    fn write_bytes(&self, offset: u64, src: &[u8]) -> Result<(), Trap> {
+        self.0.write_bytes(offset, src)
+    }
+
+    fn protect(&self, offset: u64, len: u64, prot: temen_kernel::PageProt) -> Result<(), Trap> {
+        self.0.protect(offset, len, prot)
+    }
+
+    fn grow(&self, new_size: u64) -> Result<u64, Trap> {
+        self.0.grow(new_size)
+    }
+
+    fn page_runs(&self) -> Vec<PageRun> {
+        self.0.page_runs()
     }
 }

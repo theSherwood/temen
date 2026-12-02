@@ -71,6 +71,23 @@ pub(crate) struct FiberRecord {
     pub(crate) parked: Option<FiberParkInfo>,
 }
 
+impl FiberRecord {
+    pub(crate) fn clone_for_bytecode_debug(&self) -> FiberRecord {
+        FiberRecord {
+            handle: self.handle,
+            func_idx: self.func_idx,
+            arg0: self.arg0,
+            durable_slot: self.durable_slot,
+            exec: self.exec.clone(),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            kfiber: None,
+            started: self.started,
+            parked: self.parked.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct FiberParkInfo {
     pub(crate) key: WaitKey,
     pub(crate) slot: Arc<WaitSlot>,
@@ -93,11 +110,14 @@ pub(crate) struct LiveDurableThread {
     pub(crate) durable_slot: u32,
 }
 
+#[derive(Clone)]
 struct ThreadRecord {
     waitable: WaitableId,
     exit: Option<ContextExit>,
+    ctx: Option<ContextId>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ThreadTable {
     table: temen_ir::handles::Table<ThreadRecord>,
 }
@@ -115,10 +135,22 @@ impl ThreadTable {
             .issue(ThreadRecord {
                 waitable,
                 exit: None,
+                ctx: None,
             })
             .map_err(|_| Trap::ThreadFault)?;
         let slot = temen_ir::handles::slot_of(handle) as u16;
         Ok((handle, slot))
+    }
+
+    pub(crate) fn set_ctx(&mut self, slot: u16, ctx: ContextId) {
+        if let Some(rec) = self.table.slot_mut(slot as usize).entry.as_mut() {
+            rec.ctx = Some(ctx);
+        }
+    }
+
+    pub(crate) fn ctx_of(&self, handle: i32) -> Option<ContextId> {
+        let slot = self.table.get_live(handle).map(|(s, _)| s)?;
+        self.table.get(slot)?.ctx
     }
 
     /// Restore a live thread slot preserving its original generational `handle` across thaw.
@@ -130,6 +162,7 @@ impl ThreadTable {
         s.entry = Some(ThreadRecord {
             waitable,
             exit: None,
+            ctx: None,
         });
         slot as u16
     }

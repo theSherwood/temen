@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex};
 use temen_browser::{temen_mem_profile, temen_mem_profile_stats_len, temen_mem_profile_stats_ptr};
 use temen_dap::models::{MemModel, MemModelCfg};
-use temen_interp::bytecode::ScheduledDebugRun;
+use temen_dap::{BytecodeBackend, Debuggee};
 use temen_text::parse_module;
 
 // The store loop bases at 16384 (the #1094 NULL guard end, `[0, 16 KiB)` faults on any guest
@@ -62,7 +62,8 @@ fn profile(src: &str) -> (i32, String) {
 /// feed of the two-feed design; must produce identical stats.
 fn sink_stats(src: &str) -> String {
     let m = parse_module(src).expect("parses");
-    let mut run = ScheduledDebugRun::new(&m, 0, &[]).expect("subset");
+    let mut run = BytecodeBackend::new(m, 0, &[], u64::MAX, false, Vec::new(), false, None, None)
+        .expect("subset");
     let model = Arc::new(Mutex::new(MemModel::new(MemModelCfg::default())));
     {
         let mut g = model.lock().unwrap();
@@ -70,14 +71,13 @@ fn sink_stats(src: &str) -> String {
     }
     let feed = Arc::clone(&model);
     let mut n = 0u64; // match the profiler's synthetic event clock (1-based, forward-only)
-    run.set_access_sink(Box::new(move |_clock, task, ev| {
+    run.set_access_sink(Arc::new(Mutex::new(move |_clock, task, ev| {
         n += 1;
         feed.lock()
             .unwrap_or_else(|e| e.into_inner())
             .observe(n, task, ev);
-    }));
-    let mut fuel = u64::MAX;
-    while run.tick(&mut fuel) {}
+    })));
+    let _ = run.run_until_stop();
     let s = model.lock().unwrap().stats_json().to_string();
     s
 }
