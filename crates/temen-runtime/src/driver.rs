@@ -233,6 +233,9 @@ pub struct DomainWorld {
     pub(crate) fork_twins: Mutex<Vec<(i32, Arc<DomainWorld>)>>,
     pub(crate) captured_snapshot: Mutex<Option<Vec<u8>>>,
     pub(crate) trap_backtrace: Mutex<Vec<TrapFrameLoc>>,
+    /// Bytes of private anonymous pages currently charged to `Budget.mem` above `initial_mem_bytes`
+    /// (serialized with `AddressSpace` `map`/`unmap`/`protect` ops).
+    pub(crate) grown_mem_bytes: Mutex<u64>,
     /// Packed `(live_carriers: u32) << 32 | (untimed_blocked_carriers: u32)` for linearizable
     /// parallel deadlock detection (#1639 / #3214). Packing both counters in one `AtomicU64` lets
     /// `WaitSlot::attach_untimed_carrier` (`fetch_add(1)`) and `leave_spawned_carrier`
@@ -573,6 +576,7 @@ impl DomainWorld {
             fork_twins: Mutex::new(Vec::new()),
             captured_snapshot: Mutex::new(None),
             trap_backtrace: Mutex::new(Vec::new()),
+            grown_mem_bytes: Mutex::new(0),
             carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
             has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -656,6 +660,7 @@ impl DomainWorld {
             fork_twins: Mutex::new(Vec::new()),
             captured_snapshot: Mutex::new(None),
             trap_backtrace: Mutex::new(Vec::new()),
+            grown_mem_bytes: Mutex::new(0),
             carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
             has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -1217,9 +1222,15 @@ impl DomainWorld {
             self.domain.configure_shadow(Some(sh));
             self.init_durable_window();
         }
-        if old_bytes > new_bytes {
-            self.budgets
-                .refund_mem(self.domain.budget, old_bytes - new_bytes);
+        let old_grown = std::mem::take(
+            &mut *self
+                .grown_mem_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let refund = old_grown.saturating_add(old_bytes.saturating_sub(new_bytes));
+        if refund > 0 {
+            self.budgets.refund_mem(self.domain.budget, refund);
         }
         self.fibers
             .lock()
@@ -1272,7 +1283,13 @@ impl DomainWorld {
         }
         if !self.cleaned.swap(true, Ordering::AcqRel) {
             self.runtime.unregister_domain(self.domain.id);
-            let mem_bytes = self.image().initial_mem_bytes;
+            let grown = std::mem::take(
+                &mut *self
+                    .grown_mem_bytes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let mem_bytes = self.image().initial_mem_bytes.saturating_add(grown);
             self.budgets.refund_mem(self.domain.budget, mem_bytes);
             self.budgets.refund_tasks(self.domain.budget, 1);
         }

@@ -1119,6 +1119,56 @@ impl GuestMem for KernelMemory {
         Ok(())
     }
 
+    fn tail_anon_bytes(&self, declared: u64) -> u64 {
+        let page = self.page_size();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let first_tail = declared.div_ceil(page) as usize;
+        if first_tail >= st.prots.len() {
+            return 0;
+        }
+        let mut pages = 0u64;
+        for (pg, &prot) in st.prots.iter().enumerate().skip(first_tail) {
+            if prot != PageProt::None && !st.backed.contains_key(&(pg as u64)) {
+                pages += 1;
+            }
+        }
+        pages * page
+    }
+
+    fn tail_unheld_bytes(&self, declared: u64, offset: u64, len: u64) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        let page = self.page_size();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok((first, last, _)) = validate_kernel_page_range(
+            offset,
+            len,
+            self.reserved,
+            self.null_guard,
+            page,
+            st.shadow,
+        ) else {
+            return 0;
+        };
+        let first_tail = declared.div_ceil(page);
+        let start = first.max(first_tail);
+        if start > last {
+            return 0;
+        }
+        let mut pages = 0u64;
+        for pg in start..=last {
+            if st.backed.contains_key(&pg) {
+                continue;
+            }
+            let prot = st.prots.get(pg as usize).copied().unwrap_or(PageProt::None);
+            if prot == PageProt::None {
+                pages += 1;
+            }
+        }
+        pages * page
+    }
+
     fn protect_range(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
         let page = self.page_size();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1798,9 +1848,13 @@ const YIELD_KIND_SUSPEND: u8 = 1;
 const YIELD_KIND_PARK: u8 = 2;
 
 /// Out-of-band discriminator between guest `suspend(val)` (arbitrary 64-bit `val`) and
-/// `FIBER_PARKED` (blocking `memory.wait` / `thread.join` inside a fiber).
+/// `FIBER_PARKED` (blocking `memory.wait` / `thread.join` inside a fiber), plus the fiber's
+/// stack-pinned [`temen_fiber::Yielder`] pointer so `ACTIVE_FIBERS` can be pushed/popped on
+/// whichever Carrier OS thread resumes this fiber (migratable fibers, D57).
 struct FiberYieldSlot {
     kind: core::cell::Cell<u8>,
+    #[cfg(fiber_rt)]
+    yielder: core::cell::Cell<*const temen_fiber::Yielder>,
 }
 
 // SAFETY: only accessed by the single Carrier currently holding exclusive ownership of the fiber.
@@ -1808,7 +1862,6 @@ unsafe impl Send for FiberYieldSlot {}
 
 #[cfg(fiber_rt)]
 struct ActiveFiberFrame {
-    yielder: *const temen_fiber::Yielder,
     yield_slot: *const FiberYieldSlot,
     fiber_fault_range: (usize, usize),
 }
@@ -1897,18 +1950,22 @@ pub fn suspend_current_fiber(val: i64) -> Option<i64> {
     {
         let frame = ACTIVE_FIBERS.with(|s| {
             let b = s.borrow();
-            b.last()
-                .map(|f| (f.yielder, f.yield_slot, f.fiber_fault_range))
+            b.last().map(|f| (f.yield_slot, f.fiber_fault_range))
         })?;
+        // SAFETY: `frame.0` (`yield_slot`) lives on the active fiber's heap box for its lifetime.
+        let y_ptr = unsafe { (*frame.0).yielder.get() };
+        if y_ptr.is_null() {
+            return None;
+        }
         // If an animated offer swapped the Carrier's fault range on this fiber stack, restore the
         // fiber's own window range before yielding and re-apply the saved range on resume (even
         // if resumed on a different Carrier OS thread).
-        let saved_range = mem::swap_fault_range_raw(frame.2 .0, frame.2 .1);
-        // SAFETY: `frame.0` (`yielder`) and `frame.1` (`yield_slot`) live on the active fiber's
+        let saved_range = mem::swap_fault_range_raw(frame.1 .0, frame.1 .1);
+        // SAFETY: `y_ptr` (`yielder`) and `frame.0` (`yield_slot`) live on the active fiber's
         // stack/box and remain valid until this `suspend` returns.
         let resumed = unsafe {
-            (*frame.1).kind.set(YIELD_KIND_SUSPEND);
-            (*frame.0).suspend(val as u64) as i64
+            (*frame.0).kind.set(YIELD_KIND_SUSPEND);
+            (*y_ptr).suspend(val as u64) as i64
         };
         if let Some((lo, hi)) = saved_range {
             let _ = mem::swap_fault_range_raw(lo, hi);
@@ -1930,14 +1987,18 @@ pub fn park_current_fiber() -> Option<i64> {
     {
         let frame = ACTIVE_FIBERS.with(|s| {
             let b = s.borrow();
-            b.last()
-                .map(|f| (f.yielder, f.yield_slot, f.fiber_fault_range))
+            b.last().map(|f| (f.yield_slot, f.fiber_fault_range))
         })?;
-        let saved_range = mem::swap_fault_range_raw(frame.2 .0, frame.2 .1);
-        // SAFETY: `frame.0` and `frame.1` live for the active fiber's duration.
+        // SAFETY: `frame.0` (`yield_slot`) lives on the active fiber's heap box for its lifetime.
+        let y_ptr = unsafe { (*frame.0).yielder.get() };
+        if y_ptr.is_null() {
+            return None;
+        }
+        let saved_range = mem::swap_fault_range_raw(frame.1 .0, frame.1 .1);
+        // SAFETY: `y_ptr` and `frame.0` live for the active fiber's duration.
         let resumed = unsafe {
-            (*frame.1).kind.set(YIELD_KIND_PARK);
-            (*frame.0).suspend(0) as i64
+            (*frame.0).kind.set(YIELD_KIND_PARK);
+            (*y_ptr).suspend(0) as i64
         };
         if let Some((lo, hi)) = saved_range {
             let _ = mem::swap_fault_range_raw(lo, hi);
@@ -1974,8 +2035,12 @@ fn current_stack_limit() -> u64 {
         let fiber_low = ACTIVE_FIBERS.with(|s| {
             let b = s.borrow();
             let f = b.last()?;
-            // SAFETY: `f.yielder` is live for the active fiber frame on this thread.
-            let low = unsafe { (*f.yielder).stack_low() };
+            // SAFETY: `f.yield_slot` is live for the active fiber frame on this thread.
+            let y_ptr = unsafe { (*f.yield_slot).yielder.get() };
+            if y_ptr.is_null() {
+                return None;
+            }
+            let low = unsafe { (*y_ptr).stack_low() };
             if low != 0 && sp >= low && sp <= low.saturating_add(KERNEL_FIBER_STACK_BYTES as u64) {
                 Some(low)
             } else {
@@ -2113,31 +2178,21 @@ impl KernelFiber {
         }));
         let yield_slot = Box::into_raw(Box::new(FiberYieldSlot {
             kind: core::cell::Cell::new(YIELD_KIND_NONE),
+            yielder: core::cell::Cell::new(core::ptr::null()),
         }));
         let vmctx_addr = vmctx as usize;
         let slot_addr = yield_slot as usize;
-        let fiber_fault_range = memory.window.fault_range();
         let mod_clone = Arc::clone(&module);
 
         let Some(fiber) = temen_fiber::Fiber::new(KERNEL_FIBER_STACK_BYTES, move |y, first_arg| {
-            struct ActiveGuard;
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    ACTIVE_FIBERS.with(|s| {
-                        let _ = s.borrow_mut().pop();
-                    });
-                }
-            }
             let y_ptr = y as *const temen_fiber::Yielder;
             let s_ptr = slot_addr as *const FiberYieldSlot;
-            ACTIVE_FIBERS.with(|s| {
-                s.borrow_mut().push(ActiveFiberFrame {
-                    yielder: y_ptr,
-                    yield_slot: s_ptr,
-                    fiber_fault_range,
-                });
-            });
-            let _guard = ActiveGuard;
+            // SAFETY: `s_ptr` points into `KernelFiber.yield_slot`, exclusively owned by the
+            // currently-resuming Carrier; `y` stays pinned on this fiber's stack across yields
+            // and cross-thread migrations until this closure returns.
+            unsafe {
+                (*s_ptr).yielder.set(y_ptr);
+            }
             let vm_ptr = vmctx_addr as *mut KernelVmCtx;
             // SAFETY: `vm_ptr` points into `KernelFiber.vmctx`, which outlives `KernelFiber.fiber`
             // (`Drop` releases `fiber` first) and has fresh `fuel` / `carrier_tls` written by the
@@ -2204,7 +2259,27 @@ impl KernelFiber {
             (*self.yield_slot).kind.set(YIELD_KIND_NONE);
         }
 
+        // Push onto the *resuming* OS thread's `ACTIVE_FIBERS` stack so migrated fibers always
+        // resolve their own `Yielder` on whichever Carrier runs their next slice (D57).
+        struct ActiveGuard;
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                ACTIVE_FIBERS.with(|s| {
+                    let _ = s.borrow_mut().pop();
+                });
+            }
+        }
+        let fiber_fault_range = self._memory.window.fault_range();
+        ACTIVE_FIBERS.with(|s| {
+            s.borrow_mut().push(ActiveFiberFrame {
+                yield_slot: self.yield_slot,
+                fiber_fault_range,
+            });
+        });
+        let _active_guard = ActiveGuard;
+
         let st = fiber.resume(val as u64);
+        drop(_active_guard);
 
         // Detach Carrier pointers before returning so no dangling pointer can ever be observed.
         unsafe {
@@ -3444,6 +3519,7 @@ fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Co
                     "krt_trap_capture" => &[ArgTag::FramePointer],
                     _ => &[],
                 };
+                c.safepoint = matches!(name, "krt_fuel_refill" | "krt_trap_capture");
                 c.ret = match name {
                     "krt_setjmp_slot" => Ret::JmpBuf,
                     "krt_libc_setjmp" => Ret::Twice,
@@ -3616,7 +3692,7 @@ fn lower_func(
     let mem_base_var = b.declare_var(I64);
     let mem_guard_var = b.declare_var(I64);
     let poll_ptr_var = b.declare_var(I64);
-    let fp_var = (uses_setjmp || thunks.trap_capture.is_some()).then(|| b.declare_var(I64));
+    let fp_var = uses_setjmp.then(|| b.declare_var(I64));
 
     // Pre-create one CLIF block per IR block, plus dedicated trap/unwind blocks.
     let entry_setup = b.create_block();
@@ -3833,8 +3909,11 @@ fn emit_setjmp_leave(b: &mut FunctionBuilder, lctx: &LowerCtx) {
 /// Capture the trapping frame chain under `-g` (`krt_trap_capture`, §5 W3) and jump to `trap_blk`.
 #[inline]
 fn emit_jump_trap(b: &mut FunctionBuilder, lctx: &LowerCtx, tc: Value) {
-    if let (Some(cap_fn), Some(fv)) = (lctx.thunks.trap_capture, lctx.fp_var) {
-        let fp = b.use_var(fv);
+    if let Some(trapping) = b.current_block() {
+        b.set_cold_block(trapping);
+    }
+    if let Some(cap_fn) = lctx.thunks.trap_capture {
+        let fp = b.ins().get_frame_pointer(I64);
         b.ins().call(cap_fn, &[fp]);
     }
     b.ins().jump(lctx.trap_blk, &[BlockArg::Value(tc)]);
@@ -4083,19 +4162,21 @@ fn emit_confine(
         };
         return b.ins().iadd(base, guard);
     };
-    let eff = if offset == 0 {
+    let page = mem::page_size() as u64;
+    let post_offset = offset != 0 && need <= page;
+    let eff = if offset == 0 || post_offset {
         addr
     } else {
         let off = b.ins().iconst(I64, offset as i64);
         b.ins().iadd(addr, off)
     };
 
-    match lctx.bound_mode {
+    let ptr = match lctx.bound_mode {
         BoundMode::BakedImmediate => {
             if lctx.baked_reserved == 0 {
                 return base;
             }
-            let guard_off = lctx.baked_reserved.max(mem::page_size() as u64);
+            let guard_off = lctx.baked_reserved.max(page);
             let guard = b.ins().iconst(I64, guard_off as i64);
             let oob = match lctx.baked_reserved.checked_sub(need) {
                 Some(limit) => {
@@ -4116,6 +4197,11 @@ fn emit_confine(
             let confined = b.ins().select_spectre_guard(oob, guard, eff);
             b.ins().iadd(base, confined)
         }
+    };
+    if post_offset {
+        b.ins().iadd_imm(ptr, offset as i64)
+    } else {
+        ptr
     }
 }
 

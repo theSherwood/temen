@@ -3972,15 +3972,15 @@ fn c_guest_fiber_scheduler_demos_take_the_kernel_route() {
                 "fuel {:?}",
                 cfg.limits.fuel
             );
-            // It runs there, and prints the invariant totals the oracle's run prints
-            // (`c_guest_mn_scheduler_demo`, `c_guest_steal_fibers_demo`).
-            let before = temen_run::jit_kernel::kernel_runs();
+            // Stage 3b-1 (#3191): `Instance::run(Backend::Jit)` executes on `temen-runtime`
+            // (`Engine::Cranelift`) and prints the invariant totals the oracle prints.
+            let before = temen_run::runtime_cutover_count();
             let run = inst
                 .run(temen_run::Backend::Jit, &cfg)
-                .unwrap_or_else(|e| panic!("the kernel route's run: {e}"));
+                .unwrap_or_else(|e| panic!("the temen-runtime run: {e}"));
             assert!(
-                temen_run::jit_kernel::kernel_runs() > before,
-                "the run took the kernel route, fuel {:?}",
+                temen_run::runtime_cutover_count() > before,
+                "the run executed on temen-runtime, fuel {:?}",
                 cfg.limits.fuel
             );
             assert_eq!(run.stdout, want, "{:?}", run.outcome);

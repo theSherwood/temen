@@ -172,6 +172,19 @@ pub trait GuestMem: Send + Sync {
         Err(temen_ir::errno::EINVAL)
     }
 
+    /// Total bytes of private anonymous pages currently mapped (`prot != None && !backed`) at or
+    /// above `declared` (the growable tail past the initially charged window).
+    fn tail_anon_bytes(&self, _declared: u64) -> u64 {
+        0
+    }
+
+    /// Bytes of currently-unheld private anonymous pages within `[offset, offset + len)` (rounded
+    /// up to whole pages) at or above `declared`. Used by `AddressSpace` to charge `Budget.mem`
+    /// before committing tail pages without over-charging already-mapped pages.
+    fn tail_unheld_bytes(&self, _declared: u64, _offset: u64, _len: u64) -> u64 {
+        0
+    }
+
     /// `SharedRegion` op 0 (`map`): alias `backing[region_off .. region_off + len)` into
     /// window `[win_off .. win_off + len)` with `writable` permission.
     fn map_region(

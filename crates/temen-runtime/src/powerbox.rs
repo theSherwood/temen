@@ -1712,10 +1712,18 @@ fn dispatch_self(
             }
             CapOutcome::Ready(vec![len as i64])
         }
-        // op 19: `self.parallelism() -> i64` (D66 ceiling)
+        // op 19: `self.parallelism() -> i64` (driver worker count bounded by D66 lane ceiling)
         19 => {
             let cap = world.budgets.lanes_cap(world.domain.budget);
-            CapOutcome::Ready(vec![i64::from(cap)])
+            let workers: u32 = match world.runtime.mode {
+                RunMode::Cooperative => 1,
+                #[cfg(not(target_family = "wasm"))]
+                RunMode::Parallel => std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .clamp(1, 32) as u32,
+            };
+            CapOutcome::Ready(vec![i64::from(cap.min(workers))])
         }
         // Packed reflection ops: low byte 6 (`type_id`), 7 (`covers`), 8 (`export.handle`)
         packed => match packed & 0xFF {
@@ -2342,7 +2350,27 @@ fn dispatch_address_space(
             let Some(at) = confine_subrange(base, size, off, len) else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             };
-            match mem.map_anon(at, len, prot) {
+            let declared = world.image().initial_mem_bytes;
+            let mut grown = world
+                .grown_mem_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let needed = if prot == PageProt::None {
+                0
+            } else {
+                mem.tail_unheld_bytes(declared, at, len)
+            };
+            if needed > 0 && !world.budgets.charge_mem(world.domain.budget, needed) {
+                return CapOutcome::Ready(vec![errno::ENOMEM]);
+            }
+            let res = mem.map_anon(at, len, prot);
+            let after = mem.tail_anon_bytes(declared);
+            let refund = grown.saturating_add(needed).saturating_sub(after);
+            if refund > 0 {
+                world.budgets.refund_mem(world.domain.budget, refund);
+            }
+            *grown = after;
+            match res {
                 Ok(()) => CapOutcome::Ready(vec![0]),
                 Err(e) => CapOutcome::Ready(vec![e]),
             }
@@ -2357,7 +2385,19 @@ fn dispatch_address_space(
             let Some(at) = confine_subrange(base, size, off, len) else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             };
-            match mem.unmap_range(at, len) {
+            let declared = world.image().initial_mem_bytes;
+            let mut grown = world
+                .grown_mem_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let res = mem.unmap_range(at, len);
+            let after = mem.tail_anon_bytes(declared);
+            let refund = grown.saturating_sub(after);
+            if refund > 0 {
+                world.budgets.refund_mem(world.domain.budget, refund);
+            }
+            *grown = after;
+            match res {
                 Ok(()) => CapOutcome::Ready(vec![0]),
                 Err(e) => CapOutcome::Ready(vec![e]),
             }
@@ -2375,7 +2415,27 @@ fn dispatch_address_space(
             let Some(at) = confine_subrange(base, size, off, len) else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             };
-            match mem.protect_range(at, len, prot) {
+            let declared = world.image().initial_mem_bytes;
+            let mut grown = world
+                .grown_mem_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let needed = if prot == PageProt::None {
+                0
+            } else {
+                mem.tail_unheld_bytes(declared, at, len)
+            };
+            if needed > 0 && !world.budgets.charge_mem(world.domain.budget, needed) {
+                return CapOutcome::Ready(vec![errno::ENOMEM]);
+            }
+            let res = mem.protect_range(at, len, prot);
+            let after = mem.tail_anon_bytes(declared);
+            let refund = grown.saturating_add(needed).saturating_sub(after);
+            if refund > 0 {
+                world.budgets.refund_mem(world.domain.budget, refund);
+            }
+            *grown = after;
+            match res {
                 Ok(()) => CapOutcome::Ready(vec![0]),
                 Err(e) => CapOutcome::Ready(vec![e]),
             }
