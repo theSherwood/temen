@@ -83,6 +83,10 @@ impl Attestation {
 pub struct TypeId(pub u64);
 
 impl TypeId {
+    /// Sentinel type id for empty / padding / uninstalled dispatch table slots (never produced by
+    /// [`Self::of_sig`]).
+    pub const PADDING: TypeId = TypeId(0);
+
     /// Deterministic 64-bit structural hash of `ft` (FNV-1a with splitmix64 finalizer).
     pub fn of_func_type(ft: &FuncType) -> TypeId {
         Self::of_sig(&ft.params, &ft.results)
@@ -131,7 +135,7 @@ impl TypeId {
         h ^= h >> 27;
         h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
         h ^= h >> 31;
-        TypeId(h)
+        TypeId(if h == Self::PADDING.0 { 1 } else { h })
     }
 
     /// Canonical structural `TypeId` of a guest fiber entry: `(i64, i64) -> (i64)`.
@@ -492,8 +496,14 @@ pub enum Step {
     FiberResume { handle: i64, val: i64, block: bool },
     /// `suspend`: yield from the current `GuestFiber` back to its resumer delivering `val`.
     FiberSuspend { val: i64 },
-    /// `thread.spawn`: spawn a new `Thread` context in this domain running `func_idx(arg0, arg1)`.
-    ThreadSpawn { func_idx: u32, arg0: i64, arg1: i64 },
+    /// `thread.spawn`: spawn a new `Thread` context in this domain running `func_idx(arg0, arg1)`
+    /// from module/unit `unit_id` (`0` = base module, `>= 1` = §22 guest-JIT unit).
+    ThreadSpawn {
+        unit_id: u32,
+        func_idx: u32,
+        arg0: i64,
+        arg1: i64,
+    },
     /// `thread.join`: wait for sibling thread `handle` to finish and return `(status, value)`.
     ThreadJoin { handle: i32 },
     /// Generic kernel-object park (used when a capability or runtime primitive parks on an object).

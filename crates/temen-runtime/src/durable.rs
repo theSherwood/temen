@@ -588,7 +588,8 @@ pub(crate) fn capture_domain_artifact(
     let handles: Vec<DurableHandleSnap> = {
         let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
-        for (_, entry) in pb.caps.live() {
+        for (slot, entry) in pb.caps.live() {
+            let handle = pb.caps.handle(slot);
             let kind = match &entry.kind {
                 CapKind::AddressSpace { base, size } => DurableHandleKind::AddressSpace {
                     base: *base,
@@ -635,15 +636,32 @@ pub(crate) fn capture_domain_artifact(
                         is_write: *is_write,
                     }
                 }
+                CapKind::Jit { table_idx, .. } => DurableHandleKind::Jit {
+                    table_idx: *table_idx,
+                },
+                CapKind::JitCode {
+                    table_idx,
+                    unit_idx,
+                } => DurableHandleKind::JitCode {
+                    table_idx: *table_idx,
+                    unit_idx: *unit_idx,
+                },
                 _ => continue,
             };
             out.push(DurableHandleSnap {
+                handle,
                 name: entry.label.clone(),
                 kind,
             });
         }
         out
     };
+
+    let (jit_table_log2, jit_tables) = world
+        .jit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .capture_snapshot();
 
     let mut backed = world.backed_mappings_snapshot();
     if let Some(mem) = world.guest_mem_arc() {
@@ -689,6 +707,8 @@ pub(crate) fn capture_domain_artifact(
         detached_children,
         twins,
         handles,
+        jit_table_log2,
+        jit_tables,
     }
 }
 

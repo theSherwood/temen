@@ -1,0 +1,652 @@
+//! §22 Guest-JIT capability (`cap_id::JIT` / `cap_id::JIT_CODE`) on `temen-runtime` (`#3191`,
+//! Decision 31 `#3155`, `#2680`).
+//!
+//! Pure `#![forbid(unsafe_code)]`, wasm32-clean, zero `temen-interp` dependency.
+//! One unified validation + linking + durable-instrumentation + compile path serves BOTH
+//! `Engine::Bytecode` (Cooperative & Parallel) and `Engine::Cranelift` (Invariant 15).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use temen_bytecode::{compile_module_with_ref_slots, BytecodeFnTable, Code};
+use temen_ir::{errno, DataImage, Func, FuncType, Inst, LoadError, Module, MAX_TABLE_LOG2};
+use temen_kernel::GuestMem;
+use temen_snapshot::runtime::{JitTableSnap, JitUnitSnap, RuntimeSnapshotError};
+
+use crate::Engine;
+
+/// Default maximum compiled units per `Jit` grant (matching §22 quota defaults).
+pub const DEFAULT_JIT_MAX_UNITS: u32 = 4096;
+/// Default cumulative IR byte budget per `Jit` grant (64 MiB).
+pub const DEFAULT_JIT_MAX_BLOB_BYTES: u64 = 1 << 26;
+
+/// Durability instrumentation policy for a §22 `Jit` grant on a durable domain (§4 × §22,
+/// DURABILITY.md §12.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum JitDurableMode {
+    /// Durable domains fail closed (`-EINVAL`) on `compile` / `compile_linked`.
+    #[default]
+    Disabled = 0,
+    /// Transform every submitted unit via `temen_durable::transform_module` before `verify_module`
+    /// and enforce the durable install fence (`unit_suspends_untainted`).
+    Strict = 1,
+    /// Transform every submitted unit via `temen_durable::transform_module_assume_confined` before
+    /// `verify_module` (cooperating toolchains using linear memory outside the shadow arena) and
+    /// enforce the durable install fence.
+    AssumeConfined = 2,
+}
+
+impl JitDurableMode {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Disabled),
+            1 => Some(Self::Strict),
+            2 => Some(Self::AssumeConfined),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for a §22 `GrantKind::Jit` capability grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JitGrantConfig {
+    /// Log2 dispatch-table slot reservation (`0` = no `install` room, `<= MAX_TABLE_LOG2`).
+    pub table_log2: u8,
+    pub max_units: u32,
+    pub max_blob_bytes: u64,
+    pub durable_mode: JitDurableMode,
+}
+
+impl JitGrantConfig {
+    /// Standard non-durable `Jit` grant with `table_log2` dispatch-table reservation (`<= MAX_TABLE_LOG2`).
+    pub fn new(table_log2: u8) -> Self {
+        assert!(
+            table_log2 <= MAX_TABLE_LOG2,
+            "a `Jit` grant reserves at most 2^MAX_TABLE_LOG2 dispatch-table slots"
+        );
+        Self {
+            table_log2,
+            max_units: DEFAULT_JIT_MAX_UNITS,
+            max_blob_bytes: DEFAULT_JIT_MAX_BLOB_BYTES,
+            durable_mode: JitDurableMode::Disabled,
+        }
+    }
+
+    pub fn with_durable_mode(mut self, mode: JitDurableMode) -> Self {
+        self.durable_mode = mode;
+        self
+    }
+
+    pub fn with_quota(mut self, max_units: u32, max_blob_bytes: u64) -> Self {
+        self.max_units = max_units;
+        self.max_blob_bytes = max_blob_bytes;
+        self
+    }
+}
+
+/// Compiled engine-specific code artifact for one §22 guest-JIT unit.
+#[derive(Clone)]
+pub enum CompiledJitCode {
+    Bytecode(Arc<Code>),
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    Cranelift(Arc<temen_jit::kernel_engine::CompiledKernelModule>),
+}
+
+impl CompiledJitCode {
+    /// Entry function (func 0) arity `(nparams, nresults)`.
+    pub fn entry_arity(&self) -> (u16, u8) {
+        match self {
+            CompiledJitCode::Bytecode(c) => {
+                let f = &c.funcs[0];
+                (f.num_params, f.num_results)
+            }
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledJitCode::Cranelift(c) => c.entry_arity().unwrap_or((0, 0)),
+        }
+    }
+
+    pub fn as_bytecode(&self) -> Option<&Arc<Code>> {
+        match self {
+            CompiledJitCode::Bytecode(c) => Some(c),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledJitCode::Cranelift(_) => None,
+        }
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn as_cranelift(&self) -> Option<&Arc<temen_jit::kernel_engine::CompiledKernelModule>> {
+        match self {
+            CompiledJitCode::Cranelift(c) => Some(c),
+            CompiledJitCode::Bytecode(_) => None,
+        }
+    }
+}
+
+/// One compiled, verified §22 guest-JIT unit owned by a domain's [`DomainJitState`].
+///
+/// Immutable after creation; stays alive in `DomainJitState` even after `Jit.release(code_h)`
+/// revokes the guest handle so live/suspended frames or installed dispatch slots remain valid.
+pub struct RuntimeJitUnit {
+    /// Domain-wide unit ID (`>= 1`; `0` is the base module).
+    pub unit_id: u32,
+    /// Canonical post-link, post-transform IR bytes (persisted in `TAG_JIT` for re-verification
+    /// and cross-engine thaw).
+    pub unit_ir: Vec<u8>,
+    /// Reserved per-function `ref.func` dispatch slots (`slots[fi]`), if the unit used `RefFunc`.
+    pub ref_slots: Option<Vec<u32>>,
+    /// Compiled code for the owning domain's execution engine.
+    pub code: CompiledJitCode,
+}
+
+/// One `Jit` capability table (quota + memory-match binding + units + installed slot tracking).
+pub struct RuntimeJitTable {
+    pub mem_log2: Option<u8>,
+    pub units_left: u32,
+    pub bytes_left: u64,
+    pub durable_mode: JitDurableMode,
+    pub units: Vec<Arc<RuntimeJitUnit>>,
+    /// Live `Jit.install` occupancy (`slot -> unit_idx` within `self.units`).
+    pub installed: BTreeMap<u32, u32>,
+}
+
+impl RuntimeJitTable {
+    pub fn new(mem_log2: Option<u8>, cfg: JitGrantConfig) -> Self {
+        Self {
+            mem_log2,
+            units_left: cfg.max_units,
+            bytes_left: cfg.max_blob_bytes,
+            durable_mode: cfg.durable_mode,
+            units: Vec::new(),
+            installed: BTreeMap::new(),
+        }
+    }
+}
+
+/// Per-domain §22 Guest-JIT state & mutable dispatch table (`#2680`).
+pub struct DomainJitState {
+    pub table_log2: u8,
+    pub tables: Vec<RuntimeJitTable>,
+    /// Append-only registry mapping `unit_id >= 1` (`index = unit_id - 1`) to compiled unit.
+    pub unit_registry: Vec<Arc<RuntimeJitUnit>>,
+    pub bytecode_fn_table: Option<Arc<BytecodeFnTable>>,
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub kernel_fn_table: Option<Arc<temen_jit::kernel_engine::KernelFnTable>>,
+}
+
+impl DomainJitState {
+    pub fn empty() -> Self {
+        Self {
+            table_log2: 0,
+            tables: Vec::new(),
+            unit_registry: Vec::new(),
+            bytecode_fn_table: None,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            kernel_fn_table: None,
+        }
+    }
+
+    /// Initialize the domain's mutable dispatch table (`BytecodeFnTable` or `KernelFnTable`) for
+    /// `engine` with `table_log2` slot reservation (no-op if `table_log2 == 0` and already empty).
+    pub fn init_fn_table(&mut self, engine: &Engine, table_log2: u8) {
+        let clamped = table_log2.min(MAX_TABLE_LOG2);
+        self.table_log2 = self.table_log2.max(clamped);
+        if self.table_log2 == 0 {
+            return;
+        }
+        match engine {
+            Engine::Bytecode(code) => {
+                if self.bytecode_fn_table.is_none() {
+                    self.bytecode_fn_table =
+                        Some(BytecodeFnTable::new(Arc::clone(code), self.table_log2));
+                }
+            }
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(compiled) => {
+                if self.kernel_fn_table.is_none() {
+                    self.kernel_fn_table = Some(temen_jit::kernel_engine::KernelFnTable::new(
+                        Arc::clone(compiled),
+                        self.table_log2,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Look up compiled unit by `unit_id >= 1`.
+    pub fn get_unit_by_id(&self, unit_id: u32) -> Option<Arc<RuntimeJitUnit>> {
+        let idx = unit_id.checked_sub(1)? as usize;
+        self.unit_registry.get(idx).cloned()
+    }
+
+    /// Next domain-wide `unit_id` (`>= 1`) that will be assigned to a newly compiled unit.
+    pub fn next_unit_id(&self) -> u32 {
+        (self.unit_registry.len() as u32) + 1
+    }
+
+    /// Reserve `count` free padding slots in the active engine's dispatch table (`-ENOSPC` if none).
+    pub fn reserve_ref_slots(&self, count: usize) -> Option<Vec<u32>> {
+        if let Some(ref tbl) = self.bytecode_fn_table {
+            return tbl.reserve_slots(count);
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let Some(ref tbl) = self.kernel_fn_table {
+            return tbl.reserve_slots(count);
+        }
+        None
+    }
+
+    /// Reserve explicit slot indices (used on thaw to reproduce persisted `ref_slots`).
+    pub fn reserve_exact_ref_slots(&self, slots: &[u32]) -> bool {
+        if let Some(ref tbl) = self.bytecode_fn_table {
+            return tbl.reserve_exact_slots(slots);
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let Some(ref tbl) = self.kernel_fn_table {
+            return tbl.reserve_exact_slots(slots);
+        }
+        false
+    }
+
+    /// Cancel reserved slots if compilation or data-image write fails.
+    pub fn cancel_ref_slots(&self, slots: &[u32]) {
+        if let Some(ref tbl) = self.bytecode_fn_table {
+            tbl.cancel_reserved_slots(slots);
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let Some(ref tbl) = self.kernel_fn_table {
+            tbl.cancel_reserved_slots(slots);
+        }
+    }
+
+    /// Register `unit` in `unit_registry` (and `BytecodeFnTable` if present), publish any
+    /// `ref_slots`, and push into `tables[table_idx]`. Returns `unit_idx` within that table.
+    pub fn commit_unit(&mut self, table_idx: usize, unit: Arc<RuntimeJitUnit>) -> u32 {
+        let expected_id = self.next_unit_id();
+        debug_assert_eq!(unit.unit_id, expected_id);
+        if let (Some(ref tbl), CompiledJitCode::Bytecode(ref code)) =
+            (&self.bytecode_fn_table, &unit.code)
+        {
+            let bc_id = tbl.register_unit(Arc::clone(code));
+            debug_assert_eq!(bc_id, expected_id);
+            if let Some(ref slots) = unit.ref_slots {
+                tbl.publish_reserved_slots(slots, bc_id);
+            }
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let (Some(ref tbl), CompiledJitCode::Cranelift(ref compiled)) =
+            (&self.kernel_fn_table, &unit.code)
+        {
+            if let Some(ref slots) = unit.ref_slots {
+                tbl.publish_reserved_slots(slots, Arc::clone(compiled));
+            }
+        }
+        self.unit_registry.push(Arc::clone(&unit));
+        let tbl = &mut self.tables[table_idx];
+        let unit_idx = tbl.units.len() as u32;
+        tbl.units.push(unit);
+        unit_idx
+    }
+
+    /// Install entry function 0 of `(table_idx, unit_idx)` into a free dispatch slot `>= n_own`.
+    pub fn install_unit(&mut self, table_idx: usize, unit_idx: u32) -> Option<u32> {
+        let unit = self
+            .tables
+            .get(table_idx)?
+            .units
+            .get(unit_idx as usize)?
+            .clone();
+        let slot = match &unit.code {
+            CompiledJitCode::Bytecode(_) => {
+                self.bytecode_fn_table.as_ref()?.install(unit.unit_id, 0)
+            }
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledJitCode::Cranelift(compiled) => self
+                .kernel_fn_table
+                .as_ref()?
+                .install(Arc::clone(compiled), 0),
+        }?;
+        self.tables[table_idx].installed.insert(slot, unit_idx);
+        Some(slot)
+    }
+
+    /// Install entry function 0 of `(table_idx, unit_idx)` at an explicit slot (thaw restore).
+    pub fn install_unit_at(&mut self, table_idx: usize, slot: u32, unit_idx: u32) -> bool {
+        let Some(unit) = self
+            .tables
+            .get(table_idx)
+            .and_then(|t| t.units.get(unit_idx as usize))
+            .cloned()
+        else {
+            return false;
+        };
+        let ok = match &unit.code {
+            CompiledJitCode::Bytecode(_) => self
+                .bytecode_fn_table
+                .as_ref()
+                .is_some_and(|t| t.install_at(slot, unit.unit_id, 0)),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledJitCode::Cranelift(compiled) => self
+                .kernel_fn_table
+                .as_ref()
+                .is_some_and(|t| t.install_at(slot, Arc::clone(compiled), 0)),
+        };
+        if ok {
+            self.tables[table_idx].installed.insert(slot, unit_idx);
+        }
+        ok
+    }
+
+    /// Uninstall `slot` owned by `table_idx`. Returns `true` if `slot` was occupied by this table.
+    pub fn uninstall_slot(&mut self, table_idx: usize, slot: u32) -> bool {
+        let Some(tbl) = self.tables.get_mut(table_idx) else {
+            return false;
+        };
+        if tbl.installed.remove(&slot).is_none() {
+            return false;
+        }
+        if let Some(ref btbl) = self.bytecode_fn_table {
+            return btbl.uninstall(slot);
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let Some(ref ktbl) = self.kernel_fn_table {
+            return ktbl.uninstall(slot);
+        }
+        false
+    }
+
+    /// Clone this domain's JIT state for a `fork()` twin (sharing immutable compiled unit code
+    /// while allocating an independent mutable dispatch table so parent/child installs never race).
+    pub fn clone_for_fork(&self, engine: &Engine) -> Self {
+        let mut next = Self::empty();
+        if self.table_log2 > 0 {
+            next.init_fn_table(engine, self.table_log2);
+        }
+        // Build all tables preserving quotas and units in exact `unit_id` order.
+        for t in &self.tables {
+            next.tables.push(RuntimeJitTable {
+                mem_log2: t.mem_log2,
+                units_left: t.units_left,
+                bytes_left: t.bytes_left,
+                durable_mode: t.durable_mode,
+                units: Vec::new(),
+                installed: BTreeMap::new(),
+            });
+        }
+        // Replay units in `unit_id` order (1..=N) so `unit_registry` and `BytecodeFnTable`
+        // assign identical `unit_id`s and reserve identical `ref_slots`.
+        for u in &self.unit_registry {
+            if let Some(ref slots) = u.ref_slots {
+                let _ = next.reserve_exact_ref_slots(slots);
+            }
+            // Locate which table owns `u`.
+            let owner = self
+                .tables
+                .iter()
+                .position(|t| t.units.iter().any(|tu| tu.unit_id == u.unit_id))
+                .unwrap_or(0);
+            next.commit_unit(owner, Arc::clone(u));
+        }
+        for (ti, t) in self.tables.iter().enumerate() {
+            for (&slot, &unit_idx) in &t.installed {
+                let _ = next.install_unit_at(ti, slot, unit_idx);
+            }
+        }
+        next
+    }
+
+    /// Capture canonical `TAG_JIT` snapshot representation for `temen-snapshot`.
+    pub fn capture_snapshot(&self) -> (u8, Vec<JitTableSnap>) {
+        let tables = self
+            .tables
+            .iter()
+            .map(|t| JitTableSnap {
+                mem_log2: t.mem_log2,
+                units_left: t.units_left,
+                bytes_left: t.bytes_left,
+                durable_mode: t.durable_mode.as_u8(),
+                units: t
+                    .units
+                    .iter()
+                    .map(|u| JitUnitSnap {
+                        unit_ir: u.unit_ir.clone(),
+                        ref_slots: u.ref_slots.clone(),
+                    })
+                    .collect(),
+                installed: t.installed.iter().map(|(&s, &u)| (s, u)).collect(),
+            })
+            .collect();
+        (self.table_log2, tables)
+    }
+
+    /// Reconstruct `DomainJitState` from an untrusted `TAG_JIT` snapshot section on thaw:
+    /// re-decodes and re-verifies every unit IR, enforces memory-match and durable install fence,
+    /// recompiles for `engine` (supporting Bytecode <-> Cranelift cross-engine thaw), reserves
+    /// persisted `ref_slots`, and re-applies `installed` slots.
+    pub fn restore_from_snapshot(
+        engine: &Engine,
+        domain_is_durable: bool,
+        tainted_sigs: &[FuncType],
+        jit_table_log2: u8,
+        snaps: &[JitTableSnap],
+    ) -> Result<Self, RuntimeSnapshotError> {
+        if jit_table_log2 > MAX_TABLE_LOG2 {
+            return Err(RuntimeSnapshotError::Malformed(
+                "jit_table_log2 exceeds MAX_TABLE_LOG2",
+            ));
+        }
+        let mut state = Self::empty();
+        if jit_table_log2 > 0 {
+            state.init_fn_table(engine, jit_table_log2);
+        }
+        for tsnap in snaps {
+            let Some(durable_mode) = JitDurableMode::from_u8(tsnap.durable_mode) else {
+                return Err(RuntimeSnapshotError::Malformed("bad jit durable_mode"));
+            };
+            if domain_is_durable
+                && durable_mode == JitDurableMode::Disabled
+                && !tsnap.units.is_empty()
+            {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "durable snapshot carries non-durable jit units",
+                ));
+            }
+            let table_idx = state.tables.len();
+            state.tables.push(RuntimeJitTable {
+                mem_log2: tsnap.mem_log2,
+                units_left: tsnap.units_left,
+                bytes_left: tsnap.bytes_left,
+                durable_mode,
+                units: Vec::with_capacity(tsnap.units.len()),
+                installed: BTreeMap::new(),
+            });
+            for usnap in &tsnap.units {
+                let m = temen_encode::decode_module(&usnap.unit_ir).map_err(|_| {
+                    RuntimeSnapshotError::Malformed("jit unit IR failed decode on thaw")
+                })?;
+                temen_verify::verify_module(&m).map_err(|_| {
+                    RuntimeSnapshotError::Malformed("jit unit IR failed verify on thaw")
+                })?;
+                if m.memory.map(|mc| mc.size_log2) != tsnap.mem_log2 {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "jit unit memory size mismatch on thaw",
+                    ));
+                }
+                if m.funcs.is_empty() {
+                    return Err(RuntimeSnapshotError::Malformed("empty jit unit on thaw"));
+                }
+                if domain_is_durable
+                    && temen_durable::unit_suspends_untainted(&m.funcs, &m.types, tainted_sigs)
+                {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "jit unit violates durable install fence on thaw",
+                    ));
+                }
+                let uses_ref = unit_uses_ref_func(&m.funcs);
+                let ref_slots = match &usnap.ref_slots {
+                    Some(slots) => {
+                        if slots.len() != m.funcs.len() || !state.reserve_exact_ref_slots(slots) {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "jit unit ref_slots invalid or collide on thaw",
+                            ));
+                        }
+                        Some(slots.clone())
+                    }
+                    None => {
+                        if uses_ref {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "jit unit uses ref.func without persisted ref_slots",
+                            ));
+                        }
+                        None
+                    }
+                };
+                let unit_id = state.next_unit_id();
+                let code = match compile_unit_for_engine(engine, &m, unit_id, ref_slots.as_deref())
+                {
+                    Ok(c) => c,
+                    Err(_) => {
+                        if let Some(ref slots) = ref_slots {
+                            state.cancel_ref_slots(slots);
+                        }
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "jit unit failed compilation on thaw",
+                        ));
+                    }
+                };
+                let unit = Arc::new(RuntimeJitUnit {
+                    unit_id,
+                    unit_ir: usnap.unit_ir.clone(),
+                    ref_slots,
+                    code,
+                });
+                state.commit_unit(table_idx, unit);
+            }
+            for &(slot, unit_idx) in &tsnap.installed {
+                if !state.install_unit_at(table_idx, slot, unit_idx) {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "jit installed slot invalid or collides on thaw",
+                    ));
+                }
+            }
+        }
+        Ok(state)
+    }
+}
+
+/// Whether any function in a §22 unit takes a function address via `Inst::RefFunc`.
+pub fn unit_uses_ref_func(funcs: &[Func]) -> bool {
+    funcs.iter().any(|f| {
+        f.blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| matches!(i, Inst::RefFunc { .. })))
+    })
+}
+
+/// Write a placed §22 link unit's data image into guest linear memory via the checked [`GuestMem`]
+/// interface (zeroes `[base, base + span)` in 64 KiB chunks, then writes each segment).
+pub fn write_data_image(mem: &dyn GuestMem, image: &DataImage) -> Result<(), i64> {
+    static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+    let end = image.base.checked_add(image.span).ok_or(errno::EFAULT)?;
+    let mut at = image.base;
+    while at < end {
+        let n = (end - at).min(ZEROS.len() as u64);
+        mem.write_bytes(at, &ZEROS[..n as usize])
+            .map_err(|_| errno::EFAULT)?;
+        at += n;
+    }
+    for d in &image.data {
+        mem.write_bytes(d.offset, &d.bytes)
+            .map_err(|_| errno::EFAULT)?;
+    }
+    Ok(())
+}
+
+/// §22 validation security hinge: decode unit (runnable module or `KIND_OBJECT` link unit), link
+/// against guest symbol table (`temen_ir::load_unit`), optionally run durable instrumentation,
+/// verify (`temen_verify::verify_module`), check memory-match precondition, and enforce the
+/// durable install fence (`unit_suspends_untainted`).
+pub fn validate_and_link_unit(
+    bytes: &[u8],
+    mem_log2: Option<u8>,
+    symtab: &[u8],
+    domain_is_durable: bool,
+    durable_mode: JitDurableMode,
+    tainted_sigs: &[FuncType],
+) -> Result<(Module, Option<DataImage>), i64> {
+    if domain_is_durable && durable_mode == JitDurableMode::Disabled {
+        return Err(errno::EINVAL);
+    }
+    let Some(table) = temen_encode::decode_symbol_table(symtab) else {
+        return Err(errno::EINVAL);
+    };
+    let object = temen_encode::wire::sniff_kind(bytes) == Some(temen_encode::wire::KIND_OBJECT);
+    let Ok(m) = temen_encode::decode_unit(bytes) else {
+        return Err(errno::EINVAL);
+    };
+    let (m, data) = match temen_ir::load_unit(&m, object, &table, mem_log2) {
+        Ok(linked) => linked,
+        Err(LoadError::OutOfWindow) => return Err(errno::EFAULT),
+        Err(_) => return Err(errno::EINVAL),
+    };
+    let m = if domain_is_durable {
+        match durable_mode {
+            JitDurableMode::Disabled => return Err(errno::EINVAL),
+            JitDurableMode::Strict => {
+                temen_durable::transform_module(&m).map_err(|_| errno::EINVAL)?
+            }
+            JitDurableMode::AssumeConfined => {
+                temen_durable::transform_module_assume_confined(&m).map_err(|_| errno::EINVAL)?
+            }
+        }
+    } else {
+        m
+    };
+    if temen_verify::verify_module(&m).is_err() {
+        return Err(errno::EINVAL);
+    }
+    if m.memory.map(|mc| mc.size_log2) != mem_log2 {
+        return Err(errno::EINVAL);
+    }
+    if m.funcs.is_empty() {
+        return Err(errno::EINVAL);
+    }
+    if domain_is_durable && temen_durable::unit_suspends_untainted(&m.funcs, &m.types, tainted_sigs)
+    {
+        return Err(errno::EINVAL);
+    }
+    Ok((m, data))
+}
+
+/// Compile a verified §22 unit [`Module`] for `engine` with domain-wide `unit_id >= 1` and
+/// optional reserved `ref_slots`.
+pub fn compile_unit_for_engine(
+    engine: &Engine,
+    module: &Module,
+    unit_id: u32,
+    ref_slots: Option<&[u32]>,
+) -> Result<CompiledJitCode, i64> {
+    #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+    let _ = unit_id;
+    match engine {
+        Engine::Bytecode(_) => {
+            let code =
+                compile_module_with_ref_slots(module, ref_slots).map_err(|_| errno::EINVAL)?;
+            Ok(CompiledJitCode::Bytecode(Arc::new(code)))
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        Engine::Cranelift(base) => {
+            let compiled = temen_jit::kernel_engine::compile_kernel_unit(
+                module,
+                base.bound_mode,
+                unit_id,
+                ref_slots,
+            )
+            .map_err(|_| errno::EINVAL)?;
+            Ok(CompiledJitCode::Cranelift(Arc::new(compiled)))
+        }
+    }
+}

@@ -6,7 +6,7 @@
 
 use core::sync::atomic::Ordering;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use temen_ir::{IntTy, LoadOp, Ordering as IrOrdering, StoreOp, ValType};
 use temen_kernel::sync::AtomicU64;
 use temen_kernel::{
@@ -352,8 +352,247 @@ impl<'a> MemView<'a> {
     }
 }
 
+const BC_SLOT_EMPTY: u64 = u64::MAX;
+
+#[inline]
+fn pack_bc_slot(unit_id: u32, func_idx: u32) -> u64 {
+    (u64::from(unit_id) << 32) | u64::from(func_idx)
+}
+
+#[inline]
+fn unpack_bc_slot(raw: u64) -> Option<(u32, u32)> {
+    (raw != BC_SLOT_EMPTY).then_some(((raw >> 32) as u32, raw as u32))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BcSlotAlloc {
+    Free,
+    Reserved,
+    Occupied,
+}
+
+/// Per-domain mutable indirect dispatch table (`#2680`-safe, `#![forbid(unsafe_code)]`) for
+/// `Engine::Bytecode`.
+///
+/// Each slot atomically packs `(unit_id << 32) | func_idx` (or `BC_SLOT_EMPTY`). `units` is
+/// append-only (`units[0]` = base module, `units[k]` = §22 guest-JIT unit `k`), so concurrent
+/// `Jit.install` / `Jit.uninstall` and `call.dyn` across parallel threads can never tear or
+/// confuse types.
+pub struct BytecodeFnTable {
+    slots: Box<[AtomicU64]>,
+    n_own: usize,
+    base: Arc<Code>,
+    units: RwLock<Vec<Arc<Code>>>,
+    alloc: Mutex<Vec<BcSlotAlloc>>,
+}
+
+impl BytecodeFnTable {
+    /// Allocate a per-domain bytecode dispatch table seeded with `base`'s own functions and padded
+    /// to `max(next_pow2(base.funcs.len().max(1)), 1 << table_log2)` slots.
+    pub fn new(base: Arc<Code>, table_log2: u8) -> Arc<BytecodeFnTable> {
+        let clamped_log2 = table_log2.min(temen_ir::MAX_TABLE_LOG2);
+        let min_len = 1usize << clamped_log2;
+        let n_own = base.funcs.len();
+        let len = n_own.max(1).next_power_of_two().max(min_len);
+        let slots: Box<[AtomicU64]> = (0..len)
+            .map(|i| {
+                let v = if i < n_own {
+                    pack_bc_slot(0, i as u32)
+                } else {
+                    BC_SLOT_EMPTY
+                };
+                AtomicU64::new(v)
+            })
+            .collect();
+        let alloc: Vec<BcSlotAlloc> = (0..len)
+            .map(|i| {
+                if i < n_own {
+                    BcSlotAlloc::Occupied
+                } else if table_log2 == 0 {
+                    BcSlotAlloc::Reserved
+                } else {
+                    BcSlotAlloc::Free
+                }
+            })
+            .collect();
+        Arc::new(BytecodeFnTable {
+            slots,
+            n_own,
+            base: Arc::clone(&base),
+            units: RwLock::new(vec![base]),
+            alloc: Mutex::new(alloc),
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline]
+    pub fn n_own(&self) -> usize {
+        self.n_own
+    }
+
+    /// Append a compiled §22 guest-JIT unit to the domain's append-only unit registry and return
+    /// its `unit_id >= 1`.
+    pub fn register_unit(&self, code: Arc<Code>) -> u32 {
+        let mut units = self.units.write().unwrap_or_else(|p| p.into_inner());
+        let id = units.len() as u32;
+        units.push(code);
+        id
+    }
+
+    /// Look up the compiled [`Code`] for `unit_id` (`0` = base module, `>= 1` = §22 unit).
+    pub fn get_unit(&self, unit_id: u32) -> Option<Arc<Code>> {
+        if unit_id == 0 {
+            return Some(Arc::clone(&self.base));
+        }
+        let units = self.units.read().unwrap_or_else(|p| p.into_inner());
+        units.get(unit_id as usize).cloned()
+    }
+
+    /// Resolve a `call.dyn` index with power-of-two masking and canonical 64-bit structural
+    /// [`TypeId`] check. Returns `(unit_code_if_nonzero, unit_id, func_idx)`.
+    pub fn resolve_indirect(
+        &self,
+        idx: i32,
+        expected: TypeId,
+    ) -> Option<(Option<Arc<Code>>, u32, u32)> {
+        let mask = (self.slots.len() - 1) as u32;
+        let slot = (idx as u32) & mask;
+        let (unit_id, func_idx) =
+            unpack_bc_slot(self.slots[slot as usize].load(Ordering::Acquire))?;
+        if unit_id == 0 {
+            let &got = self.base.func_type_ids.get(func_idx as usize)?;
+            return (got == expected).then_some((None, 0, func_idx));
+        }
+        let unit = {
+            let units = self.units.read().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(units.get(unit_id as usize)?)
+        };
+        let &got = unit.func_type_ids.get(func_idx as usize)?;
+        (got == expected).then_some((Some(unit), unit_id, func_idx))
+    }
+
+    /// Resolve a live dispatch slot to `(unit_code, unit_id, func_idx)` (for `cont.new(funcref)`).
+    pub fn resolve_slot(&self, slot: u32) -> Option<(Arc<Code>, u32, u32)> {
+        let raw = self.slots.get(slot as usize)?.load(Ordering::Acquire);
+        let (unit_id, func_idx) = unpack_bc_slot(raw)?;
+        let code = self.get_unit(unit_id)?;
+        Some((code, unit_id, func_idx))
+    }
+
+    /// Install `(unit_id, func_idx)` into the first free padding slot `>= n_own`.
+    pub fn install(&self, unit_id: u32, func_idx: u32) -> Option<u32> {
+        let mut alloc = self.alloc.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = (self.n_own..alloc.len()).find(|&i| alloc[i] == BcSlotAlloc::Free)?;
+        alloc[slot] = BcSlotAlloc::Occupied;
+        self.slots[slot].store(pack_bc_slot(unit_id, func_idx), Ordering::Release);
+        Some(slot as u32)
+    }
+
+    /// Install `(unit_id, func_idx)` at an explicit slot `>= n_own` (thaw re-apply).
+    pub fn install_at(&self, slot: u32, unit_id: u32, func_idx: u32) -> bool {
+        let idx = slot as usize;
+        if idx < self.n_own || idx >= self.slots.len() {
+            return false;
+        }
+        let mut alloc = self.alloc.lock().unwrap_or_else(|p| p.into_inner());
+        if alloc[idx] != BcSlotAlloc::Free {
+            return false;
+        }
+        alloc[idx] = BcSlotAlloc::Occupied;
+        self.slots[idx].store(pack_bc_slot(unit_id, func_idx), Ordering::Release);
+        true
+    }
+
+    /// Atomically reserve `count` free padding slots `>= n_own` for a §22 unit's `ref.func` table.
+    pub fn reserve_slots(&self, count: usize) -> Option<Vec<u32>> {
+        let mut alloc = self.alloc.lock().unwrap_or_else(|p| p.into_inner());
+        let free: Vec<usize> = (self.n_own..alloc.len())
+            .filter(|&i| alloc[i] == BcSlotAlloc::Free)
+            .take(count)
+            .collect();
+        if free.len() < count {
+            return None;
+        }
+        for &s in &free {
+            alloc[s] = BcSlotAlloc::Reserved;
+        }
+        Some(free.into_iter().map(|s| s as u32).collect())
+    }
+
+    /// Reserve explicit slot indices (thaw reconstruction for units with persisted `ref_slots`).
+    pub fn reserve_exact_slots(&self, slots: &[u32]) -> bool {
+        let mut alloc = self.alloc.lock().unwrap_or_else(|p| p.into_inner());
+        for &s in slots {
+            let idx = s as usize;
+            if idx < self.n_own || idx >= alloc.len() || alloc[idx] != BcSlotAlloc::Free {
+                return false;
+            }
+        }
+        for i in 0..slots.len() {
+            if slots[i + 1..].contains(&slots[i]) {
+                return false;
+            }
+        }
+        for &s in slots {
+            alloc[s as usize] = BcSlotAlloc::Reserved;
+        }
+        true
+    }
+
+    /// Release previously reserved slots if compilation or data-image write fails.
+    pub fn cancel_reserved_slots(&self, slots: &[u32]) {
+        let mut alloc = self.alloc.lock().unwrap_or_else(|p| p.into_inner());
+        for &s in slots {
+            let idx = s as usize;
+            if idx >= self.n_own && idx < alloc.len() && alloc[idx] == BcSlotAlloc::Reserved {
+                alloc[idx] = BcSlotAlloc::Free;
+            }
+        }
+    }
+
+    /// Publish all functions of `unit_id` into its reserved slots (`slots[i]` -> `(unit_id, i)`).
+    pub fn publish_reserved_slots(&self, slots: &[u32], unit_id: u32) {
+        let mut alloc = self.alloc.lock().unwrap_or_else(|p| p.into_inner());
+        for (fi, &s) in slots.iter().enumerate() {
+            let idx = s as usize;
+            if idx >= self.n_own && idx < alloc.len() {
+                alloc[idx] = BcSlotAlloc::Occupied;
+                self.slots[idx].store(pack_bc_slot(unit_id, fi as u32), Ordering::Release);
+            }
+        }
+    }
+
+    /// Clear an installed slot `>= n_own` back to `BC_SLOT_EMPTY`.
+    pub fn uninstall(&self, slot: u32) -> bool {
+        let idx = slot as usize;
+        if idx < self.n_own || idx >= self.slots.len() {
+            return false;
+        }
+        let mut alloc = self.alloc.lock().unwrap_or_else(|p| p.into_inner());
+        if alloc[idx] != BcSlotAlloc::Occupied {
+            return false;
+        }
+        self.slots[idx].store(BC_SLOT_EMPTY, Ordering::Release);
+        alloc[idx] = BcSlotAlloc::Free;
+        true
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Frame {
+    /// `None` = base module (`code` passed to `step`); `Some(unit)` = §22 guest-JIT unit.
+    /// Keeps any suspended fiber's unit code alive even after `Jit.release`.
+    unit_code: Option<Arc<Code>>,
+    unit_id: u32,
     func: u32,
     pc: u32,
     base_reg: usize,
@@ -403,6 +642,30 @@ pub struct ExecState {
 impl ExecState {
     /// Prepare a fresh execution state positioned at the entry of `code.funcs[func_idx]`.
     pub fn new_entry(code: &Code, func_idx: u32, args: &[i64]) -> Result<ExecState, Trap> {
+        Self::new_entry_inner(None, 0, code, func_idx, args)
+    }
+
+    /// Prepare a fresh execution state positioned at `unit_code.funcs[func_idx]` for a §22
+    /// guest-JIT unit (`unit_id >= 1`, e.g. `thread.spawn` from an invoked/installed unit).
+    pub fn new_unit_entry(
+        unit_code: Arc<Code>,
+        unit_id: u32,
+        func_idx: u32,
+        args: &[i64],
+    ) -> Result<ExecState, Trap> {
+        let f_ref: &Code = &unit_code;
+        let mut s = Self::new_entry_inner(None, unit_id, f_ref, func_idx, args)?;
+        s.frames[0].unit_code = Some(unit_code);
+        Ok(s)
+    }
+
+    fn new_entry_inner(
+        unit_code: Option<Arc<Code>>,
+        unit_id: u32,
+        code: &Code,
+        func_idx: u32,
+        args: &[i64],
+    ) -> Result<ExecState, Trap> {
         let f = code
             .funcs
             .get(func_idx as usize)
@@ -417,6 +680,8 @@ impl ExecState {
         Ok(ExecState {
             regs,
             frames: vec![Frame {
+                unit_code,
+                unit_id,
                 func: func_idx,
                 pc: 0,
                 base_reg: 0,
@@ -430,6 +695,49 @@ impl ExecState {
             upcall_frames: Vec::new(),
             durable_shadow_base: 0,
         })
+    }
+
+    /// Decision 31 (#3155): push an ordinary call frame for a §22 `Jit.invoke` unit entry
+    /// (`unit_code.funcs[0](args)`) directly onto this `ExecState`'s call stack, writing its
+    /// results into the pending `Step::CallCap` destination registers on return.
+    ///
+    /// Charges the IR-anchored function-entry safepoint (1 unit of fuel + poll check) on the next
+    /// `step`, matching `BcOp::Call` and Cranelift's function-entry `emit_safepoint` bit-for-bit.
+    pub fn push_invoke_frame(
+        &mut self,
+        unit_code: Arc<Code>,
+        unit_id: u32,
+        args: &[i64],
+        max_call_depth: usize,
+    ) -> Result<(), Trap> {
+        let Some(callee) = unit_code.funcs.first() else {
+            return Err(Trap::CapFault);
+        };
+        let Some(p) = self.pending.take() else {
+            return Err(Trap::CapFault);
+        };
+        if args.len() != callee.num_params as usize || p.count != callee.num_results {
+            return Err(Trap::CapFault);
+        }
+        if self.frames.len() >= max_call_depth {
+            return Err(Trap::StackOverflow);
+        }
+        let new_base = self.regs.len();
+        self.regs
+            .resize(new_base + callee.num_regs as usize, Reg::default());
+        for (i, &a) in args.iter().enumerate() {
+            self.regs[new_base + i] = Reg::from_i64(a);
+        }
+        self.frames.push(Frame {
+            unit_code: Some(unit_code),
+            unit_id,
+            func: 0,
+            pc: 0,
+            base_reg: new_base,
+            ret_dst: p.base_reg + p.dst_reg as usize,
+        });
+        self.entry_pending_safepoint = true;
+        Ok(())
     }
 
     /// Set the guest-memory durable shadow-region base returned by `Inst::DurableShadowBase`.
@@ -459,7 +767,8 @@ impl ExecState {
     /// Current `(func, block, inst)` IR PC of the top frame, if any.
     pub fn current_ir_pc(&self, code: &Code) -> Option<crate::debug::IrPc> {
         let fr = self.frames.last()?;
-        let cf = code.funcs.get(fr.func as usize)?;
+        let cur = fr.unit_code.as_deref().unwrap_or(code);
+        let cf = cur.funcs.get(fr.func as usize)?;
         let &(block, inst) = cf.pc_to_ir.get(fr.pc as usize)?;
         Some(crate::debug::IrPc {
             func: fr.func,
@@ -474,7 +783,8 @@ impl ExecState {
             .iter()
             .rev()
             .filter_map(|fr| {
-                let cf = code.funcs.get(fr.func as usize)?;
+                let cur = fr.unit_code.as_deref().unwrap_or(code);
+                let cf = cur.funcs.get(fr.func as usize)?;
                 let pc = (fr.pc as usize).min(cf.pc_to_ir.len().saturating_sub(1));
                 let &(block, inst) = cf.pc_to_ir.get(pc)?;
                 Some(crate::debug::IrPc {
@@ -520,7 +830,8 @@ impl ExecState {
     ) -> Option<Reg> {
         let idx = self.frames.len().checked_sub(1 + frame_from_top)?;
         let fr = self.frames.get(idx)?;
-        let cf = code.funcs.get(fr.func as usize)?;
+        let cur = fr.unit_code.as_deref().unwrap_or(code);
+        let cf = cur.funcs.get(fr.func as usize)?;
         let &reg = cf.val_regs.get(block as usize)?.get(val_idx as usize)?;
         self.regs.get(fr.base_reg + reg as usize).copied()
     }
@@ -562,6 +873,8 @@ impl ExecState {
         self.regs[new_base] = Reg::from_i64(alt_data_sp as i64);
         self.regs[new_base + 1] = Reg::from_i32(arg as i32);
         self.frames.push(Frame {
+            unit_code: None,
+            unit_id: 0,
             func: func_idx,
             pc: 0,
             base_reg: new_base,
@@ -573,7 +886,7 @@ impl ExecState {
     }
 
     /// Prepare a fresh `GuestFiber` entry (`(i64, i64) -> i64`) binding `arg0`; the first
-    /// `cont.resume` supplies `arg1` via [`Self::deliver_fiber_start_arg`].
+    /// `cont.resume` supplies `arg1` via [`Self::set_entry_arg1`].
     pub fn new_fiber_entry(code: &Code, func_idx: u32, arg0: i64) -> Result<ExecState, Trap> {
         let f = code
             .funcs
@@ -584,6 +897,25 @@ impl ExecState {
         }
         let mut s = Self::new_entry(code, func_idx, &[arg0, 0])?;
         // `cont.resume` already charges the IR-anchored safepoint on entry to the fiber (Invariant 9).
+        s.entry_pending_safepoint = false;
+        Ok(s)
+    }
+
+    /// Prepare a fresh `GuestFiber` entry whose entry function lives in a §22 guest-JIT unit.
+    pub fn new_unit_fiber_entry(
+        unit_code: Arc<Code>,
+        unit_id: u32,
+        func_idx: u32,
+        arg0: i64,
+    ) -> Result<ExecState, Trap> {
+        let f = unit_code
+            .funcs
+            .get(func_idx as usize)
+            .ok_or(Trap::IndirectCallType)?;
+        if f.type_id != TypeId::fiber_entry() {
+            return Err(Trap::IndirectCallType);
+        }
+        let mut s = Self::new_unit_entry(unit_code, unit_id, func_idx, &[arg0, 0])?;
         s.entry_pending_safepoint = false;
         Ok(s)
     }
@@ -721,7 +1053,32 @@ pub fn step(
     carrier_tls: &mut i64,
     cfg: StepConfig,
 ) -> Step {
-    step_inner::<false>(code, state, mem, fuel, poll_word, carrier_tls, cfg)
+    step_inner::<false>(code, None, state, mem, fuel, poll_word, carrier_tls, cfg)
+}
+
+/// Like [`step`], resolving `call.dyn` / `return_call.dyn` through a per-domain mutable
+/// [`BytecodeFnTable`] (for §22 `Jit.install` / `Jit.uninstall` + `ref.func` dispatch).
+#[allow(clippy::too_many_arguments)]
+pub fn step_with_table(
+    code: &Code,
+    fn_table: Option<&BytecodeFnTable>,
+    state: &mut ExecState,
+    mem: &MemView<'_>,
+    fuel: &mut FuelCell,
+    poll_word: &AtomicU64,
+    carrier_tls: &mut i64,
+    cfg: StepConfig,
+) -> Step {
+    step_inner::<false>(
+        code,
+        fn_table,
+        state,
+        mem,
+        fuel,
+        poll_word,
+        carrier_tls,
+        cfg,
+    )
 }
 
 /// Step at most **one** bytecode instruction through the identical [`step`] execution loop
@@ -735,11 +1092,37 @@ pub fn step_one(
     carrier_tls: &mut i64,
     cfg: StepConfig,
 ) -> Step {
-    step_inner::<true>(code, state, mem, fuel, poll_word, carrier_tls, cfg)
+    step_inner::<true>(code, None, state, mem, fuel, poll_word, carrier_tls, cfg)
 }
 
+/// Like [`step_one`], with an optional per-domain [`BytecodeFnTable`].
+#[allow(clippy::too_many_arguments)]
+pub fn step_one_with_table(
+    code: &Code,
+    fn_table: Option<&BytecodeFnTable>,
+    state: &mut ExecState,
+    mem: &MemView<'_>,
+    fuel: &mut FuelCell,
+    poll_word: &AtomicU64,
+    carrier_tls: &mut i64,
+    cfg: StepConfig,
+) -> Step {
+    step_inner::<true>(
+        code,
+        fn_table,
+        state,
+        mem,
+        fuel,
+        poll_word,
+        carrier_tls,
+        cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn step_inner<const SINGLE_STEP: bool>(
     code: &Code,
+    fn_table: Option<&BytecodeFnTable>,
     state: &mut ExecState,
     mem: &MemView<'_>,
     fuel: &mut FuelCell,
@@ -798,15 +1181,19 @@ fn step_inner<const SINGLE_STEP: bool>(
     }
 
     loop {
-        let Some(frame) = state.frames.last_mut() else {
-            return Step::Finished(ContextExit::Returned(Vec::new()));
+        let (cur_unit_code, cur_unit_id, func_idx, pc, base) = {
+            let Some(frame) = state.frames.last_mut() else {
+                return Step::Finished(ContextExit::Returned(Vec::new()));
+            };
+            let func_idx = frame.func as usize;
+            let pc = frame.pc;
+            let base = frame.base_reg;
+            frame.pc = pc + 1;
+            (frame.unit_code.clone(), frame.unit_id, func_idx, pc, base)
         };
-        let func_idx = frame.func as usize;
-        let pc = frame.pc;
-        let base = frame.base_reg;
-        frame.pc = pc + 1;
 
-        let f = &code.funcs[func_idx];
+        let cur_code: &Code = cur_unit_code.as_deref().unwrap_or(code);
+        let f = &cur_code.funcs[func_idx];
         let op = &f.ops[pc as usize];
 
         macro_rules! r {
@@ -1157,6 +1544,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                     op_pc: pc,
                 });
                 return Step::ThreadSpawn {
+                    unit_id: cur_unit_id,
                     func_idx: func,
                     arg0: a0,
                     arg1: a1,
@@ -1280,7 +1668,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                 if state.frames.len() >= cfg.max_call_depth {
                     return Step::Finished(ContextExit::Trapped(Trap::StackOverflow));
                 }
-                let callee = &code.funcs[func as usize];
+                let callee = &cur_code.funcs[func as usize];
                 let new_base = state.regs.len();
                 state
                     .regs
@@ -1292,6 +1680,8 @@ fn step_inner<const SINGLE_STEP: bool>(
                     state.regs[new_base + i] = state.regs[base + src_reg];
                 }
                 state.frames.push(Frame {
+                    unit_code: cur_unit_code.clone(),
+                    unit_id: cur_unit_id,
                     func,
                     pc: 0,
                     base_reg: new_base,
@@ -1307,13 +1697,20 @@ fn step_inner<const SINGLE_STEP: bool>(
                 args_len,
             } => {
                 safepoint!(pc);
-                let Some(func) = code.resolve_indirect(r!(idx).i32(), expected_type) else {
+                let resolved = if let Some(tbl) = fn_table {
+                    tbl.resolve_indirect(r!(idx).i32(), expected_type)
+                } else {
+                    code.resolve_indirect(r!(idx).i32(), expected_type)
+                        .map(|func| (None, 0, func))
+                };
+                let Some((target_unit_code, target_unit_id, func)) = resolved else {
                     return Step::Finished(ContextExit::Trapped(Trap::IndirectCallType));
                 };
                 if state.frames.len() >= cfg.max_call_depth {
                     return Step::Finished(ContextExit::Trapped(Trap::StackOverflow));
                 }
-                let callee = &code.funcs[func as usize];
+                let target_code: &Code = target_unit_code.as_deref().unwrap_or(code);
+                let callee = &target_code.funcs[func as usize];
                 let new_base = state.regs.len();
                 state
                     .regs
@@ -1325,6 +1722,8 @@ fn step_inner<const SINGLE_STEP: bool>(
                     state.regs[new_base + i] = state.regs[base + src_reg];
                 }
                 state.frames.push(Frame {
+                    unit_code: target_unit_code,
+                    unit_id: target_unit_id,
                     func,
                     pc: 0,
                     base_reg: new_base,
@@ -1454,7 +1853,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                 args_len,
             } => {
                 safepoint!(pc);
-                let callee = &code.funcs[func as usize];
+                let callee = &cur_code.funcs[func as usize];
                 let a_start = args_start as usize;
                 let a_len = args_len as usize;
                 state.scratch_moves.clear();
@@ -1484,10 +1883,17 @@ fn step_inner<const SINGLE_STEP: bool>(
                 args_len,
             } => {
                 safepoint!(pc);
-                let Some(func) = code.resolve_indirect(r!(idx).i32(), expected_type) else {
+                let resolved = if let Some(tbl) = fn_table {
+                    tbl.resolve_indirect(r!(idx).i32(), expected_type)
+                } else {
+                    code.resolve_indirect(r!(idx).i32(), expected_type)
+                        .map(|func| (None, 0, func))
+                };
+                let Some((target_unit_code, target_unit_id, func)) = resolved else {
                     return Step::Finished(ContextExit::Trapped(Trap::IndirectCallType));
                 };
-                let callee = &code.funcs[func as usize];
+                let target_code: &Code = target_unit_code.as_deref().unwrap_or(code);
+                let callee = &target_code.funcs[func as usize];
                 let a_start = args_start as usize;
                 let a_len = args_len as usize;
                 state.scratch_moves.clear();
@@ -1505,6 +1911,8 @@ fn step_inner<const SINGLE_STEP: bool>(
                     state.regs[base + i] = v;
                 }
                 let fr = state.frames.last_mut().unwrap();
+                fr.unit_code = target_unit_code;
+                fr.unit_id = target_unit_id;
                 fr.func = func;
                 fr.pc = 0;
             }

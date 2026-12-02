@@ -21,8 +21,8 @@ pub use temen_bytecode::debug::{
     bind_line, inspect_mem_access, poll_value_watch, read_var, source_loc, var_addr, IrPc,
     MemAccess, MemWatch, ValueSite, ValueWatch, VarValue, WatchKind,
 };
-use temen_bytecode::vm::{step_one, DEFAULT_MAX_CALL_DEPTH};
-use temen_bytecode::{ExecState, MemView, StepConfig};
+use temen_bytecode::vm::{step_one_with_table, DEFAULT_MAX_CALL_DEPTH};
+use temen_bytecode::{Code, ExecState, MemView, StepConfig};
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
     CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, DomainControl, DomainId,
@@ -35,6 +35,7 @@ use crate::driver::{wake_to_futex_status, Deadline, DomainWorld, FiberParkInfo, 
 use crate::mem::BytecodeMem;
 use crate::powerbox::{
     dispatch_cap_call, execute_fork_bytecode, execute_replace_image, execute_spawn_process,
+    DispatchOutcome,
 };
 use crate::{CapResult, Engine, RunConfig, RunMode};
 
@@ -847,10 +848,12 @@ impl RuntimeDebugSession {
             quantum: 1,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
         };
+        let fn_table = task.world.bytecode_fn_table();
         let step = if let Some(ref bmem) = img.bytecode_mem {
             bmem.with_mem_view(|mem| {
-                step_one(
+                step_one_with_table(
                     code,
+                    fn_table.as_deref(),
                     &mut task.exec,
                     mem,
                     &mut task.fuel,
@@ -860,8 +863,9 @@ impl RuntimeDebugSession {
                 )
             })
         } else {
-            step_one(
+            step_one_with_table(
                 code,
+                fn_table.as_deref(),
                 &mut task.exec,
                 &MemView::NONE,
                 &mut task.fuel,
@@ -1158,9 +1162,26 @@ impl RuntimeDebugSession {
             Step::FiberNew { func_idx, arg0 } => {
                 let img = task.world.image();
                 let code = img.code();
-                let slot_idx = func_idx & code.fn_table_mask;
+                let fn_table = task.world.bytecode_fn_table();
+                let (slot_idx, mut fexec) = if let Some(ref tbl) = fn_table {
+                    let mask = (tbl.len() - 1) as u32;
+                    let slot_idx = func_idx & mask;
+                    let fe = tbl.resolve_slot(slot_idx).and_then(|(uc, uid, fidx)| {
+                        if uid == 0 {
+                            ExecState::new_fiber_entry(code, fidx, arg0).ok()
+                        } else {
+                            ExecState::new_unit_fiber_entry(uc, uid, fidx, arg0).ok()
+                        }
+                    });
+                    (slot_idx, fe)
+                } else {
+                    let slot_idx = func_idx & code.fn_table_mask;
+                    (
+                        slot_idx,
+                        ExecState::new_fiber_entry(code, slot_idx, arg0).ok(),
+                    )
+                };
                 let durable_slot = task.world.alloc_and_init_shadow_slot().ok().flatten();
-                let mut fexec = ExecState::new_fiber_entry(code, slot_idx, arg0).ok();
                 if let Some(ref mut fe) = fexec {
                     fe.set_durable_shadow_base(task.world.durable_shadow_base(durable_slot));
                 }
@@ -1303,13 +1324,30 @@ impl RuntimeDebugSession {
             }
 
             Step::ThreadSpawn {
+                unit_id,
                 func_idx,
                 arg0,
                 arg1,
             } => {
                 let img = task.world.image();
                 let code = img.code();
-                let Some(f) = code.funcs.get(func_idx as usize) else {
+                let unit_code = if unit_id == 0 {
+                    None
+                } else {
+                    match task.world.bytecode_jit_unit(unit_id) {
+                        Some(uc) => Some(uc),
+                        None => {
+                            drop(img);
+                            return self.handle_task_finished(
+                                task,
+                                ContextExit::Trapped(Trap::ThreadFault),
+                                root_id,
+                            );
+                        }
+                    }
+                };
+                let target_code: &Code = unit_code.as_deref().unwrap_or(code);
+                let Some(f) = target_code.funcs.get(func_idx as usize) else {
                     drop(img);
                     return self.handle_task_finished(
                         task,
@@ -1334,7 +1372,11 @@ impl RuntimeDebugSession {
                     );
                 }
                 let durable_slot = task.world.alloc_and_init_shadow_slot().ok().flatten();
-                let mut texec = match ExecState::new_entry(code, func_idx, &[arg0, arg1]) {
+                let exec_res = match unit_code {
+                    Some(uc) => ExecState::new_unit_entry(uc, unit_id, func_idx, &[arg0, arg1]),
+                    None => ExecState::new_entry(code, func_idx, &[arg0, arg1]),
+                };
+                let mut texec = match exec_res {
                     Ok(e) => e,
                     Err(t) => {
                         drop(img);
@@ -1441,7 +1483,7 @@ impl RuntimeDebugSession {
                 op,
                 args,
                 nargs,
-                ..
+                nresults,
             } => {
                 // In deterministic replay mode, replay recorded `CapTape` results if present!
                 if self.replaying {
@@ -1454,7 +1496,7 @@ impl RuntimeDebugSession {
                         return DebugStop::Step;
                     }
                 }
-                match dispatch_cap_call(
+                let cap_res = match dispatch_cap_call(
                     &task.world,
                     carrier_id,
                     task.ctx,
@@ -1463,10 +1505,38 @@ impl RuntimeDebugSession {
                     type_id,
                     op,
                     &args[..nargs as usize],
+                    nresults,
                     &mut task.fuel,
                     &mut task.tls,
                     false,
                 ) {
+                    DispatchOutcome::InvokeJitUnit(unit) => {
+                        let Some(unit_code) = unit.code.as_bytecode().cloned() else {
+                            return self.handle_task_finished(
+                                task,
+                                ContextExit::Trapped(Trap::CapFault),
+                                root_id,
+                            );
+                        };
+                        if let Err(t) = task.exec.push_invoke_frame(
+                            unit_code,
+                            unit.unit_id,
+                            &args[1..nargs as usize],
+                            DEFAULT_MAX_CALL_DEPTH,
+                        ) {
+                            return self.handle_task_finished(
+                                task,
+                                ContextExit::Trapped(t),
+                                root_id,
+                            );
+                        }
+                        self.runnable.push_back(task);
+                        self.maybe_checkpoint();
+                        return DebugStop::Step;
+                    }
+                    DispatchOutcome::Result(res) => res,
+                };
+                match cap_res {
                     CapResult::ReplaceImage(plan) => {
                         match execute_replace_image(&task.world, plan) {
                             Ok((entry_func, entry_args)) => {

@@ -745,10 +745,19 @@ pub(crate) mod x86 {
         DynConfined(u64),
         /// Dynamic window pointer `mem_base + v` where `v` is `DynConfined(margin)` (`margin = .0 >= 1`).
         DynWinPtr(u64),
-        /// Multiple of 16 in `[0, entries * 16)` (produced by `shl Bounded(n), 4` for 16-byte
-        /// `FnTableEntry` indexing under `Abi::Kernel`). When `ty == Some(t)`, a `cmp` against
-        /// `[fn_table + off + 8]` proved this slot holds a function of type `t`.
-        TableOff16 { entries: u64, ty: Option<u32> },
+        /// Exact runtime `KernelVmCtx.fn_table_mask` (`fn_table.len() - 1`, power of two minus 1).
+        /// Masking any value with `FnTableMask` yields [`Fact::FnTableIdx`]. Not a general constant
+        /// or window bound so runtime table resizing cannot widen window bounds.
+        FnTableMask,
+        /// A slot index masked with [`Fact::FnTableMask`], proven strictly `< fn_table.len()` for
+        /// the active domain's dispatch table regardless of `table_log2`.
+        FnTableIdx,
+        /// Byte offset `FnTableIdx * 8` (produced by `shl FnTableIdx, 3` or `imul FnTableIdx, 8`),
+        /// proven 8-byte aligned and `< fn_table.len() * 8`.
+        FnTableOff,
+        /// Materialized pointer to a proven-in-bounds 8-byte `fn_table` slot (when `lea`/`add`
+        /// computes `fn_table + slot * 8` before the 8-byte record-pointer load).
+        FnTableSlot,
         /// No information.
         Unknown,
     }
@@ -760,17 +769,6 @@ pub(crate) mod x86 {
             match (self, other) {
                 (a, b) if a == b => a,
                 (Fact::Bounded(a), Fact::Bounded(b)) => Fact::Bounded(a.max(b)),
-                (
-                    Fact::TableOff16 { entries: a, ty: t1 },
-                    Fact::TableOff16 { entries: b, ty: t2 },
-                ) => Fact::TableOff16 {
-                    entries: a.max(b),
-                    ty: if t1 == t2 { t1 } else { None },
-                },
-                (Fact::TableOff16 { entries: a, .. }, Fact::Bounded(b))
-                | (Fact::Bounded(b), Fact::TableOff16 { entries: a, .. }) => a
-                    .checked_mul(16)
-                    .map_or(Fact::Unknown, |x| Fact::Bounded(x.max(b))),
                 (Fact::Confined { bound: a, guard: g }, Fact::Confined { bound: b, guard: h })
                     if g == h =>
                 {
@@ -788,13 +786,6 @@ pub(crate) mod x86 {
                     bound: a.max(b),
                     guard: g,
                 },
-                (Fact::TableOff16 { entries: a, .. }, Fact::Confined { bound: b, guard: g })
-                | (Fact::Confined { bound: b, guard: g }, Fact::TableOff16 { entries: a, .. }) => {
-                    a.checked_mul(16).map_or(Fact::Unknown, |x| Fact::Confined {
-                        bound: x.max(b),
-                        guard: g,
-                    })
-                }
                 (Fact::MemReserved, Fact::DynLimit(_)) | (Fact::DynLimit(_), Fact::MemReserved) => {
                     Fact::DynLimit(0)
                 }
@@ -1399,10 +1390,6 @@ pub(crate) mod x86 {
                         Fact::Unknown
                     }
                 }
-                (
-                    Fact::TableOff16 { entries: a, .. },
-                    Some(Fact::TableOff16 { entries: b, .. }),
-                ) if a > b => Fact::Unknown,
                 (Fact::Confined { bound: a, .. }, Some(Fact::Confined { bound: b, .. }))
                     if a > b =>
                 {
@@ -1797,12 +1784,7 @@ pub(crate) mod x86 {
                         l.guard_offset
                     ));
                 }
-                Some(
-                    f @ (Fact::Confined { .. }
-                    | Fact::Bounded(_)
-                    | Fact::TableOff16 { .. }
-                    | Fact::Const(_)),
-                ) => {
+                Some(f @ (Fact::Confined { .. } | Fact::Bounded(_) | Fact::Const(_))) => {
                     let Some(max) = max_value(f) else {
                         return Err("window access through a negative constant index".into());
                     };
@@ -1882,7 +1864,6 @@ pub(crate) mod x86 {
         match f {
             Fact::Confined { bound, guard } => Some(bound.saturating_sub(1).max(guard)),
             Fact::Bounded(ub) => ub.checked_sub(1),
-            Fact::TableOff16 { entries: n, .. } if n > 0 => n.checked_mul(16)?.checked_sub(1),
             Fact::Const(c) => u64::try_from(c).ok(),
             _ => None,
         }
@@ -3201,17 +3182,35 @@ pub(crate) mod x86 {
                         // the result, and so does a bound on `r` whatever the mask (an alignment
                         // `and r, -8` keeps it).
                         (Alu::And, ..) => {
-                            let s = match (alu_k, src) {
-                                (Some(k), _) => Some(k as u64),
-                                (None, Opnd::Reg(r)) => max_value(fact(&state, r)),
-                                _ => None,
+                            let df = fact(&state, dst);
+                            let sf = match src {
+                                Opnd::Reg(r) => fact(&state, r),
+                                Opnd::Mem => d
+                                    .operands
+                                    .mem
+                                    .map_or(Fact::Unknown, |m| load_fact(&state, &m, &ctx.guest)),
+                                Opnd::Imm(_) => Fact::Unknown,
                             };
-                            [max_value(fact(&state, dst)), s]
-                                .into_iter()
-                                .flatten()
-                                .min()
-                                .and_then(|m| m.checked_add(1))
-                                .map_or(Fact::Unknown, Fact::Bounded)
+                            if df == Fact::FnTableMask || sf == Fact::FnTableMask {
+                                let other = if df == Fact::FnTableMask { sf } else { df };
+                                if max_value(other) == Some(0) {
+                                    Fact::Const(0)
+                                } else {
+                                    Fact::FnTableIdx
+                                }
+                            } else {
+                                let s = match (alu_k, src) {
+                                    (Some(k), _) => Some(k as u64),
+                                    (None, Opnd::Reg(_)) => max_value(sf),
+                                    _ => None,
+                                };
+                                [max_value(df), s]
+                                    .into_iter()
+                                    .flatten()
+                                    .min()
+                                    .and_then(|m| m.checked_add(1))
+                                    .map_or(Fact::Unknown, Fact::Bounded)
+                            }
                         }
                         (Alu::Add, Some(k), _) => sum(None, k),
                         (Alu::Sub, Some(k), _) => {
@@ -3240,23 +3239,11 @@ pub(crate) mod x86 {
                     set(&mut state, dst, f);
                 }
                 Eff::Shl { dst, by } => {
-                    // So does a left shift that cannot carry out: `v < n ⇒ v·2^by ≤ (n−1)·2^by`.
-                    // Under `Abi::Kernel`, a shift by 4 of a table-bounded index also proves
-                    // 16-byte alignment (`TableOff16`) for 16-byte `FnTableEntry` indexing.
+                    // A left shift that cannot carry out: `v < n ⇒ v·2^by ≤ (n−1)·2^by`.
+                    // Scaling a dynamic `FnTableIdx` by 8 (`shl r, 3`) yields `FnTableOff`.
                     let f = match fact(&state, dst) {
-                        Fact::Bounded(n)
-                            if matches!(ctx.guest.abi, Abi::Kernel { .. })
-                                && by == 4
-                                && n > 0
-                                && n <= ctx.guest.table
-                                && n.checked_mul(16).is_some() =>
-                        {
-                            Fact::TableOff16 {
-                                entries: n,
-                                ty: None,
-                            }
-                        }
-                        f @ (Fact::Bounded(_) | Fact::TableOff16 { .. }) => max_value(f)
+                        Fact::FnTableIdx if by == 3 => Fact::FnTableOff,
+                        f @ Fact::Bounded(_) => max_value(f)
                             .and_then(|m| m.checked_mul(1 << by))
                             .and_then(|m| m.checked_add(1))
                             .map_or(Fact::Unknown, Fact::Bounded),
@@ -3273,13 +3260,12 @@ pub(crate) mod x86 {
                         Fact::Const(0)
                     } else {
                         match fact(&state, src) {
+                            Fact::FnTableIdx if imm == 8 => Fact::FnTableOff,
                             Fact::Const(c) => Fact::Const(c.wrapping_mul(imm)),
-                            f @ (Fact::Bounded(_) | Fact::TableOff16 { .. }) if imm > 0 => {
-                                max_value(f)
-                                    .and_then(|m| m.checked_mul(imm as u64))
-                                    .and_then(|m| m.checked_add(1))
-                                    .map_or(Fact::Unknown, Fact::Bounded)
-                            }
+                            f @ Fact::Bounded(_) if imm > 0 => max_value(f)
+                                .and_then(|m| m.checked_mul(imm as u64))
+                                .and_then(|m| m.checked_add(1))
+                                .map_or(Fact::Unknown, Fact::Bounded),
                             _ => Fact::Unknown,
                         }
                     };
@@ -3973,17 +3959,8 @@ pub(crate) mod x86 {
             if let Some(ty) = compared_type(f, loaded, &ctx.guest) {
                 let refine = |s: &mut State| {
                     for (fa, &sy) in s.regs.iter_mut().zip(&sym) {
-                        if sy == record {
-                            match *fa {
-                                Fact::Record(_) => *fa = Fact::Record(Some(ty)),
-                                Fact::TableOff16 { entries, .. } => {
-                                    *fa = Fact::TableOff16 {
-                                        entries,
-                                        ty: Some(ty),
-                                    };
-                                }
-                                _ => {}
-                            }
+                        if sy == record && matches!(*fa, Fact::Record(_)) {
+                            *fa = Fact::Record(Some(ty));
                         }
                     }
                 };
@@ -4058,39 +4035,13 @@ pub(crate) mod x86 {
         decided: Option<bool>,
     }
 
-    /// The record (or kernel `TableOff16` byte offset) `mov` reads the type id of, if `m` addresses
-    /// a record's type-id field (`+0` under `Abi::Legacy`, `+8` under `Abi::Kernel` — either via a
-    /// materialized `Record` pointer or folded `[FnTableBase + TableOff16 + 8]`): its symbolic id.
-    fn record_of_type_id(state: &State, m: &Mem, sym: &[Sym; 16], guest: &Guest) -> Option<Sym> {
+    /// The record `mov` reads the type id of, if `m` addresses a record's type-id field (`+0` under
+    /// both `Abi::Legacy` (`u32`) and `Abi::Kernel` (`u64` — `#2680`)): its symbolic id.
+    fn record_of_type_id(state: &State, m: &Mem, sym: &[Sym; 16], _guest: &Guest) -> Option<Sym> {
         let b = m.base?;
         let bf = state.regs[b as usize & 15];
-        match guest.abi {
-            Abi::Legacy => (matches!(bf, Fact::Record(_)) && m.index.is_none() && m.disp == 0)
-                .then(|| sym[b as usize & 15]),
-            Abi::Kernel { .. } => {
-                if matches!(bf, Fact::Record(_)) && m.index.is_none() && m.disp == 8 {
-                    return Some(sym[b as usize & 15]);
-                }
-                if m.scale == 1 && m.disp == 8 {
-                    let i = m.index?;
-                    let ifact = state.regs[i as usize & 15];
-                    match (bf, ifact) {
-                        (Fact::FnTableBase, Fact::TableOff16 { entries, .. })
-                            if entries <= guest.table =>
-                        {
-                            return Some(sym[i as usize & 15]);
-                        }
-                        (Fact::TableOff16 { entries, .. }, Fact::FnTableBase)
-                            if entries <= guest.table =>
-                        {
-                            return Some(sym[b as usize & 15]);
-                        }
-                        _ => {}
-                    }
-                }
-                None
-            }
-        }
+        (matches!(bf, Fact::Record(_)) && m.index.is_none() && m.disp == 0)
+            .then(|| sym[b as usize & 15])
     }
 
     /// The type index a compare tests the loaded type id `loaded` against: under `Abi::Legacy`,
@@ -4145,51 +4096,25 @@ pub(crate) mod x86 {
         if let Some(Some(off)) = frame_addr(state, m) {
             return state.slot_get(off);
         }
-        if guest.abi == Abi::Legacy {
-            if let Some(Ok(at)) = table_reach(m, state) {
-                // A slot at a fixed offset (no index) that an own function holds names that function's
-                // record for the table's life (#2594): a direct call's callee, of the function's type.
-                let own = m.index.is_none().then(|| guest.own.get((at / 8) as usize));
-                return Fact::Record(own.flatten().copied());
-            }
+        if let Some(Ok(reach)) = table_reach(m, state) {
+            // A slot at a fixed offset (no index) that an own function holds names that function's
+            // record for the table's life (#2594): a direct call's callee, of the function's type.
+            let own = match reach {
+                TableReach::Fixed(at) if m.index.is_none() => guest.own.get((at / 8) as usize),
+                _ => None,
+            };
+            return Fact::Record(own.copied());
         }
         let fact = |r: Option<u8>| r.map(|x| state.regs[x as usize & 15]);
         let (base, index) = (fact(m.base), fact(m.index));
-        match (base, index, m.disp, guest.abi) {
-            (Some(Fact::Record(Some(ty))), None, 8, Abi::Legacy)
-            | (Some(Fact::Record(Some(ty))), None, 0, Abi::Kernel { .. }) => Fact::FnPtr(ty),
-            (
-                Some(Fact::FnTableBase),
-                Some(Fact::TableOff16 {
-                    entries,
-                    ty: Some(ty),
-                }),
-                0,
-                Abi::Kernel { .. },
-            )
-            | (
-                Some(Fact::TableOff16 {
-                    entries,
-                    ty: Some(ty),
-                }),
-                Some(Fact::FnTableBase),
-                0,
-                Abi::Kernel { .. },
-            ) if m.scale == 1 && entries <= guest.table => Fact::FnPtr(ty),
-            (Some(Fact::FnTableBase), None, d, Abi::Kernel { .. }) if d >= 0 && d % 16 == 0 => {
-                guest
-                    .own
-                    .get((d as u64 / 16) as usize)
-                    .copied()
-                    .map_or(Fact::Unknown, Fact::FnPtr)
-            }
-            (Some(Fact::Vmctx), None, d, _) => vmctx_field(d, guest).map_or(Fact::Unknown, |f| f.1),
-            (Some(Fact::Cell(Cell::Fuel)), None, d, _)
-                if d == i64::from(crate::fuel::REFILL_OFF) =>
-            {
+        match (base, index, m.disp) {
+            (Some(Fact::FnTableSlot), None, 0) => Fact::Record(None),
+            (Some(Fact::Record(Some(ty))), None, 8) => Fact::FnPtr(ty),
+            (Some(Fact::Vmctx), None, d) => vmctx_field(d, guest).map_or(Fact::Unknown, |f| f.1),
+            (Some(Fact::Cell(Cell::Fuel)), None, d) if d == i64::from(crate::fuel::REFILL_OFF) => {
                 Fact::FnAddr(FUEL_REFILL)
             }
-            (Some(Fact::Cell(Cell::Fuel)), None, d, _)
+            (Some(Fact::Cell(Cell::Fuel)), None, d)
                 if d == i64::from(crate::fuel::REMAINING_OFF) =>
             {
                 Fact::FnAddr(FUEL_REMAINING)
@@ -4198,16 +4123,32 @@ pub(crate) mod x86 {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum TableReach {
+        /// Proven byte offset into `fn_table` (`<= guest.table * 8 - 8`).
+        Fixed(u64),
+        /// Indexed by a slot masked with `KernelVmCtx.fn_table_mask` (`< runtime fn_table.len()`).
+        DynamicMask,
+    }
+
     /// Whether `m` addresses the fn table, and if so whether it reads one whole 8-byte slot: `Ok`
-    /// with the byte offset of the furthest slot it can reach, `Err` with why not. A slot is
-    /// `[table + idx*8 + disp]`, `idx` bounded, `disp` a whole number of slots.
-    fn table_reach(m: &Mem, state: &State) -> Option<Result<u64, &'static str>> {
+    /// with either a static byte offset or a runtime-masked dynamic slot, `Err` with why not.
+    fn table_reach(m: &Mem, state: &State) -> Option<Result<TableReach, &'static str>> {
         let fact = |r: Option<u8>| r.map(|x| state.regs[x as usize & 15]);
         let (index, scale) = match (fact(m.base), fact(m.index)) {
             (Some(Fact::FnTableBase), i) => (i, m.scale),
             (b, Some(Fact::FnTableBase)) if m.scale == 1 => (b, 1),
             _ => return None,
         };
+        if (matches!(index, Some(Fact::FnTableIdx)) && scale == 8)
+            || (matches!(index, Some(Fact::FnTableOff)) && scale == 1)
+        {
+            return Some(if m.disp == 0 {
+                Ok(TableReach::DynamicMask)
+            } else {
+                Err("dynamic fn-table access with non-zero displacement")
+            });
+        }
         let reach = match index {
             None => Some(0),
             Some(f) if scale == 8 => max_value(f).and_then(|k| k.checked_mul(8)),
@@ -4216,7 +4157,7 @@ pub(crate) mod x86 {
         Some(match reach {
             None => Err("fn-table access through an index that selects no whole slot"),
             Some(_) if m.disp < 0 || m.disp % 8 != 0 => Err("fn-table access between two slots"),
-            Some(r) => Ok(r.saturating_add(m.disp as u64)),
+            Some(r) => Ok(TableReach::Fixed(r.saturating_add(m.disp as u64))),
         })
     }
 
@@ -4247,14 +4188,7 @@ pub(crate) mod x86 {
                     d if d == i64::from(k::OFF_MEM_BASE) => (false, Fact::MemBase),
                     d if d == i64::from(k::OFF_MEM_RESERVED) => (false, Fact::MemReserved),
                     d if d == i64::from(k::OFF_FN_TABLE) => (false, Fact::FnTableBase),
-                    d if d == i64::from(k::OFF_FN_TABLE_MASK) => (
-                        false,
-                        if guest.table.is_power_of_two() {
-                            Fact::Const((guest.table - 1) as i64)
-                        } else {
-                            Fact::Unknown
-                        },
-                    ),
+                    d if d == i64::from(k::OFF_FN_TABLE_MASK) => (false, Fact::FnTableMask),
                     d if d == i64::from(k::OFF_TRAP_CODE) => (true, Fact::Unknown),
                     d if d == i64::from(k::OFF_CARRIER_TLS) => {
                         (false, Fact::Cell(Cell::CarrierTls))
@@ -4487,37 +4421,14 @@ pub(crate) mod x86 {
                     .checked_add(1)
             })
             .flatten();
-        // `Abi::Kernel` 16-byte `FnTableEntry` address: `fn_table + TableOff16` (or a constant
-        // aligned slot offset `< table * 16`) produces `Fact::Record(ty)`.
-        if matches!(ctx.guest.abi, Abi::Kernel { .. }) {
-            let kernel_rec = match (base, index, m.scale, m.disp) {
-                (Some(Fact::FnTableBase), Some(Fact::TableOff16 { entries: n, ty }), 1, 0)
-                | (Some(Fact::TableOff16 { entries: n, ty }), Some(Fact::FnTableBase), 1, 0)
-                    if n <= ctx.guest.table =>
-                {
-                    Some(Fact::Record(ty))
-                }
-                (Some(Fact::FnTableBase), None, _, d)
-                    if d >= 0 && d % 16 == 0 && (d as u64) / 16 < ctx.guest.table =>
-                {
-                    let own = ctx.guest.own.get((d as u64 / 16) as usize).copied();
-                    Some(Fact::Record(own))
-                }
-                (Some(Fact::FnTableBase), Some(Fact::Const(k)), 1, d)
-                | (Some(Fact::Const(k)), Some(Fact::FnTableBase), 1, d) => {
-                    k.checked_add(d).and_then(|off| {
-                        (off >= 0 && off % 16 == 0 && (off as u64) / 16 < ctx.guest.table).then(
-                            || {
-                                let own = ctx.guest.own.get((off as u64 / 16) as usize).copied();
-                                Fact::Record(own)
-                            },
-                        )
-                    })
-                }
-                _ => None,
+        // Materialized in-bounds 8-byte `fn_table` slot pointer (`lea`/`add` of `fn_table + slot*8`).
+        if let Some(Ok(reach)) = table_reach(m, state) {
+            let in_bounds = match reach {
+                TableReach::DynamicMask => true,
+                TableReach::Fixed(r) => r.saturating_add(8) <= ctx.guest.table.saturating_mul(8),
             };
-            if let Some(f) = kernel_rec {
-                return f;
+            if in_bounds {
+                return Fact::FnTableSlot;
             }
         }
         let dyn_win = dyn_window_margin(m, state, ctx.guest.window)
@@ -4724,47 +4635,31 @@ pub(crate) mod x86 {
                 Ok(None) => {}
             }
         }
-        // The fn table: 8-byte record-pointer slots under `Abi::Legacy`, or 16-byte inline
-        // `{ code_ptr: +0, type_id: +8 }` entries under `Abi::Kernel` (read-only).
-        if matches!(ctx.guest.abi, Abi::Kernel { .. })
-            && (base_f == Some(Fact::FnTableBase) || index_f == Some(Fact::FnTableBase))
-        {
-            let size = ctx.guest.table.saturating_mul(16);
-            let ok = match (base_f, index_f, mem.scale, mem.disp) {
-                (Some(Fact::FnTableBase), None, _, d)
-                    if d >= 0 && d % 8 == 0 && (d as u64).saturating_add(8) <= size =>
-                {
-                    true
-                }
-                (Some(Fact::FnTableBase), Some(Fact::TableOff16 { entries: n, .. }), 1, 0 | 8)
-                | (Some(Fact::TableOff16 { entries: n, .. }), Some(Fact::FnTableBase), 1, 0 | 8)
-                    if n <= ctx.guest.table =>
-                {
-                    true
-                }
-                _ => false,
-            };
-            if write {
-                flag("write to the fn table".into());
-            } else if width != 8 || !ok {
-                flag(format!(
-                    "kernel fn-table access of {width} bytes at +0x{:x} is out of bounds or unaligned",
-                    mem.disp
-                ));
-            }
-            return;
-        }
+        // The fn table: 8-byte atomic record-pointer slots under both `Abi::Legacy` and
+        // `Abi::Kernel` (`#2680`), read-only.
         if let Some(reach) = table_reach(&mem, state) {
             let size = ctx.guest.table.saturating_mul(8);
             match reach {
                 Err(why) => flag(why.into()),
                 Ok(_) if write => flag("write to the fn table".into()),
                 Ok(_) if width != 8 => flag(format!("fn-table access of {width} bytes")),
-                Ok(r) if r.saturating_add(8) > size => flag(format!(
+                Ok(TableReach::Fixed(r)) if r.saturating_add(8) > size => flag(format!(
                     "fn-table access reaches +0x{:x}, past the table's 0x{size:x} bytes",
                     r.saturating_add(8)
                 )),
                 Ok(_) => {}
+            }
+            return;
+        }
+        // Materialized in-bounds `fn_table` slot pointer: read-only 8-byte load at `+0`.
+        if let Some(Fact::FnTableSlot) = base_f {
+            if write {
+                flag("write to the fn table".into());
+            } else if mem.index.is_some() || mem.disp != 0 || width != 8 {
+                flag(format!(
+                    "fn-table slot access of {width} bytes at +0x{:x} is invalid",
+                    mem.disp
+                ));
             }
             return;
         }
@@ -10245,12 +10140,13 @@ pub(crate) mod x86 {
             }
         }
 
-        /// `Abi::Kernel` folded `[FnTableBase + TableOff16 + 8]` / `[FnTableBase + TableOff16 + 0]`
-        /// indirect dispatch: accepts type-checked `call.dyn` after stack check, rejects missing
-        /// `type_id` check, out-of-bounds table mask, and writes to the fn table.
+        /// `Abi::Kernel` `#2680` single-load atomic `KernelFnRecord` indirect dispatch: accepts
+        /// dynamic `OFF_FN_TABLE_MASK` + `[FnTableBase + idx*8]` -> `Record` -> `type_id` check
+        /// -> `code_ptr` call; rejects missing `type_id` check, OOB static mask, fn-table write,
+        /// record write, and using `FnTableIdx` as a guest-window offset.
         #[cfg(not(loom))]
         #[test]
-        fn kernel_abi_fn_table_folded_indirect_call() {
+        fn kernel_abi_fn_table_atomic_record_call() {
             use crate::kernel_engine as ke;
             const TYPE_HASH: u64 = 0x1122_3344_5566_7788;
             const CALL_CONTRACT: Contract = Contract {
@@ -10291,25 +10187,26 @@ pub(crate) mod x86 {
                 0x39,
                 0xd0, // 12: cmp rax, rdx
                 0x72,
-                0x26, // 15: jb +38 (to offset 55 = ret)
-                // Folded fn-table lookup + type_id check + indirect call:
+                0x27, // 15: jb +39 (to offset 56 = ret)
+                // #2680 atomic record-pointer fn-table lookup + type_id check + indirect call:
                 0x48,
                 0x8b,
                 0x57,
                 ke::OFF_FN_TABLE as u8, // 17: mov rdx, [rdi + OFF_FN_TABLE]
-                0x48,
-                0x83,
-                0xe1,
-                0x03, // 21: and rcx, 3            (Bounded(4))
-                0x48,
-                0xc1,
-                0xe1,
-                0x04, // 25: shl rcx, 4            (TableOff16 { entries: 4 })
                 0x4c,
                 0x8b,
-                0x44,
-                0x0a,
-                0x08, // 29: mov r8, [rdx + rcx + 8] (type_id)
+                0x4f,
+                ke::OFF_FN_TABLE_MASK as u8, // 21: mov r9, [rdi + OFF_FN_TABLE_MASK]
+                0x4c,
+                0x21,
+                0xc9, // 25: and rcx, r9           (FnTableIdx)
+                0x48,
+                0x8b,
+                0x14,
+                0xca, // 28: mov rdx, [rdx+rcx*8]  (Record(None))
+                0x4c,
+                0x8b,
+                0x02, // 32: mov r8, [rdx]         (type_id at +0)
                 0x48,
                 0xb8,
                 h[0],
@@ -10319,42 +10216,55 @@ pub(crate) mod x86 {
                 h[4],
                 h[5],
                 h[6],
-                h[7], // 34: movabs rax, TYPE_HASH
+                h[7], // 35: movabs rax, TYPE_HASH
                 0x49,
                 0x39,
-                0xc0, // 44: cmp r8, rax
+                0xc0, // 45: cmp r8, rax
                 0x75,
-                0x06, // 47: jne +6 (to offset 55 = ret)
+                0x06, // 48: jne +6 (to offset 56 = ret)
                 0x48,
                 0x8b,
-                0x04,
-                0x0a, // 49: mov rax, [rdx + rcx]  (code_ptr)
+                0x42,
+                0x08, // 50: mov rax, [rdx + 8]    (code_ptr at +8)
                 0xff,
-                0xd0, // 53: call rax
-                0xc3, // 55: ret
+                0xd0, // 54: call rax
+                0xc3, // 56: ret
             ];
             let f = check(&ok, &[], Entry::Guest(&kg), Frame::UNKNOWN);
             assert!(
                 f.is_empty(),
-                "folded kernel call.dyn sequence rejected: {f:?}"
+                "atomic record kernel call.dyn sequence rejected: {f:?}"
             );
 
-            // Negative 1: bypassing the `jne` leaves `TableOff16.ty == None` -> rejected.
+            // Negative 1: bypassing the `jne` leaves `Record(None)` -> rejected.
             let mut unchecked = ok;
-            unchecked[47] = 0x90;
             unchecked[48] = 0x90;
+            unchecked[49] = 0x90;
             let f = check(&unchecked, &[], Entry::Guest(&kg), Frame::UNKNOWN);
             assert!(
                 has(&f, "indirect call to an unidentified callee"),
                 "unchecked kernel call.dyn was accepted: {f:?}"
             );
 
-            // Negative 2: mask wider than `guest.table` (`and rcx, 7` => 8 > 4) -> rejected.
-            let mut oob_mask = ok;
-            oob_mask[24] = 0x07;
+            // Negative 2: static mask wider than `guest.table` (`and rcx, 7` => 8 > 4) -> rejected.
+            let oob_mask = [
+                0x48,
+                0x8b,
+                0x57,
+                ke::OFF_FN_TABLE as u8, // mov rdx, [rdi + OFF_FN_TABLE]
+                0x48,
+                0x83,
+                0xe1,
+                0x07, // and rcx, 7 (Bounded(8) > table 4)
+                0x48,
+                0x8b,
+                0x14,
+                0xca, // mov rdx, [rdx + rcx*8]
+                0xc3, // ret
+            ];
             let f = check(&oob_mask, &[], Entry::Guest(&kg), Frame::UNKNOWN);
             assert!(
-                has(&f, "out of bounds or unaligned"),
+                has(&f, "past the table's"),
                 "OOB kernel fn-table mask was accepted: {f:?}"
             );
 
@@ -10364,24 +10274,77 @@ pub(crate) mod x86 {
                 0x8b,
                 0x57,
                 ke::OFF_FN_TABLE as u8, // mov rdx, [rdi + OFF_FN_TABLE]
-                0x48,
-                0x83,
-                0xe1,
-                0x03, // and rcx, 3
-                0x48,
-                0xc1,
-                0xe1,
-                0x04, // shl rcx, 4
+                0x4c,
+                0x8b,
+                0x4f,
+                ke::OFF_FN_TABLE_MASK as u8, // mov r9, [rdi + OFF_FN_TABLE_MASK]
+                0x4c,
+                0x21,
+                0xc9, // and rcx, r9
                 0x48,
                 0x89,
                 0x04,
-                0x0a, // mov [rdx + rcx], rax
+                0xca, // mov [rdx + rcx*8], rax
                 0xc3, // ret
             ];
             let f = check(&write_tbl, &[], Entry::Guest(&kg), Frame::UNKNOWN);
             assert!(
                 has(&f, "write to the fn table"),
                 "kernel fn-table write was accepted: {f:?}"
+            );
+
+            // Negative 4: writing to an immutable KernelFnRecord -> rejected.
+            let write_rec = [
+                0x48,
+                0x8b,
+                0x57,
+                ke::OFF_FN_TABLE as u8, // mov rdx, [rdi + OFF_FN_TABLE]
+                0x4c,
+                0x8b,
+                0x4f,
+                ke::OFF_FN_TABLE_MASK as u8, // mov r9, [rdi + OFF_FN_TABLE_MASK]
+                0x4c,
+                0x21,
+                0xc9, // and rcx, r9
+                0x48,
+                0x8b,
+                0x14,
+                0xca, // mov rdx, [rdx + rcx*8]
+                0x48,
+                0x89,
+                0x42,
+                0x08, // mov [rdx + 8], rax
+                0xc3, // ret
+            ];
+            let f = check(&write_rec, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                has(&f, "write to a fn-table record"),
+                "kernel fn-table record write was accepted: {f:?}"
+            );
+
+            // Negative 5: `FnTableIdx` cannot be abused as a guest-window offset (soundness).
+            let win_abuse = [
+                0x48,
+                0x8b,
+                0x57,
+                ke::OFF_MEM_BASE as u8, // mov rdx, [rdi + OFF_MEM_BASE]
+                0x4c,
+                0x8b,
+                0x4f,
+                ke::OFF_FN_TABLE_MASK as u8, // mov r9, [rdi + OFF_FN_TABLE_MASK]
+                0x4c,
+                0x21,
+                0xc9, // and rcx, r9 (FnTableIdx)
+                0x48,
+                0x8b,
+                0x04,
+                0x0a, // mov rax, [rdx + rcx]
+                0xc3, // ret
+            ];
+            let f = check(&win_abuse, &[], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                has(&f, "not confined by the D63 sequence"),
+                "FnTableIdx was accepted as a window offset: {f:?}"
             );
         }
 
