@@ -618,7 +618,8 @@ block 1 (i: i64, acc: i64) {
   sum = i64.add acc i
   one = i64.const 1
   next = i64.sub i one
-  br_if next 1(next, sum) 2(sum)
+  done = i64.eqz next
+  br_if done 2(sum) 1(next, sum)
 }
 block 2 (r: i64) {
   return r

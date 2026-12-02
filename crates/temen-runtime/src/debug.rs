@@ -693,9 +693,21 @@ impl RuntimeDebugSession {
         let Some(di) = img.code().debug_info.as_deref() else {
             return;
         };
+        let root_di = if mod_id > 0 {
+            self.root_world.image().code().debug_info.clone()
+        } else {
+            None
+        };
         for (file, lines) in &self.line_bps {
             for &line in lines {
-                if let Some((_, pc)) = bind_line_with_line(di, file, line) {
+                if let Some((bound_line, pc)) = bind_line_with_line(di, file, line) {
+                    if let Some(ref rdi) = root_di {
+                        if let Some((root_line, _)) = bind_line_with_line(rdi, file, line) {
+                            if bound_line != root_line {
+                                continue;
+                            }
+                        }
+                    }
                     self.domain_breakpoints.insert((mod_id, pc));
                 }
             }

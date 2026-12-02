@@ -413,6 +413,14 @@ impl StdPowerbox {
                 },
             });
         }
+        if !cfg
+            .grant_aliases
+            .iter()
+            .any(|(alias, _)| alias == "addrspace")
+        {
+            cfg.grant_aliases
+                .push(("addrspace".to_string(), "memory".to_string()));
+        }
 
         let prev_caps = Arc::clone(&cfg.caps);
         let mut router = CapRouter::new();

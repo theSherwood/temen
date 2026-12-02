@@ -499,3 +499,177 @@ fn a_line_breakpoint_stops_a_child_image_of_the_program() {
         "runs out once the line is cleared"
     );
 }
+
+/// #1528 — the playground `detached` card resolves `"addrspace"` (aliased to `StdPowerbox`'s
+/// `"memory"`), mints and pre-maps a §13 `SharedRegion`, spawns `_child` via op 17, pauses at the
+/// breakpoint past `join` with `vj = 42`, and finishes with `42082`.
+#[test]
+fn detached_card_resolves_addrspace_and_stops_past_join_with_vj_42() {
+    const DETACHED_CARD: &str = r#"memory 17
+data 20480 "instantiator"
+data 20496 "addrspace"
+data 20512 "budget"
+data 20528 "child"
+export 0 func "_start" 0
+export 1 func "_child" 1
+func () -> (i64) {
+block 0 () {
+  vp0 = i64.const 20480
+  vl0 = i64.const 12
+  vinst = self.resolve vp0 vl0
+  vp1 = i64.const 20496
+  vl1 = i64.const 9
+  vas = self.resolve vp1 vl1
+  vp2 = i64.const 20512
+  vl2 = i64.const 6
+  vbud = self.resolve vp2 vl2
+  vp3 = i64.const 20528
+  vl3 = i64.const 5
+  vchild = self.resolve vp3 vl3
+  vlen = i64.const 65536
+  vrh64 = call.cap 5 5 (i64) -> (i64) vas (vlen)
+  vrh = i32.wrap_i64 vrh64
+  vwo = i64.const 65536
+  vro = i64.const 0
+  vprot = i32.const 3
+  vm0 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vrh (vwo, vro, vlen, vprot)
+  vin = i64.const 41
+  i64.store vwo vin
+  ; the spawn record (op 17), 64 bytes at 20544; a field left 0 is none
+  vrec = i64.const 20544
+  vlog = i32.const 17
+  i32.store vrec vlog ; @0 a 128 KiB window
+  vnone = i32.const -1
+  i32.store vrec vnone offset=4 ; @4 no pager
+  i32.store vrec vchild offset=8 ; @8 the module: this program's child image
+  i32.store vrec vbud offset=12 ; @12 the Budget its window spends
+  i32.store vrec vrh offset=48 ; @48 the region, pre-mapped ...
+  i64.store vrec vwo offset=56 ; @56 ... at 65536 of the child's window
+  vc = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vc)
+  vk = i64.const 1000
+  vm = i64.mul vj vk
+  vob = i64.const 65544
+  vo = i64.load vob
+  vr = i64.add vm vo
+  return vr
+  }
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  va = i64.const 65536
+  vin = i64.load va
+  vtwo = i64.const 2
+  vout = i64.mul vin vtwo
+  vb = i64.const 65544
+  i64.store vb vout
+  vone = i64.const 1
+  vr = i64.add vin vone
+  return vr
+  }
+}
+"#;
+    let mut s = DapServer::new();
+    s.handle(&req(1, "initialize", Json::obj(vec![])));
+    let out = s.handle(&req(
+        2,
+        "launch",
+        Json::obj(vec![
+            ("programText", Json::s(DETACHED_CARD)),
+            ("function", Json::i(0)),
+            ("args", Json::Arr(vec![])),
+            ("engine", Json::s("bytecode")),
+            ("powerbox", Json::s("onramp")),
+        ]),
+    ));
+    assert_eq!(response(&out).get("success"), Some(&Json::Bool(true)));
+    let bp = s.handle(&req(
+        3,
+        "setBreakpoints",
+        Json::obj(vec![
+            ("source", Json::obj(vec![("path", Json::s("source.temt"))])),
+            (
+                "breakpoints",
+                Json::Arr(vec![Json::obj(vec![("line", Json::i(43))])]),
+            ),
+        ]),
+    ));
+    assert_eq!(
+        response(&bp)
+            .get("body")
+            .and_then(|b| b.get("breakpoints"))
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.first())
+            .and_then(|b| b.get("verified")),
+        Some(&Json::Bool(true)),
+        "breakpoint past join binds"
+    );
+    let out = s.handle(&req(4, "configurationDone", Json::obj(vec![])));
+    let stopped = out
+        .iter()
+        .find(|m| m.get("event").and_then(|e| e.as_str()) == Some("stopped"))
+        .expect("stopped past join");
+    assert_eq!(
+        stopped
+            .get("body")
+            .and_then(|b| b.get("reason"))
+            .and_then(|r| r.as_str()),
+        Some("breakpoint")
+    );
+    let st = s.handle(&req(
+        5,
+        "stackTrace",
+        Json::obj(vec![("threadId", Json::i(1))]),
+    ));
+    let frame_id = response(&st)
+        .get("body")
+        .and_then(|b| b.get("stackFrames"))
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.first())
+        .and_then(|f| f.get("id"))
+        .and_then(|i| i.as_i64())
+        .expect("frame");
+    let sc = s.handle(&req(
+        6,
+        "scopes",
+        Json::obj(vec![("frameId", Json::i(frame_id))]),
+    ));
+    let vref = response(&sc)
+        .get("body")
+        .and_then(|b| b.get("scopes"))
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.first())
+        .and_then(|s| s.get("variablesReference"))
+        .and_then(|v| v.as_i64())
+        .expect("scope");
+    let vars = s.handle(&req(
+        7,
+        "variables",
+        Json::obj(vec![("variablesReference", Json::i(vref))]),
+    ));
+    let vj = response(&vars)
+        .get("body")
+        .and_then(|b| b.get("variables"))
+        .and_then(|a| a.as_array())
+        .and_then(|a| {
+            a.iter()
+                .find(|v| v.get("name").and_then(|n| n.as_str()) == Some("vj"))
+        })
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_str());
+    assert_eq!(
+        vj,
+        Some("42"),
+        "joined child returned 42; bp={bp:?} st={st:?} vars={vars:?}"
+    );
+    let done = s.handle(&req(8, "continue", Json::obj(vec![])));
+    let exit_code = done
+        .iter()
+        .find(|m| m.get("event").and_then(|e| e.as_str()) == Some("exited"))
+        .and_then(|m| m.get("body")?.get("exitCode")?.as_i64());
+    assert_eq!(
+        exit_code,
+        Some(42082),
+        "parent reads 82 back and returns 42082"
+    );
+}
