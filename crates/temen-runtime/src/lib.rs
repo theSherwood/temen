@@ -329,8 +329,8 @@ impl Default for RunConfig {
     fn default() -> RunConfig {
         RunConfig {
             limits: Limits::default(),
-            fuel_chunk: 4096,
-            quantum: 256,
+            fuel_chunk: 65536,
+            quantum: 4096,
             mode: RunMode::Cooperative,
             memory_size_log2: None,
             reserved_size_log2: None,

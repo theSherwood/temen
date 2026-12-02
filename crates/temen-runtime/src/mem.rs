@@ -32,7 +32,6 @@ pub struct BytecodeMem {
     reserved: u64,
     mapped: AtomicU64,
     state: RwLock<MemState>,
-    readonly_ranges: Vec<(u64, u64)>,
     null_guard: u64,
 }
 
@@ -111,7 +110,6 @@ impl BytecodeMem {
 
         let npages = initial_bytes.div_ceil(page) as usize;
         let mut prots = vec![PageProt::Rw; npages];
-        let mut readonly_ranges = Vec::new();
 
         for d in initial_data {
             let end = d
@@ -123,7 +121,6 @@ impl BytecodeMem {
             }
             region.write_from(d.offset, &d.bytes);
             if d.readonly && !d.bytes.is_empty() {
-                readonly_ranges.push((d.offset, end));
                 let aligned_off = d.offset & !(page - 1);
                 let aligned_end = end.div_ceil(page) * page;
                 let first_pg = (aligned_off / page) as usize;
@@ -158,7 +155,6 @@ impl BytecodeMem {
                 backed: BTreeMap::new(),
                 shadow: None,
             }),
-            readonly_ranges,
             null_guard,
         }))
     }
@@ -203,7 +199,6 @@ impl BytecodeMem {
                 backed: st.backed.clone(),
                 shadow: st.shadow,
             }),
-            readonly_ranges: self.readonly_ranges.clone(),
             null_guard: self.null_guard,
         })
     }
@@ -339,7 +334,7 @@ impl BytecodeMem {
         let view = MemView {
             region: Some(self.region.as_ref()),
             window: Some(Window::with_mapped(self.reserved_log2, mapped)),
-            readonly_ranges: &self.readonly_ranges,
+            readonly_ranges: &[],
             page_prots: Some(st.prots.as_slice()),
             null_guard: self.null_guard,
             page_size: self.page_size,
@@ -391,20 +386,14 @@ impl BytecodeMem {
         if offset < self.null_guard || end > mapped {
             return Err(Trap::MemoryFault);
         }
-        let first = (offset / self.page_size) as usize;
-        let last = ((end - 1) / self.page_size) as usize;
+        let shift = self.page_size.trailing_zeros();
+        let first = (offset >> shift) as usize;
+        let last = ((end - 1) >> shift) as usize;
         for pg in first..=last {
             match prots.get(pg).copied().unwrap_or(PageProt::None) {
                 PageProt::None => return Err(Trap::MemoryFault),
                 PageProt::Ro if write => return Err(Trap::MemoryFault),
                 PageProt::Ro | PageProt::Rw => {}
-            }
-        }
-        if write {
-            for &(ro_start, ro_end) in &self.readonly_ranges {
-                if offset < ro_end && end > ro_start {
-                    return Err(Trap::MemoryFault);
-                }
             }
         }
         Ok(())
