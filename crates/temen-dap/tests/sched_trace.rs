@@ -228,7 +228,7 @@ fn contested_words_match_the_oracle() {
         let model = Arc::new(Mutex::new(MemModel::new(MemModelCfg::default())));
         let feed = Arc::clone(&model);
         let sink: SharedSink = Arc::new(Mutex::new(
-            move |c: u64, t: usize, e: temen_interp::MemEvent| {
+            move |c: u64, t: usize, e: temen_dap::MemEvent| {
                 feed.lock()
                     .unwrap_or_else(|x| x.into_inner())
                     .observe(c, t, e)

@@ -218,7 +218,8 @@ block 1 (vi: i64, vacc: i64) {
   vsum = i64.add vacc vi
   vone = i64.const 1
   vnext = i64.sub vi vone
-  br_if vnext 1(vnext, vsum) 2(vsum)
+  vdone = i64.eqz vnext
+  br_if vdone 2(vsum) 1(vnext, vsum)
 }
 block 2 (vr: i64) {
   return vr
@@ -2464,7 +2465,7 @@ block 0 () {
 }
 func () -> (i32) {
 block 0 () {
-  v0 = i32.const 16384
+  v0 = i64.const 16384
   v1 = i32.const 1
   i32.store v0 v1
   v2 = i32.const 2

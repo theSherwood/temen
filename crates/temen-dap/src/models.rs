@@ -23,7 +23,7 @@
 
 use crate::backend::CHECKPOINT_STRIDE;
 use crate::json::Json;
-use temen_interp::MemEvent;
+use temen_runtime::debug::MemEvent;
 
 /// One cache level's geometry. `line` is the line size in bytes; `sets` × `ways` lines total.
 /// Teaching-scale defaults keep the line-state dump small enough to render as a grid.

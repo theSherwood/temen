@@ -124,6 +124,11 @@ impl CapHandler for CapRouter {
             .as_ref()
             .is_some_and(|fb| fb.handles_external_powerbox())
     }
+
+    fn reexec_on_replay(&self, handle: i32, type_id: u32, op: u32) -> bool {
+        self.resolve(type_id, handle)
+            .is_some_and(|h| h.reexec_on_replay(handle, type_id, op))
+    }
 }
 
 /// Inner handle numbers used by [`StdPowerbox`] for §3e capabilities.
@@ -146,6 +151,7 @@ fn alloc_std_waitable() -> WaitableId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StdStreamSnapshot {
     pub stdin_pos: usize,
+    pub stdin_read_cursor: usize,
     pub stdin_closed: bool,
     pub stdout: Vec<u8>,
     pub stdout_closed: bool,
@@ -160,6 +166,8 @@ type StdinSourceFn = Box<dyn FnMut() -> Option<Vec<u8>> + Send>;
 struct StdState {
     stdin: Vec<u8>,
     stdin_pos: usize,
+    stdin_read_history: Vec<usize>,
+    stdin_read_cursor: usize,
     stdin_closed: bool,
     stdin_blocking: bool,
     stdin_parked: bool,
@@ -192,6 +200,8 @@ impl StdPowerbox {
             state: Mutex::new(StdState {
                 stdin,
                 stdin_pos: 0,
+                stdin_read_history: Vec::new(),
+                stdin_read_cursor: 0,
                 stdin_closed: false,
                 stdin_blocking: false,
                 stdin_parked: false,
@@ -261,6 +271,7 @@ impl StdPowerbox {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         StdStreamSnapshot {
             stdin_pos: st.stdin_pos,
+            stdin_read_cursor: st.stdin_read_cursor,
             stdin_closed: st.stdin_closed,
             stdout: st.stdout.clone(),
             stdout_closed: st.stdout_closed,
@@ -274,6 +285,7 @@ impl StdPowerbox {
     pub fn restore_streams(&self, snap: &StdStreamSnapshot) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.stdin_pos = snap.stdin_pos.min(st.stdin.len());
+        st.stdin_read_cursor = snap.stdin_read_cursor.min(st.stdin_read_history.len());
         st.stdin_closed = snap.stdin_closed;
         st.stdin_parked = false;
         st.stdout = snap.stdout.clone();
@@ -401,6 +413,14 @@ impl StdPowerbox {
                 },
             });
         }
+        if !cfg
+            .grant_aliases
+            .iter()
+            .any(|(alias, _)| alias == "addrspace")
+        {
+            cfg.grant_aliases
+                .push(("addrspace".to_string(), "memory".to_string()));
+        }
 
         let prev_caps = Arc::clone(&cfg.caps);
         let mut router = CapRouter::new();
@@ -482,7 +502,12 @@ impl CapHandler for StdPowerbox {
                             }
                         }
                         let avail = st.stdin.len().saturating_sub(st.stdin_pos);
-                        let n = len.min(avail);
+                        let cap_len = if st.stdin_read_cursor < st.stdin_read_history.len() {
+                            st.stdin_read_history[st.stdin_read_cursor]
+                        } else {
+                            len
+                        };
+                        let n = len.min(avail).min(cap_len);
                         if n == 0 {
                             if st.stdin_blocking {
                                 st.stdin_parked = true;
@@ -500,6 +525,12 @@ impl CapHandler for StdPowerbox {
                             return CapOutcome::Ready(vec![errno::EFAULT]);
                         }
                         st.stdin_pos += n;
+                        if st.stdin_read_cursor < st.stdin_read_history.len() {
+                            st.stdin_read_cursor += 1;
+                        } else {
+                            st.stdin_read_history.push(n);
+                            st.stdin_read_cursor = st.stdin_read_history.len();
+                        }
                         CapOutcome::Ready(vec![n as i64])
                     }
                     // stdout/stderr write(ptr, len) -> n | -errno
@@ -622,6 +653,10 @@ impl CapHandler for StdPowerbox {
         }
         true
     }
+
+    fn reexec_on_replay(&self, _handle: i32, type_id: u32, _op: u32) -> bool {
+        type_id != cap_id::CLOCK
+    }
 }
 
 /// One in-flight host-completed capability request parked via [`DeclaredCapHub`] (DAP `hostCaps`
@@ -643,6 +678,10 @@ struct DeclaredCapState {
     pending: HashMap<u64, (CallerKey, DeclaredCapRequest)>,
     active_by_caller: HashMap<CallerKey, u64>,
     completed: HashMap<CallerKey, i64>,
+    /// Delivered answers in completion order so rewinding via `seek` / `undo_to` and re-running
+    /// forward replays previously answered calls without re-parking (`#1366`).
+    history: Vec<i64>,
+    replay_cursor: usize,
 }
 
 /// Session-scoped hub for DAP declared host-completed capabilities (`hostCaps`, `#1366`):
@@ -694,6 +733,23 @@ impl DeclaredCapHub {
             .map(|(_, req)| req.clone())
     }
 
+    /// Capture the current replay cursor for a debugger checkpoint (`add_extra_state_hook`).
+    pub fn snapshot_cursor(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay_cursor
+    }
+
+    /// Restore the replay cursor at a debugger checkpoint while preserving recorded `history`.
+    pub fn restore_cursor(&self, cursor: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.replay_cursor = cursor.min(st.history.len());
+        st.pending.clear();
+        st.active_by_caller.clear();
+        st.completed.clear();
+    }
+
     /// Answer an outstanding parked capability call `id` with `value` and wake its waiter.
     pub fn provide_cap(&self, id: u64, value: i64, waits: Option<&WaitIndex>) -> bool {
         let req = {
@@ -731,6 +787,13 @@ impl CapHandler for DeclaredCapHandler {
         let caller = (domain, ctx, handle, op);
         let mut st = self.hub.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(val) = st.completed.remove(&caller) {
+            st.history.push(val);
+            st.replay_cursor = st.history.len();
+            return CapOutcome::Ready(vec![val]);
+        }
+        if st.replay_cursor < st.history.len() {
+            let val = st.history[st.replay_cursor];
+            st.replay_cursor += 1;
             return CapOutcome::Ready(vec![val]);
         }
         let waitable = if let Some(&id) = st.active_by_caller.get(&caller) {
@@ -763,6 +826,10 @@ impl CapHandler for DeclaredCapHandler {
         };
         let st = self.hub.state.lock().unwrap_or_else(|e| e.into_inner());
         st.pending.values().any(|(_, req)| req.waitable == wid)
+    }
+
+    fn reexec_on_replay(&self, _handle: i32, _type_id: u32, _op: u32) -> bool {
+        true
     }
 }
 

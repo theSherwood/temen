@@ -24,8 +24,7 @@
 //! one found.)
 
 use std::collections::HashMap;
-use temen_interp::bytecode::SchedTraceEvent;
-use temen_interp::MemEvent;
+use temen_runtime::debug::{MemEvent, SchedTraceEvent};
 
 /// A vector clock, indexed by thread (task) index; a missing entry is 0.
 #[derive(Clone, Default, Debug)]

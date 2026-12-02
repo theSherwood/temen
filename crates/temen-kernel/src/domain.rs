@@ -168,12 +168,14 @@ pub struct ContextMeta {
     pub durable_slot: Option<u32>,
 }
 
+#[derive(Clone)]
 struct FiberEntry {
     gen: u32,
     ctx: ContextId,
     state: FiberSlotState,
 }
 
+#[derive(Clone)]
 struct DomainTable {
     next_ctx: u32,
     contexts: Vec<ContextMeta>,
@@ -194,6 +196,10 @@ struct DomainTable {
     /// Non-interposable provenance attestation (`CAP_SELF` op 4).
     attestation: crate::types::Attestation,
 }
+
+/// Opaque snapshot of a [`Domain`]'s context/fiber table for deterministic debugger time-travel.
+#[derive(Clone)]
+pub struct DomainTableSnapshot(DomainTable);
 
 /// One isolation domain: one window identity, one lifetime (Invariant 6), one shared safepoint
 /// poll word (`poll`), one `multi_carrier` latch (Decision 21), and one context/fiber registry.
@@ -672,6 +678,19 @@ impl Domain {
     pub fn clear_terminal_for_rewind(&self) {
         let mut t = lock_unpoisoned(&self.table);
         t.terminal = None;
+        self.poll
+            .fetch_and(!(PollFlags::ENDED | PollFlags::KILL), Ordering::Release);
+    }
+
+    /// Snapshot the domain's context/fiber metadata table for a deterministic debugger checkpoint.
+    pub fn snapshot_table_for_debug(&self) -> DomainTableSnapshot {
+        DomainTableSnapshot(lock_unpoisoned(&self.table).clone())
+    }
+
+    /// Restore the domain's context/fiber metadata table from a debugger checkpoint snapshot.
+    pub fn restore_table_for_debug(&self, snap: &DomainTableSnapshot) {
+        let mut t = lock_unpoisoned(&self.table);
+        *t = snap.0.clone();
         self.poll
             .fetch_and(!(PollFlags::ENDED | PollFlags::KILL), Ordering::Release);
     }

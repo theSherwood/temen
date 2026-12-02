@@ -214,6 +214,7 @@ pub enum CapKind {
 }
 
 /// One live §14 child domain tracked in a parent's child table (`temen_ir::handles::Table`).
+#[derive(Clone)]
 pub struct ChildEntry {
     pub world: Arc<DomainWorld>,
     pub join_waitable: WaitableId,
@@ -628,6 +629,7 @@ pub enum ImportSlotRule {
 }
 
 /// Per-domain capability powerbox, import bindings, and §14 child table.
+#[derive(Clone)]
 pub struct Powerbox {
     pub caps: Table<CapEntry>,
     pub names: HashMap<String, i32>,
@@ -743,11 +745,26 @@ impl Powerbox {
             let Some(req_ops) = engine.import_named_ops(i as u32) else {
                 return Err(im.name.clone());
             };
-            // 1. Direct named offer or grouped `HostVtable` match (`names[im.name]`).
+            // 1. Direct named offer or grouped `HostVtable` match (`names[im.name]`), or flat
+            //    single-op `Host` seam (`vm_fs`, DAP `hostCaps`) bound at base op 0.
             let mut bound = self.names.get(&im.name).copied().and_then(|h| {
                 let (_, entry) = self.caps.get_live(h)?;
-                let remap = entry_covers_ops(entry, &req_ops)?;
-                Some((h, remap))
+                if let Some(remap) = entry_covers_ops(entry, &req_ops) {
+                    return Some((h, remap));
+                }
+                if req_ops.len() == 1
+                    && matches!(
+                        entry.kind,
+                        CapKind::Host { vtable: None, .. }
+                            if !matches!(
+                                entry.type_id,
+                                cap_id::STREAM | cap_id::EXIT | cap_id::CLOCK
+                            )
+                    )
+                {
+                    return Some((h, vec![0]));
+                }
+                None
             });
             // 2. Host vtable match (e.g. `temen-posix`'s `__px_*` op vtable on `HOST_PROC`).
             if bound.is_none() && req_ops.len() == 1 {
@@ -1263,6 +1280,63 @@ fn make_live_offer_entry(
             func_indices: imp.ops.clone(),
         })),
     })
+}
+
+/// Classify a `Step::CallCap` for deterministic debugger replay (`RuntimeDebugSession`):
+/// returns `(reexec_on_replay, invalidates_undo_journal)`.
+pub(crate) fn classify_cap_for_replay(
+    world: &DomainWorld,
+    handle: i32,
+    type_id: u32,
+    op: u32,
+) -> (bool, bool) {
+    if type_id == CAP_SELF_TYPE_ID || type_id == CAP_IMPORT_ATTACH_TYPE_ID {
+        return (true, false);
+    }
+    let resolved: Option<(CapKind, u32, u32)> = if type_id == CAP_IMPORT_TYPE_ID {
+        let import_idx = (op & 0xFFFF) as usize;
+        let op_idx = (op >> 16) as usize;
+        let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+        pb.import_bindings
+            .get(import_idx)
+            .and_then(|b| b.as_ref())
+            .and_then(|(h, remap)| {
+                let &mapped = remap.get(op_idx)?;
+                let (_, entry) = pb.caps.get_live(*h)?;
+                Some((entry.kind.clone(), entry.type_id, mapped))
+            })
+    } else if type_id == CAP_DYN_TYPE_ID {
+        return (true, false);
+    } else {
+        let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+        pb.caps
+            .get_live(handle)
+            .map(|(_, entry)| (entry.kind.clone(), entry.type_id, op))
+    };
+    match resolved {
+        Some((CapKind::Host { inner_handle, .. }, tid, mapped_op)) => {
+            let reexec = world.caps.reexec_on_replay(inner_handle, tid, mapped_op);
+            let inv = tid == cap_id::ADDRESS_SPACE || tid == cap_id::EXIT;
+            (reexec, inv)
+        }
+        Some((
+            CapKind::AddressSpace { .. }
+            | CapKind::Instantiator
+            | CapKind::SharedRegion(_)
+            | CapKind::RegionPost { .. }
+            | CapKind::Jit { .. }
+            | CapKind::ModuleLoader
+            | CapKind::Module(_)
+            | CapKind::Budget(_),
+            _,
+            _,
+        )) => (true, true),
+        Some(_) => (true, false),
+        None => (
+            world.caps.reexec_on_replay(handle, type_id, op),
+            type_id == cap_id::ADDRESS_SPACE || type_id == cap_id::INSTANTIATOR,
+        ),
+    }
 }
 
 /// Unified capability dispatch entry point shared by BOTH `Engine::Bytecode` (`driver.rs`) and

@@ -19,6 +19,9 @@ path = "src/lib.rs"
 temen-ir.workspace = true
 temen-text.workspace = true
 temen-interp.workspace = true
+temen-kernel.workspace = true
+temen-bytecode.workspace = true
+temen-runtime = { path = "../temen-runtime", default-features = false }
 temen-fs.workspace = true
 
 [[bin]]

@@ -8670,34 +8670,34 @@ static mut MEMPROF: (*mut u8, usize) = (core::ptr::null_mut(), 0);
 /// `temen_opt::instrument::mem_hook_op`). Drift between the twins is pinned by
 /// `browser/tests/mem_profile.rs`, which compares this hook-fed model against a sink-fed one on
 /// the same guest, stats-for-stats.
-fn decode_mem_event(op: u32, args: &[i64]) -> Option<temen_interp::MemEvent> {
-    use temen_interp::MemEvent as E;
+fn decode_mem_event(op: u32, args: &[i64]) -> Option<temen_runtime::debug::MemEvent> {
     use temen_opt::instrument::mem_hook_op as k;
+    use temen_runtime::debug::MemEvent as E;
     let a = |i: usize| args.get(i).copied().map(|v| v as u64);
     Some(match (op, args.len()) {
         (k::LOAD, 2) => E::Load {
             addr: a(0)?,
-            width: args[1] as u32,
+            width: args[1] as u8,
         },
         (k::STORE, 2) => E::Store {
             addr: a(0)?,
-            width: args[1] as u32,
+            width: args[1] as u8,
         },
         (k::ATOMIC_LOAD, 2) => E::AtomicLoad {
             addr: a(0)?,
-            width: args[1] as u32,
+            width: args[1] as u8,
         },
         (k::ATOMIC_STORE, 2) => E::AtomicStore {
             addr: a(0)?,
-            width: args[1] as u32,
+            width: args[1] as u8,
         },
         (k::ATOMIC_RMW, 2) => E::AtomicRmw {
             addr: a(0)?,
-            width: args[1] as u32,
+            width: args[1] as u8,
         },
         (k::ATOMIC_CMPXCHG, 2) => E::AtomicCmpxchg {
             addr: a(0)?,
-            width: args[1] as u32,
+            width: args[1] as u8,
         },
         (k::COPY, 3) => E::Copy {
             dst: a(0)?,

@@ -34,7 +34,8 @@ block 1 (vi: i64, vacc: i64) {
   i64.store vaddr vsum
   vone = i64.const 1
   vnext = i64.sub vi vone
-  br_if vnext 1(vnext, vsum) 2(vsum)
+  vdone = i64.eqz vnext
+  br_if vdone 2(vsum) 1(vnext, vsum)
 }
 block 2 (vr: i64) {
   return vr

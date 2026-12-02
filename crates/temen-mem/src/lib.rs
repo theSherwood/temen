@@ -522,6 +522,16 @@ impl Region {
         }
     }
 
+    /// Returns `true` when `off` lies in an unallocated (guaranteed all-zero) chunk of a lazy
+    /// `Sparse` or `Paged` backing, allowing snapshotters to skip untouched zero pages in O(1).
+    pub fn is_unallocated_at(&self, off: u64) -> bool {
+        match self.backing() {
+            Backing::Sparse(p) => p.seg(off).is_none(),
+            Backing::Paged(p) => !p.lock().contains_key(&(off / p.page)),
+            Backing::Raw(_) | Backing::Foreign(_) => false,
+        }
+    }
+
     /// Copy `data` into `[off, off+data.len())` — the bulk slice-store, mirror of [`Region::read_into`].
     /// The mmap/shared backing does one `memcpy`; the `Paged` fallback locks its map once and writes
     /// page-aligned chunks (vs the per-byte [`Region::set_byte`]). Bytes past the region end are
@@ -1496,7 +1506,7 @@ mod sparse {
 
         /// The segment holding `off`, if it has been written.
         #[inline]
-        fn seg(&self, off: u64) -> Option<Shared> {
+        pub(super) fn seg(&self, off: u64) -> Option<Shared> {
             let s = off >> SEG_LOG2;
             let t = self.l1[(s >> L2_LOG2) as usize].load(Acquire);
             if t.is_null() {
