@@ -389,6 +389,7 @@ pub struct Runtime {
     wait_checks: Mutex<HashMap<WaitKey, WaitCheck>>,
     last_fault_addr: Mutex<Option<u64>>,
     notes: Mutex<Vec<String>>,
+    child_window: std::sync::OnceLock<crate::ChildWindowFactory>,
     #[cfg(not(target_family = "wasm"))]
     process_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
@@ -456,9 +457,18 @@ impl Runtime {
             wait_checks: Mutex::new(HashMap::new()),
             last_fault_addr: Mutex::new(None),
             notes: Mutex::new(Vec::new()),
+            child_window: std::sync::OnceLock::new(),
             #[cfg(not(target_family = "wasm"))]
             process_threads: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn set_child_window(&self, f: crate::ChildWindowFactory) {
+        let _ = self.child_window.set(f);
+    }
+
+    pub(crate) fn child_window(&self) -> Option<&crate::ChildWindowFactory> {
+        self.child_window.get()
     }
 
     pub(crate) fn has_domains(&self) -> bool {
@@ -4563,7 +4573,19 @@ pub(crate) fn prepare_exec_image(
                     .reserved_size_log2
                     .unwrap_or(size_log2)
                     .max(size_log2);
-                match BytecodeMem::new(size_log2, res_log2, &code.initial_data) {
+                let mem_res = match caller_world.runtime.child_window() {
+                    Some(make) => match make(size_log2) {
+                        Some(region) => BytecodeMem::new_over_region(
+                            region,
+                            size_log2,
+                            res_log2,
+                            &code.initial_data,
+                        ),
+                        None => Err(Trap::MemoryFault),
+                    },
+                    None => BytecodeMem::new(size_log2, res_log2, &code.initial_data),
+                };
+                match mem_res {
                     Ok(m) => {
                         if let Some(blob) = args_blob {
                             if m.write_bytes(temen_ir::module_args_base(), blob).is_err() {

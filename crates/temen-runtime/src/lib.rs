@@ -273,6 +273,12 @@ impl CapHandler for NoopCapHandler {
 /// personality its [`DomainControl`] before execution begins.
 pub type OnDomainCreated = Arc<dyn Fn(DomainId, DomainControl) + Send + Sync>;
 
+/// Factory minting a custom backing [`temen_mem::Region`] of `2^size_log2` initial bytes for each
+/// detached child window (e.g. `browser/`'s `child_window`, which gives each child a growable
+/// `WebAssembly.Memory` bounded by `temen_set_mem_grant`, `#1414 5d`). Returning `None` refuses
+/// the child spawn.
+pub type ChildWindowFactory = Arc<dyn Fn(u8) -> Option<Arc<temen_mem::Region>> + Send + Sync>;
+
 /// Configuration for running a compiled [`Engine`] module in a [`DomainWorld`].
 pub struct RunConfig {
     /// 3-dimension durable budget ceiling (`mem`, `fuel`, `tasks`) + D66 `lanes`.
@@ -297,6 +303,9 @@ pub struct RunConfig {
     /// Optional pre-allocated [`temen_mem::Region`] (e.g. `browser/` `Region::Foreign` or
     /// `Region::shared`) mounted directly as the backing window for `Engine::Bytecode`.
     pub external_region: Option<Arc<temen_mem::Region>>,
+    /// Optional factory minting a custom [`temen_mem::Region`] for each detached child window
+    /// (inherited by all descendant domains in the runtime).
+    pub child_window: Option<ChildWindowFactory>,
     /// Optional wall-clock deadline enforced via `DomainControl::kill()` on native targets.
     #[cfg(not(target_family = "wasm"))]
     pub deadline: Option<std::time::Duration>,
@@ -329,7 +338,7 @@ impl Default for RunConfig {
     fn default() -> RunConfig {
         RunConfig {
             limits: Limits::default(),
-            fuel_chunk: 65536,
+            fuel_chunk: 4096,
             quantum: 4096,
             mode: RunMode::Cooperative,
             memory_size_log2: None,
@@ -337,6 +346,7 @@ impl Default for RunConfig {
             init_mem: None,
             args_blob: None,
             external_region: None,
+            child_window: None,
             #[cfg(not(target_family = "wasm"))]
             deadline: None,
             hooks: Arc::new(NoopLifecycleHooks),

@@ -318,6 +318,9 @@ impl DomainWorld {
     /// Instantiate a fresh root [`DomainWorld`] for `engine` under `cfg`.
     pub fn new(engine: Engine, cfg: RunConfig) -> Result<Arc<DomainWorld>, Trap> {
         let runtime = Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake);
+        if let Some(f) = cfg.child_window.clone() {
+            runtime.set_child_window(f);
+        }
         let mut grants = Vec::with_capacity(cfg.initial_grants.len());
         for g in &cfg.initial_grants {
             let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg)?;
@@ -539,7 +542,21 @@ impl DomainWorld {
                     }
                     initial_mem_bytes = bytes;
                     let res_log2 = reserved_size_log2.unwrap_or(size_log2).max(size_log2);
-                    let mem_res = match external_region {
+                    let region = match external_region {
+                        Some(r) => Some(r),
+                        None if runtime.has_domains() => match runtime.child_window() {
+                            Some(make) => match make(size_log2) {
+                                Some(r) => Some(r),
+                                None => {
+                                    runtime.budgets.refund_mem(budget, bytes);
+                                    return Err(Trap::MemoryFault);
+                                }
+                            },
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    let mem_res = match region {
                         Some(region) => BytecodeMem::new_over_region(
                             region,
                             size_log2,
@@ -4461,6 +4478,9 @@ pub(crate) fn run_thawed_entry(
     };
     let mode = cfg.mode;
     let runtime = Runtime::new_with_budgets(budgets, mode, cfg.external_wake);
+    if let Some(f) = cfg.child_window.clone() {
+        runtime.set_child_window(f);
+    }
 
     // 1b. Reconstruct cut-internal `RuntimeSharedRegion`s and `PipeState`s once for the cut,
     //     bounding total region bytes against restoring `cfg.limits.mem` (Invariant 3 `#3100`).
@@ -5768,5 +5788,57 @@ mod tests {
         );
         // 5. Only the *second* join observes `Spent` (-EBADF).
         assert_eq!(world.lookup_thread_join(handle), ThreadJoinLookup::Spent);
+    }
+
+    #[test]
+    fn growable_region_enforces_mem_grant_and_grows_within_budget() {
+        let map_at = |at: u64, mem_limit: u64| -> i64 {
+            let src = format!(
+                "memory 16\n\
+                 data ro 40960 \"memory\"\n\
+                 func () -> (i64) {{\n\
+                 block 0 () {{\n\
+                   vnp = i64.const 40960\n\
+                   vnl = i64.const 6\n\
+                   vas = self.resolve vnp vnl\n\
+                   voff = i64.const {at}\n\
+                   vlen = i64.const 16384\n\
+                   vprot = i32.const 3\n\
+                   vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)\n\
+                   return vr\n\
+                 }}\n\
+                 }}\n"
+            );
+            let m = temen_text::parse_module(&src).unwrap();
+            let eng = compile_bytecode(&m).unwrap();
+            let reg = Arc::new(
+                temen_mem::Region::growable(1 << 16, temen_mem::host_page_size()).unwrap(),
+            );
+            let cfg = RunConfig {
+                limits: temen_kernel::Limits {
+                    mem: mem_limit,
+                    ..temen_kernel::Limits::default()
+                },
+                reserved_size_log2: Some(30),
+                external_region: Some(reg),
+                initial_grants: vec![crate::InitialGrant {
+                    name: "memory".to_string(),
+                    kind: crate::GrantKind::AddressSpace {
+                        base: 0,
+                        size: 1 << 30,
+                    },
+                }],
+                ..RunConfig::default()
+            };
+            let out = crate::run(eng, 0, &[], cfg);
+            match out.exit {
+                ContextExit::Returned(v) => v[0],
+                other => panic!("unexpected exit: {other:?}"),
+            }
+        };
+        // Mapping 16 KiB at 100 MiB on a flat growable region requires ~100 MiB -> refused (-ENOMEM) under 64 MiB grant.
+        assert_eq!(map_at(100 << 20, 64 << 20), -12);
+        // Mapping 16 KiB at 1 MiB under a 64 MiB grant succeeds and grows the flat backing.
+        assert_eq!(map_at(1 << 20, 64 << 20), 0);
     }
 }

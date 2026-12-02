@@ -1885,6 +1885,24 @@ pub(crate) fn run_host() -> Host {
     host
 }
 
+/// A browser run's base [`temen_runtime::RunConfig`]: cooperative mode, the embedder's `mem` grant
+/// ([`temen_set_mem_grant`]), and on the threads build each detached child's window in a
+/// `WebAssembly.Memory` of its own ([`child_window`], `#1414 5d`). The `temen-runtime` twin of
+/// [`run_host`].
+pub(crate) fn run_config(fuel: u64) -> temen_runtime::RunConfig {
+    temen_runtime::RunConfig {
+        limits: temen_kernel::Limits {
+            fuel,
+            mem: mem_grant(),
+            ..temen_kernel::Limits::default()
+        },
+        mode: temen_runtime::RunMode::Cooperative,
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        child_window: Some(std::sync::Arc::new(child_window)),
+        ..temen_runtime::RunConfig::default()
+    }
+}
+
 /// A detached child's window in a browser, on either executor (#1414 B6-3c, 5d): a
 /// `WebAssembly.Memory` of its own ([`WindowHeader`], then the window, growable to the run's grant),
 /// minted in the spawner's agent. On the parallel driver it is handed to each Worker that runs one
@@ -3807,18 +3825,13 @@ fn grant_onramp_caps_runtime(
     }
 
     let mut cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: DEFAULT_FUEL,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         caps: std::sync::Arc::new(router),
         initial_grants: grants,
         grant_aliases,
         reserved_size_log2: m
             .memory
             .map(|mc| temen_ir::window_reserved_log2(mc.size_log2)),
-        ..temen_runtime::RunConfig::default()
+        ..run_config(DEFAULT_FUEL)
     };
     pb.attach_domain_control(&mut cfg);
 
@@ -4038,13 +4051,8 @@ pub fn onramp_posix_exec(m: &temen_ir::Module, stdin: &[u8]) -> PbOutcome {
         }
     }
     let mut cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: DEFAULT_FUEL,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         import_slot_rules: rules,
-        ..temen_runtime::RunConfig::default()
+        ..run_config(DEFAULT_FUEL)
     };
     posix.configure_run(&mut cfg);
     let out = temen_runtime::run(eng, 0, &[], cfg);
@@ -4354,16 +4362,11 @@ fn posix_runtime_build(
         });
     }
     let mut cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: DEFAULT_FUEL,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         initial_grants,
         grant_aliases: vec![("addrspace".to_string(), "memory".to_string())],
         reserved_size_log2: Some(BASH_RESERVED_LOG2),
         args_blob: Some(args_blob),
-        ..temen_runtime::RunConfig::default()
+        ..run_config(DEFAULT_FUEL)
     };
     posix.configure_run(&mut cfg);
     if let Err(missing) = temen_runtime::validate_imports(eng, &cfg) {
@@ -4644,14 +4647,9 @@ pub fn posix_shell_exec_with(
         posix.register_command(n, *h, *wl);
     }
     let mut cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: 200_000_000,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         caps: stream_cap,
         initial_grants,
-        ..temen_runtime::RunConfig::default()
+        ..run_config(200_000_000)
     };
     posix.configure_run(&mut cfg);
     let out = temen_runtime::run(eng, 0, &[], cfg);
@@ -4858,17 +4856,12 @@ fn pg_runtime_setup(
         });
     }
     let mut cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: DEFAULT_FUEL,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         caps: std::sync::Arc::new(router),
         initial_grants,
         grant_aliases: vec![("addrspace".to_string(), "memory".to_string())],
         reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
         args_blob: Some(pg_args_blob(argv)),
-        ..temen_runtime::RunConfig::default()
+        ..run_config(DEFAULT_FUEL)
     };
     pb.attach_domain_control(&mut cfg);
     if let Err(missing) = temen_runtime::validate_imports(eng, &cfg) {
