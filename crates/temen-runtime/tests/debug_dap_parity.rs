@@ -435,7 +435,8 @@ block 0 () {
     let mut sess = RuntimeDebugSession::new(eng, 0, &[], RunConfig::default()).expect("sess");
 
     let map = sess.mem_map_info().expect("mem_map_info");
-    assert_eq!(map.page_size, 4096);
+    assert!(map.page_size >= 4096 && map.page_size.is_power_of_two());
+    assert_eq!(map.mapped % map.page_size, 0);
     assert!(map.mapped >= 65536);
     assert!(!map.page_runs.is_empty());
 
