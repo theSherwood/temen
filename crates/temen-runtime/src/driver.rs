@@ -31,6 +31,16 @@ use temen_kernel::{
     FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_OK, WAIT_TIMED_OUT,
 };
 
+/// One symbolized source frame captured at a guest trap (`-g` debug info, §5 W3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrapFrameLoc {
+    pub func: u32,
+    pub func_name: Option<String>,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+}
+
 /// Result of running a domain entry to completion (or freezing into a durable snapshot).
 pub struct RunOutput {
     pub exit: ContextExit,
@@ -39,6 +49,9 @@ pub struct RunOutput {
     /// Canonical `temen-snapshot` `FORMAT_VERSION = 56` bytes when the domain unwound for a
     /// `temen-durable` freeze (`#3203`).
     pub snapshot: Option<Vec<u8>>,
+    /// Symbolized guest source backtrace (innermost frame first) when the domain trapped and
+    /// carried `-g` debug info (§5 W3). Empty on normal return/exit or without `-g`.
+    pub trap_backtrace: Vec<TrapFrameLoc>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -219,6 +232,10 @@ pub struct DomainWorld {
     pub(crate) detached_children: Mutex<Vec<Arc<DomainWorld>>>,
     pub(crate) fork_twins: Mutex<Vec<(i32, Arc<DomainWorld>)>>,
     pub(crate) captured_snapshot: Mutex<Option<Vec<u8>>>,
+    pub(crate) trap_backtrace: Mutex<Vec<TrapFrameLoc>>,
+    /// Bytes of private anonymous pages currently charged to `Budget.mem` above `initial_mem_bytes`
+    /// (serialized with `AddressSpace` `map`/`unmap`/`protect` ops).
+    pub(crate) grown_mem_bytes: Mutex<u64>,
     /// Packed `(live_carriers: u32) << 32 | (untimed_blocked_carriers: u32)` for linearizable
     /// parallel deadlock detection (#1639 / #3214). Packing both counters in one `AtomicU64` lets
     /// `WaitSlot::attach_untimed_carrier` (`fetch_add(1)`) and `leave_spawned_carrier`
@@ -244,11 +261,13 @@ impl DomainWorld {
         let on_created = cfg.on_domain_created.clone();
         let init_mem = cfg.init_mem;
         let args_blob = cfg.args_blob;
+        let grant_aliases = cfg.grant_aliases;
+        let import_slot_rules = cfg.import_slot_rules;
         #[cfg(not(target_family = "wasm"))]
         let has_deadline = cfg.deadline.is_some_and(|d| !d.is_zero());
         #[cfg(target_family = "wasm")]
         let has_deadline = false;
-        let world = Self::new_in_runtime_with_region(
+        let world = Self::new_in_runtime_full(
             runtime,
             engine,
             BudgetId::ROOT,
@@ -261,6 +280,8 @@ impl DomainWorld {
             cfg.hooks,
             cfg.caps,
             grants,
+            &grant_aliases,
+            &import_slot_rules,
         )?;
         world.has_deadline.store(has_deadline, Ordering::Relaxed);
         if let Some(mem) = world.guest_mem_arc() {
@@ -370,6 +391,41 @@ impl DomainWorld {
         caps: Arc<dyn CapHandler>,
         grants: Vec<(String, CapEntry)>,
     ) -> Result<Arc<DomainWorld>, Trap> {
+        Self::new_in_runtime_full(
+            runtime,
+            engine,
+            budget,
+            size_override,
+            fuel_chunk,
+            quantum,
+            reserved_size_log2,
+            module_digest,
+            external_region,
+            hooks,
+            caps,
+            grants,
+            &[],
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_in_runtime_full(
+        runtime: Arc<Runtime>,
+        engine: Engine,
+        budget: BudgetId,
+        size_override: Option<u8>,
+        fuel_chunk: u64,
+        quantum: u32,
+        reserved_size_log2: Option<u8>,
+        module_digest: Option<[u8; 32]>,
+        external_region: Option<Arc<temen_mem::Region>>,
+        hooks: Arc<dyn LifecycleHooks>,
+        caps: Arc<dyn CapHandler>,
+        grants: Vec<(String, CapEntry)>,
+        grant_aliases: &[(String, String)],
+        import_slot_rules: &[Option<crate::ImportSlotRule>],
+    ) -> Result<Arc<DomainWorld>, Trap> {
         let metered = runtime
             .budgets
             .remaining(budget)
@@ -383,7 +439,12 @@ impl DomainWorld {
                 .insert(entry, Some(&name))
                 .map_err(|_| Trap::CapFault)?;
         }
-        if !caps.handles_external_powerbox() && powerbox.bind_imports(&engine).is_err() {
+        powerbox.apply_aliases(grant_aliases);
+        if !caps.handles_external_powerbox()
+            && powerbox
+                .bind_imports_with_rules(&engine, import_slot_rules)
+                .is_err()
+        {
             return Err(Trap::CapFault);
         }
 
@@ -514,6 +575,8 @@ impl DomainWorld {
             detached_children: Mutex::new(Vec::new()),
             fork_twins: Mutex::new(Vec::new()),
             captured_snapshot: Mutex::new(None),
+            trap_backtrace: Mutex::new(Vec::new()),
+            grown_mem_bytes: Mutex::new(0),
             carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
             has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -596,6 +659,8 @@ impl DomainWorld {
             detached_children: Mutex::new(Vec::new()),
             fork_twins: Mutex::new(Vec::new()),
             captured_snapshot: Mutex::new(None),
+            trap_backtrace: Mutex::new(Vec::new()),
+            grown_mem_bytes: Mutex::new(0),
             carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
             has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -605,6 +670,56 @@ impl DomainWorld {
             mem.set_shadow_arena(Some(shadow));
         }
         world
+    }
+
+    /// Record the first trap's symbolized backtrace for this domain (`-g` debug info, §5 W3).
+    pub(crate) fn record_trap_backtrace(&self, frames: Vec<TrapFrameLoc>) {
+        if frames.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .trap_backtrace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            *guard = frames;
+        }
+    }
+
+    /// Take any recorded trap backtrace for [`RunOutput`].
+    pub(crate) fn take_trap_backtrace(&self) -> Vec<TrapFrameLoc> {
+        std::mem::take(
+            &mut *self
+                .trap_backtrace
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Symbolize `exec`'s call stack into [`TrapFrameLoc`] frames when `code` carries `-g` debug info.
+    pub(crate) fn record_bytecode_trap_backtrace(&self, code: &Code, exec: &ExecState) {
+        let Some(di) = code.debug_info.as_deref() else {
+            return;
+        };
+        let pcs = exec.frames_ir(code);
+        let mut frames = Vec::with_capacity(pcs.len());
+        for pc in pcs {
+            if let Some((file, line, col)) = temen_bytecode::debug::source_loc(di, pc) {
+                let func_name = di
+                    .func_names
+                    .iter()
+                    .find(|fn_info| fn_info.func == pc.func)
+                    .map(|fn_info| fn_info.name.clone());
+                frames.push(TrapFrameLoc {
+                    func: pc.func,
+                    func_name,
+                    file: file.to_string(),
+                    line,
+                    col,
+                });
+            }
+        }
+        self.record_trap_backtrace(frames);
     }
 
     /// Return this domain's mutable [`BytecodeFnTable`] if §22 Guest-JIT dispatch slots were
@@ -1107,9 +1222,15 @@ impl DomainWorld {
             self.domain.configure_shadow(Some(sh));
             self.init_durable_window();
         }
-        if old_bytes > new_bytes {
-            self.budgets
-                .refund_mem(self.domain.budget, old_bytes - new_bytes);
+        let old_grown = std::mem::take(
+            &mut *self
+                .grown_mem_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let refund = old_grown.saturating_add(old_bytes.saturating_sub(new_bytes));
+        if refund > 0 {
+            self.budgets.refund_mem(self.domain.budget, refund);
         }
         self.fibers
             .lock()
@@ -1162,7 +1283,13 @@ impl DomainWorld {
         }
         if !self.cleaned.swap(true, Ordering::AcqRel) {
             self.runtime.unregister_domain(self.domain.id);
-            let mem_bytes = self.image().initial_mem_bytes;
+            let grown = std::mem::take(
+                &mut *self
+                    .grown_mem_bytes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let mem_bytes = self.image().initial_mem_bytes.saturating_add(grown);
             self.budgets.refund_mem(self.domain.budget, mem_bytes);
             self.budgets.refund_tasks(self.domain.budget, 1);
         }
@@ -1724,6 +1851,9 @@ fn step_carrier_once(
 
         match s {
             Step::Finished(exit) => {
+                if matches!(exit, ContextExit::Trapped(_)) {
+                    world.record_bytecode_trap_backtrace(code, &task.exec);
+                }
                 if let Some(active) = task.fiber_stack.pop() {
                     // A running GuestFiber finished!
                     if exit.is_domain_terminal() {
@@ -3696,9 +3826,10 @@ pub(crate) fn spawn_child_domain(
 ) {
     let img = child.image();
     let entry_func = img.engine.child_entry_func();
+    let entry_args = vec![0i64; img.engine.func_num_params(entry_func)];
     match &img.engine {
         Engine::Bytecode(code) => {
-            let child_exec = match ExecState::new_entry(code, entry_func, &[]) {
+            let child_exec = match ExecState::new_entry(code, entry_func, &entry_args) {
                 Ok(e) => e,
                 Err(t) => {
                     child.finish_domain(ContextExit::Trapped(t));
@@ -3738,7 +3869,7 @@ pub(crate) fn spawn_child_domain(
         Engine::Cranelift(_) => {
             let jh = std::thread::spawn(move || {
                 let _lane = lane_guard;
-                let _ = crate::cranelift::run_cranelift_entry(&child, entry_func, &[]);
+                let _ = crate::cranelift::run_cranelift_entry(&child, entry_func, &entry_args);
             });
             parent
                 .os_threads
@@ -3901,6 +4032,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                 fuel_used: 0,
                 memory: None,
                 snapshot: None,
+                trap_backtrace: Vec::new(),
             };
         }
     };
@@ -3918,6 +4050,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                 fuel_used: 0,
                 memory: world.guest_mem_arc(),
                 snapshot: None,
+                trap_backtrace: Vec::new(),
             };
         }
     };
@@ -3934,6 +4067,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                         fuel_used: 0,
                         memory: world.guest_mem_arc(),
                         snapshot: None,
+                        trap_backtrace: Vec::new(),
                     };
                 }
             };
@@ -3991,6 +4125,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
         fuel_used,
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
+        trap_backtrace: world.take_trap_backtrace(),
     }
 }
 
@@ -4713,6 +4848,7 @@ pub(crate) fn run_thawed_entry(
         fuel_used,
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
+        trap_backtrace: world.take_trap_backtrace(),
     })
 }
 
@@ -4758,6 +4894,7 @@ impl DomainSession {
                 fuel_used: self.fuel_used(),
                 memory: self.world.guest_mem_arc(),
                 snapshot: None,
+                trap_backtrace: Vec::new(),
             };
         }
 
@@ -4775,6 +4912,7 @@ impl DomainSession {
                     fuel_used: self.fuel_used(),
                     memory: self.world.guest_mem_arc(),
                     snapshot: None,
+                    trap_backtrace: Vec::new(),
                 };
             }
         };
@@ -4792,6 +4930,7 @@ impl DomainSession {
                             fuel_used: self.fuel_used(),
                             memory: self.world.guest_mem_arc(),
                             snapshot: None,
+                            trap_backtrace: Vec::new(),
                         };
                     }
                 };
@@ -4832,6 +4971,7 @@ impl DomainSession {
             fuel_used: self.fuel_used(),
             memory: self.world.guest_mem_arc(),
             snapshot: self.world.take_captured_snapshot(),
+            trap_backtrace: self.world.take_trap_backtrace(),
         }
     }
 
@@ -5274,6 +5414,7 @@ impl CoopPump {
             fuel_used,
             memory: self.root_world.guest_mem_arc(),
             snapshot: self.root_world.take_captured_snapshot(),
+            trap_backtrace: self.root_world.take_trap_backtrace(),
         }
     }
 }

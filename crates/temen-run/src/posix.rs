@@ -53,7 +53,7 @@ fn posix_cap_inner(
     // the #972 exec-remap hook, and the #801 op vtable (so an exec'd image's `__px_*` manifest
     // binds through the coverage walk).
     let p = posix.clone();
-    let cap = HostCap::custom(temen_interp::cap_id::HOST_PROC, 0, move |h, _win| {
+    let mut cap = HostCap::custom(temen_interp::cap_id::HOST_PROC, 0, move |h, _win| {
         p.bind(&h.own_node()); // #2306 — the domain it is granted to pays for its state
         let (f, state) = make();
         let handle = h.grant_host_proc(
@@ -73,6 +73,10 @@ fn posix_cap_inner(
             h.arm_external_wake();
         }
         handle
+    });
+    cap.runtime_grant = Some(crate::runtime_bridge::RuntimeGrant::Posix {
+        posix: posix.clone(),
+        terminal,
     });
     (cap, posix)
 }

@@ -10124,14 +10124,14 @@ struct Lower<'a> {
 /// (MSVC has no `__builtin_frame_address`, but the passed `fp` + `_ReturnAddress` sidestep it).
 /// `None` on a target with no trap runtime.
 #[cfg(any(unix, windows))]
-fn trap_capture_addr() -> Option<*const ()> {
+pub(crate) fn trap_capture_addr() -> Option<*const ()> {
     extern "C" {
         fn temen_capture_explicit_trap(fp: usize);
     }
     Some(temen_capture_explicit_trap as unsafe extern "C" fn(usize) as *const ())
 }
 #[cfg(not(any(unix, windows)))]
-fn trap_capture_addr() -> Option<*const ()> {
+pub(crate) fn trap_capture_addr() -> Option<*const ()> {
     None
 }
 

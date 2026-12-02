@@ -3947,20 +3947,24 @@ fn a_trap_backtrace_on_the_kernel_route_names_the_oracles_origin() {
     }
 }
 
-/// #2958 slice 6 — an embedder's JIT run (`jit_run`) folds the kernel route's backtrace into its
-/// error as it does today's: a worker's trap names `t.c:70`. The run asserts its route.
+/// #2958 slice 6 / Stage 3b-1 (`#3191`) — an embedder's JIT run (`Instance::run_with_caps_and_host`)
+/// now executes on `temen-runtime` (`Engine::Cranelift`) and folds its `-g` backtrace into its
+/// error: a worker's trap names `t.c:70`.
 #[test]
 fn a_jit_runs_trap_message_carries_the_kernel_routes_backtrace() {
-    let msg = bounded("the kernel route", || {
+    let msg = bounded("the temen-runtime route", || {
         let inst = temen_run::instantiate(div0("worker", true)).expect("instantiate");
-        let before = jit_kernel::kernel_runs();
+        let before = temen_run::runtime_cutover_count();
         let ran = inst.run_with_caps_and_host(
             temen_run::Backend::Jit,
             &temen_run::RunConfig::default(),
             &[],
             None,
         );
-        assert_eq!(jit_kernel::kernel_runs() - before, 1, "the kernel route");
+        assert!(
+            temen_run::runtime_cutover_count() > before,
+            "Instance::run_with_caps_and_host(Backend::Jit) must execute on temen-runtime"
+        );
         match ran {
             Ok(_) => panic!("the worker traps"),
             Err(e) => e,

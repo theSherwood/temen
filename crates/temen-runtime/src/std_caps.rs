@@ -219,6 +219,11 @@ impl StdPowerbox {
             .clone()
     }
 
+    /// Take and clear captured `stdout` bytes.
+    pub fn take_stdout(&self) -> Vec<u8> {
+        std::mem::take(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()).stdout)
+    }
+
     /// Return a copy of captured `stderr` bytes.
     pub fn stderr(&self) -> Vec<u8> {
         self.state
@@ -228,12 +233,30 @@ impl StdPowerbox {
             .clone()
     }
 
+    /// Take and clear captured `stderr` bytes.
+    pub fn take_stderr(&self) -> Vec<u8> {
+        std::mem::take(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()).stderr)
+    }
+
     /// Return the guest exit code if `Exit.exit(code)` was invoked.
     pub fn exit_code(&self) -> Option<i32> {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .exit_code
+    }
+
+    /// Wire `DomainControl` capture into `cfg.on_domain_created` (chaining any existing callback)
+    /// so `Exit.exit(code)` ends the domain cleanly.
+    pub fn attach_domain_control(self: &Arc<Self>, cfg: &mut RunConfig) {
+        let prev_cb = cfg.on_domain_created.take();
+        let me_cb = Arc::clone(self);
+        cfg.on_domain_created = Some(Arc::new(move |id, ctl| {
+            me_cb.state.lock().unwrap_or_else(|e| e.into_inner()).ctl = Some(ctl.clone());
+            if let Some(ref prev) = prev_cb {
+                prev(id, ctl);
+            }
+        }));
     }
 
     /// Wire the standard §3e capability grants (`stdin`, `stdout`, `stderr`, `exit`, `clock`,
@@ -279,14 +302,7 @@ impl StdPowerbox {
         router.with_fallback(prev_caps);
         cfg.caps = Arc::new(router);
 
-        let prev_cb = cfg.on_domain_created.take();
-        let me_cb = Arc::clone(self);
-        cfg.on_domain_created = Some(Arc::new(move |id, ctl| {
-            me_cb.state.lock().unwrap_or_else(|e| e.into_inner()).ctl = Some(ctl.clone());
-            if let Some(ref prev) = prev_cb {
-                prev(id, ctl);
-            }
-        }));
+        self.attach_domain_control(cfg);
     }
 
     fn read_clock_ns(&self) -> i64 {

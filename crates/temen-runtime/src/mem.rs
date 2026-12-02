@@ -559,6 +559,51 @@ impl GuestMem for BytecodeMem {
         Ok(())
     }
 
+    fn tail_anon_bytes(&self, declared: u64) -> u64 {
+        let page = self.page_size;
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let first_tail = declared.div_ceil(page) as usize;
+        if first_tail >= st.prots.len() {
+            return 0;
+        }
+        let mut pages = 0u64;
+        for (pg, &prot) in st.prots.iter().enumerate().skip(first_tail) {
+            if prot != PageProt::None && !st.backed.contains_key(&(pg as u64)) {
+                pages += 1;
+            }
+        }
+        pages * page
+    }
+
+    fn tail_unheld_bytes(&self, declared: u64, offset: u64, len: u64) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        let page = self.page_size;
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let Ok((first, last, _)) =
+            validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)
+        else {
+            return 0;
+        };
+        let first_tail = declared.div_ceil(page);
+        let start = first.max(first_tail);
+        if start > last {
+            return 0;
+        }
+        let mut pages = 0u64;
+        for pg in start..=last {
+            if st.backed.contains_key(&pg) {
+                continue;
+            }
+            let prot = st.prots.get(pg as usize).copied().unwrap_or(PageProt::None);
+            if prot == PageProt::None {
+                pages += 1;
+            }
+        }
+        pages * page
+    }
+
     fn protect_range(&self, offset: u64, len: u64, prot: PageProt) -> Result<(), i64> {
         let page = self.page_size;
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());

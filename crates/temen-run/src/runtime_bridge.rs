@@ -1,26 +1,36 @@
-//! Stage 2e embedder cutover bridge (`#3204`): routes `temen-run` execution onto `temen-runtime`
-//! (`Engine::Bytecode` cooperative/parallel and `Engine::Cranelift`).
+//! Stage 3b-1 native `temen-runtime` embedder driver (`#3191`): routes `temen-run` execution
+//! (`run_kernel`, `run_powerbox*`, `PowerboxProgram`, `Instance::run*`, `Session` / `DiffSession`)
+//! directly onto `temen-runtime`'s native `Powerbox`, `StdPowerbox`, `CapRouter`, `DomainSession`,
+//! `Engine::Bytecode` (Cooperative & Parallel), and `Engine::Cranelift`.
 //!
-//! Pure safe Rust (`unsafe` is never needed here). Adapts `temen_interp::Host` + `temen_kernel::GuestMem`
-//! so every `HostCap` (`fs`, `exec`, `temen-capi` callbacks, `MemHooks`, custom `HostProc`s, §3e
-//! streams/exit/clock, `call.import`) executes through `temen-runtime` while preserving 100%
-//! behavioral parity with legacy callers until Stage 3 removes `temen-interp::Host`.
+//! Pure safe Rust (`unsafe` is never needed here). Built-in capabilities (`Stream`, `Exit`,
+//! `Clock`, `AddressSpace`, `SharedRegion`, `Budget`, `Instantiator`, `ModuleLoader`, `Module`,
+//! `FreezeAuthority`, `Blocking`, §22 `Jit`/`JitCode` + `vm_jit_*`, `CAP_SELF`, `PureOffer`,
+//! `AnimatedOffer`, `Template`/`ImportAttach`, grouped `HostVtable`, and `temen-posix`) execute
+//! natively inside `temen-runtime`. Only external `HostProc` callbacks (`mem_fs`, `host_fs`,
+//! `exec`, `temen-capi` callbacks) ride a thin `ExternalProcAdapter: CapHandler` until Stage 3b-2
+//! moves those crates off `temen_interp::HostProc`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use temen_interp::{Host, Value};
-use temen_ir::{cap_id, Inst, Module, ValType};
+use temen_interp::{Host, HostProc, RootWindow, Value};
+use temen_ir::{cap_id, Module, ValType};
 use temen_kernel::{
-    CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, Limits as KernelLimits,
-    PageProt, Trap as KernelTrap,
+    CapOutcome, ContextExit, ContextId, DomainId, GuestMem, Limits as KernelLimits, PageProt,
+    Trap as KernelTrap,
+};
+use temen_runtime::std_caps::{
+    STD_HANDLE_EXIT, STD_HANDLE_STDERR, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
 };
 use temen_runtime::{
-    compile_bytecode, compile_cranelift, run as runtime_run, CapHandler, DomainSession, Engine,
-    RunConfig as RuntimeConfig, RunMode,
+    compile_bytecode, compile_cranelift, run as runtime_run, CapHandler, CapRouter, DomainSession,
+    Engine, GrantKind, ImportSlotRule, InitialGrant, JitGrantConfig, OfferPolicy,
+    RunConfig as RuntimeConfig, RunMode, StdPowerbox, TrapFrameLoc,
 };
 
-use crate::{Backend, Limits, Outcome};
+use crate::{Backend, HostCap, Instance, Limits, Outcome, Run, RunConfig};
 
 /// Monotonic diagnostic counter incremented each time `temen-run` executes on `temen-runtime`.
 /// Used by `tests/runtime_cutover.rs` to assert cutover paths actually run on `temen-runtime`.
@@ -35,7 +45,60 @@ fn note_cutover() {
     RUNTIME_CUTOVER_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Safe adapter from `temen_kernel::GuestMem` to `temen_interp::GuestMem`.
+pub(crate) type IfaceGrantFn = Arc<dyn Fn(&mut Host, u64) -> i32 + Send + Sync>;
+pub(crate) type ExternalProcFactory = Arc<dyn Fn() -> HostProc + Send + Sync>;
+
+/// Native `temen-runtime` grant descriptor attached to built-in [`HostCap`] constructors so
+/// `temen-run` constructs a real `temen-runtime::Powerbox` without instantiating `temen_interp::Host`.
+#[derive(Clone)]
+pub(crate) enum RuntimeGrant {
+    /// Built-in §3e capability served by [`StdPowerbox`].
+    Std {
+        type_id: u32,
+        inner_handle: i32,
+        op: u32,
+    },
+    /// Whole-window `AddressSpace` capability (`HostCap::memory(op)`).
+    AddressSpace { op: u32 },
+    /// Child `Budget` split from root with `mem` byte ceiling (`HostCap::detached_budget`).
+    DetachedBudget { mem: u64 },
+    /// Stateless pure guest offer (`HostCap::offer_func`).
+    PureOffer {
+        provider: Arc<Module>,
+        export_idx: u32,
+        op: u32,
+    },
+    /// Stateful animated guest offer (`HostCap::offer_proc` / `offer_proc_threaded`).
+    AnimatedOffer {
+        provider: Arc<Module>,
+        export_idx: u32,
+        op: u32,
+        policy: Option<OfferPolicy>,
+    },
+    /// Empty `rebindable` import template (`HostCap::template`).
+    Template { type_id: u32, op: u32 },
+    /// Grouped host-native interface provider (`HostCap::iface`).
+    Iface {
+        shape: Arc<Vec<(String, temen_ir::FuncType)>>,
+        grant: IfaceGrantFn,
+    },
+    /// External `HostProc` callback (`mem_fs`, `host_fs`, `exec`, `net_cap`, `temen-capi`
+    /// callbacks) routed through a thin `CapHandler` (NOT `handles_external_powerbox()`).
+    ExternalProc {
+        op: u32,
+        make: ExternalProcFactory,
+        /// Non-`None` for `SharedHostProc` so multiple import names share one powerbox handle.
+        shared_key: Option<usize>,
+    },
+    /// Native `temen-posix` personality (`posix_cap` / `posix_cap_terminal`).
+    Posix {
+        posix: temen_posix::Posix,
+        terminal: bool,
+    },
+}
+
+/// Safe adapter from `temen_kernel::GuestMem` to `temen_interp::GuestMem` for external `HostProc`s
+/// until Stage 3b-2 migrates `temen-fs`/`temen-exec`/`temen-capi` onto `temen_kernel::GuestMem`.
 struct KernelMemAdapter<'a>(&'a dyn GuestMem);
 
 fn decode_prot(prot: i32) -> Option<PageProt> {
@@ -123,153 +186,150 @@ fn map_interp_trap(t: temen_interp::Trap) -> KernelTrap {
     }
 }
 
-/// Bridges `temen_interp::Host` into `temen_runtime::CapHandler` so `temen-run`'s existing
-/// `HostCap` ecosystem (`fs`, `exec`, `temen-capi` callbacks, `MemHooks`, custom `HostProc`s,
-/// §3e streams/exit/clock, `call.import`) executes natively on `temen-runtime`.
-pub(crate) struct RuntimeHostBridge {
-    host: Arc<Mutex<Host>>,
-    ctl: Mutex<Option<Arc<DomainControl>>>,
+/// Thin `CapHandler` wrapping one external `HostProc` callback (`mem_fs`, `host_fs`, `exec`,
+/// `net_cap`, `temen-capi` callbacks). Does NOT hijack the powerbox (`handles_external_powerbox`
+/// stays `false`).
+struct ExternalProcAdapter {
+    proc_fn: Mutex<HostProc>,
 }
 
-impl RuntimeHostBridge {
-    fn new(host: Arc<Mutex<Host>>) -> Arc<Self> {
-        Arc::new(Self {
-            host,
-            ctl: Mutex::new(None),
-        })
-    }
-
-    fn attach_domain(self: &Arc<Self>, cfg: &mut RuntimeConfig) {
-        let bridge = Arc::clone(self);
-        cfg.on_domain_created = Some(Arc::new(move |_id, ctl| {
-            *bridge.ctl.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(ctl));
-        }));
-    }
-}
-
-impl CapHandler for RuntimeHostBridge {
-    fn handles_external_powerbox(&self) -> bool {
-        true
-    }
-
+impl CapHandler for ExternalProcAdapter {
     fn call(
         &self,
         _domain: DomainId,
         _ctx: ContextId,
-        handle: i32,
-        type_id: u32,
+        _handle: i32,
+        _type_id: u32,
         op: u32,
         args: &[i64],
         mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
-        let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = self.proc_fn.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = [0i64; 8];
         let mut adapter = mem.map(KernelMemAdapter);
         let mem_arg: Option<&mut dyn temen_interp::GuestMem> = adapter
             .as_mut()
             .map(|a| a as &mut dyn temen_interp::GuestMem);
-        match host.cap_dispatch_slots_deferring(
-            type_id, op, handle, args, &mut out, mem_arg, None, None, None,
-        ) {
+        match (f)(op, args, &mut out, mem_arg, None) {
             Ok(()) => CapOutcome::Ready(out.to_vec()),
-            Err(temen_interp::Trap::Exit(code)) => {
-                drop(host);
-                let ctl = self.ctl.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if let Some(ctl) = ctl {
-                    ctl.end(ContextExit::Exited(code));
-                }
-                CapOutcome::Trap(KernelTrap::Killed)
-            }
             Err(t) => CapOutcome::Trap(map_interp_trap(t)),
         }
     }
 }
 
-/// Whether `m` uses legacy `temen-interp::Host`-coupled features not yet migrated off `Host`
-/// (remains on legacy path until Stage 3 deletes `temen-interp::Host`).
-fn module_uses_legacy_host_features(m: &Module) -> bool {
-    if !m.impl_exports.is_empty() || m.debug_info.is_some() {
-        return true;
-    }
-    if m.memory.is_some_and(|mem| mem.shadow.is_some()) {
-        return true;
-    }
-    for imp in &m.imports {
-        if matches!(
-            imp.name.as_str(),
-            "vm_map"
-                | "vm_unmap"
-                | "vm_protect"
-                | "vm_page_size"
-                | "vm_jit_compile"
-                | "vm_jit_compile_linked"
-                | "vm_jit_invoke2"
-                | "vm_jit_release"
-                | "vm_jit_install"
-                | "vm_jit_uninstall"
-                | "vm_jit_unit_info"
-        ) {
-            return true;
-        }
-    }
-    for f in &m.funcs {
-        for b in &f.blocks {
-            for inst in &b.insts {
-                match inst {
-                    Inst::ExportHandle { .. }
-                    | Inst::ImportAttach { .. }
-                    | Inst::CallImportDyn { .. } => return true,
-                    Inst::CapCall(c) => match c.type_id {
-                        cap_id::JIT
-                        | cap_id::JIT_CODE
-                        | cap_id::INSTANTIATOR
-                        | cap_id::MODULE_LOADER
-                        | cap_id::MODULE
-                        | cap_id::SHARED_REGION
-                        | cap_id::BUDGET
-                        | cap_id::ADDRESS_SPACE
-                        | cap_id::BLOCKING
-                        | cap_id::FREEZE_AUTHORITY => return true,
-                        temen_ir::CAP_SELF_TYPE_ID
-                            if !matches!(c.op, 0 | 1 | 2 | 3 | 4 | 5 | 13 | 17 | 18 | 19) =>
-                        {
-                            return true;
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-            }
-        }
-    }
-    false
+/// Thin `CapHandler` backing one `HostCap::iface` grouped host-native provider on a small isolated
+/// `Host` instance.
+struct IfaceHostAdapter {
+    host: Mutex<Host>,
+    host_handle: i32,
 }
 
-/// Whether a run of `m` under `host` and `limits` routes onto `temen-runtime`.
-pub(crate) fn can_route_to_runtime(
-    m: &Module,
-    host: &Host,
-    limits: &Limits,
-    has_offers: bool,
-) -> bool {
-    if has_offers || host.is_durable() || host.signal_arm_pair().is_some() {
-        return false;
+impl CapHandler for IfaceHostAdapter {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = [0i64; 8];
+        let mut adapter = mem.map(KernelMemAdapter);
+        let mem_arg: Option<&mut dyn temen_interp::GuestMem> = adapter
+            .as_mut()
+            .map(|a| a as &mut dyn temen_interp::GuestMem);
+        match h.cap_dispatch_slots_deferring(
+            type_id,
+            op,
+            self.host_handle,
+            args,
+            &mut out,
+            mem_arg,
+            None,
+            None,
+            None,
+        ) {
+            Ok(()) => CapOutcome::Ready(out.to_vec()),
+            Err(t) => CapOutcome::Trap(map_interp_trap(t)),
+        }
     }
-    if limits.mem.is_some()
-        || limits.channel.is_some()
-        || limits.spawn.is_some()
-        || limits.maps.is_some()
-    {
-        return false;
+}
+
+impl IfaceHostAdapter {
+    fn take_outputs(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        (h.take_stdout(), h.take_stderr())
     }
-    !module_uses_legacy_host_features(m)
+}
+
+/// Process-wide OS mappings (#2268 `maps_pool`) and virtual address space (#2305 `reserved_pool`)
+/// admission guard. Holds the run's root activation against the shared process pools until dropped,
+/// refusing admission with `ThreadFault` before window allocation when the process pool is full.
+/// Moves into `temen-mem` / `temen-runtime` when `temen-interp` is retired in Stage 3c-2.
+struct PoolGuard {
+    _host: Host,
+}
+
+impl PoolGuard {
+    fn acquire(module: &Module) -> Result<Self, String> {
+        let mut host = Host::new();
+        let window = RootWindow::fresh(module, temen_ir::default_reserved_log2());
+        if host.begin_activation(0, window).is_none() {
+            return Err(crate::no_room_for_run());
+        }
+        Ok(Self { _host: host })
+    }
+}
+
+/// Whether `limits` uses only the 3-dimension durable budget model (`fuel`, `mem`, `spawn`) +
+/// `deadline` currently enforced natively by `temen-kernel::BudgetTree`.
+fn limits_supported_natively(limits: &Limits) -> bool {
+    limits.channel.is_none() && limits.maps.is_none()
 }
 
 fn kernel_limits(limits: &Limits) -> KernelLimits {
     KernelLimits {
         fuel: limits.fuel(),
-        ..KernelLimits::default()
+        mem: limits.mem.unwrap_or(u64::MAX),
+        tasks: limits.spawn.unwrap_or(u64::MAX),
+        lanes: KernelLimits::default().lanes,
     }
+}
+
+/// Compile `m` for `backend` (`Bytecode` or `Jit`) on `temen-runtime`, returning `None` if the
+/// target engine declines this module (or for `Backend::TreeWalk`).
+fn compile_for_backend(backend: Backend, m: &Module) -> Option<Engine> {
+    match backend {
+        Backend::TreeWalk => None,
+        Backend::Bytecode => compile_bytecode(m).ok(),
+        Backend::Jit => compile_cranelift(m).ok(),
+    }
+}
+
+/// Format a `temen-runtime` trap + optional `-g` source backtrace in `temen-run`'s standard
+/// detect-and-kill diagnostic format (matching `trap_kill_message_carries_a_source_backtrace`).
+fn format_trap_message(t: KernelTrap, has_deadline: bool, backtrace: &[TrapFrameLoc]) -> String {
+    let base = match t {
+        KernelTrap::Killed if has_deadline => {
+            "guest trapped (OutOfFuel) — detect-and-kill (§5)".to_string()
+        }
+        other => format!("guest trapped ({other:?}) — detect-and-kill (§5)"),
+    };
+    if backtrace.is_empty() {
+        return base;
+    }
+    let mut s = base;
+    for (i, f) in backtrace.iter().enumerate() {
+        s.push_str(if i == 0 { "\n  at " } else { "\n  in " });
+        s.push_str(&format!("{}:{}:{}", f.file, f.line, f.col));
+        if let Some(ref name) = f.func_name {
+            s.push_str(&format!(" in {name}"));
+        }
+    }
+    s
 }
 
 fn outcome_from_runtime(
@@ -277,6 +337,7 @@ fn outcome_from_runtime(
     exit: ContextExit,
     has_deadline: bool,
     window_refused: bool,
+    backtrace: &[TrapFrameLoc],
 ) -> Result<Outcome, String> {
     if window_refused {
         return Err(crate::no_room_for_run());
@@ -291,10 +352,7 @@ fn outcome_from_runtime(
         )),
         ContextExit::Exited(code) => Ok(Outcome::Exited(code)),
         ContextExit::Trapped(KernelTrap::Exit(code)) => Ok(Outcome::Exited(code)),
-        ContextExit::Trapped(KernelTrap::Killed) if has_deadline => {
-            Err("guest trapped (OutOfFuel) — detect-and-kill (§5)".into())
-        }
-        ContextExit::Trapped(t) => Err(format!("guest trapped ({t:?}) — detect-and-kill (§5)")),
+        ContextExit::Trapped(t) => Err(format_trap_message(t, has_deadline, backtrace)),
     }
 }
 
@@ -330,37 +388,442 @@ fn snapshot_low_window(mem: Option<&dyn GuestMem>, cap: usize) -> Vec<u8> {
     snap
 }
 
-/// Compile `m` for `backend` (`Bytecode` or `Jit`) on `temen-runtime`, returning `None` if the
-/// target engine declines this module (letting caller fall back cleanly).
-fn compile_for_backend(backend: Backend, m: &Module) -> Option<Engine> {
-    match backend {
-        Backend::TreeWalk => None,
-        Backend::Bytecode => compile_bytecode(m).ok(),
-        Backend::Jit => compile_cranelift(m).ok(),
+/// Output collectors paired with a native `temen-runtime` [`RuntimeConfig`].
+struct NativeOutputs {
+    std_pb: Arc<StdPowerbox>,
+    iface_adapters: Vec<Arc<IfaceHostAdapter>>,
+}
+
+impl NativeOutputs {
+    fn drain_outputs(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut stdout = self.std_pb.take_stdout();
+        let mut stderr = self.std_pb.take_stderr();
+        for ad in &self.iface_adapters {
+            let (o, e) = ad.take_outputs();
+            stdout.extend_from_slice(&o);
+            stderr.extend_from_slice(&e);
+        }
+        (stdout, stderr)
+    }
+
+    fn peek_outputs(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut stdout = self.std_pb.stdout();
+        let mut stderr = self.std_pb.stderr();
+        for ad in &self.iface_adapters {
+            let h = ad.host.lock().unwrap_or_else(|e| e.into_inner());
+            stdout.extend_from_slice(&h.stdout_bytes());
+            stderr.extend_from_slice(&h.stderr_bytes());
+        }
+        (stdout, stderr)
     }
 }
 
-/// Run a bare (non-powerbox) kernel on `temen-runtime` (`Engine::Cranelift`).
-pub(crate) fn try_run_kernel(
+/// Built native `temen-runtime` configuration + output collectors for one `temen-run` execution.
+struct NativeRunSetup {
+    cfg: RuntimeConfig,
+    outputs: NativeOutputs,
+}
+
+/// Install one `HostCap` into `cfg` + `router`, returning `Some(Some(ImportSlotRule))` if it needs
+/// an explicit manifest slot rule, `Some(None)` if auto-bound via `Powerbox::bind_imports`, or
+/// `None` if this `HostCap` is an opaque legacy `HostCap::custom` that cannot run natively yet.
+#[allow(clippy::too_many_arguments)]
+fn wire_host_cap(
+    backend: Backend,
+    win: u64,
+    name: &str,
+    cap: &HostCap,
+    for_import_slot: bool,
+    cfg: &mut RuntimeConfig,
+    router: &mut CapRouter,
+    iface_adapters: &mut Vec<Arc<IfaceHostAdapter>>,
+    shared_handles: &mut HashMap<usize, (String, i32)>,
+    next_inner_handle: &mut i32,
+    posix_attached: &mut Option<(temen_posix::Posix, bool)>,
+) -> Option<Option<ImportSlotRule>> {
+    let spec = cap.runtime_grant.as_ref()?;
+    match spec {
+        RuntimeGrant::Template { type_id, op } => Some(Some(ImportSlotRule::Template {
+            type_id: *type_id,
+            op: *op,
+        })),
+        RuntimeGrant::Std {
+            type_id,
+            inner_handle,
+            op,
+        } => {
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::Host {
+                    type_id: *type_id,
+                    inner_handle: *inner_handle,
+                },
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: *op,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::AddressSpace { op } => {
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: *op,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::DetachedBudget { mem } => {
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::BudgetLimits(KernelLimits {
+                    mem: *mem,
+                    ..KernelLimits::default()
+                }),
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: 0,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::PureOffer {
+            provider,
+            export_idx,
+            op,
+        } => {
+            let eng = compile_for_backend(backend, provider)?;
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::PureOffer {
+                    engine: eng,
+                    export_idx: *export_idx,
+                },
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: *op,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::AnimatedOffer {
+            provider,
+            export_idx,
+            op,
+            policy,
+        } => {
+            let eng = compile_for_backend(backend, provider)?;
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::AnimatedOffer {
+                    engine: eng,
+                    export_idx: *export_idx,
+                    policy: *policy,
+                    limits: None,
+                },
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: *op,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::Iface { shape, grant } => {
+            let mut host = Host::new();
+            let host_handle = (grant)(&mut host, win);
+            let tid = host.type_id_of(host_handle)?;
+            let inner = *next_inner_handle;
+            *next_inner_handle += 1;
+            let adapter = Arc::new(IfaceHostAdapter {
+                host: Mutex::new(host),
+                host_handle,
+            });
+            router.route_handle(tid, inner, Arc::clone(&adapter) as Arc<dyn CapHandler>);
+            iface_adapters.push(adapter);
+            let (op_names, op_sigs): (Vec<String>, Vec<temen_ir::FuncType>) =
+                shape.iter().cloned().unzip();
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::HostVtable {
+                    type_id: tid,
+                    inner_handle: inner,
+                    vtable: Arc::new((op_names, op_sigs)),
+                },
+            });
+            // Grouped HostVtable auto-binds via `Powerbox::bind_imports_with_rules` step 1.
+            Some(None)
+        }
+        RuntimeGrant::ExternalProc {
+            op,
+            make,
+            shared_key,
+        } => {
+            let grant_name = if let Some(key) = shared_key {
+                if let Some((existing_name, _)) = shared_handles.get(key) {
+                    if name != existing_name {
+                        cfg.grant_aliases
+                            .push((name.to_string(), existing_name.clone()));
+                    }
+                    existing_name.clone()
+                } else {
+                    let inner = *next_inner_handle;
+                    *next_inner_handle += 1;
+                    let adapter = Arc::new(ExternalProcAdapter {
+                        proc_fn: Mutex::new((make)()),
+                    });
+                    router.route_handle(cap_id::HOST_PROC, inner, adapter);
+                    cfg.initial_grants.push(InitialGrant {
+                        name: name.to_string(),
+                        kind: GrantKind::Host {
+                            type_id: cap_id::HOST_PROC,
+                            inner_handle: inner,
+                        },
+                    });
+                    shared_handles.insert(*key, (name.to_string(), inner));
+                    name.to_string()
+                }
+            } else {
+                let inner = *next_inner_handle;
+                *next_inner_handle += 1;
+                let adapter = Arc::new(ExternalProcAdapter {
+                    proc_fn: Mutex::new((make)()),
+                });
+                router.route_handle(cap_id::HOST_PROC, inner, adapter);
+                cfg.initial_grants.push(InitialGrant {
+                    name: name.to_string(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::HOST_PROC,
+                        inner_handle: inner,
+                    },
+                });
+                name.to_string()
+            };
+            let rule = for_import_slot.then_some(ImportSlotRule::NamedOp {
+                grant_name,
+                op: *op,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::Posix { posix, terminal } => {
+            if posix_attached.is_some() {
+                return None;
+            }
+            *posix_attached = Some((posix.clone(), *terminal));
+            if name != "posix" {
+                cfg.grant_aliases
+                    .push((name.to_string(), "posix".to_string()));
+            }
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: "posix".to_string(),
+                op: 0,
+            });
+            Some(rule)
+        }
+    }
+}
+
+/// Build a 100% native `temen-runtime` [`RuntimeConfig`] for `inst` (either fixed §3e powerbox or
+/// custom `Imports` registry + `extra_caps`). Returns `None` only when the run uses an unmigrated
+/// legacy feature (`mem_hooks`, durable `Host` shadow, `limits.{channel,maps}`, or an opaque
+/// `HostCap::custom` closure).
+#[allow(clippy::too_many_arguments)]
+fn build_native_setup(
+    backend: Backend,
+    inst: &Instance,
     module: &Module,
-    args: &[i64],
+    stdin: &[u8],
     limits: &Limits,
-) -> Option<Result<Vec<Value>, String>> {
-    if limits.mem.is_some()
-        || limits.channel.is_some()
-        || limits.spawn.is_some()
-        || limits.maps.is_some()
-        || module_uses_legacy_host_features(module)
-    {
+    args_blob: Option<Vec<u8>>,
+    extra_caps: &[(&str, HostCap)],
+    parallel: bool,
+) -> Option<NativeRunSetup> {
+    if inst.hooks.is_some() || !limits_supported_natively(limits) {
         return None;
     }
-    let engine = compile_cranelift(module).ok()?;
-    let mut admission_host = Host::new();
-    limits.grant(&mut admission_host);
-    let window = temen_interp::RootWindow::fresh(module, temen_ir::default_reserved_log2());
-    let Some(_activation) = admission_host.begin_activation(limits.fuel(), window) else {
-        return Some(Err(crate::no_room_for_run()));
+    if module.memory.is_some_and(|mc| mc.shadow.is_some()) {
+        return None;
+    }
+
+    let win = module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
+    let std_pb = StdPowerbox::new(stdin.to_vec());
+    let mut router = CapRouter::new();
+    let std_handler: Arc<dyn CapHandler> = Arc::clone(&std_pb) as Arc<dyn CapHandler>;
+    router.route_type(cap_id::STREAM, Arc::clone(&std_handler));
+    router.route_type(cap_id::EXIT, Arc::clone(&std_handler));
+    router.route_type(cap_id::CLOCK, std_handler);
+
+    let mode = if parallel || matches!(backend, Backend::Jit) {
+        RunMode::Parallel
+    } else {
+        RunMode::Cooperative
     };
+
+    let mut cfg = RuntimeConfig {
+        limits: kernel_limits(limits),
+        mode,
+        reserved_size_log2: Some(temen_ir::default_reserved_log2()),
+        args_blob,
+        deadline: limits.deadline,
+        ..RuntimeConfig::default()
+    };
+
+    let mut iface_adapters = Vec::new();
+    let mut shared_handles = HashMap::new();
+    let mut next_inner_handle = 100i32;
+    let mut posix_attached: Option<(temen_posix::Posix, bool)> = None;
+
+    match &inst.binding {
+        Some(b) => {
+            cfg.import_slot_rules = Vec::with_capacity(b.order.len());
+            for name in &b.order {
+                let cap = &b.imports.map[name];
+                let rule = wire_host_cap(
+                    backend,
+                    win,
+                    name,
+                    cap,
+                    true,
+                    &mut cfg,
+                    &mut router,
+                    &mut iface_adapters,
+                    &mut shared_handles,
+                    &mut next_inner_handle,
+                    &mut posix_attached,
+                )?;
+                cfg.import_slot_rules.push(rule);
+                if !cap.unbound {
+                    if let Some(canon) = crate::canonical_cap_name(name) {
+                        cfg.grant_aliases.push((canon.to_string(), name.clone()));
+                    }
+                }
+            }
+        }
+        None => {
+            // Exact `POWERBOX_CAP_NAMES` grant order:
+            // ["stdout", "stdin", "exit", "memory", "addrspace", "jit", "stderr"]
+            // followed by "instantiator", "module_loader", and optional "budget".
+            cfg.initial_grants.push(InitialGrant {
+                name: "stdout".to_string(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            });
+            cfg.initial_grants.push(InitialGrant {
+                name: "stdin".to_string(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDIN,
+                },
+            });
+            cfg.initial_grants.push(InitialGrant {
+                name: "exit".to_string(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::EXIT,
+                    inner_handle: STD_HANDLE_EXIT,
+                },
+            });
+            cfg.initial_grants.push(InitialGrant {
+                name: "memory".to_string(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            });
+            cfg.initial_grants.push(InitialGrant {
+                name: "addrspace".to_string(),
+                kind: GrantKind::AddressSpace { base: 0, size: win },
+            });
+            cfg.initial_grants.push(InitialGrant {
+                name: "jit".to_string(),
+                kind: GrantKind::Jit(JitGrantConfig::new(crate::CLI_JIT_TABLE_LOG2)),
+            });
+            cfg.initial_grants.push(InitialGrant {
+                name: "stderr".to_string(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDERR,
+                },
+            });
+            cfg.initial_grants.push(InitialGrant {
+                name: "instantiator".to_string(),
+                kind: GrantKind::Instantiator,
+            });
+            cfg.initial_grants.push(InitialGrant {
+                name: "module_loader".to_string(),
+                kind: GrantKind::ModuleLoader,
+            });
+            if temen_ir::spawns_detached(module) {
+                cfg.initial_grants.push(InitialGrant {
+                    name: "budget".to_string(),
+                    kind: GrantKind::BudgetLimits(KernelLimits {
+                        fuel: u64::MAX,
+                        mem: win,
+                        tasks: u64::MAX,
+                        lanes: u32::MAX,
+                    }),
+                });
+                if let Some(Ok(child_mod)) = temen_ir::child_image(module) {
+                    let child_engine = compile_for_backend(backend, &child_mod)?;
+                    cfg.initial_grants.push(InitialGrant {
+                        name: "child".to_string(),
+                        kind: GrantKind::Module(child_engine),
+                    });
+                }
+            }
+        }
+    }
+
+    for (name, cap) in extra_caps {
+        let _ = wire_host_cap(
+            backend,
+            win,
+            name,
+            cap,
+            false,
+            &mut cfg,
+            &mut router,
+            &mut iface_adapters,
+            &mut shared_handles,
+            &mut next_inner_handle,
+            &mut posix_attached,
+        )?;
+    }
+
+    cfg.caps = Arc::new(router);
+    std_pb.attach_domain_control(&mut cfg);
+
+    if let Some((posix, terminal)) = posix_attached {
+        if terminal {
+            posix.enable_terminal_runtime();
+        }
+        posix.configure_run(&mut cfg);
+    }
+
+    Some(NativeRunSetup {
+        cfg,
+        outputs: NativeOutputs {
+            std_pb,
+            iface_adapters,
+        },
+    })
+}
+
+/// Execute a bare (non-powerbox) kernel function `fidx` on `temen-runtime` (`Engine::Cranelift`).
+pub(crate) fn run_kernel_func_native(
+    module: &Module,
+    fidx: temen_ir::FuncIdx,
+    args: &[i64],
+    limits: &Limits,
+) -> Result<Vec<Value>, String> {
+    let _pool = PoolGuard::acquire(module)?;
+    let engine = compile_cranelift(module).map_err(|e| format!("JIT compile failed: {e}"))?;
     note_cutover();
     let has_deadline = limits.deadline.is_some_and(|d| !d.is_zero());
     let cfg = RuntimeConfig {
@@ -370,223 +833,184 @@ pub(crate) fn try_run_kernel(
         deadline: limits.deadline,
         ..RuntimeConfig::default()
     };
-    let out = runtime_run(engine, 0, args, cfg);
+    let out = runtime_run(engine, fidx, args, cfg);
     let window_refused = is_window_refused(module, &out);
-    let results = &module.funcs[0].results;
-    Some(
-        match outcome_from_runtime(results, out.exit, has_deadline, window_refused) {
-            Ok(Outcome::Returned(vals)) => Ok(vals),
-            Ok(Outcome::Exited(code)) => Err(format!("kernel called Exit({code})")),
-            Err(e) => Err(e),
-        },
-    )
-}
-
-pub(crate) enum TryRunOutcome {
-    Ran(Result<(Outcome, Box<Host>), (String, Box<Host>)>),
-    Declined(Box<Host>),
-}
-
-/// Run an `Instance` powerbox entry (func 0) on `temen-runtime` (`Bytecode` Coop/Parallel or
-/// `Cranelift`), bridging `host` via [`RuntimeHostBridge`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_run_instance(
-    backend: Backend,
-    module: &Module,
-    mut host: Host,
-    limits: &Limits,
-    args_blob: Option<Vec<u8>>,
-    has_offers: bool,
-    parallel: bool,
-) -> TryRunOutcome {
-    if !can_route_to_runtime(module, &host, limits, has_offers) {
-        return TryRunOutcome::Declined(Box::new(host));
+    let results = &module.funcs[fidx as usize].results;
+    match outcome_from_runtime(
+        results,
+        out.exit,
+        has_deadline,
+        window_refused,
+        &out.trap_backtrace,
+    ) {
+        Ok(Outcome::Returned(vals)) => Ok(vals),
+        Ok(Outcome::Exited(code)) => Err(format!("kernel called Exit({code})")),
+        Err(e) => Err(e),
     }
-    let Some(engine) = compile_for_backend(backend, module) else {
-        return TryRunOutcome::Declined(Box::new(host));
-    };
-    let window = temen_interp::RootWindow::fresh(module, temen_ir::default_reserved_log2());
-    let Some(_activation) = host.begin_activation(limits.fuel(), window) else {
-        return TryRunOutcome::Ran(Err((crate::no_room_for_run(), Box::new(host))));
+}
+
+/// Execute a bare (non-powerbox) kernel entry (func 0) on `temen-runtime` (`Engine::Cranelift`).
+pub(crate) fn run_kernel_native(
+    module: &Module,
+    args: &[i64],
+    limits: &Limits,
+) -> Result<Vec<Value>, String> {
+    run_kernel_func_native(module, 0, args, limits)
+}
+
+/// Execute an `Instance` powerbox entry natively on `temen-runtime` (`Bytecode` Coop/Parallel or
+/// `Cranelift`). Returns `None` only if the run requires an unmigrated legacy feature (e.g.
+/// `Backend::TreeWalk`, `mem_hooks`, durable `Host`, `limits.{channel,maps}`, or opaque
+/// `HostCap::custom`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_run_instance_native(
+    backend: Backend,
+    inst: &Instance,
+    module: &Module,
+    config: &RunConfig,
+    args_blob: Option<Vec<u8>>,
+    extra_caps: &[(&str, HostCap)],
+    parallel: bool,
+) -> Option<Result<Run, String>> {
+    if config.jit_code.is_some() || matches!(backend, Backend::TreeWalk) {
+        return None;
+    }
+    let engine = compile_for_backend(backend, module)?;
+    let setup = build_native_setup(
+        backend,
+        inst,
+        module,
+        &config.stdin,
+        &config.limits,
+        args_blob,
+        extra_caps,
+        parallel,
+    )?;
+    let _pool = match PoolGuard::acquire(module) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
     };
     note_cutover();
-    let has_deadline = limits.deadline.is_some_and(|d| !d.is_zero());
-    let shared_host = Arc::new(Mutex::new(host));
-    let bridge = RuntimeHostBridge::new(Arc::clone(&shared_host));
-    let mode = if parallel || matches!(backend, Backend::Jit) {
-        RunMode::Parallel
-    } else {
-        RunMode::Cooperative
-    };
-    let mut cfg = RuntimeConfig {
-        limits: kernel_limits(limits),
-        mode,
-        reserved_size_log2: Some(temen_ir::default_reserved_log2()),
-        args_blob,
-        deadline: limits.deadline,
-        caps: Arc::clone(&bridge) as Arc<dyn CapHandler>,
-        ..RuntimeConfig::default()
-    };
-    bridge.attach_domain(&mut cfg);
-    let out = runtime_run(engine, 0, &[], cfg);
+    let has_deadline = config.limits.deadline.is_some_and(|d| !d.is_zero());
+    let out = runtime_run(engine, 0, &[], setup.cfg);
     let window_refused = is_window_refused(module, &out);
-    drop(bridge);
-    let host = Box::new(
-        Arc::try_unwrap(shared_host)
-            .ok()
-            .expect("runtime finished; host refcount is 1")
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner()),
-    );
+    let (stdout, stderr) = setup.outputs.drain_outputs();
     let results = &module.funcs[0].results;
-    TryRunOutcome::Ran(
-        match outcome_from_runtime(results, out.exit, has_deadline, window_refused) {
-            Ok(o) => Ok((o, host)),
-            Err(e) => Err((e, host)),
+    Some(
+        match outcome_from_runtime(
+            results,
+            out.exit,
+            has_deadline,
+            window_refused,
+            &out.trap_backtrace,
+        ) {
+            Ok(outcome) => Ok(Run {
+                outcome,
+                stdout,
+                stderr,
+                notes: Vec::new(),
+            }),
+            Err(e) => Err(crate::trap_err_with_output(e, &stdout, &stderr)),
         },
     )
 }
 
-/// Reusable build-once/run-many powerbox program backed by `temen-runtime` (`Engine::Cranelift`).
+/// Reusable build-once/run-many powerbox program backed 100% by `temen-runtime`
+/// (`Engine::Cranelift`, zero `unsafe`, zero legacy `CompiledModule`).
 pub(crate) struct RuntimePowerboxProgram {
-    inst: crate::Instance,
-    win: u64,
+    inst: Instance,
     engine: Engine,
 }
 
 impl RuntimePowerboxProgram {
-    pub(crate) fn try_compile(inst: &crate::Instance, win: u64) -> Option<Self> {
-        if module_uses_legacy_host_features(&inst.module) {
-            return None;
-        }
-        let engine = compile_cranelift(&inst.module).ok()?;
-        Some(Self {
-            inst: crate::Instance {
-                module: Arc::clone(&inst.module),
-                binding: None,
-                hooks: None,
-            },
-            win,
-            engine,
-        })
+    pub(crate) fn compile(inst: Instance) -> Result<Self, String> {
+        let engine =
+            compile_cranelift(&inst.module).map_err(|e| format!("JIT compile failed: {e}"))?;
+        Ok(Self { inst, engine })
     }
 
-    pub(crate) fn run(&mut self, stdin: &[u8]) -> Result<crate::Run, String> {
-        let mut host = Host::new();
-        host.stdin = stdin.to_vec();
-        self.inst.grant_caps(&mut host, self.win);
-        let window =
-            temen_interp::RootWindow::fresh(&self.inst.module, temen_ir::default_reserved_log2());
-        let Some(_activation) = host.begin_activation(temen_interp::DEFAULT_FUEL, window) else {
-            return Err(crate::no_room_for_run());
-        };
+    pub(crate) fn run(&mut self, stdin: &[u8]) -> Result<Run, String> {
+        let _pool = PoolGuard::acquire(&self.inst.module)?;
+        let setup = build_native_setup(
+            Backend::Jit,
+            &self.inst,
+            &self.inst.module,
+            stdin,
+            &Limits::default(),
+            None,
+            &[],
+            true,
+        )
+        .ok_or_else(|| "PowerboxProgram: unsupported powerbox configuration".to_string())?;
         note_cutover();
-        let shared_host = Arc::new(Mutex::new(host));
-        let bridge = RuntimeHostBridge::new(Arc::clone(&shared_host));
-        let mut cfg = RuntimeConfig {
-            limits: kernel_limits(&Limits::default()),
-            mode: RunMode::Parallel,
-            reserved_size_log2: Some(temen_ir::default_reserved_log2()),
-            caps: Arc::clone(&bridge) as Arc<dyn CapHandler>,
-            ..RuntimeConfig::default()
-        };
-        bridge.attach_domain(&mut cfg);
-        let out = runtime_run(self.engine.clone(), 0, &[], cfg);
+        let out = runtime_run(self.engine.clone(), 0, &[], setup.cfg);
         let window_refused = is_window_refused(&self.inst.module, &out);
-        drop(bridge);
-        let mut host = Arc::try_unwrap(shared_host)
-            .ok()
-            .expect("runtime finished; host refcount is 1")
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
+        let (stdout, stderr) = setup.outputs.drain_outputs();
         let outcome = match outcome_from_runtime(
             &self.inst.module.funcs[0].results,
             out.exit,
             false,
             window_refused,
+            &out.trap_backtrace,
         ) {
             Ok(o) => o,
-            Err(e) => {
-                return Err(crate::trap_err_with_output(
-                    e,
-                    &host.stdout_bytes(),
-                    &host.stderr_bytes(),
-                ))
-            }
+            Err(e) => return Err(crate::trap_err_with_output(e, &stdout, &stderr)),
         };
-        Ok(crate::Run {
+        Ok(Run {
             outcome,
-            stdout: host.take_stdout(),
-            stderr: host.take_stderr(),
-            notes: host.take_notes(),
+            stdout,
+            stderr,
+            notes: Vec::new(),
         })
     }
 }
 
-pub(crate) enum TryStartSession {
-    Started(Result<Box<RuntimeSession>, String>),
-    Declined(Box<Host>),
-}
-
-/// Persistent reactor session backed by `temen_runtime::DomainSession`.
+/// Persistent reactor session backed natively by `temen_runtime::DomainSession`.
 pub(crate) struct RuntimeSession {
+    _pool: PoolGuard,
     session: DomainSession,
-    host: Arc<Mutex<Host>>,
+    outputs: NativeOutputs,
     module: Module,
     entry_sp: u64,
     snap: Vec<u8>,
     stderr_cache: Vec<u8>,
     has_deadline: bool,
-    _activation: temen_interp::NodeRef,
 }
 
 impl RuntimeSession {
     pub(crate) fn try_start(
         backend: Backend,
+        inst: &Instance,
         module: &Module,
-        mut host: Host,
-        limits: &Limits,
+        config: &RunConfig,
         entry_sp: u64,
-        has_offers: bool,
-    ) -> TryStartSession {
-        if !can_route_to_runtime(module, &host, limits, has_offers) {
-            return TryStartSession::Declined(Box::new(host));
+    ) -> Option<Result<Box<Self>, String>> {
+        if matches!(backend, Backend::TreeWalk) {
+            return None;
         }
-        let Some(engine) = compile_for_backend(backend, module) else {
-            return TryStartSession::Declined(Box::new(host));
-        };
-        let window = temen_interp::RootWindow::fresh(module, temen_ir::default_reserved_log2());
-        let Some(activation) = host.begin_activation(limits.fuel(), window) else {
-            return TryStartSession::Started(Err(crate::no_room_for_run()));
+        let engine = compile_for_backend(backend, module)?;
+        let setup = build_native_setup(
+            backend,
+            inst,
+            module,
+            &config.stdin,
+            &config.limits,
+            None,
+            &[],
+            matches!(backend, Backend::Jit),
+        )?;
+        let pool = match PoolGuard::acquire(module) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
         };
         note_cutover();
-        let has_deadline = limits.deadline.is_some_and(|d| !d.is_zero());
-        let shared_host = Arc::new(Mutex::new(host));
-        let bridge = RuntimeHostBridge::new(Arc::clone(&shared_host));
-        let mode = if matches!(backend, Backend::Jit) {
-            RunMode::Parallel
-        } else {
-            RunMode::Cooperative
-        };
-        let mut cfg = RuntimeConfig {
-            limits: kernel_limits(limits),
-            mode,
-            reserved_size_log2: Some(temen_ir::default_reserved_log2()),
-            deadline: limits.deadline,
-            caps: Arc::clone(&bridge) as Arc<dyn CapHandler>,
-            ..RuntimeConfig::default()
-        };
-        bridge.attach_domain(&mut cfg);
-        let mut session = match DomainSession::new(engine, cfg) {
+        let has_deadline = config.limits.deadline.is_some_and(|d| !d.is_zero());
+        let mut session = match DomainSession::new(engine, setup.cfg) {
             Ok(s) => s,
             Err(KernelTrap::MemoryFault) if module.memory.is_some() => {
-                return TryStartSession::Started(Err(crate::no_room_for_run()))
+                return Some(Err(crate::no_room_for_run()))
             }
-            Err(t) => {
-                return TryStartSession::Started(Err(format!(
-                    "guest trapped ({t:?}) — detect-and-kill (§5)"
-                )))
-            }
+            Err(t) => return Some(Err(format!("guest trapped ({t:?}) — detect-and-kill (§5)"))),
         };
         let out = session.call_func(0, &[]);
         let window_refused = is_window_refused(module, &out);
@@ -595,23 +1019,21 @@ impl RuntimeSession {
             out.exit,
             has_deadline,
             window_refused,
+            &out.trap_backtrace,
         ) {
-            return TryStartSession::Started(Err(e));
+            return Some(Err(e));
         }
         let snap = snapshot_low_window(out.memory.as_deref(), crate::REACTOR_SNAP_CAP);
-        let stderr_cache = shared_host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stderr_bytes();
-        TryStartSession::Started(Ok(Box::new(Self {
+        let (_, stderr_cache) = setup.outputs.peek_outputs();
+        Some(Ok(Box::new(Self {
+            _pool: pool,
             session,
-            host: shared_host,
+            outputs: setup.outputs,
             module: module.clone(),
             entry_sp,
             snap,
             stderr_cache,
             has_deadline,
-            _activation: activation,
         })))
     }
 
@@ -629,16 +1051,14 @@ impl RuntimeSession {
         let out = self.session.call_func(fidx, &slots);
         let window_refused = is_window_refused(&self.module, &out);
         self.snap = snapshot_low_window(out.memory.as_deref(), crate::REACTOR_SNAP_CAP);
-        self.stderr_cache = self
-            .host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stderr_bytes();
+        let (_, stderr) = self.outputs.peek_outputs();
+        self.stderr_cache = stderr;
         match outcome_from_runtime(
             &self.module.funcs[fidx as usize].results,
             out.exit,
             self.has_deadline,
             window_refused,
+            &out.trap_backtrace,
         )? {
             Outcome::Returned(v) => Ok(v),
             Outcome::Exited(code) => Err(format!("export `{name}` called Exit({code})")),
@@ -650,10 +1070,7 @@ impl RuntimeSession {
     }
 
     pub(crate) fn stdout(&self) -> Vec<u8> {
-        self.host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stdout_bytes()
+        self.outputs.peek_outputs().0
     }
 
     pub(crate) fn stderr(&self) -> &[u8] {

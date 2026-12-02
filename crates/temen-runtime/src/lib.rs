@@ -36,11 +36,11 @@ use temen_verify::{verify_module, VerifyError};
 pub use debug::{
     CapTape, CapTapeRecord, DebugStop, DebugThreadInfo, RuntimeDebugSession, SchedTape,
 };
-pub use driver::{CoopPump, DomainSession, DomainWorld, PumpStep, RunOutput};
+pub use driver::{CoopPump, DomainSession, DomainWorld, PumpStep, RunOutput, TrapFrameLoc};
 pub use durable::{module_digest, thaw, thaw_with_args, BackedMapping};
 pub use jit::{JitDurableMode, JitGrantConfig, DEFAULT_JIT_MAX_BLOB_BYTES, DEFAULT_JIT_MAX_UNITS};
 pub use mem::BytecodeMem;
-pub use powerbox::{GrantKind, InitialGrant, OfferPolicy, Runtime};
+pub use powerbox::{GrantKind, ImportSlotRule, InitialGrant, OfferPolicy, Runtime};
 pub use region::{BlockingState, PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
 pub use std_caps::{CapRouter, StdPowerbox};
 pub use temen_kernel;
@@ -290,6 +290,12 @@ pub struct RunConfig {
     pub caps: Arc<dyn CapHandler>,
     /// Initial powerbox grants installed into the root domain (Stage 2b, `#3201`).
     pub initial_grants: Vec<InitialGrant>,
+    /// Optional `(alias, target)` capability name aliases applied after `initial_grants` are
+    /// inserted (e.g. canonical names `"stdout"` / `"stdin"` aliasing custom import names).
+    pub grant_aliases: Vec<(String, String)>,
+    /// Optional per-slot explicit manifest binding overrides (`ImportSlotRule::NamedOp` /
+    /// `ImportSlotRule::Template`) matching `module.imports` order.
+    pub import_slot_rules: Vec<Option<ImportSlotRule>>,
     /// Optional hook receiving `(root_domain_id, root_ctl)` before the root begins executing
     /// (lets personalities like `temen-posix` drive `set_paused`, `interrupt_parks`, `arm_upcall`,
     /// `kill`, and object notifications cleanly).
@@ -320,6 +326,8 @@ impl Default for RunConfig {
             hooks: Arc::new(NoopLifecycleHooks),
             caps: Arc::new(NoopCapHandler),
             initial_grants: Vec::new(),
+            grant_aliases: Vec::new(),
+            import_slot_rules: Vec::new(),
             on_domain_created: None,
             external_wake: false,
             module_digest: None,
