@@ -5841,4 +5841,108 @@ mod tests {
         // Mapping 16 KiB at 1 MiB under a 64 MiB grant succeeds and grows the flat backing.
         assert_eq!(map_at(1 << 20, 64 << 20), 0);
     }
+
+    #[test]
+    fn sequential_child_windows_release_before_next_spawn() {
+        let root_src = r#"memory 17
+data ro 40960 "budget"
+data ro 40976 "kid"
+export 0 func "kid" 1
+func (i32) -> (i64) {
+block 0 (vinst: i32) {
+  vbp = i64.const 40960
+  vbl = i64.const 6
+  vb = self.resolve vbp vbl
+  vkp = i64.const 40976
+  vkl = i64.const 3
+  vk = self.resolve vkp vkl
+  vrec = i64.const 34816
+  vw0 = i64.const -4294967296
+  i64.store vrec vw0
+  i32.store vrec vk offset=8
+  i32.store vrec vb offset=12
+  vw6 = i64.const 4294967295
+  i64.store vrec vw6 offset=48
+  vi = i64.const 0
+  vacc = i64.const 0
+  br 1(vinst, vi, vacc)
+}
+block 1 (vin: i32, vi1: i64, vacc1: i64) {
+  vrec1 = i64.const 34816
+  vh = call.cap 6 17 (i64) -> (i32) vin (vrec1)
+  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vin (vh)
+  vacc2 = i64.add vacc1 vj
+  vone = i64.const 1
+  vi2 = i64.add vi1 vone
+  vn = i64.const 10
+  vmore = i64.lt_s vi2 vn
+  br_if vmore 1(vin, vi2, vacc2) 2(vacc2)
+}
+block 2 (vres: i64) {
+  return vres
+  }
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  va = i64.const 16400
+  vold = i64.load va
+  v7 = i64.const 7
+  i64.store va v7
+  vl = i64.load va
+  vs = i64.add vold vl
+  return vs
+  }
+}
+"#;
+        let m = temen_text::parse_module(root_src).unwrap();
+        let eng = compile_bytecode(&m).unwrap();
+        let child_mod = temen_ir::child_image_at(&m, 1).unwrap();
+        let child_eng = compile_bytecode(&child_mod).unwrap();
+        let issued: Arc<Mutex<Vec<std::sync::Weak<temen_mem::Region>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let issued_cb = Arc::clone(&issued);
+        let cfg = RunConfig {
+            limits: temen_kernel::Limits {
+                fuel: 5_000_000,
+                ..temen_kernel::Limits::default()
+            },
+            initial_grants: vec![
+                crate::InitialGrant {
+                    name: "instantiator".to_string(),
+                    kind: crate::GrantKind::Instantiator,
+                },
+                crate::InitialGrant {
+                    name: "budget".to_string(),
+                    kind: crate::GrantKind::BudgetLimits(temen_kernel::Limits {
+                        mem: 1 << 20,
+                        ..temen_kernel::Limits::default()
+                    }),
+                },
+                crate::InitialGrant {
+                    name: "kid".to_string(),
+                    kind: crate::GrantKind::Module(child_eng),
+                },
+            ],
+            child_window: Some(Arc::new(move |size_log2| {
+                let mut list = issued_cb.lock().unwrap();
+                assert!(
+                    list.iter().all(|w| w.upgrade().is_none()),
+                    "previous joined child window must drop before the next child spawns"
+                );
+                let r = Arc::new(temen_mem::Region::growable(
+                    1u64 << size_log2,
+                    temen_mem::host_page_size(),
+                )?);
+                list.push(Arc::downgrade(&r));
+                Some(r)
+            })),
+            ..RunConfig::default()
+        };
+        let inst = i64::from(temen_ir::handles::pack(0, 1));
+        let out = crate::run(eng, 0, &[inst], cfg);
+        assert_eq!(out.exit, ContextExit::Returned(vec![70]));
+        let list = issued.lock().unwrap();
+        assert_eq!(list.len(), 10);
+        assert!(list.iter().all(|w| w.upgrade().is_none()));
+    }
 }

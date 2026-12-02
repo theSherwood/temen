@@ -370,11 +370,6 @@ pub extern "C" fn run_fork() -> i64 {
     };
     let pb = temen_runtime::StdPowerbox::new(Vec::new());
     let mut cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: 40_000_000,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         caps: std::sync::Arc::clone(&pb) as std::sync::Arc<dyn temen_runtime::CapHandler>,
         initial_grants: vec![
             temen_runtime::InitialGrant {
@@ -405,7 +400,7 @@ pub extern "C" fn run_fork() -> i64 {
                 kind: temen_runtime::GrantKind::Module(guest_eng),
             },
         ],
-        ..temen_runtime::RunConfig::default()
+        ..run_config(40_000_000)
     };
     pb.attach_domain_control(&mut cfg);
     let args: [i64; 5] = core::array::from_fn(|i| i64::from(temen_ir::handles::pack(i as u32, 1)));
@@ -526,14 +521,7 @@ pub fn run_exec(m: &temen_ir::Module, args: &[Value]) -> (i32, i64) {
     let Ok(eng) = temen_runtime::compile_bytecode(m) else {
         return (STATUS_UNSUPPORTED, 0);
     };
-    let cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: DEFAULT_FUEL,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
-        ..temen_runtime::RunConfig::default()
-    };
+    let cfg = run_config(DEFAULT_FUEL);
     let out = temen_runtime::run(eng, 0, &raw_args, cfg);
     match out.exit {
         temen_kernel::ContextExit::Returned(vals) => {
@@ -678,14 +666,7 @@ pub extern "C" fn temen_run_bench(
         set(STATUS_UNSUPPORTED);
         return 0;
     };
-    let cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: DEFAULT_FUEL,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
-        ..temen_runtime::RunConfig::default()
-    };
+    let cfg = run_config(DEFAULT_FUEL);
     let out = temen_runtime::run(eng, func, &raw_args, cfg);
     match out.exit {
         temen_kernel::ContextExit::Returned(vals) => match (f.results.first(), vals.first()) {
@@ -747,13 +728,8 @@ pub extern "C" fn temen_run_shared(
     let arity = m.funcs.first().map_or(0, |f| f.params.len());
     let args: &[i64] = if arity >= 1 { &[arg] } else { &[] };
     let cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: DEFAULT_FUEL,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         external_region: Some(back),
-        ..temen_runtime::RunConfig::default()
+        ..run_config(DEFAULT_FUEL)
     };
     let out = temen_runtime::run(eng, 0, args, cfg);
     match out.exit {
@@ -2781,14 +2757,9 @@ pub fn powerbox_exec(m: &temen_ir::Module, stdin: &[u8]) -> PbOutcome {
         .map(|i| i64::from(temen_ir::handles::pack(i as u32, 1)))
         .collect();
     let mut cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: DEFAULT_FUEL,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         caps: std::sync::Arc::clone(&pb) as std::sync::Arc<dyn temen_runtime::CapHandler>,
         initial_grants,
-        ..temen_runtime::RunConfig::default()
+        ..run_config(DEFAULT_FUEL)
     };
     pb.attach_domain_control(&mut cfg);
     let out = temen_runtime::run(eng, 0, &args, cfg);
@@ -5898,13 +5869,8 @@ pub fn capture_exec(m: &temen_ir::Module, init: &[u8], arg: i64) -> CapOutcome {
         };
     };
     let cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: DEFAULT_FUEL,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         init_mem: (!init.is_empty()).then(|| init.to_vec()),
-        ..temen_runtime::RunConfig::default()
+        ..run_config(DEFAULT_FUEL)
     };
     let out = temen_runtime::run(eng, 0, &[arg], cfg);
     let snapshot = capture_guest_window(out.memory.as_deref(), init.len());
@@ -5950,13 +5916,8 @@ pub fn instantiate_exec(m: &temen_ir::Module) -> (i32, i64) {
         }
     }
     let cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: 5_000_000,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         initial_grants,
-        ..temen_runtime::RunConfig::default()
+        ..run_config(5_000_000)
     };
     let inst = i64::from(temen_ir::handles::pack(0, 1));
     let out = temen_runtime::run(eng, 0, &[inst], cfg);
@@ -9582,11 +9543,6 @@ pub extern "C" fn temen_mem_profile(
         return -4;
     };
     let run_cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: u64::MAX,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         caps: Arc::new(MemHookCap {
             model: Arc::clone(&model),
             clock: std::sync::atomic::AtomicU64::new(0),
@@ -9598,7 +9554,7 @@ pub extern "C" fn temen_mem_profile(
                 inner_handle: 0,
             },
         }],
-        ..temen_runtime::RunConfig::default()
+        ..run_config(u64::MAX)
     };
     let out = temen_runtime::run(eng, 0, &[], run_cfg);
     let status = match out.exit {
@@ -9881,11 +9837,6 @@ pub fn reflect_exec(m: &temen_ir::Module, arg: i64) -> (i32, i64) {
         std::sync::Arc::new(NoopHostProc),
     );
     let mut cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: 1_000_000,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         caps: std::sync::Arc::new(router),
         initial_grants: vec![
             temen_runtime::InitialGrant {
@@ -9910,7 +9861,7 @@ pub fn reflect_exec(m: &temen_ir::Module, arg: i64) -> (i32, i64) {
                 },
             },
         ],
-        ..temen_runtime::RunConfig::default()
+        ..run_config(1_000_000)
     };
     pb.attach_domain_control(&mut cfg);
     let arity = m.funcs.first().map_or(0, |f| f.params.len());
@@ -9972,11 +9923,6 @@ pub fn jit_exec(m: &temen_ir::Module) -> (i32, i64) {
         return (STATUS_UNSUPPORTED, 0);
     };
     let cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: 50_000_000,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         initial_grants: vec![
             temen_runtime::InitialGrant {
                 name: "jit".to_string(),
@@ -9991,7 +9937,7 @@ pub fn jit_exec(m: &temen_ir::Module) -> (i32, i64) {
                 },
             },
         ],
-        ..temen_runtime::RunConfig::default()
+        ..run_config(50_000_000)
     };
     let jit = i64::from(temen_ir::handles::pack(0, 1));
     let code = i64::from(temen_ir::handles::pack(1, 1));
@@ -10040,11 +9986,6 @@ pub fn dynlink_exec(m: &temen_ir::Module, link: bool) -> (i32, i64) {
     let pb = temen_runtime::StdPowerbox::new(Vec::new());
     pb.set_stepping_clock_ns(0, 1);
     let mut cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: 50_000_000,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         caps: std::sync::Arc::clone(&pb) as std::sync::Arc<dyn temen_runtime::CapHandler>,
         initial_grants: vec![
             temen_runtime::InitialGrant {
@@ -10067,7 +10008,7 @@ pub fn dynlink_exec(m: &temen_ir::Module, link: bool) -> (i32, i64) {
                 },
             },
         ],
-        ..temen_runtime::RunConfig::default()
+        ..run_config(50_000_000)
     };
     pb.attach_domain_control(&mut cfg);
     let jit = i64::from(temen_ir::handles::pack(0, 1));
@@ -10132,11 +10073,6 @@ pub fn durable_run(
     let pb = temen_runtime::StdPowerbox::new(Vec::new());
     pb.set_stepping_clock_ns(clock_v, 1);
     let mut cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: 1_000_000,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         reserved_size_log2: Some(17),
         init_mem: (!window.is_empty()).then(|| window.to_vec()),
         caps: std::sync::Arc::clone(&pb) as std::sync::Arc<dyn temen_runtime::CapHandler>,
@@ -10147,7 +10083,7 @@ pub fn durable_run(
                 inner_handle: temen_runtime::STD_HANDLE_CLOCK,
             },
         }],
-        ..temen_runtime::RunConfig::default()
+        ..run_config(1_000_000)
     };
     pb.attach_domain_control(&mut cfg);
     let clk = i64::from(temen_ir::handles::pack(0, 1));
@@ -10493,16 +10429,11 @@ pub fn region_exec(m: &temen_ir::Module) -> (i32, i64) {
         return (STATUS_TRAP, 0);
     };
     let cfg = temen_runtime::RunConfig {
-        limits: temen_kernel::Limits {
-            fuel: 5_000_000,
-            ..temen_kernel::Limits::default()
-        },
-        mode: temen_runtime::RunMode::Cooperative,
         initial_grants: vec![temen_runtime::InitialGrant {
             name: "region".to_string(),
             kind: temen_runtime::GrantKind::SharedRegion(region),
         }],
-        ..temen_runtime::RunConfig::default()
+        ..run_config(5_000_000)
     };
     let h = i64::from(temen_ir::handles::pack(0, 1));
     let out = temen_runtime::run(eng, 0, &[h], cfg);
