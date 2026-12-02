@@ -88,6 +88,8 @@ pub enum GrantKind {
     Module(Engine),
     /// Explicit budget handle (`cap_id::BUDGET`).
     Budget(BudgetId),
+    /// Child budget split from the domain's budget at instantiation (`cap_id::BUDGET`).
+    BudgetLimits(Limits),
     /// Linear-memory address-space authority (`cap_id::ADDRESS_SPACE`), optionally attenuated to
     /// `[base, base + size)`. Whole-window grant is `{ base: 0, size: u64::MAX }`.
     AddressSpace { base: u64, size: u64 },
@@ -615,11 +617,23 @@ impl Runtime {
     }
 }
 
+/// Explicit per-slot manifest binding rule for embedders with custom `Imports` tables.
+#[derive(Clone, Debug)]
+pub enum ImportSlotRule {
+    /// Bind manifest slot `i` to the capability registered under `grant_name` with explicit op `op`.
+    NamedOp { grant_name: String, op: u32 },
+    /// Declare manifest slot `i` as an empty `rebindable` template expecting `(type_id, op)` via
+    /// `import.attach`.
+    Template { type_id: u32, op: u32 },
+}
+
 /// Per-domain capability powerbox, import bindings, and §14 child table.
 pub struct Powerbox {
     pub caps: Table<CapEntry>,
     pub names: HashMap<String, i32>,
     pub import_bindings: Vec<Option<(i32, Vec<u32>)>>,
+    /// Per-slot `(type_id, op)` template for single-op `rebindable` imports (`import.attach`).
+    pub import_templates: Vec<Option<(u32, u32)>>,
     pub children: Table<ChildEntry>,
     /// Non-detached children killed automatically when this domain ends (Invariant 6).
     pub owned_children: Vec<Arc<DomainWorld>>,
@@ -635,6 +649,7 @@ impl Powerbox {
             caps: Table::new(),
             names: HashMap::new(),
             import_bindings: vec![None; n_imports],
+            import_templates: vec![None; n_imports],
             children: Table::new(),
             owned_children: Vec::new(),
             self_export_handles: HashMap::new(),
@@ -650,6 +665,18 @@ impl Powerbox {
             self.names.insert(n.to_string(), handle);
         }
         Ok(handle)
+    }
+
+    /// Register `(alias, target)` name aliases pointing at the same capability handle if `target`
+    /// is registered and `alias` is not already taken (first registration wins).
+    pub fn apply_aliases(&mut self, aliases: &[(String, String)]) {
+        for (alias, target) in aliases {
+            if !self.names.contains_key(alias) {
+                if let Some(&h) = self.names.get(target) {
+                    self.names.insert(alias.clone(), h);
+                }
+            }
+        }
     }
 
     /// True if this domain currently holds a live `cap_id::FREEZE_AUTHORITY` grant (Invariant 14 R1).
@@ -670,13 +697,53 @@ impl Powerbox {
     /// capabilities already in this powerbox. Returns `Err(unbound_name)` if any
     /// `ImportMode::Required` import lacks a covering grant.
     pub fn bind_imports(&mut self, engine: &Engine) -> Result<(), String> {
+        self.bind_imports_with_rules(engine, &[])
+    }
+
+    /// Unified manifest import binder supporting optional per-slot [`ImportSlotRule`] overrides
+    /// alongside automatic named offer, grouped `HostVtable`, canonical §3e stream/exit/clock,
+    /// `AddressSpace`, and §22 `Jit` binding (Invariant 15).
+    pub fn bind_imports_with_rules(
+        &mut self,
+        engine: &Engine,
+        rules: &[Option<ImportSlotRule>],
+    ) -> Result<(), String> {
         let imports = engine.imports();
         self.import_bindings = vec![None; imports.len()];
+        self.import_templates = vec![None; imports.len()];
         for (i, im) in imports.iter().enumerate() {
+            // 0. Explicit per-slot rule (from custom `Imports` registry).
+            if let Some(Some(rule)) = rules.get(i) {
+                match rule {
+                    ImportSlotRule::Template { type_id, op } => {
+                        if im.mode != ImportMode::Rebindable {
+                            return Err(im.name.clone());
+                        }
+                        self.import_templates[i] = Some((*type_id, *op));
+                        continue;
+                    }
+                    ImportSlotRule::NamedOp { grant_name, op } => {
+                        if let Some(&h) = self.names.get(grant_name) {
+                            if let Some((_, entry)) = self.caps.get_live(h) {
+                                self.import_bindings[i] = Some((h, vec![*op]));
+                                if im.mode == ImportMode::Rebindable {
+                                    self.import_templates[i] = Some((entry.type_id, *op));
+                                }
+                                continue;
+                            }
+                        }
+                        if im.mode == ImportMode::Required {
+                            return Err(im.name.clone());
+                        }
+                        continue;
+                    }
+                }
+            }
+
             let Some(req_ops) = engine.import_named_ops(i as u32) else {
                 return Err(im.name.clone());
             };
-            // 1. Direct named offer match (`names[im.name]`).
+            // 1. Direct named offer or grouped `HostVtable` match (`names[im.name]`).
             let mut bound = self.names.get(&im.name).copied().and_then(|h| {
                 let (_, entry) = self.caps.get_live(h)?;
                 let remap = entry_covers_ops(entry, &req_ops)?;
@@ -702,44 +769,64 @@ impl Powerbox {
                     }
                 }
             }
-            // 3. Built-in `AddressSpace` named imports (`vm_map`/`vm_unmap`/`vm_protect`/`vm_page_size`).
+            // 3. Canonical §3e / §13 / §22 fixed powerbox names via the single canonical resolver
+            //    (`temen_ir::default_cap_resolver`, Invariant 15) plus explicit `stdout`/`stdin`/`clock`.
             if bound.is_none() {
-                let addr_op = match im.name.as_str() {
-                    "vm_map" => Some(0u32),
-                    "vm_unmap" => Some(1u32),
-                    "vm_protect" => Some(2u32),
-                    "vm_page_size" => Some(3u32),
-                    _ => None,
-                };
-                if let Some(op_idx) = addr_op {
-                    if let Some((h, _)) = self
-                        .caps
-                        .iter_live()
-                        .find(|(_, e)| matches!(e.kind, CapKind::AddressSpace { .. }))
-                    {
-                        bound = Some((h, vec![op_idx]));
-                    }
-                }
-            }
-            // 4. Built-in §22 `Jit` named imports (`vm_jit_*`).
-            if bound.is_none() {
-                let jit_op = match im.name.as_str() {
-                    "vm_jit_compile" => Some(0u32),
-                    "vm_jit_invoke2" => Some(1u32),
-                    "vm_jit_release" => Some(2u32),
-                    "vm_jit_install" => Some(3u32),
-                    "vm_jit_uninstall" => Some(4u32),
-                    "vm_jit_compile_linked" => Some(5u32),
-                    "vm_jit_unit_info" => Some(6u32),
-                    _ => None,
-                };
-                if let Some(op_idx) = jit_op {
-                    if let Some((h, _)) = self
-                        .caps
-                        .iter_live()
-                        .find(|(_, e)| matches!(e.kind, CapKind::Jit { .. }))
-                    {
-                        bound = Some((h, vec![op_idx]));
+                let resolved =
+                    temen_ir::default_cap_resolver(&im.name).or(match im.name.as_str() {
+                        "stdout" => Some(temen_ir::ResolvedCap {
+                            type_id: cap_id::STREAM,
+                            op: 1,
+                        }),
+                        "stdin" => Some(temen_ir::ResolvedCap {
+                            type_id: cap_id::STREAM,
+                            op: 0,
+                        }),
+                        "clock" | "clock_now" => Some(temen_ir::ResolvedCap {
+                            type_id: cap_id::CLOCK,
+                            op: 0,
+                        }),
+                        _ => None,
+                    });
+                if let Some(rc) = resolved {
+                    let h_opt = match rc.type_id {
+                        cap_id::STREAM => {
+                            let target = if im.name == "stderr" {
+                                "stderr"
+                            } else if rc.op == 0 {
+                                "stdin"
+                            } else {
+                                "stdout"
+                            };
+                            self.names
+                                .get(target)
+                                .copied()
+                                .filter(|&h| self.caps.get_live(h).is_some())
+                        }
+                        cap_id::EXIT => self
+                            .names
+                            .get("exit")
+                            .copied()
+                            .filter(|&h| self.caps.get_live(h).is_some()),
+                        cap_id::CLOCK => self
+                            .names
+                            .get("clock")
+                            .copied()
+                            .filter(|&h| self.caps.get_live(h).is_some()),
+                        cap_id::ADDRESS_SPACE => self
+                            .caps
+                            .iter_live()
+                            .find(|(_, e)| matches!(e.kind, CapKind::AddressSpace { .. }))
+                            .map(|(h, _)| h),
+                        cap_id::JIT => self
+                            .caps
+                            .iter_live()
+                            .find(|(_, e)| matches!(e.kind, CapKind::Jit { .. }))
+                            .map(|(h, _)| h),
+                        _ => None,
+                    };
+                    if let Some(h) = h_opt {
+                        bound = Some((h, vec![rc.op]));
                     }
                 }
             }
@@ -763,6 +850,7 @@ impl Powerbox {
             }
         }
         next.active = self.active;
+        next.import_templates = self.import_templates.clone();
         for (name, &old_h) in &self.names {
             if let Some(&new_h) = remap.get(&old_h) {
                 next.names.insert(name.clone(), new_h);
@@ -844,6 +932,15 @@ fn entry_covers_ops(entry: &CapEntry, req_ops: &[(String, FuncType)]) -> Option<
     if let Some(prov_ops) = entry_offer_ops(entry) {
         return coverage_remap(req_ops, prov_ops);
     }
+    if let CapKind::Host {
+        vtable: Some(ref vt),
+        ..
+    } = entry.kind
+    {
+        let prov_ops: Vec<(String, FuncType)> =
+            vt.0.iter().cloned().zip(vt.1.iter().cloned()).collect();
+        return coverage_remap(req_ops, &prov_ops);
+    }
     None
 }
 
@@ -899,6 +996,21 @@ impl Engine {
         self.export_func("main")
             .or_else(|| self.export_func("_start"))
             .unwrap_or(0)
+    }
+
+    /// Number of parameters declared by function `fidx` (`0` if out of range).
+    pub fn func_num_params(&self, fidx: u32) -> usize {
+        match self {
+            Engine::Bytecode(c) => c
+                .funcs
+                .get(fidx as usize)
+                .map_or(0, |f| usize::from(f.num_params)),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(c) => c
+                .func_arities
+                .get(fidx as usize)
+                .map_or(0, |(p, _)| usize::from(*p)),
+        }
     }
 
     /// Resolve `TypeEntry::Interface(ty_idx)` into its `(name, FuncType)` op list.
@@ -970,6 +1082,17 @@ pub(crate) fn materialize_grant(
             label,
             kind: CapKind::Budget(*bid),
         }),
+        GrantKind::BudgetLimits(limits) => {
+            let bid = runtime
+                .budgets
+                .split(parent_budget, *limits)
+                .ok_or(Trap::CapFault)?;
+            Ok(CapEntry {
+                type_id: cap_id::BUDGET,
+                label,
+                kind: CapKind::Budget(bid),
+            })
+        }
         GrantKind::AddressSpace { base, size } => Ok(CapEntry {
             type_id: cap_id::ADDRESS_SPACE,
             label,
@@ -1241,9 +1364,10 @@ pub(crate) fn dispatch_cap_call(
         let Some((entry, mapped_op)) = resolved else {
             return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
         };
-        return DispatchOutcome::Result(invoke_offer_entry(
-            world, carrier_id, ctx, kind, &entry, mapped_op, args, fuel, tls, parallel,
-        ));
+        return dispatch_powerbox_entry(
+            world, carrier_id, ctx, kind, handle, &entry, mapped_op, args, nresults, fuel, tls,
+            parallel,
+        );
     }
 
     // `JitCode` tokens have no callable ops; they are passed to `cap_id::JIT` (`invoke`/`release`/`install`).
@@ -1742,7 +1866,15 @@ fn dispatch_import_attach(world: &Arc<DomainWorld>, import_idx: u32, args: &[i64
     let Some((_, entry)) = pb.caps.get_live(new_handle) else {
         return CapOutcome::Ready(vec![errno::EINVAL]);
     };
-    let Some(remap) = entry_covers_ops(entry, &req_ops) else {
+    let remap = if let Some(r) = entry_covers_ops(entry, &req_ops) {
+        r
+    } else if let Some(Some((req_tid, req_op))) = pb.import_templates.get(slot).copied() {
+        if entry.type_id == req_tid {
+            vec![req_op]
+        } else {
+            return CapOutcome::Ready(vec![errno::EINVAL]);
+        }
+    } else {
         return CapOutcome::Ready(vec![errno::EINVAL]);
     };
     if pb.import_bindings.len() <= slot {

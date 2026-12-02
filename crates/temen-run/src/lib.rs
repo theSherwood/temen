@@ -6528,39 +6528,6 @@ struct JitRun {
     snapshot: Vec<u8>,
 }
 
-/// Run a **prebuilt** single-threaded powerbox `cm` (compiled once by [`PowerboxProgram`]) over
-/// `host` — the compile-once/run-many counterpart of [`jit_proc::run_image`]'s unlocked shape,
-/// with the `CompiledModule::compile` step lifted out so it is paid once, not per run. Only the
-/// single-threaded, non-hosting shape is served here (the caller refuses anything else at
-/// [`PowerboxProgram::compile`] time), so there is no `locked`/fiber/thread-hosting arm.
-///
-/// # Safety
-/// `host` **must** be the same `Host` allocation whose address was baked as the `call.cap` ctx (and
-/// read by [`fast_cap_resolver`]) when `cm` was compiled — [`PowerboxProgram`] keeps it boxed so the
-/// address is stable and only resets its *contents* between runs. `cm` is not moved during the call.
-unsafe fn powerbox_run_prebuilt(
-    cm: &mut CompiledModule,
-    host: &mut Host,
-    slots: &[i64],
-    init_mem: Option<&[u8]>,
-) -> Result<JitRun, temen_jit::JitError> {
-    // Register the live module for the cap thunk's mid-run re-entry, exactly as the one-shot
-    // unlocked path does (`jit_proc::run_image`); cleared after the run so no stale ctx leaks
-    // into the next one. The hooks / budget taker are installed once at compile time.
-    host.set_jit_native_ctx(cm as *mut CompiledModule as usize);
-    // `run_raw` allocates a fresh guest window and re-applies the module's data segments every call
-    // (temen-jit `run_raw`), so successive runs over the same `cm` never share guest memory — each is
-    // as independent as a fresh `run_powerbox`.
-    let r = CompiledModule::run_raw(cm, slots, init_mem, None);
-    host.set_jit_native_ctx(0);
-    r.map(|(outcome, snapshot)| JitRun {
-        outcome,
-        backtrace: cm.last_trap_backtrace().to_vec(),
-        trap_fiber: cm.last_trap_fiber(),
-        snapshot,
-    })
-}
-
 /// Run `module`'s entry (function 0) on the JIT under the MVP powerbox (§3e): a writable
 /// `stdout`, a readable `stdin` seeded from `stdin`, and `Exit` — the three handles the
 /// frontend's `_start` expects, granted in declared order. Returns the outcome and captured
@@ -6683,27 +6650,7 @@ pub fn run_powerbox_with_host(
 /// for those (they compile per call anyway). This keeps the reused-native-code TCB surface small and
 /// its soundness argument the same one the one-shot non-locked path already makes.
 pub struct PowerboxProgram {
-    inner: PowerboxProgramInner,
-}
-
-enum PowerboxProgramInner {
-    Runtime(runtime_bridge::RuntimePowerboxProgram),
-    Legacy {
-        /// The instance whose fixed §3e grants are replayed onto the per-run host (`grant_caps`).
-        inst: Instance,
-        /// Guest window size in bytes (0 when the module declares no memory), for window-scoped grants.
-        win: u64,
-        /// The powerbox host, **boxed so its heap address is stable**: that address was baked as the
-        /// `call.cap` ctx (and is read by [`fast_cap_resolver`]) when `cm` was compiled, so it must not
-        /// move. Only its *contents* are reset between runs.
-        host: Box<Host>,
-        /// The module compiled once against `&*host`. Boxed so its address (registered as the native
-        /// re-entry ctx each run) is stable across moves of the `PowerboxProgram`.
-        cm: Box<CompiledModule>,
-        /// #2113 — the fuel cell `cm`'s code charges, boxed so its baked address is stable: each run
-        /// re-arms it from the run's own node.
-        fuel: Box<temen_jit::FuelCell>,
-    },
+    inner: runtime_bridge::RuntimePowerboxProgram,
 }
 
 impl PowerboxProgram {
@@ -6719,9 +6666,7 @@ impl PowerboxProgram {
         temen_verify::verify_module(&module)
             .map_err(|e| format!("verification failed (fail-closed): {e:?}"))?;
         validate_powerbox_manifest(&module)?;
-        // Refuse the shapes the one-shot path routes away from the single-threaded non-locked JIT
-        // arm — the only arm this cache implements. Mirrors `Instance::run_with_caps`'s TreeWalk
-        // fallback predicate plus the concurrency (locked-thunk) case.
+        // Refuse the shapes the cached single-threaded compute path explicitly declines.
         if jit_proc::locked(&module) || module.funcs.iter().any(|f| f.uses_concurrency()) {
             return Err(
                 "PowerboxProgram: module uses §12 concurrency (cont.*/thread.*/futex), serves \
@@ -6738,131 +6683,20 @@ impl PowerboxProgram {
                     .into(),
             );
         }
-        let win = module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
         let inst = Instance {
             module: Arc::new(module),
             binding: None,
             hooks: None,
         };
-        if let Some(rt) = runtime_bridge::RuntimePowerboxProgram::try_compile(&inst, win) {
-            return Ok(PowerboxProgram {
-                inner: PowerboxProgramInner::Runtime(rt),
-            });
-        }
-        // The powerbox host, boxed for a stable address = the baked `call.cap` ctx (also read by
-        // `fast_cap_resolver`). Granted here so the host is in the same shape the one-shot path
-        // compiles against, and so `jit_hosts_fibers()` is known below. `run` resets these contents
-        // (fresh caps re-granted deterministically) each call, but the box — hence the address — stays.
-        let mut host = Box::new(Host::new());
-        let cc = CapCtx::Raw(&mut *host as *mut Host);
-        inst.grant_caps(&mut host, win);
-        let mut fuel = temen_jit::FuelCell::fixed(0);
-        let mut cm = Box::new(
-            CompiledModule::compile(
-                &inst.module,
-                0,
-                cc.thunk(),
-                cc.ptr(),
-                temen_ir::default_reserved_log2(),
-                // §14 module children (ops 5/13/15) resolve their `Module` grant through the
-                // powerbox host — the ctx is that host's box (`cc.ptr()`), as `cap_thunk`'s.
-                Some(module_resolver),
-                None, // interrupt (no §5 watchdog in the cached path; see `run`)
-                Some(&mut *fuel as *mut _),
-                Some(fast_cap_resolver),
-                // #2113 — what its fibers charge. `run` replaces the host's contents each call, but this
-                // node's tree lives as long as the code, and holds the default grant.
-                run_node(&host),
-                CLI_JIT_TABLE_LOG2,
-                jit_proc::hosts_fibers(&inst.module, &host), // #3080 — stands up hosting
-            )
-            .map_err(|e| format!("JIT compile failed: {e:?}"))?,
-        );
-        // Mirror `jit_proc::compile_image`'s unlocked shape (the compile stood up fiber hosting if
-        // the program hosts fibers, `jit_proc::hosts_fibers`): install the production granted-child
-        // hooks + budget taker. Done once — the run-many path reuses this `cm`. Thread hosting is
-        // *not* enabled: that is the locked (concurrent) arm's job, and `uses_concurrency` modules —
-        // the only ones that could reach it — are refused above.
-        cm.set_grant_child_hooks(Some(production_grant_hooks(cc)));
-        cm.set_window_ready(Some(cc.window_ready()));
-        Ok(PowerboxProgram {
-            inner: PowerboxProgramInner::Legacy {
-                inst,
-                win,
-                host,
-                cm,
-                fuel,
-            },
-        })
+        let rt = runtime_bridge::RuntimePowerboxProgram::compile(inst)?;
+        Ok(PowerboxProgram { inner: rt })
     }
 
     /// Run the compiled program against `stdin`, reusing the native code. Returns the same [`Run`]
     /// (`outcome` + captured `stdout`/`stderr`) that `run_powerbox(module, stdin)` would, but without
-    /// recompiling. The host is reset to a fresh powerbox first, so each call is independent.
+    /// recompiling. Each call gets a fresh window and powerbox.
     pub fn run(&mut self, stdin: &[u8]) -> Result<Run, String> {
-        let PowerboxProgramInner::Legacy {
-            inst,
-            win,
-            host,
-            cm,
-            fuel,
-        } = &mut self.inner
-        else {
-            let PowerboxProgramInner::Runtime(rt) = &mut self.inner else {
-                unreachable!()
-            };
-            return rt.run(stdin);
-        };
-        // Reset the powerbox host **in place** — the box (hence the baked ctx address) is preserved,
-        // only the contents change: fresh stdin/stdout/stderr and caps re-granted in the same
-        // deterministic order (so the handle values the guest sees match what it saw when compiled).
-        **host = Host::new();
-        host.stdin = stdin.to_vec();
-        inst.grant_caps(host, *win);
-        // #2113 — the run's window and main vCPU, charged to its node, and the default fuel its code
-        // draws from it, as `run_powerbox`'s.
-        let window = RootWindow::fresh(&inst.module, temen_ir::default_reserved_log2());
-        let Some(node) = host.begin_activation(temen_interp::DEFAULT_FUEL, window) else {
-            return Err(no_room_for_run());
-        };
-        fuel.rearm(Some(Arc::new(HostNode(node))));
-        // No argv/env buffer: the cached path serves the plain compute powerbox (stdin in, stdout
-        // out), exactly like `run_powerbox`, which passes no args. `run_raw` seeds nothing extra.
-        // SAFETY: `host` is the same boxed allocation whose address was baked as `cm`'s ctx at
-        // compile time; `cm` is not moved during the call (we hold `&mut self`). No watchdog is
-        // armed, matching `run_powerbox` (as opposed to `run_powerbox_cfg` with a deadline).
-        let jr = unsafe { powerbox_run_prebuilt(cm, host, &[], None) };
-        fuel.rearm(None); // what the run drew and did not burn goes back to its node
-        let jr = jr.map_err(|e| format!("JIT run failed: {e:?}"))?;
-        // Fold a guest trap into an `Err` with its backtrace + trapping fiber, exactly as `jit_run`.
-        if let JitOutcome::Trapped(kind) = jr.outcome {
-            let msg = trapped_message(kind, jr.trap_fiber, &jr.backtrace);
-            return Err(trap_err_with_output(
-                msg,
-                &host.stdout_bytes(),
-                &host.stderr_bytes(),
-            ));
-        }
-        let folded = outcome_from_jit(&inst.module.funcs[0].results, jr.outcome);
-        let outcome = match folded {
-            Ok(o) => o,
-            Err(e) => {
-                return Err(trap_err_with_output(
-                    e,
-                    &host.stdout_bytes(),
-                    &host.stderr_bytes(),
-                ))
-            }
-        };
-        Ok(Run {
-            outcome,
-            // #1234: **not** `host.stdout` — the first stdio-inheriting child spawn moves this
-            // host's buffer into a shared sink, so the drain has to go through the accessor or a
-            // guest that sandboxed anything reads back as silent.
-            stdout: host.take_stdout(),
-            stderr: host.take_stderr(),
-            notes: host.take_notes(),
-        })
+        self.inner.run(stdin)
     }
 }
 
@@ -6973,16 +6807,7 @@ pub fn run_kernel(module: &Module, args: &[i64], limits: &Limits) -> Result<Vec<
     // direct library caller can't skip the verifier. Idempotent vs an already-verified module.
     temen_verify::verify_module(module)
         .map_err(|e| format!("verification failed (fail-closed): {e:?}"))?;
-    if let Some(res) = runtime_bridge::try_run_kernel(module, args, limits) {
-        return res;
-    }
-    let mut host = Host::new();
-    let (outcome, _, results) =
-        jit_run(module, 0, args, &mut host, limits, None, None, false, None)?;
-    match outcome_from_jit(&results, outcome)? {
-        Outcome::Returned(values) => Ok(values),
-        Outcome::Exited(code) => Err(format!("kernel called Exit({code})")),
-    }
+    runtime_bridge::run_kernel_native(module, args, limits)
 }
 
 /// Pack a typed [`Value`] into the raw `i64` register slot the JIT entry takes (the inverse of the
@@ -8325,6 +8150,9 @@ pub struct HostCap {
     /// `grant` mints the handle and this shape (op names + signatures) is coverage-matched
     /// against the consumer's grouped requirement at instantiation. Built by [`HostCap::iface`].
     iface: Option<Arc<Vec<(String, temen_ir::FuncType)>>>,
+    /// Stage 3b-1 native `temen-runtime` grant descriptor (populated for all built-in constructors
+    /// and `temen-posix`, `None` only for opaque `HostCap::custom` / `host_proc_region`).
+    pub(crate) runtime_grant: Option<runtime_bridge::RuntimeGrant>,
 }
 
 /// A host-native interface's **canonical shape**: op names and signatures in the providing
@@ -8480,6 +8308,11 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::Std {
+                type_id: cap_id::STREAM,
+                inner_handle: temen_runtime::std_caps::STD_HANDLE_STDOUT,
+                op: 1,
+            }),
         }
     }
     /// A `Stream` read endpoint (stdin): `read(buf, len)` is op 0.
@@ -8491,6 +8324,11 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::Std {
+                type_id: cap_id::STREAM,
+                inner_handle: temen_runtime::std_caps::STD_HANDLE_STDIN,
+                op: 0,
+            }),
         }
     }
     /// The `Exit` lifecycle capability: `exit(code)` (op 0, noreturn).
@@ -8502,6 +8340,11 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::Std {
+                type_id: cap_id::EXIT,
+                inner_handle: temen_runtime::std_caps::STD_HANDLE_EXIT,
+                op: 0,
+            }),
         }
     }
     /// The `Clock` capability: `now(clock_id) -> i64` (op 0).
@@ -8513,6 +8356,11 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::Std {
+                type_id: cap_id::CLOCK,
+                inner_handle: temen_runtime::std_caps::STD_HANDLE_CLOCK,
+                op: 0,
+            }),
         }
     }
     /// Whole-window memory authority (an `AddressSpace` over the full window — CONSOLIDATION §4):
@@ -8530,6 +8378,7 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::AddressSpace { op }),
         }
     }
     /// A **host-defined** capability (iface [`cap_id::HOST_PROC`]) — arbitrary semantics behind a named
@@ -8549,6 +8398,7 @@ impl HostCap {
             + 'static,
     ) -> HostCap {
         let make = Arc::new(make);
+        let rt_make = Arc::clone(&make);
         HostCap {
             type_id: cap_id::HOST_PROC,
             op,
@@ -8577,6 +8427,14 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::ExternalProc {
+                op,
+                make: Arc::new(move || {
+                    let node = Host::new().own_node();
+                    rt_make(&node, Mint::Grant).expect("a grant always mints").0
+                }),
+                shared_key: None,
+            }),
         }
     }
 
@@ -8589,6 +8447,8 @@ impl HostCap {
         make: impl Fn(&NodeRef) -> (HostProc, temen_interp::CapState) + Send + Sync + 'static,
         fork: temen_interp::HostProcFork,
     ) -> HostCap {
+        let make = Arc::new(make);
+        let rt_make = Arc::clone(&make);
         HostCap {
             type_id: cap_id::HOST_PROC,
             op,
@@ -8601,12 +8461,22 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::ExternalProc {
+                op,
+                make: Arc::new(move || {
+                    let node = Host::new().own_node();
+                    rt_make(&node).0
+                }),
+                shared_key: None,
+            }),
         }
     }
     /// #1645 — a [`HostCap`] over a [`SharedHostProc`]: this slot's **one** powerbox entry, at `op`.
     /// See [`SharedHostProc`] for why a personality wants one entry rather than one per import.
     pub fn host_proc_shared(op: u32, slot: &SharedHostProc) -> HostCap {
         let slot = slot.clone();
+        let shared_key = Arc::as_ptr(&slot.granted) as usize;
+        let rt_make = Arc::clone(&slot.make);
         HostCap {
             type_id: cap_id::HOST_PROC,
             op,
@@ -8614,6 +8484,14 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::ExternalProc {
+                op,
+                make: Arc::new(move || {
+                    let node = Host::new().own_node();
+                    rt_make(&node).0
+                }),
+                shared_key: Some(shared_key),
+            }),
         }
     }
 
@@ -8639,6 +8517,7 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
+            runtime_grant: None,
         }
     }
     /// A fully custom binding: an explicit `(type_id, op)` and a re-grantable grant action. The escape
@@ -8655,6 +8534,7 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
+            runtime_grant: None,
         }
     }
 
@@ -8675,6 +8555,7 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::DetachedBudget { mem }),
         }
     }
 
@@ -8691,7 +8572,8 @@ impl HostCap {
     ///
     /// `None` if `provider` has no offer named `offer` or `op` is outside its op list.
     pub fn offer_func(provider: &Module, offer: &str, op: u32) -> Option<HostCap> {
-        let e = provider.resolve_impl_export(offer)?;
+        let export_idx = provider.impl_exports.iter().position(|e| e.name == offer)? as u32;
+        let e = &provider.impl_exports[export_idx as usize];
         if op as usize >= e.ops.len() {
             return None;
         }
@@ -8709,6 +8591,11 @@ impl HostCap {
                 policy: temen_interp::OfferPolicy::Single, // inert: pure offers race nothing
             }),
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::PureOffer {
+                provider: Arc::new(provider.clone()),
+                export_idx,
+                op,
+            }),
         })
     }
 
@@ -8746,7 +8633,8 @@ impl HostCap {
         op: u32,
         force: Option<temen_interp::OfferPolicy>,
     ) -> Option<HostCap> {
-        let e = provider.resolve_impl_export(offer)?;
+        let export_idx = provider.impl_exports.iter().position(|e| e.name == offer)? as u32;
+        let e = &provider.impl_exports[export_idx as usize];
         if op as usize >= e.ops.len() {
             return None;
         }
@@ -8755,6 +8643,11 @@ impl HostCap {
         } else {
             temen_interp::OfferPolicy::Single
         });
+        let rt_policy = force.map(|p| match p {
+            temen_interp::OfferPolicy::Single => temen_runtime::OfferPolicy::Single,
+            temen_interp::OfferPolicy::Threaded => temen_runtime::OfferPolicy::Threaded,
+        });
+        let prov_arc = Arc::new(provider.clone());
         Some(HostCap {
             type_id: 0, // unused: the real interface id is interned per-host at wiring
             op,
@@ -8765,10 +8658,16 @@ impl HostCap {
                 types: provider.types.clone().into(),
                 ops: e.ops.clone().into(),
                 op,
-                provider: Some(Arc::new(provider.clone())),
+                provider: Some(Arc::clone(&prov_arc)),
                 policy,
             }),
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::AnimatedOffer {
+                provider: prov_arc,
+                export_idx,
+                op,
+                policy: rt_policy,
+            }),
         })
     }
 
@@ -8785,13 +8684,16 @@ impl HostCap {
         shape: &IfaceShape,
         grant: impl Fn(&mut Host, u64) -> i32 + Send + Sync + 'static,
     ) -> HostCap {
+        let grant: GrantFn = Arc::new(grant);
+        let ops = Arc::new(shape.ops.clone());
         HostCap {
             type_id: 0, // the real interface id is the granted handle's, read back at wiring
             op: 0,
-            grant: Arc::new(grant),
+            grant: Arc::clone(&grant),
             unbound: false,
             offer: None,
-            iface: Some(Arc::new(shape.ops.clone())),
+            iface: Some(Arc::clone(&ops)),
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::Iface { shape: ops, grant }),
         }
     }
 
@@ -8807,6 +8709,7 @@ impl HostCap {
             unbound: true,
             offer: None,
             iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::Template { type_id, op }),
         }
     }
 }
@@ -8842,9 +8745,26 @@ impl Imports {
     /// N `HostCap::host_proc`s would mint N independent closures — N filesystems.) Bonus symmetry:
     /// the guest can also `self.resolve("{module}")` for the shared handle at runtime.
     pub fn provide_module(mut self, module: &str, cap: HostCap, fields: &[(&str, u32)]) -> Imports {
+        let shared_token = Arc::new(());
+        let shared_key = Arc::as_ptr(&shared_token) as usize;
         for &(field, op) in fields {
             let provider = cap.clone();
             let module_name = module.to_string();
+            let keep_token = Arc::clone(&shared_token);
+            let runtime_grant = match &cap.runtime_grant {
+                Some(runtime_bridge::RuntimeGrant::ExternalProc { make, .. }) => {
+                    let make = Arc::clone(make);
+                    Some(runtime_bridge::RuntimeGrant::ExternalProc {
+                        op,
+                        make: Arc::new(move || {
+                            let _ = &keep_token;
+                            (make)()
+                        }),
+                        shared_key: Some(shared_key),
+                    })
+                }
+                _ => None,
+            };
             self.map.insert(
                 format!("{module}.{field}"),
                 HostCap {
@@ -8861,6 +8781,7 @@ impl Imports {
                             handle
                         }
                     }),
+                    runtime_grant,
                 },
             );
         }
@@ -9337,15 +9258,6 @@ impl Instance {
     /// I/O closures. The CLI's interactive mode installs a lazy stdin source and a stdout tee here
     /// (`Host::set_stdin_source` / `set_stream_tee`); an embedder can set any other per-run host
     /// policy the same way. `None` is exactly `run_with_caps`.
-    fn has_offers(&self) -> bool {
-        self.binding.as_ref().is_some_and(|b| {
-            b.imports
-                .map
-                .values()
-                .any(|c| c.offer.is_some() || c.unbound)
-        })
-    }
-
     pub fn run_with_caps_and_host(
         &self,
         backend: Backend,
@@ -9357,64 +9269,36 @@ impl Instance {
         let m = owned.as_ref().unwrap_or(&self.module);
         let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
         let args_blob = config.args_blob()?;
-        let init_mem = config.init_mem()?;
 
-        // §3.6 behavioral parity (narrowed by I36 slice 3): a **serve-qualified** module (service
-        // points, no park-capable seams — `bytecode::serve_qualifies`, the same predicate the
-        // bytecode engine's compile veto applies) now runs its serve loop natively on the JIT
-        // (the cap thunk's serve loop, #2166). Everything else `folds_to_oracle` catches — op-14
-        // offer mints, park-capable servers — leaves the JIT down the ladder: bytecode first, whose
-        // compile gate falls the rest through to the tree-walker.
+        // Stage 3b-1: route directly onto `temen-runtime` (Bytecode Coop/Parallel or Cranelift)
+        // with native `Powerbox`, `StdPowerbox`, `CapRouter`, offers, templates, §22 Jit, and
+        // `temen-posix` — zero `temen_interp::Host` construction on the native path.
+        if host_setup.is_none() {
+            if let Some(res) = runtime_bridge::try_run_instance_native(
+                backend,
+                self,
+                m,
+                config,
+                args_blob.clone(),
+                extra_caps,
+                false,
+            ) {
+                return res;
+            }
+        }
+
+        let init_mem = config.init_mem()?;
         let backend = if matches!(backend, Backend::Jit) && folds_to_oracle(m) {
             Backend::Bytecode
         } else {
             backend
         };
         let mut host = self.powerbox_host(config, win, extra_caps);
-        // #2254: the bytecode engine runs every vCPU of a run on one thread. A module it declines
-        // runs on the tree-walker's pool and still reports 1, which costs parallelism, not
-        // correctness. Before `host_setup`, so an embedder's hook can say otherwise.
         if matches!(backend, Backend::Bytecode) {
             host.set_workers(1);
         }
-        let has_host_setup = host_setup.is_some();
         if let Some(setup) = host_setup {
             setup(&mut host);
-        }
-        let legacy_jit_kernel =
-            has_host_setup && jit_kernel::admit(m, &host, config.jit_code.is_some()).is_ok();
-        if !legacy_jit_kernel
-            && config.jit_code.is_none()
-            && matches!(backend, Backend::Bytecode | Backend::Jit)
-        {
-            match runtime_bridge::try_run_instance(
-                backend,
-                m,
-                host,
-                &config.limits,
-                args_blob,
-                self.has_offers(),
-                false,
-            ) {
-                runtime_bridge::TryRunOutcome::Ran(Ok((outcome, mut host))) => {
-                    return Ok(Run {
-                        outcome,
-                        stdout: host.take_stdout(),
-                        stderr: host.take_stderr(),
-                        notes: host.take_notes(),
-                    });
-                }
-                runtime_bridge::TryRunOutcome::Ran(Err((e, host))) => {
-                    return Err(trap_err_with_output(
-                        e,
-                        &host.stdout_bytes(),
-                        &host.stderr_bytes(),
-                    ));
-                }
-                runtime_bridge::TryRunOutcome::Declined(returned_host) => {
-                    host = *returned_host;
-                }
-            }
         }
         let mut trap_bt: Vec<temen_interp::IrPc> = Vec::new();
         let folded = match backend {
@@ -9444,9 +9328,6 @@ impl Instance {
                 Err(e) => Err(e),
             },
         };
-        // On a trap, the guest's captured output is the single most useful diagnostic (a program that
-        // wrote a progress line / an error message before dying names its own problem) — but the plain
-        // `?` used to drop it with the `Host`. Fold it into the error instead.
         let outcome = match folded {
             Ok(o) => o,
             Err(e) => {
@@ -9521,37 +9402,21 @@ impl Instance {
         let m = owned.as_ref().unwrap_or(&self.module);
         let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
         let args_blob = config.args_blob()?;
-        let init_mem = config.init_mem()?;
 
-        let mut host = self.powerbox_host(config, win, extra_caps);
-        match runtime_bridge::try_run_instance(
+        if let Some(res) = runtime_bridge::try_run_instance_native(
             Backend::Bytecode,
+            self,
             m,
-            host,
-            &config.limits,
+            config,
             args_blob,
-            self.has_offers(),
+            extra_caps,
             true,
         ) {
-            runtime_bridge::TryRunOutcome::Ran(Ok((outcome, mut host))) => {
-                return Ok(Run {
-                    outcome,
-                    stdout: host.take_stdout(),
-                    stderr: host.take_stderr(),
-                    notes: host.take_notes(),
-                });
-            }
-            runtime_bridge::TryRunOutcome::Ran(Err((e, host))) => {
-                return Err(trap_err_with_output(
-                    e,
-                    &host.stdout_bytes(),
-                    &host.stderr_bytes(),
-                ));
-            }
-            runtime_bridge::TryRunOutcome::Declined(returned_host) => {
-                host = *returned_host;
-            }
+            return res;
         }
+
+        let init_mem = config.init_mem()?;
+        let mut host = self.powerbox_host(config, win, extra_caps);
         let mut fuel = config.limits.fuel();
         let cap = temen_interp::bytecode::compile_and_run_capture_over_parallel_with_host(
             m,
@@ -9611,11 +9476,10 @@ impl Instance {
         let m = owned.as_ref().unwrap_or(&self.module);
         let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
         let init_mem = config.init_mem()?;
+        let args_blob = config.args_blob()?;
 
-        // Two hosts, granted identically (grants are deterministic, so the handle vectors match).
+        // Oracle lane (`TreeWalk`).
         let mut hi = self.diff_host(config, win);
-        let mut hj = self.diff_host(config, win);
-
         let mut fuel = config.limits.fuel();
         let interp = run_interp(
             Backend::TreeWalk,
@@ -9627,6 +9491,83 @@ impl Instance {
             &mut hi,
         );
 
+        // Stage 3b-1: run the JIT lane natively on `temen-runtime` (`Engine::Cranelift`).
+        if let Some(jit_res) = runtime_bridge::try_run_instance_native(
+            Backend::Jit,
+            self,
+            m,
+            config,
+            args_blob,
+            &[],
+            true,
+        ) {
+            return match (interp, jit_res) {
+                (Ok(want), Ok(jit)) => {
+                    match jit.outcome {
+                        Outcome::Returned(got) if want == got => {}
+                        Outcome::Returned(got) => {
+                            return Err(format!(
+                                "interp/JIT results diverge: interp={want:?} jit={got:?}"
+                            ));
+                        }
+                        other => {
+                            return Err(format!(
+                                "interp/JIT outcomes diverge: interp={want:?} jit={other:?}"
+                            ));
+                        }
+                    }
+                    if hi.stdout_bytes() != jit.stdout.as_slice() {
+                        return Err("interp/JIT stdout diverge".into());
+                    }
+                    if hi.stderr_bytes() != jit.stderr.as_slice() {
+                        return Err("interp/JIT stderr diverge".into());
+                    }
+                    Ok(Run {
+                        outcome: Outcome::Returned(want),
+                        stdout: hi.take_stdout(),
+                        stderr: hi.take_stderr(),
+                        notes: hi.take_notes(),
+                    })
+                }
+                (Err(Trap::Exit(wi)), Ok(jit)) => {
+                    match jit.outcome {
+                        Outcome::Exited(gj) if wi == gj => {}
+                        Outcome::Exited(gj) => {
+                            return Err(format!(
+                                "interp/JIT exit codes diverge: interp={wi} jit={gj}"
+                            ));
+                        }
+                        other => {
+                            return Err(format!(
+                                "interp/JIT outcomes diverge: interp=Exit({wi}) jit={other:?}"
+                            ));
+                        }
+                    }
+                    if hi.stdout_bytes() != jit.stdout.as_slice() {
+                        return Err("interp/JIT stdout diverge".into());
+                    }
+                    if hi.stderr_bytes() != jit.stderr.as_slice() {
+                        return Err("interp/JIT stderr diverge".into());
+                    }
+                    Ok(Run {
+                        outcome: Outcome::Exited(wi),
+                        stdout: hi.take_stdout(),
+                        stderr: hi.take_stderr(),
+                        notes: hi.take_notes(),
+                    })
+                }
+                (Err(t), jit) if !matches!(t, Trap::Exit(_)) => Err(format!(
+                    "guest trapped under the interpreter ({t:?}); jit={jit:?}"
+                )),
+                (i, j) => Err(format!(
+                    "interp/JIT outcomes diverge: interp={i:?} jit={j:?}"
+                )),
+            };
+        }
+
+        // Legacy fallback only for unmigrated features (`mem_hooks`, `jit_code`,
+        // `limits.{channel,maps}`, opaque `HostCap::custom`).
+        let mut hj = self.diff_host(config, win);
         let (jit, results) = run_jit(
             m,
             &[],
@@ -9881,18 +9822,25 @@ impl Instance {
         let mut fuel = limits.fuel();
         let interp = run_with_host(m, fidx, args, &mut fuel, &mut h);
         let slots: Vec<i64> = args.iter().copied().map(value_slot).collect();
-        let (jit, _, _) = jit_run(
-            m,
-            fidx,
-            &slots,
-            &mut Host::new(),
-            &limits,
-            None,
-            None,
-            false,
-            None,
-        )?;
-        let outcome = diff_outcome(&m.funcs[fidx as usize].results, interp, jit)?;
+        let jit = runtime_bridge::run_kernel_func_native(m, fidx, &slots, &limits);
+        let outcome = match (interp, jit) {
+            (Ok(want), Ok(got)) if want == got => Outcome::Returned(want),
+            (Ok(want), Ok(got)) => {
+                return Err(format!(
+                    "interp/JIT results diverge: interp={want:?} jit={got:?}"
+                ));
+            }
+            (Err(t), jit) if !matches!(t, Trap::Exit(_)) => {
+                return Err(format!(
+                    "guest trapped under the interpreter ({t:?}); jit={jit:?}"
+                ));
+            }
+            (i, j) => {
+                return Err(format!(
+                    "interp/JIT outcomes diverge: interp={i:?} jit={j:?}"
+                ));
+            }
+        };
         Ok(Run {
             outcome,
             stdout: h.take_stdout(),
@@ -10152,33 +10100,20 @@ impl Instance {
         let win = module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
         let entry_sp = temen_ir::powerbox_entry_sp(&module);
 
+        if let Some(res) =
+            runtime_bridge::RuntimeSession::try_start(backend, self, &module, config, entry_sp)
+        {
+            return res.map(|rt| Session {
+                backend,
+                inner: SessionInner::Runtime(rt),
+            });
+        }
+
         let mut host = Host::new();
         host.stdin = config.stdin.clone();
         config.limits.grant(&mut host);
         host.set_handoff(config.handoff);
         self.grant_caps(&mut host, win);
-
-        if matches!(backend, Backend::Bytecode | Backend::Jit) {
-            match runtime_bridge::RuntimeSession::try_start(
-                backend,
-                &module,
-                host,
-                &config.limits,
-                entry_sp,
-                self.has_offers(),
-            ) {
-                runtime_bridge::TryStartSession::Started(Ok(rt)) => {
-                    return Ok(Session {
-                        backend,
-                        inner: SessionInner::Runtime(rt),
-                    });
-                }
-                runtime_bridge::TryStartSession::Started(Err(e)) => return Err(e),
-                runtime_bridge::TryStartSession::Declined(returned_host) => {
-                    host = *returned_host;
-                }
-            }
-        }
 
         // Run `_start` (func 0) once: run the module's initializer against the installed import
         // bindings. Capture the resulting window image as the session's persistent state.

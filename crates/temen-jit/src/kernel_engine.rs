@@ -516,6 +516,10 @@ pub trait KernelBridge: Send + Sync {
     /// Called when an injected async upcall returns normally or is unwound past by `longjmp`.
     fn on_upcall_finished(&self) {}
 
+    /// Record a symbolized guest trap backtrace captured on the trapping OS thread (`-g` debug
+    /// info, §5 W3). Default no-op.
+    fn record_trap_backtrace(&self, _frames: Vec<crate::JitFrameLoc>) {}
+
     /// Refill `fuel` from the domain's `BudgetTree` and charge 1 unit for the current safepoint.
     fn on_fuel_refill(&self, fuel: &mut FuelCell) -> Result<(), Trap>;
 
@@ -1420,6 +1424,32 @@ impl CompiledKernelModule {
         self.func_arities.first().copied()
     }
 
+    /// Symbolize one machine PC into a source frame using this module's sorted `src_ranges`.
+    pub fn symbolize(&self, pc: usize) -> Option<crate::JitFrameLoc> {
+        let pc = pc as u64;
+        let i = self.src_ranges.partition_point(|r| r.lo <= pc);
+        let r = self.src_ranges[..i].last().filter(|r| pc < r.hi)?;
+        Some(crate::JitFrameLoc {
+            func: r.func,
+            func_name: self.func_names.get(&r.func).cloned(),
+            file: self
+                .src_files
+                .get(r.file as usize)
+                .cloned()
+                .unwrap_or_default(),
+            line: r.line,
+            col: r.col,
+        })
+    }
+
+    /// Symbolize a captured hardware or explicit trap `(pc, rets)` into a source backtrace.
+    pub fn trap_backtrace(&self, pc: usize, rets: &[usize]) -> Vec<crate::JitFrameLoc> {
+        if self.src_ranges.is_empty() {
+            return Vec::new();
+        }
+        crate::symbolize_capture(pc, rets, |a| self.symbolize(a))
+    }
+
     /// Raw entry trampoline address for `funcs[0]` (`0` if absent or non-scalar), for Decision 31
     /// (`BridgeCapOutcome::InvokeUnit`) without requiring `unsafe` in `temen-runtime`.
     #[inline]
@@ -1564,13 +1594,26 @@ impl CompiledKernelModule {
         // their native stacks and releasing their `Arc<dyn KernelBridge>`).
         truncate_active_fibers(saved_fiber_depth);
         truncate_running_kfibers(saved_running_depth);
+        let captured_frame = mem::take_trap_frame();
         if faulted {
+            if let Some((pc, rets, _)) = captured_frame {
+                let bt = self.trap_backtrace(pc, &rets);
+                if !bt.is_empty() {
+                    holder.bridge.record_trap_backtrace(bt);
+                }
+            }
             return KernelRunOutcome::Trapped(Trap::MemoryFault);
         }
         if vmctx.is_host_unwind() {
             return KernelRunOutcome::HostUnwind;
         }
         if let Some(trap) = vmctx.take_trap() {
+            if let Some((pc, rets, _)) = captured_frame {
+                let bt = self.trap_backtrace(pc, &rets);
+                if !bt.is_empty() {
+                    holder.bridge.record_trap_backtrace(bt);
+                }
+            }
             return KernelRunOutcome::Trapped(trap);
         }
         KernelRunOutcome::Returned(results)
@@ -2880,6 +2923,7 @@ struct HostThunks {
     longjmp: FuncId,
     #[cfg(setjmp_rt)]
     setjmp: FuncId,
+    trap_capture: Option<FuncId>,
 }
 
 struct LocalThunks {
@@ -2903,6 +2947,7 @@ struct LocalThunks {
     longjmp: FuncRef,
     #[cfg(setjmp_rt)]
     setjmp: FuncRef,
+    trap_capture: Option<FuncRef>,
 }
 
 /// Compile a verified [`IrModule`] into a [`CompiledKernelModule`] using `bound_mode`.
@@ -2969,6 +3014,9 @@ pub fn compile_kernel_unit(
             crate::setjmp_rt::setjmp_addr() as *const u8,
         );
     }
+    if let Some(addr) = crate::trap_capture_addr() {
+        builder.symbol("krt_trap_capture", addr as *const u8);
+    }
 
     let mut jit = crate::code_ranges::arena_module(builder)
         .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
@@ -2988,6 +3036,12 @@ pub fn compile_kernel_unit(
         }
         jit.declare_function(name, Linkage::Import, &sig)
             .map_err(|e| KernelCompileError::Backend(e.to_string()))
+    };
+
+    let trap_capture = if m.debug_info.is_some() && crate::trap_capture_addr().is_some() {
+        Some(decl_host(&mut jit, "krt_trap_capture", &[I64], &[])?)
+    } else {
+        None
     };
 
     let host = HostThunks {
@@ -3026,6 +3080,7 @@ pub fn compile_kernel_unit(
         longjmp: decl_host(&mut jit, "krt_longjmp", &[I64, I64, I64, I32], &[])?,
         #[cfg(setjmp_rt)]
         setjmp: decl_host(&mut jit, "krt_libc_setjmp", &[I64], &[I32])?,
+        trap_capture,
     };
 
     // Declare all guest functions with `CallConv::Tail` and hidden param 0 = `vmctx: I64`.
@@ -3130,6 +3185,9 @@ pub fn compile_kernel_unit(
             longjmp: jit.declare_func_in_func(host.longjmp, &mut ctx.func),
             #[cfg(setjmp_rt)]
             setjmp: jit.declare_func_in_func(host.setjmp, &mut ctx.func),
+            trap_capture: host
+                .trap_capture
+                .map(|id| jit.declare_func_in_func(id, &mut ctx.func)),
         };
         let local_funcs: Vec<FuncRef> = func_ids
             .iter()
@@ -3383,6 +3441,7 @@ fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Co
                         &[ArgTag::Vmctx, ArgTag::FramePointer]
                     }
                     "krt_libc_setjmp" => &[ArgTag::JmpBuf],
+                    "krt_trap_capture" => &[ArgTag::FramePointer],
                     _ => &[],
                 };
                 c.ret = match name {
@@ -3557,7 +3616,7 @@ fn lower_func(
     let mem_base_var = b.declare_var(I64);
     let mem_guard_var = b.declare_var(I64);
     let poll_ptr_var = b.declare_var(I64);
-    let fp_var = uses_setjmp.then(|| b.declare_var(I64));
+    let fp_var = (uses_setjmp || thunks.trap_capture.is_some()).then(|| b.declare_var(I64));
 
     // Pre-create one CLIF block per IR block, plus dedicated trap/unwind blocks.
     let entry_setup = b.create_block();
@@ -3769,6 +3828,16 @@ fn emit_setjmp_leave(b: &mut FunctionBuilder, lctx: &LowerCtx) {
     {
         let _ = (b, lctx);
     }
+}
+
+/// Capture the trapping frame chain under `-g` (`krt_trap_capture`, §5 W3) and jump to `trap_blk`.
+#[inline]
+fn emit_jump_trap(b: &mut FunctionBuilder, lctx: &LowerCtx, tc: Value) {
+    if let (Some(cap_fn), Some(fv)) = (lctx.thunks.trap_capture, lctx.fp_var) {
+        let fp = b.use_var(fv);
+        b.ins().call(cap_fn, &[fp]);
+    }
+    b.ins().jump(lctx.trap_blk, &[BlockArg::Value(tc)]);
 }
 
 /// Emit `Inst::SetJmp` with `#2537`/`#2652` explicit stack-slot laundering of every live IR value,
@@ -4069,7 +4138,7 @@ fn emit_align_check(
     b.switch_to_block(bad);
     b.set_cold_block(bad);
     let tc = b.ins().iconst(I64, Trap::MemoryFault.code());
-    b.ins().jump(lctx.trap_blk, &[BlockArg::Value(tc)]);
+    emit_jump_trap(b, lctx, tc);
     b.switch_to_block(ok);
 }
 
@@ -4106,7 +4175,7 @@ fn lower_int_bin(
             b.switch_to_block(dz_blk);
             b.set_cold_block(dz_blk);
             let tc = b.ins().iconst(I64, Trap::DivByZero.code());
-            b.ins().jump(lctx.trap_blk, &[BlockArg::Value(tc)]);
+            emit_jump_trap(b, lctx, tc);
 
             b.switch_to_block(nz_blk);
             if matches!(op, BinOp::DivS | BinOp::RemS) {
@@ -4127,7 +4196,7 @@ fn lower_int_bin(
                 b.set_cold_block(ov_blk);
                 if op == BinOp::DivS {
                     let tc = b.ins().iconst(I64, Trap::IntOverflow.code());
-                    b.ins().jump(lctx.trap_blk, &[BlockArg::Value(tc)]);
+                    emit_jump_trap(b, lctx, tc);
                 } else {
                     let z = b.ins().iconst(clif, 0);
                     b.ins().jump(done_blk, &[BlockArg::Value(z)]);
@@ -4343,7 +4412,7 @@ fn lower_inst(
             b.switch_to_block(bad_blk);
             b.set_cold_block(bad_blk);
             let tc = b.ins().iconst(I64, Trap::BadConversion.code());
-            b.ins().jump(lctx.trap_blk, &[BlockArg::Value(tc)]);
+            emit_jump_trap(b, lctx, tc);
 
             b.switch_to_block(ok_blk);
             let dst_ty = if to == IntTy::I32 { I32 } else { I64 };
@@ -5326,7 +5395,7 @@ fn emit_indirect_resolve(
     b.switch_to_block(bad_blk);
     b.set_cold_block(bad_blk);
     let tc = b.ins().iconst(I64, Trap::IndirectCallType.code());
-    b.ins().jump(lctx.trap_blk, &[BlockArg::Value(tc)]);
+    emit_jump_trap(b, lctx, tc);
 
     b.switch_to_block(good_blk);
     let code_ptr = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 8);
@@ -5464,7 +5533,7 @@ fn lower_term(
         }
         Terminator::Unreachable => {
             let tc = b.ins().iconst(I64, Trap::Unreachable.code());
-            b.ins().jump(lctx.trap_blk, &[BlockArg::Value(tc)]);
+            emit_jump_trap(b, lctx, tc);
         }
     }
     Ok(())

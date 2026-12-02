@@ -310,6 +310,20 @@ impl CraneliftBridge {
 }
 
 impl KernelBridge for CraneliftBridge {
+    fn record_trap_backtrace(&self, frames: Vec<temen_jit::JitFrameLoc>) {
+        let converted = frames
+            .into_iter()
+            .map(|f| crate::driver::TrapFrameLoc {
+                func: f.func,
+                func_name: f.func_name,
+                file: f.file,
+                line: f.line,
+                col: f.col,
+            })
+            .collect();
+        self.world.record_trap_backtrace(converted);
+    }
+
     fn on_poll(
         &self,
         flags: u64,

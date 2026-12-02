@@ -215,3 +215,329 @@ block 0 (_sp: i64, delta: i64) {
         "Bytecode and Jit reactor sessions must execute on temen-runtime"
     );
 }
+
+#[test]
+fn run_diff_and_bare_kernel_diff_execute_on_temen_runtime() {
+    // 1. Powerbox `Instance::run_diff` executes its JIT lane on `temen-runtime`.
+    let powerbox = parse_module(
+        r#"
+memory 16
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  v = i64.const 99
+  return v
+}
+}
+"#,
+    )
+    .expect("parse");
+    let inst = instantiate(powerbox).expect("instantiate");
+    let before = runtime_cutover_count();
+    let r = inst.run_diff(&RunConfig::default()).expect("run_diff");
+    assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(99)]));
+    assert!(
+        runtime_cutover_count() > before,
+        "Instance::run_diff JIT lane must execute on temen-runtime"
+    );
+
+    // 2. Bare kernel `Instance::call` (`run_kernel_diff`) executes its JIT lane on `temen-runtime`.
+    let kernel = parse_module(
+        r#"
+export 0 func "mul" 0
+func (i64, i64) -> (i64) {
+block 0 (a: i64, b: i64) {
+  v = i64.mul a b
+  return v
+}
+}
+"#,
+    )
+    .expect("parse");
+    let kinst = instantiate(kernel).expect("instantiate");
+    let before = runtime_cutover_count();
+    let kr = kinst
+        .call("mul", &[Value::I64(6), Value::I64(7)])
+        .expect("call mul");
+    assert_eq!(kr.outcome, Outcome::Returned(vec![Value::I64(42)]));
+    assert!(
+        runtime_cutover_count() > before,
+        "Instance::run_kernel_diff JIT lane must execute on temen-runtime"
+    );
+}
+
+#[test]
+fn address_space_and_shared_region_execute_on_temen_runtime() {
+    // Mint a 64 KiB SharedRegion via addrspace op 5, map two aliases, verify cross-alias visibility.
+    let m = parse_module(
+        r#"
+memory 18
+data 16384 "addrspace"
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 16384
+  vl = i64.const 9
+  vas = self.resolve vp vl
+  vlen = i64.const 65536
+  vrh64 = call.cap 5 5 (i64) -> (i64) vas (vlen)
+  vrh = i32.wrap_i64 vrh64
+  va = i64.const 65536
+  vb = i64.const 131072
+  vz = i64.const 0
+  vprot = i32.const 3
+  _m0 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vrh (va, vz, vlen, vprot)
+  _m1 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vrh (vb, vz, vlen, vprot)
+  vval = i64.const 777
+  i64.store va vval
+  vgot = i64.load vb
+  return vgot
+}
+}
+"#,
+    )
+    .expect("parse");
+    let inst = instantiate(m).expect("instantiate");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let before = runtime_cutover_count();
+        let r = inst
+            .run(backend, &RunConfig::default())
+            .expect("region round-trip");
+        assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(777)]));
+        assert!(
+            runtime_cutover_count() > before,
+            "{backend:?} AddressSpace/SharedRegion must execute on temen-runtime"
+        );
+    }
+}
+
+#[test]
+fn offers_templates_iface_and_spawn_limit_execute_on_temen_runtime() {
+    use temen_ir::{cap_id, FuncType, ValType};
+    use temen_run::{instantiate_with_imports, Imports};
+
+    // 1. Pure offer (`HostCap::offer_func`) and animated offer (`HostCap::offer_proc`).
+    let provider = parse_module(
+        r#"
+memory 16
+type 0 func (i64) -> (i64)
+type 1 interface { inc: 0 }
+export 0 interface "counter" 1 { inc: 0 }
+export 1 interface "adder" 1 { inc: 1 }
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  vp = i64.const 16384
+  vc = i64.load vp
+  vn = i64.add vc x
+  i64.store vp vn
+  return vn
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  v1 = i64.const 1
+  vr = i64.add x v1
+  return vr
+}
+}
+"#,
+    )
+    .expect("parse provider");
+
+    let consumer = parse_module(
+        r#"
+import 0 "op" (i64) -> (i64)
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  v10 = i64.const 10
+  va = call.import 0 (v10)
+  v5 = i64.const 5
+  vb = call.import 0 (v5)
+  vr = i64.add va vb
+  return vr
+}
+}
+"#,
+    )
+    .expect("parse consumer");
+
+    // Pure offer: (10+1) + (5+1) = 17.
+    let pure_imports = Imports::new().provide(
+        "op",
+        HostCap::offer_func(&provider, "adder", 0).expect("offer_func"),
+    );
+    let pure_inst = instantiate_with_imports(consumer.clone(), pure_imports).expect("inst pure");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let before = runtime_cutover_count();
+        let r = pure_inst.run(backend, &RunConfig::default()).expect("pure");
+        assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(17)]));
+        assert!(runtime_cutover_count() > before);
+    }
+
+    // Animated offer: first call 0+10=10, second 10+5=15 -> 25.
+    let anim_imports = Imports::new().provide(
+        "op",
+        HostCap::offer_proc(&provider, "counter", 0).expect("offer_proc"),
+    );
+    let anim_inst = instantiate_with_imports(consumer, anim_imports).expect("inst anim");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let before = runtime_cutover_count();
+        let r = anim_inst.run(backend, &RunConfig::default()).expect("anim");
+        assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(25)]));
+        assert!(runtime_cutover_count() > before);
+    }
+
+    // 2. Rebindable template (`HostCap::template` + `import.attach`).
+    let tmpl_mod = parse_module(
+        r#"
+memory 16
+data 16384 "hi"
+data 16400 "sink"
+import 0 "out" (i64, i64) -> (i64) rebindable
+import 1 "sink" (i64, i64) -> (i64)
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  vnp = i64.const 16400
+  vnl = i64.const 4
+  vh = self.resolve vnp vnl
+  vok = import.attach 0 vh
+  vp = i64.const 16384
+  vl = i64.const 2
+  vn = call.import 0 (vp, vl)
+  return vn
+}
+}
+"#,
+    )
+    .expect("parse tmpl");
+    let tmpl_imports = Imports::new()
+        .provide("out", HostCap::template(cap_id::STREAM, 1))
+        .provide("sink", HostCap::stdout());
+    let tmpl_inst = instantiate_with_imports(tmpl_mod, tmpl_imports).expect("inst tmpl");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let before = runtime_cutover_count();
+        let r = tmpl_inst.run(backend, &RunConfig::default()).expect("tmpl");
+        assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(2)]));
+        assert_eq!(r.stdout, b"hi");
+        assert!(runtime_cutover_count() > before);
+    }
+
+    // 3. Grouped `HostCap::iface` (HostVtable).
+    let iface_mod = parse_module(
+        r#"
+memory 16
+data 16384 "ok"
+type 0 func (i64, i64) -> (i64)
+type 1 interface { write: 0 }
+import 0 interface "io" 1
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 16384
+  vl = i64.const 2
+  vn = call.import 0.write (vp, vl)
+  return vn
+}
+}
+"#,
+    )
+    .expect("parse iface");
+    let rw = FuncType {
+        params: vec![ValType::I64, ValType::I64],
+        results: vec![ValType::I64],
+    };
+    let shape = temen_run::IfaceShape::new()
+        .op("read", rw.clone())
+        .op("write", rw);
+    let iface_imports = Imports::new().provide(
+        "io",
+        HostCap::iface(&shape, |h, _| h.grant_stream(temen_interp::StreamRole::Out)),
+    );
+    let iface_inst = instantiate_with_imports(iface_mod, iface_imports).expect("inst iface");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let before = runtime_cutover_count();
+        let r = iface_inst
+            .run(backend, &RunConfig::default())
+            .expect("iface");
+        assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(2)]));
+        assert_eq!(r.stdout, b"ok");
+        assert!(runtime_cutover_count() > before);
+    }
+
+    // 4. Native `Limits { spawn: Some(1), .. }` ceiling (root occupies the 1 task slot).
+    let spawn_mod = parse_module(
+        r#"
+export 0 func "_start" 0
+func () -> (i32) {
+block 0 () {
+  v0 = i64.const 4096
+  v1 = i64.const 0
+  vt = thread.spawn 1 v0 v1
+  return vt
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (_sp: i64, _arg: i64) {
+  vz = i64.const 0
+  return vz
+}
+}
+"#,
+    )
+    .expect("parse spawn");
+    let spawn_inst = instantiate(spawn_mod).expect("inst spawn");
+    let cfg = RunConfig {
+        limits: Limits {
+            spawn: Some(1),
+            ..Limits::default()
+        },
+        ..RunConfig::default()
+    };
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let before = runtime_cutover_count();
+        let err = spawn_inst
+            .run(backend, &cfg)
+            .expect_err("spawn past Limits.spawn must trap");
+        assert!(err.contains("ThreadFault"), "{backend:?}: {err}");
+        assert!(runtime_cutover_count() > before);
+    }
+}
+
+#[test]
+fn debug_trap_backtrace_works_on_bytecode_and_cranelift_via_temen_runtime() {
+    let m = parse_module(
+        r#"
+export 0 func "_start" 0
+func () -> (i64) {
+block 0 () {
+  va = i64.const 10
+  vb = i64.const 0
+  vq = i64.div_s va vb
+  return vq
+}
+}
+debug.file 0 "demo.c"
+debug.fname 0 "boom"
+debug.loc 0 0 2 0 42 5
+"#,
+    )
+    .expect("parse");
+    let inst = instantiate(m).expect("instantiate");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let before = runtime_cutover_count();
+        let err = inst
+            .run(backend, &RunConfig::default())
+            .expect_err("must trap with DivByZero");
+        assert!(
+            runtime_cutover_count() > before,
+            "{backend:?} must execute on temen-runtime"
+        );
+        assert!(err.contains("DivByZero"), "{backend:?}: {err}");
+        assert!(
+            err.contains("demo.c:42"),
+            "{backend:?} must carry -g source backtrace: {err}"
+        );
+    }
+}
