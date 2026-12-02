@@ -4,8 +4,8 @@
 //! wasm32/wasm64-clean) without breaking the `EXPORTS.md` ABI.
 
 use temen_browser::{
-    capture_exec, temen_run, temen_run0, temen_run_bench, temen_run_shared, temen_status,
-    STATUS_OK, STATUS_TRAP,
+    capture_exec, run_guest, run_roundtrip, run_threads, temen_run, temen_run0, temen_run_bench,
+    temen_run_shared, temen_status, STATUS_OK, STATUS_TRAP,
 };
 
 fn encode(src: &str) -> Vec<u8> {
@@ -145,4 +145,12 @@ block 0 (delta: i64) {
         i64::from_le_bytes(out.snapshot[32768..32776].try_into().unwrap()),
         142
     );
+}
+
+#[test]
+fn browser_smoke_probes_run_on_temen_runtime() {
+    assert_eq!(run_guest(0), 0);
+    assert_eq!(run_guest(1), 1_442_695_040_888_963_407);
+    assert_eq!(run_roundtrip(), 1_442_695_040_888_963_407);
+    assert_eq!(run_threads(), 4000);
 }

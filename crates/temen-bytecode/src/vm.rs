@@ -836,6 +836,47 @@ impl ExecState {
         self.regs.get(fr.base_reg + reg as usize).copied()
     }
 
+    /// Write SSA value `(block, val_idx)` in frame `frame_from_top` using `CompiledFunc::val_regs`.
+    pub fn write_ssa(
+        &mut self,
+        code: &Code,
+        frame_from_top: usize,
+        block: u32,
+        val_idx: u32,
+        val: Reg,
+    ) -> bool {
+        let Some(idx) = self.frames.len().checked_sub(1 + frame_from_top) else {
+            return false;
+        };
+        let Some(fr) = self.frames.get(idx) else {
+            return false;
+        };
+        let cur = fr.unit_code.as_deref().unwrap_or(code);
+        let Some(cf) = cur.funcs.get(fr.func as usize) else {
+            return false;
+        };
+        let Some(&reg) = cf
+            .val_regs
+            .get(block as usize)
+            .and_then(|b| b.get(val_idx as usize))
+        else {
+            return false;
+        };
+        let slot = fr.base_reg + reg as usize;
+        if let Some(r) = self.regs.get_mut(slot) {
+            *r = val;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Function index of the innermost active frame, if any.
+    #[inline]
+    pub fn top_func(&self) -> Option<u32> {
+        self.frames.last().map(|fr| fr.func)
+    }
+
     /// Current async upcall nesting depth on this context (capped at `MAX_SIG_HANDLER_NEST`).
     #[inline]
     pub fn upcall_depth(&self) -> usize {

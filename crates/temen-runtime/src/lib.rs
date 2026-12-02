@@ -34,7 +34,9 @@ use temen_kernel::{
 use temen_verify::{verify_module, VerifyError};
 
 pub use debug::{
-    CapTape, CapTapeRecord, DebugStop, DebugThreadInfo, RuntimeDebugSession, SchedTape,
+    AccessSinkFn, BlockedOn, CapTape, CapTapeRecord, DebugStop, DebugThreadInfo, JournalPolicy,
+    MemEvent, MemMapInfo, RuntimeDebugSession, SchedSinkFn, SchedTape, SchedTraceEvent,
+    ScheduledWrite,
 };
 pub use driver::{CoopPump, DomainSession, DomainWorld, PumpStep, RunOutput, TrapFrameLoc};
 pub use durable::{module_digest, thaw, thaw_with_args, BackedMapping};
@@ -42,7 +44,7 @@ pub use jit::{JitDurableMode, JitGrantConfig, DEFAULT_JIT_MAX_BLOB_BYTES, DEFAUL
 pub use mem::BytecodeMem;
 pub use powerbox::{GrantKind, ImportSlotRule, InitialGrant, OfferPolicy, Runtime};
 pub use region::{BlockingState, PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
-pub use std_caps::{CapRouter, StdPowerbox};
+pub use std_caps::{CapRouter, DeclaredCapHub, DeclaredCapRequest, StdPowerbox, StdStreamSnapshot};
 pub use temen_kernel;
 pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
 pub use temen_snapshot::runtime::{

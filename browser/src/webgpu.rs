@@ -142,3 +142,19 @@ impl temen_gpu::Window for Window<'_> {
         self.0.write_bytes(ptr, bytes)
     }
 }
+
+/// The guest's window over `temen_kernel::GuestMem` (`temen-runtime::CapHandler` seam).
+#[allow(dead_code)]
+pub struct KernelWindow<'m>(pub &'m dyn temen_kernel::GuestMem);
+
+impl temen_gpu::Window for KernelWindow<'_> {
+    fn read(&mut self, ptr: u64, len: u64) -> Option<Vec<u8>> {
+        let len = usize::try_from(len).ok()?;
+        let mut buf = vec![0u8; len];
+        self.0.read_bytes(ptr, &mut buf).ok()?;
+        Some(buf)
+    }
+    fn write(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
+        self.0.write_bytes(ptr, bytes).ok()
+    }
+}
