@@ -38,13 +38,19 @@ pub use debug::{
     MemEvent, MemMapInfo, RuntimeDebugSession, SchedSinkFn, SchedTape, SchedTraceEvent,
     ScheduledWrite,
 };
-pub use driver::{CoopPump, DomainSession, DomainWorld, PumpStep, RunOutput, TrapFrameLoc};
+pub use driver::{
+    validate_imports, CoopPump, DomainSession, DomainWorld, PumpStep, RunOutput, TrapFrameLoc,
+};
 pub use durable::{module_digest, thaw, thaw_with_args, BackedMapping};
 pub use jit::{JitDurableMode, JitGrantConfig, DEFAULT_JIT_MAX_BLOB_BYTES, DEFAULT_JIT_MAX_UNITS};
 pub use mem::BytecodeMem;
 pub use powerbox::{GrantKind, ImportSlotRule, InitialGrant, OfferPolicy, Runtime};
 pub use region::{BlockingState, PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
-pub use std_caps::{CapRouter, DeclaredCapHub, DeclaredCapRequest, StdPowerbox, StdStreamSnapshot};
+pub use std_caps::{
+    CapRouter, DeclaredCapHub, DeclaredCapRequest, StdPowerbox, StdStreamSnapshot,
+    STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_MEMORY, STD_HANDLE_STDERR, STD_HANDLE_STDIN,
+    STD_HANDLE_STDOUT,
+};
 pub use temen_kernel;
 pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
 pub use temen_snapshot::runtime::{

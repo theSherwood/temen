@@ -34,7 +34,9 @@ use crate::jit::{
 use crate::mem::BytecodeMem;
 #[cfg(not(target_family = "wasm"))]
 use crate::region::BlockingJob;
-use crate::region::{BlockingState, PipeState, RuntimeSharedRegion, DEFAULT_PIPE_CAP};
+use crate::region::{
+    BlockingState, PipeEndHandle, PipeState, RuntimeSharedRegion, DEFAULT_PIPE_CAP,
+};
 use crate::{
     compile_bytecode, BuildError, CapResult, CloneDomainPlan, Engine, ExecImageSource,
     ReplaceImagePlan, RunConfig, RunMode, SpawnProcessPlan,
@@ -43,20 +45,30 @@ use crate::{
 /// Bounded spawn grant record count & name length (matching `temen-interp` `#2349`).
 pub const MAX_SPAWN_GRANTS: u64 = 64;
 pub const MAX_GRANT_NAME: usize = 256;
+/// Sentinel handle in an op-17 spawn grant record that intentionally leaves an import (or trailing-`*`
+/// prefix) unbound (`VM_EMPTY`, #2219): satisfies strict manifest binding while leaving the slot empty
+/// so calling it traps `CapFault`.
+pub const GRANT_EMPTY: u32 = 0xC000_0000;
 
-/// Base ID for structurally interned interface types (kept well above `cap_id::*` 1..32).
-const IFACE_ID_BASE: u32 = 1000;
+/// Base ID for structurally interned guest interface types (D59: `0x1000_0000`).
+const IFACE_ID_BASE: u32 = cap_id::GUEST_IMPL_BASE;
 
 /// High-bit namespace reserved for `temen-runtime`-owned waitables (`ChildExit`, `ServeInbox`,
 /// `ServeReply`, `FutexEq`, `BlockingJob`, `Pipe`) so they cannot collide with embedder
 /// `CapHandler` `WaitableId`s.
 const RUNTIME_WAITABLE_BASE: u64 = 1u64 << 62;
 
-/// Outcome of [`dispatch_cap_call`]: either a standard [`CapResult`] or Decision 31 (`#3155`)
-/// direct invocation of a compiled §22 guest-JIT unit on the active Context / Carrier stack.
+/// Outcome of [`dispatch_cap_call`]: either a standard [`CapResult`], Decision 31 (`#3155`)
+/// direct invocation of a compiled §22 guest-JIT unit, or FORK.md §9.2 `self.clone_caller`.
 pub(crate) enum DispatchOutcome {
     Result(CapResult),
     InvokeJitUnit(Arc<RuntimeJitUnit>),
+    CloneCaller {
+        server: DomainId,
+        twin_domain: DomainId,
+        reply_orig: Option<i64>,
+        reply_twin: i64,
+    },
 }
 
 /// Concurrency admission policy for an animated library offer (`OFFER_TRANSPORT.md`, D58/7.4).
@@ -107,6 +119,13 @@ pub enum GrantKind {
     Blocking(Arc<BlockingState>),
     /// §22 Guest-JIT capability (`cap_id::JIT`, opt-in).
     Jit(JitGrantConfig),
+    /// Host-precompiled §22 Guest-JIT code unit (`cap_id::JIT_CODE`) bound to the named
+    /// [`GrantKind::Jit`] grant during root instantiation (verified + linked fail-closed).
+    JitCode {
+        jit_name: String,
+        blob: Vec<u8>,
+        symtab: Option<Vec<u8>>,
+    },
     /// Stateless pure guest offer (`OFFER_TRANSPORT.md` row 1): fresh empty world per call.
     PureOffer { engine: Engine, export_idx: u32 },
     /// Stateful animated library offer (`OFFER_TRANSPORT.md` row 2): persistent `DomainWorld`,
@@ -199,10 +218,12 @@ pub enum CapKind {
         table_idx: u32,
         unit_idx: u32,
     },
-    PipeEnd {
-        pipe: Arc<PipeState>,
-        is_write: bool,
+    StagedJitCode {
+        jit_name: String,
+        blob: Vec<u8>,
+        symtab: Option<Vec<u8>>,
     },
+    PipeEnd(PipeEndHandle),
     PureOffer(Arc<PureOffer>),
     AnimatedOffer(Arc<AnimatedProvider>),
     LiveOffer(Arc<LiveOffer>),
@@ -221,9 +242,36 @@ pub struct ChildEntry {
 }
 
 /// In-flight cross-domain live-offer call awaiting reply across a `CapOutcome::Park` re-execution.
-pub(crate) struct PendingLiveCall {
+pub(crate) enum PendingLiveCall {
+    AwaitingReply {
+        reply_waitable: WaitableId,
+        reply_slot: Arc<SvcReplySlot>,
+    },
+    WaitingTwin {
+        server: DomainId,
+        pid: i32,
+        join_waitable: WaitableId,
+    },
+}
+
+/// Active `ServeHandler` request tracked while executing so `self.clone_caller` / `self.reap`
+/// can deliver the caller's reply early without double-replying on handler return.
+pub(crate) struct ActiveServeReq {
     pub reply_waitable: WaitableId,
     pub reply_slot: Arc<SvcReplySlot>,
+    pub replied: bool,
+}
+
+/// Twin domain minted by a server's `self.clone_caller` (FORK.md §9.2) awaiting `self.reap`.
+#[derive(Clone)]
+pub(crate) enum ServeTwin {
+    /// Pre-registered by `clone_caller` before the waking caller completes cloning.
+    Pending,
+    /// Cloned twin domain running (or finished, awaiting reap).
+    Live {
+        world: Arc<DomainWorld>,
+        join_waitable: WaitableId,
+    },
 }
 
 /// Paused animated-offer invocation handed back on mid-run park (`OfferParked`, Bytecode).
@@ -328,6 +376,7 @@ pub struct Runtime {
     pub mode: RunMode,
     pub external_wake: bool,
     domains: Arc<Mutex<HashMap<DomainId, Weak<Domain>>>>,
+    worlds: Mutex<HashMap<DomainId, Weak<DomainWorld>>>,
     ifaces: Mutex<IfaceInterner>,
     next_domain: AtomicU32,
     next_pid: AtomicU32,
@@ -338,6 +387,8 @@ pub struct Runtime {
     pub(crate) coop_inbox: Mutex<VecDeque<CoopSpawn>>,
     coop_doorbell: Arc<(Mutex<u64>, Condvar)>,
     wait_checks: Mutex<HashMap<WaitKey, WaitCheck>>,
+    last_fault_addr: Mutex<Option<u64>>,
+    notes: Mutex<Vec<String>>,
     #[cfg(not(target_family = "wasm"))]
     process_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
@@ -392,6 +443,7 @@ impl Runtime {
             mode,
             external_wake,
             domains,
+            worlds: Mutex::new(HashMap::new()),
             ifaces: Mutex::new(IfaceInterner::default()),
             next_domain: AtomicU32::new(0),
             next_pid: AtomicU32::new(2),
@@ -402,9 +454,55 @@ impl Runtime {
             coop_inbox: Mutex::new(VecDeque::new()),
             coop_doorbell,
             wait_checks: Mutex::new(HashMap::new()),
+            last_fault_addr: Mutex::new(None),
+            notes: Mutex::new(Vec::new()),
             #[cfg(not(target_family = "wasm"))]
             process_threads: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn has_domains(&self) -> bool {
+        self.next_domain.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn record_note(&self, note: String) {
+        self.notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(note);
+    }
+
+    pub(crate) fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn register_world(&self, world: &Arc<DomainWorld>) {
+        self.worlds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(world.domain.id, Arc::downgrade(world));
+    }
+
+    pub(crate) fn world_of(&self, id: DomainId) -> Option<Arc<DomainWorld>> {
+        self.worlds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn record_last_fault_addr(&self, addr: u64) {
+        *self
+            .last_fault_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(addr);
+    }
+
+    pub(crate) fn take_last_fault_addr(&self) -> Option<u64> {
+        self.last_fault_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -641,6 +739,9 @@ pub struct Powerbox {
     pub owned_children: Vec<Arc<DomainWorld>>,
     /// Cached `ExportHandle` handles per `impl_exports` index.
     pub self_export_handles: HashMap<u32, i32>,
+    /// Named empty grants (`VM_EMPTY` / `GRANT_EMPTY`, #2219): exact import names or `prefix*`
+    /// patterns intentionally left unbound (never resolved by `self.resolve`, never listed).
+    pub empty_grants: Vec<String>,
     /// True if any initial grant or runtime grant has populated this powerbox.
     pub active: bool,
 }
@@ -655,8 +756,20 @@ impl Powerbox {
             children: Table::new(),
             owned_children: Vec::new(),
             self_export_handles: HashMap::new(),
+            empty_grants: Vec::new(),
             active: false,
         }
+    }
+
+    /// True if an explicit `GRANT_EMPTY` record (`name` or trailing-`*` prefix) covers `import_name`.
+    pub fn empty_grant_covers(&self, import_name: &str) -> bool {
+        self.empty_grants.iter().any(|pat| {
+            if let Some(prefix) = pat.strip_suffix('*') {
+                import_name.starts_with(prefix)
+            } else {
+                pat == import_name
+            }
+        })
     }
 
     /// Issue a capability into this powerbox, optionally registering a lookup `name`.
@@ -849,7 +962,7 @@ impl Powerbox {
             }
             if let Some(b) = bound {
                 self.import_bindings[i] = Some(b);
-            } else if im.mode == ImportMode::Required {
+            } else if im.mode == ImportMode::Required && !self.empty_grant_covers(&im.name) {
                 return Err(im.name.clone());
             }
         }
@@ -868,6 +981,7 @@ impl Powerbox {
         }
         next.active = self.active;
         next.import_templates = self.import_templates.clone();
+        next.empty_grants = self.empty_grants.clone();
         for (name, &old_h) in &self.names {
             if let Some(&new_h) = remap.get(&old_h) {
                 next.names.insert(name.clone(), new_h);
@@ -930,6 +1044,7 @@ impl Powerbox {
                 next.names.insert(name.clone(), new_h);
             }
         }
+        next.empty_grants = self.empty_grants.clone();
         (next, pairs)
     }
 }
@@ -1008,11 +1123,20 @@ impl Engine {
         }
     }
 
-    /// Default entry function when spawned as a §14 child: `"main"`, else `"_start"`, else `0`.
+    /// Default entry function when spawned as a §14 child: `"_start"`, else `"main"`, else `0`.
     pub fn child_entry_func(&self) -> u32 {
-        self.export_func("main")
-            .or_else(|| self.export_func("_start"))
+        self.export_func("_start")
+            .or_else(|| self.export_func("main"))
             .unwrap_or(0)
+    }
+
+    /// True if this module's child entry function satisfies `temen_ir::child_entry_ok`.
+    pub fn child_entry_ok(&self) -> bool {
+        match self {
+            Engine::Bytecode(c) => c.child_entry_ok,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(c) => c.child_entry_ok,
+        }
     }
 
     /// Number of parameters declared by function `fidx` (`0` if out of range).
@@ -1148,6 +1272,19 @@ pub(crate) fn materialize_grant(
             kind: CapKind::Jit {
                 table_idx: u32::MAX,
                 config: *cfg,
+            },
+        }),
+        GrantKind::JitCode {
+            jit_name,
+            blob,
+            symtab,
+        } => Ok(CapEntry {
+            type_id: cap_id::JIT_CODE,
+            label,
+            kind: CapKind::StagedJitCode {
+                jit_name: jit_name.clone(),
+                blob: blob.clone(),
+                symtab: symtab.clone(),
             },
         }),
         GrantKind::Host {
@@ -1373,7 +1510,7 @@ pub(crate) fn dispatch_cap_call(
     // 1. Reflection & self-service (`CAP_SELF_TYPE_ID`).
     if type_id == CAP_SELF_TYPE_ID {
         return DispatchOutcome::Result(CapResult::Kernel(dispatch_self(
-            world, carrier_id, ctx, op, args, fuel, tls, parallel,
+            world, carrier_id, ctx, kind, op, args, fuel, tls, parallel,
         )));
     }
 
@@ -1530,6 +1667,7 @@ fn dispatch_self(
     world: &Arc<DomainWorld>,
     carrier_id: CarrierId,
     ctx: ContextId,
+    kind: ContextKind,
     op: u32,
     args: &[i64],
     fuel: &mut FuelCell,
@@ -1651,6 +1789,141 @@ fn dispatch_self(
                 }
             }
         },
+        // op 11: `self.clone_caller([reply_orig,] reply_twin) -> twin_pid | -EINVAL` (FORK.md §9.2)
+        11 => {
+            let ContextKind::ServeHandler(call_id) = kind else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let (reply_orig, reply_twin) = if args.len() >= 2 {
+                (Some(args[0]), args[1])
+            } else {
+                (None, args.first().copied().unwrap_or(0))
+            };
+            let req_info = {
+                let mut active = world
+                    .active_serve_reqs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                active.get_mut(&call_id).and_then(|r| {
+                    if r.replied {
+                        None
+                    } else {
+                        r.replied = true;
+                        Some((r.reply_waitable, Arc::clone(&r.reply_slot)))
+                    }
+                })
+            };
+            let Some((reply_waitable, reply_slot)) = req_info else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let twin_domain = world.runtime.alloc_domain_id();
+            let pid = twin_domain.0 as i32;
+            world
+                .serve_twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pid, ServeTwin::Pending);
+            let dummy_req = SvcRequest {
+                call_id,
+                export_idx: 0,
+                op: 0,
+                args: Vec::new(),
+                reply_waitable,
+                reply: reply_slot,
+            };
+            world.serve.complete(
+                &world.waits,
+                &dummy_req,
+                SvcReply::CloneCaller {
+                    server: world.domain.id,
+                    twin_domain,
+                    reply_orig,
+                    reply_twin,
+                },
+            );
+            CapOutcome::Ready(vec![i64::from(pid)])
+        }
+        // op 12: `self.reap(pid[, flags]) -> status | 0 | -ECHILD | -EAGAIN | -EINVAL` (FORK.md §8.6)
+        12 => {
+            let ContextKind::ServeHandler(call_id) = kind else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            let pid = args.first().copied().unwrap_or(-1);
+            let nohang = (args.get(1).copied().unwrap_or(0) & 1) != 0;
+            let mut twins = world.serve_twins.lock().unwrap_or_else(|e| e.into_inner());
+            let target_pid = if pid == -1 {
+                // Any child: prefer an already-exited twin, else any live/pending twin.
+                if let Some((&p, _)) = twins.iter().find(|(_, st)| {
+                    matches!(st, ServeTwin::Live { world, .. } if world.domain.terminal_exit().is_some())
+                }) {
+                    Some(p)
+                } else {
+                    twins.keys().next().copied()
+                }
+            } else if pid > 0 {
+                let p = pid as i32;
+                twins.contains_key(&p).then_some(p)
+            } else {
+                None
+            };
+            let Some(p) = target_pid else {
+                return CapOutcome::Ready(vec![errno::ECHILD]);
+            };
+            match twins.get(&p).cloned() {
+                None => CapOutcome::Ready(vec![errno::ECHILD]),
+                Some(ServeTwin::Pending) => CapOutcome::Ready(vec![errno::EAGAIN]),
+                Some(ServeTwin::Live {
+                    world: twin_world,
+                    join_waitable,
+                }) => {
+                    if let Some(exit) = twin_world.domain.terminal_exit() {
+                        twins.remove(&p);
+                        drop(twins);
+                        CapOutcome::Ready(vec![reap_exit_status(&exit)])
+                    } else if nohang {
+                        drop(twins);
+                        CapOutcome::Ready(vec![0])
+                    } else {
+                        drop(twins);
+                        let req_info = {
+                            let mut active = world
+                                .active_serve_reqs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            active.get_mut(&call_id).and_then(|r| {
+                                if r.replied {
+                                    None
+                                } else {
+                                    r.replied = true;
+                                    Some((r.reply_waitable, Arc::clone(&r.reply_slot)))
+                                }
+                            })
+                        };
+                        let Some((reply_waitable, reply_slot)) = req_info else {
+                            return CapOutcome::Ready(vec![errno::EINVAL]);
+                        };
+                        let dummy_req = SvcRequest {
+                            call_id,
+                            export_idx: 0,
+                            op: 0,
+                            args: Vec::new(),
+                            reply_waitable,
+                            reply: reply_slot,
+                        };
+                        world.serve.complete(
+                            &world.waits,
+                            &dummy_req,
+                            SvcReply::WaitTwin {
+                                server: world.domain.id,
+                                pid: p,
+                                join_waitable,
+                            },
+                        );
+                        CapOutcome::Ready(vec![0])
+                    }
+                }
+            }
+        }
         // op 13: `fuel.remaining() -> i64`
         13 => {
             if !world.metered {
@@ -1672,17 +1945,20 @@ fn dispatch_self(
             let pipe_id = world.runtime.alloc_pipe_id();
             let r_wid = world.runtime.alloc_waitable();
             let w_wid = world.runtime.alloc_waitable();
-            let pipe = PipeState::new(pipe_id, DEFAULT_PIPE_CAP, r_wid, w_wid);
+            let pipe = PipeState::new(
+                pipe_id,
+                DEFAULT_PIPE_CAP,
+                r_wid,
+                w_wid,
+                Arc::clone(&world.waits),
+            );
             let (r_h, w_h) = {
                 let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
                 let Ok(r_h) = pb.insert(
                     CapEntry {
                         type_id: cap_id::STREAM,
                         label: None,
-                        kind: CapKind::PipeEnd {
-                            pipe: Arc::clone(&pipe),
-                            is_write: false,
-                        },
+                        kind: CapKind::PipeEnd(PipeEndHandle::new(Arc::clone(&pipe), false)),
                     },
                     None,
                 ) else {
@@ -1692,10 +1968,7 @@ fn dispatch_self(
                     CapEntry {
                         type_id: cap_id::STREAM,
                         label: None,
-                        kind: CapKind::PipeEnd {
-                            pipe: Arc::clone(&pipe),
-                            is_write: true,
-                        },
+                        kind: CapKind::PipeEnd(PipeEndHandle::new(pipe, true)),
                     },
                     None,
                 ) else {
@@ -1887,6 +2160,18 @@ fn run_serve_request(
         }
     };
     let ctx_kind = ContextKind::ServeHandler(req.call_id);
+    world
+        .active_serve_reqs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            req.call_id,
+            ActiveServeReq {
+                reply_waitable: req.reply_waitable,
+                reply_slot: Arc::clone(&req.reply),
+                replied: false,
+            },
+        );
     let handler_ctx = world.domain.register_context(ctx_kind, durable_slot);
     let outcome = run_inline_func(
         world,
@@ -1902,6 +2187,12 @@ fn run_serve_request(
         durable_slot,
         false,
     );
+    let already_replied = world
+        .active_serve_reqs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&req.call_id)
+        .is_some_and(|r| r.replied);
     if crate::durable::is_window_unwinding(world) {
         if let Some(slot) = durable_slot {
             world.record_unwound_serve_handler(req.call_id.0, func_idx, *tls, slot);
@@ -1911,13 +2202,17 @@ fn run_serve_request(
     world.domain.finish_context(handler_ctx);
     match outcome {
         InlineOutcome::Returned(vals) => {
-            world.serve.complete(&world.waits, &req, SvcReply::Ok(vals));
+            if !already_replied {
+                world.serve.complete(&world.waits, &req, SvcReply::Ok(vals));
+            }
             CapOutcome::Ready(vec![1])
         }
         InlineOutcome::Trapped(t) => {
-            world
-                .serve
-                .complete(&world.waits, &req, SvcReply::Trapped(t));
+            if !already_replied {
+                world
+                    .serve
+                    .complete(&world.waits, &req, SvcReply::Trapped(t));
+            }
             // Invariant 6: a trap inside a ServeHandler ends the server domain (caller gets -EPIPE).
             world.finish_domain(ContextExit::Trapped(t));
             CapOutcome::Trap(t)
@@ -2014,12 +2309,17 @@ fn dispatch_powerbox_entry(
         CapKind::Jit { table_idx, .. } => {
             dispatch_jit_cap(world, *table_idx as usize, op, args, nresults)
         }
-        CapKind::JitCode { .. } => {
+        CapKind::JitCode { .. } | CapKind::StagedJitCode { .. } => {
             DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)))
         }
-        CapKind::PipeEnd { pipe, is_write } => DispatchOutcome::Result(CapResult::Kernel(
-            dispatch_pipe_end(world, handle, pipe, *is_write, op, args),
-        )),
+        CapKind::PipeEnd(end) => DispatchOutcome::Result(CapResult::Kernel(dispatch_pipe_end(
+            world,
+            handle,
+            end.pipe(),
+            end.is_write(),
+            op,
+            args,
+        ))),
         CapKind::Host {
             type_id,
             inner_handle,
@@ -2037,9 +2337,9 @@ fn dispatch_powerbox_entry(
             ))
         }
         CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
-            DispatchOutcome::Result(invoke_offer_entry(
+            invoke_offer_entry(
                 world, carrier_id, ctx, kind, entry, op, args, fuel, tls, parallel,
-            ))
+            )
         }
     }
 }
@@ -2882,25 +3182,15 @@ fn dispatch_pipe_end(
         }
         // close() -> 0
         (_, 2) => {
-            if is_write {
-                pipe.close_write();
-                world.waits.notify(
-                    WaitKey::Object(pipe.readable_waitable),
-                    u32::MAX,
-                    WakeReason::Ready,
-                );
-            } else {
-                pipe.close_read();
-                world.waits.notify(
-                    WaitKey::Object(pipe.writable_waitable),
-                    u32::MAX,
-                    WakeReason::Ready,
-                );
-            }
-            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-            if let Named::Live(slot) = pb.caps.name(handle) {
-                pb.caps.retire(slot);
-            }
+            let retired = {
+                let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+                if let Named::Live(slot) = pb.caps.name(handle) {
+                    pb.caps.retire(slot)
+                } else {
+                    None
+                }
+            };
+            drop(retired);
             CapOutcome::Ready(vec![0])
         }
         _ => CapOutcome::Ready(vec![errno::EBADF]),
@@ -3313,8 +3603,11 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         (eng, bid, premap, freeze)
     };
 
-    // 1b. Invariant 14 R1 durable detached-spawn admission check (before budget/lane charges so
-    //     refusal charges nothing).
+    // 1b. Entry signature & Invariant 14 R1 durable detached-spawn admission checks (before
+    //     budget/lane charges so refusal charges nothing).
+    if !child_engine.child_entry_ok() {
+        return CapOutcome::Ready(vec![errno::ENOEXEC]);
+    }
     let parent_durable = world.domain.shadow_arena().is_some();
     if parent_durable && child_engine.shadow().is_none() {
         return CapOutcome::Ready(vec![errno::ENOEXEC]);
@@ -3358,8 +3651,45 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         }
     }
 
-    // 3. Parse named grant records from caller's guest memory (16 bytes each).
-    let mut child_grants: Vec<(String, CapEntry)> = Vec::with_capacity(rec.grants_n as usize);
+    // 3. Mint starter capabilities (`instantiator`, `addrspace`/`memory`, `budget`) and parse
+    //    named grant records from caller's guest memory (16 bytes each).
+    let child_log2 = size_override.or_else(|| child_engine.memory_size_log2());
+    let child_res_bytes = child_log2
+        .map(|l| {
+            let r = world.reserved_size_log2.unwrap_or(l).max(l);
+            1u64.checked_shl(u32::from(r)).unwrap_or(u64::MAX)
+        })
+        .unwrap_or(u64::MAX);
+    let mut child_grants: Vec<(String, CapEntry)> = Vec::with_capacity(3 + rec.grants_n as usize);
+    child_grants.push((
+        "instantiator".into(),
+        CapEntry {
+            type_id: cap_id::INSTANTIATOR,
+            label: Some("instantiator".into()),
+            kind: CapKind::Instantiator,
+        },
+    ));
+    child_grants.push((
+        "addrspace".into(),
+        CapEntry {
+            type_id: cap_id::ADDRESS_SPACE,
+            label: Some("addrspace".into()),
+            kind: CapKind::AddressSpace {
+                base: 0,
+                size: child_res_bytes,
+            },
+        },
+    ));
+    child_grants.push((
+        "budget".into(),
+        CapEntry {
+            type_id: cap_id::BUDGET,
+            label: Some("budget".into()),
+            kind: CapKind::Budget(child_budget),
+        },
+    ));
+    let starter_handles = (temen_ir::handles::pack(0, 1), temen_ir::handles::pack(1, 1));
+    let mut child_empty_grants: Vec<String> = Vec::new();
     for i in 0..rec.grants_n {
         let Some(off) = i
             .checked_mul(16)
@@ -3384,9 +3714,18 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         let Ok(name) = String::from_utf8(name_buf) else {
             return CapOutcome::Trap(Trap::CapFault);
         };
+        if let Some(star) = name.find('*') {
+            if g_handle as u32 != GRANT_EMPTY || star + 1 != name.len() {
+                return CapOutcome::Trap(Trap::CapFault);
+            }
+        }
+        if g_handle as u32 == GRANT_EMPTY {
+            child_empty_grants.push(name);
+            continue;
+        }
 
-        let entry = if (g_handle as u32) & GRANT_SERVE_LIVE_TAG != 0 {
-            let export_idx = (g_handle as u32) & !GRANT_SERVE_LIVE_TAG;
+        let entry = if (g_handle as u32) & 0xC000_0000 == GRANT_SERVE_LIVE_TAG {
+            let export_idx = (g_handle as u32) & 0x3FFF_FFFF;
             match make_live_offer_entry(&world.runtime, world, export_idx, Some(name.clone())) {
                 Ok(e) => e,
                 Err(e) => return CapOutcome::Ready(vec![e]),
@@ -3417,13 +3756,19 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         child_grants.push((name, entry));
     }
 
-    // 4. Validate optional spawn args buffer bounds.
-    if rec.args.1 > 0 {
-        let mut tmp = vec![0u8; rec.args.1.min(64 * 1024) as usize];
-        if mem.read_bytes(rec.args.0, &mut tmp).is_err() {
+    // 4. Validate and read optional spawn args payload (seeded at child's `module_args_base()`).
+    let args_payload: Vec<u8> = if rec.args.1 > 0 {
+        if !temen_ir::spawn_args_fit(rec.args.1) {
+            return CapOutcome::Ready(vec![errno::EINVAL]);
+        }
+        let mut buf = vec![0u8; rec.args.1 as usize];
+        if mem.read_bytes(rec.args.0, &mut buf).is_err() {
             return CapOutcome::Ready(vec![errno::EFAULT]);
         }
-    }
+        buf
+    } else {
+        Vec::new()
+    };
 
     // 5. Enforce D66 parallelism lane before spawning concurrent OS-thread child.
     let is_parallel_child = match &child_engine {
@@ -3444,7 +3789,8 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
 
     // 6. Construct child DomainWorld sharing this Runtime & BudgetTree.
     let join_waitable = world.runtime.alloc_waitable();
-    let child_world = match DomainWorld::new_in_runtime(
+    let child_aliases = [("memory".to_string(), "addrspace".to_string())];
+    let child_world = match DomainWorld::new_in_runtime_full(
         Arc::clone(&world.runtime),
         child_engine,
         child_budget,
@@ -3452,9 +3798,14 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         world.fuel_chunk,
         world.quantum,
         world.reserved_size_log2,
+        None,
+        None,
         Arc::clone(world.domain.hooks()),
         Arc::clone(&world.caps),
         child_grants,
+        &child_aliases,
+        &[],
+        &child_empty_grants,
     ) {
         Ok(w) => w,
         Err(Trap::MemoryFault) => return CapOutcome::Ready(vec![errno::ENOMEM]),
@@ -3468,6 +3819,19 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         window_exposed: false,
         freeze_exposed: parent_durable && parent_freeze,
     });
+    if !args_payload.is_empty() {
+        let write_res = child_world
+            .guest_mem_arc()
+            .ok_or(errno::EINVAL)
+            .and_then(|cm| {
+                cm.write_bytes(temen_ir::module_args_base(), &args_payload)
+                    .map_err(|_| errno::EFAULT)
+            });
+        if let Err(e) = write_res {
+            child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+            return CapOutcome::Ready(vec![e]);
+        }
+    }
     // 6b. Stage & map pre-mapped `SharedRegion` into child window before launch.
     if let Some(reg) = premap_region {
         let map_res = child_world
@@ -3516,7 +3880,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     };
 
     // 8. Launch child domain (cooperative queue or OS thread with D66 LaneGuard).
-    spawn_child_domain(world, child_world, lane_guard);
+    spawn_child_domain(world, child_world, lane_guard, starter_handles);
     CapOutcome::Ready(vec![i64::from(child_handle)])
 }
 
@@ -3568,7 +3932,7 @@ fn invoke_offer_entry(
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
-) -> CapResult {
+) -> DispatchOutcome {
     match &entry.kind {
         CapKind::Host {
             type_id,
@@ -3576,7 +3940,7 @@ fn invoke_offer_entry(
             ..
         } => {
             let mem_arc = caller_world.guest_mem_arc();
-            caller_world.caps.call_ex(
+            DispatchOutcome::Result(caller_world.caps.call_ex(
                 caller_world.domain.id,
                 ctx,
                 *inner_handle,
@@ -3584,12 +3948,14 @@ fn invoke_offer_entry(
                 mapped_op,
                 args,
                 mem_arc.as_deref(),
-            )
+            ))
         }
 
         CapKind::PureOffer(pure) => {
             let Some(&func_idx) = pure.func_indices.get(mapped_op as usize) else {
-                return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::CapFault,
+                )));
             };
             // Pure offer: stateless fresh domain world per call, caller pays fuel.
             let pure_world = match DomainWorld::new_in_runtime(
@@ -3605,7 +3971,11 @@ fn invoke_offer_entry(
                 Vec::new(),
             ) {
                 Ok(w) => w,
-                Err(_) => return CapResult::Kernel(CapOutcome::Ready(vec![errno::ENOMEM])),
+                Err(_) => {
+                    return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![
+                        errno::ENOMEM,
+                    ])));
+                }
             };
             let out = run_inline_func(
                 &pure_world,
@@ -3622,28 +3992,30 @@ fn invoke_offer_entry(
                 false,
             );
             pure_world.finish_domain(ContextExit::Returned(Vec::new()));
-            CapResult::Kernel(match out {
+            DispatchOutcome::Result(CapResult::Kernel(match out {
                 InlineOutcome::Returned(vals) => CapOutcome::Ready(vals),
                 InlineOutcome::Trapped(Trap::OutOfFuel) => CapOutcome::Trap(Trap::OutOfFuel),
                 InlineOutcome::Trapped(_) => CapOutcome::Ready(vec![errno::EPIPE]),
                 InlineOutcome::Parked { .. } => CapOutcome::Ready(vec![errno::EAGAIN]),
-            })
+            }))
         }
 
-        CapKind::AnimatedOffer(provider) => CapResult::Kernel(invoke_animated_offer(
-            caller_world,
-            carrier_id,
-            ctx,
-            kind,
-            provider,
-            mapped_op,
-            args,
-            fuel,
-            tls,
-            parallel,
-        )),
+        CapKind::AnimatedOffer(provider) => {
+            DispatchOutcome::Result(CapResult::Kernel(invoke_animated_offer(
+                caller_world,
+                carrier_id,
+                ctx,
+                kind,
+                provider,
+                mapped_op,
+                args,
+                fuel,
+                tls,
+                parallel,
+            )))
+        }
 
-        CapKind::LiveOffer(live) => CapResult::Kernel(invoke_live_offer(
+        CapKind::LiveOffer(live) => invoke_live_offer(
             caller_world,
             carrier_id,
             ctx,
@@ -3654,9 +4026,9 @@ fn invoke_offer_entry(
             fuel,
             tls,
             parallel,
-        )),
+        ),
 
-        _ => CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)),
+        _ => DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault))),
     }
 }
 
@@ -3808,9 +4180,9 @@ fn invoke_live_offer(
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
-) -> CapOutcome {
+) -> DispatchOutcome {
     let Some(&func_idx) = live.func_indices.get(mapped_op as usize) else {
-        return CapOutcome::Trap(Trap::CapFault);
+        return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
     };
 
     // Re-entrant self-call (#2742 / #2842 / #2804): target is our own domain -> execute
@@ -3819,7 +4191,9 @@ fn invoke_live_offer(
     if live.target.domain.id == caller_world.domain.id {
         let durable_slot = match caller_world.alloc_and_init_shadow_slot() {
             Ok(s) => s,
-            Err(e) => return CapOutcome::Ready(vec![e]),
+            Err(e) => {
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![e])))
+            }
         };
         let self_kind = ContextKind::ServeHandler(temen_kernel::CallId(0));
         let handler_ctx = caller_world
@@ -3843,50 +4217,83 @@ fn invoke_live_offer(
             if let Some(slot) = durable_slot {
                 caller_world.record_unwound_serve_handler(0, func_idx, *tls, slot);
             }
-            return CapOutcome::Ready(vec![0]);
+            return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![0])));
         }
         caller_world.domain.finish_context(handler_ctx);
-        return match outcome {
+        return DispatchOutcome::Result(CapResult::Kernel(match outcome {
             InlineOutcome::Returned(vals) => CapOutcome::Ready(vals),
             InlineOutcome::Trapped(t) => CapOutcome::Trap(t),
             InlineOutcome::Parked { .. } => CapOutcome::Ready(vec![errno::EAGAIN]),
-        };
+        }));
     }
 
     // Cross-domain live call: check if we already have an in-flight call (Invariant 7 re-exec).
-    let existing = caller_world
-        .pending_live_calls
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&ctx)
-        .map(|p| (p.reply_waitable, Arc::clone(&p.reply_slot)));
+    let existing = {
+        let pending = caller_world
+            .pending_live_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.get(&ctx).map(|p| match p {
+            PendingLiveCall::AwaitingReply {
+                reply_waitable,
+                reply_slot,
+            } => PendingLiveCall::AwaitingReply {
+                reply_waitable: *reply_waitable,
+                reply_slot: Arc::clone(reply_slot),
+            },
+            PendingLiveCall::WaitingTwin {
+                server,
+                pid,
+                join_waitable,
+            } => PendingLiveCall::WaitingTwin {
+                server: *server,
+                pid: *pid,
+                join_waitable: *join_waitable,
+            },
+        })
+    };
 
-    let (reply_waitable, reply_slot) = if let Some(pair) = existing {
-        pair
-    } else {
-        let reply_w = caller_world.runtime.alloc_waitable();
-        match live.target.serve.enqueue(
-            &caller_world.waits,
-            live.export_idx,
-            mapped_op,
-            args.to_vec(),
-            reply_w,
-        ) {
-            Ok((_cid, slot)) => {
-                caller_world
-                    .pending_live_calls
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        ctx,
-                        PendingLiveCall {
-                            reply_waitable: reply_w,
-                            reply_slot: Arc::clone(&slot),
-                        },
-                    );
-                (reply_w, slot)
+    if let Some(PendingLiveCall::WaitingTwin {
+        server,
+        pid,
+        join_waitable,
+    }) = existing
+    {
+        return wait_or_reap_serve_twin(caller_world, ctx, server, pid, join_waitable);
+    }
+
+    let (reply_waitable, reply_slot) = match existing {
+        Some(PendingLiveCall::AwaitingReply {
+            reply_waitable,
+            reply_slot,
+        }) => (reply_waitable, reply_slot),
+        _ => {
+            let reply_w = caller_world.runtime.alloc_waitable();
+            match live.target.serve.enqueue(
+                &caller_world.waits,
+                live.export_idx,
+                mapped_op,
+                args.to_vec(),
+                reply_w,
+            ) {
+                Ok((_cid, slot)) => {
+                    caller_world
+                        .pending_live_calls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            ctx,
+                            PendingLiveCall::AwaitingReply {
+                                reply_waitable: reply_w,
+                                reply_slot: Arc::clone(&slot),
+                            },
+                        );
+                    (reply_w, slot)
+                }
+                Err(e) => {
+                    return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![e])));
+                }
             }
-            Err(e) => return CapOutcome::Ready(vec![e]),
         }
     };
 
@@ -3900,9 +4307,31 @@ fn invoke_live_offer(
             .runtime
             .unregister_wait_check(WaitKey::Object(reply_waitable));
         return match reply {
-            SvcReply::Ok(vals) => CapOutcome::Ready(vals),
-            SvcReply::Err(e) => CapOutcome::Ready(vec![e]),
-            SvcReply::Trapped(_) => CapOutcome::Ready(vec![errno::EPIPE]),
+            SvcReply::Ok(vals) => {
+                DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vals)))
+            }
+            SvcReply::Err(e) => {
+                DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![e])))
+            }
+            SvcReply::Trapped(_) => {
+                DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![errno::EPIPE])))
+            }
+            SvcReply::CloneCaller {
+                server,
+                twin_domain,
+                reply_orig,
+                reply_twin,
+            } => DispatchOutcome::CloneCaller {
+                server,
+                twin_domain,
+                reply_orig,
+                reply_twin,
+            },
+            SvcReply::WaitTwin {
+                server,
+                pid,
+                join_waitable,
+            } => wait_or_reap_serve_twin(caller_world, ctx, server, pid, join_waitable),
         };
     }
 
@@ -3910,11 +4339,75 @@ fn invoke_live_offer(
     caller_world
         .runtime
         .register_wait_check(key, WaitCheck::ServeReply(reply_slot));
-    CapOutcome::Park {
+    DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Park {
         key,
         deadline: None,
         interruptible: true,
+    }))
+}
+
+fn wait_or_reap_serve_twin(
+    caller_world: &Arc<DomainWorld>,
+    ctx: ContextId,
+    server: DomainId,
+    pid: i32,
+    join_waitable: WaitableId,
+) -> DispatchOutcome {
+    let key = WaitKey::Object(join_waitable);
+    let Some(srv) = caller_world.runtime.world_of(server) else {
+        caller_world
+            .pending_live_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ctx);
+        caller_world.runtime.unregister_wait_check(key);
+        return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![errno::ECHILD])));
+    };
+    if let Some(status) = srv.try_reap_serve_twin(pid) {
+        caller_world
+            .pending_live_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ctx);
+        caller_world.runtime.unregister_wait_check(key);
+        return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![status])));
     }
+    let twin_domain = {
+        let twins = srv.serve_twins.lock().unwrap_or_else(|e| e.into_inner());
+        match twins.get(&pid) {
+            Some(ServeTwin::Live { world, .. }) => Some(Arc::clone(&world.domain)),
+            _ => None,
+        }
+    };
+    let Some(twin_dom) = twin_domain else {
+        caller_world
+            .pending_live_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ctx);
+        caller_world.runtime.unregister_wait_check(key);
+        return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![errno::ECHILD])));
+    };
+    caller_world
+        .pending_live_calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            ctx,
+            PendingLiveCall::WaitingTwin {
+                server,
+                pid,
+                join_waitable,
+            },
+        );
+    caller_world
+        .runtime
+        .register_wait_check(key, WaitCheck::ChildExit(twin_dom));
+    DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Park {
+        key,
+        deadline: None,
+        interruptible: true,
+    }))
 }
 
 // ---- Stage 2c (#3202): Transactional Process Ops (`execve`, `fork`, `pspawn`) ------------------
@@ -4309,34 +4802,44 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
     i64::from(pid)
 }
 
-/// Execute `fork` on `Engine::Bytecode` (Cooperative & Parallel): clones memory, powerbox, and
-/// `ExecState`, invokes `fork_factory` with `abandon` rollback, launches the twin returning `0`,
-/// and returns `child_pid` to the parent.
-pub(crate) fn execute_fork_bytecode(
+/// Encode a twin's [`ContextExit`] into the `self.reap` status word (FORK.md §8.6 / `#1057`).
+pub(crate) fn reap_exit_status(exit: &ContextExit) -> i64 {
+    match exit {
+        ContextExit::Returned(vals) => vals.first().copied().unwrap_or(0),
+        ContextExit::Exited(code) | ContextExit::Trapped(Trap::Exit(code)) => {
+            i64::from(*code) & 0xff
+        }
+        ContextExit::Trapped(_) => 128,
+    }
+}
+
+/// Shared bytecode domain-clone helper backing both POSIX `fork` and `self.clone_caller`
+/// (Invariant 15): charges budgets/lanes, clones memory + powerbox + JIT + `ExecState` with
+/// `reply_twin` delivered to the twin, and constructs the ready-to-launch child [`DomainWorld`].
+fn clone_bytecode_domain_inner(
     parent: &Arc<DomainWorld>,
     parent_exec: &ExecState,
-    plan: CloneDomainPlan,
-) -> i64 {
-    let CloneDomainPlan {
-        fork_factory,
-        child_pid,
-    } = plan;
+    child_id: DomainId,
+    pid: i32,
+    reply_twin: i64,
+    fork_factory: crate::TwinFactory,
+) -> Result<(Arc<DomainWorld>, ExecState, Option<LaneGuard>), i64> {
     let parent_img = parent.image();
     let code = match &parent_img.engine {
         Engine::Bytecode(c) => c,
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        Engine::Cranelift(_) => return temen_ir::errno::ENOSYS,
+        Engine::Cranelift(_) => return Err(temen_ir::errno::ENOSYS),
     };
     let budget = parent.domain.budget;
     let mem_bytes = parent_img.initial_mem_bytes;
 
     // 1. Charge tasks, memory, and (in Parallel mode) D66 lane before calling `fork_factory`.
     if !parent.budgets.charge_tasks(budget, 1) {
-        return errno::EAGAIN;
+        return Err(errno::EAGAIN);
     }
     if mem_bytes > 0 && !parent.budgets.charge_mem(budget, mem_bytes) {
         parent.budgets.refund_tasks(budget, 1);
-        return errno::ENOMEM;
+        return Err(errno::ENOMEM);
     }
     let needs_lane = match parent.runtime.mode {
         RunMode::Cooperative => false,
@@ -4349,14 +4852,14 @@ pub(crate) fn execute_fork_bytecode(
             None => {
                 parent.budgets.refund_mem(budget, mem_bytes);
                 parent.budgets.refund_tasks(budget, 1);
-                return errno::EAGAIN;
+                return Err(errno::EAGAIN);
             }
         }
     } else {
         None
     };
 
-    // 2. Clone memory snapshot, powerbox, and execution state (`0` delivered to twin).
+    // 2. Clone memory snapshot, powerbox, and execution state (`reply_twin` delivered to twin).
     let child_bmem = parent_img.bytecode_mem.as_ref().map(|m| m.clone_snapshot());
     let child_pb = parent
         .powerbox
@@ -4364,13 +4867,11 @@ pub(crate) fn execute_fork_bytecode(
         .unwrap_or_else(|e| e.into_inner())
         .clone_for_fork();
     let mut child_exec = parent_exec.clone();
-    child_exec.deliver_results(&[0]);
+    child_exec.deliver_results(&[reply_twin]);
 
     // 3. Mint child `Domain` with `LateHooks` and invoke `fork_factory`.
-    let pid = child_pid.unwrap_or_else(|| parent.runtime.alloc_pid());
     let late_hooks = LateHooks::new();
     let hooks_dyn: Arc<dyn temen_kernel::LifecycleHooks> = late_hooks.clone();
-    let child_id = parent.runtime.alloc_domain_id();
     let child_dom = Domain::new(child_id, budget, hooks_dyn);
     parent.runtime.register_domain(&child_dom);
     let child_ctl =
@@ -4382,7 +4883,7 @@ pub(crate) fn execute_fork_bytecode(
         drop(lane_guard);
         parent.budgets.refund_mem(budget, mem_bytes);
         parent.budgets.refund_tasks(budget, 1);
-        return errno::EAGAIN;
+        return Err(errno::EAGAIN);
     };
     late_hooks.set(twin.hooks);
 
@@ -4415,9 +4916,76 @@ pub(crate) fn execute_fork_bytecode(
     }
     // Keep `abandon` unused on success path (only invoked if pre-launch failed).
     let _ = twin.abandon;
-    parent.record_fork_twin(pid, Arc::clone(&child_world));
-    crate::driver::spawn_forked_bytecode_domain(parent, child_world, child_exec, lane_guard);
-    i64::from(pid)
+    Ok((child_world, child_exec, lane_guard))
+}
+
+/// Execute `fork` on `Engine::Bytecode` (Cooperative & Parallel): clones memory, powerbox, and
+/// `ExecState`, invokes `fork_factory` with `abandon` rollback, launches the twin returning `0`,
+/// and returns `child_pid` to the parent.
+pub(crate) fn execute_fork_bytecode(
+    parent: &Arc<DomainWorld>,
+    parent_exec: &ExecState,
+    plan: CloneDomainPlan,
+) -> i64 {
+    let CloneDomainPlan {
+        fork_factory,
+        child_pid,
+    } = plan;
+    let pid = child_pid.unwrap_or_else(|| parent.runtime.alloc_pid());
+    let child_id = parent.runtime.alloc_domain_id();
+    match clone_bytecode_domain_inner(parent, parent_exec, child_id, pid, 0, fork_factory) {
+        Ok((child_world, child_exec, lane_guard)) => {
+            parent.record_fork_twin(pid, Arc::clone(&child_world));
+            crate::driver::spawn_forked_bytecode_domain(
+                parent,
+                child_world,
+                child_exec,
+                lane_guard,
+            );
+            i64::from(pid)
+        }
+        Err(e) => e,
+    }
+}
+
+/// Execute FORK.md §9.2 `self.clone_caller` on `Engine::Bytecode`: clones `caller` into
+/// pre-allocated `twin_domain`, registers the twin under `server` for `self.reap`, launches
+/// the twin with `reply_twin`, and returns `reply_orig` (or `twin_domain.0` in pid mode).
+pub(crate) fn execute_clone_caller_bytecode(
+    caller: &Arc<DomainWorld>,
+    caller_exec: &ExecState,
+    server: DomainId,
+    twin_domain: DomainId,
+    reply_orig: Option<i64>,
+    reply_twin: i64,
+) -> i64 {
+    let pid = twin_domain.0 as i32;
+    let hooks = Arc::clone(caller.domain.hooks());
+    let caps = Arc::clone(&caller.caps);
+    let factory: crate::TwinFactory = Box::new(move |_pid, _did, _ctl, _waits| {
+        Some(crate::ForkedTwin {
+            hooks,
+            caps,
+            abandon: None,
+        })
+    });
+    match clone_bytecode_domain_inner(caller, caller_exec, twin_domain, pid, reply_twin, factory) {
+        Ok((twin_world, twin_exec, lane_guard)) => {
+            let join_waitable = caller.runtime.alloc_waitable();
+            twin_world.set_join_waitable(join_waitable);
+            if let Some(srv) = caller.runtime.world_of(server) {
+                srv.register_serve_twin(pid, Arc::clone(&twin_world), join_waitable);
+            }
+            crate::driver::spawn_forked_bytecode_domain(caller, twin_world, twin_exec, lane_guard);
+            reply_orig.unwrap_or(i64::from(pid))
+        }
+        Err(e) => {
+            if let Some(srv) = caller.runtime.world_of(server) {
+                srv.abandon_serve_twin(pid);
+            }
+            reply_orig.unwrap_or(e)
+        }
+    }
 }
 
 /// Execute durable `fork` on `Engine::Cranelift` (`#3203`): after the parent unwound its live

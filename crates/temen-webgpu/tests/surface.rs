@@ -74,14 +74,25 @@ fn display() -> Display {
 
 /// The test's `resize` cap: op 0 sets the surface's size to its two arguments.
 fn resize_cap(size: Size) -> temen_run::HostCap {
-    temen_run::HostCap::host_proc(0, move |_, _| {
-        let size = size.clone();
-        let h: temen_interp::HostProc = Box::new(move |_op, args, out, _mem, _minter| {
-            size.set(args[0] as u32, args[1] as u32);
-            temen_interp::put_results(out, &[0])
-        });
-        Some((h, temen_interp::CapState::Uncaptured))
-    })
+    struct ResizeCap(Size);
+
+    impl temen_runtime::CapHandler for ResizeCap {
+        fn call(
+            &self,
+            _domain: temen_kernel::DomainId,
+            _ctx: temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> temen_kernel::CapOutcome {
+            self.0.set(args[0] as u32, args[1] as u32);
+            temen_kernel::CapOutcome::Ready(vec![0])
+        }
+    }
+
+    temen_run::HostCap::cap_handler(0, move || Arc::new(ResizeCap(size.clone())))
 }
 
 fn run(surface: Surface, size: Size, backend: temen_run::Backend) -> String {

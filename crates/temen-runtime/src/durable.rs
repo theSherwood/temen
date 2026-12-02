@@ -625,7 +625,8 @@ pub(crate) fn capture_domain_artifact(
                 }
                 CapKind::FreezeAuthority => DurableHandleKind::FreezeAuthority,
                 CapKind::Budget(bid) => DurableHandleKind::Budget { budget_id: bid.0 },
-                CapKind::PipeEnd { pipe, is_write } => {
+                CapKind::PipeEnd(end) => {
+                    let pipe = end.pipe();
                     let pidx = *pipe_id_to_idx.entry(pipe.id).or_insert_with(|| {
                         let idx = pipes.len() as u32;
                         pipes.push(pipe.snapshot());
@@ -633,7 +634,7 @@ pub(crate) fn capture_domain_artifact(
                     });
                     DurableHandleKind::PipeEnd {
                         pipe_idx: pidx,
-                        is_write: *is_write,
+                        is_write: end.is_write(),
                     }
                 }
                 CapKind::Jit { table_idx, .. } => DurableHandleKind::Jit {

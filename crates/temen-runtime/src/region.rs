@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use temen_kernel::{
-    BudgetId, BudgetTree, ContextId, DomainId, HostMemCaps, MemSpaceId, SharedBacking, WaitableId,
+    BudgetId, BudgetTree, ContextId, DomainId, HostMemCaps, MemSpaceId, SharedBacking, WaitIndex,
+    WaitKey, WaitableId, WakeReason,
 };
 use temen_mem::{RmwOp, SharedMem};
 
@@ -313,15 +314,20 @@ impl BlockingState {
 struct PipeInner {
     buf: VecDeque<u8>,
     cap: usize,
-    read_closed: bool,
-    write_closed: bool,
+    readers: u32,
+    writers: u32,
 }
 
 /// Bounded in-memory byte FIFO backing `CAP_SELF` op 16 (`pipe(fds_ptr)`).
+///
+/// Reader and writer lifetimes are refcounted through [`PipeEndHandle`] so re-granting a pipe end
+/// into a child domain or forking a domain keeps the end open until every holder closes it or exits
+/// (waking parked peers only when the final reader/writer drops).
 pub struct PipeState {
     pub id: u64,
     pub readable_waitable: WaitableId,
     pub writable_waitable: WaitableId,
+    waits: Arc<WaitIndex>,
     inner: Mutex<PipeInner>,
 }
 
@@ -331,22 +337,80 @@ impl PipeState {
         cap: usize,
         readable_waitable: WaitableId,
         writable_waitable: WaitableId,
+        waits: Arc<WaitIndex>,
     ) -> Arc<PipeState> {
         Arc::new(PipeState {
             id,
             readable_waitable,
             writable_waitable,
+            waits,
             inner: Mutex::new(PipeInner {
                 buf: VecDeque::new(),
                 cap: cap.max(1),
-                read_closed: false,
-                write_closed: false,
+                readers: 0,
+                writers: 0,
             }),
         })
     }
 
-    /// Try to read up to `out.len()` bytes. Returns `Some(n)` (`0` on EOF when write end closed),
-    /// or `None` when empty with write end still open (caller should park on `readable_waitable`).
+    /// Construct a restored pipe from a snapshot's buffered bytes; caller then attaches each
+    /// restored [`PipeEndHandle`] (which increments `readers`/`writers` to the live count).
+    pub fn new_for_restore(
+        id: u64,
+        cap: usize,
+        readable_waitable: WaitableId,
+        writable_waitable: WaitableId,
+        waits: Arc<WaitIndex>,
+        buffered: &[u8],
+    ) -> Arc<PipeState> {
+        Arc::new(PipeState {
+            id,
+            readable_waitable,
+            writable_waitable,
+            waits,
+            inner: Mutex::new(PipeInner {
+                buf: buffered.iter().copied().collect(),
+                cap: cap.max(1),
+                readers: 0,
+                writers: 0,
+            }),
+        })
+    }
+
+    fn dup_end(&self, is_write: bool) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if is_write {
+            st.writers = st.writers.saturating_add(1);
+        } else {
+            st.readers = st.readers.saturating_add(1);
+        }
+    }
+
+    fn drop_end(&self, is_write: bool) {
+        let hit_zero = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if is_write {
+                st.writers = st.writers.saturating_sub(1);
+                st.writers == 0
+            } else {
+                st.readers = st.readers.saturating_sub(1);
+                st.readers == 0
+            }
+        };
+        if hit_zero {
+            let wid = if is_write {
+                self.readable_waitable
+            } else {
+                self.writable_waitable
+            };
+            self.waits
+                .notify_all(WaitKey::Object(wid), WakeReason::Ready);
+        }
+    }
+
+    /// Try to read up to `out.len()` bytes. Returns `Some(n)` (`0` on EOF when all write ends
+    /// closed), or `None` when empty with at least one write end open (caller parks on
+    /// `readable_waitable`).
     pub fn try_read(&self, out: &mut [u8]) -> Option<usize> {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if out.is_empty() {
@@ -359,19 +423,19 @@ impl PipeState {
             }
             return Some(n);
         }
-        if st.write_closed {
+        if st.writers == 0 {
             Some(0)
         } else {
             None
         }
     }
 
-    /// Try to write up to `src.len()` bytes. Returns `Ok(n)`, `Err(true)` if read end closed
-    /// (`-EPIPE`), or `Err(false)` if full with read end open (caller should park on
+    /// Try to write up to `src.len()` bytes. Returns `Ok(n)`, `Err(true)` if all read ends closed
+    /// (`-EPIPE`), or `Err(false)` if full with at least one read end open (caller parks on
     /// `writable_waitable`).
     pub fn try_write(&self, src: &[u8]) -> Result<usize, bool> {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if st.read_closed {
+        if st.readers == 0 {
             return Err(true);
         }
         if src.is_empty() {
@@ -386,28 +450,14 @@ impl PipeState {
         Ok(n)
     }
 
-    pub fn close_read(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .read_closed = true;
-    }
-
-    pub fn close_write(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write_closed = true;
-    }
-
     pub fn still_waiting_readable(&self) -> bool {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.buf.is_empty() && !st.write_closed
+        st.buf.is_empty() && st.writers > 0
     }
 
     pub fn still_waiting_writable(&self) -> bool {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.buf.len() >= st.cap && !st.read_closed
+        st.buf.len() >= st.cap && st.readers > 0
     }
 
     pub fn snapshot(&self) -> temen_snapshot::runtime::PipeSnap {
@@ -416,8 +466,47 @@ impl PipeState {
             id: self.id,
             cap: st.cap as u32,
             buffered: st.buf.iter().copied().collect(),
-            read_closed: st.read_closed,
-            write_closed: st.write_closed,
+            read_closed: st.readers == 0,
+            write_closed: st.writers == 0,
         }
+    }
+}
+
+/// RAII handle to one end (`read` or `write`) of a [`PipeState`]. Cloning increments the end's
+/// refcount; dropping decrements it and wakes peers parked on the opposite end when the count
+/// reaches zero.
+pub struct PipeEndHandle {
+    pipe: Arc<PipeState>,
+    is_write: bool,
+}
+
+impl PipeEndHandle {
+    pub fn new(pipe: Arc<PipeState>, is_write: bool) -> Self {
+        pipe.dup_end(is_write);
+        Self { pipe, is_write }
+    }
+
+    pub fn pipe(&self) -> &Arc<PipeState> {
+        &self.pipe
+    }
+
+    pub fn is_write(&self) -> bool {
+        self.is_write
+    }
+}
+
+impl Clone for PipeEndHandle {
+    fn clone(&self) -> Self {
+        self.pipe.dup_end(self.is_write);
+        Self {
+            pipe: Arc::clone(&self.pipe),
+            is_write: self.is_write,
+        }
+    }
+}
+
+impl Drop for PipeEndHandle {
+    fn drop(&mut self) {
+        self.pipe.drop_end(self.is_write);
     }
 }

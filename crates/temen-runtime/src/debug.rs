@@ -2106,15 +2106,7 @@ impl RuntimeDebugSession {
                 }
             }
         }
-        let pending_fault_addr = mem_ev.map(|ev| match ev {
-            MemEvent::Load { addr, .. }
-            | MemEvent::Store { addr, .. }
-            | MemEvent::AtomicLoad { addr, .. }
-            | MemEvent::AtomicStore { addr, .. }
-            | MemEvent::AtomicRmw { addr, .. }
-            | MemEvent::AtomicCmpxchg { addr, .. } => addr,
-            MemEvent::Copy { dst, .. } | MemEvent::Fill { dst, .. } => dst,
-        });
+        let pending_fault_addr = mem_ev.map(|ev| ev.fault_addr());
 
         self.last_ran = Some((task.world.domain.id, task.ctx));
         if !self.replaying {
@@ -2912,6 +2904,22 @@ impl RuntimeDebugSession {
                         self.runnable.push_back(task);
                         self.maybe_checkpoint();
                         return DebugStop::Step;
+                    }
+                    DispatchOutcome::CloneCaller {
+                        server,
+                        twin_domain,
+                        reply_orig,
+                        reply_twin,
+                    } => {
+                        let reply = crate::powerbox::execute_clone_caller_bytecode(
+                            &task.world,
+                            &task.exec,
+                            server,
+                            twin_domain,
+                            reply_orig,
+                            reply_twin,
+                        );
+                        CapResult::Kernel(CapOutcome::Ready(vec![reply]))
                     }
                     DispatchOutcome::Result(res) => res,
                 };

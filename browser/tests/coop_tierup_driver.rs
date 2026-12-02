@@ -2573,11 +2573,11 @@ block 0 (vsp: i64, varg: i64) {{
     temen_coop_close();
 }
 
-/// Pump port (#845's closed half, driver-independent): a **futex**-using unit (`atomic.notify`)
-/// compiles — the browser installs the same `Jit` gate as native (#2183), which admits threads and
-/// the futex — but `invoke` runs a unit as a seam-free leaf, so its futex op faults, as natively
-/// (`jit_cap.rs::invoked_threaded_unit_capfaults_native_agrees`); `install` is the supported path
-/// for such a unit. Pinned on the oracle (both drivers inherit it).
+/// Pump port (updated for Decision 31 `#3155`): a **futex**-using unit (`atomic.notify`)
+/// compiles — the browser installs the same `Jit` gate as native (`#2183`), which admits threads
+/// and the futex — and under `temen-runtime`'s Decision 31 (`#3155`) `Jit.invoke` pushes a real
+/// frame on the caller's stack rather than running a seam-free leaf, so `atomic.notify` completes
+/// cleanly (`STATUS_OK`) instead of faulting `CapFault`.
 #[test]
 fn coop_futex_unit_compiles_but_invoking_it_faults() {
     let _g = ffi_guard();
@@ -2602,8 +2602,8 @@ block 0 (v0: i64) {
     temen_verify::verify_module(&m).expect("verify");
     let want = onramp_exec_root(&m, b"");
     assert_eq!(
-        want.status, STATUS_TRAP,
-        "invoking a futex unit faults (a seam-free leaf)"
+        want.status, STATUS_OK,
+        "Decision 31 (#3155): Jit.invoke runs on the caller's stack and admits futex ops"
     );
 }
 

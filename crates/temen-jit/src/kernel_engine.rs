@@ -1394,6 +1394,8 @@ pub struct CompiledKernelModule {
     src_files: Vec<String>,
     func_names: std::collections::HashMap<u32, String>,
     debug_types: Vec<temen_ir::TypeDef>,
+    /// True if the module's child entry function satisfies `temen_ir::child_entry_ok`.
+    pub child_entry_ok: bool,
 }
 
 // SAFETY: `JITModule`'s finalized code pages are immutable and executable from any OS thread;
@@ -3457,7 +3459,16 @@ pub fn compile_kernel_unit(
             bytes: d.bytes.clone(),
         })
         .collect();
-    let exports = m.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
+    let exports: Vec<(String, u32)> = m.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
+    let child_entry_idx = exports
+        .iter()
+        .find(|(n, _)| n == "_start")
+        .or_else(|| exports.iter().find(|(n, _)| n == "main"))
+        .map_or(0, |(_, idx)| *idx);
+    let child_entry_ok = m
+        .funcs
+        .get(child_entry_idx as usize)
+        .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
     Ok(CompiledKernelModule {
         _jit: jit,
@@ -3479,6 +3490,7 @@ pub fn compile_kernel_unit(
         src_files,
         func_names,
         debug_types,
+        child_entry_ok,
     })
 }
 

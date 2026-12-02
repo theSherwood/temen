@@ -108,28 +108,21 @@ block 3 (vacc: i64) {{
 /// comparison honest (the same host either way).
 fn time_bulk_vs_stepped(m: &temen_ir::Module) -> (f64, f64, i64, i64) {
     let run = |stepped: bool| -> (f64, i64) {
-        let mut host = temen_interp::Host::new();
-        let mut fuel = u64::MAX;
-        let t = Instant::now();
-        let got = if stepped {
-            temen_interp::bytecode::compile_and_run_with_host_traced(
-                m,
-                0,
-                &[],
-                &mut fuel,
-                &mut host,
-            )
-            .map(|(r, _, _)| r)
-        } else {
-            temen_interp::bytecode::compile_and_run_with_host(m, 0, &[], &mut fuel, &mut host)
-        };
-        let ms = t.elapsed().as_secs_f64() * 1e3;
-        let v = match got {
-            Some(Ok(vals)) => match vals.first() {
-                Some(temen_interp::Value::I64(x)) => *x,
-                Some(temen_interp::Value::I32(x)) => *x as i64,
-                _ => i64::MIN,
+        let eng = temen_runtime::compile_bytecode(m).expect("compile bytecode");
+        let cfg = temen_runtime::RunConfig {
+            limits: temen_kernel::Limits {
+                fuel: u64::MAX,
+                ..temen_kernel::Limits::default()
             },
+            mode: temen_runtime::RunMode::Cooperative,
+            quantum: if stepped { 1 } else { u32::MAX },
+            ..temen_runtime::RunConfig::default()
+        };
+        let t = Instant::now();
+        let out = temen_runtime::run(eng, 0, &[], cfg);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        let v = match out.exit {
+            temen_kernel::ContextExit::Returned(vals) => vals.first().copied().unwrap_or(i64::MIN),
             _ => i64::MIN,
         };
         (ms, v)

@@ -19,7 +19,7 @@
 use std::collections::VecDeque;
 
 use crate::sync::{lock_unpoisoned, Arc, Mutex};
-use crate::types::{CallId, Trap, WaitKey, WaitableId, WakeReason};
+use crate::types::{CallId, DomainId, Trap, WaitKey, WaitableId, WakeReason};
 use crate::wait::WaitIndex;
 
 /// Bounded per-domain live-serve inbox capacity (matches `OFFER_TRANSPORT.md` and `temen-interp`).
@@ -34,6 +34,22 @@ pub enum SvcReply {
     Err(i64),
     /// Handler trapped (caller observes `-EPIPE` per Invariant 5 / death-is-revocation).
     Trapped(Trap),
+    /// Server invoked `self.clone_caller` (FORK.md §9.2): the waking caller clones itself into
+    /// `twin_domain` owned by `server`, delivers `reply_twin` to the twin, and resumes itself
+    /// with `reply_orig` (or `twin_domain.0 as i64` in pid mode).
+    CloneCaller {
+        server: DomainId,
+        twin_domain: DomainId,
+        reply_orig: Option<i64>,
+        reply_twin: i64,
+    },
+    /// Server invoked blocking `self.reap` on a still-running twin: the waking caller parks on
+    /// `join_waitable` and reaps `pid` from `server` when the twin finishes.
+    WaitTwin {
+        server: DomainId,
+        pid: i32,
+        join_waitable: WaitableId,
+    },
 }
 
 /// Shared one-shot reply cell between a live-offer caller and the server domain.
@@ -195,7 +211,9 @@ impl ServeQueue {
             }
         }
         let reason = match reply {
-            SvcReply::Ok(_) => WakeReason::Ready,
+            SvcReply::Ok(_) | SvcReply::CloneCaller { .. } | SvcReply::WaitTwin { .. } => {
+                WakeReason::Ready
+            }
             SvcReply::Err(_) | SvcReply::Trapped(_) => WakeReason::Revoked,
         };
         req.reply.set(reply);

@@ -657,6 +657,8 @@ pub struct Code {
     pub impl_exports: Vec<ImplExport>,
     /// Durable tainted function signatures populated by `temen-runtime` for durable modules.
     pub tainted_sigs: Vec<FuncType>,
+    /// True if the module's child entry function satisfies `temen_ir::child_entry_ok`.
+    pub child_entry_ok: bool,
 }
 
 impl Code {
@@ -728,7 +730,16 @@ pub fn compile_module_with_ref_slots(
             bytes: d.bytes.clone(),
         })
         .collect();
-    let exports = m.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
+    let exports: Vec<(String, u32)> = m.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
+    let child_entry_idx = exports
+        .iter()
+        .find(|(n, _)| n == "_start")
+        .or_else(|| exports.iter().find(|(n, _)| n == "main"))
+        .map_or(0, |(_, idx)| *idx);
+    let child_entry_ok = m
+        .funcs
+        .get(child_entry_idx as usize)
+        .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
     Ok(Code {
         funcs,
@@ -743,6 +754,7 @@ pub fn compile_module_with_ref_slots(
         imports: m.imports.clone(),
         impl_exports: m.impl_exports.clone(),
         tainted_sigs: Vec::new(),
+        child_entry_ok,
     })
 }
 

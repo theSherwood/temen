@@ -5,8 +5,11 @@
 
 use std::sync::{Arc, Mutex};
 use temen_browser::plan::{run, Node, Pipe, Plan};
-use temen_interp::{ForkedProc, Host, HostProc, HostProcFork, HostProcGrant, ProcHandler, Value};
 use temen_ir::Module;
+use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem};
+use temen_runtime::{
+    CapHandler, GrantKind, InitialGrant, RunConfig, StdPowerbox, STD_HANDLE_STDOUT,
+};
 
 /// A one-node plan is the nim phase driver, byte for byte: grant records for the node's caps, its argv
 /// payload, and one op-17 spawn record (at 20480: window 2^20, no pager, grants at
@@ -83,6 +86,24 @@ block 2 (vh2: i32) {{
     m
 }
 
+struct TallyCap(Arc<Mutex<Vec<i64>>>);
+
+impl CapHandler for TallyCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        self.0.lock().unwrap().push(args[0]);
+        CapOutcome::Ready(vec![0])
+    }
+}
+
 /// Run a two-node plan whose root holds one capability, `tally` (a log both nodes would append
 /// to), granting it to the nodes that list it. Returns what the root returned and the log.
 fn run_two(grants_a: &[&str], grants_b: &[&str]) -> (i64, Vec<i64>) {
@@ -98,36 +119,21 @@ fn run_two(grants_a: &[&str], grants_b: &[&str]) -> (i64, Vec<i64>) {
         pipes: vec![],
     };
     let log: Arc<Mutex<Vec<i64>>> = Arc::default();
-    let mint = {
-        let log = Arc::clone(&log);
-        move || -> HostProc {
-            let log = Arc::clone(&log);
-            Box::new(move |_op, args: &[i64], out: &mut [i64], _mem, _| {
-                log.lock().unwrap().push(args[0]);
-                temen_interp::put_results(out, &[0])
-            })
-        }
+    let cfg = RunConfig {
+        caps: Arc::new(TallyCap(Arc::clone(&log))),
+        initial_grants: vec![InitialGrant {
+            name: "tally".into(),
+            kind: GrantKind::Host {
+                type_id: temen_ir::cap_id::HOST_PROC,
+                inner_handle: 0,
+            },
+        }],
+        ..RunConfig::default()
     };
-    let mut host = Host::new();
-    let fork: HostProcFork = {
-        let mint = mint.clone();
-        Arc::new(move |_pid| {
-            Some(ForkedProc::shared(
-                ProcHandler::Sync(mint()),
-                temen_interp::CapState::Stateless,
-            ))
-        })
-    };
-    let tally = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(mint()), temen_interp::CapState::Stateless)
-            .forkable(fork),
-    );
+    let tally = temen_ir::handles::pack(0, 1);
     let (a, b) = (tally_node(1), tally_node(2));
-    let out = run(&plan, &[&a, &b], host, &[tally]).expect("the plan runs");
-    let got = match out.first() {
-        Some(Value::I64(v)) => *v,
-        other => panic!("the root returns one i64, got {other:?}"),
-    };
+    let out = run(&plan, &[&a, &b], cfg, &[tally]).expect("the plan runs");
+    let got = *out.first().expect("the root returns one i64");
     let log = log.lock().unwrap().clone();
     (got, log)
 }
@@ -175,7 +181,7 @@ fn a_plan_the_root_cannot_honour_is_refused() {
 }
 
 /// A node the spawn refuses (here: an entry of no admitted shape — three params — so op 17 answers
-/// `-EINVAL`) ends the run with a trap when the root joins the refused handle, never a host panic
+/// `-ENOEXEC`) ends the run with a trap when the root joins the refused handle, never a host panic
 /// (a driver once indexed its child list with the negative handle).
 #[test]
 fn a_refused_node_ends_the_run_with_a_trap_not_a_host_panic() {
@@ -184,7 +190,7 @@ fn a_refused_node_ends_the_run_with_a_trap_not_a_host_panic() {
     )
     .expect("parse");
     let plan = Plan::single(16, &[], &[]);
-    assert!(run(&plan, &[&m], Host::new(), &[]).is_err());
+    assert!(run(&plan, &[&m], RunConfig::default(), &[]).is_err());
 }
 
 /// #1720 — a card module nests **as built**: `hello_c.temen` (a powerbox `_start: () -> i32`, the
@@ -197,22 +203,42 @@ fn a_card_module_runs_nested_as_built() {
     let direct = temen_browser::onramp_exec(&m, b"");
     assert_eq!(direct.status, temen_browser::STATUS_OK);
 
-    let mut host = Host::new();
-    let sink = host.shared_stdout(); // a re-granted stdout writes into its granter's shared sink
-    let stdout = host.grant_stream(temen_interp::StreamRole::Out);
-    let exit = host.grant_exit();
+    let pb = StdPowerbox::new(Vec::new());
+    let mut cfg = RunConfig {
+        caps: Arc::clone(&pb) as Arc<dyn CapHandler>,
+        initial_grants: vec![
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: temen_ir::cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            },
+            InitialGrant {
+                name: "exit".into(),
+                kind: GrantKind::Host {
+                    type_id: temen_ir::cap_id::EXIT,
+                    inner_handle: temen_runtime::STD_HANDLE_EXIT,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    };
+    pb.attach_domain_control(&mut cfg);
+    let stdout = temen_ir::handles::pack(0, 1);
+    let exit = temen_ir::handles::pack(1, 1);
     let window = m.memory.expect("a window").size_log2;
     let plan = Plan::single(window, &[], &["stdout", "exit"]);
-    let out = run(&plan, &[&m], host, &[stdout, exit]).expect("the nested run completes");
+    let out = run(&plan, &[&m], cfg, &[stdout, exit]).expect("the nested run completes");
 
     assert_eq!(
-        sink.lock().unwrap().to_vec(),
+        pb.take_stdout(),
         direct.stdout,
         "same stdout, nested or not"
     );
     assert_eq!(
         out,
-        vec![Value::I64(direct.value)],
+        vec![direct.value],
         "same result, widened to the join's i64"
     );
 }
@@ -302,15 +328,25 @@ fn a_pipe_edge_carries_one_nodes_stdout_to_anothers_stdin() {
     let root = temen_text::parse_module(&plan.root_src().expect("root")).expect("root parses");
     temen_verify::verify_module(&root).expect("root verifies");
 
-    let mut host = Host::new();
-    let sink = host.shared_stdout();
-    let stdout = host.grant_stream(temen_interp::StreamRole::Out);
+    let pb = StdPowerbox::new(Vec::new());
+    let cfg = RunConfig {
+        caps: Arc::clone(&pb) as Arc<dyn CapHandler>,
+        initial_grants: vec![InitialGrant {
+            name: "stdout".into(),
+            kind: GrantKind::Host {
+                type_id: temen_ir::cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDOUT,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let stdout = temen_ir::handles::pack(0, 1);
     assert_eq!(
-        run(&plan, &[&cat, &echo], host, &[stdout]),
-        Ok(vec![Value::I64(12)]),
+        run(&plan, &[&cat, &echo], cfg, &[stdout]),
+        Ok(vec![12]),
         "echo wrote its whole line"
     );
-    assert_eq!(&sink.lock().unwrap()[..], b"hello, pipe\n", "cat echoed it");
+    assert_eq!(pb.take_stdout(), b"hello, pipe\n", "cat echoed it");
 }
 
 #[test]

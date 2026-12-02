@@ -153,4 +153,74 @@ fn browser_smoke_probes_run_on_temen_runtime() {
     assert_eq!(run_guest(1), 1_442_695_040_888_963_407);
     assert_eq!(run_roundtrip(), 1_442_695_040_888_963_407);
     assert_eq!(run_threads(), 4000);
+    assert_eq!(temen_browser::run_powerbox(), 17);
+    assert_eq!(temen_browser::run_capture(), 1007);
+    assert_eq!(temen_browser::run_simd(), 42);
+    assert_eq!(temen_browser::run_durable(), 2001);
+    assert_eq!(temen_browser::run_dynlink(), 777);
+    assert_eq!(temen_browser::run_jit(), 142);
+    assert_eq!(temen_browser::run_region(), 81_985_529_216_486_895);
+    assert_eq!(temen_browser::run_reflect(), 3);
+    assert_eq!(temen_browser::run_tailcall(), 120);
+    assert_eq!(temen_browser::run_fiber(), 107);
+    assert_eq!(temen_browser::run_float(), 0x4000_0000_0000_0000u64 as i64);
+
+    // Closed `dynlink_exec(&m, false)` refuses an unresolved import cleanly (compile fails with -EINVAL).
+    let dyn_m = temen_text::parse_module(
+        r#"
+memory 16
+func (i32, i32, i32) -> (i64) {
+block 0 (v0: i32, v1: i32, v2: i32) {
+  v3 = i64.extend_i32_u v1
+  v4 = call.cap 11 3 (i64) -> (i64) v0 (v3)
+  v5 = i32.wrap_i64 v4
+  v6 = call.dyn (i32) -> (i64) v5 (v2)
+  return v6
+}
+}
+"#,
+    )
+    .expect("parse dynlink guest");
+    let (closed_status, _) = temen_browser::dynlink_exec(&dyn_m, false);
+    assert_eq!(closed_status, STATUS_TRAP);
+
+    // `instantiate_exec`: spawns an exported child image on `temen-runtime` via op-17 record.
+    let inst_m = temen_text::parse_module(
+        r#"
+memory 16
+data 16384 "worker"
+data 16400 "budget"
+export 0 func "worker" 1
+func (i32) -> (i64) {
+block 0 (vinst: i32) {
+  vn = i64.const 16384
+  vnl = i64.const 6
+  vmod = self.resolve vn vnl
+  vbn = i64.const 16400
+  vbl = i64.const 6
+  vbud = self.resolve vbn vbl
+  vrec = i64.const 20480
+  vs = i64.const 16
+  i64.store32 vrec vs
+  vp = i64.const 4294967295
+  i64.store32 vrec vp offset=4
+  i32.store vrec vmod offset=8
+  i32.store vrec vbud offset=12
+  vn1 = i64.const -1
+  i64.store32 vrec vn1 offset=48
+  vch = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vst, vres = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
+  return vres
+}
+}
+func () -> (i64) {
+block 0 () {
+  v = i64.const 77
+  return v
+}
+}
+"#,
+    )
+    .expect("parse instantiate guest");
+    assert_eq!(temen_browser::instantiate_exec(&inst_m), (STATUS_OK, 77));
 }

@@ -179,6 +179,7 @@ struct StdState {
     stdout_tee: Option<StreamTeeFn>,
     stderr_tee: Option<StreamTeeFn>,
     exit_code: Option<i32>,
+    root_domain: Option<DomainId>,
     ctl: Option<DomainControl>,
 }
 
@@ -191,6 +192,7 @@ pub struct StdPowerbox {
     start: std::time::Instant,
     clock_offset_ns: AtomicU64,
     fixed_clock_ns: AtomicI64,
+    clock_step_ns: AtomicU64,
 }
 
 impl StdPowerbox {
@@ -213,6 +215,7 @@ impl StdPowerbox {
                 stdout_tee: None,
                 stderr_tee: None,
                 exit_code: None,
+                root_domain: None,
                 ctl: None,
             }),
             stdin_waitable: alloc_std_waitable(),
@@ -220,6 +223,7 @@ impl StdPowerbox {
             start: std::time::Instant::now(),
             clock_offset_ns: AtomicU64::new(0),
             fixed_clock_ns: AtomicI64::new(-1),
+            clock_step_ns: AtomicU64::new(0),
         })
     }
 
@@ -299,6 +303,33 @@ impl StdPowerbox {
     /// (useful for deterministic cooperative tests and browser runs).
     pub fn set_fixed_clock_ns(&self, ns: i64) {
         self.fixed_clock_ns.store(ns, Ordering::Release);
+        self.clock_step_ns.store(0, Ordering::Release);
+    }
+
+    /// Pin `Clock.now` to a deterministic sequence starting at `start_ns` (`>= 0`) and advancing
+    /// by `step_ns` after each read (matching `temen-interp::Host`'s deterministic clock).
+    pub fn set_stepping_clock_ns(&self, start_ns: i64, step_ns: u64) {
+        self.clock_offset_ns.store(0, Ordering::Release);
+        self.fixed_clock_ns.store(start_ns, Ordering::Release);
+        self.clock_step_ns.store(step_ns, Ordering::Release);
+    }
+
+    /// Read the current deterministic clock value without advancing it.
+    pub fn current_clock_ns(&self) -> i64 {
+        let off = self.clock_offset_ns.load(Ordering::Acquire);
+        let fixed = self.fixed_clock_ns.load(Ordering::Acquire);
+        if fixed >= 0 {
+            return fixed.saturating_add(off as i64);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let elapsed = self.start.elapsed().as_nanos().min(i64::MAX as u128) as u64;
+            elapsed.saturating_add(off).min(i64::MAX as u64) as i64
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            off.min(i64::MAX as u64) as i64
+        }
     }
 
     /// Advance the virtual clock offset by `delta_ns` nanoseconds.
@@ -374,7 +405,11 @@ impl StdPowerbox {
         let prev_cb = cfg.on_domain_created.take();
         let me_cb = Arc::clone(self);
         cfg.on_domain_created = Some(Arc::new(move |id, ctl| {
-            me_cb.state.lock().unwrap_or_else(|e| e.into_inner()).ctl = Some(ctl.clone());
+            {
+                let mut st = me_cb.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.root_domain = Some(id);
+                st.ctl = Some(ctl.clone());
+            }
             if let Some(ref prev) = prev_cb {
                 prev(id, ctl);
             }
@@ -436,7 +471,12 @@ impl StdPowerbox {
     }
 
     fn read_clock_ns(&self) -> i64 {
-        let off = self.clock_offset_ns.load(Ordering::Acquire);
+        let step = self.clock_step_ns.load(Ordering::Acquire);
+        let off = if step != 0 {
+            self.clock_offset_ns.fetch_add(step, Ordering::AcqRel)
+        } else {
+            self.clock_offset_ns.load(Ordering::Acquire)
+        };
         let fixed = self.fixed_clock_ns.load(Ordering::Acquire);
         if fixed >= 0 {
             return fixed.saturating_add(off as i64);
@@ -465,7 +505,7 @@ fn decode_page_prot(bits: i64) -> Option<PageProt> {
 impl CapHandler for StdPowerbox {
     fn call(
         &self,
-        _domain: DomainId,
+        domain: DomainId,
         _ctx: ContextId,
         handle: i32,
         type_id: u32,
@@ -584,8 +624,12 @@ impl CapHandler for StdPowerbox {
                 let code = *args.first().unwrap_or(&0) as i32;
                 let ctl = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.exit_code = Some(code);
-                    st.ctl.clone()
+                    if st.root_domain.is_none() || st.root_domain == Some(domain) {
+                        st.exit_code = Some(code);
+                        st.ctl.clone()
+                    } else {
+                        return CapOutcome::Trap(Trap::Exit(code));
+                    }
                 };
                 if let Some(ctl) = ctl {
                     ctl.end(ContextExit::Exited(code));
