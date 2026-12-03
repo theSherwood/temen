@@ -403,3 +403,123 @@ fn bash_dash_c_pipeline_seq_head_wc() {
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.trim() == "3", "expected line count 3, got {s:?}");
 }
+
+/// Regression pin running without `bash.temen`: a minimal POSIX parent forks, `execve`s the
+/// committed `/bin/seq` coreutil (`seq 2`), and reaps it through `bash_exec_with`.
+#[test]
+fn posix_fork_execve_committed_bin_seq() {
+    let seq = temen_encode::decode_module(include_bytes!("fixtures/bin_seq.temen")).unwrap();
+    let parent_src = r#"memory 17
+import 0 "__px_fork" (i64) -> (i64)
+import 1 "__px_execve" (i64, i64, i64) -> (i64)
+import 2 "__px_waitpid" (i64, i64, i64) -> (i64)
+import 3 "__px_exit" (i64) -> ()
+data ro 49152 "/bin/seq\x00"
+data ro 49168 "seq\x00"
+data ro 49184 "2\x00"
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  vpid = call.import 0 (vz)
+  vis_child = i64.eq vpid vz
+  br_if vis_child 1() 2(vpid)
+}
+block 1 () {
+  vargv = i64.const 32768
+  va0 = i64.const 49168
+  va1 = i64.const 49184
+  vnull = i64.const 0
+  i64.store vargv va0
+  i64.store vargv va1 offset=8
+  i64.store vargv vnull offset=16
+  vpath = i64.const 49152
+  verr = call.import 1 (vpath, vargv, vnull)
+  call.import 3 (verr)
+  return verr
+}
+block 2 (vcpid: i64) {
+  vst = i64.const 32800
+  vzero = i64.const 0
+  vw = call.import 2 (vcpid, vst, vzero)
+  vcode = i32.load vst
+  vcode64 = i64.extend_i32_s vcode
+  return vcode64
+}
+}
+export 0 func "_start" 0
+"#;
+    let parent = temen_text::parse_module(parent_src).expect("parse parent");
+    let out = bash_exec_with(&parent, &[b"parent"], b"", &[("/bin/seq", &seq)]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "1\n2\n",
+        "status={} value={} exit_code={} stderr={:?}",
+        out.status,
+        out.value,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Regression pin for GNU bash's exact exec path (`posix_libc/exec.c`): `__px_fork` ->
+/// `__px_exec_resolve("/bin/seq", 8)` -> pack `{argc=2, envc=0, "seq\02\0"}` at `module_args_base`
+/// (16512) -> `CAP_SELF` op 14 (`exec_module`) -> `__px_waitpid`.
+#[test]
+fn posix_fork_exec_resolve_and_self_exec_bin_seq() {
+    let seq = temen_encode::decode_module(include_bytes!("fixtures/bin_seq.temen")).unwrap();
+    let parent_src = r#"memory 17
+import 0 "__px_fork" (i64) -> (i64)
+import 1 "__px_exec_resolve" (i64, i64) -> (i64)
+import 2 "__px_waitpid" (i64, i64, i64) -> (i64)
+import 3 "__px_exit" (i64) -> ()
+data ro 49152 "/bin/seq\x00"
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  vpid = call.import 0 (vz)
+  vis_child = i64.eq vpid vz
+  br_if vis_child 1() 2(vpid)
+}
+block 1 () {
+  vpath = i64.const 49152
+  vplen = i64.const 8
+  vm = call.import 1 (vpath, vplen)
+  vbase = i64.const 16512
+  vargc = i32.const 2
+  venvc = i32.const 0
+  i32.store vbase vargc
+  i32.store vbase venvc offset=4
+  vstrs = i64.const 214755796339
+  i64.store vbase vstrs offset=8
+  vzero32 = i32.const 0
+  vz64 = i64.const 0
+  v17 = i64.const 17
+  verr = call.cap 4294967295 14 (i64, i64, i64, i64, i64) -> (i64) vzero32 (vm, vz64, vz64, vz64, v17)
+  call.import 3 (verr)
+  return verr
+}
+block 2 (vcpid: i64) {
+  vst = i64.const 32800
+  vzero = i64.const 0
+  vw = call.import 2 (vcpid, vst, vzero)
+  vcode = i32.load vst
+  vcode64 = i64.extend_i32_s vcode
+  return vcode64
+}
+}
+export 0 func "_start" 0
+"#;
+    let parent = temen_text::parse_module(parent_src).expect("parse parent");
+    let out = bash_exec_with(&parent, &[b"parent"], b"", &[("/bin/seq", &seq)]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "1\n2\n",
+        "status={} value={} exit_code={} stderr={:?}",
+        out.status,
+        out.value,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+

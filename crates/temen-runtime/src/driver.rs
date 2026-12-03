@@ -5845,15 +5845,15 @@ mod tests {
     #[test]
     fn sequential_child_windows_release_before_next_spawn() {
         let root_src = r#"memory 17
-data ro 40960 "budget"
-data ro 40976 "kid"
+data ro 49152 "budget"
+data ro 49168 "kid"
 export 0 func "kid" 1
 func (i32) -> (i64) {
 block 0 (vinst: i32) {
-  vbp = i64.const 40960
+  vbp = i64.const 49152
   vbl = i64.const 6
   vb = self.resolve vbp vbl
-  vkp = i64.const 40976
+  vkp = i64.const 49168
   vkl = i64.const 3
   vk = self.resolve vkp vkl
   vrec = i64.const 34816

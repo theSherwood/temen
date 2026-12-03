@@ -129,6 +129,18 @@ impl CapHandler for CapRouter {
         self.resolve(type_id, handle)
             .is_some_and(|h| h.reexec_on_replay(handle, type_id, op))
     }
+
+    fn on_exec_commit(&self, remap_pairs: &[(i32, i32)]) {
+        for h in self.by_type_handle.values() {
+            h.on_exec_commit(remap_pairs);
+        }
+        for h in self.by_type.values() {
+            h.on_exec_commit(remap_pairs);
+        }
+        if let Some(ref fb) = self.fallback {
+            fb.on_exec_commit(remap_pairs);
+        }
+    }
 }
 
 /// Inner handle numbers used by [`StdPowerbox`] for §3e capabilities.

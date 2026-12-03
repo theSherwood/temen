@@ -249,6 +249,11 @@ pub trait CapHandler: Send + Sync {
     fn reexec_on_replay(&self, _handle: i32, _type_id: u32, _op: u32) -> bool {
         false
     }
+
+    /// Invoked when a guest replaces its own image via `CAP_SELF` op 14 (`exec_module`), passing
+    /// the `(old_handle, new_handle)` remap table of carried capabilities so personalities (e.g.
+    /// `temen-posix`) can re-base their heap, clear handler masks, and remap `CorePipeToken`s.
+    fn on_exec_commit(&self, _remap_pairs: &[(i32, i32)]) {}
 }
 
 /// Default capability handler when no capabilities are granted: fails closed with `CapFault`.

@@ -79,7 +79,7 @@ fn map_trap(t: InterpTrap) -> KernelTrap {
 
 fn apply_exec_commit(
     proc_: &Arc<Mutex<Proc>>,
-    new_argv: Vec<String>,
+    new_argv: Option<Vec<String>>,
     new_heap: Option<(u64, u64)>,
     remap_pairs: &[(i32, i32)],
 ) {
@@ -87,7 +87,9 @@ fn apply_exec_commit(
     p.pending_exec = None;
     p.pending_exec_image = None;
     p.pending_exec_heap = None;
-    p.args = new_argv;
+    if let Some(argv) = new_argv {
+        p.args = argv;
+    }
     if let Some((base, end)) = new_heap {
         p.heap_next = base;
         p.heap_end = end;
@@ -467,7 +469,7 @@ impl CapHandler for PosixCapHandler {
                                             on_commit: Box::new(move |remap| {
                                                 apply_exec_commit(
                                                     &proc_for_commit,
-                                                    new_argv,
+                                                    Some(new_argv),
                                                     new_heap,
                                                     remap,
                                                 );
@@ -580,6 +582,16 @@ impl CapHandler for PosixCapHandler {
             }
         }
         false
+    }
+
+    fn on_exec_commit(&self, remap_pairs: &[(i32, i32)]) {
+        let new_heap = self
+            .proc_
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_exec_heap
+            .take();
+        apply_exec_commit(&self.proc_, None, new_heap, remap_pairs);
     }
 }
 
@@ -779,7 +791,7 @@ impl PosixCapHandler {
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
                     {
-                        apply_exec_commit(&child_proc, new_argv, new_heap, remap);
+                        apply_exec_commit(&child_proc, Some(new_argv), new_heap, remap);
                     }
                 }),
                 on_rollback: None,

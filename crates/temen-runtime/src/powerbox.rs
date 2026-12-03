@@ -1519,6 +1519,9 @@ pub(crate) fn dispatch_cap_call(
 
     // 1. Reflection & self-service (`CAP_SELF_TYPE_ID`).
     if type_id == CAP_SELF_TYPE_ID {
+        if op == 14 {
+            return DispatchOutcome::Result(dispatch_self_exec(world, kind, args));
+        }
         return DispatchOutcome::Result(CapResult::Kernel(dispatch_self(
             world, carrier_id, ctx, kind, op, args, fuel, tls, parallel,
         )));
@@ -1659,6 +1662,85 @@ pub(crate) fn dispatch_cap_call(
 }
 
 // ---- `CAP_SELF_TYPE_ID` reflection & live-callee serving (`svc.poll` / `svc.wait`) -------------
+
+/// FORK.md §8.6 — `CAP_SELF` op 14 (`exec_module(module_h, grants_ptr, grants_n, entry, size_log2)`):
+/// replace the calling domain's image in place with the granted `Module` handle, carrying over the
+/// powerbox args region packed at `temen_ir::module_args_base()` (`[argc, envc, strings...]`).
+/// Returns `-errno` on refusal; never returns on success.
+fn dispatch_self_exec(world: &Arc<DomainWorld>, kind: ContextKind, args: &[i64]) -> CapResult {
+    if kind != ContextKind::Root {
+        return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
+    }
+    let module_h = *args.first().unwrap_or(&-1) as i32;
+    let grants_ptr = *args.get(1).unwrap_or(&0) as u64;
+    let grants_n = *args.get(2).unwrap_or(&0) as u64;
+    let Some(mem) = world.guest_mem_arc() else {
+        return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
+    };
+
+    let keep_handles = if grants_n > 0 {
+        if grants_n > 256 {
+            return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
+        }
+        let Some(byte_len) = grants_n.checked_mul(16).map(|n| n as usize) else {
+            return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
+        };
+        let mut raw = vec![0u8; byte_len];
+        if mem.read_bytes(grants_ptr, &mut raw).is_err() {
+            return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
+        }
+        let mut keeps = Vec::with_capacity(grants_n as usize);
+        for chunk in raw.chunks_exact(16) {
+            let h = i32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            keeps.push(h);
+        }
+        Some(keeps)
+    } else {
+        None
+    };
+
+    // Carry over the caller-packed `{argc: u32, envc: u32, NUL-strings...}` args region from
+    // `[module_args_base(), module_args_end())` (#801 / #1094). Scan the exact packed length from
+    // `argc + envc` NUL-terminated strings so we never overwrite unrelated pages past the blob.
+    let args_base = temen_ir::module_args_base();
+    let args_end = temen_ir::module_args_end().min(mem.window_size());
+    let mut carried_args = None;
+    if args_end > args_base + 8 {
+        let max_len = (args_end - args_base) as usize;
+        let mut buf = vec![0u8; max_len];
+        if mem.read_bytes(args_base, &mut buf).is_ok() {
+            let argc = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+            let envc = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+            let total_strs = argc.saturating_add(envc);
+            let mut pos = 8usize;
+            let mut found = 0usize;
+            while found < total_strs && pos < buf.len() {
+                if buf[pos] == 0 {
+                    found += 1;
+                }
+                pos += 1;
+            }
+            if total_strs > 0 && found == total_strs {
+                buf.truncate(pos);
+                carried_args = Some(buf);
+            } else if total_strs == 0 {
+                buf.truncate(8);
+                carried_args = Some(buf);
+            } else {
+                carried_args = Some(buf);
+            }
+        }
+    }
+
+    let caps = Arc::clone(&world.caps);
+    CapResult::ReplaceImage(ReplaceImagePlan {
+        source: ExecImageSource::GrantedHandle(module_h),
+        args_blob: carried_args,
+        keep_handles,
+        on_commit: Box::new(move |remap| caps.on_exec_commit(remap)),
+        on_rollback: None,
+    })
+}
 
 fn val_type_schema_code(t: temen_ir::ValType) -> u8 {
     match t {

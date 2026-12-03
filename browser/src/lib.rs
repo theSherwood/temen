@@ -4307,11 +4307,6 @@ fn posix_runtime_build(
     if interactive {
         posix.enable_terminal_runtime();
     }
-    for (cmd_eng, paths) in commands {
-        for path in paths {
-            posix.register_runtime_executable(path, cmd_eng.clone());
-        }
-    }
     for &(name, value) in env {
         posix.set_env(name, value);
     }
@@ -4331,6 +4326,21 @@ fn posix_runtime_build(
             name: "loader".to_string(),
             kind: temen_runtime::GrantKind::ModuleLoader,
         });
+    }
+    // Grant each executable module once in `initial_grants` and register its packed handle so both
+    // `OP_EXEC_RESOLVE` + `CAP_SELF` op 14 (`exec_module`, used by GNU bash's `posix_libc/exec.c`)
+    // and direct `OP_EXECVE` resolve the same handle (Invariant 15).
+    for (cmd_eng, paths) in commands {
+        let slot = initial_grants.len() as u32;
+        let handle = temen_ir::handles::pack(slot, 1);
+        let win_log2 = cmd_eng.memory_size_log2().unwrap_or(0);
+        initial_grants.push(temen_runtime::InitialGrant {
+            name: String::new(),
+            kind: temen_runtime::GrantKind::Module(cmd_eng.clone()),
+        });
+        for path in paths {
+            posix.register_executable(path, handle, win_log2);
+        }
     }
     let mut cfg = temen_runtime::RunConfig {
         initial_grants,
@@ -9542,7 +9552,7 @@ pub extern "C" fn temen_mem_profile(
         put(Vec::new());
         return -4;
     };
-    let run_cfg = temen_runtime::RunConfig {
+    let mut run_cfg = temen_runtime::RunConfig {
         caps: Arc::new(MemHookCap {
             model: Arc::clone(&model),
             clock: std::sync::atomic::AtomicU64::new(0),
@@ -9556,6 +9566,11 @@ pub extern "C" fn temen_mem_profile(
         }],
         ..run_config(u64::MAX)
     };
+    if let Some(mc) = im.memory {
+        if let Some(declared) = 1u64.checked_shl(u32::from(mc.size_log2)) {
+            run_cfg.limits.mem = run_cfg.limits.mem.max(declared);
+        }
+    }
     let out = temen_runtime::run(eng, 0, &[], run_cfg);
     let status = match out.exit {
         temen_kernel::ContextExit::Returned(_) => 0,
