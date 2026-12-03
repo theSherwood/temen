@@ -881,13 +881,18 @@ impl DomainControl {
     }
 
     /// Verb 4: terminate this domain with `exit` (Invariant 6: one lifetime) and revoke all
-    /// domain waiters so none can hang.
+    /// domain waiters so none can hang (`#3225`).
     pub fn end(&self, exit: ContextExit) -> bool {
         let first = self.domain.record_terminal(exit);
-        self.waits.clear_domain_paused(self.domain.id);
-        self.waits
-            .wake_domain(self.domain.id, WakeReason::Revoked, false);
+        self.waits.revoke_domain(self.domain.id);
         first
+    }
+
+    /// Clear terminal exit and wait revocation markers when rewinding a time-travel debug
+    /// checkpoint.
+    pub fn clear_terminal_for_rewind(&self) {
+        self.domain.clear_terminal_for_rewind();
+        self.waits.clear_domain_revoked(self.domain.id);
     }
 
     /// Arm a fatal external kill on this domain (terminates with [`Trap::Killed`], distinct from
@@ -900,9 +905,7 @@ impl DomainControl {
                 .fetch_or(PollFlags::KILL, Ordering::Release);
             self.domain.pause_cv.notify_all();
         }
-        self.waits.clear_domain_paused(self.domain.id);
-        self.waits
-            .wake_domain(self.domain.id, WakeReason::Revoked, false);
+        self.waits.revoke_domain(self.domain.id);
     }
 
     /// Arm a freeze quiesce request on this domain.

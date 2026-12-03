@@ -2344,6 +2344,19 @@ fn step_carrier_once(
                         task.exec.rewind_for_reexec();
                         return CarrierPause::Paused;
                     }
+                    RegisteredPark::Revoked => {
+                        let fallback = if world.domain.poll_flags().contains(PollFlags::KILL) {
+                            Trap::Killed
+                        } else {
+                            Trap::OutOfFuel
+                        };
+                        return CarrierPause::Finished(
+                            world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(fallback)),
+                        );
+                    }
                     RegisteredPark::Interrupted => {
                         task.exec.rewind_for_reexec();
                         continue;
@@ -2752,6 +2765,20 @@ fn step_carrier_once(
                                 task.exec.rewind_for_reexec();
                                 return CarrierPause::Paused;
                             }
+                            RegisteredPark::Revoked => {
+                                let fallback =
+                                    if world.domain.poll_flags().contains(PollFlags::KILL) {
+                                        Trap::Killed
+                                    } else {
+                                        Trap::OutOfFuel
+                                    };
+                                return CarrierPause::Finished(
+                                    world
+                                        .domain
+                                        .terminal_exit()
+                                        .unwrap_or(ContextExit::Trapped(fallback)),
+                                );
+                            }
                             RegisteredPark::Parked { slot, decision } => {
                                 if decision == ParkDecision::YieldFiber {
                                     let active =
@@ -2967,6 +2994,20 @@ fn step_carrier_once(
                                 task.exec.rewind_for_reexec();
                                 return CarrierPause::Paused;
                             }
+                            RegisteredPark::Revoked => {
+                                let fallback =
+                                    if world.domain.poll_flags().contains(PollFlags::KILL) {
+                                        Trap::Killed
+                                    } else {
+                                        Trap::OutOfFuel
+                                    };
+                                return CarrierPause::Finished(
+                                    world
+                                        .domain
+                                        .terminal_exit()
+                                        .unwrap_or(ContextExit::Trapped(fallback)),
+                                );
+                            }
                             RegisteredPark::Interrupted => {
                                 if let Some(pause) = handle_cap_interrupted(world, task) {
                                     return pause;
@@ -3058,6 +3099,19 @@ fn step_carrier_once(
                         };
                     }
                     RegisteredPark::Paused => return CarrierPause::Paused,
+                    RegisteredPark::Revoked => {
+                        let fallback = if world.domain.poll_flags().contains(PollFlags::KILL) {
+                            Trap::Killed
+                        } else {
+                            Trap::OutOfFuel
+                        };
+                        return CarrierPause::Finished(
+                            world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(fallback)),
+                        );
+                    }
                     RegisteredPark::Immediate(_) | RegisteredPark::Interrupted => {}
                 }
             }
@@ -3949,6 +4003,18 @@ pub(crate) fn resume_inline_bytecode(
                     | RegisteredPark::Paused => {
                         exec.deliver_i32(WAIT_NOT_EQUAL);
                     }
+                    RegisteredPark::Revoked => {
+                        let t = target_world
+                            .domain
+                            .terminal_exit()
+                            .and_then(|e| match e {
+                                ContextExit::Trapped(t) => Some(t),
+                                ContextExit::Exited(c) => Some(Trap::Exit(c)),
+                                ContextExit::Returned(_) => None,
+                            })
+                            .unwrap_or(Trap::ThreadFault);
+                        return InlineOutcome::Trapped(t);
+                    }
                     RegisteredPark::Parked { slot, .. } => {
                         fuel_world.refund_fuel(fuel);
                         if let Some(busy) = single_busy {
@@ -4089,6 +4155,18 @@ pub(crate) fn resume_inline_bytecode(
                             | RegisteredPark::Interrupted
                             | RegisteredPark::Paused => {
                                 exec.rewind_for_reexec();
+                            }
+                            RegisteredPark::Revoked => {
+                                let t = target_world
+                                    .domain
+                                    .terminal_exit()
+                                    .and_then(|e| match e {
+                                        ContextExit::Trapped(t) => Some(t),
+                                        ContextExit::Exited(c) => Some(Trap::Exit(c)),
+                                        ContextExit::Returned(_) => None,
+                                    })
+                                    .unwrap_or(Trap::ThreadFault);
+                                return InlineOutcome::Trapped(t);
                             }
                             RegisteredPark::Parked { slot, .. } => {
                                 fuel_world.refund_fuel(fuel);

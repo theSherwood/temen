@@ -90,8 +90,8 @@ fn loom_domain_end_never_strands_parking_waiter() {
                 interruptible: false,
             };
             match w_waits.register_futex(key, spec, || w_domain.poll_flags().is_empty()) {
-                RegisteredPark::Immediate(_) => {
-                    // Observed ENDED before parking — valid!
+                RegisteredPark::Immediate(_) | RegisteredPark::Revoked => {
+                    // Observed ENDED / Revoked before parking — valid!
                 }
                 RegisteredPark::Parked { slot, .. } => {
                     assert_eq!(slot.wait_blocking(), WakeReason::Revoked);
@@ -107,6 +107,57 @@ fn loom_domain_end_never_strands_parking_waiter() {
         waiter.join().unwrap();
         killer.join().unwrap();
         assert_eq!(waits.total_parked(), 0);
+    });
+}
+
+/// Model 2b (`#3225`): `DomainControl::end` racing a thread registering a futex wait whose guest
+/// word never changes (`check_eq = || true`, the exact macOS CI hang in
+/// `sibling_thread_trap_terminates_parked_root_invariant_6`). `WaitIndex::revoke_domain`
+/// guarantees the waiter either sees `RegisteredPark::Revoked` immediately or is woken with
+/// `WakeReason::Revoked` — never stranded even when the caller predicate does not inspect
+/// `poll_flags()`.
+#[test]
+fn loom_domain_end_never_strands_waiter_when_word_unchanged_3225() {
+    loom::model(|| {
+        let waits = Arc::new(WaitIndex::default());
+        let domain = Domain::new(
+            DomainId(0),
+            BudgetId::ROOT,
+            std::sync::Arc::new(NoopLifecycleHooks),
+        );
+        let ctl = DomainControl::new(Arc::clone(&domain), Arc::clone(&waits));
+        let key = WaitKey::Futex {
+            space: MemSpaceId(1),
+            offset: 192,
+        };
+
+        let w_waits = Arc::clone(&waits);
+        let waiter = thread::spawn(move || {
+            let spec = WaiterSpec {
+                domain: DomainId(0),
+                ctx: ContextId(1),
+                kind: ContextKind::Root,
+                interruptible: true,
+            };
+            match w_waits.register_futex(key, spec, || true) {
+                RegisteredPark::Revoked => {}
+                RegisteredPark::Parked { slot, .. } => {
+                    assert_eq!(slot.wait_blocking(), WakeReason::Revoked);
+                }
+                RegisteredPark::Immediate(_)
+                | RegisteredPark::Interrupted
+                | RegisteredPark::Paused => unreachable!(),
+            }
+        });
+
+        let killer = thread::spawn(move || {
+            ctl.end(ContextExit::Trapped(Trap::Unreachable));
+        });
+
+        waiter.join().unwrap();
+        killer.join().unwrap();
+        assert_eq!(waits.total_parked(), 0);
+        assert_eq!(waits.stripe_total(), 0);
     });
 }
 
@@ -207,7 +258,9 @@ fn loom_serve_queue_enqueue_vs_wait_no_lost_wake() {
                 RegisteredPark::Parked { slot, .. } => {
                     assert_eq!(slot.wait_blocking(), WakeReason::Ready);
                 }
-                RegisteredPark::Interrupted | RegisteredPark::Paused => unreachable!(),
+                RegisteredPark::Interrupted | RegisteredPark::Paused | RegisteredPark::Revoked => {
+                    unreachable!()
+                }
             }
             let req = s_q.try_pop().unwrap().expect("request must be visible");
             s_q.complete(&s_waits, &req, crate::serve::SvcReply::Ok(vec![99]));
@@ -233,7 +286,9 @@ fn loom_serve_queue_enqueue_vs_wait_no_lost_wake() {
                 RegisteredPark::Parked { slot, .. } => {
                     assert_eq!(slot.wait_blocking(), WakeReason::Ready);
                 }
-                RegisteredPark::Interrupted | RegisteredPark::Paused => unreachable!(),
+                RegisteredPark::Interrupted | RegisteredPark::Paused | RegisteredPark::Revoked => {
+                    unreachable!()
+                }
             }
             assert_eq!(
                 reply_slot.take(),
@@ -275,7 +330,9 @@ fn loom_serve_queue_close_never_strands_caller() {
                         RegisteredPark::Parked { slot, .. } => {
                             assert_eq!(slot.wait_blocking(), WakeReason::Revoked);
                         }
-                        RegisteredPark::Interrupted | RegisteredPark::Paused => unreachable!(),
+                        RegisteredPark::Interrupted
+                        | RegisteredPark::Paused
+                        | RegisteredPark::Revoked => unreachable!(),
                     }
                     assert_eq!(
                         reply_slot.take(),
@@ -391,7 +448,7 @@ fn loom_pause_gate_and_unpause_never_deadlocks() {
                         }
                         other => panic!("unexpected wake: {other:?}"),
                     },
-                    RegisteredPark::Interrupted => unreachable!(),
+                    RegisteredPark::Interrupted | RegisteredPark::Revoked => unreachable!(),
                 }
             }
             assert_eq!(w_ready.load(Ordering::Acquire), 1);

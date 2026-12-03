@@ -480,6 +480,9 @@ impl KernelBridge for CraneliftBridge {
                     self.wait_pause_gate(fuel)?;
                     continue;
                 }
+                RegisteredPark::Revoked => {
+                    return Err(self.terminal_fallback());
+                }
                 RegisteredPark::Interrupted => {
                     return Ok(WAIT_OK);
                 }
@@ -681,6 +684,9 @@ impl KernelBridge for CraneliftBridge {
                         }
                         RegisteredPark::Paused => {
                             self.wait_pause_gate(fuel)?;
+                        }
+                        RegisteredPark::Revoked => {
+                            return Err(self.terminal_fallback());
                         }
                         RegisteredPark::Parked { slot, decision } => {
                             if decision == ParkDecision::YieldFiber {
@@ -1142,6 +1148,9 @@ impl KernelBridge for CraneliftBridge {
                         }
                         RegisteredPark::Paused => {
                             self.wait_pause_gate(fuel)?;
+                        }
+                        RegisteredPark::Revoked => {
+                            return Err(self.terminal_fallback());
                         }
                         RegisteredPark::Interrupted => {
                             if let Some(outcome) = self.resolve_cap_interrupt(upcall_depth, fuel)? {
