@@ -321,6 +321,9 @@ impl DomainWorld {
         if let Some(f) = cfg.child_window.clone() {
             runtime.set_child_window(f);
         }
+        if let Some(c) = cfg.code_cache.clone() {
+            runtime.set_code_cache(c);
+        }
         let mut grants = Vec::with_capacity(cfg.initial_grants.len());
         for g in &cfg.initial_grants {
             let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg)?;
@@ -1434,14 +1437,19 @@ impl DomainWorld {
         let (owned, _retired_pipes): (Vec<Arc<DomainWorld>>, Vec<CapEntry>) = {
             let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
             let owned = std::mem::take(&mut pb.owned_children);
-            let pipe_slots: Vec<usize> = pb
+            let retire_slots: Vec<usize> = pb
                 .caps
                 .live()
                 .filter_map(|(slot, e)| {
-                    matches!(e.kind, crate::powerbox::CapKind::PipeEnd(_)).then_some(slot)
+                    matches!(
+                        e.kind,
+                        crate::powerbox::CapKind::PipeEnd(_)
+                            | crate::powerbox::CapKind::LiveOffer(_)
+                    )
+                    .then_some(slot)
                 })
                 .collect();
-            let retired = pipe_slots
+            let retired = retire_slots
                 .into_iter()
                 .filter_map(|slot| pb.caps.retire(slot))
                 .collect();
@@ -1989,7 +1997,7 @@ fn bind_staged_jit_grants(
         .collect();
     if !staged_codes.is_empty() {
         let empty_symtab = temen_encode::encode_symbol_table(&temen_ir::SymbolTable::default());
-        let domain_is_durable = engine.shadow().is_some();
+        let domain_is_durable = engine.is_durable_instrumented();
         for StagedCode {
             slot,
             jit_name,
@@ -2335,6 +2343,19 @@ fn step_carrier_once(
                     RegisteredPark::Paused => {
                         task.exec.rewind_for_reexec();
                         return CarrierPause::Paused;
+                    }
+                    RegisteredPark::Revoked => {
+                        let fallback = if world.domain.poll_flags().contains(PollFlags::KILL) {
+                            Trap::Killed
+                        } else {
+                            Trap::OutOfFuel
+                        };
+                        return CarrierPause::Finished(
+                            world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(fallback)),
+                        );
                     }
                     RegisteredPark::Interrupted => {
                         task.exec.rewind_for_reexec();
@@ -2744,6 +2765,20 @@ fn step_carrier_once(
                                 task.exec.rewind_for_reexec();
                                 return CarrierPause::Paused;
                             }
+                            RegisteredPark::Revoked => {
+                                let fallback =
+                                    if world.domain.poll_flags().contains(PollFlags::KILL) {
+                                        Trap::Killed
+                                    } else {
+                                        Trap::OutOfFuel
+                                    };
+                                return CarrierPause::Finished(
+                                    world
+                                        .domain
+                                        .terminal_exit()
+                                        .unwrap_or(ContextExit::Trapped(fallback)),
+                                );
+                            }
                             RegisteredPark::Parked { slot, decision } => {
                                 if decision == ParkDecision::YieldFiber {
                                     let active =
@@ -2959,6 +2994,20 @@ fn step_carrier_once(
                                 task.exec.rewind_for_reexec();
                                 return CarrierPause::Paused;
                             }
+                            RegisteredPark::Revoked => {
+                                let fallback =
+                                    if world.domain.poll_flags().contains(PollFlags::KILL) {
+                                        Trap::Killed
+                                    } else {
+                                        Trap::OutOfFuel
+                                    };
+                                return CarrierPause::Finished(
+                                    world
+                                        .domain
+                                        .terminal_exit()
+                                        .unwrap_or(ContextExit::Trapped(fallback)),
+                                );
+                            }
                             RegisteredPark::Interrupted => {
                                 if let Some(pause) = handle_cap_interrupted(world, task) {
                                     return pause;
@@ -3050,6 +3099,19 @@ fn step_carrier_once(
                         };
                     }
                     RegisteredPark::Paused => return CarrierPause::Paused,
+                    RegisteredPark::Revoked => {
+                        let fallback = if world.domain.poll_flags().contains(PollFlags::KILL) {
+                            Trap::Killed
+                        } else {
+                            Trap::OutOfFuel
+                        };
+                        return CarrierPause::Finished(
+                            world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(fallback)),
+                        );
+                    }
                     RegisteredPark::Immediate(_) | RegisteredPark::Interrupted => {}
                 }
             }
@@ -3941,6 +4003,18 @@ pub(crate) fn resume_inline_bytecode(
                     | RegisteredPark::Paused => {
                         exec.deliver_i32(WAIT_NOT_EQUAL);
                     }
+                    RegisteredPark::Revoked => {
+                        let t = target_world
+                            .domain
+                            .terminal_exit()
+                            .and_then(|e| match e {
+                                ContextExit::Trapped(t) => Some(t),
+                                ContextExit::Exited(c) => Some(Trap::Exit(c)),
+                                ContextExit::Returned(_) => None,
+                            })
+                            .unwrap_or(Trap::ThreadFault);
+                        return InlineOutcome::Trapped(t);
+                    }
                     RegisteredPark::Parked { slot, .. } => {
                         fuel_world.refund_fuel(fuel);
                         if let Some(busy) = single_busy {
@@ -4081,6 +4155,18 @@ pub(crate) fn resume_inline_bytecode(
                             | RegisteredPark::Interrupted
                             | RegisteredPark::Paused => {
                                 exec.rewind_for_reexec();
+                            }
+                            RegisteredPark::Revoked => {
+                                let t = target_world
+                                    .domain
+                                    .terminal_exit()
+                                    .and_then(|e| match e {
+                                        ContextExit::Trapped(t) => Some(t),
+                                        ContextExit::Exited(c) => Some(Trap::Exit(c)),
+                                        ContextExit::Returned(_) => None,
+                                    })
+                                    .unwrap_or(Trap::ThreadFault);
+                                return InlineOutcome::Trapped(t);
                             }
                             RegisteredPark::Parked { slot, .. } => {
                                 fuel_world.refund_fuel(fuel);
@@ -4480,6 +4566,9 @@ pub(crate) fn run_thawed_entry(
     let runtime = Runtime::new_with_budgets(budgets, mode, cfg.external_wake);
     if let Some(f) = cfg.child_window.clone() {
         runtime.set_child_window(f);
+    }
+    if let Some(c) = cfg.code_cache.clone() {
+        runtime.set_code_cache(c);
     }
 
     // 1b. Reconstruct cut-internal `RuntimeSharedRegion`s and `PipeState`s once for the cut,

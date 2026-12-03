@@ -851,3 +851,234 @@ block 0 () {
         "posix::net_cap must never touch ExternalProcAdapter"
     );
 }
+
+#[test]
+fn stage3b3_mem_hooks_shadow_code_cache_instantiator_and_nim_noc_execute_on_temen_runtime() {
+    // 1. `Instance::with_mem_hooks`: observes accesses and supports veto traps on temen-runtime.
+    let m_hooks = parse_module(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 16384
+  vv = i64.const 99
+  i64.store vp vv
+  vr = i64.load vp
+  return vr
+}
+}
+"#,
+    )
+    .expect("parse mem_hooks");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    let hooked = instantiate(m_hooks)
+        .expect("inst mem_hooks")
+        .with_mem_hooks(move || {
+            let s = Arc::clone(&seen_cb);
+            Box::new(move |ev| {
+                s.lock().unwrap().push(ev);
+                Ok(())
+            })
+        })
+        .expect("with_mem_hooks");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        seen.lock().unwrap().clear();
+        let cut_before = runtime_cutover_count();
+        let r = hooked
+            .run(backend, &RunConfig::default())
+            .unwrap_or_else(|e| panic!("mem_hooks on {backend:?}: {e}"));
+        assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(99)]));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "1 store + 1 load on {backend:?}"
+        );
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "with_mem_hooks on {backend:?} must execute on temen-runtime"
+        );
+    }
+
+    // 2. Durable shadow module (`memory 17 shadow 65536 69632`) executes natively on temen-runtime.
+    let m_shadow = parse_module(
+        r#"
+memory 17 shadow 65536 69632
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 16384
+  vv = i64.const 77
+  i64.store vp vv
+  vr = i64.load vp
+  return vr
+}
+}
+"#,
+    )
+    .expect("parse shadow");
+    let inst_shadow = instantiate(m_shadow).expect("inst shadow");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let cut_before = runtime_cutover_count();
+        let r = inst_shadow
+            .run(backend, &RunConfig::default())
+            .unwrap_or_else(|e| panic!("shadow on {backend:?}: {e}"));
+        assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(77)]));
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "durable shadow module on {backend:?} must execute on temen-runtime"
+        );
+    }
+
+    // 3. `RunConfig { jit_code: Some(JitCodeCache::default()), .. }` compiles once and reuses
+    //    natively on temen-runtime.
+    let m_cached = parse_module(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v = i64.const 1234
+  return v
+}
+}
+"#,
+    )
+    .expect("parse cached");
+    let inst_cached = instantiate(m_cached).expect("inst cached");
+    let cache = temen_run::JitCodeCache::default();
+    let cached_cfg = RunConfig {
+        jit_code: Some(cache.clone()),
+        ..RunConfig::default()
+    };
+    let cut_before = runtime_cutover_count();
+    let r1 = inst_cached
+        .run(Backend::Jit, &cached_cfg)
+        .expect("cached run 1");
+    let r2 = inst_cached
+        .run(Backend::Jit, &cached_cfg)
+        .expect("cached run 2");
+    assert_eq!(r1.outcome, Outcome::Returned(vec![Value::I64(1234)]));
+    assert_eq!(r2.outcome, Outcome::Returned(vec![Value::I64(1234)]));
+    assert_eq!(
+        cache.compiled(),
+        1,
+        "JitCodeCache must deduplicate root compiles"
+    );
+    assert!(
+        runtime_cutover_count() >= cut_before + 2,
+        "cached JitCodeCache runs must execute on temen-runtime"
+    );
+
+    // 4. Native `HostCap::instantiator()`, `HostCap::module(...)`, and `HostCap::module_loader()`.
+    let m_mod = Arc::new(
+        parse_module(
+            r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  return x
+}
+}
+"#,
+        )
+        .expect("parse child mod"),
+    );
+    let m_caps = parse_module(
+        r#"
+memory 16
+data 32768 "vm"
+data 32784 "child"
+data 32800 "ml"
+func () -> (i64) {
+block 0 () {
+  vh_self = i32.const 0
+  vp0 = i64.const 32768
+  vl0 = i64.const 2
+  h0 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp0, vl0)
+  vp1 = i64.const 32784
+  vl1 = i64.const 5
+  h1 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp1, vl1)
+  vp2 = i64.const 32800
+  vl2 = i64.const 2
+  h2 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp2, vl2)
+  h1_32 = i32.wrap_i64 h1
+  wlog2 = call.cap 8 1 () -> (i64) h1_32 ()
+  vsum = i64.add h0 h2
+  vgt = i64.gt_s vsum wlog2
+  vgt64 = i64.extend_i32_u vgt
+  vres = i64.add wlog2 vgt64
+  return vres
+}
+}
+"#,
+    )
+    .expect("parse caps mod");
+    let inst_caps = instantiate(m_caps).expect("inst caps");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let cut_before = runtime_cutover_count();
+        let r = inst_caps
+            .run_with_caps(
+                backend,
+                &RunConfig::default(),
+                &[
+                    ("vm", HostCap::instantiator()),
+                    ("child", HostCap::module(Arc::clone(&m_mod))),
+                    ("ml", HostCap::module_loader()),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("native HostCap on {backend:?}: {e}"));
+        assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(17)]));
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "HostCap::instantiator/module/module_loader on {backend:?} must execute on temen-runtime"
+        );
+    }
+
+    // 5. `nim_noc_run` executes natively on `temen-runtime` for Bytecode & Jit with `JitCodeCache`.
+    let m_nim = parse_module(
+        r#"
+memory 17
+import 0 "__px_write" (i64, i64, i64) -> (i64)
+import 1 "__px_exit" (i64) -> ()
+data 32768 "nim-rt"
+func () -> () {
+block 0 () {
+  vfd = i64.const 1
+  vp = i64.const 32768
+  vn = i64.const 6
+  vw = call.import 0 (vfd, vp, vn)
+  vc = i64.const 0
+  call.import 1 (vc)
+  return
+}
+}
+"#,
+    )
+    .expect("parse nim");
+    let nim_cache = temen_run::JitCodeCache::default();
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let (posix, make) = temen_posix::cap(0, 0, Vec::new());
+        let cut_before = runtime_cutover_count();
+        let out = temen_run::nim_noc_run(
+            m_nim.clone(),
+            &posix,
+            Arc::new(make),
+            &["prog".to_string()],
+            &temen_run::ExecGrants::default(),
+            backend,
+            Some(&nim_cache),
+            Some(1),
+        )
+        .unwrap_or_else(|e| panic!("nim_noc_run on {backend:?}: {e}"));
+        assert_eq!(out, Outcome::Exited(0));
+        assert_eq!(posix.stdout(), b"nim-rt");
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "nim_noc_run on {backend:?} must execute on temen-runtime"
+        );
+    }
+    assert_eq!(
+        nim_cache.compiled(),
+        2,
+        "1 bytecode + 1 cranelift entry in shared JitCodeCache"
+    );
+}

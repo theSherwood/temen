@@ -156,12 +156,9 @@ fn run(backend: Option<Backend>) -> Result<i32, String> {
     let cm = Arc::new(cm);
     let inst = instantiate(pm).expect("instantiate");
     let caps = [
-        ("vm", HostCap::custom(6, 0, |h, _| h.grant_instantiator())),
+        ("vm", HostCap::instantiator()),
         ("budget", HostCap::detached_budget(1 << 20)),
-        (
-            "child",
-            HostCap::custom(temen_ir::cap_id::MODULE, 0, move |h, _| h.grant_module(&cm)),
-        ),
+        ("child", HostCap::module(cm)),
     ];
     let cfg = RunConfig::default();
     let r = match backend {

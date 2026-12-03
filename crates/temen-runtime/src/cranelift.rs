@@ -480,6 +480,9 @@ impl KernelBridge for CraneliftBridge {
                     self.wait_pause_gate(fuel)?;
                     continue;
                 }
+                RegisteredPark::Revoked => {
+                    return Err(self.terminal_fallback());
+                }
                 RegisteredPark::Interrupted => {
                     return Ok(WAIT_OK);
                 }
@@ -681,6 +684,9 @@ impl KernelBridge for CraneliftBridge {
                         }
                         RegisteredPark::Paused => {
                             self.wait_pause_gate(fuel)?;
+                        }
+                        RegisteredPark::Revoked => {
+                            return Err(self.terminal_fallback());
                         }
                         RegisteredPark::Parked { slot, decision } => {
                             if decision == ParkDecision::YieldFiber {
@@ -1013,7 +1019,7 @@ impl KernelBridge for CraneliftBridge {
                         srv.abandon_serve_twin(twin_domain.0 as i32);
                     }
                     CapResult::Kernel(CapOutcome::Ready(vec![
-                        reply_orig.unwrap_or(temen_ir::errno::EAGAIN)
+                        reply_orig.unwrap_or(temen_ir::errno::ENOSYS)
                     ]))
                 }
                 DispatchOutcome::Result(res) => res,
@@ -1038,25 +1044,30 @@ impl KernelBridge for CraneliftBridge {
                 CapResult::CloneDomain(plan) => {
                     // Stage 2d (`#3203`): Cranelift durable `fork()` via `temen-durable` shadow
                     // unwind + leaf-reply injection (`0` in child, `child_pid` in parent) + rewind!
+                    // Only attempt unwind if this compiled module actually carries durable unwind
+                    // instrumentation (`Inst::DurableShadowBase`); otherwise fail closed `-ENOSYS`
+                    // rather than returning `0` (child pid) to an un-instrumented parent!
                     let kmem = self.kernel_mem();
-                    if let Some(shadow) = self.world.domain.shadow_arena() {
-                        if crate::durable::read_shadow_sp(kmem.as_ref(), shadow, 0)
-                            == shadow.frame_base(0)
-                        {
-                            *self
-                                .world
-                                .pending_fork
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = Some(plan);
-                            let _ = crate::durable::write_freeze_state(
-                                kmem.as_ref(),
-                                shadow,
-                                temen_ir::durable_abi::STATE_UNWINDING,
-                            );
-                            if let Some(dst) = results.first_mut() {
-                                *dst = 0;
+                    if self.world.engine().is_durable_instrumented() {
+                        if let Some(shadow) = self.world.domain.shadow_arena() {
+                            if crate::durable::read_shadow_sp(kmem.as_ref(), shadow, 0)
+                                == shadow.frame_base(0)
+                            {
+                                *self
+                                    .world
+                                    .pending_fork
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = Some(plan);
+                                let _ = crate::durable::write_freeze_state(
+                                    kmem.as_ref(),
+                                    shadow,
+                                    temen_ir::durable_abi::STATE_UNWINDING,
+                                );
+                                if let Some(dst) = results.first_mut() {
+                                    *dst = 0;
+                                }
+                                return Ok(BridgeCapOutcome::Ready);
                             }
-                            return Ok(BridgeCapOutcome::Ready);
                         }
                     }
                     if let Some(dst) = results.first_mut() {
@@ -1137,6 +1148,9 @@ impl KernelBridge for CraneliftBridge {
                         }
                         RegisteredPark::Paused => {
                             self.wait_pause_gate(fuel)?;
+                        }
+                        RegisteredPark::Revoked => {
+                            return Err(self.terminal_fallback());
                         }
                         RegisteredPark::Interrupted => {
                             if let Some(outcome) = self.resolve_cap_interrupt(upcall_depth, fuel)? {

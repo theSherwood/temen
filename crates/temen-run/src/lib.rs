@@ -7250,6 +7250,22 @@ pub fn nim_noc_run(
              {unbound:?}"
         ));
     }
+    let format_err = |e: String| {
+        let err = posix.stderr();
+        if err.is_empty() {
+            format!("run failed: {e}")
+        } else {
+            format!(
+                "run failed: {e}\n--- guest stderr ---\n{}",
+                String::from_utf8_lossy(&err)
+            )
+        }
+    };
+    if let Some(res) =
+        runtime_bridge::run_nim_noc_native(&module, posix, argv, exec, backend, jit_code, cpus)
+    {
+        return res.map_err(format_err);
+    }
     let cfg = RunConfig {
         limits: Limits {
             fuel: None,
@@ -7290,17 +7306,7 @@ pub fn nim_noc_run(
     };
     inst.run_with_caps_and_host(backend, &cfg, &[], Some(&mut setup))
         .map(|run| run.outcome)
-        .map_err(|e| {
-            let err = posix.stderr();
-            if err.is_empty() {
-                format!("run failed: {e}")
-            } else {
-                format!(
-                    "run failed: {e}\n--- guest stderr ---\n{}",
-                    String::from_utf8_lossy(&err)
-                )
-            }
-        })
+        .map_err(format_err)
 }
 
 /// The `demos/shell` **import vocabulary** — link-time symbol resolution for the shim's own names
@@ -8570,6 +8576,60 @@ impl HostCap {
             offer: None,
             iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::AddressSpace { op }),
+        }
+    }
+
+    /// Bounded `AddressSpace` capability over `[0, win)` (the module's declared window size).
+    pub fn address_space(op: u32) -> HostCap {
+        HostCap {
+            type_id: cap_id::ADDRESS_SPACE,
+            op,
+            grant: Arc::new(|h, win| h.grant_address_space(0, win)),
+            unbound: false,
+            offer: None,
+            iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::AddressSpaceWindow { op }),
+        }
+    }
+
+    /// The §14 `Instantiator` capability (`spawn_detached`, `join`, `grant`, etc.).
+    pub fn instantiator() -> HostCap {
+        HostCap {
+            type_id: cap_id::INSTANTIATOR,
+            op: 0,
+            grant: Arc::new(|h, _| h.grant_instantiator()),
+            unbound: false,
+            offer: None,
+            iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::Instantiator),
+        }
+    }
+
+    /// The §14 / `execve` `ModuleLoader` capability (`from_bytes` -> `Module` handle).
+    pub fn module_loader() -> HostCap {
+        HostCap {
+            type_id: cap_id::MODULE_LOADER,
+            op: 0,
+            grant: Arc::new(|h, _| grant_module_loader(h)),
+            unbound: false,
+            offer: None,
+            iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::ModuleLoader),
+        }
+    }
+
+    /// A pre-verified `Module` capability (`cap_id::MODULE`) usable as a §14 child image or
+    /// `exec_module` target.
+    pub fn module(module: Arc<Module>) -> HostCap {
+        let m_legacy = Arc::clone(&module);
+        HostCap {
+            type_id: cap_id::MODULE,
+            op: 0,
+            grant: Arc::new(move |h, _| h.grant_module(&m_legacy)),
+            unbound: false,
+            offer: None,
+            iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::Module(module)),
         }
     }
 

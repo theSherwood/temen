@@ -1326,3 +1326,319 @@ block 0 () {
         tiny_res.err()
     );
 }
+
+#[test]
+fn code_cache_deduplicates_root_and_module_loader_compiles() {
+    let child_mod = parse(
+        r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  v1 = i64.const 10
+  v2 = i64.add x v1
+  return v2
+}
+}
+"#,
+    );
+    let child_bytes = temen_encode::encode_module(&child_mod);
+    let len = child_bytes.len();
+
+    let mut parent = parse(&format!(
+        r#"
+memory 16
+data 32768 "module_loader"
+func () -> (i64) {{
+block 0 () {{
+  vh_self = i32.const 0
+  vp = i64.const 32768
+  vn = i64.const 13
+  vml64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp, vn)
+  vml = i32.wrap_i64 vml64
+  vbuf = i64.const 40960
+  vlen = i64.const {len}
+  vm1 = call.cap 7 0 (i64, i64) -> (i64) vml (vbuf, vlen)
+  vm2 = call.cap 7 0 (i64, i64) -> (i64) vml (vbuf, vlen)
+  vok = i64.add vm1 vm2
+  return vok
+}}
+}}
+"#
+    ));
+    push_str(&mut parent, 40960, &child_bytes);
+
+    // Bytecode cache: root + ModuleLoader child compiled strictly once across two runs.
+    let cache = Arc::new(temen_runtime::CodeCache::new());
+    let bc1 = cache.get_or_compile_bytecode(&parent).expect("bc1");
+    let bc2 = cache.get_or_compile_bytecode(&parent).expect("bc2");
+    assert_eq!(cache.compiled(), 1);
+    for eng in [bc1, bc2] {
+        let out = run(
+            eng,
+            0,
+            &[],
+            RunConfig {
+                code_cache: Some(Arc::clone(&cache)),
+                initial_grants: vec![InitialGrant {
+                    name: "module_loader".into(),
+                    kind: GrantKind::ModuleLoader,
+                }],
+                ..RunConfig::default()
+            },
+        );
+        match out.exit {
+            ContextExit::Returned(v) => assert!(v[0] > 0, "expected valid handles, got {v:?}"),
+            other => panic!("unexpected exit: {other:?}"),
+        }
+    }
+    assert_eq!(
+        cache.compiled(),
+        2,
+        "bytecode cache should hold root + deduplicated child"
+    );
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let before = temen_jit::module_compiles();
+        let jit1 = cache.get_or_compile_cranelift(&parent).expect("jit1");
+        let jit2 = cache.get_or_compile_cranelift(&parent).expect("jit2");
+        assert_eq!(
+            cache.compiled(),
+            3,
+            "second get_or_compile_cranelift must hit cache"
+        );
+        assert!(
+            temen_jit::module_compiles() > before,
+            "Cranelift compile must record in module_compiles"
+        );
+        for eng in [jit1, jit2] {
+            let out = run(
+                eng,
+                0,
+                &[],
+                RunConfig {
+                    mode: RunMode::Parallel,
+                    code_cache: Some(Arc::clone(&cache)),
+                    initial_grants: vec![InitialGrant {
+                        name: "module_loader".into(),
+                        kind: GrantKind::ModuleLoader,
+                    }],
+                    ..RunConfig::default()
+                },
+            );
+            match out.exit {
+                ContextExit::Returned(v) => assert!(v[0] > 0, "expected valid handles, got {v:?}"),
+                other => panic!("unexpected exit: {other:?}"),
+            }
+        }
+        assert!(
+            temen_jit::module_compiles() - before >= 2,
+            "root + ModuleLoader child compiles must record in module_compiles"
+        );
+        assert_eq!(
+            cache.compiled(),
+            4,
+            "root + ModuleLoader child compiled strictly once on Cranelift (2 bytecode + 2 cranelift entries)"
+        );
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 8. Invariant 8: ValType::Cap boundary translation across LiveOffer args & replies.
+// -----------------------------------------------------------------------------
+
+#[test]
+fn live_offer_translates_valtype_cap_handles_both_ways_and_traps_forged() {
+    // Server child exports `vault { take: (i64) -> (i64, cap), give: (cap) -> (i64) }`.
+    // `take(size)` allocates a `SharedRegion` in the server's powerbox and returns it as `cap`;
+    // `give(reg)` maps the `cap` argument at 65536 in the server's window, reads an `i64`, and
+    // returns it. Both handles cross domain boundaries and must be translated (Invariant 8).
+    let server_child = parse(
+        r#"
+memory 18
+type 0 (i64) -> (i64, cap)
+type 1 (cap) -> (i64)
+type 2 interface { take: 0, give: 1 }
+export 0 interface "vault" 2 { 1, 2 }
+data 32768 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vs1 = svc.wait vh0
+  vs2 = svc.wait vh0
+  vz = i64.const 0
+  return vz
+}
+}
+func (i64) -> (i64, cap) {
+block 0 (vsz: i64) {
+  vh0 = i32.const 0
+  vp = i64.const 32768
+  vl = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  vreg = call.cap 5 5 (i64) -> (i32) vas (vsz)
+  vz = i64.const 0
+  return vz vreg
+}
+}
+func (cap) -> (i64) {
+block 0 (vreg: cap) {
+  v64k = i64.const 65536
+  vz = i64.const 0
+  vrw = i32.const 3
+  vmap = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz, v64k, vrw)
+  vval = i64.load v64k
+  vun = call.cap 4 1 (i64, i64) -> (i64) vreg (v64k, v64k)
+  return vval
+}
+}
+"#,
+    );
+
+    // Parent spawns `server_child`, calls `take(65536)`, maps the translated `SharedRegion` at
+    // 65536, writes 0x1234_5678, unmaps it, passes the handle back to `give`, joins child, and
+    // returns what the server read.
+    let parent_ok = parse(
+        r#"
+memory 18
+type 0 (i64) -> (i64, cap)
+type 1 (cap) -> (i64)
+type 2 interface { take: 0, give: 1 }
+data 32768 "inst"
+data 32784 "srv"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vps = i64.const 32784
+  vls = i64.const 3
+  vsrv = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vps, vls)
+
+  ; SpawnRec at 36864: size_log2=0, pager=u32::MAX, modh=vsrv, budget=0, grants=0, args=0, region=-1
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vmx = i32.const -1
+  i32.store vr vz32 offset=0
+  i32.store vr vmx offset=4
+  i32.store vr vsrv offset=8
+  i32.store vr vz32 offset=12
+  i32.store vr vmx offset=48
+  vch = call.cap 6 17 (i64) -> (i32) vinst (vr)
+
+  ; Acquire LiveOffer for export 0 of server_child
+  vz64 = i64.const 0
+  voff = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vz64)
+
+  ; Call take(65536) -> (status, cap)
+  v64k = i64.const 65536
+  vst, vreg = call.import.dyn 2.take voff (v64k)
+
+  ; Map translated SharedRegion in parent, write sentinel 0x12345678, unmap
+  vrw = i32.const 3
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz64, v64k, vrw)
+  vs = i64.const 305419896
+  i64.store v64k vs
+  vu = call.cap 4 1 (i64, i64) -> (i64) vreg (v64k, v64k)
+
+  ; Pass handle back to server via give(cap) -> i64
+  vread = call.import.dyn 2.give voff (vreg)
+  vjst, vjval = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
+  return vread
+}
+}
+"#,
+    );
+
+    // Forged handle passed to `give(cap)` must fail closed with `Trap::CapFault`.
+    let parent_forged = parse(
+        r#"
+memory 18
+type 0 (i64) -> (i64, cap)
+type 1 (cap) -> (i64)
+type 2 interface { take: 0, give: 1 }
+data 32768 "inst"
+data 32784 "srv"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vps = i64.const 32784
+  vls = i64.const 3
+  vsrv = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vps, vls)
+
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vmx = i32.const -1
+  i32.store vr vz32 offset=0
+  i32.store vr vmx offset=4
+  i32.store vr vsrv offset=8
+  i32.store vr vz32 offset=12
+  i32.store vr vmx offset=48
+  vch = call.cap 6 17 (i64) -> (i32) vinst (vr)
+
+  vz64 = i64.const 0
+  voff = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vz64)
+  vbad = i32.const 999999
+  vread = call.import.dyn 2.give voff (vbad)
+  return vread
+}
+}
+"#,
+    );
+
+    run_all_engines(
+        &parent_ok,
+        &[],
+        |mode, is_jit| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "srv".into(),
+                    kind: GrantKind::Module(compile_for(&server_child, is_jit)),
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![0x1234_5678]),
+                "{label}: LiveOffer ValType::Cap round-trip must translate handles in both directions"
+            );
+        },
+    );
+
+    run_all_engines(
+        &parent_forged,
+        &[],
+        |mode, is_jit| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "srv".into(),
+                    kind: GrantKind::Module(compile_for(&server_child, is_jit)),
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(Trap::CapFault),
+                "{label}: forged ValType::Cap handle across LiveOffer must fail closed with CapFault"
+            );
+        },
+    );
+}

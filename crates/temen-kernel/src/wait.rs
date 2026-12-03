@@ -219,6 +219,10 @@ pub enum RegisteredPark {
     /// Did not park because `spec.domain` is already paused (`PollFlags::PAUSED`); the caller
     /// should enter the pause gate instead of blocking on `key`.
     Paused,
+    /// Did not park because `spec.domain` has already been revoked (`DomainControl::end` /
+    /// `kill`); the caller must not park and should exit with the domain's terminal state
+    /// (`#3225`, Invariant 6).
+    Revoked,
     /// Waiter is parked in the queue; `slot` will receive the [`WakeReason`].
     /// If `spec.kind == ContextKind::GuestFiber`, the caller must yield `FIBER_PARKED` (status 3)
     /// without blocking the Carrier OS thread.
@@ -238,6 +242,10 @@ struct WaitState {
     /// as `queues` so `#1171` stopped-reader withholding in `notify` needs zero extra locks and has
     /// zero lock-ordering cycles.
     paused_domains: std::collections::HashSet<DomainId>,
+    /// Domains permanently revoked (`DomainControl::end` / `kill`). Protected by the same lock as
+    /// `queues` so a concurrent or subsequent `register_futex*` / `register_object*` can never
+    /// enqueue a waiter after domain teardown (`#3225`, Invariant 6).
+    revoked_domains: std::collections::HashSet<DomainId>,
 }
 
 /// Unified wait table shared by all domains in a runtime instance.
@@ -262,6 +270,7 @@ impl WaitIndex {
             state: Mutex::new(WaitState {
                 queues: HashMap::new(),
                 paused_domains: std::collections::HashSet::new(),
+                revoked_domains: std::collections::HashSet::new(),
             }),
             on_wake,
         }
@@ -275,14 +284,15 @@ impl WaitIndex {
         self.register_futex_checked(key, spec, check_eq, || false)
     }
 
-    /// Dekker-ordered futex registration with atomic under-lock `interrupt_pending` check (`^C`
-    /// race closure) and `#1171` paused-domain check:
-    /// 1. Under `state` lock, count in on `stripes` + `fence(SeqCst)`.
-    /// 2. Run `check_eq()` to verify the guest word still equals `expected`.
-    /// 3. If `spec.domain` is paused, count out and return `RegisteredPark::Paused`.
-    /// 4. If `spec.interruptible && interrupt_pending()`, count out and return
+    /// Dekker-ordered futex registration with atomic under-lock `revoked_domains`,
+    /// `interrupt_pending` (`^C` race closure), and `#1171` paused-domain checks:
+    /// 1. Under `state` lock, reject already-revoked domains with `RegisteredPark::Revoked`.
+    /// 2. Count in on `stripes` + `fence(SeqCst)`.
+    /// 3. Run `check_eq()` to verify the guest word still equals `expected`.
+    /// 4. If `spec.domain` is paused, count out and return `RegisteredPark::Paused`.
+    /// 5. If `spec.interruptible && interrupt_pending()`, count out and return
     ///    `RegisteredPark::Interrupted`.
-    /// 5. Otherwise enqueue FIFO waiter and return `RegisteredPark::Parked`.
+    /// 6. Otherwise enqueue FIFO waiter and return `RegisteredPark::Parked`.
     pub fn register_futex_checked<F, I>(
         &self,
         key: WaitKey,
@@ -295,6 +305,9 @@ impl WaitIndex {
         I: FnOnce() -> bool,
     {
         let mut st = lock_unpoisoned(&self.state);
+        if st.revoked_domains.contains(&spec.domain) {
+            return RegisteredPark::Revoked;
+        }
         self.stripes.enter(&key);
         if !check_eq() {
             self.stripes.leave(&key);
@@ -338,9 +351,10 @@ impl WaitIndex {
         self.register_object_checked(key, spec, still_waiting, || false)
     }
 
-    /// Register a waiter on a kernel waitable object (`WaitKey::Object(id)`), checking both
-    /// `still_waiting()` and (when `spec.interruptible`) `interrupt_pending()` under the queue
-    /// lock so neither a concurrent signal nor a concurrent `^C` interrupt can be lost (`#3202`).
+    /// Register a waiter on a kernel waitable object (`WaitKey::Object(id)`), checking
+    /// `revoked_domains`, `still_waiting()`, and (when `spec.interruptible`) `interrupt_pending()`
+    /// under the queue lock so neither domain death (`#3225`), a concurrent signal, nor a
+    /// concurrent `^C` interrupt can be lost (`#3202`).
     pub fn register_object_checked<F, I>(
         &self,
         key: WaitKey,
@@ -353,6 +367,9 @@ impl WaitIndex {
         I: FnOnce() -> bool,
     {
         let mut st = lock_unpoisoned(&self.state);
+        if st.revoked_domains.contains(&spec.domain) {
+            return RegisteredPark::Revoked;
+        }
         let is_futex = matches!(key, WaitKey::Futex { .. });
         if is_futex {
             self.stripes.enter(&key);
@@ -414,6 +431,7 @@ impl WaitIndex {
             let WaitState {
                 queues,
                 paused_domains,
+                ..
             } = &mut *st;
             if let Some(q) = queues.get_mut(&key) {
                 let mut idx = 0;
@@ -442,9 +460,9 @@ impl WaitIndex {
 
     /// Record whether `domain` is paused (`#1171` stopped-reader withholding).
     ///
-    /// - When `paused == true`: inserts `domain` into `paused_domains` and wakes every currently
-    ///   parked waiter belonging to `domain` with `WakeReason::Paused` so they enter the pause
-    ///   gate immediately.
+    /// - When `paused == true`: inserts `domain` into `paused_domains` (unless already revoked)
+    ///   and wakes every currently parked waiter belonging to `domain` with `WakeReason::Paused`
+    ///   so they enter the pause gate immediately.
     /// - When `paused == false`: removes `domain` from `paused_domains` and wakes any queued
     ///   waiter of `domain` that missed a `WakeReason::Ready` notification while stopped.
     pub fn set_domain_paused(&self, domain: DomainId, paused: bool) -> u32 {
@@ -457,6 +475,9 @@ impl WaitIndex {
         {
             let mut st = lock_unpoisoned(&self.state);
             if paused {
+                if st.revoked_domains.contains(&domain) {
+                    return 0;
+                }
                 st.paused_domains.insert(domain);
                 let mut empty_keys = Vec::new();
                 for (&key, q) in st.queues.iter_mut() {
@@ -523,7 +544,10 @@ impl WaitIndex {
         if !paused {
             return self.set_domain_paused(domain, false);
         }
-        lock_unpoisoned(&self.state).paused_domains.insert(domain);
+        let mut st = lock_unpoisoned(&self.state);
+        if !st.revoked_domains.contains(&domain) {
+            st.paused_domains.insert(domain);
+        }
         0
     }
 
@@ -543,6 +567,58 @@ impl WaitIndex {
                 );
             }
         }
+    }
+
+    /// Permanently revoke `domain` in this `WaitIndex` (`DomainControl::end` / `kill`, `#3225`):
+    /// atomically under the queue lock, record `domain` in `revoked_domains` (so no concurrent or
+    /// subsequent `register_futex*` / `register_object*` can enqueue a waiter after teardown),
+    /// clear any paused state, and wake every queued waiter of `domain` with `WakeReason::Revoked`.
+    pub fn revoke_domain(&self, domain: DomainId) -> u32 {
+        let mut woken: Vec<WaiterEntry> = Vec::new();
+        let was_paused = {
+            let mut st = lock_unpoisoned(&self.state);
+            st.revoked_domains.insert(domain);
+            let was_paused = st.paused_domains.remove(&domain);
+            let mut empty_keys = Vec::new();
+            for (&key, q) in st.queues.iter_mut() {
+                let mut i = 0;
+                while i < q.len() {
+                    if q[i].spec.domain == domain {
+                        let entry = q.remove(i).unwrap();
+                        self.stripes.leave(&key);
+                        woken.push(entry);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if q.is_empty() {
+                    empty_keys.push(key);
+                }
+            }
+            for k in empty_keys {
+                st.queues.remove(&k);
+            }
+            was_paused
+        };
+        if was_paused {
+            if let Some(cb) = &self.on_wake {
+                cb(
+                    WaiterSpec {
+                        domain,
+                        ctx: ContextId(0),
+                        kind: ContextKind::Root,
+                        interruptible: false,
+                    },
+                    WakeReason::Revoked,
+                );
+            }
+        }
+        self.deliver_wakes(woken, WakeReason::Revoked)
+    }
+
+    /// Clear `domain`'s revoked marker when rewinding a time-travel debug checkpoint.
+    pub fn clear_domain_revoked(&self, domain: DomainId) {
+        lock_unpoisoned(&self.state).revoked_domains.remove(&domain);
     }
 
     /// Remove a specific waiter (e.g., on timeout) if it is still queued, returning `true` if
@@ -834,5 +910,62 @@ mod tests {
         // Final counter state is clean: live = 1, blocked = 0.
         slot.detach_untimed_carrier();
         assert_eq!(state.load(Ordering::SeqCst), 1u64 << 32);
+    }
+
+    /// #3225 — `revoke_domain` wakes queued waiters and rejects any later `register_futex*` or
+    /// `register_object*` for that domain with `RegisteredPark::Revoked`, without affecting other
+    /// domains; `clear_domain_revoked` re-enables registration for time-travel debug rewind.
+    #[test]
+    fn revoke_domain_rejects_subsequent_registrations_until_cleared_3225() {
+        let idx = WaitIndex::default();
+        let fk = WaitKey::Futex {
+            space: MemSpaceId(1),
+            offset: 64,
+        };
+        let ok = WaitKey::Object(WaitableId(42));
+        let d0 = WaiterSpec {
+            domain: DomainId(0),
+            ctx: ContextId(1),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+        let d1 = WaiterSpec {
+            domain: DomainId(1),
+            ctx: ContextId(1),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+
+        // Revoke domain 0 BEFORE any waiter registers (the exact macOS #3225 interleaving).
+        assert_eq!(idx.revoke_domain(DomainId(0)), 0);
+        assert!(matches!(
+            idx.register_futex(fk, d0, || true),
+            RegisteredPark::Revoked
+        ));
+        assert!(matches!(
+            idx.register_object(ok, d0, || true),
+            RegisteredPark::Revoked
+        ));
+        assert_eq!(idx.total_parked(), 0);
+        assert_eq!(idx.stripe_total(), 0);
+
+        // Domain 1 is unaffected (Invariant 12).
+        let s1 = match idx.register_futex(fk, d1, || true) {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => unreachable!("domain 1 must still park"),
+        };
+        assert_eq!(idx.notify(fk, 1, WakeReason::Ready), 1);
+        assert_eq!(s1.poll(), Some(WakeReason::Ready));
+
+        // Time-travel debug rewind clears revocation cleanly.
+        idx.clear_domain_revoked(DomainId(0));
+        let s0 = match idx.register_futex(fk, d0, || true) {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => unreachable!("cleared domain 0 must park again"),
+        };
+        assert_eq!(idx.revoke_domain(DomainId(0)), 1);
+        assert_eq!(s0.poll(), Some(WakeReason::Revoked));
+        assert_eq!(idx.total_parked(), 0);
+        assert_eq!(idx.stripe_total(), 0);
     }
 }

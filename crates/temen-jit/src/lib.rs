@@ -9493,13 +9493,20 @@ impl std::fmt::Debug for ChildCodeCache {
 #[cfg(fiber_rt)]
 pub(crate) static CHILD_COMPILES: AtomicU64 = AtomicU64::new(0);
 
-/// #1825 — every whole-module compile ([`CompiledModule::compile`]); see [`module_compiles`].
+/// #1825 — every whole-module compile ([`CompiledModule::compile`] and
+/// [`kernel_engine::compile_kernel_module`]); see [`module_compiles`].
 static MODULE_COMPILES: AtomicU64 = AtomicU64::new(0);
 
-/// #1825 — how many modules this process has JIT-compiled whole ([`CompiledModule::compile`]; a §14
-/// child's compile counts in [`child_compiles`] instead). An instance of shared code
-/// ([`SharedCode::instance`]) does **not** advance it, nor does a compile that defines code a
-/// [`CodeDir`] kept: the metric is the observable of the process tree's compile-once.
+#[cfg_attr(loom, allow(dead_code))]
+pub(crate) fn record_module_compile() {
+    MODULE_COMPILES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// #1825 — how many modules this process has JIT-compiled whole ([`CompiledModule::compile`] or
+/// [`kernel_engine::compile_kernel_module`]; a §14 child's compile counts in [`child_compiles`]
+/// instead). An instance of shared code ([`SharedCode::instance`]) or a `temen-runtime`
+/// `CodeCache` hit does **not** advance it, nor does a compile that defines code a [`CodeDir`]
+/// kept: the metric is the observable of the process tree's compile-once.
 pub fn module_compiles() -> u64 {
     MODULE_COMPILES.load(Ordering::Relaxed)
 }

@@ -91,20 +91,14 @@ fn a_serving_domain_behaves_identically_on_all_three_backends() {
     let image = std::sync::Arc::new(temen_ir::child_image_at(&m, 1).expect("child image"));
     let inst = instantiate_with_imports(m, Imports::new()).expect("instantiate");
     for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
-        let image = std::sync::Arc::clone(&image);
         let r = inst
             .run_with_caps(
                 backend,
                 &RunConfig::default(),
                 &[
-                    ("vm", HostCap::custom(6, 0, |h, _| h.grant_instantiator())),
+                    ("vm", HostCap::instantiator()),
                     ("budget", HostCap::detached_budget(1 << 20)),
-                    (
-                        "child",
-                        HostCap::custom(temen_ir::cap_id::MODULE, 0, move |h, _| {
-                            h.grant_module(&image)
-                        }),
-                    ),
+                    ("child", HostCap::module(std::sync::Arc::clone(&image))),
                 ],
             )
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
@@ -286,21 +280,15 @@ fn a_forking_server_answers_as_the_oracle_on_all_three_backends() {
     let (server, caller) = (image(1), image(4));
     let inst = instantiate_with_imports(m, Imports::new()).expect("instantiate");
     for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
-        let module = |image: &std::sync::Arc<Module>| {
-            let image = std::sync::Arc::clone(image);
-            HostCap::custom(temen_ir::cap_id::MODULE, 0, move |h, _| {
-                h.grant_module(&image)
-            })
-        };
         let r = inst
             .run_with_caps(
                 backend,
                 &RunConfig::default(),
                 &[
-                    ("vm", HostCap::custom(6, 0, |h, _| h.grant_instantiator())),
+                    ("vm", HostCap::instantiator()),
                     ("budget", HostCap::detached_budget(8 << 20)),
-                    ("server", module(&server)),
-                    ("caller", module(&caller)),
+                    ("server", HostCap::module(std::sync::Arc::clone(&server))),
+                    ("caller", HostCap::module(std::sync::Arc::clone(&caller))),
                     ("out", HostCap::stdout()),
                 ],
             )

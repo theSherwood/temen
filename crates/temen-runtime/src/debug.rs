@@ -1719,7 +1719,7 @@ impl RuntimeDebugSession {
             d.world
                 .next_carrier
                 .store(d.next_carrier, Ordering::Relaxed);
-            d.world.domain.clear_terminal_for_rewind();
+            d.world.ctl.clear_terminal_for_rewind();
             d.world.domain.restore_table_for_debug(&d.domain_table);
             *d.world.threads.lock().unwrap_or_else(|e| e.into_inner()) = d.threads.clone();
             *d.world.fibers.lock().unwrap_or_else(|e| e.into_inner()) = d
@@ -1731,20 +1731,20 @@ impl RuntimeDebugSession {
         }
         let extra = cp.extra_states.clone();
         self.domain_modules = cp.domain_modules.clone();
-        self.root_world.domain.clear_terminal_for_rewind();
+        self.root_world.ctl.clear_terminal_for_rewind();
         self.runnable.clear();
         self.paused.clear();
         self.parked.clear();
         for t in &cp.runnable {
-            t.world.domain.clear_terminal_for_rewind();
+            t.world.ctl.clear_terminal_for_rewind();
             self.runnable.push_back(t.clone());
         }
         for t in &cp.paused {
-            t.world.domain.clear_terminal_for_rewind();
+            t.world.ctl.clear_terminal_for_rewind();
             self.paused.push(t.clone());
         }
         for sp in &cp.parked {
-            sp.task.world.domain.clear_terminal_for_rewind();
+            sp.task.world.ctl.clear_terminal_for_rewind();
             let spec = WaiterSpec {
                 domain: sp.task.world.domain.id,
                 ctx: sp.task.ctx,
@@ -2426,7 +2426,7 @@ impl RuntimeDebugSession {
                         task.exec.rewind_for_reexec();
                         self.paused.push(task);
                     }
-                    RegisteredPark::Interrupted => {
+                    RegisteredPark::Interrupted | RegisteredPark::Revoked => {
                         task.exec.rewind_for_reexec();
                         self.runnable.push_back(task);
                     }
@@ -2831,7 +2831,9 @@ impl RuntimeDebugSession {
                                 task.exec.rewind_for_reexec();
                                 self.paused.push(task);
                             }
-                            RegisteredPark::Immediate(_) | RegisteredPark::Interrupted => {
+                            RegisteredPark::Immediate(_)
+                            | RegisteredPark::Interrupted
+                            | RegisteredPark::Revoked => {
                                 task.exec.rewind_for_reexec();
                                 self.runnable.push_back(task);
                             }
@@ -3056,7 +3058,9 @@ impl RuntimeDebugSession {
                                 task.exec.rewind_for_reexec();
                                 self.paused.push(task);
                             }
-                            RegisteredPark::Immediate(_) | RegisteredPark::Interrupted => {
+                            RegisteredPark::Immediate(_)
+                            | RegisteredPark::Interrupted
+                            | RegisteredPark::Revoked => {
                                 task.exec.rewind_for_reexec();
                                 self.runnable.push_back(task);
                             }
@@ -3100,7 +3104,9 @@ impl RuntimeDebugSession {
                         });
                     }
                     RegisteredPark::Paused => self.paused.push(task),
-                    RegisteredPark::Immediate(_) | RegisteredPark::Interrupted => {
+                    RegisteredPark::Immediate(_)
+                    | RegisteredPark::Interrupted
+                    | RegisteredPark::Revoked => {
                         self.runnable.push_back(task);
                     }
                 }

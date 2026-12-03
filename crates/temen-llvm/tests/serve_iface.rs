@@ -314,14 +314,9 @@ fn run(
     let inst = temen_run::instantiate(parent.clone()).map_err(|e| e.to_string())?;
     let child = Arc::clone(child);
     let caps = [
-        ("vm", HostCap::custom(6, 0, |h, _| h.grant_instantiator())),
+        ("vm", HostCap::instantiator()),
         ("budget", HostCap::detached_budget(64 << 20)),
-        (
-            "child",
-            HostCap::custom(temen_ir::cap_id::MODULE, 0, move |h, _| {
-                h.grant_module(&child)
-            }),
-        ),
+        ("child", HostCap::module(child)),
     ];
     let cfg = RunConfig::default();
     let r = match backend {
