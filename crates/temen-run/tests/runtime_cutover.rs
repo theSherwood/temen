@@ -1299,7 +1299,7 @@ block 0 () {
         let _ = std::fs::remove_dir_all(&dir);
         let cold_cache = temen_run::JitCodeCache::kept_in(&dir).expect("open cold CodeDir");
         let cold_cfg = RunConfig {
-            jit_code: Some(cold_cache),
+            jit_code: Some(cold_cache.clone()),
             ..RunConfig::default()
         };
         let cut_before = runtime_cutover_count();
@@ -1308,16 +1308,20 @@ block 0 () {
             .expect("cold CodeDir run");
         assert_eq!(r1.outcome, Outcome::Returned(vec![Value::I64(42)]));
         assert!(runtime_cutover_count() > cut_before);
+        assert_eq!(
+            cold_cache.disk_replays(),
+            0,
+            "cold CodeDir run must compile fresh and populate disk cache"
+        );
 
         // Second completely fresh in-memory cache over the same on-disk `CodeDir`: validates and
         // replays the persisted machine code without invoking Cranelift guest codegen.
         let warm_cache = temen_run::JitCodeCache::kept_in(&dir).expect("open warm CodeDir");
         let warm_cfg = RunConfig {
-            jit_code: Some(warm_cache),
+            jit_code: Some(warm_cache.clone()),
             ..RunConfig::default()
         };
         let cut_before = runtime_cutover_count();
-        let compiles_before = temen_jit::module_compiles();
         let r2 = inst_add
             .run_with_caps(Backend::Jit, &warm_cfg, &[])
             .expect("warm CodeDir replay run");
@@ -1327,9 +1331,9 @@ block 0 () {
             "CodeDir warm replay must execute natively on temen-runtime"
         );
         assert_eq!(
-            temen_jit::module_compiles(),
-            compiles_before,
-            "warm CodeDir replay must not invoke Cranelift guest compilation"
+            warm_cache.disk_replays(),
+            1,
+            "warm CodeDir replay must load validated bytes from disk without compiling"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1555,6 +1555,9 @@ pub struct CompiledKernelModule {
     /// Original verified IR module for base modules (`unit_id == 0`) so a §14 demand-paged spawn
     /// can lazily compile its `demand_paged = true` variant without re-plumbing every embedder.
     pub source_module: Option<Arc<IrModule>>,
+    /// True if this artifact's guest functions were replayed from an on-disk [`crate::CodeDir`]
+    /// rather than compiled via Cranelift.
+    pub replayed_from_disk: bool,
 }
 
 // SAFETY: `JITModule`'s finalized code pages are immutable and executable from any OS thread;
@@ -3820,6 +3823,7 @@ fn compile_kernel_unit_inner(
             demand_paged,
             fork_entry,
             source_module: (unit_id == 0 && !demand_paged).then(|| Arc::new(m.clone())),
+            replayed_from_disk: replayed,
         },
         replayed,
     ))

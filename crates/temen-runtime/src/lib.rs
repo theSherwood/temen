@@ -602,6 +602,7 @@ type CodeCacheSlot = Arc<std::sync::Mutex<Option<Engine>>>;
 #[derive(Clone, Default)]
 pub struct CodeCache {
     slots: Arc<std::sync::Mutex<std::collections::HashMap<CodeCacheKey, CodeCacheSlot>>>,
+    disk_replays: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     disk_dir: Option<temen_jit::CodeDir>,
 }
@@ -618,6 +619,7 @@ impl CodeCache {
     pub fn with_disk_dir(dir: temen_jit::CodeDir) -> Self {
         Self {
             slots: Arc::default(),
+            disk_replays: Arc::default(),
             disk_dir: Some(dir),
         }
     }
@@ -631,6 +633,12 @@ impl CodeCache {
             .values()
             .filter(|slot| slot.try_lock().is_ok_and(|g| g.is_some()))
             .count()
+    }
+
+    /// Number of Cranelift modules loaded into this cache by replaying validated machine code from
+    /// an on-disk [`temen_jit::CodeDir`] rather than compiling via Cranelift.
+    pub fn disk_replays(&self) -> u64 {
+        self.disk_replays.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn get_or_compile(
@@ -652,6 +660,13 @@ impl CodeCache {
             return Ok(eng.clone());
         }
         let eng = compile()?;
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let Engine::Cranelift(ref m) = eng {
+            if m.replayed_from_disk {
+                self.disk_replays
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         *guard = Some(eng.clone());
         Ok(eng)
     }

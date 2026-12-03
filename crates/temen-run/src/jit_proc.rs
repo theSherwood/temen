@@ -719,6 +719,12 @@ impl JitCodeCache {
             .count();
         legacy + self.runtime.compiled()
     }
+
+    /// How many modules this cache replayed from its on-disk [`temen_jit::CodeDir`] without
+    /// running Cranelift compilation.
+    pub fn disk_replays(&self) -> u64 {
+        self.runtime.disk_replays()
+    }
 }
 
 impl std::fmt::Debug for JitCodeCache {
