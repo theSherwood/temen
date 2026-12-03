@@ -740,10 +740,12 @@ pub(crate) mod x86 {
         /// Dynamic exclusive upper bound `L <= R.saturating_sub(sub)` (`sub = .0`), computed from
         /// `MemReserved` by saturating subtraction for `BoundMode::DynamicVmCtx`.
         DynLimit(u64),
-        /// Dynamic D63-confined window byte index with margin `.0 >= 1`: either
-        /// `v + margin <= R` (without wrapping) or `v == guard_offset`.
-        DynConfined(u64),
-        /// Dynamic window pointer `mem_base + v` where `v` is `DynConfined(margin)` (`margin = .0 >= 1`).
+        /// Dynamic D63-confined window byte index with `margin >= 1`: either `v + margin <= R`
+        /// (without wrapping) or `v == guard_offset`. Optional `bound` records a dominating
+        /// unsigned `< bound` branch refinement (e.g. `off < declared` in §2.2 demand paging)
+        /// without losing `margin` across the post-check merge.
+        DynConfined { margin: u64, bound: Option<u64> },
+        /// Dynamic window pointer `mem_base + v` where `v` is `DynConfined { margin, .. }` (`margin = .0 >= 1`).
         DynWinPtr(u64),
         /// Exact runtime `KernelVmCtx.fn_table_mask` (`fn_table.len() - 1`, power of two minus 1).
         /// Masking any value with `FnTableMask` yields [`Fact::FnTableIdx`]. Not a general constant
@@ -790,7 +792,22 @@ pub(crate) mod x86 {
                     Fact::DynLimit(0)
                 }
                 (Fact::DynLimit(a), Fact::DynLimit(b)) => Fact::DynLimit(a.min(b)),
-                (Fact::DynConfined(a), Fact::DynConfined(b)) => Fact::DynConfined(a.min(b)),
+                (
+                    Fact::DynConfined {
+                        margin: a,
+                        bound: ba,
+                    },
+                    Fact::DynConfined {
+                        margin: b,
+                        bound: bb,
+                    },
+                ) => Fact::DynConfined {
+                    margin: a.min(b),
+                    bound: match (ba, bb) {
+                        (Some(x), Some(y)) => Some(x.max(y)),
+                        _ => None,
+                    },
+                },
                 (Fact::DynWinPtr(a), Fact::DynWinPtr(b)) => Fact::DynWinPtr(a.min(b)),
                 (Fact::Stack(_), Fact::Stack(_)) => Fact::Stack(None),
                 // A low-byte bound joins whatever bounds the other side's low byte: a `setcc` on one
@@ -1396,7 +1413,30 @@ pub(crate) mod x86 {
                     Fact::Unknown
                 }
                 (Fact::DynLimit(a), Some(Fact::DynLimit(b))) if a < b => Fact::Unknown,
-                (Fact::DynConfined(a), Some(Fact::DynConfined(b))) if a < b => Fact::Unknown,
+                (
+                    Fact::DynConfined {
+                        margin: a,
+                        bound: ba,
+                    },
+                    Some(Fact::DynConfined {
+                        margin: b,
+                        bound: bb,
+                    }),
+                ) => {
+                    if a < b {
+                        Fact::Unknown
+                    } else if ba != bb {
+                        Fact::DynConfined {
+                            margin: a,
+                            bound: None,
+                        }
+                    } else {
+                        Fact::DynConfined {
+                            margin: a,
+                            bound: ba,
+                        }
+                    }
+                }
                 (Fact::DynWinPtr(a), Some(Fact::DynWinPtr(b))) if a < b => Fact::Unknown,
                 (Fact::LowByte(a), Some(Fact::LowByte(b))) if a > b => Fact::Unknown,
                 _ => new,
@@ -1820,14 +1860,16 @@ pub(crate) mod x86 {
         let guard_cap = crate::mem::trailing_guard() as u64;
         let cap = match (base_f, index_f, m.scale) {
             (Some(Fact::DynWinPtr(rem)), None, _) => rem,
-            (Some(Fact::MemBase), Some(Fact::DynConfined(margin)), 1)
-            | (Some(Fact::DynConfined(margin)), Some(Fact::MemBase), 1) => margin.min(guard_cap),
+            (Some(Fact::MemBase), Some(Fact::DynConfined { margin, .. }), 1)
+            | (Some(Fact::DynConfined { margin, .. }), Some(Fact::MemBase), 1) => {
+                margin.min(guard_cap)
+            }
             (Some(Fact::MemBase), Some(Fact::MemGuard), 1)
             | (Some(Fact::MemGuard), Some(Fact::MemBase), 1) => guard_cap,
             (Some(Fact::DynWinPtr(_)), Some(_), _)
             | (_, Some(Fact::DynWinPtr(_)), _)
-            | (Some(Fact::MemBase), Some(Fact::DynConfined(_) | Fact::MemGuard), _)
-            | (Some(Fact::DynConfined(_) | Fact::MemGuard), Some(Fact::MemBase), _) => {
+            | (Some(Fact::MemBase), Some(Fact::DynConfined { .. } | Fact::MemGuard), _)
+            | (Some(Fact::DynConfined { .. } | Fact::MemGuard), Some(Fact::MemBase), _) => {
                 return Err("dynamic window access with unsupported index or scale".into());
             }
             _ => return Ok(None),
@@ -1863,7 +1905,10 @@ pub(crate) mod x86 {
     fn max_value(f: Fact) -> Option<u64> {
         match f {
             Fact::Confined { bound, guard } => Some(bound.saturating_sub(1).max(guard)),
-            Fact::Bounded(ub) => ub.checked_sub(1),
+            Fact::DynConfined {
+                bound: Some(ub), ..
+            }
+            | Fact::Bounded(ub) => ub.checked_sub(1),
             Fact::Const(c) => u64::try_from(c).ok(),
             _ => None,
         }
@@ -2629,7 +2674,10 @@ pub(crate) mod x86 {
                             .map(|&(_, i)| i)
                             .or_else(|| (var.konst == Some(0) && cc == 0x5).then_some(false));
                         if let Some(m) = incl.and_then(|i| dyn_margin(c, i)) {
-                            return Fact::DynConfined(m);
+                            return Fact::DynConfined {
+                                margin: m,
+                                bound: None,
+                            };
                         }
                     }
                 }
@@ -2641,7 +2689,10 @@ pub(crate) mod x86 {
                             .map(|&(_, i)| i)
                             .or_else(|| (var.konst == Some(0) && cc == 0x4).then_some(false));
                         if let Some(m) = incl.and_then(|i| dyn_margin(c, i)) {
-                            return Fact::DynConfined(m);
+                            return Fact::DynConfined {
+                                margin: m,
+                                bound: None,
+                            };
                         }
                     }
                 }
@@ -4002,6 +4053,13 @@ pub(crate) mod x86 {
                             *fa = match *fa {
                                 Fact::Bounded(b) => Fact::Bounded(b.min(bound)),
                                 Fact::Unknown | Fact::Confined { .. } => Fact::Bounded(bound),
+                                Fact::DynConfined {
+                                    margin,
+                                    bound: prev,
+                                } => Fact::DynConfined {
+                                    margin,
+                                    bound: Some(prev.map_or(bound, |p| p.min(bound))),
+                                },
                                 other => other,
                             };
                         }
@@ -4189,6 +4247,7 @@ pub(crate) mod x86 {
                     d if d == i64::from(k::OFF_MEM_RESERVED) => (false, Fact::MemReserved),
                     d if d == i64::from(k::OFF_FN_TABLE) => (false, Fact::FnTableBase),
                     d if d == i64::from(k::OFF_FN_TABLE_MASK) => (false, Fact::FnTableMask),
+                    d if d == i64::from(k::OFF_PAGES) => (false, Fact::PageTable),
                     d if d == i64::from(k::OFF_TRAP_CODE) => (true, Fact::Unknown),
                     d if d == i64::from(k::OFF_CARRIER_TLS) => {
                         (false, Fact::Cell(Cell::CarrierTls))

@@ -2770,7 +2770,7 @@ impl RuntimeDebugSession {
                     .ctx_of(handle)
                     .map_or(handle as usize, |c| c.0 as usize);
                 match task.world.lookup_thread_join(handle) {
-                    crate::driver::ThreadJoinLookup::Finished(exit) => match exit {
+                    crate::driver::ThreadJoinLookup::FinishedThread(exit) => match exit {
                         ContextExit::Returned(v) => {
                             self.emit_sched(SchedTraceEvent::Join {
                                 turn: cur_turn,
@@ -2785,6 +2785,22 @@ impl RuntimeDebugSession {
                         }
                         other => self.handle_task_finished(task, other, root_id),
                     },
+                    crate::driver::ThreadJoinLookup::FinishedChild(exit) => {
+                        let (status, val) = match exit {
+                            ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
+                            ContextExit::Trapped(t) => (t.code(), 0),
+                            ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
+                        };
+                        self.emit_sched(SchedTraceEvent::Join {
+                            turn: cur_turn,
+                            task: task_idx,
+                            child: child_ctx,
+                        });
+                        task.exec.deliver_results(&[status, val]);
+                        self.runnable.push_back(task);
+                        self.maybe_checkpoint();
+                        DebugStop::Step
+                    }
                     crate::driver::ThreadJoinLookup::Spent => {
                         task.exec.deliver_results(&[i64::from(ERRNO_EBADF), 0]);
                         self.runnable.push_back(task);
@@ -2796,7 +2812,7 @@ impl RuntimeDebugSession {
                         ContextExit::Trapped(Trap::ThreadFault),
                         root_id,
                     ),
-                    crate::driver::ThreadJoinLookup::Running(waitable) => {
+                    crate::driver::ThreadJoinLookup::Running(waitable, _opt_child) => {
                         let key = WaitKey::Object(waitable);
                         let spec = WaiterSpec {
                             domain: task.world.domain.id,
@@ -3108,6 +3124,65 @@ impl RuntimeDebugSession {
                     | RegisteredPark::Interrupted
                     | RegisteredPark::Revoked => {
                         self.runnable.push_back(task);
+                    }
+                }
+                self.maybe_checkpoint();
+                DebugStop::Step
+            }
+
+            Step::PageFault { addr } => {
+                match crate::powerbox::enqueue_page_fault(&task.world, addr) {
+                    Err(t) => {
+                        task.world.record_fault_addr(addr);
+                        return self.handle_task_finished(task, ContextExit::Trapped(t), root_id);
+                    }
+                    Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
+                        self.runnable.push_back(task);
+                    }
+                    Ok(crate::powerbox::PageFaultEnqueue::Parked(key, reply)) => {
+                        let waiter_kind = if task.kind == ContextKind::GuestFiber {
+                            ContextKind::Thread
+                        } else {
+                            task.kind
+                        };
+                        let spec = WaiterSpec {
+                            domain: task.world.domain.id,
+                            ctx: task.ctx,
+                            kind: waiter_kind,
+                            interruptible: false,
+                        };
+                        match task.world.waits.register_object_checked(
+                            key,
+                            spec,
+                            || task.world.domain.poll_flags().is_empty() && reply.is_pending(),
+                            || false,
+                        ) {
+                            RegisteredPark::Parked { slot, .. } => {
+                                self.parked.push(ParkedDebugTask {
+                                    task,
+                                    key,
+                                    slot,
+                                    deadline: None,
+                                    kind: DebugParkKind::Reexec,
+                                    blocked: None,
+                                    interruptible: false,
+                                });
+                            }
+                            RegisteredPark::Paused => self.paused.push(task),
+                            RegisteredPark::Immediate(_)
+                            | RegisteredPark::Interrupted
+                            | RegisteredPark::Revoked => {
+                                if !matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
+                                    task.world.record_fault_addr(addr);
+                                    return self.handle_task_finished(
+                                        task,
+                                        ContextExit::Trapped(Trap::MemoryFault),
+                                        root_id,
+                                    );
+                                }
+                                self.runnable.push_back(task);
+                            }
+                        }
                     }
                 }
                 self.maybe_checkpoint();

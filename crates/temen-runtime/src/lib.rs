@@ -114,6 +114,64 @@ impl Engine {
             Engine::Cranelift(c) => c.register_with_gdb(),
         }
     }
+
+    /// Remapped entry function index when auto-instrumented via `TransformOpts::fork` (`t.body[0]`).
+    pub fn fork_entry(&self) -> Option<u32> {
+        match self {
+            Engine::Bytecode(_) => None,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(c) => c.fork_entry,
+        }
+    }
+
+    /// Return a §2.2 demand-paged variant of this compiled module (reusing `cache` when supplied).
+    /// `Engine::Bytecode` checks demand-paging dynamically via `MemView::demand_limit` so it
+    /// returns `self.clone()` directly; `Engine::Cranelift` compiles/fetches its `demand_paged`
+    /// artifact with inline access-table checks.
+    pub fn compile_demand_paged(
+        &self,
+        #[allow(unused_variables)] cache: Option<&CodeCache>,
+        #[allow(unused_variables)] size_override: Option<u8>,
+    ) -> Result<Engine, BuildError> {
+        match self {
+            Engine::Bytecode(_) => Ok(self.clone()),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(c) => {
+                let effective_same_size =
+                    size_override.is_none() || size_override == c.memory_size_log2;
+                if c.demand_paged && effective_same_size {
+                    return Ok(self.clone());
+                }
+                let Some(src) = c.source_module.as_deref() else {
+                    return Err(BuildError::Cranelift(
+                        temen_jit::kernel_engine::KernelCompileError::Unsupported(
+                            "demand-paged compile requires base module source",
+                        ),
+                    ));
+                };
+                let owned_mod;
+                let target_mod: &Module = if let Some(sz) = size_override {
+                    if src.memory.map(|m| m.size_log2) != Some(sz) {
+                        let mut m = src.clone();
+                        if let Some(ref mut mc) = m.memory {
+                            mc.size_log2 = sz;
+                        }
+                        owned_mod = m;
+                        &owned_mod
+                    } else {
+                        src
+                    }
+                } else {
+                    src
+                };
+                if let Some(cc) = cache {
+                    cc.get_or_compile_cranelift_paged(target_mod, c.bound_mode)
+                } else {
+                    compile_cranelift_with_opts(target_mod, c.bound_mode, true, None)
+                }
+            }
+        }
+    }
 }
 
 /// How Carriers execute concurrent contexts in a domain.
@@ -349,7 +407,16 @@ pub struct RunConfig {
     /// Optional shared [`CodeCache`] deduplicating module compilations across runs, `execve`,
     /// `ModuleLoader`, and §14 child spawns (inherited by all descendant domains in the runtime).
     pub code_cache: Option<Arc<CodeCache>>,
+    /// Optional `TransformOpts::fork` auto-instrumentor for Cranelift `ModuleLoader` / `execve`
+    /// compilations (supplied by personalities such as `temen-posix` so `temen-runtime` remains
+    /// OS-neutral while runtime-compiled fork callers work natively on Cranelift).
+    pub fork_transform: Option<ForkTransformFn>,
 }
+
+/// Optional personality hook that instruments an un-instrumented `Module` for Cranelift `fork()`
+/// (`temen_durable::TransformOpts::fork`), returning `Some((transformed_module, entry_func))` or
+/// `None` if the module needs no fork instrumentation.
+pub type ForkTransformFn = Arc<dyn Fn(&Module) -> Option<(Module, u32)> + Send + Sync>;
 
 impl Default for RunConfig {
     fn default() -> RunConfig {
@@ -375,6 +442,7 @@ impl Default for RunConfig {
             external_wake: false,
             module_digest: None,
             code_cache: None,
+            fork_transform: None,
         }
     }
 }
@@ -460,9 +528,26 @@ pub fn compile_cranelift_with_mode(
     module: &Module,
     mode: temen_jit::kernel_engine::BoundMode,
 ) -> Result<Engine, BuildError> {
+    compile_cranelift_with_opts(module, mode, false, None)
+}
+
+/// Verify `module` and compile it to `Engine::Cranelift` with explicit `BoundMode`, §2.2
+/// `demand_paged` inline access-table checks, and optional `TransformOpts::fork` `fork_entry`.
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub fn compile_cranelift_with_opts(
+    module: &Module,
+    mode: temen_jit::kernel_engine::BoundMode,
+    demand_paged: bool,
+    fork_entry: Option<u32>,
+) -> Result<Engine, BuildError> {
     verify_module(module).map_err(BuildError::Verify)?;
-    let mut compiled = temen_jit::kernel_engine::compile_kernel_module(module, mode)
-        .map_err(BuildError::Cranelift)?;
+    let mut compiled = temen_jit::kernel_engine::compile_kernel_module_opts(
+        module,
+        mode,
+        demand_paged,
+        fork_entry,
+    )
+    .map_err(BuildError::Cranelift)?;
     if module.memory.and_then(|mc| mc.shadow).is_some() {
         compiled.tainted_sigs = temen_durable::tainted_signatures_of(&module.funcs, &module.types);
     }
@@ -473,7 +558,11 @@ pub fn compile_cranelift_with_mode(
 enum CodeFlavor {
     Bytecode,
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-    Cranelift(u8),
+    Cranelift {
+        mode: u8,
+        demand_paged: bool,
+        fork_auto: bool,
+    },
 }
 
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -559,9 +648,56 @@ impl CodeCache {
         module: &Module,
         mode: temen_jit::kernel_engine::BoundMode,
     ) -> Result<Engine, BuildError> {
-        self.get_or_compile(module, CodeFlavor::Cranelift(bound_mode_tag(mode)), || {
-            compile_cranelift_with_mode(module, mode)
-        })
+        self.get_or_compile(
+            module,
+            CodeFlavor::Cranelift {
+                mode: bound_mode_tag(mode),
+                demand_paged: false,
+                fork_auto: false,
+            },
+            || compile_cranelift_with_mode(module, mode),
+        )
+    }
+
+    /// Look up or compile a §2.2 demand-paged `Engine::Cranelift` artifact for `module`.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_cranelift_paged(
+        &self,
+        module: &Module,
+        mode: temen_jit::kernel_engine::BoundMode,
+    ) -> Result<Engine, BuildError> {
+        self.get_or_compile(
+            module,
+            CodeFlavor::Cranelift {
+                mode: bound_mode_tag(mode),
+                demand_paged: true,
+                fork_auto: false,
+            },
+            || compile_cranelift_with_opts(module, mode, true, None),
+        )
+    }
+
+    /// Look up or compile `module` for `Engine::Cranelift`, applying `transform`
+    /// (`TransformOpts::fork`) when it returns `Some((transformed_module, entry_func))`.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_cranelift_fork(
+        &self,
+        module: &Module,
+        mode: temen_jit::kernel_engine::BoundMode,
+        transform: &ForkTransformFn,
+    ) -> Result<Engine, BuildError> {
+        self.get_or_compile(
+            module,
+            CodeFlavor::Cranelift {
+                mode: bound_mode_tag(mode),
+                demand_paged: false,
+                fork_auto: true,
+            },
+            || match transform(module) {
+                Some((inst, entry)) => compile_cranelift_with_opts(&inst, mode, false, Some(entry)),
+                None => compile_cranelift_with_mode(module, mode),
+            },
+        )
     }
 
     /// Look up or compile `module` matching the backend flavor of `template`.

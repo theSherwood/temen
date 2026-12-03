@@ -639,7 +639,7 @@ impl KernelBridge for CraneliftBridge {
                 return Ok((i64::from(temen_ir::durable_abi::WAIT_FROZEN), 0));
             }
             match self.world.lookup_thread_join(handle) {
-                ThreadJoinLookup::Finished(exit) => match exit {
+                ThreadJoinLookup::FinishedThread(exit) => match exit {
                     ContextExit::Returned(v) => return Ok((0, v.first().copied().unwrap_or(0))),
                     ContextExit::Trapped(t) => {
                         self.world.ctl.end(ContextExit::Trapped(t));
@@ -647,9 +647,17 @@ impl KernelBridge for CraneliftBridge {
                     }
                     _ => return Err(Trap::ThreadFault),
                 },
+                ThreadJoinLookup::FinishedChild(exit) => {
+                    let (status, val) = match exit {
+                        ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
+                        ContextExit::Trapped(t) => (t.code(), 0),
+                        ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
+                    };
+                    return Ok((status, val));
+                }
                 ThreadJoinLookup::Spent => return Ok((i64::from(ERRNO_EBADF), 0)),
                 ThreadJoinLookup::Fault => return Err(Trap::ThreadFault),
-                ThreadJoinLookup::Running(waitable) => {
+                ThreadJoinLookup::Running(waitable, _opt_child) => {
                     let key = WaitKey::Object(waitable);
                     let (ctx, kind) = current_ctx_and_kind();
                     let spec = WaiterSpec {
@@ -1223,6 +1231,123 @@ impl KernelBridge for CraneliftBridge {
                 }
             }
         }
+    }
+
+    fn demand_page_miss(&self, off: u64, len: u64, flags: u64) -> Result<(), Trap> {
+        if len == 0 {
+            return Ok(());
+        }
+        let kmem = self.kernel_mem();
+        let demand_limit = kmem.demand_limit();
+        let null_guard = kmem.null_guard();
+        let page = temen_kernel::GuestMem::page_size(&*kmem);
+        let is_write = (flags & temen_jit::PAGE_MISS_WRITE) != 0;
+        let is_fatal = (flags & temen_jit::PAGE_MISS_FATAL) != 0;
+        if (null_guard > 0 && off < null_guard) || demand_limit == 0 || off >= demand_limit {
+            self.world.record_fault_addr(off);
+            return Err(Trap::MemoryFault);
+        }
+        let end = off.saturating_add(len).min(demand_limit);
+        let first_pg = off / page;
+        let last_pg = (end - 1) / page;
+        for pg in first_pg..=last_pg {
+            let pg_base = pg * page;
+            let fault_addr = off.max(pg_base);
+            match kmem.page_prot(pg) {
+                temen_kernel::PageProt::Rw => continue,
+                temen_kernel::PageProt::Ro => {
+                    if is_write {
+                        self.world.record_fault_addr(fault_addr);
+                        return Err(Trap::MemoryFault);
+                    }
+                    continue;
+                }
+                temen_kernel::PageProt::None => {
+                    if is_fatal {
+                        self.world.record_fault_addr(fault_addr);
+                        return Err(Trap::MemoryFault);
+                    }
+                }
+            }
+            let (ctx, _) = current_ctx_and_kind();
+            loop {
+                match crate::powerbox::enqueue_page_fault(&self.world, fault_addr) {
+                    Err(t) => {
+                        self.world.record_fault_addr(fault_addr);
+                        return Err(t);
+                    }
+                    Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    Ok(crate::powerbox::PageFaultEnqueue::Parked(key, reply)) => {
+                        // §2.2 / #3166: always block the whole vCPU carrier (never yield
+                        // `FIBER_PARKED` even when a `KernelFiber` is executing on this thread).
+                        let spec = WaiterSpec {
+                            domain: self.world.domain.id,
+                            ctx,
+                            kind: ContextKind::Thread,
+                            interruptible: false,
+                        };
+                        let still_waiting =
+                            || self.world.domain.poll_flags().is_empty() && reply.is_pending();
+                        loop {
+                            match self.world.waits.register_object_checked(
+                                key,
+                                spec,
+                                still_waiting,
+                                || false,
+                            ) {
+                                RegisteredPark::Parked { slot, .. } => {
+                                    self.release_single_for_park();
+                                    let wait_res = self.world.wait_slot_untimed(&slot);
+                                    self.reacquire_single_after_park();
+                                    let reason = wait_res?;
+                                    if matches!(reason, WakeReason::Paused) {
+                                        self.release_single_for_park();
+                                        let resumed = self.world.domain.wait_while_paused();
+                                        self.reacquire_single_after_park();
+                                        if !resumed {
+                                            return Err(self.terminal_fallback());
+                                        }
+                                        if reply.is_pending() {
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
+                                RegisteredPark::Paused => {
+                                    self.release_single_for_park();
+                                    let resumed = self.world.domain.wait_while_paused();
+                                    self.reacquire_single_after_park();
+                                    if !resumed {
+                                        return Err(self.terminal_fallback());
+                                    }
+                                    if reply.is_pending() {
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                RegisteredPark::Revoked => {
+                                    return Err(self.terminal_fallback());
+                                }
+                                RegisteredPark::Immediate(_) | RegisteredPark::Interrupted => {
+                                    break;
+                                }
+                            }
+                        }
+                        if matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_)))
+                            && kmem.page_prot(pg) == temen_kernel::PageProt::Rw
+                        {
+                            break;
+                        }
+                        self.world.record_fault_addr(fault_addr);
+                        return Err(Trap::MemoryFault);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

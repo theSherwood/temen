@@ -515,6 +515,11 @@ pub enum Step {
     /// One or more injected async upcall frames returned normally or were unwound past by
     /// `longjmp`; Carrier must call `LifecycleHooks::upcall_finished` `count` times.
     UpcallFinished(u32),
+    /// §2.2 demand-paged child hit a recoverable page fault at child-relative `addr`
+    /// (`[null_guard, demand_limit)`). The faulting instruction was rewound; Carrier must
+    /// request the page from the child's pager (blocking the whole vCPU, never yielding
+    /// `FIBER_PARKED`) and resume on supply or trap `MemoryFault` on refusal.
+    PageFault { addr: u64 },
 }
 
 /// Outcome of a synchronous or parking capability call invoked via [`KernelOps::call_cap`].

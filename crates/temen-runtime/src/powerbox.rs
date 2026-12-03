@@ -240,11 +240,85 @@ pub enum CapKind {
     },
 }
 
-/// One live §14 child domain tracked in a parent's child table (`temen_ir::handles::Table`).
+/// One live §14 child domain tracked in a parent's unified child/thread table.
 #[derive(Clone)]
 pub struct ChildEntry {
     pub world: Arc<DomainWorld>,
     pub join_waitable: WaitableId,
+}
+
+/// §2.2 demand-pager binding attached to a paged §14 child domain (`SpawnRec.pager != u32::MAX`).
+/// Holds one `ServeQueue` client reference on the pager domain until the child's root returns
+/// (or the child domain ends), so `svc.wait` on the pager returns `0` once no paged client can
+/// fault (`#1217`, `#3166`).
+pub(crate) struct PagerBinding {
+    pub pager_world: Arc<DomainWorld>,
+    pub export_idx: u32,
+    client_registered: AtomicBool,
+}
+
+impl PagerBinding {
+    pub(crate) fn new(pager_world: Arc<DomainWorld>, export_idx: u32) -> Self {
+        pager_world.serve.register_client();
+        Self {
+            pager_world,
+            export_idx,
+            client_registered: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn release_client(&self) {
+        if self.client_registered.swap(false, Ordering::AcqRel) {
+            self.pager_world
+                .serve
+                .unregister_client(&self.pager_world.waits);
+            self.pager_world
+                .serve
+                .notify_client_gone(&self.pager_world.waits);
+        }
+    }
+}
+
+impl Drop for PagerBinding {
+    fn drop(&mut self) {
+        self.release_client();
+    }
+}
+
+/// §2.2 pending page-supply sink registered on the pager domain before enqueuing a fault request.
+/// Settled synchronously inside `run_serve_request` before delivering the reply so the pager
+/// cannot overwrite its buffer before the page bytes are copied into the child window.
+pub(crate) struct PageSink {
+    pub child_world: Weak<DomainWorld>,
+    pub page_base: u64,
+    pub page_len: u64,
+    pub page_off: u64,
+}
+
+impl PageSink {
+    pub(crate) fn supply(self, value: i64, pager_mem: Option<&dyn GuestMem>) -> i64 {
+        if value < 0 {
+            return value;
+        }
+        let Some(child) = self.child_world.upgrade() else {
+            return errno::EFAULT;
+        };
+        let Some(src) = (value as u64).checked_sub(self.page_off) else {
+            return errno::EFAULT;
+        };
+        let Some(pm) = pager_mem else {
+            return errno::EFAULT;
+        };
+        let mut buf = vec![0u8; self.page_len as usize];
+        if pm.read_bytes(src, &mut buf).is_err() {
+            return errno::EFAULT;
+        }
+        if child.supply_demand_page(self.page_base, &buf) {
+            value
+        } else {
+            errno::EFAULT
+        }
+    }
 }
 
 /// In-flight cross-domain live-offer call awaiting reply across a `CapOutcome::Park` re-execution.
@@ -298,6 +372,11 @@ pub(crate) struct CoopSpawn {
 #[derive(Clone)]
 pub(crate) enum WaitCheck {
     ChildExit(Arc<Domain>),
+    ChildJoinExit(Arc<DomainWorld>),
+    ThreadExit {
+        world: Arc<DomainWorld>,
+        handle: i32,
+    },
     ServeInbox(Arc<ServeQueue>),
     ServeReply(Arc<SvcReplySlot>),
     #[cfg(not(target_family = "wasm"))]
@@ -316,6 +395,8 @@ impl WaitCheck {
     pub(crate) fn still_waiting(&self) -> bool {
         match self {
             WaitCheck::ChildExit(dom) => dom.terminal_exit().is_none(),
+            WaitCheck::ChildJoinExit(world) => world.child_join_exit().is_none(),
+            WaitCheck::ThreadExit { world, handle } => world.is_thread_running(*handle),
             WaitCheck::ServeInbox(q) => q.should_wait_inbox(),
             WaitCheck::ServeReply(slot) => slot.is_pending(),
             #[cfg(not(target_family = "wasm"))]
@@ -397,6 +478,12 @@ pub struct Runtime {
     notes: Mutex<Vec<String>>,
     child_window: std::sync::OnceLock<crate::ChildWindowFactory>,
     code_cache: std::sync::OnceLock<Arc<crate::CodeCache>>,
+    fork_transform: std::sync::OnceLock<crate::ForkTransformFn>,
+    /// Run-wide packed `(live_carriers: u32) << 32 | (untimed_blocked_carriers: u32)` for
+    /// linearizable cross-domain parallel deadlock detection (#1639 / #3214 / #3223).
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) carrier_state: Arc<AtomicU64>,
+    pub(crate) has_deadline: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
     process_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
@@ -466,6 +553,9 @@ impl Runtime {
             notes: Mutex::new(Vec::new()),
             child_window: std::sync::OnceLock::new(),
             code_cache: std::sync::OnceLock::new(),
+            fork_transform: std::sync::OnceLock::new(),
+            carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
+            has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             process_threads: Mutex::new(Vec::new()),
         })
@@ -483,8 +573,38 @@ impl Runtime {
         let _ = self.code_cache.set(cache);
     }
 
-    pub(crate) fn code_cache(&self) -> Option<&Arc<crate::CodeCache>> {
-        self.code_cache.get()
+    pub(crate) fn code_cache(&self) -> &Arc<crate::CodeCache> {
+        self.code_cache
+            .get_or_init(|| Arc::new(crate::CodeCache::new()))
+    }
+
+    pub(crate) fn set_fork_transform(&self, f: crate::ForkTransformFn) {
+        let _ = self.fork_transform.set(f);
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn fork_transform(&self) -> Option<&crate::ForkTransformFn> {
+        self.fork_transform.get()
+    }
+
+    /// Settle a cross-domain parallel deadlock by finishing every live domain in this runtime
+    /// with `Trap::ThreadFault` (waking every blocked carrier across root, children, and daemons).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn abort_all_domains_deadlock(&self) {
+        let mut live: Vec<Arc<DomainWorld>> = {
+            let map = self.worlds.lock().unwrap_or_else(|e| e.into_inner());
+            map.values().filter_map(Weak::upgrade).collect()
+        };
+        live.sort_by_key(|w| w.domain.id.0);
+        // Pass 1: mark every domain (starting with root) ended with `Trap::ThreadFault` BEFORE
+        // waking any child's `join_waitable`, so a joining parent cannot wake and return the
+        // child's trap as a normal value before its own domain sees `PollFlags::ENDED`.
+        for w in &live {
+            w.ctl.end(ContextExit::Trapped(Trap::ThreadFault));
+        }
+        for w in live {
+            w.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+        }
     }
 
     pub(crate) fn has_domains(&self) -> bool {
@@ -587,16 +707,6 @@ impl Runtime {
             .push(jh);
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn live_domain_count(&self) -> usize {
-        self.domains
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|w| w.strong_count() > 0)
-            .count()
-    }
-
     /// Terminate any remaining live domains in this runtime (called on root exit so orphaned
     /// background processes cannot outlive the root run or hang `join_process_threads`).
     pub(crate) fn shutdown_all_domains(&self) {
@@ -622,11 +732,22 @@ impl Runtime {
                     .unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *g)
             };
-            if handles.is_empty() {
-                break;
-            }
+            let worlds: Vec<Arc<DomainWorld>> = {
+                let map = self.worlds.lock().unwrap_or_else(|e| e.into_inner());
+                map.values().filter_map(Weak::upgrade).collect()
+            };
+            let mut joined_any = !handles.is_empty();
             for h in handles {
                 let _ = h.join();
+            }
+            for w in worlds {
+                if w.join_all_os_threads_nonempty() {
+                    joined_any = true;
+                }
+                w.clear_fibers();
+            }
+            if !joined_any {
+                break;
             }
         }
     }
@@ -752,7 +873,7 @@ pub enum ImportSlotRule {
     Template { type_id: u32, op: u32 },
 }
 
-/// Per-domain capability powerbox, import bindings, and §14 child table.
+/// Per-domain capability powerbox and import bindings.
 #[derive(Clone)]
 pub struct Powerbox {
     pub caps: Table<CapEntry>,
@@ -760,7 +881,6 @@ pub struct Powerbox {
     pub import_bindings: Vec<Option<(i32, Vec<u32>)>>,
     /// Per-slot `(type_id, op)` template for single-op `rebindable` imports (`import.attach`).
     pub import_templates: Vec<Option<(u32, u32)>>,
-    pub children: Table<ChildEntry>,
     /// Non-detached children killed automatically when this domain ends (Invariant 6).
     pub owned_children: Vec<Arc<DomainWorld>>,
     /// Cached `ExportHandle` handles per `impl_exports` index.
@@ -779,7 +899,6 @@ impl Powerbox {
             names: HashMap::new(),
             import_bindings: vec![None; n_imports],
             import_templates: vec![None; n_imports],
-            children: Table::new(),
             owned_children: Vec::new(),
             self_export_handles: HashMap::new(),
             empty_grants: Vec::new(),
@@ -1005,7 +1124,6 @@ impl Powerbox {
             names: self.names.clone(),
             import_bindings: self.import_bindings.clone(),
             import_templates: self.import_templates.clone(),
-            children: Table::new(),
             owned_children: Vec::new(),
             self_export_handles: HashMap::new(),
             empty_grants: self.empty_grants.clone(),
@@ -1139,11 +1257,31 @@ impl Engine {
         }
     }
 
-    /// Default entry function when spawned as a §14 child: `"_start"`, else `"main"`, else `0`.
+    /// Default entry function when spawned as a §14 child: `"_start"`, else `"main"`, else
+    /// `fork_entry()` (when `TransformOpts::fork` placed a barrier at func 0), else `0`.
     pub fn child_entry_func(&self) -> u32 {
         self.export_func("_start")
             .or_else(|| self.export_func("main"))
+            .or_else(|| self.fork_entry())
             .unwrap_or(0)
+    }
+
+    /// §2.2: true iff `impl_exports[export_idx]` is a pager export with exact interface
+    /// `{ page: (i64) -> (i64) }`.
+    pub fn is_pager_export(&self, export_idx: u32) -> bool {
+        let Some(imp) = self.impl_exports().get(export_idx as usize) else {
+            return false;
+        };
+        let Some(ops) = self.interface_named_ops(imp.interface) else {
+            return false;
+        };
+        matches!(
+            ops.as_slice(),
+            [(name, ft)]
+                if name == "page"
+                    && ft.params == [temen_ir::ValType::I64]
+                    && ft.results == [temen_ir::ValType::I64]
+        )
     }
 
     /// True if this module's child entry function satisfies `temen_ir::child_entry_ok`.
@@ -1219,6 +1357,26 @@ impl Engine {
             Some(c) => c.get_or_compile_same(self, module),
             None => self.compile_same(module),
         }
+    }
+
+    /// Compile `module` using `self`'s backend flavor, honoring `runtime.fork_transform()` and
+    /// `runtime.code_cache()` (used by `ModuleLoader.from_bytes`, `execve`, and `pspawn`).
+    pub(crate) fn compile_same_for_runtime(
+        &self,
+        module: &temen_ir::Module,
+        runtime: &Runtime,
+    ) -> Result<Engine, BuildError> {
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let Engine::Cranelift(c) = self {
+            if let Some(tf) = runtime.fork_transform() {
+                return runtime.code_cache().get_or_compile_cranelift_fork(
+                    module,
+                    c.bound_mode,
+                    tf,
+                );
+            }
+        }
+        self.compile_same_cached(module, Some(runtime.code_cache()))
     }
 }
 
@@ -1885,7 +2043,7 @@ fn dispatch_self(
             Err(e) => CapOutcome::Ready(vec![e]),
             Ok(None) => {
                 let timeout_ns = args.first().copied();
-                if timeout_ns == Some(0) || world.serve.all_clients_gone() {
+                if timeout_ns == Some(0) || world.serve.take_client_gone() {
                     return CapOutcome::Ready(vec![0]);
                 }
                 let deadline = timeout_ns.and_then(|ns| (ns > 0).then_some(ns as u64));
@@ -1941,6 +2099,7 @@ fn dispatch_self(
                 args: Vec::new(),
                 reply_waitable,
                 reply: reply_slot,
+                page_sink_id: None,
             };
             world.serve.complete(
                 &world.waits,
@@ -2020,6 +2179,7 @@ fn dispatch_self(
                             args: Vec::new(),
                             reply_waitable,
                             reply: reply_slot,
+                            page_sink_id: None,
                         };
                         world.serve.complete(
                             &world.waits,
@@ -2255,6 +2415,9 @@ fn run_serve_request(
         .get(req.export_idx as usize)
         .and_then(|ie| ie.ops.get(req.op as usize).copied());
     let Some(func_idx) = func_idx else {
+        if let Some(sink_id) = req.page_sink_id {
+            let _ = world.take_page_sink(sink_id);
+        }
         world
             .serve
             .complete(&world.waits, &req, SvcReply::Err(errno::EINVAL));
@@ -2266,6 +2429,9 @@ fn run_serve_request(
     let durable_slot = match world.alloc_and_init_shadow_slot() {
         Ok(s) => s,
         Err(e) => {
+            if let Some(sink_id) = req.page_sink_id {
+                let _ = world.take_page_sink(sink_id);
+            }
             world.serve.complete(&world.waits, &req, SvcReply::Err(e));
             return CapOutcome::Ready(vec![e]);
         }
@@ -2305,6 +2471,9 @@ fn run_serve_request(
         .remove(&req.call_id)
         .is_some_and(|r| r.replied);
     if crate::durable::is_window_unwinding(world) {
+        if let Some(sink_id) = req.page_sink_id {
+            let _ = world.take_page_sink(sink_id);
+        }
         if let Some(slot) = durable_slot {
             world.record_unwound_serve_handler(req.call_id.0, func_idx, *tls, slot);
         }
@@ -2312,13 +2481,34 @@ fn run_serve_request(
     }
     world.domain.finish_context(handler_ctx);
     match outcome {
-        InlineOutcome::Returned(vals) => {
+        InlineOutcome::Returned(mut vals) => {
             if !already_replied {
+                if let Some(sink_id) = req.page_sink_id {
+                    let reply_val = vals.first().copied().unwrap_or(errno::EFAULT);
+                    let settled = if let Some(sink) = world.take_page_sink(sink_id) {
+                        let pm = world.guest_mem_arc();
+                        sink.supply(reply_val, pm.as_deref())
+                    } else {
+                        errno::EFAULT
+                    };
+                    if settled < 0 {
+                        world
+                            .serve
+                            .complete(&world.waits, &req, SvcReply::Err(settled));
+                        return CapOutcome::Ready(vec![1]);
+                    }
+                    if let Some(first) = vals.first_mut() {
+                        *first = settled;
+                    }
+                }
                 world.serve.complete(&world.waits, &req, SvcReply::Ok(vals));
             }
             CapOutcome::Ready(vec![1])
         }
         InlineOutcome::Trapped(t) => {
+            if let Some(sink_id) = req.page_sink_id {
+                let _ = world.take_page_sink(sink_id);
+            }
             if !already_replied {
                 world
                     .serve
@@ -2331,6 +2521,75 @@ fn run_serve_request(
         InlineOutcome::Parked { .. } => {
             // `allow_park_handback = false` for ServeHandler.
             unreachable!("ServeHandler ran with allow_park_handback = false")
+        }
+    }
+}
+
+/// Result of attempting to route a child's §2.2 recoverable page fault to its bound pager.
+pub(crate) enum PageFaultEnqueue {
+    /// Request enqueued on the pager's `ServeQueue`; caller blocks until `reply_slot` settles.
+    Parked(WaitKey, Arc<SvcReplySlot>),
+    /// Pager's `ServeQueue` is momentarily full (`-EAGAIN` backpressure); yield and retry.
+    Retry,
+}
+
+/// §2.2: enqueue a recoverable demand-page fault at child-relative `addr` onto `child_world`'s
+/// bound pager domain, registering its [`PageSink`] before enqueue so `run_serve_request` can
+/// never miss the sink. Returns `Err(Trap::MemoryFault)` if the child has no pager, `addr` is
+/// outside `[null_guard, demand_limit)`, or the pager domain has ended (`-EPIPE`).
+pub(crate) fn enqueue_page_fault(
+    child_world: &Arc<DomainWorld>,
+    addr: u64,
+) -> Result<PageFaultEnqueue, Trap> {
+    let Some((pager_world, export_idx)) = child_world.pager_target() else {
+        return Err(Trap::MemoryFault);
+    };
+    let demand_limit = child_world.demand_limit();
+    let null_guard = temen_ir::module_null_guard();
+    let Some(mem) = child_world.guest_mem_arc() else {
+        return Err(Trap::MemoryFault);
+    };
+    let page = mem.page_size();
+    if demand_limit == 0 || addr < null_guard || addr >= demand_limit {
+        return Err(Trap::MemoryFault);
+    }
+    let page_base = (addr / page) * page;
+    let page_len = page.min(demand_limit - page_base);
+    let page_off = addr - page_base;
+
+    let reply_waitable = child_world.runtime.alloc_waitable();
+    let sink_id = reply_waitable.0;
+    pager_world.register_page_sink(
+        sink_id,
+        PageSink {
+            child_world: Arc::downgrade(child_world),
+            page_base,
+            page_len,
+            page_off,
+        },
+    );
+    match pager_world.serve.enqueue_with_sink(
+        &pager_world.waits,
+        export_idx,
+        0,
+        vec![addr as i64],
+        reply_waitable,
+        Some(sink_id),
+    ) {
+        Ok((_call_id, reply_slot)) => {
+            let key = WaitKey::Object(reply_waitable);
+            child_world
+                .runtime
+                .register_wait_check(key, WaitCheck::ServeReply(Arc::clone(&reply_slot)));
+            Ok(PageFaultEnqueue::Parked(key, reply_slot))
+        }
+        Err(e) if e == errno::EAGAIN => {
+            let _ = pager_world.take_page_sink(sink_id);
+            Ok(PageFaultEnqueue::Retry)
+        }
+        Err(_) => {
+            let _ = pager_world.take_page_sink(sink_id);
+            Err(Trap::MemoryFault)
         }
     }
 }
@@ -3330,7 +3589,7 @@ fn dispatch_module_loader(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Ca
         return CapOutcome::Ready(vec![errno::EINVAL]);
     };
     let eng = world.engine();
-    let Ok(compiled) = eng.compile_same_cached(&module, world.runtime.code_cache()) else {
+    let Ok(compiled) = eng.compile_same_for_runtime(&module, &world.runtime) else {
         return CapOutcome::Ready(vec![errno::EINVAL]);
     };
     let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -3481,101 +3740,68 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
         // op 17: `instantiate_rec(rec_ptr) -> child_handle | -errno`
         17 => dispatch_instantiate_rec(world, *args.first().unwrap_or(&0) as u64),
 
-        // op 1: `join(child) -> (status, value)`
+        // op 1: `join(child_or_thread) -> (status, value)` (#2043 unified handle table)
         1 => {
             let child_h = *args.first().unwrap_or(&0) as i32;
-            let (slot, child_world, join_waitable) = {
-                let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-                match pb.children.name(child_h) {
-                    Named::Forged => return CapOutcome::Trap(Trap::ThreadFault),
-                    Named::Spent => return CapOutcome::Ready(vec![errno::EBADF, 0]),
-                    Named::Live(slot) => {
-                        let c = pb.children.get(slot).unwrap();
-                        (slot, Arc::clone(&c.world), c.join_waitable)
+            match world.lookup_thread_join(child_h) {
+                crate::driver::ThreadJoinLookup::FinishedChild(exit) => {
+                    let (status, val) = match exit {
+                        ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
+                        ContextExit::Trapped(t) => (t.code(), 0),
+                        ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
+                    };
+                    CapOutcome::Ready(vec![status, val])
+                }
+                crate::driver::ThreadJoinLookup::FinishedThread(exit) => match exit {
+                    ContextExit::Returned(v) => {
+                        CapOutcome::Ready(vec![0i64, v.first().copied().unwrap_or(0)])
+                    }
+                    ContextExit::Trapped(t) => CapOutcome::Trap(t),
+                    ContextExit::Exited(code) => CapOutcome::Trap(Trap::Exit(code)),
+                },
+                crate::driver::ThreadJoinLookup::Spent => CapOutcome::Ready(vec![errno::EBADF, 0]),
+                crate::driver::ThreadJoinLookup::Fault => CapOutcome::Trap(Trap::ThreadFault),
+                crate::driver::ThreadJoinLookup::Running(waitable, opt_child) => {
+                    let key = WaitKey::Object(waitable);
+                    let check = match opt_child {
+                        Some(cw) => WaitCheck::ChildJoinExit(cw),
+                        None => WaitCheck::ThreadExit {
+                            world: Arc::clone(world),
+                            handle: child_h,
+                        },
+                    };
+                    world.runtime.register_wait_check(key, check);
+                    CapOutcome::Park {
+                        key,
+                        deadline: None,
+                        interruptible: true,
                     }
                 }
-            };
-            if let Some(exit) = child_world.domain.terminal_exit() {
-                // Retire handle and remove from owned_children.
-                let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = pb.children.retire(slot);
-                pb.owned_children
-                    .retain(|c| c.domain.id != child_world.domain.id);
-                let (status, val) = match exit {
-                    ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
-                    ContextExit::Trapped(t) => (t.code(), 0),
-                    ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
-                };
-                return CapOutcome::Ready(vec![status, val]);
-            }
-            let key = WaitKey::Object(join_waitable);
-            world
-                .runtime
-                .register_wait_check(key, WaitCheck::ChildExit(Arc::clone(&child_world.domain)));
-            CapOutcome::Park {
-                key,
-                deadline: None,
-                interruptible: true,
             }
         }
 
-        // op 9: `poll(child) -> 0 (running) | 1 (returned) | 2 (trapped) | -EBADF`
+        // op 9: `poll(child_or_thread) -> 0 (running) | 1 (returned) | 2 (trapped) | -EBADF`
         9 => {
             let child_h = *args.first().unwrap_or(&0) as i32;
-            let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-            match pb.children.name(child_h) {
-                Named::Forged => CapOutcome::Trap(Trap::ThreadFault),
-                Named::Spent => CapOutcome::Ready(vec![errno::EBADF]),
-                Named::Live(slot) => {
-                    let c = pb.children.get(slot).unwrap();
-                    let status = match c.world.domain.terminal_exit() {
-                        None => 0,
-                        Some(ContextExit::Returned(_)) => 1,
-                        Some(ContextExit::Trapped(_) | ContextExit::Exited(_)) => 2,
-                    };
-                    CapOutcome::Ready(vec![status])
-                }
-            }
+            world.poll_child_or_thread(child_h)
         }
 
-        // op 10: `detach(child) -> 0 | -EBADF`
+        // op 10: `detach(child_or_thread) -> 0 | -EBADF`
         10 => {
             let child_h = *args.first().unwrap_or(&0) as i32;
-            let detached = {
-                let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-                match pb.children.name(child_h) {
-                    Named::Forged => return CapOutcome::Trap(Trap::ThreadFault),
-                    Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
-                    Named::Live(slot) => {
-                        if let Some(c) = pb.children.retire(slot) {
-                            pb.owned_children
-                                .retain(|ch| ch.domain.id != c.world.domain.id);
-                            Some(c.world)
-                        } else {
-                            None
-                        }
-                    }
-                }
-            };
-            if let Some(ch) = detached {
-                world.record_detached_child(ch);
-            }
-            CapOutcome::Ready(vec![0])
+            world.detach_child_or_thread(child_h)
         }
 
         // op 12: `kill(child) -> 0 | -EBADF`
         12 => {
             let child_h = *args.first().unwrap_or(&0) as i32;
-            let child_world = {
-                let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-                match pb.children.name(child_h) {
-                    Named::Forged => return CapOutcome::Trap(Trap::ThreadFault),
-                    Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
-                    Named::Live(slot) => Arc::clone(&pb.children.get(slot).unwrap().world),
+            match world.lookup_child_domain(child_h) {
+                Ok(child_world) => {
+                    child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+                    CapOutcome::Ready(vec![0])
                 }
-            };
-            child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
-            CapOutcome::Ready(vec![0])
+                Err(outcome) => outcome,
+            }
         }
 
         // op 14: `child_offer(child, export_idx) -> handle | -errno`
@@ -3585,13 +3811,9 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
             if export_idx < 0 || export_idx > i64::from(u32::MAX) {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
-            let child_world = {
-                let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-                match pb.children.name(child_h) {
-                    Named::Forged => return CapOutcome::Trap(Trap::ThreadFault),
-                    Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
-                    Named::Live(slot) => Arc::clone(&pb.children.get(slot).unwrap().world),
-                }
+            let child_world = match world.lookup_child_domain(child_h) {
+                Ok(cw) => cw,
+                Err(outcome) => return outcome,
             };
             if child_world.domain.terminal_exit().is_some() {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
@@ -3616,19 +3838,17 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
         19 => {
             let child_h = *args.first().unwrap_or(&0) as i32;
             let cap_h = *args.get(1).unwrap_or(&0) as i32;
-            let (child_world, cap_entry) = {
+            let child_world = match world.lookup_child_domain(child_h) {
+                Ok(cw) => cw,
+                Err(outcome) => return outcome,
+            };
+            let cap_entry = {
                 let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-                let cw = match pb.children.name(child_h) {
-                    Named::Forged => return CapOutcome::Trap(Trap::ThreadFault),
-                    Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
-                    Named::Live(slot) => Arc::clone(&pb.children.get(slot).unwrap().world),
-                };
-                let ce = match pb.caps.name(cap_h) {
+                match pb.caps.name(cap_h) {
                     Named::Forged => return CapOutcome::Trap(Trap::CapFault),
                     Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
                     Named::Live(slot) => pb.caps.get(slot).unwrap().clone(),
-                };
-                (cw, ce)
+                }
             };
             if child_world.domain.terminal_exit().is_some() {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
@@ -3669,15 +3889,24 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         return CapOutcome::Ready(vec![errno::EFAULT]);
     }
     let Some(rec) = SpawnRec::parse(&rec_bytes) else {
-        return CapOutcome::Ready(vec![errno::EINVAL]);
+        return CapOutcome::Trap(Trap::CapFault);
     };
     if rec.grants_n > MAX_SPAWN_GRANTS {
         return CapOutcome::Trap(Trap::CapFault);
     }
 
+    // §2.2 / #744: validate optional pager export before touching budgets or grants.
+    let pager_export = if rec.pager == u32::MAX {
+        None
+    } else if world.engine().is_pager_export(rec.pager) {
+        Some(rec.pager)
+    } else {
+        return CapOutcome::Trap(Trap::CapFault);
+    };
+
     // 1. Resolve module handle, optional budget handle, optional pre-map SharedRegion, and
     //    parent's freeze authority from caller's powerbox.
-    let (child_engine, child_budget, premap_region, parent_freeze) = {
+    let (mut child_engine, child_budget, premap_region, parent_freeze) = {
         let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
         let eng = match pb.caps.name(rec.modh) {
             Named::Forged => return CapOutcome::Trap(Trap::CapFault),
@@ -3762,6 +3991,21 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         }
     }
 
+    // §2.2: if a pager export is bound, ensure the child engine carries demand-page checks
+    // (no-op for Engine::Bytecode; compiles/fetches demand_paged Cranelift artifact for JIT).
+    if pager_export.is_some() {
+        let cache = Some(world.runtime.code_cache().as_ref());
+        match child_engine.compile_demand_paged(cache, size_override) {
+            Ok(paged_eng) => child_engine = paged_eng,
+            Err(e) => {
+                world
+                    .runtime
+                    .record_note(format!("demand-paged compile refused: {e}"));
+                return CapOutcome::Ready(vec![errno::ENOEXEC]);
+            }
+        }
+    }
+
     // 3. Mint starter capabilities (`instantiator`, `addrspace`/`memory`, `budget`) and parse
     //    named grant records from caller's guest memory (16 bytes each).
     let child_log2 = size_override.or_else(|| child_engine.memory_size_log2());
@@ -3839,7 +4083,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
             let export_idx = (g_handle as u32) & 0x3FFF_FFFF;
             match make_live_offer_entry(&world.runtime, world, export_idx, Some(name.clone())) {
                 Ok(e) => e,
-                Err(e) => return CapOutcome::Ready(vec![e]),
+                Err(_) => return CapOutcome::Trap(Trap::CapFault),
             }
         } else {
             let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -3927,7 +4171,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     let parent_att = world.domain.attestation();
     child_world.domain.set_attestation(Attestation {
         tier: parent_att.tier,
-        window_exposed: false,
+        window_exposed: pager_export.is_some(),
         freeze_exposed: parent_durable && parent_freeze,
     });
     if !args_payload.is_empty() {
@@ -3942,6 +4186,15 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
             child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
             return CapOutcome::Ready(vec![e]);
         }
+    }
+    // 6a. §2.2 demand paging: mark the declared window `PageProt::None` and attach pager binding
+    //     AFTER seeding args and BEFORE mapping any pre-mapped `SharedRegion`.
+    if let Some(export_idx) = pager_export {
+        if !child_world.enable_demand_paging() {
+            child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+            return CapOutcome::Ready(vec![errno::ENOMEM]);
+        }
+        child_world.attach_pager(PagerBinding::new(Arc::clone(world), export_idx));
     }
     // 6b. Stage & map pre-mapped `SharedRegion` into child window before launch.
     if let Some(reg) = premap_region {
@@ -3971,22 +4224,20 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     }
     child_world.set_join_waitable(join_waitable);
 
-    // 7. Register child handle in parent's table before launching execution.
-    let child_handle = {
-        let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-        let res = pb.children.issue(ChildEntry {
-            world: Arc::clone(&child_world),
-            join_waitable,
-        });
-        match res {
-            Ok(h) => {
-                pb.owned_children.push(Arc::clone(&child_world));
-                h
-            }
-            Err(_) => {
-                child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
-                return CapOutcome::Ready(vec![errno::EMFILE]);
-            }
+    // 7. Register child handle in parent's unified child/thread table (#2043) before launching.
+    let child_handle = match world.alloc_child_handle(Arc::clone(&child_world), join_waitable) {
+        Ok(h) => {
+            world
+                .powerbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .owned_children
+                .push(Arc::clone(&child_world));
+            h
+        }
+        Err(_) => {
+            child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+            return CapOutcome::Ready(vec![errno::EMFILE]);
         }
     };
 
@@ -4726,7 +4977,7 @@ pub(crate) fn prepare_exec_image(
             }
             let module = decode_ir(bytes).map_err(|_| errno::ENOEXEC)?;
             caller_eng
-                .compile_same_cached(&module, caller_world.runtime.code_cache())
+                .compile_same_for_runtime(&module, &caller_world.runtime)
                 .map_err(|_| errno::ENOEXEC)?
         }
         ExecImageSource::Compiled(eng) => eng.clone(),
@@ -5350,7 +5601,9 @@ pub(crate) fn execute_fork_cranelift(
     parent.record_fork_twin(pid, Arc::clone(&child_world));
 
     let child_args = entry_args.to_vec();
+    let carrier_guard = parent.enter_spawned_carrier();
     let jh = std::thread::spawn(move || {
+        let _carrier = carrier_guard;
         let _lane = lane_guard;
         let _ = crate::cranelift::run_cranelift_entry_with_tls(
             &child_world,

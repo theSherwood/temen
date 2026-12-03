@@ -94,6 +94,10 @@ pub struct SvcRequest {
     pub args: Vec<i64>,
     pub reply_waitable: WaitableId,
     pub reply: Arc<SvcReplySlot>,
+    /// Non-`None` for §2.2 demand-paging faults: identifies the pre-registered `PageSink` on the
+    /// pager domain that copies the supplied page bytes into the faulting child synchronously on
+    /// handler return (zero TOCTOU between enqueue and concurrent server pop).
+    pub page_sink_id: Option<u64>,
 }
 
 struct InFlight {
@@ -109,6 +113,10 @@ struct ServeQueueInner {
     next_call_id: u64,
     live_clients: usize,
     had_clients: bool,
+    /// One-shot `#1217` client-death token: set when a client child finishes so a wait-once
+    /// `svc.wait` returns `0` instead of parking forever, while an unconditional `loop { svc.wait }`
+    /// daemon (`#1228`) consumes the token once and re-parks on the next iteration.
+    client_gone: bool,
 }
 
 /// Per-domain live-callee serve inbox (`svc.poll` / `svc.wait`).
@@ -128,6 +136,7 @@ impl ServeQueue {
                 next_call_id: 1,
                 live_clients: 0,
                 had_clients: false,
+                client_gone: false,
             }),
         })
     }
@@ -145,6 +154,35 @@ impl ServeQueue {
         g.live_clients = g.live_clients.saturating_add(1);
     }
 
+    /// Deliver one `#1217` client-gone token and wake any parked `svc.wait` waiters so a
+    /// wait-once server returns `0` when a client child ends (even if an ancestor still holds a
+    /// handle to the offer).
+    pub fn notify_client_gone(&self, waits: &WaitIndex) {
+        let should_wake = {
+            let mut g = lock_unpoisoned(&self.inner);
+            if g.closed {
+                false
+            } else {
+                g.client_gone = true;
+                true
+            }
+        };
+        if should_wake {
+            waits.notify_all(WaitKey::Object(self.inbox_waitable), WakeReason::Ready);
+        }
+    }
+
+    /// Consume a pending `#1217` client-gone token when the queue is empty (`svc.wait` returns `0`).
+    pub fn take_client_gone(&self) -> bool {
+        let mut g = lock_unpoisoned(&self.inner);
+        if g.queue.is_empty() && g.client_gone {
+            g.client_gone = false;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Release a client offer targeting this serve queue, waking parked `svc.wait` waiters when
     /// the last client is gone and the queue is drained so the server observes `0` instead of
     /// deadlocking.
@@ -152,7 +190,12 @@ impl ServeQueue {
         let drained = {
             let mut g = lock_unpoisoned(&self.inner);
             g.live_clients = g.live_clients.saturating_sub(1);
-            g.had_clients && g.live_clients == 0 && g.queue.is_empty()
+            if g.had_clients && g.live_clients == 0 && !g.closed {
+                g.client_gone = true;
+                g.queue.is_empty()
+            } else {
+                false
+            }
         };
         if drained {
             waits.notify_all(WaitKey::Object(self.inbox_waitable), WakeReason::Ready);
@@ -166,11 +209,11 @@ impl ServeQueue {
         g.had_clients && g.live_clients == 0 && g.queue.is_empty()
     }
 
-    /// True if the queue is currently empty, open, and still has live (or not-yet-granted) clients
+    /// True if the queue is currently empty, open, and has no pending `#1217` client-gone token
     /// (safe to use inside `WaitIndex::register_object`).
     pub fn should_wait_inbox(&self) -> bool {
         let g = lock_unpoisoned(&self.inner);
-        !g.closed && g.queue.is_empty() && !(g.had_clients && g.live_clients == 0)
+        !g.closed && g.queue.is_empty() && !g.client_gone
     }
 
     /// True if this serve queue has been closed (server domain ended).
@@ -190,6 +233,20 @@ impl ServeQueue {
         args: Vec<i64>,
         reply_waitable: WaitableId,
     ) -> Result<(CallId, Arc<SvcReplySlot>), i64> {
+        self.enqueue_with_sink(waits, export_idx, op, args, reply_waitable, None)
+    }
+
+    /// Like [`Self::enqueue`], tagging the request with an optional pre-registered §2.2
+    /// `page_sink_id` so the server settles the page synchronously before completing the reply.
+    pub fn enqueue_with_sink(
+        &self,
+        waits: &WaitIndex,
+        export_idx: u32,
+        op: u32,
+        args: Vec<i64>,
+        reply_waitable: WaitableId,
+        page_sink_id: Option<u64>,
+    ) -> Result<(CallId, Arc<SvcReplySlot>), i64> {
         let (call_id, reply) = {
             let mut g = lock_unpoisoned(&self.inner);
             if g.closed {
@@ -208,6 +265,7 @@ impl ServeQueue {
                 args,
                 reply_waitable,
                 reply: Arc::clone(&reply),
+                page_sink_id,
             });
             (call_id, reply)
         };

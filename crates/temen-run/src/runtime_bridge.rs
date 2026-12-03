@@ -350,7 +350,7 @@ fn kernel_limits(limits: &Limits) -> KernelLimits {
         fuel: limits.fuel(),
         mem: limits.mem.unwrap_or(u64::MAX),
         tasks: limits.spawn.unwrap_or(u64::MAX),
-        lanes: KernelLimits::default().lanes,
+        lanes: u32::MAX,
     }
 }
 
@@ -643,8 +643,10 @@ fn wire_host_cap(
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
                 kind: GrantKind::BudgetLimits(KernelLimits {
+                    fuel: u64::MAX,
                     mem: *mem,
-                    ..KernelLimits::default()
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
                 }),
             });
             let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
@@ -1303,10 +1305,83 @@ impl RuntimeSession {
     }
 }
 
-fn imports_posix_fork(m: &Module) -> bool {
-    m.imports.iter().any(|im| {
-        temen_posix::resolve_import(&im.name).is_some_and(|c| c.op == temen_posix::OP_FORK)
-    })
+/// Auto-instrument a POSIX module for Cranelift `fork()` via `temen_durable::TransformOpts::fork`
+/// when it declares a `ShadowArena` (`region_fits(0)`), is not already durable-instrumented, and
+/// contains at least one POSIX `fork` call site (`CallImport` resolving to `OP_FORK`, or
+/// `CallCap(CAP_POSIX, OP_FORK)`).
+fn posix_fork_transform(m: &Module) -> Option<(Module, u32)> {
+    let arena = m.memory?.shadow?;
+    if !arena.region_fits(0) {
+        return None;
+    }
+    let already_instrumented = m.funcs.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i, temen_ir::Inst::DurableShadowBase))
+        })
+    });
+    if already_instrumented {
+        return None;
+    }
+    let fork_imports: Vec<u32> = m
+        .imports
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, im)| {
+            temen_posix::resolve_import(&im.name)
+                .is_some_and(|c| c.op == temen_posix::OP_FORK)
+                .then_some(idx as u32)
+        })
+        .collect();
+    let is_fork_inst = |inst: &temen_ir::Inst| match inst {
+        temen_ir::Inst::CallImport(c) => fork_imports.contains(&c.import),
+        temen_ir::Inst::CallSym(c) => fork_imports.contains(&c.import),
+        temen_ir::Inst::CapCall(c) => {
+            c.type_id == temen_ir::cap_id::HOST_PROC && c.op == temen_posix::OP_FORK
+        }
+        _ => false,
+    };
+    let has_site = m
+        .funcs
+        .iter()
+        .any(|f| f.blocks.iter().any(|b| b.insts.iter().any(is_fork_inst)));
+    if !has_site {
+        return None;
+    }
+    let t = temen_durable::transform(m, &temen_durable::TransformOpts::fork(&is_fork_inst)).ok()?;
+    Some((t.module, t.body[0]))
+}
+
+fn compile_for_backend_with_fork(
+    backend: Backend,
+    m: &Module,
+    code_cache: Option<&Arc<CodeCache>>,
+    fork_tf: &temen_runtime::ForkTransformFn,
+) -> Option<Engine> {
+    match backend {
+        Backend::TreeWalk => None,
+        Backend::Bytecode => compile_for_backend(backend, m, code_cache),
+        Backend::Jit => match code_cache {
+            Some(cache) => cache
+                .get_or_compile_cranelift_fork(
+                    m,
+                    temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+                    fork_tf,
+                )
+                .ok(),
+            None => match fork_tf(m) {
+                Some((inst, entry)) => temen_runtime::compile_cranelift_with_opts(
+                    &inst,
+                    temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+                    false,
+                    Some(entry),
+                )
+                .ok(),
+                None => compile_cranelift(m).ok(),
+            },
+        },
+    }
 }
 
 /// Run a no-C Nim / POSIX program natively on `temen-runtime` (`Backend::Bytecode` or
@@ -1327,20 +1402,9 @@ pub(crate) fn run_nim_noc_native(
     {
         return None;
     }
-    // Cranelift `fork()` requires `TransformOpts::fork` instrumentation (not yet wired into
-    // `temen-runtime`'s Cranelift compile path — tracked alongside `#3223`/`#3191`). `Bytecode`
-    // handles `fork()` natively without instrumentation.
-    if matches!(backend, Backend::Jit)
-        && (imports_posix_fork(module)
-            || exec
-                .commands
-                .iter()
-                .any(|(cmd, _)| imports_posix_fork(cmd.module())))
-    {
-        return None;
-    }
     let code_cache = jit_code.map(crate::JitCodeCache::runtime_cache);
-    let engine = match compile_for_backend(backend, module, code_cache) {
+    let fork_tf: temen_runtime::ForkTransformFn = Arc::new(posix_fork_transform);
+    let engine = match compile_for_backend_with_fork(backend, module, code_cache, &fork_tf) {
         Some(e) => e,
         None => {
             if matches!(backend, Backend::Jit) {
@@ -1362,7 +1426,9 @@ pub(crate) fn run_nim_noc_native(
     };
     let mut compiled_cmds = Vec::with_capacity(exec.commands.len());
     for (cmd, paths) in exec.commands {
-        let Some(cmd_eng) = compile_for_backend(backend, cmd.module(), code_cache) else {
+        let Some(cmd_eng) =
+            compile_for_backend_with_fork(backend, cmd.module(), code_cache, &fork_tf)
+        else {
             if matches!(backend, Backend::Jit) {
                 return None;
             }
@@ -1399,6 +1465,7 @@ pub(crate) fn run_nim_noc_native(
         reserved_size_log2: Some(temen_ir::default_reserved_log2()),
         args_blob,
         code_cache: code_cache.cloned(),
+        fork_transform: matches!(backend, Backend::Jit).then_some(fork_tf),
         ..RuntimeConfig::default()
     };
     cfg.initial_grants.push(InitialGrant {
@@ -1416,7 +1483,8 @@ pub(crate) fn run_nim_noc_native(
     }
     posix.configure_run(&mut cfg);
     note_cutover();
-    let out = runtime_run(engine, 0, &[], cfg);
+    let entry_func = engine.fork_entry().unwrap_or(0);
+    let out = runtime_run(engine, entry_func, &[], cfg);
     let window_refused = is_window_refused(module, &out);
     Some(outcome_from_runtime(
         &module.funcs[0].results,

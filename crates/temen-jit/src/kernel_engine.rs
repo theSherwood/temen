@@ -394,6 +394,7 @@ pub(crate) const OFF_MEM_BASE: i32 = 24;
 pub(crate) const OFF_MEM_RESERVED: i32 = 32;
 pub(crate) const OFF_FN_TABLE: i32 = 48;
 pub(crate) const OFF_FN_TABLE_MASK: i32 = 56;
+pub(crate) const OFF_PAGES: i32 = 64;
 pub(crate) const OFF_TRAP_CODE: i32 = 80;
 pub(crate) const OFF_CARRIER_TLS: i32 = 88;
 pub(crate) const OFF_STACK_LIMIT: i32 = 96;
@@ -406,6 +407,7 @@ const _: () = {
     assert!(core::mem::offset_of!(KernelVmCtx, mem_reserved) == OFF_MEM_RESERVED as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, fn_table) == OFF_FN_TABLE as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, fn_table_mask) == OFF_FN_TABLE_MASK as usize);
+    assert!(core::mem::offset_of!(KernelVmCtx, pages) == OFF_PAGES as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, trap_code) == OFF_TRAP_CODE as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, carrier_tls) == OFF_CARRIER_TLS as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, stack_limit) == OFF_STACK_LIMIT as usize);
@@ -577,6 +579,13 @@ pub trait KernelBridge: Send + Sync {
         upcall_depth: u32,
         fuel: &mut FuelCell,
     ) -> Result<BridgeCapOutcome, Trap>;
+
+    /// §2.2 demand-paged child page-table miss (`off..off+len`, `flags` = `0` read / `1` write /
+    /// `2` fatal). Blocks the calling Carrier OS thread in place until the child's pager supplies
+    /// every missing page in `[null_guard, demand_limit)` or returns `Err(Trap::MemoryFault)`.
+    fn demand_page_miss(&self, _off: u64, _len: u64, _flags: u64) -> Result<(), Trap> {
+        Err(Trap::MemoryFault)
+    }
 }
 
 /// Thin stack/heap holder whose address lives in `KernelVmCtx.runtime_ctx`.
@@ -631,6 +640,10 @@ pub struct KernelMemory {
     reserved: u64,
     mapped: AtomicU64,
     null_guard: u64,
+    /// §2.2 demand-paged declared window byte limit (`0` when not demand-paged).
+    demand_limit: AtomicU64,
+    /// §2.2 demand-paged access table (`declared_pages + 1` bytes; sentinel = `PAGE_READ | PAGE_WRITE`).
+    access_table: std::sync::OnceLock<Arc<[AtomicU8]>>,
     state: Mutex<KernelMemState>,
 }
 
@@ -706,6 +719,8 @@ impl KernelMemory {
             reserved: reserved_bytes as u64,
             mapped: AtomicU64::new(initial_bytes as u64),
             null_guard,
+            demand_limit: AtomicU64::new(0),
+            access_table: std::sync::OnceLock::new(),
             state: Mutex::new(KernelMemState {
                 prots,
                 backed: BTreeMap::new(),
@@ -721,12 +736,138 @@ impl KernelMemory {
             reserved: 0,
             mapped: AtomicU64::new(0),
             null_guard: 0,
+            demand_limit: AtomicU64::new(0),
+            access_table: std::sync::OnceLock::new(),
             state: Mutex::new(KernelMemState {
                 prots: Vec::new(),
                 backed: BTreeMap::new(),
                 shadow: None,
             }),
         })
+    }
+
+    /// §2.2: switch this window into demand-paged mode before launching a paged child.
+    /// Protects `[0, mapped)` as `PROT_NONE`, marks every page `PageProt::None`, and installs
+    /// the `declared_pages + 1`-byte access table (sentinel = `PAGE_READ | PAGE_WRITE`).
+    pub fn enable_demand_paging(&self) -> bool {
+        let page = self.page_size();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let initial_bytes = self.mapped();
+        let npages = initial_bytes.div_ceil(page) as usize;
+        if initial_bytes > 0 && !self.window.protect(0, initial_bytes, Prot::None) {
+            return false;
+        }
+        st.prots.resize(npages, PageProt::None);
+        for p in st.prots.iter_mut().take(npages) {
+            *p = PageProt::None;
+        }
+        let mut tbl: Vec<AtomicU8> = (0..npages).map(|_| AtomicU8::new(0)).collect();
+        tbl.push(AtomicU8::new(temen_ir::PAGE_READ | temen_ir::PAGE_WRITE));
+        self.demand_limit.store(initial_bytes, Ordering::Release);
+        let _ = self.access_table.set(tbl.into());
+        true
+    }
+
+    /// Declared window byte limit for §2.2 demand paging (`0` when not demand-paged).
+    #[inline]
+    pub fn demand_limit(&self) -> u64 {
+        self.demand_limit.load(Ordering::Acquire)
+    }
+
+    /// Pointer to the demand-paged access table (`null` when not demand-paged).
+    #[inline]
+    pub fn access_table_ptr(&self) -> *const AtomicU8 {
+        self.access_table
+            .get()
+            .map_or(core::ptr::null(), |t| t.as_ptr())
+    }
+
+    /// Current page protection of page `page_idx` (`PageProt::None` if out of range).
+    pub fn page_prot(&self, page_idx: u64) -> PageProt {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.prots
+            .get(page_idx as usize)
+            .copied()
+            .unwrap_or(PageProt::None)
+    }
+
+    /// Invariant 13 NULL-guard extent for this window.
+    #[inline]
+    pub fn null_guard(&self) -> u64 {
+        self.null_guard
+    }
+
+    /// Mirror a page-protection update into the demand-paged access table (if enabled).
+    #[inline]
+    fn sync_access_table(&self, first_pg: u64, last_pg: u64, prot: PageProt) {
+        let Some(tbl) = self.access_table.get() else {
+            return;
+        };
+        let declared_pages = tbl.len().saturating_sub(1);
+        if declared_pages == 0 {
+            return;
+        }
+        let bits = match prot {
+            PageProt::None => 0,
+            PageProt::Ro => temen_ir::PAGE_READ,
+            PageProt::Rw => temen_ir::PAGE_READ | temen_ir::PAGE_WRITE,
+        };
+        let hi = (last_pg as usize).min(declared_pages - 1);
+        for pg in (first_pg as usize)..=hi {
+            tbl[pg].store(bits, Ordering::Release);
+        }
+    }
+
+    /// §2.2: write `bytes` into an unsupplied demand page at child-relative `page_base` and
+    /// publish `PageProt::Rw` + `PAGE_READ | PAGE_WRITE` with release ordering so no guest thread
+    /// observes the page mapped before its bytes are in place. Returns `true` if supplied (or
+    /// already supplied by a racing thread).
+    pub fn supply_page(&self, page_base: u64, bytes: &[u8]) -> bool {
+        let page = self.page_size();
+        let demand_limit = self.demand_limit();
+        if demand_limit == 0
+            || !page_base.is_multiple_of(page)
+            || page_base < self.null_guard
+            || page_base >= demand_limit
+        {
+            return false;
+        }
+        let expected_len = page.min(demand_limit - page_base) as usize;
+        if bytes.len() != expected_len {
+            return false;
+        }
+        let pg = (page_base / page) as usize;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.prots.get(pg).copied() != Some(PageProt::None) {
+            return true;
+        }
+        if !self
+            .window
+            .protect(page_base, expected_len as u64, Prot::Rw)
+        {
+            return false;
+        }
+        // SAFETY: `page_base..page_base+expected_len` is within `[0, demand_limit <= mapped]`,
+        // now `Prot::Rw`, and `access_table[pg]` is still 0 (no guest thread can touch it yet).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.window.base().add(page_base as usize),
+                expected_len,
+            );
+        }
+        st.prots[pg] = PageProt::Rw;
+        self.sync_access_table(pg as u64, pg as u64, PageProt::Rw);
+        true
+    }
+
+    /// Release all `SharedBacking` references held by aliased pages on domain teardown.
+    pub fn clear_backed(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backed
+            .clear();
     }
 
     /// Re-alias all §13 `SharedRegion` mappings from `self` into `dst` (used by `fork()`).
@@ -985,6 +1126,9 @@ impl GuestMem for KernelMemory {
                 }
             }
         }
+        if first < last {
+            self.sync_access_table(first as u64, (last - 1) as u64, prot);
+        }
         Ok(())
     }
 
@@ -1075,6 +1219,7 @@ impl GuestMem for KernelMemory {
             for pg in first..lim {
                 st.prots[pg as usize] = PageProt::None;
             }
+            self.sync_access_table(first, last, PageProt::None);
             return Ok(());
         }
         let hw = match prot {
@@ -1090,6 +1235,7 @@ impl GuestMem for KernelMemory {
         for pg in first..=last {
             st.prots[pg as usize] = prot;
         }
+        self.sync_access_table(first, last, prot);
         let old = self.mapped();
         if rounded_end > old {
             self.mapped.store(rounded_end, Ordering::Release);
@@ -1116,6 +1262,7 @@ impl GuestMem for KernelMemory {
                 st.prots[pg as usize] = PageProt::None;
             }
         }
+        self.sync_access_table(first, last, PageProt::None);
         Ok(())
     }
 
@@ -1189,6 +1336,7 @@ impl GuestMem for KernelMemory {
                     st.prots[pg as usize] = PageProt::None;
                 }
             }
+            self.sync_access_table(first, last, PageProt::None);
             return Ok(());
         }
         let hw = match prot {
@@ -1222,6 +1370,7 @@ impl GuestMem for KernelMemory {
                 bp.writable = prot == PageProt::Rw;
             }
         }
+        self.sync_access_table(first, last, prot);
         if rounded_end > old {
             self.mapped.store(rounded_end, Ordering::Release);
         }
@@ -1287,6 +1436,7 @@ impl GuestMem for KernelMemory {
             );
             st.prots[pg as usize] = prot;
         }
+        self.sync_access_table(first, last, prot);
         let old = self.mapped();
         if rounded_end > old {
             self.mapped.store(rounded_end, Ordering::Release);
@@ -1398,6 +1548,13 @@ pub struct CompiledKernelModule {
     debug_types: Vec<temen_ir::TypeDef>,
     /// True if the module's child entry function satisfies `temen_ir::child_entry_ok`.
     pub child_entry_ok: bool,
+    /// True if this compiled artifact carries §2.2 inline demand-page access-table checks.
+    pub demand_paged: bool,
+    /// Remapped entry function index when auto-instrumented via `TransformOpts::fork` (`t.body[0]`).
+    pub fork_entry: Option<u32>,
+    /// Original verified IR module for base modules (`unit_id == 0`) so a §14 demand-paged spawn
+    /// can lazily compile its `demand_paged = true` variant without re-plumbing every embedder.
+    pub source_module: Option<Arc<IrModule>>,
 }
 
 // SAFETY: `JITModule`'s finalized code pages are immutable and executable from any OS thread;
@@ -1619,7 +1776,7 @@ impl CompiledKernelModule {
             mem_mapped: memory.mapped_ptr(),
             fn_table: tbl_ptr,
             fn_table_mask: tbl_mask,
-            pages: core::ptr::null(),
+            pages: memory.access_table_ptr(),
             got: core::ptr::null(),
             trap_code: AtomicI64::new(0),
             carrier_tls: carrier_tls as *mut i64,
@@ -1767,7 +1924,7 @@ impl CompiledKernelModule {
             mem_mapped: memory.mapped_ptr(),
             fn_table: tbl_ptr,
             fn_table_mask: tbl_mask,
-            pages: core::ptr::null(),
+            pages: memory.access_table_ptr(),
             got: core::ptr::null(),
             trap_code: AtomicI64::new(0),
             carrier_tls: carrier_tls as *mut i64,
@@ -2169,7 +2326,7 @@ impl KernelFiber {
             mem_mapped: memory.mapped_ptr(),
             fn_table: tbl_ptr,
             fn_table_mask: tbl_mask,
-            pages: core::ptr::null(),
+            pages: memory.access_table_ptr(),
             got: core::ptr::null(),
             trap_code: AtomicI64::new(0),
             carrier_tls: core::ptr::null_mut(),
@@ -2658,6 +2815,13 @@ unsafe extern "C" fn krt_cap_call(
     }
 }
 
+unsafe extern "C" fn krt_page_miss(vmctx: *mut KernelVmCtx, off: u64, len: u64, flags: u64) {
+    let ctx = &*vmctx;
+    if let Err(t) = bridge_of(ctx).demand_page_miss(off, len, flags) {
+        ctx.raise_trap(t);
+    }
+}
+
 unsafe extern "C" fn krt_mem_copy(vmctx: *mut KernelVmCtx, dst: u64, src: u64, len: u64) {
     if len == 0 {
         return;
@@ -2665,13 +2829,25 @@ unsafe extern "C" fn krt_mem_copy(vmctx: *mut KernelVmCtx, dst: u64, src: u64, l
     let ctx = &*vmctx;
     let mapped = ctx.mapped_bytes();
     let win = temen_mask::Window::with_mapped(ctx.mem_reserved.trailing_zeros() as u8, mapped);
-    if win.span_checked(src, len).is_none()
-        || win.span_checked(dst, len).is_none()
-        || src.checked_add(len).is_none_or(|e| e > mapped)
-        || dst.checked_add(len).is_none_or(|e| e > mapped)
-    {
+    if win.span_checked(src, len).is_none() || src.checked_add(len).is_none_or(|e| e > mapped) {
         ctx.raise_trap(Trap::MemoryFault);
         return;
+    }
+    if !ctx.pages.is_null() {
+        krt_page_miss(vmctx, src, len, 0);
+        if ctx.trap_code.load(Ordering::Acquire) != 0 {
+            return;
+        }
+    }
+    if win.span_checked(dst, len).is_none() || dst.checked_add(len).is_none_or(|e| e > mapped) {
+        ctx.raise_trap(Trap::MemoryFault);
+        return;
+    }
+    if !ctx.pages.is_null() {
+        krt_page_miss(vmctx, dst, len, crate::PAGE_MISS_WRITE);
+        if ctx.trap_code.load(Ordering::Acquire) != 0 {
+            return;
+        }
     }
     let w = crate::Window {
         base: ctx.mem_base,
@@ -2701,6 +2877,12 @@ unsafe extern "C" fn krt_mem_fill(vmctx: *mut KernelVmCtx, dst: u64, val: i32, l
     if win.span_checked(dst, len).is_none() || dst.checked_add(len).is_none_or(|e| e > mapped) {
         ctx.raise_trap(Trap::MemoryFault);
         return;
+    }
+    if !ctx.pages.is_null() {
+        krt_page_miss(vmctx, dst, len, crate::PAGE_MISS_WRITE);
+        if ctx.trap_code.load(Ordering::Acquire) != 0 {
+            return;
+        }
     }
     let w = crate::Window {
         base: ctx.mem_base,
@@ -2994,6 +3176,7 @@ struct HostThunks {
     cap_call: FuncId,
     mem_copy: FuncId,
     mem_fill: FuncId,
+    page_miss: FuncId,
     #[cfg(setjmp_rt)]
     setjmp_slot: FuncId,
     #[cfg(setjmp_rt)]
@@ -3018,6 +3201,7 @@ struct LocalThunks {
     cap_call: FuncRef,
     mem_copy: FuncRef,
     mem_fill: FuncRef,
+    page_miss: FuncRef,
     #[cfg(setjmp_rt)]
     setjmp_slot: FuncRef,
     #[cfg(setjmp_rt)]
@@ -3034,7 +3218,18 @@ pub fn compile_kernel_module(
     m: &IrModule,
     bound_mode: BoundMode,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    let compiled = compile_kernel_unit(m, bound_mode, 0, None)?;
+    compile_kernel_module_opts(m, bound_mode, false, None)
+}
+
+/// Compile a verified [`IrModule`] with optional §2.2 `demand_paged` inline access-table checks
+/// and optional `TransformOpts::fork` remapped `fork_entry` (Invariant 15: single codegen path).
+pub fn compile_kernel_module_opts(
+    m: &IrModule,
+    bound_mode: BoundMode,
+    demand_paged: bool,
+    fork_entry: Option<u32>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    let compiled = compile_kernel_unit_inner(m, bound_mode, 0, None, demand_paged, fork_entry)?;
     crate::record_module_compile();
     Ok(compiled)
 }
@@ -3049,6 +3244,17 @@ pub fn compile_kernel_unit(
     bound_mode: BoundMode,
     unit_id: u32,
     ref_func_slots: Option<&[u32]>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    compile_kernel_unit_inner(m, bound_mode, unit_id, ref_func_slots, false, None)
+}
+
+fn compile_kernel_unit_inner(
+    m: &IrModule,
+    bound_mode: BoundMode,
+    unit_id: u32,
+    ref_func_slots: Option<&[u32]>,
+    demand_paged: bool,
+    fork_entry: Option<u32>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
     let mut flag_builder = settings::builder();
     flag_builder
@@ -3085,6 +3291,7 @@ pub fn compile_kernel_unit(
     builder.symbol("krt_cap_call", krt_cap_call as *const u8);
     builder.symbol("krt_mem_copy", krt_mem_copy as *const u8);
     builder.symbol("krt_mem_fill", krt_mem_fill as *const u8);
+    builder.symbol("krt_page_miss", krt_page_miss as *const u8);
     #[cfg(setjmp_rt)]
     {
         builder.symbol("krt_setjmp_slot", ksetjmp::krt_setjmp_slot as *const u8);
@@ -3153,6 +3360,7 @@ pub fn compile_kernel_unit(
         )?,
         mem_copy: decl_host(&mut jit, "krt_mem_copy", &[I64, I64, I64, I64], &[])?,
         mem_fill: decl_host(&mut jit, "krt_mem_fill", &[I64, I64, I32, I64], &[])?,
+        page_miss: decl_host(&mut jit, "krt_page_miss", &[I64, I64, I64, I64], &[])?,
         #[cfg(setjmp_rt)]
         setjmp_slot: decl_host(&mut jit, "krt_setjmp_slot", &[I64, I64, I64], &[I64])?,
         #[cfg(setjmp_rt)]
@@ -3195,13 +3403,23 @@ pub fn compile_kernel_unit(
     // Build validator contracts for all declared functions (16 `krt_*` host thunks + guest
     // functions) and the module's `validate::Guest` facts (#3212).
     let table_len = m.funcs.len().max(1).next_power_of_two();
+    let demand_pages: u64 = if demand_paged {
+        let page = mem::page_size() as u64;
+        m.memory.as_ref().map_or(0, |mc| {
+            1u64.checked_shl(u32::from(mc.size_log2))
+                .unwrap_or(0)
+                .div_ceil(page)
+        })
+    } else {
+        0
+    };
     let contracts = kernel_callee_contracts(&jit);
     let callee = |id: u32| contracts.get(id as usize).copied().flatten();
     let type_contracts = kernel_type_contracts(m, &type_ids)?;
     let window = m.memory.as_ref().map(|_| crate::validate::WindowLayout {
         mask: baked_reserved.saturating_sub(1),
         guard_offset: baked_reserved.max(mem::page_size() as u64),
-        pages: 0,
+        pages: demand_pages,
     });
     let guest = crate::validate::Guest {
         abi: crate::validate::Abi::Kernel {
@@ -3258,6 +3476,7 @@ pub fn compile_kernel_unit(
             cap_call: jit.declare_func_in_func(host.cap_call, &mut ctx.func),
             mem_copy: jit.declare_func_in_func(host.mem_copy, &mut ctx.func),
             mem_fill: jit.declare_func_in_func(host.mem_fill, &mut ctx.func),
+            page_miss: jit.declare_func_in_func(host.page_miss, &mut ctx.func),
             #[cfg(setjmp_rt)]
             setjmp_slot: jit.declare_func_in_func(host.setjmp_slot, &mut ctx.func),
             #[cfg(setjmp_rt)]
@@ -3283,6 +3502,7 @@ pub fn compile_kernel_unit(
             &local_thunks,
             bound_mode,
             baked_reserved,
+            demand_pages,
             unit_id,
             ref_func_slots,
             srcloc_map.as_ref(),
@@ -3503,6 +3723,9 @@ pub fn compile_kernel_unit(
         func_names,
         debug_types,
         child_entry_ok,
+        demand_paged,
+        fork_entry,
+        source_module: (unit_id == 0 && !demand_paged).then(|| Arc::new(m.clone())),
     })
 }
 
@@ -3530,7 +3753,7 @@ fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Co
                     n if n.starts_with("kf_") => &[ArgTag::Vmctx],
                     "krt_on_poll" | "krt_fuel_refill" | "krt_futex_wait" | "krt_futex_notify"
                     | "krt_thread_spawn" | "krt_fiber_new" | "krt_fiber_suspend"
-                    | "krt_mem_copy" | "krt_mem_fill" => &[ArgTag::Vmctx],
+                    | "krt_mem_copy" | "krt_mem_fill" | "krt_page_miss" => &[ArgTag::Vmctx],
                     "krt_thread_join" => &[ArgTag::Vmctx, ArgTag::Any, STATUS],
                     "krt_fiber_resume" => {
                         &[ArgTag::Vmctx, ArgTag::Any, ArgTag::Any, ArgTag::Any, STATUS]
@@ -3632,6 +3855,8 @@ struct LowerCtx<'a> {
     poll_ptr: Variable,
     /// Shared per-function `[i64; MAX_CAP_ARGS]` marshalling buffer for `krt_cap_call`.
     cap_buf: core::cell::Cell<Option<cranelift_codegen::ir::StackSlot>>,
+    /// §2.2 demand-paged access table: `Some((declared_pages, page_shift, pages_table_var))`.
+    demand_page: Option<(u64, u32, Variable)>,
     /// Frame pointer variable for functions using `setjmp`/`longjmp`.
     #[cfg_attr(not(setjmp_rt), allow(dead_code))]
     fp_var: Option<Variable>,
@@ -3681,6 +3906,7 @@ fn lower_func(
     thunks: &LocalThunks,
     bound_mode: BoundMode,
     baked_reserved: u64,
+    demand_pages: u64,
     unit_id: u32,
     ref_func_slots: Option<&[u32]>,
     srclocs: Option<&std::collections::HashMap<(u32, u32, u32), u32>>,
@@ -3717,6 +3943,7 @@ fn lower_func(
     let mem_guard_var = b.declare_var(I64);
     let poll_ptr_var = b.declare_var(I64);
     let fp_var = uses_setjmp.then(|| b.declare_var(I64));
+    let demand_page_var = (demand_pages > 0).then(|| b.declare_var(I64));
 
     // Pre-create one CLIF block per IR block, plus dedicated trap/unwind blocks.
     let entry_setup = b.create_block();
@@ -3778,6 +4005,12 @@ fn lower_func(
         .ins()
         .load(I64, MemFlags::trusted(), vmctx_val, OFF_MEM_BASE);
     b.def_var(mem_base_var, mem_base);
+    let demand_page = demand_page_var.map(|pv| {
+        let tbl = b.ins().load(I64, MemFlags::trusted(), vmctx_val, OFF_PAGES);
+        b.def_var(pv, tbl);
+        let shift = (mem::page_size() as u64).trailing_zeros();
+        (demand_pages, shift, pv)
+    });
 
     let mut dyn_limits = std::collections::HashMap::with_capacity(mem_needs.len());
     if !mem_needs.is_empty() {
@@ -3826,6 +4059,7 @@ fn lower_func(
         dyn_limits,
         poll_ptr: poll_ptr_var,
         cap_buf: core::cell::Cell::new(None),
+        demand_page,
         fp_var,
         setjmp_leave: has_setjmp,
         trap_blk,
@@ -4229,6 +4463,70 @@ fn emit_confine(
     }
 }
 
+/// §2.2 demand-paged inline access-table check (`KernelVmCtx.pages`, Invariant 2):
+/// checks `table[off >> shift]` (and `table[(off + len - 1) >> shift]` when `len > 1`) with
+/// acquire ordering when `off < (pages << shift)`, calling `krt_page_miss` on the cold miss path.
+/// Emits zero instructions when `lctx.demand_page` is `None`.
+fn emit_kernel_page_check(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    phys: Value,
+    len: u32,
+    write: bool,
+) {
+    let Some((pages, shift, table_var)) = lctx.demand_page else {
+        return;
+    };
+    let base = b.use_var(lctx.mem_base);
+    let off = b.ins().isub(phys, base);
+    let check = b.create_block();
+    let miss = b.create_block();
+    let done = b.create_block();
+    let declared = (pages << shift) as i64;
+    let in_window = b.ins().icmp_imm(IntCC::UnsignedLessThan, off, declared);
+    b.ins().brif(in_window, check, &[], done, &[]);
+
+    b.switch_to_block(check);
+    let t = b.use_var(table_var);
+    let state = |b: &mut FunctionBuilder, at: Value| {
+        let index = b.ins().ushr_imm(at, i64::from(shift));
+        let byte = b.ins().iadd(t, index);
+        b.ins().atomic_load(I8, MemFlags::trusted(), byte)
+    };
+    let mut admits = state(b, off);
+    if len > 1 {
+        let last = b.ins().iadd_imm(off, i64::from(len - 1));
+        let last = state(b, last);
+        admits = b.ins().band(admits, last);
+    }
+    let need = if write {
+        temen_ir::PAGE_WRITE
+    } else {
+        temen_ir::PAGE_READ
+    };
+    let ok = b.ins().band_imm(admits, i64::from(need));
+    b.ins().brif(ok, done, &[], miss, &[]);
+
+    b.set_cold_block(miss);
+    b.switch_to_block(miss);
+    let vm = b.use_var(lctx.vmctx);
+    let len_v = b.ins().iconst(I64, i64::from(len));
+    let flags_v = b.ins().iconst(
+        I64,
+        if write {
+            crate::PAGE_MISS_WRITE as i64
+        } else {
+            0
+        },
+    );
+    b.ins()
+        .call(lctx.thunks.page_miss, &[vm, off, len_v, flags_v]);
+    emit_check_trap(b, lctx);
+    b.ins().jump(done, &[]);
+
+    b.switch_to_block(done);
+}
+
 fn emit_align_check(
     b: &mut FunctionBuilder,
     lctx: &LowerCtx,
@@ -4559,6 +4857,7 @@ fn lower_inst(
         Inst::Load { op, addr, offset } => {
             let (_, rty, width, signed) = op.info();
             let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            emit_kernel_page_check(b, lctx, phys, width, false);
             let res = if matches!(rty, ValType::F32 | ValType::F64) {
                 b.ins().load(clif_ty(rty)?, mem_flags(), phys, 0)
             } else {
@@ -4583,6 +4882,7 @@ fn lower_inst(
         } => {
             let (_, vty, width) = op.info();
             let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            emit_kernel_page_check(b, lctx, phys, width, true);
             if matches!(vty, ValType::F32 | ValType::F64) {
                 b.ins().store(mem_flags(), v(*value), phys, 0);
             } else {
@@ -4616,6 +4916,7 @@ fn lower_inst(
             let width = if *ty == IntTy::I32 { 4 } else { 8 };
             emit_align_check(b, lctx, v(*addr), *offset, width);
             let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            emit_kernel_page_check(b, lctx, phys, width, false);
             let clif = if *ty == IntTy::I32 { I32 } else { I64 };
             vec![b.ins().atomic_load(clif, mem_flags(), phys)]
         }
@@ -4628,6 +4929,7 @@ fn lower_inst(
             let width = if *ty == IntTy::I32 { 4 } else { 8 };
             emit_align_check(b, lctx, v(*addr), *offset, width);
             let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            emit_kernel_page_check(b, lctx, phys, width, true);
             b.ins().atomic_store(mem_flags(), v(*value), phys);
             vec![]
         }
@@ -4641,6 +4943,7 @@ fn lower_inst(
             let width = if *ty == IntTy::I32 { 4 } else { 8 };
             emit_align_check(b, lctx, v(*addr), *offset, width);
             let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            emit_kernel_page_check(b, lctx, phys, width, true);
             let clif = if *ty == IntTy::I32 { I32 } else { I64 };
             vec![b
                 .ins()
@@ -4656,6 +4959,7 @@ fn lower_inst(
             let width = if *ty == IntTy::I32 { 4 } else { 8 };
             emit_align_check(b, lctx, v(*addr), *offset, width);
             let phys = emit_confine(b, lctx, v(*addr), *offset, width);
+            emit_kernel_page_check(b, lctx, phys, width, true);
             vec![b
                 .ins()
                 .atomic_cas(mem_flags(), phys, v(*expected), v(*replacement))]
@@ -4946,6 +5250,7 @@ fn lower_inst(
         }
         Inst::V128Load { addr, offset, .. } => {
             let phys = emit_confine(b, lctx, v(*addr), *offset, 16);
+            emit_kernel_page_check(b, lctx, phys, 16, false);
             vec![b.ins().load(I8X16, mem_flags(), phys, 0)]
         }
         Inst::V128Store {
@@ -4955,6 +5260,7 @@ fn lower_inst(
             ..
         } => {
             let phys = emit_confine(b, lctx, v(*addr), *offset, 16);
+            emit_kernel_page_check(b, lctx, phys, 16, true);
             b.ins().store(mem_flags(), v(*value), phys, 0);
             vec![]
         }
@@ -6007,5 +6313,32 @@ block 0 (vp: i64) {
             &[base, 100_000],
             41,
         );
+    }
+
+    #[test]
+    fn demand_paged_module_validates_and_compiles() {
+        let src = "
+memory 17
+func 0 (i64) -> (i64) {
+block 0 (va: i64) {
+  vb = i32.load8_u va
+  vw = i64.extend_i32_u vb
+  return vw
+  }
+}
+func 1 (i64) -> (i64) {
+block 0 (v0: i64) {
+  va = i64.const 20000
+  vb = i32.load8_u va
+  vw = i64.extend_i32_u vb
+  return vw
+  }
+}
+";
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let compiled = compile_kernel_module_opts(&m, BoundMode::DynamicVmCtx, true, None)
+            .expect("demand-paged DynamicVmCtx compile must pass validator");
+        assert!(compiled.demand_paged);
     }
 }
