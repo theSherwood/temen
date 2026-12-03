@@ -365,6 +365,7 @@ pub(crate) struct PendingAnimatedCall {
 pub(crate) struct CoopSpawn {
     pub world: Arc<DomainWorld>,
     pub exec: ExecState,
+    pub tls: i64,
 }
 
 /// Wait-predicate target registered with [`Runtime`] so `still_waiting(key)` prevents lost wakes
@@ -4981,6 +4982,9 @@ pub(crate) fn prepare_exec_image(
                 .map_err(|_| errno::ENOEXEC)?
         }
         ExecImageSource::Compiled(eng) => eng.clone(),
+        ExecImageSource::Module(module) => caller_eng
+            .compile_same_for_runtime(module, &caller_world.runtime)
+            .map_err(|_| errno::ENOEXEC)?,
     };
 
     // 2. Validate window fit against caller's reservation / current window size (`-E2BIG`).
@@ -5237,6 +5241,7 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
     let hooks_dyn: Arc<dyn temen_kernel::LifecycleHooks> = late_hooks.clone();
     let child_id = parent.runtime.alloc_domain_id();
     let child_dom = Domain::new(child_id, budget, hooks_dyn);
+    child_dom.set_attestation(parent.domain.attestation());
     parent.runtime.register_domain(&child_dom);
     let child_ctl =
         temen_kernel::DomainControl::new(Arc::clone(&child_dom), Arc::clone(&parent.waits));
@@ -5350,6 +5355,7 @@ fn clone_bytecode_domain_inner(
     let late_hooks = LateHooks::new();
     let hooks_dyn: Arc<dyn temen_kernel::LifecycleHooks> = late_hooks.clone();
     let child_dom = Domain::new(child_id, budget, hooks_dyn);
+    child_dom.set_attestation(parent.domain.attestation());
     parent.runtime.register_domain(&child_dom);
     let child_ctl =
         temen_kernel::DomainControl::new(Arc::clone(&child_dom), Arc::clone(&parent.waits));
@@ -5402,6 +5408,7 @@ fn clone_bytecode_domain_inner(
 pub(crate) fn execute_fork_bytecode(
     parent: &Arc<DomainWorld>,
     parent_exec: &ExecState,
+    parent_tls: i64,
     plan: CloneDomainPlan,
 ) -> i64 {
     let CloneDomainPlan {
@@ -5417,6 +5424,7 @@ pub(crate) fn execute_fork_bytecode(
                 parent,
                 child_world,
                 child_exec,
+                parent_tls,
                 lane_guard,
             );
             i64::from(pid)
@@ -5431,6 +5439,7 @@ pub(crate) fn execute_fork_bytecode(
 pub(crate) fn execute_clone_caller_bytecode(
     caller: &Arc<DomainWorld>,
     caller_exec: &ExecState,
+    caller_tls: i64,
     server: DomainId,
     twin_domain: DomainId,
     reply_orig: Option<i64>,
@@ -5453,7 +5462,9 @@ pub(crate) fn execute_clone_caller_bytecode(
             if let Some(srv) = caller.runtime.world_of(server) {
                 srv.register_serve_twin(pid, Arc::clone(&twin_world), join_waitable);
             }
-            crate::driver::spawn_forked_bytecode_domain(caller, twin_world, twin_exec, lane_guard);
+            crate::driver::spawn_forked_bytecode_domain(
+                caller, twin_world, twin_exec, caller_tls, lane_guard,
+            );
             reply_orig.unwrap_or(i64::from(pid))
         }
         Err(e) => {
@@ -5557,6 +5568,7 @@ pub(crate) fn execute_fork_cranelift(
     let hooks_dyn: Arc<dyn temen_kernel::LifecycleHooks> = late_hooks.clone();
     let child_id = parent.runtime.alloc_domain_id();
     let child_dom = Domain::new(child_id, budget, hooks_dyn);
+    child_dom.set_attestation(parent.domain.attestation());
     parent.runtime.register_domain(&child_dom);
     let child_ctl =
         temen_kernel::DomainControl::new(Arc::clone(&child_dom), Arc::clone(&parent.waits));

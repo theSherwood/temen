@@ -3229,8 +3229,25 @@ pub fn compile_kernel_module_opts(
     demand_paged: bool,
     fork_entry: Option<u32>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    let compiled = compile_kernel_unit_inner(m, bound_mode, 0, None, demand_paged, fork_entry)?;
-    crate::record_module_compile();
+    compile_kernel_module_cached(m, bound_mode, demand_paged, fork_entry, None)
+}
+
+/// Like [`compile_kernel_module_opts`], additionally reading/writing validated machine code from
+/// an on-disk [`crate::CodeDir`] (temen#2452): a cache hit validates every replayed function via
+/// `validate::check_bytes` + `validate::define_checked` and skips Cranelift compilation (without
+/// bumping [`crate::module_compiles`]).
+pub fn compile_kernel_module_cached(
+    m: &IrModule,
+    bound_mode: BoundMode,
+    demand_paged: bool,
+    fork_entry: Option<u32>,
+    code_dir: Option<&crate::CodeDir>,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    let (compiled, replayed) =
+        compile_kernel_unit_inner(m, bound_mode, 0, None, demand_paged, fork_entry, code_dir)?;
+    if !replayed {
+        crate::record_module_compile();
+    }
     Ok(compiled)
 }
 
@@ -3245,7 +3262,47 @@ pub fn compile_kernel_unit(
     unit_id: u32,
     ref_func_slots: Option<&[u32]>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    compile_kernel_unit_inner(m, bound_mode, unit_id, ref_func_slots, false, None)
+    let (compiled, _) =
+        compile_kernel_unit_inner(m, bound_mode, unit_id, ref_func_slots, false, None, None)?;
+    Ok(compiled)
+}
+
+/// Single signature table for every `krt_*` host thunk, shared by `compile_kernel_unit_inner` and
+/// `CodeDir` `EmittedCode::{fits_with, replay_with}` (INVARIANTS #15).
+fn kernel_thunk_sig(name: &str, c_cc: CallConv) -> Option<Signature> {
+    let (params, rets): (&[Type], &[Type]) = match name {
+        "krt_on_poll" => (&[I64, I64], &[]),
+        "krt_fuel_refill" => (&[I64], &[]),
+        "krt_futex_wait" => (&[I64, I64, I64, I32, I64], &[I32]),
+        "krt_futex_notify" => (&[I64, I64, I32], &[I32]),
+        "krt_thread_spawn" => (&[I64, I64, I64, I64], &[I32]),
+        "krt_thread_join" => (&[I64, I32, I64], &[I64]),
+        "krt_fiber_new" => (&[I64, I32, I64], &[I64]),
+        "krt_fiber_resume" => (&[I64, I64, I64, I32, I64], &[I32]),
+        "krt_fiber_suspend" => (&[I64, I64], &[I64]),
+        "krt_cap_call" => (&[I64, I64, I32, I32, I32, I64], &[]),
+        "krt_mem_copy" => (&[I64, I64, I64, I64], &[]),
+        "krt_mem_fill" => (&[I64, I64, I32, I64], &[]),
+        "krt_page_miss" => (&[I64, I64, I64, I64], &[]),
+        #[cfg(setjmp_rt)]
+        "krt_setjmp_slot" => (&[I64, I64, I64], &[I64]),
+        #[cfg(setjmp_rt)]
+        "krt_setjmp_leave" => (&[I64, I64], &[]),
+        #[cfg(setjmp_rt)]
+        "krt_longjmp" => (&[I64, I64, I64, I32], &[]),
+        #[cfg(setjmp_rt)]
+        "krt_libc_setjmp" => (&[I64], &[I32]),
+        "krt_trap_capture" => (&[I64], &[]),
+        _ => return None,
+    };
+    let mut sig = Signature::new(c_cc);
+    for &p in params {
+        sig.params.push(AbiParam::new(p));
+    }
+    for &r in rets {
+        sig.returns.push(AbiParam::new(r));
+    }
+    Some(sig)
 }
 
 fn compile_kernel_unit_inner(
@@ -3255,7 +3312,8 @@ fn compile_kernel_unit_inner(
     ref_func_slots: Option<&[u32]>,
     demand_paged: bool,
     fork_entry: Option<u32>,
-) -> Result<CompiledKernelModule, KernelCompileError> {
+    code_dir: Option<&crate::CodeDir>,
+) -> Result<(CompiledKernelModule, bool), KernelCompileError> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("is_pic", "false")
@@ -3310,65 +3368,41 @@ fn compile_kernel_unit_inner(
         .map_err(|e| KernelCompileError::Backend(format!("{e:?}")))?;
     let c_cc = jit.isa().default_call_conv();
 
-    let decl_host = |jit: &mut JITModule,
-                     name: &str,
-                     params: &[Type],
-                     rets: &[Type]|
-     -> Result<FuncId, KernelCompileError> {
-        let mut sig = Signature::new(c_cc);
-        for &p in params {
-            sig.params.push(AbiParam::new(p));
-        }
-        for &r in rets {
-            sig.returns.push(AbiParam::new(r));
-        }
+    let decl_host = |jit: &mut JITModule, name: &str| -> Result<FuncId, KernelCompileError> {
+        let sig = kernel_thunk_sig(name, c_cc)
+            .ok_or_else(|| KernelCompileError::Backend(format!("unknown kernel thunk {name}")))?;
         jit.declare_function(name, Linkage::Import, &sig)
             .map_err(|e| KernelCompileError::Backend(e.to_string()))
     };
 
     let trap_capture = if m.debug_info.is_some() && crate::trap_capture_addr().is_some() {
-        Some(decl_host(&mut jit, "krt_trap_capture", &[I64], &[])?)
+        Some(decl_host(&mut jit, "krt_trap_capture")?)
     } else {
         None
     };
 
     let host = HostThunks {
-        on_poll: decl_host(&mut jit, "krt_on_poll", &[I64, I64], &[])?,
-        fuel_refill: decl_host(&mut jit, "krt_fuel_refill", &[I64], &[])?,
-        futex_wait: decl_host(
-            &mut jit,
-            "krt_futex_wait",
-            &[I64, I64, I64, I32, I64],
-            &[I32],
-        )?,
-        futex_notify: decl_host(&mut jit, "krt_futex_notify", &[I64, I64, I32], &[I32])?,
-        thread_spawn: decl_host(&mut jit, "krt_thread_spawn", &[I64, I64, I64, I64], &[I32])?,
-        thread_join: decl_host(&mut jit, "krt_thread_join", &[I64, I32, I64], &[I64])?,
-        fiber_new: decl_host(&mut jit, "krt_fiber_new", &[I64, I32, I64], &[I64])?,
-        fiber_resume: decl_host(
-            &mut jit,
-            "krt_fiber_resume",
-            &[I64, I64, I64, I32, I64],
-            &[I32],
-        )?,
-        fiber_suspend: decl_host(&mut jit, "krt_fiber_suspend", &[I64, I64], &[I64])?,
-        cap_call: decl_host(
-            &mut jit,
-            "krt_cap_call",
-            &[I64, I64, I32, I32, I32, I64],
-            &[],
-        )?,
-        mem_copy: decl_host(&mut jit, "krt_mem_copy", &[I64, I64, I64, I64], &[])?,
-        mem_fill: decl_host(&mut jit, "krt_mem_fill", &[I64, I64, I32, I64], &[])?,
-        page_miss: decl_host(&mut jit, "krt_page_miss", &[I64, I64, I64, I64], &[])?,
+        on_poll: decl_host(&mut jit, "krt_on_poll")?,
+        fuel_refill: decl_host(&mut jit, "krt_fuel_refill")?,
+        futex_wait: decl_host(&mut jit, "krt_futex_wait")?,
+        futex_notify: decl_host(&mut jit, "krt_futex_notify")?,
+        thread_spawn: decl_host(&mut jit, "krt_thread_spawn")?,
+        thread_join: decl_host(&mut jit, "krt_thread_join")?,
+        fiber_new: decl_host(&mut jit, "krt_fiber_new")?,
+        fiber_resume: decl_host(&mut jit, "krt_fiber_resume")?,
+        fiber_suspend: decl_host(&mut jit, "krt_fiber_suspend")?,
+        cap_call: decl_host(&mut jit, "krt_cap_call")?,
+        mem_copy: decl_host(&mut jit, "krt_mem_copy")?,
+        mem_fill: decl_host(&mut jit, "krt_mem_fill")?,
+        page_miss: decl_host(&mut jit, "krt_page_miss")?,
         #[cfg(setjmp_rt)]
-        setjmp_slot: decl_host(&mut jit, "krt_setjmp_slot", &[I64, I64, I64], &[I64])?,
+        setjmp_slot: decl_host(&mut jit, "krt_setjmp_slot")?,
         #[cfg(setjmp_rt)]
-        setjmp_leave: decl_host(&mut jit, "krt_setjmp_leave", &[I64, I64], &[])?,
+        setjmp_leave: decl_host(&mut jit, "krt_setjmp_leave")?,
         #[cfg(setjmp_rt)]
-        longjmp: decl_host(&mut jit, "krt_longjmp", &[I64, I64, I64, I32], &[])?,
+        longjmp: decl_host(&mut jit, "krt_longjmp")?,
         #[cfg(setjmp_rt)]
-        setjmp: decl_host(&mut jit, "krt_libc_setjmp", &[I64], &[I32])?,
+        setjmp: decl_host(&mut jit, "krt_libc_setjmp")?,
         trap_capture,
     };
 
@@ -3438,12 +3472,15 @@ fn compile_kernel_unit_inner(
     };
 
     let srcloc_map: Option<std::collections::HashMap<(u32, u32, u32), u32>> =
-        m.debug_info.as_ref().map(|di| {
+        m.debug_info.as_ref().and_then(|di| {
+            if di.locs.is_empty() {
+                return None;
+            }
             let mut map = std::collections::HashMap::with_capacity(di.locs.len());
             for (li, l) in di.locs.iter().enumerate() {
                 map.entry((l.func, l.block, l.inst)).or_insert(li as u32);
             }
-            map
+            Some(map)
         });
     type RawFuncSrcLocs = (u32, Vec<(u32, u32, u32)>);
     let mut raw_srclocs: Vec<RawFuncSrcLocs> = Vec::new();
@@ -3451,89 +3488,145 @@ fn compile_kernel_unit_inner(
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut ctx = jit.make_context();
 
-    for (idx, f) in m.funcs.iter().enumerate() {
-        ctx.clear();
-        let mut sig = Signature::new(CallConv::Tail);
-        sig.params.push(AbiParam::new(I64));
-        for &p in &f.params {
-            sig.params.push(AbiParam::new(clif_ty(p)?));
+    let kept_slot: Option<(&crate::CodeDir, [u8; 32])> = code_dir.and_then(|dir| {
+        if unit_id != 0 || ref_func_slots.is_some() || srcloc_map.is_some() {
+            return None;
         }
-        for &r in &f.results {
-            sig.returns.push(AbiParam::new(clif_ty(r)?));
-        }
-        ctx.func.signature = sig;
-
-        let local_thunks = LocalThunks {
-            on_poll: jit.declare_func_in_func(host.on_poll, &mut ctx.func),
-            fuel_refill: jit.declare_func_in_func(host.fuel_refill, &mut ctx.func),
-            futex_wait: jit.declare_func_in_func(host.futex_wait, &mut ctx.func),
-            futex_notify: jit.declare_func_in_func(host.futex_notify, &mut ctx.func),
-            thread_spawn: jit.declare_func_in_func(host.thread_spawn, &mut ctx.func),
-            thread_join: jit.declare_func_in_func(host.thread_join, &mut ctx.func),
-            fiber_new: jit.declare_func_in_func(host.fiber_new, &mut ctx.func),
-            fiber_resume: jit.declare_func_in_func(host.fiber_resume, &mut ctx.func),
-            fiber_suspend: jit.declare_func_in_func(host.fiber_suspend, &mut ctx.func),
-            cap_call: jit.declare_func_in_func(host.cap_call, &mut ctx.func),
-            mem_copy: jit.declare_func_in_func(host.mem_copy, &mut ctx.func),
-            mem_fill: jit.declare_func_in_func(host.mem_fill, &mut ctx.func),
-            page_miss: jit.declare_func_in_func(host.page_miss, &mut ctx.func),
-            #[cfg(setjmp_rt)]
-            setjmp_slot: jit.declare_func_in_func(host.setjmp_slot, &mut ctx.func),
-            #[cfg(setjmp_rt)]
-            setjmp_leave: jit.declare_func_in_func(host.setjmp_leave, &mut ctx.func),
-            #[cfg(setjmp_rt)]
-            longjmp: jit.declare_func_in_func(host.longjmp, &mut ctx.func),
-            #[cfg(setjmp_rt)]
-            setjmp: jit.declare_func_in_func(host.setjmp, &mut ctx.func),
-            trap_capture: host
-                .trap_capture
-                .map(|id| jit.declare_func_in_func(id, &mut ctx.func)),
+        let digest = temen_encode::digest256(&temen_encode::encode_module(m));
+        let mode_tag = match bound_mode {
+            BoundMode::DynamicVmCtx => 0,
+            BoundMode::BakedImmediate => 1,
         };
-        let local_funcs: Vec<FuncRef> = func_ids
-            .iter()
-            .map(|&id| jit.declare_func_in_func(id, &mut ctx.func))
-            .collect();
+        let key = crate::code_dir::kernel_key(
+            &digest,
+            mode_tag,
+            demand_paged,
+            mem::page_size() as u64,
+            fork_entry,
+        );
+        Some((dir, key))
+    });
 
-        lower_func(
-            m,
-            idx as u32,
-            f,
-            &local_funcs,
-            &local_thunks,
-            bound_mode,
-            baked_reserved,
-            demand_pages,
-            unit_id,
-            ref_func_slots,
-            srcloc_map.as_ref(),
-            &mut ctx.func,
-            &mut fb_ctx,
-        )?;
+    let resolve_krt = |name: &str| kernel_thunk_sig(name, c_cc);
+    let replayed = if let Some((dir, key)) = kept_slot {
+        if let Some(emitted) = dir
+            .load(&key)
+            .filter(|code| code.fits_with(&func_ids, &resolve_krt))
+        {
+            emitted
+                .replay_with(&mut jit, &func_ids, &resolve_krt, &guest, &callee, &|_| {
+                    None
+                })
+                .map_err(map_jit_err)?
+                .is_some()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
-        let checked = crate::validate::compile_verified(
-            jit.isa(),
-            &mut ctx,
-            func_ids[idx],
-            crate::validate::Entry::Guest(&guest),
-            &callee,
-            None,
-        )
-        .map_err(map_jit_err)?;
-        crate::validate::define_checked(&mut jit, func_ids[idx], &checked).map_err(map_jit_err)?;
+    if !replayed {
+        let mut keep_code = kept_slot.map(|_| crate::code_dir::EmittedCode::default());
+        for (idx, f) in m.funcs.iter().enumerate() {
+            ctx.clear();
+            let mut sig = Signature::new(CallConv::Tail);
+            sig.params.push(AbiParam::new(I64));
+            for &p in &f.params {
+                sig.params.push(AbiParam::new(clif_ty(p)?));
+            }
+            for &r in &f.results {
+                sig.returns.push(AbiParam::new(clif_ty(r)?));
+            }
+            ctx.func.signature = sig;
 
-        if srcloc_map.is_some() {
-            if let Some(cc) = checked.compiled() {
-                let ranges: Vec<(u32, u32, u32)> = cc
-                    .buffer
-                    .get_srclocs_sorted()
-                    .iter()
-                    .filter(|s| !s.loc.is_default())
-                    .map(|s| (s.start, s.end, s.loc.bits()))
-                    .collect();
-                if !ranges.is_empty() {
-                    raw_srclocs.push((idx as u32, ranges));
+            let local_thunks = LocalThunks {
+                on_poll: jit.declare_func_in_func(host.on_poll, &mut ctx.func),
+                fuel_refill: jit.declare_func_in_func(host.fuel_refill, &mut ctx.func),
+                futex_wait: jit.declare_func_in_func(host.futex_wait, &mut ctx.func),
+                futex_notify: jit.declare_func_in_func(host.futex_notify, &mut ctx.func),
+                thread_spawn: jit.declare_func_in_func(host.thread_spawn, &mut ctx.func),
+                thread_join: jit.declare_func_in_func(host.thread_join, &mut ctx.func),
+                fiber_new: jit.declare_func_in_func(host.fiber_new, &mut ctx.func),
+                fiber_resume: jit.declare_func_in_func(host.fiber_resume, &mut ctx.func),
+                fiber_suspend: jit.declare_func_in_func(host.fiber_suspend, &mut ctx.func),
+                cap_call: jit.declare_func_in_func(host.cap_call, &mut ctx.func),
+                mem_copy: jit.declare_func_in_func(host.mem_copy, &mut ctx.func),
+                mem_fill: jit.declare_func_in_func(host.mem_fill, &mut ctx.func),
+                page_miss: jit.declare_func_in_func(host.page_miss, &mut ctx.func),
+                #[cfg(setjmp_rt)]
+                setjmp_slot: jit.declare_func_in_func(host.setjmp_slot, &mut ctx.func),
+                #[cfg(setjmp_rt)]
+                setjmp_leave: jit.declare_func_in_func(host.setjmp_leave, &mut ctx.func),
+                #[cfg(setjmp_rt)]
+                longjmp: jit.declare_func_in_func(host.longjmp, &mut ctx.func),
+                #[cfg(setjmp_rt)]
+                setjmp: jit.declare_func_in_func(host.setjmp, &mut ctx.func),
+                trap_capture: host
+                    .trap_capture
+                    .map(|id| jit.declare_func_in_func(id, &mut ctx.func)),
+            };
+            let local_funcs: Vec<FuncRef> = func_ids
+                .iter()
+                .map(|&id| jit.declare_func_in_func(id, &mut ctx.func))
+                .collect();
+
+            lower_func(
+                m,
+                idx as u32,
+                f,
+                &local_funcs,
+                &local_thunks,
+                bound_mode,
+                baked_reserved,
+                demand_pages,
+                unit_id,
+                ref_func_slots,
+                srcloc_map.as_ref(),
+                &mut ctx.func,
+                &mut fb_ctx,
+            )?;
+
+            let checked = crate::validate::compile_verified(
+                jit.isa(),
+                &mut ctx,
+                func_ids[idx],
+                crate::validate::Entry::Guest(&guest),
+                &callee,
+                None,
+            )
+            .map_err(map_jit_err)?;
+            if let Some(ref mut emitted) = keep_code {
+                if !emitted.push(
+                    &jit,
+                    &func_ids,
+                    checked.align(),
+                    checked.bytes(),
+                    checked.relocs(),
+                ) {
+                    keep_code = None;
                 }
             }
+            crate::validate::define_checked(&mut jit, func_ids[idx], &checked)
+                .map_err(map_jit_err)?;
+
+            if srcloc_map.is_some() {
+                if let Some(cc) = checked.compiled() {
+                    let ranges: Vec<(u32, u32, u32)> = cc
+                        .buffer
+                        .get_srclocs_sorted()
+                        .iter()
+                        .filter(|s| !s.loc.is_default())
+                        .map(|s| (s.start, s.end, s.loc.bits()))
+                        .collect();
+                    if !ranges.is_empty() {
+                        raw_srclocs.push((idx as u32, ranges));
+                    }
+                }
+            }
+        }
+        if let (Some((dir, key)), Some(emitted)) = (kept_slot, keep_code) {
+            dir.keep(&key, &emitted);
         }
     }
 
@@ -3701,32 +3794,35 @@ fn compile_kernel_unit_inner(
                 .any(|b| b.insts.iter().any(|i| matches!(i, Inst::DurableShadowBase)))
         });
 
-    Ok(CompiledKernelModule {
-        _jit: jit,
-        own_records,
-        default_slots,
-        fn_table_mask,
-        trampolines,
-        func_arities,
-        memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
-        shadow: m.memory.as_ref().and_then(|mem| mem.shadow),
-        durable_instrumented,
-        initial_data,
-        exports,
-        types: m.types.clone(),
-        imports: m.imports.clone(),
-        impl_exports: m.impl_exports.clone(),
-        bound_mode,
-        tainted_sigs: Vec::new(),
-        src_ranges,
-        src_files,
-        func_names,
-        debug_types,
-        child_entry_ok,
-        demand_paged,
-        fork_entry,
-        source_module: (unit_id == 0 && !demand_paged).then(|| Arc::new(m.clone())),
-    })
+    Ok((
+        CompiledKernelModule {
+            _jit: jit,
+            own_records,
+            default_slots,
+            fn_table_mask,
+            trampolines,
+            func_arities,
+            memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
+            shadow: m.memory.as_ref().and_then(|mem| mem.shadow),
+            durable_instrumented,
+            initial_data,
+            exports,
+            types: m.types.clone(),
+            imports: m.imports.clone(),
+            impl_exports: m.impl_exports.clone(),
+            bound_mode,
+            tainted_sigs: Vec::new(),
+            src_ranges,
+            src_files,
+            func_names,
+            debug_types,
+            child_entry_ok,
+            demand_paged,
+            fork_entry,
+            source_module: (unit_id == 0 && !demand_paged).then(|| Arc::new(m.clone())),
+        },
+        replayed,
+    ))
 }
 
 /// Validator contracts for every function declared in `kernel_engine`'s `JITModule` (#3212).
@@ -6340,5 +6436,92 @@ block 0 (v0: i64) {
         let compiled = compile_kernel_module_opts(&m, BoundMode::DynamicVmCtx, true, None)
             .expect("demand-paged DynamicVmCtx compile must pass validator");
         assert!(compiled.demand_paged);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn code_dir_replays_validated_kernel_module() {
+        let src = "
+memory 17
+func 0 (i64) -> (i64) {
+block 0 (vx: i64) {
+  vr = call 1 (vx)
+  return vr
+  }
+}
+func 1 (i64) -> (i64) {
+block 0 (va: i64) {
+  vp = i64.const 16384
+  i64.store vp va
+  vl = i64.load vp
+  v1 = i64.const 10
+  vr = i64.add vl v1
+  return vr
+  }
+}
+";
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let dir_path = std::env::temp_dir().join(format!(
+            "temen-kernel-codedir-{}-{}",
+            std::process::id(),
+            crate::module_compiles()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_path);
+        let dir = crate::CodeDir::open(&dir_path).expect("open code dir");
+
+        let (m1, replayed1) = compile_kernel_unit_inner(
+            &m,
+            BoundMode::DynamicVmCtx,
+            0,
+            None,
+            false,
+            None,
+            Some(&dir),
+        )
+        .expect("first compile");
+        assert!(!replayed1, "first compile must populate CodeDir");
+
+        let (m2, replayed2) = compile_kernel_unit_inner(
+            &m,
+            BoundMode::DynamicVmCtx,
+            0,
+            None,
+            false,
+            None,
+            Some(&dir),
+        )
+        .expect("second compile (replay)");
+        assert!(
+            replayed2,
+            "second compile must replay validated bytes from CodeDir"
+        );
+
+        let mem1 = KernelMemory::try_new(17, &[]).expect("mem1");
+        let mem2 = KernelMemory::try_new(17, &[]).expect("mem2");
+        let poll = AtomicU64::new(0);
+        let mut fuel1 = FuelCell::metered(100_000);
+        let mut fuel2 = FuelCell::metered(100_000);
+        let mut tls1 = 0i64;
+        let mut tls2 = 0i64;
+        let bridge: Arc<dyn KernelBridge> = Arc::new(StubBridge);
+        let out1 = m1
+            .run_entry(
+                0,
+                &[32],
+                &mem1,
+                &poll,
+                &mut fuel1,
+                &mut tls1,
+                Arc::clone(&bridge),
+            )
+            .expect("run1");
+        let out2 = m2
+            .run_entry(0, &[32], &mem2, &poll, &mut fuel2, &mut tls2, bridge)
+            .expect("run2");
+        assert_eq!(out1, vec![42]);
+        assert_eq!(out2, vec![42]);
+
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }

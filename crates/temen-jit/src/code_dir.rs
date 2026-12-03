@@ -94,8 +94,8 @@ impl EmittedCode {
                         .get_function_decl(FuncId::from_u32(*index));
                     if decl.linkage == Linkage::Import {
                         Target::Import(decl.name.clone()?)
-                    } else if ids.get(*index as usize)?.as_u32() == *index {
-                        Target::Func(*index)
+                    } else if let Ok(pos) = ids.binary_search_by_key(index, |id| id.as_u32()) {
+                        Target::Func(pos as u32)
                     } else {
                         return None;
                     }
@@ -129,6 +129,16 @@ impl EmittedCode {
     /// so a replay cannot fail halfway.
     pub(crate) fn fits(&self, module: &JITModule, ids: &[FuncId], imports: &Imports) -> bool {
         let cc = module.isa().default_call_conv();
+        self.fits_with(ids, &|name| host_import(name, cc, imports))
+    }
+
+    /// Generalized [`Self::fits`] parameterized by the host-import signature resolver (shared by
+    /// both legacy `CompiledModule` and `kernel_engine`, INVARIANTS #15).
+    pub(crate) fn fits_with(
+        &self,
+        ids: &[FuncId],
+        resolve_import: &dyn Fn(&str) -> Option<cranelift_codegen::ir::Signature>,
+    ) -> bool {
         self.funcs.len() == ids.len()
             && self
                 .funcs
@@ -136,7 +146,7 @@ impl EmittedCode {
                 .flat_map(|f| &f.relocs)
                 .all(|r| match &r.target {
                     Target::Func(i) => (*i as usize) < ids.len(),
-                    Target::Import(name) => host_import(name, cc, imports).is_some(),
+                    Target::Import(name) => resolve_import(name).is_some(),
                     Target::LibCall(name) => name.parse::<LibCall>().is_ok(),
                 })
     }
@@ -159,6 +169,28 @@ impl EmittedCode {
         callee: &dyn Fn(u32) -> Option<crate::validate::Contract>,
         sret: &dyn Fn(usize) -> Option<u32>,
     ) -> Result<Option<usize>, JitError> {
+        let cc = module.isa().default_call_conv();
+        self.replay_with(
+            module,
+            ids,
+            &|name| host_import(name, cc, imports),
+            guest,
+            callee,
+            sret,
+        )
+    }
+
+    /// Generalized [`Self::replay`] parameterized by the host-import signature resolver (shared by
+    /// both legacy `CompiledModule` and `kernel_engine`, INVARIANTS #15).
+    pub(crate) fn replay_with(
+        &self,
+        module: &mut JITModule,
+        ids: &[FuncId],
+        resolve_import: &dyn Fn(&str) -> Option<cranelift_codegen::ir::Signature>,
+        guest: &crate::validate::Guest,
+        callee: &dyn Fn(u32) -> Option<crate::validate::Contract>,
+        sret: &dyn Fn(usize) -> Option<u32>,
+    ) -> Result<Option<usize>, JitError> {
         let backend = |e: cranelift_module::ModuleError| JitError::Backend(e.to_string());
         let cc = module.isa().default_call_conv();
         let mut checked = Vec::with_capacity(self.funcs.len());
@@ -169,7 +201,7 @@ impl EmittedCode {
                 let name = match &r.target {
                     Target::Func(i) => ModuleRelocTarget::user(0, ids[*i as usize].as_u32()),
                     Target::Import(name) => {
-                        let sig = host_import(name, cc, imports).ok_or_else(|| {
+                        let sig = resolve_import(name).ok_or_else(|| {
                             JitError::Backend(format!("kept code names {name}, which is not bound"))
                         })?;
                         let id = module
@@ -358,6 +390,32 @@ pub(crate) fn child_key(
     k.extend([mapped_log2, reserved_log2, table_reserve_log2]);
     k.extend(cells.map(u8::from));
     k.push(u8::from(paged));
+    temen_encode::digest256(&k)
+}
+
+/// The key a `temen-runtime` [`crate::kernel_engine::CompiledKernelModule`] is kept under:
+/// canonical module `digest`, confinement `bound_mode`, §2.2 `demand_paged` + host `page_size`,
+/// and optional `TransformOpts::fork` `fork_entry`.
+#[cfg(not(loom))]
+pub(crate) fn kernel_key(
+    digest: &[u8; 32],
+    bound_mode: u8,
+    demand_paged: bool,
+    page_size: u64,
+    fork_entry: Option<u32>,
+) -> [u8; 32] {
+    let mut k = b"temen-jit kernel\0".to_vec();
+    k.extend(digest);
+    k.push(bound_mode);
+    k.push(u8::from(demand_paged));
+    k.extend(page_size.to_le_bytes());
+    match fork_entry {
+        Some(e) => {
+            k.push(1);
+            k.extend(e.to_le_bytes());
+        }
+        None => k.push(0),
+    }
     temen_encode::digest256(&k)
 }
 

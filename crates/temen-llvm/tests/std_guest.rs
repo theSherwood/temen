@@ -226,18 +226,15 @@ fn temen_run_std_posix(
     temen_verify::verify_module(&t.module).expect("the translated std binary verifies");
     let (cap, posix) = temen_run::posix::posix_cap(0, 0, Vec::new());
     seed(&posix);
-    let mut stage = |host: &mut temen_interp::Host| {
-        if bin {
-            px_bin::stage(host, &posix);
-        }
-    };
+    if bin {
+        px_bin::stage(&posix);
+    }
     let out = temen_run::instantiate(t.module)
         .expect("instantiate")
-        .run_with_caps_and_host(
+        .run_with_caps(
             temen_run::Backend::Jit,
             &temen_run::RunConfig::default(),
             &[("posix", cap)],
-            Some(&mut stage),
         )
         .expect("run_with_caps");
     let exit = match out.outcome {

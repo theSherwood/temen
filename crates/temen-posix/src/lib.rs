@@ -644,6 +644,14 @@ enum Command {
         engine: temen_runtime::Engine,
         win_log2: u8,
     },
+    /// A host-registered IR [`temen_ir::Module`] compiled on demand into `temen-runtime`'s
+    /// `CodeCache` (`Posix::register_executable_module`), and optionally granted onto a legacy
+    /// `TreeWalk` [`temen_interp::Host`] via [`Posix::grant_registered_modules`].
+    IrModule {
+        module: Arc<temen_ir::Module>,
+        win_log2: u8,
+        host_handle: Option<i32>,
+    },
     /// A command the embedder implements natively ([`Posix::register_host_command`]).
     Host(HostCommand),
 }
@@ -667,6 +675,7 @@ pub trait CommandFiles {
 enum Staged {
     Image(temen_interp::ExecCmd),
     Compiled(temen_runtime::Engine),
+    IrModule(Arc<temen_ir::Module>, Option<i32>),
     Host(HostCommand, Vec<String>),
 }
 
@@ -676,6 +685,9 @@ enum ExecTarget {
     Command(i32),
     /// A pre-compiled `temen-runtime` engine.
     Compiled(temen_runtime::Engine),
+    /// A host-registered IR module compiled on demand into `temen-runtime`'s `CodeCache`, with an
+    /// optional legacy `Host` module handle for the `TreeWalk` oracle.
+    IrModule(Arc<temen_ir::Module>, Option<i32>),
     /// A command the embedder implements natively.
     Host(HostCommand),
     /// #763 — a program the process built: the bytes of a memfs file holding a runnable module's
@@ -1708,6 +1720,11 @@ pub struct Posix {
 }
 
 impl Posix {
+    /// True if `self` and `other` point to the same underlying POSIX personality [`World`].
+    pub fn is_same(&self, other: &Posix) -> bool {
+        Arc::ptr_eq(&self.world, &other.world)
+    }
+
     /// #1894 — this personality's guest-visible state as the bytes a freeze carries: the memfs, the
     /// root process's fd table, allocator, cwd, environment and signal state (see [`state`]).
     pub fn capture_state(&self) -> Vec<u8> {
@@ -2212,6 +2229,24 @@ impl Posix {
         let win_log2 = module.module().memory.map_or(0, |mc| mc.size_log2);
         for path in paths {
             self.register_executable(path.as_ref(), handle, win_log2);
+        }
+    }
+
+    /// Grant every IR module registered via [`Self::register_executable_module`] onto a legacy
+    /// `TreeWalk` [`temen_interp::Host`], caching its handle alongside the module so `execve` /
+    /// `pspawn` / `exec_resolve` work identically across `TreeWalk`, `Bytecode`, and `Jit` without
+    /// a `Host`-coupled setup closure.
+    pub fn grant_registered_modules(&self, host: &mut temen_interp::Host) {
+        let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, cmd) in &mut w.commands {
+            if let Command::IrModule {
+                module,
+                host_handle,
+                ..
+            } = cmd
+            {
+                *host_handle = Some(host.grant_module(module));
+            }
         }
     }
 
@@ -5808,12 +5843,18 @@ impl Ctx<'_> {
             return Ok(EINVAL);
         };
         Ok(match self.resolve_exec_path(&path) {
-            Ok((ExecTarget::Command(h), _)) => h as i64,
+            Ok((ExecTarget::Command(h) | ExecTarget::IrModule(_, Some(h)), _)) => h as i64,
             // A built program has no handle to report: a guest that drives `__vm_exec_module`
             // itself promotes it through its own `ModuleLoader` (`from_bytes`). No exec follows
             // this answer, so the re-base the resolve stashed goes too.
             // Nor has a host command or pre-compiled runtime executable, which only an `execve` runs.
-            Ok((ExecTarget::Image(_) | ExecTarget::Host(_) | ExecTarget::Compiled(_), _)) => {
+            Ok((
+                ExecTarget::Image(_)
+                | ExecTarget::Host(_)
+                | ExecTarget::Compiled(_)
+                | ExecTarget::IrModule(_, None),
+                _,
+            )) => {
                 self.p.pending_exec_heap = None;
                 EACCES
             }
@@ -5846,6 +5887,14 @@ impl Ctx<'_> {
                 Command::Compiled { engine, win_log2 } => {
                     (ExecTarget::Compiled(engine.clone()), *win_log2)
                 }
+                Command::IrModule {
+                    module,
+                    win_log2,
+                    host_handle,
+                } => (
+                    ExecTarget::IrModule(Arc::clone(module), *host_handle),
+                    *win_log2,
+                ),
                 // No image, so no heap to re-base.
                 Command::Host(run) => return Ok((ExecTarget::Host(Arc::clone(run)), 0)),
             }
@@ -5905,7 +5954,13 @@ impl Ctx<'_> {
             // A host command runs here, to completion, and the process exits with its status: what
             // an image-replace with the command would come to, with no image to replace.
             Ok(Staged::Host(run, argv)) => Err(Trap::Exit(run(&argv, &mut ProcessFiles(self)))),
-            Ok(Staged::Compiled(_)) => Ok(ENOSYS),
+            Ok(Staged::Compiled(_) | Staged::IrModule(_, None)) => Ok(ENOSYS),
+            Ok(Staged::IrModule(_, Some(h))) => {
+                req(temen_interp::ParkEvent::ExecSelf {
+                    cmd: temen_interp::ExecCmd::Granted(h),
+                });
+                Ok(ENOSYS)
+            }
             Ok(Staged::Image(cmd)) => {
                 req(temen_interp::ParkEvent::ExecSelf { cmd });
                 Ok(ENOSYS)
@@ -5989,6 +6044,7 @@ impl Ctx<'_> {
         Ok(match target {
             ExecTarget::Command(h) => Staged::Image(temen_interp::ExecCmd::Granted(h)),
             ExecTarget::Compiled(eng) => Staged::Compiled(eng),
+            ExecTarget::IrModule(m, h) => Staged::IrModule(m, h),
             ExecTarget::Image(bytes) => {
                 self.p.pending_exec_image = Some(bytes);
                 Staged::Image(temen_interp::ExecCmd::Staged)
@@ -6083,7 +6139,14 @@ impl Ctx<'_> {
                 let _ = self.p.deliver_signal(SIGCHLD);
                 Ok(pid as i64)
             }
-            Staged::Compiled(_) => Ok(ENOSYS),
+            Staged::Compiled(_) | Staged::IrModule(_, None) => Ok(ENOSYS),
+            Staged::IrModule(_, Some(h)) => {
+                self.p.pending_spawn = Some(Box::new(child));
+                req(temen_interp::ParkEvent::SpawnSelf {
+                    cmd: temen_interp::ExecCmd::Granted(h),
+                });
+                Ok(ENOSYS)
+            }
             Staged::Image(cmd) => {
                 self.p.pending_spawn = Some(Box::new(child));
                 req(temen_interp::ParkEvent::SpawnSelf { cmd });
@@ -6105,6 +6168,11 @@ impl Ctx<'_> {
                 Command::Module {
                     handle: h,
                     win_log2,
+                } if *h == handle => Some(*win_log2 as i64),
+                Command::IrModule {
+                    host_handle: Some(h),
+                    win_log2,
+                    ..
                 } if *h == handle => Some(*win_log2 as i64),
                 _ => None,
             })

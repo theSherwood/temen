@@ -58,6 +58,8 @@ pub struct RunOutput {
     /// Human-readable refusal notes recorded during the run (e.g. a detached child rejected for an
     /// unsatisfied manifest import).
     pub notes: Vec<String>,
+    /// `(pid, trap)` records for forked twins that ended in a non-`Exit` trap.
+    pub twin_traps: Vec<(i32, Trap)>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1108,6 +1110,27 @@ impl DomainWorld {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((pid, twin));
+    }
+
+    pub(crate) fn collect_twin_traps(&self) -> Vec<(i32, Trap)> {
+        fn walk(world: &DomainWorld, out: &mut Vec<(i32, Trap)>) {
+            let twins: Vec<(i32, Arc<DomainWorld>)> = world
+                .fork_twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for (pid, tw) in twins {
+                if let Some(ContextExit::Trapped(t)) = tw.domain.terminal_exit() {
+                    if !matches!(t, Trap::Exit(_)) {
+                        out.push((pid, t));
+                    }
+                }
+                walk(&tw, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &mut out);
+        out
     }
 
     /// Register a cut-internal `SharedRegion` for durable snapshot capture (`#2533` / `#2628`).
@@ -3181,6 +3204,7 @@ fn step_carrier_once(
                         let reply = crate::powerbox::execute_clone_caller_bytecode(
                             world,
                             &task.exec,
+                            task.tls,
                             server,
                             twin_domain,
                             reply_orig,
@@ -3219,7 +3243,7 @@ fn step_carrier_once(
                         }
                     },
                     CapResult::CloneDomain(plan) => {
-                        let pid_or_err = execute_fork_bytecode(world, &task.exec, plan);
+                        let pid_or_err = execute_fork_bytecode(world, &task.exec, task.tls, plan);
                         task.exec.deliver_results(&[pid_or_err]);
                     }
                     CapResult::SpawnProcess(plan) => {
@@ -3786,7 +3810,7 @@ fn drive_cooperative_ex(
             let mut inbox = runtime.coop_inbox.lock().unwrap_or_else(|e| e.into_inner());
             while let Some(spawn) = inbox.pop_front() {
                 let fuel = spawn.world.make_fuel_cell();
-                let task = CarrierTask::new_root(&spawn.world, spawn.exec);
+                let task = CarrierTask::new_root_with_tls(&spawn.world, spawn.exec, spawn.tls);
                 runnable.push_back(CoopEntry {
                     world: spawn.world,
                     task,
@@ -4732,6 +4756,7 @@ pub(crate) fn spawn_child_domain(
                         .push_back(CoopSpawn {
                             world: child,
                             exec: child_exec,
+                            tls: 0,
                         });
                 }
                 #[cfg(not(target_family = "wasm"))]
@@ -4802,7 +4827,7 @@ pub(crate) fn spawn_process_domain(
                     return;
                 }
             };
-            spawn_forked_bytecode_domain(parent, child, child_exec, lane_guard);
+            spawn_forked_bytecode_domain(parent, child, child_exec, 0, lane_guard);
         }
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         Engine::Cranelift(_) => {
@@ -4823,6 +4848,7 @@ pub(crate) fn spawn_forked_bytecode_domain(
     parent: &Arc<DomainWorld>,
     child: Arc<DomainWorld>,
     child_exec: ExecState,
+    parent_tls: i64,
     lane_guard: Option<LaneGuard>,
 ) {
     match parent.runtime.mode {
@@ -4836,6 +4862,7 @@ pub(crate) fn spawn_forked_bytecode_domain(
                 .push_back(CoopSpawn {
                     world: child,
                     exec: child_exec,
+                    tls: parent_tls,
                 });
         }
         #[cfg(not(target_family = "wasm"))]
@@ -4843,7 +4870,7 @@ pub(crate) fn spawn_forked_bytecode_domain(
             let carrier_guard = parent.enter_spawned_carrier();
             let jh = std::thread::spawn(move || {
                 let _carrier = carrier_guard;
-                let task = CarrierTask::new_root(&child, child_exec);
+                let task = CarrierTask::new_root_with_tls(&child, child_exec, parent_tls);
                 let (exit, _) = drive_parallel_task(&child, CarrierId(0), task, lane_guard);
                 child.finish_domain(exit);
                 child.join_all_os_threads();
@@ -4942,6 +4969,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                 trap_backtrace: Vec::new(),
                 fault_addr: None,
                 notes: Vec::new(),
+                twin_traps: Vec::new(),
             };
         }
     };
@@ -4962,6 +4990,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                 trap_backtrace: Vec::new(),
                 fault_addr: None,
                 notes: world.runtime.take_notes(),
+                twin_traps: Vec::new(),
             };
         }
     };
@@ -4981,6 +5010,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                         trap_backtrace: Vec::new(),
                         fault_addr: None,
                         notes: world.runtime.take_notes(),
+                        twin_traps: Vec::new(),
                     };
                 }
             };
@@ -5041,6 +5071,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
         trap_backtrace: world.take_trap_backtrace(),
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
+        twin_traps: world.collect_twin_traps(),
     }
 }
 
@@ -5765,6 +5796,7 @@ pub(crate) fn run_thawed_entry(
         trap_backtrace: world.take_trap_backtrace(),
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
+        twin_traps: world.collect_twin_traps(),
     })
 }
 
@@ -5813,6 +5845,7 @@ impl DomainSession {
                 trap_backtrace: Vec::new(),
                 fault_addr: None,
                 notes: self.world.runtime.take_notes(),
+                twin_traps: Vec::new(),
             };
         }
 
@@ -5833,6 +5866,7 @@ impl DomainSession {
                     trap_backtrace: Vec::new(),
                     fault_addr: None,
                     notes: self.world.runtime.take_notes(),
+                    twin_traps: Vec::new(),
                 };
             }
         };
@@ -5853,6 +5887,7 @@ impl DomainSession {
                             trap_backtrace: Vec::new(),
                             fault_addr: None,
                             notes: self.world.runtime.take_notes(),
+                            twin_traps: Vec::new(),
                         };
                     }
                 };
@@ -5896,6 +5931,7 @@ impl DomainSession {
             trap_backtrace: self.world.take_trap_backtrace(),
             fault_addr: self.world.take_fault_addr(),
             notes: self.world.runtime.take_notes(),
+            twin_traps: self.world.collect_twin_traps(),
         }
     }
 
@@ -6069,7 +6105,7 @@ impl CoopPump {
                 let mut inbox = runtime.coop_inbox.lock().unwrap_or_else(|e| e.into_inner());
                 while let Some(spawn) = inbox.pop_front() {
                     let fuel = spawn.world.make_fuel_cell();
-                    let task = CarrierTask::new_root(&spawn.world, spawn.exec);
+                    let task = CarrierTask::new_root_with_tls(&spawn.world, spawn.exec, spawn.tls);
                     self.runnable.push_back(CoopEntry {
                         world: spawn.world,
                         task,
@@ -6371,6 +6407,7 @@ impl CoopPump {
             trap_backtrace: self.root_world.take_trap_backtrace(),
             fault_addr: self.root_world.take_fault_addr(),
             notes: self.root_world.runtime.take_notes(),
+            twin_traps: self.root_world.collect_twin_traps(),
         }
     }
 }

@@ -28,15 +28,17 @@ fn instance() -> temen_run::Instance {
 /// storage, no personality `malloc`.
 fn run(inst: &temen_run::Instance, backend: Backend, stdin: &[u8]) -> (Outcome, Vec<u8>, Vec<u8>) {
     let (cap, posix) = temen_run::posix::posix_cap(0, 0, stdin.to_vec());
-    let mut stage = |host: &mut temen_interp::Host| px_bin::stage(host, &posix);
+    px_bin::stage(&posix);
+    let cut_before = temen_run::runtime_cutover_count();
     let out = inst
-        .run_with_caps_and_host(
-            backend,
-            &RunConfig::default(),
-            &[("posix", cap)],
-            Some(&mut stage),
-        )
+        .run_with_caps(backend, &RunConfig::default(), &[("posix", cap)])
         .expect("run");
+    if !matches!(backend, Backend::TreeWalk) {
+        assert!(
+            temen_run::runtime_cutover_count() > cut_before,
+            "posix_cap on {backend:?} must execute natively on temen-runtime"
+        );
+    }
     (out.outcome, out.stdout, posix.stdout())
 }
 

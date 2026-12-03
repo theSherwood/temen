@@ -37,7 +37,7 @@ fn run_on(src: &str, head: bool, backend: Backend, cfg: &RunConfig) -> Outcome {
     };
     let module = parse_module(&text).expect("parse guest");
     let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-    let slot = SharedHostProc::new(move |_| make(), temen_posix::cap_fork_factory(&posix));
+    let slot = SharedHostProc::posix(&posix, make);
     let imports = Imports::new()
         .provide(
             "fork",
@@ -50,17 +50,18 @@ fn run_on(src: &str, head: bool, backend: Backend, cfg: &RunConfig) -> Outcome {
         .provide("exit", HostCap::exit())
         .provide("vm_protect", HostCap::memory(2));
     let inst = instantiate_with_imports(module, imports).expect("instantiate");
-    let p = posix.clone();
-    let mut setup = move |host: &mut temen_interp::Host| {
-        let handle = slot.install(host);
-        let (door, armed) = temen_posix::cap_signal_source(&p);
-        host.set_signal_source(door, armed);
-        let (names, sigs) = temen_posix::cap_vtable();
-        host.set_host_proc_vtable(handle, names, sigs);
-    };
-    inst.run_with_caps_and_host(backend, cfg, &[], Some(&mut setup))
+    let cut_before = temen_run::runtime_cutover_count();
+    let out = inst
+        .run_with_caps(backend, cfg, &[])
         .unwrap_or_else(|e| panic!("{backend:?}: {e}"))
-        .outcome
+        .outcome;
+    if !matches!(backend, Backend::TreeWalk) {
+        assert!(
+            temen_run::runtime_cutover_count() > cut_before,
+            "jit_fork on {backend:?} must execute natively on temen-runtime"
+        );
+    }
+    out
 }
 
 /// Every engine must run `src` to `want`.

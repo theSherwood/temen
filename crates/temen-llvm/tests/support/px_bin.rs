@@ -224,16 +224,12 @@ pub fn programs() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Grant each of [`programs`] on `host` and register it at its path in `posix`.
-pub fn stage(host: &mut temen_interp::Host, posix: &temen_posix::Posix) {
+/// Register each of [`programs`] at its path in `posix` (works natively on `temen-runtime`
+/// Bytecode/JIT as well as on the `TreeWalk` oracle).
+pub fn stage(posix: &temen_posix::Posix) {
     for (path, ir) in programs() {
         let m = temen_text::parse_module(&ir).expect("parse a /bin program");
         temen_verify::verify_module(&m).expect("a /bin program verifies");
-        let wl = m
-            .memory
-            .expect("a /bin program declares its window")
-            .size_log2;
-        let h = host.grant_module(&m);
-        posix.register_executable(path, h, wl);
+        posix.register_executable_module(path, std::sync::Arc::new(m));
     }
 }

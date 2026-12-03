@@ -689,17 +689,13 @@ impl JitCodeCache {
         Ok(JitCodeCache {
             programs: Arc::default(),
             children: temen_jit::ChildCodeCache::kept_in(dir.clone()),
-            runtime: Arc::default(),
+            runtime: Arc::new(temen_runtime::CodeCache::with_disk_dir(dir.clone())),
             dir: Some(dir),
         })
     }
 
     pub(crate) fn runtime_cache(&self) -> &Arc<temen_runtime::CodeCache> {
         &self.runtime
-    }
-
-    pub(crate) fn has_disk_dir(&self) -> bool {
-        self.dir.is_some()
     }
 
     /// How many §14 children it holds a compile of ([`temen_jit::ChildCodeCache::compiled`]).

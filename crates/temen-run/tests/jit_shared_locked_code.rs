@@ -32,7 +32,7 @@ block 0 (v0: i64, v1: i64) {
 fn run(backend: Backend, cfg: &RunConfig) -> Outcome {
     instantiate(parse_module(SPAWNS).expect("parse"))
         .expect("instantiate")
-        .run_with_caps_and_host(backend, cfg, &[], None)
+        .run_with_caps(backend, cfg, &[])
         .unwrap_or_else(|e| panic!("{backend:?}: {e}"))
         .outcome
 }

@@ -1811,8 +1811,9 @@ impl RuntimeDebugSession {
         };
         for sp in spawns {
             self.register_domain_module(&sp.world);
-            self.runnable
-                .push_back(DebugTask::new_root(sp.world, sp.exec));
+            let mut task = DebugTask::new_root(sp.world, sp.exec);
+            task.tls = sp.tls;
+            self.runnable.push_back(task);
         }
 
         // 0b. Re-admit any paused tasks whose domain was unpaused (`#2615`) or ended.
@@ -2932,6 +2933,7 @@ impl RuntimeDebugSession {
                         let reply = crate::powerbox::execute_clone_caller_bytecode(
                             &task.world,
                             &task.exec,
+                            task.tls,
                             server,
                             twin_domain,
                             reply_orig,
@@ -2979,7 +2981,8 @@ impl RuntimeDebugSession {
                     CapResult::CloneDomain(plan) => {
                         self.journal.clear(cur_turn.saturating_add(1));
                         // #2554: live `fork()` through `DomainWorld` — never `Declined`!
-                        let pid_or_err = execute_fork_bytecode(&task.world, &task.exec, plan);
+                        let pid_or_err =
+                            execute_fork_bytecode(&task.world, &task.exec, task.tls, plan);
                         if !self.replaying {
                             self.cap_tape.record(CapTapeRecord {
                                 turn: cur_turn,

@@ -103,9 +103,9 @@ block 0 (v0: i64) {
 fn run_on(backend: Backend, cfg: &RunConfig) -> Outcome {
     let parent = parse_module(PARENT).expect("parse parent");
     let command = parse_module(COMMAND).expect("parse command");
-    let cmd_wl = command.memory.expect("command window").size_log2;
     let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-    let slot = SharedHostProc::new(move |_| make(), temen_posix::cap_fork_factory(&posix));
+    posix.register_executable_module("/bin/c", std::sync::Arc::new(command));
+    let slot = SharedHostProc::posix(&posix, make);
     let cap = |op| HostCap::host_proc_shared(op, &slot);
     let imports = Imports::new()
         .provide("execve", cap(temen_posix::OP_EXECVE))
@@ -113,20 +113,18 @@ fn run_on(backend: Backend, cfg: &RunConfig) -> Outcome {
         .provide("fork", cap(temen_posix::OP_FORK))
         .provide("wait4", cap(temen_posix::OP_WAIT4));
     let inst = instantiate_with_imports(parent, imports).expect("instantiate");
-    let p = posix.clone();
-    let mut setup = move |host: &mut temen_interp::Host| {
-        let handle = slot.install(host);
-        let (door, armed) = temen_posix::cap_signal_source(&p);
-        host.set_signal_source(door, armed);
-        host.push_exec_remap_hook(temen_posix::cap_exec_remap_hook(&p));
-        let (names, sigs) = temen_posix::cap_vtable();
-        host.set_host_proc_vtable(handle, names, sigs);
-        let h = host.grant_module(&command);
-        p.register_executable("/bin/c", h, cmd_wl);
-    };
-    inst.run_with_caps_and_host(backend, cfg, &[], Some(&mut setup))
+    let cut_before = temen_run::runtime_cutover_count();
+    let out = inst
+        .run_with_caps(backend, cfg, &[])
         .unwrap_or_else(|e| panic!("{backend:?}: {e}"))
-        .outcome
+        .outcome;
+    if !matches!(backend, Backend::TreeWalk) {
+        assert!(
+            temen_run::runtime_cutover_count() > cut_before,
+            "jit_shared_code on {backend:?} must execute natively on temen-runtime"
+        );
+    }
+    out
 }
 
 /// How many modules a JIT run under `cfg` compiles.
@@ -156,7 +154,8 @@ fn a_tree_compiles_its_program_once_for_its_twins_and_a_command_once_for_its_exe
     };
     assert_eq!(jit_compiles(&cached), 2, "the first run compiles both");
     assert_eq!(jit_compiles(&cached), 0, "a later run compiles neither");
-    // Code for an unmetered run carries no fuel checks: it is not the metered runs' code.
+    // On `temen-runtime`, `BoundMode::DynamicVmCtx` emits one canonical artifact shared by metered
+    // and unmetered runs alike (fuel lives in `FuelCell`, INVARIANTS #13/#15).
     let unmetered = RunConfig {
         limits: Limits {
             fuel: Some(u64::MAX),
@@ -166,9 +165,8 @@ fn a_tree_compiles_its_program_once_for_its_twins_and_a_command_once_for_its_exe
     };
     assert_eq!(
         jit_compiles(&unmetered),
-        2,
-        "unmetered code is compiled apart"
+        0,
+        "unmetered run reuses the same compiled Cranelift artifacts"
     );
-    assert_eq!(jit_compiles(&unmetered), 0);
-    assert_eq!(cache.compiled(), 4);
+    assert_eq!(cache.compiled(), 2);
 }
