@@ -208,12 +208,9 @@ impl CraneliftBridge {
         if self.world.domain.poll_flags().contains(PollFlags::FREEZE) {
             let _ = self.world.trigger_window_freeze();
         }
-        if !self.fuel_world.draw_fuel(fuel) && self.fuel_world.metered {
-            self.fuel_world
-                .ctl
-                .end(ContextExit::Trapped(Trap::OutOfFuel));
-            return Err(Trap::OutOfFuel);
-        }
+        // Redraw fuel opportunistically on resume; if exhausted (`fuel.remaining == 0`), the next
+        // IR-anchored safepoint triggers `on_fuel_refill` -> `Trap::OutOfFuel` (Invariant #9).
+        let _ = self.fuel_world.draw_fuel(fuel);
         Ok(())
     }
 
@@ -297,13 +294,11 @@ impl CraneliftBridge {
             None => self.world.wait_slot_untimed(slot)?,
         };
         self.reacquire_single_after_park();
-        if !matches!(reason, WakeReason::Paused)
-            && !self.fuel_world.draw_fuel(fuel)
-            && self.fuel_world.metered
-        {
-            let exit = ContextExit::Trapped(Trap::OutOfFuel);
-            self.fuel_world.ctl.end(exit);
-            return Err(Trap::OutOfFuel);
+        if !matches!(reason, WakeReason::Paused) {
+            // Redraw fuel opportunistically on wake; if exhausted (`fuel.remaining == 0`), the
+            // next IR-anchored safepoint triggers `on_fuel_refill` -> `Trap::OutOfFuel`, matching
+            // TreeWalk & Bytecode when a waking parent exits without another safepoint (Invariant #9).
+            let _ = self.fuel_world.draw_fuel(fuel);
         }
         Ok(reason)
     }

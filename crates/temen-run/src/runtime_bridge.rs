@@ -78,8 +78,18 @@ pub(crate) enum RuntimeGrant {
     ModuleLoader,
     /// Pre-verified `Module` capability (`HostCap::module(Arc<Module>)`).
     Module(Arc<Module>),
-    /// Child `Budget` split from root with `mem` byte ceiling (`HostCap::detached_budget`).
-    DetachedBudget { mem: u64 },
+    /// Child 3-dim `Budget` split from root (`HostCap::budget` / `HostCap::detached_budget`).
+    Budget {
+        fuel: Option<u64>,
+        mem: Option<u64>,
+        tasks: Option<u64>,
+    },
+    /// §22 guest-JIT capability grant (`HostCap::jit`).
+    Jit {
+        table_log2: u8,
+        max_units: u32,
+        max_bytes: u64,
+    },
     /// Stateless pure guest offer (`HostCap::offer_func`).
     PureOffer {
         provider: Arc<Module>,
@@ -122,6 +132,8 @@ pub(crate) enum RuntimeGrant {
         posix: temen_posix::Posix,
         terminal: bool,
     },
+    /// Single op binding onto a shared `temen-posix` personality (`SharedHostProc::posix`).
+    PosixOp { posix: temen_posix::Posix, op: u32 },
 }
 
 /// Safe adapter from `temen_kernel::GuestMem` to `temen_interp::GuestMem` for external `HostProc`s
@@ -211,6 +223,38 @@ fn map_interp_trap(t: temen_interp::Trap) -> KernelTrap {
         temen_interp::Trap::ThreadFault => KernelTrap::ThreadFault,
         temen_interp::Trap::Malformed => KernelTrap::Malformed,
     }
+}
+
+fn kernel_to_interp_trap(t: KernelTrap) -> temen_interp::Trap {
+    match t {
+        KernelTrap::OutOfFuel => temen_interp::Trap::OutOfFuel,
+        KernelTrap::DivByZero => temen_interp::Trap::DivByZero,
+        KernelTrap::IntOverflow => temen_interp::Trap::IntOverflow,
+        KernelTrap::MemoryFault => temen_interp::Trap::MemoryFault,
+        KernelTrap::StackOverflow => temen_interp::Trap::StackOverflow,
+        KernelTrap::IndirectCallType => temen_interp::Trap::IndirectCallType,
+        KernelTrap::Unreachable => temen_interp::Trap::Unreachable,
+        KernelTrap::BadConversion => temen_interp::Trap::BadConversion,
+        KernelTrap::CapFault => temen_interp::Trap::CapFault,
+        KernelTrap::Exit(code) => temen_interp::Trap::Exit(code),
+        KernelTrap::FiberFault => temen_interp::Trap::FiberFault,
+        KernelTrap::ThreadFault | KernelTrap::Killed => temen_interp::Trap::ThreadFault,
+        KernelTrap::Malformed => temen_interp::Trap::Malformed,
+    }
+}
+
+fn publish_runtime_twin_traps(traps: &[(i32, KernelTrap)]) {
+    temen_interp::publish_twin_traps(
+        traps
+            .iter()
+            .map(|&(pid, trap)| temen_interp::TwinTrap {
+                task: pid as u64,
+                trap: kernel_to_interp_trap(trap),
+                backtrace: Vec::new(),
+                fault: None,
+            })
+            .collect(),
+    );
 }
 
 /// Thin `CapHandler` wrapping one external `HostProc` callback (`mem_fs`, `host_fs`, `exec`,
@@ -342,13 +386,20 @@ impl PoolGuard {
 /// Whether `limits` uses only the 3-dimension durable budget model (`fuel`, `mem`, `spawn`) +
 /// `deadline` currently enforced natively by `temen-kernel::BudgetTree`.
 fn limits_supported_natively(limits: &Limits) -> bool {
-    limits.channel.is_none() && limits.maps.is_none()
+    limits.maps.is_none()
 }
 
 fn kernel_limits(limits: &Limits) -> KernelLimits {
+    // #3187 Decision 7: BudgetTree is 3-dim (`fuel`, `mem`, `tasks`); `channel` folds into `mem`.
+    let mem = match (limits.mem, limits.channel) {
+        (Some(m), Some(c)) => m.min(c),
+        (Some(m), None) => m,
+        (None, Some(c)) => c,
+        (None, None) => u64::MAX,
+    };
     KernelLimits {
         fuel: limits.fuel(),
-        mem: limits.mem.unwrap_or(u64::MAX),
+        mem,
         tasks: limits.spawn.unwrap_or(u64::MAX),
         lanes: u32::MAX,
     }
@@ -639,15 +690,33 @@ fn wire_host_cap(
             });
             Some(rule)
         }
-        RuntimeGrant::DetachedBudget { mem } => {
+        RuntimeGrant::Budget { fuel, mem, tasks } => {
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
                 kind: GrantKind::BudgetLimits(KernelLimits {
-                    fuel: u64::MAX,
-                    mem: *mem,
-                    tasks: u64::MAX,
+                    fuel: fuel.unwrap_or(u64::MAX),
+                    mem: mem.unwrap_or(u64::MAX),
+                    tasks: tasks.unwrap_or(u64::MAX),
                     lanes: u32::MAX,
                 }),
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: 0,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::Jit {
+            table_log2,
+            max_units,
+            max_bytes,
+        } => {
+            let mut jcfg = temen_runtime::JitGrantConfig::new(*table_log2);
+            jcfg.max_units = *max_units;
+            jcfg.max_blob_bytes = *max_bytes;
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::Jit(jcfg),
             });
             let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
                 grant_name: name.to_string(),
@@ -756,10 +825,14 @@ fn wire_host_cap(
             next_inner_handle,
         )),
         RuntimeGrant::Posix { posix, terminal } => {
-            if posix_attached.is_some() {
-                return None;
+            if let Some((existing, term)) = posix_attached.as_mut() {
+                if !existing.is_same(posix) {
+                    return None;
+                }
+                *term |= *terminal;
+            } else {
+                *posix_attached = Some((posix.clone(), *terminal));
             }
-            *posix_attached = Some((posix.clone(), *terminal));
             if name != "posix" {
                 cfg.grant_aliases
                     .push((name.to_string(), "posix".to_string()));
@@ -770,12 +843,26 @@ fn wire_host_cap(
             });
             Some(rule)
         }
+        RuntimeGrant::PosixOp { posix, op } => {
+            if let Some((existing, _)) = posix_attached.as_ref() {
+                if !existing.is_same(posix) {
+                    return None;
+                }
+            } else {
+                *posix_attached = Some((posix.clone(), false));
+            }
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: "posix".to_string(),
+                op: *op,
+            });
+            Some(rule)
+        }
     }
 }
 
 /// Build a 100% native `temen-runtime` [`RuntimeConfig`] for `inst` (either fixed §3e powerbox or
 /// custom `Imports` registry + `extra_caps`). Returns `None` only when the run uses an unmigrated
-/// legacy feature (`limits.{channel,maps}` or an opaque `HostCap::custom` closure).
+/// legacy feature (`limits.maps` or an opaque `HostCap::custom` closure).
 #[allow(clippy::too_many_arguments)]
 fn build_native_setup(
     backend: Backend,
@@ -972,6 +1059,9 @@ fn build_native_setup(
             posix.enable_terminal_runtime();
         }
         posix.configure_run(&mut cfg);
+        if matches!(backend, Backend::Jit) {
+            cfg.fork_transform = Some(Arc::new(posix_fork_transform));
+        }
     }
 
     Some(NativeRunSetup {
@@ -1028,8 +1118,7 @@ pub(crate) fn run_kernel_native(
 
 /// Execute an `Instance` powerbox entry natively on `temen-runtime` (`Bytecode` Coop/Parallel or
 /// `Cranelift`). Returns `None` only if the run requires an unmigrated legacy feature (e.g.
-/// `Backend::TreeWalk`, `mem_hooks`, durable `Host`, `limits.{channel,maps}`, or opaque
-/// `HostCap::custom`).
+/// `Backend::TreeWalk`, `limits.maps`, or opaque `HostCap::custom`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_run_instance_native(
     backend: Backend,
@@ -1058,12 +1147,7 @@ pub(crate) fn try_run_instance_native_with_stdio(
     parallel: bool,
     live_stdio: bool,
 ) -> Option<Result<Run, String>> {
-    if matches!(backend, Backend::TreeWalk)
-        || config
-            .jit_code
-            .as_ref()
-            .is_some_and(crate::JitCodeCache::has_disk_dir)
-    {
+    if matches!(backend, Backend::TreeWalk) {
         return None;
     }
     let code_cache = config
@@ -1071,7 +1155,6 @@ pub(crate) fn try_run_instance_native_with_stdio(
         .as_ref()
         .map(crate::JitCodeCache::runtime_cache);
     let try_build = |b: Backend| {
-        let engine = compile_for_backend(b, module, code_cache)?;
         let setup = build_native_setup(
             b,
             inst,
@@ -1083,6 +1166,10 @@ pub(crate) fn try_run_instance_native_with_stdio(
             parallel,
             code_cache,
         )?;
+        let engine = match setup.cfg.fork_transform.as_ref() {
+            Some(tf) => compile_for_backend_with_fork(b, module, code_cache, tf)?,
+            None => compile_for_backend(b, module, code_cache)?,
+        };
         Some((engine, setup))
     };
     let (engine, setup) = match backend {
@@ -1108,7 +1195,9 @@ pub(crate) fn try_run_instance_native_with_stdio(
     };
     note_cutover();
     let has_deadline = config.limits.deadline.is_some_and(|d| !d.is_zero());
-    let out = runtime_run(engine, 0, &[], setup.cfg);
+    let entry_func = engine.fork_entry().unwrap_or(0);
+    let out = runtime_run(engine, entry_func, &[], setup.cfg);
+    publish_runtime_twin_traps(&out.twin_traps);
     let window_refused = is_window_refused(module, &out);
     let (stdout, stderr) = setup.outputs.drain_outputs();
     let results = &module.funcs[0].results;
@@ -1202,19 +1291,13 @@ impl RuntimeSession {
         config: &RunConfig,
         entry_sp: u64,
     ) -> Option<Result<Box<Self>, String>> {
-        if matches!(backend, Backend::TreeWalk)
-            || config
-                .jit_code
-                .as_ref()
-                .is_some_and(crate::JitCodeCache::has_disk_dir)
-        {
+        if matches!(backend, Backend::TreeWalk) {
             return None;
         }
         let code_cache = config
             .jit_code
             .as_ref()
             .map(crate::JitCodeCache::runtime_cache);
-        let engine = compile_for_backend(backend, module, code_cache)?;
         let setup = build_native_setup(
             backend,
             inst,
@@ -1226,12 +1309,17 @@ impl RuntimeSession {
             matches!(backend, Backend::Jit),
             code_cache,
         )?;
+        let engine = match setup.cfg.fork_transform.as_ref() {
+            Some(tf) => compile_for_backend_with_fork(backend, module, code_cache, tf)?,
+            None => compile_for_backend(backend, module, code_cache)?,
+        };
         let pool = match PoolGuard::acquire(module) {
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
         };
         note_cutover();
         let has_deadline = config.limits.deadline.is_some_and(|d| !d.is_zero());
+        let entry_func = engine.fork_entry().unwrap_or(0);
         let mut session = match DomainSession::new(engine, setup.cfg) {
             Ok(s) => s,
             Err(KernelTrap::MemoryFault) if module.memory.is_some() => {
@@ -1239,7 +1327,7 @@ impl RuntimeSession {
             }
             Err(t) => return Some(Err(format!("guest trapped ({t:?}) — detect-and-kill (§5)"))),
         };
-        let out = session.call_func(0, &[]);
+        let out = session.call_func(entry_func, &[]);
         let window_refused = is_window_refused(module, &out);
         if let Err(e) = outcome_from_runtime(
             &module.funcs[0].results,
@@ -1330,6 +1418,7 @@ fn posix_fork_transform(m: &Module) -> Option<(Module, u32)> {
         .enumerate()
         .filter_map(|(idx, im)| {
             temen_posix::resolve_import(&im.name)
+                .or_else(|| temen_posix::resolve(&im.name))
                 .is_some_and(|c| c.op == temen_posix::OP_FORK)
                 .then_some(idx as u32)
         })
@@ -1397,9 +1486,7 @@ pub(crate) fn run_nim_noc_native(
     jit_code: Option<&crate::JitCodeCache>,
     cpus: Option<usize>,
 ) -> Option<Result<Outcome, String>> {
-    if matches!(backend, Backend::TreeWalk)
-        || jit_code.is_some_and(crate::JitCodeCache::has_disk_dir)
-    {
+    if matches!(backend, Backend::TreeWalk) {
         return None;
     }
     let code_cache = jit_code.map(crate::JitCodeCache::runtime_cache);
@@ -1485,6 +1572,7 @@ pub(crate) fn run_nim_noc_native(
     note_cutover();
     let entry_func = engine.fork_entry().unwrap_or(0);
     let out = runtime_run(engine, entry_func, &[], cfg);
+    publish_runtime_twin_traps(&out.twin_traps);
     let window_refused = is_window_refused(module, &out);
     Some(outcome_from_runtime(
         &module.funcs[0].results,

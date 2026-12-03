@@ -194,6 +194,9 @@ pub enum ExecImageSource {
     EncodedBytes(Arc<[u8]>),
     /// Pre-compiled [`Engine`] supplied directly by the personality / embedder.
     Compiled(Engine),
+    /// Host-registered IR [`Module`] compiled on demand into the runtime's [`CodeCache`] (matching
+    /// the calling domain's backend flavor and `fork_transform`, without requiring `ModuleLoader`).
+    Module(Arc<Module>),
 }
 
 /// Callback invoked once on transactional image replacement commit with `(old_handle, new_handle)`
@@ -540,12 +543,26 @@ pub fn compile_cranelift_with_opts(
     demand_paged: bool,
     fork_entry: Option<u32>,
 ) -> Result<Engine, BuildError> {
+    compile_cranelift_with_opts_cached(module, mode, demand_paged, fork_entry, None)
+}
+
+/// Like [`compile_cranelift_with_opts`], additionally consulting an on-disk [`temen_jit::CodeDir`]
+/// (temen#2452) to replay validated machine code across processes.
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub fn compile_cranelift_with_opts_cached(
+    module: &Module,
+    mode: temen_jit::kernel_engine::BoundMode,
+    demand_paged: bool,
+    fork_entry: Option<u32>,
+    code_dir: Option<&temen_jit::CodeDir>,
+) -> Result<Engine, BuildError> {
     verify_module(module).map_err(BuildError::Verify)?;
-    let mut compiled = temen_jit::kernel_engine::compile_kernel_module_opts(
+    let mut compiled = temen_jit::kernel_engine::compile_kernel_module_cached(
         module,
         mode,
         demand_paged,
         fork_entry,
+        code_dir,
     )
     .map_err(BuildError::Cranelift)?;
     if module.memory.and_then(|mc| mc.shadow).is_some() {
@@ -585,12 +602,26 @@ type CodeCacheSlot = Arc<std::sync::Mutex<Option<Engine>>>;
 #[derive(Clone, Default)]
 pub struct CodeCache {
     slots: Arc<std::sync::Mutex<std::collections::HashMap<CodeCacheKey, CodeCacheSlot>>>,
+    disk_replays: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    disk_dir: Option<temen_jit::CodeDir>,
 }
 
 impl CodeCache {
     /// Create an empty [`CodeCache`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a [`CodeCache`] backed by an on-disk [`temen_jit::CodeDir`] (temen#2452) so
+    /// validated Cranelift machine code replays across processes with zero recompilation.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn with_disk_dir(dir: temen_jit::CodeDir) -> Self {
+        Self {
+            slots: Arc::default(),
+            disk_replays: Arc::default(),
+            disk_dir: Some(dir),
+        }
     }
 
     /// Number of finalized compiled modules currently held in this cache (in-flight compiles are
@@ -602,6 +633,12 @@ impl CodeCache {
             .values()
             .filter(|slot| slot.try_lock().is_ok_and(|g| g.is_some()))
             .count()
+    }
+
+    /// Number of Cranelift modules loaded into this cache by replaying validated machine code from
+    /// an on-disk [`temen_jit::CodeDir`] rather than compiling via Cranelift.
+    pub fn disk_replays(&self) -> u64 {
+        self.disk_replays.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn get_or_compile(
@@ -623,6 +660,13 @@ impl CodeCache {
             return Ok(eng.clone());
         }
         let eng = compile()?;
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let Engine::Cranelift(ref m) = eng {
+            if m.replayed_from_disk {
+                self.disk_replays
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         *guard = Some(eng.clone());
         Ok(eng)
     }
@@ -655,7 +699,15 @@ impl CodeCache {
                 demand_paged: false,
                 fork_auto: false,
             },
-            || compile_cranelift_with_mode(module, mode),
+            || {
+                compile_cranelift_with_opts_cached(
+                    module,
+                    mode,
+                    false,
+                    None,
+                    self.disk_dir.as_ref(),
+                )
+            },
         )
     }
 
@@ -673,7 +725,7 @@ impl CodeCache {
                 demand_paged: true,
                 fork_auto: false,
             },
-            || compile_cranelift_with_opts(module, mode, true, None),
+            || compile_cranelift_with_opts_cached(module, mode, true, None, self.disk_dir.as_ref()),
         )
     }
 
@@ -694,8 +746,20 @@ impl CodeCache {
                 fork_auto: true,
             },
             || match transform(module) {
-                Some((inst, entry)) => compile_cranelift_with_opts(&inst, mode, false, Some(entry)),
-                None => compile_cranelift_with_mode(module, mode),
+                Some((inst, entry)) => compile_cranelift_with_opts_cached(
+                    &inst,
+                    mode,
+                    false,
+                    Some(entry),
+                    self.disk_dir.as_ref(),
+                ),
+                None => compile_cranelift_with_opts_cached(
+                    module,
+                    mode,
+                    false,
+                    None,
+                    self.disk_dir.as_ref(),
+                ),
             },
         )
     }

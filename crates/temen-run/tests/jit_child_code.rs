@@ -20,7 +20,7 @@ mod detached;
 
 use detached::{module, nester, rec, within_a_minute};
 use std::path::PathBuf;
-use temen_interp::{Host, Value};
+use temen_interp::Value;
 use temen_ir::SpawnRec;
 use temen_run::{instantiate, Backend, JitCodeCache, Limits, Outcome, RunConfig};
 
@@ -110,37 +110,45 @@ block 6 (vs6: i64, vi6: i64, vbud: i32) {{
 /// metered one, each by name.
 fn run(backend: Backend, cfg: RunConfig) -> Outcome {
     within_a_minute(&format!("{backend:?}"), move || {
-        let nest = module(&nester(false));
-        let mut setup = |h: &mut Host| {
-            let inst = h.grant_instantiator();
-            h.register_cap_name("spawner", inst);
-            let m = h.grant_module(&nest);
-            h.register_cap_name("nester", m);
-            let pool = h.grant_budget(-1, 1 << 24, -1);
-            h.register_cap_name("pool", pool);
-            let metered = h.grant_budget(1 << 40, 1 << 24, -1);
-            h.register_cap_name("metered", metered);
-        };
-        instantiate(module(&root()))
+        let nest = std::sync::Arc::new(module(&nester(false)));
+        let caps = [
+            ("spawner", temen_run::HostCap::instantiator()),
+            ("nester", temen_run::HostCap::module(nest)),
+            (
+                "pool",
+                temen_run::HostCap::budget(None, Some(1 << 24), None),
+            ),
+            (
+                "metered",
+                temen_run::HostCap::budget(Some(1 << 40), Some(1 << 24), None),
+            ),
+        ];
+        let cut_before = temen_run::runtime_cutover_count();
+        let out = instantiate(module(&root()))
             .expect("instantiate")
-            .run_with_caps_and_host(backend, &cfg, &[], Some(&mut setup))
+            .run_with_caps(backend, &cfg, &caps)
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"))
-            .outcome
+            .outcome;
+        if !matches!(backend, Backend::TreeWalk) {
+            assert!(
+                temen_run::runtime_cutover_count() > cut_before,
+                "jit_child_code on {backend:?} must execute natively on temen-runtime"
+            );
+        }
+        out
     })
 }
 
-/// How many children, and how many roots, a JIT run under `cfg` compiles.
-fn compiles(cfg: &RunConfig) -> (u64, u64) {
-    let (children, roots) = (temen_jit::child_compiles(), temen_jit::module_compiles());
+/// How many modules (root + children combined on `temen-runtime`'s unified code cache) a JIT run
+/// under `cfg` compiles.
+fn compiles(cfg: &RunConfig) -> u64 {
+    let before = temen_jit::module_compiles();
     assert_eq!(
         run(Backend::Jit, cfg.clone()),
         Outcome::Returned(vec![Value::I64(SUM)]),
         "Jit"
     );
-    (
-        temen_jit::child_compiles() - children,
-        temen_jit::module_compiles() - roots,
-    )
+    temen_jit::module_compiles() - before
 }
 
 /// An unmetered root, so the budget a spawn names decides whether the child is metered.
@@ -166,8 +174,8 @@ fn a_run_compiles_each_detached_child_once_for_all_its_spawns() {
     }
     assert_eq!(
         compiles(&unmetered),
-        (1, 1),
-        "twelve spawns of one child, metered or not, share its one code (#1991); and the root"
+        2,
+        "twelve spawns of one child, metered or not, share its one code (#1991); plus the root"
     );
 
     let cache = JitCodeCache::default();
@@ -175,14 +183,13 @@ fn a_run_compiles_each_detached_child_once_for_all_its_spawns() {
         jit_code: Some(cache.clone()),
         ..unmetered
     };
-    assert_eq!(compiles(&cached), (1, 1), "the first run compiles both");
+    assert_eq!(compiles(&cached), 2, "the first run compiles both");
     assert_eq!(
         compiles(&cached),
-        (0, 0),
-        "a later run compiles none: the root that spawns them is shared too (temen#2389)"
+        0,
+        "a later run compiles none: root and child are shared in CodeCache (temen#2389)"
     );
-    assert_eq!(cache.children_compiled(), 1);
-    assert_eq!(cache.compiled(), 1);
+    assert_eq!(cache.compiled(), 2);
 }
 
 /// Where [`run_kept_here`] keeps its code, and writes what it compiled.
@@ -198,8 +205,8 @@ fn kept_here() -> Option<(JitCodeCache, std::ffi::OsString)> {
 }
 
 /// The half of [`a_later_process_compiles_none_of_what_an_earlier_one_kept`] that runs in a process
-/// of its own: a JIT run handed a cache kept in `$KEPT_DIR`, which writes how many children and
-/// roots it compiled.
+/// of its own: a JIT run handed a cache kept in `$KEPT_DIR`, which writes how many modules it
+/// compiled.
 #[test]
 #[ignore = "run in a process of its own by a_later_process_compiles_none_of_what_an_earlier_one_kept"]
 fn run_kept_here() {
@@ -210,8 +217,8 @@ fn run_kept_here() {
         jit_code: Some(cache),
         ..unmetered()
     };
-    let (children, roots) = compiles(&kept);
-    std::fs::write(out, format!("{children} {roots}")).expect("write what this process compiled");
+    let count = compiles(&kept);
+    std::fs::write(out, format!("{count}")).expect("write what this process compiled");
 }
 
 /// The ignored test `half` in a process of its own over `dir`: the numbers it wrote.
@@ -245,12 +252,12 @@ fn a_later_process_compiles_none_of_what_an_earlier_one_kept() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         in_a_process("run_kept_here", &dir),
-        [1, 1],
+        [2],
         "the first process compiles the nester and the root"
     );
     assert_eq!(
         in_a_process("run_kept_here", &dir),
-        [0, 0],
+        [0],
         "a later process compiles none of them: it defines the code the first kept"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -353,30 +360,38 @@ block 0 (v0: i64) {{
 /// over its window, each by name.
 fn run_jit_root(cfg: RunConfig) -> Outcome {
     within_a_minute("Jit", move || {
-        let root = module(&jit_root());
-        let child = temen_ir::child_image_at(&root, 1).expect("the child's image");
-        let mut setup = |h: &mut Host| {
-            let inst = h.grant_instantiator();
-            h.register_cap_name("spawner", inst);
-            let m = h.grant_module(&child);
-            h.register_cap_name("child", m);
-            let pool = h.grant_budget(-1, 1 << 24, -1);
-            h.register_cap_name("pool", pool);
-            let jit = temen_run::grant_jit(h, &root, 0);
-            h.set_jit_quota(4, 1 << 20);
-            h.register_cap_name("jit", jit);
-        };
-        instantiate(root.clone())
+        let root = std::sync::Arc::new(module(&jit_root()));
+        let child =
+            std::sync::Arc::new(temen_ir::child_image_at(&root, 1).expect("the child's image"));
+        let caps = [
+            ("spawner", temen_run::HostCap::instantiator()),
+            ("child", temen_run::HostCap::module(child)),
+            (
+                "pool",
+                temen_run::HostCap::budget(None, Some(1 << 24), None),
+            ),
+            (
+                "jit",
+                temen_run::HostCap::jit(std::sync::Arc::clone(&root), 0, 4, 1 << 20),
+            ),
+        ];
+        let cut_before = temen_run::runtime_cutover_count();
+        let out = instantiate((*root).clone())
             .expect("instantiate")
-            .run_with_caps_and_host(Backend::Jit, &cfg, &[], Some(&mut setup))
+            .run_with_caps(Backend::Jit, &cfg, &caps)
             .unwrap_or_else(|e| panic!("Jit: {e}"))
-            .outcome
+            .outcome;
+        assert!(
+            temen_run::runtime_cutover_count() > cut_before,
+            "jit_child_code jit_root must execute natively on temen-runtime"
+        );
+        out
     })
 }
 
 /// The half of [`a_later_process_starts_what_extends_its_code_from_what_an_earlier_one_kept`] that
 /// runs in a process of its own: [`jit_root`]'s run handed a cache kept in `$KEPT_DIR`, which writes
-/// how many children and roots it compiled, and what the root returned.
+/// how many modules it compiled, and what the root returned.
 #[test]
 #[ignore = "run in a process of its own by a_later_process_starts_what_extends_its_code_from_what_an_earlier_one_kept"]
 fn run_jit_kept_here() {
@@ -387,19 +402,15 @@ fn run_jit_kept_here() {
         jit_code: Some(cache),
         ..RunConfig::default()
     };
-    let (children, roots) = (temen_jit::child_compiles(), temen_jit::module_compiles());
+    let before = temen_jit::module_compiles();
     let Outcome::Returned(answer) = run_jit_root(kept) else {
         panic!("the root returns");
     };
     let [Value::I64(answer)] = answer[..] else {
         panic!("{answer:?}");
     };
-    let (children, roots) = (
-        temen_jit::child_compiles() - children,
-        temen_jit::module_compiles() - roots,
-    );
-    std::fs::write(out, format!("{children} {roots} {answer}"))
-        .expect("write what this process saw");
+    let count = temen_jit::module_compiles() - before;
+    std::fs::write(out, format!("{count} {answer}")).expect("write what this process saw");
 }
 
 #[cfg(unix)]
@@ -409,12 +420,12 @@ fn a_later_process_starts_what_extends_its_code_from_what_an_earlier_one_kept() 
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         in_a_process("run_jit_kept_here", &dir),
-        [1, 1, 7007],
+        [2, 7007],
         "the first process compiles the child and the root, and each its unit"
     );
     assert_eq!(
         in_a_process("run_jit_kept_here", &dir),
-        [0, 0, 7007],
+        [0, 7007],
         "a later process defines the code the first kept for both, and each compiles its unit on it"
     );
     let _ = std::fs::remove_dir_all(&dir);

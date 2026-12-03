@@ -64,6 +64,7 @@ fn posix_cap_inner(
         h.push_exec_remap_hook(temen_posix::cap_exec_remap_hook(&p));
         let (names, sigs) = temen_posix::cap_vtable();
         h.set_host_proc_vtable(handle, names, sigs);
+        p.grant_registered_modules(h);
         if terminal {
             p.enable_terminal(h);
             // #1122 — a terminal grant means an interactive embedder: let the cooperative

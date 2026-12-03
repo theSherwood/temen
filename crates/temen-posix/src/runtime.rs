@@ -255,11 +255,42 @@ impl LifecycleHooks for PosixHooks {
 pub struct PosixCapHandler {
     world: Arc<Mutex<World>>,
     proc_: Arc<Mutex<Proc>>,
+    /// Parent router fallback (e.g. `StdPowerbox` for `exit`/`stdout`/`stdin`/`clock`, `fs`,
+    /// `net`) carried into forked twins and `pspawn` children so non-POSIX host capabilities keep
+    /// working across process boundaries.
+    fallback: Option<Arc<dyn CapHandler>>,
 }
 
 impl PosixCapHandler {
     fn new(world: Arc<Mutex<World>>, proc_: Arc<Mutex<Proc>>) -> Arc<PosixCapHandler> {
-        Arc::new(PosixCapHandler { world, proc_ })
+        Self::with_fallback(world, proc_, None)
+    }
+
+    fn with_fallback(
+        world: Arc<Mutex<World>>,
+        proc_: Arc<Mutex<Proc>>,
+        fallback: Option<Arc<dyn CapHandler>>,
+    ) -> Arc<PosixCapHandler> {
+        Arc::new(PosixCapHandler {
+            world,
+            proc_,
+            fallback,
+        })
+    }
+}
+
+fn wrap_with_fallback(
+    handler: Arc<PosixCapHandler>,
+    fallback: Option<Arc<dyn CapHandler>>,
+) -> Arc<dyn CapHandler> {
+    match fallback {
+        Some(fb) => {
+            let mut router = temen_runtime::CapRouter::new();
+            router.route_handle(cap_id::HOST_PROC, 0, handler);
+            router.with_fallback(fb);
+            Arc::new(router)
+        }
+        None => handler,
     }
 }
 
@@ -314,7 +345,11 @@ fn has_matching_waitpid_event(w: &World, self_pid: i32, pid_filter: i64, opts: i
     false
 }
 
-fn make_rt_fork_factory(world: Arc<Mutex<World>>, parent: Arc<Mutex<Proc>>) -> TwinFactory {
+fn make_rt_fork_factory(
+    world: Arc<Mutex<World>>,
+    parent: Arc<Mutex<Proc>>,
+    fallback: Option<Arc<dyn CapHandler>>,
+) -> TwinFactory {
     Box::new(
         move |pid: i32, _dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
             let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
@@ -330,7 +365,9 @@ fn make_rt_fork_factory(world: Arc<Mutex<World>>, parent: Arc<Mutex<Proc>>) -> T
             drop(w);
 
             let hooks = PosixHooks::new(Arc::clone(&world), Arc::clone(&child_arc), pid);
-            let caps = PosixCapHandler::new(Arc::clone(&world), child_arc);
+            let posix_caps =
+                PosixCapHandler::with_fallback(Arc::clone(&world), child_arc, fallback.clone());
+            let caps = wrap_with_fallback(posix_caps, fallback.clone());
             let abandon_world = Arc::clone(&world);
             let abandon: Box<dyn FnOnce() + Send> = Box::new(move || {
                 abandon_world
@@ -365,6 +402,7 @@ fn staged_to_exec_source(staged: Staged, proc_: &mut Proc) -> Result<PreparedExe
             ExecImageSource::EncodedBytes(bytes)
         }
         Staged::Compiled(eng) => ExecImageSource::Compiled(eng),
+        Staged::IrModule(m, _) => ExecImageSource::Module(m),
         other @ Staged::Host(_, _) => return Err(other),
     };
     let (args_blob, new_argv) = proc_.pending_exec.take().unwrap_or_default();
@@ -434,6 +472,7 @@ impl CapHandler for PosixCapHandler {
                             fork_factory: make_rt_fork_factory(
                                 Arc::clone(&self.world),
                                 Arc::clone(&self.proc_),
+                                self.fallback.clone(),
                             ),
                             child_pid: None,
                         })
@@ -741,6 +780,7 @@ impl PosixCapHandler {
         let minted_slot: Arc<Mutex<Option<Arc<Mutex<Proc>>>>> = Arc::new(Mutex::new(None));
         let world_for_factory = Arc::clone(&self.world);
         let minted_for_factory = Arc::clone(&minted_slot);
+        let fallback_for_factory = self.fallback.clone();
         let fork_factory: TwinFactory = Box::new(
             move |pid: i32, _dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
                 let mut child = staged_child
@@ -762,7 +802,12 @@ impl PosixCapHandler {
                     Some(Arc::clone(&child_arc));
                 let hooks =
                     PosixHooks::new(Arc::clone(&world_for_factory), Arc::clone(&child_arc), pid);
-                let caps = PosixCapHandler::new(Arc::clone(&world_for_factory), child_arc);
+                let posix_caps = PosixCapHandler::with_fallback(
+                    Arc::clone(&world_for_factory),
+                    child_arc,
+                    fallback_for_factory.clone(),
+                );
+                let caps = wrap_with_fallback(posix_caps, fallback_for_factory.clone());
                 let abandon_world = Arc::clone(&world_for_factory);
                 let abandon: Box<dyn FnOnce() + Send> = Box::new(move || {
                     abandon_world
@@ -839,6 +884,23 @@ impl Posix {
         w.register_executable(&file, Command::Compiled { engine, win_log2 });
     }
 
+    /// Register an IR [`temen_ir::Module`] at `path` as an executable for `temen-runtime` `execve`
+    /// and `pspawn`, compiled on demand into the run's `CodeCache` matching the caller's backend
+    /// flavor and `fork_transform`.
+    pub fn register_executable_module(&self, path: &str, module: Arc<temen_ir::Module>) {
+        let win_log2 = module.memory.map_or(0, |m| m.size_log2);
+        let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+        let file = rooted(path);
+        w.register_executable(
+            &file,
+            Command::IrModule {
+                module,
+                win_log2,
+                host_handle: None,
+            },
+        );
+    }
+
     /// Build the root process's 4-hook [`PosixHooks`] for `temen-runtime`.
     pub fn runtime_hooks(&self) -> Arc<PosixHooks> {
         PosixHooks::new(Arc::clone(&self.world), Arc::clone(&self.root), 1)
@@ -856,10 +918,12 @@ impl Posix {
     pub fn configure_run(&self, cfg: &mut RunConfig) {
         cfg.hooks = self.runtime_hooks();
         let prev_caps = Arc::clone(&cfg.caps);
-        let mut router = temen_runtime::CapRouter::new();
-        router.route_handle(cap_id::HOST_PROC, 0, self.runtime_cap_handler());
-        router.with_fallback(prev_caps);
-        cfg.caps = Arc::new(router);
+        let posix_caps = PosixCapHandler::with_fallback(
+            Arc::clone(&self.world),
+            Arc::clone(&self.root),
+            Some(Arc::clone(&prev_caps)),
+        );
+        cfg.caps = wrap_with_fallback(posix_caps, Some(prev_caps));
         let vtable = Arc::new(px_vtable());
         cfg.initial_grants.push(InitialGrant {
             name: "posix".to_string(),

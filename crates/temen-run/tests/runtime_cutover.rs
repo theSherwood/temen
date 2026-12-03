@@ -1244,3 +1244,149 @@ block 0 (vaddr: i64) {
         );
     }
 }
+
+#[test]
+fn stage3b5_code_dir_channel_budget_jit_and_posix_execute_on_temen_runtime() {
+    // 1. `limits.channel` folds into `temen-kernel`'s 3-dimension `mem` budget instead of falling
+    //    back to the legacy host path.
+    let m_add = parse_module(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  va = i64.const 19
+  vb = i64.const 23
+  vc = i64.add va vb
+  return vc
+}
+}
+"#,
+    )
+    .expect("parse add");
+    let inst_add = instantiate(m_add.clone()).expect("inst add");
+    let chan_cfg = RunConfig {
+        limits: Limits {
+            channel: Some(1 << 20),
+            ..Limits::default()
+        },
+        ..RunConfig::default()
+    };
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let cut_before = runtime_cutover_count();
+        let r = inst_add
+            .run_with_caps(backend, &chan_cfg, &[])
+            .unwrap_or_else(|e| panic!("limits.channel on {backend:?}: {e}"));
+        assert_eq!(
+            r.outcome,
+            Outcome::Returned(vec![Value::I64(42)]),
+            "{backend:?}"
+        );
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "limits.channel on {backend:?} must execute natively on temen-runtime"
+        );
+    }
+
+    // 2. `JitCodeCache::kept_in(dir)` replays validated `kernel_engine` machine code from disk
+    //    across fresh caches on `temen-runtime` (zero Cranelift guest compiles on warm hit).
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "temen-stage3b5-codedir-{}-{}",
+            std::process::id(),
+            runtime_cutover_count()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cold_cache = temen_run::JitCodeCache::kept_in(&dir).expect("open cold CodeDir");
+        let cold_cfg = RunConfig {
+            jit_code: Some(cold_cache.clone()),
+            ..RunConfig::default()
+        };
+        let cut_before = runtime_cutover_count();
+        let r1 = inst_add
+            .run_with_caps(Backend::Jit, &cold_cfg, &[])
+            .expect("cold CodeDir run");
+        assert_eq!(r1.outcome, Outcome::Returned(vec![Value::I64(42)]));
+        assert!(runtime_cutover_count() > cut_before);
+        assert_eq!(
+            cold_cache.disk_replays(),
+            0,
+            "cold CodeDir run must compile fresh and populate disk cache"
+        );
+
+        // Second completely fresh in-memory cache over the same on-disk `CodeDir`: validates and
+        // replays the persisted machine code without invoking Cranelift guest codegen.
+        let warm_cache = temen_run::JitCodeCache::kept_in(&dir).expect("open warm CodeDir");
+        let warm_cfg = RunConfig {
+            jit_code: Some(warm_cache.clone()),
+            ..RunConfig::default()
+        };
+        let cut_before = runtime_cutover_count();
+        let r2 = inst_add
+            .run_with_caps(Backend::Jit, &warm_cfg, &[])
+            .expect("warm CodeDir replay run");
+        assert_eq!(r2.outcome, Outcome::Returned(vec![Value::I64(42)]));
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "CodeDir warm replay must execute natively on temen-runtime"
+        );
+        assert_eq!(
+            warm_cache.disk_replays(),
+            1,
+            "warm CodeDir replay must load validated bytes from disk without compiling"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. `HostCap::budget` + `HostCap::jit` execute natively on `temen-runtime` across Bytecode
+    //    and Jit without falling back to `temen_interp::Host`.
+    let m_caps = parse_module(
+        r#"
+memory 16
+data 32768 "budget"
+data 32784 "jit"
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 32768
+  vl = i64.const 6
+  vb = self.resolve vp vl
+  vdim = i64.const 1
+  vmem = call.cap 14 1 (i64) -> (i64) vb (vdim)
+  vjp = i64.const 32784
+  vjl = i64.const 3
+  vj = self.resolve vjp vjl
+  vz = i32.const 0
+  vok = i32.ge_s vj vz
+  vok64 = i64.extend_i32_u vok
+  vout = i64.add vmem vok64
+  return vout
+}
+}
+"#,
+    )
+    .expect("parse budget+jit module");
+    let jit_cap = HostCap::jit(Arc::new(m_caps.clone()), 4, 8, 1 << 20);
+    let inst_caps = instantiate(m_caps).expect("inst budget+jit");
+    let caps = [
+        (
+            "budget",
+            HostCap::budget(Some(100_000), Some(1 << 20), Some(4)),
+        ),
+        ("jit", jit_cap),
+    ];
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let cut_before = runtime_cutover_count();
+        let r = inst_caps
+            .run_with_caps(backend, &RunConfig::default(), &caps)
+            .unwrap_or_else(|e| panic!("HostCap::budget+jit on {backend:?}: {e}"));
+        assert_eq!(
+            r.outcome,
+            Outcome::Returned(vec![Value::I64((1 << 20) + 1)]),
+            "{backend:?}"
+        );
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "HostCap::budget+jit on {backend:?} must execute natively on temen-runtime"
+        );
+    }
+}

@@ -6631,7 +6631,7 @@ pub fn run_powerbox_with_host(
 /// Interactive variant of [`run_powerbox_cfg`] for `temen-run --interactive`: wires host stdin
 /// (one line at a time) and a flushing stdout tee directly onto `temen-runtime`'s [`StdPowerbox`],
 /// falling back to [`run_powerbox_with_host`] only if the module requires an unmigrated legacy
-/// feature (e.g. durable shadow memory or `limits.{channel,maps}`).
+/// feature (e.g. `limits.maps`).
 pub fn run_powerbox_interactive(
     module: &Module,
     args: &[&[u8]],
@@ -8441,6 +8441,10 @@ pub struct SharedHostProc {
     /// `(domain_id, handle)` per `Host` this slot has been granted on. A `Vec` because the count is
     /// one or two (interp, JIT) for the life of an `Imports`, and a linear scan says so.
     granted: Arc<Mutex<Vec<(u64, i32)>>>,
+    /// When constructed via [`SharedHostProc::posix`], carries the shared [`temen_posix::Posix`]
+    /// so `HostCap::host_proc_shared` routes natively onto `temen-runtime`'s `PosixCapHandler` and
+    /// Cranelift `TransformOpts::fork` auto-instrumentation.
+    posix: Option<temen_posix::Posix>,
 }
 
 impl SharedHostProc {
@@ -8460,6 +8464,23 @@ impl SharedHostProc {
             make: Arc::new(make),
             fork,
             granted: Arc::new(Mutex::new(Vec::new())),
+            posix: None,
+        }
+    }
+
+    /// A [`SharedHostProc`] backed by a [`temen_posix::Posix`] personality: installs signal doors,
+    /// exec-remap hook, and op vtable on `Backend::TreeWalk` and routes natively onto
+    /// `temen-runtime`'s `PosixCapHandler` (including Cranelift `fork()` auto-instrumentation) on
+    /// `Backend::Bytecode` and `Backend::Jit`.
+    pub fn posix(
+        posix: &temen_posix::Posix,
+        make: impl Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            make: Arc::new(move |_| make()),
+            fork: temen_posix::cap_fork_factory(posix),
+            granted: Arc::new(Mutex::new(Vec::new())),
+            posix: Some(posix.clone()),
         }
     }
 
@@ -8474,10 +8495,21 @@ impl SharedHostProc {
         if let Some((_, h)) = g.iter().find(|(d, _)| *d == dom) {
             return *h;
         }
+        if let Some(ref p) = self.posix {
+            p.bind(&host.own_node());
+        }
         let (f, state) = (self.make)(&host.own_node());
         let handle = host.grant_host_proc(
             HostProcGrant::new(ProcHandler::Sync(f), state).forkable(Arc::clone(&self.fork)),
         );
+        if let Some(ref p) = self.posix {
+            let (door, armed) = temen_posix::cap_signal_source(p);
+            host.set_signal_source(door, armed);
+            host.push_exec_remap_hook(temen_posix::cap_exec_remap_hook(p));
+            let (names, sigs) = temen_posix::cap_vtable();
+            host.set_host_proc_vtable(handle, names, sigs);
+            p.grant_registered_modules(host);
+        }
         g.push((dom, handle));
         handle
     }
@@ -8791,6 +8823,21 @@ impl HostCap {
         let slot = slot.clone();
         let shared_key = Arc::as_ptr(&slot.granted) as usize;
         let rt_make = Arc::clone(&slot.make);
+        let runtime_grant = if let Some(ref posix) = slot.posix {
+            Some(runtime_bridge::RuntimeGrant::PosixOp {
+                posix: posix.clone(),
+                op,
+            })
+        } else {
+            Some(runtime_bridge::RuntimeGrant::ExternalProc {
+                op,
+                make: Arc::new(move || {
+                    let node = Host::new().own_node();
+                    rt_make(&node).0
+                }),
+                shared_key: Some(shared_key),
+            })
+        };
         HostCap {
             type_id: cap_id::HOST_PROC,
             op,
@@ -8798,14 +8845,7 @@ impl HostCap {
             unbound: false,
             offer: None,
             iface: None,
-            runtime_grant: Some(runtime_bridge::RuntimeGrant::ExternalProc {
-                op,
-                make: Arc::new(move || {
-                    let node = Host::new().own_node();
-                    rt_make(&node).0
-                }),
-                shared_key: Some(shared_key),
-            }),
+            runtime_grant,
         }
     }
 
@@ -8852,24 +8892,53 @@ impl HostCap {
         }
     }
 
-    /// PROCESS.md §5 — a **detached-spawn `Budget`** with a `mem` byte quota (#1289 R2: minting a
-    /// detached window is not a separate authority — it spends `Budget.mem`; the standalone
-    /// `WindowMinter` retired). The authority to spawn **detached** children
-    /// (a detached spawn, `Instantiator` op 17) whose fresh platform windows no ancestor below
-    /// the platform can read (the child attests `window_exposed = false` — the distrust-spawner trust
-    /// anchor). Embedder-granted like `exec`/`fs`; each mint charges the child's window size to
-    /// `mem`, and what the child grows past it (#1909). Its fuel and spawn are unbounded on its own
-    /// level (#1944 slice 3): the run's fuel limit above it caps the children it funds, and each
-    /// child it funds is one `spawn` of it while it lives.
-    pub fn detached_budget(mem: u64) -> HostCap {
+    /// PROCESS.md §5 — a **3-dimension `Budget`** (`fuel`, `mem`, `tasks`; `None` = unbounded on
+    /// this node) routed natively on `temen-runtime` (`GrantKind::BudgetLimits`) and `TreeWalk`.
+    pub fn budget(fuel: Option<u64>, mem: Option<u64>, tasks: Option<u64>) -> HostCap {
         HostCap {
             type_id: cap_id::BUDGET,
             op: 0,
-            grant: Arc::new(move |h, _| h.grant_budget(-1, mem as i64, -1)),
+            grant: Arc::new(move |h, _| {
+                h.grant_budget(
+                    fuel.map_or(-1, |v| v as i64),
+                    mem.map_or(-1, |v| v as i64),
+                    tasks.map_or(-1, |v| v as i64),
+                )
+            }),
             unbound: false,
             offer: None,
             iface: None,
-            runtime_grant: Some(runtime_bridge::RuntimeGrant::DetachedBudget { mem }),
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::Budget { fuel, mem, tasks }),
+        }
+    }
+
+    /// PROCESS.md §5 — a **detached-spawn `Budget`** with a `mem` byte quota (#1289 R2: minting a
+    /// detached window is not a separate authority — it spends `Budget.mem`; the standalone
+    /// `WindowMinter` retired). Convenience wrapper around [`HostCap::budget`].
+    pub fn detached_budget(mem: u64) -> HostCap {
+        HostCap::budget(None, Some(mem), None)
+    }
+
+    /// DESIGN.md §22 — native `Jit` capability grant (`table_log2` dispatch-table reservation and
+    /// `(max_units, max_bytes)` quota) routed natively on `temen-runtime` (`GrantKind::Jit`) and
+    /// `TreeWalk` (`grant_jit` + `set_jit_quota`).
+    pub fn jit(module: Arc<Module>, table_log2: u8, max_units: u32, max_bytes: u64) -> HostCap {
+        HostCap {
+            type_id: cap_id::JIT,
+            op: 0,
+            grant: Arc::new(move |h, _| {
+                let handle = grant_jit(h, &module, table_log2);
+                h.set_jit_quota(max_units, max_bytes);
+                handle
+            }),
+            unbound: false,
+            offer: None,
+            iface: None,
+            runtime_grant: Some(runtime_bridge::RuntimeGrant::Jit {
+                table_log2,
+                max_units,
+                max_bytes,
+            }),
         }
     }
 
