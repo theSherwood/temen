@@ -646,8 +646,10 @@ pub struct Code {
     pub func_type_ids: Vec<TypeId>,
     pub fn_table_mask: u32,
     pub memory_size_log2: Option<u8>,
-    /// Declared durable shadow arena (`Memory.shadow`), if this module is durable-instrumented.
+    /// Declared durable shadow arena (`Memory.shadow`), if any.
     pub shadow: Option<temen_ir::durable_abi::ShadowArena>,
+    /// True if the module carries durable unwind instrumentation (`Inst::DurableShadowBase`).
+    pub durable_instrumented: bool,
     /// Optional module debug info (`Module.debug_info`) for `IrPc` / `debug.var` inspection.
     pub debug_info: Option<std::sync::Arc<temen_ir::DebugInfo>>,
     pub initial_data: Vec<InitialData>,
@@ -741,12 +743,20 @@ pub fn compile_module_with_ref_slots(
         .get(child_entry_idx as usize)
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
+    let durable_instrumented = m.memory.as_ref().and_then(|mem| mem.shadow).is_some()
+        && m.funcs.iter().any(|f| {
+            f.blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|i| matches!(i, Inst::DurableShadowBase)))
+        });
+
     Ok(Code {
         funcs,
         func_type_ids,
         fn_table_mask,
         memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
         shadow: m.memory.as_ref().and_then(|mem| mem.shadow),
+        durable_instrumented,
         debug_info: m.debug_info.clone().map(std::sync::Arc::new),
         initial_data,
         exports,

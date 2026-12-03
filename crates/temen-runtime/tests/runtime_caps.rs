@@ -1435,3 +1435,203 @@ block 0 () {{
         assert_eq!(cache.compiled(), 4, "2 bytecode + 2 cranelift entries");
     }
 }
+
+// -----------------------------------------------------------------------------
+// 8. Invariant 8: ValType::Cap boundary translation across LiveOffer args & replies.
+// -----------------------------------------------------------------------------
+
+#[test]
+fn live_offer_translates_valtype_cap_handles_both_ways_and_traps_forged() {
+    // Server child exports `vault { take: (i64) -> (i64, cap), give: (cap) -> (i64) }`.
+    // `take(size)` allocates a `SharedRegion` in the server's powerbox and returns it as `cap`;
+    // `give(reg)` maps the `cap` argument at 65536 in the server's window, reads an `i64`, and
+    // returns it. Both handles cross domain boundaries and must be translated (Invariant 8).
+    let server_child = parse(
+        r#"
+memory 18
+type 0 (i64) -> (i64, cap)
+type 1 (cap) -> (i64)
+type 2 interface { take: 0, give: 1 }
+export 0 interface "vault" 2 { 1, 2 }
+data 32768 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vs1 = svc.wait vh0
+  vs2 = svc.wait vh0
+  vz = i64.const 0
+  return vz
+}
+}
+func (i64) -> (i64, cap) {
+block 0 (vsz: i64) {
+  vh0 = i32.const 0
+  vp = i64.const 32768
+  vl = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  vreg = call.cap 5 5 (i64) -> (i32) vas (vsz)
+  vz = i64.const 0
+  return vz vreg
+}
+}
+func (cap) -> (i64) {
+block 0 (vreg: cap) {
+  v64k = i64.const 65536
+  vz = i64.const 0
+  vrw = i32.const 3
+  vmap = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz, v64k, vrw)
+  vval = i64.load v64k
+  vun = call.cap 4 1 (i64, i64) -> (i64) vreg (v64k, v64k)
+  return vval
+}
+}
+"#,
+    );
+
+    // Parent spawns `server_child`, calls `take(65536)`, maps the translated `SharedRegion` at
+    // 65536, writes 0x1234_5678, unmaps it, passes the handle back to `give`, joins child, and
+    // returns what the server read.
+    let parent_ok = parse(
+        r#"
+memory 18
+type 0 (i64) -> (i64, cap)
+type 1 (cap) -> (i64)
+type 2 interface { take: 0, give: 1 }
+data 32768 "inst"
+data 32784 "srv"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vps = i64.const 32784
+  vls = i64.const 3
+  vsrv = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vps, vls)
+
+  ; SpawnRec at 36864: size_log2=0, pager=u32::MAX, modh=vsrv, budget=0, grants=0, args=0, region=-1
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vmx = i32.const -1
+  i32.store vr vz32 offset=0
+  i32.store vr vmx offset=4
+  i32.store vr vsrv offset=8
+  i32.store vr vz32 offset=12
+  i32.store vr vmx offset=48
+  vch = call.cap 6 17 (i64) -> (i32) vinst (vr)
+
+  ; Acquire LiveOffer for export 0 of server_child
+  vz64 = i64.const 0
+  voff = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vz64)
+
+  ; Call take(65536) -> (status, cap)
+  v64k = i64.const 65536
+  vst, vreg = call.import.dyn 2.take voff (v64k)
+
+  ; Map translated SharedRegion in parent, write sentinel 0x12345678, unmap
+  vrw = i32.const 3
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz64, v64k, vrw)
+  vs = i64.const 305419896
+  i64.store v64k vs
+  vu = call.cap 4 1 (i64, i64) -> (i64) vreg (v64k, v64k)
+
+  ; Pass handle back to server via give(cap) -> i64
+  vread = call.import.dyn 2.give voff (vreg)
+  vjst, vjval = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
+  return vread
+}
+}
+"#,
+    );
+
+    // Forged handle passed to `give(cap)` must fail closed with `Trap::CapFault`.
+    let parent_forged = parse(
+        r#"
+memory 18
+type 0 (i64) -> (i64, cap)
+type 1 (cap) -> (i64)
+type 2 interface { take: 0, give: 1 }
+data 32768 "inst"
+data 32784 "srv"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vps = i64.const 32784
+  vls = i64.const 3
+  vsrv = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vps, vls)
+
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vmx = i32.const -1
+  i32.store vr vz32 offset=0
+  i32.store vr vmx offset=4
+  i32.store vr vsrv offset=8
+  i32.store vr vz32 offset=12
+  i32.store vr vmx offset=48
+  vch = call.cap 6 17 (i64) -> (i32) vinst (vr)
+
+  vz64 = i64.const 0
+  voff = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vz64)
+  vbad = i32.const 999999
+  vread = call.import.dyn 2.give voff (vbad)
+  return vread
+}
+}
+"#,
+    );
+
+    run_all_engines(
+        &parent_ok,
+        &[],
+        |mode, is_jit| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "srv".into(),
+                    kind: GrantKind::Module(compile_for(&server_child, is_jit)),
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![0x1234_5678]),
+                "{label}: LiveOffer ValType::Cap round-trip must translate handles in both directions"
+            );
+        },
+    );
+
+    run_all_engines(
+        &parent_forged,
+        &[],
+        |mode, is_jit| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "srv".into(),
+                    kind: GrantKind::Module(compile_for(&server_child, is_jit)),
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(Trap::CapFault),
+                "{label}: forged ValType::Cap handle across LiveOffer must fail closed with CapFault"
+            );
+        },
+    );
+}

@@ -76,6 +76,15 @@ impl Engine {
         }
     }
 
+    /// True if this compiled module carries durable unwind instrumentation (`Inst::DurableShadowBase`).
+    pub fn is_durable_instrumented(&self) -> bool {
+        match self {
+            Engine::Bytecode(c) => c.durable_instrumented,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(c) => c.durable_instrumented,
+        }
+    }
+
     /// Durable tainted function signatures of this compiled module (used by the §22 durable
     /// install fence). Empty for non-durable modules.
     pub fn tainted_sigs(&self) -> &[temen_ir::FuncType] {

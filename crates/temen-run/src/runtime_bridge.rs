@@ -1303,6 +1303,12 @@ impl RuntimeSession {
     }
 }
 
+fn imports_posix_fork(m: &Module) -> bool {
+    m.imports.iter().any(|im| {
+        temen_posix::resolve_import(&im.name).is_some_and(|c| c.op == temen_posix::OP_FORK)
+    })
+}
+
 /// Run a no-C Nim / POSIX program natively on `temen-runtime` (`Backend::Bytecode` or
 /// `Backend::Jit`), sharing `jit_code`'s `CodeCache` across root, `exec.commands`, and
 /// `ModuleLoader` built programs.
@@ -1321,16 +1327,29 @@ pub(crate) fn run_nim_noc_native(
     {
         return None;
     }
+    // Cranelift `fork()` requires `TransformOpts::fork` instrumentation (not yet wired into
+    // `temen-runtime`'s Cranelift compile path — tracked alongside `#3223`/`#3191`). `Bytecode`
+    // handles `fork()` natively without instrumentation.
+    if matches!(backend, Backend::Jit)
+        && (imports_posix_fork(module)
+            || exec
+                .commands
+                .iter()
+                .any(|(cmd, _)| imports_posix_fork(cmd.module())))
+    {
+        return None;
+    }
     let code_cache = jit_code.map(crate::JitCodeCache::runtime_cache);
     let engine = match compile_for_backend(backend, module, code_cache) {
         Some(e) => e,
         None => {
-            return Some(Err(if matches!(backend, Backend::Bytecode) {
+            if matches!(backend, Backend::Jit) {
+                return None;
+            }
+            return Some(Err(
                 "the bytecode engine does not admit this module (it would run on the tree-walker)"
-                    .to_string()
-            } else {
-                "JIT compile failed".to_string()
-            }));
+                    .to_string(),
+            ));
         }
     };
     let args_cfg = RunConfig {
@@ -1341,12 +1360,19 @@ pub(crate) fn run_nim_noc_native(
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
+    let mut compiled_cmds = Vec::with_capacity(exec.commands.len());
     for (cmd, paths) in exec.commands {
         let Some(cmd_eng) = compile_for_backend(backend, cmd.module(), code_cache) else {
+            if matches!(backend, Backend::Jit) {
+                return None;
+            }
             return Some(Err(
                 "command module failed to compile for backend".to_string()
             ));
         };
+        compiled_cmds.push((cmd_eng, paths));
+    }
+    for (cmd_eng, paths) in compiled_cmds {
         for path in paths {
             posix.register_runtime_executable(path, cmd_eng.clone());
         }

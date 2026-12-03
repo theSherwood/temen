@@ -1379,8 +1379,10 @@ pub struct CompiledKernelModule {
     pub trampolines: Vec<*const u8>,
     pub func_arities: Vec<(u16, u8)>,
     pub memory_size_log2: Option<u8>,
-    /// Declared durable shadow arena (`Memory.shadow`), if this module is durable-instrumented.
+    /// Declared durable shadow arena (`Memory.shadow`), if any.
     pub shadow: Option<temen_ir::durable_abi::ShadowArena>,
+    /// True if the module carries durable unwind instrumentation (`Inst::DurableShadowBase`).
+    pub durable_instrumented: bool,
     pub initial_data: Vec<KernelInitialData>,
     pub exports: Vec<(String, u32)>,
     pub types: Vec<TypeEntry>,
@@ -3472,6 +3474,13 @@ pub fn compile_kernel_unit(
         .get(child_entry_idx as usize)
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
+    let durable_instrumented = m.memory.as_ref().and_then(|mem| mem.shadow).is_some()
+        && m.funcs.iter().any(|f| {
+            f.blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|i| matches!(i, Inst::DurableShadowBase)))
+        });
+
     Ok(CompiledKernelModule {
         _jit: jit,
         own_records,
@@ -3481,6 +3490,7 @@ pub fn compile_kernel_unit(
         func_arities,
         memory_size_log2: m.memory.as_ref().map(|mem| mem.size_log2),
         shadow: m.memory.as_ref().and_then(|mem| mem.shadow),
+        durable_instrumented,
         initial_data,
         exports,
         types: m.types.clone(),

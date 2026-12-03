@@ -1997,7 +1997,7 @@ fn bind_staged_jit_grants(
         .collect();
     if !staged_codes.is_empty() {
         let empty_symtab = temen_encode::encode_symbol_table(&temen_ir::SymbolTable::default());
-        let domain_is_durable = engine.shadow().is_some();
+        let domain_is_durable = engine.is_durable_instrumented();
         for StagedCode {
             slot,
             jit_name,
