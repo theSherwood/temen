@@ -52,6 +52,12 @@ pub struct RunOutput {
     /// Symbolized guest source backtrace (innermost frame first) when the domain trapped and
     /// carried `-g` debug info (§5 W3). Empty on normal return/exit or without `-g`.
     pub trap_backtrace: Vec<TrapFrameLoc>,
+    /// Window-relative faulting guest address when the run (or a detached child) trapped with
+    /// `Trap::MemoryFault`.
+    pub fault_addr: Option<u64>,
+    /// Human-readable refusal notes recorded during the run (e.g. a detached child rejected for an
+    /// unsatisfied manifest import).
+    pub notes: Vec<String>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -264,8 +270,14 @@ pub struct DomainWorld {
     pub(crate) durable_handlers: Mutex<Vec<temen_snapshot::runtime::ServeHandlerSnap>>,
     pub(crate) detached_children: Mutex<Vec<Arc<DomainWorld>>>,
     pub(crate) fork_twins: Mutex<Vec<(i32, Arc<DomainWorld>)>>,
+    /// Active `ServeHandler` requests keyed by `CallId` (for `self.clone_caller` / `self.reap`).
+    pub(crate) active_serve_reqs:
+        Mutex<HashMap<temen_kernel::CallId, crate::powerbox::ActiveServeReq>>,
+    /// Twins minted by this server domain's `self.clone_caller` (reaped by `self.reap`).
+    pub(crate) serve_twins: Mutex<HashMap<i32, crate::powerbox::ServeTwin>>,
     pub(crate) captured_snapshot: Mutex<Option<Vec<u8>>>,
     pub(crate) trap_backtrace: Mutex<Vec<TrapFrameLoc>>,
+    pub(crate) fault_addr: Mutex<Option<u64>>,
     /// Bytes of private anonymous pages currently charged to `Budget.mem` above `initial_mem_bytes`
     /// (serialized with `AddressSpace` `map`/`unmap`/`protect` ops).
     pub(crate) grown_mem_bytes: Mutex<u64>,
@@ -282,10 +294,33 @@ pub struct DomainWorld {
     pub(crate) os_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
+/// Pre-validate that `engine`'s manifest imports are satisfied by `cfg`'s `initial_grants`,
+/// `grant_aliases`, and `import_slot_rules`, returning `Err(import_name)` for the first
+/// unsatisfied required import. Reuses the single `Powerbox::bind_imports_with_rules` binder
+/// (Invariant 15).
+pub fn validate_imports(engine: &Engine, cfg: &RunConfig) -> Result<(), String> {
+    if engine.imports().is_empty() {
+        return Ok(());
+    }
+    let runtime = Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake);
+    let mut pb = Powerbox::new(engine.imports().len());
+    for g in &cfg.initial_grants {
+        let entry =
+            materialize_grant(&runtime, BudgetId::ROOT, g, cfg).map_err(|_| g.name.clone())?;
+        let name = (!g.name.is_empty()).then_some(g.name.as_str());
+        let _ = pb.insert(entry, name);
+    }
+    pb.apply_aliases(&cfg.grant_aliases);
+    pb.bind_imports_with_rules(engine, &cfg.import_slot_rules)
+}
+
 impl DomainWorld {
     /// Instantiate a fresh root [`DomainWorld`] for `engine` under `cfg`.
     pub fn new(engine: Engine, cfg: RunConfig) -> Result<Arc<DomainWorld>, Trap> {
         let runtime = Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake);
+        if let Some(f) = cfg.child_window.clone() {
+            runtime.set_child_window(f);
+        }
         let mut grants = Vec::with_capacity(cfg.initial_grants.len());
         for g in &cfg.initial_grants {
             let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg)?;
@@ -315,6 +350,7 @@ impl DomainWorld {
             grants,
             &grant_aliases,
             &import_slot_rules,
+            &[],
         )?;
         world.has_deadline.store(has_deadline, Ordering::Relaxed);
         if let Some(mem) = world.guest_mem_arc() {
@@ -439,11 +475,12 @@ impl DomainWorld {
             grants,
             &[],
             &[],
+            &[],
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_in_runtime_full(
+    pub(crate) fn new_in_runtime_full(
         runtime: Arc<Runtime>,
         engine: Engine,
         budget: BudgetId,
@@ -458,6 +495,7 @@ impl DomainWorld {
         grants: Vec<(String, CapEntry)>,
         grant_aliases: &[(String, String)],
         import_slot_rules: &[Option<crate::ImportSlotRule>],
+        empty_grants: &[String],
     ) -> Result<Arc<DomainWorld>, Trap> {
         let metered = runtime
             .budgets
@@ -473,12 +511,19 @@ impl DomainWorld {
                 .map_err(|_| Trap::CapFault)?;
         }
         powerbox.apply_aliases(grant_aliases);
-        if !caps.handles_external_powerbox()
-            && powerbox
-                .bind_imports_with_rules(&engine, import_slot_rules)
-                .is_err()
-        {
-            return Err(Trap::CapFault);
+        powerbox.empty_grants.extend(empty_grants.iter().cloned());
+        if !caps.handles_external_powerbox() {
+            if let Err(missing) = powerbox.bind_imports_with_rules(&engine, import_slot_rules) {
+                let target = if runtime.has_domains() {
+                    "a child"
+                } else {
+                    "the run"
+                };
+                runtime.record_note(format!(
+                    "refused {target}: no grant satisfies its import `{missing}`"
+                ));
+                return Err(Trap::CapFault);
+            }
         }
 
         let mut bytecode_mem = None;
@@ -497,7 +542,21 @@ impl DomainWorld {
                     }
                     initial_mem_bytes = bytes;
                     let res_log2 = reserved_size_log2.unwrap_or(size_log2).max(size_log2);
-                    let mem_res = match external_region {
+                    let region = match external_region {
+                        Some(r) => Some(r),
+                        None if runtime.has_domains() => match runtime.child_window() {
+                            Some(make) => match make(size_log2) {
+                                Some(r) => Some(r),
+                                None => {
+                                    runtime.budgets.refund_mem(budget, bytes);
+                                    return Err(Trap::MemoryFault);
+                                }
+                            },
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    let mem_res = match region {
                         Some(region) => BytecodeMem::new_over_region(
                             region,
                             size_log2,
@@ -562,7 +621,14 @@ impl DomainWorld {
         let mem_space = runtime.alloc_mem_space();
         let domain_mem_log2 = size_override.or_else(|| engine.memory_size_log2());
         let mut jit_state = DomainJitState::empty();
-        bind_staged_jit_grants(&mut powerbox, &engine, domain_mem_log2, &mut jit_state);
+        if let Err(t) =
+            bind_staged_jit_grants(&mut powerbox, &engine, domain_mem_log2, &mut jit_state)
+        {
+            runtime.unregister_domain(domain_id);
+            runtime.budgets.refund_tasks(budget, 1);
+            runtime.budgets.refund_mem(budget, initial_mem_bytes);
+            return Err(t);
+        }
 
         let image = DomainImage {
             engine,
@@ -607,14 +673,18 @@ impl DomainWorld {
             durable_handlers: Mutex::new(Vec::new()),
             detached_children: Mutex::new(Vec::new()),
             fork_twins: Mutex::new(Vec::new()),
+            active_serve_reqs: Mutex::new(HashMap::new()),
+            serve_twins: Mutex::new(HashMap::new()),
             captured_snapshot: Mutex::new(None),
             trap_backtrace: Mutex::new(Vec::new()),
+            fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
             carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
             has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             os_threads: Mutex::new(Vec::new()),
         });
+        world.runtime.register_world(&world);
         world.init_durable_window();
         Ok(world)
     }
@@ -642,7 +712,7 @@ impl DomainWorld {
         }
         let domain_mem_log2 = image.engine.memory_size_log2();
         let mut jit_state = DomainJitState::empty();
-        bind_staged_jit_grants(
+        let _ = bind_staged_jit_grants(
             &mut powerbox,
             &image.engine,
             domain_mem_log2,
@@ -691,18 +761,72 @@ impl DomainWorld {
             durable_handlers: Mutex::new(Vec::new()),
             detached_children: Mutex::new(Vec::new()),
             fork_twins: Mutex::new(Vec::new()),
+            active_serve_reqs: Mutex::new(HashMap::new()),
+            serve_twins: Mutex::new(HashMap::new()),
             captured_snapshot: Mutex::new(None),
             trap_backtrace: Mutex::new(Vec::new()),
+            fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
             carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
             has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             os_threads: Mutex::new(Vec::new()),
         });
+        world.runtime.register_world(&world);
         if let (Some(shadow), Some(mem)) = (world.domain.shadow_arena(), world.guest_mem_arc()) {
             mem.set_shadow_arena(Some(shadow));
         }
         world
+    }
+
+    pub(crate) fn register_serve_twin(
+        &self,
+        pid: i32,
+        twin: Arc<DomainWorld>,
+        join_waitable: WaitableId,
+    ) {
+        self.serve_twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                pid,
+                crate::powerbox::ServeTwin::Live {
+                    world: twin,
+                    join_waitable,
+                },
+            );
+    }
+
+    pub(crate) fn abandon_serve_twin(&self, pid: i32) {
+        self.serve_twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+    }
+
+    pub(crate) fn try_reap_serve_twin(&self, pid: i32) -> Option<i64> {
+        let mut map = self.serve_twins.lock().unwrap_or_else(|e| e.into_inner());
+        let exit = match map.get(&pid) {
+            Some(crate::powerbox::ServeTwin::Live { world, .. }) => world.domain.terminal_exit()?,
+            _ => return None,
+        };
+        map.remove(&pid);
+        Some(crate::powerbox::reap_exit_status(&exit))
+    }
+
+    pub(crate) fn record_fault_addr(&self, addr: u64) {
+        *self.fault_addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
+        self.runtime.record_last_fault_addr(addr);
+    }
+
+    pub(crate) fn take_fault_addr(&self) -> Option<u64> {
+        let own = self
+            .fault_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let runtime = self.runtime.take_last_fault_addr();
+        own.or(runtime)
     }
 
     /// Record the first trap's symbolized backtrace for this domain (`-g` debug info, §5 W3).
@@ -1234,7 +1358,7 @@ impl DomainWorld {
         let new_mem_log2 = new_image.engine.memory_size_log2();
         let mut new_powerbox = new_powerbox;
         let mut new_jit = DomainJitState::empty();
-        bind_staged_jit_grants(
+        let _ = bind_staged_jit_grants(
             &mut new_powerbox,
             &new_image.engine,
             new_mem_log2,
@@ -1307,10 +1431,23 @@ impl DomainWorld {
             self.waits
                 .notify_all(WaitKey::Object(jw), WakeReason::Ready);
         }
-        let owned: Vec<Arc<DomainWorld>> = {
+        let (owned, _retired_pipes): (Vec<Arc<DomainWorld>>, Vec<CapEntry>) = {
             let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut pb.owned_children)
+            let owned = std::mem::take(&mut pb.owned_children);
+            let pipe_slots: Vec<usize> = pb
+                .caps
+                .live()
+                .filter_map(|(slot, e)| {
+                    matches!(e.kind, crate::powerbox::CapKind::PipeEnd(_)).then_some(slot)
+                })
+                .collect();
+            let retired = pipe_slots
+                .into_iter()
+                .filter_map(|slot| pb.caps.retire(slot))
+                .collect();
+            (owned, retired)
         };
+        drop(_retired_pipes);
         for child in owned {
             child.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
         }
@@ -1794,7 +1931,7 @@ fn bind_staged_jit_grants(
     engine: &Engine,
     mem_log2: Option<u8>,
     jit: &mut DomainJitState,
-) {
+) -> Result<(), Trap> {
     let staged: Vec<(usize, JitGrantConfig)> = powerbox
         .caps
         .live()
@@ -1826,6 +1963,106 @@ fn bind_staged_jit_grants(
             }
         }
     }
+
+    struct StagedCode {
+        slot: usize,
+        jit_name: String,
+        blob: Vec<u8>,
+        symtab: Option<Vec<u8>>,
+    }
+    let staged_codes: Vec<StagedCode> = powerbox
+        .caps
+        .live()
+        .filter_map(|(slot, entry)| match &entry.kind {
+            CapKind::StagedJitCode {
+                jit_name,
+                blob,
+                symtab,
+            } => Some(StagedCode {
+                slot,
+                jit_name: jit_name.clone(),
+                blob: blob.clone(),
+                symtab: symtab.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
+    if !staged_codes.is_empty() {
+        let empty_symtab = temen_encode::encode_symbol_table(&temen_ir::SymbolTable::default());
+        let domain_is_durable = engine.shadow().is_some();
+        for StagedCode {
+            slot,
+            jit_name,
+            blob,
+            symtab,
+        } in staged_codes
+        {
+            let jit_handle = *powerbox.names.get(&jit_name).ok_or(Trap::CapFault)?;
+            let jit_slot = match powerbox.caps.name(jit_handle) {
+                temen_ir::handles::Named::Live(s) => s,
+                _ => return Err(Trap::CapFault),
+            };
+            let (table_idx, durable_mode) = match powerbox.caps.get(jit_slot).map(|e| &e.kind) {
+                Some(CapKind::Jit { table_idx, config }) => {
+                    (*table_idx as usize, config.durable_mode)
+                }
+                _ => return Err(Trap::CapFault),
+            };
+            let sym = symtab.as_deref().unwrap_or(&empty_symtab);
+            let (module, _data) = crate::jit::validate_and_link_unit(
+                &blob,
+                mem_log2,
+                sym,
+                domain_is_durable,
+                durable_mode,
+                engine.tainted_sigs(),
+            )
+            .map_err(|_| Trap::CapFault)?;
+            let uses_ref = crate::jit::unit_uses_ref_func(&module.funcs);
+            let unit_ir = temen_encode::encode_module(&module);
+            if jit.tables.get(table_idx).is_none_or(|t| t.units_left == 0) {
+                return Err(Trap::CapFault);
+            }
+            let ref_slots = if uses_ref {
+                Some(
+                    jit.reserve_ref_slots(module.funcs.len())
+                        .ok_or(Trap::CapFault)?,
+                )
+            } else {
+                None
+            };
+            let unit_id = jit.next_unit_id();
+            let code = match crate::jit::compile_unit_for_engine(
+                engine,
+                &module,
+                unit_id,
+                ref_slots.as_deref(),
+            ) {
+                Ok(c) => c,
+                Err(_) => {
+                    if let Some(ref slots) = ref_slots {
+                        jit.cancel_ref_slots(slots);
+                    }
+                    return Err(Trap::CapFault);
+                }
+            };
+            jit.tables[table_idx].units_left -= 1;
+            let unit = Arc::new(crate::jit::RuntimeJitUnit {
+                unit_id,
+                unit_ir,
+                ref_slots,
+                code,
+            });
+            let unit_idx = jit.commit_unit(table_idx, unit);
+            if let Some(entry) = powerbox.caps.get_mut(slot) {
+                entry.kind = CapKind::JitCode {
+                    table_idx: table_idx as u32,
+                    unit_idx,
+                };
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parallel modes.
@@ -1884,8 +2121,15 @@ fn step_carrier_once(
 
         match s {
             Step::Finished(exit) => {
-                if matches!(exit, ContextExit::Trapped(_)) {
+                if let ContextExit::Trapped(ref t) = exit {
                     world.record_bytecode_trap_backtrace(code, &task.exec);
+                    if matches!(t, Trap::MemoryFault) {
+                        if let Some(ev) =
+                            temen_bytecode::debug::inspect_mem_event_at(code, &task.exec, 1)
+                        {
+                            world.record_fault_addr(ev.fault_addr());
+                        }
+                    }
                 }
                 if let Some(active) = task.fiber_stack.pop() {
                     // A running GuestFiber finished!
@@ -2585,6 +2829,22 @@ fn step_carrier_once(
                             return CarrierPause::Finished(exit);
                         }
                         continue;
+                    }
+                    DispatchOutcome::CloneCaller {
+                        server,
+                        twin_domain,
+                        reply_orig,
+                        reply_twin,
+                    } => {
+                        let reply = crate::powerbox::execute_clone_caller_bytecode(
+                            world,
+                            &task.exec,
+                            server,
+                            twin_domain,
+                            reply_orig,
+                            reply_twin,
+                        );
+                        CapResult::Kernel(CapOutcome::Ready(vec![reply]))
                     }
                     DispatchOutcome::Result(res) => res,
                 };
@@ -3765,6 +4025,19 @@ pub(crate) fn resume_inline_bytecode(
                         }
                         continue;
                     }
+                    DispatchOutcome::CloneCaller {
+                        server,
+                        twin_domain,
+                        reply_orig,
+                        ..
+                    } => {
+                        if let Some(srv) = target_world.runtime.world_of(server) {
+                            srv.abandon_serve_twin(twin_domain.0 as i32);
+                        }
+                        CapResult::Kernel(CapOutcome::Ready(vec![
+                            reply_orig.unwrap_or(temen_ir::errno::EAGAIN)
+                        ]))
+                    }
                     DispatchOutcome::Result(res) => res,
                 };
                 match cap_res {
@@ -3856,10 +4129,13 @@ pub(crate) fn spawn_child_domain(
     parent: &Arc<DomainWorld>,
     child: Arc<DomainWorld>,
     lane_guard: Option<LaneGuard>,
+    starter_handles: (i32, i32),
 ) {
     let img = child.image();
     let entry_func = img.engine.child_entry_func();
-    let entry_args = vec![0i64; img.engine.func_num_params(entry_func)];
+    let arity = img.engine.func_num_params(entry_func);
+    let entry_args: Vec<i64> =
+        temen_ir::child_entry_handles(arity, starter_handles.0, starter_handles.1).collect();
     match &img.engine {
         Engine::Bytecode(code) => {
             let child_exec = match ExecState::new_entry(code, entry_func, &entry_args) {
@@ -4066,6 +4342,8 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                 memory: None,
                 snapshot: None,
                 trap_backtrace: Vec::new(),
+                fault_addr: None,
+                notes: Vec::new(),
             };
         }
     };
@@ -4084,6 +4362,8 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                 memory: world.guest_mem_arc(),
                 snapshot: None,
                 trap_backtrace: Vec::new(),
+                fault_addr: None,
+                notes: world.runtime.take_notes(),
             };
         }
     };
@@ -4101,6 +4381,8 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                         memory: world.guest_mem_arc(),
                         snapshot: None,
                         trap_backtrace: Vec::new(),
+                        fault_addr: None,
+                        notes: world.runtime.take_notes(),
                     };
                 }
             };
@@ -4159,6 +4441,8 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
         trap_backtrace: world.take_trap_backtrace(),
+        fault_addr: world.take_fault_addr(),
+        notes: world.runtime.take_notes(),
     }
 }
 
@@ -4194,6 +4478,9 @@ pub(crate) fn run_thawed_entry(
     };
     let mode = cfg.mode;
     let runtime = Runtime::new_with_budgets(budgets, mode, cfg.external_wake);
+    if let Some(f) = cfg.child_window.clone() {
+        runtime.set_child_window(f);
+    }
 
     // 1b. Reconstruct cut-internal `RuntimeSharedRegion`s and `PipeState`s once for the cut,
     //     bounding total region bytes against restoring `cfg.limits.mem` (Invariant 3 `#3100`).
@@ -4220,21 +4507,14 @@ pub(crate) fn run_thawed_entry(
     let mut live_pipes: Vec<Arc<crate::region::PipeState>> = Vec::with_capacity(art.pipes.len());
     for p in &art.pipes {
         let pid = runtime.alloc_pipe_id();
-        let pipe = crate::region::PipeState::new(
+        let pipe = crate::region::PipeState::new_for_restore(
             pid,
             p.cap as usize,
             runtime.alloc_waitable(),
             runtime.alloc_waitable(),
+            Arc::clone(&runtime.waits),
+            &p.buffered,
         );
-        if !p.buffered.is_empty() {
-            let _ = pipe.try_write(&p.buffered);
-        }
-        if p.read_closed {
-            pipe.close_read();
-        }
-        if p.write_closed {
-            pipe.close_write();
-        }
         live_pipes.push(pipe);
     }
 
@@ -4316,10 +4596,10 @@ pub(crate) fn run_thawed_entry(
                     .ok_or(RuntimeSnapshotError::Malformed("handle pipe_idx OOB"))?;
                 (
                     temen_ir::cap_id::STREAM,
-                    crate::powerbox::CapKind::PipeEnd {
-                        pipe: Arc::clone(pipe),
-                        is_write: *is_write,
-                    },
+                    crate::powerbox::CapKind::PipeEnd(crate::region::PipeEndHandle::new(
+                        Arc::clone(pipe),
+                        *is_write,
+                    )),
                 )
             }
             temen_snapshot::runtime::DurableHandleKind::Jit { table_idx } => {
@@ -4882,6 +5162,8 @@ pub(crate) fn run_thawed_entry(
         memory: world.guest_mem_arc(),
         snapshot: world.take_captured_snapshot(),
         trap_backtrace: world.take_trap_backtrace(),
+        fault_addr: world.take_fault_addr(),
+        notes: world.runtime.take_notes(),
     })
 }
 
@@ -4928,6 +5210,8 @@ impl DomainSession {
                 memory: self.world.guest_mem_arc(),
                 snapshot: None,
                 trap_backtrace: Vec::new(),
+                fault_addr: None,
+                notes: self.world.runtime.take_notes(),
             };
         }
 
@@ -4946,6 +5230,8 @@ impl DomainSession {
                     memory: self.world.guest_mem_arc(),
                     snapshot: None,
                     trap_backtrace: Vec::new(),
+                    fault_addr: None,
+                    notes: self.world.runtime.take_notes(),
                 };
             }
         };
@@ -4964,6 +5250,8 @@ impl DomainSession {
                             memory: self.world.guest_mem_arc(),
                             snapshot: None,
                             trap_backtrace: Vec::new(),
+                            fault_addr: None,
+                            notes: self.world.runtime.take_notes(),
                         };
                     }
                 };
@@ -5005,6 +5293,8 @@ impl DomainSession {
             memory: self.world.guest_mem_arc(),
             snapshot: self.world.take_captured_snapshot(),
             trap_backtrace: self.world.take_trap_backtrace(),
+            fault_addr: self.world.take_fault_addr(),
+            notes: self.world.runtime.take_notes(),
         }
     }
 
@@ -5448,6 +5738,8 @@ impl CoopPump {
             memory: self.root_world.guest_mem_arc(),
             snapshot: self.root_world.take_captured_snapshot(),
             trap_backtrace: self.root_world.take_trap_backtrace(),
+            fault_addr: self.root_world.take_fault_addr(),
+            notes: self.root_world.runtime.take_notes(),
         }
     }
 }
@@ -5496,5 +5788,161 @@ mod tests {
         );
         // 5. Only the *second* join observes `Spent` (-EBADF).
         assert_eq!(world.lookup_thread_join(handle), ThreadJoinLookup::Spent);
+    }
+
+    #[test]
+    fn growable_region_enforces_mem_grant_and_grows_within_budget() {
+        let map_at = |at: u64, mem_limit: u64| -> i64 {
+            let src = format!(
+                "memory 16\n\
+                 data ro 40960 \"memory\"\n\
+                 func () -> (i64) {{\n\
+                 block 0 () {{\n\
+                   vnp = i64.const 40960\n\
+                   vnl = i64.const 6\n\
+                   vas = self.resolve vnp vnl\n\
+                   voff = i64.const {at}\n\
+                   vlen = i64.const 16384\n\
+                   vprot = i32.const 3\n\
+                   vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)\n\
+                   return vr\n\
+                 }}\n\
+                 }}\n"
+            );
+            let m = temen_text::parse_module(&src).unwrap();
+            let eng = compile_bytecode(&m).unwrap();
+            let reg = Arc::new(
+                temen_mem::Region::growable(1 << 16, temen_mem::host_page_size()).unwrap(),
+            );
+            let cfg = RunConfig {
+                limits: temen_kernel::Limits {
+                    mem: mem_limit,
+                    ..temen_kernel::Limits::default()
+                },
+                reserved_size_log2: Some(30),
+                external_region: Some(reg),
+                initial_grants: vec![crate::InitialGrant {
+                    name: "memory".to_string(),
+                    kind: crate::GrantKind::AddressSpace {
+                        base: 0,
+                        size: 1 << 30,
+                    },
+                }],
+                ..RunConfig::default()
+            };
+            let out = crate::run(eng, 0, &[], cfg);
+            match out.exit {
+                ContextExit::Returned(v) => v[0],
+                other => panic!("unexpected exit: {other:?}"),
+            }
+        };
+        // Mapping 16 KiB at 100 MiB on a flat growable region requires ~100 MiB -> refused (-ENOMEM) under 64 MiB grant.
+        assert_eq!(map_at(100 << 20, 64 << 20), -12);
+        // Mapping 16 KiB at 1 MiB under a 64 MiB grant succeeds and grows the flat backing.
+        assert_eq!(map_at(1 << 20, 64 << 20), 0);
+    }
+
+    #[test]
+    fn sequential_child_windows_release_before_next_spawn() {
+        let root_src = r#"memory 17
+data ro 49152 "budget"
+data ro 49168 "kid"
+export 0 func "kid" 1
+func (i32) -> (i64) {
+block 0 (vinst: i32) {
+  vbp = i64.const 49152
+  vbl = i64.const 6
+  vb = self.resolve vbp vbl
+  vkp = i64.const 49168
+  vkl = i64.const 3
+  vk = self.resolve vkp vkl
+  vrec = i64.const 34816
+  vw0 = i64.const -4294967296
+  i64.store vrec vw0
+  i32.store vrec vk offset=8
+  i32.store vrec vb offset=12
+  vw6 = i64.const 4294967295
+  i64.store vrec vw6 offset=48
+  vi = i64.const 0
+  vacc = i64.const 0
+  br 1(vinst, vi, vacc)
+}
+block 1 (vin: i32, vi1: i64, vacc1: i64) {
+  vrec1 = i64.const 34816
+  vh = call.cap 6 17 (i64) -> (i32) vin (vrec1)
+  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vin (vh)
+  vacc2 = i64.add vacc1 vj
+  vone = i64.const 1
+  vi2 = i64.add vi1 vone
+  vn = i64.const 10
+  vmore = i64.lt_s vi2 vn
+  br_if vmore 1(vin, vi2, vacc2) 2(vacc2)
+}
+block 2 (vres: i64) {
+  return vres
+  }
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  va = i64.const 16400
+  vold = i64.load va
+  v7 = i64.const 7
+  i64.store va v7
+  vl = i64.load va
+  vs = i64.add vold vl
+  return vs
+  }
+}
+"#;
+        let m = temen_text::parse_module(root_src).unwrap();
+        let eng = compile_bytecode(&m).unwrap();
+        let child_mod = temen_ir::child_image_at(&m, 1).unwrap();
+        let child_eng = compile_bytecode(&child_mod).unwrap();
+        let issued: Arc<Mutex<Vec<std::sync::Weak<temen_mem::Region>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let issued_cb = Arc::clone(&issued);
+        let cfg = RunConfig {
+            limits: temen_kernel::Limits {
+                fuel: 5_000_000,
+                ..temen_kernel::Limits::default()
+            },
+            initial_grants: vec![
+                crate::InitialGrant {
+                    name: "instantiator".to_string(),
+                    kind: crate::GrantKind::Instantiator,
+                },
+                crate::InitialGrant {
+                    name: "budget".to_string(),
+                    kind: crate::GrantKind::BudgetLimits(temen_kernel::Limits {
+                        mem: 1 << 20,
+                        ..temen_kernel::Limits::default()
+                    }),
+                },
+                crate::InitialGrant {
+                    name: "kid".to_string(),
+                    kind: crate::GrantKind::Module(child_eng),
+                },
+            ],
+            child_window: Some(Arc::new(move |size_log2| {
+                let mut list = issued_cb.lock().unwrap();
+                assert!(
+                    list.iter().all(|w| w.upgrade().is_none()),
+                    "previous joined child window must drop before the next child spawns"
+                );
+                let r = Arc::new(temen_mem::Region::growable(
+                    1u64 << size_log2,
+                    temen_mem::host_page_size(),
+                )?);
+                list.push(Arc::downgrade(&r));
+                Some(r)
+            })),
+            ..RunConfig::default()
+        };
+        let inst = i64::from(temen_ir::handles::pack(0, 1));
+        let out = crate::run(eng, 0, &[inst], cfg);
+        assert_eq!(out.exit, ContextExit::Returned(vec![70]));
+        let list = issued.lock().unwrap();
+        assert_eq!(list.len(), 10);
+        assert!(list.iter().all(|w| w.upgrade().is_none()));
     }
 }

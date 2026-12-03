@@ -19,7 +19,7 @@ use temen_durable::{
     init_durable_window, transform_module, write_state, STATE_NORMAL, STATE_REWINDING,
     STATE_UNWINDING,
 };
-use temen_interp::{Host, Value};
+use temen_interp::Value;
 
 // Three op-family kernels lifted verbatim from `crates/temen/tests/bytecode_diff.rs` (known parseable
 // and engine-supported), plus a divide-by-zero trap kernel.
@@ -2447,8 +2447,8 @@ fn main() {
         }
     }
     // #1414 B6-3b-4b — paged regions on the parallel driver (35, and its `MemoryFault` twin). The
-    // on-ramp recipe grants its memory capability fourth in its fixed prefix.
-    let mem = Host::new().grant_powerbox_prefix(1 << 17)[3];
+    // on-ramp recipe grants its memory capability fourth in its fixed prefix (slot 3, gen 1).
+    let mem = temen_ir::handles::pack(3, 1);
     emit("threads_paged", &threads_paged(mem, false));
     emit("threads_paged_trap", &threads_paged(mem, true));
     // wasm-JIT **tier-up** across Workers (BROWSER.md § "wasm-JIT tier", per-Worker JIT) — the 4000

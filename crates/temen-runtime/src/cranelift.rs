@@ -1003,6 +1003,19 @@ impl KernelBridge for CraneliftBridge {
                         args_offset: 1,
                     });
                 }
+                DispatchOutcome::CloneCaller {
+                    server,
+                    twin_domain,
+                    reply_orig,
+                    ..
+                } => {
+                    if let Some(srv) = self.world.runtime.world_of(server) {
+                        srv.abandon_serve_twin(twin_domain.0 as i32);
+                    }
+                    CapResult::Kernel(CapOutcome::Ready(vec![
+                        reply_orig.unwrap_or(temen_ir::errno::EAGAIN)
+                    ]))
+                }
                 DispatchOutcome::Result(res) => res,
             };
             match cap_res {

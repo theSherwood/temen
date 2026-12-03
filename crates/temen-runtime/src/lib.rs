@@ -38,13 +38,19 @@ pub use debug::{
     MemEvent, MemMapInfo, RuntimeDebugSession, SchedSinkFn, SchedTape, SchedTraceEvent,
     ScheduledWrite,
 };
-pub use driver::{CoopPump, DomainSession, DomainWorld, PumpStep, RunOutput, TrapFrameLoc};
+pub use driver::{
+    validate_imports, CoopPump, DomainSession, DomainWorld, PumpStep, RunOutput, TrapFrameLoc,
+};
 pub use durable::{module_digest, thaw, thaw_with_args, BackedMapping};
 pub use jit::{JitDurableMode, JitGrantConfig, DEFAULT_JIT_MAX_BLOB_BYTES, DEFAULT_JIT_MAX_UNITS};
 pub use mem::BytecodeMem;
 pub use powerbox::{GrantKind, ImportSlotRule, InitialGrant, OfferPolicy, Runtime};
 pub use region::{BlockingState, PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
-pub use std_caps::{CapRouter, DeclaredCapHub, DeclaredCapRequest, StdPowerbox, StdStreamSnapshot};
+pub use std_caps::{
+    CapRouter, DeclaredCapHub, DeclaredCapRequest, StdPowerbox, StdStreamSnapshot,
+    STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_MEMORY, STD_HANDLE_STDERR, STD_HANDLE_STDIN,
+    STD_HANDLE_STDOUT,
+};
 pub use temen_kernel;
 pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
 pub use temen_snapshot::runtime::{
@@ -243,6 +249,11 @@ pub trait CapHandler: Send + Sync {
     fn reexec_on_replay(&self, _handle: i32, _type_id: u32, _op: u32) -> bool {
         false
     }
+
+    /// Invoked when a guest replaces its own image via `CAP_SELF` op 14 (`exec_module`), passing
+    /// the `(old_handle, new_handle)` remap table of carried capabilities so personalities (e.g.
+    /// `temen-posix`) can re-base their heap, clear handler masks, and remap `CorePipeToken`s.
+    fn on_exec_commit(&self, _remap_pairs: &[(i32, i32)]) {}
 }
 
 /// Default capability handler when no capabilities are granted: fails closed with `CapFault`.
@@ -266,6 +277,12 @@ impl CapHandler for NoopCapHandler {
 /// Callback invoked once when the root [`DomainWorld`] is constructed, handing the embedder /
 /// personality its [`DomainControl`] before execution begins.
 pub type OnDomainCreated = Arc<dyn Fn(DomainId, DomainControl) + Send + Sync>;
+
+/// Factory minting a custom backing [`temen_mem::Region`] of `2^size_log2` initial bytes for each
+/// detached child window (e.g. `browser/`'s `child_window`, which gives each child a growable
+/// `WebAssembly.Memory` bounded by `temen_set_mem_grant`, `#1414 5d`). Returning `None` refuses
+/// the child spawn.
+pub type ChildWindowFactory = Arc<dyn Fn(u8) -> Option<Arc<temen_mem::Region>> + Send + Sync>;
 
 /// Configuration for running a compiled [`Engine`] module in a [`DomainWorld`].
 pub struct RunConfig {
@@ -291,6 +308,9 @@ pub struct RunConfig {
     /// Optional pre-allocated [`temen_mem::Region`] (e.g. `browser/` `Region::Foreign` or
     /// `Region::shared`) mounted directly as the backing window for `Engine::Bytecode`.
     pub external_region: Option<Arc<temen_mem::Region>>,
+    /// Optional factory minting a custom [`temen_mem::Region`] for each detached child window
+    /// (inherited by all descendant domains in the runtime).
+    pub child_window: Option<ChildWindowFactory>,
     /// Optional wall-clock deadline enforced via `DomainControl::kill()` on native targets.
     #[cfg(not(target_family = "wasm"))]
     pub deadline: Option<std::time::Duration>,
@@ -324,13 +344,14 @@ impl Default for RunConfig {
         RunConfig {
             limits: Limits::default(),
             fuel_chunk: 4096,
-            quantum: 256,
+            quantum: 4096,
             mode: RunMode::Cooperative,
             memory_size_log2: None,
             reserved_size_log2: None,
             init_mem: None,
             args_blob: None,
             external_region: None,
+            child_window: None,
             #[cfg(not(target_family = "wasm"))]
             deadline: None,
             hooks: Arc::new(NoopLifecycleHooks),

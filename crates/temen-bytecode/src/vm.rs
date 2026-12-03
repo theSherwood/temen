@@ -92,7 +92,7 @@ impl<'a> MemView<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn check_page_prots(&self, eff: u64, len: u64, write: bool) -> Result<(), Trap> {
         let Some(prots) = self.page_prots else {
             return Ok(());
@@ -100,21 +100,34 @@ impl<'a> MemView<'a> {
         if len == 0 {
             return Ok(());
         }
-        let page = self.page();
-        let first = (eff / page) as usize;
-        let last = ((eff + len - 1) / page) as usize;
+        let shift = self.page().trailing_zeros();
+        let first = (eff >> shift) as usize;
+        let last = ((eff + len - 1) >> shift) as usize;
+        if first == last {
+            return match prots.get(first).copied().unwrap_or(PageProt::None) {
+                PageProt::Rw => Ok(()),
+                PageProt::Ro if !write => Ok(()),
+                PageProt::None | PageProt::Ro => Err(Trap::MemoryFault),
+            };
+        }
         for pg in first..=last {
             match prots.get(pg).copied().unwrap_or(PageProt::None) {
-                PageProt::None => return Err(Trap::MemoryFault),
-                PageProt::Ro if write => return Err(Trap::MemoryFault),
-                PageProt::Ro | PageProt::Rw => {}
+                PageProt::Rw => {}
+                PageProt::Ro if !write => {}
+                PageProt::None | PageProt::Ro => return Err(Trap::MemoryFault),
             }
         }
         Ok(())
     }
 
-    #[inline]
-    fn check_read(&self, addr: u64, offset: u64, width: u32) -> Result<(&'a Region, u64), Trap> {
+    #[inline(always)]
+    fn check_access(
+        &self,
+        addr: u64,
+        offset: u64,
+        width: u32,
+        write: bool,
+    ) -> Result<(&'a Region, u64), Trap> {
         let (Some(region), Some(win)) = (self.region, self.window) else {
             return Err(Trap::MemoryFault);
         };
@@ -122,21 +135,26 @@ impl<'a> MemView<'a> {
         if eff < self.null_guard {
             return Err(Trap::MemoryFault);
         }
-        self.check_page_prots(eff, u64::from(width), false)?;
-        Ok((region, eff))
-    }
-
-    #[inline]
-    fn check_write(&self, addr: u64, offset: u64, width: u32) -> Result<(&'a Region, u64), Trap> {
-        let (region, eff) = self.check_read(addr, offset, width)?;
-        self.check_page_prots(eff, u64::from(width), true)?;
-        let end = eff + u64::from(width);
-        for &(ro_start, ro_end) in self.readonly_ranges {
-            if eff < ro_end && end > ro_start {
-                return Err(Trap::MemoryFault);
+        self.check_page_prots(eff, u64::from(width), write)?;
+        if write && !self.readonly_ranges.is_empty() {
+            let end = eff + u64::from(width);
+            for &(ro_start, ro_end) in self.readonly_ranges {
+                if eff < ro_end && end > ro_start {
+                    return Err(Trap::MemoryFault);
+                }
             }
         }
         Ok((region, eff))
+    }
+
+    #[inline(always)]
+    fn check_read(&self, addr: u64, offset: u64, width: u32) -> Result<(&'a Region, u64), Trap> {
+        self.check_access(addr, offset, width, false)
+    }
+
+    #[inline(always)]
+    fn check_write(&self, addr: u64, offset: u64, width: u32) -> Result<(&'a Region, u64), Trap> {
+        self.check_access(addr, offset, width, true)
     }
 
     #[inline]
@@ -156,7 +174,7 @@ impl<'a> MemView<'a> {
             return Err(Trap::MemoryFault);
         }
         self.check_page_prots(eff, len, write)?;
-        if write {
+        if write && !self.readonly_ranges.is_empty() {
             for &(ro_start, ro_end) in self.readonly_ranges {
                 if eff < ro_end && end > ro_start {
                     return Err(Trap::MemoryFault);

@@ -139,12 +139,34 @@ pub enum MemEvent {
     AtomicCmpxchg { addr: u64, width: u8 },
 }
 
+impl MemEvent {
+    /// Primary guest window address targeted by this memory event (used for `fault_addr` reporting).
+    pub fn fault_addr(&self) -> u64 {
+        match *self {
+            MemEvent::Load { addr, .. }
+            | MemEvent::Store { addr, .. }
+            | MemEvent::AtomicLoad { addr, .. }
+            | MemEvent::AtomicStore { addr, .. }
+            | MemEvent::AtomicRmw { addr, .. }
+            | MemEvent::AtomicCmpxchg { addr, .. } => addr,
+            MemEvent::Copy { dst, .. } | MemEvent::Fill { dst, .. } => dst,
+        }
+    }
+}
+
 /// Inspect the upcoming bytecode op at `state.current_pc()` to classify any guest memory event it
 /// will perform.
 pub fn inspect_mem_event(code: &Code, state: &ExecState) -> Option<MemEvent> {
+    inspect_mem_event_at(code, state, 0)
+}
+
+/// Inspect the bytecode op `pc_back` instructions before `state.current_pc()` (`0` = upcoming op
+/// before stepping; `1` = the faulting op just fetched before trapping with `MemoryFault`).
+pub fn inspect_mem_event_at(code: &Code, state: &ExecState, pc_back: usize) -> Option<MemEvent> {
     let (func, pc) = state.current_pc()?;
+    let idx = (pc as usize).checked_sub(pc_back)?;
     let cf = code.funcs.get(func as usize)?;
-    let op = cf.ops.get(pc as usize)?;
+    let op = cf.ops.get(idx)?;
     let reg_u64 = |r: u32| state.read_frame_reg(0, r).map(|v| v.i64() as u64);
 
     match *op {

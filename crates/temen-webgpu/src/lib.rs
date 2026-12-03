@@ -31,9 +31,11 @@ use temen_gpu::command::*;
 use temen_gpu::enums::*;
 use temen_gpu::{Backend, Fault, Id, Readback, SurfaceInfo};
 #[cfg(feature = "cap")]
-use temen_interp::{GuestMem, RegionMinter, Trap};
+use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem};
 #[cfg(feature = "cap")]
 use temen_run::HostCap;
+#[cfg(feature = "cap")]
+use temen_runtime::CapHandler;
 
 /// What an embedder's window must be for [`Surface::Window`]: wgpu's, so that an embedder names
 /// it without depending on wgpu itself. A winit window is one, as is anything with raw window and
@@ -141,24 +143,33 @@ impl Frames {
 /// own device, made on first use.
 #[cfg(feature = "cap")]
 pub fn webgpu_cap(surface: Surface) -> HostCap {
-    HostCap::host_proc(0, move |_, _| {
-        let mut gpu = temen_gpu::Gpu::new(Wgpu::new(surface.clone()));
-        let h: temen_interp::HostProc = Box::new(
-            move |op: u32,
-                  args: &[i64],
-                  out: &mut [i64],
-                  mem: Option<&mut dyn GuestMem>,
-                  _minter: Option<&mut dyn RegionMinter>|
-                  -> Result<(), Trap> {
-                let r = match mem {
-                    Some(m) => gpu.call(op, args, Some(&mut Window(m))),
-                    None => gpu.call(op, args, None),
-                };
-                temen_interp::put_results(out, &[r])
-            },
-        );
-        // The guest's objects live on the GPU, which nothing here serializes (#1699).
-        Some((h, temen_interp::CapState::Uncaptured))
+    struct WgpuCap(Mutex<temen_gpu::Gpu<Wgpu>>);
+
+    impl CapHandler for WgpuCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            args: &[i64],
+            mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            let mut gpu = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let r = match mem {
+                Some(m) => gpu.call(op, args, Some(&mut Window(m))),
+                None => gpu.call(op, args, None),
+            };
+            CapOutcome::Ready(vec![r])
+        }
+    }
+
+    // The guest's objects live on the GPU, which nothing here serializes (#1699).
+    HostCap::cap_handler(0, move || {
+        Arc::new(WgpuCap(Mutex::new(temen_gpu::Gpu::new(Wgpu::new(
+            surface.clone(),
+        )))))
     })
 }
 
@@ -169,15 +180,18 @@ pub fn adapter_available() -> bool {
 
 /// The guest's window, as the protocol reaches it.
 #[cfg(feature = "cap")]
-struct Window<'m>(&'m mut dyn GuestMem);
+struct Window<'m>(&'m dyn GuestMem);
 
 #[cfg(feature = "cap")]
 impl temen_gpu::Window for Window<'_> {
     fn read(&mut self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-        self.0.read_bytes(ptr, len)
+        let len = usize::try_from(len).ok()?;
+        let mut buf = vec![0u8; len];
+        self.0.read_bytes(ptr, &mut buf).ok()?;
+        Some(buf)
     }
     fn write(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
-        self.0.write_bytes(ptr, bytes)
+        self.0.write_bytes(ptr, bytes).ok()
     }
 }
 

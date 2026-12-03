@@ -10,8 +10,9 @@
 //! The plan is also the document a guest graph-runner would read (#1717, option B), so moving the
 //! generation into a guest later changes where this runs, not what it reads.
 
-use temen_interp::{bytecode, Host, Trap, Value};
 use temen_ir::Module;
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{compile_bytecode, Engine, GrantKind, InitialGrant, RunConfig, RunMode};
 
 /// The root's own window: grant records, the capability names they point at, and each node's argv
 /// payload, all above the NULL guard (#1094). A plan that does not fit is refused, not truncated.
@@ -271,25 +272,41 @@ impl Plan {
         ))
     }
 
-    /// Grant the root what it takes besides `caps` — an Instantiator over its own window, one `Module`
-    /// per node (`modules`, in node order) and the budget every node's window is minted from — and
-    /// return its args in the order [`root_src`](Self::root_src)'s params declare: `inst`, the modules,
-    /// the budget, then `caps` (already granted on `host`, one handle per [`Plan::caps`] name).
+    /// Append the root's own grants (`Instantiator`, one `Module` per node, and the unbounded
+    /// budget) onto `cfg.initial_grants` after `cfg`'s existing grants, returning its args in the
+    /// order [`root_src`](Self::root_src)'s params declare: `inst`, the modules, the budget, then
+    /// `cap_handles` (already populated in `cfg.initial_grants`, one handle per [`Plan::caps`] name).
     ///
     /// The budget is unbounded on its own level: it pays for each node's window and for what the node
     /// grows past it (#1909), so a node grows as freely as it would at the root, bounded by its own
     /// memory, not by its declared size.
-    pub fn root_args(&self, host: &mut Host, modules: &[&Module], caps: &[i32]) -> Vec<Value> {
+    pub fn root_grants_and_args(
+        &self,
+        cfg: &mut RunConfig,
+        modules: &[Engine],
+        cap_handles: &[i32],
+    ) -> Vec<i64> {
         debug_assert_eq!(modules.len(), self.nodes.len());
-        debug_assert_eq!(caps.len(), self.caps.len());
-        let inst = host.grant_instantiator();
-        let mods: Vec<i32> = modules.iter().map(|m| host.grant_module(m)).collect();
-        let budget = host.grant_budget(-1, -1, -1);
+        debug_assert_eq!(cap_handles.len(), self.caps.len());
+        let mut push = |kind: GrantKind| -> i32 {
+            let slot = cfg.initial_grants.len() as u32;
+            cfg.initial_grants.push(InitialGrant {
+                name: String::new(),
+                kind,
+            });
+            temen_ir::handles::pack(slot, 1)
+        };
+        let inst = push(GrantKind::Instantiator);
+        let mods: Vec<i32> = modules
+            .iter()
+            .map(|e| push(GrantKind::Module(e.clone())))
+            .collect();
+        let budget = push(GrantKind::BudgetLimits(Limits::default()));
         std::iter::once(inst)
             .chain(mods)
             .chain(std::iter::once(budget))
-            .chain(caps.iter().copied())
-            .map(Value::I32)
+            .chain(cap_handles.iter().copied())
+            .map(i64::from)
             .collect()
     }
 }
@@ -316,27 +333,42 @@ pub fn spawn_rec_ir(
 /// How the last node ended, from what the root returns ([`Plan::root_src`]): its result if it returned,
 /// else the trap it ended in — the run's outcome is the node's, as a node's join answers it (#2066).
 /// A root that itself trapped ends the run with its trap.
-pub fn outcome(root: Result<Vec<Value>, Trap>) -> Result<Vec<Value>, Trap> {
-    match root?.as_slice() {
-        [Value::I64(0), value] => Ok(vec![*value]),
-        [Value::I64(status), _] => Err(Trap::from_code(*status).unwrap_or(Trap::Malformed)),
-        _ => Err(Trap::Malformed),
+pub fn outcome(root: ContextExit) -> ContextExit {
+    match root {
+        ContextExit::Returned(vals) => match vals.as_slice() {
+            [0, value] => ContextExit::Returned(vec![*value]),
+            [status, _] => {
+                ContextExit::Trapped(Trap::from_code(*status).unwrap_or(Trap::Malformed))
+            }
+            _ => ContextExit::Trapped(Trap::Malformed),
+        },
+        other => other,
     }
 }
 
-/// Run `plan` to completion on the pump: generate the root, grant it [`Plan::root_args`] over `host`
-/// (which already holds `caps`), and return the last node's outcome ([`outcome`]). The nodes run as
-/// the root's detached children, interleaved, so a pipe's reader can wait for its writer.
+/// Run `plan` to completion on `temen-runtime` (Cooperative mode): generate the root, grant it
+/// [`Plan::root_grants_and_args`] over `cfg` (which already holds `cap_handles`), and return the
+/// last node's outcome ([`outcome`]). The nodes run as the root's detached children, interleaved,
+/// so a pipe's reader can wait for its writer.
 pub fn run(
     plan: &Plan,
     modules: &[&Module],
-    mut host: Host,
-    caps: &[i32],
-) -> Result<Vec<Value>, Trap> {
+    mut cfg: RunConfig,
+    cap_handles: &[i32],
+) -> Result<Vec<i64>, Trap> {
     let src = plan.root_src().map_err(|_| Trap::Malformed)?;
     let root = temen_text::parse_module(&src).map_err(|_| Trap::Malformed)?;
-    let args = plan.root_args(&mut host, modules, caps);
-    let mut fuel = u64::MAX;
-    let ran = bytecode::compile_and_run_with_host(&root, 0, &args, &mut fuel, &mut host);
-    outcome(ran.ok_or(Trap::Malformed)?)
+    let root_eng = compile_bytecode(&root).map_err(|_| Trap::Malformed)?;
+    let mut node_engs = Vec::with_capacity(modules.len());
+    for m in modules {
+        node_engs.push(compile_bytecode(m).map_err(|_| Trap::Malformed)?);
+    }
+    let args = plan.root_grants_and_args(&mut cfg, &node_engs, cap_handles);
+    cfg.mode = RunMode::Cooperative;
+    let out = temen_runtime::run(root_eng, 0, &args, cfg);
+    match outcome(out.exit) {
+        ContextExit::Returned(vals) => Ok(vals),
+        ContextExit::Exited(code) => Err(Trap::Exit(code)),
+        ContextExit::Trapped(t) => Err(t),
+    }
 }

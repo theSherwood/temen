@@ -96,15 +96,67 @@ pub(crate) fn grant_js_caps(host: &mut Host, names: &[String]) -> Vec<(String, i
         .collect()
 }
 
+/// Grant `names` onto `temen-runtime`'s `CapRouter` and `initial_grants` (each routed by its
+/// `inner_handle = JS_CAP_HANDLE_BASE + slot`, matching [`grant_js_caps`]).
+pub(crate) const JS_CAP_HANDLE_BASE: i32 = 10_000;
+
+struct JsCapHandler;
+
+impl temen_runtime::CapHandler for JsCapHandler {
+    fn call(
+        &self,
+        _domain: temen_kernel::DomainId,
+        _ctx: temen_kernel::ContextId,
+        handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn temen_kernel::GuestMem>,
+    ) -> temen_kernel::CapOutcome {
+        let slot = (handle - JS_CAP_HANDLE_BASE) as u32;
+        temen_kernel::CapOutcome::Ready(vec![dispatch_kernel(slot, op, args, mem)])
+    }
+}
+
+pub(crate) fn grant_js_caps_runtime(
+    names: &[String],
+    router: &mut temen_runtime::CapRouter,
+    grants: &mut Vec<temen_runtime::InitialGrant>,
+) {
+    if names.is_empty() {
+        return;
+    }
+    let handler: Arc<dyn temen_runtime::CapHandler> = Arc::new(JsCapHandler);
+    for (slot, name) in names.iter().enumerate() {
+        let inner_handle = JS_CAP_HANDLE_BASE + slot as i32;
+        router.route_handle(
+            temen_ir::cap_id::HOST_PROC,
+            inner_handle,
+            Arc::clone(&handler),
+        );
+        grants.push(temen_runtime::InitialGrant {
+            name: name.clone(),
+            kind: temen_runtime::GrantKind::Host {
+                type_id: temen_ir::cap_id::HOST_PROC,
+                inner_handle,
+            },
+        });
+    }
+}
+
 // ---- the calling guest's window, as seen from JS ----------------------------------------------
+
+enum JsMemPtr {
+    Interp(*mut dyn GuestMem),
+    Kernel(*const dyn temen_kernel::GuestMem),
+}
 
 /// An opaque handle to the calling guest's window, live only for the duration of one capability
 /// call. Reachable only through [`temen_jspb_read`] / [`temen_jspb_write`], each bounds-checked
 /// against the window and fail-closed — the raw window pointer never crosses to JS. (The C ABI's
 /// `TemenGuestMem` (F5) is the same shim for `temen-capi`'s function-pointer callbacks.)
-#[repr(C)]
 pub struct JsGuestMem {
-    mem: *mut dyn GuestMem,
+    mem: JsMemPtr,
 }
 
 /// Copy `len` bytes from guest window offset `ptr` into a cdylib buffer and return its pointer, for
@@ -118,8 +170,14 @@ pub unsafe extern "C" fn temen_jspb_read(mem: *mut JsGuestMem, ptr: u64, len: us
     let Some(shim) = mem.as_ref() else {
         return core::ptr::null();
     };
-    let m = &*shim.mem;
-    match m.read_bytes(ptr, len as u64) {
+    let bytes = match shim.mem {
+        JsMemPtr::Interp(p) => (&*p).read_bytes(ptr, len as u64),
+        JsMemPtr::Kernel(p) => {
+            let mut buf = vec![0u8; len];
+            (&*p).read_bytes(ptr, &mut buf).ok().map(|()| buf)
+        }
+    };
+    match bytes {
         Some(bytes) => SCRATCH.with(|s| {
             let mut slot = s.get();
             stash(&mut slot, bytes);
@@ -151,10 +209,15 @@ pub unsafe extern "C" fn temen_jspb_write(
         return -1;
     }
     let data = core::slice::from_raw_parts(src, len);
-    let m = &mut *shim.mem;
-    match m.write_bytes(ptr, data) {
-        Some(()) => 0,
-        None => -1,
+    match shim.mem {
+        JsMemPtr::Interp(p) => match (&mut *p).write_bytes(ptr, data) {
+            Some(()) => 0,
+            None => -1,
+        },
+        JsMemPtr::Kernel(p) => match (&*p).write_bytes(ptr, data) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        },
     }
 }
 
@@ -167,7 +230,32 @@ fn dispatch(slot: u32, op: u32, args: &[i64], mem: Option<&mut dyn GuestMem>) ->
                 // SAFETY: erase the borrow's lifetime to carry it through the opaque handle. The
                 // pointer is dereferenced (by `temen_jspb_read`/`write`) only while JS is inside
                 // this call — `m`'s borrow is live and otherwise untouched, so no aliasing.
-                mem: unsafe { core::mem::transmute::<&mut dyn GuestMem, *mut dyn GuestMem>(m) },
+                mem: JsMemPtr::Interp(unsafe {
+                    core::mem::transmute::<&mut dyn GuestMem, *mut dyn GuestMem>(m)
+                }),
+            };
+            call_js(slot, op, args, &mut shim as *mut JsGuestMem)
+        }
+        None => call_js(slot, op, args, core::ptr::null_mut()),
+    }
+}
+
+fn dispatch_kernel(
+    slot: u32,
+    op: u32,
+    args: &[i64],
+    mem: Option<&dyn temen_kernel::GuestMem>,
+) -> i64 {
+    match mem {
+        Some(m) => {
+            let mut shim = JsGuestMem {
+                // SAFETY: lifetime erased only for the synchronous `call_js` invocation.
+                mem: JsMemPtr::Kernel(unsafe {
+                    core::mem::transmute::<
+                        &dyn temen_kernel::GuestMem,
+                        *const (dyn temen_kernel::GuestMem + 'static),
+                    >(m)
+                }),
             };
             call_js(slot, op, args, &mut shim as *mut JsGuestMem)
         }

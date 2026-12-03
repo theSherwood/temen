@@ -32,7 +32,6 @@ pub struct BytecodeMem {
     reserved: u64,
     mapped: AtomicU64,
     state: RwLock<MemState>,
-    readonly_ranges: Vec<(u64, u64)>,
     null_guard: u64,
 }
 
@@ -107,11 +106,14 @@ impl BytecodeMem {
         if region.len() < initial_bytes {
             return Err(Trap::MemoryFault);
         }
-        let reserved_bytes = reserved_bytes.min(region.len()).max(initial_bytes);
+        let reserved_bytes = if region.can_grow() {
+            reserved_bytes.max(initial_bytes)
+        } else {
+            reserved_bytes.min(region.len()).max(initial_bytes)
+        };
 
         let npages = initial_bytes.div_ceil(page) as usize;
         let mut prots = vec![PageProt::Rw; npages];
-        let mut readonly_ranges = Vec::new();
 
         for d in initial_data {
             let end = d
@@ -123,7 +125,6 @@ impl BytecodeMem {
             }
             region.write_from(d.offset, &d.bytes);
             if d.readonly && !d.bytes.is_empty() {
-                readonly_ranges.push((d.offset, end));
                 let aligned_off = d.offset & !(page - 1);
                 let aligned_end = end.div_ceil(page) * page;
                 let first_pg = (aligned_off / page) as usize;
@@ -158,7 +159,6 @@ impl BytecodeMem {
                 backed: BTreeMap::new(),
                 shadow: None,
             }),
-            readonly_ranges,
             null_guard,
         }))
     }
@@ -203,7 +203,6 @@ impl BytecodeMem {
                 backed: st.backed.clone(),
                 shadow: st.shadow,
             }),
-            readonly_ranges: self.readonly_ranges.clone(),
             null_guard: self.null_guard,
         })
     }
@@ -339,7 +338,7 @@ impl BytecodeMem {
         let view = MemView {
             region: Some(self.region.as_ref()),
             window: Some(Window::with_mapped(self.reserved_log2, mapped)),
-            readonly_ranges: &self.readonly_ranges,
+            readonly_ranges: &[],
             page_prots: Some(st.prots.as_slice()),
             null_guard: self.null_guard,
             page_size: self.page_size,
@@ -391,20 +390,14 @@ impl BytecodeMem {
         if offset < self.null_guard || end > mapped {
             return Err(Trap::MemoryFault);
         }
-        let first = (offset / self.page_size) as usize;
-        let last = ((end - 1) / self.page_size) as usize;
+        let shift = self.page_size.trailing_zeros();
+        let first = (offset >> shift) as usize;
+        let last = ((end - 1) >> shift) as usize;
         for pg in first..=last {
             match prots.get(pg).copied().unwrap_or(PageProt::None) {
                 PageProt::None => return Err(Trap::MemoryFault),
                 PageProt::Ro if write => return Err(Trap::MemoryFault),
                 PageProt::Ro | PageProt::Rw => {}
-            }
-        }
-        if write {
-            for &(ro_start, ro_end) in &self.readonly_ranges {
-                if offset < ro_end && end > ro_start {
-                    return Err(Trap::MemoryFault);
-                }
             }
         }
         Ok(())
@@ -539,6 +532,9 @@ impl GuestMem for BytecodeMem {
         if rounded > self.reserved {
             return Err(Trap::MemoryFault);
         }
+        if self.region.can_grow() && rounded > self.region.len() && !self.region.grow_to(rounded) {
+            return Err(Trap::MemoryFault);
+        }
         let target_pages = (rounded / page) as usize;
         if target_pages > st.prots.len() {
             st.prots.resize(target_pages, PageProt::Rw);
@@ -592,7 +588,7 @@ impl GuestMem for BytecodeMem {
         }
         let span_len = (last - first + 1) * page;
         if prot == PageProt::None {
-            let cur_mapped = self.mapped();
+            let cur_mapped = self.mapped().min(self.region.len());
             let zero_end = rounded_end.min(cur_mapped);
             if zero_end > offset {
                 self.region.zero(offset, zero_end - offset);
@@ -602,6 +598,12 @@ impl GuestMem for BytecodeMem {
                 st.prots[pg as usize] = PageProt::None;
             }
             return Ok(());
+        }
+        if self.region.can_grow()
+            && rounded_end > self.region.len()
+            && !self.region.grow_to(rounded_end)
+        {
+            return Err(errno::ENOMEM);
         }
         let target_pages = (rounded_end / page) as usize;
         if target_pages > st.prots.len() {
@@ -623,7 +625,7 @@ impl GuestMem for BytecodeMem {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let (first, last, rounded_end) =
             validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)?;
-        let cur_mapped = self.mapped();
+        let cur_mapped = self.mapped().min(self.region.len());
         for pg in first..=last {
             let was_backed = st.backed.remove(&pg).is_some();
             let pg_off = pg * page;
@@ -640,6 +642,9 @@ impl GuestMem for BytecodeMem {
     }
 
     fn tail_anon_bytes(&self, declared: u64) -> u64 {
+        if self.region.can_grow() {
+            return self.region.len().saturating_sub(declared);
+        }
         let page = self.page_size;
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let first_tail = declared.div_ceil(page) as usize;
@@ -661,11 +666,14 @@ impl GuestMem for BytecodeMem {
         }
         let page = self.page_size;
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let Ok((first, last, _)) =
+        let Ok((first, last, rounded_end)) =
             validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)
         else {
             return 0;
         };
+        if self.region.can_grow() {
+            return rounded_end.saturating_sub(self.region.len().max(declared));
+        }
         let first_tail = declared.div_ceil(page);
         let start = first.max(first_tail);
         if start > last {
@@ -690,6 +698,12 @@ impl GuestMem for BytecodeMem {
         let (first, last, rounded_end) =
             validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)?;
         if prot != PageProt::None {
+            if self.region.can_grow()
+                && rounded_end > self.region.len()
+                && !self.region.grow_to(rounded_end)
+            {
+                return Err(errno::ENOMEM);
+            }
             let target_pages = (rounded_end / page) as usize;
             if target_pages > st.prots.len() {
                 st.prots.resize(target_pages, PageProt::None);
@@ -761,10 +775,11 @@ impl GuestMem for BytecodeMem {
         }
         let prot = if writable { PageProt::Rw } else { PageProt::Ro };
         let cur_mapped = self.mapped();
+        let zero_lim = cur_mapped.min(self.region.len());
         for pg in first..=last {
             let pg_off = pg * page;
-            if !st.backed.contains_key(&pg) && pg_off < cur_mapped {
-                let zlen = (cur_mapped - pg_off).min(page);
+            if !st.backed.contains_key(&pg) && pg_off < zero_lim {
+                let zlen = (zero_lim - pg_off).min(page);
                 self.region.zero(pg_off, zlen);
             }
             let rel = (pg - first) * page;

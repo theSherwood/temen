@@ -17,12 +17,13 @@ publish = false
 # The capability a guest is granted (`webgpu_cap`), which needs temen's VM. A host that runs the
 # protocol in-process, with no guest, turns it off and takes the backend alone (`Wgpu`).
 default = ["cap"]
-cap = ["dep:temen-run", "dep:temen-interp"]
+cap = ["dep:temen-run", "dep:temen-kernel", "dep:temen-runtime"]
 
 [dependencies]
 temen-gpu = { path = "../temen-gpu" }
 temen-run = { path = "../temen-run", optional = true }
-temen-interp = { path = "../temen-interp", optional = true }
+temen-kernel = { path = "../temen-kernel", optional = true }
+temen-runtime = { path = "../temen-runtime", optional = true }
 wgpu = "24"
 pollster = "0.4"
 
