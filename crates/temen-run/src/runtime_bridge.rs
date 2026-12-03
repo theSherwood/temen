@@ -25,8 +25,8 @@ use temen_runtime::std_caps::{
     STD_HANDLE_EXIT, STD_HANDLE_STDERR, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
 };
 use temen_runtime::{
-    compile_bytecode, compile_cranelift, run as runtime_run, CapHandler, CapRouter, DomainSession,
-    Engine, GrantKind, ImportSlotRule, InitialGrant, JitGrantConfig, OfferPolicy,
+    compile_bytecode, compile_cranelift, run as runtime_run, CapHandler, CapRouter, CodeCache,
+    DomainSession, Engine, GrantKind, ImportSlotRule, InitialGrant, JitGrantConfig, OfferPolicy,
     RunConfig as RuntimeConfig, RunMode, StdPowerbox, TrapFrameLoc,
 };
 
@@ -68,8 +68,16 @@ pub(crate) enum RuntimeGrant {
         inner_handle: i32,
         op: u32,
     },
-    /// Whole-window `AddressSpace` capability (`HostCap::memory(op)`).
+    /// Whole-window `AddressSpace` capability (`HostCap::memory(op)`, unbounded `u64::MAX` ceiling).
     AddressSpace { op: u32 },
+    /// Bounded `AddressSpace` over `[0, win)` (`HostCap::address_space(op)`).
+    AddressSpaceWindow { op: u32 },
+    /// §14 `Instantiator` capability (`HostCap::instantiator()`).
+    Instantiator,
+    /// §14 / exec `ModuleLoader` capability (`HostCap::module_loader()`).
+    ModuleLoader,
+    /// Pre-verified `Module` capability (`HostCap::module(Arc<Module>)`).
+    Module(Arc<Module>),
     /// Child `Budget` split from root with `mem` byte ceiling (`HostCap::detached_budget`).
     DetachedBudget { mem: u64 },
     /// Stateless pure guest offer (`HostCap::offer_func`).
@@ -285,6 +293,33 @@ impl IfaceHostAdapter {
     }
 }
 
+/// Native `CapHandler` backing `Instance::with_mem_hooks` on `temen-runtime`.
+struct MemHookCapHandler {
+    hook: Mutex<crate::MemHookFn>,
+}
+
+impl CapHandler for MemHookCapHandler {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        let Some(ev) = crate::decode_mem_event(op, args) else {
+            return CapOutcome::Trap(KernelTrap::Malformed);
+        };
+        let mut f = self.hook.lock().unwrap_or_else(|e| e.into_inner());
+        match (*f)(ev) {
+            Ok(()) => CapOutcome::Ready(Vec::new()),
+            Err(t) => CapOutcome::Trap(map_interp_trap(t)),
+        }
+    }
+}
+
 /// Process-wide OS mappings (#2268 `maps_pool`) and virtual address space (#2305 `reserved_pool`)
 /// admission guard. Holds the run's root activation against the shared process pools until dropped,
 /// refusing admission with `ThreadFault` before window allocation when the process pool is full.
@@ -319,13 +354,20 @@ fn kernel_limits(limits: &Limits) -> KernelLimits {
     }
 }
 
-/// Compile `m` for `backend` (`Bytecode` or `Jit`) on `temen-runtime`, returning `None` if the
-/// target engine declines this module (or for `Backend::TreeWalk`).
-fn compile_for_backend(backend: Backend, m: &Module) -> Option<Engine> {
-    match backend {
-        Backend::TreeWalk => None,
-        Backend::Bytecode => compile_bytecode(m).ok(),
-        Backend::Jit => compile_cranelift(m).ok(),
+/// Compile `m` for `backend` (`Bytecode` or `Jit`) on `temen-runtime`, consulting `code_cache`
+/// when present. Returns `None` if the target engine declines this module (or for
+/// `Backend::TreeWalk`).
+fn compile_for_backend(
+    backend: Backend,
+    m: &Module,
+    code_cache: Option<&Arc<CodeCache>>,
+) -> Option<Engine> {
+    match (backend, code_cache) {
+        (Backend::TreeWalk, _) => None,
+        (Backend::Bytecode, Some(cache)) => cache.get_or_compile_bytecode(m).ok(),
+        (Backend::Bytecode, None) => compile_bytecode(m).ok(),
+        (Backend::Jit, Some(cache)) => cache.get_or_compile_cranelift(m).ok(),
+        (Backend::Jit, None) => compile_cranelift(m).ok(),
     }
 }
 
@@ -506,6 +548,7 @@ fn wire_host_cap(
     name: &str,
     cap: &HostCap,
     for_import_slot: bool,
+    code_cache: Option<&Arc<CodeCache>>,
     cfg: &mut RuntimeConfig,
     router: &mut CapRouter,
     iface_adapters: &mut Vec<Arc<IfaceHostAdapter>>,
@@ -551,6 +594,51 @@ fn wire_host_cap(
             });
             Some(rule)
         }
+        RuntimeGrant::AddressSpaceWindow { op } => {
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::AddressSpace { base: 0, size: win },
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: *op,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::Instantiator => {
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::Instantiator,
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: 0,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::ModuleLoader => {
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::ModuleLoader,
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: 0,
+            });
+            Some(rule)
+        }
+        RuntimeGrant::Module(module) => {
+            let eng = compile_for_backend(backend, module, code_cache)?;
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::Module(eng),
+            });
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: 0,
+            });
+            Some(rule)
+        }
         RuntimeGrant::DetachedBudget { mem } => {
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
@@ -570,7 +658,7 @@ fn wire_host_cap(
             export_idx,
             op,
         } => {
-            let eng = compile_for_backend(backend, provider)?;
+            let eng = compile_for_backend(backend, provider, code_cache)?;
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
                 kind: GrantKind::PureOffer {
@@ -590,7 +678,7 @@ fn wire_host_cap(
             op,
             policy,
         } => {
-            let eng = compile_for_backend(backend, provider)?;
+            let eng = compile_for_backend(backend, provider, code_cache)?;
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
                 kind: GrantKind::AnimatedOffer {
@@ -685,8 +773,7 @@ fn wire_host_cap(
 
 /// Build a 100% native `temen-runtime` [`RuntimeConfig`] for `inst` (either fixed §3e powerbox or
 /// custom `Imports` registry + `extra_caps`). Returns `None` only when the run uses an unmigrated
-/// legacy feature (`mem_hooks`, durable `Host` shadow, `limits.{channel,maps}`, or an opaque
-/// `HostCap::custom` closure).
+/// legacy feature (`limits.{channel,maps}` or an opaque `HostCap::custom` closure).
 #[allow(clippy::too_many_arguments)]
 fn build_native_setup(
     backend: Backend,
@@ -697,11 +784,9 @@ fn build_native_setup(
     args_blob: Option<Vec<u8>>,
     extra_caps: &[(&str, HostCap)],
     parallel: bool,
+    code_cache: Option<&Arc<CodeCache>>,
 ) -> Option<NativeRunSetup> {
-    if inst.hooks.is_some() || !limits_supported_natively(limits) {
-        return None;
-    }
-    if module.memory.is_some_and(|mc| mc.shadow.is_some()) {
+    if !limits_supported_natively(limits) {
         return None;
     }
 
@@ -725,6 +810,7 @@ fn build_native_setup(
         reserved_size_log2: Some(temen_ir::default_reserved_log2()),
         args_blob,
         deadline: limits.deadline,
+        code_cache: code_cache.cloned(),
         ..RuntimeConfig::default()
     };
 
@@ -732,6 +818,29 @@ fn build_native_setup(
     let mut shared_handles = HashMap::new();
     let mut next_inner_handle = 100i32;
     let mut posix_attached: Option<(temen_posix::Posix, bool)> = None;
+
+    // Memory hooks first: `Instance::with_mem_hooks` bakes the first deterministic handle
+    // (`temen_ir::handles::pack(0, 1)`) into the instrumented `call.cap`s, which matches the
+    // very first entry of `cfg.initial_grants` on a fresh `Powerbox`.
+    if let Some(hooks) = &inst.hooks {
+        debug_assert_eq!(hooks.handle, temen_ir::handles::pack(0, 1));
+        let inner = next_inner_handle;
+        next_inner_handle += 1;
+        router.route_handle(
+            cap_id::HOST_PROC,
+            inner,
+            Arc::new(MemHookCapHandler {
+                hook: Mutex::new((hooks.make)()),
+            }),
+        );
+        cfg.initial_grants.push(InitialGrant {
+            name: String::new(),
+            kind: GrantKind::Host {
+                type_id: cap_id::HOST_PROC,
+                inner_handle: inner,
+            },
+        });
+    }
 
     match &inst.binding {
         Some(b) => {
@@ -744,6 +853,7 @@ fn build_native_setup(
                     name,
                     cap,
                     true,
+                    code_cache,
                     &mut cfg,
                     &mut router,
                     &mut iface_adapters,
@@ -825,7 +935,7 @@ fn build_native_setup(
                     }),
                 });
                 if let Some(Ok(child_mod)) = temen_ir::child_image(module) {
-                    let child_engine = compile_for_backend(backend, &child_mod)?;
+                    let child_engine = compile_for_backend(backend, &child_mod, code_cache)?;
                     cfg.initial_grants.push(InitialGrant {
                         name: "child".to_string(),
                         kind: GrantKind::Module(child_engine),
@@ -842,6 +952,7 @@ fn build_native_setup(
             name,
             cap,
             false,
+            code_cache,
             &mut cfg,
             &mut router,
             &mut iface_adapters,
@@ -945,20 +1056,37 @@ pub(crate) fn try_run_instance_native_with_stdio(
     parallel: bool,
     live_stdio: bool,
 ) -> Option<Result<Run, String>> {
-    if config.jit_code.is_some() || matches!(backend, Backend::TreeWalk) {
+    if matches!(backend, Backend::TreeWalk)
+        || config
+            .jit_code
+            .as_ref()
+            .is_some_and(crate::JitCodeCache::has_disk_dir)
+    {
         return None;
     }
-    let engine = compile_for_backend(backend, module)?;
-    let setup = build_native_setup(
-        backend,
-        inst,
-        module,
-        &config.stdin,
-        &config.limits,
-        args_blob,
-        extra_caps,
-        parallel,
-    )?;
+    let code_cache = config
+        .jit_code
+        .as_ref()
+        .map(crate::JitCodeCache::runtime_cache);
+    let try_build = |b: Backend| {
+        let engine = compile_for_backend(b, module, code_cache)?;
+        let setup = build_native_setup(
+            b,
+            inst,
+            module,
+            &config.stdin,
+            &config.limits,
+            args_blob.clone(),
+            extra_caps,
+            parallel,
+            code_cache,
+        )?;
+        Some((engine, setup))
+    };
+    let (engine, setup) = match backend {
+        Backend::Jit => try_build(Backend::Jit).or_else(|| try_build(Backend::Bytecode))?,
+        other => try_build(other)?,
+    };
     if live_stdio {
         use std::io::{BufRead, Write};
         setup.outputs.std_pb.set_stdin_source(|| {
@@ -1026,6 +1154,7 @@ impl RuntimePowerboxProgram {
             None,
             &[],
             true,
+            None,
         )
         .ok_or_else(|| "PowerboxProgram: unsupported powerbox configuration".to_string())?;
         note_cutover();
@@ -1071,10 +1200,19 @@ impl RuntimeSession {
         config: &RunConfig,
         entry_sp: u64,
     ) -> Option<Result<Box<Self>, String>> {
-        if matches!(backend, Backend::TreeWalk) {
+        if matches!(backend, Backend::TreeWalk)
+            || config
+                .jit_code
+                .as_ref()
+                .is_some_and(crate::JitCodeCache::has_disk_dir)
+        {
             return None;
         }
-        let engine = compile_for_backend(backend, module)?;
+        let code_cache = config
+            .jit_code
+            .as_ref()
+            .map(crate::JitCodeCache::runtime_cache);
+        let engine = compile_for_backend(backend, module, code_cache)?;
         let setup = build_native_setup(
             backend,
             inst,
@@ -1084,6 +1222,7 @@ impl RuntimeSession {
             None,
             &[],
             matches!(backend, Backend::Jit),
+            code_cache,
         )?;
         let pool = match PoolGuard::acquire(module) {
             Ok(p) => p,
@@ -1162,4 +1301,102 @@ impl RuntimeSession {
     pub(crate) fn stderr(&self) -> &[u8] {
         &self.stderr_cache
     }
+}
+
+/// Run a no-C Nim / POSIX program natively on `temen-runtime` (`Backend::Bytecode` or
+/// `Backend::Jit`), sharing `jit_code`'s `CodeCache` across root, `exec.commands`, and
+/// `ModuleLoader` built programs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_nim_noc_native(
+    module: &Module,
+    posix: &temen_posix::Posix,
+    argv: &[String],
+    exec: &crate::ExecGrants<'_>,
+    backend: Backend,
+    jit_code: Option<&crate::JitCodeCache>,
+    cpus: Option<usize>,
+) -> Option<Result<Outcome, String>> {
+    if matches!(backend, Backend::TreeWalk)
+        || jit_code.is_some_and(crate::JitCodeCache::has_disk_dir)
+    {
+        return None;
+    }
+    let code_cache = jit_code.map(crate::JitCodeCache::runtime_cache);
+    let engine = match compile_for_backend(backend, module, code_cache) {
+        Some(e) => e,
+        None => {
+            return Some(Err(if matches!(backend, Backend::Bytecode) {
+                "the bytecode engine does not admit this module (it would run on the tree-walker)"
+                    .to_string()
+            } else {
+                "JIT compile failed".to_string()
+            }));
+        }
+    };
+    let args_cfg = RunConfig {
+        args: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
+        ..RunConfig::default()
+    };
+    let args_blob = match args_cfg.args_blob() {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    for (cmd, paths) in exec.commands {
+        let Some(cmd_eng) = compile_for_backend(backend, cmd.module(), code_cache) else {
+            return Some(Err(
+                "command module failed to compile for backend".to_string()
+            ));
+        };
+        for path in paths {
+            posix.register_runtime_executable(path, cmd_eng.clone());
+        }
+    }
+    let _pool = match PoolGuard::acquire(module) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    let lanes = cpus.map_or(KernelLimits::default().lanes, |n| {
+        u32::try_from(n).unwrap_or(u32::MAX).max(1)
+    });
+    let mut cfg = RuntimeConfig {
+        limits: KernelLimits {
+            fuel: u64::MAX,
+            mem: u64::MAX,
+            tasks: u64::MAX,
+            lanes,
+        },
+        mode: if matches!(backend, Backend::Jit) {
+            RunMode::Parallel
+        } else {
+            RunMode::Cooperative
+        },
+        reserved_size_log2: Some(temen_ir::default_reserved_log2()),
+        args_blob,
+        code_cache: code_cache.cloned(),
+        ..RuntimeConfig::default()
+    };
+    cfg.initial_grants.push(InitialGrant {
+        name: "memory".to_string(),
+        kind: GrantKind::AddressSpace {
+            base: 0,
+            size: u64::MAX,
+        },
+    });
+    if exec.built {
+        cfg.initial_grants.push(InitialGrant {
+            name: "module_loader".to_string(),
+            kind: GrantKind::ModuleLoader,
+        });
+    }
+    posix.configure_run(&mut cfg);
+    note_cutover();
+    let out = runtime_run(engine, 0, &[], cfg);
+    let window_refused = is_window_refused(module, &out);
+    Some(outcome_from_runtime(
+        &module.funcs[0].results,
+        out.exit,
+        false,
+        window_refused,
+        &out.trap_backtrace,
+    ))
 }

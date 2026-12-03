@@ -337,6 +337,9 @@ pub struct RunConfig {
     /// Optional 32-byte module digest (`module_digest(&instrumented_module)`) bound into any
     /// captured durable snapshot artifact (`#3203`).
     pub module_digest: Option<[u8; 32]>,
+    /// Optional shared [`CodeCache`] deduplicating module compilations across runs, `execve`,
+    /// `ModuleLoader`, and §14 child spawns (inherited by all descendant domains in the runtime).
+    pub code_cache: Option<Arc<CodeCache>>,
 }
 
 impl Default for RunConfig {
@@ -362,6 +365,7 @@ impl Default for RunConfig {
             on_domain_created: None,
             external_wake: false,
             module_digest: None,
+            code_cache: None,
         }
     }
 }
@@ -454,6 +458,123 @@ pub fn compile_cranelift_with_mode(
         compiled.tainted_sigs = temen_durable::tainted_signatures_of(&module.funcs, &module.types);
     }
     Ok(Engine::Cranelift(Arc::new(compiled)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CodeFlavor {
+    Bytecode,
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    Cranelift(u8),
+}
+
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+fn bound_mode_tag(mode: temen_jit::kernel_engine::BoundMode) -> u8 {
+    match mode {
+        temen_jit::kernel_engine::BoundMode::DynamicVmCtx => 0,
+        temen_jit::kernel_engine::BoundMode::BakedImmediate => 1,
+    }
+}
+
+type CodeCacheKey = ([u8; 32], CodeFlavor);
+type CodeCacheSlot = Arc<std::sync::Mutex<Option<Engine>>>;
+
+/// Thread-safe, single-flight cache of compiled [`Engine`] artifacts keyed by canonical module
+/// digest (`durable::module_digest`) and engine flavor (`Bytecode` / `Cranelift`).
+///
+/// Immutable `Engine` artifacts carry zero per-domain state (`BoundMode::DynamicVmCtx` on
+/// Cranelift, pure `Arc<Code>` on Bytecode), so sharing one `CodeCache` across runs, `execve`,
+/// `ModuleLoader`, and §14 child spawns compiles each distinct module strictly once.
+#[derive(Clone, Default)]
+pub struct CodeCache {
+    slots: Arc<std::sync::Mutex<std::collections::HashMap<CodeCacheKey, CodeCacheSlot>>>,
+}
+
+impl CodeCache {
+    /// Create an empty [`CodeCache`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of finalized compiled modules currently held in this cache (in-flight compiles are
+    /// not counted).
+    pub fn compiled(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|slot| slot.try_lock().is_ok_and(|g| g.is_some()))
+            .count()
+    }
+
+    fn get_or_compile(
+        &self,
+        module: &Module,
+        flavor: CodeFlavor,
+        compile: impl FnOnce() -> Result<Engine, BuildError>,
+    ) -> Result<Engine, BuildError> {
+        let key = (crate::durable::module_digest(module), flavor);
+        let slot = {
+            let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(std::sync::Mutex::new(None))),
+            )
+        };
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref eng) = *guard {
+            return Ok(eng.clone());
+        }
+        let eng = compile()?;
+        *guard = Some(eng.clone());
+        Ok(eng)
+    }
+
+    /// Look up or compile `module` to `Engine::Bytecode`.
+    pub fn get_or_compile_bytecode(&self, module: &Module) -> Result<Engine, BuildError> {
+        self.get_or_compile(module, CodeFlavor::Bytecode, || compile_bytecode(module))
+    }
+
+    /// Look up or compile `module` to `Engine::Cranelift` with default `BoundMode::DynamicVmCtx`.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_cranelift(&self, module: &Module) -> Result<Engine, BuildError> {
+        self.get_or_compile_cranelift_with_mode(
+            module,
+            temen_jit::kernel_engine::BoundMode::DynamicVmCtx,
+        )
+    }
+
+    /// Look up or compile `module` to `Engine::Cranelift` with an explicit [`BoundMode`].
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_cranelift_with_mode(
+        &self,
+        module: &Module,
+        mode: temen_jit::kernel_engine::BoundMode,
+    ) -> Result<Engine, BuildError> {
+        self.get_or_compile(module, CodeFlavor::Cranelift(bound_mode_tag(mode)), || {
+            compile_cranelift_with_mode(module, mode)
+        })
+    }
+
+    /// Look up or compile `module` matching the backend flavor of `template`.
+    pub fn get_or_compile_same(
+        &self,
+        template: &Engine,
+        module: &Module,
+    ) -> Result<Engine, BuildError> {
+        match template {
+            Engine::Bytecode(_) => self.get_or_compile_bytecode(module),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(c) => self.get_or_compile_cranelift_with_mode(module, c.bound_mode),
+        }
+    }
+}
+
+impl std::fmt::Debug for CodeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodeCache")
+            .field("compiled", &self.compiled())
+            .finish()
+    }
 }
 
 /// Run `engine`'s function `entry_func` with `args` under `cfg` and return its [`RunOutput`].

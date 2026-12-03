@@ -673,6 +673,8 @@ struct CodeSlot {
 pub struct JitCodeCache {
     programs: Arc<Mutex<HashMap<CodeKey, Arc<CodeSlot>>>>,
     children: temen_jit::ChildCodeCache,
+    /// Native `temen-runtime` compile cache shared across runs, `execve`, and `ModuleLoader`.
+    runtime: Arc<temen_runtime::CodeCache>,
     /// temen#2452 — where it keeps the code it compiles on disk too.
     dir: Option<temen_jit::CodeDir>,
 }
@@ -687,8 +689,17 @@ impl JitCodeCache {
         Ok(JitCodeCache {
             programs: Arc::default(),
             children: temen_jit::ChildCodeCache::kept_in(dir.clone()),
+            runtime: Arc::default(),
             dir: Some(dir),
         })
+    }
+
+    pub(crate) fn runtime_cache(&self) -> &Arc<temen_runtime::CodeCache> {
+        &self.runtime
+    }
+
+    pub(crate) fn has_disk_dir(&self) -> bool {
+        self.dir.is_some()
     }
 
     /// How many §14 children it holds a compile of ([`temen_jit::ChildCodeCache::compiled`]).
@@ -699,7 +710,8 @@ impl JitCodeCache {
     /// How many programs it holds a compile of. A program being compiled right now is not counted
     /// (its slot is held for the compile, and this does not wait for it).
     pub fn compiled(&self) -> usize {
-        self.programs
+        let legacy = self
+            .programs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
@@ -708,7 +720,8 @@ impl JitCodeCache {
                     .try_lock()
                     .is_ok_and(|image| matches!(*image, Some(Some(_))))
             })
-            .count()
+            .count();
+        legacy + self.runtime.compiled()
     }
 }
 

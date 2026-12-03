@@ -107,6 +107,8 @@ struct ServeQueueInner {
     in_flight: Vec<InFlight>,
     closed: bool,
     next_call_id: u64,
+    live_clients: usize,
+    had_clients: bool,
 }
 
 /// Per-domain live-callee serve inbox (`svc.poll` / `svc.wait`).
@@ -124,6 +126,8 @@ impl ServeQueue {
                 in_flight: Vec::new(),
                 closed: false,
                 next_call_id: 1,
+                live_clients: 0,
+                had_clients: false,
             }),
         })
     }
@@ -134,10 +138,39 @@ impl ServeQueue {
         self.inbox_waitable
     }
 
-    /// True if the queue is currently empty and open (safe to use inside `WaitIndex::register_object`).
+    /// Record a newly minted live client offer targeting this serve queue.
+    pub fn register_client(&self) {
+        let mut g = lock_unpoisoned(&self.inner);
+        g.had_clients = true;
+        g.live_clients = g.live_clients.saturating_add(1);
+    }
+
+    /// Release a client offer targeting this serve queue, waking parked `svc.wait` waiters when
+    /// the last client is gone and the queue is drained so the server observes `0` instead of
+    /// deadlocking.
+    pub fn unregister_client(&self, waits: &WaitIndex) {
+        let drained = {
+            let mut g = lock_unpoisoned(&self.inner);
+            g.live_clients = g.live_clients.saturating_sub(1);
+            g.had_clients && g.live_clients == 0 && g.queue.is_empty()
+        };
+        if drained {
+            waits.notify_all(WaitKey::Object(self.inbox_waitable), WakeReason::Ready);
+        }
+    }
+
+    /// True if at least one client offer was granted and every client has now dropped it with no
+    /// pending requests left.
+    pub fn all_clients_gone(&self) -> bool {
+        let g = lock_unpoisoned(&self.inner);
+        g.had_clients && g.live_clients == 0 && g.queue.is_empty()
+    }
+
+    /// True if the queue is currently empty, open, and still has live (or not-yet-granted) clients
+    /// (safe to use inside `WaitIndex::register_object`).
     pub fn should_wait_inbox(&self) -> bool {
         let g = lock_unpoisoned(&self.inner);
-        !g.closed && g.queue.is_empty()
+        !g.closed && g.queue.is_empty() && !(g.had_clients && g.live_clients == 0)
     }
 
     /// True if this serve queue has been closed (server domain ended).
@@ -330,5 +363,46 @@ mod tests {
             q.enqueue(&waits, 0, 0, vec![], WaitableId(203)).err(),
             Some(temen_ir::errno::EPIPE)
         );
+    }
+
+    #[test]
+    fn unregister_last_client_wakes_inbox_and_marks_all_clients_gone() {
+        let waits = WaitIndex::default();
+        let inbox = WaitableId(400);
+        let q = ServeQueue::new(inbox);
+
+        // Before any client is registered, server may wait for future clients.
+        assert!(!q.all_clients_gone());
+        assert!(q.should_wait_inbox());
+
+        q.register_client();
+        q.register_client();
+        assert!(!q.all_clients_gone());
+        assert!(q.should_wait_inbox());
+
+        let server_spec = WaiterSpec {
+            domain: DomainId(0),
+            ctx: ContextId(0),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+        let slot = match waits.register_object(WaitKey::Object(inbox), server_spec, || {
+            q.should_wait_inbox()
+        }) {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => panic!("expected parked server"),
+        };
+
+        // Dropping the first of two clients keeps the server parked.
+        q.unregister_client(&waits);
+        assert_eq!(slot.poll(), None);
+        assert!(!q.all_clients_gone());
+        assert!(q.should_wait_inbox());
+
+        // Dropping the last client wakes the server and prevents re-parking.
+        q.unregister_client(&waits);
+        assert_eq!(slot.poll(), Some(WakeReason::Ready));
+        assert!(q.all_clients_gone());
+        assert!(!q.should_wait_inbox());
     }
 }

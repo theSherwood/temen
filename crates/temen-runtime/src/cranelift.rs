@@ -1013,7 +1013,7 @@ impl KernelBridge for CraneliftBridge {
                         srv.abandon_serve_twin(twin_domain.0 as i32);
                     }
                     CapResult::Kernel(CapOutcome::Ready(vec![
-                        reply_orig.unwrap_or(temen_ir::errno::EAGAIN)
+                        reply_orig.unwrap_or(temen_ir::errno::ENOSYS)
                     ]))
                 }
                 DispatchOutcome::Result(res) => res,

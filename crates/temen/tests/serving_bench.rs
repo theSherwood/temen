@@ -149,14 +149,9 @@ fn run(backend: Backend, src: &str) -> i32 {
             backend,
             &RunConfig::default(),
             &[
-                ("vm", HostCap::custom(6, 0, |h, _| h.grant_instantiator())),
+                ("vm", HostCap::instantiator()),
                 ("budget", HostCap::detached_budget(1 << 20)),
-                (
-                    "child",
-                    HostCap::custom(temen_ir::cap_id::MODULE, 0, move |h, _| {
-                        h.grant_module(&child)
-                    }),
-                ),
+                ("child", HostCap::module(std::sync::Arc::new(child))),
             ],
         )
         .unwrap_or_else(|e| panic!("{backend:?}: {e}"));

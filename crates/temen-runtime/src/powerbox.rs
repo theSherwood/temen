@@ -182,6 +182,12 @@ pub struct LiveOffer {
     pub func_indices: Vec<u32>,
 }
 
+impl Drop for LiveOffer {
+    fn drop(&mut self) {
+        self.target.serve.unregister_client(&self.target.waits);
+    }
+}
+
 /// One live entry in a domain's capability powerbox (`temen_ir::handles::Table<CapEntry>`).
 #[derive(Clone)]
 pub struct CapEntry {
@@ -390,6 +396,7 @@ pub struct Runtime {
     last_fault_addr: Mutex<Option<u64>>,
     notes: Mutex<Vec<String>>,
     child_window: std::sync::OnceLock<crate::ChildWindowFactory>,
+    code_cache: std::sync::OnceLock<Arc<crate::CodeCache>>,
     #[cfg(not(target_family = "wasm"))]
     process_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
@@ -458,6 +465,7 @@ impl Runtime {
             last_fault_addr: Mutex::new(None),
             notes: Mutex::new(Vec::new()),
             child_window: std::sync::OnceLock::new(),
+            code_cache: std::sync::OnceLock::new(),
             #[cfg(not(target_family = "wasm"))]
             process_threads: Mutex::new(Vec::new()),
         })
@@ -469,6 +477,14 @@ impl Runtime {
 
     pub(crate) fn child_window(&self) -> Option<&crate::ChildWindowFactory> {
         self.child_window.get()
+    }
+
+    pub(crate) fn set_code_cache(&self, cache: Arc<crate::CodeCache>) {
+        let _ = self.code_cache.set(cache);
+    }
+
+    pub(crate) fn code_cache(&self) -> Option<&Arc<crate::CodeCache>> {
+        self.code_cache.get()
     }
 
     pub(crate) fn has_domains(&self) -> bool {
@@ -1192,6 +1208,18 @@ impl Engine {
             Engine::Cranelift(c) => crate::compile_cranelift_with_mode(module, c.bound_mode),
         }
     }
+
+    /// Compile `module` using the same backend flavor as `self`, consulting `cache` if present.
+    pub fn compile_same_cached(
+        &self,
+        module: &temen_ir::Module,
+        cache: Option<&Arc<crate::CodeCache>>,
+    ) -> Result<Engine, BuildError> {
+        match cache {
+            Some(c) => c.get_or_compile_same(self, module),
+            None => self.compile_same(module),
+        }
+    }
 }
 
 /// Build a [`CapEntry`] from an [`InitialGrant`] inside `runtime` under `parent_budget`.
@@ -1406,6 +1434,7 @@ fn make_live_offer_entry(
         .interface_named_ops(imp.interface)
         .ok_or(errno::EINVAL)?;
     let type_id = runtime.intern_iface(&ops);
+    target.serve.register_client();
     Ok(CapEntry {
         type_id,
         label,
@@ -1856,7 +1885,7 @@ fn dispatch_self(
             Err(e) => CapOutcome::Ready(vec![e]),
             Ok(None) => {
                 let timeout_ns = args.first().copied();
-                if timeout_ns == Some(0) {
+                if timeout_ns == Some(0) || world.serve.all_clients_gone() {
                     return CapOutcome::Ready(vec![0]);
                 }
                 let deadline = timeout_ns.and_then(|ns| (ns > 0).then_some(ns as u64));
@@ -3301,7 +3330,7 @@ fn dispatch_module_loader(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Ca
         return CapOutcome::Ready(vec![errno::EINVAL]);
     };
     let eng = world.engine();
-    let Ok(compiled) = eng.compile_same(&module) else {
+    let Ok(compiled) = eng.compile_same_cached(&module, world.runtime.code_cache()) else {
         return CapOutcome::Ready(vec![errno::EINVAL]);
     };
     let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -4594,7 +4623,7 @@ pub(crate) fn prepare_exec_image(
             }
             let module = decode_ir(bytes).map_err(|_| errno::ENOEXEC)?;
             caller_eng
-                .compile_same(&module)
+                .compile_same_cached(&module, caller_world.runtime.code_cache())
                 .map_err(|_| errno::ENOEXEC)?
         }
         ExecImageSource::Compiled(eng) => eng.clone(),

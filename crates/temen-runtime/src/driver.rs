@@ -321,6 +321,9 @@ impl DomainWorld {
         if let Some(f) = cfg.child_window.clone() {
             runtime.set_child_window(f);
         }
+        if let Some(c) = cfg.code_cache.clone() {
+            runtime.set_code_cache(c);
+        }
         let mut grants = Vec::with_capacity(cfg.initial_grants.len());
         for g in &cfg.initial_grants {
             let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg)?;
@@ -1434,14 +1437,19 @@ impl DomainWorld {
         let (owned, _retired_pipes): (Vec<Arc<DomainWorld>>, Vec<CapEntry>) = {
             let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
             let owned = std::mem::take(&mut pb.owned_children);
-            let pipe_slots: Vec<usize> = pb
+            let retire_slots: Vec<usize> = pb
                 .caps
                 .live()
                 .filter_map(|(slot, e)| {
-                    matches!(e.kind, crate::powerbox::CapKind::PipeEnd(_)).then_some(slot)
+                    matches!(
+                        e.kind,
+                        crate::powerbox::CapKind::PipeEnd(_)
+                            | crate::powerbox::CapKind::LiveOffer(_)
+                    )
+                    .then_some(slot)
                 })
                 .collect();
-            let retired = pipe_slots
+            let retired = retire_slots
                 .into_iter()
                 .filter_map(|slot| pb.caps.retire(slot))
                 .collect();
@@ -4480,6 +4488,9 @@ pub(crate) fn run_thawed_entry(
     let runtime = Runtime::new_with_budgets(budgets, mode, cfg.external_wake);
     if let Some(f) = cfg.child_window.clone() {
         runtime.set_child_window(f);
+    }
+    if let Some(c) = cfg.code_cache.clone() {
+        runtime.set_code_cache(c);
     }
 
     // 1b. Reconstruct cut-internal `RuntimeSharedRegion`s and `PipeState`s once for the cut,

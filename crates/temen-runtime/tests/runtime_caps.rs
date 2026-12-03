@@ -1326,3 +1326,112 @@ block 0 () {
         tiny_res.err()
     );
 }
+
+#[test]
+fn code_cache_deduplicates_root_and_module_loader_compiles() {
+    let child_mod = parse(
+        r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  v1 = i64.const 10
+  v2 = i64.add x v1
+  return v2
+}
+}
+"#,
+    );
+    let child_bytes = temen_encode::encode_module(&child_mod);
+    let len = child_bytes.len();
+
+    let mut parent = parse(&format!(
+        r#"
+memory 16
+data 32768 "module_loader"
+func () -> (i64) {{
+block 0 () {{
+  vh_self = i32.const 0
+  vp = i64.const 32768
+  vn = i64.const 13
+  vml64 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp, vn)
+  vml = i32.wrap_i64 vml64
+  vbuf = i64.const 40960
+  vlen = i64.const {len}
+  vm1 = call.cap 7 0 (i64, i64) -> (i64) vml (vbuf, vlen)
+  vm2 = call.cap 7 0 (i64, i64) -> (i64) vml (vbuf, vlen)
+  vok = i64.add vm1 vm2
+  return vok
+}}
+}}
+"#
+    ));
+    push_str(&mut parent, 40960, &child_bytes);
+
+    // Bytecode cache: root + ModuleLoader child compiled strictly once across two runs.
+    let cache = Arc::new(temen_runtime::CodeCache::new());
+    let bc1 = cache.get_or_compile_bytecode(&parent).expect("bc1");
+    let bc2 = cache.get_or_compile_bytecode(&parent).expect("bc2");
+    assert_eq!(cache.compiled(), 1);
+    for eng in [bc1, bc2] {
+        let out = run(
+            eng,
+            0,
+            &[],
+            RunConfig {
+                code_cache: Some(Arc::clone(&cache)),
+                initial_grants: vec![InitialGrant {
+                    name: "module_loader".into(),
+                    kind: GrantKind::ModuleLoader,
+                }],
+                ..RunConfig::default()
+            },
+        );
+        match out.exit {
+            ContextExit::Returned(v) => assert!(v[0] > 0, "expected valid handles, got {v:?}"),
+            other => panic!("unexpected exit: {other:?}"),
+        }
+    }
+    assert_eq!(
+        cache.compiled(),
+        2,
+        "bytecode cache should hold root + deduplicated child"
+    );
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let before = temen_jit::module_compiles();
+        let jit1 = cache.get_or_compile_cranelift(&parent).expect("jit1");
+        let jit2 = cache.get_or_compile_cranelift(&parent).expect("jit2");
+        assert_eq!(
+            temen_jit::module_compiles() - before,
+            1,
+            "second get_or_compile_cranelift must hit cache"
+        );
+        for eng in [jit1, jit2] {
+            let out = run(
+                eng,
+                0,
+                &[],
+                RunConfig {
+                    mode: RunMode::Parallel,
+                    code_cache: Some(Arc::clone(&cache)),
+                    initial_grants: vec![InitialGrant {
+                        name: "module_loader".into(),
+                        kind: GrantKind::ModuleLoader,
+                    }],
+                    ..RunConfig::default()
+                },
+            );
+            match out.exit {
+                ContextExit::Returned(v) => assert!(v[0] > 0, "expected valid handles, got {v:?}"),
+                other => panic!("unexpected exit: {other:?}"),
+            }
+        }
+        assert_eq!(
+            temen_jit::module_compiles() - before,
+            2,
+            "root + ModuleLoader child compiled strictly once on Cranelift across two runs"
+        );
+        assert_eq!(cache.compiled(), 4, "2 bytecode + 2 cranelift entries");
+    }
+}

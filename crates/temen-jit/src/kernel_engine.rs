@@ -3032,7 +3032,9 @@ pub fn compile_kernel_module(
     m: &IrModule,
     bound_mode: BoundMode,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    compile_kernel_unit(m, bound_mode, 0, None)
+    let compiled = compile_kernel_unit(m, bound_mode, 0, None)?;
+    crate::record_module_compile();
+    Ok(compiled)
 }
 
 /// Compile a verified base module (`unit_id == 0`) or §22 guest-JIT unit (`unit_id >= 1`) into a
@@ -4786,6 +4788,9 @@ fn lower_inst(
             results
         }
         Inst::CapCall(c) => {
+            if c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 11 {
+                return Err(KernelCompileError::Unsupported("self.clone_caller"));
+            }
             let ft = func_sig(lctx.m, c.sig)?;
             let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
             emit_cap_call(
