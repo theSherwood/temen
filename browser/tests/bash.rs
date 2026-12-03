@@ -522,4 +522,148 @@ export 0 func "_start" 0
     );
 }
 
+/// Regression pin for bash's multi-pipeline pattern (`echo piped | cat` followed by
+/// `seq 5 | head -n 3`): open and close a first pipe (bumping its handle slots to generation 2),
+/// then open a second pipe (generation 2 handles), fork two children that `dup2` the pipe ends,
+/// close the unused ends, and exec `/bin/seq 5` and `/bin/head -n 3` via `OP_EXEC_RESOLVE` +
+/// `CAP_SELF` op 14 (`exec_module`). Without generation-preserving `Powerbox::clone_for_fork`,
+/// the generation-2 pipe handles trap with `CapFault` in the forked children.
+#[test]
+fn posix_reused_pipe_generation_across_fork_and_exec_pipeline() {
+    let seq = temen_encode::decode_module(include_bytes!("fixtures/bin_seq.temen")).unwrap();
+    let head = temen_encode::decode_module(include_bytes!("fixtures/bin_head.temen")).unwrap();
+    let pack_stores = |argv: &[&[u8]]| -> String {
+        let blob = temen_ir::write_args_blob(argv, &[]);
+        let mut s = String::new();
+        for (i, chunk) in blob.chunks(4).enumerate() {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            let v = i32::from_le_bytes(b);
+            let off = i * 4;
+            s.push_str(&format!(
+                "  vw{i} = i32.const {v}\n  i32.store vbase vw{i} offset={off}\n"
+            ));
+        }
+        s
+    };
+    let seq_stores = pack_stores(&[b"seq", b"5"]);
+    let head_stores = pack_stores(&[b"head", b"-n", b"3"]);
+    let parent_src = format!(
+        r#"memory 17
+import 0 "__px_fork" (i64) -> (i64)
+import 1 "__px_exec_resolve" (i64, i64) -> (i64)
+import 2 "__px_waitpid" (i64, i64, i64) -> (i64)
+import 3 "__px_exit" (i64) -> ()
+import 4 "__px_pipe_adopt" (i64, i64, i64) -> (i64)
+import 5 "__px_dup2" (i64, i64) -> (i64)
+import 6 "__px_close" (i64) -> (i64)
+data ro 49152 "/bin/seq\x00"
+data ro 49168 "/bin/head\x00"
+func () -> (i64) {{
+block 0 () {{
+  vzero32 = i32.const 0
+  vpbuf = i64.const 32768
+  vfbuf = i64.const 32784
+  ; Pipe 1: mint and immediately close both core ends so those slots advance to generation 2.
+  vpr1 = call.cap 4294967295 16 (i64) -> (i64) vzero32 (vpbuf)
+  vr1 = i32.load vpbuf
+  vw1 = i32.load vpbuf offset=4
+  vc1 = call.cap 0 2 () -> (i64) vr1 ()
+  vc2 = call.cap 0 2 () -> (i64) vw1 ()
+  ; Pipe 2: reuses the same slots at generation 2, adopted into POSIX fds.
+  vpr2 = call.cap 4294967295 16 (i64) -> (i64) vzero32 (vpbuf)
+  vr2 = i32.load vpbuf
+  vw2 = i32.load vpbuf offset=4
+  vr2_64 = i64.extend_i32_s vr2
+  vw2_64 = i64.extend_i32_s vw2
+  vad = call.import 4 (vr2_64, vw2_64, vfbuf)
+  vrfd32 = i32.load vfbuf
+  vwfd32 = i32.load vfbuf offset=4
+  vrfd = i64.extend_i32_s vrfd32
+  vwfd = i64.extend_i32_s vwfd32
+  ; Fork child 1 (`seq 5` writing to pipe 2 write end).
+  vz = i64.const 0
+  vpid1 = call.import 0 (vz)
+  vis1 = i64.eq vpid1 vz
+  br_if vis1 1(vr2, vw2, vrfd, vwfd) 2(vr2, vw2, vrfd, vwfd, vpid1)
+}}
+block 1 (cr2: i32, cw2: i32, crfd: i64, cwfd: i64) {{
+  vone = i64.const 1
+  vd1 = call.import 5 (cwfd, vone)
+  vcr = call.import 6 (crfd)
+  vcrh = call.cap 0 2 () -> (i64) cr2 ()
+  vcw = call.import 6 (cwfd)
+  vpath = i64.const 49152
+  vplen = i64.const 8
+  vm = call.import 1 (vpath, vplen)
+  vbase = i64.const 16512
+{seq_stores}  vzero32 = i32.const 0
+  vz64 = i64.const 0
+  v17 = i64.const 17
+  verr = call.cap 4294967295 14 (i64, i64, i64, i64, i64) -> (i64) vzero32 (vm, vz64, vz64, vz64, v17)
+  call.import 3 (verr)
+  return verr
+}}
+block 2 (pr2: i32, pw2: i32, prfd: i64, pwfd: i64, ppid1: i64) {{
+  ; Fork child 2 (`head -n 3` reading from pipe 2 read end).
+  vz = i64.const 0
+  vpid2 = call.import 0 (vz)
+  vis2 = i64.eq vpid2 vz
+  br_if vis2 3(pr2, pw2, prfd, pwfd) 4(pr2, pw2, prfd, pwfd, ppid1, vpid2)
+}}
+block 3 (cr2: i32, cw2: i32, crfd: i64, cwfd: i64) {{
+  vzero = i64.const 0
+  vd0 = call.import 5 (crfd, vzero)
+  vcw = call.import 6 (cwfd)
+  vcwh = call.cap 0 2 () -> (i64) cw2 ()
+  vcr = call.import 6 (crfd)
+  vpath = i64.const 49168
+  vplen = i64.const 9
+  vm = call.import 1 (vpath, vplen)
+  vbase = i64.const 16512
+{head_stores}  vzero32 = i32.const 0
+  vz64 = i64.const 0
+  v17 = i64.const 17
+  verr = call.cap 4294967295 14 (i64, i64, i64, i64, i64) -> (i64) vzero32 (vm, vz64, vz64, vz64, v17)
+  call.import 3 (verr)
+  return verr
+}}
+block 4 (pr2: i32, pw2: i32, prfd: i64, pwfd: i64, ppid1: i64, ppid2: i64) {{
+  ; Parent closes both pipe 2 ends and reaps both children.
+  vcr = call.import 6 (prfd)
+  vcrh = call.cap 0 2 () -> (i64) pr2 ()
+  vcw = call.import 6 (pwfd)
+  vcwh = call.cap 0 2 () -> (i64) pw2 ()
+  vst = i64.const 32800
+  vzero = i64.const 0
+  vw1 = call.import 2 (ppid1, vst, vzero)
+  vw2 = call.import 2 (ppid2, vst, vzero)
+  vcode = i32.load vst
+  vcode64 = i64.extend_i32_s vcode
+  return vcode64
+}}
+}}
+export 0 func "_start" 0
+"#
+    );
+    let parent = temen_text::parse_module(&parent_src).expect("parse parent");
+    let out = bash_exec_with(
+        &parent,
+        &[b"parent"],
+        b"",
+        &[("/bin/seq", &seq), ("/bin/head", &head)],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "1\n2\n3\n",
+        "status={} value={} exit_code={} stderr={:?}",
+        out.status,
+        out.value,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+
+
 

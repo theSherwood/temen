@@ -980,31 +980,21 @@ impl Powerbox {
     }
 
     /// Clone capability grants and import bindings for a `fork()` twin (child starts with empty
-    /// `children` / `owned_children` since existing children belong to the parent).
+    /// `children` / `owned_children` since existing children belong to the parent). Preserves
+    /// exact slot indices and generation counters verbatim so every handle held in guest memory,
+    /// registers, and personality tables (such as `CorePipeToken`) stays valid in the twin.
     pub fn clone_for_fork(&self) -> Powerbox {
-        let mut next = Powerbox::new(self.import_bindings.len());
-        let mut remap: HashMap<i32, i32> = HashMap::new();
-        for (old_h, entry) in self.caps.iter_live() {
-            if let Ok(new_h) = next.caps.issue(entry.clone()) {
-                remap.insert(old_h, new_h);
-            }
+        Powerbox {
+            caps: self.caps.clone(),
+            names: self.names.clone(),
+            import_bindings: self.import_bindings.clone(),
+            import_templates: self.import_templates.clone(),
+            children: Table::new(),
+            owned_children: Vec::new(),
+            self_export_handles: HashMap::new(),
+            empty_grants: self.empty_grants.clone(),
+            active: self.active,
         }
-        next.active = self.active;
-        next.import_templates = self.import_templates.clone();
-        next.empty_grants = self.empty_grants.clone();
-        for (name, &old_h) in &self.names {
-            if let Some(&new_h) = remap.get(&old_h) {
-                next.names.insert(name.clone(), new_h);
-            }
-        }
-        for (slot, b) in self.import_bindings.iter().enumerate() {
-            if let Some((old_h, op_map)) = b {
-                if let Some(&new_h) = remap.get(old_h) {
-                    next.import_bindings[slot] = Some((new_h, op_map.clone()));
-                }
-            }
-        }
-        next
     }
 
     /// Build a fresh `Powerbox` for a committed `execve` / `pspawn`, carrying all non-ephemeral
