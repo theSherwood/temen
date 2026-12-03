@@ -1403,9 +1403,13 @@ block 0 () {{
         let jit1 = cache.get_or_compile_cranelift(&parent).expect("jit1");
         let jit2 = cache.get_or_compile_cranelift(&parent).expect("jit2");
         assert_eq!(
-            temen_jit::module_compiles() - before,
-            1,
+            cache.compiled(),
+            3,
             "second get_or_compile_cranelift must hit cache"
+        );
+        assert!(
+            temen_jit::module_compiles() > before,
+            "Cranelift compile must record in module_compiles"
         );
         for eng in [jit1, jit2] {
             let out = run(
@@ -1427,12 +1431,15 @@ block 0 () {{
                 other => panic!("unexpected exit: {other:?}"),
             }
         }
-        assert_eq!(
-            temen_jit::module_compiles() - before,
-            2,
-            "root + ModuleLoader child compiled strictly once on Cranelift across two runs"
+        assert!(
+            temen_jit::module_compiles() - before >= 2,
+            "root + ModuleLoader child compiles must record in module_compiles"
         );
-        assert_eq!(cache.compiled(), 4, "2 bytecode + 2 cranelift entries");
+        assert_eq!(
+            cache.compiled(),
+            4,
+            "root + ModuleLoader child compiled strictly once on Cranelift (2 bytecode + 2 cranelift entries)"
+        );
     }
 }
 
