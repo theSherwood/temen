@@ -70,6 +70,16 @@ pub struct MemView<'a> {
     /// Optional map from page index (`eff / page_size`) to a §13 `SharedRegion` alias (`None` on
     /// the common unaliased fast path).
     pub backed_pages: Option<&'a BTreeMap<u64, BackedPage>>,
+    /// §2.2 demand-paged declared window byte limit (`0` when not demand-paged). Unmapped pages
+    /// (`PageProt::None`) in `[null_guard, demand_limit)` surface as [`Step::PageFault`] instead
+    /// of trapping `MemoryFault`.
+    pub demand_limit: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MemErr {
+    Trap(Trap),
+    PageFault(u64),
 }
 
 impl<'a> MemView<'a> {
@@ -81,6 +91,7 @@ impl<'a> MemView<'a> {
         null_guard: 0,
         page_size: 4096,
         backed_pages: None,
+        demand_limit: 0,
     };
 
     #[inline]
@@ -93,7 +104,7 @@ impl<'a> MemView<'a> {
     }
 
     #[inline(always)]
-    fn check_page_prots(&self, eff: u64, len: u64, write: bool) -> Result<(), Trap> {
+    fn check_page_prots(&self, eff: u64, len: u64, write: bool) -> Result<(), MemErr> {
         let Some(prots) = self.page_prots else {
             return Ok(());
         };
@@ -107,14 +118,35 @@ impl<'a> MemView<'a> {
             return match prots.get(first).copied().unwrap_or(PageProt::None) {
                 PageProt::Rw => Ok(()),
                 PageProt::Ro if !write => Ok(()),
-                PageProt::None | PageProt::Ro => Err(Trap::MemoryFault),
+                PageProt::Ro => Err(MemErr::Trap(Trap::MemoryFault)),
+                PageProt::None => {
+                    let pg_base = (first as u64) << shift;
+                    if self.demand_limit > 0
+                        && pg_base >= self.null_guard
+                        && pg_base < self.demand_limit
+                    {
+                        Err(MemErr::PageFault(eff.max(pg_base)))
+                    } else {
+                        Err(MemErr::Trap(Trap::MemoryFault))
+                    }
+                }
             };
         }
         for pg in first..=last {
             match prots.get(pg).copied().unwrap_or(PageProt::None) {
                 PageProt::Rw => {}
                 PageProt::Ro if !write => {}
-                PageProt::None | PageProt::Ro => return Err(Trap::MemoryFault),
+                PageProt::Ro => return Err(MemErr::Trap(Trap::MemoryFault)),
+                PageProt::None => {
+                    let pg_base = (pg as u64) << shift;
+                    if self.demand_limit > 0
+                        && pg_base >= self.null_guard
+                        && pg_base < self.demand_limit
+                    {
+                        return Err(MemErr::PageFault(eff.max(pg_base)));
+                    }
+                    return Err(MemErr::Trap(Trap::MemoryFault));
+                }
             }
         }
         Ok(())
@@ -127,20 +159,37 @@ impl<'a> MemView<'a> {
         offset: u64,
         width: u32,
         write: bool,
-    ) -> Result<(&'a Region, u64), Trap> {
+    ) -> Result<(&'a Region, u64), MemErr> {
         let (Some(region), Some(win)) = (self.region, self.window) else {
-            return Err(Trap::MemoryFault);
+            return Err(MemErr::Trap(Trap::MemoryFault));
         };
-        let eff = win.checked(addr, offset, width).ok_or(Trap::MemoryFault)?;
+        if self.demand_limit > 0 {
+            let eff = addr
+                .checked_add(offset)
+                .ok_or(MemErr::Trap(Trap::MemoryFault))?;
+            if eff < self.null_guard {
+                return Err(MemErr::Trap(Trap::MemoryFault));
+            }
+            if eff < self.demand_limit {
+                let end = eff
+                    .checked_add(u64::from(width))
+                    .ok_or(MemErr::Trap(Trap::MemoryFault))?;
+                let check_end = end.min(self.demand_limit);
+                self.check_page_prots(eff, check_end - eff, write)?;
+            }
+        }
+        let eff = win
+            .checked(addr, offset, width)
+            .ok_or(MemErr::Trap(Trap::MemoryFault))?;
         if eff < self.null_guard {
-            return Err(Trap::MemoryFault);
+            return Err(MemErr::Trap(Trap::MemoryFault));
         }
         self.check_page_prots(eff, u64::from(width), write)?;
         if write && !self.readonly_ranges.is_empty() {
             let end = eff + u64::from(width);
             for &(ro_start, ro_end) in self.readonly_ranges {
                 if eff < ro_end && end > ro_start {
-                    return Err(Trap::MemoryFault);
+                    return Err(MemErr::Trap(Trap::MemoryFault));
                 }
             }
         }
@@ -148,36 +197,40 @@ impl<'a> MemView<'a> {
     }
 
     #[inline(always)]
-    fn check_read(&self, addr: u64, offset: u64, width: u32) -> Result<(&'a Region, u64), Trap> {
+    fn check_read(&self, addr: u64, offset: u64, width: u32) -> Result<(&'a Region, u64), MemErr> {
         self.check_access(addr, offset, width, false)
     }
 
     #[inline(always)]
-    fn check_write(&self, addr: u64, offset: u64, width: u32) -> Result<(&'a Region, u64), Trap> {
+    fn check_write(&self, addr: u64, offset: u64, width: u32) -> Result<(&'a Region, u64), MemErr> {
         self.check_access(addr, offset, width, true)
     }
 
     #[inline]
-    fn check_span(&self, ptr: u64, len: u64, write: bool) -> Result<&'a Region, Trap> {
+    fn check_span(&self, ptr: u64, len: u64, write: bool) -> Result<&'a Region, MemErr> {
         let (Some(region), Some(win)) = (self.region, self.window) else {
-            return Err(Trap::MemoryFault);
+            return Err(MemErr::Trap(Trap::MemoryFault));
         };
         if len == 0 {
             return Ok(region);
         }
-        let eff = win.span_checked(ptr, len).ok_or(Trap::MemoryFault)?;
+        let eff = win
+            .span_checked(ptr, len)
+            .ok_or(MemErr::Trap(Trap::MemoryFault))?;
         if eff < self.null_guard {
-            return Err(Trap::MemoryFault);
+            return Err(MemErr::Trap(Trap::MemoryFault));
         }
-        let end = eff.checked_add(len).ok_or(Trap::MemoryFault)?;
+        let end = eff
+            .checked_add(len)
+            .ok_or(MemErr::Trap(Trap::MemoryFault))?;
         if end > win.mapped() {
-            return Err(Trap::MemoryFault);
+            return Err(MemErr::Trap(Trap::MemoryFault));
         }
         self.check_page_prots(eff, len, write)?;
         if write && !self.readonly_ranges.is_empty() {
             for &(ro_start, ro_end) in self.readonly_ranges {
                 if eff < ro_end && end > ro_start {
-                    return Err(Trap::MemoryFault);
+                    return Err(MemErr::Trap(Trap::MemoryFault));
                 }
             }
         }
@@ -1266,6 +1319,21 @@ fn step_inner<const SINGLE_STEP: bool>(
             };
         }
 
+        macro_rules! mem_try {
+            ($expr:expr) => {
+                match $expr {
+                    Ok(v) => v,
+                    Err(MemErr::Trap(t)) => return Step::Finished(ContextExit::Trapped(t)),
+                    Err(MemErr::PageFault(addr)) => {
+                        if let Some(fr) = state.frames.last_mut() {
+                            fr.pc = pc;
+                        }
+                        return Step::PageFault { addr };
+                    }
+                }
+            };
+        }
+
         match *op {
             // ---- Constants & refs ----
             BcOp::ConstI32 { dst, val } => w!(dst, Reg::from_i32(val)),
@@ -1369,10 +1437,8 @@ fn step_inner<const SINGLE_STEP: bool>(
                 offset,
             } => {
                 let width = op.info().2;
-                match mem.check_read(r!(addr).u64(), offset, width) {
-                    Ok((region, eff)) => w!(dst, load_val(mem, region, eff, op)),
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-                }
+                let (region, eff) = mem_try!(mem.check_read(r!(addr).u64(), offset, width));
+                w!(dst, load_val(mem, region, eff, op));
             }
             BcOp::Store {
                 op,
@@ -1381,10 +1447,8 @@ fn step_inner<const SINGLE_STEP: bool>(
                 offset,
             } => {
                 let width = op.info().2;
-                match mem.check_write(r!(addr).u64(), offset, width) {
-                    Ok((region, eff)) => store_val(mem, region, eff, op, r!(val)),
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-                }
+                let (region, eff) = mem_try!(mem.check_write(r!(addr).u64(), offset, width));
+                store_val(mem, region, eff, op, r!(val));
             }
             BcOp::MemCopy {
                 dst_addr,
@@ -1399,29 +1463,19 @@ fn step_inner<const SINGLE_STEP: bool>(
                 let d = r!(dst_addr).u64();
                 let s = r!(src_addr).u64();
                 let n = r!(len).u64();
-                if let Err(t) = mem.check_span(s, n, false) {
-                    return Step::Finished(ContextExit::Trapped(t));
-                }
-                match mem.check_span(d, n, true) {
-                    Ok(region) => {
-                        if n > 0 {
-                            mem.copy_within_raw(region, d, s, n);
-                        }
-                    }
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
+                mem_try!(mem.check_span(s, n, false));
+                let region = mem_try!(mem.check_span(d, n, true));
+                if n > 0 {
+                    mem.copy_within_raw(region, d, s, n);
                 }
             }
             BcOp::MemFill { dst_addr, val, len } => {
                 let d = r!(dst_addr).u64();
                 let b = r!(val).i32() as u8;
                 let n = r!(len).u64();
-                match mem.check_span(d, n, true) {
-                    Ok(region) => {
-                        if n > 0 {
-                            mem.fill_raw(region, d, n, b);
-                        }
-                    }
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
+                let region = mem_try!(mem.check_span(d, n, true));
+                if n > 0 {
+                    mem.fill_raw(region, d, n, b);
                 }
             }
 
@@ -1433,22 +1487,21 @@ fn step_inner<const SINGLE_STEP: bool>(
                 offset,
             } => {
                 let width = atomic_width(ty);
-                match mem.check_read(r!(addr).u64(), offset, width) {
-                    Ok((region, eff)) => {
-                        if eff % u64::from(width) != 0 {
-                            return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
-                        }
-                        let v = mem.atomic_load_raw(region, eff, width);
-                        w!(
-                            dst,
-                            match ty {
-                                IntTy::I32 => Reg::from_i32(v as u32 as i32),
-                                IntTy::I64 => Reg::from_i64(v as i64),
-                            }
-                        );
-                    }
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
+                let a = r!(addr).u64();
+                if a.checked_add(offset)
+                    .is_none_or(|e| e % u64::from(width) != 0)
+                {
+                    return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
                 }
+                let (region, eff) = mem_try!(mem.check_read(a, offset, width));
+                let v = mem.atomic_load_raw(region, eff, width);
+                w!(
+                    dst,
+                    match ty {
+                        IntTy::I32 => Reg::from_i32(v as u32 as i32),
+                        IntTy::I64 => Reg::from_i64(v as i64),
+                    }
+                );
             }
             BcOp::AtomicStore {
                 ty,
@@ -1457,15 +1510,14 @@ fn step_inner<const SINGLE_STEP: bool>(
                 offset,
             } => {
                 let width = atomic_width(ty);
-                match mem.check_write(r!(addr).u64(), offset, width) {
-                    Ok((region, eff)) => {
-                        if eff % u64::from(width) != 0 {
-                            return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
-                        }
-                        mem.atomic_store_raw(region, eff, width, r!(val).u64());
-                    }
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
+                let a = r!(addr).u64();
+                if a.checked_add(offset)
+                    .is_none_or(|e| e % u64::from(width) != 0)
+                {
+                    return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
                 }
+                let (region, eff) = mem_try!(mem.check_write(a, offset, width));
+                mem.atomic_store_raw(region, eff, width, r!(val).u64());
             }
             BcOp::AtomicRmw {
                 dst,
@@ -1476,22 +1528,21 @@ fn step_inner<const SINGLE_STEP: bool>(
                 offset,
             } => {
                 let width = atomic_width(ty);
-                match mem.check_write(r!(addr).u64(), offset, width) {
-                    Ok((region, eff)) => {
-                        if eff % u64::from(width) != 0 {
-                            return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
-                        }
-                        let old = mem.atomic_rmw_raw(region, eff, width, op, r!(val).u64());
-                        w!(
-                            dst,
-                            match ty {
-                                IntTy::I32 => Reg::from_i32(old as u32 as i32),
-                                IntTy::I64 => Reg::from_i64(old as i64),
-                            }
-                        );
-                    }
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
+                let a = r!(addr).u64();
+                if a.checked_add(offset)
+                    .is_none_or(|e| e % u64::from(width) != 0)
+                {
+                    return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
                 }
+                let (region, eff) = mem_try!(mem.check_write(a, offset, width));
+                let old = mem.atomic_rmw_raw(region, eff, width, op, r!(val).u64());
+                w!(
+                    dst,
+                    match ty {
+                        IntTy::I32 => Reg::from_i32(old as u32 as i32),
+                        IntTy::I64 => Reg::from_i64(old as i64),
+                    }
+                );
             }
             BcOp::AtomicCmpxchg {
                 dst,
@@ -1502,28 +1553,27 @@ fn step_inner<const SINGLE_STEP: bool>(
                 offset,
             } => {
                 let width = atomic_width(ty);
-                match mem.check_write(r!(addr).u64(), offset, width) {
-                    Ok((region, eff)) => {
-                        if eff % u64::from(width) != 0 {
-                            return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
-                        }
-                        let old = mem.atomic_cmpxchg_raw(
-                            region,
-                            eff,
-                            width,
-                            r!(expected).u64(),
-                            r!(replacement).u64(),
-                        );
-                        w!(
-                            dst,
-                            match ty {
-                                IntTy::I32 => Reg::from_i32(old as u32 as i32),
-                                IntTy::I64 => Reg::from_i64(old as i64),
-                            }
-                        );
-                    }
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
+                let a = r!(addr).u64();
+                if a.checked_add(offset)
+                    .is_none_or(|e| e % u64::from(width) != 0)
+                {
+                    return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
                 }
+                let (region, eff) = mem_try!(mem.check_write(a, offset, width));
+                let old = mem.atomic_cmpxchg_raw(
+                    region,
+                    eff,
+                    width,
+                    r!(expected).u64(),
+                    r!(replacement).u64(),
+                );
+                w!(
+                    dst,
+                    match ty {
+                        IntTy::I32 => Reg::from_i32(old as u32 as i32),
+                        IntTy::I64 => Reg::from_i64(old as i64),
+                    }
+                );
             }
             BcOp::AtomicFence { order } => {
                 let ord = match order {
@@ -1655,10 +1705,7 @@ fn step_inner<const SINGLE_STEP: bool>(
 
             // ---- Intra-Context setjmp/longjmp ----
             BcOp::SetJmp { dst, buf } => {
-                let (region, eff) = match mem.check_write(r!(buf).u64(), 0, 8) {
-                    Ok(x) => x,
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-                };
+                let (region, eff) = mem_try!(mem.check_write(r!(buf).u64(), 0, 8));
                 let token = state.next_setjmp_token;
                 state.next_setjmp_token = state.next_setjmp_token.wrapping_add(1).max(1);
                 mem.write_word_raw(region, eff, 8, token);
@@ -1674,10 +1721,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                 w!(dst, Reg::from_i32(0));
             }
             BcOp::LongJmp { buf, val } => {
-                let (region, eff) = match mem.check_read(r!(buf).u64(), 0, 8) {
-                    Ok(x) => x,
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-                };
+                let (region, eff) = mem_try!(mem.check_read(r!(buf).u64(), 0, 8));
                 let token = mem.read_word_raw(region, eff, 8);
                 let jump_val = {
                     let v = r!(val).i32();
@@ -1979,23 +2023,15 @@ fn step_inner<const SINGLE_STEP: bool>(
 
             // ---- Core SIMD ----
             BcOp::V128Load { dst, addr, offset } => {
-                match mem.check_read(r!(addr).u64(), offset, 16) {
-                    Ok((region, eff)) => {
-                        let mut bytes = [0u8; 16];
-                        mem.read_bytes_raw(region, eff, &mut bytes);
-                        w!(dst, Reg::from_v128(bytes));
-                    }
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-                }
+                let (region, eff) = mem_try!(mem.check_read(r!(addr).u64(), offset, 16));
+                let mut bytes = [0u8; 16];
+                mem.read_bytes_raw(region, eff, &mut bytes);
+                w!(dst, Reg::from_v128(bytes));
             }
             BcOp::V128Store { addr, val, offset } => {
-                match mem.check_write(r!(addr).u64(), offset, 16) {
-                    Ok((region, eff)) => {
-                        let bytes = r!(val).v128();
-                        mem.write_bytes_raw(region, eff, &bytes);
-                    }
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-                }
+                let (region, eff) = mem_try!(mem.check_write(r!(addr).u64(), offset, 16));
+                let bytes = r!(val).v128();
+                mem.write_bytes_raw(region, eff, &bytes);
             }
             BcOp::Splat { dst, shape, a } => w!(dst, splat(shape, r!(a))),
             BcOp::ExtractLane {
@@ -2157,6 +2193,7 @@ mod tests {
             null_guard: 0,
             page_size: 4096,
             backed_pages: None,
+            demand_limit: 0,
         };
         let mut state = ExecState::new_entry(&code, 0, args).expect("entry");
         let mut fuel = match fuel_limit {

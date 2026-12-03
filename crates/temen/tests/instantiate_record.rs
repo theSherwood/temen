@@ -766,21 +766,12 @@ fn run_detached_with(
     std::thread::spawn(move || {
         let inst = instantiate_with_imports(m, Imports::new()).expect("instantiate");
         let mut caps = vec![
-            ("vm", HostCap::custom(6, 0, |h, _| h.grant_instantiator())),
+            ("vm", HostCap::instantiator()),
             ("budget", HostCap::detached_budget(mem)),
-            (
-                "as",
-                HostCap::custom(5, 0, |h, win| h.grant_address_space(0, win)),
-            ),
+            ("as", HostCap::address_space(0)),
         ];
         for (name, image) in &images {
-            let image = Arc::clone(image);
-            caps.push((
-                name.as_str(),
-                HostCap::custom(temen_ir::cap_id::MODULE, 0, move |h, _| {
-                    h.grant_module(&image)
-                }),
-            ));
+            caps.push((name.as_str(), HostCap::module(Arc::clone(image))));
         }
         let r = match backend {
             Some(b) => inst.run_with_caps(b, &cfg, &caps),
@@ -1911,12 +1902,18 @@ fn a_detached_childs_growth_spends_its_budget_on_every_tier() {
     }
 }
 
-/// #2111 — a region a detached child mints spends the `channel` of the budget that paid for its
-/// window, on every tier. The root pays for `"child"` from a node whose `channel` ceiling is one 64
-/// KiB region; the child mints one (it fits) and asks for a second (`-ENOMEM`), returning a bit per
-/// answer. The root returns `child * 10 + 1` when its node's `channel` room is the whole ceiling
-/// again after the join: the child's end let go of the region it still held.
-fn region_program() -> String {
+/// #2111 / #3187 Decision 7 — a region a detached child mints spends the budget that paid for its
+/// window, on every tier (`mem` dim 1 on `temen-runtime`, legacy `channel` dim 3 on `TreeWalk`).
+/// The root pays for `"child"` from a node whose ceiling allows the child's window plus one 64 KiB
+/// region; the child mints one (it fits) and asks for a second (`-ENOMEM`), returning a bit per
+/// answer. The root returns `child * 10 + 1` when its node's room is the whole ceiling again after
+/// the join: the child's end let go of the region it still held.
+fn region_program(budget_dim: u32, ceiling: u64) -> String {
+    let split_args = if budget_dim == 1 {
+        "(f, c, f, f)"
+    } else {
+        "(f, f, f, c)"
+    };
     format!(
         "memory 16
 data 17920 \"vm\"
@@ -1933,8 +1930,8 @@ block 0 () {{
   bl = i64.const 6
   vbud = self.resolve bp bl
   f = i64.const -1
-  c = i64.const 65536
-  vsub = call.cap 14 0 (i64, i64, i64, i64) -> (i32) vbud (f, f, f, c)
+  c = i64.const {ceiling}
+  vsub = call.cap 14 0 (i64, i64, i64, i64) -> (i32) vbud {split_args}
   rb = i64.const 17420
   i32.store rb vsub
   mp = i64.const 16448
@@ -1945,8 +1942,8 @@ block 0 () {{
   rp = i64.const 17408
   vch = call.cap 6 17 (i64) -> (i32) vinst (rp)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
-  three = i64.const 3
-  vroom = call.cap 14 1 (i64) -> (i64) vsub (three)
+  vdim = i64.const {budget_dim}
+  vroom = call.cap 14 1 (i64) -> (i64) vsub (vdim)
   vfull = i64.eq vroom c
   vfw = i64.extend_i32_u vfull
   ten = i64.const 10
@@ -1981,8 +1978,15 @@ block 0 (vinst: i64, vas64: i64) {{
 
 #[test]
 fn a_detached_childs_region_spends_its_budget_on_every_tier() {
-    let src = region_program();
     for b in BACKENDS {
+        let (dim, ceil) = if b == Backend::TreeWalk {
+            (3, 65536)
+        } else {
+            // #3187 Decision 7: 3-dim `Budget` (`mem` dim 1 covers both the 64 KiB child window
+            // and the 64 KiB `SharedRegion`).
+            (1, 131_072)
+        };
+        let src = region_program(dim, ceil);
         assert_eq!(run_detached(b, &src).expect("run"), 31, "{b:?}");
     }
 }

@@ -406,6 +406,14 @@ impl Domain {
         }
     }
 
+    /// True if any `ContextKind::Thread` context in this domain has not finished yet.
+    pub fn has_live_threads(&self) -> bool {
+        let t = lock_unpoisoned(&self.table);
+        t.contexts.iter().any(|m| {
+            matches!(m.kind, ContextKind::Thread) && !matches!(m.state, ContextState::Done)
+        })
+    }
+
     /// Allocate a new `GuestFiber` context and generational handle (`[0:8][gen:32][slot:24]`).
     pub fn create_fiber(&self, durable_slot: Option<u32>) -> (ContextId, i64) {
         let mut t = lock_unpoisoned(&self.table);

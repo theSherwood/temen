@@ -1082,3 +1082,165 @@ block 0 () {
         "1 bytecode + 1 cranelift entry in shared JitCodeCache"
     );
 }
+
+#[test]
+fn stage3b4_cranelift_fork_auto_instrument_and_demand_paging_execute_on_temen_runtime() {
+    // 1. `nim_noc_run` with POSIX `fork()` + `waitpid()` runs natively on `temen-runtime` for
+    //    BOTH `Backend::Bytecode` and `Backend::Jit` (auto-instrumenting Cranelift via
+    //    `temen_durable::TransformOpts::fork` without falling back to legacy `jit_proc`).
+    let m_fork = parse_module(
+        r#"
+memory 18 shadow 65536 81920
+import 0 "__px_fork" (i64) -> (i64)
+import 1 "__px_waitpid" (i64, i64, i64) -> (i64)
+import 2 "__px_write" (i64, i64, i64) -> (i64)
+import 3 "__px_exit" (i64) -> ()
+data 32768 "child:"
+data 32784 "parent"
+func () -> () {
+block 0 () {
+  vz = i64.const 0
+  vpid = call.import 0 (vz)
+  vis_child = i64.eq vpid vz
+  br_if vis_child 1() 2(vpid)
+}
+block 1 () {
+  vfd = i64.const 1
+  vp = i64.const 32768
+  vn = i64.const 6
+  vw = call.import 2 (vfd, vp, vn)
+  vc = i64.const 42
+  call.import 3 (vc)
+  return
+}
+block 2 (cpid: i64) {
+  vst_ptr = i64.const 33000
+  vopts = i64.const 0
+  vw = call.import 1 (cpid, vst_ptr, vopts)
+  vfd = i64.const 1
+  vp = i64.const 32784
+  vn = i64.const 6
+  vwr = call.import 2 (vfd, vp, vn)
+  vst = i32.load vst_ptr
+  vshift = i32.const 8
+  vcode32 = i32.shr_u vst vshift
+  vcode = i64.extend_i32_u vcode32
+  call.import 3 (vcode)
+  return
+}
+}
+"#,
+    )
+    .expect("parse fork module");
+    let fork_cache = temen_run::JitCodeCache::default();
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let (posix, make) = temen_posix::cap(0, 0, Vec::new());
+        let cut_before = runtime_cutover_count();
+        let out = temen_run::nim_noc_run(
+            m_fork.clone(),
+            &posix,
+            Arc::new(make),
+            &["prog".to_string()],
+            &temen_run::ExecGrants::default(),
+            backend,
+            Some(&fork_cache),
+            Some(2),
+        )
+        .unwrap_or_else(|e| panic!("nim_noc_run fork on {backend:?}: {e}"));
+        assert_eq!(out, Outcome::Exited(42), "{backend:?}");
+        assert_eq!(posix.stdout(), b"child:parent", "{backend:?}");
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "nim_noc_run fork on {backend:?} must execute natively on temen-runtime"
+        );
+    }
+
+    // 2. Native `HostCap::instantiator()` + `HostCap::module(...)` §2.2 demand-paged child runs
+    //    natively on `temen-runtime` across Bytecode Coop, Bytecode Parallel, and Cranelift Jit.
+    let m_pager = parse_module(
+        r#"
+memory 17
+data 16384 "vm"
+data 16400 "budget"
+data 16448 "child"
+type 0 func (i64) -> (i64)
+type 1 interface { page: 0 }
+export 0 interface "pager" 1 { page: 2 }
+export 0 func "child" 1
+func 0 () -> (i32) {
+block 0 () {
+  vp = i64.const 16384
+  vl = i64.const 2
+  vh = self.resolve vp vl
+  vbp = i64.const 16400
+  vbl = i64.const 6
+  vb = self.resolve vbp vbl
+  vcp = i64.const 16448
+  vcl = i64.const 5
+  vcm = self.resolve vcp vcl
+  vr0_p = i64.const 17408
+  vr0_v = i64.const 17
+  i64.store vr0_p vr0_v
+  vrm = i64.const 17416
+  i32.store vrm vcm
+  vrb = i64.const 17420
+  i32.store vrb vb
+  vr48 = i64.const 17456
+  vr48_v = i64.const 4294967295
+  i64.store vr48 vr48_v
+  vch = call.cap 6 17 (i64) -> (i32) vh (vr0_p)
+  vz = i32.const 0
+  vs = svc.wait vz
+  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)
+  vk = i64.const 1000
+  vsk = i64.mul vs vk
+  vt = i64.add vj vsk
+  vc = i32.wrap_i64 vt
+  return vc
+}
+}
+func 1 (i64) -> (i64) {
+block 0 (v0: i64) {
+  va = i64.const 20000
+  vb = i32.load8_u va
+  vw = i64.extend_i32_u vb
+  return vw
+}
+}
+func 2 (i64) -> (i64) {
+block 0 (vaddr: i64) {
+  voff = i64.const 40000
+  vsrc = i64.add vaddr voff
+  vb = i32.const 77
+  i32.store8 vsrc vb
+  return vsrc
+}
+}
+"#,
+    )
+    .expect("parse pager module");
+    let child_img = Arc::new(temen_ir::child_image_at(&m_pager, 1).expect("child image"));
+    let inst = instantiate(m_pager).expect("inst pager");
+    let caps = [
+        ("vm", HostCap::instantiator()),
+        ("budget", HostCap::detached_budget(1 << 20)),
+        ("child", HostCap::module(child_img)),
+    ];
+    for backend in [Some(Backend::Bytecode), Some(Backend::Jit), None] {
+        let cut_before = runtime_cutover_count();
+        let r = match backend {
+            Some(b) => inst.run_with_caps(b, &RunConfig::default(), &caps),
+            None => inst.run_with_caps_parallel(&RunConfig::default(), &caps),
+        }
+        .unwrap_or_else(|e| panic!("demand-paged child on {backend:?}: {e}"));
+        assert_eq!(
+            r.outcome,
+            Outcome::Returned(vec![Value::I32(1077)]),
+            "{backend:?}"
+        );
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "demand-paged child on {backend:?} must execute natively on temen-runtime"
+        );
+    }
+}

@@ -33,6 +33,8 @@ pub struct BytecodeMem {
     mapped: AtomicU64,
     state: RwLock<MemState>,
     null_guard: u64,
+    /// §2.2 demand-paged declared window byte limit (`0` when not demand-paged).
+    demand_limit: AtomicU64,
 }
 
 fn validate_page_range(
@@ -160,6 +162,7 @@ impl BytecodeMem {
                 shadow: None,
             }),
             null_guard,
+            demand_limit: AtomicU64::new(0),
         }))
     }
 
@@ -204,6 +207,7 @@ impl BytecodeMem {
                 shadow: st.shadow,
             }),
             null_guard: self.null_guard,
+            demand_limit: AtomicU64::new(self.demand_limit.load(Ordering::Acquire)),
         })
     }
 
@@ -327,6 +331,60 @@ impl BytecodeMem {
         self.mapped.load(Ordering::Acquire)
     }
 
+    /// §2.2: switch this window into demand-paged mode before launching a paged child.
+    /// Marks every page in `[0, mapped)` as `PageProt::None` and sets `demand_limit = mapped`.
+    pub fn enable_demand_paging(&self) {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let initial_bytes = self.mapped();
+        let npages = initial_bytes.div_ceil(self.page_size) as usize;
+        st.prots.resize(npages, PageProt::None);
+        for p in st.prots.iter_mut().take(npages) {
+            *p = PageProt::None;
+        }
+        self.demand_limit.store(initial_bytes, Ordering::Release);
+    }
+
+    /// Declared window byte limit for §2.2 demand paging (`0` when not demand-paged).
+    #[inline]
+    pub fn demand_limit(&self) -> u64 {
+        self.demand_limit.load(Ordering::Acquire)
+    }
+
+    /// §2.2: write `bytes` into an unsupplied demand page at child-relative `page_base` and
+    /// mark it `PageProt::Rw`. Returns `true` if supplied (or already supplied by a racing thread).
+    pub fn supply_page(&self, page_base: u64, bytes: &[u8]) -> bool {
+        let page = self.page_size;
+        let demand_limit = self.demand_limit();
+        if demand_limit == 0
+            || !page_base.is_multiple_of(page)
+            || page_base < self.null_guard
+            || page_base >= demand_limit
+        {
+            return false;
+        }
+        let expected_len = page.min(demand_limit - page_base) as usize;
+        if bytes.len() != expected_len {
+            return false;
+        }
+        let pg = (page_base / page) as usize;
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if st.prots.get(pg).copied() != Some(PageProt::None) {
+            return true;
+        }
+        self.region.write_from(page_base, bytes);
+        st.prots[pg] = PageProt::Rw;
+        true
+    }
+
+    /// Release all `SharedBacking` references held by aliased pages on domain teardown.
+    pub fn clear_backed(&self) {
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .backed
+            .clear();
+    }
+
     /// Borrow a [`MemView`] holding a shared read guard on page state for one bytecode step.
     /// The read guard is dropped as soon as `f` returns, so capability handlers invoked between
     /// steps can call [`GuestMem::protect`], [`GuestMem::grow`], or [`GuestMem::map_region`]
@@ -343,6 +401,7 @@ impl BytecodeMem {
             null_guard: self.null_guard,
             page_size: self.page_size,
             backed_pages: (!st.backed.is_empty()).then_some(&st.backed),
+            demand_limit: self.demand_limit(),
         };
         f(&view)
     }

@@ -6,7 +6,7 @@
 //! Carrier-owned fuel metering (Decision 30), and domain-wide termination (Invariant 6).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 #[cfg(not(target_family = "wasm"))]
 use std::time::{Duration, Instant};
@@ -123,9 +123,17 @@ struct ThreadRecord {
     ctx: Option<ContextId>,
 }
 
+/// Unified slot in a domain's handle table (`#2043`): either an intra-domain thread (`thread.spawn`)
+/// or a §14 detached child domain (`Instantiator.instantiate_rec`).
+#[derive(Clone)]
+enum ChildSlot {
+    Thread(ThreadRecord),
+    Domain(crate::powerbox::ChildEntry),
+}
+
 #[derive(Clone)]
 pub(crate) struct ThreadTable {
-    table: temen_ir::handles::Table<ThreadRecord>,
+    table: temen_ir::handles::Table<ChildSlot>,
 }
 
 impl ThreadTable {
@@ -138,25 +146,41 @@ impl ThreadTable {
     pub(crate) fn alloc(&mut self, waitable: WaitableId) -> Result<(i32, u16), Trap> {
         let handle = self
             .table
-            .issue(ThreadRecord {
+            .issue(ChildSlot::Thread(ThreadRecord {
                 waitable,
                 exit: None,
                 ctx: None,
-            })
+            }))
             .map_err(|_| Trap::ThreadFault)?;
         let slot = temen_ir::handles::slot_of(handle) as u16;
         Ok((handle, slot))
     }
 
+    pub(crate) fn alloc_child(
+        &mut self,
+        world: Arc<DomainWorld>,
+        join_waitable: WaitableId,
+    ) -> Result<i32, ()> {
+        self.table
+            .issue(ChildSlot::Domain(crate::powerbox::ChildEntry {
+                world,
+                join_waitable,
+            }))
+            .map_err(|_| ())
+    }
+
     pub(crate) fn set_ctx(&mut self, slot: u16, ctx: ContextId) {
-        if let Some(rec) = self.table.slot_mut(slot as usize).entry.as_mut() {
+        if let Some(ChildSlot::Thread(rec)) = self.table.slot_mut(slot as usize).entry.as_mut() {
             rec.ctx = Some(ctx);
         }
     }
 
     pub(crate) fn ctx_of(&self, handle: i32) -> Option<ContextId> {
         let slot = self.table.get_live(handle).map(|(s, _)| s)?;
-        self.table.get(slot)?.ctx
+        match self.table.get(slot)? {
+            ChildSlot::Thread(rec) => rec.ctx,
+            ChildSlot::Domain(_) => None,
+        }
     }
 
     /// Restore a live thread slot preserving its original generational `handle` across thaw.
@@ -165,19 +189,19 @@ impl ThreadTable {
         let gen = temen_ir::handles::generation_of(handle).max(1);
         let s = self.table.slot_mut(slot);
         s.generation = s.generation.max(gen);
-        s.entry = Some(ThreadRecord {
+        s.entry = Some(ChildSlot::Thread(ThreadRecord {
             waitable,
             exit: None,
             ctx: None,
-        });
+        }));
         slot as u16
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ThreadJoinLookup {
-    Finished(ContextExit),
-    Running(WaitableId),
+    FinishedThread(ContextExit),
+    FinishedChild(ContextExit),
+    Running(WaitableId, Option<Arc<DomainWorld>>),
     Spent,
     Fault,
 }
@@ -255,6 +279,15 @@ pub struct DomainWorld {
     pub(crate) pending_live_calls: Mutex<HashMap<ContextId, PendingLiveCall>>,
     pub(crate) pending_animated: Mutex<HashMap<ContextId, PendingAnimatedCall>>,
     join_waitable: Mutex<Option<WaitableId>>,
+    /// Root exit published when a §14 child's root returns while child threads are still live
+    /// (`#3166`): parent's `join` observes this exit while the child domain stays alive for its
+    /// remaining threads until the last thread exits or the root tears down.
+    root_exit: Mutex<Option<ContextExit>>,
+    /// §2.2 demand-pager binding when spawned with `SpawnRec.pager != u32::MAX`.
+    pager: Mutex<Option<crate::powerbox::PagerBinding>>,
+    /// §2.2 pending page-supply sinks keyed by `reply_waitable.0` for faults served by this
+    /// domain's pager export.
+    page_sinks: Mutex<HashMap<u64, crate::powerbox::PageSink>>,
     cleaned: AtomicBool,
     pub(crate) fuel_chunk: u64,
     pub(crate) quantum: u32,
@@ -281,15 +314,6 @@ pub struct DomainWorld {
     /// Bytes of private anonymous pages currently charged to `Budget.mem` above `initial_mem_bytes`
     /// (serialized with `AddressSpace` `map`/`unmap`/`protect` ops).
     pub(crate) grown_mem_bytes: Mutex<u64>,
-    /// Packed `(live_carriers: u32) << 32 | (untimed_blocked_carriers: u32)` for linearizable
-    /// parallel deadlock detection (#1639 / #3214). Packing both counters in one `AtomicU64` lets
-    /// `WaitSlot::attach_untimed_carrier` (`fetch_add(1)`) and `leave_spawned_carrier`
-    /// (`fetch_sub(1 << 32)`) read an atomic snapshot of `(live, blocked)` at their exact
-    /// linearization points, eliminating the TOCTOU false-positive deadlock when a worker wakes
-    /// its joiner and exits between the joiner's `attach` and `live` load.
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    pub(crate) carrier_state: Arc<AtomicU64>,
-    pub(crate) has_deadline: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) os_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
@@ -324,6 +348,9 @@ impl DomainWorld {
         if let Some(c) = cfg.code_cache.clone() {
             runtime.set_code_cache(c);
         }
+        if let Some(tf) = cfg.fork_transform.clone() {
+            runtime.set_fork_transform(tf);
+        }
         let mut grants = Vec::with_capacity(cfg.initial_grants.len());
         for g in &cfg.initial_grants {
             let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg)?;
@@ -338,6 +365,7 @@ impl DomainWorld {
         let has_deadline = cfg.deadline.is_some_and(|d| !d.is_zero());
         #[cfg(target_family = "wasm")]
         let has_deadline = false;
+        runtime.has_deadline.store(has_deadline, Ordering::Relaxed);
         let world = Self::new_in_runtime_full(
             runtime,
             engine,
@@ -355,7 +383,6 @@ impl DomainWorld {
             &import_slot_rules,
             &[],
         )?;
-        world.has_deadline.store(has_deadline, Ordering::Relaxed);
         if let Some(mem) = world.guest_mem_arc() {
             if let Some(bytes) = init_mem {
                 if !bytes.is_empty() {
@@ -661,6 +688,9 @@ impl DomainWorld {
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
+            root_exit: Mutex::new(None),
+            pager: Mutex::new(None),
+            page_sinks: Mutex::new(HashMap::new()),
             cleaned: AtomicBool::new(false),
             fuel_chunk: fuel_chunk.max(1),
             quantum: quantum.max(1),
@@ -682,8 +712,6 @@ impl DomainWorld {
             trap_backtrace: Mutex::new(Vec::new()),
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
-            carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
-            has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             os_threads: Mutex::new(Vec::new()),
         });
@@ -749,6 +777,9 @@ impl DomainWorld {
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
+            root_exit: Mutex::new(None),
+            pager: Mutex::new(None),
+            page_sinks: Mutex::new(HashMap::new()),
             cleaned: AtomicBool::new(false),
             fuel_chunk: fuel_chunk.max(1),
             quantum: quantum.max(1),
@@ -770,8 +801,6 @@ impl DomainWorld {
             trap_backtrace: Mutex::new(Vec::new()),
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
-            carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
-            has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             os_threads: Mutex::new(Vec::new()),
         });
@@ -1421,32 +1450,215 @@ impl DomainWorld {
         *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
     }
 
+    /// Exit visible to a parent's `join`/`poll`: either this domain's terminal exit or the
+    /// normal root return published while child threads remain alive (`#3166`).
+    pub(crate) fn child_join_exit(&self) -> Option<ContextExit> {
+        if let Some(exit) = self.domain.terminal_exit() {
+            return Some(exit);
+        }
+        self.root_exit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Complete a §14 child domain's root context (`#3166`): if the root returned normally while
+    /// child threads are still live, publish `root_exit`, release the pager client refcount (so
+    /// `svc.wait` returns `0` if nothing faults, `#1217`), and wake any parent joiner while
+    /// keeping the child domain alive for its threads; otherwise tear down immediately via
+    /// [`Self::finish_domain`].
+    pub(crate) fn complete_child_root(&self, exit: ContextExit) {
+        if matches!(exit, ContextExit::Returned(_)) && self.domain.has_live_threads() {
+            *self.root_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+            self.release_pager_client();
+            if let Some(jw) = *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) {
+                self.runtime.unregister_wait_check(WaitKey::Object(jw));
+                self.waits
+                    .notify_all(WaitKey::Object(jw), WakeReason::Ready);
+            }
+        } else {
+            self.finish_domain(exit);
+        }
+    }
+
+    /// Enable §2.2 demand paging on this domain's linear memory window.
+    pub(crate) fn enable_demand_paging(&self) -> bool {
+        let img = self.image();
+        if let Some(ref bmem) = img.bytecode_mem {
+            bmem.enable_demand_paging();
+            return true;
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let Some(ref kmem) = img.kernel_mem {
+            return kmem.enable_demand_paging();
+        }
+        false
+    }
+
+    /// Declared byte limit for §2.2 demand paging (`0` when not demand-paged).
+    pub(crate) fn demand_limit(&self) -> u64 {
+        let img = self.image();
+        if let Some(ref bmem) = img.bytecode_mem {
+            return bmem.demand_limit();
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let Some(ref kmem) = img.kernel_mem {
+            return kmem.demand_limit();
+        }
+        0
+    }
+
+    /// Write a pager-supplied page into this domain's demand-paged window and mark it `Rw`.
+    /// Returns `false` if this domain has already ended or the page cannot be supplied.
+    pub(crate) fn supply_demand_page(&self, page_base: u64, bytes: &[u8]) -> bool {
+        if self.domain.terminal_exit().is_some() {
+            return false;
+        }
+        let img = self.image();
+        if let Some(ref bmem) = img.bytecode_mem {
+            return bmem.supply_page(page_base, bytes);
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if let Some(ref kmem) = img.kernel_mem {
+            return kmem.supply_page(page_base, bytes);
+        }
+        false
+    }
+
+    pub(crate) fn attach_pager(&self, binding: crate::powerbox::PagerBinding) {
+        *self.pager.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+    }
+
+    pub(crate) fn pager_target(&self) -> Option<(Arc<DomainWorld>, u32)> {
+        let g = self.pager.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref()
+            .map(|b| (Arc::clone(&b.pager_world), b.export_idx))
+    }
+
+    pub(crate) fn release_pager_client(&self) {
+        let g = self.pager.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref b) = *g {
+            b.release_client();
+        }
+    }
+
+    pub(crate) fn register_page_sink(&self, id: u64, sink: crate::powerbox::PageSink) {
+        self.page_sinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, sink);
+    }
+
+    pub(crate) fn take_page_sink(&self, id: u64) -> Option<crate::powerbox::PageSink> {
+        self.page_sinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+    }
+
+    /// Register a §14 child domain in this domain's unified child/thread handle table (`#2043`).
+    pub(crate) fn alloc_child_handle(
+        &self,
+        child_world: Arc<DomainWorld>,
+        join_waitable: WaitableId,
+    ) -> Result<i32, ()> {
+        self.threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc_child(child_world, join_waitable)
+    }
+
+    /// `Instantiator.poll(handle)` over the unified child/thread table (`#2043`).
+    pub(crate) fn poll_child_or_thread(&self, handle: i32) -> CapOutcome {
+        let tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        match tbl.table.name(handle) {
+            temen_ir::handles::Named::Forged => CapOutcome::Trap(Trap::ThreadFault),
+            temen_ir::handles::Named::Spent => CapOutcome::Ready(vec![temen_ir::errno::EBADF]),
+            temen_ir::handles::Named::Live(slot) => {
+                let exit = match tbl.table.get(slot).unwrap() {
+                    ChildSlot::Domain(c) => c.world.child_join_exit(),
+                    ChildSlot::Thread(t) => t.exit.clone(),
+                };
+                let status = match exit {
+                    None => 0,
+                    Some(ContextExit::Returned(_)) => 1,
+                    Some(ContextExit::Trapped(_) | ContextExit::Exited(_)) => 2,
+                };
+                CapOutcome::Ready(vec![status])
+            }
+        }
+    }
+
+    /// `Instantiator.detach(handle)` over the unified child/thread table (`#2043`).
+    pub(crate) fn detach_child_or_thread(&self, handle: i32) -> CapOutcome {
+        let retired = {
+            let mut tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+            match tbl.table.name(handle) {
+                temen_ir::handles::Named::Forged => return CapOutcome::Trap(Trap::ThreadFault),
+                temen_ir::handles::Named::Spent => {
+                    return CapOutcome::Ready(vec![temen_ir::errno::EBADF])
+                }
+                temen_ir::handles::Named::Live(slot) => tbl.table.retire(slot),
+            }
+        };
+        if let Some(ChildSlot::Domain(c)) = retired {
+            {
+                let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+                pb.owned_children
+                    .retain(|ch| ch.domain.id != c.world.domain.id);
+            }
+            self.record_detached_child(c.world);
+        }
+        CapOutcome::Ready(vec![0])
+    }
+
+    /// Look up a live §14 child domain handle (for `kill`, `child_offer`, `grant`).
+    pub(crate) fn lookup_child_domain(&self, handle: i32) -> Result<Arc<DomainWorld>, CapOutcome> {
+        let tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        match tbl.table.name(handle) {
+            temen_ir::handles::Named::Forged => Err(CapOutcome::Trap(Trap::ThreadFault)),
+            temen_ir::handles::Named::Spent => Err(CapOutcome::Ready(vec![temen_ir::errno::EBADF])),
+            temen_ir::handles::Named::Live(slot) => match tbl.table.get(slot).unwrap() {
+                ChildSlot::Domain(c) => Ok(Arc::clone(&c.world)),
+                ChildSlot::Thread(_) => Err(CapOutcome::Ready(vec![temen_ir::errno::EINVAL])),
+            },
+        }
+    }
+
     /// Domain-wide teardown (Invariant 6): record terminal exit, revoke domain waiters, close the
-    /// live-callee `ServeQueue` (`-EPIPE`), notify any parent `join`, kill non-detached children,
-    /// and refund this domain's initial memory & root task charges once.
+    /// live-callee `ServeQueue` (`-EPIPE`), release pager binding, retire pipes/offers/child
+    /// shared regions, kill non-detached children, refund this domain's memory & root task charges
+    /// once, and **then** notify any parent `join` so a joining parent immediately observes
+    /// refunded budgets (`#3223`).
     pub(crate) fn finish_domain(&self, exit: ContextExit) {
         self.ctl.end(exit);
         self.serve.close(&self.waits);
         self.runtime
             .unregister_wait_check(WaitKey::Object(self.serve.inbox_waitable()));
-        if let Some(jw) = *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) {
-            self.runtime.unregister_wait_check(WaitKey::Object(jw));
-            self.waits
-                .notify_all(WaitKey::Object(jw), WakeReason::Ready);
-        }
-        let (owned, _retired_pipes): (Vec<Arc<DomainWorld>>, Vec<CapEntry>) = {
+        self.release_pager_client();
+        self.page_sinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let is_non_root = self.domain.id != temen_kernel::DomainId(0);
+        let (owned, _retired_caps): (Vec<Arc<DomainWorld>>, Vec<CapEntry>) = {
             let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
             let owned = std::mem::take(&mut pb.owned_children);
             let retire_slots: Vec<usize> = pb
                 .caps
                 .live()
                 .filter_map(|(slot, e)| {
-                    matches!(
+                    let retire = matches!(
                         e.kind,
                         crate::powerbox::CapKind::PipeEnd(_)
                             | crate::powerbox::CapKind::LiveOffer(_)
-                    )
-                    .then_some(slot)
+                    ) || (is_non_root
+                        && matches!(
+                            e.kind,
+                            crate::powerbox::CapKind::SharedRegion(_)
+                                | crate::powerbox::CapKind::RegionPost { .. }
+                        ));
+                    retire.then_some(slot)
                 })
                 .collect();
             let retired = retire_slots
@@ -1455,7 +1667,28 @@ impl DomainWorld {
                 .collect();
             (owned, retired)
         };
-        drop(_retired_pipes);
+        if is_non_root {
+            let img = self.image();
+            if let Some(ref bmem) = img.bytecode_mem {
+                bmem.clear_backed();
+            }
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            if let Some(ref kmem) = img.kernel_mem {
+                kmem.clear_backed();
+            }
+            self.backed_mappings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        if is_non_root {
+            for cap in &_retired_caps {
+                if let crate::powerbox::CapKind::LiveOffer(ref offer) = cap.kind {
+                    offer.target.serve.notify_client_gone(&offer.target.waits);
+                }
+            }
+        }
+        drop(_retired_caps);
         for child in owned {
             child.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
         }
@@ -1471,11 +1704,18 @@ impl DomainWorld {
             self.budgets.refund_mem(self.domain.budget, mem_bytes);
             self.budgets.refund_tasks(self.domain.budget, 1);
         }
+        // Wake parent joiner strictly *after* retiring child caps and refunding mem/tasks so an
+        // immediate `Budget.read` or re-spawn after `join` always sees the released budget.
+        if let Some(jw) = *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) {
+            self.runtime.unregister_wait_check(WaitKey::Object(jw));
+            self.waits
+                .notify_all(WaitKey::Object(jw), WakeReason::Ready);
+        }
     }
 
     /// Unified `still_waiting` check for `WaitIndex::register_object`: checks runtime-owned
-    /// waitables (`ChildExit`, `ServeInbox`, `ServeReply`, `FutexEq`) before falling back to
-    /// embedder `CapHandler::still_waiting`.
+    /// waitables (`ChildExit`, `ChildJoinExit`, `ThreadExit`, `ServeInbox`, `ServeReply`,
+    /// `FutexEq`) before falling back to embedder `CapHandler::still_waiting`.
     pub(crate) fn still_waiting(&self, key: WaitKey) -> bool {
         self.runtime
             .still_waiting(key)
@@ -1548,35 +1788,64 @@ impl DomainWorld {
         false
     }
 
+    /// Unified `thread.join` / `Instantiator.join` lookup over [`Self::threads`] (`#2043`).
     pub(crate) fn lookup_thread_join(&self, handle: i32) -> ThreadJoinLookup {
-        let mut tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
-        match tbl.table.name(handle) {
-            temen_ir::handles::Named::Forged => ThreadJoinLookup::Fault,
-            temen_ir::handles::Named::Spent => ThreadJoinLookup::Spent,
-            temen_ir::handles::Named::Live(slot) => {
-                let finished = tbl.table.get(slot).and_then(|r| r.exit.clone());
-                if let Some(exit) = finished {
-                    tbl.table.retire(slot);
-                    ThreadJoinLookup::Finished(exit)
-                } else if let Some(rec) = tbl.table.get(slot) {
-                    ThreadJoinLookup::Running(rec.waitable)
-                } else {
-                    ThreadJoinLookup::Spent
-                }
+        let finished_child: Option<(Arc<DomainWorld>, ContextExit)> = {
+            let mut tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+            match tbl.table.name(handle) {
+                temen_ir::handles::Named::Forged => return ThreadJoinLookup::Fault,
+                temen_ir::handles::Named::Spent => return ThreadJoinLookup::Spent,
+                temen_ir::handles::Named::Live(slot) => match tbl.table.get(slot).cloned() {
+                    Some(ChildSlot::Thread(rec)) => {
+                        if let Some(exit) = rec.exit {
+                            tbl.table.retire(slot);
+                            return ThreadJoinLookup::FinishedThread(exit);
+                        }
+                        return ThreadJoinLookup::Running(rec.waitable, None);
+                    }
+                    Some(ChildSlot::Domain(child)) => {
+                        if let Some(exit) = child.world.child_join_exit() {
+                            tbl.table.retire(slot);
+                            Some((child.world, exit))
+                        } else {
+                            return ThreadJoinLookup::Running(
+                                child.join_waitable,
+                                Some(child.world),
+                            );
+                        }
+                    }
+                    None => return ThreadJoinLookup::Spent,
+                },
             }
+        };
+        if let Some((child_world, exit)) = finished_child {
+            {
+                let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+                pb.owned_children
+                    .retain(|c| c.domain.id != child_world.domain.id);
+            }
+            // #3166: if the child's root returned while its threads are still live, keep the
+            // child alive in `detached_children` so its threads continue running/faulting until
+            // they finish or the root domain tears down.
+            if child_world.domain.terminal_exit().is_none() {
+                self.record_detached_child(child_world);
+            }
+            return ThreadJoinLookup::FinishedChild(exit);
         }
+        ThreadJoinLookup::Spent
     }
 
     /// Pure read-only check for whether `handle` still refers to a running (unexited, unjoined)
-    /// thread. Used inside `WaitIndex::register_object_checked` predicates so a thread exiting
-    /// concurrently between initial `lookup_thread_join` and park registration never has its
-    /// `joined` flag prematurely consumed and its exit value discarded.
+    /// thread or §14 child. Used inside `WaitIndex::register_object_checked` predicates so a
+    /// thread/child exiting concurrently between initial `lookup_thread_join` and park
+    /// registration never has its handle prematurely retired and its exit value discarded.
     pub(crate) fn is_thread_running(&self, handle: i32) -> bool {
         let tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(
-            tbl.table.get_live(handle),
-            Some((_, rec)) if rec.exit.is_none()
-        )
+        match tbl.table.get_live(handle) {
+            Some((_, ChildSlot::Thread(rec))) => rec.exit.is_none(),
+            Some((_, ChildSlot::Domain(child))) => child.world.child_join_exit().is_none(),
+            None => false,
+        }
     }
 
     pub(crate) fn finish_thread(&self, ctx: ContextId, slot: u16, exit: ContextExit) {
@@ -1593,7 +1862,7 @@ impl DomainWorld {
         self.budgets.refund_tasks(self.domain.budget, 1);
         let waitable = {
             let mut tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rec) = tbl.table.get_mut(slot as usize) {
+            if let Some(ChildSlot::Thread(rec)) = tbl.table.get_mut(slot as usize) {
                 rec.exit = Some(exit.clone());
                 Some(rec.waitable)
             } else {
@@ -1601,10 +1870,24 @@ impl DomainWorld {
             }
         };
         if exit.is_domain_terminal() {
-            self.ctl.end(exit);
-        } else if let Some(waitable) = waitable {
-            self.waits
-                .notify_all(WaitKey::Object(waitable), WakeReason::Ready);
+            self.finish_domain(exit);
+        } else {
+            if let Some(waitable) = waitable {
+                self.waits
+                    .notify_all(WaitKey::Object(waitable), WakeReason::Ready);
+            }
+            // #3166: if this domain's root already returned while threads were alive, finalize the
+            // domain once the last thread finishes.
+            let pending_root = self
+                .root_exit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(re) = pending_root {
+                if !self.domain.has_live_threads() {
+                    self.finish_domain(re);
+                }
+            }
         }
     }
 
@@ -1663,13 +1946,20 @@ impl DomainWorld {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn join_all_os_threads(&self) {
+        let _ = self.join_all_os_threads_nonempty();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn join_all_os_threads_nonempty(&self) -> bool {
         let handles: Vec<_> = {
             let mut g = self.os_threads.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *g)
         };
+        let any = !handles.is_empty();
         for h in handles {
             let _ = h.join();
         }
+        any
     }
 
     #[cfg(target_family = "wasm")]
@@ -1679,13 +1969,14 @@ impl DomainWorld {
     fn can_detect_parallel_deadlock(&self) -> bool {
         !self.runtime.external_wake
             && !self.runtime.has_in_flight_offloads()
-            && !self.has_deadline.load(Ordering::Relaxed)
-            && self.runtime.live_domain_count() <= 1
+            && !self.runtime.has_deadline.load(Ordering::Relaxed)
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn enter_spawned_carrier(self: &Arc<Self>) -> SpawnedCarrierGuard {
-        self.carrier_state.fetch_add(1u64 << 32, Ordering::SeqCst);
+        self.runtime
+            .carrier_state
+            .fetch_add(1u64 << 32, Ordering::SeqCst);
         SpawnedCarrierGuard {
             world: Arc::clone(self),
         }
@@ -1693,25 +1984,29 @@ impl DomainWorld {
 
     #[cfg(not(target_family = "wasm"))]
     fn leave_spawned_carrier(&self) {
-        let prev = self.carrier_state.fetch_sub(1u64 << 32, Ordering::SeqCst);
+        let prev = self
+            .runtime
+            .carrier_state
+            .fetch_sub(1u64 << 32, Ordering::SeqCst);
         let remaining = ((prev >> 32) as u32).saturating_sub(1);
         let blocked = prev as u32;
         if remaining > 0 && blocked >= remaining && self.can_detect_parallel_deadlock() {
-            self.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+            self.runtime.abort_all_domains_deadlock();
         }
     }
 
-    /// Block an OS-thread carrier on an untimed [`WaitSlot`], settling with [`Trap::ThreadFault`]
-    /// immediately if every live carrier in the domain is blocked untimed with no external wake,
-    /// no deadline watchdog, and no sibling domain (`#1639` / `#3204` / `#3214`).
+    /// Block an OS-thread carrier on an untimed [`WaitSlot`], settling every live domain with
+    /// [`Trap::ThreadFault`] immediately if every live carrier across the entire runtime is
+    /// blocked untimed with no external wake and no deadline watchdog (`#1639` / `#3204` / `#3214`
+    /// / `#3223`).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn wait_slot_untimed(&self, slot: &Arc<WaitSlot>) -> Result<WakeReason, Trap> {
-        if let Some(packed) = slot.attach_untimed_carrier(&self.carrier_state) {
+        if let Some(packed) = slot.attach_untimed_carrier(&self.runtime.carrier_state) {
             let live = (packed >> 32) as u32;
             let blocked = packed as u32;
             if blocked >= live && self.can_detect_parallel_deadlock() {
                 slot.detach_untimed_carrier();
-                self.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+                self.runtime.abort_all_domains_deadlock();
                 return Err(Trap::ThreadFault);
             }
         }
@@ -1767,11 +2062,15 @@ enum CarrierPause {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ParkKind {
     Futex,
     Reexec,
     CapCall,
+    PageFault {
+        reply: Arc<temen_kernel::SvcReplySlot>,
+        addr: u64,
+    },
 }
 
 /// Per-Carrier execution bundle (owned exclusively by one Cooperative task or one Parallel OS
@@ -2723,7 +3022,7 @@ fn step_carrier_once(
                     continue;
                 }
                 match world.lookup_thread_join(handle) {
-                    ThreadJoinLookup::Finished(exit) => match exit {
+                    ThreadJoinLookup::FinishedThread(exit) => match exit {
                         ContextExit::Returned(v) => {
                             task.exec
                                 .deliver_results(&[0, v.first().copied().unwrap_or(0)]);
@@ -2733,6 +3032,14 @@ fn step_carrier_once(
                             return CarrierPause::Finished(other);
                         }
                     },
+                    ThreadJoinLookup::FinishedChild(exit) => {
+                        let (status, val) = match exit {
+                            ContextExit::Returned(v) => (0i64, v.first().copied().unwrap_or(0)),
+                            ContextExit::Trapped(t) => (t.code(), 0),
+                            ContextExit::Exited(code) => (Trap::Exit(code).code(), 0),
+                        };
+                        task.exec.deliver_results(&[status, val]);
+                    }
                     ThreadJoinLookup::Spent => {
                         task.exec.deliver_results(&[i64::from(ERRNO_EBADF), 0]);
                     }
@@ -2741,7 +3048,7 @@ fn step_carrier_once(
                         world.ctl.end(exit.clone());
                         return CarrierPause::Finished(exit);
                     }
-                    ThreadJoinLookup::Running(waitable) => {
+                    ThreadJoinLookup::Running(waitable, _opt_child) => {
                         let key = WaitKey::Object(waitable);
                         let spec = WaiterSpec {
                             domain: world.domain.id,
@@ -3115,6 +3422,73 @@ fn step_carrier_once(
                     RegisteredPark::Immediate(_) | RegisteredPark::Interrupted => {}
                 }
             }
+
+            Step::PageFault { addr } => {
+                // §2.2 / #3166: demand-page faults block the whole vCPU (never yielding
+                // `FIBER_PARKED` even when a GuestFiber is active on `task.fiber_stack`).
+                match crate::powerbox::enqueue_page_fault(world, addr) {
+                    Err(t) => {
+                        world.record_fault_addr(addr);
+                        let exit = ContextExit::Trapped(t);
+                        world.ctl.end(exit.clone());
+                        return CarrierPause::Finished(exit);
+                    }
+                    Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
+                        return CarrierPause::Yielded;
+                    }
+                    Ok(crate::powerbox::PageFaultEnqueue::Parked(key, reply)) => {
+                        let waiter_kind = if task.kind == ContextKind::GuestFiber {
+                            ContextKind::Thread
+                        } else {
+                            task.kind
+                        };
+                        let spec = WaiterSpec {
+                            domain: world.domain.id,
+                            ctx: task.ctx,
+                            kind: waiter_kind,
+                            interruptible: false,
+                        };
+                        let still_waiting =
+                            || world.domain.poll_flags().is_empty() && reply.is_pending();
+                        match world
+                            .waits
+                            .register_object_checked(key, spec, still_waiting, || false)
+                        {
+                            RegisteredPark::Parked { slot, .. } => {
+                                return CarrierPause::BlockOn {
+                                    key,
+                                    slot,
+                                    deadline: None,
+                                    kind: ParkKind::PageFault { reply, addr },
+                                };
+                            }
+                            RegisteredPark::Paused => return CarrierPause::Paused,
+                            RegisteredPark::Revoked => {
+                                let fallback =
+                                    if world.domain.poll_flags().contains(PollFlags::KILL) {
+                                        Trap::Killed
+                                    } else {
+                                        Trap::OutOfFuel
+                                    };
+                                return CarrierPause::Finished(
+                                    world
+                                        .domain
+                                        .terminal_exit()
+                                        .unwrap_or(ContextExit::Trapped(fallback)),
+                                );
+                            }
+                            RegisteredPark::Immediate(_) | RegisteredPark::Interrupted => {
+                                if !matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
+                                    world.record_fault_addr(addr);
+                                    let exit = ContextExit::Trapped(Trap::MemoryFault);
+                                    world.ctl.end(exit.clone());
+                                    return CarrierPause::Finished(exit);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -3316,6 +3690,28 @@ fn drive_parallel_task(
                             task.exec.rewind_for_reexec();
                         }
                     },
+                    ParkKind::PageFault { reply, addr } => {
+                        let pf = world.domain.poll_flags();
+                        if matches!(reason, WakeReason::Revoked)
+                            && (pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL))
+                        {
+                            let fallback = if pf.contains(PollFlags::KILL) {
+                                Trap::Killed
+                            } else {
+                                Trap::OutOfFuel
+                            };
+                            break world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(fallback));
+                        }
+                        if !matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
+                            world.record_fault_addr(addr);
+                            let exit = ContextExit::Trapped(Trap::MemoryFault);
+                            world.ctl.end(exit.clone());
+                            break exit;
+                        }
+                    }
                 }
             }
             CarrierPause::SpawnCoop { .. } => unreachable!("parallel carrier spawns OS threads"),
@@ -3561,6 +3957,41 @@ fn drive_cooperative_ex(
                             runnable.push_back(p.entry);
                         }
                     },
+                    ParkKind::PageFault { reply, addr } => {
+                        let pf = p.entry.world.domain.poll_flags();
+                        if matches!(reason, WakeReason::Revoked)
+                            && (pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL))
+                        {
+                            let fallback = if pf.contains(PollFlags::KILL) {
+                                Trap::Killed
+                            } else {
+                                Trap::OutOfFuel
+                            };
+                            let exit = p
+                                .entry
+                                .world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(fallback));
+                            p.entry.world.refund_fuel(&mut p.entry.fuel);
+                            if let Some(slot) = p.entry.task.thread_slot {
+                                p.entry.world.finish_thread(p.entry.task.ctx, slot, exit);
+                            } else {
+                                p.entry.world.finish_domain(exit);
+                            }
+                        } else if matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
+                            runnable.push_back(p.entry);
+                        } else {
+                            p.entry.world.record_fault_addr(addr);
+                            let exit = ContextExit::Trapped(Trap::MemoryFault);
+                            p.entry.world.refund_fuel(&mut p.entry.fuel);
+                            if let Some(slot) = p.entry.task.thread_slot {
+                                p.entry.world.finish_thread(p.entry.task.ctx, slot, exit);
+                            } else {
+                                p.entry.world.finish_domain(exit);
+                            }
+                        }
+                    }
                 }
             } else {
                 i += 1;
@@ -3687,7 +4118,7 @@ fn drive_cooperative_ex(
                                         ParkKind::CapCall => {
                                             p.entry.task.exec.deliver_results(&[0])
                                         }
-                                        ParkKind::Reexec => {}
+                                        ParkKind::Reexec | ParkKind::PageFault { .. } => {}
                                     }
                                     to_unwind.push(p.entry);
                                 } else {
@@ -3718,7 +4149,7 @@ fn drive_cooperative_ex(
                         }
                         break exit;
                     }
-                    entry.world.finish_domain(exit);
+                    entry.world.complete_child_root(exit);
                 }
             }
             CarrierPause::Yielded => {
@@ -4197,6 +4628,65 @@ pub(crate) fn resume_inline_bytecode(
                     }
                 }
             }
+            Step::PageFault { addr } => {
+                #[cfg(not(target_family = "wasm"))]
+                if parallel {
+                    loop {
+                        match crate::powerbox::enqueue_page_fault(target_world, addr) {
+                            Err(t) => {
+                                target_world.record_fault_addr(addr);
+                                return InlineOutcome::Trapped(t);
+                            }
+                            Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
+                                std::thread::yield_now();
+                                continue;
+                            }
+                            Ok(crate::powerbox::PageFaultEnqueue::Parked(key, reply)) => {
+                                let spec = WaiterSpec {
+                                    domain: target_world.domain.id,
+                                    ctx: ContextId(0),
+                                    kind: ContextKind::Thread,
+                                    interruptible: false,
+                                };
+                                let still_waiting = || {
+                                    target_world.domain.poll_flags().is_empty()
+                                        && reply.is_pending()
+                                };
+                                match target_world.waits.register_object_checked(
+                                    key,
+                                    spec,
+                                    still_waiting,
+                                    || false,
+                                ) {
+                                    RegisteredPark::Parked { slot, .. } => {
+                                        fuel_world.refund_fuel(fuel);
+                                        if let Err(t) = target_world.wait_slot_untimed(&slot) {
+                                            return InlineOutcome::Trapped(t);
+                                        }
+                                        if !fuel_world.draw_fuel(fuel) && fuel_world.metered {
+                                            return InlineOutcome::Trapped(Trap::OutOfFuel);
+                                        }
+                                    }
+                                    RegisteredPark::Revoked => {
+                                        return InlineOutcome::Trapped(Trap::Killed);
+                                    }
+                                    RegisteredPark::Paused
+                                    | RegisteredPark::Immediate(_)
+                                    | RegisteredPark::Interrupted => {}
+                                }
+                                if matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
+                                    break;
+                                }
+                                target_world.record_fault_addr(addr);
+                                return InlineOutcome::Trapped(Trap::MemoryFault);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                target_world.record_fault_addr(addr);
+                return InlineOutcome::Trapped(Trap::MemoryFault);
+            }
             Step::FiberNew { .. }
             | Step::FiberResume { .. }
             | Step::FiberSuspend { .. }
@@ -4246,11 +4736,16 @@ pub(crate) fn spawn_child_domain(
                 }
                 #[cfg(not(target_family = "wasm"))]
                 RunMode::Parallel => {
+                    let carrier_guard = parent.enter_spawned_carrier();
                     let jh = std::thread::spawn(move || {
+                        let _carrier = carrier_guard;
                         let task = CarrierTask::new_root(&child, child_exec);
                         let (exit, _) = drive_parallel_task(&child, CarrierId(0), task, lane_guard);
-                        child.finish_domain(exit);
-                        child.join_all_os_threads();
+                        child.complete_child_root(exit);
+                        if child.domain.terminal_exit().is_some() {
+                            child.join_all_os_threads();
+                            child.clear_fibers();
+                        }
                     });
                     parent
                         .os_threads
@@ -4262,9 +4757,22 @@ pub(crate) fn spawn_child_domain(
         }
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         Engine::Cranelift(_) => {
+            let carrier_guard = parent.enter_spawned_carrier();
             let jh = std::thread::spawn(move || {
+                let _carrier = carrier_guard;
                 let _lane = lane_guard;
-                let _ = crate::cranelift::run_cranelift_entry(&child, entry_func, &entry_args);
+                let exit = crate::cranelift::run_cranelift_session_call(
+                    &child,
+                    entry_func,
+                    &entry_args,
+                    0,
+                );
+                drop(_lane);
+                child.complete_child_root(exit);
+                if child.domain.terminal_exit().is_some() {
+                    child.join_all_os_threads();
+                    child.clear_fibers();
+                }
             });
             parent
                 .os_threads
@@ -4298,7 +4806,9 @@ pub(crate) fn spawn_process_domain(
         }
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         Engine::Cranelift(_) => {
+            let carrier_guard = parent.enter_spawned_carrier();
             let jh = std::thread::spawn(move || {
+                let _carrier = carrier_guard;
                 let _lane = lane_guard;
                 let _ = crate::cranelift::run_cranelift_entry(&child, entry_func, &entry_args);
             });
@@ -4330,7 +4840,9 @@ pub(crate) fn spawn_forked_bytecode_domain(
         }
         #[cfg(not(target_family = "wasm"))]
         RunMode::Parallel => {
+            let carrier_guard = parent.enter_spawned_carrier();
             let jh = std::thread::spawn(move || {
+                let _carrier = carrier_guard;
                 let task = CarrierTask::new_root(&child, child_exec);
                 let (exit, _) = drive_parallel_task(&child, CarrierId(0), task, lane_guard);
                 child.finish_domain(exit);
@@ -5713,6 +6225,36 @@ impl CoopPump {
                                 self.runnable.push_back(p.entry);
                             }
                         },
+                        ParkKind::PageFault { reply, addr } => {
+                            let pf = p.entry.world.domain.poll_flags();
+                            if matches!(reason, WakeReason::Revoked)
+                                && (pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL))
+                            {
+                                let exit = p
+                                    .entry
+                                    .world
+                                    .domain
+                                    .terminal_exit()
+                                    .unwrap_or(ContextExit::Trapped(Trap::Killed));
+                                p.entry.world.refund_fuel(&mut p.entry.fuel);
+                                if let Some(slot) = p.entry.task.thread_slot {
+                                    p.entry.world.finish_thread(p.entry.task.ctx, slot, exit);
+                                } else {
+                                    p.entry.world.finish_domain(exit);
+                                }
+                            } else if matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
+                                self.runnable.push_back(p.entry);
+                            } else {
+                                p.entry.world.record_fault_addr(addr);
+                                let exit = ContextExit::Trapped(Trap::MemoryFault);
+                                p.entry.world.refund_fuel(&mut p.entry.fuel);
+                                if let Some(slot) = p.entry.task.thread_slot {
+                                    p.entry.world.finish_thread(p.entry.task.ctx, slot, exit);
+                                } else {
+                                    p.entry.world.finish_domain(exit);
+                                }
+                            }
+                        }
                     }
                 } else {
                     i += 1;
@@ -5757,7 +6299,7 @@ impl CoopPump {
                     } else if entry.world.domain.id == root_id {
                         return self.finish(exit);
                     } else {
-                        entry.world.finish_domain(exit);
+                        entry.world.complete_child_root(exit);
                     }
                 }
                 CarrierPause::Yielded => self.runnable.push_back(entry),
@@ -5860,7 +6402,7 @@ mod tests {
         // 1. Initial join lookup sees the thread still Running.
         assert!(matches!(
             world.lookup_thread_join(handle),
-            ThreadJoinLookup::Running(_)
+            ThreadJoinLookup::Running(_, None)
         ));
         assert!(world.is_thread_running(handle));
 
@@ -5870,13 +6412,16 @@ mod tests {
         // 3. The pure read-only predicate returns `false` WITHOUT consuming `joined`!
         assert!(!world.is_thread_running(handle));
 
-        // 4. Re-looping `lookup_thread_join` MUST still receive `Finished([143])`, NOT `Spent`!
-        assert_eq!(
+        // 4. Re-looping `lookup_thread_join` MUST still receive `FinishedThread([143])`, NOT `Spent`!
+        assert!(matches!(
             world.lookup_thread_join(handle),
-            ThreadJoinLookup::Finished(ContextExit::Returned(vec![143]))
-        );
+            ThreadJoinLookup::FinishedThread(ContextExit::Returned(ref v)) if v == &[143]
+        ));
         // 5. Only the *second* join observes `Spent` (-EBADF).
-        assert_eq!(world.lookup_thread_join(handle), ThreadJoinLookup::Spent);
+        assert!(matches!(
+            world.lookup_thread_join(handle),
+            ThreadJoinLookup::Spent
+        ));
     }
 
     #[test]
