@@ -238,11 +238,11 @@ impl<'a> MemView<'a> {
     }
 
     #[inline]
-    fn confine_only(&self, addr: u64, width: u32) -> Result<u64, Trap> {
+    fn confine_for_notify(&self, addr: u64) -> Result<u64, Trap> {
         let Some(win) = self.window else {
             return Err(Trap::MemoryFault);
         };
-        win.checked(addr, 0, width).ok_or(Trap::MemoryFault)
+        win.checked_reserved(addr, 0, 1).ok_or(Trap::MemoryFault)
     }
 
     #[inline]
@@ -1700,9 +1700,9 @@ fn step_inner<const SINGLE_STEP: bool>(
                 };
             }
             BcOp::MemoryNotify { dst, addr, count } => {
-                let eff = match mem.confine_only(r!(addr).u64(), 4) {
-                    Ok(eff) if eff % 4 == 0 => eff,
-                    _ => return Step::Finished(ContextExit::Trapped(Trap::MemoryFault)),
+                let eff = match mem.confine_for_notify(r!(addr).u64()) {
+                    Ok(eff) => eff,
+                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
                 };
                 let c = r!(count).i32() as u32;
                 state.pending = Some(PendingResult {

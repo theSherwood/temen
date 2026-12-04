@@ -11129,6 +11129,7 @@ fn coop_pump(budget: Option<u64>) -> i32 {
                 fault_addr: None,
                 notes: Vec::new(),
                 twin_traps: Vec::new(),
+                vcpus_spawned: 0,
             },
             COOP_RUN_TRAP,
         ),

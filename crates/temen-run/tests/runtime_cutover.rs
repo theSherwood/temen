@@ -1563,3 +1563,87 @@ block 0 () {
         );
     }
 }
+
+/// Stage 3b-7 (`#3191`): `JitSession` and `jit_kernel::run_fresh` both execute natively on
+/// `temen-runtime` (`Engine::Cranelift`).
+#[test]
+fn stage3b7_jitsession_and_jit_kernel_execute_on_temen_runtime() {
+    // 1. `JitSession`: compile once, retain window state across prompts, re-arm fuel per prompt.
+    let m_sess = parse_module(
+        r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (delta: i64) {
+  vp = i64.const 16384
+  vcur = i64.load vp
+  vnext = i64.add vcur delta
+  i64.store vp vnext
+  return vnext
+}
+}
+"#,
+    )
+    .expect("parse session module");
+    let cut_before = runtime_cutover_count();
+    let mut sess = temen_run::JitSession::new(
+        &m_sess,
+        0,
+        temen_ir::default_reserved_log2(),
+        8,
+        0,
+        0,
+        temen_interp::Host::new(),
+    )
+    .expect("JitSession::new");
+    let r1 = sess.run_prompt(&[10]).expect("run 1");
+    let r2 = sess.run_prompt(&[32]).expect("run 2");
+    assert_eq!(r1, temen_jit::JitOutcome::Returned(vec![10]));
+    assert_eq!(r2, temen_jit::JitOutcome::Returned(vec![42]));
+    assert!(
+        runtime_cutover_count() > cut_before,
+        "JitSession must execute natively on temen-runtime"
+    );
+
+    // 2. `jit_kernel::run_fresh`: multi-vCPU thread + futex notify parity on temen-runtime.
+    let m_kern = parse_module(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  vh = thread.spawn 1 vz vz
+  vst, vv = thread.join vh
+  return vv
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (a: i64, b: i64) {
+  vnull = i64.const 0
+  vunaligned = i64.const 16386
+  vpast = i64.const 65536
+  vone = i32.const 1
+  vn0 = atomic.notify vnull vone
+  vn1 = atomic.notify vunaligned vone
+  vn2 = atomic.notify vpast vone
+  vs0 = i32.add vn0 vn1
+  vs1 = i32.add vs0 vn2
+  vs64 = i64.extend_i32_u vs1
+  v42 = i64.const 42
+  vr = i64.add vs64 v42
+  return vr
+}
+}
+"#,
+    )
+    .expect("parse kernel module");
+    let cut_before = runtime_cutover_count();
+    let (out, vcpus) =
+        temen_run::jit_kernel::run_fresh(&m_kern, 0, &[], None, temen_interp::DEFAULT_FUEL)
+            .expect("jit_kernel::run_fresh");
+    assert_eq!(out, temen_jit::JitOutcome::Returned(vec![42]));
+    assert_eq!(vcpus, 2);
+    assert!(
+        runtime_cutover_count() > cut_before,
+        "jit_kernel::run_fresh must execute natively on temen-runtime"
+    );
+}

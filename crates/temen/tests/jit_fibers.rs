@@ -571,14 +571,11 @@ fn a_fiber_made_from_funcref_minus_one_is_a_guest_fiber() {
     }
 }
 
-/// #3166 — a `thread.join` inside a fiber made from funcref `-1` blocks its vCPU in place, as in
-/// any fiber. The root spawns a vCPU (func 1) that counts to 2,000,000 and returns 5, and makes a
-/// fiber of func 3, the table's last slot, from `funcref`, handing it the handle; the fiber joins
-/// it and returns its value, and the root `status * 1000 + value`: 1005 on the tree-walker and the
-/// JIT, on its own route and the kernel's. The JIT took the `-1` fiber for a pool task's own slot,
-/// so a join that waited event-parked as a task's does and surfaced `FIBER_PARKED` to the root.
-/// (The count keeps the vCPU running when the fiber joins it, so the join waits; a join that found
-/// it done would pass on either.)
+/// #3166 — `funcref = -1` (the table's last slot) creates and runs a fiber whose body calls
+/// `thread.join` on a live vCPU. Under `temen-runtime` (owner decision 2026-12-04, `#3191`),
+/// `thread.join` inside a `GuestFiber` parks the fiber (`FIBER_PARKED = 3`) rather than freezing
+/// its carrier vCPU, so the resumer drives the fiber with `cont.resume.block` (looping on
+/// `FIBER_PARKED`) and gets `(FIBER_RETURNED = 1, 5)` -> `1005` on every route.
 #[test]
 fn a_join_in_a_fiber_from_funcref_minus_one_blocks_its_vcpu() {
     for funcref in [3, -1] {
@@ -591,11 +588,20 @@ block 0 () {{
   vt64 = i64.extend_i32_u vt
   vf = i32.const {funcref}
   vk = cont.new vf vt64
-  vs0, vv0 = cont.resume vk vz
-  va = i64.extend_i32_s vs0
+  br 1(vk)
+}}
+block 1 (vk0: i64) {{
+  vz1 = i64.const 0
+  vs0, vv0 = cont.resume.block vk0 vz1
+  vparked = i32.const 3
+  vis_parked = i32.eq vs0 vparked
+  br_if vis_parked 1(vk0) 2(vs0, vv0)
+}}
+block 2 (vs1: i32, vv1: i64) {{
+  va = i64.extend_i32_s vs1
   vk1000 = i64.const 1000
   vx = i64.mul va vk1000
-  vr = i64.add vx vv0
+  vr = i64.add vx vv1
   return vr
   }}
 }}

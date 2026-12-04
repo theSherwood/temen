@@ -875,6 +875,18 @@ pub fn run(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) -> Run
     driver::run_entry(engine, entry_func, args, cfg)
 }
 
+/// Like [`run`], invoking `on_ctl` with the domain's [`DomainControl`] before guest execution
+/// starts and keeping the returned guard alive until the run finishes (for external kill doors).
+pub fn run_with_ctl<G>(
+    engine: Engine,
+    entry_func: u32,
+    args: &[i64],
+    cfg: RunConfig,
+    on_ctl: impl FnOnce(DomainControl) -> G,
+) -> RunOutput {
+    driver::run_entry_with_ctl(engine, entry_func, args, cfg, on_ctl)
+}
+
 /// Verify, compile to `Engine::Bytecode`, and run `entry_func(args)` with `cfg`.
 pub fn run_module(
     module: &Module,

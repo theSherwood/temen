@@ -1558,6 +1558,8 @@ pub struct CompiledKernelModule {
     /// True if this artifact's guest functions were replayed from an on-disk [`crate::CodeDir`]
     /// rather than compiled via Cranelift.
     pub replayed_from_disk: bool,
+    /// Total emitted machine-code bytes (guest functions + trampolines) owned by this module.
+    pub code_bytes: usize,
 }
 
 // SAFETY: `JITModule`'s finalized code pages are immutable and executable from any OS thread;
@@ -1567,6 +1569,10 @@ unsafe impl Send for CompiledKernelModule {}
 unsafe impl Sync for CompiledKernelModule {}
 
 impl CompiledKernelModule {
+    /// Total emitted machine-code bytes (guest functions + trampolines) owned by this module.
+    pub fn code_bytes(&self) -> usize {
+        self.code_bytes
+    }
     /// Synthesize an in-memory ELF64 object containing `.text` (NOBITS at live JIT code address),
     /// `.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_frame`, and `.symtab` for GDB/LLDB
     /// JIT registration (`#3203`). Empty when the module was compiled without `DebugInfo`.
@@ -3529,6 +3535,7 @@ fn compile_kernel_unit_inner(
         false
     };
 
+    let mut code_bytes: usize = 0;
     if !replayed {
         let mut keep_code = kept_slot.map(|_| crate::code_dir::EmittedCode::default());
         for (idx, f) in m.funcs.iter().enumerate() {
@@ -3599,6 +3606,7 @@ fn compile_kernel_unit_inner(
                 None,
             )
             .map_err(map_jit_err)?;
+            code_bytes = code_bytes.saturating_add(checked.bytes().len());
             if let Some(ref mut emitted) = keep_code {
                 if !emitted.push(
                     &jit,
@@ -3709,6 +3717,7 @@ fn compile_kernel_unit_inner(
             None,
         )
         .map_err(map_jit_err)?;
+        code_bytes = code_bytes.saturating_add(checked.bytes().len());
         crate::validate::define_checked(&mut jit, tid, &checked).map_err(map_jit_err)?;
         tramp_ids.push(Some(tid));
     }
@@ -3824,6 +3833,7 @@ fn compile_kernel_unit_inner(
             fork_entry,
             source_module: (unit_id == 0 && !demand_paged).then(|| Arc::new(m.clone())),
             replayed_from_disk: replayed,
+            code_bytes,
         },
         replayed,
     ))
@@ -5094,7 +5104,8 @@ fn lower_inst(
             vec![res]
         }
         Inst::MemoryNotify { addr, count } => {
-            emit_align_check(b, lctx, v(*addr), 0, 4);
+            // Oracle `Mem::confine_for_notify` applies only reservation bounds (no alignment or
+            // protection check), enforced in `krt_futex_notify`.
             let vm = b.use_var(lctx.vmctx);
             let call = b
                 .ins()

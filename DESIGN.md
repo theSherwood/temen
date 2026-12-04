@@ -4448,8 +4448,14 @@ fiber parks the task too (#2322). A join blocks its whole vCPU on every engine â
 vCPU, the bytecode drivers the task â€” and counts it blocked for the deadlock verdict, so the fiber's
 event park is not reported to its resumer as `FIBER_PARKED`: each resumer's `cont.resume` parks its
 own context with it in turn, up to the task's platform slot, and switches back in when the task is
-resumed. No resumer runs on, and the task holds no lane while it waits. An outcome already in is
-returned at once, from any stack. A parent's nursery holds its children's to the run's teardown,
+resumed. No resumer runs on, and the task holds no lane while it waits. *(2026-12-04, `#3191` Stage 3b-7 owner decision: on the new
+unified `temen-runtime` kernel, `thread.join` and `Instantiator.join` inside a `GuestFiber` instead
+park the **fiber** (`FIBER_PARKED (3)`) via `WaitIndex`, matching `atomic.wait` and every other
+blocking `call.cap`, so M:N guest schedulers and single-vCPU hosts never starve or deadlock sibling
+fibers while waiting on a thread/child; callers with no other work idle cleanly via
+`cont.resume.block`. The blocking-vCPU behavior above retires with `temen-interp` in Cut B.)* An
+outcome already in is returned at once, from any stack. A parent's nursery holds its children's to
+the run's teardown,
 which releases what each one retains only after the executor has drained: a grandchild that outlives
 its parent still hands its lane and window back to the parent's host, and that retained ref is what
 keeps the host alive. A durable child's nursery is durable, so its children are, and a freeze

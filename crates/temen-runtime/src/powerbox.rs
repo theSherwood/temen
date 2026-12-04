@@ -3207,6 +3207,7 @@ fn dispatch_jit_cap(
                 jit.tables
                     .get(table_idx)
                     .and_then(|t| t.units.get(unit_idx as usize))
+                    .and_then(|u| u.as_ref())
                     .cloned()
             };
             let Some(unit) = unit else {

@@ -127,21 +127,46 @@ pub fn run_fresh(
     kill: Option<&Arc<temen_jit::Interrupt>>,
     fuel: u64,
 ) -> Result<(JitOutcome, u64), &'static str> {
-    let mut host = Host::new();
-    let admitted = admit(m, &host, false)?;
-    let start = Start {
-        entry,
-        args,
-        init_mem: &[],
-        init: None,
-        reserved_log2: temen_ir::DEFAULT_RESERVED_LOG2,
-        fuel,
-        snapshot_cap: None,
-        kill,
+    let host = Host::new();
+    let _admitted = admit(m, &host, false)?;
+    let f = m.funcs.get(entry as usize).ok_or("the JIT's compile")?;
+    if f.params.len() != args.len() {
+        return Err("the JIT's compile");
+    }
+    let engine = temen_runtime::compile_cranelift(m).map_err(|_| "the JIT's compile")?;
+    let cfg = temen_runtime::RunConfig {
+        limits: temen_kernel::Limits {
+            fuel,
+            ..temen_kernel::Limits::default()
+        },
+        mode: temen_runtime::RunMode::Parallel,
+        caps: Arc::new(temen_runtime::CapRouter::new()),
+        reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+        ..temen_runtime::RunConfig::default()
     };
-    let end = run(admitted, start, &mut host).map_err(|_| "the JIT's compile")?;
-    let vcpus = end.vcpus;
-    Ok((end.outcome().0, vcpus))
+    RUNS.with(|r| r.set(r.get() + 1));
+    crate::runtime_bridge::note_cutover();
+    let out = temen_runtime::run_with_ctl(engine, entry, args, cfg, |ctl| {
+        kill.map(|k| {
+            temen_jit::kernel_rt::on_kill(
+                k,
+                Box::new(move || {
+                    ctl.kill();
+                }),
+            )
+        })
+    });
+    let outcome = match out.exit {
+        temen_kernel::ContextExit::Returned(v) => JitOutcome::Returned(v),
+        temen_kernel::ContextExit::Exited(code) => JitOutcome::Exited(code),
+        temen_kernel::ContextExit::Trapped(temen_kernel::Trap::Killed) if kill.is_some() => {
+            JitOutcome::Trapped(TrapKind::OutOfFuel)
+        }
+        temen_kernel::ContextExit::Trapped(t) => JitOutcome::Trapped(
+            TrapKind::from_code(t.code() as u32).unwrap_or(TrapKind::ThreadFault),
+        ),
+    };
+    Ok((outcome, out.vcpus_spawned))
 }
 
 /// How long a suite's kernel-lane run ([`expect_kernel`]) may take before the case fails: a lost

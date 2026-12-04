@@ -124,6 +124,20 @@ impl CompiledJitCode {
             CompiledJitCode::Bytecode(_) => None,
         }
     }
+
+    /// Compiled code footprint in bytes (emitted machine code for Cranelift; bytecode ops buffer
+    /// for Bytecode).
+    pub fn code_bytes(&self) -> usize {
+        match self {
+            CompiledJitCode::Bytecode(c) => c
+                .funcs
+                .iter()
+                .map(|f| core::mem::size_of_val(f.ops.as_slice()))
+                .sum(),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledJitCode::Cranelift(c) => c.code_bytes(),
+        }
+    }
 }
 
 /// One compiled, verified §22 guest-JIT unit owned by a domain's [`DomainJitState`].
@@ -186,7 +200,8 @@ pub struct RuntimeJitTable {
     pub units_left: u32,
     pub bytes_left: u64,
     pub durable_mode: JitDurableMode,
-    pub units: Vec<Arc<RuntimeJitUnit>>,
+    /// Append-only per-table unit slots (`None` after quiescent compaction drops a dead unit).
+    pub units: Vec<Option<Arc<RuntimeJitUnit>>>,
     /// Live `Jit.install` occupancy (`slot -> unit_idx` within `self.units`).
     pub installed: BTreeMap<u32, u32>,
 }
@@ -210,8 +225,9 @@ pub struct DomainJitState {
     /// Monotonic generation bumped on every `install`/`uninstall`/reserved-slot publish.
     pub table_gen: u32,
     pub tables: Vec<RuntimeJitTable>,
-    /// Append-only registry mapping `unit_id >= 1` (`index = unit_id - 1`) to compiled unit.
-    pub unit_registry: Vec<Arc<RuntimeJitUnit>>,
+    /// Append-only registry mapping `unit_id >= 1` (`index = unit_id - 1`) to compiled unit
+    /// (`None` after quiescent compaction frees a dead unit's compiled artifact).
+    pub unit_registry: Vec<Option<Arc<RuntimeJitUnit>>>,
     pub bytecode_fn_table: Option<Arc<BytecodeFnTable>>,
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub kernel_fn_table: Option<Arc<temen_jit::kernel_engine::KernelFnTable>>,
@@ -260,12 +276,58 @@ impl DomainJitState {
     /// Look up compiled unit by `unit_id >= 1`.
     pub fn get_unit_by_id(&self, unit_id: u32) -> Option<Arc<RuntimeJitUnit>> {
         let idx = unit_id.checked_sub(1)? as usize;
-        self.unit_registry.get(idx).cloned()
+        self.unit_registry.get(idx)?.clone()
     }
 
     /// Next domain-wide `unit_id` (`>= 1`) that will be assigned to a newly compiled unit.
     pub fn next_unit_id(&self) -> u32 {
         (self.unit_registry.len() as u32) + 1
+    }
+
+    /// Total compiled code bytes currently retained across all non-compacted §22 guest-JIT units.
+    pub fn live_code_bytes(&self) -> usize {
+        self.unit_registry
+            .iter()
+            .flatten()
+            .map(|u| u.code.code_bytes())
+            .sum()
+    }
+
+    /// Quiescent §22 compaction: drop every compiled unit that is neither held by a live
+    /// `CapKind::JitCode` handle (`live_handles`) nor occupying a live `Jit.install` dispatch slot.
+    ///
+    /// Because each unit owns its own `Arc<CompiledKernelModule>` / `Arc<Code>`, dropping dead
+    /// entries reclaims their executable memory immediately without relocating live units or
+    /// invalidating suspended fibers. Returns the number of reclaimed units.
+    pub fn compact(&mut self, live_handles: &std::collections::BTreeSet<(usize, u32)>) -> usize {
+        let mut freed = 0usize;
+        let mut cancel_slots: Vec<u32> = Vec::new();
+        for (ti, tbl) in self.tables.iter_mut().enumerate() {
+            let installed: std::collections::BTreeSet<u32> =
+                tbl.installed.values().copied().collect();
+            for (ui, slot) in tbl.units.iter_mut().enumerate() {
+                let ui32 = ui as u32;
+                if live_handles.contains(&(ti, ui32)) || installed.contains(&ui32) {
+                    continue;
+                }
+                if let Some(unit) = slot.take() {
+                    if let Some(ref ref_slots) = unit.ref_slots {
+                        cancel_slots.extend_from_slice(ref_slots);
+                    }
+                    if let Some(reg_idx) = unit.unit_id.checked_sub(1) {
+                        if let Some(reg_slot) = self.unit_registry.get_mut(reg_idx as usize) {
+                            *reg_slot = None;
+                        }
+                    }
+                    freed += 1;
+                }
+            }
+        }
+        if !cancel_slots.is_empty() {
+            self.cancel_ref_slots(&cancel_slots);
+            self.table_gen = self.table_gen.wrapping_add(1);
+        }
+        freed
     }
 
     /// Reserve `count` free padding slots in the active engine's dispatch table (`-ENOSPC` if none).
@@ -329,10 +391,10 @@ impl DomainJitState {
         if has_ref_slots {
             self.table_gen = self.table_gen.wrapping_add(1);
         }
-        self.unit_registry.push(Arc::clone(&unit));
+        self.unit_registry.push(Some(Arc::clone(&unit)));
         let tbl = &mut self.tables[table_idx];
         let unit_idx = tbl.units.len() as u32;
-        tbl.units.push(unit);
+        tbl.units.push(Some(unit));
         unit_idx
     }
 
@@ -343,7 +405,7 @@ impl DomainJitState {
             .get(table_idx)?
             .units
             .get(unit_idx as usize)?
-            .clone();
+            .clone()?;
         let slot = match &unit.code {
             CompiledJitCode::Bytecode(_) => {
                 self.bytecode_fn_table.as_ref()?.install(unit.unit_id, 0)
@@ -365,6 +427,7 @@ impl DomainJitState {
             .tables
             .get(table_idx)
             .and_then(|t| t.units.get(unit_idx as usize))
+            .and_then(|u| u.as_ref())
             .cloned()
         else {
             return false;
@@ -448,7 +511,7 @@ impl DomainJitState {
         }
         // Replay units in `unit_id` order (1..=N) so `unit_registry` and `BytecodeFnTable`
         // assign identical `unit_id`s and reserve identical `ref_slots`.
-        for u in &self.unit_registry {
+        for u in self.unit_registry.iter().flatten() {
             if let Some(ref slots) = u.ref_slots {
                 let _ = next.reserve_exact_ref_slots(slots);
             }
@@ -456,7 +519,7 @@ impl DomainJitState {
             let owner = self
                 .tables
                 .iter()
-                .position(|t| t.units.iter().any(|tu| tu.unit_id == u.unit_id))
+                .position(|t| t.units.iter().flatten().any(|tu| tu.unit_id == u.unit_id))
                 .unwrap_or(0);
             next.commit_unit(owner, Arc::clone(u));
         }
@@ -481,6 +544,7 @@ impl DomainJitState {
                 units: t
                     .units
                     .iter()
+                    .flatten()
                     .map(|u| JitUnitSnap {
                         unit_ir: u.unit_ir.clone(),
                         ref_slots: u.ref_slots.clone(),
