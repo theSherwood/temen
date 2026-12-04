@@ -18,6 +18,12 @@ fn parse(src: &str) -> temen_ir::Module {
     m
 }
 
+/// Flat-addressable window on every target (Unix, Windows, wasm), matching what browser tier-up
+/// provides (`Region::owned_zeroed` with `host_page_size()`).
+fn flat_region(size: u64) -> Arc<temen_mem::Region> {
+    Arc::new(temen_mem::Region::owned_zeroed(size, temen_mem::host_page_size()).expect("flat"))
+}
+
 #[test]
 fn region_tierup_direct_and_indirect() {
     let m = parse(
@@ -190,7 +196,10 @@ block 0 () {
         compile_bytecode(&m).expect("compile"),
         0,
         &[],
-        RunConfig::default(),
+        RunConfig {
+            external_region: Some(flat_region(1 << 16)),
+            ..RunConfig::default()
+        },
         TierUpConfig {
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
@@ -222,7 +231,10 @@ block 0 () {
         compile_bytecode(&m).expect("compile"),
         0,
         &[],
-        RunConfig::default(),
+        RunConfig {
+            external_region: Some(flat_region(1 << 16)),
+            ..RunConfig::default()
+        },
         TierUpConfig {
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
@@ -242,7 +254,7 @@ block 0 () {
                 assert_eq!(mapped, 1 << 16);
                 let (page, initial, reserved, entries) =
                     pump_paged.mem_map_info().expect("mem_map_info");
-                assert_eq!(page, 4096);
+                assert_eq!(page, temen_mem::host_page_size());
                 assert_eq!(initial, 1 << 16);
                 assert_eq!(reserved, 1 << 16);
                 // Page at 16384 must be Ro (kind == 0).
@@ -421,6 +433,7 @@ block 0 () {{
     let fake_wasm_cb = Arc::clone(&fake_wasm);
 
     let mut cfg = RunConfig {
+        external_region: Some(flat_region(1 << 16)),
         jit_wasm_emitter: Some(Arc::new(move |_m| {
             emit_count_cb.fetch_add(1, Ordering::AcqRel);
             Some(Arc::clone(&fake_wasm_cb))
@@ -546,7 +559,7 @@ block 0 () {
 }
 "#,
     );
-    let region = Arc::new(temen_mem::Region::new(1 << 16, 4096));
+    let region = flat_region(1 << 16);
     // Pre-write sentinel value 0xAABB_CCDD into the external region; with seed=false it must stay!
     region.write_from(16384, &0xAABB_CCDDu64.to_le_bytes());
     let cfg = RunConfig {
@@ -565,7 +578,7 @@ block 0 () {
         }
     );
     let (page, initial, reserved, entries) = pump.mem_map_info().expect("map_info");
-    assert_eq!(page, 4096);
+    assert_eq!(page, temen_mem::host_page_size());
     assert_eq!(initial, 1 << 16);
     assert_eq!(reserved, 1 << 16);
     assert!(entries.contains(&(16384, 0)));
