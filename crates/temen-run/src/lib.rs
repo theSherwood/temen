@@ -2275,171 +2275,255 @@ pub fn reconstruct_jit_units(
 /// The boxed `Mutex<Host>`'s heap address is baked into the compiled code as the `call.cap` ctx (at
 /// construction and at every recompaction); the `Box` keeps it stable across `JitSession` moves.
 pub struct JitSession {
-    base: Module,
     entry: u32,
-    reserved_log2: u8,
-    table_reserve_log2: u8,
-    domain: u32,
-    /// Auto-compact once `cm.extra_byte_count() >= watermark` **code bytes** (checked after each
-    /// prompt, at the quiescent point) — a byte-accurate trigger, so a few large units fire it the
-    /// same as many tiny ones. `0` disables auto-compaction (the embedder may still call
+    /// Auto-compact once `session.jit_code_bytes() >= watermark` **code bytes** (checked after each
+    /// prompt, at the quiescent point). `0` disables auto-compaction (the embedder may still call
     /// [`Self::compact`] by hand).
     watermark: usize,
-    cm: CompiledModule,
-    /// The session-owned powerbox, boxed so its address is stable (baked as the `call.cap` ctx) and
-    /// behind a `Mutex` so a multi-threaded guest's concurrent `call.cap`s serialize.
-    host: Box<Mutex<Host>>,
-    /// #2113 — the fuel cell the session's code charges, boxed so its address is stable (baked at
-    /// construction and at every recompaction): each prompt re-arms it from the session's node.
-    fuel: Box<temen_jit::FuelCell>,
-    /// The carried guest window (low `SNAP` bytes), seeding each prompt and updated from its result.
+    /// Whether to clear suspended fibers between prompts (`#3020`): `true` for standard runs where
+    /// fibers end with their prompt, `false` when the host opted into fiber-hosting §22 units
+    /// (`Host::jit_hosts_fibers`).
+    clear_fibers: bool,
+    session: temen_runtime::DomainSession,
+    std_pb: Arc<temen_runtime::StdPowerbox>,
+    /// Preserved embedder `Host` so [`Self::into_host`] returns it with captured stdout/stderr.
+    host: Host,
+    /// Cached low [`SESSION_SNAP`] bytes of the session's live guest window for [`Self::window`].
     window: Vec<u8>,
-    /// How many times this session has auto-compacted (observability / tests).
+    /// How many times this session has compacted (observability / tests).
     compactions: usize,
 }
 
-/// The window snapshot span carried across prompts — matches the interp/JIT `SNAP_CAP` pairing
-/// ([`jit_cap_run`]).
+/// The window snapshot span returned by [`JitSession::window`].
 const SESSION_SNAP: usize = 1 << 18;
 
 impl JitSession {
-    /// Build a session that **takes ownership** of `host`: compile `base` (entry `func`) long-lived
-    /// with the `Jit` ctx baked to the session's boxed `Mutex<Host>`, ready to run prompts on
-    /// `domain` (the [`grant_jit`]-returned domain). `watermark` is the auto-compaction threshold in
-    /// **code bytes** ([`CompiledModule::extra_byte_count`]; `0` = manual only). Pass the **same**
-    /// `reserved_log2`/`table_reserve_log2` you
-    /// grant the cap with. Recover the host via [`Self::into_host`].
+    /// Build a session that **takes ownership** of `host`: compile `base` (entry `entry`) once on
+    /// `temen-runtime` (`Engine::Cranelift`) with `table_reserve_log2` §22 install slots and
+    /// `watermark`-triggered quiescent compaction (`0` = manual only). Recover the host (with
+    /// captured stdout/stderr) via [`Self::into_host`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         base: &Module,
         entry: u32,
         reserved_log2: u8,
         table_reserve_log2: u8,
-        domain: u32,
+        _domain: u32,
         watermark: usize,
-        host: Host,
+        mut host: Host,
     ) -> Result<JitSession, temen_jit::JitError> {
-        let node = run_node(&host);
-        let host = Box::new(Mutex::new(host));
-        let ctx = &*host as *const Mutex<Host> as *mut c_void;
-        let mut fuel = temen_jit::FuelCell::fixed(0);
-        let mut cm = CompiledModule::compile(
-            base,
-            entry,
-            cap_thunk_locked,
-            ctx,
-            reserved_log2,
-            None, // resolve_module
-            None, // interrupt
-            Some(&mut *fuel as *mut _),
-            None, // fast_resolver
-            node,
-            table_reserve_log2,
-            false,
-        )?;
-        cm.set_window_ready(Some(CapCtx::Locked(&*host).window_ready()));
+        use std::collections::{BTreeMap, HashMap};
+        use temen_interp::{DurableBinding, NonDurableKind, StreamRole};
+        use temen_ir::cap_id;
+        use temen_runtime::{
+            compile_cranelift, BlockingState, CapHandler, CapRouter, DomainSession, GrantKind,
+            ImportSlotRule, InitialGrant, JitGrantConfig, RunConfig as RuntimeConfig, RunMode,
+            StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDERR, STD_HANDLE_STDIN,
+            STD_HANDLE_STDOUT,
+        };
+
+        let mut names_by_slot: HashMap<u32, Vec<String>> = HashMap::new();
+        for (name, handle) in host.cap_names() {
+            let slot = temen_ir::handles::slot_of(*handle) as u32;
+            names_by_slot.entry(slot).or_default().push(name.clone());
+        }
+
+        let mut grants_by_slot: BTreeMap<u32, GrantKind> = BTreeMap::new();
+        let drained = host.drain_non_durable();
+        for nd in drained {
+            let kind = match nd.kind {
+                NonDurableKind::Blocking => {
+                    GrantKind::Blocking(BlockingState::new(std::time::Duration::ZERO))
+                }
+                NonDurableKind::ModuleLoader => GrantKind::ModuleLoader,
+                _ => {
+                    return Err(temen_jit::JitError::Unsupported(
+                        "non-durable handle in JitSession",
+                    ));
+                }
+            };
+            grants_by_slot.insert(nd.slot, kind);
+        }
+        let handles = host
+            .capture_durable_handles()
+            .map_err(|_| temen_jit::JitError::Unsupported("non-durable handle in JitSession"))?;
+        for dh in &handles {
+            let kind = match &dh.binding {
+                DurableBinding::Stream {
+                    role: StreamRole::In,
+                    ..
+                } => GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDIN,
+                },
+                DurableBinding::Stream {
+                    role: StreamRole::Out,
+                    ..
+                } => GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+                DurableBinding::Stream {
+                    role: StreamRole::Err,
+                    ..
+                } => GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDERR,
+                },
+                DurableBinding::Exit => GrantKind::Host {
+                    type_id: cap_id::EXIT,
+                    inner_handle: STD_HANDLE_EXIT,
+                },
+                DurableBinding::Clock => GrantKind::Host {
+                    type_id: cap_id::CLOCK,
+                    inner_handle: STD_HANDLE_CLOCK,
+                },
+                DurableBinding::AddressSpace { base, size } => GrantKind::AddressSpace {
+                    base: *base,
+                    size: *size,
+                },
+                DurableBinding::Instantiator => GrantKind::Instantiator,
+                DurableBinding::FreezeAuthority => GrantKind::FreezeAuthority,
+                DurableBinding::JitTable { .. } => {
+                    GrantKind::Jit(JitGrantConfig::new(table_reserve_log2))
+                }
+                DurableBinding::Budget { .. } => GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                _ => {
+                    return Err(temen_jit::JitError::Unsupported(
+                        "unsupported handle kind in JitSession",
+                    ));
+                }
+            };
+            grants_by_slot.insert(dh.slot, kind);
+        }
+
+        let std_pb = StdPowerbox::new(host.stdin.clone());
+        let mut router = CapRouter::new();
+        let std_handler: Arc<dyn CapHandler> = Arc::clone(&std_pb) as Arc<dyn CapHandler>;
+        router.route_type(cap_id::STREAM, Arc::clone(&std_handler));
+        router.route_type(cap_id::EXIT, Arc::clone(&std_handler));
+        router.route_type(cap_id::CLOCK, std_handler);
+
+        let mut cfg = RuntimeConfig {
+            limits: temen_kernel::Limits {
+                fuel: temen_interp::DEFAULT_FUEL,
+                ..temen_kernel::Limits::default()
+            },
+            mode: RunMode::Parallel,
+            caps: Arc::new(router),
+            reserved_size_log2: Some(reserved_log2),
+            ..RuntimeConfig::default()
+        };
+
+        let mut primary_name_by_slot: HashMap<u32, String> = HashMap::new();
+        for (slot, kind) in grants_by_slot {
+            let mut slot_names = names_by_slot.remove(&slot).unwrap_or_default();
+            let primary = if slot_names.is_empty() {
+                format!("__jit_slot_{slot}")
+            } else {
+                slot_names.remove(0)
+            };
+            for alias in slot_names {
+                cfg.grant_aliases.push((alias, primary.clone()));
+            }
+            primary_name_by_slot.insert(slot, primary.clone());
+            cfg.initial_grants.push(InitialGrant {
+                name: primary,
+                kind,
+            });
+        }
+
+        if !base.imports.is_empty() {
+            let mut rules = Vec::with_capacity(base.imports.len());
+            let mut any_rule = false;
+            for i in 0..base.imports.len() {
+                let rule = host.import_binding(i as u32).and_then(|b| {
+                    if !b.bound {
+                        return None;
+                    }
+                    let slot = temen_ir::handles::slot_of(b.handle) as u32;
+                    let grant_name = primary_name_by_slot.get(&slot)?.clone();
+                    any_rule = true;
+                    Some(ImportSlotRule::NamedOp {
+                        grant_name,
+                        op: b.op,
+                    })
+                });
+                rules.push(rule);
+            }
+            if any_rule {
+                cfg.import_slot_rules = rules;
+            }
+        }
+
+        let engine = compile_cranelift(base)
+            .map_err(|e| temen_jit::JitError::Backend(format!("temen-runtime compile: {e}")))?;
+        let session = DomainSession::new(engine, cfg)
+            .map_err(|t| temen_jit::JitError::Backend(format!("DomainSession::new: {t:?}")))?;
+        crate::runtime_bridge::note_cutover();
+        let window = session.read_window(0, SESSION_SNAP);
+        let clear_fibers = !host.jit_hosts_fibers();
         Ok(JitSession {
-            base: base.clone(),
             entry,
-            reserved_log2,
-            table_reserve_log2,
-            domain,
             watermark,
-            cm,
+            clear_fibers,
+            session,
+            std_pb,
             host,
-            fuel,
-            window: vec![0u8; SESSION_SNAP],
+            window,
             compactions: 0,
         })
     }
 
-    /// Run the guest entry on `args` over the carried window, then auto-compact if the watermark is
-    /// reached. Returns the prompt's [`JitOutcome`]; the window snapshot is retained for the next
-    /// prompt (read it via [`Self::window`]). `args` is the raw i64-slot ABI (e.g. the `Jit` handle
-    /// followed by the guest's own arguments). The guest may spawn threads (its worker `call.cap`s
-    /// serialize through the session's `Mutex<Host>`).
+    /// Run the guest entry on `args` over the persistent live window, then auto-compact if the
+    /// code-byte watermark is reached. Returns the prompt's [`JitOutcome`]; the cached window
+    /// prefix is refreshed for [`Self::window`].
     pub fn run_prompt(&mut self, args: &[i64]) -> Result<JitOutcome, temen_jit::JitError> {
-        let cm_ptr: *mut CompiledModule = &mut self.cm;
-        {
-            let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
-            // #2113 — each prompt is an activation over a fresh window: the session's node pays for
-            // it and its main vCPU, and its code draws the default fuel from it.
-            let window = RootWindow::fresh(&self.base, self.reserved_log2);
-            let Some(node) = h.begin_activation(temen_interp::DEFAULT_FUEL, window) else {
-                // #2268 — a prompt the process has no room for does not start.
-                return Ok(JitOutcome::Trapped(TrapKind::ThreadFault));
-            };
-            self.fuel.rearm(Some(Arc::new(HostNode(node))));
-            h.set_jit_native_ctx(cm_ptr as usize);
-        }
-        // SAFETY: `cm_ptr` is the only pointer used for this run and the one the thunk's handlers
-        // re-enter through (registered above); the run's vCPU threads serialize their `call.cap`s
-        // through the session's `Mutex<Host>`; `self.cm` is not moved during the call (we hold
-        // `&mut self`, and `run_raw` keeps no live reference across the guarded call).
-        let r = unsafe {
-            CompiledModule::run_raw(cm_ptr, args, Some(&self.window), Some(SESSION_SNAP))
+        self.session
+            .reset_prompt_activation(temen_interp::DEFAULT_FUEL, self.clear_fibers);
+        crate::runtime_bridge::note_cutover();
+        let out = self.session.call_func(self.entry, args);
+        self.window = self.session.read_window(0, SESSION_SNAP);
+        let jit_out = match out.exit {
+            temen_kernel::ContextExit::Returned(v) => JitOutcome::Returned(v),
+            temen_kernel::ContextExit::Exited(c) => JitOutcome::Exited(c),
+            temen_kernel::ContextExit::Trapped(t) => JitOutcome::Trapped(
+                TrapKind::from_code(t.code() as u32).unwrap_or(TrapKind::ThreadFault),
+            ),
         };
-        self.host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_jit_native_ctx(0);
-        self.fuel.rearm(None); // what the prompt drew and did not burn goes back to its node
-        let (out, mem) = r?;
-        self.window = mem;
-        if self.watermark != 0 && self.cm.extra_byte_count() >= self.watermark {
+        if self.watermark != 0 && self.session.jit_code_bytes() >= self.watermark {
             self.compact()?;
         }
-        Ok(out)
+        Ok(jit_out)
     }
 
-    /// Force a compaction now (the embedder's manual trigger; [`Self::run_prompt`] calls it
-    /// automatically at the watermark). Quiescent — only valid between prompts. The fresh module
-    /// bakes the **same** locked thunk over the session's `Mutex<Host>`, so a subsequent
-    /// multi-threaded prompt stays sound.
+    /// Force a quiescent §22 compaction now (dropping every dead compiled unit neither held by a
+    /// live `JitCode` handle nor occupying an installed `call.dyn` slot).
     pub fn compact(&mut self) -> Result<(), temen_jit::JitError> {
-        assert!(
-            !self.cm.is_running(),
-            "JitSession::compact is quiescent-only: no prompt may be in flight"
-        );
-        let ctx = &*self.host as *const Mutex<Host> as *mut c_void;
-        let node = run_node(&self.host.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut fresh = CompiledModule::compile(
-            &self.base,
-            self.entry,
-            cap_thunk_locked,
-            ctx,
-            self.reserved_log2,
-            None, // resolve_module
-            None, // interrupt
-            Some(&mut *self.fuel as *mut _),
-            None, // fast_resolver
-            node,
-            self.table_reserve_log2,
-            self.cm.reloads_fuel_cell(), // #3080 — lowered as the old code was
-        )?;
-        fresh.set_window_ready(Some(CapCtx::Locked(&*self.host).window_ready()));
-        {
-            let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
-            recompact_into(&mut fresh, &mut host, self.domain, &self.cm)?;
-        }
-        self.cm = fresh;
+        let _ = self.session.compact_jit();
         self.compactions += 1;
         Ok(())
     }
 
-    /// Recover the owned `Host` (e.g. to read captured stdout) after the session ends.
-    pub fn into_host(self) -> Host {
-        (*self.host).into_inner().unwrap_or_else(|e| e.into_inner())
+    /// Recover the owned `Host` (with captured stdout/stderr) after the session ends.
+    pub fn into_host(mut self) -> Host {
+        self.host
+            .stdout
+            .extend_from_slice(&self.std_pb.take_stdout());
+        self.host
+            .stderr
+            .extend_from_slice(&self.std_pb.take_stderr());
+        self.host
     }
 
-    /// Seed `bytes` into the carried guest window at `off` before the next prompt — e.g. a
-    /// submitted-IR blob the guest `call.cap compile`s, or argv/env/data a REPL hands the first
-    /// prompt. Persists like any window state (each prompt seeds from, and writes back to, the
-    /// carried window). Out-of-range writes are clamped to the window.
+    /// Seed `bytes` into the live guest window at `off` before the next prompt (clamped to the
+    /// carried window span).
     pub fn seed_window(&mut self, off: usize, bytes: &[u8]) {
         let end = (off + bytes.len()).min(self.window.len());
         if off < end {
-            self.window[off..end].copy_from_slice(&bytes[..end - off]);
+            let slice = &bytes[..end - off];
+            self.window[off..end].copy_from_slice(slice);
+            let _ = self.session.seed_window(off, slice);
         }
     }
 
@@ -2448,10 +2532,10 @@ impl JitSession {
         &self.window
     }
 
-    /// Current code-arena occupancy in **code bytes** ([`CompiledModule::extra_byte_count`]) — the
+    /// Current code-arena occupancy in **code bytes** across retained §22 guest-JIT units — the
     /// quantity the `watermark` is compared against.
     pub fn occupancy(&self) -> usize {
-        self.cm.extra_byte_count()
+        self.session.jit_code_bytes()
     }
 
     /// How many auto/manual compactions have run over this session's life.

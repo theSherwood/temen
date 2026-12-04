@@ -180,12 +180,11 @@ struct DomainTable {
     next_ctx: u32,
     contexts: Vec<ContextMeta>,
     fibers: Vec<Option<FiberEntry>>,
-    /// Highest generation ever issued per slot, so we can distinguish a **spent** handle
-    /// (`gen <= last_gen` on a finished/recycled slot -> `(-EBADF, 0)`, `#2667`) from a
-    /// **forged** handle (`gen == 0` or `gen > last_gen` -> `Trap::FiberFault`).
-    fiber_issued_gen: Vec<u32>,
+    /// Highest generation ever issued per slot (`None` if never issued), so we can distinguish a
+    /// **spent** handle (`gen <= last_gen` on a finished/recycled slot -> `(-EBADF, 0)`, `#2667`)
+    /// from a **forged** handle (unissued slot or `gen > last_gen` -> `Trap::FiberFault`).
+    fiber_issued_gen: Vec<Option<u32>>,
     free_fiber_slots: Vec<u32>,
-    next_fiber_gen: u32,
     terminal: Option<ContextExit>,
     paused: bool,
     /// Declared durable shadow arena for this domain (`Memory.shadow`), if any.
@@ -242,7 +241,6 @@ impl Domain {
                 fibers: Vec::new(),
                 fiber_issued_gen: Vec::new(),
                 free_fiber_slots: Vec::new(),
-                next_fiber_gen: 1,
                 terminal: None,
                 paused: false,
                 shadow: None,
@@ -425,25 +423,25 @@ impl Domain {
             state: ContextState::Suspended,
             durable_slot,
         });
-        let gen = t.next_fiber_gen;
-        t.next_fiber_gen = t.next_fiber_gen.wrapping_add(1).max(1);
-        let slot = if let Some(free) = t.free_fiber_slots.pop() {
+        let (slot, gen) = if let Some(free) = t.free_fiber_slots.pop() {
+            let gen = t.fiber_issued_gen[free as usize].map_or(0, |g| g.wrapping_add(1));
             t.fibers[free as usize] = Some(FiberEntry {
                 gen,
                 ctx,
                 state: FiberSlotState::Suspended,
             });
-            t.fiber_issued_gen[free as usize] = gen;
-            free
+            t.fiber_issued_gen[free as usize] = Some(gen);
+            (free, gen)
         } else {
             let idx = t.fibers.len() as u32;
+            let gen = 0u32;
             t.fibers.push(Some(FiberEntry {
                 gen,
                 ctx,
                 state: FiberSlotState::Suspended,
             }));
-            t.fiber_issued_gen.push(gen);
-            idx
+            t.fiber_issued_gen.push(Some(gen));
+            (idx, gen)
         };
         (ctx, pack_fiber_handle(slot, gen))
     }
@@ -452,11 +450,8 @@ impl Domain {
     /// per Invariant 11).
     pub fn claim_fiber_resume(&self, handle: i64, carrier: CarrierId) -> FiberResumeClaim {
         let (slot, gen) = unpack_fiber_handle(handle);
-        if gen == 0 {
-            return FiberResumeClaim::Fault;
-        }
         let mut t = lock_unpoisoned(&self.table);
-        let Some(&issued) = t.fiber_issued_gen.get(slot as usize) else {
+        let Some(Some(issued)) = t.fiber_issued_gen.get(slot as usize).copied() else {
             return FiberResumeClaim::Fault;
         };
         if gen > issued {
@@ -575,14 +570,11 @@ impl Domain {
         gen: u32,
         durable_slot: Option<u32>,
     ) -> Option<(ContextId, i64)> {
-        if gen == 0 {
-            return None;
-        }
         let mut t = lock_unpoisoned(&self.table);
         let idx = slot as usize;
         if idx >= t.fibers.len() {
             t.fibers.resize_with(idx + 1, || None);
-            t.fiber_issued_gen.resize(idx + 1, 0);
+            t.fiber_issued_gen.resize(idx + 1, None);
         }
         if t.fibers[idx].is_some() {
             return None;
@@ -600,12 +592,8 @@ impl Domain {
             ctx,
             state: FiberSlotState::Suspended,
         });
-        if gen > t.fiber_issued_gen[idx] {
-            t.fiber_issued_gen[idx] = gen;
-        }
-        if gen >= t.next_fiber_gen {
-            t.next_fiber_gen = gen.wrapping_add(1).max(1);
-        }
+        let updated = t.fiber_issued_gen[idx].map_or(gen, |prev| prev.max(gen));
+        t.fiber_issued_gen[idx] = Some(updated);
         t.free_fiber_slots.retain(|&s| s != slot);
         Some((ctx, pack_fiber_handle(slot, gen)))
     }

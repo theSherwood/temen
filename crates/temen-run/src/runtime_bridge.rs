@@ -51,7 +51,7 @@ pub fn external_proc_adapter_calls() -> u64 {
     EXTERNAL_PROC_ADAPTER_CALLS.load(Ordering::Acquire)
 }
 
-fn note_cutover() {
+pub(crate) fn note_cutover() {
     RUNTIME_CUTOVER_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 

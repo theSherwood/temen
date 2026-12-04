@@ -203,6 +203,16 @@ impl BudgetTree {
         true
     }
 
+    /// Re-arm `BudgetId::ROOT`'s fuel ceiling for a fresh quiescent prompt activation
+    /// (e.g. a compile-once `JitSession` prompt; `#2113`).
+    pub fn reset_root_fuel(&self, fuel: u64) {
+        let mut nodes = lock_unpoisoned(&self.nodes);
+        if let Some(root) = nodes.get_mut(BudgetId::ROOT.0 as usize) {
+            root.limits.fuel = fuel;
+            root.used_fuel = 0;
+        }
+    }
+
     /// Minimum remaining room along the ancestry chain from `id` to root (full host view,
     /// including `BudgetId::ROOT`'s fuel).
     pub fn remaining(&self, id: BudgetId) -> Option<Limits> {

@@ -61,6 +61,8 @@ pub struct RunOutput {
     pub notes: Vec<String>,
     /// `(pid, trap)` records for forked twins that ended in a non-`Exit` trap.
     pub twin_traps: Vec<(i32, Trap)>,
+    /// Total vCPUs that ran in this domain (root plus every `thread.spawn` carrier).
+    pub vcpus_spawned: u64,
 }
 
 /// Monotonic deadline used for timed futex/cap/fiber parks on both native and `wasm32`.
@@ -3010,7 +3012,7 @@ fn step_carrier_once(
                             let reexec = rec.parked.take().is_some_and(|p| p.reexec_on_wake);
                             let Some(exec) = rec.exec.take() else {
                                 // Invalid funcref / wrong entry signature checked at first resume.
-                                let exit = ContextExit::Trapped(Trap::IndirectCallType);
+                                let exit = ContextExit::Trapped(Trap::FiberFault);
                                 world.ctl.end(exit.clone());
                                 return CarrierPause::Finished(exit);
                             };
@@ -4112,6 +4114,7 @@ pub(crate) fn run_parallel_root(prepared: PreparedParallelRoot) -> RunOutput {
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
+        vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
     }
 }
 
@@ -4136,6 +4139,7 @@ pub(crate) fn finish_parallel_root(world: &Arc<DomainWorld>, trap: Trap) -> RunO
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
+        vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
     }
 }
 
@@ -5911,6 +5915,18 @@ impl Drop for DeadlineGuard {
 
 /// Top-level entry point called by [`crate::run`].
 pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) -> RunOutput {
+    run_entry_with_ctl(engine, entry_func, args, cfg, |_| {})
+}
+
+/// Top-level entry point called by [`crate::run_with_ctl`]: invokes `on_ctl` with the domain's
+/// [`DomainControl`] before guest execution starts and holds the returned guard until completion.
+pub fn run_entry_with_ctl<G>(
+    engine: Engine,
+    entry_func: u32,
+    args: &[i64],
+    cfg: RunConfig,
+    on_ctl: impl FnOnce(DomainControl) -> G,
+) -> RunOutput {
     let mode = cfg.mode;
     #[cfg(not(target_family = "wasm"))]
     let deadline = cfg.deadline;
@@ -5926,9 +5942,12 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                 fault_addr: None,
                 notes: Vec::new(),
                 twin_traps: Vec::new(),
+                vcpus_spawned: 0,
             };
         }
     };
+
+    let _ctl_guard = on_ctl(world.ctl.clone());
 
     #[cfg(not(target_family = "wasm"))]
     let _deadline_guard = deadline.map(|d| DeadlineGuard::arm(world.ctl.clone(), d));
@@ -5947,6 +5966,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                 fault_addr: None,
                 notes: world.runtime.take_notes(),
                 twin_traps: Vec::new(),
+                vcpus_spawned: 0,
             };
         }
     };
@@ -5967,6 +5987,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                         fault_addr: None,
                         notes: world.runtime.take_notes(),
                         twin_traps: Vec::new(),
+                        vcpus_spawned: 0,
                     };
                 }
             };
@@ -6019,6 +6040,8 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
         }
     };
 
+    drop(_ctl_guard);
+
     let fuel_used = world
         .budgets
         .snapshot()
@@ -6035,6 +6058,7 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
+        vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
     }
 }
 
@@ -6763,6 +6787,7 @@ pub(crate) fn run_thawed_entry(
         fault_addr: world.take_fault_addr(),
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
+        vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
     })
 }
 
@@ -6812,6 +6837,7 @@ impl DomainSession {
                 fault_addr: None,
                 notes: self.world.runtime.take_notes(),
                 twin_traps: Vec::new(),
+                vcpus_spawned: u64::from(self.world.next_carrier.load(Ordering::Relaxed)),
             };
         }
 
@@ -6833,6 +6859,7 @@ impl DomainSession {
                     fault_addr: None,
                     notes: self.world.runtime.take_notes(),
                     twin_traps: Vec::new(),
+                    vcpus_spawned: u64::from(self.world.next_carrier.load(Ordering::Relaxed)),
                 };
             }
         };
@@ -6854,6 +6881,9 @@ impl DomainSession {
                             fault_addr: None,
                             notes: self.world.runtime.take_notes(),
                             twin_traps: Vec::new(),
+                            vcpus_spawned: u64::from(
+                                self.world.next_carrier.load(Ordering::Relaxed),
+                            ),
                         };
                     }
                 };
@@ -6897,6 +6927,7 @@ impl DomainSession {
             fault_addr: self.world.take_fault_addr(),
             notes: self.world.runtime.take_notes(),
             twin_traps: self.world.collect_twin_traps(),
+            vcpus_spawned: u64::from(self.world.next_carrier.load(Ordering::Relaxed)),
         }
     }
 
@@ -6954,6 +6985,100 @@ impl DomainSession {
             .first()
             .map(|s| s.used_fuel)
             .unwrap_or(0)
+    }
+
+    /// Total compiled code bytes currently retained across all non-compacted §22 guest-JIT units.
+    pub fn jit_code_bytes(&self) -> usize {
+        self.world
+            .jit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_code_bytes()
+    }
+
+    /// Quiescent §22 compaction: drop every compiled unit neither held by a live `CapKind::JitCode`
+    /// handle in this domain's powerbox nor occupying a live `Jit.install` dispatch slot. Returns
+    /// the number of reclaimed units.
+    pub fn compact_jit(&mut self) -> usize {
+        let mut live_handles: std::collections::BTreeSet<(usize, u32)> =
+            std::collections::BTreeSet::new();
+        {
+            let pb = self
+                .world
+                .powerbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (_slot, entry) in pb.caps.live() {
+                if let CapKind::JitCode {
+                    table_idx,
+                    unit_idx,
+                } = entry.kind
+                {
+                    live_handles.insert((table_idx as usize, unit_idx));
+                }
+            }
+        }
+        self.world
+            .jit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .compact(&live_handles)
+    }
+
+    /// Re-arm this session's root fuel ceiling for a fresh quiescent prompt activation (`#2113`),
+    /// optionally clearing any suspended fibers left behind by the previous prompt (`#3020`).
+    pub fn reset_prompt_activation(&mut self, fuel: u64, clear_fibers: bool) {
+        self.world.budgets.reset_root_fuel(fuel);
+        if clear_fibers {
+            self.world.clear_fibers();
+        }
+    }
+
+    /// Write `bytes` directly into this session's live guest window at `off` (clamped to window
+    /// bounds), returning the number of bytes written.
+    pub fn seed_window(&mut self, off: usize, bytes: &[u8]) -> usize {
+        let Some(mem) = self.world.guest_mem_arc() else {
+            return 0;
+        };
+        let win = mem.window_size() as usize;
+        let end = off.saturating_add(bytes.len()).min(win);
+        if off >= end {
+            return 0;
+        }
+        let n = end - off;
+        if mem.write_bytes(off as u64, &bytes[..n]).is_ok() {
+            n
+        } else {
+            0
+        }
+    }
+
+    /// Copy up to `len` bytes starting at `off` out of this session's live guest window (zero-padded
+    /// if the window is smaller than `off + len` or if any page is unreadable).
+    pub fn read_window(&self, off: usize, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let Some(mem) = self.world.guest_mem_arc() else {
+            return out;
+        };
+        let win = mem.window_size() as usize;
+        let end = off.saturating_add(len).min(win);
+        if off >= end {
+            return out;
+        }
+        let n = end - off;
+        if mem.read_bytes(off as u64, &mut out[..n]).is_err() {
+            // Fall back to page-by-page copy so unreadable guard pages (e.g. NULL guard [0..16384))
+            // stay zero-filled instead of failing the entire prefix read.
+            let page = 4096usize;
+            let mut pos = 0usize;
+            while pos < n {
+                let addr = off + pos;
+                let step = (page - (addr % page)).min(n - pos);
+                let _ = mem.read_bytes(addr as u64, &mut out[pos..pos + step]);
+                pos += step;
+            }
+        }
+        out
     }
 
     fn close_with(&mut self, exit: ContextExit) {
@@ -7476,6 +7601,7 @@ impl CoopPump {
         jit.tables
             .get(table_idx as usize)
             .and_then(|t| t.units.get(unit_idx as usize))
+            .and_then(|u| u.as_ref())
             .and_then(|u| u.wasm.clone())
     }
 
@@ -8255,6 +8381,7 @@ impl CoopPump {
             fault_addr: self.root_world.take_fault_addr(),
             notes: self.root_world.runtime.take_notes(),
             twin_traps: self.root_world.collect_twin_traps(),
+            vcpus_spawned: u64::from(self.root_world.next_carrier.load(Ordering::Relaxed)),
         }
     }
 }

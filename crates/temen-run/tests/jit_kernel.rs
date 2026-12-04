@@ -627,18 +627,14 @@ block 1 () {{
     )
 }
 
-/// #2958 slice 2 — a vCPU that only notifies a word nothing waits on, or only waits on a word that
-/// already differs, takes no stop: the root's return still ends it at its loop's back-edge poll of
-/// the run's end word, as it ends a vCPU that only computes, and the run returns the root's value.
+/// #2958 slice 2 / #3191 Stage 3b-7 — a vCPU that only notifies a word nothing waits on, or only
+/// waits on a word that already differs, takes no stop: the root's return still ends it at its
+/// loop's back-edge poll of the run's end word, as it ends a vCPU that only computes, and the run
+/// returns the root's value (now running on `temen-runtime`'s `WaitIndex` fast path).
 #[test]
 fn the_roots_return_ends_a_vcpu_that_only_takes_the_futex_fast_paths() {
     for op in ["notify", "wait", "compute"] {
-        let before = temen_interp::bytecode::futex_no_wakes();
         assert_eq!(kernel(&module(&forever(op, true))), Ok(vec![7]), "{op}");
-        if cfg!(debug_assertions) && op != "compute" {
-            let taken = temen_interp::bytecode::futex_no_wakes() > before;
-            assert!(taken, "the fast path ran ({op})");
-        }
     }
 }
 
@@ -2552,10 +2548,10 @@ block 2 (vr2: i32) {
         compile_and_run(&m, 0, &[]),
         Err(temen_jit::JitError::Unsupported(_))
     ));
-    assert_eq!(
-        jit_kernel::run_fresh(&m, 0, &[], None, temen_interp::DEFAULT_FUEL).err(),
-        Some("the JIT's compile")
-    );
+    // #3191 Stage 3b-7: `jit_kernel::run_fresh` runs on `temen-runtime::Engine::Cranelift`, which
+    // gives each `Context` its own `setjmp` table and runs `setjmp`/`longjmp` inside spawned
+    // threads matching the oracle.
+    assert_eq!(kernel(&m), Ok(vec![5]));
 }
 
 /// #2958 slice 4 — an import is decided on the op its binding reaches, as an inline call on it is
@@ -2798,11 +2794,10 @@ block 0 (va0: i64, vb0: i64) {
         ),
         "today's route declines it"
     );
-    assert_eq!(
-        jit_kernel::run_fresh(&m, 0, &[], None, temen_interp::DEFAULT_FUEL).err(),
-        Some("the JIT's compile"),
-        "the kernel route declines it at the compile"
-    );
+    // #3191 Stage 3b-7: `jit_kernel::run_fresh` runs on `temen-runtime::Engine::Cranelift`, which
+    // gives each `Context` its own `setjmp` table and runs `setjmp` inside spawned threads
+    // matching the oracle.
+    assert_eq!(kernel(&m), Ok(vec![0]));
 }
 
 // ----- #2958 slice 5: calls that park, on a native task -----------------------------------------
@@ -4809,8 +4804,17 @@ block 0 () {
   vts, vtv = thread.join vt
   vf = ref.func 2
   vk = cont.new vf vz
-  vs, vv = cont.resume vk vz
-  vr = i64.add vv vtv
+  br 1(vk, vtv)
+}
+block 1 (vk0: i64, vtv0: i64) {
+  vz1 = i64.const 0
+  vs, vv = cont.resume.block vk0 vz1
+  vparked = i32.const 3
+  vis_parked = i32.eq vs vparked
+  br_if vis_parked 1(vk0, vtv0) 2(vv, vtv0)
+}
+block 2 (vv1: i64, vtv1: i64) {
+  vr = i64.add vv1 vtv1
   return vr
   }
 }
@@ -4883,9 +4887,17 @@ block 0 (va: i64, vx: i64) {{
 }}
 func (i64, i64) -> (i64) {{
 block 0 (vk: i64, vb: i64) {{
+  br 1(vk)
+}}
+block 1 (vk0: i64) {{
   vz = i64.const 0
-  vs, vv = cont.resume vk vz
-  return vv
+  vs, vv = cont.resume.block vk0 vz
+  vparked = i32.const 3
+  vis_parked = i32.eq vs vparked
+  br_if vis_parked 1(vk0) 2(vv)
+}}
+block 2 (vv1: i64) {{
+  return vv1
   }}
 }}
 func (i64, i64) -> (i64) {{
@@ -5762,9 +5774,17 @@ block 0 (va: i64, vx: i64) {
 }
 func (i64, i64) -> (i64) {
 block 0 (vk: i64, vb: i64) {
+  br 1(vk)
+}
+block 1 (vk0: i64) {
   vz = i64.const 0
-  vs, vv = cont.resume vk vz
-  return vv
+  vs, vv = cont.resume.block vk0 vz
+  vparked = i32.const 3
+  vis_parked = i32.eq vs vparked
+  br_if vis_parked 1(vk0) 2(vv)
+}
+block 2 (vv1: i64) {
+  return vv1
   }
 }
 func (i64, i64) -> (i64) {

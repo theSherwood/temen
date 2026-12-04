@@ -525,7 +525,13 @@ impl KernelBridge for CraneliftBridge {
     }
 
     fn futex_notify(&self, addr: u64, count: u32) -> Result<i32, Trap> {
-        if self.kernel_mem().atomic_load(addr, false).is_none() {
+        // Match oracle `Mem::confine_for_notify` (`checked_reserved(addr, 0, 1)`):
+        // `atomic.notify` reads no guest memory, so only reservation bounds apply
+        // (no alignment or page-protection check).
+        let Some(mem) = self.world.guest_mem_arc() else {
+            return Err(Trap::MemoryFault);
+        };
+        if addr >= mem.reserved_size() {
             return Err(Trap::MemoryFault);
         }
         let key = self.world.futex_key(addr);
@@ -816,7 +822,7 @@ impl KernelBridge for CraneliftBridge {
                         };
                         let reexec = rec.parked.take().is_some_and(|p| p.reexec_on_wake);
                         let Some(kf) = rec.kfiber.take() else {
-                            return Err(Trap::IndirectCallType);
+                            return Err(Trap::FiberFault);
                         };
                         let was_started = rec.started;
                         rec.started = true;
