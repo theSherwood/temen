@@ -24,10 +24,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-use temen_interp::{put_results, HostProcGrant, ProcHandler, StreamRole};
 
-use temen_interp::{bytecode, Host, Trap, Value, DEFAULT_FUEL};
+/// Default per-run fuel budget (`2^40` steps, matching `temen-runtime` / browser convention).
+const DEFAULT_FUEL: u64 = 1 << 40;
 
 mod nimony;
 pub use nimony::{module_suffix, nim_build, NimBuild};
@@ -789,9 +788,7 @@ pub extern "C" fn temen_par_set_workers(n: usize) {
 /// the handles the root guest receives as `(jit, code)`.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 struct ParPowerbox {
-    host: Host,
-    jit: i32,
-    code: i32,
+    service: Vec<u8>,
 }
 
 /// The leaked [`ParPowerbox`] pointer (or `0`), shared across Workers via shared linear memory.
@@ -812,50 +809,68 @@ const ONRAMP_JIT_TABLE_LOG2: u8 = 10;
 
 /// The B2 shared dispatch-table log2 for a guest with `n_funcs` functions (#1009 Mechanism 1): at
 /// least [`ONRAMP_JIT_TABLE_LOG2`], but grown so `1 << log2` covers every function — exactly the
-/// size the interpreter's dispatch table takes (`bytecode::SharedSlots`: `max(1 << log2,
-/// n.next_power_of_two())`). A **fixed** `1 << ONRAMP_JIT_TABLE_LOG2` under-sized the emitted table
-/// for a guest with more than 1024 functions (QuickJS 1185, SQLite 1445, Tcl 2669), so a high-index
-/// `call.dyn` masked `idx & 1023` in the emitted leaf but `idx & (2*n-1)` on the interpreter —
-/// a wrong slot (→ "null function / signature mismatch", or a wrong-but-typed function). Threaded
-/// through the emit, the engine table, the slot mirror, the unit emitter, and the driver accessor so
-/// all four agree on `1 << log2`.
+/// size the runtime's dispatch table takes (`max(1 << log2, n.next_power_of_two())`). A **fixed**
+/// `1 << ONRAMP_JIT_TABLE_LOG2` under-sized the emitted table for a guest with more than 1024
+/// functions (QuickJS 1185, SQLite 1445, Tcl 2669), so a high-index `call.dyn` masked `idx & 1023`
+/// in the emitted leaf but `idx & (2*n-1)` on the interpreter — a wrong slot (→ "null function /
+/// signature mismatch", or a wrong-but-typed function). Threaded through the emit, the engine table,
+/// the slot mirror, the unit emitter, and the driver accessor so all four agree on `1 << log2`.
 fn tierup_table_log2(n_funcs: usize) -> u8 {
     let ceil = (n_funcs.max(1) as u64).next_power_of_two().trailing_zeros() as u8;
     ONRAMP_JIT_TABLE_LOG2.max(ceil)
 }
 
-/// Build the **shared powerbox** for a §22-JIT run: grant the `Jit` cap (16-slot table) on a fresh
-/// `Host`, host-compile [`JIT_SERVICE`] into it, then leak it and publish the pointer for every Worker.
-/// `guest`'s declared memory sizes the domain (the validator's memory-match precondition). Returns `1`
-/// on success, `0` on decode / parse / compile failure. Call **once** (on the main thread) before the
-/// run; the published pointer outlives it.
+/// Shared publish path for [`temen_par_powerbox`] and [`temen_par_powerbox_jit_codegen`]: decode
+/// `guest` to validate its memory size against `service_src`, encode `service_src`, and publish it
+/// as the next run's staged §22 unit recipe.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-#[no_mangle]
-pub extern "C" fn temen_par_powerbox(guest_ptr: *const u8, guest_len: usize) -> i32 {
+fn par_publish_jit_service(
+    guest_ptr: *const u8,
+    guest_len: usize,
+    service_src: &str,
+    codegen: bool,
+) -> i32 {
+    use std::sync::atomic::Ordering;
     // SAFETY: the host guarantees `[guest_ptr, guest_len)` is a live allocation it just filled.
     let bytes = unsafe { core::slice::from_raw_parts(guest_ptr, guest_len) };
     let Ok(m) = temen_encode::decode_module(bytes) else {
         return 0;
     };
-    let service = match temen_text::parse_module(JIT_SERVICE) {
-        Ok(s) => temen_encode::encode_module(&s),
-        Err(_) => return 0,
+    let Ok(service_m) = temen_text::parse_module(service_src) else {
+        return 0;
     };
-    let mut host = run_host();
-    let jit = host.grant_jit_with_table(m.memory.map(|mc| mc.size_log2), PAR_JIT_TABLE_LOG2);
-    host.set_jit_validator(temen_interp::jit_blob_validator);
-    let code = match host.jit_compile(jit, &service) {
-        Ok(Ok(c)) => c.handle,
-        _ => return 0,
-    };
-    let pb = Box::into_raw(Box::new(ParPowerbox { host, jit, code }));
-    PAR_PB.store(pb as usize, std::sync::atomic::Ordering::Release);
+    let service = temen_encode::encode_module(&service_m);
+    let empty_symtab = temen_encode::encode_symbol_table(&temen_ir::SymbolTable::default());
+    if temen_runtime::validate_and_link_unit(
+        &service,
+        m.memory.map(|mc| mc.size_log2),
+        &empty_symtab,
+        false,
+        temen_runtime::JitDurableMode::Strict,
+        &[],
+    )
+    .is_err()
+    {
+        return 0;
+    }
+    let pb = Box::into_raw(Box::new(ParPowerbox { service }));
+    PAR_PB.store(pb as usize, Ordering::Release);
     // Last-published run recipe wins (a page runs several kinds back to back).
-    PAR_INST.store(0, std::sync::atomic::Ordering::Release);
-    PAR_IO.store(0, std::sync::atomic::Ordering::Release);
-    PAR_JIT.store(0, std::sync::atomic::Ordering::Release);
-    PAR_JIT_CODEGEN.store(false, std::sync::atomic::Ordering::Release); // this is the interp JIT path
+    PAR_INST.store(0, Ordering::Release);
+    PAR_IO.store(0, Ordering::Release);
+    PAR_JIT.store(false, Ordering::Release);
+    PAR_JIT_CODEGEN.store(codegen, Ordering::Release);
     1
+}
+
+/// Build the **shared powerbox** for a §22-JIT run: grant the `Jit` cap (16-slot table) and stage
+/// [`JIT_SERVICE`] into it, then publish the recipe for every Worker. `guest`'s declared memory
+/// sizes the domain (the validator's memory-match precondition). Returns `1` on success, `0` on
+/// decode / parse / validate failure. Call **once** (on the main thread) before the run.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_par_powerbox(guest_ptr: *const u8, guest_len: usize) -> i32 {
+    par_publish_jit_service(guest_ptr, guest_len, JIT_SERVICE, false)
 }
 
 /// Codegen mode: when set, a guest's `Jit.invoke` of a unit with emitted wasm runs it on the invoking
@@ -918,34 +933,12 @@ pub extern "C" fn temen_par_jit_set_codegen(on: i32) {
 /// Build the **shared powerbox** for a §22 **real-codegen** run: like [`temen_par_powerbox`] but the
 /// host-compiled unit is the scalar service selected by [`codegen_service_src`] (i32 [`JIT_SERVICE`]
 /// or f64 [`JIT_SERVICE_FLOAT`]), and codegen mode is on ([`PAR_JIT_CODEGEN`]), so a guest's
-/// `Jit.invoke` runs it on emitted wasm. Returns `1`, or `0` on a decode, parse or compile failure.
+/// `Jit.invoke` runs it on emitted wasm. Returns `1`, or `0` on a decode, parse or validate failure.
 /// Call **once** (on the main thread) before the run.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_par_powerbox_jit_codegen(guest_ptr: *const u8, guest_len: usize) -> i32 {
-    // SAFETY: the host guarantees `[guest_ptr, guest_len)` is a live allocation it just filled.
-    let bytes = unsafe { core::slice::from_raw_parts(guest_ptr, guest_len) };
-    let Ok(m) = temen_encode::decode_module(bytes) else {
-        return 0;
-    };
-    let Ok(service_m) = temen_text::parse_module(codegen_service_src()) else {
-        return 0;
-    };
-    let service = temen_encode::encode_module(&service_m);
-    let mut host = run_host();
-    let jit = host.grant_jit_with_table(m.memory.map(|mc| mc.size_log2), PAR_JIT_TABLE_LOG2);
-    host.set_jit_validator(temen_interp::jit_blob_validator);
-    let code = match host.jit_compile(jit, &service) {
-        Ok(Ok(c)) => c.handle,
-        _ => return 0,
-    };
-    let pb = Box::into_raw(Box::new(ParPowerbox { host, jit, code }));
-    PAR_PB.store(pb as usize, std::sync::atomic::Ordering::Release);
-    PAR_INST.store(0, std::sync::atomic::Ordering::Release);
-    PAR_IO.store(0, std::sync::atomic::Ordering::Release);
-    PAR_JIT.store(0, std::sync::atomic::Ordering::Release);
-    PAR_JIT_CODEGEN.store(true, std::sync::atomic::Ordering::Release);
-    1
+    par_publish_jit_service(guest_ptr, guest_len, codegen_service_src(), true)
 }
 
 // ---- §14 instantiate: the root's recipe (THREADS.md 4c-domain §14-D2) ----------------------------
@@ -996,7 +989,7 @@ pub extern "C" fn temen_par_powerbox_inst(
     // Last-published run recipe wins (a page runs several kinds back to back).
     PAR_PB.store(0, std::sync::atomic::Ordering::Release);
     PAR_IO.store(0, std::sync::atomic::Ordering::Release);
-    PAR_JIT.store(0, std::sync::atomic::Ordering::Release);
+    PAR_JIT.store(false, std::sync::atomic::Ordering::Release);
     1
 }
 
@@ -1009,68 +1002,88 @@ fn par_inst() -> Option<&'static ParInstCfg> {
     unsafe { p.as_ref() }
 }
 
-/// The §14 recipe's root powerbox for a run of `module`: an `Instantiator`, the granted module and a
-/// `Budget` when the recipe has them, and the root's args
-/// (their handles, in that order). A run whose children tier up through their module's emit
-/// (`outline`, #1414 ED-2) grants that module outlined, as the run's own program is, so a child's
-/// spawn, join and wait sit in wrappers its emitted entry bounces to (#2443).
+/// The §14 recipe's root [`temen_runtime::RunConfig`] for a run of `module`: an `Instantiator`,
+/// the granted module and a `Budget` when the recipe has them, and the root's args (their handles,
+/// in that order). A run whose children tier up through their module's emit (`outline`, #1414 ED-2)
+/// grants that module outlined, as the run's own program is, so a child's spawn, join and wait sit
+/// in wrappers its emitted entry bounces to (#2443).
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 fn par_inst_powerbox(
     cfg: &ParInstCfg,
-    module: &std::sync::Arc<temen_ir::Module>,
+    module: &temen_ir::Module,
     outline: bool,
-) -> (Host, Vec<Value>) {
-    let mut host = run_host();
-    host.set_self_module(module);
-    let inst = host.grant_instantiator();
-    let mut args = vec![Value::I32(inst)];
+) -> (temen_runtime::RunConfig, Vec<i64>) {
+    let mut run_cfg = run_config(DEFAULT_FUEL);
+    let mut args = Vec::new();
+    let inst = temen_ir::handles::pack(run_cfg.initial_grants.len() as u32, 1);
+    run_cfg.initial_grants.push(temen_runtime::InitialGrant {
+        name: "instantiator".to_string(),
+        kind: temen_runtime::GrantKind::Instantiator,
+    });
+    args.push(i64::from(inst));
     if let Some(m) = &cfg.module {
         let mut m = m.clone();
         if outline {
             temen_wasm_jit::outline_cap_calls(&mut m);
         }
-        args.push(Value::I32(host.grant_module(&m)));
+        if let Ok(eng) = temen_runtime::compile_bytecode(&m) {
+            let h = temen_ir::handles::pack(run_cfg.initial_grants.len() as u32, 1);
+            run_cfg.initial_grants.push(temen_runtime::InitialGrant {
+                name: "module".to_string(),
+                kind: temen_runtime::GrantKind::Module(eng),
+            });
+            args.push(i64::from(h));
+        }
     }
     if cfg.minter_quota > 0 {
-        args.push(Value::I32(host.grant_budget(
-            -1,
-            cfg.minter_quota as i64,
-            -1,
-        )));
+        let h = temen_ir::handles::pack(run_cfg.initial_grants.len() as u32, 1);
+        run_cfg.initial_grants.push(temen_runtime::InitialGrant {
+            name: "budget".to_string(),
+            kind: temen_runtime::GrantKind::BudgetLimits(temen_kernel::Limits {
+                mem: cfg.minter_quota,
+                ..temen_kernel::Limits::default()
+            }),
+        });
+        args.push(i64::from(h));
     }
     // #2219: a root that spawns copies of itself finds its child image as `"child"`, as under the
     // reference powerboxes. Granted after the positional handles, so they keep their values.
-    host.grant_child_image();
-    (host, args)
+    if let Some(Ok(child_mod)) = temen_ir::child_image(module) {
+        if let Ok(child_eng) = temen_runtime::compile_bytecode(&child_mod) {
+            run_cfg.initial_grants.push(temen_runtime::InitialGrant {
+                name: "child".to_string(),
+                kind: temen_runtime::GrantKind::Module(child_eng),
+            });
+        }
+    }
+    (run_cfg, args)
 }
 
 // ---- 4d: host I/O across Workers — the run's shared powerbox ------------------------------------
-// THREADS.md 4d: one `Mutex<Host>`, leaked into the shared linear memory (as `PAR_PB`/`PAR_INST`),
-// which the run takes as its host — so a task's `call.cap` (host I/O) dispatches in-engine under the
-// run's lock, with no JS in the loop at all: the `Host` is fully virtual (stdout is an in-memory
-// buffer the page reads back after the run).
+// THREADS.md 4d: one `StdPowerbox` (and optional on-ramp `CapRouter` / `DeclaredCapHub` / `MemFs`),
+// leaked into the shared linear memory (as `PAR_PB`/`PAR_INST`), which the run dispatches through,
+// with no JS in the loop at all: stdout/stderr accumulate in `pb` (and stream via `stream_chunk`)
+// and the page reads them back after the run.
 
-/// The shared I/O powerbox: the `Mutex<Host>` the run dispatches through, plus the handles the root
-/// guest receives as its args.
+/// The shared I/O powerbox recipe: the prebuilt [`temen_runtime::RunConfig`] (taken once by
+/// [`temen_x2_open`]), plus the live [`temen_runtime::StdPowerbox`], optional `DeclaredCapHub`,
+/// `vm_fs`, framebuffer cell, and entry arg handle.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 struct ParIoCfg {
-    host: std::sync::Mutex<Host>,
+    cfg: std::sync::Mutex<Option<temen_runtime::RunConfig>>,
+    pb: std::sync::Arc<temen_runtime::StdPowerbox>,
+    hub: Option<std::sync::Arc<temen_runtime::DeclaredCapHub>>,
+    vm_fs: Option<temen_fs::MemFsHandle>,
     /// The `Stream(Out)` handle — the root's single entry arg. `None` for the **on-ramp** recipe
     /// ([`temen_par_powerbox_onramp`]): its entry is the paramless manifest `_start`.
     out: Option<i32>,
-    /// The root window's seed prefix — the on-ramp recipe's environment ([`onramp_env_init`] of
-    /// [`RUN_ENV`]), seeded before the data segments exactly as the single-threaded on-ramp seeds it.
-    /// Empty for none.
-    init: Vec<u8>,
     /// The last frame the guest presented through `display` (the on-ramp recipe's), for the run's
     /// report as the pump's carries it.
     frame: std::sync::Arc<std::sync::Mutex<Option<Frame>>>,
-    /// The host-answered caps the on-ramp recipe declares (#1414 5b-2), which the page answers, and
-    /// the calls on them it has yet to answer.
+    /// The host-answered caps the on-ramp recipe declares (#1414 5b-2), which the page answers.
     caps: Vec<String>,
-    requests: temen_interp::CapRequests,
     /// Whether the page feeds the run's stdin as it runs (#1414 5b-2): a read of empty stdin then
-    /// waits for more ([`Host::set_stdin_blocking`]), until the page ends it.
+    /// waits for more (`StdPowerbox::set_stdin_blocking`), until the page ends it.
     fed_later: bool,
 }
 
@@ -1078,23 +1091,35 @@ struct ParIoCfg {
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 static PAR_IO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Publish the run's **shared I/O powerbox**: a fresh `Host` granted a `Stream(Out)`, wrapped in the
-/// `Mutex` the run will dispatch `call.cap` through. The root is seeded with `[out_handle]`; read the
-/// accumulated stdout back after the run via [`temen_par_stdout_len`] +
-/// [`temen_par_stdout_ptr`]. Call once (on the main thread) before the run; last-published run recipe
-/// wins (the §22/§14 recipes are cleared, and vice versa).
+/// Publish the run's **shared I/O powerbox**: a fresh [`temen_runtime::StdPowerbox`] granted a
+/// `Stream(Out)` at slot 0. The root is seeded with `[out_handle]`; read the accumulated stdout
+/// back after the run via [`temen_par_stdout_len`] + [`temen_par_stdout_ptr`]. Call once (on the
+/// main thread) before the run; last-published run recipe wins (the §22/§14 recipes are cleared,
+/// and vice versa).
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_par_powerbox_io() -> i32 {
-    let mut host = run_host();
-    let out = host.grant_stream(StreamRole::Out);
+    let pb = temen_runtime::StdPowerbox::new(Vec::new());
+    attach_browser_stream_tees(&pb);
+    let mut cfg = run_config(DEFAULT_FUEL);
+    cfg.caps = std::sync::Arc::clone(&pb) as std::sync::Arc<dyn temen_runtime::CapHandler>;
+    cfg.initial_grants = vec![temen_runtime::InitialGrant {
+        name: "stdout".to_string(),
+        kind: temen_runtime::GrantKind::Host {
+            type_id: temen_ir::cap_id::STREAM,
+            inner_handle: temen_runtime::STD_HANDLE_STDOUT,
+        },
+    }];
+    pb.attach_domain_control(&mut cfg);
+    let out = temen_ir::handles::pack(0, 1);
     par_publish_io(ParIoCfg {
-        host: std::sync::Mutex::new(host),
+        cfg: std::sync::Mutex::new(Some(cfg)),
+        pb,
+        hub: None,
+        vm_fs: None,
         out: Some(out),
-        init: Vec::new(),
         frame: Default::default(),
         caps: Vec::new(),
-        requests: Default::default(),
         fed_later: false,
     });
     1
@@ -1108,14 +1133,14 @@ fn par_publish_io(cfg: ParIoCfg) {
     PAR_IO.store(cfg as usize, std::sync::atomic::Ordering::Release);
     PAR_INST.store(0, std::sync::atomic::Ordering::Release);
     PAR_PB.store(0, std::sync::atomic::Ordering::Release);
-    PAR_JIT.store(0, std::sync::atomic::Ordering::Release);
+    PAR_JIT.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// Publish the **on-ramp powerbox** as the run's shared I/O powerbox (#152): the same grants a
-/// single-threaded on-ramp run gets ([`grant_onramp_caps`] — the §3e prefix, the by-name caps, the
-/// manifest import bindings), in one `Mutex<Host>` every task of the run dispatches through. So a
-/// `.temen` off the on-ramp toolchain whose runtime `thread.spawn`s (JACL's worker pool, a pthreads
-/// C program) runs each thread on its own Worker instead of multiplexing them on one. `stdin`
+/// single-threaded on-ramp run gets ([`grant_onramp_caps_runtime`] — the §3e prefix, the by-name
+/// caps, the manifest import bindings), shared across every Worker of the run. So a `.temen` off
+/// the on-ramp toolchain whose runtime `thread.spawn`s (JACL's worker pool, a pthreads C program)
+/// runs each thread on its own Worker instead of multiplexing them on one. `stdin`
 /// (`[stdin_ptr, stdin_len)`, null/empty ⇒ none) is seeded as the on-ramp run seeds it. Read the
 /// streams back after the run via [`temen_par_stdout_len`] / [`temen_par_stderr_len`]; an `exit`
 /// ends the run with its code ([`temen_exit_code`]).
@@ -1129,8 +1154,8 @@ fn par_publish_io(cfg: ParIoCfg) {
 ///
 /// What the page staged for the next open ([`Staged`]) is granted here too. A JS capability (#2579)
 /// is answered inside the call, by its function on the page: the calling task's Worker sends the
-/// call there and waits inside it (`web/worker.js`'s `js_cap_call`), holding the run's shared host
-/// as every capability call does, and the page answers over the task's window (`web/par.js`).
+/// call there and waits inside it (`web/worker.js`'s `js_cap_call`), and the page answers over the
+/// task's window (`web/par.js`).
 ///
 /// Returns `1`, or `0` — nothing published — for undecodable bytes or cap names, or a module the
 /// on-ramp refuses ([`onramp_check`]) or whose required imports its powerbox does not grant (#2579,
@@ -1162,23 +1187,30 @@ pub extern "C" fn temen_par_powerbox_onramp(
     if onramp_check(&m).is_err() {
         return 0;
     }
+    let Ok(eng) = temen_runtime::compile_bytecode(&m) else {
+        return 0;
+    };
     let staged = take_staged();
-    let mut host = run_host();
-    host.stdin = stdin.to_vec();
-    host.set_stdin_blocking(fed_later != 0);
-    let requests = temen_interp::CapRequests::default();
-    let Ok(granted) = grant_onramp_caps(&mut host, &m, None, Some((&caps, &requests)), &staged)
+    let hub = temen_runtime::DeclaredCapHub::new();
+    let Ok(mut rt) = grant_onramp_caps_runtime(&m, &eng, stdin, None, Some((&caps, &hub)), &staged)
     else {
         return 0;
     };
-    let frame = granted.frame;
+    rt.pb.set_stdin_blocking(fed_later != 0);
+    let env = run_env();
+    if !env.is_empty() {
+        let refs: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
+        rt.cfg.args_blob = Some(temen_ir::write_args_blob(&[], &refs));
+    }
+    let frame = rt.caps.frame;
     par_publish_io(ParIoCfg {
-        host: std::sync::Mutex::new(host),
+        cfg: std::sync::Mutex::new(Some(rt.cfg)),
+        pb: rt.pb,
+        hub: Some(hub),
+        vm_fs: rt.vm_fs,
         out: None,
-        init: onramp_env_init(&run_env()),
         frame,
         caps,
-        requests,
         fed_later: fed_later != 0,
     });
     1
@@ -1194,63 +1226,43 @@ pub extern "C" fn temen_par_powerbox_none() {
     PAR_PB.store(0, std::sync::atomic::Ordering::Release);
     PAR_INST.store(0, std::sync::atomic::Ordering::Release);
     PAR_IO.store(0, std::sync::atomic::Ordering::Release);
-    PAR_JIT.store(0, std::sync::atomic::Ordering::Release);
+    PAR_JIT.store(false, std::sync::atomic::Ordering::Release);
     PAR_JIT_CODEGEN.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// Borrow the published I/O powerbox (`None` until [`temen_par_powerbox_io`] ran). Leaked; interior
-/// mutability is the `Mutex` (cross-Worker-safe on wasm atomics, like a run's `ModuleSource`).
+/// mutability is via the interior `Mutex`es / `StdPowerbox` (cross-Worker-safe on wasm atomics).
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 fn par_io() -> Option<&'static ParIoCfg> {
     let p = PAR_IO.load(std::sync::atomic::Ordering::Acquire) as *const ParIoCfg;
-    // SAFETY: once published the powerbox is leaked (never freed); all access is via the `Mutex`.
+    // SAFETY: once published the powerbox is leaked (never freed); all access is synchronized.
     unsafe { p.as_ref() }
 }
 
 // ---- §22 runtime `Jit.compile` on the wasm tier --------------------------------------------------
 // Unlike `ParPowerbox` (a *fixed* unit host-compiled at setup, its code handle handed to the guest),
-// this powerbox lets the guest build an IR blob **at runtime**, `compile` it — minting a unit in this
-// host, whose `Jit` grant carries the browser validator — then `invoke` it. The run dispatches its
-// tasks' `call.cap`s through this shared `Mutex<Host>`, which serializes concurrent compiles
-// (DESIGN.md §22).
+// this recipe lets the guest build an IR blob **at runtime**, `compile` it — minting a unit in the
+// runtime's domain JIT state — then `invoke` it.
 
-/// The runtime-`Jit.compile` powerbox recipe: the shared host (grant + validator + emitter) and the
-/// `Jit` domain handle the root is seeded with.
+/// Whether the runtime-`Jit.compile` recipe is active (published by
+/// [`temen_par_powerbox_jit_runtime`]).
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-struct ParJitCfg {
-    host: std::sync::Mutex<Host>,
-    /// The `Jit` domain handle (the root's single entry arg).
-    jit: i32,
-}
+static PAR_JIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The leaked [`ParJitCfg`] pointer (or `0`), shared across Workers via shared linear memory.
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-static PAR_JIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Publish the runtime-`Jit.compile` powerbox: a fresh `Host` granted `Jit` (memory-match precondition
-/// from the guest's declared memory) with the `Jit` gate ([`temen_interp::jit_blob_validator`]) and
-/// [`browser_jit_wasm_emitter`] installed, wrapped in the shared `Mutex` the run dispatches `call.cap`
-/// through. The root is seeded `[jit]`; the guest builds an IR blob, `compile`s it, and `invoke`s it. Codegen on by default (flip with
-/// [`temen_par_jit_set_codegen`] to run the interpreter path for a differential). Call once (on the
-/// main thread) before the run; the other run recipes are cleared (last-published-wins). Returns `1`,
-/// or `0` on a bad guest module.
+/// Publish the runtime-`Jit.compile` powerbox: grants `Jit` (`PAR_JIT_TABLE_LOG2` dispatch-table
+/// slots) at slot 0; the root is seeded `[jit]`. The guest builds an IR blob, `compile`s it, and
+/// `invoke`s it. Codegen on by default (flip with [`temen_par_jit_set_codegen`] to run the
+/// interpreter path for a differential). Call once (on the main thread) before the run; the other
+/// run recipes are cleared (last-published-wins). Returns `1`, or `0` on a bad guest module.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_par_powerbox_jit_runtime(guest_ptr: *const u8, guest_len: usize) -> i32 {
     // SAFETY: the host guarantees `[guest_ptr, guest_len)` is a live allocation it just filled.
     let bytes = unsafe { core::slice::from_raw_parts(guest_ptr, guest_len) };
-    let Ok(m) = temen_encode::decode_module(bytes) else {
+    if temen_encode::decode_module(bytes).is_err() {
         return 0;
-    };
-    let mut host = run_host();
-    host.set_jit_validator(temen_interp::jit_blob_validator);
-    host.set_jit_wasm_emitter(browser_jit_wasm_emitter);
-    let jit = host.grant_jit_with_table(m.memory.map(|mc| mc.size_log2), PAR_JIT_TABLE_LOG2);
-    let cfg = Box::into_raw(Box::new(ParJitCfg {
-        host: std::sync::Mutex::new(host),
-        jit,
-    }));
-    PAR_JIT.store(cfg as usize, std::sync::atomic::Ordering::Release);
+    }
+    PAR_JIT.store(true, std::sync::atomic::Ordering::Release);
     PAR_PB.store(0, std::sync::atomic::Ordering::Release);
     PAR_INST.store(0, std::sync::atomic::Ordering::Release);
     PAR_IO.store(0, std::sync::atomic::Ordering::Release);
@@ -1258,28 +1270,15 @@ pub extern "C" fn temen_par_powerbox_jit_runtime(guest_ptr: *const u8, guest_len
     1
 }
 
-/// Borrow the published runtime-`Jit.compile` powerbox (`None` until [`temen_par_powerbox_jit_runtime`]).
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn par_jit_rt() -> Option<&'static ParJitCfg> {
-    let p = PAR_JIT.load(std::sync::atomic::Ordering::Acquire) as *const ParJitCfg;
-    // SAFETY: once published the powerbox is leaked (never freed); all access is via the `Mutex`.
-    unsafe { p.as_ref() }
-}
-
 /// Pointer / length of the accumulated stdout in the run's shared I/O powerbox (4d). Call `len`
 /// **first** — it snapshots the buffer under the powerbox lock into a stable stash `ptr` then reads —
-/// after the run completes: the run holds the powerbox's host while it runs, so a mid-run call reads
-/// none of its output, which streams through `stream_chunk` instead (#1414 S5a). `0` when no
+/// after the run completes: mid-run output streams through `stream_chunk` (#1414 S5a). `0` when no
 /// [`temen_par_powerbox_io`] was published.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_par_stdout_len() -> usize {
     let Some(io) = par_io() else { return 0 };
-    let bytes = io
-        .host
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .stdout_bytes();
+    let bytes = io.pb.stdout();
     // SAFETY: the stash slot is only touched from the main thread (the JS host reads results after
     // the run), matching the `temen_run_pb` accessors' single-reader contract.
     unsafe { stash(&mut *core::ptr::addr_of_mut!(PAR_OUT), bytes) };
@@ -1295,16 +1294,12 @@ pub extern "C" fn temen_par_stdout_ptr() -> *const u8 {
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 static mut PAR_OUT: (*mut u8, usize) = (core::ptr::null_mut(), 0);
 
-/// [`temen_par_stdout_len`]'s stderr twin — the shared host's stderr, as [`onramp_exec`] returns it.
+/// [`temen_par_stdout_len`]'s stderr twin — the shared powerbox's stderr, as [`onramp_exec`] returns it.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_par_stderr_len() -> usize {
     let Some(io) = par_io() else { return 0 };
-    let bytes = io
-        .host
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .stderr_bytes();
+    let bytes = io.pb.stderr();
     // SAFETY: as `temen_par_stdout_len` — main-thread single-reader stash.
     unsafe { stash(&mut *core::ptr::addr_of_mut!(PAR_ERR), bytes) };
     unsafe { (*core::ptr::addr_of!(PAR_ERR)).1 }
@@ -1369,21 +1364,12 @@ pub extern "C" fn temen_par_last_panic_len() -> usize {
     PAR_PANIC_LEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// #1822 — the trap emitted code threw, from the code its last `env.trap(code)` call reported
-/// (`temen_ir::trap_code`: a memory fault, spent fuel, a spill-stack overflow). The host records that
-/// code and returns it with the call; `0` means the frames called no `env.trap` — a native wasm trap
-/// (division by zero, an `unreachable`), which carries no kind, and is reported as `Unreachable`.
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn emitted_trap(code: i32) -> Trap {
-    Trap::from_code(i64::from(code)).unwrap_or(Trap::Unreachable)
-}
-
 // ---- #1414 B6: the parallel driver across Workers --------------------------------------------------
-// The native parallel driver (executor 2: a thread per task over the pump's scheduling core) runs a
-// guest whole, in-Rust, from one call, given a way to start a thread and read a clock. Here a thread
-// is a Web Worker the page starts, running a boxed closure out of the one shared memory, and the
-// clock is the page's. The page never blocks, so the run itself starts on a Worker too. A thread
-// runs its own task's tier-ups on its Worker's instance of the run's tier-up module (#1414 B6-3).
+// `temen_runtime::ParallelRun` runs a guest whole, in-Rust, from one call, given a way to start a
+// thread and read a clock (`ParallelPlatform`). Here a thread is a Web Worker the page starts,
+// running a boxed closure out of the one shared memory, and the clock is the page's. The page never
+// blocks, so the run itself starts on a Worker too. A thread runs its own task's tier-ups on its
+// Worker's instance of the run's tier-up module (#1414 B6-3).
 
 // The imports the parallel driver's platform needs (`X2_PLATFORM`). (Plain `//`: rustdoc rejects
 // `///` on an extern block.)
@@ -1397,7 +1383,7 @@ fn emitted_trap(code: i32) -> Trap {
 //   ...argv)` of program `module`'s emit on this Worker's emitted tier, with `"mapped"` set, and write
 //   its results at `out`. Returns how many, or `-(1 + code)` when it trapped with `code`. The emitted
 //   code's fuel checks look at the end word at `over`, and once it is set the next one ends the call
-//   ([`bytecode::EmittedCall::end`]). With `mem` -1 the program is the run's own
+//   ([`temen_runtime::EmittedCall::end`]). With `mem` -1 the program is the run's own
 //   ([`temen_x2_wasm_ptr`]), over the engine's memory at `win`. Otherwise `mem` is a detached child's
 //   memory, which the Worker registered, and the program a granted module ([`temen_x2_program_len`]):
 //   the window starts past the child's header and the call's context is in it (#1414 ED-2).
@@ -1513,26 +1499,27 @@ static X2_TABLE_LOG2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 
 /// The emitted call running on this thread ([`x2_run`]), its lifetime erased while it runs.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-type X2Call = *mut bytecode::EmittedCall<'static>;
+type X2Call = *mut temen_runtime::EmittedCall<'static>;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 thread_local! {
     /// The emitted call running on this thread: what its code's calls back into the engine reach.
     static X2_CALL: std::cell::Cell<Option<X2Call>> = const { std::cell::Cell::new(None) };
     /// The trap the last bounce ended in, which the emitted code unwinds over.
-    static X2_BOUNCE_TRAP: std::cell::Cell<Option<Trap>> = const { std::cell::Cell::new(None) };
+    static X2_BOUNCE_TRAP: std::cell::Cell<Option<temen_kernel::Trap>> =
+        const { std::cell::Cell::new(None) };
     /// The bytes the last [`temen_x2_slot_wasm_len`] or [`temen_x2_shim_len`] fetched
     /// ([`temen_x2_bytes_ptr`]).
     static X2_BYTES: std::cell::RefCell<Option<std::sync::Arc<[u8]>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Run one call on this thread's emitted tier ([`bytecode::ThreadTier::run`]): a tier-up through
-/// `x2_tierup`, or a §22 invoke through `x2_invoke`. The emitted code's calls back into the engine
-/// (`temen_x2_*`) reach the call while it runs. A trap in a bounce is the call's, else the emitted
-/// code's own.
+/// Run one call on this thread's emitted tier ([`temen_runtime::ParallelTier::run`]): a tier-up
+/// through `x2_tierup`, or a §22 invoke through `x2_invoke`. The emitted code's calls back into the
+/// engine (`temen_x2_*`) reach the call while it runs. A trap in a bounce is the call's, else the
+/// emitted code's own.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn x2_run(call: &mut bytecode::EmittedCall<'_>) -> Result<(), Trap> {
+fn x2_run(call: &mut temen_runtime::EmittedCall<'_>) -> Result<(), temen_kernel::Trap> {
     // Enough for any result list the i64-slot transport carries.
     let mut out = [0i64; temen_wasm_jit::XCALL_MAX_SLOTS];
     let (argv, argc) = (call.argv.as_ptr(), call.argv.len() as u32);
@@ -1540,13 +1527,13 @@ fn x2_run(call: &mut bytecode::EmittedCall<'_>) -> Result<(), Trap> {
     let over = call.end.as_ptr() as usize as u32;
     let mem = call.memory.map_or(-1, |id| id as i32);
     let unit = match call.target {
-        bytecode::EmittedTarget::Region { module, func } => Err((module, func)),
+        temen_runtime::EmittedTarget::Region { module, func } => Err((module, func)),
         // A Worker runs a unit over the engine's memory: executor 2's root, whose units these are,
         // has its window there (#1414 5d).
-        bytecode::EmittedTarget::Unit { .. } if call.memory.is_some() => {
-            return Err(Trap::Malformed)
+        temen_runtime::EmittedTarget::Unit { .. } if call.memory.is_some() => {
+            return Err(temen_kernel::Trap::Malformed)
         }
-        bytecode::EmittedTarget::Unit {
+        temen_runtime::EmittedTarget::Unit {
             code,
             wasm,
             params,
@@ -1558,7 +1545,7 @@ fn x2_run(call: &mut bytecode::EmittedCall<'_>) -> Result<(), Trap> {
                 .chain(results)
                 .map(|t| scalar_type_code(*t))
                 .collect();
-            let types = types.ok_or(Trap::Malformed)?;
+            let types = types.ok_or(temen_kernel::Trap::Malformed)?;
             Ok((
                 code,
                 std::sync::Arc::clone(wasm),
@@ -1568,7 +1555,7 @@ fn x2_run(call: &mut bytecode::EmittedCall<'_>) -> Result<(), Trap> {
             ))
         }
     };
-    let ptr: *mut bytecode::EmittedCall<'_> = call;
+    let ptr: *mut temen_runtime::EmittedCall<'_> = call;
     // SAFETY: only the lifetime is erased, and the pointer is taken back below, before `call` is
     // used again.
     let ptr: X2Call = unsafe { std::mem::transmute(ptr) };
@@ -1610,7 +1597,7 @@ fn x2_run(call: &mut bytecode::EmittedCall<'_>) -> Result<(), Trap> {
     X2_CALL.with(|c| c.set(outer));
     if n < 0 {
         let bounced = X2_BOUNCE_TRAP.with(|t| t.take());
-        return Err(bounced.unwrap_or_else(|| emitted_trap(-(n + 1))));
+        return Err(bounced.unwrap_or_else(|| emitted_kernel_trap(-(n + 1))));
     }
     call.results = out[..n as usize].to_vec();
     call.work = work;
@@ -1619,7 +1606,7 @@ fn x2_run(call: &mut bytecode::EmittedCall<'_>) -> Result<(), Trap> {
 
 /// `f` on the emitted call running on this thread; `None` when there is none.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn x2_call<R>(f: impl FnOnce(&mut bytecode::EmittedCall<'static>) -> R) -> Option<R> {
+fn x2_call<R>(f: impl FnOnce(&mut temen_runtime::EmittedCall<'static>) -> R) -> Option<R> {
     let call = X2_CALL.with(|c| c.get())?;
     // SAFETY: set by `x2_run` for the call running on this thread, which outlives its callbacks.
     Some(f(unsafe { &mut *call }))
@@ -1661,7 +1648,7 @@ pub extern "C" fn temen_x2_call_interp(target: u32, args_ptr: *mut u8, spill_len
 /// #2275 — where a memory fault in the running call's emitted code faulted: the address its guard
 /// left in the env cell at [`temen_wasmjit_fault_off`], window-relative (`-1` there means none). The
 /// Worker hands it over before the call returns its trap, and the task's window records it
-/// ([`bytecode::EmittedCall::fault`]), so the run reports it as it reports an interpreted fault.
+/// ([`temen_runtime::EmittedCall::fault`]), so the run reports it as it reports an interpreted fault.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_x2_deliver_fault_addr(addr: i64) {
@@ -1682,8 +1669,8 @@ pub extern "C" fn temen_x2_nfuncs() -> usize {
     X2_SIGS.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
-/// The generation of the running call's dispatch table ([`bytecode::EmittedCall::table_gen`]): a
-/// Worker rebuilds its table only when this moved.
+/// The generation of the running call's dispatch table ([`temen_runtime::EmittedCall::table_gen`]):
+/// a Worker rebuilds its table only when this moved.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_x2_table_gen() -> u32 {
@@ -1721,8 +1708,11 @@ pub extern "C" fn temen_x2_shim_len(slot: u32) -> usize {
         .unwrap_or_else(|e| e.into_inner())
         .get(slot as usize)
         .cloned();
-    let sig =
-        natural.or_else(|| x2_call(|c| c.slot_unit(slot).and_then(|u| c.unit_sig(u))).flatten());
+    let sig = natural.or_else(|| {
+        x2_call(|c| c.slot_unit(slot).and_then(|u| c.unit_sig(u)))
+            .flatten()
+            .map(|(p, r)| (p.into_vec(), r.into_vec()))
+    });
     let shim = sig.and_then(|(params, results)| {
         temen_wasm_jit::emit_slot_trampoline(&params, &results, slot, true).ok()
     });
@@ -1740,23 +1730,23 @@ pub extern "C" fn temen_x2_bytes_ptr() -> *const u8 {
     })
 }
 
-/// The running call's window's committed extent now ([`bytecode::EmittedCall::mapped_now`]): what
-/// a Worker gives its instances' `"mapped"` after a bounce.
+/// The running call's window's committed extent now ([`temen_runtime::EmittedCall::mapped_now`]):
+/// what a Worker gives its instances' `"mapped"` after a bounce.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_x2_mapped_now() -> u64 {
     x2_call(|c| c.mapped_now()).unwrap_or(0)
 }
 
-/// Whether the running call is page-checked ([`bytecode::EmittedCall::pagestate`]): 1 or 0.
+/// Whether the running call is page-checked ([`temen_runtime::EmittedCall::pagestate`]): 1 or 0.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_x2_paged() -> i32 {
     x2_call(|c| c.pagestate().is_some() as i32).unwrap_or(0)
 }
 
-/// The base of the running thread's spill stack ([`bytecode::EmittedCall::spill`]), which lives as
-/// long as the thread: null when its tier does not spill.
+/// The base of the running thread's spill stack ([`temen_runtime::EmittedCall::spill`]), which lives
+/// as long as the thread: null when its tier does not spill.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_x2_spill_ptr() -> *mut u64 {
@@ -1765,16 +1755,16 @@ pub extern "C" fn temen_x2_spill_ptr() -> *mut u64 {
         .unwrap_or(core::ptr::null_mut())
 }
 
-/// The size of the running thread's spill stack in bytes ([`bytecode::EmittedCall::spill`]): `0`
-/// when its tier does not spill.
+/// The size of the running thread's spill stack in bytes ([`temen_runtime::EmittedCall::spill`]):
+/// `0` when its tier does not spill.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
 pub extern "C" fn temen_x2_spill_bytes() -> usize {
     x2_call(|c| c.spill().map_or(0, |(_, words)| words * 8)).unwrap_or(0)
 }
 
-/// The running call's page-state table ([`bytecode::EmittedCall::pagestate`]): what a Worker gives
-/// its instances' `"pagestate"` at the call and after each bounce. Null when the call is not
+/// The running call's page-state table ([`temen_runtime::EmittedCall::pagestate`]): what a Worker
+/// gives its instances' `"pagestate"` at the call and after each bounce. Null when the call is not
 /// page-checked.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
@@ -1792,10 +1782,10 @@ pub extern "C" fn temen_x2_pagestate_len() -> usize {
     x2_call(|c| c.pagestate().map_or(0, |(_, len)| len)).unwrap_or(0)
 }
 
-/// The parallel driver's [`bytecode::ThreadPlatform`] in a browser: each thread a Worker, and the
-/// page's clock.
+/// The parallel driver's [`temen_runtime::ParallelPlatform`] in a browser: each thread a Worker,
+/// and the page's clock.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-const X2_PLATFORM: bytecode::ThreadPlatform = bytecode::ThreadPlatform {
+const X2_PLATFORM: temen_runtime::ParallelPlatform = temen_runtime::ParallelPlatform {
     spawn: |f, window| {
         let start = Box::into_raw(Box::new(f));
         let mem = window.map_or(-1, |id| id as i32);
@@ -1805,14 +1795,10 @@ const X2_PLATFORM: bytecode::ThreadPlatform = bytecode::ThreadPlatform {
         }
         // SAFETY: no Worker will run it, so it is still ours.
         drop(unsafe { Box::from_raw(start) });
-        Err(std::io::Error::other("this agent cannot start a Worker"))
+        Err(())
     },
     // SAFETY: a pure import.
     now_ns: || (unsafe { x2_now_ms() } * 1e6) as u64,
-    tier: None,
-    // The root runs on the Worker that opens the run (`temen_x2_open`), unless that Worker pumps
-    // it: another Worker would cost the run ~11 ms.
-    opener: bytecode::Opener::RunsRoot,
 };
 
 /// A browser run's `mem` grant when its embedder sets none (#1414 D5): 512 MiB. A window's memory is
@@ -1836,23 +1822,11 @@ fn mem_grant() -> u64 {
     MEM_GRANT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A browser run's root powerbox: empty but for its `mem` grant ([`temen_set_mem_grant`]), and on
-/// the threads build its detached children's windows each in a `WebAssembly.Memory` of its own
-/// ([`child_window`], #1414 5d), which their children inherit. Every run here starts from one, so
-/// none can leave its children's windows in the engine's memory, or run past its grant, by
-/// omission.
-pub(crate) fn run_host() -> Host {
-    let mut host = Host::new();
-    host.set_mem_grant(i64::try_from(mem_grant()).unwrap_or(-1));
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-    host.set_child_window(child_window);
-    host
-}
-
 /// A browser run's base [`temen_runtime::RunConfig`]: cooperative mode, the embedder's `mem` grant
 /// ([`temen_set_mem_grant`]), and on the threads build each detached child's window in a
-/// `WebAssembly.Memory` of its own ([`child_window`], `#1414 5d`). The `temen-runtime` twin of
-/// [`run_host`].
+/// `WebAssembly.Memory` of its own ([`child_window`], `#1414 5d`). Every browser run starts from
+/// one, so none can leave its children's windows in the engine's memory, or run past its grant, by
+/// omission.
 pub(crate) fn run_config(fuel: u64) -> temen_runtime::RunConfig {
     temen_runtime::RunConfig {
         limits: temen_kernel::Limits {
@@ -1903,7 +1877,7 @@ pub(crate) fn root_window(initial: u64) -> Option<std::sync::Arc<temen_mem::Regi
 /// passed it. The Worker is the thread's alone, and closes once the thread returns.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
-pub extern "C" fn temen_x2_thread(start: *mut bytecode::ThreadStart) {
+pub extern "C" fn temen_x2_thread(start: *mut temen_runtime::ThreadStart) {
     // I22: a panic on this thread names its FILE:LINE.
     par_install_panic_capture();
     // SAFETY: `start` came from `X2_PLATFORM.spawn`, and the page handed it to this Worker alone.
@@ -1917,19 +1891,19 @@ pub extern "C" fn temen_x2_thread(start: *mut bytecode::ThreadStart) {
 /// [`temen_par_powerbox_onramp`]), the §14 root's ([`temen_par_powerbox_inst`]), the §22 host with
 /// its compiled unit ([`temen_par_powerbox`], [`temen_par_powerbox_jit_codegen`]) or the one that
 /// compiles the guest's own units ([`temen_par_powerbox_jit_runtime`]), or none
-/// ([`temen_par_powerbox_none`]). An I/O or runtime-compile host goes back where it was afterwards,
-/// so [`temen_par_stdout_len`] reads the run's output. `[seed_ptr, seed_len)` is written into the
-/// window from offset 0 before the data segments: the unit blobs a runtime-compile guest reads.
+/// ([`temen_par_powerbox_none`]). `[seed_ptr, seed_len)` is written into the window from offset 0
+/// (skipping the null guard) before execution: the unit blobs a runtime-compile guest reads.
 ///
 /// With `tierup` set, a module-0 task's calls to the functions the coop driver's region emit takes
 /// ([`coop_emit_for`], when [`temen_coop_set_hotness`] says) run on it, each on its thread's
 /// Worker, and the run is of the module that emit outlined. A root the leaf emitter takes
-/// ([`leaf_emitter`]) runs whole from its entry instead, as the pump's root leaf does (#1414 5c). With §22 codegen on
-/// ([`temen_par_jit_set_codegen`]), a guest's `Jit.invoke` of a unit with emitted wasm runs it there
-/// too, its `call.dyn`s reaching the run's dispatch table through each Worker's mirror of it. The
-/// emitted code addresses the root's window as one span, so then the window is a flat one of the
-/// declared size or `win_size`, whichever is larger, rounded up to a power of two, and it cannot
-/// grow past that; otherwise it is the driver's own, which grows on demand.
+/// ([`leaf_emitter`]) runs whole from its entry instead, as the pump's root leaf does (#1414 5c).
+/// With §22 codegen on ([`temen_par_jit_set_codegen`]), a guest's `Jit.invoke` of a unit with
+/// emitted wasm runs it there too, its `call.dyn`s reaching the run's dispatch table through each
+/// Worker's mirror of it. The emitted code addresses the root's window as one span, so then the
+/// window is a flat one of the declared size or `win_size`, whichever is larger, rounded up to a
+/// power of two, and it cannot grow past that; otherwise it is the driver's own, which grows on
+/// demand.
 ///
 /// Returns `0` once the run is open. Otherwise the run's report is published, as at a run's end
 /// ([`temen_x2_run`]), and the status returned.
@@ -1971,7 +1945,7 @@ pub extern "C" fn temen_x2_open(
             let table_log2 = if e.all_shimmable { e.table_log2 } else { 0 };
             let regions = (
                 std::sync::Arc::clone(&e.wasm),
-                x2_program_emit(e.program_emit()),
+                e.program_emit(),
                 table_log2,
                 e.spill,
             );
@@ -1980,52 +1954,85 @@ pub extern "C" fn temen_x2_open(
         None => (std::sync::Arc::new(m), None),
     };
     let io = par_io();
-    let rt = par_jit_rt();
-    // A §22 host whose units run on emitted wasm: codegen asked for, and a unit to run.
+    // A §22 recipe whose units run on emitted wasm: codegen asked for, and a unit to run.
     let mut codegen = false;
-    let (mut host, args, init) = if let Some(io) = io {
-        (
-            std::mem::take(&mut *io.host.lock().unwrap_or_else(|e| e.into_inner())),
-            io.out.map(Value::I32).into_iter().collect(),
-            io.init.clone(),
-        )
-    } else if let Some(cfg) = par_inst() {
-        let (host, args) = par_inst_powerbox(cfg, &m, tierup != 0);
-        (host, args, Vec::new())
-    } else if let Some(cfg) = rt {
+    let (mut cfg, args) = if let Some(io) = io {
+        let cfg = io
+            .cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| run_config(DEFAULT_FUEL));
+        let args = match io.out {
+            Some(out) => vec![i64::from(out)],
+            // An import-free on-ramp module (e.g. `gradient`) may take a data-stack param;
+            // zero-seed missing entry params per `onramp_check` (matches `onramp_run`).
+            None => vec![0i64; m.funcs.first().map_or(0, |f| f.params.len())],
+        };
+        (cfg, args)
+    } else if let Some(inst_cfg) = par_inst() {
+        par_inst_powerbox(inst_cfg, &m, tierup != 0)
+    } else if PAR_JIT.load(Ordering::Acquire) {
         codegen = par_jit_codegen();
-        // SAFETY: the host guarantees `[seed_ptr, seed_len)` is a live allocation it just filled.
-        let seed = (seed_len > 0).then(|| unsafe { host_slice(seed_ptr, seed_len) }.to_vec());
-        (
-            std::mem::take(&mut *cfg.host.lock().unwrap_or_else(|e| e.into_inner())),
-            vec![Value::I32(cfg.jit)],
-            seed.unwrap_or_default(),
-        )
+        let mut cfg = run_config(DEFAULT_FUEL);
+        cfg.initial_grants = vec![temen_runtime::InitialGrant {
+            name: "jit".to_string(),
+            kind: temen_runtime::GrantKind::Jit(temen_runtime::JitGrantConfig::new(
+                PAR_JIT_TABLE_LOG2,
+            )),
+        }];
+        if seed_len > 0 {
+            // SAFETY: the host guarantees `[seed_ptr, seed_len)` is a live allocation it just filled.
+            cfg.init_mem = Some(unsafe { host_slice(seed_ptr, seed_len) }.to_vec());
+        }
+        let jit = temen_ir::handles::pack(0, 1);
+        (cfg, vec![i64::from(jit)])
     } else {
         match PAR_PB.swap(0, Ordering::AcqRel) {
-            0 => (run_host(), Vec::new(), Vec::new()),
+            0 => (run_config(DEFAULT_FUEL), Vec::new()),
             pb => {
-                // SAFETY: published by `temen_par_powerbox` and taken out of `PAR_PB` above, so
-                // this run owns it: no Worker of another run reads it.
+                // SAFETY: published by `temen_par_powerbox` / `temen_par_powerbox_jit_codegen` and
+                // taken out of `PAR_PB` above, so this run owns it.
                 let pb = unsafe { Box::from_raw(pb as *mut ParPowerbox) };
                 codegen = par_jit_codegen();
-                (
-                    pb.host,
-                    vec![Value::I32(pb.jit), Value::I32(pb.code)],
-                    Vec::new(),
-                )
+                let mut cfg = run_config(DEFAULT_FUEL);
+                cfg.initial_grants = vec![
+                    temen_runtime::InitialGrant {
+                        name: "jit".to_string(),
+                        kind: temen_runtime::GrantKind::Jit(temen_runtime::JitGrantConfig::new(
+                            PAR_JIT_TABLE_LOG2,
+                        )),
+                    },
+                    temen_runtime::InitialGrant {
+                        name: "code".to_string(),
+                        kind: temen_runtime::GrantKind::JitCode {
+                            jit_name: "jit".to_string(),
+                            blob: pb.service,
+                            symtab: None,
+                        },
+                    },
+                ];
+                let jit = temen_ir::handles::pack(0, 1);
+                let code = temen_ir::handles::pack(1, 1);
+                (cfg, vec![i64::from(jit), i64::from(code)])
             }
         }
     };
-    // Whatever the recipe, the run's output streams as it is written (#1414 S5a), and the page can
-    // stop it, or wake the Worker that pumps it ([`temen_x2_stop`], [`temen_x2_wake`]).
-    host.set_stream_tee(stream_tee());
-    host.set_run_door(std::sync::Arc::clone(x2_door()));
+    if cfg.reserved_size_log2.is_none() {
+        cfg.reserved_size_log2 = Some(temen_ir::default_reserved_log2());
+    }
+    // Whatever the recipe, the page can stop the run or wake the Worker that pumps it
+    // ([`temen_x2_stop`], [`temen_x2_wake`]).
+    cfg.run_door = Some(std::sync::Arc::clone(x2_door()));
+    cfg.parallel_platform = Some(X2_PLATFORM);
+    // #2251: a guest's `self.parallelism` answers the page's core count: each of the run's threads
+    // gets a Worker of its own.
+    if let n @ 1.. = PAR_WORKERS.load(Ordering::Acquire) {
+        cfg.workers = Some(n);
+    }
     // §22 units run emitted when codegen asks and the run's table can fill every slot their
     // `call.dyn`s may reach, as on the coop driver.
     let codegen = codegen && all_shimmable(&m);
-    let mut back = None;
-    let mut platform = X2_PLATFORM;
     // With `tierup`, a detached child tiers up through its granted module's emit, over its own
     // memory, whether or not the run's own program has regions (#1414 ED-2).
     if tierup != 0 || codegen {
@@ -2033,26 +2040,36 @@ pub extern "C" fn temen_x2_open(
         let Some(flat) = temen_mem::Region::owned_zeroed(1u64 << win_log2, page) else {
             return PbOutcome::refused(STATUS_UNSUPPORTED).report();
         };
-        back = Some(std::sync::Arc::new(flat));
+        cfg.external_region = Some(std::sync::Arc::new(flat));
         let (wasm, emit, table_log2, spill) = regions.unwrap_or_else(|| {
             (
                 std::sync::Arc::from([]),
-                bytecode::ProgramEmit::default(),
+                temen_runtime::ProgramEmit::default(),
                 0,
                 false,
             )
         });
+        let grant_table_log2 = cfg
+            .initial_grants
+            .iter()
+            .filter_map(|g| match &g.kind {
+                temen_runtime::GrantKind::Jit(jc) => Some(jc.table_log2),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
         // A B2 emit masks `call.dyn` by its table's size, so the run's dispatch table is that size.
-        host.set_jit_table_log2(table_log2);
+        let effective_table_log2 = table_log2.max(grant_table_log2).max(cfg.jit_table_log2);
+        cfg.jit_table_log2 = effective_table_log2;
         // The units emit as the coop driver's do, over this run's window and table, or none does
         // and every invoke interprets.
         if codegen {
             TIERUP_UNIT_SHARED.store(true, Ordering::Relaxed);
             TIERUP_UNIT_WIN_LOG2.store(win_log2, Ordering::Relaxed);
-            TIERUP_UNIT_TABLE_LOG2.store(host.jit_table_log2(), Ordering::Relaxed);
-            host.set_jit_wasm_emitter(onramp_tierup_unit_emitter);
+            TIERUP_UNIT_TABLE_LOG2.store(effective_table_log2, Ordering::Relaxed);
+            cfg.jit_wasm_emitter = Some(runtime_unit_emitter(true, win_log2, effective_table_log2));
         } else {
-            host.set_jit_wasm_emitter(|_| None);
+            cfg.jit_wasm_emitter = None;
         }
         *X2_WASM.lock().unwrap_or_else(|e| e.into_inner()) = Some(wasm);
         *X2_SIGS.lock().unwrap_or_else(|e| e.into_inner()) = m
@@ -2060,52 +2077,43 @@ pub extern "C" fn temen_x2_open(
             .iter()
             .map(|f| (f.params.clone(), f.results.clone()))
             .collect();
-        X2_TABLE_LOG2.store(host.jit_table_log2(), Ordering::Relaxed);
+        X2_TABLE_LOG2.store(effective_table_log2, Ordering::Relaxed);
         let programs = (tierup != 0).then(Programs::default);
         let leaves = (tierup != 0).then(Programs::default);
         *X2_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()) = programs.clone();
         *X2_LEAVES.lock().unwrap_or_else(|e| e.into_inner()) = leaves.clone();
-        platform.tier = Some(bytecode::ThreadTier {
-            root: emit,
+        cfg.parallel_tier = Some(temen_runtime::ParallelTier {
+            config: temen_runtime::TierUpConfig {
+                root: emit,
+                // A leaf's thread holds its emitted frames while a call in them waits, so it may
+                // take one that parks (#1414 5c).
+                leaf: leaves.map(|p| leaf_emitter(p, true, true)),
+                modules: programs.map(|p| module_emitter(p, true, true)),
+            },
             // Each thread's spill stack is the size of the coop run's.
-            spill: if spill { COOP_SPILL_BYTES / 8 } else { 0 },
-            modules: programs.map(|p| x2_module_emitter(p, true, true)),
-            // A leaf's thread holds its emitted frames while a call in them waits, so it may take
-            // one that parks (#1414 5c).
-            leaf: leaves.map(|p| x2_leaf_emitter(p, true, true)),
-            run: x2_run,
-            native: None,
+            spill_words: if spill { COOP_SPILL_BYTES / 8 } else { 0 },
+            run: std::sync::Arc::new(x2_run),
         });
     }
-    host.set_thread_platform(platform);
-    // #2251: a guest's `self.parallelism` answers the page's core count: each of the run's threads
-    // gets a Worker of its own.
-    if let n @ 1.. = PAR_WORKERS.load(Ordering::Acquire) {
-        host.set_workers(n);
-    }
+    let Ok(eng) = temen_runtime::compile_bytecode(&m) else {
+        return PbOutcome::refused(STATUS_UNSUPPORTED).report();
+    };
+    let ret_ty = m.funcs.first().and_then(|f| f.results.first().copied());
     // The page hears of the run's events only when it has a part in it: answering a declared
     // host-answered call, or feeding stdin later. Otherwise the root runs on this Worker to the end:
     // another Worker would cost the run about 11 ms.
     let pump = io.is_some_and(|io| io.fed_later || !io.caps.is_empty());
-    let run = bytecode::CoopRun::new_parallel(
-        &m,
-        0,
-        &args,
-        DEFAULT_FUEL,
-        host,
-        &init,
-        temen_ir::default_reserved_log2(),
-        back,
-        pump,
-    );
-    match run {
-        Some(Ok(run)) => {
+    match temen_runtime::ParallelRun::new(eng, 0, &args, cfg, pump) {
+        Ok(run) => {
             // SAFETY: only this Worker reaches the run.
-            unsafe { *core::ptr::addr_of_mut!(X2_RUN) = Some(X2Run { run, io, rt }) };
+            unsafe { *core::ptr::addr_of_mut!(X2_RUN) = Some(X2Run { run, io, ret_ty }) };
             0
         }
-        Some(Err(t)) => PbOutcome::ended(Some(Err(t)), Vec::new(), Vec::new()).report(),
-        None => PbOutcome::ended(None, Vec::new(), Vec::new()).report(),
+        Err(t) => PbOutcome {
+            trap: Some(t),
+            ..PbOutcome::refused(STATUS_TRAP)
+        }
+        .report(),
     }
 }
 
@@ -2113,10 +2121,11 @@ pub extern "C" fn temen_x2_open(
 /// [`temen_x2_run`]: one at a time, reached only from the Worker that opened it.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 struct X2Run {
-    run: bytecode::CoopRun,
-    /// The recipe whose powerbox the run took, which takes it back at the end.
+    run: temen_runtime::ParallelRun,
+    /// The I/O powerbox recipe (when this run is an I/O or on-ramp run).
     io: Option<&'static ParIoCfg>,
-    rt: Option<&'static ParJitCfg>,
+    /// Expected entry function return type (for `PbOutcome` conversion).
+    ret_ty: Option<temen_ir::ValType>,
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
@@ -2125,7 +2134,7 @@ static mut X2_RUN: Option<X2Run> = None;
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 impl X2Run {
     /// Take what the page left since the last pump, in the order it left it: answers to the calls
-    /// it was told of, each through its call's completer, and input for the run's stdin.
+    /// it was told of, each through its `DeclaredCapHub`, and input for the run's stdin.
     fn take_inbox(&mut self) {
         let words = X2_INBOX.take();
         let mut words = words.into_iter();
@@ -2135,15 +2144,10 @@ impl X2Run {
                     let (Some(id), Some(value)) = (words.next(), words.next()) else {
                         return;
                     };
-                    let request = self.io.and_then(|io| {
-                        io.requests
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&id)
-                    });
-                    // An answer to a call this run did not make, or answered already, is dropped.
-                    if let Some(request) = request {
-                        request.completer.complete(value as i64);
+                    if let Some(io) = self.io {
+                        if let Some(ref hub) = io.hub {
+                            hub.provide_cap(id, value as i64, Some(self.run.waits()));
+                        }
                     }
                 }
                 X2_INPUT => {
@@ -2154,9 +2158,15 @@ impl X2Run {
                         .flat_map(u64::to_le_bytes)
                         .take(len as usize)
                         .collect();
-                    self.run.host_mut().push_stdin(&bytes);
+                    if let Some(io) = self.io {
+                        io.pb.provide_stdin(&bytes, Some(self.run.waits()));
+                    }
                 }
-                X2_INPUT_END => self.run.host_mut().set_stdin_blocking(false),
+                X2_INPUT_END => {
+                    if let Some(io) = self.io {
+                        io.pb.end_stdin(Some(self.run.waits()));
+                    }
+                }
                 // Only this crate's exports put words here.
                 _ => return,
             }
@@ -2187,53 +2197,46 @@ pub extern "C" fn temen_x2_run() -> i32 {
     };
     let ev = loop {
         s.take_inbox();
-        match s.run.run() {
+        match s.run.step() {
             // The page woke the Worker to take what it left.
-            bytecode::CoopEvent::Paused => {}
+            temen_runtime::ParallelStep::Paused => {}
             ev => break ev,
         }
     };
     let ran = match ev {
-        bytecode::CoopEvent::CapPark { id } => {
+        temen_runtime::ParallelStep::CapPark { id } => {
             let words =
-                s.io.and_then(|io| cap_park_words(&io.caps, &io.requests, id))
-                    .unwrap_or_default();
+                s.io.and_then(|io| {
+                    io.hub
+                        .as_ref()
+                        .and_then(|hub| cap_park_words_runtime(&io.caps, hub, id))
+                })
+                .unwrap_or_default();
             // SAFETY: the read-back slot is this Worker's while it pumps the run.
             unsafe { *core::ptr::addr_of_mut!(CAP_REQUEST) = words };
             return COOP_RUN_CAP_PARK;
         }
-        bytecode::CoopEvent::Idle { .. } => return COOP_RUN_IDLE,
-        bytecode::CoopEvent::Done(vals) => Ok(vals),
-        bytecode::CoopEvent::Trapped(t) => Err(t),
-        bytecode::CoopEvent::Paused
-        | bytecode::CoopEvent::TierUp { .. }
-        | bytecode::CoopEvent::Resume { .. }
-        | bytecode::CoopEvent::JitInvoke { .. } => {
-            unreachable!("executor 2 runs its emitted tier on its threads")
-        }
+        temen_runtime::ParallelStep::Idle => return COOP_RUN_IDLE,
+        temen_runtime::ParallelStep::Done(out) => out,
+        temen_runtime::ParallelStep::Paused => unreachable!("handled in loop above"),
     };
     // SAFETY: as above; the run is over, so it goes.
-    let Some(X2Run { mut run, io, rt }) = (unsafe { (*core::ptr::addr_of_mut!(X2_RUN)).take() })
+    let Some(X2Run { run, io, ret_ty }) = (unsafe { (*core::ptr::addr_of_mut!(X2_RUN)).take() })
     else {
         unreachable!("the run pumped above")
     };
-    let host = std::mem::take(&mut *run.host_mut());
     drop(run);
     // The files the run ended with, read as the pump's are ([`temen_coop_fs_image`]).
-    let fs = temen_fs::vm_fs_image(&host);
+    let fs = io
+        .and_then(|io| io.vm_fs.as_ref().map(|h| h.image()))
+        .unwrap_or_default();
     let framebuffer = io.and_then(|io| io.frame.lock().unwrap_or_else(|e| e.into_inner()).take());
-    if let Some(io) = io {
-        *io.host.lock().unwrap_or_else(|e| e.into_inner()) = host;
-    } else if let Some(cfg) = rt {
-        *cfg.host.lock().unwrap_or_else(|e| e.into_inner()) = host;
-    }
+    let exit_code = io.and_then(|io| io.pb.exit_code());
     // SAFETY: the page reads the image back only after the run's end message, as it does the
     // report's slots.
     unsafe { stash(&mut *core::ptr::addr_of_mut!(FS_IMAGE), fs) };
-    let out = PbOutcome {
-        framebuffer,
-        ..PbOutcome::ended(Some(ran), Vec::new(), Vec::new())
-    };
+    let mut out = PbOutcome::from_runtime_ret(ret_ty, ran, Vec::new(), Vec::new(), exit_code);
+    out.framebuffer = framebuffer;
     match out.report() {
         STATUS_OK | STATUS_EXIT => COOP_RUN_DONE,
         _ => COOP_RUN_TRAP,
@@ -2255,8 +2258,8 @@ pub extern "C" fn temen_x2_wait() {
 /// The door every run on executor 2 takes ([`temen_x2_stop`], [`temen_x2_wake`]): one at a time
 /// runs, so one serves.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn x2_door() -> &'static std::sync::Arc<bytecode::RunDoor> {
-    static DOOR: std::sync::OnceLock<std::sync::Arc<bytecode::RunDoor>> =
+fn x2_door() -> &'static std::sync::Arc<temen_runtime::RunDoor> {
+    static DOOR: std::sync::OnceLock<std::sync::Arc<temen_runtime::RunDoor>> =
         std::sync::OnceLock::new();
     DOOR.get_or_init(Default::default)
 }
@@ -2468,7 +2471,7 @@ pub struct PbOutcome {
     pub framebuffer: Option<Frame>,
     /// The trap the run ended in, when it ended in one (`STATUS_TRAP`; `None` for a clean finish or an
     /// `exit`). Carried so an embedder can tell a segfault from any other crash (#1714).
-    pub trap: Option<Trap>,
+    pub trap: Option<temen_kernel::Trap>,
     /// For a `MemoryFault`, the window-relative faulting address (a NULL deref is `0`).
     pub fault_addr: Option<u64>,
 }
@@ -2486,42 +2489,6 @@ impl PbOutcome {
             trap: None,
             fault_addr: None,
         }
-    }
-
-    /// How a run ended, as every browser run reports it (#1414 S4-1). `ran` is the engine's answer,
-    /// `None` when the module is outside its subset (`STATUS_UNSUPPORTED`).
-    /// - A return is `STATUS_OK`, its value the first result widened to `i64` (`0` when there is
-    ///   none), or `STATUS_BAD_RESULT` when that result is not an integer.
-    /// - A guest `exit` is `STATUS_EXIT` with its code.
-    /// - Any other trap is `STATUS_TRAP`. The outcome keeps the trap, and a memory fault's
-    ///   window-relative address.
-    fn ended(ran: Option<Result<Vec<Value>, Trap>>, stdout: Vec<u8>, stderr: Vec<u8>) -> PbOutcome {
-        let mut out = PbOutcome {
-            stdout,
-            stderr,
-            ..PbOutcome::refused(STATUS_OK)
-        };
-        match ran {
-            None => out.status = STATUS_UNSUPPORTED,
-            Some(Ok(vals)) => match vals.first() {
-                None => {}
-                Some(Value::I64(x)) => out.value = *x,
-                Some(Value::I32(x)) => out.value = i64::from(*x),
-                Some(_) => out.status = STATUS_BAD_RESULT,
-            },
-            Some(Err(Trap::Exit(code))) => {
-                out.status = STATUS_EXIT;
-                out.exit_code = code;
-            }
-            Some(Err(t)) => {
-                out.status = STATUS_TRAP;
-                if matches!(t, Trap::MemoryFault) {
-                    out.fault_addr = temen_interp::last_capture_fault_addr();
-                }
-                out.trap = Some(t);
-            }
-        }
-        out
     }
 
     /// Convert a [`temen_runtime::RunOutput`] + captured streams/exit code into [`PbOutcome`]
@@ -2577,7 +2544,10 @@ impl PbOutcome {
                 if matches!(t, temen_kernel::Trap::MemoryFault) {
                     res.fault_addr = out.fault_addr;
                 }
-                res.trap = Some(kernel_trap_to_interp(t));
+                res.trap = Some(match t {
+                    temen_kernel::Trap::Killed => temen_kernel::Trap::OutOfFuel,
+                    other => other,
+                });
             }
         }
         res
@@ -2608,30 +2578,10 @@ impl PbOutcome {
             FB_H = fb_h;
             EXIT_CODE = self.exit_code;
             RUN_VALUE = self.value;
-            LAST_TRAP = self.trap.as_ref().map_or("", Trap::name);
+            LAST_TRAP = self.trap.map_or("", temen_kernel::Trap::name);
             FAULT_ADDR = self.fault_addr.map_or(-1, |a| a as i64);
         }
         self.value
-    }
-}
-
-/// Map a `temen_kernel::Trap` onto `PbOutcome`'s public `Trap` type.
-fn kernel_trap_to_interp(t: temen_kernel::Trap) -> Trap {
-    match t {
-        temen_kernel::Trap::OutOfFuel => Trap::OutOfFuel,
-        temen_kernel::Trap::DivByZero => Trap::DivByZero,
-        temen_kernel::Trap::IntOverflow => Trap::IntOverflow,
-        temen_kernel::Trap::MemoryFault => Trap::MemoryFault,
-        temen_kernel::Trap::StackOverflow => Trap::StackOverflow,
-        temen_kernel::Trap::IndirectCallType => Trap::IndirectCallType,
-        temen_kernel::Trap::Unreachable => Trap::Unreachable,
-        temen_kernel::Trap::BadConversion => Trap::BadConversion,
-        temen_kernel::Trap::CapFault => Trap::CapFault,
-        temen_kernel::Trap::Exit(c) => Trap::Exit(c),
-        temen_kernel::Trap::FiberFault => Trap::FiberFault,
-        temen_kernel::Trap::ThreadFault => Trap::ThreadFault,
-        temen_kernel::Trap::Malformed => Trap::Malformed,
-        temen_kernel::Trap::Killed => Trap::OutOfFuel,
     }
 }
 
@@ -2767,21 +2717,66 @@ pub fn powerbox_exec(m: &temen_ir::Module, stdin: &[u8]) -> PbOutcome {
 }
 
 /// The handle set [`grant_onramp_caps`] *would* grant for `m`, for answering
-/// [`temen_module_imports`] before anything is launched. Handle **values** are irrelevant to "is
-/// this name bound" — only which fields are populated is — so the prefix carries placeholders.
+/// The on-ramp powerbox's initial-grant shape for [`temen_module_imports`] (`temen_runtime::probe_module_imports`).
 ///
-/// The two grant decisions mirror `grant_onramp_caps` and must stay with it: the §3e prefix is
-/// always granted, and `Jit` only when the guest declares a `vm_jit_*` import (least authority).
-/// `stderr` is never granted by this powerbox, which `PowerboxHandles::prefix` already encodes.
-fn onramp_granted_shape(m: &temen_ir::Module) -> temen_ir::PowerboxHandles {
-    let mut granted = temen_ir::PowerboxHandles::prefix([0; 5]);
+/// Mirrors `grant_onramp_caps_runtime`: the §3e prefix (`stdout`, `stdin`, `exit`, `addrspace`) +
+/// `vm_fs` are always present for probing, `jit` only when the guest declares a `vm_jit_*` import
+/// (least authority), and `stderr` only when the guest declares a `stderr` import.
+fn onramp_probe_grants(m: &temen_ir::Module) -> Vec<temen_runtime::InitialGrant> {
+    let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
+    let mut grants = vec![
+        temen_runtime::InitialGrant {
+            name: "stdout".to_string(),
+            kind: temen_runtime::GrantKind::Host {
+                type_id: temen_ir::cap_id::STREAM,
+                inner_handle: temen_runtime::STD_HANDLE_STDOUT,
+            },
+        },
+        temen_runtime::InitialGrant {
+            name: "stdin".to_string(),
+            kind: temen_runtime::GrantKind::Host {
+                type_id: temen_ir::cap_id::STREAM,
+                inner_handle: temen_runtime::STD_HANDLE_STDIN,
+            },
+        },
+        temen_runtime::InitialGrant {
+            name: "exit".to_string(),
+            kind: temen_runtime::GrantKind::Host {
+                type_id: temen_ir::cap_id::EXIT,
+                inner_handle: temen_runtime::STD_HANDLE_EXIT,
+            },
+        },
+        temen_runtime::InitialGrant {
+            name: "addrspace".to_string(),
+            kind: temen_runtime::GrantKind::AddressSpace { base: 0, size: win },
+        },
+        temen_runtime::InitialGrant {
+            name: "vm_fs".to_string(),
+            kind: temen_runtime::GrantKind::Host {
+                type_id: temen_ir::cap_id::HOST_PROC,
+                inner_handle: ONRAMP_CAP_VM_FS,
+            },
+        },
+    ];
     if m.imports.iter().any(|im| im.name.starts_with("vm_jit_")) {
-        granted.jit = Some(0);
+        grants.push(temen_runtime::InitialGrant {
+            name: "jit".to_string(),
+            kind: temen_runtime::GrantKind::Jit(
+                temen_runtime::JitGrantConfig::new(ONRAMP_JIT_TABLE_LOG2)
+                    .with_durable_mode(temen_runtime::JitDurableMode::AssumeConfined),
+            ),
+        });
     }
     if m.imports.iter().any(|im| im.name == "stderr") {
-        granted.stderr = Some(0); // `grant_onramp_caps` grants it for such a module
+        grants.push(temen_runtime::InitialGrant {
+            name: "stderr".to_string(),
+            kind: temen_runtime::GrantKind::Host {
+                type_id: temen_ir::cap_id::STREAM,
+                inner_handle: temen_runtime::STD_HANDLE_STDERR,
+            },
+        });
     }
-    granted
+    grants
 }
 
 /// Gate an on-ramp module (IMPORTS.md phase 4): the runtime never rewrites. A module that declares
@@ -2900,197 +2895,6 @@ impl OnrampCaps {
             .push_back(((kind as i64 & 1) << 32) | (payload as u32 as i64));
     }
 
-    /// **The** definition of what each on-ramp capability does: the handler for `name`, over *these*
-    /// cells, or `None` for a name this powerbox does not serve.
-    ///
-    /// One definition, two callers (#1455): [`grant`](Self::grant) uses it to build a fresh powerbox,
-    /// and a thaw uses it as the **registrar** — which is what makes "the reference powerboxes grant
-    /// deterministically by name" a real reconstruction rule rather than a hopeful one. A restored
-    /// reactor's `fs` is the same server over the same file, because there is only one place that
-    /// server is written.
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-    fn handler(&self, name: &str) -> Option<temen_interp::HostProc> {
-        match name {
-            // `display` — the framebuffer output waist (Doom slice 1): `present(ptr, w, h)` copies
-            // `w*h*4` RGBA bytes out of the window into the frame cell.
-            "display" => {
-                let frame = std::sync::Arc::clone(&self.frame);
-                Some(Box::new(
-                    move |op,
-                          args: &[i64],
-                          out: &mut [i64],
-                          mem: Option<&mut dyn temen_interp::GuestMem>,
-                          _| {
-                        if op != 0 {
-                            return put_results(out, &[-1]); // only present(0) is defined
-                        }
-                        let ptr = args.first().copied().unwrap_or(0);
-                        let w = args.get(1).copied().unwrap_or(0);
-                        let h = args.get(2).copied().unwrap_or(0);
-                        // Bound the dimensions so a bad (or hostile) call can't ask us to read/allocate wildly.
-                        if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
-                            return put_results(out, &[-1]);
-                        }
-                        let n = (w as u64) * (h as u64) * 4;
-                        match mem.and_then(|m| m.read_bytes(ptr as u64, n)) {
-                            Some(rgba) => {
-                                *frame.lock().unwrap() = Some(Frame {
-                                    width: w as u32,
-                                    height: h as u32,
-                                    rgba,
-                                });
-                                put_results(out, &[0])
-                            }
-                            None => put_results(out, &[-1]), // ptr/len outside the window
-                        }
-                    },
-                ))
-            }
-            // `keyboard` — the input waist (Doom slice 2): `poll()` dequeues one packed event, or `-1`.
-            "keyboard" => {
-                let q = std::sync::Arc::clone(&self.keys);
-                Some(Box::new(
-                    move |op, _args: &[i64], out: &mut [i64], _mem, _| {
-                        if op != 0 {
-                            return put_results(out, &[-1]); // only poll(0) is defined
-                        }
-                        put_results(
-                            out,
-                            &[q.lock().unwrap().pop_front().map_or(-1, |e| e as i64)],
-                        )
-                    },
-                ))
-            }
-            // `mouse` — the pointer waist (the Uxn card's Varvara Mouse device): the keyboard's twin.
-            "mouse" => {
-                let q = std::sync::Arc::clone(&self.mouse);
-                Some(Box::new(
-                    move |op, _args: &[i64], out: &mut [i64], _mem, _| {
-                        if op != 0 {
-                            return put_results(out, &[-1]); // only poll(0) is defined
-                        }
-                        put_results(out, &[q.lock().unwrap().pop_front().unwrap_or(-1)])
-                    },
-                ))
-            }
-            // `webgpu` — the GPU, through the protocol every host shares (`temen-gpu`, #2665): the guest
-            // submits command streams naming objects by its own ids, and this handler decodes and checks
-            // each one, then runs it against the page's `navigator.gpu` (`src/webgpu.rs`). The guest
-            // never holds a GPU object; validation, not raw access, is the boundary (§2a). Served only
-            // to a reactor opened while the page has a device (`gpu`), as a native host grants it only
-            // with one; a guest resolves `-1` elsewhere. Each handler is a session of its own, so a
-            // fork twin's ids never meet its parent's.
-            #[cfg(target_arch = "wasm32")]
-            "webgpu" if self.gpu => {
-                let mut gpu = temen_gpu::Gpu::new(webgpu::Js::new());
-                Some(Box::new(
-                    move |op,
-                          args: &[i64],
-                          out: &mut [i64],
-                          mem: Option<&mut dyn temen_interp::GuestMem>,
-                          _| {
-                        let r = match mem {
-                            Some(m) => gpu.call(op, args, Some(&mut webgpu::Window(m))),
-                            None => gpu.call(op, args, None),
-                        };
-                        put_results(out, &[r])
-                    },
-                ))
-            }
-            // `fs` — a read-only in-memory file (Doom slice 4: the WAD read path). The op protocol
-            // mirrors the native `doom_diff` differential's in-memory WAD server (and the reused
-            // `lua_files_stdio.c` FILE shim): 0 open(nameptr,namelen,flags)→fd|-2(ENOENT),
-            // 1 read(fd,buf,len)→n, 3 seek(fd,whence,off)→pos (whence 0=SET/1=CUR/2=END),
-            // 2 write(fd,…)→len (discard-accept), 4 close→0. `fd` indexes a per-open cursor, so a
-            // guest that opens the file more than once is fine.
-            "fs" => {
-                let (name, data, cursors) = self.fs.as_ref()?;
-                let (name, data, cursors) = (
-                    name.clone(),
-                    std::sync::Arc::clone(data),
-                    std::sync::Arc::clone(cursors),
-                );
-                Some(Box::new(
-                    move |op,
-                          args: &[i64],
-                          out: &mut [i64],
-                          mem: Option<&mut dyn temen_interp::GuestMem>,
-                          _| {
-                        let mut cursors = cursors.lock().unwrap();
-                        match op {
-                            0 => {
-                                let requested = mem
-                                    .and_then(|m| m.read_bytes(args[0] as u64, args[1] as u64))
-                                    .unwrap_or_default();
-                                if String::from_utf8_lossy(&requested).contains(name.as_str()) {
-                                    cursors.push(0);
-                                    put_results(out, &[(cursors.len() - 1) as i64])
-                                // fd = index into `cursors`
-                                } else {
-                                    put_results(out, &[-2]) // ENOENT → the guest's fopen returns NULL (defaults/skips)
-                                }
-                            }
-                            1 => {
-                                let (buf, want) = (args[1] as u64, args[2] as u64);
-                                let Some(&cur) = cursors.get(args[0] as usize) else {
-                                    return put_results(out, &[-1]);
-                                };
-                                let end = (cur + want).min(data.len() as u64);
-                                if end > cur {
-                                    if let Some(mem) = mem {
-                                        let _ =
-                                            mem.write_bytes(buf, &data[cur as usize..end as usize]);
-                                    }
-                                }
-                                cursors[args[0] as usize] = end;
-                                put_results(out, &[(end - cur) as i64])
-                            }
-                            3 => {
-                                let (whence, off) = (args[1], args[2]);
-                                let Some(cur) = cursors.get(args[0] as usize).copied() else {
-                                    return put_results(out, &[-1]);
-                                };
-                                let base = match whence {
-                                    1 => cur as i64,
-                                    2 => data.len() as i64,
-                                    _ => 0,
-                                };
-                                cursors[args[0] as usize] = (base + off).max(0) as u64;
-                                put_results(out, &[cursors[args[0] as usize] as i64])
-                            }
-                            2 => put_results(out, &[args.get(2).copied().unwrap_or(0)]), // write: discard-accept
-                            _ => put_results(out, &[0]), // close et al.
-                        }
-                    },
-                ))
-            }
-            _ => None,
-        }
-    }
-
-    /// `name`'s **fork factory** (#1718): a §14 child the capability is re-granted to, or a `fork()`
-    /// twin, gets a fresh [`handler`](Self::handler) over **these** cells — one framebuffer, one pair
-    /// of input queues, one served file, whichever domain draws on or reads from them. Shared, not
-    /// copied: a reactor has one screen and one keyboard. `Host::can_regrant` admits a host proc only
-    /// if it carries one, so without it no card could hand a child the screen.
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-    fn fork(&self, name: &str) -> temen_interp::HostProcFork {
-        let (caps, name) = (self.clone(), name.to_string());
-        std::sync::Arc::new(move |_pid| {
-            // `grant` and `registrar` build a factory only for a name `handler` served, over cells
-            // that never change which names they serve — so the fallback is never reached. It traps
-            // rather than answers if it ever is.
-            Some(temen_interp::ForkedProc::shared(
-                ProcHandler::Sync(
-                    caps.handler(&name).unwrap_or_else(|| {
-                        Box::new(|_op, _args, _out, _mem, _| Err(Trap::CapFault))
-                    }),
-                ),
-                caps.cap_state(&name),
-            ))
-        })
-    }
-
     /// `name`'s guest-observable state, as the provider that owns it chooses to serialize it — see
     /// the note above [`encode_events`] for what each capability declares and why `display` declares
     /// nothing. The one definition; [`cap_state`](Self::cap_state) hands it to the host and a thaw's
@@ -3132,43 +2936,8 @@ impl OnrampCaps {
         }
     }
 
-    /// `name`'s [`CapState`](temen_interp::CapState) (#1455/#1458/#1699), so a freeze captures it and
-    /// an in-session rewind puts it back — both through [`get_state`](Self::get_state)/
-    /// [`set_state`](Self::set_state). Given at every grant, fork and thaw re-grant, so a thawed
-    /// capability is captured by the next freeze as the original was.
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-    fn cap_state(&self, name: &str) -> temen_interp::CapState {
-        if name == "webgpu" {
-            // The guest's ids name GPU objects, which nothing here serializes (#1699): a freeze refuses
-            // it, as natively, rather than thaw a session that knows none of them.
-            return temen_interp::CapState::Uncaptured;
-        }
-        if self.get_state(name).is_none() {
-            // Nothing the guest can observe about it: `display` only produces output.
-            return temen_interp::CapState::Stateless;
-        }
-        let (c, r) = (self.clone(), self.clone());
-        let (cn, rn) = (name.to_string(), name.to_string());
-        temen_interp::CapState::Captured {
-            capture: Box::new(move || c.get_state(&cn).unwrap_or_default()),
-            restore: Box::new(move |b| r.set_state(&rn, b)),
-        }
-    }
-
     /// Every capability this powerbox can serve, **in grant order**.
     const NAMES: [&'static str; 5] = ["display", "keyboard", "mouse", "webgpu", "fs"];
-
-    /// Grant `name` onto `host` — handler, canonical name, and state — returning its handle.
-    /// `None` for a name this powerbox does not serve (an `fs` with no file, say).
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-    fn grant(&self, host: &mut Host, name: &str) -> Option<i32> {
-        let handle = host.grant_host_proc(
-            HostProcGrant::new(ProcHandler::Sync(self.handler(name)?), self.cap_state(name))
-                .forkable(self.fork(name)),
-        );
-        host.register_cap_name(name, handle);
-        Some(handle)
-    }
 
     /// Grant all active on-ramp graphical/fs capabilities onto a `temen-runtime` [`CapRouter`]
     /// and `initial_grants` list (same names and semantics as [`Self::grant`]).
@@ -3414,7 +3183,7 @@ fn decode_events(bytes: &[u8]) -> Vec<i64> {
         .collect()
 }
 
-// The moment / timeline types moved to `temen_interp::moment` (#1457 item 6): one ladder has to be
+// The moment / timeline types live in `temen_runtime::moment` (#1457 item 6): one ladder has to be
 // reachable by every reactor there is — these two and a native driver — or
 // the ones that cannot reach it grow their own, which is how a behaviour ends up with two
 // implementations (INVARIANTS #15; the page had exactly that before this). Re-exported here so the
@@ -3447,66 +3216,6 @@ impl MomentReactor for OnrampReactor {
     fn restore(&mut self, m: &Moment) -> bool {
         OnrampReactor::restore(self, m)
     }
-}
-
-/// Legacy `temen-interp` on-ramp powerbox builder (retained only for `X2Run` until PR 2b-4c).
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn grant_onramp_caps(
-    host: &mut Host,
-    m: &temen_ir::Module,
-    fs: Option<(String, Vec<u8>)>,
-    declared: Option<(&[String], &temen_interp::CapRequests)>,
-    staged: &Staged,
-) -> Result<OnrampCaps, i32> {
-    let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-    host.set_stream_tee(stream_tee());
-    host.set_self_module(&std::sync::Arc::new(m.clone()));
-    let mut granted = temen_ir::PowerboxHandles::prefix(host.grant_powerbox_prefix(win));
-    granted.stderr = host.grant_stderr_if_imported(&m.imports);
-    if m.imports.iter().any(|im| im.name.starts_with("vm_jit_")) {
-        let h = host.grant_jit_with_table(m.memory.map(|mc| mc.size_log2), ONRAMP_JIT_TABLE_LOG2);
-        host.set_jit_validator(temen_interp::jit_blob_validator);
-        host.set_jit_hosts_fibers(true);
-        host.register_cap_name("jit", h);
-        granted.jit = Some(h);
-    }
-    let vm_fs_h: Option<i32> = m
-        .imports
-        .iter()
-        .any(|im| im.name == "vm_fs")
-        .then(|| temen_fs::grant_vm_fs(host, None));
-    let caps = OnrampCaps::new(fs);
-    for name in OnrampCaps::NAMES {
-        caps.grant(host, name);
-    }
-    if ONRAMP_GRANT_INSTANTIATOR.load(std::sync::atomic::Ordering::Relaxed) {
-        let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-        let handle = host.grant_instantiator();
-        host.register_cap_name("instantiator", handle);
-        if let Some([fuel, mem, spawn]) = staged.budget {
-            let budget = host.grant_budget(fuel, mem, spawn);
-            host.register_cap_name("budget", budget);
-        }
-        if temen_ir::spawns_detached(m) {
-            host.grant_detached_spawn_caps(win);
-        }
-    }
-    let declared = declared
-        .map(|(names, requests)| host.grant_declared_host_caps(names, requests))
-        .unwrap_or_default();
-    let js = jspb::grant_js_caps(host, &staged.js);
-    for (name, child) in &staged.children {
-        let h = host.grant_module(child);
-        host.register_cap_name(name, h);
-    }
-    let mut seams: Vec<(&str, i32)> = vm_fs_h.map(|h| vec![("vm_fs", h)]).unwrap_or_default();
-    seams.extend(declared.iter().chain(&js).map(|(n, h)| (n.as_str(), *h)));
-    let grant = temen_interp::powerbox_grant(&granted, &seams);
-    let bound = host.bind_powerbox_manifest(&m.imports, &m.types, &grant);
-    bound.map(|()| caps).map_err(|_| {
-        set_last_notes(host.take_notes());
-        STATUS_UNSUPPORTED
-    })
 }
 
 /// #816/#1234: whether [`grant_onramp_caps_runtime`] grants the `"instantiator"` capability.
@@ -3816,7 +3525,7 @@ fn onramp_env_init(env: &[Vec<u8>]) -> Vec<u8> {
 /// [`onramp_exec`] with an environment: `env` (`KEY=VALUE` entries; empty for none) is seeded as the
 /// §3e blob a `getenv` or a language runtime reads.
 pub fn onramp_exec_with_env(m: &temen_ir::Module, stdin: &[u8], env: &[Vec<u8>]) -> PbOutcome {
-    onramp_run(m, stdin, env, true, None)
+    onramp_run(m, stdin, env, true)
 }
 
 /// [`onramp_exec`] at the **root** position — the oracle for a tier that still runs a card at the root
@@ -3824,18 +3533,12 @@ pub fn onramp_exec_with_env(m: &temen_ir::Module, stdin: &[u8], env: &[Vec<u8>])
 /// capabilities by name runs identically either way; one that hardcodes the §3e prefix's handle
 /// numbers (a driver fixture) only at the root.
 pub fn onramp_exec_root(m: &temen_ir::Module, stdin: &[u8]) -> PbOutcome {
-    onramp_run(m, stdin, &[], false, None)
+    onramp_run(m, stdin, &[], false)
 }
 
 /// The on-ramp run behind [`onramp_exec_with_env`] and [`onramp_exec_root`]: `nested` runs `m` as a
 /// one-node plan's child where it can be one, else at the root.
-fn onramp_run(
-    m: &temen_ir::Module,
-    stdin: &[u8],
-    env: &[Vec<u8>],
-    nested: bool,
-    _memo: Option<std::sync::Arc<std::sync::Mutex<temen_interp::bytecode::FuncMemo>>>,
-) -> PbOutcome {
+fn onramp_run(m: &temen_ir::Module, stdin: &[u8], env: &[Vec<u8>], nested: bool) -> PbOutcome {
     set_last_notes(Vec::new());
     if onramp_check(m).is_err() {
         return PbOutcome::refused(STATUS_UNSUPPORTED);
@@ -4321,7 +4024,7 @@ pub fn posix_shell_exec(m: &temen_ir::Module, stdin: &[u8]) -> PbOutcome {
 /// discovers the same handles as the byte-checked differential and its output (shell builtins + child
 /// stages) lands in one captured stdout.
 struct ShellStreamCap {
-    stdout_sink: std::sync::Arc<std::sync::Mutex<temen_interp::HostBuffer>>,
+    posix: temen_posix::Posix,
     in_fifo: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
 }
 
@@ -4347,10 +4050,7 @@ impl temen_runtime::CapHandler for ShellStreamCap {
                 if len > 0 && m.read_bytes(ptr, &mut buf).is_err() {
                     return temen_kernel::CapOutcome::Ready(vec![temen_ir::errno::EFAULT]);
                 }
-                self.stdout_sink
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(&buf);
+                self.posix.push_stdout(&buf);
                 temen_kernel::CapOutcome::Ready(vec![len as i64])
             }
             (2, 0) => {
@@ -4383,13 +4083,7 @@ pub fn posix_shell_exec_with(
         return PbOutcome::refused(STATUS_UNSUPPORTED);
     };
     let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(temen_interp::HostBuffer::new(None)));
     let in_fifo = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
-    let stream_cap: std::sync::Arc<dyn temen_runtime::CapHandler> =
-        std::sync::Arc::new(ShellStreamCap {
-            stdout_sink: std::sync::Arc::clone(&sink),
-            in_fifo: std::sync::Arc::clone(&in_fifo),
-        });
     // Grant order mirrors `c_shell.rs`'s `setup`: stdout Stream (0), stdin Stream (1),
     // Instantiator (2), AddressSpace (3), Budget (4), command Modules (5..), then POSIX personality.
     let mut initial_grants = vec![
@@ -4442,7 +4136,11 @@ pub fn posix_shell_exec_with(
     }
     let heap_base = win.saturating_sub(64 << 10);
     let posix = temen_posix::Posix::new_runtime(heap_base, win, stdin.to_vec());
-    posix.set_stdout_sink(sink);
+    let stream_cap: std::sync::Arc<dyn temen_runtime::CapHandler> =
+        std::sync::Arc::new(ShellStreamCap {
+            posix: posix.clone(),
+            in_fifo: std::sync::Arc::clone(&in_fifo),
+        });
     posix.set_exec_stdout(out_h);
     posix.set_exec_stdin(in_h, in_fifo);
     for (n, h, wl) in &cmd_handles {
@@ -5185,11 +4883,11 @@ pub extern "C" fn temen_pg_open(
     let run = match temen_runtime::CoopPump::new(eng, 0, &[], cfg) {
         Ok(run) => run,
         Err(t) => {
-            return pg_report(PbOutcome::ended(
-                Some(Err(kernel_trap_to_interp(t))),
-                Vec::new(),
-                Vec::new(),
-            ))
+            return pg_report(PbOutcome {
+                status: STATUS_TRAP,
+                trap: Some(t),
+                ..PbOutcome::refused(STATUS_TRAP)
+            })
         }
     };
     let mut session = PgSession {
@@ -5748,12 +5446,12 @@ static mut CALLPROF: (*mut u8, usize) = (core::ptr::null_mut(), 0);
 #[cfg(feature = "callprof")]
 #[no_mangle]
 pub extern "C" fn temen_callprof_reset(n: usize) {
-    bytecode::callprof_reset(n);
+    temen_runtime::callprof_reset(n);
 }
 #[cfg(feature = "callprof")]
 #[no_mangle]
 pub extern "C" fn temen_callprof_dump() {
-    let counts = bytecode::callprof_snapshot();
+    let counts = temen_runtime::callprof_snapshot();
     let mut bytes = Vec::with_capacity(counts.len() * 8);
     for c in counts {
         bytes.extend_from_slice(&c.to_le_bytes());
@@ -5855,20 +5553,6 @@ thread_local! {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn set_stream_sink(sink: Option<StreamSink>) {
     STREAM_SINK.with(|s| *s.borrow_mut() = sink);
-}
-
-/// Legacy `temen-interp` stream tee (retained only for `X2Run` until PR 2b-4c).
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn stream_tee() -> temen_interp::StreamTee {
-    let mut seq = 0u32;
-    Box::new(move |role, b: &[u8]| {
-        seq = seq.wrapping_add(1);
-        let fd = if role == StreamRole::Err { 2 } else { 1 };
-        // SAFETY: the import reads `[ptr, ptr+len)` of linear memory during the call only.
-        unsafe {
-            stream_chunk(fd, seq, b.as_ptr(), b.len());
-        }
-    })
 }
 
 // ===== warm-runtime snapshot: init once, restore-per-Run for a two-phase on-ramp guest ============
@@ -6948,7 +6632,7 @@ pub extern "C" fn temen_link_run(
         entry_len,
         stdin_ptr,
         stdin_len,
-        |program, entry| link_program(unit, program, entry).map(|m| (m, None)),
+        |program, entry| link_program(unit, program, entry),
     )
 }
 
@@ -6967,16 +6651,13 @@ static mut LINK_LIBS: Vec<Option<LinkLib>> = Vec::new();
 
 /// #1373 / #2168 — what the engine keeps for one list of resident libraries a host links programs
 /// against ([`temen_link_lib_open`] handles, in linking order): the libraries **laid out once**
-/// ([`temen_ir::link_base`]), so a run copies only what its program reaches ([`base_live`]); and the
-/// bytecode compile memo their programs share ([`temen_interp::bytecode::FuncMemo`]) — each program
-/// holds the libraries' functions at the same positions, so what one run compiled the next reuses.
+/// ([`temen_ir::link_base`]), so a run copies only what its program reaches ([`base_live`]).
 /// Built on the list's first link, dropped when a library in it closes.
 struct LinkSet {
     handles: Vec<i32>,
     /// The base and its exports, or `None` when the libraries can't be laid out on their own: each
     /// program then links against the libraries themselves.
     base: Option<(temen_ir::Module, Vec<(String, temen_ir::FuncIdx)>)>,
-    memo: std::sync::Arc<std::sync::Mutex<temen_interp::bytecode::FuncMemo>>,
 }
 
 static mut LINK_SETS: Vec<LinkSet> = Vec::new();
@@ -7484,7 +7165,7 @@ pub extern "C" fn temen_link_child_libs(
         "main",
         true,
     ) {
-        Ok((m, _)) => {
+        Ok(m) => {
             stage_child_program(name, m);
             unsafe { LAST_STATUS = STATUS_OK };
             0
@@ -7513,12 +7194,12 @@ pub extern "C" fn temen_link_child_libs(
 /// ```
 ///
 /// `1` = the on-ramp powerbox binds this import: the one binder's rule
-/// ([`temen_interp::powerbox_manifest_bindings`], #1524), asked of each import over the grants the
+/// ([`temen_runtime::probe_module_imports`], #1524), asked of each import over the grants the
 /// launch would make, so the answer cannot drift from what happens at launch. Asking the *name
 /// table* instead would be wrong, and concretely so: `default_cap_resolver("stderr")` resolves (it
 /// is `Stream` write, like `write`), but the on-ramp grants a `stderr` handle only to a module that
 /// imports it, and an import shaped unlike its capability's op binds nowhere. `vm_fs` is the one
-/// name outside the powerbox ABI: [`grant_onramp_caps`] grants a private memfs for it (#1323).
+/// name outside the powerbox ABI: [`grant_onramp_caps_runtime`] grants a private memfs for it (#1323).
 ///
 /// `0` = the **embedder** must serve it — a named host-answered cap (#1366), which it declares at
 /// the open, or the launch is refused (#2579). So "what do I grant" is the whole list, and "the
@@ -7556,14 +7237,12 @@ pub extern "C" fn temen_module_imports(ptr: *const u8, len: usize) -> i32 {
     {
         return refuse(STATUS_UNSUPPORTED);
     }
-    let granted = onramp_granted_shape(&m);
-    let grant = temen_interp::powerbox_grant(&granted, &[("vm_fs", 0)]);
+    let mut cfg = run_config(0);
+    cfg.initial_grants = onramp_probe_grants(&m);
+    let served = temen_runtime::probe_module_imports(&m, &cfg);
     let mut out = Vec::new();
-    for im in &m.imports {
-        let served =
-            temen_interp::powerbox_manifest_bindings(core::slice::from_ref(im), &m.types, &grant)
-                .is_ok_and(|b| b.first().is_some_and(|b| b.bound));
-        out.push(if served { b'1' } else { b'0' });
+    for (im, is_served) in m.imports.iter().zip(served) {
+        out.push(if is_served { b'1' } else { b'0' });
         out.push(b'\t');
         out.extend_from_slice(im.name.as_bytes());
         out.push(b'\n');
@@ -7607,7 +7286,7 @@ fn link_lib_stash(
         Err(e) => return -link_failed(LinkFailure::decode(format!("the program unit {e}"))),
     };
     match resident_link(handles, &program, entry, false) {
-        Ok((m, _)) => {
+        Ok(m) => {
             let bytes = render(&m);
             // SAFETY: single-threaded wasm; the slot is read back only via the export accessors.
             unsafe {
@@ -7822,7 +7501,7 @@ fn link_run_stash(
     entry_len: usize,
     stdin_ptr: *const u8,
     stdin_len: usize,
-    link: impl FnOnce(&temen_ir::Module, &str) -> Result<(temen_ir::Module, Option<Memo>), LinkFailure>,
+    link: impl FnOnce(&temen_ir::Module, &str) -> Result<temen_ir::Module, LinkFailure>,
 ) -> i64 {
     let Ok(entry_name) = core::str::from_utf8(link_slice(entry_ptr, entry_len)) else {
         link_failed(LinkFailure::decode("the entry name is not UTF-8"));
@@ -7836,7 +7515,7 @@ fn link_run_stash(
             return 0;
         }
     };
-    let (module, memo) = match link(&program, entry_name) {
+    let module = match link(&program, entry_name) {
         Ok(linked) => linked,
         Err(f) => {
             link_failed(f);
@@ -7844,14 +7523,11 @@ fn link_run_stash(
         }
     };
 
-    onramp_run(&module, stdin, &run_env(), true, memo).publish()
+    onramp_run(&module, stdin, &run_env(), true).publish()
 }
 
-/// A [`LinkSet`]'s compile memo, as a run takes it.
-type Memo = std::sync::Arc<std::sync::Mutex<temen_interp::bytecode::FuncMemo>>;
-
-/// [`link_run_stash`] against the resident libraries `handles` ([`resident_link`]), compiling
-/// through their memo — what [`temen_link_run_lib`] and [`temen_link_run_libs`] run.
+/// [`link_run_stash`] against the resident libraries `handles` ([`resident_link`]) — what
+/// [`temen_link_run_lib`] and [`temen_link_run_libs`] run.
 fn link_run_handles(
     handles: &[i32],
     prog_ptr: *const u8,
@@ -7868,15 +7544,12 @@ fn link_run_handles(
         entry_len,
         stdin_ptr,
         stdin_len,
-        |program, entry| {
-            resident_link(handles, program, entry, false)
-                .map(|(m, set)| (m, Some(std::sync::Arc::clone(&set.memo))))
-        },
+        |program, entry| resident_link(handles, program, entry, false),
     )
 }
 
 /// The [`LinkSet`] for `handles`, built on its first use: the libraries laid out together when they
-/// can be ([`temen_ir::link_base`]), and a fresh compile memo. `None` if a handle is unknown or closed.
+/// can be ([`temen_ir::link_base`]). `None` if a handle is unknown or closed.
 fn link_set(handles: &[i32]) -> Option<&'static LinkSet> {
     // SAFETY: single-threaded wasm; the sets are mutated only here and by `temen_link_lib_close`, and
     // no reference into them outlives the link it serves.
@@ -7895,26 +7568,24 @@ fn link_set(handles: &[i32]) -> Option<&'static LinkSet> {
     sets.push(LinkSet {
         handles: handles.to_vec(),
         base,
-        memo: Default::default(),
     });
     sets.last()
 }
 
 /// Link `program` against the resident libraries `handles` ([`link_program_multi`]) — against their
-/// laid-out base when there is one, copying only what the program reaches ([`base_live`]) — and
-/// return it with the [`LinkSet`] whose memo compiles it. [`STATUS_UNSUPPORTED`] for an unknown or
-/// closed handle (fail-closed: a stale handle never links against what now occupies its slot), or a
-/// link that fails.
+/// laid-out base when there is one, copying only what the program reaches ([`base_live`]).
+/// [`STATUS_UNSUPPORTED`] for an unknown or closed handle (fail-closed: a stale handle never links
+/// against what now occupies its slot), or a link that fails.
 fn resident_link(
     handles: &[i32],
     program: &temen_ir::Module,
     entry: &str,
     child: bool,
-) -> Result<(temen_ir::Module, &'static LinkSet), LinkFailure> {
+) -> Result<temen_ir::Module, LinkFailure> {
     let closed =
         || LinkFailure::unsupported(format!("a library handle in {handles:?} is not open"));
     let set = link_set(handles).ok_or_else(closed)?;
-    let linked = match &set.base {
+    match &set.base {
         Some((base, exports)) => {
             let live = base_live(base, exports, program);
             let unit = temen_ir::LinkUnitRef {
@@ -7929,8 +7600,7 @@ fn resident_link(
             let units = resident_units(handles).ok_or_else(closed)?;
             link_program_as(&units, program, entry, child)
         }
-    };
-    linked.map(|m| (m, set))
+    }
 }
 
 /// Which of a laid-out base's functions `program` can reach (#1373): what the base's data image and
@@ -8258,7 +7928,7 @@ pub extern "C" fn temen_onramp_moment_clear() {
 // ---- the reactor timeline: one ladder, driven from the page (#1457 items 3-5) -------------------
 //
 // The page used to carry its own keyframe ladder and input tape in JS, because when the save-state
-// FFI landed the engine shipped only take/restore/free. It is one ladder now, in `temen-interp`,
+// FFI landed the engine shipped only take/restore/free. It is one ladder now, in `temen-runtime`,
 // because a second one is a second thing to keep correct and the two had already drifted apart on
 // eviction policy and on whether the start of a run stays reachable (INVARIANTS #15, #13).
 //
@@ -8627,51 +8297,59 @@ fn slot_offs(types: &[temen_ir::ValType]) -> Vec<usize> {
     offs
 }
 
-/// Decode the scratch value at `args_ptr + off` to a [`Value`] of the callee's param type.
+#[cfg(test)]
+#[derive(Debug)]
+enum SlotVal {
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    V128([u8; 16]),
+}
+
+/// Decode the scratch value at `args_ptr + off` to a [`SlotVal`] of the callee's param type.
 ///
 /// SAFETY: the caller guarantees `args_ptr + off` addresses the full slot(s) of `ty` (8 bytes, 16
 /// for `v128`) inside the env scratch.
 #[cfg(test)]
-unsafe fn read_slot_value(ty: temen_ir::ValType, args_ptr: *const u8, off: usize) -> Value {
+unsafe fn read_slot_value(ty: temen_ir::ValType, args_ptr: *const u8, off: usize) -> SlotVal {
     let raw8 = || -> u64 {
         let mut b = [0u8; 8];
         unsafe { core::ptr::copy_nonoverlapping(args_ptr.add(off), b.as_mut_ptr(), 8) };
         u64::from_le_bytes(b)
     };
     match ty {
-        temen_ir::ValType::I32 => Value::I32(raw8() as i32),
-        temen_ir::ValType::I64 => Value::I64(raw8() as i64),
-        temen_ir::ValType::F32 => Value::F32(f32::from_bits(raw8() as u32)),
-        temen_ir::ValType::F64 => Value::F64(f64::from_bits(raw8())),
+        temen_ir::ValType::I32 => SlotVal::I32(raw8() as i32),
+        temen_ir::ValType::I64 => SlotVal::I64(raw8() as i64),
+        temen_ir::ValType::F32 => SlotVal::F32(f32::from_bits(raw8() as u32)),
+        temen_ir::ValType::F64 => SlotVal::F64(f64::from_bits(raw8())),
         temen_ir::ValType::V128 => {
             let mut b = [0u8; 16];
             unsafe { core::ptr::copy_nonoverlapping(args_ptr.add(off), b.as_mut_ptr(), 16) };
-            Value::V128(b)
+            SlotVal::V128(b)
         }
-        _ => Value::I64(raw8() as i64), // ref/cap never reach a cross-tier leaf; decode defensively
+        _ => SlotVal::I64(raw8() as i64), // ref/cap never reach a cross-tier leaf; decode defensively
     }
 }
 
-/// Encode a cross-tier result [`Value`] into its slot(s) at `args_ptr + off`. `false` for a
-/// `ref`/`cap` result (not marshallable — the caller fails the cross-tier call closed).
+/// Encode a cross-tier result [`SlotVal`] into its slot(s) at `args_ptr + off`.
 ///
 /// SAFETY: the caller guarantees `args_ptr + off` addresses the full slot(s) of `v`'s type (8
 /// bytes, 16 for `v128`) inside the env scratch.
 #[cfg(test)]
-unsafe fn write_slot_value(v: &Value, args_ptr: *mut u8, off: usize) -> bool {
+unsafe fn write_slot_value(v: &SlotVal, args_ptr: *mut u8, off: usize) -> bool {
     let put8 = |raw: u64| {
         let b = raw.to_le_bytes();
         unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), args_ptr.add(off), 8) };
     };
     match v {
-        Value::I32(x) => put8(*x as u32 as u64),
-        Value::I64(x) => put8(*x as u64),
-        Value::F32(x) => put8(x.to_bits() as u64),
-        Value::F64(x) => put8(x.to_bits()),
-        Value::V128(b) => unsafe {
+        SlotVal::I32(x) => put8(*x as u32 as u64),
+        SlotVal::I64(x) => put8(*x as u64),
+        SlotVal::F32(x) => put8(x.to_bits() as u64),
+        SlotVal::F64(x) => put8(x.to_bits()),
+        SlotVal::V128(b) => unsafe {
             core::ptr::copy_nonoverlapping(b.as_ptr(), args_ptr.add(off), 16)
         },
-        _ => return false,
     }
     true
 }
@@ -8697,11 +8375,11 @@ mod xcall_slot_tests {
         assert_eq!(slot_offs(&sig), vec![0, 16, 24, 32, 48]);
 
         let vals = [
-            Value::V128(*b"0123456789abcdef"),
-            Value::I64(-7),
-            Value::F32(1.5),
-            Value::V128([0xAA; 16]),
-            Value::I32(-1),
+            SlotVal::V128(*b"0123456789abcdef"),
+            SlotVal::I64(-7),
+            SlotVal::F32(1.5),
+            SlotVal::V128([0xAA; 16]),
+            SlotVal::I32(-1),
         ];
         let mut scratch = [0u8; 56];
         let p = scratch.as_mut_ptr();
@@ -9579,29 +9257,6 @@ pub fn reflect_exec(m: &temen_ir::Module, arg: i64) -> (i32, i64) {
     runtime_eval_i64(m, &out)
 }
 
-/// The wasm-JIT emitter the runtime-`Jit.compile` path installs ([`temen_par_powerbox_jit_runtime`],
-/// via [`Host::set_jit_wasm_emitter`]): emit a **validated closed unit**'s entry as `f0(win, env,
-/// args…)` against **shared** memory (the browser's `SharedArrayBuffer`), or `None` if it is outside
-/// the emitter subset — then `invoke` runs on the interpreter, fail-closed. A bare `fn`
-/// (`temen_interp::JitWasmEmitter`), so the core stores only the opaque bytes. The unit was already
-/// decode+verify+precondition-gated by the `Jit` gate ([`temen_interp::jit_blob_validator`]); this
-/// re-decodes those same bytes. A unit that uses fibers, threads or the futex, which the gate admits
-/// as it does natively, never runs emitted on the batch path: `compile_jit`'s `reachable_concurrency`
-/// guard never yields `WasmDriven` for one, so its invoke runs on the interpreter.
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn browser_jit_wasm_emitter(blob: &[u8]) -> Option<Vec<u8>> {
-    let m = temen_encode::decode_module(blob).ok()?;
-    match temen_wasm_jit::compile_jit(&m, temen_wasm_jit::Shape::Batch { entry: 0 }, true) {
-        Ok(temen_wasm_jit::Artifact {
-            wasm,
-            drive: temen_wasm_jit::DriveMode::WasmDriven { .. },
-            ..
-        }) => Some(wasm),
-        // Interp-driven / unsupported ⇒ nothing to run as `f0`; the unit invokes on the interpreter.
-        _ => None,
-    }
-}
-
 /// A unit the guest-JIT path installs and calls: `service(a, b) = a*b + 100`. Host-compiled (the
 /// bytecode entry builds memory from the module, so no in-guest blob seeding is needed).
 const JIT_SERVICE: &str = r#"memory 16
@@ -9874,92 +9529,63 @@ pub extern "C" fn temen_durable_freeze(
         set(STATUS_VERIFY_ERR);
         return STATUS_VERIFY_ERR;
     }
-    let (size_log2, arena) = match m.memory.as_ref() {
-        Some(mc) => match mc.shadow {
-            Some(a) => (mc.size_log2, a),
-            None => {
-                set(STATUS_UNSUPPORTED);
-                return STATUS_UNSUPPORTED;
-            }
-        },
-        None => {
+    let size_log2 = match m.memory.as_ref() {
+        Some(mc) if mc.shadow.is_some() => mc.size_log2,
+        _ => {
             set(STATUS_UNSUPPORTED);
             return STATUS_UNSUPPORTED;
         }
     };
-    // Run over the shared **bytecode** grown-restore seam (`SharedProgram::run_over_grown`, the
-    // wasm-safe engine `durable_run` uses — the interp scheduler's `Instant::now` timer path aborts on
-    // wasm32). The backing is pre-filled with a fresh durable window; the guest grows into the tail.
-    let Some(prog) = bytecode::SharedProgram::compile(&m) else {
+    if reserved_log2 < i32::from(size_log2) || reserved_log2 > 32 {
+        set(STATUS_UNSUPPORTED);
+        return STATUS_UNSUPPORTED;
+    }
+    let Ok(eng) = temen_runtime::compile_bytecode(&m) else {
         set(STATUS_UNSUPPORTED);
         return STATUS_UNSUPPORTED;
     };
-    let init = temen_durable::init_durable_window(1usize << size_log2, arena);
-    let Some(back) =
-        temen_interp::Region::owned_zeroed(1u64 << reserved_log2, temen_snapshot::PAGE as u64)
-    else {
-        set(STATUS_UNSUPPORTED);
-        return STATUS_UNSUPPORTED;
-    };
-    let back = std::sync::Arc::new(back);
-    back.write_from(0, &init);
-    let mut host = run_host();
-    host.set_durable(true);
-    let space = host.grant_memory();
-    let clk = host.grant_clock();
-    host.clock_ns = clock;
-    let mut fuel = 50_000_000u64;
-    let (r, pages, mapped) = prog.run_over_grown(
-        0,
-        &[Value::I32(space), Value::I32(clk)],
-        &mut fuel,
-        back.clone(),
-        &mut host,
-        true, // seed data segments + null guard into the fresh window
-        reserved_log2 as u8,
-        None,
-    );
-    if r.is_err() {
+    let pb = temen_runtime::StdPowerbox::new(Vec::new());
+    pb.set_fixed_clock_ns(clock.max(0));
+    // Slot 0 = Clock (re-supplied by the thaw host), slot 1 = AddressSpace (restored at its pinned
+    // slot from the durable snapshot artifact). Pass `(space_h, clk_h)` matching the guest entry.
+    let clk_h = temen_ir::handles::pack(0, 1);
+    let space_h = temen_ir::handles::pack(1, 1);
+    let mut cfg = run_config(50_000_000);
+    cfg.caps = pb;
+    cfg.reserved_size_log2 = Some(reserved_log2 as u8);
+    cfg.module_digest = Some(temen_runtime::module_digest(&m));
+    cfg.initial_grants = vec![
+        temen_runtime::InitialGrant {
+            name: "clock".to_string(),
+            kind: temen_runtime::GrantKind::Host {
+                type_id: temen_ir::cap_id::CLOCK,
+                inner_handle: temen_runtime::STD_HANDLE_CLOCK,
+            },
+        },
+        temen_runtime::InitialGrant {
+            name: String::new(),
+            kind: temen_runtime::GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        },
+    ];
+    let out = temen_runtime::run(eng, 0, &[i64::from(space_h), i64::from(clk_h)], cfg);
+    if !matches!(out.exit, temen_kernel::ContextExit::Returned(_)) {
         set(STATUS_TRAP);
         return STATUS_TRAP;
     }
-    let Some(pages) = pages else {
-        // §13 backed alias — a byte snapshot can't restore it; the codec would refuse anyway.
-        set(STATUS_UNSUPPORTED);
-        return STATUS_UNSUPPORTED;
-    };
-    // Read the committed (grown) window image out of the backing, and check it actually unwound.
-    let mut win = vec![0u8; mapped as usize];
-    back.read_into(0, &mut win);
-    if temen_durable::read_state(&win, arena) != temen_durable::STATE_UNWINDING {
-        // Ran to completion (or otherwise didn't unwind) — nothing to persist.
-        set(STATUS_BAD_RESULT);
-        return STATUS_BAD_RESULT;
-    }
-    // Dense per-page protection map for the codec: default committed pages are `Rw`; the sparse
-    // `map_info` entries (grown `Rw` tail, `Ro`/`Unmapped` pages) override.
-    let npages = mapped as usize / temen_snapshot::PAGE;
-    let mut dense = vec![temen_snapshot::PageProt::Rw; npages];
-    for &(off, kind) in &pages {
-        let i = off as usize / temen_snapshot::PAGE;
-        if i < npages {
-            dense[i] = match kind {
-                0 => temen_snapshot::PageProt::Ro,
-                2 => temen_snapshot::PageProt::Unmapped,
-                _ => temen_snapshot::PageProt::Rw, // 1 = Rw (3 = Backed excluded above)
-            };
-        }
-    }
-    match temen_snapshot::freeze_with_prots(&m, &win, &dense, reserved_log2 as u8, &host) {
-        Ok(art) => {
+    match out.snapshot {
+        Some(art) => {
             // SAFETY: single-threaded wasm; read back only via the artifact accessors.
             unsafe { stash(&mut *core::ptr::addr_of_mut!(DURABLE_ART), art) };
             set(STATUS_OK);
             STATUS_OK
         }
-        Err(_) => {
-            set(STATUS_UNSUPPORTED);
-            STATUS_UNSUPPORTED
+        None => {
+            // Ran to completion (or otherwise didn't unwind) — nothing to persist.
+            set(STATUS_BAD_RESULT);
+            STATUS_BAD_RESULT
         }
     }
 }
@@ -9978,14 +9604,11 @@ pub extern "C" fn temen_durable_art_len() -> usize {
 
 /// #816 Slice C — the reload consumer's thaw half. Decode the durability-instrumented module, restore
 /// the §12 snapshot artifact at `[art_ptr, art_len)` (e.g. loaded back from IndexedDB) on a **fresh**
-/// host via [`temen_snapshot::restore_with_prots`] — rebuilding the grown window image, its per-page
-/// protection map, and the durable handle table — then resume func 0 to completion over a backing
-/// pre-filled with the restored image (grown pages included), through the grown-restore seam
-/// [`bytecode::SharedProgram::run_over_grown`]. The restored cap handles are recovered from the thawed
-/// table (never re-granted); `clock` seeds the resumed host (a correct thaw REPLAYS the captured call
-/// result, so `clock` only affects *new* clock reads past the resume point). Returns the guest's `i64`
-/// result and sets [`LAST_STATUS`] (`STATUS_OK`, `STATUS_TRAP`, `STATUS_BAD_RESULT`, or
-/// `STATUS_UNSUPPORTED` / `STATUS_DECODE_ERR`).
+/// `temen-runtime` via [`temen_runtime::thaw_with_args`] — rebuilding the grown window image, its
+/// per-page protection map, and the durable handle table — then resume func 0 to completion. `clock`
+/// seeds the resumed host (a correct thaw REPLAYS the captured call result, so `clock` only affects
+/// *new* clock reads past the resume point). Returns the guest's `i64` result and sets [`LAST_STATUS`]
+/// (`STATUS_OK`, `STATUS_TRAP`, `STATUS_BAD_RESULT`, or `STATUS_UNSUPPORTED` / `STATUS_DECODE_ERR`).
 #[no_mangle]
 pub extern "C" fn temen_durable_thaw_resume(
     mod_ptr: *const u8,
@@ -10014,104 +9637,49 @@ pub extern "C" fn temen_durable_thaw_resume(
             return 0;
         }
     };
-    let mut host = run_host();
-    host.set_durable(true);
-    let (mut rwin, rprots, rreserved) = match temen_snapshot::restore_with_prots(art, &m, &mut host)
-    {
-        Ok(t) => t,
-        Err(_) => {
-            set(STATUS_UNSUPPORTED);
-            return 0;
-        }
-    };
-    // Recover the restored cap handles (never re-grant): AddressSpace then Clock.
-    let caps = match host.capture_durable_handles() {
-        Ok(c) => c,
-        Err(_) => {
-            set(STATUS_UNSUPPORTED);
-            return 0;
-        }
-    };
-    if caps.len() < 2 {
-        set(STATUS_UNSUPPORTED);
-        return 0;
-    }
-    let (t_space, t_clk) = (caps[0].handle(), caps[1].handle());
-    // #3034 — the bytecode engine re-creates a residue's fibers and nothing else: one with more
-    // (spawned vCPUs, detached children, fork twins) is refused whole, never thawed in part.
-    if !bytecode::admits_thaw(&host) {
-        set(STATUS_UNSUPPORTED);
-        return 0;
-    }
-    let Some(prog) = bytecode::SharedProgram::compile(&m) else {
+    let Ok(eng) = temen_runtime::compile_bytecode(&m) else {
         set(STATUS_UNSUPPORTED);
         return 0;
     };
-    let Some(arena) = m.memory.and_then(|mc| mc.shadow) else {
-        set(STATUS_UNSUPPORTED);
-        return 0;
-    };
-    temen_durable::begin_thaw(&mut rwin, arena, 0); // clear the freeze word, set context 0 REWINDING
-                                                    // A growable backing of the restored image's length, pre-filled with it — the bytes
-                                                    // `run_over_grown` resumes over; `seed_pages` re-establishes the map. #3100: not the
-                                                    // reservation, which the artifact names: past the image the window grows by `map`, which charges
-                                                    // the run's `mem` grant first, as a fresh run's does.
-    let Some(back) = temen_interp::Region::growable(rwin.len() as u64, temen_snapshot::PAGE as u64)
-    else {
-        set(STATUS_UNSUPPORTED);
-        return 0;
-    };
-    let back = std::sync::Arc::new(back);
-    back.write_from(0, &rwin);
-    drop(rwin); // the backing holds it now: one copy of the span, not two
-                // A §13 region page (`Backed`) needs the region re-aliased, which this byte-backed resume
-                // doesn't do — refuse it rather than resume over a private copy.
-    let Some(entries) = rprots
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let kind = match p {
-                temen_snapshot::PageProt::Ro => 0u8,
-                temen_snapshot::PageProt::Rw => 1,
-                temen_snapshot::PageProt::Unmapped => 2,
-                temen_snapshot::PageProt::Backed { .. } => return None,
-            };
-            Some((i as u64 * temen_snapshot::PAGE as u64, kind))
-        })
-        .collect::<Option<Vec<(u64, u8)>>>()
-    else {
-        set(STATUS_UNSUPPORTED);
-        return 0;
-    };
-    host.clock_ns = clock;
-    let mut fuel = 50_000_000u64;
-    let (r, _, _) = prog.run_over_grown(
+    let pb = temen_runtime::StdPowerbox::new(Vec::new());
+    pb.set_fixed_clock_ns(clock.max(0));
+    let clk_h = temen_ir::handles::pack(0, 1);
+    let space_h = temen_ir::handles::pack(1, 1);
+    let mut cfg = run_config(50_000_000);
+    cfg.caps = pb;
+    cfg.initial_grants = vec![temen_runtime::InitialGrant {
+        name: "clock".to_string(),
+        kind: temen_runtime::GrantKind::Host {
+            type_id: temen_ir::cap_id::CLOCK,
+            inner_handle: temen_runtime::STD_HANDLE_CLOCK,
+        },
+    }];
+    match temen_runtime::thaw_with_args(
+        eng,
+        temen_runtime::module_digest(&m),
         0,
-        &[Value::I32(t_space), Value::I32(t_clk)],
-        &mut fuel,
-        back,
-        &mut host,
-        false, // bytes already restored into the backing — do not re-init data segments
-        rreserved,
-        temen_interp::PageMap::from_entries(temen_interp::host_page_size(), 0, &entries).as_ref(),
-    );
-    match r {
-        Ok(vals) => match vals.first() {
-            Some(Value::I64(x)) => {
-                set(STATUS_OK);
-                *x
-            }
-            Some(Value::I32(x)) => {
-                set(STATUS_OK);
-                *x as i64
-            }
+        &[i64::from(space_h), i64::from(clk_h)],
+        art,
+        cfg,
+    ) {
+        Ok(out) => match out.exit {
+            temen_kernel::ContextExit::Returned(vals) => match vals.first() {
+                Some(&x) => {
+                    set(STATUS_OK);
+                    x
+                }
+                None => {
+                    set(STATUS_BAD_RESULT);
+                    0
+                }
+            },
             _ => {
-                set(STATUS_BAD_RESULT);
+                set(STATUS_TRAP);
                 0
             }
         },
         Err(_) => {
-            set(STATUS_TRAP);
+            set(STATUS_UNSUPPORTED);
             0
         }
     }
@@ -10615,62 +10183,6 @@ fn runtime_unit_emitter(
     })
 }
 
-/// Legacy bare-fn §22 unit emitter (retained only for `X2Run` until PR 2b-4c).
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn onramp_tierup_unit_emitter(blob: &[u8]) -> Option<Vec<u8>> {
-    let mut m = temen_encode::decode_module(blob).ok()?;
-    let win_log2 = TIERUP_UNIT_WIN_LOG2.load(std::sync::atomic::Ordering::Relaxed);
-    if let Some(mc) = m.memory.as_mut() {
-        mc.size_log2 = mc.size_log2.max(win_log2);
-    }
-    let shared = TIERUP_UNIT_SHARED.load(std::sync::atomic::Ordering::Relaxed);
-    let table_log2 = TIERUP_UNIT_TABLE_LOG2.load(std::sync::atomic::Ordering::Relaxed);
-    temen_wasm_jit::compile_module_b2(&m, shared, table_log2 as u32).ok()
-}
-
-/// Convert `temen-runtime::ProgramEmit` to legacy `bytecode::ProgramEmit` for `X2Run` until PR 2b-4c.
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn x2_program_emit(e: temen_runtime::ProgramEmit) -> bytecode::ProgramEmit {
-    bytecode::ProgramEmit {
-        eligible: e.eligible,
-        page_checked: e.page_checked,
-        hot: bytecode::Hotness {
-            per_call: e.hot.per_call,
-            window: e.hot.window,
-        },
-    }
-}
-
-/// Legacy `bytecode::LeafEmitter` adapter for `X2Run` until PR 2b-4c.
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn x2_leaf_emitter(leaves: Programs, suspends: bool, shared: bool) -> bytecode::LeafEmitter {
-    let inner = leaf_emitter(leaves, suspends, shared);
-    std::sync::Arc::new(move |o: &bytecode::LeafOffer| {
-        inner(&temen_runtime::LeafOffer {
-            module: o.module,
-            image: o.image,
-            digest: o.digest,
-            entry: o.entry,
-            paged: o.paged,
-            parks: o.parks,
-        })
-    })
-}
-
-/// Legacy `bytecode::ModuleEmitter` adapter for `X2Run` until PR 2b-4c.
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn x2_module_emitter(programs: Programs, shared: bool, parks: bool) -> bytecode::ModuleEmitter {
-    let inner = module_emitter(programs, shared, parks);
-    std::sync::Arc::new(move |o: &bytecode::ModuleOffer| {
-        inner(&temen_runtime::ModuleOffer {
-            module: o.module,
-            image: o.image,
-            digest: o.digest,
-        })
-        .map(x2_program_emit)
-    })
-}
-
 /// #1822 — decode an emitted wasm `env.trap(code)` into `temen_kernel::Trap`.
 fn emitted_kernel_trap(code: i32) -> temen_kernel::Trap {
     temen_kernel::Trap::from_code(i64::from(code)).unwrap_or(temen_kernel::Trap::Unreachable)
@@ -10707,21 +10219,6 @@ fn host_cap_names(ptr: *const u8, len: usize) -> Option<Vec<String>> {
             .map(str::to_string)
             .collect(),
     )
-}
-
-/// Legacy `temen-interp` cap-park word builder (retained only for `X2Run` until PR 2b-4c).
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn cap_park_words(
-    caps: &[String],
-    requests: &temen_interp::CapRequests,
-    id: u64,
-) -> Option<Vec<i64>> {
-    let requests = requests.lock().unwrap_or_else(|e| e.into_inner());
-    let req = requests.get(&id)?;
-    let index = caps.iter().position(|n| *n == req.name).unwrap_or(0) as i64;
-    let mut words = vec![id as i64, index, i64::from(req.op)];
-    words.extend(&req.args);
-    Some(words)
 }
 
 /// #1953/#1954: the words a cap park reports for completion `id` — `[id, cap index (into `caps`),
@@ -11350,7 +10847,8 @@ pub extern "C" fn temen_coop_open(
         if tierup.leaf.is_some() || tierup.modules.is_some() {
             cfg.child_window = Some(std::sync::Arc::new(|sz| root_window(1u64 << sz)));
         }
-        temen_runtime::CoopPump::new_with_tierup(eng, 0, &[], cfg, tierup)
+        let entry_args = vec![0i64; m0.funcs.first().map_or(0, |f| f.params.len())];
+        temen_runtime::CoopPump::new_with_tierup(eng, 0, &entry_args, cfg, tierup)
     };
     let install = |s: CoopTierupRun| {
         // SAFETY: single-threaded wasm; the session is read back only via the coop exports.
@@ -11680,7 +11178,7 @@ fn coop_pump(budget: Option<u64>) -> i32 {
         )
     };
     // A fault in emitted code left its address with the session (#2126).
-    if matches!(out.trap, Some(Trap::MemoryFault)) {
+    if matches!(out.trap, Some(temen_kernel::Trap::MemoryFault)) {
         out.fault_addr = out.fault_addr.or(s.jit_fault);
     }
     // #1414 S4-4: a reactor's frame has ended — the reactor records the frame outcome.

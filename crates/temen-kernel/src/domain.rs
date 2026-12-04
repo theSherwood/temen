@@ -681,6 +681,33 @@ impl Domain {
         first
     }
 
+    /// Non-blocking twin of [`Self::record_terminal`] for callers that must never block on a mutex
+    /// (e.g. a browser main thread calling `RunDoor::stop()`). Returns `None` if the table lock is
+    /// busy, or `Some(first)` once recorded and `PollFlags::ENDED` is set.
+    #[cfg(not(loom))]
+    pub fn try_record_terminal(&self, exit: ContextExit) -> Option<bool> {
+        let first = {
+            let mut t = match self.table.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            };
+            let first = if t.terminal.is_some() {
+                false
+            } else {
+                t.terminal = Some(exit.clone());
+                true
+            };
+            self.poll.fetch_or(PollFlags::ENDED, Ordering::Release);
+            self.pause_cv.notify_all();
+            first
+        };
+        if first {
+            self.hooks.on_domain_exit(self.id, &exit);
+        }
+        Some(first)
+    }
+
     /// Clear `terminal` and `ENDED`/`KILL` poll flags when a deterministic debugger rewinds past
     /// an earlier exit or trap (`RuntimeDebugSession::undo_to` / `seek`).
     pub fn clear_terminal_for_rewind(&self) {

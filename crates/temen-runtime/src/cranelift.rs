@@ -8,7 +8,6 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use temen_jit::kernel_engine::{
     park_current_fiber, suspend_current_fiber, BridgeCapOutcome, CompiledKernelModule,
@@ -279,8 +278,8 @@ impl CraneliftBridge {
         self.release_single_for_park();
         let reason = match deadline {
             Some(dl) => {
-                let rem = dl.saturating_duration_since(Instant::now());
-                match slot.wait_timeout_blocking(rem) {
+                let rem = self.world.runtime.deadline_remaining(dl);
+                match self.world.runtime.wait_slot_timeout(slot, rem) {
                     Some(r) => r,
                     None => {
                         if self.world.waits.cancel(key, ctx, WakeReason::Timeout) {
@@ -396,7 +395,7 @@ impl KernelBridge for CraneliftBridge {
             return Ok(if eq { WAIT_TIMED_OUT } else { WAIT_NOT_EQUAL });
         }
         let deadline =
-            (timeout_ns > 0).then(|| Instant::now() + Duration::from_nanos(timeout_ns as u64));
+            (timeout_ns > 0).then(|| self.world.runtime.deadline_after(timeout_ns as u64));
         let key = self.world.futex_key(addr);
         let (ctx, kind) = current_ctx_and_kind();
         let owner_world = if kind == ContextKind::GuestFiber {
@@ -623,7 +622,7 @@ impl KernelBridge for CraneliftBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         os_threads.retain(|h| !h.is_finished());
-        os_threads.push(jh);
+        os_threads.push(crate::parallel::CarrierJoinHandle::Os(jh));
         Ok(handle)
     }
 
@@ -1110,7 +1109,7 @@ impl KernelBridge for CraneliftBridge {
                     if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
                         return Err(self.terminal_fallback());
                     }
-                    let deadline = dl_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
+                    let deadline = dl_ns.map(|ns| self.world.runtime.deadline_after(ns));
                     let owner_world = if kind == ContextKind::GuestFiber {
                         &self.fuel_world
                     } else {

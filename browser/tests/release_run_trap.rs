@@ -11,7 +11,7 @@ use temen_browser::{
     onramp_exec, onramp_fs_exec, playground_include_files, STATUS_DECODE_ERR, STATUS_EXIT,
     STATUS_OK, STATUS_TRAP,
 };
-use temen_interp::Trap;
+use temen_kernel::Trap;
 
 #[path = "support/pg_heap.rs"]
 mod pg_heap;

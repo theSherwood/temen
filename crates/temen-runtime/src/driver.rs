@@ -8,8 +8,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::jit::{DomainJitState, JitDurableMode, JitGrantConfig, RuntimeJitTable};
 use crate::mem::BytecodeMem;
@@ -62,10 +63,15 @@ pub struct RunOutput {
     pub twin_traps: Vec<(i32, Trap)>,
 }
 
-#[cfg(not(target_family = "wasm"))]
-pub(crate) type Deadline = Instant;
-#[cfg(target_family = "wasm")]
-pub(crate) type Deadline = u64;
+/// Monotonic deadline used for timed futex/cap/fiber parks on both native and `wasm32`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Deadline {
+    #[cfg(not(target_family = "wasm"))]
+    Instant(Instant),
+    ClockNs(u64),
+    #[cfg(target_family = "wasm")]
+    RelativeNs(u64),
+}
 
 pub(crate) struct FiberRecord {
     pub(crate) handle: i64,
@@ -321,8 +327,7 @@ pub struct DomainWorld {
     /// Bytes of private anonymous pages currently charged to `Budget.mem` above `initial_mem_bytes`
     /// (serialized with `AddressSpace` `map`/`unmap`/`protect` ops).
     pub(crate) grown_mem_bytes: Mutex<u64>,
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) os_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    pub(crate) os_threads: Mutex<Vec<crate::parallel::CarrierJoinHandle>>,
 }
 
 /// Pre-validate that `engine`'s manifest imports are satisfied by `cfg`'s `initial_grants`,
@@ -345,6 +350,25 @@ pub fn validate_imports(engine: &Engine, cfg: &RunConfig) -> Result<(), String> 
     pb.bind_imports_with_rules(engine, &cfg.import_slot_rules)
 }
 
+/// Probe which manifest imports of raw IR module `m` are satisfied by `cfg`, returning one `bool`
+/// per import in declaration order (`true` = bound by `cfg`). Shares the single
+/// [`Powerbox::probe_imports`] binder with [`validate_imports`] (Invariant 15).
+pub fn probe_module_imports(m: &temen_ir::Module, cfg: &RunConfig) -> Vec<bool> {
+    if m.imports.is_empty() {
+        return Vec::new();
+    }
+    let runtime = Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake);
+    let mut pb = Powerbox::new(m.imports.len());
+    for g in &cfg.initial_grants {
+        if let Ok(entry) = materialize_grant(&runtime, BudgetId::ROOT, g, cfg) {
+            let name = (!g.name.is_empty()).then_some(g.name.as_str());
+            let _ = pb.insert(entry, name);
+        }
+    }
+    pb.apply_aliases(&cfg.grant_aliases);
+    pb.probe_imports(&m.imports, &m.types, &cfg.import_slot_rules)
+}
+
 impl DomainWorld {
     /// Instantiate a fresh root [`DomainWorld`] for `engine` under `cfg`.
     pub fn new(engine: Engine, cfg: RunConfig) -> Result<Arc<DomainWorld>, Trap> {
@@ -363,6 +387,15 @@ impl DomainWorld {
         }
         if let Some(hub) = cfg.declared_caps.clone() {
             runtime.set_declared_caps(hub);
+        }
+        if let Some(p) = cfg.parallel_platform {
+            runtime.set_parallel_platform(p);
+        }
+        if let Some(t) = cfg.parallel_tier.clone() {
+            runtime.set_parallel_tier(t);
+        }
+        if let Some(w) = cfg.workers {
+            runtime.set_workers(w);
         }
         let mut grants = Vec::with_capacity(cfg.initial_grants.len());
         for g in &cfg.initial_grants {
@@ -798,7 +831,6 @@ impl DomainWorld {
             trap_backtrace: Mutex::new(Vec::new()),
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
-            #[cfg(not(target_family = "wasm"))]
             os_threads: Mutex::new(Vec::new()),
         });
         world.runtime.register_world(&world);
@@ -889,7 +921,6 @@ impl DomainWorld {
             trap_backtrace: Mutex::new(Vec::new()),
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
-            #[cfg(not(target_family = "wasm"))]
             os_threads: Mutex::new(Vec::new()),
         });
         world.runtime.register_world(&world);
@@ -2004,31 +2035,24 @@ impl DomainWorld {
         }
     }
 
-    pub(crate) fn expire_fiber_if_timed_out(&self, handle: i64) {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let info = {
-                let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                let (slot, _) = temen_kernel::unpack_fiber_handle(handle);
-                let _ = slot;
-                // Check all parked fibers whose deadline elapsed.
-                let now = Instant::now();
-                let mut expired = Vec::new();
-                for rec in fibers.values() {
-                    if let Some(ref p) = rec.parked {
-                        if p.deadline.is_some_and(|dl| now >= dl) {
-                            expired.push((p.key, p.ctx));
-                        }
+    pub(crate) fn expire_fiber_if_timed_out(&self, _handle: i64) {
+        let info = {
+            let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut expired = Vec::new();
+            for rec in fibers.values() {
+                if let Some(ref p) = rec.parked {
+                    if p.deadline
+                        .is_some_and(|dl| self.runtime.deadline_expired(dl))
+                    {
+                        expired.push((p.key, p.ctx));
                     }
                 }
-                expired
-            };
-            for (key, ctx) in info {
-                self.waits.cancel(key, ctx, WakeReason::Timeout);
             }
+            expired
+        };
+        for (key, ctx) in info {
+            self.waits.cancel(key, ctx, WakeReason::Timeout);
         }
-        #[cfg(target_family = "wasm")]
-        let _ = handle;
     }
 
     pub(crate) fn fiber_park_slot(
@@ -2057,12 +2081,10 @@ impl DomainWorld {
             .clear();
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn join_all_os_threads(&self) {
         let _ = self.join_all_os_threads_nonempty();
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn join_all_os_threads_nonempty(&self) -> bool {
         let handles: Vec<_> = {
             let mut g = self.os_threads.lock().unwrap_or_else(|e| e.into_inner());
@@ -2070,22 +2092,17 @@ impl DomainWorld {
         };
         let any = !handles.is_empty();
         for h in handles {
-            let _ = h.join();
+            h.join();
         }
         any
     }
 
-    #[cfg(target_family = "wasm")]
-    pub(crate) fn join_all_os_threads(&self) {}
-
-    #[cfg(not(target_family = "wasm"))]
     fn can_detect_parallel_deadlock(&self) -> bool {
         !self.runtime.external_wake
             && !self.runtime.has_in_flight_offloads()
             && !self.runtime.has_deadline.load(Ordering::Relaxed)
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn enter_spawned_carrier(self: &Arc<Self>) -> SpawnedCarrierGuard {
         self.runtime
             .carrier_state
@@ -2095,7 +2112,6 @@ impl DomainWorld {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
     fn leave_spawned_carrier(&self) {
         let prev = self
             .runtime
@@ -2103,40 +2119,52 @@ impl DomainWorld {
             .fetch_sub(1u64 << 32, Ordering::SeqCst);
         let remaining = ((prev >> 32) as u32).saturating_sub(1);
         let blocked = prev as u32;
-        if remaining > 0 && blocked >= remaining && self.can_detect_parallel_deadlock() {
-            self.runtime.abort_all_domains_deadlock();
+        if remaining > 0 && blocked >= remaining {
+            if self.can_detect_parallel_deadlock() {
+                self.runtime.abort_all_domains_deadlock();
+            } else {
+                self.runtime.notify_pump();
+            }
         }
     }
 
-    /// Block an OS-thread carrier on an untimed [`WaitSlot`], settling every live domain with
+    /// Block a carrier on an untimed [`WaitSlot`], settling every live domain with
     /// [`Trap::ThreadFault`] immediately if every live carrier across the entire runtime is
     /// blocked untimed with no external wake and no deadline watchdog (`#1639` / `#3204` / `#3214`
-    /// / `#3223`).
-    #[cfg(not(target_family = "wasm"))]
+    /// / `#3223`), or notifying [`crate::ParallelRun`]'s pump signal when `external_wake` is armed.
     pub(crate) fn wait_slot_untimed(&self, slot: &Arc<WaitSlot>) -> Result<WakeReason, Trap> {
         if let Some(packed) = slot.attach_untimed_carrier(&self.runtime.carrier_state) {
             let live = (packed >> 32) as u32;
             let blocked = packed as u32;
-            if blocked >= live && self.can_detect_parallel_deadlock() {
-                slot.detach_untimed_carrier();
-                self.runtime.abort_all_domains_deadlock();
-                return Err(Trap::ThreadFault);
+            if blocked >= live {
+                if self.can_detect_parallel_deadlock() {
+                    slot.detach_untimed_carrier();
+                    self.runtime.abort_all_domains_deadlock();
+                    return Err(Trap::ThreadFault);
+                }
+                self.runtime.notify_pump();
             }
         }
         let reason = slot.wait_blocking();
         slot.detach_untimed_carrier();
         Ok(reason)
     }
+
+    /// Foreign memory id of this domain's window (`Some(id)` for a browser `Region::Foreign`).
+    pub(crate) fn foreign_window_id(&self) -> Option<u32> {
+        self.image()
+            .bytecode_mem
+            .as_ref()
+            .and_then(|m| m.foreign_id())
+    }
 }
 
-/// RAII guard tracking a spawned parallel carrier OS thread for linearizable last-sleeper
-/// deadlock detection.
-#[cfg(not(target_family = "wasm"))]
+/// RAII guard tracking a spawned parallel carrier thread for linearizable last-sleeper
+/// deadlock detection and pump idle detection.
 pub(crate) struct SpawnedCarrierGuard {
     world: Arc<DomainWorld>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Drop for SpawnedCarrierGuard {
     fn drop(&mut self) {
         self.world.leave_spawned_carrier();
@@ -2765,11 +2793,8 @@ fn step_carrier_once(
                         .deliver_i32(if eq { WAIT_TIMED_OUT } else { WAIT_NOT_EQUAL });
                     continue;
                 }
-                #[cfg(not(target_family = "wasm"))]
-                let deadline = (timeout_ns > 0)
-                    .then(|| Instant::now() + Duration::from_nanos(timeout_ns as u64));
-                #[cfg(target_family = "wasm")]
-                let deadline = (timeout_ns > 0).then_some(timeout_ns as u64);
+                let deadline =
+                    (timeout_ns > 0).then(|| world.runtime.deadline_after(timeout_ns as u64));
 
                 let spec = WaiterSpec {
                     domain: world.domain.id,
@@ -3038,15 +3063,14 @@ fn step_carrier_once(
                         if block {
                             if let Some((key, slot, deadline, _)) = world.fiber_park_slot(handle) {
                                 task.exec.rewind_for_reexec();
-                                #[cfg(not(target_family = "wasm"))]
                                 let timeout_ns = deadline.map(|dl| {
-                                    dl.saturating_duration_since(Instant::now())
+                                    world
+                                        .runtime
+                                        .deadline_remaining(dl)
                                         .as_nanos()
                                         .min(u64::MAX as u128)
                                         as u64
                                 });
-                                #[cfg(target_family = "wasm")]
-                                let timeout_ns = deadline;
                                 return CarrierPause::BlockOn {
                                     key,
                                     slot,
@@ -3119,7 +3143,6 @@ fn step_carrier_once(
                     world.ctl.end(exit.clone());
                     return CarrierPause::Finished(exit);
                 }
-                #[cfg(not(target_family = "wasm"))]
                 let lane_guard = if parallel {
                     match LaneGuard::acquire(&world.budgets, world.domain.budget) {
                         Some(g) => Some(g),
@@ -3199,20 +3222,64 @@ fn step_carrier_once(
                 }
                 task.exec.deliver_i32(handle);
 
-                #[cfg(not(target_family = "wasm"))]
                 if parallel {
                     let w = Arc::clone(world);
                     let carrier_guard = world.enter_spawned_carrier();
                     let cid = CarrierId(dense_tls as u32);
-                    let jh = std::thread::spawn(move || {
+                    let mut child_exec = exec;
+                    let mut initial_leaf = None;
+                    let win_id = world.foreign_window_id();
+                    if world.domain.id == temen_kernel::DomainId(0) && win_id.is_none() {
+                        let tier_info = task.exec.tierup_info().or_else(|| {
+                            world
+                                .runtime
+                                .parallel_tier()
+                                .filter(|t| !t.config.root.is_empty())
+                                .map(|t| (0u32, t.config.root.clone()))
+                        });
+                        if let Some((module, emit)) = tier_info {
+                            if unit_id == 0
+                                && emit
+                                    .eligible
+                                    .get(func_idx as usize)
+                                    .copied()
+                                    .unwrap_or(false)
+                            {
+                                initial_leaf = Some(PendingLeaf {
+                                    module,
+                                    entry_func: func_idx,
+                                    entry_args: vec![arg0, arg1],
+                                    paged: emit.page_checked,
+                                    parks: false,
+                                });
+                            }
+                            child_exec.set_tierup(module, emit);
+                        }
+                    }
+                    match world.runtime.spawn_carrier(win_id, move || {
                         let _carrier = carrier_guard;
                         let child_task =
-                            CarrierTask::new_thread(ctx, slot, durable_slot, exec, dense_tls);
-                        drive_parallel_task(&w, cid, child_task, lane_guard);
-                    });
-                    let mut os_threads = world.os_threads.lock().unwrap_or_else(|e| e.into_inner());
-                    os_threads.retain(|h| !h.is_finished());
-                    os_threads.push(jh);
+                            CarrierTask::new_thread(ctx, slot, durable_slot, child_exec, dense_tls);
+                        drive_parallel_task_with_leaf(
+                            &w,
+                            cid,
+                            child_task,
+                            lane_guard,
+                            initial_leaf,
+                        );
+                    }) {
+                        Ok(jh) => {
+                            let mut os_threads =
+                                world.os_threads.lock().unwrap_or_else(|e| e.into_inner());
+                            os_threads.retain(|h| !h.is_finished());
+                            os_threads.push(jh);
+                        }
+                        Err(()) => {
+                            let exit = ContextExit::Trapped(Trap::ThreadFault);
+                            world.finish_thread(ctx, slot, exit.clone());
+                            return CarrierPause::Finished(exit);
+                        }
+                    }
                     continue;
                 }
 
@@ -3598,10 +3665,7 @@ fn step_carrier_once(
                             kind: task.kind,
                             interruptible,
                         };
-                        #[cfg(not(target_family = "wasm"))]
-                        let deadline = dl_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
-                        #[cfg(target_family = "wasm")]
-                        let deadline = dl_ns;
+                        let deadline = dl_ns.map(|ns| world.runtime.deadline_after(ns));
 
                         match world.waits.register_object_checked(
                             key,
@@ -3717,10 +3781,7 @@ fn step_carrier_once(
                     kind: task.kind,
                     interruptible,
                 };
-                #[cfg(not(target_family = "wasm"))]
-                let deadline = dl_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
-                #[cfg(target_family = "wasm")]
-                let deadline = dl_ns;
+                let deadline = dl_ns.map(|ns| world.runtime.deadline_after(ns));
                 match world.waits.register_object_checked(
                     key,
                     spec,
@@ -3850,24 +3911,376 @@ fn step_carrier_once(
     }
 }
 
-/// Parallel Carrier OS-thread driver (runs `Root` on the caller's thread and each spawned `Thread`
-/// on its own OS thread, sharing ONE `DomainWorld`).
-#[cfg(not(target_family = "wasm"))]
+/// Shared bounce target resolver for both [`CoopPump::bounce`] and [`run_parallel_bounce`]
+/// (Invariant 15).
+fn resolve_bounce_exec(world: &DomainWorld, target: u32, io: &[i64]) -> Result<ExecState, Trap> {
+    let img = world.image();
+    let code = img.code();
+    if let Some(fn_table) = world.bytecode_fn_table() {
+        let slot = target & ((fn_table.len().saturating_sub(1)) as u32);
+        let (unit_code, unit_id, func_idx) =
+            fn_table.resolve_slot(slot).ok_or(Trap::IndirectCallType)?;
+        let f = unit_code
+            .funcs
+            .get(func_idx as usize)
+            .ok_or(Trap::IndirectCallType)?;
+        let nparams = f.num_params as usize;
+        let args = io.get(..nparams).ok_or(Trap::CapFault)?;
+        if unit_id == 0 {
+            ExecState::new_entry(code, func_idx, args)
+        } else {
+            ExecState::new_unit_entry(unit_code, unit_id, func_idx, args)
+        }
+    } else {
+        let mask = (code.funcs.len().next_power_of_two().saturating_sub(1)) as u32;
+        let idx = target & mask;
+        let f = code.funcs.get(idx as usize).ok_or(Trap::IndirectCallType)?;
+        let nparams = f.num_params as usize;
+        let args = io.get(..nparams).ok_or(Trap::CapFault)?;
+        ExecState::new_entry(code, idx, args)
+    }
+}
+
+/// Attach parallel tier-up state (`offer_leaf` / root / child `ModuleOffer`) to a freshly created
+/// parallel entry `ExecState`.
+fn attach_parallel_tierup(
+    world: &Arc<DomainWorld>,
+    exec: &mut ExecState,
+    entry: Option<(u32, Vec<i64>)>,
+    is_root: bool,
+    is_child_spawn: bool,
+) -> Option<PendingLeaf> {
+    let tier = world.runtime.parallel_tier()?;
+    let prog = world.runtime.register_parallel_program(world, is_root);
+    let (entry_func, entry_args) = entry.unwrap_or((0, Vec::new()));
+    if !is_child_spawn && world.foreign_window_id().is_none() {
+        if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tier.config.leaf, &prog) {
+            let img = world.image();
+            let durable = img.engine.is_durable_instrumented();
+            let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let offered = crate::tierup::offer_leaf(
+                leaf_emit,
+                &pb,
+                world.caps.as_ref(),
+                img.bytecode_mem.as_deref(),
+                durable,
+                m,
+                *mod_id as usize,
+                *digest,
+                entry_func,
+            );
+            drop(pb);
+            if let Some(leaf) = offered {
+                return Some(PendingLeaf {
+                    module: *mod_id,
+                    entry_func,
+                    entry_args,
+                    paged: leaf.paged,
+                    parks: leaf.parks,
+                });
+            }
+        }
+    }
+    if is_root {
+        if !tier.config.root.is_empty() {
+            exec.set_tierup(0, tier.config.root.clone());
+        }
+        return None;
+    }
+    if is_child_spawn || tier.config.modules.is_some() {
+        if let Some((mod_id, digest, ref m)) = prog {
+            if let Some(emit) = world.runtime.parallel_module_emit(mod_id, digest, m) {
+                if !emit.is_empty() {
+                    let pending = (is_child_spawn
+                        && emit
+                            .eligible
+                            .get(entry_func as usize)
+                            .copied()
+                            .unwrap_or(false))
+                    .then_some(PendingLeaf {
+                        module: mod_id,
+                        entry_func,
+                        entry_args,
+                        paged: emit.page_checked,
+                        parks: false,
+                    });
+                    exec.set_tierup(mod_id, emit);
+                    return pending;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Prepared root state for [`crate::ParallelRun`] (either run inline on first `step()` when
+/// `pump = false` or on a spawned carrier thread when `pump = true`).
+pub(crate) struct PreparedParallelRoot {
+    pub(crate) world: Arc<DomainWorld>,
+    task: CarrierTask,
+    leaf: Option<PendingLeaf>,
+    _root_lane: LaneGuard,
+}
+
+/// Build the root [`DomainWorld`] and [`CarrierTask`] for [`crate::ParallelRun`].
+pub(crate) fn prepare_parallel_root(
+    engine: Engine,
+    entry_func: u32,
+    args: &[i64],
+    cfg: RunConfig,
+    signal: Option<Arc<crate::parallel::PumpSignal>>,
+) -> Result<PreparedParallelRoot, Trap> {
+    let world = DomainWorld::new(engine, cfg)?;
+    if let Some(sig) = signal {
+        world.runtime.set_pump_signal(sig);
+    }
+    let Some(root_lane) = LaneGuard::acquire(&world.budgets, world.domain.budget) else {
+        world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+        return Err(Trap::ThreadFault);
+    };
+    let root_exec = {
+        let img = world.image();
+        match &img.engine {
+            Engine::Bytecode(code) => ExecState::new_entry(code, entry_func, args),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(_) => Err(Trap::Malformed),
+        }
+    };
+    let mut root_exec = match root_exec {
+        Ok(e) => e,
+        Err(t) => {
+            world.finish_domain(ContextExit::Trapped(t));
+            return Err(t);
+        }
+    };
+    let leaf = attach_parallel_tierup(
+        &world,
+        &mut root_exec,
+        Some((entry_func, args.to_vec())),
+        true,
+        false,
+    );
+    let task = CarrierTask::new_root(&world, root_exec);
+    Ok(PreparedParallelRoot {
+        world,
+        task,
+        leaf,
+        _root_lane: root_lane,
+    })
+}
+
+/// Execute a prepared parallel root to completion, draining child/process threads and collecting
+/// [`RunOutput`].
+pub(crate) fn run_parallel_root(prepared: PreparedParallelRoot) -> RunOutput {
+    let PreparedParallelRoot {
+        world,
+        task,
+        leaf,
+        _root_lane,
+    } = prepared;
+    let (root_exit, root_tls) =
+        drive_parallel_task_with_leaf(&world, CarrierId(0), task, None, leaf);
+    if crate::durable::is_window_unwinding(&world) {
+        world
+            .waits
+            .wake_domain(world.domain.id, WakeReason::Freeze, false);
+        world.join_all_os_threads();
+        world.unwind_live_bytecode_fibers_for_freeze();
+        world.capture_and_store_snapshot(root_tls);
+    }
+    world.finish_domain(root_exit.clone());
+    world.runtime.shutdown_all_domains();
+    world.join_all_os_threads();
+    world.clear_fibers();
+    world.runtime.join_process_threads();
+    let exit = world.domain.terminal_exit().unwrap_or(root_exit);
+    let fuel_used = world
+        .budgets
+        .snapshot()
+        .first()
+        .map(|s| s.used_fuel)
+        .unwrap_or(0);
+    RunOutput {
+        exit,
+        fuel_used,
+        memory: world.guest_mem_arc(),
+        snapshot: world.take_captured_snapshot(),
+        trap_backtrace: world.take_trap_backtrace(),
+        fault_addr: world.take_fault_addr(),
+        notes: world.runtime.take_notes(),
+        twin_traps: world.collect_twin_traps(),
+    }
+}
+
+/// Build a terminal [`RunOutput`] for a [`crate::ParallelRun`] that failed or was already finished.
+pub(crate) fn finish_parallel_root(world: &Arc<DomainWorld>, trap: Trap) -> RunOutput {
+    let exit = world
+        .domain
+        .terminal_exit()
+        .unwrap_or(ContextExit::Trapped(trap));
+    let fuel_used = world
+        .budgets
+        .snapshot()
+        .first()
+        .map(|s| s.used_fuel)
+        .unwrap_or(0);
+    RunOutput {
+        exit,
+        fuel_used,
+        memory: world.guest_mem_arc(),
+        snapshot: world.take_captured_snapshot(),
+        trap_backtrace: world.take_trap_backtrace(),
+        fault_addr: world.take_fault_addr(),
+        notes: world.runtime.take_notes(),
+        twin_traps: world.collect_twin_traps(),
+    }
+}
+
+/// Synchronous cross-tier bounce called from [`crate::EmittedCall::bounce`] on a parallel carrier
+/// thread: runs `target` through the unified [`drive_parallel_loop`] so bounces may block on
+/// futex/pipe/stdin/declared-cap waits or re-enter emitted code seamlessly (Invariant 15).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_parallel_bounce(
+    world: &Arc<DomainWorld>,
+    carrier_id: CarrierId,
+    ctx: ContextId,
+    kind: ContextKind,
+    thread_slot: Option<u32>,
+    durable_slot: Option<u32>,
+    tls: i64,
+    fuel: &mut FuelCell,
+    spill: &mut Vec<u64>,
+    target: u32,
+    io: &mut [i64],
+) -> Result<usize, Trap> {
+    let bounce_exec = resolve_bounce_exec(world, target, io)?;
+    let mut bounce_task = CarrierTask {
+        ctx,
+        kind,
+        exec: bounce_exec,
+        fiber_stack: Vec::new(),
+        serve_stack: Vec::new(),
+        tls,
+        thread_slot: thread_slot.map(|s| s as u16),
+        durable_slot,
+    };
+    match drive_parallel_loop(world, carrier_id, &mut bounce_task, fuel, spill, None) {
+        ContextExit::Returned(vals) => {
+            if vals.len() > io.len() {
+                return Err(Trap::CapFault);
+            }
+            io[..vals.len()].copy_from_slice(&vals);
+            Ok(vals.len())
+        }
+        ContextExit::Exited(code) => Err(Trap::Exit(code)),
+        ContextExit::Trapped(t) => Err(t),
+    }
+}
+
+/// Parallel Carrier driver (runs `Root` on the caller's thread and each spawned `Thread` on its
+/// own OS thread or custom-platform Web Worker, sharing ONE `DomainWorld`).
 fn drive_parallel_task(
+    world: &Arc<DomainWorld>,
+    carrier_id: CarrierId,
+    task: CarrierTask,
+    lane_guard: Option<LaneGuard>,
+) -> (ContextExit, i64) {
+    drive_parallel_task_with_leaf(world, carrier_id, task, lane_guard, None)
+}
+
+fn drive_parallel_task_with_leaf(
     world: &Arc<DomainWorld>,
     carrier_id: CarrierId,
     mut task: CarrierTask,
     lane_guard: Option<LaneGuard>,
+    initial_leaf: Option<PendingLeaf>,
 ) -> (ContextExit, i64) {
     let mut fuel = world.make_fuel_cell();
-    let exit = loop {
-        match step_carrier_once(world, carrier_id, &mut task, &mut fuel, true, false, None) {
+    let spill_words = world.runtime.parallel_tier().map_or(0, |t| t.spill_words);
+    let mut spill = if spill_words > 0 {
+        vec![0u64; spill_words]
+    } else {
+        Vec::new()
+    };
+    let exit = drive_parallel_loop(
+        world,
+        carrier_id,
+        &mut task,
+        &mut fuel,
+        &mut spill,
+        initial_leaf,
+    );
+    world.refund_fuel(&mut fuel);
+    // Release the D66 lane *before* `finish_thread` publishes `rec.exit = Some(...)` so a joiner
+    // waking from `thread.join` can immediately re-spawn under an exact lane ceiling (#3214).
+    drop(lane_guard);
+    if let Some(slot) = task.thread_slot {
+        world.finish_thread(task.ctx, slot, exit.clone());
+    }
+    (exit, task.tls)
+}
+
+/// Shared parallel carrier execution loop used by both [`drive_parallel_task_with_leaf`] and
+/// [`run_parallel_bounce`] (Invariant 15).
+fn drive_parallel_loop(
+    world: &Arc<DomainWorld>,
+    carrier_id: CarrierId,
+    task: &mut CarrierTask,
+    fuel: &mut FuelCell,
+    spill: &mut Vec<u64>,
+    mut pending_leaf: Option<PendingLeaf>,
+) -> ContextExit {
+    let has_tier = world.runtime.parallel_tier().is_some();
+    loop {
+        if let Some(leaf) = pending_leaf.take() {
+            if let Some(tier) = world.runtime.parallel_tier() {
+                let mut call = crate::parallel::EmittedCall::new(
+                    crate::parallel::EmittedTarget::Region {
+                        module: leaf.module,
+                        func: leaf.entry_func,
+                    },
+                    &leaf.entry_args,
+                    world,
+                    carrier_id,
+                    task.ctx,
+                    task.kind,
+                    task.thread_slot.map(u32::from),
+                    task.durable_slot,
+                    task.tls,
+                    fuel,
+                    leaf.paged,
+                    spill,
+                );
+                let res = (tier.run)(&mut call);
+                if let Some(addr) = call.fault {
+                    world.record_fault_addr(addr);
+                }
+                match res {
+                    Ok(()) => return ContextExit::Returned(call.results),
+                    Err(Trap::Exit(code)) => {
+                        let exit = ContextExit::Exited(code);
+                        world.ctl.end(exit.clone());
+                        return exit;
+                    }
+                    Err(t) => {
+                        let exit = world
+                            .domain
+                            .terminal_exit()
+                            .unwrap_or(ContextExit::Trapped(t));
+                        world.ctl.end(exit.clone());
+                        return exit;
+                    }
+                }
+            }
+        }
+        match step_carrier_once(world, carrier_id, task, fuel, true, has_tier, None) {
             CarrierPause::Finished(exit) => break exit,
             CarrierPause::Yielded => {
+                #[cfg(not(target_family = "wasm"))]
                 std::thread::yield_now();
             }
             CarrierPause::Paused => {
-                world.refund_fuel(&mut fuel);
+                world.refund_fuel(fuel);
                 if !world.domain.wait_while_paused() {
                     let fallback = if world.domain.poll_flags().contains(PollFlags::KILL) {
                         Trap::Killed
@@ -3882,7 +4295,7 @@ fn drive_parallel_task(
                 if world.domain.poll_flags().contains(PollFlags::FREEZE) {
                     let _ = world.trigger_window_freeze();
                 }
-                if !world.draw_fuel(&mut fuel) && world.metered {
+                if !world.draw_fuel(fuel) && world.metered {
                     let exit = ContextExit::Trapped(Trap::OutOfFuel);
                     world.ctl.end(exit.clone());
                     break exit;
@@ -3892,29 +4305,28 @@ fn drive_parallel_task(
                 key,
                 slot,
                 deadline,
-                timeout_ns: _,
+                timeout_ns,
                 kind,
             } => {
                 // Refund unburned Carrier fuel while blocked so sibling Carriers aren't starved.
-                world.refund_fuel(&mut fuel);
-                let reason = match deadline {
-                    Some(dl) => {
-                        let now = Instant::now();
-                        let rem = dl.saturating_duration_since(now);
-                        match slot.wait_timeout_blocking(rem) {
-                            Some(r) => r,
-                            None => {
-                                if world.waits.cancel(key, task.ctx, WakeReason::Timeout) {
-                                    WakeReason::Timeout
-                                } else {
-                                    slot.poll().unwrap_or(WakeReason::Timeout)
-                                }
+                world.refund_fuel(fuel);
+                let timed: Option<Duration> = deadline
+                    .map(|dl| world.runtime.deadline_remaining(dl))
+                    .or_else(|| timeout_ns.map(Duration::from_nanos));
+                let reason = match timed {
+                    Some(rem) => match world.runtime.wait_slot_timeout(&slot, rem) {
+                        Some(r) => r,
+                        None => {
+                            if world.waits.cancel(key, task.ctx, WakeReason::Timeout) {
+                                WakeReason::Timeout
+                            } else {
+                                slot.poll().unwrap_or(WakeReason::Timeout)
                             }
                         }
-                    }
+                    },
                     None => match world.wait_slot_untimed(&slot) {
                         Ok(r) => r,
-                        Err(t) => return (ContextExit::Trapped(t), task.tls),
+                        Err(t) => return ContextExit::Trapped(t),
                     },
                 };
                 if matches!(reason, WakeReason::Paused) {
@@ -3932,14 +4344,14 @@ fn drive_parallel_task(
                             .terminal_exit()
                             .unwrap_or(ContextExit::Trapped(fallback));
                     }
-                    if !world.draw_fuel(&mut fuel) && world.metered {
+                    if !world.draw_fuel(fuel) && world.metered {
                         let exit = ContextExit::Trapped(Trap::OutOfFuel);
                         world.ctl.end(exit.clone());
                         break exit;
                     }
                     continue;
                 }
-                if !world.draw_fuel(&mut fuel) && world.metered {
+                if !world.draw_fuel(fuel) && world.metered {
                     let exit = ContextExit::Trapped(Trap::OutOfFuel);
                     world.ctl.end(exit.clone());
                     break exit;
@@ -3965,9 +4377,6 @@ fn drive_parallel_task(
                         if matches!(reason, WakeReason::Freeze) {
                             let _ = world.trigger_window_freeze();
                         }
-                        // Already rewound to re-execute cleanly on wake. Only treat `Revoked` as
-                        // fatal when *our own* domain ended (a remote live-offer server dying wakes
-                        // us with `Revoked` so re-execution observes `-EPIPE` cleanly!).
                         let pf = world.domain.poll_flags();
                         if matches!(reason, WakeReason::Revoked)
                             && (pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL))
@@ -3994,11 +4403,11 @@ fn drive_parallel_task(
                             }
                         }
                         WakeReason::Interrupted => {
-                            if let Some(pause) = handle_cap_interrupted(world, &mut task) {
+                            if let Some(pause) = handle_cap_interrupted(world, task) {
                                 match pause {
                                     CarrierPause::Finished(exit) => break exit,
                                     CarrierPause::Paused => {
-                                        world.refund_fuel(&mut fuel);
+                                        world.refund_fuel(fuel);
                                         if !world.domain.wait_while_paused() {
                                             let fallback = if world
                                                 .domain
@@ -4014,7 +4423,7 @@ fn drive_parallel_task(
                                                 .terminal_exit()
                                                 .unwrap_or(ContextExit::Trapped(fallback));
                                         }
-                                        if !world.draw_fuel(&mut fuel) && world.metered {
+                                        if !world.draw_fuel(fuel) && world.metered {
                                             let exit = ContextExit::Trapped(Trap::OutOfFuel);
                                             world.ctl.end(exit.clone());
                                             break exit;
@@ -4075,22 +4484,127 @@ fn drive_parallel_task(
                     }
                 }
             }
-            CarrierPause::SpawnCoop { .. }
-            | CarrierPause::TierUp { .. }
-            | CarrierPause::JitInvoke { .. }
-            | CarrierPause::ExecCommitted { .. } => {
-                unreachable!("parallel carrier never surfaces coop yields")
+            CarrierPause::TierUp {
+                module,
+                func,
+                argv,
+                mapped: _,
+                memory: _,
+            } => {
+                let Some(tier) = world.runtime.parallel_tier() else {
+                    break ContextExit::Trapped(Trap::Malformed);
+                };
+                let paged = task.exec.tierup_page_checked();
+                let mut call = crate::parallel::EmittedCall::new(
+                    crate::parallel::EmittedTarget::Region { module, func },
+                    &argv,
+                    world,
+                    carrier_id,
+                    task.ctx,
+                    task.kind,
+                    task.thread_slot.map(u32::from),
+                    task.durable_slot,
+                    task.tls,
+                    fuel,
+                    paged,
+                    spill,
+                );
+                let res = (tier.run)(&mut call);
+                if let Some(addr) = call.fault {
+                    world.record_fault_addr(addr);
+                }
+                match res {
+                    Ok(()) => {
+                        task.exec.deliver_results(&call.results);
+                        task.exec.emitted_returned(module, func, call.work);
+                    }
+                    Err(Trap::Exit(code)) => {
+                        let exit = ContextExit::Exited(code);
+                        world.ctl.end(exit.clone());
+                        break exit;
+                    }
+                    Err(t) => {
+                        let exit = world
+                            .domain
+                            .terminal_exit()
+                            .unwrap_or(ContextExit::Trapped(t));
+                        world.ctl.end(exit.clone());
+                        break exit;
+                    }
+                }
+            }
+            CarrierPause::JitInvoke {
+                unit_id,
+                wasm,
+                argv,
+                params,
+                results,
+                mapped: _,
+                memory: _,
+            } => {
+                let Some(tier) = world.runtime.parallel_tier() else {
+                    break ContextExit::Trapped(Trap::Malformed);
+                };
+                let paged = task.exec.tierup_page_checked();
+                let mut call = crate::parallel::EmittedCall::new(
+                    crate::parallel::EmittedTarget::Unit {
+                        code: unit_id as i32,
+                        wasm: &wasm,
+                        params: &params,
+                        results: &results,
+                    },
+                    &argv,
+                    world,
+                    carrier_id,
+                    task.ctx,
+                    task.kind,
+                    task.thread_slot.map(u32::from),
+                    task.durable_slot,
+                    task.tls,
+                    fuel,
+                    paged,
+                    spill,
+                );
+                let res = (tier.run)(&mut call);
+                if let Some(addr) = call.fault {
+                    world.record_fault_addr(addr);
+                }
+                match res {
+                    Ok(()) => {
+                        task.exec.deliver_results(&call.results);
+                    }
+                    Err(Trap::Exit(code)) => {
+                        let exit = ContextExit::Exited(code);
+                        world.ctl.end(exit.clone());
+                        break exit;
+                    }
+                    Err(t) => {
+                        let exit = world
+                            .domain
+                            .terminal_exit()
+                            .unwrap_or(ContextExit::Trapped(t));
+                        world.ctl.end(exit.clone());
+                        break exit;
+                    }
+                }
+            }
+            CarrierPause::ExecCommitted {
+                entry_func,
+                entry_args,
+            } => {
+                pending_leaf = attach_parallel_tierup(
+                    world,
+                    &mut task.exec,
+                    Some((entry_func, entry_args)),
+                    false,
+                    false,
+                );
+            }
+            CarrierPause::SpawnCoop { .. } => {
+                unreachable!("parallel carrier never surfaces SpawnCoop")
             }
         }
-    };
-    world.refund_fuel(&mut fuel);
-    // Release the D66 lane *before* `finish_thread` publishes `rec.exit = Some(...)` so a joiner
-    // waking from `thread.join` can immediately re-spawn under an exact lane ceiling (#3214).
-    drop(lane_guard);
-    if let Some(slot) = task.thread_slot {
-        world.finish_thread(task.ctx, slot, exit.clone());
     }
-    (exit, task.tls)
 }
 
 struct PendingLeaf {
@@ -4211,10 +4725,9 @@ fn drive_cooperative_ex(
         while i < parked.len() {
             #[allow(unused_mut)]
             let mut ready_reason = parked[i].slot.poll();
-            #[cfg(not(target_family = "wasm"))]
             if ready_reason.is_none() {
                 if let Some(dl) = parked[i].deadline {
-                    if Instant::now() >= dl {
+                    if runtime.deadline_expired(dl) {
                         let p = &parked[i];
                         if runtime
                             .waits
@@ -4425,9 +4938,9 @@ fn drive_cooperative_ex(
             {
                 let earliest = parked.iter().filter_map(|p| p.deadline).min();
                 if let Some(dl) = earliest {
-                    let now = Instant::now();
-                    if dl > now {
-                        runtime.wait_doorbell_timeout(epoch, dl - now);
+                    let rem = runtime.deadline_remaining(dl);
+                    if !rem.is_zero() {
+                        runtime.wait_doorbell_timeout(epoch, rem);
                     }
                     continue;
                 }
@@ -4856,10 +5369,10 @@ pub(crate) fn resume_inline_bytecode(
                         if let Some(busy) = single_busy {
                             busy.store(false, Ordering::Release);
                         }
-                        #[cfg(not(target_family = "wasm"))]
                         let reason = if timeout_ns > 0 {
-                            match slot
-                                .wait_timeout_blocking(Duration::from_nanos(timeout_ns as u64))
+                            match target_world
+                                .runtime
+                                .wait_slot_timeout(&slot, Duration::from_nanos(timeout_ns as u64))
                             {
                                 Some(r) => r,
                                 None => {
@@ -4877,8 +5390,6 @@ pub(crate) fn resume_inline_bytecode(
                         } else {
                             slot.wait_blocking()
                         };
-                        #[cfg(target_family = "wasm")]
-                        let reason = slot.wait_blocking();
 
                         if let Some(busy) = single_busy {
                             while busy
@@ -5146,24 +5657,46 @@ pub(crate) fn spawn_child_domain(
                             is_child_spawn: true,
                         });
                 }
-                #[cfg(not(target_family = "wasm"))]
                 RunMode::Parallel => {
                     let carrier_guard = parent.enter_spawned_carrier();
-                    let jh = std::thread::spawn(move || {
+                    let child_for_err = Arc::clone(&child);
+                    let win_id = child.foreign_window_id();
+                    match parent.runtime.spawn_carrier(win_id, move || {
                         let _carrier = carrier_guard;
+                        let mut child_exec = child_exec;
+                        let leaf = attach_parallel_tierup(
+                            &child,
+                            &mut child_exec,
+                            Some((entry_func, entry_args)),
+                            false,
+                            true,
+                        );
                         let task = CarrierTask::new_root(&child, child_exec);
-                        let (exit, _) = drive_parallel_task(&child, CarrierId(0), task, lane_guard);
+                        let (exit, _) = drive_parallel_task_with_leaf(
+                            &child,
+                            CarrierId(0),
+                            task,
+                            lane_guard,
+                            leaf,
+                        );
                         child.complete_child_root(exit);
                         if child.domain.terminal_exit().is_some() {
                             child.join_all_os_threads();
                             child.clear_fibers();
                         }
-                    });
-                    parent
-                        .os_threads
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(jh);
+                    }) {
+                        Ok(jh) => {
+                            parent
+                                .os_threads
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(jh);
+                        }
+                        Err(()) => {
+                            child_for_err
+                                .complete_child_root(ContextExit::Trapped(Trap::ThreadFault));
+                        }
+                    }
                 }
             }
         }
@@ -5190,7 +5723,7 @@ pub(crate) fn spawn_child_domain(
                 .os_threads
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(jh);
+                .push(crate::parallel::CarrierJoinHandle::Os(jh));
         }
     }
 }
@@ -5231,7 +5764,9 @@ pub(crate) fn spawn_process_domain(
                 let _lane = lane_guard;
                 let _ = crate::cranelift::run_cranelift_entry(&child, entry_func, &entry_args);
             });
-            parent.runtime.push_process_thread(jh);
+            parent
+                .runtime
+                .push_process_thread(crate::parallel::CarrierJoinHandle::Os(jh));
         }
     }
 }
@@ -5272,17 +5807,27 @@ fn spawn_bytecode_domain_inner(
                     is_child_spawn: false,
                 });
         }
-        #[cfg(not(target_family = "wasm"))]
         RunMode::Parallel => {
             let carrier_guard = parent.enter_spawned_carrier();
-            let jh = std::thread::spawn(move || {
+            let child_for_err = Arc::clone(&child);
+            let win_id = child.foreign_window_id();
+            match parent.runtime.spawn_carrier(win_id, move || {
                 let _carrier = carrier_guard;
+                let mut child_exec = child_exec;
+                let leaf = attach_parallel_tierup(&child, &mut child_exec, entry, false, false);
                 let task = CarrierTask::new_root_with_tls(&child, child_exec, parent_tls);
-                let (exit, _) = drive_parallel_task(&child, CarrierId(0), task, lane_guard);
+                let (exit, _) =
+                    drive_parallel_task_with_leaf(&child, CarrierId(0), task, lane_guard, leaf);
                 child.finish_domain(exit);
                 child.join_all_os_threads();
-            });
-            parent.runtime.push_process_thread(jh);
+            }) {
+                Ok(jh) => {
+                    parent.runtime.push_process_thread(jh);
+                }
+                Err(()) => {
+                    child_for_err.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+                }
+            }
         }
     }
 }
@@ -5429,10 +5974,17 @@ pub fn run_entry(engine: Engine, entry_func: u32, args: &[i64], cfg: RunConfig) 
                     world.clear_fibers();
                     exit
                 }
-                #[cfg(not(target_family = "wasm"))]
                 RunMode::Parallel => {
+                    let mut root_task = root_task;
+                    let leaf = attach_parallel_tierup(
+                        &world,
+                        &mut root_task.exec,
+                        Some((entry_func, args.to_vec())),
+                        true,
+                        false,
+                    );
                     let (root_exit, root_tls) =
-                        drive_parallel_task(&world, CarrierId(0), root_task, None);
+                        drive_parallel_task_with_leaf(&world, CarrierId(0), root_task, None, leaf);
                     if crate::durable::is_window_unwinding(&world) {
                         world
                             .waits
@@ -6087,15 +6639,19 @@ pub(crate) fn run_thawed_entry(
                 let task = CarrierTask::new_thread(tctx, tslot, Some(t.durable_slot), texec, t.tls);
                 match mode {
                     RunMode::Cooperative => coop_extra_tasks.push(task),
-                    #[cfg(not(target_family = "wasm"))]
                     RunMode::Parallel => {
                         let w = Arc::clone(&world);
                         let carrier_guard = world.enter_spawned_carrier();
                         let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
-                        let jh = std::thread::spawn(move || {
-                            let _carrier = carrier_guard;
-                            let _ = drive_parallel_task(&w, cid, task, None);
-                        });
+                        let jh = world
+                            .runtime
+                            .spawn_carrier(world.foreign_window_id(), move || {
+                                let _carrier = carrier_guard;
+                                let _ = drive_parallel_task(&w, cid, task, None);
+                            })
+                            .map_err(|()| {
+                                RuntimeSnapshotError::Malformed("failed to spawn thawed carrier")
+                            })?;
                         world
                             .os_threads
                             .lock()
@@ -6132,7 +6688,7 @@ pub(crate) fn run_thawed_entry(
                     .os_threads
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(jh);
+                    .push(crate::parallel::CarrierJoinHandle::Os(jh));
             }
         }
     }
@@ -6153,7 +6709,6 @@ pub(crate) fn run_thawed_entry(
                     world.clear_fibers();
                     exit
                 }
-                #[cfg(not(target_family = "wasm"))]
                 RunMode::Parallel => {
                     let (root_exit, root_tls) =
                         drive_parallel_task(&world, CarrierId(0), root_task, None);
@@ -6304,7 +6859,6 @@ impl DomainSession {
                     RunMode::Cooperative => {
                         drive_cooperative_ex(&self.world, task, Vec::new(), false)
                     }
-                    #[cfg(not(target_family = "wasm"))]
                     RunMode::Parallel => {
                         let (exit, _) = drive_parallel_task(&self.world, CarrierId(0), task, None);
                         if exit.is_domain_terminal() {
@@ -7091,33 +7645,7 @@ impl CoopPump {
                 return Err(Trap::CapFault);
             };
 
-        let bounce_exec = {
-            let img = world.image();
-            let code = img.code();
-            if let Some(fn_table) = world.bytecode_fn_table() {
-                let slot = target & ((fn_table.len().saturating_sub(1)) as u32);
-                let (unit_code, unit_id, func_idx) =
-                    fn_table.resolve_slot(slot).ok_or(Trap::IndirectCallType)?;
-                let f = unit_code
-                    .funcs
-                    .get(func_idx as usize)
-                    .ok_or(Trap::IndirectCallType)?;
-                let nparams = f.num_params as usize;
-                let args = io.get(..nparams).ok_or(Trap::CapFault)?;
-                if unit_id == 0 {
-                    ExecState::new_entry(code, func_idx, args)?
-                } else {
-                    ExecState::new_unit_entry(unit_code, unit_id, func_idx, args)?
-                }
-            } else {
-                let mask = (code.funcs.len().next_power_of_two().saturating_sub(1)) as u32;
-                let idx = target & mask;
-                let f = code.funcs.get(idx as usize).ok_or(Trap::IndirectCallType)?;
-                let nparams = f.num_params as usize;
-                let args = io.get(..nparams).ok_or(Trap::CapFault)?;
-                ExecState::new_entry(code, idx, args)?
-            }
-        };
+        let bounce_exec = resolve_bounce_exec(&world, target, io)?;
 
         let mut bounce_task = CarrierTask {
             ctx,

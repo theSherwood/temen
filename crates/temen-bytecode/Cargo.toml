@@ -11,6 +11,10 @@ publish = false
 # Compiles verified `temen_ir::Module` into flat register-window ops and steps contexts against
 # `temen-mem` + `temen-mask` + a Carrier-owned `FuelCell`, returning `temen_kernel::Step`.
 
+[features]
+# Opt-in per-function call profiler (tier-up break-even measurement). Never enabled in shipped builds.
+callprof = []
+
 [dependencies]
 temen-ir.workspace = true
 temen-mask.workspace = true

@@ -134,17 +134,34 @@ fn detached_card_spawns_over_a_premapped_region() {
 #[test]
 fn inst_card_sums_eight_copies_of_itself() {
     let src = card_src("\n  inst: {");
-    let m = std::sync::Arc::new(
-        temen_text::parse_module(&src).unwrap_or_else(|e| panic!("parse: {e:?}")),
-    );
-    let mut host = temen_interp::Host::new();
-    host.set_self_module(&m);
-    let inst = host.grant_instantiator();
-    let budget = host.grant_budget(-1, 1 << 20, -1); // the page's `minter`
-    host.grant_child_image();
-    let mut fuel = 50_000_000u64;
-    let args = [inst, budget].map(temen_interp::Value::I32);
-    let r = temen_interp::bytecode::compile_and_run_with_host(&m, 0, &args, &mut fuel, &mut host)
-        .expect("the bytecode engine runs the card");
-    assert_eq!(r, Ok(vec![temen_interp::Value::I64(40)]));
+    let m = temen_text::parse_module(&src).unwrap_or_else(|e| panic!("parse: {e:?}"));
+    let eng = temen_runtime::compile_bytecode(&m).expect("compile inst card");
+    let child_mod = temen_ir::child_image(&m)
+        .expect("inst card exports _child")
+        .expect("build child image");
+    let child_eng = temen_runtime::compile_bytecode(&child_mod).expect("compile child image");
+    let inst = temen_ir::handles::pack(0, 1);
+    let budget = temen_ir::handles::pack(1, 1);
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = 50_000_000;
+    cfg.mode = temen_runtime::RunMode::Cooperative;
+    cfg.initial_grants = vec![
+        temen_runtime::InitialGrant {
+            name: "instantiator".to_string(),
+            kind: temen_runtime::GrantKind::Instantiator,
+        },
+        temen_runtime::InitialGrant {
+            name: "budget".to_string(),
+            kind: temen_runtime::GrantKind::BudgetLimits(temen_kernel::Limits {
+                mem: 1 << 20,
+                ..temen_kernel::Limits::default()
+            }),
+        },
+        temen_runtime::InitialGrant {
+            name: "child".to_string(),
+            kind: temen_runtime::GrantKind::Module(child_eng),
+        },
+    ];
+    let out = temen_runtime::run(eng, 0, &[i64::from(inst), i64::from(budget)], cfg);
+    assert_eq!(out.exit, temen_kernel::ContextExit::Returned(vec![40]));
 }

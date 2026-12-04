@@ -100,24 +100,35 @@ async function main() {
   // fixtures.
   try {
     const t0 = performance.now();
+    const x2El = document.getElementById('x2');
+    const step = (label) => { if (x2El) x2El.textContent = `x2: running ${label}...`; };
+    step('threads');
     const th = await runPath('/corpus/threads.temenc');
+    step('threads_jit_install');
     const jt = await runPath('/corpus/threads_jit_install.temenc', { jit: true });
+    step('threads_io');
     const io = await runPath('/corpus/threads_io.temenc', { io: true });
     const out = readParStdout(io.eng);
+    step('threads_onramp');
     const r = await runPath('/corpus/threads_onramp.temenc', { onramp: true });
     const ob = readParStdoutBytes(r.eng);
+    step('threads_fibers');
     const fb = await runPath('/corpus/threads_fibers.temenc');
+    step('threads_child_trap');
     const ct = await runPath('/corpus/threads_child_trap.temenc').then(() => 'no trap', (e) => e.message);
     const letters = new TextDecoder().decode(ob.slice(0, 4)).split('').sort().join('');
     const total = ob.length === 12 ? new DataView(ob.buffer).getBigInt64(4, true) : null;
     const fibers = [];
     for (const [name, want] of [['fiber_park_futex', 331100n], ['fiber_park_then_migrate', 3110n],
       ['fiber_park_not_equal', 30101n], ['fiber_park_timed_wait', 30102n], ['fiber_park_poll_loop', 2n]]) {
+      step(name);
       const got = await runPath(`/corpus/${name}.temenc`).then((v) => v.value, (e) => e.message);
       fibers.push({ name, got, ok: got === want, want });
     }
+    step('join_a_forever_waiter');
     const dl = await runPath('/corpus/join_a_forever_waiter.temenc').then(() => 'no trap', (e) => e.message);
     // #2219: the live caller spawns func 1's child image, granted as the run's unit.
+    step('live_caller');
     const sv = await runPath('/corpus/live_caller.temenc', { inst: true, unitPath: '/corpus/live_caller_child.temenc', winSize: 1 << 17, minter: 1 << 20 });
     // #1414 B6-3: each thread runs its task's tier-ups on its own Worker — the `tierup` kernel's 8
     // workers each run their entry there, which calls the leaf in emitted code (#2608: the entry's
@@ -125,37 +136,49 @@ async function main() {
     // emitted leaf). Then a root that returns while its thread counts forever in an emitted leaf:
     // the run's end stops the emitted code, so the run returns. The regions are the coop driver's
     // emit (B6-3b-4).
+    step('threads_tierup');
     const tu = await runPath('/corpus/threads_tierup.temenc', emit);
+    step('root_leaves_a_spinner');
     const sp = await runPath('/corpus/root_leaves_a_spinner.temenc', emit);
     // #1414 ED-1: a thread whose entry is eligible runs it whole on its Worker's emitted tier, and
     // its results end the thread: each of the 8 counters' entries is one region.
+    step('threads_entry_tierup');
     const te = await runPath('/corpus/threads_entry_tierup.temenc', emit);
     // #2608: the entries contend on hardware atomics — an add, a cmpxchg loop, and a spinlock over a
     // plain counter, 8 × 50000 each — and lose no update: 1200000.
+    step('threads_atomics_tierup');
     const ta = await runPath('/corpus/threads_atomics_tierup.temenc', emit);
     // #2443: a fork-join whose spawner runs emitted. Its spawns, its wait for the first thread's
     // done flag and its joins each stop its task from inside a bounce, as each thread's notify
     // does: the spawner's call and the 4 threads' entries are 5 regions.
+    step('fork_join_in_a_call');
     const fj = await runPath('/corpus/fork_join_in_a_call.temenc', emit);
     // #1414 B6-3b-4b: paged regions. An on-ramp guest protects a page read-only, and each of its 5
     // tasks reads it through the emitted leaf, checked against its thread's page-state table; the
     // twin's leaf stores there and traps. The run reports where, as it does interpreted (#2275).
     const paged = { onramp: true, ...emit };
+    step('threads_paged');
     const pg = await runPath('/corpus/threads_paged.temenc', paged);
     const faulted = (e) => ({ why: e.message, at: e.faultAddr });
+    step('threads_paged_trap (emitted)');
     const pgt = await runPath('/corpus/threads_paged_trap.temenc', paged).then(() => ({ why: 'no trap' }), faulted);
+    step('threads_paged_trap (interp)');
     const pgi = await runPath('/corpus/threads_paged_trap.temenc', { onramp: true }).then(() => ({ why: 'no trap' }), faulted);
     // #1414 B6-3b: §22 units on emitted wasm, each invoke on its own thread's Worker — the host's
     // unit (i32 and f64 signatures: the Worker marshals the args' slot bits to JS Numbers), units the
     // guest compiles itself through the shared Mutex<Host> powerbox (concurrent compiles serialize on
     // the lock), and a B2 dispatcher whose `call.dyn` lands in the unit its thread installed, through
     // its Worker's copy of the run's dispatch table.
+    step('threads_jit_invoke (i32)');
     const jc32 = await runPath('/corpus/threads_jit_invoke.temenc', { jitCodegen: true, jitService: 0 });
+    step('threads_jit_invoke (f64)');
     const jc64 = await runPath('/corpus/threads_jit_invoke_f64.temenc', { jitCodegen: true, jitService: 1 });
     const rtUnit = await fetchBytes('/corpus/jit_rt_unit.temenc');
     const rtBlobs = [{ off: 0x6000, bytes: rtUnit }];
+    step('jit_rt');
     const jr = await runPath('/corpus/jit_rt.temenc', { jitRuntime: true, jitRuntimeCodegen: true, jitBlobs: rtBlobs });
     const b2Blobs = [...rtBlobs, { off: 0x7000, bytes: await fetchBytes('/corpus/jit_b2_unit.temenc') }];
+    step('jit_b2');
     const jb = await runPath('/corpus/jit_b2.temenc', { jitRuntime: true, jitRuntimeCodegen: true, jitBlobs: b2Blobs });
     const ms = (performance.now() - t0).toFixed(0);
     const ok = th.value === 4000n && jt.value === 1136n && io.value === 8n && out === 'tick\n'.repeat(8) &&

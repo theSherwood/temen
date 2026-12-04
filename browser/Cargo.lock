@@ -300,7 +300,6 @@ dependencies = [
  "temen-encode",
  "temen-fs",
  "temen-gpu",
- "temen-interp",
  "temen-ir",
  "temen-kernel",
  "temen-leng",

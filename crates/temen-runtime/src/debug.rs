@@ -14,8 +14,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-#[cfg(not(target_family = "wasm"))]
-use std::time::{Duration, Instant};
 
 pub use temen_bytecode::debug::{
     bind_line, bind_line_with_line, func_name, inspect_mem_access, inspect_mem_event,
@@ -1847,10 +1845,9 @@ impl RuntimeDebugSession {
         while i < self.parked.len() {
             #[allow(unused_mut)]
             let mut ready_reason = self.parked[i].slot.poll();
-            #[cfg(not(target_family = "wasm"))]
             if ready_reason.is_none() {
                 if let Some(dl) = self.parked[i].deadline {
-                    if Instant::now() >= dl {
+                    if self.root_world.runtime.deadline_expired(dl) {
                         let p = &self.parked[i];
                         if self
                             .root_world
@@ -2364,11 +2361,8 @@ impl RuntimeDebugSession {
                     self.maybe_checkpoint();
                     return DebugStop::Step;
                 }
-                #[cfg(not(target_family = "wasm"))]
-                let deadline = (timeout_ns > 0)
-                    .then(|| Instant::now() + Duration::from_nanos(timeout_ns as u64));
-                #[cfg(target_family = "wasm")]
-                let deadline = (timeout_ns > 0).then_some(timeout_ns as u64);
+                let deadline =
+                    (timeout_ns > 0).then(|| task.world.runtime.deadline_after(timeout_ns as u64));
 
                 let spec = WaiterSpec {
                     domain: task.world.domain.id,
@@ -3051,10 +3045,7 @@ impl RuntimeDebugSession {
                             kind: task.kind,
                             interruptible,
                         };
-                        #[cfg(not(target_family = "wasm"))]
-                        let deadline = dl_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
-                        #[cfg(target_family = "wasm")]
-                        let deadline = dl_ns;
+                        let deadline = dl_ns.map(|ns| task.world.runtime.deadline_after(ns));
                         match task.world.waits.register_object_checked(
                             key,
                             spec,
@@ -3101,10 +3092,7 @@ impl RuntimeDebugSession {
                     kind: task.kind,
                     interruptible,
                 };
-                #[cfg(not(target_family = "wasm"))]
-                let deadline = dl_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
-                #[cfg(target_family = "wasm")]
-                let deadline = dl_ns;
+                let deadline = dl_ns.map(|ns| task.world.runtime.deadline_after(ns));
                 match task.world.waits.register_object_checked(
                     key,
                     spec,

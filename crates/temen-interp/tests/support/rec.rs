@@ -32,14 +32,9 @@ pub fn grant(p: &str, at: u64, name_at: u64, name_len: usize, handle: &str) -> S
 /// empty: a child image keeps every import of its program, and binds them strictly, so a spawn
 /// leaves out on purpose one its child never calls.
 pub fn empty_grant(at: u64, name_at: u64, name: &str) -> String {
-    let rec = [
-        name_at as u32,
-        name.len() as u32,
-        temen_interp::GRANT_EMPTY,
-        0,
-    ]
-    .map(u32::to_le_bytes)
-    .concat();
+    let rec = [name_at as u32, name.len() as u32, temen_ir::GRANT_EMPTY, 0]
+        .map(u32::to_le_bytes)
+        .concat();
     format!(
         "data {name_at} \"{name}\"\ndata {at} \"{}\"\n",
         escape(&rec)

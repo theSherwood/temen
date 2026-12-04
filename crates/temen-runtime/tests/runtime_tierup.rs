@@ -815,3 +815,412 @@ block 0 () {
         ),
     }
 }
+
+fn test_parallel_platform() -> temen_runtime::ParallelPlatform {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    fn clock_ns() -> u64 {
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        let origin = ORIGIN.get_or_init(Instant::now);
+        origin.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+    temen_runtime::ParallelPlatform {
+        spawn: |start, _window| {
+            std::thread::Builder::new()
+                .spawn(start)
+                .map(|_| ())
+                .map_err(|_| ())
+        },
+        now_ns: clock_ns,
+    }
+}
+
+#[test]
+fn parallel_run_inline_custom_platform_threads_and_workers() {
+    let self_tid = temen_ir::CAP_SELF_TYPE_ID;
+    let m = parse(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  v0 = i64.const 10
+  v1 = i64.const 20
+  t1 = thread.spawn 1 v0 v1
+  v2 = i64.const 30
+  v3 = i64.const 40
+  t2 = thread.spawn 1 v2 v3
+  s1, r1 = thread.join t1
+  s2, r2 = thread.join t2
+  vh = i32.const 0
+  vw = call.cap {self_tid} 19 () -> (i64) vh ()
+  vsum1 = i64.add r1 r2
+  vsum = i64.add vsum1 vw
+  return vsum
+}}
+}}
+func (i64, i64) -> (i64) {{
+block 0 (va: i64, vb: i64) {{
+  vc = i64.add va vb
+  return vc
+}}
+}}
+"#
+    ));
+    let cfg = RunConfig {
+        parallel_platform: Some(test_parallel_platform()),
+        workers: Some(7),
+        ..RunConfig::default()
+    };
+    let mut run =
+        temen_runtime::ParallelRun::new(compile_bytecode(&m).expect("compile"), 0, &[], cfg, false)
+            .expect("ParallelRun");
+    match run.step() {
+        temen_runtime::ParallelStep::Done(out) => {
+            assert_eq!(out.exit, ContextExit::Returned(vec![107]));
+        }
+        _ => panic!("expected Done"),
+    }
+}
+
+#[test]
+fn parallel_run_pump_cap_park_stdin_and_idle() {
+    let h_cap = temen_ir::handles::pack(0, 1);
+    let h_in = temen_ir::handles::pack(1, 1);
+    let hp_tid = temen_ir::cap_id::HOST_PROC;
+    let m = parse(&format!(
+        r#"
+memory 16
+func () -> (i64) {{
+block 0 () {{
+  vh_cap = i32.const {h_cap}
+  varg = i64.const 100
+  vc = call.cap {hp_tid} 0 (i64) -> (i64) vh_cap (varg)
+  vh_in = i32.const {h_in}
+  vbuf = i64.const 20000
+  vlen = i64.const 4
+  vn = call.cap 0 0 (i64, i64) -> (i64) vh_in (vbuf, vlen)
+  vword = i64.load vbuf
+  vmask = i64.const 255
+  vbyte = i64.and vword vmask
+  vsum1 = i64.add vc vn
+  vsum = i64.add vsum1 vbyte
+  return vsum
+}}
+}}
+"#
+    ));
+    let pb = temen_runtime::StdPowerbox::new(Vec::new());
+    pb.set_stdin_blocking(true);
+    let hub = temen_runtime::DeclaredCapHub::new();
+    let door = Arc::new(temen_runtime::RunDoor::new());
+    let mut router = temen_runtime::CapRouter::new();
+    router.route_handle(temen_ir::cap_id::HOST_PROC, 100, hub.handler("ask"));
+    router.route_type(
+        temen_ir::cap_id::STREAM,
+        Arc::clone(&pb) as Arc<dyn temen_runtime::CapHandler>,
+    );
+    let cfg = RunConfig {
+        caps: Arc::new(router),
+        initial_grants: vec![
+            InitialGrant {
+                name: "ask".to_string(),
+                kind: GrantKind::Host {
+                    type_id: temen_ir::cap_id::HOST_PROC,
+                    inner_handle: 100,
+                },
+            },
+            InitialGrant {
+                name: "stdin".to_string(),
+                kind: GrantKind::Host {
+                    type_id: temen_ir::cap_id::STREAM,
+                    inner_handle: temen_runtime::STD_HANDLE_STDIN,
+                },
+            },
+        ],
+        declared_caps: Some(Arc::clone(&hub)),
+        parallel_platform: Some(test_parallel_platform()),
+        run_door: Some(Arc::clone(&door)),
+        ..RunConfig::default()
+    };
+    let mut run =
+        temen_runtime::ParallelRun::new(compile_bytecode(&m).expect("compile"), 0, &[], cfg, true)
+            .expect("ParallelRun");
+
+    let mut answered = false;
+    let mut fed = false;
+    let out = loop {
+        match run.step() {
+            temen_runtime::ParallelStep::CapPark { id } => {
+                let req = hub.get(id).expect("pending req");
+                assert_eq!(req.name, "ask");
+                assert_eq!(req.args, vec![100]);
+                assert!(hub.provide_cap(id, 500, Some(run.waits())));
+                answered = true;
+            }
+            temen_runtime::ParallelStep::Idle => {
+                assert!(answered, "should answer cap before idling on stdin");
+                if !fed {
+                    pb.provide_stdin(b"A", Some(run.waits()));
+                    pb.end_stdin(Some(run.waits()));
+                    assert!(door.wake());
+                    fed = true;
+                }
+                run.wait();
+            }
+            temen_runtime::ParallelStep::Paused => {}
+            temen_runtime::ParallelStep::Done(out) => break out,
+        }
+    };
+    assert!(answered && fed);
+    // 500 (cap) + 1 (stdin bytes read) + 65 ('A') = 566
+    assert_eq!(out.exit, ContextExit::Returned(vec![566]));
+}
+
+#[test]
+fn parallel_run_door_stop_terminates_emitted_call() {
+    let m = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 1
+  vr = call 1(v0)
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  return vx
+}
+}
+"#,
+    );
+    let door = Arc::new(temen_runtime::RunDoor::new());
+    let started = Arc::new(AtomicBool::new(false));
+    let started_cb = Arc::clone(&started);
+    let tier = temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root: ProgramEmit {
+                eligible: Arc::from([false, true]),
+                page_checked: false,
+                hot: Hotness {
+                    per_call: 0,
+                    window: 0,
+                },
+            },
+            leaf: None,
+            modules: None,
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            started_cb.store(true, Ordering::Release);
+            while call.end.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            Err(temen_kernel::Trap::OutOfFuel)
+        }),
+    };
+    let door_bg = Arc::clone(&door);
+    let started_bg = Arc::clone(&started);
+    let stopper = std::thread::spawn(move || {
+        while !started_bg.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        while !door_bg.stop() {
+            std::thread::yield_now();
+        }
+    });
+    let cfg = RunConfig {
+        external_region: Some(flat_region(1 << 16)),
+        parallel_platform: Some(test_parallel_platform()),
+        parallel_tier: Some(tier),
+        run_door: Some(Arc::clone(&door)),
+        ..RunConfig::default()
+    };
+    let mut run =
+        temen_runtime::ParallelRun::new(compile_bytecode(&m).expect("compile"), 0, &[], cfg, false)
+            .expect("ParallelRun");
+    match run.step() {
+        temen_runtime::ParallelStep::Done(out) => {
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(temen_kernel::Trap::OutOfFuel)
+            );
+        }
+        _ => panic!("expected Done(OutOfFuel)"),
+    }
+    stopper.join().unwrap();
+}
+
+#[test]
+fn parallel_run_tierup_region_bounce_and_fault_addr() {
+    let m = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 10
+  vr = call 1(v0)
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vr = call 2(vx)
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vk = i64.const 32
+  vs = i64.add vx vk
+  return vs
+}
+}
+"#,
+    );
+    let tier = temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root: ProgramEmit {
+                eligible: Arc::from([false, true, false]),
+                page_checked: false,
+                hot: Hotness {
+                    per_call: 0,
+                    window: 0,
+                },
+            },
+            leaf: None,
+            modules: None,
+        },
+        spill_words: 16,
+        run: Arc::new(|call| {
+            assert!(call.spill().is_some());
+            match call.target {
+                temen_runtime::EmittedTarget::Region { module: 0, func: 1 } => {
+                    let mut io = [0i64; 8];
+                    io[0] = call.argv[0];
+                    let n = call.bounce(2, &mut io, 0)?;
+                    assert_eq!(n, 1);
+                    call.results = vec![io[0] + 5];
+                    call.work = 10;
+                    Ok(())
+                }
+                _ => Err(temen_kernel::Trap::Malformed),
+            }
+        }),
+    };
+    let cfg = RunConfig {
+        external_region: Some(flat_region(1 << 16)),
+        parallel_platform: Some(test_parallel_platform()),
+        parallel_tier: Some(tier),
+        ..RunConfig::default()
+    };
+    let mut run =
+        temen_runtime::ParallelRun::new(compile_bytecode(&m).expect("compile"), 0, &[], cfg, false)
+            .expect("ParallelRun");
+    match run.step() {
+        temen_runtime::ParallelStep::Done(out) => {
+            // 10 + 32 (bounced f2) + 5 (emitted f1) = 47
+            assert_eq!(out.exit, ContextExit::Returned(vec![47]));
+        }
+        _ => panic!("expected Done"),
+    }
+}
+
+#[test]
+fn parallel_run_root_return_stops_emitted_spinner_thread() {
+    let m = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 0
+  t1 = thread.spawn 1 v0 v0
+  vaddr = i64.const 20000
+  br 1(vaddr)
+}
+block 1 (p: i64) {
+  vflag = i32.load p
+  vzero = i32.const 0
+  vready = i32.ne vflag vzero
+  br_if vready 3() 2(p)
+}
+block 2 (p2: i64) {
+  vexp = i32.const 0
+  vto = i64.const -1
+  vst = i32.atomic.wait p2 vexp vto
+  br 1(p2)
+}
+block 3 () {
+  v42 = i64.const 42
+  return v42
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, vx: i64) {
+  vr = call 2(vx)
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  return vx
+}
+}
+func () -> () {
+block 0 () {
+  vaddr = i64.const 20000
+  vone = i32.const 1
+  i32.store vaddr vone
+  vn = atomic.notify vaddr vone
+  return
+}
+}
+"#,
+    );
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered_cb = Arc::clone(&entered);
+    let tier = temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root: ProgramEmit {
+                eligible: Arc::from([false, false, true, false]),
+                page_checked: false,
+                hot: Hotness {
+                    per_call: 0,
+                    window: 0,
+                },
+            },
+            leaf: None,
+            modules: None,
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            entered_cb.store(true, Ordering::Release);
+            let mut io = [0i64; 4];
+            let _ = call.bounce(3, &mut io, 0)?;
+            while call.end.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            Err(temen_kernel::Trap::OutOfFuel)
+        }),
+    };
+    let cfg = RunConfig {
+        external_region: Some(flat_region(1 << 16)),
+        parallel_platform: Some(test_parallel_platform()),
+        parallel_tier: Some(tier),
+        ..RunConfig::default()
+    };
+    let mut run =
+        temen_runtime::ParallelRun::new(compile_bytecode(&m).expect("compile"), 0, &[], cfg, false)
+            .expect("ParallelRun");
+    match run.step() {
+        temen_runtime::ParallelStep::Done(out) => {
+            assert_eq!(out.exit, ContextExit::Returned(vec![42]));
+            assert!(
+                entered.load(Ordering::Acquire),
+                "spinner thread must have entered emitted tier"
+            );
+        }
+        _ => panic!("expected Done"),
+    }
+}

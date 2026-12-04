@@ -2182,6 +2182,15 @@ impl Posix {
             .stdout_sink = Some(sink);
     }
 
+    /// Append `data` to the captured stdout (or shared sink if set), letting a sibling capability
+    /// handler share the personality's stdout buffer without importing `HostBuffer`.
+    pub fn push_stdout(&self, data: &[u8]) {
+        self.world
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put_stdout(data);
+    }
+
     /// Register a command in the PATH registry (STAGE1.md §5): `name → module_handle`, where
     /// `module_handle` is the handle a granted command `Module` has in the shell's cap table. The
     /// shell's `exec_lookup(name)` returns it (or `-1` when absent). A later registration of the same

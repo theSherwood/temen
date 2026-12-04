@@ -45,7 +45,6 @@ use temen_browser::{
     temen_coop_run_for, COOP_LEAF_OFF, COOP_LEAF_ROOT, COOP_LEAF_SUSPENDS, COOP_NO_REGIONS,
     COOP_RUN_CAP_PARK, COOP_RUN_IDLE, COOP_RUN_PAUSED, COOP_RUN_RESUME,
 };
-use temen_interp::{Host, StreamRole};
 use wasmi::{
     AsContextMut, Caller, Engine, Func, FuncRef, Instance, Linker, Memory, MemoryType,
     Module as WModule, Store, Table, TableType, Val,
@@ -93,16 +92,9 @@ const SPILL_END: u32 = WIN_BASE;
 /// (32 KiB) plus its legacy offset, well below every guest's mapped window at 64 KiB.
 const SLOT: i64 = 32768 + 2048;
 
-/// The on-ramp powerbox's stdout handle, replicated from `grant_onramp_caps`'s grant order (stdout,
-/// stdin, exit, memory, addrspace, …) against a fresh `Host` — deterministic per session, so the
-/// import-free guest text can `call.cap` it directly.
+/// The on-ramp powerbox's stdout handle (slot 0 in the deterministic grant order).
 fn onramp_out_handle() -> i32 {
-    let mut h = Host::new();
-    let out = h.grant_stream(StreamRole::Out);
-    let _ = h.grant_stream(StreamRole::In);
-    let _ = h.grant_exit();
-    let _ = h.grant_memory();
-    out
+    temen_ir::handles::pack(0, 1)
 }
 
 /// The guest: `_start` (interp-driven — it `thread.spawn`s, so it stays on the interpreter) spawns a
@@ -341,12 +333,7 @@ const UNIT_K: i64 = 90909;
 /// The on-ramp stdout + memory (`AddressSpace`) handles, for a guest that both `vm_map`-grows and
 /// streams — replicated from `grant_onramp_caps`'s grant order.
 fn onramp_out_mem_handles() -> (i32, i32) {
-    let mut h = Host::new();
-    let out = h.grant_stream(StreamRole::Out);
-    let _ = h.grant_stream(StreamRole::In);
-    let _ = h.grant_exit();
-    let mem = h.grant_memory();
-    (out, mem)
+    (temen_ir::handles::pack(0, 1), temen_ir::handles::pack(3, 1))
 }
 
 /// The unit `vm_jit_compile` compiles: `f(x) = x + UNIT_K`, storing to the grown page `[x+8]` and
@@ -2014,14 +2001,7 @@ fn coop_indirect_leaf_tiers_up_natively() {
 /// The on-ramp powerbox's stdout + **jit** handles (grant order incl. the conditional `Jit` grant a
 /// `vm_jit_*` importer gets — `grant_onramp_caps`), for the install-slot guest below.
 fn onramp_out_jit_handles() -> (i32, i32) {
-    let mut h = Host::new();
-    let out = h.grant_stream(StreamRole::Out);
-    let _ = h.grant_stream(StreamRole::In);
-    let _ = h.grant_exit();
-    let _ = h.grant_memory();
-    let _ = h.grant_address_space(0, 1 << 16);
-    let jit = h.grant_jit_with_table(Some(16), 10);
-    (out, jit)
+    (temen_ir::handles::pack(0, 1), temen_ir::handles::pack(5, 1))
 }
 
 /// A **threaded** `vm_jit_*` guest whose tiered-up leaf `call.dyn`s an **installed unit's**
@@ -2595,7 +2575,15 @@ block 0 (v0: i64) {
     temen_verify::verify_module(&unit).expect("verify futex unit");
     let blob = temen_encode::encode_module(&unit);
     assert!(
-        temen_interp::jit_blob_validator(&blob, Some(16), &[]).is_ok(),
+        temen_runtime::validate_and_link_unit(
+            &blob,
+            Some(16),
+            &[],
+            false,
+            temen_runtime::JitDurableMode::Disabled,
+            &[],
+        )
+        .is_ok(),
         "the gate admits a futex unit"
     );
     let m = temen_text::parse_module(&coop_jit_guest_text_with(&blob, "")).expect("parse");
@@ -4390,7 +4378,7 @@ export 1 func "_child" 1
         rec = rec::segment(17408, &child),
         budget_at = 17408 + temen_ir::SpawnRec::BUDGET_AT,
         module_at = 17408 + temen_ir::SpawnRec::MODULE_AT,
-        tag = temen_interp::GRANT_SERVE_LIVE_TAG as i32,
+        tag = temen_ir::GRANT_SERVE_LIVE_TAG as i32,
     )
 }
 

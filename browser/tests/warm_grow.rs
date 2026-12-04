@@ -9,7 +9,6 @@
 
 use std::sync::Mutex;
 use temen_browser::{temen_status, temen_warm_close, temen_warm_eval, temen_warm_open, STATUS_OK};
-use temen_interp::{Host, StreamRole};
 
 /// The warm session is one process-global static: serialize the tests in this binary across it.
 static WARM_LOCK: Mutex<()> = Mutex::new(());
@@ -19,15 +18,10 @@ const MARKER: i64 = 424242;
 const MARKER_ADDR: u64 = 65552; // 64 KiB + 16 — inside the vm_map-grown page
 const SCRATCH_ADDR: u64 = 65560;
 
-/// The memory (whole-window AddressSpace) handle `grant_onramp_caps` mints — replicated from its
-/// grant order (stdout, stdin, exit, memory, …) against a fresh `Host`, so the guest text can
-/// `call.cap` it directly (the on-ramp powerbox mints deterministic handles per session).
+/// The memory (whole-window AddressSpace) handle `grant_onramp_caps_runtime` mints — slot 3 in the
+/// deterministic grant order (stdout=0, stdin=1, exit=2, memory=3, …).
 fn memory_handle() -> i32 {
-    let mut h = Host::new();
-    let _ = h.grant_stream(StreamRole::Out);
-    let _ = h.grant_stream(StreamRole::In);
-    let _ = h.grant_exit();
-    h.grant_memory()
+    temen_ir::handles::pack(3, 1)
 }
 
 /// The two-phase growing guest. `warmup(sp)`: `vm_map` a 16-KiB page above the declared 64-KiB
@@ -173,4 +167,57 @@ fn an_eval_leaves_nothing_above_the_brk_for_the_next() {
         );
     }
     temen_warm_close();
+}
+
+/// #816 Slice C — native twin of `browser-durable-persist-reload-test.mjs`: freeze a `vm_map`-grown
+/// durable guest through `temen_durable_freeze` and resume it on a fresh runtime via
+/// `temen_durable_thaw_resume`, checking grown-page survival and clock replay (`42 + 77 = 119`).
+#[test]
+fn durable_freeze_thaw_replays_clock_and_grown_page() {
+    let _g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let arena_base: u64 = 16448;
+    let freeze_word = arena_base + 16;
+    let src = format!(
+        r#"memory 17 shadow {arena_base} 65536
+func (i32, i32) -> (i64) {{
+block 0 (v0: i32, v1: i32) {{
+  voff = i64.const 131072
+  vlen = i64.const 65536
+  vprot = i32.const 3
+  vg = call.cap 5 0 (i64, i64, i32) -> (i64) v0 (voff, vlen, vprot)
+  vaddr = i64.const 143367
+  vmark = i64.const 77
+  i64.store vaddr vmark
+  vsa = i64.const {freeze_word}
+  vsu = i32.const 1
+  i32.store vsa vsu
+  vz = i32.const 0
+  vc = call.cap 2 0 (i32) -> (i64) v1 (vz)
+  vld = i64.load vaddr
+  vsum = i64.add vc vld
+  return vsum
+  }}
+}}
+"#
+    );
+    let m = temen_text::parse_module(&src).expect("parse durable guest");
+    let bytes = temen_encode::encode_module(&m);
+    let st = temen_browser::temen_durable_freeze(bytes.as_ptr(), bytes.len(), 42, 20);
+    assert_eq!(st, STATUS_OK, "durable freeze must succeed");
+    let art_ptr = temen_browser::temen_durable_art_ptr();
+    let art_len = temen_browser::temen_durable_art_len();
+    assert!(art_len > 32, "snapshot artifact must be non-trivial");
+    let art = unsafe { core::slice::from_raw_parts(art_ptr, art_len) }.to_vec();
+    let res = temen_browser::temen_durable_thaw_resume(
+        bytes.as_ptr(),
+        bytes.len(),
+        art.as_ptr(),
+        art.len(),
+        9999,
+    );
+    assert_eq!(temen_status(), STATUS_OK, "durable thaw must succeed");
+    assert_eq!(
+        res, 119,
+        "replayed clock (42) + grown-page marker (77) must survive freeze/thaw"
+    );
 }

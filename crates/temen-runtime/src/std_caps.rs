@@ -317,6 +317,22 @@ impl StdPowerbox {
         }
     }
 
+    /// End blocking `stdin` (signal EOF to any current or future reader) and wake parked readers.
+    pub fn end_stdin(&self, waits: Option<&WaitIndex>) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stdin_blocking = false;
+            st.stdin_parked = false;
+        }
+        if let Some(w) = waits {
+            w.notify(
+                WaitKey::Object(self.stdin_waitable),
+                u32::MAX,
+                WakeReason::Ready,
+            );
+        }
+    }
+
     /// Snapshot captured stream outputs and `stdin` cursor for debugger checkpoints.
     pub fn snapshot_streams(&self) -> StdStreamSnapshot {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -740,7 +756,7 @@ impl CapHandler for StdPowerbox {
     fn still_waiting(&self, key: WaitKey) -> bool {
         if key == WaitKey::Object(self.stdin_waitable) {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            return st.stdin_pos >= st.stdin.len() && !st.stdin_closed;
+            return st.stdin_pos >= st.stdin.len() && !st.stdin_closed && st.stdin_blocking;
         }
         true
     }
@@ -777,10 +793,14 @@ struct DeclaredCapState {
     announced: std::collections::VecDeque<u64>,
     active_by_caller: HashMap<CallerKey, u64>,
     completed: HashMap<CallerKey, i64>,
+    /// Waitables answered by `provide_cap` so `still_waiting` vetoes only its own completed keys
+    /// and never interferes with sibling handlers (e.g. `StdPowerbox::stdin_waitable`) in `CapRouter`.
+    completed_waitables: std::collections::HashSet<WaitableId>,
     /// Delivered answers in completion order so rewinding via `seek` / `undo_to` and re-running
     /// forward replays previously answered calls without re-parking (`#1366`).
     history: Vec<i64>,
     replay_cursor: usize,
+    on_announce: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Session-scoped hub for DAP declared host-completed capabilities (`hostCaps`, `#1366`):
@@ -795,6 +815,21 @@ pub struct DeclaredCapHub {
 impl DeclaredCapHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Register a notification callback fired whenever a new capability call is parked (used by
+    /// [`crate::ParallelRun`] to wake the pump thread immediately).
+    pub(crate) fn set_on_announce(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_announce = Some(cb);
+    }
+
+    /// True if any newly parked request `id` is queued for announcement.
+    pub fn has_announced(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.announced.iter().any(|id| st.pending.contains_key(id))
     }
 
     /// Build a [`CapHandler`] for declared host capability `name`.
@@ -844,6 +879,7 @@ impl DeclaredCapHub {
         st.announced.clear();
         st.active_by_caller.clear();
         st.completed.clear();
+        st.completed_waitables.clear();
     }
 
     /// Look up an outstanding parked request by its `WaitKey`.
@@ -874,6 +910,7 @@ impl DeclaredCapHub {
         st.announced.clear();
         st.active_by_caller.clear();
         st.completed.clear();
+        st.completed_waitables.clear();
     }
 
     /// Answer an outstanding parked capability call `id` with `value` and wake its waiter.
@@ -884,6 +921,7 @@ impl DeclaredCapHub {
                 return false;
             };
             st.active_by_caller.remove(&caller);
+            st.completed_waitables.insert(req.waitable);
             st.completed.insert(caller, value);
             req
         };
@@ -911,35 +949,40 @@ impl CapHandler for DeclaredCapHandler {
         _mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
         let caller = (domain, ctx, handle, op);
-        let mut st = self.hub.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(val) = st.completed.remove(&caller) {
-            st.history.push(val);
-            st.replay_cursor = st.history.len();
-            return CapOutcome::Ready(vec![val]);
-        }
-        if st.replay_cursor < st.history.len() {
-            let val = st.history[st.replay_cursor];
-            st.replay_cursor += 1;
-            return CapOutcome::Ready(vec![val]);
-        }
-        let waitable = if let Some(&id) = st.active_by_caller.get(&caller) {
-            st.pending[&id].1.waitable
-        } else {
-            st.next_id += 1;
-            let id = st.next_id;
-            let waitable = alloc_std_waitable();
-            let req = DeclaredCapRequest {
-                id,
-                name: self.name.clone(),
-                op,
-                args: args.to_vec(),
-                waitable,
-            };
-            st.pending.insert(id, (caller, req));
-            st.announced.push_back(id);
-            st.active_by_caller.insert(caller, id);
-            waitable
+        let (waitable, notify) = {
+            let mut st = self.hub.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(val) = st.completed.remove(&caller) {
+                st.history.push(val);
+                st.replay_cursor = st.history.len();
+                return CapOutcome::Ready(vec![val]);
+            }
+            if st.replay_cursor < st.history.len() {
+                let val = st.history[st.replay_cursor];
+                st.replay_cursor += 1;
+                return CapOutcome::Ready(vec![val]);
+            }
+            if let Some(&id) = st.active_by_caller.get(&caller) {
+                (st.pending[&id].1.waitable, None)
+            } else {
+                st.next_id += 1;
+                let id = st.next_id;
+                let waitable = alloc_std_waitable();
+                let req = DeclaredCapRequest {
+                    id,
+                    name: self.name.clone(),
+                    op,
+                    args: args.to_vec(),
+                    waitable,
+                };
+                st.pending.insert(id, (caller, req));
+                st.announced.push_back(id);
+                st.active_by_caller.insert(caller, id);
+                (waitable, st.on_announce.clone())
+            }
         };
+        if let Some(cb) = notify {
+            cb();
+        }
         CapOutcome::Park {
             key: WaitKey::Object(waitable),
             deadline: None,
@@ -952,7 +995,7 @@ impl CapHandler for DeclaredCapHandler {
             return true;
         };
         let st = self.hub.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.pending.values().any(|(_, req)| req.waitable == wid)
+        !st.completed_waitables.contains(&wid)
     }
 
     fn reexec_on_replay(&self, _handle: i32, _type_id: u32, _op: u32) -> bool {

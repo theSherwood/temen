@@ -1,0 +1,638 @@
+//! Custom-platform parallel execution (`ParallelPlatform`, `ParallelTier`, `EmittedCall`,
+//! `RunDoor`, and `ParallelRun`) for hosts without OS `std::thread` / `Instant::now` — notably the
+//! `wasm32 + atomics` Web Worker driver (`#1414 B6`, `#3191`).
+//!
+//! Pure, `#![forbid(unsafe_code)]`, wasm32/wasm64-clean.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak};
+
+use temen_ir::ValType;
+use temen_kernel::{CarrierId, ContextId, FuelCell, Trap, WaitIndex};
+
+use crate::driver::{
+    finish_parallel_root, prepare_parallel_root, run_parallel_bounce, run_parallel_root,
+    DomainWorld, PreparedParallelRoot, RunOutput,
+};
+use crate::powerbox::Runtime;
+use crate::std_caps::DeclaredCapHub;
+use crate::tierup::TierUpConfig;
+use crate::{Engine, RunConfig};
+
+/// Boxed closure handed to [`ParallelPlatform::spawn`] to execute a carrier thread.
+pub type ThreadStart = Box<dyn FnOnce() + Send + 'static>;
+
+/// Platform hooks for [`crate::RunMode::Parallel`] on hosts without OS `std::thread` or
+/// `std::time::Instant::now` (e.g. `wasm32 + atomics` Web Workers).
+#[derive(Clone, Copy)]
+pub struct ParallelPlatform {
+    /// Start a carrier thread running `start`. `window` is the child domain's `Region::Foreign` id
+    /// when the thread's window lives in a browser foreign `WebAssembly.Memory`, or `None`.
+    pub spawn: fn(ThreadStart, Option<u32>) -> Result<(), ()>,
+    /// Monotonic wall clock in nanoseconds (replaces `std::time::Instant::now()`).
+    pub now_ns: fn() -> u64,
+}
+
+/// Join handle abstracting native `std::thread::JoinHandle` and custom-platform completion flags.
+pub(crate) enum CarrierJoinHandle {
+    #[cfg(not(target_family = "wasm"))]
+    Os(std::thread::JoinHandle<()>),
+    Flag(Arc<(Mutex<bool>, Condvar)>),
+}
+
+impl CarrierJoinHandle {
+    pub(crate) fn is_finished(&self) -> bool {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            CarrierJoinHandle::Os(h) => h.is_finished(),
+            CarrierJoinHandle::Flag(pair) => *pair.0.lock().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+
+    pub(crate) fn join(self) {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            CarrierJoinHandle::Os(h) => {
+                let _ = h.join();
+            }
+            CarrierJoinHandle::Flag(pair) => {
+                let (mu, cv) = &*pair;
+                let mut done = mu.lock().unwrap_or_else(|e| e.into_inner());
+                while !*done {
+                    done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard signaling a [`CarrierJoinHandle::Flag`] on drop (even on unwind).
+pub(crate) struct FlagJoinGuard {
+    pair: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl FlagJoinGuard {
+    pub(crate) fn new(pair: Arc<(Mutex<bool>, Condvar)>) -> Self {
+        Self { pair }
+    }
+}
+
+impl Drop for FlagJoinGuard {
+    fn drop(&mut self) {
+        let (mu, cv) = &*self.pair;
+        *mu.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+    }
+}
+
+/// Shared pump condition variable for [`ParallelRun`] in `pump = true` mode.
+pub(crate) struct PumpSignal {
+    mu: Mutex<PumpSignalState>,
+    cv: Condvar,
+}
+
+struct PumpSignalState {
+    gen: u64,
+    finished: Option<RunOutput>,
+}
+
+impl PumpSignal {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            mu: Mutex::new(PumpSignalState {
+                gen: 0,
+                finished: None,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn notify(&self) {
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        g.gen = g.gen.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    /// Non-blocking twin of [`Self::notify`] for [`RunDoor`] (main-thread safe on wasm32+atomics).
+    pub(crate) fn try_notify(&self) -> bool {
+        let mut g = match self.mu.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        g.gen = g.gen.wrapping_add(1);
+        self.cv.notify_all();
+        true
+    }
+
+    pub(crate) fn set_finished(&self, out: RunOutput) {
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        g.finished = Some(out);
+        g.gen = g.gen.wrapping_add(1);
+        self.cv.notify_all();
+    }
+}
+
+struct DoorTarget {
+    runtime: Weak<Runtime>,
+    signal: Option<Weak<PumpSignal>>,
+}
+
+/// Non-blocking external control door for a live [`ParallelRun`] (browser main-thread safe:
+/// neither [`Self::stop`] nor [`Self::wake`] ever blocks on a mutex).
+#[derive(Default)]
+pub struct RunDoor {
+    stopped: AtomicBool,
+    woken: AtomicBool,
+    target: Mutex<Option<DoorTarget>>,
+}
+
+impl RunDoor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear prior stop/wake requests before starting the next run.
+    pub fn reset(&self) {
+        self.stopped.store(false, Ordering::SeqCst);
+        self.woken.store(false, Ordering::SeqCst);
+    }
+
+    /// Ask the live run to stop with [`Trap::OutOfFuel`]. Never blocks: returns `false` if an
+    /// internal lock was contended (caller retries), or `true` once signaled (or when no run is
+    /// live; a run started later stops immediately unless [`Self::reset`] is called).
+    pub fn stop(&self) -> bool {
+        self.stopped.store(true, Ordering::SeqCst);
+        let guard = match self.target.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        let Some(ref target) = *guard else {
+            return true;
+        };
+        if let Some(rt) = target.runtime.upgrade() {
+            if !rt.try_stop_all_domains() {
+                return false;
+            }
+        }
+        if let Some(sig) = target.signal.as_ref().and_then(Weak::upgrade) {
+            if !sig.try_notify() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Wake the thread pumping a `pump = true` [`ParallelRun`] so it drains newly arrived inbox
+    /// answers/input. Never blocks: returns `false` if contended, `true` once notified or idle.
+    pub fn wake(&self) -> bool {
+        self.woken.store(true, Ordering::SeqCst);
+        let guard = match self.target.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        let Some(ref target) = *guard else {
+            return true;
+        };
+        if let Some(sig) = target.signal.as_ref().and_then(Weak::upgrade) {
+            if !sig.try_notify() {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn has_wake(&self) -> bool {
+        self.woken.load(Ordering::SeqCst)
+    }
+
+    pub fn take_wake(&self) -> bool {
+        self.woken.swap(false, Ordering::SeqCst)
+    }
+
+    pub(crate) fn attach(&self, runtime: &Arc<Runtime>, signal: Option<&Arc<PumpSignal>>) {
+        let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(DoorTarget {
+            runtime: Arc::downgrade(runtime),
+            signal: signal.map(Arc::downgrade),
+        });
+    }
+
+    pub(crate) fn detach(&self) {
+        let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
+/// Target of a synchronous emitted-tier call on a parallel carrier thread.
+pub enum EmittedTarget<'a> {
+    /// A region or leaf entry `f{func}` of program `module` (`0` = root, `>= 1` = child/exec).
+    Region { module: u32, func: u32 },
+    /// A §22 `Jit.invoke` unit entry `f0`.
+    Unit {
+        code: i32,
+        wasm: &'a Arc<[u8]>,
+        params: &'a [ValType],
+        results: &'a [ValType],
+    },
+}
+
+/// Callback signature invoked synchronously on a parallel carrier thread to execute a tiered-up
+/// region, leaf, or §22 unit on the host's emitted wasm tier.
+pub type ParallelTierRun = Arc<dyn Fn(&mut EmittedCall<'_>) -> Result<(), Trap> + Send + Sync>;
+
+/// Emitted-tier configuration attached to [`RunConfig::parallel_tier`].
+#[derive(Clone)]
+pub struct ParallelTier {
+    /// Region, leaf, and granted-module emit configuration (shared with [`crate::CoopPump`]).
+    pub config: TierUpConfig,
+    /// Number of `u64` words to allocate per carrier thread for its spill stack (`0` = none).
+    pub spill_words: usize,
+    /// Synchronous runner executed on the calling carrier thread.
+    pub run: ParallelTierRun,
+}
+
+/// Context passed to [`ParallelTier::run`] while a carrier thread executes emitted wasm code.
+pub struct EmittedCall<'a> {
+    pub target: EmittedTarget<'a>,
+    pub argv: &'a [i64],
+    pub win: *const u8,
+    pub mapped: u64,
+    pub end: &'a AtomicU64,
+    pub memory: Option<u32>,
+    pub results: Vec<i64>,
+    pub work: u64,
+    pub fault: Option<u64>,
+    world: &'a Arc<DomainWorld>,
+    carrier_id: CarrierId,
+    ctx: ContextId,
+    kind: temen_kernel::ContextKind,
+    thread_slot: Option<u32>,
+    durable_slot: Option<u32>,
+    tls: i64,
+    fuel: &'a mut FuelCell,
+    paged: bool,
+    pagestate: Vec<u8>,
+    spill: &'a mut Vec<u64>,
+}
+
+impl<'a> EmittedCall<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        target: EmittedTarget<'a>,
+        argv: &'a [i64],
+        world: &'a Arc<DomainWorld>,
+        carrier_id: CarrierId,
+        ctx: ContextId,
+        kind: temen_kernel::ContextKind,
+        thread_slot: Option<u32>,
+        durable_slot: Option<u32>,
+        tls: i64,
+        fuel: &'a mut FuelCell,
+        paged: bool,
+        spill: &'a mut Vec<u64>,
+    ) -> Self {
+        let img = world.image();
+        let (win, mapped, memory, pagestate) = match img.bytecode_mem.as_ref() {
+            Some(bm) => {
+                let win = bm
+                    .region()
+                    .raw_base()
+                    .map_or(core::ptr::null(), |p| p as *const u8);
+                let mapped = bm.mapped();
+                let memory = bm.foreign_id();
+                let ps = if paged {
+                    crate::tierup::build_pagestate_table(&bm.map_info(), bm.region().len()).0
+                } else {
+                    Vec::new()
+                };
+                (win, mapped, memory, ps)
+            }
+            None => (core::ptr::null(), 0, None, Vec::new()),
+        };
+        drop(img);
+        Self {
+            target,
+            argv,
+            win,
+            mapped,
+            end: world.domain.poll_word(),
+            memory,
+            results: Vec::new(),
+            work: 0,
+            fault: None,
+            world,
+            carrier_id,
+            ctx,
+            kind,
+            thread_slot,
+            durable_slot,
+            tls,
+            fuel,
+            paged,
+            pagestate,
+            spill,
+        }
+    }
+
+    /// Synchronous cross-tier bounce called by emitted wasm (`env.call_interp`) to run function or
+    /// dispatch-table slot `target` on the interpreter, blocking this carrier thread if needed.
+    pub fn bounce(
+        &mut self,
+        target: u32,
+        io: &mut [i64],
+        _spill_len: usize,
+    ) -> Result<usize, Trap> {
+        let res = run_parallel_bounce(
+            self.world,
+            self.carrier_id,
+            self.ctx,
+            self.kind,
+            self.thread_slot,
+            self.durable_slot,
+            self.tls,
+            self.fuel,
+            self.spill,
+            target,
+            io,
+        );
+        self.mapped = self.mapped_now();
+        if self.paged {
+            if let Some(bm) = self.world.image().bytecode_mem.as_ref() {
+                self.pagestate =
+                    crate::tierup::build_pagestate_table(&bm.map_info(), bm.region().len()).0;
+            }
+        }
+        res
+    }
+
+    /// Current committed window extent in bytes (re-queried after bounces that may `vm_map`).
+    pub fn mapped_now(&self) -> u64 {
+        self.world
+            .image()
+            .bytecode_mem
+            .as_ref()
+            .map_or(0, |bm| bm.mapped())
+    }
+
+    /// Page-state table `(ptr, len)` if this emitted call is page-checked, else `None`.
+    pub fn pagestate(&self) -> Option<(*const u8, usize)> {
+        self.paged
+            .then_some((self.pagestate.as_ptr(), self.pagestate.len()))
+    }
+
+    /// Carrier thread's spill stack `(ptr, len_words)` if spilling is enabled, else `None`.
+    pub fn spill(&mut self) -> Option<(*mut u64, usize)> {
+        (!self.spill.is_empty()).then_some((self.spill.as_mut_ptr(), self.spill.len()))
+    }
+
+    /// Monotonic generation of this domain's §22 dispatch table.
+    pub fn table_gen(&self) -> u32 {
+        self.world
+            .jit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .table_gen
+    }
+
+    /// Installed §22 unit `(domain_id, unit_id)` at dispatch-table `slot`, if any.
+    pub fn slot_unit(&self, slot: u32) -> Option<(u32, u32)> {
+        let jit = self.world.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let (unit_id, func_idx) = jit.slot_unit(slot)?;
+        (func_idx == 0).then_some((self.world.domain.id.0, unit_id))
+    }
+
+    /// Emitted wasm bytes for §22 unit `(domain_id, unit_id)`.
+    pub fn unit_wasm(&self, (domain_id, unit_id): (u32, u32)) -> Option<Arc<[u8]>> {
+        if domain_id != self.world.domain.id.0 {
+            return None;
+        }
+        self.world
+            .jit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unit_wasm(unit_id)
+    }
+
+    /// Entry signature `(params, results)` for §22 unit `(domain_id, unit_id)`.
+    pub fn unit_sig(&self, (domain_id, unit_id): (u32, u32)) -> Option<crate::UnitSig> {
+        if domain_id != self.world.domain.id.0 {
+            return None;
+        }
+        let jit = self.world.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let u = jit.get_unit_by_id(unit_id)?;
+        Some((u.entry_params.clone(), u.entry_results.clone()))
+    }
+}
+
+/// Outcome of one [`ParallelRun::step`] call.
+pub enum ParallelStep {
+    /// Run finished (clean return, `exit`, or trap).
+    Done(RunOutput),
+    /// A task parked on a declared host-completed capability (`DeclaredCapHub`); answer via
+    /// [`DeclaredCapHub::provide_cap`] using [`ParallelRun::waits`].
+    CapPark { id: u64 },
+    /// All live carriers are parked waiting for external host input/answers; call
+    /// [`ParallelRun::wait`] before pumping again.
+    Idle,
+    /// Woken by [`RunDoor::wake`] so the host can drain its inbox and pump again.
+    Paused,
+}
+
+/// Pumpable parallel execution handle for embedders that drive a multi-carrier run from a control
+/// thread (e.g. `browser/`'s `X2Run` over `wasm32 + atomics` Web Workers).
+pub struct ParallelRun {
+    runtime: Arc<Runtime>,
+    root_world: Arc<DomainWorld>,
+    door: Option<Arc<RunDoor>>,
+    declared_caps: Option<Arc<DeclaredCapHub>>,
+    signal: Option<Arc<PumpSignal>>,
+    /// Present in `pump = false` mode until the single `step()` runs the root inline.
+    inline_root: Option<PreparedParallelRoot>,
+    /// Present in `pump = true` mode until joined on completion/drop.
+    spawned_root: Option<CarrierJoinHandle>,
+    idle_gen: u64,
+    finished: bool,
+}
+
+impl ParallelRun {
+    /// Prepare (and, when `pump == true`, launch) a parallel run.
+    ///
+    /// - When `pump == false`, the root task runs inline on the caller's thread inside the first
+    ///   [`Self::step`], avoiding an extra carrier thread when no host-completed caps or late
+    ///   stdin are needed.
+    /// - When `pump == true`, the root task runs on a spawned carrier thread while the caller
+    ///   pumps [`Self::step`] / [`Self::wait`] for [`ParallelStep::CapPark`], [`ParallelStep::Idle`],
+    ///   and [`ParallelStep::Paused`] events.
+    pub fn new(
+        engine: Engine,
+        entry_func: u32,
+        args: &[i64],
+        mut cfg: RunConfig,
+        pump: bool,
+    ) -> Result<Self, Trap> {
+        cfg.mode = crate::RunMode::Parallel;
+        if pump {
+            cfg.external_wake = true;
+        }
+        let door = cfg.run_door.clone();
+        let declared_caps = cfg.declared_caps.clone();
+        let signal = pump.then(PumpSignal::new);
+        let prepared = prepare_parallel_root(engine, entry_func, args, cfg, signal.clone())?;
+        let runtime = Arc::clone(&prepared.world.runtime);
+        let root_world = Arc::clone(&prepared.world);
+
+        if let Some(ref sig) = signal {
+            if let Some(ref hub) = declared_caps {
+                let sig_cb = Arc::clone(sig);
+                hub.set_on_announce(Arc::new(move || sig_cb.notify()));
+            }
+        }
+        if let Some(ref d) = door {
+            d.attach(&runtime, signal.as_ref());
+            if d.is_stopped() {
+                let _ = runtime.try_stop_all_domains();
+            }
+        }
+
+        if pump {
+            let sig = signal.clone().expect("pump signal");
+            let win_id = root_world.foreign_window_id();
+            let jh = runtime
+                .spawn_carrier(win_id, move || {
+                    let out = run_parallel_root(prepared);
+                    sig.set_finished(out);
+                })
+                .map_err(|()| {
+                    if let Some(ref d) = door {
+                        d.detach();
+                    }
+                    Trap::ThreadFault
+                })?;
+            Ok(Self {
+                runtime,
+                root_world,
+                door,
+                declared_caps,
+                signal,
+                inline_root: None,
+                spawned_root: Some(jh),
+                idle_gen: 0,
+                finished: false,
+            })
+        } else {
+            Ok(Self {
+                runtime,
+                root_world,
+                door,
+                declared_caps,
+                signal: None,
+                inline_root: Some(prepared),
+                spawned_root: None,
+                idle_gen: 0,
+                finished: false,
+            })
+        }
+    }
+
+    /// Drive the run until the next host-visible event or completion.
+    pub fn step(&mut self) -> ParallelStep {
+        if let Some(prepared) = self.inline_root.take() {
+            let out = run_parallel_root(prepared);
+            self.finish_cleanup();
+            return ParallelStep::Done(out);
+        }
+        let Some(ref sig) = self.signal else {
+            return ParallelStep::Done(finish_parallel_root(&self.root_world, Trap::Malformed));
+        };
+        let mut g = sig.mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(out) = g.finished.take() {
+                drop(g);
+                if let Some(jh) = self.spawned_root.take() {
+                    jh.join();
+                }
+                self.finish_cleanup();
+                return ParallelStep::Done(out);
+            }
+            if self.door.as_ref().is_some_and(|d| d.take_wake()) {
+                return ParallelStep::Paused;
+            }
+            if let Some(id) = self.declared_caps.as_ref().and_then(|h| h.take_announced()) {
+                return ParallelStep::CapPark { id };
+            }
+            let packed = self.runtime.carrier_state.load(Ordering::SeqCst);
+            let live = (packed >> 32) as u32;
+            let blocked = packed as u32;
+            if live > 0 && blocked >= live {
+                self.idle_gen = g.gen;
+                return ParallelStep::Idle;
+            }
+            g = sig.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Block the pump thread after [`ParallelStep::Idle`] until the run changes state (an answer,
+    /// stdin feed, external wake, cap park, stop, or completion).
+    pub fn wait(&self) {
+        let Some(ref sig) = self.signal else {
+            return;
+        };
+        let mut g = sig.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while g.gen == self.idle_gen
+            && g.finished.is_none()
+            && !self
+                .door
+                .as_ref()
+                .is_some_and(|d| d.has_wake() || d.is_stopped())
+            && !self
+                .declared_caps
+                .as_ref()
+                .is_some_and(|h| h.has_announced())
+        {
+            g = sig.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Shared [`WaitIndex`] for answering parked `DeclaredCapHub` requests or feeding `stdin`.
+    pub fn waits(&self) -> &Arc<WaitIndex> {
+        &self.runtime.waits
+    }
+
+    /// §22 dispatch table `table_log2` of the root domain (`0` if no `Jit` grant reserved slots).
+    pub fn jit_table_log2(&self) -> u8 {
+        self.root_world
+            .jit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .table_log2
+    }
+
+    fn finish_cleanup(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            if let Some(ref d) = self.door {
+                d.detach();
+            }
+        }
+    }
+}
+
+impl Drop for ParallelRun {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.runtime.try_stop_all_domains();
+            self.runtime.shutdown_all_domains();
+            if let Some(jh) = self.spawned_root.take() {
+                jh.join();
+            }
+            self.finish_cleanup();
+        }
+    }
+}

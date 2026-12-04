@@ -16,6 +16,7 @@ default = ["cranelift"]
 cranelift = ["dep:temen-jit"]
 wasm-jit = []
 op-oracle = []
+callprof = ["temen-bytecode/callprof"]
 
 [dependencies]
 temen-ir.workspace = true
