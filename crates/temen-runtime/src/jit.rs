@@ -138,8 +138,46 @@ pub struct RuntimeJitUnit {
     pub unit_ir: Vec<u8>,
     /// Reserved per-function `ref.func` dispatch slots (`slots[fi]`), if the unit used `RefFunc`.
     pub ref_slots: Option<Vec<u32>>,
+    /// Entry function (`funcs[0]`) parameter types for browser wasm-JIT marshalling.
+    pub entry_params: Box<[temen_ir::ValType]>,
+    /// Entry function (`funcs[0]`) result types for browser wasm-JIT marshalling.
+    pub entry_results: Box<[temen_ir::ValType]>,
+    /// Optional browser wasm-JIT emitted module bytes (`RunConfig::jit_wasm_emitter`).
+    pub wasm: Option<Arc<[u8]>>,
     /// Compiled code for the owning domain's execution engine.
     pub code: CompiledJitCode,
+}
+
+impl RuntimeJitUnit {
+    pub fn new(
+        unit_id: u32,
+        unit_ir: Vec<u8>,
+        ref_slots: Option<Vec<u32>>,
+        module: &Module,
+        code: CompiledJitCode,
+        wasm_emitter: Option<&crate::JitWasmEmitter>,
+    ) -> Self {
+        let entry_params = module
+            .funcs
+            .first()
+            .map(|f| f.params.clone().into_boxed_slice())
+            .unwrap_or_default();
+        let entry_results = module
+            .funcs
+            .first()
+            .map(|f| f.results.clone().into_boxed_slice())
+            .unwrap_or_default();
+        let wasm = wasm_emitter.and_then(|emit| emit(module));
+        Self {
+            unit_id,
+            unit_ir,
+            ref_slots,
+            entry_params,
+            entry_results,
+            wasm,
+            code,
+        }
+    }
 }
 
 /// One `Jit` capability table (quota + memory-match binding + units + installed slot tracking).
@@ -169,6 +207,8 @@ impl RuntimeJitTable {
 /// Per-domain §22 Guest-JIT state & mutable dispatch table (`#2680`).
 pub struct DomainJitState {
     pub table_log2: u8,
+    /// Monotonic generation bumped on every `install`/`uninstall`/reserved-slot publish.
+    pub table_gen: u32,
     pub tables: Vec<RuntimeJitTable>,
     /// Append-only registry mapping `unit_id >= 1` (`index = unit_id - 1`) to compiled unit.
     pub unit_registry: Vec<Arc<RuntimeJitUnit>>,
@@ -181,6 +221,7 @@ impl DomainJitState {
     pub fn empty() -> Self {
         Self {
             table_log2: 0,
+            table_gen: 0,
             tables: Vec::new(),
             unit_registry: Vec::new(),
             bytecode_fn_table: None,
@@ -267,6 +308,7 @@ impl DomainJitState {
     pub fn commit_unit(&mut self, table_idx: usize, unit: Arc<RuntimeJitUnit>) -> u32 {
         let expected_id = self.next_unit_id();
         debug_assert_eq!(unit.unit_id, expected_id);
+        let has_ref_slots = unit.ref_slots.is_some();
         if let (Some(ref tbl), CompiledJitCode::Bytecode(ref code)) =
             (&self.bytecode_fn_table, &unit.code)
         {
@@ -283,6 +325,9 @@ impl DomainJitState {
             if let Some(ref slots) = unit.ref_slots {
                 tbl.publish_reserved_slots(slots, Arc::clone(compiled));
             }
+        }
+        if has_ref_slots {
+            self.table_gen = self.table_gen.wrapping_add(1);
         }
         self.unit_registry.push(Arc::clone(&unit));
         let tbl = &mut self.tables[table_idx];
@@ -310,6 +355,7 @@ impl DomainJitState {
                 .install(Arc::clone(compiled), 0),
         }?;
         self.tables[table_idx].installed.insert(slot, unit_idx);
+        self.table_gen = self.table_gen.wrapping_add(1);
         Some(slot)
     }
 
@@ -336,6 +382,7 @@ impl DomainJitState {
         };
         if ok {
             self.tables[table_idx].installed.insert(slot, unit_idx);
+            self.table_gen = self.table_gen.wrapping_add(1);
         }
         ok
     }
@@ -348,14 +395,37 @@ impl DomainJitState {
         if tbl.installed.remove(&slot).is_none() {
             return false;
         }
-        if let Some(ref btbl) = self.bytecode_fn_table {
-            return btbl.uninstall(slot);
+        let removed = if let Some(ref btbl) = self.bytecode_fn_table {
+            btbl.uninstall(slot)
+        } else {
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            if let Some(ref ktbl) = self.kernel_fn_table {
+                ktbl.uninstall(slot)
+            } else {
+                false
+            }
+            #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+            {
+                false
+            }
+        };
+        if removed {
+            self.table_gen = self.table_gen.wrapping_add(1);
         }
-        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        if let Some(ref ktbl) = self.kernel_fn_table {
-            return ktbl.uninstall(slot);
-        }
-        false
+        removed
+    }
+
+    /// Resolve a §22 installed or `ref.func` dispatch-table `slot` to `(unit_id, func_idx)`.
+    /// Returns `None` for base-module slots (`unit_id == 0`) or empty slots.
+    pub fn slot_unit(&self, slot: u32) -> Option<(u32, u32)> {
+        let tbl = self.bytecode_fn_table.as_ref()?;
+        let (_code, unit_id, func_idx) = tbl.resolve_slot(slot)?;
+        (unit_id >= 1).then_some((unit_id, func_idx))
+    }
+
+    /// Emitted browser wasm-JIT bytes for compiled unit `unit_id >= 1`, if any.
+    pub fn unit_wasm(&self, unit_id: u32) -> Option<Arc<[u8]>> {
+        self.get_unit_by_id(unit_id)?.wasm.clone()
     }
 
     /// Clone this domain's JIT state for a `fork()` twin (sharing immutable compiled unit code
@@ -517,12 +587,14 @@ impl DomainJitState {
                         ));
                     }
                 };
-                let unit = Arc::new(RuntimeJitUnit {
+                let unit = Arc::new(RuntimeJitUnit::new(
                     unit_id,
-                    unit_ir: usnap.unit_ir.clone(),
+                    usnap.unit_ir.clone(),
                     ref_slots,
+                    &m,
                     code,
-                });
+                    None,
+                ));
                 state.commit_unit(table_idx, unit);
             }
             for &(slot, unit_idx) in &tsnap.installed {

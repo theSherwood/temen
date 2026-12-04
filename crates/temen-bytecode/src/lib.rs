@@ -14,6 +14,7 @@
 pub mod compile;
 pub mod debug;
 pub mod ops;
+pub mod tierup;
 pub mod vm;
 
 pub use compile::{
@@ -25,6 +26,7 @@ pub use debug::{
     MemAccess, MemEvent, MemWatch, ValueSite, ValueWatch, VarValue, WatchKind,
 };
 pub use ops::Reg;
+pub use tierup::{Hotness, ProgramEmit, TierUpTracker};
 pub use vm::{
     step, step_one, step_one_with_table, step_with_table, BackedPage, BytecodeFnTable, ExecState,
     MemView, StepConfig,

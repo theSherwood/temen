@@ -30,7 +30,12 @@ pub struct BytecodeMem {
     page_size: u64,
     reserved_log2: u8,
     reserved: u64,
+    /// Declared initial mapped byte extent (`1 << initial_log2`).
+    initial_mapped: u64,
     mapped: AtomicU64,
+    /// Monotonic version counter bumped on any page-map mutation (`map`/`unmap`/`protect`/
+    /// `map_region`/`supply_page`/`restore_from`), so browser wasm-JIT caches its page-state table.
+    map_version: AtomicU64,
     state: RwLock<MemState>,
     null_guard: u64,
     /// §2.2 demand-paged declared window byte limit (`0` when not demand-paged).
@@ -97,6 +102,29 @@ impl BytecodeMem {
         reserved_log2: u8,
         initial_data: &[InitialData],
     ) -> Result<Arc<BytecodeMem>, Trap> {
+        Self::new_over_region_with_opts(
+            region,
+            initial_log2,
+            reserved_log2,
+            initial_data,
+            true,
+            None,
+        )
+    }
+
+    /// Wrap an embedder-supplied [`temen_mem::Region`] with explicit data-seeding and optional
+    /// initial page-map restoration (used by `browser/` warm-snapshot sessions and reactors).
+    ///
+    /// `initial_page_map` entries use `(byte_offset, kind)` matching [`Self::map_info`] (`0 = Ro`,
+    /// `1 = Rw`, `2 = Unmapped`).
+    pub fn new_over_region_with_opts(
+        region: Arc<Region>,
+        initial_log2: u8,
+        reserved_log2: u8,
+        initial_data: &[InitialData],
+        seed_data: bool,
+        initial_page_map: Option<&[(u64, u8)]>,
+    ) -> Result<Arc<BytecodeMem>, Trap> {
         let page = host_page_size();
         let initial_bytes = 1u64
             .checked_shl(u32::from(initial_log2))
@@ -116,23 +144,26 @@ impl BytecodeMem {
 
         let npages = initial_bytes.div_ceil(page) as usize;
         let mut prots = vec![PageProt::Rw; npages];
+        let mut mapped_bytes = initial_bytes;
 
-        for d in initial_data {
-            let end = d
-                .offset
-                .checked_add(d.bytes.len() as u64)
-                .ok_or(Trap::MemoryFault)?;
-            if end > initial_bytes {
-                return Err(Trap::MemoryFault);
-            }
-            region.write_from(d.offset, &d.bytes);
-            if d.readonly && !d.bytes.is_empty() {
-                let aligned_off = d.offset & !(page - 1);
-                let aligned_end = end.div_ceil(page) * page;
-                let first_pg = (aligned_off / page) as usize;
-                let last_pg = (aligned_end / page) as usize;
-                for p in prots.iter_mut().take(last_pg.min(npages)).skip(first_pg) {
-                    *p = PageProt::Ro;
+        if seed_data {
+            for d in initial_data {
+                let end = d
+                    .offset
+                    .checked_add(d.bytes.len() as u64)
+                    .ok_or(Trap::MemoryFault)?;
+                if end > initial_bytes {
+                    return Err(Trap::MemoryFault);
+                }
+                region.write_from(d.offset, &d.bytes);
+                if d.readonly && !d.bytes.is_empty() {
+                    let aligned_off = d.offset & !(page - 1);
+                    let aligned_end = end.div_ceil(page) * page;
+                    let first_pg = (aligned_off / page) as usize;
+                    let last_pg = (aligned_end / page) as usize;
+                    for p in prots.iter_mut().take(last_pg.min(npages)).skip(first_pg) {
+                        *p = PageProt::Ro;
+                    }
                 }
             }
         }
@@ -150,12 +181,44 @@ impl BytecodeMem {
             0
         };
 
+        if let Some(entries) = initial_page_map {
+            for &(off, kind) in entries {
+                if !off.is_multiple_of(page) || off >= reserved_bytes {
+                    continue;
+                }
+                let pg = (off / page) as usize;
+                let prot = match kind {
+                    0 => PageProt::Ro,
+                    1 => PageProt::Rw,
+                    2 => PageProt::None,
+                    _ => continue,
+                };
+                if pg >= prots.len() {
+                    if prot == PageProt::None {
+                        continue;
+                    }
+                    let needed = off.saturating_add(page);
+                    if region.can_grow() && needed > region.len() && !region.grow_to(needed) {
+                        return Err(Trap::MemoryFault);
+                    }
+                    if needed > region.len() {
+                        return Err(Trap::MemoryFault);
+                    }
+                    prots.resize(pg + 1, PageProt::None);
+                    mapped_bytes = mapped_bytes.max(needed);
+                }
+                prots[pg] = prot;
+            }
+        }
+
         Ok(Arc::new(BytecodeMem {
             region,
             page_size: page,
             reserved_log2: res_log2,
             reserved: reserved_bytes,
-            mapped: AtomicU64::new(initial_bytes),
+            initial_mapped: initial_bytes,
+            mapped: AtomicU64::new(mapped_bytes),
+            map_version: AtomicU64::new(0),
             state: RwLock::new(MemState {
                 prots,
                 backed: BTreeMap::new(),
@@ -200,7 +263,9 @@ impl BytecodeMem {
             page_size: page,
             reserved_log2: self.reserved_log2,
             reserved: self.reserved,
+            initial_mapped: self.initial_mapped,
             mapped: AtomicU64::new(mapped),
+            map_version: AtomicU64::new(0),
             state: RwLock::new(MemState {
                 prots: st.prots.clone(),
                 backed: st.backed.clone(),
@@ -256,6 +321,7 @@ impl BytecodeMem {
         st.prots = snap_prots;
         st.backed = snap_backed;
         st.shadow = snap_shadow;
+        self.map_version.fetch_add(1, Ordering::Release);
     }
 
     /// Snapshot the current bytes of every `SharedBacking`-aliased page so debugger rollback can
@@ -326,6 +392,99 @@ impl BytecodeMem {
         &self.region
     }
 
+    /// True if this window's backing is addressable as one contiguous flat byte span (required by
+    /// browser wasm-JIT emitted code: either raw pointer in host linear memory or a `Region::Foreign`).
+    #[inline]
+    pub fn one_span(&self) -> bool {
+        self.region.raw_base().is_some() || self.region.foreign_id().is_some()
+    }
+
+    /// Foreign memory id if backed by a browser `Region::Foreign` (`None` otherwise).
+    #[inline]
+    pub fn foreign_id(&self) -> Option<u32> {
+        self.region.foreign_id()
+    }
+
+    /// True if any page of this window is currently aliased to a §13 `SharedRegion`.
+    pub fn has_aliased(&self) -> bool {
+        !self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .backed
+            .is_empty()
+    }
+
+    /// Admitted byte set as a single `[0, H)` scalar bound for non-page-checked wasm-JIT tier-up,
+    /// or `None` when any page outside `[0, null_guard)` is `Ro`, `Unmapped` below a higher `Rw`,
+    /// or aliased to a `SharedRegion`.
+    pub fn scalar_extent(&self) -> Option<u64> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if !st.backed.is_empty() {
+            return None;
+        }
+        let page = self.page_size;
+        let guard_pages = self.null_guard.div_ceil(page) as usize;
+        let init_pages = self.initial_mapped.div_ceil(page) as usize;
+        let mut high = self.initial_mapped;
+        for (pg, &prot) in st.prots.iter().enumerate() {
+            if pg < guard_pages {
+                if prot != PageProt::None {
+                    return None;
+                }
+                continue;
+            }
+            let start = (pg as u64).saturating_mul(page);
+            if pg < init_pages {
+                if prot != PageProt::Rw {
+                    return None;
+                }
+            } else {
+                match prot {
+                    PageProt::None => {}
+                    PageProt::Rw if start == high => high = high.saturating_add(page),
+                    _ => return None,
+                }
+            }
+        }
+        let ext = high.min(self.reserved);
+        (ext <= self.region.len()).then_some(ext)
+    }
+
+    /// Monotonic page-map mutation counter for browser wasm-JIT page-state table caching.
+    #[inline]
+    pub fn map_version(&self) -> u64 {
+        self.map_version.load(Ordering::Acquire)
+    }
+
+    /// Page-map snapshot `(page_size, declared_mapped, reserved, entries)` matching
+    /// `build_pagestate_table` (`0 = Ro`, `1 = Rw`, `2 = Unmapped`, `3 = Backed`).
+    pub fn map_info(&self) -> (u64, u64, u64, Vec<(u64, u8)>) {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let page = self.page_size;
+        let init_pages = self.initial_mapped.div_ceil(page) as usize;
+        let mut entries = Vec::new();
+        for (pg, &prot) in st.prots.iter().enumerate() {
+            let off = (pg as u64).saturating_mul(page);
+            if st.backed.contains_key(&(pg as u64)) {
+                entries.push((off, 3u8));
+            } else if pg < init_pages {
+                match prot {
+                    PageProt::Ro => entries.push((off, 0u8)),
+                    PageProt::None => entries.push((off, 2u8)),
+                    PageProt::Rw => {}
+                }
+            } else {
+                match prot {
+                    PageProt::Ro => entries.push((off, 0u8)),
+                    PageProt::Rw => entries.push((off, 1u8)),
+                    PageProt::None => {}
+                }
+            }
+        }
+        (page, self.initial_mapped, self.reserved, entries)
+    }
+
     #[inline]
     pub fn mapped(&self) -> u64 {
         self.mapped.load(Ordering::Acquire)
@@ -342,6 +501,7 @@ impl BytecodeMem {
             *p = PageProt::None;
         }
         self.demand_limit.store(initial_bytes, Ordering::Release);
+        self.map_version.fetch_add(1, Ordering::Release);
     }
 
     /// Declared window byte limit for §2.2 demand paging (`0` when not demand-paged).
@@ -373,6 +533,7 @@ impl BytecodeMem {
         }
         self.region.write_from(page_base, bytes);
         st.prots[pg] = PageProt::Rw;
+        self.map_version.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -676,6 +837,7 @@ impl GuestMem for BytecodeMem {
         if rounded_end > old {
             self.mapped.store(rounded_end, Ordering::Release);
         }
+        self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -697,6 +859,7 @@ impl GuestMem for BytecodeMem {
             }
         }
         let _ = rounded_end;
+        self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -792,6 +955,7 @@ impl GuestMem for BytecodeMem {
                 }
             }
         }
+        self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -855,6 +1019,7 @@ impl GuestMem for BytecodeMem {
         if rounded_end > cur_mapped {
             self.mapped.store(rounded_end, Ordering::Release);
         }
+        self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 

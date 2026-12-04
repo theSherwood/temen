@@ -62,7 +62,7 @@ pub extern "C" fn run_roundtrip() -> i64 {
     let Ok(m2) = temen_encode::decode_module(&bytes) else {
         return i64::MIN;
     };
-    match run_exec(&m2, &[Value::I64(1)]) {
+    match run_exec(&m2, &[1]) {
         (STATUS_OK, x) => x,
         _ => i64::MIN,
     }
@@ -103,7 +103,7 @@ pub extern "C" fn run_guest(n: i64) -> i64 {
     let Ok(m) = temen_text::parse_module(ALU) else {
         return i64::MIN;
     };
-    match run_exec(&m, &[Value::I64(n)]) {
+    match run_exec(&m, &[n]) {
         (STATUS_OK, x) => x,
         _ => i64::MIN,
     }
@@ -506,23 +506,12 @@ pub extern "C" fn temen_status() -> i32 {
 /// Execute function 0 of `m` on `temen_runtime` (`Engine::Bytecode`, `RunMode::Cooperative`)
 /// with `args` and a deny-all capability set, returning `(status, value)` matching the
 /// [`temen_run`] / [`temen_run0`] ABI. Shared by the wasm entry points and native `gencorpus`.
-pub fn run_exec(m: &temen_ir::Module, args: &[Value]) -> (i32, i64) {
-    let raw_args: Vec<i64> = args
-        .iter()
-        .map(|v| match *v {
-            Value::I32(x) => x as i64,
-            Value::I64(x) => x,
-            Value::F32(x) => x.to_bits() as i64,
-            Value::F64(x) => x.to_bits() as i64,
-            Value::Ref(x) => x as i64,
-            Value::V128(b) => i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-        })
-        .collect();
+pub fn run_exec(m: &temen_ir::Module, args: &[i64]) -> (i32, i64) {
     let Ok(eng) = temen_runtime::compile_bytecode(m) else {
         return (STATUS_UNSUPPORTED, 0);
     };
     let cfg = run_config(DEFAULT_FUEL);
-    let out = temen_runtime::run(eng, 0, &raw_args, cfg);
+    let out = temen_runtime::run(eng, 0, args, cfg);
     match out.exit {
         temen_kernel::ContextExit::Returned(vals) => {
             if matches!(
@@ -544,7 +533,7 @@ pub fn run_exec(m: &temen_ir::Module, args: &[Value]) -> (i32, i64) {
 /// Decode the `len` bytes at `ptr` as an Temen IR module, run function 0 on `temen_runtime` with
 /// `args` and a deny-all `Host`, and return its first `i64` result (`0` on any non-`OK` status —
 /// read [`temen_status`] to disambiguate). Sets [`LAST_STATUS`]. Shared by [`temen_run`]/[`temen_run0`].
-fn run_at(ptr: *const u8, len: usize, args: &[Value]) -> i64 {
+fn run_at(ptr: *const u8, len: usize, args: &[i64]) -> i64 {
     let set = |s: i32| unsafe { LAST_STATUS = s };
     // SAFETY: the host guarantees `[ptr, ptr+len)` is a live `temen_alloc`ation it just filled.
     let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
@@ -563,7 +552,7 @@ fn run_at(ptr: *const u8, len: usize, args: &[Value]) -> i64 {
 /// Run the encoded module at `[ptr, ptr+len)` passing a single `i64` argument (the common shape).
 #[no_mangle]
 pub extern "C" fn temen_run(ptr: *const u8, len: usize, arg: i64) -> i64 {
-    run_at(ptr, len, &[Value::I64(arg)])
+    run_at(ptr, len, &[arg])
 }
 
 /// Run the encoded module at `[ptr, ptr+len)` with **no** arguments — e.g. the `() -> (i64)` thread
@@ -3389,16 +3378,7 @@ fn attach_browser_stream_tees(pb: &temen_runtime::StdPowerbox) {
 /// Pump a `temen-runtime::CoopPump` firing any virtual timer deadlines immediately until all
 /// remaining tasks are parked on external I/O (stdin/terminal) or the root finishes.
 fn pump_clockless(pump: &mut temen_runtime::CoopPump) -> temen_runtime::PumpStep {
-    loop {
-        match pump.pump() {
-            temen_runtime::PumpStep::Idle {
-                next_deadline_ns: Some(ns),
-            } => {
-                pump.pass_time(ns.max(1));
-            }
-            other => return other,
-        }
-    }
+    pump.run_clockless()
 }
 
 // The capability-side half of a moment is **each capability's own state**, declared once by the
@@ -5403,10 +5383,6 @@ fn pg_pump(s: &mut PgSession) -> i32 {
     let stdout = all_stdout.get(s.stdout_pos..).unwrap_or(&[]).to_vec();
     s.stdout_pos = all_stdout.len();
     match ev {
-        temen_runtime::PumpStep::Idle { .. } => pg_report(PbOutcome {
-            stdout,
-            ..PbOutcome::refused(STATUS_OK)
-        }),
         temen_runtime::PumpStep::Done(out) => {
             s.ended = true;
             let mut pb_out =
@@ -5416,6 +5392,10 @@ fn pg_pump(s: &mut PgSession) -> i32 {
             }
             pg_report(pb_out)
         }
+        _ => pg_report(PbOutcome {
+            stdout,
+            ..PbOutcome::refused(STATUS_OK)
+        }),
     }
 }
 
@@ -7145,7 +7125,6 @@ pub extern "C" fn temen_bash_coop_pump() -> i32 {
         return BASH_COOP_DONE;
     }
     match pump_clockless(&mut s.run) {
-        temen_runtime::PumpStep::Idle { .. } => BASH_COOP_IDLE,
         temen_runtime::PumpStep::Done(out) => match out.exit {
             temen_kernel::ContextExit::Returned(_) => {
                 s.exit = Some(0);
@@ -7161,6 +7140,7 @@ pub extern "C" fn temen_bash_coop_pump() -> i32 {
                 BASH_COOP_TRAP
             }
         },
+        _ => BASH_COOP_IDLE,
     }
 }
 
@@ -8957,6 +8937,7 @@ fn slot_offs(types: &[temen_ir::ValType]) -> Vec<usize> {
 ///
 /// SAFETY: the caller guarantees `args_ptr + off` addresses the full slot(s) of `ty` (8 bytes, 16
 /// for `v128`) inside the env scratch.
+#[cfg(test)]
 unsafe fn read_slot_value(ty: temen_ir::ValType, args_ptr: *const u8, off: usize) -> Value {
     let raw8 = || -> u64 {
         let mut b = [0u8; 8];
@@ -8982,6 +8963,7 @@ unsafe fn read_slot_value(ty: temen_ir::ValType, args_ptr: *const u8, off: usize
 ///
 /// SAFETY: the caller guarantees `args_ptr + off` addresses the full slot(s) of `v`'s type (8
 /// bytes, 16 for `v128`) inside the env scratch.
+#[cfg(test)]
 unsafe fn write_slot_value(v: &Value, args_ptr: *mut u8, off: usize) -> bool {
     let put8 = |raw: u64| {
         let b = raw.to_le_bytes();
@@ -9792,24 +9774,38 @@ pub extern "C" fn temen_wasmjit_call_interp(func: u32, args_ptr: *mut u8) -> i32
     let Some(callee) = m.funcs.get(func as usize) else {
         return 1;
     };
+    let is_scalar = |t: &temen_ir::ValType| {
+        matches!(
+            t,
+            temen_ir::ValType::I32
+                | temen_ir::ValType::I64
+                | temen_ir::ValType::F32
+                | temen_ir::ValType::F64
+        )
+    };
+    if !callee.params.iter().all(is_scalar) || !callee.results.iter().all(is_scalar) {
+        return 1;
+    }
     let nresults = callee.results.len();
-    // SAFETY: the host guarantees `args_ptr` addresses the signature's full slot span (the env
-    // scratch, sized by `temen_wasmjit_env_bytes`).
-    let args: Vec<Value> = callee
-        .params
-        .iter()
-        .zip(slot_offs(&callee.params))
-        .map(|(t, o)| unsafe { read_slot_value(*t, args_ptr, o) })
+    let args: Vec<i64> = slot_offs(&callee.params)
+        .into_iter()
+        .map(|o| {
+            let mut b = [0u8; 8];
+            // SAFETY: host guarantees `args_ptr` addresses the full slot span inside env scratch.
+            unsafe { core::ptr::copy_nonoverlapping(args_ptr.add(o), b.as_mut_ptr(), 8) };
+            i64::from_le_bytes(b)
+        })
         .collect();
-    let mut fuel = u64::MAX;
-    match bytecode::compile_and_run(m, func, &args, &mut fuel) {
-        Some(Ok(vals)) if vals.len() == nresults => {
-            let offs = slot_offs(&callee.results);
-            for (i, v) in vals.iter().enumerate() {
-                // SAFETY: `args_ptr + offs[i]` is within the env scratch (result slots overlay args).
-                if !unsafe { write_slot_value(v, args_ptr, offs[i]) } {
-                    return 1; // ref/cap result: not marshallable through the scratch
-                }
+    let Ok(eng) = temen_runtime::compile_bytecode(m) else {
+        return 1;
+    };
+    let out = temen_runtime::run(eng, func, &args, run_config(u64::MAX));
+    match out.exit {
+        temen_kernel::ContextExit::Returned(vals) if vals.len() == nresults => {
+            for (v, o) in vals.iter().zip(slot_offs(&callee.results)) {
+                let b = (*v as u64).to_le_bytes();
+                // SAFETY: `args_ptr + o` is within the env scratch (result slots overlay args).
+                unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), args_ptr.add(o), 8) };
             }
             0
         }
@@ -10629,7 +10625,7 @@ block 0 (v0: i64) {
     let Ok(m) = temen_text::parse_module(S) else {
         return -1;
     };
-    match run_exec(&m, &[Value::I64(21)]) {
+    match run_exec(&m, &[21]) {
         (STATUS_OK, x) => x,
         _ => -1,
     }
@@ -10801,7 +10797,7 @@ block 2 (v5: i64, v6: i64) {
     let Ok(m) = temen_text::parse_module(T) else {
         return -1;
     };
-    match run_exec(&m, &[Value::I64(5)]) {
+    match run_exec(&m, &[5]) {
         (STATUS_OK, x) => x,
         _ => -1,
     }
@@ -10861,7 +10857,7 @@ block 0 (v0: i64) {
     };
     // arg = bits(4.0) = 0x4010000000000000; sqrt(4.0) = 2.0 = bits 0x4000000000000000.
     let arg = 0x4010000000000000u64 as i64;
-    match run_exec(&m, &[Value::I64(arg)]) {
+    match run_exec(&m, &[arg]) {
         (STATUS_OK, x) => x,
         _ => -1,
     }

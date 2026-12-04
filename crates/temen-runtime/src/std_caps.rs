@@ -141,6 +141,41 @@ impl CapHandler for CapRouter {
             fb.on_exec_commit(remap_pairs);
         }
     }
+
+    fn handler_parks(&self, handle: i32, type_id: u32) -> crate::OpParks {
+        self.resolve(type_id, handle)
+            .map_or(crate::OpParks::Never, |h| h.handler_parks(handle, type_id))
+    }
+
+    fn import_parks(&self, handle: i32, type_id: u32, name: &str) -> Option<crate::OpParks> {
+        self.resolve(type_id, handle)
+            .and_then(|h| h.import_parks(handle, type_id, name))
+    }
+
+    fn host_procs_park(&self) -> crate::OpParks {
+        let mut acc = crate::OpParks::Never;
+        for (&(tid, _), h) in &self.by_type_handle {
+            if tid == temen_ir::cap_id::HOST_PROC {
+                acc = acc.join(h.host_procs_park());
+            }
+        }
+        if let Some(h) = self.by_type.get(&temen_ir::cap_id::HOST_PROC) {
+            acc = acc.join(h.host_procs_park());
+        }
+        if let Some(ref fb) = self.fallback {
+            acc = acc.join(fb.host_procs_park());
+        }
+        acc
+    }
+
+    fn stdin_blocking(&self) -> bool {
+        if let Some(h) = self.resolve(temen_ir::cap_id::STREAM, STD_HANDLE_STDIN) {
+            if h.stdin_blocking() {
+                return true;
+            }
+        }
+        self.fallback.as_ref().is_some_and(|fb| fb.stdin_blocking())
+    }
 }
 
 /// Inner handle numbers used by [`StdPowerbox`] for §3e capabilities.
@@ -713,6 +748,13 @@ impl CapHandler for StdPowerbox {
     fn reexec_on_replay(&self, _handle: i32, type_id: u32, _op: u32) -> bool {
         type_id != cap_id::CLOCK
     }
+
+    fn stdin_blocking(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stdin_blocking
+    }
 }
 
 /// One in-flight host-completed capability request parked via [`DeclaredCapHub`] (DAP `hostCaps`
@@ -732,6 +774,7 @@ type CallerKey = (DomainId, ContextId, i32, u32);
 struct DeclaredCapState {
     next_id: u64,
     pending: HashMap<u64, (CallerKey, DeclaredCapRequest)>,
+    announced: std::collections::VecDeque<u64>,
     active_by_caller: HashMap<CallerKey, u64>,
     completed: HashMap<CallerKey, i64>,
     /// Delivered answers in completion order so rewinding via `seek` / `undo_to` and re-running
@@ -760,6 +803,17 @@ impl DeclaredCapHub {
             hub: Arc::clone(self),
             name: name.into(),
         })
+    }
+
+    /// Pop the next newly parked request `id` not yet surfaced to [`crate::CoopPump`].
+    pub fn take_announced(&self) -> Option<u64> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(id) = st.announced.pop_front() {
+            if st.pending.contains_key(&id) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     /// Return the first outstanding parked request, if any (ordered by lowest request `id`).
@@ -802,6 +856,7 @@ impl DeclaredCapHub {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.replay_cursor = cursor.min(st.history.len());
         st.pending.clear();
+        st.announced.clear();
         st.active_by_caller.clear();
         st.completed.clear();
     }
@@ -866,6 +921,7 @@ impl CapHandler for DeclaredCapHandler {
                 waitable,
             };
             st.pending.insert(id, (caller, req));
+            st.announced.push_back(id);
             st.active_by_caller.insert(caller, id);
             waitable
         };
@@ -886,6 +942,14 @@ impl CapHandler for DeclaredCapHandler {
 
     fn reexec_on_replay(&self, _handle: i32, _type_id: u32, _op: u32) -> bool {
         true
+    }
+
+    fn handler_parks(&self, _handle: i32, _type_id: u32) -> crate::OpParks {
+        crate::OpParks::OnHost
+    }
+
+    fn host_procs_park(&self) -> crate::OpParks {
+        crate::OpParks::OnHost
     }
 }
 

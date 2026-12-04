@@ -3191,6 +3191,24 @@ impl RuntimeDebugSession {
                 self.maybe_checkpoint();
                 DebugStop::Step
             }
+
+            Step::TierUp { func, args, .. } => {
+                let img = task.world.image();
+                let res = task.exec.decline_tierup(
+                    img.code(),
+                    func,
+                    &args,
+                    temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
+                );
+                drop(img);
+                match res {
+                    Ok(()) => {
+                        self.runnable.push_back(task);
+                        DebugStop::Step
+                    }
+                    Err(t) => self.handle_task_finished(task, ContextExit::Trapped(t), root_id),
+                }
+            }
         }
     }
 

@@ -23,6 +23,7 @@ pub mod mem;
 pub mod powerbox;
 pub mod region;
 pub mod std_caps;
+pub mod tierup;
 
 use std::sync::Arc;
 use temen_bytecode::{compile_module, Code, CompileError};
@@ -56,6 +57,10 @@ pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, Shar
 pub use temen_snapshot::runtime::{
     DurableHandleKind, DurableHandleSnap, JitTableSnap, JitUnitSnap, RuntimeArtifact,
     RuntimeSnapshotError,
+};
+pub use tierup::{
+    Footprint, Hotness, LeafEmitter, LeafOffer, ModuleEmitter, ModuleOffer, OpParks, PageMapInfo,
+    ProgramEmit, TierUpConfig, UnitSig,
 };
 
 /// Closed set of execution engines (Decision 5).
@@ -324,6 +329,28 @@ pub trait CapHandler: Send + Sync {
     /// the `(old_handle, new_handle)` remap table of carried capabilities so personalities (e.g.
     /// `temen-posix`) can re-base their heap, clear handler masks, and remap `CorePipeToken`s.
     fn on_exec_commit(&self, _remap_pairs: &[(i32, i32)]) {}
+
+    /// Leaf-tier-up parking classification for a call to `(handle, type_id)`.
+    fn handler_parks(&self, _handle: i32, _type_id: u32) -> OpParks {
+        OpParks::Never
+    }
+
+    /// Optional personality-specific parking classification for a named import bound to
+    /// `(handle, type_id)` (e.g. `temen-posix` classifying `__px_read`/`__px_waitpid`).
+    fn import_parks(&self, _handle: i32, _type_id: u32, _name: &str) -> Option<OpParks> {
+        None
+    }
+
+    /// Conservative parking classification across all `HOST_PROC` handlers reachable via dynamic
+    /// inline `call.cap HOST_PROC` handles.
+    fn host_procs_park(&self) -> OpParks {
+        OpParks::Never
+    }
+
+    /// True if `Stream(In)` reads may park waiting for external input (blocking stdin).
+    fn stdin_blocking(&self) -> bool {
+        false
+    }
 }
 
 /// Default capability handler when no capabilities are granted: fails closed with `CapFault`.
@@ -354,6 +381,10 @@ pub type OnDomainCreated = Arc<dyn Fn(DomainId, DomainControl) + Send + Sync>;
 /// the child spawn.
 pub type ChildWindowFactory = Arc<dyn Fn(u8) -> Option<Arc<temen_mem::Region>> + Send + Sync>;
 
+/// Optional browser wasm-JIT emitter invoked whenever a §22 guest-JIT unit is compiled, returning
+/// emitted wasm bytes (`Some`) so `CoopPump` can surface `PumpStep::JitInvoke` on invoke.
+pub type JitWasmEmitter = Arc<dyn Fn(&Module) -> Option<Arc<[u8]>> + Send + Sync>;
+
 /// Configuration for running a compiled [`Engine`] module in a [`DomainWorld`].
 pub struct RunConfig {
     /// 3-dimension durable budget ceiling (`mem`, `fuel`, `tasks`) + D66 `lanes`.
@@ -378,6 +409,12 @@ pub struct RunConfig {
     /// Optional pre-allocated [`temen_mem::Region`] (e.g. `browser/` `Region::Foreign` or
     /// `Region::shared`) mounted directly as the backing window for `Engine::Bytecode`.
     pub external_region: Option<Arc<temen_mem::Region>>,
+    /// When `external_region` is set, whether to copy `initial_data` segments into it (`true` by
+    /// default; `false` for warm-snapshot restores whose bytes are already seeded).
+    pub external_region_seed: bool,
+    /// Optional initial page-map entries `(byte_offset, kind)` (`0 = Ro`, `1 = Rw`, `2 = Unmapped`)
+    /// applied to `external_region` on open (warm-snapshot and reactor restores).
+    pub external_region_page_map: Option<Vec<(u64, u8)>>,
     /// Optional factory minting a custom [`temen_mem::Region`] for each detached child window
     /// (inherited by all descendant domains in the runtime).
     pub child_window: Option<ChildWindowFactory>,
@@ -414,6 +451,10 @@ pub struct RunConfig {
     /// compilations (supplied by personalities such as `temen-posix` so `temen-runtime` remains
     /// OS-neutral while runtime-compiled fork callers work natively on Cranelift).
     pub fork_transform: Option<ForkTransformFn>,
+    /// Optional browser wasm-JIT emitter for §22 guest-JIT units (`PumpStep::JitInvoke`).
+    pub jit_wasm_emitter: Option<JitWasmEmitter>,
+    /// Optional [`DeclaredCapHub`] for host-completed async capabilities (`PumpStep::CapPark`).
+    pub declared_caps: Option<Arc<DeclaredCapHub>>,
 }
 
 /// Optional personality hook that instruments an un-instrumented `Module` for Cranelift `fork()`
@@ -433,6 +474,8 @@ impl Default for RunConfig {
             init_mem: None,
             args_blob: None,
             external_region: None,
+            external_region_seed: true,
+            external_region_page_map: None,
             child_window: None,
             #[cfg(not(target_family = "wasm"))]
             deadline: None,
@@ -446,6 +489,8 @@ impl Default for RunConfig {
             module_digest: None,
             code_cache: None,
             fork_transform: None,
+            jit_wasm_emitter: None,
+            declared_caps: None,
         }
     }
 }

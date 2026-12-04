@@ -708,6 +708,8 @@ pub struct ExecState {
     upcall_frames: Vec<usize>,
     /// Per-context durable shadow-region base (`Inst::DurableShadowBase`, `#3203`).
     durable_shadow_base: u64,
+    /// Optional browser wasm-JIT tier-up tracker (`None` on all non-tier-up paths).
+    tierup: Option<Box<crate::tierup::TierUpTracker>>,
 }
 
 impl ExecState {
@@ -765,7 +767,69 @@ impl ExecState {
             scratch_moves: Vec::new(),
             upcall_frames: Vec::new(),
             durable_shadow_base: 0,
+            tierup: None,
         })
+    }
+
+    /// Attach wasm-JIT tier-up tracking for program `module` under `emit`.
+    pub fn set_tierup(&mut self, module: u32, emit: crate::tierup::ProgramEmit) {
+        self.tierup = Some(Box::new(crate::tierup::TierUpTracker::new(module, emit)));
+    }
+
+    /// True if this task's attached tier-up emit carries per-access page checks (`#750`).
+    #[inline]
+    pub fn tierup_page_checked(&self) -> bool {
+        self.tierup.as_ref().is_some_and(|tu| tu.emit.page_checked)
+    }
+
+    /// Record an emitted tier-up call returning after burning `work` safepoints (`#2474`).
+    pub fn emitted_returned(&mut self, module: u32, func: u32, work: u64) {
+        if let Some(ref mut tu) = self.tierup {
+            tu.emitted_returned(module, func, work);
+        }
+    }
+
+    /// Decline a [`Step::TierUp`] pause (e.g. window not tier-up representable) and push an
+    /// ordinary interpreted frame for `code.funcs[func](args)` into the pending destination.
+    pub fn decline_tierup(
+        &mut self,
+        code: &Code,
+        func: u32,
+        args: &[i64],
+        max_call_depth: usize,
+    ) -> Result<(), Trap> {
+        let Some(callee) = code.funcs.get(func as usize) else {
+            return Err(Trap::IndirectCallType);
+        };
+        let Some(p) = self.pending.take() else {
+            return Err(Trap::Malformed);
+        };
+        if args.len() != callee.num_params as usize || p.count != callee.num_results {
+            return Err(Trap::Malformed);
+        }
+        if self.frames.len() >= max_call_depth {
+            return Err(Trap::StackOverflow);
+        }
+        let new_base = self.regs.len();
+        self.regs
+            .resize(new_base + callee.num_regs as usize, Reg::default());
+        for (i, &a) in args.iter().enumerate() {
+            self.regs[new_base + i] = Reg::from_i64(a);
+        }
+        self.frames.push(Frame {
+            unit_code: None,
+            unit_id: 0,
+            func,
+            pc: 0,
+            base_reg: new_base,
+            ret_dst: p.base_reg + p.dst_reg as usize,
+        });
+        if let Some(ref mut tu) = self.tierup {
+            if tu.samples_interp(func) {
+                tu.enter_interp(self.frames.len(), func);
+            }
+        }
+        Ok(())
     }
 
     /// Decision 31 (#3155): push an ordinary call frame for a §22 `Jit.invoke` unit entry
@@ -1285,6 +1349,9 @@ fn step_inner<const SINGLE_STEP: bool>(
                 }
                 return Step::Yield(YieldReason::FuelRefill);
             }
+            if let Some(ref mut tu) = state.tierup {
+                tu.work = tu.work.wrapping_add(1);
+            }
             #[allow(unused_assignments)]
             {
                 quantum -= 1;
@@ -1746,6 +1813,9 @@ fn step_inner<const SINGLE_STEP: bool>(
                     .filter(|&&d| d > cp.frame_depth)
                     .count() as u32;
                 state.upcall_frames.retain(|&d| d <= cp.frame_depth);
+                if let Some(ref mut tu) = state.tierup {
+                    tu.leave_interp(cp.frame_depth + 1);
+                }
                 state.frames.truncate(cp.frame_depth);
                 let target_frame = state.frames.last_mut().unwrap();
                 let target_base = target_frame.base_reg;
@@ -1762,12 +1832,36 @@ fn step_inner<const SINGLE_STEP: bool>(
             // ---- Calls & capability dispatch ----
             BcOp::Call {
                 dst,
-                nresults: _,
+                nresults,
                 func,
                 args_start,
                 args_len,
             } => {
                 safepoint!(pc);
+                let a_start = args_start as usize;
+                let a_len = args_len as usize;
+                if cur_unit_id == 0 {
+                    if let Some(ref tu) = state.tierup {
+                        if tu.should_tierup(func) {
+                            let mut args = Vec::with_capacity(a_len);
+                            for i in 0..a_len {
+                                let src_reg = f.arg_regs[a_start + i] as usize;
+                                args.push(state.regs[base + src_reg].i64());
+                            }
+                            state.pending = Some(PendingResult {
+                                base_reg: base,
+                                dst_reg: dst,
+                                count: nresults,
+                                op_pc: pc,
+                            });
+                            return Step::TierUp {
+                                module: tu.module,
+                                func,
+                                args: args.into_boxed_slice(),
+                            };
+                        }
+                    }
+                }
                 if state.frames.len() >= cfg.max_call_depth {
                     return Step::Finished(ContextExit::Trapped(Trap::StackOverflow));
                 }
@@ -1776,8 +1870,6 @@ fn step_inner<const SINGLE_STEP: bool>(
                 state
                     .regs
                     .resize(new_base + callee.num_regs as usize, Reg::default());
-                let a_start = args_start as usize;
-                let a_len = args_len as usize;
                 for i in 0..a_len {
                     let src_reg = f.arg_regs[a_start + i] as usize;
                     state.regs[new_base + i] = state.regs[base + src_reg];
@@ -1790,10 +1882,17 @@ fn step_inner<const SINGLE_STEP: bool>(
                     base_reg: new_base,
                     ret_dst: base + dst as usize,
                 });
+                if cur_unit_id == 0 {
+                    if let Some(ref mut tu) = state.tierup {
+                        if tu.samples_interp(func) {
+                            tu.enter_interp(state.frames.len(), func);
+                        }
+                    }
+                }
             }
             BcOp::CallIndirect {
                 dst,
-                nresults: _,
+                nresults,
                 expected_type,
                 idx,
                 args_start,
@@ -1809,6 +1908,30 @@ fn step_inner<const SINGLE_STEP: bool>(
                 let Some((target_unit_code, target_unit_id, func)) = resolved else {
                     return Step::Finished(ContextExit::Trapped(Trap::IndirectCallType));
                 };
+                let a_start = args_start as usize;
+                let a_len = args_len as usize;
+                if target_unit_id == 0 {
+                    if let Some(ref tu) = state.tierup {
+                        if tu.should_tierup(func) {
+                            let mut args = Vec::with_capacity(a_len);
+                            for i in 0..a_len {
+                                let src_reg = f.arg_regs[a_start + i] as usize;
+                                args.push(state.regs[base + src_reg].i64());
+                            }
+                            state.pending = Some(PendingResult {
+                                base_reg: base,
+                                dst_reg: dst,
+                                count: nresults,
+                                op_pc: pc,
+                            });
+                            return Step::TierUp {
+                                module: tu.module,
+                                func,
+                                args: args.into_boxed_slice(),
+                            };
+                        }
+                    }
+                }
                 if state.frames.len() >= cfg.max_call_depth {
                     return Step::Finished(ContextExit::Trapped(Trap::StackOverflow));
                 }
@@ -1818,8 +1941,6 @@ fn step_inner<const SINGLE_STEP: bool>(
                 state
                     .regs
                     .resize(new_base + callee.num_regs as usize, Reg::default());
-                let a_start = args_start as usize;
-                let a_len = args_len as usize;
                 for i in 0..a_len {
                     let src_reg = f.arg_regs[a_start + i] as usize;
                     state.regs[new_base + i] = state.regs[base + src_reg];
@@ -1832,6 +1953,13 @@ fn step_inner<const SINGLE_STEP: bool>(
                     base_reg: new_base,
                     ret_dst: base + dst as usize,
                 });
+                if target_unit_id == 0 {
+                    if let Some(ref mut tu) = state.tierup {
+                        if tu.samples_interp(func) {
+                            tu.enter_interp(state.frames.len(), func);
+                        }
+                    }
+                }
             }
             BcOp::CapCall {
                 dst,
@@ -1923,6 +2051,9 @@ fn step_inner<const SINGLE_STEP: bool>(
                 // Prune any setjmp checkpoints created in the returning frame.
                 let new_depth = state.frames.len();
                 state.setjmps.retain(|c| c.frame_depth <= new_depth);
+                if let Some(ref mut tu) = state.tierup {
+                    tu.leave_interp(popped_depth);
+                }
 
                 if state.upcall_frames.last() == Some(&popped_depth) {
                     state.upcall_frames.pop();

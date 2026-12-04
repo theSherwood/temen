@@ -366,6 +366,10 @@ pub(crate) struct CoopSpawn {
     pub world: Arc<DomainWorld>,
     pub exec: ExecState,
     pub tls: i64,
+    /// Present for fresh starts (§14 `spawn` and POSIX `pspawn`); `None` for mid-execution `fork`.
+    pub entry: Option<(u32, Vec<i64>)>,
+    /// True for §14 `spawn` (eligible for `TierUpConfig::modules` as well as `leaf`).
+    pub is_child_spawn: bool,
 }
 
 /// Wait-predicate target registered with [`Runtime`] so `still_waiting(key)` prevents lost wakes
@@ -480,6 +484,8 @@ pub struct Runtime {
     child_window: std::sync::OnceLock<crate::ChildWindowFactory>,
     code_cache: std::sync::OnceLock<Arc<crate::CodeCache>>,
     fork_transform: std::sync::OnceLock<crate::ForkTransformFn>,
+    jit_wasm_emitter: std::sync::OnceLock<crate::JitWasmEmitter>,
+    declared_caps: std::sync::OnceLock<Arc<crate::DeclaredCapHub>>,
     /// Run-wide packed `(live_carriers: u32) << 32 | (untimed_blocked_carriers: u32)` for
     /// linearizable cross-domain parallel deadlock detection (#1639 / #3214 / #3223).
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
@@ -555,6 +561,8 @@ impl Runtime {
             child_window: std::sync::OnceLock::new(),
             code_cache: std::sync::OnceLock::new(),
             fork_transform: std::sync::OnceLock::new(),
+            jit_wasm_emitter: std::sync::OnceLock::new(),
+            declared_caps: std::sync::OnceLock::new(),
             carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
             has_deadline: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -586,6 +594,22 @@ impl Runtime {
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) fn fork_transform(&self) -> Option<&crate::ForkTransformFn> {
         self.fork_transform.get()
+    }
+
+    pub(crate) fn set_jit_wasm_emitter(&self, f: crate::JitWasmEmitter) {
+        let _ = self.jit_wasm_emitter.set(f);
+    }
+
+    pub(crate) fn jit_wasm_emitter(&self) -> Option<&crate::JitWasmEmitter> {
+        self.jit_wasm_emitter.get()
+    }
+
+    pub(crate) fn set_declared_caps(&self, hub: Arc<crate::DeclaredCapHub>) {
+        let _ = self.declared_caps.set(hub);
+    }
+
+    pub(crate) fn declared_caps(&self) -> Option<&Arc<crate::DeclaredCapHub>> {
+        self.declared_caps.get()
     }
 
     /// Settle a cross-domain parallel deadlock by finishing every live domain in this runtime
@@ -3029,12 +3053,14 @@ fn jit_compile_impl(
             }
         }
         jit.tables[table_idx].units_left -= 1;
-        let unit = Arc::new(RuntimeJitUnit {
+        let unit = Arc::new(RuntimeJitUnit::new(
             unit_id,
             unit_ir,
             ref_slots,
+            &module,
             code,
-        });
+            world.runtime.jit_wasm_emitter(),
+        ));
         jit.commit_unit(table_idx, unit)
     };
 
@@ -4556,7 +4582,7 @@ fn invoke_animated_offer(
                 .insert(
                     ctx,
                     PendingAnimatedCall {
-                        exec,
+                        exec: *exec,
                         key,
                         park_kind,
                     },

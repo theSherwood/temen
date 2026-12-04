@@ -1,0 +1,328 @@
+//! Browser wasm-JIT tier-up configuration, leaf/module eligibility analysis, and footprint
+//! accounting for [`crate::CoopPump`] (`#926`, `#1896`, `#2248`, `#3191`).
+//!
+//! Pure, `#![forbid(unsafe_code)]`, wasm32/wasm64-clean.
+
+use std::sync::Arc;
+
+use temen_ir::handles::Named;
+use temen_ir::{cap_id, Inst, Module};
+use temen_kernel::GuestMem;
+
+pub use temen_bytecode::{Hotness, ProgramEmit};
+
+use crate::mem::BytecodeMem;
+use crate::powerbox::{CapKind, Powerbox};
+use crate::CapHandler;
+
+/// How a capability op may park during leaf-process tier-up (`#1896`, `#1954`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpParks {
+    /// Answers synchronously; never parks.
+    Never,
+    /// Parks only waiting on children / process pipes (suspendable when host supports JSPI).
+    OnChildren,
+    /// Parks waiting on an embedder-completed async host cap (`DeclaredCapHub`).
+    OnHost,
+    /// May park arbitrarily (fork, exec, threads, fibers, live offers, etc.).
+    Otherwise,
+}
+
+impl OpParks {
+    /// Conservative lattice join of two parking classifications.
+    #[inline]
+    pub fn join(self, other: OpParks) -> OpParks {
+        match (self, other) {
+            (OpParks::Otherwise, _) | (_, OpParks::Otherwise) => OpParks::Otherwise,
+            (OpParks::Never, x) | (x, OpParks::Never) => x,
+            (OpParks::OnHost, OpParks::OnHost) => OpParks::OnHost,
+            (OpParks::OnChildren, OpParks::OnChildren) => OpParks::OnChildren,
+            (OpParks::OnHost, OpParks::OnChildren) | (OpParks::OnChildren, OpParks::OnHost) => {
+                OpParks::OnChildren
+            }
+        }
+    }
+}
+
+/// Host's emitter for granted child modules (`#2248`).
+pub type ModuleEmitter = Arc<dyn Fn(&ModuleOffer<'_>) -> Option<ProgramEmit> + Send + Sync>;
+
+/// A granted module offered to [`ModuleEmitter`] the first time a §14 child runs it.
+pub struct ModuleOffer<'a> {
+    /// Program index named by child [`crate::PumpStep::TierUp`] events (`>= 1`).
+    pub module: u32,
+    pub image: &'a Module,
+    pub digest: [u8; 32],
+}
+
+/// Host's emitter for whole-process leaf images (`#1896`).
+pub type LeafEmitter = Arc<dyn Fn(&LeafOffer<'_>) -> bool + Send + Sync>;
+
+/// A leaf image offered to [`LeafEmitter`] to run whole from `entry`.
+pub struct LeafOffer<'a> {
+    /// Program index named by [`crate::PumpStep::TierUp`] (`0` for root, `>= 1` for exec/child).
+    pub module: usize,
+    pub image: &'a Module,
+    pub digest: [u8; 32],
+    pub entry: u32,
+    /// True if the image can mutate or start with non-flat page protections (`#750`).
+    pub paged: bool,
+    /// True if the image can park in a stream/child/host-cap/futex-wait bounce (requires host
+    /// frame suspension such as JSPI).
+    pub parks: bool,
+}
+
+/// Configuration for browser wasm-JIT tier-up on [`crate::CoopPump`].
+#[derive(Clone, Default)]
+pub struct TierUpConfig {
+    /// Root program emit (module 0).
+    pub root: ProgramEmit,
+    /// Optional emitter for whole-process leaf images (`#1896`, `#1954`).
+    pub leaf: Option<LeafEmitter>,
+    /// Optional emitter for granted §14 child modules (`#2248`).
+    pub modules: Option<ModuleEmitter>,
+}
+
+/// Memory footprint of a cooperative process tree (`CoopPump::footprint`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Footprint {
+    /// Live process windows (root + unfinished children/twins).
+    pub windows: usize,
+    /// Compiled/registered programs in the run.
+    pub units: usize,
+}
+
+/// Accepted leaf start flags.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LeafStart {
+    pub(crate) paged: bool,
+    pub(crate) parks: bool,
+}
+
+/// Static instruction census over a verified [`Module`] for leaf-tier-up classification.
+#[derive(Default)]
+struct ImageCensus {
+    host_call: bool,
+    parks: bool,
+    concurrency: bool,
+    futex: bool,
+    stream_read: bool,
+    stream_write: bool,
+    page_op: bool,
+    ro_data: bool,
+}
+
+impl ImageCensus {
+    fn of(m: &Module) -> Self {
+        let mut c = Self {
+            concurrency: m
+                .funcs
+                .iter()
+                .any(temen_ir::Func::uses_concurrency_besides_wait),
+            futex: m.funcs.iter().any(temen_ir::Func::uses_futex),
+            ro_data: m.data.iter().any(|d| d.readonly && !d.bytes.is_empty()),
+            ..Self::default()
+        };
+        for i in m
+            .funcs
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+        {
+            c.parks |= Self::may_park(i);
+            if let Inst::CapCall(call) = i {
+                let (type_id, op) = (call.type_id, call.op);
+                c.host_call |= type_id == cap_id::HOST_PROC;
+                c.stream_read |= type_id == cap_id::STREAM && op == 0;
+                c.stream_write |= type_id == cap_id::STREAM && op == 1;
+                c.page_op |= type_id == cap_id::ADDRESS_SPACE && op <= 2;
+            }
+        }
+        c
+    }
+
+    fn may_park(i: &Inst) -> bool {
+        match i {
+            Inst::CapCall(c) => match c.type_id {
+                cap_id::STREAM => c.op > 2,
+                cap_id::ADDRESS_SPACE | cap_id::EXIT | cap_id::HOST_PROC => false,
+                temen_ir::CAP_SELF_TYPE_ID => !matches!(c.op & 0xFF, 0..=8 | 13 | 16..=19),
+                _ => true,
+            },
+            Inst::CallImportDyn(_) => true,
+            _ => false,
+        }
+    }
+}
+
+enum Parks {
+    Never,
+    Suspendably,
+    Otherwise,
+}
+
+fn holds_pipe(pb: &Powerbox) -> bool {
+    pb.caps
+        .live()
+        .any(|(_, e)| matches!(e.kind, CapKind::PipeEnd(_)))
+}
+
+fn stream_op_parks(pb: &Powerbox, caps: &dyn CapHandler, op: u32) -> bool {
+    let pipe = holds_pipe(pb);
+    (op == 0 && (caps.stdin_blocking() || pipe)) || (op == 1 && pipe)
+}
+
+fn resolve_cap(pb: &Powerbox, handle: i32) -> Option<&crate::powerbox::CapEntry> {
+    match pb.caps.name(handle) {
+        Named::Live(slot) => pb.caps.get(slot),
+        _ => None,
+    }
+}
+
+fn image_parks(pb: &Powerbox, caps: &dyn CapHandler, m: &Module, census: &ImageCensus) -> Parks {
+    let mut has_suspendable = false;
+    let mut import_streams = false;
+
+    if m.imports.len() != pb.import_bindings.len() {
+        return Parks::Otherwise;
+    }
+    for (imp, slot) in m.imports.iter().zip(pb.import_bindings.iter()) {
+        if imp.mode == temen_ir::ImportMode::Rebindable {
+            return Parks::Otherwise;
+        }
+        let Some((handle, ops)) = slot.as_ref() else {
+            continue;
+        };
+        let Some(entry) = resolve_cap(pb, *handle) else {
+            continue;
+        };
+        let op_parks = match &entry.kind {
+            CapKind::AddressSpace { .. } | CapKind::PureOffer(_) => OpParks::Never,
+            CapKind::PipeEnd(_) => {
+                if ops.iter().any(|&op| op > 2) {
+                    OpParks::Otherwise
+                } else {
+                    if ops.iter().any(|&op| op == 0 || op == 1) {
+                        import_streams = true;
+                    }
+                    OpParks::Never
+                }
+            }
+            CapKind::Host {
+                type_id,
+                inner_handle,
+                ..
+            } => match *type_id {
+                cap_id::ADDRESS_SPACE | cap_id::EXIT | cap_id::CLOCK => OpParks::Never,
+                cap_id::STREAM => {
+                    if ops.iter().any(|&op| op > 2) {
+                        OpParks::Otherwise
+                    } else {
+                        if ops.iter().any(|&op| stream_op_parks(pb, caps, op)) {
+                            import_streams = true;
+                        }
+                        OpParks::Never
+                    }
+                }
+                _ => caps
+                    .import_parks(*inner_handle, *type_id, &imp.name)
+                    .unwrap_or_else(|| caps.handler_parks(*inner_handle, *type_id)),
+            },
+            _ => OpParks::Otherwise,
+        };
+        match op_parks {
+            OpParks::Never => {}
+            OpParks::OnChildren | OpParks::OnHost => has_suspendable = true,
+            OpParks::Otherwise => return Parks::Otherwise,
+        }
+    }
+
+    if census.host_call {
+        match caps.host_procs_park() {
+            OpParks::Never => {}
+            OpParks::OnChildren | OpParks::OnHost => has_suspendable = true,
+            OpParks::Otherwise => return Parks::Otherwise,
+        }
+    }
+
+    if census.concurrency || census.parks {
+        return Parks::Otherwise;
+    }
+
+    let inline_streams = (census.stream_read && stream_op_parks(pb, caps, 0))
+        || (census.stream_write && stream_op_parks(pb, caps, 1));
+    if has_suspendable || census.futex || import_streams || inline_streams {
+        Parks::Suspendably
+    } else {
+        Parks::Never
+    }
+}
+
+fn image_pages(pb: &Powerbox, census: &ImageCensus) -> bool {
+    census.ro_data
+        || census.page_op
+        || pb.import_bindings.iter().flatten().any(|(h, ops)| {
+            resolve_cap(pb, *h).is_some_and(|e| {
+                (matches!(e.kind, CapKind::AddressSpace { .. })
+                    || matches!(
+                        e.kind,
+                        CapKind::Host {
+                            type_id: cap_id::ADDRESS_SPACE,
+                            ..
+                        }
+                    ))
+                    && ops.iter().any(|&op| op <= 2)
+            })
+        })
+}
+
+/// Page-map descriptor `(page_size, initial_mapped, reserved, entries)` where each entry is
+/// `(byte_offset, kind)` with `0 = Ro, 1 = Rw, 2 = Unmapped, 3 = Backed`.
+pub type PageMapInfo = (u64, u64, u64, Vec<(u64, u8)>);
+
+/// Entry signature `(params, results)` for a compiled §22 guest-JIT unit.
+pub type UnitSig = (Box<[temen_ir::ValType]>, Box<[temen_ir::ValType]>);
+
+/// Offer `m` (program index `module`) to `emit` for whole-process leaf execution from `entry`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn offer_leaf(
+    emit: &LeafEmitter,
+    pb: &Powerbox,
+    caps: &dyn CapHandler,
+    mem: Option<&BytecodeMem>,
+    durable: bool,
+    m: &Module,
+    module: usize,
+    digest: [u8; 32],
+    entry: u32,
+) -> Option<LeafStart> {
+    if durable || mem.is_some_and(|w| !w.one_span()) {
+        return None;
+    }
+    let census = ImageCensus::of(m);
+    let parks = match image_parks(pb, caps, m, &census) {
+        Parks::Never => false,
+        Parks::Suspendably => true,
+        Parks::Otherwise => return None,
+    };
+    let paged = image_pages(pb, &census);
+    let offer = LeafOffer {
+        module,
+        image: m,
+        digest,
+        entry,
+        paged,
+        parks,
+    };
+    emit(&offer).then_some(LeafStart { paged, parks })
+}
+
+/// Compute the `"mapped"` global value for an emitted tier-up call over `mem` (`None` declines).
+pub(crate) fn tierup_extent(mem: Option<&BytecodeMem>, page_checked: bool) -> Option<u64> {
+    match mem {
+        None => Some(0),
+        Some(m) if !m.one_span() => None,
+        Some(m) if page_checked => (!m.has_aliased()).then(|| m.reserved_size()),
+        Some(m) => m.scalar_extent(),
+    }
+}
