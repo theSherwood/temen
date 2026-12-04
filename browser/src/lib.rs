@@ -11543,6 +11543,9 @@ fn coop_pump(budget: Option<u64>) -> i32 {
             return COOP_RUN_TIERUP;
         }
         temen_runtime::PumpStep::Resume { results } => {
+            if let Some(m) = s.run.pending_module() {
+                s.module = m;
+            }
             // The rest of the call may have grown the window: refresh as after a bounce.
             if s.event_paged() {
                 s.sync_pagestate();

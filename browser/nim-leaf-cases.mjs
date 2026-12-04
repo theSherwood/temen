@@ -69,14 +69,14 @@ block 0 () {
 const driver = (pipe) => `memory 17
 import 0 "__px_execve" (i64, i64, i64) -> (i64)
 import 1 "__px_exit" (i64) -> ()
-import 2 "__px_fork" () -> (i64)
+import 2 "__px_fork" (i64) -> (i64)
 import 3 "__px_wait4" (i64, i64, i64, i64) -> (i64)
 import 4 "__px_pipe" (i64) -> (i64)
 data 40000 "/bin/leaf\\x00"
 func () -> () {
 block 0 () {
-${pipe ? '  vfds = i64.const 42000\n  vpp = call.import 4 (vfds)\n' : ''}  vpid = call.import 2 ()
-  vz = i64.const 0
+${pipe ? '  vfds = i64.const 42000\n  vpp = call.import 4 (vfds)\n' : ''}  vz = i64.const 0
+  vpid = call.import 2 (vz)
   vchild = i64.eq vpid vz
   br_if vchild 1() 2(vpid)
   }
@@ -133,7 +133,7 @@ block 2 (xr: i64) {
 const pingPong = () => `memory 17
 import 0 "__px_execve" (i64, i64, i64) -> (i64)
 import 1 "__px_exit" (i64) -> ()
-import 2 "__px_fork" () -> (i64)
+import 2 "__px_fork" (i64) -> (i64)
 import 3 "__px_wait4" (i64, i64, i64, i64) -> (i64)
 import 4 "__px_pipe_adopt" (i64, i64, i64) -> (i64)
 import 5 "__px_read" (i64, i64, i64) -> (i64)
@@ -157,8 +157,8 @@ block 0 () {
   vwh32u = i32.load vhs offset=4
   vwhu = i64.extend_i32_u vwh32u
   vau = call.import 4 (vrhu, vwhu, vfds)
-  vpid = call.import 2 ()
   vz = i64.const 0
+  vpid = call.import 2 (vz)
   vchild = i64.eq vpid vz
   br_if vchild 1() 2(vpid)
   }

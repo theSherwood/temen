@@ -285,6 +285,11 @@ pub struct DomainWorld {
     /// (`#3166`): parent's `join` observes this exit while the child domain stays alive for its
     /// remaining threads until the last thread exits or the root tears down.
     root_exit: Mutex<Option<ContextExit>>,
+    /// True only for §14 detached child domains (`spawn_child_domain`): returning from the root
+    /// entry leaves live child threads running (`#3166`). POSIX child processes (`pspawn` / `fork`)
+    /// keep this `false` so returning from `_start` immediately tears down daemon threads (e.g.
+    /// `std/parfor`'s background worker pool) in Cooperative mode just as in Parallel mode.
+    keep_alive_on_root_return: AtomicBool,
     /// §2.2 demand-pager binding when spawned with `SpawnRec.pager != u32::MAX`.
     pager: Mutex<Option<crate::powerbox::PagerBinding>>,
     /// §2.2 pending page-supply sinks keyed by `reply_waitable.0` for faults served by this
@@ -769,6 +774,7 @@ impl DomainWorld {
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
             root_exit: Mutex::new(None),
+            keep_alive_on_root_return: AtomicBool::new(false),
             pager: Mutex::new(None),
             page_sinks: Mutex::new(HashMap::new()),
             cleaned: AtomicBool::new(false),
@@ -859,6 +865,7 @@ impl DomainWorld {
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
             root_exit: Mutex::new(None),
+            keep_alive_on_root_return: AtomicBool::new(false),
             pager: Mutex::new(None),
             page_sinks: Mutex::new(HashMap::new()),
             cleaned: AtomicBool::new(false),
@@ -1571,7 +1578,10 @@ impl DomainWorld {
     /// keeping the child domain alive for its threads; otherwise tear down immediately via
     /// [`Self::finish_domain`].
     pub(crate) fn complete_child_root(&self, exit: ContextExit) {
-        if matches!(exit, ContextExit::Returned(_)) && self.domain.has_live_threads() {
+        if self.keep_alive_on_root_return.load(Ordering::Acquire)
+            && matches!(exit, ContextExit::Returned(_))
+            && self.domain.has_live_threads()
+        {
             *self.root_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
             self.release_pager_client();
             if let Some(jw) = *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -4093,7 +4103,7 @@ struct PendingLeaf {
 
 enum TierUpDst {
     Frame { module: u32, func: u32 },
-    Entry { parks: bool },
+    Entry { module: u32, parks: bool },
 }
 
 struct SuspendedLeaf {
@@ -5103,6 +5113,9 @@ pub(crate) fn spawn_child_domain(
     lane_guard: Option<LaneGuard>,
     starter_handles: (i32, i32),
 ) {
+    child
+        .keep_alive_on_root_return
+        .store(true, Ordering::Release);
     let img = child.image();
     let entry_func = img.engine.child_entry_func();
     let arity = img.engine.func_num_params(entry_func);
@@ -6787,6 +6800,14 @@ impl CoopPump {
         Some((e.world.domain.id.0 << 16) | (e.task.ctx.0 & 0xFFFF))
     }
 
+    /// Program index of the task currently paused in a `TierUp` or `Resume` event (`None` when no
+    /// tier-up call is pending).
+    pub fn pending_module(&self) -> Option<u32> {
+        self.pending_tierup.as_ref().map(|p| match p.dst {
+            TierUpDst::Frame { module, .. } | TierUpDst::Entry { module, .. } => module,
+        })
+    }
+
     /// Domain identifier of the currently active (paused or root) window.
     pub fn active_domain_id(&self) -> u32 {
         self.active_world().domain.id.0
@@ -7043,7 +7064,7 @@ impl CoopPump {
         let parks = !in_invoke
             && matches!(
                 self.pending_tierup.as_ref().map(|p| &p.dst),
-                Some(TierUpDst::Entry { parks: true })
+                Some(TierUpDst::Entry { parks: true, .. })
             );
         let (world, ctx, kind, tls, thread_slot, durable_slot, mut fuel) =
             if let Some(ref mut pj) = self.pending_jit {
@@ -7517,7 +7538,10 @@ impl CoopPump {
                 if let Some((mapped, memory)) = extent {
                     self.pending_tierup = Some(PendingTierUp {
                         entry,
-                        dst: TierUpDst::Entry { parks: leaf.parks },
+                        dst: TierUpDst::Entry {
+                            module: leaf.module,
+                            parks: leaf.parks,
+                        },
                     });
                     return PumpStep::TierUp {
                         module: leaf.module,

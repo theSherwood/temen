@@ -639,3 +639,179 @@ block 0 () {
         _ => panic!("expected Done(Trapped(DivByZero))"),
     }
 }
+
+/// Regression for the `Parallel for` nim-card hang (`#3191`): a spawned POSIX process
+/// (`CapResult::SpawnProcess`, as opposed to a §14 detached child domain) whose root entry returns
+/// while a background daemon thread is still parked (e.g. `std/parfor`'s worker pool) must tear
+/// down immediately and fire `LifecycleHooks::on_domain_end` so the parent waiting on it wakes
+/// instead of deadlocking forever.
+#[test]
+fn spawn_process_root_return_tears_down_daemon_thread() {
+    use temen_kernel::{
+        CapOutcome, DomainId, GuestMem, LifecycleHooks, WaitIndex, WaitKey, WaitableId, WakeReason,
+    };
+    use temen_runtime::{
+        CapHandler, CapResult, Engine, ExecImageSource, ForkedTwin, NoopCapHandler,
+        ReplaceImagePlan, SpawnProcessPlan,
+    };
+
+    // Child process: spawns a daemon thread that parks forever on futex.wait(0, 0, -1), then
+    // returns 0 from its root entry without joining the daemon.
+    let child_mod = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  varg = i64.const 0
+  vsp = i64.const 4096
+  vt = thread.spawn 1 varg vsp
+  vr = i64.const 0
+  return vr
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vaddr = i64.const 16384
+  vexp = i32.const 0
+  vto = i64.const -1
+  vw = i32.atomic.wait vaddr vexp vto
+  vr = i64.const 0
+  return vr
+}
+}
+"#,
+    );
+    let child_eng = compile_bytecode(&child_mod).expect("compile child");
+
+    // Parent process: calls cap op 1 (spawns child) then op 2 (waits for child's on_domain_end).
+    let parent_mod = parse(
+        r#"
+func () -> (i64) {
+block 0 () {
+  vh = i32.const 1
+  v0 = call.cap 100 1 () -> (i64) vh ()
+  v1 = call.cap 100 2 () -> (i64) vh ()
+  return v1
+}
+}
+"#,
+    );
+
+    struct ChildHooks {
+        ended: Arc<AtomicBool>,
+        waitable: WaitableId,
+        waits: Arc<WaitIndex>,
+    }
+    impl LifecycleHooks for ChildHooks {
+        fn on_domain_exit(&self, _domain: DomainId, _exit: &ContextExit) {
+            self.ended.store(true, Ordering::Release);
+            self.waits
+                .notify_all(WaitKey::Object(self.waitable), WakeReason::Ready);
+        }
+    }
+
+    struct SpawnWaitCap {
+        child_eng: Engine,
+        ended: Arc<AtomicBool>,
+        waitable: WaitableId,
+    }
+    impl CapHandler for SpawnWaitCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            CapOutcome::Ready(vec![0])
+        }
+
+        fn call_ex(
+            &self,
+            _domain: DomainId,
+            _ctx: temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapResult {
+            match op {
+                1 => {
+                    let ended = Arc::clone(&self.ended);
+                    let waitable = self.waitable;
+                    CapResult::SpawnProcess(SpawnProcessPlan {
+                        child_pid: Some(2),
+                        fork_factory: Box::new(move |_pid, _did, _ctl, waits: Arc<WaitIndex>| {
+                            Some(ForkedTwin {
+                                hooks: Arc::new(ChildHooks {
+                                    ended,
+                                    waitable,
+                                    waits,
+                                }),
+                                caps: Arc::new(NoopCapHandler),
+                                abandon: None,
+                            })
+                        }),
+                        image: ReplaceImagePlan {
+                            source: ExecImageSource::Compiled(self.child_eng.clone()),
+                            args_blob: None,
+                            keep_handles: None,
+                            on_commit: Box::new(|_| {}),
+                            on_rollback: None,
+                        },
+                    })
+                }
+                2 => {
+                    if self.ended.load(Ordering::Acquire) {
+                        CapResult::Kernel(CapOutcome::Ready(vec![42]))
+                    } else {
+                        CapResult::Kernel(CapOutcome::Park {
+                            key: WaitKey::Object(self.waitable),
+                            deadline: None,
+                            interruptible: true,
+                        })
+                    }
+                }
+                _ => CapResult::Kernel(CapOutcome::Ready(vec![0])),
+            }
+        }
+
+        fn still_waiting(&self, key: WaitKey) -> bool {
+            key == WaitKey::Object(self.waitable) && !self.ended.load(Ordering::Acquire)
+        }
+    }
+
+    let ended = Arc::new(AtomicBool::new(false));
+    let cap = Arc::new(SpawnWaitCap {
+        child_eng,
+        ended: Arc::clone(&ended),
+        waitable: WaitableId(99_001),
+    });
+    let cfg = RunConfig {
+        initial_grants: vec![InitialGrant {
+            name: "proc".to_string(),
+            kind: GrantKind::Host {
+                type_id: 100,
+                inner_handle: 1,
+            },
+        }],
+        caps: cap,
+        ..RunConfig::default()
+    };
+    let mut pump =
+        CoopPump::new(compile_bytecode(&parent_mod).expect("compile"), 0, &[], cfg).expect("pump");
+    match pump.run_clockless() {
+        PumpStep::Done(out) => {
+            assert_eq!(out.exit, ContextExit::Returned(vec![42]));
+            assert!(ended.load(Ordering::Acquire));
+        }
+        other => panic!(
+            "expected Done(Returned([42])), got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+}
