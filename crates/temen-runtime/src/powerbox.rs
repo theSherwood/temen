@@ -2424,16 +2424,13 @@ fn dispatch_self(
     }
 }
 
-/// Execute one popped [`SvcRequest`] inside `world` as `ContextKind::ServeHandler(req.call_id)`
-/// and deliver its [`SvcReply`] back to the parked caller.
-fn run_serve_request(
+/// Prepare a popped [`SvcRequest`] for execution inside `world` as `ContextKind::ServeHandler`:
+/// resolve its export op function, allocate its durable shadow slot, register its `ActiveServeReq`,
+/// and register its context. Returns `Err(CapOutcome)` if the request was immediately answered/failed.
+pub(crate) fn start_serve_request(
     world: &Arc<DomainWorld>,
-    carrier_id: CarrierId,
     req: SvcRequest,
-    fuel: &mut FuelCell,
-    tls: &mut i64,
-    parallel: bool,
-) -> CapOutcome {
+) -> Result<(SvcRequest, u32, ContextId, Option<u32>), CapOutcome> {
     let eng = world.engine();
     let func_idx = eng
         .impl_exports()
@@ -2446,7 +2443,7 @@ fn run_serve_request(
         world
             .serve
             .complete(&world.waits, &req, SvcReply::Err(errno::EINVAL));
-        return CapOutcome::Ready(vec![1]);
+        return Err(CapOutcome::Ready(vec![1]));
     };
 
     // #2804: uniform durable shadow-slot allocation for `ServeHandler` (returns `-EAGAIN` on
@@ -2458,7 +2455,7 @@ fn run_serve_request(
                 let _ = world.take_page_sink(sink_id);
             }
             world.serve.complete(&world.waits, &req, SvcReply::Err(e));
-            return CapOutcome::Ready(vec![e]);
+            return Err(CapOutcome::Ready(vec![e]));
         }
     };
     let ctx_kind = ContextKind::ServeHandler(req.call_id);
@@ -2475,20 +2472,20 @@ fn run_serve_request(
             },
         );
     let handler_ctx = world.domain.register_context(ctx_kind, durable_slot);
-    let outcome = run_inline_func(
-        world,
-        world,
-        func_idx,
-        &req.args,
-        fuel,
-        tls,
-        carrier_id,
-        parallel,
-        None,
-        ctx_kind,
-        durable_slot,
-        false,
-    );
+    Ok((req, func_idx, handler_ctx, durable_slot))
+}
+
+/// Complete a [`ServeHandler`] started by [`start_serve_request`] and deliver its [`SvcReply`] back
+/// to the parked caller.
+pub(crate) fn finish_serve_request(
+    world: &Arc<DomainWorld>,
+    req: &SvcRequest,
+    func_idx: u32,
+    handler_ctx: ContextId,
+    durable_slot: Option<u32>,
+    tls: i64,
+    outcome: InlineOutcome,
+) -> CapOutcome {
     let already_replied = world
         .active_serve_reqs
         .lock()
@@ -2500,7 +2497,7 @@ fn run_serve_request(
             let _ = world.take_page_sink(sink_id);
         }
         if let Some(slot) = durable_slot {
-            world.record_unwound_serve_handler(req.call_id.0, func_idx, *tls, slot);
+            world.record_unwound_serve_handler(req.call_id.0, func_idx, tls, slot);
         }
         return CapOutcome::Ready(vec![0]);
     }
@@ -2519,14 +2516,14 @@ fn run_serve_request(
                     if settled < 0 {
                         world
                             .serve
-                            .complete(&world.waits, &req, SvcReply::Err(settled));
+                            .complete(&world.waits, req, SvcReply::Err(settled));
                         return CapOutcome::Ready(vec![1]);
                     }
                     if let Some(first) = vals.first_mut() {
                         *first = settled;
                     }
                 }
-                world.serve.complete(&world.waits, &req, SvcReply::Ok(vals));
+                world.serve.complete(&world.waits, req, SvcReply::Ok(vals));
             }
             CapOutcome::Ready(vec![1])
         }
@@ -2537,7 +2534,7 @@ fn run_serve_request(
             if !already_replied {
                 world
                     .serve
-                    .complete(&world.waits, &req, SvcReply::Trapped(t));
+                    .complete(&world.waits, req, SvcReply::Trapped(t));
             }
             // Invariant 6: a trap inside a ServeHandler ends the server domain (caller gets -EPIPE).
             world.finish_domain(ContextExit::Trapped(t));
@@ -2548,6 +2545,46 @@ fn run_serve_request(
             unreachable!("ServeHandler ran with allow_park_handback = false")
         }
     }
+}
+
+/// Execute one popped [`SvcRequest`] inside `world` as `ContextKind::ServeHandler(req.call_id)`
+/// and deliver its [`SvcReply`] back to the parked caller.
+fn run_serve_request(
+    world: &Arc<DomainWorld>,
+    carrier_id: CarrierId,
+    req: SvcRequest,
+    fuel: &mut FuelCell,
+    tls: &mut i64,
+    parallel: bool,
+) -> CapOutcome {
+    let (req, func_idx, handler_ctx, durable_slot) = match start_serve_request(world, req) {
+        Ok(started) => started,
+        Err(outcome) => return outcome,
+    };
+    let ctx_kind = ContextKind::ServeHandler(req.call_id);
+    let outcome = run_inline_func(
+        world,
+        world,
+        func_idx,
+        &req.args,
+        fuel,
+        tls,
+        carrier_id,
+        parallel,
+        None,
+        ctx_kind,
+        durable_slot,
+        false,
+    );
+    finish_serve_request(
+        world,
+        &req,
+        func_idx,
+        handler_ctx,
+        durable_slot,
+        *tls,
+        outcome,
+    )
 }
 
 /// Result of attempting to route a child's §2.2 recoverable page fault to its bound pager.

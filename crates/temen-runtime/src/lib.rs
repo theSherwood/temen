@@ -20,6 +20,7 @@ pub mod driver;
 pub mod durable;
 pub mod jit;
 pub mod mem;
+pub mod moment;
 pub mod powerbox;
 pub mod region;
 pub mod std_caps;
@@ -45,6 +46,9 @@ pub use driver::{
 pub use durable::{module_digest, thaw, thaw_with_args, BackedMapping};
 pub use jit::{JitDurableMode, JitGrantConfig, DEFAULT_JIT_MAX_BLOB_BYTES, DEFAULT_JIT_MAX_UNITS};
 pub use mem::BytecodeMem;
+pub use moment::{
+    Ladder, Moment, MomentReactor, ReactorInput, ReactorTimeline, Refusal, SteppableReactor,
+};
 pub use powerbox::{GrantKind, ImportSlotRule, InitialGrant, OfferPolicy, Runtime};
 pub use region::{BlockingState, PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
 pub use std_caps::{
@@ -59,8 +63,8 @@ pub use temen_snapshot::runtime::{
     RuntimeSnapshotError,
 };
 pub use tierup::{
-    Footprint, Hotness, LeafEmitter, LeafOffer, ModuleEmitter, ModuleOffer, OpParks, PageMapInfo,
-    ProgramEmit, TierUpConfig, UnitSig,
+    build_pagestate_table, Footprint, Hotness, LeafEmitter, LeafOffer, ModuleEmitter, ModuleOffer,
+    OpParks, PageMapInfo, ProgramEmit, TierUpConfig, UnitSig,
 };
 
 /// Closed set of execution engines (Decision 5).
@@ -453,6 +457,8 @@ pub struct RunConfig {
     pub fork_transform: Option<ForkTransformFn>,
     /// Optional browser wasm-JIT emitter for §22 guest-JIT units (`PumpStep::JitInvoke`).
     pub jit_wasm_emitter: Option<JitWasmEmitter>,
+    /// Minimum shared dispatch-table size (`log2`, `0` = default) for browser B2 tier-up.
+    pub jit_table_log2: u8,
     /// Optional [`DeclaredCapHub`] for host-completed async capabilities (`PumpStep::CapPark`).
     pub declared_caps: Option<Arc<DeclaredCapHub>>,
 }
@@ -490,6 +496,7 @@ impl Default for RunConfig {
             code_cache: None,
             fork_transform: None,
             jit_wasm_emitter: None,
+            jit_table_log2: 0,
             declared_caps: None,
         }
     }

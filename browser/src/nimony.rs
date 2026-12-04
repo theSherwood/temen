@@ -8,18 +8,52 @@
 //! where the host can suspend its emitted frames, such as nimsem — runs whole on the emitted tier
 //! (#1896).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use temen_interp::bytecode::{
-    CoopEvent, CoopRun, Footprint, LeafEmitter, LeafOffer, ProgramEmit, TierUpConfig,
-};
-use temen_interp::{PreparedModule, Trap};
 use temen_ir::Module;
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{
+    CoopPump, Engine, Footprint, LeafEmitter, LeafOffer, ProgramEmit, PumpStep, TierUpConfig,
+};
 
 use crate::{
-    blob_entries, posix_host_build, stash, PosixRun, LAST_STATUS, STATUS_DECODE_ERR, STATUS_EXIT,
+    blob_entries, posix_runtime_build, stash, LAST_STATUS, STATUS_DECODE_ERR, STATUS_EXIT,
     STATUS_OK, STATUS_TRAP, STATUS_UNSUPPORTED,
 };
+
+/// A decoded, cap-call-outlined toolchain module paired with its lazily-compiled `temen-runtime`
+/// [`Engine`], shared by `Arc` across builds and commands (`#2087`, `#2366`).
+#[derive(Clone)]
+pub struct PreparedTool {
+    inner: Arc<PreparedToolInner>,
+}
+
+struct PreparedToolInner {
+    module: Arc<Module>,
+    engine: OnceLock<Option<Engine>>,
+}
+
+impl PreparedTool {
+    pub fn new(module: impl Into<Arc<Module>>) -> Self {
+        Self {
+            inner: Arc::new(PreparedToolInner {
+                module: module.into(),
+                engine: OnceLock::new(),
+            }),
+        }
+    }
+
+    pub fn module(&self) -> &Arc<Module> {
+        &self.inner.module
+    }
+
+    pub fn engine(&self) -> Option<Engine> {
+        self.inner
+            .engine
+            .get_or_init(|| temen_runtime::compile_bytecode(&self.inner.module).ok())
+            .clone()
+    }
+}
 
 /// What a build left: how the driver ended, what it printed, what the run held at its end, and the
 /// personality whose memfs holds what it built.
@@ -40,7 +74,7 @@ pub struct NimBuild {
 /// its processes can exec, each module at its paths: for nimony's toolchain, `<tree>/bin/<tool>`,
 /// where the driver looks for a tool, and `/bin/<tool>`, where the shell's `PATH` walk does. They may
 /// also run the programs they build. The run pauses to tier up each leaf process `leaf` emits
-/// ([`CoopEvent::TierUp`]); without `leaf` every process interprets. `None` when the driver is not a
+/// ([`PumpStep::TierUp`]); without `leaf` every process interprets. `None` when the driver is not a
 /// program this tier runs.
 ///
 /// With `dir`, the personality of an earlier build, this one continues in its directory (#2099):
@@ -51,28 +85,34 @@ pub struct NimBuild {
 /// `temen-link` is served natively at both of its paths ([`native_link`]), so `commands` need not
 /// carry it.
 ///
-/// The driver runs the program its preparation keeps ([`PreparedModule::program`]), as each command
-/// runs its grant's, so a caller that keeps them prepared across builds (the card's toolchain,
-/// #2087) compiles each of them once (#2366).
+/// The driver runs the compiled [`Engine`] its preparation keeps ([`PreparedTool::engine`]), as
+/// each command runs its grant's, so a caller that keeps them prepared across builds (the card's
+/// toolchain, #2087) compiles each of them once (#2366).
 pub fn nim_open(
-    driver: &PreparedModule,
-    commands: &[(PreparedModule, Vec<&str>)],
+    driver: &PreparedTool,
+    commands: &[(PreparedTool, Vec<&str>)],
     dir: Option<&temen_posix::Posix>,
     files: &[(&str, &[u8])],
     argv: &[&[u8]],
     cwd: &str,
     leaf: Option<LeafEmitter>,
-) -> Option<(CoopRun, temen_posix::Posix)> {
+) -> Option<(CoopPump, temen_posix::Posix)> {
     let env = [("PATH", "/bin")];
-    let run = PosixRun {
+    let driver_eng = driver.engine()?;
+    let cmd_engs: Vec<(Engine, Vec<&str>)> = commands
+        .iter()
+        .map(|(tool, paths)| Some((tool.engine()?, paths.clone())))
+        .collect::<Option<Vec<_>>>()?;
+    let (mut cfg, posix) = posix_runtime_build(
+        driver.module(),
+        &driver_eng,
         argv,
-        env: &env,
-        stdin: &[],
-        commands,
-        interactive: false,
-        loader: true,
-    };
-    let (host, posix, init_mem) = posix_host_build(driver.module(), &run)?;
+        &env,
+        &[],
+        &cmd_engs,
+        false,
+        true,
+    )?;
     if let Some(dir) = dir {
         posix.adopt_files(dir);
     }
@@ -99,24 +139,18 @@ pub fn nim_open(
         .as_ref()
         .and(driver.module().memory)
         .and_then(|mc| crate::root_window(1 << mc.size_log2));
-    let tierup = leaf.map(|leaf| TierUpConfig {
+    cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+    cfg.external_region = back;
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    if leaf.is_some() {
+        cfg.child_window = Some(Arc::new(|sz| crate::root_window(1u64 << sz)));
+    }
+    let tierup = TierUpConfig {
         root: ProgramEmit::default(),
-        leaf: Some(leaf),
+        leaf,
         modules: None,
-    });
-    let run = CoopRun::new_reserved_over_compiled(
-        driver.module(),
-        driver.program()?,
-        0,
-        &[],
-        temen_interp::DEFAULT_FUEL,
-        host,
-        tierup,
-        &init_mem,
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        back,
-    )
-    .ok()?;
+    };
+    let run = CoopPump::new_with_tierup(driver_eng, 0, &[], cfg, tierup).ok()?;
     Some((run, posix))
 }
 
@@ -137,7 +171,7 @@ pub fn nim_build(
         true => Some(Arc::new(|_: &LeafOffer| true)),
         false => None,
     };
-    let commands: Vec<(PreparedModule, Vec<&str>)> = commands
+    let commands: Vec<(PreparedTool, Vec<&str>)> = commands
         .iter()
         .map(|(m, paths)| (prepare_tool((*m).clone()), paths.clone()))
         .collect();
@@ -146,7 +180,7 @@ pub fn nim_build(
     let (mut ran, mut resumes) = (0, 0);
     let end = loop {
         match run.run_clockless() {
-            CoopEvent::TierUp { func, argv, .. } => {
+            PumpStep::TierUp { func, argv, .. } => {
                 ran += 1;
                 let mut io = argv.to_vec();
                 io.resize(io.len().max(1), 0);
@@ -156,7 +190,7 @@ pub fn nim_build(
                     Err(t) => run.deliver_tierup_trap(t),
                 }
             }
-            CoopEvent::Resume { results } => {
+            PumpStep::Resume { results } => {
                 resumes += 1;
                 run.deliver_tierup(&results);
             }
@@ -164,9 +198,13 @@ pub fn nim_build(
         }
     };
     let (status, exit_code) = match end {
-        CoopEvent::Done(_) => (STATUS_OK, 0),
-        CoopEvent::Trapped(Trap::Exit(code)) => (STATUS_EXIT, code),
-        CoopEvent::Trapped(_) => (STATUS_TRAP, 0),
+        PumpStep::Done(out) => match out.exit {
+            ContextExit::Returned(_) => (STATUS_OK, 0),
+            ContextExit::Exited(code) | ContextExit::Trapped(Trap::Exit(code)) => {
+                (STATUS_EXIT, code)
+            }
+            ContextExit::Trapped(_) => (STATUS_TRAP, 0),
+        },
         _ => (STATUS_UNSUPPORTED, 0),
     };
     Some(NimBuild {
@@ -288,8 +326,8 @@ struct Toolchain {
     token: u32,
     driver_bytes: Vec<u8>,
     cmds_bytes: Vec<u8>,
-    driver: PreparedModule,
-    commands: Vec<(Vec<String>, PreparedModule)>,
+    driver: PreparedTool,
+    commands: Vec<(Vec<String>, PreparedTool)>,
     /// #2099 — the directory its builds share: the personality of the last one to end, whose memfs
     /// [`temen_nim_file`] reads and the next build continues in. A new toolchain starts from the
     /// files it is given.
@@ -301,9 +339,9 @@ struct Toolchain {
 /// subset is such a call (a `call.import` of the POSIX layer, nim's futex wait) then emits, and only
 /// the wrapper runs on the interpreter when the leaf bounces (#2608). The interpreter runs the same
 /// module, so the two tiers agree on every function index.
-fn prepare_tool(mut m: Module) -> PreparedModule {
+fn prepare_tool(mut m: Module) -> PreparedTool {
     temen_wasm_jit::outline_cap_calls(&mut m);
-    PreparedModule::new(m)
+    PreparedTool::new(m)
 }
 
 /// The toolchain [`temen_nim_toolchain`] made current ([`toolchain`]).
@@ -338,7 +376,7 @@ fn toolchain_in<'s>(
     {
         let decode = |b| temen_encode::decode_module(b).map_err(|_| STATUS_DECODE_ERR);
         let entries = blob_entries(cmds);
-        let commands: Vec<(Vec<String>, PreparedModule)> = entries
+        let commands: Vec<(Vec<String>, PreparedTool)> = entries
             .iter()
             .map(|(paths, b)| {
                 let m = prepare_tool(decode(b)?);
@@ -454,7 +492,7 @@ pub unsafe extern "C" fn temen_nim_open(
             .filter(|tc| tc.token == token)
             .ok_or(STATUS_UNSUPPORTED)?;
         let dir = tc.dir.take();
-        let commands: Vec<(PreparedModule, Vec<&str>)> = tc
+        let commands: Vec<(PreparedTool, Vec<&str>)> = tc
             .commands
             .iter()
             .map(|(paths, m)| (m.clone(), paths.iter().map(String::as_str).collect()))
@@ -559,6 +597,14 @@ mod toolchain_tests {
         temen_encode::encode_module(&temen_text::parse_module(&text).expect("parse"))
     }
 
+    fn same_engine(a: &Engine, b: &Engine) -> bool {
+        match (a, b) {
+            (Engine::Bytecode(x), Engine::Bytecode(y)) => Arc::ptr_eq(x, y),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
     /// #2087 — a build whose toolchain bytes are the last build's keeps its decoded, prepared
     /// commands; other bytes are decoded and prepared afresh, and bytes that do not decode fail.
     #[test]
@@ -582,9 +628,9 @@ mod toolchain_tests {
             "a driver that is a command runs its module"
         );
         assert!(
-            Arc::ptr_eq(
-                &again.driver.program().expect("compiles"),
-                &again.commands[0].1.program().expect("compiles")
+            same_engine(
+                &again.driver.engine().expect("compiles"),
+                &again.commands[0].1.engine().expect("compiles"),
             ),
             "and its program"
         );

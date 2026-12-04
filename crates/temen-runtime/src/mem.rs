@@ -490,6 +490,65 @@ impl BytecodeMem {
         self.mapped.load(Ordering::Acquire)
     }
 
+    /// Host page granularity of this window.
+    #[inline]
+    pub fn page_size(&self) -> u64 {
+        self.page_size
+    }
+
+    /// Log2 virtual reservation size of this window.
+    #[inline]
+    pub fn reserved_log2(&self) -> u8 {
+        self.reserved_log2
+    }
+
+    /// Restore a previously captured window image's page protections and mapped extent in-place
+    /// (for reactor moments). Grows a growable backing if needed; refuses if the window is too
+    /// small or `entries` contains a `Backed` alias (`kind == 3`).
+    pub fn restore_page_map(&self, mapped_bytes: u64, entries: &[(u64, u8)]) -> bool {
+        let page = self.page_size;
+        if mapped_bytes > self.reserved {
+            return false;
+        }
+        let mut top = mapped_bytes.max(self.initial_mapped);
+        for &(off, kind) in entries {
+            if kind == 3 {
+                return false;
+            }
+            if !off.is_multiple_of(page) || off >= self.reserved {
+                return false;
+            }
+            if kind != 2 {
+                top = top.max(off.saturating_add(page));
+            }
+        }
+        if top > self.region.len() && (!self.region.can_grow() || !self.region.grow_to(top)) {
+            return false;
+        }
+        let init_pages = self.initial_mapped.div_ceil(page) as usize;
+        let total_pages = top.div_ceil(page) as usize;
+        let mut prots = vec![PageProt::None; total_pages];
+        for p in prots.iter_mut().take(init_pages.min(total_pages)) {
+            *p = PageProt::Rw;
+        }
+        for &(off, kind) in entries {
+            let pg = (off / page) as usize;
+            if pg < prots.len() {
+                prots[pg] = match kind {
+                    0 => PageProt::Ro,
+                    1 => PageProt::Rw,
+                    _ => PageProt::None,
+                };
+            }
+        }
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.prots = prots;
+        st.backed.clear();
+        self.mapped.store(top, Ordering::Release);
+        self.map_version.fetch_add(1, Ordering::Release);
+        true
+    }
+
     /// §2.2: switch this window into demand-paged mode before launching a paged child.
     /// Marks every page in `[0, mapped)` as `PageProt::None` and sets `demand_limit = mapped`.
     pub fn enable_demand_paging(&self) {

@@ -710,6 +710,7 @@ pub(crate) fn capture_domain_artifact(
         handles,
         jit_table_log2,
         jit_tables,
+        host_caps: Vec::new(),
     }
 }
 

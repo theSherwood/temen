@@ -24,12 +24,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-use temen_interp::put_results;
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+use temen_interp::{put_results, HostProcGrant, ProcHandler, StreamRole};
 
-use temen_interp::{
-    bytecode, Host, HostProcGrant, PreparedModule, ProcHandler, StreamRole, Trap, Value,
-    DEFAULT_FUEL,
-};
+use temen_interp::{bytecode, Host, Trap, Value, DEFAULT_FUEL};
 
 mod nimony;
 pub use nimony::{module_suffix, nim_build, NimBuild};
@@ -1375,6 +1373,7 @@ pub extern "C" fn temen_par_last_panic_len() -> usize {
 /// (`temen_ir::trap_code`: a memory fault, spent fuel, a spill-stack overflow). The host records that
 /// code and returns it with the call; `0` means the frames called no `env.trap` — a native wasm trap
 /// (division by zero, an `unreachable`), which carries no kind, and is reported as `Unreachable`.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 fn emitted_trap(code: i32) -> Trap {
     Trap::from_code(i64::from(code)).unwrap_or(Trap::Unreachable)
 }
@@ -1874,7 +1873,7 @@ pub(crate) fn run_config(fuel: u64) -> temen_runtime::RunConfig {
 /// of the child's threads ([`x2_spawn`]'s `mem`). `None` when the agent cannot make one: a page
 /// holds so many memories, and an agent that adopted no engine instance makes none.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn child_window(size_log2: u8) -> Option<std::sync::Arc<temen_interp::Region>> {
+fn child_window(size_log2: u8) -> Option<std::sync::Arc<temen_mem::Region>> {
     let size = 1u64 << size_log2;
     let maximum = mem_grant().max(size);
     let header = WindowHeader::new(maximum, false);
@@ -1887,7 +1886,7 @@ fn child_window(size_log2: u8) -> Option<std::sync::Arc<temen_interp::Region>> {
 /// the engine's memory, and its memory goes back once the run ends. `None` when the agent cannot
 /// make one, or the window cannot fit one: the open fails cleanly. The plain build has no memories
 /// of its own, so its root's window grows in the engine's memory, as everywhere natively.
-pub(crate) fn root_window(initial: u64) -> Option<std::sync::Arc<temen_interp::Region>> {
+pub(crate) fn root_window(initial: u64) -> Option<std::sync::Arc<temen_mem::Region>> {
     #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
     {
         let maximum = mem_grant().max(initial);
@@ -1896,8 +1895,7 @@ pub(crate) fn root_window(initial: u64) -> Option<std::sync::Arc<temen_interp::R
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
     {
-        temen_interp::Region::growable(initial, temen_interp::host_page_size())
-            .map(std::sync::Arc::new)
+        temen_mem::Region::growable(initial, temen_mem::host_page_size()).map(std::sync::Arc::new)
     }
 }
 
@@ -1973,7 +1971,7 @@ pub extern "C" fn temen_x2_open(
             let table_log2 = if e.all_shimmable { e.table_log2 } else { 0 };
             let regions = (
                 std::sync::Arc::clone(&e.wasm),
-                e.program_emit(),
+                x2_program_emit(e.program_emit()),
                 table_log2,
                 e.spill,
             );
@@ -2031,8 +2029,8 @@ pub extern "C" fn temen_x2_open(
     // With `tierup`, a detached child tiers up through its granted module's emit, over its own
     // memory, whether or not the run's own program has regions (#1414 ED-2).
     if tierup != 0 || codegen {
-        let page = temen_interp::host_page_size();
-        let Some(flat) = temen_interp::Region::owned_zeroed(1u64 << win_log2, page) else {
+        let page = temen_mem::host_page_size();
+        let Some(flat) = temen_mem::Region::owned_zeroed(1u64 << win_log2, page) else {
             return PbOutcome::refused(STATUS_UNSUPPORTED).report();
         };
         back = Some(std::sync::Arc::new(flat));
@@ -2071,10 +2069,10 @@ pub extern "C" fn temen_x2_open(
             root: emit,
             // Each thread's spill stack is the size of the coop run's.
             spill: if spill { COOP_SPILL_BYTES / 8 } else { 0 },
-            modules: programs.map(|p| module_emitter(p, true, true)),
+            modules: programs.map(|p| x2_module_emitter(p, true, true)),
             // A leaf's thread holds its emitted frames while a call in them waits, so it may take
             // one that parks (#1414 5c).
-            leaf: leaves.map(|p| leaf_emitter(p, true, true)),
+            leaf: leaves.map(|p| x2_leaf_emitter(p, true, true)),
             run: x2_run,
             native: None,
         });
@@ -2535,24 +2533,31 @@ impl PbOutcome {
         stderr: Vec<u8>,
         exit_code: Option<i32>,
     ) -> PbOutcome {
+        let ret_ty = m.and_then(|m| m.funcs.first().and_then(|f| f.results.first().copied()));
+        Self::from_runtime_ret(ret_ty, out, stdout, stderr, exit_code)
+    }
+
+    /// Like [`from_runtime`](Self::from_runtime), with an explicit expected entry return type.
+    fn from_runtime_ret(
+        ret_ty: Option<temen_ir::ValType>,
+        out: temen_runtime::RunOutput,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        exit_code: Option<i32>,
+    ) -> PbOutcome {
         let mut res = PbOutcome {
             stdout,
             stderr,
             ..PbOutcome::refused(STATUS_OK)
         };
         match out.exit {
-            temen_kernel::ContextExit::Returned(vals) => {
-                match (
-                    m.and_then(|m| m.funcs.first().and_then(|f| f.results.first())),
-                    vals.first(),
-                ) {
-                    (None, Some(&x)) if m.is_none() => res.value = x,
-                    (None, _) => {}
-                    (Some(temen_ir::ValType::I64), Some(&x)) => res.value = x,
-                    (Some(temen_ir::ValType::I32), Some(&x)) => res.value = i64::from(x as i32),
-                    _ => res.status = STATUS_BAD_RESULT,
-                }
-            }
+            temen_kernel::ContextExit::Returned(vals) => match (ret_ty, vals.first()) {
+                (None, Some(&x)) => res.value = x,
+                (None, None) => {}
+                (Some(temen_ir::ValType::I64), Some(&x)) => res.value = x,
+                (Some(temen_ir::ValType::I32), Some(&x)) => res.value = i64::from(x as i32),
+                _ => res.status = STATUS_BAD_RESULT,
+            },
             temen_kernel::ContextExit::Exited(code) => {
                 res.status = STATUS_EXIT;
                 res.exit_code = code;
@@ -2860,6 +2865,18 @@ impl OnrampCaps {
         }
     }
 
+    /// Whether the `webgpu` capability is active (wasm32 + page GPU only).
+    fn has_gpu(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.gpu
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
+        }
+    }
+
     /// Take the frame the last `tick` presented through `display` (`None` if it presented none).
     fn take_frame(&self) -> Option<Frame> {
         self.frame.lock().unwrap().take()
@@ -2891,6 +2908,7 @@ impl OnrampCaps {
     /// deterministically by name" a real reconstruction rule rather than a hopeful one. A restored
     /// reactor's `fs` is the same server over the same file, because there is only one place that
     /// server is written.
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
     fn handler(&self, name: &str) -> Option<temen_interp::HostProc> {
         match name {
             // `display` — the framebuffer output waist (Doom slice 1): `present(ptr, w, h)` copies
@@ -3055,6 +3073,7 @@ impl OnrampCaps {
     /// of input queues, one served file, whichever domain draws on or reads from them. Shared, not
     /// copied: a reactor has one screen and one keyboard. `Host::can_regrant` admits a host proc only
     /// if it carries one, so without it no card could hand a child the screen.
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
     fn fork(&self, name: &str) -> temen_interp::HostProcFork {
         let (caps, name) = (self.clone(), name.to_string());
         std::sync::Arc::new(move |_pid| {
@@ -3069,27 +3088,6 @@ impl OnrampCaps {
                 ),
                 caps.cap_state(&name),
             ))
-        })
-    }
-
-    /// The thaw's **registrar** over these cells: re-grant a named capability the artifact carries —
-    /// its handler, re-seeded from the captured state, and its fork factory, so a thawed capability is
-    /// exactly as re-grantable as a fresh one — or refuse a name this powerbox does not serve. `vm_fs`
-    /// is granted beside these cells ([`grant_onramp_caps`]), so it thaws through its own grant's
-    /// counterpart (#1697).
-    fn registrar(&self) -> temen_interp::NamedCapRegistrar {
-        let caps = self.clone();
-        Box::new(move |name, state, payer| {
-            if let Some(g) = temen_fs::regrant_vm_fs(name, state, payer) {
-                return Some(g);
-            }
-            let handler = caps.handler(name)?;
-            caps.set_state(name, state); // re-seed before the guest can call it
-            Some(temen_interp::NamedCapGrant {
-                grant: HostProcGrant::new(ProcHandler::Sync(handler), caps.cap_state(name))
-                    .forkable(caps.fork(name)),
-                process: None,
-            })
         })
     }
 
@@ -3138,6 +3136,7 @@ impl OnrampCaps {
     /// an in-session rewind puts it back — both through [`get_state`](Self::get_state)/
     /// [`set_state`](Self::set_state). Given at every grant, fork and thaw re-grant, so a thawed
     /// capability is captured by the next freeze as the original was.
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
     fn cap_state(&self, name: &str) -> temen_interp::CapState {
         if name == "webgpu" {
             // The guest's ids name GPU objects, which nothing here serializes (#1699): a freeze refuses
@@ -3161,6 +3160,7 @@ impl OnrampCaps {
 
     /// Grant `name` onto `host` — handler, canonical name, and state — returning its handle.
     /// `None` for a name this powerbox does not serve (an `fs` with no file, say).
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
     fn grant(&self, host: &mut Host, name: &str) -> Option<i32> {
         let handle = host.grant_host_proc(
             HostProcGrant::new(ProcHandler::Sync(self.handler(name)?), self.cap_state(name))
@@ -3419,15 +3419,13 @@ fn decode_events(bytes: &[u8]) -> Vec<i64> {
 // the ones that cannot reach it grow their own, which is how a behaviour ends up with two
 // implementations (INVARIANTS #15; the page had exactly that before this). Re-exported here so the
 // cdylib's consumers and the reactor tests keep one name for them.
-pub use temen_interp::moment::{
+pub use temen_runtime::moment::{
     Moment, MomentReactor, ReactorInput, ReactorTimeline, Refusal, SteppableReactor,
 };
 
 // The capability-side half of a moment is **each capability's own state**, declared once by the
-// provider that owns it (its `CapState`) and read two ways: an in-session
-// rewind puts it straight back into the live handler, and a freeze writes it into the artifact's
-// named-capability section (#1455). `Moment::capture` takes both halves at one instant, so
-// they always describe the same one.
+// provider that owns it and read two ways: an in-session rewind puts it straight back into the live
+// handler, and a freeze writes it into the artifact's named-capability section (#1455).
 
 impl SteppableReactor for OnrampReactor {
     fn step(&mut self) -> i32 {
@@ -3451,25 +3449,8 @@ impl MomentReactor for OnrampReactor {
     }
 }
 
-/// Grant the **on-ramp powerbox** onto `host` for module `m`: the §3e prefix
-/// (`stdout, stdin, exit, memory, addrspace`), each registered under its `self.resolve` name,
-/// plus the by-name graphical `HostProc` capabilities every on-ramp run carries — `display` (op 0 =
-/// `present(ptr, w, h)`, copies `w*h*4` RGBA bytes out of the window into the returned frame cell),
-/// `keyboard` and `mouse` (op 0 = `poll()`, dequeues one packed event from the returned queue, or `-1`).
-///
-/// The on-ramp entry is the phase-4 powerbox shape (mirroring `temen-run`'s `grant_caps`): a
-/// **paramless** `_start` whose manifest imports bind to slot bindings at instantiation, and which
-/// resolves any further capability by name via `self.resolve`. The whole prefix is granted and
-/// registered under its canonical names; a guest resolves only the names it uses, so registering
-/// the full prefix is a harmless superset — one that resolves neither graphical cap is unaffected
-/// (the queue stays empty, the frame cell `None`). The entry receives **no** handle arguments (the
-/// positional slot-order delivery died in phase 4). Shared by [`onramp_exec`] and the per-frame
-/// [`OnrampReactor`], so both grant the identical powerbox. What the embedder `staged` for the open
-/// ([`Staged`]) comes on top: its modules, its budget and its JS capabilities.
-///
-/// `Err(STATUS_UNSUPPORTED)` refuses the open (IMPORTS.md §2.1, #2579): a `required` import of `m`
-/// that nothing granted here satisfies, as every other host refuses it. The notes that say which are
-/// published for the page ([`temen_notes_len`]).
+/// Legacy `temen-interp` on-ramp powerbox builder (retained only for `X2Run` until PR 2b-4c).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 fn grant_onramp_caps(
     host: &mut Host,
     m: &temen_ir::Module,
@@ -3478,109 +3459,42 @@ fn grant_onramp_caps(
     staged: &Staged,
 ) -> Result<OnrampCaps, i32> {
     let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-    // Its stdout and stderr stream to the embedder as the guest writes them (#1141, #1414 S5a).
     host.set_stream_tee(stream_tee());
-    // §3.5: register the running module's self-referential surface, as `temen-run`'s `grant_caps`
-    // does — "the one place every run path registers the running module". Without it `self.type_id`,
-    // `self.covers`, `export.handle` and `call.import.dyn` fail closed here but not under the CLI,
-    // and the unconditional NULL guard (#1094, INVARIANTS #13) is never recorded. #1234 needs it for
-    // a third reason: a §14 **same-module** child's import manifest *is* this module's, and the
-    // spawn arms bind it from the self module.
     host.set_self_module(&std::sync::Arc::new(m.clone()));
-    // The §3e prefix + its canonical-name registration — the shared sequence every powerbox host
-    // performs (#912), so an on-ramp guest sees the same handles in the same order the CLI and the
-    // debugger give it. This host's own capabilities (`Jit`, `vm_fs`, the graphical ones) follow.
     let mut granted = temen_ir::PowerboxHandles::prefix(host.grant_powerbox_prefix(win));
     granted.stderr = host.grant_stderr_if_imported(&m.imports);
-    // §22 guest-driven JIT: grant the `Jit` cap **iff** the guest declares a `__vm_jit_*` import
-    // (principle of least authority — a plain on-ramp guest gets no Jit). The JACL self-hosted
-    // compiler uses it to expand macros in-guest. Match temen-run's powerbox grant so a self-hosted
-    // guest behaves identically: a 1024-slot dispatch table (a staged unit's `Slot` imports call back
-    // into the host program's ~800 functions by index) and fiber hosting (a staged macro runs on the
-    // compiler's scheduler root, which suspends). `temen_interp::jit_blob_validator` verifies every
-    // submitted unit — the security hinge, so this stays "as secure as wasm".
     if m.imports.iter().any(|im| im.name.starts_with("vm_jit_")) {
         let h = host.grant_jit_with_table(m.memory.map(|mc| mc.size_log2), ONRAMP_JIT_TABLE_LOG2);
         host.set_jit_validator(temen_interp::jit_blob_validator);
         host.set_jit_hosts_fibers(true);
-        // #1234: name it too, so a §14 child can be spawned with `jit` re-granted by name (the
-        // Forth kernel's `sandbox` nests a copy of itself, which needs a Jit to compile its words).
-        // temen-run's powerbox registers the same name from `canonical_cap_name`.
         host.register_cap_name("jit", h);
         granted.jit = Some(h);
     }
-    // #1323 (c_interpret #16, file I/O): a guest that imports `vm_fs` (the chibicc `__vm_fs` builtin →
-    // `call.sym "vm_fs"`) gets a private, in-memory **read-write** scratch filesystem — the existing
-    // `temen-fs` memfs, the same backend Postgres/chibicc use. `__vm_fs` is "a flat call.sym (base op
-    // 0) with the fs op in arg0", so wrap the memfs to forward `args[0]` as the op and `args[1..]` as
-    // its arguments (the op-in-arg0 seam, mirroring `temen/tests/c_link.rs::cc1_imports`). Bound below
-    // to the `vm_fs` slot; stdout/stdin stay on the Stream cap. Guest-private, no host disk, dropped at
-    // session end (least authority; see temen#1323). Granted only when imported, so bounce/life/Doom
-    // cards are unperturbed.
     let vm_fs_h: Option<i32> = m
         .imports
         .iter()
         .any(|im| im.name == "vm_fs")
         .then(|| temen_fs::grant_vm_fs(host, None));
-    // IMPORTS.md phase 4: a manifest-carrying module executes its `call.import`s through
-    // instantiation-time slot bindings — import `i`'s name maps to `(type_id, op)` via the
-    // on-ramp policy and to the granted handle by interface (bound below, the last grant).
-    // The stateful capabilities are minted by `OnrampCaps` (below), which is also the **registrar**
-    // a thaw re-grants through — one definition of what each on-ramp capability does, used by both.
-    // `fs` is last in `NAMES` — a read-only in-memory file (Doom slice 4: the WAD read path), granted
-    // only when the host supplies one; a guest that resolves no `fs` cap (bounce/life) is unaffected.
-    // `webgpu` is granted only while the page has a device (`OnrampCaps::gpu`).
     let caps = OnrampCaps::new(fs);
     for name in OnrampCaps::NAMES {
         caps.grant(host, name);
     }
-    // #816/#1234: a §14 `Instantiator` over the guest's own window, named `"instantiator"` — **on by
-    // default**, matching `temen-run`'s reference powerbox (`grant_powerbox_prefix`), so a guest that
-    // spawns a sandboxed child (the Forth kernel's `sandbox` word) behaves identically on both
-    // reference hosts — one frontier, INVARIANTS #14. Spawn authority is a strict subset of the
-    // guest's own reach: a child's window is paid from a `Budget` the guest holds, its powerbox
-    // attenuated to what the parent re-grants by name, and it can reach nothing the parent could not
-    // already reach directly. The knob stays for an embedder that
-    // wants the narrower set (and for the differential harness, whose env-routed child tier-up
-    // (#1117) toggles it); granted last so every other handle keeps its value.
     if ONRAMP_GRANT_INSTANTIATOR.load(std::sync::atomic::Ordering::Relaxed) {
         let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
         let handle = host.grant_instantiator();
         host.register_cap_name("instantiator", handle);
-        // #2579: the embedder's budget, if it staged one, is the one a spawn pays from, as a
-        // native host's `grant_budget` is.
         if let Some([fuel, mem, spawn]) = staged.budget {
             let budget = host.grant_budget(fuel, mem, spawn);
             host.register_cap_name("budget", budget);
         }
-        // The by-name spawn set (`"budget"`, unless staged, and `"child"` for a program exporting
-        // `_child`), only for a guest that spawns detached: least authority.
         if temen_ir::spawns_detached(m) {
             host.grant_detached_spawn_caps(win);
         }
     }
-    // The manifest binding comes last so it can name every grant above (the by-name Instantiator
-    // included); the grant order itself is unchanged, so every handle keeps its value.
-    //
-    // The one shared powerbox binder (#1524): the `#912` name→cap table plus this host's own
-    // raw-`HostProc` seams. A required import this host did not grant (`stderr`, or `Jit` on a
-    // guest that declares no `vm_jit_*` import), a dynamic-only interface, or an import whose
-    // declared signature is not the capability op's refuses the open (#2579).
-    //
-    // #1323: the `vm_fs` file-I/O seam is a flat `call.sym` (base op 0) on the memfs HostProc
-    // granted above; the guest's fs op rides in arg0. Absent (not imported) ⇒ not overridden,
-    // and `vm_fs` is not a powerbox row, so the slot stays unbound exactly as before.
-    // #1953: the embedder's **declared host-completed caps** (the release session's `fb_present`/
-    // `fb_poll` for c_interpret), granted last so every handle above keeps its value — the same
-    // shared grant the DAP debug session's `hostCaps` uses.
     let declared = declared
         .map(|(names, requests)| host.grant_declared_host_caps(names, requests))
         .unwrap_or_default();
-    // #2579: the embedder's JS capabilities, answered inside the call.
     let js = jspb::grant_js_caps(host, &staged.js);
-    // #2219, #2579: the staged modules, each a `Module` under its name — what the guest spawns: a
-    // card's `//// child: NAME.c` programs, or an embedder's child images. They come after every
-    // grant above, whose handles keep their values.
     for (name, child) in &staged.children {
         let h = host.grant_module(child);
         host.register_cap_name(name, h);
@@ -3595,15 +3509,15 @@ fn grant_onramp_caps(
     })
 }
 
-/// #816/#1234: whether [`grant_onramp_caps`] grants the `"instantiator"` capability. Default
-/// `true` (parity with `temen-run`'s powerbox); see the rationale at the grant site. Cleared via
+/// #816/#1234: whether [`grant_onramp_caps_runtime`] grants the `"instantiator"` capability.
+/// Default `true` (parity with `temen-run`'s powerbox). Cleared via
 /// [`temen_onramp_set_grant_instantiator`].
 static ONRAMP_GRANT_INSTANTIATOR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
 /// #816: opt subsequent on-ramp opens (plain, coop, JIT alike — every path through
-/// [`grant_onramp_caps`]) in or out of the `"instantiator"` grant. A test/embedder knob, exactly
-/// like [`temen_coop_set_hotness`]; the playground leaves it at its default.
+/// [`grant_onramp_caps_runtime`]) in or out of the `"instantiator"` grant. A test/embedder knob,
+/// exactly like [`temen_coop_set_hotness`]; the playground leaves it at its default.
 #[no_mangle]
 pub extern "C" fn temen_onramp_set_grant_instantiator(on: i32) {
     ONRAMP_GRANT_INSTANTIATOR.store(on != 0, std::sync::atomic::Ordering::Relaxed);
@@ -3617,25 +3531,30 @@ const ONRAMP_NESTED_CAPS: [&str; 11] = [
     "jit",
 ];
 
-/// Build a `temen-runtime` [`RunConfig`] for the on-ramp powerbox (mirroring [`grant_onramp_caps`]):
-/// the §3e prefix (`stdout`, `stdin`, `exit`, `memory`/`addrspace`, conditional `stderr`),
-/// conditional §22 `jit`, conditional `vm_fs`, graphical/fs [`OnrampCaps`], conditional
-/// `instantiator`/`budget`/`child`, staged JS caps, and staged child modules. Pre-validates
-/// manifest imports via [`temen_runtime::validate_imports`] and publishes `last_notes` on refusal.
+const ONRAMP_CAP_DECLARED_BASE: i32 = 1000;
+
+/// Configured `temen-runtime` on-ramp powerbox bundle returned by [`grant_onramp_caps_runtime`].
+struct OnrampRuntime {
+    cfg: temen_runtime::RunConfig,
+    pb: std::sync::Arc<temen_runtime::StdPowerbox>,
+    caps: OnrampCaps,
+    vm_fs: Option<temen_fs::MemFsHandle>,
+}
+
+/// Build a `temen-runtime` [`RunConfig`] for the on-ramp powerbox: the §3e prefix
+/// (`stdout`, `stdin`, `exit`, `memory`/`addrspace`, conditional `stderr`), conditional §22 `jit`,
+/// conditional `vm_fs`, graphical/fs [`OnrampCaps`], conditional `instantiator`/`budget`/`child`,
+/// optional host-completed declared caps (`DeclaredCapHub`), staged JS caps, and staged child
+/// modules. Pre-validates manifest imports via [`temen_runtime::validate_imports`] and publishes
+/// `last_notes` on refusal.
 fn grant_onramp_caps_runtime(
     m: &temen_ir::Module,
     eng: &temen_runtime::Engine,
     stdin: &[u8],
     fs: Option<(String, Vec<u8>)>,
+    declared: Option<(&[String], &std::sync::Arc<temen_runtime::DeclaredCapHub>)>,
     staged: &Staged,
-) -> Result<
-    (
-        temen_runtime::RunConfig,
-        std::sync::Arc<temen_runtime::StdPowerbox>,
-        OnrampCaps,
-    ),
-    i32,
-> {
+) -> Result<OnrampRuntime, i32> {
     let pb = temen_runtime::StdPowerbox::new(stdin.to_vec());
     attach_browser_stream_tees(&pb);
     let mut router = temen_runtime::CapRouter::new();
@@ -3700,7 +3619,7 @@ fn grant_onramp_caps_runtime(
             ),
         });
     }
-    if m.imports.iter().any(|im| im.name == "vm_fs") {
+    let vm_fs = if m.imports.iter().any(|im| im.name == "vm_fs") {
         let memfs = temen_fs::MemFsHandle::new(false);
         router.route_handle(
             temen_ir::cap_id::HOST_PROC,
@@ -3714,7 +3633,10 @@ fn grant_onramp_caps_runtime(
                 inner_handle: ONRAMP_CAP_VM_FS,
             },
         });
-    }
+        Some(memfs)
+    } else {
+        None
+    };
 
     let caps = OnrampCaps::new(fs);
     caps.grant_runtime(&mut router, &mut grants);
@@ -3764,6 +3686,27 @@ fn grant_onramp_caps_runtime(
         }
     }
 
+    let declared_caps = if let Some((names, hub)) = declared {
+        for (i, name) in names.iter().enumerate() {
+            let inner_handle = ONRAMP_CAP_DECLARED_BASE + i as i32;
+            router.route_handle(
+                temen_ir::cap_id::HOST_PROC,
+                inner_handle,
+                hub.handler(name.clone()),
+            );
+            grants.push(temen_runtime::InitialGrant {
+                name: name.clone(),
+                kind: temen_runtime::GrantKind::Host {
+                    type_id: temen_ir::cap_id::HOST_PROC,
+                    inner_handle,
+                },
+            });
+        }
+        Some(std::sync::Arc::clone(hub))
+    } else {
+        None
+    };
+
     jspb::grant_js_caps_runtime(&staged.js, &mut router, &mut grants);
 
     for (name, child) in &staged.children {
@@ -3782,6 +3725,7 @@ fn grant_onramp_caps_runtime(
         reserved_size_log2: m
             .memory
             .map(|mc| temen_ir::window_reserved_log2(mc.size_log2)),
+        declared_caps,
         ..run_config(DEFAULT_FUEL)
     };
     pb.attach_domain_control(&mut cfg);
@@ -3792,7 +3736,12 @@ fn grant_onramp_caps_runtime(
         )]);
         return Err(STATUS_UNSUPPORTED);
     }
-    Ok((cfg, pb, caps))
+    Ok(OnrampRuntime {
+        cfg,
+        pb,
+        caps,
+        vm_fs,
+    })
 }
 
 /// Run `m`'s function 0 under the **on-ramp powerbox** — the ABI `temen-llvm`'s synthesized `_start`
@@ -3895,7 +3844,9 @@ fn onramp_run(
         return PbOutcome::refused(STATUS_UNSUPPORTED);
     };
     let staged = take_staged();
-    let (mut cfg, pb, caps) = match grant_onramp_caps_runtime(m, &eng, stdin, None, &staged) {
+    let OnrampRuntime {
+        mut cfg, pb, caps, ..
+    } = match grant_onramp_caps_runtime(m, &eng, stdin, None, None, &staged) {
         Ok(ok) => ok,
         Err(status) => return PbOutcome::refused(status),
     };
@@ -4089,25 +4040,17 @@ fn bash_run_over_engine(
 /// keyed by a cheap content hash of the module bytes ([`module_key`]).
 struct ProgramCache {
     key: u64,
-    /// Shared with its bytecode program, which compiles its functions as they are first entered
-    /// (#2764).
+    /// Decoded, verified module shared across runs.
     module: std::sync::Arc<temen_ir::Module>,
     /// Cached `temen-runtime` bytecode [`Engine`], compiled on the first runtime run.
     rt_engine: std::sync::OnceLock<Option<temen_runtime::Engine>>,
-    /// Legacy bytecode program (used by wasm-JIT tier-up entries until PR 2b-4).
-    #[allow(dead_code)]
-    compiled: std::sync::OnceLock<Option<std::sync::Arc<temen_interp::bytecode::Compiled>>>,
     /// Its root on the pump (#1414 S4-3b): the module with its cap calls outlined — the one module both
-    /// tiers number functions in — and that module's bytecode program, made on the first emitted run.
-    /// `None` inside for a module outside the bytecode subset.
+    /// tiers number functions in — and that module's compiled [`Engine`], made on the first emitted run.
     outlined: std::sync::OnceLock<Option<Outlined>>,
 }
 
-/// A module with its cap calls outlined, and its bytecode program ([`ProgramCache::outlined`]).
-type Outlined = (
-    std::sync::Arc<temen_ir::Module>,
-    std::sync::Arc<temen_interp::bytecode::Compiled>,
-);
+/// A module with its cap calls outlined, and its compiled `temen-runtime` [`Engine`].
+type Outlined = (std::sync::Arc<temen_ir::Module>, temen_runtime::Engine);
 static mut BASH_PROGRAM: Option<ProgramCache> = None;
 static mut CHIBICC_PROGRAM: Option<ProgramCache> = None;
 
@@ -4146,7 +4089,6 @@ fn cached_module(
             key,
             module: std::sync::Arc::new(m),
             rt_engine: std::sync::OnceLock::new(),
-            compiled: std::sync::OnceLock::new(),
             outlined: std::sync::OnceLock::new(),
         });
     }
@@ -4169,26 +4111,25 @@ fn cached_rt_program(
 
 /// #1414 S4-3b — open a pump run of `c`'s program over the memfs `image` with `argv`, its root offered
 /// whole as a leaf (over a shared memory when `shared`, as [`temen_coop_open`]'s): the emitted twin of
-/// [`onramp_fs_run`], whose powerbox it builds ([`pg_setup`]). The slot keeps the outlined module and
-/// its program, and the leaf's emit is kept by its digest (#2087), so a later Run builds only the
-/// powerbox, the window and the schedule. Returns `0`, else a negative `STATUS_*` (also in
-/// [`LAST_STATUS`]): [`STATUS_UNSUPPORTED`] when the emitter declines the root, and the page then
-/// compiles on the interpreter.
+/// [`onramp_fs_run`], whose powerbox it builds ([`pg_runtime_setup`]). The slot keeps the outlined
+/// module and its compiled [`Engine`], and the leaf's emit is kept by its digest (#2087), so a later
+/// Run builds only the powerbox, the window and the schedule. Returns `0`, else a negative `STATUS_*`
+/// (also in [`LAST_STATUS`]): [`STATUS_UNSUPPORTED`] when the emitter declines the root, and the page
+/// then compiles on the interpreter.
 fn coop_open_fs(c: &'static ProgramCache, image: &[u8], argv: &[&[u8]], shared: bool) -> i32 {
     let set = |s: i32| unsafe { LAST_STATUS = s };
     temen_coop_close();
     let outlined = c.outlined.get_or_init(|| {
         let mut m = temen_ir::Module::clone(&c.module);
         temen_wasm_jit::outline_cap_calls(&mut m);
-        let m = std::sync::Arc::new(m);
-        let compiled = bytecode::compile_reserved(&m)?;
-        Some((m, compiled))
+        let eng = temen_runtime::compile_bytecode(&m).ok()?;
+        Some((std::sync::Arc::new(m), eng))
     });
-    let Some((m, compiled)) = outlined else {
+    let Some((m, eng)) = outlined else {
         set(STATUS_UNSUPPORTED);
         return -STATUS_UNSUPPORTED;
     };
-    let (host, init_mem, _fs) = match pg_setup(m, image, argv) {
+    let (mut cfg, pb, fs) = match pg_runtime_setup(m, eng, image, argv, &[]) {
         Ok(setup) => setup,
         Err(status) => {
             set(status);
@@ -4202,24 +4143,16 @@ fn coop_open_fs(c: &'static ProgramCache, image: &[u8], argv: &[&[u8]], shared: 
         set(STATUS_UNSUPPORTED);
         return -STATUS_UNSUPPORTED;
     };
+    cfg.limits.fuel = u64::MAX;
+    cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+    cfg.external_region = Some(back.clone());
     let leaves = Programs::default();
-    let tierup = bytecode::TierUpConfig {
-        root: bytecode::ProgramEmit::default(),
+    let tierup = temen_runtime::TierUpConfig {
+        root: temen_runtime::ProgramEmit::default(),
         leaf: Some(leaf_emitter(leaves.clone(), false, shared)),
         modules: None,
     };
-    let run = bytecode::CoopRun::new_reserved_over_compiled(
-        m,
-        compiled.clone(),
-        0,
-        &[],
-        u64::MAX,
-        host,
-        Some(tierup),
-        &init_mem,
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        Some(back.clone()),
-    );
+    let run = temen_runtime::CoopPump::new_with_tierup(eng.clone(), 0, &[], cfg, tierup);
     let leaf = leaves
         .lock()
         .is_ok_and(|l| matches!(l.get(&0), Some(Some(_))));
@@ -4229,6 +4162,8 @@ fn coop_open_fs(c: &'static ProgramCache, image: &[u8], argv: &[&[u8]], shared: 
             unsafe {
                 *core::ptr::addr_of_mut!(COOP_RUN) = Some(CoopTierupRun {
                     back: Some(back),
+                    pb: Some(pb),
+                    vm_fs: Some(fs),
                     programs: leaves,
                     ..CoopTierupRun::over(run)
                 })
@@ -4337,100 +4272,6 @@ fn posix_runtime_build(
         return None;
     }
     Some((cfg, posix))
-}
-
-/// A POSIX process the browser runs, besides its module: what [`posix_host_build`] gives it.
-struct PosixRun<'a> {
-    argv: &'a [&'a [u8]],
-    /// Its environment, both where a program reads it from its arguments (`envp`, bash) and where it
-    /// asks the personality for it (`getenv`, a nim program).
-    env: &'a [(&'a str, &'a str)],
-    stdin: &'a [u8],
-    /// The commands its processes can `execve`: each module is granted once, at every path listed.
-    commands: &'a [(PreparedModule, Vec<&'a str>)],
-    /// #1122 — an interactive session: the #797 controlling terminal (keystrokes arrive via
-    /// `feed_terminal`, from another wasm-thread instantiation over the shared memory) and the
-    /// external-wake doorbell, so the cooperative pump blocks its Worker when every process waits on
-    /// the terminal (bash at the prompt) instead of faulting as a deadlock.
-    interactive: bool,
-    /// #763 — whether its processes may run programs they build: a `ModuleLoader`, which every
-    /// fork and exec carries, promotes a file holding a module's encoding at its `execve`.
-    loader: bool,
-}
-
-/// A command for [`PosixRun::commands`] from a module only borrowed here, prepared as
-/// [`Host::grant_module`] would grant it: from a clone. A caller that grants the same commands run
-/// after run keeps them prepared instead (a nim build's toolchain, #2087).
-#[allow(dead_code)]
-fn prepare(m: &temen_ir::Module) -> PreparedModule {
-    PreparedModule::new(std::sync::Arc::new(m.clone()))
-}
-
-/// The powerbox of a POSIX process the browser runs — bash ([`bash_exec_with`], the #1122 sessions)
-/// and nimony's driver ([`nimony::nim_build`]): the on-ramp gate, the personality, the import
-/// bindings, the command registry, and the argv/env blob. `None` = not a `_start`-shaped module, or
-/// one with a required import neither the personality nor the memory ops serve (its notes published,
-/// [`temen_notes_len`]).
-///
-/// The personality is the whole forkable POSIX surface (fork, signals, exec-remap, fd and process
-/// ops), `grant` wiring what the native `bash_probe` and the nim lane's runs do. It serves no heap
-/// (`0,0`): each program brings its own allocator, which grows into the window's reserved tail through
-/// the core's memory ops. It owns stdin (`read(0)`) and stdout/stderr.
-fn posix_host_build(
-    m: &temen_ir::Module,
-    run: &PosixRun,
-) -> Option<(Host, temen_posix::Posix, Vec<u8>)> {
-    // The on-ramp shape gate: a named-powerbox entry (paramless `_start`); anything else falls
-    // closed here.
-    if onramp_check(m).is_err() {
-        return None;
-    }
-    use temen_interp::cap_id;
-    let mut host = run_host();
-    let (px_h, posix) = temen_posix::grant(&mut host, 0, 0, run.stdin.to_vec());
-    // Reached by name too: bash's shim resolves the personality via `__vm_cap_resolve("posix")`.
-    host.register_cap_name("posix", px_h);
-    if run.interactive {
-        posix.enable_terminal(&mut host);
-        host.arm_external_wake();
-    }
-    // A program's imports are the personality's ops (`__px_<op>`) and the core's memory ops, which
-    // commit its heap into the reserved tail, all through one growable memory cap (`base 0, size
-    // u64::MAX`), bound by the one powerbox binder. A required import that is neither refuses the
-    // run (#2579), as `temen_posix::bind` refuses it natively.
-    let mem_h = host.grant_memory();
-    let grant = |name: &str| match temen_ir::default_cap_resolver(name)
-        .filter(|c| c.type_id == cap_id::ADDRESS_SPACE)
-    {
-        Some(c) => Some((c, mem_h)),
-        None => temen_posix::resolve_import(name).map(|c| (c, px_h)),
-    };
-    if host
-        .bind_powerbox_manifest(&m.imports, &m.types, &grant)
-        .is_err()
-    {
-        set_last_notes(host.take_notes());
-        return None;
-    }
-    for (cm, paths) in run.commands {
-        posix.grant_executable(&mut host, cm, paths);
-    }
-    if run.loader {
-        host.set_module_validator(temen_interp::module_blob_validator);
-        host.grant_module_loader();
-    }
-    for (name, value) in run.env {
-        posix.set_env(name, value);
-    }
-    // `argv` and `envp` at the module's powerbox args base (`{argc,envc}` LE prefix + packed NUL
-    // strings), where the synthesized `_start` reads them.
-    let env: Vec<String> = run.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let env: Vec<&[u8]> = env.iter().map(|e| e.as_bytes()).collect();
-    let blob = temen_ir::write_args_blob(run.argv, &env);
-    let base = temen_ir::module_args_base() as usize;
-    let mut init_mem = vec![0u8; base + blob.len()];
-    init_mem[base..].copy_from_slice(&blob);
-    Some((host, posix, init_mem))
 }
 
 /// bash's environment: `PATH=/bin` resolves an external command (`seq` → `/bin/seq`) for fork →
@@ -4636,96 +4477,6 @@ pub(crate) fn args_init_mem_raw(blob: &[u8]) -> Vec<u8> {
     let mut init_mem = vec![0u8; base + blob.len()];
     init_mem[base..].copy_from_slice(blob);
     init_mem
-}
-
-/// Shared Postgres powerbox setup (used by the one-shot [`pg_exec`] and the persistent [`PgSession`]):
-/// gate the module shape, grant `stdout/stdin/exit/memory` (registered by name and bound to the
-/// manifest slots — the paramless `_start` takes no handle args) + the in-memory `fs` cap over the
-/// data `image`, and build the `--single` argv image. Returns `(host, init_mem, fs handle)` or a
-/// `STATUS_*` on failure. `host`'s stdin is left empty and non-blocking; the caller sets those per
-/// run mode.
-fn pg_setup(
-    m: &temen_ir::Module,
-    image: &[u8],
-    argv: &[&[u8]],
-) -> Result<(Host, Vec<u8>, temen_fs::MemFsHandle), i32> {
-    // IMPORTS.md phase 4: an import-bearing module must be a manifest module (paramless exported
-    // `_start`) — the runtime binds slots, it never rewrites. Fail closed otherwise.
-    onramp_check(m).map_err(|_| STATUS_UNSUPPORTED)?;
-    let mut host = run_host();
-    // Grant the on-ramp powerbox prefix — stdout, stdin, exit, memory (the heap-growth cap `malloc`
-    // uses) — and register each **by name** (`self.resolve`). Granted directly — not via
-    // `grant_onramp_caps`, whose graphical `display`/`keyboard`/`webgpu` caps would add a host
-    // import a headless Postgres neither needs nor can satisfy.
-    let out = host.grant_stream(StreamRole::Out);
-    host.register_cap_name("stdout", out);
-    let inp = host.grant_stream(StreamRole::In);
-    host.register_cap_name("stdin", inp);
-    let exit = host.grant_exit();
-    host.register_cap_name("exit", exit);
-    let memory = host.grant_memory();
-    host.register_cap_name("memory", memory);
-    // Mount the shipped data image as an in-memory `fs` cap (decode is fail-closed). The **shared**
-    // mount hands back a `MemFsHandle`, so a persistent session can snapshot the live data dir back out
-    // later ([`temen_pg_snapshot`]); the one-shot `pg_exec` simply drops it.
-    let (files, dirs) = temen_fs::decode_image(image).map_err(|_| STATUS_DECODE_ERR)?;
-    let (fs_hostfn, fs_handle) = temen_fs::mem_fs_seeded_shared(files, dirs);
-    fs_handle.bind(&host.own_node()); // #2306 — the run pays for the data dir it is handed and grows
-    let fsh = host.grant_host_proc(HostProcGrant::new(
-        ProcHandler::Sync(fs_hostfn),
-        fs_handle.cap_state(),
-    ));
-    host.register_cap_name("fs", fsh);
-    // IMPORTS.md phase 4: a manifest-carrying module executes its `call.import`s through
-    // instantiation-time slot bindings — map each import name via the on-ramp policy onto the four
-    // granted handles (`Stream` disambiguated by op). A required import outside this headless
-    // powerbox (e.g. the dynamic-only SharedRegion ops) refuses the run (#2579).
-    if !m.imports.is_empty() {
-        // The shared powerbox ABI (#912). This headless powerbox grants no *sized* address space, so
-        // the whole-window `memory` grant serves both address-space roles, and it grants no `Jit`.
-        // `stderr` is granted as every host running the playground libc grants it: iff imported.
-        let granted = temen_ir::PowerboxHandles {
-            stdout: out,
-            stdin: inp,
-            exit,
-            memory,
-            addrspace: memory,
-            jit: None,
-            stderr: host.grant_stderr_if_imported(&m.imports),
-        };
-        // A program linked against the playground libc reaches its files through the `vm_fs` seam
-        // (#1323), as the on-ramp and the debugger serve it: here over the same data dir, one store
-        // behind both names, so it holds nothing the `fs` cap does not.
-        let vm_fs = m.imports.iter().any(|im| im.name == "vm_fs").then(|| {
-            let h = host.grant_host_proc(
-                HostProcGrant::new(
-                    ProcHandler::Sync(temen_fs::vm_fs_handler(&fs_handle)),
-                    fs_handle.cap_state(),
-                )
-                .forkable(temen_fs::vm_fs_fork(&fs_handle)),
-            );
-            host.register_cap_name("vm_fs", h);
-            ("vm_fs", h)
-        });
-        // The one shared powerbox binder (#1524).
-        let seams: Vec<(&str, i32)> = vm_fs.into_iter().collect();
-        let grant = temen_interp::powerbox_grant(&granted, &seams);
-        if host
-            .bind_powerbox_manifest(&m.imports, &m.types, &grant)
-            .is_err()
-        {
-            set_last_notes(host.take_notes());
-            return Err(STATUS_UNSUPPORTED);
-        }
-    }
-    // Seed the caller's `argv` at the powerbox args base (Postgres: a slashed `argv[0]` so
-    // `find_my_exec` resolves; chibicc: `["chibicc", "/in.c"]`). #964/#1094: a module reads its args
-    // one guard higher (the unconditional guarded layout) — place the blob where its `_start` looks.
-    let blob = pg_args_blob(argv);
-    let base = temen_ir::module_args_base() as usize;
-    let mut init_mem = vec![0u8; base + blob.len()];
-    init_mem[base..].copy_from_slice(&blob);
-    Ok((host, init_mem, fs_handle))
 }
 
 /// Shared `temen-runtime` Postgres / chibicc-the-guest powerbox setup (used by one-shot
@@ -5536,35 +5287,22 @@ pub struct OnrampReactor {
     /// functions (`outline_cap_calls`), so a hot `tick` that calls `display` once a frame still emits.
     /// Outlining only appends functions, so `_start` and `tick` keep their indices.
     module: temen_ir::Module,
-    /// The compiled program and its live window, over a flat backing that grows as the guest maps.
-    inst: bytecode::Reactor,
-    /// That backing, which emitted code addresses.
-    back: std::sync::Arc<temen_interp::Region>,
-    /// The powerbox, kept across frames. A frame's run holds it while it runs. `None` after a call
-    /// that could not start, whose window and powerbox went with it: there is nothing left to call.
-    host: Option<Host>,
+    /// Persistent `temen-runtime` domain session over `back`, kept live across frames.
+    session: temen_runtime::DomainSession,
+    /// That flat growable backing, which emitted code addresses (#1414 S4-4).
+    back: std::sync::Arc<temen_mem::Region>,
+    /// Captured stdout/stderr/streams powerbox kept across frames.
+    pb: std::sync::Arc<temen_runtime::StdPowerbox>,
     /// The reactor calling convention's data-stack base (`powerbox_entry_sp`), passed to each `tick`.
     entry_sp: u64,
     tick: temen_ir::FuncIdx,
     /// The stateful host capabilities this reactor granted — the half of its state that is not the
     /// window (see [`OnrampCaps`]).
     caps: OnrampCaps,
+    /// Optional `vm_fs` handle when the reactor imports `vm_fs`.
+    vm_fs: Option<temen_fs::MemFsHandle>,
     /// The `Debug` string of the last frame's trap (diagnostic; `None` until a `tick` traps).
     last_trap: Option<String>,
-}
-
-/// A reactor's compiled program and window over `m`, and the window's backing. The backing is flat
-/// and grows as the guest maps past it, which is what emitted code can address (#1414 S4-4). It
-/// opens at the declared size, or at `len` when that is longer: a save-state's image, which the
-/// restore then fills.
-fn reactor_instance(
-    m: &temen_ir::Module,
-    len: u64,
-) -> Option<(bytecode::Reactor, std::sync::Arc<temen_interp::Region>)> {
-    let declared = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-    let page = temen_interp::host_page_size();
-    let back = root_window(declared.max(len).max(page))?;
-    Some((bytecode::Reactor::open_over(m, back.clone())?, back))
 }
 
 /// `m` with its inline capability calls outlined: the module a reactor runs on both tiers.
@@ -5588,7 +5326,7 @@ impl OnrampReactor {
     /// under the name `name` (matched as a substring of the guest's `open` path, like the native
     /// `doom_diff` differential). This is the WAD read path: Doom's `_start` (`doomgeneric_Create`)
     /// reads its IWAD through the `fs` cap during init, so the file must be served before `_start`
-    /// runs — which this does, since [`grant_onramp_caps`] grants it ahead of the `_start` call.
+    /// runs — which this does, since [`grant_onramp_caps_runtime`] grants it ahead of `_start`.
     pub fn open_with_fs(
         m: &temen_ir::Module,
         name: String,
@@ -5597,173 +5335,205 @@ impl OnrampReactor {
         Self::open_inner(m, Some((name, data)))
     }
 
+    fn build_session(
+        m: &temen_ir::Module,
+        fs: Option<(String, Vec<u8>)>,
+        min_len: u64,
+        seed_data: bool,
+    ) -> Result<OnrampReactor, i32> {
+        onramp_check(m).map_err(|_| STATUS_UNSUPPORTED)?;
+        let module = reactor_module(m);
+        let tick = module.resolve_export("tick").ok_or(STATUS_UNSUPPORTED)?;
+        let entry_sp = temen_ir::powerbox_entry_sp(&module);
+        let eng = temen_runtime::compile_bytecode(&module).map_err(|_| STATUS_UNSUPPORTED)?;
+        let OnrampRuntime {
+            mut cfg,
+            pb,
+            caps,
+            vm_fs,
+        } = grant_onramp_caps_runtime(&module, &eng, &[], fs, None, &take_staged())?;
+        let declared = module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
+        let page = temen_mem::host_page_size();
+        let back = root_window(declared.max(min_len).max(page)).ok_or(STATUS_UNSUPPORTED)?;
+        cfg.external_region = Some(back.clone());
+        cfg.external_region_seed = seed_data;
+        cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+        let session =
+            temen_runtime::DomainSession::new(eng, cfg).map_err(|_| STATUS_UNSUPPORTED)?;
+        Ok(OnrampReactor {
+            module,
+            session,
+            back,
+            pb,
+            entry_sp,
+            tick,
+            caps,
+            vm_fs,
+            last_trap: None,
+        })
+    }
+
     fn open_inner(
         m: &temen_ir::Module,
         fs: Option<(String, Vec<u8>)>,
     ) -> Result<OnrampReactor, i32> {
-        onramp_check(m).map_err(|_| STATUS_UNSUPPORTED)?;
-        let module = reactor_module(m);
-        // The per-frame entry: the guest's exported `tick` (reactor convention `(sp) -> …`).
-        let tick = module.resolve_export("tick").ok_or(STATUS_UNSUPPORTED)?;
-        let entry_sp = temen_ir::powerbox_entry_sp(&module);
-        let mut host = run_host();
-        let caps = grant_onramp_caps(&mut host, &module, fs, None, &take_staged())?;
-        let (inst, back) = reactor_instance(&module, 0).ok_or(STATUS_UNSUPPORTED)?;
-        let mut r = OnrampReactor {
-            module,
-            inst,
-            back,
-            host: Some(host),
-            entry_sp,
-            tick,
-            caps,
-            last_trap: None,
-        };
-        // Run the entry (func 0) once on the live window (phase 4: the manifest slot bindings deliver
-        // the capabilities) to run the C initializer. A synthesized `_start` takes nothing and sets up
-        // its own stack; an entry-less reactor's `main` takes its data stack pointer, as `tick` does,
-        // and without it, a `main` with locals on the data stack ran at address 0. The window
-        // (globals/BSS/heap) then persists for every `tick`.
-        let sp = [Value::I64(r.entry_sp as i64)];
+        let mut r = Self::build_session(m, fs, 0, true)?;
+        // Run the entry (func 0) once on the live window to run the C initializer. A synthesized
+        // `_start` takes nothing; an entry-less reactor's `main` takes its data stack pointer.
+        let sp = [r.entry_sp as i64];
         let takes_sp = r.module.funcs.first().is_some_and(|f| !f.params.is_empty());
         r.call(0, if takes_sp { &sp } else { &[] })
             .map_err(|_| STATUS_TRAP)?;
         Ok(r)
     }
 
-    /// Freeze this reactor into a **§12 artifact** — a save-state (#1458). Everything the guest is,
-    /// at this frame boundary, in the one container the durability codec already speaks: the window
-    /// image and its page map, the handle table, and each capability's own state (#1455).
-    ///
-    /// Two things make a reactor freeze cheap, and both are properties of *where* it is frozen rather
-    /// than of any machinery:
-    ///
-    /// * **No continuation.** `tick` returns to the host every frame, so at a boundary there is no
-    ///   guest stack and no shadow stack — the artifact's control section is simply empty, and the
-    ///   module needs none of the `temen-durable` instrumentation an arbitrary-safepoint freeze does.
-    /// * **No re-init on the way back.** The image is post-`_start`, so [`thaw`](Self::thaw)
-    ///   deliberately does not re-run the entry. For Doom that is seconds of WAD parsing and renderer
-    ///   setup skipped — most of the point of a save-state.
-    ///
-    /// `module` must be the module this reactor was opened over, as the caller decoded it: the
-    /// artifact binds its digest, so a thaw against a different one refuses (`ModuleMismatch`) rather
-    /// than restoring one guest's memory under another's code.
+    /// Capture canonical named host-capability state blobs (`keyboard`, `mouse`, `fs`, `vm_fs`).
+    fn capture_host_caps(&self) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for name in OnrampCaps::NAMES {
+            if let Some(bytes) = self.caps.get_state(name) {
+                out.push((name.to_string(), bytes));
+            }
+        }
+        if let Some(ref vm_fs) = self.vm_fs {
+            out.push(("vm_fs".to_string(), vm_fs.capture_state()));
+        }
+        out
+    }
+
+    /// Restore named host-capability state blobs captured by [`Self::capture_host_caps`].
+    fn restore_host_caps(&self, host_caps: &[(String, Vec<u8>)]) {
+        for (name, bytes) in host_caps {
+            if name == "vm_fs" {
+                if let Some(ref vm_fs) = self.vm_fs {
+                    let _ = vm_fs.restore_state(bytes);
+                }
+            } else {
+                self.caps.set_state(name, bytes);
+            }
+        }
+    }
+
+    /// Freeze this reactor into a **§12 artifact** — a save-state (#1458): the window image and its
+    /// sparse page map, plus each named capability's own state (#1455).
     pub fn freeze(
         &self,
         module: &temen_ir::Module,
-    ) -> Result<Vec<u8>, temen_snapshot::FreezeError> {
-        let (Some(layout), Some(host)) = (self.inst.window_layout(), self.host.as_ref()) else {
-            return Err(temen_snapshot::FreezeError::WindowGeometry(0));
+    ) -> Result<Vec<u8>, temen_runtime::RuntimeSnapshotError> {
+        if self.caps.has_gpu() {
+            return Err(temen_runtime::RuntimeSnapshotError::NonDurable("webgpu"));
+        }
+        let Some(mem) = self.session.bytecode_mem() else {
+            return Err(temen_runtime::RuntimeSnapshotError::Malformed(
+                "reactor has no window",
+            ));
         };
-        let reserved_log2 = self.inst.window_reserved_log2().unwrap_or(0);
-        temen_snapshot::freeze_layout(module, &layout, reserved_log2, host)
+        let (mapped_bytes, pages) = temen_runtime::durable::snapshot_guest_mem(mem.as_ref(), &[]);
+        if pages.iter().any(|p| {
+            matches!(
+                p.state,
+                temen_snapshot::runtime::PageSnapState::Backed { .. }
+            )
+        }) {
+            return Err(temen_runtime::RuntimeSnapshotError::NonDurable(
+                "backed region alias",
+            ));
+        }
+        let art = temen_runtime::RuntimeArtifact {
+            module_digest: temen_runtime::module_digest(module),
+            reserved_log2: self.session.reserved_log2(),
+            mapped_bytes,
+            shadow: None,
+            root_sp: 0,
+            root_tls: 0,
+            attestation: 1,
+            pages,
+            threads: Vec::new(),
+            fibers: Vec::new(),
+            serve_handlers: Vec::new(),
+            budgets: Vec::new(),
+            regions: Vec::new(),
+            pipes: Vec::new(),
+            detached_children: Vec::new(),
+            twins: Vec::new(),
+            handles: Vec::new(),
+            jit_table_log2: 0,
+            jit_tables: Vec::new(),
+            host_caps: self.capture_host_caps(),
+        };
+        Ok(temen_snapshot::runtime::encode_runtime_artifact(&art))
     }
 
     /// Rebuild a reactor from a [`freeze`](Self::freeze) artifact: the guest resumes at the frame it
-    /// was frozen on, and the next [`frame`](Self::frame) is the frame that would have come next.
-    ///
-    /// `fs` re-serves the file the artifact's guest had open (the same WAD, say). The capabilities are
-    /// re-granted **by name** through [`OnrampCaps::handler`] — the same definitions a fresh open
-    /// uses — with each one's captured state seeded back in, which is the whole of #1455's registrar
-    /// contract: the artifact asks for `fs` by name, and this host decides what `fs` means.
-    ///
-    /// `_start` is **not** re-run: the window image already holds the post-init guest.
+    /// was frozen on without re-running `_start`.
     pub fn thaw(
         artifact: &[u8],
         m: &temen_ir::Module,
         fs: Option<(String, Vec<u8>)>,
     ) -> Result<OnrampReactor, i32> {
-        onramp_check(m).map_err(|_| STATUS_UNSUPPORTED)?;
-        let module = reactor_module(m);
-        let tick = module.resolve_export("tick").ok_or(STATUS_UNSUPPORTED)?;
-        let entry_sp = temen_ir::powerbox_entry_sp(&module);
-
-        // The one grant path, exactly as a fresh open takes it: the module's self-referential surface,
-        // its import bindings, the §3e prefix, and the capabilities. The artifact then replaces that
-        // table with its own — same grants in the same order, so the same slots and generations,
-        // which is what keeps a guest-held handle value valid across the save; a capability the guest
-        // had dropped before the freeze is absent from the artifact and stays dropped.
-        let mut host = run_host();
-        let caps = grant_onramp_caps(&mut host, &module, fs, None, &take_staged())?;
-        host.set_named_cap_registrar(caps.registrar());
-
-        // Bound to `m`, the module the guest was frozen over, and not to the outlined copy the
-        // reactor runs: an artifact binds the guest, not an emitter's rewrite of it.
-        // A flat holder: its buffer runs through the last page the window holds (#3100).
-        let flat = temen_snapshot::Restoring::of(m, temen_snapshot::Holder::Flat);
-        let layout = match temen_snapshot::restore_into(artifact, m, &mut host, flat) {
-            Ok((temen_snapshot::Window::Layout(layout), _reserved)) => layout,
-            _ => return Err(STATUS_UNSUPPORTED),
-        };
-
-        let (mut inst, back) =
-            reactor_instance(&module, layout.span()).ok_or(STATUS_UNSUPPORTED)?;
-        if !inst.restore_window(&layout, &host) {
+        let art = temen_snapshot::runtime::decode_runtime_artifact(artifact)
+            .map_err(|_| STATUS_UNSUPPORTED)?;
+        if art.module_digest != temen_runtime::module_digest(m) {
             return Err(STATUS_UNSUPPORTED);
         }
-        Ok(OnrampReactor {
-            module,
-            inst,
-            back,
-            host: Some(host),
-            entry_sp,
-            tick,
-            caps,
-            last_trap: None,
-        })
+        let r = Self::build_session(m, fs, art.mapped_bytes, false)?;
+        let Some(mem) = r.session.bytecode_mem() else {
+            return Err(STATUS_UNSUPPORTED);
+        };
+        temen_runtime::durable::restore_guest_mem(
+            mem.as_ref(),
+            art.mapped_bytes,
+            &art.pages,
+            &art.regions,
+        )
+        .map_err(|_| STATUS_UNSUPPORTED)?;
+        r.restore_host_caps(&art.host_caps);
+        Ok(r)
     }
 
     /// One call into the guest — `_start` at open, `tick` each frame — as a pump run over the live
-    /// window, driven here to its end. Nothing but its end surfaces: the run has no emitted tier and
-    /// no slices, so any other event fails the call closed.
-    fn call(&mut self, func: temen_ir::FuncIdx, args: &[Value]) -> Result<Vec<Value>, Trap> {
-        let host = self.host.take().ok_or(Trap::ThreadFault)?;
-        let mut run = self
-            .inst
-            .coop_call(func, args, DEFAULT_FUEL, host, None, None)?;
-        let ended = match run.run_clockless() {
-            bytecode::CoopEvent::Done(vals) => Ok(vals),
-            bytecode::CoopEvent::Trapped(t) => Err(t),
-            // No capability of the reactor's completes on the host, so nothing could answer a park:
-            // it is declined, as a run to completion declines it.
-            bytecode::CoopEvent::CapPark { .. } => Err(Trap::CapFault),
-            _ => Err(Trap::ThreadFault),
-        };
-        self.host = Some(self.inst.end_coop_call(&mut run));
-        ended
+    /// window, driven here to its end.
+    fn call(
+        &mut self,
+        func: temen_ir::FuncIdx,
+        args: &[i64],
+    ) -> Result<Vec<i64>, temen_kernel::Trap> {
+        let mut run =
+            self.session
+                .begin_pump(func, args, temen_runtime::TierUpConfig::default())?;
+        match run.run_clockless() {
+            temen_runtime::PumpStep::Done(out) => match out.exit {
+                temen_kernel::ContextExit::Returned(vals) => Ok(vals),
+                temen_kernel::ContextExit::Exited(code) => Err(temen_kernel::Trap::Exit(code)),
+                temen_kernel::ContextExit::Trapped(t) => Err(t),
+            },
+            temen_runtime::PumpStep::CapPark { .. } => Err(temen_kernel::Trap::CapFault),
+            _ => Err(temen_kernel::Trap::ThreadFault),
+        }
     }
 
     /// Start a frame for an embedder to pump: `tick` as a pump run over the live window, which
-    /// [`end_frame`](Self::end_frame) takes back when the run has ended. With `emit` — the shared
-    /// flag of the memory emitted code imports — `tick` is offered whole to the emitted tier, as any
-    /// run's root is: it runs there as a leaf when the emitter takes it, page-checked when the
-    /// guest's page state can change (#2302), and interpreted when it does not. A frame's leaf never
-    /// parks: one that could is declined, so the embedder runs it without suspending. The programs
-    /// the run emitted land in the returned map.
-    fn begin_frame(&mut self, emit: Option<bool>) -> Result<(bytecode::CoopRun, Programs), Trap> {
-        let host = self.host.take().ok_or(Trap::ThreadFault)?;
+    /// [`end_frame`](Self::end_frame) finalizes when the run ends.
+    fn begin_frame(
+        &mut self,
+        emit: Option<bool>,
+    ) -> Result<(temen_runtime::CoopPump, Programs), temen_kernel::Trap> {
         let programs = Programs::default();
-        let tierup = emit.map(|shared| bytecode::TierUpConfig {
-            root: bytecode::ProgramEmit::default(),
-            leaf: Some(leaf_emitter(programs.clone(), false, shared)),
-            modules: None,
-        });
-        let args = [Value::I64(self.entry_sp as i64)];
-        let run = self.inst.coop_call(
-            self.tick,
-            &args,
-            DEFAULT_FUEL,
-            host,
-            tierup,
-            Some(&self.module),
-        )?;
+        let tierup = match emit {
+            Some(shared) => temen_runtime::TierUpConfig {
+                root: temen_runtime::ProgramEmit::default(),
+                leaf: Some(leaf_emitter(programs.clone(), false, shared)),
+                modules: None,
+            },
+            None => temen_runtime::TierUpConfig::default(),
+        };
+        let args = [self.entry_sp as i64];
+        let run = self.session.begin_pump(self.tick, &args, tierup)?;
         Ok((run, programs))
     }
 
-    /// End the frame [`begin_frame`](Self::begin_frame) started, once its run has ended, in `trap`
-    /// or not: the window and the powerbox come back.
-    fn end_frame(&mut self, run: &mut bytecode::CoopRun, trap: Option<&Trap>) {
-        self.host = Some(self.inst.end_coop_call(run));
+    /// Record diagnostic trap info when the frame [`begin_frame`](Self::begin_frame) started ends.
+    fn end_frame(&mut self, trap: Option<&temen_kernel::Trap>) {
         if let Some(t) = trap {
             self.last_trap = Some(format!("{t:?}"));
         }
@@ -5775,16 +5545,16 @@ impl OnrampReactor {
     /// called `Exit`; `STATUS_TRAP` = a trap. The presented frame (if any) is read via
     /// [`take_frame`](Self::take_frame).
     pub fn frame(&mut self) -> (i32, Vec<u8>) {
-        let status = match self.call(self.tick, &[Value::I64(self.entry_sp as i64)]) {
+        let status = match self.call(self.tick, &[self.entry_sp as i64]) {
             Ok(_) => STATUS_OK,
-            Err(Trap::Exit(_)) => STATUS_EXIT,
+            Err(temen_kernel::Trap::Exit(_)) => STATUS_EXIT,
             Err(t) => {
                 self.last_trap = Some(format!("{t:?}"));
                 STATUS_TRAP
             }
         };
-        let stdout = self.host.as_mut().map(|h| h.take_stdout());
-        (status, stdout.unwrap_or_default())
+        let stdout = self.pb.take_stdout();
+        (status, stdout)
     }
 
     /// The `Debug` string of the last frame's trap (diagnostic), or `""` if none.
@@ -5810,29 +5580,33 @@ impl OnrampReactor {
     }
 
     /// Capture a [`Moment`] — this reactor's whole state at the current frame boundary, so a
-    /// later [`restore`](Self::restore) puts the guest back here. Refused when the window cannot be
-    /// faithfully imaged (none, or a §13 region alias — the capture refuses rather than handing back a
-    /// fiction).
+    /// later [`restore`](Self::restore) puts the guest back here.
     pub fn moment(&self) -> Result<Moment, Refusal> {
-        let host = self.host.as_ref().ok_or(Refusal::NoWindow)?;
-        Moment::capture(self.inst.window_layout().ok_or(Refusal::NoWindow)?, host)
+        if self.caps.has_gpu() {
+            return Err(Refusal::HostProc);
+        }
+        let mem = self.session.bytecode_mem().ok_or(Refusal::NoWindow)?;
+        Moment::capture_mem(
+            mem.as_ref(),
+            Some(self.pb.snapshot_streams()),
+            self.capture_host_caps(),
+        )
     }
 
     /// Put the guest back at `moment`: the window image and the capability state are reinstated, so the
     /// next [`frame`](Self::frame) runs as the frame that followed the one the moment was taken at.
     /// `false` if this reactor has no window to restore into (a memory-less module).
-    ///
-    /// Restoring **abandons** the timeline the reactor was on: input enqueued since the moment is
-    /// dropped with the queues it sat in. A driver that wants the frames between two moments re-runs
-    /// the guest forward over the input it recorded, rather than keeping a moment per frame.
     pub fn restore(&mut self, moment: &Moment) -> bool {
-        let Some(host) = self.host.as_mut() else {
+        let Some(mem) = self.session.bytecode_mem() else {
             return false;
         };
-        if !self.inst.restore_window(&moment.layout(), host) {
+        if !moment.restore_mem(mem.as_ref()) {
             return false;
         }
-        moment.restore_host(host);
+        if let Some(streams) = moment.streams() {
+            self.pb.restore_streams(streams);
+        }
+        self.restore_host_caps(moment.host_caps());
         true
     }
 }
@@ -6083,25 +5857,17 @@ pub fn set_stream_sink(sink: Option<StreamSink>) {
     STREAM_SINK.with(|s| *s.borrow_mut() = sink);
 }
 
-/// The tee every browser run's stdout and stderr go through ([`Host::set_stream_tee`]): each write,
-/// numbered, to the [`stream_chunk`] import, or natively to this thread's [`StreamSink`]. A no-op
-/// until the embedder installs a sink.
+/// Legacy `temen-interp` stream tee (retained only for `X2Run` until PR 2b-4c).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 fn stream_tee() -> temen_interp::StreamTee {
     let mut seq = 0u32;
     Box::new(move |role, b: &[u8]| {
         seq = seq.wrapping_add(1);
         let fd = if role == StreamRole::Err { 2 } else { 1 };
-        #[cfg(target_arch = "wasm32")]
         // SAFETY: the import reads `[ptr, ptr+len)` of linear memory during the call only.
         unsafe {
             stream_chunk(fd, seq, b.as_ptr(), b.len());
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        STREAM_SINK.with(|s| {
-            if let Some(sink) = s.borrow_mut().as_mut() {
-                sink(fd, seq, b);
-            }
-        });
     })
 }
 
@@ -6112,82 +5878,53 @@ fn stream_tee() -> temen_interp::StreamTee {
 // guest's `warmup` export **once** (init runtime+context into statics), snapshots the post-init guest
 // image, then restores that image before each `eval_run` — so every Run evaluates the user's code over
 // a warm runtime it did not have to rebuild. Fresh-per-Run isolation holds: each Run restores the SAME
-// program-independent image into the window (no guest state crosses Runs). The native prototype is
-// `crates/temen-llvm/examples/qjs_snapshot.rs`; this is its browser twin, a stateful session like
-// `PgSession`. Requires a two-phase driver module exporting `warmup` + `eval_run` (both `(i64 sp)`).
-//
-// Memory model (the wrinkle the native prototype de-risked): the on-ramp heap grows **above** the
-// declared window (`heap_base = 1 << declared_log2`), and that `vm_map` growth's mapped-width state
-// lives in the `Mem`, not the window bytes — so we run under a **larger mapped window**
-// (`WARM_MAPPED_LOG2`) that keeps the whole heap inside the mapped region, making the guest image a
-// contiguous byte range we snapshot/restore by plain copy.
+// program-independent image into the window (no guest state crosses Runs).
 
 /// The mapped-window log2 the warm session runs the guest under, overriding the module's declared size
-/// so the on-ramp heap stays inside the mapped region (see the memory-model note above). 2^26 = 64 MiB:
-/// a few MiB of globals/stack + generous heap headroom for QuickJS. Matches the native prototype.
+/// so the on-ramp heap stays inside the mapped region. 2^26 = 64 MiB.
 const WARM_MAPPED_LOG2: u8 = 26;
 
-/// A live warm-runtime snapshot session over an owned window: the compiled program, the warm image, and
-/// the window it restores into. Single-threaded wasm ⇒ held in a plain static ([`WARM_SESSION`]).
-struct WarmSession {
-    prog: bytecode::SharedProgram,
-    /// The module (memory patched to the mapped window) — re-granted onto a fresh host per eval so the
-    /// deterministic powerbox handles match the snapshot's window-relative state.
-    module: temen_ir::Module,
+/// Captured program-independent warm image: live prefix `[0, brk)` + sparse page-state entries.
+struct WarmImage {
+    bytes: Vec<u8>,
+    prots: Vec<(u64, u8)>,
+}
 
+/// A live warm-runtime snapshot session over an owned window: the compiled [`Engine`], the warm
+/// image, and the window it restores into. Single-threaded wasm ⇒ held in a plain static
+/// ([`WARM_SESSION`]).
+struct WarmSession {
+    engine: temen_runtime::Engine,
+    /// The module — re-granted onto a fresh powerbox per eval so deterministic handles match the
+    /// snapshot's window-relative state.
+    module: temen_ir::Module,
     /// The powerbox data-stack base (`powerbox_entry_sp`), passed as each entry's `sp` arg.
     entry_sp: u64,
     eval_fn: temen_ir::FuncIdx,
-    /// The session's window: a **growable** region (#1312) opening at `1 << WARM_MAPPED_LOG2`, in a
-    /// memory of its own where the agent can make one ([`root_window`], #1414 5d). An eval whose
-    /// guest `vm_map`s past that (a compiler-guest whose heap outgrows 64 MiB) extends it instead of
-    /// `-EINVAL`ing. The session reads and writes it through the region alone, wherever it lives.
-    back: std::sync::Arc<temen_interp::Region>,
-    /// The program-independent warm image — the live prefix `[0, brk)` captured after `warmup`,
-    /// together with the warmup's explicit page-state entries (#816): the on-ramp's `protect`ed rodata
-    /// inside the prefix and the `vm_map`-grown heap tail alike.
-    ///
-    /// **One window-image form** (#1456). These were a `Vec<u8>` and a `Vec<(u64, u8)>` side by side,
-    /// which is the private pair-of-fields `MemLayout` exists to replace — the checkpoint ladder, the
-    /// reactor moment and the §12 codec's window section all describe this same datum
-    /// (INVARIANTS #13/#15). Re-established (without zeroing) before every eval, so the guest restores
-    /// to the same mapped geometry — and the same write protections — instead of faulting.
-    warm: temen_interp::MemLayout,
-    /// High-water of bytes any prior eval may have dirtied (≥ the image length): the restore zeroes
-    /// `[image, dirty_end)` so a re-Run sees the same zero tail `warmup` left above the heap.
-    ///
-    /// Deliberately *not* folded into `warm`: it is a property of what previous runs did to this
-    /// session's window, not of the captured image, and a `MemLayout` that carried it would be
-    /// describing two different things.
+    /// The session's window: a **growable** region (#1312) opening at `1 << WARM_MAPPED_LOG2`.
+    back: std::sync::Arc<temen_mem::Region>,
+    /// The program-independent warm image — `[0, brk)` bytes + warmup's explicit page-state map.
+    warm: WarmImage,
+    /// High-water of bytes any prior eval may have dirtied (≥ the image length).
     dirty_end: usize,
-    /// #964: the module's NULL guard (`0` = legacy layout) — a marked module's powerbox low scratch
-    /// (heap bump words included) sits one guard up, so every brk read/seed offsets by this.
+    /// #964: the module's NULL guard (`0` = legacy layout).
     scratch: u64,
-    /// #816 item 4 — the cached **warm-coop** artifact: the outlined module's compiled program, and
-    /// the region emit once an eval needs it, built by [`temen_warm_coop_open`] and reused by every
-    /// [`temen_warm_coop_prepare`]: the warm session's emitted tier (#1414 S4-3c).
+    /// #816 item 4 — the cached **warm-coop** artifact for the emitted tier (#1414 S4-3c).
     coop: Option<Box<WarmCoop>>,
 }
 
 impl WarmSession {
     /// Restore the warm image and zero the tail any prior eval grew the heap into, so this Run sees
     /// byte-identical warm state (fresh-per-Run isolation).
-    ///
-    /// One body for the interpreter's eval and the pump's. It was three identical copies, which is
-    /// the second position INVARIANTS #15 is about — and the kind that bites quietly, since a fourth
-    /// entry point would have been written by copying a third.
     fn restore_warm_window(&self) {
-        // Every caller is between runs, so nothing else touches the window.
-        let image = self.warm.bytes();
+        let image = &self.warm.bytes;
         self.back.write_from(0, image);
         let end = self.dirty_end.max(image.len());
         self.back
             .zero(image.len() as u64, (end - image.len()) as u64);
     }
 
-    /// Raise [`dirty_end`](Self::dirty_end) over what the eval that just ended may have written:
-    /// the brk it advanced, and every page it left committed, up to `committed_end`
-    /// ([`committed_end`](fn@committed_end)). One body for both warm tiers (#1734).
+    /// Raise [`dirty_end`](Self::dirty_end) over what the eval that just ended may have written.
     fn note_eval(&mut self, committed_end: u64) {
         let win = self.win() as usize;
         let brk = warm_read_brk(&self.back, self.scratch);
@@ -6197,29 +5934,21 @@ impl WarmSession {
             .max(committed_end.min(win as u64) as usize);
     }
 
-    /// The window's byte length right now — `1 << WARM_MAPPED_LOG2` at open, plus whatever an eval's
-    /// guest has since `vm_map`-grown.
+    /// The window's byte length right now.
     fn win(&self) -> u64 {
         self.back.len()
     }
 }
 
 /// The per-session warm-coop cache (see [`WarmSession::coop`]): the **outlined** module and its
-/// [`SharedProgram`](bytecode::SharedProgram), compiled once, so a per-eval
-/// [`temen_warm_coop_prepare`] is build-window + schedule, never a recompile. A root that runs whole
-/// as a leaf needs nothing more (its emit is kept by its digest, #2087); the region emit is made on
-/// the first eval whose root the emitter declines (#1414 S4-3c).
+/// compiled `temen-runtime::Engine`, compiled once, so a per-eval [`temen_warm_coop_prepare`] is
+/// build-window + schedule, never a recompile.
 struct WarmCoop {
-    /// The outlined module (the one BOTH tiers use) — powerbox grants + shim `sigs` read it.
     m: temen_ir::Module,
-    prog: bytecode::SharedProgram,
+    engine: temen_runtime::Engine,
     shared: bool,
-    /// The [`temen_coop_open`] mode the session opened with: whether `eval_run` is offered whole.
     mode: i32,
-    /// The emitter declined `eval_run` once. The offer turns on the image and the shape of the
-    /// eval's powerbox, which every eval of the session shares, so it is not made again.
     leaf_declined: bool,
-    /// The region emit, made on the first eval whose root does not run whole.
     regions: Option<std::sync::Arc<CoopEmit>>,
 }
 
@@ -6228,26 +5957,24 @@ static mut WARM_SESSION: Option<WarmSession> = None;
 
 /// Read the on-ramp guest heap bump pointer (`POWERBOX_HEAP_BRK`, shifted one guard up on the #964
 /// marked layout — pass the module's `scratch` base) from a window.
-fn warm_read_brk(win: &temen_interp::Region, scratch: u64) -> usize {
+fn warm_read_brk(win: &temen_mem::Region, scratch: u64) -> usize {
     win.read_word(scratch + temen_ir::POWERBOX_HEAP_BRK, 8) as usize
 }
 
 /// #1734 — the end of the highest page a run left committed (`Rw`, kind 1) in `entries`, a
-/// `Mem::map_info` page map: how far past its brk an eval may have written.
+/// `map_info` page map: how far past its brk an eval may have written.
 fn committed_end(entries: &[(u64, u8)]) -> u64 {
     entries
         .iter()
         .filter(|&&(_, kind)| kind == 1)
-        .map(|&(off, _)| off.saturating_add(temen_interp::host_page_size()))
+        .map(|&(off, _)| off.saturating_add(temen_mem::host_page_size()))
         .max()
         .unwrap_or(0)
 }
 
 /// Open a warm session over the two-phase driver module at `[mod_ptr, mod_len)`: run `warmup` once and
 /// keep its post-init guest image for [`temen_warm_eval`]. Returns the live-image byte length on success
-/// (≥ 0), or `-1` with [`temen_status`] set (`UNSUPPORTED` if the module isn't a warm-snapshot driver —
-/// no `warmup`/`eval_run` exports, or its declared window ≥ the mapped window; `TRAP` if `warmup`
-/// traps). Closes any prior session first. Drive with [`temen_warm_eval`], end with [`temen_warm_close`].
+/// (≥ 0), or `-1` with [`temen_status`] set. Closes any prior session first.
 #[no_mangle]
 pub extern "C" fn temen_warm_open(mod_ptr: *const u8, mod_len: usize) -> i64 {
     let set = |s: i32| unsafe { LAST_STATUS = s };
@@ -6266,9 +5993,6 @@ pub extern "C" fn temen_warm_open(mod_ptr: *const u8, mod_len: usize) -> i64 {
         return -1;
     };
     let declared_log2 = mc.size_log2;
-    // The backing (and the run's reservation) is `1 << WARM_MAPPED_LOG2`; the declared window must
-    // fit inside it. The heap may now `vm_map`-grow into `[declared, backing)` (#816) — the module
-    // is no longer over-sized to swallow the heap.
     if declared_log2 > WARM_MAPPED_LOG2 {
         set(STATUS_UNSUPPORTED);
         return -1;
@@ -6282,82 +6006,73 @@ pub extern "C" fn temen_warm_open(mod_ptr: *const u8, mod_len: usize) -> i64 {
     };
     let entry_sp = temen_ir::powerbox_entry_sp(&m);
     let win = 1u64 << WARM_MAPPED_LOG2;
-    let Some(prog) = bytecode::SharedProgram::compile(&m) else {
+    let Ok(engine) = temen_runtime::compile_bytecode(&m) else {
         set(STATUS_UNSUPPORTED);
         return -1;
     };
-    // #1312: a **growable** window — an eval whose guest `vm_map`s past `1 << WARM_MAPPED_LOG2`
-    // extends it rather than being refused. The session owns it through the `Arc<Region>` alone,
-    // and it goes back on close: a memory of its own where the agent can make one ([`root_window`]).
     let Some(back) = root_window(win) else {
         set(STATUS_TRAP);
         return -1;
     };
-    // Seed the on-ramp heap bump words (`_start` normally does this): brk = top = heap_base.
-    // #964: a marked module's heap words sit one guard up. No engine run is in flight.
     let scratch = temen_ir::module_null_guard();
     back.write_word(scratch + temen_ir::POWERBOX_HEAP_BRK, 8, heap_base);
     back.write_word(scratch + temen_ir::POWERBOX_HEAP_TOP, 8, heap_base);
-    let mut host = run_host();
-    if let Err(status) = grant_onramp_caps(&mut host, &m, None, None, &take_staged()) {
-        set(status);
+    let OnrampRuntime { mut cfg, .. } =
+        match grant_onramp_caps_runtime(&m, &engine, &[], None, None, &take_staged()) {
+            Ok(rt) => rt,
+            Err(status) => {
+                set(status);
+                return -1;
+            }
+        };
+    // The reservation is clamped to the backing (#816): a `map` past `win` fails with `-EINVAL`.
+    cfg.reserved_size_log2 = Some(WARM_MAPPED_LOG2);
+    cfg.external_region = Some(back.clone());
+    cfg.external_region_seed = true;
+    let Ok(mut pump) =
+        temen_runtime::CoopPump::new(engine.clone(), warmup_fn, &[entry_sp as i64], cfg)
+    else {
+        set(STATUS_TRAP);
         return -1;
-    }
-    let mut fuel = DEFAULT_FUEL;
-    // The reservation is clamped to the backing (#816): a `map` past `win` fails with `-EINVAL`
-    // instead of minting pages whose writes the backing silently drops.
-    let (ran, pages, _) = prog.run_over_grown(
-        warmup_fn,
-        &[Value::I64(entry_sp as i64)],
-        &mut fuel,
-        back.clone(),
-        &mut host,
-        true, // seed the module's data segments once, here
-        WARM_MAPPED_LOG2,
-        None,
-    );
-    // Fail closed on a warmup that trapped OR aliased a §13 region page (a byte restore cannot
-    // reproduce an alias; the page falls back to cold runs).
-    let prots = match (&ran, pages) {
-        (Ok(_) | Err(Trap::Exit(_)), Some(entries)) => entries,
+    };
+    let ok = match pump.run_clockless() {
+        temen_runtime::PumpStep::Done(out) => matches!(
+            out.exit,
+            temen_kernel::ContextExit::Returned(_)
+                | temen_kernel::ContextExit::Exited(_)
+                | temen_kernel::ContextExit::Trapped(temen_kernel::Trap::Exit(_))
+        ),
+        _ => false,
+    };
+    let prots = pump.mem_map_info().map(|(_, _, _, entries)| entries);
+    drop(pump);
+    // Fail closed on a warmup that trapped OR aliased a §13 region page (`kind == 3`).
+    let prots = match (ok, prots) {
+        (true, Some(entries)) if !entries.iter().any(|&(_, kind)| kind == 3) => entries,
         _ => {
-            drop(back); // the region owns the buffer and frees it
+            drop(back);
             set(STATUS_TRAP);
             return -1;
         }
     };
-    // Capture the live prefix `[0, brk)` — everything above brk is still the zero `warmup` left. No
-    // run is in flight.
     let live = warm_read_brk(&back, scratch).min(win as usize);
     let mut image = vec![0; live];
     back.read_into(0, &mut image);
-    // Bytes + page map as the one form. `from_parts` rejects a §13 `Backed` entry, which is the same
-    // fail-closed rule the `pages` match above applies — an alias cannot be reproduced from an image.
-    //
-    // The map's prefix is **0**, not `win`: it is the committed extent the entries are *relative to*,
-    // and these came from the warmup's own `map_info` with nothing carried in front of them. Both warm
-    // eval entries passed a hardcoded `0` for it before the two were folded into one value (#1456), so
-    // this is that behaviour written down rather than left implicit at the call sites.
-    let Some(warm) =
-        temen_interp::MemLayout::from_parts(image, temen_interp::host_page_size(), 0, &prots)
-    else {
-        drop(back);
-        set(STATUS_TRAP);
-        return -1;
+    let dirty_end = live.max(committed_end(&prots).min(win) as usize);
+    let warm = WarmImage {
+        bytes: image,
+        prots,
     };
     // SAFETY: single-threaded wasm; the session is read back only via the warm exports.
     unsafe {
         *core::ptr::addr_of_mut!(WARM_SESSION) = Some(WarmSession {
-            prog,
+            engine,
             module: m,
             entry_sp,
             eval_fn,
             back,
             warm,
-            // #1734: the pages warmup left committed above its brk are part of the image's
-            // geometry, so an eval can write them and the next eval read them without mapping them
-            // first. Every restore zeroes them, on every tier.
-            dirty_end: live.max(committed_end(&prots).min(win) as usize),
+            dirty_end,
             scratch,
             coop: None,
         });
@@ -6367,9 +6082,7 @@ pub extern "C" fn temen_warm_open(mod_ptr: *const u8, mod_len: usize) -> i64 {
 }
 
 /// Evaluate `[stdin_ptr, stdin_len)` (the user's source) over the warm session: restore the snapshot
-/// into the window, run `eval_run`, and stage its stdout/stderr/exit into the shared capture slots
-/// (read via `temen_stdout_ptr`/`_len`, `temen_stderr_ptr`/`_len`, `temen_exit_code`; status via
-/// [`temen_status`]). Returns the guest's `i64` result, or `-1` with `UNSUPPORTED` if no session is open.
+/// into the window, run `eval_run`, and stage its stdout/stderr/exit into the shared capture slots.
 #[no_mangle]
 pub extern "C" fn temen_warm_eval(stdin_ptr: *const u8, stdin_len: usize) -> i64 {
     let set = |s: i32| unsafe { LAST_STATUS = s };
@@ -6384,40 +6097,51 @@ pub extern "C" fn temen_warm_eval(stdin_ptr: *const u8, stdin_len: usize) -> i64
         // SAFETY: the host guarantees `[stdin_ptr, stdin_len)` is a live `temen_alloc`ation it filled.
         unsafe { core::slice::from_raw_parts(stdin_ptr, stdin_len) }
     };
-    // Restore the warm image, and zero the tail any prior eval grew the heap into — so this Run sees
-    // byte-identical warm state (fresh-per-Run isolation).
     s.restore_warm_window();
-    let mut host = run_host();
-    host.stdin = stdin.to_vec();
-    // The eval's output streams as it writes it (#1142), as every on-ramp powerbox's does.
-    if let Err(status) = grant_onramp_caps(&mut host, &s.module, None, None, &take_staged()) {
-        set(status);
+    let OnrampRuntime {
+        mut cfg, pb, caps, ..
+    } = match grant_onramp_caps_runtime(&s.module, &s.engine, stdin, None, None, &take_staged()) {
+        Ok(rt) => rt,
+        Err(status) => {
+            set(status);
+            return -1;
+        }
+    };
+    cfg.external_region = Some(s.back.clone());
+    cfg.external_region_seed = false;
+    cfg.external_region_page_map = Some(s.warm.prots.clone());
+    cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+    let Ok(mut pump) =
+        temen_runtime::CoopPump::new(s.engine.clone(), s.eval_fn, &[s.entry_sp as i64], cfg)
+    else {
+        set(STATUS_TRAP);
         return -1;
-    }
-    let mut fuel = DEFAULT_FUEL;
-    // Re-establish the warmup image's page-state entries (no zeroing — the memcpy above restored
-    // the bytes), so a `vm_map`-grown warm heap is addressable again — and its `protect`ed rodata
-    // write-protected again (#816). Every eval starts from the SAME captured map — an eval's own
-    // remaps never accumulate (fresh-per-Run isolation).
-    let (ran, eval_pages, _) = s.prog.run_over_grown(
-        s.eval_fn,
-        &[Value::I64(s.entry_sp as i64)],
-        &mut fuel,
-        s.back.clone(),
-        &mut host,
-        false, // window already carries the warm image — do not re-seed
-        // #1312: the oracle's reservation over a growable backing, so an eval whose guest outgrows
-        // the 64 MiB warm window commits real pages instead of `-EINVAL`. Only the *warmup* stays
-        // clamped to `WARM_MAPPED_LOG2` — it defines the image geometry, which is captured as a flat
-        // byte prefix, so growth there would have nothing to restore into.
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        Some(s.warm.page_map()),
-    );
-    // Track the eval's high-water so the next restore zeroes exactly what it dirtied — both the brk
-    // it advanced and any page it `vm_map`-grew past the warm extent (freshly-mapped pages are
-    // zeroed at map time, but the guest may have written them).
+    };
+    let out = match pump.run_clockless() {
+        temen_runtime::PumpStep::Done(out) => out,
+        _ => {
+            drop(pump);
+            set(STATUS_TRAP);
+            return -1;
+        }
+    };
+    let eval_pages = pump.mem_map_info().map(|(_, _, _, entries)| entries);
+    drop(pump);
     s.note_eval(committed_end(eval_pages.as_deref().unwrap_or(&[])));
-    PbOutcome::ended(Some(ran), host.take_stdout(), host.take_stderr()).publish()
+    let ret_ty = s
+        .module
+        .funcs
+        .get(s.eval_fn as usize)
+        .and_then(|f| f.results.first().copied());
+    let mut pb_out = PbOutcome::from_runtime_ret(
+        ret_ty,
+        out,
+        pb.take_stdout(),
+        pb.take_stderr(),
+        pb.exit_code(),
+    );
+    pb_out.framebuffer = caps.take_frame();
+    pb_out.publish()
 }
 
 /// Tear down the warm session (free its window), if any. Idempotent; the next [`temen_warm_open`] starts
@@ -6427,39 +6151,21 @@ pub extern "C" fn temen_warm_close() {
     // SAFETY: single-threaded wasm; take the session and drop its owned window.
     unsafe {
         if let Some(s) = (*core::ptr::addr_of_mut!(WARM_SESSION)).take() {
-            // #816 item 4: an armed warm-coop run's `CoopRun` shares this session's window region —
-            // drop it first so the region's last reference goes with the session.
             if (*core::ptr::addr_of!(COOP_RUN))
                 .as_ref()
                 .is_some_and(|c| c.warm)
             {
                 temen_coop_close();
             }
-            // #1312: the window is a `Region` now, so dropping the session frees it.
             drop(s);
         }
     }
 }
 
 // ===== warm-coop: the warm session's emitted tier (#816 item 4, #1414 S4-3c) ======================
-//
-// The interpreter warm path ([`temen_warm_eval`]) skips the runtime rebuild but evaluates on the
-// bytecode interpreter. This tier runs the eval on the **cooperative tier-up driver**, the pump:
-// [`temen_warm_coop_open`] outlines and compiles the module once, and each Run's
-// [`temen_warm_coop_prepare`] restores the warm image, re-establishes the captured page map, and
-// arms a [`bytecode::CoopRun`] at `eval_run` over the session window — after which the host drives
-// the standard `temen_coop_*` event pump (`driveCoopTierupRun` in the browser; the wasmi harness
-// natively). `eval_run` is offered whole as a leaf first (#1414 S4-3c), as a cold run's root is;
-// when the emitter declines it, the interpreter owns the eval and eligible pure leaves run on
-// emitted wasm, the per-event `mapped`/page-state sync carrying the warm image's grown heap +
-// protected rodata exactly as it does for a cold coop run.
 
 /// Outline and compile the open warm session's module for the cooperative tier-up drive, and cache
-/// it. Idempotent — a second call reuses the cache (`0`). `shared != 0` ⇒ emitted code imports a
-/// shared memory, matching what the host instantiates it against; `mode` is [`temen_coop_open`]'s
-/// (a JS host that leaves it out offers no leaf). Returns `0`, else a negative `STATUS_*` (also in
-/// [`LAST_STATUS`]): `UNSUPPORTED` if no warm session is open or the module is outside the coop
-/// tier (the page then evaluates via [`temen_warm_eval`]).
+/// it. Idempotent — a second call reuses the cache (`0`).
 #[no_mangle]
 pub extern "C" fn temen_warm_coop_open(shared: i32, mode: i32) -> i32 {
     let set = |s: i32| unsafe { LAST_STATUS = s };
@@ -6476,18 +6182,15 @@ pub extern "C" fn temen_warm_coop_open(shared: i32, mode: i32) -> i32 {
         set(STATUS_UNSUPPORTED);
         return -STATUS_UNSUPPORTED;
     }
-    // Compile the OUTLINED module once (both tiers must run it — the emitted code, the engine
-    // table, and the shims all number its functions). Outlining only appends, so `eval_fn` (and
-    // the warm image the ORIGINAL module's warmup produced) stay valid.
     let mut m = s.module.clone();
     temen_wasm_jit::outline_cap_calls(&mut m);
-    let Some(prog) = bytecode::SharedProgram::compile(&m) else {
+    let Ok(engine) = temen_runtime::compile_bytecode(&m) else {
         set(STATUS_UNSUPPORTED);
         return -STATUS_UNSUPPORTED;
     };
     s.coop = Some(Box::new(WarmCoop {
         m,
-        prog,
+        engine,
         shared: shared != 0,
         mode,
         leaf_declined: false,
@@ -6498,12 +6201,7 @@ pub extern "C" fn temen_warm_coop_open(shared: i32, mode: i32) -> i32 {
 }
 
 /// Restore the warm image and arm a fresh cooperative tier-up run of `eval_run` over it (seeding
-/// stdin from `[stdin_ptr, stdin_len)`), replacing any open coop session. Call before each Run,
-/// then drive the standard `temen_coop_*` pump to `COOP_RUN_DONE`/`_TRAP` (the capture slots are
-/// staged there as usual; the session's heap high-water advances so the next restore zeroes what
-/// the eval dirtied). Returns `0`, else `-STATUS_*` (`UNSUPPORTED` without [`temen_warm_coop_open`],
-/// or when `eval_run` runs neither whole nor with a region to tier up into; `TRAP` if scheduling
-/// the entry traps).
+/// stdin from `[stdin_ptr, stdin_len)`), replacing any open coop session.
 #[no_mangle]
 pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize) -> i32 {
     let set = |s: i32| unsafe { LAST_STATUS = s };
@@ -6517,8 +6215,6 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
         set(STATUS_UNSUPPORTED);
         return -STATUS_UNSUPPORTED;
     }
-    // Restore the program-independent warm image, zeroing any tail a prior eval grew into —
-    // byte-identical warm state each Run (identical to [`temen_warm_eval`]'s restore).
     s.restore_warm_window();
     let stdin = if stdin_ptr.is_null() || stdin_len == 0 {
         Vec::new()
@@ -6527,28 +6223,33 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
         unsafe { core::slice::from_raw_parts(stdin_ptr, stdin_len) }.to_vec()
     };
     let wc = s.coop.as_deref_mut().expect("checked above");
-    let args = [Value::I64(s.entry_sp as i64)];
-    // Taken once: a declined leaf's powerbox is granted again for the region run below.
+    let args = [s.entry_sp as i64];
+    let ret_ty =
+        wc.m.funcs
+            .get(s.eval_fn as usize)
+            .and_then(|f| f.results.first().copied());
     let staged = take_staged();
-    // `None` once the powerbox refused `m` (#2579), its status set.
-    let host_for = |m: &temen_ir::Module| {
-        let mut host = run_host();
-        host.stdin = stdin.clone();
-        match grant_onramp_caps(&mut host, m, None, None, &staged) {
-            Ok(granted) => Some((host, granted.frame)),
-            Err(status) => {
-                set(status);
-                None
-            }
+    let rt_for = |m: &temen_ir::Module, eng: &temen_runtime::Engine| match grant_onramp_caps_runtime(
+        m, eng, &stdin, None, None, &staged,
+    ) {
+        Ok(mut rt) => {
+            rt.cfg.external_region = Some(s.back.clone());
+            rt.cfg.external_region_seed = false;
+            rt.cfg.external_region_page_map = Some(s.warm.prots.clone());
+            rt.cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+            Some(rt)
+        }
+        Err(status) => {
+            set(status);
+            None
         }
     };
-    // #1414 S4-3c: offer `eval_run` whole first, as `temen_coop_open` offers a cold root. When the
-    // emitter takes it, the eval runs emitted from its entry and needs no region emit.
+    // #1414 S4-3c: offer `eval_run` whole first, as `temen_coop_open` offers a cold root.
     let leaf = wc.mode & (COOP_LEAF_ROOT | COOP_LEAF_SUSPENDS);
     if leaf != COOP_LEAF_OFF && !wc.leaf_declined {
         let leaves = Programs::default();
-        let tierup = bytecode::TierUpConfig {
-            root: bytecode::ProgramEmit::default(),
+        let tierup = temen_runtime::TierUpConfig {
+            root: temen_runtime::ProgramEmit::default(),
             leaf: Some(leaf_emitter(
                 leaves.clone(),
                 leaf & COOP_LEAF_SUSPENDS != 0,
@@ -6556,19 +6257,15 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
             )),
             modules: None,
         };
-        let Some((host, frame)) = host_for(&wc.m) else {
+        let Some(rt) = rt_for(&wc.m, &wc.engine) else {
             return -STATUS_UNSUPPORTED;
         };
-        match wc.prog.coop_run_over_grown(
+        match temen_runtime::CoopPump::new_with_tierup(
+            wc.engine.clone(),
             s.eval_fn,
             &args,
-            DEFAULT_FUEL,
-            host,
-            Some(tierup),
-            s.back.clone(),
-            temen_ir::DEFAULT_RESERVED_LOG2,
-            s.warm.page_map(),
-            Some(&wc.m),
+            rt.cfg,
+            tierup,
         ) {
             Ok(run)
                 if leaves
@@ -6580,9 +6277,12 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
                 unsafe {
                     *core::ptr::addr_of_mut!(COOP_RUN) = Some(CoopTierupRun {
                         back: Some(s.back.clone()),
+                        pb: Some(rt.pb),
+                        vm_fs: rt.vm_fs,
                         warm: true,
                         programs: leaves,
-                        frame,
+                        frame: rt.caps.frame,
+                        entry_ret_ty: ret_ty,
                         ..CoopTierupRun::over(run)
                     })
                 };
@@ -6597,10 +6297,6 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
         }
     }
     if wc.regions.is_none() {
-        // The run window is the session's mapped window — the emit's mask domain and the run
-        // reservation must agree on it (the coop driver convention, with `WARM_MAPPED_LOG2`
-        // playing `JIT_RUN_WIN_LOG2.max(declared)`; `temen_warm_open` already gated declared ≤
-        // mapped). The emit outlines the same module the same way, so its functions are `wc.m`'s.
         match coop_emit_for(&s.module, wc.shared, WARM_MAPPED_LOG2, false) {
             Ok(e) => wc.regions = Some(e),
             Err(status) => {
@@ -6610,39 +6306,33 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
         }
     }
     let r = wc.regions.as_ref().expect("emitted above");
-    let Some((mut host, frame)) = host_for(&wc.m) else {
+    let Some(mut rt) = rt_for(&wc.m, &wc.engine) else {
         return -STATUS_UNSUPPORTED;
     };
-    // The B2 table/unit-emitter arming, exactly as `temen_coop_open` (the emit was made with the
-    // same `table_log2`/window, so the engine table and the emitted mask agree).
     if r.all_shimmable {
-        host.set_jit_table_log2(r.table_log2);
+        rt.cfg.jit_table_log2 = r.table_log2;
     }
     TIERUP_UNIT_SHARED.store(wc.shared, std::sync::atomic::Ordering::Relaxed);
     TIERUP_UNIT_WIN_LOG2.store(WARM_MAPPED_LOG2, std::sync::atomic::Ordering::Relaxed);
     TIERUP_UNIT_TABLE_LOG2.store(r.table_log2, std::sync::atomic::Ordering::Relaxed);
     if r.jit_importer && r.all_shimmable {
-        host.set_jit_wasm_emitter(onramp_tierup_unit_emitter);
+        rt.cfg.jit_wasm_emitter = Some(runtime_unit_emitter(
+            wc.shared,
+            WARM_MAPPED_LOG2,
+            r.table_log2,
+        ));
     }
-    let tierup = bytecode::TierUpConfig {
+    let tierup = temen_runtime::TierUpConfig {
         root: r.program_emit(),
         leaf: None,
         modules: None,
     };
-    // The resumable twin of the warm interp path's `run_over_grown`: the image bytes already
-    // restored (no data seed), the captured page map re-established (`seed_pages`) so the grown heap
-    // + protected rodata are live again, and — #1312 — the oracle's reservation over the growable
-    // window, so a compiler-guest whose heap outgrows 64 MiB grows it rather than trapping.
-    let run = match wc.prog.coop_run_over_grown(
+    let run = match temen_runtime::CoopPump::new_with_tierup(
+        wc.engine.clone(),
         s.eval_fn,
         &args,
-        DEFAULT_FUEL,
-        host,
-        Some(tierup),
-        s.back.clone(),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        s.warm.page_map(),
-        None,
+        rt.cfg,
+        tierup,
     ) {
         Ok(r) => r,
         Err(_) => {
@@ -6650,11 +6340,12 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
             return -STATUS_TRAP;
         }
     };
-    // SAFETY: single-threaded wasm; the session is read back only via the coop exports. The window
-    // is the warm session's (shared `Region`) — `temen_warm_close` drops this run before freeing it.
+    // SAFETY: single-threaded wasm; the session is read back only via the coop exports.
     unsafe {
         *core::ptr::addr_of_mut!(COOP_RUN) = Some(CoopTierupRun {
             back: Some(s.back.clone()),
+            pb: Some(rt.pb),
+            vm_fs: rt.vm_fs,
             warm: true,
             emitted_wasm: std::sync::Arc::clone(&r.wasm),
             sigs: wc
@@ -6663,7 +6354,8 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
                 .iter()
                 .map(|f| (f.params.clone(), f.results.clone()))
                 .collect(),
-            frame,
+            frame: rt.caps.frame,
+            entry_ret_ty: ret_ty,
             paged: r.paged,
             spill: spill_region(r.spill),
             ..CoopTierupRun::over(run)
@@ -8403,10 +8095,12 @@ pub extern "C" fn temen_onramp_frame_begin(jit: i32, shared: i32) -> i32 {
     match reactor.begin_frame((jit != 0).then_some(shared != 0)) {
         Ok((run, programs)) => {
             // SAFETY: single-threaded wasm; the session is read back only via the coop exports, and
-            // its end hands the window and powerbox back to this reactor (`coop_pump`).
+            // its end updates the reactor's diagnostic trap state (`coop_pump`).
             unsafe {
                 *core::ptr::addr_of_mut!(COOP_RUN) = Some(CoopTierupRun {
                     back: Some(reactor.back.clone()),
+                    pb: Some(std::sync::Arc::clone(&reactor.pb)),
+                    vm_fs: reactor.vm_fs.clone(),
                     programs,
                     frame: reactor.caps.frame.clone(),
                     reactor: true,
@@ -10889,31 +10583,40 @@ static TIERUP_UNIT_TABLE_LOG2: std::sync::atomic::AtomicU8 =
 /// it, so the harness can exercise the emitted **mechanism** with tiny guests (`0, 0`: every
 /// eligible call) apart from this **policy**, and `bench_tierup_cards.mjs` can sweep it in one
 /// build.
-static COOP_HOTNESS: std::sync::Mutex<bytecode::Hotness> = std::sync::Mutex::new(COOP_HOT);
+static COOP_HOTNESS: std::sync::Mutex<temen_runtime::Hotness> = std::sync::Mutex::new(COOP_HOT);
 
 /// The production [`COOP_HOTNESS`], calibrated with `bench_tierup_cards.mjs`, #2443's fork-join pair
 /// and the loop helper (#2474).
-const COOP_HOT: bytecode::Hotness = bytecode::Hotness {
+const COOP_HOT: temen_runtime::Hotness = temen_runtime::Hotness {
     per_call: 16,
     window: 8,
 };
 
 /// [`COOP_HOTNESS`] now.
-fn coop_hotness() -> bytecode::Hotness {
+fn coop_hotness() -> temen_runtime::Hotness {
     *COOP_HOTNESS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The wasm emitter the tier-up driver installs for a `vm_jit_*`-importing guest (#835/#846), and
-/// the parallel driver for a run whose §22 units run emitted (`temen_x2_open`):
-/// emit a validated unit whole-module in **Model B2** shape (`compile_module_b2` — its
-/// `call.dyn` dispatches through the driver's shared funcref table, so a **linked** unit's
-/// Slot callbacks reach installed units / eligible program `f{i}`s natively and everything else
-/// through a live-state bounce trampoline), or `None` if any function is outside the integer
-/// subset — then the invoke runs on the interpreter, fail-closed. The unit's mask is bumped to the
-/// run window first — the driver convention everywhere ([`temen_coop_open`] bumps the main module
-/// the same way): the unit declares the guest's memory (the validator's memory-match
-/// precondition), but the run window is larger, and a declared-size mask would alias
-/// `vm_map`-grown addresses.
+/// Build a `temen-runtime::JitWasmEmitter` for a `vm_jit_*`-importing guest (#835/#846): emits a
+/// validated unit whole-module in Model B2 shape against `(shared, win_log2, table_log2)`.
+fn runtime_unit_emitter(
+    shared: bool,
+    win_log2: u8,
+    table_log2: u8,
+) -> temen_runtime::JitWasmEmitter {
+    std::sync::Arc::new(move |m0: &temen_ir::Module| {
+        let mut m = m0.clone();
+        if let Some(mc) = m.memory.as_mut() {
+            mc.size_log2 = mc.size_log2.max(win_log2);
+        }
+        temen_wasm_jit::compile_module_b2(&m, shared, table_log2 as u32)
+            .ok()
+            .map(std::sync::Arc::from)
+    })
+}
+
+/// Legacy bare-fn §22 unit emitter (retained only for `X2Run` until PR 2b-4c).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 fn onramp_tierup_unit_emitter(blob: &[u8]) -> Option<Vec<u8>> {
     let mut m = temen_encode::decode_module(blob).ok()?;
     let win_log2 = TIERUP_UNIT_WIN_LOG2.load(std::sync::atomic::Ordering::Relaxed);
@@ -10921,41 +10624,72 @@ fn onramp_tierup_unit_emitter(blob: &[u8]) -> Option<Vec<u8>> {
         mc.size_log2 = mc.size_log2.max(win_log2);
     }
     let shared = TIERUP_UNIT_SHARED.load(std::sync::atomic::Ordering::Relaxed);
-    // #1009 M1: mask against the run's shared-table size (the guest's), not `ONRAMP_JIT_TABLE_LOG2`.
     let table_log2 = TIERUP_UNIT_TABLE_LOG2.load(std::sync::atomic::Ordering::Relaxed);
     temen_wasm_jit::compile_module_b2(&m, shared, table_log2 as u32).ok()
 }
 
+/// Convert `temen-runtime::ProgramEmit` to legacy `bytecode::ProgramEmit` for `X2Run` until PR 2b-4c.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn x2_program_emit(e: temen_runtime::ProgramEmit) -> bytecode::ProgramEmit {
+    bytecode::ProgramEmit {
+        eligible: e.eligible,
+        page_checked: e.page_checked,
+        hot: bytecode::Hotness {
+            per_call: e.hot.per_call,
+            window: e.hot.window,
+        },
+    }
+}
+
+/// Legacy `bytecode::LeafEmitter` adapter for `X2Run` until PR 2b-4c.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn x2_leaf_emitter(leaves: Programs, suspends: bool, shared: bool) -> bytecode::LeafEmitter {
+    let inner = leaf_emitter(leaves, suspends, shared);
+    std::sync::Arc::new(move |o: &bytecode::LeafOffer| {
+        inner(&temen_runtime::LeafOffer {
+            module: o.module,
+            image: o.image,
+            digest: o.digest,
+            entry: o.entry,
+            paged: o.paged,
+            parks: o.parks,
+        })
+    })
+}
+
+/// Legacy `bytecode::ModuleEmitter` adapter for `X2Run` until PR 2b-4c.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn x2_module_emitter(programs: Programs, shared: bool, parks: bool) -> bytecode::ModuleEmitter {
+    let inner = module_emitter(programs, shared, parks);
+    std::sync::Arc::new(move |o: &bytecode::ModuleOffer| {
+        inner(&temen_runtime::ModuleOffer {
+            module: o.module,
+            image: o.image,
+            digest: o.digest,
+        })
+        .map(x2_program_emit)
+    })
+}
+
+/// #1822 — decode an emitted wasm `env.trap(code)` into `temen_kernel::Trap`.
+fn emitted_kernel_trap(code: i32) -> temen_kernel::Trap {
+    temen_kernel::Trap::from_code(i64::from(code)).unwrap_or(temen_kernel::Trap::Unreachable)
+}
+
 // ============================================================================================
-// The **cooperative** tier-up driver (`temen_coop_*`) — #926 slice 2; since #1026 the ONE fallback
-// tier when the whole-program emit declines (the single-vCPU pump it superseded was a strict
-// subset, and slower).
-//
-// An `InterpDriven` guest — it `vm_map`s, streams, hosts fibers, `thread.spawn`s — runs here: this
-// driver wraps [`bytecode::CoopRun`], the cooperative multi-vCPU scheduler, so the interpreter
-// owns `_start` and multiplexes every vCPU of the run on **one** wasm thread, no Workers. `CoopRun`
-// owns its `Domain`/window/powerbox and services `Spawn`/`Join`/`Wait`/`Notify`/fibers/
-// `Jit.install`/`Jit.invoke` **internally**, so the only events that reach the host are tier-up, a
-// §22 `Jit.invoke` of an emitted unit, and the run's end. The cross-tier `call_interp` bounce is
-// routed to the tiering-up task's env by [`CoopRun::bounce`] (the confinement hinge).
-//
-// The capture/status statics (`OUT`/`ERR`/`FB`/`EXIT_CODE`/`RUN_VALUE`/`LAST_STATUS`) and the
-// `temen_alloc`/`temen_stdout_*` accessors are shared with the other run paths — only one runs at a
-// time (single-threaded wasm; tests serialize on the FFI lock).
+// The **cooperative** tier-up driver (`temen_coop_*`) — backed by `temen_runtime::CoopPump`.
 // ============================================================================================
 
 // ---- #1953/#1954: declared host-completed caps, and what a run's host reads back -------------------
 
 /// #1953/#1954: the request a [`COOP_RUN_CAP_PARK`] reports — `[id, cap
-/// index, op, args…]` (see [`cap_park_words`]). Empty when no run is parked.
+/// index, op, args…]` (see [`cap_park_words_runtime`]). Empty when no run is parked.
 static mut CAP_REQUEST: Vec<i64> = Vec::new();
 /// #2557: the timer the last [`COOP_RUN_IDLE`] reported, in ns, or `-1` for none.
 static mut IDLE_TIMER: i64 = -1;
-/// #1953/#1954: the bytes the last [`temen_coop_read`] copied out of the
-/// window.
+/// #1953/#1954: the bytes the last [`temen_coop_read`] copied out of the window.
 static mut WINDOW_READ: (*mut u8, usize) = (core::ptr::null_mut(), 0);
-/// The `vm_fs` files of the tier-up session's run as an fs-image blob ([`temen_coop_fs_image`]): the
-/// open run's as of the last call, or those the last run ended with.
+/// The `vm_fs` files of the tier-up session's run as an fs-image blob ([`temen_coop_fs_image`]).
 static mut FS_IMAGE: (*mut u8, usize) = (core::ptr::null_mut(), 0);
 
 /// #1953/#1954: the host-completed cap names an open takes at `[ptr, len)` — UTF-8, separated by
@@ -10975,11 +10709,8 @@ fn host_cap_names(ptr: *const u8, len: usize) -> Option<Vec<String>> {
     )
 }
 
-/// #1953/#1954: the words a cap park reports for completion `id` — `[id, cap index (into `caps`),
-/// the op the call dispatched with, the guest's args…]` — from the request its proc filed; `None` if
-/// none was filed (impossible: only the declared procs punt to the host, and they file before the
-/// park surfaces). A flat `call.sym` import dispatches at op 0 with the guest's own op in its first
-/// arg; a call through a handle the guest resolved by name carries its op (#2579).
+/// Legacy `temen-interp` cap-park word builder (retained only for `X2Run` until PR 2b-4c).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 fn cap_park_words(
     caps: &[String],
     requests: &temen_interp::CapRequests,
@@ -10993,140 +10724,81 @@ fn cap_park_words(
     Some(words)
 }
 
-/// Cooperative-driver event codes (returned by [`temen_coop_run`]) — the `CoopEvent` subset that
-/// reaches the host. Distinct constants from the `TIERUP_RUN_*` set for clarity, though the values
-/// coincide.
+/// #1953/#1954: the words a cap park reports for completion `id` — `[id, cap index (into `caps`),
+/// op, args…]` — from [`temen_runtime::DeclaredCapHub`].
+fn cap_park_words_runtime(
+    caps: &[String],
+    hub: &temen_runtime::DeclaredCapHub,
+    id: u64,
+) -> Option<Vec<i64>> {
+    let req = hub.get(id)?;
+    let index = caps.iter().position(|n| *n == req.name).unwrap_or(0) as i64;
+    let mut words = vec![id as i64, index, i64::from(req.op)];
+    words.extend(&req.args);
+    Some(words)
+}
+
+/// Cooperative-driver event codes (returned by [`temen_coop_run`]).
 pub const COOP_RUN_DONE: i32 = 0;
 pub const COOP_RUN_TIERUP: i32 = 1;
 pub const COOP_RUN_TRAP: i32 = 2;
 pub const COOP_RUN_JIT_INVOKE: i32 = 3;
-/// #1896: a call that parked in a bounce out of a leaf returned ([`bytecode::CoopEvent::Resume`]).
-/// Its results are staged as the argv ([`temen_coop_argv_ptr`]); the host writes them into the
-/// parked `call_interp`'s scratch and resumes the leaf's suspended frames ([`temen_coop_task`]
-/// names the leaf).
 pub const COOP_RUN_RESUME: i32 = 4;
-/// #1954: [`temen_coop_run_for`]'s slice was spent and the program is still running; pump again.
 pub const COOP_RUN_PAUSED: i32 = 5;
-/// #1954: a task made a declared host-completed cap call, and waits for its answer. Read the request
-/// ([`temen_coop_cap_len`]/[`temen_coop_cap_ptr`]) and pump again: the run's other tasks go on
-/// (#2557). Answer it with [`temen_coop_deliver_cap`] when the answer comes.
 pub const COOP_RUN_CAP_PARK: i32 = 6;
-/// #2557: nothing can run until the page answers a call it was told of ([`COOP_RUN_CAP_PARK`]), or
-/// until the run's next timer, [`temen_coop_idle_timer`] ns away. Answer it, or wait out the timer,
-/// let the time that passed pass ([`temen_coop_pass_time`]), and pump again. On executor 2
-/// ([`temen_x2_run`], #1414 5b-2) the run's timers fire on their own, and nothing else can run until
-/// the page answers a call or feeds input: the Worker waits for the run to change
-/// ([`temen_x2_wait`]), and pumps again.
 pub const COOP_RUN_IDLE: i32 = 7;
 
-/// The live cooperative tier-up session — the `CoopRun` plus the host-facing operand/capture state
-/// (mirrors the relevant fields of `TierupRun`). The window `Region` is shared with `CoopRun`'s
-/// `Mem`; both drop together at [`temen_coop_close`].
+/// The live cooperative tier-up session — `temen_runtime::CoopPump` plus the host-facing
+/// operand/capture state.
 struct CoopTierupRun {
-    run: bytecode::CoopRun,
-    /// The run window's backing ([`root_window`]): a memory of its own on the threads build (#1414
-    /// 5d), else in this module's linear memory. For a [`temen_coop_open`] run this is a
-    /// **growable** region (#1312) the guest's `vm_map` can extend past the declared window, the way
-    /// the interpreter oracle's own reservation does; for a **warm-coop** run (#816 item 4,
-    /// [`temen_warm_coop_prepare`]) it is the warm session's window, whose close tears this run down
-    /// before freeing it.
-    ///
-    /// **Read the base and length per use, never cache them**: growing a `Region::Growable`
-    /// reallocates, so the base moves. That is what [`temen_coop_win_ptr`] /
-    /// [`temen_coop_tierup_win_ptr`] are for, and why the JS driver re-reads them after every
-    /// cross-tier bounce (publishing the fresh base into the emitted `"win"` global). A memory of
-    /// its own grows in place.
-    ///
-    /// `None` for a nimony build ([`nimony::temen_nim_open`]): the run holds its root's window (a
-    /// growable buffer when the root runs whole as a leaf, #2608), each process it tiers up runs over
-    /// a window of that process's, and the driver reads each event's ([`temen_coop_tierup_win_ptr`]).
-    back: Option<std::sync::Arc<temen_interp::Region>>,
+    run: temen_runtime::CoopPump,
+    back: Option<std::sync::Arc<temen_mem::Region>>,
+    /// Captured stdout/stderr/exit powerbox (`None` for nimony builds, which use `nim.posix`).
+    pb: Option<std::sync::Arc<temen_runtime::StdPowerbox>>,
+    /// Live `vm_fs` handle for [`temen_coop_fs_image`].
+    vm_fs: Option<temen_fs::MemFsHandle>,
     /// #1896 — a nimony build's session: its personality. `None` for every other run.
     nim: Option<nimony::NimSession>,
-    /// #1896/#1954/#2248 — the programs this run emitted besides its own region emit, by program:
-    /// the leaf images of a nim build's exec'd processes, or (program `0`) a [`temen_coop_open`]
-    /// run's whole root program; and the granted modules its children ran.
+    /// #1896/#1954/#2248 — the programs this run emitted besides its own region emit, by program.
     programs: Programs,
-    /// The program the pending TIERUP runs: one of `programs`, or (`0` with no root leaf) this
-    /// run's own region emit.
     module: u32,
-    /// #1414 5d — the memory the pending TIERUP's or JIT_INVOKE's window is in, when it is one of its
-    /// own (a root's, [`root_window`], or a detached child's, [`child_window`]); `None`: the
-    /// engine's ([`temen_coop_tierup_mem`]).
     memory: Option<u32>,
-    /// #1954: the host-completed cap names declared at open, in order — a parked request names its
-    /// cap by index into this list ([`COOP_RUN_CAP_PARK`]).
+    /// #1954: the host-completed cap names declared at open, in order.
     caps: Vec<String>,
-    /// #1954: the calls parked on those caps, by completion id (filled by the procs' submit hooks).
-    requests: temen_interp::CapRequests,
-    /// #816 item 4: a warm-coop run — at DONE/TRAP the warm session's heap high-water advances (so
-    /// the next restore zeroes what this eval dirtied), and [`temen_warm_close`] must drop this run
-    /// before freeing the window it borrows.
+    /// #1954: hub for declared host-completed async capability calls.
+    hub: Option<std::sync::Arc<temen_runtime::DeclaredCapHub>>,
     warm: bool,
-    /// #1414 S4-4: a reactor's frame ([`temen_onramp_frame_begin`]) — at DONE/TRAP the open reactor
-    /// takes its window and powerbox back.
     reactor: bool,
-    /// The emitted wasm — shared (`Arc`) so a warm session's cached emit is reused per Run without
-    /// copying; a `temen_coop_open` run wraps its fresh emit once.
     emitted_wasm: std::sync::Arc<[u8]>,
-    /// Pending TIERUP / JIT_INVOKE operands (one event is pending at a time, so `mapped`/`argv` are
-    /// shared between them).
     func: u32,
     mapped: u64,
     argv: Vec<i64>,
-    /// Pending JIT_INVOKE operands (#926 slice 2e): the invoked unit's code handle (the JS host's
-    /// instance-cache key), its emitted wasm, and the per-arg/-result scalar type codes.
     jit_code: i32,
     jit_wasm: Option<std::sync::Arc<[u8]>>,
     jit_param_types: Vec<u8>,
     jit_result_types: Vec<u8>,
-    /// #926 slice 2f — the B2 driver-table state (the twin of `TierupRun`'s). `sigs[i]` is program
-    /// function `i`'s signature (the shim generator's source for a slot in the natural prefix); what
-    /// each other slot holds is the run's own dispatch table (read via
-    /// [`bytecode::CoopRun::slot_unit`]). `shim_wasm`/`jit_wasm_by_handle` each hold the last
-    /// generated bounce-shim / by-handle unit-wasm, valid until the next call of its accessor.
     sigs: Vec<(Vec<temen_ir::ValType>, Vec<temen_ir::ValType>)>,
     shim_wasm: Vec<u8>,
     jit_wasm_by_handle: Option<std::sync::Arc<[u8]>>,
-    /// A bounce callback's staged trap (see [`temen_coop_call_interp`] / [`temen_coop_deliver_trap`]).
-    pending_bounce_trap: Option<Trap>,
-    /// #2126: the faulting address of a `MemoryFault` in emitted code, as its guard recorded it
-    /// ([`temen_coop_deliver_fault_addr`]); the run's end reports it when the oracle recorded none.
+    pending_bounce_trap: Option<temen_kernel::Trap>,
     jit_fault: Option<u64>,
-    /// The guest's top-level result, staged at DONE.
+    entry_ret_ty: Option<temen_ir::ValType>,
     value: i64,
     frame: std::sync::Arc<std::sync::Mutex<Option<Frame>>>,
-    /// #1009 paged tier-up (the `TierupRun` twin): whether the emitted module carries the software
-    /// page check (a rodata guest), the pending TIERUP's page-state table, and its version/coverage
-    /// cache (rebuilt only when the page map changed). See [`TierupRun::sync_pagestate`].
     paged: bool,
     pagestate: Vec<u8>,
     pagestate_version: u64,
-    /// #816: the env identity the cached page-state table was built for
-    /// ([`bytecode::CoopRun::pending_env`]) — env windows carry their **own** `map_version`
-    /// counters, so the cache key is (env, version), never version alone.
-    pagestate_env: i64,
+    pagestate_env: u32,
     pagestate_cover: u64,
-    /// #1414 5d — names the table [`Self::pagestate`] holds: it changes with every build, so a host
-    /// that copies the table into a window's own memory copies it only when it changed
-    /// ([`temen_coop_pagestate_stamp`]).
     pagestate_stamp: u32,
-    /// #1627: the spill stack a spilling emit ([`CoopEmit::spill`]) pushes to — [`COOP_SPILL_BYTES`]
-    /// of `u64`s, so it is 8-aligned (a `temen_alloc`ation is not); empty for a run that doesn't
-    /// spill. Emitted code writes it through the env cell's cursor; Rust only reads the live prefix.
     spill: Vec<u64>,
 }
 
-/// #2087 — what a program a run emitted is: its image's content digest and how it was emitted, as a
-/// leaf image run whole from its entry (#1896) or as a granted module's functions for its children
-/// to tier up into (#2248). Equal keys emit equal wasm, so a later session reuses a leaf
-/// ([`EmittedCache`]), and a driver keys its compiled module by it ([`temen_coop_program_key`]).
+/// #2087 — what a program a run emitted is: its image's content digest and how it was emitted.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct EmitKey {
     digest: [u8; 32],
-    /// The function a leaf image runs whole from; `0` for a granted module.
     entry: u32,
-    /// A leaf image, not a granted module.
     leaf: bool,
     parks: bool,
     paged: bool,
@@ -11156,17 +10828,13 @@ pub(crate) struct Emitted {
     key: EmitKey,
 }
 
-/// The programs a run emitted besides its own region emit, by program index: the leaf images it
-/// offered, and the granted modules its children ran; `None` for one the emitter declined (it runs
-/// interpreted).
+/// The programs a run emitted besides its own region emit, by program index.
 pub(crate) type Programs =
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, Option<Emitted>>>>;
 
 type EmittedMap = std::collections::HashMap<EmitKey, Option<std::sync::Arc<[u8]>>>;
 
-/// #2087 — emitted leaf images across sessions, by key: a nim build emits the same tools every
-/// build. It holds what this session used and what the last one did, so an image no session has used
-/// since the one before (an old build's program) is dropped.
+/// #2087 — emitted leaf images across sessions, by key.
 #[derive(Default)]
 struct EmittedCache {
     used: EmittedMap,
@@ -11174,12 +10842,10 @@ struct EmittedCache {
 }
 
 impl EmittedCache {
-    /// A new session: what the last one used carries over, and what it did not goes.
     fn rotate(&mut self) {
         self.last = std::mem::take(&mut self.used);
     }
 
-    /// The image for `key`, made by `emit` only when neither this session nor the last made it.
     fn get(
         &mut self,
         key: EmitKey,
@@ -11194,29 +10860,22 @@ impl EmittedCache {
     }
 }
 
-/// This engine's [`EmittedCache`].
 static EMITTED: std::sync::Mutex<Option<EmittedCache>> = std::sync::Mutex::new(None);
 
-/// [`EMITTED`], however a holder left it.
 fn emitted() -> std::sync::MutexGuard<'static, Option<EmittedCache>> {
     EMITTED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How many leaf images this engine has emitted rather than reused ([`temen_coop_leaf_emits`]).
 static EMITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// #1896/#1954 — a session's leaf emitter: emit an image whole, wasm-driven from its entry —
-/// page-checked when the engine says its page state can change — once per program, over `shared`
-/// memory or not, or reuse what an earlier session emitted for it (#2087). An image that is not
-/// wasm-drivable (it could suspend a frame) runs interpreted, and so does one that can park when the
-/// host cannot suspend its emitted frames (`suspends`).
+/// #1896/#1954 — a session's leaf emitter: emit an image whole, wasm-driven from its entry.
 pub(crate) fn leaf_emitter(
     leaves: Programs,
     suspends: bool,
     shared: bool,
-) -> bytecode::LeafEmitter {
+) -> temen_runtime::LeafEmitter {
     emitted().get_or_insert_with(Default::default).rotate();
-    std::sync::Arc::new(move |o: &bytecode::LeafOffer| {
+    std::sync::Arc::new(move |o: &temen_runtime::LeafOffer| {
         if o.parks && !suspends {
             return false;
         }
@@ -11241,9 +10900,8 @@ pub(crate) fn leaf_emitter(
     })
 }
 
-/// Emit `o` whole from its entry, wasm-driven (its waits park in a bounce when it can park, #2050),
-/// or decline it.
-fn emit_leaf(o: &bytecode::LeafOffer, shared: bool) -> Option<std::sync::Arc<[u8]>> {
+/// Emit `o` whole from its entry, wasm-driven, or decline it.
+fn emit_leaf(o: &temen_runtime::LeafOffer, shared: bool) -> Option<std::sync::Arc<[u8]>> {
     EMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let shape = match o.parks {
         true => temen_wasm_jit::Shape::Leaf { entry: o.entry },
@@ -11251,7 +10909,7 @@ fn emit_leaf(o: &bytecode::LeafOffer, shared: bool) -> Option<std::sync::Arc<[u8
     };
     let a = match o.paged {
         true => {
-            let page_log2 = temen_interp::host_page_size().trailing_zeros() as u8;
+            let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
             temen_wasm_jit::compile_jit_page_checked(o.image, shape, shared, page_log2)
         }
         false => temen_wasm_jit::compile_jit(o.image, shape, shared),
@@ -11264,28 +10922,23 @@ fn emit_leaf(o: &bytecode::LeafOffer, shared: bool) -> Option<std::sync::Arc<[u8
 }
 
 impl CoopTierupRun {
-    /// #2557: whether the page owes the answer to a call it was told of: one filed, not yet
-    /// delivered ([`temen_coop_deliver_cap`]).
+    /// #2557: whether the page owes the answer to a call it was told of.
     fn owes(&self) -> bool {
-        !self
-            .requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        self.hub.as_ref().is_some_and(|h| h.has_pending())
     }
 
-    /// A session over `run` with nothing of its own: no window, no emit, no leaves, no caps. The
-    /// opens fill in what they have over it.
-    fn over(run: bytecode::CoopRun) -> Self {
+    fn over(run: temen_runtime::CoopPump) -> Self {
         CoopTierupRun {
             run,
             back: None,
+            pb: None,
+            vm_fs: None,
             nim: None,
             programs: Programs::default(),
             module: 0,
             memory: None,
             caps: Vec::new(),
-            requests: temen_interp::CapRequests::default(),
+            hub: None,
             warm: false,
             reactor: false,
             emitted_wasm: std::sync::Arc::from([]),
@@ -11301,12 +10954,13 @@ impl CoopTierupRun {
             jit_wasm_by_handle: None,
             pending_bounce_trap: None,
             jit_fault: None,
+            entry_ret_ty: None,
             value: 0,
             frame: std::sync::Arc::new(std::sync::Mutex::new(None)),
             paged: false,
             pagestate: Vec::new(),
             pagestate_version: u64::MAX,
-            pagestate_env: i64::MIN,
+            pagestate_env: u32::MAX,
             pagestate_cover: 0,
             pagestate_stamp: 0,
             spill: Vec::new(),
@@ -11314,7 +10968,7 @@ impl CoopTierupRun {
     }
 
     /// #1896 — a nimony build's session over `run`: its personality and the leaves its emitter fills.
-    fn nim(run: bytecode::CoopRun, nim: nimony::NimSession, programs: Programs) -> Self {
+    fn nim(run: temen_runtime::CoopPump, nim: nimony::NimSession, programs: Programs) -> Self {
         CoopTierupRun {
             nim: Some(nim),
             programs,
@@ -11322,30 +10976,23 @@ impl CoopTierupRun {
         }
     }
 
-    /// Program `module`, as an emitter took it.
     fn program(&self, module: u32) -> Option<Emitted> {
         self.programs.lock().ok()?.get(&module).cloned().flatten()
     }
 
-    /// Whether the pending event's program carries the page check (#1009): a leaf image's or a
-    /// granted module's own mode (#1896, #2248), else this run's own emit's.
     fn event_paged(&self) -> bool {
         self.program(self.module)
             .map_or(self.paged, |p| p.key.paged)
     }
 
-    /// #1009 paged tier-up: refresh the page-state table iff the pending window's page map changed
-    /// — the [`TierupRun::sync_pagestate`] twin over the cooperative run — then stage its coverage
-    /// for `"mapped"`. #816: the engine routes `mem_map_info`/`mem_map_version` to the pending
-    /// round-trip's task env (a §14 child serves over its own window), so the cache is
-    /// keyed (env, version) and the staged coverage is the pending window's own bound.
+    /// #1009 paged tier-up: refresh the page-state table iff the pending window's page map changed.
     fn sync_pagestate(&mut self) {
-        let env = self.run.pending_env();
+        let env = self.run.active_domain_id();
         let ver = self.run.mem_map_version();
         if ver != self.pagestate_version || env != self.pagestate_env {
             let info = self.run.mem_map_info().unwrap_or((1, 0, 0, Vec::new()));
-            let backed = self.run.pending_win_len();
-            let (table, cover) = bytecode::build_pagestate_table(&info, backed);
+            let backed = self.run.active_region().map_or(0, |r| r.len());
+            let (table, cover) = temen_runtime::build_pagestate_table(&info, backed);
             self.pagestate = table;
             self.pagestate_cover = cover;
             self.pagestate_version = ver;
@@ -11359,35 +11006,24 @@ impl CoopTierupRun {
 
 static mut COOP_RUN: Option<CoopTierupRun> = None;
 
-/// The page-state tables built so far, across runs: the next one's stamp
-/// ([`CoopTierupRun::pagestate_stamp`]). From 1, so a run's stamp is never one no table has.
 static PAGESTATE_BUILDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
-/// Host policy (#1384): override the emitter's per-function size cap
-/// (`temen_wasm_jit::MAX_EST_EMITTED_FN_BYTES`, estimated emitted bytes above which a function stays
-/// on the interpreter) for subsequent opens; `0` restores the default. The default guards the engine's
-/// hard limit; a host whose optimizer gives up lower — Chromium's TurboFan zone-OOMs the renderer on
-/// the JACL compiler's 0.5–0.8 MB functions — sets the cap it has measured before opening a card.
+/// Host policy (#1384): override the emitter's per-function size cap.
 #[no_mangle]
 pub extern "C" fn temen_coop_set_emit_cap(bytes: usize) {
     temen_wasm_jit::set_max_est_emitted_fn_bytes(bytes);
 }
 
-/// #2474 — set when the calls of subsequent opens' runs tier up ([`COOP_HOTNESS`]): a function's
-/// calls tier up from the first, until `window` of them in a row average under `per_call` work, on
-/// either tier, and again once `window` of them average that. Work is the fuel a call burns: one
-/// unit per taken back edge and per call, its callees' included. `per_call` 0 tiers up every
-/// eligible call. [`temen_coop_reset_hotness`] restores the default.
+/// #2474 — set when the calls of subsequent opens' runs tier up ([`COOP_HOTNESS`]).
 #[no_mangle]
 pub extern "C" fn temen_coop_set_hotness(per_call: u32, window: u32) {
-    *COOP_HOTNESS.lock().unwrap_or_else(|e| e.into_inner()) = bytecode::Hotness {
+    *COOP_HOTNESS.lock().unwrap_or_else(|e| e.into_inner()) = temen_runtime::Hotness {
         per_call: per_call.into(),
         window,
     };
 }
 
-/// #2474 — the work the pending TIERUP's emitted call did, the fuel its code burned: call before
-/// [`temen_coop_deliver`].
+/// #2474 — the work the pending TIERUP's emitted call did: call before [`temen_coop_deliver`].
 #[no_mangle]
 pub extern "C" fn temen_coop_set_emitted_work(work: u64) {
     // SAFETY: single-threaded wasm; exclusive access to the session for this call.
@@ -11402,63 +11038,39 @@ pub extern "C" fn temen_coop_reset_hotness() {
     *COOP_HOTNESS.lock().unwrap_or_else(|e| e.into_inner()) = COOP_HOT;
 }
 
-/// The cooperative tier-up **emit decision** for a guest module — everything [`temen_coop_open`]
-/// and the warm-coop open ([`temen_warm_coop_open`]) share before a run exists: the outlining, the
-/// B2/paged mode gates, the wasm emit, and what its tasks tier up into. Returned as one bundle so both
-/// opens use the SAME outlined module for both tiers (slot numbering must stay consistent between
-/// the emitted mask, the engine table, and the driver's shims). `Err(status)` on an unsupported
-/// shape (the caller falls back to its interpreter path).
+/// The cooperative tier-up **emit decision** for a guest module.
 struct CoopEmit {
-    /// The **outlined** module (#889) — the one BOTH tiers run: `CoopRun` interprets it, the
-    /// emitted wasm's masks/table were built from it, the shim generator reads its `sigs`.
     m: std::sync::Arc<temen_ir::Module>,
     wasm: std::sync::Arc<[u8]>,
-    /// The functions the run's tasks tier up into ([`CoopEmit::program_emit`]).
     eligible: std::sync::Arc<[bool]>,
-    /// The emit checks each access against the page-state table (#1009).
     paged: bool,
     all_shimmable: bool,
     table_log2: u8,
     jit_importer: bool,
-    /// #1627: the guest reaches `gc.roots` and emitted over the shared table, so the wasm was
-    /// compiled with `gc_spill` — its frames push their live words, and the driver must hand them to
-    /// each bounce ([`temen_coop_call_interp`]'s `spill_*`).
     spill: bool,
 }
 
 impl CoopEmit {
-    /// What the run's tasks tier up into, and when: [`COOP_HOTNESS`] as it is now, not as it was when
-    /// the emit was made.
-    fn program_emit(&self) -> bytecode::ProgramEmit {
+    fn program_emit(&self) -> temen_runtime::ProgramEmit {
         program_emit(std::sync::Arc::clone(&self.eligible), self.paged)
     }
 }
 
-/// #2503 — what a region emit ([`coop_emit_for`]) is made from: equal keys emit the same.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RegionKey {
-    /// The guest module's content digest ([`temen_interp::module_digest`]).
     digest: [u8; 32],
     shared: bool,
     win_log2: u8,
     parks: bool,
-    /// The emitter's function-size cap ([`temen_coop_set_emit_cap`]).
     cap: usize,
 }
 
-/// The region emit the last open made or refused, by its key: a card's next Run opens the same
-/// program (#2503).
 type LastRegions = Option<(RegionKey, Result<std::sync::Arc<CoopEmit>, i32>)>;
 
-/// This engine's [`LastRegions`].
 static LAST_REGIONS: std::sync::Mutex<LastRegions> = std::sync::Mutex::new(None);
 
-/// How many region emits this engine has made rather than reused ([`temen_coop_region_emits`]).
 static REGION_EMITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Whether every function of `m` can take a bounce shim (scalar operands, arity ≤ the env
-/// scratch's slot count): what a B2 dispatch table needs to fill each slot an emitted `call.dyn`
-/// may reach.
 fn all_shimmable(m: &temen_ir::Module) -> bool {
     let scalar = |t: &temen_ir::ValType| {
         matches!(
@@ -11469,8 +11081,6 @@ fn all_shimmable(m: &temen_ir::Module) -> bool {
                 | temen_ir::ValType::F64
         )
     };
-    // The cross-tier call scratch capacity (NOT the whole env cell — #1120 Slice 3 enlarged the cell
-    // with a separate group-edge region; the shimmable-arity gate stays tied to the call scratch).
     let max_slots = temen_wasm_jit::XCALL_MAX_SLOTS;
     m.funcs.iter().all(|f| {
         f.params.iter().all(scalar)
@@ -11479,8 +11089,6 @@ fn all_shimmable(m: &temen_ir::Module) -> bool {
     })
 }
 
-/// What a coop run of `m0` tiers up into ([`emit_regions`]): the last open's, when that open made
-/// it from the same key ([`LAST_REGIONS`]).
 fn coop_emit_for(
     m0: &temen_ir::Module,
     shared: bool,
@@ -11488,7 +11096,7 @@ fn coop_emit_for(
     parks: bool,
 ) -> Result<std::sync::Arc<CoopEmit>, i32> {
     let key = RegionKey {
-        digest: temen_interp::module_digest(m0),
+        digest: temen_runtime::module_digest(m0),
         shared,
         win_log2,
         parks,
@@ -11498,8 +11106,6 @@ fn coop_emit_for(
     if let Some((_, e)) = last.as_ref().filter(|(k, _)| *k == key) {
         return e.clone();
     }
-    // The last program goes before this one is made: the wasm heap never shrinks, so holding both
-    // would raise its high-water mark.
     *last = None;
     REGION_EMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let e = emit_regions(m0, shared, win_log2, parks).map(std::sync::Arc::new);
@@ -11507,7 +11113,6 @@ fn coop_emit_for(
     e
 }
 
-/// [`coop_emit_for`] made anew.
 fn emit_regions(
     m0: &temen_ir::Module,
     shared: bool,
@@ -11517,59 +11122,23 @@ fn emit_regions(
     if onramp_check(m0).is_err() || m0.memory.is_none() {
         return Err(STATUS_UNSUPPORTED);
     }
-    // #889: hoist inline `call.cap`/`call.import`/`self.resolve` sites into appended cross-tier
-    // wrapper functions — the host-boundary *op* is fundamental, the compute around it isn't. The
-    // containing function becomes in-subset compute + a plain `Call`, so a hot loop with an inline
-    // cap write emits and tiers up, its cap sites bouncing to the wrappers instead of pinning the
-    // whole function to the interpreter (the #888 widened fixpoint serves each wrapper as a
-    // marshallable cross-tier callee over the live bounce). Mutates the module BOTH tiers use, so
-    // slot numbering stays consistent between the emitted mask, the engine table, and the driver's
-    // shims; wrappers only append (existing `FuncIdx`es unchanged) and carry all-scalar signatures,
-    // so the `all_shimmable` gate below is undisturbed.
     let mut m = m0.clone();
     temen_wasm_jit::outline_cap_calls(&mut m);
-    // Emit with the mask bumped to the run window (the driver convention), so the emitted `"mapped"`
-    // default is the full window; the per-tier-up `mapped` event narrows it to the committed extent.
     let mut emit_m = m.clone();
     if let Some(mc) = emit_m.memory.as_mut() {
         mc.size_log2 = win_log2;
     }
-    // #926 slice 2f — B2 vs non-B2 emit (#880's parity gate for the shared-table world).
-    // A guest whose every function has a shimmable signature emits over the **shared reserved
-    // table** (Model B2): `call.dyn`-bearing functions tier up (the language-runtime dispatch-loop
-    // shape), their indirect calls reaching installed §22 units natively (old→new) and
-    // interpreter-resident targets through the live bounce. A non-shimmable guest (v128 /
-    // over-arity) emits in the old local-table mode, where a null shared-table slot can never
-    // diverge from the interpreter's dispatch. An unsupported shape declines.
     let all_shimmable = all_shimmable(&m);
-    // #1009 M1: size the shared table to the guest (see `tierup_table_log2`), consistently across
-    // the emit, the host's domain table, the slot mirror, the unit emitter, and the driver.
     let table_log2 = tierup_table_log2(m.funcs.len());
-    // #3034 — no `Jit` grant reserves more than `MAX_TABLE_LOG2`: a guest that would need more
-    // declines the tier-up.
     if table_log2 > temen_ir::MAX_TABLE_LOG2 {
         return Err(STATUS_UNSUPPORTED);
     }
-    // #1009: a rodata guest (a `readonly` data segment — every real on-ramp card lays out its
-    // `.rodata` this way) emits the shared table PAGED: one durable `Ro` page makes the window
-    // non-one-bound-representable, so the per-call #717 `scalar_extent` sync would decline EVERY
-    // tier-up. Paged mode replaces the decline with a per-access page check that traps
-    // `Ro`/`Unmapped` exactly where the interpreter's `check_prot` does (fail-closed). A guest that
-    // can change its own page state needs the same treatment even with no rodata: an `unmap` or
-    // `protect`, and a `map` too, which can leave a hole below the page it commits. A region cannot
-    // decline mid-flight, and past a bounce that leaves the window more than one bound the scalar
-    // tier could only deny every access (`"mapped"` = 0: the run traps and the whole of it declines
-    // to the interpreter); paged, it stays emitted and the `sync_pagestate` per-event/-bounce
-    // refresh carries the remaps exactly — the §14 codegen entry's rule
-    // (`module_uses_addr_space_page_ops`), one rule for both (#1919).
     let paged = all_shimmable
         && (m.data.iter().any(|d| d.readonly)
             || temen_wasm_jit::module_uses_addr_space_page_ops(&m));
     let spill = false;
-    // #2443: `parks` — the run's bounces can wait for their task (executor 2's), so a function that
-    // spawns, joins or waits can sit beneath one.
     let host = temen_wasm_jit::BounceHost { spill, parks };
-    let page_log2 = temen_interp::host_page_size().trailing_zeros() as u8;
+    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
     let emitted_res = if paged {
         temen_wasm_jit::compile_module_tierup_b2_paged(
             &emit_m,
@@ -11586,14 +11155,7 @@ fn emit_regions(
     let Ok((wasm, emit)) = emitted_res else {
         return Err(STATUS_UNSUPPORTED);
     };
-    // What the run's calls tier up into, and when: the hotness rule weighs each call's crossing
-    // against the work it does (#2474). Emitted code calls its emitted callees natively, whatever the
-    // rule says.
     let eligible = tierup_eligible(&emit_m, &emit);
-    // #835/#926: a `vm_jit_*` importer stays worth opening even with no eligible function — its win
-    // is the runtime-compiled §22 units running emitted (the JACL macro-staging shape). A guest with
-    // neither has nothing for the emitted tier to ever run → decline (the plain interpreter serves
-    // it).
     let jit_importer = m.imports.iter().any(|im| im.name.starts_with("vm_jit_"));
     if !eligible.contains(&true) && !jit_importer {
         return Err(STATUS_UNSUPPORTED);
@@ -11610,9 +11172,6 @@ fn emit_regions(
     })
 }
 
-/// The functions of emitted module `m` a coop run tiers up into, given what its emit emitted
-/// (`emit`): those emitted with an all-`i64` signature, the slots a tier-up's operands and results
-/// travel in.
 fn tierup_eligible(m: &temen_ir::Module, emit: &[bool]) -> Vec<bool> {
     let all_i64 = |ts: &[temen_ir::ValType]| ts.iter().all(|t| *t == temen_ir::ValType::I64);
     m.funcs
@@ -11622,26 +11181,21 @@ fn tierup_eligible(m: &temen_ir::Module, emit: &[bool]) -> Vec<bool> {
         .collect()
 }
 
-/// What a coop run's tasks tier up into: the functions `eligible` makes so, when [`COOP_HOTNESS`]
-/// says, over a page-checked emit if `paged`.
-fn program_emit(eligible: std::sync::Arc<[bool]>, paged: bool) -> bytecode::ProgramEmit {
-    bytecode::ProgramEmit {
+fn program_emit(eligible: std::sync::Arc<[bool]>, paged: bool) -> temen_runtime::ProgramEmit {
+    temen_runtime::ProgramEmit {
         eligible,
         page_checked: paged,
         hot: coop_hotness(),
     }
 }
 
-/// #2248 — a session's emitter for the granted modules its children run: it emits a module's
-/// functions for its children to tier up into ([`emit_module`]), and keeps the wasm under the
-/// module's program index in `programs`, where the driver finds it
-/// ([`temen_coop_program_wasm_ptr`]). `parks`: the run's bounces can wait for their task (#2443).
+/// #2248 — a session's emitter for the granted modules its children run.
 pub(crate) fn module_emitter(
     programs: Programs,
     shared: bool,
     parks: bool,
-) -> bytecode::ModuleEmitter {
-    std::sync::Arc::new(move |o: &bytecode::ModuleOffer| {
+) -> temen_runtime::ModuleEmitter {
+    std::sync::Arc::new(move |o: &temen_runtime::ModuleOffer| {
         let (wasm, emit) = emit_module(o.image, shared, parks)?;
         let key = EmitKey {
             digest: o.digest,
@@ -11657,25 +11211,15 @@ pub(crate) fn module_emitter(
     })
 }
 
-/// Emit granted module `m`'s functions for its children to tier up into, or decline it. Eligible as
-/// in the run's own emit ([`coop_emit_for`]), bouncing over the live window as it does, and paged
-/// by the same rule, with two differences:
-/// - **Its own table.** The driver's shared table mirrors the run's own dispatch table, not a
-///   child's (#2273), so a function that `call.dyn`s is emitted only when the whole module is,
-///   through a table of the module's own functions (`compile_module_tierup_live`). Such a module
-///   has no cap op, so it can install no unit.
-/// - **Its own window.** It is emitted against the window it declares, which every window its
-///   children run in is at least ([`bytecode::ModuleOffer`]). An access the emitter proves inside
-///   that window skips its bound check, which a larger emit window would not make sound.
 fn emit_module(
     m: &temen_ir::Module,
     shared: bool,
     parks: bool,
-) -> Option<(std::sync::Arc<[u8]>, bytecode::ProgramEmit)> {
+) -> Option<(std::sync::Arc<[u8]>, temen_runtime::ProgramEmit)> {
     m.memory?;
     let paged =
         m.data.iter().any(|d| d.readonly) || temen_wasm_jit::module_uses_addr_space_page_ops(m);
-    let page_log2 = temen_interp::host_page_size().trailing_zeros() as u8;
+    let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
     let page_log2 = paged.then_some(page_log2);
     let (wasm, emit) =
         temen_wasm_jit::compile_module_tierup_live(m, shared, page_log2, parks).ok()?;
@@ -11768,40 +11312,45 @@ pub extern "C" fn temen_coop_open(
         // SAFETY: the host guarantees the stdin range is a live `temen_alloc`ation it just filled.
         unsafe { core::slice::from_raw_parts(stdin_ptr, stdin_len) }.to_vec()
     };
-    let requests = temen_interp::CapRequests::default();
+    let hub = temen_runtime::DeclaredCapHub::new();
     // The on-ramp powerbox and environment the plain run gives `m` — the release session's. What
     // the page staged is taken once: a declined leaf's powerbox is granted again for the run after.
     let init = onramp_env_init(&run_env());
     let staged = take_staged();
-    // `None` once the powerbox refused `m` (#2579), its status set.
-    let host_for = |m: &temen_ir::Module| {
-        let mut host = run_host();
-        host.stdin = stdin.clone();
-        match grant_onramp_caps(&mut host, m, None, Some((&caps, &requests)), &staged) {
-            Ok(granted) => Some((host, granted.frame)),
+    // `None` once compile or the powerbox refused `m` (#2579), its status set.
+    let rt_for = |m: &temen_ir::Module| -> Option<(temen_runtime::Engine, OnrampRuntime)> {
+        let Ok(eng) = temen_runtime::compile_bytecode(m) else {
+            set(STATUS_UNSUPPORTED);
+            return None;
+        };
+        match grant_onramp_caps_runtime(m, &eng, &stdin, None, Some((&caps, &hub)), &staged) {
+            Ok(rt) => Some((eng, rt)),
             Err(status) => {
                 set(status);
                 None
             }
         }
     };
-    // `CoopRun` owns its `Domain`; the window is built over `back` with the **oracle's** reservation
-    // (#1312). It used to be clamped to `win_log2`, which made a `vm_map` past the declared window
-    // `-EINVAL` here and succeed on `onramp_exec` — the divergence this issue is about. Growth into
-    // `[declared, 1 << DEFAULT_RESERVED_LOG2)` is now admitted exactly as the oracle admits it, and
-    // the growable backing commits the pages; only a map past the reservation is still `-EINVAL`.
-    let open_run = |m: &temen_ir::Module, host: Host, tierup: Option<bytecode::TierUpConfig>| {
-        bytecode::CoopRun::new_over(
-            m,
-            0,
-            &[],
-            u64::MAX,
-            host,
-            tierup,
-            &init,
-            temen_ir::DEFAULT_RESERVED_LOG2,
-            back.clone(),
-        )
+    // `CoopPump` owns its `DomainWorld`; the window is built over `back` with the **oracle's**
+    // reservation (#1312). Growth into `[declared, 1 << DEFAULT_RESERVED_LOG2)` is admitted
+    // exactly as the oracle admits it, and the growable backing commits the pages; only a map past
+    // the reservation is still `-EINVAL`.
+    let open_run = |eng: temen_runtime::Engine,
+                    mut cfg: temen_runtime::RunConfig,
+                    tierup: temen_runtime::TierUpConfig| {
+        cfg.limits.fuel = u64::MAX;
+        cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+        if emits {
+            cfg.external_region = Some(std::sync::Arc::clone(&back));
+        }
+        if !init.is_empty() {
+            cfg.init_mem = Some(init.clone());
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+        if tierup.leaf.is_some() || tierup.modules.is_some() {
+            cfg.child_window = Some(std::sync::Arc::new(|sz| root_window(1u64 << sz)));
+        }
+        temen_runtime::CoopPump::new_with_tierup(eng, 0, &[], cfg, tierup)
     };
     let install = |s: CoopTierupRun| {
         // SAFETY: single-threaded wasm; the session is read back only via the coop exports.
@@ -11818,8 +11367,8 @@ pub extern "C" fn temen_coop_open(
         let mut m = m0.clone();
         temen_wasm_jit::outline_cap_calls(&mut m);
         let leaves = Programs::default();
-        let tierup = bytecode::TierUpConfig {
-            root: bytecode::ProgramEmit::default(),
+        let tierup = temen_runtime::TierUpConfig {
+            root: temen_runtime::ProgramEmit::default(),
             leaf: Some(leaf_emitter(
                 leaves.clone(),
                 leaf & COOP_LEAF_SUSPENDS != 0,
@@ -11827,52 +11376,56 @@ pub extern "C" fn temen_coop_open(
             )),
             modules: None,
         };
-        let Some((host, frame)) = host_for(&m) else {
+        let Some((eng, rt)) = rt_for(&m) else {
             return -STATUS_UNSUPPORTED;
         };
-        match open_run(&m, host, Some(tierup)) {
-            Some(Ok(run))
+        let entry_ret_ty = m.funcs.first().and_then(|f| f.results.first().copied());
+        match open_run(eng, rt.cfg, tierup) {
+            Ok(run)
                 if leaves
                     .lock()
                     .is_ok_and(|l| matches!(l.get(&0), Some(Some(_)))) =>
             {
                 return install(CoopTierupRun {
                     back: Some(back.clone()),
+                    pb: Some(rt.pb),
+                    vm_fs: rt.vm_fs,
                     programs: leaves,
                     caps: caps.clone(),
-                    requests: requests.clone(),
-                    frame,
+                    hub: Some(hub.clone()),
+                    entry_ret_ty,
+                    frame: rt.caps.frame,
                     ..CoopTierupRun::over(run)
                 });
             }
-            Some(Err(_)) => {
+            Err(_) => {
                 set(STATUS_TRAP);
                 return -STATUS_TRAP;
             }
             // Not taken: the run below, over a fresh powerbox.
-            _ => requests.lock().unwrap_or_else(|e| e.into_inner()).clear(),
+            Ok(_) => hub.clear_pending(),
         }
     }
-    // #1954: no regions — the interpreted run, the same `CoopRun` the emitted tier drives.
+    // #1954: no regions — the interpreted run, the same `CoopPump` the emitted tier drives.
     if !regions {
-        let Some((host, frame)) = host_for(&m0) else {
+        let Some((eng, rt)) = rt_for(&m0) else {
             return -STATUS_UNSUPPORTED;
         };
-        return match open_run(&m0, host, None) {
-            Some(Ok(run)) => install(CoopTierupRun {
+        let entry_ret_ty = m0.funcs.first().and_then(|f| f.results.first().copied());
+        return match open_run(eng, rt.cfg, temen_runtime::TierUpConfig::default()) {
+            Ok(run) => install(CoopTierupRun {
                 back: Some(back.clone()),
+                pb: Some(rt.pb),
+                vm_fs: rt.vm_fs,
                 caps: caps.clone(),
-                requests: requests.clone(),
-                frame,
+                hub: Some(hub.clone()),
+                entry_ret_ty,
+                frame: rt.caps.frame,
                 ..CoopTierupRun::over(run)
             }),
-            Some(Err(_)) => {
+            Err(_) => {
                 set(STATUS_TRAP);
                 -STATUS_TRAP
-            }
-            None => {
-                set(STATUS_UNSUPPORTED);
-                -STATUS_UNSUPPORTED
             }
         };
     }
@@ -11883,54 +11436,49 @@ pub extern "C" fn temen_coop_open(
             return -status;
         }
     };
-    let Some((mut host, frame)) = host_for(&e.m) else {
+    let Some((eng, mut rt)) = rt_for(&e.m) else {
         return -STATUS_UNSUPPORTED;
     };
     // #926 slice 2f: a B2 main module masks `call.dyn` against `1 << table_log2` (#1009 M1: the
     // guest's effective size), so the engine's dispatch table must be the same size — a natural-size
-    // table would number install slots and wrap wild indices differently (#846/#880). `CoopRun` builds
-    // the domain with `host.jit_table_log2()`, so force it here (a `vm_jit_*` importer's
-    // `grant_onramp_caps` already set it to the floor; `set_jit_table_log2` takes the max, so this
-    // raises it to the guest's size).
+    // table would number install slots and wrap wild indices differently (#846/#880).
     if e.all_shimmable {
-        host.set_jit_table_log2(e.table_log2);
+        rt.cfg.jit_table_log2 = rt.cfg.jit_table_log2.max(e.table_log2);
     }
     // #926 slice 2e/2f: arm the §22 unit wasm-emitter for a `vm_jit_*` importer so its runtime-compiled
-    // units run emitted (the pump then surfaces a `CoopEvent::JitInvoke` when a unit has emitted wasm;
+    // units run emitted (the pump then surfaces a `PumpStep::JitInvoke` when a unit has emitted wasm;
     // an interpreter-only unit falls back to the inline service). Gated on `all_shimmable` like the
-    // shared-table emit — a unit emits B2 (`onramp_tierup_unit_emitter`), so its `call.dyn`
+    // shared-table emit — a unit emits B2 (`runtime_unit_emitter`), so its `call.dyn`
     // dispatch depends on the driver table covering every interpreter-resident slot with a shim; a
     // non-shimmable guest's units run interpreted instead (fail-closed).
-    // Reuses the single-vCPU emitter and its shared parameters — only one driver runs at a time.
     TIERUP_UNIT_SHARED.store(shared != 0, std::sync::atomic::Ordering::Relaxed);
     TIERUP_UNIT_WIN_LOG2.store(win_log2, std::sync::atomic::Ordering::Relaxed);
     TIERUP_UNIT_TABLE_LOG2.store(e.table_log2, std::sync::atomic::Ordering::Relaxed);
     if e.jit_importer && e.all_shimmable {
-        host.set_jit_wasm_emitter(onramp_tierup_unit_emitter);
+        rt.cfg.jit_wasm_emitter = Some(runtime_unit_emitter(shared != 0, win_log2, e.table_log2));
     }
     // #2248: the granted modules this run's children run are emitted as it meets them.
     let programs = Programs::default();
-    let tierup = bytecode::TierUpConfig {
+    let tierup = temen_runtime::TierUpConfig {
         root: e.program_emit(),
         leaf: None,
         modules: Some(module_emitter(programs.clone(), shared != 0, false)),
     };
-    let run = match open_run(&e.m, host, Some(tierup)) {
-        Some(Ok(r)) => r,
-        Some(Err(_)) => {
+    let entry_ret_ty = e.m.funcs.first().and_then(|f| f.results.first().copied());
+    let run = match open_run(eng, rt.cfg, tierup) {
+        Ok(r) => r,
+        Err(_) => {
             set(STATUS_TRAP);
             return -STATUS_TRAP;
-        }
-        None => {
-            set(STATUS_UNSUPPORTED);
-            return -STATUS_UNSUPPORTED;
         }
     };
     install(CoopTierupRun {
         back: Some(back.clone()),
+        pb: Some(rt.pb),
+        vm_fs: rt.vm_fs,
         programs,
         caps: caps.clone(),
-        requests: requests.clone(),
+        hub: Some(hub.clone()),
         emitted_wasm: std::sync::Arc::clone(&e.wasm),
         sigs: e
             .m
@@ -11938,7 +11486,8 @@ pub extern "C" fn temen_coop_open(
             .iter()
             .map(|f| (f.params.clone(), f.results.clone()))
             .collect(),
-        frame,
+        entry_ret_ty,
+        frame: rt.caps.frame,
         // #1009 paged: the vCPUs skip the scalar decline — the per-event page-state table carries
         // the fidelity `scalar_extent` cannot, as on the pump.
         paged: e.paged,
@@ -11958,8 +11507,7 @@ pub extern "C" fn temen_coop_run() -> i32 {
 
 /// #1954: [`temen_coop_run`] for at most about `budget` interpreted ops — [`COOP_RUN_PAUSED`] when the
 /// slice is spent. Emitted code is not counted: a leaf runs until it returns or parks. The output
-/// streams as the run makes it ([`stream_tee`]), and the stdout/stderr slots hold all of it at the end,
-/// sliced or not.
+/// streams as the run makes it, and the stdout/stderr slots hold all of it at the end, sliced or not.
 #[no_mangle]
 pub extern "C" fn temen_coop_run_for(budget: u64) -> i32 {
     coop_pump(Some(budget))
@@ -11972,11 +11520,11 @@ fn coop_pump(budget: Option<u64>) -> i32 {
         return COOP_RUN_TRAP;
     };
     let ev = match budget {
-        Some(ops) => s.run.run_for(ops),
-        None => s.run.run(),
+        Some(ops) => s.run.pump_for(ops),
+        None => s.run.pump(),
     };
-    let (ran, ev) = match ev {
-        bytecode::CoopEvent::TierUp {
+    let (mut run_out, ev) = match ev {
+        temen_runtime::PumpStep::TierUp {
             module,
             func,
             argv,
@@ -11994,7 +11542,10 @@ fn coop_pump(budget: Option<u64>) -> i32 {
             }
             return COOP_RUN_TIERUP;
         }
-        bytecode::CoopEvent::Resume { results } => {
+        temen_runtime::PumpStep::Resume { results } => {
+            if let Some(m) = s.run.pending_module() {
+                s.module = m;
+            }
             // The rest of the call may have grown the window: refresh as after a bounce.
             if s.event_paged() {
                 s.sync_pagestate();
@@ -12002,7 +11553,7 @@ fn coop_pump(budget: Option<u64>) -> i32 {
             s.argv = results.into_vec();
             return COOP_RUN_RESUME;
         }
-        bytecode::CoopEvent::JitInvoke {
+        temen_runtime::PumpStep::JitInvoke {
             code,
             wasm,
             argv,
@@ -12035,26 +11586,54 @@ fn coop_pump(budget: Option<u64>) -> i32 {
             s.jit_wasm = Some(wasm);
             return COOP_RUN_JIT_INVOKE;
         }
-        bytecode::CoopEvent::Done(vals) => (Ok(vals), COOP_RUN_DONE),
-        bytecode::CoopEvent::Trapped(t @ Trap::Exit(_)) => (Err(t), COOP_RUN_DONE),
-        bytecode::CoopEvent::Trapped(t) => (Err(t), COOP_RUN_TRAP),
-        bytecode::CoopEvent::Paused => return COOP_RUN_PAUSED,
-        bytecode::CoopEvent::CapPark { id } => {
-            let words = cap_park_words(&s.caps, &s.requests, id).unwrap_or_default();
+        temen_runtime::PumpStep::Done(out) => {
+            let ev = match &out.exit {
+                temen_kernel::ContextExit::Returned(_)
+                | temen_kernel::ContextExit::Exited(_)
+                | temen_kernel::ContextExit::Trapped(temen_kernel::Trap::Exit(_)) => COOP_RUN_DONE,
+                temen_kernel::ContextExit::Trapped(temen_kernel::Trap::Killed)
+                    if s.pb.as_ref().and_then(|pb| pb.exit_code()).is_some() =>
+                {
+                    COOP_RUN_DONE
+                }
+                temen_kernel::ContextExit::Trapped(_) => COOP_RUN_TRAP,
+            };
+            (out, ev)
+        }
+        temen_runtime::PumpStep::Paused => return COOP_RUN_PAUSED,
+        temen_runtime::PumpStep::CapPark { id } => {
+            let words = s
+                .hub
+                .as_deref()
+                .and_then(|h| cap_park_words_runtime(&s.caps, h, id))
+                .unwrap_or_default();
             // SAFETY: single-threaded access to the read-back slot.
             unsafe { *core::ptr::addr_of_mut!(CAP_REQUEST) = words };
             return COOP_RUN_CAP_PARK;
         }
         // #2557: the page's answer to a call it owes, or the run's next timer, wakes the run.
-        bytecode::CoopEvent::Idle { timer } if timer.is_some() || s.owes() => {
-            let timer = timer.map_or(-1, |ns| i64::try_from(ns).unwrap_or(i64::MAX));
+        temen_runtime::PumpStep::Idle { next_deadline_ns }
+            if next_deadline_ns.is_some() || s.owes() =>
+        {
+            let timer = next_deadline_ns.map_or(-1, |ns| i64::try_from(ns).unwrap_or(i64::MAX));
             // SAFETY: single-threaded access to the read-back slot.
             unsafe { *core::ptr::addr_of_mut!(IDLE_TIMER) = timer };
             return COOP_RUN_IDLE;
         }
-        // Nothing can wake the run: this driver feeds no input (#1122 route (a) is the bash coop
-        // session's driver, below). Fail closed rather than spin.
-        bytecode::CoopEvent::Idle { .. } => (Err(Trap::ThreadFault), COOP_RUN_TRAP),
+        // Nothing can wake the run: fail closed rather than spin.
+        temen_runtime::PumpStep::Idle { .. } => (
+            temen_runtime::RunOutput {
+                exit: temen_kernel::ContextExit::Trapped(temen_kernel::Trap::ThreadFault),
+                fuel_used: 0,
+                memory: None,
+                snapshot: None,
+                trap_backtrace: Vec::new(),
+                fault_addr: None,
+                notes: Vec::new(),
+                twin_traps: Vec::new(),
+            },
+            COOP_RUN_TRAP,
+        ),
     };
     // #816 item 4: a warm-coop eval ended — advance the warm session's heap high-water so the next
     // restore zeroes exactly what this eval dirtied: the brk it advanced plus any page it left
@@ -12069,32 +11648,47 @@ fn coop_pump(budget: Option<u64>) -> i32 {
         }
     }
     // The files the run ended with, for an embedder's file view after it closes the session.
-    let fs = temen_fs::vm_fs_image(&s.run.host_mut());
-    set_last_notes(s.run.host_mut().take_notes());
+    let fs = s.vm_fs.as_ref().map(|h| h.image()).unwrap_or_default();
+    set_last_notes(std::mem::take(&mut run_out.notes));
     // #1896: a nimony build's output is its personality's, and its memfs outlives the run for
     // `temen_nim_file` to read.
     let (stdout, stderr) = match s.nim.take() {
         Some(nim) => nimony::finish(nim),
-        None => {
-            let mut host = s.run.host_mut();
-            (host.take_stdout(), host.take_stderr())
+        None => match s.pb.as_ref() {
+            Some(pb) => (pb.take_stdout(), pb.take_stderr()),
+            None => (Vec::new(), Vec::new()),
+        },
+    };
+    let trap_for_reactor = match &run_out.exit {
+        temen_kernel::ContextExit::Trapped(t)
+            if !matches!(t, temen_kernel::Trap::Exit(_))
+                && !(matches!(t, temen_kernel::Trap::Killed)
+                    && s.pb.as_ref().and_then(|pb| pb.exit_code()).is_some()) =>
+        {
+            Some(*t)
         }
+        _ => None,
     };
     let mut out = PbOutcome {
         framebuffer: s.frame.lock().unwrap().take(),
-        ..PbOutcome::ended(Some(ran), stdout, stderr)
+        ..PbOutcome::from_runtime_ret(
+            s.entry_ret_ty,
+            run_out,
+            stdout,
+            stderr,
+            s.pb.as_ref().and_then(|pb| pb.exit_code()),
+        )
     };
     // A fault in emitted code left its address with the session (#2126).
     if matches!(out.trap, Some(Trap::MemoryFault)) {
         out.fault_addr = out.fault_addr.or(s.jit_fault);
     }
-    // #1414 S4-4: a reactor's frame has ended — the reactor takes back its window and powerbox, the
-    // latter with this frame's output already taken above.
+    // #1414 S4-4: a reactor's frame has ended — the reactor records the frame outcome.
     if s.reactor {
         // SAFETY: single-threaded wasm; a reactor whose frame is live is the open one (`set_reactor`
         // drops the frame with it).
         if let Some(r) = unsafe { (*core::ptr::addr_of_mut!(REACTOR)).as_mut() } {
-            r.end_frame(&mut s.run, out.trap.as_ref());
+            r.end_frame(trap_for_reactor.as_ref());
         }
     }
     s.value = out.publish();
@@ -12126,15 +11720,12 @@ pub extern "C" fn temen_coop_deliver_cap(id: u64, value: i64) -> i32 {
     let Some(s) = (unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() }) else {
         return 0;
     };
-    let request = s
-        .requests
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&id);
-    let Some(request) = request else {
+    let Some(hub) = s.hub.as_ref() else {
         return 0;
     };
-    request.completer.complete(value);
+    if !hub.provide_cap(id, value, Some(&s.run.waits())) {
+        return 0;
+    }
     // SAFETY: as above.
     unsafe { (*core::ptr::addr_of_mut!(CAP_REQUEST)).clear() };
     1
@@ -12149,8 +11740,8 @@ pub extern "C" fn temen_coop_idle_timer() -> i64 {
 }
 
 /// #2557: `ns` of the page's time has passed since the run went [`COOP_RUN_IDLE`]: the run's waits
-/// that time reaches time out at the next pump ([`bytecode::CoopRun::pass_time`]). Nothing with no
-/// session open.
+/// that time reaches time out at the next pump ([`temen_runtime::CoopPump::pass_time`]). Nothing
+/// with no session open.
 #[no_mangle]
 pub extern "C" fn temen_coop_pass_time(ns: u64) {
     // SAFETY: single-threaded access to the session statics.
@@ -12166,7 +11757,7 @@ pub extern "C" fn temen_coop_pass_time(ns: u64) {
 pub extern "C" fn temen_coop_read(addr: u64, len: usize) -> usize {
     // SAFETY: single-threaded access to the session statics and the read-back slot.
     let bytes = unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
-        .and_then(|s| s.run.read_window(addr, len).ok())
+        .and_then(|s| s.run.read_window(addr, len))
         .unwrap_or_default();
     let n = bytes.len();
     unsafe { stash(&mut *core::ptr::addr_of_mut!(WINDOW_READ), bytes) };
@@ -12190,7 +11781,7 @@ pub extern "C" fn temen_coop_fs_image() -> usize {
         if let Some(s) = (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() {
             stash(
                 &mut *core::ptr::addr_of_mut!(FS_IMAGE),
-                temen_fs::vm_fs_image(&s.run.host_mut()),
+                s.vm_fs.as_ref().map(|h| h.image()).unwrap_or_default(),
             );
         }
         (*core::ptr::addr_of!(FS_IMAGE)).1
@@ -12239,7 +11830,7 @@ pub extern "C" fn temen_coop_tierup_mem() -> i32 {
 #[no_mangle]
 pub extern "C" fn temen_coop_tierup_root() -> i32 {
     unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
-        .map_or(0, |s| i32::from(s.run.pending_env() < 0))
+        .map_or(0, |s| i32::from(s.run.is_active_root()))
 }
 
 /// #1896: the emitted wasm of program `module`, a leaf image or a granted module (`null` when the
@@ -12459,8 +12050,9 @@ pub extern "C" fn temen_coop_win_len() -> usize {
 pub extern "C" fn temen_coop_tierup_win_ptr() -> *const u8 {
     unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(core::ptr::null(), |s| {
         s.run
-            .pending_win()
-            .map_or_else(|| temen_coop_win_ptr(), |(ptr, _)| ptr)
+            .active_region()
+            .and_then(|r| r.raw_base())
+            .map_or_else(|| temen_coop_win_ptr(), |p| p as *const u8)
     })
 }
 
@@ -12470,8 +12062,8 @@ pub extern "C" fn temen_coop_tierup_win_ptr() -> *const u8 {
 pub extern "C" fn temen_coop_tierup_win_len() -> usize {
     unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(0, |s| {
         s.run
-            .pending_win()
-            .map_or_else(|| temen_coop_win_len(), |(_, len)| len as usize)
+            .active_region()
+            .map_or_else(|| temen_coop_win_len(), |r| r.len() as usize)
     })
 }
 
@@ -12498,7 +12090,7 @@ pub extern "C" fn temen_coop_deliver(rptr: *const i64, n: usize) {
 /// Deliver a trap from the emitted `f{func}` for the pending TIERUP. A bounce callback's staged trap
 /// (see [`temen_coop_call_interp`]) is delivered in preference, so a callback's `exit` ends the run as
 /// `STATUS_EXIT` exactly as the interpreted call would; otherwise `code` names it (see
-/// [`emitted_trap`]).
+/// [`emitted_kernel_trap`]).
 #[no_mangle]
 pub extern "C" fn temen_coop_deliver_trap(code: i32) {
     // SAFETY: single-threaded wasm; exclusive access to the session.
@@ -12506,7 +12098,7 @@ pub extern "C" fn temen_coop_deliver_trap(code: i32) {
         let t = s
             .pending_bounce_trap
             .take()
-            .unwrap_or_else(|| emitted_trap(code));
+            .unwrap_or_else(|| emitted_kernel_trap(code));
         s.run.deliver_tierup_trap(t);
     }
 }
@@ -12567,9 +12159,6 @@ pub extern "C" fn temen_coop_deliver_jit(rptr: *const i64, n: usize) {
     }
 }
 
-/// Deliver a trap from the emitted unit for the pending JIT_INVOKE (a bounce callback's staged trap in
-/// preference, so a callback's `exit` ends the run as `STATUS_EXIT` exactly as interpreted; otherwise
-/// `code` names it — see [`emitted_trap`]).
 /// #2126 — the faulting address of the `MemoryFault` emitted code is about to deliver (its guard
 /// stores it in the env cell at [`temen_wasmjit_fault_off`]; `-1` there means none). The driver calls
 /// this before [`temen_coop_deliver_trap`] / [`temen_coop_deliver_jit_trap`], so the run reports a
@@ -12579,12 +12168,18 @@ pub extern "C" fn temen_coop_deliver_jit(rptr: *const i64, n: usize) {
 pub extern "C" fn temen_coop_deliver_fault_addr(addr: i64) {
     // SAFETY: single-threaded wasm; exclusive access to the session.
     if let Some(s) = unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() } {
-        if addr >= 0 && s.jit_fault.is_none() {
-            s.jit_fault = Some(addr as u64);
+        if addr >= 0 {
+            if s.jit_fault.is_none() {
+                s.jit_fault = Some(addr as u64);
+            }
+            s.run.record_fault_addr(addr as u64);
         }
     }
 }
 
+/// Deliver a trap from the emitted unit for the pending JIT_INVOKE (a bounce callback's staged trap in
+/// preference, so a callback's `exit` ends the run as `STATUS_EXIT` exactly as interpreted; otherwise
+/// `code` names it — see [`emitted_kernel_trap`]).
 #[no_mangle]
 pub extern "C" fn temen_coop_deliver_jit_trap(code: i32) {
     // SAFETY: single-threaded wasm; exclusive access to the session.
@@ -12592,17 +12187,17 @@ pub extern "C" fn temen_coop_deliver_jit_trap(code: i32) {
         let t = s
             .pending_bounce_trap
             .take()
-            .unwrap_or_else(|| emitted_trap(code));
+            .unwrap_or_else(|| emitted_kernel_trap(code));
         s.run.deliver_jit_invoke_trap(t);
     }
 }
 
 /// The emitted tier-up region's cross-tier `env.call_interp(target, args_ptr)`: bounce into the
 /// interp-resident leaf `target` over the **tiering-up task's** window/powerbox (routed by
-/// [`CoopRun::bounce`]). `args_ptr` is the env scratch (i64 slots, args→results in place). Returns
-/// `0` on success, `1` on a callback trap (staged for [`temen_coop_deliver_trap`]), `2` when the call
-/// parked (#1896, a leaf whose host suspends): the host suspends the leaf's frames and runs on, and
-/// [`COOP_RUN_RESUME`] brings the call's results.
+/// [`temen_runtime::CoopPump::bounce`]). `args_ptr` is the env scratch (i64 slots, args→results in
+/// place). Returns `0` on success, `1` on a callback trap (staged for [`temen_coop_deliver_trap`]),
+/// `2` when the call parked (#1896, a leaf whose host suspends): the host suspends the leaf's frames
+/// and runs on, and [`COOP_RUN_RESUME`] brings the call's results.
 ///
 /// #1627: `spill_len` is how many words the emitted frames beneath this bounce have pushed — the
 /// driver reads the env cell's cursor and passes `(cursor - base) / 8` of [`temen_coop_spill_ptr`]'s
@@ -12681,7 +12276,8 @@ pub extern "C" fn temen_coop_spill_ptr() -> *mut u64 {
 #[no_mangle]
 pub extern "C" fn temen_coop_mapped_now() -> i64 {
     unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
-        .map_or(0, |s| s.run.window_scalar_extent() as i64)
+        .and_then(|s| s.run.window_scalar_extent())
+        .unwrap_or(0) as i64
 }
 
 // ---- #926 slice 2f: the B2 driver-table accessors — the set the JS host rebuilds its shared
@@ -12692,9 +12288,8 @@ pub extern "C" fn temen_coop_mapped_now() -> i64 {
 /// non-shimmable guest, which emits in local-table mode and never dispatches through the shared table.
 #[no_mangle]
 pub extern "C" fn temen_coop_table_log2() -> u32 {
-    // SAFETY: single-threaded wasm; read of the session's host.
-    unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() }
-        .map_or(0, |s| s.run.host_mut().jit_table_log2() as u32)
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }
+        .map_or(0, |s| s.run.jit_table_log2() as u32)
 }
 
 /// The guest program's function count — the dispatch table's **natural prefix** (`slot i < nfuncs`
@@ -12713,11 +12308,7 @@ pub extern "C" fn temen_coop_jit_wasm_by_handle_len(code: i32) -> usize {
     let Some(s) = (unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() }) else {
         return 0;
     };
-    let mut h = s.run.host_mut();
-    s.jit_wasm_by_handle = h
-        .resolve_jit_code(code)
-        .ok()
-        .and_then(|(cd, cu)| h.jit_unit_wasm_or_emit(cd, cu)); // #1301
+    s.jit_wasm_by_handle = s.run.jit_code_wasm(code);
     s.jit_wasm_by_handle.as_ref().map_or(0, |w| w.len())
 }
 
@@ -12757,9 +12348,10 @@ pub extern "C" fn temen_coop_jit_wasm_by_slot_len(slot: u32) -> usize {
     let Some(s) = (unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() }) else {
         return 0;
     };
-    let unit = s.run.slot_unit(slot);
-    let mut h = s.run.host_mut();
-    s.jit_wasm_by_handle = unit.and_then(|(cd, cu)| h.jit_unit_wasm_or_emit(cd, cu)); // #1301
+    s.jit_wasm_by_handle = s
+        .run
+        .slot_unit(slot)
+        .and_then(|(_, cu)| s.run.jit_unit_wasm(cu));
     s.jit_wasm_by_handle.as_ref().map_or(0, |w| w.len())
 }
 
@@ -12783,12 +12375,10 @@ pub extern "C" fn temen_coop_shim_wasm(slot: u32) -> usize {
         // #1339: resolve the occupant through the table's `(domain, unit)`, never the §22 code
         // handle — the guest's `release` right after `install` would otherwise leave an installed
         // interpreter-only unit with no shim, i.e. a null slot that traps the next emitted `call.dyn`.
-        s.run.slot_unit(slot).and_then(|(cd, cu)| {
-            s.run
-                .host_mut()
-                .jit_unit_funcs(cd, cu)
-                .and_then(|fs| fs.first().map(|f| (f.params.clone(), f.results.clone())))
-        })
+        s.run
+            .slot_unit(slot)
+            .and_then(|(_, cu)| s.run.jit_unit_sig(cu))
+            .map(|(p, r)| (p.into_vec(), r.into_vec()))
     };
     let Some((params, results)) = sig else {
         s.shim_wasm.clear();
@@ -12814,7 +12404,7 @@ pub extern "C" fn temen_coop_shim_ptr() -> *const u8 {
         .map_or(core::ptr::null(), |s| s.shim_wasm.as_ptr())
 }
 
-/// Close the open cooperative run, freeing its window. Idempotent. `CoopRun` owns everything it
+/// Close the open cooperative run, freeing its window. Idempotent. `CoopPump` owns everything it
 /// borrows (no leaked program), so dropping the session frees it all.
 #[no_mangle]
 pub extern "C" fn temen_coop_close() {
@@ -12925,7 +12515,7 @@ impl WindowHeader {
     /// The header of a window that grows to at most `maximum` bytes, with one context (the window's
     /// root task's: its other tasks interpret, #1414 ED-2), and a spill stack in it when `spill`.
     pub fn new(maximum: u64, spill: bool) -> WindowHeader {
-        let page = temen_interp::host_page_size();
+        let page = temen_mem::host_page_size();
         let table = maximum.min(WASM32_MAX).div_ceil(page).next_multiple_of(8);
         let spill = if spill { COOP_SPILL_BYTES as u64 } else { 0 };
         let (contexts, context0) = (1, HEADER_DESC_BYTES);
@@ -13111,36 +12701,35 @@ int main(void) {
         Some(link_program_multi(&[unit], &prog, "main").expect("link the heap unit"))
     }
 
-    /// How a run ended: its result, its stdout, the parks it surfaced, its tier-ups and resumes.
-    type Ran = (Result<Vec<Value>, Trap>, Vec<u8>, usize, usize, usize);
+    /// How a run ended: its exit, its stdout, the parks it surfaced, its tier-ups and resumes.
+    type Ran = (temen_kernel::ContextExit, Vec<u8>, usize, usize, usize);
 
-    fn run(m: &temen_ir::Module, leaf: Option<bytecode::LeafEmitter>) -> Ran {
-        let mut host = Host::new();
-        let requests = temen_interp::CapRequests::default();
+    fn run(m: &temen_ir::Module, leaf: Option<temen_runtime::LeafEmitter>) -> Ran {
+        let eng = temen_runtime::compile_bytecode(m).expect("in subset");
+        let hub = temen_runtime::DeclaredCapHub::new();
         let caps = vec!["ping".to_string()];
-        grant_onramp_caps(
-            &mut host,
-            m,
-            None,
-            Some((&caps, &requests)),
-            &Staged::default(),
-        )
-        .expect("the powerbox binds the program");
-        let tierup = leaf.map(|leaf| bytecode::TierUpConfig {
-            root: bytecode::ProgramEmit::default(),
-            leaf: Some(leaf),
-            modules: None,
-        });
+        let mut rt =
+            grant_onramp_caps_runtime(m, &eng, &[], None, Some((&caps, &hub)), &Staged::default())
+                .expect("the powerbox binds the program");
+        let tierup = leaf
+            .map(|leaf| temen_runtime::TierUpConfig {
+                root: temen_runtime::ProgramEmit::default(),
+                leaf: Some(leaf),
+                modules: None,
+            })
+            .unwrap_or_default();
         // 16 MiB: room for the libc's heap, and within the cap every platform backs flat.
-        let reserved = m.memory.expect("a window").size_log2.max(24);
+        let win_log2 = m.memory.expect("a window").size_log2;
+        let reserved = win_log2.max(24);
+        rt.cfg.limits.fuel = u64::MAX;
+        rt.cfg.reserved_size_log2 = Some(reserved);
+        rt.cfg.external_region = root_window(1u64 << win_log2);
         let mut run =
-            bytecode::CoopRun::new_reserved(m, 0, &[], u64::MAX, host, tierup, &[], reserved)
-                .expect("in subset")
-                .expect("starts");
+            temen_runtime::CoopPump::new_with_tierup(eng, 0, &[], rt.cfg, tierup).expect("starts");
         let (mut parks, mut tierups, mut resumes) = (0, 0, 0);
         let end = loop {
-            match run.run() {
-                bytecode::CoopEvent::TierUp { func, argv, .. } => {
+            match run.pump() {
+                temen_runtime::PumpStep::TierUp { func, argv, .. } => {
                     tierups += 1;
                     let mut io = argv.to_vec();
                     io.resize(io.len().max(1), 0);
@@ -13150,21 +12739,20 @@ int main(void) {
                         Err(t) => run.deliver_tierup_trap(t),
                     }
                 }
-                bytecode::CoopEvent::Resume { results } => {
+                temen_runtime::PumpStep::Resume { results } => {
                     resumes += 1;
                     run.deliver_tierup(&results);
                 }
-                bytecode::CoopEvent::CapPark { id } => {
+                temen_runtime::PumpStep::CapPark { id } => {
                     parks += 1;
-                    let req = requests.lock().unwrap().remove(&id).expect("filed");
-                    req.completer.complete(2 * req.args[0] + 1);
+                    let req = hub.get(id).expect("filed");
+                    assert!(hub.provide_cap(id, 2 * req.args[0] + 1, Some(&run.waits())));
                 }
-                bytecode::CoopEvent::Done(v) => break Ok(v),
-                bytecode::CoopEvent::Trapped(t) => break Err(t),
+                temen_runtime::PumpStep::Done(out) => break out.exit,
                 _ => panic!("unexpected coop event"),
             }
         };
-        let stdout = std::mem::take(&mut run.host_mut().stdout);
+        let stdout = rt.pb.take_stdout();
         (end, stdout, parks, tierups, resumes)
     }
 
@@ -13176,13 +12764,17 @@ int main(void) {
         };
         let (end, stdout, parks, tierups, resumes) = run(&m, None);
         // 1 + 3 + 5 + 7 + 9 = 25, returned from main.
-        assert_eq!(end, Ok(vec![Value::I32(25)]), "interpreted");
+        assert_eq!(
+            end,
+            temen_kernel::ContextExit::Returned(vec![25]),
+            "interpreted"
+        );
         assert_eq!(String::from_utf8_lossy(&stdout), "s 25\n");
         assert_eq!((parks, tierups, resumes), (5, 0, 0));
 
         let offers = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&offers);
-        let leaf: bytecode::LeafEmitter = Arc::new(move |o: &bytecode::LeafOffer| {
+        let leaf: temen_runtime::LeafEmitter = Arc::new(move |o: &temen_runtime::LeafOffer| {
             seen.lock().unwrap().push((o.module, o.parks));
             true
         });
