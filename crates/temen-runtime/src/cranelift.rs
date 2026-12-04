@@ -623,7 +623,7 @@ impl KernelBridge for CraneliftBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         os_threads.retain(|h| !h.is_finished());
-        os_threads.push(jh);
+        os_threads.push(crate::parallel::CarrierJoinHandle::Os(jh));
         Ok(handle)
     }
 

@@ -48,7 +48,7 @@ pub const MAX_GRANT_NAME: usize = 256;
 /// Sentinel handle in an op-17 spawn grant record that intentionally leaves an import (or trailing-`*`
 /// prefix) unbound (`VM_EMPTY`, #2219): satisfies strict manifest binding while leaving the slot empty
 /// so calling it traps `CapFault`.
-pub const GRANT_EMPTY: u32 = 0xC000_0000;
+pub use temen_ir::GRANT_EMPTY;
 
 /// Base ID for structurally interned guest interface types (D59: `0x1000_0000`).
 const IFACE_ID_BASE: u32 = cap_id::GUEST_IMPL_BASE;
@@ -486,13 +486,22 @@ pub struct Runtime {
     fork_transform: std::sync::OnceLock<crate::ForkTransformFn>,
     jit_wasm_emitter: std::sync::OnceLock<crate::JitWasmEmitter>,
     declared_caps: std::sync::OnceLock<Arc<crate::DeclaredCapHub>>,
+    parallel_platform: std::sync::OnceLock<crate::ParallelPlatform>,
+    parallel_tier: std::sync::OnceLock<crate::ParallelTier>,
+    workers: std::sync::OnceLock<usize>,
+    pump_signal: std::sync::OnceLock<Arc<crate::parallel::PumpSignal>>,
+    parallel_programs: Mutex<ParallelProgramTable>,
     /// Run-wide packed `(live_carriers: u32) << 32 | (untimed_blocked_carriers: u32)` for
     /// linearizable cross-domain parallel deadlock detection (#1639 / #3214 / #3223).
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) carrier_state: Arc<AtomicU64>,
     pub(crate) has_deadline: AtomicBool,
-    #[cfg(not(target_family = "wasm"))]
-    process_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    process_threads: Mutex<Vec<crate::parallel::CarrierJoinHandle>>,
+}
+
+#[derive(Default)]
+struct ParallelProgramTable {
+    by_digest: HashMap<[u8; 32], u32>,
+    emits: Vec<Option<Option<crate::ProgramEmit>>>,
 }
 
 static GLOBAL_REGION_ID: AtomicU64 = AtomicU64::new(1);
@@ -563,11 +572,121 @@ impl Runtime {
             fork_transform: std::sync::OnceLock::new(),
             jit_wasm_emitter: std::sync::OnceLock::new(),
             declared_caps: std::sync::OnceLock::new(),
+            parallel_platform: std::sync::OnceLock::new(),
+            parallel_tier: std::sync::OnceLock::new(),
+            workers: std::sync::OnceLock::new(),
+            pump_signal: std::sync::OnceLock::new(),
+            parallel_programs: Mutex::new(ParallelProgramTable::default()),
             carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
             has_deadline: AtomicBool::new(false),
-            #[cfg(not(target_family = "wasm"))]
             process_threads: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn set_parallel_platform(&self, p: crate::ParallelPlatform) {
+        let _ = self.parallel_platform.set(p);
+    }
+
+    pub(crate) fn set_parallel_tier(&self, tier: crate::ParallelTier) {
+        let _ = self.parallel_tier.set(tier);
+    }
+
+    pub(crate) fn parallel_tier(&self) -> Option<&crate::ParallelTier> {
+        self.parallel_tier.get()
+    }
+
+    pub(crate) fn set_workers(&self, n: usize) {
+        let _ = self.workers.set(n);
+    }
+
+    pub(crate) fn workers(&self) -> Option<usize> {
+        self.workers.get().copied()
+    }
+
+    pub(crate) fn set_pump_signal(&self, sig: Arc<crate::parallel::PumpSignal>) {
+        let _ = self.pump_signal.set(sig);
+    }
+
+    pub(crate) fn notify_pump(&self) {
+        if let Some(sig) = self.pump_signal.get() {
+            sig.notify();
+        }
+    }
+
+    /// Register `world`'s bytecode module in the runtime's parallel program table (`0` for root,
+    /// `>= 1` deduplicated by digest for children/execs).
+    pub(crate) fn register_parallel_program(
+        &self,
+        world: &DomainWorld,
+        is_root: bool,
+    ) -> Option<(u32, [u8; 32], Arc<temen_ir::Module>)> {
+        let img = world.image();
+        let code = match &img.engine {
+            Engine::Bytecode(c) => c,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(_) => return None,
+        };
+        let m = code.source_module.clone()?;
+        let digest = world
+            .module_digest
+            .unwrap_or_else(|| crate::durable::module_digest(&m));
+        let mut tbl = self
+            .parallel_programs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if is_root {
+            if tbl.emits.is_empty() {
+                tbl.emits.push(None);
+                tbl.by_digest.insert(digest, 0);
+            }
+            return Some((0, digest, m));
+        }
+        if let Some(&id) = tbl.by_digest.get(&digest) {
+            return Some((id, digest, m));
+        }
+        if tbl.emits.is_empty() {
+            tbl.emits.push(None);
+        }
+        let id = tbl.emits.len() as u32;
+        tbl.emits.push(None);
+        tbl.by_digest.insert(digest, id);
+        Some((id, digest, m))
+    }
+
+    /// Query (and cache by program index) the [`crate::ProgramEmit`] for granted module `mod_id`.
+    pub(crate) fn parallel_module_emit(
+        &self,
+        mod_id: u32,
+        digest: [u8; 32],
+        m: &temen_ir::Module,
+    ) -> Option<crate::ProgramEmit> {
+        let tier = self.parallel_tier()?;
+        if mod_id == 0 {
+            return (!tier.config.root.is_empty()).then(|| tier.config.root.clone());
+        }
+        {
+            let tbl = self
+                .parallel_programs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(Some(cached)) = tbl.emits.get(mod_id as usize) {
+                return cached.clone();
+            }
+        }
+        let emitter = tier.config.modules.as_ref()?;
+        let offered = emitter(&crate::ModuleOffer {
+            module: mod_id,
+            image: m,
+            digest,
+        });
+        let mut tbl = self
+            .parallel_programs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = tbl.emits.get_mut(mod_id as usize) {
+            return slot.get_or_insert(offered).clone();
+        }
+        offered
     }
 
     pub(crate) fn set_child_window(&self, f: crate::ChildWindowFactory) {
@@ -614,7 +733,6 @@ impl Runtime {
 
     /// Settle a cross-domain parallel deadlock by finishing every live domain in this runtime
     /// with `Trap::ThreadFault` (waking every blocked carrier across root, children, and daemons).
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn abort_all_domains_deadlock(&self) {
         let mut live: Vec<Arc<DomainWorld>> = {
             let map = self.worlds.lock().unwrap_or_else(|e| e.into_inner());
@@ -724,12 +842,63 @@ impl Runtime {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn push_process_thread(&self, jh: std::thread::JoinHandle<()>) {
+    pub(crate) fn push_process_thread(&self, jh: crate::parallel::CarrierJoinHandle) {
         self.process_threads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(jh);
+    }
+
+    /// Spawn a parallel carrier thread through [`ParallelPlatform`] if installed, otherwise via
+    /// OS `std::thread::spawn` on native targets.
+    pub(crate) fn spawn_carrier(
+        &self,
+        window: Option<u32>,
+        f: impl FnOnce() + Send + 'static,
+    ) -> Result<crate::parallel::CarrierJoinHandle, ()> {
+        if let Some(p) = self.parallel_platform.get() {
+            let pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let guard = crate::parallel::FlagJoinGuard::new(Arc::clone(&pair));
+            let start: crate::parallel::ThreadStart = Box::new(move || {
+                let _guard = guard;
+                f();
+            });
+            (p.spawn)(start, window)?;
+            return Ok(crate::parallel::CarrierJoinHandle::Flag(pair));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            std::thread::Builder::new()
+                .spawn(f)
+                .map(crate::parallel::CarrierJoinHandle::Os)
+                .map_err(|_| ())
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (window, f);
+            Err(())
+        }
+    }
+
+    /// Wait on `slot` with `timeout`, using [`ParallelPlatform::now_ns`] when configured so
+    /// `wasm32 + atomics` never calls `std::time::Instant::now()`.
+    pub(crate) fn wait_slot_timeout(
+        &self,
+        slot: &temen_kernel::WaitSlot,
+        timeout: std::time::Duration,
+    ) -> Option<WakeReason> {
+        if let Some(p) = self.parallel_platform.get() {
+            return slot.wait_timeout_blocking_with_clock(timeout, p.now_ns);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            slot.wait_timeout_blocking(timeout)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = timeout;
+            slot.poll()
+        }
     }
 
     /// Terminate any remaining live domains in this runtime (called on root exit so orphaned
@@ -747,7 +916,36 @@ impl Runtime {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    /// Non-blocking stop of every live domain with `Trap::OutOfFuel` (for `RunDoor::stop` on the
+    /// browser main thread). Returns `false` if any internal lock was contended (caller retries).
+    pub(crate) fn try_stop_all_domains(&self) -> bool {
+        let mut all_done = true;
+        let live_doms: Option<Vec<Arc<Domain>>> = match self.domains.try_lock() {
+            Ok(map) => Some(map.values().filter_map(Weak::upgrade).collect()),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                Some(p.into_inner().values().filter_map(Weak::upgrade).collect())
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                all_done = false;
+                None
+            }
+        };
+        if let Some(doms) = live_doms {
+            for dom in doms {
+                if dom
+                    .try_record_terminal(ContextExit::Trapped(Trap::OutOfFuel))
+                    .is_none()
+                {
+                    all_done = false;
+                }
+            }
+        }
+        if !self.waits.try_wake_all(WakeReason::Revoked) {
+            all_done = false;
+        }
+        all_done
+    }
+
     pub(crate) fn join_process_threads(&self) {
         loop {
             let handles: Vec<_> = {
@@ -763,7 +961,7 @@ impl Runtime {
             };
             let mut joined_any = !handles.is_empty();
             for h in handles {
-                let _ = h.join();
+                h.join();
             }
             for w in worlds {
                 if w.join_all_os_threads_nonempty() {
@@ -776,9 +974,6 @@ impl Runtime {
             }
         }
     }
-
-    #[cfg(target_family = "wasm")]
-    pub(crate) fn join_process_threads(&self) {}
 
     pub fn alloc_domain_id(&self) -> DomainId {
         DomainId(self.next_domain.fetch_add(1, Ordering::Relaxed))
@@ -987,108 +1182,115 @@ impl Powerbox {
 
     /// Unified manifest import binder supporting optional per-slot [`ImportSlotRule`] overrides
     /// alongside automatic named offer, grouped `HostVtable`, canonical §3e stream/exit/clock,
-    /// `AddressSpace`, and §22 `Jit` binding (Invariant 15).
-    pub fn bind_imports_with_rules(
+    /// Check and bind a single import `im` against this powerbox, returning `Ok(Some(binding))`
+    /// when bound, `Ok(None)` when unbound, or `Err(())` when an explicit `Template` rule rejects
+    /// a non-rebindable import or the import's type index is malformed.
+    fn resolve_import_slot(
         &mut self,
-        engine: &Engine,
+        i: usize,
+        im: &Import,
+        types: &[TypeEntry],
         rules: &[Option<ImportSlotRule>],
-    ) -> Result<(), String> {
-        let imports = engine.imports();
-        self.import_bindings = vec![None; imports.len()];
-        self.import_templates = vec![None; imports.len()];
-        for (i, im) in imports.iter().enumerate() {
-            // 0. Explicit per-slot rule (from custom `Imports` registry).
-            if let Some(Some(rule)) = rules.get(i) {
-                match rule {
-                    ImportSlotRule::Template { type_id, op } => {
-                        if im.mode != ImportMode::Rebindable {
-                            return Err(im.name.clone());
-                        }
-                        self.import_templates[i] = Some((*type_id, *op));
-                        continue;
+    ) -> Result<Option<(i32, Vec<u32>)>, ()> {
+        // 0. Explicit per-slot rule (from custom `Imports` registry).
+        if let Some(Some(rule)) = rules.get(i) {
+            match rule {
+                ImportSlotRule::Template { type_id, op } => {
+                    if im.mode != ImportMode::Rebindable {
+                        return Err(());
                     }
-                    ImportSlotRule::NamedOp { grant_name, op } => {
-                        if let Some(&h) = self.names.get(grant_name) {
-                            if let Some((_, entry)) = self.caps.get_live(h) {
-                                self.import_bindings[i] = Some((h, vec![*op]));
-                                if im.mode == ImportMode::Rebindable {
-                                    self.import_templates[i] = Some((entry.type_id, *op));
-                                }
-                                continue;
+                    self.import_templates[i] = Some((*type_id, *op));
+                    return Ok(None);
+                }
+                ImportSlotRule::NamedOp { grant_name, op } => {
+                    if let Some(&h) = self.names.get(grant_name) {
+                        if let Some((_, entry)) = self.caps.get_live(h) {
+                            if im.mode == ImportMode::Rebindable {
+                                self.import_templates[i] = Some((entry.type_id, *op));
                             }
+                            return Ok(Some((h, vec![*op])));
                         }
-                        if im.mode == ImportMode::Required {
-                            return Err(im.name.clone());
-                        }
-                        continue;
                     }
+                    return Ok(None);
                 }
             }
+        }
 
-            let Some(req_ops) = engine.import_named_ops(i as u32) else {
-                return Err(im.name.clone());
-            };
-            // 1. Direct named offer or grouped `HostVtable` match (`names[im.name]`), or flat
-            //    single-op `Host` seam (`vm_fs`, DAP `hostCaps`) bound at base op 0.
-            let mut bound = self.names.get(&im.name).copied().and_then(|h| {
-                let (_, entry) = self.caps.get_live(h)?;
-                if let Some(remap) = entry_covers_ops(entry, &req_ops) {
-                    return Some((h, remap));
-                }
-                if req_ops.len() == 1
-                    && matches!(
-                        entry.kind,
-                        CapKind::Host { vtable: None, .. }
-                            if !matches!(
-                                entry.type_id,
-                                cap_id::STREAM | cap_id::EXIT | cap_id::CLOCK
-                            )
-                    )
+        let req_ops = import_named_ops_from_types(im, types).ok_or(())?;
+        // 1. Direct named offer or grouped `HostVtable` match (`names[im.name]`), or flat
+        //    single-op `Host` seam (`vm_fs`, DAP `hostCaps`) bound at base op 0.
+        let mut bound = self.names.get(&im.name).copied().and_then(|h| {
+            let (_, entry) = self.caps.get_live(h)?;
+            if let Some(remap) = entry_covers_ops(entry, &req_ops) {
+                return Some((h, remap));
+            }
+            if req_ops.len() == 1
+                && matches!(
+                    entry.kind,
+                    CapKind::Host { vtable: None, .. }
+                        if !matches!(
+                            entry.type_id,
+                            cap_id::STREAM | cap_id::EXIT | cap_id::CLOCK
+                        )
+                )
+            {
+                return Some((h, vec![0]));
+            }
+            None
+        });
+        // 2. Host vtable match (e.g. `temen-posix`'s `__px_*` op vtable on `HOST_PROC`).
+        if bound.is_none() && req_ops.len() == 1 {
+            let (ref req_name, ref req_sig) = req_ops[0];
+            for (h, entry) in self.caps.iter_live() {
+                if let CapKind::Host {
+                    vtable: Some(ref vt),
+                    ..
+                } = entry.kind
                 {
-                    return Some((h, vec![0]));
-                }
-                None
-            });
-            // 2. Host vtable match (e.g. `temen-posix`'s `__px_*` op vtable on `HOST_PROC`).
-            if bound.is_none() && req_ops.len() == 1 {
-                let (ref req_name, ref req_sig) = req_ops[0];
-                for (h, entry) in self.caps.iter_live() {
-                    if let CapKind::Host {
-                        vtable: Some(ref vt),
-                        ..
-                    } = entry.kind
+                    if let Some(op_idx) =
+                        vt.0.iter()
+                            .zip(vt.1.iter())
+                            .position(|(n, s)| n == req_name && s == req_sig)
                     {
-                        if let Some(op_idx) =
-                            vt.0.iter()
-                                .zip(vt.1.iter())
-                                .position(|(n, s)| n == req_name && s == req_sig)
-                        {
-                            bound = Some((h, vec![op_idx as u32]));
-                            break;
-                        }
+                        bound = Some((h, vec![op_idx as u32]));
+                        break;
                     }
                 }
             }
-            // 3. Canonical §3e / §13 / §22 fixed powerbox names via the single canonical resolver
-            //    (`temen_ir::default_cap_resolver`, Invariant 15) plus explicit `stdout`/`stdin`/`clock`.
-            if bound.is_none() {
-                let resolved =
-                    temen_ir::default_cap_resolver(&im.name).or(match im.name.as_str() {
-                        "stdout" => Some(temen_ir::ResolvedCap {
-                            type_id: cap_id::STREAM,
-                            op: 1,
-                        }),
-                        "stdin" => Some(temen_ir::ResolvedCap {
-                            type_id: cap_id::STREAM,
-                            op: 0,
-                        }),
-                        "clock" | "clock_now" => Some(temen_ir::ResolvedCap {
-                            type_id: cap_id::CLOCK,
-                            op: 0,
-                        }),
-                        _ => None,
-                    });
-                if let Some(rc) = resolved {
+        }
+        // 3. Canonical §3e / §13 / §22 fixed powerbox names via the single canonical resolver
+        //    (`temen_ir::default_cap_resolver`, Invariant 15) plus explicit `stdout`/`stdin`/`clock`.
+        if bound.is_none() {
+            let resolved = temen_ir::default_cap_resolver(&im.name).or(match im.name.as_str() {
+                "stdout" => Some(temen_ir::ResolvedCap {
+                    type_id: cap_id::STREAM,
+                    op: 1,
+                }),
+                "stdin" => Some(temen_ir::ResolvedCap {
+                    type_id: cap_id::STREAM,
+                    op: 0,
+                }),
+                "clock" | "clock_now" => Some(temen_ir::ResolvedCap {
+                    type_id: cap_id::CLOCK,
+                    op: 0,
+                }),
+                _ => None,
+            });
+            if let Some(rc) = resolved {
+                // #1524: flat function-symbol imports whose arity disagrees with the pinned
+                // built-in op (e.g. C-ABI functions carrying a leading data-SP parameter) must
+                // not bind to the capability.
+                let shape_ok = match (im.shape, canonical_op_arity(rc.type_id, rc.op)) {
+                    (temen_ir::ImportShape::Func(t), Some((exp_p, exp_r))) => {
+                        matches!(
+                            types.get(t as usize),
+                            Some(TypeEntry::Func(ft))
+                                if ft.params.len() == exp_p && ft.results.len() == exp_r
+                        )
+                    }
+                    _ => true,
+                };
+                if shape_ok {
                     let h_opt = match rc.type_id {
                         cap_id::STREAM => {
                             let target = if im.name == "stderr" {
@@ -1130,13 +1332,55 @@ impl Powerbox {
                     }
                 }
             }
-            if let Some(b) = bound {
-                self.import_bindings[i] = Some(b);
-            } else if im.mode == ImportMode::Required && !self.empty_grant_covers(&im.name) {
-                return Err(im.name.clone());
+        }
+        Ok(bound)
+    }
+
+    /// `AddressSpace`, and §22 `Jit` binding (Invariant 15).
+    pub fn bind_imports_with_rules(
+        &mut self,
+        engine: &Engine,
+        rules: &[Option<ImportSlotRule>],
+    ) -> Result<(), String> {
+        let imports = engine.imports();
+        let types = engine.types();
+        self.import_bindings = vec![None; imports.len()];
+        self.import_templates = vec![None; imports.len()];
+        for (i, im) in imports.iter().enumerate() {
+            match self.resolve_import_slot(i, im, types, rules) {
+                Ok(Some(b)) => {
+                    self.import_bindings[i] = Some(b);
+                }
+                Ok(None) => {
+                    if im.mode == ImportMode::Required
+                        && self.import_templates[i].is_none()
+                        && !self.empty_grant_covers(&im.name)
+                    {
+                        return Err(im.name.clone());
+                    }
+                }
+                Err(()) => return Err(im.name.clone()),
             }
         }
         Ok(())
+    }
+
+    /// Non-short-circuiting import probe over raw IR `(imports, types)` sharing the single
+    /// [`Self::resolve_import_slot`] binder (Invariant 15): returns `true` for each import that
+    /// this powerbox binds.
+    pub fn probe_imports(
+        &mut self,
+        imports: &[Import],
+        types: &[TypeEntry],
+        rules: &[Option<ImportSlotRule>],
+    ) -> Vec<bool> {
+        self.import_bindings = vec![None; imports.len()];
+        self.import_templates = vec![None; imports.len()];
+        imports
+            .iter()
+            .enumerate()
+            .map(|(i, im)| matches!(self.resolve_import_slot(i, im, types, rules), Ok(Some(_))))
+            .collect()
     }
 
     /// Clone capability grants and import bindings for a `fork()` twin (child starts with empty
@@ -1233,6 +1477,48 @@ fn entry_covers_ops(entry: &CapEntry, req_ops: &[(String, FuncType)]) -> Option<
         return coverage_remap(req_ops, &prov_ops);
     }
     None
+}
+
+/// Pinned `(params, results)` arity of pre-seeded built-in capability ops (`#1524`).
+fn canonical_op_arity(type_id: u32, op: u32) -> Option<(usize, usize)> {
+    match (type_id, op) {
+        (cap_id::STREAM, 0 | 1) => Some((2, 1)),
+        (cap_id::STREAM, 2) => Some((0, 0)),
+        (cap_id::EXIT, 0) => Some((1, 0)),
+        _ => None,
+    }
+}
+
+fn interface_named_ops_from_types(
+    types: &[TypeEntry],
+    ty_idx: u32,
+) -> Option<Vec<(String, FuncType)>> {
+    match types.get(ty_idx as usize)? {
+        TypeEntry::Interface(iface) => {
+            let mut out = Vec::with_capacity(iface.len());
+            for op in iface {
+                match types.get(op.ty as usize)? {
+                    TypeEntry::Func(ft) => out.push((op.name.clone(), ft.clone())),
+                    TypeEntry::Interface(_) => return None,
+                }
+            }
+            Some(out)
+        }
+        TypeEntry::Func(_) => None,
+    }
+}
+
+fn import_named_ops_from_types(
+    im: &Import,
+    types: &[TypeEntry],
+) -> Option<Vec<(String, FuncType)>> {
+    match im.shape {
+        ImportShape::Func(t) => match types.get(t as usize)? {
+            TypeEntry::Func(ft) => Some(vec![(im.name.clone(), ft.clone())]),
+            TypeEntry::Interface(_) => None,
+        },
+        ImportShape::Interface(t) => interface_named_ops_from_types(types, t),
+    }
 }
 
 // ---- Engine metadata helpers (uniform across Bytecode and Cranelift) ---------------------------
@@ -1335,32 +1621,13 @@ impl Engine {
 
     /// Resolve `TypeEntry::Interface(ty_idx)` into its `(name, FuncType)` op list.
     pub fn interface_named_ops(&self, ty_idx: u32) -> Option<Vec<(String, FuncType)>> {
-        let types = self.types();
-        match types.get(ty_idx as usize)? {
-            TypeEntry::Interface(iface) => {
-                let mut out = Vec::with_capacity(iface.len());
-                for op in iface {
-                    match types.get(op.ty as usize)? {
-                        TypeEntry::Func(ft) => out.push((op.name.clone(), ft.clone())),
-                        TypeEntry::Interface(_) => return None,
-                    }
-                }
-                Some(out)
-            }
-            TypeEntry::Func(_) => None,
-        }
+        interface_named_ops_from_types(self.types(), ty_idx)
     }
 
     /// Resolve declared `imports[import_idx]` into its required `(name, FuncType)` op list.
     pub fn import_named_ops(&self, import_idx: u32) -> Option<Vec<(String, FuncType)>> {
         let im = self.imports().get(import_idx as usize)?;
-        match im.shape {
-            ImportShape::Func(t) => match self.types().get(t as usize)? {
-                TypeEntry::Func(ft) => Some(vec![(im.name.clone(), ft.clone())]),
-                TypeEntry::Interface(_) => None,
-            },
-            ImportShape::Interface(t) => self.interface_named_ops(t),
-        }
+        import_named_ops_from_types(im, self.types())
     }
 
     /// Compile `module` using the same backend flavor as `self` (used by `ModuleLoader.from_bytes`).
@@ -2360,11 +2627,23 @@ fn dispatch_self(
             let cap = world.budgets.lanes_cap(world.domain.budget);
             let workers: u32 = match world.runtime.mode {
                 RunMode::Cooperative => 1,
-                #[cfg(not(target_family = "wasm"))]
-                RunMode::Parallel => std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .clamp(1, 32) as u32,
+                RunMode::Parallel => {
+                    if let Some(n) = world.runtime.workers() {
+                        n.clamp(1, 32) as u32
+                    } else {
+                        #[cfg(not(target_family = "wasm"))]
+                        {
+                            std::thread::available_parallelism()
+                                .map(|n| n.get())
+                                .unwrap_or(1)
+                                .clamp(1, 32) as u32
+                        }
+                        #[cfg(target_family = "wasm")]
+                        {
+                            1
+                        }
+                    }
+                }
             };
             CapOutcome::Ready(vec![i64::from(cap.min(workers))])
         }
@@ -5277,7 +5556,6 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
     }
     let needs_lane = match parent.runtime.mode {
         RunMode::Cooperative => false,
-        #[cfg(not(target_family = "wasm"))]
         RunMode::Parallel => true,
     };
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -5388,7 +5666,6 @@ fn clone_bytecode_domain_inner(
     }
     let needs_lane = match parent.runtime.mode {
         RunMode::Cooperative => false,
-        #[cfg(not(target_family = "wasm"))]
         RunMode::Parallel => true,
     };
     let lane_guard = if needs_lane {
@@ -5687,6 +5964,8 @@ pub(crate) fn execute_fork_cranelift(
             parent_tls,
         );
     });
-    parent.runtime.push_process_thread(jh);
+    parent
+        .runtime
+        .push_process_thread(crate::parallel::CarrierJoinHandle::Os(jh));
     i64::from(pid)
 }

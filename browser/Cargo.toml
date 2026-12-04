@@ -47,10 +47,9 @@ path = "src/nimbuild.rs"
 [features]
 # Opt-in per-function call profiler (tier-up break-even measurement) — surfaces `temen_callprof_*`
 # and enables the interp's counter. Never in a shipped build; a measurement cdylib only.
-callprof = ["temen-interp/callprof"]
+callprof = ["temen-runtime/callprof"]
 
 [dependencies]
-temen-interp = { path = "../crates/temen-interp" }
 temen-kernel = { path = "../crates/temen-kernel" }
 # Stage 2e (#3204): unified runtime (bytecode engine + kernel scheduler, wasm32/wasm64-clean,
 # `#![forbid(unsafe_code)]`, Cranelift disabled via `default-features = false`).
@@ -87,16 +86,15 @@ temen-durable = { path = "../crates/temen-durable" }
 temen-gpu = { path = "../crates/temen-gpu" }
 # The §12 durable-snapshot artifact codec — the freeze/thaw persistence path for the browser
 # "persist a grown durable guest across a reload" consumer (#816 Slice C, `temen_durable_freeze` /
-# `temen_durable_thaw_resume`). Tooling-tier, +0-TCB; deps `temen-encode`/`temen-ir`/`temen-interp`
-# (all already here and wasm-clean).
+# `temen_durable_thaw_resume`). Tooling-tier, +0-TCB; wasm-clean.
 temen-snapshot = { path = "../crates/temen-snapshot" }
 # The wasm-JIT emitter (browser wasm-JIT tier, slice 1). Pure (only `temen-ir`); its output is
 # compiled + run by the JS host against this cdylib's own linear memory — see `temen_wasmjit_compile`.
 temen-wasm-jit = { path = "../crates/temen-wasm-jit" }
-# The POSIX personality (POSIX.md) — a `HostFn` provider implementing the libc/memfs surface a
-# fork-less shell links against, plus a §7 import-name resolver. Deps only `temen-ir` + `temen-interp`
-# (both already here and wasm-clean), so the on-ramp posix entry (`onramp_posix_exec`) compiles into
-# the wasm cdylib. This is what lets the real `temen-posix` shell run in the playground (STAGE1.md).
+# The POSIX personality (POSIX.md) — a `CapHandler` provider implementing the libc/memfs surface a
+# fork-less shell links against, plus a §7 import-name resolver. Wasm-clean, so the on-ramp posix
+# entry (`onramp_posix_exec`) compiles into the wasm cdylib. This is what lets the real
+# `temen-posix` shell run in the playground (STAGE1.md).
 temen-posix = { path = "../crates/temen-posix" }
 
 [profile.release]

@@ -127,6 +127,27 @@ impl WaitSlot {
         true
     }
 
+    /// Non-blocking twin of [`Self::wake`] for callers that must never block on a mutex (e.g. a
+    /// browser main thread calling `RunDoor::stop()`). Returns `None` if the slot lock is busy,
+    /// or `Some(woke)` once updated.
+    #[cfg(not(loom))]
+    pub fn try_wake(&self, reason: WakeReason) -> Option<bool> {
+        let mut g = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        if g.reason.is_some() {
+            return Some(false);
+        }
+        g.reason = Some(reason);
+        if let Some(counter) = g.untimed_carrier.take() {
+            counter.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.cv.notify_one();
+        Some(true)
+    }
+
     /// Attach an untimed blocking carrier counter to this slot if not yet woken.
     /// Returns `Some(new_value)` — the exact atomic post-increment `u64` value (so callers may
     /// pack `(live_carriers << 32) | blocked_carriers` in one `AtomicU64` and observe a
@@ -181,6 +202,37 @@ impl WaitSlot {
                 return None;
             }
             let (ng, timed_out) = crate::sync::wait_timeout_unpoisoned(&self.cv, g, deadline - now);
+            g = ng;
+            if let Some(r) = g.reason {
+                return Some(r);
+            }
+            if timed_out {
+                return None;
+            }
+        }
+    }
+
+    /// Like [`Self::wait_timeout_blocking`], reading monotonic nanoseconds from `now_ns` instead of
+    /// `std::time::Instant::now()` (which panics on `wasm32`).
+    #[cfg(not(loom))]
+    pub fn wait_timeout_blocking_with_clock(
+        &self,
+        timeout: std::time::Duration,
+        now_ns: fn() -> u64,
+    ) -> Option<WakeReason> {
+        let dur_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        let deadline = now_ns().saturating_add(dur_ns);
+        let mut g = lock_unpoisoned(&self.state);
+        loop {
+            if let Some(r) = g.reason {
+                return Some(r);
+            }
+            let now = now_ns();
+            if now >= deadline {
+                return None;
+            }
+            let rem = std::time::Duration::from_nanos(deadline - now);
+            let (ng, timed_out) = crate::sync::wait_timeout_unpoisoned(&self.cv, g, rem);
             g = ng;
             if let Some(r) = g.reason {
                 return Some(r);
@@ -686,6 +738,52 @@ impl WaitIndex {
             }
         }
         self.deliver_wakes(woken, reason)
+    }
+
+    /// Non-blocking wake of every queued waiter across all domains (for a browser main thread
+    /// calling `RunDoor::stop()`, which cannot block on any mutex). Returns `true` once every
+    /// queued waiter has been woken, or `false` if any lock was busy (caller retries).
+    #[cfg(not(loom))]
+    pub fn try_wake_all(&self, reason: WakeReason) -> bool {
+        let mut st = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        let mut all_done = true;
+        let mut callbacks: Vec<WaiterSpec> = Vec::new();
+        let mut empty_keys = Vec::new();
+        for (&key, q) in st.queues.iter_mut() {
+            let mut i = 0;
+            while i < q.len() {
+                match q[i].slot.try_wake(reason) {
+                    Some(woken) => {
+                        let entry = q.remove(i).unwrap();
+                        self.stripes.leave(&key);
+                        if woken {
+                            callbacks.push(entry.spec);
+                        }
+                    }
+                    None => {
+                        all_done = false;
+                        i += 1;
+                    }
+                }
+            }
+            if q.is_empty() {
+                empty_keys.push(key);
+            }
+        }
+        for k in empty_keys {
+            st.queues.remove(&k);
+        }
+        drop(st);
+        if let Some(cb) = &self.on_wake {
+            for spec in callbacks {
+                cb(spec, reason);
+            }
+        }
+        all_done
     }
 
     fn deliver_wakes(&self, woken: Vec<WaiterEntry>, reason: WakeReason) -> u32 {

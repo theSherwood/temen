@@ -1051,7 +1051,7 @@ fn the_split_form_records_and_seeks_like_the_self_driving_one() {
 /// A reactor over `vm_fs` (#1697): `_start` writes "hi" to a scratch file and rewinds it; each `tick`
 /// reads one byte and writes it to stdout.
 fn vm_fs_reactor() -> temen_ir::Module {
-    let stdout = temen_interp::Host::new().grant_powerbox_prefix(1 << 16)[0];
+    let stdout = temen_ir::handles::pack(0, 1);
     let src = format!(
         r#"memory 16
 import 0 "vm_fs" (i64, i64, i64, i64, i64) -> (i64)

@@ -31,3 +31,41 @@ pub use vm::{
     step, step_one, step_one_with_table, step_with_table, BackedPage, BytecodeFnTable, ExecState,
     MemView, StepConfig,
 };
+
+#[cfg(feature = "callprof")]
+pub(crate) mod callprof {
+    use std::sync::Mutex;
+
+    static COUNTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    pub fn reset(n: usize) {
+        let mut g = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        g.clear();
+        g.resize(n, 0);
+    }
+
+    #[inline]
+    pub fn hit(func: u32) {
+        if let Ok(mut g) = COUNTS.lock() {
+            if let Some(slot) = g.get_mut(func as usize) {
+                *slot = slot.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn snapshot() -> Vec<u64> {
+        COUNTS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Arm the per-function call profiler with a zeroed `n`-function histogram (opt-in `callprof`).
+#[cfg(feature = "callprof")]
+pub fn callprof_reset(n: usize) {
+    callprof::reset(n);
+}
+
+/// Snapshot per-function call counts since the last [`callprof_reset`].
+#[cfg(feature = "callprof")]
+pub fn callprof_snapshot() -> Vec<u64> {
+    callprof::snapshot()
+}

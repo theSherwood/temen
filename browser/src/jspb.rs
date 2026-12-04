@@ -24,11 +24,6 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-use temen_interp::{
-    put_results, CapState, ForkedProc, GuestMem, Host, HostProcFork, HostProcGrant, ProcHandler,
-    UnlockedHostProc,
-};
 
 use crate::stash;
 
@@ -57,47 +52,8 @@ thread_local! {
     static SCRATCH: Cell<(*mut u8, usize)> = const { Cell::new((core::ptr::null_mut(), 0)) };
 }
 
-/// Grant `host` one capability per name in `names`, each served by the page's `js_cap_call` with its
-/// slot, the name's index: the guest reaches the right JS function purely by which handle it
-/// dispatches through (object-capability, not by name). Each is registered under its name. Returns
-/// the `(name, handle)` seams for [`Host::bind_powerbox_manifest`]. Every on-ramp open grants the JS
-/// capabilities the embedder staged for it through this (#2579).
-///
-/// Forkable (#1718): the JS function's state lives in JS, so a §14 child or `fork()` twin the
-/// capability is re-granted to calls the same function, with its own window. Nothing here
-/// serializes that state, so a run holding one cannot freeze (#1699).
-///
-/// Unlocked (#2645): the handler keeps nothing in the host, so where a domain's tasks share it under
-/// a lock a call that waits on JS (on the page, or in a Worker) holds back no other task's host call.
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-pub(crate) fn grant_js_caps(host: &mut Host, names: &[String]) -> Vec<(String, i32)> {
-    names
-        .iter()
-        .enumerate()
-        .map(|(slot, name)| {
-            let call: UnlockedHostProc = Arc::new(move |op, args, out, mem| {
-                put_results(out, &[dispatch(slot as u32, op, args, mem)])
-            });
-            let twin = Arc::clone(&call);
-            let fork: HostProcFork = Arc::new(move |_pid| {
-                Some(ForkedProc::shared(
-                    ProcHandler::Unlocked(Arc::clone(&twin)),
-                    CapState::Uncaptured,
-                ))
-            });
-            let handle = host.grant_host_proc(
-                HostProcGrant::new(ProcHandler::Unlocked(call), CapState::Uncaptured)
-                    .forkable(fork),
-            );
-            // §7 F7/F9: the name is also the label, so a guest can `self.resolve` / `self.label` it.
-            host.register_cap_name(name, handle);
-            (name.clone(), handle)
-        })
-        .collect()
-}
-
 /// Grant `names` onto `temen-runtime`'s `CapRouter` and `initial_grants` (each routed by its
-/// `inner_handle = JS_CAP_HANDLE_BASE + slot`, matching [`grant_js_caps`]).
+/// `inner_handle = JS_CAP_HANDLE_BASE + slot`).
 pub(crate) const JS_CAP_HANDLE_BASE: i32 = 10_000;
 
 struct JsCapHandler;
@@ -146,18 +102,12 @@ pub(crate) fn grant_js_caps_runtime(
 
 // ---- the calling guest's window, as seen from JS ----------------------------------------------
 
-enum JsMemPtr {
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-    Interp(*mut dyn GuestMem),
-    Kernel(*const dyn temen_kernel::GuestMem),
-}
-
 /// An opaque handle to the calling guest's window, live only for the duration of one capability
 /// call. Reachable only through [`temen_jspb_read`] / [`temen_jspb_write`], each bounds-checked
 /// against the window and fail-closed — the raw window pointer never crosses to JS. (The C ABI's
 /// `TemenGuestMem` (F5) is the same shim for `temen-capi`'s function-pointer callbacks.)
 pub struct JsGuestMem {
-    mem: JsMemPtr,
+    mem: *const dyn temen_kernel::GuestMem,
 }
 
 /// Copy `len` bytes from guest window offset `ptr` into a cdylib buffer and return its pointer, for
@@ -171,22 +121,15 @@ pub unsafe extern "C" fn temen_jspb_read(mem: *mut JsGuestMem, ptr: u64, len: us
     let Some(shim) = mem.as_ref() else {
         return core::ptr::null();
     };
-    let bytes = match shim.mem {
-        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-        JsMemPtr::Interp(p) => (&*p).read_bytes(ptr, len as u64),
-        JsMemPtr::Kernel(p) => {
-            let mut buf = vec![0u8; len];
-            (&*p).read_bytes(ptr, &mut buf).ok().map(|()| buf)
-        }
-    };
-    match bytes {
-        Some(bytes) => SCRATCH.with(|s| {
+    let mut buf = vec![0u8; len];
+    match (&*shim.mem).read_bytes(ptr, &mut buf) {
+        Ok(()) => SCRATCH.with(|s| {
             let mut slot = s.get();
-            stash(&mut slot, bytes);
+            stash(&mut slot, buf);
             s.set(slot);
             slot.0.cast_const()
         }),
-        None => core::ptr::null(),
+        Err(_) => core::ptr::null(),
     }
 }
 
@@ -211,36 +154,9 @@ pub unsafe extern "C" fn temen_jspb_write(
         return -1;
     }
     let data = core::slice::from_raw_parts(src, len);
-    match shim.mem {
-        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-        JsMemPtr::Interp(p) => match (&mut *p).write_bytes(ptr, data) {
-            Some(()) => 0,
-            None => -1,
-        },
-        JsMemPtr::Kernel(p) => match (&*p).write_bytes(ptr, data) {
-            Ok(()) => 0,
-            Err(_) => -1,
-        },
-    }
-}
-
-/// Marshal one capability call out to JS: wrap the live window borrow in a [`JsGuestMem`] that
-/// lives exactly as long as the call, and hand the slot + op + args across.
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-fn dispatch(slot: u32, op: u32, args: &[i64], mem: Option<&mut dyn GuestMem>) -> i64 {
-    match mem {
-        Some(m) => {
-            let mut shim = JsGuestMem {
-                // SAFETY: erase the borrow's lifetime to carry it through the opaque handle. The
-                // pointer is dereferenced (by `temen_jspb_read`/`write`) only while JS is inside
-                // this call — `m`'s borrow is live and otherwise untouched, so no aliasing.
-                mem: JsMemPtr::Interp(unsafe {
-                    core::mem::transmute::<&mut dyn GuestMem, *mut dyn GuestMem>(m)
-                }),
-            };
-            call_js(slot, op, args, &mut shim as *mut JsGuestMem)
-        }
-        None => call_js(slot, op, args, core::ptr::null_mut()),
+    match (&*shim.mem).write_bytes(ptr, data) {
+        Ok(()) => 0,
+        Err(_) => -1,
     }
 }
 
@@ -254,12 +170,12 @@ fn dispatch_kernel(
         Some(m) => {
             let mut shim = JsGuestMem {
                 // SAFETY: lifetime erased only for the synchronous `call_js` invocation.
-                mem: JsMemPtr::Kernel(unsafe {
+                mem: unsafe {
                     core::mem::transmute::<
                         &dyn temen_kernel::GuestMem,
                         *const (dyn temen_kernel::GuestMem + 'static),
                     >(m)
-                }),
+                },
             };
             call_js(slot, op, args, &mut shim as *mut JsGuestMem)
         }

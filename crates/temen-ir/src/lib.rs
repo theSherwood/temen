@@ -773,6 +773,11 @@ pub mod durable_abi {
     }
 }
 
+/// Sentinel handle in a §14 spawn grant record (`VM_EMPTY`, #2219) that intentionally leaves an
+/// import (or trailing-`*` prefix) unbound: satisfies strict manifest binding while leaving the
+/// slot empty so calling it traps `CapFault`.
+pub const GRANT_EMPTY: u32 = 0xC000_0000;
+
 /// The **op-17 spawn config record** (CONSOLIDATION.md §3/§3c/§3d): the little-endian layout every
 /// `instantiate_rec` driver decodes — the tree-walker's op-17 arm, the bytecode tier's
 /// `Op::InstantiateRec`, and the Cranelift `instantiate_rec` thunk. One record subsumes every §14

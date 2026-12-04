@@ -1880,6 +1880,10 @@ fn step_inner<const SINGLE_STEP: bool>(
                 if state.frames.len() >= cfg.max_call_depth {
                     return Step::Finished(ContextExit::Trapped(Trap::StackOverflow));
                 }
+                #[cfg(feature = "callprof")]
+                if cur_unit_id == 0 {
+                    crate::callprof::hit(func);
+                }
                 let callee = &cur_code.funcs[func as usize];
                 let new_base = state.regs.len();
                 state
@@ -1949,6 +1953,10 @@ fn step_inner<const SINGLE_STEP: bool>(
                 }
                 if state.frames.len() >= cfg.max_call_depth {
                     return Step::Finished(ContextExit::Trapped(Trap::StackOverflow));
+                }
+                #[cfg(feature = "callprof")]
+                if target_unit_id == 0 {
+                    crate::callprof::hit(func);
                 }
                 let target_code: &Code = target_unit_code.as_deref().unwrap_or(code);
                 let callee = &target_code.funcs[func as usize];

@@ -21,6 +21,7 @@ pub mod durable;
 pub mod jit;
 pub mod mem;
 pub mod moment;
+pub mod parallel;
 pub mod powerbox;
 pub mod region;
 pub mod std_caps;
@@ -41,13 +42,21 @@ pub use debug::{
     ScheduledWrite,
 };
 pub use driver::{
-    validate_imports, CoopPump, DomainSession, DomainWorld, PumpStep, RunOutput, TrapFrameLoc,
+    probe_module_imports, validate_imports, CoopPump, DomainSession, DomainWorld, PumpStep,
+    RunOutput, TrapFrameLoc,
 };
 pub use durable::{module_digest, thaw, thaw_with_args, BackedMapping};
-pub use jit::{JitDurableMode, JitGrantConfig, DEFAULT_JIT_MAX_BLOB_BYTES, DEFAULT_JIT_MAX_UNITS};
+pub use jit::{
+    validate_and_link_unit, JitDurableMode, JitGrantConfig, DEFAULT_JIT_MAX_BLOB_BYTES,
+    DEFAULT_JIT_MAX_UNITS,
+};
 pub use mem::BytecodeMem;
 pub use moment::{
     Ladder, Moment, MomentReactor, ReactorInput, ReactorTimeline, Refusal, SteppableReactor,
+};
+pub use parallel::{
+    EmittedCall, EmittedTarget, ParallelPlatform, ParallelRun, ParallelStep, ParallelTier,
+    ParallelTierRun, RunDoor, ThreadStart,
 };
 pub use powerbox::{GrantKind, ImportSlotRule, InitialGrant, OfferPolicy, Runtime};
 pub use region::{BlockingState, PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
@@ -56,6 +65,8 @@ pub use std_caps::{
     STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_MEMORY, STD_HANDLE_STDERR, STD_HANDLE_STDIN,
     STD_HANDLE_STDOUT,
 };
+#[cfg(feature = "callprof")]
+pub use temen_bytecode::{callprof_reset, callprof_snapshot};
 pub use temen_kernel;
 pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
 pub use temen_snapshot::runtime::{
@@ -188,8 +199,8 @@ impl Engine {
 pub enum RunMode {
     /// Single-threaded cooperative round-robin Carrier (works identically on native and wasm64).
     Cooperative,
-    /// Multi-threaded 1:1 OS-thread Carriers for `thread.spawn` sharing one `Domain` & `WaitIndex`.
-    #[cfg(not(target_family = "wasm"))]
+    /// Multi-threaded 1:1 OS-thread or custom-platform (e.g. Web Worker) Carriers sharing one
+    /// `Domain` & `WaitIndex`.
     Parallel,
 }
 
@@ -461,6 +472,15 @@ pub struct RunConfig {
     pub jit_table_log2: u8,
     /// Optional [`DeclaredCapHub`] for host-completed async capabilities (`PumpStep::CapPark`).
     pub declared_caps: Option<Arc<DeclaredCapHub>>,
+    /// Optional custom platform for [`RunMode::Parallel`] (e.g. `wasm32 + atomics` Web Workers).
+    pub parallel_platform: Option<ParallelPlatform>,
+    /// Optional emitted-tier configuration for [`RunMode::Parallel`] (e.g. browser wasm-JIT on Workers).
+    pub parallel_tier: Option<ParallelTier>,
+    /// Optional non-blocking control door (`RunDoor::stop` / `RunDoor::wake`) for [`ParallelRun`].
+    pub run_door: Option<Arc<RunDoor>>,
+    /// Optional explicit worker count reported by `self.parallelism` (`CAP_SELF` op 19) in
+    /// [`RunMode::Parallel`] (overrides `std::thread::available_parallelism` on wasm32 + atomics).
+    pub workers: Option<usize>,
 }
 
 /// Optional personality hook that instruments an un-instrumented `Module` for Cranelift `fork()`
@@ -498,6 +518,10 @@ impl Default for RunConfig {
             jit_wasm_emitter: None,
             jit_table_log2: 0,
             declared_caps: None,
+            parallel_platform: None,
+            parallel_tier: None,
+            run_door: None,
+            workers: None,
         }
     }
 }
