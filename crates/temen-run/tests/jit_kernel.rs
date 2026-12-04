@@ -2549,9 +2549,16 @@ block 2 (vr2: i32) {
         Err(temen_jit::JitError::Unsupported(_))
     ));
     // #3191 Stage 3b-7: `jit_kernel::run_fresh` runs on `temen-runtime::Engine::Cranelift`, which
-    // gives each `Context` its own `setjmp` table and runs `setjmp`/`longjmp` inside spawned
-    // threads matching the oracle.
+    // gives each `Context` its own `setjmp` table on `setjmp_rt` (Unix) targets and runs
+    // `setjmp`/`longjmp` inside spawned threads matching the oracle; non-Unix targets (Windows)
+    // still decline `setjmp` at JIT compile.
+    #[cfg(unix)]
     assert_eq!(kernel(&m), Ok(vec![5]));
+    #[cfg(not(unix))]
+    assert_eq!(
+        jit_kernel::run_fresh(&m, 0, &[], None, temen_interp::DEFAULT_FUEL).err(),
+        Some("the JIT's compile")
+    );
 }
 
 /// #2958 slice 4 — an import is decided on the op its binding reaches, as an inline call on it is
