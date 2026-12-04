@@ -10,7 +10,7 @@ use std::process::Command;
 #[path = "../../temen/tests/support/cache_lock.rs"]
 mod cache_lock;
 
-use temen_interp::{HostProcGrant, ProcHandler, Value};
+use temen_interp::Value;
 use temen_ir::ValType;
 use temen_jit::JitOutcome;
 
@@ -14499,29 +14499,11 @@ fn demo_bash_translates_and_verifies() {
             env: vec![b"PATH=/bin".to_vec(), b"HOME=/".to_vec()],
             ..Default::default()
         };
-        // posix_cap plus the /bin registration, which must happen inside the grant (module
-        // handles live in the run's Host) — the `stage_executable` shape from c_posix.rs. A
-        // fresh grant per driver below: each run owns its personality world + module handles.
         let mk_cap = || {
-            let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-            let fork = temen_posix::cap_fork_factory(&posix);
-            let p = posix.clone();
-            let bins_for_grant = std::sync::Arc::clone(&bins);
-            let cap =
-                temen_run::HostCap::custom(temen_interp::cap_id::HOST_PROC, 0, move |h, _win| {
-                    let (f, state) = make();
-        let handle = h.grant_host_proc(HostProcGrant::new(ProcHandler::Sync(f), state).forkable(std::sync::Arc::clone(&fork)));
-                    let (door, armed) = temen_posix::cap_signal_source(&p);
-                    h.set_signal_source(door, armed);
-                    h.push_exec_remap_hook(temen_posix::cap_exec_remap_hook(&p));
-                    let (names, sigs) = temen_posix::cap_vtable();
-                    h.set_host_proc_vtable(handle, names, sigs);
-                    for (path, m, wl) in bins_for_grant.iter() {
-                        let mh = h.grant_module(m);
-                        p.register_executable(path, mh, *wl);
-                    }
-                    handle
-                });
+            let (cap, posix) = temen_run::posix::posix_cap(0, 0, Vec::new());
+            for (path, m, _wl) in bins.iter() {
+                posix.register_executable_module(path, std::sync::Arc::new(m.clone()));
+            }
             (cap, posix)
         };
         let native = Command::new(&oracle)
@@ -14744,31 +14726,10 @@ fn demo_bash_translates_and_verifies() {
     // (`wire_signal_doors` — without it `fg`'s SIGCONT woke nobody), and the dup'd-tty
     // `tcgetattr`/`tcsetattr` gates (bash parks the terminal at fd 255).
     {
-        // The custom-grant shape (the /bin registration and the terminal enable both live inside
-        // the grant — module handles and the input pipe belong to the run's Host).
-        let (posix2, make) = temen_posix::cap(0, 0, Vec::new());
-        let fork = temen_posix::cap_fork_factory(&posix2);
-        let p = posix2.clone();
-        let bins_for_grant = std::sync::Arc::clone(&bins);
-        let cap2 =
-            temen_run::HostCap::custom(temen_interp::cap_id::HOST_PROC, 0, move |h, _win| {
-                let (f, state) = make();
-                let handle = h.grant_host_proc(
-                    HostProcGrant::new(ProcHandler::Sync(f), state)
-                        .forkable(std::sync::Arc::clone(&fork)),
-                );
-                let (door, armed) = temen_posix::cap_signal_source(&p);
-                h.set_signal_source(door, armed);
-                h.push_exec_remap_hook(temen_posix::cap_exec_remap_hook(&p));
-                let (names, sigs) = temen_posix::cap_vtable();
-                h.set_host_proc_vtable(handle, names, sigs);
-                for (path, m, wl) in bins_for_grant.iter() {
-                    let mh = h.grant_module(m);
-                    p.register_executable(path, mh, *wl);
-                }
-                p.enable_terminal(h);
-                handle
-            });
+        let (cap2, posix2) = temen_run::posix::posix_cap_terminal(0, 0);
+        for (path, m, _wl) in bins.iter() {
+            posix2.register_executable_module(path, std::sync::Arc::new(m.clone()));
+        }
         let feeder = {
             let px = posix2.clone();
             std::thread::spawn(move || {
@@ -14836,29 +14797,10 @@ fn demo_bash_translates_and_verifies() {
     // background sibling can no longer absorb the bench while the foreground child exits
     // (the `cat &` hang this rung started from).
     {
-        let (posix3, make) = temen_posix::cap(0, 0, Vec::new());
-        let fork = temen_posix::cap_fork_factory(&posix3);
-        let p = posix3.clone();
-        let bins_for_grant = std::sync::Arc::clone(&bins);
-        let cap3 =
-            temen_run::HostCap::custom(temen_interp::cap_id::HOST_PROC, 0, move |h, _win| {
-                let (f, state) = make();
-                let handle = h.grant_host_proc(
-                    HostProcGrant::new(ProcHandler::Sync(f), state)
-                        .forkable(std::sync::Arc::clone(&fork)),
-                );
-                let (door, armed) = temen_posix::cap_signal_source(&p);
-                h.set_signal_source(door, armed);
-                h.push_exec_remap_hook(temen_posix::cap_exec_remap_hook(&p));
-                let (names, sigs) = temen_posix::cap_vtable();
-                h.set_host_proc_vtable(handle, names, sigs);
-                for (path, m, wl) in bins_for_grant.iter() {
-                    let mh = h.grant_module(m);
-                    p.register_executable(path, mh, *wl);
-                }
-                p.enable_terminal(h);
-                handle
-            });
+        let (cap3, posix3) = temen_run::posix::posix_cap_terminal(0, 0);
+        for (path, m, _wl) in bins.iter() {
+            posix3.register_executable_module(path, std::sync::Arc::new(m.clone()));
+        }
         let feeder = {
             let px = posix3.clone();
             std::thread::spawn(move || {
@@ -14919,29 +14861,10 @@ fn demo_bash_translates_and_verifies() {
     // its own deferred stop fire and STOLE the next typed line (the second `jobs` below reached
     // cat, not bash, and listed nothing). `kill -9 %1` then reaps the job so `exit` is clean.
     {
-        let (posix4, make) = temen_posix::cap(0, 0, Vec::new());
-        let fork = temen_posix::cap_fork_factory(&posix4);
-        let p = posix4.clone();
-        let bins_for_grant = std::sync::Arc::clone(&bins);
-        let cap4 =
-            temen_run::HostCap::custom(temen_interp::cap_id::HOST_PROC, 0, move |h, _win| {
-                let (f, state) = make();
-                let handle = h.grant_host_proc(
-                    HostProcGrant::new(ProcHandler::Sync(f), state)
-                        .forkable(std::sync::Arc::clone(&fork)),
-                );
-                let (door, armed) = temen_posix::cap_signal_source(&p);
-                h.set_signal_source(door, armed);
-                h.push_exec_remap_hook(temen_posix::cap_exec_remap_hook(&p));
-                let (names, sigs) = temen_posix::cap_vtable();
-                h.set_host_proc_vtable(handle, names, sigs);
-                for (path, m, wl) in bins_for_grant.iter() {
-                    let mh = h.grant_module(m);
-                    p.register_executable(path, mh, *wl);
-                }
-                p.enable_terminal(h);
-                handle
-            });
+        let (cap4, posix4) = temen_run::posix::posix_cap_terminal(0, 0);
+        for (path, m, _wl) in bins.iter() {
+            posix4.register_executable_module(path, std::sync::Arc::new(m.clone()));
+        }
         let feeder = {
             let px = posix4.clone();
             std::thread::spawn(move || {

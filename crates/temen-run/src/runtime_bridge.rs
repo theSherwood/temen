@@ -26,8 +26,9 @@ use temen_runtime::std_caps::{
 };
 use temen_runtime::{
     compile_bytecode, compile_cranelift, run as runtime_run, CapHandler, CapRouter, CodeCache,
-    DomainSession, Engine, GrantKind, ImportSlotRule, InitialGrant, JitGrantConfig, OfferPolicy,
-    RunConfig as RuntimeConfig, RunMode, StdPowerbox, TrapFrameLoc,
+    CoopPump, DeclaredCapHub, DomainSession, Engine, GrantKind, ImportSlotRule, InitialGrant,
+    JitGrantConfig, OfferPolicy, ParallelRun, ParallelStep, PumpStep, RunConfig as RuntimeConfig,
+    RunMode, StdPowerbox, TrapFrameLoc,
 };
 
 use crate::{Backend, HostCap, Instance, Limits, Outcome, Run, RunConfig};
@@ -134,6 +135,12 @@ pub(crate) enum RuntimeGrant {
     },
     /// Single op binding onto a shared `temen-posix` personality (`SharedHostProc::posix`).
     PosixOp { posix: temen_posix::Posix, op: u32 },
+    /// Host-answered capability routed through [`DeclaredCapHub`] (for [`crate::CoopSession`]).
+    DeclaredCap {
+        hub: Arc<DeclaredCapHub>,
+        name: String,
+        op: u32,
+    },
 }
 
 /// Safe adapter from `temen_kernel::GuestMem` to `temen_interp::GuestMem` for external `HostProc`s
@@ -383,14 +390,10 @@ impl PoolGuard {
     }
 }
 
-/// Whether `limits` uses only the 3-dimension durable budget model (`fuel`, `mem`, `spawn`) +
-/// `deadline` currently enforced natively by `temen-kernel::BudgetTree`.
-fn limits_supported_natively(limits: &Limits) -> bool {
-    limits.maps.is_none()
-}
-
+/// All `Limits` fields map onto `temen-runtime`'s 3-dimension `BudgetTree` (`fuel`, `mem`, `tasks`)
+/// and `deadline` (#3187 Decision 7: `channel` folds into `mem`, and `maps` is an internal process
+/// cap in `temen-mem`).
 fn kernel_limits(limits: &Limits) -> KernelLimits {
-    // #3187 Decision 7: BudgetTree is 3-dim (`fuel`, `mem`, `tasks`); `channel` folds into `mem`.
     let mem = match (limits.mem, limits.channel) {
         (Some(m), Some(c)) => m.min(c),
         (Some(m), None) => m,
@@ -857,12 +860,34 @@ fn wire_host_cap(
             });
             Some(rule)
         }
+        RuntimeGrant::DeclaredCap {
+            hub,
+            name: cap_name,
+            op,
+        } => {
+            let inner = *next_inner_handle;
+            *next_inner_handle += 1;
+            router.route_handle(cap_id::HOST_PROC, inner, hub.handler(cap_name.clone()));
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::HOST_PROC,
+                    inner_handle: inner,
+                },
+            });
+            cfg.declared_caps = Some(Arc::clone(hub));
+            let rule = for_import_slot.then(|| ImportSlotRule::NamedOp {
+                grant_name: name.to_string(),
+                op: *op,
+            });
+            Some(rule)
+        }
     }
 }
 
 /// Build a 100% native `temen-runtime` [`RuntimeConfig`] for `inst` (either fixed §3e powerbox or
 /// custom `Imports` registry + `extra_caps`). Returns `None` only when the run uses an unmigrated
-/// legacy feature (`limits.maps` or an opaque `HostCap::custom` closure).
+/// opaque `HostCap::custom` closure.
 #[allow(clippy::too_many_arguments)]
 fn build_native_setup(
     backend: Backend,
@@ -875,10 +900,6 @@ fn build_native_setup(
     parallel: bool,
     code_cache: Option<&Arc<CodeCache>>,
 ) -> Option<NativeRunSetup> {
-    if !limits_supported_natively(limits) {
-        return None;
-    }
-
     let win = module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
     let std_pb = StdPowerbox::new(stdin.to_vec());
     let mut router = CapRouter::new();
@@ -1117,8 +1138,8 @@ pub(crate) fn run_kernel_native(
 }
 
 /// Execute an `Instance` powerbox entry natively on `temen-runtime` (`Bytecode` Coop/Parallel or
-/// `Cranelift`). Returns `None` only if the run requires an unmigrated legacy feature (e.g.
-/// `Backend::TreeWalk`, `limits.maps`, or opaque `HostCap::custom`).
+/// `Cranelift`). Returns `None` only if the run requires `Backend::TreeWalk` or an unmigrated
+/// opaque `HostCap::custom`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_run_instance_native(
     backend: Backend,
@@ -1298,20 +1319,27 @@ impl RuntimeSession {
             .jit_code
             .as_ref()
             .map(crate::JitCodeCache::runtime_cache);
-        let setup = build_native_setup(
-            backend,
-            inst,
-            module,
-            &config.stdin,
-            &config.limits,
-            None,
-            &[],
-            matches!(backend, Backend::Jit),
-            code_cache,
-        )?;
-        let engine = match setup.cfg.fork_transform.as_ref() {
-            Some(tf) => compile_for_backend_with_fork(backend, module, code_cache, tf)?,
-            None => compile_for_backend(backend, module, code_cache)?,
+        let try_build = |b: Backend| {
+            let setup = build_native_setup(
+                b,
+                inst,
+                module,
+                &config.stdin,
+                &config.limits,
+                None,
+                &[],
+                matches!(b, Backend::Jit),
+                code_cache,
+            )?;
+            let engine = match setup.cfg.fork_transform.as_ref() {
+                Some(tf) => compile_for_backend_with_fork(b, module, code_cache, tf)?,
+                None => compile_for_backend(b, module, code_cache)?,
+            };
+            Some((engine, setup))
+        };
+        let (engine, setup) = match backend {
+            Backend::Jit => try_build(Backend::Jit).or_else(|| try_build(Backend::Bytecode))?,
+            other => try_build(other)?,
         };
         let pool = match PoolGuard::acquire(module) {
             Ok(p) => p,
@@ -1491,17 +1519,35 @@ pub(crate) fn run_nim_noc_native(
     }
     let code_cache = jit_code.map(crate::JitCodeCache::runtime_cache);
     let fork_tf: temen_runtime::ForkTransformFn = Arc::new(posix_fork_transform);
-    let engine = match compile_for_backend_with_fork(backend, module, code_cache, &fork_tf) {
-        Some(e) => e,
-        None => {
-            if matches!(backend, Backend::Jit) {
-                return None;
-            }
-            return Some(Err(
-                "the bytecode engine does not admit this module (it would run on the tree-walker)"
-                    .to_string(),
-            ));
+    type CompiledCmds<'a> = Vec<(Engine, &'a [String])>;
+    let try_compile_all = |b: Backend| -> Option<(Engine, CompiledCmds<'_>, Backend)> {
+        let engine = compile_for_backend_with_fork(b, module, code_cache, &fork_tf)?;
+        let mut compiled_cmds = Vec::with_capacity(exec.commands.len());
+        for (cmd, paths) in exec.commands {
+            let cmd_eng = compile_for_backend_with_fork(b, cmd.module(), code_cache, &fork_tf)?;
+            compiled_cmds.push((cmd_eng, paths.as_slice()));
         }
+        Some((engine, compiled_cmds, b))
+    };
+    let (engine, compiled_cmds, effective_backend) = match backend {
+        Backend::Jit => match try_compile_all(Backend::Jit)
+            .or_else(|| try_compile_all(Backend::Bytecode))
+        {
+            Some(v) => v,
+            None => {
+                return Some(Err(
+                    "neither Cranelift nor bytecode admits this module or its commands".to_string(),
+                ));
+            }
+        },
+        other => match try_compile_all(other) {
+            Some(v) => v,
+            None => {
+                return Some(Err(
+                    "the bytecode engine does not admit this module or its commands".to_string(),
+                ));
+            }
+        },
     };
     let args_cfg = RunConfig {
         args: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
@@ -1511,20 +1557,6 @@ pub(crate) fn run_nim_noc_native(
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
-    let mut compiled_cmds = Vec::with_capacity(exec.commands.len());
-    for (cmd, paths) in exec.commands {
-        let Some(cmd_eng) =
-            compile_for_backend_with_fork(backend, cmd.module(), code_cache, &fork_tf)
-        else {
-            if matches!(backend, Backend::Jit) {
-                return None;
-            }
-            return Some(Err(
-                "command module failed to compile for backend".to_string()
-            ));
-        };
-        compiled_cmds.push((cmd_eng, paths));
-    }
     for (cmd_eng, paths) in compiled_cmds {
         for path in paths {
             posix.register_runtime_executable(path, cmd_eng.clone());
@@ -1544,7 +1576,7 @@ pub(crate) fn run_nim_noc_native(
             tasks: u64::MAX,
             lanes,
         },
-        mode: if matches!(backend, Backend::Jit) {
+        mode: if matches!(effective_backend, Backend::Jit) {
             RunMode::Parallel
         } else {
             RunMode::Cooperative
@@ -1552,7 +1584,7 @@ pub(crate) fn run_nim_noc_native(
         reserved_size_log2: Some(temen_ir::default_reserved_log2()),
         args_blob,
         code_cache: code_cache.cloned(),
-        fork_transform: matches!(backend, Backend::Jit).then_some(fork_tf),
+        fork_transform: matches!(effective_backend, Backend::Jit).then_some(fork_tf),
         ..RuntimeConfig::default()
     };
     cfg.initial_grants.push(InitialGrant {
@@ -1581,4 +1613,132 @@ pub(crate) fn run_nim_noc_native(
         window_refused,
         &out.trap_backtrace,
     ))
+}
+
+/// Native `temen-runtime` backing for [`crate::CoopSession`] (`CoopPump` for cooperative sessions
+/// and `ParallelRun` with `pump = true` for `config.parallel`).
+pub(crate) struct RuntimeCoopSession {
+    _pool: PoolGuard,
+    driver: RuntimeCoopDriver,
+    module: Module,
+    hub: Option<Arc<DeclaredCapHub>>,
+    has_deadline: bool,
+}
+
+enum RuntimeCoopDriver {
+    Coop(Box<CoopPump>),
+    Parallel(Box<ParallelRun>),
+}
+
+impl RuntimeCoopSession {
+    pub(crate) fn open(
+        inst: &Instance,
+        module: &Module,
+        config: &RunConfig,
+        extra_caps: &[(&str, HostCap)],
+    ) -> Result<Self, String> {
+        let args_blob = config.args_blob()?;
+        let mut setup = build_native_setup(
+            Backend::Bytecode,
+            inst,
+            module,
+            &config.stdin,
+            &config.limits,
+            args_blob,
+            extra_caps,
+            config.parallel,
+            None,
+        )
+        .ok_or_else(|| {
+            "session uses a legacy HostCap::custom closure not supported on temen-runtime"
+                .to_string()
+        })?;
+        setup.cfg.external_wake = true;
+        let hub = setup.cfg.declared_caps.clone();
+        let engine = compile_bytecode(module).map_err(|_| {
+            "module outside the session's executor (an op outside the bytecode engine's subset)"
+                .to_string()
+        })?;
+        let pool = PoolGuard::acquire(module)?;
+        let driver = if config.parallel {
+            let run = ParallelRun::new(engine, 0, &[], setup.cfg, true)
+                .map_err(|t| format!("guest trapped while scheduling ({t:?})"))?;
+            RuntimeCoopDriver::Parallel(Box::new(run))
+        } else {
+            let pump = CoopPump::new(engine, 0, &[], setup.cfg)
+                .map_err(|t| format!("guest trapped while scheduling ({t:?})"))?;
+            RuntimeCoopDriver::Coop(Box::new(pump))
+        };
+        note_cutover();
+        Ok(Self {
+            _pool: pool,
+            driver,
+            module: module.clone(),
+            hub,
+            has_deadline: config.limits.deadline.is_some_and(|d| !d.is_zero()),
+        })
+    }
+
+    pub(crate) fn pump(&mut self) -> Result<crate::SessionStep, String> {
+        let results = &self.module.funcs[0].results;
+        match &mut self.driver {
+            RuntimeCoopDriver::Coop(pump) => match pump.pump() {
+                PumpStep::Idle { next_deadline_ns } => Ok(crate::SessionStep::Idle {
+                    timer: next_deadline_ns,
+                }),
+                PumpStep::CapPark { id } => Ok(crate::SessionStep::CapPark { id }),
+                PumpStep::Done(out) => {
+                    let window_refused = is_window_refused(&self.module, &out);
+                    outcome_from_runtime(
+                        results,
+                        out.exit,
+                        self.has_deadline,
+                        window_refused,
+                        &out.trap_backtrace,
+                    )
+                    .map(crate::SessionStep::Done)
+                }
+                _ => Err("unexpected tier-up event on a cooperative session".to_string()),
+            },
+            RuntimeCoopDriver::Parallel(run) => loop {
+                match run.step() {
+                    ParallelStep::Paused => continue,
+                    ParallelStep::Idle => return Ok(crate::SessionStep::Idle { timer: None }),
+                    ParallelStep::CapPark { id } => return Ok(crate::SessionStep::CapPark { id }),
+                    ParallelStep::Done(out) => {
+                        let window_refused = is_window_refused(&self.module, &out);
+                        return outcome_from_runtime(
+                            results,
+                            out.exit,
+                            self.has_deadline,
+                            window_refused,
+                            &out.trap_backtrace,
+                        )
+                        .map(crate::SessionStep::Done);
+                    }
+                }
+            },
+        }
+    }
+
+    pub(crate) fn pass_time(&mut self, ns: u64) {
+        if let RuntimeCoopDriver::Coop(pump) = &mut self.driver {
+            pump.pass_time(ns);
+        }
+    }
+
+    pub(crate) fn waits(&self) -> Arc<temen_kernel::WaitIndex> {
+        match &self.driver {
+            RuntimeCoopDriver::Coop(pump) => pump.waits(),
+            RuntimeCoopDriver::Parallel(run) => Arc::clone(run.waits()),
+        }
+    }
+
+    pub(crate) fn answer_cap(&self, id: u64, value: i64) -> bool {
+        let Some(ref hub) = self.hub else {
+            return false;
+        };
+        let waits = self.waits();
+        hub.provide_cap(id, value, Some(&waits))
+    }
 }

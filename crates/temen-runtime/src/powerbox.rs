@@ -2027,7 +2027,7 @@ pub(crate) fn dispatch_cap_call(
     // 0. Embedder-owned external powerbox bridge (`temen-run` Stage 2e cutover).
     if world.caps.handles_external_powerbox() && !(type_id == CAP_SELF_TYPE_ID && op == 13) {
         let mem_arc = world.guest_mem_arc();
-        return DispatchOutcome::Result(world.caps.call_ex(
+        let res = world.caps.call_ex(
             world.domain.id,
             ctx,
             handle,
@@ -2035,7 +2035,8 @@ pub(crate) fn dispatch_cap_call(
             op,
             args,
             mem_arc.as_deref(),
-        ));
+        );
+        return DispatchOutcome::Result(finish_host_cap_result(world, res));
     }
 
     // 1. Reflection & self-service (`CAP_SELF_TYPE_ID`).
@@ -2168,7 +2169,7 @@ pub(crate) fn dispatch_cap_call(
             // Fall through to embedder-provided `RunConfig::caps` (preserves all direct-CapHandler
             // tests and custom host capabilities).
             let mem_arc = world.guest_mem_arc();
-            DispatchOutcome::Result(world.caps.call_ex(
+            let res = world.caps.call_ex(
                 world.domain.id,
                 ctx,
                 handle,
@@ -2176,9 +2177,37 @@ pub(crate) fn dispatch_cap_call(
                 op,
                 args,
                 mem_arc.as_deref(),
-            ))
+            );
+            DispatchOutcome::Result(finish_host_cap_result(world, res))
         }
         _ => DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault))),
+    }
+}
+
+/// Convert host-side capability results that mint a powerbox entry (`MintSharedRegion`) into the
+/// minted handle value before returning to the engine driver.
+fn finish_host_cap_result(world: &Arc<DomainWorld>, res: CapResult) -> CapResult {
+    match res {
+        CapResult::MintSharedRegion {
+            mem,
+            outside_writers,
+        } => {
+            let rid = world.runtime.alloc_region_id();
+            let space = world.runtime.alloc_shared_mem_space();
+            let reg = RuntimeSharedRegion::from_shared_mem(mem, rid, space, outside_writers);
+            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = CapEntry {
+                type_id: cap_id::SHARED_REGION,
+                label: None,
+                kind: CapKind::SharedRegion(reg),
+            };
+            let ret = match pb.insert(entry, None) {
+                Ok(h) => i64::from(h),
+                Err(e) => e,
+            };
+            CapResult::Kernel(CapOutcome::Ready(vec![ret]))
+        }
+        other => other,
     }
 }
 
@@ -3089,7 +3118,7 @@ fn dispatch_powerbox_entry(
             ..
         } => {
             let mem_arc = world.guest_mem_arc();
-            DispatchOutcome::Result(world.caps.call_ex(
+            let res = world.caps.call_ex(
                 world.domain.id,
                 ctx,
                 *inner_handle,
@@ -3097,7 +3126,8 @@ fn dispatch_powerbox_entry(
                 op,
                 args,
                 mem_arc.as_deref(),
-            ))
+            );
+            DispatchOutcome::Result(finish_host_cap_result(world, res))
         }
         CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
             invoke_offer_entry(
@@ -4697,7 +4727,7 @@ fn invoke_offer_entry(
             ..
         } => {
             let mem_arc = caller_world.guest_mem_arc();
-            DispatchOutcome::Result(caller_world.caps.call_ex(
+            let res = caller_world.caps.call_ex(
                 caller_world.domain.id,
                 ctx,
                 *inner_handle,
@@ -4705,7 +4735,8 @@ fn invoke_offer_entry(
                 mapped_op,
                 args,
                 mem_arc.as_deref(),
-            ))
+            );
+            DispatchOutcome::Result(finish_host_cap_result(caller_world, res))
         }
 
         CapKind::PureOffer(pure) => {

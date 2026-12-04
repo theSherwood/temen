@@ -1390,3 +1390,176 @@ block 0 () {
         );
     }
 }
+
+#[test]
+fn stage3b6_host_fs_mmap_coop_session_and_limits_maps_execute_on_temen_runtime() {
+    let _guard = ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. `host_fs_mmap` (`FS_MAP_REGION`) mints a file-backed `SharedRegion` natively on
+    //    `temen-runtime` (`Bytecode` and `Jit`), aliasing real on-disk bytes without touching
+    //    `ExternalProcAdapter`.
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "temen-stage3b6-mmap-{}-{}",
+            std::process::id(),
+            runtime_cutover_count()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir mmap dir");
+        let file_path = dir.join("data.bin");
+
+        let m_mmap = parse_module(
+            r#"
+memory 18
+data 16384 "fs"
+data 16400 "data.bin"
+func () -> (i64) {
+block 0 () {
+  vp_fs = i64.const 16384
+  vl_fs = i64.const 2
+  vh_fs = self.resolve vp_fs vl_fs
+  vp_p = i64.const 16400
+  vl_p = i64.const 8
+  vflags = i64.const 3
+  vfd = call.cap 13 0 (i64, i64, i64) -> (i64) vh_fs (vp_p, vl_p, vflags)
+  vz = i64.const 0
+  vlen = i64.const 65536
+  vrh64 = call.cap 13 13 (i64, i64, i64) -> (i64) vh_fs (vfd, vz, vlen)
+  vrh = i32.wrap_i64 vrh64
+  vaddr = i64.const 65536
+  vprot = i32.const 3
+  _m = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vrh (vaddr, vz, vlen, vprot)
+  vcur = i64.load vaddr
+  vone = i64.const 1
+  vnext = i64.add vcur vone
+  i64.store vaddr vnext
+  return vcur
+}
+}
+"#,
+        )
+        .expect("parse mmap module");
+        let inst_mmap = instantiate(m_mmap).expect("inst mmap");
+        let ext_before = external_proc_adapter_calls();
+        let initial: u64 = 0x1122_3344_5566_7788;
+        for (i, backend) in [Backend::Bytecode, Backend::Jit].into_iter().enumerate() {
+            let seed = initial + (i as u64) * 10;
+            let mut bytes = vec![0u8; 4096];
+            bytes[..8].copy_from_slice(&seed.to_le_bytes());
+            std::fs::write(&file_path, &bytes).expect("seed data.bin");
+
+            let cut_before = runtime_cutover_count();
+            let cap = temen_run::fs::host_fs_mmap(dir.clone());
+            let r = inst_mmap
+                .run_with_caps(backend, &RunConfig::default(), &[("fs", cap)])
+                .unwrap_or_else(|e| panic!("host_fs_mmap on {backend:?}: {e}"));
+            assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(seed as i64)]));
+            assert!(
+                runtime_cutover_count() > cut_before,
+                "host_fs_mmap on {backend:?} must execute natively on temen-runtime"
+            );
+
+            let after = std::fs::read(&file_path).expect("read back data.bin");
+            let on_disk = u64::from_le_bytes(after[..8].try_into().unwrap());
+            assert_eq!(
+                on_disk,
+                seed + 1,
+                "host_fs_mmap store on {backend:?} must alias the real on-disk file"
+            );
+        }
+        assert_eq!(
+            external_proc_adapter_calls(),
+            ext_before,
+            "host_fs_mmap must never touch ExternalProcAdapter"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. `Instance::open_coop_session` runs natively on `temen-runtime` for both `parallel = false`
+    //    and `parallel = true`, parking on `HostCap::declared_cap` and resuming via `answer_cap`.
+    let m_coop = parse_module(
+        r#"
+memory 16
+data 16384 "ask"
+export 0 func "_start" 0
+func () -> (i32) {
+block 0 () {
+  vp = i64.const 16384
+  vl = i64.const 3
+  vh = self.resolve vp vl
+  varg = i64.const 7
+  vr = call.cap 13 1 (i64) -> (i64) vh (varg)
+  vc = i32.wrap_i64 vr
+  return vc
+}
+}
+"#,
+    )
+    .expect("parse coop");
+    let inst_coop = instantiate(m_coop).expect("inst coop");
+    for parallel in [false, true] {
+        let hub = temen_runtime::DeclaredCapHub::new();
+        let cfg = RunConfig {
+            parallel,
+            ..RunConfig::default()
+        };
+        let cut_before = runtime_cutover_count();
+        let mut session = inst_coop
+            .open_coop_session(
+                &cfg,
+                &[("ask", HostCap::declared_cap(Arc::clone(&hub), "ask", 1))],
+            )
+            .unwrap_or_else(|e| panic!("open_coop_session(parallel={parallel}): {e}"));
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "CoopSession(parallel={parallel}) must execute natively on temen-runtime"
+        );
+        let id = match session.pump().expect("pump 1") {
+            temen_run::SessionStep::CapPark { id } => id,
+            other => panic!("parallel={parallel}: expected CapPark, got {other:?}"),
+        };
+        let req = hub.get(id).expect("hub recorded CapPark request");
+        assert_eq!(req.args.as_slice(), &[7]);
+        assert!(session.answer_cap(id, 42));
+        match session.pump().expect("pump 2") {
+            temen_run::SessionStep::Done(outcome) => {
+                assert_eq!(outcome, Outcome::Returned(vec![Value::I32(42)]));
+            }
+            other => panic!("parallel={parallel}: expected Done, got {other:?}"),
+        }
+    }
+
+    // 3. `Limits { maps: Some(16), .. }` no longer falls back to the legacy path.
+    let m_maps = parse_module(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v = i64.const 42
+  return v
+}
+}
+"#,
+    )
+    .expect("parse maps");
+    let inst_maps = instantiate(m_maps).expect("inst maps");
+    let maps_cfg = RunConfig {
+        limits: Limits {
+            maps: Some(16),
+            ..Limits::default()
+        },
+        ..RunConfig::default()
+    };
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let cut_before = runtime_cutover_count();
+        let r = inst_maps
+            .run_with_caps(backend, &maps_cfg, &[])
+            .unwrap_or_else(|e| panic!("limits.maps on {backend:?}: {e}"));
+        assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(42)]));
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "limits.maps on {backend:?} must execute natively on temen-runtime"
+        );
+    }
+}

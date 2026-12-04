@@ -272,6 +272,8 @@ pub struct SpawnProcessPlan {
     pub child_pid: Option<i32>,
 }
 
+pub use temen_mem::SharedMem;
+
 /// Extended capability call outcome supporting `temen-runtime` domain process ops alongside
 /// standard [`CapOutcome`].
 pub enum CapResult {
@@ -283,6 +285,12 @@ pub enum CapResult {
     CloneDomain(CloneDomainPlan),
     /// Spawn a new process domain running a fresh image (`pspawn`): returns `child_pid`.
     SpawnProcess(SpawnProcessPlan),
+    /// Mint a host-supplied [`temen_mem::SharedMem`] (e.g. `host_fs_mmap`'s `FS_MAP_REGION`) into
+    /// the calling domain's powerbox as a §13 `SharedRegion` and return its handle.
+    MintSharedRegion {
+        mem: temen_mem::SharedMem,
+        outside_writers: bool,
+    },
 }
 
 /// Host capability dispatch hook for `call.cap`.

@@ -3621,6 +3621,9 @@ fn step_carrier_once(
                         let pid_or_err = execute_spawn_process(world, plan);
                         task.exec.deliver_results(&[pid_or_err]);
                     }
+                    CapResult::MintSharedRegion { .. } => {
+                        unreachable!("MintSharedRegion resolved in powerbox dispatch")
+                    }
                     CapResult::Kernel(CapOutcome::Ready(vals)) => {
                         world.maybe_activate_pending_freeze();
                         task.exec.deliver_results(&vals);
@@ -5469,7 +5472,8 @@ pub(crate) fn resume_inline_bytecode(
                     CapResult::Kernel(CapOutcome::Trap(t)) => return InlineOutcome::Trapped(t),
                     CapResult::ReplaceImage(_)
                     | CapResult::CloneDomain(_)
-                    | CapResult::SpawnProcess(_) => {
+                    | CapResult::SpawnProcess(_)
+                    | CapResult::MintSharedRegion { .. } => {
                         // Process ops cannot replace/fork an inline offer provider frame.
                         exec.deliver_results(&[temen_ir::errno::ENOSYS]);
                     }

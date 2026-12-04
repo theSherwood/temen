@@ -128,6 +128,23 @@ impl RuntimeSharedRegion {
         }))
     }
 
+    /// Wrap an already-constructed host [`SharedMem`] (e.g. a file-backed mapping from
+    /// `host_fs_mmap`'s `FS_MAP_REGION`) in a [`RuntimeSharedRegion`].
+    pub fn from_shared_mem(
+        mem: SharedMem,
+        region_id: u64,
+        mem_space: MemSpaceId,
+        outside_writers: bool,
+    ) -> Arc<RuntimeSharedRegion> {
+        Arc::new(RuntimeSharedRegion {
+            mem,
+            region_id,
+            mem_space,
+            outside_writers,
+            _refund: None,
+        })
+    }
+
     /// Validate that a `RegionPost` control block `(u64 bits at off, u32 seq at off + 8)` fits
     /// cleanly inside this region.
     #[inline]

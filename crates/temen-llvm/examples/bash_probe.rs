@@ -4,8 +4,6 @@
 //! ABI through `__vm_host_call`), and print stdout/stderr — the gap-walk driver for slices 3-4.
 //! Like `try_translate`, a probe, not a test.
 
-use temen_interp::{HostProcGrant, ProcHandler};
-
 fn main() {
     let ll = std::env::args()
         .nth(1)
@@ -76,34 +74,14 @@ fn main() {
         .ok()
         .map(|s| s.split(';').map(|x| x.to_string()).collect());
     let with_term = term_feed.is_some();
-    // `posix_cap` plus the /bin registration and terminal enable, which must happen inside the
-    // grant (module handles and the terminal input pipe live in the run's Host).
-    let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-    let fork = temen_posix::cap_fork_factory(&posix);
-    let p = posix.clone();
-    let cap = temen_run::HostCap::custom(temen_interp::cap_id::HOST_PROC, 0, move |h, _win| {
-        let (f, state) = make();
-        let handle = h.grant_host_proc(
-            HostProcGrant::new(ProcHandler::Sync(f), state).forkable(std::sync::Arc::clone(&fork)),
-        );
-        let (door, armed) = temen_posix::cap_signal_source(&p);
-        h.set_signal_source(door, armed);
-        h.push_exec_remap_hook(temen_posix::cap_exec_remap_hook(&p));
-        let (names, sigs) = temen_posix::cap_vtable();
-        h.set_host_proc_vtable(handle, names, sigs);
-        for (path, m, wl) in &bins {
-            let mh = h.grant_module(m);
-            p.register_executable(path, mh, *wl);
-        }
-        if with_term {
-            p.enable_terminal(h);
-            // #1122 — let the cooperative bytecode driver BLOCK for the feeder's keystrokes at
-            // its all-parked point instead of faulting as a deadlock. Inert on the other tiers
-            // (the tree-walker wires its own scheduler doors; the parallel driver polls).
-            h.arm_external_wake();
-        }
-        handle
-    });
+    let (cap, posix) = if with_term {
+        temen_run::posix::posix_cap_terminal(0, 0)
+    } else {
+        temen_run::posix::posix_cap(0, 0, Vec::new())
+    };
+    for (path, m, _wl) in &bins {
+        posix.register_executable_module(path, std::sync::Arc::new(m.clone()));
+    }
     let feeder = term_feed.map(|lines| {
         let px = posix.clone();
         std::thread::spawn(move || {

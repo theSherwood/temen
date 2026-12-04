@@ -429,9 +429,10 @@ impl CapHandler for PosixCapHandler {
     ) -> CapOutcome {
         match self.call_ex(domain, ctx, handle, type_id, op, args, mem) {
             CapResult::Kernel(o) => o,
-            CapResult::ReplaceImage(_) | CapResult::CloneDomain(_) | CapResult::SpawnProcess(_) => {
-                CapOutcome::Ready(vec![crate::ENOSYS])
-            }
+            CapResult::ReplaceImage(_)
+            | CapResult::CloneDomain(_)
+            | CapResult::SpawnProcess(_)
+            | CapResult::MintSharedRegion { .. } => CapOutcome::Ready(vec![crate::ENOSYS]),
         }
     }
 
