@@ -16,8 +16,8 @@
 // or first writing to a full one — ends with exit 14 and the reply written: where the host suspends
 // (Chromium), after one tier-up and one resume; where it cannot (Node), interpreted. A leaf that
 // spawns a leaf and waits for it ends with exit 25 and the kid's file: where the host suspends, both
-// tier up, and the spawner resumes at each of its two calls, the kid running while it waits; where
-// it cannot, only the kid tiers up.
+// tier up, and the spawner resumes when its wait returns, the kid running while it waits; where it
+// cannot, only the kid tiers up.
 //
 // Usage:  node browser-nim-leaf-test.mjs [module.wasm]   (build the threads cdylib first)
 
@@ -72,11 +72,12 @@ const check = (host, r, suspends) => {
     }
   }
   // Where the host suspends, the spawner and its kid both run emitted. The toolchain outlines each
-  // POSIX call into a one-op wrapper (#2608), so the spawner's own code is emitted and its frames
-  // wait at each of its two calls, the spawn and the wait: two resumes, the kid running while they
-  // wait. Where it cannot suspend, only the kid runs emitted.
+  // POSIX call into a one-op wrapper (#2608), so the spawner's own code is emitted: `pspawn`
+  // enqueues the kid synchronously inside the bounce, and `wait4` suspends the spawner's frames
+  // while the kid runs, resuming once when `wait4` returns. Where the host cannot suspend, only the
+  // kid runs emitted.
   ended('spawns and waits', r.spawn, 25, 'leaf');
-  const [tierups, resumes] = suspends ? [2, 2] : [1, 0];
+  const [tierups, resumes] = suspends ? [2, 1] : [1, 0];
   if (r.spawn.leafTierups.length !== tierups || r.spawn.resumes !== resumes) {
     fail(`${host}: a leaf that spawns and waits: ${r.spawn.leafTierups.length} tier-ups and `
       + `${r.spawn.resumes} resumes (want ${tierups} and ${resumes})`);
