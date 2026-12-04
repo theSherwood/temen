@@ -1054,6 +1054,7 @@ pub fn host_fs_crashy(root: PathBuf) -> HostCap {
 /// file into its window (zero-copy, page-cache coherent with the same file's `pread`/`pwrite`) instead
 /// of the copy-in emulation. The guest shim falls back to `FS_MMAP` when granted a plain `host_fs`.
 pub fn host_fs_mmap(root: PathBuf) -> HostCap {
+    let root_rt = root.clone();
     HostCap::host_proc_region(0, move |payer| {
         let mut st = HostFsState::new(root.clone(), None, payer);
         let h = Box::new(
@@ -1068,10 +1069,17 @@ pub fn host_fs_mmap(root: PathBuf) -> HostCap {
         // Open host files and directories, guest-visible cursors: `Uncaptured` (#1699).
         (h, temen_interp::CapState::Uncaptured)
     })
+    .with_runtime_cap_handler(0, move || {
+        Arc::new(HostFsCapHandler {
+            st: Mutex::new(HostFsState::new_untracked(root_rt.clone(), None)),
+            allow_map_region: true,
+        })
+    })
 }
 
 struct HostFsCapHandler {
     st: Mutex<HostFsState>,
+    allow_map_region: bool,
 }
 
 impl CapHandler for HostFsCapHandler {
@@ -1091,6 +1099,51 @@ impl CapHandler for HostFsCapHandler {
             .unwrap_or_else(|e| e.into_inner())
             .handle_kernel(op, args, mem);
         CapOutcome::Ready(vec![r])
+    }
+
+    fn call_ex(
+        &self,
+        domain: DomainId,
+        ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn KernelGuestMem>,
+    ) -> temen_runtime::CapResult {
+        if op == FS_MAP_REGION {
+            if !self.allow_map_region {
+                return temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![EINVAL]));
+            }
+            let a = |i: usize| args.get(i).copied().unwrap_or(0);
+            let (fd, foff, len) = (a(0), a(1), a(2));
+            if foff != 0 || len <= 0 {
+                return temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![EINVAL]));
+            }
+            let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(Some(o)) = st.open.get(fd as usize) else {
+                return temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![EBADF]));
+            };
+            #[cfg(unix)]
+            {
+                return match temen_runtime::SharedMem::try_from_file(&o.file, len as usize) {
+                    Ok(shm) => temen_runtime::CapResult::MintSharedRegion {
+                        mem: shm,
+                        outside_writers: true,
+                    },
+                    Err(raw) => {
+                        let e = io_errno(&std::io::Error::from_raw_os_error(raw));
+                        temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![e]))
+                    }
+                };
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (o, len);
+                return temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![EINVAL]));
+            }
+        }
+        temen_runtime::CapResult::Kernel(self.call(domain, ctx, handle, type_id, op, args, mem))
     }
 }
 
@@ -1116,6 +1169,7 @@ fn host_fs_impl(root: PathBuf, crashy: bool) -> HostCap {
                 root_rt.clone(),
                 crashy.then(CrashCtl::default),
             )),
+            allow_map_region: false,
         })
     })
 }

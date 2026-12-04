@@ -352,6 +352,53 @@ mod imp {
             })
         }
 
+        /// Map `len` bytes from offset 0 of `file` as a shared, hardware-aliasable [`SharedMem`]
+        /// (duplicating the file descriptor so the mapping stays coherent with the file's page
+        /// cache and outlives the caller's handle). Grows a shorter file to the page-rounded
+        /// mapping size so whole-page `MAP_SHARED` accesses never fault past EOF.
+        pub fn try_from_file(file: &std::fs::File, len: usize) -> Result<SharedMem, i32> {
+            let page = host_page_size() as usize;
+            let cap = len
+                .max(1)
+                .div_ceil(page)
+                .checked_mul(page)
+                .ok_or(libc::ENOMEM)?;
+            let dup = file
+                .try_clone()
+                .map_err(|e| e.raw_os_error().unwrap_or(libc::EMFILE))?;
+            let meta = dup
+                .metadata()
+                .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+            if (meta.len() as usize) < cap {
+                dup.set_len(cap as u64)
+                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+            }
+            let fd: OwnedFd = dup.into();
+            // SAFETY: maps `[0, cap)` RW shared of `fd` into host VA; file length >= cap.
+            let ptr = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    cap,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                let err = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::ENOMEM);
+                return Err(err);
+            }
+            Ok(SharedMem {
+                fd,
+                ptr: ptr as *mut u8,
+                cap,
+                len,
+            })
+        }
+
         #[inline]
         pub fn len(&self) -> u64 {
             self.len as u64
