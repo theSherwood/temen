@@ -288,6 +288,7 @@ block 0 () {
     match pump.pump() {
         PumpStep::Idle { next_deadline_ns } => assert!(next_deadline_ns.is_none()),
         PumpStep::Done(o) => panic!("expected Idle, got Done({:?})", o.exit),
+        _ => panic!("unexpected PumpStep"),
     }
 
     // 2. Host satisfies cap and wakes -> guest proceeds to 10s futex wait -> returns Idle with timer!
@@ -299,13 +300,14 @@ block 0 () {
             assert!(next_deadline_ns.is_some(), "expected finite futex deadline");
         }
         PumpStep::Done(o) => panic!("expected Idle on futex timeout, got Done({:?})", o.exit),
+        _ => panic!("unexpected PumpStep"),
     }
 
     // 3. Host advances virtual time by 10s -> futex times out (WAIT_TIMED_OUT = 2) -> 50 + 2 = 52!
     pump.pass_time(10_000_000_000);
     match pump.pump() {
         PumpStep::Done(out) => assert_eq!(out.exit, ContextExit::Returned(vec![52])),
-        PumpStep::Idle { .. } => panic!("expected Done after pass_time"),
+        _ => panic!("expected Done after pass_time"),
     }
 }
 

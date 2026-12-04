@@ -632,6 +632,23 @@ impl CapHandler for PosixCapHandler {
             .take();
         apply_exec_commit(&self.proc_, None, new_heap, remap_pairs);
     }
+
+    fn import_parks(
+        &self,
+        _handle: i32,
+        _type_id: u32,
+        name: &str,
+    ) -> Option<temen_runtime::OpParks> {
+        crate::classify_import_parks(&self.world, &self.proc_, name)
+    }
+
+    fn handler_parks(&self, _handle: i32, _type_id: u32) -> temen_runtime::OpParks {
+        temen_runtime::OpParks::Otherwise
+    }
+
+    fn host_procs_park(&self) -> temen_runtime::OpParks {
+        temen_runtime::OpParks::Otherwise
+    }
 }
 
 impl PosixCapHandler {

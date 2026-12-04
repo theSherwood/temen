@@ -2540,6 +2540,41 @@ pub fn bind_with_fork(
 /// personality lock is held, taking the world before the process as every op does (#1896).
 struct SignalDoor(Arc<Mutex<Proc>>, Arc<Mutex<World>>);
 
+/// #1896 — single shared classification of how a POSIX op `import` can park the process, used by
+/// both `SignalDoor` (`temen-interp`) and `PosixCapHandler` (`temen-runtime`) per Invariant 15.
+pub(crate) fn classify_import_parks(
+    world: &Arc<Mutex<World>>,
+    proc_: &Arc<Mutex<Proc>>,
+    import: &str,
+) -> Option<temen_runtime::OpParks> {
+    let op = resolve_import(import)?.op;
+    if NEVER_PARKS.contains(&op) {
+        return Some(temen_runtime::OpParks::Never);
+    }
+    if op == OP_WAIT4 || op == OP_PSPAWN {
+        return Some(temen_runtime::OpParks::OnChildren);
+    }
+    if op != OP_READ && op != OP_WRITE {
+        return Some(temen_runtime::OpParks::Otherwise);
+    }
+    let terminal = world
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .terminal
+        .is_some();
+    let p = proc_.lock().unwrap_or_else(|e| e.into_inner());
+    let blocks = p.fds.iter().flatten().any(|f| match f {
+        FdEntry::File(_) | FdEntry::CorePipe(_) => false,
+        FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => terminal,
+        _ => true,
+    });
+    Some(if blocks {
+        temen_runtime::OpParks::Otherwise
+    } else {
+        temen_runtime::OpParks::Never
+    })
+}
+
 /// #1896 — the ops that never park a process, whatever it holds: the file, directory, environment
 /// and identity ops, and adopting a pipe's ends. [`SignalDoor::import_parks`] answers `read`/`write`
 /// by what the process holds, and `wait4` and `pspawn` park only on children. Every op not here — a
@@ -2739,39 +2774,14 @@ impl SignalSource for SignalDoor {
         Some(fds.chain(p.term_in.as_ref().map(|t| t.get())).collect())
     }
 
-    /// #1896 — how this personality's op `import` can park the process. The ops in [`NEVER_PARKS`]
-    /// never do, and `wait4` and `pspawn` park only on children. A `read` or `write` parks when the
-    /// process holds something it could block on — a pipe end, a socket, or stdio on a terminal; any
-    /// other op may park. A core pipe end is not one: the op redirects to the core pipe's stream call,
-    /// which parks in its place and which the engine answers for. `None` for an import that is not
-    /// this personality's.
+    /// #1896 — how this personality's op `import` can park the process. Delegates to the single
+    /// shared [`classify_import_parks`] table used by both `temen-interp` and `temen-runtime`.
     fn import_parks(&self, import: &str) -> Option<OpParks> {
-        let op = resolve_import(import)?.op;
-        if NEVER_PARKS.contains(&op) {
-            return Some(OpParks::Never);
-        }
-        if op == OP_WAIT4 || op == OP_PSPAWN {
-            return Some(OpParks::OnChildren);
-        }
-        if op != OP_READ && op != OP_WRITE {
-            return Some(OpParks::Otherwise);
-        }
-        let terminal = self
-            .1
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .terminal
-            .is_some();
-        let p = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let blocks = p.fds.iter().flatten().any(|f| match f {
-            FdEntry::File(_) | FdEntry::CorePipe(_) => false,
-            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => terminal,
-            _ => true,
-        });
-        Some(if blocks {
-            OpParks::Otherwise
-        } else {
-            OpParks::Never
+        Some(match classify_import_parks(&self.1, &self.0, import)? {
+            temen_runtime::OpParks::Never => OpParks::Never,
+            temen_runtime::OpParks::OnChildren => OpParks::OnChildren,
+            temen_runtime::OpParks::OnHost => OpParks::OnHost,
+            temen_runtime::OpParks::Otherwise => OpParks::Otherwise,
         })
     }
 

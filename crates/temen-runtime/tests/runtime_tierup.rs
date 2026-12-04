@@ -1,0 +1,628 @@
+//! Integration tests for browser wasm-JIT tier-up, §22 `JitInvoke`, `DeclaredCapHub` `CapPark`,
+//! slice-bounded `pump_for`, suspending-leaf `bounce`/`Resume`, and `BytecodeMem` page-map
+//! introspection on `temen-runtime::CoopPump` (`#3191` Stage 3b-2b PR 2b-4a).
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use temen_ir::{cap_id, ValType};
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{
+    compile_bytecode, CapRouter, CoopPump, DeclaredCapHub, Footprint, GrantKind, Hotness,
+    InitialGrant, ProgramEmit, PumpStep, RunConfig, StdPowerbox, TierUpConfig,
+};
+
+fn parse(src: &str) -> temen_ir::Module {
+    let m = temen_text::parse_module(src).expect("parse module");
+    temen_verify::verify_module(&m).expect("verify module");
+    m
+}
+
+#[test]
+fn region_tierup_direct_and_indirect() {
+    let m = parse(
+        r#"
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = call 1 (v0)
+  v2 = ref.func 1
+  v3 = call.dyn (i64) -> (i64) v2 (v1)
+  return v3
+}
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 10
+  v2 = i64.add v0 v1
+  return v2
+}
+}
+"#,
+    );
+    let eng = compile_bytecode(&m).expect("compile");
+    let tierup = TierUpConfig {
+        root: ProgramEmit {
+            eligible: Arc::from([false, true]),
+            page_checked: false,
+            hot: Hotness::default(),
+        },
+        leaf: None,
+        modules: None,
+    };
+    let mut pump =
+        CoopPump::new_with_tierup(eng, 0, &[5], RunConfig::default(), tierup).expect("pump");
+    let mut hits = Vec::new();
+    let out = loop {
+        match pump.pump() {
+            PumpStep::TierUp {
+                module,
+                func,
+                argv,
+                mapped,
+                memory,
+            } => {
+                assert_eq!(module, 0);
+                assert_eq!(func, 1);
+                assert_eq!(mapped, 0);
+                assert!(memory.is_none());
+                assert!(pump.pending_task().is_some());
+                hits.push(argv[0]);
+                // Emulated emitted wasm computes arg + 100 (distinct from interpreter's + 10)
+                // to prove the emitted tier actually ran both direct and indirect calls.
+                pump.deliver_tierup(&[argv[0] + 100]);
+            }
+            PumpStep::Done(out) => break out,
+            other => panic!("unexpected PumpStep: {:?}", std::mem::discriminant(&other)),
+        }
+    };
+    assert_eq!(hits, vec![5, 105]);
+    assert_eq!(out.exit, ContextExit::Returned(vec![205]));
+    assert!(pump.pending_task().is_none());
+}
+
+#[test]
+fn hotness_throttling_cools_and_rewarms() {
+    // f0 calls f1(arg) 6 times: first 2 tier up with low work (1 < per_call=10) -> cools;
+    // next 2 run interpreted with loop work >= 10 -> rewarms; final 2 tier up again!
+    let m = parse(
+        r#"
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 0
+  v1 = i64.const 0
+  br 1(v0, v1)
+}
+block 1 (vi: i64, vacc: i64) {
+  v2 = i64.const 6
+  v3 = i64.lt_s vi v2
+  br_if v3 2(vi, vacc) 3(vacc)
+}
+block 2 (vi: i64, vacc: i64) {
+  v4 = i64.const 12
+  v5 = call 1 (v4)
+  v6 = i64.add vacc v5
+  v7 = i64.const 1
+  v8 = i64.add vi v7
+  br 1(v8, v6)
+}
+block 3 (vacc: i64) {
+  return vacc
+}
+}
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  v0 = i64.const 0
+  br 1(v0, vn)
+}
+block 1 (vi: i64, vn: i64) {
+  v1 = i64.lt_s vi vn
+  br_if v1 2(vi, vn) 3(vi)
+}
+block 2 (vi: i64, vn: i64) {
+  v2 = i64.const 1
+  v3 = i64.add vi v2
+  br 1(v3, vn)
+}
+block 3 (vret: i64) {
+  return vret
+}
+}
+"#,
+    );
+    let eng = compile_bytecode(&m).expect("compile");
+    let tierup = TierUpConfig {
+        root: ProgramEmit {
+            eligible: Arc::from([false, true]),
+            page_checked: false,
+            hot: Hotness {
+                per_call: 10,
+                window: 2,
+            },
+        },
+        leaf: None,
+        modules: None,
+    };
+    let mut pump =
+        CoopPump::new_with_tierup(eng, 0, &[], RunConfig::default(), tierup).expect("pump");
+    let mut tierup_count = 0usize;
+    let out = loop {
+        match pump.pump() {
+            PumpStep::TierUp { func, argv, .. } => {
+                assert_eq!(func, 1);
+                tierup_count += 1;
+                // First 2 crossings report low work (1) to cool f1; after re-warming, report high work.
+                pump.set_emitted_work(if tierup_count <= 2 { 1 } else { 20 });
+                pump.deliver_tierup(&[argv[0]]);
+            }
+            PumpStep::Done(out) => break out,
+            _ => panic!("unexpected step"),
+        }
+    };
+    // Calls 1 & 2 tier up (cold after 2); calls 3 & 4 run interpreted and rewarm; calls 5 & 6 tier up.
+    assert_eq!(tierup_count, 4);
+    assert_eq!(out.exit, ContextExit::Returned(vec![72]));
+}
+
+#[test]
+fn tierup_declines_on_ro_data_unless_page_checked() {
+    let m = parse(
+        r#"
+memory 16
+data ro 16384 "\x2a\x00\x00\x00\x00\x00\x00\x00"
+func () -> (i64) {
+block 0 () {
+  v0 = call 1 ()
+  return v0
+}
+}
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 16384
+  v1 = i64.load v0
+  return v1
+}
+}
+"#,
+    );
+
+    // 1. Without page_checked: RO data page makes scalar_extent() == None -> declines to interp.
+    let mut pump_unpaged = CoopPump::new_with_tierup(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[],
+        RunConfig::default(),
+        TierUpConfig {
+            root: ProgramEmit {
+                eligible: Arc::from([false, true]),
+                page_checked: false,
+                hot: Hotness::default(),
+            },
+            leaf: None,
+            modules: None,
+        },
+    )
+    .expect("pump_unpaged");
+    assert!(pump_unpaged.window_scalar_extent().is_none());
+    let mut unpaged_hits = 0usize;
+    let out = loop {
+        match pump_unpaged.pump() {
+            PumpStep::TierUp { .. } => {
+                unpaged_hits += 1;
+                pump_unpaged.deliver_tierup(&[0]);
+            }
+            PumpStep::Done(out) => break out,
+            _ => panic!("unexpected step"),
+        }
+    };
+    assert_eq!(unpaged_hits, 0, "unpaged tier-up must decline on RO data");
+    assert_eq!(out.exit, ContextExit::Returned(vec![42]));
+
+    // 2. With page_checked: surfaces TierUp with reserved_size and exact mem_map_info().
+    let mut pump_paged = CoopPump::new_with_tierup(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[],
+        RunConfig::default(),
+        TierUpConfig {
+            root: ProgramEmit {
+                eligible: Arc::from([false, true]),
+                page_checked: true,
+                hot: Hotness::default(),
+            },
+            leaf: None,
+            modules: None,
+        },
+    )
+    .expect("pump_paged");
+    let mut paged_hits = 0usize;
+    let out = loop {
+        match pump_paged.pump() {
+            PumpStep::TierUp { func, mapped, .. } => {
+                assert_eq!(func, 1);
+                assert_eq!(mapped, 1 << 16);
+                let (page, initial, reserved, entries) =
+                    pump_paged.mem_map_info().expect("mem_map_info");
+                assert_eq!(page, 4096);
+                assert_eq!(initial, 1 << 16);
+                assert_eq!(reserved, 1 << 16);
+                // Page at 16384 must be Ro (kind == 0).
+                assert!(
+                    entries.contains(&(16384, 0)),
+                    "expected Ro entry at 16384: {entries:?}"
+                );
+                paged_hits += 1;
+                let mut io = [0i64; 4];
+                let n = pump_paged
+                    .bounce(1, &mut io, None)
+                    .expect("bounce ok")
+                    .expect("sync bounce");
+                assert_eq!(n, 1);
+                pump_paged.deliver_tierup(&io[..n]);
+            }
+            PumpStep::Done(out) => break out,
+            _ => panic!("unexpected step"),
+        }
+    };
+    assert_eq!(paged_hits, 1);
+    assert_eq!(out.exit, ContextExit::Returned(vec![42]));
+}
+
+#[test]
+fn leaf_tierup_bounce_parks_on_declared_cap_and_resumes() {
+    let m = parse(
+        r#"
+import 0 "ask" (i64) -> (i64)
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = call 1 (v0)
+  return v1
+}
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = call.import 0 (v0)
+  v2 = i64.const 100
+  v3 = i64.add v1 v2
+  return v3
+}
+}
+"#,
+    );
+    let hub = DeclaredCapHub::new();
+    let mut router = CapRouter::new();
+    router.route_handle(cap_id::HOST_PROC, 10, hub.handler("ask"));
+    let cfg = RunConfig {
+        caps: Arc::new(router),
+        initial_grants: vec![InitialGrant {
+            name: "ask".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::HOST_PROC,
+                inner_handle: 10,
+            },
+        }],
+        declared_caps: Some(Arc::clone(&hub)),
+        ..RunConfig::default()
+    };
+
+    let saw_offer = Arc::new(AtomicBool::new(false));
+    let saw_offer_cb = Arc::clone(&saw_offer);
+    let tierup = TierUpConfig {
+        root: ProgramEmit::default(),
+        leaf: Some(Arc::new(move |offer| {
+            assert_eq!(offer.module, 0);
+            assert_eq!(offer.entry, 0);
+            assert!(!offer.paged);
+            assert!(
+                offer.parks,
+                "DeclaredCapHub import must classify leaf as parks=true"
+            );
+            saw_offer_cb.store(true, Ordering::Release);
+            true
+        })),
+        modules: None,
+    };
+
+    let mut pump =
+        CoopPump::new_with_tierup(compile_bytecode(&m).expect("compile"), 0, &[7], cfg, tierup)
+            .expect("pump");
+    assert!(saw_offer.load(Ordering::Acquire));
+
+    // 1. First pump surfaces whole-process leaf TierUp at entry func 0.
+    match pump.pump() {
+        PumpStep::TierUp {
+            module, func, argv, ..
+        } => {
+            assert_eq!(module, 0);
+            assert_eq!(func, 0);
+            assert_eq!(&*argv, &[7]);
+        }
+        _ => panic!("expected leaf TierUp"),
+    }
+
+    // 2. Emitted leaf bounces into func 1 which calls declared cap "ask" and parks -> Ok(None).
+    let mut io = [7i64, 0, 0, 0];
+    assert_eq!(pump.bounce(1, &mut io, None).expect("bounce park"), None);
+
+    // 3. Next pump surfaces CapPark { id } for the parked host capability.
+    let cap_id_req = match pump.pump() {
+        PumpStep::CapPark { id } => id,
+        _ => panic!("expected CapPark"),
+    };
+    let req = hub.get(cap_id_req).expect("request recorded");
+    assert_eq!(req.name, "ask");
+    assert_eq!(req.args, vec![7]);
+
+    // 4. Host completes the capability with 42 -> next pump resumes the suspended leaf bounce!
+    assert!(hub.provide_cap(cap_id_req, 42, Some(&pump.waits())));
+    let resumed = match pump.pump() {
+        PumpStep::Resume { results } => results,
+        _ => panic!("expected Resume after provide_cap"),
+    };
+    assert_eq!(&*resumed, &[142]);
+
+    // 5. Emitted leaf finishes and delivers final result.
+    pump.deliver_tierup(&[resumed[0] + 1]);
+    match pump.pump() {
+        PumpStep::Done(out) => assert_eq!(out.exit, ContextExit::Returned(vec![143])),
+        _ => panic!("expected Done"),
+    }
+}
+
+#[test]
+fn jit_invoke_wasm_and_slot_introspection() {
+    // §22 unit: `func (i64) -> (i64) { return arg + 7 }` with memory 16 matching parent.
+    let unit_mod = parse(
+        r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 7
+  v2 = i64.add v0 v1
+  return v2
+}
+}
+"#,
+    );
+    let unit_bytes = temen_encode::encode_module(&unit_mod);
+    let unit_len = unit_bytes.len();
+    let host_src = format!(
+        r#"
+memory 16
+import 0 "vm_jit_compile" (i64, i64) -> (i64)
+import 1 "vm_jit_install" (i64) -> (i64)
+import 2 "vm_jit_invoke2" (i64, i64) -> (i64)
+import 3 "vm_jit_release" (i64) -> (i64)
+func () -> (i64) {{
+block 0 () {{
+  v1 = i64.const 20480
+  v2 = i64.const {unit_len}
+  v3 = call.import 0 (v1, v2)
+  v4 = call.import 1 (v3)
+  v5 = i64.const 35
+  v6 = call.import 2 (v3, v5)
+  v7 = call.import 3 (v3)
+  v4_32 = i32.wrap_i64 v4
+  v8 = call.dyn (i64) -> (i64) v4_32 (v6)
+  return v8
+}}
+}}
+"#
+    );
+    let mut host_mod = parse(&host_src);
+    host_mod.data.push(temen_ir::Data {
+        offset: 20480,
+        readonly: false,
+        bytes: unit_bytes,
+    });
+
+    let fake_wasm: Arc<[u8]> = Arc::from(&b"\0asm\x01\x00\x00\x00"[..]);
+    let emit_count = Arc::new(AtomicUsize::new(0));
+    let emit_count_cb = Arc::clone(&emit_count);
+    let fake_wasm_cb = Arc::clone(&fake_wasm);
+
+    let mut cfg = RunConfig {
+        jit_wasm_emitter: Some(Arc::new(move |_m| {
+            emit_count_cb.fetch_add(1, Ordering::AcqRel);
+            Some(Arc::clone(&fake_wasm_cb))
+        })),
+        ..RunConfig::default()
+    }
+    .with_jit(4);
+    let pb = StdPowerbox::new(Vec::new());
+    pb.configure_run(&mut cfg);
+
+    let mut pump =
+        CoopPump::new(compile_bytecode(&host_mod).expect("compile"), 0, &[], cfg).expect("pump");
+    assert_eq!(pump.jit_table_log2(), 4);
+    let gen0 = pump.table_gen();
+
+    let mut saw_invoke = false;
+    let out = loop {
+        match pump.pump() {
+            PumpStep::JitInvoke {
+                code,
+                wasm,
+                argv,
+                params,
+                results,
+                mapped,
+                memory,
+            } => {
+                saw_invoke = true;
+                assert!(code >= 1);
+                assert_eq!(&*wasm, &*fake_wasm);
+                assert_eq!(&*argv, &[35]);
+                assert_eq!(&*params, &[ValType::I64]);
+                assert_eq!(&*results, &[ValType::I64]);
+                assert_eq!(mapped, 1 << 16);
+                assert!(memory.is_none());
+                // Install already happened before invoke -> table_gen moved and slot 1 holds unit 1!
+                assert!(pump.table_gen() > gen0);
+                let (dom_id, unit_id) = pump.slot_unit(1).expect("installed slot 1");
+                assert_eq!(dom_id, 0);
+                assert_eq!(unit_id, code as u32);
+                assert_eq!(pump.jit_unit_wasm(unit_id).as_deref(), Some(&*fake_wasm));
+                let (ep, er) = pump.jit_unit_sig(unit_id).expect("unit sig");
+                assert_eq!(&*ep, &[ValType::I64]);
+                assert_eq!(&*er, &[ValType::I64]);
+                // Bounce into installed slot 1 directly from emitted JIT frame!
+                let mut io = [10i64, 0];
+                let n = pump
+                    .bounce(1, &mut io, None)
+                    .expect("bounce installed unit")
+                    .expect("sync");
+                assert_eq!(n, 1);
+                assert_eq!(io[0], 17);
+                // Return 35 + 100 = 135 from emulated wasm invoke.
+                pump.deliver_jit_invoke_vals(&[135]);
+            }
+            PumpStep::Done(out) => break out,
+            _ => panic!("unexpected step"),
+        }
+    };
+    assert!(saw_invoke);
+    assert_eq!(emit_count.load(Ordering::Acquire), 1);
+    // After `Jit.release`, `call.dyn` still called installed slot 1 (135 + 7 = 142)!
+    assert_eq!(out.exit, ContextExit::Returned(vec![142]));
+    // Unit metadata stays inspectable via slot_unit even after handle release!
+    assert!(pump.slot_unit(1).is_some());
+}
+
+#[test]
+fn pump_for_slice_budget_pauses_and_resumes() {
+    let m = parse(
+        r#"
+func (i64) -> (i64) {
+block 0 (vn: i64) {
+  v0 = i64.const 0
+  br 1(v0, vn)
+}
+block 1 (vi: i64, vn: i64) {
+  v1 = i64.lt_s vi vn
+  br_if v1 2(vi, vn) 3(vi)
+}
+block 2 (vi: i64, vn: i64) {
+  v2 = i64.const 1
+  v3 = i64.add vi v2
+  br 1(v3, vn)
+}
+block 3 (vret: i64) {
+  return vret
+}
+}
+"#,
+    );
+    let mut pump = CoopPump::new(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[200],
+        RunConfig::default(),
+    )
+    .expect("pump");
+    let mut pauses = 0usize;
+    let out = loop {
+        match pump.pump_for(15) {
+            PumpStep::Paused => pauses += 1,
+            PumpStep::Done(out) => break out,
+            _ => panic!("unexpected step"),
+        }
+    };
+    assert!(pauses >= 5, "expected multiple Paused slices, got {pauses}");
+    assert_eq!(out.exit, ContextExit::Returned(vec![200]));
+}
+
+#[test]
+fn external_region_no_seed_page_map_and_footprint() {
+    let m = parse(
+        r#"
+memory 16
+data 16384 "\x11\x22\x33\x44"
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 16384
+  v1 = i64.load v0
+  return v1
+}
+}
+"#,
+    );
+    let region = Arc::new(temen_mem::Region::new(1 << 16, 4096));
+    // Pre-write sentinel value 0xAABB_CCDD into the external region; with seed=false it must stay!
+    region.write_from(16384, &0xAABB_CCDDu64.to_le_bytes());
+    let cfg = RunConfig {
+        external_region: Some(Arc::clone(&region)),
+        external_region_seed: false,
+        external_region_page_map: Some(vec![(16384, 0)]), // mark page 16384 Ro
+        ..RunConfig::default()
+    };
+    let mut pump =
+        CoopPump::new(compile_bytecode(&m).expect("compile"), 0, &[], cfg).expect("pump");
+    assert_eq!(
+        pump.footprint(),
+        Footprint {
+            windows: 1,
+            units: 1,
+        }
+    );
+    let (page, initial, reserved, entries) = pump.mem_map_info().expect("map_info");
+    assert_eq!(page, 4096);
+    assert_eq!(initial, 1 << 16);
+    assert_eq!(reserved, 1 << 16);
+    assert!(entries.contains(&(16384, 0)));
+    assert_eq!(
+        pump.read_window(16384, 8),
+        Some(0xAABB_CCDDu64.to_le_bytes().to_vec())
+    );
+    let active_reg = pump.active_region().expect("active_region");
+    assert_eq!(active_reg.len(), 1 << 16);
+    pump.record_fault_addr(0x1234);
+    match pump.pump() {
+        PumpStep::Done(out) => {
+            assert_eq!(out.exit, ContextExit::Returned(vec![0xAABB_CCDD]));
+            assert_eq!(out.fault_addr, Some(0x1234));
+        }
+        _ => panic!("expected Done"),
+    }
+}
+
+#[test]
+fn deliver_tierup_trap_ends_domain_cleanly() {
+    let m = parse(
+        r#"
+func () -> (i64) {
+block 0 () {
+  v0 = call 1 ()
+  return v0
+}
+}
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 1
+  return v0
+}
+}
+"#,
+    );
+    let mut pump = CoopPump::new_with_tierup(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[],
+        RunConfig::default(),
+        TierUpConfig {
+            root: ProgramEmit {
+                eligible: Arc::from([false, true]),
+                page_checked: false,
+                hot: Hotness::default(),
+            },
+            leaf: None,
+            modules: None,
+        },
+    )
+    .expect("pump");
+    assert!(matches!(pump.pump(), PumpStep::TierUp { func: 1, .. }));
+    pump.deliver_tierup_trap(Trap::DivByZero);
+    match pump.pump() {
+        PumpStep::Done(out) => assert_eq!(out.exit, ContextExit::Trapped(Trap::DivByZero)),
+        _ => panic!("expected Done(Trapped(DivByZero))"),
+    }
+}

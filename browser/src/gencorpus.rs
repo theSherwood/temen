@@ -19,7 +19,6 @@ use temen_durable::{
     init_durable_window, transform_module, write_state, STATE_NORMAL, STATE_REWINDING,
     STATE_UNWINDING,
 };
-use temen_interp::Value;
 
 // Three op-family kernels lifted verbatim from `crates/temen/tests/bytecode_diff.rs` (known parseable
 // and engine-supported), plus a divide-by-zero trap kernel.
@@ -2101,7 +2100,7 @@ block 0 () {
 /// Args fed to each kernel (all `(i64) -> (i64)`), incl. negatives and a large value.
 const ARGS: &[i64] = &[0, 1, 2, 5, 64, 1000, -1, -1000, 100_000];
 
-fn native(m: &temen_ir::Module, args: &[Value]) -> (i32, i64) {
+fn native(m: &temen_ir::Module, args: &[i64]) -> (i32, i64) {
     run_exec(m, args)
 }
 
@@ -2148,7 +2147,7 @@ fn main() {
             "  {{\"name\":\"{name}\",\"file\":\"{file}\",\"nargs\":{nargs},\"cases\":["
         ));
         for (j, &arg) in args.iter().enumerate() {
-            let call_args: &[Value] = if *nargs == 1 { &[Value::I64(arg)] } else { &[] };
+            let call_args: &[i64] = if *nargs == 1 { &[arg] } else { &[] };
             let (status, value) = native(&m, call_args);
             // i64s as JSON strings so JS keeps full precision (BigInt).
             json.push_str(&format!(
@@ -2268,7 +2267,7 @@ fn main() {
                 "  {{\"name\":\"{name}\",\"file\":\"{file}\",\"nargs\":1,\"cases\":["
             ));
             for (j, &arg) in sweep.iter().enumerate() {
-                let (status, value) = native(&m, &[Value::I64(arg)]);
+                let (status, value) = native(&m, &[arg]);
                 json.push_str(&format!(
                     "{}{{\"arg\":\"{arg}\",\"status\":{status},\"value\":\"{value}\"}}",
                     if j == 0 { "" } else { "," }

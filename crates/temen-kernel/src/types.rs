@@ -520,6 +520,14 @@ pub enum Step {
     /// request the page from the child's pager (blocking the whole vCPU, never yielding
     /// `FIBER_PARKED`) and resume on supply or trap `MemoryFault` on refusal.
     PageFault { addr: u64 },
+    /// Browser wasm-JIT tier-up pause (`Engine::Bytecode` cooperative/worker tier-up):
+    /// caller reached an eligible hot call to `(module, func)` with raw i64 `args`.
+    /// Caller's pending result destination is armed; deliver results via `deliver_results`.
+    TierUp {
+        module: u32,
+        func: u32,
+        args: Box<[i64]>,
+    },
 }
 
 /// Outcome of a synchronous or parking capability call invoked via [`KernelOps::call_cap`].

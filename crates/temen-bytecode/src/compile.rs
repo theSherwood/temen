@@ -661,6 +661,10 @@ pub struct Code {
     pub tainted_sigs: Vec<FuncType>,
     /// True if the module's child entry function satisfies `temen_ir::child_entry_ok`.
     pub child_entry_ok: bool,
+    /// Original verified IR module for base modules (`ref_func_slots.is_none()`), matching
+    /// `CompiledKernelModule::source_module` so wasm-JIT leaf/module offers and demand paging
+    /// can inspect the module without re-plumbing every embedder.
+    pub source_module: Option<std::sync::Arc<Module>>,
 }
 
 impl Code {
@@ -765,6 +769,9 @@ pub fn compile_module_with_ref_slots(
         impl_exports: m.impl_exports.clone(),
         tainted_sigs: Vec::new(),
         child_entry_ok,
+        source_module: ref_func_slots
+            .is_none()
+            .then(|| std::sync::Arc::new(m.clone())),
     })
 }
 
