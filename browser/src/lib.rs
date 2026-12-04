@@ -1963,7 +1963,12 @@ pub extern "C" fn temen_x2_open(
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .unwrap_or_else(|| run_config(DEFAULT_FUEL));
-        let args = io.out.map(i64::from).into_iter().collect();
+        let args = match io.out {
+            Some(out) => vec![i64::from(out)],
+            // An import-free on-ramp module (e.g. `gradient`) may take a data-stack param;
+            // zero-seed missing entry params per `onramp_check` (matches `onramp_run`).
+            None => vec![0i64; m.funcs.first().map_or(0, |f| f.params.len())],
+        };
         (cfg, args)
     } else if let Some(inst_cfg) = par_inst() {
         par_inst_powerbox(inst_cfg, &m, tierup != 0)
@@ -10842,7 +10847,8 @@ pub extern "C" fn temen_coop_open(
         if tierup.leaf.is_some() || tierup.modules.is_some() {
             cfg.child_window = Some(std::sync::Arc::new(|sz| root_window(1u64 << sz)));
         }
-        temen_runtime::CoopPump::new_with_tierup(eng, 0, &[], cfg, tierup)
+        let entry_args = vec![0i64; m0.funcs.first().map_or(0, |f| f.params.len())];
+        temen_runtime::CoopPump::new_with_tierup(eng, 0, &entry_args, cfg, tierup)
     };
     let install = |s: CoopTierupRun| {
         // SAFETY: single-threaded wasm; the session is read back only via the coop exports.
