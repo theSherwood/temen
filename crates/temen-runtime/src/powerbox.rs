@@ -880,6 +880,58 @@ impl Runtime {
         }
     }
 
+    /// Compute a monotonic [`crate::driver::Deadline`] `ns` nanoseconds from now. Uses
+    /// [`ParallelPlatform::now_ns`] whenever installed (same code path on native and `wasm32`),
+    /// falling back to `Instant::now()` on native and relative nanoseconds on clockless `wasm32`.
+    pub(crate) fn deadline_after(&self, ns: u64) -> crate::driver::Deadline {
+        if let Some(p) = self.parallel_platform.get() {
+            return crate::driver::Deadline::ClockNs((p.now_ns)().saturating_add(ns));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::driver::Deadline::Instant(
+                std::time::Instant::now() + std::time::Duration::from_nanos(ns),
+            )
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            crate::driver::Deadline::RelativeNs(ns)
+        }
+    }
+
+    /// True if `dl` has elapsed according to the active clock (`false` for clockless `RelativeNs`).
+    pub(crate) fn deadline_expired(&self, dl: crate::driver::Deadline) -> bool {
+        match dl {
+            crate::driver::Deadline::ClockNs(abs) => self
+                .parallel_platform
+                .get()
+                .is_some_and(|p| (p.now_ns)() >= abs),
+            #[cfg(not(target_family = "wasm"))]
+            crate::driver::Deadline::Instant(t) => std::time::Instant::now() >= t,
+            #[cfg(target_family = "wasm")]
+            crate::driver::Deadline::RelativeNs(_) => false,
+        }
+    }
+
+    /// Remaining duration until `dl` (zero once elapsed).
+    pub(crate) fn deadline_remaining(&self, dl: crate::driver::Deadline) -> std::time::Duration {
+        match dl {
+            crate::driver::Deadline::ClockNs(abs) => {
+                let rem = self
+                    .parallel_platform
+                    .get()
+                    .map_or(0, |p| abs.saturating_sub((p.now_ns)()));
+                std::time::Duration::from_nanos(rem)
+            }
+            #[cfg(not(target_family = "wasm"))]
+            crate::driver::Deadline::Instant(t) => {
+                t.saturating_duration_since(std::time::Instant::now())
+            }
+            #[cfg(target_family = "wasm")]
+            crate::driver::Deadline::RelativeNs(ns) => std::time::Duration::from_nanos(ns),
+        }
+    }
+
     /// Wait on `slot` with `timeout`, using [`ParallelPlatform::now_ns`] when configured so
     /// `wasm32 + atomics` never calls `std::time::Instant::now()`.
     pub(crate) fn wait_slot_timeout(

@@ -63,10 +63,15 @@ pub struct RunOutput {
     pub twin_traps: Vec<(i32, Trap)>,
 }
 
-#[cfg(not(target_family = "wasm"))]
-pub(crate) type Deadline = Instant;
-#[cfg(target_family = "wasm")]
-pub(crate) type Deadline = u64;
+/// Monotonic deadline used for timed futex/cap/fiber parks on both native and `wasm32`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Deadline {
+    #[cfg(not(target_family = "wasm"))]
+    Instant(Instant),
+    ClockNs(u64),
+    #[cfg(target_family = "wasm")]
+    RelativeNs(u64),
+}
 
 pub(crate) struct FiberRecord {
     pub(crate) handle: i64,
@@ -2030,31 +2035,24 @@ impl DomainWorld {
         }
     }
 
-    pub(crate) fn expire_fiber_if_timed_out(&self, handle: i64) {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let info = {
-                let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                let (slot, _) = temen_kernel::unpack_fiber_handle(handle);
-                let _ = slot;
-                // Check all parked fibers whose deadline elapsed.
-                let now = Instant::now();
-                let mut expired = Vec::new();
-                for rec in fibers.values() {
-                    if let Some(ref p) = rec.parked {
-                        if p.deadline.is_some_and(|dl| now >= dl) {
-                            expired.push((p.key, p.ctx));
-                        }
+    pub(crate) fn expire_fiber_if_timed_out(&self, _handle: i64) {
+        let info = {
+            let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut expired = Vec::new();
+            for rec in fibers.values() {
+                if let Some(ref p) = rec.parked {
+                    if p.deadline
+                        .is_some_and(|dl| self.runtime.deadline_expired(dl))
+                    {
+                        expired.push((p.key, p.ctx));
                     }
                 }
-                expired
-            };
-            for (key, ctx) in info {
-                self.waits.cancel(key, ctx, WakeReason::Timeout);
             }
+            expired
+        };
+        for (key, ctx) in info {
+            self.waits.cancel(key, ctx, WakeReason::Timeout);
         }
-        #[cfg(target_family = "wasm")]
-        let _ = handle;
     }
 
     pub(crate) fn fiber_park_slot(
@@ -2795,11 +2793,8 @@ fn step_carrier_once(
                         .deliver_i32(if eq { WAIT_TIMED_OUT } else { WAIT_NOT_EQUAL });
                     continue;
                 }
-                #[cfg(not(target_family = "wasm"))]
-                let deadline = (timeout_ns > 0)
-                    .then(|| Instant::now() + Duration::from_nanos(timeout_ns as u64));
-                #[cfg(target_family = "wasm")]
-                let deadline = (timeout_ns > 0).then_some(timeout_ns as u64);
+                let deadline =
+                    (timeout_ns > 0).then(|| world.runtime.deadline_after(timeout_ns as u64));
 
                 let spec = WaiterSpec {
                     domain: world.domain.id,
@@ -3068,15 +3063,14 @@ fn step_carrier_once(
                         if block {
                             if let Some((key, slot, deadline, _)) = world.fiber_park_slot(handle) {
                                 task.exec.rewind_for_reexec();
-                                #[cfg(not(target_family = "wasm"))]
                                 let timeout_ns = deadline.map(|dl| {
-                                    dl.saturating_duration_since(Instant::now())
+                                    world
+                                        .runtime
+                                        .deadline_remaining(dl)
                                         .as_nanos()
                                         .min(u64::MAX as u128)
                                         as u64
                                 });
-                                #[cfg(target_family = "wasm")]
-                                let timeout_ns = deadline;
                                 return CarrierPause::BlockOn {
                                     key,
                                     slot,
@@ -3234,25 +3228,34 @@ fn step_carrier_once(
                     let cid = CarrierId(dense_tls as u32);
                     let mut child_exec = exec;
                     let mut initial_leaf = None;
-                    if let Some((module, emit)) = task.exec.tierup_info() {
-                        if unit_id == 0
-                            && emit
-                                .eligible
-                                .get(func_idx as usize)
-                                .copied()
-                                .unwrap_or(false)
-                        {
-                            initial_leaf = Some(PendingLeaf {
-                                module,
-                                entry_func: func_idx,
-                                entry_args: vec![arg0, arg1],
-                                paged: emit.page_checked,
-                                parks: false,
-                            });
-                        }
-                        child_exec.set_tierup(module, emit);
-                    }
                     let win_id = world.foreign_window_id();
+                    if world.domain.id == temen_kernel::DomainId(0) && win_id.is_none() {
+                        let tier_info = task.exec.tierup_info().or_else(|| {
+                            world
+                                .runtime
+                                .parallel_tier()
+                                .filter(|t| !t.config.root.is_empty())
+                                .map(|t| (0u32, t.config.root.clone()))
+                        });
+                        if let Some((module, emit)) = tier_info {
+                            if unit_id == 0
+                                && emit
+                                    .eligible
+                                    .get(func_idx as usize)
+                                    .copied()
+                                    .unwrap_or(false)
+                            {
+                                initial_leaf = Some(PendingLeaf {
+                                    module,
+                                    entry_func: func_idx,
+                                    entry_args: vec![arg0, arg1],
+                                    paged: emit.page_checked,
+                                    parks: false,
+                                });
+                            }
+                            child_exec.set_tierup(module, emit);
+                        }
+                    }
                     match world.runtime.spawn_carrier(win_id, move || {
                         let _carrier = carrier_guard;
                         let child_task =
@@ -3662,10 +3665,7 @@ fn step_carrier_once(
                             kind: task.kind,
                             interruptible,
                         };
-                        #[cfg(not(target_family = "wasm"))]
-                        let deadline = dl_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
-                        #[cfg(target_family = "wasm")]
-                        let deadline = dl_ns;
+                        let deadline = dl_ns.map(|ns| world.runtime.deadline_after(ns));
 
                         match world.waits.register_object_checked(
                             key,
@@ -3781,10 +3781,7 @@ fn step_carrier_once(
                     kind: task.kind,
                     interruptible,
                 };
-                #[cfg(not(target_family = "wasm"))]
-                let deadline = dl_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
-                #[cfg(target_family = "wasm")]
-                let deadline = dl_ns;
+                let deadline = dl_ns.map(|ns| world.runtime.deadline_after(ns));
                 match world.waits.register_object_checked(
                     key,
                     spec,
@@ -3956,30 +3953,32 @@ fn attach_parallel_tierup(
     let tier = world.runtime.parallel_tier()?;
     let prog = world.runtime.register_parallel_program(world, is_root);
     let (entry_func, entry_args) = entry.unwrap_or((0, Vec::new()));
-    if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tier.config.leaf, &prog) {
-        let img = world.image();
-        let durable = img.engine.is_durable_instrumented();
-        let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-        let offered = crate::tierup::offer_leaf(
-            leaf_emit,
-            &pb,
-            world.caps.as_ref(),
-            img.bytecode_mem.as_deref(),
-            durable,
-            m,
-            *mod_id as usize,
-            *digest,
-            entry_func,
-        );
-        drop(pb);
-        if let Some(leaf) = offered {
-            return Some(PendingLeaf {
-                module: *mod_id,
+    if !is_child_spawn && world.foreign_window_id().is_none() {
+        if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tier.config.leaf, &prog) {
+            let img = world.image();
+            let durable = img.engine.is_durable_instrumented();
+            let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let offered = crate::tierup::offer_leaf(
+                leaf_emit,
+                &pb,
+                world.caps.as_ref(),
+                img.bytecode_mem.as_deref(),
+                durable,
+                m,
+                *mod_id as usize,
+                *digest,
                 entry_func,
-                entry_args,
-                paged: leaf.paged,
-                parks: leaf.parks,
-            });
+            );
+            drop(pb);
+            if let Some(leaf) = offered {
+                return Some(PendingLeaf {
+                    module: *mod_id,
+                    entry_func,
+                    entry_args,
+                    paged: leaf.paged,
+                    parks: leaf.parks,
+                });
+            }
         }
     }
     if is_root {
@@ -4311,19 +4310,9 @@ fn drive_parallel_loop(
             } => {
                 // Refund unburned Carrier fuel while blocked so sibling Carriers aren't starved.
                 world.refund_fuel(fuel);
-                let timed: Option<Duration> = {
-                    #[cfg(not(target_family = "wasm"))]
-                    {
-                        deadline
-                            .map(|dl| dl.saturating_duration_since(Instant::now()))
-                            .or_else(|| timeout_ns.map(Duration::from_nanos))
-                    }
-                    #[cfg(target_family = "wasm")]
-                    {
-                        let _ = deadline;
-                        timeout_ns.map(Duration::from_nanos)
-                    }
-                };
+                let timed: Option<Duration> = deadline
+                    .map(|dl| world.runtime.deadline_remaining(dl))
+                    .or_else(|| timeout_ns.map(Duration::from_nanos));
                 let reason = match timed {
                     Some(rem) => match world.runtime.wait_slot_timeout(&slot, rem) {
                         Some(r) => r,
@@ -4736,10 +4725,9 @@ fn drive_cooperative_ex(
         while i < parked.len() {
             #[allow(unused_mut)]
             let mut ready_reason = parked[i].slot.poll();
-            #[cfg(not(target_family = "wasm"))]
             if ready_reason.is_none() {
                 if let Some(dl) = parked[i].deadline {
-                    if Instant::now() >= dl {
+                    if runtime.deadline_expired(dl) {
                         let p = &parked[i];
                         if runtime
                             .waits
@@ -4950,9 +4938,9 @@ fn drive_cooperative_ex(
             {
                 let earliest = parked.iter().filter_map(|p| p.deadline).min();
                 if let Some(dl) = earliest {
-                    let now = Instant::now();
-                    if dl > now {
-                        runtime.wait_doorbell_timeout(epoch, dl - now);
+                    let rem = runtime.deadline_remaining(dl);
+                    if !rem.is_zero() {
+                        runtime.wait_doorbell_timeout(epoch, rem);
                     }
                     continue;
                 }
@@ -5381,10 +5369,10 @@ pub(crate) fn resume_inline_bytecode(
                         if let Some(busy) = single_busy {
                             busy.store(false, Ordering::Release);
                         }
-                        #[cfg(not(target_family = "wasm"))]
                         let reason = if timeout_ns > 0 {
-                            match slot
-                                .wait_timeout_blocking(Duration::from_nanos(timeout_ns as u64))
+                            match target_world
+                                .runtime
+                                .wait_slot_timeout(&slot, Duration::from_nanos(timeout_ns as u64))
                             {
                                 Some(r) => r,
                                 None => {
@@ -5402,8 +5390,6 @@ pub(crate) fn resume_inline_bytecode(
                         } else {
                             slot.wait_blocking()
                         };
-                        #[cfg(target_family = "wasm")]
-                        let reason = slot.wait_blocking();
 
                         if let Some(busy) = single_busy {
                             while busy
