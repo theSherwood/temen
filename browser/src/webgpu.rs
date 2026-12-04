@@ -132,8 +132,10 @@ pub fn available() -> bool {
 }
 
 /// The guest's window, as the protocol reaches it.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 pub struct Window<'m>(pub &'m mut dyn temen_interp::GuestMem);
 
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 impl temen_gpu::Window for Window<'_> {
     fn read(&mut self, ptr: u64, len: u64) -> Option<Vec<u8>> {
         self.0.read_bytes(ptr, len)
@@ -144,7 +146,6 @@ impl temen_gpu::Window for Window<'_> {
 }
 
 /// The guest's window over `temen_kernel::GuestMem` (`temen-runtime::CapHandler` seam).
-#[allow(dead_code)]
 pub struct KernelWindow<'m>(pub &'m dyn temen_kernel::GuestMem);
 
 impl temen_gpu::Window for KernelWindow<'_> {

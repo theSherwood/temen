@@ -776,6 +776,21 @@ impl ExecState {
         self.tierup = Some(Box::new(crate::tierup::TierUpTracker::new(module, emit)));
     }
 
+    /// Return the attached tier-up `(module, emit)` configuration, if any.
+    pub fn tierup_info(&self) -> Option<(u32, crate::tierup::ProgramEmit)> {
+        self.tierup.as_ref().map(|tu| (tu.module, tu.emit.clone()))
+    }
+
+    /// Temporarily detach the tier-up tracker (e.g. to lend it to a `ServeHandler` fiber).
+    pub fn take_tierup(&mut self) -> Option<Box<crate::tierup::TierUpTracker>> {
+        self.tierup.take()
+    }
+
+    /// Restore a previously detached tier-up tracker.
+    pub fn restore_tierup(&mut self, tu: Option<Box<crate::tierup::TierUpTracker>>) {
+        self.tierup = tu;
+    }
+
     /// True if this task's attached tier-up emit carries per-access page checks (`#750`).
     #[inline]
     pub fn tierup_page_checked(&self) -> bool {

@@ -326,3 +326,38 @@ pub(crate) fn tierup_extent(mem: Option<&BytecodeMem>, page_checked: bool) -> Op
         Some(m) => m.scalar_extent(),
     }
 }
+
+/// Build the compact per-page state byte table (`0 = unmapped/backed, 1 = Rw, 2 = Ro`) and its
+/// covered byte span for browser paged wasm-JIT tier-up (`#1009`).
+pub fn build_pagestate_table(info: &PageMapInfo, backed: u64) -> (Vec<u8>, u64) {
+    let (page, mapped, _reserved, entries) = info;
+    if *page == 0 {
+        return (Vec::new(), 0);
+    }
+    let top = entries
+        .iter()
+        .map(|(off, _)| off / page + 1)
+        .max()
+        .unwrap_or(0)
+        .max(mapped / page)
+        .min(backed / page);
+    let mut t = vec![0u8; top as usize];
+    for (i, b) in t.iter_mut().enumerate() {
+        if (i as u64) * page < *mapped {
+            *b = 1; // Rw default inside the mapped prefix
+        }
+    }
+    for (off, kind) in entries {
+        let Some(state) = t.get_mut((off / page) as usize) else {
+            continue;
+        };
+        // `map_info` kinds: 0 = Ro, 1 = Rw, 2 = Unmapped, 3 = Backed (§13 alias).
+        *state = match kind {
+            0 => 2,
+            1 => 1,
+            _ => 0,
+        };
+    }
+    let coverage = t.len() as u64 * page;
+    (t, coverage)
+}

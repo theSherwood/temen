@@ -4127,11 +4127,12 @@ block 0 (v0: i64) {{
             ev => panic!("unexpected pump event {ev} (status {})", temen_status()),
         }
     }
-    // The worker is program 2: the root's unit, compiled before the spawn, is program 1.
+    // The worker is program 1: `temen-runtime` stores §22 JIT units in `JitState` rather than in
+    // `CoopPump`'s program table, so compiling the root's unit does not occupy a program slot.
     calls.sort();
     assert_eq!(
         calls,
-        vec![(0, 1), (2, 0)],
+        vec![(0, 1), (1, 0)],
         "the root's call to its `call.dyn` helper and the worker's entry run emitted, (program, \
          function)"
     );

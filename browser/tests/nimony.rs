@@ -59,13 +59,13 @@ fn driver(a: &[&str], b: &[&str]) -> String {
         "memory 17\n\
 import 0 \"__px_execve\" (i64, i64, i64) -> (i64)\n\
 import 1 \"__px_exit\" (i64) -> ()\n\
-import 2 \"__px_fork\" () -> (i64)\n\
+import 2 \"__px_fork\" (i64) -> (i64)\n\
 import 3 \"__px_wait4\" (i64, i64, i64, i64) -> (i64)\n\
 {data}\
 func () -> () {{\n\
 block 0 () {{\n\
-  vpid = call.import 2 ()\n\
   vz = i64.const 0\n\
+  vpid = call.import 2 (vz)\n\
   vchild = i64.eq vpid vz\n\
   br_if vchild 1() 2(vpid)\n\
   }}\n\
@@ -82,7 +82,7 @@ block 2 (xpid: i64) {{\n\
   vhi = i64.const 41001\n\
   vs1w = i32.load8_u vhi\n\
   vs1 = i64.extend_i32_u vs1w\n\
-  vpid = call.import 2 ()\n\
+  vpid = call.import 2 (vz)\n\
   vchild = i64.eq vpid vz\n\
   br_if vchild 3() 4(vpid, vs1)\n\
   }}\n\

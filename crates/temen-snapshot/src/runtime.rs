@@ -35,6 +35,7 @@ const TAG_DETACHED: u64 = 6;
 const TAG_TWINS: u64 = 7;
 const TAG_HANDLES: u64 = 8;
 const TAG_JIT: u64 = 9;
+const TAG_HOST_CAPS: u64 = 10;
 
 const HANDLE_ADDRESS_SPACE: u8 = 0;
 const HANDLE_SHARED_REGION: u8 = 1;
@@ -281,6 +282,8 @@ pub struct RuntimeArtifact {
     pub handles: Vec<DurableHandleSnap>,
     pub jit_table_log2: u8,
     pub jit_tables: Vec<JitTableSnap>,
+    /// Optional named host-capability state blobs (e.g., reactor `keyboard`/`mouse`/`fs`/`vm_fs`).
+    pub host_caps: Vec<(String, Vec<u8>)>,
 }
 
 // ---- Canonical LEB128 / TLV primitives ---------------------------------------------------------
@@ -693,6 +696,17 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
         });
     }
 
+    // Section 10 — Optional named host-capability state blobs (`#1455`/`#1458`).
+    if !art.host_caps.is_empty() {
+        put_section(&mut out, TAG_HOST_CAPS, |b| {
+            put_uleb(b, art.host_caps.len() as u64);
+            for (name, state) in &art.host_caps {
+                put_bytes(b, name.as_bytes());
+                put_bytes(b, state);
+            }
+        });
+    }
+
     out
 }
 
@@ -742,10 +756,11 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
     let mut handles = Vec::new();
     let mut jit_table_log2 = 0u8;
     let mut jit_tables = Vec::new();
+    let mut host_caps = Vec::new();
 
     while !r.at_end() {
         let tag = r.uleb()?;
-        if tag > TAG_JIT || prev_tag.is_some_and(|p| tag <= p) {
+        if tag > TAG_HOST_CAPS || prev_tag.is_some_and(|p| tag <= p) {
             return Err(RuntimeSnapshotError::Malformed(
                 "unknown or non-ascending section tag",
             ));
@@ -1125,6 +1140,18 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 }
                 sr.expect_end()?;
             }
+            TAG_HOST_CAPS => {
+                let n = sr.uleb()? as usize;
+                for _ in 0..n {
+                    let name_bytes = sr.bytes()?;
+                    let name = core::str::from_utf8(name_bytes)
+                        .map_err(|_| RuntimeSnapshotError::Malformed("host_cap name not UTF-8"))?
+                        .to_string();
+                    let state = sr.bytes()?.to_vec();
+                    host_caps.push((name, state));
+                }
+                sr.expect_end()?;
+            }
             _ => unreachable!(),
         }
     }
@@ -1182,6 +1209,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         handles,
         jit_table_log2,
         jit_tables,
+        host_caps,
     })
 }
 
@@ -1328,6 +1356,7 @@ mod tests {
                 }],
                 installed: vec![(10, 0)],
             }],
+            host_caps: vec![("keyboard".into(), vec![1, 2, 3, 4])],
         };
 
         let bytes = encode_runtime_artifact(&art);

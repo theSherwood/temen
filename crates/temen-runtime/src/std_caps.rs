@@ -831,6 +831,21 @@ impl DeclaredCapHub {
         st.pending.get(&id).map(|(_, req)| req.clone())
     }
 
+    /// True if any declared host-completed capability request is currently awaiting an answer.
+    pub fn has_pending(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.pending.is_empty()
+    }
+
+    /// Discard any pending/announced requests (e.g. after a declined leaf offer re-opens cleanly).
+    pub fn clear_pending(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending.clear();
+        st.announced.clear();
+        st.active_by_caller.clear();
+        st.completed.clear();
+    }
+
     /// Look up an outstanding parked request by its `WaitKey`.
     pub fn by_wait_key(&self, key: WaitKey) -> Option<DeclaredCapRequest> {
         let WaitKey::Object(wid) = key else {

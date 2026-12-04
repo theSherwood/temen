@@ -24,10 +24,9 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
-use temen_interp::put_results;
-
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 use temen_interp::{
-    CapState, ForkedProc, GuestMem, Host, HostProcFork, HostProcGrant, ProcHandler,
+    put_results, CapState, ForkedProc, GuestMem, Host, HostProcFork, HostProcGrant, ProcHandler,
     UnlockedHostProc,
 };
 
@@ -70,6 +69,7 @@ thread_local! {
 ///
 /// Unlocked (#2645): the handler keeps nothing in the host, so where a domain's tasks share it under
 /// a lock a call that waits on JS (on the page, or in a Worker) holds back no other task's host call.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 pub(crate) fn grant_js_caps(host: &mut Host, names: &[String]) -> Vec<(String, i32)> {
     names
         .iter()
@@ -147,6 +147,7 @@ pub(crate) fn grant_js_caps_runtime(
 // ---- the calling guest's window, as seen from JS ----------------------------------------------
 
 enum JsMemPtr {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
     Interp(*mut dyn GuestMem),
     Kernel(*const dyn temen_kernel::GuestMem),
 }
@@ -171,6 +172,7 @@ pub unsafe extern "C" fn temen_jspb_read(mem: *mut JsGuestMem, ptr: u64, len: us
         return core::ptr::null();
     };
     let bytes = match shim.mem {
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
         JsMemPtr::Interp(p) => (&*p).read_bytes(ptr, len as u64),
         JsMemPtr::Kernel(p) => {
             let mut buf = vec![0u8; len];
@@ -210,6 +212,7 @@ pub unsafe extern "C" fn temen_jspb_write(
     }
     let data = core::slice::from_raw_parts(src, len);
     match shim.mem {
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
         JsMemPtr::Interp(p) => match (&mut *p).write_bytes(ptr, data) {
             Some(()) => 0,
             None => -1,
@@ -223,6 +226,7 @@ pub unsafe extern "C" fn temen_jspb_write(
 
 /// Marshal one capability call out to JS: wrap the live window borrow in a [`JsGuestMem`] that
 /// lives exactly as long as the call, and hand the slot + op + args across.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 fn dispatch(slot: u32, op: u32, args: &[i64], mem: Option<&mut dyn GuestMem>) -> i64 {
     match mem {
         Some(m) => {
