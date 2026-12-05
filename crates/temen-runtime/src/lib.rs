@@ -493,6 +493,9 @@ pub struct RunConfig {
     /// shared `Single` activation gate serving both external [`DomainSession::call_held`] calls and
     /// internal `CapKind::LiveOffer` calls on the caller's thread until explicitly finished.
     pub held: bool,
+    /// Optional explicit [`Attestation`] stamped onto the root domain before entry (defaults to
+    /// [`Attestation::default()`]).
+    pub attestation: Option<Attestation>,
 }
 
 /// Reply from a held-domain activation ([`DomainSession::call_held`]).
@@ -544,6 +547,7 @@ impl Default for RunConfig {
             run_door: None,
             workers: None,
             held: false,
+            attestation: None,
         }
     }
 }

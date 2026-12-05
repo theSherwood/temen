@@ -24401,7 +24401,7 @@ impl Completions {
     /// come from one count for the whole process (#2495), so a call's id names it in every domain:
     /// an embedder answering calls from several domains keys them by id, and within a store the
     /// lowest id among the answers in is still its earliest call (#2477).
-    fn mint(&self) -> u64 {
+    pub fn mint(&self) -> u64 {
         Self::mint_locked(&mut self.mx.lock_unpoisoned())
     }
 
@@ -24415,7 +24415,7 @@ impl Completions {
     /// Post a punted job's scalar result (pool-worker side) and wake waiters. A JIT fiber's cell
     /// registered for `id` takes it directly (F3): its resumer observes it at the next
     /// `cont.resume` poll, so no separate notify hook is needed on the JIT tier.
-    fn complete(&self, id: u64, result: i64) {
+    pub fn complete(&self, id: u64, result: i64) {
         let mut g = self.mx.lock_unpoisoned();
         g.in_flight -= 1;
         match g.fiber_cells.remove(&id) {
@@ -24438,7 +24438,7 @@ impl Completions {
     /// #1366 — mint an id for a host-answered punt ([`OffloadOutcome::Host`]) and run its submit
     /// hook with the call's [`Completer`]: minted + marked host-owned under the one lock, with the
     /// call's tape prefix when its host records.
-    fn submit_host_owned(
+    pub fn submit_host_owned(
         self: &Arc<Self>,
         record: Option<(u32, u32, i32, Vec<i64>)>,
         submit: HostCompletion,
@@ -24457,6 +24457,11 @@ impl Completions {
             id,
         });
         id
+    }
+
+    /// True if completion `id` already has a posted answer waiting in `ready`.
+    pub fn is_ready(&self, id: u64) -> bool {
+        self.mx.lock_unpoisoned().ready.contains_key(&id)
     }
 
     /// #1366 — whether `id` is a host-answered call still waiting for its answer: the embedder,
@@ -28535,6 +28540,11 @@ impl Host {
         self.stdin_block = on;
     }
 
+    /// Whether blocking stdin ([`Self::set_stdin_blocking`]) is enabled.
+    pub fn is_stdin_blocking(&self) -> bool {
+        self.stdin_block
+    }
+
     /// Append bytes to the stdin buffer (a reader parked on it then reads them). The
     /// consumed prefix is not reclaimed — fine for the interactive session's modest per-query input.
     pub fn push_stdin(&mut self, bytes: &[u8]) {
@@ -30399,7 +30409,7 @@ impl Host {
     }
 
     /// The region this domain holds as `id`, `None` for an id it never held or closed (#2358).
-    fn region(&self, id: u32) -> Option<&RegionBacking> {
+    pub fn region(&self, id: u32) -> Option<&RegionBacking> {
         self.regions.get(id as usize)?.as_ref()
     }
 
@@ -30920,6 +30930,20 @@ impl Host {
         self.budgets.set_ceiling(self.own_budget, BUDGET_MEM, mem);
     }
 
+    /// The `(mem, channel, spawn)` ceilings currently configured on this host's own budget node.
+    pub fn own_budget_ceilings(&self) -> (i64, i64, i64) {
+        let nodes = self.budgets.0.lock_unpoisoned();
+        nodes
+            .get(self.own_budget as usize)
+            .map_or((-1, -1, -1), |n| {
+                (
+                    n.ceiling[BUDGET_MEM],
+                    n.ceiling[BUDGET_CHANNEL],
+                    n.ceiling[BUDGET_SPAWN],
+                )
+            })
+    }
+
     /// D66 — set this domain's lane cap (see [`Host::lane_cap`]); `-1` = unbounded. The embedder sets
     /// the root's before the run; a §14 spawn sets a child's from its funding budget.
     pub fn set_lane_cap(&mut self, cap: i64) {
@@ -30942,6 +30966,11 @@ impl Host {
     /// pool's size ([`pool_workers`]). The JIT's child pool holds no more (temen#1991).
     pub fn workers(&self) -> usize {
         self.workers.unwrap_or_else(pool_workers)
+    }
+
+    /// Explicit worker override set via [`Self::set_workers`], if any.
+    pub fn configured_workers(&self) -> Option<usize> {
+        self.workers
     }
 
     /// How many of this domain's vCPUs may run at once, as `self.parallelism` answers it: the workers
@@ -31715,6 +31744,12 @@ impl Host {
         self.stream_tee = Some(tee);
     }
 
+    /// Take any installed [`StreamTee`] (used when bridging a configured `Host` onto
+    /// `temen-runtime`).
+    pub fn take_stream_tee(&mut self) -> Option<Arc<Mutex<StreamTee>>> {
+        self.stream_tee.take()
+    }
+
     /// This host's stdin as a `(bytes, cursor)` copy, wherever it lives — its own buffer, or the shared
     /// cell a promotion moved it into (#1720). A fork twin copies it: POSIX fork copies the buffer and
     /// the offset.
@@ -31749,6 +31784,12 @@ impl Host {
     /// stdin a line at a time through it.
     pub fn set_stdin_source(&mut self, src: StdinSource) {
         self.stdin_source = Some(src);
+    }
+
+    /// Take any installed [`StdinSource`] (used when bridging a configured `Host` onto
+    /// `temen-runtime`).
+    pub fn take_stdin_source(&mut self) -> Option<StdinSource> {
+        self.stdin_source.take()
     }
 
     /// S2 — the stderr analogue of [`Host::shared_stdout`].
@@ -31959,6 +32000,24 @@ impl Host {
                             out.push((slot as u32, f));
                         }
                     }
+                }
+            }
+        }
+        out
+    }
+
+    /// Extract every live [`ProcHandler`] (sync, unlocked, offloadable, host-answered, minting)
+    /// keyed by its powerbox slot so `temen-run`'s Stage 3b-9 bridge can wrap each variant on
+    /// `temen-runtime`.
+    pub fn take_host_procs(&mut self) -> Vec<(u32, ProcHandler)> {
+        let mut out = Vec::new();
+        for slot in 0..self.table.len() {
+            if let Some(Binding::HostProc(idx)) = self.table[slot].entry {
+                if let Some(entry) = self.host_procs.get_mut(idx as usize) {
+                    let placeholder =
+                        ProcHandler::Sync(Box::new(|_, _, _, _, _| Err(Trap::CapFault)));
+                    let prev = std::mem::replace(&mut entry.handler, placeholder);
+                    out.push((slot as u32, prev));
                 }
             }
         }

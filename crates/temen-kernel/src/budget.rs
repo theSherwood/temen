@@ -101,7 +101,14 @@ impl BudgetTree {
         }
         let clamped = Limits {
             mem: requested.mem.min(p.limits.mem),
-            fuel: requested.fuel.min(p.limits.fuel),
+            // Keep unbounded fuel (`u64::MAX`) unbounded on direct children of `BudgetId::ROOT`:
+            // `draw_fuel` always enforces `ROOT`'s fuel ceiling along the ancestry chain, while
+            // `read_guest` intentionally hides `ROOT`'s fuel (`#2337` / Invariant #3).
+            fuel: if parent == BudgetId::ROOT && requested.fuel == u64::MAX {
+                u64::MAX
+            } else {
+                requested.fuel.min(p.limits.fuel)
+            },
             tasks: requested.tasks.min(p.limits.tasks),
             lanes: requested.lanes.min(p.limits.lanes),
         };
@@ -511,7 +518,9 @@ impl BudgetTree {
             if s.limits.mem > ceiling.mem {
                 return Err("restored mem ceiling exceeds host/parent grant");
             }
-            if s.limits.fuel > ceiling.fuel {
+            if s.limits.fuel > ceiling.fuel
+                && !(s.parent == Some(BudgetId::ROOT) && s.limits.fuel == u64::MAX)
+            {
                 return Err("restored fuel ceiling exceeds host/parent grant");
             }
             if s.limits.tasks > ceiling.tasks {

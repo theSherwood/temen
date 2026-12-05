@@ -402,7 +402,8 @@ impl StdPowerbox {
 
     /// Install a lazy `stdin` refill callback invoked whenever a guest `stdin.read` exhausts the
     /// buffered bytes (e.g. `temen-run --interactive` reading one line at a time from host stdin).
-    /// Returning `None` or an empty `Vec` signals EOF.
+    /// Returning `Some(Vec::new())` signals EOF (`0`); returning `None` means "nothing yet"
+    /// (`-EAGAIN`, `#2019`).
     pub fn set_stdin_source(&self, src: impl FnMut() -> Option<Vec<u8>> + Send + 'static) {
         self.state
             .lock()
@@ -595,11 +596,16 @@ impl CapHandler for StdPowerbox {
                         }
                         if st.stdin_pos >= st.stdin.len() {
                             if let Some(ref mut src) = st.stdin_source {
-                                if let Some(more) = src() {
-                                    if !more.is_empty() {
-                                        st.stdin.clear();
-                                        st.stdin.extend_from_slice(&more);
-                                        st.stdin_pos = 0;
+                                match src() {
+                                    Some(more) => {
+                                        if !more.is_empty() {
+                                            st.stdin.clear();
+                                            st.stdin.extend_from_slice(&more);
+                                            st.stdin_pos = 0;
+                                        }
+                                    }
+                                    None => {
+                                        return CapOutcome::Ready(vec![errno::EAGAIN]);
                                     }
                                 }
                             }
@@ -699,7 +705,7 @@ impl CapHandler for StdPowerbox {
                 }
                 CapOutcome::Trap(Trap::Killed)
             }
-            cap_id::CLOCK if op == 0 => CapOutcome::Ready(vec![self.read_clock_ns()]),
+            cap_id::CLOCK => CapOutcome::Ready(vec![self.read_clock_ns()]),
             cap_id::ADDRESS_SPACE => {
                 let Some(mem) = mem else {
                     return CapOutcome::Ready(vec![errno::EFAULT]);
@@ -1020,8 +1026,13 @@ mod tests {
     #[test]
     fn stdin_source_refills_lazily_and_tees_stdout() {
         let pb = StdPowerbox::new(Vec::new());
-        let mut lines = std::collections::VecDeque::from(vec![b"hi\n".to_vec(), b"bye\n".to_vec()]);
-        pb.set_stdin_source(move || lines.pop_front());
+        let mut lines = std::collections::VecDeque::from(vec![
+            None,
+            Some(b"hi\n".to_vec()),
+            Some(b"bye\n".to_vec()),
+            Some(Vec::new()),
+        ]);
+        pb.set_stdin_source(move || lines.pop_front().unwrap_or_else(|| Some(Vec::new())));
         let teed = Arc::new(Mutex::new(Vec::new()));
         let teed_cb = Arc::clone(&teed);
         pb.set_stdout_tee(move |b| teed_cb.lock().unwrap().extend_from_slice(b));
@@ -1039,7 +1050,13 @@ mod tests {
             )
         };
 
-        // First read pulls "hi\n" (3 bytes).
+        // First read sees `None` ("nothing yet") -> `-EAGAIN` (#2019).
+        assert_eq!(
+            call(STD_HANDLE_STDIN, 0, 32768, 16),
+            CapOutcome::Ready(vec![errno::EAGAIN])
+        );
+
+        // Next read pulls "hi\n" (3 bytes).
         assert_eq!(
             call(STD_HANDLE_STDIN, 0, 32768, 16),
             CapOutcome::Ready(vec![3])
@@ -1056,7 +1073,7 @@ mod tests {
         assert_eq!(pb.stdout(), b"hi\n");
         assert_eq!(&*teed.lock().unwrap(), b"hi\n");
 
-        // Second read pulls "bye\n" (4 bytes), third read hits EOF (0).
+        // Next read pulls "bye\n" (4 bytes), final read sees `Some(empty)` -> EOF (0).
         assert_eq!(
             call(STD_HANDLE_STDIN, 0, 32768, 16),
             CapOutcome::Ready(vec![4])

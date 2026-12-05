@@ -65,6 +65,9 @@ pub struct RunOutput {
     pub twin_traps: Vec<(i32, Trap)>,
     /// Total vCPUs that ran in this domain (root plus every `thread.spawn` carrier).
     pub vcpus_spawned: u64,
+    /// Declared result types of the active entry function when the domain finished (updated on
+    /// committed `execve` so embedders reconstruct typed `Value`s from the final image).
+    pub result_types: Vec<temen_ir::ValType>,
 }
 
 /// Monotonic deadline used for timed futex/cap/fiber parks on both native and `wasm32`.
@@ -365,6 +368,7 @@ pub struct DomainWorld {
     pub ctl: DomainControl,
     pub serve: Arc<ServeQueue>,
     pub(crate) image: RwLock<Arc<DomainImage>>,
+    pub(crate) active_entry_func: AtomicU32,
     pub(crate) module_digest: Option<[u8; 32]>,
     /// Staged `(entry_func, entry_args)` set when `execve` commits on `Engine::Cranelift` so
     /// `run_cranelift_entry` loops directly into the new image after `HOST_UNWIND`.
@@ -439,9 +443,10 @@ pub fn validate_imports(engine: &Engine, cfg: &RunConfig) -> Result<(), String> 
     }
     let runtime = Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake);
     let mut pb = Powerbox::new(engine.imports().len());
+    let mut pipes = HashMap::new();
     for g in &cfg.initial_grants {
-        let entry =
-            materialize_grant(&runtime, BudgetId::ROOT, g, cfg).map_err(|_| g.name.clone())?;
+        let entry = materialize_grant(&runtime, BudgetId::ROOT, g, cfg, &mut pipes)
+            .map_err(|_| g.name.clone())?;
         let name = (!g.name.is_empty()).then_some(g.name.as_str());
         let _ = pb.insert(entry, name);
     }
@@ -458,8 +463,9 @@ pub fn probe_module_imports(m: &temen_ir::Module, cfg: &RunConfig) -> Vec<bool> 
     }
     let runtime = Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake);
     let mut pb = Powerbox::new(m.imports.len());
+    let mut pipes = HashMap::new();
     for g in &cfg.initial_grants {
-        if let Ok(entry) = materialize_grant(&runtime, BudgetId::ROOT, g, cfg) {
+        if let Ok(entry) = materialize_grant(&runtime, BudgetId::ROOT, g, cfg, &mut pipes) {
             let name = (!g.name.is_empty()).then_some(g.name.as_str());
             let _ = pb.insert(entry, name);
         }
@@ -498,8 +504,9 @@ impl DomainWorld {
             runtime.set_workers(w);
         }
         let mut grants = Vec::with_capacity(cfg.initial_grants.len());
+        let mut pipes = HashMap::new();
         for g in &cfg.initial_grants {
-            let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg)?;
+            let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg, &mut pipes)?;
             grants.push((g.name.clone(), entry));
         }
         let on_created = cfg.on_domain_created.clone();
@@ -513,6 +520,7 @@ impl DomainWorld {
         #[cfg(target_family = "wasm")]
         let has_deadline = false;
         runtime.has_deadline.store(has_deadline, Ordering::Relaxed);
+        let attestation = cfg.attestation;
         let world = Self::new_in_runtime_inner(
             runtime,
             engine,
@@ -534,6 +542,9 @@ impl DomainWorld {
             &[],
             cfg.held,
         )?;
+        if let Some(att) = attestation {
+            world.domain.set_attestation(att);
+        }
         if let Some(mem) = world.guest_mem_arc() {
             if let Some(bytes) = init_mem {
                 if !bytes.is_empty() {
@@ -897,6 +908,7 @@ impl DomainWorld {
             ctl,
             serve,
             image: RwLock::new(Arc::new(image)),
+            active_entry_func: AtomicU32::new(0),
             module_digest,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             pending_exec_entry: Mutex::new(None),
@@ -989,6 +1001,7 @@ impl DomainWorld {
             ctl,
             serve,
             image: RwLock::new(Arc::new(image)),
+            active_entry_func: AtomicU32::new(0),
             module_digest: None,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             pending_exec_entry: Mutex::new(None),
@@ -1220,6 +1233,9 @@ impl DomainWorld {
     /// Returns `Ok(None)` for non-durable domains, `Ok(Some(slot))` on success, or
     /// `Err(errno::EAGAIN)` when the domain's bounded `ShadowArena` slot pool is exhausted.
     pub(crate) fn alloc_and_init_shadow_slot(&self) -> Result<Option<u32>, i64> {
+        if !self.image().engine.is_durable_instrumented() {
+            return Ok(None);
+        }
         let Some(shadow) = self.domain.shadow_arena() else {
             return Ok(None);
         };
@@ -1619,6 +1635,15 @@ impl DomainWorld {
             .unwrap_or_else(|e| e.into_inner()) = Some(bytes);
     }
 
+    pub(crate) fn set_active_entry_func(&self, fidx: u32) {
+        self.active_entry_func.store(fidx, Ordering::Release);
+    }
+
+    pub(crate) fn active_result_types(&self) -> Vec<temen_ir::ValType> {
+        let fidx = self.active_entry_func.load(Ordering::Acquire);
+        self.image().engine.func_result_types(fidx)
+    }
+
     /// Phase 2 of transactional `execve`: swap the domain's `DomainImage` and `Powerbox`, refund
     /// any positive memory reduction, and clear per-image fiber/thread tables.
     #[allow(unused_mut)]
@@ -1628,6 +1653,7 @@ impl DomainWorld {
         new_powerbox: Powerbox,
         old_bytes: u64,
         new_bytes: u64,
+        entry_func: u32,
     ) {
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         if matches!(new_image.engine, Engine::Cranelift(_)) && new_image.kernel_mem.is_none() {
@@ -1655,6 +1681,7 @@ impl DomainWorld {
             let mut img = self.image.write().unwrap_or_else(|e| e.into_inner());
             *img = Arc::new(new_image);
         }
+        self.active_entry_func.store(entry_func, Ordering::Release);
         if let Some(sh) = new_shadow {
             self.domain.configure_shadow(Some(sh));
             self.init_durable_window();
@@ -4233,6 +4260,7 @@ pub(crate) fn run_parallel_root(prepared: PreparedParallelRoot) -> RunOutput {
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
         vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
+        result_types: world.active_result_types(),
     }
 }
 
@@ -4258,6 +4286,7 @@ pub(crate) fn finish_parallel_root(world: &Arc<DomainWorld>, trap: Trap) -> RunO
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
         vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
+        result_types: world.active_result_types(),
     }
 }
 
@@ -6061,9 +6090,11 @@ pub fn run_entry_with_ctl<G>(
                 notes: Vec::new(),
                 twin_traps: Vec::new(),
                 vcpus_spawned: 0,
+                result_types: Vec::new(),
             };
         }
     };
+    world.set_active_entry_func(entry_func);
 
     let _ctl_guard = on_ctl(world.ctl.clone());
 
@@ -6085,6 +6116,7 @@ pub fn run_entry_with_ctl<G>(
                 notes: world.runtime.take_notes(),
                 twin_traps: Vec::new(),
                 vcpus_spawned: 0,
+                result_types: world.active_result_types(),
             };
         }
     };
@@ -6106,6 +6138,7 @@ pub fn run_entry_with_ctl<G>(
                         notes: world.runtime.take_notes(),
                         twin_traps: Vec::new(),
                         vcpus_spawned: 0,
+                        result_types: world.active_result_types(),
                     };
                 }
             };
@@ -6177,6 +6210,7 @@ pub fn run_entry_with_ctl<G>(
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
         vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
+        result_types: world.active_result_types(),
     }
 }
 
@@ -6270,8 +6304,9 @@ pub(crate) fn run_thawed_entry(
 
     // 2. Materialize initial grants, merge captured durable handles, and validate powerbox imports.
     let mut grants = Vec::with_capacity(cfg.initial_grants.len());
+    let mut pipes = HashMap::new();
     for g in &cfg.initial_grants {
-        let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg)
+        let entry = materialize_grant(&runtime, BudgetId::ROOT, g, &cfg, &mut pipes)
             .map_err(|_| RuntimeSnapshotError::Malformed("failed to materialize thaw grant"))?;
         grants.push((g.name.clone(), entry));
     }
@@ -6906,6 +6941,7 @@ pub(crate) fn run_thawed_entry(
         notes: world.runtime.take_notes(),
         twin_traps: world.collect_twin_traps(),
         vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
+        result_types: world.active_result_types(),
     })
 }
 
@@ -6940,6 +6976,7 @@ impl DomainSession {
 
     /// Invoke function `func_idx` with `args` against this session's live [`DomainWorld`].
     pub fn call_func(&mut self, func_idx: u32, args: &[i64]) -> RunOutput {
+        self.world.set_active_entry_func(func_idx);
         if self.closed.load(Ordering::Acquire) || self.world.domain.terminal_exit().is_some() {
             let exit = self
                 .world
@@ -6956,6 +6993,7 @@ impl DomainSession {
                 notes: self.world.runtime.take_notes(),
                 twin_traps: Vec::new(),
                 vcpus_spawned: u64::from(self.world.next_carrier.load(Ordering::Relaxed)),
+                result_types: self.world.active_result_types(),
             };
         }
 
@@ -6978,6 +7016,7 @@ impl DomainSession {
                     notes: self.world.runtime.take_notes(),
                     twin_traps: Vec::new(),
                     vcpus_spawned: u64::from(self.world.next_carrier.load(Ordering::Relaxed)),
+                    result_types: self.world.active_result_types(),
                 };
             }
         };
@@ -7002,6 +7041,7 @@ impl DomainSession {
                             vcpus_spawned: u64::from(
                                 self.world.next_carrier.load(Ordering::Relaxed),
                             ),
+                            result_types: self.world.active_result_types(),
                         };
                     }
                 };
@@ -7046,6 +7086,7 @@ impl DomainSession {
             notes: self.world.runtime.take_notes(),
             twin_traps: self.world.collect_twin_traps(),
             vcpus_spawned: u64::from(self.world.next_carrier.load(Ordering::Relaxed)),
+            result_types: self.world.active_result_types(),
         }
     }
 
@@ -8582,6 +8623,7 @@ impl CoopPump {
             notes: self.root_world.runtime.take_notes(),
             twin_traps: self.root_world.collect_twin_traps(),
             vcpus_spawned: u64::from(self.root_world.next_carrier.load(Ordering::Relaxed)),
+            result_types: self.root_world.active_result_types(),
         }
     }
 }

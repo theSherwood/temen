@@ -148,6 +148,14 @@ pub enum GrantKind {
         inner_handle: i32,
         vtable: Arc<(Vec<String>, Vec<FuncType>)>,
     },
+    /// Pre-granted core pipe end (`cap_id::STREAM`). Grants sharing the same `pipe_group` share
+    /// one underlying [`PipeState`] bound to the runtime's [`WaitIndex`]; `cap == 0` uses
+    /// `DEFAULT_PIPE_CAP`.
+    PipeEnd {
+        pipe_group: u64,
+        is_write: bool,
+        cap: usize,
+    },
 }
 
 /// Pure stateless guest offer (`OfferEntry.state = None` in `OFFER_TRANSPORT.md`).
@@ -1072,6 +1080,17 @@ impl Runtime {
         RuntimeSharedRegion::try_new_embedder(len, rid, space, outside_writers)
     }
 
+    /// Allocate an embedder-supplied §13 `SharedRegion` seeded from `bytes` using the process-
+    /// global `region_id` and `MemSpaceId` allocators (without requiring a live `Runtime`).
+    pub fn new_shared_region_from_bytes(
+        bytes: &[u8],
+        outside_writers: bool,
+    ) -> Result<Arc<RuntimeSharedRegion>, i64> {
+        let rid = GLOBAL_REGION_ID.fetch_add(1, Ordering::Relaxed);
+        let space = MemSpaceId(GLOBAL_SHARED_MEM_SPACE.fetch_add(1, Ordering::Relaxed));
+        RuntimeSharedRegion::from_bytes(bytes, rid, space, outside_writers)
+    }
+
     pub fn register_domain(&self, dom: &Arc<Domain>) {
         self.domains
             .lock()
@@ -1469,14 +1488,10 @@ impl Powerbox {
             }
             let carry = match keep_handles {
                 None => true,
-                Some(keeps) => {
-                    // Always carry personalities (`Host { vtable: Some(_) }`) and built-ins;
-                    // filter plain un-vtabled `Host` handles against `keeps`.
-                    match &entry.kind {
-                        CapKind::Host { vtable: None, .. } => keeps.contains(&old_h),
-                        _ => true,
-                    }
-                }
+                Some(keeps) => match &entry.kind {
+                    CapKind::PipeEnd(_) => keeps.contains(&old_h),
+                    _ => true,
+                },
             };
             if !carry {
                 continue;
@@ -1671,6 +1686,33 @@ impl Engine {
         }
     }
 
+    /// Declared result [`temen_ir::ValType`]s of function `fidx` (used by `RunOutput::result_types`
+    /// so embedders preserve exact value types after an in-place `execve` image replacement).
+    pub fn func_result_types(&self, fidx: u32) -> Vec<temen_ir::ValType> {
+        let src = match self {
+            Engine::Bytecode(c) => c.source_module.as_deref(),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(c) => c.source_module.as_deref(),
+        };
+        if let Some(m) = src {
+            if let Some(f) = m.funcs.get(fidx as usize) {
+                return f.results.clone();
+            }
+        }
+        let n = match self {
+            Engine::Bytecode(c) => c
+                .funcs
+                .get(fidx as usize)
+                .map_or(0, |f| usize::from(f.num_results)),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(c) => c
+                .func_arities
+                .get(fidx as usize)
+                .map_or(0, |(_, r)| usize::from(*r)),
+        };
+        vec![temen_ir::ValType::I64; n]
+    }
+
     /// Resolve `TypeEntry::Interface(ty_idx)` into its `(name, FuncType)` op list.
     pub fn interface_named_ops(&self, ty_idx: u32) -> Option<Vec<(String, FuncType)>> {
         interface_named_ops_from_types(self.types(), ty_idx)
@@ -1730,6 +1772,7 @@ pub(crate) fn materialize_grant(
     parent_budget: BudgetId,
     grant: &InitialGrant,
     default_cfg: &RunConfig,
+    pipes: &mut HashMap<u64, Arc<PipeState>>,
 ) -> Result<CapEntry, Trap> {
     let label = Some(grant.name.clone());
     match &grant.kind {
@@ -1915,6 +1958,27 @@ pub(crate) fn materialize_grant(
                     busy: Arc::new(AtomicBool::new(false)),
                     poisoned: AtomicBool::new(false),
                 })),
+            })
+        }
+        GrantKind::PipeEnd {
+            pipe_group,
+            is_write,
+            cap,
+        } => {
+            let pipe = pipes
+                .entry(*pipe_group)
+                .or_insert_with(|| {
+                    let pipe_id = runtime.alloc_pipe_id();
+                    let r_wid = runtime.alloc_waitable();
+                    let w_wid = runtime.alloc_waitable();
+                    let cap_bytes = if *cap == 0 { DEFAULT_PIPE_CAP } else { *cap };
+                    PipeState::new(pipe_id, cap_bytes, r_wid, w_wid, Arc::clone(&runtime.waits))
+                })
+                .clone();
+            Ok(CapEntry {
+                type_id: cap_id::STREAM,
+                label,
+                kind: CapKind::PipeEnd(PipeEndHandle::new(pipe, *is_write)),
             })
         }
     }
@@ -2776,6 +2840,7 @@ fn dispatch_self(
                     Err(e) => CapOutcome::Ready(vec![e]),
                 }
             }
+            0..=5 => CapOutcome::Trap(Trap::Malformed),
             _ => {
                 let _ = ctx;
                 CapOutcome::Trap(Trap::CapFault)
@@ -4087,17 +4152,30 @@ fn dispatch_budget(
                 Err(e) => CapOutcome::Ready(vec![e]),
             }
         }
-        // op 1: `read(field) -> room | -EINVAL` (`0` fuel, `1` mem, `2` tasks, `4` lanes)
+        // op 1: `read(field) -> room | -EINVAL` (`0` fuel, `1` mem, `2` tasks, `4` lanes; `-1` unbounded)
         1 => {
             let field = *args.first().unwrap_or(&-1);
             let Some(room) = world.budgets.read_guest(bid) else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             };
+            let fmt_u64 = |v: u64| {
+                if v == u64::MAX {
+                    -1
+                } else {
+                    v.min(i64::MAX as u64) as i64
+                }
+            };
             let val = match field {
-                0 => room.fuel.min(i64::MAX as u64) as i64,
-                1 => room.mem.min(i64::MAX as u64) as i64,
-                2 => room.tasks.min(i64::MAX as u64) as i64,
-                4 => i64::from(room.lanes),
+                0 => fmt_u64(room.fuel),
+                1 => fmt_u64(room.mem),
+                2 => fmt_u64(room.tasks),
+                4 => {
+                    if room.lanes == u32::MAX {
+                        -1
+                    } else {
+                        i64::from(room.lanes)
+                    }
+                }
                 _ => errno::EINVAL,
             };
             CapOutcome::Ready(vec![val])
@@ -4155,7 +4233,7 @@ fn dispatch_budget(
             }
             CapOutcome::Ready(vec![0])
         }
-        _ => CapOutcome::Trap(Trap::CapFault),
+        _ => CapOutcome::Ready(vec![errno::EINVAL]),
     }
 }
 
@@ -5489,6 +5567,9 @@ pub(crate) fn prepare_exec_image(
         return Err(errno::EINVAL);
     }
 
+    if !target_engine.child_entry_ok() {
+        return Err(errno::EINVAL);
+    }
     let entry_func = target_engine.child_entry_func();
     let entry_args = resolve_exec_entry_args(&target_engine, &new_pb, entry_func)?;
 
@@ -5643,7 +5724,13 @@ pub(crate) fn execute_replace_image(
     }
     // Phase 2 — infallible commit!
     on_commit(&prepared.remap_pairs);
-    world.commit_exec_image(prepared.image, prepared.powerbox, old_bytes, new_bytes);
+    world.commit_exec_image(
+        prepared.image,
+        prepared.powerbox,
+        old_bytes,
+        new_bytes,
+        prepared.entry_func,
+    );
     Ok((prepared.entry_func, prepared.entry_args))
 }
 
@@ -5664,7 +5751,18 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
         on_rollback,
     } = image;
 
-    // 1. Validate & build child image before allocating task/pid/twin state.
+    let budget = parent.domain.budget;
+    // 1. Reserve task budget first (if full, no child is minted: `-EAGAIN`).
+    if !parent.budgets.charge_tasks(budget, 1) {
+        if let Some(rb) = on_rollback {
+            rb();
+        }
+        return errno::EAGAIN;
+    }
+
+    // 2. Validate & build child image. Under POSIX `posix_spawn` semantics, once the personality
+    //    staged the child process, an engine-level image refusal (corrupt image, missing
+    //    `ModuleLoader`, invalid entry signature) yields a spawned child that exits `127`.
     let prepared = match prepare_exec_image(
         parent,
         &source,
@@ -5673,24 +5771,28 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
         true,
     ) {
         Ok(p) => p,
-        Err(e) => {
-            if let Some(rb) = on_rollback {
-                rb();
-            }
-            return e;
+        Err(_) => {
+            parent.budgets.refund_tasks(budget, 1);
+            let pid = child_pid.unwrap_or_else(|| parent.runtime.alloc_pid());
+            let late_hooks = LateHooks::new();
+            let hooks_dyn: Arc<dyn temen_kernel::LifecycleHooks> = late_hooks.clone();
+            let child_id = parent.runtime.alloc_domain_id();
+            let child_dom = Domain::new(child_id, budget, hooks_dyn);
+            let child_ctl =
+                temen_kernel::DomainControl::new(Arc::clone(&child_dom), Arc::clone(&parent.waits));
+            let Some(twin) = fork_factory(pid, child_id, child_ctl, Arc::clone(&parent.waits))
+            else {
+                if let Some(rb) = on_rollback {
+                    rb();
+                }
+                return errno::EAGAIN;
+            };
+            twin.hooks
+                .on_domain_exit(child_id, &ContextExit::Exited(127));
+            return i64::from(pid);
         }
     };
     let mem_bytes = prepared.image.initial_mem_bytes;
-    let budget = parent.domain.budget;
-
-    // 2. Reserve task & (in Parallel/Cranelift mode) D66 lane budget.
-    if !parent.budgets.charge_tasks(budget, 1) {
-        parent.budgets.refund_mem(budget, mem_bytes);
-        if let Some(rb) = on_rollback {
-            rb();
-        }
-        return errno::EAGAIN;
-    }
     let needs_lane = match parent.runtime.mode {
         RunMode::Cooperative => false,
         RunMode::Parallel => true,
