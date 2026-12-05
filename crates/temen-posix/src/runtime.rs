@@ -502,10 +502,11 @@ impl CapHandler for PosixCapHandler {
                                     }) => {
                                         let proc_for_commit = Arc::clone(&self.proc_);
                                         let proc_for_rb = Arc::clone(&self.proc_);
+                                        let keeps = proc_exec_keeps(st.p);
                                         CapResult::ReplaceImage(ReplaceImagePlan {
                                             source,
                                             args_blob: Some(args_blob),
-                                            keep_handles: None,
+                                            keep_handles: Some(keeps),
                                             on_commit: Box::new(move |remap| {
                                                 apply_exec_commit(
                                                     &proc_for_commit,
@@ -794,6 +795,7 @@ impl PosixCapHandler {
             return CapResult::Kernel(CapOutcome::Ready(vec![EINVAL]));
         };
 
+        let keeps = proc_exec_keeps(&child);
         let staged_child = Arc::new(Mutex::new(Some(child)));
         let minted_slot: Arc<Mutex<Option<Arc<Mutex<Proc>>>>> = Arc::new(Mutex::new(None));
         let world_for_factory = Arc::clone(&self.world);
@@ -847,7 +849,7 @@ impl PosixCapHandler {
             image: ReplaceImagePlan {
                 source,
                 args_blob: Some(args_blob),
-                keep_handles: None,
+                keep_handles: Some(keeps),
                 on_commit: Box::new(move |remap| {
                     if let Some(child_proc) = minted_for_commit
                         .lock()
@@ -862,6 +864,17 @@ impl PosixCapHandler {
             child_pid: None,
         })
     }
+}
+
+/// Core pipe handles still reachable by `p` (via open `CorePipe` fds or controlling terminal
+/// input), passed as `ReplaceImagePlan::keep_handles` so pipe ends closed before `execve` /
+/// `pspawn` are not leaked into the new image.
+fn proc_exec_keeps(p: &Proc) -> Vec<i32> {
+    let fds = p.fds.iter().flatten().filter_map(|e| match e {
+        FdEntry::CorePipe(t) => Some(t.get()),
+        _ => None,
+    });
+    fds.chain(p.term_in.as_ref().map(|t| t.get())).collect()
 }
 
 impl Posix {

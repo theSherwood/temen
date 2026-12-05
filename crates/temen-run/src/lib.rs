@@ -63,30 +63,8 @@ mod runtime_bridge;
 pub use held::hold;
 #[doc(hidden)]
 pub use runtime_bridge::{external_proc_adapter_calls, runtime_cutover_count};
-use temen_jit::{CompiledModule, JitFrameLoc, JitOutcome, Parks, TrapKind};
+use temen_jit::{CompiledModule, JitOutcome, Parks, TrapKind};
 pub use temen_peval::{SpecArg, SpecConfig};
-
-/// Render a JIT trap-time backtrace (§5 W3) for a kill message — `\n    #i file:line:col in <name>`
-/// per frame, innermost first, where `<name>` is the `-g` function name or the synthesized `fn{N}`.
-/// Empty string when there are no frames (the module carried no `-g`), so the kill message is
-/// byte-identical to before in that case.
-fn format_backtrace(frames: &[JitFrameLoc]) -> String {
-    if frames.is_empty() {
-        return String::new();
-    }
-    let mut s = String::from("\n  backtrace (innermost first):");
-    for (i, f) in frames.iter().enumerate() {
-        let name = f
-            .func_name
-            .clone()
-            .unwrap_or_else(|| format!("fn{}", f.func));
-        s.push_str(&format!(
-            "\n    #{i} {}:{}:{} in {name}",
-            f.file, f.line, f.col
-        ));
-    }
-    s
-}
 
 /// Options for the CLI `--specialize` path — the §20c first Futamura projection driven from the
 /// command line.
@@ -277,10 +255,6 @@ pub(crate) enum HostParkReq {
         /// Where a durable run's park watches for a freeze; `None` where none can land.
         freeze: Option<temen_jit::FreezeWatch>,
     },
-    /// #1768 — in a process tree: a pipe park or a blocking `wait4`, which another process may end,
-    /// so it waits for the tree's bell to ring past `bell`, the count read before the op looked
-    /// ([`jit_proc::wait_for_bell`]).
-    Tree { bell: u64 },
     /// #2958 slice 5 — on a kernel vCPU: what the call left its task to do, which the kernel's rules
     /// carry out as an interpreted op's ([`jit_kernel::park_call`]): a pipe or stdin park, rewound,
     /// or a region post's wake, after which the call is done.
@@ -299,7 +273,6 @@ impl HostParkReq {
     /// `vm` is the live call's context; the caller holds no lock the run's other vCPUs need.
     unsafe fn park(self, vm: &temen_jit::VmCtx) -> bool {
         let (probe, freeze) = match self {
-            HostParkReq::Tree { bell } => return jit_proc::wait_for_bell(vm, bell),
             HostParkReq::Hub { probe, freeze } => (probe, freeze),
             HostParkReq::Kernel(park) => {
                 // A rewound park runs the op again once its task can run; a wake is the op's last act.
@@ -571,9 +544,6 @@ unsafe fn cap_thunk_impl(
         let _ = (mem_base, mem_size, mem_reserved);
         None
     };
-    // #1768 — the call's own `(type_id, op)`, before any translation: what a JIT process's fork
-    // gate matches against the fork sites its program was instrumented at.
-    let dispatch = (type_id, op);
     // IMPORTS.md phase 3: a `call.import` dispatch arrives as the `CAP_IMPORT_TYPE_ID` sentinel
     // (the packed import slot in `op`). Translate it *here*, before the `Jit` interception below —
     // otherwise an imported `Jit.compile` would bypass the native servicing and dead-end in the
@@ -605,17 +575,8 @@ unsafe fn cap_thunk_impl(
         );
         return;
     }
-    // #1768 — a JIT process's powerbox serves its personality's caller requests (`fork`, `execve`,
-    // a blocking `waitpid`) and its pipes' parks here, after the op that raised one
-    // ([`jit_proc::serve_request`]).
-    let serves = host.caller_requests_armed();
-    // FORK.md §8.6 — `pipe(fds)`: a process tree serves the parks its pipes' reads and writes make,
-    // so it mints them, through the one mint ([`Host::mint_pipe`]), as a kernel run does, whose rules
-    // park them (#2958 slice 5). Any other JIT run leaves the op to the host's dispatch, which
-    // refuses it (#3070: both interpreters mint).
-    if (serves || vm.on_kernel())
-        && type_id == temen_ir::CAP_SELF_TYPE_ID
-        && op == temen_interp::CAP_SELF_PIPE
+    // FORK.md §8.6 — `pipe(fds)` on a kernel vCPU (#2958 slice 5): the kernel's rules park them.
+    if vm.on_kernel() && type_id == temen_ir::CAP_SELF_TYPE_ID && op == temen_interp::CAP_SELF_PIPE
     {
         let r = host.mint_pipe(arg_slots.first().copied().unwrap_or(0) as u64, gm);
         if n_results != 0 {
@@ -623,15 +584,6 @@ unsafe fn cap_thunk_impl(
         }
         return;
     }
-    // Clear the caller-request cell first, so the only request acted on is one THIS dispatch raised;
-    // and read the process tree's bell before the op looks, so a child that exits between that look
-    // and a wait is not slept through.
-    let bell = if serves {
-        let _ = host.take_park_request();
-        jit_proc::bell_of(vm)
-    } else {
-        0
-    };
     let mut gm = gm;
     let view = gm.as_mut().map(|g| &mut **g as &mut dyn GuestMem);
     // The dispatch writes its results straight into the call's result slots, which the compiled
@@ -686,24 +638,7 @@ unsafe fn cap_thunk_impl(
                 temen_jit::notify_region(vm, backing, off);
             }
             // A park the caller waits out runs the op again (invariant 7: the rewound park).
-            *park = if serves {
-                let view = gm.as_mut().map(|g| &mut **g as &mut dyn GuestMem);
-                jit_proc::serve_request(
-                    host,
-                    parks,
-                    stdin_park,
-                    dispatch,
-                    view,
-                    mem_base,
-                    (mem_size, mem_reserved),
-                    results,
-                    n_results,
-                    vm,
-                    bell,
-                )
-            } else {
-                host_park(host, &parks, stdin_park, mem_base, results, n_results, vm)
-            };
+            *park = host_park(host, &parks, stdin_park, mem_base, results, n_results, vm);
         }
         // #1735 — the host's trap, whichever it is, on the one wire code: every trap but `Exit` used
         // to become `CapFault` here, so a forged `join` handle reported `CapFault` on the JIT and
@@ -1525,6 +1460,21 @@ pub fn jit_cap_run(
     host: &mut Host,
     freeze: Option<std::sync::Arc<temen_jit::FreezeController>>,
 ) -> Result<(JitOutcome, temen_interp::MemLayout), temen_jit::JitError> {
+    // Stage 3b-9 (#3234): route non-durable `jit_cap_run` natively onto `temen-runtime` ahead of
+    // legacy `jit_kernel` and `CompiledModule`.
+    if !host.is_durable() && freeze.is_none() {
+        if let Some(res) = runtime_bridge::try_jit_cap_run_on_runtime(
+            m,
+            entry,
+            args,
+            init,
+            reserved_log2,
+            table_reserve_log2,
+            host,
+        ) {
+            return res;
+        }
+    }
     // A fresh window: its page map is `init`'s, none from an earlier run (see `reset_cap_pages`).
     host.reset_cap_pages(init.page_map());
     // #2958 — a program `jit_kernel::admit` admits runs its vCPUs as executor 2's tasks.
@@ -2688,17 +2638,6 @@ impl CapCtx {
         matches!(self, CapCtx::Locked(_))
     }
 
-    /// Run `f` over the host this names, through its lock when it is the concurrent shape.
-    ///
-    /// # Safety
-    /// The host is live, and a raw one is touched by no one else for the call.
-    unsafe fn with_host<R>(self, f: impl FnOnce(&mut Host) -> R) -> R {
-        match self {
-            CapCtx::Raw(h) => f(&mut *h),
-            CapCtx::Locked(m) => f(&mut (*m).lock().unwrap_or_else(|e| e.into_inner())),
-        }
-    }
-
     /// The #1810, #2427 held-tail hook for this shape, with its ctx.
     fn held_tail(self) -> (temen_jit::HeldTail, *mut c_void) {
         let f: temen_jit::HeldTail = match self {
@@ -3039,17 +2978,6 @@ pub unsafe extern "C" fn child_register_serve(child_ctx: *mut c_void, serve_ctx:
         // module and *its* dispatch table — never the parent's. Cleared with the serve ctx.
         g.set_jit_native_ctx(serve_ctx);
     }
-}
-
-/// CALLS.md 5c.1b — the kill-path re-check a thunk-blocked wait polls (the `instantiator_rt`
-/// join-park discipline): the run's epoch cell (host-written, nonzero ⇒ fired) and the in-flight
-/// trap cell (a concurrent detect-and-kill / domain teardown).
-unsafe fn blocked_wait_interrupted(epoch_cell: usize, vm: &temen_jit::VmCtx) -> bool {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    if epoch_cell != 0 && (*(epoch_cell as *const AtomicU64)).load(Ordering::Relaxed) != 0 {
-        return true;
-    }
-    vm.ended().is_some()
 }
 
 /// #2173 — the futex key a shared cell's parks use: its bell's address with the top bit set, clear
@@ -6460,16 +6388,6 @@ fn typed(t: ValType, v: i64) -> Value {
     }
 }
 
-/// The raw result of a JIT compile→run: the outcome plus the §5 W3 trap diagnostics (source
-/// backtrace + trapping fiber, both empty/`None` unless the guest trapped under a `-g` module) and the
-/// captured low-window snapshot (`snapshot_cap` bytes; empty when no snapshot was requested).
-struct JitRun {
-    outcome: JitOutcome,
-    backtrace: Vec<JitFrameLoc>,
-    trap_fiber: Option<i64>,
-    snapshot: Vec<u8>,
-}
-
 /// Run `module`'s entry (function 0) on the JIT under the MVP powerbox (§3e): a writable
 /// `stdout`, a readable `stdin` seeded from `stdin`, and `Exit` — the three handles the
 /// frontend's `_start` expects, granted in declared order. Returns the outcome and captured
@@ -7621,20 +7539,6 @@ fn outcome_from_interp(r: Result<Vec<Value>, Trap>) -> Result<Outcome, String> {
     }
 }
 
-/// Fold a JIT outcome into an [`Outcome`], typing the raw result slots. A `Trapped` is normally folded
-/// to `Err` earlier (with the backtrace + trapping fiber) by [`run_jit`]; handled here for totality.
-fn outcome_from_jit(results: &[ValType], jit: JitOutcome) -> Result<Outcome, String> {
-    match jit {
-        JitOutcome::Returned(s) => Ok(Outcome::Returned(
-            results.iter().zip(&s).map(|(t, &v)| typed(*t, v)).collect(),
-        )),
-        JitOutcome::Exited(code) => Ok(Outcome::Exited(code)),
-        JitOutcome::Trapped(kind) => Err(format!("guest trapped ({kind:?})")),
-        // `jit_run` starts the image an unwind parks, so an unwind never reaches here.
-        JitOutcome::HostUnwound => Err("the JIT run unwound with no image to start".into()),
-    }
-}
-
 /// Which execution backend a run targets. All three honour the same [`RunConfig`] where they support
 /// it; the differential oracle ([`Instance::run_diff`]) cross-checks `TreeWalk` against `Jit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7731,6 +7635,9 @@ pub struct RunConfig {
     /// pump. Only [`Instance::open_coop_session`] reads it: a one-shot run picks executor 2 with
     /// [`Instance::run_with_caps_parallel`]. Off by default.
     pub parallel: bool,
+    /// Optional explicit root domain [`temen_runtime::Attestation`] stamped before entry (`None`
+    /// keeps the default attestation).
+    pub attestation: Option<temen_runtime::Attestation>,
 }
 
 impl Default for RunConfig {
@@ -7744,6 +7651,7 @@ impl Default for RunConfig {
             handoff: true,
             jit_code: None,
             parallel: false,
+            attestation: None,
         }
     }
 }
@@ -7775,122 +7683,6 @@ impl RunConfig {
     }
 }
 
-/// Run `f` with the §5 kill-path armed when `deadline` is `Some`: a watchdog thread fires a kill door
-/// after `deadline` (the JIT polls its cell at back-edges, and the door wakes its parked vCPUs →
-/// detect-and-kill), and wakes early when `f` returns so a fast run is never delayed. `None` ⇒ no
-/// watchdog. Mirrors `run_powerbox_cfg`'s arming.
-fn with_deadline<T>(
-    deadline: Option<std::time::Duration>,
-    f: impl FnOnce(Option<&std::sync::Arc<temen_jit::Interrupt>>) -> T,
-) -> T {
-    match deadline.filter(|d| !d.is_zero()) {
-        None => f(None),
-        Some(d) => {
-            let interrupt = temen_jit::Interrupt::new();
-            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-            let wd = interrupt.clone();
-            let handle = std::thread::spawn(move || {
-                if done_rx.recv_timeout(d).is_err() {
-                    wd.fire();
-                }
-            });
-            let out = f(Some(&interrupt));
-            let _ = done_tx.send(()); // run finished — wake the watchdog so it exits promptly
-            let _ = handle.join();
-            out
-        }
-    }
-}
-
-/// The single JIT compile→run path: run `func` on the JIT under `limits` (the root's grant + optional
-/// deadline watchdog), seeded with `init_mem` and (when `snapshot_cap` is `Some`) returning the low-window
-/// snapshot, folding a guest trap into an `Err` (with the §5 W3 backtrace + trapping fiber). A
-/// concurrent guest serializes the cap-thunk over a `Mutex<Host>`; a single-threaded guest keeps the
-/// unlocked fast path ([`jit_proc::with_cap_ctx`]). Run as a `process`, either is the root of a
-/// process tree whose personality `fork`/`execve`/`posix_spawn`/blocking `waitpid` the JIT serves
-/// (#1768, [`jit_proc`]). Backs the legacy [`run_jit`] path (used only by explicit `&mut Host`
-/// setup hooks; standard batch and reactor runs execute on `temen-runtime`). A process tree
-/// compiles into `code` when the embedder keeps one (#2145).
-#[allow(clippy::too_many_arguments)]
-fn jit_run(
-    m: &Module,
-    func: FuncIdx,
-    slots: &[i64],
-    host: &mut Host,
-    limits: &Limits,
-    init_mem: Option<&[u8]>,
-    snapshot_cap: Option<usize>,
-    code: Option<&JitCodeCache>,
-) -> Result<(JitOutcome, Vec<u8>, Vec<ValType>), String> {
-    // #1944 slice 3, #2113 — `Limits.fuel` is the root budget's fuel ceiling on the JIT too (#1705),
-    // the default grant's when it names none: the run's fuel cells draw from the host's own node,
-    // which pays for its window and main vCPU as an interpreter's does. A chain unbounded at every
-    // level meters nothing, and the run's code compiles without fuel checks.
-    limits.grant(host);
-    // #2958 — a program `jit_kernel::admit` admits runs its vCPUs as executor 2's tasks.
-    if let Ok(admitted) = jit_kernel::admit(m, host, code.is_some()) {
-        let mut end = with_deadline(limits.deadline, |kill| {
-            let start = jit_kernel::Start {
-                entry: func,
-                args: slots,
-                init_mem: init_mem.unwrap_or(&[]),
-                init: None,
-                reserved_log2: temen_ir::default_reserved_log2(),
-                fuel: limits.fuel(),
-                snapshot_cap,
-                kill,
-            };
-            jit_kernel::run(admitted, start, host)
-        })
-        .map_err(|e| format!("JIT compile failed: {e:?}"))?;
-        let (backtrace, trap_fiber) = (std::mem::take(&mut end.backtrace), end.trap_fiber);
-        let (outcome, snapshot) = end.outcome();
-        if let JitOutcome::Trapped(kind) = outcome {
-            return Err(trapped_message(kind, trap_fiber, &backtrace));
-        }
-        return Ok((outcome, snapshot, m.funcs[func as usize].results.clone()));
-    }
-    let window = RootWindow::fresh(m, temen_ir::default_reserved_log2());
-    let Some(node) = host.begin_activation(limits.fuel(), window) else {
-        return Err(no_room_for_run());
-    };
-    let chain =
-        (node.fuel_room() >= 0).then(|| Arc::new(HostNode(node)) as Arc<dyn temen_jit::BudgetNode>);
-    // SAFETY: `host` outlives the run; the watchdog interrupt (if armed) outlives it too (joined inside
-    // `with_deadline`); `init_mem` (when `Some`) outlives the call; the thunk/ctx contracts hold.
-    let (run, results) = with_deadline(limits.deadline, |interrupt| unsafe {
-        jit_proc::run_root(
-            m,
-            func,
-            slots,
-            host,
-            interrupt,
-            init_mem,
-            snapshot_cap,
-            chain,
-            code,
-        )
-    });
-    let run = run.map_err(|e| format!("JIT compile failed: {e:?}"))?;
-    if let JitOutcome::Trapped(kind) = run.outcome {
-        return Err(trapped_message(kind, run.trap_fiber, &run.backtrace));
-    }
-    Ok((run.outcome, run.snapshot, results))
-}
-
-/// A JIT run's trap as it is reported, on either of `jit_run`'s routes and on a prebuilt powerbox's
-/// run: the trap, the fiber it trapped in, and its backtrace (§5 W3).
-fn trapped_message(kind: TrapKind, fiber: Option<i64>, backtrace: &[JitFrameLoc]) -> String {
-    let who = match fiber {
-        Some(h) if h >= 0 => format!(" [fiber {h}]"),
-        _ => String::new(),
-    };
-    format!(
-        "guest trapped ({kind:?}) — detect-and-kill (§5){who}{}",
-        format_backtrace(backtrace)
-    )
-}
-
 /// #2268 — a run whose activation the process's pool of mappings cannot hold
 /// ([`temen_interp::maps_pool`]): it never starts, its main vCPU refused, as every engine reports it.
 fn no_room_for_run() -> String {
@@ -7898,21 +7690,6 @@ fn no_room_for_run() -> String {
         "guest trapped ({:?}) — the process has no room for this run's mappings",
         TrapKind::ThreadFault
     )
-}
-
-/// Compile + run function 0 on the JIT under `limits` (the run-once powerbox entry, no snapshot),
-/// folding a guest trap into an `Err`. A thin wrapper over [`jit_run`]. Shared by the single-backend
-/// [`Instance::run`] and the [`Instance::run_diff`] oracle.
-fn run_jit(
-    m: &Module,
-    slots: &[i64],
-    host: &mut Host,
-    limits: &Limits,
-    init_mem: Option<&[u8]>,
-    code: Option<&JitCodeCache>,
-) -> Result<(JitOutcome, Vec<ValType>), String> {
-    jit_run(m, 0, slots, host, limits, init_mem, None, code)
-        .map(|(outcome, _snap, results)| (outcome, results))
 }
 
 /// Run an interpreter `backend` (`TreeWalk`/`Bytecode`) on `func`, seeding the window with `init_mem`
@@ -8708,6 +8485,53 @@ impl HostCap {
             iface: None,
             runtime_grant,
         }
+    }
+
+    /// A per-op forkable POSIX [`HostCap`]: grants an individual forkable entry per op on
+    /// `Backend::TreeWalk` (exercising `#1644`'s per-entry fork-factory coalescing) and routes
+    /// natively onto `temen-runtime`'s `PosixCapHandler` on `Backend::Bytecode` and `Backend::Jit`.
+    pub fn posix_op_forkable(
+        posix: &temen_posix::Posix,
+        op: u32,
+        make: impl Fn() -> (HostProc, temen_interp::CapState) + Send + Sync + 'static,
+    ) -> HostCap {
+        let mut cap =
+            Self::host_proc_forkable(op, move |_| make(), temen_posix::cap_fork_factory(posix));
+        cap.runtime_grant = Some(runtime_bridge::RuntimeGrant::PosixOp {
+            posix: posix.clone(),
+            op,
+        });
+        cap
+    }
+
+    /// One end of a pre-granted core pipe (`cap_id::STREAM`) backed by a shared `pipe_group`
+    /// identifier: calls with the same `(pipe_group, is_write)` bind to the exact same pipe-end
+    /// handle (so `write` and `close` share one write end), and calls with the same `pipe_group`
+    /// share one underlying pipe on both `temen-runtime` and `Backend::TreeWalk`.
+    pub fn pipe_end(
+        pipe_group: u64,
+        shared_legacy: &Arc<Mutex<Option<(i32, i32)>>>,
+        is_write: bool,
+        op: u32,
+    ) -> HostCap {
+        let shared = Arc::clone(shared_legacy);
+        let mut cap = Self::custom(cap_id::STREAM, op, move |h, _| {
+            let (w, r) = *shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(|| h.grant_pipe());
+            if is_write {
+                w
+            } else {
+                r
+            }
+        });
+        cap.runtime_grant = Some(runtime_bridge::RuntimeGrant::PipeEnd {
+            pipe_group,
+            is_write,
+            op,
+        });
+        cap
     }
 
     /// An **mmap-capable** host-defined capability (§4b): like [`host_proc`](HostCap::host_proc) but the
@@ -9545,6 +9369,7 @@ impl Instance {
             setup(&mut host);
         }
         let mut trap_bt: Vec<temen_interp::IrPc> = Vec::new();
+        let mut rt_notes: Vec<String> = Vec::new();
         let folded = match backend {
             Backend::TreeWalk | Backend::Bytecode => {
                 let mut fuel = config.limits.fuel();
@@ -9560,7 +9385,7 @@ impl Instance {
                 trap_bt = bt;
                 outcome_from_interp(r)
             }
-            Backend::Jit => match run_jit(
+            Backend::Jit => match runtime_bridge::run_host_on_runtime(
                 m,
                 &[],
                 &mut host,
@@ -9568,7 +9393,10 @@ impl Instance {
                 init_mem.as_deref(),
                 config.jit_code.as_ref(),
             ) {
-                Ok((jit, results)) => outcome_from_jit(&results, jit),
+                Ok((o, notes)) => {
+                    rt_notes = notes;
+                    Ok(o)
+                }
                 Err(e) => Err(e),
             },
         };
@@ -9582,11 +9410,13 @@ impl Instance {
                 ))
             }
         };
+        let mut notes = host.take_notes();
+        notes.extend(rt_notes);
         Ok(Run {
             outcome,
             stdout: host.take_stdout(),
             stderr: host.take_stderr(),
-            notes: host.take_notes(),
+            notes,
         })
     }
 
@@ -9818,6 +9648,13 @@ impl Instance {
         host.stdin = config.stdin.clone();
         config.limits.grant(&mut host);
         host.set_handoff(config.handoff);
+        if let Some(att) = config.attestation {
+            host.set_attestation(temen_interp::Attestation {
+                tier: att.tier,
+                window_exposed: att.window_exposed,
+                freeze_exposed: att.freeze_exposed,
+            });
+        }
         self.grant_caps(&mut host, win);
         for (name, cap) in extra_caps {
             let handle = (cap.grant)(&mut host, win);

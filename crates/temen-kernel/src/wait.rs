@@ -87,9 +87,10 @@ impl FutexStripes {
 
 struct WaitSlotState {
     reason: Option<WakeReason>,
-    /// Optional domain untimed-blocked-carrier counter decremented inside `wake()` before `wake()`
-    /// returns to the notifier, enabling race-free last-sleeper deadlock detection.
-    untimed_carrier: Option<Arc<AtomicU64>>,
+    /// Optional domain `(carrier_state, carrier_wake_seq)` updated inside `wake()` before `wake()`
+    /// notifies the waiter or returns to the notifier, enabling linearizable last-sleeper deadlock
+    /// detection without TOCTOU against concurrent offload completions (`#3214`).
+    untimed_carrier: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
 }
 
 /// Per-park synchronization cell shared between a parked waiter and its notifier.
@@ -120,7 +121,8 @@ impl WaitSlot {
             return false;
         }
         g.reason = Some(reason);
-        if let Some(counter) = g.untimed_carrier.take() {
+        if let Some((counter, wake_seq)) = g.untimed_carrier.take() {
+            wake_seq.fetch_add(1, Ordering::SeqCst);
             counter.fetch_sub(1, Ordering::SeqCst);
         }
         self.cv.notify_one();
@@ -141,19 +143,24 @@ impl WaitSlot {
             return Some(false);
         }
         g.reason = Some(reason);
-        if let Some(counter) = g.untimed_carrier.take() {
+        if let Some((counter, wake_seq)) = g.untimed_carrier.take() {
+            wake_seq.fetch_add(1, Ordering::SeqCst);
             counter.fetch_sub(1, Ordering::SeqCst);
         }
         self.cv.notify_one();
         Some(true)
     }
 
-    /// Attach an untimed blocking carrier counter to this slot if not yet woken.
-    /// Returns `Some(new_value)` — the exact atomic post-increment `u64` value (so callers may
-    /// pack `(live_carriers << 32) | blocked_carriers` in one `AtomicU64` and observe a
+    /// Attach an untimed blocking carrier counter + monotonic `wake_seq` to this slot if not yet
+    /// woken. Returns `Some(new_value)` — the exact atomic post-increment `u64` value (so callers
+    /// may pack `(live_carriers << 32) | blocked_carriers` in one `AtomicU64` and observe a
     /// linearizable snapshot of both counts at the moment of attachment, `#3214`) — or `None` if
     /// the slot was already woken.
-    pub fn attach_untimed_carrier(&self, counter: &Arc<AtomicU64>) -> Option<u64> {
+    pub fn attach_untimed_carrier(
+        &self,
+        counter: &Arc<AtomicU64>,
+        wake_seq: &Arc<AtomicU64>,
+    ) -> Option<u64> {
         let mut g = lock_unpoisoned(&self.state);
         if g.reason.is_some() {
             return None;
@@ -161,7 +168,7 @@ impl WaitSlot {
         if g.untimed_carrier.is_some() {
             return Some(counter.load(Ordering::SeqCst));
         }
-        g.untimed_carrier = Some(Arc::clone(counter));
+        g.untimed_carrier = Some((Arc::clone(counter), Arc::clone(wake_seq)));
         Some(counter.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
@@ -169,7 +176,8 @@ impl WaitSlot {
     /// decremented it).
     pub fn detach_untimed_carrier(&self) {
         let mut g = lock_unpoisoned(&self.state);
-        if let Some(counter) = g.untimed_carrier.take() {
+        if let Some((counter, wake_seq)) = g.untimed_carrier.take() {
+            wake_seq.fetch_add(1, Ordering::SeqCst);
             counter.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -1013,14 +1021,16 @@ mod tests {
     #[test]
     fn packed_untimed_carrier_snapshot_prevents_wake_exit_toctou() {
         let state = Arc::new(AtomicU64::new(2u64 << 32)); // live = 2, blocked = 0
+        let wake_seq = Arc::new(AtomicU64::new(0));
         let slot = WaitSlot::new();
 
         // Step 1: joiner attaches while worker is still live.
         let packed = slot
-            .attach_untimed_carrier(&state)
+            .attach_untimed_carrier(&state, &wake_seq)
             .expect("slot not yet woken");
         // Step 2 (forced interleaving before joiner inspects `packed`): worker wakes slot and exits.
         assert!(slot.wake(WakeReason::Ready));
+        assert_eq!(wake_seq.load(Ordering::SeqCst), 1);
         let prev = state.fetch_sub(1u64 << 32, Ordering::SeqCst);
         let worker_rem_live = ((prev >> 32) as u32).saturating_sub(1);
         let worker_blocked = prev as u32;
@@ -1036,6 +1046,48 @@ mod tests {
         // Final counter state is clean: live = 1, blocked = 0.
         slot.detach_untimed_carrier();
         assert_eq!(state.load(Ordering::SeqCst), 1u64 << 32);
+        assert_eq!(wake_seq.load(Ordering::SeqCst), 1);
+    }
+
+    /// Pin the offload-completion vs deadlock-check TOCTOU (seen in `cap_park` on macOS):
+    /// 1. Child is blocked on an offload (`live = 2, blocked = 1`).
+    /// 2. Root joins child (`blocked: 1 -> 2 == live`) and snapshots `(seq1, cur)`.
+    /// 3. Before root checks `has_in_flight_offloads()`, the offload completes, wakes child
+    ///    (`wake_seq` advances `0 -> 1`, `blocked: 2 -> 1`), and child clears its offload record.
+    /// 4. Even if child re-blocks on a new offload (ABA on `carrier_state = (2, 2)`), root's
+    ///    post-check observes `seq2 != seq1` and refuses to declare a false-positive deadlock.
+    #[test]
+    fn wake_seq_advances_before_unblock_closing_offload_deadlock_toctou() {
+        let state = Arc::new(AtomicU64::new(2u64 << 32)); // live = 2, blocked = 0
+        let wake_seq = Arc::new(AtomicU64::new(0));
+        let child_slot = WaitSlot::new();
+        let root_slot = WaitSlot::new();
+
+        assert_eq!(
+            child_slot.attach_untimed_carrier(&state, &wake_seq),
+            Some((2u64 << 32) | 1)
+        );
+        let seq1 = wake_seq.load(Ordering::SeqCst);
+        let cur = root_slot
+            .attach_untimed_carrier(&state, &wake_seq)
+            .expect("root attaches");
+        assert_eq!(cur, (2u64 << 32) | 2);
+
+        // Forced interleaving: child's offload wakes child, then child even re-parks (ABA!).
+        assert!(child_slot.wake(WakeReason::Ready));
+        let child_slot_2 = WaitSlot::new();
+        assert_eq!(
+            child_slot_2.attach_untimed_carrier(&state, &wake_seq),
+            Some((2u64 << 32) | 2)
+        );
+
+        // Even though `carrier_state` returned to `(2, 2)`, `wake_seq` strictly advanced!
+        assert_eq!(state.load(Ordering::SeqCst), cur);
+        assert_ne!(wake_seq.load(Ordering::SeqCst), seq1);
+
+        child_slot_2.detach_untimed_carrier();
+        root_slot.detach_untimed_carrier();
+        assert_eq!(state.load(Ordering::SeqCst), 2u64 << 32);
     }
 
     /// #3225 — `revoke_domain` wakes queued waiters and rejects any later `register_futex*` or

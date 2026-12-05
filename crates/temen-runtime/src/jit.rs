@@ -59,6 +59,12 @@ pub struct JitGrantConfig {
     pub max_units: u32,
     pub max_blob_bytes: u64,
     pub durable_mode: JitDurableMode,
+    /// Whether submitted units may use `thread.spawn` (`grant_jit_threads`).
+    pub hosts_threads: bool,
+    /// Whether `Jit.invoke` enforces the legacy strict invoke barrier (refusing threaded units
+    /// and blocking top-level `suspend` across the invoke boundary; `temen-runtime` Decision 31
+    /// defaults to `false`).
+    pub strict_invoke_barrier: bool,
 }
 
 impl JitGrantConfig {
@@ -73,6 +79,8 @@ impl JitGrantConfig {
             max_units: DEFAULT_JIT_MAX_UNITS,
             max_blob_bytes: DEFAULT_JIT_MAX_BLOB_BYTES,
             durable_mode: JitDurableMode::Disabled,
+            hosts_threads: true,
+            strict_invoke_barrier: false,
         }
     }
 
@@ -84,6 +92,16 @@ impl JitGrantConfig {
     pub fn with_quota(mut self, max_units: u32, max_blob_bytes: u64) -> Self {
         self.max_units = max_units;
         self.max_blob_bytes = max_blob_bytes;
+        self
+    }
+
+    pub fn with_hosts_threads(mut self, hosts_threads: bool) -> Self {
+        self.hosts_threads = hosts_threads;
+        self
+    }
+
+    pub fn with_strict_invoke_barrier(mut self, strict: bool) -> Self {
+        self.strict_invoke_barrier = strict;
         self
     }
 }
@@ -152,6 +170,8 @@ pub struct RuntimeJitUnit {
     pub unit_ir: Vec<u8>,
     /// Reserved per-function `ref.func` dispatch slots (`slots[fi]`), if the unit used `RefFunc`.
     pub ref_slots: Option<Vec<u32>>,
+    /// Whether any function in the unit uses `Inst::ThreadSpawn` (refused by `Jit.invoke`).
+    pub uses_threads: bool,
     /// Entry function (`funcs[0]`) parameter types for browser wasm-JIT marshalling.
     pub entry_params: Box<[temen_ir::ValType]>,
     /// Entry function (`funcs[0]`) result types for browser wasm-JIT marshalling.
@@ -181,11 +201,13 @@ impl RuntimeJitUnit {
             .first()
             .map(|f| f.results.clone().into_boxed_slice())
             .unwrap_or_default();
+        let uses_threads = unit_uses_threads(&module.funcs);
         let wasm = wasm_emitter.and_then(|emit| emit(module));
         Self {
             unit_id,
             unit_ir,
             ref_slots,
+            uses_threads,
             entry_params,
             entry_results,
             wasm,
@@ -200,6 +222,8 @@ pub struct RuntimeJitTable {
     pub units_left: u32,
     pub bytes_left: u64,
     pub durable_mode: JitDurableMode,
+    pub hosts_threads: bool,
+    pub strict_invoke_barrier: bool,
     /// Append-only per-table unit slots (`None` after quiescent compaction drops a dead unit).
     pub units: Vec<Option<Arc<RuntimeJitUnit>>>,
     /// Live `Jit.install` occupancy (`slot -> unit_idx` within `self.units`).
@@ -213,6 +237,8 @@ impl RuntimeJitTable {
             units_left: cfg.max_units,
             bytes_left: cfg.max_blob_bytes,
             durable_mode: cfg.durable_mode,
+            hosts_threads: cfg.hosts_threads,
+            strict_invoke_barrier: cfg.strict_invoke_barrier,
             units: Vec::new(),
             installed: BTreeMap::new(),
         }
@@ -505,6 +531,8 @@ impl DomainJitState {
                 units_left: t.units_left,
                 bytes_left: t.bytes_left,
                 durable_mode: t.durable_mode,
+                hosts_threads: t.hosts_threads,
+                strict_invoke_barrier: t.strict_invoke_barrier,
                 units: Vec::new(),
                 installed: BTreeMap::new(),
             });
@@ -594,6 +622,8 @@ impl DomainJitState {
                 units_left: tsnap.units_left,
                 bytes_left: tsnap.bytes_left,
                 durable_mode,
+                hosts_threads: true,
+                strict_invoke_barrier: false,
                 units: Vec::with_capacity(tsnap.units.len()),
                 installed: BTreeMap::new(),
             });
@@ -673,12 +703,51 @@ impl DomainJitState {
     }
 }
 
-/// Whether any function in a §22 unit takes a function address via `Inst::RefFunc`.
+/// Whether any function in a §22 unit takes a function address via `Inst::RefFunc` or spawns
+/// one of its own functions via `Inst::ThreadSpawn` (`#2314`).
 pub fn unit_uses_ref_func(funcs: &[Func]) -> bool {
     funcs.iter().any(|f| {
-        f.blocks
-            .iter()
-            .any(|b| b.insts.iter().any(|i| matches!(i, Inst::RefFunc { .. })))
+        f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i, Inst::RefFunc { .. } | Inst::ThreadSpawn { .. }))
+        })
+    })
+}
+
+/// Whether any function in a §22 unit spawns a vCPU via `Inst::ThreadSpawn`.
+pub fn unit_uses_threads(funcs: &[Func]) -> bool {
+    funcs.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i, Inst::ThreadSpawn { .. }))
+        })
+    })
+}
+
+/// Whether any function in a §22 unit uses guest fiber ops (`ContNew`, `ContResume`, `Suspend`).
+pub fn unit_uses_fibers(funcs: &[Func]) -> bool {
+    funcs.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. }
+                )
+            })
+        })
+    })
+}
+
+/// Whether any function in a §22 unit uses `Inst::SetJmp` or `Inst::LongJmp`.
+pub fn unit_uses_setjmp(funcs: &[Func]) -> bool {
+    funcs.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i, Inst::SetJmp { .. } | Inst::LongJmp { .. }))
+        })
     })
 }
 

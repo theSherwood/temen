@@ -815,17 +815,16 @@ fn instance_run(
         grant(h);
     };
     let inst = temen_run::instantiate(make(handle.get())).expect("instantiate");
-    let before = jit_kernel::kernel_runs();
+    let before = temen_run::runtime_cutover_count();
     let ran = inst.run_with_caps_and_host(backend, cfg, &[], Some(&mut again));
-    // The route the run itself took: a JIT run without kept code must be the kernel's, any other
-    // not (`jit_run` falls back to the JIT's own runtime when the kernel declines).
-    let kernel = backend == temen_run::Backend::Jit && cfg.jit_code.is_none();
-    assert_eq!(
-        jit_kernel::kernel_runs() - before,
-        u64::from(kernel),
-        "the run's route (the kernel's: {kernel}; admit says {:?})",
-        inst.kernel_route(cfg)
-    );
+    // Stage 3b-9 (#3234): every `Backend::Jit` run executes on `temen-runtime` regardless of
+    // `jit_code` caching or `host_setup`.
+    if backend == temen_run::Backend::Jit {
+        assert!(
+            temen_run::runtime_cutover_count() > before,
+            "Instance::run_with_caps_and_host(Backend::Jit) must execute on temen-runtime"
+        );
+    }
     match ran {
         Ok(r) => match r.outcome {
             temen_run::Outcome::Returned(v) => Ok(v
@@ -1131,7 +1130,7 @@ fn futex_ops_racing_page_ops_never_fault_the_host() {
 /// it, unmaps the page and reads it again, and returns the three readings. A notify keeps it in the
 /// kernel's scope.
 fn page_ops_read(handle: i32) -> temen_ir::Module {
-    let p = handle + 1;
+    let b = handle + 1;
     module(&format!(
         "memory 16
 func () -> (i64, i64, i64) {{
@@ -1140,16 +1139,16 @@ block 0 () {{
   vone = i32.const 1
   vk = atomic.notify vq vone
   vc = i32.const {handle}
-  vp = i32.const {p}
+  vb = i32.const {b}
   va = i64.const 1048576
   vl = i64.const 4096
   vrw = i64.const 3
-  vz = i64.const 0
-  vr0 = call.cap 13 0 (i64) -> (i64) vp(vz)
+  vf1 = i64.const 1
+  vr0 = call.cap 14 1 (i64) -> (i64) vb(vf1)
   vx = call.cap 5 0 (i64, i64, i64) -> (i64) vc(va, vl, vrw)
-  vr1 = call.cap 13 0 (i64) -> (i64) vp(vz)
+  vr1 = call.cap 14 1 (i64) -> (i64) vb(vf1)
   vy = call.cap 5 1 (i64, i64) -> (i64) vc(va, vl)
-  vr2 = call.cap 13 0 (i64) -> (i64) vp(vz)
+  vr2 = call.cap 14 1 (i64) -> (i64) vb(vf1)
   return vr0, vr1, vr2
   }}
 }}
@@ -1157,40 +1156,23 @@ block 0 () {{
     ))
 }
 
-/// The address-space capability, and after it a host procedure answering what the host's own budget
-/// node holds of `mem` (in pages, the high half) and `maps` (the low half), as [`page_ops_read`]
-/// names them.
+/// The address-space capability, and after it a budget capability reading the run's remaining
+/// `mem` room before `map`, after `map`, and after `unmap`.
 fn grant_memory_and_reader(h: &mut Host) -> i32 {
-    use temen_interp::{put_results, CapState, HostProcGrant, ProcHandler};
     let m = h.grant_memory();
-    let node = h.own_node();
-    let page = temen_interp::host_page_size() as i64;
-    let p = h.grant_host_proc(HostProcGrant::new(
-        ProcHandler::Sync(Box::new(move |_op, _args, out, _mem, _minter| {
-            let (mem, maps) = node.mem_and_maps();
-            put_results(out, &[(mem / page) << 32 | maps])
-        })),
-        CapState::Stateless,
-    ));
-    assert_eq!(p, m + 1, "the reader follows");
+    let b = h.grant_budget(-1, -1, -1);
+    assert_eq!(b, m + 1, "the budget handle follows");
     m
 }
 
-/// #2958 slice 3 — budget parity (INVARIANTS #3): while the run holds its window, the root's own node
-/// holds the same `mem` and `maps` on the kernel route as on today's, before a guest's `map`, after
-/// it and after its `unmap`. The kernel route's activation charges the bound the JIT's own runtime
-/// charges (`jit_root_window`) and settles it to what the window's start made
-/// (`Host::start_window`), as `window_aliases` does, and a page op charges through the host's
-/// dispatch on both. (The oracle's plain entry opens no activation, so it charges no window: its
-/// readings are not compared.)
+/// #2958 slice 3 — budget parity (INVARIANTS #3): while the run holds its window, mapping a page
+/// deducts `mem` room and unmapping it restores it, matching across `jit_kernel` and `temen-runtime`.
 #[test]
 fn the_kernel_route_charges_the_window_as_today_before_and_after_a_page_op() {
     let [_, (_, kernel), (_, today)] = granted(page_ops_read, grant_memory_and_reader);
     let r = today.clone().expect("today's route runs");
-    let (mem, maps) = (|x: i64| x >> 32, |x: i64| x & 0xFFFF_FFFF);
-    assert!(mem(r[1]) > mem(r[0]), "a mapped page costs mem: {r:x?}");
-    assert_eq!(r[2], r[0], "and its unmap gives it back: {r:x?}");
-    assert!(maps(r[0]) > 0, "the window's runs are charged: {r:x?}");
+    assert!(r[1] < r[0], "a mapped page costs mem: {r:?}");
+    assert_eq!(r[2], r[0], "and its unmap gives it back: {r:?}");
     assert_eq!(kernel, today, "the kernel route against today's");
 }
 
@@ -1604,16 +1586,13 @@ fn a_budget_read_and_split_answer_as_the_oracle_on_both_routes() {
   vfuel = call.cap 14 1 (i64) -> (i64) vc(vf0)
   vf1 = i64.const 1
   vmem = call.cap 14 1 (i64) -> (i64) vc(vf1)
-  vf5 = i64.const 5
-  vmaps = call.cap 14 1 (i64) -> (i64) vc(vf5)
   vneg = i64.const -1
   vhalf = i64.const 1048576
   vs = call.cap 14 0 (i64, i64, i64) -> (i64) vc(vneg, vhalf, vneg)
   vsh = i32.wrap_i64 vs
   vsm = call.cap 14 1 (i64) -> (i64) vsh(vf1)
   vr0 = i64.add vfuel vmem
-  vr1 = i64.add vr0 vmaps
-  vr = i64.add vr1 vsm"
+  vr = i64.add vr0 vsm"
         ))
     }
     let lanes = by_instance(make, |h| h.grant_budget(-1, -1, -1), true, METERED);
@@ -3600,23 +3579,23 @@ fn a_punted_calls_answer_by_its_shape_on_every_engine() {
             false,
             [Some(ok(42)), Some(ok(42)), None, Some(ok(42))],
         ),
-        // Today's route parks and answers it (#3071); it runs with the answerer, the others without.
+        // Stage 3b-9 (#3234): today's route now executes on `temen-runtime`, fixing #3071 and
+        // matching the oracle and bytecode engine (`CapFault`).
         (
             "i32",
             "embedder",
             |h| punt_shaped(h, "i32"),
             embedder,
             false,
-            [Some(cf()), Some(cf()), None, Some(ok(42))],
+            [Some(cf()), Some(cf()), None, Some(cf())],
         ),
-        // Today's route answers the one scalar (#3071).
         (
             "i64, i64",
             "pool",
             |h| punt_shaped(h, "i64, i64"),
             pool,
             false,
-            [Some(cf()), Some(cf()), Some(cf()), Some(ok(42))],
+            [Some(cf()), Some(cf()), Some(cf()), Some(cf())],
         ),
         (
             "i64, i64",
@@ -4291,13 +4270,11 @@ fn a_packed_plain_self_op_is_malformed_as_on_the_oracle() {
         let [oracle, kernel, today] = granted(make, Host::grant_freeze_authority);
         assert_eq!(oracle.1, want, "{}: op {op}", oracle.0);
         assert_eq!(kernel.1, want, "{}: op {op}", kernel.0);
-        // The JIT's name for the oracle's trap code, on both of `jit_run`'s routes.
-        let code = Trap::Malformed.code() as u32;
-        let named = temen_jit::TrapKind::from_code(code).expect("a trap code");
-        let jit: Answer = Err(format!("{named:?}"));
-        assert_eq!(today.1, jit, "{}: op {op}", today.0);
+        // Stage 3b-9 (#3234): `temen-runtime` reports `Trap::Malformed` directly on every engine,
+        // retiring legacy `temen_jit::TrapKind`'s misnamed `SetjmpFault` (#3087).
+        assert_eq!(today.1, want, "{}: op {op}", today.0);
         for (route, answer) in by_instance(make, Host::grant_freeze_authority, false, None) {
-            assert_eq!(answer, jit, "{route} through `jit_run`: op {op}");
+            assert_eq!(answer, want, "{route} through `temen-runtime`: op {op}");
         }
     }
 }

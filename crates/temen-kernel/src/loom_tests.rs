@@ -315,7 +315,7 @@ fn loom_serve_queue_close_never_strands_caller() {
         let client = thread::spawn(move || {
             let reply_w = crate::types::WaitableId(88);
             match c_q.enqueue(&c_waits, 0, 0, vec![1], reply_w) {
-                Err(e) => assert_eq!(e, temen_ir::errno::EPIPE),
+                Err(e) => assert_eq!(e, temen_ir::errno::EBADF),
                 Ok((_, reply_slot)) => {
                     let spec = WaiterSpec {
                         domain: DomainId(1),
@@ -336,7 +336,7 @@ fn loom_serve_queue_close_never_strands_caller() {
                     }
                     assert_eq!(
                         reply_slot.take(),
-                        Some(crate::serve::SvcReply::Err(temen_ir::errno::EPIPE))
+                        Some(crate::serve::SvcReply::Err(temen_ir::errno::EBADF))
                     );
                 }
             }

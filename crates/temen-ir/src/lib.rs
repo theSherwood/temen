@@ -4524,6 +4524,46 @@ pub fn child_entry_handles(arity: usize, inst: i32, space: i32) -> impl Iterator
     [inst, space].into_iter().take(arity).map(i64::from)
 }
 
+/// Operations that can suspend a frame to the host or another stack (`DURABILITY.md`). Shared by
+/// `temen-durable` and [`module_is_durable`] (INVARIANTS.md #15).
+pub fn is_suspendable_op(x: &Inst) -> bool {
+    matches!(
+        x,
+        Inst::CapCall(_)
+            | Inst::CallImport(_)
+            | Inst::CallImportDyn(_)
+            | Inst::CallSym(_)
+            | Inst::ContResume { .. }
+            | Inst::Suspend { .. }
+            | Inst::ThreadJoin { .. }
+            | Inst::MemoryWait { .. }
+    )
+}
+
+/// True if `m` is a freezable/durable module: it declares a shadow arena (`Memory::shadow`), and
+/// either carries durable instrumentation (`Inst::DurableShadowBase`) or contains no suspendable
+/// operations at all (`temen_durable::transform_module` returns pure leaf modules unchanged because
+/// they can never suspend).
+pub fn module_is_durable(m: &Module) -> bool {
+    if m.memory.as_ref().and_then(|mem| mem.shadow).is_none() {
+        return false;
+    }
+    let mut has_shadow_base = false;
+    let mut has_suspendable = false;
+    for f in &m.funcs {
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if matches!(inst, Inst::DurableShadowBase) {
+                    has_shadow_base = true;
+                } else if is_suspendable_op(inst) {
+                    has_suspendable = true;
+                }
+            }
+        }
+    }
+    has_shadow_base || !has_suspendable
+}
+
 /// #2864 — why the Instantiator refused a spawn record (op 17). Each cause answers its own code, the
 /// same on every engine (INVARIANTS #14), so a spawner can say why its child did not start, and a
 /// refused spawn charges nothing. Every engine checks in one order: [`check_spawn_record`], then the

@@ -1689,6 +1689,9 @@ block 0 (vlen: i64) {
   vp_loop = i64.const 16432
   vl_loop = i64.const 4
   vh_loop_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_loop, vl_loop)
+  vp_bud = i64.const 16448
+  vl_bud = i64.const 6
+  vh_bud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_bud, vl_bud)
 
   vbytes_ptr = i64.const 20480
   vh_good_mod = call.cap 7 0 (i64, i64) -> (i32) vh_ld (vbytes_ptr, vlen)
@@ -1698,6 +1701,7 @@ block 0 (vlen: i64) {
   vpager = i32.const -1
   i32.store vrec vpager offset=4
   i32.store vrec vh_good_mod offset=8
+  i32.store vrec vh_bud offset=12
   i32.store vrec vpager offset=48
 
   vc1 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
@@ -1762,6 +1766,11 @@ block 0 (vlen: i64) {
         bytes: b"loop".to_vec(),
     });
     parent.data.push(temen_ir::Data {
+        offset: 16448,
+        readonly: true,
+        bytes: b"budget".to_vec(),
+    });
+    parent.data.push(temen_ir::Data {
         offset: 20480,
         readonly: true,
         bytes: good_child_bytes.clone(),
@@ -1789,6 +1798,10 @@ block 0 (vlen: i64) {
                 InitialGrant {
                     name: "loop".into(),
                     kind: GrantKind::Module(compile_engine(&loop_child, clif)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
                 },
             ],
             ..RunConfig::default()
@@ -1900,18 +1913,22 @@ block 0 () {
   vp_mod = i64.const 16400
   vl_mod = i64.const 4
   vh_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_mod, vl_mod)
+  vp_bud = i64.const 16416
+  vl_bud = i64.const 6
+  vh_bud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_bud, vl_bud)
 
   vrec = i64.const 32768
   vm1 = i32.const -1
   i32.store vrec vm1 offset=4
   i32.store vrec vh_mod offset=8
+  i32.store vrec vh_bud offset=12
   i32.store vrec vm1 offset=48
 
-  ; Lanes = 2: root holds lane 1; child 1 takes lane 2 -> succeeds!
+  ; tasks = 2: root holds task 1; child 1 takes task 2 -> succeeds!
   vc1 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
-  ; While child 1 holds lane 2, spawning child 2 must refuse with -EAGAIN (-11)!
+  ; While child 1 is live, spawning child 2 must refuse with -EAGAIN (-11)!
   vc2 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
-  ; Kill & join child 1 -> releases lane 2
+  ; Kill & join child 1 -> releases task 2
   vk = call.cap 6 12 (i32) -> (i32) vh_inst (vc1)
   vs1, vv1 = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc1)
 
@@ -1936,8 +1953,14 @@ block 0 () {
         readonly: true,
         bytes: b"wait".to_vec(),
     });
+    parent.data.push(temen_ir::Data {
+        offset: 16416,
+        readonly: true,
+        bytes: b"budget".to_vec(),
+    });
 
-    // Test on Parallel Bytecode + Cranelift (real OS-thread D66 lane acquisition).
+    // Test on Parallel Bytecode + Cranelift: `self.parallelism` reports `lanes = 2`, and `tasks = 2`
+    // refuses a second concurrent child with `-EAGAIN`.
     let out_par = run_module(
         &parent,
         0,
@@ -1945,6 +1968,7 @@ block 0 () {
         RunConfig {
             mode: RunMode::Parallel,
             limits: Limits {
+                tasks: 2,
                 lanes: 2,
                 ..Limits::default()
             },
@@ -1957,6 +1981,10 @@ block 0 () {
                     name: "wait".into(),
                     kind: GrantKind::Module(compile_engine(&waiting_child, false)),
                 },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
             ],
             ..RunConfig::default()
         },
@@ -1967,12 +1995,12 @@ block 0 () {
         let gm = out_par.memory.as_ref().unwrap();
         let mut b = [0u8; 8];
         gm.read_bytes(40960 + 8, &mut b).unwrap();
-        assert!(i64::from_le_bytes(b) > 0, "first child acquired lane 2");
+        assert!(i64::from_le_bytes(b) > 0, "first child acquired task 2");
         gm.read_bytes(40960 + 16, &mut b).unwrap();
         assert_eq!(
             i64::from_le_bytes(b),
             errno::EAGAIN,
-            "second concurrent child refused with -EAGAIN under lanes=2"
+            "second concurrent child refused with -EAGAIN under tasks=2"
         );
     }
 
@@ -1985,6 +2013,7 @@ block 0 () {
             RunConfig {
                 mode: RunMode::Parallel,
                 limits: Limits {
+                    tasks: 2,
                     lanes: 2,
                     ..Limits::default()
                 },
@@ -1996,6 +2025,10 @@ block 0 () {
                     InitialGrant {
                         name: "wait".into(),
                         kind: GrantKind::Module(compile_engine(&waiting_child, true)),
+                    },
+                    InitialGrant {
+                        name: "budget".into(),
+                        kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
                     },
                 ],
                 ..RunConfig::default()
@@ -2009,6 +2042,100 @@ block 0 () {
         assert!(i64::from_le_bytes(b) > 0);
         gm.read_bytes(40960 + 16, &mut b).unwrap();
         assert_eq!(i64::from_le_bytes(b), errno::EAGAIN);
+    }
+
+    // D66 lane release on park (INVARIANTS #3): under `lanes = 1`, spawning a child succeeds and
+    // queues; when the parent parks in `join`, it releases its lane so the child runs and returns.
+    let child_42 = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v = i64.const 42
+  return v
+}
+}
+"#,
+    );
+    let mut parent_one_lane = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpar = call.cap 4294967295 19 () -> (i64) vh0 ()
+  vp_inst = i64.const 16384
+  vl_inst = i64.const 4
+  vh_inst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_inst, vl_inst)
+  vp_mod = i64.const 16400
+  vl_mod = i64.const 3
+  vh_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_mod, vl_mod)
+  vp_bud = i64.const 16416
+  vl_bud = i64.const 6
+  vh_bud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_bud, vl_bud)
+
+  vrec = i64.const 32768
+  vm1 = i32.const -1
+  i32.store vrec vm1 offset=4
+  i32.store vrec vh_mod offset=8
+  i32.store vrec vh_bud offset=12
+  i32.store vrec vm1 offset=48
+
+  vc = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vs, vv = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc)
+  v100 = i64.const 100
+  vm = i64.mul vpar v100
+  vr = i64.add vm vv
+  return vr
+}
+}
+"#,
+    );
+    parent_one_lane.data.push(temen_ir::Data {
+        offset: 16384,
+        readonly: true,
+        bytes: b"inst".to_vec(),
+    });
+    parent_one_lane.data.push(temen_ir::Data {
+        offset: 16400,
+        readonly: true,
+        bytes: b"c42".to_vec(),
+    });
+    parent_one_lane.data.push(temen_ir::Data {
+        offset: 16416,
+        readonly: true,
+        bytes: b"budget".to_vec(),
+    });
+
+    for (label, clif) in [
+        ("Parallel Bytecode lanes=1", false),
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        ("Cranelift lanes=1", true),
+    ] {
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            limits: Limits {
+                lanes: 1,
+                ..Limits::default()
+            },
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "c42".into(),
+                    kind: GrantKind::Module(compile_engine(&child_42, clif)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&parent_one_lane, clif), 0, &[], cfg);
+        assert_eq!(out.exit, ContextExit::Returned(vec![142]), "{label}");
     }
 }
 
@@ -2306,7 +2433,7 @@ block 0 () {
             ..RunConfig::default()
         },
         |label, out| {
-            assert_eq!(out.exit, ContextExit::Returned(vec![-37]), "{label}");
+            assert_eq!(out.exit, ContextExit::Returned(vec![9]), "{label}");
         },
     );
 
@@ -2500,9 +2627,18 @@ type 1 interface { add: 0 }
 export 0 interface "calc" 1 { 1 }
 func () -> (i64) {
 block 0 () {
+  vz = i64.const 0
+  br 1(vz)
+}
+block 1 (vdone: i64) {
   vh0 = i32.const 0
-  vs1 = svc.wait vh0
-  vs2 = svc.wait vh0
+  vn = svc.wait vh0
+  vnext = i64.add vdone vn
+  v2 = i64.const 2
+  vmore = i64.lt_s vnext v2
+  br_if vmore 1(vnext) 2()
+}
+block 2 () {
   vp = i64.const 32768
   vsum = i64.load vp
   return vsum
@@ -2539,6 +2675,9 @@ block 0 () {
   vp_srv = i64.const 16400
   vl_srv = i64.const 3
   vh_srv_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_srv, vl_srv)
+  vp_bud = i64.const 16416
+  vl_bud = i64.const 6
+  vh_bud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_bud, vl_bud)
 
   ; Re-entrant self-call via `export.handle 0` (#2742 / #2842): must NOT deadlock!
   vh_self = export.handle 0
@@ -2550,6 +2689,7 @@ block 0 () {
   vm1 = i32.const -1
   i32.store vrec vm1 offset=4
   i32.store vrec vh_srv_mod offset=8
+  i32.store vrec vh_bud offset=12
   i32.store vrec vm1 offset=48
   vc = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
 
@@ -2566,11 +2706,11 @@ block 0 () {
   ; Join child -> (0, 42)
   vst, vchild_ret = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc)
 
-  ; Call dead server's live offer -> `-EPIPE` (-32) (death-is-revocation!)
+  ; Call dead server's live offer -> `-EBADF` (-9) (death-is-revocation!)
   v99 = i64.const 99
   vr_dead = call.import.dyn 1.add vh_live (v99)
 
-  ; Checksum: vself_res(700) + vr1(10) + vr2(42) + vchild_ret(42) + vr_dead(-32) = 762
+  ; Checksum: vself_res(700) + vr1(10) + vr2(42) + vchild_ret(42) + vr_dead(-9) = 785
   s1 = i64.add vself_res vr1
   s2 = i64.add s1 vr2
   s3 = i64.add s2 vchild_ret
@@ -2597,6 +2737,11 @@ block 0 (vx: i64) {
         readonly: true,
         bytes: b"srv".to_vec(),
     });
+    parent_calls_child.data.push(temen_ir::Data {
+        offset: 16416,
+        readonly: true,
+        bytes: b"budget".to_vec(),
+    });
 
     run_all_engines_with_grants(
         &parent_calls_child,
@@ -2612,11 +2757,15 @@ block 0 (vx: i64) {
                     name: "srv".into(),
                     kind: GrantKind::Module(compile_engine(&server_child, clif)),
                 },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
             ],
             ..RunConfig::default()
         },
         |label, out| {
-            assert_eq!(out.exit, ContextExit::Returned(vec![762]), "{label}");
+            assert_eq!(out.exit, ContextExit::Returned(vec![785]), "{label}");
         },
     );
 
@@ -2653,6 +2802,9 @@ block 0 () {
   vp_cli = i64.const 16400
   vl_cli = i64.const 3
   vh_cli_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_cli, vl_cli)
+  vp_bud = i64.const 16432
+  vl_bud = i64.const 6
+  vh_bud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_bud, vl_bud)
 
   ; Build 16-byte grant record at 36864: { name_off: 16416 ("host_svc"), name_len: 8, handle: GRANT_SERVE_LIVE_TAG | 0, pad: 0 }
   vg = i64.const 36864
@@ -2669,6 +2821,7 @@ block 0 () {
   v1 = i64.const 1
   i32.store vrec vm1 offset=4
   i32.store vrec vh_cli_mod offset=8
+  i32.store vrec vh_bud offset=12
   i64.store vrec vg offset=16
   i64.store vrec v1 offset=24
   i32.store vrec vm1 offset=48
@@ -2719,6 +2872,11 @@ block 0 (vx: i64) {
         readonly: true,
         bytes: b"host_svc".to_vec(),
     });
+    parent_serves_child.data.push(temen_ir::Data {
+        offset: 16432,
+        readonly: true,
+        bytes: b"budget".to_vec(),
+    });
 
     run_all_engines_with_grants(
         &parent_serves_child,
@@ -2733,6 +2891,10 @@ block 0 (vx: i64) {
                 InitialGrant {
                     name: "cli".into(),
                     kind: GrantKind::Module(compile_engine(&client_child, clif)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
                 },
             ],
             ..RunConfig::default()
@@ -2974,6 +3136,7 @@ block 0 () {
   vm1 = i32.const -1
   i32.store vrec vm1 offset=4
   i32.store vrec vh_srv offset=8
+  i32.store vrec vh_bud offset=12
   i32.store vrec vm1 offset=48
   vc = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
   vh_live = call.cap 6 14 (i32, i64) -> (i32) vh_inst (vc, v0)
@@ -3029,7 +3192,7 @@ block 0 () {
             ..RunConfig::default()
         },
         |label, out| {
-            assert_eq!(out.exit, ContextExit::Returned(vec![3459]), "{label}");
+            assert_eq!(out.exit, ContextExit::Returned(vec![3482]), "{label}");
         },
     );
     let _ = errno::EPIPE;

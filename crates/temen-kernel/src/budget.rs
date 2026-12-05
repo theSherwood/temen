@@ -11,7 +11,7 @@
 //! - Internal process-wide host caps (`max_mappings` for `vm.max_map_count`, `max_fds` for
 //!   `RLIMIT_NOFILE`) live outside the guest-visible budget tree in `temen-mem` / fd wrappers.
 
-use crate::sync::{lock_unpoisoned, Arc, Mutex};
+use crate::sync::{lock_unpoisoned, wait_unpoisoned, Arc, Condvar, Mutex};
 
 /// Opaque index of a node in a [`BudgetTree`]. Node `0` is always the run's root grant.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -62,6 +62,7 @@ pub struct BudgetSnapshot {
 struct Node {
     parent: Option<BudgetId>,
     limits: Limits,
+    requested_lanes: u32,
     used_mem: u64,
     used_fuel: u64,
     used_tasks: u64,
@@ -72,6 +73,7 @@ struct Node {
 /// Thread-safe tree of budget nodes shared by a runtime instance and all its domains.
 pub struct BudgetTree {
     nodes: Mutex<Vec<Node>>,
+    lane_cv: Condvar,
 }
 
 impl BudgetTree {
@@ -81,12 +83,14 @@ impl BudgetTree {
             nodes: Mutex::new(vec![Node {
                 parent: None,
                 limits: root_limits,
+                requested_lanes: root_limits.lanes,
                 used_mem: 0,
                 used_fuel: 0,
                 used_tasks: 0,
                 used_lanes: 0,
                 closed: false,
             }]),
+            lane_cv: Condvar::new(),
         }
     }
 
@@ -101,7 +105,14 @@ impl BudgetTree {
         }
         let clamped = Limits {
             mem: requested.mem.min(p.limits.mem),
-            fuel: requested.fuel.min(p.limits.fuel),
+            // Keep unbounded fuel (`u64::MAX`) unbounded on direct children of `BudgetId::ROOT`:
+            // `draw_fuel` always enforces `ROOT`'s fuel ceiling along the ancestry chain, while
+            // `read_guest` intentionally hides `ROOT`'s fuel (`#2337` / Invariant #3).
+            fuel: if parent == BudgetId::ROOT && requested.fuel == u64::MAX {
+                u64::MAX
+            } else {
+                requested.fuel.min(p.limits.fuel)
+            },
             tasks: requested.tasks.min(p.limits.tasks),
             lanes: requested.lanes.min(p.limits.lanes),
         };
@@ -109,6 +120,7 @@ impl BudgetTree {
         nodes.push(Node {
             parent: Some(parent),
             limits: clamped,
+            requested_lanes: requested.lanes,
             used_mem: 0,
             used_fuel: 0,
             used_tasks: 0,
@@ -116,6 +128,12 @@ impl BudgetTree {
             closed: false,
         });
         Some(id)
+    }
+
+    /// The lane ceiling originally requested for `id` (before clamping to `BudgetId::ROOT`).
+    pub fn requested_lanes(&self, id: BudgetId) -> u32 {
+        let nodes = lock_unpoisoned(&self.nodes);
+        nodes.get(id.0 as usize).map_or(0, |n| n.requested_lanes)
     }
 
     /// Raise `target`'s ceilings toward `new_limits` using `holder`'s authority (Invariant 3).
@@ -393,28 +411,40 @@ impl BudgetTree {
             return true;
         }
         let mut nodes = lock_unpoisoned(&self.nodes);
-        let chain = collect_chain(&nodes, id);
-        if chain.is_empty() {
-            return false;
-        }
-        for &idx in &chain {
-            let n = &nodes[idx];
-            if n.used_lanes
-                .checked_add(count)
-                .is_none_or(|t| t > n.limits.lanes)
-            {
-                return false;
-            }
-        }
-        for &idx in &chain {
-            nodes[idx].used_lanes += count;
-        }
-        true
+        try_acquire_lanes_locked(&mut nodes, id, count)
     }
 
     /// Acquire one D66 execution lane along the ancestry chain from `id` to root.
     pub fn acquire_lane(&self, id: BudgetId) -> bool {
         self.acquire_lanes(id, 1)
+    }
+
+    /// Block until one D66 execution lane is available along the ancestry chain from `id` to root,
+    /// returning `false` if `is_aborted()` becomes true or the effective lane cap is `0`.
+    pub fn acquire_lane_blocking(
+        &self,
+        id: BudgetId,
+        mut is_aborted: impl FnMut() -> bool,
+    ) -> bool {
+        let mut nodes = lock_unpoisoned(&self.nodes);
+        loop {
+            if is_aborted() {
+                return false;
+            }
+            if try_acquire_lanes_locked(&mut nodes, id, 1) {
+                return true;
+            }
+            if lanes_cap_locked(&nodes, id) == 0 {
+                return false;
+            }
+            nodes = wait_unpoisoned(&self.lane_cv, nodes);
+        }
+    }
+
+    /// Wake all carriers waiting in [`Self::acquire_lane_blocking`] (e.g. when a domain ends).
+    pub fn notify_lane_waiters(&self) {
+        let _nodes = lock_unpoisoned(&self.nodes);
+        self.lane_cv.notify_all();
     }
 
     /// Release `count` D66 execution lanes back up the ancestry chain.
@@ -431,6 +461,7 @@ impl BudgetTree {
             n.used_lanes = n.used_lanes.saturating_sub(count);
             cur = n.parent;
         }
+        self.lane_cv.notify_all();
     }
 
     /// Release one D66 execution lane back up the ancestry chain.
@@ -442,22 +473,7 @@ impl BudgetTree {
     /// (`min(n.limits.lanes)` — reported to guests via `self.parallelism` op 19).
     pub fn lanes_cap(&self, id: BudgetId) -> u32 {
         let nodes = lock_unpoisoned(&self.nodes);
-        let mut cur = Some(id);
-        let mut cap = u32::MAX;
-        let mut visited = false;
-        while let Some(nid) = cur {
-            let Some(n) = nodes.get(nid.0 as usize) else {
-                return 0;
-            };
-            visited = true;
-            cap = cap.min(n.limits.lanes);
-            cur = n.parent;
-        }
-        if visited {
-            cap
-        } else {
-            0
-        }
+        lanes_cap_locked(&nodes, id)
     }
 
     /// Snapshot all nodes (for durability / inspection).
@@ -511,7 +527,9 @@ impl BudgetTree {
             if s.limits.mem > ceiling.mem {
                 return Err("restored mem ceiling exceeds host/parent grant");
             }
-            if s.limits.fuel > ceiling.fuel {
+            if s.limits.fuel > ceiling.fuel
+                && !(s.parent == Some(BudgetId::ROOT) && s.limits.fuel == u64::MAX)
+            {
                 return Err("restored fuel ceiling exceeds host/parent grant");
             }
             if s.limits.tasks > ceiling.tasks {
@@ -532,6 +550,7 @@ impl BudgetTree {
             nodes.push(Node {
                 parent: s.parent,
                 limits: s.limits,
+                requested_lanes: s.limits.lanes,
                 used_mem: s.used_mem,
                 used_fuel: s.used_fuel,
                 used_tasks: s.used_tasks,
@@ -541,7 +560,47 @@ impl BudgetTree {
         }
         Ok(BudgetTree {
             nodes: Mutex::new(nodes),
+            lane_cv: Condvar::new(),
         })
+    }
+}
+
+fn try_acquire_lanes_locked(nodes: &mut [Node], id: BudgetId, count: u32) -> bool {
+    let chain = collect_chain(nodes, id);
+    if chain.is_empty() {
+        return false;
+    }
+    for &idx in &chain {
+        let n = &nodes[idx];
+        if n.used_lanes
+            .checked_add(count)
+            .is_none_or(|t| t > n.limits.lanes)
+        {
+            return false;
+        }
+    }
+    for &idx in &chain {
+        nodes[idx].used_lanes += count;
+    }
+    true
+}
+
+fn lanes_cap_locked(nodes: &[Node], id: BudgetId) -> u32 {
+    let mut cur = Some(id);
+    let mut cap = u32::MAX;
+    let mut visited = false;
+    while let Some(nid) = cur {
+        let Some(n) = nodes.get(nid.0 as usize) else {
+            return 0;
+        };
+        visited = true;
+        cap = cap.min(n.limits.lanes);
+        cur = n.parent;
+    }
+    if visited {
+        cap
+    } else {
+        0
     }
 }
 
@@ -632,6 +691,22 @@ impl LaneGuard {
     /// Acquire one D66 execution lane from `budgets` as an RAII guard.
     pub fn acquire(budgets: &Arc<BudgetTree>, id: BudgetId) -> Option<LaneGuard> {
         if !budgets.acquire_lane(id) {
+            return None;
+        }
+        Some(LaneGuard {
+            budgets: Arc::clone(budgets),
+            budget: id,
+        })
+    }
+
+    /// Block until one D66 execution lane is available from `budgets`, returning `None` if
+    /// `is_aborted()` becomes true or the node's effective lane cap is `0`.
+    pub fn acquire_blocking(
+        budgets: &Arc<BudgetTree>,
+        id: BudgetId,
+        is_aborted: impl FnMut() -> bool,
+    ) -> Option<LaneGuard> {
+        if !budgets.acquire_lane_blocking(id, is_aborted) {
             return None;
         }
         Some(LaneGuard {

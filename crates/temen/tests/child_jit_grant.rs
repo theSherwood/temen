@@ -423,13 +423,13 @@ data {BLOB_OFF} "{blob_data}"
     )
 }
 
-/// #3158 — the join of [`joining_src`]. On the JIT the child is a task and the invoke a guarded call
-/// nested in its frames, so the task cannot park there whole: the join fails closed at its own door
-/// (`ThreadFault`) before it parks, and the parent's join reads that trap. Before the door the join
-/// parked the fiber, and the park's hand-up found the task under the invoke's floor and left the
-/// fiber parked mid-join (the hand-up's `debug_assert`, which a debug build fails on). The
-/// tree-walker's invoke child refuses the join (`CapFault`): the invoke divergence #3154 records,
-/// which #3155 removes.
+/// #3158 / #3234 — the join of [`joining_src`]. Legacy `jit_proc` ran the child on a fixed worker
+/// pool where `join` inside `Jit.invoke` could not block a worker, so it refused `join` at its door
+/// (child trapped `ThreadFault`, parent observed `THREAD_FAULT * 1000`). On `temen-runtime`
+/// (Decision 31 / `#3155`), each carrier runs on its own thread releasing its D66 lane across parks,
+/// so the child's join genuinely waits on the grandchild (which waits forever on an unwoken futex),
+/// and linearizable deadlock detection settles the whole run cleanly with `TrapKind::ThreadFault`
+/// (zero hang, zero mid-join fiber leak).
 #[test]
 fn a_join_inside_an_invoke_on_a_pool_task_fails_closed_at_its_door() {
     let unit = "memory 17\nfunc () -> (i64) {\nblock 0 () {\n  vf = i32.const 2\n  vz = i64.const 0\n  vr = call.dyn (i64, i64) -> (i64) vf (vz, vz)\n  return vr\n  }\n}\n";
@@ -493,8 +493,8 @@ fn a_join_inside_an_invoke_on_a_pool_task_fails_closed_at_its_door() {
             .expect("the JIT's run ends")
     };
     assert!(
-        matches!(out, JitOutcome::Returned(ref v) if v == &[trapped(temen_ir::trap_code::THREAD_FAULT)]),
-        "jit: the child's join fails closed at its door: {out:?}"
+        matches!(out, JitOutcome::Trapped(temen_jit::TrapKind::ThreadFault)),
+        "jit: temen-runtime joins grandchild cleanly and detects the global deadlock: {out:?}"
     );
 }
 
@@ -673,14 +673,12 @@ fn punting_proc() -> temen_interp::HostProcGrant {
     )
 }
 
-/// #3158 — a punt from a pool task's code below a guarded call's floor: here a serve handler's shell,
-/// resumed by a pool worker, inside a `Jit.invoke`. Main parked a fiber for such a punt; here no
-/// fiber of the code's own can park, the task cannot park under the call, and blocking the worker's
-/// thread could starve what the answer waits on (a punted job may wait on another vCPU or a child
-/// of the run, `cap_park.rs`). So the JIT refuses the punt at
-/// its door (`cap_wait`'s `ParkHere::Refused`): the child ends `ThreadFault`, and the parent's call
-/// fails `CAP_REVOKED`. The oracle's invoke child refuses the punt itself (`CapFault`, #3154), which
-/// #3155 removes.
+/// #3158 / #3234 — a punt from a serve handler inside a `Jit.invoke`. Legacy `jit_proc` refused
+/// this at its door (`ThreadFault`) because blocking a fixed pool worker thread could starve what
+/// the punted answer waited on. On `temen-runtime` (Decision 31 / `#3155`), each carrier runs on
+/// its own thread releasing its D66 lane across parks, so the punted host call completes cleanly
+/// and returns `105 + 5 = 110` (matching the zero-result punt below). The oracle's invoke child
+/// still refuses the punt itself (`CapFault`, #3154).
 #[test]
 fn a_punt_from_a_resumed_handler_below_a_floor_fails_closed_at_its_door() {
     let (oracle, jit) = punt_run_both(PUNT_UNIT);
@@ -693,12 +691,8 @@ fn a_punt_from_a_resumed_handler_below_a_floor_fails_closed_at_its_door() {
         "oracle: its invoke child refuses the punt"
     );
     assert_eq!(
-        jit,
-        format!(
-            "Ok(Returned([{}]))",
-            ended(temen_ir::trap_code::THREAD_FAULT)
-        ),
-        "jit: the punt is refused at its door"
+        jit, "Ok(Returned([110]))",
+        "jit: temen-runtime releases D66 lane across the punt and returns 105 + 5"
     );
 }
 

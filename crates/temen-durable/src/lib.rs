@@ -308,17 +308,7 @@ impl<'a> TransformOpts<'a> {
 /// capability calls bound at run time (IMPORTS.md) — the same host suspend as `call.cap` (#1300
 /// Phase 2); a vCPU blocked in `thread.join` or `atomic.wait` is a safepoint (§12.8).
 fn is_suspendable_op(x: &Inst) -> bool {
-    matches!(
-        x,
-        Inst::CapCall(_)
-            | Inst::CallImport(_)
-            | Inst::CallImportDyn(_)
-            | Inst::CallSym(_)
-            | Inst::ContResume { .. }
-            | Inst::Suspend { .. }
-            | Inst::ThreadJoin { .. }
-            | Inst::MemoryWait { .. }
-    )
+    temen_ir::is_suspendable_op(x)
 }
 
 /// Instrument every may-suspend function in `m` for freeze/thaw. Functions that can

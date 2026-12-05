@@ -737,22 +737,14 @@ pub fn compile_module_with_ref_slots(
         })
         .collect();
     let exports: Vec<(String, u32)> = m.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
-    let child_entry_idx = exports
-        .iter()
-        .find(|(n, _)| n == "_start")
-        .or_else(|| exports.iter().find(|(n, _)| n == "main"))
-        .map_or(0, |(_, idx)| *idx);
+    // #2219: §14 child images always enter at function 0 (`temen_ir::check_spawn_record`),
+    // even when other functions carry non-zero `"main"` / `"_start"` exports.
     let child_entry_ok = m
         .funcs
-        .get(child_entry_idx as usize)
+        .first()
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
-    let durable_instrumented = m.memory.as_ref().and_then(|mem| mem.shadow).is_some()
-        && m.funcs.iter().any(|f| {
-            f.blocks
-                .iter()
-                .any(|b| b.insts.iter().any(|i| matches!(i, Inst::DurableShadowBase)))
-        });
+    let durable_instrumented = temen_ir::module_is_durable(m);
 
     Ok(Code {
         funcs,

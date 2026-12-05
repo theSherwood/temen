@@ -332,6 +332,13 @@ pub trait CapHandler: Send + Sync {
         true
     }
 
+    /// Whether `domain` currently has an in-flight external/offloaded call whose completion will
+    /// notify a waitable. Deadlock detection queries this per **live** domain so an ended domain's
+    /// abandoned offload never suppresses deadlock detection (`#2480`).
+    fn has_in_flight_for_domain(&self, _domain: DomainId) -> bool {
+        false
+    }
+
     /// Returns `true` when this [`CapHandler`] owns an external embedder powerbox / import table
     /// (e.g. `temen-run`'s Stage 2e cutover bridge), delegating `CAP_IMPORT_TYPE_ID` /
     /// `CAP_SELF_TYPE_ID` / `CAP_DYN_TYPE_ID` / `CAP_IMPORT_ATTACH_TYPE_ID` directly to
@@ -493,6 +500,46 @@ pub struct RunConfig {
     /// shared `Single` activation gate serving both external [`DomainSession::call_held`] calls and
     /// internal `CapKind::LiveOffer` calls on the caller's thread until explicitly finished.
     pub held: bool,
+    /// Optional explicit [`Attestation`] stamped onto the root domain before entry (defaults to
+    /// [`Attestation::default()`]).
+    pub attestation: Option<Attestation>,
+    /// Optional non-seed page protection / tail-page / premapped-region overlay applied onto the
+    /// root window right after `init_mem` (used when starting from a captured `MemLayout`).
+    pub init_pages: Option<InitPages>,
+    /// Optional initial powerbox handle-table slot generations (preserving revoked handle
+    /// tombstones and exact slot numbers when bridging a pre-populated powerbox).
+    pub initial_slot_generations: Vec<u32>,
+    /// Optional per-grant slot indices parallel to [`Self::initial_grants`] when
+    /// [`Self::initial_slot_generations`] is non-empty.
+    pub initial_grant_slots: Vec<u32>,
+    /// Optional OS page-run / mapping ceiling enforced via `HostMemCaps` (`#2268`).
+    pub max_mappings: Option<u64>,
+    /// Optional pre-enqueued serve requests seeded into the root domain's `ServeQueue` before
+    /// entry (`Host::svc_enqueue` bridge).
+    pub initial_svc_requests: Vec<InitialSvcRequest>,
+}
+
+/// Output cell receiving the [`temen_kernel::SvcReplySlot`] for a pre-enqueued serve request.
+pub type SvcReplySlotCell = Arc<std::sync::Mutex<Option<Arc<temen_kernel::SvcReplySlot>>>>;
+
+/// One pre-enqueued serve request seeded into a domain's `ServeQueue` before entry.
+#[derive(Clone)]
+pub struct InitialSvcRequest {
+    pub export_idx: u32,
+    pub op: u32,
+    pub args: Vec<i64>,
+    pub reply_slot: SvcReplySlotCell,
+}
+
+/// Non-seed page overlay applied to a fresh root window during [`DomainWorld::new`].
+#[derive(Clone, Default)]
+pub struct InitPages {
+    /// Per-page protections over `[0, dense_prots.len() * page_size)`.
+    pub dense_prots: Vec<temen_kernel::PageProt>,
+    /// Sparse tail pages past the declared window: `(offset, prot, optional_bytes)`.
+    pub tail_pages: Vec<(u64, temen_kernel::PageProt, Option<Vec<u8>>)>,
+    /// Pre-mapped §13 shared-region ranges: `(win_off, region_off, len, writable, region)`.
+    pub premap_regions: Vec<(u64, u64, u64, bool, Arc<RuntimeSharedRegion>)>,
 }
 
 /// Reply from a held-domain activation ([`DomainSession::call_held`]).
@@ -544,6 +591,12 @@ impl Default for RunConfig {
             run_door: None,
             workers: None,
             held: false,
+            attestation: None,
+            init_pages: None,
+            initial_slot_generations: Vec::new(),
+            initial_grant_slots: Vec::new(),
+            max_mappings: None,
+            initial_svc_requests: Vec::new(),
         }
     }
 }

@@ -1717,3 +1717,243 @@ block 0 () {
     let (_host, trap) = d.end();
     assert_eq!(trap, None);
 }
+
+#[test]
+fn stage3b9_instance_run_with_caps_and_host_jit_cuts_over_to_temen_runtime() {
+    // Guest resolves clock grant "clk" installed via `setup_host` closure and invokes `clock.now()`.
+    let m = parse_module(
+        r#"
+memory 16
+data 32768 "clk"
+func () -> (i64) {
+block 0 () {
+  vh_self = i32.const 0
+  vp = i64.const 32768
+  vn = i64.const 3
+  vh = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp, vn)
+  vh32 = i32.wrap_i64 vh
+  vnow = call.cap 2 0 () -> (i64) vh32 ()
+  vzero = i64.sub vnow vnow
+  v42 = i64.const 42
+  vres = i64.add vzero v42
+  return vres
+}
+}
+"#,
+    )
+    .expect("parse");
+
+    let inst = instantiate(m).expect("instantiate");
+    let before = runtime_cutover_count();
+    let r = inst
+        .run_with_caps_and_host(
+            Backend::Jit,
+            &RunConfig::default(),
+            &[],
+            Some(&mut |host: &mut temen_interp::Host| {
+                let h = host.grant_clock();
+                host.register_cap_name("clk", h);
+            }),
+        )
+        .expect("run_with_caps_and_host(Backend::Jit, Some(setup))");
+    assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(42)]));
+    assert!(
+        runtime_cutover_count() > before,
+        "Instance::run_with_caps_and_host(Backend::Jit, ..., Some(setup)) must execute on temen-runtime (#3234)"
+    );
+}
+
+#[test]
+fn stage3b9_non_durable_jit_cap_run_cuts_over_to_temen_runtime() {
+    let m = Arc::new(
+        parse_module(
+            r#"
+memory 16
+type 0 func (i64) -> (i64)
+type 1 interface { bump: 0 }
+export 0 interface "srv" 1 { bump: 1 }
+func () -> (i64) {
+block 0 () {
+  vz = i32.const 0
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
+  return vn
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  v10 = i64.const 10
+  vr = i64.add x v10
+  return vr
+}
+}
+"#,
+        )
+        .expect("parse"),
+    );
+
+    let mut host = temen_interp::Host::new();
+    host.set_self_module(&m);
+    let ticket = host.svc_enqueue(0, 0, vec![32]).expect("enqueue");
+
+    let before = runtime_cutover_count();
+    let (out, _mem) = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        temen_ir::DEFAULT_RESERVED_LOG2,
+        0,
+        &mut host,
+        None,
+    )
+    .expect("jit_cap_run");
+    assert!(
+        matches!(out, temen_jit::JitOutcome::Returned(ref v) if v == &[1]),
+        "expected Returned([1]), got {out:?}"
+    );
+    assert_eq!(
+        host.svc_result(ticket),
+        Some(temen_interp::Reply::Results(vec![42])),
+        "pre-queued host svc request must complete through temen-runtime"
+    );
+    assert!(
+        runtime_cutover_count() > before,
+        "non-durable jit_cap_run must execute on temen-runtime (#3234)"
+    );
+}
+
+#[test]
+fn stage3b9_two_children_premap_shared_region_ring_exact_budget() {
+    let prod = parse_module(
+        r#"
+memory 24
+export 0 func "main" 1
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  vbase = i64.const 8388608
+  v42 = i64.const 42
+  i64.atomic.store vbase v42
+  v1 = i32.const 1
+  vn = atomic.notify vbase v1
+  return v42
+}
+}
+func (i64, i64, i64, i64) -> (i32) {
+block 0 (a: i64, b: i64, c: i64, d: i64) {
+  vz = i32.const 0
+  return vz
+}
+}
+"#,
+    )
+    .expect("parse prod");
+    let cons = parse_module(
+        r#"
+memory 17
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  vbase = i64.const 65536
+  br 1(vbase)
+}
+block 1 (vbase: i64) {
+  vh = i64.atomic.load vbase
+  vz = i64.const 0
+  veq = i64.eq vh vz
+  br_if veq 2(vbase) 3(vh)
+}
+block 2 (vbase: i64) {
+  ve = i32.const 0
+  vt = i64.const 30000000000
+  vw = i32.atomic.wait vbase ve vt
+  br 1(vbase)
+}
+block 3 (res: i64) {
+  return res
+}
+}
+"#,
+    )
+    .expect("parse cons");
+
+    let mut parent = parse_module(&format!(
+        r#"
+memory 17
+func (i32, i32, i32, i32, i32) -> (i64, i64) {{
+block 0 (inst: i32, aspace: i32, nim: i32, c: i32, budget: i32) {{
+  len = i64.const 65536
+  region = call.cap 5 5 (i64) -> (i64) aspace (len)
+  rh = i32.wrap_i64 region
+  nma = i64.const {nma}
+  i32.store nma nim
+  nba = i64.const {nba}
+  i32.store nba budget
+  nra = i64.const {nra}
+  i32.store nra rh
+  nrec = i64.const 17408
+  pn = call.cap 6 17 (i64) -> (i32) inst (nrec)
+  cma = i64.const {cma}
+  i32.store cma c
+  cba = i64.const {cba}
+  i32.store cba budget
+  cra = i64.const {cra}
+  i32.store cra rh
+  crec = i64.const 17536
+  pc = call.cap 6 17 (i64) -> (i32) inst (crec)
+  jn_st, jn = call.cap 6 1 (i32) -> (i64, i64) inst (pn)
+  jc_st, jc = call.cap 6 1 (i32) -> (i64, i64) inst (pc)
+  return jn, jc
+}}
+}}
+"#,
+        nma = 17408 + temen_ir::SpawnRec::MODULE_AT,
+        nba = 17408 + temen_ir::SpawnRec::BUDGET_AT,
+        nra = 17408 + temen_ir::SpawnRec::REGION_AT,
+        cma = 17536 + temen_ir::SpawnRec::MODULE_AT,
+        cba = 17536 + temen_ir::SpawnRec::BUDGET_AT,
+        cra = 17536 + temen_ir::SpawnRec::REGION_AT,
+    ))
+    .expect("parse parent");
+    let nim_rec = temen_ir::SpawnRec {
+        size_log2: 24,
+        child_off: 8388608,
+        ..temen_ir::SpawnRec::default()
+    };
+    let c_rec = temen_ir::SpawnRec {
+        size_log2: 17,
+        child_off: 65536,
+        ..temen_ir::SpawnRec::default()
+    };
+    parent.data.push(temen_ir::Data {
+        offset: 17408,
+        readonly: false,
+        bytes: nim_rec.encode().to_vec(),
+    });
+    parent.data.push(temen_ir::Data {
+        offset: 17536,
+        readonly: false,
+        bytes: c_rec.encode().to_vec(),
+    });
+
+    let mut host = temen_interp::Host::new();
+    let inst = host.grant_instantiator();
+    let aspace = host.grant_address_space(0, 1 << 17);
+    let nim = host.grant_module(&prod);
+    let c = host.grant_module(&cons);
+    let budget = host.grant_budget(-1, (1 << 24) + (1 << 17), -1);
+    host.set_region_factory(temen_run::new_shared_region);
+    let (out, _) = temen_run::jit_cap_run(
+        &parent,
+        0,
+        &[inst, aspace, nim, c, budget].map(i64::from),
+        &temen_interp::MemLayout::image(Vec::new()),
+        temen_ir::DEFAULT_RESERVED_LOG2,
+        0,
+        &mut host,
+        None,
+    )
+    .expect("jit_cap_run");
+    assert!(
+        matches!(out, temen_jit::JitOutcome::Returned(ref v) if v == &[42, 42]),
+        "expected Returned([42, 42]), got {out:?}"
+    );
+}

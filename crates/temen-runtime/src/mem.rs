@@ -549,15 +549,20 @@ impl BytecodeMem {
         true
     }
 
-    /// §2.2: switch this window into demand-paged mode before launching a paged child.
-    /// Marks every page in `[0, mapped)` as `PageProt::None` and sets `demand_limit = mapped`.
+    /// §2.2 / #2164 / #2438: switch this window into demand-paged mode before launching a paged
+    /// child. Marks every page in `[0, mapped)` as `PageProt::None` except pages fenced by the
+    /// declared shadow arena (`ShadowArena::fences`), and sets `demand_limit = mapped`.
     pub fn enable_demand_paging(&self) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let initial_bytes = self.mapped();
-        let npages = initial_bytes.div_ceil(self.page_size) as usize;
+        let page = self.page_size;
+        let npages = initial_bytes.div_ceil(page) as usize;
+        let shadow = st.shadow;
         st.prots.resize(npages, PageProt::None);
-        for p in st.prots.iter_mut().take(npages) {
-            *p = PageProt::None;
+        for (pg, p) in st.prots.iter_mut().take(npages).enumerate() {
+            if !shadow.is_some_and(|sh| sh.fences(pg as u64, pg as u64, page)) {
+                *p = PageProt::None;
+            }
         }
         self.demand_limit.store(initial_bytes, Ordering::Release);
         self.map_version.fetch_add(1, Ordering::Release);

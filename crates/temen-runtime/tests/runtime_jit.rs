@@ -1080,6 +1080,7 @@ block 0 () {{
     let inst_name = 40960u64;
     let mod_name = 40976u64;
     let jit_name = 40992u64;
+    let bud_name = 41008u64;
     let bad_rec_off = 16384u64;
     let bad_grants_off = 16640u64;
     let good_rec_off = 17408u64;
@@ -1103,15 +1104,21 @@ block 0 () {{
   l2 = i64.const 3
   vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (n2, l2)
 
+  n3 = i64.const {bud_name}
+  l3 = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (n3, l3)
+
   ; Compile unit17 in parent to get a JitCode handle.
   pu17 = i64.const {u17_off}
   lu17 = i64.const {u17_len}
   vcode64 = call.cap 11 0 (i64, i64) -> (i64) vjit (pu17, lu17)
   vcode = i32.wrap_i64 vcode64
 
-  ; Patch `modh` (SpawnRec::MODULE_AT) in both SpawnRecs, and grant handle (offset 8) in both GrantRecs.
+  ; Patch `modh` (SpawnRec::MODULE_AT) and `budget` (SpawnRec::BUDGET_AT) in both SpawnRecs,
+  ; and grant handle (offset 8) in both GrantRecs.
   brec = i64.const {bad_rec_off}
   i32.store brec vmod offset={mod_at}
+  i32.store brec vbud offset={bud_at}
   bgr = i64.const {bad_grants_off}
   i32.store bgr vcode offset=8
 
@@ -1120,6 +1127,7 @@ block 0 () {{
 
   grec = i64.const {good_rec_off}
   i32.store grec vmod offset={mod_at}
+  i32.store grec vbud offset={bud_at}
   ggr = i64.const {good_grants_off}
   i32.store ggr vjit offset=8
 
@@ -1140,6 +1148,7 @@ block 0 () {{
         u17_len = u17_bytes.len(),
         einval = errno::EINVAL,
         mod_at = SpawnRec::MODULE_AT,
+        bud_at = SpawnRec::BUDGET_AT,
     ));
 
     let make_spawn_rec = |grants_ptr: u64| -> Vec<u8> {
@@ -1166,6 +1175,7 @@ block 0 () {{
     push_bytes(&mut parent_m, inst_name, b"inst");
     push_bytes(&mut parent_m, mod_name, b"child_mod");
     push_bytes(&mut parent_m, jit_name, b"jit");
+    push_bytes(&mut parent_m, bud_name, b"budget");
     push_bytes(&mut parent_m, u17_off, &u17_bytes);
     push_bytes(&mut parent_m, bad_rec_off, &make_spawn_rec(bad_grants_off));
     push_bytes(
@@ -1197,6 +1207,10 @@ block 0 () {{
             cfg.initial_grants.push(InitialGrant {
                 name: "child_mod".to_string(),
                 kind: GrantKind::Module(child_eng),
+            });
+            cfg.initial_grants.push(InitialGrant {
+                name: "budget".to_string(),
+                kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
             });
             cfg
         },

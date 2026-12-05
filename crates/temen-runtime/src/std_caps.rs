@@ -119,6 +119,20 @@ impl CapHandler for CapRouter {
         true
     }
 
+    fn has_in_flight_for_domain(&self, domain: DomainId) -> bool {
+        self.by_type_handle
+            .values()
+            .any(|h| h.has_in_flight_for_domain(domain))
+            || self
+                .by_type
+                .values()
+                .any(|h| h.has_in_flight_for_domain(domain))
+            || self
+                .fallback
+                .as_ref()
+                .is_some_and(|fb| fb.has_in_flight_for_domain(domain))
+    }
+
     fn handles_external_powerbox(&self) -> bool {
         self.fallback
             .as_ref()
@@ -402,7 +416,8 @@ impl StdPowerbox {
 
     /// Install a lazy `stdin` refill callback invoked whenever a guest `stdin.read` exhausts the
     /// buffered bytes (e.g. `temen-run --interactive` reading one line at a time from host stdin).
-    /// Returning `None` or an empty `Vec` signals EOF.
+    /// Returning `Some(Vec::new())` signals EOF (`0`); returning `None` means "nothing yet"
+    /// (`-EAGAIN`, `#2019`).
     pub fn set_stdin_source(&self, src: impl FnMut() -> Option<Vec<u8>> + Send + 'static) {
         self.state
             .lock()
@@ -582,24 +597,32 @@ impl CapHandler for StdPowerbox {
                 match (handle, op) {
                     // stdin.read(ptr, len) -> n | -errno
                     (STD_HANDLE_STDIN, 0) => {
+                        if args.len() < 2 {
+                            return CapOutcome::Trap(Trap::Malformed);
+                        }
                         if st.stdin_closed {
                             return CapOutcome::Ready(vec![errno::EBADF]);
                         }
                         let Some(mem) = mem else {
                             return CapOutcome::Ready(vec![errno::EFAULT]);
                         };
-                        let ptr = *args.first().unwrap_or(&0) as u64;
-                        let len = (*args.get(1).unwrap_or(&0)).max(0) as usize;
+                        let ptr = args[0] as u64;
+                        let len = args[1].max(0) as usize;
                         if len == 0 {
                             return CapOutcome::Ready(vec![0]);
                         }
                         if st.stdin_pos >= st.stdin.len() {
                             if let Some(ref mut src) = st.stdin_source {
-                                if let Some(more) = src() {
-                                    if !more.is_empty() {
-                                        st.stdin.clear();
-                                        st.stdin.extend_from_slice(&more);
-                                        st.stdin_pos = 0;
+                                match src() {
+                                    Some(more) => {
+                                        if !more.is_empty() {
+                                            st.stdin.clear();
+                                            st.stdin.extend_from_slice(&more);
+                                            st.stdin_pos = 0;
+                                        }
+                                    }
+                                    None => {
+                                        return CapOutcome::Ready(vec![errno::EAGAIN]);
                                     }
                                 }
                             }
@@ -638,6 +661,9 @@ impl CapHandler for StdPowerbox {
                     }
                     // stdout/stderr write(ptr, len) -> n | -errno
                     (STD_HANDLE_STDOUT | STD_HANDLE_STDERR, 1) => {
+                        if args.len() < 2 {
+                            return CapOutcome::Trap(Trap::Malformed);
+                        }
                         let is_out = handle == STD_HANDLE_STDOUT;
                         if (is_out && st.stdout_closed) || (!is_out && st.stderr_closed) {
                             return CapOutcome::Ready(vec![errno::EBADF]);
@@ -645,14 +671,29 @@ impl CapHandler for StdPowerbox {
                         let Some(mem) = mem else {
                             return CapOutcome::Ready(vec![errno::EFAULT]);
                         };
-                        let ptr = *args.first().unwrap_or(&0) as u64;
-                        let len = (*args.get(1).unwrap_or(&0)).max(0) as usize;
-                        if len == 0 {
+                        let ptr = args[0] as u64;
+                        let len_u64 = args[1] as u64;
+                        if len_u64 == 0 {
                             return CapOutcome::Ready(vec![0]);
                         }
-                        let mut buf = vec![0u8; len];
-                        if mem.read_bytes(ptr, &mut buf).is_err() {
+                        if ptr
+                            .checked_add(len_u64)
+                            .is_none_or(|end| end > mem.reserved_size())
+                        {
                             return CapOutcome::Ready(vec![errno::EFAULT]);
+                        }
+                        let len = len_u64 as usize;
+                        const CHUNK: usize = 64 * 1024;
+                        let mut buf = Vec::new();
+                        let mut off = 0usize;
+                        let mut tmp = vec![0u8; len.min(CHUNK)];
+                        while off < len {
+                            let step = (len - off).min(CHUNK);
+                            if mem.read_bytes(ptr + off as u64, &mut tmp[..step]).is_err() {
+                                return CapOutcome::Ready(vec![errno::EFAULT]);
+                            }
+                            buf.extend_from_slice(&tmp[..step]);
+                            off += step;
                         }
                         if is_out {
                             st.stdout.extend_from_slice(&buf);
@@ -680,11 +721,20 @@ impl CapHandler for StdPowerbox {
                         st.stderr_closed = true;
                         CapOutcome::Ready(vec![0])
                     }
-                    _ => CapOutcome::Ready(vec![errno::EBADF]),
+                    (STD_HANDLE_STDIN, 1) | (STD_HANDLE_STDOUT | STD_HANDLE_STDERR, 0) => {
+                        CapOutcome::Ready(vec![errno::EINVAL])
+                    }
+                    (STD_HANDLE_STDIN | STD_HANDLE_STDOUT | STD_HANDLE_STDERR, _) => {
+                        CapOutcome::Ready(vec![errno::EBADF])
+                    }
+                    _ => CapOutcome::Trap(Trap::CapFault),
                 }
             }
             cap_id::EXIT if op == 0 => {
-                let code = *args.first().unwrap_or(&0) as i32;
+                let Some(&raw_code) = args.first() else {
+                    return CapOutcome::Trap(Trap::Malformed);
+                };
+                let code = raw_code as i32;
                 let ctl = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.root_domain.is_none() || st.root_domain == Some(domain) {
@@ -699,7 +749,7 @@ impl CapHandler for StdPowerbox {
                 }
                 CapOutcome::Trap(Trap::Killed)
             }
-            cap_id::CLOCK if op == 0 => CapOutcome::Ready(vec![self.read_clock_ns()]),
+            cap_id::CLOCK => CapOutcome::Ready(vec![self.read_clock_ns()]),
             cap_id::ADDRESS_SPACE => {
                 let Some(mem) = mem else {
                     return CapOutcome::Ready(vec![errno::EFAULT]);
@@ -1020,8 +1070,13 @@ mod tests {
     #[test]
     fn stdin_source_refills_lazily_and_tees_stdout() {
         let pb = StdPowerbox::new(Vec::new());
-        let mut lines = std::collections::VecDeque::from(vec![b"hi\n".to_vec(), b"bye\n".to_vec()]);
-        pb.set_stdin_source(move || lines.pop_front());
+        let mut lines = std::collections::VecDeque::from(vec![
+            None,
+            Some(b"hi\n".to_vec()),
+            Some(b"bye\n".to_vec()),
+            Some(Vec::new()),
+        ]);
+        pb.set_stdin_source(move || lines.pop_front().unwrap_or_else(|| Some(Vec::new())));
         let teed = Arc::new(Mutex::new(Vec::new()));
         let teed_cb = Arc::clone(&teed);
         pb.set_stdout_tee(move |b| teed_cb.lock().unwrap().extend_from_slice(b));
@@ -1039,7 +1094,13 @@ mod tests {
             )
         };
 
-        // First read pulls "hi\n" (3 bytes).
+        // First read sees `None` ("nothing yet") -> `-EAGAIN` (#2019).
+        assert_eq!(
+            call(STD_HANDLE_STDIN, 0, 32768, 16),
+            CapOutcome::Ready(vec![errno::EAGAIN])
+        );
+
+        // Next read pulls "hi\n" (3 bytes).
         assert_eq!(
             call(STD_HANDLE_STDIN, 0, 32768, 16),
             CapOutcome::Ready(vec![3])
@@ -1056,7 +1117,7 @@ mod tests {
         assert_eq!(pb.stdout(), b"hi\n");
         assert_eq!(&*teed.lock().unwrap(), b"hi\n");
 
-        // Second read pulls "bye\n" (4 bytes), third read hits EOF (0).
+        // Next read pulls "bye\n" (4 bytes), final read sees `Some(empty)` -> EOF (0).
         assert_eq!(
             call(STD_HANDLE_STDIN, 0, 32768, 16),
             CapOutcome::Ready(vec![4])

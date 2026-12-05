@@ -1051,33 +1051,16 @@ fn run(form: Form, grant: Grant, body: Body, backend: Backend, cmd: Cmd) -> Outc
     // #1826 — the embedder's pipe ([`Body::PipeImported`]): minted once per run by whichever of its
     // three imports binds first, each import bound to its end's op.
     let pipe: Arc<Mutex<Option<(i32, i32)>>> = Arc::default();
-    let pipe_end = |write: bool, op: u32| {
-        let pipe = Arc::clone(&pipe);
-        HostCap::custom(temen_interp::cap_id::STREAM, op, move |h, _| {
-            let (w, r) = *pipe
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(|| h.grant_pipe());
-            if write {
-                w
-            } else {
-                r
-            }
-        })
-    };
-    let slot = SharedHostProc::new(
-        {
-            let make = Arc::clone(&make);
-            move |_: &temen_interp::NodeRef| (*make)()
-        },
-        temen_posix::cap_fork_factory(&posix),
-    );
-    let per_op_fork = temen_posix::cap_fork_factory(&posix);
+    let pipe_end = |write: bool, op: u32| HostCap::pipe_end(1, &pipe, write, op);
+    let slot = SharedHostProc::posix(&posix, {
+        let make = Arc::clone(&make);
+        move || (*make)()
+    });
     let cap = |op: u32| match grant {
         Grant::OneEntry => HostCap::host_proc_shared(op, &slot),
         Grant::EntryPerOp => {
             let make = Arc::clone(&make);
-            HostCap::host_proc_forkable(op, move |_| (*make)(), Arc::clone(&per_op_fork))
+            HostCap::posix_op_forkable(&posix, op, move || (*make)())
         }
     };
     let imports = Imports::new()
@@ -1093,8 +1076,30 @@ fn run(form: Form, grant: Grant, body: Body, backend: Backend, cmd: Cmd) -> Outc
         .provide("pipe_close", pipe_end(true, 2));
     let inst = instantiate_with_imports(caller, imports).expect("instantiate");
 
-    // The process doors, as every process-shaped lane installs them: without the signal source
-    // there is no #799 caller-request door at all and the ops cannot even ask.
+    let mut cfg = RunConfig::default();
+    if matches!(body, Body::ExecAttests | Body::SpawnAttests) {
+        cfg.attestation = Some(temen_runtime::Attestation {
+            tier: CALLER_ATTESTATION.tier,
+            window_exposed: CALLER_ATTESTATION.window_exposed,
+            freeze_exposed: CALLER_ATTESTATION.freeze_exposed,
+        });
+    }
+    if cmd == Cmd::Registered {
+        posix.register_executable_module("/bin/c", Arc::new(command.clone()));
+    }
+    let mut extra_caps: Vec<(&str, HostCap)> = Vec::new();
+    if matches!(cmd, Cmd::Built | Cmd::Corrupt) {
+        extra_caps.push(("module_loader", HostCap::module_loader()));
+    }
+
+    if !matches!(backend, Backend::TreeWalk) {
+        return inst
+            .run_with_caps(backend, &cfg, &extra_caps)
+            .expect("run")
+            .outcome;
+    }
+
+    // TreeWalk oracle path: installs legacy `Host` signal doors / registered module handle.
     let p = posix.clone();
     let slot_for_setup = slot.clone();
     let mut setup = move |host: &mut temen_interp::Host| {
@@ -1108,14 +1113,8 @@ fn run(form: Form, grant: Grant, body: Body, backend: Backend, cmd: Cmd) -> Outc
             let h = host.grant_module(&command);
             p.register_executable("/bin/c", h, cmd_wl);
         }
-        if matches!(cmd, Cmd::Built | Cmd::Corrupt) {
-            temen_run::grant_module_loader(host);
-        }
-        if matches!(body, Body::ExecAttests | Body::SpawnAttests) {
-            host.set_attestation(CALLER_ATTESTATION);
-        }
     };
-    inst.run_with_caps_and_host(backend, &RunConfig::default(), &[], Some(&mut setup))
+    inst.run_with_caps_and_host(backend, &cfg, &extra_caps, Some(&mut setup))
         .expect("run")
         .outcome
 }

@@ -486,7 +486,11 @@ pub enum BridgeCapOutcome {
     /// guard, zero lock held across the call). `tramp` is a valid `Entry` trampoline address
     /// obtained from [`CompiledKernelModule::entry_trampoline_addr`] whose module outlives the
     /// domain; `args_offset` is the first unit argument index inside `args` (`1` for `Jit.invoke`).
-    InvokeUnit { tramp: usize, args_offset: usize },
+    InvokeUnit {
+        tramp: usize,
+        args_offset: usize,
+        invoke_barrier: bool,
+    },
 }
 
 /// Result of [`CompiledKernelModule::run_entry_ex`], distinguishing normal return, trap, and
@@ -578,6 +582,7 @@ pub trait KernelBridge: Send + Sync {
         results: &mut [i64],
         upcall_depth: u32,
         fuel: &mut FuelCell,
+        carrier_tls: &mut i64,
     ) -> Result<BridgeCapOutcome, Trap>;
 
     /// §2.2 demand-paged child page-table miss (`off..off+len`, `flags` = `0` read / `1` write /
@@ -586,6 +591,14 @@ pub trait KernelBridge: Send + Sync {
     fn demand_page_miss(&self, _off: u64, _len: u64, _flags: u64) -> Result<(), Trap> {
         Err(Trap::MemoryFault)
     }
+
+    /// Called right before `BridgeCapOutcome::InvokeUnit` enters a §22 unit so the runtime can
+    /// install an invoke barrier (preventing top-level `suspend` or punted caps inside the unit
+    /// from yielding the caller's enclosing fiber, `#3158`).
+    fn enter_invoke_barrier(&self) {}
+
+    /// Paired with [`Self::enter_invoke_barrier`] on return or unwind from `InvokeUnit`.
+    fn leave_invoke_barrier(&self) {}
 }
 
 /// Thin stack/heap holder whose address lives in `KernelVmCtx.runtime_ctx`.
@@ -746,22 +759,61 @@ impl KernelMemory {
         })
     }
 
-    /// §2.2: switch this window into demand-paged mode before launching a paged child.
-    /// Protects `[0, mapped)` as `PROT_NONE`, marks every page `PageProt::None`, and installs
-    /// the `declared_pages + 1`-byte access table (sentinel = `PAGE_READ | PAGE_WRITE`).
+    /// §2.2 / #2164 / #2438: switch this window into demand-paged mode before launching a paged
+    /// child. Marks every page in `[0, mapped)` as `PageProt::None` and `PROT_NONE`, except pages
+    /// fenced by the declared shadow arena (`ShadowArena::fences`), which keep their existing
+    /// protection and hardware mapping so the runtime's control words and shadow arena are never
+    /// demand-paged. Installs the `declared_pages + 1`-byte access table (sentinel =
+    /// `PAGE_READ | PAGE_WRITE`).
     pub fn enable_demand_paging(&self) -> bool {
         let page = self.page_size();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let initial_bytes = self.mapped();
         let npages = initial_bytes.div_ceil(page) as usize;
-        if initial_bytes > 0 && !self.window.protect(0, initial_bytes, Prot::None) {
-            return false;
+        let shadow = st.shadow;
+        // Apply hardware `Prot::None` to every contiguous non-fenced run in `[0, initial_bytes)`
+        // (coalesced to avoid splitting VMAs per page, #2268) while leaving shadow-arena pages
+        // mapped (#2164 / #2438).
+        let mut run_start: Option<u64> = None;
+        for pg in 0..npages {
+            let p = pg as u64;
+            if shadow.is_some_and(|sh| sh.fences(p, p, page)) {
+                if let Some(start) = run_start.take() {
+                    let end = (p * page).min(initial_bytes);
+                    if end > start && !self.window.protect(start, end - start, Prot::None) {
+                        return false;
+                    }
+                }
+            } else if run_start.is_none() {
+                run_start = Some(p * page);
+            }
+        }
+        if let Some(start) = run_start {
+            if initial_bytes > start
+                && !self
+                    .window
+                    .protect(start, initial_bytes - start, Prot::None)
+            {
+                return false;
+            }
         }
         st.prots.resize(npages, PageProt::None);
-        for p in st.prots.iter_mut().take(npages) {
-            *p = PageProt::None;
+        let mut tbl: Vec<AtomicU8> = Vec::with_capacity(npages + 1);
+        for pg in 0..npages {
+            let p = pg as u64;
+            let prot = if shadow.is_some_and(|sh| sh.fences(p, p, page)) {
+                st.prots[pg]
+            } else {
+                st.prots[pg] = PageProt::None;
+                PageProt::None
+            };
+            let bits = match prot {
+                PageProt::None => 0,
+                PageProt::Ro => temen_ir::PAGE_READ,
+                PageProt::Rw => temen_ir::PAGE_READ | temen_ir::PAGE_WRITE,
+            };
+            tbl.push(AtomicU8::new(bits));
         }
-        let mut tbl: Vec<AtomicU8> = (0..npages).map(|_| AtomicU8::new(0)).collect();
         tbl.push(AtomicU8::new(temen_ir::PAGE_READ | temen_ir::PAGE_WRITE));
         self.demand_limit.store(initial_bytes, Ordering::Release);
         let _ = self.access_table.set(tbl.into());
@@ -2236,6 +2288,8 @@ pub struct KernelFiber {
     bridge_holder: *mut KernelBridgeHolder,
     yield_slot: *mut FiberYieldSlot,
     setjmp_table: *mut KernelSetJmpTable,
+    serve_results: *mut Vec<i64>,
+    is_serve: bool,
     _memory: Arc<KernelMemory>,
     _module: Arc<CompiledKernelModule>,
     _fn_table: Option<Arc<KernelFnTable>>,
@@ -2253,13 +2307,16 @@ impl Drop for KernelFiber {
     fn drop(&mut self) {
         // Drop the `Fiber` stack FIRST before freeing the allocations its closure references.
         self.fiber.take();
-        // SAFETY: all four pointers were created via `Box::into_raw` in `try_new` and are no
+        // SAFETY: all pointers were created via `Box::into_raw` in `try_new_*` and are no
         // longer aliased once `self.fiber` has been dropped.
         unsafe {
             drop(Box::from_raw(self.vmctx));
             drop(Box::from_raw(self.yield_slot));
             drop(Box::from_raw(self.bridge_holder));
             drop(Box::from_raw(self.setjmp_table));
+            if !self.serve_results.is_null() {
+                drop(Box::from_raw(self.serve_results));
+            }
         }
     }
 }
@@ -2396,11 +2453,152 @@ impl KernelFiber {
             bridge_holder,
             yield_slot,
             setjmp_table,
+            serve_results: core::ptr::null_mut(),
+            is_serve: false,
             _memory: memory,
             _module: module,
             _fn_table: fn_table,
             started: false,
         })
+    }
+
+    /// Create a fresh unstarted [`KernelFiber`] for a §12a `ServeHandler` targeting arbitrary
+    /// `module.funcs[func_idx](args)` with multi-result output collected via
+    /// [`Self::take_serve_results`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_serve(
+        module: Arc<CompiledKernelModule>,
+        func_idx: u32,
+        args: Vec<i64>,
+        memory: Arc<KernelMemory>,
+        domain_poll: &AtomicU64,
+        durable_shadow_base: u64,
+        fn_table: Option<Arc<KernelFnTable>>,
+        bridge: Arc<dyn KernelBridge>,
+    ) -> Result<KernelFiber, Trap> {
+        let idx = func_idx as usize;
+        let &(nparams, nresults) = module.func_arities.get(idx).ok_or(Trap::IndirectCallType)?;
+        if args.len() != usize::from(nparams) {
+            return Err(Trap::IndirectCallType);
+        }
+        let tramp = *module.trampolines.get(idx).ok_or(Trap::IndirectCallType)?;
+        if tramp.is_null() {
+            return Err(Trap::IndirectCallType);
+        }
+        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len) = match fn_table.as_deref() {
+            Some(ft) => (
+                ft.base_ptr(),
+                ft.mask(),
+                ft.base_module().trampolines.as_ptr(),
+                ft.base_module().trampolines.len(),
+            ),
+            None => (
+                module.default_slots.as_ptr(),
+                module.fn_table_mask,
+                module.trampolines.as_ptr(),
+                module.trampolines.len(),
+            ),
+        };
+        let bridge_holder = Box::into_raw(Box::new(KernelBridgeHolder { bridge }));
+        let setjmp_table = Box::into_raw(Box::new(KernelSetJmpTable::new()));
+        let serve_results = Box::into_raw(Box::new(vec![0i64; usize::from(nresults)]));
+        let vmctx = Box::into_raw(Box::new(KernelVmCtx {
+            domain_poll: domain_poll as *const AtomicU64,
+            fuel: core::ptr::null_mut(),
+            runtime_ctx: bridge_holder as *mut c_void,
+            mem_base: memory.base(),
+            mem_reserved: memory.reserved(),
+            mem_mapped: memory.mapped_ptr(),
+            fn_table: tbl_ptr,
+            fn_table_mask: tbl_mask,
+            pages: memory.access_table_ptr(),
+            got: core::ptr::null(),
+            trap_code: AtomicI64::new(0),
+            carrier_tls: core::ptr::null_mut(),
+            stack_limit: 0,
+            setjmp_table: setjmp_table as *mut c_void,
+            upcall_depth: core::sync::atomic::AtomicU32::new(0),
+            durable_shadow_base,
+            trampolines: tramp_ptr,
+            trampolines_len: tramp_len,
+        }));
+        let yield_slot = Box::into_raw(Box::new(FiberYieldSlot {
+            kind: core::cell::Cell::new(YIELD_KIND_NONE),
+            yielder: core::cell::Cell::new(core::ptr::null()),
+        }));
+        let vmctx_addr = vmctx as usize;
+        let slot_addr = yield_slot as usize;
+        let res_addr = serve_results as usize;
+        let tramp_addr = tramp as usize;
+        let mem_base_addr = memory.base() as usize;
+        let tbl_addr = tbl_ptr as usize;
+
+        let Some(fiber) = temen_fiber::Fiber::new(KERNEL_FIBER_STACK_BYTES, move |y, _| {
+            let y_ptr = y as *const temen_fiber::Yielder;
+            let s_ptr = slot_addr as *const FiberYieldSlot;
+            let vm_ptr = vmctx_addr as *mut KernelVmCtx;
+            let res_ptr = res_addr as *mut Vec<i64>;
+            unsafe {
+                (*s_ptr).yielder.set(y_ptr);
+                (*vm_ptr).stack_limit = y.stack_low();
+                let f: unsafe extern "C" fn(
+                    *const i64,
+                    *mut i64,
+                    *mut u8,
+                    *const c_void,
+                    *mut i64,
+                ) = core::mem::transmute(tramp_addr);
+                let out_ptr = if (*res_ptr).is_empty() {
+                    core::ptr::null_mut()
+                } else {
+                    (*res_ptr).as_mut_ptr()
+                };
+                let args_ptr = if args.is_empty() {
+                    core::ptr::null()
+                } else {
+                    args.as_ptr()
+                };
+                f(
+                    args_ptr,
+                    out_ptr,
+                    mem_base_addr as *mut u8,
+                    tbl_addr as *const c_void,
+                    vm_ptr as *mut i64,
+                );
+            }
+            0
+        }) else {
+            unsafe {
+                drop(Box::from_raw(vmctx));
+                drop(Box::from_raw(yield_slot));
+                drop(Box::from_raw(bridge_holder));
+                drop(Box::from_raw(setjmp_table));
+                drop(Box::from_raw(serve_results));
+            }
+            return Err(Trap::FiberFault);
+        };
+
+        Ok(KernelFiber {
+            fiber: Some(fiber),
+            vmctx,
+            bridge_holder,
+            yield_slot,
+            setjmp_table,
+            serve_results,
+            is_serve: true,
+            _memory: memory,
+            _module: module,
+            _fn_table: fn_table,
+            started: false,
+        })
+    }
+
+    /// Take the multi-result vector produced by a completed [`Self::try_new_serve`] fiber.
+    pub fn take_serve_results(&mut self) -> Vec<i64> {
+        if self.serve_results.is_null() {
+            return Vec::new();
+        }
+        unsafe { core::mem::take(&mut *self.serve_results) }
     }
 
     /// Resume this fiber on the calling Carrier, binding `fuel` and `carrier_tls` for the slice.
@@ -2417,7 +2615,7 @@ impl KernelFiber {
         // compensate for the fiber function prologue's `emit_safepoint` on first entry only.
         if !self.started {
             self.started = true;
-            if fuel.metered {
+            if !self.is_serve && fuel.metered {
                 fuel.remaining = fuel.remaining.saturating_add(1);
             }
         }
@@ -2487,19 +2685,41 @@ impl KernelFiber {
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
     ) -> (Option<KernelFiber>, KernelFiberStep) {
+        let (f, step, _) = self.resume_serve_owned(val, fuel, carrier_tls);
+        (f, step)
+    }
+
+    /// Like [`Self::resume_owned`], also returning the multi-result vector recorded by a
+    /// [`Self::try_new_serve`] handler when `step` is [`KernelFiberStep::Complete`].
+    pub fn resume_serve_owned(
+        self,
+        val: i64,
+        fuel: &mut FuelCell,
+        carrier_tls: &mut i64,
+    ) -> (Option<KernelFiber>, KernelFiberStep, Vec<i64>) {
         let mut boxed = Box::new(self);
         let ptr: *mut KernelFiber = &mut *boxed;
         RUNNING_KFIBERS.with(|s| s.borrow_mut().push(boxed));
         // SAFETY: `boxed` lives on the heap inside `RUNNING_KFIBERS` at a stable address for the
         // entire call (nested resumes may grow the `Vec`, not move the boxed `KernelFiber`), and
-        // `Domain::claim_fiber_resume` guarantees exclusive single-Carrier access.
+        // exclusive single-Carrier access is upheld by the caller.
         let step = unsafe { (*ptr).resume(val, fuel, carrier_tls) };
-        let boxed = RUNNING_KFIBERS.with(|s| s.borrow_mut().pop());
+        let mut boxed = RUNNING_KFIBERS.with(|s| s.borrow_mut().pop());
         match step {
-            KernelFiberStep::Suspended(_) | KernelFiberStep::Parked => (boxed.map(|b| *b), step),
-            KernelFiberStep::Complete(_) | KernelFiberStep::Trapped(_) => {
+            KernelFiberStep::Suspended(_) | KernelFiberStep::Parked => {
+                (boxed.map(|b| *b), step, Vec::new())
+            }
+            KernelFiberStep::Complete(_) => {
+                let vals = boxed
+                    .as_mut()
+                    .map(|b| b.take_serve_results())
+                    .unwrap_or_default();
                 drop(boxed);
-                (None, step)
+                (None, step, vals)
+            }
+            KernelFiberStep::Trapped(_) => {
+                drop(boxed);
+                (None, step, Vec::new())
             }
         }
     }
@@ -2537,6 +2757,24 @@ impl KernelFiber {
         Err(Trap::FiberFault)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_serve(
+        _module: Arc<CompiledKernelModule>,
+        _func_idx: u32,
+        _args: Vec<i64>,
+        _memory: Arc<KernelMemory>,
+        _domain_poll: &AtomicU64,
+        _durable_shadow_base: u64,
+        _fn_table: Option<Arc<KernelFnTable>>,
+        _bridge: Arc<dyn KernelBridge>,
+    ) -> Result<KernelFiber, Trap> {
+        Err(Trap::FiberFault)
+    }
+
+    pub fn take_serve_results(&mut self) -> Vec<i64> {
+        Vec::new()
+    }
+
     pub fn resume(
         &mut self,
         _val: i64,
@@ -2553,6 +2791,15 @@ impl KernelFiber {
         _carrier_tls: &mut i64,
     ) -> (Option<KernelFiber>, KernelFiberStep) {
         (None, KernelFiberStep::Trapped(Trap::FiberFault))
+    }
+
+    pub fn resume_serve_owned(
+        self,
+        _val: i64,
+        _fuel: &mut FuelCell,
+        _carrier_tls: &mut i64,
+    ) -> (Option<KernelFiber>, KernelFiberStep, Vec<i64>) {
+        (None, KernelFiberStep::Trapped(Trap::FiberFault), Vec::new())
     }
 }
 
@@ -2767,11 +3014,17 @@ unsafe extern "C" fn krt_cap_call(
     } else {
         core::slice::from_raw_parts_mut(buf, nresults)
     };
+    let mut fallback_tls = 0i64;
     loop {
         let outcome = {
             let fuel = &mut *ctx.fuel;
+            let tls_ref = if ctx.carrier_tls.is_null() {
+                &mut fallback_tls
+            } else {
+                &mut *ctx.carrier_tls
+            };
             let depth = ctx.upcall_depth.load(Ordering::Relaxed);
-            bridge_of(ctx).cap_call(handle, type_id, op, args, res, depth, fuel)
+            bridge_of(ctx).cap_call(handle, type_id, op, args, res, depth, fuel, tls_ref)
         };
         match outcome {
             Ok(BridgeCapOutcome::Ready) => break,
@@ -2779,11 +3032,44 @@ unsafe extern "C" fn krt_cap_call(
                 ctx.raise_host_unwind();
                 break;
             }
-            Ok(BridgeCapOutcome::InvokeUnit { tramp, args_offset }) => {
+            Ok(BridgeCapOutcome::InvokeUnit {
+                tramp,
+                args_offset,
+                invoke_barrier,
+            }) => {
                 if tramp == 0 || args_offset > args.len() {
                     ctx.raise_trap(Trap::CapFault);
                     break;
                 }
+                struct InvokeUnitGuard<'a> {
+                    bridge: &'a dyn KernelBridge,
+                    vmctx: *mut KernelVmCtx,
+                    saved_setjmp: *mut c_void,
+                    invoke_barrier: bool,
+                }
+                impl Drop for InvokeUnitGuard<'_> {
+                    fn drop(&mut self) {
+                        unsafe {
+                            (*self.vmctx).setjmp_table = self.saved_setjmp;
+                        }
+                        if self.invoke_barrier {
+                            self.bridge.leave_invoke_barrier();
+                        }
+                    }
+                }
+                let bridge = bridge_of(ctx);
+                if invoke_barrier {
+                    bridge.enter_invoke_barrier();
+                }
+                let mut unit_setjmp = KernelSetJmpTable::new();
+                let saved_setjmp = (*vmctx).setjmp_table;
+                (*vmctx).setjmp_table = (&mut unit_setjmp as *mut KernelSetJmpTable) as *mut c_void;
+                let _guard = InvokeUnitGuard {
+                    bridge,
+                    vmctx,
+                    saved_setjmp,
+                    invoke_barrier,
+                };
                 let unit_args = &args[args_offset..];
                 let f: unsafe extern "C" fn(
                     *const i64,
@@ -3789,22 +4075,14 @@ fn compile_kernel_unit_inner(
         })
         .collect();
     let exports: Vec<(String, u32)> = m.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
-    let child_entry_idx = exports
-        .iter()
-        .find(|(n, _)| n == "_start")
-        .or_else(|| exports.iter().find(|(n, _)| n == "main"))
-        .map_or(0, |(_, idx)| *idx);
+    // #2219: §14 child images always enter at function 0 (or `fork_entry` when fork-instrumented),
+    // matching `temen_ir::check_spawn_record`, even when other functions export `"main"` / `"_start"`.
     let child_entry_ok = m
         .funcs
-        .get(child_entry_idx as usize)
+        .get(fork_entry.unwrap_or(0) as usize)
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
-    let durable_instrumented = m.memory.as_ref().and_then(|mem| mem.shadow).is_some()
-        && m.funcs.iter().any(|f| {
-            f.blocks
-                .iter()
-                .any(|b| b.insts.iter().any(|i| matches!(i, Inst::DurableShadowBase)))
-        });
+    let durable_instrumented = temen_ir::module_is_durable(m);
 
     Ok((
         CompiledKernelModule {
@@ -6138,6 +6416,7 @@ mod tests {
             _results: &mut [i64],
             _upcall_depth: u32,
             _fuel: &mut FuelCell,
+            _carrier_tls: &mut i64,
         ) -> Result<BridgeCapOutcome, Trap> {
             Err(Trap::CapFault)
         }

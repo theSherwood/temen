@@ -11130,6 +11130,8 @@ fn coop_pump(budget: Option<u64>) -> i32 {
                 notes: Vec::new(),
                 twin_traps: Vec::new(),
                 vcpus_spawned: 0,
+                result_types: Vec::new(),
+                jit_tables: Box::new([]),
             },
             COOP_RUN_TRAP,
         ),

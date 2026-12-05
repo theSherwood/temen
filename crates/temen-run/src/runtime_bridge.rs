@@ -141,6 +141,14 @@ pub(crate) enum RuntimeGrant {
         name: String,
         op: u32,
     },
+    /// Pre-granted core pipe end (`cap_id::STREAM`). Entries sharing `(pipe_group, is_write)`
+    /// deduplicate onto one powerbox handle so separate `write` and `close` imports close the
+    /// exact same pipe end.
+    PipeEnd {
+        pipe_group: u64,
+        is_write: bool,
+        op: u32,
+    },
 }
 
 /// Safe adapter from `temen_kernel::GuestMem` to `temen_interp::GuestMem` for external `HostProc`s
@@ -211,6 +219,126 @@ impl temen_interp::GuestMem for KernelMemAdapter<'_> {
             return temen_ir::errno::EINVAL;
         }
         0
+    }
+
+    fn map_region(
+        &mut self,
+        win_off: u64,
+        region_off: u64,
+        len: u64,
+        prot: i32,
+        _region: u32,
+        backing: temen_interp::RegionBacking,
+    ) -> i64 {
+        let writable = match prot {
+            1 => false,
+            3 => true,
+            _ => return temen_ir::errno::EINVAL,
+        };
+        let bridged = Arc::new(InterpSharedBackingBridge::new(backing));
+        match self
+            .0
+            .map_region(win_off, region_off, len, writable, bridged)
+        {
+            Ok(()) => 0,
+            Err(e) => e,
+        }
+    }
+}
+
+/// Zero-copy adapter exposing a legacy `temen_interp::RegionBacking` (including its OS `fd` /
+/// Windows `HANDLE` for hardware `mmap` aliasing) as a `temen_kernel::SharedBacking`.
+struct InterpSharedBackingBridge {
+    inner: temen_interp::RegionBacking,
+    region_id: u64,
+    mem_space: temen_kernel::MemSpaceId,
+}
+
+impl InterpSharedBackingBridge {
+    fn new(inner: temen_interp::RegionBacking) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0x4000_0000);
+        static NEXT_SPACE: AtomicU64 = AtomicU64::new(0x4000_0000);
+        Self {
+            inner,
+            region_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            mem_space: temen_kernel::MemSpaceId(NEXT_SPACE.fetch_add(1, Ordering::Relaxed)),
+        }
+    }
+}
+
+impl temen_kernel::SharedBacking for InterpSharedBackingBridge {
+    fn region_id(&self) -> u64 {
+        self.region_id
+    }
+
+    fn mem_space(&self) -> temen_kernel::MemSpaceId {
+        self.mem_space
+    }
+
+    fn len(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn outside_writers(&self) -> bool {
+        self.inner.outside_writers()
+    }
+
+    fn read_into(&self, off: u64, out: &mut [u8]) {
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = self.inner.read_byte(off.saturating_add(i as u64));
+        }
+    }
+
+    fn write_from(&self, off: u64, src: &[u8]) {
+        for (i, &b) in src.iter().enumerate() {
+            self.inner.write_byte(off.saturating_add(i as u64), b);
+        }
+    }
+
+    fn atomic_load(&self, off: u64, width: u32) -> u64 {
+        self.inner.atomic(off, width, &mut |_| None)
+    }
+
+    fn atomic_store(&self, off: u64, width: u32, val: u64) {
+        let _ = self.inner.atomic(off, width, &mut |_| Some(val));
+    }
+
+    fn atomic_rmw(&self, off: u64, width: u32, op: u8, val: u64) -> u64 {
+        self.inner.atomic(off, width, &mut |cur| {
+            let next = match op {
+                0 => cur.wrapping_add(val),
+                1 => cur.wrapping_sub(val),
+                2 => cur & val,
+                3 => cur | val,
+                4 => cur ^ val,
+                _ => val,
+            };
+            Some(next)
+        })
+    }
+
+    fn atomic_cmpxchg(&self, off: u64, width: u32, expected: u64, replacement: u64) -> u64 {
+        let mask = match width {
+            1 => 0xff,
+            2 => 0xffff,
+            4 => 0xffff_ffff,
+            _ => u64::MAX,
+        };
+        self.inner.atomic(off, width, &mut |cur| {
+            if (cur & mask) == (expected & mask) {
+                Some(replacement)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn os_fd(&self) -> Option<i32> {
+        self.inner.os_fd()
+    }
+
+    fn os_section(&self) -> Option<isize> {
+        self.inner.os_section()
     }
 }
 
@@ -294,6 +422,206 @@ impl CapHandler for ExternalProcAdapter {
             Err(t) => CapOutcome::Trap(map_interp_trap(t)),
         }
     }
+}
+
+/// Thin `CapHandler` wrapping an unlocked `temen_interp::UnlockedHostProc` without taking any
+/// per-handler mutex so concurrent vCPUs execute in parallel.
+struct UnlockedProcAdapter {
+    proc_fn: temen_interp::UnlockedHostProc,
+}
+
+impl CapHandler for UnlockedProcAdapter {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        let mut out = [0i64; 8];
+        let mut adapter = mem.map(KernelMemAdapter);
+        let mem_arg: Option<&mut dyn temen_interp::GuestMem> = adapter
+            .as_mut()
+            .map(|a| a as &mut dyn temen_interp::GuestMem);
+        match (self.proc_fn)(op, args, &mut out, mem_arg) {
+            Ok(()) => CapOutcome::Ready(out.to_vec()),
+            Err(t) => CapOutcome::Trap(map_interp_trap(t)),
+        }
+    }
+}
+
+/// Thin `CapHandler` wrapping `ProcHandler::Offloadable` / `ProcHandler::HostAnswered` using
+/// `temen_interp::Completions` + `CapOutcome::Park` + `WaitIndex` notifications.
+type PendingOffloadMap = HashMap<(DomainId, ContextId), (u64, usize, temen_kernel::WaitableId)>;
+
+struct OffloadProcAdapter {
+    proc_fn: Mutex<temen_interp::OffloadHostProc>,
+    completions: Arc<temen_interp::Completions>,
+    /// Shared `WaitableId -> completion_id` map across all `OffloadProcAdapter`s in a run so
+    /// `completions.set_notify` wakes only the exact parked call(s) whose answer arrived.
+    waitables: Arc<Mutex<HashMap<temen_kernel::WaitableId, u64>>>,
+    /// Per-`(domain, ctx)` in-flight `(completion_id, nresults, waitable)` awaiting wake + re-exec.
+    pending: Mutex<PendingOffloadMap>,
+    /// Declared result signature per `op` in the module (`op -> Vec<ValType>`).
+    op_results: HashMap<u32, Vec<ValType>>,
+}
+
+impl OffloadProcAdapter {
+    fn alloc_waitable() -> temen_kernel::WaitableId {
+        static NEXT: AtomicU64 = AtomicU64::new(0x5000_0000);
+        temen_kernel::WaitableId(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl CapHandler for OffloadProcAdapter {
+    fn call(
+        &self,
+        domain: DomainId,
+        ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        let key = (domain, ctx);
+        if let Some((comp_id, nresults, wid)) = {
+            let g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&key).copied()
+        } {
+            if let Some(val) = self.completions.try_take(comp_id) {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                self.waitables
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&wid);
+                return CapOutcome::Ready(if nresults == 0 { Vec::new() } else { vec![val] });
+            }
+            return CapOutcome::Park {
+                key: temen_kernel::WaitKey::Object(wid),
+                deadline: None,
+                interruptible: true,
+            };
+        }
+
+        let res_types: &[ValType] = self
+            .op_results
+            .get(&op)
+            .map(Vec::as_slice)
+            .unwrap_or(&[ValType::I64]);
+        let mut out = vec![0i64; res_types.len().max(1)];
+        let outcome = {
+            let mut f = self.proc_fn.lock().unwrap_or_else(|e| e.into_inner());
+            (f)(op, args, &mut out)
+        };
+        match outcome {
+            temen_interp::OffloadOutcome::Done(Ok(())) => {
+                CapOutcome::Ready(out[..res_types.len()].to_vec())
+            }
+            temen_interp::OffloadOutcome::Done(Err(t)) => CapOutcome::Trap(map_interp_trap(t)),
+            temen_interp::OffloadOutcome::Offload(job) => {
+                if res_types.len() > 1 {
+                    return CapOutcome::Trap(KernelTrap::CapFault);
+                }
+                let id = self.completions.mint();
+                let wid = Self::alloc_waitable();
+                self.waitables
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(wid, id);
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, (id, res_types.len(), wid));
+                let comps = Arc::clone(&self.completions);
+                std::thread::spawn(move || {
+                    let ans = job();
+                    comps.complete(id, ans);
+                });
+                CapOutcome::Park {
+                    key: temen_kernel::WaitKey::Object(wid),
+                    deadline: None,
+                    interruptible: true,
+                }
+            }
+            temen_interp::OffloadOutcome::Host(submit) => {
+                if res_types != [ValType::I64] {
+                    return CapOutcome::Trap(KernelTrap::CapFault);
+                }
+                let id = self.completions.submit_host_owned(None, submit);
+                // #2757: if the embedder answered inline before `submit` returned, deliver directly.
+                if let Some(val) = self.completions.try_take(id) {
+                    return CapOutcome::Ready(vec![val]);
+                }
+                let wid = Self::alloc_waitable();
+                self.waitables
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(wid, id);
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, (id, 1, wid));
+                CapOutcome::Park {
+                    key: temen_kernel::WaitKey::Object(wid),
+                    deadline: None,
+                    interruptible: true,
+                }
+            }
+        }
+    }
+
+    fn still_waiting(&self, key: temen_kernel::WaitKey) -> bool {
+        let temen_kernel::WaitKey::Object(wid) = key else {
+            return true;
+        };
+        let comp_id = self
+            .waitables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&wid)
+            .copied();
+        match comp_id {
+            Some(id) => !self.completions.is_ready(id),
+            None => true,
+        }
+    }
+
+    fn has_in_flight_for_domain(&self, domain: DomainId) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|&(d, _)| d == domain)
+    }
+}
+
+/// Scan `module` for `call.cap HOST_PROC op` instructions to collect the declared result types
+/// per `op` (used by [`OffloadProcAdapter`] to enforce oracle punt-shape rules).
+fn collect_host_proc_op_results(module: &Module) -> HashMap<u32, Vec<ValType>> {
+    let mut map = HashMap::new();
+    for f in &module.funcs {
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                if let temen_ir::Inst::CapCall(c) = inst {
+                    if c.type_id == cap_id::HOST_PROC {
+                        if let Some(temen_ir::TypeEntry::Func(ft)) =
+                            module.types.get(c.sig as usize)
+                        {
+                            map.insert(c.op, ft.results.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 /// Thin `CapHandler` backing one `HostCap::iface` grouped host-native provider on a small isolated
@@ -609,6 +937,7 @@ fn wire_host_cap(
     shared_handles: &mut HashMap<usize, (String, i32)>,
     next_inner_handle: &mut i32,
     posix_attached: &mut Option<(temen_posix::Posix, bool)>,
+    pipe_handles: &mut HashMap<(u64, bool), String>,
 ) -> Option<Option<ImportSlotRule>> {
     let spec = cap.runtime_grant.as_ref()?;
     match spec {
@@ -882,6 +1211,34 @@ fn wire_host_cap(
             });
             Some(rule)
         }
+        RuntimeGrant::PipeEnd {
+            pipe_group,
+            is_write,
+            op,
+        } => {
+            let grant_name = if let Some(existing) = pipe_handles.get(&(*pipe_group, *is_write)) {
+                if name != existing {
+                    cfg.grant_aliases.push((name.to_string(), existing.clone()));
+                }
+                existing.clone()
+            } else {
+                cfg.initial_grants.push(InitialGrant {
+                    name: name.to_string(),
+                    kind: GrantKind::PipeEnd {
+                        pipe_group: *pipe_group,
+                        is_write: *is_write,
+                        cap: 0,
+                    },
+                });
+                pipe_handles.insert((*pipe_group, *is_write), name.to_string());
+                name.to_string()
+            };
+            let rule = for_import_slot.then_some(ImportSlotRule::NamedOp {
+                grant_name,
+                op: *op,
+            });
+            Some(rule)
+        }
     }
 }
 
@@ -928,6 +1285,7 @@ fn build_native_setup(
     let mut shared_handles = HashMap::new();
     let mut next_inner_handle = 100i32;
     let mut posix_attached: Option<(temen_posix::Posix, bool)> = None;
+    let mut pipe_handles: HashMap<(u64, bool), String> = HashMap::new();
 
     // Memory hooks first: `Instance::with_mem_hooks` bakes the first deterministic handle
     // (`temen_ir::handles::pack(0, 1)`) into the instrumented `call.cap`s, which matches the
@@ -970,6 +1328,7 @@ fn build_native_setup(
                     &mut shared_handles,
                     &mut next_inner_handle,
                     &mut posix_attached,
+                    &mut pipe_handles,
                 )?;
                 cfg.import_slot_rules.push(rule);
                 if !cap.unbound {
@@ -1069,6 +1428,7 @@ fn build_native_setup(
             &mut shared_handles,
             &mut next_inner_handle,
             &mut posix_attached,
+            &mut pipe_handles,
         )?;
     }
 
@@ -1176,7 +1536,7 @@ pub(crate) fn try_run_instance_native_with_stdio(
         .as_ref()
         .map(crate::JitCodeCache::runtime_cache);
     let try_build = |b: Backend| {
-        let setup = build_native_setup(
+        let mut setup = build_native_setup(
             b,
             inst,
             module,
@@ -1187,6 +1547,7 @@ pub(crate) fn try_run_instance_native_with_stdio(
             parallel,
             code_cache,
         )?;
+        setup.cfg.attestation = config.attestation;
         let engine = match setup.cfg.fork_transform.as_ref() {
             Some(tf) => compile_for_backend_with_fork(b, module, code_cache, tf)?,
             None => compile_for_backend(b, module, code_cache)?,
@@ -1221,7 +1582,11 @@ pub(crate) fn try_run_instance_native_with_stdio(
     publish_runtime_twin_traps(&out.twin_traps);
     let window_refused = is_window_refused(module, &out);
     let (stdout, stderr) = setup.outputs.drain_outputs();
-    let results = &module.funcs[0].results;
+    let results = if out.result_types.is_empty() {
+        &module.funcs[0].results
+    } else {
+        &out.result_types
+    };
     Some(
         match outcome_from_runtime(
             results,
@@ -1783,23 +2148,113 @@ pub(crate) fn translate_host_to_runtime(
         }
     }
 
-    let mut sync_procs_by_slot: HashMap<u32, HostProc> =
-        host.take_sync_host_procs().into_iter().collect();
-    let mut host_proc_routes: Vec<(i32, Arc<dyn CapHandler>)> = Vec::new();
-    let mut next_inner_handle = 100i32;
+    let (handles, non_durable) = host.peek_all_slots();
+    // Pre-validate every slot before taking any non-Clone `ProcHandler` out of `host` so a
+    // declined translation leaves `host` completely untouched.
+    for nd in &non_durable {
+        if !matches!(
+            nd.kind,
+            NonDurableKind::Blocking
+                | NonDurableKind::ModuleLoader
+                | NonDurableKind::Module
+                | NonDurableKind::HostProc
+                | NonDurableKind::Pipe
+        ) {
+            return Err(temen_jit::JitError::Unsupported(
+                "non-durable handle in temen-runtime bridge",
+            ));
+        }
+    }
+    for dh in &handles {
+        if !matches!(
+            dh.binding,
+            DurableBinding::Stream { .. }
+                | DurableBinding::Exit
+                | DurableBinding::Clock
+                | DurableBinding::AddressSpace { .. }
+                | DurableBinding::Instantiator
+                | DurableBinding::FreezeAuthority
+                | DurableBinding::JitTable { .. }
+                | DurableBinding::PipeEnd { .. }
+                | DurableBinding::SharedRegion { .. }
+                | DurableBinding::RegionPost { .. }
+                | DurableBinding::Module { .. }
+                | DurableBinding::Named { .. }
+                | DurableBinding::Budget { .. }
+        ) {
+            return Err(temen_jit::JitError::Unsupported(
+                "unsupported handle kind in temen-runtime bridge",
+            ));
+        }
+    }
 
+    let durable_jit = host.capture_durable_jit();
+    if durable_jit
+        .iter()
+        .any(|dj| !dj.units.is_empty() || !dj.installed.is_empty())
+    {
+        return Err(temen_jit::JitError::Unsupported(
+            "pre-populated JIT units/installs in temen-runtime bridge",
+        ));
+    }
     let durable_budgets: HashMap<u32, temen_interp::DurableBudget> = host
         .capture_durable_budgets()
         .into_iter()
         .map(|b| (b.key, b))
         .collect();
 
+    let mut host_procs_by_slot: HashMap<u32, temen_interp::ProcHandler> =
+        host.take_host_procs().into_iter().collect();
+    let host_completions = host.completions();
+    let op_results = collect_host_proc_op_results(base);
+    let offload_waitables: Arc<Mutex<HashMap<temen_kernel::WaitableId, u64>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut has_offload_procs = false;
+    let mut host_proc_routes: Vec<(i32, Arc<dyn CapHandler>)> = Vec::new();
+    let mut next_inner_handle = 100i32;
+
+    let mut install_host_proc = |slot: u32| -> Result<GrantKind, temen_jit::JitError> {
+        let handler = host_procs_by_slot
+            .remove(&slot)
+            .ok_or(temen_jit::JitError::Unsupported(
+                "missing HostProc in temen-runtime bridge",
+            ))?;
+        let inner_handle = next_inner_handle;
+        next_inner_handle += 1;
+        let adapter: Arc<dyn CapHandler> = match handler {
+            temen_interp::ProcHandler::Sync(f) | temen_interp::ProcHandler::Minting(f) => {
+                Arc::new(ExternalProcAdapter {
+                    proc_fn: Mutex::new(f),
+                })
+            }
+            temen_interp::ProcHandler::Unlocked(f) => Arc::new(UnlockedProcAdapter { proc_fn: f }),
+            temen_interp::ProcHandler::Offloadable(f)
+            | temen_interp::ProcHandler::HostAnswered(f) => {
+                has_offload_procs = true;
+                Arc::new(OffloadProcAdapter {
+                    proc_fn: Mutex::new(f),
+                    completions: Arc::clone(&host_completions),
+                    waitables: Arc::clone(&offload_waitables),
+                    pending: Mutex::new(HashMap::new()),
+                    op_results: op_results.clone(),
+                })
+            }
+        };
+        host_proc_routes.push((inner_handle, adapter));
+        Ok(GrantKind::Host {
+            type_id: cap_id::HOST_PROC,
+            inner_handle,
+        })
+    };
+
     let mut grants_by_slot: BTreeMap<u32, GrantKind> = BTreeMap::new();
-    let drained = host.drain_non_durable();
-    for nd in drained {
+    for nd in &non_durable {
         let kind = match nd.kind {
             NonDurableKind::Blocking => {
-                GrantKind::Blocking(BlockingState::new(std::time::Duration::ZERO))
+                let block_for = host
+                    .peek_blocking(nd.slot)
+                    .map_or(std::time::Duration::ZERO, |(d, _)| d);
+                GrantKind::Blocking(BlockingState::new(block_for))
             }
             NonDurableKind::ModuleLoader => GrantKind::ModuleLoader,
             NonDurableKind::Module => {
@@ -1810,36 +2265,42 @@ pub(crate) fn translate_host_to_runtime(
                     .map_err(|_| temen_jit::JitError::Unsupported("child Cranelift compile"))?;
                 GrantKind::Module(child_eng)
             }
-            NonDurableKind::HostProc => {
-                let proc_fn =
-                    sync_procs_by_slot
-                        .remove(&nd.slot)
+            NonDurableKind::HostProc => install_host_proc(nd.slot)?,
+            NonDurableKind::Pipe => {
+                let (pipe_group, is_write) =
+                    host.peek_pipe_end(nd.slot)
                         .ok_or(temen_jit::JitError::Unsupported(
-                            "non-sync HostProc in temen-runtime bridge",
+                            "missing PipeEnd in temen-runtime bridge",
                         ))?;
-                let inner_handle = next_inner_handle;
-                next_inner_handle += 1;
-                let adapter: Arc<dyn CapHandler> = Arc::new(ExternalProcAdapter {
-                    proc_fn: Mutex::new(proc_fn),
-                });
-                host_proc_routes.push((inner_handle, adapter));
-                GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
-                    inner_handle,
+                GrantKind::PipeEnd {
+                    pipe_group,
+                    is_write,
+                    cap: 0,
                 }
             }
-            _ => {
-                return Err(temen_jit::JitError::Unsupported(
-                    "non-durable handle in temen-runtime bridge",
-                ));
-            }
+            _ => unreachable!("pre-validated above"),
         };
         grants_by_slot.insert(nd.slot, kind);
     }
 
-    let handles = host.capture_durable_handles().map_err(|_| {
-        temen_jit::JitError::Unsupported("non-durable handle in temen-runtime bridge")
-    })?;
+    let mut regions_by_key: HashMap<usize, Arc<temen_runtime::RuntimeSharedRegion>> =
+        HashMap::new();
+    let mut bridge_region =
+        |region_id: u32| -> Result<Arc<temen_runtime::RuntimeSharedRegion>, temen_jit::JitError> {
+            let backing = host
+                .region(region_id)
+                .ok_or(temen_jit::JitError::Unsupported(
+                    "missing SharedRegion backing in temen-runtime bridge",
+                ))?;
+            let key = host.region_key(region_id).unwrap_or(region_id as usize);
+            if let Some(existing) = regions_by_key.get(&key) {
+                return Ok(Arc::clone(existing));
+            }
+            let bridged = Arc::new(InterpSharedBackingBridge::new(Arc::clone(backing)));
+            let reg = temen_runtime::RuntimeSharedRegion::from_backing(bridged);
+            regions_by_key.insert(key, Arc::clone(&reg));
+            Ok(reg)
+        };
     for dh in &handles {
         let kind = match &dh.binding {
             DurableBinding::Stream {
@@ -1877,9 +2338,38 @@ pub(crate) fn translate_host_to_runtime(
             },
             DurableBinding::Instantiator => GrantKind::Instantiator,
             DurableBinding::FreezeAuthority => GrantKind::FreezeAuthority,
-            DurableBinding::JitTable { .. } => {
-                GrantKind::Jit(JitGrantConfig::new(table_reserve_log2))
+            DurableBinding::JitTable { idx } => {
+                let mut jcfg = JitGrantConfig::new(table_reserve_log2)
+                    .with_hosts_threads(host.jit_hosts_threads())
+                    .with_strict_invoke_barrier(true);
+                if let Some(dj) = durable_jit.get(*idx as usize) {
+                    jcfg.max_units = dj.units_left;
+                    jcfg.max_blob_bytes = dj.bytes_left;
+                }
+                GrantKind::Jit(jcfg)
             }
+            DurableBinding::PipeEnd { pipe, write } => GrantKind::PipeEnd {
+                pipe_group: u64::from(*pipe),
+                is_write: *write,
+                cap: 0,
+            },
+            DurableBinding::SharedRegion { region } => {
+                GrantKind::SharedRegion(bridge_region(*region)?)
+            }
+            DurableBinding::RegionPost { region, off, badge } => GrantKind::RegionPost {
+                region: bridge_region(*region)?,
+                off: *off,
+                badge: *badge,
+            },
+            DurableBinding::Module { .. } => {
+                let child_mod = modules_by_slot
+                    .remove(&dh.slot)
+                    .ok_or(temen_jit::JitError::Unsupported("missing Module grant"))?;
+                let child_eng = compile_cranelift(&child_mod)
+                    .map_err(|_| temen_jit::JitError::Unsupported("child Cranelift compile"))?;
+                GrantKind::Module(child_eng)
+            }
+            DurableBinding::Named { .. } => install_host_proc(dh.slot)?,
             DurableBinding::Budget { node } => {
                 if let Some(db) = durable_budgets.get(node) {
                     let dim_u64 = |v: i64| if v < 0 { u64::MAX } else { v as u64 };
@@ -1900,16 +2390,31 @@ pub(crate) fn translate_host_to_runtime(
                     GrantKind::Budget(temen_kernel::BudgetId::ROOT)
                 }
             }
-            _ => {
-                return Err(temen_jit::JitError::Unsupported(
-                    "unsupported handle kind in temen-runtime bridge",
-                ));
-            }
+            _ => unreachable!("pre-validated above"),
         };
         grants_by_slot.insert(dh.slot, kind);
     }
 
     let std_pb = StdPowerbox::new(host.stdin.clone());
+    std_pb.set_stepping_clock_ns(host.clock_ns, 1);
+    if host.is_stdin_blocking() {
+        std_pb.set_stdin_blocking(true);
+    }
+    if let Some(src) = host.take_stdin_source() {
+        std_pb.set_stdin_source(src);
+    }
+    if let Some(tee) = host.take_stream_tee() {
+        let out_tee = Arc::clone(&tee);
+        std_pb.set_stdout_tee(move |bytes| {
+            let mut f = out_tee.lock().unwrap_or_else(|e| e.into_inner());
+            (f)(StreamRole::Out, bytes);
+        });
+        std_pb.set_stderr_tee(move |bytes| {
+            let mut f = tee.lock().unwrap_or_else(|e| e.into_inner());
+            (f)(StreamRole::Err, bytes);
+        });
+    }
+
     let mut router = CapRouter::new();
     let std_handler: Arc<dyn CapHandler> = Arc::clone(&std_pb) as Arc<dyn CapHandler>;
     router.route_type(cap_id::STREAM, Arc::clone(&std_handler));
@@ -1919,20 +2424,79 @@ pub(crate) fn translate_host_to_runtime(
         router.route_handle(cap_id::HOST_PROC, inner_handle, adapter);
     }
 
+    let (own_mem, own_channel, own_spawn) = host.own_budget_ceilings();
+    let dim_u64 = |v: i64| if v < 0 { u64::MAX } else { v as u64 };
+    let root_mem = dim_u64(own_mem).min(dim_u64(own_channel));
+    let root_tasks = dim_u64(own_spawn);
+    let root_lanes = if host.lane_cap() < 0 {
+        u32::MAX
+    } else {
+        (host.lane_cap() as u64).min(u32::MAX as u64) as u32
+    };
+
+    let own_maps_ceiling = host.own_maps_ceiling();
+    let max_mappings = if own_maps_ceiling < 0 {
+        None
+    } else {
+        let base_overhead = temen_interp::MAPS_PER_DOMAIN + temen_interp::MAPS_PER_VCPU;
+        Some(
+            (own_maps_ceiling as u64)
+                .saturating_sub(base_overhead)
+                .saturating_add(temen_ir::WINDOW_RUNS),
+        )
+    };
+
+    let att = host.attestation();
     let mut cfg = RuntimeConfig {
         limits: KernelLimits {
             fuel: fuel_limit,
-            ..KernelLimits::default()
+            mem: root_mem,
+            tasks: root_tasks,
+            lanes: root_lanes,
         },
         mode: RunMode::Parallel,
         caps: Arc::new(router),
         reserved_size_log2: Some(reserved_log2),
+        workers: host.configured_workers(),
         held,
+        attestation: Some(temen_runtime::Attestation {
+            tier: att.tier,
+            window_exposed: att.window_exposed,
+            freeze_exposed: att.freeze_exposed,
+        }),
+        max_mappings,
         ..RuntimeConfig::default()
     };
     std_pb.attach_domain_control(&mut cfg);
+    if has_offload_procs {
+        let prev_cb = cfg.on_domain_created.take();
+        let comps = Arc::clone(&host_completions);
+        let wmap = Arc::clone(&offload_waitables);
+        cfg.on_domain_created = Some(Arc::new(move |id, ctl| {
+            if id == DomainId(0) {
+                let ctl_wake = ctl.clone();
+                let comps_inner = Arc::clone(&comps);
+                let wmap_inner = Arc::clone(&wmap);
+                comps.set_notify(Some(Arc::new(move || {
+                    let ready_wids: Vec<temen_kernel::WaitableId> = {
+                        let g = wmap_inner.lock().unwrap_or_else(|e| e.into_inner());
+                        g.iter()
+                            .filter_map(|(&wid, &cid)| comps_inner.is_ready(cid).then_some(wid))
+                            .collect()
+                    };
+                    for wid in ready_wids {
+                        ctl_wake.notify_object_all(wid, temen_kernel::WakeReason::Ready);
+                    }
+                })));
+            }
+            if let Some(ref prev) = prev_cb {
+                prev(id, ctl);
+            }
+        }));
+    }
 
     let mut primary_name_by_slot: HashMap<u32, String> = HashMap::new();
+    cfg.initial_slot_generations = host.slot_generations().to_vec();
     for (slot, kind) in grants_by_slot {
         let mut slot_names = names_by_slot.remove(&slot).unwrap_or_default();
         let primary = if slot_names.is_empty() {
@@ -1944,6 +2508,7 @@ pub(crate) fn translate_host_to_runtime(
             cfg.grant_aliases.push((alias, primary.clone()));
         }
         primary_name_by_slot.insert(slot, primary.clone());
+        cfg.initial_grant_slots.push(slot);
         cfg.initial_grants.push(InitialGrant {
             name: primary,
             kind,
@@ -1974,4 +2539,367 @@ pub(crate) fn translate_host_to_runtime(
     }
 
     Ok((cfg, std_pb))
+}
+
+/// Execute a configured legacy `&mut Host` on `temen-runtime` (`Engine::Cranelift`, falling back
+/// to `Engine::Bytecode` if Cranelift declines the module), syncing stdout/stderr/notes/clock back
+/// onto `host` (`#3234` Stage 3b-9 — replaces legacy `run_jit` / `jit_proc::run_root`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_host_on_runtime(
+    m: &Module,
+    slots: &[i64],
+    host: &mut Host,
+    limits: &Limits,
+    init_mem: Option<&[u8]>,
+    code: Option<&crate::JitCodeCache>,
+) -> Result<(Outcome, Vec<String>), String> {
+    limits.grant(host);
+    let _pool = PoolGuard::acquire(m)?;
+    let reserved_log2 = temen_ir::default_reserved_log2();
+    let (mut cfg, std_pb) = translate_host_to_runtime(
+        m,
+        reserved_log2,
+        crate::CLI_JIT_TABLE_LOG2,
+        limits.fuel(),
+        false,
+        host,
+    )
+    .map_err(|e| format!("JIT compile failed: {e:?}"))?;
+    let code_cache = code.map(crate::JitCodeCache::runtime_cache);
+    cfg.deadline = limits.deadline;
+    cfg.init_mem = init_mem.map(|b| b.to_vec());
+    cfg.code_cache = code_cache.cloned();
+    // Apply explicit `Limits` overrides (if tighter than what `Host::own_node` carried).
+    let k_lim = kernel_limits(limits);
+    cfg.limits.mem = cfg.limits.mem.min(k_lim.mem);
+    cfg.limits.tasks = cfg.limits.tasks.min(k_lim.tasks);
+    cfg.limits.fuel = k_lim.fuel;
+
+    let engine = compile_for_backend(Backend::Jit, m, code_cache)
+        .or_else(|| compile_for_backend(Backend::Bytecode, m, code_cache))
+        .ok_or_else(|| {
+            "JIT compile failed: Unsupported(\"module declined by temen-runtime\")".to_string()
+        })?;
+
+    note_cutover();
+    let has_deadline = limits.deadline.is_some_and(|d| !d.is_zero());
+    let out = runtime_run(engine, 0, slots, cfg);
+    host.stdout.extend_from_slice(&std_pb.take_stdout());
+    host.stderr.extend_from_slice(&std_pb.take_stderr());
+    host.clock_ns = std_pb.current_clock_ns();
+    let notes = out.notes.clone();
+    let window_refused = is_window_refused(m, &out);
+    let results = if out.result_types.is_empty() {
+        &m.funcs[0].results
+    } else {
+        &out.result_types
+    };
+    let outcome = outcome_from_runtime(
+        results,
+        out.exit,
+        has_deadline,
+        window_refused,
+        &out.trap_backtrace,
+    )?;
+    Ok((outcome, notes))
+}
+
+fn captured_prot_to_kernel(p: temen_interp::CapturedProt) -> PageProt {
+    match p {
+        temen_interp::CapturedProt::Ro => PageProt::Ro,
+        temen_interp::CapturedProt::Unmapped => PageProt::None,
+        temen_interp::CapturedProt::Rw | temen_interp::CapturedProt::Backed { .. } => PageProt::Rw,
+    }
+}
+
+fn build_init_pages(
+    init: &temen_interp::MemLayout,
+    host: &Host,
+) -> Option<temen_runtime::InitPages> {
+    let staged_premap = host.peek_premap();
+    if init.is_seed() && staged_premap.is_none() {
+        return None;
+    }
+    let page = temen_interp::host_page_size() as u64;
+    let dense_prots: Vec<PageProt> = if init.is_seed() {
+        Vec::new()
+    } else {
+        init.dense_prots()
+            .into_iter()
+            .map(captured_prot_to_kernel)
+            .collect()
+    };
+    let tail_pages: Vec<(u64, PageProt, Option<Vec<u8>>)> = if init.is_seed() {
+        Vec::new()
+    } else {
+        let mut explicit: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut pages: Vec<(u64, PageProt, Option<Vec<u8>>)> = init
+            .tail_pages()
+            .into_iter()
+            .map(|(off, p, bytes)| {
+                explicit.insert(off);
+                (off, captured_prot_to_kernel(p), bytes.map(<[u8]>::to_vec))
+            })
+            .collect();
+        let held = init.page_map().held_span();
+        if !held.is_empty() {
+            let unit = temen_interp::DURABLE_SNAPSHOT_PAGE;
+            let mut off = held.start;
+            while off < held.end {
+                if !explicit.contains(&off) {
+                    pages.push((off, PageProt::Rw, None));
+                }
+                off = off.saturating_add(unit);
+            }
+        }
+        pages
+    };
+    let mut regions_by_key: HashMap<usize, Arc<temen_runtime::RuntimeSharedRegion>> =
+        HashMap::new();
+    let mut premap_regions = Vec::new();
+    let mut region_for = |region: u32| -> Option<(u64, Arc<temen_runtime::RuntimeSharedRegion>)> {
+        let backing = host.region(region)?;
+        let len = backing.size();
+        let key = host.region_key(region).unwrap_or(region as usize);
+        let reg = regions_by_key
+            .entry(key)
+            .or_insert_with(|| {
+                temen_runtime::RuntimeSharedRegion::from_backing(Arc::new(
+                    InterpSharedBackingBridge::new(Arc::clone(backing)),
+                ))
+            })
+            .clone();
+        Some((len, reg))
+    };
+    if !init.is_seed() {
+        for (idx, p) in init.dense_prots().into_iter().enumerate() {
+            if let temen_interp::CapturedProt::Backed {
+                region,
+                off,
+                writable,
+            } = p
+            {
+                if let Some((_, reg)) = region_for(region) {
+                    premap_regions.push(((idx as u64) * page, off, page, writable, reg));
+                }
+            }
+        }
+        for (win_off, p, _) in init.tail_pages() {
+            if let temen_interp::CapturedProt::Backed {
+                region,
+                off,
+                writable,
+            } = p
+            {
+                if let Some((_, reg)) = region_for(region) {
+                    premap_regions.push((win_off, off, page, writable, reg));
+                }
+            }
+        }
+    }
+    if let Some((region, win_off)) = staged_premap {
+        if let Some((len, reg)) = region_for(region) {
+            premap_regions.push((win_off, 0, len, true, reg));
+        }
+    }
+    Some(temen_runtime::InitPages {
+        dense_prots,
+        tail_pages,
+        premap_regions,
+    })
+}
+
+fn reconstruct_mem_layout(
+    m: &Module,
+    init: &temen_interp::MemLayout,
+    mem_opt: Option<&Arc<dyn GuestMem>>,
+) -> temen_interp::MemLayout {
+    let Some(mem) = mem_opt else {
+        return temen_interp::MemLayout::image(Vec::new());
+    };
+    let declared = m.memory.as_ref().map_or(0, |mc| 1u64 << mc.size_log2);
+    if declared == 0 {
+        return temen_interp::MemLayout::image(Vec::new());
+    }
+    let page = mem.page_size();
+    let cap = 1usize << 18;
+    let mut bytes = snapshot_low_window(Some(mem.as_ref()), cap);
+    if init.is_seed() && !init.bytes().is_empty() {
+        let guard = (temen_ir::module_null_guard() as usize)
+            .min(init.bytes().len())
+            .min(bytes.len());
+        bytes[..guard].copy_from_slice(&init.bytes()[..guard]);
+    }
+    let head_len = bytes.len() as u64;
+    let mut entries: Vec<(u64, u8)> = Vec::new();
+    let mut tail_holds: Vec<(u64, temen_interp::CapturedProt, Vec<u8>)> = Vec::new();
+    for run in mem.page_runs() {
+        let mut off = run.start;
+        let end = run.start.saturating_add(run.len);
+        while off < end {
+            if off < declared {
+                match run.prot {
+                    PageProt::Ro => entries.push((off, 0)),
+                    PageProt::None => entries.push((off, 2)),
+                    PageProt::Rw => {}
+                }
+            } else {
+                match run.prot {
+                    PageProt::Ro => {
+                        entries.push((off, 0));
+                        if off >= head_len {
+                            let mut buf = vec![0u8; page as usize];
+                            let _ = mem.read_bytes(off, &mut buf);
+                            tail_holds.push((off, temen_interp::CapturedProt::Ro, buf));
+                        }
+                    }
+                    PageProt::Rw => {
+                        entries.push((off, 1));
+                        if off >= head_len {
+                            let mut buf = vec![0u8; page as usize];
+                            let _ = mem.read_bytes(off, &mut buf);
+                            tail_holds.push((off, temen_interp::CapturedProt::Rw, buf));
+                        }
+                    }
+                    PageProt::None => {}
+                }
+            }
+            off = off.saturating_add(page);
+        }
+    }
+    let mut layout = temen_interp::MemLayout::from_parts(bytes, page, declared, &entries)
+        .unwrap_or_else(|| temen_interp::MemLayout::image(Vec::new()));
+    for (off, prot, buf) in tail_holds {
+        layout.hold(off, prot, Some(buf));
+    }
+    layout
+}
+
+/// Execute a non-durable [`crate::jit_cap_run`] call natively on `temen-runtime`
+/// (`Engine::Cranelift`, `#3234` Stage 3b-9). Returns `None` only when `m` or `host` uses a feature
+/// not yet bridged here (leaving `host` untouched for fallback).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_jit_cap_run_on_runtime(
+    m: &Module,
+    entry: u32,
+    args: &[i64],
+    init: &temen_interp::MemLayout,
+    reserved_log2: u8,
+    table_reserve_log2: u8,
+    host: &mut Host,
+) -> Option<Result<(temen_jit::JitOutcome, temen_interp::MemLayout), temen_jit::JitError>> {
+    // Compile first so a Cranelift refusal (e.g. setjmp/unsupported op) leaves `host` untouched.
+    let engine = match compile_cranelift(m) {
+        Ok(e) => e,
+        Err(_) => return None,
+    };
+    let init_pages = build_init_pages(init, host);
+    let mut jit_handles: Vec<(u32, u32, i32)> = {
+        let (handles, _) = host.peek_all_slots();
+        let gens = host.slot_generations();
+        handles
+            .into_iter()
+            .filter_map(|dh| match dh.binding {
+                temen_interp::DurableBinding::JitTable { idx } => {
+                    let gen = gens.get(dh.slot as usize).copied().unwrap_or(0);
+                    (gen > 0).then_some((dh.slot, idx, temen_ir::handles::pack(dh.slot, gen)))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    jit_handles.sort_by_key(|&(slot, _, _)| slot);
+    let eff_reserved = if reserved_log2 == 0 {
+        m.memory.map_or(0, |mc| mc.size_log2)
+    } else {
+        reserved_log2
+    };
+    let (mut cfg, std_pb) = match translate_host_to_runtime(
+        m,
+        eff_reserved,
+        table_reserve_log2,
+        temen_interp::DEFAULT_FUEL,
+        false,
+        host,
+    ) {
+        Ok(pair) => pair,
+        Err(_) => return None,
+    };
+    if !init.bytes().is_empty() {
+        let mut buf = init.bytes().to_vec();
+        if init.is_seed() {
+            for d in &m.data {
+                if !d.readonly {
+                    let off = d.offset as usize;
+                    let end = off.saturating_add(d.bytes.len());
+                    if end <= buf.len() {
+                        buf[off..end].copy_from_slice(&d.bytes);
+                    }
+                }
+            }
+        }
+        cfg.init_mem = Some(buf);
+    }
+    cfg.init_pages = init_pages;
+    let mut svc_tickets: Vec<(u64, temen_runtime::SvcReplySlotCell)> = Vec::new();
+    for (ticket, export, op, req_args) in host.drain_svc_queue() {
+        let slot_out = Arc::new(std::sync::Mutex::new(None));
+        svc_tickets.push((ticket, Arc::clone(&slot_out)));
+        cfg.initial_svc_requests
+            .push(temen_runtime::InitialSvcRequest {
+                export_idx: export,
+                op,
+                args: req_args,
+                reply_slot: slot_out,
+            });
+    }
+
+    note_cutover();
+    let out = runtime_run(engine, entry, args, cfg);
+    if !out.jit_tables.is_empty() {
+        for (rt_idx, &(_, host_table_idx, jit_handle)) in jit_handles.iter().enumerate() {
+            if let Some(tsnap) = out.jit_tables.get(rt_idx) {
+                for unit in &tsnap.units {
+                    let _ = host.jit_compile(jit_handle, &unit.unit_ir);
+                }
+                for &(slot, unit_idx) in &tsnap.installed {
+                    host.jit_record_install(host_table_idx, slot, unit_idx);
+                }
+            }
+        }
+    }
+    for (ticket, slot_out) in svc_tickets {
+        let slot = slot_out.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(reply) = slot.and_then(|s| s.take()) {
+            let legacy_reply = match reply {
+                temen_kernel::SvcReply::Ok(vals) => temen_interp::Reply::Results(vals),
+                temen_kernel::SvcReply::Err(e) => temen_interp::Reply::Failed(e),
+                temen_kernel::SvcReply::Trapped(_) => {
+                    temen_interp::Reply::Failed(temen_ir::errno::EBADF)
+                }
+                _ => temen_interp::Reply::Failed(temen_ir::errno::EINVAL),
+            };
+            host.deliver_svc_result(ticket, legacy_reply);
+        }
+    }
+    host.stdout.extend_from_slice(&std_pb.take_stdout());
+    host.stderr.extend_from_slice(&std_pb.take_stderr());
+    host.clock_ns = std_pb.current_clock_ns();
+    host.set_fuel_left(temen_interp::DEFAULT_FUEL.saturating_sub(out.fuel_used));
+    if let Some(addr) = out.fault_addr {
+        let _ = addr;
+    }
+    let layout = reconstruct_mem_layout(m, init, out.memory.as_ref());
+    let outcome = match out.exit {
+        ContextExit::Returned(v) => temen_jit::JitOutcome::Returned(v),
+        ContextExit::Exited(code) | ContextExit::Trapped(KernelTrap::Exit(code)) => {
+            temen_jit::JitOutcome::Exited(code)
+        }
+        ContextExit::Trapped(t) => {
+            let kind = temen_jit::TrapKind::from_code(t.code() as u32)
+                .unwrap_or(temen_jit::TrapKind::SetjmpFault);
+            temen_jit::JitOutcome::Trapped(kind)
+        }
+    };
+    Some(Ok((outcome, layout)))
 }
