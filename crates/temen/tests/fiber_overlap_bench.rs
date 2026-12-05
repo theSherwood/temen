@@ -231,14 +231,18 @@ fn single_vcpu_fiber_overlap_vs_serialized_root() {
     time_lane("cranelift-jit", want(N), || {
         let mut h = Host::new();
         let hh = h.grant_blocking(BLOCK, None);
-        match temen_jit::compile_and_run_with_host(
+        match temen_run::jit_cap_run(
             &fiber_m,
             0,
             &[hh as i64],
-            temen_run::cap_thunk,
-            &mut h as *mut Host as *mut core::ffi::c_void,
+            &temen_interp::MemLayout::image(Vec::new()),
+            0,
+            0,
+            &mut h,
+            None,
         )
         .expect("jit compiles")
+        .0
         {
             JitOutcome::Returned(vals) => vals[0],
             o => panic!("unexpected jit outcome {o:?}"),
@@ -258,22 +262,21 @@ fn single_vcpu_fiber_overlap_vs_serialized_root() {
             o => panic!("unexpected {o:?}"),
         }
     });
-    // The JIT entry bakes the thunk/ctx into the code (compile, run once, discard), so both JIT
-    // lanes pay a per-run Cranelift compile (~10–15 ms); the FIBER-vs-ROOT delta on this same
-    // engine is the overlap signal, not the absolute number. The compile-floor lane below (the
-    // fiber module at n=0 — identical shape, zero iterations, zero punts) isolates the
-    // compile+overhead constant the two lanes share.
     time_lane("cranelift-jit (floor)", 0, || {
         let mut h = Host::new();
         let hh = h.grant_blocking(BLOCK, None);
-        match temen_jit::compile_and_run_with_host(
+        match temen_run::jit_cap_run(
             &floor_m,
             0,
             &[hh as i64],
-            temen_run::cap_thunk,
-            &mut h as *mut Host as *mut core::ffi::c_void,
+            &temen_interp::MemLayout::image(Vec::new()),
+            0,
+            0,
+            &mut h,
+            None,
         )
         .expect("jit compiles")
+        .0
         {
             JitOutcome::Returned(vals) => vals[0],
             o => panic!("unexpected jit outcome {o:?}"),
@@ -282,14 +285,18 @@ fn single_vcpu_fiber_overlap_vs_serialized_root() {
     time_lane("cranelift-jit (root)", want(N), || {
         let mut h = Host::new();
         let hh = h.grant_blocking(BLOCK, None);
-        match temen_jit::compile_and_run_with_host(
+        match temen_run::jit_cap_run(
             &root_m,
             0,
             &[hh as i64],
-            temen_run::cap_thunk,
-            &mut h as *mut Host as *mut core::ffi::c_void,
+            &temen_interp::MemLayout::image(Vec::new()),
+            0,
+            0,
+            &mut h,
+            None,
         )
         .expect("jit compiles")
+        .0
         {
             JitOutcome::Returned(vals) => vals[0],
             o => panic!("unexpected jit outcome {o:?}"),
@@ -315,12 +322,15 @@ fn the_fiber_lane_punts_on_every_engine() {
     let mut h = Host::new();
     let hh = h.grant_blocking(BLOCK, None);
     let comps = h.completions();
-    let jo = temen_jit::compile_and_run_with_host(
+    let (jo, _) = temen_run::jit_cap_run(
         &m,
         0,
         &[hh as i64],
-        temen_run::cap_thunk,
-        &mut h as *mut Host as *mut core::ffi::c_void,
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut h,
+        None,
     )
     .expect("jit compiles");
     match jo {

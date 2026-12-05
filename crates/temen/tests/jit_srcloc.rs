@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use temen_ir::DEFAULT_RESERVED_LOG2;
-use temen_jit::{CompiledModule, VarMachineLoc, INERT_CAP_THUNK};
+use temen_jit::{CompiledModule, VarMachineLoc};
 use temen_text::parse_module;
 
 /// A pure-compute function with a hand-written §6 debug section: source lines 2, 3, 4 map onto its
@@ -36,21 +36,7 @@ debug.loc 0 0 5 0 4 3
 fn compile(src: &str) -> CompiledModule {
     let m = parse_module(src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    CompiledModule::compile(
-        &m,
-        0,
-        INERT_CAP_THUNK,
-        core::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None, // fuel
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compiles")
+    CompiledModule::compile_with_reserved(&m, 0, DEFAULT_RESERVED_LOG2).expect("jit compiles")
 }
 
 #[test]

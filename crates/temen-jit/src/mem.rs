@@ -18,13 +18,41 @@
 //! arithmetic is identical on every target, so the interpreter↔JIT differential (§18) is the
 //! cross-platform conformance oracle.
 
-use crate::TrapKind;
 use core::ffi::c_void;
-use std::collections::BTreeMap;
 
-/// The compiled entry trampoline ABI (see `build_trampoline`): `(args, results, mem_base,
-/// fn_table_base, vmctx)`. The 4th pointer is opaque here (the fn table's slots to the JIT); the 5th is the
-/// instance's [`crate::VmCtx`], spelled as the trap cell it starts with.
+/// The guest window a host helper confines its accesses through (`Window::span` -> `temen-mask`).
+#[derive(Clone, Copy)]
+pub struct Window {
+    /// The window's base pointer. Null when there is no window.
+    pub base: *mut u8,
+    /// The declared window's backed bytes (`mapped`).
+    pub mapped: u64,
+    /// The reservation (`mask + 1`), which bounds every confined offset. `0` when there is no window.
+    pub reserved: u64,
+}
+
+impl Window {
+    /// No window.
+    pub const NONE: Window = Window {
+        base: core::ptr::null_mut(),
+        mapped: 0,
+        reserved: 0,
+    };
+
+    /// The host address of the `len ≥ 1` bytes at window offset `off`, if they lie in the
+    /// reservation: what a host function reads or writes in place of a guest access. `None` for an
+    /// empty span or window, or a span past the reservation.
+    pub fn span(&self, off: u64, len: u64) -> Option<*mut u8> {
+        if len == 0 || self.reserved == 0 {
+            return None;
+        }
+        temen_mask::Window::new(self.reserved.trailing_zeros() as u8)
+            .span_checked(off, len)
+            .map(|off| self.base.wrapping_add(off as usize))
+    }
+}
+
+/// The compiled entry trampoline ABI: `(args, results, mem_base, fn_table_base, vmctx)`.
 type Entry = extern "C" fn(*const i64, *mut i64, *mut u8, *const c_void, *mut i64);
 
 /// Protection the PAL applies to a committed range of the window.
@@ -112,11 +140,6 @@ impl GuestWindow {
 
     pub(crate) fn base(&self) -> *mut u8 {
         self.base
-    }
-
-    /// The backed prefix's length (`[0, mapped)`).
-    pub(crate) fn mapped(&self) -> usize {
-        self.mapped
     }
 
     /// Re-enable read+write on the whole backed region `[0, mapped)`. The guest may have changed
@@ -481,113 +504,6 @@ impl GuestWindow {
         }
     }
 
-    /// Re-establish a captured page map on a freshly seeded window (DURABILITY.md §12.3): one
-    /// [`crate::WindowProt`] per [`crate::DURABLE_SNAPSHOT_PAGE`] of `init` from the window's start,
-    /// then each page of `tail` (#2427: those the window holds past `init`). In the first `mapped`
-    /// bytes `Rw` entries keep the default; past them (the reserved tail) every page listed is one the
-    /// window holds — grown, or protected to nothing with its contents kept (#1909) — so it is
-    /// committed and seeded with its bytes (#1834). A thawed guest then faults on a restored
-    /// `Ro`/`Unmapped` page exactly as the frozen one would — matching `temen-interp`'s
-    /// `restore_layout`. The root's thaw and a detached child's (#1733) both apply theirs here. `false`
-    /// when the OS refuses a commit or a protection (#2318): the thaw is refused then, as the window
-    /// cannot hold the page map it captured.
-    #[must_use]
-    pub(crate) fn apply_prots(
-        &self,
-        prots: &[crate::WindowProt],
-        mapped: u64,
-        init: &[u8],
-        tail: &[crate::TailPage],
-        held: core::ops::Range<u64>,
-    ) -> bool {
-        if self.mapped == 0 {
-            return true;
-        }
-        let page = crate::DURABLE_SNAPSHOT_PAGE as u64;
-        // #3137 — the held span, committed read-write in one run before its listed pages land on it.
-        let limit = (self.total - trailing_guard()) as u64;
-        let (lo, hi) = (held.start.max(mapped), held.end.min(limit));
-        if lo < hi {
-            let host = pal::page_size();
-            let start = (lo as usize / host) * host;
-            let end = round_up(hi as usize, host);
-            // SAFETY: `[start, end)` lies in the reservation below its guard page (clamped above).
-            if !unsafe { pal::commit_rw(self.base.add(start), end - start) } {
-                return false;
-            }
-        }
-        let head = prots.iter().enumerate().map(|(i, &p)| {
-            let off = i as u64 * page;
-            (off, p, init.get(off as usize..).unwrap_or(&[]))
-        });
-        let tail = tail
-            .iter()
-            .map(|t| (t.off, t.prot, t.bytes.as_deref().unwrap_or(&[])));
-        head.chain(tail)
-            .all(|(off, p, bytes)| self.apply_page(off, p, mapped, bytes))
-    }
-
-    /// [`Self::apply_prots`] for the one codec page at `off`, given its bytes (from its start; a
-    /// short or empty slice leaves the rest zero).
-    fn apply_page(&self, off: u64, p: crate::WindowProt, mapped: u64, bytes: &[u8]) -> bool {
-        let page = crate::DURABLE_SNAPSHOT_PAGE as u64;
-        // Everything but the trailing guard page, as `read_low` bounds it.
-        let limit = (self.total - trailing_guard()) as u64;
-        if off >= mapped {
-            if off + page > limit {
-                return true;
-            }
-            let host = pal::page_size();
-            let start = (off as usize / host) * host;
-            let end = round_up((off + page) as usize, host);
-            let n = bytes.len().min(page as usize);
-            // SAFETY: `[start, end)` lies in the reservation below its guard page (checked above);
-            // committed, it takes the `n` image bytes at its offset.
-            unsafe {
-                if !pal::commit_rw(self.base.add(start), end - start) {
-                    return false;
-                }
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(off as usize), n);
-            }
-        }
-        match p {
-            crate::WindowProt::Ro => self.protect(off, page, Prot::Ro),
-            crate::WindowProt::Unmapped => self.protect(off, page, Prot::None),
-            crate::WindowProt::Rw => true,
-        }
-    }
-
-    /// #2427 — read the host pages at byte offsets `offs`, ascending (the pages a window holds past
-    /// its declared size, [`crate::HeldTail`]), each run of consecutive ones committed read/write first
-    /// so the read cannot fault outside the guarded call: what a durable capture carries past the
-    /// window's prefix, read apart, never the span between them. A page whose bytes are all zero is
-    /// left out (its offset says it is held). `None`, nothing read, when the OS refuses a commit
-    /// (#2286).
-    pub(crate) fn read_pages(&self, offs: &[u64]) -> Option<Vec<(u64, Vec<u8>)>> {
-        let page = pal::page_size();
-        let limit = self.total - trailing_guard();
-        let offs: Vec<usize> = offs
-            .iter()
-            .map(|&off| off as usize)
-            .filter(|&off| off + page <= limit)
-            .collect();
-        for run in offs.chunk_by(|a, b| b - a == page) {
-            // SAFETY: the run lies in the reservation below its guard page (filtered above).
-            if !unsafe { pal::commit_rw(self.base.add(run[0]), run.len() * page) } {
-                return None;
-            }
-        }
-        let pages = offs.into_iter().filter_map(|off| {
-            // SAFETY: committed read/write above, so the read cannot fault.
-            let bytes = unsafe { std::slice::from_raw_parts(self.base.add(off), page) };
-            bytes
-                .iter()
-                .any(|&b| b != 0)
-                .then(|| (off as u64, bytes.to_vec()))
-        });
-        Some(pages.collect())
-    }
-
     /// #964/#1094: reserve `[0, guard)` inaccessible — the unconditional NULL guard: a NULL
     /// dereference faults into the guard handler (hardware enforcement at zero per-access cost),
     /// matching the interpreter oracle's `[0, guard)` `Unmapped` seeding.
@@ -604,68 +520,6 @@ impl GuestWindow {
         // The marked layout puts the args blob and stack above the guard, so a marked window is
         // always larger than it.
         self.protect(0, guard, Prot::None)
-    }
-
-    /// #1768 — a **private duplicate** of this window for a fork twin (the JIT's
-    /// `Mem::fork_private`): the same geometry, the bytes of every committed page, and the same
-    /// protection on every page. `prots` names each host page (by index) whose state is not the
-    /// default — the backed prefix defaults to read-write, the reserved tail to uncommitted — so it
-    /// lists every committed tail page and every read-only or inaccessible prefix page.
-    ///
-    /// An inaccessible page may still hold bytes (a `protect(none)` keeps them; only an `unmap`
-    /// zeroes), so each is read through a brief read-write window on `self` and put straight back:
-    /// the caller guarantees nothing runs on this window meanwhile (its only vCPU is unwound). Every
-    /// other page of `self` is left exactly as it was. `None`, `self` as it was, when the OS cannot
-    /// give the duplicate (#2305): no room for its reservation, a page it cannot commit or protect, or
-    /// an inaccessible page of `self` it cannot open for the read.
-    ///
-    /// # Safety
-    /// No guest code runs on `self` during the call, and `prots` indexes only pages inside its
-    /// reservation.
-    pub(crate) unsafe fn fork_copy(&self, prots: &BTreeMap<usize, Prot>) -> Option<GuestWindow> {
-        let twin = GuestWindow::try_new(self.mapped, self.total - trailing_guard())?;
-        if self.mapped == 0 {
-            return Some(twin);
-        }
-        let page = pal::page_size();
-        let prefix = round_up(self.mapped, page);
-        let at = |w: &GuestWindow, p: usize| w.base.add(p * page);
-        // Open the inaccessible pages (prefix and committed tail) for the read — every one, or none
-        // is read: a page still closed would fault the host.
-        let mut opened = Vec::new();
-        let open = prots
-            .iter()
-            .filter(|&(_, &prot)| prot == Prot::None)
-            .all(|(&p, _)| {
-                let ok = pal::protect(at(self, p), page, Prot::Rw);
-                opened.extend(ok.then_some(p));
-                ok
-            });
-        // The backed prefix in one copy; then each committed tail page, committed in the twin first.
-        let copied = open && {
-            std::ptr::copy_nonoverlapping(self.base, twin.base, prefix);
-            prots.range(prefix / page..).all(|(&p, _)| {
-                let ok = pal::commit_rw(at(&twin, p), page);
-                if ok {
-                    std::ptr::copy_nonoverlapping(at(self, p), at(&twin, p), page);
-                }
-                ok
-            })
-        };
-        // Put `self` back. Closing a page it opened only merges what the opening split, so the OS
-        // has no cause to refuse it.
-        for p in opened {
-            pal::protect(at(self, p), page, Prot::None);
-        }
-        // Give the twin the same protections: one it cannot take refuses the fork, as a twin that
-        // could write a page its page map forbids would be wrong.
-        let protected = || {
-            prots
-                .iter()
-                .filter(|&(_, &prot)| prot != Prot::Rw)
-                .all(|(&p, &prot)| pal::protect(at(&twin, p), page, prot))
-        };
-        (copied && protected()).then_some(twin)
     }
 
     /// The address range a fault must land in to be attributed to this window (the whole
@@ -694,54 +548,10 @@ pub(crate) fn fault_range_of(base: *mut u8, reserved: usize) -> (usize, usize) {
 impl Drop for GuestWindow {
     fn drop(&mut self) {
         if !self.base.is_null() {
-            // #3059 — the futex registry's entries for this window go with it, before its addresses
-            // can be anyone else's.
-            #[cfg(all(fiber_rt, not(loom)))]
-            crate::os_thread_rt::region_canon_forget_window(self.base as u64, self.total as u64);
             // SAFETY: releasing exactly the reservation we created.
             unsafe { pal::release(self.base, self.total) };
         }
     }
-}
-
-/// Run the JIT entry `code` under the guard. Returns `true` if a fault in the window's guarded
-/// range was caught and unwound (→ the caller reports `MemoryFault`).
-///
-/// # Safety
-/// `code` must be the finalized trampoline with the [`Entry`] signature, and the pointers must
-/// satisfy its contract (valid for the call, outliving it).
-pub(crate) unsafe fn run_guarded(
-    window: &GuestWindow,
-    code: *const u8,
-    args: *const i64,
-    results: *mut i64,
-    mem_base: *mut u8,
-    fn_table: *const c_void,
-    vmctx: *const crate::VmCtx,
-) -> bool {
-    pal::install_guard();
-    let (lo, hi) = window.fault_range();
-    run_guarded_range(code, args, results, mem_base, fn_table, vmctx, lo, hi)
-}
-
-/// #3020 — `call` a guarded entry. A fault's recovery jumps out of every fiber the entry resumed on
-/// this thread, past each resume's return: those are marked abandoned, so their table's end knows
-/// nothing is on them, and the fibers the call itself runs inside are left as they are.
-///
-/// It rests on one assumption: this thread's fiber runtime ([`crate::fiber_rt::current`]) is the
-/// same at the guard's entry and at its recovery. A scope inside the call that publishes another
-/// runtime (a spawned vCPU's, a child task's residency) runs under a guard of its own and restores
-/// the runtime on its way out, so a fault inside it is recovered, and its fibers marked, there.
-fn guarded(call: impl FnOnce() -> bool) -> bool {
-    // #3158 — no yield switches a stack out from under this call's recovery scope.
-    #[cfg(fiber_rt)]
-    let floor = crate::fiber_rt::raise_yield_floor();
-    let faulted = call();
-    #[cfg(fiber_rt)]
-    if faulted {
-        crate::fiber_rt::abandon_after_fault(floor.depth());
-    }
-    faulted
 }
 
 /// Install the guard on the calling (worker) thread. Idempotent; the handler is process-wide but its
@@ -753,11 +563,8 @@ pub(crate) fn install_guard() {
 /// The trap stack the guard handler captured at the most recent caught memory fault on this thread,
 /// read-and-cleared (§5 W3 trap-time backtrace): the faulting `pc` and the frame-pointer chain's raw
 /// return addresses (the handler walked them while the guest stack was intact). `None` if nothing
-/// was captured (no fault since the last take, or an arch the handler doesn't decode). The host
-/// symbolizes them via [`CompiledModule::trap_backtrace`].
-/// Returns `(faulting pc, return-address chain, fiber handle)` — the fiber handle is the guest fiber
-/// that was running when the trap fired (per-fiber attribution, §5 W3 / §23-D57), or `-1` for the root
-/// computation (no fiber).
+/// was captured (no fault since the last take, or an arch the handler doesn't decode).
+/// Returns `(faulting pc, return-address chain, fiber handle)`.
 pub(crate) fn take_trap_frame() -> Option<(usize, Vec<usize>, i64)> {
     pal::take_trap_frame()
 }
@@ -766,10 +573,7 @@ pub(crate) fn take_trap_frame() -> Option<(usize, Vec<usize>, i64)> {
 /// returning the return addresses it collected: `[0]` is this call's own return site, then one per
 /// frame the chain yielded before it ended or ran off a mapped page.
 ///
-/// Exposed for the `trap_walk` fuzz target, which gates the property the recovery exists for: the
-/// walk reads the **guest's** stack, so its input is whatever the guest chose to put there, and for
-/// *any* contents it must terminate, stay within the frame cap, and not take the host with it. Not a
-/// runtime entry point — in production the trap detectors call the capture directly.
+/// Exposed for the `trap_walk` fuzz target.
 ///
 /// # Safety
 /// Reads memory reachable from `fp` by the walk's own rules. A fault on any link is recovered, so an
@@ -787,53 +591,12 @@ pub unsafe fn walk_trap_frame_chain(fp: usize) -> Vec<usize> {
         .unwrap_or_default()
 }
 
-/// Run an `Entry`-shaped `code` with faults in `[lo, hi)` caught (detect-and-kill), for a window
-/// fault range obtained from [`GuestWindow::fault_range`]. Used to run a fiber resume on a worker (a
-/// guest memory fault inside the fiber unwinds back here — the fiber stack is abandoned, the domain is
-/// being killed) and by `CompiledModule::invoke_extra` to nest a recovery inside an in-flight run
-/// (re-entrant, like the §14 child path). Returns `true` if a guarded fault was caught.
-///
-/// # Safety
-/// `code` must honour the [`Entry`] ABI and its pointer args must be valid for the call.
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn run_guarded_range(
-    code: *const u8,
-    args: *const i64,
-    results: *mut i64,
-    mem_base: *mut u8,
-    fn_table: *const c_void,
-    vmctx: *const crate::VmCtx,
-    lo: usize,
-    hi: usize,
-) -> bool {
-    let f: Entry = std::mem::transmute(code);
-    // #2877 — the `setjmp` checkpoints this call takes die with it, however it ends (a fault skips
-    // every frame's exit), and a `longjmp` inside it cannot reach an enclosing call's.
-    #[cfg(setjmp_rt)]
-    let _checkpoints = crate::setjmp_rt::Scope::enter(vmctx);
-    // The entry ABI spells the context pointer as the trap cell it starts with (`VmCtx` field 0).
-    guarded(|| {
-        pal::run_guarded(
-            f,
-            args,
-            results,
-            mem_base,
-            fn_table,
-            vmctx as *mut i64,
-            lo,
-            hi,
-        )
-    })
-}
-
-/// Stage 1d (#3197): run a `kernel_engine` trampoline under the OS hardware guard (`pal::run_guarded`)
-/// without coupling to legacy `VmCtx`, `fiber_rt`, or `setjmp_rt`. Returns `true` if a hardware
-/// memory fault in `[lo, hi)` was caught and unwound (`Trap::MemoryFault`).
+/// Stage 1d (#3197): run a `kernel_engine` trampoline under the OS hardware guard (`pal::run_guarded`).
+/// Returns `true` if a hardware memory fault in `[lo, hi)` was caught and unwound (`Trap::MemoryFault`).
 ///
 /// # Safety
 /// `code` must have the `Entry` ABI (`(args, results, mem_base, fn_table, vmctx)`), and pointers
 /// must remain valid for the duration of the call.
-#[cfg(not(loom))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn run_guarded_kernel(
     window: &GuestWindow,
@@ -883,149 +646,6 @@ impl Drop for FaultRangeGuard {
             let _ = pal::swap_fault_range(lo, hi);
         }
     }
-}
-
-/// The trap code a caught guard fault reports.
-pub(crate) const FAULT_TRAP: i64 = TrapKind::MemoryFault as i64;
-
-/// #2534 — `mem.copy`/`mem.move` (D62) for compiled code: copy `len` bytes from window offset `src`
-/// to window offset `dst` of `vm`'s window, overlap-safe, as the interpreters' `Mem::mem_copy` does
-/// and in its order. Both spans are confined to the reservation first (temen-mask's `span_checked`,
-/// through [`crate::Window::span`]); then a demand-paged child's pages, the source's and then the
-/// destination's (#2164); then each span's first and last byte is read (ISSUES.md I21), which faults
-/// an overrun of the backed extent through the SIGSEGV guard before any byte is written, as a guest
-/// load would; then the copy. A fault is raised on `vm`, which sets this context's stop word, and
-/// the caller's check of it unwinds; so does an end a pager raised.
-///
-/// The window is `vm`'s, so the code hands the host no pointer: a backend bug can pass a wrong
-/// offset, which this confines, but never a wrong window.
-///
-/// # Safety
-/// `vm` is the calling context, called from inside the armed guest call, so a probe that faults
-/// unwinds the call; this frame holds nothing to drop.
-pub(crate) unsafe extern "C" fn mem_copy(vm: &crate::VmCtx, dst: u64, src: u64, len: u64) {
-    if len == 0 {
-        return;
-    }
-    let w = vm.window();
-    let (Some(s), Some(d)) = (w.span(src, len), w.span(dst, len)) else {
-        return fault(vm);
-    };
-    if w.pages != 0 && !(pages_admit(vm, src, len, false) && pages_admit(vm, dst, len, true)) {
-        return;
-    }
-    if !try_access(
-        w,
-        &mut Access::Copy {
-            dst: d,
-            src: s,
-            len: len as usize,
-        },
-    ) {
-        fault(vm);
-    }
-}
-
-/// #2534 — `mem.fill` (D62) for compiled code: set the `len` bytes at window offset `dst` of `vm`'s
-/// window to the low byte of `val`, confined, paged and probed as [`mem_copy`] does its destination.
-///
-/// # Safety
-/// As [`mem_copy`].
-pub(crate) unsafe extern "C" fn mem_fill(vm: &crate::VmCtx, dst: u64, val: u64, len: u64) {
-    if len == 0 {
-        return;
-    }
-    let w = vm.window();
-    let Some(d) = w.span(dst, len) else {
-        return fault(vm);
-    };
-    if w.pages != 0 && !pages_admit(vm, dst, len, true) {
-        return;
-    }
-    if !try_access(
-        w,
-        &mut Access::Fill {
-            dst: d,
-            val: val as u8,
-            len: len as usize,
-        },
-    ) {
-        fault(vm);
-    }
-}
-
-/// #2877 — store `val` into the 8 guest bytes at window offset `at` of `vm`'s window, for a host
-/// function in place of a guest store: confined and paged as [`mem_copy`] does its destination, and
-/// run through [`try_access`], so it faults exactly where a guest store would (the null guard, an
-/// unbacked or read-only page) and the fault is the guest's, not the host's (#2996). `false` when it
-/// did not complete, with the `MemoryFault` raised (or the domain stopped by its pager). The `setjmp`
-/// runtime writes a `jmp_buf`'s token through it.
-///
-/// # Safety
-/// As [`mem_copy`].
-#[cfg(setjmp_rt)]
-pub(crate) unsafe fn guest_store_u64(vm: &crate::VmCtx, at: u64, val: u64) -> bool {
-    let w = vm.window();
-    let Some(d) = w.span(at, 8) else {
-        fault(vm);
-        return false;
-    };
-    if w.pages != 0 && !pages_admit(vm, at, 8, true) {
-        return false;
-    }
-    let bytes = val.to_ne_bytes();
-    let ok = try_access(
-        w,
-        &mut Access::Copy {
-            dst: d,
-            src: bytes.as_ptr(),
-            len: 8,
-        },
-    );
-    if !ok {
-        fault(vm);
-    }
-    ok
-}
-
-/// #2877 — the 8 guest bytes at window offset `at` of `vm`'s window, read for a host function in
-/// place of a guest load, as [`guest_store_u64`] writes them. `None` when the guest may not read
-/// them, with the `MemoryFault` raised (or the domain stopped by its pager). The `setjmp` runtime
-/// reads a `jmp_buf`'s token through it.
-///
-/// # Safety
-/// As [`mem_copy`].
-#[cfg(setjmp_rt)]
-pub(crate) unsafe fn guest_load_u64(vm: &crate::VmCtx, at: u64) -> Option<u64> {
-    let w = vm.window();
-    let Some(s) = w.span(at, 8) else {
-        fault(vm);
-        return None;
-    };
-    if w.pages != 0 && !pages_admit(vm, at, 8, false) {
-        return None;
-    }
-    let mut bytes = [0u8; 8];
-    if !try_access(
-        w,
-        &mut Access::Copy {
-            dst: bytes.as_mut_ptr(),
-            src: s,
-            len: 8,
-        },
-    ) {
-        fault(vm);
-        return None;
-    }
-    Some(u64::from_ne_bytes(bytes))
-}
-
-/// A bulk op's span past the reservation: the `MemoryFault` a guest access there is. Out of line, so
-/// the helpers' common path stays a leaf that tail-calls the C runtime.
-#[cold]
-#[inline(never)]
-fn fault(vm: &crate::VmCtx) {
-    vm.raise(FAULT_TRAP);
 }
 
 /// I21 — read the first and last byte of the `len ≥ 1` bytes at `p`, so a span past the backed
@@ -1142,43 +762,6 @@ pub(crate) const FAULT_STRICT: bool = cfg!(debug_assertions);
 #[no_mangle]
 extern "C" fn temen_fault_strict() -> i32 {
     FAULT_STRICT as i32
-}
-
-/// #2164 — whether a demand-paged child may read (or, when `write`, write) the `len` bytes at window
-/// offset `off`, which lie in the reservation: what its access table admits, or what its pager
-/// supplies when asked through the miss thunk, as a guest access's miss is. `false` once the domain
-/// has ended (the refusal's `MemoryFault`, the end the pager raised, or another vCPU's end), with
-/// this context stopped too, so the caller's check of its stop word unwinds rather than run on past
-/// a skipped write. An unpaged window admits everything; the hardware decides. Out of line: only a
-/// paged child reaches it.
-#[cold]
-#[inline(never)]
-unsafe fn pages_admit(vm: &crate::VmCtx, off: u64, len: u64, write: bool) -> bool {
-    let w = vm.window();
-    let Some(miss) = w.page_miss.filter(|_| w.pages != 0) else {
-        return true;
-    };
-    #[cfg(fiber_rt)]
-    {
-        let need = if write {
-            temen_ir::PAGE_WRITE
-        } else {
-            temen_ir::PAGE_READ
-        };
-        if crate::table_admits(vm.pages, w.pages, off, len, need) {
-            return true;
-        }
-    }
-    let flags = if write { crate::PAGE_MISS_WRITE } else { 0 };
-    miss(vm, off, len, flags);
-    match vm.ended() {
-        None => true,
-        Some(end) => {
-            // The first end stands; this only copies it into this context's stop word.
-            vm.raise(end);
-            false
-        }
-    }
 }
 
 /// The host page size — the §14 demand-paging granularity (what one fault supplies), and a fork
@@ -2369,20 +1952,20 @@ mod tests {
         win: &GuestWindow,
         f: extern "C" fn(*const i64, *mut i64, *mut u8, *const c_void, *mut i64),
     ) -> bool {
-        let vm = crate::VmCtx::new(crate::InstanceAddrs::NONE, crate::Window::NONE);
+        let mut trap = 0i64;
         // #2996 — these probes stand in for emitted code, so the handler takes their faults as the
         // guest's only once their code is in the table, as emitted code's is.
         let _code = crate::code_ranges::test_code(f as usize);
         // SAFETY: `f` honours the Entry ABI; `mem_base` is this window's base.
         unsafe {
-            run_guarded(
+            run_guarded_kernel(
                 win,
                 f as *const u8,
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 win.base(),
                 std::ptr::null(),
-                &vm,
+                &mut trap,
             )
         }
     }
@@ -2700,7 +2283,7 @@ mod tests {
     /// read-only data writable and its NULL guard open. In a forked child that fills its own mapping
     /// table, then frees just enough for the window itself: the window alone is granted (checked);
     /// its read-only page and its NULL guard each need a split the table has no room for.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(loom)))]
     #[test]
     fn a_run_whose_window_cannot_be_seeded_ends_with_thread_fault() {
         const WRONG_RAN: i32 = 1;
@@ -2721,7 +2304,7 @@ mod tests {
             cm.run(&[], None, None).expect("run").0,
             crate::JitOutcome::Returned(vec![7])
         );
-        let (mapped, reserved) = (cm.win_mapped, cm.win_reserved);
+        let (mapped, reserved) = cm.window_sizes();
         // SAFETY: the child runs only the code below, allocating nothing once the table is full, and
         // leaves with `_exit`.
         match unsafe { libc::fork() } {
@@ -2771,8 +2354,6 @@ mod tests {
     #[test]
     fn window_operations_report_a_refusal_at_the_mapping_limit() {
         const WRONG_PROTECT: i32 = 1;
-        const WRONG_THAW_TAIL: i32 = 4;
-        const WRONG_THAW_RO: i32 = 8;
         const WRONG_RESTORE: i32 = 16;
         const WRONG_READ: i32 = 32;
         let page = pal::page_size();
@@ -2786,13 +2367,6 @@ mod tests {
         let open = GuestWindow::try_new(16 * page, 64 * page).expect("window");
         let closed = GuestWindow::try_new(16 * page, 64 * page).expect("window");
         assert!(closed.protect(0, at(16), Prot::None));
-        // A thaw's page maps, built now: a page the guest grew in the tail; a read-only prefix page.
-        let snap = crate::DURABLE_SNAPSHOT_PAGE;
-        let mut grown = vec![crate::WindowProt::Unmapped; 20 * page / snap + 1];
-        grown[..16 * page / snap].fill(crate::WindowProt::Rw);
-        grown[20 * page / snap] = crate::WindowProt::Rw;
-        let mut ro = vec![crate::WindowProt::Rw; 2 * page / snap + 1];
-        ro[2 * page / snap] = crate::WindowProt::Ro;
         // SAFETY: the child runs only the code below, allocating nothing once the table is full, and
         // leaves with `_exit`.
         match unsafe { libc::fork() } {
@@ -2803,19 +2377,9 @@ mod tests {
                 // SAFETY: the forked child's own table.
                 unsafe { fill_mapping_table(max, 0) };
                 let mut wrong = 0;
-                // A read-only data page inside the read-write prefix splits it. (A NULL guard is the
-                // same `protect` at the window's start, where it may merge with the mapping below
-                // instead of splitting, so it can succeed here.)
+                // A read-only data page inside the read-write prefix splits it.
                 if open.protect(at(2), at(1), Prot::Ro) {
                     wrong |= WRONG_PROTECT;
-                }
-                // A thaw commits the tail page the guest grew inside the inaccessible tail, and
-                // protects a read-only page inside the prefix.
-                if open.apply_prots(&grown, at(16), &[], &[], 0..0) {
-                    wrong |= WRONG_THAW_TAIL;
-                }
-                if open.apply_prots(&ro, at(16), &[], &[], 0..0) {
-                    wrong |= WRONG_THAW_RO;
                 }
                 // Re-opening the closed prefix for a snapshot, or committing past it for one, splits
                 // the mapping it shares with the tail.
@@ -2841,8 +2405,6 @@ mod tests {
                 let wrong = libc::WEXITSTATUS(status);
                 let names = [
                     (WRONG_PROTECT, "protect"),
-                    (WRONG_THAW_TAIL, "apply_prots (a grown tail page)"),
-                    (WRONG_THAW_RO, "apply_prots (a read-only page)"),
                     (WRONG_RESTORE, "restore_rw"),
                     (WRONG_READ, "read_low"),
                 ];
@@ -2860,7 +2422,6 @@ mod tests {
         // Away from the limit, each one applies.
         assert!(open.protect(at(2), at(1), Prot::Ro));
         assert!(open.seed_null_guard(at(1)));
-        assert!(open.apply_prots(&grown, at(16), &[], &[], 0..0));
         assert!(closed.restore_rw());
         assert_eq!(closed.read_low(20 * page).map(|b| b.len()), Some(20 * page));
     }
@@ -3162,13 +2723,13 @@ mod moved_scope_tests {
             fib: s.fib,
             state: None,
         };
-        let faulted = run_guarded_range(
-            resume_once as *const u8,
+        let faulted = pal::run_guarded(
+            resume_once,
             &mut c as *mut ResumeCall as *const i64,
             std::ptr::null_mut(),
             s.mem,
             std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
             s.lo,
             s.hi,
         );
@@ -3224,13 +2785,13 @@ mod moved_scope_tests {
             let yp: *const Yielder = y;
             // SAFETY: an Entry-shaped body over this window's range.
             unsafe {
-                run_guarded_range(
-                    park_inside as *const u8,
+                pal::run_guarded(
+                    park_inside,
                     &yp as *const *const Yielder as *const i64,
                     std::ptr::null_mut(),
                     mem as *mut u8,
                     std::ptr::null(),
-                    std::ptr::null(),
+                    std::ptr::null_mut(),
                     lo,
                     hi,
                 )

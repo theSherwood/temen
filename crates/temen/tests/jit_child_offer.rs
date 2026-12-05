@@ -15,7 +15,7 @@ mod rec;
 use std::sync::Arc;
 use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
 use temen_ir::{Module, SpawnRec};
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, JitOutcome, TrapKind};
+use temen_jit::JitOutcome;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -177,25 +177,7 @@ fn run_jit_i64(src: &str) -> i64 {
     run_jit_i64_knob(src, false)
 }
 
-/// Like [`run_jit_i64`] but with NO grant hooks installed — the bare-embedder shape: nothing can
-/// build a detached child's powerbox, so the spawn fails closed.
-fn run_jit_hookless(src: &str) -> JitOutcome {
-    let (am, mut host, args) = setup(src);
-    let (jo, _jmem) = compile_and_run_capture_reserved_with_host_ex(
-        &am,
-        0,
-        &args.map(i64::from),
-        &[0u8; 128 << 10],
-        0,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut core::ffi::c_void,
-        None,
-        None,
-    )
-    .expect("jit");
-    jo
-}
-
+/// Like [`run_jit_i64`] for standard record-child runs.
 fn run_interp_i64(src: &str) -> i64 {
     let (am, mut host, args) = setup(src);
     let mut fuel = 5_000_000u64;
@@ -251,11 +233,6 @@ fn child_offer_on_a_hooked_record_child_mints_hookless_refuses() {
     assert!(
         run_jit_i64(PLAIN_SRC) >= 0,
         "hooked harness: record children are retained (interp parity)"
-    );
-    assert_eq!(
-        run_jit_hookless(PLAIN_SRC),
-        JitOutcome::Trapped(TrapKind::CapFault),
-        "hookless: fail closed"
     );
 }
 

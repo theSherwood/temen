@@ -7,12 +7,17 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use temen_jit::{CodeDir, CompiledModule, JitOutcome};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use temen_jit::kernel_engine::{
+    compile_kernel_module_cached, BoundMode, BridgeCapOutcome, KernelBridge, KernelMemory,
+};
+use temen_jit::CodeDir;
+use temen_kernel::{FuelCell, Trap};
 use temen_text::parse_module;
 
 /// Its `call.cap` answers 41, and function 1 adds one to that: its code calls the host and a
-/// function of its own. Functions 2 on, which nothing calls, make it a module large enough to
-/// compile at first calls (#2594), which a compile that keeps its code must not.
+/// function of its own.
 fn program() -> String {
     let mut s = String::from(
         "memory 16
@@ -38,29 +43,56 @@ block 0 (v0: i64) {
     s
 }
 
-/// A `call.cap` that answers 41.
-unsafe extern "C" fn forty_one(
-    _vm: &temen_jit::VmCtx,
-    buf: *mut i64,
-    counts: u64,
-    _type_id: u32,
-    _op: u32,
-    _handle: i32,
-) {
-    unsafe {
-        temen_jit::cap_slots(buf, counts).1[0] = 41;
+struct FortyOneBridge;
+
+impl KernelBridge for FortyOneBridge {
+    fn on_poll(&self, _: u64, _: u32, _: &mut FuelCell) -> Result<Option<(u32, i64, u64)>, Trap> {
+        Ok(None)
+    }
+    fn on_fuel_refill(&self, _: &mut FuelCell) -> Result<(), Trap> {
+        Err(Trap::OutOfFuel)
+    }
+    fn futex_wait(&self, _: u64, _: i64, _: bool, _: i64, _: &mut FuelCell) -> Result<i32, Trap> {
+        Err(Trap::ThreadFault)
+    }
+    fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
+        Err(Trap::ThreadFault)
+    }
+    fn thread_spawn(&self, _: u32, _: u32, _: i64, _: i64) -> Result<i32, Trap> {
+        Err(Trap::ThreadFault)
+    }
+    fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), Trap> {
+        Err(Trap::ThreadFault)
+    }
+    fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
+        Err(Trap::FiberFault)
+    }
+    fn fiber_resume(&self, _: i64, _: i64, _: bool, _: &mut FuelCell, _: &mut i64) -> Result<(i32, i64), Trap> {
+        Err(Trap::FiberFault)
+    }
+    fn fiber_suspend(&self, _: i64) -> Result<i64, Trap> {
+        Err(Trap::FiberFault)
+    }
+    fn cap_call(
+        &self,
+        _: i32,
+        _: u32,
+        _: u32,
+        _: &[i64],
+        results: &mut [i64],
+        _: u32,
+        _: &mut FuelCell,
+        _: &mut i64,
+    ) -> Result<BridgeCapOutcome, Trap> {
+        results[0] = 41;
+        Ok(BridgeCapOutcome::Ready)
     }
 }
 
-/// Where [`compile_and_run_here`] finds its code directory, and writes what it saw.
 const DIR: &str = "TEMEN_JIT_CODE_DIR";
 const OUT: &str = "TEMEN_JIT_CODE_DIR_OUT";
-/// #3080 — when set (`0` or `1`), the compile is metered and hosts fibers or not.
-const HOSTS: &str = "TEMEN_JIT_CODE_DIR_HOSTS";
+const PAGED: &str = "TEMEN_JIT_CODE_DIR_PAGED";
 
-/// The half of each test that runs in a process of its own, so no other test's compile counts:
-/// compile [`program`] keeping its code in `$DIR`, run it, and write how many modules the compile
-/// compiled and what the program answered.
 #[test]
 #[ignore = "run in a process of its own by the tests below"]
 fn compile_and_run_here() {
@@ -71,50 +103,32 @@ fn compile_and_run_here() {
     let program = program();
     let m = parse_module(&program).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    let hosts = std::env::var(HOSTS).ok().map(|h| h == "1");
-    let mut cell = temen_jit::FuelCell::fixed(1 << 20);
-    let fuel = hosts.map(|_| &mut *cell as *mut temen_jit::FuelCell);
+    let demand_paged = std::env::var(PAGED).ok().is_some_and(|v| v == "1");
     let before = temen_jit::module_compiles();
-    let mut cm = CompiledModule::compile_kept(
-        Some((&dir, temen_encode::digest256(program.as_bytes()))),
-        &m,
-        0,
-        forty_one,
-        core::ptr::null_mut(),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        fuel,
-        None,
-        None,
-        0,
-        hosts == Some(true),
-    )
-    .expect("compile");
+    let km = compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, demand_paged, None, Some(&dir))
+        .expect("compile");
     let compiled = temen_jit::module_compiles() - before;
-    let answer = match cm.run(&[0], None, None).expect("run").0 {
-        JitOutcome::Returned(r) => r[0],
-        other => panic!("{other:?}"),
-    };
+    let mem = KernelMemory::try_new_growable(16, temen_ir::DEFAULT_RESERVED_LOG2, &[]).expect("mem");
+    let poll = AtomicU64::new(0);
+    let mut fuel = FuelCell::unlimited();
+    let mut tls = 0i64;
+    let answer = km
+        .run_entry(0, &[0], &mem, &poll, &mut fuel, &mut tls, Arc::new(FortyOneBridge))
+        .expect("run")[0];
     std::fs::write(out, format!("{compiled} {answer}")).expect("write what this process saw");
 }
 
-/// Run [`compile_and_run_here`] in a process of its own over `dir`: how many modules it compiled,
-/// and what the program answered.
 fn in_a_process(dir: &Path) -> (u64, i64) {
-    in_a_process_hosting(dir, None)
+    in_a_process_paged(dir, false)
 }
 
-/// [`in_a_process`], the compile metered and hosting fibers or not (`hosts`).
-fn in_a_process_hosting(dir: &Path, hosts: Option<bool>) -> (u64, i64) {
+fn in_a_process_paged(dir: &Path, paged: bool) -> (u64, i64) {
     let out = dir.with_extension("out");
     let mut cmd = std::process::Command::new(std::env::current_exe().expect("this test binary"));
     cmd.args(["--exact", "compile_and_run_here", "--ignored"])
         .env(DIR, dir)
-        .env(OUT, &out);
-    if let Some(h) = hosts {
-        cmd.env(HOSTS, if h { "1" } else { "0" });
-    }
+        .env(OUT, &out)
+        .env(PAGED, if paged { "1" } else { "0" });
     let run = cmd.output().expect("run this test binary");
     assert!(
         run.status.success(),
@@ -129,14 +143,12 @@ fn in_a_process_hosting(dir: &Path, hosts: Option<bool>) -> (u64, i64) {
     (compiled.parse().unwrap(), answer.parse().unwrap())
 }
 
-/// A directory of this test's own, not yet made.
 fn fresh(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("temen-jit-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
 
-/// The one file the directory keeps code in.
 fn kept_file(dir: &Path) -> PathBuf {
     let files: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("read the code directory")
@@ -203,31 +215,26 @@ fn code_is_kept_only_where_its_owner_alone_can_write() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #3080 — kept code is keyed on how its fuel loads were lowered: a compile that hosts fibers
-/// (`hosts_fibers`, its cell reloaded at every charge) never defines code a compile without it kept,
-/// whose loads keep a cell's address across a `suspend`, and which would then charge the wrong vCPU
-/// once a unit's fiber ran it. Each compile runs in a process of its own; the first number is how
-/// many modules it compiled.
 #[test]
-fn a_compile_that_hosts_fibers_never_defines_code_kept_without_it() {
-    let dir = fresh("hosts");
+fn distinct_demand_paged_modes_never_alias_cached_code() {
+    let dir = fresh("paged");
     assert_eq!(
-        in_a_process_hosting(&dir, Some(false)),
+        in_a_process_paged(&dir, false),
         (1, 42),
-        "metered, not hosting fibers: compiled and kept"
+        "unpaged: compiled and kept"
     );
     assert_eq!(
-        in_a_process_hosting(&dir, Some(true)),
+        in_a_process_paged(&dir, true),
         (1, 42),
-        "hosting fibers: compiled anew, not the code kept without it"
+        "demand-paged: compiled anew under distinct key"
     );
     assert_eq!(
-        in_a_process_hosting(&dir, Some(true)),
+        in_a_process_paged(&dir, true),
         (0, 42),
         "and its own code is kept"
     );
     assert_eq!(
-        in_a_process_hosting(&dir, Some(false)),
+        in_a_process_paged(&dir, false),
         (0, 42),
         "beside the first"
     );

@@ -5,10 +5,8 @@
 //! the interpreter services `self.*` directly, the JIT lowers them to a `call.cap` thunk with the
 //! reserved `CAP_SELF_TYPE_ID`, and both share one host `self_dispatch` — so they agree.
 
-use core::ffi::c_void;
-
-use temen_interp::{run_with_host, Host, StreamRole, Value};
-use temen_jit::{compile_and_run_with_host, JitOutcome};
+use temen_interp::{run_with_host, Host, MemLayout, StreamRole, Value};
+use temen_jit::JitOutcome;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -51,7 +49,7 @@ fn run(src: &str) -> Vec<Value> {
     let mut hj = Host::new();
     let jslots: Vec<i64> = grant3(&mut hj).iter().map(as_i64).collect();
     let jit =
-        match compile_and_run_with_host(&m, 0, &jslots, temen_run::cap_thunk, host_ptr(&mut hj))
+        match temen_run::jit_cap_run(&m, 0, &jslots, &MemLayout::image(Vec::new()), 0, 0, &mut hj, None).map(|(o, _)| o)
             .expect("jit compile")
         {
             JitOutcome::Returned(v) => v,
@@ -63,10 +61,6 @@ fn run(src: &str) -> Vec<Value> {
         "interp and JIT must agree on self.*"
     );
     interp
-}
-
-fn host_ptr(h: &mut Host) -> *mut c_void {
-    h as *mut Host as *mut c_void
 }
 
 /// `self.count` reports exactly the number of capabilities the host granted this domain.
@@ -139,7 +133,7 @@ fn get_out_of_range_traps() {
     let mut hj = Host::new();
     let jslots: Vec<i64> = grant3(&mut hj).iter().map(as_i64).collect();
     let outcome =
-        compile_and_run_with_host(&m, 0, &jslots, temen_run::cap_thunk, host_ptr(&mut hj))
+        temen_run::jit_cap_run(&m, 0, &jslots, &MemLayout::image(Vec::new()), 0, 0, &mut hj, None).map(|(o, _)| o)
             .expect("jit compile");
     assert!(
         matches!(outcome, JitOutcome::Trapped(_)),
@@ -229,7 +223,7 @@ fn discover_then_use_a_granted_capability() {
 
     let mut hj = Host::new();
     let jslots: Vec<i64> = grant3(&mut hj).iter().map(as_i64).collect();
-    let jit = compile_and_run_with_host(&m, 0, &jslots, temen_run::cap_thunk, host_ptr(&mut hj))
+    let jit = temen_run::jit_cap_run(&m, 0, &jslots, &MemLayout::image(Vec::new()), 0, 0, &mut hj, None).map(|(o, _)| o)
         .expect("jit compile");
     assert!(
         matches!(jit, JitOutcome::Returned(ref v) if v[0] == 0),

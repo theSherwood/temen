@@ -16,12 +16,11 @@
 
 #![cfg(target_os = "linux")]
 
-use core::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use temen_interp::{
     run_capture_reserved_with_host, ForkedProc, Host, HostProc, HostProcGrant, ProcHandler, Value,
 };
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, GrantChildHooks, JitOutcome};
+use temen_jit::JitOutcome;
 
 // The child: its `Instantiator` arrives as `v0` (unused). It seeds the name `"fs"` (`0x7366`
 // little-endian = 'f','s') into its own window, resolves it, and calls the granted `HOST_PROC` counter
@@ -208,12 +207,6 @@ fn parse_child(src: &str) -> temen_ir::Module {
     m
 }
 
-/// The production [`GrantChildHooks`] table (temen-run's child build/bind/release/mint/thunk/serve) as the
-/// granted-spawn suites install it on the JIT — the same table `temen/tests/c_shell_exec.rs` uses.
-fn grant_hooks(host: *mut temen_interp::Host) -> GrantChildHooks {
-    temen_run::production_grant_hooks(temen_run::CapCtx::Raw(host))
-}
-
 /// Build a host granting `inst`/`child`/`fs` by name over a fresh counter; returns `(host, counter)`.
 fn granted_host(child: &temen_ir::Module) -> (Host, Arc<Mutex<i64>>) {
     let counter = Arc::new(Mutex::new(0i64));
@@ -244,19 +237,18 @@ fn run_interp(m: &temen_ir::Module, entry: u32, sp: i64, child: &temen_ir::Modul
     (out, cval)
 }
 
-/// JIT (given the module resolver + named-grant hooks the spawn needs): returns `(result, counter)`.
+/// JIT (through `temen_run::jit_cap_run`): returns `(result, counter)`.
 fn run_jit(m: &temen_ir::Module, entry: u32, sp: i64, child: &temen_ir::Module) -> (i64, i64) {
     let (mut host, counter) = granted_host(child);
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jo, _) = temen_run::jit_cap_run(
         m,
         entry,
         &[sp],
-        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
         0,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(grant_hooks(&mut host as *mut Host)),
+        0,
+        &mut host,
+        None,
     )
     .expect("jit run");
     let out = match jo {

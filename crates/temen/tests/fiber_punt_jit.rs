@@ -64,12 +64,15 @@ fn pin_three(m: &temen_ir::Module, mk_host: &dyn Fn() -> (Host, i32), want: i64,
     // Cranelift JIT — the F3 fiber path through `cap_thunk`.
     let (mut hj, hjh) = mk_host();
     let comps_j = hj.completions();
-    let jo = temen_jit::compile_and_run_with_host(
+    let (jo, _) = temen_run::jit_cap_run(
         m,
         0,
         &[hjh as i64],
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut core::ffi::c_void,
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
     )
     .expect("jit compiles");
     let jv = match jo {

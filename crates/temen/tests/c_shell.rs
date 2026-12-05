@@ -17,20 +17,15 @@
 //! asserting they agree on the captured stdout — a cross-backend differential.
 #![cfg(unix)]
 
-#[path = "support/grant_hooks.rs"]
-mod grant_hooks_mod;
 #[path = "support/repo_root.rs"]
 mod repo_root_mod;
-use grant_hooks_mod::grant_hooks;
 
 use repo_root_mod::repo_root;
 
 use std::process::Command;
 
-use core::ffi::c_void;
 use temen_interp::{bytecode, run_capture_reserved_with_host, Host, StreamRole, Trap};
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, JitOutcome};
-use temen_run::cap_thunk;
+use temen_jit::JitOutcome;
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
@@ -276,16 +271,15 @@ fn run_shell_ex(
         ),
     };
     // JIT — given the module resolver + named-grant hooks op 17 needs.
-    let (jout, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jout, _) = temen_run::jit_cap_run(
         &m,
         0,
         &[],
-        &init,
+        &temen_interp::MemLayout::image(init.clone()),
         0,
-        cap_thunk,
-        &mut jh as *mut Host as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(grant_hooks(&mut jh as *mut Host)),
+        0,
+        &mut jh,
+        None,
     )
     .expect("jit compiles");
     assert!(

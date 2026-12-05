@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use temen_interp::{bytecode, source_loc, Inspector, IrPc, Stop, Trap, Value, VarValue};
 use temen_ir::{Module, DEFAULT_RESERVED_LOG2};
-use temen_jit::{CompiledModule, INERT_CAP_THUNK};
+use temen_jit::CompiledModule;
 use temen_text::parse_module;
 
 /// The stop pc of a bytecode-engine (`ScheduledDebugRun`) stop, `None` once finished — for the
@@ -60,21 +60,7 @@ fn lines_of(m: &Module, pcs: &[IrPc]) -> Vec<u32> {
 
 fn compile_jit(m: &Module) -> CompiledModule {
     temen_verify::verify_module(m).expect("verify");
-    CompiledModule::compile(
-        m,
-        0,
-        INERT_CAP_THUNK,
-        core::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None, // fuel
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compiles")
+    CompiledModule::compile_with_reserved(m, 0, DEFAULT_RESERVED_LOG2).expect("jit compiles")
 }
 
 /// The set of source lines the JIT's finalized machine-address map attributes to function 0.

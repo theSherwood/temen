@@ -81,25 +81,13 @@
 //! `--reps 5` (best-of, to stabilise the comparison); plain/`--csv` use one pass for speed.
 
 mod threads;
-// #2958's kernel-route probe (`--kernel-spike`).
-mod kernel_spike;
-mod kernel_spike_ir;
 
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::hint::black_box;
 use std::time::Instant;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use temen_interp::Value;
-use temen_jit::{
-    compile_and_run, compile_and_run_with_host, compile_and_run_with_host_fast, JitOutcome,
-};
-
-/// `--fast-cap`: drive `HostCall` kernels through the §9/D45 devirtualized fast path
-/// ([`compile_and_run_with_host_fast`] + [`bench_fast_resolver`]) instead of the generic thunk, to
-/// measure the register-to-register win.
-static FAST_CAP: AtomicBool = AtomicBool::new(false);
+use temen_jit::{compile_and_run, JitOutcome};
 use wasmtime::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
 
 /// Wasmtime store state: the host-call buffer benchmark **caches the exported `Memory`** here
@@ -1265,119 +1253,156 @@ fn interp_call(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -> i64 {
 /// window (the §7 zero-copy path). It does the least work that still forces the call, so the
 /// timing isolates the boundary-crossing cost rather than the work.
 ///
-/// # Safety
-/// Honours the [`temen_jit::CapThunk`] contract: `buf` holds the call's slots, and for op 1 the
-/// kernel passes in-window constants so `[ptr, ptr+len) ⊆ window`.
-unsafe extern "C" fn bench_thunk(
-    vm: &temen_jit::VmCtx,
-    buf: *mut i64,
-    counts: u64,
-    type_id: u32,
-    op: u32,
-    _handle: i32,
-) {
-    let (a, results) = temen_jit::cap_slots(buf, counts);
-    let n_args = a.len();
-    let mem_base = vm.window().base;
-    // A transpiled kernel dispatches as `call.import` (IMPORTS.md phase 3): the thunk sees the
-    // `CAP_IMPORT_TYPE_ID` sentinel with the manifest slot as `op`. Each `HostCall` kernel imports
-    // exactly one op and the two bench ops have distinct arities, so pick by arity there; the
-    // hand-written IR's inline `call.cap 0 <op>` still selects by `op` directly.
-    let op = if type_id == temen_ir::CAP_IMPORT_TYPE_ID {
-        if n_args == 2 {
-            1
+struct BenchBridge {
+    mem: std::sync::Arc<temen_jit::kernel_engine::KernelMemory>,
+}
+
+impl temen_jit::kernel_engine::KernelBridge for BenchBridge {
+    fn on_poll(
+        &self,
+        _bits: u64,
+        _upcall_depth: u32,
+        _fuel: &mut temen_kernel::FuelCell,
+    ) -> Result<Option<(u32, i64, u64)>, temen_kernel::Trap> {
+        Ok(None)
+    }
+
+    fn on_fuel_refill(&self, _fuel: &mut temen_kernel::FuelCell) -> Result<(), temen_kernel::Trap> {
+        Err(temen_kernel::Trap::OutOfFuel)
+    }
+
+    fn futex_wait(
+        &self,
+        _addr: u64,
+        _expected: i64,
+        _is64: bool,
+        _timeout_ns: i64,
+        _fuel: &mut temen_kernel::FuelCell,
+    ) -> Result<i32, temen_kernel::Trap> {
+        Err(temen_kernel::Trap::CapFault)
+    }
+
+    fn futex_notify(&self, _addr: u64, _count: u32) -> Result<i32, temen_kernel::Trap> {
+        Err(temen_kernel::Trap::CapFault)
+    }
+
+    fn thread_spawn(
+        &self,
+        _func_idx: u32,
+        _flags: u32,
+        _arg0: i64,
+        _arg1: i64,
+    ) -> Result<i32, temen_kernel::Trap> {
+        Err(temen_kernel::Trap::CapFault)
+    }
+
+    fn thread_join(
+        &self,
+        _handle: i32,
+        _fuel: &mut temen_kernel::FuelCell,
+    ) -> Result<(i64, i64), temen_kernel::Trap> {
+        Err(temen_kernel::Trap::CapFault)
+    }
+
+    fn fiber_new(&self, _func_idx: u32, _arg0: i64) -> Result<i64, temen_kernel::Trap> {
+        Err(temen_kernel::Trap::FiberFault)
+    }
+
+    fn fiber_resume(
+        &self,
+        _handle: i64,
+        _val: i64,
+        _block: bool,
+        _fuel: &mut temen_kernel::FuelCell,
+        _carrier_tls: &mut i64,
+    ) -> Result<(i32, i64), temen_kernel::Trap> {
+        Err(temen_kernel::Trap::FiberFault)
+    }
+
+    fn fiber_suspend(&self, _val: i64) -> Result<i64, temen_kernel::Trap> {
+        Err(temen_kernel::Trap::FiberFault)
+    }
+
+    fn cap_call(
+        &self,
+        _handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        results: &mut [i64],
+        _upcall_depth: u32,
+        _fuel: &mut temen_kernel::FuelCell,
+        _carrier_tls: &mut i64,
+    ) -> Result<temen_jit::kernel_engine::BridgeCapOutcome, temen_kernel::Trap> {
+        let op = if type_id == temen_ir::CAP_IMPORT_TYPE_ID {
+            if args.len() == 2 {
+                1
+            } else {
+                0
+            }
         } else {
-            0
+            op
+        };
+        let r: i64 = match op {
+            1 => {
+                let (ptr, len) = (args[0] as usize, args[1] as usize);
+                // SAFETY: `HostCall` benchmark passes in-window `(ptr, len)` inside `self.mem`.
+                let buf = unsafe { std::slice::from_raw_parts(self.mem.base().add(ptr), len) };
+                buf.iter().map(|&b| b as i64).sum()
+            }
+            _ => args[0].wrapping_add(1),
+        };
+        if let Some(out) = results.first_mut() {
+            *out = r;
         }
-    } else {
-        op
-    };
-    let r: i64 = match op {
-        // op 1: sum the borrow buffer in place (no copy) — the §7 zero-copy I/O path.
-        1 => {
-            let (ptr, len) = (a[0] as usize, a[1] as usize);
-            let buf = std::slice::from_raw_parts(mem_base.add(ptr), len);
-            buf.iter().map(|&b| b as i64).sum()
-        }
-        // op 0: scalar round-trip.
-        _ => a[0].wrapping_add(1),
-    };
-    if let Some(out) = results.first_mut() {
-        *out = r;
+        Ok(temen_jit::kernel_engine::BridgeCapOutcome::Ready)
     }
 }
 
-/// The §9/D45 **devirtualized** counterparts of [`bench_thunk`]'s ops: register-to-register host fns
-/// the JIT calls directly when `--fast-cap` is set. `op 0` (`x -> x+1`) and `op 1` (sum a `(ptr,len)`
-/// borrow buffer) — identical results to the generic thunk, but no stack marshalling / runtime
-/// dispatch. The ABI matches [`temen_jit::FastCapResolver`]: `(vm, handle, args…)`.
-unsafe extern "C" fn fast_op0(_vm: &temen_jit::VmCtx, _handle: i32, a0: i64) -> i64 {
-    a0.wrapping_add(1)
-}
-unsafe extern "C" fn fast_op1(vm: &temen_jit::VmCtx, _handle: i32, ptr: i64, len: i64) -> i64 {
-    let mem_base = vm.window().base;
-    let buf = std::slice::from_raw_parts(mem_base.add(ptr as usize), len as usize);
-    buf.iter().map(|&b| b as i64).sum()
-}
-unsafe extern "C" fn bench_fast_resolver(
-    type_id: u32,
-    op: u32,
-    n_args: u32,
-    n_res: u32,
-) -> *const c_void {
-    // A `call.import` dispatch carries the `CAP_IMPORT_TYPE_ID` sentinel with the manifest slot as
-    // `op` (phase 3); the bench ops have distinct arities, so select by arity there. Only claim an
-    // op when the IR arity matches the specialized fn's (else the generic path).
-    let op = if type_id == temen_ir::CAP_IMPORT_TYPE_ID {
-        if n_args == 2 {
-            1
-        } else {
-            0
-        }
-    } else {
-        op
-    };
-    match (op, n_args, n_res) {
-        (0, 1, 1) => fast_op0 as *const c_void, // x -> x+1
-        (1, 2, 1) => fast_op1 as *const c_void, // sum a (ptr,len) buffer
-        _ => std::ptr::null(),
-    }
-}
-
-/// Like [`temen_call`] but drives the call.cap trampoline ([`bench_thunk`]) — for `HostCall`
-/// kernels. The context pointer is unused (the thunk is stateless), so it is null. With `--fast-cap`
-/// the call instead takes the §9/D45 devirtualized fast path via [`bench_fast_resolver`].
+/// Like [`temen_call`] but drives the kernel `call.cap` bridge ([`BenchBridge`]) — for `HostCall`
+/// kernels.
 fn temen_call_host(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -> i64 {
+    use std::sync::{atomic::AtomicU64, Arc};
+    use temen_jit::kernel_engine::{compile_kernel_module, BoundMode, KernelMemory};
     let mut args: Vec<i64> = lead.to_vec();
     args.push(n);
-    let out = if FAST_CAP.load(Ordering::Relaxed) {
-        compile_and_run_with_host_fast(
-            m,
-            entry,
-            &args,
-            bench_thunk,
-            std::ptr::null_mut(),
-            bench_fast_resolver,
-            None,
-        )
-    } else {
-        compile_and_run_with_host(m, entry, &args, bench_thunk, std::ptr::null_mut())
-    };
-    match out {
-        Ok(JitOutcome::Returned(s)) => s[0],
-        other => panic!("temen jit (host-call) produced {other:?}"),
+    let cm = Arc::new(
+        compile_kernel_module(m, BoundMode::DynamicVmCtx).expect("bench kernel compile"),
+    );
+    let mem_log2 = cm.memory_size_log2.unwrap_or(0);
+    let mem = Arc::new(
+        KernelMemory::try_new_growable(mem_log2, 0, &cm.initial_data).expect("bench kernel mem"),
+    );
+    let poll = AtomicU64::new(0);
+    let mut fuel = temen_kernel::FuelCell::unlimited();
+    let bridge: Arc<dyn temen_jit::kernel_engine::KernelBridge> = Arc::new(BenchBridge {
+        mem: Arc::clone(&mem),
+    });
+    let mut tls = 0i64;
+    match cm.run_entry(entry, &args, &mem, &poll, &mut fuel, &mut tls, bridge) {
+        Ok(s) => s[0],
+        Err(t) => panic!("temen jit (host-call) trapped {t:?}"),
     }
 }
 
-/// [`temen_call_host`] through the real capability path (#2319): `temen_run::cap_thunk` over a
+/// [`temen_call_host`] through the real capability path (#2319): `temen_run::jit_cap_run` over a
 /// fresh [`dispatch_host`], whose host procedure's handle the kernel takes first (`lead`).
 fn temen_call_dispatch(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -> i64 {
     let (mut host, handle) = dispatch_host();
     assert_eq!(lead, [handle as i64], "a fresh host's first grant");
-    let ctx = &mut host as *mut temen_interp::Host as *mut c_void;
-    match compile_and_run_with_host(m, entry, &[handle as i64, n], temen_run::cap_thunk, ctx) {
-        Ok(JitOutcome::Returned(s)) => s[0],
-        other => panic!("temen jit (dispatch) produced {other:?}"),
+    match temen_run::jit_cap_run(
+        m,
+        entry,
+        &[handle as i64, n],
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut host,
+        None,
+    ) {
+        Ok((JitOutcome::Returned(s), _)) => s[0],
+        Ok((other, _)) => panic!("temen jit (dispatch) produced {other:?}"),
+        Err(e) => panic!("temen jit (dispatch) errored {e:?}"),
     }
 }
 
@@ -2687,7 +2712,7 @@ fn print_csv(results: &[(Resolved, Raw)]) {
 fn main() {
     // #2779 — `.cargo/config.toml` aligns every function to 64 bytes, but cargo drops it when
     // `RUSTFLAGS` is set. A build without it leaves these two aligned only by chance (1 in 16).
-    let at = [bench_thunk as *const (), measure as *const ()];
+    let at = [temen_call_host as *const (), measure as *const ()];
     if at.iter().any(|&f| f as usize % 64 != 0) {
         eprintln!(
             "warning: built without .cargo/config.toml's function alignment (is RUSTFLAGS set?): \
@@ -2705,7 +2730,6 @@ fn main() {
     let optimize = args.iter().any(|a| a == "--optimize");
     // `--fast-cap`: route HostCall kernels through the §9/D45 devirtualized fast path (vs the generic
     // thunk) so the two can be compared head-to-head.
-    FAST_CAP.store(args.iter().any(|a| a == "--fast-cap"), Ordering::Relaxed);
     let save = flag_value(&args, "--save-baseline");
     let check = flag_value(&args, "--check");
     let tol = flag_value(&args, "--tol")
@@ -2732,11 +2756,6 @@ fn main() {
 
     // `--threads`: the concurrency comparison (Temen native thread.spawn vs Wasmtime+wasi-threads on the
     // same bytes) instead of the per-kernel compute table.
-    // `--kernel-spike`: #2958's probe, today's JIT threads against the kernel route.
-    if args.iter().any(|a| a == "--kernel-spike") {
-        kernel_spike::run(if reps > 1 { reps as usize } else { 7 });
-        return;
-    }
     if args.iter().any(|a| a == "--threads") {
         threads::run(&engine, if reps > 1 { reps as usize } else { 5 });
         return;

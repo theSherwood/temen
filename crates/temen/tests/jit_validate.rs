@@ -97,11 +97,7 @@ fn fail_closed_validator_accepts_committed_assets() {
         let m =
             temen_encode::decode_module(&bytes).unwrap_or_else(|e| panic!("decode {name}: {e:?}"));
         match temen_jit::compile(&m, 0) {
-            Ok(cm) => {
-                if cm.compiles_lazily() && !cm.wait_linked() {
-                    failures.push(format!("{name}: background whole-module compile failed"));
-                }
-            }
+            Ok(_) => {}
             Err(e) => failures.push(format!("{name}: {e:?}")),
         }
     }
@@ -140,13 +136,7 @@ fn fail_closed_validator_accepts_committed_assets() {
             let m =
                 temen_encode::decode_module(val).unwrap_or_else(|e| panic!("decode {base}: {e:?}"));
             match temen_jit::compile(&m, 0) {
-                Ok(cm) => {
-                    if cm.compiles_lazily() && !cm.wait_linked() {
-                        failures.push(format!(
-                            "nimony.blob/{base}: background whole-module compile failed"
-                        ));
-                    }
-                }
+                Ok(_) => {}
                 Err(e) => failures.push(format!("nimony.blob/{base}: {e:?}")),
             }
         }

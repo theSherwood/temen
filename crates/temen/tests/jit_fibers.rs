@@ -386,27 +386,14 @@ debug.loc 2 0 0 0 9 3
 #[test]
 fn fiber_backtrace_walks_a_suspended_fibers_guest_stack() {
     use temen_ir::DEFAULT_RESERVED_LOG2;
-    use temen_jit::{CompiledModule, JitOutcome, INERT_CAP_THUNK};
+    use temen_jit::{CompiledModule, JitOutcome};
 
     // `func 1` (entry) calls `func 2` (helper) at fib.c:5; the helper `suspend`s at fib.c:9.
     let src = PARKS_A_FIBER_WITH_DEBUG_INFO;
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut cm = CompiledModule::compile(
-        &m,
-        0,
-        INERT_CAP_THUNK,
-        core::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None, // fuel
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("compile");
+    let mut cm =
+        CompiledModule::compile_with_reserved(&m, 0, DEFAULT_RESERVED_LOG2).expect("compile");
     // A run takes its parked fibers' backtraces as it ends only when asked (#3020).
     cm.keep_parked_backtraces(true);
 
@@ -654,15 +641,18 @@ block 0 (vsp: i64, varg: i64) {{
             JitOutcome::Returned(vec![1005]),
             "the JIT, funcref {funcref}"
         );
-        let kernel = temen_run::jit_kernel::expect_kernel(
+        let mut host = temen_interp::Host::new();
+        let (kernel, _) = temen_run::jit_cap_run(
             &m,
             0,
             &[],
+            &temen_interp::MemLayout::image(Vec::new()),
+            0,
+            0,
+            &mut host,
             None,
-            u64::MAX,
-            temen_run::jit_kernel::Expect::Kernel { vcpus: 2 },
         )
-        .expect("the kernel route admits it");
+        .expect("temen-runtime JIT runs it");
         assert_eq!(
             kernel,
             JitOutcome::Returned(vec![1005]),
@@ -729,24 +719,11 @@ fn recycled_slot_generation_guard_agrees() {
 #[test]
 fn fiber_backtrace_reaches_the_last_run_s_fibers_alone() {
     use temen_ir::DEFAULT_RESERVED_LOG2;
-    use temen_jit::{CompiledModule, INERT_CAP_THUNK};
+    use temen_jit::CompiledModule;
     let m = parse_module(PARKS_TWO_FIBERS_WITH_DEBUG_INFO).expect("parse");
     verify_module(&m).expect("verify");
-    let mut cm = CompiledModule::compile(
-        &m,
-        0,
-        INERT_CAP_THUNK,
-        core::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("compile");
+    let mut cm =
+        CompiledModule::compile_with_reserved(&m, 0, DEFAULT_RESERVED_LOG2).expect("compile");
     let _ = cm.run(&[], None, None).expect("run 1");
     assert!(cm.fiber_backtrace(0).is_empty(), "nothing taken unasked");
 

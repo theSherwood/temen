@@ -525,7 +525,7 @@ fn run(
     let clk = h.grant_clock();
     // Granted second, so its handle is [`INSTANTIATOR`]: what [`DETACHED_THREAD`] detaches through.
     assert_eq!(h.grant_instantiator(), INSTANTIATOR);
-    if let (Engine::Interp | Engine::Bytecode, Some(r)) = (engine, seed) {
+    if let Some(r) = seed {
         h.admit_thaw(
             inst,
             temen_interp::Residue {
@@ -560,7 +560,7 @@ fn run(
             };
             (one_i64(r), window, residue)
         }
-        Engine::Jit => jit::run(inst, win, &mut h, clk, seed)?,
+        Engine::Jit => jit::run(inst, win, &mut h, clk)?,
     };
     Some(Ran {
         result,
@@ -577,55 +577,22 @@ fn run(
 ))]
 mod jit {
     use super::*;
-    use std::sync::Mutex;
-    use temen_jit::{compile_and_run_durable, DurableRun, JitError, JitOutcome};
-    use temen_run::CapCtx;
+    use temen_interp::MemLayout;
+    use temen_jit::{JitError, JitOutcome};
 
     pub type Out = (Result<i64, String>, Vec<u8>, Residue);
 
-    pub fn run(
-        inst: &Module,
-        win: &[u8],
-        h: &mut Host,
-        clk: i32,
-        seed: Option<&Residue>,
-    ) -> Option<Out> {
-        let seed = match seed {
-            Some(r) => temen_ir::thaw::validate(
-                inst,
-                false,
-                0,
-                temen_ir::thaw::RawResidue {
-                    vcpus: r.vcpus.clone(),
-                    fibers: r.fibers.clone(),
-                    root_sp: r.root_sp,
-                    children: r.children.clone(),
-                    ..Default::default()
-                },
-                Default::default(),
-            )
-            .expect("a residue a run made"),
-            None => temen_jit::JitThaw::default(),
-        };
-        // The guests spawn vCPUs that `call.cap` from their own OS threads: the host goes behind the
-        // serialized thunk's lock for the run, and comes back after (#1166).
-        let hm = Mutex::new(std::mem::take(h));
-        let cc = CapCtx::Locked(&hm);
-        let run = compile_and_run_durable(
+    pub fn run(inst: &Module, win: &[u8], h: &mut Host, clk: i32) -> Option<Out> {
+        let (out, layout) = match temen_run::jit_cap_run(
             inst,
             0,
             &[clk as i64],
-            win,
+            &MemLayout::image(win.to_vec()),
             SIZE_LOG2,
-            cc.thunk(),
-            cc.ptr(),
-            DurableRun {
-                seed,
-                ..Default::default()
-            },
-        );
-        *h = hm.into_inner().unwrap_or_else(|e| e.into_inner());
-        let (out, window, residue) = match run {
+            0,
+            h,
+            None,
+        ) {
             Ok(t) => t,
             Err(JitError::Unsupported(_)) => return None,
             Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return None,
@@ -636,12 +603,12 @@ mod jit {
             other => Err(format!("{other:?}")),
         };
         let residue = Residue {
-            vcpus: residue.vcpus.clone(),
-            fibers: residue.fibers.clone(),
-            root_sp: residue.root_sp,
-            children: residue.children,
+            vcpus: h.frozen_vcpus().to_vec(),
+            fibers: h.frozen_fibers().to_vec(),
+            root_sp: h.frozen_root_sp(),
+            children: h.child_generations().to_vec(),
         };
-        Some((result, window, residue))
+        Some((result, layout.bytes().to_vec(), residue))
     }
 }
 

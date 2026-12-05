@@ -17,13 +17,9 @@ use temen_durable::{
     transform_module_assume_confined, STATE_NORMAL, STATE_UNWINDING,
 };
 use temen_interp::put_results;
-use temen_interp::{Host, HostProcGrant, ProcHandler};
+use temen_interp::{FrozenFiber, FrozenVCpu, Host, HostProcGrant, MemLayout, ProcHandler};
 use temen_ir::{Memory, Module};
-use temen_jit::{
-    compile_and_run_durable, DurableRun, FreezeController, FrozenFiber, FrozenVCpu, JitError,
-    JitOutcome, TrapKind,
-};
-use temen_run::CapCtx;
+use temen_jit::{FreezeController, JitError, JitOutcome, TrapKind};
 use temen_snapshot::{freeze as codec_freeze, restore as codec_restore};
 
 /// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
@@ -99,9 +95,6 @@ fn concurrent_freeze_from(inst: &Module, from: FreezeFrom) -> Option<FreezeOutco
     let freeze = FreezeController::new();
     let at_signal = matches!(from, FreezeFrom::Signal).then(|| Arc::clone(&freeze));
     let mut host = Host::new();
-    // Declare durability on the *Host* (the JIT signals it to its own runtime via `set_durable_env`,
-    // but the shared `cap_dispatch_slots` reads `Host::is_durable` — e.g. the §12.8 4A.7 `Blocking`
-    // fail-closed gate). The interpreter durable path already requires this; the JIT path now matches.
     host.set_durable(true);
     host.clock_ns = 42;
     let clk = host.grant_clock();
@@ -135,35 +128,29 @@ fn concurrent_freeze_from(inst: &Module, from: FreezeFrom) -> Option<FreezeOutco
         })
     });
 
-    // Concurrent children `call.cap` from their own OS threads: the serialized thunk (#1166).
-    let host = Mutex::new(host);
-    let cc = CapCtx::Locked(&host);
-    let res = compile_and_run_durable(
+    let res = temen_run::jit_cap_run(
         inst,
         0,
         &[clk as i64, hf as i64],
-        &init_durable_window(WINDOW, TEST_ARENA),
+        &MemLayout::image(init_durable_window(WINDOW, TEST_ARENA)),
         SIZE_LOG2,
-        cc.thunk(),
-        cc.ptr(),
-        DurableRun {
-            seed: jit_thaw(
-                inst,
-                temen_ir::thaw::RawResidue {
-                    root_sp: Some(TEST_ARENA.frame_base(0)),
-                    ..Default::default()
-                },
-            ),
-            freeze: Some(freeze),
-            ..Default::default()
-        },
+        0,
+        &mut host,
+        Some(freeze),
     );
     over.store(true, Ordering::SeqCst);
     if let Some(c) = controller {
         c.join().unwrap();
     }
     match res {
-        Ok((o, s, r)) => Some((o, s, r.fibers, r.vcpus, r.root_sp.unwrap_or(0), r.children)),
+        Ok((o, layout)) => Some((
+            o,
+            layout.bytes().to_vec(),
+            host.frozen_fibers().to_vec(),
+            host.frozen_vcpus().to_vec(),
+            host.frozen_root_sp().unwrap_or(0),
+            host.child_generations().to_vec(),
+        )),
         Err(JitError::Unsupported(_)) => None,
         Err(JitError::Backend(msg)) if msg.contains("Allocation error") => None,
         Err(e) => panic!("concurrent freeze failed: {e:?}"),
@@ -181,6 +168,7 @@ fn thaw(
     let mut twin = snap.to_vec();
     begin_thaw(&mut twin, TEST_ARENA, 0);
     let mut thost = Host::new();
+    thost.set_durable(true);
     thost.clock_ns = 99;
     let tclk = thost.grant_clock();
     // The host fn is granted (handle order preserved) but never called on the thaw path.
@@ -190,33 +178,31 @@ fn thaw(
         })),
         temen_interp::CapState::Stateless,
     ));
-    // Concurrent children `call.cap` from their own OS threads: the serialized thunk (#1166).
-    let thost = Mutex::new(thost);
-    let cc = CapCtx::Locked(&thost);
-    let (tout, tfinal, ..) = compile_and_run_durable(
+    thost
+        .admit_thaw(
+            inst,
+            temen_interp::Residue {
+                fibers: fibers.to_vec(),
+                vcpus: vcpus.to_vec(),
+                root_sp: Some(root_sp),
+                children: children.to_vec(),
+                ..Default::default()
+            },
+            temen_interp::Serve::default(),
+        )
+        .expect("a residue a run made");
+    let (tout, layout) = temen_run::jit_cap_run(
         inst,
         0,
         &[tclk as i64, 0],
-        &twin,
+        &MemLayout::image(twin),
         SIZE_LOG2,
-        cc.thunk(),
-        cc.ptr(),
-        DurableRun {
-            seed: jit_thaw(
-                inst,
-                temen_ir::thaw::RawResidue {
-                    fibers: fibers.to_vec(),
-                    vcpus: vcpus.to_vec(),
-                    root_sp: Some(root_sp),
-                    children: children.to_vec(),
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
+        0,
+        &mut thost,
+        None,
     )
     .expect("concurrent thaw");
-    (tout, tfinal)
+    (tout, layout.bytes().to_vec())
 }
 
 // Root (v0 = clock, v1 = host-fn): stash the clock for the children, spawn two children as concurrent
@@ -749,32 +735,20 @@ block 0 (v0: i64, v1: i64) {
 fn nested_concurrent_spawn_returns_grandchild_value() {
     let inst = instrument(SRC_NESTED);
     let mut host = Host::new();
+    host.set_durable(true);
     host.clock_ns = 42;
     let _clk = host.grant_clock();
     // A controller is required by the entry but never triggered — this is a pure NORMAL nested spawn.
     let freeze = FreezeController::new();
-    // Concurrent children `call.cap` from their own OS threads: the serialized thunk (#1166).
-    let host = Mutex::new(host);
-    let cc = CapCtx::Locked(&host);
-    let res = compile_and_run_durable(
+    let res = temen_run::jit_cap_run(
         &inst,
         0,
         &[0],
-        &init_durable_window(WINDOW, TEST_ARENA),
+        &MemLayout::image(init_durable_window(WINDOW, TEST_ARENA)),
         SIZE_LOG2,
-        cc.thunk(),
-        cc.ptr(),
-        DurableRun {
-            seed: jit_thaw(
-                &inst,
-                temen_ir::thaw::RawResidue {
-                    root_sp: Some(TEST_ARENA.frame_base(0)),
-                    ..Default::default()
-                },
-            ),
-            freeze: Some(freeze),
-            ..Default::default()
-        },
+        0,
+        &mut host,
+        Some(freeze),
     );
     match res {
         Ok((out, ..)) => assert!(
@@ -1212,6 +1186,7 @@ block 0 (v0: i64, v1: i64) {
 /// detection directly.
 fn run_mv_fresh(inst: &Module) -> (JitOutcome, Vec<u8>) {
     let mut host = Host::new();
+    host.set_durable(true);
     host.clock_ns = 42;
     let clk = host.grant_clock();
     let _ = host.grant_host_proc(HostProcGrant::new(
@@ -1220,30 +1195,18 @@ fn run_mv_fresh(inst: &Module) -> (JitOutcome, Vec<u8>) {
         })),
         temen_interp::CapState::Stateless,
     ));
-    // Concurrent children `call.cap` from their own OS threads: the serialized thunk (#1166).
-    let host = Mutex::new(host);
-    let cc = CapCtx::Locked(&host);
-    let (out, win, ..) = compile_and_run_durable(
+    let (out, layout) = temen_run::jit_cap_run(
         inst,
         0,
         &[clk as i64, 0],
-        &init_durable_window(WINDOW, TEST_ARENA),
+        &MemLayout::image(init_durable_window(WINDOW, TEST_ARENA)),
         SIZE_LOG2,
-        cc.thunk(),
-        cc.ptr(),
-        DurableRun {
-            seed: jit_thaw(
-                inst,
-                temen_ir::thaw::RawResidue {
-                    root_sp: Some(TEST_ARENA.frame_base(0)),
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
+        0,
+        &mut host,
+        None,
     )
     .expect("fresh concurrent mv run");
-    (out, win)
+    (out, layout.bytes().to_vec())
 }
 
 #[test]
@@ -1675,7 +1638,6 @@ block 0 (v0: i64, v1: i64) {
 /// so it always lands (#1748).
 #[test]
 fn a_reused_compile_runs_then_freezes_then_thaws() {
-    use temen_jit::CompiledModule;
     let inst = instrument(SRC_UNJOINED_DONE);
     const ORACLE: i64 = K;
 
@@ -1695,95 +1657,108 @@ fn a_reused_compile_runs_then_freezes_then_thaws() {
         })),
         temen_interp::CapState::Stateless,
     ));
-    let host = Mutex::new(host);
-    let cc = CapCtx::Locked(&host);
-    let mut cm = match CompiledModule::compile(
-        &inst,
-        0,
-        cc.thunk(),
-        cc.ptr(),
-        SIZE_LOG2,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        false,
-    ) {
-        Ok(cm) => cm,
-        Err(JitError::Unsupported(_)) => return,
-        Err(e) => panic!("compile: {e:?}"),
-    };
+    let cache = temen_run::JitCodeCache::new();
     let args = [clk as i64, hf as i64];
 
     // Run 1: uninterrupted. Its child completes on its own OS thread, unjoined.
-    cm.set_freeze_controller(None);
-    cm.set_durable(temen_jit::JitThaw::default())
-        .expect("no residue");
-    let (out, win) = cm
-        .run(
-            &args,
-            Some(&init_durable_window(WINDOW, TEST_ARENA)),
-            Some(WINDOW),
-        )
-        .expect("run 1");
+    let (out, win_layout) = match temen_run::jit_cap_run_opts(
+        &inst,
+        0,
+        &args,
+        &MemLayout::image(init_durable_window(WINDOW, TEST_ARENA)),
+        &mut host,
+        temen_run::JitCapOpts {
+            reserved_log2: SIZE_LOG2,
+            code_cache: Some(cache.clone()),
+            ..Default::default()
+        },
+    ) {
+        Ok(t) => t,
+        Err(JitError::Unsupported(_)) => return,
+        Err(e) => panic!("run 1: {e:?}"),
+    };
+    let win = win_layout.bytes();
     assert!(matches!(out, JitOutcome::Returned(_)), "run 1: {out:?}");
-    assert_eq!(le_i64(&win, OFF_ROOT), ORACLE, "run 1's result");
-    assert!(
-        cm.take_durable_residue().vcpus.is_empty(),
-        "run 1 froze nothing"
-    );
+    assert_eq!(le_i64(win, OFF_ROOT), ORACLE, "run 1's result");
+    assert!(host.frozen_vcpus().is_empty(), "run 1 froze nothing");
 
-    // Run 2: frozen at the root's signal; durable still, as run 1's `set_durable` left the module,
-    // with nothing to seed.
+    // Run 2: frozen at the root's signal, reusing the same cached compile.
     let fc = FreezeController::new();
     *armed.lock().unwrap() = Some(Arc::clone(&fc));
-    cm.set_freeze_controller(Some(fc));
-    let (_, snap) = cm
-        .run(
-            &args,
-            Some(&init_durable_window(WINDOW, TEST_ARENA)),
-            Some(WINDOW),
-        )
-        .expect("run 2");
+    let (_, snap_layout) = temen_run::jit_cap_run_opts(
+        &inst,
+        0,
+        &args,
+        &MemLayout::image(init_durable_window(WINDOW, TEST_ARENA)),
+        &mut host,
+        temen_run::JitCapOpts {
+            reserved_log2: SIZE_LOG2,
+            freeze: Some(fc),
+            code_cache: Some(cache.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("run 2");
     *armed.lock().unwrap() = None;
+    let snap = snap_layout.bytes().to_vec();
     assert_eq!(
         read_state(&snap, TEST_ARENA),
         STATE_UNWINDING,
         "run 2 froze"
     );
-    let residue = cm.take_durable_residue();
+    let vcpus = host.frozen_vcpus().to_vec();
     assert_eq!(
-        residue.vcpus.len(),
+        vcpus.len(),
         1,
-        "run 2's residue holds its own child alone: {:?}",
-        residue.vcpus
+        "run 2's residue holds its own child alone: {vcpus:?}"
     );
     assert_eq!(
-        residue.vcpus[0].completed_result,
+        vcpus[0].completed_result,
         Some(1007),
         "its child completed before the freeze"
     );
 
-    // Run 3: the thaw, on the same compile.
+    // Run 3: the thaw, on the same cached compile.
     let mut twin = snap;
     begin_thaw(&mut twin, TEST_ARENA, 0);
-    cm.set_freeze_controller(None);
-    cm.set_durable(jit_thaw(&inst, residue.into_raw()))
-        .expect("a residue a run made");
-    let (out, fin) = cm.run(&args, Some(&twin), Some(WINDOW)).expect("thaw");
+    host.admit_thaw(
+        &inst,
+        temen_interp::Residue {
+            fibers: host.frozen_fibers().to_vec(),
+            vcpus,
+            root_sp: host.frozen_root_sp(),
+            children: host.child_generations().to_vec(),
+            ..Default::default()
+        },
+        temen_interp::Serve::default(),
+    )
+    .expect("a residue a run made");
+    let (out, fin_layout) = temen_run::jit_cap_run_opts(
+        &inst,
+        0,
+        &args,
+        &MemLayout::image(twin),
+        &mut host,
+        temen_run::JitCapOpts {
+            reserved_log2: SIZE_LOG2,
+            code_cache: Some(cache.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("thaw");
+    let fin = fin_layout.bytes();
     assert!(matches!(out, JitOutcome::Returned(_)), "thaw: {out:?}");
     assert_eq!(
-        read_state(&fin, TEST_ARENA),
+        read_state(fin, TEST_ARENA),
         STATE_NORMAL,
         "thaw back to NORMAL"
     );
     assert_eq!(
-        le_i64(&fin, OFF_ROOT),
+        le_i64(fin, OFF_ROOT),
         ORACLE,
         "the thaw reproduces the result"
     );
+    assert_eq!(cache.compiled(), 1, "all three runs shared one compile");
 }
 
 /// #2953 — the root spawns a child and returns at once, joining nothing.
@@ -1802,39 +1777,6 @@ block 0 (v0: i64, v1: i64) {
 }
 "#;
 
-/// A budget node that counts the vCPUs charged to it.
-#[derive(Default)]
-struct CountsVcpus(std::sync::atomic::AtomicI64);
-
-impl temen_jit::BudgetNode for CountsVcpus {
-    fn draw(&self) -> Option<u64> {
-        Some(u64::MAX)
-    }
-    fn give_back(&self, _unspent: u64) {}
-    fn take_exact(&self, _n: u64) -> Option<bool> {
-        Some(true)
-    }
-    fn room(&self) -> i64 {
-        i64::MAX
-    }
-    fn charge_vcpu(&self) -> bool {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        true
-    }
-    fn rebuild_vcpu(&self) -> bool {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        true
-    }
-    fn vcpu_ended(&self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-    fn charge_fiber(&self) -> bool {
-        true
-    }
-    fn force_fiber(&self) {}
-    fn fiber_ended(&self) {}
-}
-
 /// #2953 — a durable run armed to freeze defers every spawn while its trigger has not fired, and
 /// runs a deferred child only at the freeze or before a park. A run whose root spawns and returns
 /// before either ends with its child unrun, as the oracle discards a finished run's queued vCPU; what
@@ -1842,47 +1784,33 @@ impl temen_jit::BudgetNode for CountsVcpus {
 /// ends, so the next run of the compile starts as a fresh compile's does.
 #[test]
 fn an_armed_run_s_unrun_deferred_spawn_gives_back_what_it_took() {
-    use temen_jit::CompiledModule;
     let inst = instrument(SRC_SPAWN_AND_RETURN);
-    let node = Arc::new(CountsVcpus::default());
+    let cache = temen_run::JitCodeCache::new();
     let mut host = Host::new();
-    let mut cm = match CompiledModule::compile(
-        &inst,
-        0,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut std::ffi::c_void,
-        SIZE_LOG2,
-        None,
-        None,
-        None,
-        None,
-        Some(node.clone()),
-        0,
-        false,
-    ) {
-        Ok(cm) => cm,
-        Err(JitError::Unsupported(_)) => return,
-        Err(e) => panic!("compile: {e:?}"),
-    };
+    host.set_durable(true);
+    // Room for exactly one child vCPU: if run N leaked its unrun child's charge, run N+1 would
+    // fail to spawn and trap ThreadFault.
+    host.set_grant(i64::MAX, i64::MAX, 1, i64::MAX);
     for run in 1..=3 {
         let mut win = init_durable_window(WINDOW, TEST_ARENA);
         arm_freeze_after(&mut win, TEST_ARENA, 1_000_000);
-        cm.set_durable(temen_jit::JitThaw::default())
-            .expect("no residue");
-        let (out, _) = cm.run(&[], Some(&win), Some(WINDOW)).expect("armed run");
-        assert_eq!(out, JitOutcome::Returned(vec![7]), "run {run}");
-        assert_eq!(
-            node.0.load(Ordering::SeqCst),
+        let (out, _) = match temen_run::jit_cap_run_opts(
+            &inst,
             0,
-            "run {run}'s unrun child still holds its vCPU charge"
-        );
+            &[],
+            &MemLayout::image(win),
+            &mut host,
+            temen_run::JitCapOpts {
+                reserved_log2: SIZE_LOG2,
+                code_cache: Some(cache.clone()),
+                ..Default::default()
+            },
+        ) {
+            Ok(t) => t,
+            Err(JitError::Unsupported(_)) => return,
+            Err(e) => panic!("armed run {run}: {e:?}"),
+        };
+        assert_eq!(out, JitOutcome::Returned(vec![7]), "run {run}");
     }
-}
-
-/// #3034 — a JIT thaw seed: `raw`, admitted against `m` by the one thaw pass.
-fn jit_thaw(
-    m: &temen_ir::Module,
-    raw: temen_ir::thaw::RawResidue<temen_jit::JitDetached, ()>,
-) -> temen_jit::JitThaw {
-    temen_ir::thaw::validate(m, false, 0, raw, Default::default()).expect("a residue a run made")
+    assert_eq!(cache.compiled(), 1, "all three runs shared one compile");
 }

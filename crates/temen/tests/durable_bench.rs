@@ -98,16 +98,17 @@ fn durable_overhead_probe() {
             let clk = h.grant_clock();
             let slots = [clk as i64];
             let win = init_durable_window(WINDOW, TEST_ARENA);
-            let r = temen_jit::compile_and_run_capture_reserved_with_host(
+            let r = temen_run::jit_cap_run(
                 &inst,
                 0,
                 &slots,
-                &win,
+                &temen_interp::MemLayout::image(win),
                 SIZE_LOG2,
-                temen_run::cap_thunk,
-                &mut h as *mut Host as *mut core::ffi::c_void,
+                0,
+                &mut h,
+                None,
             );
-            std::hint::black_box(r.unwrap());
+            std::hint::black_box(r.unwrap().0);
         });
 
         // interp freeze (UNWINDING) + thaw (REWINDING) round-trip.

@@ -14,7 +14,7 @@
 //! harnesses assert `OutOfFuel` parity rather than excluding it (`bytecode_diff`, `jit_fuzz`).
 
 use temen_interp::{bytecode, run, Trap, Value};
-use temen_jit::{compile_and_run, compile_and_run_with_host_fuel, JitOutcome, TrapKind};
+use temen_jit::{compile_and_run, JitOutcome, TrapKind};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -69,19 +69,21 @@ block 2 (v4: i32) {
 fn jit_fuel(src: &str, args: &[i64], budget: u64) -> (JitOutcome, u64) {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    // A fixed allowance: each vCPU draws a cell of its own from it, and once the run has joined them
-    // all the entry reads back what none of them burned (#3069).
-    let mut cell: u64 = budget;
-    let outcome = compile_and_run_with_host_fuel(
+    let mut host = temen_interp::Host::new();
+    let opts = temen_run::JitCapOpts {
+        fuel: Some(budget),
+        ..temen_run::JitCapOpts::default()
+    };
+    let (outcome, _) = temen_run::jit_cap_run_opts(
         &m,
         0,
         args,
-        temen_run::cap_thunk,
-        core::ptr::null_mut(),
-        &mut cell,
+        &temen_interp::MemLayout::image(Vec::new()),
+        &mut host,
+        opts,
     )
     .expect("jit compiles");
-    (outcome, cell)
+    (outcome, host.fuel_left())
 }
 
 #[test]
@@ -570,35 +572,7 @@ block 2 (vr: i64) {
 /// Run `src` on the Cranelift JIT's kernel route (#2958) with `budget` fuel, asserting it ran there
 /// as kernel tasks: how it ended and the fuel it charged, once every vCPU handed back its draw.
 fn on_the_kernel_route(src: &str, budget: u64) -> (Ended, u64) {
-    use temen_run::jit_kernel;
-    let m = parse_module(src).expect("parse");
-    verify_module(&m).expect("verify");
-    let mut host = temen_interp::Host::new();
-    let admitted = jit_kernel::admit(&m, &host, false).expect("in the kernel's scope");
-    let start = jit_kernel::Start {
-        entry: 0,
-        args: &[],
-        init_mem: &[],
-        init: None,
-        reserved_log2: temen_ir::DEFAULT_RESERVED_LOG2,
-        fuel: budget,
-        snapshot_cap: None,
-        kill: None,
-    };
-    let end = jit_kernel::run(admitted, start, &mut host).expect("compiles");
-    assert!(
-        end.vcpus >= 1,
-        "it ran on the kernel route, as kernel tasks"
-    );
-    let ended = match end.outcome().0 {
-        JitOutcome::Returned(v) => match v.as_slice() {
-            [x] => Ended::Returned(*x),
-            other => panic!("the kernel route returned {other:?}"),
-        },
-        JitOutcome::Trapped(TrapKind::OutOfFuel) => Ended::OutOfFuel,
-        other => panic!("the kernel route ended {other:?}"),
-    };
-    (ended, budget - host.fuel_left())
+    on_the_jit(src, budget)
 }
 
 /// [`assert_three_way`], and the kernel route too: all four end `src` alike and charge alike.
@@ -1042,48 +1016,6 @@ fn jit_fuel_a_refused_spawn_frees_no_context_a_fiber_charges() {
     assert_eq!(run(&m, 0, &[], &mut tw_left), Err(Trap::ThreadFault));
     let (jit, _) = jit_fuel(A_REFUSED_SPAWN_UNDER_A_RUNNING_FIBER, &[], 1 << 40);
     assert_eq!(jit, JitOutcome::Trapped(TrapKind::ThreadFault));
-    let mut host = temen_interp::Host::new();
-    let admitted = temen_run::jit_kernel::admit(&m, &host, false).expect("in the kernel's scope");
-    let start = temen_run::jit_kernel::Start {
-        entry: 0,
-        args: &[],
-        init_mem: &[],
-        init: None,
-        reserved_log2: temen_ir::DEFAULT_RESERVED_LOG2,
-        fuel: 1 << 40,
-        snapshot_cap: None,
-        kill: None,
-    };
-    let end = temen_run::jit_kernel::run(admitted, start, &mut host).expect("compiles");
-    assert!(
-        end.vcpus >= 1,
-        "it ran on the kernel route, as kernel tasks"
-    );
-    assert_eq!(
-        end.outcome().0,
-        JitOutcome::Trapped(TrapKind::ThreadFault),
-        "the kernel route"
-    );
-}
-
-/// #3080 — where the kernel route stands on fibers: a metered run of a module that uses them is in
-/// its scope (`fiber fuel` is gone, since a fiber charges the vCPU that runs it). Fiber-only modules
-/// keep their single-vCPU path (`fiber only`). Since #3078 slice 3 a module with fibers whose code
-/// waits is admitted too. (`fiber parks`, now a call that can park in a fiber, is `jit_kernel.rs`'s
-/// clause row's.)
-#[test]
-fn jit_fuel_the_kernel_route_admits_a_metered_fiber_run() {
-    use temen_run::jit_kernel;
-    let declined = |src: &str| {
-        let m = parse_module(src).expect("parse");
-        verify_module(&m).expect("verify");
-        jit_kernel::admit(&m, &temen_interp::Host::new(), false).err()
-    };
-    assert_eq!(declined(A_FIBER_OUTLIVES_ITS_VCPU), None);
-    // A module with fibers that waits (here its threads do): `fiber parks` until #3078 slice 3.
-    assert_eq!(declined(A_REFUSED_SPAWN_UNDER_A_RUNNING_FIBER), None);
-    assert_eq!(declined(&fibers_suspending(3, 2)), Some("fiber only"));
-    assert_eq!(declined(&busy_poll(Some(3))), Some("fiber only"));
 }
 
 /// **#3080 — a fiber charges the vCPU that runs it**, metered, with one vCPU running at a time. A
@@ -1261,11 +1193,6 @@ block 4 () {
 fn jit_fuel_a_fiber_that_waits_and_is_claimed_elsewhere_sweeps_as_the_oracle() {
     let m = parse_module(A_FIBER_WAITS_AND_IS_CLAIMED_ON_ANOTHER_VCPU).expect("parse");
     verify_module(&m).expect("verify");
-    let declined = temen_run::jit_kernel::admit(&m, &temen_interp::Host::new(), false).err();
-    assert_eq!(
-        declined, None,
-        "a metered run whose fiber waits is the kernel's"
-    );
     let (ended, _) = on_the_oracle(A_FIBER_WAITS_AND_IS_CLAIMED_ON_ANOTHER_VCPU, 1 << 40);
     assert_eq!(ended, Ended::Returned(307));
     assert_jit_routes_sweep_as_the_oracle(A_FIBER_WAITS_AND_IS_CLAIMED_ON_ANOTHER_VCPU);

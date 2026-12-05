@@ -718,7 +718,9 @@ impl KernelMemory {
         // at least that large.
         let guard = temen_ir::module_null_guard();
         let null_guard = if guard > 0 && guard <= initial_bytes as u64 {
-            let _ = window.seed_null_guard(guard);
+            if !window.seed_null_guard(guard) {
+                return None;
+            }
             let guard_pages = (guard / p_u64) as usize;
             for p in prots.iter_mut().take(guard_pages.min(npages)) {
                 *p = PageProt::None;
@@ -984,6 +986,18 @@ impl KernelMemory {
         self.mapped.load(Ordering::Acquire)
     }
 
+    /// Restore read-write access on the prefix and read the low `mapped` bytes for post-run capture.
+    pub(crate) fn snapshot_low(&self) -> Option<Vec<u8>> {
+        let len = self.mapped() as usize;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        if !self.window.restore_rw() {
+            return None;
+        }
+        self.window.read_low(len)
+    }
+
     #[inline]
     pub(crate) fn mapped_ptr(&self) -> *const AtomicU64 {
         &self.mapped as *const AtomicU64
@@ -995,9 +1009,6 @@ impl KernelMemory {
             base: self.window.base(),
             mapped: self.mapped(),
             reserved: self.reserved.max(mem::page_size() as u64),
-            pages: 0,
-            page_miss: None,
-            fn_table: core::ptr::null(),
         }
     }
 
@@ -1598,6 +1609,7 @@ pub struct CompiledKernelModule {
     src_files: Vec<String>,
     func_names: std::collections::HashMap<u32, String>,
     debug_types: Vec<temen_ir::TypeDef>,
+    var_locs: Vec<crate::VarMachineInfo>,
     /// True if the module's child entry function satisfies `temen_ir::child_entry_ok`.
     pub child_entry_ok: bool,
     /// True if this compiled artifact carries §2.2 inline demand-page access-table checks.
@@ -1625,13 +1637,20 @@ impl CompiledKernelModule {
     pub fn code_bytes(&self) -> usize {
         self.code_bytes
     }
-    /// Synthesize an in-memory ELF64 object containing `.text` (NOBITS at live JIT code address),
-    /// `.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_frame`, and `.symtab` for GDB/LLDB
-    /// JIT registration (`#3203`). Empty when the module was compiled without `DebugInfo`.
-    pub fn elf_object(&self) -> Vec<u8> {
-        if self.src_ranges.is_empty() {
-            return Vec::new();
-        }
+    /// Source-location ranges collected when compiled with `DebugInfo`.
+    pub fn src_ranges(&self) -> &[crate::SrcRange] {
+        &self.src_ranges
+    }
+    /// Per-source-variable machine-location lists resolved from Cranelift's `value_labels_ranges`.
+    pub fn var_locations(&self) -> &[crate::VarMachineInfo] {
+        &self.var_locs
+    }
+    /// Whether this artifact's guest functions were replayed from an on-disk `CodeDir`.
+    pub fn replayed_from_code_dir(&self) -> bool {
+        self.replayed_from_disk
+    }
+
+    fn func_extents(&self) -> Vec<(u32, u64, u64)> {
         let mut per_fn: std::collections::BTreeMap<u32, (u64, u64)> =
             std::collections::BTreeMap::new();
         for r in &self.src_ranges {
@@ -1644,10 +1663,60 @@ impl CompiledKernelModule {
             .map(|(f, (lo, hi))| (f, lo, hi))
             .collect();
         funcs.sort_by_key(|&(_, lo, _)| lo);
+        funcs
+    }
+
+    /// Synthesized DWARF `.debug_line` section. Empty without `-g`.
+    pub fn debug_line_section(&self) -> Vec<u8> {
+        if self.src_ranges.is_empty() {
+            return Vec::new();
+        }
+        crate::dwarf::debug_line(&self.src_ranges, &self.src_files)
+    }
+
+    fn synth_debug_info(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        if self.src_ranges.is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        crate::dwarf::debug_info(
+            &self.func_extents(),
+            &self.debug_types,
+            &self.var_locs,
+            &self.func_names,
+        )
+    }
+
+    /// Synthesized DWARF `(.debug_info, .debug_abbrev)`. Empty without `-g`.
+    pub fn debug_info_sections(&self) -> (Vec<u8>, Vec<u8>) {
+        let (info, abbrev, _) = self.synth_debug_info();
+        (info, abbrev)
+    }
+
+    /// Synthesized DWARF `.debug_loc` location lists. Empty without `-g`.
+    pub fn debug_loc_section(&self) -> Vec<u8> {
+        self.synth_debug_info().2
+    }
+
+    /// Synthesized DWARF `.debug_frame` CFI section. Empty without `-g`.
+    pub fn debug_frame_section(&self) -> Vec<u8> {
+        if self.src_ranges.is_empty() {
+            return Vec::new();
+        }
+        crate::dwarf::debug_frame(&self.func_extents())
+    }
+
+    /// Synthesize an in-memory ELF64 object containing `.text` (NOBITS at live JIT code address),
+    /// `.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_frame`, and `.symtab` for GDB/LLDB
+    /// JIT registration (`#3203`). Empty when the module was compiled without `DebugInfo`.
+    pub fn elf_object(&self) -> Vec<u8> {
+        if self.src_ranges.is_empty() {
+            return Vec::new();
+        }
+        let funcs = self.func_extents();
         let code_base = funcs.iter().map(|f| f.1).min().unwrap_or(0);
         let code_end = funcs.iter().map(|f| f.2).max().unwrap_or(0);
         let (info, abbrev, loc) =
-            crate::dwarf::debug_info(&funcs, &self.debug_types, &[], &self.func_names);
+            crate::dwarf::debug_info(&funcs, &self.debug_types, &self.var_locs, &self.func_names);
         let line = crate::dwarf::debug_line(&self.src_ranges, &self.src_files);
         let frame = crate::dwarf::debug_frame(&funcs);
         crate::gdb::build_elf(
@@ -2723,6 +2792,22 @@ impl KernelFiber {
             }
         }
     }
+
+    /// Borrow the active portion of this parked fiber's native stack (`[sp, top)`), or `None` if
+    /// not yet started or already finished.
+    pub fn parked_stack_slice(&self) -> Option<&[u8]> {
+        if !self.started {
+            return None;
+        }
+        let f = self.fiber.as_ref()?;
+        let (lo, hi) = f.parked_extent();
+        if lo.is_null() || hi <= lo {
+            return None;
+        }
+        // SAFETY: `self` is parked (not currently running on any carrier) and owns the stack;
+        // `parked_extent()` returns `[saved_sp, stack_top)` within the allocated stack mapping.
+        Some(unsafe { core::slice::from_raw_parts(lo, hi.offset_from(lo) as usize) })
+    }
 }
 
 #[cfg(not(fiber_rt))]
@@ -2800,6 +2885,10 @@ impl KernelFiber {
         _carrier_tls: &mut i64,
     ) -> (Option<KernelFiber>, KernelFiberStep, Vec<i64>) {
         (None, KernelFiberStep::Trapped(Trap::FiberFault), Vec::new())
+    }
+
+    pub fn parked_stack_slice(&self) -> Option<&[u8]> {
+        None
     }
 }
 
@@ -3148,9 +3237,6 @@ unsafe extern "C" fn krt_mem_copy(vmctx: *mut KernelVmCtx, dst: u64, src: u64, l
         base: ctx.mem_base,
         mapped,
         reserved: ctx.mem_reserved.max(mem::page_size() as u64),
-        pages: 0,
-        page_miss: None,
-        fn_table: ctx.fn_table as *const u8,
     };
     let mut acc = mem::Access::Copy {
         dst: ctx.mem_base.add(dst as usize),
@@ -3183,9 +3269,6 @@ unsafe extern "C" fn krt_mem_fill(vmctx: *mut KernelVmCtx, dst: u64, val: i32, l
         base: ctx.mem_base,
         mapped,
         reserved: ctx.mem_reserved.max(mem::page_size() as u64),
-        pages: 0,
-        page_miss: None,
-        fn_table: ctx.fn_table as *const u8,
     };
     let mut acc = mem::Access::Fill {
         dst: ctx.mem_base.add(dst as usize),
@@ -3206,7 +3289,12 @@ mod ksetjmp {
     use std::os::raw::c_int;
 
     extern "C" {
+        fn _setjmp(env: *mut c_void) -> c_int;
         fn _longjmp(env: *mut c_void, val: c_int) -> !;
+    }
+
+    pub(super) fn setjmp_addr() -> *const () {
+        _setjmp as *const ()
     }
 
     static KTOKEN: AtomicU64 = AtomicU64::new(1);
@@ -3294,9 +3382,6 @@ mod ksetjmp {
             base: ctx.mem_base,
             mapped,
             reserved: ctx.mem_reserved.max(mem::page_size() as u64),
-            pages: 0,
-            page_miss: None,
-            fn_table: ctx.fn_table as *const u8,
         };
         let bytes = val.to_le_bytes();
         let mut acc = mem::Access::Copy {
@@ -3325,9 +3410,6 @@ mod ksetjmp {
             base: ctx.mem_base,
             mapped,
             reserved: ctx.mem_reserved.max(mem::page_size() as u64),
-            pages: 0,
-            page_miss: None,
-            fn_table: ctx.fn_table as *const u8,
         };
         let mut bytes = [0u8; 8];
         let mut acc = mem::Access::Copy {
@@ -3652,7 +3734,7 @@ fn compile_kernel_unit_inner(
         builder.symbol("krt_longjmp", ksetjmp::krt_longjmp as *const u8);
         builder.symbol(
             "krt_libc_setjmp",
-            crate::setjmp_rt::setjmp_addr() as *const u8,
+            ksetjmp::setjmp_addr() as *const u8,
         );
     }
     if let Some(addr) = crate::trap_capture_addr() {
@@ -3779,12 +3861,42 @@ fn compile_kernel_unit_inner(
         });
     type RawFuncSrcLocs = (u32, Vec<(u32, u32, u32)>);
     let mut raw_srclocs: Vec<RawFuncSrcLocs> = Vec::new();
+    type VarLabelMap = std::collections::HashMap<(u32, u32), Vec<(u32, u32)>>;
+    type VarLocRanges = Vec<(u32, u32, crate::VarMachineLoc)>;
+    type RawVarLocs = Vec<(u32, Vec<(u32, VarLocRanges)>)>;
+    let mut var_meta: Vec<(u32, String, Option<u32>)> = Vec::new();
+    let mut var_label_map: VarLabelMap = std::collections::HashMap::new();
+    if let Some(di) = m.debug_info.as_ref() {
+        for v in &di.vars {
+            let points: Vec<(u32, u32)> = match &v.loc {
+                temen_ir::VarLoc::Ssa { value } => vec![(0, *value)],
+                temen_ir::VarLoc::SsaList(locs) => {
+                    locs.iter().map(|l| (l.block, l.value)).collect()
+                }
+                _ => continue,
+            };
+            let label = var_meta.len() as u32;
+            var_meta.push((v.func, v.name.clone(), v.type_id));
+            for (block, value) in points {
+                var_label_map
+                    .entry((v.func, block))
+                    .or_default()
+                    .push((value, label));
+            }
+        }
+    }
+    let var_labels = (!var_label_map.is_empty()).then_some(&var_label_map);
+    let mut raw_var_locs: RawVarLocs = Vec::new();
 
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut ctx = jit.make_context();
 
     let kept_slot: Option<(&crate::CodeDir, [u8; 32])> = code_dir.and_then(|dir| {
-        if unit_id != 0 || ref_func_slots.is_some() || srcloc_map.is_some() {
+        if unit_id != 0
+            || ref_func_slots.is_some()
+            || srcloc_map.is_some()
+            || var_labels.is_some()
+        {
             return None;
         }
         let digest = temen_encode::digest256(&temen_encode::encode_module(m));
@@ -3835,6 +3947,9 @@ fn compile_kernel_unit_inner(
                 sig.returns.push(AbiParam::new(clif_ty(r)?));
             }
             ctx.func.signature = sig;
+            if var_labels.is_some() {
+                ctx.func.collect_debug_info();
+            }
 
             let local_thunks = LocalThunks {
                 on_poll: jit.declare_func_in_func(host.on_poll, &mut ctx.func),
@@ -3879,6 +3994,7 @@ fn compile_kernel_unit_inner(
                 unit_id,
                 ref_func_slots,
                 srcloc_map.as_ref(),
+                var_labels,
                 &mut ctx.func,
                 &mut fb_ctx,
             )?;
@@ -3892,6 +4008,23 @@ fn compile_kernel_unit_inner(
                 None,
             )
             .map_err(map_jit_err)?;
+            #[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
+            crate::validate::capture_code(|| crate::validate::CapturedFn {
+                code: checked.bytes().to_vec(),
+                relocs: crate::validate::relocs(
+                    checked.relocs(),
+                    &callee,
+                    jit.isa().default_call_conv(),
+                ),
+                abi: guest.abi,
+                window: guest.window,
+                table: guest.table,
+                types: guest.types.to_vec(),
+                own: guest.own.to_vec(),
+                type_hashes: guest.type_hashes.to_vec(),
+                contract: callee(func_ids[idx].as_u32()),
+                sret_results: None,
+            });
             code_bytes = code_bytes.saturating_add(checked.bytes().len());
             if let Some(ref mut emitted) = keep_code {
                 if !emitted.push(
@@ -3918,6 +4051,38 @@ fn compile_kernel_unit_inner(
                         .collect();
                     if !ranges.is_empty() {
                         raw_srclocs.push((idx as u32, ranges));
+                    }
+                }
+            }
+            if var_labels.is_some() {
+                if let Some(cc) = checked.compiled() {
+                    let isa = jit.isa();
+                    let mut per_label: Vec<(u32, VarLocRanges)> = Vec::new();
+                    for (label, ranges) in &cc.value_labels_ranges {
+                        let mut out: VarLocRanges = Vec::new();
+                        for r in ranges {
+                            if r.end <= r.start {
+                                continue;
+                            }
+                            let loc = match r.loc {
+                                cranelift_codegen::LabelValueLoc::Reg(reg) => {
+                                    match isa.map_regalloc_reg_to_dwarf(reg) {
+                                        Ok(d) => crate::VarMachineLoc::Reg(d),
+                                        Err(_) => continue,
+                                    }
+                                }
+                                cranelift_codegen::LabelValueLoc::CFAOffset(off) => {
+                                    crate::VarMachineLoc::CfaOffset(off)
+                                }
+                            };
+                            out.push((r.start, r.end, loc));
+                        }
+                        if !out.is_empty() {
+                            per_label.push((label.as_u32(), out));
+                        }
+                    }
+                    if !per_label.is_empty() {
+                        raw_var_locs.push((idx as u32, per_label));
                     }
                 }
             }
@@ -4045,6 +4210,40 @@ fn compile_kernel_unit_inner(
         ),
     };
 
+    let var_locs: Vec<crate::VarMachineInfo> = if var_meta.is_empty() {
+        Vec::new()
+    } else {
+        let mut by_label: std::collections::HashMap<u32, Vec<crate::VarRange>> =
+            std::collections::HashMap::new();
+        for (fi, per_label) in &raw_var_locs {
+            let base = jit.get_finalized_function(func_ids[*fi as usize]) as u64;
+            for (label, ranges) in per_label {
+                let entry = by_label.entry(*label).or_default();
+                for &(s, e, loc) in ranges {
+                    entry.push(crate::VarRange {
+                        lo: base + u64::from(s),
+                        hi: base + u64::from(e),
+                        loc,
+                    });
+                }
+            }
+        }
+        var_meta
+            .iter()
+            .enumerate()
+            .map(|(label, (func, name, type_id))| {
+                let mut ranges = by_label.remove(&(label as u32)).unwrap_or_default();
+                ranges.sort_by_key(|r| r.lo);
+                crate::VarMachineInfo {
+                    func: *func,
+                    name: name.clone(),
+                    type_id: *type_id,
+                    ranges,
+                }
+            })
+            .collect()
+    };
+
     let fn_table_mask = (table_len - 1) as u64;
     let own_records: Box<[KernelFnRecord]> = (0..m.funcs.len())
         .map(|idx| KernelFnRecord {
@@ -4106,6 +4305,7 @@ fn compile_kernel_unit_inner(
             src_files,
             func_names,
             debug_types,
+            var_locs,
             child_entry_ok,
             demand_paged,
             fork_entry,
@@ -4298,6 +4498,7 @@ fn lower_func(
     unit_id: u32,
     ref_func_slots: Option<&[u32]>,
     srclocs: Option<&std::collections::HashMap<(u32, u32, u32), u32>>,
+    var_labels: Option<&std::collections::HashMap<(u32, u32), Vec<(u32, u32)>>>,
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), KernelCompileError> {
@@ -4509,6 +4710,16 @@ fn lower_func(
                 b.def_var(block_vars[bi][next_slot], v);
                 vals.push(v);
                 next_slot += 1;
+            }
+        }
+
+        if let Some(map) = var_labels {
+            if let Some(points) = map.get(&(func_idx, bi as u32)) {
+                for &(value, label) in points {
+                    if let Some(&v) = vals.get(value as usize) {
+                        b.set_val_label(v, cranelift_codegen::ir::ValueLabel::from_u32(label));
+                    }
+                }
             }
         }
 

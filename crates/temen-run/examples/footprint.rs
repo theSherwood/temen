@@ -17,7 +17,6 @@
 //!   ( cd crates/temen-llvm && cargo run --release --bin temen-llvm-translate -- /tmp/k.bc -o /tmp/k.temen )
 //!   cargo run -p temen-run --release --example footprint -- /tmp/k.temen
 
-use std::ffi::c_void;
 use std::path::Path;
 use std::process::Command;
 
@@ -50,21 +49,7 @@ fn load(path: &str) -> Module {
 
 /// Compile the whole module on the JIT (every function is lowered regardless of entry) and hold it.
 fn jit_compile(m: &Module) -> (temen_jit::CompiledModule, usize) {
-    let cm = temen_jit::CompiledModule::compile(
-        m,
-        0,
-        temen_jit::INERT_CAP_THUNK,
-        std::ptr::null_mut::<c_void>(),
-        28,
-        None, // resolve_module
-        None, // interrupt
-        None, // fuel
-        None, // fast_resolver
-        None,
-        0,
-        false,
-    )
-    .expect("jit compile");
+    let cm = temen_jit::CompiledModule::compile_with_reserved(m, 0, 28).expect("jit compile");
     let bytes = cm.code_byte_count();
     (cm, bytes)
 }

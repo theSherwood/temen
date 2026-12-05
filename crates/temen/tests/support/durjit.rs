@@ -25,7 +25,6 @@
 #[path = "../../../temen-durable/tests/support/durgen.rs"]
 pub mod durgen;
 
-use core::ffi::c_void;
 use durgen::{
     gen_loop_module, gen_module, gen_recycle_fiber_module, Gen, RecycleModule, SIZE_LOG2, WINDOW,
 };
@@ -33,12 +32,9 @@ use temen_durable::{
     arm_freeze_after, begin_thaw, init_durable_window, read_state, transform_module, write_state,
     STATE_NORMAL, STATE_UNWINDING,
 };
-use temen_interp::{run_capture_reserved_with_host, Host, Trap, Value};
+use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Trap, Value};
 use temen_ir::{Module, ValType};
-use temen_jit::{
-    compile_and_run_capture_reserved_with_host, compile_and_run_durable, DurableResidue,
-    DurableRun, FrozenFiber as JitFrozen, JitError, JitOutcome,
-};
+use temen_jit::{JitError, JitOutcome};
 use temen_snapshot::{freeze, restore};
 
 /// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
@@ -107,16 +103,17 @@ fn jit_run(inst: &Module, clock_v: i64, window: &[u8]) -> Option<(JitOutcome, Ve
     let clk = h.grant_clock();
     h.clock_ns = clock_v;
     let slots = [clk as i64];
-    match compile_and_run_capture_reserved_with_host(
+    match temen_run::jit_cap_run(
         inst,
         0,
         &slots,
-        window,
+        &MemLayout::image(window.to_vec()),
         SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut h as *mut Host as *mut c_void,
+        0,
+        &mut h,
+        None,
     ) {
-        Ok((o, win)) => Some((o, win, h.clock_ns, h)),
+        Ok((o, win)) => Some((o, win.bytes().to_vec(), h.clock_ns, h)),
         Err(JitError::Unsupported(_)) => None,
         // A transient host **allocation** failure — e.g. Windows `ERROR_COMMITMENT_LIMIT`
         // (os error 1455) under the cumulative compile/window-commit churn of `cargo test
@@ -301,29 +298,25 @@ pub fn fuzz_recycle_fiber_one_xbackend(g: &mut Gen) {
 
     // JIT armed freeze (skip on Unsupported / host allocation pressure, like `jit_run`).
     let mut jhost = Host::new();
+    jhost.set_durable(true);
     let mut jwin = init_durable_window(WINDOW, TEST_ARENA);
     arm_freeze_after(&mut jwin, TEST_ARENA, arm);
-    let (
-        jout,
-        jsnap,
-        DurableResidue {
-            fibers: jfibers, ..
-        },
-    ) = match compile_and_run_durable(
+    let (jout, jsnap) = match temen_run::jit_cap_run(
         &inst,
         0,
         &[],
-        &jwin,
+        &MemLayout::image(jwin),
         SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun::default(),
+        0,
+        &mut jhost,
+        None,
     ) {
-        Ok(t) => t,
+        Ok((o, win)) => (o, win.bytes().to_vec()),
         Err(JitError::Unsupported(_)) => return,
         Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
         Err(e) => panic!("JIT failed to compile a verified recycling module: {e:?}\n{inst:#?}"),
     };
+    let jfibers = jhost.frozen_fibers().to_vec();
     assert!(
         matches!(jout, JitOutcome::Returned(_)),
         "JIT armed freeze returns a placeholder\n{inst:#?}"
@@ -343,18 +336,7 @@ pub fn fuzz_recycle_fiber_one_xbackend(g: &mut Gen) {
     );
     // ...and through the §12 codec to a byte-identical artifact (residue generation included).
     let art_i = freeze(&inst, &isnap, &ihost).expect("interp recycle freeze serializes");
-    let mut jhost2 = Host::new();
-    jhost2
-        .admit_thaw(
-            &inst,
-            temen_interp::Residue {
-                fibers: jfibers.to_vec(),
-                ..Default::default()
-            },
-            temen_interp::Serve::default(),
-        )
-        .expect("a residue a run made");
-    let art_j = freeze(&inst, &jsnap, &jhost2).expect("JIT recycle freeze serializes");
+    let art_j = freeze(&inst, &jsnap, &jhost).expect("JIT recycle freeze serializes");
     assert_eq!(
         art_i, art_j,
         "interp/JIT produce a byte-identical §12 artifact for the recycled fiber\n{inst:#?}"
@@ -364,52 +346,27 @@ pub fn fuzz_recycle_fiber_one_xbackend(g: &mut Gen) {
     // handle resolves to the re-seeded fiber, which re-parks; forward execution reproduces `base`.
     let mut thost = Host::new();
     let mut thaw_win = restore(&art_i, &inst, &mut thost).expect("recycled artifact restores");
+    assert_eq!(
+        thost.frozen_fibers().len(),
+        1,
+        "the artifact carried the recycled fiber"
+    );
+    thost.set_durable(true);
     begin_thaw(&mut thaw_win, TEST_ARENA, 0);
-    let seed: Vec<JitFrozen> = thost
-        .frozen_fibers()
-        .iter()
-        .map(|f| JitFrozen {
-            slot: f.slot,
-            func: f.func,
-            arg0: f.arg0,
-            shadow_sp: f.shadow_sp,
-            generation: f.generation,
-            consumed: f.consumed,
-        })
-        .collect();
-    assert_eq!(seed.len(), 1, "the artifact carried the recycled fiber");
-    let mut jhost3 = Host::new();
-    let jthaw = match compile_and_run_durable(
+    let jthaw = match temen_run::jit_cap_run(
         &inst,
         0,
         &[],
-        &thaw_win,
+        &MemLayout::image(thaw_win),
         SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost3 as *mut Host as *mut c_void,
-        DurableRun {
-            seed: jit_thaw(
-                &inst,
-                temen_ir::thaw::RawResidue {
-                    fibers: seed.to_vec(),
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
+        0,
+        &mut thost,
+        None,
     ) {
-        Ok((o, _, _)) => o,
+        Ok((o, _)) => o,
         Err(JitError::Unsupported(_)) => return,
         Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
         Err(e) => panic!("JIT failed to thaw the recycled artifact: {e:?}\n{inst:#?}"),
     };
     assert_returned_eq(&inst, &base, jthaw, "recycle-thaw");
-}
-
-/// #3034 — a JIT thaw seed: `raw`, admitted against `m` by the one thaw pass.
-fn jit_thaw(
-    m: &temen_ir::Module,
-    raw: temen_ir::thaw::RawResidue<temen_jit::JitDetached, ()>,
-) -> temen_jit::JitThaw {
-    temen_ir::thaw::validate(m, false, 0, raw, Default::default()).expect("a residue a run made")
 }

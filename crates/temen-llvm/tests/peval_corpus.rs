@@ -25,7 +25,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use temen_ir::{Module, ValType, DEFAULT_RESERVED_LOG2};
-use temen_jit::{CompiledModule, JitOutcome, INERT_CAP_THUNK};
+use temen_jit::{CompiledModule, JitOutcome};
 use temen_peval::{
     optimize_module, specialize, specialize_with_config, SpecArg, SpecConfig, SpecError,
 };
@@ -184,21 +184,7 @@ fn node_bytes(tag: i32, a: i32, b: i32, c: i32) -> [u8; 16] {
 /// JIT-compile a module's entry into a long-lived `CompiledModule` (no host powerbox), so we can run
 /// it repeatedly and time compilation separately from execution.
 fn jit_compile(m: &Module, entry: u32) -> CompiledModule {
-    CompiledModule::compile(
-        m,
-        entry,
-        INERT_CAP_THUNK,
-        std::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None, // fuel
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compile")
+    CompiledModule::compile_with_reserved(m, entry, DEFAULT_RESERVED_LOG2).expect("jit compile")
 }
 
 /// Run an already-compiled module over a fresh guest window (state resets each call).

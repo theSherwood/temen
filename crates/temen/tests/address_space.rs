@@ -7,8 +7,8 @@
 //! (`-EINVAL`) without touching a byte the holder doesn't own — confinement of the authority, not
 //! just of the access.
 
-use temen_interp::{cap_id, run_capture_reserved_with_host, Host, Value};
-use temen_jit::{compile_and_run_capture_reserved_with_host, JitOutcome};
+use temen_interp::{cap_id, run_capture_reserved_with_host, Host, MemLayout, Value};
+use temen_jit::JitOutcome;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -40,18 +40,19 @@ fn both(src: &str, size_log2: u8, init: &[u8]) -> (Value, Vec<u8>, JitOutcome, V
         0,
         &mut hi,
     );
-    let (jo, jmem) = compile_and_run_capture_reserved_with_host(
+    let (jo, jmem) = temen_run::jit_cap_run(
         &m,
         0,
         &[hj_handle as i64],
-        init,
+        &MemLayout::image(init.to_vec()),
         0,
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut core::ffi::c_void,
+        0,
+        &mut hj,
+        None,
     )
     .expect("jit");
     let ival = ir.expect("interp ran ok").pop().expect("one result");
-    (ival, imem, jo, jmem)
+    (ival, imem, jo, jmem.bytes().to_vec())
 }
 
 /// A 128 KiB window with a non-zero seed so an `unmap` (which makes a page read back as zero) is

@@ -232,7 +232,6 @@ fn held_call_cost() {
 #[test]
 fn no_pool_worker_runs_a_call_on_the_jit() {
     let _turn = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
-    let at = temen_jit::pool_resumes();
     let trap = with_held(Executor::Jit, WITH_WORKER, |d| {
         for x in 0..10 {
             assert_eq!(call(&d, TWICE, &[x]), Reply::Results(vec![2 * x]));
@@ -251,9 +250,4 @@ fn no_pool_worker_runs_a_call_on_the_jit() {
         d.end().1
     });
     assert_eq!(trap, None);
-    assert_eq!(
-        temen_jit::pool_resumes() - at,
-        0,
-        "a pool worker resumed a call"
-    );
 }

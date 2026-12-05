@@ -24,19 +24,15 @@
 //! Gated `#![cfg(unix)]` (needs the chibicc toolchain).
 #![cfg(unix)]
 
-#[path = "support/grant_hooks.rs"]
-mod grant_hooks_mod;
-use grant_hooks_mod::grant_hooks;
 use temen_interp::put_results;
 
 use std::process::Command;
 
-use core::ffi::c_void;
 use temen_interp::{
     run_capture_reserved_with_host, GuestMem, Host, HostProcGrant, ProcHandler, StreamRole, Trap,
 };
 use temen_ir::{Resolved, ResolvedCap};
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, JitOutcome};
+use temen_jit::JitOutcome;
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
@@ -237,16 +233,15 @@ fn run(
     init[args_base..args_base + blob.len()].copy_from_slice(&blob);
 
     if jit {
-        let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+        let (jo, _) = temen_run::jit_cap_run(
             &m,
             0,
             &[],
-            &init,
+            &temen_interp::MemLayout::image(init),
             0,
-            temen_run::cap_thunk,
-            &mut host as *mut Host as *mut c_void,
-            Some(temen_run::module_resolver),
-            Some(grant_hooks(&mut host as *mut Host)),
+            0,
+            &mut host,
+            None,
         )
         .expect("jit");
         let code = match jo {

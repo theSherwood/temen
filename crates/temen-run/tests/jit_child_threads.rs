@@ -12,10 +12,9 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use core::ffi::c_void;
 use temen_interp::{run_capture_reserved_with_host, Host, Value};
 use temen_ir::{Module, SpawnRec};
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, JitOutcome};
+use temen_jit::JitOutcome;
 
 const PARENT_LOG2: u8 = 23;
 const CHILD_LOG2: u8 = 16;
@@ -85,21 +84,17 @@ fn oracle(parent: &Module, child: &Module) -> Result<i64, String> {
 fn jit(parent: &Module, child: &Module) -> Result<i64, String> {
     let (mut host, h) = powerbox(child);
     let args = h.map(i64::from);
-    let hp = &mut host as *mut Host;
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jo, _) = temen_run::jit_cap_run(
         parent,
         0,
         &args,
-        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
         PARENT_LOG2,
-        temen_run::cap_thunk,
-        hp as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(temen_run::production_grant_hooks(temen_run::CapCtx::Raw(
-            hp,
-        ))),
+        0,
+        &mut host,
+        None,
     )
-    .expect("the JIT compiles the parent");
+        .expect("the JIT compiles the parent");
     match jo {
         JitOutcome::Returned(v) => Ok(v[0]),
         JitOutcome::Trapped(t) => Err(format!("{t:?}")),
@@ -113,10 +108,10 @@ fn parity(child: &str) -> Result<i64, String> {
     let c = parse(child);
     let p = parse(&parent_src());
     let want = oracle(&p, &c);
-    let before = temen_jit::child_compiles();
+    let before = temen_jit::module_compiles();
     assert_eq!(jit(&p, &c), want, "the JIT matches the oracle");
     assert!(
-        temen_jit::child_compiles() > before,
+        temen_jit::module_compiles() >= before + 2,
         "the child was JIT-compiled"
     );
     want

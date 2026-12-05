@@ -3739,11 +3739,15 @@ pub(crate) fn jit_cap_run_on_runtime(
     entry: u32,
     args: &[i64],
     init: &temen_interp::MemLayout,
-    reserved_log2: u8,
-    table_reserve_log2: u8,
     host: &mut Host,
-    freeze: Option<Arc<temen_jit::FreezeController>>,
+    opts: crate::JitCapOpts,
 ) -> Result<(temen_jit::JitOutcome, temen_interp::MemLayout), temen_jit::JitError> {
+    let reserved_log2 = opts.reserved_log2;
+    let table_reserve_log2 = opts.table_reserve_log2;
+    let fuel_limit = opts.fuel.unwrap_or(temen_interp::DEFAULT_FUEL);
+    let freeze = opts.freeze;
+    let user_on_domain_created = opts.on_domain_created;
+    let code_cache = opts.code_cache;
     let durable = host.is_durable();
     if durable && host.jit_hosts_threads() {
         return Err(temen_jit::JitError::Unsupported(
@@ -3765,14 +3769,28 @@ pub(crate) fn jit_cap_run_on_runtime(
         }
     }
     // Compile first so a Cranelift refusal leaves `host` untouched.
-    let engine = compile_cranelift(m)
-        .map_err(|e| temen_jit::JitError::Backend(format!("temen-runtime compile: {e}")))?;
+    let engine = if let Some(ref cc) = code_cache {
+        cc.runtime_cache().get_or_compile_cranelift(m)
+    } else {
+        compile_cranelift(m)
+    }
+    .map_err(|e| temen_jit::JitError::Backend(format!("temen-runtime compile: {e}")))?;
     let eff_reserved = if reserved_log2 == 0 {
         m.memory.map_or(0, |mc| mc.size_log2)
     } else {
         reserved_log2
     };
-    let root_window = crate::jit_root_window(m, Some(init), eff_reserved);
+    let root_window = {
+        let fresh = RootWindow::fresh(m, eff_reserved);
+        let restored = init
+            .page_map()
+            .window_runs(temen_ir::module_null_guard(), 1u64 << eff_reserved);
+        RootWindow {
+            grown: init.page_map().grown_bytes(),
+            runs: fresh.runs + restored.saturating_sub(temen_ir::WINDOW_RUNS),
+            ..fresh
+        }
+    };
     let Some(_pool_guard) = PoolGuard::acquire_window(root_window) else {
         return Ok((
             temen_jit::JitOutcome::Trapped(temen_jit::TrapKind::ThreadFault),
@@ -3819,12 +3837,15 @@ pub(crate) fn jit_cap_run_on_runtime(
         m,
         eff_reserved,
         table_reserve_log2,
-        temen_interp::DEFAULT_FUEL,
+        fuel_limit,
         false,
         host,
         &mut region_map,
         Some(root_std_pb),
     )?;
+    if let Some(ref cc) = code_cache {
+        cfg.code_cache = Some(Arc::clone(cc.runtime_cache()));
+    }
     let mut rt_region_to_host_id = region_map.rt_to_host;
     // Drop `region_map.by_key` before running so temporary `Arc` handles to pre-existing host
     // regions don't outlive the run and inflate `Arc::strong_count` during R4 freeze checks.
@@ -3867,6 +3888,15 @@ pub(crate) fn jit_cap_run_on_runtime(
             if let Some(ref prev) = prev_cb {
                 prev(id, ctl);
             }
+        }));
+    }
+    if let Some(user_cb) = user_on_domain_created {
+        let prev_cb = cfg.on_domain_created.take();
+        cfg.on_domain_created = Some(Arc::new(move |id, ctl| {
+            if let Some(ref prev) = prev_cb {
+                prev(id, ctl.clone());
+            }
+            user_cb(id, ctl);
         }));
     }
     let mut svc_tickets: Vec<(u64, temen_runtime::SvcReplySlotCell)> = Vec::new();
@@ -3969,7 +3999,7 @@ pub(crate) fn jit_cap_run_on_runtime(
     host.append_stdout(&std_pb.take_stdout());
     host.append_stderr(&std_pb.take_stderr());
     host.clock_ns = std_pb.current_clock_ns();
-    host.set_fuel_left(temen_interp::DEFAULT_FUEL.saturating_sub(out.fuel_used));
+    host.set_fuel_left(fuel_limit.saturating_sub(out.fuel_used));
     if let Some(addr) = out.fault_addr {
         let _ = addr;
     }
@@ -4041,6 +4071,11 @@ pub struct JitCodeCache {
 }
 
 impl JitCodeCache {
+    /// An in-memory compiled-code cache shared across runs.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// A cache that keeps the code it compiles in the directory at `dir` too, made if it does not
     /// exist: a later process handed a cache over the same directory defines the code of the
     /// programs and children this one compiled, instead of compiling them (`#2452`).

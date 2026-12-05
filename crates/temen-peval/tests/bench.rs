@@ -25,7 +25,7 @@ use temen_ir::{
 /// guard, so the interpreter programs (which used to live at address 0) and their scratch/heap
 /// regions must sit one guard up. Program `base + pc` decoding and const-overlays key off this.
 const PROG_BASE: u64 = POWERBOX_NULL_GUARD;
-use temen_jit::{CompiledModule, JitOutcome, INERT_CAP_THUNK};
+use temen_jit::{CompiledModule, JitOutcome};
 use temen_peval::{
     optimize_module, specialize, specialize_with, specialize_with_config, SpecArg, SpecConfig,
 };
@@ -2077,21 +2077,7 @@ fn sum_loop_program(adds_per_iter: usize) -> Vec<(u8, i64)> {
 }
 
 fn jit_compile(m: &Module) -> CompiledModule {
-    CompiledModule::compile(
-        m,
-        0,
-        INERT_CAP_THUNK,
-        std::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None, // fuel
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compile")
+    CompiledModule::compile_with_reserved(m, 0, DEFAULT_RESERVED_LOG2).expect("jit compile")
 }
 
 fn jit_call(cm: &mut CompiledModule, input: i64) -> i64 {

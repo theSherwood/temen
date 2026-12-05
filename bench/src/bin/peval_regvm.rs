@@ -23,7 +23,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use temen_ir::{Module, ValType, DEFAULT_RESERVED_LOG2};
-use temen_jit::{CompiledModule, JitOutcome, INERT_CAP_THUNK};
+use temen_jit::{CompiledModule, JitOutcome};
 use temen_peval::{optimize_module, specialize, SpecArg};
 use temen_verify::verify_module;
 
@@ -171,21 +171,7 @@ fn jit_run(m: &Module, entry: u32, args: &[i64]) -> i64 {
 }
 
 fn jit_compile(m: &Module, entry: u32) -> CompiledModule {
-    CompiledModule::compile(
-        m,
-        entry,
-        INERT_CAP_THUNK,
-        std::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compile")
+    CompiledModule::compile_with_reserved(m, entry, DEFAULT_RESERVED_LOG2).expect("jit compile")
 }
 
 fn jit_call(cm: &mut CompiledModule, args: &[i64]) -> i64 {

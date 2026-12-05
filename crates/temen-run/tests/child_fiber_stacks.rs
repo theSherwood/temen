@@ -5,10 +5,9 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use core::ffi::c_void;
 use temen_interp::Host;
 use temen_ir::SpawnRec;
-use temen_jit::{CompiledModule, JitOutcome};
+use temen_jit::JitOutcome;
 
 /// `v0` Instantiator, `v1` the child's module, `v2` its Budget: spawn the child detached from the
 /// record at 17408 and join it; answer its result.
@@ -93,38 +92,38 @@ fn a_child_gives_back_the_stacks_of_fibers_it_left_parked() {
     };
     let p = module(&parent());
     let child = module(CHILD);
-    let mut host = Box::new(Host::new());
+    let mut host = Host::new();
     let inst = host.grant_instantiator();
     let cm_child = host.grant_module(&child);
     let budget = host.grant_budget(-1, 8i64 << 20, -1);
-    let hp = &mut *host as *mut Host;
-    let mut cm = CompiledModule::compile(
-        &p,
-        0,
-        temen_run::cap_thunk,
-        hp as *mut c_void,
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        Some(temen_run::module_resolver),
-        None,
-        None,
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("compile");
-    cm.set_grant_child_hooks(Some(temen_run::production_grant_hooks(
-        temen_run::CapCtx::Raw(hp),
-    )));
+    let cache = temen_run::JitCodeCache::new();
     let args = [inst as i64, cm_child as i64, budget as i64];
+    let run_once = |host: &mut Host| {
+        let opts = temen_run::JitCapOpts {
+            code_cache: Some(cache.clone()),
+            ..temen_run::JitCapOpts::default()
+        };
+        temen_run::jit_cap_run_opts(
+            &p,
+            0,
+            &args,
+            &temen_interp::MemLayout::image(Vec::new()),
+            host,
+            opts,
+        )
+        .expect("run")
+        .0
+    };
     // The first run warms whatever the pool keeps; every later one must leave the count where the
     // first did.
-    let (out, _) = cm.run(&args, None, None).expect("run 1");
-    assert_eq!(out, JitOutcome::Returned(vec![8]), "run 1");
+    assert_eq!(run_once(&mut host), JitOutcome::Returned(vec![8]), "run 1");
     let after_one = temen_fiber::live_stacks();
     for run in 2..=5 {
-        let (out, _) = cm.run(&args, None, None).expect("run");
-        assert_eq!(out, JitOutcome::Returned(vec![8]), "run {run}");
+        assert_eq!(
+            run_once(&mut host),
+            JitOutcome::Returned(vec![8]),
+            "run {run}"
+        );
         assert_eq!(
             temen_fiber::live_stacks(),
             after_one,

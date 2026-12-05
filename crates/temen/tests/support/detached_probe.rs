@@ -11,7 +11,7 @@
 
 use temen_interp::{run_capture_reserved_with_host, Host, Trap, Value};
 use temen_ir::Module;
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, JitError, JitOutcome};
+use temen_jit::{JitError, JitOutcome};
 
 /// The root's declared window, `log2`.
 pub const ROOT_LOG2: u8 = 16;
@@ -156,7 +156,7 @@ pub fn run_oracle(
     (r.map(|v| Report::of_values(&v)), mem)
 }
 
-/// [`run_oracle`] on the Cranelift JIT, through temen-run's production spawn hooks. The JIT arms no
+/// [`run_oracle`] on the Cranelift JIT, through `temen_run::jit_cap_run`. The JIT arms no
 /// fuel here, so a child the oracle runs out of fuel may still finish on it.
 pub fn run_jit(
     root: &Module,
@@ -164,18 +164,15 @@ pub fn run_jit(
     init: &[u8],
 ) -> Result<(JitOutcome, Vec<u8>), JitError> {
     let (mut host, args) = powerbox(child);
-    let hp = &mut host as *mut Host;
-    compile_and_run_capture_reserved_with_host_ex(
+    let (jo, mem) = temen_run::jit_cap_run(
         root,
         0,
         &args.map(i64::from),
-        init,
+        &temen_interp::MemLayout::image(init.to_vec()),
         0,
-        temen_run::cap_thunk,
-        hp as *mut core::ffi::c_void,
-        Some(temen_run::module_resolver),
-        Some(temen_run::production_grant_hooks(temen_run::CapCtx::Raw(
-            hp,
-        ))),
-    )
+        0,
+        &mut host,
+        None,
+    )?;
+    Ok((jo, mem.bytes().to_vec()))
 }

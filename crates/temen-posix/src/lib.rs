@@ -6587,7 +6587,7 @@ impl Ctx<'_> {
 mod tests {
     use super::*;
     use temen_interp::{run_capture_reserved_with_host, Host, Value};
-    use temen_jit::{compile_and_run_capture_reserved_with_host, JitOutcome};
+    use temen_jit::JitOutcome;
     use temen_text::parse_module;
 
     /// A forked process's handler, which this personality always mints synchronous.
@@ -7682,17 +7682,18 @@ block 0 (vph: i32) {\n\
         verify_module(&m).expect("verify");
         let mut host = Host::new();
         let (h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, stdin.to_vec());
-        let jo = compile_and_run_capture_reserved_with_host(
+        let jo = temen_run::jit_cap_run(
             &m,
             0,
             &[h as i64],
-            &[0u8; WIN],
+            &temen_interp::MemLayout::image(vec![0u8; WIN]),
             0,
-            temen_run::cap_thunk,
-            &mut host as *mut Host as *mut core::ffi::c_void,
+            0,
+            &mut host,
+            None,
         )
-        .expect("jit")
-        .0;
+            .expect("jit")
+            .0;
         (jo, posix.stdout())
     }
 
@@ -7891,17 +7892,9 @@ block 0 (vph: i32) {\n\
         // JIT.
         let mut jh = Host::new();
         let (jhh, jposix) = grant(&mut jh, HEAP_BASE, HEAP_END, Vec::new());
-        let jo = compile_and_run_capture_reserved_with_host(
-            &m,
-            0,
-            &[jhh as i64],
-            &[0u8; WIN],
-            0,
-            temen_run::cap_thunk,
-            &mut jh as *mut Host as *mut core::ffi::c_void,
-        )
-        .expect("jit")
-        .0;
+        let jo = temen_run::jit_cap_run(&m, 0, &[jhh as i64], &temen_interp::MemLayout::image(vec![0u8; WIN]), 0, 0, &mut jh, None)
+            .expect("jit")
+            .0;
 
         // fd 3, 3 bytes read → 3_000003; the file and the echoed stdout both hold "Hi!".
         assert_eq!(
@@ -7973,17 +7966,9 @@ block 0 (vph: i32) {\n\
         let mut jh = Host::new();
         let (jhh, jposix) = grant(&mut jh, HEAP_BASE, HEAP_END, Vec::new());
         jposix.write_file("g", b"x");
-        let jo = compile_and_run_capture_reserved_with_host(
-            &m,
-            0,
-            &[jhh as i64],
-            &[0u8; WIN],
-            0,
-            temen_run::cap_thunk,
-            &mut jh as *mut Host as *mut core::ffi::c_void,
-        )
-        .expect("jit")
-        .0;
+        let jo = temen_run::jit_cap_run(&m, 0, &[jhh as i64], &temen_interp::MemLayout::image(vec![0u8; WIN]), 0, 0, &mut jh, None)
+            .expect("jit")
+            .0;
         assert_eq!(
             ir,
             Ok(vec![Value::I64(2)]),
@@ -8053,16 +8038,8 @@ block 0 (vph: i32) {\n\
             0,
             &mut ih,
         );
-        compile_and_run_capture_reserved_with_host(
-            &m,
-            0,
-            &[jhh as i64],
-            &[0u8; WIN],
-            0,
-            temen_run::cap_thunk,
-            &mut jh as *mut Host as *mut core::ffi::c_void,
-        )
-        .expect("jit");
+        temen_run::jit_cap_run(&m, 0, &[jhh as i64], &temen_interp::MemLayout::image(vec![0u8; WIN]), 0, 0, &mut jh, None)
+            .expect("jit");
         assert_eq!(
             iposix.read_file("f").as_deref(),
             Some(&b"Yo"[..]),
@@ -8732,17 +8709,9 @@ block 0 (vph: i32) {\n\
         let mut jh = Host::new();
         let (jhh, jposix) = grant(&mut jh, HEAP_BASE, HEAP_END, Vec::new());
         jposix.set_env("PATH", "/bin");
-        let jo = compile_and_run_capture_reserved_with_host(
-            &m,
-            0,
-            &[jhh as i64],
-            &[0u8; WIN],
-            0,
-            temen_run::cap_thunk,
-            &mut jh as *mut Host as *mut core::ffi::c_void,
-        )
-        .expect("jit")
-        .0;
+        let jo = temen_run::jit_cap_run(&m, 0, &[jhh as i64], &temen_interp::MemLayout::image(vec![0u8; WIN]), 0, 0, &mut jh, None)
+            .expect("jit")
+            .0;
         // getenv materializes "/bin\0" at the aligned heap base (20480) and returns it.
         assert_eq!(
             ir,
@@ -9617,17 +9586,9 @@ block 0 () {\n\
         let mut fuel = 5_000_000u64;
         let ir =
             run_capture_reserved_with_host(&resolved, 0, &[], &mut fuel, &[0u8; WIN], 0, &mut ih).0;
-        let jo = compile_and_run_capture_reserved_with_host(
-            &resolved,
-            0,
-            &[],
-            &[0u8; WIN],
-            0,
-            temen_run::cap_thunk,
-            &mut jh as *mut Host as *mut core::ffi::c_void,
-        )
-        .expect("jit")
-        .0;
+        let jo = temen_run::jit_cap_run(&resolved, 0, &[], &temen_interp::MemLayout::image(vec![0u8; WIN]), 0, 0, &mut jh, None)
+            .expect("jit")
+            .0;
 
         assert_eq!(
             ir,

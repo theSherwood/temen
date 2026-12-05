@@ -11,22 +11,64 @@
 ))]
 
 use std::process::Command;
-use temen_jit::{compile_and_run_with_host, JitOutcome};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use temen_jit::kernel_engine::{
+    compile_kernel_module, BoundMode, BridgeCapOutcome, KernelBridge, KernelMemory,
+};
+use temen_kernel::{FuelCell, Trap};
 use temen_text::parse_module;
 
 const CHILD: &str = "TEMEN_HOST_FAULT_CHILD";
 
-/// A cap thunk with a bug: it writes a page of the window that is not there (the reserved tail,
-/// past the 64 KiB window), without checking.
-unsafe extern "C" fn faulty_thunk(
-    vm: &temen_jit::VmCtx,
-    _buf: *mut i64,
-    _counts: u64,
-    _type_id: u32,
-    _op: u32,
-    _handle: i32,
-) {
-    unsafe { core::ptr::write_volatile(vm.window().base.add(1 << 20), 1) };
+struct FaultyBridge {
+    mem: Arc<KernelMemory>,
+}
+
+impl KernelBridge for FaultyBridge {
+    fn on_poll(&self, _: u64, _: u32, _: &mut FuelCell) -> Result<Option<(u32, i64, u64)>, Trap> {
+        Ok(None)
+    }
+    fn on_fuel_refill(&self, _: &mut FuelCell) -> Result<(), Trap> {
+        Err(Trap::OutOfFuel)
+    }
+    fn futex_wait(&self, _: u64, _: i64, _: bool, _: i64, _: &mut FuelCell) -> Result<i32, Trap> {
+        Err(Trap::ThreadFault)
+    }
+    fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
+        Err(Trap::ThreadFault)
+    }
+    fn thread_spawn(&self, _: u32, _: u32, _: i64, _: i64) -> Result<i32, Trap> {
+        Err(Trap::ThreadFault)
+    }
+    fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), Trap> {
+        Err(Trap::ThreadFault)
+    }
+    fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
+        Err(Trap::FiberFault)
+    }
+    fn fiber_resume(&self, _: i64, _: i64, _: bool, _: &mut FuelCell, _: &mut i64) -> Result<(i32, i64), Trap> {
+        Err(Trap::FiberFault)
+    }
+    fn fiber_suspend(&self, _: i64) -> Result<i64, Trap> {
+        Err(Trap::FiberFault)
+    }
+    fn cap_call(
+        &self,
+        _: i32,
+        _: u32,
+        _: u32,
+        _: &[i64],
+        _: &mut [i64],
+        _: u32,
+        _: &mut FuelCell,
+        _: &mut i64,
+    ) -> Result<BridgeCapOutcome, Trap> {
+        // Deliberate host bug: write past the 64 KiB mapped prefix into the reserved tail.
+        // SAFETY: death-test child intentionally faults on the guard tail.
+        unsafe { core::ptr::write_volatile(self.mem.base().add(1 << 20), 1) };
+        Ok(BridgeCapOutcome::Ready)
+    }
 }
 
 const CALLS_THE_THUNK: &str = "memory 16
@@ -40,7 +82,7 @@ block 0 () {
 }
 ";
 
-/// The child: runs the module, whose thunk faults. Does nothing unless the parent started it.
+/// The child: runs the module, whose bridge faults. Does nothing unless the parent started it.
 #[test]
 fn child_a_thunk_faults_on_the_window() {
     if std::env::var_os(CHILD).is_none() {
@@ -48,12 +90,17 @@ fn child_a_thunk_faults_on_the_window() {
     }
     let m = parse_module(CALLS_THE_THUNK).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    let out = compile_and_run_with_host(&m, 0, &[], faulty_thunk, core::ptr::null_mut());
+    let km = compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile");
+    let mem = KernelMemory::try_new_growable(16, 22, &[]).expect("mem");
+    let poll = AtomicU64::new(0);
+    let mut fuel = FuelCell::unlimited();
+    let mut tls = 0i64;
+    let bridge: Arc<dyn KernelBridge> = Arc::new(FaultyBridge {
+        mem: Arc::clone(&mem),
+    });
+    let out = km.run_entry(0, &[], &mem, &poll, &mut fuel, &mut tls, bridge);
     // Reached only if the fault did not kill the process.
-    match out {
-        Ok(JitOutcome::Trapped(k)) => println!("SURVIVED: trapped {k:?}"),
-        other => println!("SURVIVED: {other:?}"),
-    }
+    println!("SURVIVED: {out:?}");
 }
 
 #[cfg(debug_assertions)]

@@ -15,7 +15,7 @@
 
 use temen_interp::{Inspector, Stop, Value};
 use temen_ir::DEFAULT_RESERVED_LOG2;
-use temen_jit::{CompiledModule, JitOutcome, TrapKind, INERT_CAP_THUNK};
+use temen_jit::{CompiledModule, JitOutcome, TrapKind};
 use temen_text::parse_module;
 
 /// Compile `src` to a runnable module (mirrors `jit_srcloc`), keeping the `CompiledModule` so the
@@ -23,21 +23,7 @@ use temen_text::parse_module;
 fn compile(src: &str) -> CompiledModule {
     let m = parse_module(src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    CompiledModule::compile(
-        &m,
-        0,
-        INERT_CAP_THUNK,
-        core::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None, // fuel
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compiles")
+    CompiledModule::compile_with_reserved(&m, 0, DEFAULT_RESERVED_LOG2).expect("jit compiles")
 }
 
 /// A single-frame fault: an 8-byte store at 65532 in a 64 KiB (`memory 16`) window writes

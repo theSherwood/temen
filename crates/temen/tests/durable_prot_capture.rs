@@ -246,10 +246,7 @@ fn restore_re_establishes_ro_so_a_thawed_write_faults() {
 
 #[test]
 fn jit_re_establishes_ro_so_a_thawed_write_faults() {
-    use core::ffi::c_void;
-    use temen_jit::{
-        compile_and_run_capture_reserved_with_host_prots, JitOutcome, TrapKind, WindowProt,
-    };
+    use temen_jit::{JitOutcome, TrapKind};
 
     let mut m = temen_text::parse_module(STORE_SRC).expect("parse");
     m.memory = Some(Memory {
@@ -266,29 +263,14 @@ fn jit_re_establishes_ro_so_a_thawed_write_faults() {
     let art = freeze_with_prots(&m, &window, &prots, SIZE_LOG2, &host).expect("freeze");
     let mut rhost = Host::new();
     let (rwin, rprots, _) = restore_with_prots(&art, &m, &mut rhost).expect("restore");
-    let jit_prots: Vec<WindowProt> = rprots
-        .iter()
-        .map(|p| match p {
-            PageProt::Ro => WindowProt::Ro,
-            PageProt::Unmapped => WindowProt::Unmapped,
-            PageProt::Rw | PageProt::Backed { .. } => WindowProt::Rw,
-        })
-        .collect();
+    let thawed = MemLayout::from_dense(rwin.clone(), &rprots, WINDOW as u64);
 
     // Thaw on the JIT with the restored protections: the store into the Ro page faults (real
     // mprotect/VirtualProtect → guard → MemoryFault), exactly as on the interpreter above.
     let mut h = Host::new();
-    let (faulted, _) = compile_and_run_capture_reserved_with_host_prots(
-        &m,
-        0,
-        &[0i64],
-        &rwin,
-        &jit_prots,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut h as *mut Host as *mut c_void,
-    )
-    .expect("jit compiles");
+    let (faulted, _) =
+        temen_run::jit_cap_run(&m, 0, &[0i64], &thawed, SIZE_LOG2, 0, &mut h, None)
+            .expect("jit compiles");
     assert!(
         matches!(faulted, JitOutcome::Trapped(TrapKind::MemoryFault)),
         "a JIT store to a restored Ro page must fault, got {faulted:?}"
@@ -296,17 +278,9 @@ fn jit_re_establishes_ro_so_a_thawed_write_faults() {
 
     // Control: no protections re-established — the same store succeeds on the JIT.
     let mut h2 = Host::new();
-    let (ok, _) = compile_and_run_capture_reserved_with_host_prots(
-        &m,
-        0,
-        &[0i64],
-        &rwin,
-        &[], // all Rw
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut h2 as *mut Host as *mut c_void,
-    )
-    .expect("jit compiles");
+    let bare = MemLayout::image(rwin);
+    let (ok, _) = temen_run::jit_cap_run(&m, 0, &[0i64], &bare, SIZE_LOG2, 0, &mut h2, None)
+        .expect("jit compiles");
     assert!(
         matches!(ok, JitOutcome::Returned(_)),
         "without the Ro protection the JIT store succeeds, got {ok:?}"

@@ -3,8 +3,8 @@
 //! themselves are pinned on every tier by `instantiate_record.rs`, and the retired carve forms by
 //! `carve_spawn_refused.rs` (#1867).
 
-use temen_interp::{run_capture_reserved_with_host, Host, Trap, Value};
-use temen_jit::{compile_and_run_capture_reserved_with_host, JitOutcome};
+use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Trap, Value};
+use temen_jit::JitOutcome;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -30,17 +30,18 @@ fn both(src: &str, win_log2: u8) -> Both {
     let mut fuel = 5_000_000u64;
     let (ir, imem) =
         run_capture_reserved_with_host(&m, 0, &[Value::I32(ih)], &mut fuel, &init, 0, &mut hi);
-    let (jo, jmem) = compile_and_run_capture_reserved_with_host(
+    let (jo, jmem) = temen_run::jit_cap_run(
         &m,
         0,
         &[jh as i64],
-        &init,
+        &MemLayout::image(init),
         0,
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut core::ffi::c_void,
+        0,
+        &mut hj,
+        None,
     )
     .expect("jit");
-    (ir, imem, jo, jmem)
+    (ir, imem, jo, jmem.bytes().to_vec())
 }
 
 /// §3.6 parity — `child_offer` (op 14) on the JIT is a **probeable refusal, never a trap**:

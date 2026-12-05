@@ -12,13 +12,8 @@
 //! lane back** — under a cap of 1 a waiter that kept it would prevent the very peer that would
 //! satisfy it from running, and each of these programs would deadlock instead of completing.
 
-use core::ffi::c_void;
 use temen_interp::{run_with_host, Host, Value};
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, GrantChildHooks, JitOutcome};
-
-fn grant_hooks(host: *mut Host) -> GrantChildHooks {
-    temen_run::production_grant_hooks(temen_run::CapCtx::Raw(host))
-}
+use temen_jit::JitOutcome;
 
 fn module(text: &str) -> temen_ir::Module {
     let m = temen_text::parse_module(text).expect("parse");
@@ -27,25 +22,20 @@ fn module(text: &str) -> temen_ir::Module {
 }
 
 /// Run `m` on both engines under `lane_cap` and return `(interp, jit)`.
-///
-/// The JIT learns its lane through the grant hooks, which carry the host's `(domain id, lane cap)` —
-/// the same pair a §14 child's chain gets its parent entry from. That is why these runs pass hooks
-/// even though none of these programs has an `Instantiator`.
 fn both(m: &temen_ir::Module, lane_cap: i64) -> (i64, i64) {
     let one = |cap: i64, jit: bool| -> i64 {
         let mut host = Host::new();
         host.set_lane_cap(cap);
         if jit {
-            let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+            let (jo, _) = temen_run::jit_cap_run(
                 m,
                 0,
                 &[],
-                &[],
+                &temen_interp::MemLayout::image(Vec::new()),
                 temen_ir::DEFAULT_RESERVED_LOG2,
-                temen_run::cap_thunk,
-                &mut host as *mut Host as *mut c_void,
-                Some(temen_run::module_resolver),
-                Some(grant_hooks(&mut host as *mut Host)),
+                0,
+                &mut host,
+                None,
             )
             .expect("jit run");
             match jo {
@@ -273,16 +263,15 @@ fn a_lane_of_zero_faults_rather_than_hanging() {
 
     let mut host = Host::new();
     host.set_lane_cap(0);
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jo, _) = temen_run::jit_cap_run(
         &m,
         0,
         &[],
-        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
         temen_ir::DEFAULT_RESERVED_LOG2,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(grant_hooks(&mut host as *mut Host)),
+        0,
+        &mut host,
+        None,
     )
     .expect("jit run");
     assert!(

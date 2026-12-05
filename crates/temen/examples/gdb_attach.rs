@@ -20,7 +20,7 @@
 //! `bt` frame reads `compute (...) at compute.c:3`, not the synthesized `fn0`.
 
 use temen_ir::DEFAULT_RESERVED_LOG2;
-use temen_jit::{CompiledModule, INERT_CAP_THUNK};
+use temen_jit::CompiledModule;
 use temen_text::parse_module;
 
 // Same fixture as the CI test: three computing ops mapped to source lines 2, 3, 4 of "compute.c".
@@ -49,21 +49,8 @@ debug.var 0 "t" ssalist 1 0 1 2 "int" 0
 fn main() {
     let m = parse_module(COMPUTE_DBG).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    let mut cm = CompiledModule::compile(
-        &m,
-        0,
-        INERT_CAP_THUNK,
-        core::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None, // fuel
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compiles");
+    let mut cm = CompiledModule::compile_with_reserved(&m, 0, DEFAULT_RESERVED_LOG2)
+        .expect("jit compiles");
 
     // Register with gdb. The guard must outlive the run() below (and is independent of `cm`).
     let _reg = cm.register_with_gdb().expect("a -g module registers");

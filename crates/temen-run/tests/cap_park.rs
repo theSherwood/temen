@@ -969,20 +969,29 @@ block 0 (vh: i32) {
         })),
         CapState::Stateless,
     ));
-    let interrupt = temen_jit::Interrupt::new();
-    let kill = Arc::clone(&interrupt);
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<temen_run::DomainControl>();
     let watchdog = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        kill.fire();
+        if let Ok(ctrl) = ctrl_rx.recv_timeout(GIVE_UP) {
+            std::thread::sleep(Duration::from_millis(50));
+            ctrl.end(temen_kernel::ContextExit::Trapped(
+                temen_kernel::Trap::OutOfFuel,
+            ));
+        }
     });
     let started = Instant::now();
-    let outcome = temen_jit::compile_and_run_with_host_interruptible(
+    let opts = temen_run::JitCapOpts {
+        on_domain_created: Some(std::sync::Arc::new(move |_, ctrl| {
+            let _ = ctrl_tx.send(ctrl);
+        })),
+        ..temen_run::JitCapOpts::default()
+    };
+    let (outcome, _) = temen_run::jit_cap_run_opts(
         &m,
         0,
         &[i64::from(h)],
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut core::ffi::c_void,
-        &interrupt,
+        &temen_interp::MemLayout::image(Vec::new()),
+        &mut host,
+        opts,
     )
     .expect("the JIT compiles it");
     let took = started.elapsed();

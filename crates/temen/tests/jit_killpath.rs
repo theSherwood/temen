@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use temen_interp::{run, Trap, Value};
 use temen_ir::SpawnRec;
-use temen_jit::{compile_and_run, compile_and_run_with_host_interruptible, JitOutcome, TrapKind};
+use temen_jit::{compile_and_run, JitOutcome, TrapKind};
 use temen_run::Limits;
 use temen_text::parse_module;
 use temen_verify::verify_module;
@@ -86,21 +86,31 @@ fn jit_with_watchdog(src: &str, delay: Duration) -> JitOutcome {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
 
-    let interrupt = temen_jit::Interrupt::new();
-    let wd = interrupt.clone();
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<temen_run::DomainControl>();
     let watchdog = std::thread::spawn(move || {
-        std::thread::sleep(delay);
-        wd.fire(); // request the kill
+        if let Ok(ctrl) = ctrl_rx.recv_timeout(Duration::from_secs(30)) {
+            std::thread::sleep(delay);
+            ctrl.end(temen_kernel::ContextExit::Trapped(
+                temen_kernel::Trap::OutOfFuel,
+            ));
+        }
     });
 
-    // The guest makes no `call.cap`, so the thunk is never invoked — a null ctx is never read.
-    let outcome = compile_and_run_with_host_interruptible(
+    let mut host = temen_interp::Host::new();
+    let opts = temen_run::JitCapOpts {
+        fuel: Some(u64::MAX),
+        on_domain_created: Some(std::sync::Arc::new(move |_, ctrl| {
+            let _ = ctrl_tx.send(ctrl);
+        })),
+        ..temen_run::JitCapOpts::default()
+    };
+    let (outcome, _) = temen_run::jit_cap_run_opts(
         &m,
         0,
         &[0i64],
-        temen_run::cap_thunk,
-        core::ptr::null_mut(),
-        &interrupt,
+        &temen_interp::MemLayout::image(Vec::new()),
+        &mut host,
+        opts,
     )
     .expect("jit compiles");
     watchdog.join().unwrap();
@@ -155,9 +165,8 @@ fn jit_killpath_stops_infinite_tail_recursion() {
 #[test]
 fn jit_armed_finite_run_completes_normally() {
     let _serial = serial();
-    // Arm the kill-path on a *finite* program whose watchdog is set far enough out that it never
-    // fires before the program finishes: the per-iteration poll sees the cell stay zero and never
-    // false-trips, so the run returns its real result. (Also the interp/JIT agree on that result.)
+    // Arm the kill-path on a *finite* program whose watchdog never fires: the per-iteration poll
+    // sees the poll word stay zero and never false-trips, so the run returns its real result.
     let m = parse_module(FINITE_COUNTDOWN).expect("parse");
     verify_module(&m).expect("verify");
 
@@ -165,14 +174,19 @@ fn jit_armed_finite_run_completes_normally() {
     let interp = run(&m, 0, &[Value::I32(1000)], &mut fuel).expect("interp ok");
     assert_eq!(interp, vec![Value::I32(0)], "countdown returns 0");
 
-    let interrupt = temen_jit::Interrupt::new(); // armed, but we never set it
-    let jit = compile_and_run_with_host_interruptible(
+    let mut host = temen_interp::Host::new();
+    let opts = temen_run::JitCapOpts {
+        fuel: Some(u64::MAX),
+        on_domain_created: Some(std::sync::Arc::new(|_, _ctrl| {})),
+        ..temen_run::JitCapOpts::default()
+    };
+    let (jit, _) = temen_run::jit_cap_run_opts(
         &m,
         0,
         &[1000i64],
-        temen_run::cap_thunk,
-        core::ptr::null_mut(),
-        &interrupt,
+        &temen_interp::MemLayout::image(Vec::new()),
+        &mut host,
+        opts,
     )
     .expect("jit compiles");
     assert_eq!(

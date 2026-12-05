@@ -6,11 +6,10 @@
 //! the limit are the process's.
 #![cfg(unix)]
 
-use core::ffi::c_void;
 use temen_fs::{FS_MAP_REGION, FS_OPEN, O_READ, O_WRITE};
 use temen_interp::{cap_id, run_with_host, Host, Value, WindowMem};
 use temen_ir::errno::EMFILE;
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, JitOutcome};
+use temen_jit::JitOutcome;
 
 /// The soft limit the test runs under: a pool of 256 less the host's 64.
 const SOFT_LIMIT: u64 = 256;
@@ -48,19 +47,18 @@ fn mint(jit: bool) -> i64 {
     host.set_region_factory(temen_run::new_shared_region);
     let a = host.grant_address_space(0, 1 << 16);
     if jit {
-        let ctx = &mut host as *mut Host as *mut c_void;
-        let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
-            &m,
-            0,
-            &[a as i64],
-            &[],
-            24,
-            temen_run::cap_thunk,
-            ctx,
-            None,
-            None,
-        )
-        .expect("jit run");
+        let (jo, _) =
+            temen_run::jit_cap_run(
+                &m,
+                0,
+                &[a as i64],
+                &temen_interp::MemLayout::image(Vec::new()),
+                24,
+                0,
+                &mut host,
+                None,
+            )
+            .expect("jit run");
         match jo {
             JitOutcome::Returned(v) => v[0],
             o => panic!("the JIT ends abnormally: {o:?}"),

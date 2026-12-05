@@ -5,8 +5,8 @@
 //! JIT (which lowers it to an inline load of the same host-owned fuel cell) must agree, with counted
 //! fuel armed on both.
 
-use temen_interp::{run, Value};
-use temen_jit::{compile_and_run_with_host_fuel, JitOutcome};
+use temen_interp::{run, Host, MemLayout, Value};
+use temen_jit::JitOutcome;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -48,14 +48,18 @@ block 2 (vb2: i64) {
 fn jit_i64(src: &str, args: &[i64], budget: u64) -> i64 {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut cell: u64 = budget;
-    let outcome = compile_and_run_with_host_fuel(
+    let mut host = Host::new();
+    let opts = temen_run::JitCapOpts {
+        fuel: Some(budget),
+        ..temen_run::JitCapOpts::default()
+    };
+    let (outcome, _) = temen_run::jit_cap_run_opts(
         &m,
         0,
         args,
-        temen_run::cap_thunk,
-        core::ptr::null_mut(),
-        &mut cell,
+        &MemLayout::image(Vec::new()),
+        &mut host,
+        opts,
     )
     .expect("jit compiles");
     match outcome {

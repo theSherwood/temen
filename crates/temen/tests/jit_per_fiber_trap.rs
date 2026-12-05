@@ -19,27 +19,13 @@
 
 use temen_interp::run_traced;
 use temen_ir::DEFAULT_RESERVED_LOG2;
-use temen_jit::{CompiledModule, JitOutcome, TrapKind, INERT_CAP_THUNK};
+use temen_jit::{CompiledModule, JitOutcome, TrapKind};
 use temen_text::parse_module;
 
 fn compile(src: &str) -> CompiledModule {
     let m = parse_module(src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    CompiledModule::compile(
-        &m,
-        0,
-        INERT_CAP_THUNK,
-        core::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None, // fuel
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compiles")
+    CompiledModule::compile_with_reserved(&m, 0, DEFAULT_RESERVED_LOG2).expect("jit compiles")
 }
 
 /// The interpreter's trapping-fiber attribution for `src` (the oracle): `Some(handle)` / `Some(-1)`

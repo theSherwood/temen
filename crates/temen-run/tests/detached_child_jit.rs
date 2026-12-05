@@ -13,13 +13,10 @@
 #[path = "support/detached.rs"]
 mod detached;
 
-use core::ffi::c_void;
-use core::ptr::null_mut;
 use detached::{
-    grant_hooks, host, interp_on_reserved, jit_on_reserved, module, nester,
-    parent_room_after_refusal, rec, within_a_minute,
+    host, interp_on_reserved, jit_on_reserved, module, nester, parent_room_after_refusal, rec,
+    within_a_minute,
 };
-use std::sync::Mutex;
 use temen_interp::{cap_id, run_with_host, Host, MemLayout, Trap, Value};
 use temen_ir::{SpawnRec, SpawnRefusal};
 
@@ -27,7 +24,7 @@ use temen_ir::{SpawnRec, SpawnRefusal};
 const NO_ROOM: i64 = SpawnRefusal::Room.errno();
 /// What a durable spawner's spawn of a module it cannot freeze answers (#2864).
 const NOT_FREEZABLE: i64 = SpawnRefusal::Module.errno();
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, GrantChild, JitOutcome};
+use temen_jit::JitOutcome;
 
 /// "hello-de" as a little-endian i64 — the word the child reads at `args_base + 8`.
 const ARGV_WORD: i64 = i64::from_le_bytes(*b"hello-de");
@@ -161,15 +158,32 @@ fn a_detached_child_on_the_jit_matches_the_interpreter() {
                               // The budget holds the child's window and the 16 KiB it grows (#1909: growth spends it too).
     let quota = (1 << 16) + (1 << 14);
     assert_eq!(run_interp(&p, &c, quota), want, "interpreter oracle");
-    let before = temen_jit::child_compiles();
-    assert_eq!(
-        run_jit(&p, &c, quota),
-        want,
-        "the JIT-hosted detached child"
-    );
+    let cache = temen_run::JitCodeCache::new();
+    let (mut host, h) = host(&c, quota);
+    let args = [h[0] as i64, h[1] as i64, h[2] as i64];
+    let opts = temen_run::JitCapOpts {
+        reserved_log2: temen_ir::DEFAULT_RESERVED_LOG2,
+        code_cache: Some(cache.clone()),
+        ..temen_run::JitCapOpts::default()
+    };
+    let (jo, _) = temen_run::jit_cap_run_opts(
+        &p,
+        0,
+        &args,
+        &temen_interp::MemLayout::image(Vec::new()),
+        &mut host,
+        opts,
+    )
+    .expect("jit run");
+    let got = match jo {
+        JitOutcome::Returned(ref v) => v.first().copied().unwrap_or(-1),
+        ref o => panic!("jit ended abnormally: {o:?}"),
+    };
+    assert_eq!(got, want, "the JIT-hosted detached child");
     assert!(
-        temen_jit::child_compiles() > before,
-        "the child was JIT-compiled (not served by the interpreter)"
+        cache.compiled() >= 2,
+        "both parent and child were JIT-compiled (not served by the interpreter), got {}",
+        cache.compiled()
     );
 }
 
@@ -493,16 +507,15 @@ fn a_detached_spawn_trapping_on_its_grant_records_charges_nothing() {
     let c = module(CHILD);
     let (mut host, h) = host(&c, 1 << 20);
     let args = [h[0] as i64, h[1] as i64, h[2] as i64];
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jo, _) = temen_run::jit_cap_run(
         &p,
         0,
         &args,
-        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
         temen_ir::DEFAULT_RESERVED_LOG2,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(grant_hooks(&mut host as *mut Host)),
+        0,
+        &mut host,
+        None,
     )
     .expect("jit run");
     assert!(
@@ -513,118 +526,6 @@ fn a_detached_spawn_trapping_on_its_grant_records_charges_nothing() {
         .cap_call(cap_id::BUDGET, 1, h[2], &[1], 1, None)
         .expect("read")[0];
     assert_eq!(room, 1 << 20, "the trap handed the window back");
-}
-
-/// #1972 — the JIT's detached spawn admits a child (`budget_mem_take`) and builds it
-/// (`build_detached`) in two hook calls, and a concurrent run's hooks each take the parent's lock on
-/// their own. So two vCPUs of one domain can admit, admit, build, build. Each build must still give
-/// its child the lane and the `"budget"` that child's own admission charged. While the admission left
-/// them on the parent for the next build to take, child A got B's and child B got neither.
-#[test]
-fn two_interleaved_detached_spawns_each_get_their_own_lane_and_budget() {
-    const WINDOW: u64 = 1 << 16;
-    let mut host = Host::new();
-    let root = host.grant_budget(-1, -1, -1);
-    let (a, b) = {
-        let mut split = |mem: i64, lane: i64| {
-            host.cap_call(cap_id::BUDGET, 0, root, &[-1, mem, -1, -1, lane], 1, None)
-                .expect("split")[0] as i32
-        };
-        (split(1 << 20, 1), split(1 << 19, 2))
-    };
-    let cell = Mutex::new(host);
-    let hooks = temen_run::production_grant_hooks(temen_run::CapCtx::Locked(&cell));
-    let ctx = &cell as *const Mutex<Host> as *mut c_void;
-    let build = |budget: i32, lane: i64| -> GrantChild {
-        let mut gc = GrantChild {
-            ctx: null_mut(),
-            retained_ctx: null_mut(),
-            inst_handle: 0,
-            as_handle: 0,
-            grant_handle: 0,
-            jit_table_log2: 0,
-            holds_jit: false,
-            domain: 0,
-            lane_cap: -1,
-            parent_domain: 0,
-            parent_lane_cap: -1,
-            pages: std::ptr::null(),
-        };
-        let vm = temen_jit::VmCtx::new(temen_jit::InstanceAddrs::NONE, temen_jit::Window::NONE);
-        let reservation = 1u64 << temen_ir::DEFAULT_RESERVED_LOG2;
-        // SAFETY: `ctx` is the locked parent cell the hooks were made for; with no grant records,
-        // nothing is read from the (null) window.
-        let built = unsafe {
-            (hooks.build_detached)(
-                ctx,
-                null_mut(),
-                0,
-                0,
-                0,
-                reservation,
-                budget,
-                WINDOW,
-                temen_ir::WINDOW_RUNS,
-                lane,
-                u32::MAX, // no pager
-                &mut gc,
-                &vm,
-            )
-        };
-        assert_eq!(built, 1, "the build trapped {:?}", vm.ended());
-        gc
-    };
-    let take = |budget: i32| -> (i64, i64) {
-        let mut lane = 0i64;
-        // SAFETY: as above; `lane` is writable.
-        let taken = unsafe {
-            (hooks.budget_mem_take)(ctx, budget, WINDOW, temen_ir::WINDOW_RUNS, &mut lane)
-        };
-        (taken, lane)
-    };
-    let (ta, tb) = (take(a), take(b));
-    assert_eq!(
-        (ta, tb),
-        ((0, 1), (0, 2)),
-        "both admitted, with their lanes, before either is built"
-    );
-    let lanes = [ta.1, tb.1];
-    let (ca, cb) = (build(a, lanes[0]), build(b, lanes[1]));
-    let room = |gc: &GrantChild| -> i64 {
-        // SAFETY: `gc.ctx` is the child powerbox cell the build filled, not yet released.
-        let child = unsafe { &*(gc.ctx as *const Mutex<Host>) };
-        let mut h = child.lock().unwrap();
-        let budget = h
-            .resolve_cap_name("budget")
-            .expect("the child holds a budget");
-        h.cap_call(cap_id::BUDGET, 1, budget, &[1], 1, None)
-            .expect("read")[0]
-    };
-    assert_eq!(
-        (ca.lane_cap, room(&ca)),
-        (1, (1 << 20) - WINDOW as i64),
-        "child A: its own lane and budget"
-    );
-    assert_eq!(
-        (cb.lane_cap, room(&cb)),
-        (2, (1 << 19) - WINDOW as i64),
-        "child B: its own lane and budget"
-    );
-    // Each child hands back the lane stamped on it when it is reaped, so the parent's Σ returns to 0.
-    // SAFETY: as above; each child's two refs are released once each.
-    unsafe {
-        (hooks.lane_give)(ctx, ca.lane_cap);
-        (hooks.lane_give)(ctx, cb.lane_cap);
-        for c in [&ca, &cb] {
-            (hooks.release)(c.ctx);
-            (hooks.release)(c.retained_ctx);
-        }
-    }
-    assert_eq!(
-        cell.lock().unwrap().granted_lanes(),
-        0,
-        "every lane came back"
-    );
 }
 
 #[test]
@@ -956,16 +857,15 @@ fn premap_host(child: &temen_ir::Module) -> (Host, [i32; 4]) {
 fn run_premap_jit(parent: &temen_ir::Module, child: &temen_ir::Module) -> i64 {
     let (mut host, h) = premap_host(child);
     let args = [h[0] as i64, h[1] as i64, h[2] as i64, h[3] as i64];
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jo, _) = temen_run::jit_cap_run(
         parent,
         0,
         &args,
-        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
         temen_ir::DEFAULT_RESERVED_LOG2,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(grant_hooks(&mut host as *mut Host)),
+        0,
+        &mut host,
+        None,
     )
     .expect("jit run");
     match jo {

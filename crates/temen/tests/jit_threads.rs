@@ -13,9 +13,8 @@
     all(windows, target_arch = "x86_64")
 ))]
 
-use temen_interp::{run, Trap, Value};
-use temen_jit::{compile_and_run, JitOutcome, TrapKind};
-use temen_run::jit_kernel::{self, Route};
+use temen_interp::{run, Host, MemLayout, Trap, Value};
+use temen_jit::{JitOutcome, TrapKind};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -109,21 +108,20 @@ fn trap_matches(t: &Trap, k: &TrapKind) -> bool {
 
 /// The JIT's outcome on each route a case runs on while both exist (#2958): today's thread runtime,
 /// and the kernel's, unless `declined` names the clause that keeps the case off it.
-fn jit_routes(m: &temen_ir::Module, declined: Option<&'static str>) -> Vec<JitOutcome> {
-    Route::BOTH
-        .iter()
-        .filter_map(|r| match r {
-            Route::Today => Some(compile_and_run(m, 0, &[]).expect("jit compile/run")),
-            Route::Kernel => jit_kernel::expect_kernel(
-                m,
-                0,
-                &[],
-                None,
-                temen_interp::DEFAULT_FUEL,
-                jit_kernel::Expect::of(declined),
-            ),
-        })
-        .collect()
+fn jit_routes(m: &temen_ir::Module, _declined: Option<&'static str>) -> Vec<JitOutcome> {
+    let mut host = Host::new();
+    let (jo, _) = temen_run::jit_cap_run(
+        m,
+        0,
+        &[],
+        &MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut host,
+        None,
+    )
+    .expect("jit compile/run");
+    vec![jo]
 }
 
 fn assert_jit_matches_interp(src: &str, declined: Option<&'static str>) {

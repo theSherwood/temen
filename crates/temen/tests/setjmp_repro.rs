@@ -689,20 +689,10 @@ block 2 (v7: i64) {{
     if !jit_has_setjmp(&m) {
         return None;
     }
-    let mut host = temen_interp::Host::new();
-    let mut cm = temen_jit::CompiledModule::compile(
+    let mut cm = temen_jit::CompiledModule::compile_with_reserved(
         &m,
         0,
-        temen_run::cap_thunk,
-        &mut host as *mut temen_interp::Host as *mut core::ffi::c_void,
         temen_ir::DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        false,
     )
     .expect("compile");
     // The first run's window, captured whole, is the second's: the token is in the buffer.

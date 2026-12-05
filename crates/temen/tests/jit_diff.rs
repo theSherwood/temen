@@ -1185,9 +1185,7 @@ block 0 (v0: i64, v1: f64) {
 #[cfg(any(unix, windows))]
 #[test]
 fn jit_cap_memory_escape_oracle_grown_tail() {
-    use core::ffi::c_void;
-    use temen_interp::{run_capture_reserved_with_host, Host, Value};
-    use temen_jit::compile_and_run_capture_reserved_with_host;
+    use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
 
     const OFF: u64 = 80 * 1024; // 81920 = 5 * 16 KiB: in the tail (prefix is 64 KiB), page-aligned
     const MARKER: i64 = 0x0123_4567_89ab_cdefu64 as i64;
@@ -1220,16 +1218,18 @@ fn jit_cap_memory_escape_oracle_grown_tail() {
     // reserved_log2 = 18 (256 KiB) ⇒ a reserved tail above the 64 KiB prefix; OFF is in it.
     let (interp, imem) =
         run_capture_reserved_with_host(&m, 0, &[Value::I32(mi)], &mut fuel, &init, 18, &mut hi);
-    let (jit, jmem) = compile_and_run_capture_reserved_with_host(
+    let (jit, jmem) = temen_run::jit_cap_run(
         &m,
         0,
         &[mj as i64],
-        &init,
+        &MemLayout::image(init),
         18,
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut c_void,
+        0,
+        &mut hj,
+        None,
     )
     .expect("jit compiles");
+    let jmem = jmem.bytes().to_vec();
 
     // Both grow the page and load the marker back.
     assert_eq!(
@@ -1272,9 +1272,7 @@ fn jit_cap_memory_escape_oracle_grown_tail() {
 #[cfg(any(unix, windows))]
 #[test]
 fn jit_cap_shared_region_aliases_differential() {
-    use core::ffi::c_void;
-    use temen_interp::{run_capture_reserved_with_host, Host, Value};
-    use temen_jit::compile_and_run_capture_reserved_with_host;
+    use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
 
     const MARKER: i64 = 0x0123_4567_89ab_cdefu64 as i64;
     let src = format!(
@@ -1311,16 +1309,18 @@ fn jit_cap_shared_region_aliases_differential() {
     let mut fuel = 1_000_000u64;
     let (interp, imem) =
         run_capture_reserved_with_host(&m, 0, &[Value::I32(ri)], &mut fuel, &init, 0, &mut hi);
-    let (jit, jmem) = compile_and_run_capture_reserved_with_host(
+    let (jit, jmem) = temen_run::jit_cap_run(
         &m,
         0,
         &[rj as i64],
-        &init,
+        &MemLayout::image(init),
         0,
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut c_void,
+        0,
+        &mut hj,
+        None,
     )
     .expect("jit compiles");
+    let jmem = jmem.bytes().to_vec();
 
     assert_eq!(
         interp.expect("interp runs"),
@@ -1350,9 +1350,7 @@ fn jit_cap_shared_region_aliases_differential() {
 #[cfg(any(unix, windows))]
 #[test]
 fn jit_cap_ending_an_alias_leaves_the_region_alone_differential() {
-    use core::ffi::c_void;
-    use temen_interp::{run_capture_reserved_with_host, Host, Value};
-    use temen_jit::compile_and_run_capture_reserved_with_host;
+    use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
 
     const MARKER: i64 = 0x0123_4567_89ab_cdefu64 as i64;
     const EEXIST: i64 = -17;
@@ -1411,16 +1409,18 @@ fn jit_cap_ending_an_alias_leaves_the_region_alone_differential() {
     let mut fuel = 1_000_000u64;
     let args = [Value::I32(ri), Value::I32(mi)];
     let (interp, imem) = run_capture_reserved_with_host(&m, 0, &args, &mut fuel, &init, 0, &mut hi);
-    let (jit, jmem) = compile_and_run_capture_reserved_with_host(
+    let (jit, jmem) = temen_run::jit_cap_run(
         &m,
         0,
         &[rj as i64, mj as i64],
-        &init,
+        &MemLayout::image(init),
         0,
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut c_void,
+        0,
+        &mut hj,
+        None,
     )
     .expect("jit compiles");
+    let jmem = jmem.bytes().to_vec();
 
     // The refused map, A still the region's (17 seen at B, and kept there past the protect),
     // then each end, and the map after the protect.
@@ -1587,54 +1587,11 @@ fn jit_cap_maps_refuses_the_same_page_op_differential() {
 #[cfg(unix)]
 mod cap {
     use super::*;
-    use core::ffi::c_void;
     use temen_interp::{
-        run_capture_reserved_with_host, run_with_host, GuestMem, Host, StreamRole, Trap, Value,
+        run_capture_reserved_with_host, run_with_host, Host, MemLayout, StreamRole, Trap, Value,
     };
-    use temen_jit::{compile_and_run_capture_reserved_with_host, compile_and_run_with_host};
-    use temen_run::MprotectWindow;
     use temen_text::parse_module;
     use temen_verify::verify_module;
-
-    /// Bridge the JIT's `CapThunk` ABI to the interpreter's `Host::cap_dispatch_slots`.
-    /// This is the host "trampoline" (§9) a real embedder supplies; here it drives the same
-    /// mock Host the interpreter uses, so the two backends share capability semantics.
-    ///
-    /// # Safety
-    /// Honours the `CapThunk` contract: `vm` is the calling instance's live context, whose powerbox
-    /// is a `*mut Host`, and `buf` its call buffer.
-    unsafe extern "C" fn cap_thunk(
-        vm: &temen_jit::VmCtx,
-        buf: *mut i64,
-        counts: u64,
-        type_id: u32,
-        op: u32,
-        handle: i32,
-    ) {
-        let host = &mut *(vm.cap_ctx as *mut Host);
-        let (arg_slots, out) = temen_jit::cap_slots(buf, counts);
-        let w = vm.window();
-        let (mem_base, mem_size, mem_reserved) = (w.base, w.mapped, w.reserved);
-        // The production JIT-side guest window: `map`/`unmap`/`protect` backed by real `mprotect`
-        // (incl. growth into the reserved tail), mirrored by a software page map so the Memory cap is
-        // bit-identical to the interpreter's paged `Mem` — exactly what this differential checks.
-        let mut wm = MprotectWindow::new(mem_base, mem_size, mem_reserved);
-        let gm: Option<&mut dyn GuestMem> = if mem_base.is_null() {
-            None
-        } else {
-            Some(&mut wm)
-        };
-
-        match host.cap_call(type_id, op, handle, arg_slots, 1, gm) {
-            Ok(res) => {
-                for (o, r) in out.iter_mut().zip(res) {
-                    *o = r;
-                }
-            }
-            // The host's trap on the one wire code, as `temen_run::cap_thunk` reports it (#1735).
-            Err(t) => vm.raise(t.code()),
-        }
-    }
 
     /// Drive `src(args)` through the interpreter (on `hi`) and the JIT (on `hj`) and assert
     /// they agree on the result/trap/exit *and* on the observable host effects. `hi` and `hj`
@@ -1648,9 +1605,11 @@ mod cap {
         let mut fuel = 10_000_000u64;
         let interp = run_with_host(&m, 0, args, &mut fuel, hi);
         let slots: Vec<i64> = args.iter().copied().map(to_slot).collect();
-        let jit =
-            compile_and_run_with_host(&m, 0, &slots, cap_thunk, hj as *mut Host as *mut c_void)
-                .expect("jit compiles");
+        let init = MemLayout::image(m.memory.map_or_else(Vec::new, |mem| {
+            vec![0u8; 1usize << mem.size_log2]
+        }));
+        let (jit, _) = temen_run::jit_cap_run(&m, 0, &slots, &init, 0, 0, hj, None)
+            .expect("jit compiles");
 
         compare_outcome(interp, jit, &results_ty, src, args);
         assert_eq!(hi.stdout, hj.stdout, "stdout differs on {src:?}");
@@ -2035,16 +1994,18 @@ block 0 (v0: i32) {
             let mut fuel = 10_000_000u64;
             let (interp, imem) =
                 run_capture_reserved_with_host(&m, 0, &args, &mut fuel, &init, 0, &mut hi);
-            let (jit, jmem) = compile_and_run_capture_reserved_with_host(
+            let (jit, jlayout) = temen_run::jit_cap_run(
                 &m,
                 0,
                 &[mi as i64],
-                &init,
+                &MemLayout::image(init),
                 0,
-                cap_thunk,
-                &mut hj as *mut Host as *mut c_void,
+                0,
+                &mut hj,
+                None,
             )
             .expect("jit compiles");
+            let jmem = jlayout.bytes().to_vec();
             compare_outcome(interp, jit, &results_ty, &src, &args);
             assert_eq!(imem.len(), jmem.len(), "window length differ (seed {seed})");
             if let Some(i) = imem.iter().zip(&jmem).position(|(a, b)| a != b) {
@@ -2084,129 +2045,18 @@ block 0 (v0: i32) {
     }
 }
 
-/// §9 / D45 — the **devirtualized `call.cap` fast path**. A `call.cap` to a `(type_id, op)` the
-/// embedder's `FastCapResolver` claims is lowered to a register-to-register direct call to a
-/// specialized host fn (no stack marshalling, no runtime dispatch). These pin that the fast path is
-/// *behaviourally identical* to the generic thunk (same result, same fallback when unclaimed).
-mod fast_cap {
-    use core::ffi::c_void;
-    use temen_jit::{compile_and_run_with_host, compile_and_run_with_host_fast, JitOutcome};
-    use temen_text::parse_module;
-    use temen_verify::verify_module;
-
-    /// Generic thunk: op 1 doubles its arg, any other op increments — the fallback semantics.
-    unsafe extern "C" fn generic_thunk(
-        _vm: &temen_jit::VmCtx,
-        buf: *mut i64,
-        counts: u64,
-        _type_id: u32,
-        op: u32,
-        _handle: i32,
-    ) {
-        let (a, results) = temen_jit::cap_slots(buf, counts);
-        let r = match op {
-            1 => a[0].wrapping_mul(2),
-            _ => a[0].wrapping_add(1),
-        };
-        if let Some(out) = results.first_mut() {
-            *out = r;
-        }
-    }
-
-    /// The specialized (register-ABI) fast fn for `(42, 0)`: `a0 + 1` — must match the generic op-0.
-    unsafe extern "C" fn fast_add1(_vm: &temen_jit::VmCtx, _handle: i32, a0: i64) -> i64 {
-        a0.wrapping_add(1)
-    }
-
-    /// Claims only `(42, 0)` at its `(1 arg, 1 result)` arity; everything else (incl. a mismatched
-    /// arity) falls back to the generic thunk.
-    unsafe extern "C" fn resolver(type_id: u32, op: u32, n_args: u32, n_res: u32) -> *const c_void {
-        if (type_id, op, n_args, n_res) == (42, 0, 1, 1) {
-            fast_add1 as *const c_void
-        } else {
-            core::ptr::null()
-        }
-    }
-
-    fn run_both(ir: &str, x: i64) -> (i64, i64) {
-        let m = parse_module(ir).expect("parse");
-        verify_module(&m).expect("verify");
-        let g =
-            match compile_and_run_with_host(&m, 0, &[0, x], generic_thunk, core::ptr::null_mut())
-                .expect("generic")
-            {
-                JitOutcome::Returned(v) => v[0],
-                o => panic!("generic: {o:?}"),
-            };
-        let f = match compile_and_run_with_host_fast(
-            &m,
-            0,
-            &[0, x],
-            generic_thunk,
-            core::ptr::null_mut(),
-            resolver,
-            None,
-        )
-        .expect("fast")
-        {
-            JitOutcome::Returned(v) => v[0],
-            o => panic!("fast: {o:?}"),
-        };
-        (g, f)
-    }
-
-    /// A claimed op (42,0): the fast path returns the same as the generic thunk, and the right value.
-    #[test]
-    fn fast_path_matches_generic() {
-        let ir = "\
-memory 16
-func (i32, i64) -> (i64) {
-block 0 (v0: i32, v1: i64) {
-  v2 = call.cap 42 0 (i64) -> (i64) v0(v1)
-  return v2
-  }
-}
-";
-        let (g, f) = run_both(ir, 41);
-        assert_eq!(g, f, "fast must match generic");
-        assert_eq!(g, 42, "op 0 increments");
-    }
-
-    /// An *unclaimed* op (42,1): the resolver returns null, so the fast-enabled run still uses the
-    /// generic thunk — identical to the plain generic run.
-    #[test]
-    fn unclaimed_op_falls_back_to_generic() {
-        let ir = "\
-memory 16
-func (i32, i64) -> (i64) {
-block 0 (v0: i32, v1: i64) {
-  v2 = call.cap 42 1 (i64) -> (i64) v0(v1)
-  return v2
-  }
-}
-";
-        let (g, f) = run_both(ir, 21);
-        assert_eq!(g, f, "unclaimed op must fall back to the generic thunk");
-        assert_eq!(g, 42, "op 1 doubles");
-    }
-}
-
-/// §9 / D45 — the **production** `temen_run::fast_cap_resolver` (Clock/Blocking on the devirtualized
-/// path). These pin that it is behaviourally identical to the generic `temen_run::cap_thunk` *and* the
-/// interpreter — including the **I2 safety check** (a forged handle is an inert `CapFault` on the fast
-/// path too, because the specialized fns delegate to the same `Host::cap_dispatch_slots`).
+/// Production `call.cap` dispatch parity (Clock / Blocking / I2 forged-handle check) between the
+/// interpreter and `temen_run::jit_cap_run`.
 #[cfg(unix)]
 mod fast_cap_prod {
-    use core::ffi::c_void;
     use std::time::Duration;
-    use temen_interp::{run_with_host, Host, Value};
-    use temen_jit::{compile_and_run_with_host, compile_and_run_with_host_fast, JitOutcome};
-    use temen_run::{cap_thunk, fast_cap_resolver};
+    use temen_interp::{run_with_host, Host, MemLayout, Value};
+    use temen_jit::JitOutcome;
     use temen_text::parse_module;
     use temen_verify::verify_module;
 
-    /// Run `ir`'s entry (handle passed as the single i32 arg) three ways — interp, JIT-generic,
-    /// JIT-fast — over a `Host` the closure `grant`s the same way each time, and assert all agree.
+    /// Run `ir`'s entry (handle passed as the single i32 arg) on the interpreter and JIT over
+    /// identically-granted `Host`s, asserting both agree.
     fn assert_all_agree(ir: &str, grant: impl Fn(&mut Host) -> i32) -> i64 {
         let m = parse_module(ir).expect("parse");
         verify_module(&m).expect("verify");
@@ -2221,45 +2071,29 @@ mod fast_cap_prod {
             o => panic!("interp value {o:?}"),
         };
 
-        let mut hg = Host::new();
-        assert_eq!(grant(&mut hg), h, "handle encoding stable");
-        let g = match compile_and_run_with_host(
+        let mut hj = Host::new();
+        assert_eq!(grant(&mut hj), h, "handle encoding stable");
+        let j = match temen_run::jit_cap_run(
             &m,
             0,
             &[h as i64],
-            cap_thunk,
-            &mut hg as *mut Host as *mut c_void,
-        )
-        .expect("jit generic")
-        {
-            JitOutcome::Returned(v) => v[0],
-            o => panic!("generic: {o:?}"),
-        };
-
-        let mut hk = Host::new();
-        assert_eq!(grant(&mut hk), h, "handle encoding stable");
-        let f = match compile_and_run_with_host_fast(
-            &m,
+            &MemLayout::image(vec![]),
             0,
-            &[h as i64],
-            cap_thunk,
-            &mut hk as *mut Host as *mut c_void,
-            fast_cap_resolver,
+            0,
+            &mut hj,
             None,
         )
-        .expect("jit fast")
+        .expect("jit")
+        .0
         {
             JitOutcome::Returned(v) => v[0],
-            o => panic!("fast: {o:?}"),
+            o => panic!("jit: {o:?}"),
         };
 
-        assert_eq!(iv, g, "interp vs jit-generic");
-        assert_eq!(g, f, "jit-generic vs jit-fast (D45 must match the thunk)");
+        assert_eq!(iv, j, "interp vs jit");
         iv
     }
 
-    /// `Clock.now` (iface 2 op 0) is fast-pathed: an 8-iteration loop-sum of the deterministic clock
-    /// (0+1+…+7 = 28) agrees across interp, the generic thunk, and the fast path.
     #[test]
     fn clock_now_fast_matches_generic_and_interp() {
         let ir = "\
@@ -2290,11 +2124,6 @@ block 3 (v15: i64) {
         assert_eq!(got, 28);
     }
 
-    /// `Blocking.work` (iface 10 op 0, one arg) is **not** fast-path-claimed since §5a demoted the
-    /// mock out of the production powerbox — `fast_cap_resolver` returns null for it, so the
-    /// JIT-fast run exercises the **fallback seam**: an unclaimed op must take the generic
-    /// `cap_thunk` with behavior identical to the generic run and the interp (the loop-sum of
-    /// `mix(i)` agrees across all three).
     #[test]
     fn blocking_work_fast_matches_generic_and_interp() {
         let ir = "\
@@ -2332,12 +2161,10 @@ block 3 (v15: i64) {
         assert_eq!(got, want);
     }
 
-    /// **I2 safety on the fast path:** a `call.cap` with a *forged* handle (nothing granted) must be an
-    /// inert `CapFault` trap on the fast path exactly as on the generic thunk — the specialized fn
-    /// delegates to `Host::cap_dispatch_slots`, whose `resolve` rejects an ungranted handle.
+    /// **I2 safety:** a `call.cap` with a *forged* handle (nothing granted) must be an inert
+    /// `CapFault` trap on the JIT just as on the interpreter.
     #[test]
     fn forged_handle_is_inert_on_fast_path() {
-        // A Clock call.cap through a handle the host never granted (empty powerbox).
         let ir = "\
 func (i32) -> (i64) {
 block 0 (v0: i32) {
@@ -2350,41 +2177,22 @@ block 0 (v0: i32) {
         verify_module(&m).expect("verify");
         let forged = 0x4242_4242i32; // never granted
 
-        let mut hg = Host::new();
-        let generic = compile_and_run_with_host(
+        let mut hj = Host::new();
+        let (out, _) = temen_run::jit_cap_run(
             &m,
             0,
             &[forged as i64],
-            cap_thunk,
-            &mut hg as *mut Host as *mut c_void,
-        )
-        .expect("jit generic");
-
-        let mut hk = Host::new();
-        let fast = compile_and_run_with_host_fast(
-            &m,
+            &MemLayout::image(vec![]),
             0,
-            &[forged as i64],
-            cap_thunk,
-            &mut hk as *mut Host as *mut c_void,
-            fast_cap_resolver,
+            0,
+            &mut hj,
             None,
         )
-        .expect("jit fast");
+        .expect("jit");
 
         assert!(
-            matches!(generic, JitOutcome::Trapped(_)),
-            "generic: forged handle must trap, got {generic:?}"
-        );
-        assert!(
-            matches!(fast, JitOutcome::Trapped(_)),
-            "fast: forged handle must trap (I2), got {fast:?}"
-        );
-        // And identically (same trap kind).
-        assert_eq!(
-            format!("{generic:?}"),
-            format!("{fast:?}"),
-            "fast path must trap identically to the generic thunk"
+            matches!(out, JitOutcome::Trapped(_)),
+            "forged handle must trap (I2), got {out:?}"
         );
     }
 }

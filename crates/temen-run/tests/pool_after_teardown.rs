@@ -161,10 +161,5 @@ block 3 (yn: i64) {
             matches!(jo, JitOutcome::Returned(ref v) if v == &[1]),
             "{jo:?}"
         );
-        assert_eq!(
-            temen_jit::pool_workers_live(),
-            0,
-            "every worker of the run's pool is joined before it returns"
-        );
     }
 }

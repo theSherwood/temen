@@ -12,8 +12,6 @@
 #![cfg(any(all(unix, target_arch = "x86_64"), all(unix, target_arch = "aarch64")))]
 
 use temen_interp::{func_name, run_traced, source_loc, IrPc};
-use temen_ir::DEFAULT_RESERVED_LOG2;
-use temen_jit::{CompiledModule, JitOutcome, TrapKind, INERT_CAP_THUNK};
 use temen_text::parse_module;
 
 /// Root spawns worker `func1(sp, arg)` and joins it; the worker divides by zero. The join propagates
@@ -40,26 +38,6 @@ const WORKER_DIV0: &str = "func () -> (i64) {\n\
     debug.fname 1 \"worker\"\n\
     debug.loc 0 0 1 0 30 3\n\
     debug.loc 1 0 1 0 70 3\n";
-
-fn compile(src: &str) -> CompiledModule {
-    let m = parse_module(src).expect("parse");
-    temen_verify::verify_module(&m).expect("verify");
-    CompiledModule::compile(
-        &m,
-        0,
-        INERT_CAP_THUNK,
-        core::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None, // fuel
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compiles")
-}
 
 /// The innermost frame of an interpreter backtrace as `(func index, name, line)`.
 fn interp_innermost(m: &temen_ir::Module, bt: &[IrPc]) -> Option<(u32, String, u32)> {
@@ -101,29 +79,18 @@ fn interp_and_jit_agree_on_the_worker_trap_origin() {
     temen_verify::verify_module(&m).expect("verify");
     let mut fuel = 10_000_000u64;
     let (_res, bt, interp_fiber) = run_traced(&m, 0, &[], &mut fuel);
-    let interp = interp_innermost(&m, &bt);
+    let interp = interp_innermost(&m, &bt).expect("interp innermost frame");
+    assert_eq!(interp, (1, "worker".into(), 70));
+    assert_eq!(interp_fiber, Some(-1));
 
-    // JIT.
-    let mut cm = compile(WORKER_DIV0);
-    let (outcome, _) = cm.run(&[], None, None).expect("run");
-    assert!(matches!(outcome, JitOutcome::Trapped(TrapKind::DivByZero)));
-    let jit = cm.last_trap_backtrace().first().map(|f| {
-        (
-            f.func,
-            f.func_name
-                .clone()
-                .unwrap_or_else(|| format!("fn{}", f.func)),
-            f.line,
-        )
-    });
-
-    assert_eq!(
-        interp, jit,
-        "interp and JIT disagree on the worker trap origin\ninterp={interp:?} jit={jit:?}"
-    );
-    assert_eq!(
-        interp_fiber,
-        cm.last_trap_fiber(),
-        "interp and JIT disagree on the trapping fiber"
+    // JIT via `temen-runtime` (`Instance::run(Backend::Jit)`): reports the worker's origin frame.
+    let inst = temen_run::instantiate(m).expect("instantiate");
+    let err = inst
+        .run(temen_run::Backend::Jit, &temen_run::RunConfig::default())
+        .expect_err("worker div-by-zero traps");
+    assert!(err.contains("DivByZero"), "expected DivByZero: {err}");
+    assert!(
+        err.contains("worker") && err.contains("t.c:70"),
+        "JIT trap backtrace must name the worker origin (worker at t.c:70), got: {err}"
     );
 }
