@@ -30146,6 +30146,167 @@ impl Host {
         self.table[..len].iter().map(|s| s.generation).collect()
     }
 
+    /// Synchronize handle slot generations and retired/closed slots after a native `temen-runtime`
+    /// run so a subsequent `temen_snapshot::freeze` sees the exact closed-handle and generation
+    /// state (`#2360`).
+    pub fn sync_slot_generations_and_retire(&mut self, generations: &[u32], live_slots: &[u32]) {
+        for (slot, &gen) in generations.iter().enumerate() {
+            if let Some(s) = self.table.get_mut(slot) {
+                if gen > s.generation {
+                    s.generation = gen;
+                }
+            }
+        }
+        for (slot, s) in self.table.iter_mut().enumerate() {
+            if s.entry.is_some() && !live_slots.contains(&(slot as u32)) {
+                s.entry = None;
+            }
+        }
+    }
+
+    /// Pin a newly-minted `SharedRegion` handle at `(slot, generation)` pointing to `region_id`
+    /// (adopted via [`Host::adopt_region`]).
+    pub fn pin_shared_region_slot(&mut self, slot: u32, generation: u32, region_id: u32) {
+        self.grant_at(
+            slot,
+            generation,
+            temen_ir::cap_id::SHARED_REGION,
+            Binding::SharedRegion(region_id),
+        );
+    }
+
+    /// Pin a newly-minted `RegionPost` handle at `(slot, generation)` pointing to `region_id`.
+    pub fn pin_region_post_slot(
+        &mut self,
+        slot: u32,
+        generation: u32,
+        region_id: u32,
+        off: u32,
+        badge: u64,
+    ) {
+        self.grant_at(
+            slot,
+            generation,
+            temen_ir::cap_id::SHARED_REGION,
+            Binding::RegionPost {
+                region: region_id,
+                off,
+                badge,
+            },
+        );
+    }
+
+    /// Pin a newly-minted §22 `JitCode` handle at `(slot, generation)` pointing to `(domain, unit)`.
+    pub fn pin_jit_code_slot(&mut self, slot: u32, generation: u32, domain: u32, unit: u32) {
+        self.grant_at(
+            slot,
+            generation,
+            temen_ir::cap_id::JIT_CODE,
+            Binding::JitCode { domain, unit },
+        );
+    }
+
+    /// Synchronize the `Budget.mem` and `Budget.spawn` usage recorded on the budget node at handle
+    /// `slot` after a native `temen-runtime` run (`#1971`, `#2112`).
+    pub fn sync_budget_usage(&mut self, slot: u32, used_mem: u64, used_spawn: u64) {
+        let Some(Binding::Budget(node)) = self.table.get(slot as usize).and_then(|s| s.entry)
+        else {
+            return;
+        };
+        let mut nodes = self.budgets.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((cur_mem, cur_spawn)) = nodes
+            .get(node as usize)
+            .map(|n| (n.used[BUDGET_MEM], n.used[BUDGET_SPAWN]))
+        else {
+            return;
+        };
+        let delta_mem = (used_mem.min(i64::MAX as u64) as i64).saturating_sub(cur_mem);
+        let delta_spawn = (used_spawn.min(i64::MAX as u64) as i64).saturating_sub(cur_spawn);
+        if delta_mem == 0 && delta_spawn == 0 {
+            return;
+        }
+        let mut idx = Some(node);
+        while let Some(id) = idx {
+            let Some(n) = nodes.get_mut(id as usize) else {
+                break;
+            };
+            n.used[BUDGET_MEM] = n.used[BUDGET_MEM].saturating_add(delta_mem).max(0);
+            n.used[BUDGET_SPAWN] = n.used[BUDGET_SPAWN].saturating_add(delta_spawn).max(0);
+            idx = n.parent;
+        }
+    }
+
+    /// Create a fresh child `Host` sharing this host's durable `BudgetTree` (for reconstructing a
+    /// captured §14 detached child harvested from `temen-runtime`, `#3235`).
+    pub fn new_captured_child(&self) -> Host {
+        let mut h = Host::new();
+        h.budgets = Arc::clone(&self.budgets);
+        h.set_durable(self.is_durable());
+        h
+    }
+
+    /// Replace this host's capability name table with `names` (used when reconstructing a
+    /// captured §14 detached child harvested from `temen-runtime`, `#3235`).
+    pub fn set_cap_names(&mut self, names: &[(String, i32)]) {
+        self.cap_names = names.to_vec();
+    }
+
+    /// Return the `BudgetTree` node index bound at handle `slot`, if any.
+    pub fn budget_node_of_slot(&self, slot: u32) -> Option<u32> {
+        match self.table.get(slot as usize).and_then(|s| s.entry) {
+            Some(Binding::Budget(node)) => Some(node),
+            _ => None,
+        }
+    }
+
+    /// Allocate a child node in this host's shared `BudgetTree` mirroring a `temen-runtime` split
+    /// budget node (used when reconstructing captured §14 detached children, `#3235`).
+    pub fn alloc_captured_budget_node(
+        &self,
+        parent: Option<u32>,
+        mem: u64,
+        fuel: u64,
+        tasks: u64,
+        lanes: u32,
+        used_mem: u64,
+    ) -> u32 {
+        let to_ceil = |v: u64| if v == u64::MAX { -1 } else { v.min(i64::MAX as u64) as i64 };
+        let to_lane = |v: u32| if v == u32::MAX { -1 } else { i64::from(v) };
+        let mut ceiling = [-1i64; BUDGET_DIMS];
+        ceiling[BUDGET_MEM] = to_ceil(mem);
+        ceiling[BUDGET_FUEL] = to_ceil(fuel);
+        ceiling[BUDGET_SPAWN] = to_ceil(tasks);
+        ceiling[BUDGET_LANE] = to_lane(lanes);
+        let mut used = [0i64; BUDGET_DIMS];
+        used[BUDGET_MEM] = used_mem.min(i64::MAX as u64) as i64;
+        let mut nodes = self.budgets.0.lock().unwrap_or_else(|e| e.into_inner());
+        let id = nodes.len() as u32;
+        nodes.push(BudgetNode {
+            parent: parent.or(Some(BudgetTree::RUN_NODE)),
+            ceiling,
+            used,
+            reserved: 0,
+        });
+        id
+    }
+
+    /// Pin a `Budget` handle at `(slot, generation)` pointing to `node` in this host's `BudgetTree`.
+    pub fn pin_budget_slot(&mut self, slot: u32, generation: u32, node: u32) {
+        self.grant_at(slot, generation, temen_ir::cap_id::BUDGET, Binding::Budget(node));
+    }
+
+    /// Set this host's own budget node index (`own_budget`).
+    pub fn set_own_budget(&mut self, node: u32) {
+        self.own_budget = node;
+    }
+
+    /// Register `m` in this host's durable module table and pin a `Module` handle at `(slot, generation)`.
+    pub fn pin_durable_module_slot(&mut self, slot: u32, generation: u32, m: Arc<Module>) {
+        let id = self.modules.len() as u32;
+        self.modules.push(ModuleGrant::of(m, true));
+        self.grant_at(slot, generation, temen_ir::cap_id::MODULE, Binding::Module(id));
+    }
+
     /// Reinstate a captured table (DURABILITY.md §12.5): every slot's counter from `generations`
     /// ([`Host::slot_generations`]; `0` past its end), then each live entry of `handles` pinned at
     /// its `(slot, generation)`, so guest-held handle values stay valid across restore. The table
@@ -31856,6 +32017,30 @@ impl Host {
                 self.err_room.resize(0);
                 std::mem::take(&mut self.stderr)
             }
+        }
+    }
+
+    /// Append stdout bytes into the active sink (`out_sink` when aliased with inherited children,
+    /// else `self.stdout`, `#2054`).
+    pub fn append_stdout(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        match &self.out_sink {
+            Some(s) => s.lock_unpoisoned().bytes.extend_from_slice(bytes),
+            None => self.stdout.extend_from_slice(bytes),
+        }
+    }
+
+    /// Append stderr bytes into the active sink (`err_sink` when aliased with inherited children,
+    /// else `self.stderr`, `#2054`).
+    pub fn append_stderr(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        match &self.err_sink {
+            Some(s) => s.lock_unpoisoned().bytes.extend_from_slice(bytes),
+            None => self.stderr.extend_from_slice(bytes),
         }
     }
     pub fn grant_exit(&mut self) -> i32 {

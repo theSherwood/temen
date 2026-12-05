@@ -9,13 +9,55 @@
 //! to carry. The domain ends when its embedder ends it or it ends itself, and only then does its
 //! teardown begin.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use temen_interp::{Executor, HeldDomain, HeldEngine, Host, Reply, RootWindow, Trap, Value};
-use temen_ir::{FuncIdx, Module, ValType};
+use temen_ir::{cap_id, FuncIdx, Inst, Module, ValType};
 use temen_runtime::{compile_cranelift, DomainSession, HeldCallOutcome, StdPowerbox};
 
-use crate::jit_proc;
+/// Whether a call handing the host's dispatch entry `(type_id, op)` ([`Inst::host_dispatch`]) can
+/// reach an op `pred` names over `host`'s import bindings.
+fn may_reach(type_id: u32, op: u32, host: &Host, pred: impl Fn(u32, u32) -> bool) -> bool {
+    match type_id {
+        temen_ir::CAP_IMPORT_TYPE_ID => {
+            host.import_rebindable(op & 0xFFFF)
+                || host.import_target(op).is_ok_and(|(t, o, _)| pred(t, o))
+        }
+        temen_ir::CAP_DYN_TYPE_ID => true,
+        _ => pred(type_id, op),
+    }
+}
+
+/// The distinct dispatch pairs ([`Inst::host_dispatch`]) of `m`'s calls out of the window.
+fn host_calls(m: &Module) -> BTreeSet<(u32, u32)> {
+    m.funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(Inst::host_dispatch)
+        .collect()
+}
+
+/// Whether a program making `calls` can drive the §22 `Jit` interface over `host`.
+fn drives_jit(calls: &BTreeSet<(u32, u32)>, host: &Host) -> bool {
+    calls
+        .iter()
+        .any(|&(t, o)| may_reach(t, o, host, |t, _| t == cap_id::JIT))
+}
+
+/// #3080 (review H1) — whether a unit `m` submits under `host` may make fibers.
+fn units_make_fibers(m: &Module, host: &Host) -> bool {
+    let calls = host_calls(m);
+    (host.jit_hosts_fibers() || temen_ir::thaw::CodeFacts::of(m).uses_fibers())
+        && drives_jit(&calls, host)
+}
+
+/// #2695 — whether a program making `calls` can serve its offers in a serve loop over `host`.
+fn serves(calls: &BTreeSet<(u32, u32)>, host: &Host) -> bool {
+    calls
+        .iter()
+        .any(|&(t, o)| may_reach(t, o, host, temen_ir::durable_abi::is_serve_op))
+}
 
 /// Hold `entry` of `m` with `args` over `host`, the domain's powerbox, on executor `on`, with `fuel`
 /// for the domain's own work: its entry and its threads. Once the entry returns, the domain rests and
@@ -41,7 +83,7 @@ pub fn hold(
 ) -> Result<(HeldDomain, Vec<Value>), (Trap, Box<Host>)> {
     let jit = on == Executor::Jit
         && !crate::folds_to_oracle(&m)
-        && !jit_proc::serves(&jit_proc::host_calls(&m), &host)
+        && !serves(&host_calls(&m), &host)
         && !fiber_may_call_in(&m, &host);
     if jit {
         hold_jit(m, entry, args, fuel, host)
@@ -53,14 +95,12 @@ pub fn hold(
 /// #3080 (review B2, G1, G2, H1) — whether a guest fiber of the domain could call through an
 /// interface a guest can implement, so into a held domain, its own included.
 fn fiber_may_call_in(m: &Module, host: &Host) -> bool {
-    let calls = jit_proc::host_calls(m);
-    let units = jit_proc::drives_jit(&calls, host);
-    let fiber =
-        m.funcs.iter().any(temen_ir::Func::uses_fibers) || jit_proc::units_make_fibers(m, host);
+    let calls = host_calls(m);
+    let units = drives_jit(&calls, host);
+    let fiber = m.funcs.iter().any(temen_ir::Func::uses_fibers) || units_make_fibers(m, host);
     let calls_a_guest = || {
-        (calls.iter()).any(|&(t, o)| {
-            jit_proc::may_reach(t, o, host, |t, _| temen_interp::guest_implementable(t))
-        })
+        (calls.iter())
+            .any(|&(t, o)| may_reach(t, o, host, |t, _| temen_interp::guest_implementable(t)))
     };
     fiber && (units || calls_a_guest())
 }
@@ -87,7 +127,7 @@ fn hold_jit(
         return Err((Trap::ThreadFault, Box::new(host)));
     }
 
-    let table_reserve_log2 = if jit_proc::drives_jit(&jit_proc::host_calls(&m), &host) {
+    let table_reserve_log2 = if drives_jit(&host_calls(&m), &host) {
         8
     } else {
         0
@@ -154,9 +194,7 @@ fn hold_jit(
 fn map_kernel_trap(t: temen_kernel::Trap) -> Trap {
     match t {
         temen_kernel::Trap::Exit(c) => Trap::Exit(c),
-        other => temen_jit::TrapKind::from_code(other.code() as u32)
-            .map(jit_proc::trap_of)
-            .unwrap_or(Trap::ThreadFault),
+        other => Trap::from_code(other.code()).unwrap_or(Trap::ThreadFault),
     }
 }
 

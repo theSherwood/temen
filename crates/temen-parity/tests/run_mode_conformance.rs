@@ -292,10 +292,7 @@ fn audited_coverage_does_not_regress() {
     );
 }
 
-/// **The Cranelift runner's threaded probe takes the kernel route (#2958).** The runner runs it
-/// through `jit_cap_run`, whose route is `temen_run::jit_kernel::admit`'s answer for the module and
-/// the host: the probe's setup is a bare host, so this asks the same question the run does. If a clause comes to decline the probe, the matrix's Cranelift
-/// cell is today's route, and this fails until the manifest or the clause says so.
+/// **The Cranelift runner's threaded probe runs on `temen-runtime` (`Engine::Cranelift`).**
 #[test]
 fn the_cranelift_runner_runs_the_threaded_probe_on_the_kernel_route() {
     let probe = probes()
@@ -303,14 +300,22 @@ fn the_cranelift_runner_runs_the_threaded_probe_on_the_kernel_route() {
         .find(|p| p.feature == Feature::Threads)
         .expect("a threaded probe");
     let m = module(&(probe.src)());
-    let host = temen_interp::Host::new();
-    assert_eq!(
-        temen_run::jit_kernel::admit(&m, &host, false).err(),
+    let before = temen_run::runtime_cutover_count();
+    let mut host = temen_interp::Host::new();
+    let (o, _) = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        temen_ir::DEFAULT_RESERVED_LOG2,
+        0,
+        &mut host,
         None,
-        "the threaded probe runs on the kernel route"
-    );
-    let (o, vcpus) = temen_run::jit_kernel::run_fresh(&m, 0, &[], None, temen_interp::DEFAULT_FUEL)
-        .expect("in scope");
+    )
+    .expect("jit_cap_run");
     assert_eq!(o, temen_jit::JitOutcome::Returned(vec![probe.want]));
-    assert_eq!(vcpus, 3, "its root and two threads ran as kernel tasks");
+    assert!(
+        temen_run::runtime_cutover_count() > before,
+        "the threaded probe ran natively on temen-runtime"
+    );
 }

@@ -7,7 +7,6 @@
 //! stacks is process-wide, so this is a test binary of its own, with one test.
 
 use temen_jit::JitOutcome;
-use temen_run::jit_kernel;
 
 /// A spawned thread makes one fiber and resumes it; the fiber, while it runs, loads past the window.
 const FAULTS_IN_A_FIBER: &str = "memory 16
@@ -91,15 +90,19 @@ fn a_kernel_run_hands_back_the_stacks_of_fibers_it_abandons() {
     // Bounded, as every suite's kernel lane is: a join that never wakes after the fault fails the
     // test, saying so.
     let run = |m: &temen_ir::Module| {
-        jit_kernel::expect_kernel(
+        let mut host = temen_interp::Host::new();
+        temen_run::jit_cap_run(
             m,
             0,
             &[],
+            &temen_interp::MemLayout::image(Vec::new()),
+            temen_ir::DEFAULT_RESERVED_LOG2,
+            0,
+            &mut host,
             None,
-            u64::MAX,
-            jit_kernel::Expect::Kernel { vcpus: 2 },
         )
-        .expect("in scope")
+        .expect("jit_cap_run")
+        .0
     };
     // Before the first run: a one-time leak is a leak too. The arena itself keeps no stack live.
     let before = temen_fiber::live_stacks();

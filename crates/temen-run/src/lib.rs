@@ -54,13 +54,10 @@ use descriptors::Descriptor;
 pub mod exec;
 pub mod fs;
 mod held;
-mod jit_proc;
-// #2958: a JIT program's vCPUs as executor 2's tasks.
-pub mod jit_kernel;
-pub use jit_proc::JitCodeCache;
 pub mod posix;
 mod runtime_bridge;
 pub use held::hold;
+pub use runtime_bridge::JitCodeCache;
 #[doc(hidden)]
 pub use runtime_bridge::{external_proc_adapter_calls, runtime_cutover_count};
 use temen_jit::{CompiledModule, JitOutcome, Parks, TrapKind};
@@ -255,10 +252,6 @@ pub(crate) enum HostParkReq {
         /// Where a durable run's park watches for a freeze; `None` where none can land.
         freeze: Option<temen_jit::FreezeWatch>,
     },
-    /// #2958 slice 5 — on a kernel vCPU: what the call left its task to do, which the kernel's rules
-    /// carry out as an interpreted op's ([`jit_kernel::park_call`]): a pipe or stdin park, rewound,
-    /// or a region post's wake, after which the call is done.
-    Kernel(temen_interp::bytecode::CallPark),
 }
 
 impl HostParkReq {
@@ -272,18 +265,7 @@ impl HostParkReq {
     /// # Safety
     /// `vm` is the live call's context; the caller holds no lock the run's other vCPUs need.
     unsafe fn park(self, vm: &temen_jit::VmCtx) -> bool {
-        let (probe, freeze) = match self {
-            HostParkReq::Hub { probe, freeze } => (probe, freeze),
-            HostParkReq::Kernel(park) => {
-                // A rewound park runs the op again once its task can run; a wake is the op's last act.
-                let rewound = !matches!(park, temen_interp::bytecode::CallPark::Done(_));
-                // SAFETY: `vm` is the live call's context and the caller holds no lock (this
-                // function's contract), on the cap thunk's own thread.
-                return unsafe { jit_kernel::park_call(vm, park) }.is_some()
-                    && rewound
-                    && vm.ended().is_none();
-            }
-        };
+        let HostParkReq::Hub { probe, freeze } = self;
         let key = probe.as_ref().map_or(Self::STDIN, |p| p.gid() as u64);
         let still_parked = || probe.as_ref().is_none_or(|p| !p.ready());
         match temen_jit::park_host_call(vm, freeze, key, Parks::Fiber, None, still_parked) {
@@ -314,14 +296,6 @@ unsafe fn cap_wait(
     how: temen_jit::ParkHere,
     vm: &temen_jit::VmCtx,
 ) -> i64 {
-    // #2958 slice 5 — a kernel vCPU's task parks on the call through its rules, which deliver the
-    // answer; a run that ends meanwhile leaves it unclaimed, as here.
-    if vm.on_kernel() {
-        let park = temen_interp::bytecode::CallPark::CapPending(id);
-        // SAFETY: `vm` is the live call's context and the caller holds no lock (this function's
-        // contract), on the cap thunk's own thread.
-        return unsafe { jit_kernel::park_call(vm, park) }.map_or(0, |[r, _]| r);
-    }
     match how {
         temen_jit::ParkHere::Fiber => return fiber_cap_wait(comps, id, vm),
         temen_jit::ParkHere::Thread => {}
@@ -566,22 +540,9 @@ unsafe fn cap_thunk_impl(
     // same iface in its eval loop; both share the Host-side state and validator, so they stay in
     // differential lockstep.
     if type_id == cap_id::JIT {
-        // #2958 slice 4 — every `Jit` op is the JIT's own runtime's (`jit cap`).
-        if kernel_backstop(vm) {
-            return;
-        }
         jit_native_op(
             host, op, handle, arg_slots, results, n_results, vm, gm, mem_base,
         );
-        return;
-    }
-    // FORK.md §8.6 — `pipe(fds)` on a kernel vCPU (#2958 slice 5): the kernel's rules park them.
-    if vm.on_kernel() && type_id == temen_ir::CAP_SELF_TYPE_ID && op == temen_interp::CAP_SELF_PIPE
-    {
-        let r = host.mint_pipe(arg_slots.first().copied().unwrap_or(0) as u64, gm);
-        if n_results != 0 {
-            *results = r;
-        }
         return;
     }
     let mut gm = gm;
@@ -604,24 +565,6 @@ unsafe fn cap_thunk_impl(
         // #2847 — a call through a live-callee offer, handed back: the thunk makes it, and the
         // dispatch left no transient.
         Ok(()) if live.is_some() => {}
-        // #2958 slice 5 — on a kernel vCPU what the op leaves its task to do is the one decision an
-        // interpreted op's is ([`temen_interp::bytecode::call_park`]), made under this hold, and the
-        // kernel's rules carry it out once the thunk lets the lock go ([`HostParkReq::Kernel`]).
-        Ok(()) if vm.on_kernel() => {
-            use temen_interp::bytecode::{call_park, CallPark};
-            let read = type_id == cap_id::STREAM && op == 0;
-            match call_park(host, read) {
-                CallPark::Done(None) => {}
-                CallPark::Eintr if n_results != 0 => *results = temen_ir::errno::EINTR,
-                p @ (CallPark::Done(Some(_))
-                | CallPark::Stdin
-                | CallPark::PipeRead(_)
-                | CallPark::PipeWrite(_)) => *park = Some(HostParkReq::Kernel(p)),
-                // A request, an abandon, or `EINTR` with no slot to answer in: none reachable on a
-                // kernel run (`native_scope`'s `signals`, `process` and `durable`).
-                _ => _ = kernel_backstop(vm),
-            }
-        }
         Ok(()) => {
             // Every transient the op left is drained, acted on or not: one left set would land on a
             // later call.
@@ -706,24 +649,6 @@ fn import_dispatch(host: &Host, packed: u32) -> Option<(u32, u32, i32)> {
     host.import_target(packed).ok()
 }
 
-/// #2958 slices 4 and 5 — the kernel route's backstop: on a kernel task's context, a call whose
-/// dispatch left something only the JIT's own runtime acts on (a live callee, a service point,
-/// `Jit.invoke`, a personality's request, a freeze's abandon) traps the domain `Malformed`, in every
-/// build. Its parks (a pipe or stdin read, a pipe write, a punted call) and its region wakes are the
-/// kernel's rules' ([`HostParkReq::Kernel`], [`cap_wait`]). Each call that reaches this is one
-/// `native_scope` declines, and each host fact it reads at admission (the import bindings, the
-/// signal source, the guest offers held, a live callee's or a module's own (`serving`), the minting
-/// procedures and outside-written backings held (`file region`), the host-answered procedures held
-/// (`punt shape`)) changes mid-run only through a call it declines too: so reaching this is a bug in
-/// that predicate, and it fails closed instead of reaching a runtime the task is not on. `true` when
-/// it trapped.
-fn kernel_backstop(vm: &temen_jit::VmCtx) -> bool {
-    if vm.on_kernel() {
-        vm.raise(Trap::Malformed.code());
-    }
-    vm.on_kernel()
-}
-
 /// **Multi-threaded `call.cap` thunk** (DESIGN.md §22 threaded *compile*): the same dispatch as
 /// [`cap_thunk`], but serialized through a per-domain [`Mutex<Host>`] so a guest whose worker
 /// threads make concurrent `call.cap`s (notably `Jit.compile`, which mutates the `Host` unit
@@ -773,9 +698,6 @@ pub unsafe extern "C" fn cap_thunk_locked(
     // §3.6, #2166: a service point — the one serve loop, root or child. It re-enters guest code,
     // so it takes the lock only in short scopes, never across a handler.
     if type_id == temen_ir::CAP_SELF_TYPE_ID && matches!(op, 9 | 10) {
-        if kernel_backstop(vm) {
-            return;
-        }
         serve_locked(
             m,
             op == 10,
@@ -791,9 +713,6 @@ pub unsafe extern "C" fn cap_thunk_locked(
     }
     // `Jit.invoke` (iface 11 op 1) re-enters guest code → never hold the lock across it.
     if type_id == cap_id::JIT && op == 1 {
-        if kernel_backstop(vm) {
-            return;
-        }
         let arg_slots = if n_args == 0 {
             &[][..]
         } else {
@@ -836,11 +755,6 @@ pub unsafe extern "C" fn cap_thunk_locked(
         // CALLS.md 5c.1b — a **locked-domain caller** takes the parked transport too, with this
         // domain's guard released before it blocks (#2139): blocking on a sibling's reply while
         // holding it would deadlock (A holds A waiting B; B blocked on A's lock).
-        // A kernel task's call to a live callee is one `native_scope` declines (`serving`): reaching
-        // it here is that predicate's bug, and it traps rather than take today's transport.
-        if live.is_some() && kernel_backstop(vm) {
-            return;
-        }
         if let Some(target) = live {
             let fast = guard.handoff();
             drop(guard);
@@ -1460,564 +1374,16 @@ pub fn jit_cap_run(
     host: &mut Host,
     freeze: Option<std::sync::Arc<temen_jit::FreezeController>>,
 ) -> Result<(JitOutcome, temen_interp::MemLayout), temen_jit::JitError> {
-    // Stage 3b-9 (#3234): route non-durable `jit_cap_run` natively onto `temen-runtime` ahead of
-    // legacy `jit_kernel` and `CompiledModule`.
-    if !host.is_durable() && freeze.is_none() {
-        if let Some(res) = runtime_bridge::try_jit_cap_run_on_runtime(
-            m,
-            entry,
-            args,
-            init,
-            reserved_log2,
-            table_reserve_log2,
-            host,
-        ) {
-            return res;
-        }
-    }
-    // A fresh window: its page map is `init`'s, none from an earlier run (see `reset_cap_pages`).
-    host.reset_cap_pages(init.page_map());
-    // #2958 — a program `jit_kernel::admit` admits runs its vCPUs as executor 2's tasks.
-    if let Ok(admitted) = jit_kernel::admit(m, host, false) {
-        let start = jit_kernel::Start {
-            entry,
-            args,
-            init_mem: init.bytes(),
-            init: Some(init),
-            reserved_log2,
-            fuel: temen_interp::DEFAULT_FUEL,
-            snapshot_cap: Some(1 << 18),
-            kill: None,
-        };
-        let end = jit_kernel::run(admitted, start, host)?;
-        let (outcome, bytes) = end.outcome();
-        return Ok((outcome, jit_layout(m, host, bytes, Vec::new())));
-    }
-    // #1944 slice 3, #2113 — an activation of the run `host` roots, as `jit_run`'s: the default fuel,
-    // and its window (with what `init` grew) and main vCPU charged to its node.
-    // #2268 — and what its window will hold of the process's mappings, reserved before the window is
-    // built: a fresh window's bound, and the runs a thaw's page map adds to it.
-    let window = jit_root_window(m, Some(init), reserved_log2);
-    let Some(node) = host.begin_activation(temen_interp::DEFAULT_FUEL, window) else {
-        // A run the process has no room for does not start: its main vCPU is refused.
-        return Ok((JitOutcome::Trapped(TrapKind::ThreadFault), init.clone()));
-    };
-    let mut root_fuel = temen_jit::FuelCell::metering(Arc::new(HostNode(node)));
-    let fuel = root_fuel
-        .as_deref_mut()
-        .map(|c| c as *mut temen_jit::FuelCell);
-    let restore = jit_restore(init);
-    let init_mem = init.bytes();
-    // #1810, #2427: a durable run's capture is its freeze image, so it carries each page the guest
-    // holds past its declared window.
-    let durable = host.is_durable();
-    // Fiber-hosting grant (`grant_jit_fibers`): the parent must stand up its fiber runtime so a
-    // submitted unit's `cont.*` resolve (DESIGN.md §22 "Concurrency"). Read before any `mem::take`.
-    let hosts_fibers = jit_proc::hosts_fibers(m, host);
-    // Thread-hosting grant (`grant_jit_threads`, CONSOLIDATION.md §11): the parent stands up its
-    // thread scheduler so an installed unit's `thread.*` / futex resolve. A hosted unit spawns real
-    // vCPU threads that make **concurrent** `call.cap`s, so — like a top-level concurrent module — it
-    // must run the serialized (locked-`Host`) thunk, even if the top-level module itself uses no
-    // concurrency op. Read before any `mem::take`.
-    let hosts_threads = host.jit_hosts_threads();
-    // #3034 — a durable run whose units may spawn threads is the tree-walker's: a unit's thread
-    // cannot be frozen (its residue names a function of the unit, not the unit), and the tree-walker's
-    // freeze census declines a freeze while one runs (`DeclineCause::UnitThread`). The JIT has no
-    // census, so it declines the run whole rather than reach a freeze it would have to refuse.
-    if durable && hosts_threads {
-        return Err(temen_jit::JitError::Unsupported(
-            "durable JIT run hosting a unit's threads: the tree-walker declines their freezes",
-        ));
-    }
-    // A guest whose workers make concurrent `call.cap`s (threaded `Jit.compile`, DESIGN.md §22) runs
-    // the **serialized** thunk over a per-domain `Mutex<Host>`; a single-threaded guest keeps the
-    // unlocked `cap_thunk` + raw `Host` path verbatim (zero lock cost). The guest-facing iface is
-    // identical either way — the serialization is an internal detail that can be made finer-grained
-    // later without changing guest software. Thread-hosting forces the serialized path (a hosted
-    // unit's spawned vCPUs are the concurrent callers, even when the top-level module is sequential).
-    if hosts_threads || jit_proc::locked(m) {
-        let node = run_node(host); // the node goes with the host into its lock
-                                   // #744 — a shared cell that knows itself, so a child can be granted a live offer back into it.
-        let host_cell = std::mem::take(host).into_cell();
-        let cc = CapCtx::Locked(std::sync::Arc::as_ptr(&host_cell));
-        let mut cm = CompiledModule::compile(
-            m,
-            entry,
-            cc.thunk(),
-            cc.ptr(),
-            reserved_log2,
-            Some(module_resolver_locked), // §14 module children resolve their `Module` grant
-            None,                         // interrupt
-            fuel,
-            None, // fast_resolver
-            node,
-            table_reserve_log2,
-            hosts_fibers, // #3080 — lowered for, and standing up, the fiber hosting
-        )?;
-        // The granted §14 spawns (named, separate-module, detached) — the hooks the CLI path installs
-        // (`jit_proc::run_image`); without them a granted spawn here was an inert `CapFault`.
-        cm.set_grant_child_hooks(Some(production_grant_hooks(cc)));
-        if durable {
-            cm.set_held_tail(Some(cc.held_tail()));
-        }
-        cm.set_window_ready(Some(cc.window_ready()));
-        cm.set_restore(restore);
-        cm.set_freeze_controller(freeze);
-        if hosts_threads {
-            cm.enable_thread_hosting()?;
-        }
-        {
-            let mut hg = host_cell.lock().unwrap_or_else(|e| e.into_inner());
-            hg.set_jit_native_ctx(&mut cm as *mut CompiledModule as usize);
-            hg.set_serve_ctx(&mut cm as *mut CompiledModule as usize);
-            hg.set_park_hub(cm.park_hub());
-        }
-        // Reconstruct-on-thaw (DURABILITY.md §12.5 Slice 3), locked twin of the single-threaded path
-        // below: re-compile any restore-rebuilt units into this fresh module. A no-op for a fresh run.
-        {
-            let mut hg = host_cell.lock().unwrap_or_else(|e| e.into_inner());
-            // Either failing hands the embedder its powerbox back (it moved into the cell above).
-            let prepared = reconstruct_jit_units(&mut cm, &mut hg)
-                .and_then(|()| jit_durable_enter(&mut cm, &mut hg));
-            drop(hg);
-            if let Err(e) = prepared {
-                *host = Host::from_cell(host_cell);
-                return Err(e);
-            }
-        }
-        // SAFETY: `&mut cm` is the only pointer the thunk's handlers re-enter through (registered
-        // above); all of the run's vCPU threads serialize their `call.cap`s through `host_cell`.
-        let r = unsafe { CompiledModule::run_raw(&mut cm, args, Some(init_mem), Some(1 << 18)) };
-        {
-            let mut hg = host_cell.lock().unwrap_or_else(|e| e.into_inner());
-            hg.set_jit_native_ctx(0);
-            hg.set_serve_ctx(0);
-            hg.set_park_hub(0);
-            let r = jit_durable_leave(&mut cm, &mut hg, r);
-            drop(hg);
-            *host = Host::from_cell(host_cell);
-            return r.map(|(o, bytes)| (o, jit_layout(m, host, bytes, cm.take_tail_out())));
-        }
-    }
-    let cc = CapCtx::Raw(host as *mut Host);
-    let mut cm = CompiledModule::compile(
+    runtime_bridge::jit_cap_run_on_runtime(
         m,
         entry,
-        cc.thunk(),
-        cc.ptr(),
+        args,
+        init,
         reserved_log2,
-        Some(module_resolver), // §14 module children resolve their `Module` grant
-        None,                  // interrupt
-        fuel,
-        None, // fast_resolver
-        run_node(host),
         table_reserve_log2,
-        hosts_fibers, // #3080 — lowered for, and standing up, the fiber hosting
-    )?;
-    // The granted §14 spawns, as in the locked branch above.
-    cm.set_grant_child_hooks(Some(production_grant_hooks(cc)));
-    if durable {
-        cm.set_held_tail(Some(cc.held_tail()));
-    }
-    cm.set_window_ready(Some(cc.window_ready()));
-    cm.set_restore(restore);
-    cm.set_freeze_controller(freeze);
-    let cm_ptr: *mut CompiledModule = &mut cm;
-    host.set_jit_native_ctx(cm_ptr as usize);
-    host.set_park_hub(cm.park_hub());
-    // Reconstruct-on-thaw (DURABILITY.md §12.5 Slice 3): re-compile any units a restore rebuilt into
-    // this fresh module so a native `invoke` of them runs their own code. A no-op for a fresh run (no
-    // restored units); the guest is not yet running, so `define_extra` is at a quiescent point.
-    let prepared =
-        reconstruct_jit_units(&mut cm, host).and_then(|()| jit_durable_enter(&mut cm, host));
-    if let Err(e) = prepared {
-        host.set_jit_native_ctx(0);
-        host.set_park_hub(0);
-        return Err(e);
-    }
-    // Snapshot span: the low 256 KiB, matching the interp/JIT `SNAP_CAP` capture pairing — and, for a
-    // durable run, its declared window and each page the guest holds past it (#1810, #2427).
-    // SAFETY: `cm_ptr` is the only pointer used for this run (the same one the thunk's handlers
-    // re-enter through, registered above); the run is single-threaded on this thread.
-    let r = unsafe { CompiledModule::run_raw(cm_ptr, args, Some(init_mem), Some(1 << 18)) };
-    // The module dies with this call — leave no dangling registration behind.
-    host.set_jit_native_ctx(0);
-    host.set_park_hub(0);
-    let r = jit_durable_leave(&mut cm, host, r);
-    r.map(|(o, bytes)| (o, jit_layout(m, host, bytes, cm.take_tail_out())))
-}
-
-/// Whether a run ended other than by returning: a trap, an exit or a host unwind. A freeze in such a
-/// run leaves no residue ([`Host::leave_freeze`]).
-fn ended<B>(r: &Result<(JitOutcome, B), temen_jit::JitError>) -> bool {
-    !matches!(r, Ok((JitOutcome::Returned(_), _)))
-}
-
-/// Durable [`jit_cap_run`] (DURABILITY.md §12.8, #1236): a `Host` marked durable makes the run
-/// durable, seeded with the **whole** residue a restore re-created on it — fibers, spawned vCPUs and
-/// the root's extent, detached children — taken, as the interp's thaw consumes them. A plain host
-/// leaves the run byte-identical.
-///
-/// Residue the JIT cannot yet re-create is refused whole (`Unsupported`), never dropped (#1690): the
-/// detached children [`jit_relaunches`] refuses. The embedder then thaws on the interpreter, which
-/// carries all of it.
-fn jit_durable_enter(cm: &mut CompiledModule, host: &mut Host) -> Result<(), temen_jit::JitError> {
-    if !host.is_durable() {
-        return Ok(());
-    }
-    // Checked before anything is taken, so the refusal leaves the residue on the Host (as the other
-    // refusals here do) for a thaw that re-grants the program, or thaws on the tree-walker.
-    if !jit_relaunches(host) {
-        return Err(temen_jit::JitError::Unsupported(
-            "durable JIT thaw: a detached child or fork twin the JIT cannot re-create",
-        ));
-    }
-    // #3034 — nor a kind of record this instance stood up no runtime for: the pass admits one that
-    // code installed through a `Jit` grant made, which this instance hosts only under the grant's
-    // hosting (#3104).
-    if !reseeds(cm.reseeds(), host.residue()) {
-        return Err(temen_jit::JitError::Unsupported(
-            "durable JIT thaw: a record kind this run stands up no runtime for",
-        ));
-    }
-    // Taken admitted against the compiled module's own facts, the check `set_durable` repeats: it
-    // cannot refuse what this take admitted, so no residue is lost between them.
-    let thaw = jit_thaw(host, cm.thaw_facts(), 0).ok_or(temen_jit::JitError::Unsupported(
-        "durable JIT thaw: a residue the thaw pass refuses",
-    ))?;
-    cm.set_durable(thaw).map_err(|refused| {
-        // Unreachable as the take is the check (and the twins were declined above), but the seed's
-        // relaunch payloads hold refs on the child powerboxes this crate built: hand them back.
-        // SAFETY: each payload was built by `relaunch_payload`, whose powerboxes `grant_child_release`
-        // releases, and is released once, here.
-        unsafe { temen_jit::release_thaw(grant_child_release, *refused.seed) };
-        temen_jit::JitError::Unsupported("durable JIT thaw: a seed the compiled module refuses")
-    })
-}
-
-/// #3034 — the residue a restore left on `host` (a run root's, or a captured detached child's on its
-/// powerbox, #2010, #2031), taken and admitted again for the JIT against `facts`, the program it thaws:
-/// each live detached child prepared for re-launch exactly as the interpreter's thaw prepares it
-/// ([`relaunch_payload`]). `task` is the id its root had in the frozen run, which the vCPUs it spawned
-/// name as their parent: a JIT domain's root is task 0. `None`, the residue left on `host`, if the pass
-/// refuses it, which a restore against the same program never leaves.
-fn jit_thaw(
-    host: &mut Host,
-    facts: &temen_ir::thaw::CodeFacts,
-    task: u64,
-) -> Option<temen_jit::JitThaw> {
-    // Refused, the residue stays on `host` for the engine the caller declines to (#3034).
-    let thaw = host.take_thaw(facts).ok()?;
-    Some(
-        thaw.rerooted(task)
-            .map(|l| relaunch_payload(host, l), |_| ()),
+        host,
+        freeze,
     )
-}
-
-/// #1361 step 4 — a captured detached child a restore seeded, as a JIT re-launch payload: its program
-/// resolved and its powerbox prepared by the same [`Host::prepare_detached_relaunch`] the
-/// interpreter's thaw uses, then built into a shared child powerbox exactly as a spawn builds one
-/// ([`grant_child`]). #2010 — it carries its own thaw, its captured children with it. #2430 — its
-/// caller has checked that the JIT re-launches every one ([`jit_relaunches`]), so nothing here
-/// refuses the thaw part-way, once leases are filed: a child it cannot relaunch is dropped, as the
-/// interpreter drops it ([`Host::drop_restored`]).
-fn relaunch_payload(host: &mut Host, l: temen_interp::LiveDetached) -> temen_jit::JitDetached {
-    let launch = temen_interp::detached_launch(&l);
-    let temen_interp::ThawedDetached {
-        window,
-        reserved_log2,
-        host: mut child,
-        ..
-    } = l.payload;
-    // #1971 — the lease the spawn filed for its window, filed again for the thawed child's end.
-    let runs = window
-        .page_map()
-        .window_runs(temen_ir::module_null_guard(), 1u64 << reserved_log2);
-    let ready = host
-        .prepare_detached_relaunch(&launch, &mut child, window.page_map())
-        .and_then(|r| {
-            let lease = host.relaunch_lease(&mut child, r.memory_log2, runs).ok()?;
-            Some((r, lease))
-        });
-    let Some((r, window_lease)) = ready else {
-        // #2430 — not relaunched, as the interpreter's thaw drops one, whatever refused it (its
-        // program no longer binds, or #2318 the process's pools have no room for its lease): with
-        // what the freeze kept for it and its own captured children, and one its parent can join
-        // ends with `ThreadFault`. #2465 — one its parent detached just ends. #1936 — its end post
-        // is signalled with no wake: the run has not started, so its waiters' waits re-issue on the
-        // thaw and read the new sequence.
-        let _ = child.drop_restored(&launch, &window, false);
-        return temen_jit::JitDetached::Dropped;
-    };
-    // #1854 — its Memory capability sees the pages its window is restored with, as a thawed root's
-    // does (`jit_cap_run`).
-    child.reset_cap_pages(window.page_map());
-    if !host.try_grant_lane(launch.lane) {
-        // As the interpreter's re-launch: a lane the thawing parent's cap no longer fits is not
-        // re-drawn; the child keeps its own cap either way.
-    }
-    // Its own thaw, its captured children with it. Its root is task 0 in its domain, as in a JIT
-    // capture: the vCPUs it spawned are re-parented from the id an interpreter capture gave it.
-    let facts = temen_ir::thaw::CodeFacts::of(&*r.module);
-    let Some(residue) = jit_thaw(&mut child, &facts, launch.task) else {
-        debug_assert!(
-            false,
-            "a detached child's residue the restore admitted, refused"
-        );
-        let _ = child.drop_restored(&launch, &window, false);
-        return temen_jit::JitDetached::Dropped;
-    };
-    // A thawed child's window is always a whole window, never a seed.
-    let restore = jit_restore(&window).unwrap_or_default();
-    // A thaw never re-launches a demand-paged child on this engine (#2438).
-    let child = grant_child(host, child, 0, 0, None);
-    temen_jit::JitDetached::Relaunch(Box::new(temen_jit::CapturedSeed {
-        mapped_log2: r.memory_log2,
-        reserved_log2,
-        funcs: r.funcs,
-        types: r.types,
-        impl_exports: r.module.impl_exports.clone(),
-        shadow: r
-            .shadow
-            .unwrap_or(temen_ir::durable_abi::ShadowArena::EMPTY),
-        digest: launch.digest,
-        image: window.bytes().to_vec(),
-        restore,
-        child,
-        window: window_lease.map(|l| (l.budget, l.bytes, l.runs)),
-        residue,
-    }))
-}
-
-/// #2010 — whether the JIT can re-create every detached child a restore seeded on `host`, at every
-/// depth: its program is granted, and its own powerbox's residue — its children (captured or
-/// completed, #2041), its fibers (#2031) and its `thread.spawn` vCPUs — is one the JIT re-creates.
-///
-/// #2438 — and none is demand-paged: a durable JIT run pages no child, so its relaunch re-links no
-/// pager (#2489). A paged artifact thaws on the interpreter, where it was frozen.
-fn jit_relaunches(host: &Host) -> bool {
-    // #3034 — and no fork twin, live or exited, at any depth: the JIT does not re-create one (#3098).
-    // Nor a serve loop's frozen handlers (#1676), which only the tree-walker's serve loop adopts.
-    host.thawed_twins().is_empty()
-        && host.frozen_twins().is_empty()
-        && host.frozen_handlers().is_empty()
-        && host.thawed_detached().iter().all(|td| {
-            let c = &td.payload.host;
-            // Nor, in a child, a kind of record its code stands up no runtime for: the pass admits
-            // one that code installed through a `Jit` grant made (#3104).
-            host.durable_module_by_digest(&td.payload.digest)
-                .is_some_and(|m| reseeds(temen_jit::child_reseeds(&m), c.residue()))
-                && td.payload.pager.is_none()
-                && jit_relaunches(c)
-        })
-}
-
-/// #3034 — whether a JIT domain that re-creates the record kinds `[fibers, vcpus, detached]` re-creates
-/// all of `r`.
-fn reseeds(kinds: [bool; 3], r: &temen_interp::Residue) -> bool {
-    let [fibers, vcpus, detached] = kinds;
-    (fibers || r.fibers.is_empty())
-        && (vcpus || r.vcpus.is_empty())
-        && (detached || (r.detached.is_empty() && r.live_detached.is_empty()))
-}
-
-/// #1361 step 4 — the durable detached children a JIT freeze reached, onto the `Host` where the
-/// interpreter's harvest leaves them: an unwound child as a [`temen_interp::CapturedDetached`] (its
-/// window, its powerbox, its launch record), one that completed before the cut as a
-/// [`temen_interp::FrozenDetached`] result, as is one a trap of its own ended in the cut (owner
-/// decision 25), and one that never reached its poll as unreached — which the codec refuses whole
-/// rather than emit part of the tree. One the freeze could not carry (`refused`) fails the run. #2010 — a captured
-/// child's own children land on its powerbox the same way, and every unreached one in the tree on
-/// the root's, as the oracle's recursive harvest leaves them.
-fn jit_detached_leave(
-    cm: &mut CompiledModule,
-    host: &mut Host,
-    trapped: bool,
-    refused: &mut bool,
-) -> Vec<temen_interp::FrozenDetached> {
-    let mut unreached = Vec::new();
-    let (captured, completed) =
-        detached_left(cm.take_detached_harvest(), &mut unreached, trapped, refused);
-    if !captured.is_empty() {
-        host.set_captured_detached(captured);
-    }
-    if !unreached.is_empty() {
-        host.set_unreached_detached(unreached);
-    }
-    completed
-}
-
-/// A finished child's `join` outcome from its `(result, trap)` cell — its value, or its trap (#1674);
-/// `None` for a child not finished, or a trap cell that names no trap.
-fn join_outcome(outcome: Option<(i64, i64)>) -> Option<Result<i64, temen_ir::thaw::TrapCode>> {
-    outcome.and_then(|(result, trap)| match trap {
-        0 => Some(Ok(result)),
-        t => temen_interp::Trap::from_code(t).map(|t| Err(t.code())),
-    })
-}
-
-/// [`jit_detached_leave`] for one domain: its captured and its completed children. The unreached ones
-/// go to `unreached`, as do a non-captured child's captured children: it rides no artifact, so their
-/// continuations would be lost. Its completed children are dropped, as their results can reach no
-/// one.
-fn detached_left(
-    harvest: Vec<temen_jit::DetachedHarvest>,
-    unreached: &mut Vec<temen_interp::PendingDetached>,
-    trapped: bool,
-    refused: &mut bool,
-) -> (
-    Vec<temen_interp::CapturedDetached>,
-    Vec<temen_interp::FrozenDetached>,
-) {
-    let mut captured = Vec::new();
-    let mut completed = Vec::new();
-    for h in harvest {
-        if h.powerbox.is_null() {
-            // #2044 — a child a thaw delivered as completed, still unjoined: its outcome rides again.
-            if let Some(completed_result) = join_outcome(h.outcome) {
-                completed.push(temen_interp::FrozenDetached {
-                    parent_task: 0,
-                    slot: h.slot,
-                    completed_result,
-                });
-            }
-            continue;
-        }
-        // SAFETY: the harvest hands over the nursery's retained ref — one counted `Arc` to the
-        // child's `Mutex<Host>`, built by `finish_child_build` — now ours.
-        let child = unsafe { std::sync::Arc::from_raw(h.powerbox as *const Mutex<Host>) };
-        // Owner decision 25 — a child the freeze could not carry fails the run.
-        *refused |= h.refused;
-        let (module, lane, names) = {
-            let c = child.lock().unwrap_or_else(|e| e.into_inner());
-            (c.self_module(), c.lane_cap(), c.cap_names().to_vec())
-        };
-        let Some(module) = module else {
-            continue;
-        };
-        // A durable JIT run's child is never demand-paged: its op-17 thunk refuses a pager record in
-        // a durable run (#2489).
-        let spawn = temen_interp::DetachedSpawn {
-            digest: temen_interp::module_digest(&module),
-            module: std::sync::Arc::clone(&module),
-            pager: None,
-        };
-        let (grand_captured, grand_completed) =
-            detached_left(h.children, unreached, trapped, refused);
-        let outcome = join_outcome(h.outcome);
-        let Some(capture) = h.capture else {
-            unreached.extend(grand_captured.into_iter().map(pending_detached));
-            match outcome {
-                Some(outcome) => completed.push(temen_interp::FrozenDetached {
-                    parent_task: 0,
-                    slot: h.slot,
-                    completed_result: outcome,
-                }),
-                None => unreached.push(temen_interp::PendingDetached {
-                    parent_task: 0,
-                    slot: h.slot,
-                    child_task: 0,
-                    host: child,
-                    spawn,
-                    joinable: h.joinable,
-                }),
-            }
-            continue;
-        };
-        // The page map the child's Memory capability kept, as the root's capture reads its own
-        // (#1854): a page the guest grew or protected rides the artifact.
-        let window = {
-            let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
-            if !grand_captured.is_empty() {
-                c.set_captured_detached(grand_captured);
-            }
-            // #2010, #2031 — what its root, fibers and vCPUs left rides its artifact too.
-            leave_residue(&mut c, capture.residue, grand_completed, trapped);
-            jit_layout(&module, &c, capture.image, capture.tail)
-        };
-        captured.push(temen_interp::CapturedDetached {
-            parent_task: 0,
-            slot: h.slot,
-            window,
-            reserved_log2: h.reserved_log2,
-            host: child,
-            module,
-            launch: temen_interp::DetachedLaunch {
-                task: 0,
-                digest: spawn.digest,
-                lane,
-                names,
-                pager: None,
-                joinable: h.joinable,
-            },
-        });
-    }
-    (captured, completed)
-}
-
-/// #2010 — a captured child no artifact can carry, as the unreached record that refuses the freeze.
-fn pending_detached(c: temen_interp::CapturedDetached) -> temen_interp::PendingDetached {
-    temen_interp::PendingDetached {
-        parent_task: c.parent_task,
-        slot: c.slot,
-        child_task: c.launch.task,
-        host: c.host,
-        spawn: temen_interp::DetachedSpawn {
-            digest: c.launch.digest,
-            module: c.module,
-            pager: c.launch.pager,
-        },
-        joinable: c.launch.joinable,
-    }
-}
-
-/// The freeze residue of a durable [`jit_cap_run`], handed to the embedder on the `Host` exactly where
-/// the interp's freeze driver leaves it, so one `temen_snapshot::freeze(module, window, host)` serves
-/// both engines. The whole residue, not just the fibers (#1690); none from a run that `trapped`. Each
-/// extent in it was checked where the JIT read it (#3034): a guest's fault ended its context as a trap.
-///
-/// Owner decision 25 — a detached child the freeze could not carry (its window could not be read)
-/// fails the run, as on the tree-walker: a run that returned ends `ThreadFault` instead, and nothing
-/// is carried.
-fn jit_durable_leave<B>(
-    cm: &mut CompiledModule,
-    host: &mut Host,
-    r: Result<(JitOutcome, B), temen_jit::JitError>,
-) -> Result<(JitOutcome, B), temen_jit::JitError> {
-    let mut refused = false;
-    let trapped = ended(&r);
-    let completed = jit_detached_leave(cm, host, trapped, &mut refused);
-    let residue = cm.take_durable_residue();
-    // A refusal is a freeze's: a child whose window could not be re-opened at its finish in a run
-    // that did not freeze is no member of a cut. The run froze iff its root unwound (its extent).
-    let refused = refused && residue.root_sp.is_some();
-    leave_residue(host, residue, completed, trapped || refused);
-    // A run that ended for a reason of its own keeps that end.
-    match r {
-        Ok((JitOutcome::Returned(_), b)) if refused => {
-            Ok((JitOutcome::Trapped(temen_jit::TrapKind::ThreadFault), b))
-        }
-        r => r,
-    }
-}
-
-/// A JIT freeze's residue onto `host`, where the interpreter's freeze leaves it: a run root's, or a
-/// captured detached child's on its powerbox (#2010, #2031), with the children it left completed and
-/// unjoined ([`Host::leave_freeze`]). None from a run that `trapped`.
-fn leave_residue(
-    host: &mut Host,
-    r: temen_jit::DurableResidue,
-    completed: Vec<temen_interp::FrozenDetached>,
-    trapped: bool,
-) {
-    if trapped {
-        host.drop_freeze();
-    } else {
-        host.leave_freeze(temen_interp::Residue {
-            detached: completed,
-            ..r.into_raw()
-        });
-    }
 }
 
 /// **Code-memory compaction** for a guest-driven `Jit` domain (DESIGN.md §22): rebuild the domain's
@@ -2756,59 +2122,6 @@ unsafe fn child_budget_node(ctx: *mut c_void) -> Option<Arc<dyn temen_jit::Budge
     Some(Arc::new(HostNode(node)))
 }
 
-/// #1834, #2427, #2441 — the window a run started from `init` restores, as the JIT re-establishes it
-/// ([`temen_jit::CompiledModule::set_restore`]): `None` for a fresh run's seed
-/// ([`temen_interp::MemLayout::is_seed`]), whose window lays the module's data segments; else `init`
-/// as a thaw's whole window, under its page map — one protection per codec page of its bytes — with
-/// each page it holds past them.
-fn jit_restore(init: &temen_interp::MemLayout) -> Option<temen_jit::WindowRestore> {
-    if init.is_seed() {
-        return None;
-    }
-    let prots = init.dense_prots().into_iter().map(window_prot).collect();
-    let tail = init
-        .tail_pages()
-        .into_iter()
-        .map(|(off, p, bytes)| temen_jit::TailPage {
-            off,
-            prot: window_prot(p),
-            bytes: bytes.map(<[u8]>::to_vec),
-        })
-        .collect();
-    Some(temen_jit::WindowRestore {
-        prots,
-        tail,
-        held: init.page_map().held_span(),
-    })
-}
-
-/// A captured page's protection as the JIT window re-applies it.
-fn window_prot(p: temen_interp::CapturedProt) -> temen_jit::WindowProt {
-    match p {
-        temen_interp::CapturedProt::Ro => temen_jit::WindowProt::Ro,
-        temen_interp::CapturedProt::Unmapped => temen_jit::WindowProt::Unmapped,
-        // A §13 alias starts as the window's own page; `Host::apply_premap` re-aliases it (#2025).
-        temen_interp::CapturedProt::Rw | temen_interp::CapturedProt::Backed { .. } => {
-            temen_jit::WindowProt::Rw
-        }
-    }
-}
-
-/// #1810 — a JIT run's window image in the interpreter's capture form: its bytes, each page it holds
-/// past them (#2427: a durable run's `tail`), and the window's page map, the NULL guard added
-/// ([`Host::capture_window_layout`]). One form for both engines; an embedder freezes it with
-/// `temen_snapshot::freeze_layout`, which keeps the page map.
-fn jit_layout(
-    m: &Module,
-    host: &Host,
-    bytes: Vec<u8>,
-    tail: Vec<(u64, Vec<u8>)>,
-) -> temen_interp::MemLayout {
-    let mapped = m.memory.as_ref().map_or(0, |mc| 1u64 << mc.size_log2);
-    host.capture_window_layout(mapped, temen_ir::module_null_guard(), bytes, tail)
-}
-
-/// The production §14 child hooks for a run with this cap ctx: the family that decodes `ctx`'s shape
 /// (see [`locked_parent_hook`]) *and* `ctx` itself as `parent_ctx`, so a hook can never be handed a
 /// pointer it does not know how to read. `release` and `register_serve` take the *child* ctx (always
 /// a shared `Arc<Mutex<Host>>`), so they are the same function either way.
@@ -4155,71 +3468,6 @@ unsafe fn window_view(
     _shadow: temen_interp::ShadowArena,
 ) -> Option<std::convert::Infallible> {
     None
-}
-
-/// #2958 slice 3 — the kernel route's window start, after `seed_window`: the window's view
-/// ([`window_view`]), what its rules read the window through, and the runs of page state it holds,
-/// which the run's activation settles to ([`Host::start_window`]) once it has charged the bound
-/// ([`jit_root_window`]), as [`window_aliases`] settles the JIT's own run. `None` as
-/// [`window_view`].
-///
-/// # Safety
-/// `[base, base+reserved)` is `host`'s live reservation, kept mapped for as long as `keep` lives:
-/// the reader holds it.
-pub(crate) unsafe fn start_window_view(
-    host: &mut Host,
-    base: *mut u8,
-    mapped: u64,
-    reserved: u64,
-    ro: &[[u64; 2]],
-    shadow: temen_interp::ShadowArena,
-    keep: Arc<dyn std::any::Any + Send + Sync>,
-) -> Option<(Arc<dyn temen_interp::FutexWindow + Send + Sync>, u64)> {
-    let wm = window_view(host, base, mapped, reserved, ro, shadow)?;
-    #[cfg(any(unix, windows))]
-    {
-        let runs = wm.window_runs();
-        Some((Arc::new(KernelWindow(wm, keep)), runs))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = keep;
-        match wm {}
-    }
-}
-
-/// #2958 slice 3 — the JIT's window as the kernel's rules read it: [`MprotectWindow`]'s guarded
-/// read, shared by the run's threads, and what keeps the window mapped while it can be read.
-#[cfg(any(unix, windows))]
-struct KernelWindow(
-    MprotectWindow,
-    #[allow(dead_code)] Arc<dyn std::any::Any + Send + Sync>,
-);
-
-// SAFETY: the view is only read (`&self`), its page map is behind its own lock, and its pointers
-// are the run's window, which the view's second field keeps mapped for as long as the view lives.
-#[cfg(any(unix, windows))]
-unsafe impl Send for KernelWindow {}
-#[cfg(any(unix, windows))]
-unsafe impl Sync for KernelWindow {}
-
-#[cfg(any(unix, windows))]
-impl temen_interp::FutexWindow for KernelWindow {
-    fn prepare_wait(&self, addr: u64, width: u32) -> Result<u64, Trap> {
-        self.0.prepare_wait(addr, width)
-    }
-    fn confine_for_notify(&self, addr: u64) -> Result<u64, Trap> {
-        self.0.confine_for_notify(addr)
-    }
-    fn wait_word(&self, base: u64, width: u32) -> Option<u64> {
-        self.0.wait_word(base, width)
-    }
-    fn futex_site(&self, base: u64) -> temen_interp::FutexSite {
-        self.0.futex_site(base)
-    }
-    fn site_key(&self, site: temen_interp::FutexSite) -> temen_interp::FutexKey {
-        self.0.site_key(site)
-    }
 }
 
 /// #2268 — what a JIT run's activation charges for its window before the window exists: its
@@ -6565,7 +5813,10 @@ impl PowerboxProgram {
             .map_err(|e| format!("verification failed (fail-closed): {e:?}"))?;
         validate_powerbox_manifest(&module)?;
         // Refuse the shapes the cached single-threaded compute path explicitly declines.
-        if jit_proc::locked(&module) || module.funcs.iter().any(|f| f.uses_concurrency()) {
+        if has_service_point(&module)
+            || (!module.impl_exports.is_empty() && builds_detached_children(&module))
+            || module.funcs.iter().any(|f| f.uses_concurrency())
+        {
             return Err(
                 "PowerboxProgram: module uses §12 concurrency (cont.*/thread.*/futex), serves \
                         (svc.poll/svc.wait), or can grant a detached child a live offer back into \
@@ -9499,17 +8750,6 @@ impl Instance {
         h.set_handoff(config.handoff);
         self.grant_caps(&mut h, win);
         h
-    }
-
-    /// #2958 — test-facing: whether [`Instance::run_diff`]'s JIT lane runs this instance's vCPUs as
-    /// the kernel's tasks under `config` (`jit_kernel::admit`), or the clause that keeps it on the
-    /// JIT's own runtime.
-    #[doc(hidden)]
-    pub fn kernel_route(&self, config: &RunConfig) -> Result<(), &'static str> {
-        let owned = self.window_override(config);
-        let m = owned.as_ref().unwrap_or(&self.module);
-        let host = self.diff_host(config, m.memory.map_or(0, |mc| 1u64 << mc.size_log2));
-        jit_kernel::admit(m, &host, config.jit_code.is_some()).map(|_| ())
     }
 
     pub fn run_diff(&self, config: &RunConfig) -> Result<Run, String> {

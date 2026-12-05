@@ -2548,6 +2548,8 @@ impl RuntimeDebugSession {
                             started: false,
                             parked: None,
                             mem_charge: Some(mem_charge),
+                            consumed: false,
+                            pending_resume_arg: None,
                         },
                     );
                 drop(img);

@@ -116,7 +116,6 @@ mod os_thread_rt;
 /// Stage 1d (`#3197`): Lean Cranelift backend targeting `temen-kernel` + `temen-runtime`.
 #[cfg(not(loom))]
 pub mod kernel_engine;
-pub mod kernel_rt;
 // PROCESS.md S1b/S1c: the canonical-key futex region registry — `temen-run` records a §13 `map`'s pages
 // (so the JIT futex thunks canonicalize `Backed` addresses); a window forgets them as it is released
 // (#3059). Real-runtime
@@ -2033,6 +2032,8 @@ unsafe fn ring(word: usize) {
     (*(word as *const AtomicI32)).store(temen_ir::durable_abi::STATE_UNWINDING, Ordering::Release);
 }
 
+/// [`FreezeController::word`] when attached to a callback trigger (`temen-runtime` `DomainControl::trigger_freeze`).
+const CALLBACK_READY: usize = usize::MAX - 3;
 /// [`FreezeController::word`] while a request's store is in flight.
 const STORING: usize = usize::MAX - 2;
 /// [`FreezeController::word`] once a request's store has landed.
@@ -2050,9 +2051,9 @@ impl FreezeController {
         })
     }
 
-    /// Request a freeze: wait until the run publishes its window's freeze word, then store
-    /// `UNWINDING` into it and wake the run's parks. A no-op if the run already ended or another
-    /// request got there first.
+    /// Request a freeze: wait until the run publishes its window's freeze word (or callback),
+    /// then trigger the freeze and wake the run's parks. A no-op if the run already ended or
+    /// another request got there first.
     pub fn request_freeze(&self) {
         loop {
             match self.word.load(Ordering::Acquire) {
@@ -2065,6 +2066,25 @@ impl FreezeController {
                     }
                 }
                 STORING | LANDED | RETIRED => return, // another request has it, or the run ended
+                CALLBACK_READY => {
+                    if self
+                        .word
+                        .compare_exchange(
+                            CALLBACK_READY,
+                            STORING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if let Some(wake) = &*self.run.lock().unwrap_or_else(|e| e.into_inner()) {
+                        wake();
+                    }
+                    self.word.store(LANDED, Ordering::Release);
+                    return;
+                }
                 word => {
                     if self
                         .word
@@ -2086,6 +2106,26 @@ impl FreezeController {
                 }
             }
         }
+    }
+
+    /// Run-side (`temen-runtime`): publish an async freeze callback (`DomainControl::trigger_freeze`),
+    /// or retire immediately (`None`) when the running module declares no durable shadow arena.
+    pub fn publish_callback(&self, trigger: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        let state = match trigger {
+            Some(cb) => {
+                *run = Some(Box::new(move || cb()));
+                CALLBACK_READY
+            }
+            None => RETIRED,
+        };
+        self.word.store(state, Ordering::Release);
+        self.published.notify_all();
+    }
+
+    /// Run-side (`temen-runtime`): retire a published callback once the run ends.
+    pub fn retire_callback(&self) -> bool {
+        self.retire()
     }
 
     /// Run-side: publish the live window's freeze word (the run is now blocked in the guest) with
@@ -5532,18 +5572,7 @@ impl CompiledModule {
         Ok(())
     }
 
-    /// A run's window: a fresh instance's — `init_mem` (the escape-oracle's or an embedder's low
-    /// bytes), the data segments over it with the `readonly` ones made read-only — or a thaw's
-    /// ([`WindowRestore`]): `init_mem` as it is, under its captured page map. Then the NULL guard.
-    /// With it, the read-only ranges the data segments made, for the embedder's page map
-    /// (`window_ready`). `None`, nothing kept, when the OS refuses the reservation or any commit or
-    /// protection (#2305, #2286): a window missing one would let the guest write or read where the
-    /// interpreter traps.
-    fn seed_window(&self, init_mem: Option<&[u8]>) -> Option<(mem::GuestWindow, Vec<[u64; 2]>)> {
-        self.seed_window_restoring(init_mem, self.seed.restore.as_ref())
-    }
-
-    /// [`Self::seed_window`] restoring `restore`, a run's own seed (#3024).
+    /// A run's window, restoring `restore`, a run's own seed (#3024).
     fn seed_window_restoring(
         &self,
         init_mem: Option<&[u8]>,

@@ -46,7 +46,6 @@ use crate::{mem, slot_record, TrapKind};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use temen_ir::seams::NativeStop;
 
 // loom swaps the synchronization primitives for its model-checked versions; `Arc` and `JoinHandle`
 // stay std (loom doesn't track them, and the real spawn path is `cfg(not(loom))`). The futex core is
@@ -2374,15 +2373,6 @@ pub(crate) unsafe extern "C" fn thread_spawn(
     arg0: u64,
     arg1: u64,
 ) -> i32 {
-    // #2958: a kernel vCPU's spawn is the kernel's.
-    let stop = NativeStop::Spawn {
-        func: func_idx,
-        arg0: arg0 as i64,
-        arg1: arg1 as i64,
-    };
-    if let Some([handle, _]) = crate::kernel_rt::routed(vm, stop) {
-        return handle as i32;
-    }
     let dom = current_domain(vm.sched as *const Domain);
     let hub = dom.hub();
     let env = dom.env();
@@ -3088,11 +3078,6 @@ pub(crate) unsafe extern "C" fn thread_join(
     status_out: *mut i64,
 ) -> i64 {
     *status_out = 0;
-    // #2958: a kernel vCPU's join is the kernel's.
-    if let Some([status, value]) = crate::kernel_rt::routed(vm, NativeStop::Join { handle }) {
-        *status_out = status;
-        return value;
-    }
     let dom = current_domain(vm.sched as *const Domain);
     match dom.children.name(handle) {
         ChildRef::Thread(done) => join_thread(dom, handle, &done, status_out, vm),
@@ -3343,16 +3328,6 @@ pub(crate) unsafe extern "C" fn thread_wait(
     width: u32,
     timeout: i64,
 ) -> i32 {
-    // #2958: a kernel vCPU's wait is the kernel's.
-    let stop = NativeStop::Wait {
-        addr: off,
-        expected,
-        wide: width == 8,
-        timeout,
-    };
-    if let Some([status, _]) = crate::kernel_rt::routed(vm, stop) {
-        return status as i32;
-    }
     // #2742 — a serve handler's futex wait gives its window's gate back meanwhile, as an event park
     // does ([`park_host_call`]); one whose domain ended meanwhile unwinds.
     let aside = crate::child_exec::handler_steps_aside(vm, false);
@@ -3673,11 +3648,6 @@ pub(crate) unsafe extern "C" fn fiber_resume_block(
     arg: i64,
     status_out: *mut i64,
 ) -> i64 {
-    // #3078 slice 3 — on a kernel vCPU it is the kernel's: a parked target idles the task in the
-    // rules until it can be claimed.
-    if vm.on_kernel() {
-        return crate::kernel_rt::resume_block(vm, handle, arg, status_out);
-    }
     let dom = current_domain(vm.sched as *const Domain);
     let hub = dom.hub();
     // #1639 — set when the previous pass read the run as quiescent; a deadlock verdict needs the
@@ -3852,11 +3822,6 @@ pub(crate) unsafe extern "C" fn fiber_resume_block(
 /// # Safety
 /// `vm` is the running context, whose `sched` is the run's live `Domain`.
 pub(crate) unsafe extern "C" fn thread_notify(vm: &crate::VmCtx, off: u64, count: i32) -> i32 {
-    // #2958: a kernel vCPU's notify is the kernel's.
-    if let Some([woken, _]) = crate::kernel_rt::routed(vm, NativeStop::Notify { addr: off, count })
-    {
-        return woken as i32;
-    }
     let Some(phys) = vm.window().span(off, 4) else {
         return 0;
     };

@@ -10,11 +10,8 @@
 //!
 //! These runs arm nothing on purpose. That is the shape that hung.
 
-use core::ffi::c_void;
 use std::time::{Duration, Instant};
-use temen_interp::{run_with_host, Host, Trap};
-use temen_jit::compile_and_run_capture_reserved_with_host_ex;
-use temen_run::jit_kernel::{self, Route};
+use temen_interp::{run_with_host, Host, MemLayout, Trap};
 
 fn module(text: &str) -> temen_ir::Module {
     let m = temen_text::parse_module(text).expect("parse");
@@ -22,43 +19,22 @@ fn module(text: &str) -> temen_ir::Module {
     m
 }
 
-/// Run `m` on an **unarmed** JIT domain, on each route its threads run on while both exist
-/// (#2958): today's thread runtime (no kill-path interrupt cell, no durable window, no grant hooks)
-/// and the kernel's, which `m` must be in the scope of. Each is `Err` if the run ended abnormally —
-/// which is what a detected deadlock looks like.
+/// Run `m` on an **unarmed** Cranelift JIT domain on `temen-runtime`.
 fn jit_unarmed(m: &temen_ir::Module) -> Vec<Result<temen_jit::JitOutcome, String>> {
-    Route::BOTH
-        .iter()
-        .filter_map(|r| match r {
-            Route::Today => Some(jit_today(m)),
-            Route::Kernel => jit_kernel::expect_kernel(
-                m,
-                0,
-                &[],
-                None,
-                temen_interp::DEFAULT_FUEL,
-                jit_kernel::Expect::of(None),
-            )
-            .map(Ok),
-        })
-        .collect()
-}
-
-fn jit_today(m: &temen_ir::Module) -> Result<temen_jit::JitOutcome, String> {
     let mut host = Host::new();
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let res = temen_run::jit_cap_run(
         m,
         0,
         &[],
-        &[],
+        &MemLayout::image(Vec::new()),
         temen_ir::DEFAULT_RESERVED_LOG2,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        Some(temen_run::module_resolver),
+        0,
+        &mut host,
         None,
     )
-    .map_err(|e| format!("{e:?}"))?;
-    Ok(jo)
+    .map(|(jo, _)| jo)
+    .map_err(|e| format!("{e:?}"));
+    vec![res]
 }
 
 /// Run `m` on the tree-walking oracle. Returns its `Trap` and how long the run took — the elapsed
