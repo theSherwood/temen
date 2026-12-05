@@ -512,6 +512,10 @@ pub struct Runtime {
     /// Run-wide packed `(live_carriers: u32) << 32 | (untimed_blocked_carriers: u32)` for
     /// linearizable cross-domain parallel deadlock detection (#1639 / #3214 / #3223).
     pub(crate) carrier_state: Arc<AtomicU64>,
+    /// Monotonic sequence incremented whenever any untimed carrier wakes, detaches, spawns, or
+    /// exits, closing the TOCTOU between observing `blocked >= live` and inspecting
+    /// `has_in_flight_offloads()` (including ABA on `carrier_state`).
+    pub(crate) carrier_wake_seq: Arc<AtomicU64>,
     pub(crate) has_deadline: AtomicBool,
     process_threads: Mutex<Vec<crate::parallel::CarrierJoinHandle>>,
 }
@@ -570,9 +574,11 @@ impl Runtime {
             Arc::new(Mutex::new(HashMap::new()));
         let coop_doorbell = Arc::new((Mutex::new((0u64, 0u32)), Condvar::new()));
         let carrier_state = Arc::new(AtomicU64::new(1u64 << 32));
+        let carrier_wake_seq = Arc::new(AtomicU64::new(0));
         let doms_for_wake = Arc::clone(&domains);
         let bell_for_wake = Arc::clone(&coop_doorbell);
         let carriers_for_wake = Arc::clone(&carrier_state);
+        let wake_seq_for_wake = Arc::clone(&carrier_wake_seq);
         let on_wake = Arc::new(move |spec: WaiterSpec, reason: WakeReason| {
             if spec.kind == ContextKind::GuestFiber {
                 let dom = doms_for_wake
@@ -589,6 +595,7 @@ impl Runtime {
             state.0 = state.0.wrapping_add(1);
             let blocked = std::mem::take(&mut state.1);
             if blocked > 0 {
+                wake_seq_for_wake.fetch_add(1, Ordering::SeqCst);
                 carriers_for_wake.fetch_sub(u64::from(blocked), Ordering::SeqCst);
             }
             cv.notify_all();
@@ -629,6 +636,7 @@ impl Runtime {
             pump_signal: std::sync::OnceLock::new(),
             parallel_programs: Mutex::new(ParallelProgramTable::default()),
             carrier_state,
+            carrier_wake_seq,
             has_deadline: AtomicBool::new(false),
             process_threads: Mutex::new(Vec::new()),
         })
@@ -858,6 +866,7 @@ impl Runtime {
         state.0 = state.0.wrapping_add(1);
         let blocked = std::mem::take(&mut state.1);
         if blocked > 0 {
+            self.carrier_wake_seq.fetch_add(1, Ordering::SeqCst);
             self.carrier_state
                 .fetch_sub(u64::from(blocked), Ordering::SeqCst);
         }
@@ -901,13 +910,13 @@ impl Runtime {
     }
 
     /// Block a parallel carrier untimed on the cooperative doorbell while participating in
-    /// linearizable last-sleeper deadlock detection via `carrier_state` (drained atomically inside
-    /// `on_wake` before any waker returns).
+    /// linearizable last-sleeper deadlock detection via `carrier_state` + `carrier_wake_seq`
+    /// (drained atomically inside `on_wake` before any waker returns).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) fn wait_doorbell_untimed_checked(
         &self,
         seen_epoch: u64,
-        can_deadlock: impl FnOnce() -> bool,
+        mut can_deadlock: impl FnMut() -> bool,
     ) -> Result<(), Trap> {
         let (lock, cv) = &*self.coop_doorbell;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -915,18 +924,33 @@ impl Runtime {
             return Ok(());
         }
         state.1 = state.1.saturating_add(1);
-        let prev = self.carrier_state.fetch_add(1, Ordering::SeqCst);
-        let live = (prev >> 32) as u32;
-        let blocked = (prev as u32).saturating_add(1);
-        if blocked >= live {
-            if can_deadlock() {
-                state.1 = state.1.saturating_sub(1);
-                self.carrier_state.fetch_sub(1, Ordering::SeqCst);
-                drop(state);
-                self.abort_all_domains_deadlock();
-                return Err(Trap::ThreadFault);
+        let cur = self.carrier_state.fetch_add(1, Ordering::SeqCst) + 1;
+        let live = (cur >> 32) as u32;
+        let blocked = cur as u32;
+        if live > 0 && blocked >= live {
+            loop {
+                let seq1 = self.carrier_wake_seq.load(Ordering::SeqCst);
+                let snap = self.carrier_state.load(Ordering::SeqCst);
+                let s_live = (snap >> 32) as u32;
+                let s_blocked = snap as u32;
+                if state.0 != seen_epoch || s_live == 0 || s_blocked < s_live {
+                    break;
+                }
+                if !can_deadlock() {
+                    self.notify_pump();
+                    break;
+                }
+                let seq2 = self.carrier_wake_seq.load(Ordering::SeqCst);
+                let snap2 = self.carrier_state.load(Ordering::SeqCst);
+                if seq2 == seq1 && snap2 == snap && state.0 == seen_epoch {
+                    state.1 = state.1.saturating_sub(1);
+                    self.carrier_wake_seq.fetch_add(1, Ordering::SeqCst);
+                    self.carrier_state.fetch_sub(1, Ordering::SeqCst);
+                    drop(state);
+                    self.abort_all_domains_deadlock();
+                    return Err(Trap::ThreadFault);
+                }
             }
-            self.notify_pump();
         }
         while state.0 == seen_epoch {
             state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -5648,7 +5672,7 @@ fn invoke_live_offer(
     caller_world: &Arc<DomainWorld>,
     carrier_id: CarrierId,
     ctx: ContextId,
-    _kind: ContextKind,
+    kind: ContextKind,
     live: &Arc<LiveOffer>,
     mapped_op: u32,
     args: &[i64],
@@ -5798,6 +5822,7 @@ fn invoke_live_offer(
         return wait_or_reap_serve_twin(caller_world, ctx, server, pid, join_waitable);
     }
 
+    let newly_enqueued = !matches!(existing, Some(PendingLiveCall::AwaitingReply { .. }));
     let (reply_waitable, reply_slot) = match existing {
         Some(PendingLiveCall::AwaitingReply {
             reply_waitable,
@@ -5844,52 +5869,58 @@ fn invoke_live_offer(
         }
     };
 
-    if let Some(reply) = reply_slot.take() {
-        caller_world
-            .pending_live_calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&ctx);
-        caller_world
-            .runtime
-            .unregister_wait_check(WaitKey::Object(reply_waitable));
-        return match reply {
-            SvcReply::Ok(mut vals) => {
-                // Translate `ValType::Cap` result handles from callee into caller's table (Invariant 8).
-                if let Some(ft) = op_sig {
-                    if let Err(t) =
-                        translate_cap_slots(&live.target, caller_world, &ft.results, &mut vals)
-                    {
-                        return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(t)));
+    // #2742: a fresh cross-domain live call from a `GuestFiber` always parks the fiber once so a
+    // non-blocking `cont.resume` observes `FIBER_PARKED` even when the server OS thread replied
+    // immediately after `serve.enqueue`. On re-exec (`!newly_enqueued`) or for non-fiber callers,
+    // consume an already-delivered reply directly.
+    if !(newly_enqueued && matches!(kind, ContextKind::GuestFiber)) {
+        if let Some(reply) = reply_slot.take() {
+            caller_world
+                .pending_live_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&ctx);
+            caller_world
+                .runtime
+                .unregister_wait_check(WaitKey::Object(reply_waitable));
+            return match reply {
+                SvcReply::Ok(mut vals) => {
+                    // Translate `ValType::Cap` result handles from callee into caller's table (Invariant 8).
+                    if let Some(ft) = op_sig {
+                        if let Err(t) =
+                            translate_cap_slots(&live.target, caller_world, &ft.results, &mut vals)
+                        {
+                            return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(t)));
+                        }
                     }
+                    DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vals)))
                 }
-                DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vals)))
-            }
-            SvcReply::Err(e) => {
-                DispatchOutcome::Result(CapResult::Kernel(live_offer_err(op_sig, nresults, e)))
-            }
-            SvcReply::Trapped(_) => DispatchOutcome::Result(CapResult::Kernel(live_offer_err(
-                op_sig,
-                nresults,
-                errno::EBADF,
-            ))),
-            SvcReply::CloneCaller {
-                server,
-                twin_domain,
-                reply_orig,
-                reply_twin,
-            } => DispatchOutcome::CloneCaller {
-                server,
-                twin_domain,
-                reply_orig,
-                reply_twin,
-            },
-            SvcReply::WaitTwin {
-                server,
-                pid,
-                join_waitable,
-            } => wait_or_reap_serve_twin(caller_world, ctx, server, pid, join_waitable),
-        };
+                SvcReply::Err(e) => {
+                    DispatchOutcome::Result(CapResult::Kernel(live_offer_err(op_sig, nresults, e)))
+                }
+                SvcReply::Trapped(_) => DispatchOutcome::Result(CapResult::Kernel(live_offer_err(
+                    op_sig,
+                    nresults,
+                    errno::EBADF,
+                ))),
+                SvcReply::CloneCaller {
+                    server,
+                    twin_domain,
+                    reply_orig,
+                    reply_twin,
+                } => DispatchOutcome::CloneCaller {
+                    server,
+                    twin_domain,
+                    reply_orig,
+                    reply_twin,
+                },
+                SvcReply::WaitTwin {
+                    server,
+                    pid,
+                    join_waitable,
+                } => wait_or_reap_serve_twin(caller_world, ctx, server, pid, join_waitable),
+            };
+        }
     }
 
     let key = WaitKey::Object(reply_waitable);

@@ -2497,6 +2497,7 @@ impl DomainWorld {
     }
 
     pub(crate) fn enter_spawned_carrier(self: &Arc<Self>) -> SpawnedCarrierGuard {
+        self.runtime.carrier_wake_seq.fetch_add(1, Ordering::SeqCst);
         self.runtime
             .carrier_state
             .fetch_add(1u64 << 32, Ordering::SeqCst);
@@ -2505,19 +2506,42 @@ impl DomainWorld {
         }
     }
 
+    /// Confirm a candidate all-carriers-blocked parallel deadlock without TOCTOU against
+    /// concurrent offload completions or carrier wakes (`#3214`).
+    pub(crate) fn confirm_parallel_deadlock(
+        &self,
+        mut still_blocked: impl FnMut() -> bool,
+    ) -> bool {
+        loop {
+            let seq1 = self.runtime.carrier_wake_seq.load(Ordering::SeqCst);
+            let cur = self.runtime.carrier_state.load(Ordering::SeqCst);
+            let live = (cur >> 32) as u32;
+            let blocked = cur as u32;
+            if live == 0 || blocked < live || !still_blocked() {
+                return false;
+            }
+            if !self.can_detect_parallel_deadlock() {
+                self.runtime.notify_pump();
+                return false;
+            }
+            let seq2 = self.runtime.carrier_wake_seq.load(Ordering::SeqCst);
+            let cur2 = self.runtime.carrier_state.load(Ordering::SeqCst);
+            if seq2 == seq1 && cur2 == cur && still_blocked() {
+                return true;
+            }
+        }
+    }
+
     fn leave_spawned_carrier(&self) {
+        self.runtime.carrier_wake_seq.fetch_add(1, Ordering::SeqCst);
         let prev = self
             .runtime
             .carrier_state
             .fetch_sub(1u64 << 32, Ordering::SeqCst);
         let remaining = ((prev >> 32) as u32).saturating_sub(1);
         let blocked = prev as u32;
-        if remaining > 0 && blocked >= remaining {
-            if self.can_detect_parallel_deadlock() {
-                self.runtime.abort_all_domains_deadlock();
-            } else {
-                self.runtime.notify_pump();
-            }
+        if remaining > 0 && blocked >= remaining && self.confirm_parallel_deadlock(|| true) {
+            self.runtime.abort_all_domains_deadlock();
         }
     }
 
@@ -2526,16 +2550,18 @@ impl DomainWorld {
     /// blocked untimed with no external wake and no deadline watchdog (`#1639` / `#3204` / `#3214`
     /// / `#3223`), or notifying [`crate::ParallelRun`]'s pump signal when `external_wake` is armed.
     pub(crate) fn wait_slot_untimed(&self, slot: &Arc<WaitSlot>) -> Result<WakeReason, Trap> {
-        if let Some(packed) = slot.attach_untimed_carrier(&self.runtime.carrier_state) {
+        if let Some(packed) =
+            slot.attach_untimed_carrier(&self.runtime.carrier_state, &self.runtime.carrier_wake_seq)
+        {
             let live = (packed >> 32) as u32;
             let blocked = packed as u32;
-            if blocked >= live {
-                if self.can_detect_parallel_deadlock() {
-                    slot.detach_untimed_carrier();
-                    self.runtime.abort_all_domains_deadlock();
-                    return Err(Trap::ThreadFault);
-                }
-                self.runtime.notify_pump();
+            if live > 0
+                && blocked >= live
+                && self.confirm_parallel_deadlock(|| slot.poll().is_none())
+            {
+                slot.detach_untimed_carrier();
+                self.runtime.abort_all_domains_deadlock();
+                return Err(Trap::ThreadFault);
             }
         }
         let reason = slot.wait_blocking();
@@ -4103,6 +4129,52 @@ fn step_carrier_once(
                                     task.exec.deliver_results(&[0]);
                                     continue;
                                 }
+                                let pf = world.domain.poll_flags();
+                                if task.kind == ContextKind::GuestFiber
+                                    && !pf.contains(PollFlags::ENDED)
+                                    && !pf.contains(PollFlags::KILL)
+                                    && !pf.contains(PollFlags::PAUSED)
+                                    && !pf.contains(PollFlags::FREEZE)
+                                {
+                                    let active =
+                                        task.fiber_stack.pop().expect("GuestFiber has resumer");
+                                    if !active.block {
+                                        // #2742: non-blocking `cont.resume` observes one transient
+                                        // `FIBER_PARKED` even if the async cap reply arrived before
+                                        // `register_object_checked` ran.
+                                        let slot = WaitSlot::new();
+                                        slot.wake(WakeReason::Ready);
+                                        let mut fiber_exec =
+                                            std::mem::replace(&mut task.exec, active.resumer_exec);
+                                        fiber_exec.rewind_for_reexec();
+                                        {
+                                            let mut fibers = world
+                                                .fibers
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if let Some(rec) = fibers.get_mut(&active.ctx) {
+                                                rec.exec = Some(fiber_exec);
+                                                rec.parked = Some(FiberParkInfo {
+                                                    key,
+                                                    slot,
+                                                    deadline: None,
+                                                    ctx: active.ctx,
+                                                    reexec_on_wake: true,
+                                                });
+                                            }
+                                        }
+                                        let _ = world.domain.mark_fiber_parked(active.handle, key);
+                                        let _ = world
+                                            .domain
+                                            .wake_fiber_by_ctx(active.ctx, WakeReason::Ready);
+                                        task.ctx = active.resumer_ctx;
+                                        task.kind = active.resumer_kind;
+                                        task.durable_slot = active.resumer_durable_slot;
+                                        task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
+                                        continue;
+                                    }
+                                    task.fiber_stack.push(active);
+                                }
                                 task.exec.rewind_for_reexec();
                             }
                             RegisteredPark::Paused => {
@@ -4154,7 +4226,11 @@ fn step_carrier_once(
                                     task.kind = active.resumer_kind;
                                     task.durable_slot = active.resumer_durable_slot;
                                     if !parked {
-                                        task.exec.rewind_for_reexec();
+                                        if active.block {
+                                            task.exec.rewind_for_reexec();
+                                            continue;
+                                        }
+                                        task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
                                         continue;
                                     }
                                     if active.block {

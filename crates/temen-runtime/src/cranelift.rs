@@ -1104,11 +1104,8 @@ impl KernelBridge for CraneliftBridge {
                                 return Err(Trap::FiberFault);
                             };
                             let still_parked = self.world.domain.mark_fiber_parked(handle, key);
-                            if slot.poll() == Some(WakeReason::NotEqual) {
-                                let _ = self
-                                    .world
-                                    .domain
-                                    .wake_fiber_by_ctx(park_ctx, WakeReason::NotEqual);
+                            if let Some(reason) = slot.poll() {
+                                let _ = self.world.domain.wake_fiber_by_ctx(park_ctx, reason);
                                 if block {
                                     continue;
                                 }
@@ -1116,7 +1113,10 @@ impl KernelBridge for CraneliftBridge {
                             }
                             if !still_parked {
                                 // Concurrent wake already promoted the fiber to `WakeReady`!
-                                continue;
+                                if block {
+                                    continue;
+                                }
+                                return Ok((FIBER_PARKED, 0));
                             }
                             if block {
                                 let reason = self
@@ -1393,6 +1393,40 @@ impl KernelBridge for CraneliftBridge {
                                     *dst = 0;
                                 }
                                 return Ok(BridgeCapOutcome::Ready);
+                            }
+                            if kind == ContextKind::GuestFiber
+                                && !(type_id == temen_ir::cap_id::INSTANTIATOR && op == 1)
+                                && !pf.contains(PollFlags::PAUSED)
+                                && !pf.contains(PollFlags::FREEZE)
+                            {
+                                // #2742: stage a pre-woken `WakeReason::Ready` park so non-blocking
+                                // `cont.resume` observes one transient `FIBER_PARKED` before the
+                                // next resume re-executes and delivers the reply, while
+                                // `cont.resume.block` immediately re-claims without blocking.
+                                let slot = temen_kernel::WaitSlot::new();
+                                slot.wake(WakeReason::Ready);
+                                {
+                                    let mut fibers = owner_world
+                                        .fibers
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if let Some(rec) = fibers.get_mut(&ctx) {
+                                        rec.parked = Some(FiberParkInfo {
+                                            key,
+                                            slot,
+                                            deadline: None,
+                                            ctx,
+                                            reexec_on_wake: true,
+                                        });
+                                    }
+                                }
+                                self.release_single_for_park();
+                                let _ = park_current_fiber().ok_or(Trap::FiberFault)?;
+                                self.reacquire_single_after_park();
+                                let pf = self.world.domain.poll_flags();
+                                if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                                    return Err(self.terminal_fallback());
+                                }
                             }
                         }
                         RegisteredPark::Paused => {
