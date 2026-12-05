@@ -55,8 +55,6 @@ pub mod exec;
 pub mod fs;
 mod held;
 mod jit_proc;
-// #2958: a JIT program's vCPUs as executor 2's tasks.
-pub mod jit_kernel;
 pub use jit_proc::JitCodeCache;
 pub mod posix;
 mod runtime_bridge;
@@ -255,10 +253,6 @@ pub(crate) enum HostParkReq {
         /// Where a durable run's park watches for a freeze; `None` where none can land.
         freeze: Option<temen_jit::FreezeWatch>,
     },
-    /// #2958 slice 5 — on a kernel vCPU: what the call left its task to do, which the kernel's rules
-    /// carry out as an interpreted op's ([`jit_kernel::park_call`]): a pipe or stdin park, rewound,
-    /// or a region post's wake, after which the call is done.
-    Kernel(temen_interp::bytecode::CallPark),
 }
 
 impl HostParkReq {
@@ -272,18 +266,7 @@ impl HostParkReq {
     /// # Safety
     /// `vm` is the live call's context; the caller holds no lock the run's other vCPUs need.
     unsafe fn park(self, vm: &temen_jit::VmCtx) -> bool {
-        let (probe, freeze) = match self {
-            HostParkReq::Hub { probe, freeze } => (probe, freeze),
-            HostParkReq::Kernel(park) => {
-                // A rewound park runs the op again once its task can run; a wake is the op's last act.
-                let rewound = !matches!(park, temen_interp::bytecode::CallPark::Done(_));
-                // SAFETY: `vm` is the live call's context and the caller holds no lock (this
-                // function's contract), on the cap thunk's own thread.
-                return unsafe { jit_kernel::park_call(vm, park) }.is_some()
-                    && rewound
-                    && vm.ended().is_none();
-            }
-        };
+        let HostParkReq::Hub { probe, freeze } = self;
         let key = probe.as_ref().map_or(Self::STDIN, |p| p.gid() as u64);
         let still_parked = || probe.as_ref().is_none_or(|p| !p.ready());
         match temen_jit::park_host_call(vm, freeze, key, Parks::Fiber, None, still_parked) {
@@ -314,14 +297,6 @@ unsafe fn cap_wait(
     how: temen_jit::ParkHere,
     vm: &temen_jit::VmCtx,
 ) -> i64 {
-    // #2958 slice 5 — a kernel vCPU's task parks on the call through its rules, which deliver the
-    // answer; a run that ends meanwhile leaves it unclaimed, as here.
-    if vm.on_kernel() {
-        let park = temen_interp::bytecode::CallPark::CapPending(id);
-        // SAFETY: `vm` is the live call's context and the caller holds no lock (this function's
-        // contract), on the cap thunk's own thread.
-        return unsafe { jit_kernel::park_call(vm, park) }.map_or(0, |[r, _]| r);
-    }
     match how {
         temen_jit::ParkHere::Fiber => return fiber_cap_wait(comps, id, vm),
         temen_jit::ParkHere::Thread => {}
@@ -566,22 +541,9 @@ unsafe fn cap_thunk_impl(
     // same iface in its eval loop; both share the Host-side state and validator, so they stay in
     // differential lockstep.
     if type_id == cap_id::JIT {
-        // #2958 slice 4 — every `Jit` op is the JIT's own runtime's (`jit cap`).
-        if kernel_backstop(vm) {
-            return;
-        }
         jit_native_op(
             host, op, handle, arg_slots, results, n_results, vm, gm, mem_base,
         );
-        return;
-    }
-    // FORK.md §8.6 — `pipe(fds)` on a kernel vCPU (#2958 slice 5): the kernel's rules park them.
-    if vm.on_kernel() && type_id == temen_ir::CAP_SELF_TYPE_ID && op == temen_interp::CAP_SELF_PIPE
-    {
-        let r = host.mint_pipe(arg_slots.first().copied().unwrap_or(0) as u64, gm);
-        if n_results != 0 {
-            *results = r;
-        }
         return;
     }
     let mut gm = gm;
@@ -604,24 +566,6 @@ unsafe fn cap_thunk_impl(
         // #2847 — a call through a live-callee offer, handed back: the thunk makes it, and the
         // dispatch left no transient.
         Ok(()) if live.is_some() => {}
-        // #2958 slice 5 — on a kernel vCPU what the op leaves its task to do is the one decision an
-        // interpreted op's is ([`temen_interp::bytecode::call_park`]), made under this hold, and the
-        // kernel's rules carry it out once the thunk lets the lock go ([`HostParkReq::Kernel`]).
-        Ok(()) if vm.on_kernel() => {
-            use temen_interp::bytecode::{call_park, CallPark};
-            let read = type_id == cap_id::STREAM && op == 0;
-            match call_park(host, read) {
-                CallPark::Done(None) => {}
-                CallPark::Eintr if n_results != 0 => *results = temen_ir::errno::EINTR,
-                p @ (CallPark::Done(Some(_))
-                | CallPark::Stdin
-                | CallPark::PipeRead(_)
-                | CallPark::PipeWrite(_)) => *park = Some(HostParkReq::Kernel(p)),
-                // A request, an abandon, or `EINTR` with no slot to answer in: none reachable on a
-                // kernel run (`native_scope`'s `signals`, `process` and `durable`).
-                _ => _ = kernel_backstop(vm),
-            }
-        }
         Ok(()) => {
             // Every transient the op left is drained, acted on or not: one left set would land on a
             // later call.
@@ -706,24 +650,6 @@ fn import_dispatch(host: &Host, packed: u32) -> Option<(u32, u32, i32)> {
     host.import_target(packed).ok()
 }
 
-/// #2958 slices 4 and 5 — the kernel route's backstop: on a kernel task's context, a call whose
-/// dispatch left something only the JIT's own runtime acts on (a live callee, a service point,
-/// `Jit.invoke`, a personality's request, a freeze's abandon) traps the domain `Malformed`, in every
-/// build. Its parks (a pipe or stdin read, a pipe write, a punted call) and its region wakes are the
-/// kernel's rules' ([`HostParkReq::Kernel`], [`cap_wait`]). Each call that reaches this is one
-/// `native_scope` declines, and each host fact it reads at admission (the import bindings, the
-/// signal source, the guest offers held, a live callee's or a module's own (`serving`), the minting
-/// procedures and outside-written backings held (`file region`), the host-answered procedures held
-/// (`punt shape`)) changes mid-run only through a call it declines too: so reaching this is a bug in
-/// that predicate, and it fails closed instead of reaching a runtime the task is not on. `true` when
-/// it trapped.
-fn kernel_backstop(vm: &temen_jit::VmCtx) -> bool {
-    if vm.on_kernel() {
-        vm.raise(Trap::Malformed.code());
-    }
-    vm.on_kernel()
-}
-
 /// **Multi-threaded `call.cap` thunk** (DESIGN.md §22 threaded *compile*): the same dispatch as
 /// [`cap_thunk`], but serialized through a per-domain [`Mutex<Host>`] so a guest whose worker
 /// threads make concurrent `call.cap`s (notably `Jit.compile`, which mutates the `Host` unit
@@ -773,9 +699,6 @@ pub unsafe extern "C" fn cap_thunk_locked(
     // §3.6, #2166: a service point — the one serve loop, root or child. It re-enters guest code,
     // so it takes the lock only in short scopes, never across a handler.
     if type_id == temen_ir::CAP_SELF_TYPE_ID && matches!(op, 9 | 10) {
-        if kernel_backstop(vm) {
-            return;
-        }
         serve_locked(
             m,
             op == 10,
@@ -791,9 +714,6 @@ pub unsafe extern "C" fn cap_thunk_locked(
     }
     // `Jit.invoke` (iface 11 op 1) re-enters guest code → never hold the lock across it.
     if type_id == cap_id::JIT && op == 1 {
-        if kernel_backstop(vm) {
-            return;
-        }
         let arg_slots = if n_args == 0 {
             &[][..]
         } else {
@@ -836,11 +756,6 @@ pub unsafe extern "C" fn cap_thunk_locked(
         // CALLS.md 5c.1b — a **locked-domain caller** takes the parked transport too, with this
         // domain's guard released before it blocks (#2139): blocking on a sibling's reply while
         // holding it would deadlock (A holds A waiting B; B blocked on A's lock).
-        // A kernel task's call to a live callee is one `native_scope` declines (`serving`): reaching
-        // it here is that predicate's bug, and it traps rather than take today's transport.
-        if live.is_some() && kernel_backstop(vm) {
-            return;
-        }
         if let Some(target) = live {
             let fast = guard.handoff();
             drop(guard);
@@ -1477,22 +1392,6 @@ pub fn jit_cap_run(
     }
     // A fresh window: its page map is `init`'s, none from an earlier run (see `reset_cap_pages`).
     host.reset_cap_pages(init.page_map());
-    // #2958 — a program `jit_kernel::admit` admits runs its vCPUs as executor 2's tasks.
-    if let Ok(admitted) = jit_kernel::admit(m, host, false) {
-        let start = jit_kernel::Start {
-            entry,
-            args,
-            init_mem: init.bytes(),
-            init: Some(init),
-            reserved_log2,
-            fuel: temen_interp::DEFAULT_FUEL,
-            snapshot_cap: Some(1 << 18),
-            kill: None,
-        };
-        let end = jit_kernel::run(admitted, start, host)?;
-        let (outcome, bytes) = end.outcome();
-        return Ok((outcome, jit_layout(m, host, bytes, Vec::new())));
-    }
     // #1944 slice 3, #2113 — an activation of the run `host` roots, as `jit_run`'s: the default fuel,
     // and its window (with what `init` grew) and main vCPU charged to its node.
     // #2268 — and what its window will hold of the process's mappings, reserved before the window is
@@ -4155,71 +4054,6 @@ unsafe fn window_view(
     _shadow: temen_interp::ShadowArena,
 ) -> Option<std::convert::Infallible> {
     None
-}
-
-/// #2958 slice 3 — the kernel route's window start, after `seed_window`: the window's view
-/// ([`window_view`]), what its rules read the window through, and the runs of page state it holds,
-/// which the run's activation settles to ([`Host::start_window`]) once it has charged the bound
-/// ([`jit_root_window`]), as [`window_aliases`] settles the JIT's own run. `None` as
-/// [`window_view`].
-///
-/// # Safety
-/// `[base, base+reserved)` is `host`'s live reservation, kept mapped for as long as `keep` lives:
-/// the reader holds it.
-pub(crate) unsafe fn start_window_view(
-    host: &mut Host,
-    base: *mut u8,
-    mapped: u64,
-    reserved: u64,
-    ro: &[[u64; 2]],
-    shadow: temen_interp::ShadowArena,
-    keep: Arc<dyn std::any::Any + Send + Sync>,
-) -> Option<(Arc<dyn temen_interp::FutexWindow + Send + Sync>, u64)> {
-    let wm = window_view(host, base, mapped, reserved, ro, shadow)?;
-    #[cfg(any(unix, windows))]
-    {
-        let runs = wm.window_runs();
-        Some((Arc::new(KernelWindow(wm, keep)), runs))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = keep;
-        match wm {}
-    }
-}
-
-/// #2958 slice 3 — the JIT's window as the kernel's rules read it: [`MprotectWindow`]'s guarded
-/// read, shared by the run's threads, and what keeps the window mapped while it can be read.
-#[cfg(any(unix, windows))]
-struct KernelWindow(
-    MprotectWindow,
-    #[allow(dead_code)] Arc<dyn std::any::Any + Send + Sync>,
-);
-
-// SAFETY: the view is only read (`&self`), its page map is behind its own lock, and its pointers
-// are the run's window, which the view's second field keeps mapped for as long as the view lives.
-#[cfg(any(unix, windows))]
-unsafe impl Send for KernelWindow {}
-#[cfg(any(unix, windows))]
-unsafe impl Sync for KernelWindow {}
-
-#[cfg(any(unix, windows))]
-impl temen_interp::FutexWindow for KernelWindow {
-    fn prepare_wait(&self, addr: u64, width: u32) -> Result<u64, Trap> {
-        self.0.prepare_wait(addr, width)
-    }
-    fn confine_for_notify(&self, addr: u64) -> Result<u64, Trap> {
-        self.0.confine_for_notify(addr)
-    }
-    fn wait_word(&self, base: u64, width: u32) -> Option<u64> {
-        self.0.wait_word(base, width)
-    }
-    fn futex_site(&self, base: u64) -> temen_interp::FutexSite {
-        self.0.futex_site(base)
-    }
-    fn site_key(&self, site: temen_interp::FutexSite) -> temen_interp::FutexKey {
-        self.0.site_key(site)
-    }
 }
 
 /// #2268 — what a JIT run's activation charges for its window before the window exists: its
@@ -9499,17 +9333,6 @@ impl Instance {
         h.set_handoff(config.handoff);
         self.grant_caps(&mut h, win);
         h
-    }
-
-    /// #2958 — test-facing: whether [`Instance::run_diff`]'s JIT lane runs this instance's vCPUs as
-    /// the kernel's tasks under `config` (`jit_kernel::admit`), or the clause that keeps it on the
-    /// JIT's own runtime.
-    #[doc(hidden)]
-    pub fn kernel_route(&self, config: &RunConfig) -> Result<(), &'static str> {
-        let owned = self.window_override(config);
-        let m = owned.as_ref().unwrap_or(&self.module);
-        let host = self.diff_host(config, m.memory.map_or(0, |mc| 1u64 << mc.size_log2));
-        jit_kernel::admit(m, &host, config.jit_code.is_some()).map(|_| ())
     }
 
     pub fn run_diff(&self, config: &RunConfig) -> Result<Run, String> {

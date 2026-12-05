@@ -208,26 +208,6 @@ pub(crate) fn fiber_handle_generation(handle: i64) -> u64 {
     ((handle as u64) >> FIBER_GEN_SHIFT) & FIBER_HANDLE_GEN_MASK
 }
 
-/// #3078 slice 3 — the slot of `handle` in the table of this thread's fiber runtime, as `cont.resume`
-/// resolves it; `None` with no runtime, or out of range.
-pub(crate) fn resolve_slot(handle: i64) -> Option<usize> {
-    let rt = current();
-    // SAFETY: `current()` is this thread's live runtime; the borrow is momentary.
-    (!rt.is_null())
-        .then(|| unsafe { (*rt).table.resolve(handle) })
-        .flatten()
-        .map(|(k, _)| k)
-}
-
-impl FiberSlot {
-    /// #3078 slice 3 — the fiber, switched out to its resumer, is parked in the kernel's rules: no
-    /// vCPU runs it, and its slot stays `RUNNING` (unpublished), so only the rules' claim hands it on.
-    /// Cleared before the park is filed, so a claimant's swap of the seam finds it clear.
-    pub(crate) fn rest_in_kernel(&self) {
-        self.running_on.store(NOT_RUNNING, Ordering::Release);
-    }
-}
-
 /// #3078 slice 3 — the layout the poll's cost rests on: the slot's claim word and its parked word,
 /// each whole, on one cache line of the line-aligned slot, so a `cont.resume` that reads both reads
 /// one line. The field order is rustc's (no `repr(C)`), so this pins what it chose; a change that
@@ -251,11 +231,6 @@ impl temen_ir::seams::ParkHolder for FiberSlot {
     fn park_word(&self) -> &temen_ir::seams::ParkWord {
         &self.kpark
     }
-}
-
-/// #3078 slice 3 — the incarnation of the fiber in `slot` now, masked as a handle carries it.
-pub(crate) fn slot_incarnation(slot: &FiberSlot) -> u64 {
-    slot.own.generation() & FIBER_HANDLE_GEN_MASK
 }
 
 /// #3020 — whether `handle` names the fiber `canonical` names in a table of `slots` slots, as
@@ -1607,13 +1582,7 @@ pub(crate) unsafe extern "C" fn fiber_resume(
     // fault. No lock or `&mut` is held past this block; the `Arc` keeps the slot (and the boxed
     // fiber it owns) stable across the switch.
     #[allow(clippy::type_complexity)]
-    let (slot_idx, slot, fib, fctx, kernel): (
-        usize,
-        Arc<FiberSlot>,
-        *mut Fiber,
-        *const crate::VmCtx,
-        Option<i64>,
-    ) = {
+    let (slot_idx, slot, fib, fctx): (usize, Arc<FiberSlot>, *mut Fiber, *const crate::VmCtx) = {
         let rt = &*rt;
         let Some((slot_idx, slot)) = rt.table.resolve(handle) else {
             fault(vm);
@@ -1627,22 +1596,10 @@ pub(crate) unsafe extern "C" fn fiber_resume(
         // **generation-checked** (recycling step 1): the generation carried in the guest handle must
         // match the slot's, so a stale handle to a recycled slot's former occupant faults. All
         // generations are 0 until recycling is wired, so this equals the old `claim()` (handle == slot).
-        // #3078 slice 3 — a fiber parked in the kernel's rules: its word answers a poll of it without
-        // the run lock, and its claim is the rules', under it, never the CAS below, which a
-        // kernel-parked slot (`RUNNING`) never grants. A slot with no park of this incarnation
-        // goes on to the CAS.
-        let kernel = match crate::kernel_rt::poll_parked(vm, slot_idx, &slot, handle) {
-            crate::kernel_rt::Polled::Own => None,
-            crate::kernel_rt::Polled::Answer(status) => {
-                *status_out = status;
-                return 0;
-            }
-            crate::kernel_rt::Polled::Claimed(status) => Some(status),
-        };
         // #1538: read before the claim — a suspended (`RUNNABLE`) fiber's park is what this
         // delivery consumes; a fresh (`OWNED`) one may be a thaw-seeded consumed fiber.
         let was_runnable = slot.own.is_runnable();
-        if kernel.is_none() && !slot.own.claim_gen(fiber_handle_generation(handle)) {
+        if !slot.own.claim_gen(fiber_handle_generation(handle)) {
             // #2032 — a freeze driver resumes the handles of its own snapshot of the table, and
             // another vCPU's driver (or a guest resume under the freeze) may have flattened one
             // since: that claimant records it, so this one skips it. Only a guest's lost claim is a
@@ -1705,7 +1662,7 @@ pub(crate) unsafe extern "C" fn fiber_resume(
             }
         };
         let (fib, fctx) = fib;
-        (slot_idx, slot, fib, fctx, kernel)
+        (slot_idx, slot, fib, fctx)
     };
     // Durable shadow-SP swap (DURABILITY.md §12.8, D-fiber-cont option A): `fiber_resume` brackets a
     // fiber's residency, so the whole swap lives here (no change to `fiber_suspend`). On entry save
@@ -1719,9 +1676,8 @@ pub(crate) unsafe extern "C" fn fiber_resume(
     // #2322 — one pass per residency of the fiber. A join inside it blocks this whole vCPU, as it
     // does on every engine, so the pass ends early only to hand that park on (below); when the vCPU
     // is resumed, the next pass switches into the fiber again. The claim stays this vCPU's
-    // throughout, as a running fiber's does. A kernel claim hands the fiber its wait's status
-    // instead of `arg`, which its park returns (#3078 slice 3).
-    let mut arg = kernel.unwrap_or(arg);
+    // throughout, as a running fiber's does.
+    let mut arg = arg;
     let st = loop {
         // §12.8 4A.5: each context keeps its shadow-SP word in its **own** region, so the swap
         // saves/loads *per-region* words (no shared `SHADOW_SP_OFF`) and re-points
@@ -1854,12 +1810,6 @@ pub(crate) unsafe extern "C" fn fiber_resume(
             // guest `suspend` keeps its `(0, value)`. Read before republishing, so a cross-vCPU
             // poll's claim-acquire orders it behind this seam.
             let parked = slot.event_park.load(Ordering::Relaxed);
-            // #3078 slice 3 — on a kernel vCPU an event park is a kernel park: the rules file it,
-            // and the slot is not published (`crate::kernel_rt::file_park`).
-            if parked && crate::VmCtx::at(vm).kernel {
-                *status_out = crate::kernel_rt::file_park(vm, slot_idx, &slot);
-                return 0;
-            }
             // Voluntarily suspended: **publish to the pool** — claimable by any vCPU now, on any
             // thread (the migration point; release-pairs with the next claimant's acquire).
             slot.running_on.store(NOT_RUNNING, Ordering::Release);
@@ -2106,29 +2056,6 @@ pub(crate) fn context_id() -> u64 {
         }
     }
     THREAD_CONTEXT.with(|t| t as *const u8 as u64)
-}
-
-/// #3078 — whether `rt`, a vCPU's runtime, is running one of its fibers now.
-///
-/// # Safety
-/// `rt` is a live runtime of this thread's.
-pub(crate) unsafe fn runs_a_fiber(rt: *const FiberRuntime) -> bool {
-    // SAFETY: the caller's contract; the borrow is momentary.
-    unsafe { !(*rt).active_slots.is_empty() }
-}
-
-/// #3078 slice 3 — the slot of the fiber `rt`, a vCPU's runtime, runs now (its innermost resume), as
-/// a pointer: no reference is taken, so none is held across a park. `None` when `rt` is not this
-/// thread's runtime now ([`current`]), which the park's yield goes through, or it runs no fiber.
-///
-/// # Safety
-/// `rt` is a live runtime of this thread's. The slot lives as long as its run's table holds it.
-pub(crate) unsafe fn running_slot_of(rt: *const FiberRuntime) -> Option<*const FiberSlot> {
-    if rt.is_null() || !std::ptr::eq(rt, current()) {
-        return None;
-    }
-    // SAFETY: the caller's contract; the borrow is momentary.
-    unsafe { (*rt).active_slots.last().map(Arc::as_ptr) }
 }
 
 pub(crate) fn current_fiber_slot() -> Option<Arc<FiberSlot>> {

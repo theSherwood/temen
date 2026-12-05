@@ -116,7 +116,6 @@ mod os_thread_rt;
 /// Stage 1d (`#3197`): Lean Cranelift backend targeting `temen-kernel` + `temen-runtime`.
 #[cfg(not(loom))]
 pub mod kernel_engine;
-pub mod kernel_rt;
 // PROCESS.md S1b/S1c: the canonical-key futex region registry — `temen-run` records a §13 `map`'s pages
 // (so the JIT futex thunks canonicalize `Backed` addresses); a window forgets them as it is released
 // (#3059). Real-runtime
@@ -5532,18 +5531,7 @@ impl CompiledModule {
         Ok(())
     }
 
-    /// A run's window: a fresh instance's — `init_mem` (the escape-oracle's or an embedder's low
-    /// bytes), the data segments over it with the `readonly` ones made read-only — or a thaw's
-    /// ([`WindowRestore`]): `init_mem` as it is, under its captured page map. Then the NULL guard.
-    /// With it, the read-only ranges the data segments made, for the embedder's page map
-    /// (`window_ready`). `None`, nothing kept, when the OS refuses the reservation or any commit or
-    /// protection (#2305, #2286): a window missing one would let the guest write or read where the
-    /// interpreter traps.
-    fn seed_window(&self, init_mem: Option<&[u8]>) -> Option<(mem::GuestWindow, Vec<[u64; 2]>)> {
-        self.seed_window_restoring(init_mem, self.seed.restore.as_ref())
-    }
-
-    /// [`Self::seed_window`] restoring `restore`, a run's own seed (#3024).
+    /// A run's window, restoring `restore`, a run's own seed (#3024).
     fn seed_window_restoring(
         &self,
         init_mem: Option<&[u8]>,
