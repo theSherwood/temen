@@ -6,7 +6,9 @@
 //! Carrier-owned fuel metering (Decision 30), and domain-wide termination (Invariant 6).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
@@ -271,8 +273,10 @@ impl DomainImage {
 /// returns, releasing `busy` across parks and waking cleanly on domain end.
 pub(crate) struct HeldGate {
     /// Set `true` once the held domain's entry function returns cleanly.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) rested: AtomicBool,
     /// `OfferPolicy::Single` admission flag (`false` = idle / parked, `true` = running).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) busy: Arc<AtomicBool>,
     /// Condition variable notified whenever `rested` becomes `true`, `busy` becomes `false`,
     /// `active_calls` reaches 0, or the held domain (or a calling child domain) ends.
@@ -281,17 +285,21 @@ pub(crate) struct HeldGate {
     /// Count of in-flight (running or parked) held activations.
     pub(crate) active_calls: AtomicUsize,
     /// The main thread's `vcpu.tls` word captured when the held domain's entry returned.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) root_tls: AtomicI64,
 }
 
 impl HeldGate {
     pub(crate) fn new() -> HeldGate {
         HeldGate {
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             rested: AtomicBool::new(false),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             busy: Arc::new(AtomicBool::new(false)),
             wait_lock: Mutex::new(()),
             wait_cv: Condvar::new(),
             active_calls: AtomicUsize::new(0),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             root_tls: AtomicI64::new(0),
         }
     }
@@ -301,6 +309,7 @@ impl HeldGate {
         self.wait_cv.notify_all();
     }
 
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) fn mark_rested(&self, tls: i64) {
         self.root_tls.store(tls, Ordering::Release);
         let _g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -308,6 +317,7 @@ impl HeldGate {
         self.wait_cv.notify_all();
     }
 
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) fn release_busy(&self) {
         let _g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.busy.store(false, Ordering::Release);
@@ -316,6 +326,7 @@ impl HeldGate {
 
     /// Block until this held domain is rested and `busy` transitions `false -> true`, or return
     /// `false` if `world` (or `caller`, if present) has already ended.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) fn acquire_busy(&self, world: &DomainWorld, caller: Option<&DomainWorld>) -> bool {
         let mut g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -7242,6 +7253,8 @@ impl DomainSession {
                 fuel,
             );
         }
+        #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+        let _ = (func_idx, fuel);
         crate::HeldCallOutcome::Failed(temen_ir::errno::EINVAL)
     }
 
