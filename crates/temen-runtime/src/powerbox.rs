@@ -105,8 +105,13 @@ pub enum GrantKind {
     ModuleLoader,
     /// Pre-compiled verified module (`cap_id::MODULE`).
     Module(Engine),
+    /// Pre-compiled verified module explicitly NOT attested freezable for durable detached spawn
+    /// (e.g. a domain's own `"child"` image, `#2864`).
+    NonDurableModule(Engine),
     /// Explicit budget handle (`cap_id::BUDGET`).
     Budget(BudgetId),
+    /// Domain's own budget (`world.domain.budget`) without splitting a new child node (`#2001`).
+    OwnBudget,
     /// Child budget split from the domain's budget at instantiation (`cap_id::BUDGET`).
     BudgetLimits(Limits),
     /// Linear-memory address-space authority (`cap_id::ADDRESS_SPACE`), optionally attenuated to
@@ -132,6 +137,18 @@ pub enum GrantKind {
         jit_name: String,
         blob: Vec<u8>,
         symtab: Option<Vec<u8>>,
+    },
+    /// Pre-restored §22 Guest-JIT capability pointing directly at `table_idx` in
+    /// `RunConfig::initial_jit_tables`.
+    RestoredJit {
+        table_idx: u32,
+        config: JitGrantConfig,
+    },
+    /// Pre-restored §22 Guest-JIT code handle pointing directly at `(table_idx, unit_idx)` in
+    /// `RunConfig::initial_jit_tables`.
+    RestoredJitCode {
+        table_idx: u32,
+        unit_idx: u32,
     },
     /// Stateless pure guest offer (`OFFER_TRANSPORT.md` row 1): fresh empty world per call.
     PureOffer { engine: Engine, export_idx: u32 },
@@ -219,6 +236,7 @@ pub enum CapKind {
     Instantiator,
     ModuleLoader,
     Module(Engine),
+    NonDurableModule(Engine),
     Budget(BudgetId),
     AddressSpace {
         base: u64,
@@ -1945,10 +1963,20 @@ pub(crate) fn materialize_grant(
             label,
             kind: CapKind::Module(engine.clone()),
         }),
+        GrantKind::NonDurableModule(engine) => Ok(CapEntry {
+            type_id: cap_id::MODULE,
+            label,
+            kind: CapKind::NonDurableModule(engine.clone()),
+        }),
         GrantKind::Budget(bid) => Ok(CapEntry {
             type_id: cap_id::BUDGET,
             label,
             kind: CapKind::Budget(*bid),
+        }),
+        GrantKind::OwnBudget => Ok(CapEntry {
+            type_id: cap_id::BUDGET,
+            label,
+            kind: CapKind::Budget(parent_budget),
         }),
         GrantKind::BudgetLimits(limits) => {
             let bid = runtime
@@ -2012,6 +2040,25 @@ pub(crate) fn materialize_grant(
                 jit_name: jit_name.clone(),
                 blob: blob.clone(),
                 symtab: symtab.clone(),
+            },
+        }),
+        GrantKind::RestoredJit { table_idx, config } => Ok(CapEntry {
+            type_id: cap_id::JIT,
+            label,
+            kind: CapKind::Jit {
+                table_idx: *table_idx,
+                config: *config,
+            },
+        }),
+        GrantKind::RestoredJitCode {
+            table_idx,
+            unit_idx,
+        } => Ok(CapEntry {
+            type_id: cap_id::JIT_CODE,
+            label,
+            kind: CapKind::JitCode {
+                table_idx: *table_idx,
+                unit_idx: *unit_idx,
             },
         }),
         GrantKind::Host {
@@ -2224,6 +2271,7 @@ pub(crate) fn classify_cap_for_replay(
             | CapKind::Jit { .. }
             | CapKind::ModuleLoader
             | CapKind::Module(_)
+            | CapKind::NonDurableModule(_)
             | CapKind::Budget(_),
             _,
             _,
@@ -3390,9 +3438,11 @@ fn dispatch_powerbox_entry(
         CapKind::ModuleLoader => {
             DispatchOutcome::Result(CapResult::Kernel(dispatch_module_loader(world, op, args)))
         }
-        CapKind::Module(engine) => DispatchOutcome::Result(CapResult::Kernel(dispatch_module_cap(
-            world, engine, op, args,
-        ))),
+        CapKind::Module(engine) | CapKind::NonDurableModule(engine) => {
+            DispatchOutcome::Result(CapResult::Kernel(dispatch_module_cap(
+                world, engine, op, args,
+            )))
+        }
         CapKind::Budget(bid) => DispatchOutcome::Result(CapResult::Kernel(dispatch_budget(
             world, handle, *bid, op, args,
         ))),
@@ -3440,6 +3490,19 @@ fn dispatch_powerbox_entry(
                 args,
                 mem_arc.as_deref(),
             );
+            if *type_id == cap_id::STREAM && op == 2 {
+                if let CapResult::Kernel(CapOutcome::Ready(ref v)) = res {
+                    if v.first().copied().unwrap_or(0) == 0 {
+                        let slot = temen_ir::handles::slot_of(handle);
+                        world
+                            .powerbox
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .caps
+                            .retire(slot);
+                    }
+                }
+            }
             DispatchOutcome::Result(finish_host_cap_result(world, res))
         }
         CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
@@ -4993,17 +5056,18 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     };
 
     // 1. Resolve module handle FIRST (#2338: forged module traps CapFault even beside a bad payload).
-    let (mut child_engine, parent_freeze) = {
+    let (mut child_engine, durable_attested, parent_freeze) = {
         let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-        let eng = match pb.caps.name(rec.modh) {
+        let (eng, attested) = match pb.caps.name(rec.modh) {
             Named::Forged => return CapOutcome::Trap(Trap::CapFault),
             Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
             Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
-                CapKind::Module(e) => e.clone(),
+                CapKind::Module(e) => (e.clone(), true),
+                CapKind::NonDurableModule(e) => (e.clone(), false),
                 _ => return CapOutcome::Trap(Trap::CapFault),
             },
         };
-        (eng, pb.holds_freeze_authority())
+        (eng, attested, pb.holds_freeze_authority())
     };
 
     // 2. Parse & validate the grant list BEFORE any budget/record refusal (#2864: a forged grant or
@@ -5032,12 +5096,19 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     if !child_engine.child_entry_ok() {
         return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
     }
-    let parent_durable = world.engine().is_durable_instrumented();
-    if parent_durable && !child_engine.is_durable_instrumented() {
+    let parent_durable = world.is_durable_run(durable_attested);
+    if parent_durable && (!durable_attested || !child_engine.is_durable_instrumented()) {
         return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
     }
     if parent_durable && !parent_freeze {
         return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Authority.errno()]);
+    }
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    if parent_durable
+        && pager_export.is_some()
+        && matches!(world.engine(), Engine::Cranelift(_))
+    {
+        return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
     }
 
     // 5. Validate window size override (exact declared window: #2864 / Invariant #13) before Budget.
@@ -5132,9 +5203,10 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     // 8. Mint starter capabilities (`instantiator`, `addrspace`/`memory`, `budget`) and append
     //    parsed named grants.
     let child_log2 = size_override.or_else(|| child_engine.memory_size_log2());
+    let child_res_log2 = Some(temen_ir::default_reserved_log2());
     let child_res_bytes = child_log2
         .map(|l| {
-            let r = world.reserved_size_log2.unwrap_or(l).max(l);
+            let r = child_res_log2.unwrap_or(l).max(l);
             1u64.checked_shl(u32::from(r)).unwrap_or(u64::MAX)
         })
         .unwrap_or(u64::MAX);
@@ -5175,6 +5247,9 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     // 9. Construct child DomainWorld sharing this Runtime & BudgetTree.
     let join_waitable = world.runtime.alloc_waitable();
     let child_aliases = [("memory".to_string(), "addrspace".to_string())];
+    let child_digest = child_engine
+        .source_module()
+        .map(crate::durable::module_digest);
     let child_world = match DomainWorld::new_in_runtime_full(
         Arc::clone(&world.runtime),
         child_engine,
@@ -5182,8 +5257,8 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         size_override,
         world.fuel_chunk,
         world.quantum,
-        world.reserved_size_log2,
-        None,
+        child_res_log2,
+        child_digest,
         None,
         Arc::clone(world.domain.hooks()),
         Arc::clone(&world.caps),
@@ -5198,6 +5273,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         Err(Trap::CapFault) => return CapOutcome::Ready(vec![errno::ENOENT]),
         Err(_) => return CapOutcome::Ready(vec![errno::EINVAL]),
     };
+    child_world.set_durable_run(Some(parent_durable));
     let parent_att = world.domain.attestation();
     child_world.domain.set_attestation(Attestation {
         tier: parent_att.tier,
@@ -5274,6 +5350,12 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     // Attach #1936 end post strictly after all fallible setup succeeded so refused spawns never
     // signal the end post.
     child_world.set_end_post(child_end_post);
+
+    // #1760: if the parent is already unwinding for a durable freeze, start the newly spawned
+    // detached child with `STATE_UNWINDING` so it unwinds at its first safepoint instead of racing.
+    if crate::durable::is_window_unwinding(world) {
+        child_world.trigger_window_freeze();
+    }
 
     // 8. Launch child domain (cooperative queue or OS thread with D66 LaneGuard).
     spawn_child_domain(world, child_world, lane_guard, starter_handles);
@@ -6077,7 +6159,7 @@ pub(crate) fn prepare_exec_image(
                 .unwrap_or_else(|e| e.into_inner());
             match pb.caps.get_live(*h) {
                 Some((_, entry)) => match &entry.kind {
-                    CapKind::Module(eng) => eng.clone(),
+                    CapKind::Module(eng) | CapKind::NonDurableModule(eng) => eng.clone(),
                     _ => return Err(errno::ENOENT),
                 },
                 None => return Err(errno::ENOENT),

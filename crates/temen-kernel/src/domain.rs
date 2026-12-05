@@ -335,6 +335,26 @@ impl Domain {
         Err(ShadowArenaExhausted)
     }
 
+    /// Allocate a shadow-arena slot for a spawned `thread.spawn` vCPU from the top of the arena
+    /// downward (`ctx_ceiling()..=1`), matching `ShadowContexts::reserve` (`#2804` / `#3034`).
+    pub fn try_alloc_durable_thread_slot(&self) -> Result<Option<u32>, ShadowArenaExhausted> {
+        let mut t = lock_unpoisoned(&self.table);
+        let Some(arena) = t.shadow else {
+            return Ok(None);
+        };
+        let cap = arena
+            .contexts()
+            .min(temen_ir::durable_abi::MAX_SHADOW_CONTEXTS) as u32;
+        for slot in (1..cap).rev() {
+            let bit = 1u64 << slot;
+            if t.durable_slots & bit == 0 {
+                t.durable_slots |= bit;
+                return Ok(Some(slot));
+            }
+        }
+        Err(ShadowArenaExhausted)
+    }
+
     /// Reserve a specific shadow-arena `slot` (used on thaw to restore captured slot assignments).
     pub fn reserve_durable_slot(&self, slot: u32) -> bool {
         let mut t = lock_unpoisoned(&self.table);
@@ -611,6 +631,42 @@ impl Domain {
                     .get(e.ctx.0 as usize)
                     .and_then(|m| m.durable_slot);
                 Some((slot as u32, e.gen, e.ctx, dslot))
+            })
+            .collect()
+    }
+
+    /// Restore a recycled free fiber slot preserving its generation counter across thaw so stale
+    /// handles to earlier occupants stay rejected (`#2667`).
+    pub fn restore_free_fiber(&self, slot: u32, gen: u32) -> bool {
+        let mut t = lock_unpoisoned(&self.table);
+        let idx = slot as usize;
+        if idx >= t.fibers.len() {
+            t.fibers.resize_with(idx + 1, || None);
+            t.fiber_issued_gen.resize(idx + 1, None);
+        }
+        if t.fibers[idx].is_some() {
+            return false;
+        }
+        let updated = t.fiber_issued_gen[idx].map_or(gen, |prev| prev.max(gen));
+        t.fiber_issued_gen[idx] = Some(updated);
+        if !t.free_fiber_slots.contains(&slot) {
+            t.free_fiber_slots.push(slot);
+        }
+        true
+    }
+
+    /// Snapshot free recycled fiber slots `(slot, gen)` (`gen > 0`) for durable freeze capture.
+    pub fn free_fiber_generations(&self) -> Vec<(u32, u32)> {
+        let t = lock_unpoisoned(&self.table);
+        t.fibers
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                if entry.is_some() {
+                    return None;
+                }
+                let gen = t.fiber_issued_gen.get(slot).copied().flatten()?;
+                Some((slot as u32, gen))
             })
             .collect()
     }

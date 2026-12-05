@@ -114,6 +114,15 @@ pub fn write_thaw_state(
     mem.write_bytes(shadow.thaw_state_off(slot), &state.to_le_bytes())
 }
 
+/// Read per-context thaw state (`STATE_NORMAL` / `STATE_REWINDING`) for shadow slot `slot`.
+pub fn read_thaw_state(mem: &dyn GuestMem, shadow: ShadowArena, slot: usize) -> i32 {
+    let mut buf = [0u8; 4];
+    match mem.read_bytes(shadow.thaw_state_off(slot), &mut buf) {
+        Ok(()) => i32::from_le_bytes(buf),
+        Err(_) => temen_ir::durable_abi::STATE_NORMAL,
+    }
+}
+
 /// Mark per-context `REISSUE = 1` when a parked context wakes for freeze so thaw re-issues the
 /// abandoned wait (Invariant 7).
 pub fn write_reissue_flag(
@@ -168,6 +177,37 @@ pub fn arm_freeze_after_mem(
         mem.write_bytes(off, &count.to_le_bytes())?;
     }
     Ok(())
+}
+
+/// Tick the mid-run fiber-safepoint freeze countdown (`cont.resume` / `suspend`), mirroring
+/// `temen_interp::Mem::durable_tick_arm`. No-op unless the durable state word is `STATE_ARMED`.
+pub(crate) fn tick_fiber_countdown(world: &DomainWorld) {
+    let Some(shadow) = world.domain.shadow_arena() else {
+        return;
+    };
+    let (Some(state_off), Some(cd_off)) = (shadow.freeze_word(), shadow.fiber_countdown()) else {
+        return;
+    };
+    let Some(mem) = world.guest_mem_arc() else {
+        return;
+    };
+    let mut sbuf = [0u8; 4];
+    if mem.read_bytes(state_off, &mut sbuf).is_err() {
+        return;
+    }
+    if i32::from_le_bytes(sbuf) != temen_ir::durable_abi::STATE_ARMED {
+        return;
+    }
+    let mut cbuf = [0u8; 8];
+    if mem.read_bytes(cd_off, &mut cbuf).is_err() {
+        return;
+    }
+    let n = i64::from_le_bytes(cbuf);
+    let next = n - 1;
+    let _ = mem.write_bytes(cd_off, &next.to_le_bytes());
+    if next <= 0 {
+        let _ = world.trigger_window_freeze();
+    }
 }
 
 // ---- Uniform sparse `PageMap` snapshot & restore (`#2628`) -------------------------------------
@@ -540,8 +580,9 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
                 }
             }
         }
-        for c in &pb.owned_children {
-            children_out.push(Arc::clone(c));
+        drop(pb);
+        for c in w.live_child_domains() {
+            children_out.push(c);
         }
         Ok(())
     };
@@ -741,6 +782,22 @@ pub fn thaw(
     cfg: RunConfig,
 ) -> Result<RunOutput, RuntimeSnapshotError> {
     thaw_with_args(engine, expected_digest, entry_func, &[], artifact, cfg)
+}
+
+/// Thaw an already-decoded [`RuntimeArtifact`] onto `engine` without redundant re-encoding.
+pub fn thaw_artifact(
+    engine: Engine,
+    entry_func: u32,
+    entry_args: &[i64],
+    art: RuntimeArtifact,
+    cfg: RunConfig,
+) -> Result<RunOutput, RuntimeSnapshotError> {
+    if engine.shadow().is_none() {
+        return Err(RuntimeSnapshotError::Malformed(
+            "cannot thaw durable artifact onto non-durable engine",
+        ));
+    }
+    run_thawed_entry(engine, entry_func, entry_args, art, cfg)
 }
 
 /// Like [`thaw`], supplying placeholder entry arguments when the entry function takes parameters.

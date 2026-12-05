@@ -42,13 +42,15 @@ pub use debug::{
     ScheduledWrite,
 };
 pub use driver::{
-    probe_module_imports, validate_imports, CoopPump, DomainSession, DomainWorld, PumpStep,
-    RunOutput, TrapFrameLoc,
+    probe_module_imports, validate_imports, CoopPump, DomainSession, DomainWorld,
+    DurableFreezeHarvest, HarvestedDetached, HarvestedFiber, HarvestedThread, PowerboxSlotKind,
+    PowerboxSummary, PumpStep, RunOutput, ThawDetachedSeed, ThawFiberSeed, ThawSeed,
+    ThawThreadSeed, TrapFrameLoc,
 };
-pub use durable::{module_digest, thaw, thaw_with_args, BackedMapping};
+pub use durable::{module_digest, thaw, thaw_artifact, thaw_with_args, BackedMapping};
 pub use jit::{
-    validate_and_link_unit, JitDurableMode, JitGrantConfig, DEFAULT_JIT_MAX_BLOB_BYTES,
-    DEFAULT_JIT_MAX_UNITS,
+    unit_uses_ref_func, validate_and_link_unit, JitDurableMode, JitGrantConfig,
+    DEFAULT_JIT_MAX_BLOB_BYTES, DEFAULT_JIT_MAX_UNITS,
 };
 pub use mem::BytecodeMem;
 pub use moment::{
@@ -70,8 +72,8 @@ pub use temen_bytecode::{callprof_reset, callprof_snapshot};
 pub use temen_kernel;
 pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
 pub use temen_snapshot::runtime::{
-    DurableHandleKind, DurableHandleSnap, JitTableSnap, JitUnitSnap, RuntimeArtifact,
-    RuntimeSnapshotError,
+    decode_runtime_artifact, DurableHandleKind, DurableHandleSnap, JitTableSnap, JitUnitSnap,
+    RuntimeArtifact, RuntimeSnapshotError,
 };
 pub use tierup::{
     build_pagestate_table, Footprint, Hotness, LeafEmitter, LeafOffer, ModuleEmitter, ModuleOffer,
@@ -102,6 +104,15 @@ impl Engine {
             Engine::Bytecode(c) => c.durable_instrumented,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(c) => c.durable_instrumented,
+        }
+    }
+
+    /// Underlying verified IR module if retained on this compiled engine.
+    pub(crate) fn source_module(&self) -> Option<&temen_ir::Module> {
+        match self {
+            Engine::Bytecode(c) => c.source_module.as_deref(),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            Engine::Cranelift(c) => c.source_module.as_deref(),
         }
     }
 
@@ -517,6 +528,19 @@ pub struct RunConfig {
     /// Optional pre-enqueued serve requests seeded into the root domain's `ServeQueue` before
     /// entry (`Host::svc_enqueue` bridge).
     pub initial_svc_requests: Vec<InitialSvcRequest>,
+    /// Optional pre-populated §22 Guest-JIT tables (e.g. restored from a durable snapshot via
+    /// `Host` bridge), reconstructed via [`DomainJitState::restore_from_snapshot`].
+    pub initial_jit_tables: Vec<temen_snapshot::runtime::JitTableSnap>,
+    /// Optional pre-thawed domain residue (fibers, threads, child generations, detached children)
+    /// injected before root entry (`#3235`).
+    pub initial_thaw: Option<ThawSeed>,
+    /// Optional domain end-notification post (`#1936`) restored for a thawed detached child.
+    pub initial_end_post: Option<(Arc<RuntimeSharedRegion>, u32, u64)>,
+    /// Explicitly emptied capability grant names (`GRANT_EMPTY`, `#2219`) preserved across thaw.
+    pub empty_grants: Vec<String>,
+    /// Explicit durable-run override (`Some(false)` = non-durable run even if the module is
+    /// durable-instrumented, `#2164`; `None` = infer from `engine.is_durable_instrumented()`).
+    pub durable_run: Option<bool>,
 }
 
 /// Output cell receiving the [`temen_kernel::SvcReplySlot`] for a pre-enqueued serve request.
@@ -597,6 +621,11 @@ impl Default for RunConfig {
             initial_grant_slots: Vec::new(),
             max_mappings: None,
             initial_svc_requests: Vec::new(),
+            initial_jit_tables: Vec::new(),
+            initial_thaw: None,
+            initial_end_post: None,
+            empty_grants: Vec::new(),
+            durable_run: None,
         }
     }
 }
