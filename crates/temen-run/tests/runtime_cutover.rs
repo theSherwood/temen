@@ -1717,3 +1717,107 @@ block 0 () {
     let (_host, trap) = d.end();
     assert_eq!(trap, None);
 }
+
+#[test]
+fn stage3b9_instance_run_with_caps_and_host_jit_cuts_over_to_temen_runtime() {
+    // Guest resolves clock grant "clk" installed via `setup_host` closure and invokes `clock.now()`.
+    let m = parse_module(
+        r#"
+memory 16
+data 32768 "clk"
+func () -> (i64) {
+block 0 () {
+  vh_self = i32.const 0
+  vp = i64.const 32768
+  vn = i64.const 3
+  vh = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp, vn)
+  vh32 = i32.wrap_i64 vh
+  vnow = call.cap 2 0 () -> (i64) vh32 ()
+  vzero = i64.sub vnow vnow
+  v42 = i64.const 42
+  vres = i64.add vzero v42
+  return vres
+}
+}
+"#,
+    )
+    .expect("parse");
+
+    let inst = instantiate(m).expect("instantiate");
+    let before = runtime_cutover_count();
+    let r = inst
+        .run_with_caps_and_host(
+            Backend::Jit,
+            &RunConfig::default(),
+            &[],
+            Some(&mut |host: &mut temen_interp::Host| {
+                let h = host.grant_clock();
+                host.register_cap_name("clk", h);
+            }),
+        )
+        .expect("run_with_caps_and_host(Backend::Jit, Some(setup))");
+    assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(42)]));
+    assert!(
+        runtime_cutover_count() > before,
+        "Instance::run_with_caps_and_host(Backend::Jit, ..., Some(setup)) must execute on temen-runtime (#3234)"
+    );
+}
+
+#[test]
+fn stage3b9_non_durable_jit_cap_run_cuts_over_to_temen_runtime() {
+    let m = Arc::new(
+        parse_module(
+            r#"
+memory 16
+type 0 func (i64) -> (i64)
+type 1 interface { bump: 0 }
+export 0 interface "srv" 1 { bump: 1 }
+func () -> (i64) {
+block 0 () {
+  vz = i32.const 0
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
+  return vn
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  v10 = i64.const 10
+  vr = i64.add x v10
+  return vr
+}
+}
+"#,
+        )
+        .expect("parse"),
+    );
+
+    let mut host = temen_interp::Host::new();
+    host.set_self_module(&m);
+    let ticket = host.svc_enqueue(0, 0, vec![32]).expect("enqueue");
+
+    let before = runtime_cutover_count();
+    let (out, _mem) = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        temen_ir::DEFAULT_RESERVED_LOG2,
+        0,
+        &mut host,
+        None,
+    )
+    .expect("jit_cap_run");
+    assert!(
+        matches!(out, temen_jit::JitOutcome::Returned(ref v) if v == &[1]),
+        "expected Returned([1]), got {out:?}"
+    );
+    assert_eq!(
+        host.svc_result(ticket),
+        Some(temen_interp::Reply::Results(vec![42])),
+        "pre-queued host svc request must complete through temen-runtime"
+    );
+    assert!(
+        runtime_cutover_count() > before,
+        "non-durable jit_cap_run must execute on temen-runtime (#3234)"
+    );
+}

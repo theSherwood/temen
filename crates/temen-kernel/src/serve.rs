@@ -250,7 +250,7 @@ impl ServeQueue {
         let (call_id, reply) = {
             let mut g = lock_unpoisoned(&self.inner);
             if g.closed {
-                return Err(temen_ir::errno::EPIPE);
+                return Err(temen_ir::errno::EBADF);
             }
             if g.queue.len() >= SVC_QUEUE_CAP {
                 return Err(temen_ir::errno::EAGAIN);
@@ -276,7 +276,7 @@ impl ServeQueue {
     /// Non-blocking dequeue of the next pending live-offer request (`svc.poll` / `svc.wait`).
     ///
     /// Marks the dequeued request as in-flight so if the server domain dies before calling
-    /// [`Self::complete`], [`Self::close`] still fails and wakes the caller with `-EPIPE`.
+    /// [`Self::complete`], [`Self::close`] still fails and wakes the caller with `-EBADF` (`CAP_REVOKED`).
     pub fn try_pop(&self) -> Result<Option<SvcRequest>, i64> {
         let mut g = lock_unpoisoned(&self.inner);
         if let Some(req) = g.queue.pop_front() {
@@ -288,7 +288,7 @@ impl ServeQueue {
             return Ok(Some(req));
         }
         if g.closed {
-            return Err(temen_ir::errno::EPIPE);
+            return Err(temen_ir::errno::EBADF);
         }
         Ok(None)
     }
@@ -313,8 +313,8 @@ impl ServeQueue {
 
     /// Close this serve queue on server domain termination (Invariant 6: death-is-revocation).
     ///
-    /// Fails every queued and in-flight request with `-EPIPE` and wakes every parked caller and
-    /// `svc.wait` waiter. Idempotent.
+    /// Fails every queued and in-flight request with `-EBADF` (`CAP_REVOKED`) and wakes every
+    /// parked caller and `svc.wait` waiter. Idempotent.
     pub fn close(&self, waits: &WaitIndex) {
         let (queued, in_flight) = {
             let mut g = lock_unpoisoned(&self.inner);
@@ -327,11 +327,11 @@ impl ServeQueue {
             (queued, in_flight)
         };
         for req in queued {
-            req.reply.set(SvcReply::Err(temen_ir::errno::EPIPE));
+            req.reply.set(SvcReply::Err(temen_ir::errno::EBADF));
             waits.notify_all(WaitKey::Object(req.reply_waitable), WakeReason::Revoked);
         }
         for flight in in_flight {
-            flight.reply.set(SvcReply::Err(temen_ir::errno::EPIPE));
+            flight.reply.set(SvcReply::Err(temen_ir::errno::EBADF));
             waits.notify_all(WaitKey::Object(flight.reply_waitable), WakeReason::Revoked);
         }
         waits.notify_all(WaitKey::Object(self.inbox_waitable), WakeReason::Revoked);
@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn close_revokes_queued_and_in_flight_callers_with_epipe() {
+    fn close_revokes_queued_and_in_flight_callers_with_ebadf() {
         let waits = WaitIndex::default();
         let q = ServeQueue::new(WaitableId(100));
 
@@ -411,15 +411,15 @@ mod tests {
         assert_eq!(w2.poll(), Some(WakeReason::Revoked));
         assert_eq!(
             slot_inflight.take(),
-            Some(SvcReply::Err(temen_ir::errno::EPIPE))
+            Some(SvcReply::Err(temen_ir::errno::EBADF))
         );
         assert_eq!(
             slot_queued.take(),
-            Some(SvcReply::Err(temen_ir::errno::EPIPE))
+            Some(SvcReply::Err(temen_ir::errno::EBADF))
         );
         assert_eq!(
             q.enqueue(&waits, 0, 0, vec![], WaitableId(203)).err(),
-            Some(temen_ir::errno::EPIPE)
+            Some(temen_ir::errno::EBADF)
         );
     }
 

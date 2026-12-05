@@ -1460,6 +1460,21 @@ pub fn jit_cap_run(
     host: &mut Host,
     freeze: Option<std::sync::Arc<temen_jit::FreezeController>>,
 ) -> Result<(JitOutcome, temen_interp::MemLayout), temen_jit::JitError> {
+    // Stage 3b-9 (#3234): route non-durable `jit_cap_run` natively onto `temen-runtime` ahead of
+    // legacy `jit_kernel` and `CompiledModule`.
+    if !host.is_durable() && freeze.is_none() {
+        if let Some(res) = runtime_bridge::try_jit_cap_run_on_runtime(
+            m,
+            entry,
+            args,
+            init,
+            reserved_log2,
+            table_reserve_log2,
+            host,
+        ) {
+            return res;
+        }
+    }
     // A fresh window: its page map is `init`'s, none from an earlier run (see `reset_cap_pages`).
     host.reset_cap_pages(init.page_map());
     // #2958 — a program `jit_kernel::admit` admits runs its vCPUs as executor 2's tasks.

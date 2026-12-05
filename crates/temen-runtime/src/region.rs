@@ -38,10 +38,15 @@ impl Drop for BudgetRefund {
     }
 }
 
+enum RegionStorage {
+    Owned(SharedMem),
+    External(Arc<dyn SharedBacking>),
+}
+
 /// Live §13 `SharedRegion` backing owned by `temen-runtime` (`Arc`-shared across mappings,
 /// `RegionPost`s, detached children, and fork twins).
 pub struct RuntimeSharedRegion {
-    mem: SharedMem,
+    mem: RegionStorage,
     region_id: u64,
     mem_space: MemSpaceId,
     outside_writers: bool,
@@ -83,7 +88,7 @@ impl RuntimeSharedRegion {
         };
         let mem = SharedMem::try_new(len as usize).map_err(|_| errno::ENOMEM)?;
         Ok(Arc::new(RuntimeSharedRegion {
-            mem,
+            mem: RegionStorage::Owned(mem),
             region_id,
             mem_space,
             outside_writers: false,
@@ -100,7 +105,7 @@ impl RuntimeSharedRegion {
     ) -> Result<Arc<RuntimeSharedRegion>, i64> {
         let mem = SharedMem::from_bytes(bytes).map_err(|_| temen_ir::errno::ENOMEM)?;
         Ok(Arc::new(RuntimeSharedRegion {
-            mem,
+            mem: RegionStorage::Owned(mem),
             region_id,
             mem_space,
             outside_writers,
@@ -120,7 +125,7 @@ impl RuntimeSharedRegion {
         }
         let mem = SharedMem::try_new(len as usize).map_err(|_| temen_ir::errno::ENOMEM)?;
         Ok(Arc::new(RuntimeSharedRegion {
-            mem,
+            mem: RegionStorage::Owned(mem),
             region_id,
             mem_space,
             outside_writers,
@@ -137,7 +142,22 @@ impl RuntimeSharedRegion {
         outside_writers: bool,
     ) -> Arc<RuntimeSharedRegion> {
         Arc::new(RuntimeSharedRegion {
-            mem,
+            mem: RegionStorage::Owned(mem),
+            region_id,
+            mem_space,
+            outside_writers,
+            _refund: None,
+        })
+    }
+
+    /// Wrap an external [`SharedBacking`] directly with zero copying so host/guest writes alias
+    /// live across the boundary (including OS fd/section handles for hardware `mmap` aliasing).
+    pub fn from_backing(backing: Arc<dyn SharedBacking>) -> Arc<RuntimeSharedRegion> {
+        let region_id = backing.region_id();
+        let mem_space = backing.mem_space();
+        let outside_writers = backing.outside_writers();
+        Arc::new(RuntimeSharedRegion {
+            mem: RegionStorage::External(backing),
             region_id,
             mem_space,
             outside_writers,
@@ -151,7 +171,7 @@ impl RuntimeSharedRegion {
     pub fn post_fits(&self, off: u64) -> bool {
         off <= u64::from(u32::MAX)
             && off.is_multiple_of(8)
-            && off.checked_add(12).is_some_and(|e| e <= self.mem.len())
+            && off.checked_add(12).is_some_and(|e| e <= self.len())
     }
 }
 
@@ -168,7 +188,10 @@ impl SharedBacking for RuntimeSharedRegion {
 
     #[inline]
     fn len(&self) -> u64 {
-        self.mem.len()
+        match &self.mem {
+            RegionStorage::Owned(m) => m.len(),
+            RegionStorage::External(b) => b.len(),
+        }
     }
 
     #[inline]
@@ -178,55 +201,88 @@ impl SharedBacking for RuntimeSharedRegion {
 
     #[inline]
     fn read_into(&self, off: u64, out: &mut [u8]) {
-        self.mem.read_into(off, out);
+        match &self.mem {
+            RegionStorage::Owned(m) => m.read_into(off, out),
+            RegionStorage::External(b) => b.read_into(off, out),
+        }
     }
 
     #[inline]
     fn write_from(&self, off: u64, src: &[u8]) {
-        self.mem.write_from(off, src);
+        match &self.mem {
+            RegionStorage::Owned(m) => m.write_from(off, src),
+            RegionStorage::External(b) => b.write_from(off, src),
+        }
     }
 
     #[inline]
     fn atomic_load(&self, off: u64, width: u32) -> u64 {
-        self.mem.atomic_load(off, width)
+        match &self.mem {
+            RegionStorage::Owned(m) => m.atomic_load(off, width),
+            RegionStorage::External(b) => b.atomic_load(off, width),
+        }
     }
 
     #[inline]
     fn atomic_store(&self, off: u64, width: u32, val: u64) {
-        self.mem.atomic_store(off, width, val);
+        match &self.mem {
+            RegionStorage::Owned(m) => m.atomic_store(off, width, val),
+            RegionStorage::External(b) => b.atomic_store(off, width, val),
+        }
     }
 
     #[inline]
     fn atomic_rmw(&self, off: u64, width: u32, op: u8, val: u64) -> u64 {
-        let rmw = match op {
-            0 => RmwOp::Add,
-            1 => RmwOp::Sub,
-            2 => RmwOp::And,
-            3 => RmwOp::Or,
-            4 => RmwOp::Xor,
-            _ => RmwOp::Xchg,
-        };
-        self.mem.atomic_rmw(off, width, rmw, val)
+        match &self.mem {
+            RegionStorage::Owned(m) => {
+                let rmw = match op {
+                    0 => RmwOp::Add,
+                    1 => RmwOp::Sub,
+                    2 => RmwOp::And,
+                    3 => RmwOp::Or,
+                    4 => RmwOp::Xor,
+                    _ => RmwOp::Xchg,
+                };
+                m.atomic_rmw(off, width, rmw, val)
+            }
+            RegionStorage::External(b) => b.atomic_rmw(off, width, op, val),
+        }
     }
 
     #[inline]
     fn atomic_cmpxchg(&self, off: u64, width: u32, expected: u64, replacement: u64) -> u64 {
-        self.mem.atomic_cmpxchg(off, width, expected, replacement)
+        match &self.mem {
+            RegionStorage::Owned(m) => m.atomic_cmpxchg(off, width, expected, replacement),
+            RegionStorage::External(b) => b.atomic_cmpxchg(off, width, expected, replacement),
+        }
     }
 
     #[inline]
     fn os_fd(&self) -> Option<i32> {
-        self.mem.os_fd()
+        match &self.mem {
+            RegionStorage::Owned(m) => m.os_fd(),
+            RegionStorage::External(b) => b.os_fd(),
+        }
     }
 
     #[inline]
     fn os_section(&self) -> Option<isize> {
-        self.mem.os_section()
+        match &self.mem {
+            RegionStorage::Owned(m) => m.os_section(),
+            RegionStorage::External(b) => b.os_section(),
+        }
     }
 
     #[inline]
     fn snapshot_bytes(&self) -> Vec<u8> {
-        self.mem.snapshot_bytes()
+        match &self.mem {
+            RegionStorage::Owned(m) => m.snapshot_bytes(),
+            RegionStorage::External(b) => {
+                let mut buf = vec![0u8; b.len() as usize];
+                b.read_into(0, &mut buf);
+                buf
+            }
+        }
     }
 }
 

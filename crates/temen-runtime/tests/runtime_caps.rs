@@ -538,6 +538,9 @@ block 0 () {
   vp_c = i64.const 28704
   vl_c = i64.const 5
   vch = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_c, vl_c)
+  vp_b = i64.const 28720
+  vl_b = i64.const 6
+  vbh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_b, vl_b)
 
   ; Create 64 KiB SharedRegion, map at 65536 in parent, write 42
   v64k = i64.const 65536
@@ -548,11 +551,12 @@ block 0 () {
   v42 = i64.const 42
   i64.store v64k v42
 
-  ; Fill SpawnRec at 16384: pager=-1, modh=vch, region=vreg, child_off=65536
+  ; Fill SpawnRec at 16384: pager=-1, modh=vch, budget=vbh, region=vreg, child_off=65536
   vrec = i64.const 16384
   vm1 = i32.const -1
   i32.store vrec vm1 offset=4
   i32.store vrec vch offset=8
+  i32.store vrec vbh offset=12
   i32.store vrec vreg offset=48
   i64.store vrec v64k offset=56
 
@@ -579,6 +583,7 @@ block 0 () {
     push_str(&mut parent, 28672, b"memory");
     push_str(&mut parent, 28688, b"inst");
     push_str(&mut parent, 28704, b"child");
+    push_str(&mut parent, 28720, b"budget");
     let _ = SpawnRec::default();
 
     run_all_engines(
@@ -601,6 +606,10 @@ block 0 () {
                 InitialGrant {
                     name: "child".into(),
                     kind: GrantKind::Module(compile_for(&child_plain, clif)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
                 },
             ],
             ..RunConfig::default()
@@ -643,11 +652,15 @@ block 0 () {
   vp_d = i64.const 28704
   vl_d = i64.const 7
   vdh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_d, vl_d)
+  vp_b = i64.const 28720
+  vl_b = i64.const 6
+  vbh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_b, vl_b)
 
   vrec = i64.const 16384
   vm1 = i32.const -1
   i32.store vrec vm1 offset=4
   i32.store vrec vph offset=8
+  i32.store vrec vbh offset=12
   i32.store vrec vm1 offset=48
   vr_plain = call.cap 6 17 (i64) -> (i32) vih (vrec)
 
@@ -678,6 +691,7 @@ block 2 (vd64 = 0.vd64) {
     push_str(&mut dur_parent_raw, 28672, b"inst");
     push_str(&mut dur_parent_raw, 28688, b"plain");
     push_str(&mut dur_parent_raw, 28704, b"durable");
+    push_str(&mut dur_parent_raw, 28720, b"budget");
     let dur_parent =
         transform_module_assume_confined(&dur_parent_raw).expect("instrument dur_parent");
 
@@ -699,6 +713,10 @@ block 2 (vd64 = 0.vd64) {
                 InitialGrant {
                     name: "durable".into(),
                     kind: GrantKind::Module(compile_for(&child_durable, clif)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
                 },
             ],
             ..RunConfig::default()
@@ -739,6 +757,10 @@ block 2 (vd64 = 0.vd64) {
                 InitialGrant {
                     name: "durable".into(),
                     kind: GrantKind::Module(compile_for(&child_durable, clif)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
                 },
             ],
             ..RunConfig::default()
@@ -1506,6 +1528,7 @@ type 1 (cap) -> (i64)
 type 2 interface { take: 0, give: 1 }
 data 32768 "inst"
 data 32784 "srv"
+data 32800 "budget"
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
@@ -1515,15 +1538,18 @@ block 0 () {
   vps = i64.const 32784
   vls = i64.const 3
   vsrv = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vps, vls)
+  vpb = i64.const 32800
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
 
-  ; SpawnRec at 36864: size_log2=0, pager=u32::MAX, modh=vsrv, budget=0, grants=0, args=0, region=-1
+  ; SpawnRec at 36864: size_log2=0, pager=u32::MAX, modh=vsrv, budget=vbud, grants=0, args=0, region=-1
   vr = i64.const 36864
   vz32 = i32.const 0
   vmx = i32.const -1
   i32.store vr vz32 offset=0
   i32.store vr vmx offset=4
   i32.store vr vsrv offset=8
-  i32.store vr vz32 offset=12
+  i32.store vr vbud offset=12
   i32.store vr vmx offset=48
   vch = call.cap 6 17 (i64) -> (i32) vinst (vr)
 
@@ -1560,6 +1586,7 @@ type 1 (cap) -> (i64)
 type 2 interface { take: 0, give: 1 }
 data 32768 "inst"
 data 32784 "srv"
+data 32800 "budget"
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
@@ -1569,6 +1596,9 @@ block 0 () {
   vps = i64.const 32784
   vls = i64.const 3
   vsrv = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vps, vls)
+  vpb = i64.const 32800
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
 
   vr = i64.const 36864
   vz32 = i32.const 0
@@ -1576,7 +1606,7 @@ block 0 () {
   i32.store vr vz32 offset=0
   i32.store vr vmx offset=4
   i32.store vr vsrv offset=8
-  i32.store vr vz32 offset=12
+  i32.store vr vbud offset=12
   i32.store vr vmx offset=48
   vch = call.cap 6 17 (i64) -> (i32) vinst (vr)
 
@@ -1604,6 +1634,10 @@ block 0 () {
                     name: "srv".into(),
                     kind: GrantKind::Module(compile_for(&server_child, is_jit)),
                 },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
             ],
             ..RunConfig::default()
         },
@@ -1629,6 +1663,10 @@ block 0 () {
                 InitialGrant {
                     name: "srv".into(),
                     kind: GrantKind::Module(compile_for(&server_child, is_jit)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
                 },
             ],
             ..RunConfig::default()

@@ -68,6 +68,9 @@ pub struct RunOutput {
     /// Declared result types of the active entry function when the domain finished (updated on
     /// committed `execve` so embedders reconstruct typed `Value`s from the final image).
     pub result_types: Vec<temen_ir::ValType>,
+    /// Final §22 guest-JIT unit tables and installed slots for the root domain (empty when no
+    /// `GrantKind::Jit` capability was granted).
+    pub jit_tables: Box<[temen_snapshot::runtime::JitTableSnap]>,
 }
 
 /// Monotonic deadline used for timed futex/cap/fiber parks on both native and `wasm32`.
@@ -80,6 +83,44 @@ pub(crate) enum Deadline {
     RelativeNs(u64),
 }
 
+/// RAII budget charge for a live guest fiber's stack (`temen_ir::FIBER_STACK`, `#2112`).
+/// Refunds `Budget.mem` automatically when the fiber completes or is cleared at domain end.
+pub(crate) struct FiberMemCharge {
+    budgets: Arc<BudgetTree>,
+    budget: BudgetId,
+    bytes: u64,
+}
+
+impl FiberMemCharge {
+    pub(crate) fn charge(budgets: &Arc<BudgetTree>, budget: BudgetId) -> Option<Self> {
+        let bytes = temen_ir::FIBER_STACK;
+        if !budgets.charge_mem(budget, bytes) {
+            return None;
+        }
+        Some(Self {
+            budgets: Arc::clone(budgets),
+            budget,
+            bytes,
+        })
+    }
+
+    pub(crate) fn from_existing(budgets: Arc<BudgetTree>, budget: BudgetId) -> Self {
+        Self {
+            budgets,
+            budget,
+            bytes: temen_ir::FIBER_STACK,
+        }
+    }
+}
+
+impl Drop for FiberMemCharge {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budgets.refund_mem(self.budget, self.bytes);
+        }
+    }
+}
+
 pub(crate) struct FiberRecord {
     pub(crate) handle: i64,
     pub(crate) func_idx: u32,
@@ -90,6 +131,7 @@ pub(crate) struct FiberRecord {
     pub(crate) kfiber: Option<temen_jit::kernel_engine::KernelFiber>,
     pub(crate) started: bool,
     pub(crate) parked: Option<FiberParkInfo>,
+    pub(crate) mem_charge: Option<FiberMemCharge>,
 }
 
 impl FiberRecord {
@@ -104,6 +146,7 @@ impl FiberRecord {
             kfiber: None,
             started: self.started,
             parked: self.parked.clone(),
+            mem_charge: None,
         }
     }
 }
@@ -385,6 +428,9 @@ pub struct DomainWorld {
     pub(crate) pending_live_calls: Mutex<HashMap<ContextId, PendingLiveCall>>,
     pub(crate) pending_animated: Mutex<HashMap<ContextId, PendingAnimatedCall>>,
     join_waitable: Mutex<Option<WaitableId>>,
+    /// #1936 — optional child end post (`grant name == "end"`), held outside the child's powerbox
+    /// and signalled once when the child domain finishes.
+    end_post: Mutex<Option<(Arc<crate::region::RuntimeSharedRegion>, u32, u64)>>,
     /// Root exit published when a §14 child's root returns while child threads are still live
     /// (`#3166`): parent's `join` observes this exit while the child domain stays alive for its
     /// remaining threads until the last thread exits or the root tears down.
@@ -431,6 +477,10 @@ pub struct DomainWorld {
     /// Held targets this domain currently has an in-flight call into, so killing this domain wakes
     /// its parked calls inside those held parents cleanly.
     pub(crate) active_held_targets: Mutex<Vec<(temen_kernel::DomainId, ContextId, Arc<HeldGate>)>>,
+    /// §12a parked `ServeHandler` fibers owned by each serving Carrier (`CarrierId`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) parked_serve_handlers:
+        Mutex<HashMap<CarrierId, Vec<crate::cranelift::ParkedServeHandler>>>,
 }
 
 /// Pre-validate that `engine`'s manifest imports are satisfied by `cfg`'s `initial_grants`,
@@ -477,8 +527,12 @@ pub fn probe_module_imports(m: &temen_ir::Module, cfg: &RunConfig) -> Vec<bool> 
 impl DomainWorld {
     /// Instantiate a fresh root [`DomainWorld`] for `engine` under `cfg`.
     pub fn new(engine: Engine, cfg: RunConfig) -> Result<Arc<DomainWorld>, Trap> {
-        let runtime =
-            Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake || cfg.held);
+        let runtime = Runtime::new_with_options(
+            cfg.limits,
+            cfg.mode,
+            cfg.external_wake || cfg.held,
+            cfg.max_mappings,
+        );
         if let Some(f) = cfg.child_window.clone() {
             runtime.set_child_window(f);
         }
@@ -511,9 +565,13 @@ impl DomainWorld {
         }
         let on_created = cfg.on_domain_created.clone();
         let init_mem = cfg.init_mem;
+        let init_pages = cfg.init_pages;
         let args_blob = cfg.args_blob;
         let grant_aliases = cfg.grant_aliases;
         let import_slot_rules = cfg.import_slot_rules;
+        let initial_slot_generations = cfg.initial_slot_generations;
+        let initial_grant_slots = cfg.initial_grant_slots;
+        let initial_svc_requests = cfg.initial_svc_requests;
         let jit_table_log2 = cfg.jit_table_log2;
         #[cfg(not(target_family = "wasm"))]
         let has_deadline = cfg.deadline.is_some_and(|d| !d.is_zero());
@@ -540,6 +598,8 @@ impl DomainWorld {
             &grant_aliases,
             &import_slot_rules,
             &[],
+            &initial_slot_generations,
+            &initial_grant_slots,
             cfg.held,
         )?;
         if let Some(att) = attestation {
@@ -563,12 +623,64 @@ impl DomainWorld {
                     }
                 }
             }
+            if let Some(pages) = init_pages {
+                let page = mem.page_size();
+                let guard = temen_ir::module_null_guard();
+                for (off, prot, data) in pages.tail_pages {
+                    if prot == temen_kernel::PageProt::None {
+                        continue;
+                    }
+                    let _ = mem.map_anon(off, page, temen_kernel::PageProt::Rw);
+                    if let Some(buf) = data {
+                        let _ = mem.write_bytes(off, &buf);
+                    }
+                    if prot != temen_kernel::PageProt::Rw {
+                        let _ = mem.protect(off, page, prot);
+                    }
+                }
+                for (idx, prot) in pages.dense_prots.into_iter().enumerate() {
+                    let off = (idx as u64) * page;
+                    if off < guard || off >= mem.window_size() {
+                        continue;
+                    }
+                    if prot != temen_kernel::PageProt::Rw {
+                        let _ = mem.protect(off, page, prot);
+                    }
+                }
+                for (win_off, region_off, len, writable, region) in pages.premap_regions {
+                    let backing: Arc<dyn temen_kernel::SharedBacking> = region;
+                    let _ = mem.map_region(win_off, region_off, len, writable, backing);
+                }
+                let declared = world.image().initial_mem_bytes;
+                let grown = mem.tail_anon_bytes(declared);
+                if grown > 0 {
+                    let _ = world.budgets.charge_mem(world.domain.budget, grown);
+                    *world
+                        .grown_mem_bytes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = grown;
+                }
+            }
             if let Some(blob) = args_blob {
                 if !blob.is_empty() {
                     let base = temen_ir::module_args_base();
                     mem.write_bytes(base, &blob)
                         .map_err(|_| Trap::MemoryFault)?;
                 }
+            }
+            let initial_runs = mem.page_runs().len() as u64;
+            if initial_runs > 0 {
+                let _ = world.runtime.host_caps.try_charge_maps(initial_runs);
+            }
+        }
+        for req in initial_svc_requests {
+            let reply_w = world.runtime.alloc_waitable();
+            if let Ok((_, slot)) =
+                world
+                    .serve
+                    .enqueue(&world.waits, req.export_idx, req.op, req.args, reply_w)
+            {
+                *req.reply_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
             }
         }
         if let Some(cb) = on_created {
@@ -708,6 +820,8 @@ impl DomainWorld {
             grant_aliases,
             import_slot_rules,
             empty_grants,
+            &[],
+            &[],
             false,
         )
     }
@@ -732,6 +846,8 @@ impl DomainWorld {
         grant_aliases: &[(String, String)],
         import_slot_rules: &[Option<crate::ImportSlotRule>],
         empty_grants: &[String],
+        initial_slot_generations: &[u32],
+        initial_grant_slots: &[u32],
         held: bool,
     ) -> Result<Arc<DomainWorld>, Trap> {
         let metered = runtime
@@ -739,29 +855,26 @@ impl DomainWorld {
             .remaining(budget)
             .is_some_and(|l| l.fuel != u64::MAX);
 
-        // Build & validate powerbox imports BEFORE allocating memory/tasks so unbound required
-        // imports fail cleanly without leaking budget charges.
-        let mut powerbox = Powerbox::new(engine.imports().len());
-        for (name, entry) in grants {
-            powerbox
-                .insert(entry, Some(&name))
-                .map_err(|_| Trap::CapFault)?;
+        let mut powerbox = if initial_slot_generations.is_empty() {
+            Powerbox::new(engine.imports().len())
+        } else {
+            Powerbox::from_generations(engine.imports().len(), initial_slot_generations)
+        };
+        if !initial_slot_generations.is_empty() && initial_grant_slots.len() == grants.len() {
+            for ((name, entry), &slot) in grants.into_iter().zip(initial_grant_slots.iter()) {
+                powerbox
+                    .pin_at(slot as usize, entry, Some(&name))
+                    .map_err(|_| Trap::CapFault)?;
+            }
+        } else {
+            for (name, entry) in grants {
+                powerbox
+                    .insert(entry, Some(&name))
+                    .map_err(|_| Trap::CapFault)?;
+            }
         }
         powerbox.apply_aliases(grant_aliases);
         powerbox.empty_grants.extend(empty_grants.iter().cloned());
-        if !caps.handles_external_powerbox() {
-            if let Err(missing) = powerbox.bind_imports_with_rules(&engine, import_slot_rules) {
-                let target = if runtime.has_domains() {
-                    "a child"
-                } else {
-                    "the run"
-                };
-                runtime.record_note(format!(
-                    "refused {target}: no grant satisfies its import `{missing}`"
-                ));
-                return Err(Trap::CapFault);
-            }
-        }
 
         let mut bytecode_mem = None;
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -860,6 +973,24 @@ impl DomainWorld {
             return Err(Trap::ThreadFault);
         }
 
+        // Bind imports after budget admission so `-ENOMEM` precedes `-ENOENT` (#2864),
+        // refunding all budget charges on refusal.
+        if !caps.handles_external_powerbox() {
+            if let Err(missing) = powerbox.bind_imports_with_rules(&engine, import_slot_rules) {
+                runtime.budgets.refund_tasks(budget, 1);
+                runtime.budgets.refund_mem(budget, initial_mem_bytes);
+                let target = if runtime.has_domains() {
+                    "a child"
+                } else {
+                    "the run"
+                };
+                runtime.record_note(format!(
+                    "refused {target}: no grant satisfies its import `{missing}`"
+                ));
+                return Err(Trap::CapFault);
+            }
+        }
+
         let domain_id = runtime.alloc_domain_id();
         let domain = Domain::new(domain_id, budget, hooks);
         if let Some(shadow) = engine.shadow() {
@@ -921,6 +1052,7 @@ impl DomainWorld {
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
+            end_post: Mutex::new(None),
             root_exit: Mutex::new(None),
             keep_alive_on_root_return: AtomicBool::new(false),
             pager: Mutex::new(None),
@@ -949,6 +1081,8 @@ impl DomainWorld {
             os_threads: Mutex::new(Vec::new()),
             held: held.then(|| Arc::new(HeldGate::new())),
             active_held_targets: Mutex::new(Vec::new()),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            parked_serve_handlers: Mutex::new(HashMap::new()),
         });
         world.runtime.register_world(&world);
         world.init_durable_window();
@@ -1014,6 +1148,7 @@ impl DomainWorld {
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
+            end_post: Mutex::new(None),
             root_exit: Mutex::new(None),
             keep_alive_on_root_return: AtomicBool::new(false),
             pager: Mutex::new(None),
@@ -1042,6 +1177,8 @@ impl DomainWorld {
             os_threads: Mutex::new(Vec::new()),
             held: None,
             active_held_targets: Mutex::new(Vec::new()),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            parked_serve_handlers: Mutex::new(HashMap::new()),
         });
         world.runtime.register_world(&world);
         if let (Some(shadow), Some(mem)) = (world.domain.shadow_arena(), world.guest_mem_arc()) {
@@ -1122,6 +1259,16 @@ impl DomainWorld {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         )
+    }
+
+    /// Capture the root domain's §22 guest-JIT unit tables and installed slots for [`RunOutput`].
+    pub(crate) fn capture_jit_tables(&self) -> Box<[temen_snapshot::runtime::JitTableSnap]> {
+        self.jit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capture_snapshot()
+            .1
+            .into_boxed_slice()
     }
 
     /// Symbolize `exec`'s call stack into [`TrapFrameLoc`] frames when `code` carries `-g` debug info.
@@ -1339,10 +1486,14 @@ impl DomainWorld {
     }
 
     pub(crate) fn record_detached_child(&self, child: Arc<DomainWorld>) {
-        self.detached_children
+        let mut g = self
+            .detached_children
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(child);
+            .unwrap_or_else(|e| e.into_inner());
+        g.retain(|c| c.domain.terminal_exit().is_none());
+        if child.domain.terminal_exit().is_none() {
+            g.push(child);
+        }
     }
 
     pub(crate) fn record_fork_twin(&self, pid: i32, twin: Arc<DomainWorld>) {
@@ -1725,6 +1876,13 @@ impl DomainWorld {
         *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
     }
 
+    pub(crate) fn set_end_post(
+        &self,
+        post: Option<(Arc<crate::region::RuntimeSharedRegion>, u32, u64)>,
+    ) {
+        *self.end_post.lock().unwrap_or_else(|e| e.into_inner()) = post;
+    }
+
     /// Exit visible to a parent's `join`/`poll`: either this domain's terminal exit or the
     /// normal root return published while child threads remain alive (`#3166`).
     pub(crate) fn child_join_exit(&self) -> Option<ContextExit> {
@@ -1747,7 +1905,13 @@ impl DomainWorld {
             && matches!(exit, ContextExit::Returned(_))
             && self.domain.has_live_threads()
         {
-            *self.root_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+            *self.root_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit.clone());
+            // Re-check after publishing `root_exit` to close the race where the last thread
+            // exited just before `root_exit` became visible in `finish_thread`.
+            if !self.domain.has_live_threads() {
+                self.finish_domain(exit);
+                return;
+            }
             self.release_pager_client();
             if let Some(jw) = *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) {
                 self.runtime.unregister_wait_check(WaitKey::Object(jw));
@@ -1910,6 +2074,7 @@ impl DomainWorld {
     /// refunded budgets (`#3223`).
     pub(crate) fn finish_domain(&self, exit: ContextExit) {
         self.ctl.end(exit);
+        self.budgets.notify_lane_waiters();
         if let Some(ref held) = self.held {
             held.notify_all();
         }
@@ -1985,6 +2150,12 @@ impl DomainWorld {
         }
         if !self.cleaned.swap(true, Ordering::AcqRel) {
             self.runtime.unregister_domain(self.domain.id);
+            {
+                let mut fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
+                for rec in fibers.values_mut() {
+                    rec.mem_charge.take();
+                }
+            }
             let grown = std::mem::take(
                 &mut *self
                     .grown_mem_bytes
@@ -2001,6 +2172,26 @@ impl DomainWorld {
             self.runtime.unregister_wait_check(WaitKey::Object(jw));
             self.waits
                 .notify_all(WaitKey::Object(jw), WakeReason::Ready);
+        }
+        // #1936, #2800: signal the child's end post once, strictly *after* `self.ctl.end(exit)`
+        // has recorded the child's end so a woken parent's `poll` never reads it as running.
+        if let Some((region, off, badge)) = self
+            .end_post
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            use temen_kernel::SharedBacking as _;
+            region.atomic_rmw(u64::from(off), 8, 3 /* Or */, badge);
+            region.atomic_rmw(u64::from(off) + 8, 4, 0 /* Add */, 1);
+            self.waits.notify(
+                WaitKey::Futex {
+                    space: region.mem_space(),
+                    offset: u64::from(off) + 8,
+                },
+                u32::MAX,
+                WakeReason::Ready,
+            );
         }
     }
 
@@ -2218,6 +2409,35 @@ impl DomainWorld {
         None
     }
 
+    /// Revoke every §12a parked `ServeHandler` owned by `carrier_id` immediately when that serving
+    /// vCPU finishes (`#2742`), failing their parked callers with `CAP_REVOKED` (`-EBADF`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn revoke_carrier_serve_handlers(&self, carrier_id: CarrierId) {
+        let handlers = self
+            .parked_serve_handlers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&carrier_id);
+        if let Some(list) = handlers {
+            for h in list {
+                self.domain.finish_context(h.handler_ctx);
+                let already = self
+                    .active_serve_reqs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&h.req.call_id)
+                    .is_some_and(|r| r.replied);
+                if !already {
+                    self.serve.complete(
+                        &self.waits,
+                        &h.req,
+                        temen_kernel::SvcReply::Err(temen_ir::errno::EBADF),
+                    );
+                }
+            }
+        }
+    }
+
     /// Drop all live/abandoned fibers in this domain (must be called only after all OS threads
     /// in the domain have joined, breaking any `DomainWorld -> FiberRecord -> KernelFiber ->
     /// CraneliftBridge -> Arc<DomainWorld>` reference cycle).
@@ -2226,6 +2446,32 @@ impl DomainWorld {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        {
+            let all: Vec<_> = self
+                .parked_serve_handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .flat_map(|(_, v)| v)
+                .collect();
+            for h in all {
+                self.domain.finish_context(h.handler_ctx);
+                let already = self
+                    .active_serve_reqs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&h.req.call_id)
+                    .is_some_and(|r| r.replied);
+                if !already {
+                    self.serve.complete(
+                        &self.waits,
+                        &h.req,
+                        temen_kernel::SvcReply::Err(temen_ir::errno::EBADF),
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) fn join_all_os_threads(&self) {
@@ -2244,7 +2490,7 @@ impl DomainWorld {
         any
     }
 
-    fn can_detect_parallel_deadlock(&self) -> bool {
+    pub(crate) fn can_detect_parallel_deadlock(&self) -> bool {
         !self.runtime.external_wake
             && !self.runtime.has_in_flight_offloads()
             && !self.runtime.has_deadline.load(Ordering::Relaxed)
@@ -3104,6 +3350,12 @@ fn step_carrier_once(
                         ExecState::new_fiber_entry(code, slot_idx, arg0).ok(),
                     )
                 };
+                let Some(mem_charge) = FiberMemCharge::charge(&world.budgets, world.domain.budget)
+                else {
+                    let exit = ContextExit::Trapped(Trap::FiberFault);
+                    world.ctl.end(exit.clone());
+                    return CarrierPause::Finished(exit);
+                };
                 let durable_slot = match world.alloc_and_init_shadow_slot() {
                     Ok(s) => s,
                     Err(_) => {
@@ -3132,6 +3384,7 @@ fn step_carrier_once(
                             kfiber: None,
                             started: false,
                             parked: None,
+                            mem_charge: Some(mem_charge),
                         },
                     );
                 task.exec.deliver_results(&[handle]);
@@ -3290,15 +3543,13 @@ fn step_carrier_once(
                     world.ctl.end(exit.clone());
                     return CarrierPause::Finished(exit);
                 }
-                let lane_guard = if parallel {
-                    match LaneGuard::acquire(&world.budgets, world.domain.budget) {
-                        Some(g) => Some(g),
-                        None => {
-                            let exit = ContextExit::Trapped(Trap::ThreadFault);
-                            world.ctl.end(exit.clone());
-                            return CarrierPause::Finished(exit);
-                        }
+                let lane_guard: Option<LaneGuard> = if parallel {
+                    if world.budgets.lanes_cap(world.domain.budget) == 0 {
+                        let exit = ContextExit::Trapped(Trap::ThreadFault);
+                        world.ctl.end(exit.clone());
+                        return CarrierPause::Finished(exit);
                     }
+                    None
                 } else {
                     None
                 };
@@ -3576,74 +3827,89 @@ fn step_carrier_once(
                     && (op == 9 || op == 10)
                     && !world.caps.handles_external_powerbox()
                 {
-                    match world.serve.try_pop() {
-                        Ok(Some(req)) => match crate::powerbox::start_serve_request(world, req) {
-                            Ok((req, func_idx, handler_ctx, durable_slot)) => {
-                                let mut handler_exec =
-                                    match ExecState::new_entry(code, func_idx, &req.args) {
-                                        Ok(e) => e,
-                                        Err(t) => {
-                                            let outcome = crate::powerbox::finish_serve_request(
-                                                world,
-                                                &req,
-                                                func_idx,
-                                                handler_ctx,
-                                                durable_slot,
-                                                task.tls,
-                                                InlineOutcome::Trapped(t),
-                                            );
-                                            match outcome {
-                                                CapOutcome::Ready(vals) => {
-                                                    task.exec.deliver_results(&vals);
-                                                    continue;
+                    let handled = loop {
+                        match world.serve.try_pop() {
+                            Ok(Some(req)) => match crate::powerbox::start_serve_request(world, req)
+                            {
+                                Ok((req, func_idx, handler_ctx, durable_slot)) => {
+                                    let mut handler_exec =
+                                        match ExecState::new_entry(code, func_idx, &req.args) {
+                                            Ok(e) => e,
+                                            Err(t) => {
+                                                let outcome = crate::powerbox::finish_serve_request(
+                                                    world,
+                                                    &req,
+                                                    func_idx,
+                                                    handler_ctx,
+                                                    durable_slot,
+                                                    task.tls,
+                                                    InlineOutcome::Trapped(t),
+                                                );
+                                                match outcome {
+                                                    CapOutcome::Ready(vals) => {
+                                                        task.exec.deliver_results(&vals);
+                                                        break true;
+                                                    }
+                                                    CapOutcome::Trap(tr) => {
+                                                        return CarrierPause::Finished(
+                                                            ContextExit::Trapped(tr),
+                                                        );
+                                                    }
+                                                    CapOutcome::Park { .. } => unreachable!(),
                                                 }
-                                                CapOutcome::Trap(tr) => {
-                                                    return CarrierPause::Finished(
-                                                        ContextExit::Trapped(tr),
-                                                    );
-                                                }
-                                                CapOutcome::Park { .. } => unreachable!(),
                                             }
-                                        }
-                                    };
-                                handler_exec.set_durable_shadow_base(
-                                    world.durable_shadow_base(durable_slot),
-                                );
-                                let lent = task.exec.take_tierup();
-                                handler_exec.restore_tierup(lent);
-                                let resumer_exec = std::mem::replace(&mut task.exec, handler_exec);
-                                let call_id = req.call_id;
-                                task.serve_stack.push(ActiveServe {
-                                    req,
-                                    func_idx,
-                                    handler_ctx,
-                                    durable_slot,
-                                    resumer_ctx: task.ctx,
-                                    resumer_kind: task.kind,
-                                    resumer_durable_slot: task.durable_slot,
-                                    resumer_exec,
-                                });
-                                task.ctx = handler_ctx;
-                                task.kind = ContextKind::ServeHandler(call_id);
-                                task.durable_slot = durable_slot;
-                                continue;
+                                        };
+                                    handler_exec.set_durable_shadow_base(
+                                        world.durable_shadow_base(durable_slot),
+                                    );
+                                    let lent = task.exec.take_tierup();
+                                    handler_exec.restore_tierup(lent);
+                                    let resumer_exec =
+                                        std::mem::replace(&mut task.exec, handler_exec);
+                                    let call_id = req.call_id;
+                                    task.serve_stack.push(ActiveServe {
+                                        req,
+                                        func_idx,
+                                        handler_ctx,
+                                        durable_slot,
+                                        resumer_ctx: task.ctx,
+                                        resumer_kind: task.kind,
+                                        resumer_durable_slot: task.durable_slot,
+                                        resumer_exec,
+                                    });
+                                    task.ctx = handler_ctx;
+                                    task.kind = ContextKind::ServeHandler(call_id);
+                                    task.durable_slot = durable_slot;
+                                    break true;
+                                }
+                                Err(crate::powerbox::StartServeErr::Skipped) => continue,
+                                Err(crate::powerbox::StartServeErr::Outcome(
+                                    CapOutcome::Ready(vals),
+                                )) => {
+                                    task.exec.deliver_results(&vals);
+                                    break true;
+                                }
+                                Err(crate::powerbox::StartServeErr::Outcome(CapOutcome::Trap(
+                                    t,
+                                ))) => {
+                                    return CarrierPause::Finished(ContextExit::Trapped(t));
+                                }
+                                Err(crate::powerbox::StartServeErr::Outcome(
+                                    CapOutcome::Park { .. },
+                                )) => unreachable!(),
+                            },
+                            Err(e) => {
+                                task.exec.deliver_results(&[e]);
+                                break true;
                             }
-                            Err(CapOutcome::Ready(vals)) => {
-                                task.exec.deliver_results(&vals);
-                                continue;
+                            Ok(None) => {
+                                // Fall through to `dispatch_cap_call` (returns 0 for poll, or parks for wait).
+                                break false;
                             }
-                            Err(CapOutcome::Trap(t)) => {
-                                return CarrierPause::Finished(ContextExit::Trapped(t));
-                            }
-                            Err(CapOutcome::Park { .. }) => unreachable!(),
-                        },
-                        Err(e) => {
-                            task.exec.deliver_results(&[e]);
-                            continue;
                         }
-                        Ok(None) => {
-                            // Fall through to `dispatch_cap_call` (returns 0 for poll, or parks for wait).
-                        }
+                    };
+                    if handled {
+                        continue;
                     }
                 }
                 let cap_res = match dispatch_cap_call(
@@ -3660,7 +3926,7 @@ fn step_carrier_once(
                     &mut task.tls,
                     parallel,
                 ) {
-                    DispatchOutcome::InvokeJitUnit(unit) => {
+                    DispatchOutcome::InvokeJitUnit { unit, .. } => {
                         let invoke_args = &args[1..nargs as usize];
                         if allow_coop_yields {
                             if let Some(ref wasm) = unit.wasm {
@@ -4229,7 +4495,7 @@ pub(crate) fn run_parallel_root(prepared: PreparedParallelRoot) -> RunOutput {
         _root_lane,
     } = prepared;
     let (root_exit, root_tls) =
-        drive_parallel_task_with_leaf(&world, CarrierId(0), task, None, leaf);
+        drive_parallel_task_with_leaf(&world, CarrierId(0), task, Some(_root_lane), leaf);
     if crate::durable::is_window_unwinding(&world) {
         world
             .waits
@@ -4261,6 +4527,7 @@ pub(crate) fn run_parallel_root(prepared: PreparedParallelRoot) -> RunOutput {
         twin_traps: world.collect_twin_traps(),
         vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
         result_types: world.active_result_types(),
+        jit_tables: world.capture_jit_tables(),
     }
 }
 
@@ -4287,6 +4554,7 @@ pub(crate) fn finish_parallel_root(world: &Arc<DomainWorld>, trap: Trap) -> RunO
         twin_traps: world.collect_twin_traps(),
         vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
         result_types: world.active_result_types(),
+        jit_tables: world.capture_jit_tables(),
     }
 }
 
@@ -4318,7 +4586,7 @@ pub(crate) fn run_parallel_bounce(
         thread_slot: thread_slot.map(|s| s as u16),
         durable_slot,
     };
-    match drive_parallel_loop(world, carrier_id, &mut bounce_task, fuel, spill, None) {
+    match drive_parallel_loop(world, carrier_id, &mut bounce_task, fuel, spill, None, None) {
         ContextExit::Returned(vals) => {
             if vals.len() > io.len() {
                 return Err(Trap::CapFault);
@@ -4346,9 +4614,24 @@ fn drive_parallel_task_with_leaf(
     world: &Arc<DomainWorld>,
     carrier_id: CarrierId,
     mut task: CarrierTask,
-    lane_guard: Option<LaneGuard>,
+    mut lane_guard: Option<LaneGuard>,
     initial_leaf: Option<PendingLeaf>,
 ) -> (ContextExit, i64) {
+    if lane_guard.is_none() {
+        lane_guard = LaneGuard::acquire_blocking(&world.budgets, world.domain.budget, || {
+            world.domain.terminal_exit().is_some()
+        });
+        if lane_guard.is_none() {
+            let exit = world
+                .domain
+                .terminal_exit()
+                .unwrap_or(ContextExit::Trapped(Trap::ThreadFault));
+            if let Some(slot) = task.thread_slot {
+                world.finish_thread(task.ctx, slot, exit.clone());
+            }
+            return (exit, task.tls);
+        }
+    }
     let mut fuel = world.make_fuel_cell();
     let spill_words = world.runtime.parallel_tier().map_or(0, |t| t.spill_words);
     let mut spill = if spill_words > 0 {
@@ -4363,6 +4646,7 @@ fn drive_parallel_task_with_leaf(
         &mut fuel,
         &mut spill,
         initial_leaf,
+        Some(&mut lane_guard),
     );
     world.refund_fuel(&mut fuel);
     // Release the D66 lane *before* `finish_thread` publishes `rec.exit = Some(...)` so a joiner
@@ -4383,6 +4667,7 @@ fn drive_parallel_loop(
     fuel: &mut FuelCell,
     spill: &mut Vec<u64>,
     mut pending_leaf: Option<PendingLeaf>,
+    mut lane_guard: Option<&mut Option<LaneGuard>>,
 ) -> ContextExit {
     let has_tier = world.runtime.parallel_tier().is_some();
     loop {
@@ -4435,6 +4720,9 @@ fn drive_parallel_loop(
             }
             CarrierPause::Paused => {
                 world.refund_fuel(fuel);
+                if let Some(ref mut lg) = lane_guard {
+                    let _ = lg.take();
+                }
                 if !world.domain.wait_while_paused() {
                     let fallback = if world.domain.poll_flags().contains(PollFlags::KILL) {
                         Trap::Killed
@@ -4445,6 +4733,19 @@ fn drive_parallel_loop(
                         .domain
                         .terminal_exit()
                         .unwrap_or(ContextExit::Trapped(fallback));
+                }
+                if let Some(ref mut lg) = lane_guard {
+                    let Some(g) =
+                        LaneGuard::acquire_blocking(&world.budgets, world.domain.budget, || {
+                            world.domain.terminal_exit().is_some()
+                        })
+                    else {
+                        break world
+                            .domain
+                            .terminal_exit()
+                            .unwrap_or(ContextExit::Trapped(Trap::Killed));
+                    };
+                    **lg = Some(g);
                 }
                 if world.domain.poll_flags().contains(PollFlags::FREEZE) {
                     let _ = world.trigger_window_freeze();
@@ -4462,8 +4763,12 @@ fn drive_parallel_loop(
                 timeout_ns,
                 kind,
             } => {
-                // Refund unburned Carrier fuel while blocked so sibling Carriers aren't starved.
+                // Refund unburned Carrier fuel and release D66 lane while blocked so sibling
+                // Carriers aren't starved (INVARIANTS #3 D66).
                 world.refund_fuel(fuel);
+                if let Some(ref mut lg) = lane_guard {
+                    let _ = lg.take();
+                }
                 let timed: Option<Duration> = deadline
                     .map(|dl| world.runtime.deadline_remaining(dl))
                     .or_else(|| timeout_ns.map(Duration::from_nanos));
@@ -4498,12 +4803,38 @@ fn drive_parallel_loop(
                             .terminal_exit()
                             .unwrap_or(ContextExit::Trapped(fallback));
                     }
+                    if let Some(ref mut lg) = lane_guard {
+                        let Some(g) = LaneGuard::acquire_blocking(
+                            &world.budgets,
+                            world.domain.budget,
+                            || world.domain.terminal_exit().is_some(),
+                        ) else {
+                            break world
+                                .domain
+                                .terminal_exit()
+                                .unwrap_or(ContextExit::Trapped(Trap::Killed));
+                        };
+                        **lg = Some(g);
+                    }
                     if !world.draw_fuel(fuel) && world.metered {
                         let exit = ContextExit::Trapped(Trap::OutOfFuel);
                         world.ctl.end(exit.clone());
                         break exit;
                     }
                     continue;
+                }
+                if let Some(ref mut lg) = lane_guard {
+                    let Some(g) =
+                        LaneGuard::acquire_blocking(&world.budgets, world.domain.budget, || {
+                            world.domain.terminal_exit().is_some()
+                        })
+                    else {
+                        break world
+                            .domain
+                            .terminal_exit()
+                            .unwrap_or(ContextExit::Trapped(Trap::Killed));
+                    };
+                    **lg = Some(g);
                 }
                 if !world.draw_fuel(fuel) && world.metered {
                     let exit = ContextExit::Trapped(Trap::OutOfFuel);
@@ -5586,7 +5917,7 @@ pub(crate) fn resume_inline_bytecode(
                     tls,
                     parallel,
                 ) {
-                    DispatchOutcome::InvokeJitUnit(unit) => {
+                    DispatchOutcome::InvokeJitUnit { unit, .. } => {
                         let Some(unit_code) = unit.code.as_bytecode().cloned() else {
                             return InlineOutcome::Trapped(Trap::CapFault);
                         };
@@ -5841,11 +6172,24 @@ pub(crate) fn spawn_child_domain(
                         }
                     }) {
                         Ok(jh) => {
-                            parent
-                                .os_threads
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push(jh);
+                            let finished: Vec<_> = {
+                                let mut g =
+                                    parent.os_threads.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut done = Vec::new();
+                                let mut i = 0;
+                                while i < g.len() {
+                                    if g[i].is_finished() {
+                                        done.push(g.swap_remove(i));
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                g.push(jh);
+                                done
+                            };
+                            for h in finished {
+                                h.join();
+                            }
                         }
                         Err(()) => {
                             child_for_err
@@ -5860,25 +6204,36 @@ pub(crate) fn spawn_child_domain(
             let carrier_guard = parent.enter_spawned_carrier();
             let jh = std::thread::spawn(move || {
                 let _carrier = carrier_guard;
-                let _lane = lane_guard;
                 let exit = crate::cranelift::run_cranelift_session_call(
                     &child,
                     entry_func,
                     &entry_args,
                     0,
+                    lane_guard,
                 );
-                drop(_lane);
                 child.complete_child_root(exit);
                 if child.domain.terminal_exit().is_some() {
                     child.join_all_os_threads();
                     child.clear_fibers();
                 }
             });
-            parent
-                .os_threads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(crate::parallel::CarrierJoinHandle::Os(jh));
+            let finished: Vec<_> = {
+                let mut g = parent.os_threads.lock().unwrap_or_else(|e| e.into_inner());
+                let mut done = Vec::new();
+                let mut i = 0;
+                while i < g.len() {
+                    if g[i].is_finished() {
+                        done.push(g.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                g.push(crate::parallel::CarrierJoinHandle::Os(jh));
+                done
+            };
+            for h in finished {
+                h.join();
+            }
         }
     }
 }
@@ -5916,8 +6271,12 @@ pub(crate) fn spawn_process_domain(
             let carrier_guard = parent.enter_spawned_carrier();
             let jh = std::thread::spawn(move || {
                 let _carrier = carrier_guard;
-                let _lane = lane_guard;
-                let _ = crate::cranelift::run_cranelift_entry(&child, entry_func, &entry_args);
+                let _ = crate::cranelift::run_cranelift_entry(
+                    &child,
+                    entry_func,
+                    &entry_args,
+                    lane_guard,
+                );
             });
             parent
                 .runtime
@@ -6091,6 +6450,7 @@ pub fn run_entry_with_ctl<G>(
                 twin_traps: Vec::new(),
                 vcpus_spawned: 0,
                 result_types: Vec::new(),
+                jit_tables: Box::new([]),
             };
         }
     };
@@ -6101,8 +6461,8 @@ pub fn run_entry_with_ctl<G>(
     #[cfg(not(target_family = "wasm"))]
     let _deadline_guard = deadline.map(|d| DeadlineGuard::arm(world.ctl.clone(), d));
 
-    // Reserve the root Carrier's D66 execution lane for the duration of the run.
-    let _root_lane = match LaneGuard::acquire(&world.budgets, world.domain.budget) {
+    // Reserve the root Carrier's D66 execution lane.
+    let root_lane = match LaneGuard::acquire(&world.budgets, world.domain.budget) {
         Some(g) => g,
         None => {
             world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
@@ -6117,6 +6477,7 @@ pub fn run_entry_with_ctl<G>(
                 twin_traps: Vec::new(),
                 vcpus_spawned: 0,
                 result_types: world.active_result_types(),
+                jit_tables: Box::new([]),
             };
         }
     };
@@ -6127,6 +6488,7 @@ pub fn run_entry_with_ctl<G>(
             let root_exec = match ExecState::new_entry(code, entry_func, args) {
                 Ok(e) => e,
                 Err(t) => {
+                    drop(root_lane);
                     world.finish_domain(ContextExit::Trapped(t));
                     return RunOutput {
                         exit: ContextExit::Trapped(t),
@@ -6139,6 +6501,7 @@ pub fn run_entry_with_ctl<G>(
                         twin_traps: Vec::new(),
                         vcpus_spawned: 0,
                         result_types: world.active_result_types(),
+                        jit_tables: Box::new([]),
                     };
                 }
             };
@@ -6146,6 +6509,7 @@ pub fn run_entry_with_ctl<G>(
             let root_task = CarrierTask::new_root(&world, root_exec);
             match mode {
                 RunMode::Cooperative => {
+                    let _root_lane = root_lane;
                     let exit = drive_cooperative(&world, root_task, Vec::new());
                     world.clear_fibers();
                     exit
@@ -6159,8 +6523,13 @@ pub fn run_entry_with_ctl<G>(
                         true,
                         false,
                     );
-                    let (root_exit, root_tls) =
-                        drive_parallel_task_with_leaf(&world, CarrierId(0), root_task, None, leaf);
+                    let (root_exit, root_tls) = drive_parallel_task_with_leaf(
+                        &world,
+                        CarrierId(0),
+                        root_task,
+                        Some(root_lane),
+                        leaf,
+                    );
                     if crate::durable::is_window_unwinding(&world) {
                         world
                             .waits
@@ -6184,7 +6553,8 @@ pub fn run_entry_with_ctl<G>(
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         Engine::Cranelift(_) => {
             drop(root_img);
-            let root_exit = crate::cranelift::run_cranelift_entry(&world, entry_func, args);
+            let root_exit =
+                crate::cranelift::run_cranelift_entry(&world, entry_func, args, Some(root_lane));
             world.runtime.shutdown_all_domains();
             world.runtime.join_process_threads();
             root_exit
@@ -6211,6 +6581,7 @@ pub fn run_entry_with_ctl<G>(
         twin_traps: world.collect_twin_traps(),
         vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
         result_types: world.active_result_types(),
+        jit_tables: world.capture_jit_tables(),
     }
 }
 
@@ -6673,6 +7044,14 @@ pub(crate) fn run_thawed_entry(
                         }
                     }
                 }
+                let mem_charge = if art.budgets.is_empty() {
+                    FiberMemCharge::charge(&world.budgets, world.domain.budget)
+                } else {
+                    Some(FiberMemCharge::from_existing(
+                        Arc::clone(&world.budgets),
+                        world.domain.budget,
+                    ))
+                };
                 world
                     .fibers
                     .lock()
@@ -6689,6 +7068,7 @@ pub(crate) fn run_thawed_entry(
                             kfiber: None,
                             started,
                             parked: None,
+                            mem_charge,
                         },
                     );
             }
@@ -6711,6 +7091,14 @@ pub(crate) fn run_thawed_entry(
                         );
                     }
                 }
+                let mem_charge = if art.budgets.is_empty() {
+                    FiberMemCharge::charge(&world.budgets, world.domain.budget)
+                } else {
+                    Some(FiberMemCharge::from_existing(
+                        Arc::clone(&world.budgets),
+                        world.domain.budget,
+                    ))
+                };
                 world
                     .fibers
                     .lock()
@@ -6726,6 +7114,7 @@ pub(crate) fn run_thawed_entry(
                             kfiber: kf,
                             started,
                             parked: None,
+                            mem_charge,
                         },
                     );
             }
@@ -6875,7 +7264,7 @@ pub(crate) fn run_thawed_entry(
     }
 
     // 8. Reserve root D66 lane and resume root execution!
-    let _root_lane = LaneGuard::acquire(&world.budgets, world.domain.budget).ok_or(
+    let root_lane = LaneGuard::acquire(&world.budgets, world.domain.budget).ok_or(
         RuntimeSnapshotError::Malformed("no D66 lane available for thaw"),
     )?;
 
@@ -6886,13 +7275,14 @@ pub(crate) fn run_thawed_entry(
             let root_task = CarrierTask::new_root_with_tls(&world, root_exec, art.root_tls);
             match mode {
                 RunMode::Cooperative => {
+                    let _root_lane = root_lane;
                     let exit = drive_cooperative(&world, root_task, coop_extra_tasks);
                     world.clear_fibers();
                     exit
                 }
                 RunMode::Parallel => {
                     let (root_exit, root_tls) =
-                        drive_parallel_task(&world, CarrierId(0), root_task, None);
+                        drive_parallel_task(&world, CarrierId(0), root_task, Some(root_lane));
                     if crate::durable::is_window_unwinding(&world) {
                         world
                             .waits
@@ -6917,6 +7307,7 @@ pub(crate) fn run_thawed_entry(
                 entry_func,
                 entry_args,
                 art.root_tls,
+                Some(root_lane),
             );
             world.runtime.shutdown_all_domains();
             world.runtime.join_process_threads();
@@ -6942,6 +7333,7 @@ pub(crate) fn run_thawed_entry(
         twin_traps: world.collect_twin_traps(),
         vcpus_spawned: u64::from(world.next_carrier.load(Ordering::Relaxed)),
         result_types: world.active_result_types(),
+        jit_tables: world.capture_jit_tables(),
     })
 }
 
@@ -6994,6 +7386,7 @@ impl DomainSession {
                 twin_traps: Vec::new(),
                 vcpus_spawned: u64::from(self.world.next_carrier.load(Ordering::Relaxed)),
                 result_types: self.world.active_result_types(),
+                jit_tables: self.world.capture_jit_tables(),
             };
         }
 
@@ -7002,7 +7395,7 @@ impl DomainSession {
             .deadline
             .map(|d| DeadlineGuard::arm(self.world.ctl.clone(), d));
 
-        let _root_lane = match LaneGuard::acquire(&self.world.budgets, self.world.domain.budget) {
+        let root_lane = match LaneGuard::acquire(&self.world.budgets, self.world.domain.budget) {
             Some(g) => g,
             None => {
                 self.close_with(ContextExit::Trapped(Trap::ThreadFault));
@@ -7017,6 +7410,7 @@ impl DomainSession {
                     twin_traps: Vec::new(),
                     vcpus_spawned: u64::from(self.world.next_carrier.load(Ordering::Relaxed)),
                     result_types: self.world.active_result_types(),
+                    jit_tables: self.world.capture_jit_tables(),
                 };
             }
         };
@@ -7028,6 +7422,7 @@ impl DomainSession {
                     Ok(e) => e,
                     Err(t) => {
                         drop(img);
+                        drop(root_lane);
                         self.close_with(ContextExit::Trapped(t));
                         return RunOutput {
                             exit: ContextExit::Trapped(t),
@@ -7042,6 +7437,7 @@ impl DomainSession {
                                 self.world.next_carrier.load(Ordering::Relaxed),
                             ),
                             result_types: self.world.active_result_types(),
+                            jit_tables: self.world.capture_jit_tables(),
                         };
                     }
                 };
@@ -7049,10 +7445,12 @@ impl DomainSession {
                 let task = CarrierTask::new_root(&self.world, exec);
                 match self.mode {
                     RunMode::Cooperative => {
+                        let _root_lane = root_lane;
                         drive_cooperative_ex(&self.world, task, Vec::new(), false)
                     }
                     RunMode::Parallel => {
-                        let (exit, _) = drive_parallel_task(&self.world, CarrierId(0), task, None);
+                        let (exit, _) =
+                            drive_parallel_task(&self.world, CarrierId(0), task, Some(root_lane));
                         if exit.is_domain_terminal() {
                             self.world.finish_domain(exit.clone());
                             self.world.join_all_os_threads();
@@ -7064,7 +7462,13 @@ impl DomainSession {
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(_) => {
                 drop(img);
-                crate::cranelift::run_cranelift_session_call(&self.world, func_idx, args, 0)
+                crate::cranelift::run_cranelift_session_call(
+                    &self.world,
+                    func_idx,
+                    args,
+                    0,
+                    Some(root_lane),
+                )
             }
         };
 
@@ -7087,6 +7491,7 @@ impl DomainSession {
             twin_traps: self.world.collect_twin_traps(),
             vcpus_spawned: u64::from(self.world.next_carrier.load(Ordering::Relaxed)),
             result_types: self.world.active_result_types(),
+            jit_tables: self.world.capture_jit_tables(),
         }
     }
 
@@ -8624,6 +9029,7 @@ impl CoopPump {
             twin_traps: self.root_world.collect_twin_traps(),
             vcpus_spawned: u64::from(self.root_world.next_carrier.load(Ordering::Relaxed)),
             result_types: self.root_world.active_result_types(),
+            jit_tables: self.root_world.capture_jit_tables(),
         }
     }
 }

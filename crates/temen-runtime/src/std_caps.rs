@@ -119,6 +119,20 @@ impl CapHandler for CapRouter {
         true
     }
 
+    fn has_in_flight_for_domain(&self, domain: DomainId) -> bool {
+        self.by_type_handle
+            .values()
+            .any(|h| h.has_in_flight_for_domain(domain))
+            || self
+                .by_type
+                .values()
+                .any(|h| h.has_in_flight_for_domain(domain))
+            || self
+                .fallback
+                .as_ref()
+                .is_some_and(|fb| fb.has_in_flight_for_domain(domain))
+    }
+
     fn handles_external_powerbox(&self) -> bool {
         self.fallback
             .as_ref()
@@ -583,14 +597,17 @@ impl CapHandler for StdPowerbox {
                 match (handle, op) {
                     // stdin.read(ptr, len) -> n | -errno
                     (STD_HANDLE_STDIN, 0) => {
+                        if args.len() < 2 {
+                            return CapOutcome::Trap(Trap::Malformed);
+                        }
                         if st.stdin_closed {
                             return CapOutcome::Ready(vec![errno::EBADF]);
                         }
                         let Some(mem) = mem else {
                             return CapOutcome::Ready(vec![errno::EFAULT]);
                         };
-                        let ptr = *args.first().unwrap_or(&0) as u64;
-                        let len = (*args.get(1).unwrap_or(&0)).max(0) as usize;
+                        let ptr = args[0] as u64;
+                        let len = args[1].max(0) as usize;
                         if len == 0 {
                             return CapOutcome::Ready(vec![0]);
                         }
@@ -644,6 +661,9 @@ impl CapHandler for StdPowerbox {
                     }
                     // stdout/stderr write(ptr, len) -> n | -errno
                     (STD_HANDLE_STDOUT | STD_HANDLE_STDERR, 1) => {
+                        if args.len() < 2 {
+                            return CapOutcome::Trap(Trap::Malformed);
+                        }
                         let is_out = handle == STD_HANDLE_STDOUT;
                         if (is_out && st.stdout_closed) || (!is_out && st.stderr_closed) {
                             return CapOutcome::Ready(vec![errno::EBADF]);
@@ -651,8 +671,8 @@ impl CapHandler for StdPowerbox {
                         let Some(mem) = mem else {
                             return CapOutcome::Ready(vec![errno::EFAULT]);
                         };
-                        let ptr = *args.first().unwrap_or(&0) as u64;
-                        let len = (*args.get(1).unwrap_or(&0)).max(0) as usize;
+                        let ptr = args[0] as u64;
+                        let len = args[1].max(0) as usize;
                         if len == 0 {
                             return CapOutcome::Ready(vec![0]);
                         }
@@ -686,11 +706,20 @@ impl CapHandler for StdPowerbox {
                         st.stderr_closed = true;
                         CapOutcome::Ready(vec![0])
                     }
-                    _ => CapOutcome::Ready(vec![errno::EBADF]),
+                    (STD_HANDLE_STDIN, 1) | (STD_HANDLE_STDOUT | STD_HANDLE_STDERR, 0) => {
+                        CapOutcome::Ready(vec![errno::EINVAL])
+                    }
+                    (STD_HANDLE_STDIN | STD_HANDLE_STDOUT | STD_HANDLE_STDERR, _) => {
+                        CapOutcome::Ready(vec![errno::EBADF])
+                    }
+                    _ => CapOutcome::Trap(Trap::CapFault),
                 }
             }
             cap_id::EXIT if op == 0 => {
-                let code = *args.first().unwrap_or(&0) as i32;
+                let Some(&raw_code) = args.first() else {
+                    return CapOutcome::Trap(Trap::Malformed);
+                };
+                let code = raw_code as i32;
                 let ctl = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.root_domain.is_none() || st.root_domain == Some(domain) {

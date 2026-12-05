@@ -1699,6 +1699,18 @@ impl RuntimeDebugSession {
                     }
                 }
             }
+            *d.world.fibers.lock().unwrap_or_else(|e| e.into_inner()) = d
+                .fibers
+                .iter()
+                .map(|(&ctx, rec)| {
+                    let mut cloned = rec.clone_for_bytecode_debug();
+                    cloned.mem_charge = Some(crate::driver::FiberMemCharge::from_existing(
+                        Arc::clone(&d.world.budgets),
+                        d.world.domain.budget,
+                    ));
+                    (ctx, cloned)
+                })
+                .collect();
             let cur_used = d.world.budgets.used_mem(d.world.domain.budget);
             if cur_used > d.used_mem {
                 d.world
@@ -1720,11 +1732,6 @@ impl RuntimeDebugSession {
             d.world.ctl.clear_terminal_for_rewind();
             d.world.domain.restore_table_for_debug(&d.domain_table);
             *d.world.threads.lock().unwrap_or_else(|e| e.into_inner()) = d.threads.clone();
-            *d.world.fibers.lock().unwrap_or_else(|e| e.into_inner()) = d
-                .fibers
-                .iter()
-                .map(|(&ctx, rec)| (ctx, rec.clone_for_bytecode_debug()))
-                .collect();
             *d.world.powerbox.lock().unwrap_or_else(|e| e.into_inner()) = d.powerbox.clone();
         }
         let extra = cp.extra_states.clone();
@@ -2508,6 +2515,17 @@ impl RuntimeDebugSession {
                         ExecState::new_fiber_entry(code, slot_idx, arg0).ok(),
                     )
                 };
+                let Some(mem_charge) = crate::driver::FiberMemCharge::charge(
+                    &task.world.budgets,
+                    task.world.domain.budget,
+                ) else {
+                    drop(img);
+                    return self.handle_task_finished(
+                        task,
+                        ContextExit::Trapped(Trap::FiberFault),
+                        root_id,
+                    );
+                };
                 let durable_slot = task.world.alloc_and_init_shadow_slot().ok().flatten();
                 if let Some(ref mut fe) = fexec {
                     fe.set_durable_shadow_base(task.world.durable_shadow_base(durable_slot));
@@ -2529,6 +2547,7 @@ impl RuntimeDebugSession {
                             kfiber: None,
                             started: false,
                             parked: None,
+                            mem_charge: Some(mem_charge),
                         },
                     );
                 drop(img);
@@ -2894,7 +2913,7 @@ impl RuntimeDebugSession {
                     &mut task.tls,
                     false,
                 ) {
-                    DispatchOutcome::InvokeJitUnit(unit) => {
+                    DispatchOutcome::InvokeJitUnit { unit, .. } => {
                         let Some(unit_code) = unit.code.as_bytecode().cloned() else {
                             return self.handle_task_finished(
                                 task,

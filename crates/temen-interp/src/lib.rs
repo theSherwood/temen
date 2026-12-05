@@ -30944,6 +30944,14 @@ impl Host {
             })
     }
 
+    /// The `maps` ceiling currently configured on this host's own budget node (`-1` = unbounded).
+    pub fn own_maps_ceiling(&self) -> i64 {
+        let nodes = self.budgets.0.lock_unpoisoned();
+        nodes
+            .get(self.own_budget as usize)
+            .map_or(-1, |n| n.ceiling[BUDGET_MAPS])
+    }
+
     /// D66 — set this domain's lane cap (see [`Host::lane_cap`]); `-1` = unbounded. The embedder sets
     /// the root's before the run; a §14 spawn sets a child's from its funding budget.
     pub fn set_lane_cap(&mut self, cap: i64) {
@@ -31470,6 +31478,11 @@ impl Host {
             r if r < 0 => u64::MAX,
             r => r as u64,
         }
+    }
+
+    /// Sync the remaining fuel room on this domain's own node after running on `temen-runtime`.
+    pub fn set_fuel_left(&self, fuel: u64) {
+        self.budgets.set_fuel_room(self.own_budget, fuel);
     }
 
     /// #1587, #1944 — return `bytes` of `mem` to the node behind `handle` and every ancestor: the
@@ -32024,6 +32037,110 @@ impl Host {
         out
     }
 
+    /// Restore a [`ProcHandler`] taken by [`Self::take_host_procs`] back into its slot after a
+    /// `temen-runtime` run completes so subsequent runs on the same `Host` still see it.
+    pub fn put_host_proc(&mut self, slot: u32, handler: ProcHandler) {
+        if let Some(Some(Binding::HostProc(idx))) = self.table.get(slot as usize).map(|s| s.entry) {
+            if let Some(entry) = self.host_procs.get_mut(idx as usize) {
+                entry.handler = handler;
+            }
+        }
+    }
+
+    /// Non-destructively classify every live handle slot on this `Host` into durable handles and
+    /// non-durable handles (without mutating `self.table`, so a failed bridge or repeated run on
+    /// the same `Host` leaves all grants intact).
+    pub fn peek_all_slots(&self) -> (Vec<DurableHandle>, Vec<NonDurableHandle>) {
+        let mut durable = Vec::new();
+        let mut non_durable = Vec::new();
+        for (slot, s) in self.table.iter().enumerate() {
+            let Some(binding) = s.entry else { continue };
+            let mapped = match binding {
+                Binding::Stream { role, sink } => Ok(DurableBinding::Stream {
+                    role,
+                    inherited: sink.is_some()
+                        || self
+                            .pending_inherited
+                            .iter()
+                            .any(|&(p, _)| p as usize == slot),
+                }),
+                Binding::Exit => Ok(DurableBinding::Exit),
+                Binding::Clock => Ok(DurableBinding::Clock),
+                Binding::AddressSpace { base, size } => {
+                    Ok(DurableBinding::AddressSpace { base, size })
+                }
+                Binding::Instantiator => Ok(DurableBinding::Instantiator),
+                Binding::FreezeAuthority => Ok(DurableBinding::FreezeAuthority),
+                Binding::SharedRegion(region) => Ok(DurableBinding::SharedRegion { region }),
+                Binding::RegionPost { region, off, badge } => {
+                    Ok(DurableBinding::RegionPost { region, off, badge })
+                }
+                Binding::Module(id) if self.module_rides_freeze(id) => Ok(DurableBinding::Module {
+                    digest: self.modules[id as usize].digest,
+                }),
+                Binding::Module(_) => Err(NonDurableKind::Module),
+                Binding::ModuleLoader => Err(NonDurableKind::ModuleLoader),
+                Binding::Blocking(_) => Err(NonDurableKind::Blocking),
+                Binding::JitTable(idx) => Ok(DurableBinding::JitTable { idx }),
+                Binding::JitCode { domain, unit } => Ok(DurableBinding::JitCode { domain, unit }),
+                Binding::HostProc(idx) => match self.cap_name_of_slot(slot) {
+                    Some(_)
+                        if !matches!(
+                            self.host_procs.get(idx as usize).map(|e| &e.state),
+                            Some(CapState::Uncaptured)
+                        ) =>
+                    {
+                        Ok(DurableBinding::Named { idx })
+                    }
+                    _ => Err(NonDurableKind::HostProc),
+                },
+                Binding::Offer(_) => Err(NonDurableKind::Offer),
+                Binding::LiveImpl(idx) => match self.live_impls.get(idx as usize) {
+                    Some(&LiveImplEntry {
+                        callee_task: Some(task),
+                        export,
+                        ..
+                    }) => Ok(DurableBinding::LiveImpl { task, export }),
+                    _ => Err(NonDurableKind::LiveImpl),
+                },
+                Binding::Budget(node) => Ok(DurableBinding::Budget { node }),
+                Binding::PipeEnd { pipe, write } => match self.pipes.get(pipe as usize) {
+                    Some(b) if b.4.is_some() => Ok(DurableBinding::PipeEnd { pipe: b.3, write }),
+                    _ => Err(NonDurableKind::Pipe),
+                },
+            };
+            match mapped {
+                Ok(b) => durable.push(DurableHandle {
+                    slot: slot as u32,
+                    generation: s.generation,
+                    type_id: s.type_id,
+                    binding: b,
+                }),
+                Err(kind) => non_durable.push(self.non_durable(slot, kind)),
+            }
+        }
+        (durable, non_durable)
+    }
+
+    /// Inspect a `Binding::PipeEnd` slot's `(global_pipe_id, is_write)` (including non-durable
+    /// embedder pipes).
+    pub fn peek_pipe_end(&self, slot: u32) -> Option<(u64, bool)> {
+        let Binding::PipeEnd { pipe, write } = self.table.get(slot as usize)?.entry? else {
+            return None;
+        };
+        let b = self.pipes.get(pipe as usize)?;
+        Some((u64::from(b.3), write))
+    }
+
+    /// Inspect a `Binding::Blocking` slot's `(block_for, rendezvous)`.
+    pub fn peek_blocking(&self, slot: u32) -> Option<(Duration, Option<Arc<Barrier>>)> {
+        let Binding::Blocking(idx) = self.table.get(slot as usize)?.entry? else {
+            return None;
+        };
+        let st = self.blockings.get(idx as usize)?;
+        Some((st.block_for, st.rendezvous.clone()))
+    }
+
     /// #1954 — whether `handle` names a declared host-completed cap ([`ProcHandler::HostAnswered`]),
     /// whose calls the embedder finishes: one parks without the caller's frames ([`OpParks::OnHost`]).
     pub fn parks_on_host(&self, handle: i32) -> bool {
@@ -32309,6 +32426,20 @@ impl Host {
             ticket,
         });
         Some(ticket)
+    }
+
+    /// Drain all pre-enqueued `(ticket, export, op, args)` dispatches from `svc_queue` (for
+    /// forwarding onto `temen-runtime` in `runtime_bridge`).
+    pub fn drain_svc_queue(&mut self) -> Vec<(u64, u32, u32, Vec<i64>)> {
+        self.svc_queue
+            .drain(..)
+            .map(|d| (d.ticket, d.export, d.op, d.args))
+            .collect()
+    }
+
+    /// Record a completed `Reply` for pre-enqueued dispatch `ticket` (read back via `svc_result`).
+    pub fn deliver_svc_result(&mut self, ticket: u64, reply: Reply) {
+        self.svc_results.insert(ticket, reply);
     }
 
     /// Whether [`Host::svc_enqueue`] would take a dispatch of op `op` of export `export`: the queue has
@@ -33475,6 +33606,11 @@ impl Host {
         };
         child.premap = Some((id, child_off));
         true
+    }
+
+    /// Non-destructive peek of a staged spawn/root pre-map (`(region_id, win_off)`).
+    pub fn peek_premap(&self) -> Option<(u32, u64)> {
+        self.premap
     }
 
     /// Spawn **pre-map apply** (the child side, once): alias the staged region whole, read-write, into

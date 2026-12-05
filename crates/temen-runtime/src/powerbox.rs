@@ -43,7 +43,7 @@ use crate::{
 };
 
 /// Bounded spawn grant record count & name length (matching `temen-interp` `#2349`).
-pub const MAX_SPAWN_GRANTS: u64 = 64;
+pub const MAX_SPAWN_GRANTS: u64 = temen_ir::handles::SLOTS as u64;
 pub const MAX_GRANT_NAME: usize = 256;
 /// Sentinel handle in an op-17 spawn grant record that intentionally leaves an import (or trailing-`*`
 /// prefix) unbound (`VM_EMPTY`, #2219): satisfies strict manifest binding while leaving the slot empty
@@ -62,7 +62,14 @@ const RUNTIME_WAITABLE_BASE: u64 = 1u64 << 62;
 /// direct invocation of a compiled §22 guest-JIT unit, or FORK.md §9.2 `self.clone_caller`.
 pub(crate) enum DispatchOutcome {
     Result(CapResult),
-    InvokeJitUnit(Arc<RuntimeJitUnit>),
+    InvokeJitUnit {
+        unit: Arc<RuntimeJitUnit>,
+        #[cfg_attr(
+            not(all(feature = "cranelift", not(target_family = "wasm"))),
+            allow(dead_code)
+        )]
+        invoke_barrier: bool,
+    },
     CloneCaller {
         server: DomainId,
         twin_domain: DomainId,
@@ -188,6 +195,9 @@ pub struct LiveOffer {
     pub type_id: u32,
     pub ops: Vec<(String, FuncType)>,
     pub func_indices: Vec<u32>,
+    /// True only for `export.handle` self-export handles (re-entrant inline self-calls `#2842`);
+    /// `false` for `child_offer` / `GRANT_SERVE_LIVE_TAG`, which always route through `ServeQueue`.
+    pub inline_self: bool,
 }
 
 impl Drop for LiveOffer {
@@ -485,7 +495,7 @@ pub struct Runtime {
     next_pipe_id: AtomicU64,
     in_flight_offloads: std::sync::atomic::AtomicUsize,
     pub(crate) coop_inbox: Mutex<VecDeque<CoopSpawn>>,
-    coop_doorbell: Arc<(Mutex<u64>, Condvar)>,
+    coop_doorbell: Arc<(Mutex<(u64, u32)>, Condvar)>,
     wait_checks: Mutex<HashMap<WaitKey, WaitCheck>>,
     last_fault_addr: Mutex<Option<u64>>,
     notes: Mutex<Vec<String>>,
@@ -525,7 +535,21 @@ impl Runtime {
         mode: RunMode,
         external_wake: bool,
     ) -> Arc<Runtime> {
-        Self::new_with_budgets(Arc::new(BudgetTree::new(limits)), mode, external_wake)
+        Self::new_with_options(limits, mode, external_wake, None)
+    }
+
+    pub fn new_with_options(
+        limits: Limits,
+        mode: RunMode,
+        external_wake: bool,
+        max_mappings: Option<u64>,
+    ) -> Arc<Runtime> {
+        Self::new_with_budgets_and_caps(
+            Arc::new(BudgetTree::new(limits)),
+            mode,
+            external_wake,
+            max_mappings,
+        )
     }
 
     pub fn new_with_budgets(
@@ -533,11 +557,22 @@ impl Runtime {
         mode: RunMode,
         external_wake: bool,
     ) -> Arc<Runtime> {
+        Self::new_with_budgets_and_caps(budgets, mode, external_wake, None)
+    }
+
+    fn new_with_budgets_and_caps(
+        budgets: Arc<BudgetTree>,
+        mode: RunMode,
+        external_wake: bool,
+        max_mappings: Option<u64>,
+    ) -> Arc<Runtime> {
         let domains: Arc<Mutex<HashMap<DomainId, Weak<Domain>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let coop_doorbell = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let coop_doorbell = Arc::new((Mutex::new((0u64, 0u32)), Condvar::new()));
+        let carrier_state = Arc::new(AtomicU64::new(1u64 << 32));
         let doms_for_wake = Arc::clone(&domains);
         let bell_for_wake = Arc::clone(&coop_doorbell);
+        let carriers_for_wake = Arc::clone(&carrier_state);
         let on_wake = Arc::new(move |spec: WaiterSpec, reason: WakeReason| {
             if spec.kind == ContextKind::GuestFiber {
                 let dom = doms_for_wake
@@ -550,14 +585,22 @@ impl Runtime {
                 }
             }
             let (lock, cv) = &*bell_for_wake;
-            let mut gen = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *gen = gen.wrapping_add(1);
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.0 = state.0.wrapping_add(1);
+            let blocked = std::mem::take(&mut state.1);
+            if blocked > 0 {
+                carriers_for_wake.fetch_sub(u64::from(blocked), Ordering::SeqCst);
+            }
             cv.notify_all();
         });
         let waits = Arc::new(WaitIndex::new(Some(on_wake)));
+        let host_caps = match max_mappings {
+            Some(m) => Arc::new(HostMemCaps::new(m, u64::MAX)),
+            None => Arc::new(HostMemCaps::default()),
+        };
         Arc::new(Runtime {
             budgets,
-            host_caps: Arc::new(HostMemCaps::default()),
+            host_caps,
             waits,
             mode,
             external_wake,
@@ -585,7 +628,7 @@ impl Runtime {
             workers: std::sync::OnceLock::new(),
             pump_signal: std::sync::OnceLock::new(),
             parallel_programs: Mutex::new(ParallelProgramTable::default()),
-            carrier_state: Arc::new(AtomicU64::new(1u64 << 32)),
+            carrier_state,
             has_deadline: AtomicBool::new(false),
             process_threads: Mutex::new(Vec::new()),
         })
@@ -811,32 +854,84 @@ impl Runtime {
     pub(crate) fn end_offload(&self) {
         self.in_flight_offloads.fetch_sub(1, Ordering::AcqRel);
         let (lock, cv) = &*self.coop_doorbell;
-        let mut gen = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *gen = gen.wrapping_add(1);
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = state.0.wrapping_add(1);
+        let blocked = std::mem::take(&mut state.1);
+        if blocked > 0 {
+            self.carrier_state
+                .fetch_sub(u64::from(blocked), Ordering::SeqCst);
+        }
         cv.notify_all();
     }
 
     pub(crate) fn has_in_flight_offloads(&self) -> bool {
-        self.in_flight_offloads.load(Ordering::Acquire) > 0
+        if self.in_flight_offloads.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let live_worlds: Vec<Arc<DomainWorld>> = self
+            .worlds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|w| w.domain.terminal_exit().is_none())
+            .collect();
+        live_worlds
+            .iter()
+            .any(|w| w.caps.has_in_flight_for_domain(w.domain.id))
     }
 
     /// Snapshot the current cooperative doorbell generation before checking runnable/parked state.
     pub(crate) fn doorbell_epoch(&self) -> u64 {
-        *self
-            .coop_doorbell
+        self.coop_doorbell
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .0
     }
 
     /// Block the cooperative Carrier until an external wake (`WaitIndex::notify`, `interrupt_parks`,
     /// `set_paused(false)`, `end`, `kill`) advances the doorbell past `seen_epoch`.
     pub(crate) fn wait_doorbell(&self, seen_epoch: u64) {
         let (lock, cv) = &*self.coop_doorbell;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *g == seen_epoch {
-            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.0 == seen_epoch {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Block a parallel carrier untimed on the cooperative doorbell while participating in
+    /// linearizable last-sleeper deadlock detection via `carrier_state` (drained atomically inside
+    /// `on_wake` before any waker returns).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn wait_doorbell_untimed_checked(
+        &self,
+        seen_epoch: u64,
+        can_deadlock: impl FnOnce() -> bool,
+    ) -> Result<(), Trap> {
+        let (lock, cv) = &*self.coop_doorbell;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 != seen_epoch {
+            return Ok(());
+        }
+        state.1 = state.1.saturating_add(1);
+        let prev = self.carrier_state.fetch_add(1, Ordering::SeqCst);
+        let live = (prev >> 32) as u32;
+        let blocked = (prev as u32).saturating_add(1);
+        if blocked >= live {
+            if can_deadlock() {
+                state.1 = state.1.saturating_sub(1);
+                self.carrier_state.fetch_sub(1, Ordering::SeqCst);
+                drop(state);
+                self.abort_all_domains_deadlock();
+                return Err(Trap::ThreadFault);
+            }
+            self.notify_pump();
+        }
+        while state.0 == seen_epoch {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        Ok(())
     }
 
     /// Block the cooperative Carrier until either the doorbell advances past `seen_epoch` or
@@ -844,9 +939,9 @@ impl Runtime {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn wait_doorbell_timeout(&self, seen_epoch: u64, dur: std::time::Duration) {
         let (lock, cv) = &*self.coop_doorbell;
-        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if *g == seen_epoch {
-            let _ = cv.wait_timeout(g, dur);
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 == seen_epoch {
+            let _ = cv.wait_timeout(state, dur);
         }
     }
 
@@ -1103,6 +1198,10 @@ impl Runtime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
+        self.worlds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
 
     pub fn intern_iface(&self, ops: &[(String, FuncType)]) -> u32 {
@@ -1197,6 +1296,21 @@ impl Powerbox {
         }
     }
 
+    /// Build a powerbox whose handle table starts with pre-existing `generations` (so already
+    /// retired slots read as `Named::Spent` rather than `Named::Forged`, `#2667`).
+    pub fn from_generations(n_imports: usize, generations: &[u32]) -> Powerbox {
+        Powerbox {
+            caps: Table::from_generations(generations),
+            names: HashMap::new(),
+            import_bindings: vec![None; n_imports],
+            import_templates: vec![None; n_imports],
+            owned_children: Vec::new(),
+            self_export_handles: HashMap::new(),
+            empty_grants: Vec::new(),
+            active: !generations.is_empty(),
+        }
+    }
+
     /// True if an explicit `GRANT_EMPTY` record (`name` or trailing-`*` prefix) covers `import_name`.
     pub fn empty_grant_covers(&self, import_name: &str) -> bool {
         self.empty_grants.iter().any(|pat| {
@@ -1211,6 +1325,23 @@ impl Powerbox {
     /// Issue a capability into this powerbox, optionally registering a lookup `name`.
     pub fn insert(&mut self, entry: CapEntry, name: Option<&str>) -> Result<i32, i64> {
         let handle = self.caps.issue(entry).map_err(|_| errno::EMFILE)?;
+        self.active = true;
+        if let Some(n) = name {
+            self.names.insert(n.to_string(), handle);
+        }
+        Ok(handle)
+    }
+
+    /// Pin a capability live at exact `slot` under its pre-populated generation counter.
+    pub fn pin_at(&mut self, slot: usize, entry: CapEntry, name: Option<&str>) -> Result<i32, i64> {
+        if slot >= temen_ir::handles::SLOTS {
+            return Err(errno::EMFILE);
+        }
+        if self.caps.slot_mut(slot).generation == 0 {
+            self.caps.slot_mut(slot).generation = 1;
+        }
+        self.caps.pin(slot, entry);
+        let handle = self.caps.handle(slot);
         self.active = true;
         if let Some(n) = name {
             self.names.insert(n.to_string(), handle);
@@ -1991,6 +2122,16 @@ fn make_live_offer_entry(
     export_idx: u32,
     label: Option<String>,
 ) -> Result<CapEntry, i64> {
+    make_live_offer_entry_inner(runtime, target, export_idx, label, false)
+}
+
+fn make_live_offer_entry_inner(
+    runtime: &Arc<Runtime>,
+    target: &Arc<DomainWorld>,
+    export_idx: u32,
+    label: Option<String>,
+    inline_self: bool,
+) -> Result<CapEntry, i64> {
     let eng = target.engine();
     let imp = eng
         .impl_exports()
@@ -2010,6 +2151,7 @@ fn make_live_offer_entry(
             type_id,
             ops,
             func_indices: imp.ops.clone(),
+            inline_self,
         })),
     })
 }
@@ -2199,7 +2341,9 @@ pub(crate) fn dispatch_cap_call(
 
     match lookup {
         (_, Named::Live(_), Some(entry)) => {
-            if entry.type_id != type_id {
+            let live_offer_generic =
+                matches!(entry.kind, CapKind::LiveOffer(_)) && type_id == cap_id::GUEST_IMPL_BASE;
+            if entry.type_id != type_id && !live_offer_generic {
                 return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
                     Trap::CapFault,
                 )));
@@ -2468,33 +2612,76 @@ fn dispatch_self(
             };
             CapOutcome::Ready(vec![prov])
         }
-        // op 9: `svc.poll() -> 1 | 0 | -EPIPE`
-        9 => match world.serve.try_pop() {
-            Ok(Some(req)) => run_serve_request(world, carrier_id, req, fuel, tls, parallel),
-            Ok(None) => CapOutcome::Ready(vec![0]),
-            Err(e) => CapOutcome::Ready(vec![e]),
-        },
-        // op 10: `svc.wait([timeout_ns]) -> 1 | 0 | -EPIPE`
-        10 => match world.serve.try_pop() {
-            Ok(Some(req)) => run_serve_request(world, carrier_id, req, fuel, tls, parallel),
-            Err(e) => CapOutcome::Ready(vec![e]),
-            Ok(None) => {
-                let timeout_ns = args.first().copied();
-                if timeout_ns == Some(0) || world.serve.take_client_gone() {
-                    return CapOutcome::Ready(vec![0]);
-                }
-                let deadline = timeout_ns.and_then(|ns| (ns > 0).then_some(ns as u64));
-                let key = WaitKey::Object(world.serve.inbox_waitable());
-                world
-                    .runtime
-                    .register_wait_check(key, WaitCheck::ServeInbox(Arc::clone(&world.serve)));
-                CapOutcome::Park {
-                    key,
-                    deadline,
-                    interruptible: true,
+        // op 9: `svc.poll() -> count | 0 | -EBADF`
+        // op 10: `svc.wait([timeout_ns]) -> count | 0 | -EBADF`
+        9 | 10 => {
+            if matches!(kind, ContextKind::ServeHandler(_)) {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            }
+            let wait = op == 10;
+            let timeout_ns = if wait { args.first().copied() } else { None };
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            if matches!(world.engine(), Engine::Cranelift(_)) {
+                return crate::cranelift::run_cranelift_serve(
+                    world, carrier_id, ctx, kind, wait, timeout_ns, fuel, tls,
+                );
+            }
+            let mut served = 0i64;
+            loop {
+                match world.serve.try_pop() {
+                    Ok(Some(req)) => {
+                        match run_serve_request(world, carrier_id, req, fuel, tls, parallel) {
+                            Err(StartServeErr::Skipped) => continue,
+                            Err(StartServeErr::Outcome(CapOutcome::Ready(v))) => {
+                                return CapOutcome::Ready(if served > 0 {
+                                    vec![served]
+                                } else {
+                                    v
+                                });
+                            }
+                            Err(StartServeErr::Outcome(other)) => return other,
+                            Ok(CapOutcome::Ready(ref v)) if v.as_slice() == [1] => {
+                                served += 1;
+                            }
+                            Ok(CapOutcome::Ready(v)) => {
+                                // Durable unwind returns `[0]`; propagate immediately so unwind finishes.
+                                if v.as_slice() == [0] {
+                                    return CapOutcome::Ready(v);
+                                }
+                                return CapOutcome::Ready(if served > 0 {
+                                    vec![served]
+                                } else {
+                                    v
+                                });
+                            }
+                            Ok(other) => return other,
+                        }
+                    }
+                    Err(e) => {
+                        return CapOutcome::Ready(vec![if served > 0 { served } else { e }]);
+                    }
+                    Ok(None) => {
+                        if !wait || served > 0 {
+                            return CapOutcome::Ready(vec![served]);
+                        }
+                        if timeout_ns == Some(0) || world.serve.take_client_gone() {
+                            return CapOutcome::Ready(vec![0]);
+                        }
+                        let deadline = timeout_ns.and_then(|ns| (ns > 0).then_some(ns as u64));
+                        let key = WaitKey::Object(world.serve.inbox_waitable());
+                        world.runtime.register_wait_check(
+                            key,
+                            WaitCheck::ServeInbox(Arc::clone(&world.serve)),
+                        );
+                        return CapOutcome::Park {
+                            key,
+                            deadline,
+                            interruptible: true,
+                        };
+                    }
                 }
             }
-        },
+        }
         // op 11: `self.clone_caller([reply_orig,] reply_twin) -> twin_pid | -EINVAL` (FORK.md §9.2)
         11 => {
             let ContextKind::ServeHandler(call_id) = kind else {
@@ -2828,7 +3015,13 @@ fn dispatch_self(
                         return CapOutcome::Ready(vec![i64::from(h)]);
                     }
                 }
-                let entry = match make_live_offer_entry(&world.runtime, world, export_idx, None) {
+                let entry = match make_live_offer_entry_inner(
+                    &world.runtime,
+                    world,
+                    export_idx,
+                    None,
+                    true,
+                ) {
                     Ok(e) => e,
                     Err(e) => return CapOutcome::Ready(vec![e]),
                 };
@@ -2849,13 +3042,23 @@ fn dispatch_self(
     }
 }
 
+/// Failure outcome from [`start_serve_request`].
+pub(crate) enum StartServeErr {
+    /// Request had an unknown export/op or wrong argument arity and was answered `-EINVAL`
+    /// immediately; does not increment the `svc.poll` / `svc.wait` served count.
+    Skipped,
+    /// Immediate cap outcome (e.g. `-EAGAIN` on bounded durable shadow-slot exhaustion).
+    Outcome(CapOutcome),
+}
+
 /// Prepare a popped [`SvcRequest`] for execution inside `world` as `ContextKind::ServeHandler`:
 /// resolve its export op function, allocate its durable shadow slot, register its `ActiveServeReq`,
-/// and register its context. Returns `Err(CapOutcome)` if the request was immediately answered/failed.
+/// and register its context. Returns `Err(StartServeErr)` if the request was immediately
+/// answered/failed.
 pub(crate) fn start_serve_request(
     world: &Arc<DomainWorld>,
     req: SvcRequest,
-) -> Result<(SvcRequest, u32, ContextId, Option<u32>), CapOutcome> {
+) -> Result<(SvcRequest, u32, ContextId, Option<u32>), StartServeErr> {
     let eng = world.engine();
     let func_idx = eng
         .impl_exports()
@@ -2868,8 +3071,17 @@ pub(crate) fn start_serve_request(
         world
             .serve
             .complete(&world.waits, &req, SvcReply::Err(errno::EINVAL));
-        return Err(CapOutcome::Ready(vec![1]));
+        return Err(StartServeErr::Skipped);
     };
+    if req.args.len() != eng.func_num_params(func_idx) {
+        if let Some(sink_id) = req.page_sink_id {
+            let _ = world.take_page_sink(sink_id);
+        }
+        world
+            .serve
+            .complete(&world.waits, &req, SvcReply::Err(errno::EINVAL));
+        return Err(StartServeErr::Skipped);
+    }
 
     // #2804: uniform durable shadow-slot allocation for `ServeHandler` (returns `-EAGAIN` on
     // bounded `ShadowArena` exhaustion).
@@ -2880,7 +3092,7 @@ pub(crate) fn start_serve_request(
                 let _ = world.take_page_sink(sink_id);
             }
             world.serve.complete(&world.waits, &req, SvcReply::Err(e));
-            return Err(CapOutcome::Ready(vec![e]));
+            return Err(StartServeErr::Outcome(CapOutcome::Ready(vec![e])));
         }
     };
     let ctx_kind = ContextKind::ServeHandler(req.call_id);
@@ -2929,6 +3141,14 @@ pub(crate) fn finish_serve_request(
     world.domain.finish_context(handler_ctx);
     match outcome {
         InlineOutcome::Returned(mut vals) => {
+            for (v, ty) in vals
+                .iter_mut()
+                .zip(world.image().engine.func_result_types(func_idx))
+            {
+                if ty == temen_ir::ValType::I32 {
+                    *v = i64::from(*v as i32);
+                }
+            }
             if !already_replied {
                 if let Some(sink_id) = req.page_sink_id {
                     let reply_val = vals.first().copied().unwrap_or(errno::EFAULT);
@@ -2961,7 +3181,7 @@ pub(crate) fn finish_serve_request(
                     .serve
                     .complete(&world.waits, req, SvcReply::Trapped(t));
             }
-            // Invariant 6: a trap inside a ServeHandler ends the server domain (caller gets -EPIPE).
+            // Invariant 6: a trap inside a ServeHandler ends the server domain (caller gets -EBADF).
             world.finish_domain(ContextExit::Trapped(t));
             CapOutcome::Trap(t)
         }
@@ -2981,11 +3201,8 @@ fn run_serve_request(
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
-) -> CapOutcome {
-    let (req, func_idx, handler_ctx, durable_slot) = match start_serve_request(world, req) {
-        Ok(started) => started,
-        Err(outcome) => return outcome,
-    };
+) -> Result<CapOutcome, StartServeErr> {
+    let (req, func_idx, handler_ctx, durable_slot) = start_serve_request(world, req)?;
     let ctx_kind = ContextKind::ServeHandler(req.call_id);
     let outcome = run_inline_func(
         world,
@@ -3001,7 +3218,7 @@ fn run_serve_request(
         durable_slot,
         false,
     );
-    finish_serve_request(
+    Ok(finish_serve_request(
         world,
         &req,
         func_idx,
@@ -3009,7 +3226,7 @@ fn run_serve_request(
         durable_slot,
         *tls,
         outcome,
-    )
+    ))
 }
 
 /// Result of attempting to route a child's §2.2 recoverable page fault to its bound pager.
@@ -3142,9 +3359,9 @@ fn dispatch_powerbox_entry(
         CapKind::ModuleLoader => {
             DispatchOutcome::Result(CapResult::Kernel(dispatch_module_loader(world, op, args)))
         }
-        CapKind::Module(engine) => {
-            DispatchOutcome::Result(CapResult::Kernel(dispatch_module_cap(engine, op)))
-        }
+        CapKind::Module(engine) => DispatchOutcome::Result(CapResult::Kernel(dispatch_module_cap(
+            world, engine, op, args,
+        ))),
         CapKind::Budget(bid) => DispatchOutcome::Result(CapResult::Kernel(dispatch_budget(
             world, handle, *bid, op, args,
         ))),
@@ -3196,7 +3413,7 @@ fn dispatch_powerbox_entry(
         }
         CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
             invoke_offer_entry(
-                world, carrier_id, ctx, kind, entry, op, args, fuel, tls, parallel,
+                world, carrier_id, ctx, kind, entry, op, args, nresults, fuel, tls, parallel,
             )
         }
     }
@@ -3267,26 +3484,39 @@ fn dispatch_jit_cap(
                     }
                 }
             };
-            let unit = {
+            let (unit, strict_invoke_barrier) = {
                 let jit = world.jit.lock().unwrap_or_else(|e| e.into_inner());
-                jit.tables
-                    .get(table_idx)
-                    .and_then(|t| t.units.get(unit_idx as usize))
-                    .and_then(|u| u.as_ref())
-                    .cloned()
+                match jit.tables.get(table_idx) {
+                    Some(t) => (
+                        t.units
+                            .get(unit_idx as usize)
+                            .and_then(|u| u.as_ref())
+                            .cloned(),
+                        t.strict_invoke_barrier,
+                    ),
+                    None => (None, false),
+                }
             };
             let Some(unit) = unit else {
                 return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
                     Trap::CapFault,
                 )));
             };
+            if strict_invoke_barrier && unit.uses_threads {
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::CapFault,
+                )));
+            }
             let (nparams, unit_nresults) = unit.code.entry_arity();
             if args.len() != 1 + (nparams as usize) || nresults != unit_nresults {
                 return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
                     Trap::CapFault,
                 )));
             }
-            DispatchOutcome::InvokeJitUnit(unit)
+            DispatchOutcome::InvokeJitUnit {
+                unit,
+                invoke_barrier: strict_invoke_barrier,
+            }
         }
 
         // op 2: `release(code_h) -> 0 | -EINVAL` (revokes handle; live frames keep code alive)
@@ -3431,7 +3661,7 @@ fn jit_compile_impl(
     let domain_is_durable = world.engine().is_durable_instrumented();
 
     // Check & charge attempt byte quota before allocating host buffers (Invariant 3).
-    let (mem_log2, durable_mode) = {
+    let (mem_log2, durable_mode, hosts_threads) = {
         let mut jit = world.jit.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tbl) = jit.tables.get_mut(table_idx) else {
             return errno::EINVAL;
@@ -3448,7 +3678,7 @@ fn jit_compile_impl(
             return errno::ENOMEM;
         }
         tbl.bytes_left -= ir_len;
-        (tbl.mem_log2, tbl.durable_mode)
+        (tbl.mem_log2, tbl.durable_mode, tbl.hosts_threads)
     };
 
     let ir = match read_guest_slice(mem_arc.as_deref(), ir_ptr, ir_len) {
@@ -3476,6 +3706,18 @@ fn jit_compile_impl(
         Ok(v) => v,
         Err(e) => return e,
     };
+
+    if !hosts_threads && crate::jit::unit_uses_threads(&module.funcs) {
+        return errno::EINVAL;
+    }
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    if matches!(engine, Engine::Cranelift(_))
+        && crate::jit::unit_uses_setjmp(&module.funcs)
+        && (crate::jit::unit_uses_fibers(&module.funcs)
+            || crate::jit::unit_uses_threads(&module.funcs))
+    {
+        return errno::EINVAL;
+    }
 
     let uses_ref = unit_uses_ref_func(&module.funcs);
     let unit_ir = temen_encode::encode_module(&module);
@@ -3564,6 +3806,46 @@ fn confine_subrange(base: u64, size: u64, off: u64, len: u64) -> Option<u64> {
     base.checked_add(off)
 }
 
+/// Compute the number of contiguous page runs in `runs` after setting `[at, at + len)` to `prot`.
+/// Used to enforce `HostMemCaps::maps_limit` (`#2268`) *before* mutating page protections.
+fn projected_run_count(runs: &[temen_kernel::PageRun], at: u64, len: u64, prot: PageProt) -> u64 {
+    if len == 0 {
+        return runs.len() as u64;
+    }
+    let end = at.saturating_add(len);
+    let mut segs: Vec<(u64, u64, PageProt)> = Vec::with_capacity(runs.len() + 3);
+    for r in runs {
+        let rs = r.start;
+        let re = r.start.saturating_add(r.len);
+        if re <= at || rs >= end {
+            segs.push((rs, re, r.prot));
+        } else {
+            if rs < at {
+                segs.push((rs, at, r.prot));
+            }
+            if re > end {
+                segs.push((end, re, r.prot));
+            }
+        }
+    }
+    segs.push((at, end, prot));
+    segs.sort_by_key(|s| s.0);
+    let mut merged: Vec<(u64, u64, PageProt)> = Vec::with_capacity(segs.len());
+    for (s, e, p) in segs {
+        if s >= e {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if last.1 == s && last.2 == p {
+                last.1 = e;
+                continue;
+            }
+        }
+        merged.push((s, e, p));
+    }
+    merged.len() as u64
+}
+
 fn dispatch_address_space(
     world: &Arc<DomainWorld>,
     base: u64,
@@ -3590,15 +3872,32 @@ fn dispatch_address_space(
                 .grown_mem_bytes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let old_runs = mem.page_runs();
+            let old_run_n = old_runs.len() as u64;
+            let proj_runs = projected_run_count(&old_runs, at, len, prot);
+            let extra_maps = proj_runs.saturating_sub(old_run_n);
+            if extra_maps > 0 && !world.runtime.host_caps.try_charge_maps(extra_maps) {
+                return CapOutcome::Ready(vec![errno::ENOMEM]);
+            }
             let needed = if prot == PageProt::None {
                 0
             } else {
                 mem.tail_unheld_bytes(declared, at, len)
             };
             if needed > 0 && !world.budgets.charge_mem(world.domain.budget, needed) {
+                if extra_maps > 0 {
+                    world.runtime.host_caps.refund_maps(extra_maps);
+                }
                 return CapOutcome::Ready(vec![errno::ENOMEM]);
             }
             let res = mem.map_anon(at, len, prot);
+            let actual_runs = mem.page_runs().len() as u64;
+            let map_refund = old_run_n
+                .saturating_add(extra_maps)
+                .saturating_sub(actual_runs);
+            if map_refund > 0 {
+                world.runtime.host_caps.refund_maps(map_refund);
+            }
             let after = mem.tail_anon_bytes(declared);
             let refund = grown.saturating_add(needed).saturating_sub(after);
             if refund > 0 {
@@ -3625,7 +3924,21 @@ fn dispatch_address_space(
                 .grown_mem_bytes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let old_runs = mem.page_runs();
+            let old_run_n = old_runs.len() as u64;
+            let proj_runs = projected_run_count(&old_runs, at, len, PageProt::None);
+            let extra_maps = proj_runs.saturating_sub(old_run_n);
+            if extra_maps > 0 && !world.runtime.host_caps.try_charge_maps(extra_maps) {
+                return CapOutcome::Ready(vec![errno::ENOMEM]);
+            }
             let res = mem.unmap_range(at, len);
+            let actual_runs = mem.page_runs().len() as u64;
+            let map_refund = old_run_n
+                .saturating_add(extra_maps)
+                .saturating_sub(actual_runs);
+            if map_refund > 0 {
+                world.runtime.host_caps.refund_maps(map_refund);
+            }
             let after = mem.tail_anon_bytes(declared);
             let refund = grown.saturating_sub(after);
             if refund > 0 {
@@ -3655,15 +3968,32 @@ fn dispatch_address_space(
                 .grown_mem_bytes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let old_runs = mem.page_runs();
+            let old_run_n = old_runs.len() as u64;
+            let proj_runs = projected_run_count(&old_runs, at, len, prot);
+            let extra_maps = proj_runs.saturating_sub(old_run_n);
+            if extra_maps > 0 && !world.runtime.host_caps.try_charge_maps(extra_maps) {
+                return CapOutcome::Ready(vec![errno::ENOMEM]);
+            }
             let needed = if prot == PageProt::None {
                 0
             } else {
                 mem.tail_unheld_bytes(declared, at, len)
             };
             if needed > 0 && !world.budgets.charge_mem(world.domain.budget, needed) {
+                if extra_maps > 0 {
+                    world.runtime.host_caps.refund_maps(extra_maps);
+                }
                 return CapOutcome::Ready(vec![errno::ENOMEM]);
             }
             let res = mem.protect_range(at, len, prot);
+            let actual_runs = mem.page_runs().len() as u64;
+            let map_refund = old_run_n
+                .saturating_add(extra_maps)
+                .saturating_sub(actual_runs);
+            if map_refund > 0 {
+                world.runtime.host_caps.refund_maps(map_refund);
+            }
             let after = mem.tail_anon_bytes(declared);
             let refund = grown.saturating_add(needed).saturating_sub(after);
             if refund > 0 {
@@ -3966,11 +4296,14 @@ fn dispatch_pipe_end(
     match (is_write, op) {
         // read(ptr, len) -> n | 0 (EOF) | -EFAULT | Park
         (false, 0) => {
+            if args.len() < 2 {
+                return CapOutcome::Trap(Trap::Malformed);
+            }
             let Some(mem) = world.guest_mem_arc() else {
                 return CapOutcome::Ready(vec![errno::EFAULT]);
             };
-            let ptr = *args.first().unwrap_or(&0) as u64;
-            let len = (*args.get(1).unwrap_or(&0)).max(0) as usize;
+            let ptr = args[0] as u64;
+            let len = args[1].max(0) as usize;
             if len == 0 {
                 return CapOutcome::Ready(vec![0]);
             }
@@ -4004,11 +4337,14 @@ fn dispatch_pipe_end(
         }
         // write(ptr, len) -> n | -EPIPE | -EFAULT | Park
         (true, 1) => {
+            if args.len() < 2 {
+                return CapOutcome::Trap(Trap::Malformed);
+            }
             let Some(mem) = world.guest_mem_arc() else {
                 return CapOutcome::Ready(vec![errno::EFAULT]);
             };
-            let ptr = *args.first().unwrap_or(&0) as u64;
-            let len = (*args.get(1).unwrap_or(&0)).max(0) as usize;
+            let ptr = args[0] as u64;
+            let len = args[1].max(0) as usize;
             if len == 0 {
                 return CapOutcome::Ready(vec![0]);
             }
@@ -4054,6 +4390,7 @@ fn dispatch_pipe_end(
             drop(retired);
             CapOutcome::Ready(vec![0])
         }
+        (true, 0) | (false, 1) => CapOutcome::Ready(vec![errno::EINVAL]),
         _ => CapOutcome::Ready(vec![errno::EBADF]),
     }
 }
@@ -4095,12 +4432,195 @@ fn dispatch_module_loader(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Ca
     }
 }
 
-fn dispatch_module_cap(engine: &Engine, op: u32) -> CapOutcome {
+/// Parsed §14 spawn grant list shared by `Instantiator.instantiate_rec` (op 17) and
+/// `Module.unbound` (op 2) (Invariant 15).
+struct ParsedSpawnGrants {
+    grants: Vec<(String, CapEntry)>,
+    empty_grants: Vec<String>,
+    end_post: Option<(Arc<RuntimeSharedRegion>, u32, u64)>,
+}
+
+/// Parse `grants_n` 16-byte grant records at `grants_ptr` from `mem` against `world`'s powerbox.
+/// Reading out of bounds or from an absent page traps `MemoryFault`; malformed counts/names/forged
+/// handles trap `CapFault`; a spent handle completes with `-EBADF` (`Ok(Err(errno))`).
+fn parse_spawn_grants(
+    world: &Arc<DomainWorld>,
+    mem: &dyn temen_kernel::GuestMem,
+    grants_ptr: u64,
+    grants_n: u64,
+) -> Result<ParsedSpawnGrants, CapOutcome> {
+    if grants_n > MAX_SPAWN_GRANTS {
+        return Err(CapOutcome::Trap(Trap::CapFault));
+    }
+    let mut grants: Vec<(String, CapEntry)> = Vec::with_capacity(grants_n as usize);
+    let mut empty_grants: Vec<String> = Vec::new();
+    let mut end_post: Option<(Arc<RuntimeSharedRegion>, u32, u64)> = None;
+    for i in 0..grants_n {
+        let Some(off) = i.checked_mul(16).and_then(|d| grants_ptr.checked_add(d)) else {
+            return Err(CapOutcome::Trap(Trap::MemoryFault));
+        };
+        let mut raw = [0u8; 16];
+        if mem.read_bytes(off, &mut raw).is_err() {
+            return Err(CapOutcome::Trap(Trap::MemoryFault));
+        }
+        let name_off = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as u64;
+        let name_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+        if name_len > MAX_GRANT_NAME {
+            return Err(CapOutcome::Trap(Trap::CapFault));
+        }
+        let g_handle = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let mut name_buf = vec![0u8; name_len];
+        if mem.read_bytes(name_off, &mut name_buf).is_err() {
+            return Err(CapOutcome::Trap(Trap::MemoryFault));
+        }
+        let Ok(name) = String::from_utf8(name_buf) else {
+            return Err(CapOutcome::Trap(Trap::CapFault));
+        };
+        // #1936: `"end"` names the child's end post — must be a live `RegionPost`, at most one,
+        // and stays outside the child's powerbox / name directory.
+        if name == "end" {
+            if end_post.is_some()
+                || g_handle as u32 == GRANT_EMPTY
+                || (g_handle as u32) & 0xC000_0000 == GRANT_SERVE_LIVE_TAG
+            {
+                return Err(CapOutcome::Trap(Trap::CapFault));
+            }
+            let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            match pb.caps.name(g_handle) {
+                Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
+                    CapKind::RegionPost { region, off, badge } => {
+                        end_post = Some((Arc::clone(region), *off, *badge));
+                    }
+                    _ => return Err(CapOutcome::Trap(Trap::CapFault)),
+                },
+                Named::Forged | Named::Spent => return Err(CapOutcome::Trap(Trap::CapFault)),
+            }
+            continue;
+        }
+        if let Some(star) = name.find('*') {
+            if g_handle as u32 != GRANT_EMPTY || star + 1 != name.len() {
+                return Err(CapOutcome::Trap(Trap::CapFault));
+            }
+        }
+        if g_handle as u32 == GRANT_EMPTY {
+            empty_grants.push(name);
+            continue;
+        }
+        let entry = if (g_handle as u32) & 0xC000_0000 == GRANT_SERVE_LIVE_TAG {
+            let export_idx = (g_handle as u32) & 0x3FFF_FFFF;
+            match make_live_offer_entry(&world.runtime, world, export_idx, Some(name.clone())) {
+                Ok(e) => e,
+                Err(_) => return Err(CapOutcome::Trap(Trap::CapFault)),
+            }
+        } else {
+            let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            match pb.caps.name(g_handle) {
+                Named::Forged => return Err(CapOutcome::Trap(Trap::CapFault)),
+                Named::Spent => return Err(CapOutcome::Ready(vec![errno::EBADF])),
+                Named::Live(slot) => {
+                    let mut cloned = pb.caps.get(slot).unwrap().clone();
+                    match cloned.kind {
+                        CapKind::JitCode { .. } => {
+                            return Err(CapOutcome::Ready(vec![errno::EINVAL]));
+                        }
+                        CapKind::Jit {
+                            ref mut table_idx, ..
+                        } => {
+                            *table_idx = u32::MAX;
+                        }
+                        ref other if !can_regrant_kind(other) => {
+                            return Err(CapOutcome::Trap(Trap::CapFault));
+                        }
+                        _ => {}
+                    }
+                    cloned.label = Some(name.clone());
+                    cloned
+                }
+            }
+        };
+        grants.push((name, entry));
+    }
+    Ok(ParsedSpawnGrants {
+        grants,
+        empty_grants,
+        end_post,
+    })
+}
+
+fn dispatch_module_cap(
+    world: &Arc<DomainWorld>,
+    engine: &Engine,
+    op: u32,
+    args: &[i64],
+) -> CapOutcome {
     match op {
         // op 1: `window() -> size_log2 | -EINVAL`
         1 => CapOutcome::Ready(vec![engine
             .memory_size_log2()
             .map_or(errno::EINVAL, i64::from)]),
+        // op 2: `unbound(grants_ptr, grants_n, buf_ptr, buf_cap) -> name_len | 0 | -errno` (#2864)
+        2 => {
+            if args.len() < 4 {
+                return CapOutcome::Trap(Trap::CapFault);
+            }
+            let grants_ptr = args[0] as u64;
+            let grants_n = args[1] as u64;
+            let buf_ptr = args[2] as u64;
+            let buf_cap = args[3] as u64;
+            let Some(mem) = world.guest_mem_arc() else {
+                return CapOutcome::Trap(Trap::MemoryFault);
+            };
+            let parsed = match parse_spawn_grants(world, mem.as_ref(), grants_ptr, grants_n) {
+                Ok(p) => p,
+                Err(out) => return out,
+            };
+            // Build a transient child powerbox identical to spawn (including starter grants) so
+            // `bind_imports_with_rules` gives the exact same answer as spawn, then drop it so any
+            // cloned pipe ends are immediately released.
+            let mut pb = Powerbox::new(engine.imports().len());
+            let _ = pb.insert(
+                CapEntry {
+                    type_id: cap_id::INSTANTIATOR,
+                    label: Some("instantiator".into()),
+                    kind: CapKind::Instantiator,
+                },
+                Some("instantiator"),
+            );
+            let _ = pb.insert(
+                CapEntry {
+                    type_id: cap_id::ADDRESS_SPACE,
+                    label: Some("addrspace".into()),
+                    kind: CapKind::AddressSpace { base: 0, size: 0 },
+                },
+                Some("addrspace"),
+            );
+            let _ = pb.insert(
+                CapEntry {
+                    type_id: cap_id::BUDGET,
+                    label: Some("budget".into()),
+                    kind: CapKind::Budget(world.domain.budget),
+                },
+                Some("budget"),
+            );
+            for (name, entry) in parsed.grants {
+                if pb.insert(entry, Some(&name)).is_err() {
+                    return CapOutcome::Trap(Trap::CapFault);
+                }
+            }
+            pb.apply_aliases(&[("memory".to_string(), "addrspace".to_string())]);
+            pb.empty_grants.extend(parsed.empty_grants);
+            match pb.bind_imports_with_rules(engine, &[]) {
+                Ok(()) => CapOutcome::Ready(vec![0]),
+                Err(missing) => {
+                    let bytes = missing.as_bytes();
+                    let n = (bytes.len() as u64).min(buf_cap) as usize;
+                    if n > 0 && mem.write_bytes(buf_ptr, &bytes[..n]).is_err() {
+                        return CapOutcome::Ready(vec![errno::EFAULT]);
+                    }
+                    CapOutcome::Ready(vec![bytes.len() as i64])
+                }
+            }
+        }
         _ => CapOutcome::Trap(Trap::CapFault),
     }
 }
@@ -4242,11 +4762,19 @@ fn dispatch_budget(
 fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> CapOutcome {
     match op {
         // op 17: `instantiate_rec(rec_ptr) -> child_handle | -errno`
-        17 => dispatch_instantiate_rec(world, *args.first().unwrap_or(&0) as u64),
+        17 => {
+            let Some(&rec_ptr) = args.first() else {
+                return CapOutcome::Trap(Trap::CapFault);
+            };
+            dispatch_instantiate_rec(world, rec_ptr as u64)
+        }
 
         // op 1: `join(child_or_thread) -> (status, value)` (#2043 unified handle table)
         1 => {
-            let child_h = *args.first().unwrap_or(&0) as i32;
+            let Some(&raw_child) = args.first() else {
+                return CapOutcome::Trap(Trap::CapFault);
+            };
+            let child_h = raw_child as i32;
             match world.lookup_thread_join(child_h) {
                 crate::driver::ThreadJoinLookup::FinishedChild(exit) => {
                     let (status, val) = match exit {
@@ -4310,18 +4838,17 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
 
         // op 14: `child_offer(child, export_idx) -> handle | -errno`
         14 => {
-            let child_h = *args.first().unwrap_or(&0) as i32;
-            let export_idx = *args.get(1).unwrap_or(&-1);
+            if args.len() < 2 {
+                return CapOutcome::Trap(Trap::CapFault);
+            }
+            let child_h = args[0] as i32;
+            let export_idx = args[1];
             if export_idx < 0 || export_idx > i64::from(u32::MAX) {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
-            let child_world = match world.lookup_child_domain(child_h) {
-                Ok(cw) => cw,
-                Err(outcome) => return outcome,
-            };
-            if child_world.domain.terminal_exit().is_some() {
+            let Ok(child_world) = world.lookup_child_domain(child_h) else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
-            }
+            };
             let entry = match make_live_offer_entry(
                 &world.runtime,
                 &child_world,
@@ -4342,34 +4869,44 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
         19 => {
             let child_h = *args.first().unwrap_or(&0) as i32;
             let cap_h = *args.get(1).unwrap_or(&0) as i32;
-            let child_world = match world.lookup_child_domain(child_h) {
-                Ok(cw) => cw,
-                Err(outcome) => return outcome,
-            };
-            let cap_entry = {
+            // #2220: validate the granted handle BEFORE inspecting the child, so a forged or
+            // non-regrantable handle traps `CapFault` regardless of child state.
+            let mut cap_entry = if (cap_h as u32) & 0xC000_0000 == GRANT_SERVE_LIVE_TAG {
+                let export_idx = (cap_h as u32) & 0x3FFF_FFFF;
+                match make_live_offer_entry(&world.runtime, world, export_idx, None) {
+                    Ok(e) => e,
+                    Err(_) => return CapOutcome::Trap(Trap::CapFault),
+                }
+            } else {
                 let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
                 match pb.caps.name(cap_h) {
-                    Named::Forged => return CapOutcome::Trap(Trap::CapFault),
-                    Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
-                    Named::Live(slot) => pb.caps.get(slot).unwrap().clone(),
+                    Named::Forged | Named::Spent => return CapOutcome::Trap(Trap::CapFault),
+                    Named::Live(slot) => {
+                        let entry = pb.caps.get(slot).unwrap();
+                        if !can_regrant_kind(&entry.kind) {
+                            return CapOutcome::Trap(Trap::CapFault);
+                        }
+                        entry.clone()
+                    }
                 }
             };
-            if child_world.domain.terminal_exit().is_some() {
+            let Ok(child_world) = world.lookup_child_domain(child_h) else {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
+            };
+            if child_world.child_join_exit().is_some() {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
-            let mut cap_entry = cap_entry;
-            match cap_entry.kind {
-                CapKind::JitCode { .. } => {
-                    return CapOutcome::Ready(vec![errno::EINVAL]);
-                }
-                CapKind::Jit {
-                    ref mut table_idx,
-                    config,
-                } => {
-                    *table_idx = child_world.alloc_jit_table(config);
-                }
-                _ => {}
+            if matches!(
+                cap_entry.kind,
+                CapKind::Jit { .. }
+                    | CapKind::Host {
+                        type_id: cap_id::HOST_PROC,
+                        ..
+                    }
+            ) {
+                return CapOutcome::Ready(vec![errno::EINVAL]);
             }
+            cap_entry.label = None;
             let mut child_pb = child_world
                 .powerbox
                 .lock()
@@ -4384,13 +4921,29 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
     }
 }
 
+/// Whether a capability in a parent's powerbox may be re-granted into a §14 child (via op 17 spawn
+/// grants or op 19 `grant`). Mirrors `temen-interp::Host::can_regrant`: window-coordinate and
+/// domain-local authorities (`AddressSpace`, `Instantiator`, `ModuleLoader`, `Budget`, `JitCode`)
+/// cannot be re-granted.
+fn can_regrant_kind(kind: &CapKind) -> bool {
+    !matches!(
+        kind,
+        CapKind::Instantiator
+            | CapKind::ModuleLoader
+            | CapKind::Budget(_)
+            | CapKind::AddressSpace { .. }
+            | CapKind::JitCode { .. }
+            | CapKind::StagedJitCode { .. }
+    )
+}
+
 fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcome {
     let Some(mem) = world.guest_mem_arc() else {
-        return CapOutcome::Ready(vec![errno::EFAULT]);
+        return CapOutcome::Trap(Trap::MemoryFault);
     };
     let mut rec_bytes = [0u8; SPAWN_REC_LEN];
     if mem.read_bytes(rec_ptr, &mut rec_bytes).is_err() {
-        return CapOutcome::Ready(vec![errno::EFAULT]);
+        return CapOutcome::Trap(Trap::MemoryFault);
     }
     let Some(rec) = SpawnRec::parse(&rec_bytes) else {
         return CapOutcome::Trap(Trap::CapFault);
@@ -4408,28 +4961,77 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         return CapOutcome::Trap(Trap::CapFault);
     };
 
-    // 1. Resolve module handle, optional budget handle, optional pre-map SharedRegion, and
-    //    parent's freeze authority from caller's powerbox.
-    let (mut child_engine, child_budget, premap_region, parent_freeze) = {
+    // 1. Resolve module handle FIRST (#2338: forged module traps CapFault even beside a bad payload).
+    let (mut child_engine, parent_freeze) = {
         let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
         let eng = match pb.caps.name(rec.modh) {
             Named::Forged => return CapOutcome::Trap(Trap::CapFault),
             Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
             Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
                 CapKind::Module(e) => e.clone(),
-                _ => return CapOutcome::Ready(vec![errno::EINVAL]),
+                _ => return CapOutcome::Trap(Trap::CapFault),
             },
         };
-        let bid = if rec.budget == 0 {
-            world.domain.budget
-        } else {
-            match pb.caps.name(rec.budget) {
-                Named::Forged => return CapOutcome::Trap(Trap::CapFault),
-                Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
-                Named::Live(slot) => match pb.caps.get(slot).unwrap().kind {
-                    CapKind::Budget(b) => b,
-                    _ => return CapOutcome::Ready(vec![errno::EINVAL]),
-                },
+        (eng, pb.holds_freeze_authority())
+    };
+
+    // 2. Parse & validate the grant list BEFORE any budget/record refusal (#2864: a forged grant or
+    //    unreadable grant list traps on every engine regardless of budget room).
+    let parsed_grants = match parse_spawn_grants(world, mem.as_ref(), rec.grants_ptr, rec.grants_n)
+    {
+        Ok(p) => p,
+        Err(out) => return out,
+    };
+
+    // 3. Validate args length BEFORE reading a byte (#2338), then read payload (MemoryFault on bad read).
+    let args_payload: Vec<u8> = if rec.args.1 > 0 {
+        if !temen_ir::spawn_args_fit(rec.args.1) {
+            return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
+        }
+        let mut buf = vec![0u8; rec.args.1 as usize];
+        if mem.read_bytes(rec.args.0, &mut buf).is_err() {
+            return CapOutcome::Trap(Trap::MemoryFault);
+        }
+        buf
+    } else {
+        Vec::new()
+    };
+
+    // 4. Entry signature & Invariant 14 R1 durable detached-spawn checks (#2864 order: Module before Record).
+    if !child_engine.child_entry_ok() {
+        return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
+    }
+    let parent_durable = world.engine().is_durable_instrumented();
+    if parent_durable && !child_engine.is_durable_instrumented() {
+        return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
+    }
+    if parent_durable && !parent_freeze {
+        return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Authority.errno()]);
+    }
+
+    // 5. Validate window size override (exact declared window: #2864 / Invariant #13) before Budget.
+    let size_override = if rec.size_log2 == 0 {
+        None
+    } else if (12..=32).contains(&rec.size_log2) {
+        let req_log2 = rec.size_log2 as u8;
+        match child_engine.memory_size_log2() {
+            Some(decl) if req_log2 == decl => Some(req_log2),
+            _ => return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]),
+        }
+    } else {
+        return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
+    };
+
+    // 6. Resolve optional budget handle & optional pre-map SharedRegion.
+    let (child_budget, premap_region) = {
+        let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+        let bid = match pb.caps.name(rec.budget) {
+            Named::Live(slot) => match pb.caps.get(slot).unwrap().kind {
+                CapKind::Budget(b) => b,
+                _ => return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Budget.errno()]),
+            },
+            Named::Spent | Named::Forged => {
+                return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Budget.errno()])
             }
         };
         let premap = if rec.region == -1 {
@@ -4443,43 +5045,15 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
                 Named::Forged | Named::Spent => return CapOutcome::Trap(Trap::CapFault),
             }
         };
-        let freeze = pb.holds_freeze_authority();
-        (eng, bid, premap, freeze)
+        (bid, premap)
     };
 
-    // 1b. Entry signature & Invariant 14 R1 durable detached-spawn admission checks (before
-    //     budget/lane charges so refusal charges nothing).
-    if !child_engine.child_entry_ok() {
-        return CapOutcome::Ready(vec![errno::ENOEXEC]);
-    }
-    let parent_durable = world.engine().is_durable_instrumented();
-    if parent_durable && !child_engine.is_durable_instrumented() {
-        return CapOutcome::Ready(vec![errno::ENOEXEC]);
-    }
-    if parent_durable && !parent_freeze {
-        return CapOutcome::Ready(vec![errno::EPERM]);
-    }
-
-    // 2. Validate window size override and optional `SpawnRec` pre-map geometry.
-    let size_override = if rec.size_log2 == 0 {
-        None
-    } else if (12..=32).contains(&rec.size_log2) {
-        let req_log2 = rec.size_log2 as u8;
-        if let Some(decl) = child_engine.memory_size_log2() {
-            if req_log2 < decl {
-                return CapOutcome::Ready(vec![errno::EINVAL]);
-            }
-        }
-        Some(req_log2)
-    } else {
-        return CapOutcome::Ready(vec![errno::EINVAL]);
-    };
     if let Some(ref reg) = premap_region {
         let Some(child_log2) = size_override.or_else(|| child_engine.memory_size_log2()) else {
-            return CapOutcome::Ready(vec![errno::EINVAL]);
+            return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
         };
         let Some(child_size) = 1u64.checked_shl(u32::from(child_log2)) else {
-            return CapOutcome::Ready(vec![errno::EINVAL]);
+            return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
         };
         let gran = mem.region_page_size();
         let len = reg.len();
@@ -4491,7 +5065,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
                 .checked_add(len)
                 .is_none_or(|end| end > child_size)
         {
-            return CapOutcome::Ready(vec![errno::EINVAL]);
+            return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
         }
     }
 
@@ -4505,13 +5079,27 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
                 world
                     .runtime
                     .record_note(format!("demand-paged compile refused: {e}"));
-                return CapOutcome::Ready(vec![errno::ENOEXEC]);
+                return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Module.errno()]);
             }
         }
     }
 
-    // 3. Mint starter capabilities (`instantiator`, `addrspace`/`memory`, `budget`) and parse
-    //    named grant records from caller's guest memory (16 bytes each).
+    // 7. Enforce D66 parallelism lane ceiling before spawning child (INVARIANTS #3 D66):
+    //    refuse if lanes_cap == 0 or the child budget's requested lane is wider than the spawner's.
+    let spawner_lanes = world.runtime.budgets.lanes_cap(world.domain.budget);
+    let child_req_lanes = world.runtime.budgets.requested_lanes(child_budget);
+    if spawner_lanes == 0
+        || world.runtime.budgets.lanes_cap(child_budget) == 0
+        || (child_req_lanes != u32::MAX
+            && spawner_lanes != u32::MAX
+            && child_req_lanes > spawner_lanes)
+    {
+        return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Lanes.errno()]);
+    }
+    let lane_guard: Option<LaneGuard> = None;
+
+    // 8. Mint starter capabilities (`instantiator`, `addrspace`/`memory`, `budget`) and append
+    //    parsed named grants.
     let child_log2 = size_override.or_else(|| child_engine.memory_size_log2());
     let child_res_bytes = child_log2
         .map(|l| {
@@ -4519,7 +5107,8 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
             1u64.checked_shl(u32::from(r)).unwrap_or(u64::MAX)
         })
         .unwrap_or(u64::MAX);
-    let mut child_grants: Vec<(String, CapEntry)> = Vec::with_capacity(3 + rec.grants_n as usize);
+    let mut child_grants: Vec<(String, CapEntry)> =
+        Vec::with_capacity(3 + parsed_grants.grants.len());
     child_grants.push((
         "instantiator".into(),
         CapEntry {
@@ -4548,105 +5137,11 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         },
     ));
     let starter_handles = (temen_ir::handles::pack(0, 1), temen_ir::handles::pack(1, 1));
-    let mut child_empty_grants: Vec<String> = Vec::new();
-    for i in 0..rec.grants_n {
-        let Some(off) = i
-            .checked_mul(16)
-            .and_then(|d| rec.grants_ptr.checked_add(d))
-        else {
-            return CapOutcome::Ready(vec![errno::EFAULT]);
-        };
-        let mut raw = [0u8; 16];
-        if mem.read_bytes(off, &mut raw).is_err() {
-            return CapOutcome::Ready(vec![errno::EFAULT]);
-        }
-        let name_off = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as u64;
-        let name_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
-        if name_len > MAX_GRANT_NAME {
-            return CapOutcome::Trap(Trap::CapFault);
-        }
-        let g_handle = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-        let mut name_buf = vec![0u8; name_len];
-        if mem.read_bytes(name_off, &mut name_buf).is_err() {
-            return CapOutcome::Ready(vec![errno::EFAULT]);
-        }
-        let Ok(name) = String::from_utf8(name_buf) else {
-            return CapOutcome::Trap(Trap::CapFault);
-        };
-        if let Some(star) = name.find('*') {
-            if g_handle as u32 != GRANT_EMPTY || star + 1 != name.len() {
-                return CapOutcome::Trap(Trap::CapFault);
-            }
-        }
-        if g_handle as u32 == GRANT_EMPTY {
-            child_empty_grants.push(name);
-            continue;
-        }
+    child_grants.extend(parsed_grants.grants);
+    let child_empty_grants = parsed_grants.empty_grants;
+    let child_end_post = parsed_grants.end_post;
 
-        let entry = if (g_handle as u32) & 0xC000_0000 == GRANT_SERVE_LIVE_TAG {
-            let export_idx = (g_handle as u32) & 0x3FFF_FFFF;
-            match make_live_offer_entry(&world.runtime, world, export_idx, Some(name.clone())) {
-                Ok(e) => e,
-                Err(_) => return CapOutcome::Trap(Trap::CapFault),
-            }
-        } else {
-            let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-            match pb.caps.name(g_handle) {
-                Named::Forged => return CapOutcome::Trap(Trap::CapFault),
-                Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
-                Named::Live(slot) => {
-                    let mut cloned = pb.caps.get(slot).unwrap().clone();
-                    match cloned.kind {
-                        CapKind::JitCode { .. } => {
-                            return CapOutcome::Ready(vec![errno::EINVAL]);
-                        }
-                        CapKind::Jit {
-                            ref mut table_idx, ..
-                        } => {
-                            *table_idx = u32::MAX;
-                        }
-                        _ => {}
-                    }
-                    cloned.label = Some(name.clone());
-                    cloned
-                }
-            }
-        };
-        child_grants.push((name, entry));
-    }
-
-    // 4. Validate and read optional spawn args payload (seeded at child's `module_args_base()`).
-    let args_payload: Vec<u8> = if rec.args.1 > 0 {
-        if !temen_ir::spawn_args_fit(rec.args.1) {
-            return CapOutcome::Ready(vec![errno::EINVAL]);
-        }
-        let mut buf = vec![0u8; rec.args.1 as usize];
-        if mem.read_bytes(rec.args.0, &mut buf).is_err() {
-            return CapOutcome::Ready(vec![errno::EFAULT]);
-        }
-        buf
-    } else {
-        Vec::new()
-    };
-
-    // 5. Enforce D66 parallelism lane before spawning concurrent OS-thread child.
-    let is_parallel_child = match &child_engine {
-        Engine::Bytecode(_) => !matches!(world.runtime.mode, RunMode::Cooperative),
-        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        Engine::Cranelift(_) => true,
-    };
-    let lane_guard = if is_parallel_child {
-        match LaneGuard::acquire(&world.runtime.budgets, child_budget) {
-            Some(g) => Some(g),
-            None => return CapOutcome::Ready(vec![errno::EAGAIN]),
-        }
-    } else if world.runtime.budgets.lanes_cap(child_budget) == 0 {
-        return CapOutcome::Ready(vec![errno::EAGAIN]);
-    } else {
-        None
-    };
-
-    // 6. Construct child DomainWorld sharing this Runtime & BudgetTree.
+    // 9. Construct child DomainWorld sharing this Runtime & BudgetTree.
     let join_waitable = world.runtime.alloc_waitable();
     let child_aliases = [("memory".to_string(), "addrspace".to_string())];
     let child_world = match DomainWorld::new_in_runtime_full(
@@ -4745,6 +5240,10 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         }
     };
 
+    // Attach #1936 end post strictly after all fallible setup succeeded so refused spawns never
+    // signal the end post.
+    child_world.set_end_post(child_end_post);
+
     // 8. Launch child domain (cooperative queue or OS thread with D66 LaneGuard).
     spawn_child_domain(world, child_world, lane_guard, starter_handles);
     CapOutcome::Ready(vec![i64::from(child_handle)])
@@ -4795,6 +5294,7 @@ fn invoke_offer_entry(
     entry: &CapEntry,
     mapped_op: u32,
     args: &[i64],
+    nresults: u8,
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
@@ -4881,7 +5381,7 @@ fn invoke_offer_entry(
                     CapOutcome::Ready(vals)
                 }
                 InlineOutcome::Trapped(Trap::OutOfFuel) => CapOutcome::Trap(Trap::OutOfFuel),
-                InlineOutcome::Trapped(_) => CapOutcome::Ready(vec![errno::EPIPE]),
+                InlineOutcome::Trapped(_) => CapOutcome::Ready(vec![errno::EBADF]),
                 InlineOutcome::Parked { .. } => CapOutcome::Ready(vec![errno::EAGAIN]),
             };
             pure_world.finish_domain(ContextExit::Returned(Vec::new()));
@@ -4911,6 +5411,7 @@ fn invoke_offer_entry(
             live,
             mapped_op,
             args,
+            nresults,
             fuel,
             tls,
             parallel,
@@ -4934,7 +5435,7 @@ fn invoke_animated_offer(
     parallel: bool,
 ) -> CapOutcome {
     if provider.poisoned.load(Ordering::Acquire) {
-        return CapOutcome::Ready(vec![errno::EPIPE]);
+        return CapOutcome::Ready(vec![errno::EBADF]);
     }
     let Some(&func_idx) = provider.func_indices.get(mapped_op as usize) else {
         return CapOutcome::Trap(Trap::CapFault);
@@ -5035,10 +5536,10 @@ fn invoke_animated_offer(
         }
         InlineOutcome::Trapped(t) => {
             // Provider trapped (e.g. MemoryFault / DivByZero): poison provider and isolate caller
-            // with `-EPIPE` (Invariant 5 / #3158).
+            // with `CAP_REVOKED` (`-EBADF`, DESIGN.md §2278 / Invariant 5 / #3158).
             provider.poisoned.store(true, Ordering::Release);
             provider.world.finish_domain(ContextExit::Trapped(t));
-            CapOutcome::Ready(vec![errno::EPIPE])
+            CapOutcome::Ready(vec![errno::EBADF])
         }
         InlineOutcome::Parked {
             exec,
@@ -5120,6 +5621,21 @@ fn translate_cap_slots(
     Ok(())
 }
 
+/// Format an errno reply for a failed live-offer call (`CAP_REVOKED`, `-EAGAIN`, etc.).
+/// Traps `CapFault` when the op's first result is missing or not an integer (`ValType::I32`/`I64`),
+/// matching `temen-interp` (`a_failed_call_without_an_integer_first_result_traps`).
+fn live_offer_err(op_sig: Option<&FuncType>, nresults: u8, err: i64) -> CapOutcome {
+    let first_is_int = op_sig
+        .and_then(|ft| ft.results.first().copied())
+        .is_some_and(|t| matches!(t, temen_ir::ValType::I32 | temen_ir::ValType::I64));
+    if nresults == 0 || !first_is_int {
+        return CapOutcome::Trap(Trap::CapFault);
+    }
+    let mut vals = vec![0i64; usize::from(nresults)];
+    vals[0] = err;
+    CapOutcome::Ready(vals)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invoke_live_offer(
     caller_world: &Arc<DomainWorld>,
@@ -5129,6 +5645,7 @@ fn invoke_live_offer(
     live: &Arc<LiveOffer>,
     mapped_op: u32,
     args: &[i64],
+    nresults: u8,
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
@@ -5137,6 +5654,11 @@ fn invoke_live_offer(
         return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
     };
     let op_sig = live.ops.get(mapped_op as usize).map(|(_, ft)| ft);
+    if let Some(ft) = op_sig {
+        if args.len() != ft.params.len() || usize::from(nresults) != ft.results.len() {
+            return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
+        }
+    }
 
     // Held domain target (`RunConfig::held = true`, `#2695`): run the handler directly on the
     // caller's thread through the target's shared `HeldGate`, supporting both child-to-parent
@@ -5183,7 +5705,7 @@ fn invoke_live_offer(
                     if is_self {
                         CapOutcome::Trap(Trap::Killed)
                     } else {
-                        CapOutcome::Ready(vec![errno::EBADF])
+                        live_offer_err(op_sig, nresults, errno::EBADF)
                     }
                 }
                 crate::cranelift::HeldGuestOutcome::CallerUnwind => CapOutcome::Trap(Trap::Killed),
@@ -5191,10 +5713,11 @@ fn invoke_live_offer(
         ));
     }
 
-    // Re-entrant self-call (#2742 / #2842 / #2804): target is our own domain -> execute
-    // synchronously inline on its own durable shadow slot (returning `-EAGAIN` if the bounded
-    // `ShadowArena` slot pool is exhausted) rather than deadlocking or aliasing slot 0!
-    if live.target.domain.id == caller_world.domain.id {
+    // Re-entrant self-call via `export.handle` (`inline_self == true`): execute synchronously
+    // inline on its own durable shadow slot. Explicit `child_offer` / `GRANT_SERVE_LIVE_TAG`
+    // offers (`inline_self == false`) route through `live.target.serve.enqueue` so a single-vCPU
+    // self-call deadlocks and a handler calling its own domain is served by its serve loop (#2742).
+    if live.inline_self && live.target.domain.id == caller_world.domain.id {
         let durable_slot = match caller_world.alloc_and_init_shadow_slot() {
             Ok(s) => s,
             Err(e) => {
@@ -5306,7 +5829,9 @@ fn invoke_live_offer(
                     (reply_w, slot)
                 }
                 Err(e) => {
-                    return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![e])));
+                    return DispatchOutcome::Result(CapResult::Kernel(live_offer_err(
+                        op_sig, nresults, e,
+                    )));
                 }
             }
         }
@@ -5334,11 +5859,13 @@ fn invoke_live_offer(
                 DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vals)))
             }
             SvcReply::Err(e) => {
-                DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![e])))
+                DispatchOutcome::Result(CapResult::Kernel(live_offer_err(op_sig, nresults, e)))
             }
-            SvcReply::Trapped(_) => {
-                DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![errno::EPIPE])))
-            }
+            SvcReply::Trapped(_) => DispatchOutcome::Result(CapResult::Kernel(live_offer_err(
+                op_sig,
+                nresults,
+                errno::EBADF,
+            ))),
             SvcReply::CloneCaller {
                 server,
                 twin_domain,
@@ -6195,12 +6722,12 @@ pub(crate) fn execute_fork_cranelift(
     let carrier_guard = parent.enter_spawned_carrier();
     let jh = std::thread::spawn(move || {
         let _carrier = carrier_guard;
-        let _lane = lane_guard;
         let _ = crate::cranelift::run_cranelift_entry_with_tls(
             &child_world,
             entry_func,
             &child_args,
             parent_tls,
+            Some(lane_guard),
         );
     });
     parent
