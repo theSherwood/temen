@@ -1222,9 +1222,6 @@ impl KernelBridge for CraneliftBridge {
                     return Ok(BridgeCapOutcome::Ready);
                 }
                 CapResult::Kernel(CapOutcome::Trap(t)) => {
-                    if let Trap::Exit(code) = t {
-                        self.world.ctl.end(ContextExit::Exited(code));
-                    }
                     return Err(t);
                 }
                 CapResult::Kernel(CapOutcome::Park {
