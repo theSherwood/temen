@@ -2312,153 +2312,17 @@ impl JitSession {
         watermark: usize,
         mut host: Host,
     ) -> Result<JitSession, temen_jit::JitError> {
-        use std::collections::{BTreeMap, HashMap};
-        use temen_interp::{DurableBinding, NonDurableKind, StreamRole};
-        use temen_ir::cap_id;
-        use temen_runtime::{
-            compile_cranelift, BlockingState, CapHandler, CapRouter, DomainSession, GrantKind,
-            ImportSlotRule, InitialGrant, JitGrantConfig, RunConfig as RuntimeConfig, RunMode,
-            StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDERR, STD_HANDLE_STDIN,
-            STD_HANDLE_STDOUT,
-        };
-
-        let mut names_by_slot: HashMap<u32, Vec<String>> = HashMap::new();
-        for (name, handle) in host.cap_names() {
-            let slot = temen_ir::handles::slot_of(*handle) as u32;
-            names_by_slot.entry(slot).or_default().push(name.clone());
-        }
-
-        let mut grants_by_slot: BTreeMap<u32, GrantKind> = BTreeMap::new();
-        let drained = host.drain_non_durable();
-        for nd in drained {
-            let kind = match nd.kind {
-                NonDurableKind::Blocking => {
-                    GrantKind::Blocking(BlockingState::new(std::time::Duration::ZERO))
-                }
-                NonDurableKind::ModuleLoader => GrantKind::ModuleLoader,
-                _ => {
-                    return Err(temen_jit::JitError::Unsupported(
-                        "non-durable handle in JitSession",
-                    ));
-                }
-            };
-            grants_by_slot.insert(nd.slot, kind);
-        }
-        let handles = host
-            .capture_durable_handles()
-            .map_err(|_| temen_jit::JitError::Unsupported("non-durable handle in JitSession"))?;
-        for dh in &handles {
-            let kind = match &dh.binding {
-                DurableBinding::Stream {
-                    role: StreamRole::In,
-                    ..
-                } => GrantKind::Host {
-                    type_id: cap_id::STREAM,
-                    inner_handle: STD_HANDLE_STDIN,
-                },
-                DurableBinding::Stream {
-                    role: StreamRole::Out,
-                    ..
-                } => GrantKind::Host {
-                    type_id: cap_id::STREAM,
-                    inner_handle: STD_HANDLE_STDOUT,
-                },
-                DurableBinding::Stream {
-                    role: StreamRole::Err,
-                    ..
-                } => GrantKind::Host {
-                    type_id: cap_id::STREAM,
-                    inner_handle: STD_HANDLE_STDERR,
-                },
-                DurableBinding::Exit => GrantKind::Host {
-                    type_id: cap_id::EXIT,
-                    inner_handle: STD_HANDLE_EXIT,
-                },
-                DurableBinding::Clock => GrantKind::Host {
-                    type_id: cap_id::CLOCK,
-                    inner_handle: STD_HANDLE_CLOCK,
-                },
-                DurableBinding::AddressSpace { base, size } => GrantKind::AddressSpace {
-                    base: *base,
-                    size: *size,
-                },
-                DurableBinding::Instantiator => GrantKind::Instantiator,
-                DurableBinding::FreezeAuthority => GrantKind::FreezeAuthority,
-                DurableBinding::JitTable { .. } => {
-                    GrantKind::Jit(JitGrantConfig::new(table_reserve_log2))
-                }
-                DurableBinding::Budget { .. } => GrantKind::Budget(temen_kernel::BudgetId::ROOT),
-                _ => {
-                    return Err(temen_jit::JitError::Unsupported(
-                        "unsupported handle kind in JitSession",
-                    ));
-                }
-            };
-            grants_by_slot.insert(dh.slot, kind);
-        }
-
-        let std_pb = StdPowerbox::new(host.stdin.clone());
-        let mut router = CapRouter::new();
-        let std_handler: Arc<dyn CapHandler> = Arc::clone(&std_pb) as Arc<dyn CapHandler>;
-        router.route_type(cap_id::STREAM, Arc::clone(&std_handler));
-        router.route_type(cap_id::EXIT, Arc::clone(&std_handler));
-        router.route_type(cap_id::CLOCK, std_handler);
-
-        let mut cfg = RuntimeConfig {
-            limits: temen_kernel::Limits {
-                fuel: temen_interp::DEFAULT_FUEL,
-                ..temen_kernel::Limits::default()
-            },
-            mode: RunMode::Parallel,
-            caps: Arc::new(router),
-            reserved_size_log2: Some(reserved_log2),
-            ..RuntimeConfig::default()
-        };
-
-        let mut primary_name_by_slot: HashMap<u32, String> = HashMap::new();
-        for (slot, kind) in grants_by_slot {
-            let mut slot_names = names_by_slot.remove(&slot).unwrap_or_default();
-            let primary = if slot_names.is_empty() {
-                format!("__jit_slot_{slot}")
-            } else {
-                slot_names.remove(0)
-            };
-            for alias in slot_names {
-                cfg.grant_aliases.push((alias, primary.clone()));
-            }
-            primary_name_by_slot.insert(slot, primary.clone());
-            cfg.initial_grants.push(InitialGrant {
-                name: primary,
-                kind,
-            });
-        }
-
-        if !base.imports.is_empty() {
-            let mut rules = Vec::with_capacity(base.imports.len());
-            let mut any_rule = false;
-            for i in 0..base.imports.len() {
-                let rule = host.import_binding(i as u32).and_then(|b| {
-                    if !b.bound {
-                        return None;
-                    }
-                    let slot = temen_ir::handles::slot_of(b.handle) as u32;
-                    let grant_name = primary_name_by_slot.get(&slot)?.clone();
-                    any_rule = true;
-                    Some(ImportSlotRule::NamedOp {
-                        grant_name,
-                        op: b.op,
-                    })
-                });
-                rules.push(rule);
-            }
-            if any_rule {
-                cfg.import_slot_rules = rules;
-            }
-        }
-
-        let engine = compile_cranelift(base)
+        let (cfg, std_pb) = crate::runtime_bridge::translate_host_to_runtime(
+            base,
+            reserved_log2,
+            table_reserve_log2,
+            temen_interp::DEFAULT_FUEL,
+            false,
+            &mut host,
+        )?;
+        let engine = temen_runtime::compile_cranelift(base)
             .map_err(|e| temen_jit::JitError::Backend(format!("temen-runtime compile: {e}")))?;
-        let session = DomainSession::new(engine, cfg)
+        let session = temen_runtime::DomainSession::new(engine, cfg)
             .map_err(|t| temen_jit::JitError::Backend(format!("DomainSession::new: {t:?}")))?;
         crate::runtime_bridge::note_cutover();
         let window = session.read_window(0, SESSION_SNAP);
@@ -3672,12 +3536,6 @@ unsafe fn live_call(
         // Not a JIT run's shared cell (e.g. an interp-tier callee reached from a JIT run): no
         // serve loop here can ever answer, so keep the pre-5c.1 probeable answer.
         return Some(Reply::Failed(EINVAL));
-    }
-    // #2695 step 2 — a domain the JIT holds takes its calls as activations on their callers'
-    // threads, once it rests.
-    if guard.held_for_engine() {
-        drop(guard);
-        return held::held_call(caller, callee, export, op, args, params, vm);
     }
     // A guest fiber's call takes the queue: it parks the fiber at least once, as the oracle's
     // register-then-recheck does (#1952), and a handoff would answer it before it could.

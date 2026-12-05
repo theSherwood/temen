@@ -31944,6 +31944,27 @@ impl Host {
         )
     }
 
+    /// Take every live synchronous `ProcHandler::Sync` entry by `(slot, HostProc)` so a bridge
+    /// onto `temen-runtime` can mount them behind a `CapHandler` before `drain_non_durable`.
+    pub fn take_sync_host_procs(&mut self) -> Vec<(u32, HostProc)> {
+        let mut out = Vec::new();
+        for slot in 0..self.table.len() {
+            if let Some(Binding::HostProc(idx)) = self.table[slot].entry {
+                if let Some(entry) = self.host_procs.get_mut(idx as usize) {
+                    let placeholder =
+                        ProcHandler::Sync(Box::new(|_, _, _, _, _| Err(Trap::CapFault)));
+                    if matches!(entry.handler, ProcHandler::Sync(_)) {
+                        let prev = std::mem::replace(&mut entry.handler, placeholder);
+                        if let ProcHandler::Sync(f) = prev {
+                            out.push((slot as u32, f));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// #1954 — whether `handle` names a declared host-completed cap ([`ProcHandler::HostAnswered`]),
     /// whose calls the embedder finishes: one parks without the caller's frames ([`OpParks::OnHost`]).
     pub fn parks_on_host(&self, handle: i32) -> bool {

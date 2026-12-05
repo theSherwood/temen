@@ -6,8 +6,10 @@
 //! Carrier-owned fuel metering (Decision 30), and domain-wide termination (Invariant 6).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
@@ -264,6 +266,96 @@ impl DomainImage {
     }
 }
 
+/// Shared `Single` activation gate for a held domain (`#2695`, `RunConfig::held = true`).
+///
+/// External [`DomainSession::call_held`] callers and internal child `CapKind::LiveOffer` callers
+/// synchronize on this one gate so activations run one at a time until an activation parks or
+/// returns, releasing `busy` across parks and waking cleanly on domain end.
+pub(crate) struct HeldGate {
+    /// Set `true` once the held domain's entry function returns cleanly.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) rested: AtomicBool,
+    /// `OfferPolicy::Single` admission flag (`false` = idle / parked, `true` = running).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) busy: Arc<AtomicBool>,
+    /// Condition variable notified whenever `rested` becomes `true`, `busy` becomes `false`,
+    /// `active_calls` reaches 0, or the held domain (or a calling child domain) ends.
+    wait_lock: Mutex<()>,
+    wait_cv: Condvar,
+    /// Count of in-flight (running or parked) held activations.
+    pub(crate) active_calls: AtomicUsize,
+    /// The main thread's `vcpu.tls` word captured when the held domain's entry returned.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) root_tls: AtomicI64,
+}
+
+impl HeldGate {
+    pub(crate) fn new() -> HeldGate {
+        HeldGate {
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            rested: AtomicBool::new(false),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            busy: Arc::new(AtomicBool::new(false)),
+            wait_lock: Mutex::new(()),
+            wait_cv: Condvar::new(),
+            active_calls: AtomicUsize::new(0),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            root_tls: AtomicI64::new(0),
+        }
+    }
+
+    pub(crate) fn notify_all(&self) {
+        let _g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_cv.notify_all();
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn mark_rested(&self, tls: i64) {
+        self.root_tls.store(tls, Ordering::Release);
+        let _g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.rested.store(true, Ordering::Release);
+        self.wait_cv.notify_all();
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn release_busy(&self) {
+        let _g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.busy.store(false, Ordering::Release);
+        self.wait_cv.notify_all();
+    }
+
+    /// Block until this held domain is rested and `busy` transitions `false -> true`, or return
+    /// `false` if `world` (or `caller`, if present) has already ended.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn acquire_busy(&self, world: &DomainWorld, caller: Option<&DomainWorld>) -> bool {
+        let mut g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if world.domain.terminal_exit().is_some()
+                || caller.is_some_and(|c| c.domain.terminal_exit().is_some())
+            {
+                return false;
+            }
+            if self.rested.load(Ordering::Acquire)
+                && self
+                    .busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return true;
+            }
+            g = self.wait_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Wait until all in-flight held activations have unwound after domain end.
+    pub(crate) fn wait_for_zero_active(&self) {
+        let mut g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.active_calls.load(Ordering::Acquire) > 0 {
+            g = self.wait_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// Live runtime state of one domain (shared across all Carriers executing contexts in it).
 pub struct DomainWorld {
     pub runtime: Arc<Runtime>,
@@ -330,6 +422,11 @@ pub struct DomainWorld {
     /// (serialized with `AddressSpace` `map`/`unmap`/`protect` ops).
     pub(crate) grown_mem_bytes: Mutex<u64>,
     pub(crate) os_threads: Mutex<Vec<crate::parallel::CarrierJoinHandle>>,
+    /// Present when this domain is **held** (`RunConfig::held = true`, `#2695`).
+    pub(crate) held: Option<Arc<HeldGate>>,
+    /// Held targets this domain currently has an in-flight call into, so killing this domain wakes
+    /// its parked calls inside those held parents cleanly.
+    pub(crate) active_held_targets: Mutex<Vec<(temen_kernel::DomainId, ContextId, Arc<HeldGate>)>>,
 }
 
 /// Pre-validate that `engine`'s manifest imports are satisfied by `cfg`'s `initial_grants`,
@@ -374,7 +471,8 @@ pub fn probe_module_imports(m: &temen_ir::Module, cfg: &RunConfig) -> Vec<bool> 
 impl DomainWorld {
     /// Instantiate a fresh root [`DomainWorld`] for `engine` under `cfg`.
     pub fn new(engine: Engine, cfg: RunConfig) -> Result<Arc<DomainWorld>, Trap> {
-        let runtime = Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake);
+        let runtime =
+            Runtime::new_with_external_wake(cfg.limits, cfg.mode, cfg.external_wake || cfg.held);
         if let Some(f) = cfg.child_window.clone() {
             runtime.set_child_window(f);
         }
@@ -434,6 +532,7 @@ impl DomainWorld {
             &grant_aliases,
             &import_slot_rules,
             &[],
+            cfg.held,
         )?;
         if let Some(mem) = world.guest_mem_arc() {
             if let Some(bytes) = init_mem {
@@ -598,6 +697,7 @@ impl DomainWorld {
             grant_aliases,
             import_slot_rules,
             empty_grants,
+            false,
         )
     }
 
@@ -621,6 +721,7 @@ impl DomainWorld {
         grant_aliases: &[(String, String)],
         import_slot_rules: &[Option<crate::ImportSlotRule>],
         empty_grants: &[String],
+        held: bool,
     ) -> Result<Arc<DomainWorld>, Trap> {
         let metered = runtime
             .budgets
@@ -834,6 +935,8 @@ impl DomainWorld {
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
             os_threads: Mutex::new(Vec::new()),
+            held: held.then(|| Arc::new(HeldGate::new())),
+            active_held_targets: Mutex::new(Vec::new()),
         });
         world.runtime.register_world(&world);
         world.init_durable_window();
@@ -924,6 +1027,8 @@ impl DomainWorld {
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
             os_threads: Mutex::new(Vec::new()),
+            held: None,
+            active_held_targets: Mutex::new(Vec::new()),
         });
         world.runtime.register_world(&world);
         if let (Some(shadow), Some(mem)) = (world.domain.shadow_arena(), world.guest_mem_arc()) {
@@ -1778,6 +1883,19 @@ impl DomainWorld {
     /// refunded budgets (`#3223`).
     pub(crate) fn finish_domain(&self, exit: ContextExit) {
         self.ctl.end(exit);
+        if let Some(ref held) = self.held {
+            held.notify_all();
+        }
+        let held_targets: Vec<(temen_kernel::DomainId, ContextId, Arc<HeldGate>)> = self
+            .active_held_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for (parent_dom, ctx, gate) in held_targets {
+            self.waits
+                .wake_context(parent_dom, ctx, WakeReason::Revoked);
+            gate.notify_all();
+        }
         self.serve.close(&self.waits);
         self.runtime
             .unregister_wait_check(WaitKey::Object(self.serve.inbox_waitable()));
@@ -6801,7 +6919,7 @@ pub struct DomainSession {
     mode: RunMode,
     #[cfg(not(target_family = "wasm"))]
     deadline: Option<Duration>,
-    closed: bool,
+    closed: AtomicBool,
 }
 
 impl DomainSession {
@@ -6816,13 +6934,13 @@ impl DomainSession {
             mode,
             #[cfg(not(target_family = "wasm"))]
             deadline,
-            closed: false,
+            closed: AtomicBool::new(false),
         })
     }
 
     /// Invoke function `func_idx` with `args` against this session's live [`DomainWorld`].
     pub fn call_func(&mut self, func_idx: u32, args: &[i64]) -> RunOutput {
-        if self.closed || self.world.domain.terminal_exit().is_some() {
+        if self.closed.load(Ordering::Acquire) || self.world.domain.terminal_exit().is_some() {
             let exit = self
                 .world
                 .domain
@@ -6911,7 +7029,7 @@ impl DomainSession {
         };
 
         if exit.is_domain_terminal() {
-            self.closed = true;
+            self.closed.store(true, Ordering::Release);
             self.world.runtime.shutdown_all_domains();
             self.world.join_all_os_threads();
             self.world.clear_fibers();
@@ -7081,11 +7199,93 @@ impl DomainSession {
         out
     }
 
-    fn close_with(&mut self, exit: ContextExit) {
-        if !self.closed {
-            self.closed = true;
+    /// Run the entry function of a **held** domain (`RunConfig::held = true`). Once `entry_func`
+    /// returns cleanly, the domain transitions to resting (releasing any waiting child live-offer
+    /// calls) and stays alive for concurrent [`Self::call_held`] activations until
+    /// [`Self::finish_held`] or a terminal trap/exit.
+    pub fn start_held(&mut self, entry_func: u32, args: &[i64]) -> Result<Vec<i64>, Trap> {
+        let out = self.call_func(entry_func, args);
+        match out.exit {
+            ContextExit::Returned(vals) => Ok(vals),
+            ContextExit::Trapped(t) => Err(t),
+            ContextExit::Exited(code) => Err(Trap::Exit(code)),
+        }
+    }
+
+    /// Invoke `(export_idx, op)` on this resting **held** domain on the calling thread, burning
+    /// caller-lent `fuel` (`u64::MAX` = unlimited) and serializing through the domain's shared
+    /// `Single` activation gate (which releases across parks).
+    pub fn call_held(
+        &self,
+        export_idx: u32,
+        op: u32,
+        args: &[i64],
+        fuel: &mut u64,
+    ) -> crate::HeldCallOutcome {
+        if self.is_held_closed() {
+            return crate::HeldCallOutcome::Failed(temen_ir::errno::EBADF);
+        }
+        let lookup = {
+            let eng = self.world.engine();
+            eng.impl_exports().get(export_idx as usize).and_then(|imp| {
+                let func_idx = *imp.ops.get(op as usize)?;
+                let ops = eng.interface_named_ops(imp.interface)?;
+                let expected_arity = ops.get(op as usize)?.1.params.len();
+                Some((func_idx, expected_arity))
+            })
+        };
+        let Some((func_idx, expected_arity)) = lookup else {
+            return crate::HeldCallOutcome::Failed(if self.is_held_closed() {
+                temen_ir::errno::EBADF
+            } else {
+                temen_ir::errno::EINVAL
+            });
+        };
+        if args.len() != expected_arity {
+            return crate::HeldCallOutcome::Failed(temen_ir::errno::EINVAL);
+        }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if matches!(self.world.engine(), Engine::Cranelift(_)) {
+            return crate::cranelift::run_cranelift_held_activation(
+                &self.world,
+                func_idx,
+                args,
+                fuel,
+            );
+        }
+        #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+        let _ = (func_idx, fuel);
+        crate::HeldCallOutcome::Failed(temen_ir::errno::EINVAL)
+    }
+
+    /// Whether this held domain has ended (explicitly finished, or ended by a trap/exit).
+    pub fn is_held_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.world.domain.terminal_exit().is_some()
+    }
+
+    /// End this held domain, wake and drain all in-flight activations, tear down background
+    /// threads and child domains, and return the terminal `Option<Trap>` (`None` if ended cleanly).
+    pub fn finish_held(&self) -> Option<Trap> {
+        let already = self.world.domain.terminal_exit();
+        self.close_with(
+            already
+                .clone()
+                .unwrap_or_else(|| ContextExit::Returned(Vec::new())),
+        );
+        match self.world.domain.terminal_exit().or(already) {
+            Some(ContextExit::Trapped(t)) => Some(t),
+            Some(ContextExit::Exited(code)) => Some(Trap::Exit(code)),
+            _ => None,
+        }
+    }
+
+    fn close_with(&self, exit: ContextExit) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
             self.world.finish_domain(exit);
             self.world.runtime.shutdown_all_domains();
+            if let Some(ref held) = self.world.held {
+                held.wait_for_zero_active();
+            }
             self.world.join_all_os_threads();
             self.world.clear_fibers();
             self.world.runtime.join_process_threads();

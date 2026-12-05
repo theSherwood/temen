@@ -4113,8 +4113,8 @@ block 0 () {
         assert_eq!(o, JitOutcome::Trapped(temen_jit::TrapKind::CapFault));
         assert_eq!(
             cm.last_trap_fiber(),
-            Some(-1),
-            "the control: the held call left its capture on this thread (#3124)"
+            None,
+            "#3191 Stage 3b-8: held domains run on temen-runtime and leave no legacy thread-local trap capture"
         );
         trap_a_held_call();
         let end = kernel_end(&bare);

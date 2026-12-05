@@ -5060,6 +5060,59 @@ fn invoke_live_offer(
     };
     let op_sig = live.ops.get(mapped_op as usize).map(|(_, ft)| ft);
 
+    // Held domain target (`RunConfig::held = true`, `#2695`): run the handler directly on the
+    // caller's thread through the target's shared `HeldGate`, supporting both child-to-parent
+    // calls (waiting for `rested` + `Single` gate) and nested re-entrant self-calls.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    if live.target.held.is_some() && matches!(live.target.engine(), Engine::Cranelift(_)) {
+        let mut call_args = args.to_vec();
+        let is_self = live.target.domain.id == caller_world.domain.id;
+        if !is_self {
+            if let Some(ft) = op_sig {
+                if let Err(t) =
+                    translate_cap_slots(caller_world, &live.target, &ft.params, &mut call_args)
+                {
+                    return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(t)));
+                }
+            }
+        }
+        return DispatchOutcome::Result(CapResult::Kernel(
+            match crate::cranelift::run_cranelift_held_from_guest(
+                &live.target,
+                caller_world,
+                func_idx,
+                &call_args,
+                fuel,
+            ) {
+                crate::cranelift::HeldGuestOutcome::Returned(mut vals) => {
+                    if !is_self {
+                        if let Some(ft) = op_sig {
+                            if let Err(t) = translate_cap_slots(
+                                &live.target,
+                                caller_world,
+                                &ft.results,
+                                &mut vals,
+                            ) {
+                                return DispatchOutcome::Result(CapResult::Kernel(
+                                    CapOutcome::Trap(t),
+                                ));
+                            }
+                        }
+                    }
+                    CapOutcome::Ready(vals)
+                }
+                crate::cranelift::HeldGuestOutcome::TargetEnded => {
+                    if is_self {
+                        CapOutcome::Trap(Trap::Killed)
+                    } else {
+                        CapOutcome::Ready(vec![errno::EBADF])
+                    }
+                }
+                crate::cranelift::HeldGuestOutcome::CallerUnwind => CapOutcome::Trap(Trap::Killed),
+            },
+        ));
+    }
+
     // Re-entrant self-call (#2742 / #2842 / #2804): target is our own domain -> execute
     // synchronously inline on its own durable shadow slot (returning `-EAGAIN` if the bounded
     // `ShadowArena` slot pool is exhausted) rather than deadlocking or aliasing slot 0!
