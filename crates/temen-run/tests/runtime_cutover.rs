@@ -1647,3 +1647,73 @@ block 0 (a: i64, b: i64) {
         "jit_kernel::run_fresh must execute natively on temen-runtime"
     );
 }
+
+/// Stage 3b-8 (`#3191`): `temen_run::hold(Executor::Jit, ...)` executes natively on
+/// `temen-runtime::DomainSession` (`Engine::Cranelift`) with shared `HeldGate` serialization,
+/// caller-lent fuel, `root_tls`, and clean teardown.
+#[test]
+fn stage3b8_held_domain_executes_on_temen_runtime() {
+    let m = Arc::new(
+        parse_module(
+            r#"
+memory 16
+type 0 func (i64) -> (i64)
+type 1 func () -> (i64)
+type 2 interface { add: 0, tls: 1 }
+export 0 interface "svc" 2 { add: 1, tls: 2 }
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 16384
+  v10 = i64.const 10
+  i64.store vp v10
+  vt = i64.const 9876
+  vcpu.tls.set vt
+  v1 = i64.const 1
+  return v1
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  vp = i64.const 16384
+  vcur = i64.load vp
+  vnext = i64.add vcur x
+  i64.store vp vnext
+  return vnext
+}
+}
+func () -> (i64) {
+block 0 () {
+  vt = vcpu.tls.get
+  return vt
+}
+}
+"#,
+        )
+        .expect("parse held module"),
+    );
+    let mut host = temen_interp::Host::new();
+    host.set_self_module(&m);
+    let cut_before = runtime_cutover_count();
+    let (d, init_vals) = temen_run::hold(temen_interp::Executor::Jit, m, 0, &[], u64::MAX, host)
+        .map_err(|(t, _)| t)
+        .expect("hold");
+    assert_eq!(d.executor(), temen_interp::Executor::Jit);
+    assert_eq!(init_vals, vec![Value::I64(1)]);
+    assert!(
+        runtime_cutover_count() > cut_before,
+        "temen_run::hold(Executor::Jit) must execute natively on temen-runtime"
+    );
+
+    let mut fuel = 10_000u64;
+    assert_eq!(
+        d.call(0, 0, &[32], &mut fuel),
+        temen_interp::Reply::Results(vec![42])
+    );
+    assert_eq!(fuel, 10_000, "activation entry prologue is free (#3138)");
+    assert_eq!(
+        d.call(0, 1, &[], &mut fuel),
+        temen_interp::Reply::Results(vec![9876])
+    );
+    let (_host, trap) = d.end();
+    assert_eq!(trap, None);
+}

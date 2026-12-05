@@ -489,6 +489,19 @@ pub struct RunConfig {
     /// Optional explicit worker count reported by `self.parallelism` (`CAP_SELF` op 19) in
     /// [`RunMode::Parallel`] (overrides `std::thread::available_parallelism` on wasm32 + atomics).
     pub workers: Option<usize>,
+    /// When `true`, this domain is **held** (`#2695`): after its entry returns, it rests with a
+    /// shared `Single` activation gate serving both external [`DomainSession::call_held`] calls and
+    /// internal `CapKind::LiveOffer` calls on the caller's thread until explicitly finished.
+    pub held: bool,
+}
+
+/// Reply from a held-domain activation ([`DomainSession::call_held`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldCallOutcome {
+    /// Handler returned normally with these result words.
+    Results(Vec<i64>),
+    /// Call failed with a negative errno (`-EINVAL`, `-EBADF`/`CAP_REVOKED`, `-EAGAIN`).
+    Failed(i64),
 }
 
 /// Optional personality hook that instruments an un-instrumented `Module` for Cranelift `fork()`
@@ -530,6 +543,7 @@ impl Default for RunConfig {
             parallel_tier: None,
             run_door: None,
             workers: None,
+            held: false,
         }
     }
 }

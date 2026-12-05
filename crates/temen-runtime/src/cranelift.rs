@@ -5,7 +5,7 @@
 //! `DomainControl`, `ThreadTable`, `FiberRecord`, and `CapHandler` with `Engine::Bytecode`
 //! (Invariant 15).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -22,8 +22,8 @@ use temen_kernel::{
 };
 
 use crate::driver::{
-    wake_to_futex_status, Deadline, DomainWorld, FiberParkInfo, FiberRecord, LiveDurableThread,
-    ThreadJoinLookup,
+    wake_to_futex_status, Deadline, DomainWorld, FiberParkInfo, FiberRecord, HeldGate,
+    LiveDurableThread, ThreadJoinLookup,
 };
 use crate::powerbox::{
     dispatch_cap_call, execute_fork_cranelift, execute_replace_image, execute_spawn_process,
@@ -39,6 +39,59 @@ struct CarrierFrame {
 
 std::thread_local! {
     static CARRIER: RefCell<Option<CarrierFrame>> = const { RefCell::new(None) };
+    /// `true` while executing an external held-domain activation with a finite caller-lent fuel
+    /// budget: fuel refills must trap `OutOfFuel` rather than drawing from `DomainWorld.budgets`,
+    /// and Carrier parks must preserve `fuel.remaining` untouched.
+    static EXTERNAL_FUEL_LOAN: Cell<bool> = const { Cell::new(false) };
+    /// Held domains whose `HeldGate::busy` is currently owned by an enclosing activation on this
+    /// OS thread, distinguishing re-entrant self-calls from background-thread self-calls.
+    static ACTIVE_HELD_DOMAINS: RefCell<Vec<temen_kernel::DomainId>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn is_external_fuel_loan() -> bool {
+    EXTERNAL_FUEL_LOAN.with(Cell::get)
+}
+
+#[inline]
+fn is_in_held_activation(dom: temen_kernel::DomainId) -> bool {
+    ACTIVE_HELD_DOMAINS.with(|v| v.borrow().contains(&dom))
+}
+
+struct ActiveHeldDomainGuard;
+
+impl ActiveHeldDomainGuard {
+    fn enter(dom: temen_kernel::DomainId) -> Self {
+        ACTIVE_HELD_DOMAINS.with(|v| v.borrow_mut().push(dom));
+        Self
+    }
+}
+
+impl Drop for ActiveHeldDomainGuard {
+    fn drop(&mut self) {
+        ACTIVE_HELD_DOMAINS.with(|v| {
+            let _ = v.borrow_mut().pop();
+        });
+    }
+}
+
+struct ExternalFuelLoanGuard(bool);
+
+impl ExternalFuelLoanGuard {
+    fn enter(active: bool) -> Self {
+        let prev = EXTERNAL_FUEL_LOAN.with(|c| {
+            let old = c.get();
+            c.set(active);
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for ExternalFuelLoanGuard {
+    fn drop(&mut self) {
+        EXTERNAL_FUEL_LOAN.with(|c| c.set(self.0));
+    }
 }
 
 fn current_carrier_id() -> CarrierId {
@@ -130,6 +183,11 @@ struct CraneliftBridge {
     /// Present when running inside an `OfferPolicy::Single` animated offer: released across
     /// blocking/fiber parks (`OfferParked`) and re-acquired before resuming provider code.
     single_busy: Option<Arc<AtomicBool>>,
+    /// Present when running inside a **held** domain activation (`#2695`): released across
+    /// Carrier-level blocking parks so other activations can enter, and re-acquired on wake.
+    held_gate: Option<Arc<HeldGate>>,
+    /// Tracks whether this activation currently holds `held_gate.busy`.
+    owns_held_busy: Arc<AtomicBool>,
 }
 
 impl CraneliftBridge {
@@ -139,6 +197,8 @@ impl CraneliftBridge {
             world,
             fuel_world,
             single_busy: None,
+            held_gate: None,
+            owns_held_busy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -177,6 +237,12 @@ impl CraneliftBridge {
         self.terminal_trap(fallback)
     }
 
+    #[inline]
+    fn caller_ended(&self) -> bool {
+        self.fuel_world.domain.id != self.world.domain.id
+            && self.fuel_world.domain.terminal_exit().is_some()
+    }
+
     fn release_single_for_park(&self) {
         if let Some(ref busy) = self.single_busy {
             busy.store(false, Ordering::Release);
@@ -194,13 +260,47 @@ impl CraneliftBridge {
         }
     }
 
+    fn release_carrier_gate_for_park(&self) {
+        if let Some(ref gate) = self.held_gate {
+            if self.owns_held_busy.swap(false, Ordering::AcqRel) {
+                gate.release_busy();
+            }
+        } else {
+            self.release_single_for_park();
+        }
+    }
+
+    fn reacquire_carrier_gate_after_park(&self) -> bool {
+        if let Some(ref gate) = self.held_gate {
+            let caller = (self.fuel_world.domain.id != self.world.domain.id)
+                .then_some(self.fuel_world.as_ref());
+            if gate.acquire_busy(&self.world, caller) {
+                self.owns_held_busy.store(true, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        } else {
+            self.reacquire_single_after_park();
+            true
+        }
+    }
+
     /// Park the Carrier on `Domain::pause_cv` (zero busy-spin) while `PollFlags::PAUSED` is set,
     /// refunding Carrier fuel while stopped and redrawing on resume.
     fn wait_pause_gate(&self, fuel: &mut FuelCell) -> Result<(), Trap> {
-        self.fuel_world.refund_fuel(fuel);
-        self.release_single_for_park();
+        if !is_external_fuel_loan() {
+            self.fuel_world.refund_fuel(fuel);
+        }
+        self.release_carrier_gate_for_park();
         let resumed = self.world.domain.wait_while_paused();
-        self.reacquire_single_after_park();
+        if !self.reacquire_carrier_gate_after_park() {
+            return Err(if self.caller_ended() {
+                Trap::Killed
+            } else {
+                self.terminal_fallback()
+            });
+        }
         if !resumed {
             return Err(self.terminal_fallback());
         }
@@ -209,7 +309,9 @@ impl CraneliftBridge {
         }
         // Redraw fuel opportunistically on resume; if exhausted (`fuel.remaining == 0`), the next
         // IR-anchored safepoint triggers `on_fuel_refill` -> `Trap::OutOfFuel` (Invariant #9).
-        let _ = self.fuel_world.draw_fuel(fuel);
+        if !is_external_fuel_loan() {
+            let _ = self.fuel_world.draw_fuel(fuel);
+        }
         Ok(())
     }
 
@@ -274,8 +376,10 @@ impl CraneliftBridge {
         deadline: Option<Deadline>,
         fuel: &mut FuelCell,
     ) -> Result<WakeReason, Trap> {
-        self.fuel_world.refund_fuel(fuel);
-        self.release_single_for_park();
+        if !is_external_fuel_loan() {
+            self.fuel_world.refund_fuel(fuel);
+        }
+        self.release_carrier_gate_for_park();
         let reason = match deadline {
             Some(dl) => {
                 let rem = self.world.runtime.deadline_remaining(dl);
@@ -292,8 +396,14 @@ impl CraneliftBridge {
             }
             None => self.world.wait_slot_untimed(slot)?,
         };
-        self.reacquire_single_after_park();
-        if !matches!(reason, WakeReason::Paused) {
+        if !self.reacquire_carrier_gate_after_park() {
+            return Err(if self.caller_ended() {
+                Trap::Killed
+            } else {
+                self.terminal_fallback()
+            });
+        }
+        if !matches!(reason, WakeReason::Paused) && !is_external_fuel_loan() {
             // Redraw fuel opportunistically on wake; if exhausted (`fuel.remaining == 0`), the
             // next IR-anchored safepoint triggers `on_fuel_refill` -> `Trap::OutOfFuel`, matching
             // TreeWalk & Bytecode when a waking parent exits without another safepoint (Invariant #9).
@@ -359,6 +469,9 @@ impl KernelBridge for CraneliftBridge {
     }
 
     fn on_fuel_refill(&self, fuel: &mut FuelCell) -> Result<(), Trap> {
+        if is_external_fuel_loan() {
+            return Err(Trap::OutOfFuel);
+        }
         if !self.fuel_world.metered {
             fuel.remaining = u64::MAX;
             return Ok(());
@@ -415,11 +528,15 @@ impl KernelBridge for CraneliftBridge {
                 self.world.mark_reissue(current_durable_slot());
                 return Ok(temen_ir::durable_abi::WAIT_FROZEN);
             }
+            if self.caller_ended() {
+                return Err(Trap::Killed);
+            }
             match self.world.waits.register_futex_checked(
                 key,
                 spec,
                 || {
-                    !crate::durable::is_window_unwinding(&self.world)
+                    !self.caller_ended()
+                        && !crate::durable::is_window_unwinding(&self.world)
                         && !self.world.domain.poll_flags().contains(PollFlags::FREEZE)
                         && self.world.check_futex_eq(addr, expected, width64)
                 },
@@ -666,12 +783,16 @@ impl KernelBridge for CraneliftBridge {
                         kind,
                         interruptible: true,
                     };
+                    if self.caller_ended() {
+                        return Err(Trap::Killed);
+                    }
                     match self.world.waits.register_object_checked(
                         key,
                         spec,
                         || {
                             let pf = self.world.domain.poll_flags();
-                            !pf.contains(PollFlags::ENDED)
+                            !self.caller_ended()
+                                && !pf.contains(PollFlags::ENDED)
                                 && !pf.contains(PollFlags::KILL)
                                 && !pf.contains(PollFlags::FREEZE)
                                 && !crate::durable::is_window_unwinding(&self.world)
@@ -1100,7 +1221,12 @@ impl KernelBridge for CraneliftBridge {
                     }
                     return Ok(BridgeCapOutcome::Ready);
                 }
-                CapResult::Kernel(CapOutcome::Trap(t)) => return Err(t),
+                CapResult::Kernel(CapOutcome::Trap(t)) => {
+                    if let Trap::Exit(code) = t {
+                        self.world.ctl.end(ContextExit::Exited(code));
+                    }
+                    return Err(t);
+                }
                 CapResult::Kernel(CapOutcome::Park {
                     key,
                     deadline: dl_ns,
@@ -1484,6 +1610,8 @@ pub(crate) fn run_cranelift_inline(
         world: Arc::clone(target_world),
         fuel_world: Arc::clone(fuel_world),
         single_busy: single_busy.cloned(),
+        held_gate: None,
+        owns_held_busy: Arc::new(AtomicBool::new(false)),
     });
     let pushed_serve = matches!(ctx_kind, ContextKind::ServeHandler(_));
     if pushed_serve {
@@ -1504,6 +1632,299 @@ pub(crate) fn run_cranelift_inline(
         fn_table.as_deref(),
         bridge,
     )
+}
+
+/// Outcome of a guest-initiated live-offer call into a **held** domain (`#2695`).
+pub(crate) enum HeldGuestOutcome {
+    /// Handler returned normally with these result words.
+    Returned(Vec<i64>),
+    /// Held target domain ended (either before or during the call) -> caller receives `CAP_REVOKED`.
+    TargetEnded,
+    /// Calling domain was killed/ended while parked inside the held target -> caller unwinds.
+    CallerUnwind,
+}
+
+struct HeldActiveGuard(Arc<HeldGate>);
+
+impl Drop for HeldActiveGuard {
+    fn drop(&mut self) {
+        if self.0.active_calls.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.notify_all();
+        }
+    }
+}
+
+struct HeldBusyGuard {
+    gate: Arc<HeldGate>,
+    owns_busy: Arc<AtomicBool>,
+}
+
+impl Drop for HeldBusyGuard {
+    fn drop(&mut self) {
+        if self.owns_busy.swap(false, Ordering::AcqRel) {
+            self.gate.release_busy();
+        }
+    }
+}
+
+struct HeldTargetTrackGuard {
+    caller: Arc<DomainWorld>,
+    parent_dom: temen_kernel::DomainId,
+    ctx: ContextId,
+}
+
+impl Drop for HeldTargetTrackGuard {
+    fn drop(&mut self) {
+        let mut v = self
+            .caller
+            .active_held_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = v
+            .iter()
+            .position(|(d, c, _)| *d == self.parent_dom && *c == self.ctx)
+        {
+            v.swap_remove(pos);
+        }
+    }
+}
+
+/// Run an external embedder activation (`DomainSession::call_held`) on `Engine::Cranelift`
+/// directly on the caller's thread, burning caller-lent `fuel_loan` and serializing through the
+/// domain's shared [`HeldGate`].
+pub(crate) fn run_cranelift_held_activation(
+    world: &Arc<DomainWorld>,
+    func_idx: u32,
+    args: &[i64],
+    fuel_loan: &mut u64,
+) -> crate::HeldCallOutcome {
+    let Some(gate) = world.held.clone() else {
+        return crate::HeldCallOutcome::Failed(temen_ir::errno::EINVAL);
+    };
+    gate.active_calls.fetch_add(1, Ordering::AcqRel);
+    let _active_guard = HeldActiveGuard(Arc::clone(&gate));
+
+    if !gate.acquire_busy(world, None) {
+        return crate::HeldCallOutcome::Failed(temen_ir::errno::EBADF);
+    }
+    let owns_busy = Arc::new(AtomicBool::new(true));
+    let _busy_guard = HeldBusyGuard {
+        gate: Arc::clone(&gate),
+        owns_busy: Arc::clone(&owns_busy),
+    };
+    let _held_dom_guard = ActiveHeldDomainGuard::enter(world.domain.id);
+
+    let ctx = world.domain.register_context(ContextKind::Thread, None);
+    let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
+    let _carrier_guard = install_carrier(cid, ctx, ContextKind::Thread, None);
+
+    let finite_loan = *fuel_loan != u64::MAX;
+    let mut fuel = if finite_loan {
+        // #3138: a held activation's own entry prologue is free (matching the tree-walk oracle),
+        // while `kernel_engine` charges 1 unit at every function prologue.
+        FuelCell::metered(fuel_loan.saturating_add(1))
+    } else {
+        FuelCell::unlimited()
+    };
+    let _loan_guard = ExternalFuelLoanGuard::enter(finite_loan);
+    let mut tls = gate.root_tls.load(Ordering::Acquire);
+
+    let (compiled, kmem) = {
+        let img = world.image();
+        let compiled = match img.engine {
+            Engine::Cranelift(ref c) => Arc::clone(c),
+            Engine::Bytecode(_) => unreachable!(),
+        };
+        let kmem = Arc::clone(
+            img.kernel_mem
+                .as_ref()
+                .expect("Engine::Cranelift initializes KernelMemory"),
+        );
+        (compiled, kmem)
+    };
+    let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge {
+        world: Arc::clone(world),
+        fuel_world: Arc::clone(world),
+        single_busy: None,
+        held_gate: Some(Arc::clone(&gate)),
+        owns_held_busy: Arc::clone(&owns_busy),
+    });
+    let fn_table = world.kernel_fn_table();
+    let res = compiled.run_entry_with_table(
+        func_idx,
+        args,
+        &kmem,
+        world.domain.poll_word(),
+        &mut fuel,
+        &mut tls,
+        0,
+        fn_table.as_deref(),
+        bridge,
+    );
+    world.domain.finish_context(ctx);
+    if finite_loan {
+        *fuel_loan = fuel.remaining.min(*fuel_loan);
+    }
+
+    match res {
+        KernelRunOutcome::Returned(vals) => crate::HeldCallOutcome::Results(vals),
+        KernelRunOutcome::Trapped(t) => {
+            if world.domain.terminal_exit().is_none() {
+                world.finish_domain(ContextExit::Trapped(t));
+            }
+            crate::HeldCallOutcome::Failed(temen_ir::errno::EBADF)
+        }
+        KernelRunOutcome::HostUnwind => {
+            if world.domain.terminal_exit().is_none() {
+                let exit = if finite_loan && fuel.remaining == 0 {
+                    ContextExit::Trapped(Trap::OutOfFuel)
+                } else {
+                    ContextExit::Trapped(Trap::ThreadFault)
+                };
+                world.finish_domain(exit);
+            }
+            crate::HeldCallOutcome::Failed(temen_ir::errno::EBADF)
+        }
+    }
+}
+
+/// Run a guest-initiated `CapKind::LiveOffer` call into a **held** `target_world` on the caller's
+/// thread (`#2695`). Supports cross-domain child-to-parent calls and background-thread self-calls
+/// (waiting for `rested` + acquiring `HeldGate::busy`), nested re-entrant self-calls inside an
+/// existing activation (inheriting the enclosing activation's `HeldGate::busy`), and self-calls
+/// during `entry` before the domain rests.
+pub(crate) fn run_cranelift_held_from_guest(
+    target_world: &Arc<DomainWorld>,
+    caller_world: &Arc<DomainWorld>,
+    func_idx: u32,
+    args: &[i64],
+    fuel: &mut FuelCell,
+) -> HeldGuestOutcome {
+    let Some(gate) = target_world.held.clone() else {
+        return HeldGuestOutcome::TargetEnded;
+    };
+    let is_self = target_world.domain.id == caller_world.domain.id;
+    let in_gate = is_in_held_activation(target_world.domain.id);
+    let in_entry = is_self && !gate.rested.load(Ordering::Acquire);
+    let need_acquire = !in_gate && !in_entry;
+
+    let _active_guard;
+    let _track_guard;
+    let _ctx_guard;
+    let _busy_guard;
+    let _held_dom_guard;
+    let target_ctx;
+    let owns_busy = Arc::new(AtomicBool::new(true));
+
+    if need_acquire {
+        gate.active_calls.fetch_add(1, Ordering::AcqRel);
+        _active_guard = Some(HeldActiveGuard(Arc::clone(&gate)));
+
+        let ctx = target_world
+            .domain
+            .register_context(ContextKind::Thread, None);
+        target_ctx = Some(ctx);
+        if !is_self {
+            caller_world
+                .active_held_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((target_world.domain.id, ctx, Arc::clone(&gate)));
+            _track_guard = Some(HeldTargetTrackGuard {
+                caller: Arc::clone(caller_world),
+                parent_dom: target_world.domain.id,
+                ctx,
+            });
+        } else {
+            _track_guard = None;
+        }
+
+        let caller_opt = (!is_self).then_some(caller_world.as_ref());
+        if !gate.acquire_busy(target_world, caller_opt) {
+            target_world.domain.finish_context(ctx);
+            return if !is_self && caller_world.domain.terminal_exit().is_some() {
+                HeldGuestOutcome::CallerUnwind
+            } else {
+                HeldGuestOutcome::TargetEnded
+            };
+        }
+        _busy_guard = Some(HeldBusyGuard {
+            gate: Arc::clone(&gate),
+            owns_busy: Arc::clone(&owns_busy),
+        });
+        _held_dom_guard = Some(ActiveHeldDomainGuard::enter(target_world.domain.id));
+        push_ctx(ctx, ContextKind::Thread, None);
+        _ctx_guard = Some(FiberCtxGuard);
+    } else {
+        _active_guard = None;
+        _track_guard = None;
+        _ctx_guard = None;
+        _busy_guard = None;
+        _held_dom_guard = None;
+        target_ctx = None;
+    }
+
+    let (compiled, kmem) = {
+        let img = target_world.image();
+        let compiled = match img.engine {
+            Engine::Cranelift(ref c) => Arc::clone(c),
+            Engine::Bytecode(_) => unreachable!(),
+        };
+        let kmem = Arc::clone(
+            img.kernel_mem
+                .as_ref()
+                .expect("Engine::Cranelift initializes KernelMemory"),
+        );
+        (compiled, kmem)
+    };
+    let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge {
+        world: Arc::clone(target_world),
+        fuel_world: Arc::clone(caller_world),
+        single_busy: None,
+        held_gate: if in_entry {
+            None
+        } else {
+            Some(Arc::clone(&gate))
+        },
+        owns_held_busy: Arc::clone(&owns_busy),
+    });
+    let mut tls = gate.root_tls.load(Ordering::Acquire);
+    let fn_table = target_world.kernel_fn_table();
+    // #3138: nested held activation's entry prologue is free, matching the tree-walk oracle.
+    let pre_fuel = fuel.remaining;
+    let credited = fuel.remaining != u64::MAX;
+    if credited {
+        fuel.remaining = fuel.remaining.saturating_add(1);
+    }
+    let res = compiled.run_animated_entry_with_table(
+        func_idx,
+        args,
+        &kmem,
+        target_world.domain.poll_word(),
+        fuel,
+        &mut tls,
+        0,
+        fn_table.as_deref(),
+        bridge,
+    );
+    if credited {
+        fuel.remaining = fuel.remaining.min(pre_fuel);
+    }
+    if let Some(ctx) = target_ctx {
+        target_world.domain.finish_context(ctx);
+    }
+    match res {
+        Ok(vals) => HeldGuestOutcome::Returned(vals),
+        Err(t) => {
+            if !is_self && caller_world.domain.terminal_exit().is_some() {
+                return HeldGuestOutcome::CallerUnwind;
+            }
+            if target_world.domain.terminal_exit().is_none() {
+                target_world.finish_domain(ContextExit::Trapped(t));
+            }
+            HeldGuestOutcome::TargetEnded
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1739,6 +2160,8 @@ fn run_cranelift_entry_inner(
         world.finish_domain(root_exit.clone());
         world.join_all_os_threads();
         world.clear_fibers();
+    } else if let Some(ref held) = world.held {
+        held.mark_rested(tls);
     }
     world.domain.terminal_exit().unwrap_or(root_exit)
 }

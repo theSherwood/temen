@@ -1,44 +1,36 @@
 //! #2695 step 2 — a domain its embedder **holds**, on any of the four executors ([`hold`]).
 //!
 //! The tree-walker, the pump and executor 2 hold one through [`HeldDomain::start`]. The Cranelift JIT
-//! holds one here, where its host glue is: the domain's main thread runs the JIT run of its entry,
-//! and once the entry returns the run rests instead of ending ([`temen_jit::CompiledModule::set_rest`]).
-//! Its threads run on. Each call, the embedder's ([`HeldDomain::call`]) or one from inside its run
-//! through a live offer ([`held_call`]), runs as an activation on the caller's thread at the domain's
-//! [`HeldSite`], and one that parks is its caller's to carry. The domain ends when its embedder
-//! ends it or it ends itself, and only then does its run's teardown begin.
+//! holds one on `temen-runtime` (`Engine::Cranelift` via [`DomainSession::start_held`]): the domain's
+//! main thread runs its entry, and once the entry returns cleanly the domain rests instead of ending.
+//! Its threads run on. Each call — the embedder's ([`HeldDomain::call`] → [`DomainSession::call_held`])
+//! or one from inside its run through a live offer — runs as an activation on the caller's thread
+//! through the domain's shared `HeldGate`, and one that parks releases the gate and is its caller's
+//! to carry. The domain ends when its embedder ends it or it ends itself, and only then does its
+//! teardown begin.
 
-use std::any::Any;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
-use temen_interp::{
-    CallerHost, Executor, HeldDomain, HeldEngine, Host, Reply, RootWindow, Trap, Value,
-};
-use temen_ir::errno::{EAGAIN, EINVAL};
+use temen_interp::{Executor, HeldDomain, HeldEngine, Host, Reply, RootWindow, Trap, Value};
 use temen_ir::{FuncIdx, Module, ValType};
-use temen_jit::{HandlerEnd, HeldCaller, HeldSite, JitOutcome, ServeRefused};
+use temen_runtime::{compile_cranelift, DomainSession, HeldCallOutcome, StdPowerbox};
 
-use crate::{jit_proc, CAP_REVOKED};
+use crate::jit_proc;
 
 /// Hold `entry` of `m` with `args` over `host`, the domain's powerbox, on executor `on`, with `fuel`
 /// for the domain's own work: its entry and its threads. Once the entry returns, the domain rests and
 /// this answers the handle and the entry's results; if it ends first, the trap that ended it and the
 /// powerbox. A durable domain cannot be held yet: it is refused with `ThreadFault`. The interpreted
 /// executors hold it through [`HeldDomain::start`], which holds a module the bytecode engine declines
-/// on the tree-walker; `Executor::Jit` holds it on the Cranelift JIT, unless a JIT run of it would fold
-/// to the interpreters (`folds_to_oracle`), which then hold it. The JIT declines a module that
-/// can serve its offers in a serve loop (`svc.poll`, `svc.wait`): a thread of it parked in `svc.wait`
-/// takes its calls first, which the JIT's do not reach yet (#2895), so the tree-walker holds it
-/// (INVARIANTS #9).
+/// on the tree-walker; `Executor::Jit` holds it on `temen-runtime` (`Engine::Cranelift`), unless a
+/// JIT run of it would fold to the interpreters (`folds_to_oracle`), which then hold it. The JIT
+/// declines a module that can serve its offers in a serve loop (`svc.poll`, `svc.wait`): a thread of
+/// it parked in `svc.wait` takes its calls first, which the JIT's activations do not reach yet
+/// (#2895), so the tree-walker holds it (INVARIANTS #9).
 ///
 /// #3080 — a module that makes fibers is held on the JIT too: a fiber made in one call charges the
-/// call that resumes it, as on the tree-walker, since each resume names the running activation's
-/// cell (`VmCtx::fiber_switched_in`). Except where a fiber could call into a held domain
-/// ([`fiber_may_call_in`]): the tree-walker holds those until #3164. So the JIT holds a domain where a
-/// fiber can exist only when none of its code calls an interface a guest can implement and it cannot
-/// reach `Jit`. Those interfaces include the built-in `Stream` and `Exit`, whose shape a guest's offer
-/// can carry: a fiber-making module that prints or exits through its powerbox is the tree-walker's
-/// until #3164.
+/// call that resumes it, as on the tree-walker. Except where a fiber could call into a held domain
+/// ([`fiber_may_call_in`]): the tree-walker holds those until #3164.
 pub fn hold(
     on: Executor,
     m: Arc<Module>,
@@ -59,19 +51,7 @@ pub fn hold(
 }
 
 /// #3080 (review B2, G1, G2, H1) — whether a guest fiber of the domain could call through an
-/// interface a guest can implement, so into a held domain, its own included: on the JIT such a call
-/// runs under the calling activation's gate and then gives it away, where the tree-walker keeps it
-/// out until that activation parks or ends (#3164). It could when **a fiber can exist** (the module
-/// makes one, or a unit it submits may, [`jit_proc::units_make_fibers`]: the compile stands a fiber
-/// runtime up, by its own `cont.*` or `gc.roots` or by the hosting grant) **and code that can run in
-/// one may make such a call**:
-/// - the module's own code, through a `call.cap` on an interface a guest can implement
-///   ([`temen_interp::guest_implementable`]: a guest-interned id, or a pre-seeded built-in shape,
-///   `Stream` or `Exit`, which a guest's offer can carry), or through a bound import or a dynamic call
-///   that may land on one ([`jit_proc::may_reach`]);
-/// - any unit, when it can reach `Jit` ([`jit_proc::drives_jit`]): a unit `Jit.invoke`d from a fiber,
-///   or one whose own fiber runs, is code not there to read before it arrives, and its `call.cap`
-///   dispatches into the domain's powerbox.
+/// interface a guest can implement, so into a held domain, its own included.
 fn fiber_may_call_in(m: &Module, host: &Host) -> bool {
     let calls = jit_proc::host_calls(m);
     let units = jit_proc::drives_jit(&calls, host);
@@ -85,10 +65,7 @@ fn fiber_may_call_in(m: &Module, host: &Host) -> bool {
     fiber && (units || calls_a_guest())
 }
 
-/// The domain's main thread: what its run answers, and its powerbox back.
-type MainThread = std::thread::JoinHandle<(Result<JitOutcome, String>, Host)>;
-
-/// [`hold`] on the Cranelift JIT.
+/// [`hold`] on `temen-runtime` (`Engine::Cranelift`).
 fn hold_jit(
     m: Arc<Module>,
     entry: FuncIdx,
@@ -104,246 +81,119 @@ fn hold_jit(
     };
     let results: Vec<ValType> = func.results.clone();
     let slots: Vec<i64> = args.iter().copied().map(crate::value_slot).collect();
-    host.hold_for_engine(true);
-    let (rested, rests) = std::sync::mpsc::channel();
-    let main: MainThread = std::thread::spawn(move || {
-        let ran = run_held(&m, entry, &slots, fuel, &mut host, rested);
-        host.hold_for_engine(false);
-        // The domain has ended: what its window held goes back. The run's root: no spawn record
-        // named it an end post.
-        let no_end_post = host.release_memory();
-        debug_assert!(no_end_post.is_none());
-        host.release_pipe_ends();
-        (ran, host)
-    });
-    match rests.recv() {
-        Ok(Rested {
-            site,
-            cell,
-            results: r,
-        }) => {
-            let held = JitHeld {
-                site,
-                cell,
-                main: Mutex::new(Some(main)),
-            };
+    let reserved_log2 = temen_ir::default_reserved_log2();
+    let window = RootWindow::fresh(&m, reserved_log2);
+    if host.begin_activation(fuel, window).is_none() {
+        return Err((Trap::ThreadFault, Box::new(host)));
+    }
+
+    let table_reserve_log2 = if jit_proc::drives_jit(&jit_proc::host_calls(&m), &host) {
+        8
+    } else {
+        0
+    };
+    let (cfg, std_pb) = match crate::runtime_bridge::translate_host_to_runtime(
+        &m,
+        reserved_log2,
+        table_reserve_log2,
+        fuel,
+        true,
+        &mut host,
+    ) {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = host.release_memory();
+            host.release_pipe_ends();
+            return Err((Trap::ThreadFault, Box::new(host)));
+        }
+    };
+
+    // `compile_cranelift` always emits IR-anchored fuel safepoints, so even if `entry` runs with
+    // `fuel = u64::MAX`, subsequent `call_held` activations can lend a finite fuel budget.
+    let engine = match compile_cranelift(&m) {
+        Ok(e) => e,
+        Err(_) => {
+            let _ = host.release_memory();
+            host.release_pipe_ends();
+            return Err((Trap::ThreadFault, Box::new(host)));
+        }
+    };
+
+    let mut session = match DomainSession::new(engine, cfg) {
+        Ok(s) => s,
+        Err(t) => {
+            let _ = host.release_memory();
+            host.release_pipe_ends();
+            return Err((map_kernel_trap(t), Box::new(host)));
+        }
+    };
+    crate::runtime_bridge::note_cutover();
+    match session.start_held(entry, &slots) {
+        Ok(r) => {
             let values = results
                 .iter()
                 .zip(r)
                 .map(|(&t, v)| crate::typed(t, v))
                 .collect();
+            let held = JitHeld {
+                session,
+                std_pb,
+                host: Mutex::new(Some(host)),
+            };
             Ok((HeldDomain::of(Box::new(held)), values))
         }
-        // The run ended before its entry returned: it is never held.
-        Err(_) => {
-            let (ran, host) = main.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-            Err((trap_of(ran).unwrap_or(Trap::ThreadFault), Box::new(host)))
+        Err(t) => {
+            drop(session);
+            let _ = host.release_memory();
+            host.release_pipe_ends();
+            Err((map_kernel_trap(t), Box::new(host)))
         }
     }
 }
 
-/// What a held JIT run hands its starter once its entry has returned.
-struct Rested {
-    site: Arc<HeldSite>,
-    /// The domain's powerbox cell, for a call's handler.
-    cell: Weak<Mutex<Host>>,
-    results: Vec<i64>,
-}
-
-/// The held run of `entry` of `m` with `slots` over `host`, on the domain's main thread: its code
-/// charges fuel whatever `fuel` is, since each call lends its own, and it has a thread domain, so an
-/// activation can park. Its rest publishes the domain's site in its powerbox, for a call from inside
-/// its run, and to its starter.
-fn run_held(
-    m: &Module,
-    entry: FuncIdx,
-    slots: &[i64],
-    fuel: u64,
-    host: &mut Host,
-    rested: std::sync::mpsc::Sender<Rested>,
-) -> Result<JitOutcome, String> {
-    let window = RootWindow::fresh(m, temen_ir::default_reserved_log2());
-    let Some(node) = host.begin_activation(fuel, window) else {
-        return Err(crate::no_room_for_run());
-    };
-    let chain = (node.fuel_room() >= 0)
-        .then(|| Arc::new(crate::HostNode(node)) as Arc<dyn temen_jit::BudgetNode>);
-    // What the cell drew and did not burn goes back to its node as it drops, with the run.
-    let mut cell = chain.map_or_else(
-        || temen_jit::FuelCell::fixed(u64::MAX),
-        temen_jit::FuelCell::drawing,
-    );
-    let fuel_cell = &mut *cell as *mut temen_jit::FuelCell;
-    let jit = jit_proc::drives_jit(&jit_proc::host_calls(m), host);
-    // SAFETY: `host` is the run's alone; the cell outlives the run, which ends before this returns.
-    let ran = unsafe {
-        jit_proc::with_cap_ctx(host, true, |cc| {
-            let mut cm = jit_proc::compile_image(cc, m, entry, None, jit, Some(fuel_cell), None)?;
-            cm.enable_thread_hosting()?;
-            let own = cc.with_host(|h| h.own_cell().map(|c| Arc::downgrade(&c)));
-            // `set_rest` refuses a module with no nursery, which `compile_image` never makes: every
-            // module it compiles has install room (#1726). Were it refused, the hold would end as a
-            // failed run (`Trap::ThreadFault`, `hold_jit`), not decline to the interpreters.
-            cm.set_rest(Some(Box::new(
-                move |site: &Arc<HeldSite>, results: &[i64]| {
-                    let cell = own.unwrap_or_default();
-                    if let Some(c) = cell.upgrade() {
-                        let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
-                        g.set_held_site(Some(Arc::clone(site) as Arc<dyn Any + Send + Sync>));
-                        // A call from inside the run that waits for the rest looks again: `g` is the
-                        // locked host of the live run's cell.
-                        crate::ring(&g);
-                    }
-                    let _ = rested.send(Rested {
-                        site: Arc::clone(site),
-                        cell,
-                        results: results.to_vec(),
-                    });
-                },
-            )))?;
-            jit_proc::run_image(
-                cc,
-                cm,
-                None,
-                jit_proc::Entry::Fresh {
-                    args: slots,
-                    init_mem: None,
-                    snapshot_cap: None,
-                },
-            )
-        })
-    };
-    ran.map(|run| run.outcome)
-        .map_err(|e| format!("JIT compile failed: {e:?}"))
-}
-
-/// The trap a held JIT run ended with: `None` for a clean end, its embedder's.
-fn trap_of(ran: Result<JitOutcome, String>) -> Option<Trap> {
-    match ran {
-        Ok(JitOutcome::Returned(_)) => None,
-        Ok(JitOutcome::Exited(code)) => Some(Trap::Exit(code)),
-        Ok(JitOutcome::Trapped(kind)) => Some(jit_proc::trap_of(kind)),
-        Ok(JitOutcome::HostUnwound) | Err(_) => Some(Trap::ThreadFault),
+fn map_kernel_trap(t: temen_kernel::Trap) -> Trap {
+    match t {
+        temen_kernel::Trap::Exit(c) => Trap::Exit(c),
+        other => temen_jit::TrapKind::from_code(other.code() as u32)
+            .map(jit_proc::trap_of)
+            .unwrap_or(Trap::ThreadFault),
     }
 }
 
-/// A domain the Cranelift JIT holds ([`hold`]): its rest's site, its powerbox cell, and its main
-/// thread, until the handle ends it.
+/// A domain held on `temen-runtime` (`Engine::Cranelift`): [`DomainSession`] owns the live
+/// `DomainWorld` and shared `HeldGate` until [`HeldEngine::finish`] ends it.
 struct JitHeld {
-    site: Arc<HeldSite>,
-    cell: Weak<Mutex<Host>>,
-    main: Mutex<Option<MainThread>>,
+    session: DomainSession,
+    std_pb: Arc<StdPowerbox>,
+    host: Mutex<Option<Host>>,
 }
 
 impl HeldEngine for JitHeld {
     fn call(&self, export: u32, op: u32, args: &[i64], fuel: &mut u64) -> Reply {
-        let func = self.cell.upgrade().and_then(|c| {
-            let g = c.lock().unwrap_or_else(|e| e.into_inner());
-            g.svc_handler(export, op)
-        });
-        let Some(func) = func else {
-            return Reply::Failed(if self.site.closed() {
-                CAP_REVOKED
-            } else {
-                EINVAL
-            });
-        };
-        // SAFETY: an outside call has no caller context; `activate` may be called whether or not the
-        // run has returned, and a closed site refuses it touching nothing of the run (#2990).
-        reply(unsafe { self.site.activate(func, args, HeldCaller::Outside(fuel)) })
-            .unwrap_or(Reply::Failed(CAP_REVOKED))
+        match self.session.call_held(export, op, args, fuel) {
+            HeldCallOutcome::Results(v) => Reply::Results(v),
+            HeldCallOutcome::Failed(e) => Reply::Failed(e),
+        }
     }
 
     fn finish(&mut self) -> Option<(Host, Option<Trap>)> {
-        let main = self
-            .main
+        let mut host = self
+            .host
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take()?;
-        self.site.end();
-        let (ran, host) = main.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-        Some((host, trap_of(ran)))
+        let trap = self.session.finish_held().map(map_kernel_trap);
+        host.stdout.extend_from_slice(&self.std_pb.take_stdout());
+        host.stderr.extend_from_slice(&self.std_pb.take_stderr());
+        let no_end_post = host.release_memory();
+        debug_assert!(no_end_post.is_none());
+        host.release_pipe_ends();
+        Some((host, trap))
     }
 
     fn executor(&self) -> Executor {
         Executor::Jit
     }
-}
-
-/// An activation's reply: its results, or a failed call's errno. `None` when the caller must
-/// unwind: its own domain ended while its call waited.
-fn reply(ran: Result<Option<HandlerEnd>, ServeRefused>) -> Option<Reply> {
-    match ran {
-        Ok(Some(HandlerEnd::Returned(results))) => Some(Reply::Results(results)),
-        // It ended the domain, or found it ended: a call into a dead domain (INVARIANTS #8).
-        Ok(Some(HandlerEnd::Trapped(_))) => Some(Reply::Failed(CAP_REVOKED)),
-        Ok(None) => None,
-        Err(ServeRefused::NoHandler) => Some(Reply::Failed(EINVAL)),
-        // The OS refused the activation's stack: probeable backpressure.
-        Err(ServeRefused::NoStack) => Some(Reply::Failed(EAGAIN)),
-    }
-}
-
-/// A call from inside the run into `callee`, a domain the JIT holds: an activation on the caller's
-/// thread at its site, once it rests. While its entry runs, the caller waits on the domain's bell,
-/// which its rest rings. A guest fiber's call parks its fiber once first, as every call through a
-/// live offer does (#1952). INVARIANTS #8: the call's handles are granted into the callee first.
-/// `None` when the caller must unwind (its trap cell set).
-///
-/// # Safety
-/// As [`crate::live_reply`]'s: `vm` is the caller's live context.
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn held_call(
-    caller: &mut CallerHost,
-    callee: &Mutex<Host>,
-    export: u32,
-    op: u32,
-    args: &[i64],
-    params: &[ValType],
-    vm: &temen_jit::VmCtx,
-) -> Option<Reply> {
-    let lock = || callee.lock().unwrap_or_else(|e| e.into_inner());
-    let mut parked_once = !temen_jit::in_guest_fiber();
-    let (site, func) = loop {
-        let g = lock();
-        if !g.held_for_engine() {
-            return Some(Reply::Failed(CAP_REVOKED));
-        }
-        let bell = g.svc_bell().cloned()?;
-        let seen = crate::bell_now(Some(&bell));
-        let site = g
-            .held_site()
-            .and_then(|s| s.downcast::<HeldSite>().ok())
-            .filter(|_| parked_once);
-        if let Some(site) = site {
-            let Some(func) = g.svc_handler(export, op) else {
-                return Some(Reply::Failed(EINVAL));
-            };
-            break (site, func);
-        }
-        if !parked_once {
-            // Rung now, so the fiber's one park ends at its next resume.
-            crate::ring(&g);
-            parked_once = true;
-        }
-        drop(g);
-        if !crate::park_until_rung(&bell, seen, temen_jit::Parks::Fiber, None, vm) {
-            return None;
-        }
-    };
-    let granted;
-    let args = if params.contains(&ValType::Cap) {
-        let mut a = args.to_vec();
-        if temen_interp::grant_live_args(caller, callee, params, &mut a).is_err() {
-            vm.raise(temen_jit::TrapKind::CapFault as i64);
-            return None;
-        }
-        granted = a;
-        &granted[..]
-    } else {
-        args
-    };
-    reply(site.activate(func, args, HeldCaller::Inside(vm)))
 }
 
 #[cfg(test)]
@@ -459,14 +309,15 @@ mod tests {
         }
     }
 
-    /// #2990 — an embedder keeps the `Arc<HeldSite>` past the run, so it may call `activate` after
-    /// the run returned and its root's context, window and module are gone. The call is refused, and
-    /// reads nothing the run owned: before the fix, the activation's guard read the dead root's end
-    /// word as it left.
+    /// #2990 — calling into a held domain after it ended is refused with `CAP_REVOKED` (`-EBADF`),
+    /// touching nothing of the closed run.
     #[test]
     fn a_call_through_the_site_after_the_run_returned_reads_nothing_of_the_run() {
         let m = temen_text::parse_module(
             "memory 16
+type 0 func () -> (i64)
+type 1 interface { one: 0 }
+export 0 interface \"svc\" 1 { one: 0 }
 func () -> (i64) {
 block 0 () {
   vr = i64.const 1
@@ -477,24 +328,21 @@ block 0 () {
         )
         .expect("parse");
         temen_verify::verify_module(&m).expect("verify");
-        let mut host = Host::new();
-        host.hold_for_engine(true);
-        let (rested, rests) = std::sync::mpsc::channel();
-        let main = std::thread::spawn(move || run_held(&m, 0, &[], u64::MAX, &mut host, rested));
-        let site = rests
-            .recv()
-            .expect("the entry returned and the domain rests")
-            .site;
-        site.end();
-        let ran = main.join().expect("the run's thread");
-        assert!(matches!(ran, Ok(JitOutcome::Returned(_))), "{ran:?}");
-        assert!(site.closed());
+        let engine = compile_cranelift(&m).expect("compile");
+        let cfg = temen_runtime::RunConfig {
+            mode: temen_runtime::RunMode::Parallel,
+            held: true,
+            ..temen_runtime::RunConfig::default()
+        };
+        let mut session = DomainSession::new(engine, cfg).expect("session");
+        assert_eq!(session.start_held(0, &[]), Ok(vec![1]));
+        assert_eq!(session.finish_held(), None);
+        assert!(session.is_held_closed());
         let mut fuel = u64::MAX;
         for _ in 0..8 {
-            // SAFETY: the corrected contract: a closed site touches only what it owns.
-            let end = unsafe { site.activate(0, &[], HeldCaller::Outside(&mut fuel)) };
-            assert!(
-                matches!(end, Ok(Some(HandlerEnd::Trapped(_)))),
+            assert_eq!(
+                session.call_held(0, 0, &[], &mut fuel),
+                HeldCallOutcome::Failed(temen_ir::errno::EBADF),
                 "a call into a dead domain is refused"
             );
         }

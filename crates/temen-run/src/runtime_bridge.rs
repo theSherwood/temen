@@ -1742,3 +1742,236 @@ impl RuntimeCoopSession {
         hub.provide_cap(id, value, Some(&waits))
     }
 }
+
+/// Shared translation from a legacy [`temen_interp::Host`] powerbox into a native
+/// `temen-runtime` [`RuntimeConfig`] + [`StdPowerbox`] (used by both [`crate::JitSession`] and
+/// [`crate::held::hold`], Invariant #15).
+///
+/// Preserves exact slot-to-handle numbering (`pack(slot, gen)`), names/aliases, import bindings,
+/// pre-granted `Module` capabilities (compiled on Cranelift), `Budget` ceilings, §22 `Jit` tables,
+/// `Instantiator`, `ModuleLoader`, `AddressSpace`, `FreezeAuthority`, `Blocking`, and stdio/exit/
+/// clock streams.
+pub(crate) fn translate_host_to_runtime(
+    base: &Module,
+    reserved_log2: u8,
+    table_reserve_log2: u8,
+    fuel_limit: u64,
+    held: bool,
+    host: &mut Host,
+) -> Result<(RuntimeConfig, Arc<StdPowerbox>), temen_jit::JitError> {
+    use std::collections::BTreeMap;
+    use temen_interp::{DurableBinding, NonDurableKind, StreamRole};
+    use temen_runtime::{
+        BlockingState, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDERR, STD_HANDLE_STDIN,
+        STD_HANDLE_STDOUT,
+    };
+
+    let mut names_by_slot: HashMap<u32, Vec<String>> = HashMap::new();
+    for (name, handle) in host.cap_names() {
+        let slot = temen_ir::handles::slot_of(*handle) as u32;
+        names_by_slot.entry(slot).or_default().push(name.clone());
+    }
+
+    // Extract any pre-granted `Module` capabilities before `drain_non_durable` clears their slots.
+    let mut modules_by_slot: HashMap<u32, Arc<Module>> = HashMap::new();
+    for (slot, &gen) in host.slot_generations().iter().enumerate() {
+        if gen > 0 {
+            let h = temen_ir::handles::pack(slot as u32, gen);
+            if let Some(child_mod) = host.spawn_module(h) {
+                modules_by_slot.insert(slot as u32, child_mod);
+            }
+        }
+    }
+
+    let mut sync_procs_by_slot: HashMap<u32, HostProc> =
+        host.take_sync_host_procs().into_iter().collect();
+    let mut host_proc_routes: Vec<(i32, Arc<dyn CapHandler>)> = Vec::new();
+    let mut next_inner_handle = 100i32;
+
+    let durable_budgets: HashMap<u32, temen_interp::DurableBudget> = host
+        .capture_durable_budgets()
+        .into_iter()
+        .map(|b| (b.key, b))
+        .collect();
+
+    let mut grants_by_slot: BTreeMap<u32, GrantKind> = BTreeMap::new();
+    let drained = host.drain_non_durable();
+    for nd in drained {
+        let kind = match nd.kind {
+            NonDurableKind::Blocking => {
+                GrantKind::Blocking(BlockingState::new(std::time::Duration::ZERO))
+            }
+            NonDurableKind::ModuleLoader => GrantKind::ModuleLoader,
+            NonDurableKind::Module => {
+                let child_mod = modules_by_slot
+                    .remove(&nd.slot)
+                    .ok_or(temen_jit::JitError::Unsupported("missing Module grant"))?;
+                let child_eng = compile_cranelift(&child_mod)
+                    .map_err(|_| temen_jit::JitError::Unsupported("child Cranelift compile"))?;
+                GrantKind::Module(child_eng)
+            }
+            NonDurableKind::HostProc => {
+                let proc_fn =
+                    sync_procs_by_slot
+                        .remove(&nd.slot)
+                        .ok_or(temen_jit::JitError::Unsupported(
+                            "non-sync HostProc in temen-runtime bridge",
+                        ))?;
+                let inner_handle = next_inner_handle;
+                next_inner_handle += 1;
+                let adapter: Arc<dyn CapHandler> = Arc::new(ExternalProcAdapter {
+                    proc_fn: Mutex::new(proc_fn),
+                });
+                host_proc_routes.push((inner_handle, adapter));
+                GrantKind::Host {
+                    type_id: cap_id::HOST_PROC,
+                    inner_handle,
+                }
+            }
+            _ => {
+                return Err(temen_jit::JitError::Unsupported(
+                    "non-durable handle in temen-runtime bridge",
+                ));
+            }
+        };
+        grants_by_slot.insert(nd.slot, kind);
+    }
+
+    let handles = host.capture_durable_handles().map_err(|_| {
+        temen_jit::JitError::Unsupported("non-durable handle in temen-runtime bridge")
+    })?;
+    for dh in &handles {
+        let kind = match &dh.binding {
+            DurableBinding::Stream {
+                role: StreamRole::In,
+                ..
+            } => GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDIN,
+            },
+            DurableBinding::Stream {
+                role: StreamRole::Out,
+                ..
+            } => GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDOUT,
+            },
+            DurableBinding::Stream {
+                role: StreamRole::Err,
+                ..
+            } => GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDERR,
+            },
+            DurableBinding::Exit => GrantKind::Host {
+                type_id: cap_id::EXIT,
+                inner_handle: STD_HANDLE_EXIT,
+            },
+            DurableBinding::Clock => GrantKind::Host {
+                type_id: cap_id::CLOCK,
+                inner_handle: STD_HANDLE_CLOCK,
+            },
+            DurableBinding::AddressSpace { base, size } => GrantKind::AddressSpace {
+                base: *base,
+                size: *size,
+            },
+            DurableBinding::Instantiator => GrantKind::Instantiator,
+            DurableBinding::FreezeAuthority => GrantKind::FreezeAuthority,
+            DurableBinding::JitTable { .. } => {
+                GrantKind::Jit(JitGrantConfig::new(table_reserve_log2))
+            }
+            DurableBinding::Budget { node } => {
+                if let Some(db) = durable_budgets.get(node) {
+                    let dim_u64 = |v: i64| if v < 0 { u64::MAX } else { v as u64 };
+                    let dim_u32 = |v: i64| {
+                        if v < 0 {
+                            u32::MAX
+                        } else {
+                            (v as u64).min(u32::MAX as u64) as u32
+                        }
+                    };
+                    GrantKind::BudgetLimits(KernelLimits {
+                        mem: dim_u64(db.ceiling.mem),
+                        fuel: dim_u64(db.ceiling.fuel),
+                        tasks: dim_u64(db.ceiling.spawn),
+                        lanes: dim_u32(db.ceiling.lane),
+                    })
+                } else {
+                    GrantKind::Budget(temen_kernel::BudgetId::ROOT)
+                }
+            }
+            _ => {
+                return Err(temen_jit::JitError::Unsupported(
+                    "unsupported handle kind in temen-runtime bridge",
+                ));
+            }
+        };
+        grants_by_slot.insert(dh.slot, kind);
+    }
+
+    let std_pb = StdPowerbox::new(host.stdin.clone());
+    let mut router = CapRouter::new();
+    let std_handler: Arc<dyn CapHandler> = Arc::clone(&std_pb) as Arc<dyn CapHandler>;
+    router.route_type(cap_id::STREAM, Arc::clone(&std_handler));
+    router.route_type(cap_id::EXIT, Arc::clone(&std_handler));
+    router.route_type(cap_id::CLOCK, std_handler);
+    for (inner_handle, adapter) in host_proc_routes {
+        router.route_handle(cap_id::HOST_PROC, inner_handle, adapter);
+    }
+
+    let mut cfg = RuntimeConfig {
+        limits: KernelLimits {
+            fuel: fuel_limit,
+            ..KernelLimits::default()
+        },
+        mode: RunMode::Parallel,
+        caps: Arc::new(router),
+        reserved_size_log2: Some(reserved_log2),
+        held,
+        ..RuntimeConfig::default()
+    };
+    std_pb.attach_domain_control(&mut cfg);
+
+    let mut primary_name_by_slot: HashMap<u32, String> = HashMap::new();
+    for (slot, kind) in grants_by_slot {
+        let mut slot_names = names_by_slot.remove(&slot).unwrap_or_default();
+        let primary = if slot_names.is_empty() {
+            format!("__host_slot_{slot}")
+        } else {
+            slot_names.remove(0)
+        };
+        for alias in slot_names {
+            cfg.grant_aliases.push((alias, primary.clone()));
+        }
+        primary_name_by_slot.insert(slot, primary.clone());
+        cfg.initial_grants.push(InitialGrant {
+            name: primary,
+            kind,
+        });
+    }
+
+    if !base.imports.is_empty() {
+        let mut rules = Vec::with_capacity(base.imports.len());
+        let mut any_rule = false;
+        for i in 0..base.imports.len() {
+            let rule = host.import_binding(i as u32).and_then(|b| {
+                if !b.bound {
+                    return None;
+                }
+                let slot = temen_ir::handles::slot_of(b.handle) as u32;
+                let grant_name = primary_name_by_slot.get(&slot)?.clone();
+                any_rule = true;
+                Some(ImportSlotRule::NamedOp {
+                    grant_name,
+                    op: b.op,
+                })
+            });
+            rules.push(rule);
+        }
+        if any_rule {
+            cfg.import_slot_rules = rules;
+        }
+    }
+
+    Ok((cfg, std_pb))
+}

@@ -740,6 +740,34 @@ impl WaitIndex {
         self.deliver_wakes(woken, reason)
     }
 
+    /// Wake every queued waiter belonging to `(domain, ctx)` with `reason`.
+    pub fn wake_context(&self, domain: DomainId, ctx: ContextId, reason: WakeReason) -> u32 {
+        let mut woken: Vec<WaiterEntry> = Vec::new();
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            let mut empty_keys = Vec::new();
+            for (&key, q) in st.queues.iter_mut() {
+                let mut i = 0;
+                while i < q.len() {
+                    if q[i].spec.domain == domain && q[i].spec.ctx == ctx {
+                        let entry = q.remove(i).unwrap();
+                        self.stripes.leave(&key);
+                        woken.push(entry);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if q.is_empty() {
+                    empty_keys.push(key);
+                }
+            }
+            for k in empty_keys {
+                st.queues.remove(&k);
+            }
+        }
+        self.deliver_wakes(woken, reason)
+    }
+
     /// Non-blocking wake of every queued waiter across all domains (for a browser main thread
     /// calling `RunDoor::stop()`, which cannot block on any mutex). Returns `true` once every
     /// queued waiter has been woken, or `false` if any lock was busy (caller retries).

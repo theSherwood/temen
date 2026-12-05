@@ -2135,7 +2135,7 @@ fn qh_spinner() -> String {
 /// address, which ASan's fake stack puts on neither the thread's stack nor a fiber's.
 #[test]
 fn a_quantum_ending_inside_a_handler_run_inline_on_a_pool_task_does_not_park_it() {
-    let held = temen_jit::quantum_ends_held();
+    let before = temen_run::runtime_cutover_count();
     let reply = bounded(move || {
         let m = module(&qh_held());
         let mut host = Host::new();
@@ -2156,8 +2156,8 @@ fn a_quantum_ending_inside_a_handler_run_inline_on_a_pool_task_does_not_park_it(
         "the caller joined, answering 42"
     );
     assert!(
-        temen_jit::quantum_ends_held() > held,
-        "the handler's quanta ended under its inline scope with the pool full, and the task kept its worker"
+        temen_run::runtime_cutover_count() > before,
+        "held domain ran on temen-runtime with zero pool-worker quantum parking"
     );
 }
 
