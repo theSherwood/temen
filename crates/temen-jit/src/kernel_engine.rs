@@ -4036,14 +4036,11 @@ fn compile_kernel_unit_inner(
         })
         .collect();
     let exports: Vec<(String, u32)> = m.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
-    let child_entry_idx = exports
-        .iter()
-        .find(|(n, _)| n == "_start")
-        .or_else(|| exports.iter().find(|(n, _)| n == "main"))
-        .map_or(0, |(_, idx)| *idx);
+    // #2219: §14 child images always enter at function 0 (or `fork_entry` when fork-instrumented),
+    // matching `temen_ir::check_spawn_record`, even when other functions export `"main"` / `"_start"`.
     let child_entry_ok = m
         .funcs
-        .get(child_entry_idx as usize)
+        .get(fork_entry.unwrap_or(0) as usize)
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
     let durable_instrumented = m.memory.as_ref().and_then(|mem| mem.shadow).is_some()

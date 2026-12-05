@@ -1277,6 +1277,7 @@ impl KernelBridge for CraneliftBridge {
                         return Ok(BridgeCapOutcome::HostUnwind);
                     }
                     Err(err_code) => {
+                        results.fill(0);
                         if let Some(dst) = results.first_mut() {
                             *dst = err_code;
                         }
@@ -1305,13 +1306,12 @@ impl KernelBridge for CraneliftBridge {
                                     shadow,
                                     temen_ir::durable_abi::STATE_UNWINDING,
                                 );
-                                if let Some(dst) = results.first_mut() {
-                                    *dst = 0;
-                                }
+                                results.fill(0);
                                 return Ok(BridgeCapOutcome::Ready);
                             }
                         }
                     }
+                    results.fill(0);
                     if let Some(dst) = results.first_mut() {
                         *dst = temen_ir::errno::ENOSYS;
                     }
@@ -1319,6 +1319,7 @@ impl KernelBridge for CraneliftBridge {
                 }
                 CapResult::SpawnProcess(plan) => {
                     let pid_or_err = execute_spawn_process(&self.world, plan);
+                    results.fill(0);
                     if let Some(dst) = results.first_mut() {
                         *dst = pid_or_err;
                     }
@@ -1329,6 +1330,7 @@ impl KernelBridge for CraneliftBridge {
                 }
                 CapResult::Kernel(CapOutcome::Ready(vals)) => {
                     self.world.maybe_activate_pending_freeze();
+                    results.fill(0);
                     for (dst, &src) in results.iter_mut().zip(vals.iter()) {
                         *dst = src;
                     }

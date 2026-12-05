@@ -903,7 +903,7 @@ impl Runtime {
     /// Block a parallel carrier untimed on the cooperative doorbell while participating in
     /// linearizable last-sleeper deadlock detection via `carrier_state` (drained atomically inside
     /// `on_wake` before any waker returns).
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) fn wait_doorbell_untimed_checked(
         &self,
         seen_epoch: u64,
@@ -1769,10 +1769,9 @@ impl Engine {
     /// Default entry function when spawned as a §14 child: `"_start"`, else `"main"`, else
     /// `fork_entry()` (when `TransformOpts::fork` placed a barrier at func 0), else `0`.
     pub fn child_entry_func(&self) -> u32 {
-        self.export_func("_start")
-            .or_else(|| self.export_func("main"))
-            .or_else(|| self.fork_entry())
-            .unwrap_or(0)
+        // #2219: §14 child images and POSIX exec/pspawn images always enter at function 0
+        // (or `fork_entry` when fork-instrumented), never a non-zero `"main"` / `"_start"` export.
+        self.fork_entry().unwrap_or(0)
     }
 
     /// §2.2: true iff `impl_exports[export_idx]` is a pager export with exact interface
@@ -2243,6 +2242,14 @@ pub(crate) fn dispatch_cap_call(
             mem_arc.as_deref(),
         );
         return DispatchOutcome::Result(finish_host_cap_result(world, res));
+    }
+
+    // #2361: enforce exact result count and minimum arg count for every engine-served op before
+    // running the op (`temen_ir::served_contract`).
+    if let Some((req_args, req_results)) = temen_ir::served_contract(type_id, op) {
+        if args.len() < req_args.len() || usize::from(nresults) != req_results.len() {
+            return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
+        }
     }
 
     // 1. Reflection & self-service (`CAP_SELF_TYPE_ID`).

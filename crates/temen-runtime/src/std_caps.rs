@@ -672,13 +672,28 @@ impl CapHandler for StdPowerbox {
                             return CapOutcome::Ready(vec![errno::EFAULT]);
                         };
                         let ptr = args[0] as u64;
-                        let len = args[1].max(0) as usize;
-                        if len == 0 {
+                        let len_u64 = args[1] as u64;
+                        if len_u64 == 0 {
                             return CapOutcome::Ready(vec![0]);
                         }
-                        let mut buf = vec![0u8; len];
-                        if mem.read_bytes(ptr, &mut buf).is_err() {
+                        if ptr
+                            .checked_add(len_u64)
+                            .is_none_or(|end| end > mem.reserved_size())
+                        {
                             return CapOutcome::Ready(vec![errno::EFAULT]);
+                        }
+                        let len = len_u64 as usize;
+                        const CHUNK: usize = 64 * 1024;
+                        let mut buf = Vec::new();
+                        let mut off = 0usize;
+                        let mut tmp = vec![0u8; len.min(CHUNK)];
+                        while off < len {
+                            let step = (len - off).min(CHUNK);
+                            if mem.read_bytes(ptr + off as u64, &mut tmp[..step]).is_err() {
+                                return CapOutcome::Ready(vec![errno::EFAULT]);
+                            }
+                            buf.extend_from_slice(&tmp[..step]);
+                            off += step;
                         }
                         if is_out {
                             st.stdout.extend_from_slice(&buf);
