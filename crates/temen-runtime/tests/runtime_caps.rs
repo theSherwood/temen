@@ -1485,9 +1485,23 @@ export 0 interface "vault" 2 { 1, 2 }
 data 32768 "addrspace"
 func () -> (i64) {
 block 0 () {
+  vz = i64.const 0
+  br 1 (vz)
+}
+block 1 (vdone: i64) {
+  v2 = i64.const 2
+  vmore = i64.lt_s vdone v2
+  br_if vmore 2 (vdone) 3 ()
+}
+block 2 (vdone2: i64) {
   vh0 = i32.const 0
-  vs1 = svc.wait vh0
-  vs2 = svc.wait vh0
+  vn = svc.wait vh0
+  vz0 = i64.const 0
+  vpos = i64.gt_s vn vz0
+  vnext = i64.add vdone2 vn
+  br_if vpos 1 (vnext) 3 ()
+}
+block 3 () {
   vz = i64.const 0
   return vz
 }

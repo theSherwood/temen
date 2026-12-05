@@ -759,22 +759,61 @@ impl KernelMemory {
         })
     }
 
-    /// §2.2: switch this window into demand-paged mode before launching a paged child.
-    /// Protects `[0, mapped)` as `PROT_NONE`, marks every page `PageProt::None`, and installs
-    /// the `declared_pages + 1`-byte access table (sentinel = `PAGE_READ | PAGE_WRITE`).
+    /// §2.2 / #2164 / #2438: switch this window into demand-paged mode before launching a paged
+    /// child. Marks every page in `[0, mapped)` as `PageProt::None` and `PROT_NONE`, except pages
+    /// fenced by the declared shadow arena (`ShadowArena::fences`), which keep their existing
+    /// protection and hardware mapping so the runtime's control words and shadow arena are never
+    /// demand-paged. Installs the `declared_pages + 1`-byte access table (sentinel =
+    /// `PAGE_READ | PAGE_WRITE`).
     pub fn enable_demand_paging(&self) -> bool {
         let page = self.page_size();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let initial_bytes = self.mapped();
         let npages = initial_bytes.div_ceil(page) as usize;
-        if initial_bytes > 0 && !self.window.protect(0, initial_bytes, Prot::None) {
-            return false;
+        let shadow = st.shadow;
+        // Apply hardware `Prot::None` to every contiguous non-fenced run in `[0, initial_bytes)`
+        // (coalesced to avoid splitting VMAs per page, #2268) while leaving shadow-arena pages
+        // mapped (#2164 / #2438).
+        let mut run_start: Option<u64> = None;
+        for pg in 0..npages {
+            let p = pg as u64;
+            if shadow.is_some_and(|sh| sh.fences(p, p, page)) {
+                if let Some(start) = run_start.take() {
+                    let end = (p * page).min(initial_bytes);
+                    if end > start && !self.window.protect(start, end - start, Prot::None) {
+                        return false;
+                    }
+                }
+            } else if run_start.is_none() {
+                run_start = Some(p * page);
+            }
+        }
+        if let Some(start) = run_start {
+            if initial_bytes > start
+                && !self
+                    .window
+                    .protect(start, initial_bytes - start, Prot::None)
+            {
+                return false;
+            }
         }
         st.prots.resize(npages, PageProt::None);
-        for p in st.prots.iter_mut().take(npages) {
-            *p = PageProt::None;
+        let mut tbl: Vec<AtomicU8> = Vec::with_capacity(npages + 1);
+        for pg in 0..npages {
+            let p = pg as u64;
+            let prot = if shadow.is_some_and(|sh| sh.fences(p, p, page)) {
+                st.prots[pg]
+            } else {
+                st.prots[pg] = PageProt::None;
+                PageProt::None
+            };
+            let bits = match prot {
+                PageProt::None => 0,
+                PageProt::Ro => temen_ir::PAGE_READ,
+                PageProt::Rw => temen_ir::PAGE_READ | temen_ir::PAGE_WRITE,
+            };
+            tbl.push(AtomicU8::new(bits));
         }
-        let mut tbl: Vec<AtomicU8> = (0..npages).map(|_| AtomicU8::new(0)).collect();
         tbl.push(AtomicU8::new(temen_ir::PAGE_READ | temen_ir::PAGE_WRITE));
         self.demand_limit.store(initial_bytes, Ordering::Release);
         let _ = self.access_table.set(tbl.into());
@@ -4043,12 +4082,7 @@ fn compile_kernel_unit_inner(
         .get(fork_entry.unwrap_or(0) as usize)
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
-    let durable_instrumented = m.memory.as_ref().and_then(|mem| mem.shadow).is_some()
-        && m.funcs.iter().any(|f| {
-            f.blocks
-                .iter()
-                .any(|b| b.insts.iter().any(|i| matches!(i, Inst::DurableShadowBase)))
-        });
+    let durable_instrumented = temen_ir::module_is_durable(m);
 
     Ok((
         CompiledKernelModule {

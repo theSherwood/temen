@@ -744,12 +744,7 @@ pub fn compile_module_with_ref_slots(
         .first()
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
-    let durable_instrumented = m.memory.as_ref().and_then(|mem| mem.shadow).is_some()
-        && m.funcs.iter().any(|f| {
-            f.blocks
-                .iter()
-                .any(|b| b.insts.iter().any(|i| matches!(i, Inst::DurableShadowBase)))
-        });
+    let durable_instrumented = temen_ir::module_is_durable(m);
 
     Ok(Code {
         funcs,
