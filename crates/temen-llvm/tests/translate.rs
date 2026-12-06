@@ -10087,7 +10087,7 @@ int dist(int n) {
 /// alloca ordinal → frame offset chain is correct, not merely structurally plausible.
 #[test]
 fn llvm_o0_variables_read_at_runtime() {
-    use temen_interp::{Inspector, IrPc, Stop, VarValue};
+    use temen_run::debug::{Inspector, IrPc, Stop, Value, VarValue};
 
     let src = "\
 struct Point { int x; int y; };
@@ -10146,8 +10146,8 @@ int dist(int n) {
 /// optimization make the parameter inspectable for free (DEBUGGING.md slice 26).
 #[test]
 fn llvm_og_ingests_argument_via_dbg_value_ssalist() {
-    use temen_interp::{Inspector, IrPc, Stop, VarValue};
     use temen_ir::{Encoding, TypeDef, VarLoc};
+    use temen_run::debug::{Inspector, IrPc, Stop, Value, VarValue};
 
     // A loop keeps `n` live across multiple blocks, so the SsaList spans more than the entry block.
     let src = "\
@@ -10220,8 +10220,8 @@ int scaled(int n) {
 /// frame, with its structured type. Reads back its data-segment value at runtime.
 #[test]
 fn llvm_ingests_source_globals_as_fixed_vars() {
-    use temen_interp::{Inspector, IrPc, Stop, VarValue};
     use temen_ir::{TypeDef, VarLoc};
+    use temen_run::debug::{Inspector, IrPc, Stop, Value, VarValue};
 
     let src = "\
 int counter = 7;
@@ -11729,8 +11729,8 @@ fn compute() -> i32 {
 /// driving the same shadowing resolution as chibicc/wasm.
 #[test]
 fn llvm_o0_resolves_shadowed_locals_by_lexical_scope() {
-    use temen_interp::{Inspector, IrPc, Stop, VarValue};
     use temen_ir::VarLoc;
+    use temen_run::debug::{Inspector, IrPc, Stop, Value, VarValue};
 
     let src = "\
 int f(int n) {

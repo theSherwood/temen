@@ -24,9 +24,9 @@
 //! Run: `cargo test -p temen-llvm --test lua_futamura_vmstate -- --nocapture`
 //! (`--features temen-peval/trace` prints the first blocker if a further wall remains).
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::Module;
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 const SCRIPT: &str = "local x = 0\nfor i = 1, 50 do x = x + 3 end\nreturn x\n";
 const CAPTURE_LEN: usize = 8 << 20;

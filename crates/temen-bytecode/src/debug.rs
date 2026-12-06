@@ -612,13 +612,9 @@ pub fn poll_value_watch(code: &Code, state: &ExecState, watch: &mut ValueWatch) 
         let Some(cur) = state.read_ssa_at(code, frame_from_top, pc.block, pc.inst, v) else {
             continue;
         };
-        if let Some(prev) = watch.last {
-            if prev != cur {
-                watch.last = Some(cur);
-                return Some(cur);
-            }
-        } else {
+        if watch.last != Some(cur) {
             watch.last = Some(cur);
+            return Some(cur);
         }
         return None;
     }

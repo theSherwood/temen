@@ -1807,6 +1807,33 @@ pub(crate) fn run_kernel_native(
     run_kernel_func_native(module, 0, args, limits)
 }
 
+/// Build a forward-only [`temen_runtime::debug::DebugInspector`] over `inst`'s powerbox setup
+/// (`Backend::Bytecode` / `RuntimeDebugSession`), replacing legacy `temen_interp::Inspector`.
+pub(crate) fn build_debug_inspector(
+    inst: &Instance,
+    stdin: Vec<u8>,
+    fuel: u64,
+) -> temen_runtime::debug::DebugInspector {
+    let limits = Limits {
+        fuel: Some(fuel),
+        ..Limits::default()
+    };
+    let setup = build_native_setup(
+        Backend::Bytecode,
+        inst,
+        &inst.module,
+        &stdin,
+        &limits,
+        None,
+        &[],
+        false,
+        None,
+    )
+    .expect("build_debug_inspector: native powerbox setup");
+    temen_runtime::debug::DebugInspector::attach_with_config(&inst.module, 0, &[], setup.cfg)
+        .expect("build_debug_inspector: attach")
+}
+
 /// Execute an `Instance` powerbox entry natively on `temen-runtime` (`Bytecode` Coop/Parallel or
 /// `Cranelift`). Returns `None` only if the run requires `Backend::TreeWalk` or an unmigrated
 /// opaque `HostCap::custom`.

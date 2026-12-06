@@ -500,6 +500,9 @@ pub struct RuntimeDebugSession {
     journal: UndoJournal,
     undo_steps: usize,
     replay_steps: usize,
+    /// When `true`, skip reverse-debugging history (checkpoints, undo journal, `sched_tape`,
+    /// `cap_tape`, `stoppable_history`) so forward-only capture runs at full speed with O(1) RAM.
+    forward_only: bool,
     /// Incremental `(turn, ctx_id, depth, has_source_loc)` history for O(1) depth-aware
     /// `step_back` target search (replaces the legacy O(N) probe replay).
     stoppable_history: Vec<(u64, u64, usize, bool)>,
@@ -572,6 +575,7 @@ impl RuntimeDebugSession {
             journal: UndoJournal::new(true),
             undo_steps: 0,
             replay_steps: 0,
+            forward_only: false,
             stoppable_history: Vec::new(),
             domain_modules,
             domain_breakpoints: HashSet::new(),
@@ -580,6 +584,30 @@ impl RuntimeDebugSession {
         sess.save_checkpoint();
         sess.save_undo_segment();
         Ok(sess)
+    }
+
+    /// Construct a forward-only [`RuntimeDebugSession`] that skips reverse-history recording
+    /// (checkpoints, undo journal, tapes) for fast breakpoint/watchpoint capture (e.g. Futamura).
+    pub fn new_forward_only(
+        engine: Engine,
+        entry_func: u32,
+        args: &[i64],
+        cfg: RunConfig,
+    ) -> Result<Self, Trap> {
+        let mut sess = Self::new(engine, entry_func, args, cfg)?;
+        sess.set_forward_only(true);
+        Ok(sess)
+    }
+
+    /// Enable or disable forward-only mode (disables checkpointing, undo journal, and replay
+    /// tapes, and drops any buffered history when enabled).
+    pub fn set_forward_only(&mut self, on: bool) {
+        self.forward_only = on;
+        if on {
+            self.set_journal_armed(false);
+            self.checkpoints.clear();
+            self.stoppable_history.clear();
+        }
     }
 
     /// Root domain's [`DomainControl`] (allows tests/DAP frontends to call `set_paused`, `kill`,
@@ -785,11 +813,21 @@ impl RuntimeDebugSession {
     pub fn add_value_watch(&mut self, func: u32, site: ValueSite) -> u32 {
         let id = self.next_watch_id;
         self.next_watch_id += 1;
+        let last = self.selected_task().and_then(|task| {
+            let img = task.world.image();
+            let mut probe = ValueWatch {
+                id,
+                func,
+                site: site.clone(),
+                last: None,
+            };
+            poll_value_watch(img.code(), &task.exec, &mut probe)
+        });
         self.value_watches.push(ValueWatch {
             id,
             func,
             site,
-            last: None,
+            last,
         });
         id
     }
@@ -872,6 +910,28 @@ impl RuntimeDebugSession {
             name,
             width,
         )
+    }
+
+    /// Read raw SSA register `val_idx` in the current block of `frame_depth` (`0` = innermost
+    /// active frame), returning `(func, block, reg)` if the value has been defined by this stop.
+    pub fn read_ssa_raw(
+        &self,
+        frame_depth: usize,
+        val_idx: usize,
+    ) -> Option<(u32, u32, temen_bytecode::Reg)> {
+        let task = self.selected_task()?;
+        let img = task.world.image();
+        let code = img.code();
+        let pcs = task.exec.frames_ir(code);
+        let pc = *pcs.get(frame_depth)?;
+        let reg = task.exec.read_ssa_at(
+            code,
+            frame_depth,
+            pc.block,
+            pc.inst,
+            u32::try_from(val_idx).ok()?,
+        )?;
+        Some((pc.func, pc.block, reg))
     }
 
     /// Resolve a variable's guest window address (if memory-resident) at `frame_depth`.
@@ -2134,7 +2194,7 @@ impl RuntimeDebugSession {
         let pending_fault_addr = mem_ev.map(|ev| ev.fault_addr());
 
         self.last_ran = Some((task.world.domain.id, task.ctx));
-        if !self.replaying {
+        if !self.replaying && !self.forward_only {
             self.sched_tape.record(task.world.domain.id, task.ctx);
             if let Some(pc) = cur_pc {
                 let sourced = code
@@ -3018,7 +3078,7 @@ impl RuntimeDebugSession {
                         // #2554: live `fork()` through `DomainWorld` — never `Declined`!
                         let pid_or_err =
                             execute_fork_bytecode(&task.world, &task.exec, task.tls, plan);
-                        if !self.replaying {
+                        if !self.replaying && !self.forward_only {
                             self.cap_tape.record(CapTapeRecord {
                                 turn: cur_turn,
                                 domain: task.world.domain.id,
@@ -3035,7 +3095,7 @@ impl RuntimeDebugSession {
                     CapResult::SpawnProcess(plan) => {
                         self.journal.clear(cur_turn.saturating_add(1));
                         let pid_or_err = execute_spawn_process(&task.world, plan);
-                        if !self.replaying {
+                        if !self.replaying && !self.forward_only {
                             self.cap_tape.record(CapTapeRecord {
                                 turn: cur_turn,
                                 domain: task.world.domain.id,
@@ -3054,7 +3114,7 @@ impl RuntimeDebugSession {
                     }
                     CapResult::ReadyInline(vals, len) => {
                         let slice = &vals[..usize::from(len).min(vals.len())];
-                        if !self.replaying {
+                        if !self.replaying && !self.forward_only {
                             self.cap_tape.record(CapTapeRecord {
                                 turn: cur_turn,
                                 domain: task.world.domain.id,
@@ -3076,7 +3136,7 @@ impl RuntimeDebugSession {
                         }
                     }
                     CapResult::Kernel(CapOutcome::Ready(vals)) => {
-                        if !self.replaying {
+                        if !self.replaying && !self.forward_only {
                             self.cap_tape.record(CapTapeRecord {
                                 turn: cur_turn,
                                 domain: task.world.domain.id,
@@ -3282,6 +3342,9 @@ impl RuntimeDebugSession {
     }
 
     fn maybe_checkpoint(&mut self) {
+        if self.forward_only {
+            return;
+        }
         self.maybe_save_undo_segment();
         if !self.replaying
             && self.turn > 0
@@ -3366,5 +3429,389 @@ impl GuestMem for DebugMemReader<'_> {
 
     fn page_runs(&self) -> Vec<PageRun> {
         self.0.page_runs()
+    }
+}
+
+// ---- Shared Debug Inspector Types & Forward-Capture Facade (Invariant 15) ----------------------
+
+/// Module-qualified IR instruction coordinate shared by `temen-dap` and [`DebugInspector`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ModulePc {
+    pub module: u32,
+    pub func: temen_ir::FuncIdx,
+    pub block: usize,
+    pub inst: usize,
+}
+
+/// Source location resolved from §6 debug info.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceLoc {
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub library: bool,
+}
+
+/// Typed guest value surfaced by debugger returns and variable/SSA inspection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DebugValue {
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Ref(u64),
+    V128([u8; 16]),
+}
+
+impl DebugValue {
+    pub fn to_raw_i64(self) -> i64 {
+        match self {
+            DebugValue::I32(x) => x as i64,
+            DebugValue::I64(x) => x,
+            DebugValue::F32(x) => x.to_bits() as i64,
+            DebugValue::F64(x) => x.to_bits() as i64,
+            DebugValue::Ref(x) => x as i64,
+            DebugValue::V128(b) => {
+                i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+            }
+        }
+    }
+
+    pub fn from_raw_i64(raw: i64, ty: Option<temen_ir::ValType>) -> Self {
+        match ty {
+            Some(temen_ir::ValType::I32) => DebugValue::I32(raw as i32),
+            Some(temen_ir::ValType::F32) => DebugValue::F32(f32::from_bits(raw as u32)),
+            Some(temen_ir::ValType::F64) => DebugValue::F64(f64::from_bits(raw as u64)),
+            Some(temen_ir::ValType::Ref) => DebugValue::Ref(raw as u64),
+            _ => DebugValue::I64(raw),
+        }
+    }
+
+    pub fn from_reg(r: temen_bytecode::Reg, ty: temen_ir::ValType) -> Self {
+        match ty {
+            temen_ir::ValType::I32 | temen_ir::ValType::Cap => DebugValue::I32(r.i32()),
+            temen_ir::ValType::I64 => DebugValue::I64(r.i64()),
+            temen_ir::ValType::F32 => DebugValue::F32(r.f32()),
+            temen_ir::ValType::F64 => DebugValue::F64(r.f64()),
+            temen_ir::ValType::Ref => DebugValue::Ref(r.u64()),
+            temen_ir::ValType::V128 => DebugValue::V128(r.0.to_le_bytes()),
+        }
+    }
+}
+
+/// Variable read result: either a promoted SSA register value or raw window bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DebugVarValue {
+    Value(DebugValue),
+    Bytes(Vec<u8>),
+}
+
+/// Opaque watchpoint handle returned by [`DebugInspector::set_watchpoint`] and `temen-dap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WatchId(u32);
+
+impl WatchId {
+    pub fn from_raw(raw: u32) -> Self {
+        WatchId(raw)
+    }
+
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Why a debug execution paused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    Breakpoint,
+    Step,
+    Pause,
+    Watchpoint { addr: u64, write: bool },
+    StdinPark,
+    CapPark { id: u64 },
+}
+
+/// Result of advancing a debug session.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InspectorStop {
+    Break { reason: StopReason, pc: ModulePc },
+    Finished(Result<Vec<DebugValue>, Trap>),
+    Blocked,
+}
+
+/// Convert a bytecode [`temen_bytecode::Reg`] into a typed [`DebugValue`] using §6 debug info
+/// (shared by `temen-dap` and [`DebugInspector`]).
+pub fn reg_to_debug_value(
+    r: temen_bytecode::Reg,
+    di: Option<&temen_ir::DebugInfo>,
+    func: u32,
+    name: &str,
+    width: usize,
+) -> DebugValue {
+    if let Some(di) = di {
+        if let Some(v) = di
+            .vars
+            .iter()
+            .find(|v| (v.func == func || v.func == u32::MAX) && v.name == name)
+        {
+            if let Some(tid) = v.type_id {
+                if let Some(temen_ir::TypeDef::Base { encoding, size, .. }) =
+                    di.types.get(tid as usize)
+                {
+                    match (encoding, *size) {
+                        (temen_ir::Encoding::Float, 4) => return DebugValue::F32(r.f32()),
+                        (temen_ir::Encoding::Float, 8) => return DebugValue::F64(r.f64()),
+                        (_, 1..=4) => return DebugValue::I32(r.i32()),
+                        (_, 16) => return DebugValue::V128(r.0.to_le_bytes()),
+                        _ => return DebugValue::I64(r.i64()),
+                    }
+                }
+            }
+            match v.ty.as_str() {
+                "float" | "f32" => return DebugValue::F32(r.f32()),
+                "double" | "f64" => return DebugValue::F64(r.f64()),
+                "v128" => return DebugValue::V128(r.0.to_le_bytes()),
+                "i32" | "int" | "unsigned int" | "signed int" => return DebugValue::I32(r.i32()),
+                _ => {}
+            }
+        }
+    }
+    match width {
+        16 => DebugValue::V128(r.0.to_le_bytes()),
+        4 => DebugValue::I32(r.i32()),
+        _ => DebugValue::I64(r.i64()),
+    }
+}
+
+/// Forward-only debugger & state-capture inspector over [`RuntimeDebugSession`] (`Engine::Bytecode`),
+/// replacing the retired `temen-interp::Inspector` for programmatic breakpoint/watchpoint capture
+/// (e.g. Futamura specialization and `temen-run::Instance::debug_attach`).
+pub struct DebugInspector {
+    sess: RuntimeDebugSession,
+    module: temen_ir::Module,
+    entry_func: temen_ir::FuncIdx,
+    type_cache: std::sync::Mutex<HashMap<u32, Vec<Vec<temen_ir::ValType>>>>,
+}
+
+impl DebugInspector {
+    /// Attach to `module`'s `func(args)` with a deny-all `RunConfig` and `fuel` limit.
+    pub fn attach(
+        module: &temen_ir::Module,
+        func: temen_ir::FuncIdx,
+        args: &[DebugValue],
+        fuel: u64,
+    ) -> Self {
+        let declared_win = module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
+        let cfg = RunConfig {
+            limits: temen_kernel::Limits {
+                fuel,
+                mem: temen_kernel::Limits::default().mem.max(declared_win),
+                ..temen_kernel::Limits::default()
+            },
+            reserved_size_log2: Some(temen_ir::default_reserved_log2()),
+            ..RunConfig::default()
+        };
+        Self::attach_with_config(module, func, args, cfg).expect("DebugInspector::attach")
+    }
+
+    /// Attach to `module`'s `func(args)` with a caller-supplied [`RunConfig`] (e.g. a powerbox
+    /// setup built by `temen-run::Instance::debug_attach`).
+    pub fn attach_with_config(
+        module: &temen_ir::Module,
+        func: temen_ir::FuncIdx,
+        args: &[DebugValue],
+        mut cfg: RunConfig,
+    ) -> Result<Self, String> {
+        if cfg.reserved_size_log2.is_none() {
+            cfg.reserved_size_log2 = Some(temen_ir::default_reserved_log2());
+        }
+        let engine = crate::compile_bytecode(module).map_err(|e| format!("{e:?}"))?;
+        let raw_args: Vec<i64> = args.iter().copied().map(DebugValue::to_raw_i64).collect();
+        let sess = RuntimeDebugSession::new_forward_only(engine, func, &raw_args, cfg)
+            .map_err(|t| format!("debug attach trapped: {t:?}"))?;
+        Ok(Self {
+            sess,
+            module: module.clone(),
+            entry_func: func,
+            type_cache: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn set_breakpoint(&mut self, pc: ModulePc) {
+        self.sess.add_breakpoint(IrPc {
+            func: pc.func,
+            block: pc.block as u32,
+            inst: pc.inst as u32,
+        });
+    }
+
+    pub fn clear_breakpoint(&mut self, pc: ModulePc) -> bool {
+        let bpc = IrPc {
+            func: pc.func,
+            block: pc.block as u32,
+            inst: pc.inst as u32,
+        };
+        let had = self.sess.is_breakpoint(bpc);
+        self.sess.remove_breakpoint(bpc);
+        had
+    }
+
+    pub fn set_watchpoint(&mut self, addr: u64, len: u64, kind: WatchKind) -> WatchId {
+        WatchId::from_raw(self.sess.add_mem_watch(addr, len, kind))
+    }
+
+    pub fn run_until_stop(&mut self) -> InspectorStop {
+        let stop = self.sess.run_until_stop();
+        self.map_stop(stop)
+    }
+
+    pub fn step(&mut self) -> InspectorStop {
+        let stop = self.sess.step_in();
+        self.map_stop(stop)
+    }
+
+    pub fn step_out(&mut self) -> InspectorStop {
+        let stop = self.sess.step_out();
+        self.map_stop(stop)
+    }
+
+    pub fn clock(&self) -> u64 {
+        self.sess.turn()
+    }
+
+    pub fn read_ir_value(&self, frame_from_top: usize, value_idx: usize) -> Option<DebugValue> {
+        let (func, block, reg) = self.sess.read_ssa_raw(frame_from_top, value_idx)?;
+        let ty = {
+            let mut cache = self.type_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let ftypes = cache.entry(func).or_insert_with(|| {
+                let Some(f) = self.module.funcs.get(func as usize) else {
+                    return Vec::new();
+                };
+                temen_verify::func_value_types(
+                    f,
+                    &self.module.funcs,
+                    &self.module.types,
+                    self.module.memory.is_some(),
+                )
+            });
+            *ftypes.get(block as usize)?.get(value_idx)?
+        };
+        Some(DebugValue::from_reg(reg, ty))
+    }
+
+    pub fn read_var(
+        &self,
+        frame_from_top: usize,
+        name: &str,
+        width: usize,
+    ) -> Option<DebugVarValue> {
+        match self.sess.read_var(frame_from_top, name, width)? {
+            VarValue::Bytes(b) => Some(DebugVarValue::Bytes(b)),
+            VarValue::Reg(r) => {
+                let m = self.sess.selected_module();
+                let di = self.sess.debug_info_for(m);
+                let func = self
+                    .sess
+                    .frames()
+                    .get(frame_from_top)
+                    .map(|pc| pc.func)
+                    .unwrap_or(0);
+                Some(DebugVarValue::Value(reg_to_debug_value(
+                    r,
+                    di.as_deref(),
+                    func,
+                    name,
+                    width,
+                )))
+            }
+        }
+    }
+
+    pub fn read_window(&self, addr: u64, len: usize) -> Result<Vec<u8>, Trap> {
+        self.sess.read_window(addr, len)
+    }
+
+    fn current_pc(&self) -> Option<ModulePc> {
+        let pc = self.sess.current_ir_pc()?;
+        Some(ModulePc {
+            module: self.sess.selected_module(),
+            func: pc.func,
+            block: pc.block as usize,
+            inst: pc.inst as usize,
+        })
+    }
+
+    fn map_exit(&self, exit: &ContextExit) -> InspectorStop {
+        match exit {
+            ContextExit::Returned(raws) => {
+                let res_tys = self
+                    .module
+                    .funcs
+                    .get(self.entry_func as usize)
+                    .map(|f| f.results.as_slice())
+                    .unwrap_or(&[]);
+                let vals = raws
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &r)| DebugValue::from_raw_i64(r, res_tys.get(i).copied()))
+                    .collect();
+                InspectorStop::Finished(Ok(vals))
+            }
+            ContextExit::Exited(code) => InspectorStop::Finished(Err(Trap::Exit(*code))),
+            ContextExit::Trapped(t) => InspectorStop::Finished(Err(*t)),
+        }
+    }
+
+    fn map_stop(&self, stop: DebugStop) -> InspectorStop {
+        match stop {
+            DebugStop::Step => {
+                if let Some(exit) = self.sess.exited() {
+                    return self.map_exit(exit);
+                }
+                match self.current_pc() {
+                    Some(pc) => InspectorStop::Break {
+                        reason: StopReason::Step,
+                        pc,
+                    },
+                    None => InspectorStop::Blocked,
+                }
+            }
+            DebugStop::Breakpoint(pc) => InspectorStop::Break {
+                reason: StopReason::Breakpoint,
+                pc: ModulePc {
+                    module: self.sess.selected_module(),
+                    func: pc.func,
+                    block: pc.block as usize,
+                    inst: pc.inst as usize,
+                },
+            },
+            DebugStop::MemWatch { access, .. } => match self.current_pc() {
+                Some(pc) => InspectorStop::Break {
+                    reason: StopReason::Watchpoint {
+                        addr: access.addr,
+                        write: access.write,
+                    },
+                    pc,
+                },
+                None => InspectorStop::Blocked,
+            },
+            DebugStop::ValueWatch { .. } => match self.current_pc() {
+                Some(pc) => InspectorStop::Break {
+                    reason: StopReason::Watchpoint {
+                        addr: 0,
+                        write: true,
+                    },
+                    pc,
+                },
+                None => InspectorStop::Blocked,
+            },
+            DebugStop::Idle => {
+                if let Some(exit) = self.sess.exited() {
+                    return self.map_exit(exit);
+                }
+                InspectorStop::Blocked
+            }
+            DebugStop::Exited(exit) => self.map_exit(&exit),
+        }
     }
 }

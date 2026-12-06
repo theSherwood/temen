@@ -35,9 +35,9 @@
 //!
 //! Usage: cargo run --release --example qjs_dispatch_fold -- /tmp/qjs_bc/qjs_full.ll
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::{Inst, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 const CAP: usize = 8 << 20;
 const DISPATCH: usize = 1836; // block with the 1837-target opcode br_table (from qjs_probe)

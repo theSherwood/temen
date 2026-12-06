@@ -21,9 +21,10 @@ mod peval_capture;
 use std::process::Command;
 
 use peval_capture::{discover, dispatch_block, rd_u64, Located, TargetDesc};
-use temen_interp::{Inspector, Value};
+use temen_interp::Value;
 use temen_ir::{Func, Module, Terminator};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
+use temen_run::debug::{Inspector, Value as DebugValue};
 
 // State is a struct at a fixed address: pc at vm+0, r[16] at vm+8. `resume` resumes from vm.pc.
 // Program: `for n iterations: r1 += 7` counting down r0. resume returns r1. Result = 7·n.
@@ -182,9 +183,9 @@ fn struct_vm_rolls_via_safepoint_capture() {
             &built.module,
             built.run,
             &[
-                Value::I64(built.sp),
-                Value::I64(built.prog_addr),
-                Value::I64(n),
+                DebugValue::I64(built.sp),
+                DebugValue::I64(built.prog_addr),
+                DebugValue::I64(n),
             ],
             u64::MAX,
         )

@@ -18,9 +18,10 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_dispatch_bench -- --nocapture`
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
+use temen_interp::Value;
 use temen_ir::{Data, Inst, Module, Terminator};
 use temen_peval::{specialize_with_config, SpecConfig};
+use temen_run::debug::{IrPc, Stop, StopReason, Value as DebugValue};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -333,7 +334,7 @@ fn capture_bytecode(script: &str) -> Vec<u32> {
             ..
         } => {
             let ci = match insp.read_ir_value(0, 2) {
-                Some(Value::I64(v)) => v as u64,
+                Some(DebugValue::I64(v)) => v as u64,
                 o => panic!("{o:?}"),
             };
             (

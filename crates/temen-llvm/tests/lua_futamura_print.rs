@@ -32,9 +32,9 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_print -- --nocapture`
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 const SCRIPT: &str = "local x = 0\nfor i = 1, 50 do x = x + 3 end\nprint(x)\n";
 const CAPTURE_LEN: usize = 8 << 20;

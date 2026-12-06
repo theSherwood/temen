@@ -33,8 +33,8 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_call_probe -- --nocapture`
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::{Inst, Module, Terminator};
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 // A script whose hot loop calls a *Lua* function each iteration (the case the print-chunk deopts).
 const SCRIPT: &str = "local function add(a, b) return a + b end\n\

@@ -12,12 +12,16 @@ use temen_bytecode::debug::{
     func_name as bc_func_name, source_loc as bc_source_loc, IrPc as BcIrPc, VarValue as BcVarValue,
 };
 use temen_fs::{FsSeed, MemFsHandle};
-use temen_ir::{DebugInfo, Encoding, FuncIdx, Inst, Module, TypeDef, ValType};
+use temen_ir::{DebugInfo, FuncIdx, Inst, Module, ValType};
 pub use temen_kernel::Trap;
 use temen_kernel::{ContextExit, DomainId, Limits, PageProt};
 use temen_runtime::debug::{
-    AccessSinkFn, BlockedOn, DebugStop, JournalPolicy, MemEvent, SchedSinkFn, SchedTraceEvent,
-    CHECKPOINT_STRIDE as RT_CHECKPOINT_STRIDE,
+    reg_to_debug_value as reg_to_value, AccessSinkFn, BlockedOn, DebugStop, JournalPolicy,
+    MemEvent, SchedSinkFn, SchedTraceEvent, CHECKPOINT_STRIDE as RT_CHECKPOINT_STRIDE,
+};
+pub use temen_runtime::debug::{
+    DebugValue as Value, DebugVarValue as VarValue, InspectorStop as Stop, ModulePc as IrPc,
+    SourceLoc, StopReason, WatchId,
 };
 use temen_runtime::{
     compile_bytecode, CapRouter, DeclaredCapHub, GrantKind, InitialGrant, RunConfig,
@@ -25,76 +29,6 @@ use temen_runtime::{
 };
 
 use crate::json::Json;
-
-/// Module-qualified IR instruction coordinate used by the DAP server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct IrPc {
-    pub module: u32,
-    pub func: FuncIdx,
-    pub block: usize,
-    pub inst: usize,
-}
-
-/// Source location resolved from §6 debug info.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceLoc {
-    pub file: String,
-    pub line: u32,
-    pub col: u32,
-    pub library: bool,
-}
-
-/// Typed guest value surfaced by DAP returns and variable inspection.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Value {
-    I32(i32),
-    I64(i64),
-    F32(f32),
-    F64(f64),
-    Ref(u64),
-    V128([u8; 16]),
-}
-
-/// Variable read result: either a promoted SSA register value or raw window bytes.
-#[derive(Clone, Debug, PartialEq)]
-pub enum VarValue {
-    Value(Value),
-    Bytes(Vec<u8>),
-}
-
-/// Opaque watchpoint handle returned by [`Debuggee::set_watchpoint`] /
-/// [`Debuggee::set_value_watchpoint`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WatchId(u32);
-
-impl WatchId {
-    pub fn from_raw(raw: u32) -> Self {
-        WatchId(raw)
-    }
-
-    pub fn raw(self) -> u32 {
-        self.0
-    }
-}
-
-/// Why a debug execution paused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StopReason {
-    Breakpoint,
-    Step,
-    Pause,
-    Watchpoint { addr: u64, write: bool },
-    StdinPark,
-    CapPark { id: u64 },
-}
-
-/// Result of advancing a debug session.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Stop {
-    Break { reason: StopReason, pc: IrPc },
-    Finished(Result<Vec<Value>, Trap>),
-    Blocked,
-}
 
 /// Custom host capability type IDs used internally by [`BytecodeBackend`] for `vm_fs` and DAP
 /// declared `hostCaps` (`#1323`, `#1366`).
@@ -138,24 +72,11 @@ fn module_spawns_threads(m: &Module) -> bool {
 }
 
 fn value_to_i64(v: Value) -> i64 {
-    match v {
-        Value::I32(x) => x as i64,
-        Value::I64(x) => x,
-        Value::F32(x) => x.to_bits() as i64,
-        Value::F64(x) => x.to_bits() as i64,
-        Value::Ref(x) => x as i64,
-        Value::V128(b) => i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-    }
+    v.to_raw_i64()
 }
 
 fn raw_to_value(raw: i64, ty: Option<ValType>) -> Value {
-    match ty {
-        Some(ValType::I32) => Value::I32(raw as i32),
-        Some(ValType::F32) => Value::F32(f32::from_bits(raw as u32)),
-        Some(ValType::F64) => Value::F64(f64::from_bits(raw as u64)),
-        Some(ValType::Ref) => Value::Ref(raw as u64),
-        _ => Value::I64(raw),
-    }
+    Value::from_raw_i64(raw, ty)
 }
 
 fn to_dap_pc(module: u32, pc: BcIrPc) -> IrPc {
@@ -175,48 +96,8 @@ fn to_bc_pc(pc: IrPc) -> BcIrPc {
     }
 }
 
-fn reg_to_value(
-    r: temen_bytecode::Reg,
-    di: Option<&DebugInfo>,
-    func: u32,
-    name: &str,
-    width: usize,
-) -> Value {
-    if let Some(di) = di {
-        if let Some(v) = di
-            .vars
-            .iter()
-            .find(|v| (v.func == func || v.func == u32::MAX) && v.name == name)
-        {
-            if let Some(tid) = v.type_id {
-                if let Some(TypeDef::Base { encoding, size, .. }) = di.types.get(tid as usize) {
-                    match (encoding, *size) {
-                        (Encoding::Float, 4) => return Value::F32(r.f32()),
-                        (Encoding::Float, 8) => return Value::F64(r.f64()),
-                        (_, 1..=4) => return Value::I32(r.i32()),
-                        (_, 16) => return Value::V128(r.0.to_le_bytes()),
-                        _ => return Value::I64(r.i64()),
-                    }
-                }
-            }
-            match v.ty.as_str() {
-                "float" | "f32" => return Value::F32(r.f32()),
-                "double" | "f64" => return Value::F64(r.f64()),
-                "v128" => return Value::V128(r.0.to_le_bytes()),
-                "i32" | "int" | "unsigned int" | "signed int" => return Value::I32(r.i32()),
-                _ => {}
-            }
-        }
-    }
-    match width {
-        16 => Value::V128(r.0.to_le_bytes()),
-        4 => Value::I32(r.i32()),
-        _ => Value::I64(r.i64()),
-    }
-}
-
-/// The ~20 debug operations `DapServer` drives, abstracted behind a trait so `BytecodeBackend`
-/// (`temen-runtime::RuntimeDebugSession`) and the legacy `Inspector` share one DAP server.
+/// The ~20 debug operations `DapServer` drives on [`BytecodeBackend`]
+/// (`temen-runtime::RuntimeDebugSession`).
 pub trait Debuggee {
     // --- execution -------------------------------------------------------------------------------
     fn run_until_stop(&mut self) -> Stop;

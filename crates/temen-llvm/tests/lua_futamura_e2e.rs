@@ -12,9 +12,9 @@
 //! Equality means the residual performed every store the interpreter did, with the same final values —
 //! the projection is not just structurally clean but behaviorally faithful.
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::Module;
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 const SCRIPT: &str = "local x = 0\nfor i = 1, 50 do x = x + 3 end\nreturn x\n";
 const CAPTURE_LEN: usize = 8 << 20;
@@ -59,7 +59,7 @@ fn rd_i32(w: &[u8], a: u64) -> i32 {
 
 /// Attach, break at `luaV_execute` entry. Returns the inspector (still stopped at entry), the args
 /// (sp, L, ci), and the captured entry window.
-fn attach_at_entry(m: &Module, luav: u32) -> (temen_interp::Inspector, i64, i64, i64, Vec<u8>) {
+fn attach_at_entry(m: &Module, luav: u32) -> (temen_run::debug::Inspector, i64, i64, i64, Vec<u8>) {
     let inst = temen_run::instantiate(m.clone()).expect("instantiate");
     let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
     let mut insp = inst.debug_attach(SCRIPT.as_bytes().to_vec(), u64::MAX);

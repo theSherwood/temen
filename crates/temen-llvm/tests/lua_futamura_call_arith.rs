@@ -20,11 +20,11 @@
 //!
 //! See ISSUES.md I71. Run: `cargo test -p temen-llvm --test lua_futamura_call_arith -- --nocapture`
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, SpecArg, SpecConfig,
 };
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 const SCRIPT: &str = "local function add(a, b) return a + b end\nprint(add(2, 3) * 10)\n";
 const CAP: usize = 8 << 20;
@@ -84,7 +84,7 @@ fn pbl(m: &Module, luav: u32, pre: u32) -> (u32, u32) {
     }
     panic!();
 }
-fn entry(insp: &mut temen_interp::Inspector, luav: u32) -> (i64, u64, u64) {
+fn entry(insp: &mut temen_run::debug::Inspector, luav: u32) -> (i64, u64, u64) {
     let pc = IrPc {
         module: 0,
         func: luav,

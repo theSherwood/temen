@@ -17,9 +17,9 @@
 #![allow(dead_code)]
 
 use super::peval_capture::{self, Located, TargetDesc};
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::{Block, Func, Inst, LoadOp, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 const CAPTURE_LEN: usize = 8 << 20;
 // Lua 5.4.7 offsets (call-free loop ⇒ the 104-byte ci over-slice is safe: no adjacent-frame collision).
@@ -59,7 +59,7 @@ pub fn luav_execute(m: &Module) -> u32 {
         .func
 }
 
-fn read_entry(insp: &mut temen_interp::Inspector, luav: u32) -> (i64, u64, u64) {
+fn read_entry(insp: &mut temen_run::debug::Inspector, luav: u32) -> (i64, u64, u64) {
     let entry = IrPc {
         module: 0,
         func: luav,

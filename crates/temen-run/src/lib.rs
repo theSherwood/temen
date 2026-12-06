@@ -52,6 +52,16 @@ pub mod fs;
 mod held;
 pub mod posix;
 mod runtime_bridge;
+
+/// Forward-only debugger & state-capture inspector over `temen-runtime::RuntimeDebugSession`
+/// (`Engine::Bytecode`), replacing retired `temen_interp::Inspector` for programmatic capture.
+pub mod debug {
+    pub use temen_kernel::Trap;
+    pub use temen_runtime::debug::{
+        DebugInspector as Inspector, DebugValue as Value, DebugVarValue as VarValue,
+        InspectorStop as Stop, ModulePc as IrPc, SourceLoc, StopReason, WatchId, WatchKind,
+    };
+}
 pub use held::hold;
 pub use runtime_bridge::JitCodeCache;
 #[doc(hidden)]
@@ -5340,23 +5350,12 @@ impl Instance {
         })
     }
 
-    /// Grant the powerbox capabilities on `h` for function 0 and install the module's manifest
-    /// slot bindings: the name-bound registry (import order, slot i ↔ import i) when present, else
-    /// the fixed §3e powerbox. The entry takes no positional args (IMPORTS.md phase 4 — the slot
-    /// binding IS the capability delivery).
-    /// Attach an [`temen_interp::Inspector`] (the debug engine) to this instance's powerbox `_start`,
-    /// with a full powerbox host (`stdin`, the eight §3e caps, and — for a manifest module — its
-    /// import slots bound), so a caller can breakpoint / single-step / capture a real capability-using
-    /// program on the interpreter. This is the debug counterpart of [`Instance::run`]; it reuses the
-    /// same [`grant_caps`](Instance::grant_caps) setup so cap dispatch, `cap.self`, and manifest slot
-    /// binding all behave identically. Tooling entry point (e.g. the Lua Futamura capture harness).
-    pub fn debug_attach(&self, stdin: Vec<u8>, fuel: u64) -> temen_interp::Inspector {
-        let win = self.module.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-        let mut host = Host::new();
-        host.stdin = stdin;
-        self.grant_caps(&mut host, win);
-        host.set_workers(1); // #2254: the debug engine schedules every vCPU on one thread
-        temen_interp::Inspector::attach_with_host(&self.module, 0, &[], fuel, host)
+    /// Attach a [`debug::Inspector`] (`temen_runtime::debug::DebugInspector`) to this instance's
+    /// powerbox `_start` with full powerbox grants (`stdin`, the §3e caps, and manifest bindings),
+    /// so tooling (e.g. Futamura capture harnesses) can breakpoint / step / snapshot guest state
+    /// over `temen-runtime::RuntimeDebugSession`.
+    pub fn debug_attach(&self, stdin: Vec<u8>, fuel: u64) -> debug::Inspector {
+        runtime_bridge::build_debug_inspector(self, stdin, fuel)
     }
 
     /// The powerbox host every run of this instance starts from: stdin, the limits, the handoff,

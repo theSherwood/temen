@@ -21,9 +21,10 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_deopt -- --nocapture`
 
-use temen_interp::{IrPc, Stop, StopReason, Value, WatchKind};
+use temen_interp::Value;
 use temen_ir::{Block, Data, Func, Inst, LoadOp, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
+use temen_run::debug::{IrPc, Stop, StopReason, Value as DebugValue, WatchKind};
 
 const L_STACK_LAST: u64 = 40;
 const L_STACK: u64 = 48;
@@ -90,7 +91,7 @@ fn capture_loop_body(
             ..
         } => {
             let g = |i| match insp.read_ir_value(0, i) {
-                Some(Value::I64(v)) => v,
+                Some(DebugValue::I64(v)) => v,
                 o => panic!("{o:?}"),
             };
             (g(0), g(1) as u64, g(2) as u64)

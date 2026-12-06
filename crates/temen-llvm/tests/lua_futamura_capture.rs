@@ -5,7 +5,7 @@
 //! bytecode on a guest `static char arena[]` (a bump allocator — deterministic addresses), so we
 //! capture it by driving the real interpreter to `luaV_execute`'s entry and reading the window there.
 //!
-//! This test drives the lua_eval harness (script on stdin) on the `temen_interp::Inspector` debug
+//! This test drives the lua_eval harness (script on stdin) on the `temen_run::debug::Inspector` debug
 //! engine, breakpoints at `luaV_execute`'s first op, and reads the two pointer args `L` and `ci` plus
 //! the window. It asserts the capture is **deterministic** across two runs of the same script — the
 //! property that lets us treat the captured bytecode as a compile-time constant. (Later steps chase
@@ -14,8 +14,8 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_capture -- --nocapture`
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::Module;
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 const SCRIPT: &str = "local x = 0\nfor i = 1, 50 do x = x + 3 end\nreturn x\n";
 
