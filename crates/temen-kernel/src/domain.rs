@@ -185,6 +185,7 @@ struct DomainTable {
     /// from a **forged** handle (unissued slot or `gen > last_gen` -> `Trap::FiberFault`).
     fiber_issued_gen: Vec<Option<u32>>,
     free_fiber_slots: Vec<u32>,
+    free_fiber_ctxs: Vec<ContextId>,
     terminal: Option<ContextExit>,
     paused: bool,
     /// Declared durable shadow arena for this domain (`Memory.shadow`), if any.
@@ -241,6 +242,7 @@ impl Domain {
                 fibers: Vec::new(),
                 fiber_issued_gen: Vec::new(),
                 free_fiber_slots: Vec::new(),
+                free_fiber_ctxs: Vec::new(),
                 terminal: None,
                 paused: false,
                 shadow: None,
@@ -335,6 +337,26 @@ impl Domain {
         Err(ShadowArenaExhausted)
     }
 
+    /// Allocate a shadow-arena slot for a spawned `thread.spawn` vCPU from the top of the arena
+    /// downward (`ctx_ceiling()..=1`), matching `ShadowContexts::reserve` (`#2804` / `#3034`).
+    pub fn try_alloc_durable_thread_slot(&self) -> Result<Option<u32>, ShadowArenaExhausted> {
+        let mut t = lock_unpoisoned(&self.table);
+        let Some(arena) = t.shadow else {
+            return Ok(None);
+        };
+        let cap = arena
+            .contexts()
+            .min(temen_ir::durable_abi::MAX_SHADOW_CONTEXTS) as u32;
+        for slot in (1..cap).rev() {
+            let bit = 1u64 << slot;
+            if t.durable_slots & bit == 0 {
+                t.durable_slots |= bit;
+                return Ok(Some(slot));
+            }
+        }
+        Err(ShadowArenaExhausted)
+    }
+
     /// Reserve a specific shadow-arena `slot` (used on thaw to restore captured slot assignments).
     pub fn reserve_durable_slot(&self, slot: u32) -> bool {
         let mut t = lock_unpoisoned(&self.table);
@@ -415,14 +437,25 @@ impl Domain {
     /// Allocate a new `GuestFiber` context and generational handle (`[0:8][gen:32][slot:24]`).
     pub fn create_fiber(&self, durable_slot: Option<u32>) -> (ContextId, i64) {
         let mut t = lock_unpoisoned(&self.table);
-        let ctx = ContextId(t.next_ctx);
-        t.next_ctx += 1;
-        t.contexts.push(ContextMeta {
-            id: ctx,
-            kind: ContextKind::GuestFiber,
-            state: ContextState::Suspended,
-            durable_slot,
-        });
+        let ctx = if let Some(reused) = t.free_fiber_ctxs.pop() {
+            t.contexts[reused.0 as usize] = ContextMeta {
+                id: reused,
+                kind: ContextKind::GuestFiber,
+                state: ContextState::Suspended,
+                durable_slot,
+            };
+            reused
+        } else {
+            let ctx = ContextId(t.next_ctx);
+            t.next_ctx += 1;
+            t.contexts.push(ContextMeta {
+                id: ctx,
+                kind: ContextKind::GuestFiber,
+                state: ContextState::Suspended,
+                durable_slot,
+            });
+            ctx
+        };
         let (slot, gen) = if let Some(free) = t.free_fiber_slots.pop() {
             let gen = t.fiber_issued_gen[free as usize].map_or(0, |g| g.wrapping_add(1));
             t.fibers[free as usize] = Some(FiberEntry {
@@ -615,6 +648,47 @@ impl Domain {
             .collect()
     }
 
+    /// Restore a recycled free fiber slot preserving its next-to-issue generation counter across
+    /// thaw so stale handles to earlier occupants stay rejected (`#2667`) and the next `cont.new`
+    /// issues `(slot, next_gen)`.
+    pub fn restore_free_fiber(&self, slot: u32, next_gen: u32) -> bool {
+        let mut t = lock_unpoisoned(&self.table);
+        let idx = slot as usize;
+        if idx >= t.fibers.len() {
+            t.fibers.resize_with(idx + 1, || None);
+            t.fiber_issued_gen.resize(idx + 1, None);
+        }
+        if t.fibers[idx].is_some() {
+            return false;
+        }
+        if next_gen > 0 {
+            let issued = next_gen.wrapping_sub(1);
+            let updated = t.fiber_issued_gen[idx].map_or(issued, |prev| prev.max(issued));
+            t.fiber_issued_gen[idx] = Some(updated);
+        }
+        if !t.free_fiber_slots.contains(&slot) {
+            t.free_fiber_slots.push(slot);
+        }
+        true
+    }
+
+    /// Snapshot free recycled fiber slots `(slot, next_gen)` for durable freeze capture, matching
+    /// `temen-interp`'s bumped free-slot generation convention (`issued_gen + 1`).
+    pub fn free_fiber_generations(&self) -> Vec<(u32, u32)> {
+        let t = lock_unpoisoned(&self.table);
+        t.fibers
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                if entry.is_some() {
+                    return None;
+                }
+                let issued = t.fiber_issued_gen.get(slot).copied().flatten()?;
+                Some((slot as u32, issued.wrapping_add(1)))
+            })
+            .collect()
+    }
+
     /// Mark a `GuestFiber` completed and recycle its slot with a fresh generation so stale handles
     /// return `Spent` (`-EBADF`, `#2667`) and unissued handles trap `FiberFault`.
     pub fn finish_fiber(&self, handle: i64) -> bool {
@@ -632,13 +706,19 @@ impl Domain {
         let ctx = entry.ctx;
         *entry_opt = None;
         t.free_fiber_slots.push(slot);
-        if let Some(m) = t.contexts.get_mut(ctx.0 as usize) {
+        let (dslot, is_fiber) = if let Some(m) = t.contexts.get_mut(ctx.0 as usize) {
             m.state = ContextState::Done;
-            if let Some(dslot) = m.durable_slot.take() {
-                if dslot > 0 && dslot < 64 {
-                    t.durable_slots &= !(1u64 << dslot);
-                }
+            (m.durable_slot.take(), m.kind == ContextKind::GuestFiber)
+        } else {
+            (None, false)
+        };
+        if let Some(dslot) = dslot {
+            if dslot > 0 && dslot < 64 {
+                t.durable_slots &= !(1u64 << dslot);
             }
+        }
+        if is_fiber {
+            t.free_fiber_ctxs.push(ctx);
         }
         true
     }

@@ -22,8 +22,8 @@
     all(windows, target_arch = "x86_64")
 ))]
 
-use temen_interp::run_capture_reserved;
-use temen_jit::{compile_and_run_capture_reserved, JitOutcome};
+use temen_interp::{run_capture_reserved, Host, MemLayout};
+use temen_jit::JitOutcome;
 
 const WINDOW: u64 = 1 << 16; // `memory 16` ⇒ 64 KiB, fully mapped (reserved == mapped).
 
@@ -168,8 +168,19 @@ fn generated_concurrent_programs_confine_in_window_atomics() {
 
         let mut fuel = 50_000_000u64;
         let (ir, imem) = run_capture_reserved(&m, 0, &[], &mut fuel, &init, 0);
-        let (jo, jmem) = compile_and_run_capture_reserved(&m, 0, &[], &init, 0)
-            .unwrap_or_else(|e| panic!("jit compile (seed {pseed}): {e:?}\n{}", prog.text));
+        let mut host = Host::new();
+        let (jo, jlayout) = temen_run::jit_cap_run(
+            &m,
+            0,
+            &[],
+            &MemLayout::image(init.clone()),
+            0,
+            0,
+            &mut host,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("jit compile (seed {pseed}): {e:?}\n{}", prog.text));
+        let jmem = jlayout.bytes();
         assert!(
             ir.is_ok(),
             "interp trapped (seed {pseed}): {ir:?}\n{}",

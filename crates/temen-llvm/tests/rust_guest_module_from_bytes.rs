@@ -19,12 +19,11 @@
 
 #![cfg(target_os = "linux")]
 
-use core::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use temen_interp::{
     run_capture_reserved_with_host, ForkedProc, Host, HostProc, HostProcGrant, ProcHandler, Value,
 };
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, GrantChildHooks, JitOutcome};
+use temen_jit::JitOutcome;
 
 // The child (identical to `rust_guest_op13`'s): its `Instantiator` arrives as `v0` (unused). It seeds
 // the name `"fs"` (`0x7366` little-endian) into its own window, resolves it, and calls the granted
@@ -170,14 +169,6 @@ fn parse_child() -> temen_ir::Module {
     m
 }
 
-/// The production [`GrantChildHooks`] table as the granted-spawn suites install it on the JIT.
-/// #1234 — the production table, derived from one [`temen_run::CapCtx`] so the hook family and
-/// the parent pointer it decodes are chosen together (this used to hand-roll both, and nothing
-/// checked that the pointer matched the ctx the run baked).
-fn grant_hooks(host: *mut temen_interp::Host) -> GrantChildHooks {
-    temen_run::production_grant_hooks(temen_run::CapCtx::Raw(host))
-}
-
 /// A host granting `inst` (Instantiator), `loader` (ModuleLoader — the run-in-guest cap), `budget`, and `fs` by
 /// name over a fresh counter. **No** `child` module is host-granted — the guest mints it from bytes.
 fn granted_host() -> (Host, Arc<Mutex<i64>>) {
@@ -209,19 +200,18 @@ fn run_interp(m: &temen_ir::Module, entry: u32, sp: i64) -> (i64, i64) {
     (out, cval)
 }
 
-/// JIT (given the module resolver + named-grant hooks the spawn needs): returns `(result, counter)`.
+/// JIT (through `temen_run::jit_cap_run`): returns `(result, counter)`.
 fn run_jit(m: &temen_ir::Module, entry: u32, sp: i64) -> (i64, i64) {
     let (mut host, counter) = granted_host();
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jo, _) = temen_run::jit_cap_run(
         m,
         entry,
         &[sp],
-        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
         0,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(grant_hooks(&mut host as *mut Host)),
+        0,
+        &mut host,
+        None,
     )
     .expect("jit run");
     let out = match jo {

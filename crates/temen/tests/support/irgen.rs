@@ -1229,7 +1229,7 @@ pub fn gen_args(g: &mut Gen, params: &[ValType]) -> Vec<temen_interp::Value> {
 // ---- shared differential check (used by jit_fuzz.rs and the libFuzzer `diff` target) ----
 
 use temen_interp::{run_capture_reserved_with_host, Host, Trap, Value};
-use temen_jit::{compile_and_run_capture_reserved_with_host_fuel, JitError, JitOutcome, TrapKind};
+use temen_jit::{JitError, JitOutcome, TrapKind};
 use temen_verify::verify_module;
 
 #[path = "detached_probe.rs"]
@@ -1302,16 +1302,17 @@ pub fn jit_interp_fuel_agree(m: &Module, args: &[Value], budget: u64) -> bool {
     let (interp, _) = run_capture_reserved_with_host(m, 0, args, &mut ifuel, &init, 0, &mut hi);
     let interp_oof = matches!(interp, Err(Trap::OutOfFuel));
     let slots: Vec<i64> = args.iter().copied().map(to_slot).collect();
-    let mut jfuel = budget;
-    let (jit, _) = match compile_and_run_capture_reserved_with_host_fuel(
+    let opts = temen_run::JitCapOpts {
+        fuel: Some(budget),
+        ..temen_run::JitCapOpts::default()
+    };
+    let (jit, _) = match temen_run::jit_cap_run_opts(
         m,
         0,
         &slots,
-        &init,
-        0,
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut core::ffi::c_void,
-        &mut jfuel,
+        &temen_interp::MemLayout::image(init),
+        &mut hj,
+        opts,
     ) {
         Ok(o) => o,
         Err(JitError::Unsupported(_)) => return false,
@@ -1457,18 +1458,20 @@ fn differential_pass(m: &Module, args: &[Value], init: &[u8], mem_oracle: bool, 
     // Fuel unification: arm the JIT with the *same* budget so `OutOfFuel` is asserted for parity, not
     // excluded — all three engines charge one fuel per function entry + taken back-edge off the same
     // IR, so they exhaust identically. A fresh cell (the interp's `fuel` was decremented in place).
-    let mut jfuel = 5_000_000u64;
-    let (jit, jmem) = match compile_and_run_capture_reserved_with_host_fuel(
+    let opts = temen_run::JitCapOpts {
+        reserved_log2,
+        fuel: Some(5_000_000),
+        ..temen_run::JitCapOpts::default()
+    };
+    let (jit, jmem) = match temen_run::jit_cap_run_opts(
         m,
         0,
         &slots,
-        init,
-        reserved_log2,
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut core::ffi::c_void,
-        &mut jfuel,
+        &temen_interp::MemLayout::image(init.to_vec()),
+        &mut hj,
+        opts,
     ) {
-        Ok(o) => o,
+        Ok((o, mem)) => (o, mem.bytes().to_vec()),
         Err(JitError::Unsupported(_)) => return, // generator only emits lowered ops; be safe
         // Transient host allocation failure (e.g. Windows ERROR_COMMITMENT_LIMIT under the
         // workspace test's compile churn), not a divergence — skip, like an unsupported op.

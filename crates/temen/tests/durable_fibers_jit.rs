@@ -16,7 +16,6 @@
     all(windows, target_arch = "x86_64")
 ))]
 
-use core::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use temen_durable::{
     arm_freeze_after, begin_thaw, init_durable_window, transform_module,
@@ -24,13 +23,9 @@ use temen_durable::{
 };
 use temen_interp::put_results;
 use temen_interp::{
-    run_capture_reserved_with_host, FrozenFiber as InterpFrozen, Host, HostProcGrant, ProcHandler,
-    Value,
+    run_capture_reserved_with_host, FrozenFiber, Host, HostProcGrant, MemLayout, ProcHandler, Value,
 };
-use temen_jit::{
-    compile_and_run_durable, DurableResidue, DurableRun, FrozenFiber as JitFrozen, JitError,
-    JitOutcome,
-};
+use temen_jit::{JitError, JitOutcome};
 use temen_snapshot::{freeze, restore};
 use temen_text::parse_module;
 use temen_verify::verify_module;
@@ -64,22 +59,28 @@ const FIBER_SRC: &str = "memory 17 shadow 16448 65536\n\
       }\n\
     }\n";
 
-fn jit_seed(interp: &[InterpFrozen]) -> Vec<JitFrozen> {
-    interp
-        .iter()
-        .map(|f| JitFrozen {
-            slot: f.slot,
-            func: f.func,
-            arg0: f.arg0,
-            shadow_sp: f.shadow_sp,
-            generation: f.generation,
-            consumed: f.consumed,
-        })
-        .collect()
-}
-
 const WINDOW_LOG2: u8 = 17; // 128 KiB ≥ TEST_ARENA.end (64 KiB)
 const WINDOW: usize = 1 << WINDOW_LOG2;
+
+fn jit_durable(
+    inst: &temen_ir::Module,
+    args: &[i64],
+    win: &[u8],
+    host: &mut Host,
+) -> Result<(JitOutcome, Vec<u8>), JitError> {
+    host.set_durable(true);
+    let (out, layout) = temen_run::jit_cap_run(
+        inst,
+        0,
+        args,
+        &MemLayout::image(win.to_vec()),
+        WINDOW_LOG2,
+        0,
+        host,
+        None,
+    )?;
+    Ok((out, layout.bytes().to_vec()))
+}
 
 #[test]
 fn jit_durable_fiber_switch_routes_shadow_sp_per_context() {
@@ -138,17 +139,8 @@ fn jit_durable_fiber_switch_routes_shadow_sp_per_context() {
     // not the window, so no seed is needed.
     let init = vec![0u8; WINDOW];
 
-    let (outcome, _win, DurableResidue { .. }) = compile_and_run_durable(
-        &m,
-        0,
-        &[hf as i64],
-        &init,
-        WINDOW_LOG2,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        DurableRun::default(),
-    )
-    .expect("JIT compiles + runs the durable fiber module");
+    let (outcome, _win) = jit_durable(&m, &[hf as i64], &init, &mut host)
+        .expect("JIT compiles + runs the durable fiber module");
     assert!(
         matches!(outcome, JitOutcome::Returned(_)),
         "durable fiber run returned, got {outcome:?}"
@@ -229,17 +221,8 @@ fn jit_freeze_driver_flattens_a_fiber_matching_interp() {
     let mut jhost = Host::new();
     let mut jwin = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut jwin, TEST_ARENA, STATE_UNWINDING);
-    let (jout, jsnap, DurableResidue { .. }) = compile_and_run_durable(
-        &inst,
-        0,
-        &[],
-        &jwin,
-        WINDOW_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun::default(),
-    )
-    .expect("JIT freeze compiles + runs");
+    let (jout, jsnap) =
+        jit_durable(&inst, &[], &jwin, &mut jhost).expect("JIT freeze compiles + runs");
     assert!(
         matches!(jout, JitOutcome::Returned(_)),
         "JIT freeze returns a placeholder, got {jout:?}"
@@ -275,45 +258,17 @@ fn jit_and_interp_freeze_a_fiber_to_an_identical_artifact() {
     assert!(ires.is_ok());
     let artifact_i = freeze(&inst, &isnap, &ihost).expect("interp artifact");
 
-    // JIT freeze → residue; serialize through the same codec (set the JIT residue on a host).
+    // JIT freeze → residue recorded directly on `jhost`; serialize through the same codec.
     let mut jhost = Host::new();
     let mut jwin = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut jwin, TEST_ARENA, STATE_UNWINDING);
-    let (
-        _jout,
-        jsnap,
-        DurableResidue {
-            fibers: residue, ..
-        },
-    ) = compile_and_run_durable(
-        &inst,
-        0,
-        &[],
-        &jwin,
-        WINDOW_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun::default(),
-    )
-    .expect("JIT freeze");
+    let (_jout, jsnap) = jit_durable(&inst, &[], &jwin, &mut jhost).expect("JIT freeze");
     assert_eq!(
-        residue.len(),
+        jhost.frozen_fibers().len(),
         1,
         "the JIT freeze exported the flattened fiber"
     );
-    // Re-state the JIT's residue (as interp `FrozenFiber`) on a host and serialize identically.
-    let mut jhost2 = Host::new();
-    jhost2
-        .admit_thaw(
-            &inst,
-            temen_interp::Residue {
-                fibers: residue.to_vec(),
-                ..Default::default()
-            },
-            temen_interp::Serve::default(),
-        )
-        .expect("a residue a run made");
-    let artifact_j = freeze(&inst, &jsnap, &jhost2).expect("JIT artifact");
+    let artifact_j = freeze(&inst, &jsnap, &jhost).expect("JIT artifact");
 
     assert_eq!(
         artifact_i, artifact_j,
@@ -356,35 +311,17 @@ fn interp_frozen_fiber_artifact_thaws_on_the_jit() {
     assert!(ires.is_ok());
     let artifact = freeze(&inst, &isnap, &ihost).expect("freeze");
 
-    // Restore (re-seeds the frozen fibers into a fresh host) → bridge the residue to the JIT.
+    // Restore (re-seeds the frozen fibers into a fresh host) → thaw directly on the JIT.
     let mut thost = Host::new();
     let mut thaw_win = restore(&artifact, &inst, &mut thost).expect("restore");
     begin_thaw(&mut thaw_win, TEST_ARENA, 0);
-    let seed = jit_seed(thost.frozen_fibers());
-    assert_eq!(seed.len(), 1, "the artifact carried one frozen fiber");
+    assert_eq!(
+        thost.frozen_fibers().len(),
+        1,
+        "the artifact carried one frozen fiber"
+    );
 
-    // Thaw on the JIT: re-seed the fiber, re-enter under REWINDING, run to completion.
-    let mut jhost = Host::new();
-    let (jout, _win, DurableResidue { .. }) = compile_and_run_durable(
-        &inst,
-        0,
-        &[],
-        &thaw_win,
-        WINDOW_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: jit_thaw(
-                &inst,
-                temen_ir::thaw::RawResidue {
-                    fibers: seed.to_vec(),
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
-    )
-    .expect("JIT thaw");
+    let (jout, _win) = jit_durable(&inst, &[], &thaw_win, &mut thost).expect("JIT thaw");
     match jout {
         JitOutcome::Returned(slots) => {
             assert_eq!(
@@ -461,33 +398,16 @@ fn interp_frozen_active_chain_fiber_thaws_on_the_jit() {
     let mut thost = Host::new();
     let mut thaw_win = restore(&artifact, &inst, &mut thost).expect("restore");
     begin_thaw(&mut thaw_win, TEST_ARENA, 0);
-    let seed = jit_seed(thost.frozen_fibers());
-    assert_eq!(seed.len(), 1, "the artifact carried the active-chain fiber");
+    assert_eq!(
+        thost.frozen_fibers().len(),
+        1,
+        "the artifact carried the active-chain fiber"
+    );
 
     // Thaw on the JIT, clock advanced to 99 — the fiber must reload 42 (→ 47), not re-issue (→ 104).
-    let mut jhost = Host::new();
-    jhost.clock_ns = 99;
-    let jclk = jhost.grant_clock();
-    let (jout, _win, DurableResidue { .. }) = compile_and_run_durable(
-        &inst,
-        0,
-        &[jclk as i64],
-        &thaw_win,
-        WINDOW_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: jit_thaw(
-                &inst,
-                temen_ir::thaw::RawResidue {
-                    fibers: seed.to_vec(),
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
-    )
-    .expect("JIT thaw");
+    thost.clock_ns = 99;
+    let jclk = thost.grant_clock();
+    let (jout, _win) = jit_durable(&inst, &[jclk as i64], &thaw_win, &mut thost).expect("JIT thaw");
     match jout {
         JitOutcome::Returned(slots) => assert_eq!(
             slots,
@@ -583,21 +503,13 @@ fn jit_and_interp_freeze_a_recycled_fiber_identically_and_thaw_on_the_jit() {
     let mut jhost = Host::new();
     let mut jwin = init_durable_window(WINDOW, TEST_ARENA);
     arm_freeze_after(&mut jwin, TEST_ARENA, 3);
-    let (jout, jsnap, DurableResidue { fibers: jr, .. }) = compile_and_run_durable(
-        &inst,
-        0,
-        &[],
-        &jwin,
-        WINDOW_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun::default(),
-    )
-    .expect("JIT armed freeze compiles + runs");
+    let (jout, jsnap) =
+        jit_durable(&inst, &[], &jwin, &mut jhost).expect("JIT armed freeze compiles + runs");
     assert!(
         matches!(jout, JitOutcome::Returned(_)),
         "JIT freeze placeholder, got {jout:?}"
     );
+    let jr = jhost.frozen_fibers();
     assert_eq!(jr.len(), 1, "JIT flattened the parked fiber B");
     assert_eq!(
         (jr[0].slot, jr[0].generation),
@@ -620,31 +532,18 @@ fn jit_and_interp_freeze_a_recycled_fiber_identically_and_thaw_on_the_jit() {
     let mut thost = Host::new();
     let mut thaw_win = restore(&artifact, &inst, &mut thost).expect("restore");
     begin_thaw(&mut thaw_win, TEST_ARENA, 0);
-    let seed = jit_seed(thost.frozen_fibers());
-    assert_eq!(seed.len(), 1, "the artifact carried the recycled fiber");
-    assert_eq!(seed[0].generation, 1, "re-seeded at generation 1");
+    assert_eq!(
+        thost.frozen_fibers().len(),
+        1,
+        "the artifact carried the recycled fiber"
+    );
+    assert_eq!(
+        thost.frozen_fibers()[0].generation,
+        1,
+        "re-seeded at generation 1"
+    );
 
-    let mut jhost2 = Host::new();
-    let (jout2, _win, DurableResidue { .. }) = compile_and_run_durable(
-        &inst,
-        0,
-        &[],
-        &thaw_win,
-        WINDOW_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost2 as *mut Host as *mut c_void,
-        DurableRun {
-            seed: jit_thaw(
-                &inst,
-                temen_ir::thaw::RawResidue {
-                    fibers: seed.to_vec(),
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
-    )
-    .expect("JIT thaw");
+    let (jout2, _win) = jit_durable(&inst, &[], &thaw_win, &mut thost).expect("JIT thaw");
     match jout2 {
         JitOutcome::Returned(slots) => {
             assert_eq!(slots, vec![107], "JIT thaw of the recycled fiber → 107")
@@ -689,28 +588,19 @@ fn a_consumed_park_frozen_mid_delivery_redelivers_on_the_jit() {
     let inst = transform_module(&m).expect("transform");
     verify_module(&inst).expect("verify");
 
-    let jit_thaw = |thaw_win: &[u8], seed: &[JitFrozen], what: &str| {
+    let run_thaw = |thaw_win: &[u8], seed: &[FrozenFiber], what: &str| {
         let mut jhost = Host::new();
-        let (jout, _win, DurableResidue { .. }) = compile_and_run_durable(
-            &inst,
-            0,
-            &[],
-            thaw_win,
-            WINDOW_LOG2,
-            temen_run::cap_thunk,
-            &mut jhost as *mut Host as *mut c_void,
-            DurableRun {
-                seed: jit_thaw(
-                    &inst,
-                    temen_ir::thaw::RawResidue {
-                        fibers: seed.to_vec(),
-                        ..Default::default()
-                    },
-                ),
-                ..Default::default()
-            },
-        )
-        .expect("JIT thaw");
+        jhost
+            .admit_thaw(
+                &inst,
+                temen_interp::Residue {
+                    fibers: seed.to_vec(),
+                    ..Default::default()
+                },
+                temen_interp::Serve::default(),
+            )
+            .expect("a residue a run made");
+        let (jout, _win) = jit_durable(&inst, &[], thaw_win, &mut jhost).expect("JIT thaw");
         match jout {
             JitOutcome::Returned(slots) => assert_eq!(slots, vec![1, 11], "{what}"),
             other => panic!("{what}: expected Returned([1, 11]), got {other:?}"),
@@ -739,9 +629,9 @@ fn a_consumed_park_frozen_mid_delivery_redelivers_on_the_jit() {
     let mut thost = Host::new();
     let mut thaw_win = restore(&artifact, &inst, &mut thost).expect("restore");
     begin_thaw(&mut thaw_win, TEST_ARENA, 0);
-    jit_thaw(
+    run_thaw(
         &thaw_win,
-        &jit_seed(thost.frozen_fibers()),
+        thost.frozen_fibers(),
         "interp-frozen consumed park thawed on the JIT",
     );
 
@@ -749,28 +639,19 @@ fn a_consumed_park_frozen_mid_delivery_redelivers_on_the_jit() {
     let mut jhost = Host::new();
     let mut jwin = init_durable_window(WINDOW, TEST_ARENA);
     arm_freeze_after(&mut jwin, TEST_ARENA, 3);
-    let (jout, mut jsnap, DurableResidue { fibers: jr, .. }) = compile_and_run_durable(
-        &inst,
-        0,
-        &[],
-        &jwin,
-        WINDOW_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun::default(),
-    )
-    .expect("JIT armed freeze");
+    let (jout, mut jsnap) = jit_durable(&inst, &[], &jwin, &mut jhost).expect("JIT armed freeze");
     assert!(
         matches!(jout, JitOutcome::Returned(_)),
         "JIT freeze placeholder, got {jout:?}"
     );
+    let jr = jhost.frozen_fibers().to_vec();
     assert_eq!(
-        jit_seed(ihost.frozen_fibers()),
-        jr,
+        ihost.frozen_fibers(),
+        jr.as_slice(),
         "interp and JIT record the same consumed-park residue"
     );
     begin_thaw(&mut jsnap, TEST_ARENA, 0);
-    jit_thaw(&jsnap, &jr, "JIT-frozen consumed park thawed on the JIT");
+    run_thaw(&jsnap, &jr, "JIT-frozen consumed park thawed on the JIT");
 }
 
 /// #2878 — a durable fiber's context (`slot + 1`) must lie inside the arena and below every live
@@ -834,17 +715,8 @@ fn jit_durable_fiber_past_the_arena_faults_like_the_oracle() {
 
     let mut jhost = Host::new();
     let jwin = init_durable_window(WINDOW, TEST_ARENA);
-    let (jout, jsnap, DurableResidue { .. }) = compile_and_run_durable(
-        &m,
-        0,
-        &[],
-        &jwin,
-        WINDOW_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun::default(),
-    )
-    .expect("JIT compiles + runs the durable fiber module");
+    let (jout, jsnap) = jit_durable(&m, &[], &jwin, &mut jhost)
+        .expect("JIT compiles + runs the durable fiber module");
     assert!(
         matches!(jout, JitOutcome::Trapped(temen_jit::TrapKind::FiberFault)),
         "the JIT refuses the same fiber: {jout:?}"
@@ -891,7 +763,7 @@ const LEAVES_A_FIBER: &str = "memory 17 shadow 16448 65536\n\
 /// compile, where the fiber's run once went on into the next.
 #[test]
 fn a_reused_compile_freezes_a_fiber_thaws_it_and_a_later_run_cannot_reach_it() {
-    use temen_jit::{CompiledModule, TrapKind};
+    use temen_jit::TrapKind;
     let m = parse_module(LEAVES_A_FIBER).expect("parse");
     let inst = transform_module(&m).expect("transform");
     verify_module(&inst).expect("verify");
@@ -915,42 +787,50 @@ fn a_reused_compile_freezes_a_fiber_thaws_it_and_a_later_run_cannot_reach_it() {
         panic!("a handle: {base:?}")
     };
 
-    let mut host = Host::new();
-    let mut cm = match CompiledModule::compile(
-        &inst,
-        0,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        WINDOW_LOG2,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        false,
-    ) {
-        Ok(cm) => cm,
-        Err(temen_jit::JitError::Unsupported(_)) => return,
-        Err(e) => panic!("compile: {e:?}"),
+    let cache = temen_run::JitCodeCache::new();
+    let run_cached = |args: &[i64], win: Vec<u8>, host: &mut Host| {
+        host.set_durable(true);
+        temen_run::jit_cap_run_opts(
+            &inst,
+            0,
+            args,
+            &MemLayout::image(win),
+            host,
+            temen_run::JitCapOpts {
+                reserved_log2: WINDOW_LOG2,
+                code_cache: Some(cache.clone()),
+                ..Default::default()
+            },
+        )
     };
 
     // Run 1: frozen from its start, the fiber parked.
+    let mut h1 = Host::new();
     let mut win = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
-    cm.set_durable(temen_jit::JitThaw::default())
-        .expect("no residue");
-    let (out, snap) = cm.run(&[0, 0], Some(&win), Some(WINDOW)).expect("freeze");
+    let (out, snap) = match run_cached(&[0, 0], win, &mut h1) {
+        Ok(t) => t,
+        Err(JitError::Unsupported(_)) => return,
+        Err(e) => panic!("freeze: {e:?}"),
+    };
     assert!(matches!(out, JitOutcome::Returned(_)), "run 1: {out:?}");
-    let residue = cm.take_durable_residue();
-    assert_eq!(residue.fibers.len(), 1, "run 1 froze its fiber");
+    assert_eq!(h1.frozen_fibers().len(), 1, "run 1 froze its fiber");
 
-    // Run 2: the thaw, on the same compile, answers the uninterrupted run's handle.
-    let mut twin = snap;
+    // Run 2: the thaw, on the same cached compile, answers the uninterrupted run's handle.
+    let mut twin = snap.bytes().to_vec();
     begin_thaw(&mut twin, TEST_ARENA, 0);
-    cm.set_durable(jit_thaw(&inst, residue.into_raw()))
-        .expect("a residue a run made");
-    let (out, _) = cm.run(&[0, 0], Some(&twin), Some(WINDOW)).expect("thaw");
+    let mut h2 = Host::new();
+    h2.admit_thaw(
+        &inst,
+        temen_interp::Residue {
+            fibers: h1.frozen_fibers().to_vec(),
+            root_sp: h1.frozen_root_sp(),
+            ..Default::default()
+        },
+        temen_interp::Serve::default(),
+    )
+    .expect("a residue a run made");
+    let (out, _) = run_cached(&[0, 0], twin, &mut h2).expect("thaw");
     assert_eq!(
         out,
         JitOutcome::Returned(vec![handle]),
@@ -958,17 +838,15 @@ fn a_reused_compile_freezes_a_fiber_thaws_it_and_a_later_run_cannot_reach_it() {
     );
 
     // Run 3: the fiber the thaw left suspended is not this run's.
-    cm.set_durable(temen_jit::JitThaw::default())
-        .expect("no residue");
+    let mut h3 = Host::new();
     let fresh = init_durable_window(WINDOW, TEST_ARENA);
-    let (out, _) = cm
-        .run(&[1, handle], Some(&fresh), Some(WINDOW))
-        .expect("run 3");
+    let (out, _) = run_cached(&[1, handle], fresh, &mut h3).expect("run 3");
     assert_eq!(
         out,
         JitOutcome::Trapped(TrapKind::FiberFault),
         "run 3 resumed the thaw's fiber"
     );
+    assert_eq!(cache.compiled(), 1, "all three runs shared one compile");
 }
 
 /// #3024 — a freeze's residue is its run's: one compile, run 1 frozen with a fiber parked and its
@@ -977,65 +855,55 @@ fn a_reused_compile_freezes_a_fiber_thaws_it_and_a_later_run_cannot_reach_it() {
 /// 1's fiber.
 #[test]
 fn a_reused_compile_s_later_run_hands_back_no_earlier_freeze_s_residue() {
-    use temen_jit::CompiledModule;
     let m = parse_module(LEAVES_A_FIBER).expect("parse");
     let inst = transform_module(&m).expect("transform");
     verify_module(&inst).expect("verify");
-    let mut host = Host::new();
-    let mut cm = match CompiledModule::compile(
-        &inst,
-        0,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        WINDOW_LOG2,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        false,
-    ) {
-        Ok(cm) => cm,
-        Err(temen_jit::JitError::Unsupported(_)) => return,
-        Err(e) => panic!("compile: {e:?}"),
+    let cache = temen_run::JitCodeCache::new();
+    let run_cached = |win: Vec<u8>, host: &mut Host| {
+        host.set_durable(true);
+        temen_run::jit_cap_run_opts(
+            &inst,
+            0,
+            &[0, 0],
+            &MemLayout::image(win),
+            host,
+            temen_run::JitCapOpts {
+                reserved_log2: WINDOW_LOG2,
+                code_cache: Some(cache.clone()),
+                ..Default::default()
+            },
+        )
     };
 
     // Run 1: frozen from its start, the fiber parked; nobody takes its residue.
+    let mut h1 = Host::new();
     let mut win = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
-    cm.set_durable(temen_jit::JitThaw::default())
-        .expect("no residue");
-    let (out, _) = cm.run(&[0, 0], Some(&win), Some(WINDOW)).expect("freeze");
+    let (out, _) = match run_cached(win, &mut h1) {
+        Ok(t) => t,
+        Err(JitError::Unsupported(_)) => return,
+        Err(e) => panic!("freeze: {e:?}"),
+    };
     assert!(matches!(out, JitOutcome::Returned(_)), "run 1: {out:?}");
+    assert_eq!(h1.frozen_fibers().len(), 1);
 
-    // Run 2: uninterrupted.
-    cm.set_durable(temen_jit::JitThaw::default())
-        .expect("no residue");
+    // Run 2: uninterrupted on a fresh host sharing the same cached compile.
+    let mut h2 = Host::new();
     let fresh = init_durable_window(WINDOW, TEST_ARENA);
-    let (out, _) = cm.run(&[0, 0], Some(&fresh), Some(WINDOW)).expect("run 2");
+    let (out, _) = run_cached(fresh, &mut h2).expect("run 2");
     assert!(matches!(out, JitOutcome::Returned(_)), "run 2: {out:?}");
-    assert_eq!(
-        cm.take_durable_residue(),
-        DurableResidue::default(),
+    assert!(
+        h2.frozen_fibers().is_empty(),
         "run 2 handed back run 1's freeze residue"
     );
-    assert!(cm.take_detached_harvest().is_empty());
+    assert!(h2.frozen_vcpus().is_empty());
+    assert!(h2.frozen_detached().is_empty());
+    assert_eq!(cache.compiled(), 1, "both runs shared one compile");
 }
 
-/// #3034 — a JIT thaw seed: `raw`, admitted against `m` by the one thaw pass.
-fn jit_thaw(
-    m: &temen_ir::Module,
-    raw: temen_ir::thaw::RawResidue<temen_jit::JitDetached, ()>,
-) -> temen_jit::JitThaw {
-    temen_ir::thaw::validate(m, false, 0, raw, Default::default()).expect("a residue a run made")
-}
-
-/// **#3034 slice 2 — a thaw is bound to the code it was admitted for.** The JIT admits a seed again
-/// against the facts of the module it compiled, never against code its caller names: a residue
-/// admitted for `FIBER_SRC` (one frozen fiber) cannot seed a module that makes no fiber, and one
-/// whose root extent lies in shadow context 3 (a fork twin's root) cannot seed a JIT root, which runs
-/// in context 0. On `11ada7d` `set_durable` seeded either.
+/// **#3034 slice 2 — a thaw is bound to the code it was admitted for.** A residue admitted for
+/// `FIBER_SRC` (one frozen fiber) cannot seed a module that makes no fiber, and refusing it against
+/// another module's facts leaves the residue on the host for the tree-walker (INVARIANTS #9).
 #[test]
 fn a_thaw_admitted_for_one_module_cannot_seed_another() {
     let inst = transform_module(&parse_module(FIBER_SRC).expect("parse")).expect("transform");
@@ -1057,60 +925,36 @@ fn a_thaw_admitted_for_one_module_cannot_seed_another() {
         run_capture_reserved_with_host(&inst, 0, &[], &mut ifuel, &iwin, WINDOW_LOG2, &mut ihost);
     assert!(ires.is_ok());
     let artifact = freeze(&inst, &isnap, &ihost).expect("freeze");
-    let mut thost = Host::new();
-    let mut thaw_win = restore(&artifact, &inst, &mut thost).expect("restore");
-    begin_thaw(&mut thaw_win, TEST_ARENA, 0);
-    let raw = || temen_ir::thaw::RawResidue {
-        fibers: jit_seed(thost.frozen_fibers()),
-        ..Default::default()
+    let restored = || {
+        let mut h = Host::new();
+        let mut thaw_win = restore(&artifact, &inst, &mut h).expect("restore");
+        begin_thaw(&mut thaw_win, TEST_ARENA, 0);
+        (h, thaw_win)
     };
-    let run = |m: &temen_ir::Module, seed| {
-        let mut jhost = Host::new();
-        compile_and_run_durable(
-            m,
-            0,
-            &[],
-            &thaw_win,
-            WINDOW_LOG2,
-            temen_run::cap_thunk,
-            &mut jhost as *mut Host as *mut c_void,
-            DurableRun {
-                seed,
-                ..Default::default()
-            },
-        )
-        .map(|(o, ..)| o)
-    };
+    let (mut h_ok, thaw_win) = restored();
     assert!(
-        matches!(run(&inst, jit_thaw(&inst, raw())), Ok(JitOutcome::Returned(ref s)) if s == &[107]),
+        matches!(jit_durable(&inst, &[], &thaw_win, &mut h_ok), Ok((JitOutcome::Returned(ref s), _)) if s == &[107]),
         "the control: admitted for the module it seeds"
     );
+    let (mut h_other, thaw_win2) = restored();
     assert!(
         matches!(
-            run(&other, jit_thaw(&inst, raw())),
+            jit_durable(&other, &[], &thaw_win2, &mut h_other),
             Err(JitError::Unsupported(_))
         ),
         "admitted for `FIBER_SRC`, refused by a module that makes no fiber"
     );
-    let arena = temen_ir::thaw::CodeFacts::of(&inst).arena();
-    let twin_root = temen_ir::thaw::RawResidue {
-        root_sp: Some(arena.frame_base(3) + 8),
-        ..raw()
-    };
-    let twin = temen_ir::thaw::validate(&inst, false, 3, twin_root, Default::default())
-        .expect("a residue a twin's root, in context 3, could hold");
-    assert!(
-        matches!(run(&inst, twin), Err(JitError::Unsupported(_))),
-        "a root extent in context 3, refused by a root in context 0"
-    );
-    // The embedder's take is the check the seed repeats: refused against another module's facts, it
-    // leaves the residue on the host for the tree-walker (INVARIANTS #9).
-    let facts = temen_ir::thaw::CodeFacts::of(&other);
-    assert!(thost.take_thaw(&facts).is_err());
     assert_eq!(
-        thost.frozen_fibers().len(),
+        h_other.frozen_fibers().len(),
         1,
-        "the residue is where it was"
+        "refused against another module's facts, the residue stays on the host (INVARIANTS #9)"
+    );
+    let facts = temen_ir::thaw::CodeFacts::of(&other);
+    assert!(h_other.take_thaw(&facts).is_err());
+    assert_eq!(
+        h_other.frozen_fibers().len(),
+        1,
+        "the residue is still where it was"
     );
 }
 

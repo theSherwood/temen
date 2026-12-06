@@ -11,7 +11,6 @@
 #![allow(dead_code)] // each suite uses its own subset
 
 use temen_jit::JitOutcome;
-use temen_run::jit_kernel;
 
 /// The two fuels a suite runs its lane on: metered (the product's default) and unmetered.
 pub const FUELS: [u64; 2] = [temen_interp::DEFAULT_FUEL, u64::MAX];
@@ -21,14 +20,14 @@ fn spawns(m: &temen_ir::Module) -> bool {
     m.funcs.iter().any(temen_ir::Func::uses_threads)
 }
 
-/// `src` (function 0 an `() -> (i64)` entry when the module spawns no thread) on the kernel route
-/// with `fuel`, asserted to have run there; with the module it ran (wrapped or not) and its entry,
+/// `src` (function 0 an `() -> (i64)` entry when the module spawns no thread) on the Cranelift JIT
+/// (`temen-runtime`) with `fuel`; with the module it ran (wrapped or not) and its entry,
 /// so the caller can run the oracle over the same program.
 pub fn on_kernel(src: &str, fuel: u64) -> (JitOutcome, temen_ir::Module, u32) {
     let m = temen_text::parse_module(src).unwrap_or_else(|e| panic!("parse: {e:?}\n{src}"));
     temen_verify::verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}\n{src}"));
-    let (m, entry, vcpus) = match spawns(&m) {
-        true => (m, 0, 1),
+    let (m, entry) = match spawns(&m) {
+        true => (m, 0),
         false => {
             let e = &m.funcs[0];
             assert!(
@@ -57,18 +56,23 @@ block 0 () {{
             let w = temen_text::parse_module(&wrapped)
                 .unwrap_or_else(|e| panic!("parse: {e:?}\n{wrapped}"));
             temen_verify::verify_module(&w).unwrap_or_else(|e| panic!("verify: {e:?}\n{wrapped}"));
-            (w, (n + 1) as u32, 2)
+            (w, (n + 1) as u32)
         }
     };
-    let o = jit_kernel::expect_kernel(
+    let mut host = temen_interp::Host::new();
+    let opts = temen_run::JitCapOpts {
+        fuel: Some(fuel),
+        ..temen_run::JitCapOpts::default()
+    };
+    let (o, _) = temen_run::jit_cap_run_opts(
         &m,
         entry,
         &[],
-        None,
-        fuel,
-        jit_kernel::Expect::Kernel { vcpus },
+        &temen_interp::MemLayout::image(Vec::new()),
+        &mut host,
+        opts,
     )
-    .expect("the kernel route admits it");
+    .expect("temen-runtime JIT runs it");
     (o, m, entry)
 }
 

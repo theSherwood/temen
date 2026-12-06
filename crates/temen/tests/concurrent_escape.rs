@@ -24,8 +24,28 @@
     all(windows, target_arch = "x86_64")
 ))]
 
-use temen_interp::run_capture_reserved;
-use temen_jit::{compile_and_run_capture_reserved, JitOutcome};
+use temen_interp::{run_capture_reserved, Host, MemLayout};
+use temen_jit::JitOutcome;
+
+fn jit_run_threaded_capture(
+    m: &temen_ir::Module,
+    init: &[u8],
+    reserved_log2: u8,
+) -> (JitOutcome, Vec<u8>) {
+    let mut host = Host::new();
+    let (jo, layout) = temen_run::jit_cap_run(
+        m,
+        0,
+        &[],
+        &MemLayout::image(init.to_vec()),
+        reserved_log2,
+        0,
+        &mut host,
+        None,
+    )
+    .expect("jit");
+    (jo, layout.bytes().to_vec())
+}
 
 /// Run a threaded module on both backends with `init` seeding a fully-mapped `1 << size_log2`-byte
 /// window, join all vCPUs, and return both final-window snapshots — asserting both ran to completion
@@ -36,7 +56,7 @@ fn both_windows_threaded(src: &str, init: &[u8]) -> (Vec<u8>, Vec<u8>) {
     temen::verify::verify_module(&m).expect("verify");
     let mut fuel = 50_000_000u64;
     let (ir, imem) = run_capture_reserved(&m, 0, &[], &mut fuel, init, 0);
-    let (jo, jmem) = compile_and_run_capture_reserved(&m, 0, &[], init, 0).expect("jit");
+    let (jo, jmem) = jit_run_threaded_capture(&m, init, 0);
     assert!(ir.is_ok(), "interp trapped (concurrent escape?): {ir:?}");
     assert!(
         matches!(jo, JitOutcome::Returned(_)),
@@ -226,7 +246,7 @@ block 3 () {
     let init = vec![0u8; 65536];
     let mut fuel = 50_000_000u64;
     let (ir, _) = run_capture_reserved(&m, 0, &[], &mut fuel, &init, 0);
-    let (jo, _) = compile_and_run_capture_reserved(&m, 0, &[], &init, 0).expect("jit");
+    let (jo, _) = jit_run_threaded_capture(&m, &init, 0);
     assert!(
         ir.is_err(),
         "interp did not fault on the thread's out-of-window atomic: {ir:?}"
@@ -280,8 +300,7 @@ block 0 (vsp: i64, varg: i64) {
     for reserved_log2 in [0u8, 24] {
         let mut fuel = 50_000_000u64;
         let (ir, _) = run_capture_reserved(&m, 0, &[], &mut fuel, &init, reserved_log2);
-        let (jo, _) =
-            compile_and_run_capture_reserved(&m, 0, &[], &init, reserved_log2).expect("jit");
+        let (jo, _) = jit_run_threaded_capture(&m, &init, reserved_log2);
         assert!(
             ir.is_err(),
             "interp did not fault on the thread's out-of-mapped access (reserved_log2={reserved_log2}): {ir:?}"

@@ -330,8 +330,8 @@ fn generated_fiber_programs_never_panic_and_are_deterministic() {
     all(windows, target_arch = "x86_64")
 ))]
 fn generated_fiber_programs_agree_on_interp_and_jit() {
-    use temen_interp::{run_with_host, Host, Value};
-    use temen_jit::{CompiledModule, JitError, JitOutcome, INERT_CAP_THUNK};
+    use temen_interp::{run_with_host, Host, MemLayout, Value};
+    use temen_jit::{JitError, JitOutcome};
 
     // A **low, symmetric fiber bound** on both backends: the root's `mem` grant (#2113) holds
     // `MAX_FIBERS_Q` live fibers, `FIBER_STACK` each (#2112). Interp fibers are cheap heap
@@ -370,28 +370,22 @@ fn generated_fiber_programs_agree_on_interp_and_jit() {
             continue;
         };
 
-        // The lower-level compile entry (vs `compile_and_run`) lets us pass the matching grant.
-        let jhost = granted();
-        let mut cm = match CompiledModule::compile(
+        let mut jhost = granted();
+        let (jit, _) = match temen_run::jit_cap_run(
             &m,
             0,
-            INERT_CAP_THUNK,
-            core::ptr::null_mut(),
+            &[4096, 1],
+            &MemLayout::image(Vec::new()),
             temen_ir::DEFAULT_RESERVED_LOG2,
-            None,
-            None,
-            None, // fuel
-            None,
-            temen_run::run_node(&jhost),
             0,
-            false,
+            &mut jhost,
+            None,
         ) {
-            Ok(cm) => cm,
+            Ok(out) => out,
             Err(JitError::Unsupported(_)) => continue, // off a fiber_rt target / an unlowered op
             Err(JitError::Backend(msg)) if msg.contains("Allocation error") => continue, // transient host OOM (Windows commit limit), not a divergence
             Err(e) => panic!("JIT failed to compile a verified fiber module: {e:?}\n{m:#?}"),
         };
-        let (jit, _) = cm.run(&[4096, 1], None, None).expect("jit fiber run");
 
         match jit {
             JitOutcome::Returned(slots) => {
@@ -447,8 +441,8 @@ fn generated_fiber_programs_agree_on_interp_and_jit() {
 fn generated_migration_schedules_agree_on_interp_and_jit() {
     use std::fmt::Write as _;
     use temen_interp::{run, Value};
-    use temen_jit::{compile_and_run, JitOutcome};
-    use temen_run::jit_kernel::{self, Route};
+    use temen_interp::{Host, MemLayout};
+    use temen_jit::JitOutcome;
 
     /// One generated step: executor `exec` (0 = root, 1.. = worker) resumes fiber `fiber` with a
     /// constant argument.
@@ -605,22 +599,19 @@ fn generated_migration_schedules_agree_on_interp_and_jit() {
         // JIT — the real cross-thread stack switches; must match exactly, on both of its routes
         // while both exist (#2958): today's thread runtime, and the kernel's, which runs every
         // worker as a kernel task (#3078 slice 2), metered since #3080.
-        for (route, jit) in Route::BOTH
-            .map(|r| match r {
-                Route::Today => compile_and_run(&m, 0, &[]).expect("jit compile/run"),
-                Route::Kernel => jit_kernel::expect_kernel(
-                    &m,
-                    0,
-                    &[],
-                    None,
-                    temen_interp::DEFAULT_FUEL,
-                    jit_kernel::Expect::of(None),
-                )
-                .expect("the kernel route admits it"),
-            })
-            .into_iter()
-            .enumerate()
-        {
+        let mut jhost = Host::new();
+        let (jit_out, _) = temen_run::jit_cap_run(
+            &m,
+            0,
+            &[],
+            &MemLayout::image(Vec::new()),
+            0,
+            0,
+            &mut jhost,
+            None,
+        )
+        .expect("jit compile/run");
+        for (route, jit) in [jit_out].into_iter().enumerate() {
             #[cfg(not(windows))]
             let _ = route; // counted only where a stack reservation can fail transiently
             match jit {
@@ -657,7 +648,7 @@ fn generated_migration_schedules_agree_on_interp_and_jit() {
     }
     // The skip above is for *transient* allocation pressure only: if a meaningful share of the
     // corpus FiberFaults, that is systematic (a real Windows fiber-stack bug), not pressure — fail.
-    for (route, skips) in Route::BOTH.iter().zip(alloc_skips) {
+    for (route, skips) in ["temen-runtime"].iter().zip(alloc_skips) {
         assert!(
             skips <= iters / 4,
             "too many JIT FiberFaults on {route:?}'s route to be transient allocation pressure: \

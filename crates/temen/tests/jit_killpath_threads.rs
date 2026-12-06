@@ -18,53 +18,44 @@
 
 use std::time::Duration;
 
-use temen_jit::{compile_and_run_with_host_interruptible, JitOutcome, TrapKind};
-use temen_run::jit_kernel::{self, Route};
+use temen_jit::{JitOutcome, TrapKind};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-/// Compile `src`, arm the kill-path, and let a watchdog request the kill after `delay_ms`, on each
-/// route the JIT's threads run on while both exist (#2958): today's thread runtime, and the
-/// kernel's, whose run the same door stops. Returns each outcome — which must be
-/// `Trapped(OutOfFuel)` once *every* vCPU (the root + its spawned siblings) has unwound.
-fn run_killed(src: &str, delay_ms: u64) -> Vec<JitOutcome> {
+/// Compile `src`, arm the kill-path on `temen-runtime`, and let a watchdog request the kill after
+/// `delay_ms`. Returns the outcome — which must be `Trapped(OutOfFuel)` once *every* vCPU (the
+/// root + its spawned siblings) has unwound.
+fn run_killed(src: &str, delay_ms: u64) -> JitOutcome {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    Route::BOTH
-        .iter()
-        .filter_map(|route| {
-            let interrupt = temen_jit::Interrupt::new();
-            let wd = interrupt.clone();
-            let watchdog = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-                wd.fire(); // request the domain kill
-            });
-            let outcome = match route {
-                // The guest makes no `call.cap`, so the thunk is never invoked (null ctx never read).
-                Route::Today => Some(
-                    compile_and_run_with_host_interruptible(
-                        &m,
-                        0,
-                        &[0i64],
-                        temen_run::cap_thunk,
-                        core::ptr::null_mut(),
-                        &interrupt,
-                    )
-                    .expect("jit compiles"),
-                ),
-                Route::Kernel => jit_kernel::expect_kernel(
-                    &m,
-                    0,
-                    &[0i64],
-                    Some(&interrupt),
-                    temen_interp::DEFAULT_FUEL,
-                    jit_kernel::Expect::of(None),
-                ),
-            };
-            watchdog.join().unwrap();
-            outcome
-        })
-        .collect()
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<temen_run::DomainControl>();
+    let watchdog = std::thread::spawn(move || {
+        if let Ok(ctrl) = ctrl_rx.recv_timeout(Duration::from_secs(30)) {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            ctrl.end(temen_kernel::ContextExit::Trapped(
+                temen_kernel::Trap::OutOfFuel,
+            ));
+        }
+    });
+    let mut host = temen_interp::Host::new();
+    let opts = temen_run::JitCapOpts {
+        fuel: Some(u64::MAX),
+        on_domain_created: Some(std::sync::Arc::new(move |_, ctrl| {
+            let _ = ctrl_tx.send(ctrl);
+        })),
+        ..temen_run::JitCapOpts::default()
+    };
+    let (outcome, _) = temen_run::jit_cap_run_opts(
+        &m,
+        0,
+        &[0i64],
+        &temen_interp::MemLayout::image(Vec::new()),
+        &mut host,
+        opts,
+    )
+    .expect("jit compiles");
+    watchdog.join().unwrap();
+    outcome
 }
 
 /// The root vCPU spawns a sibling that **spins**, then spins itself: both poll the shared baked
@@ -96,7 +87,7 @@ block 1 (v2: i64) {
 ";
     assert_eq!(
         run_killed(src, 100),
-        vec![JitOutcome::Trapped(TrapKind::OutOfFuel); 2],
+        JitOutcome::Trapped(TrapKind::OutOfFuel),
         "a multithreaded spinning domain must be killed whole"
     );
 }
@@ -137,7 +128,7 @@ block 1 (v6: i64) {
 ";
     assert_eq!(
         run_killed(src, 100),
-        vec![JitOutcome::Trapped(TrapKind::OutOfFuel); 2],
+        JitOutcome::Trapped(TrapKind::OutOfFuel),
         "a sibling parked in an infinite futex wait must be woken and killed"
     );
 }
@@ -168,7 +159,7 @@ block 1 (v5: i64) {
     let started = std::time::Instant::now();
     assert_eq!(
         run_killed(src, 300),
-        vec![JitOutcome::Trapped(TrapKind::OutOfFuel); 2],
+        JitOutcome::Trapped(TrapKind::OutOfFuel),
         "the kill ends the run"
     );
     let took = started.elapsed();

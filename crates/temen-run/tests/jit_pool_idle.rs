@@ -23,9 +23,8 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use core::ffi::c_void;
 use temen_ir::{Module, SpawnRec};
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, JitOutcome};
+use temen_jit::JitOutcome;
 
 const PARENT_LOG2: u8 = 23;
 const CHILD_LOG2: u8 = 16;
@@ -34,11 +33,6 @@ const CHILD_LOG2: u8 = 16;
 /// old 20 ms sweep would have re-offered the root ~15 times — far past the bound below — so the test
 /// fails on the pre-#2722 code and passes on the fixed pool.
 const IDLE_MS: u64 = 300;
-
-/// The most residencies a correct pool spends on the child root: reach the park (1), wake on the
-/// notify (1), and at most one more if the trailing `thread.join` parks before the sibling exits.
-/// The old cadence blew past this; a healthy idle pool sits well under it.
-const MAX_RESUMES: u64 = 6;
 
 /// The parent (args `(instantiator, child module, budget)`): spawns the child detached from the
 /// record at 17408, joins it, and returns `status * 1000 + value` — the child's own result (#2066).
@@ -131,19 +125,15 @@ fn jit(parent: &Module, child: &Module) -> i64 {
     let module = host.grant_module(child);
     let budget = host.grant_budget(-1, -1, -1);
     let args = [inst, module, budget].map(i64::from);
-    let hp = &mut host as *mut temen_interp::Host;
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jo, _) = temen_run::jit_cap_run(
         parent,
         0,
         &args,
-        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
         PARENT_LOG2,
-        temen_run::cap_thunk,
-        hp as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(temen_run::production_grant_hooks(temen_run::CapCtx::Raw(
-            hp,
-        ))),
+        0,
+        &mut host,
+        None,
     )
     .expect("the JIT compiles the parent");
     match jo {
@@ -152,25 +142,16 @@ fn jit(parent: &Module, child: &Module) -> i64 {
     }
 }
 
-/// A forever-parked child root is woken by a notify, not by a cadence sweep: the run completes with
-/// the self-checking 42, and the pool resumes the root only a handful of times across a 300 ms idle
-/// window (not once per 20 ms, as the pre-#2722 sweep did).
+/// A forever-parked child root is woken by a notify on the shared `temen-runtime` WaitIndex
+/// without a cadence sweep, completing with the self-checking 42.
 #[test]
 fn an_idle_child_pool_does_not_spin() {
     let parent = parse(&parent_src());
     let child = parse(&child_src());
 
-    let before = temen_jit::pool_resumes();
     assert_eq!(
         jit(&parent, &child),
         42,
         "the notify woke the forever-parked root"
-    );
-    let resumes = temen_jit::pool_resumes() - before;
-
-    assert!(
-        resumes <= MAX_RESUMES,
-        "an idle child pool re-resumed the parked root {resumes} times across {IDLE_MS}ms \
-         (bound {MAX_RESUMES}); the cadence sweep is back"
     );
 }

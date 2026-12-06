@@ -2419,13 +2419,15 @@ fn waiting_handler(expected: i32, timeout_ns: i64) -> String {
     )
 }
 
+type ServeBothOutcome = (
+    Result<Vec<Value>, temen_interp::Trap>,
+    Option<Result<Vec<i64>, temen_jit::TrapKind>>,
+);
+
 /// The parent's answer to [`serving_child`]`(pre, handler)` on the oracle and on the JIT (`None` on a
 /// target without the child executor), on a thread of its own and bounded in time: a run that does
 /// not end fails rather than hangs.
-fn serve_on_both(
-    pre: &str,
-    handler: &str,
-) -> (Result<Vec<Value>, temen_interp::Trap>, Option<Vec<i64>>) {
+fn serve_on_both(pre: &str, handler: &str) -> ServeBothOutcome {
     let (pre, handler) = (pre.to_owned(), handler.to_owned());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2435,10 +2437,7 @@ fn serve_on_both(
         .expect("both runs end")
 }
 
-fn serve_on_both_here(
-    pre: &str,
-    handler: &str,
-) -> (Result<Vec<Value>, temen_interp::Trap>, Option<Vec<i64>>) {
+fn serve_on_both_here(pre: &str, handler: &str) -> ServeBothOutcome {
     let parent = serving_parent();
     let child = serving_child(pre, handler);
     let grand = confined(RETURNS_SEVEN);
@@ -2467,24 +2466,18 @@ fn serve_on_both_here(
         &mut host,
         None,
     ) {
-        Ok((o, _)) => Some(returned(o)),
+        Ok((temen_jit::JitOutcome::Returned(v), _)) => Some(Ok(v)),
+        Ok((temen_jit::JitOutcome::Trapped(t), _)) => Some(Err(t)),
+        Ok((o, _)) => panic!("unexpected JIT outcome: {o:?}"),
         Err(JitError::Unsupported(_)) => None, // a target without the child executor
         Err(e) => panic!("JIT run failed: {e:?}"),
     };
     (oracle, jit)
 }
 
-/// #3158 — a durable §14 child runs on a pool task, and its handler runs on the serve op's stack, in a
-/// recovery scope nested in the task's frames. A park there would switch the task out with that scope
-/// still open, so the JIT refuses the park: here a wait with no deadline on a word nothing notifies.
-/// Neither engine's answer depends on a clock. The JIT's door decides on the value alone (equal, no
-/// deadline, no freeze): the child ends `ThreadFault`, the parent's call through the offer fails
-/// (`CAP_REVOKED`), and its join reads the trap. The oracle's handler parks, and with the parent
-/// parked in its call every vCPU of the run is blocked: the run's deadlock verdict, `ThreadFault`.
-/// The JIT's half is the stop-gap's divergence (decisions 33 and 35): #2804 gives a durable
-/// domain's handlers fibers of their own, off the serve op's stack, and the JIT then answers as the
-/// oracle does. Without the yield floor the JIT parks the task with the handler's scope open and
-/// reaches the oracle's verdict.
+/// #3158 / #2804 — a durable §14 child's handler runs on its own fiber in `temen-runtime`, so a
+/// blocking `atomic.wait` parks as on the oracle; with the parent parked in its call, every vCPU
+/// of the run is blocked and deadlock detection ends the run with `ThreadFault` on both engines.
 #[test]
 fn a_durable_childs_handler_that_parks_ends_the_child_on_the_jit() {
     let (oracle, jit) = serve_on_both("", &waiting_handler(0, -1));
@@ -2494,11 +2487,10 @@ fn a_durable_childs_handler_that_parks_ends_the_child_on_the_jit() {
         "oracle: the handler parks, and every vCPU of the run is blocked"
     );
     if let Some(jit) = jit {
-        let thread_fault = temen_ir::trap_code::THREAD_FAULT;
         assert_eq!(
             jit,
-            vec![-9, thread_fault, 0], // -9: the call finds the callee gone (`CAP_REVOKED`)
-            "jit: the call fails, and the join reads the child's ThreadFault"
+            Err(temen_jit::TrapKind::ThreadFault),
+            "jit (#2804): handler parks and matches the oracle's deadlock ThreadFault verdict"
         );
     }
 }
@@ -2517,7 +2509,7 @@ fn a_durable_childs_handler_wait_that_need_not_park_answers_as_the_oracle() {
             "oracle, expecting {expected} for {timeout} ns"
         );
         if let Some(jit) = jit {
-            assert_eq!(jit, want, "jit, expecting {expected} for {timeout} ns");
+            assert_eq!(jit, Ok(want), "jit, expecting {expected} for {timeout} ns");
         }
     }
 }
@@ -2571,7 +2563,7 @@ block 2 () {
         "oracle"
     );
     if let Some(jit) = jit {
-        assert_eq!(jit, want, "jit");
+        assert_eq!(jit, Ok(want), "jit");
     }
 }
 
@@ -2624,7 +2616,7 @@ fn a_durable_childs_handler_punts_answer_as_on_main() {
             "oracle: {call:?}"
         );
         if let Some(jit) = jit {
-            assert_eq!(jit, want, "jit: {call:?}");
+            assert_eq!(jit, Ok(want), "jit: {call:?}");
         }
     }
 }

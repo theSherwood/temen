@@ -8,7 +8,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::ffi::c_void;
 
 use temen_interp::{put_results, CapState, Host, HostProcGrant, ProcHandler, Value};
 
@@ -221,10 +220,18 @@ impl Engine {
             let args = [Value::I32(handle), Value::I64(n)];
             let ok = match self {
                 Engine::Jit => {
-                    let ctx = &mut host as *mut Host as *mut c_void;
                     let slots = [handle as i64, n];
-                    temen_jit::compile_and_run_with_host(m, 0, &slots, temen_run::cap_thunk, ctx)
-                        .is_ok()
+                    temen_run::jit_cap_run(
+                        m,
+                        0,
+                        &slots,
+                        &temen_interp::MemLayout::image(Vec::new()),
+                        0,
+                        0,
+                        &mut host,
+                        None,
+                    )
+                    .is_ok()
                 }
                 Engine::Bytecode => temen_interp::bytecode::compile_and_run_with_host(
                     m, 0, &args, &mut fuel, &mut host,

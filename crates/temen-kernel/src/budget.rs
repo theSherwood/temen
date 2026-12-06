@@ -189,6 +189,77 @@ impl BudgetTree {
         true
     }
 
+    /// Add `delta` to `target`'s ceilings using `holder`'s authority (guest `Budget.transfer` op 2
+    /// ABI, `#1944`), clamping each dimension to `holder`'s ceiling. `u64::MAX` / `u32::MAX`
+    /// requests unbounded up to `holder`'s ceiling.
+    pub fn transfer_add(&self, holder: BudgetId, target: BudgetId, delta: Limits) -> bool {
+        if holder == target {
+            return false;
+        }
+        let mut nodes = lock_unpoisoned(&self.nodes);
+        let Some(h) = nodes.get(holder.0 as usize) else {
+            return false;
+        };
+        if h.closed {
+            return false;
+        }
+        let holder_limits = h.limits;
+        let Some(t) = nodes.get(target.0 as usize) else {
+            return false;
+        };
+        if t.closed {
+            return false;
+        }
+        let mut cur = t.parent;
+        let mut is_descendant = false;
+        while let Some(anc) = cur {
+            if anc == holder {
+                is_descendant = true;
+                break;
+            }
+            cur = nodes.get(anc.0 as usize).and_then(|n| n.parent);
+        }
+        if !is_descendant {
+            return false;
+        }
+        let add_u64 = |cur: u64, d: u64, cap: u64| {
+            if d == u64::MAX {
+                cap
+            } else {
+                cur.saturating_add(d).min(cap)
+            }
+        };
+        let add_u32 = |cur: u32, d: u32, cap: u32| {
+            if d == u32::MAX {
+                cap
+            } else {
+                cur.saturating_add(d).min(cap)
+            }
+        };
+        let t_mut = &mut nodes[target.0 as usize];
+        t_mut.limits.mem =
+            t_mut
+                .limits
+                .mem
+                .max(add_u64(t_mut.limits.mem, delta.mem, holder_limits.mem));
+        t_mut.limits.fuel =
+            t_mut
+                .limits
+                .fuel
+                .max(add_u64(t_mut.limits.fuel, delta.fuel, holder_limits.fuel));
+        t_mut.limits.tasks = t_mut.limits.tasks.max(add_u64(
+            t_mut.limits.tasks,
+            delta.tasks,
+            holder_limits.tasks,
+        ));
+        t_mut.limits.lanes = t_mut.limits.lanes.max(add_u32(
+            t_mut.limits.lanes,
+            delta.lanes,
+            holder_limits.lanes,
+        ));
+        true
+    }
+
     /// Close a non-root budget handle (`Budget.close`). Refuses to close `BudgetId::ROOT`.
     /// Existing live charges stay charged until the owning window/task/lane ends; no new child
     /// nodes can be split from a closed node.
@@ -274,21 +345,29 @@ impl BudgetTree {
             return true;
         }
         let mut nodes = lock_unpoisoned(&self.nodes);
-        let chain = collect_chain(&nodes, id);
-        if chain.is_empty() {
-            return false;
-        }
-        for &idx in &chain {
-            let n = &nodes[idx];
+        let mut cur = Some(id);
+        let mut visited = false;
+        while let Some(nid) = cur {
+            let Some(n) = nodes.get(nid.0 as usize) else {
+                return false;
+            };
+            visited = true;
             if n.used_mem
                 .checked_add(bytes)
                 .is_none_or(|t| t > n.limits.mem)
             {
                 return false;
             }
+            cur = n.parent;
         }
-        for &idx in &chain {
-            nodes[idx].used_mem += bytes;
+        if !visited {
+            return false;
+        }
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            let n = &mut nodes[nid.0 as usize];
+            n.used_mem += bytes;
+            cur = n.parent;
         }
         true
     }
@@ -322,21 +401,29 @@ impl BudgetTree {
             return true;
         }
         let mut nodes = lock_unpoisoned(&self.nodes);
-        let chain = collect_chain(&nodes, id);
-        if chain.is_empty() {
-            return false;
-        }
-        for &idx in &chain {
-            let n = &nodes[idx];
+        let mut cur = Some(id);
+        let mut visited = false;
+        while let Some(nid) = cur {
+            let Some(n) = nodes.get(nid.0 as usize) else {
+                return false;
+            };
+            visited = true;
             if n.used_tasks
                 .checked_add(count)
                 .is_none_or(|t| t > n.limits.tasks)
             {
                 return false;
             }
+            cur = n.parent;
         }
-        for &idx in &chain {
-            nodes[idx].used_tasks += count;
+        if !visited {
+            return false;
+        }
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            let n = &mut nodes[nid.0 as usize];
+            n.used_tasks += count;
+            cur = n.parent;
         }
         true
     }
@@ -364,27 +451,107 @@ impl BudgetTree {
             return 0;
         }
         let mut nodes = lock_unpoisoned(&self.nodes);
-        let chain = collect_chain(&nodes, id);
-        if chain.is_empty() {
-            return 0;
-        }
         let mut avail = want;
-        for &idx in &chain {
-            let n = &nodes[idx];
+        let mut cur = Some(id);
+        let mut visited = false;
+        while let Some(nid) = cur {
+            let Some(n) = nodes.get(nid.0 as usize) else {
+                return 0;
+            };
+            visited = true;
             if n.limits.fuel != u64::MAX {
                 avail = avail.min(n.limits.fuel.saturating_sub(n.used_fuel));
             }
+            cur = n.parent;
         }
-        if avail == 0 {
+        if !visited || avail == 0 {
             return 0;
         }
-        for &idx in &chain {
-            let n = &mut nodes[idx];
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            let n = &mut nodes[nid.0 as usize];
             if n.limits.fuel != u64::MAX {
                 n.used_fuel = n.used_fuel.saturating_add(avail);
             }
+            cur = n.parent;
         }
         avail
+    }
+
+    /// Draw a fuel chunk from `id` and every ancestor using the shared [`temen_ir::fuel_draw`]
+    /// half-room rule (clamped by `max_chunk`), so no single vCPU hoards all of a small budget
+    /// while siblings run (`#1944`, `#3069`).
+    pub fn draw_fuel_chunk(&self, id: BudgetId, max_chunk: u64) -> u64 {
+        if max_chunk == 0 {
+            return 0;
+        }
+        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut min_room = u64::MAX;
+        let mut cur = Some(id);
+        let mut visited = false;
+        while let Some(nid) = cur {
+            let Some(n) = nodes.get(nid.0 as usize) else {
+                return 0;
+            };
+            visited = true;
+            if n.limits.fuel != u64::MAX {
+                min_room = min_room.min(n.limits.fuel.saturating_sub(n.used_fuel));
+            }
+            cur = n.parent;
+        }
+        if !visited || min_room == 0 {
+            return 0;
+        }
+        let take = if min_room == u64::MAX {
+            max_chunk
+        } else {
+            temen_ir::fuel_draw(min_room).min(max_chunk)
+        };
+        if take == 0 {
+            return 0;
+        }
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            let n = &mut nodes[nid.0 as usize];
+            if n.limits.fuel != u64::MAX {
+                n.used_fuel = n.used_fuel.saturating_add(take);
+            }
+            cur = n.parent;
+        }
+        take
+    }
+
+    /// Atomically take exactly `amount` fuel units from `id` and every ancestor, all-or-nothing
+    /// (`#3081`: pays a spawned thread's entry charge without touching the spawner's held chunk).
+    pub fn take_fuel_exact(&self, id: BudgetId, amount: u64) -> bool {
+        if amount == 0 {
+            return true;
+        }
+        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut cur = Some(id);
+        let mut visited = false;
+        while let Some(nid) = cur {
+            let Some(n) = nodes.get(nid.0 as usize) else {
+                return false;
+            };
+            visited = true;
+            if n.limits.fuel != u64::MAX && n.limits.fuel.saturating_sub(n.used_fuel) < amount {
+                return false;
+            }
+            cur = n.parent;
+        }
+        if !visited {
+            return false;
+        }
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            let n = &mut nodes[nid.0 as usize];
+            if n.limits.fuel != u64::MAX {
+                n.used_fuel = n.used_fuel.saturating_add(amount);
+            }
+            cur = n.parent;
+        }
+        true
     }
 
     /// Refund unburned fuel from a Carrier's [`crate::FuelCell`] back up the ancestry chain.
@@ -566,21 +733,29 @@ impl BudgetTree {
 }
 
 fn try_acquire_lanes_locked(nodes: &mut [Node], id: BudgetId, count: u32) -> bool {
-    let chain = collect_chain(nodes, id);
-    if chain.is_empty() {
-        return false;
-    }
-    for &idx in &chain {
-        let n = &nodes[idx];
+    let mut cur = Some(id);
+    let mut visited = false;
+    while let Some(nid) = cur {
+        let Some(n) = nodes.get(nid.0 as usize) else {
+            return false;
+        };
+        visited = true;
         if n.used_lanes
             .checked_add(count)
             .is_none_or(|t| t > n.limits.lanes)
         {
             return false;
         }
+        cur = n.parent;
     }
-    for &idx in &chain {
-        nodes[idx].used_lanes += count;
+    if !visited {
+        return false;
+    }
+    let mut cur = Some(id);
+    while let Some(nid) = cur {
+        let n = &mut nodes[nid.0 as usize];
+        n.used_lanes += count;
+        cur = n.parent;
     }
     true
 }
@@ -725,20 +900,6 @@ impl Drop for LaneGuard {
     fn drop(&mut self) {
         self.budgets.release_lane(self.budget);
     }
-}
-
-fn collect_chain(nodes: &[Node], start: BudgetId) -> Vec<usize> {
-    let mut chain = Vec::new();
-    let mut cur = Some(start);
-    while let Some(nid) = cur {
-        let idx = nid.0 as usize;
-        let Some(n) = nodes.get(idx) else {
-            return Vec::new();
-        };
-        chain.push(idx);
-        cur = n.parent;
-    }
-    chain
 }
 
 #[cfg(all(test, not(loom)))]

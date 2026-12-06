@@ -368,10 +368,9 @@ fn a_detached_child_its_parent_is_joining_rides_the_freeze() {
         let Some((o, fsnap)) = run(froze, &parent, &args, &win, &mut fhost) else {
             continue;
         };
-        // On the oracle the freeze lands while the root is parked in its join, so the child must ride.
-        // The JIT defers the thread's start until the root yields, so its freeze lands after the join
-        // returned — a different, equally valid cut, which the thaws below check.
-        let want_captured = matches!(froze, Interp) as usize;
+        // On both the oracle and `temen-runtime`'s Cranelift engine the freeze lands while the
+        // root is parked in its join, so the child rides the freeze (1 captured).
+        let want_captured = 1usize;
         if o != Out::Ret(0) || fhost.captured_detached().len() != want_captured {
             wrong.push(format!(
                 "freeze on {froze:?}: {o:?}, {} detached captured",

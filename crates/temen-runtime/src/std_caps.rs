@@ -5,7 +5,7 @@
 //! Shared across all high-level embedders (`temen-run`, `temen-capi`, `temen`, `browser/`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use temen_ir::{cap_id, errno};
@@ -254,6 +254,7 @@ pub struct StdPowerbox {
     clock_offset_ns: AtomicU64,
     fixed_clock_ns: AtomicI64,
     clock_step_ns: AtomicU64,
+    clock_pinned: AtomicBool,
 }
 
 impl StdPowerbox {
@@ -283,8 +284,9 @@ impl StdPowerbox {
             #[cfg(not(target_family = "wasm"))]
             start: std::time::Instant::now(),
             clock_offset_ns: AtomicU64::new(0),
-            fixed_clock_ns: AtomicI64::new(-1),
+            fixed_clock_ns: AtomicI64::new(0),
             clock_step_ns: AtomicU64::new(0),
+            clock_pinned: AtomicBool::new(false),
         })
     }
 
@@ -376,27 +378,29 @@ impl StdPowerbox {
         st.exit_code = snap.exit_code;
     }
 
-    /// Pin `Clock.now` to a deterministic value (`>= 0`) plus [`Self::advance_clock_ns`] deltas
+    /// Pin `Clock.now` to a deterministic value plus [`Self::advance_clock_ns`] deltas
     /// (useful for deterministic cooperative tests and browser runs).
     pub fn set_fixed_clock_ns(&self, ns: i64) {
         self.fixed_clock_ns.store(ns, Ordering::Release);
         self.clock_step_ns.store(0, Ordering::Release);
+        self.clock_pinned.store(true, Ordering::Release);
     }
 
-    /// Pin `Clock.now` to a deterministic sequence starting at `start_ns` (`>= 0`) and advancing
-    /// by `step_ns` after each read (matching `temen-interp::Host`'s deterministic clock).
+    /// Pin `Clock.now` to a deterministic sequence starting at `start_ns` (any `i64`, wrapping on
+    /// overflow) and advancing by `step_ns` after each read (matching `temen-interp::Host`).
     pub fn set_stepping_clock_ns(&self, start_ns: i64, step_ns: u64) {
         self.clock_offset_ns.store(0, Ordering::Release);
         self.fixed_clock_ns.store(start_ns, Ordering::Release);
         self.clock_step_ns.store(step_ns, Ordering::Release);
+        self.clock_pinned.store(true, Ordering::Release);
     }
 
     /// Read the current deterministic clock value without advancing it.
     pub fn current_clock_ns(&self) -> i64 {
         let off = self.clock_offset_ns.load(Ordering::Acquire);
-        let fixed = self.fixed_clock_ns.load(Ordering::Acquire);
-        if fixed >= 0 {
-            return fixed.saturating_add(off as i64);
+        if self.clock_pinned.load(Ordering::Acquire) {
+            let fixed = self.fixed_clock_ns.load(Ordering::Acquire);
+            return fixed.wrapping_add(off as i64);
         }
         #[cfg(not(target_family = "wasm"))]
         {
@@ -555,9 +559,9 @@ impl StdPowerbox {
         } else {
             self.clock_offset_ns.load(Ordering::Acquire)
         };
-        let fixed = self.fixed_clock_ns.load(Ordering::Acquire);
-        if fixed >= 0 {
-            return fixed.saturating_add(off as i64);
+        if self.clock_pinned.load(Ordering::Acquire) {
+            let fixed = self.fixed_clock_ns.load(Ordering::Acquire);
+            return fixed.wrapping_add(off as i64);
         }
         #[cfg(not(target_family = "wasm"))]
         {
@@ -801,6 +805,25 @@ impl CapHandler for StdPowerbox {
             }
             _ => CapOutcome::Trap(Trap::CapFault),
         }
+    }
+
+    fn call_ex(
+        &self,
+        domain: DomainId,
+        ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapResult {
+        if type_id == cap_id::CLOCK {
+            if op != 0 || handle != STD_HANDLE_CLOCK {
+                return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
+            }
+            return CapResult::ReadyInline([self.read_clock_ns(), 0, 0, 0, 0, 0, 0, 0], 1);
+        }
+        CapResult::Kernel(self.call(domain, ctx, handle, type_id, op, args, mem))
     }
 
     fn still_waiting(&self, key: WaitKey) -> bool {

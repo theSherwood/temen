@@ -20,16 +20,11 @@
 //! Gated `#![cfg(unix)]` (needs the chibicc toolchain).
 #![cfg(unix)]
 
-#[path = "support/grant_hooks.rs"]
-mod grant_hooks_mod;
-use grant_hooks_mod::grant_hooks;
-
 use std::process::Command;
 
-use core::ffi::c_void;
-use temen_interp::{run_capture_reserved_with_host, Host, StreamRole, Trap};
+use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, StreamRole, Trap};
 use temen_ir::Resolved;
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, JitOutcome};
+use temen_jit::JitOutcome;
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
@@ -196,18 +191,9 @@ fn run(
     let init = vec![0u8; win];
 
     if jit {
-        let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
-            &m,
-            0,
-            &[],
-            &init,
-            0,
-            temen_run::cap_thunk,
-            &mut host as *mut Host as *mut c_void,
-            Some(temen_run::module_resolver),
-            Some(grant_hooks(&mut host as *mut Host)),
-        )
-        .expect("jit");
+        let (jo, _) =
+            temen_run::jit_cap_run(&m, 0, &[], &MemLayout::image(init), 0, 0, &mut host, None)
+                .expect("jit");
         let code = match jo {
             JitOutcome::Returned(ref s) => s.first().copied().unwrap_or(0),
             JitOutcome::Exited(c) => c as i64,

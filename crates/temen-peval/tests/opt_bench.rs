@@ -26,7 +26,7 @@ use temen_ir::{
     BinOp, Block, CmpOp, Data, Func, FuncType, Inst, IntTy, LoadOp, Memory, Module, Terminator,
     ValType, DEFAULT_RESERVED_LOG2,
 };
-use temen_jit::{CompiledModule, JitOutcome, INERT_CAP_THUNK};
+use temen_jit::{CompiledModule, JitOutcome};
 use temen_peval::{optimize_module_with, specialize, OptConfig, SpecArg};
 use temen_verify::verify_module;
 
@@ -972,21 +972,7 @@ fn opt_size_ablation() {
 // ---------------------------------------------------------------------------------------
 
 fn jit_compile(m: &Module) -> CompiledModule {
-    CompiledModule::compile(
-        m,
-        0,
-        INERT_CAP_THUNK,
-        std::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None, // fuel
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compile")
+    CompiledModule::compile_with_reserved(m, 0, DEFAULT_RESERVED_LOG2).expect("jit compile")
 }
 
 fn jit_call(cm: &mut CompiledModule, args: &[i64]) -> i64 {

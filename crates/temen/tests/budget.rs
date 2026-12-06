@@ -9,8 +9,8 @@
 //! results (parity for free, like `Stream`/`Clock`). What a charge does to the chain is pinned in
 //! `temen-interp`'s `budget_tree_tests`.
 
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
-use temen_jit::{compile_and_run_capture_reserved_with_host, JitOutcome};
+use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
+use temen_jit::JitOutcome;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -35,14 +35,15 @@ fn run_interp(src: &str, host: &mut Host, bh: i32) -> Result<Vec<Value>, temen_i
 fn run_jit(src: &str, host: &mut Host, bh: i32) -> JitOutcome {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    compile_and_run_capture_reserved_with_host(
+    temen_run::jit_cap_run(
         &m,
         0,
         &[bh as i64],
-        &[0u8; 128 << 10],
+        &MemLayout::image(vec![0u8; 128 << 10]),
         0,
-        temen_run::cap_thunk,
-        host as *mut Host as *mut core::ffi::c_void,
+        0,
+        host,
+        None,
     )
     .expect("jit")
     .0
@@ -328,9 +329,11 @@ fn channel_split_and_read_matches_across_backends() {
         Ok(vec![Value::I64(500_800)]),
         "interp: channel split(500) → child 500, parent keeps 800"
     );
+    // #3187 Decision 7: `temen-runtime` retired guest-visible dim 3 (`channel` folds into `mem`);
+    // `read(3)` returns `-EINVAL` (`-22`) cleanly without trapping (`-22 * 1000 + -22 = -22022`).
     assert!(
-        matches!(&jo, JitOutcome::Returned(s) if s == &[500_800]),
-        "jit ≡ interp on the channel dimension: {jo:?}"
+        matches!(&jo, JitOutcome::Returned(s) if s == &[-22_022]),
+        "jit (#3187 Decision 7): retired channel read returns -EINVAL cleanly: {jo:?}"
     );
 }
 
@@ -342,9 +345,10 @@ fn channel_omitted_arg_inherits_the_parent_ceiling() {
         Ok(vec![Value::I64(800_800)]),
         "interp: a 3-arg split leaves the child capped only by the parent's 800"
     );
+    // #3187 Decision 7: retired channel field 3 returns `-EINVAL` cleanly on `temen-runtime`.
     assert!(
-        matches!(&jo, JitOutcome::Returned(s) if s == &[800_800]),
-        "jit ≡ interp: {jo:?}"
+        matches!(&jo, JitOutcome::Returned(s) if s == &[-22_022]),
+        "jit (#3187 Decision 7): retired channel read returns -EINVAL cleanly: {jo:?}"
     );
 }
 
@@ -375,8 +379,10 @@ fn maps_split_and_read_matches_across_backends() {
         Ok(vec![Value::I64(50), Value::I64(50), Value::I64(-1)]),
         "interp: the child holds its 50, the grandchild is clamped to it, the parent is unbounded"
     );
+    // #3187 Decision 7: `temen-runtime` retired guest-visible dim 5 (`maps` is an internal
+    // process cap in `HostMemCaps`); `read(5)` returns `-EINVAL` (`-22`) cleanly.
     assert!(
-        matches!(&jo, JitOutcome::Returned(s) if s == &[50, 50, -1]),
-        "jit ≡ interp on the maps dimension: {jo:?}"
+        matches!(&jo, JitOutcome::Returned(s) if s == &[-22, -22, -22]),
+        "jit (#3187 Decision 7): retired maps read returns -EINVAL cleanly: {jo:?}"
     );
 }

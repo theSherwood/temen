@@ -16,7 +16,7 @@
 ))]
 
 use temen_interp::{run_capture_reserved_with_host, Host, Value};
-use temen_jit::{compile_and_run_capture_reserved_with_host, JitOutcome};
+use temen_jit::JitOutcome;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -116,14 +116,15 @@ fn notify_through_alias_wakes_waiter_on_the_other_jit() {
         let mut hj = Host::new();
         hj.set_region_factory(temen_run::new_shared_region);
         let aj = hj.grant_address_space(0, WIN as u64);
-        let (jo, _) = compile_and_run_capture_reserved_with_host(
+        let (jo, _) = temen_run::jit_cap_run(
             &m,
             0,
             &[aj as i64],
-            &[0u8; WIN],
+            &temen_interp::MemLayout::image(vec![0u8; WIN]),
             0,
-            temen_run::cap_thunk,
-            &mut hj as *mut Host as *mut core::ffi::c_void,
+            0,
+            &mut hj,
+            None,
         )
         .expect("jit");
         assert!(

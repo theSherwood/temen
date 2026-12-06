@@ -2313,12 +2313,12 @@ impl RuntimeDebugSession {
                         ContextExit::Returned(ref v) => v.first().copied().unwrap_or(0),
                         _ => 0,
                     };
-                    task.world.domain.finish_fiber(active.handle);
                     task.world
                         .fibers
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&active.ctx);
+                    task.world.domain.finish_fiber(active.handle);
                     task.ctx = active.resumer_ctx;
                     task.kind = active.resumer_kind;
                     task.exec = active.resumer_exec;
@@ -2548,6 +2548,8 @@ impl RuntimeDebugSession {
                             started: false,
                             parked: None,
                             mem_charge: Some(mem_charge),
+                            consumed: false,
+                            pending_resume_arg: None,
                         },
                     );
                 drop(img);
@@ -3029,6 +3031,29 @@ impl RuntimeDebugSession {
                     }
                     CapResult::MintSharedRegion { .. } => {
                         unreachable!("MintSharedRegion resolved in powerbox dispatch")
+                    }
+                    CapResult::ReadyInline(vals, len) => {
+                        let slice = &vals[..usize::from(len).min(vals.len())];
+                        if !self.replaying {
+                            self.cap_tape.record(CapTapeRecord {
+                                turn: cur_turn,
+                                domain: task.world.domain.id,
+                                ctx: task.ctx,
+                                handle,
+                                type_id,
+                                op,
+                                results: slice.to_vec(),
+                            });
+                        }
+                        task.exec.deliver_results(slice);
+                        let hit_val = self.poll_value_watches(&task);
+                        self.runnable.push_back(task);
+                        self.maybe_checkpoint();
+                        if check_post_watches {
+                            if let Some((id, value)) = hit_val {
+                                return DebugStop::ValueWatch { id, value };
+                            }
+                        }
                     }
                     CapResult::Kernel(CapOutcome::Ready(vals)) => {
                         if !self.replaying {

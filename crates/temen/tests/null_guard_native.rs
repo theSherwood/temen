@@ -11,8 +11,8 @@
 
 use std::sync::Arc;
 
-use temen_interp::{run_capture_reserved_with_host, Host, Trap, Value};
-use temen_jit::{compile_and_run_capture_reserved_with_host, JitOutcome, TrapKind};
+use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Trap, Value};
+use temen_jit::{JitOutcome, TrapKind};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -86,14 +86,15 @@ fn both(m: &temen_ir::Module, func: u32, args: &[i64]) -> (Result<Vec<Value>, Tr
         .collect();
     let mut fuel = 5_000_000u64;
     let (ir, _) = run_capture_reserved_with_host(m, func, &vargs, &mut fuel, &init, 0, &mut hi);
-    let (jo, _) = compile_and_run_capture_reserved_with_host(
+    let (jo, _) = temen_run::jit_cap_run(
         m,
         func,
         &jargs,
-        &init,
+        &MemLayout::image(init),
         0,
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut core::ffi::c_void,
+        0,
+        &mut hj,
+        None,
     )
     .expect("jit");
     (ir, jo)

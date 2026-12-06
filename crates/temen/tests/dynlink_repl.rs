@@ -3,70 +3,48 @@
 //! REPL keeps a **symbol table** (`name → installed table slot`) that grows with every definition,
 //! resolves each new unit's imports against it, compiles + installs the unit, and registers its name.
 //! Later prompts then reach it through the shared `call.dyn` table.
-//!
-//! This is exactly what a guest-side `vm_dlopen`/`vm_dlsym` REPL will do — the symbol table *is* the
-//! dlopen registry, `define` *is* `vm_dlopen` (resolve → verify → compile → install → record), and an
-//! `eval` is a `vm_dlsym` + call. It runs **today** on the C1 host-assisted primitives
-//! (`temen_run::jit_blob_validator` + the guest-JIT `define_extra`/`install`), with no new cap-op
-//! plumbing — so it serves as the *executable spec* for the C `compile_linked` op and the dlopen
-//! surface that will turn this harness into a real guest program.
-//!
-//! Contrast `demos/jit/jit_repl.c`, today's guest REPL: it JITs a **standalone** expression each
-//! prompt and throws it away. Here definitions **persist and compose by name** — the dynamic-linking
-//! difference, in one test.
+
+mod support {
+    #[path = "kernel_unit.rs"]
+    pub mod kernel_unit;
+}
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use support::kernel_unit::KernelDomain;
 use temen_encode::{encode_module, encode_symbol_table};
-use temen_ir::{Resolved, SymbolTable, DEFAULT_RESERVED_LOG2};
-use temen_jit::{CompiledModule, JitOutcome, INERT_CAP_THUNK};
+use temen_ir::{Module, Resolved, SymbolTable, DEFAULT_RESERVED_LOG2};
+use temen_jit::kernel_engine::CompiledKernelModule;
+use temen_jit::JitOutcome;
 use temen_run::jit_blob_validator;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-/// A live REPL: one long-lived JIT module with a reserved `call.dyn` table (definitions install
-/// into its padding slots) plus the growing symbol table. `name → (slot, trampoline)`: the slot lets
-/// *other* definitions reach it by `call.dyn`; the trampoline lets the REPL itself `eval` it.
+/// A live REPL: one long-lived domain with a reserved `KernelFnTable` (definitions install into its
+/// padding slots) plus the growing symbol table. `name → (slot, compiled_unit)`: the slot lets
+/// *other* definitions reach it by `call.dyn`; the unit lets the REPL itself `eval` it.
 struct Repl {
-    cm: CompiledModule,
-    symbols: HashMap<String, (u32, *const u8)>,
+    dom: KernelDomain,
+    symbols: HashMap<String, (u32, Arc<CompiledKernelModule>)>,
 }
 
 impl Repl {
     fn new() -> Self {
-        // Module 0 is a trivial host (an identity entry); all the interesting code is defined at
-        // runtime. A 16-slot table (log2 = 4) gives definitions room to install.
         let m = parse_module("func (i32) -> (i32) {\nblock 0 (v0: i32) {\n  return v0\n  }\n}\n")
             .unwrap();
         verify_module(&m).unwrap();
-        let cm = CompiledModule::compile(
-            &m,
-            0,
-            INERT_CAP_THUNK,
-            core::ptr::null_mut(),
-            DEFAULT_RESERVED_LOG2,
-            None,
-            None,
-            None, // fuel
-            None,
-            None,
-            4,
-            false,
-        )
-        .expect("compile the REPL host module");
+        let dom = KernelDomain::new(&m, DEFAULT_RESERVED_LOG2, 4);
         Repl {
-            cm,
+            dom,
             symbols: HashMap::new(),
         }
     }
 
     /// A REPL `def NAME = <unit>`: the unit's text may `call.import` any **earlier** definition by
     /// name. Resolve those names against the live symbol table (→ their table slots), re-verify,
-    /// compile into the live window, install into the shared table, and register the name. This is
-    /// `vm_dlopen` in miniature — and a reference to an *unknown* name fails closed (panics here).
+    /// compile into the live window, install into the shared table, and register the name.
     fn define(&mut self, name: &str, src: &str) {
-        // Serialize the unit with its symbols still unresolved (the `.so` a guest would ship), then
-        // let the host bind them — no `resolve_imports_with` in this harness; the host does it.
         let blob = encode_module(&parse_module(src).expect("parse definition"));
         let mut table = SymbolTable::default();
         for (n, &(slot, _)) in &self.symbols {
@@ -75,26 +53,24 @@ impl Repl {
         let unit = jit_blob_validator(&blob, None, &encode_symbol_table(&table))
             .expect("resolve the definition's imports against the REPL symbol table");
 
-        // #922: resolution preserves the type section, so the unit's types resolve the interned
-        // call sigs in the resolved funcs.
-        let defs = self
-            .cm
-            .define_extra(&unit.funcs, &unit.types)
-            .expect("compile the definition");
+        let unit_mod = Module {
+            funcs: unit.funcs.to_vec(),
+            types: unit.types.to_vec(),
+            ..Module::default()
+        };
+        let compiled = self.dom.compile_unit(&unit_mod);
         let slot = self
-            .cm
-            .install(defs[0].code, defs[0].type_id)
+            .dom
+            .table
+            .install(Arc::clone(&compiled), 0)
             .expect("install the definition into the shared table");
-        // A redefinition would shadow the old name (the old slot stays installed — old callers keep
-        // their binding); new callers resolve to the new slot. That's the hot-reload shape, for free.
-        self.symbols.insert(name.to_string(), (slot, defs[0].tramp));
+        self.symbols.insert(name.to_string(), (slot, compiled));
     }
 
-    /// A REPL `eval NAME(x)`: `vm_dlsym` the name to its trampoline and call it over the live window.
+    /// A REPL `eval NAME(x)`: look up the unit and call it over the live table.
     fn eval1(&mut self, name: &str, x: i32) -> i32 {
-        let &(_, tramp) = self.symbols.get(name).expect("eval of an undefined name");
-        let (out, _) = unsafe { self.cm.run_extra(tramp, 1, 1, &[x as i64], None) }
-            .expect("invoke the definition");
+        let (_, unit) = self.symbols.get(name).expect("eval of an undefined name");
+        let out = self.dom.run_in(unit, 0, &[x as i64]);
         match out {
             JitOutcome::Returned(ref s) if s.len() == 1 => s[0] as i32,
             other => panic!("definition {name} did not return one i32: {other:?}"),
@@ -102,22 +78,10 @@ impl Repl {
     }
 }
 
-/// The transcript:
-/// ```text
-/// > def sq(x)       = x * x
-/// > def quad(x)     = sq(sq(x))           # links to sq by name
-/// > def quad_plus(x)= quad(x) + sq(x)     # links to quad AND sq by name
-/// > sq(5)           => 25
-/// > quad(3)         => 81
-/// > quad_plus(2)    => 20                 # 2^4 + 2^2 = 16 + 4
-/// ```
-/// Every later definition reaches earlier ones purely through the symbol table — the essence of a
-/// dynamically-linked, incrementally-built program.
 #[test]
 fn repl_definitions_persist_and_compose_by_name() {
     let mut repl = Repl::new();
 
-    // > def sq(x) = x * x   — a leaf definition (no imports).
     repl.define(
         "sq",
         "func (i32) -> (i32) {\n\
@@ -128,7 +92,6 @@ fn repl_definitions_persist_and_compose_by_name() {
          }\n",
     );
 
-    // > def quad(x) = sq(sq(x))   — two `call.sym \"sq\"`, each resolved to sq's slot.
     repl.define(
         "quad",
         "func (i32) -> (i32) {\n\
@@ -142,7 +105,6 @@ fn repl_definitions_persist_and_compose_by_name() {
          }\n",
     );
 
-    // > def quad_plus(x) = quad(x) + sq(x)   — links to TWO distinct prior names in one unit.
     repl.define(
         "quad_plus",
         "func (i32) -> (i32) {\n\
@@ -157,7 +119,6 @@ fn repl_definitions_persist_and_compose_by_name() {
          }\n",
     );
 
-    // The symbol table grew to three entries, each at its own table slot.
     assert_eq!(
         repl.symbols.len(),
         3,
@@ -173,14 +134,10 @@ fn repl_definitions_persist_and_compose_by_name() {
     );
 }
 
-/// Fail-closed REPL: referencing a name that was never defined is rejected at `define` time (the
-/// host can't bind it), never a silent miscompile — so a typo at the prompt is a clean error, not a
-/// call into nowhere.
 #[test]
 #[should_panic(expected = "resolve the definition's imports")]
 fn defining_against_an_unknown_name_fails_closed() {
     let mut repl = Repl::new();
-    // `cube` references `sq`, which has not been defined — resolution fails closed.
     repl.define(
         "cube",
         "func (i32) -> (i32) {\n\

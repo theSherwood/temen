@@ -7,8 +7,8 @@
 //! interpreter and JIT service it identically — these run each program on both backends and assert
 //! equal results (parity for free, like `Budget`/`Clock`).
 
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
-use temen_jit::{compile_and_run_capture_reserved_with_host, JitOutcome};
+use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
+use temen_jit::JitOutcome;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -36,14 +36,15 @@ fn run_interp(
 fn run_jit(src: &str, host: &mut Host, w: i32, r: i32) -> JitOutcome {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    compile_and_run_capture_reserved_with_host(
+    temen_run::jit_cap_run(
         &m,
         0,
         &[w as i64, r as i64],
-        &[0u8; 128 << 10],
+        &MemLayout::image(vec![0u8; 128 << 10]),
         0,
-        temen_run::cap_thunk,
-        host as *mut Host as *mut core::ffi::c_void,
+        0,
+        host,
+        None,
     )
     .expect("jit")
     .0

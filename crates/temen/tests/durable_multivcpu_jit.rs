@@ -26,7 +26,6 @@
     all(windows, target_arch = "x86_64")
 ))]
 
-use core::ffi::c_void;
 use temen_durable::{
     arm_freeze_after, begin_thaw, init_durable_window, transform_module_assume_confined,
     write_state, STATE_UNWINDING,
@@ -37,13 +36,34 @@ use temen_ir::{Memory, Module};
 /// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
     temen_ir::durable_abi::ShadowArena::new(16448, 65536);
-use temen_jit::{
-    compile_and_run_durable, DurableResidue, DurableRun, FrozenFiber as JitFiber,
-    FrozenVCpu as JitVCpu, JitError, JitOutcome,
-};
+use temen_jit::{JitError, JitOutcome};
 
 const SIZE_LOG2: u8 = 17;
 const WINDOW: usize = 1 << SIZE_LOG2;
+
+fn jit_durable(
+    inst: &Module,
+    args: &[i64],
+    win: &[u8],
+    host: &mut Host,
+) -> Option<(JitOutcome, Vec<u8>)> {
+    host.set_durable(true);
+    match temen_run::jit_cap_run(
+        inst,
+        0,
+        args,
+        &MemLayout::image(win.to_vec()),
+        SIZE_LOG2,
+        0,
+        host,
+        None,
+    ) {
+        Ok((out, layout)) => Some((out, layout.bytes().to_vec())),
+        Err(JitError::Unsupported(_)) => None,
+        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => None,
+        Err(e) => panic!("JIT failed on a verified multi-vCPU module: {e:?}\n{inst:#?}"),
+    }
+}
 
 // Same module as the interpreter's `two_vcpu_domain_freezes_and_thaws`: the root stashes the clock
 // handle at a fixed guest byte (above the durable reserve), spawns a child over the shared window
@@ -123,44 +143,19 @@ fn jit_freezes_a_spawned_vcpu_matching_interp() {
     // JIT freeze: the child runs inline (single-worker) and unwinds into its own region. Skip on
     // Unsupported / host allocation pressure (mirroring the other cross-backend JIT durable tests).
     let mut jhost = Host::new();
-    jhost.set_durable(true);
     jhost.clock_ns = 42;
     let clk = jhost.grant_clock();
     let mut jwin = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut jwin, TEST_ARENA, STATE_UNWINDING);
-    let (
-        jout,
-        jsnap,
-        DurableResidue {
-            fibers: jfibers,
-            vcpus: jvcpus,
-            ..
-        },
-    ) = match compile_and_run_durable(
-        &inst,
-        0,
-        &[clk as i64],
-        &jwin,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: temen_jit::JitThaw::default(),
-            ..Default::default()
-        },
-    ) {
-        Ok(t) => t,
-        Err(JitError::Unsupported(_)) => return,
-        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
-        Err(e) => {
-            panic!("JIT failed to compile a verified multi-vCPU module: {e:?}\n{inst:#?}")
-        }
+    let Some((jout, jsnap)) = jit_durable(&inst, &[clk as i64], &jwin, &mut jhost) else {
+        return;
     };
     assert!(
         matches!(jout, JitOutcome::Returned(_)),
         "JIT freeze returns a placeholder, got {jout:?}"
     );
-    assert!(jfibers.is_empty(), "no fibers in this module");
+    assert!(jhost.frozen_fibers().is_empty(), "no fibers in this module");
+    let jvcpus = jhost.frozen_vcpus();
 
     // (1) The two backends flatten the child into a byte-identical durable reserve (control words +
     // both contexts' shadow regions): the same emitted IR spills the same values to the same offsets.
@@ -215,43 +210,22 @@ fn jit_thaws_its_own_multivcpu_freeze() {
 
     // JIT freeze (UNWINDING): capture the window image, the child residue, and the root's extent.
     let mut fhost = Host::new();
-    fhost.set_durable(true);
     fhost.clock_ns = 42;
     let fclk = fhost.grant_clock();
     let mut fwin = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut fwin, TEST_ARENA, STATE_UNWINDING);
-    let (
-        fout,
-        fsnap,
-        DurableResidue {
-            vcpus: fvcpus,
-            root_sp: froot_sp,
-            children: fchildren,
-            ..
-        },
-    ) = match compile_and_run_durable(
-        &inst,
-        0,
-        &[fclk as i64],
-        &fwin,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut fhost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: temen_jit::JitThaw::default(),
-            ..Default::default()
-        },
-    ) {
-        Ok(t) => t,
-        Err(JitError::Unsupported(_)) => return,
-        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
-        Err(e) => panic!("JIT freeze failed: {e:?}\n{inst:#?}"),
+    let Some((fout, fsnap)) = jit_durable(&inst, &[fclk as i64], &fwin, &mut fhost) else {
+        return;
     };
     assert!(
         matches!(fout, JitOutcome::Returned(_)),
         "freeze placeholder"
     );
-    assert_eq!(fvcpus.len(), 1, "the freeze captured the spawned child");
+    assert_eq!(
+        fhost.frozen_vcpus().len(),
+        1,
+        "the freeze captured the spawned child"
+    );
     assert_eq!(
         fhost.clock_ns, 44,
         "the freeze ran both clock reads once (42, 43 → 44)"
@@ -262,37 +236,25 @@ fn jit_thaws_its_own_multivcpu_freeze() {
     let mut twin = fsnap.clone();
     begin_thaw(&mut twin, TEST_ARENA, 0);
     let mut thost = Host::new();
-    thost.set_durable(true);
     thost.clock_ns = 44;
     let tclk = thost.grant_clock();
     assert_eq!(tclk, fclk, "fresh host re-grants the same clock handle");
-    let (tout, _tsnap, DurableResidue { vcpus: tvcpus, .. }) = match compile_and_run_durable(
-        &inst,
-        0,
-        &[tclk as i64],
-        &twin,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut thost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: jit_thaw(
-                &inst,
-                temen_ir::thaw::RawResidue {
-                    vcpus: fvcpus.to_vec(),
-                    root_sp: froot_sp,
-                    children: fchildren,
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
-    ) {
-        Ok(t) => t,
-        Err(JitError::Unsupported(_)) => return,
-        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
-        Err(e) => panic!("JIT thaw failed: {e:?}\n{inst:#?}"),
+    thost
+        .admit_thaw(
+            &inst,
+            temen_interp::Residue {
+                vcpus: fhost.frozen_vcpus().to_vec(),
+                root_sp: fhost.frozen_root_sp(),
+                children: fhost.child_generations().to_vec(),
+                ..Default::default()
+            },
+            temen_interp::Serve::default(),
+        )
+        .expect("a residue a run made");
+    let Some((tout, _tsnap)) = jit_durable(&inst, &[tclk as i64], &twin, &mut thost) else {
+        return;
     };
-    assert!(tvcpus.is_empty(), "a thaw re-freezes nothing");
+    assert!(thost.frozen_vcpus().is_empty(), "a thaw re-freezes nothing");
     match tout {
         JitOutcome::Returned(rs) => assert_eq!(
             rs,
@@ -339,51 +301,25 @@ fn interp_frozen_multivcpu_thaws_on_the_jit() {
     };
     assert_eq!(ivcpus.len(), 1, "interp captured the spawned child");
 
-    // Bridge the interp residue to the JIT (same fields), then thaw on the JIT with an advanced clock.
-    let seed: Vec<JitVCpu> = ivcpus
-        .iter()
-        .map(|v| JitVCpu {
-            task: v.task,
-            parent_task: v.parent_task,
-            slot: v.slot,
-            joinable: v.joinable,
-            func: v.func,
-            args: v.args.clone(),
-            shadow_sp: v.shadow_sp,
-            completed_result: None,
-        })
-        .collect();
     let mut twin = isnap.clone();
     begin_thaw(&mut twin, TEST_ARENA, 0);
     let mut thost = Host::new();
-    thost.set_durable(true);
     thost.clock_ns = 44;
     let tclk = thost.grant_clock();
-    let (tout, ..) = match compile_and_run_durable(
-        &inst,
-        0,
-        &[tclk as i64],
-        &twin,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut thost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: jit_thaw(
-                &inst,
-                temen_ir::thaw::RawResidue {
-                    vcpus: seed.to_vec(),
-                    root_sp: Some(iroot_sp),
-                    children: ichildren,
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
-    ) {
-        Ok(t) => t,
-        Err(JitError::Unsupported(_)) => return,
-        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
-        Err(e) => panic!("JIT thaw of interp freeze failed: {e:?}\n{inst:#?}"),
+    thost
+        .admit_thaw(
+            &inst,
+            temen_interp::Residue {
+                vcpus: ivcpus,
+                root_sp: Some(iroot_sp),
+                children: ichildren,
+                ..Default::default()
+            },
+            temen_interp::Serve::default(),
+        )
+        .expect("a residue a run made");
+    let Some((tout, _)) = jit_durable(&inst, &[tclk as i64], &twin, &mut thost) else {
+        return;
     };
     match tout {
         JitOutcome::Returned(rs) => assert_eq!(
@@ -505,43 +441,21 @@ fn jit_freezes_and_thaws_a_child_owned_fiber_matching_interp() {
 
     // JIT freeze.
     let mut jhost = Host::new();
-    jhost.set_durable(true);
     jhost.clock_ns = 42;
     let clk = jhost.grant_clock();
     let mut jwin = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut jwin, TEST_ARENA, STATE_UNWINDING);
-    let (
-        jout,
-        jsnap,
-        DurableResidue {
-            fibers: jfibers,
-            vcpus: jvcpus,
-            root_sp: jroot_sp,
-            children: jchildren,
-            ..
-        },
-    ) = match compile_and_run_durable(
-        &inst,
-        0,
-        &[clk as i64],
-        &jwin,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: temen_jit::JitThaw::default(),
-            ..Default::default()
-        },
-    ) {
-        Ok(t) => t,
-        Err(JitError::Unsupported(_)) => return,
-        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
-        Err(e) => panic!("JIT freeze of child-owned fiber failed: {e:?}\n{inst:#?}"),
+    let Some((jout, jsnap)) = jit_durable(&inst, &[clk as i64], &jwin, &mut jhost) else {
+        return;
     };
     assert!(
         matches!(jout, JitOutcome::Returned(_)),
         "freeze placeholder"
     );
+    let jfibers = jhost.frozen_fibers().to_vec();
+    let jvcpus = jhost.frozen_vcpus().to_vec();
+    let jroot_sp = jhost.frozen_root_sp();
+    let jchildren = jhost.child_generations().to_vec();
 
     // (1) Byte-identical durable reserve (control words + every context's flattened region): the
     // child's fiber (ctx 1) + the child vCPU (top-down ctx) flatten to the same bytes on both backends.
@@ -568,40 +482,26 @@ fn jit_freezes_and_thaws_a_child_owned_fiber_matching_interp() {
 
     // (3) Thaw on the JIT with an advanced clock: re-seed the child's fiber + the child, restore the
     // root extent, re-enter under REWINDING → reload (147), not re-issue.
-    let seed_fibers: Vec<JitFiber> = jfibers.clone();
-    let seed_vcpus: Vec<JitVCpu> = jvcpus.clone();
     let mut twin = jsnap.clone();
     begin_thaw(&mut twin, TEST_ARENA, 0);
     let mut thost = Host::new();
-    thost.set_durable(true);
     thost.clock_ns = 99;
     let tclk = thost.grant_clock();
-    let (tout, ..) = match compile_and_run_durable(
-        &inst,
-        0,
-        &[tclk as i64],
-        &twin,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut thost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: jit_thaw(
-                &inst,
-                temen_ir::thaw::RawResidue {
-                    fibers: seed_fibers.to_vec(),
-                    vcpus: seed_vcpus.to_vec(),
-                    root_sp: jroot_sp,
-                    children: jchildren,
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
-    ) {
-        Ok(t) => t,
-        Err(JitError::Unsupported(_)) => return,
-        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
-        Err(e) => panic!("JIT thaw of child-owned fiber failed: {e:?}\n{inst:#?}"),
+    thost
+        .admit_thaw(
+            &inst,
+            temen_interp::Residue {
+                fibers: jfibers,
+                vcpus: jvcpus,
+                root_sp: jroot_sp,
+                children: jchildren,
+                ..Default::default()
+            },
+            temen_interp::Serve::default(),
+        )
+        .expect("a residue a run made");
+    let Some((tout, _)) = jit_durable(&inst, &[tclk as i64], &twin, &mut thost) else {
+        return;
     };
     match tout {
         JitOutcome::Returned(rs) => assert_eq!(
@@ -726,42 +626,20 @@ fn jit_freezes_and_thaws_a_nested_tree_matching_interp() {
 
     // JIT freeze.
     let mut jhost = Host::new();
-    jhost.set_durable(true);
     jhost.clock_ns = 42;
     let clk = jhost.grant_clock();
     let mut jwin = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut jwin, TEST_ARENA, STATE_UNWINDING);
-    let (
-        jout,
-        jsnap,
-        DurableResidue {
-            vcpus: jvcpus,
-            root_sp: jroot_sp,
-            children: jchildren,
-            ..
-        },
-    ) = match compile_and_run_durable(
-        &inst,
-        0,
-        &[clk as i64],
-        &jwin,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: temen_jit::JitThaw::default(),
-            ..Default::default()
-        },
-    ) {
-        Ok(t) => t,
-        Err(JitError::Unsupported(_)) => return,
-        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
-        Err(e) => panic!("JIT freeze of nested tree failed: {e:?}\n{inst:#?}"),
+    let Some((jout, jsnap)) = jit_durable(&inst, &[clk as i64], &jwin, &mut jhost) else {
+        return;
     };
     assert!(
         matches!(jout, JitOutcome::Returned(_)),
         "freeze placeholder"
     );
+    let jvcpus = jhost.frozen_vcpus().to_vec();
+    let jroot_sp = jhost.frozen_root_sp();
+    let jchildren = jhost.child_generations().to_vec();
 
     // (1) Byte-identical durable reserve — incl. the grandchild's spilled handle, from the domain's
     // one child table on both engines (#2043).
@@ -791,34 +669,22 @@ fn jit_freezes_and_thaws_a_nested_tree_matching_interp() {
     let mut twin = jsnap.clone();
     begin_thaw(&mut twin, TEST_ARENA, 0);
     let mut thost = Host::new();
-    thost.set_durable(true);
     thost.clock_ns = 99;
     let tclk = thost.grant_clock();
-    let (tout, ..) = match compile_and_run_durable(
-        &inst,
-        0,
-        &[tclk as i64],
-        &twin,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut thost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: jit_thaw(
-                &inst,
-                temen_ir::thaw::RawResidue {
-                    vcpus: jvcpus.to_vec(),
-                    root_sp: jroot_sp,
-                    children: jchildren.clone(),
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
-    ) {
-        Ok(t) => t,
-        Err(JitError::Unsupported(_)) => return,
-        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
-        Err(e) => panic!("JIT thaw of nested tree failed: {e:?}\n{inst:#?}"),
+    thost
+        .admit_thaw(
+            &inst,
+            temen_interp::Residue {
+                vcpus: jvcpus,
+                root_sp: jroot_sp,
+                children: jchildren,
+                ..Default::default()
+            },
+            temen_interp::Serve::default(),
+        )
+        .expect("a residue a run made");
+    let Some((tout, _)) = jit_durable(&inst, &[tclk as i64], &twin, &mut thost) else {
+        return;
     };
     match tout {
         JitOutcome::Returned(rs) => assert_eq!(
@@ -892,38 +758,15 @@ fn jit_and_interp_freeze_a_futex_parked_child_identically() {
     assert_eq!(ivcpus.len(), 1, "the parked child is in the oracle's cut");
 
     let mut jhost = Host::new();
-    jhost.set_durable(true);
-    let (
-        jout,
-        jsnap,
-        DurableResidue {
-            fibers: jfibers,
-            vcpus: jvcpus,
-            ..
-        },
-    ) = match compile_and_run_durable(
-        &inst,
-        0,
-        &[],
-        &win,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut jhost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: temen_jit::JitThaw::default(),
-            ..Default::default()
-        },
-    ) {
-        Ok(t) => t,
-        Err(JitError::Unsupported(_)) => return,
-        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
-        Err(e) => panic!("JIT failed on a verified module: {e:?}"),
+    let Some((jout, jsnap)) = jit_durable(&inst, &[], &win, &mut jhost) else {
+        return;
     };
     assert!(
         matches!(jout, JitOutcome::Returned(_)),
         "JIT freeze returns a placeholder, got {jout:?}"
     );
-    assert!(jfibers.is_empty(), "no fibers in this module");
+    assert!(jhost.frozen_fibers().is_empty(), "no fibers in this module");
+    let jvcpus = jhost.frozen_vcpus();
 
     // The same cut, byte for byte: the reserve, and the child's re-attach residue field for field.
     let reserve = TEST_ARENA.end as usize;
@@ -951,46 +794,23 @@ fn jit_and_interp_freeze_a_futex_parked_child_identically() {
 
     // And the oracle's cut thaws on the JIT: with the waited-on word changed, the child re-issues
     // its wait (NOT_EQUAL, 1·100) and the root reaps it — 2000 + 100.
-    let seed: Vec<JitVCpu> = ivcpus
-        .iter()
-        .map(|v| JitVCpu {
-            task: v.task,
-            parent_task: v.parent_task,
-            slot: v.slot,
-            joinable: v.joinable,
-            func: v.func,
-            args: v.args.clone(),
-            shadow_sp: v.shadow_sp,
-            completed_result: None,
-        })
-        .collect();
     let mut twin = isnap.clone();
     twin[66000..66004].copy_from_slice(&1i32.to_le_bytes());
     begin_thaw(&mut twin, TEST_ARENA, 0);
     let mut thost = Host::new();
-    thost.set_durable(true);
-    let (tout, ..) = compile_and_run_durable(
-        &inst,
-        0,
-        &[],
-        &twin,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut thost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: jit_thaw(
-                &inst,
-                temen_ir::thaw::RawResidue {
-                    vcpus: seed.to_vec(),
-                    root_sp: Some(iroot_sp),
-                    children: ichildren,
-                    ..Default::default()
-                },
-            ),
-            ..Default::default()
-        },
-    )
-    .expect("JIT thaw of the oracle's cut");
+    thost
+        .admit_thaw(
+            &inst,
+            temen_interp::Residue {
+                vcpus: ivcpus,
+                root_sp: Some(iroot_sp),
+                children: ichildren,
+                ..Default::default()
+            },
+            temen_interp::Serve::default(),
+        )
+        .expect("a residue a run made");
+    let (tout, _) = jit_durable(&inst, &[], &twin, &mut thost).expect("JIT thaw of oracle cut");
     assert_eq!(tout, JitOutcome::Returned(vec![2100]));
 }
 
@@ -1006,33 +826,23 @@ fn jit_and_interp_freeze_a_futex_parked_child_identically() {
 fn jit_durable_run_bounded(
     inst: &Module,
     win: Vec<u8>,
-) -> Option<(JitOutcome, Vec<u8>, DurableResidue)> {
+) -> Option<(JitOutcome, Vec<u8>, InterpCut)> {
     let inst = inst.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut h = Host::new();
-        h.set_durable(true);
         h.clock_ns = 42;
         let clk = h.grant_clock();
-        let r = compile_and_run_durable(
-            &inst,
-            0,
-            &[clk as i64],
-            &win,
-            SIZE_LOG2,
-            temen_run::cap_thunk,
-            &mut h as *mut Host as *mut c_void,
-            DurableRun {
-                seed: temen_jit::JitThaw::default(),
-                ..Default::default()
-            },
-        );
-        let _ = tx.send(match r {
-            Ok((o, w, r)) => Some((o, w, r)),
-            Err(JitError::Unsupported(_)) => None,
-            Err(JitError::Backend(msg)) if msg.contains("Allocation error") => None,
-            Err(e) => panic!("JIT failed on a verified durable module: {e:?}"),
+        let res = jit_durable(&inst, &[clk as i64], &win, &mut h).map(|(o, w)| {
+            let cut = InterpCut {
+                fibers: h.frozen_fibers().to_vec(),
+                vcpus: h.frozen_vcpus().to_vec(),
+                root_sp: h.frozen_root_sp(),
+                children: h.child_generations().to_vec(),
+            };
+            (o, w, cut)
         });
+        let _ = tx.send(res);
     });
     rx.recv_timeout(std::time::Duration::from_secs(20))
         .expect("the JIT durable run hung (#1655)")
@@ -1182,23 +992,22 @@ fn a_trigger_that_fires_in_a_joined_child_freezes_identically_on_both_engines() 
     let mut twin = jsnap.clone();
     begin_thaw(&mut twin, TEST_ARENA, 0);
     let mut thost = Host::new();
-    thost.set_durable(true);
     thost.clock_ns = 99;
     let tclk = thost.grant_clock();
-    let (tout, ..) = compile_and_run_durable(
-        &inst,
-        0,
-        &[tclk as i64],
-        &twin,
-        SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut thost as *mut Host as *mut c_void,
-        DurableRun {
-            seed: jit_thaw(&inst, jcut.into_raw()),
-            ..Default::default()
-        },
-    )
-    .expect("JIT thaw");
+    thost
+        .admit_thaw(
+            &inst,
+            temen_interp::Residue {
+                fibers: jcut.fibers,
+                vcpus: jcut.vcpus,
+                root_sp: jcut.root_sp,
+                children: jcut.children,
+                ..Default::default()
+            },
+            temen_interp::Serve::default(),
+        )
+        .expect("a residue a run made");
+    let (tout, _) = jit_durable(&inst, &[tclk as i64], &twin, &mut thost).expect("JIT thaw");
     assert!(
         matches!(tout, JitOutcome::Returned(ref v) if v == &[147]),
         "the thawed cut finishes the uninterrupted run: {tout:?}"
@@ -1378,12 +1187,4 @@ fn the_embedder_jit_path_refuses_residue_it_cannot_recreate_and_keeps_it() {
         "and the residue is still there"
     );
     assert_eq!(h.child_generations(), &[1], "its child table too");
-}
-
-/// #3034 — a JIT thaw seed: `raw`, admitted against `m` by the one thaw pass.
-fn jit_thaw(
-    m: &temen_ir::Module,
-    raw: temen_ir::thaw::RawResidue<temen_jit::JitDetached, ()>,
-) -> temen_jit::JitThaw {
-    temen_ir::thaw::validate(m, false, 0, raw, Default::default()).expect("a residue a run made")
 }

@@ -13,7 +13,6 @@
 //!
 //! Run: cargo run -p temen-run --release --example parallel
 
-use std::ffi::c_void;
 use std::sync::Barrier;
 use std::time::Instant;
 
@@ -58,21 +57,7 @@ enum Engine {
 }
 
 fn jit_compile(m: &Module) -> temen_jit::CompiledModule {
-    temen_jit::CompiledModule::compile(
-        m,
-        0,
-        temen_jit::INERT_CAP_THUNK,
-        std::ptr::null_mut::<c_void>(),
-        28,
-        None,
-        None,
-        None, // fuel
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compile")
+    temen_jit::CompiledModule::compile_with_reserved(m, 0, 28).expect("jit compile")
 }
 
 /// Run one worker: pre-build the engine artifact, sync on the barrier, then execute `n` iterations.

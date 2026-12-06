@@ -7,9 +7,8 @@
 
 #![cfg(target_os = "linux")]
 
-use core::ffi::c_void;
 use temen_interp::{Host, StreamRole, Value};
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, GrantChildHooks, JitOutcome};
+use temen_jit::JitOutcome;
 
 const GUEST: &str = r##"
 #![no_std]
@@ -71,13 +70,6 @@ pub extern "C" fn main() -> i32 {
 }
 "##;
 
-/// #1234 — the production table, derived from one [`temen_run::CapCtx`] so the hook family and
-/// the parent pointer it decodes are chosen together (this used to hand-roll both, and nothing
-/// checked that the pointer matched the ctx the run baked).
-fn grant_hooks(host: *mut temen_interp::Host) -> GrantChildHooks {
-    temen_run::production_grant_hooks(temen_run::CapCtx::Raw(host))
-}
-
 #[test]
 fn child_entry_write_binds_stdout_on_the_jit() {
     let dir = std::env::temp_dir().join(format!("ce_io_jit_{}", std::process::id()));
@@ -105,16 +97,15 @@ fn child_entry_write_binds_stdout_on_the_jit() {
     let (inst, modh, budget) = temen_run::grant_conductor(&mut host, &child);
 
     let args = [inst as i64, modh as i64, budget as i64, out_h as i64];
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jo, _) = temen_run::jit_cap_run(
         &parent,
         0,
         &args,
-        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
         temen_ir::DEFAULT_RESERVED_LOG2,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(grant_hooks(&mut host as *mut Host)),
+        0,
+        &mut host,
+        None,
     )
     .expect("jit run");
     // The conductor answers `(status, value)`, as the join did (#2066).
@@ -161,16 +152,15 @@ fn child_entry_malloc_binds_vm_map_on_the_jit() {
     let (inst, modh, budget) = temen_run::grant_conductor(&mut host, &child);
 
     let args = [inst as i64, modh as i64, budget as i64];
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jo, _) = temen_run::jit_cap_run(
         &parent,
         0,
         &args,
-        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
         temen_ir::DEFAULT_RESERVED_LOG2,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(grant_hooks(&mut host as *mut Host)),
+        0,
+        &mut host,
+        None,
     )
     .expect("jit run");
     // The conductor answers `(status, value)`, as the join did (#2066).

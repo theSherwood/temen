@@ -429,6 +429,9 @@ impl CapHandler for PosixCapHandler {
     ) -> CapOutcome {
         match self.call_ex(domain, ctx, handle, type_id, op, args, mem) {
             CapResult::Kernel(o) => o,
+            CapResult::ReadyInline(vals, len) => {
+                CapOutcome::Ready(vals[..usize::from(len).min(vals.len())].to_vec())
+            }
             CapResult::ReplaceImage(_)
             | CapResult::CloneDomain(_)
             | CapResult::SpawnProcess(_)

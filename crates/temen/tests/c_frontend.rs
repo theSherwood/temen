@@ -23,12 +23,10 @@ use repo_root_mod::repo_root;
 
 use std::process::Command;
 
-use core::ffi::c_void;
 use temen_interp::{
     run_scheduled, run_with_host, Host, Inspector, IrPc, StreamRole, Trap, Value, VarValue,
 };
-use temen_jit::{compile_and_run_with_host, JitOutcome, TrapKind};
-use temen_run::cap_thunk; // the shared JIT-CapThunk → reference-Host bridge (§9)
+use temen_jit::{JitOutcome, TrapKind};
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
@@ -398,8 +396,18 @@ fn c_write_to_string_literal_faults() {
     grant(&mut hj);
     let mut fuel = 50_000_000u64;
     let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = compile_and_run_with_host(&m, 0, &[], cap_thunk, &mut hj as *mut Host as *mut c_void)
-        .expect("jit compiles");
+    let jit = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
+    )
+    .map(|(o, _)| o)
+    .expect("jit compiles");
 
     assert_eq!(
         interp,
@@ -445,8 +453,18 @@ fn c_null_deref_faults_under_the_guard() {
     grant(&mut hj);
     let mut fuel = 50_000_000u64;
     let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = compile_and_run_with_host(&m, 0, &[], cap_thunk, &mut hj as *mut Host as *mut c_void)
-        .expect("jit compiles");
+    let jit = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
+    )
+    .map(|(o, _)| o)
+    .expect("jit compiles");
     assert_eq!(
         interp,
         Err(Trap::MemoryFault),
@@ -753,8 +771,18 @@ fn c_ungrown_tail_access_faults() {
     grant(&mut hj);
     let mut fuel = 50_000_000u64;
     let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = compile_and_run_with_host(&m, 0, &[], cap_thunk, &mut hj as *mut Host as *mut c_void)
-        .expect("jit compiles");
+    let jit = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
+    )
+    .map(|(o, _)| o)
+    .expect("jit compiles");
     assert_eq!(
         interp,
         Err(Trap::MemoryFault),
@@ -1596,8 +1624,18 @@ fn c_function_pointer_signature_mismatch_traps() {
     grant(&mut hj);
     let mut fuel = 50_000_000u64;
     let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = compile_and_run_with_host(&m, 0, &[], cap_thunk, &mut hj as *mut Host as *mut c_void)
-        .expect("jit compiles");
+    let jit = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
+    )
+    .map(|(o, _)| o)
+    .expect("jit compiles");
     assert_eq!(
         interp,
         Err(Trap::IndirectCallType),
@@ -3488,7 +3526,6 @@ fn c_guest_thread_demos_take_the_kernel_route() {
         let m = parse_module(&ir).expect("parse IR");
         let inst = temen_run::instantiate(m).expect("instantiate");
         let config = temen_run::RunConfig::default();
-        assert_eq!(inst.kernel_route(&config), Ok(()), "the JIT lane's route");
         let run = inst.run_diff(&config).expect("interp = JIT");
         assert_eq!(run.stdout, want);
     }
@@ -3966,12 +4003,6 @@ fn c_guest_fiber_scheduler_demos_take_the_kernel_route() {
         let mut unmetered = temen_run::RunConfig::default();
         unmetered.limits.fuel = Some(u64::MAX);
         for cfg in [unmetered, temen_run::RunConfig::default()] {
-            assert_eq!(
-                inst.kernel_route(&cfg),
-                Ok(()),
-                "fuel {:?}",
-                cfg.limits.fuel
-            );
             // Stage 3b-1 (#3191): `Instance::run(Backend::Jit)` executes on `temen-runtime`
             // (`Engine::Cranelift`) and prints the invariant totals the oracle prints.
             let before = temen_run::runtime_cutover_count();

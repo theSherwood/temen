@@ -118,6 +118,7 @@ pub(crate) enum ArgTag {
         )),
         allow(dead_code)
     )]
+    #[cfg_attr(not(test), allow(dead_code))]
     FuelCell,
     /// This function's frame pointer, the address of its saved `rbp` just below the return address,
     /// which the `-g` trap capture walks the frame chain from.
@@ -324,8 +325,9 @@ fn libcall_contract(
 )]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Abi {
-    /// Legacy `lib.rs` 4-register Tail-CC ABI (`rdi = mem_base`, `rsi = fn_table`, `rdx = vmctx`,
-    /// `rcx = stack_limit`).
+    /// Legacy 4-register Tail-CC ABI (`rdi = mem_base`, `rsi = fn_table`, `rdx = vmctx`,
+    /// `rcx = stack_limit`), retained strictly for hand-assembled x86-64 unit tests.
+    #[cfg(test)]
     Legacy,
     /// `kernel_engine.rs` single-register `KernelVmCtx` Tail-CC ABI (`rdi = vmctx`).
     /// When `dynamic_window` is true (`BoundMode::DynamicVmCtx`), window accesses must be proven
@@ -409,14 +411,6 @@ impl<'a> CheckedCode<'a> {
     pub(crate) fn compiled(&self) -> Option<&cranelift_codegen::CompiledCode> {
         match &self.bytes {
             CheckedBytes::Compiled(c) => Some(c),
-            CheckedBytes::Borrowed(_) => None,
-        }
-    }
-
-    /// Take the underlying [`CompiledCode`] when this value came from [`check_compiled`].
-    pub(crate) fn into_compiled(self) -> Option<cranelift_codegen::CompiledCode> {
-        match self.bytes {
-            CheckedBytes::Compiled(c) => Some(*c),
             CheckedBytes::Borrowed(_) => None,
         }
     }
@@ -558,10 +552,12 @@ pub(crate) struct CapturedFn {
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
     pub sret_results: Option<u32>,
+    pub abi: Abi,
     pub window: Option<WindowLayout>,
     pub table: u64,
     pub types: Vec<Option<Contract>>,
     pub own: Vec<u32>,
+    pub type_hashes: Vec<u64>,
     pub contract: Option<Contract>,
 }
 
@@ -570,12 +566,12 @@ impl CapturedFn {
     /// The module facts it was compiled against.
     pub fn guest(&self) -> Guest<'_> {
         Guest {
-            abi: Abi::Legacy,
+            abi: self.abi,
             window: self.window,
             table: self.table,
             types: &self.types,
             own: &self.own,
-            type_hashes: &[],
+            type_hashes: &self.type_hashes,
         }
     }
 }
@@ -632,6 +628,7 @@ pub(crate) mod x86 {
     }
 
     /// x86-64 GP register numbers the entry ABI and the policy refer to by name (Tail CC, §3b).
+    #[cfg_attr(not(test), allow(dead_code))]
     mod reg {
         pub const RAX: u8 = 0; // a call's result
         pub const RCX: u8 = 1; // stack_limit (arg 3)
@@ -722,6 +719,7 @@ pub(crate) mod x86 {
         /// The caller's result-area pointer (`sret`, in r8 at entry) of a function that returns more
         /// than `MAX_REG_RESULTS` results: the function writes its `.0` eight-byte result slots
         /// through it, so `[0, .0·8)` is writable host memory the caller granted.
+        #[cfg_attr(not(test), allow(dead_code))]
         ReturnArea(u32),
         /// #2534 — the host `jmp_buf` a [`Ret::JmpBuf`] call returned. Code may only hand it to
         /// `_setjmp` ([`ArgTag::JmpBuf`]); it addresses nothing the code itself may access.
@@ -829,6 +827,7 @@ pub(crate) mod x86 {
     /// The host cells a `vmctx` points to that compiled code reads and writes itself (#2603). The rest
     /// of its pointers (the powerbox, the scheduler, …) code only passes to host functions.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(not(test), allow(dead_code))]
     enum Cell {
         /// The counted-fuel cell (`FuelCell`): `left` read and written, the refill and `remaining`
         /// functions and `granted` read.
@@ -995,9 +994,13 @@ pub(crate) mod x86 {
         /// `mem_base`, `fn_table`, `stack_limit`, etc. are loaded). In both ABIs, each callee-saved
         /// register holds its own entry value, `rsp` is at the return address, and slot `0` holds
         /// `Fact::RetAddr`.
-        fn entry_abi(frame: Frame, abi: Abi) -> State {
+        fn entry_abi(
+            #[cfg_attr(not(test), allow(unused_variables))] frame: Frame,
+            abi: Abi,
+        ) -> State {
             let mut regs = [Fact::Unknown; 16];
             match abi {
+                #[cfg(test)]
                 Abi::Legacy => {
                     regs[reg::RDI as usize] = Fact::MemBase;
                     regs[reg::RSI as usize] = Fact::FnTableBase;
@@ -1009,6 +1012,9 @@ pub(crate) mod x86 {
                 }
                 Abi::Kernel { .. } => {
                     regs[reg::RDI as usize] = Fact::Vmctx;
+                    if let Some(n) = frame.sret_results {
+                        regs[reg::RSI as usize] = Fact::ReturnArea(n);
+                    }
                 }
             }
             regs[reg::RSP as usize] = Fact::Stack(Some(0));
@@ -1507,7 +1513,9 @@ pub(crate) mod x86 {
     /// The facts of no module: what the decode and control-flow layers run under for a trampoline,
     /// which the memory policy doesn't check yet.
     const NO_GUEST: Guest<'static> = Guest {
-        abi: Abi::Legacy,
+        abi: Abi::Kernel {
+            dynamic_window: false,
+        },
         window: None,
         table: 0,
         types: &[],
@@ -3371,6 +3379,7 @@ pub(crate) mod x86 {
                     set(&mut state, dst, f);
                 }
                 Eff::LoadZx32 { dst } => {
+                    #[cfg(test)]
                     if ctx.guest.abi == Abi::Legacy {
                         loaded_type_id = d
                             .operands
@@ -4115,6 +4124,7 @@ pub(crate) mod x86 {
             return None;
         };
         match guest.abi {
+            #[cfg(test)]
             Abi::Legacy => u32::try_from(k).ok(),
             Abi::Kernel { .. } => Some(
                 guest
@@ -4126,11 +4136,29 @@ pub(crate) mod x86 {
         }
     }
 
+    #[cfg(test)]
+    const LEGACY_VMCTX_EPOCH: i32 = 0x10;
+    #[cfg(test)]
+    const LEGACY_VMCTX_FUEL: i32 = 0x18;
+    #[cfg(test)]
+    const LEGACY_VMCTX_SIG_ARMED: i32 = 0x20;
+    #[cfg(test)]
+    const LEGACY_VMCTX_PAGES: i32 = 0x50;
+    #[cfg(test)]
+    const LEGACY_VMCTX_END: i32 = 0x58;
+    #[cfg(test)]
+    const LEGACY_FUEL_REFILL_OFF: i32 = 8;
+    #[cfg(test)]
+    const LEGACY_FUEL_REMAINING_OFF: i32 = 16;
+    #[cfg(test)]
+    const LEGACY_FUEL_GRANTED_OFF: i32 = 24;
+
     /// The contract of the fuel cell's refill (a `PreserveAll` trampoline with no result) and of its
     /// `remaining` (a C function).
     // Each takes the fuel cell pointer alone (never a frame pointer), so the contract lists that one
     // argument — a scratch frame pointer left in another register is then not mistaken for a buffer.
     // The host writes the cell it is handed, so it must be the context's (#2534).
+    #[cfg(test)]
     const FUEL_REFILL: Contract = Contract {
         clobbers: 0,
         pops: Some(0),
@@ -4139,6 +4167,7 @@ pub(crate) mod x86 {
         safepoint: true,
         ret: Ret::Unknown,
     };
+    #[cfg(test)]
     const FUEL_REMAINING: Contract = Contract {
         clobbers: SYSV_CLOBBERS,
         pops: Some(0),
@@ -4169,11 +4198,13 @@ pub(crate) mod x86 {
             (Some(Fact::FnTableSlot), None, 0) => Fact::Record(None),
             (Some(Fact::Record(Some(ty))), None, 8) => Fact::FnPtr(ty),
             (Some(Fact::Vmctx), None, d) => vmctx_field(d, guest).map_or(Fact::Unknown, |f| f.1),
-            (Some(Fact::Cell(Cell::Fuel)), None, d) if d == i64::from(crate::fuel::REFILL_OFF) => {
+            #[cfg(test)]
+            (Some(Fact::Cell(Cell::Fuel)), None, d) if d == i64::from(LEGACY_FUEL_REFILL_OFF) => {
                 Fact::FnAddr(FUEL_REFILL)
             }
+            #[cfg(test)]
             (Some(Fact::Cell(Cell::Fuel)), None, d)
-                if d == i64::from(crate::fuel::REMAINING_OFF) =>
+                if d == i64::from(LEGACY_FUEL_REMAINING_OFF) =>
             {
                 Fact::FnAddr(FUEL_REMAINING)
             }
@@ -4224,19 +4255,17 @@ pub(crate) mod x86 {
     /// powerbox, `runtime_ctx`, `trampolines`, …) are read only by host functions (#2534).
     fn vmctx_field(disp: i64, guest: &Guest) -> Option<(bool, Fact)> {
         match guest.abi {
-            Abi::Legacy => {
-                use crate::vmctx as v;
-                Some(match disp {
-                    0 => (true, Fact::Unknown),
-                    d if d == i64::from(v::FUEL) => (false, Fact::Cell(Cell::Fuel)),
-                    d if d == i64::from(v::EPOCH) => (false, Fact::Cell(Cell::Epoch)),
-                    d if d == i64::from(v::SIG_ARMED) => (false, Fact::Cell(Cell::SigArmed)),
-                    d if d == i64::from(v::END) => (false, Fact::Cell(Cell::End)),
-                    // #2164 — the demand-paged access table (read by `emit_page_check`).
-                    d if d == i64::from(v::PAGES) => (false, Fact::PageTable),
-                    _ => return None,
-                })
-            }
+            #[cfg(test)]
+            Abi::Legacy => Some(match disp {
+                0 => (true, Fact::Unknown),
+                d if d == i64::from(LEGACY_VMCTX_FUEL) => (false, Fact::Cell(Cell::Fuel)),
+                d if d == i64::from(LEGACY_VMCTX_EPOCH) => (false, Fact::Cell(Cell::Epoch)),
+                d if d == i64::from(LEGACY_VMCTX_SIG_ARMED) => (false, Fact::Cell(Cell::SigArmed)),
+                d if d == i64::from(LEGACY_VMCTX_END) => (false, Fact::Cell(Cell::End)),
+                // #2164 — the demand-paged access table (read by `emit_page_check`).
+                d if d == i64::from(LEGACY_VMCTX_PAGES) => (false, Fact::PageTable),
+                _ => return None,
+            }),
             #[cfg(not(loom))]
             Abi::Kernel { .. } => {
                 use crate::kernel_engine as k;
@@ -4264,14 +4293,16 @@ pub(crate) mod x86 {
 
     /// The fields of a host cell compiled code may access: `(offset, width, writable)`.
     fn cell_fields(c: Cell) -> &'static [(i64, u8, bool)] {
-        use crate::fuel::{GRANTED_OFF, REFILL_OFF, REMAINING_OFF};
         match c {
+            #[cfg(test)]
             Cell::Fuel => &[
                 (0, 8, true),
-                (REFILL_OFF as i64, 8, false),
-                (REMAINING_OFF as i64, 8, false),
-                (GRANTED_OFF as i64, 8, false),
+                (LEGACY_FUEL_REFILL_OFF as i64, 8, false),
+                (LEGACY_FUEL_REMAINING_OFF as i64, 8, false),
+                (LEGACY_FUEL_GRANTED_OFF as i64, 8, false),
             ],
+            #[cfg(not(test))]
+            Cell::Fuel => &[],
             Cell::Epoch => &[(0, 8, false)],
             Cell::SigArmed => &[(0, 1, false)],
             Cell::End => &[(0, 8, true)],
@@ -4725,6 +4756,7 @@ pub(crate) mod x86 {
         // A record a slot names: its type id or its code pointer, read.
         if let Some(Fact::Record(_)) = base_f {
             let valid_field = match ctx.guest.abi {
+                #[cfg(test)]
                 Abi::Legacy => matches!((mem.disp, width), (0, 4) | (8, 8)),
                 Abi::Kernel { .. } => matches!((mem.disp, width), (0, 8) | (8, 8)),
             };
@@ -6613,7 +6645,7 @@ pub(crate) mod x86 {
     #[cfg(feature = "validator-mutants")]
     pub(crate) mod mutants;
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     mod tests {
         mod oracle;
         mod pins;
@@ -6862,18 +6894,20 @@ pub(crate) mod x86 {
                         _ => {}
                     }
                 }
-                let guest = f.guest();
-                let entry = Entry::Guest(&guest);
-                let frame = Frame {
-                    stack_args: f.contract.and_then(|c| c.pops),
-                    sret_results: f.sret_results,
-                };
-                let findings = check(bytes, &f.relocs, entry, frame);
-                assert!(
-                    findings.is_empty(),
-                    "clean Cranelift output flagged: {findings:?}\n{:02x?}",
-                    bytes
-                );
+                if crate::validate::enforced() {
+                    let guest = f.guest();
+                    let entry = Entry::Guest(&guest);
+                    let frame = Frame {
+                        stack_args: f.contract.and_then(|c| c.pops),
+                        sret_results: f.sret_results,
+                    };
+                    let findings = check(bytes, &f.relocs, entry, frame);
+                    assert!(
+                        findings.is_empty(),
+                        "clean Cranelift output flagged: {findings:?}\n{:02x?}",
+                        bytes
+                    );
+                }
             }
         }
 
@@ -7711,7 +7745,7 @@ pub(crate) mod x86 {
         #[test]
         fn page_check_index_through_shl_stays_in_the_table() {
             let mut bytes = vec![0x48, 0x8b, 0xb2]; // mov rsi, [rdx + PAGES]   (the access table)
-            bytes.extend_from_slice(&crate::vmctx::PAGES.to_le_bytes());
+            bytes.extend_from_slice(&LEGACY_VMCTX_PAGES.to_le_bytes());
             bytes.extend_from_slice(&[
                 0x49, 0x81, 0xe0, 0xff, 0x7f, 0, 0, // and r8, 0x7fff
                 0x4c, 0x89, 0xc0, // mov rax, r8
@@ -9343,7 +9377,7 @@ pub(crate) mod x86 {
                 0x48,
                 0x8b,
                 0x42,
-                crate::vmctx::END as u8, // mov rax, [rdx + END]   (vmctx.end)
+                LEGACY_VMCTX_END as u8, // mov rax, [rdx + END]   (vmctx.end)
                 0xf0,
                 0x48,
                 0x0f,

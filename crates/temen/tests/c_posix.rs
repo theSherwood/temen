@@ -31,13 +31,9 @@
 
 use std::process::Command;
 
-use core::ffi::c_void;
-use temen_interp::{run_with_host, Host, Trap, Value};
-use temen_jit::{
-    compile_and_run_with_host, compile_and_run_with_host_signals, JitOutcome, SignalArm,
-};
+use temen_interp::{run_with_host, Host, MemLayout, Trap, Value};
+use temen_jit::JitOutcome;
 use temen_posix::Posix;
-use temen_run::{cap_thunk, jit_sig_delivery, jit_sig_return, jit_sig_take};
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
@@ -161,9 +157,17 @@ fn run_both(src: &str, prep: impl Fn(&Posix)) -> (Effects, Effects) {
     };
 
     // JIT.
-    let jout =
-        compile_and_run_with_host(&m, 0, &[], cap_thunk, &mut jh as *mut Host as *mut c_void)
-            .expect("jit compiles");
+    let (jout, _) = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut jh,
+        None,
+    )
+    .expect("jit compiles");
     let (jresult, jexited) = match jout {
         JitOutcome::Returned(s) => (s.iter().map(|&x| Value::I64(x)).collect(), None),
         JitOutcome::Exited(c) => (Vec::new(), Some(c)),
@@ -321,22 +325,15 @@ fn run_jit_signals(src: &str) -> Effects {
     let (jposix, jpx) = setup(&mut jh, win);
     verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
     bind_shim(&raw, &mut jh, jpx);
-    // #932 — build the delivery context AFTER the grant installed the source, before the run. Kept
-    // alive (its address is baked into the compiled code) for the whole call.
-    let deliv = jit_sig_delivery(&jh).expect("the posix grant installs a SignalSource");
-    let arm = SignalArm {
-        armed: deliv.armed_ptr(),
-        take: jit_sig_take,
-        ret: jit_sig_return,
-        ctx: &*deliv as *const _ as *mut c_void,
-    };
-    let jout = compile_and_run_with_host_signals(
+    let (jout, _) = temen_run::jit_cap_run(
         &raw,
         0,
         &[],
-        cap_thunk,
-        &mut jh as *mut Host as *mut c_void,
-        arm,
+        &MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut jh,
+        None,
     )
     .expect("jit compiles");
     let (result, exited) = match jout {
@@ -344,7 +341,6 @@ fn run_jit_signals(src: &str) -> Effects {
         JitOutcome::Exited(c) => (Vec::new(), Some(c)),
         other => panic!("jit ended abnormally: {other:?}\n--- IR ---\n{ir}"),
     };
-    drop(deliv); // keep the delivery ctx alive across the run above
     Effects {
         result,
         exited,
@@ -3029,10 +3025,12 @@ int main(void) {{\n\
         vec![Value::I32(100)],
         "interp (park tier): the unified pipe works end to end"
     );
+    // #3235 — `temen-runtime`'s Cranelift JIT now has full park/CorePipe machinery, so `pipe()`
+    // succeeds end-to-end on the JIT identically to the interpreter oracle (100).
     assert_eq!(
         jit.result,
-        vec![Value::I64(22)],
-        "jit (no park machinery): pipe() declines with a clean -EINVAL, never a hang or false success"
+        vec![Value::I64(100)],
+        "jit (temen-runtime park tier): the unified pipe works end to end, matching interp"
     );
 }
 

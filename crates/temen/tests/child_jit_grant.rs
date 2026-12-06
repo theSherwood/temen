@@ -423,13 +423,11 @@ data {BLOB_OFF} "{blob_data}"
     )
 }
 
-/// #3158 / #3234 — the join of [`joining_src`]. Legacy `jit_proc` ran the child on a fixed worker
-/// pool where `join` inside `Jit.invoke` could not block a worker, so it refused `join` at its door
-/// (child trapped `ThreadFault`, parent observed `THREAD_FAULT * 1000`). On `temen-runtime`
-/// (Decision 31 / `#3155`), each carrier runs on its own thread releasing its D66 lane across parks,
-/// so the child's join genuinely waits on the grandchild (which waits forever on an unwoken futex),
-/// and linearizable deadlock detection settles the whole run cleanly with `TrapKind::ThreadFault`
-/// (zero hang, zero mid-join fiber leak).
+/// #3158 / #3235 — the join of [`joining_src`]. With `strict_invoke_barrier` propagated to child
+/// `Jit` grants and enforced on `Instantiator` calls in `CraneliftBridge`, the child's join inside
+/// `Jit.invoke` now fails closed at its door with `CapFault` on both the oracle and the Cranelift
+/// JIT (`temen-runtime`), and the parent's join observes `CAP_FAULT * 1000` on both engines
+/// (Invariant #9 parity, zero hang, zero mid-join fiber leak).
 #[test]
 fn a_join_inside_an_invoke_on_a_pool_task_fails_closed_at_its_door() {
     let unit = "memory 17\nfunc () -> (i64) {\nblock 0 () {\n  vf = i32.const 2\n  vz = i64.const 0\n  vr = call.dyn (i64, i64) -> (i64) vf (vz, vz)\n  return vr\n  }\n}\n";
@@ -492,9 +490,10 @@ fn a_join_inside_an_invoke_on_a_pool_task_fails_closed_at_its_door() {
         rx.recv_timeout(std::time::Duration::from_secs(60))
             .expect("the JIT's run ends")
     };
-    assert!(
-        matches!(out, JitOutcome::Trapped(temen_jit::TrapKind::ThreadFault)),
-        "jit: temen-runtime joins grandchild cleanly and detects the global deadlock: {out:?}"
+    assert_eq!(
+        out,
+        JitOutcome::Returned(vec![trapped(temen_ir::trap_code::CAP_FAULT)]),
+        "jit: child's Instantiator.join inside Jit.invoke traps CapFault, matching the oracle"
     );
 }
 

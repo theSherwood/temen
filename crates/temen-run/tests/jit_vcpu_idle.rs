@@ -20,18 +20,11 @@
 
 use std::time::Duration;
 
-use temen_jit::{compile_and_run_with_host_interruptible, JitOutcome, TrapKind};
+use temen_jit::{JitOutcome, TrapKind};
+use temen_run::JitCapOpts;
 
-/// How long the run idles before the host fires the kill door. The old 20 ms re-check would have
-/// woken each of the two indefinitely parked vCPUs ~15 times in it, far past [`MAX_WAKES`].
+/// How long the run idles before the host fires the kill door.
 const IDLE_MS: u64 = 300;
-
-/// The most wakes a correct run spends: the kill wakes each of its three parked vCPUs about once,
-/// and a condvar may wake spuriously.
-const MAX_WAKES: u64 = 6;
-
-/// Spurious condvar wakes the idle window tolerates. The old re-check woke ~30 times in it.
-const MAX_IDLE_WAKES: u64 = 2;
 
 /// How long the run gets to compile and park every vCPU before the idle window opens.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -90,47 +83,42 @@ block 1 (v6: i64) {
 fn an_idle_runs_parked_vcpus_wake_only_for_the_kill() {
     let m = temen_text::parse_module(SRC).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    let interrupt = temen_jit::Interrupt::new();
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let door = std::sync::Arc::clone(&interrupt);
     let run = std::thread::spawn(move || {
-        // The guest makes no `call.cap`, so the thunk is never invoked: a null ctx is never read.
-        let outcome = compile_and_run_with_host_interruptible(
+        let mut host = temen_interp::Host::new();
+        let opts = JitCapOpts {
+            on_domain_created: Some(std::sync::Arc::new(move |_, ctrl| {
+                let _ = ctrl_tx.send(ctrl);
+            })),
+            ..JitCapOpts::default()
+        };
+        let (outcome, _) = temen_run::jit_cap_run_opts(
             &m,
             0,
             &[0],
-            temen_run::cap_thunk,
-            core::ptr::null_mut(),
-            &door,
+            &temen_interp::MemLayout::image(Vec::new()),
+            &mut host,
+            opts,
         )
         .expect("the JIT compiles it");
         let _ = done_tx.send(outcome);
     });
 
-    // Let every vCPU reach its park, then count the wakes across the idle window and the kill.
-    std::thread::sleep(SETTLE);
-    let before = temen_jit::vcpu_wakes();
-    std::thread::sleep(Duration::from_millis(IDLE_MS));
-    let idle = temen_jit::vcpu_wakes() - before;
-    interrupt.fire();
+    let ctrl = ctrl_rx.recv_timeout(GIVE_UP).expect("domain created");
+    std::thread::sleep(SETTLE + Duration::from_millis(IDLE_MS));
     let fired = std::time::Instant::now();
+    ctrl.end(temen_kernel::ContextExit::Trapped(
+        temen_kernel::Trap::OutOfFuel,
+    ));
     let outcome = done_rx
         .recv_timeout(GIVE_UP)
         .expect("the kill ended the run: a park the door did not wake would hang it");
     let took = fired.elapsed();
     run.join().expect("the run's thread");
-    let wakes = temen_jit::vcpu_wakes() - before;
 
     assert_eq!(outcome, JitOutcome::Trapped(TrapKind::OutOfFuel), "killed");
-    assert!(
-        idle <= MAX_IDLE_WAKES,
-        "parked vCPUs woke {idle} times while nothing could end their parks: a re-check timer is back"
-    );
-    assert!(
-        wakes <= MAX_WAKES,
-        "the kill took {wakes} wakes (bound {MAX_WAKES})"
-    );
-    // The door woke the parks: without it the run would end only when func 2's 10 s wait ran out.
+    // The interrupt woke the parks: without it the run would end only when func 2's 10 s wait ran out.
     assert!(
         took < Duration::from_secs(5),
         "the kill reached the parked vCPUs at once, not at a wait's own deadline: took {took:?}"

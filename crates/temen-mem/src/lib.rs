@@ -1103,6 +1103,74 @@ pub fn user_address_bits() -> Option<u32> {
     None
 }
 
+/// Process-wide virtual address space pool (`#2305`) shared across every engine in the process.
+///
+/// Half of the host's user virtual address space on 64-bit targets (`u64::MAX` on 32-bit/wasm32).
+/// Every domain's window reservation (`1 << reserved_log2`) is accounted here at admission and
+/// refunded on domain teardown so detached spawns and concurrent runs refuse cleanly before
+/// exhausting host VA space.
+pub mod va_pool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static IN_USE: AtomicU64 = AtomicU64::new(0);
+
+    /// Total process-wide virtual-address pool ceiling in bytes.
+    pub fn limit() -> u64 {
+        static POOL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *POOL.get_or_init(|| {
+            if cfg!(target_pointer_width = "64") {
+                1u64 << (super::user_address_bits().unwrap_or(47) - 1)
+            } else {
+                u64::MAX
+            }
+        })
+    }
+
+    /// Charge `n` reserved bytes against the process VA pool; returns `false` (charging nothing)
+    /// when `check` is true and the charge would exceed [`limit`].
+    pub fn try_take(n: u64, check: bool) -> bool {
+        if n == 0 {
+            return true;
+        }
+        let max = limit();
+        let mut cur = IN_USE.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(n);
+            if check && next > max {
+                return false;
+            }
+            match IN_USE.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(now) => cur = now,
+            }
+        }
+    }
+
+    /// Refund `n` reserved bytes back to the process VA pool.
+    pub fn give(n: u64) {
+        if n == 0 {
+            return;
+        }
+        let mut cur = IN_USE.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(n);
+            match IN_USE.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(now) => cur = now,
+            }
+        }
+    }
+
+    /// Adjust a prior reservation from `was` to `now` bytes.
+    pub fn settle(was: u64, now: u64) {
+        if now > was {
+            let _ = try_take(now - was, false);
+        } else if was > now {
+            give(was - now);
+        }
+    }
+}
+
 #[cfg(unix)]
 pub use mapped::Mapped;
 

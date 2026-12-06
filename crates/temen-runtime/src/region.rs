@@ -5,7 +5,7 @@
 //! `BudgetTree` + `HostMemCaps` RAII refund-on-drop accounting (Invariant 3).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -63,6 +63,7 @@ impl RuntimeSharedRegion {
         budgets: &Arc<BudgetTree>,
         budget_id: BudgetId,
         host_caps: &Arc<HostMemCaps>,
+        region_factory: Option<&crate::RegionFactory>,
     ) -> Result<Arc<RuntimeSharedRegion>, i64> {
         use temen_ir::errno;
         if len == 0 || len > MAX_MINTED_REGION {
@@ -86,9 +87,13 @@ impl RuntimeSharedRegion {
             host_caps: Arc::clone(host_caps),
             charged_bytes: len,
         };
-        let mem = SharedMem::try_new(len as usize).map_err(|_| errno::ENOMEM)?;
+        let mem = if let Some(factory) = region_factory {
+            RegionStorage::External(factory(len as usize)?)
+        } else {
+            RegionStorage::Owned(SharedMem::try_new(len as usize).map_err(|_| errno::ENOMEM)?)
+        };
         Ok(Arc::new(RuntimeSharedRegion {
-            mem: RegionStorage::Owned(mem),
+            mem,
             region_id,
             mem_space,
             outside_writers: false,
@@ -305,6 +310,7 @@ pub struct BlockingState {
     pub rendezvous: Option<Arc<std::sync::Barrier>>,
     active: AtomicUsize,
     max_active: AtomicUsize,
+    punts: AtomicU64,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) pending: Mutex<HashMap<(DomainId, ContextId, i32), Arc<BlockingJob>>>,
 }
@@ -318,6 +324,7 @@ impl BlockingState {
             rendezvous: None,
             active: AtomicUsize::new(0),
             max_active: AtomicUsize::new(0),
+            punts: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
         })
     }
@@ -326,11 +333,21 @@ impl BlockingState {
     /// sleeping `block_for` (used by overlap/concurrency tests).
     #[cfg(not(target_family = "wasm"))]
     pub fn with_rendezvous(block_for: Duration, parties: usize) -> Arc<BlockingState> {
+        Self::with_barrier(block_for, Arc::new(std::sync::Barrier::new(parties.max(1))))
+    }
+
+    /// Construct a `BlockingState` synchronizing concurrent callers on an existing `barrier`.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn with_barrier(
+        block_for: Duration,
+        barrier: Arc<std::sync::Barrier>,
+    ) -> Arc<BlockingState> {
         Arc::new(BlockingState {
             block_for,
-            rendezvous: Some(Arc::new(std::sync::Barrier::new(parties.max(1)))),
+            rendezvous: Some(barrier),
             active: AtomicUsize::new(0),
             max_active: AtomicUsize::new(0),
+            punts: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
         })
     }
@@ -338,6 +355,16 @@ impl BlockingState {
     /// Peak concurrent active workers observed on this capability.
     pub fn max_active(&self) -> usize {
         self.max_active.load(Ordering::Acquire)
+    }
+
+    /// Total offloaded blocking calls punted onto background workers.
+    pub fn punts(&self) -> u64 {
+        self.punts.load(Ordering::Acquire)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn note_punt(&self) {
+        self.punts.fetch_add(1, Ordering::Relaxed);
     }
 
     /// True when this capability can execute inline without offloading to a worker thread.

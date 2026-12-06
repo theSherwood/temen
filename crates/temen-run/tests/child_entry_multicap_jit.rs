@@ -10,13 +10,12 @@
 //! the name-offset/length packing in a record's first word, resolves them to the wrong handle or to
 //! nothing at all, and the child fails to write. `extra` is offered and ignored.
 
-use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use temen_interp::{
     run_with_host, ForkedProc, Host, HostProcFork, HostProcGrant, ProcHandler, StreamRole, Value,
 };
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, GrantChildHooks, JitOutcome};
+use temen_jit::JitOutcome;
 
 /// What the child writes through the granted `fs`, and through the granted `stdout`.
 const FILE_BODY: &str = "jit-multicap";
@@ -56,11 +55,6 @@ block 0 (vstarter: i64) {
   }
 }
 "#;
-
-/// The production granted-spawn hook table, as `rust_guest_op13` installs it.
-fn grant_hooks(host: *mut Host) -> GrantChildHooks {
-    temen_run::production_grant_hooks(temen_run::CapCtx::Raw(host))
-}
 
 /// The conductor parent, a host holding the four grants, the parent's args, and what the child's two
 /// used caps write to: the shared memfs and the shared `stdout` sink.
@@ -149,16 +143,15 @@ fn multi_record_grant_list_marshals_on_the_jit() {
         stdout,
     } = spawn();
     let args = args.map(i64::from);
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jo, _) = temen_run::jit_cap_run(
         &parent,
         0,
         &args,
-        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
         temen_ir::DEFAULT_RESERVED_LOG2,
-        temen_run::cap_thunk,
-        &mut host as *mut Host as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(grant_hooks(&mut host as *mut Host)),
+        0,
+        &mut host,
+        None,
     )
     .expect("jit run");
     // The conductor answers `(status, value)`, as the join did (#2066).

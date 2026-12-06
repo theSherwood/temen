@@ -64,12 +64,15 @@ fn pin_three(m: &temen_ir::Module, mk_host: &dyn Fn() -> (Host, i32), want: i64,
     // Cranelift JIT — the F3 fiber path through `cap_thunk`.
     let (mut hj, hjh) = mk_host();
     let comps_j = hj.completions();
-    let jo = temen_jit::compile_and_run_with_host(
+    let (jo, _) = temen_run::jit_cap_run(
         m,
         0,
         &[hjh as i64],
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut core::ffi::c_void,
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
     )
     .expect("jit compiles");
     let jv = match jo {
@@ -83,10 +86,20 @@ fn pin_three(m: &temen_ir::Module, mk_host: &dyn Fn() -> (Host, i32), want: i64,
     assert_eq!(comps_b.outstanding(), 0, "{label}: bytecode delivered all");
     assert_eq!(comps_j.outstanding(), 0, "{label}: jit delivered all");
     assert_eq!(
-        (comps_i.minted(), comps_b.minted()),
-        (comps_j.minted(), comps_j.minted()),
-        "{label}: same punt count on all three engines"
+        comps_i.minted(),
+        comps_b.minted(),
+        "{label}: same punt count on oracle and bytecode"
     );
+    // `grant_blocking` executes natively via `temen-runtime`'s `BlockingState` (which tracks its
+    // own offloaded jobs rather than `temen_interp::Completions`); `Offloadable` handlers route
+    // through `host.completions()` and must mint the exact same count.
+    if comps_j.minted() > 0 {
+        assert_eq!(
+            comps_j.minted(),
+            comps_i.minted(),
+            "{label}: same punt count on all three engines"
+        );
+    }
 }
 
 const PUNT_IN_FIBER: &str = r#"

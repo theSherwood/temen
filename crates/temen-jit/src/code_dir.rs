@@ -9,7 +9,7 @@
 //! [`child_key`]). A file that fails its checksum, or was kept by another build of temen or for
 //! another CPU, is a miss, and the compile that follows overwrites it.
 
-use crate::{host_import, Imports, JitError};
+use crate::JitError;
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::LibCall;
 use cranelift_jit::JITModule;
@@ -42,21 +42,12 @@ struct EmittedReloc {
 /// What a relocation names, by what a later process can bind it by.
 #[derive(Clone, Debug, PartialEq)]
 enum Target {
-    /// Function `i` of the module, which every compile declares `i`th ([`crate::declare_all_funcs`]).
+    /// Function `i` of the module, in declaration order.
     Func(u32),
-    /// A host function, by its symbol ([`crate::HostFn`], or a fast-path target).
+    /// A host function, by its symbol name.
     Import(String),
     /// A Cranelift libcall, by name.
     LibCall(String),
-}
-
-/// Where a compile's code comes from.
-pub(crate) enum Codegen<'a> {
-    /// The compile, which keeps each function's code while the record holds code
-    /// ([`EmittedCode::push`]).
-    Compile(Option<EmittedCode>),
-    /// Code a [`CodeDir`] kept, linked against the host functions the compile's `imports` binds.
-    Replay(&'a EmittedCode, &'a Imports),
 }
 
 /// The relocations kept code may carry: those the JIT's code uses on the targets it runs on. Code
@@ -123,17 +114,8 @@ impl EmittedCode {
         }
     }
 
-    /// Whether this code can be defined in `module`, which declared the module's functions as
-    /// `ids` and binds the host functions `imports` names: every function's code is here, and
-    /// every relocation names something its link binds. Checked before any function is defined,
-    /// so a replay cannot fail halfway.
-    pub(crate) fn fits(&self, module: &JITModule, ids: &[FuncId], imports: &Imports) -> bool {
-        let cc = module.isa().default_call_conv();
-        self.fits_with(ids, &|name| host_import(name, cc, imports))
-    }
-
-    /// Generalized [`Self::fits`] parameterized by the host-import signature resolver (shared by
-    /// both legacy `CompiledModule` and `kernel_engine`, INVARIANTS #15).
+    /// Whether this code can be defined in a module whose functions are `ids` and whose host
+    /// imports are resolved by `resolve_import`.
     pub(crate) fn fits_with(
         &self,
         ids: &[FuncId],
@@ -151,37 +133,8 @@ impl EmittedCode {
                 })
     }
 
-    /// Validate and define the module's functions, which `module` declared as `ids`, from this
-    /// code, as a compile defines the code it emits; what [`Self::fits`] checked is assumed.
-    ///
-    /// Every replayed function is validated before any is defined (#2536): if any fails the
-    /// validator, `module` is left with no functions defined and `Ok(None)` is returned so the
-    /// caller treats the kept file as a cache miss and falls back to a fresh compile.
-    pub(crate) fn replay(
-        &self,
-        module: &mut JITModule,
-        ids: &[FuncId],
-        imports: &Imports,
-        // #2536 — what the validator checks a replayed function against, the same as a fresh compile:
-        // the module's §4 facts (window, fn table, type contracts), the callee a relocation names,
-        // and the function's own stack-pop count and `sret` result-slot count (its frame).
-        guest: &crate::validate::Guest,
-        callee: &dyn Fn(u32) -> Option<crate::validate::Contract>,
-        sret: &dyn Fn(usize) -> Option<u32>,
-    ) -> Result<Option<usize>, JitError> {
-        let cc = module.isa().default_call_conv();
-        self.replay_with(
-            module,
-            ids,
-            &|name| host_import(name, cc, imports),
-            guest,
-            callee,
-            sret,
-        )
-    }
-
-    /// Generalized [`Self::replay`] parameterized by the host-import signature resolver (shared by
-    /// both legacy `CompiledModule` and `kernel_engine`, INVARIANTS #15).
+    /// Validate and define the module's functions from kept code, resolving host imports through
+    /// `resolve_import`.
     pub(crate) fn replay_with(
         &self,
         module: &mut JITModule,
@@ -343,54 +296,6 @@ impl<'a> Reader<'a> {
         let len = self.u32()? as usize;
         String::from_utf8(self.take(len)?.to_vec()).ok()
     }
-}
-
-/// The key a root compile's code is kept under: the module, by its content `digest`, and what else
-/// the compile bakes into its code ([`crate::CompiledModule::compile_kept`]): whether it polls an
-/// epoch, charges fuel, has the fast cap path and hosts fibers (`baked`, in that order).
-pub(crate) fn root_key(
-    digest: &[u8; 32],
-    entry: u32,
-    baked: [bool; 4],
-    reserved_log2: u8,
-    table_reserve_log2: u8,
-) -> [u8; 32] {
-    let [polls, fuel, fast, hosts_fibers] = baked;
-    let mut k = b"temen-jit root\0".to_vec();
-    k.extend(digest);
-    k.extend(entry.to_le_bytes());
-    k.extend([
-        polls as u8,
-        fuel as u8,
-        fast as u8,
-        reserved_log2,
-        table_reserve_log2,
-        // #3080 — a compile that hosts fibers reloads its fuel cell at every charge
-        // (`Lower::fuel_moves`); the module's own fiber ops are a function of `digest`.
-        hosts_fibers as u8,
-    ]);
-    temen_encode::digest256(&k)
-}
-
-/// The key a §14 child's code is kept under: what its in-memory key names but the `call.cap` and
-/// page-miss thunks, which only the code's link binds, so of the miss thunk only whether the child
-/// is demand-paged (#2164; [`crate::ChildCodeCache`]).
-pub(crate) fn child_key(
-    digest: &[u8; 32],
-    entry: u32,
-    mapped_log2: u8,
-    reserved_log2: u8,
-    cells: [bool; 4],
-    table_reserve_log2: u8,
-    paged: bool,
-) -> [u8; 32] {
-    let mut k = b"temen-jit child\0".to_vec();
-    k.extend(digest);
-    k.extend(entry.to_le_bytes());
-    k.extend([mapped_log2, reserved_log2, table_reserve_log2]);
-    k.extend(cells.map(u8::from));
-    k.push(u8::from(paged));
-    temen_encode::digest256(&k)
 }
 
 /// The key a `temen-runtime` [`crate::kernel_engine::CompiledKernelModule`] is kept under:
@@ -652,33 +557,27 @@ mod tests {
 
     #[test]
     fn code_fits_only_a_link_that_binds_all_it_names() {
-        let module = crate::new_jit_module(crate::Imports::NONE, &crate::FastClaims::new())
-            .expect("a module");
+        let sig = cranelift_codegen::ir::Signature::new(cranelift_codegen::isa::CallConv::Fast);
         let ids: Vec<FuncId> = (0..2).map(FuncId::from_u32).collect();
-        let bound = crate::Imports {
-            cap_thunk: crate::INERT_CAP_THUNK as *const u8,
-            ..crate::Imports::NONE
-        };
-        assert!(sample().fits(&module, &ids, &bound));
+        let bound = |name: &str| (name == "temen.cap_thunk").then(|| sig.clone());
+        let unbound = |_: &str| None;
+        assert!(sample().fits_with(&ids, &bound));
         assert!(
-            !sample().fits(&module, &ids, &crate::Imports::NONE),
+            !sample().fits_with(&ids, &unbound),
             "no `call.cap` thunk is bound"
         );
         assert!(
-            !sample().fits(&module, &ids[..1], &bound),
+            !sample().fits_with(&ids[..1], &bound),
             "code of more functions than the module's"
         );
         for name in ["temen.nothing", "temen.fast_cap.3.8.1.1"] {
             let mut code = sample();
             code.funcs[0].relocs[0].target = Target::Import(name.into());
-            assert!(
-                !code.fits(&module, &ids, &bound),
-                "{name}, which nothing binds"
-            );
+            assert!(!code.fits_with(&ids, &bound), "{name}, which nothing binds");
         }
         let mut code = sample();
         code.funcs[0].relocs[2].target = Target::LibCall("Nothing".into());
-        assert!(!code.fits(&module, &ids, &bound), "no such libcall");
+        assert!(!code.fits_with(&ids, &bound), "no such libcall");
     }
 
     #[cfg(unix)]
@@ -710,9 +609,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
     }
 
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, target_arch = "x86_64", not(loom)))]
     #[test]
     fn poisoned_code_dir_replay_falls_back_to_fresh_compile_and_heals_cache() {
+        use crate::kernel_engine::{compile_kernel_module_cached, BoundMode, KernelMemory};
         let path =
             std::env::temp_dir().join(format!("temen-jit-poisoned-replay-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
@@ -723,34 +623,28 @@ mod tests {
              v2 = i64.add v0 v1\n  return v2\n  }\n}\n",
         )
         .expect("parse");
-        let digest = [0x5a; 32];
-        let reserved_log2 = temen_ir::default_reserved_log2();
-        let key = root_key(&digest, 0, [false, false, false, false], reserved_log2, 0);
+        let digest = temen_encode::digest256(&temen_encode::encode_module(&m));
+        let key = kernel_key(&digest, 0, false, crate::mem::page_size() as u64, None);
 
-        let compile = || {
-            crate::CompiledModule::compile_kept(
-                Some((&dir, digest)),
-                &m,
-                0,
-                crate::empty_cap_thunk,
-                core::ptr::null_mut(),
-                reserved_log2,
-                None,
-                None,
-                None,
-                None,
-                None,
-                0,
-                false,
-            )
+        let compile =
+            || compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, false, None, Some(&dir));
+        let run41 = |km: &crate::kernel_engine::CompiledKernelModule| {
+            let mem = KernelMemory::empty();
+            let poll = std::sync::atomic::AtomicU64::new(0);
+            let mut fuel = temen_kernel::FuelCell::unlimited();
+            let mut tls = 0i64;
+            let br: Arc<dyn crate::kernel_engine::KernelBridge> =
+                Arc::new(crate::LeafBridge::default());
+            let out = km
+                .run_entry(0, &[41], &mem, &poll, &mut fuel, &mut tls, br)
+                .expect("run");
+            assert_eq!(out, vec![42]);
         };
 
         // 1. Cold compile populates the cache with valid, validated machine code.
-        let mut cm1 = compile().expect("cold compile");
-        assert_eq!(
-            cm1.run(&[41], None, None).expect("run 1").0,
-            crate::JitOutcome::Returned(vec![42])
-        );
+        let km1 = compile().expect("cold compile");
+        assert!(!km1.replayed_from_code_dir());
+        run41(&km1);
         let good = dir.load(&key).expect("cold compile kept code");
 
         // 2. Tamper with the cached file: valid checksum/stamp/key/fits, but injects `syscall`.
@@ -760,49 +654,19 @@ mod tests {
         dir.keep(&key, &poisoned);
         assert_eq!(dir.load(&key), Some(poisoned.clone()));
 
-        // Direct `replay` must return `Ok(None)` (cache miss), not define poisoned code.
-        {
-            let mut jit = crate::new_jit_module(crate::Imports::NONE, &crate::FastClaims::new())
-                .expect("module");
-            let ids = crate::declare_all_funcs(&mut jit, &m.funcs).expect("declare");
-            let guest = crate::validate::Guest {
-                abi: crate::validate::Abi::Legacy,
-                window: None,
-                table: 1,
-                types: &[],
-                own: &[0],
-                type_hashes: &[],
-            };
-            let res = poisoned
-                .replay(
-                    &mut jit,
-                    &ids,
-                    &crate::Imports::NONE,
-                    &guest,
-                    &|_| None,
-                    &|_| None,
-                )
-                .expect("replay returned Err instead of cache miss");
-            assert_eq!(res, None, "poisoned code must be rejected as a cache miss");
-        }
-
-        // 3. Re-compiling against the poisoned dir falls back to a fresh compile, runs cleanly,
-        //    and overwrites the poisoned cache file with fresh validated code.
-        let mut cm2 = compile().expect("fallback compile after poisoned replay");
-        assert_eq!(
-            cm2.run(&[41], None, None).expect("run 2").0,
-            crate::JitOutcome::Returned(vec![42])
-        );
+        // 3. Re-compiling against the poisoned dir rejects poisoned code as a cache miss,
+        //    falls back to a fresh compile, runs cleanly, and overwrites the poisoned entry.
+        let km2 = compile().expect("fallback compile after poisoned replay");
+        assert!(!km2.replayed_from_code_dir());
+        run41(&km2);
         let healed = dir.load(&key).expect("healed cache entry");
         assert_ne!(healed, poisoned, "poisoned cache entry must be overwritten");
         assert_eq!(healed.funcs[0].bytes, good.funcs[0].bytes);
 
         // 4. Subsequent compile replays the healed cache cleanly.
-        let mut cm3 = compile().expect("healed replay compile");
-        assert_eq!(
-            cm3.run(&[41], None, None).expect("run 3").0,
-            crate::JitOutcome::Returned(vec![42])
-        );
+        let km3 = compile().expect("healed replay compile");
+        assert!(km3.replayed_from_code_dir());
+        run41(&km3);
 
         let _ = std::fs::remove_dir_all(&path);
     }

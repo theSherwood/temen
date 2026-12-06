@@ -38,37 +38,33 @@
 
 use std::time::{Duration, Instant};
 use temen_jit::JitOutcome;
-use temen_run::jit_kernel::{self, Route};
 #[path = "support/kernel_lane.rs"]
 mod kernel_lane;
 
 use temen_run::{instantiate, Backend, RunConfig};
 
-/// Where a case runs: a backend through the embedder's entry (`Instance::run`, whose JIT picks its
-/// threads' route itself, #2958), or the JIT on one route its threads run on while both exist.
+/// Where a case runs: each backend through the embedder's entry (`Instance::run`), plus direct
+/// `temen_run::jit_cap_run`.
 #[derive(Clone, Copy, Debug)]
 enum Lane {
     Engine(Backend),
-    Jit(Route),
+    JitCapRun,
 }
 
-/// Every backend this contract binds, and both of the JIT's thread routes. Named once so a future
-/// engine is added here, not forgotten — the omission #1638 is about.
-const ALL: [Lane; 5] = [
+/// Every backend this contract binds. Named once so a future engine is added here, not forgotten.
+const ALL: [Lane; 4] = [
     Lane::Engine(Backend::TreeWalk),
     Lane::Engine(Backend::Bytecode),
     Lane::Engine(Backend::Jit),
-    Lane::Jit(Route::Today),
-    Lane::Jit(Route::Kernel),
+    Lane::JitCapRun,
 ];
 
 /// Run `src` on `lane`, returning `Ok(description)` if it produced an ordinary result and
-/// `Err(description)` if it ended abnormally, plus how long it took. `None` for the kernel route
-/// when `declined` names the clause that keeps `src` off it, as it must.
+/// `Err(description)` if it ended abnormally, plus how long it took.
 fn run_on(
     src: &str,
     lane: Lane,
-    declined: Option<&'static str>,
+    _declined: Option<&'static str>,
 ) -> Option<(Result<String, String>, Duration)> {
     let module = temen_text::parse_module(src).expect("parse");
     temen_verify::verify_module(&module).expect("verify");
@@ -85,15 +81,21 @@ fn run_on(
                 Err(e) => Err(e),
             }
         }
-        Lane::Jit(Route::Today) => jit(temen_jit::compile_and_run(&module, 0, &[]).expect("jit")),
-        Lane::Jit(Route::Kernel) => jit(jit_kernel::expect_kernel(
-            &module,
-            0,
-            &[],
-            None,
-            temen_interp::DEFAULT_FUEL,
-            jit_kernel::Expect::of(declined),
-        )?),
+        Lane::JitCapRun => {
+            let mut host = temen_interp::Host::new();
+            let (jo, _) = temen_run::jit_cap_run(
+                &module,
+                0,
+                &[],
+                &temen_interp::MemLayout::image(Vec::new()),
+                0,
+                0,
+                &mut host,
+                None,
+            )
+            .expect("jit");
+            jit(jo)
+        }
     };
     Some((r, t0.elapsed()))
 }

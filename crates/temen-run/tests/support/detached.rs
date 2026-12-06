@@ -8,17 +8,9 @@
 #[path = "../../../temen-interp/tests/support/rec.rs"]
 pub mod rec;
 
-use core::ffi::c_void;
 use temen_interp::{run_capture_reserved_with_host, Host, Trap, Value};
 use temen_ir::SpawnRec;
-use temen_jit::{compile_and_run_capture_reserved_with_host_ex, GrantChildHooks, JitOutcome};
-
-/// #1234 — the production table, derived from one [`temen_run::CapCtx`] so the hook family and
-/// the parent pointer it decodes are chosen together (this used to hand-roll both, and nothing
-/// checked that the pointer matched the ctx the run baked).
-pub fn grant_hooks(host: *mut Host) -> GrantChildHooks {
-    temen_run::production_grant_hooks(temen_run::CapCtx::Raw(host))
-}
+use temen_jit::JitOutcome;
 
 pub fn module(text: &str) -> temen_ir::Module {
     let m = temen_text::parse_module(text).expect("parse");
@@ -86,16 +78,15 @@ pub fn jit_on_reserved(
     reserved_log2: u8,
 ) -> JitOutcome {
     let args = [h[0] as i64, h[1] as i64, h[2] as i64];
-    let (jo, _) = compile_and_run_capture_reserved_with_host_ex(
+    let (jo, _) = temen_run::jit_cap_run(
         parent,
         0,
         &args,
-        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
         reserved_log2,
-        temen_run::cap_thunk,
-        host as *mut Host as *mut c_void,
-        Some(temen_run::module_resolver),
-        Some(grant_hooks(host as *mut Host)),
+        0,
+        host,
+        None,
     )
     .expect("jit run");
     jo

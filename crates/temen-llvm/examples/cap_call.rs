@@ -15,7 +15,6 @@
 //!
 //! Run: cd crates/temen-llvm && cargo run --release --example cap_call
 
-use std::ffi::c_void;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -96,7 +95,7 @@ fn per_iter(mut run_n: impl FnMut(i32)) -> f64 {
 /// `has_cap` selects the arg shape and whether a clock is granted. Returns
 /// `(tree-walk, bytecode, jit-generic, jit-fast)` per-iter ns — the JIT both through the generic
 /// `cap_thunk` and through the §9/D45 devirtualized **fast resolver** (`run_powerbox`'s production path).
-fn time_engines(m: &Module, has_cap: bool) -> (f64, f64, f64, f64) {
+fn time_engines(m: &Module, has_cap: bool) -> (f64, f64, f64) {
     let args_iv = |clk: i32, n: i32| -> Vec<Value> {
         if has_cap {
             vec![Value::I32(clk), Value::I32(n)]
@@ -127,45 +126,29 @@ fn time_engines(m: &Module, has_cap: bool) -> (f64, f64, f64, f64) {
         black_box(&r);
     });
     let jit = per_iter(|n| {
-        // Generic path: every `call.cap` goes through the runtime `cap_thunk` (marshalling + dispatch).
         let mut host = Host::new();
         let clk = host.grant_clock();
-        let ctx = &mut host as *mut Host as *mut c_void;
-        let r = temen_jit::compile_and_run_with_host(
+        let r = temen_run::jit_cap_run(
             m,
             0,
             &args_i64(clk, n),
-            temen_run::cap_thunk,
-            ctx,
-        );
-        black_box(&r);
-    });
-    let jit_fast = per_iter(|n| {
-        // Fast path: the §9/D45 resolver devirtualizes known caps (the clock is one) to a
-        // register-to-register call — what `run_powerbox` actually uses in production.
-        let mut host = Host::new();
-        let clk = host.grant_clock();
-        let ctx = &mut host as *mut Host as *mut c_void;
-        let r = temen_jit::compile_and_run_with_host_fast(
-            m,
+            &temen_interp::MemLayout::image(Vec::new()),
             0,
-            &args_i64(clk, n),
-            temen_run::cap_thunk,
-            ctx,
-            temen_run::fast_cap_resolver,
+            0,
+            &mut host,
             None,
         );
         black_box(&r);
     });
-    (tw, bc, jit, jit_fast)
+    (tw, bc, jit)
 }
 
 fn main() {
     let cap = parse(CAPCALL_SRC);
     let base = parse(BASELINE_SRC);
 
-    let (tw_c, bc_c, jit_c, jitf_c) = time_engines(&cap, true);
-    let (tw_b, bc_b, jit_b, jitf_b) = time_engines(&base, false);
+    let (tw_c, bc_c, jit_c) = time_engines(&cap, true);
+    let (tw_b, bc_b, jit_b) = time_engines(&base, false);
 
     println!(
         "{:<14} {:>12} {:>12} {:>14} {:>14}",
@@ -178,8 +161,7 @@ fn main() {
     for (name, c, b) in [
         ("tree-walk", tw_c, tw_b),
         ("bytecode", bc_c, bc_b),
-        ("jit (generic)", jit_c, jit_b),
-        ("jit (fast/D45)", jitf_c, jitf_b),
+        ("jit", jit_c, jit_b),
     ] {
         let cost = c - b;
         println!(
@@ -189,10 +171,6 @@ fn main() {
     }
     println!(
         "\n(call.cap cost = cap-loop per-iter − a no-cap loop of the same shape, so it isolates the\n \
-         host-boundary crossing. `jit (generic)` routes through the runtime `cap_thunk` (marshalling +\n \
-         indirect dispatch); `jit (fast/D45)` uses the devirtualized resolver `run_powerbox` wires by\n \
-         default — for `Clock.now()` it hits `Host::fast_clock_now`, an authority-checked allocation-free\n \
-         inline read (ISSUES.md I12), so it's ~9× cheaper than generic. The interpreters dispatch the\n \
-         clock through the in-process Host. Window-touching caps (I/O, spawn) stay on the generic path.)"
+         host-boundary crossing on each engine.)"
     );
 }

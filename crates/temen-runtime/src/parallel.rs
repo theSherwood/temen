@@ -434,7 +434,7 @@ impl<'a> EmittedCall<'a> {
 /// Outcome of one [`ParallelRun::step`] call.
 pub enum ParallelStep {
     /// Run finished (clean return, `exit`, or trap).
-    Done(RunOutput),
+    Done(Box<RunOutput>),
     /// A task parked on a declared host-completed capability (`DeclaredCapHub`); answer via
     /// [`DeclaredCapHub::provide_cap`] using [`ParallelRun::waits`].
     CapPark { id: u64 },
@@ -546,10 +546,13 @@ impl ParallelRun {
         if let Some(prepared) = self.inline_root.take() {
             let out = run_parallel_root(prepared);
             self.finish_cleanup();
-            return ParallelStep::Done(out);
+            return ParallelStep::Done(Box::new(out));
         }
         let Some(ref sig) = self.signal else {
-            return ParallelStep::Done(finish_parallel_root(&self.root_world, Trap::Malformed));
+            return ParallelStep::Done(Box::new(finish_parallel_root(
+                &self.root_world,
+                Trap::Malformed,
+            )));
         };
         let mut g = sig.mu.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -559,7 +562,7 @@ impl ParallelRun {
                     jh.join();
                 }
                 self.finish_cleanup();
-                return ParallelStep::Done(out);
+                return ParallelStep::Done(Box::new(out));
             }
             if self.door.as_ref().is_some_and(|d| d.take_wake()) {
                 return ParallelStep::Paused;

@@ -225,7 +225,8 @@ mod live {
     }
 
     impl NewModule {
-        /// The module and its slot, for the owner that frees them.
+        /// The module and its slot, for tests that inspect them directly.
+        #[cfg(test)]
         pub(crate) fn into_parts(mut self) -> (JITModule, CodeSlot) {
             let module = self.module.take().expect("a module until handed over");
             let slot = self.slot.take().expect("a slot until handed over");
@@ -313,20 +314,24 @@ mod live {
             assert_eq!(t.claim(5, 6), None);
         }
 
+        fn fresh_arena() -> NewModule {
+            let isa = crate::jit_isa().expect("isa");
+            let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+            arena_module(builder).expect("module")
+        }
+
         /// The arena probe finds the reservation: a module's code lies in its registered range,
         /// which is released with the slot.
         #[test]
         fn a_modules_code_is_in_its_registered_range() {
-            let new = crate::new_jit_module(crate::Imports::NONE, &crate::FastClaims::new())
-                .expect("module");
+            let new = fresh_arena();
             let (m, slot) = new.into_parts();
             let (lo, hi) = TABLE.read(slot.0).expect("published");
             assert_eq!(hi - lo, ARENA);
-            let here = crate::fuel::refill_trampoline();
             assert!(!pc_is_jit(
                 a_modules_code_is_in_its_registered_range as *const () as usize
             ));
-            assert!(pc_is_jit(here), "the fuel trampoline is JIT code");
+            assert!(pc_is_jit(lo), "arena base is JIT code");
             drop(slot);
             assert!(!pc_is_jit(lo));
             // SAFETY: nothing from `m` ever ran.
@@ -339,8 +344,7 @@ mod live {
         /// parallel, and another test's mapping can take the freed range at once.
         #[test]
         fn a_module_that_never_ran_gives_its_arena_back() {
-            let new = crate::new_jit_module(crate::Imports::NONE, &crate::FastClaims::new())
-                .expect("module");
+            let new = fresh_arena();
             let base = new
                 .slot
                 .as_ref()
@@ -362,9 +366,7 @@ mod live {
         #[test]
         fn the_registered_range_is_the_arenas_reservation() {
             use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
-            let (m, slot) = crate::new_jit_module(crate::Imports::NONE, &crate::FastClaims::new())
-                .expect("module")
-                .into_parts();
+            let (m, slot) = fresh_arena().into_parts();
             let (lo, hi) = TABLE.read(slot.0).expect("published");
             let query = |at: usize| {
                 // SAFETY: `VirtualQuery` only reads the process's address-space bookkeeping.

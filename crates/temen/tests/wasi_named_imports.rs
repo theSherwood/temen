@@ -181,12 +181,15 @@ fn wasi_hello_world() {
     // the demo runs on the production backend unchanged.
     let mut hj = Host::new();
     let jout = bind(&t.module, &mut hj).expect("bind WASI imports");
-    let outcome = temen_jit::compile_and_run_with_host(
+    let (outcome, _) = temen_run::jit_cap_run(
         &t.module,
         entry,
         &[],
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut core::ffi::c_void,
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
     )
     .expect("jit compile");
     assert!(

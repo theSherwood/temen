@@ -177,7 +177,7 @@ fn host_buffer_copies_go_through_the_alias_on_both_interpreters() {
 /// the page map — a model that resolved a whole access by its first byte's page would diverge here.
 #[test]
 fn ring_buffer_straddling_access_wraps_differential() {
-    use temen_jit::{compile_and_run_capture_reserved_with_host, JitOutcome};
+    use temen_jit::JitOutcome;
 
     const RING_MARKER: i64 = 0x1122_3344_5566_7788;
     let src = format!(
@@ -235,16 +235,18 @@ fn ring_buffer_straddling_access_wraps_differential() {
     let mut fuel = 1_000_000u64;
     let (interp, imem) =
         run_capture_reserved_with_host(&m, 0, &[Value::I32(ri)], &mut fuel, &init, 0, &mut hi);
-    let (jit, jmem) = compile_and_run_capture_reserved_with_host(
+    let (jit, jmem) = temen_run::jit_cap_run(
         &m,
         0,
         &[rj as i64],
-        &init,
+        &temen_interp::MemLayout::image(init),
         0,
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut core::ffi::c_void,
+        0,
+        &mut hj,
+        None,
     )
     .expect("jit compiles");
+    let jmem = jmem.bytes().to_vec();
 
     // head (0x11223344) << 32 | tail (0x55667788) recombines the marker, +0 from the round-trip
     // check — exactly the marker iff the straddling store wrapped into the region correctly.

@@ -1604,7 +1604,7 @@ block 0 (delta: i64) {
         "JitSession must execute natively on temen-runtime"
     );
 
-    // 2. `jit_kernel::run_fresh`: multi-vCPU thread + futex notify parity on temen-runtime.
+    // 2. Multi-vCPU thread + futex notify parity on temen-runtime via `jit_cap_run`.
     let m_kern = parse_module(
         r#"
 memory 16
@@ -1637,14 +1637,22 @@ block 0 (a: i64, b: i64) {
     )
     .expect("parse kernel module");
     let cut_before = runtime_cutover_count();
-    let (out, vcpus) =
-        temen_run::jit_kernel::run_fresh(&m_kern, 0, &[], None, temen_interp::DEFAULT_FUEL)
-            .expect("jit_kernel::run_fresh");
+    let mut host = temen_interp::Host::new();
+    let (out, _) = temen_run::jit_cap_run(
+        &m_kern,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        temen_ir::DEFAULT_RESERVED_LOG2,
+        0,
+        &mut host,
+        None,
+    )
+    .expect("jit_cap_run");
     assert_eq!(out, temen_jit::JitOutcome::Returned(vec![42]));
-    assert_eq!(vcpus, 2);
     assert!(
         runtime_cutover_count() > cut_before,
-        "jit_kernel::run_fresh must execute natively on temen-runtime"
+        "threaded jit_cap_run must execute natively on temen-runtime"
     );
 }
 

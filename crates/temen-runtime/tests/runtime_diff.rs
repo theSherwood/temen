@@ -1926,7 +1926,7 @@ block 0 () {
 
   ; tasks = 2: root holds task 1; child 1 takes task 2 -> succeeds!
   vc1 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
-  ; While child 1 is live, spawning child 2 must refuse with -EAGAIN (-11)!
+  ; While child 1 is live, spawning child 2 must refuse with SpawnRefusal::Room (-ENOMEM = -12)!
   vc2 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
   ; Kill & join child 1 -> releases task 2
   vk = call.cap 6 12 (i32) -> (i32) vh_inst (vc1)
@@ -1960,7 +1960,7 @@ block 0 () {
     });
 
     // Test on Parallel Bytecode + Cranelift: `self.parallelism` reports `lanes = 2`, and `tasks = 2`
-    // refuses a second concurrent child with `-EAGAIN`.
+    // refuses a second concurrent child with `SpawnRefusal::Room` (`-ENOMEM`).
     let out_par = run_module(
         &parent,
         0,
@@ -1999,8 +1999,8 @@ block 0 () {
         gm.read_bytes(40960 + 16, &mut b).unwrap();
         assert_eq!(
             i64::from_le_bytes(b),
-            errno::EAGAIN,
-            "second concurrent child refused with -EAGAIN under tasks=2"
+            errno::ENOMEM,
+            "second concurrent child refused with -ENOMEM (SpawnRefusal::Room) under tasks=2"
         );
     }
 
@@ -2041,7 +2041,7 @@ block 0 () {
         gm.read_bytes(40960 + 8, &mut b).unwrap();
         assert!(i64::from_le_bytes(b) > 0);
         gm.read_bytes(40960 + 16, &mut b).unwrap();
-        assert_eq!(i64::from_le_bytes(b), errno::EAGAIN);
+        assert_eq!(i64::from_le_bytes(b), errno::ENOMEM);
     }
 
     // D66 lane release on park (INVARIANTS #3): under `lanes = 1`, spawning a child succeeds and
@@ -3144,7 +3144,7 @@ block 0 () {
   vboom = call.import.dyn 1.boom vh_live (v1)
   vst, vjv = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc)
 
-  ; Checksum: vpoll_empty(0) + vr_fuel1(1000) + vr_fuel2(2500) + vr_spent(-9) + vboom(-32) = 3459
+  ; Checksum: vpoll_empty(0) + vr_fuel1(1000) + vr_fuel2(3500) + vr_spent(-9) + vboom(-9) = 4482
   s1 = i64.add vpoll_empty vr_fuel1
   s2 = i64.add s1 vr_fuel2
   s3 = i64.add s2 vr_spent
@@ -3192,7 +3192,7 @@ block 0 () {
             ..RunConfig::default()
         },
         |label, out| {
-            assert_eq!(out.exit, ContextExit::Returned(vec![3482]), "{label}");
+            assert_eq!(out.exit, ContextExit::Returned(vec![4482]), "{label}");
         },
     );
     let _ = errno::EPIPE;

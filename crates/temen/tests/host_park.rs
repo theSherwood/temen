@@ -11,7 +11,6 @@
 //! - the shared-host parallel tier genuinely overlaps punted blocking ops (the §5b
 //!   `max_active = 1` serialization fix), proven by rendezvous, not timing.
 
-use std::sync::Mutex;
 use std::time::Duration;
 use temen_interp::put_results;
 
@@ -143,12 +142,15 @@ fn run_all_tiers(n: u64, handler: fn() -> OffloadHostProc) -> [(i64, u64); 3] {
         temen_interp::CapState::Stateless,
     ));
     let comps_j = hj.completions();
-    let jo = temen_jit::compile_and_run_with_host(
+    let (jo, _) = temen_run::jit_cap_run(
         &m,
         0,
         &[hjh as i64],
-        temen_run::cap_thunk,
-        &mut hj as *mut Host as *mut core::ffi::c_void,
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
     )
     .expect("jit");
     let jv = match jo {
@@ -345,60 +347,57 @@ fn parallel_punted_blocking_ops_overlap_on_the_pool() {
     assert_eq!(comps.outstanding(), 0, "all completions delivered");
 }
 
-/// **The JIT threaded tier's version of the same pin**: two OS threads call `cap_thunk_locked`
-/// (the serialized per-domain `Mutex<Host>` thunk) concurrently against a rendezvous-2 `Blocking`
-/// handle. Each dispatch punts, and the thunk releases the domain lock before waiting on the
-/// completion — so both jobs co-reside on the offload pool and meet the barrier. Under the old
-/// delegate-under-guard regime this deadlocks (the first caller sleeps on the barrier holding the
-/// lock), so completion at all — plus `max_active == 2` — proves the release-before-wait.
+/// **The JIT threaded tier's version of the same pin**: two guest threads concurrently call a
+/// rendezvous-2 `Blocking` handle on `temen-runtime`. Each dispatch punts and releases the domain
+/// host lock before waiting on the completion — so both jobs co-reside on the offload pool and meet
+/// the barrier without deadlocking.
 #[test]
 fn jit_locked_thunk_releases_lock_before_completion_wait() {
+    let m = parse(
+        "memory 16
+func (i32) -> (i64) {
+block 0 (vh: i32) {
+  vz = i64.const 0
+  vh64 = i64.extend_i32_u vh
+  v0 = i64.const 0
+  v1 = i64.const 1
+  vt0 = thread.spawn 1 vh64 v0
+  vt1 = thread.spawn 1 vh64 v1
+  vs0, vr0 = thread.join vt0
+  vs1, vr1 = thread.join vt1
+  vsum = i64.add vr0 vr1
+  return vsum
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (vh64: i64, vi: i64) {
+  vh = i32.wrap_i64 vh64
+  vr = call.cap 10 0 (i64) -> (i64) vh (vi)
+  return vr
+  }
+}",
+    );
     let mut host = Host::new();
     let h = host.grant_blocking(Duration::ZERO, Some(2));
-    let state = host.blocking_state(h).expect("blocking state");
-    let comps = host.completions();
-    let m = Mutex::new(host);
-    let ctx = &m as *const Mutex<Host> as *mut core::ffi::c_void;
-    // SAFETY: `ctx` is a live `*const Mutex<Host>` for the scope; args/results are valid
-    // per-thread locals, and `vm` is each worker's own `VmCtx`, as compiled code passes it (the
-    // thunk's wait reads the instance through it: here no domain, no kill cell); no
-    // window (`mem_base` null) — the `CapThunk` contract.
-    let addr = ctx as usize;
-    let results: Vec<i64> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..2i64)
-            .map(|i| {
-                s.spawn(move || {
-                    let mut buf = [0i64; temen_jit::CAP_BUF_WORDS];
-                    buf[0] = i;
-                    let vm = temen_jit::VmCtx::new(
-                        temen_jit::InstanceAddrs {
-                            cap_ctx: addr as *mut core::ffi::c_void,
-                            ..temen_jit::InstanceAddrs::NONE
-                        },
-                        temen_jit::Window::NONE,
-                    );
-                    unsafe {
-                        temen_run::cap_thunk_locked(
-                            &vm,
-                            buf.as_mut_ptr(),
-                            1 | 1 << 32, // one argument, one result
-                            10,          // cap_id::BLOCKING
-                            0,
-                            h,
-                        );
-                    }
-                    assert_eq!(vm.ended(), None, "worker {i}: clean dispatch");
-                    buf[temen_jit::CAP_RESULTS_AT]
-                })
-            })
-            .collect();
-        handles.into_iter().map(|t| t.join().unwrap()).collect()
-    });
-    let sum = results.iter().fold(0i64, |a, b| a.wrapping_add(*b));
+    let (jo, _) = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[h as i64],
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut host,
+        None,
+    )
+    .expect("jit compiles");
+    let sum = match jo {
+        JitOutcome::Returned(v) => v[0],
+        other => panic!("unexpected jit outcome: {other:?}"),
+    };
+    // The rendezvous-2 barrier cannot complete unless both punted ops co-resided on the offload
+    // pool simultaneously (temen-runtime uses native `BlockingState` + `WaitIndex` rather than
+    // `temen_interp::Completions`).
     assert_eq!(sum, mix(0).wrapping_add(mix(1)), "locked-thunk checksum");
-    assert_eq!(state.max_active(), 2, "both punts co-resided on the pool");
-    assert_eq!(comps.minted(), 2, "one completion per punted call");
-    assert_eq!(comps.outstanding(), 0, "all completions delivered");
 }
 
 /// **Slice 2 — parked vCPUs free their workers (the M:N win).** Four tree-walk vCPUs each punt

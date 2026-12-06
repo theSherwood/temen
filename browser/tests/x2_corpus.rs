@@ -106,7 +106,7 @@ fn run_parallel(m: &temen_ir::Module, args: &[i64], cfg: RunConfig) -> RunOutput
     let eng = compile_bytecode(m).expect("compile_bytecode");
     let mut run = ParallelRun::new(eng, 0, args, cfg, false).expect("ParallelRun::new");
     match run.step() {
-        ParallelStep::Done(out) => out,
+        ParallelStep::Done(out) => *out,
         _ => panic!("inline ParallelRun must finish in one step"),
     }
 }

@@ -7,8 +7,8 @@
 //! the **root** report is a cross-backend differential. A detached child's report is
 //! `spawn_every_driver.rs`'s `a_detached_child_attests_its_spawners_tier`.
 
-use temen_interp::{run_capture_reserved_with_host, Attestation, Host, Value};
-use temen_jit::{compile_and_run_capture_reserved_with_host, JitOutcome};
+use temen_interp::{run_capture_reserved_with_host, Attestation, Host, MemLayout, Value};
+use temen_jit::JitOutcome;
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -41,14 +41,15 @@ fn run_interp(src: &str, host: &mut Host) -> Result<Vec<Value>, temen_interp::Tr
 fn run_jit(src: &str, host: &mut Host) -> JitOutcome {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    compile_and_run_capture_reserved_with_host(
+    temen_run::jit_cap_run(
         &m,
         0,
         &[0i64],
-        &[0u8; 128 << 10],
+        &MemLayout::image(vec![0u8; 128 << 10]),
         0,
-        temen_run::cap_thunk,
-        host as *mut Host as *mut core::ffi::c_void,
+        0,
+        host,
+        None,
     )
     .expect("jit")
     .0

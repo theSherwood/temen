@@ -16,7 +16,7 @@ use temen_ir::{
     BinOp, Block, ConvOp, Func, FuncType, Inst, IntTy, Module, Terminator, TypeEntry, ValType,
     DEFAULT_RESERVED_LOG2,
 };
-use temen_jit::{CompiledModule, JitOutcome, INERT_CAP_THUNK};
+use temen_jit::{CompiledModule, JitOutcome};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
 use temen_verify::verify_module;
 
@@ -181,21 +181,7 @@ fn interp1(m: &Module, n: i64) -> i64 {
 }
 
 fn jit_compile(m: &Module) -> CompiledModule {
-    CompiledModule::compile(
-        m,
-        0,
-        INERT_CAP_THUNK,
-        std::ptr::null_mut(),
-        DEFAULT_RESERVED_LOG2,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        false,
-    )
-    .expect("jit compile")
+    CompiledModule::compile_with_reserved(m, 0, DEFAULT_RESERVED_LOG2).expect("jit compile")
 }
 
 fn jit1(cm: &mut CompiledModule, n: i64) -> i64 {

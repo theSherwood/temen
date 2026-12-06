@@ -14,22 +14,20 @@
 //!      *fresh* host, reproducing the oracle — so the JIT correctly rewinds a `LoopHeader` resume
 //!      point with real loop state and reloads the saved `call.cap` value rather than re-issuing it.
 
-use core::ffi::c_void;
 use std::sync::Arc;
 use temen_durable::{
     arm_freeze_after_backedges, begin_thaw, init_durable_window, read_state, transform_module,
     write_state, STATE_NORMAL, STATE_UNWINDING,
 };
-use temen_interp::{run_capture_reserved_with_host, Host, HostProcGrant, ProcHandler, Value};
+use temen_interp::{
+    run_capture_reserved_with_host, Host, HostProcGrant, MemLayout, ProcHandler, Value,
+};
 use temen_ir::{Memory, Module};
 
 /// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
     temen_ir::durable_abi::ShadowArena::new(16448, 65536);
-use temen_jit::{
-    compile_and_run_capture_reserved_with_host, compile_and_run_durable, DurableResidue,
-    DurableRun, FreezeController, JitError, JitOutcome,
-};
+use temen_jit::{FreezeController, JitError, JitOutcome};
 
 const SIZE_LOG2: u8 = 18;
 const WINDOW: usize = 1 << SIZE_LOG2;
@@ -76,16 +74,17 @@ fn jit(inst: &Module, clock: i64, win: &[u8]) -> Option<(JitOutcome, Vec<u8>)> {
     h.clock_ns = clock;
     let clk = h.grant_clock();
     let slots = [clk as i64];
-    match compile_and_run_capture_reserved_with_host(
+    match temen_run::jit_cap_run(
         inst,
         0,
         &slots,
-        win,
+        &MemLayout::image(win.to_vec()),
         SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut h as *mut Host as *mut c_void,
+        0,
+        &mut h,
+        None,
     ) {
-        Ok(t) => Some(t),
+        Ok((out, layout)) => Some((out, layout.bytes().to_vec())),
         Err(JitError::Unsupported(_)) => None,
         Err(JitError::Backend(msg)) if msg.contains("Allocation error") => None,
         Err(e) => panic!("JIT failed on a verified instrumented module: {e:?}\n{inst:#?}"),
@@ -229,25 +228,23 @@ fn jit_async_freeze(
     freeze: Arc<FreezeController>,
 ) -> (JitOutcome, Vec<u8>) {
     let mut h = Host::new();
+    h.set_durable(true);
     h.clock_ns = clock;
     let clk = h.grant_clock();
     let slots = [clk as i64];
     let win = window_with(STATE_NORMAL);
-    let (out, snap, DurableResidue { .. }) = compile_and_run_durable(
+    let (out, layout) = temen_run::jit_cap_run(
         inst,
         0,
         &slots,
-        &win,
+        &MemLayout::image(win),
         SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut h as *mut Host as *mut c_void,
-        DurableRun {
-            freeze: Some(freeze),
-            ..Default::default()
-        },
+        0,
+        &mut h,
+        Some(freeze),
     )
     .expect("durable interruptible run compiles");
-    (out, snap)
+    (out, layout.bytes().to_vec())
 }
 
 // Thaw a frozen window on the JIT via the durable entry (REWINDING); returns (result, final window).
@@ -255,21 +252,22 @@ fn jit_durable_thaw(inst: &Module, clock: i64, snap: &[u8]) -> (JitOutcome, Vec<
     let mut win = snap.to_vec();
     begin_thaw(&mut win, TEST_ARENA, 0);
     let mut h = Host::new();
+    h.set_durable(true);
     h.clock_ns = clock;
     let clk = h.grant_clock();
     let slots = [clk as i64];
-    let (out, final_win, DurableResidue { .. }) = compile_and_run_durable(
+    let (out, layout) = temen_run::jit_cap_run(
         inst,
         0,
         &slots,
-        &win,
+        &MemLayout::image(win),
         SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut h as *mut Host as *mut c_void,
-        DurableRun::default(),
+        0,
+        &mut h,
+        None,
     )
     .expect("durable thaw compiles");
-    (out, final_win)
+    (out, layout.bytes().to_vec())
 }
 
 #[test]
@@ -439,26 +437,24 @@ fn a_freeze_request_the_root_never_polled_leaves_the_run_unfrozen() {
         })),
         temen_interp::CapState::Stateless,
     ));
-    let (out, snap, DurableResidue { .. }) = compile_and_run_durable(
+    let (out, layout) = temen_run::jit_cap_run(
         &inst,
         0,
         &[hf as i64],
-        &window_with(STATE_NORMAL),
+        &MemLayout::image(window_with(STATE_NORMAL)),
         SIZE_LOG2,
-        temen_run::cap_thunk,
-        &mut h as *mut Host as *mut c_void,
-        DurableRun {
-            freeze: Some(freeze),
-            ..Default::default()
-        },
+        0,
+        &mut h,
+        Some(freeze),
     )
     .expect("compiles");
+    let snap = layout.bytes();
     assert!(
         matches!(out, JitOutcome::Trapped(_)),
         "the host fn's failure traps: {out:?}"
     );
     assert_eq!(
-        read_state(&snap, TEST_ARENA),
+        read_state(snap, TEST_ARENA),
         STATE_NORMAL,
         "a request nothing unwound for is undone"
     );
