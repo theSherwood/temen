@@ -3218,60 +3218,78 @@ fn build_init_pages(
         return None;
     }
     let page = temen_interp::host_page_size() as u64;
-    let dense_prots: Vec<PageProt> = if init.is_seed() {
+    let codec_page = temen_interp::DURABLE_SNAPSHOT_PAGE;
+    let step = (page / codec_page).max(1) as usize;
+    let merge_prot = |a: PageProt, b: PageProt| match (a, b) {
+        (PageProt::Rw, _) | (_, PageProt::Rw) => PageProt::Rw,
+        (PageProt::Ro, _) | (_, PageProt::Ro) => PageProt::Ro,
+        (PageProt::None, PageProt::None) => PageProt::None,
+    };
+    let raw_dense = if init.is_seed() {
         Vec::new()
     } else {
         init.dense_prots()
-            .into_iter()
-            .map(captured_prot_to_kernel)
-            .collect()
     };
+    let dense_prots: Vec<PageProt> = raw_dense
+        .chunks(step)
+        .map(|chunk| {
+            chunk.iter().fold(PageProt::None, |acc, &p| {
+                merge_prot(acc, captured_prot_to_kernel(p))
+            })
+        })
+        .collect();
     let tail_pages: Vec<(u64, PageProt, Option<Vec<u8>>)> = if init.is_seed() {
         Vec::new()
     } else {
-        let mut explicit: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        let mut pages: Vec<(u64, PageProt, Option<Vec<u8>>)> = init
-            .tail_pages()
-            .into_iter()
-            .map(|(off, p, bytes)| {
-                explicit.insert(off);
-                (off, captured_prot_to_kernel(p), bytes.map(<[u8]>::to_vec))
-            })
-            .collect();
+        let mut by_host_page: std::collections::BTreeMap<u64, (PageProt, Option<Vec<u8>>)> =
+            std::collections::BTreeMap::new();
+        for (off, p, bytes) in init.tail_pages() {
+            let host_off = off & !(page - 1);
+            let within = (off - host_off) as usize;
+            let kp = captured_prot_to_kernel(p);
+            let entry = by_host_page
+                .entry(host_off)
+                .or_insert((PageProt::None, None));
+            entry.0 = merge_prot(entry.0, kp);
+            if let Some(sub) = bytes {
+                let buf = entry.1.get_or_insert_with(|| vec![0u8; page as usize]);
+                let end = (within + sub.len()).min(buf.len());
+                if within < end {
+                    buf[within..end].copy_from_slice(&sub[..end - within]);
+                }
+            }
+        }
         let held = init.page_map().held_span();
         if !held.is_empty() {
-            let unit = temen_interp::DURABLE_SNAPSHOT_PAGE;
-            let mut off = held.start;
+            let mut off = held.start & !(page - 1);
             while off < held.end {
-                if !explicit.contains(&off) {
-                    explicit.insert(off);
-                    pages.push((off, PageProt::Rw, None));
-                }
-                off = off.saturating_add(unit);
+                by_host_page.entry(off).or_insert((PageProt::Rw, None));
+                off = off.saturating_add(page);
             }
         }
         // Dense layouts (e.g. `MemLayout::from_dense(bytes, &prots, mapped)`) carry grown pages
         // past `init.mapped()` directly in `init.bytes()` + `dense_prots`; promote any non-None
-        // dense page at `off >= init.mapped()` into `tail_pages` so `driver.rs` maps and seeds it
-        // above the declared window.
+        // dense host page at `off >= init.mapped()` into `tail_pages` so `driver.rs` maps and
+        // seeds it above the declared window.
         let mapped = init.mapped();
-        let unit = temen_interp::DURABLE_SNAPSHOT_PAGE;
         for (idx, &prot) in dense_prots.iter().enumerate() {
-            let off = (idx as u64).saturating_mul(unit);
-            if off < mapped || prot == PageProt::None || explicit.contains(&off) {
+            let off = (idx as u64).saturating_mul(page);
+            if off < mapped || prot == PageProt::None || by_host_page.contains_key(&off) {
                 continue;
             }
-            explicit.insert(off);
             let start = off as usize;
-            let end = start.saturating_add(unit as usize);
+            let end = start.saturating_add(page as usize);
             let slice = init
                 .bytes()
                 .get(start..end)
                 .filter(|s| s.iter().any(|&b| b != 0))
                 .map(<[u8]>::to_vec);
-            pages.push((off, prot, slice));
+            by_host_page.insert(off, (prot, slice));
         }
-        pages
+        by_host_page
+            .into_iter()
+            .map(|(off, (prot, data))| (off, prot, data))
+            .collect()
     };
     let mut premap_regions = Vec::new();
     let mut region_for = |region: u32| -> Option<(u64, Arc<temen_runtime::RuntimeSharedRegion>)> {
@@ -3280,7 +3298,7 @@ fn build_init_pages(
         Some((len, reg))
     };
     if !init.is_seed() {
-        for (idx, p) in init.dense_prots().into_iter().enumerate() {
+        for (host_idx, &p) in raw_dense.iter().step_by(step).enumerate() {
             if let temen_interp::CapturedProt::Backed {
                 region,
                 off,
@@ -3288,11 +3306,14 @@ fn build_init_pages(
             } = p
             {
                 if let Some((_, reg)) = region_for(region) {
-                    premap_regions.push(((idx as u64) * page, off, page, writable, reg));
+                    premap_regions.push(((host_idx as u64) * page, off, page, writable, reg));
                 }
             }
         }
         for (win_off, p, _) in init.tail_pages() {
+            if win_off % page != 0 {
+                continue;
+            }
             if let temen_interp::CapturedProt::Backed {
                 region,
                 off,
@@ -4267,6 +4288,8 @@ pub(crate) fn jit_cap_run_on_runtime(
     if durable {
         collect_durable_modules(host, &mut durable_modules);
     }
+    let had_shared_stdout = host.peek_shared_stdout().is_some();
+    let had_shared_stderr = host.peek_shared_stderr().is_some();
     let root_std_pb = build_std_powerbox_from_host(host);
     let mut region_map = HostRegionBridgeMap::default();
     let initial_thaw = if durable {
@@ -4472,12 +4495,12 @@ pub(crate) fn jit_cap_run_on_runtime(
             }
         }
     }
-    if host.peek_shared_stdout().is_none() {
+    if !had_shared_stdout {
         host.append_stdout(&std_pb.take_stdout());
     } else {
         let _ = std_pb.take_stdout();
     }
-    if host.peek_shared_stderr().is_none() {
+    if !had_shared_stderr {
         host.append_stderr(&std_pb.take_stderr());
     } else {
         let _ = std_pb.take_stderr();

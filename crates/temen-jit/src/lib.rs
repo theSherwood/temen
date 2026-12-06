@@ -40,7 +40,6 @@ use cranelift_codegen::ir::types::{
     F32, F32X4, F64, F64X2, I16, I16X8, I32, I32X4, I64, I64X2, I8, I8X16,
 };
 use cranelift_codegen::ir::{Endianness, InstBuilder, MemFlags, Type, Value};
-use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilder;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -579,6 +578,7 @@ pub(crate) fn libcalls() -> [(&'static str, *const u8); 14] {
 
 #[cfg(any(unix, all(test, not(loom))))]
 pub(crate) fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, JitError> {
+    use cranelift_codegen::settings::{self, Configurable};
     let mut flags = settings::builder();
     let _ = flags.set("is_pic", "false");
     let _ = flags.set("preserve_frame_pointers", "true");
