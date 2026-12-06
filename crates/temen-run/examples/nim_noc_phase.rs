@@ -82,11 +82,8 @@ fn main() {
     );
 
     // One personality shared across every bound name: one fd table, one memfs, one stdout buffer.
-    let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-    let make: std::sync::Arc<
-        dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync,
-    > = std::sync::Arc::new(make);
-    let (imports, unbound, _slot) = temen_run::nim_posix_imports(&module, &posix, make);
+    let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
+    let (imports, unbound) = temen_run::nim_posix_imports(&module, &posix);
     assert!(
         unbound.is_empty(),
         "unbound imports — not personality ops (`__px_*`): {unbound:?}"

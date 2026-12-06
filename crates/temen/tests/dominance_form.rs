@@ -6,9 +6,9 @@
 mod irgen;
 
 use irgen::{gen_args, gen_module, run_differential, Gen};
-use temen::interp::{bytecode, run, Trap, Value};
 use temen::ir::{Func, Module};
 use temen::verify::{func_value_types, verify_module, VerifyError};
+use temen_interp::{bytecode, run, Trap, Value};
 
 /// Every function of `m` raised into dominance form.
 fn raised(m: &Module) -> Module {

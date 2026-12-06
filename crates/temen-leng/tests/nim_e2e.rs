@@ -981,7 +981,7 @@ fn run_io_capture(
     argv: &[&str],
     seed: &[(&str, &[u8])],
 ) -> temen_posix::Posix {
-    let (posix, make) = temen_posix::cap(0, 0, Vec::new());
+    let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
     for (path, bytes) in seed {
         posix.write_file(path, bytes);
     }
@@ -989,7 +989,6 @@ fn run_io_capture(
     if let Err(e) = temen_run::nim_noc_run(
         m.clone(),
         &posix,
-        std::sync::Arc::new(make),
         &argv,
         &temen_run::ExecGrants::default(),
         backend,
@@ -2266,12 +2265,11 @@ fn run_on_edge(
     engine: temen_run::Backend,
 ) -> Result<Ran, String> {
     let Edge::Caps = edge else {
-        let (posix, make) = temen_posix::cap(0, 0, stdin.to_vec());
+        let posix = temen_posix::Posix::new_runtime(0, 0, stdin.to_vec());
         let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
         let outcome = temen_run::nim_noc_run(
             m.clone(),
             &posix,
-            std::sync::Arc::new(make),
             &argv,
             &temen_run::ExecGrants::default(),
             engine,
@@ -2806,11 +2804,8 @@ fn nim_unmapping_a_file_gives_its_pages_back() {
 mod chibicc_mod;
 
 /// A command for [`temen_run::ExecGrants::commands`]: `m`, executable at `path`.
-fn command(path: &str, m: &temen_ir::Module) -> (temen_interp::PreparedModule, Vec<String>) {
-    (
-        temen_interp::PreparedModule::new(m.clone()),
-        vec![path.to_string()],
-    )
+fn command(path: &str, m: &temen_ir::Module) -> (std::sync::Arc<temen_ir::Module>, Vec<String>) {
+    (std::sync::Arc::new(m.clone()), vec![path.to_string()])
 }
 
 /// The POSIX build of `demos/shell` — the `/bin/sh` a nim program's `execShellCmd` execs (#1662) —
@@ -2855,8 +2850,8 @@ fn chibicc_child(name: &str, src: &str, flags: &[&str]) -> temen_ir::Module {
 /// The imports of `m` no no-C driver binds — asked of the binder itself
 /// ([`temen_run::nim_posix_imports`]) rather than of a second list of what it binds.
 fn posix_unbound(m: &temen_ir::Module) -> Vec<String> {
-    let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-    temen_run::nim_posix_imports(m, &posix, std::sync::Arc::new(make)).1
+    let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
+    temen_run::nim_posix_imports(m, &posix).1
 }
 
 /// A nim program linked through the POSIX runtime, checked to import only what a no-C driver binds:
@@ -2926,14 +2921,10 @@ fn nim_shells_out_through_the_posix_sh() {
     // which forks by unwinding the parent into the shadow arena its link declares (#1768).
     let sh = posix_sh();
     for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
-        let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-        let make: std::sync::Arc<
-            dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync,
-        > = std::sync::Arc::new(make);
+        let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
         let run = temen_run::nim_noc_run(
             parent.clone(),
             &posix,
-            make,
             &["parent".to_string()],
             &temen_run::ExecGrants {
                 commands: &[command("/bin/sh", &sh), command("bin/child", &child)],
@@ -2943,13 +2934,13 @@ fn nim_shells_out_through_the_posix_sh() {
             None,
             None,
         );
-        let crashed = temen_interp::last_twin_traps();
+        let crashed = temen_run::last_twin_traps();
         assert!(
             crashed.is_empty(),
             "{engine:?}: a command crashed:\n{}",
             crashed
                 .iter()
-                .map(|t| t.to_string())
+                .map(|(pid, t)| format!("pid {pid}: {t:?}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         );
@@ -3016,14 +3007,10 @@ fn a_nim_process_that_polls_its_child_sleeps() {
     );
     let sh = posix_sh();
     for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
-        let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-        let make: std::sync::Arc<
-            dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync,
-        > = std::sync::Arc::new(make);
+        let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
         let run = temen_run::nim_noc_run(
             parent.clone(),
             &posix,
-            make,
             &["parent".to_string()],
             &temen_run::ExecGrants {
                 commands: &[command("/bin/sh", &sh), command("bin/child", &child)],
@@ -3103,14 +3090,10 @@ fn an_execd_nim_programs_heap_grows_past_its_window() {
     );
     let sh = posix_sh();
     for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
-        let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-        let make: std::sync::Arc<
-            dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync,
-        > = std::sync::Arc::new(make);
+        let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
         let run = temen_run::nim_noc_run(
             parent.clone(),
             &posix,
-            make,
             &["parent".to_string()],
             &temen_run::ExecGrants {
                 commands: &[
@@ -3124,13 +3107,13 @@ fn an_execd_nim_programs_heap_grows_past_its_window() {
             None,
             None,
         );
-        let crashed = temen_interp::last_twin_traps();
+        let crashed = temen_run::last_twin_traps();
         assert!(
             crashed.is_empty(),
             "{engine:?}: a command crashed:\n{}",
             crashed
                 .iter()
-                .map(|t| t.to_string())
+                .map(|(pid, t)| format!("pid {pid}: {t:?}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         );
@@ -3177,14 +3160,10 @@ fn nim_reads_a_commands_output_through_execcmdex() {
     );
     let sh = posix_sh();
     for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
-        let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-        let make: std::sync::Arc<
-            dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync,
-        > = std::sync::Arc::new(make);
+        let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
         let run = temen_run::nim_noc_run(
             parent.clone(),
             &posix,
-            make,
             &["parent".to_string()],
             &temen_run::ExecGrants {
                 commands: &[command("/bin/sh", &sh), command("bin/child", &child)],
@@ -3249,14 +3228,10 @@ fn nim_forks_and_execs_a_nim_program() {
          \x20 write(stdout, \"parent:\" & $WEXITSTATUS(status))\n",
     );
     for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
-        let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-        let make: std::sync::Arc<
-            dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync,
-        > = std::sync::Arc::new(make);
+        let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
         let run = temen_run::nim_noc_run(
             parent.clone(),
             &posix,
-            make,
             &["parent".to_string()],
             &temen_run::ExecGrants {
                 commands: &[command("/bin/child", &child)],

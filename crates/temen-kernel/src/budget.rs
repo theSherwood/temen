@@ -1106,6 +1106,16 @@ impl HostBuffer {
         bytes
     }
 
+    /// Clone live bytes into a new [`HostBuffer`] charged to `payer` within every ceiling.
+    pub fn clone_within(&self, payer: Option<CapPool>) -> Option<HostBuffer> {
+        let mut out = HostBuffer::new(payer);
+        if out.push(self) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
     fn settle(&mut self) {
         if self.head > 0 && self.head >= self.bytes.len() - self.head {
             self.bytes.drain(..self.head);
@@ -1116,6 +1126,107 @@ impl HostBuffer {
             self.room.resize(self.bytes.capacity() as u64);
         }
     }
+}
+
+/// Process-wide atomic counter tracking shared OS resources (file descriptors, mappings, VA).
+#[derive(Debug, Default)]
+pub struct Pool(core::sync::atomic::AtomicU64);
+
+impl Pool {
+    /// A pool with zero units currently held.
+    pub const fn new() -> Pool {
+        Pool(core::sync::atomic::AtomicU64::new(0))
+    }
+
+    /// Take `n` units: returns `false` (taking nothing) if `check` and `used + n > size`.
+    pub fn take(&self, n: u64, size: u64, check: bool) -> bool {
+        n == 0
+            || self.update(|used| {
+                let now = used.saturating_add(n);
+                (!check || now <= size).then_some(now)
+            })
+    }
+
+    /// Return `n` units to the pool.
+    pub fn give(&self, n: u64) {
+        self.update(|used| Some(used.saturating_sub(n)));
+    }
+
+    /// Reconcile a tree's held count from `was` to `now` (e.g. snapshot restore).
+    pub fn settle(&self, was: u64, now: u64) {
+        self.update(|used| Some(used.saturating_add(now).saturating_sub(was)));
+    }
+
+    /// Current held count.
+    pub fn used(&self) -> u64 {
+        self.0.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    fn update(&self, f: impl Fn(u64) -> Option<u64>) -> bool {
+        use core::sync::atomic::Ordering;
+        let mut used = self.0.load(Ordering::Acquire);
+        loop {
+            let Some(now) = f(used) else {
+                return false;
+            };
+            match self
+                .0
+                .compare_exchange_weak(used, now, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(seen) => used = seen,
+            }
+        }
+    }
+}
+
+/// #2268 — OS mappings reserved for the host's own runtime below `vm.max_map_count`.
+const MAPS_HOST_RESERVE: u64 = 8192;
+/// #2268 — Linux's default `vm.max_map_count`, for a host that cannot read its own.
+const MAPS_LINUX_DEFAULT: u64 = 65530;
+/// #2268 — OS mappings held by one live vCPU thread (stack + guard + alt-sigstack + guard).
+pub const MAPS_PER_VCPU: u64 = 4;
+/// Offload pool thread count per domain.
+pub const OFFLOAD_POOL_THREADS: usize = 4;
+/// #2268 — OS mappings held by one domain (window runs + JIT arena + offload pool).
+pub const MAPS_PER_DOMAIN: u64 =
+    temen_ir::WINDOW_RUNS + 5 + OFFLOAD_POOL_THREADS as u64 * MAPS_PER_VCPU;
+
+/// #2268 — process-wide OS mapping pool ceiling (`vm.max_map_count - MAPS_HOST_RESERVE` on
+/// Linux/Android, `u64::MAX` elsewhere).
+pub fn maps_pool() -> u64 {
+    static POOL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *POOL.get_or_init(|| {
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            std::fs::read_to_string("/proc/sys/vm/max_map_count")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(MAPS_LINUX_DEFAULT)
+                .saturating_sub(MAPS_HOST_RESERVE)
+        } else {
+            u64::MAX
+        }
+    })
+}
+
+/// #2268 — single process-wide counter of OS mappings held across all active domains.
+pub static MAPS_IN_USE: Pool = Pool::new();
+
+/// Default root fuel grant when an embedder specifies none (`#2113`).
+pub const DEFAULT_FUEL: u64 = 1 << 40;
+/// Default root `mem` grant when an embedder specifies none (4 GiB, `#2113` / `#2268`).
+pub const DEFAULT_MEM: u64 = 4 << 30;
+/// Default root `channel` grant when an embedder specifies none (4 GiB, `#2113`).
+pub const DEFAULT_CHANNEL: u64 = 4 << 30;
+/// Default root `spawn` / task grant when an embedder specifies none (`#2113`).
+pub const DEFAULT_SPAWN: u64 = 256;
+
+/// Default parallel worker count: host parallelism clamped to `[1, 32]` (1 on wasm).
+pub fn pool_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 32)
 }
 
 impl core::ops::Deref for HostBuffer {

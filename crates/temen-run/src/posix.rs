@@ -8,6 +8,7 @@
 //! `__vm_host_call(__vm_cap_resolve("posix"), OP_*, a, b, c, d)`.
 
 use crate::HostCap;
+#[cfg(feature = "legacy-host")]
 pub use temen_posix::grant;
 use temen_posix::Posix;
 
@@ -36,13 +37,14 @@ fn posix_cap_inner(
     terminal: bool,
 ) -> (HostCap, Posix) {
     let posix = Posix::new_runtime(heap_base, heap_end, stdin);
-    let mut cap = HostCap::custom(temen_ir::cap_id::HOST_PROC, 0, move |_, _| {
-        panic!("posix_cap requires temen-runtime (Backend::Bytecode or Backend::Jit)")
-    });
-    cap.runtime_grant = Some(crate::runtime_bridge::RuntimeGrant::Posix {
-        posix: posix.clone(),
-        terminal,
-    });
+    let cap = HostCap::from_runtime(
+        temen_ir::cap_id::HOST_PROC,
+        0,
+        crate::runtime_bridge::RuntimeGrant::Posix {
+            posix: posix.clone(),
+            terminal,
+        },
+    );
     (cap, posix)
 }
 

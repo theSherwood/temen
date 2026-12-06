@@ -34,8 +34,9 @@ pub mod wait;
 mod loom_tests;
 
 pub use budget::{
-    BudgetId, BudgetSnapshot, BudgetTree, CapAlloc, CapPool, HostBuffer, HostCharge, LaneGuard,
-    Limits, TABLE_ENTRY,
+    maps_pool, pool_workers, BudgetId, BudgetSnapshot, BudgetTree, CapAlloc, CapPool, HostBuffer,
+    HostCharge, LaneGuard, Limits, Pool, DEFAULT_CHANNEL, DEFAULT_FUEL, DEFAULT_MEM, DEFAULT_SPAWN,
+    MAPS_IN_USE, MAPS_PER_DOMAIN, MAPS_PER_VCPU, OFFLOAD_POOL_THREADS, TABLE_ENTRY,
 };
 pub use domain::{
     pack_fiber_handle, unpack_fiber_handle, ContextMeta, Domain, DomainControl,
@@ -44,6 +45,7 @@ pub use domain::{
 };
 pub use mem::{BackedRun, GuestMem, HostMemCaps, PageProt, PageRun, SharedBacking, SliceGuestMem};
 pub use serve::{ServeQueue, SvcReply, SvcReplySlot, SvcRequest, SVC_QUEUE_CAP};
+pub use temen_ir::Value;
 pub use types::{
     Attestation, CallId, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, ContextState,
     DomainId, FuelCell, KernelOps, LifecycleHooks, MemSpaceId, ParkDecision, PollAction, PollFlags,

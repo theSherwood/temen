@@ -929,6 +929,35 @@ pub enum ValType {
     Cap,
 }
 
+/// A runtime value. Mirrors [`ValType`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Value {
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    /// A `v128` SIMD vector (§17/D58): 16 raw little-endian bytes. Lane interpretation is
+    /// per-op, never per-value — so the value carries only the bytes.
+    V128([u8; 16]),
+    /// An opaque 64-bit `ref` (GC.md §6 forward-compat reservation). Operationally identical to
+    /// `I64` — a distinct variant only so type confusion is compile-caught; it carries raw bits.
+    Ref(u64),
+}
+
+/// A guest memory access event reported by memory-access hooks (`temen-opt` W3 instrumentation
+/// pass / `Instance::with_mem_hooks`). Carries raw pre-confinement addresses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemEvent {
+    Load { addr: u64, width: u32 },
+    Store { addr: u64, width: u32 },
+    AtomicLoad { addr: u64, width: u32 },
+    AtomicStore { addr: u64, width: u32 },
+    AtomicRmw { addr: u64, width: u32 },
+    AtomicCmpxchg { addr: u64, width: u32 },
+    Copy { dst: u64, src: u64, len: u64 },
+    Fill { dst: u64, len: u64 },
+}
+
 impl ValType {
     /// Stable text token (the text form is 1:1 with the binary, §3a).
     pub fn as_str(self) -> &'static str {

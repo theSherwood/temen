@@ -1024,6 +1024,7 @@ fn host_fs_impl(root: PathBuf, crashy: bool) -> HostCap {
 
 /// Legacy `temen-interp::Host` `CapState` adapter over a [`MemFsHandle`] (removed in Stage 3c-B3
 /// when `temen-run` drops `temen-interp`).
+#[cfg(feature = "legacy-host")]
 pub fn mem_fs_cap_state(fs: &MemFsHandle) -> temen_interp::CapState {
     let (c, r) = (fs.clone(), fs.clone());
     temen_interp::CapState::Captured {
@@ -1036,6 +1037,7 @@ pub fn mem_fs_cap_state(fs: &MemFsHandle) -> temen_interp::CapState {
 }
 
 /// Legacy `temen-interp::HostProc` factory over a shared [`MemFsHandle`] (removed in Stage 3c-B3).
+#[cfg(feature = "legacy-host")]
 pub fn mem_fs_shared_factory(
     files: Vec<(String, Vec<u8>)>,
     dirs: Vec<String>,
@@ -1057,6 +1059,7 @@ pub fn mem_fs_shared_factory(
 }
 
 /// Legacy `temen-interp::HostProc` seeded shared store (removed in Stage 3c-B3).
+#[cfg(feature = "legacy-host")]
 pub fn mem_fs_seeded_shared(
     files: Vec<(String, Vec<u8>)>,
     dirs: Vec<String>,
@@ -1066,6 +1069,7 @@ pub fn mem_fs_seeded_shared(
 }
 
 /// Legacy `temen-interp::Host` `vm_fs` grant helper (removed in Stage 3c-B3).
+#[cfg(feature = "legacy-host")]
 pub fn grant_vm_fs(host: &mut temen_interp::Host, seed: Option<&FsSeed>) -> i32 {
     let fs = match seed {
         Some((files, dirs)) => MemFsHandle::seeded(files, dirs),
@@ -1094,15 +1098,45 @@ pub fn grant_vm_fs(host: &mut temen_interp::Host, seed: Option<&FsSeed>) -> i32 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use temen_interp::{cap_id, Host, WindowMem};
+    use temen_ir::cap_id;
+
+    struct Host(Vec<Arc<dyn CapHandler>>);
+
+    impl Host {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+
+        fn grant_cap(&mut self, cap: &HostCap) -> i32 {
+            let Some(crate::runtime_bridge::RuntimeGrant::CapHandler { ref make, .. }) =
+                cap.runtime_grant
+            else {
+                panic!("fs test expected RuntimeGrant::CapHandler");
+            };
+            let h = self.0.len() as i32;
+            self.0.push(make());
+            h
+        }
+    }
 
     /// Drive fs op `op` on handle `h` over a fresh view of `win`, as a guest's `__vm_host_call`
     /// does. `win` persists between calls, so the paths put there stay put.
     fn call(host: &mut Host, h: i32, win: &mut [u8], op: u32, args: &[i64]) -> i64 {
-        let n = win.len();
-        let mut wm = WindowMem::new(win, n as u64);
-        host.cap_call(cap_id::HOST_PROC, op, h, args, 1, Some(&mut wm))
-            .unwrap()[0]
+        let mem = temen_kernel::SliceGuestMem::from_vec(win.to_vec());
+        let out = match host.0[h as usize].call(
+            DomainId(0),
+            ContextId(0),
+            h,
+            cap_id::HOST_PROC,
+            op,
+            args,
+            Some(&mem),
+        ) {
+            CapOutcome::Ready(v) => v[0],
+            other => panic!("unexpected fs CapOutcome: {other:?}"),
+        };
+        win.copy_from_slice(&mem.to_vec());
+        out
     }
 
     /// Put `s` in `win` at `at`: the `(ptr, len)` a guest passes for a path or a buffer.
@@ -1116,14 +1150,14 @@ mod tests {
     /// on the interpreter crate); this locks the pin to the real constant.
     #[test]
     fn host_proc_type_id_matches() {
-        assert_eq!(temen_interp::cap_id::HOST_PROC, 13);
+        assert_eq!(cap_id::HOST_PROC, 13);
     }
 
     /// `temen-llvm` pins `SharedRegion`'s interface id numerically (`SHARED_REGION_TYPE_ID`, for the
     /// `__vm_region_call` the zero-copy bridge lowers to); this locks that pin to the real constant.
     #[test]
     fn shared_region_type_id_matches() {
-        assert_eq!(temen_interp::cap_id::SHARED_REGION, 4);
+        assert_eq!(cap_id::SHARED_REGION, 4);
     }
 
     /// `temen-llvm` pins `Instantiator`'s interface id numerically (`INSTANTIATOR_TYPE_ID`, for the
@@ -1131,7 +1165,7 @@ mod tests {
     /// pin to the real constant.
     #[test]
     fn instantiator_type_id_matches() {
-        assert_eq!(temen_interp::cap_id::INSTANTIATOR, 6);
+        assert_eq!(cap_id::INSTANTIATOR, 6);
     }
 
     /// `temen-llvm` pins `ModuleLoader`'s interface id numerically (`MODULE_LOADER_TYPE_ID`, for the
@@ -1139,7 +1173,7 @@ mod tests {
     /// the real constant.
     #[test]
     fn module_loader_type_id_matches() {
-        assert_eq!(temen_interp::cap_id::MODULE_LOADER, 7);
+        assert_eq!(cap_id::MODULE_LOADER, 7);
     }
 
     /// The §4b zero-copy op end to end at the capability boundary: `host_fs_mmap`'s `FS_MAP_REGION`
@@ -1326,7 +1360,7 @@ mod tests {
         let (mem_rc, mem_dir, mem_file, mem_name) = {
             let mut host = Host::new();
             let cap = mem_fs();
-            let h = (cap.grant)(&mut host, 0);
+            let h = host.grant_cap(&cap);
             let mut win = vec![0u8; 4096];
             walk(&mut host, h, &mut win)
         };
@@ -1338,7 +1372,7 @@ mod tests {
         let (host_rc, host_dir, host_file, host_name) = {
             let mut host = Host::new();
             let cap = host_fs(root.clone());
-            let h = (cap.grant)(&mut host, 0);
+            let h = host.grant_cap(&cap);
             let mut win = vec![0u8; 4096];
             walk(&mut host, h, &mut win)
         };
@@ -1389,31 +1423,12 @@ mod tests {
         // Mount the image and read a file back through the cap.
         let cap = mem_fs_from_archive(&img).expect("mount archive");
         let mut host = Host::new();
-        let h = (cap.grant)(&mut host, 0);
+        let h = host.grant_cap(&cap);
         let mut win = vec![0u8; 4096];
         win[..10].copy_from_slice(b"PG_VERSION");
-        let mut wm = WindowMem::new(&mut win, 4096);
-        let fd = host
-            .cap_call(
-                cap_id::HOST_PROC,
-                FS_OPEN,
-                h,
-                &[0, 10, O_READ, 0],
-                1,
-                Some(&mut wm),
-            )
-            .unwrap()[0];
+        let fd = call(&mut host, h, &mut win, FS_OPEN, &[0, 10, O_READ, 0]);
         assert!(fd >= 0, "open a file from the mounted image");
-        let n = host
-            .cap_call(
-                cap_id::HOST_PROC,
-                FS_READ,
-                h,
-                &[fd, 512, 8, 0],
-                1,
-                Some(&mut wm),
-            )
-            .unwrap()[0];
+        let n = call(&mut host, h, &mut win, FS_READ, &[fd, 512, 8, 0]);
         assert_eq!(n, 3);
         assert_eq!(&win[512..515], b"17\n", "file contents from the image");
     }
@@ -1434,7 +1449,7 @@ mod tests {
             vec!["sub/mappings".into()],
         );
         let mut host = Host::new();
-        let h = (cap.grant)(&mut host, 0);
+        let h = host.grant_cap(&cap);
         let mut win = vec![0u8; 4096];
 
         // Open the seeded file through a `./`-prefixed path — the raw key ("./sub/PG_VERSION") differs
@@ -1527,7 +1542,7 @@ mod tests {
         // Build "beta", "alpha", "gamma/x" (gamma implicit) on mem_fs; expect sorted [alpha,beta,gamma].
         let mut host = Host::new();
         let cap = mem_fs();
-        let h = (cap.grant)(&mut host, 0);
+        let h = host.grant_cap(&cap);
         let mut win = vec![0u8; 4096];
         for f in ["beta", "alpha", "gamma/x"] {
             win[100..100 + f.len()].copy_from_slice(f.as_bytes());
@@ -1642,7 +1657,7 @@ mod tests {
         let before = listing(&outside);
 
         let mut host = Host::new();
-        let h = (host_fs(root.clone()).grant)(&mut host, 0);
+        let h = host.grant_cap(&host_fs(root.clone()));
         let mut win = vec![0u8; 4096];
         let (sb, sl) = (2048, STATBUF_LEN as i64);
         for link in links {
@@ -1702,7 +1717,7 @@ mod tests {
         std::os::unix::fs::symlink("in/f", root.join("f")).unwrap();
 
         let mut host = Host::new();
-        let h = (host_fs(root.clone()).grant)(&mut host, 0);
+        let h = host.grant_cap(&host_fs(root.clone()));
         let mut win = vec![0u8; 4096];
         for path in ["in/f", "f"] {
             let (p, l) = put(&mut win, 0, path);
@@ -1803,7 +1818,7 @@ mod tests {
         });
 
         let mut host = Host::new();
-        let h = (host_fs(root.clone()).grant)(&mut host, 0);
+        let h = host.grant_cap(&host_fs(root.clone()));
         let mut win = vec![0u8; 4096];
         // An op on one path, with its other two arguments; and a rename.
         fn at(host: &mut Host, h: i32, win: &mut [u8], op: u32, path: &str, cd: [i64; 2]) -> i64 {
@@ -1982,12 +1997,12 @@ mod tests {
 
         let mut win = vec![0u8; 1 << 16];
         let mut host = Host::new();
-        let h = (mem_fs().grant)(&mut host, 0);
+        let h = host.grant_cap(&mem_fs());
         assert_eq!(script(&mut host, h, &mut win), expected, "mem_fs");
 
         let (base, root, _) = link_fixture("replace_parity");
         let mut host = Host::new();
-        let h = (host_fs(root.clone()).grant)(&mut host, 0);
+        let h = host.grant_cap(&host_fs(root.clone()));
         assert_eq!(script(&mut host, h, &mut win), expected, "host_fs");
         assert_eq!(temps(&root), Vec::<String>::new());
         assert_eq!(temps(&root.join("d")), Vec::<String>::new());
@@ -2103,7 +2118,7 @@ mod tests {
         let before = protection(&f);
 
         let mut host = Host::new();
-        let h = (host_fs(root.clone()).grant)(&mut host, 0);
+        let h = host.grant_cap(&host_fs(root.clone()));
         let mut win = vec![0u8; 1 << 16];
         assert_eq!(replace_with(&mut host, h, &mut win, "f", b"new"), 0);
         assert_eq!(std::fs::read(&f).unwrap(), b"new");
@@ -2118,7 +2133,7 @@ mod tests {
     fn replace_makes_a_missing_file_as_open_does() {
         let (base, root, _) = link_fixture("replace_make");
         let mut host = Host::new();
-        let h = (host_fs(root.clone()).grant)(&mut host, 0);
+        let h = host.grant_cap(&host_fs(root.clone()));
         let mut win = vec![0u8; 1 << 16];
         let (p, l) = put(&mut win, PATH, "opened");
         let fd = call(
@@ -2187,7 +2202,7 @@ mod tests {
     fn replace_refuses_what_it_may_not_replace() {
         let (base, root, _) = link_fixture("replace_refusals");
         let mut host = Host::new();
-        let h = (host_fs(root.clone()).grant)(&mut host, 0);
+        let h = host.grant_cap(&host_fs(root.clone()));
         let mut win = vec![0u8; 1 << 16];
 
         std::fs::write(root.join("a"), "linked").unwrap();
@@ -2236,7 +2251,7 @@ mod tests {
         let mut win = vec![0u8; 1 << 16];
         for (n, want) in ["old", "old", "new", "new"].into_iter().enumerate() {
             let mut host = Host::new();
-            let h = (mem_fs_crashy().grant)(&mut host, 0);
+            let h = host.grant_cap(&mem_fs_crashy());
             assert_eq!(replace_with(&mut host, h, &mut win, "f", b"old"), 0);
             assert_eq!(
                 call(&mut host, h, &mut win, FS_CRASH_ARM, &[n as i64, 0, 0, 0]),
@@ -2248,7 +2263,7 @@ mod tests {
 
             std::fs::write(&f, "old").unwrap();
             let mut host = Host::new();
-            let h = (host_fs_crashy(root.clone()).grant)(&mut host, 0);
+            let h = host.grant_cap(&host_fs_crashy(root.clone()));
             assert_eq!(
                 call(&mut host, h, &mut win, FS_CRASH_ARM, &[n as i64, 0, 0, 0]),
                 0
@@ -2265,7 +2280,7 @@ mod tests {
             }
             // A grant after the crash, as after a restart.
             let mut host = Host::new();
-            let h = (host_fs(root.clone()).grant)(&mut host, 0);
+            let h = host.grant_cap(&host_fs(root.clone()));
             assert_eq!(replace_with(&mut host, h, &mut win, "f", b"after"), 0);
             assert_eq!(std::fs::read_to_string(&f).unwrap(), "after");
             assert_eq!(temps(&root), Vec::<String>::new());
@@ -2295,7 +2310,7 @@ mod tests {
             })
         };
         let mut host = Host::new();
-        let h = (host_fs(root.clone()).grant)(&mut host, 0);
+        let h = host.grant_cap(&host_fs(root.clone()));
         let mut win = vec![0u8; 1 << 17];
         for i in 0..200 {
             let next = if i % 2 == 0 { &b } else { &a };
@@ -2331,7 +2346,7 @@ mod tests {
         }
         symlink(outside.join("secret"), root.join("abs")).unwrap();
         let mut host = Host::new();
-        let h = (host_fs(root.clone()).grant)(&mut host, 0);
+        let h = host.grant_cap(&host_fs(root.clone()));
         let mut win = vec![0u8; 1 << 16];
         for via in ["l", "chain", "sub/up"] {
             assert_eq!(replace_with(&mut host, h, &mut win, via, via.as_bytes()), 0);

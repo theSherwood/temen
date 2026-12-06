@@ -43,7 +43,7 @@ temen-wasm-jit = { path = "../crates/temen-wasm-jit" }
 temen-llvm = { path = "../crates/temen-llvm" }
 # The embedding runtime, for the mem-hooks overhead probe (`--bin hooks`): it measures the real
 # embedder path (`Instance::with_mem_hooks`) on all three backends, hooked vs pristine (HOOKS.md §5).
-temen-run = { path = "../crates/temen-run" }
+temen-run = { path = "../crates/temen-run", features = ["legacy-host"] }
 # Minimal Wasmtime: the Cranelift compiler + the runtime, nothing else (no component
 # model / gc / async), so we compare like-for-like (both lower core wasm via Cranelift).
 wasmtime = { version = "45", default-features = false, features = ["cranelift", "runtime", "std", "threads"] }

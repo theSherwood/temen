@@ -18,7 +18,7 @@ use crate::{Backend, HostCap, Instance, Limits, Outcome, RunConfig};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use temen_interp::Value;
+use temen_ir::Value;
 use temen_kernel::{CapOutcome, CapPool, ContextId, DomainId, GuestMem, HostBuffer};
 use temen_runtime::CapHandler;
 

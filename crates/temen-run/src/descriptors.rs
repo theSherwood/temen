@@ -6,8 +6,8 @@
 //! `-EMFILE`, as the OS itself would refuse it, before the host asks the OS for it.
 
 use std::sync::OnceLock;
-use temen_interp::Pool;
 use temen_ir::errno::EMFILE;
+use temen_kernel::Pool;
 
 /// What every run's guests hold of [`pool`] between them.
 static IN_USE: Pool = Pool::new();

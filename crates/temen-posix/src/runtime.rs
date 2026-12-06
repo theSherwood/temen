@@ -9,11 +9,11 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use temen_interp::{GuestMem as InterpGuestMem, Trap as InterpTrap};
 use temen_ir::cap_id;
 use temen_kernel::{
-    CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem as KernelGuestMem,
-    LifecycleHooks, Trap as KernelTrap, WaitIndex, WaitKey, WaitableId, WakeReason,
+    CapOutcome, CapPool, ContextExit, ContextId, DomainControl, DomainId,
+    GuestMem as KernelGuestMem, LifecycleHooks, Trap as KernelTrap, WaitIndex, WaitKey, WaitableId,
+    WakeReason,
 };
 use temen_runtime::{
     CapHandler, CapResult, CloneDomainPlan, Engine, ExecImageSource, ForkedTwin, GrantKind,
@@ -22,10 +22,11 @@ use temen_runtime::{
 
 use crate::{
     named_group, new_posix, px_vtable, read_guest_path, read_guest_words, rooted, Command,
-    CorePipeToken, Ctx, FdEntry, Posix, Proc, ProcEntry, ProcessFiles, Staged, Terminal, World,
-    EAGAIN, ECHILD, EFAULT, EINVAL, ENOMEM, OP_EXECVE, OP_FORK, OP_PSPAWN, OP_READ, OP_WAIT,
-    OP_WAIT4, OP_WAITPID, PID_MAX, PSPAWN_CHDIR, PSPAWN_CLOSE, PSPAWN_DUP2, PSPAWN_MAX_ACTIONS,
-    SIGCHLD, SIGKILL, SIGTTIN, SIG_DFL, SIG_IGN, UNMASKABLE, WCONTINUED, WNOHANG, WUNTRACED,
+    CorePipeToken, Ctx, ExecCmd, FdEntry, Posix, PosixMem, Proc, ProcEntry, ProcessFiles, Staged,
+    Terminal, World, EAGAIN, ECHILD, EFAULT, EINVAL, ENOMEM, OP_EXECVE, OP_FORK, OP_PSPAWN,
+    OP_READ, OP_WAIT, OP_WAIT4, OP_WAITPID, PID_MAX, PSPAWN_CHDIR, PSPAWN_CLOSE, PSPAWN_DUP2,
+    PSPAWN_MAX_ACTIONS, SIGCHLD, SIGKILL, SIGTTIN, SIG_DFL, SIG_IGN, UNMASKABLE, WCONTINUED,
+    WNOHANG, WUNTRACED,
 };
 
 /// Distinct namespace for `temen-posix`-owned `WaitableId`s (well below `temen-runtime`'s
@@ -34,47 +35,6 @@ static NEXT_POSIX_WAITABLE: AtomicU64 = AtomicU64::new(1u64 << 48);
 
 pub(crate) fn alloc_posix_waitable() -> WaitableId {
     WaitableId(NEXT_POSIX_WAITABLE.fetch_add(1, Ordering::Relaxed))
-}
-
-/// Zero-duplication adapter bridging `temen_kernel::GuestMem` into `temen_interp::GuestMem` so
-/// every [`Ctx`] syscall implementation serves both `temen-runtime` and legacy `temen-interp`
-/// through one code path (Invariant 15).
-struct KernelMemAdapter<'a>(&'a dyn KernelGuestMem);
-
-impl InterpGuestMem for KernelMemAdapter<'_> {
-    fn read_bytes(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-        let len_usize = usize::try_from(len).ok()?;
-        let end = ptr.checked_add(len)?;
-        if end > self.0.window_size() {
-            return None;
-        }
-        let mut buf = vec![0u8; len_usize];
-        self.0.read_bytes(ptr, &mut buf).ok()?;
-        Some(buf)
-    }
-
-    fn write_bytes(&mut self, ptr: u64, data: &[u8]) -> Option<()> {
-        self.0.write_bytes(ptr, data).ok()
-    }
-
-    fn window_size(&self) -> u64 {
-        self.0.reserved_size().max(self.0.window_size())
-    }
-}
-
-fn map_trap(t: InterpTrap) -> KernelTrap {
-    match t {
-        InterpTrap::Exit(c) => KernelTrap::Exit(c),
-        InterpTrap::CapFault => KernelTrap::CapFault,
-        InterpTrap::OutOfFuel => KernelTrap::OutOfFuel,
-        InterpTrap::MemoryFault | InterpTrap::Malformed => KernelTrap::MemoryFault,
-        InterpTrap::DivByZero => KernelTrap::DivByZero,
-        InterpTrap::IntOverflow => KernelTrap::IntOverflow,
-        InterpTrap::IndirectCallType => KernelTrap::IndirectCallType,
-        InterpTrap::StackOverflow => KernelTrap::StackOverflow,
-        InterpTrap::Unreachable => KernelTrap::Unreachable,
-        _ => KernelTrap::CapFault,
-    }
 }
 
 fn apply_exec_commit(
@@ -394,10 +354,10 @@ struct PreparedExec {
 
 fn staged_to_exec_source(staged: Staged, proc_: &mut Proc) -> Result<PreparedExec, Staged> {
     let source = match staged {
-        Staged::Image(temen_interp::ExecCmd::Granted(h)) => ExecImageSource::GrantedHandle(h),
-        Staged::Image(temen_interp::ExecCmd::Staged) => {
+        Staged::Image(ExecCmd::Granted(h)) => ExecImageSource::GrantedHandle(h),
+        Staged::Image(ExecCmd::Staged) => {
             let Some(bytes) = proc_.pending_exec_image.take() else {
-                return Err(Staged::Image(temen_interp::ExecCmd::Staged));
+                return Err(Staged::Image(ExecCmd::Staged));
             };
             ExecImageSource::EncodedBytes(bytes)
         }
@@ -453,9 +413,8 @@ impl CapHandler for PosixCapHandler {
             return CapResult::Kernel(CapOutcome::Trap(KernelTrap::CapFault));
         }
 
-        let mut adapter = mem.map(KernelMemAdapter);
-        let mem_dyn: Option<&mut dyn InterpGuestMem> =
-            adapter.as_mut().map(|a| a as &mut dyn InterpGuestMem);
+        let mut mem_ref = mem;
+        let mem_dyn: Option<&mut dyn PosixMem> = mem_ref.as_mut().map(|m| m as &mut dyn PosixMem);
 
         let (result, wakes) = {
             let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -578,12 +537,12 @@ impl CapHandler for PosixCapHandler {
                             })
                         }
                         Ok(val) => CapResult::Kernel(CapOutcome::Ready(vec![val])),
-                        Err(t) => CapResult::Kernel(CapOutcome::Trap(map_trap(t))),
+                        Err(t) => CapResult::Kernel(CapOutcome::Trap(t)),
                     }
                 }
                 _ => match st.dispatch_common(op, args, mem_dyn) {
                     Ok(v) => CapResult::Kernel(CapOutcome::Ready(vec![v])),
-                    Err(t) => CapResult::Kernel(CapOutcome::Trap(map_trap(t))),
+                    Err(t) => CapResult::Kernel(CapOutcome::Trap(t)),
                 },
             };
 
@@ -654,6 +613,11 @@ impl CapHandler for PosixCapHandler {
     fn host_procs_park(&self) -> temen_runtime::OpParks {
         temen_runtime::OpParks::Otherwise
     }
+
+    fn bind_pool(&self, pool: CapPool) -> Result<(), i64> {
+        Posix::bind_parts(&self.world, &self.proc_, &pool);
+        Ok(())
+    }
 }
 
 impl PosixCapHandler {
@@ -661,7 +625,7 @@ impl PosixCapHandler {
         &self,
         st: &mut Ctx<'_>,
         args: &[i64],
-        mem: Option<&mut dyn InterpGuestMem>,
+        mem: Option<&mut dyn PosixMem>,
     ) -> CapResult {
         let Some(mem) = mem else {
             return CapResult::Kernel(CapOutcome::Trap(KernelTrap::MemoryFault));
@@ -713,7 +677,7 @@ impl PosixCapHandler {
         &self,
         st: &mut Ctx<'_>,
         args: &[i64],
-        mem: &mut dyn InterpGuestMem,
+        mem: &mut dyn PosixMem,
     ) -> CapResult {
         if st.w.procs.len() >= PID_MAX {
             return CapResult::Kernel(CapOutcome::Ready(vec![EAGAIN]));
@@ -1021,18 +985,22 @@ impl CapHandler for NetCapHandler {
         args: &[i64],
         mem: Option<&dyn KernelGuestMem>,
     ) -> CapOutcome {
-        let mut adapter = mem.map(KernelMemAdapter);
-        let mem_arg: Option<&mut dyn InterpGuestMem> =
-            adapter.as_mut().map(|a| a as &mut dyn InterpGuestMem);
+        let mut mem_ref = mem;
+        let mem_arg: Option<&mut dyn PosixMem> = mem_ref.as_mut().map(|m| m as &mut dyn PosixMem);
         match crate::net_dispatch(&self.world, &self.root, op, args, mem_arg) {
             Ok(r) => CapOutcome::Ready(vec![r]),
-            Err(t) => CapOutcome::Trap(map_trap(t)),
+            Err(t) => CapOutcome::Trap(t),
         }
+    }
+
+    fn bind_pool(&self, pool: CapPool) -> Result<(), i64> {
+        Posix::bind_parts(&self.world, &self.root, &pool);
+        Ok(())
     }
 }
 
 /// Native `temen-runtime` [`CapHandler`] for the `net` capability over an existing [`Posix`]
-/// personality (POSIX.md §5a), sharing the same dispatch as [`crate::net_cap_factory`].
+/// personality (POSIX.md §5a).
 pub fn net_cap_handler(posix: &Posix) -> Arc<dyn CapHandler> {
     Arc::new(NetCapHandler {
         world: Arc::clone(&posix.world),

@@ -10,12 +10,18 @@ publish = false
 # the guest reaches the personality only through a masked, type-checked capability handle. Generalizes
 # the WASI shim from a WASI subset to the POSIX subset BusyBox/Bash link against.
 
+[features]
+default = []
+# Legacy `temen-interp::Host` compatibility shim (retired in Stage 3c-B4).
+# Zero production crates enable this feature.
+legacy-host = ["dep:temen-interp"]
+
 [dependencies]
 temen-ir = { path = "../temen-ir" }
 temen-kernel = { path = "../temen-kernel" }
 temen-runtime = { path = "../temen-runtime", default-features = false }
 temen-posix-abi = { path = "../temen-posix-abi" }
-temen-interp = { path = "../temen-interp" }
+temen-interp = { path = "../temen-interp", optional = true }
 # #763 — `execve` recognizes a runnable module's encoding (and reads its declared window) in a file.
 temen-encode = { path = "../temen-encode" }
 
@@ -27,4 +33,21 @@ temen-runtime = { path = "../temen-runtime" }
 # The JIT + its host bridge (`cap_thunk`), so every op runs on **both** backends — the HostFn
 # capability dispatches through the same `cap_dispatch_slots` the JIT's `cap.call` thunk calls.
 temen-jit = { path = "../temen-jit" }
-temen-run = { path = "../temen-run" }
+temen-run = { path = "../temen-run", features = ["legacy-host"] }
+temen-posix = { path = ".", features = ["legacy-host"] }
+
+[[test]]
+name = "fork_bind"
+required-features = ["legacy-host"]
+
+[[test]]
+name = "host_command"
+required-features = ["legacy-host"]
+
+[[test]]
+name = "leaf_tierup"
+required-features = ["legacy-host"]
+
+[[test]]
+name = "process_tree_footprint"
+required-features = ["legacy-host"]

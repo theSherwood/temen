@@ -15,26 +15,31 @@ asan = ["temen-jit/asan"]
 # consumer reaches the runtime (instantiate + powerbox + bytecode/Cranelift) through this one
 # umbrella crate. **Off by default** — the default build stays the dependency-free, auditable
 # pipeline core (see the comment above). Opt in with `--features run`.
-run = ["dep:temen-run", "dep:temen-runtime"]
+run = ["dep:temen-run", "temen-runtime/cranelift"]
+# Legacy `temen-interp` re-export & `temen-bench` binary (retired in Stage 3c-B4).
+legacy-interp = ["dep:temen-interp"]
 
 [dependencies]
 temen-ir.workspace = true
 temen-text.workspace = true
 temen-encode.workspace = true
 temen-verify.workspace = true
-temen-interp.workspace = true
-# Optional embedding runtimes, gated by the `run` feature (see [features]); keeps the default core
-# dependency-free. Also a dev-dependency below (the differential tests use it unconditionally).
+temen-kernel.workspace = true
+temen-runtime = { path = "../temen-runtime", default-features = false }
+temen-interp = { workspace = true, optional = true }
+# Optional embedding runtime, gated by the `run` feature (see [features]); keeps the default core
+# Cranelift-free. Also a dev-dependency below (the differential tests use it unconditionally).
 temen-run = { path = "../temen-run", optional = true }
-temen-runtime = { workspace = true, optional = true }
 
 [[bin]]
 name = "temen-bench"
 path = "src/bin/bench.rs"
+required-features = ["legacy-interp"]
 
 # The Cranelift JIT is pulled in only for the differential tests (§18), so it stays
 # out of the umbrella crate's normal build and the auditable dependency-free core.
 [dev-dependencies]
+temen-interp.workspace = true
 # `validator-mutants`: the validator's mutation test over irgen modules (`validator_mutants.rs`, #2799).
 temen-jit = { workspace = true, features = ["validator-mutants"] }
 temen-kernel.workspace = true
@@ -53,17 +58,17 @@ temen-wasm = { path = "../temen-wasm" }
 wat = "1"
 # The embedding runtime — its `cap_thunk` (JIT CapThunk → reference-Host bridge) is shared by
 # the C-frontend differential tests instead of a copy-pasted local one.
-temen-run = { path = "../temen-run" }
+temen-run = { path = "../temen-run", features = ["legacy-host"] }
 # The optimizer, for `setjmp_repro.rs`: a checkpoint's liveness must survive optimization (#2877).
 temen-opt.workspace = true
 # The freeze/thaw transform, for the cross-backend durable differential (`durable_jit.rs`).
 temen-durable = { path = "../temen-durable" }
 # The §12 snapshot artifact codec, exercised across backends by `durable_jit.rs`.
-temen-snapshot = { path = "../temen-snapshot" }
+temen-snapshot = { path = "../temen-snapshot", features = ["interp"] }
 # The POSIX personality (libc as host caps): its `resolve`/`grant`/`Posix` drive the C-frontend
 # ↔ personality integration test (`c_posix.rs`) — real compiled C linking libc calls to the
 # HostFn personality through §7 named imports.
-temen-posix = { path = "../temen-posix" }
+temen-posix = { path = "../temen-posix", features = ["legacy-host"] }
 # For the JIT-side `mprotect`-backed Memory-capability test harness (real page protection on
 # the guest window, mirroring the interpreter's page-protection model). Unix-only test.
 libc = "0.2"

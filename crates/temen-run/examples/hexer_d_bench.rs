@@ -27,7 +27,6 @@
 //! - *instructions*: callgrind over a whole process with `<runs>` 2 minus one with 1 is one run's
 //!   count. `HEXER_RESERVED_LOG2=33` gives each window an 8 GiB reservation, which valgrind can map.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 fn main() {
@@ -59,8 +58,7 @@ fn main() {
         .filter(|n| n.ends_with(".x.nif"))
         .collect();
     files.sort();
-    let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-    let make = Arc::new(make);
+    let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
     let mut argv = vec!["shoggoth".to_string(), "d".into(), "--outdir:out".into()];
     for f in &files {
         let b = std::fs::read(format!("{dir}/{f}")).expect("read an .x.nif");
@@ -93,7 +91,6 @@ fn main() {
         temen_run::nim_noc_run(
             module.clone(),
             &posix,
-            make.clone(),
             &argv,
             &temen_run::ExecGrants::default(),
             engine,

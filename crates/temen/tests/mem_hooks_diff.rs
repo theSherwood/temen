@@ -9,7 +9,6 @@
 //! faulting access (hooks fire pre-access, pre-confinement-check).
 
 use std::sync::{Arc, Mutex};
-use temen_interp::Trap;
 use temen_run::{instantiate, Backend, MemEvent, MemHookFn, RunConfig};
 use temen_text::parse_module;
 
@@ -192,7 +191,7 @@ fn a_hook_veto_aborts_the_run_identically_everywhere() {
                 Box::new(move |ev| {
                     let mut seen = sink.lock().unwrap();
                     if seen.len() == 2 {
-                        return Err(Trap::CapFault);
+                        return Err(temen_run::MemHookTrap::CapFault);
                     }
                     seen.push(ev);
                     Ok(())
