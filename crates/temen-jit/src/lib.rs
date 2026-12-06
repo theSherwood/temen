@@ -1091,6 +1091,7 @@ mod leaf {
     pub struct CompiledModule {
         compiled: Arc<CompiledKernelModule>,
         entry: FuncIdx,
+        n_params: usize,
         mem_size_log2: Option<u8>,
         reserved_log2: u8,
         initial_data: Vec<KernelInitialData>,
@@ -1108,9 +1109,10 @@ mod leaf {
             reserved_log2: u8,
         ) -> Result<Self, JitError> {
             supported(m)?;
-            if (func as usize) >= m.funcs.len() {
+            let Some(entry_fn) = m.funcs.get(func as usize) else {
                 return Err(JitError::Malformed);
-            }
+            };
+            let n_params = entry_fn.params.len();
             let compiled = Arc::new(
                 compile_kernel_module_opts(m, BoundMode::DynamicVmCtx, false, None)
                     .map_err(map_compile_err)?,
@@ -1128,6 +1130,7 @@ mod leaf {
             Ok(Self {
                 compiled,
                 entry: func,
+                n_params,
                 mem_size_log2,
                 reserved_log2,
                 initial_data,
@@ -1168,6 +1171,9 @@ mod leaf {
             init_mem: Option<&[u8]>,
             snapshot_cap: Option<usize>,
         ) -> Result<(JitOutcome, Vec<u8>), JitError> {
+            if args.len() < self.n_params {
+                return Err(JitError::Malformed);
+            }
             self.last_trap_bt.clear();
             self.last_trap_fiber = None;
             self.parked_backtraces.clear();
@@ -1207,7 +1213,7 @@ mod leaf {
             );
             let res = self.compiled.run_entry(
                 self.entry,
-                args,
+                &args[..self.n_params],
                 &mem,
                 &poll,
                 &mut fuel,
