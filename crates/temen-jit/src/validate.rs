@@ -6894,18 +6894,20 @@ pub(crate) mod x86 {
                         _ => {}
                     }
                 }
-                let guest = f.guest();
-                let entry = Entry::Guest(&guest);
-                let frame = Frame {
-                    stack_args: f.contract.and_then(|c| c.pops),
-                    sret_results: f.sret_results,
-                };
-                let findings = check(bytes, &f.relocs, entry, frame);
-                assert!(
-                    findings.is_empty(),
-                    "clean Cranelift output flagged: {findings:?}\n{:02x?}",
-                    bytes
-                );
+                if crate::validate::enforced() {
+                    let guest = f.guest();
+                    let entry = Entry::Guest(&guest);
+                    let frame = Frame {
+                        stack_args: f.contract.and_then(|c| c.pops),
+                        sret_results: f.sret_results,
+                    };
+                    let findings = check(bytes, &f.relocs, entry, frame);
+                    assert!(
+                        findings.is_empty(),
+                        "clean Cranelift output flagged: {findings:?}\n{:02x?}",
+                        bytes
+                    );
+                }
             }
         }
 

@@ -24600,6 +24600,13 @@ impl Completions {
     pub fn minted(&self) -> u64 {
         self.mx.lock_unpoisoned().minted
     }
+
+    /// Record `n` offloaded completions minted by `temen-runtime` (`#3235`).
+    pub fn note_minted(&self, n: u64) {
+        if n > 0 {
+            self.mx.lock_unpoisoned().minted += n;
+        }
+    }
 }
 
 /// An **embedder-registered host-capability handler** (iface [`cap_id::HOST_PROC`]): given the `op`,

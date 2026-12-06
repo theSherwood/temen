@@ -3220,10 +3220,13 @@ fn build_init_pages(
     let page = temen_interp::host_page_size() as u64;
     let codec_page = temen_interp::DURABLE_SNAPSHOT_PAGE;
     let step = (page / codec_page).max(1) as usize;
+    // Fail-closed coarsening when host page > 4 KiB codec page (e.g. macOS aarch64 16 KiB):
+    // strictest protection wins (`None` > `Ro` > `Rw`) so a restored `Ro` or `Unmapped` sub-page
+    // still faults on disallowed accesses.
     let merge_prot = |a: PageProt, b: PageProt| match (a, b) {
-        (PageProt::Rw, _) | (_, PageProt::Rw) => PageProt::Rw,
+        (PageProt::None, _) | (_, PageProt::None) => PageProt::None,
         (PageProt::Ro, _) | (_, PageProt::Ro) => PageProt::Ro,
-        (PageProt::None, PageProt::None) => PageProt::None,
+        (PageProt::Rw, PageProt::Rw) => PageProt::Rw,
     };
     let raw_dense = if init.is_seed() {
         Vec::new()
@@ -3233,7 +3236,7 @@ fn build_init_pages(
     let dense_prots: Vec<PageProt> = raw_dense
         .chunks(step)
         .map(|chunk| {
-            chunk.iter().fold(PageProt::None, |acc, &p| {
+            chunk.iter().fold(PageProt::Rw, |acc, &p| {
                 merge_prot(acc, captured_prot_to_kernel(p))
             })
         })
@@ -3249,8 +3252,8 @@ fn build_init_pages(
             let kp = captured_prot_to_kernel(p);
             let entry = by_host_page
                 .entry(host_off)
-                .or_insert((PageProt::None, None));
-            entry.0 = merge_prot(entry.0, kp);
+                .and_modify(|e| e.0 = merge_prot(e.0, kp))
+                .or_insert((kp, None));
             if let Some(sub) = bytes {
                 let buf = entry.1.get_or_insert_with(|| vec![0u8; page as usize]);
                 let end = (within + sub.len()).min(buf.len());
@@ -3291,7 +3294,27 @@ fn build_init_pages(
             .map(|(off, (prot, data))| (off, prot, data))
             .collect()
     };
-    let mut premap_regions = Vec::new();
+    let mut premap_regions: Vec<(u64, u64, u64, bool, Arc<temen_runtime::RuntimeSharedRegion>)> =
+        Vec::new();
+    let mut push_premap = |win_off: u64,
+                           reg_off: u64,
+                           len: u64,
+                           writable: bool,
+                           reg: Arc<temen_runtime::RuntimeSharedRegion>| {
+        if let Some(last) = premap_regions.last_mut() {
+            let same_reg = temen_runtime::SharedBacking::region_id(last.4.as_ref())
+                == temen_runtime::SharedBacking::region_id(reg.as_ref());
+            if same_reg
+                && last.3 == writable
+                && last.0.saturating_add(last.2) == win_off
+                && last.1.saturating_add(last.2) == reg_off
+            {
+                last.2 = last.2.saturating_add(len);
+                return;
+            }
+        }
+        premap_regions.push((win_off, reg_off, len, writable, reg));
+    };
     let mut region_for = |region: u32| -> Option<(u64, Arc<temen_runtime::RuntimeSharedRegion>)> {
         let len = host.region(region)?.size();
         let reg = region_map.get_or_bridge(host, region)?;
@@ -3306,7 +3329,7 @@ fn build_init_pages(
             } = p
             {
                 if let Some((_, reg)) = region_for(region) {
-                    premap_regions.push(((host_idx as u64) * page, off, page, writable, reg));
+                    push_premap((host_idx as u64) * page, off, page, writable, reg);
                 }
             }
         }
@@ -3321,14 +3344,14 @@ fn build_init_pages(
             } = p
             {
                 if let Some((_, reg)) = region_for(region) {
-                    premap_regions.push((win_off, off, page, writable, reg));
+                    push_premap(win_off, off, page, writable, reg);
                 }
             }
         }
     }
     if let Some((region, win_off)) = staged_premap {
         if let Some((len, reg)) = region_for(region) {
-            premap_regions.push((win_off, 0, len, true, reg));
+            push_premap(win_off, 0, len, true, reg);
         }
     }
     Some(temen_runtime::InitPages {
@@ -4401,10 +4424,20 @@ pub(crate) fn jit_cap_run_on_runtime(
             });
     }
 
+    let blocking_states: Vec<Arc<temen_runtime::BlockingState>> = cfg
+        .initial_grants
+        .iter()
+        .filter_map(|g| match &g.kind {
+            GrantKind::Blocking(st) => Some(Arc::clone(st)),
+            _ => None,
+        })
+        .collect();
     note_cutover();
     let out = runtime_run(engine, entry, args, cfg);
     drop(_freeze_guard);
     stolen_procs.restore_into(host);
+    let total_punts: u64 = blocking_states.iter().map(|st| st.punts()).sum();
+    host.completions().note_minted(total_punts);
     host.sync_slot_generations_and_retire(&out.powerbox.slot_generations, &out.powerbox.live_slots);
     let mut rt_region_backing: HashMap<u64, Arc<dyn temen_interp::SharedBacking>> = HashMap::new();
     for (&rt_id, &host_rid) in &rt_region_to_host_id {

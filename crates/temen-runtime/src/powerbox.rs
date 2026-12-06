@@ -4396,6 +4396,7 @@ fn dispatch_blocking(
         let job_bg = Arc::clone(&job);
         let waits_bg = Arc::clone(&world.waits);
         let runtime_bg = Arc::clone(&world.runtime);
+        state.note_punt();
         world.runtime.begin_offload();
         std::thread::spawn(move || {
             let res = st_bg.run_work(arg);

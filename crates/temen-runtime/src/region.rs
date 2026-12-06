@@ -5,7 +5,7 @@
 //! `BudgetTree` + `HostMemCaps` RAII refund-on-drop accounting (Invariant 3).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -310,6 +310,7 @@ pub struct BlockingState {
     pub rendezvous: Option<Arc<std::sync::Barrier>>,
     active: AtomicUsize,
     max_active: AtomicUsize,
+    punts: AtomicU64,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) pending: Mutex<HashMap<(DomainId, ContextId, i32), Arc<BlockingJob>>>,
 }
@@ -323,6 +324,7 @@ impl BlockingState {
             rendezvous: None,
             active: AtomicUsize::new(0),
             max_active: AtomicUsize::new(0),
+            punts: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
         })
     }
@@ -345,6 +347,7 @@ impl BlockingState {
             rendezvous: Some(barrier),
             active: AtomicUsize::new(0),
             max_active: AtomicUsize::new(0),
+            punts: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
         })
     }
@@ -352,6 +355,16 @@ impl BlockingState {
     /// Peak concurrent active workers observed on this capability.
     pub fn max_active(&self) -> usize {
         self.max_active.load(Ordering::Acquire)
+    }
+
+    /// Total offloaded blocking calls punted onto background workers.
+    pub fn punts(&self) -> u64 {
+        self.punts.load(Ordering::Acquire)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn note_punt(&self) {
+        self.punts.fetch_add(1, Ordering::Relaxed);
     }
 
     /// True when this capability can execute inline without offloading to a worker thread.
