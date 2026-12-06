@@ -417,7 +417,7 @@ fn powerbox(m: &temen_ir::Module) -> (Host, Vec<i32>) {
         h.grant_shared_region(1 << 16),
         temen_run::fs::mem_fs().install(&mut h, 0),
         temen_run::fs::grant_vm_fs(&mut h, None),
-        temen_posix::grant(&mut h, WINDOW as u64 / 2, WINDOW as u64, Vec::new()).0,
+        temen_run::posix::grant(&mut h, WINDOW as u64 / 2, WINDOW as u64, Vec::new()).0,
         temen_run::exec::scripted_exec(vec![temen_run::exec::ScriptedEntry {
             argv_prefix: vec!["echo".into()],
             stdout: b"hi\n".to_vec(),
