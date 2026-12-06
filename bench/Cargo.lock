@@ -1465,7 +1465,6 @@ dependencies = [
 name = "temen-exec"
 version = "0.0.0"
 dependencies = [
- "temen-interp",
  "temen-ir",
  "temen-kernel",
  "temen-runtime",
@@ -1484,7 +1483,6 @@ name = "temen-fs"
 version = "0.0.0"
 dependencies = [
  "temen-encode",
- "temen-interp",
  "temen-ir",
  "temen-kernel",
  "temen-runtime",

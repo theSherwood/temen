@@ -79,9 +79,3 @@ fn lua_all_jit() {
 fn lua_all_bytecode() {
     check(Backend::Bytecode);
 }
-
-#[test]
-#[ignore = "the whole suite on the tree-walker is long; scheduled/manual full-depth gate"]
-fn lua_all_tree_walker() {
-    check(Backend::TreeWalk);
-}

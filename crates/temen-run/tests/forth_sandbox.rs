@@ -18,7 +18,7 @@ use temen_run::{Backend, RunConfig};
 /// run bakes a `*const Mutex<Host>` cap ctx, and the spawn builds the child powerbox and binds its
 /// manifest through that ctx. Against the raw (`*mut Host`) hooks that path read the mutex header as
 /// a `Host` — a SIGSEGV.
-const TIERS: [Backend; 3] = [Backend::TreeWalk, Backend::Bytecode, Backend::Jit];
+const TIERS: [Backend; 2] = [Backend::Bytecode, Backend::Jit];
 
 fn kernel() -> temen_ir::Module {
     let m = temen_text::parse_module(include_str!("../demos/forth/forth.temt"))

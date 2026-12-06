@@ -46,11 +46,6 @@ fn check_mem_fs(backend: Backend) {
 }
 
 #[test]
-fn fs_probe_mem_fs_tree_walker() {
-    check_mem_fs(Backend::TreeWalk);
-}
-
-#[test]
 fn fs_probe_mem_fs_bytecode() {
     check_mem_fs(Backend::Bytecode);
 }
@@ -67,7 +62,7 @@ fn fs_probe_mem_fs_jit() {
 /// created-then-removed, leaving no `replace` temporary file behind.
 #[test]
 fn fs_probe_host_fs_all_backends() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let root =
             std::env::temp_dir().join(format!("temen-fs-probe-{}-{backend:?}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

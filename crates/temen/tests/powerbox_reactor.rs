@@ -46,7 +46,7 @@ fn counter_module() -> temen_ir::Module {
 /// On a single backend, state persists across `call_export` — the accumulator grows.
 #[test]
 fn state_persists_across_calls_on_each_backend() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let instance = instantiate(counter_module()).expect("instantiate");
         let mut session = instance
             .start(backend, &RunConfig::default())
@@ -122,7 +122,7 @@ fn sessions_are_independent() {
 fn unknown_export_fails_closed() {
     let instance = instantiate(counter_module()).expect("instantiate");
     let mut s = instance
-        .start(Backend::TreeWalk, &RunConfig::default())
+        .start(Backend::Bytecode, &RunConfig::default())
         .expect("start");
     assert!(s.call_export("nope", &[]).is_err());
 }

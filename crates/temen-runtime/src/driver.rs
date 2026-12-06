@@ -925,6 +925,8 @@ impl DomainWorld {
             runtime.has_deadline.store(has_deadline, Ordering::Relaxed);
         }
         let attestation = cfg.attestation;
+        let cap_pool = temen_kernel::CapPool::new(Arc::clone(&runtime.budgets), budget);
+        cfg.caps.bind_pool(cap_pool).map_err(|_| Trap::CapFault)?;
         let world = Self::new_in_runtime_inner(
             runtime,
             engine,

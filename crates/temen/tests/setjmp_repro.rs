@@ -849,14 +849,14 @@ block 0 () {
             .run(backend, &temen_run::RunConfig::default())
             .map(|r| r.outcome)
     };
-    let tree = routed(temen_run::Backend::TreeWalk);
+    let bytecode = routed(temen_run::Backend::Bytecode);
     assert!(
-        matches!(&tree, Ok(temen_run::Outcome::Returned(v)) if v == &[Value::I64(0)]),
-        "{tree:?}"
+        matches!(&bytecode, Ok(temen_run::Outcome::Returned(v)) if v == &[Value::I64(0)]),
+        "{bytecode:?}"
     );
     assert_eq!(
         routed(temen_run::Backend::Jit),
-        tree,
+        bytecode,
         "a routed JIT run folds"
     );
 }

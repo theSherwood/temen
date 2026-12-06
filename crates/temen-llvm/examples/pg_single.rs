@@ -23,7 +23,6 @@ fn main() {
             .to_vec(),
     };
     let backend = match args.get(4).map(String::as_str) {
-        Some("treewalk") => temen_run::Backend::TreeWalk,
         Some("jit") => temen_run::Backend::Jit,
         _ => temen_run::Backend::Bytecode,
     };

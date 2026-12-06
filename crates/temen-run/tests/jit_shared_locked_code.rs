@@ -50,13 +50,11 @@ fn jit_compiles(cfg: &RunConfig) -> u64 {
 
 #[test]
 fn a_program_over_the_locked_powerbox_compiles_once_for_the_runs_that_keep_its_cache() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode] {
-        assert_eq!(
-            run(backend, &RunConfig::default()),
-            Outcome::Returned(vec![Value::I64(42)]),
-            "{backend:?}"
-        );
-    }
+    assert_eq!(
+        run(Backend::Bytecode, &RunConfig::default()),
+        Outcome::Returned(vec![Value::I64(42)]),
+        "Bytecode"
+    );
     let cache = JitCodeCache::default();
     let cached = RunConfig {
         jit_code: Some(cache.clone()),

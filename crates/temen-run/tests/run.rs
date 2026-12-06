@@ -146,11 +146,7 @@ fn a_stdin_source_may_have_nothing_yet() {
          }\n",
     );
     let inst = temen_run::instantiate(m).expect("instantiate");
-    for backend in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let mut answers = vec![None, Some(b"ab".to_vec()), Some(Vec::new())].into_iter();
         let mut setup = |h: &mut temen_interp::Host| {
             let mut answers = std::mem::take(&mut answers);
@@ -826,11 +822,7 @@ fn unmapping_a_region_alias_keeps_the_regions_bytes_on_every_engine() {
          }\n",
     );
     let want = Outcome::Returned(vec![Value::I32(123 + (123 << 16))]);
-    for backend in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let run = temen_run::instantiate(m.clone())
             .expect("instantiate")
             .run(backend, &temen_run::RunConfig::default())

@@ -13,7 +13,7 @@
 use temen_interp::Value;
 use temen_run::{instantiate, Backend, Outcome, RunConfig};
 
-const ALL: [Backend; 3] = [Backend::TreeWalk, Backend::Bytecode, Backend::Jit];
+const ALL: [Backend; 2] = [Backend::Bytecode, Backend::Jit];
 
 /// Run `src` on `backend`: its results, or how it ended abnormally.
 fn run_on(src: &str, backend: Backend) -> Result<Vec<Value>, String> {

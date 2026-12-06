@@ -33,7 +33,7 @@ block 0 (v0: i64) {
 }
 "#;
 
-const ENGINES: [Backend; 3] = [Backend::TreeWalk, Backend::Bytecode, Backend::Jit];
+const ENGINES: [Backend; 2] = [Backend::Bytecode, Backend::Jit];
 
 /// The address space a window of the default reservation holds of the pool.
 const WINDOW: u64 = 1 << temen_ir::DEFAULT_RESERVED_LOG2;
@@ -64,20 +64,22 @@ fn hold(reserved: u64) -> Option<Host> {
     Some(h)
 }
 
-/// The detached spawn of [`CHILD`] on `backend` by a parent whose window reserves `2^PARENT_LOG2`
-/// bytes: the room left in the funding budget when the spawn is refused, else `-1`.
-fn spawn_detached(backend: Backend) -> i64 {
+/// The detached spawn of [`CHILD`] on `interp` (`true`) or `jit` (`false`) by a parent whose
+/// window reserves `2^PARENT_LOG2` bytes: the room left in the funding budget when the spawn is
+/// refused, else `-1`.
+fn spawn_detached(interp: bool) -> i64 {
     let (p, c) = (module(&parent_room_after_refusal(0, 0)), module(CHILD));
     let (mut host, h) = host(&c, 1 << 20);
-    match backend {
-        Backend::TreeWalk => match interp_on_reserved(&p, &mut host, h, PARENT_LOG2).as_deref() {
+    if interp {
+        match interp_on_reserved(&p, &mut host, h, PARENT_LOG2).as_deref() {
             Ok([Value::I64(x)]) => *x,
             r => panic!("the parent ends abnormally on the interpreter: {r:?}"),
-        },
-        _ => match jit_on_reserved(&p, &mut host, h, PARENT_LOG2) {
+        }
+    } else {
+        match jit_on_reserved(&p, &mut host, h, PARENT_LOG2) {
             JitOutcome::Returned(v) => v[0],
             o => panic!("the parent ends abnormally on the JIT: {o:?}"),
-        },
+        }
     }
 }
 
@@ -109,18 +111,18 @@ fn what_the_pool_cannot_hold_is_refused_at_its_admission_on_every_engine() {
             "{e:?} ends a run the pool cannot hold with ThreadFault: {ended}"
         );
     }
-    for e in [Backend::TreeWalk, Backend::Jit] {
+    for (label, interp) in [("interp", true), ("jit", false)] {
         assert_eq!(
-            spawn_detached(e),
+            spawn_detached(interp),
             1 << 20,
-            "{e:?} refuses a detached spawn the pool cannot hold, its budget charged nothing"
+            "{label} refuses a detached spawn the pool cannot hold, its budget charged nothing"
         );
     }
     drop(roots);
     for e in ENGINES {
         assert_eq!(run(&seven, e), Ok(vec![Value::I64(7)]), "{e:?} runs again");
     }
-    for e in [Backend::TreeWalk, Backend::Jit] {
-        assert_eq!(spawn_detached(e), -1, "{e:?} spawns again");
+    for (label, interp) in [("interp", true), ("jit", false)] {
+        assert_eq!(spawn_detached(interp), -1, "{label} spawns again");
     }
 }

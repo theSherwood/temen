@@ -107,7 +107,7 @@ block 0 () {
 
 #[test]
 fn module_bindings_share_one_instance() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let module = temen_text::parse_module(MODULE_SRC).expect("parse");
         // One provider, two fields: `set` is op 0, `get` is op 1 — one closure, one cell.
         let imports = Imports::new().provide_module(
@@ -227,7 +227,7 @@ block 0 () {
 
 #[test]
 fn resolve_capability_by_name_at_runtime() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let module = temen_text::parse_module(RESOLVE_SRC).expect("parse");
         let imports = Imports::new().provide("write", HostCap::stdout());
         let instance = instantiate_with_imports(module, imports).expect("instantiate");
@@ -334,7 +334,7 @@ block 0 () {
 
 #[test]
 fn label_a_handle_to_its_registered_name() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let module = temen_text::parse_module(LABEL_SRC).expect("parse");
         let imports = Imports::new().provide("write", HostCap::stdout());
         let instance = instantiate_with_imports(module, imports).expect("instantiate");

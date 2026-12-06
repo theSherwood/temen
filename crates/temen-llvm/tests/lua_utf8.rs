@@ -46,11 +46,6 @@ fn check(backend: Backend) {
 }
 
 #[test]
-fn lua_utf8_tree_walker() {
-    check(Backend::TreeWalk);
-}
-
-#[test]
 fn lua_utf8_bytecode() {
     check(Backend::Bytecode);
 }

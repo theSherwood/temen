@@ -2,67 +2,33 @@
 //!
 //! This crate holds the wasm-safe half of the filesystem capability (`crates/temen-run/src/fs.rs`
 //! §7): the op-code/`stat`-layout/path-vetting protocol both backends speak, and the deterministic
-//! **in-memory** backend (`mem_fs`) plus its shippable **data-image** format. It depends only on
-//! `temen-interp` (`HostProc`/`GuestMem`), so it builds for **wasm** — the browser cdylib mounts a
-//! data-image `mem_fs` with no real filesystem. `temen-run` keeps the real-filesystem `host_fs`
-//! backend (which pulls in the unix-only JIT/mmap machinery) and wraps these handlers in its
-//! `HostCap`; it re-exports this crate's protocol + `mem_fs*` so `temen_run::fs::*` is unchanged.
+//! **in-memory** backend (`MemFsHandle`) plus its shippable **data-image** format. It depends only
+//! on `temen-kernel`/`temen-runtime` (`CapHandler` / `GuestMem`), so it builds for **wasm** — the
+//! browser cdylib mounts a data-image `mem_fs` with no real filesystem. `temen-run` keeps the
+//! real-filesystem `host_fs` backend (which pulls in the unix-only JIT/mmap machinery) and wraps
+//! these handlers in its `HostCap`; it re-exports this crate's protocol + `mem_fs*` so
+//! `temen_run::fs::*` is unchanged.
 //!
-//! A store is a [`MemFsHandle`]: it mints the `HostProc` handlers granted over it and declares its
-//! own state ([`MemFsHandle::declare_state`], #1491), so every checkpoint, debugger rebuild and §12
-//! freeze carries the files a guest wrote. `temen-run` wraps it in its `HostCap`; the browser cdylib
-//! and the debug on-ramp grant it through [`grant_vm_fs`].
+//! A store is a [`MemFsHandle`]: it mints native [`CapHandler`]s over one shared store and
+//! captures/restores its own full state (`capture_state` / `restore_state`, `#1491`).
+
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
-use temen_interp::{
-    GuestMem, HostBuffer, HostCharge, HostProc, HostProcGrant, NodeRef, ProcHandler,
-};
 use temen_ir::errno::*;
-use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem as KernelGuestMem};
+use temen_kernel::{
+    CapOutcome, CapPool, ContextId, DomainId, GuestMem, HostBuffer, HostCharge, TABLE_ENTRY,
+};
 use temen_runtime::CapHandler;
 
-/// Internal guest-memory view shared by native `temen_kernel::GuestMem` and legacy
-/// `temen_interp::GuestMem` so the fs wire protocol has one implementation (Invariant 15).
-trait FsMem {
-    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>>;
-    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()>;
+fn read_slice(mem: &dyn GuestMem, ptr: u64, len: u64) -> Option<Vec<u8>> {
+    mem.read_vec(ptr, len).ok()
 }
 
-struct KernelFsMem<'a>(&'a dyn KernelGuestMem);
-
-impl FsMem for KernelFsMem<'_> {
-    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-        let mut buf = vec![0u8; len as usize];
-        self.0.read_bytes(ptr, &mut buf).ok()?;
-        Some(buf)
-    }
-    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
-        self.0.write_bytes(ptr, bytes).ok()
-    }
-}
-
-struct InterpFsMem<'a>(&'a mut dyn GuestMem);
-
-impl FsMem for InterpFsMem<'_> {
-    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-        self.0.read_bytes(ptr, len)
-    }
-    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
-        self.0.write_bytes(ptr, bytes)
-    }
-}
-
-struct InterpFsMemRef<'a>(&'a dyn GuestMem);
-
-impl FsMem for InterpFsMemRef<'_> {
-    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-        self.0.read_bytes(ptr, len)
-    }
-    fn write_slice(&mut self, _ptr: u64, _bytes: &[u8]) -> Option<()> {
-        None
-    }
+fn write_slice(mem: &dyn GuestMem, ptr: u64, bytes: &[u8]) -> Option<()> {
+    mem.write_bytes(ptr, bytes).ok()
 }
 
 pub const FS_OPEN: u32 = 0;
@@ -188,12 +154,16 @@ pub fn stat_bytes(
     b
 }
 
-fn read_path_mem(mem: Option<&dyn FsMem>, ptr: i64, len: i64) -> Result<String, i64> {
+/// Read a guest path (window `ptr`/`len`) as UTF-8. `-EFAULT` on an out-of-window range, `-EINVAL`
+/// on non-UTF-8 or an unreasonable length, `-EACCES` on a path that could name anything outside the
+/// granted root (absolute, `..`, or empty) — enforced by **both** backends so the protocol semantics
+/// are backend-independent (a differential runs identically on `mem_fs` and `host_fs`).
+pub fn read_path(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<String, i64> {
     let mem = mem.ok_or(EFAULT)?;
     if !(0..=4096).contains(&len) || ptr < 0 {
         return Err(EINVAL);
     }
-    let bytes = mem.read_slice(ptr as u64, len as u64).ok_or(EFAULT)?;
+    let bytes = read_slice(mem, ptr as u64, len as u64).ok_or(EFAULT)?;
     let path = String::from_utf8(bytes).map_err(|_| EINVAL)?;
     let p = Path::new(&path);
     if path.is_empty()
@@ -204,25 +174,6 @@ fn read_path_mem(mem: Option<&dyn FsMem>, ptr: i64, len: i64) -> Result<String, 
         return Err(EACCES);
     }
     Ok(path)
-}
-
-/// Read a guest path (window `ptr`/`len`) as UTF-8. `-EFAULT` on an out-of-window range, `-EINVAL`
-/// on non-UTF-8 or an unreasonable length, `-EACCES` on a path that could name anything outside the
-/// granted root (absolute, `..`, or empty) — enforced by **both** backends so the protocol semantics
-/// are backend-independent (a differential runs identically on `mem_fs` and `host_fs`).
-pub fn read_path(mem: Option<&dyn GuestMem>, ptr: i64, len: i64) -> Result<String, i64> {
-    let adapter = mem.map(InterpFsMemRef);
-    read_path_mem(adapter.as_ref().map(|a| a as &dyn FsMem), ptr, len)
-}
-
-/// Native `temen_kernel::GuestMem` counterpart of [`read_path`].
-pub fn read_path_kernel(
-    mem: Option<&dyn KernelGuestMem>,
-    ptr: i64,
-    len: i64,
-) -> Result<String, i64> {
-    let adapter = mem.map(KernelFsMem);
-    read_path_mem(adapter.as_ref().map(|a| a as &dyn FsMem), ptr, len)
 }
 
 /// Allocate a file descriptor, **reserving 0/1/2** (the POSIX stdin/stdout/stderr slots) so files
@@ -249,7 +200,7 @@ type FileData = Arc<Mutex<HostBuffer>>;
 
 /// #2306 — what one entry of a store's tables costs: each name, open descriptor, `opendir` snapshot
 /// entry and mapping a guest holds ([`MemFsState::tables`]).
-const ENTRY: u64 = temen_interp::TABLE_ENTRY;
+const ENTRY: u64 = TABLE_ENTRY;
 
 /// #2306 — what `names` cost the host as a table entry each ([`ENTRY`]).
 fn names_cost(names: &[String]) -> u64 {
@@ -260,8 +211,11 @@ fn names_cost(names: &[String]) -> u64 {
 /// range as large as the guest's window never costs the host more than this (#2306).
 pub const COPY_CHUNK: usize = 64 << 10;
 
-fn copy_to_guest_mem(
-    mem: &mut dyn FsMem,
+/// #2306 — write `len` bytes into the guest at `buf`, a [`COPY_CHUNK`] at a time, each piece zeroed
+/// and then filled by `fill(offset into the copy, piece)`: a copy as large as the guest's window
+/// never costs the host more than one piece. `false` at the first piece outside the window.
+pub fn copy_to_guest(
+    mem: &dyn GuestMem,
     buf: u64,
     len: u64,
     mut fill: impl FnMut(u64, &mut [u8]),
@@ -272,34 +226,12 @@ fn copy_to_guest_mem(
         let n = (len - at).min(COPY_CHUNK as u64) as usize;
         piece[..n].fill(0);
         fill(at, &mut piece[..n]);
-        if mem.write_slice(buf + at, &piece[..n]).is_none() {
+        if write_slice(mem, buf + at, &piece[..n]).is_none() {
             return false;
         }
         at += n as u64;
     }
     true
-}
-
-/// #2306 — write `len` bytes into the guest at `buf`, a [`COPY_CHUNK`] at a time, each piece zeroed
-/// and then filled by `fill(offset into the copy, piece)`: a copy as large as the guest's window
-/// never costs the host more than one piece. `false` at the first piece outside the window.
-pub fn copy_to_guest(
-    mem: &mut dyn GuestMem,
-    buf: u64,
-    len: u64,
-    fill: impl FnMut(u64, &mut [u8]),
-) -> bool {
-    copy_to_guest_mem(&mut InterpFsMem(mem), buf, len, fill)
-}
-
-/// Native `temen_kernel::GuestMem` counterpart of [`copy_to_guest`].
-pub fn copy_to_guest_kernel(
-    mem: &dyn KernelGuestMem,
-    buf: u64,
-    len: u64,
-    fill: impl FnMut(u64, &mut [u8]),
-) -> bool {
-    copy_to_guest_mem(&mut KernelFsMem(mem), buf, len, fill)
 }
 
 /// One open file: a shared byte buffer (kept alive independently of the name table, so a `remove`
@@ -361,8 +293,8 @@ impl MemMapping {
     /// Copy the whole mapping from the guest window back into its file, growing the file if the
     /// mapping reaches past its end: `false` when the file cannot grow to hold it (#2306). Nothing
     /// to copy without a window, or if the range can't be read.
-    fn write_back(&self, mem: Option<&dyn FsMem>) -> bool {
-        let Some(bytes) = mem.and_then(|m| m.read_slice(self.base, self.len)) else {
+    fn write_back(&self, mem: Option<&dyn GuestMem>) -> bool {
+        let Some(bytes) = mem.and_then(|m| read_slice(m, self.base, self.len)) else {
             return true;
         };
         let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -505,7 +437,7 @@ impl MemFsState {
 
     /// Charge `payer` for everything the store holds, past any ceiling, and for what it grows by
     /// from now on, if the store has no payer yet ([`MemFsHandle::bind`]).
-    fn bind(&mut self, payer: &NodeRef) {
+    fn bind(&mut self, payer: &CapPool) {
         if self.tables.payer().is_some() {
             return;
         }
@@ -518,13 +450,13 @@ impl MemFsState {
     /// #2318 — [`Self::bind`] for a store a thaw rebuilt from its artifact, past any ceiling but never
     /// past the process's pools ([`HostBuffer::rebind`]): `false` at the first part they have no room
     /// for. Its caller then drops the store, and each part hands back what it was charged.
-    fn rebind(&mut self, payer: &NodeRef) -> bool {
+    fn rebind(&mut self, payer: &CapPool) -> bool {
         self.bind_each(payer, HostCharge::rebind, HostBuffer::rebind)
     }
 
     /// #2428 — [`Self::rebind`] within every ceiling as well ([`HostBuffer::bind_within`]): for a
     /// copy a guest's own act makes, a fork twin's.
-    fn bind_within(&mut self, payer: &NodeRef) -> bool {
+    fn bind_within(&mut self, payer: &CapPool) -> bool {
         self.bind_each(payer, HostCharge::bind_within, HostBuffer::bind_within)
     }
 
@@ -532,9 +464,9 @@ impl MemFsState {
     /// part refused.
     fn bind_each(
         &mut self,
-        payer: &NodeRef,
-        table: fn(&mut HostCharge, &NodeRef) -> bool,
-        data: fn(&mut HostBuffer, &NodeRef) -> bool,
+        payer: &CapPool,
+        table: fn(&mut HostCharge, &CapPool) -> bool,
+        data: fn(&mut HostBuffer, &CapPool) -> bool,
     ) -> bool {
         table(&mut self.tables, payer)
             && self
@@ -775,22 +707,11 @@ impl MemFsState {
         Ok(st)
     }
 
-    fn handle(&mut self, op: u32, args: &[i64], mem: Option<&mut dyn GuestMem>) -> i64 {
-        let mut adapter = mem.map(InterpFsMem);
-        self.handle_mem(op, args, adapter.as_mut().map(|a| a as &mut dyn FsMem))
-    }
-
-    fn handle_kernel(&mut self, op: u32, args: &[i64], mem: Option<&dyn KernelGuestMem>) -> i64 {
-        let mut adapter = mem.map(KernelFsMem);
-        self.handle_mem(op, args, adapter.as_mut().map(|a| a as &mut dyn FsMem))
-    }
-
-    fn handle_mem(&mut self, op: u32, args: &[i64], mem: Option<&mut dyn FsMem>) -> i64 {
-        let mut mem = mem;
+    fn handle(&mut self, op: u32, args: &[i64], mem: Option<&dyn GuestMem>) -> i64 {
         let a = |i: usize| args.get(i).copied().unwrap_or(0);
         match op {
             FS_OPEN => {
-                let path = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let path = match read_path(mem, a(0), a(1)).map(|p| norm(&p)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
@@ -854,10 +775,10 @@ impl MemFsState {
                 let avail = data.len().saturating_sub(o.pos);
                 let n = avail.min(len as usize);
                 if n > 0 {
-                    let Some(m) = mem.as_deref_mut() else {
+                    let Some(m) = mem else {
                         return EFAULT;
                     };
-                    if m.write_slice(buf as u64, &data[o.pos..o.pos + n]).is_none() {
+                    if write_slice(m, buf as u64, &data[o.pos..o.pos + n]).is_none() {
                         return EFAULT;
                     }
                 }
@@ -879,8 +800,8 @@ impl MemFsState {
                 if buf < 0 || len < 0 {
                     return EINVAL;
                 }
-                let bytes = match mem.as_deref() {
-                    Some(m) => match m.read_slice(buf as u64, len as u64) {
+                let bytes = match mem {
+                    Some(m) => match read_slice(m, buf as u64, len as u64) {
                         Some(b) => b,
                         None => return EFAULT,
                     },
@@ -937,13 +858,13 @@ impl MemFsState {
                         .iter()
                         .filter(|m| Arc::ptr_eq(&m.data, &closed.data))
                     {
-                        map.write_back(mem.as_deref());
+                        map.write_back(mem);
                     }
                 }
                 0
             }
             FS_REMOVE => {
-                let path = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let path = match read_path(mem, a(0), a(1)).map(|p| norm(&p)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
@@ -954,11 +875,11 @@ impl MemFsState {
                 0
             }
             FS_RENAME => {
-                let from = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let from = match read_path(mem, a(0), a(1)).map(|p| norm(&p)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
-                let to = match read_path_mem(mem.as_deref(), a(2), a(3)).map(|p| norm(&p)) {
+                let to = match read_path(mem, a(2), a(3)).map(|p| norm(&p)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
@@ -1024,7 +945,7 @@ impl MemFsState {
                     return EBADF;
                 };
                 let data = o.data.clone();
-                let Some(m) = mem.as_deref_mut() else {
+                let Some(m) = mem else {
                     return EFAULT;
                 };
                 // #2306 — the mapping is an entry of the store's tables.
@@ -1034,7 +955,7 @@ impl MemFsState {
                 // Copy the file region into the guest buffer (zero-fill past EOF, like a file-backed
                 // mmap of a hole).
                 let d = data.lock().unwrap_or_else(|e| e.into_inner());
-                let copied = copy_to_guest_mem(m, buf as u64, len as u64, |at, piece| {
+                let copied = copy_to_guest(m, buf as u64, len as u64, |at, piece| {
                     let from =
                         usize::try_from(foff as u64 + at).map_or(d.len(), |f| f.min(d.len()));
                     let n = piece.len().min(d.len() - from);
@@ -1068,10 +989,10 @@ impl MemFsState {
                 let n = (len as u64).min(map.base + map.len - buf as u64) as usize;
                 let file_pos = map.file_off + (buf as u64 - map.base);
                 let data = map.data.clone(); // end the borrow of `self.maps` before `crash_barrier`
-                let Some(m) = mem.as_deref() else {
+                let Some(m) = mem else {
                     return EFAULT;
                 };
-                let Some(bytes) = m.read_slice(buf as u64, n as u64) else {
+                let Some(bytes) = read_slice(m, buf as u64, n as u64) else {
                     return EFAULT;
                 };
                 if self.crash_barrier() {
@@ -1096,14 +1017,14 @@ impl MemFsState {
                 };
                 let map = self.maps.remove(idx);
                 self.shrink_tables(ENTRY);
-                if !self.crash_frozen() && !map.write_back(mem.as_deref()) {
+                if !self.crash_frozen() && !map.write_back(mem) {
                     return ENOSPC;
                 }
                 0
             }
             FS_CRASH_ARM => arm_crash(self.crash.as_mut(), a(0)),
             FS_STAT => {
-                let key = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let key = match read_path(mem, a(0), a(1)).map(|p| norm(&p)) {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
@@ -1126,17 +1047,17 @@ impl MemFsState {
                 if a(2) < 0 || a(3) < STATBUF_LEN as i64 {
                     return EINVAL;
                 }
-                let Some(m) = mem.as_deref_mut() else {
+                let Some(m) = mem else {
                     return EFAULT;
                 };
-                if m.write_slice(a(2) as u64, &buf).is_some() {
+                if write_slice(m, a(2) as u64, &buf).is_some() {
                     0
                 } else {
                     EFAULT
                 }
             }
             FS_MKDIR => {
-                let key = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let key = match read_path(mem, a(0), a(1)).map(|p| norm(&p)) {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
@@ -1150,7 +1071,7 @@ impl MemFsState {
                 0
             }
             FS_RMDIR => {
-                let key = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let key = match read_path(mem, a(0), a(1)).map(|p| norm(&p)) {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
@@ -1170,7 +1091,7 @@ impl MemFsState {
                 0
             }
             FS_OPENDIR => {
-                let key = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let key = match read_path(mem, a(0), a(1)).map(|p| norm(&p)) {
                     Ok(k) => k,
                     Err(e) => return e,
                 };
@@ -1213,7 +1134,7 @@ impl MemFsState {
                 let Some(m) = mem else {
                     return EFAULT;
                 };
-                if m.write_slice(ptr as u64, name.as_bytes()).is_some() {
+                if write_slice(m, ptr as u64, name.as_bytes()).is_some() {
                     name.len() as i64
                 } else {
                     EFAULT
@@ -1228,7 +1149,7 @@ impl MemFsState {
                 0
             }
             FS_REPLACE => {
-                let path = match read_path_mem(mem.as_deref(), a(0), a(1)).map(|p| norm(&p)) {
+                let path = match read_path(mem, a(0), a(1)).map(|p| norm(&p)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
@@ -1236,10 +1157,7 @@ impl MemFsState {
                 if buf < 0 || len < 0 {
                     return EINVAL;
                 }
-                let Some(bytes) = mem
-                    .as_deref()
-                    .and_then(|m| m.read_slice(buf as u64, len as u64))
-                else {
+                let Some(bytes) = mem.and_then(|m| read_slice(m, buf as u64, len as u64)) else {
                     return EFAULT;
                 };
                 if self.crash_frozen() {
@@ -1297,12 +1215,10 @@ pub fn arm_crash(ctl: Option<&mut CrashCtl>, n: i64) -> i64 {
     0
 }
 
-/// A live handle onto a store mounted by [`mem_fs_seeded_shared`], letting the caller serialize the
-/// **current** filesystem back out — e.g. to persist a browser Postgres session across page reloads
-/// (snapshot the data dir, stash the image, reboot from it next visit). Cloneable; every clone observes
-/// the same live store. The guest that owns the mount runs single-threaded, so a snapshot taken while it
-/// is suspended (parked at a stdin read, between queries) is a quiescent, crash-consistent point-in-time
-/// image — exactly the state Postgres' startup recovery expects to replay.
+/// A live handle onto an in-memory filesystem store, letting the caller serialize the **current**
+/// filesystem back out — e.g. to persist a browser Postgres session across page reloads (snapshot
+/// the data dir, stash the image, reboot from it next visit). Cloneable; every clone observes the
+/// same live store.
 #[derive(Clone)]
 pub struct MemFsHandle(Arc<Mutex<MemFsState>>);
 
@@ -1329,19 +1245,16 @@ impl MemFsHandle {
         MemFsHandle(Arc::new(Mutex::new(st)))
     }
 
-    /// #2306 — make the domain whose node `payer` is pay for this store: for all it holds now, past
-    /// any ceiling (a seed, or what a restore rebuilt, is the grantee's from its grant on), and for
-    /// what its guests grow it by, refused past a ceiling with `-ENOSPC`. A store pays to the first
-    /// domain it is bound to: one shared between domains (a phase pipeline's, or a §14 child's
-    /// re-grant) is paid for by the domain it was granted to first. Every grant of a store binds it.
-    pub fn bind(&self, payer: &NodeRef) {
+    /// `#2306` — bind this store to `payer`: charge all existing bytes unconditionally (seeded or
+    /// restored state) and enforce `payer`'s `Budget.mem` ceiling on all future growth (`-ENOSPC`).
+    /// A store bills only the first domain it is bound to.
+    pub fn bind(&self, payer: &CapPool) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).bind(payer);
     }
 
-    /// #2428 — [`Self::bind`] for a store a guest's own act copies (a fork twin's, or a spawned
-    /// child's it was re-granted): what it holds is charged within every limit. `false` when there is
-    /// no room. Its caller then drops the store, and each part hands back what it was charged.
-    pub fn bind_within(&self, payer: &NodeRef) -> bool {
+    /// `#2428` — like [`Self::bind`], enforcing every `Budget.mem` ceiling on the existing contents
+    /// (for a copy created by a guest's `fork` / child spawn). Returns `false` when over ceiling.
+    pub fn bind_within(&self, payer: &CapPool) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1356,28 +1269,23 @@ impl MemFsHandle {
         )?))))
     }
 
-    /// A store a thaw rebuilds from a [`capture_state`](Self::capture_state), bound to the thawing
-    /// domain `payer`: what a thaw's registrar mints for a `vm_fs`/`fs` the artifact names. `None` on
-    /// bytes this version cannot fully read, or (#2318) when the process's pools have no room for what
-    /// it holds, which then stays charged to no one.
-    pub fn rebuild(bytes: &[u8], payer: &NodeRef) -> Option<MemFsHandle> {
+    /// A store rebuilt from a [`capture_state`](Self::capture_state) and bound to `payer`.
+    pub fn rebuild(bytes: &[u8], payer: &CapPool) -> Option<MemFsHandle> {
         let mut st = MemFsState::decode(bytes).ok()?;
         st.rebind(payer)
             .then(|| MemFsHandle(Arc::new(Mutex::new(st))))
     }
 
-    /// #1491 — the **whole** store as bytes: every file, directory, open descriptor (with its
-    /// cursor and mode), `opendir` handle and live mapping. Files that share a buffer — an open
-    /// descriptor and its path, two descriptors on one file, a removed file still held open — still
-    /// share one after a round trip. There is no partial form: a store that came back with its files
-    /// but not its cursors would look restored and read from the wrong offset (INVARIANTS #9c).
+    /// `#1491` — the **whole** store as bytes: every file, directory, open descriptor (with its
+    /// cursor and mode), `opendir` handle and live mapping. Files that share a buffer still share
+    /// one after a round trip.
     pub fn capture_state(&self) -> Vec<u8> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).encode()
     }
 
     /// Replace this live store's contents with a [`capture_state`](Self::capture_state), in place,
-    /// so every handler already granted over it sees the restored store. `Err` (and the store left
-    /// as it was) on bytes this version cannot fully read.
+    /// so every handler already granted over it sees the restored store. `Err` (leaving the store
+    /// unchanged) on bytes this version cannot fully read.
     pub fn restore_state(&self, bytes: &[u8]) -> Result<(), String> {
         let mut restored = MemFsState::decode(bytes)?;
         let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1388,22 +1296,12 @@ impl MemFsHandle {
         Ok(())
     }
 
-    /// A handler over this live store (the grant half: every handler minted here shares it).
-    pub fn handler(&self) -> HostProc {
-        let st = self.0.clone();
-        Box::new(
-            move |op: u32,
-                  args: &[i64],
-                  out: &mut [i64],
-                  mem: Option<&mut dyn GuestMem>,
-                  _minter: Option<&mut dyn temen_interp::RegionMinter>| {
-                let r = st
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .handle(op, args, mem);
-                temen_interp::put_results(out, &[r])
-            },
-        ) as HostProc
+    /// Dispatch a single fs wire op (`FS_*`) directly against this live store over `GuestMem`.
+    pub fn dispatch(&self, op: u32, args: &[i64], mem: Option<&dyn GuestMem>) -> i64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle(op, args, mem)
     }
 
     /// Native `temen-runtime` [`CapHandler`] over this live store (every handler minted here
@@ -1415,153 +1313,17 @@ impl MemFsHandle {
         })
     }
 
-    /// This store as the state of a capability over it (#1455's pair, #1699), so a checkpoint, a
-    /// moment, a cap tape and a §12 artifact all carry it, and an in-session rewind puts it back.
-    /// One definition of the store's state, read every way.
-    pub fn cap_state(&self) -> temen_interp::CapState {
-        let (c, r) = (self.clone(), self.clone());
-        temen_interp::CapState::Captured {
-            capture: Box::new(move || c.capture_state()),
-            restore: Box::new(move |b| {
-                // The bytes are this store's own capture, so a decode failure is a bug, not input.
-                let restored = r.restore_state(b);
-                debug_assert!(restored.is_ok(), "memfs state restore: {restored:?}");
-            }),
-        }
-    }
-
     /// The current filesystem as a `(files, dirs)` seed (see [`MemFsState::snapshot`]).
     pub fn seed(&self) -> FsSeed {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
     }
 
     /// The current filesystem serialized straight to a shippable [`encode_image`] blob — the bytes a
-    /// caller persists and later re-mounts via [`decode_image`] + [`mem_fs_seeded_shared`].
+    /// caller persists and later re-mounts via [`decode_image`] + [`MemFsHandle::seeded`].
     pub fn image(&self) -> Vec<u8> {
         let (files, dirs) = self.seed();
         encode_image(&files, &dirs)
     }
-}
-
-/// A seeded store's `HostProc` **and** its [`MemFsHandle`], so the mount can be snapshotted back out
-/// later (the persistent-session persistence path): one live store shared between the handler and the
-/// handle through an `Arc<Mutex<..>>`, locked per op (uncontended in the single-threaded browser).
-pub fn mem_fs_seeded_shared(
-    files: Vec<(String, Vec<u8>)>,
-    dirs: Vec<String>,
-) -> (HostProc, MemFsHandle) {
-    let (factory, handle) = mem_fs_shared_factory(files, dirs);
-    (factory().0, handle)
-}
-
-/// Like [`mem_fs_seeded_shared`] but returns a **reusable factory** granting the *same* live store to
-/// every domain it's called for, instead of a single `HostProc`. This is the **cross-domain shared
-/// memfs**: unlike a fresh [`MemFsHandle::seeded`] per grant (so two domains get isolated
-/// filesystems), every `HostProc` this yields closes over one shared
-/// `Arc<Mutex<MemFsState>>`, so a file one domain writes another domain reads — the file hand-off a
-/// multi-phase pipeline needs (NIM.md §3c, W4: phase N writes `x.nif`, phase N+1 reads it). The
-/// returned [`MemFsHandle`] observes the same store (snapshot/seed it host-side). Granting this to a
-/// spawned *child* (vs. a top-level domain) is a separate, security-shaped decision — what fs
-/// authority a child inherits — and lives in the spawn path, not here. Each mint carries the
-/// store's [`MemFsHandle::cap_state`] (#1699). The store has no payer until its embedder binds it to
-/// one ([`MemFsHandle::bind`], #2306).
-pub fn mem_fs_shared_factory(
-    files: Vec<(String, Vec<u8>)>,
-    dirs: Vec<String>,
-) -> (
-    impl Fn() -> (HostProc, temen_interp::CapState) + Send + Sync + 'static,
-    MemFsHandle,
-) {
-    let handle = MemFsHandle::seeded(&files, &dirs);
-    let factory = {
-        let handle = handle.clone();
-        move || (handle.handler(), handle.cap_state())
-    };
-    (factory, handle)
-}
-
-/// #1491 — grant a guest-private, read-write in-memory filesystem on the **`vm_fs`** seam: the
-/// chibicc `__vm_fs` builtin's `call.sym "vm_fs"`, one flat call with the fs op in `args[0]` and its
-/// arguments after. Seeded from `seed` when given (a launch's fs-image), else empty. Registers the
-/// name and declares the store's state, so every rebuild, rewind and freeze carries the files the
-/// guest wrote. Granted forkable ([`vm_fs_fork`]), so the guest can re-grant it to a §14 child. The
-/// one definition the browser Run path and the debug on-ramp both grant.
-pub fn grant_vm_fs(host: &mut temen_interp::Host, seed: Option<&FsSeed>) -> i32 {
-    let fs = match seed {
-        Some((files, dirs)) => MemFsHandle::seeded(files, dirs),
-        None => MemFsHandle::new(false),
-    };
-    fs.bind(&host.own_node());
-    let h = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(vm_fs_handler(&fs)), fs.cap_state())
-            .forkable(vm_fs_fork(&fs)),
-    );
-    host.register_cap_name("vm_fs", h);
-    h
-}
-
-/// The files and directories in the `vm_fs` store `host` granted ([`grant_vm_fs`]), as an
-/// [`encode_image`] blob: what the program has written so far, in the format a launch seeds from. An
-/// empty image when `host` grants no `vm_fs`. It reads the store through the capability's own state,
-/// so it needs no handle to the store and survives the store being re-granted.
-pub fn vm_fs_image(host: &temen_interp::Host) -> Vec<u8> {
-    host.capture_named_cap_state("vm_fs")
-        .and_then(|state| MemFsHandle::from_state(&state).ok())
-        .map_or_else(|| encode_image(&[], &[]), |fs| fs.image())
-}
-
-/// #1697 — [`grant_vm_fs`]'s thaw half: a [`temen_interp::NamedCapRegistrar`] that serves `vm_fs`,
-/// rebuilding the store from the state the artifact carries, and refuses every other name. An
-/// embedder that grants `vm_fs` gives its registrar this too (first, or as its fallback), so what it
-/// grants a fresh run it can also thaw.
-pub fn regrant_vm_fs(
-    name: &str,
-    state: &[u8],
-    payer: &NodeRef,
-) -> Option<temen_interp::NamedCapGrant> {
-    let fs = (name == "vm_fs")
-        .then(|| MemFsHandle::rebuild(state, payer))
-        .flatten()?;
-    Some(temen_interp::NamedCapGrant {
-        grant: HostProcGrant::new(ProcHandler::Sync(vm_fs_handler(&fs)), fs.cap_state())
-            .forkable(vm_fs_fork(&fs)),
-        process: None,
-    })
-}
-
-/// #1718 — the `vm_fs` seam's **fork factory** over `fs`: a §14 child the capability is re-granted
-/// to, or a `fork()` twin, gets a handler over the **same** store — the shared-store posture
-/// [`mem_fs_shared_factory`] gives a phase and the children it spawns. What [`grant_vm_fs`] grants
-/// the handle with, and what a thaw's registrar hands back beside [`vm_fs_handler`], so a thawed
-/// `vm_fs` is exactly as re-grantable as a fresh one.
-pub fn vm_fs_fork(fs: &MemFsHandle) -> temen_interp::HostProcFork {
-    let fs = fs.clone();
-    Arc::new(move |_pid| {
-        Some(temen_interp::ForkedProc::shared(
-            ProcHandler::Sync(vm_fs_handler(&fs)),
-            fs.cap_state(),
-        ))
-    })
-}
-
-/// The `vm_fs` seam's handler over `fs`: the fs op in `args[0]`, its arguments after. What
-/// [`grant_vm_fs`] grants, and what a thaw's registrar hands back for a `vm_fs` the artifact names
-/// (over [`MemFsHandle::from_state`] of the state it carries).
-pub fn vm_fs_handler(fs: &MemFsHandle) -> HostProc {
-    let mut inner = fs.handler();
-    Box::new(
-        move |_slot_op: u32,
-              args: &[i64],
-              out: &mut [i64],
-              mem: Option<&mut dyn GuestMem>,
-              minter: Option<&mut dyn temen_interp::RegionMinter>| {
-            let (op, rest) = args
-                .split_first()
-                .map(|(o, r)| (*o as u32, r))
-                .unwrap_or((0, &[][..]));
-            inner(op, rest, out, mem, minter)
-        },
-    )
 }
 
 struct MemFsCapHandler {
@@ -1578,7 +1340,7 @@ impl CapHandler for MemFsCapHandler {
         _type_id: u32,
         op: u32,
         args: &[i64],
-        mem: Option<&dyn KernelGuestMem>,
+        mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
         let (actual_op, actual_args) = if self.op_in_arg0 {
             args.split_first()
@@ -1587,16 +1349,24 @@ impl CapHandler for MemFsCapHandler {
         } else {
             (op, args)
         };
-        let r = self
-            .st
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .handle_kernel(actual_op, actual_args, mem);
+        let r =
+            self.st
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handle(actual_op, actual_args, mem);
         CapOutcome::Ready(vec![r])
     }
 
     fn reexec_on_replay(&self, _handle: i32, _type_id: u32, _op: u32) -> bool {
         true
+    }
+
+    fn bind_pool(&self, pool: CapPool) -> Result<(), i64> {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.tables.payer().is_none() && !st.bind_within(&pool) {
+            return Err(ENOMEM);
+        }
+        Ok(())
     }
 }
 
@@ -1728,19 +1498,12 @@ pub fn decode_image(bytes: &[u8]) -> Result<FsSeed, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use temen_kernel::{BudgetId, BudgetTree, Limits, SliceGuestMem};
 
-    /// A flat `GuestMem` over a `Vec<u8>` — enough to drive the fs ops (they only read paths / read
-    /// write-payloads / write read-results within `[0, len)`).
-    struct VecMem(Vec<u8>);
-    impl GuestMem for VecMem {
-        fn read_bytes(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-            let end = (ptr as usize).checked_add(len as usize)?;
-            self.0.get(ptr as usize..end).map(<[u8]>::to_vec)
-        }
-        fn write_bytes(&mut self, ptr: u64, data: &[u8]) -> Option<()> {
-            let end = (ptr as usize).checked_add(data.len())?;
-            self.0.get_mut(ptr as usize..end)?.copy_from_slice(data);
-            Some(())
+    fn call_cap(h: &Arc<dyn CapHandler>, op: u32, args: &[i64], mem: &SliceGuestMem) -> i64 {
+        match h.call(DomainId(0), ContextId(0), 0, 0, op, args, Some(mem)) {
+            CapOutcome::Ready(v) => v[0],
+            other => panic!("unexpected CapOutcome: {other:?}"),
         }
     }
 
@@ -1750,32 +1513,22 @@ mod tests {
     /// two descriptors sharing one file, a removed file still held open, a half-read `opendir`.
     #[test]
     fn a_captured_store_restores_its_descriptors_and_their_sharing() {
-        let call = |fs: &mut HostProc, op: u32, args: &[i64], mem: &mut VecMem| -> i64 {
-            {
-                let mut out = [0];
-                fs(op, args, &mut out, Some(mem), None).expect("host fn");
-                out[0]
-            }
-        };
         let a = MemFsHandle::seeded(&[("keep".into(), b"k".to_vec())], &["empty".into()]);
-        let mut fs = a.handler();
+        let fs = a.cap_handler();
         // Paths "a" at 0, "b" at 1 and "." at 2; payload "hello" at 16; reads land at 32.
-        let mut mem = VecMem(vec![0u8; 64]);
-        mem.0[..3].copy_from_slice(b"ab.");
-        mem.0[16..21].copy_from_slice(b"hello");
-        let rw = call(
-            &mut fs,
-            FS_OPEN,
-            &[0, 1, O_CREATE | O_READ | O_WRITE],
-            &mut mem,
-        );
-        assert_eq!(call(&mut fs, FS_WRITE, &[rw, 16, 5], &mut mem), 5);
-        assert_eq!(call(&mut fs, FS_SEEK, &[rw, 0, 1], &mut mem), 1);
-        let ro = call(&mut fs, FS_OPEN, &[0, 1, O_READ], &mut mem);
-        let wb = call(&mut fs, FS_OPEN, &[1, 1, O_CREATE | O_WRITE], &mut mem);
-        assert_eq!(call(&mut fs, FS_REMOVE, &[1, 1], &mut mem), 0);
-        let dh = call(&mut fs, FS_OPENDIR, &[2, 1], &mut mem);
-        assert!(call(&mut fs, FS_READDIR, &[dh, 40, 16], &mut mem) > 0);
+        let mem = SliceGuestMem::new(64);
+        mem.with_bytes_mut(|b| {
+            b[..3].copy_from_slice(b"ab.");
+            b[16..21].copy_from_slice(b"hello");
+        });
+        let rw = call_cap(&fs, FS_OPEN, &[0, 1, O_CREATE | O_READ | O_WRITE], &mem);
+        assert_eq!(call_cap(&fs, FS_WRITE, &[rw, 16, 5], &mem), 5);
+        assert_eq!(call_cap(&fs, FS_SEEK, &[rw, 0, 1], &mem), 1);
+        let ro = call_cap(&fs, FS_OPEN, &[0, 1, O_READ], &mem);
+        let wb = call_cap(&fs, FS_OPEN, &[1, 1, O_CREATE | O_WRITE], &mem);
+        assert_eq!(call_cap(&fs, FS_REMOVE, &[1, 1], &mem), 0);
+        let dh = call_cap(&fs, FS_OPENDIR, &[2, 1], &mem);
+        assert!(call_cap(&fs, FS_READDIR, &[dh, 40, 16], &mem) > 0);
 
         let bytes = a.capture_state();
         let b = MemFsHandle::from_state(&bytes).expect("a capture decodes");
@@ -1785,29 +1538,29 @@ mod tests {
             "recapturing a restored store is byte-identical"
         );
 
-        let after = |fs: &mut HostProc| {
-            let mut mem = VecMem(vec![0u8; 64]);
-            mem.0[16..17].copy_from_slice(b"!");
+        let after = |fs: &Arc<dyn CapHandler>| {
+            let mem = SliceGuestMem::new(64);
+            mem.with_bytes_mut(|buf| buf[16..17].copy_from_slice(b"!"));
             let mut out = vec![
-                call(fs, FS_READ, &[rw, 32, 8], &mut mem), // the cursor: "ello", not "hello"
-                call(fs, FS_WRITE, &[rw, 16, 1], &mut mem), // at the end: "hello!"
-                call(fs, FS_READ, &[ro, 48, 8], &mut mem), // the sharing: sees the "!"
-                call(fs, FS_WRITE, &[wb, 16, 1], &mut mem), // the removed file is still writable
-                call(fs, FS_READDIR, &[dh, 40, 16], &mut mem), // the rest of the listing
-                call(fs, FS_READDIR, &[dh, 40, 16], &mut mem),
+                call_cap(fs, FS_READ, &[rw, 32, 8], &mem), // the cursor: "ello", not "hello"
+                call_cap(fs, FS_WRITE, &[rw, 16, 1], &mem), // at the end: "hello!"
+                call_cap(fs, FS_READ, &[ro, 48, 8], &mem), // the sharing: sees the "!"
+                call_cap(fs, FS_WRITE, &[wb, 16, 1], &mem), // the removed file is still writable
+                call_cap(fs, FS_READDIR, &[dh, 40, 16], &mem), // the rest of the listing
+                call_cap(fs, FS_READDIR, &[dh, 40, 16], &mem),
             ];
-            out.extend(mem.0.iter().map(|&x| x as i64));
+            out.extend(mem.to_vec().into_iter().map(|x| x as i64));
             out
         };
-        let (mut fa, mut fb) = (a.handler(), b.handler());
-        let want = after(&mut fa);
+        let (fa, fb) = (a.cap_handler(), b.cap_handler());
+        let want = after(&fa);
         assert_eq!(
             &want[..3],
             &[4, 1, 6],
             "cursor at 1, then append, then the sharer reads all six"
         );
         assert_eq!(
-            after(&mut fb),
+            after(&fb),
             want,
             "the restored store answers exactly as the original"
         );
@@ -1823,38 +1576,34 @@ mod tests {
     /// the close still reaches the file at `munmap`.
     #[test]
     fn closing_a_file_copies_its_shared_mappings_back() {
-        let call = |fs: &mut HostProc, op: u32, args: &[i64], mem: &mut VecMem| -> i64 {
-            {
-                let mut out = [0];
-                fs(op, args, &mut out, Some(mem), None).expect("host fn");
-                out[0]
-            }
-        };
         let store = MemFsHandle::seeded(&[("f".into(), b"AAAA".to_vec())], &[]);
-        let mut fs = store.handler();
+        let fs = store.cap_handler();
         // Path "f" at 0; the mapping at 16.
-        let mut mem = VecMem(vec![0u8; 32]);
-        mem.0[0] = b'f';
-        let fd = call(&mut fs, FS_OPEN, &[0, 1, O_READ | O_WRITE], &mut mem);
-        assert_eq!(call(&mut fs, FS_MMAP, &[fd, 0, 4, 16], &mut mem), 0);
-        assert_eq!(&mem.0[16..20], b"AAAA", "the file is copied in");
-        mem.0[16..20].copy_from_slice(b"WXYZ");
+        let mem = SliceGuestMem::new(32);
+        mem.with_bytes_mut(|b| b[0] = b'f');
+        let fd = call_cap(&fs, FS_OPEN, &[0, 1, O_READ | O_WRITE], &mem);
+        assert_eq!(call_cap(&fs, FS_MMAP, &[fd, 0, 4, 16], &mem), 0);
+        mem.with_bytes(|b| assert_eq!(&b[16..20], b"AAAA", "the file is copied in"));
+        mem.with_bytes_mut(|b| b[16..20].copy_from_slice(b"WXYZ"));
         let file = |store: &MemFsHandle| store.seed().0[0].1.clone();
         assert_eq!(file(&store), b"AAAA", "not copied back before the close");
-        assert_eq!(call(&mut fs, FS_CLOSE, &[fd], &mut mem), 0);
+        assert_eq!(call_cap(&fs, FS_CLOSE, &[fd], &mem), 0);
         assert_eq!(file(&store), b"WXYZ", "copied back by the close");
-        mem.0[16] = b'!';
-        assert_eq!(call(&mut fs, FS_MUNMAP, &[16], &mut mem), 0);
+        mem.with_bytes_mut(|b| b[16] = b'!');
+        assert_eq!(call_cap(&fs, FS_MUNMAP, &[16], &mem), 0);
         assert_eq!(file(&store), b"!XYZ", "and again by the munmap");
     }
 
-    /// #2306 — a store bound to a host whose `channel` ceiling is `ceiling`, its handler, and the host.
-    fn bound(ceiling: i64) -> (MemFsHandle, HostProc, temen_interp::Host) {
-        let mut host = temen_interp::Host::new();
-        host.set_grant(-1, ceiling, -1, -1);
+    /// #2306 — a store bound to a `BudgetTree` whose `mem` ceiling is `ceiling`, its handler, and tree.
+    fn bound(ceiling: u64) -> (MemFsHandle, Arc<dyn CapHandler>, Arc<BudgetTree>) {
+        let tree = Arc::new(BudgetTree::new(Limits {
+            mem: ceiling,
+            ..Limits::default()
+        }));
+        let payer = CapPool::new(Arc::clone(&tree), BudgetId::ROOT);
         let store = MemFsHandle::new(false);
-        store.bind(&host.own_node());
-        (store.clone(), store.handler(), host)
+        store.bind(&payer);
+        (store.clone(), store.cap_handler(), tree)
     }
 
     /// #2306, #2335 — growth the payer has no room for is `-ENOSPC`, whichever op asks for it, and
@@ -1862,19 +1611,15 @@ mod tests {
     /// and abort the host. What the file and its entries hold is handed back as they go.
     #[test]
     fn growth_past_the_payers_ceiling_is_refused_with_enospc() {
-        let (_store, mut fs, host) = bound(1 << 20);
-        let mut mem = VecMem(vec![0u8; 8192]);
-        mem.0[0] = b'f';
-        let mut call = |op: u32, args: &[i64]| {
-            let mut out = [0];
-            fs(op, args, &mut out, Some(&mut mem), None).expect("op");
-            out[0]
-        };
+        let (_store, fs, tree) = bound(1 << 20);
+        let mem = SliceGuestMem::new(8192);
+        mem.with_bytes_mut(|b| b[0] = b'f');
+        let call = |op: u32, args: &[i64]| call_cap(&fs, op, args, &mem);
         let fd = call(FS_OPEN, &[0, 1, O_READ | O_WRITE | O_CREATE]);
         assert!(fd >= 0);
         assert_eq!(
-            host.channel_used(),
-            (2 * ENTRY + 1) as i64,
+            tree.used_mem(BudgetId::ROOT),
+            2 * ENTRY + 1,
             "its name and descriptor"
         );
         assert_eq!(call(FS_SEEK, &[fd, 0, 1 << 40]), 1 << 40);
@@ -1893,28 +1638,28 @@ mod tests {
         );
         assert_eq!(call(FS_MUNMAP, &[4096]), ENOSPC, "nor can its last flush");
         assert_eq!(
-            host.channel_used(),
-            (2 * ENTRY + 1 + 4096) as i64,
+            tree.used_mem(BudgetId::ROOT),
+            2 * ENTRY + 1 + 4096,
             "the file is as it was"
         );
         assert_eq!(call(FS_CLOSE, &[fd]), 0);
         assert_eq!(call(FS_REMOVE, &[0, 1]), 0);
-        assert_eq!(host.channel_used(), 0, "and gone, it holds nothing");
+        assert_eq!(
+            tree.used_mem(BudgetId::ROOT),
+            0,
+            "and gone, it holds nothing"
+        );
     }
 
     /// #2306 — every name, descriptor, listing and mapping is an entry the payer pays for, so their
     /// number is bounded too, and the store keeps what it charges equal to what it holds.
     #[test]
     fn the_stores_tables_are_charged_as_they_change() {
-        let (store, mut fs, host) = bound(64 * ENTRY as i64);
-        let mut mem = VecMem(vec![0u8; 4096]);
-        mem.0[..6].copy_from_slice(b"d/f000");
-        let mut call = |op: u32, args: &[i64], mem: &mut VecMem| {
-            let r = {
-                let mut out = [0];
-                fs(op, args, &mut out, Some(mem), None).expect("op");
-                out[0]
-            };
+        let (store, fs, tree) = bound(64 * ENTRY);
+        let mem = SliceGuestMem::new(4096);
+        mem.with_bytes_mut(|b| b[..6].copy_from_slice(b"d/f000"));
+        let call = |op: u32, args: &[i64], mem: &SliceGuestMem| {
+            let r = call_cap(&fs, op, args, mem);
             let st = store.0.lock().unwrap();
             assert_eq!(
                 st.tables.bytes(),
@@ -1923,12 +1668,12 @@ mod tests {
             );
             r
         };
-        assert_eq!(call(FS_MKDIR, &[0, 1], &mut mem), 0);
+        assert_eq!(call(FS_MKDIR, &[0, 1], &mem), 0);
         let mut made = 0;
         loop {
-            mem.0[3..6].copy_from_slice(format!("{made:03}").as_bytes());
-            match call(FS_OPEN, &[0, 6, O_WRITE | O_CREATE], &mut mem) {
-                fd if fd >= 0 => assert_eq!(call(FS_CLOSE, &[fd], &mut mem), 0),
+            mem.with_bytes_mut(|b| b[3..6].copy_from_slice(format!("{made:03}").as_bytes()));
+            match call(FS_OPEN, &[0, 6, O_WRITE | O_CREATE], &mem) {
+                fd if fd >= 0 => assert_eq!(call(FS_CLOSE, &[fd], &mem), 0),
                 e => {
                     assert_eq!(e, ENOSPC, "the store's entries run out of room");
                     break;
@@ -1938,32 +1683,28 @@ mod tests {
         }
         assert!(made > 10, "{made} files fit");
         assert_eq!(
-            call(FS_OPENDIR, &[0, 1], &mut mem),
+            call(FS_OPENDIR, &[0, 1], &mem),
             ENOSPC,
             "so does a listing of them"
         );
         for i in 2..made {
-            mem.0[3..6].copy_from_slice(format!("{i:03}").as_bytes());
-            assert_eq!(call(FS_REMOVE, &[0, 6], &mut mem), 0);
+            mem.with_bytes_mut(|b| b[3..6].copy_from_slice(format!("{i:03}").as_bytes()));
+            assert_eq!(call(FS_REMOVE, &[0, 6], &mem), 0);
         }
-        let dh = call(FS_OPENDIR, &[0, 1], &mut mem);
+        let dh = call(FS_OPENDIR, &[0, 1], &mem);
         assert!(dh >= 0, "until enough of them are gone: {dh}");
-        assert!(call(FS_READDIR, &[dh, 100, 64], &mut mem) > 0);
-        assert_eq!(call(FS_CLOSEDIR, &[dh], &mut mem), 0);
-        mem.0[..14].copy_from_slice(b"d/f000d/longer");
-        assert_eq!(call(FS_RENAME, &[0, 6, 6, 8], &mut mem), 0);
-        mem.0[..14].copy_from_slice(b"d/longerd/f001");
-        assert_eq!(
-            call(FS_RENAME, &[0, 8, 8, 6], &mut mem),
-            0,
-            "over another file"
-        );
-        let used = host.channel_used();
+        assert!(call(FS_READDIR, &[dh, 100, 64], &mem) > 0);
+        assert_eq!(call(FS_CLOSEDIR, &[dh], &mem), 0);
+        mem.with_bytes_mut(|b| b[..14].copy_from_slice(b"d/f000d/longer"));
+        assert_eq!(call(FS_RENAME, &[0, 6, 6, 8], &mem), 0);
+        mem.with_bytes_mut(|b| b[..14].copy_from_slice(b"d/longerd/f001"));
+        assert_eq!(call(FS_RENAME, &[0, 8, 8, 6], &mem), 0, "over another file");
+        let used = tree.used_mem(BudgetId::ROOT);
         drop(store);
         drop(fs);
         assert!(used > 0);
         assert_eq!(
-            host.channel_used(),
+            tree.used_mem(BudgetId::ROOT),
             0,
             "the store gone, its payer holds nothing"
         );
@@ -1974,26 +1715,34 @@ mod tests {
     #[test]
     fn a_seeded_store_is_its_first_grantees_to_pay_for() {
         let store = MemFsHandle::seeded(&[("f".into(), vec![1; 1000])], &["d".into()]);
-        let host = temen_interp::Host::new();
-        store.bind(&host.own_node());
-        let held = (1000 + 2 * ENTRY + 2) as i64;
+        let tree_a = Arc::new(BudgetTree::new(Limits::default()));
+        let payer_a = CapPool::new(Arc::clone(&tree_a), BudgetId::ROOT);
+        store.bind(&payer_a);
+        let held = 1000 + 2 * ENTRY + 2;
         assert_eq!(
-            host.channel_used(),
+            tree_a.used_mem(BudgetId::ROOT),
             held,
             "the seed's bytes and its two names"
         );
-        let other = temen_interp::Host::new();
-        store.bind(&other.own_node());
-        assert_eq!((host.channel_used(), other.channel_used()), (held, 0));
+        let tree_b = Arc::new(BudgetTree::new(Limits::default()));
+        let payer_b = CapPool::new(Arc::clone(&tree_b), BudgetId::ROOT);
+        store.bind(&payer_b);
+        assert_eq!(
+            (
+                tree_a.used_mem(BudgetId::ROOT),
+                tree_b.used_mem(BudgetId::ROOT)
+            ),
+            (held, 0)
+        );
         let state = store.capture_state();
         store.restore_state(&state).expect("restore");
         assert_eq!(
-            host.channel_used(),
+            tree_a.used_mem(BudgetId::ROOT),
             held,
             "rebuilt, the same payer holds the same"
         );
         drop(store);
-        assert_eq!(host.channel_used(), 0);
+        assert_eq!(tree_a.used_mem(BudgetId::ROOT), 0);
     }
 
     /// A capture is all or nothing: bytes this version cannot fully read refuse the whole store.
@@ -2029,101 +1778,73 @@ mod tests {
         assert_eq!(live.capture_state(), before);
     }
 
-    /// `mem_fs_seeded_shared` snapshots the **live** store — writes and removes made through the granted
-    /// `HostProc` after the mount show up in `MemFsHandle::image`, and the image round-trips through
-    /// `decode_image` back to a mountable seed. This is the persistence hinge: a Postgres session's data
-    /// dir, mutated by DDL/DML, must serialize back out exactly.
+    /// `MemFsHandle` snapshots the **live** store — writes and removes made through the granted
+    /// `CapHandler` after the mount show up in `MemFsHandle::image`, and the image round-trips
+    /// through `decode_image` back to a mountable seed.
     #[test]
     fn shared_handle_snapshots_live_writes() {
-        // Seed: one existing file + one empty dir (the shapes an initdb tree has).
         let seed_files = vec![("base/1".to_string(), b"seed".to_vec())];
         let seed_dirs = vec!["pg_wal".to_string()];
-        let (mut fs, handle) = mem_fs_seeded_shared(seed_files, seed_dirs);
+        let handle = MemFsHandle::seeded(&seed_files, &seed_dirs);
+        let fs = handle.cap_handler();
 
-        // The seed is visible immediately, before any op.
         let (f0, d0) = handle.seed();
         assert_eq!(f0, vec![("base/1".to_string(), b"seed".to_vec())]);
         assert_eq!(d0, vec!["pg_wal".to_string()]);
 
-        // Lay out guest memory: path "base/2" at 0, payload "hello" at 16.
-        let mut mem = VecMem(vec![0u8; 32]);
-        mem.0[..6].copy_from_slice(b"base/2");
-        mem.0[16..21].copy_from_slice(b"hello");
-        let call = |fs: &mut HostProc, op: u32, args: &[i64], mem: &mut VecMem| -> i64 {
-            {
-                let mut out = [0];
-                fs(op, args, &mut out, Some(mem), None).expect("host fn");
-                out[0]
-            }
-        };
+        let mem = SliceGuestMem::new(32);
+        mem.with_bytes_mut(|b| {
+            b[..6].copy_from_slice(b"base/2");
+            b[16..21].copy_from_slice(b"hello");
+        });
 
-        // Create + write a new file through the granted handler (O_CREATE|O_WRITE).
-        let fd = call(&mut fs, FS_OPEN, &[0, 6, O_CREATE | O_WRITE], &mut mem);
+        let fd = call_cap(&fs, FS_OPEN, &[0, 6, O_CREATE | O_WRITE], &mem);
         assert!(fd >= 3, "fd = {fd}");
-        assert_eq!(call(&mut fs, FS_WRITE, &[fd, 16, 5], &mut mem), 5);
-        assert_eq!(call(&mut fs, FS_CLOSE, &[fd], &mut mem), 0);
+        assert_eq!(call_cap(&fs, FS_WRITE, &[fd, 16, 5], &mem), 5);
+        assert_eq!(call_cap(&fs, FS_CLOSE, &[fd], &mem), 0);
 
-        // Remove the seeded file (path "base/1" reuses the same 6-byte slot layout).
-        mem.0[..6].copy_from_slice(b"base/1");
-        assert_eq!(call(&mut fs, FS_REMOVE, &[0, 6], &mut mem), 0);
+        mem.with_bytes_mut(|b| b[..6].copy_from_slice(b"base/1"));
+        assert_eq!(call_cap(&fs, FS_REMOVE, &[0, 6], &mem), 0);
 
-        // Snapshot → the write is captured and the removal propagated.
         let image = handle.image();
         let (files, dirs) = decode_image(&image).expect("round-trips");
         assert_eq!(files, vec![("base/2".to_string(), b"hello".to_vec())]);
         assert_eq!(dirs, vec!["pg_wal".to_string()]);
 
-        // Re-mounting the image reproduces the same live state (the persistence loop closes).
-        let (_fs2, handle2) = mem_fs_seeded_shared(files, dirs);
+        let handle2 = MemFsHandle::seeded(&files, &dirs);
         assert_eq!(handle2.seed(), handle.seed());
-
-        // Snapshotting an unchanged store is byte-identical (deterministic, sorted output).
         assert_eq!(handle.image(), handle.image());
     }
 
-    /// The cross-domain file hand-off (NIM.md §3c, W4): two **independent** grants from one
-    /// `mem_fs_shared_factory` — as two pipeline phases would each receive — see each other's writes.
-    /// Phase A creates and writes "x"; phase B, a separate `HostProc`, opens and reads it back. Had
-    /// the grants owned isolated stores (a fresh `MemFsHandle::seeded` per grant), B's read-only open
-    /// would miss and this would fail — so the read-back witnesses one shared store across the two.
+    /// Two independent `CapHandler`s minted from one `MemFsHandle` see each other's writes.
     #[test]
     fn two_grants_from_the_factory_share_one_store() {
-        let (factory, _handle) = mem_fs_shared_factory(vec![], vec![]);
-        let mut phase_a: HostProc = factory().0;
-        let mut phase_b: HostProc = factory().0;
-        let call = |fs: &mut HostProc, op: u32, args: &[i64], mem: &mut VecMem| -> i64 {
-            {
-                let mut out = [0];
-                fs(op, args, &mut out, Some(mem), None).expect("host fn");
-                out[0]
-            }
-        };
+        let handle = MemFsHandle::seeded(&[], &[]);
+        let phase_a = handle.cap_handler();
+        let phase_b = handle.cap_handler();
 
-        // Phase A: create "x" (O_CREATE|O_WRITE) and write "hi".
-        let mut mem_a = VecMem(vec![0u8; 32]);
-        mem_a.0[..1].copy_from_slice(b"x");
-        mem_a.0[16..18].copy_from_slice(b"hi");
-        let fda = call(
-            &mut phase_a,
-            FS_OPEN,
-            &[0, 1, O_CREATE | O_WRITE],
-            &mut mem_a,
-        );
+        let mem_a = SliceGuestMem::new(32);
+        mem_a.with_bytes_mut(|b| {
+            b[..1].copy_from_slice(b"x");
+            b[16..18].copy_from_slice(b"hi");
+        });
+        let fda = call_cap(&phase_a, FS_OPEN, &[0, 1, O_CREATE | O_WRITE], &mem_a);
         assert!(fda >= 3, "phase A open: fd = {fda}");
-        assert_eq!(call(&mut phase_a, FS_WRITE, &[fda, 16, 2], &mut mem_a), 2);
-        assert_eq!(call(&mut phase_a, FS_CLOSE, &[fda], &mut mem_a), 0);
+        assert_eq!(call_cap(&phase_a, FS_WRITE, &[fda, 16, 2], &mem_a), 2);
+        assert_eq!(call_cap(&phase_a, FS_CLOSE, &[fda], &mem_a), 0);
 
-        // Phase B (a separate grant): open "x" **read-only** (O_READ, no O_CREATE) and read it back.
-        let mut mem_b = VecMem(vec![0u8; 32]);
-        mem_b.0[..1].copy_from_slice(b"x");
-        let fdb = call(&mut phase_b, FS_OPEN, &[0, 1, O_READ], &mut mem_b);
+        let mem_b = SliceGuestMem::new(32);
+        mem_b.with_bytes_mut(|b| b[..1].copy_from_slice(b"x"));
+        let fdb = call_cap(&phase_b, FS_OPEN, &[0, 1, O_READ], &mem_b);
         assert!(fdb >= 3, "phase B open of A's file: fd = {fdb}");
-        let n = call(&mut phase_b, FS_READ, &[fdb, 16, 8], &mut mem_b);
+        let n = call_cap(&phase_b, FS_READ, &[fdb, 16, 8], &mem_b);
         assert_eq!(n, 2, "phase B read the 2 bytes A wrote");
-        assert_eq!(
-            &mem_b.0[16..18],
-            b"hi",
-            "phase B sees phase A's write across the domain boundary"
-        );
+        mem_b.with_bytes(|b| {
+            assert_eq!(
+                &b[16..18],
+                b"hi",
+                "phase B sees phase A's write across the domain boundary"
+            );
+        });
     }
 }

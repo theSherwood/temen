@@ -154,7 +154,7 @@ fn run(backend: Backend, src: &str) -> i32 {
     }
 }
 
-const BACKENDS: [Backend; 3] = [Backend::TreeWalk, Backend::Bytecode, Backend::Jit];
+const BACKENDS: [Backend; 2] = [Backend::Bytecode, Backend::Jit];
 
 /// Correctness pin (runs in CI): n offer serve rounds compute the expected checksum on every
 /// backend — the §2 collapse statement (`resume` = `call.cap`, `yield` = the handler replying)

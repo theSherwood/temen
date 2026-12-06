@@ -49,7 +49,7 @@ fn run_on(src: &str, backend: Backend) -> i64 {
 
 /// Assert all three backends agree on `want` for `src`.
 fn pin_all(src: &str, want: i64) {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         assert_eq!(run_on(src, backend), want, "{backend:?}");
     }
     // #3078 slice 3 — a native fiber's wait is the kernel's, its poll the kernel's parked word.

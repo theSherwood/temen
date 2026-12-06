@@ -112,11 +112,7 @@ fn a_c_library_binds_inside_the_program_and_asks_the_host_for_its_capability() {
 #[test]
 fn a_c_library_and_its_callback_run_on_every_engine() {
     let m = link();
-    for engine in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let run = temen_run::instantiate(m.clone())
             .and_then(|i| i.run(engine, &temen_run::RunConfig::default()))
             .unwrap_or_else(|e| panic!("{engine:?}: {e}"));
@@ -250,11 +246,7 @@ fn a_library_calls_another_under_its_c_name_on_every_engine() {
         !imports.iter().any(|i| i.contains("lib_add")) && imports.contains(&"exit"),
         "`lib_add` is bound between the libraries, and their capability is the host's: {imports:?}"
     );
-    for engine in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let run = temen_run::instantiate(m.clone())
             .and_then(|i| i.run(engine, &temen_run::RunConfig::default()))
             .unwrap_or_else(|e| panic!("{engine:?}: {e}"));

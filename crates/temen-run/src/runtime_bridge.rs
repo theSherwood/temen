@@ -1046,15 +1046,13 @@ fn kernel_limits(limits: &Limits) -> KernelLimits {
 }
 
 /// Compile `m` for `backend` (`Bytecode` or `Jit`) on `temen-runtime`, consulting `code_cache`
-/// when present. Returns `None` if the target engine declines this module (or for
-/// `Backend::TreeWalk`).
+/// when present. Returns `None` if the target engine declines this module.
 fn compile_for_backend(
     backend: Backend,
     m: &Module,
     code_cache: Option<&Arc<CodeCache>>,
 ) -> Option<Engine> {
     match (backend, code_cache) {
-        (Backend::TreeWalk, _) => None,
         (Backend::Bytecode, Some(cache)) => cache.get_or_compile_bytecode(m).ok(),
         (Backend::Bytecode, None) => compile_bytecode(m).ok(),
         (Backend::Jit, Some(cache)) => cache.get_or_compile_cranelift(m).ok(),
@@ -1835,8 +1833,7 @@ pub(crate) fn build_debug_inspector(
 }
 
 /// Execute an `Instance` powerbox entry natively on `temen-runtime` (`Bytecode` Coop/Parallel or
-/// `Cranelift`). Returns `None` only if the run requires `Backend::TreeWalk` or an unmigrated
-/// opaque `HostCap::custom`.
+/// `Cranelift`). Returns `None` only if the run carries an unmigrated opaque `HostCap::custom`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_run_instance_native(
     backend: Backend,
@@ -1865,9 +1862,6 @@ pub(crate) fn try_run_instance_native_with_stdio(
     parallel: bool,
     live_stdio: bool,
 ) -> Option<Result<Run, String>> {
-    if matches!(backend, Backend::TreeWalk) {
-        return None;
-    }
     let code_cache = config
         .jit_code
         .as_ref()
@@ -2014,9 +2008,6 @@ impl RuntimeSession {
         config: &RunConfig,
         entry_sp: u64,
     ) -> Option<Result<Box<Self>, String>> {
-        if matches!(backend, Backend::TreeWalk) {
-            return None;
-        }
         let code_cache = config
             .jit_code
             .as_ref()
@@ -2179,7 +2170,6 @@ fn compile_for_backend_with_fork(
     fork_tf: &temen_runtime::ForkTransformFn,
 ) -> Option<Engine> {
     match backend {
-        Backend::TreeWalk => None,
         Backend::Bytecode => compile_for_backend(backend, m, code_cache),
         Backend::Jit => match code_cache {
             Some(cache) => cache
@@ -2215,10 +2205,7 @@ pub(crate) fn run_nim_noc_native(
     backend: Backend,
     jit_code: Option<&crate::JitCodeCache>,
     cpus: Option<usize>,
-) -> Option<Result<Outcome, String>> {
-    if matches!(backend, Backend::TreeWalk) {
-        return None;
-    }
+) -> Result<Outcome, String> {
     let code_cache = jit_code.map(crate::JitCodeCache::runtime_cache);
     let fork_tf: temen_runtime::ForkTransformFn = Arc::new(posix_fork_transform);
     type CompiledCmds<'a> = Vec<(Engine, &'a [String])>;
@@ -2237,17 +2224,17 @@ pub(crate) fn run_nim_noc_native(
         {
             Some(v) => v,
             None => {
-                return Some(Err(
+                return Err(
                     "neither Cranelift nor bytecode admits this module or its commands".to_string(),
-                ));
+                );
             }
         },
-        other => match try_compile_all(other) {
+        Backend::Bytecode => match try_compile_all(Backend::Bytecode) {
             Some(v) => v,
             None => {
-                return Some(Err(
+                return Err(
                     "the bytecode engine does not admit this module or its commands".to_string(),
-                ));
+                );
             }
         },
     };
@@ -2255,19 +2242,13 @@ pub(crate) fn run_nim_noc_native(
         args: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
         ..RunConfig::default()
     };
-    let args_blob = match args_cfg.args_blob() {
-        Ok(b) => b,
-        Err(e) => return Some(Err(e)),
-    };
+    let args_blob = args_cfg.args_blob()?;
     for (cmd_eng, paths) in compiled_cmds {
         for path in paths {
             posix.register_runtime_executable(path, cmd_eng.clone());
         }
     }
-    let _pool = match PoolGuard::acquire(module) {
-        Ok(p) => p,
-        Err(e) => return Some(Err(e)),
-    };
+    let _pool = PoolGuard::acquire(module)?;
     let lanes = cpus.map_or(KernelLimits::default().lanes, |n| {
         u32::try_from(n).unwrap_or(u32::MAX).max(1)
     });
@@ -2308,13 +2289,13 @@ pub(crate) fn run_nim_noc_native(
     let out = runtime_run(engine, entry_func, &[], cfg);
     publish_runtime_twin_traps(&out.twin_traps);
     let window_refused = is_window_refused(module, &out);
-    Some(outcome_from_runtime(
+    outcome_from_runtime(
         &module.funcs[0].results,
         out.exit,
         false,
         window_refused,
         &out.trap_backtrace,
-    ))
+    )
 }
 
 /// Native `temen-runtime` backing for [`crate::CoopSession`] (`CoopPump` for cooperative sessions
@@ -3157,6 +3138,7 @@ pub(crate) fn translate_host_to_runtime_with_regions(
 /// onto `host` (`#3234` Stage 3b-9 — replaces legacy `run_jit` / `jit_proc::run_root`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_host_on_runtime(
+    backend: Backend,
     m: &Module,
     slots: &[i64],
     host: &mut Host,
@@ -3185,10 +3167,16 @@ pub(crate) fn run_host_on_runtime(
     cfg.limits.mem = cfg.limits.mem.min(k_lim.mem);
     cfg.limits.tasks = cfg.limits.tasks.min(k_lim.tasks);
     cfg.limits.fuel = k_lim.fuel;
+    if matches!(backend, Backend::Bytecode) {
+        cfg.mode = RunMode::Cooperative;
+    }
 
-    let Some(engine) = compile_for_backend(Backend::Jit, m, code_cache)
-        .or_else(|| compile_for_backend(Backend::Bytecode, m, code_cache))
-    else {
+    let engine = match backend {
+        Backend::Bytecode => compile_for_backend(Backend::Bytecode, m, code_cache),
+        Backend::Jit => compile_for_backend(Backend::Jit, m, code_cache)
+            .or_else(|| compile_for_backend(Backend::Bytecode, m, code_cache)),
+    };
+    let Some(engine) = engine else {
         stolen_procs.restore_into(host);
         return Err(
             "JIT compile failed: Unsupported(\"module declined by temen-runtime\")".to_string(),

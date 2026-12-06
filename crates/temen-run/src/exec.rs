@@ -1,9 +1,8 @@
 //! The **`exec` capability** (EXEC.md): shell-out as granted, attenuated authority. One
 //! interface a guest resolves by name (`"exec"`); *what a spawn is* — a real host process, a
-//! scripted table entry, or (later) a child temen domain — is the wirer's choice, invisible to
-//! the guest. This module holds the real-subprocess backend, [`host_exec`]: the capability
-//! *is* the program allowlist, the way [`crate::fs::host_fs`]'s capability is the rooted
-//! directory. The deterministic [`scripted_exec`] backend and the shared wire protocol live in
+//! scripted table entry, or a child temen domain — is the wirer's choice, invisible to the guest.
+//! This module holds the real-subprocess backend ([`host_exec`]) and child-domain backend
+//! ([`domain_exec`]); the deterministic [`scripted_exec`] backend and shared wire protocol live in
 //! the wasm-safe `temen-exec` crate, re-exported here so `temen_run::exec::*` is one surface.
 //!
 //! No subprocess authority exists un-granted: without a grant, `self.resolve("exec")` is
@@ -19,17 +18,24 @@ use crate::{Backend, HostCap, Instance, Limits, Outcome, RunConfig};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use temen_interp::{CapState, GuestMem, HostBuffer, HostProc, NodeRef, Value};
-use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem as KernelGuestMem};
+use temen_interp::Value;
+use temen_kernel::{CapOutcome, CapPool, ContextId, DomainId, GuestMem, HostBuffer};
 use temen_runtime::CapHandler;
 
 /// The deterministic **scripted** backend as a [`HostCap`]: a `(argv-prefix → {stdout, stderr,
 /// exit})` table, no host processes. What differential tests and wasm/browser embedders grant.
 pub fn scripted_exec(table: Vec<ScriptedEntry>) -> HostCap {
-    let make = temen_exec::scripted_exec_handler(table.clone());
-    // Each handler keeps a job table the guest drains output from: `Uncaptured` (#1699).
-    HostCap::host_proc(0, move |payer, _| Some((make(payer), CapState::Uncaptured)))
-        .with_runtime_cap_handler(0, temen_exec::scripted_exec_cap_handler(table))
+    HostCap::cap_handler(0, temen_exec::scripted_exec_cap_handler(table))
+}
+
+/// Construct a native `temen-runtime` [`CapHandler`] for the real subprocess backend attenuated by
+/// `allowlist` (see [`host_exec`]).
+pub fn host_exec_cap_handler(allowlist: &[&str]) -> Arc<dyn CapHandler> {
+    let allow: Arc<Vec<String>> = Arc::new(allowlist.iter().map(|s| s.to_string()).collect());
+    Arc::new(HostExecCapHandler {
+        allow,
+        jobs: Mutex::new(JobTable::new(None)),
+    })
 }
 
 /// The **real subprocess** backend: spawn via the host, attenuated by an explicit program
@@ -40,16 +46,12 @@ pub fn scripted_exec(table: Vec<ScriptedEntry>) -> HostCap {
 /// the POSIX-shell way (0-255; signal death as `128 + signo`).
 pub fn host_exec(allowlist: &[&str]) -> HostCap {
     let allow: Arc<Vec<String>> = Arc::new(allowlist.iter().map(|s| s.to_string()).collect());
-    let allow_rt = Arc::clone(&allow);
-    let make = host_exec_handler(allow);
-    // Each handler keeps a job table the guest drains output from: `Uncaptured` (#1699).
-    HostCap::host_proc(0, move |payer, _| Some((make(payer), CapState::Uncaptured)))
-        .with_runtime_cap_handler(0, move || {
-            Arc::new(HostExecCapHandler {
-                allow: Arc::clone(&allow_rt),
-                jobs: Mutex::new(JobTable::new_untracked()),
-            })
+    HostCap::cap_handler(0, move || {
+        Arc::new(HostExecCapHandler {
+            allow: Arc::clone(&allow),
+            jobs: Mutex::new(JobTable::new(None)),
         })
+    })
 }
 
 /// One program in a [`domain_exec`] registry: the name a `run`'s `argv[0]` selects (exact
@@ -71,23 +73,16 @@ pub struct DomainProgram {
 /// standalone. The exit code is the child's entry result **verbatim** (`Exit(code)` or the
 /// first returned value; nothing collapsed) per the contract's exit-code table; a child that
 /// **traps** is a failed `run` (`-EINVAL`, probeable) — v1 does not invent an exit code for a
-/// crash. Runs on the reference interpreter (deterministic under fuel; a serving module would
-/// fold there anyway). Blocking profile: v1 `run` executes the child inline, exactly as
-/// `host_exec` blocks on the process — one synchronous op either way.
+/// crash. Runs on `Engine::Bytecode` (deterministic under fuel). Blocking profile: v1 `run`
+/// executes the child inline, exactly as `host_exec` blocks on the process.
 pub fn domain_exec(programs: Vec<DomainProgram>) -> HostCap {
     domain_exec_inner(programs, None)
 }
 
 /// Like [`domain_exec`], but each spawned child additionally inherits `child_fs` — an explicitly
 /// provided `fs` capability, granted to the child under the name `"fs"`. Back it with a
-/// [`crate::fs::mem_fs_shared_factory`]-derived cap and every phase shares **one** working
-/// filesystem, so phase N writes `x.nif` and phase N+1 reads it — the faithful file-based `nifmake`
-/// hand-off (NIM.md §3c). This is a **deliberate widening of a child's authority** and lives at the
-/// grant site by design: plain [`domain_exec`] gives a child only stdin/stdout, and a child never
-/// gains `fs` unless the embedder hands it one here. Even then the child gets *only* this fs (the
-/// in-memory, seeded store the cap wraps) — no host filesystem, no ambient authority; a child cannot
-/// widen its own grant. The children share the store the caller chose to share; isolation between
-/// unrelated pipelines is the caller granting them *different* factories.
+/// [`crate::fs::mem_fs_shared_cap`] and every phase shares **one** working filesystem, so phase N
+/// writes `x.nif` and phase N+1 reads it — the faithful file-based `nifmake` hand-off (NIM.md §3c).
 pub fn domain_exec_with_fs(programs: Vec<DomainProgram>, child_fs: HostCap) -> HostCap {
     domain_exec_inner(programs, Some(child_fs))
 }
@@ -95,39 +90,11 @@ pub fn domain_exec_with_fs(programs: Vec<DomainProgram>, child_fs: HostCap) -> H
 fn domain_exec_inner(programs: Vec<DomainProgram>, child_fs: Option<HostCap>) -> HostCap {
     let programs = Arc::new(programs);
     let child_fs = Arc::new(child_fs);
-    let programs_rt = Arc::clone(&programs);
-    let child_fs_rt = Arc::clone(&child_fs);
-    HostCap::host_proc(0, move |payer, _| {
-        let programs = Arc::clone(&programs);
-        let child_fs = Arc::clone(&child_fs);
-        let mut jobs = JobTable::new(payer);
-        let h = Box::new(
-            move |op: u32,
-                  args: &[i64],
-                  out: &mut [i64],
-                  mem: Option<&mut dyn GuestMem>,
-                  _minter: Option<&mut dyn temen_interp::RegionMinter>| {
-                temen_interp::put_results(
-                    out,
-                    &[domain_dispatch(
-                        &programs,
-                        (*child_fs).as_ref(),
-                        &mut jobs,
-                        op,
-                        args,
-                        mem,
-                    )],
-                )
-            },
-        ) as HostProc;
-        // A job table the guest drains output from: `Uncaptured` (#1699).
-        Some((h, CapState::Uncaptured))
-    })
-    .with_runtime_cap_handler(0, move || {
+    HostCap::cap_handler(0, move || {
         Arc::new(DomainExecCapHandler {
-            programs: Arc::clone(&programs_rt),
-            child_fs: Arc::clone(&child_fs_rt),
-            jobs: Mutex::new(JobTable::new_untracked()),
+            programs: Arc::clone(&programs),
+            child_fs: Arc::clone(&child_fs),
+            jobs: Mutex::new(JobTable::new(None)),
         })
     })
 }
@@ -147,13 +114,13 @@ impl CapHandler for DomainExecCapHandler {
         _type_id: u32,
         op: u32,
         args: &[i64],
-        mem: Option<&dyn KernelGuestMem>,
+        mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let r = if op != EXEC_RUN {
-            jobs.handle_kernel(op, args, mem)
+            jobs.handle(op, args, mem)
         } else {
-            match run_args_kernel(args, mem) {
+            match run_args(args, mem) {
                 Ok((argv, stdin)) => domain_dispatch_run(
                     &self.programs,
                     (*self.child_fs).as_ref(),
@@ -166,24 +133,14 @@ impl CapHandler for DomainExecCapHandler {
         };
         CapOutcome::Ready(vec![r])
     }
-}
 
-fn domain_dispatch(
-    programs: &[DomainProgram],
-    child_fs: Option<&HostCap>,
-    jobs: &mut JobTable,
-    op: u32,
-    args: &[i64],
-    mem: Option<&mut dyn GuestMem>,
-) -> i64 {
-    if op != EXEC_RUN {
-        return jobs.handle(op, args, mem);
+    fn bind_pool(&self, pool: CapPool) -> Result<(), i64> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bind(pool);
+        Ok(())
     }
-    let (argv, stdin) = match run_args(args, mem.as_deref()) {
-        Ok(x) => x,
-        Err(e) => return e,
-    };
-    domain_dispatch_run(programs, child_fs, jobs, argv, stdin)
 }
 
 fn domain_dispatch_run(
@@ -204,14 +161,11 @@ fn domain_dispatch_run(
         env: Vec::new(),
         ..RunConfig::default()
     };
-    // The child inherits only what the parent granted: stdin/stdout always, and `fs` iff the embedder
-    // built this backend with `domain_exec_with_fs`. A fresh grant from the (shared) fs cap per spawn,
-    // so all phases reach one store.
     let child_run = match child_fs {
         Some(fs) => p
             .instance
-            .run_with_caps(Backend::TreeWalk, &config, &[("fs", fs.clone())]),
-        None => p.instance.run(Backend::TreeWalk, &config),
+            .run_with_caps(Backend::Bytecode, &config, &[("fs", fs.clone())]),
+        None => p.instance.run(Backend::Bytecode, &config),
     };
     match child_run {
         Ok(run) => {
@@ -252,54 +206,27 @@ impl CapHandler for HostExecCapHandler {
         _type_id: u32,
         op: u32,
         args: &[i64],
-        mem: Option<&dyn KernelGuestMem>,
+        mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let r = if op != EXEC_RUN {
-            jobs.handle_kernel(op, args, mem)
+            jobs.handle(op, args, mem)
         } else {
-            match run_args_kernel(args, mem) {
+            match run_args(args, mem) {
                 Ok((argv, stdin)) => host_dispatch_run(&self.allow, &mut jobs, argv, stdin),
                 Err(e) => e,
             }
         };
         CapOutcome::Ready(vec![r])
     }
-}
 
-fn host_exec_handler(
-    allow: Arc<Vec<String>>,
-) -> impl Fn(&NodeRef) -> HostProc + Send + Sync + 'static {
-    move |payer| {
-        let allow = Arc::clone(&allow);
-        let mut jobs = JobTable::new(payer);
-        Box::new(
-            move |op: u32,
-                  args: &[i64],
-                  out: &mut [i64],
-                  mem: Option<&mut dyn GuestMem>,
-                  _minter: Option<&mut dyn temen_interp::RegionMinter>| {
-                temen_interp::put_results(out, &[host_dispatch(&allow, &mut jobs, op, args, mem)])
-            },
-        ) as HostProc
+    fn bind_pool(&self, pool: CapPool) -> Result<(), i64> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bind(pool);
+        Ok(())
     }
-}
-
-fn host_dispatch(
-    allow: &[String],
-    jobs: &mut JobTable,
-    op: u32,
-    args: &[i64],
-    mem: Option<&mut dyn GuestMem>,
-) -> i64 {
-    if op != EXEC_RUN {
-        return jobs.handle(op, args, mem);
-    }
-    let (argv, stdin) = match run_args(args, mem.as_deref()) {
-        Ok(x) => x,
-        Err(e) => return e,
-    };
-    host_dispatch_run(allow, jobs, argv, stdin)
 }
 
 fn host_dispatch_run(
@@ -353,10 +280,6 @@ fn spawn_blocking(argv: &[String], stdin: &[u8], jobs: &JobTable) -> Result<Job,
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| ENOENT)?;
-    // Feed stdin and close it so the child sees EOF. v1 payloads are one-shot and bounded by
-    // the guest window, so a straight write before reaping is fine (a child that blocks writing
-    // output before draining stdin could wedge only if the payload exceeds the OS pipe buffer —
-    // acceptable for v1's shell-out shape; incremental stdin is the reserved extension).
     if let Some(mut si) = child.stdin.take() {
         let _ = si.write_all(stdin);
     }

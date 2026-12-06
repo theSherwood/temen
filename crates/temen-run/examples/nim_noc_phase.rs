@@ -120,7 +120,7 @@ fn main() {
     };
     let inst = temen_run::instantiate_with_imports(module, imports)
         .unwrap_or_else(|e| panic!("instantiate: {e}"));
-    let outcome = inst.run(temen_run::Backend::TreeWalk, &cfg);
+    let outcome = inst.run(temen_run::Backend::Bytecode, &cfg);
 
     let out = posix.stdout();
     if !out.is_empty() {

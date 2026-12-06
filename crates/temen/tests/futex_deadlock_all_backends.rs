@@ -52,8 +52,7 @@ enum Lane {
 }
 
 /// Every backend this contract binds. Named once so a future engine is added here, not forgotten.
-const ALL: [Lane; 4] = [
-    Lane::Engine(Backend::TreeWalk),
+const ALL: [Lane; 3] = [
     Lane::Engine(Backend::Bytecode),
     Lane::Engine(Backend::Jit),
     Lane::JitCapRun,

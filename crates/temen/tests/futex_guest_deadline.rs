@@ -62,7 +62,7 @@ fn run(backend: Backend) -> (i64, std::time::Duration) {
 /// rather than jumping its logical clock to the deadline the moment nothing else can run.
 #[test]
 fn a_guest_timeout_longer_than_the_backstop_is_honoured_on_every_backend() {
-    let runs = [Backend::TreeWalk, Backend::Bytecode, Backend::Jit]
+    let runs = [Backend::Bytecode, Backend::Jit]
         .map(|backend| (backend, std::thread::spawn(move || run(backend))));
     for (backend, ran) in runs {
         let (status, dt) = ran.join().expect("the run");

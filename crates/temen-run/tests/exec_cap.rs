@@ -69,7 +69,7 @@ fn echo_table() -> Vec<ScriptedEntry> {
 fn scripted_exec_runs_echo_identically_on_all_three_backends() {
     let m = parse_module(EXEC_CONSUMER).expect("parse");
     let inst = instantiate_with_imports(m, registry()).expect("instantiate");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(
                 backend,
@@ -90,7 +90,7 @@ fn scripted_exec_runs_echo_identically_on_all_three_backends() {
 fn host_exec_matches_scripted_byte_for_byte() {
     let m = parse_module(EXEC_CONSUMER).expect("parse");
     let inst = instantiate_with_imports(m, registry()).expect("instantiate");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(
                 backend,
@@ -141,7 +141,7 @@ fn echo_domain_registry() -> Vec<DomainProgram> {
 fn domain_exec_matches_scripted_byte_for_byte() {
     let m = parse_module(EXEC_CONSUMER).expect("parse");
     let inst = instantiate_with_imports(m, registry()).expect("instantiate");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(
                 backend,
@@ -226,7 +226,7 @@ fn stdin_flows_into_the_child_domain() {
     }];
     let m = parse_module(CAT_CONSUMER).expect("parse");
     let inst = instantiate_with_imports(m, registry()).expect("instantiate");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(
                 backend,
@@ -293,7 +293,7 @@ fn a_trapping_domain_program_is_a_failed_run_not_a_trap() {
     .expect("parse");
     let inst =
         instantiate_with_imports(m, Imports::new().provide("exit", HostCap::exit())).expect("inst");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(
                 backend,
@@ -336,7 +336,7 @@ fn ungranted_exec_resolves_negative_and_the_fallback_runs() {
     .expect("parse");
     let inst =
         instantiate_with_imports(m, Imports::new().provide("exit", HostCap::exit())).expect("inst");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(backend, &RunConfig::default(), &[]) // no "exec" grant
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
@@ -385,7 +385,7 @@ fn a_program_outside_the_allowlist_is_refused_not_trapped() {
         ("host_exec", host_exec(&["echo"])),
         ("scripted_exec", scripted_exec(echo_table())),
     ] {
-        for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+        for backend in [Backend::Bytecode, Backend::Jit] {
             let r = inst
                 .run_with_caps(backend, &RunConfig::default(), &[("exec", cap.clone())])
                 .unwrap_or_else(|e| panic!("{name}/{backend:?}: {e}"));

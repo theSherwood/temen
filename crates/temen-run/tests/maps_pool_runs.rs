@@ -27,7 +27,7 @@ fn a_run_the_pool_cannot_hold_does_not_start_on_any_engine() {
         return;
     }
     let m = temen_text::parse_module(SEVEN).expect("parse");
-    let engines = [Backend::TreeWalk, Backend::Bytecode, Backend::Jit];
+    let engines = [Backend::Bytecode, Backend::Jit];
     for e in engines {
         assert_eq!(run(&m, e), Ok(vec![Value::I64(7)]), "{e:?} runs");
     }

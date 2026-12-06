@@ -1,46 +1,53 @@
-//! #2318 — a store a thaw rebuilds from its artifact is held against the process's pool of mappings:
-//! past any ceiling, since the artifact's use was granted, but never past the pool. One the pool has
-//! no room for is not rebuilt, and nothing of it stays charged. In its own binary: the pool is the
-//! process's, and the test fills it.
+//! `#2318` / `#2428` / `#3187` §7 — capability buffer charges on `temen-kernel`'s `BudgetTree.mem`:
+//! `bind_within` refuses a store exceeding the payer's remaining `Budget.mem` and leaves nothing
+//! charged; once room is freed, binding succeeds, accounts for the store's bytes, and refunds
+//! completely on drop. `rebuild` charges restored state to `BudgetTree.mem` and refunds on drop.
 
+use std::sync::Arc;
 use temen_fs::MemFsHandle;
-use temen_interp::{maps_pool, Host, HostCharge, MAPPED_BUFFER};
+use temen_kernel::{BudgetId, BudgetTree, CapPool, HostCharge, Limits};
 
 #[test]
-fn a_store_the_pool_has_no_room_for_is_not_rebuilt_and_holds_nothing() {
-    let pool = maps_pool();
-    if pool > 1 << 22 {
-        eprintln!("skipped: a pool of {pool} mappings is too large to fill");
-        return;
-    }
-    // One file of `MAPPED_BUFFER` bytes: a mapping of its own.
-    let big = vec![7u8; MAPPED_BUFFER as usize];
+fn a_store_exceeding_budget_room_is_refused_and_holds_nothing() {
+    const CHUNK: u64 = 128 << 10;
+    let big = vec![7u8; CHUNK as usize];
     let state = MemFsHandle::seeded(&[("big".to_string(), big)], &[]).capture_state();
-    let mut payer = Host::new();
-    payer.set_grant(-1, -1, -1, -1);
-    // The pool, filled to its last mapping.
-    let mut held = Vec::new();
-    loop {
-        let mut charge = HostCharge::new(Some(payer.own_node()));
-        if !charge.resize(MAPPED_BUFFER) {
-            break;
-        }
-        held.push(charge);
-    }
-    let before = payer.channel_used();
+
+    let tree = Arc::new(BudgetTree::new(Limits {
+        mem: 2 * CHUNK,
+        ..Limits::default()
+    }));
+    let payer = CapPool::new(Arc::clone(&tree), BudgetId::ROOT);
+
+    // Fill the budget so less than `CHUNK` remains.
+    let mut held = HostCharge::new(Some(payer.clone()));
+    assert!(held.resize(CHUNK + 4096));
+    let before = tree.used_mem(BudgetId::ROOT);
+
+    let candidate = MemFsHandle::from_state(&state).expect("decode state");
     assert!(
-        MemFsHandle::rebuild(&state, &payer.own_node()).is_none(),
-        "a full pool refuses the store"
+        !candidate.bind_within(&payer),
+        "a full budget refuses the copy"
     );
+    drop(candidate);
     assert_eq!(
-        payer.channel_used(),
+        tree.used_mem(BudgetId::ROOT),
         before,
         "and nothing of it stays charged"
     );
-    held.pop();
-    let before = payer.channel_used();
-    let fs = MemFsHandle::rebuild(&state, &payer.own_node()).expect("room for its one mapping");
-    assert!(payer.channel_used() > before, "rebuilt, it is charged");
+
+    // Free room, then bind within ceiling and verify full refund on drop.
+    drop(held);
+    let before = tree.used_mem(BudgetId::ROOT);
+    let fs = MemFsHandle::from_state(&state).expect("decode state");
+    assert!(fs.bind_within(&payer), "fits once room is freed");
+    assert!(tree.used_mem(BudgetId::ROOT) > before, "charged on bind");
     drop(fs);
-    assert_eq!(payer.channel_used(), before, "and dropped, it is not");
+    assert_eq!(tree.used_mem(BudgetId::ROOT), before, "refunded on drop");
+
+    // `rebuild` charges restored state unconditionally and refunds cleanly on drop.
+    let rebuilt = MemFsHandle::rebuild(&state, &payer).expect("rebuild state");
+    assert!(tree.used_mem(BudgetId::ROOT) >= CHUNK);
+    drop(rebuilt);
+    assert_eq!(tree.used_mem(BudgetId::ROOT), 0);
 }

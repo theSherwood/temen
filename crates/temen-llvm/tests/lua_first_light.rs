@@ -43,11 +43,6 @@ fn result_of(outcome: &Outcome) -> i32 {
 }
 
 #[test]
-fn lua_first_light_tree_walker() {
-    assert_eq!(result_of(&run(Backend::TreeWalk)), EXPECT);
-}
-
-#[test]
 fn lua_first_light_bytecode() {
     assert_eq!(result_of(&run(Backend::Bytecode)), EXPECT);
 }

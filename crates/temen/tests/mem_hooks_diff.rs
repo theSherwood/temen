@@ -13,7 +13,7 @@ use temen_interp::Trap;
 use temen_run::{instantiate, Backend, MemEvent, MemHookFn, RunConfig};
 use temen_text::parse_module;
 
-const BACKENDS: [Backend; 3] = [Backend::TreeWalk, Backend::Bytecode, Backend::Jit];
+const BACKENDS: [Backend; 2] = [Backend::Bytecode, Backend::Jit];
 
 /// One of every event kind: scalar store/load with an immediate offset, a v128 load (the bytecode
 /// engine routes v128 through its `Op::Eval` fallback — this pins that the hook still fires
@@ -117,7 +117,7 @@ fn trace_is_identical_across_backends_and_the_result_is_unperturbed() {
     // The pristine module's outcome, per backend (the §3 invariant holds for it already).
     let pristine = instantiate(parse_module(SRC).expect("parse")).expect("instantiate");
     let base = pristine
-        .run(Backend::TreeWalk, &RunConfig::default())
+        .run(Backend::Bytecode, &RunConfig::default())
         .expect("pristine run");
 
     for backend in BACKENDS {
@@ -238,29 +238,28 @@ block 0 (vsp: i64, v0: i64) {
 
 #[test]
 fn multi_vcpu_guest_is_observed_without_crashing() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode] {
-        let (trace, run) = hooked_run(THREADED, backend);
-        let run = run.unwrap_or_else(|e| panic!("threaded hooked run failed on {backend:?}: {e}"));
-        assert_eq!(
-            run.outcome,
-            temen_run::Outcome::Returned(vec![temen_run::Value::I64(43981)]),
-            "the parent reads the child's shared-memory write ({backend:?})"
-        );
-        // The child's atomic store (from the spawned vCPU) and the parent's atomic load are both
-        // observed by the one shared handler; `join` fixes their order here.
-        assert_eq!(
-            trace,
-            vec![
-                MemEvent::AtomicStore {
-                    addr: 16384,
-                    width: 8
-                },
-                MemEvent::AtomicLoad {
-                    addr: 16384,
-                    width: 8
-                },
-            ],
-            "both vCPUs' accesses reach the hook ({backend:?})"
-        );
-    }
+    let backend = Backend::Bytecode;
+    let (trace, run) = hooked_run(THREADED, backend);
+    let run = run.unwrap_or_else(|e| panic!("threaded hooked run failed on {backend:?}: {e}"));
+    assert_eq!(
+        run.outcome,
+        temen_run::Outcome::Returned(vec![temen_run::Value::I64(43981)]),
+        "the parent reads the child's shared-memory write ({backend:?})"
+    );
+    // The child's atomic store (from the spawned vCPU) and the parent's atomic load are both
+    // observed by the one shared handler; `join` fixes their order here.
+    assert_eq!(
+        trace,
+        vec![
+            MemEvent::AtomicStore {
+                addr: 16384,
+                width: 8
+            },
+            MemEvent::AtomicLoad {
+                addr: 16384,
+                width: 8
+            },
+        ],
+        "both vCPUs' accesses reach the hook ({backend:?})"
+    );
 }

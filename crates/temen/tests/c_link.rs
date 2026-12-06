@@ -895,7 +895,7 @@ fn links_and_runs_under_powerbox_with_argv() {
     };
     let inst = instantiate(linked).expect("instantiate");
     let run = inst
-        .run_with_caps(Backend::TreeWalk, &cfg, &[])
+        .run_with_caps(Backend::Bytecode, &cfg, &[])
         .expect("run _start with argv");
     assert_eq!(run.stdout, b"hi\nhi\n", "wrote the cross-TU msg argc times");
     assert_eq!(run.outcome, Outcome::Returned(vec![Value::I32(2)]));
@@ -1476,7 +1476,7 @@ fn cc1_imports(files: Vec<(String, Vec<u8>)>, dirs: Vec<String>) -> temen_run::I
                 inner(args[0] as u32, &args[1..], out, mem, minter)
             },
         );
-        Some((h, handle.cap_state()))
+        Some((h, temen_run::fs::mem_fs_cap_state(&handle)))
     });
     temen_run::Imports::new()
         .provide("stream_write", HostCap::stdout())
@@ -1487,7 +1487,7 @@ fn cc1_imports(files: Vec<(String, Vec<u8>)>, dirs: Vec<String>) -> temen_run::I
         .provide("vm_fs", fs)
 }
 
-/// Run the linked cc1 (`args` = argv, `stdin` = the source for `chibicc -`) on the interpreter **and**
+/// Run the linked cc1 (`args` = argv, `stdin` = the source for `chibicc -`) on bytecode **and**
 /// the JIT under [`cc1_imports`] (memfs seeded with `files`/`dirs`), assert the two engines emit
 /// byte-identical IR (§18) that parses, and return that IR. The self-compile pipeline, both engines.
 #[cfg(target_os = "linux")]
@@ -1510,16 +1510,16 @@ fn cc1_compile(
             .run_with_caps(backend, &cfg, &[])
             .expect("run the linked cc1")
     };
-    let interp = run(Backend::TreeWalk);
+    let interp = run(Backend::Bytecode);
     let jit = run(Backend::Jit);
     assert!(
         !interp.stdout.is_empty(),
-        "the compiler emitted Temen IR (interp stderr: {})",
+        "the compiler emitted Temen IR (bytecode stderr: {})",
         String::from_utf8_lossy(&interp.stderr)
     );
     assert_eq!(
         interp.stdout, jit.stdout,
-        "the linked compiler emits byte-identical IR on the interpreter and the JIT (§18)"
+        "the linked compiler emits byte-identical IR on bytecode and the JIT (§18)"
     );
     let ir = String::from_utf8(interp.stdout.clone()).expect("emitted IR is UTF-8");
     temen_text::parse_module(&ir)

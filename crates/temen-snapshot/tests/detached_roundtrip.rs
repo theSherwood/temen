@@ -17,6 +17,7 @@ use temen_interp::{
 };
 use temen_ir::durable_abi::ShadowArena;
 use temen_ir::Module;
+mod support;
 use temen_snapshot::{freeze_with_prots, restore_with_prots, FreezeError, PageProt, RestoreError};
 
 const ARENA: ShadowArena = ShadowArena::new(16448, 65536);
@@ -424,7 +425,7 @@ fn a_childs_join_claim_rides_its_launch_record() {
 fn a_child_whose_restore_fails_refuses_the_parents() {
     let (p, c) = (parent(), child());
     let (window, mut chost) = frozen_root(&c);
-    temen_fs::grant_vm_fs(&mut chost, None);
+    support::grant_vm_fs(&mut chost, None);
     let (win, host) = parent_with(&c, (window, chost), launch(&c));
     let art = freeze(&p, &win, &host).expect("freeze the tree");
 
@@ -440,7 +441,7 @@ fn a_child_whose_restore_fails_refuses_the_parents() {
         "no registrar serves the child's capability"
     );
     let mut rhost = restoring();
-    rhost.set_named_cap_registrar(Box::new(temen_fs::regrant_vm_fs));
+    rhost.set_named_cap_registrar(Box::new(support::regrant_vm_fs));
     restore_with_prots(&art, &p, &mut rhost)
         .expect("a registrar serving `vm_fs` restores the tree");
     assert_eq!(thawed(&mut rhost).0.len(), 1);
@@ -537,7 +538,7 @@ fn a_nested_registrars_refusal_leaves_the_host_and_its_registrar_as_they_were() 
     let tree = |child_fs: bool| {
         let (window, mut chost) = frozen_root(&c);
         if child_fs {
-            temen_fs::grant_vm_fs(&mut chost, None);
+            support::grant_vm_fs(&mut chost, None);
         }
         let (win, mut host) = parent_with(&c, (window, chost), launch(&c));
         let fs = host.grant_host_proc(temen_interp::HostProcGrant::new(

@@ -5,11 +5,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-pub const ENGINES: [temen_run::Backend; 3] = [
-    temen_run::Backend::TreeWalk,
-    temen_run::Backend::Bytecode,
-    temen_run::Backend::Jit,
-];
+pub const ENGINES: [temen_run::Backend; 2] =
+    [temen_run::Backend::Bytecode, temen_run::Backend::Jit];
 
 /// Fails the test unless this host has a WebGPU adapter.
 pub fn require_adapter() {

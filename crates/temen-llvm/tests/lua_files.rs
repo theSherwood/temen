@@ -54,11 +54,6 @@ fn check_mem_fs(backend: Backend) {
 }
 
 #[test]
-fn lua_files_mem_fs_tree_walker() {
-    check_mem_fs(Backend::TreeWalk);
-}
-
-#[test]
 fn lua_files_mem_fs_bytecode() {
     check_mem_fs(Backend::Bytecode);
 }

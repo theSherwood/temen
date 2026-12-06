@@ -55,18 +55,16 @@ fn run_on(src: &str, head: bool, backend: Backend, cfg: &RunConfig) -> Outcome {
         .run_with_caps(backend, cfg, &[])
         .unwrap_or_else(|e| panic!("{backend:?}: {e}"))
         .outcome;
-    if !matches!(backend, Backend::TreeWalk) {
-        assert!(
-            temen_run::runtime_cutover_count() > cut_before,
-            "jit_fork on {backend:?} must execute natively on temen-runtime"
-        );
-    }
+    assert!(
+        temen_run::runtime_cutover_count() > cut_before,
+        "jit_fork on {backend:?} must execute natively on temen-runtime"
+    );
     out
 }
 
 /// Every engine must run `src` to `want`.
 fn assert_every_engine(src: &str, want: Outcome) {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         assert_eq!(
             run_on(src, true, backend, &RunConfig::default()),
             want,
@@ -325,7 +323,7 @@ export 0 func \"_start\" 0
 
 #[test]
 fn a_crashing_twin_reaps_as_128_identically_on_every_engine() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         // A run that publishes nothing leaves this empty slot, not the previous run's record.
         temen_interp::publish_twin_traps(Vec::new());
         assert_eq!(
@@ -391,7 +389,7 @@ export 0 func \"_start\" 0
 
 #[test]
 fn a_twin_keeps_a_readonly_segment_page_its_parent_made_writable_on_every_engine() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         assert_eq!(
             run_on(FORK_RO_SEGMENT, false, backend, &RunConfig::default()),
             Outcome::Exited(120),
@@ -503,13 +501,16 @@ export 0 func \"_start\" 0
 
 #[test]
 fn without_a_shadow_arena_the_jit_refuses_fork_probeably() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode] {
-        assert_eq!(
-            run_on(FORK_NO_ARENA, false, backend, &RunConfig::default()),
-            Outcome::Exited(2),
-            "{backend:?}"
-        );
-    }
+    assert_eq!(
+        run_on(
+            FORK_NO_ARENA,
+            false,
+            Backend::Bytecode,
+            &RunConfig::default()
+        ),
+        Outcome::Exited(2),
+        "Bytecode"
+    );
     assert_eq!(
         run_on(FORK_NO_ARENA, false, Backend::Jit, &RunConfig::default()),
         Outcome::Exited(100 + 38),
@@ -579,13 +580,11 @@ fn a_fork_through_a_function_pointer_in_the_data_image_resumes_identically_on_ev
 #[test]
 fn a_fork_beneath_a_forged_index_is_refused_probeably_on_the_jit() {
     let src = FORK_THROUGH_SLOT.replace("SLOT", "idx = i32.const 1");
-    for backend in [Backend::TreeWalk, Backend::Bytecode] {
-        assert_eq!(
-            run_on(&src, true, backend, &RunConfig::default()),
-            Outcome::Exited(2),
-            "{backend:?}"
-        );
-    }
+    assert_eq!(
+        run_on(&src, true, Backend::Bytecode, &RunConfig::default()),
+        Outcome::Exited(2),
+        "Bytecode"
+    );
     assert_eq!(
         run_on(&src, true, Backend::Jit, &RunConfig::default()),
         Outcome::Exited(100 + 38),
@@ -769,7 +768,7 @@ fn the_runs_fuel_stops_a_spinning_twin_on_every_engine() {
         },
         ..RunConfig::default()
     };
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         temen_interp::publish_twin_traps(Vec::new());
         assert_eq!(
             run_on(FORK_SPIN, true, backend, &cfg),
@@ -842,13 +841,16 @@ export 0 func \"_start\" 0
 
 #[test]
 fn a_twin_longjmps_to_a_checkpoint_taken_before_the_fork_only_where_it_forks() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode] {
-        assert_eq!(
-            run_on(FORK_AFTER_SETJMP, true, backend, &RunConfig::default()),
-            Outcome::Exited(57),
-            "{backend:?}: the twin resumes its own copy of the checkpoint"
-        );
-    }
+    assert_eq!(
+        run_on(
+            FORK_AFTER_SETJMP,
+            true,
+            Backend::Bytecode,
+            &RunConfig::default()
+        ),
+        Outcome::Exited(57),
+        "Bytecode: the twin resumes its own copy of the checkpoint"
+    );
     // Where the JIT has no `setjmp` (not unix) it declines the module, so the run folds to the
     // interpreters, which fork it.
     let jit = if cfg!(unix) { 100 + 38 } else { 57 };

@@ -3849,7 +3849,7 @@ block 20 (e: i64, i: i64, w: i32) {{
         use temen_interp::Value;
         use temen_run::{Backend, Outcome, RunConfig};
         let m = link_over_shim(&threads_driver(500));
-        for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+        for backend in [Backend::Bytecode, Backend::Jit] {
             let run = temen_run::instantiate(m.clone())
                 .expect("instantiates")
                 .run(backend, &RunConfig::default())
@@ -3880,7 +3880,7 @@ block 20 (e: i64, i: i64, w: i32) {{
         use temen_interp::Value;
         use temen_run::{Backend, Outcome, RunConfig};
         let m = link_over_shim(&atomics_driver(500));
-        for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+        for backend in [Backend::Bytecode, Backend::Jit] {
             let run = temen_run::instantiate(m.clone())
                 .expect("instantiates")
                 .run(backend, &RunConfig::default())

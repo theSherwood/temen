@@ -63,7 +63,7 @@ fn a_wired_offer_runs_identically_on_all_three_backends() {
     let inst = instantiate_with_imports(consumer.clone(), registry).expect("instantiate");
     assert_eq!(inst.module(), &consumer, "no rewrite (phase-1 invariant)");
 
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
@@ -165,7 +165,7 @@ fn an_instanced_offer_keeps_state_across_calls_on_all_three_backends() {
         .provide("exit", HostCap::exit());
     let inst = instantiate_with_imports(consumer, registry).expect("instantiate");
 
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
@@ -252,23 +252,22 @@ fn concurrent_instanced_offer_calls_are_safe_under_the_narrowed_lock() {
     // The offer is called through the eval loop (the tree-walker services the narrowed path;
     // the bytecode engine declines offer ops and falls back to it), so both backends exercise
     // `drive_instanced_offer` under two concurrent vCPUs of one domain.
-    for backend in [Backend::TreeWalk, Backend::Bytecode] {
-        let registry = Imports::new()
-            .provide(
-                "bump",
-                HostCap::offer_proc(&provider, "counter", 0).expect("offer resolves"),
-            )
-            .provide("exit", HostCap::exit());
-        let inst = instantiate_with_imports(consumer.clone(), registry).expect("instantiate");
-        let r = inst
-            .run(backend, &RunConfig::default())
-            .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
-        assert_eq!(
-            r.outcome,
-            Outcome::Exited(3),
-            "{backend:?}: three successful concurrent+serial bumps must land exactly, no deadlock"
-        );
-    }
+    let backend = Backend::Bytecode;
+    let registry = Imports::new()
+        .provide(
+            "bump",
+            HostCap::offer_proc(&provider, "counter", 0).expect("offer resolves"),
+        )
+        .provide("exit", HostCap::exit());
+    let inst = instantiate_with_imports(consumer.clone(), registry).expect("instantiate");
+    let r = inst
+        .run(backend, &RunConfig::default())
+        .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+    assert_eq!(
+        r.outcome,
+        Outcome::Exited(3),
+        "{backend:?}: three successful concurrent+serial bumps must land exactly, no deadlock"
+    );
 }
 
 #[test]
@@ -339,7 +338,7 @@ fn a_grouped_host_interface_binds_a_subset_and_dispatches_across_backends() {
         )
         .provide("exit", HostCap::exit());
     let inst = instantiate_with_imports(consumer, registry).expect("instantiate");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
@@ -398,7 +397,7 @@ fn a_grouped_host_interface_from_the_preseeded_builtin_shape_dispatches() {
         )
         .provide("exit", HostCap::exit());
     let inst = instantiate_with_imports(consumer, registry).expect("instantiate");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
@@ -431,7 +430,7 @@ fn a_grouped_import_dispatches_an_op_past_its_first_on_every_backend() {
         )
         .provide("exit", HostCap::exit());
     let inst = instantiate_with_imports(consumer, registry).expect("instantiate");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
@@ -462,7 +461,7 @@ fn a_threaded_offer_keeps_state_across_calls_on_all_three_backends() {
         .provide("exit", HostCap::exit());
     let inst = instantiate_with_imports(consumer, registry).expect("instantiate");
 
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
@@ -497,7 +496,7 @@ fn a_module_declared_threaded_offer_wires_and_runs_on_all_three_backends() {
         .provide("exit", HostCap::exit());
     let inst = instantiate_with_imports(consumer, registry).expect("instantiate");
 
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));

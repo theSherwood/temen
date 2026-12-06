@@ -385,13 +385,12 @@ fn main() {
     // and every process it spawns; each later engine reruns hexer, and every engine runs the
     // program.
     let engines: Vec<temen_run::Backend> = flag("--engine")
-        .unwrap_or_else(|| "tree".to_string())
+        .unwrap_or_else(|| "bytecode".to_string())
         .split(',')
         .map(|e| match e {
-            "tree" => temen_run::Backend::TreeWalk,
             "bytecode" => temen_run::Backend::Bytecode,
             "jit" => temen_run::Backend::Jit,
-            e => panic!("--engine {e}: expected tree, bytecode or jit"),
+            e => panic!("--engine {e}: expected bytecode or jit"),
         })
         .collect();
     let engine = engines[0];

@@ -33,12 +33,10 @@ fn run(inst: &temen_run::Instance, backend: Backend, stdin: &[u8]) -> (Outcome, 
     let out = inst
         .run_with_caps(backend, &RunConfig::default(), &[("posix", cap)])
         .expect("run");
-    if !matches!(backend, Backend::TreeWalk) {
-        assert!(
-            temen_run::runtime_cutover_count() > cut_before,
-            "posix_cap on {backend:?} must execute natively on temen-runtime"
-        );
-    }
+    assert!(
+        temen_run::runtime_cutover_count() > cut_before,
+        "posix_cap on {backend:?} must execute natively on temen-runtime"
+    );
     (out.outcome, out.stdout, posix.stdout())
 }
 
@@ -62,11 +60,6 @@ fn check(backend: Backend) {
         "posix probe ok\n",
         "{backend:?}: the guest's own marker on the powerbox stdout",
     );
-}
-
-#[test]
-fn posix_probe_tree_walker() {
-    check(Backend::TreeWalk);
 }
 
 #[test]
@@ -109,11 +102,6 @@ fn check_pipeline(backend: Backend) {
         "pipeline ok\n",
         "{backend:?}: the shell's marker on the powerbox stdout",
     );
-}
-
-#[test]
-fn pipeline_tree_walker() {
-    check_pipeline(Backend::TreeWalk);
 }
 
 #[test]

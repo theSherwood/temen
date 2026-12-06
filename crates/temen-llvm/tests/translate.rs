@@ -5348,11 +5348,7 @@ fn demo_pg_fprintf_vs_native() {
     };
     // All three engines over mem_fs; then host_fs (a real temp dir) once, to prove the fs-cap file
     // path is backend-agnostic. Each must byte-match native.
-    for backend in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let out = inst
             .run_with_caps(backend, &config(), &[("fs", temen_run::fs::mem_fs())])
             .unwrap_or_else(|e| panic!("pg_fprintf guest run ({backend:?}, mem_fs): {e}"));
@@ -5455,11 +5451,7 @@ fn demo_pg_sscanf_vs_native() {
         env: vec![],
         ..temen_run::RunConfig::default()
     };
-    for backend in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let out = inst
             .run_with_caps(backend, &config(), &[])
             .unwrap_or_else(|e| panic!("pg_sscanf guest run ({backend:?}): {e}"));
@@ -13786,7 +13778,7 @@ int main(void) {
     // — the same tier boundary the chibicc-world pipe witnesses pin (`c_posix.rs` DUAL_WORLD).
     let run = inst
         .run(
-            temen_run::Backend::TreeWalk,
+            temen_run::Backend::Bytecode,
             &temen_run::RunConfig::default(),
         )
         .unwrap_or_else(|e| panic!("core-pipe run failed: {e}"));
@@ -13869,7 +13861,7 @@ int main(void) {
     let (cap, _posix) = temen_run::posix::posix_cap(0, 0, Vec::new());
     let run = inst
         .run_with_caps(
-            temen_run::Backend::TreeWalk,
+            temen_run::Backend::Bytecode,
             &temen_run::RunConfig::default(),
             &[("posix", cap)],
         )
@@ -13908,7 +13900,7 @@ fn bash_exit_code(o: &temen_run::Outcome) -> i32 {
 }
 
 /// The engines every bash gate runs on, as [`run_bash`] names them.
-const BASH_ENGINES: [&str; 3] = ["tree-walker", "coop bytecode", "parallel"];
+const BASH_ENGINES: [&str; 2] = ["coop bytecode", "parallel"];
 
 /// How long one bash session may run before the gate calls it stalled. A session is seconds of work
 /// (the typed interactive ones sleep under 3 s in all), so a minute is generous under CI load and
@@ -13937,7 +13929,6 @@ fn run_bash(
     bounded(&format!("{what} ({engine})"), seen, move || {
         let caps = [("posix", cap)];
         match engine {
-            "tree-walker" => inst.run_with_caps(temen_run::Backend::TreeWalk, &config, &caps),
             "coop bytecode" => inst.run_with_caps(temen_run::Backend::Bytecode, &config, &caps),
             "parallel" => inst.run_with_caps_parallel(&config, &caps),
             other => unreachable!("not a bash engine: {other}"),
@@ -14565,7 +14556,7 @@ fn demo_bash_translates_and_verifies() {
             ],
             ..Default::default()
         };
-        let run = run_bash(&inst, "tree-walker", &config, cap, &posix, "bash -i")
+        let run = run_bash(&inst, "coop bytecode", &config, cap, &posix, "bash -i")
             .expect("bash -i session");
         feeder.join().expect("feeder thread");
         assert_eq!(
@@ -14753,7 +14744,7 @@ fn demo_bash_translates_and_verifies() {
         };
         let run = run_bash(
             &inst,
-            "tree-walker",
+            "coop bytecode",
             &config,
             cap2,
             &posix2,
@@ -14822,7 +14813,7 @@ fn demo_bash_translates_and_verifies() {
         };
         let run = run_bash(
             &inst,
-            "tree-walker",
+            "coop bytecode",
             &config,
             cap3,
             &posix3,
@@ -14891,7 +14882,7 @@ fn demo_bash_translates_and_verifies() {
             ],
             ..Default::default()
         };
-        let run = run_bash(&inst, "tree-walker", &config, cap4, &posix4, "bash -i bg")
+        let run = run_bash(&inst, "coop bytecode", &config, cap4, &posix4, "bash -i bg")
             .expect("bash -i bg session");
         feeder.join().expect("feeder thread");
         assert_eq!(
@@ -14968,7 +14959,7 @@ fn demo_bash_readline_transcript_matches_native() {
         };
         let (cap, posix) = temen_run::posix::posix_cap(0, 0, Vec::new());
         let what = format!("readline bash -c {script:?}");
-        let run = run_bash(&inst, "tree-walker", &config, cap, &posix, &what).expect(&what);
+        let run = run_bash(&inst, "coop bytecode", &config, cap, &posix, &what).expect(&what);
         let native = Command::new(&oracle)
             .arg("-c")
             .arg(script)

@@ -33,7 +33,7 @@ fn run_on(src: &str, backend: Backend) -> i64 {
 }
 
 fn pin_all(src: &str, want: i64) {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         assert_eq!(run_on(src, backend), want, "{backend:?}");
     }
     // #3078 slice 3 — a native fiber's wait is the kernel's.
@@ -172,7 +172,7 @@ block 0 (vsp: i64, varg: i64) {
 fn no_loop_blocking_resume_idles_on_all_backends() {
     // WAIT_TIMED_OUT(2)*100 + 0 — reached only by actually idling until the timer, then resuming.
     // All three production/reference tiers now idle: a spinning alias would return 300 (no loop).
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         assert_eq!(
             run_on(BLOCK_NO_LOOP_TIMED, backend),
             102,
@@ -245,7 +245,7 @@ block 0 (vsp: i64, varg: i64) {
 
 #[test]
 fn no_loop_blocking_resume_wakes_on_cross_vcpu_notify_all_backends() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = run_on(BLOCK_NO_LOOP_NOTIFY, backend);
         assert!(
             r == 17 || r == 117,
@@ -357,7 +357,7 @@ const PROMPT: std::time::Duration = std::time::Duration::from_secs(4);
 
 #[test]
 fn an_unsatisfiable_fiber_wait_faults_promptly_on_the_oracle_and_the_jit() {
-    for backend in [Backend::TreeWalk, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let module = temen_text::parse_module(UNSATISFIABLE_FIBER_WAIT).expect("parse");
         temen_verify::verify_module(&module).expect("verify");
         let instance = instantiate(module).expect("instantiate");

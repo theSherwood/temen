@@ -16,6 +16,7 @@ temen-interp = { workspace = true, optional = true }
 
 [dev-dependencies]
 temen-fs.workspace = true
+temen-kernel.workspace = true
 temen-durable.workspace = true
 temen-text.workspace = true
 temen-verify.workspace = true

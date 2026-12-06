@@ -37,7 +37,7 @@ fn run_bounded(src: String, backend: Backend) -> Result<String, String> {
 
 /// `src` traps `MemoryFault` on every engine.
 fn faults_everywhere(what: &str, src: String) {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         match run_bounded(src.clone(), backend) {
             Err(e) if e.contains("MemoryFault") => {}
             other => panic!("{what} on {backend:?}: expected a MemoryFault, got {other:?}"),
