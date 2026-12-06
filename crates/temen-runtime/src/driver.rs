@@ -737,6 +737,11 @@ pub struct DomainWorld {
     /// (`#3166`): parent's `join` observes this exit while the child domain stays alive for its
     /// remaining threads until the last thread exits or the root tears down.
     root_exit: Mutex<Option<ContextExit>>,
+    /// Join-visible exit published strictly *after* budget refunds and D66 lane release (or, for
+    /// `#3166` live-thread root returns, strictly *after* pager/lane release). `child_join_exit()`
+    /// reads only this field so a parent's non-parking `join`/`poll` never observes a child as
+    /// finished while its `finish_domain` is still refunding memory/tasks or holding its lane.
+    join_exit: Mutex<Option<ContextExit>>,
     /// True only for §14 detached child domains (`spawn_child_domain`): returning from the root
     /// entry leaves live child threads running (`#3166`). POSIX child processes (`pspawn` / `fork`)
     /// keep this `false` so returning from `_start` immediately tears down daemon threads (e.g.
@@ -747,7 +752,10 @@ pub struct DomainWorld {
     /// §2.2 pending page-supply sinks keyed by `reply_waitable.0` for faults served by this
     /// domain's pager export.
     page_sinks: Mutex<HashMap<u64, crate::powerbox::PageSink>>,
-    cleaned: AtomicBool,
+    /// Guards one-time domain cleanup (`unregister_domain`, `refund_mem`, `refund_tasks`,
+    /// `va_pool::give`) with mutual exclusion so a concurrent `finish_domain` cannot advance past
+    /// cleanup and publish `join_exit` before the first caller finishes refunding budgets.
+    cleaned: Mutex<bool>,
     va_pool_charge: u64,
     pub(crate) fuel_chunk: u64,
     pub(crate) quantum: u32,
@@ -1476,10 +1484,11 @@ impl DomainWorld {
             join_waitable: Mutex::new(None),
             end_post: Mutex::new(None),
             root_exit: Mutex::new(None),
+            join_exit: Mutex::new(None),
             keep_alive_on_root_return: AtomicBool::new(false),
             pager: Mutex::new(None),
             page_sinks: Mutex::new(HashMap::new()),
-            cleaned: AtomicBool::new(false),
+            cleaned: Mutex::new(false),
             va_pool_charge,
             fuel_chunk: fuel_chunk.max(1),
             quantum: quantum.max(1),
@@ -1581,10 +1590,11 @@ impl DomainWorld {
             join_waitable: Mutex::new(None),
             end_post: Mutex::new(None),
             root_exit: Mutex::new(None),
+            join_exit: Mutex::new(None),
             keep_alive_on_root_return: AtomicBool::new(false),
             pager: Mutex::new(None),
             page_sinks: Mutex::new(HashMap::new()),
-            cleaned: AtomicBool::new(false),
+            cleaned: Mutex::new(false),
             va_pool_charge: 0,
             fuel_chunk: fuel_chunk.max(1),
             quantum: quantum.max(1),
@@ -3125,18 +3135,14 @@ impl DomainWorld {
         *self.end_post.lock().unwrap_or_else(|e| e.into_inner()) = post;
     }
 
-    /// Exit visible to a parent's `join`/`poll`: either this domain's terminal exit or the
-    /// normal root return published while child threads remain alive (`#3166`).
+    /// Exit visible to a parent's `join`/`poll`: published strictly *after* cleanup and D66 lane
+    /// release (or, for a `#3166` live-thread root return, strictly *after* pager/lane release) so
+    /// a non-parking `join` never observes a child as finished before its budget and lane are back.
     pub(crate) fn child_join_exit(&self) -> Option<ContextExit> {
-        if let Some(exit) = self
-            .root_exit
+        self.join_exit
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-        {
-            return Some(exit);
-        }
-        self.domain.terminal_exit()
     }
 
     /// Complete a §14 child domain's root context (`#3166`): if the root returned normally while
@@ -3166,6 +3172,12 @@ impl DomainWorld {
             }
             self.release_pager_client();
             release_lane();
+            {
+                let mut je = self.join_exit.lock().unwrap_or_else(|e| e.into_inner());
+                if je.is_none() {
+                    *je = Some(exit);
+                }
+            }
             if let Some(jw) = *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) {
                 self.runtime.unregister_wait_check(WaitKey::Object(jw));
                 self.waits
@@ -3473,36 +3485,47 @@ impl DomainWorld {
         for child in children {
             child.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
         }
-        if !self.cleaned.swap(true, Ordering::AcqRel) {
-            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-            {
-                self.cached_kernel_bridge
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-            }
-            self.runtime.unregister_domain(self.domain.id);
-            {
-                let mut fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                for rec in fibers.values_mut() {
-                    rec.mem_charge.take();
+        {
+            let mut cleaned = self.cleaned.lock().unwrap_or_else(|e| e.into_inner());
+            if !*cleaned {
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                {
+                    self.cached_kernel_bridge
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
                 }
+                self.runtime.unregister_domain(self.domain.id);
+                {
+                    let mut fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
+                    for rec in fibers.values_mut() {
+                        rec.mem_charge.take();
+                    }
+                }
+                let grown = std::mem::take(
+                    &mut *self
+                        .grown_mem_bytes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                let mem_bytes = self.image().initial_mem_bytes.saturating_add(grown);
+                self.budgets.refund_mem(self.domain.budget, mem_bytes);
+                self.budgets.refund_tasks(self.domain.budget, 1);
+                temen_mem::va_pool::give(self.va_pool_charge);
+                *cleaned = true;
             }
-            let grown = std::mem::take(
-                &mut *self
-                    .grown_mem_bytes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
-            let mem_bytes = self.image().initial_mem_bytes.saturating_add(grown);
-            self.budgets.refund_mem(self.domain.budget, mem_bytes);
-            self.budgets.refund_tasks(self.domain.budget, 1);
-            temen_mem::va_pool::give(self.va_pool_charge);
         }
         before_notify();
-        // Wake parent joiner strictly *after* tearing down children, refunding mem/tasks, and
-        // releasing our D66 lane so an immediate `Budget.read` or re-spawn after `join` always
-        // sees the released budget and lane.
+        // Publish `join_exit` and wake any parent joiner strictly *after* tearing down children,
+        // refunding mem/tasks, and releasing our D66 lane so an immediate `Budget.read` or
+        // re-spawn after `join` (whether parking or non-parking) always sees the released budget
+        // and lane.
+        {
+            let mut je = self.join_exit.lock().unwrap_or_else(|e| e.into_inner());
+            if je.is_none() {
+                *je = self.domain.terminal_exit();
+            }
+        }
         if let Some(jw) = *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) {
             self.runtime.unregister_wait_check(WaitKey::Object(jw));
             self.waits
@@ -4036,6 +4059,9 @@ impl DomainWorld {
         !self.runtime.external_wake
             && !self.runtime.has_in_flight_offloads()
             && !self.runtime.has_deadline.load(Ordering::Relaxed)
+            && !self.waits.has_pending_wakes()
+            && !self.domain.poll_flags().contains(PollFlags::FREEZE)
+            && !crate::durable::is_window_unwinding(self)
     }
 
     pub(crate) fn enter_spawned_carrier(self: &Arc<Self>) -> SpawnedCarrierGuard {
@@ -11049,5 +11075,73 @@ block 0 (v0: i64) {
         let list = issued.lock().unwrap();
         assert_eq!(list.len(), 10);
         assert!(list.iter().all(|w| w.upgrade().is_none()));
+    }
+
+    #[test]
+    fn child_join_exit_waits_for_finish_domain_refunds_and_lane_release() {
+        let m = temen_text::parse_module(
+            "memory 16\nfunc () -> (i64) {\nblock 0 () {\n  v0 = i64.const 0\n  return v0\n}\n}\n",
+        )
+        .unwrap();
+        let eng = compile_bytecode(&m).unwrap();
+        let cfg = RunConfig {
+            limits: temen_kernel::Limits {
+                mem: 1 << 18,
+                tasks: 4,
+                ..temen_kernel::Limits::default()
+            },
+            ..RunConfig::default()
+        };
+        let world = DomainWorld::new(eng, cfg).unwrap();
+        let snap_before = world.budgets.snapshot();
+        assert!(snap_before[0].used_mem > 0);
+        assert!(snap_before[0].used_tasks > 0);
+
+        // Calling `ctl.end()` alone records `domain.terminal_exit()` BEFORE `finish_domain` has
+        // refunded memory/tasks or released the D66 lane. `child_join_exit()` must remain `None`
+        // so a parent's non-parking `join` cannot observe the child as finished too early.
+        let exit = ContextExit::Returned(vec![42]);
+        world.ctl.end(exit.clone());
+        assert_eq!(world.domain.terminal_exit(), Some(exit.clone()));
+        assert_eq!(world.child_join_exit(), None);
+
+        let mut lane_released_before_publish = false;
+        world.finish_domain_with_release(exit.clone(), || {
+            let snap_mid = world.budgets.snapshot();
+            assert_eq!(
+                snap_mid[0].used_mem, 0,
+                "mem must be refunded before before_notify"
+            );
+            assert_eq!(
+                snap_mid[0].used_tasks, 0,
+                "tasks must be refunded before before_notify"
+            );
+            assert_eq!(
+                world.child_join_exit(),
+                None,
+                "join_exit must not be published until before_notify releases the D66 lane"
+            );
+            lane_released_before_publish = true;
+        });
+
+        assert!(lane_released_before_publish);
+        assert_eq!(world.child_join_exit(), Some(exit));
+    }
+
+    #[test]
+    fn can_detect_parallel_deadlock_suppressed_by_freeze_flag() {
+        let m = temen_text::parse_module(
+            "memory 16\nfunc () -> (i64) {\nblock 0 () {\n  v0 = i64.const 0\n  return v0\n}\n}\n",
+        )
+        .unwrap();
+        let eng = compile_bytecode(&m).unwrap();
+        let world = DomainWorld::new(eng, RunConfig::default()).unwrap();
+        assert!(world.can_detect_parallel_deadlock());
+
+        world.ctl.trigger_freeze();
+        assert!(
+            !world.can_detect_parallel_deadlock(),
+            "parallel deadlock detection must not fire while a durable freeze is in progress"
+        );
     }
 }

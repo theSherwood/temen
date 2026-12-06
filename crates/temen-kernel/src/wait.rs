@@ -312,6 +312,11 @@ struct WaitState {
 pub struct WaitIndex {
     stripes: FutexStripes,
     state: Mutex<WaitState>,
+    /// Number of dequeued waiters currently in transit between `state` unlock and
+    /// `WaitSlot::wake` (which decrements the runtime's untimed-blocked carrier count).
+    /// Checked by parallel deadlock detection so a preempted `deliver_wakes` never causes a
+    /// false-positive `ThreadFault`.
+    pending_wakes: AtomicU64,
     on_wake: Option<WakeCallback>,
 }
 
@@ -332,8 +337,14 @@ impl WaitIndex {
                 paused_domains: std::collections::HashSet::new(),
                 revoked_domains: std::collections::HashSet::new(),
             }),
+            pending_wakes: AtomicU64::new(0),
             on_wake,
         }
+    }
+
+    /// True while any waiter removed from a wait queue is still awaiting `WaitSlot::wake`.
+    pub fn has_pending_wakes(&self) -> bool {
+        self.pending_wakes.load(Ordering::SeqCst) != 0
     }
 
     /// Dekker-ordered futex registration (no interrupt-pending check).
@@ -509,6 +520,10 @@ impl WaitIndex {
                     queues.remove(&key);
                 }
             }
+            if !woken.is_empty() {
+                self.pending_wakes
+                    .fetch_add(woken.len() as u64, Ordering::SeqCst);
+            }
         }
         self.deliver_wakes(woken, reason)
     }
@@ -579,6 +594,10 @@ impl WaitIndex {
                 for k in empty_keys {
                     st.queues.remove(&k);
                 }
+            }
+            if !woken.is_empty() {
+                self.pending_wakes
+                    .fetch_add(woken.len() as u64, Ordering::SeqCst);
             }
         }
         let n = self.deliver_wakes(woken, reason);
@@ -658,6 +677,10 @@ impl WaitIndex {
             for k in empty_keys {
                 st.queues.remove(&k);
             }
+            if !woken.is_empty() {
+                self.pending_wakes
+                    .fetch_add(woken.len() as u64, Ordering::SeqCst);
+            }
             was_paused
         };
         if was_paused {
@@ -696,10 +719,15 @@ impl WaitIndex {
                     st.queues.remove(&key);
                 }
             }
+            if found.is_some() {
+                self.pending_wakes.fetch_add(1, Ordering::SeqCst);
+            }
             found
         };
         if let Some(entry) = removed {
-            if entry.slot.wake(reason) {
+            let woke = entry.slot.wake(reason);
+            self.pending_wakes.fetch_sub(1, Ordering::SeqCst);
+            if woke {
                 if let Some(cb) = &self.on_wake {
                     cb(entry.spec, reason);
                 }
@@ -744,6 +772,10 @@ impl WaitIndex {
             for k in empty_keys {
                 st.queues.remove(&k);
             }
+            if !woken.is_empty() {
+                self.pending_wakes
+                    .fetch_add(woken.len() as u64, Ordering::SeqCst);
+            }
         }
         self.deliver_wakes(woken, reason)
     }
@@ -771,6 +803,10 @@ impl WaitIndex {
             }
             for k in empty_keys {
                 st.queues.remove(&k);
+            }
+            if !woken.is_empty() {
+                self.pending_wakes
+                    .fetch_add(woken.len() as u64, Ordering::SeqCst);
             }
         }
         self.deliver_wakes(woken, reason)
@@ -825,7 +861,9 @@ impl WaitIndex {
     fn deliver_wakes(&self, woken: Vec<WaiterEntry>, reason: WakeReason) -> u32 {
         let mut n = 0u32;
         for entry in woken {
-            if entry.slot.wake(reason) {
+            let woke = entry.slot.wake(reason);
+            self.pending_wakes.fetch_sub(1, Ordering::SeqCst);
+            if woke {
                 n += 1;
                 if let Some(cb) = &self.on_wake {
                     cb(entry.spec, reason);
@@ -1145,5 +1183,93 @@ mod tests {
         assert_eq!(s0.poll(), Some(WakeReason::Revoked));
         assert_eq!(idx.total_parked(), 0);
         assert_eq!(idx.stripe_total(), 0);
+        assert!(!idx.has_pending_wakes());
+    }
+
+    #[test]
+    fn pending_wakes_is_balanced_across_all_wake_paths() {
+        let idx = WaitIndex::default();
+        assert!(!idx.has_pending_wakes());
+        let fk = WaitKey::Futex {
+            space: MemSpaceId(1),
+            offset: 128,
+        };
+        let spec = |ctx| WaiterSpec {
+            domain: DomainId(0),
+            ctx: ContextId(ctx),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+
+        let _ = idx.register_futex(fk, spec(1), || true);
+        assert_eq!(idx.notify(fk, 1, WakeReason::Ready), 1);
+        assert!(!idx.has_pending_wakes());
+
+        let _ = idx.register_futex(fk, spec(2), || true);
+        assert!(idx.cancel(fk, ContextId(2), WakeReason::Timeout));
+        assert!(!idx.has_pending_wakes());
+
+        let _ = idx.register_futex(fk, spec(3), || true);
+        assert_eq!(idx.wake_domain(DomainId(0), WakeReason::Freeze, false), 1);
+        assert!(!idx.has_pending_wakes());
+
+        let _ = idx.register_futex(fk, spec(4), || true);
+        assert_eq!(
+            idx.wake_context(DomainId(0), ContextId(4), WakeReason::Revoked),
+            1
+        );
+        assert!(!idx.has_pending_wakes());
+
+        let _ = idx.register_futex(fk, spec(5), || true);
+        assert_eq!(idx.set_domain_paused(DomainId(0), true), 1);
+        assert!(!idx.has_pending_wakes());
+        assert_eq!(idx.set_domain_paused(DomainId(0), false), 0);
+
+        let _ = idx.register_futex(fk, spec(6), || true);
+        assert_eq!(idx.revoke_domain(DomainId(0)), 1);
+        assert!(!idx.has_pending_wakes());
+    }
+
+    /// Deterministically pin the window between `WaitIndex` removing a waiter from `st.queues` and
+    /// `WaitSlot::wake` decrementing the untimed-blocked carrier count: `has_pending_wakes()` must
+    /// stay `true` throughout that window so parallel deadlock detection cannot false-positive.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn pending_wakes_stays_true_until_slot_wake_completes() {
+        let idx = std::sync::Arc::new(WaitIndex::default());
+        let fk = WaitKey::Futex {
+            space: MemSpaceId(1),
+            offset: 256,
+        };
+        let spec = WaiterSpec {
+            domain: DomainId(0),
+            ctx: ContextId(1),
+            kind: ContextKind::Root,
+            interruptible: false,
+        };
+        let slot = match idx.register_futex(fk, spec, || true) {
+            RegisteredPark::Parked { slot, .. } => slot,
+            _ => unreachable!("waiter must park"),
+        };
+
+        // Hold `slot.state` so `wake_domain` dequeues the waiter, drops `idx.state`, and blocks
+        // right before `slot.wake(WakeReason::Freeze)` can complete.
+        let slot_guard = lock_unpoisoned(&slot.state);
+        let idx2 = std::sync::Arc::clone(&idx);
+        let waker =
+            std::thread::spawn(move || idx2.wake_domain(DomainId(0), WakeReason::Freeze, false));
+
+        while idx.total_parked() > 0 {
+            std::thread::yield_now();
+        }
+        assert!(
+            idx.has_pending_wakes(),
+            "dequeued waiter not yet delivered to slot.wake must report pending_wakes > 0"
+        );
+
+        drop(slot_guard);
+        assert_eq!(waker.join().unwrap(), 1);
+        assert!(!idx.has_pending_wakes());
+        assert_eq!(slot.poll(), Some(WakeReason::Freeze));
     }
 }
