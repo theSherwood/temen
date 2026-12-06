@@ -28,7 +28,6 @@ mod peval_capture;
 use std::process::Command;
 
 use peval_capture::{discover, dispatch_block, Located, TargetDesc};
-use temen_interp::Value;
 use temen_ir::{Module, Terminator};
 
 // A pure accumulator loop, register-VM style: apply `reg[1] += 7` a runtime-`n` times, counting down
@@ -164,13 +163,13 @@ fn discovery_generalizes_to_a_register_vm() {
     let stride = 8u64;
     let input: i64 = 8;
     let make_insp = || {
-        temen_interp::Inspector::attach(
+        temen_run::debug::Inspector::attach(
             &built.module,
             built.run,
             &[
-                Value::I64(built.sp),
-                Value::I64(built.prog_addr),
-                Value::I64(input),
+                temen_run::debug::Value::I64(built.sp),
+                temen_run::debug::Value::I64(built.prog_addr),
+                temen_run::debug::Value::I64(input),
             ],
             u64::MAX,
         )

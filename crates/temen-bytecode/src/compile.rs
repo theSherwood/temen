@@ -629,6 +629,10 @@ pub struct CompiledFunc {
     pub pc_to_ir: Vec<(u32, u32)>,
     /// Per-block SSA `ValIdx -> reg` map retained for `debug.var` (`Ssa`, `SsaList`, `WindowVia`).
     pub val_regs: Vec<Vec<u32>>,
+    /// Per-block SSA `ValIdx -> defining inst + 1` (`0` for block params and captures, `ii + 1`
+    /// for results of instruction `ii`) so debugger reads return `None` before the defining
+    /// instruction has executed.
+    pub val_def_inst: Vec<Vec<u32>>,
 }
 
 /// Initial static data segment copied into a fresh domain window.
@@ -817,14 +821,18 @@ fn compile_func(
     // Pass 1: assign a flat register index to every block-local ValIdx.
     // Captures alias the ancestor's register directly (zero runtime copies).
     let mut val_regs: Vec<Vec<u32>> = Vec::with_capacity(f.blocks.len());
+    let mut val_def_inst: Vec<Vec<u32>> = Vec::with_capacity(f.blocks.len());
     let mut param_bases: Vec<u32> = Vec::with_capacity(f.blocks.len());
     let mut next_reg: u32 = 0;
 
     for b in &f.blocks {
-        let mut regs = Vec::with_capacity(b.params.len() + b.captures.len() + b.insts.len());
+        let cap = b.params.len() + b.captures.len() + b.insts.len();
+        let mut regs = Vec::with_capacity(cap);
+        let mut defs = Vec::with_capacity(cap);
         param_bases.push(next_reg);
         for _ in 0..b.params.len() {
             regs.push(next_reg);
+            defs.push(0);
             next_reg = next_reg
                 .checked_add(1)
                 .ok_or(CompileError::TooManyRegs(func_idx))?;
@@ -832,17 +840,21 @@ fn compile_func(
         for &(anc_blk, anc_val) in &b.captures {
             let r = val_regs[anc_blk as usize][anc_val as usize];
             regs.push(r);
+            defs.push(0);
         }
-        for inst in &b.insts {
+        for (ii, inst) in b.insts.iter().enumerate() {
             let n = inst_result_count(m, inst, func_results)?;
+            let def_after = (ii as u32).saturating_add(1);
             for _ in 0..n {
                 regs.push(next_reg);
+                defs.push(def_after);
                 next_reg = next_reg
                     .checked_add(1)
                     .ok_or(CompileError::TooManyRegs(func_idx))?;
             }
         }
         val_regs.push(regs);
+        val_def_inst.push(defs);
     }
 
     // Pass 2: emit instructions per block, recording each block's starting PC and pending
@@ -1745,5 +1757,6 @@ fn compile_func(
         arg_regs,
         pc_to_ir,
         val_regs,
+        val_def_inst,
     })
 }

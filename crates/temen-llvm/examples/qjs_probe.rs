@@ -131,21 +131,21 @@ fn main() {
         }
     };
     let mut insp = inst.debug_attach(Vec::new(), 200_000_000);
-    insp.set_breakpoint(temen_interp::IrPc {
+    insp.set_breakpoint(temen_run::debug::IrPc {
         module: 0,
         func: jci,
         block: 0,
         inst: 0,
     });
     match insp.run_until_stop() {
-        temen_interp::Stop::Break {
-            reason: temen_interp::StopReason::Breakpoint,
+        temen_run::debug::Stop::Break {
+            reason: temen_run::debug::StopReason::Breakpoint,
             ..
         } => {
             print!("  BROKE at JS_CallInternal entry — params: ");
             for i in 0..f.params.len() {
                 match insp.read_ir_value(0, i) {
-                    Some(temen_interp::Value::I64(v)) => print!("a{i}={v:#x} "),
+                    Some(temen_run::debug::Value::I64(v)) => print!("a{i}={v:#x} "),
                     other => print!("a{i}={other:?} "),
                 }
             }
@@ -187,7 +187,7 @@ fn drive_js_loop(m: &temen_ir::Module, jci: u32) {
     };
     let mut insp = inst.debug_attach(js.to_vec(), 2_000_000_000);
     for &(bi, _) in &brt {
-        insp.set_breakpoint(temen_interp::IrPc {
+        insp.set_breakpoint(temen_run::debug::IrPc {
             module: 0,
             func: jci,
             block: bi,
@@ -197,11 +197,11 @@ fn drive_js_loop(m: &temen_ir::Module, jci: u32) {
     let mut hits: BTreeMap<usize, usize> = BTreeMap::new();
     for _ in 0..50_000 {
         match insp.run_until_stop() {
-            temen_interp::Stop::Break {
-                reason: temen_interp::StopReason::Breakpoint,
+            temen_run::debug::Stop::Break {
+                reason: temen_run::debug::StopReason::Breakpoint,
                 pc,
             } => *hits.entry(pc.block).or_default() += 1,
-            temen_interp::Stop::Finished { .. } => break,
+            temen_run::debug::Stop::Finished { .. } => break,
             _ => break,
         }
     }

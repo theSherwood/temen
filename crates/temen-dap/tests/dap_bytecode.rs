@@ -1692,16 +1692,17 @@ fn launch_succeeds(text: &str, extra: Vec<(&str, Json)>) -> bool {
 
 #[test]
 fn block_stdin_launch_gate_is_fail_closed() {
-    // The tree-walker has no blocking-stdin mode: fail the launch, don't silently EOF.
+    // Retired/unknown engine names (e.g. `"treewalk"`) fail the launch closed.
     assert!(
         !launch_succeeds(
             LOOP_SUM_DBG,
             vec![
+                ("engine", Json::s("treewalk")),
                 ("powerbox", Json::s("onramp")),
                 ("blockStdin", Json::Bool(true)),
             ],
         ),
-        "treewalk + blockStdin must fail the launch"
+        "retired treewalk engine must fail the launch"
     );
     // A deny-all (no powerbox) session has no stdin capability to block on.
     assert!(

@@ -6,10 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
-# Interpreter-backed Debug Adapter Protocol server (DEBUGGING.md W5): a thin translation of DAP
-# requests onto the `temen-interp` `Inspector`, so an editor (VS Code) sets source breakpoints and
-# inspects source variables while the interpreter is the stepping engine — no DWARF, no JIT. JSON
-# is hand-rolled (no serde), matching the workspace's minimal-dependency, escape-TCB-light ethos.
+# Debug Adapter Protocol server (DEBUGGING.md W5): a thin translation of DAP requests onto
+# `temen-runtime::RuntimeDebugSession`, so an editor (VS Code) sets source breakpoints and
+# inspects source variables while the bytecode runtime is the stepping engine — no DWARF, no JIT.
+# JSON is hand-rolled (no serde), matching the workspace's minimal-dependency, escape-TCB-light ethos.
 
 [lib]
 name = "temen_dap"
@@ -18,7 +18,6 @@ path = "src/lib.rs"
 [dependencies]
 temen-ir.workspace = true
 temen-text.workspace = true
-temen-interp.workspace = true
 temen-kernel.workspace = true
 temen-bytecode.workspace = true
 temen-runtime = { path = "../temen-runtime", default-features = false }

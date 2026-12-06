@@ -30,9 +30,10 @@
 //! Run: `cargo test -p temen-llvm --test lua_futamura_rolled -- --nocapture`
 //! (add `--features temen-peval/trace` to print the first specializer blocker while iterating).
 
-use temen_interp::{IrPc, Stop, StopReason, Value, WatchKind};
+use temen_interp::Value;
 use temen_ir::{Block, Func, Inst, LoadOp, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
+use temen_run::debug::{IrPc, Stop, StopReason, Value as DebugValue, WatchKind};
 
 const SCRIPT: &str = "local x = 0\nfor i = 1, 50 do x = x + 3 end\nreturn x\n";
 const CAPTURE_LEN: usize = 8 << 20;
@@ -102,7 +103,7 @@ fn capture_loop_entry(m: &Module, luav: u32) -> LoopEntry {
             ..
         } => {
             let g = |i| match insp.read_ir_value(0, i) {
-                Some(Value::I64(v)) => v,
+                Some(DebugValue::I64(v)) => v,
                 o => panic!("{o:?}"),
             };
             (g(0), g(1) as u64, g(2) as u64)

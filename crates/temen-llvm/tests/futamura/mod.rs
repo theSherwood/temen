@@ -31,12 +31,12 @@
 
 use std::collections::BTreeMap;
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, PretailcallModel, SpecArg,
     SpecConfig, TailSite,
 };
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 pub const CAP: usize = 8 << 20;
 
@@ -287,7 +287,7 @@ pub fn auto_build(script: &str) -> AutoBuild {
                     c_sites.push(ra);
                 }
             }
-            let rd_val = |insp: &temen_interp::Inspector, idx: u32| match insp
+            let rd_val = |insp: &temen_run::debug::Inspector, idx: u32| match insp
                 .read_ir_value(0, idx as usize)
             {
                 Some(Value::I64(v)) => v,

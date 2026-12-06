@@ -163,9 +163,9 @@ fn lua_futamura_roi() {
 // `lua_futamura_rolled.rs` (loop-body safepoint capture + `dynamic_cells`), kept verbatim.
 // ---------------------------------------------------------------------------------------------
 
-use temen_interp::{IrPc, Stop, StopReason, Value, WatchKind};
 use temen_ir::{Block, Func, Inst, LoadOp, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
+use temen_run::debug::{IrPc, Stop, StopReason, Value, WatchKind};
 
 const ROLL_SCRIPT: &str = "local x = 0\nfor i = 1, 50 do x = x + 3 end\nreturn x\n";
 const CAPTURE_LEN: usize = 8 << 20;

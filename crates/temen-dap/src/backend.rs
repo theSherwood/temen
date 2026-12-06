@@ -3,26 +3,25 @@
 //! `BytecodeBackend` drives `temen_runtime::RuntimeDebugSession` (`Engine::Bytecode` +
 //! `DomainWorld` + `StdPowerbox` + `DeclaredCapHub` + `temen_fs::MemFsHandle`), all
 //! `#![forbid(unsafe_code)]` and `wasm32`/`wasm64`-clean (`default-features = false`).
-//!
-//! `impl Debuggee for Inspector` remains as a thin compatibility adapter for the `"treewalk"`
-//! launch mode until Stage 3c retires `temen-interp`'s old runtime.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
+pub use temen_bytecode::debug::WatchKind;
 use temen_bytecode::debug::{
     func_name as bc_func_name, source_loc as bc_source_loc, IrPc as BcIrPc, VarValue as BcVarValue,
-    WatchKind as BcWatchKind,
 };
 use temen_fs::{FsSeed, MemFsHandle};
-use temen_interp::{
-    Inspector, IrPc, SourceLoc, Stop, StopReason, Trap, Value, VarValue, WatchId, WatchKind,
-};
-use temen_ir::{DebugInfo, Encoding, FuncIdx, Inst, Module, TypeDef, ValType};
-use temen_kernel::{ContextExit, DomainId, Limits, PageProt, Trap as KernelTrap};
+use temen_ir::{DebugInfo, FuncIdx, Inst, Module, ValType};
+pub use temen_kernel::Trap;
+use temen_kernel::{ContextExit, DomainId, Limits, PageProt};
 use temen_runtime::debug::{
-    AccessSinkFn, BlockedOn, DebugStop, JournalPolicy, MemEvent, SchedSinkFn, SchedTraceEvent,
-    CHECKPOINT_STRIDE as RT_CHECKPOINT_STRIDE,
+    reg_to_debug_value as reg_to_value, AccessSinkFn, BlockedOn, DebugStop, JournalPolicy,
+    MemEvent, SchedSinkFn, SchedTraceEvent, CHECKPOINT_STRIDE as RT_CHECKPOINT_STRIDE,
+};
+pub use temen_runtime::debug::{
+    DebugValue as Value, DebugVarValue as VarValue, InspectorStop as Stop, ModulePc as IrPc,
+    SourceLoc, StopReason, WatchId,
 };
 use temen_runtime::{
     compile_bytecode, CapRouter, DeclaredCapHub, GrantKind, InitialGrant, RunConfig,
@@ -73,52 +72,14 @@ fn module_spawns_threads(m: &Module) -> bool {
 }
 
 fn value_to_i64(v: Value) -> i64 {
-    match v {
-        Value::I32(x) => x as i64,
-        Value::I64(x) => x,
-        Value::F32(x) => x.to_bits() as i64,
-        Value::F64(x) => x.to_bits() as i64,
-        Value::Ref(x) => x as i64,
-        Value::V128(b) => i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-    }
+    v.to_raw_i64()
 }
 
 fn raw_to_value(raw: i64, ty: Option<ValType>) -> Value {
-    match ty {
-        Some(ValType::I32) => Value::I32(raw as i32),
-        Some(ValType::F32) => Value::F32(f32::from_bits(raw as u32)),
-        Some(ValType::F64) => Value::F64(f64::from_bits(raw as u64)),
-        Some(ValType::Ref) => Value::Ref(raw as u64),
-        _ => Value::I64(raw),
-    }
+    Value::from_raw_i64(raw, ty)
 }
 
-fn map_trap(t: KernelTrap) -> Trap {
-    match t {
-        KernelTrap::OutOfFuel => Trap::OutOfFuel,
-        KernelTrap::DivByZero => Trap::DivByZero,
-        KernelTrap::IntOverflow => Trap::IntOverflow,
-        KernelTrap::MemoryFault => Trap::MemoryFault,
-        KernelTrap::StackOverflow => Trap::StackOverflow,
-        KernelTrap::IndirectCallType => Trap::IndirectCallType,
-        KernelTrap::Unreachable => Trap::Unreachable,
-        KernelTrap::BadConversion => Trap::BadConversion,
-        KernelTrap::CapFault => Trap::CapFault,
-        KernelTrap::Exit(c) => Trap::Exit(c),
-        KernelTrap::ThreadFault | KernelTrap::FiberFault | KernelTrap::Malformed => Trap::CapFault,
-        KernelTrap::Killed => Trap::OutOfFuel,
-    }
-}
-
-fn to_bc_watch_kind(k: WatchKind) -> BcWatchKind {
-    match k {
-        WatchKind::Read => BcWatchKind::Read,
-        WatchKind::Write => BcWatchKind::Write,
-        WatchKind::ReadWrite => BcWatchKind::ReadWrite,
-    }
-}
-
-fn to_interp_pc(module: u32, pc: BcIrPc) -> IrPc {
+fn to_dap_pc(module: u32, pc: BcIrPc) -> IrPc {
     IrPc {
         module,
         func: pc.func,
@@ -135,48 +96,8 @@ fn to_bc_pc(pc: IrPc) -> BcIrPc {
     }
 }
 
-fn reg_to_value(
-    r: temen_bytecode::Reg,
-    di: Option<&DebugInfo>,
-    func: u32,
-    name: &str,
-    width: usize,
-) -> Value {
-    if let Some(di) = di {
-        if let Some(v) = di
-            .vars
-            .iter()
-            .find(|v| (v.func == func || v.func == u32::MAX) && v.name == name)
-        {
-            if let Some(tid) = v.type_id {
-                if let Some(TypeDef::Base { encoding, size, .. }) = di.types.get(tid as usize) {
-                    match (encoding, *size) {
-                        (Encoding::Float, 4) => return Value::F32(r.f32()),
-                        (Encoding::Float, 8) => return Value::F64(r.f64()),
-                        (_, 1..=4) => return Value::I32(r.i32()),
-                        (_, 16) => return Value::V128(r.0.to_le_bytes()),
-                        _ => return Value::I64(r.i64()),
-                    }
-                }
-            }
-            match v.ty.as_str() {
-                "float" | "f32" => return Value::F32(r.f32()),
-                "double" | "f64" => return Value::F64(r.f64()),
-                "v128" => return Value::V128(r.0.to_le_bytes()),
-                "i32" | "int" | "unsigned int" | "signed int" => return Value::I32(r.i32()),
-                _ => {}
-            }
-        }
-    }
-    match width {
-        16 => Value::V128(r.0.to_le_bytes()),
-        4 => Value::I32(r.i32()),
-        _ => Value::I64(r.i64()),
-    }
-}
-
-/// The ~20 debug operations `DapServer` drives, abstracted behind a trait so `BytecodeBackend`
-/// (`temen-runtime::RuntimeDebugSession`) and the legacy `Inspector` share one DAP server.
+/// The ~20 debug operations `DapServer` drives on [`BytecodeBackend`]
+/// (`temen-runtime::RuntimeDebugSession`).
 pub trait Debuggee {
     // --- execution -------------------------------------------------------------------------------
     fn run_until_stop(&mut self) -> Stop;
@@ -315,85 +236,6 @@ pub trait Debuggee {
     }
     fn fs_image(&self) -> Vec<u8> {
         temen_fs::encode_image(&[], &[])
-    }
-}
-
-/// Legacy tree-walker backend (`engine: "treewalk"`), retained strictly until Stage 3c retires
-/// `temen-interp::Inspector`.
-impl Debuggee for Inspector {
-    fn run_until_stop(&mut self) -> Stop {
-        Inspector::run_until_stop(self)
-    }
-    fn step(&mut self) -> Stop {
-        Inspector::step(self)
-    }
-    fn step_over(&mut self) -> Stop {
-        Inspector::step_over(self)
-    }
-    fn step_out(&mut self) -> Stop {
-        Inspector::step_out(self)
-    }
-    fn step_back(&mut self) -> Stop {
-        Inspector::step_back(self)
-    }
-    fn seek(&mut self, t: u64) -> Stop {
-        Inspector::seek(self, t)
-    }
-    fn set_breakpoint(&mut self, pc: IrPc) {
-        Inspector::set_breakpoint(self, pc)
-    }
-    fn clear_breakpoint(&mut self, pc: IrPc) -> bool {
-        Inspector::clear_breakpoint(self, pc)
-    }
-    fn set_line_breakpoints(&mut self, file: &str, lines: Vec<u32>) -> Vec<Option<u32>> {
-        Inspector::set_line_breakpoints(self, file, lines)
-    }
-    fn set_watchpoint(&mut self, addr: u64, len: u64, kind: WatchKind) -> Option<WatchId> {
-        Some(Inspector::set_watchpoint(self, addr, len, kind))
-    }
-    fn clear_watchpoint(&mut self, id: WatchId) -> bool {
-        Inspector::clear_watchpoint(self, id)
-    }
-    fn set_value_watchpoint(
-        &mut self,
-        frame_from_top: usize,
-        name: &str,
-        kind: WatchKind,
-    ) -> Option<WatchId> {
-        Inspector::set_value_watchpoint(self, frame_from_top, name, kind)
-    }
-    fn frame_pcs(&self) -> Vec<IrPc> {
-        Inspector::frame_pcs(self)
-    }
-    fn debug_info(&self, module: u32) -> Option<Arc<DebugInfo>> {
-        Inspector::debug_info(self, module)
-    }
-    fn read_var(&self, frame_from_top: usize, name: &str, width: usize) -> Option<VarValue> {
-        Inspector::read_var(self, frame_from_top, name, width)
-    }
-    fn var_addr(&self, frame_from_top: usize, name: &str) -> Option<u64> {
-        Inspector::var_addr(self, frame_from_top, name)
-    }
-    fn read_window(&self, addr: u64, len: usize) -> Result<Vec<u8>, Trap> {
-        Inspector::read_window(self, addr, len)
-    }
-    fn fault_addr(&self) -> Option<u64> {
-        Inspector::fault_addr(self)
-    }
-    fn threads(&self) -> Vec<u64> {
-        Inspector::threads(self)
-    }
-    fn select_task(&mut self, id: u64) -> bool {
-        Inspector::select_task(self, id)
-    }
-    fn stopped_task(&self) -> Option<u64> {
-        Inspector::stopped_task(self)
-    }
-    fn turn(&self) -> u64 {
-        Inspector::turn(self)
-    }
-    fn clock(&self) -> u64 {
-        Inspector::clock(self)
     }
 }
 
@@ -671,8 +513,8 @@ impl BytecodeBackend {
         self.sess.checkpoint_count()
     }
 
-    pub fn checkpoint_refusal(&self) -> Option<temen_interp::moment::Refusal> {
-        None
+    pub fn set_schedule(&mut self, plan: Option<Vec<u64>>) {
+        self.sess.set_sched_plan(plan);
     }
 
     fn map_exit(&self, exit: &ContextExit) -> Stop {
@@ -692,13 +534,13 @@ impl BytecodeBackend {
                 Stop::Finished(Ok(vals))
             }
             ContextExit::Exited(code) => Stop::Finished(Err(Trap::Exit(*code))),
-            ContextExit::Trapped(t) => Stop::Finished(Err(map_trap(*t))),
+            ContextExit::Trapped(t) => Stop::Finished(Err(*t)),
         }
     }
 
     fn current_pc(&self) -> Option<IrPc> {
         let pc = self.sess.current_ir_pc()?;
-        Some(to_interp_pc(self.sess.selected_module(), pc))
+        Some(to_dap_pc(self.sess.selected_module(), pc))
     }
 
     fn idle_stop(&self) -> Stop {
@@ -743,7 +585,7 @@ impl BytecodeBackend {
             DebugStop::Step => self.step_stop(),
             DebugStop::Breakpoint(pc) => Stop::Break {
                 reason: StopReason::Breakpoint,
-                pc: to_interp_pc(self.sess.selected_module(), pc),
+                pc: to_dap_pc(self.sess.selected_module(), pc),
             },
             DebugStop::MemWatch { access, .. } => match self.current_pc() {
                 Some(pc) => Stop::Break {
@@ -888,7 +730,7 @@ impl Debuggee for BytecodeBackend {
     }
 
     fn set_watchpoint(&mut self, addr: u64, len: u64, kind: WatchKind) -> Option<WatchId> {
-        let raw = self.sess.add_mem_watch(addr, len, to_bc_watch_kind(kind));
+        let raw = self.sess.add_mem_watch(addr, len, kind);
         let wid = WatchId::from_raw(raw);
         self.mem_watch_ids.push((wid, raw));
         Some(wid)
@@ -926,7 +768,7 @@ impl Debuggee for BytecodeBackend {
         self.sess
             .frames()
             .into_iter()
-            .map(|pc| to_interp_pc(m, pc))
+            .map(|pc| to_dap_pc(m, pc))
             .collect()
     }
 
@@ -962,7 +804,7 @@ impl Debuggee for BytecodeBackend {
     }
 
     fn read_window(&self, addr: u64, len: usize) -> Result<Vec<u8>, Trap> {
-        self.sess.read_window(addr, len).map_err(map_trap)
+        self.sess.read_window(addr, len)
     }
 
     fn fault_addr(&self) -> Option<u64> {

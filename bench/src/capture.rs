@@ -16,8 +16,8 @@
 
 #![allow(dead_code)]
 
-use temen_interp::{Inspector, IrPc, Stop, StopReason};
 use temen_ir::{Module, Terminator};
+use temen_run::debug::{Inspector, IrPc, Stop, StopReason};
 
 /// The **static** shape of an interpreter's state, the part that does not depend on a particular run.
 pub struct TargetDesc {

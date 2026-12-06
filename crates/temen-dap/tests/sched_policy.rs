@@ -5,8 +5,7 @@
 //! genuinely varies the interleaving); a forced switch lands at a deterministic turn and survives
 //! `seek`; everything fails closed off the threaded bytecode path.
 
-use temen_dap::{BytecodeBackend, DapServer, Debuggee, Json};
-use temen_interp::{IrPc, Stop};
+use temen_dap::{BytecodeBackend, DapServer, Debuggee, IrPc, Json, Stop};
 use temen_text::parse_module;
 
 /// Two workers race load/add/store on mem[16384] (counter cell above the #1094 NULL guard); the

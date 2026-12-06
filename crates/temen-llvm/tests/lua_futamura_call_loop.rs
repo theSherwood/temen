@@ -20,11 +20,11 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_call_loop -- --nocapture`
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::{Inst, Module, Terminator};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, SpecArg, SpecConfig,
 };
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 const SCRIPT: &str = "local function add(a, b) return a + b end\n\
                       local x = 0\n\
@@ -104,7 +104,7 @@ fn precall_ra_val(m: &Module, luav: u32, pblock: u32, precall: u32) -> u32 {
 }
 
 /// Capture at `luaV_execute` entry: `(sp, L, ci)`.
-fn entry_regs(insp: &mut temen_interp::Inspector, luav: u32) -> (i64, u64, u64) {
+fn entry_regs(insp: &mut temen_run::debug::Inspector, luav: u32) -> (i64, u64, u64) {
     let pc = IrPc {
         module: 0,
         func: luav,

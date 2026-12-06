@@ -19,11 +19,11 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_call -- --nocapture`
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, SpecArg, SpecConfig,
 };
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 const SCRIPT: &str = "local function add(a, b) return a + b end\nprint(add(40, 2))\n";
 const CAPTURE_LEN: usize = 8 << 20;

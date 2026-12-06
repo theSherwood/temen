@@ -21,12 +21,12 @@
 //!
 //! Run: `cargo test -p temen-llvm --test lua_futamura_call_tail -- --nocapture`
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::{Block, Func, Inst, Module, Terminator, ValType};
 use temen_peval::{
     specialize_with_config, LuaSite, PoscallModel, PrecallModel, PretailcallModel, SpecArg,
     SpecConfig, TailSite,
 };
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 const SCRIPT: &str = "local function inner(x) return x + 1 end\n\
                       local function outer(y) return inner(y) end\n\
@@ -108,7 +108,7 @@ fn pretail_site(m: &Module, luav: u32, pretail: u32) -> (u32, u32) {
     }
     panic!("no pretailcall branch site");
 }
-fn entry_capture(insp: &mut temen_interp::Inspector, luav: u32) -> (i64, u64, u64) {
+fn entry_capture(insp: &mut temen_run::debug::Inspector, luav: u32) -> (i64, u64, u64) {
     let pc = IrPc {
         module: 0,
         func: luav,

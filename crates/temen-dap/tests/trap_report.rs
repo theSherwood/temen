@@ -58,14 +58,14 @@ fn exited_body(src: &str, engine: Option<&str>) -> Json {
     out[exited_at].get("body").cloned().expect("an exited body")
 }
 
-/// Isolation: the `Debuggee::fault_addr` accessor reads the fault address directly after the trap
-/// (tree-walker), independent of the DAP server's event plumbing.
+/// Isolation: the `Debuggee::fault_addr` accessor reads the fault address directly after the trap,
+/// independent of the DAP server's event plumbing.
 #[test]
 fn debuggee_fault_addr_isolated() {
-    use temen_dap::Debuggee;
-    use temen_interp::{Inspector, Stop, Trap};
+    use temen_dap::{BytecodeBackend, Debuggee, Stop, Trap};
     let m = temen_text::parse_module(NULL_LOAD).expect("parse");
-    let mut ins = Inspector::attach(&m, 0, &[], 1_000_000);
+    let mut ins = BytecodeBackend::new(m, 0, &[], 1_000_000, false, Vec::new(), false, None, None)
+        .expect("attach");
     let stop = Debuggee::run_until_stop(&mut ins);
     assert!(
         matches!(stop, Stop::Finished(Err(Trap::MemoryFault))),

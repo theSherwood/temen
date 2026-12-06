@@ -87,7 +87,7 @@ temen-gpu = { path = "../crates/temen-gpu" }
 # The §12 durable-snapshot artifact codec — the freeze/thaw persistence path for the browser
 # "persist a grown durable guest across a reload" consumer (#816 Slice C, `temen_durable_freeze` /
 # `temen_durable_thaw_resume`). Tooling-tier, +0-TCB; wasm-clean.
-temen-snapshot = { path = "../crates/temen-snapshot" }
+temen-snapshot = { path = "../crates/temen-snapshot", default-features = false }
 # The wasm-JIT emitter (browser wasm-JIT tier, slice 1). Pure (only `temen-ir`); its output is
 # compiled + run by the JS host against this cdylib's own linear memory — see `temen_wasmjit_compile`.
 temen-wasm-jit = { path = "../crates/temen-wasm-jit" }

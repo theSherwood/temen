@@ -19,9 +19,9 @@
 //! Run: `cargo test -p temen-llvm --test lua_futamura_specialize -- --nocapture`
 //! (add `--features temen-peval/trace` to replay the breadcrumb that pinpointed the `SetJmp` site).
 
-use temen_interp::{IrPc, Stop, StopReason, Value};
 use temen_ir::Module;
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
+use temen_run::debug::{IrPc, Stop, StopReason, Value};
 
 const SCRIPT: &str = "local x = 0\nfor i = 1, 50 do x = x + 3 end\nreturn x\n";
 const CAPTURE_LEN: usize = 8 << 20;

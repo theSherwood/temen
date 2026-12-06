@@ -1367,9 +1367,8 @@ fn temen_call_host(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -> i6
     use temen_jit::kernel_engine::{compile_kernel_module, BoundMode, KernelMemory};
     let mut args: Vec<i64> = lead.to_vec();
     args.push(n);
-    let cm = Arc::new(
-        compile_kernel_module(m, BoundMode::DynamicVmCtx).expect("bench kernel compile"),
-    );
+    let cm =
+        Arc::new(compile_kernel_module(m, BoundMode::DynamicVmCtx).expect("bench kernel compile"));
     let mem_log2 = cm.memory_size_log2.unwrap_or(0);
     let mem = Arc::new(
         KernelMemory::try_new_growable(mem_log2, 0, &cm.initial_data).expect("bench kernel mem"),

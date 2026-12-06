@@ -437,12 +437,12 @@ pub fn read_var(
 
     match &var.loc {
         VarLoc::Ssa { value } => {
-            let reg = state.read_ssa(code, frame_from_top, pc.block, *value)?;
+            let reg = state.read_ssa_at(code, frame_from_top, pc.block, pc.inst, *value)?;
             Some(VarValue::Reg(reg))
         }
         VarLoc::SsaList(locs) => {
             let val_idx = loclist_value(locs, pc.block, pc.inst)?;
-            let reg = state.read_ssa(code, frame_from_top, pc.block, val_idx)?;
+            let reg = state.read_ssa_at(code, frame_from_top, pc.block, pc.inst, val_idx)?;
             Some(VarValue::Reg(reg))
         }
         VarLoc::Window { off } => {
@@ -452,7 +452,7 @@ pub fn read_var(
         VarLoc::WindowVia { base, off } => {
             let base_idx = loclist_value(base, pc.block, pc.inst)?;
             let base_val = state
-                .read_ssa(code, frame_from_top, pc.block, base_idx)?
+                .read_ssa_at(code, frame_from_top, pc.block, pc.inst, base_idx)?
                 .i64() as u64;
             window_read(base_val.wrapping_add(*off as u64))
         }
@@ -482,7 +482,7 @@ pub fn var_addr(
         VarLoc::WindowVia { base, off } => {
             let base_idx = loclist_value(base, pc.block, pc.inst)?;
             let base_val = state
-                .read_ssa(code, frame_from_top, pc.block, base_idx)?
+                .read_ssa_at(code, frame_from_top, pc.block, pc.inst, base_idx)?
                 .i64() as u64;
             Some(base_val.wrapping_add(*off as u64))
         }
@@ -609,16 +609,12 @@ pub fn poll_value_watch(code: &Code, state: &ExecState, watch: &mut ValueWatch) 
         let Some(v) = val_idx else {
             continue;
         };
-        let Some(cur) = state.read_ssa(code, frame_from_top, pc.block, v) else {
+        let Some(cur) = state.read_ssa_at(code, frame_from_top, pc.block, pc.inst, v) else {
             continue;
         };
-        if let Some(prev) = watch.last {
-            if prev != cur {
-                watch.last = Some(cur);
-                return Some(cur);
-            }
-        } else {
+        if watch.last != Some(cur) {
             watch.last = Some(cur);
+            return Some(cur);
         }
         return None;
     }

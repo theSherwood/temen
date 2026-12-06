@@ -354,8 +354,10 @@ impl BytecodeMem {
         }
     }
 
-    /// Debugger inspection read over `[0, mapped)` — reads data-segment / variable bytes even
+    /// Debugger inspection read over `[0, reserved)` — reads data-segment / variable bytes even
     /// within the NULL guard prefix without weakening guest memory confinement (Invariant 13).
+    /// Uncommitted pages in `[mapped, reserved)` read as zero without faulting or materializing
+    /// backing storage, matching `DEBUGGING.md` W2 inspection semantics.
     pub fn read_bytes_debug(&self, offset: u64, out: &mut [u8]) -> Result<(), Trap> {
         if out.is_empty() {
             return Ok(());
@@ -363,10 +365,13 @@ impl BytecodeMem {
         let end = offset
             .checked_add(out.len() as u64)
             .ok_or(Trap::MemoryFault)?;
-        if end > self.mapped() {
+        if end > self.reserved {
             return Err(Trap::MemoryFault);
         }
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mapped = self.mapped();
+        let region_len = self.region.len();
+        let backed_limit = mapped.min(region_len);
         let page = self.page_size;
         let mut cur = offset;
         let mut dst_off = 0usize;
@@ -377,9 +382,15 @@ impl BytecodeMem {
             if let Some(bp) = st.backed.get(&pg) {
                 bp.backing
                     .read_into(bp.region_off + pg_off, &mut out[dst_off..dst_off + chunk]);
+            } else if cur < backed_limit {
+                let avail = (backed_limit - cur) as usize;
+                let n = chunk.min(avail);
+                self.region.read_into(cur, &mut out[dst_off..dst_off + n]);
+                if n < chunk {
+                    out[dst_off + n..dst_off + chunk].fill(0);
+                }
             } else {
-                self.region
-                    .read_into(cur, &mut out[dst_off..dst_off + chunk]);
+                out[dst_off..dst_off + chunk].fill(0);
             }
             cur += chunk as u64;
             dst_off += chunk;

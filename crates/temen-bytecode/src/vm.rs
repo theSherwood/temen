@@ -986,6 +986,33 @@ impl ExecState {
         self.regs.get(fr.base_reg + reg as usize).copied()
     }
 
+    /// Like [`Self::read_ssa`], returning `None` if `val_idx` is defined by an instruction at or
+    /// after `inst` (not yet executed at this stop).
+    pub fn read_ssa_at(
+        &self,
+        code: &Code,
+        frame_from_top: usize,
+        block: u32,
+        inst: u32,
+        val_idx: u32,
+    ) -> Option<Reg> {
+        let idx = self.frames.len().checked_sub(1 + frame_from_top)?;
+        let fr = self.frames.get(idx)?;
+        let cur = fr.unit_code.as_deref().unwrap_or(code);
+        let cf = cur.funcs.get(fr.func as usize)?;
+        if let Some(&def_inst) = cf
+            .val_def_inst
+            .get(block as usize)
+            .and_then(|b| b.get(val_idx as usize))
+        {
+            if def_inst > inst {
+                return None;
+            }
+        }
+        let &reg = cf.val_regs.get(block as usize)?.get(val_idx as usize)?;
+        self.regs.get(fr.base_reg + reg as usize).copied()
+    }
+
     /// Write SSA value `(block, val_idx)` in frame `frame_from_top` using `CompiledFunc::val_regs`.
     pub fn write_ssa(
         &mut self,

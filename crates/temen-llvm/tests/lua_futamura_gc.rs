@@ -19,9 +19,10 @@
 //! Run: `cargo test -p temen-llvm --test lua_futamura_gc -- --nocapture`
 //! (add `--features temen-peval/trace` to print the first specializer blocker while iterating).
 
-use temen_interp::{IrPc, Stop, StopReason, Value, WatchKind};
+use temen_interp::Value;
 use temen_ir::{Block, Data, Func, Inst, LoadOp, Module, Terminator, ValType};
 use temen_peval::{specialize_with_config, SpecArg, SpecConfig};
+use temen_run::debug::{IrPc, Stop, StopReason, Value as DebugValue, WatchKind};
 
 const SCRIPT: &str = "local x = 0\nfor i = 1, 50 do local t = {}\n x = x + 1 end\nreturn x\n";
 const CAPTURE_LEN: usize = 8 << 20;
@@ -84,7 +85,7 @@ fn dump_allocating_bytecode() {
     });
     let ci = match insp.run_until_stop() {
         Stop::Break { .. } => match insp.read_ir_value(0, 2) {
-            Some(Value::I64(v)) => v as u64,
+            Some(DebugValue::I64(v)) => v as u64,
             o => panic!("{o:?}"),
         },
         o => panic!("no break: {o:?}"),
@@ -175,7 +176,7 @@ fn capture_loop_entry(m: &Module, luav: u32) -> (i64, u64, u64, u64, u64, Vec<u8
             ..
         } => {
             let g = |i| match insp.read_ir_value(0, i) {
-                Some(Value::I64(v)) => v,
+                Some(DebugValue::I64(v)) => v,
                 o => panic!("{o:?}"),
             };
             (g(0), g(1) as u64, g(2) as u64)

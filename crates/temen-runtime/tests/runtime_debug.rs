@@ -12,9 +12,12 @@ use std::sync::Arc;
 
 use temen_ir::{DebugInfo, Loc, SsaLoc, VarInfo, VarLoc};
 use temen_kernel::{
-    CapOutcome, ContextExit, ContextId, DomainId, GuestMem, NoopLifecycleHooks, WaitIndex,
+    CapOutcome, ContextExit, ContextId, DomainId, GuestMem, NoopLifecycleHooks, Trap, WaitIndex,
 };
-use temen_runtime::debug::{IrPc, ValueSite, VarValue, WatchKind};
+use temen_runtime::debug::{
+    DebugInspector, DebugValue, InspectorStop, IrPc, ModulePc, StopReason, ValueSite, VarValue,
+    WatchKind,
+};
 use temen_runtime::{
     compile_bytecode, CapHandler, CapResult, CloneDomainPlan, DebugStop, ExecImageSource,
     ForkedTwin, ReplaceImagePlan, RunConfig, RuntimeDebugSession, SpawnProcessPlan,
@@ -718,4 +721,207 @@ block 2 (vr: i64) {
         dbg.run_until_stop(),
         DebugStop::Exited(ContextExit::Returned(vec![1250]))
     );
+}
+
+#[test]
+fn debug_read_ssa_requires_def_inst_executed() {
+    let mut m = parse(
+        r#"
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  v1 = i64.const 42
+  v2 = i64.add x v1
+  return v2
+}
+}
+"#,
+    );
+    let mut di = DebugInfo::default();
+    di.vars.push(VarInfo {
+        func: 0,
+        name: "param_x".to_string(),
+        ty: "i64".to_string(),
+        loc: VarLoc::Ssa { value: 0 }, // block param — live at inst 0
+        scope: None,
+        type_id: None,
+    });
+    di.vars.push(VarInfo {
+        func: 0,
+        name: "local_c".to_string(),
+        ty: "i64".to_string(),
+        loc: VarLoc::Ssa { value: 1 }, // defined by inst 0 (i64.const 42)
+        scope: None,
+        type_id: None,
+    });
+    m.debug_info = Some(di);
+
+    let mut dbg = RuntimeDebugSession::new(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[7],
+        RunConfig::default(),
+    )
+    .expect("debug sess");
+
+    // At entry (inst 0), param_x is already live, while local_c's defining inst hasn't run yet.
+    assert!(matches!(dbg.read_var(0, "param_x", 8), Some(VarValue::Reg(r)) if r.i64() == 7));
+    assert_eq!(
+        dbg.read_var(0, "local_c", 8),
+        None,
+        "SSA value must not read as live before its defining instruction executes"
+    );
+
+    // After stepping over inst 0, local_c is live with value 42.
+    assert_eq!(dbg.step_in(), DebugStop::Step);
+    assert!(matches!(dbg.read_var(0, "local_c", 8), Some(VarValue::Reg(r)) if r.i64() == 42));
+}
+
+#[test]
+fn debug_inspector_forward_only_breakpoints_values_and_reserved_window() {
+    let m = parse(
+        r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (n: i64) {
+  v0 = i64.const 0
+  br 1 (v0, n)
+}
+block 1 (i: i64, n: i64) {
+  vaddr = i64.const 16384
+  i64.store vaddr i
+  v1 = i64.const 1
+  vn = i64.add i v1
+  vlt = i64.lt_s vn n
+  br_if vlt 1 (vn, n) 2 (vn)
+}
+block 2 (res: i64) {
+  return res
+}
+}
+"#,
+    );
+
+    // Direct forward-only RuntimeDebugSession takes 0 checkpoints even across CHECKPOINT_STRIDE.
+    let mut fwd = RuntimeDebugSession::new_forward_only(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[300],
+        RunConfig::default(),
+    )
+    .expect("fwd sess");
+    assert_eq!(
+        fwd.run_until_stop(),
+        DebugStop::Exited(ContextExit::Returned(vec![300]))
+    );
+    assert!(fwd.turn() > 1500, "loop exceeded CHECKPOINT_STRIDE");
+    assert_eq!(
+        fwd.checkpoint_count(),
+        0,
+        "forward-only sessions must not allocate time-travel checkpoints"
+    );
+
+    // DebugInspector: breakpoint, read_ir_value, step, clear_breakpoint, and reserved read_window.
+    let mut insp = DebugInspector::attach(&m, 0, &[DebugValue::I64(3)], 1_000_000);
+    let bp = ModulePc {
+        module: 0,
+        func: 0,
+        block: 1,
+        inst: 1, // i64.store vaddr i
+    };
+    insp.set_breakpoint(bp);
+
+    assert_eq!(
+        insp.run_until_stop(),
+        InspectorStop::Break {
+            reason: StopReason::Breakpoint,
+            pc: bp,
+        }
+    );
+    // Block 1 param 0 is `i` (= 0 on first iteration).
+    assert_eq!(insp.read_ir_value(0, 0), Some(DebugValue::I64(0)));
+    assert!(insp.clock() > 0);
+
+    // Step past the store, then read mapped window + uncommitted reserved tail (1 MiB > 64 KiB).
+    assert!(matches!(
+        insp.step(),
+        InspectorStop::Break {
+            reason: StopReason::Step,
+            ..
+        }
+    ));
+    let win = insp
+        .read_window(0, 1 << 20)
+        .expect("read_window spans [0, reserved) with demand-zeroed tail");
+    assert_eq!(win.len(), 1 << 20);
+    assert!(win[1 << 16..].iter().all(|&b| b == 0));
+
+    // Past the reserved ceiling must still fail closed with MemoryFault.
+    let past_reserved = 1u64 << temen_ir::default_reserved_log2();
+    assert_eq!(insp.read_window(past_reserved, 8), Err(Trap::MemoryFault));
+
+    assert!(insp.clear_breakpoint(bp));
+    assert!(!insp.clear_breakpoint(bp));
+    assert_eq!(
+        insp.run_until_stop(),
+        InspectorStop::Finished(Ok(vec![DebugValue::I64(3)]))
+    );
+}
+
+#[test]
+fn debug_sched_plan_replays_explicit_context_order() {
+    // Two spawned threads race load/add/store on mem[16384].
+    // With a witness plan that interleaves their loads before either stores, final sum is 1;
+    // with a plan that runs thread 1 to completion before thread 2 loads, final sum is 2.
+    let m = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vsp = i64.const 0
+  va = i64.const 1
+  vh0 = thread.spawn 1 vsp va
+  vh1 = thread.spawn 1 vsp va
+  vj0_st, vj0 = thread.join vh0
+  vj1_st, vj1 = thread.join vh1
+  vaddr = i64.const 16384
+  vr = i64.load vaddr
+  return vr
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  vaddr = i64.const 16384
+  vc = i64.load vaddr
+  vn = i64.add vc varg
+  i64.store vaddr vn
+  vz = i64.const 0
+  return vz
+}
+}
+"#,
+    );
+
+    let run_with_plan = |plan: Vec<u64>| -> i64 {
+        let mut dbg = RuntimeDebugSession::new(
+            compile_bytecode(&m).expect("compile"),
+            0,
+            &[],
+            RunConfig::default(),
+        )
+        .expect("debug sess");
+        dbg.set_sched_plan(Some(plan));
+        match dbg.run_until_stop() {
+            DebugStop::Exited(ContextExit::Returned(vals)) => vals[0],
+            other => panic!("expected clean return, got {other:?}"),
+        }
+    };
+
+    // Context 0 spawns ctx 1 (turn 2) and ctx 2 (turn 3), then blocks on join (turn 4).
+    // Serialize: ctx 1 finishes all 6 ops before ctx 2 starts -> counter == 2.
+    let serialized = vec![0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2];
+    assert_eq!(run_with_plan(serialized), 2);
+
+    // Interleave: ctx 1 loads (2 ops), ctx 2 loads (2 ops), then both add+store -> lost update == 1.
+    let interleaved = vec![0, 0, 0, 0, 0, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2];
+    assert_eq!(run_with_plan(interleaved), 1);
 }
