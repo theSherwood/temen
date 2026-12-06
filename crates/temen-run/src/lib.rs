@@ -3442,6 +3442,14 @@ impl temen_kernel::GuestMem for InterpMemAsKernelMem<'_> {
         Ok(())
     }
 
+    fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>, temen_kernel::Trap> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_bytes(offset, len)
+            .ok_or(temen_kernel::Trap::MemoryFault)
+    }
+
     fn write_bytes(&self, offset: u64, src: &[u8]) -> Result<(), temen_kernel::Trap> {
         self.0
             .lock()

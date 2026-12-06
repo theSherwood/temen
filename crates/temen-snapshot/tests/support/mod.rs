@@ -35,6 +35,13 @@ impl KernelGuestMem for InterpAsKernel<'_> {
         out.copy_from_slice(&bytes);
         Ok(())
     }
+    fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>, KernelTrap> {
+        self.0
+            .lock()
+            .unwrap()
+            .read_bytes(offset, len)
+            .ok_or(KernelTrap::MemoryFault)
+    }
     fn write_bytes(&self, offset: u64, src: &[u8]) -> Result<(), KernelTrap> {
         self.0
             .lock()
