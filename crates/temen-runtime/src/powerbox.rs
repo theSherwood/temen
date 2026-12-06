@@ -5018,7 +5018,7 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
             let child_h = *args.first().unwrap_or(&0) as i32;
             match world.lookup_child_domain(child_h) {
                 Ok(child_world) => {
-                    child_world.kill_domain_tree(ContextExit::Trapped(Trap::ThreadFault));
+                    child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
                     CapOutcome::Ready(vec![0])
                 }
                 Err(outcome) => outcome,

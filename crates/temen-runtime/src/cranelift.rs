@@ -2877,6 +2877,18 @@ pub(crate) fn run_cranelift_entry(
     run_cranelift_entry_with_tls(world, entry_func, args, 0, initial_lane)
 }
 
+/// Completion policy for [`run_cranelift_entry_inner`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryCompletion {
+    /// Root / `pspawn` domain: end the domain on any exit.
+    FinishDomain,
+    /// §14 child domain: finish via `complete_child_root_with_release` (tearing down children
+    /// before releasing the D66 carrier lane, unless unwinding for a durable freeze snapshot).
+    CompleteChild,
+    /// Persistent `DomainSession` call: keep the domain alive across normal `Returned` exits.
+    KeepSessionAlive,
+}
+
 /// Like [`run_cranelift_entry`], supplying initial `tls` (used for thawed domains and Cranelift
 /// durable `fork()` twins). Loops on [`KernelRunOutcome::HostUnwind`] for transactional `execve`
 /// and on `pending_fork` for Cranelift durable `fork()` (`#3203`).
@@ -2887,7 +2899,33 @@ pub(crate) fn run_cranelift_entry_with_tls(
     initial_tls: i64,
     initial_lane: Option<LaneGuard>,
 ) -> ContextExit {
-    run_cranelift_entry_inner(world, entry_func, args, initial_tls, true, initial_lane)
+    run_cranelift_entry_inner(
+        world,
+        entry_func,
+        args,
+        initial_tls,
+        EntryCompletion::FinishDomain,
+        initial_lane,
+    )
+}
+
+/// Run a §14 child domain's root entry on `Engine::Cranelift`, completing the child (and tearing
+/// down its own children) strictly *before* releasing its D66 carrier lane (`#3240`).
+pub(crate) fn run_cranelift_child_entry(
+    world: &Arc<DomainWorld>,
+    entry_func: u32,
+    args: &[i64],
+    initial_tls: i64,
+    initial_lane: Option<LaneGuard>,
+) -> ContextExit {
+    run_cranelift_entry_inner(
+        world,
+        entry_func,
+        args,
+        initial_tls,
+        EntryCompletion::CompleteChild,
+        initial_lane,
+    )
 }
 
 /// Run a single call against a persistent [`crate::DomainSession`] on `Engine::Cranelift`,
@@ -2899,7 +2937,14 @@ pub(crate) fn run_cranelift_session_call(
     initial_tls: i64,
     initial_lane: Option<LaneGuard>,
 ) -> ContextExit {
-    run_cranelift_entry_inner(world, entry_func, args, initial_tls, false, initial_lane)
+    run_cranelift_entry_inner(
+        world,
+        entry_func,
+        args,
+        initial_tls,
+        EntryCompletion::KeepSessionAlive,
+        initial_lane,
+    )
 }
 
 fn run_cranelift_entry_inner(
@@ -2907,7 +2952,7 @@ fn run_cranelift_entry_inner(
     entry_func: u32,
     args: &[i64],
     initial_tls: i64,
-    finish_on_return: bool,
+    completion: EntryCompletion,
     initial_lane: Option<LaneGuard>,
 ) -> ContextExit {
     let lane_guard = match initial_lane {
@@ -2921,8 +2966,16 @@ fn run_cranelift_entry_inner(
                     .domain
                     .terminal_exit()
                     .unwrap_or(ContextExit::Trapped(Trap::ThreadFault));
-                if finish_on_return {
-                    world.finish_domain(exit.clone());
+                match completion {
+                    EntryCompletion::FinishDomain => world.finish_domain(exit.clone()),
+                    EntryCompletion::CompleteChild => {
+                        world.complete_child_root(exit.clone());
+                        if world.domain.terminal_exit().is_some() {
+                            world.join_all_os_threads();
+                            world.clear_fibers();
+                        }
+                    }
+                    EntryCompletion::KeepSessionAlive => {}
                 }
                 return exit;
             }
@@ -3070,19 +3123,49 @@ fn run_cranelift_entry_inner(
 
     world.refund_fuel(&mut fuel);
     world.revoke_carrier_serve_handlers(CarrierId(0));
-    release_carrier_lane();
-    if finish_on_return || root_exit.is_domain_terminal() {
-        // Invariant 6: root completion ends the domain, closes its ServeQueue, notifies any parent
-        // joiner, kills non-detached children, joins all sibling OS threads, and drops abandoned
-        // fibers (breaking the `DomainWorld -> FiberRecord -> KernelFiber -> CraneliftBridge` cycle).
-        world.finish_domain(root_exit.clone());
-        if world.domain.id == temen_kernel::DomainId(0) {
-            world.runtime.shutdown_all_domains();
+    match completion {
+        EntryCompletion::FinishDomain => {
+            // Invariant 6: root completion ends the domain, closes its ServeQueue, tears down all
+            // §14 children, releases the D66 lane, notifies any parent joiner, joins sibling OS
+            // threads, and drops abandoned fibers (breaking the `DomainWorld -> FiberRecord ->
+            // KernelFiber -> CraneliftBridge` cycle).
+            world.finish_domain_with_release(root_exit.clone(), release_carrier_lane);
+            if world.domain.id == temen_kernel::DomainId(0) {
+                world.runtime.shutdown_all_domains();
+            }
+            world.join_all_os_threads();
+            world.clear_fibers();
         }
-        world.join_all_os_threads();
-        world.clear_fibers();
-    } else if let Some(ref held) = world.held {
-        held.mark_rested(tls);
+        EntryCompletion::CompleteChild => {
+            if crate::durable::is_window_unwinding(world)
+                && matches!(root_exit, ContextExit::Returned(_))
+                && world.domain.terminal_exit().is_none()
+                && world.has_unwound_root()
+            {
+                release_carrier_lane();
+            } else {
+                world.complete_child_root_with_release(root_exit.clone(), release_carrier_lane);
+                if world.domain.terminal_exit().is_some() {
+                    world.join_all_os_threads();
+                    world.clear_fibers();
+                }
+            }
+        }
+        EntryCompletion::KeepSessionAlive => {
+            if root_exit.is_domain_terminal() {
+                world.finish_domain_with_release(root_exit.clone(), release_carrier_lane);
+                if world.domain.id == temen_kernel::DomainId(0) {
+                    world.runtime.shutdown_all_domains();
+                }
+                world.join_all_os_threads();
+                world.clear_fibers();
+            } else {
+                release_carrier_lane();
+                if let Some(ref held) = world.held {
+                    held.mark_rested(tls);
+                }
+            }
+        }
     }
     world.domain.terminal_exit().unwrap_or(root_exit)
 }

@@ -787,11 +787,12 @@ fn a_notify_racing_a_tasks_park_is_not_lost() {
     }
 }
 
-/// #1956 — `v0` Instantiator, `v1` AddressSpace, `v2` the [`grandchild_spins`] module, `v3` its
-/// grandchild's image, `v4` Budget. Mints a 64 KiB region, maps it at 65536 of its own window and
-/// grants the child that region (`"r"`) and the grandchild's image (`"grandchild"`) by name, in the
-/// grant list of its spawn record at 17408. The child hands the region on to the grandchild, which
-/// spins over it; the root joins the child, then spins over the region itself, and returns
+/// #1956, #3240 — `v0` Instantiator, `v1` AddressSpace, `v2` the [`grandchild_spins`] module,
+/// `v3` its grandchild's image, `v4` Budget. Mints a 64 KiB region, maps it at 65536 of its own
+/// window and grants the child that region (`"r"`) and the grandchild's image (`"grandchild"`) by
+/// name, in the grant list of its spawn record at 17408. Waits for the child to spawn the
+/// grandchild (region byte 16 `READY`), spins over the region concurrently with the grandchild
+/// (while the child stays alive parked in `join(grandchild)`), then joins the child and returns
 /// `1000·VIOL + the child's result`.
 fn root_spins_beside_grandchild() -> String {
     let child = SpawnRec {
@@ -829,41 +830,58 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32, v4: i32) {{
   i32.store vma v2
   vba = i64.const {budget_at}
   i32.store vba v4
-  vone = i64.const 1
   vrp = i64.const 17408
   vc = call.cap 6 17 (i64) -> (i32) v0 (vrp)
-  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) v0 (vc)
+  br 1(v0, vc)
+}}
+block 1 (vi1: i32, vc1: i32) {{
+  vrdy = i64.const 65552
+  vcur = i32.atomic.load vrdy
+  vz1 = i32.const 0
+  vwait = i32.eq vcur vz1
+  br_if vwait 2(vi1, vc1) 3(vi1, vc1)
+}}
+block 2 (vi2: i32, vc2: i32) {{
+  vrdy2 = i64.const 65552
+  vz2 = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait vrdy2 vz2 vinf
+  br 1(vi2, vc2)
+}}
+block 3 (vi3: i32, vc3: i32) {{
+  vone = i64.const 1
   vrun = i64.const 65536
   vold = i64.atomic.rmw.add vrun vone
   vge = i64.ge_s vold vone
-  br_if vge 1(vj) 2(vj)
+  br_if vge 4(vi3, vc3) 5(vi3, vc3)
 }}
-block 1 (vj1: i64) {{
+block 4 (vi4: i32, vc4: i32) {{
   vviol = i64.const 65544
-  vone1 = i64.const 1
-  vx = i64.atomic.rmw.add vviol vone1
-  br 2(vj1)
+  vone4 = i64.const 1
+  vx = i64.atomic.rmw.add vviol vone4
+  br 5(vi4, vc4)
 }}
-block 2 (vj2: i64) {{
-  vz2 = i64.const 0
-  br 3(vj2, vz2)
+block 5 (vi5: i32, vc5: i32) {{
+  vz5 = i64.const 0
+  br 6(vi5, vc5, vz5)
 }}
-block 3 (vj3: i64, vi: i64) {{
+block 6 (vi6: i32, vc6: i32, vi: i64) {{
   vlim = i64.const 1000000
   vlt = i64.lt_u vi vlim
-  vone3 = i64.const 1
-  vi1 = i64.add vi vone3
-  br_if vlt 3(vj3, vi1) 4(vj3)
+  vone6 = i64.const 1
+  vi_next = i64.add vi vone6
+  br_if vlt 6(vi6, vc6, vi_next) 7(vi6, vc6)
 }}
-block 4 (vj4: i64) {{
-  vrun4 = i64.const 65536
+block 7 (vi7: i32, vc7: i32) {{
+  vrun7 = i64.const 65536
   vneg = i64.const -1
-  vd = i64.atomic.rmw.add vrun4 vneg
-  vviol4 = i64.const 65544
-  vv = i64.load vviol4
+  vd = i64.atomic.rmw.add vrun7 vneg
+  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vi7 (vc7)
+  vviol7 = i64.const 65544
+  vv = i64.load vviol7
   vk = i64.const 1000
   vm = i64.mul vv vk
-  vr = i64.add vm vj4
+  vr = i64.add vm vj
   return vr
   }}
 }}
@@ -874,11 +892,12 @@ block 4 (vj4: i64) {{
     )
 }
 
-/// #1956 — the child (func 0) and the grandchild (func 1, exported as `"grandchild"`) of
-/// [`root_spins_beside_grandchild`]. The child spawns the grandchild's image it was granted as
-/// `"grandchild"` detached from its own `"budget"`, by its record at 17408, with the region it was
-/// granted as `"r"` pre-mapped at 65536, and returns its handle plus 7 without joining it. The
-/// grandchild spins over the region as [`SPINNER`] does.
+/// #1956, #3240 — the child (func 0) and the grandchild (func 1, exported as `"grandchild"`) of
+/// [`root_spins_beside_grandchild`]. The child maps `"r"` at 65536, spawns the grandchild's image
+/// it was granted as `"grandchild"` from its own `"budget"` with `"r"` pre-mapped at 65536,
+/// signals `READY` (region byte 16) so the root wakes and contends with the grandchild, parks in
+/// `join(grandchild)` (keeping ownership alive while releasing its lane), and returns the
+/// grandchild's handle plus 7. The grandchild spins over the region as [`SPINNER`] does.
 fn grandchild_spins() -> String {
     let grandchild = SpawnRec {
         size_log2: 17,
@@ -902,6 +921,11 @@ block 0 (v0: i64) {{
   vgp = i64.const 20032
   vgl = i64.const 10
   vgc = self.resolve vgp vgl
+  vwo = i64.const 65536
+  vro = i64.const 0
+  vlen = i64.const 65536
+  vprot = i32.const 3
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vr (vwo, vro, vlen, vprot)
   vma = i64.const {module_at}
   i32.store vma vgc
   vba = i64.const {budget_at}
@@ -911,6 +935,11 @@ block 0 (v0: i64) {{
   vrec = i64.const 17408
   vinst = i32.wrap_i64 v0
   vg = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vrdy = i64.const 65552
+  vone32 = i32.const 1
+  i32.atomic.store vrdy vone32
+  vn = atomic.notify vrdy vone32
+  vjg_st, vjg = call.cap 6 1 (i32) -> (i64, i64) vinst (vg)
   vg64 = i64.extend_i32_s vg
   v7 = i64.const 7
   vres = i64.add vg64 v7
@@ -958,11 +987,10 @@ block 4 () {{
     )
 }
 
-/// #1956 — **a grandchild is gated on every lane up to the root's**, on the JIT as on the
-/// interpreter. Under a root lane cap of 1 the root and a grandchild it never joins never spin at
-/// once: the grandchild's chain holds the root's lane, so it runs only while the root is parked in
-/// its join, or after the root's spin. (A chain of the child's and the grandchild's lanes alone,
-/// both unbounded, let them overlap on ≥2 cores — the mutation the pin was checked against.)
+/// #1956, #3240 — **a grandchild is gated on every lane up to the root's**, on the JIT as on the
+/// interpreter. Under a root lane cap of 1, while the child stays alive parked in
+/// `join(grandchild)`, the root and grandchild never spin at once: the grandchild's chain holds
+/// the root's lane, so they serialize cleanly with zero overlap.
 #[test]
 fn a_grandchild_is_gated_on_the_roots_lane_on_the_jit() {
     let p = module(&root_spins_beside_grandchild());

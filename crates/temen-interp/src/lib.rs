@@ -10596,10 +10596,10 @@ fn dispatch(sched: &Arc<Scheduler>, mut v: Box<VCpu>) {
                     }
                     refuse
                 };
-                // D66 — the freeze has reached the domain's children: the lanes go back now (#2706).
-                if bounded {
-                    release_lanes(sched, &lanes(&v));
-                }
+                // D66 — capture the lane chain *before* `v.answers.take()` (held-domain
+                // activations carry an extra `gate_key` lane while `v.answers.is_some()`), and
+                // release it under `sched.lock()` right after child teardown below (`#2706`, `#3240`).
+                let done_lanes = bounded.then(|| lanes(&v).into_owned());
                 v.freeze_refused |= detached_live_refused;
                 let result = if detached_live_refused {
                     Err(Trap::ThreadFault)
@@ -10778,26 +10778,36 @@ fn dispatch(sched: &Arc<Scheduler>, mut v: Box<VCpu>) {
                     trap_fiber,
                     trap_fault,
                 };
-                // #2074 — a killed vCPU that stopped at its own poll (it was running, so no teardown
-                // reaped it) takes its §14 children with it, as a reaped one does ([`reap`]).
+                // #2074, #3240 — strict structured §14 child lifetimes (INVARIANTS #6): whenever a
+                // domain ends (normal return, own trap, or kill — anything except a freeze unwind,
+                // resting held root, or a single thread returning while the domain lives on), it
+                // takes every §14 child it spawned (both joinable and `detach`ed) down with it,
+                // before releasing its D66 lanes so a doomed child never runs in the gap.
                 let killed = v
                     .domain
                     .kill
                     .as_ref()
                     .is_some_and(|k| k.load(Ordering::Relaxed));
-                // #3034 — and a trap's domain notes whether it still had a §14 child, recorded by a
+                let domain_ending = ends_domain || killed || (!froze && outcome.result.is_err());
+                // #3034 — a trap's domain notes whether it still had a §14 child, recorded by a
                 // freeze or not ([`OwnTrap::had_children`]).
-                let children = if killed || outcome.result.is_err() {
+                let orphans = if domain_ending {
                     child_domains(&v.domain.children)
                 } else {
                     Vec::new()
                 };
-                let had_children = !children.is_empty();
-                let orphans = if killed { children } else { Vec::new() };
+                let had_children = !orphans.is_empty();
                 drop(v);
                 let mut s = sched.lock();
                 for (flag, host) in &orphans {
                     kill_child_locked(&mut s, flag, host.as_ref());
+                }
+                if let Some(ref chain) = done_lanes {
+                    lane_leave(&mut s.lane_running, chain);
+                    if !s.lane_waiters.is_empty() {
+                        let woken: Vec<Box<VCpu>> = s.lane_waiters.drain(..).collect();
+                        s.runnable.extend(woken);
+                    }
                 }
                 if let Some((to, reply, fuel_left)) = answer {
                     // §12 — one that finished after its domain's teardown answers the domain's end.
@@ -12201,6 +12211,12 @@ impl SchedDriver {
                         .then(|| v.mem.as_ref().and_then(|m| m.peek_fault_rel()))
                         .flatten();
                     let key = v.domain.id; // §12 teardown: read before the vCPU is dropped
+                    let domain_ending = v.spawn_residue.is_none() || result.is_err();
+                    let orphans = if domain_ending {
+                        child_domains(&v.domain.children)
+                    } else {
+                        Vec::new()
+                    };
                     let outcome = Outcome {
                         result,
                         mem: v.mem.take(),
@@ -12210,6 +12226,13 @@ impl SchedDriver {
                     };
                     drop(v);
                     let mut s = det.lock();
+                    for (flag, host) in &orphans {
+                        flag.store(true, Ordering::Relaxed);
+                        if let Some(h) = host {
+                            let ckey = h.lock_unpoisoned().domain_id() as usize;
+                            det_teardown_domain(&mut s, ckey, &Trap::ThreadFault);
+                        }
+                    }
                     let died: Option<Trap> = outcome.result.as_ref().err().cloned();
                     if let Some(parent) = s.join_waiters.remove(&id) {
                         s.runnable.push(parent);
