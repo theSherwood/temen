@@ -4454,12 +4454,12 @@ park the **fiber** (`FIBER_PARKED (3)`) via `WaitIndex`, matching `atomic.wait` 
 blocking `call.cap`, so M:N guest schedulers and single-vCPU hosts never starve or deadlock sibling
 fibers while waiting on a thread/child; callers with no other work idle cleanly via
 `cont.resume.block`. The blocking-vCPU behavior above retires with `temen-interp` in Cut B.)* An
-outcome already in is returned at once, from any stack. A parent's nursery holds its children's to
-the run's teardown,
-which releases what each one retains only after the executor has drained: a grandchild that outlives
-its parent still hands its lane and window back to the parent's host, and that retained ref is what
-keeps the host alive. A durable child's nursery is durable, so its children are, and a freeze
-reaches them through it (DURABILITY.md §4, "The JIT captures them too"). A carve spawn is refused
+outcome already in is returned at once, from any stack. *(2026-12-06, `#3240` owner ruling:
+strict structured lifetimes — a domain's end (return, `exit`, trap, or `kill`) recursively tears
+down every §14 child it owns, joinable or `detach`ed, before releasing its D66 lane and waking
+its parent's `join`; grandchildren do not outlive their parent by default. Explicit parent
+adoption is deferred to `#3241`.)* A durable child's children are durable, and a freeze
+reaches them through its child list (DURABILITY.md §4). A carve spawn is refused
 from any domain (`CapFault`, #1867). Pins:
 `temen-run/tests/detached_child_jit.rs`, `child_exec_jit.rs` (the chain),
 `temen/tests/instantiate_record.rs` on every backend, `temen/tests/fiber_join_child.rs` (a fiber's

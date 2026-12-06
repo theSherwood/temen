@@ -999,12 +999,11 @@ fn detached_children_nest_three_deep_on_the_jit_as_on_the_interpreter() {
     }
 }
 
-/// #1956 — a grandchild its parent never joins outlives it, on the JIT as on the interpreter: the
-/// child returns while the grandchild still runs, and the grandchild's end still hands its window
-/// back to the child's budget, so every byte of the run's budget is free again after the run. On the
-/// JIT the grandchild's teardown reaches the ended child's host, which its nursery keeps alive.
+/// #1956, #3240 — an unjoined grandchild ends with its parent (strict structured lifetimes,
+/// INVARIANTS #6) and hands its window back to the child's budget, on the JIT as on the
+/// interpreter, so every byte of the run's budget is free again after the run.
 #[test]
-fn a_grandchild_outlives_its_parent_and_hands_its_window_back_on_the_jit() {
+fn an_unjoined_grandchild_ends_with_its_parent_and_hands_its_window_back_on_the_jit() {
     let c = module(&nester(true));
     let p = module(&nest_root(1));
     let (mut host, h) = host(&c, 1 << 20);
@@ -1025,6 +1024,149 @@ fn a_grandchild_outlives_its_parent_and_hands_its_window_back_on_the_jit() {
         "the JIT"
     );
     assert_eq!(mem_room(&mut host, h[2]), 1 << 20, "the JIT: all returned");
+}
+
+/// #3240 — strict structured lifetimes: when a child ends (normal return OR own trap) after
+/// spawning a grandchild that would otherwise stay parked forever (both unjoined and explicitly
+/// `detach`ed via op 10), the grandchild is torn down immediately with its parent — BEFORE the
+/// root's `join(child)` returns — so the root itself observes the full budget `mem` room
+/// reclaimed while still running, on both `temen-interp` and `temen-runtime` (Cranelift JIT).
+#[test]
+fn a_parent_ending_tears_down_both_joinable_and_detached_grandchildren() {
+    let root_src = {
+        let child = SpawnRec {
+            size_log2: 16,
+            grants_ptr: 20032,
+            grants_n: 1,
+            ..SpawnRec::default()
+        };
+        format!(
+            r#"memory 17
+data 20016 "parker"
+func (i32, i32, i32, i32) -> (i64) {{
+block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
+{grant}  vma = i64.const {module_at}
+  i32.store vma v1
+  vba = i64.const {budget_at}
+  i32.store vba v2
+  vrp = i64.const 17408
+  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
+  vf = i64.const 1
+  vroom = call.cap 14 1 (i64) -> (i64) v2 (vf)
+  return vroom
+  }}
+}}
+{rec}"#,
+            grant = rec::grant("g", 20032, 20016, 6, "v3"),
+            module_at = 17408 + SpawnRec::MODULE_AT,
+            budget_at = 17408 + SpawnRec::BUDGET_AT,
+            rec = rec::segment(17408, &child),
+        )
+    };
+    let parker = module(
+        r#"memory 16
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  va = i64.const 32768
+  ve = i32.const 0
+  vinf = i64.const -1
+  vw = i32.atomic.wait va ve vinf
+  vr = i64.const 99
+  return vr
+  }
+}
+"#,
+    );
+    let make_child = |detach: bool, trap: bool| {
+        let gc = SpawnRec {
+            size_log2: 16,
+            ..SpawnRec::default()
+        };
+        let detach_line = if detach {
+            "  vd = call.cap 6 10 (i32) -> (i32) vinst (vg)\n"
+        } else {
+            ""
+        };
+        let end_lines = if trap {
+            "  unreachable\n"
+        } else {
+            "  vr = i64.const 5\n  return vr\n"
+        };
+        module(&format!(
+            r#"memory 16
+data 20000 "budget"
+data 20016 "parker"
+func (i64) -> (i64) {{
+block 0 (v0: i64) {{
+  vbp = i64.const 20000
+  vbl = i64.const 6
+  vb = self.resolve vbp vbl
+  vpp = i64.const 20016
+  vpl = i64.const 6
+  vp = self.resolve vpp vpl
+  vma = i64.const {module_at}
+  i32.store vma vp
+  vba = i64.const {budget_at}
+  i32.store vba vb
+  vrec = i64.const 17408
+  vinst = i32.wrap_i64 v0
+  vg = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+{detach_line}{end_lines}  }}
+}}
+{rec}"#,
+            module_at = 17408 + SpawnRec::MODULE_AT,
+            budget_at = 17408 + SpawnRec::BUDGET_AT,
+            rec = rec::segment(17408, &gc),
+        ))
+    };
+
+    let root = module(&root_src);
+    let cap_mem: i64 = 1 << 20;
+    for (label, detach, trap) in [
+        ("unjoined + return", false, false),
+        ("detached + return", true, false),
+        ("unjoined + trap", false, true),
+        ("detached + trap", true, true),
+    ] {
+        let child = make_child(detach, trap);
+        let setup = || {
+            let mut h = Host::new();
+            let inst = h.grant_instantiator();
+            let mc = h.grant_module(&child);
+            let bud = h.grant_budget(-1, cap_mem, -1);
+            let mp = h.grant_module(&parker);
+            (h, [inst, mc, bud, mp])
+        };
+        let (mut ih, ia) = setup();
+        let mut fuel = u64::MAX;
+        let iargs: Vec<Value> = ia.iter().map(|&x| Value::I32(x)).collect();
+        let ires = run_with_host(&root, 0, &iargs, &mut fuel, &mut ih).expect("interp");
+        assert_eq!(
+            ires,
+            vec![Value::I64(cap_mem)],
+            "interp ({label}): root sees full budget room immediately after join(child)"
+        );
+
+        let (mut jh, ja) = setup();
+        let jargs: Vec<i64> = ja.iter().map(|&x| i64::from(x)).collect();
+        let (jo, _) = temen_run::jit_cap_run(
+            &root,
+            0,
+            &jargs,
+            &temen_interp::MemLayout::image(Vec::new()),
+            temen_ir::DEFAULT_RESERVED_LOG2,
+            0,
+            &mut jh,
+            None,
+        )
+        .expect("jit");
+        assert_eq!(
+            jo,
+            JitOutcome::Returned(vec![cap_mem]),
+            "jit ({label}): root sees full budget room immediately after join(child)"
+        );
+    }
 }
 
 /// #1956 — under a run lane cap of 1, a child that joins its own child must step aside for it, on

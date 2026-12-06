@@ -226,6 +226,15 @@ semantics, an engine where exit/trap leaves siblings parked, or lifetime rules t
 between batch and reactor — a reactor is the same rule with an owner (the Session) that
 stays. (DESIGN.md §12 "Domain lifetime"; jacl timed-wait regression, 2026-07-24.)
 
+**Structured §14 child lifetimes (owner, 2026-12-06, `#3240`):** every non-root §14 child domain
+is owned by its spawner; when a domain ends (normal return, `exit`, trap, or `kill`), every §14
+child it owns — joinable or `detach`ed — ends with it, before the dying domain releases its D66
+lane or wakes its own parent's `join`. `Instantiator.detach` drops the join claim (auto-reaping
+while the parent lives), never the parent's lifetime bound. No orphans by default; any future way
+for a child to outlive its spawner requires explicit adoption by a consenting ancestor (`#3241`).
+*Violated by:* a non-root domain returning or trapping while leaving unjoined or `detach`ed §14
+children running under its ancestor's budget.
+
 ## 7. Re-execution is recovery
 
 Parks rewind their frames, so a wake — spurious, racing, or post-thaw — simply re-executes

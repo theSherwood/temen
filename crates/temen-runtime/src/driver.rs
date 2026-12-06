@@ -2820,20 +2820,8 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
             let ch = Arc::clone(&child_world);
             let jh = std::thread::spawn(move || {
                 let _carrier = carrier_guard;
-                let exit =
-                    crate::cranelift::run_cranelift_session_call(&ch, ch_entry, &ch_args, 0, None);
-                if crate::durable::is_window_unwinding(&ch)
-                    && matches!(exit, ContextExit::Returned(_))
-                    && ch.domain.terminal_exit().is_none()
-                    && ch.has_unwound_root()
-                {
-                    return;
-                }
-                ch.complete_child_root(exit);
-                if ch.domain.terminal_exit().is_some() {
-                    ch.join_all_os_threads();
-                    ch.clear_fibers();
-                }
+                let _ =
+                    crate::cranelift::run_cranelift_child_entry(&ch, ch_entry, &ch_args, 0, None);
             });
             world
                 .runtime
@@ -3155,8 +3143,16 @@ impl DomainWorld {
     /// child threads are still live, publish `root_exit`, release the pager client refcount (so
     /// `svc.wait` returns `0` if nothing faults, `#1217`), and wake any parent joiner while
     /// keeping the child domain alive for its threads; otherwise tear down immediately via
-    /// [`Self::finish_domain`].
+    /// [`Self::finish_domain_with_release`].
     pub(crate) fn complete_child_root(&self, exit: ContextExit) {
+        self.complete_child_root_with_release(exit, || {});
+    }
+
+    pub(crate) fn complete_child_root_with_release(
+        &self,
+        exit: ContextExit,
+        release_lane: impl FnOnce(),
+    ) {
         if self.keep_alive_on_root_return.load(Ordering::Acquire)
             && matches!(exit, ContextExit::Returned(_))
             && self.domain.has_live_threads()
@@ -3165,17 +3161,18 @@ impl DomainWorld {
             // Re-check after publishing `root_exit` to close the race where the last thread
             // exited just before `root_exit` became visible in `finish_thread`.
             if !self.domain.has_live_threads() {
-                self.finish_domain(exit);
+                self.finish_domain_with_release(exit, release_lane);
                 return;
             }
             self.release_pager_client();
+            release_lane();
             if let Some(jw) = *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) {
                 self.runtime.unregister_wait_check(WaitKey::Object(jw));
                 self.waits
                     .notify_all(WaitKey::Object(jw), WakeReason::Ready);
             }
         } else {
-            self.finish_domain(exit);
+            self.finish_domain_with_release(exit, release_lane);
         }
     }
 
@@ -3342,26 +3339,25 @@ impl DomainWorld {
         }
     }
 
-    /// Domain-wide teardown (Invariant 6): record terminal exit, revoke domain waiters, close the
-    /// live-callee `ServeQueue` (`-EPIPE`), release pager binding, retire pipes/offers/child
-    /// shared regions, refund this domain's memory & root task charges once, and **then** notify
-    /// any parent `join` so a joining parent immediately observes refunded budgets (`#3223`).
-    ///
-    /// Matches `temen-interp` (`#1956`, `#2074`): root completion ends the whole run (killing all
-    /// `owned_children`), whereas a non-root §14 child finishing on its own lets its unjoined §14
-    /// grandchildren outlive it under their enclosing budgets and D66 lanes until explicitly killed
-    /// ([`Self::kill_domain_tree`]) or torn down at root exit.
+    /// Domain-wide teardown (Invariant 6, `#3240`): record terminal exit, revoke domain waiters,
+    /// close the live-callee `ServeQueue` (`-EPIPE`), release pager binding, retire pipes/offers/
+    /// child shared regions, recursively tear down **every** §14 child this domain owns (both
+    /// joinable and `detach`ed — strict structured lifetimes: `detach` drops the join claim while
+    /// the parent lives, never escapes the parent's lifetime), refund this domain's memory & root
+    /// task charges once, and **then** notify any parent `join` so a joining parent immediately
+    /// observes refunded budgets (`#3223`).
     pub(crate) fn finish_domain(&self, exit: ContextExit) {
-        self.finish_domain_inner(exit, self.domain.id == temen_kernel::DomainId(0));
+        self.finish_domain_with_release(exit, || {});
     }
 
-    /// Explicit `Instantiator.kill` (op 12) teardown: end this domain and recursively kill every
-    /// non-detached child domain under it (`#2074`).
-    pub(crate) fn kill_domain_tree(&self, exit: ContextExit) {
-        self.finish_domain_inner(exit, true);
-    }
-
-    fn finish_domain_inner(&self, exit: ContextExit, kill_children: bool) {
+    /// Like [`Self::finish_domain`], invoking `before_notify` (typically dropping the exiting
+    /// Carrier's D66 [`LaneGuard`]) strictly *after* killing all children and refunding budgets
+    /// and strictly *before* waking any parent `join` / `end_post` (`#3214`, `#3240`).
+    pub(crate) fn finish_domain_with_release(
+        &self,
+        exit: ContextExit,
+        before_notify: impl FnOnce(),
+    ) {
         self.ctl.end(exit);
         self.budgets.notify_lane_waiters();
         if let Some(ref held) = self.held {
@@ -3400,22 +3396,9 @@ impl DomainWorld {
                 *slot = Some(self.capture_powerbox_summary());
             }
         }
-        let (owned, _retired_caps): (Vec<Arc<DomainWorld>>, Vec<CapEntry>) = {
+        let (mut children, _retired_caps): (Vec<Arc<DomainWorld>>, Vec<CapEntry>) = {
             let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
             let owned = std::mem::take(&mut pb.owned_children);
-            if crate::durable::is_window_unwinding(self) && !owned.is_empty() {
-                let live_owned: Vec<Arc<DomainWorld>> = owned
-                    .iter()
-                    .filter(|c| c.child_join_exit().is_none())
-                    .cloned()
-                    .collect();
-                if !live_owned.is_empty() {
-                    self.orphan_children_at_freeze
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend(live_owned);
-                }
-            }
             let retire_slots: Vec<usize> = pb
                 .caps
                 .live()
@@ -3439,6 +3422,32 @@ impl DomainWorld {
                 .collect();
             (owned, retired)
         };
+        {
+            let detached = std::mem::take(
+                &mut *self
+                    .detached_children
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            for ch in detached {
+                if !children.iter().any(|c| c.domain.id == ch.domain.id) {
+                    children.push(ch);
+                }
+            }
+        }
+        if crate::durable::is_window_unwinding(self) && !children.is_empty() {
+            let live_owned: Vec<Arc<DomainWorld>> = children
+                .iter()
+                .filter(|c| c.child_join_exit().is_none())
+                .cloned()
+                .collect();
+            if !live_owned.is_empty() {
+                self.orphan_children_at_freeze
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(live_owned);
+            }
+        }
         if is_non_root {
             let img = self.image();
             if let Some(ref bmem) = img.bytecode_mem {
@@ -3461,10 +3470,8 @@ impl DomainWorld {
             }
         }
         drop(_retired_caps);
-        if kill_children {
-            for child in owned {
-                child.kill_domain_tree(ContextExit::Trapped(Trap::ThreadFault));
-            }
+        for child in children {
+            child.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
         }
         if !self.cleaned.swap(true, Ordering::AcqRel) {
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -3492,8 +3499,10 @@ impl DomainWorld {
             self.budgets.refund_tasks(self.domain.budget, 1);
             temen_mem::va_pool::give(self.va_pool_charge);
         }
-        // Wake parent joiner strictly *after* retiring child caps and refunding mem/tasks so an
-        // immediate `Budget.read` or re-spawn after `join` always sees the released budget.
+        before_notify();
+        // Wake parent joiner strictly *after* tearing down children, refunding mem/tasks, and
+        // releasing our D66 lane so an immediate `Budget.read` or re-spawn after `join` always
+        // sees the released budget and lane.
         if let Some(jw) = *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) {
             self.runtime.unregister_wait_check(WaitKey::Object(jw));
             self.waits
@@ -6243,10 +6252,23 @@ fn drive_parallel_task(
 fn drive_parallel_task_with_leaf(
     world: &Arc<DomainWorld>,
     carrier_id: CarrierId,
+    task: CarrierTask,
+    lane_guard: Option<LaneGuard>,
+    initial_leaf: Option<PendingLeaf>,
+) -> (ContextExit, i64) {
+    let (exit, tls, lane_guard) =
+        drive_parallel_task_keep_lane(world, carrier_id, task, lane_guard, initial_leaf);
+    drop(lane_guard);
+    (exit, tls)
+}
+
+fn drive_parallel_task_keep_lane(
+    world: &Arc<DomainWorld>,
+    carrier_id: CarrierId,
     mut task: CarrierTask,
     mut lane_guard: Option<LaneGuard>,
     initial_leaf: Option<PendingLeaf>,
-) -> (ContextExit, i64) {
+) -> (ContextExit, i64, Option<LaneGuard>) {
     if lane_guard.is_none() {
         lane_guard = LaneGuard::acquire_blocking(&world.budgets, world.domain.budget, || {
             world.domain.terminal_exit().is_some()
@@ -6259,7 +6281,7 @@ fn drive_parallel_task_with_leaf(
             if let Some(slot) = task.thread_slot {
                 world.finish_thread(task.ctx, slot, exit.clone());
             }
-            return (exit, task.tls);
+            return (exit, task.tls, None);
         }
     }
     let mut fuel = world.make_fuel_cell();
@@ -6279,13 +6301,14 @@ fn drive_parallel_task_with_leaf(
         Some(&mut lane_guard),
     );
     world.refund_fuel(&mut fuel);
-    // Release the D66 lane *before* `finish_thread` publishes `rec.exit = Some(...)` so a joiner
-    // waking from `thread.join` can immediately re-spawn under an exact lane ceiling (#3214).
-    drop(lane_guard);
     if let Some(slot) = task.thread_slot {
+        // Release the D66 lane *before* `finish_thread` publishes `rec.exit = Some(...)` so a
+        // joiner waking from `thread.join` can immediately re-spawn under an exact lane ceiling
+        // (#3214).
+        drop(lane_guard.take());
         world.finish_thread(task.ctx, slot, exit.clone());
     }
-    (exit, task.tls)
+    (exit, task.tls, lane_guard)
 }
 
 /// Shared parallel carrier execution loop used by both [`drive_parallel_task_with_leaf`] and
@@ -7793,7 +7816,7 @@ pub(crate) fn spawn_child_domain(
                             true,
                         );
                         let task = CarrierTask::new_root(&child, child_exec);
-                        let (exit, _) = drive_parallel_task_with_leaf(
+                        let (exit, _, held_lane) = drive_parallel_task_keep_lane(
                             &child,
                             CarrierId(0),
                             task,
@@ -7803,6 +7826,7 @@ pub(crate) fn spawn_child_domain(
                         if crate::durable::is_window_unwinding(&child)
                             && matches!(exit, ContextExit::Returned(_))
                         {
+                            drop(held_lane);
                             child.propagate_freeze_to_children();
                             child
                                 .waits
@@ -7811,7 +7835,7 @@ pub(crate) fn spawn_child_domain(
                             child.unwind_live_bytecode_fibers_for_freeze();
                             return;
                         }
-                        child.complete_child_root(exit);
+                        child.complete_child_root_with_release(exit, || drop(held_lane));
                         if child.domain.terminal_exit().is_some() {
                             child.join_all_os_threads();
                             child.clear_fibers();
@@ -7834,25 +7858,13 @@ pub(crate) fn spawn_child_domain(
             let child_id = child.domain.id;
             let jh = std::thread::spawn(move || {
                 let _carrier = carrier_guard;
-                let exit = crate::cranelift::run_cranelift_session_call(
+                let _ = crate::cranelift::run_cranelift_child_entry(
                     &child,
                     entry_func,
                     &entry_args,
                     0,
                     lane_guard,
                 );
-                if crate::durable::is_window_unwinding(&child)
-                    && matches!(exit, ContextExit::Returned(_))
-                    && child.domain.terminal_exit().is_none()
-                    && child.has_unwound_root()
-                {
-                    return;
-                }
-                child.complete_child_root(exit);
-                if child.domain.terminal_exit().is_some() {
-                    child.join_all_os_threads();
-                    child.clear_fibers();
-                }
             });
             parent
                 .runtime
@@ -10819,14 +10831,14 @@ mod tests {
     }
 
     #[test]
-    fn non_root_child_finish_preserves_grandchild_while_kill_tree_kills_it() {
+    fn non_root_child_finish_kills_joinable_and_detached_grandchildren() {
         let m = temen_text::parse_module(
             "memory 16\nfunc () -> (i64) {\nblock 0 () {\n  v0 = i64.const 0\n  return v0\n}\n}\n",
         )
         .unwrap();
         let eng = compile_bytecode(&m).unwrap();
         let root = DomainWorld::new(eng.clone(), RunConfig::default()).unwrap();
-        let make_child = |parent: &Arc<DomainWorld>| -> Arc<DomainWorld> {
+        let make_child = |parent: &Arc<DomainWorld>, detached: bool| -> Arc<DomainWorld> {
             let child = DomainWorld::new_in_runtime_full(
                 Arc::clone(&parent.runtime),
                 eng.clone(),
@@ -10845,35 +10857,42 @@ mod tests {
                 &[],
             )
             .unwrap();
-            parent
-                .powerbox
-                .lock()
-                .unwrap()
-                .owned_children
-                .push(Arc::clone(&child));
+            if detached {
+                parent.record_detached_child(Arc::clone(&child));
+            } else {
+                parent
+                    .powerbox
+                    .lock()
+                    .unwrap()
+                    .owned_children
+                    .push(Arc::clone(&child));
+            }
             child
         };
 
-        // 1. A non-root §14 child finishing normally does NOT kill its unjoined grandchild (#1956).
-        let child = make_child(&root);
-        let grandchild = make_child(&child);
-        child.finish_domain(ContextExit::Returned(vec![7]));
-        assert!(
-            grandchild.domain.terminal_exit().is_none(),
-            "grandchild must outlive its parent's normal return"
-        );
+        // Strict structured lifetimes (#3240): a non-root §14 child's normal return tears down
+        // BOTH its joinable (`owned_children`) and `detach`ed (`detached_children`) grandchildren
+        // recursively, reclaiming their budget charges immediately.
+        let child = make_child(&root, false);
+        let joinable_gc = make_child(&child, false);
+        let detached_gc = make_child(&child, true);
+        let great_gc = make_child(&detached_gc, false);
 
-        // 2. Explicit `Instantiator.kill` (`kill_domain_tree`) recursively kills owned descendants (#2074).
-        let doomed_child = make_child(&root);
-        let doomed_grandchild = make_child(&doomed_child);
-        doomed_child.kill_domain_tree(ContextExit::Trapped(Trap::ThreadFault));
-        assert!(
-            matches!(
-                doomed_grandchild.domain.terminal_exit(),
-                Some(ContextExit::Trapped(Trap::ThreadFault))
-            ),
-            "kill_domain_tree must recursively kill owned descendants"
-        );
+        child.finish_domain(ContextExit::Returned(vec![7]));
+
+        for (label, dom) in [
+            ("joinable grandchild", &joinable_gc),
+            ("detached grandchild", &detached_gc),
+            ("great-grandchild", &great_gc),
+        ] {
+            assert!(
+                matches!(
+                    dom.domain.terminal_exit(),
+                    Some(ContextExit::Trapped(Trap::ThreadFault))
+                ),
+                "{label} must end with ThreadFault when its ancestor returns"
+            );
+        }
     }
 
     #[test]
