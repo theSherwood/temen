@@ -14,8 +14,7 @@
 //!    does. `backward_counts()` distinguishes them, and these tests assert on it — the same lesson as
 //!    a fuzz target that never reaches the code it guards.
 
-use temen_dap::{BytecodeBackend, Debuggee};
-use temen_interp::Value;
+use temen_dap::{BytecodeBackend, Debuggee, Value};
 use temen_text::parse_module;
 
 /// A counter loop that stores its running sum to the window each iteration, so a faithful backward

@@ -7,8 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 use temen_dap::models::{MemModel, MemModelCfg};
-use temen_dap::{BytecodeBackend, DapServer, Debuggee, Json, SharedSink};
-use temen_interp::Stop;
+use temen_dap::{BytecodeBackend, DapServer, Debuggee, Json, SharedSink, Stop};
 use temen_text::parse_module;
 
 /// The `bytecode_debug_threads.rs` futex handoff: the root seeds mem[16392], spawns a worker,
@@ -300,7 +299,7 @@ block 0 () {
             .expect("a response")
             .clone()
     };
-    // The tree-walker has no schedule to trace, so `schedTrace` fails its launch closed.
+    // Retired/unknown engine names fail the launch closed.
     {
         let mut s = DapServer::new();
         s.handle(&req(1, "initialize", Json::obj(vec![])));
@@ -311,13 +310,14 @@ block 0 () {
                 ("programText", Json::s(SINGLE)),
                 ("function", Json::i(0)),
                 ("args", Json::Arr(vec![])),
+                ("engine", Json::s("treewalk")),
                 ("schedTrace", Json::Bool(true)),
             ]),
         ));
         assert_eq!(
             response(&out).get("success"),
             Some(&Json::Bool(false)),
-            "treewalk + schedTrace fails the launch"
+            "retired treewalk engine + schedTrace fails the launch"
         );
     }
     // A spawn-free bytecode guest is a **one-task schedule** (#1517 slice 4): `schedTrace` arms and

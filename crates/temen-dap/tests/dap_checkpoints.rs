@@ -14,9 +14,7 @@
 //! gate here, cell by cell.
 
 use std::fmt::Debug;
-use temen_dap::{BytecodeBackend, Debuggee};
-use temen_interp::moment::{Moment, MomentReactor, ReactorTimeline, Refusal, SteppableReactor};
-use temen_interp::{bytecode, Host, Inspector, Value};
+use temen_dap::{BytecodeBackend, Debuggee, Value};
 use temen_text::parse_module;
 
 /// The gate. `mk` opens a fresh driver; `observe` moves one to a coordinate and reads what a user
@@ -407,15 +405,6 @@ fn obs(b: &mut impl Debuggee, t: u64) -> (u64, String, Vec<u8>) {
     (clock, stack, mem)
 }
 
-/// The `ShadowStack` cell: the tree-walk oracle's `Inspector`, seeking by op clock.
-#[test]
-fn shadow_stack_warm_seek_matches_cold() {
-    let m = parse_module(LOOP_WITH_MEM).expect("parses");
-    let mk = || Inspector::attach(&m, 0, &[Value::I32(800)], 50_000_000);
-    let probes: Vec<u64> = (0..=6000).step_by(137).chain([1023, 1024, 1025]).collect();
-    warm_matches_cold(mk, obs, Inspector::checkpoint_count, &probes);
-}
-
 /// The `Bytecode` cell: the same loop on the bytecode debug engine, seeking by turn. Several thousand
 /// ops cross several stride boundaries, and the probes are deliberately not stride-aligned, so a
 /// restore lands strictly below its target and replays a nonzero tail.
@@ -444,90 +433,6 @@ fn bytecode_warm_seek_matches_cold_with_a_live_fiber() {
     assert!(
         cold.iter().any(|(_, stack, _)| stack.contains("0:1:")),
         "the run spends time inside the fiber body (func 1)",
-    );
-}
-
-/// A reactor for the `None` cell: each tick adds 1 to a counter at 16384 and returns it. It holds no
-/// capability, so the timeline's tape stays empty and a moment is the window alone.
-const TICK: &str = "\
-memory 16
-func () -> (i64) {
-block 0 () {
-  va = i64.const 16384
-  vx = i64.load va
-  v1 = i64.const 1
-  vy = i64.add vx v1
-  i64.store va vy
-  return vy
-  }
-}
-";
-
-struct TickReactor {
-    inst: bytecode::Reactor,
-    host: Host,
-}
-
-impl MomentReactor for TickReactor {
-    fn push_key(&self, _: i32, _: i32) {}
-    fn push_mouse(&self, _: i32, _: i32) {}
-    fn moment(&self) -> Result<Moment, Refusal> {
-        Moment::capture(
-            self.inst.window_layout().ok_or(Refusal::NoWindow)?,
-            &self.host,
-        )
-    }
-    fn restore(&mut self, m: &Moment) -> bool {
-        let ok = self.inst.restore_window(&m.layout(), &self.host);
-        m.restore_host(&mut self.host);
-        ok
-    }
-}
-
-impl SteppableReactor for TickReactor {
-    fn step(&mut self) -> i32 {
-        let mut fuel = u64::MAX;
-        match self.inst.call(0, &[], &mut fuel, &mut self.host) {
-            Ok(_) => 0,
-            Err(_) => -1,
-        }
-    }
-}
-
-/// A reactor and its timeline, moved by tick: back inside the recording by a seek, past its end by
-/// recording forward.
-struct Scrub {
-    r: TickReactor,
-    t: ReactorTimeline,
-}
-
-fn scrub(s: &mut Scrub, tick: u64) -> (u64, Vec<u8>) {
-    let tick = tick as usize;
-    assert!(s.t.seek(&mut s.r, tick.min(s.t.len())), "seek to {tick}");
-    while s.t.tick() < tick {
-        assert_eq!(s.t.frame(&mut s.r), 0, "the tick runs");
-    }
-    let layout = s.r.inst.window_layout().expect("a window");
-    (s.t.tick() as u64, layout.bytes()[16384..16392].to_vec())
-}
-
-/// The `None` cell: a reactor's keyframe ladder, seeking by tick.
-#[test]
-fn reactor_warm_seek_matches_cold() {
-    let m = parse_module(TICK).expect("parses");
-    let mk = || Scrub {
-        r: TickReactor {
-            inst: bytecode::Reactor::open(&m).expect("open the reactor"),
-            host: Host::new(),
-        },
-        t: ReactorTimeline::new(16, 64, 0),
-    };
-    let probes: Vec<u64> = (0..=200).step_by(7).chain([16, 17, 200]).collect();
-    let (cold, _) = warm_matches_cold(mk, scrub, |s| s.t.keyframe_ticks().len(), &probes);
-    assert_eq!(
-        cold.last().unwrap().1,
-        200i64.to_le_bytes(),
-        "200 ticks ran"
     );
 }
 

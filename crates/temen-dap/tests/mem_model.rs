@@ -230,7 +230,7 @@ fn dap_mem_model_end_to_end_and_fail_closed() {
     assert!(l1_misses > 0, "the guest's stores reached the model");
     assert!(body.get("l1Grids").is_some() && body.get("l2Grid").is_some());
 
-    // Fail-closed: the tree-walker has no access sink.
+    // Fail-closed: retired/unknown engine names fail the launch.
     let mut s = DapServer::new();
     s.handle(&req(1, "initialize", Json::obj(vec![])));
     let out = s.handle(&req(
@@ -240,13 +240,14 @@ fn dap_mem_model_end_to_end_and_fail_closed() {
             ("programText", Json::s(&src)),
             ("function", Json::i(0)),
             ("args", Json::Arr(vec![])),
+            ("engine", Json::s("treewalk")),
             ("memModel", Json::obj(vec![])),
         ]),
     ));
     assert_eq!(
         response(&out).get("success"),
         Some(&Json::Bool(false)),
-        "treewalk + memModel fails the launch"
+        "retired treewalk engine + memModel fails the launch"
     );
     // And a session without a model fails memModelStats cleanly.
     let mut s = DapServer::new();

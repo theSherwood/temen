@@ -1,12 +1,12 @@
-//! An **interpreter-backed Debug Adapter Protocol server** (DEBUGGING.md W5, slice 1).
+//! A **Debug Adapter Protocol server** (DEBUGGING.md W5) backed by `temen-runtime`.
 //!
 //! DAP is the protocol VS Code (and other editors) speak to a debugger. This crate translates DAP
-//! requests onto the `temen-interp` [`Inspector`] — which already does the real work (breakpoints,
-//! stepping, backtrace, source-location and named-variable resolution from the §6/W4 debug info).
-//! So the **interpreter is the stepping engine** and source mapping comes straight from the IR
-//! debug info: no DWARF, no JIT, sidestepping optimized-code inspection entirely (the doc's
-//! recommended first tier). The result is the W5 acceptance: set a breakpoint on a source line, it
-//! binds, hitting it shows the source frame and inspectable locals.
+//! requests onto [`BytecodeBackend`] (`temen_runtime::RuntimeDebugSession`) — which handles
+//! breakpoints, stepping, reverse time-travel, backtraces, source-location, and named-variable
+//! resolution from the §6/W4 debug info. So the **bytecode runtime is the stepping engine** and
+//! source mapping comes straight from the IR debug info: no DWARF, no JIT. The result is the W5
+//! acceptance: set a breakpoint on a source line, it binds, and hitting it shows the source frame
+//! and inspectable locals.
 //!
 //! [`DapServer::handle`] is pure request→messages logic (response + any events), unit-testable by
 //! scripting a DAP conversation; [`run_stdio`] is the thin `Content-Length`-framed wire loop a real
@@ -14,7 +14,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use temen_interp::{Inspector, IrPc, Stop, StopReason, Trap, Value, VarValue, WatchId, WatchKind};
 use temen_ir::{DebugInfo, Encoding, TypeDef, TypeId, ValType, VarInfo, VarLoc};
 
 mod backend;
@@ -22,7 +21,10 @@ mod expr;
 mod json;
 pub mod models;
 pub mod races;
-pub use backend::{BytecodeBackend, Debuggee, SharedSink};
+pub use backend::{
+    BytecodeBackend, Debuggee, IrPc, SharedSink, SourceLoc, Stop, StopReason, Trap, Value,
+    VarValue, WatchId, WatchKind,
+};
 pub use json::{parse, Json};
 pub use temen_runtime::debug::{BlockedOn, JournalPolicy, MemEvent, SchedTraceEvent};
 
@@ -42,11 +44,10 @@ pub struct DapServer {
     terminated: bool,
 }
 
-/// The live debug target, created by `launch`. The stepping engine is a [`Debuggee`] trait object —
-/// the tree-walking [`Inspector`] (full features) or the bytecode [`BytecodeBackend`] (forward-debug
-/// subset, the engine the browser playground runs), chosen by the launch `engine` argument.
+/// The live debug target, created by `launch`, driven directly by [`BytecodeBackend`]
+/// (`temen-runtime::RuntimeDebugSession`).
 struct Session {
-    inspector: Box<dyn Debuggee>,
+    inspector: BytecodeBackend,
     /// The session's memory model (INTERACTIVE_EMBEDDING.md slice 4), fed by the engine's access
     /// sink when the `launch` arg `memModel` armed one; read back by `memModelStats`. `None` = no
     /// model, no sink, no cost.
@@ -146,8 +147,14 @@ impl Session {
             .breakpoints
             .iter()
             .filter(|b| {
-                temen_interp::bind_line(&debug, pc.module, &b.file, b.line)
-                    .is_some_and(|(line, at)| line == b.line && at == pc)
+                temen_bytecode::debug::bind_line_with_line(&debug, &b.file, b.line).is_some_and(
+                    |(line, at)| {
+                        line == b.line
+                            && at.func == pc.func
+                            && at.block as usize == pc.block
+                            && at.inst as usize == pc.inst
+                    },
+                )
             })
             .map(|b| b.condition.as_deref())
             .collect();
@@ -363,14 +370,16 @@ impl DapServer {
         // (possibly empty) ⇒ a fixed multithreaded interleaving (a witness, or the deterministic
         // default); neither ⇒ single-threaded. Multithreaded debugging surfaces every `thread.spawn`
         // vCPU as a DAP thread.
-        // The debug engine: `"bytecode"` drives the bytecode VM (what the browser runs) over
-        // `BytecodeBackend`, forward-debug subset only and single-vCPU (seed/schedule ignored);
-        // anything else uses the full-featured tree-walker `Inspector` (the default — every existing
-        // test and multithreaded/reverse debugging).
+        // The single debug engine (`temen-runtime::RuntimeDebugSession` over `Engine::Bytecode`):
+        // absent or `"bytecode"` launches it; any unknown or retired engine name (e.g. `"treewalk"`)
+        // fails the launch closed.
         let engine = args
             .get("engine")
             .and_then(|v| v.as_str())
-            .unwrap_or("treewalk");
+            .unwrap_or("bytecode");
+        if engine != "bytecode" {
+            return (false, Json::Null, vec![]);
+        }
         // `powerbox: "onramp"` runs the guest under the on-ramp I/O powerbox (stdout/stdin/exit/memory),
         // so a manifest program that calls a host capability — a chibicc `printf` → `write` — runs and its
         // output is captured (surfaced as DAP `output` events), instead of `CapFault`ing. Absent ⇒
@@ -383,22 +392,18 @@ impl DapServer {
             .unwrap_or_default();
         // `blockStdin: true` (INTERACTIVE_EMBEDDING.md W4): a `read` on an exhausted stdin buffer
         // parks the session (a `stopped` event, reason `"stdin"`) instead of returning EOF; the
-        // custom `provideStdin` request appends bytes and a resume re-issues the read. Bytecode
-        // engine powerbox sessions only (single-vCPU or threaded — #1146 deeper) — anything else
-        // fails the launch (fail-closed) rather than silently keeping EOF semantics.
+        // custom `provideStdin` request appends bytes and a resume re-issues the read. Powerbox
+        // sessions only (fail-closed otherwise).
         let block_stdin = args
             .get("blockStdin")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if block_stdin && (engine != "bytecode" || !powerbox) {
+        if block_stdin && !powerbox {
             return (false, Json::Null, vec![]);
         }
-        // `memoryLimit: N` (slice 5): cap the Memory capability's total committed bytes — a
-        // `vm_map` past it returns -ENOMEM, so a guest malloc observes NULL (the OOM-teaching
-        // knob). Needs the powerbox's Memory grant on the bytecode engine; fail-closed elsewhere.
         // #1366 slice (c): `hostCaps` — names of host-completed caps the embedder services (each
         // guest `call.sym "<name>"` parks as `stopped{reason:"cap"}`, answered by `provideCap`).
-        // Bytecode + on-ramp powerbox only, like `blockStdin`/`fsImage` (fail-closed launch gate).
+        // On-ramp powerbox only, like `blockStdin`/`fsImage` (fail-closed launch gate).
         let host_caps: Vec<String> = args
             .get("hostCaps")
             .and_then(|v| v.as_array())
@@ -408,68 +413,60 @@ impl DapServer {
                     .collect()
             })
             .unwrap_or_default();
-        if !host_caps.is_empty() && (engine != "bytecode" || !powerbox) {
+        if !host_caps.is_empty() && !powerbox {
             return (false, Json::Null, vec![]);
         }
+        // `memoryLimit: N` (slice 5): cap the Memory capability's total committed bytes — a
+        // `vm_map` past it returns -ENOMEM, so a guest malloc observes NULL (the OOM-teaching
+        // knob). Needs the powerbox's Memory grant (fail-closed otherwise).
         let mem_limit = args
             .get("memoryLimit")
             .and_then(|v| v.as_i64())
             .map(|v| v.max(0) as u64);
-        if mem_limit.is_some() && (engine != "bytecode" || !powerbox) {
+        if mem_limit.is_some() && !powerbox {
             return (false, Json::Null, vec![]);
         }
-        let (inspector, scheduled): (Box<dyn Debuggee>, bool) = if engine == "bytecode" {
-            // Slice 7: the seeded pick is honored on the threaded bytecode engine (a seed with a
-            // single-vCPU module fails the launch inside `new` — fail-closed).
-            let seed = args.get("seed").and_then(|v| v.as_i64()).map(|v| v as u64);
-            // #1323 slice 3: an optional `fsImage` launch arg (base64 of a Temen fs-image blob — the
-            // same `encode_image` format the compile-time `extraFiles` use) pre-seeds the `vm_fs`
-            // memfs, so a debugged program can `fopen` a file the lesson provided (e.g. reading a
-            // seeded `colors.txt`). Absent/undecodable ⇒ an empty scratch store (unchanged).
-            let fs_seed = args
-                .get("fsImage")
-                .and_then(|v| v.as_str())
-                .and_then(base64_decode)
-                .and_then(|bytes| temen_fs::decode_image(&bytes).ok());
-            match BytecodeBackend::new_with_fs_seed(
-                module,
-                func,
-                &call_args,
-                fuel,
-                powerbox,
-                stdin,
-                block_stdin,
-                mem_limit,
-                seed,
-                fs_seed,
-                host_caps,
-            ) {
+        let seed = args.get("seed").and_then(|v| v.as_i64()).map(|v| v as u64);
+        let schedule = args.get("schedule").and_then(|v| v.as_array()).map(|plan| {
+            plan.iter()
+                .filter_map(|t| t.as_i64())
+                .map(|t| t as u64)
+                .collect::<Vec<u64>>()
+        });
+        // #1323 slice 3: an optional `fsImage` launch arg (base64 of a Temen fs-image blob — the
+        // same `encode_image` format the compile-time `extraFiles` use) pre-seeds the `vm_fs`
+        // memfs, so a debugged program can `fopen` a file the lesson provided (e.g. reading a
+        // seeded `colors.txt`). Absent/undecodable ⇒ an empty scratch store (unchanged).
+        let fs_seed = args
+            .get("fsImage")
+            .and_then(|v| v.as_str())
+            .and_then(base64_decode)
+            .and_then(|bytes| temen_fs::decode_image(&bytes).ok());
+        let (mut inspector, scheduled) = match BytecodeBackend::new_with_fs_seed(
+            module,
+            func,
+            &call_args,
+            fuel,
+            powerbox,
+            stdin,
+            block_stdin,
+            mem_limit,
+            seed,
+            fs_seed,
+            host_caps,
+        ) {
+            Some(mut b) => {
+                if schedule.is_some() {
+                    b.set_schedule(schedule);
+                }
                 // The bytecode engine is one debug scheduler (a spawn-free guest is a one-task
                 // schedule): its reverse coordinate is the global `turn`.
-                Some(b) => (Box::new(b), true),
-                None => return (false, Json::Null, vec![]), // outside the bytecode debug subset
+                (b, true)
             }
-        } else {
-            let scheduled = args.get("seed").is_some() || args.get("schedule").is_some();
-            let insp = if let Some(seed) = args.get("seed").and_then(|v| v.as_i64()) {
-                Inspector::attach_scheduled_seeded(&module, func, &call_args, fuel, seed as u64)
-            } else if let Some(plan) = args.get("schedule").and_then(|v| v.as_array()) {
-                let plan: Vec<u64> = plan
-                    .iter()
-                    .filter_map(|t| t.as_i64())
-                    .map(|t| t as u64)
-                    .collect();
-                Inspector::attach_scheduled(&module, func, &call_args, fuel, plan)
-            } else {
-                Inspector::attach(&module, func, &call_args, fuel)
-            };
-            (Box::new(insp), scheduled)
+            None => return (false, Json::Null, vec![]),
         };
         // `memModel` (INTERACTIVE_EMBEDDING.md slice 4): arm a host-side cache/paging model over
-        // the engine's access sink. Geometry keys are optional (teaching-scale defaults). Installed
-        // through the `Debuggee` capability probe, so an engine without a sink (the tree-walker)
-        // fails the launch cleanly instead of silently observing nothing.
-        let mut inspector = inspector;
+        // the engine's access sink. Geometry keys are optional (teaching-scale defaults).
         let mem_model = match args.get("memModel") {
             None => None,
             Some(mm) => {
@@ -516,9 +513,7 @@ impl DapServer {
                         .unwrap_or_else(|e| e.into_inner())
                         .observe_sched(ev)
                 }));
-            if !inspector.set_sched_sink(sink) {
-                return (false, Json::Null, vec![]);
-            }
+            inspector.set_sched_sink(sink);
         }
         // One access sink feeds every model armed (the engine has one).
         if mem_model.is_some() || race_model.is_some() {
@@ -536,9 +531,7 @@ impl DapServer {
                             .observe(clock, task, ev);
                     }
                 }));
-            if !inspector.set_access_sink(sink) {
-                return (false, Json::Null, vec![]); // fail-closed: no sink on this engine
-            }
+            inspector.set_access_sink(sink);
         }
         // `schedTrace: true` (slice 6): arm the scheduler trace tape — any bytecode session
         // (a spawn-free guest is a one-task schedule that traces its own turns); fail-closed on
@@ -1826,11 +1819,11 @@ impl DapServer {
         // single-threaded.
         let scheduled = session.scheduled;
         let pos = |i: &dyn Debuggee| if scheduled { i.turn() } else { i.clock() };
-        let target = pos(session.inspector.as_ref());
+        let target = pos(&session.inspector);
         session.inspector.seek(0);
         let mut prev: Option<(u64, Option<u64>)> = None;
         while let Stop::Break { reason, pc } = session.inspector.run_until_stop() {
-            let t = pos(session.inspector.as_ref());
+            let t = pos(&session.inspector);
             if t >= target {
                 break; // reached (or passed) where we started
             }
@@ -1924,7 +1917,7 @@ impl DapServer {
             None => (&[][..], &[][..]),
         };
         let mut env = EvalEnv {
-            inspector: session.inspector.as_ref(),
+            inspector: &session.inspector,
             types,
             vars,
             frame_idx,
@@ -2213,7 +2206,6 @@ fn dap_reason(r: StopReason) -> &'static str {
         StopReason::Breakpoint => "breakpoint",
         StopReason::Step => "step",
         StopReason::Watchpoint { .. } => "data breakpoint",
-        StopReason::CapCall { .. } => "pause",
         // W4 blocking stdin: parked at a `read` awaiting input — the client shows an input prompt
         // and resumes after `provideStdin`.
         StopReason::StdinPark => "stdin",

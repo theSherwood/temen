@@ -482,6 +482,8 @@ pub struct RuntimeDebugSession {
     /// Optional deterministic scheduler seed (PRNG state over `runnable`).
     sched_seed: Option<u64>,
     sched_rng: u64,
+    /// Optional explicit per-turn context-ID schedule plan (DAP `schedule` witness replay).
+    sched_plan: Option<Vec<u64>>,
     /// When `true` (DAP mode) and `sched_seed` is `None`, rotate deterministically across
     /// runnable tasks every `DEBUG_QUANTUM` turns (lowest-index within the first quantum).
     lowest_index_sched: bool,
@@ -561,6 +563,7 @@ impl RuntimeDebugSession {
             single_thread: false,
             sched_seed: None,
             sched_rng: 0,
+            sched_plan: None,
             lowest_index_sched: false,
             stepping_round_robin: false,
             forced_switches: Vec::new(),
@@ -1009,6 +1012,11 @@ impl RuntimeDebugSession {
                 }
             }
         }
+    }
+
+    /// Configure an explicit per-turn context-ID schedule plan (DAP `schedule` witness replay).
+    pub fn set_sched_plan(&mut self, plan: Option<Vec<u64>>) {
+        self.sched_plan = plan;
     }
 
     /// When `on`, always schedule the lowest-index runnable `(DomainId, ContextId)` task when
@@ -1963,6 +1971,18 @@ impl RuntimeDebugSession {
             });
             let idx = order[(self.turn as usize) % order.len()];
             return self.runnable.remove(idx);
+        }
+        // Explicit per-turn schedule witness replay (`schedule` launch arg).
+        if let Some(ref plan) = self.sched_plan {
+            if let Some(&target_ctx) = plan.get(self.turn as usize) {
+                if let Some(pos) = self
+                    .runnable
+                    .iter()
+                    .position(|t| u64::from(t.ctx.0) == target_ctx)
+                {
+                    return self.runnable.remove(pos);
+                }
+            }
         }
         // Seeded deterministic PRNG pick over `runnable`.
         if self.sched_seed.is_some() && self.runnable.len() > 1 {

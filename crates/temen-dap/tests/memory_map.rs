@@ -3,8 +3,7 @@
 //! **window memory-map introspection** (`memoryMap`): geometry, explicit-state pages, segments,
 //! and the powerbox stack/heap regions. Both fail closed where unsupported.
 
-use temen_dap::{BytecodeBackend, DapServer, Debuggee, Json};
-use temen_interp::{Stop, Value};
+use temen_dap::{BytecodeBackend, DapServer, Debuggee, Json, Stop, Value};
 use temen_text::parse_module;
 
 /// A guest that `vm_map`s two 64 KiB blocks into the reserved tail and returns the *second* map's

@@ -706,7 +706,6 @@ version = "0.0.0"
 dependencies = [
  "temen-bytecode",
  "temen-fs",
- "temen-interp",
  "temen-ir",
  "temen-kernel",
  "temen-runtime",

@@ -4,11 +4,10 @@
 //! Acceptance: write → seek back → seek forward re-observes the write; a seek to *before* the
 //! write's clock reads the original state; everything fails closed off the bytecode path.
 
-use temen_dap::{BytecodeBackend, DapServer, Debuggee, Json};
+use temen_dap::{BytecodeBackend, DapServer, Debuggee, IrPc, Json, Stop, Value, VarValue};
 
 mod support;
 use support::{req, response, LOOP_SUM_DBG};
-use temen_interp::{IrPc, Stop, Value, VarValue};
 use temen_text::parse_module;
 
 /// Loads the i64 at window address 16392 (cell 8 shifted above the #1094 NULL guard) and returns
