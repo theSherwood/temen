@@ -577,6 +577,7 @@ pub(crate) fn libcalls() -> [(&'static str, *const u8); 14] {
     ]
 }
 
+#[cfg(any(unix, all(test, not(loom))))]
 pub(crate) fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, JitError> {
     let mut flags = settings::builder();
     let _ = flags.set("is_pic", "false");
@@ -1177,22 +1178,13 @@ mod leaf {
                         Some(bytes) => {
                             let cap = 1usize << size_log2;
                             let n = bytes.len().min(cap);
-                            let mut v = vec![KernelInitialData {
+                            let mut v = Vec::with_capacity(1 + self.initial_data.len());
+                            v.push(KernelInitialData {
                                 offset: 0,
                                 bytes: bytes[..n].to_vec(),
                                 readonly: false,
-                            }];
-                            for d in &self.initial_data {
-                                if d.readonly && !d.bytes.is_empty() {
-                                    let start = (d.offset as usize).min(n);
-                                    let end = (d.offset as usize + d.bytes.len()).min(n);
-                                    v.push(KernelInitialData {
-                                        offset: d.offset,
-                                        bytes: bytes[start..end].to_vec(),
-                                        readonly: true,
-                                    });
-                                }
-                            }
+                            });
+                            v.extend(self.initial_data.iter().cloned());
                             v
                         }
                         None => self.initial_data.clone(),
@@ -1313,7 +1305,7 @@ mod leaf {
             &self.compiled
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, any(target_os = "linux", target_os = "android"), not(loom)))]
         pub(crate) fn window_sizes(&self) -> (usize, usize) {
             match self.mem_size_log2 {
                 Some(s) => (1usize << s, 1usize << self.reserved_log2.max(s)),
@@ -1363,7 +1355,7 @@ mod leaf {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, unix, target_arch = "x86_64", not(loom)))]
 pub(crate) use leaf::LeafBridge;
 #[cfg(not(loom))]
 pub use leaf::{
@@ -1415,5 +1407,38 @@ mod tests {
         };
         let frames = symbolize_capture(0x100, &[0x19a, 0x29a, 0x999, 0x100], sym);
         assert_eq!(frames, vec![loc(2, 5), loc(1, 10), loc(0, 20)]);
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn compile_and_run_capture_overlays_module_data_over_init_mem() {
+        let src = r#"memory 17
+data 20480 "\x01\x00\x00\x00"
+func () -> (i64) {
+block 0 () {
+  p_seed = i64.const 16384
+  v_seed = i64.load p_seed
+  p_fn = i64.const 20480
+  fn_idx = i32.load p_fn
+  v_call = call.dyn (i64) -> (i64) fn_idx (v_seed)
+  return v_call
+  }
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  k = i64.const 5
+  r = i64.add x k
+  return r
+  }
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let mut seed = vec![0u8; 1 << 17];
+        seed[16384..16392].copy_from_slice(&37i64.to_le_bytes());
+        let (out, mem) = compile_and_run_capture(&m, 0, &[], &seed).expect("jit");
+        assert_eq!(out, JitOutcome::Returned(vec![42]));
+        assert_eq!(&mem[16384..16392], &37i64.to_le_bytes());
+        assert_eq!(&mem[20480..20484], &1i32.to_le_bytes());
     }
 }
