@@ -223,7 +223,7 @@ fn run_shell_ex(
         // stays clear of the shell's globals and stack.
         let (px_h, posix) =
             temen_posix::grant(host, (win - (64 << 10)) as u64, win as u64, stdin.to_vec());
-        posix.set_stdout_sink(sink);
+        posix.set_interp_stdout_sink(sink);
         posix.set_exec_stdout(out_h);
         posix.set_exec_stdin(in_h, in_fifo);
         for (n, h, wl) in &cmd_handles {
@@ -354,7 +354,7 @@ fn shell_bytecode_stdout(
         win as u64,
         stdin.to_vec(),
     );
-    posix.set_stdout_sink(sink);
+    posix.set_interp_stdout_sink(sink);
     posix.set_exec_stdout(out_h);
     posix.set_exec_stdin(in_h, in_fifo);
     for (n, h, wl) in &cmd_handles {

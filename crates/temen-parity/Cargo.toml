@@ -24,10 +24,10 @@ temen-encode.workspace = true
 temen-interp.workspace = true
 temen-jit.workspace = true
 temen-wasm-jit.workspace = true
-temen-run = { path = "../temen-run" }
+temen-run = { path = "../temen-run", features = ["legacy-host"] }
 # #2545: the `frozen and thawed` runners instrument a probe and round-trip it through the §12 codec.
 temen-durable.workspace = true
-temen-snapshot.workspace = true
+temen-snapshot = { workspace = true, features = ["interp"] }
 
 [[bin]]
 # Regenerate the checked-in human-readable matrix (`OPS_PARITY.md`): `cargo run -p temen-parity`.

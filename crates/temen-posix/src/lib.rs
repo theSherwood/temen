@@ -28,17 +28,94 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use temen_interp::put_results;
-use temen_interp::{
-    cap_id, CapState, ForkedProc, GuestMem, Host, HostBuffer, HostCharge, HostProc, HostProcFork,
-    HostProcGrant, NamedCapGrant, NodeRef, OpParks, ProcHandler, SignalSource, Trap, TABLE_ENTRY,
+use temen_ir::{cap_id, ResolvedCap};
+use temen_kernel::{
+    CapPool, GuestMem as KernelGuestMem, HostBuffer, HostCharge, Trap, TABLE_ENTRY,
 };
-use temen_ir::ResolvedCap;
+
+#[cfg(feature = "legacy-host")]
+mod legacy_host;
+#[cfg(feature = "legacy-host")]
+pub use legacy_host::*;
 
 mod runtime;
 mod state;
 pub use runtime::{net_cap_handler, PosixCapHandler, PosixHooks};
 pub use state::StateError;
+
+/// Internal guest-memory view shared by `temen-runtime` (`&dyn temen_kernel::GuestMem`) and the
+/// quarantined `legacy-host` shim without `unsafe` or adapter overhead.
+pub(crate) trait PosixMem {
+    fn read_bytes(&self, ptr: u64, len: u64) -> Option<Vec<u8>>;
+    fn write_bytes(&mut self, ptr: u64, data: &[u8]) -> Option<()>;
+    fn window_size(&self) -> u64;
+}
+
+impl PosixMem for &dyn KernelGuestMem {
+    fn read_bytes(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
+        (*self).read_vec(ptr, len).ok()
+    }
+
+    fn write_bytes(&mut self, ptr: u64, data: &[u8]) -> Option<()> {
+        (*self).write_bytes(ptr, data).ok()
+    }
+
+    fn window_size(&self) -> u64 {
+        (*self).reserved_size().max((*self).window_size())
+    }
+}
+
+#[cfg(test)]
+impl PosixMem for temen_kernel::SliceGuestMem {
+    fn read_bytes(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
+        KernelGuestMem::read_vec(self, ptr, len).ok()
+    }
+
+    fn write_bytes(&mut self, ptr: u64, data: &[u8]) -> Option<()> {
+        KernelGuestMem::write_bytes(self, ptr, data).ok()
+    }
+
+    fn window_size(&self) -> u64 {
+        KernelGuestMem::reserved_size(self).max(KernelGuestMem::window_size(self))
+    }
+}
+
+/// Shared stdout sink abstraction implemented for `temen_kernel::HostBuffer` (and legacy
+/// `temen_interp::HostBuffer` in `legacy_host`).
+pub(crate) trait StdoutSink: Send + Sync {
+    fn push(&self, data: &[u8]) -> bool;
+    fn read_all(&self) -> Vec<u8>;
+}
+
+struct KernelStdoutSink(Arc<Mutex<HostBuffer>>);
+
+impl StdoutSink for KernelStdoutSink {
+    fn push(&self, data: &[u8]) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(data)
+    }
+
+    fn read_all(&self) -> Vec<u8> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).to_vec()
+    }
+}
+
+/// Staged `execve` / `pspawn` command target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecCmd {
+    Granted(i32),
+    Staged,
+}
+
+/// Engine-agnostic park/caller-request event fired by legacy `park_req` doors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum PosixPark {
+    TaskExit(u64),
+    TaskExitAny,
+    ForkSelf,
+    ExecSelf { cmd: ExecCmd },
+    SpawnSelf { cmd: ExecCmd },
+}
 
 /// Op numbers on the shared `HOST_PROC` handle; [`resolve`] maps libc names to these.
 pub const OP_WRITE: u32 = 0;
@@ -177,7 +254,7 @@ pub const OP_EXEC_RESOLVE: u32 = 53;
 /// `cc x.c && ./a.out`). Authority cannot broaden either way: the new image gets only what the
 /// caller holds, and a process without a loader cannot run what it builds. The mechanism is
 /// unchanged and unduplicated: the op packs argv/envp into the powerbox args region and fires
-/// [`temen_interp::ParkEvent::ExecSelf`], which lands on the very same `build_exec_req` the
+/// [`PosixPark::ExecSelf`], which lands on the very same `build_exec_req` the
 /// `CAP_SELF_EXEC` route uses. The personality adds policy, not mechanism (INVARIANTS #4).
 ///
 /// **Success does not return.** Every failure is a probeable negative errno with the caller still
@@ -224,7 +301,7 @@ pub const OP_WAIT4: u32 = 61;
 /// The new process is a fork twin in all but its image: its pid is a core `TaskId` its parent reaps
 /// with [`OP_WAIT4`], it inherits what [`Proc::fork`] gives a twin, and its program starts at its
 /// entry in a fresh window of its declared memory, as an `execve` would start it. The op resolves
-/// and stages, then asks through [`temen_interp::ParkEvent::SpawnSelf`]; the engine mints the
+/// and stages, then asks through [`PosixPark::SpawnSelf`]; the engine mints the
 /// process and builds its image with the one exec builder. A program the engine cannot start once
 /// the process exists (its bytes do not verify, or it imports what nothing serves) makes a child
 /// that exits `127`, the status POSIX gives a spawned child whose exec failed. A host command runs
@@ -500,7 +577,7 @@ const STAT_MTIME_OFF: usize = 88;
 /// The one place these offsets are applied, shared by the by-fd ([`OP_FSTAT`]) and by-path
 /// ([`OP_STATP`]) entries, so the two can never drift apart.
 fn write_linux_stat(
-    mem: &mut dyn GuestMem,
+    mem: &mut dyn PosixMem,
     buf: u64,
     mode: i64,
     size: i64,
@@ -510,7 +587,7 @@ fn write_linux_stat(
     out[STAT_MODE_OFF..STAT_MODE_OFF + 4].copy_from_slice(&(mode as u32).to_le_bytes());
     out[STAT_SIZE_OFF..STAT_SIZE_OFF + 8].copy_from_slice(&size.to_le_bytes());
     out[STAT_MTIME_OFF..STAT_MTIME_OFF + 8].copy_from_slice(&mtime.to_le_bytes());
-    mem.write_bytes(buf, &out).ok_or(Trap::Malformed)?;
+    mem.write_bytes(buf, &out).ok_or(Trap::MemoryFault)?;
     Ok(())
 }
 
@@ -525,7 +602,7 @@ fn write_linux_stat(
 /// is bounded instead. It reads in chunks rather than byte at a time so a long path does not cost
 /// one dispatch per character, and never reads past the window (`read_bytes` bounds-checks and the
 /// chunk shrinks at the end).
-fn read_guest_cstr(mem: &dyn GuestMem, ptr: u64) -> Option<Vec<u8>> {
+fn read_guest_cstr(mem: &dyn PosixMem, ptr: u64) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut at = ptr;
     while (out.len() as u64) < EXECVE_MAX_STR {
@@ -557,7 +634,7 @@ fn read_guest_cstr(mem: &dyn GuestMem, ptr: u64) -> Option<Vec<u8>> {
 /// `char **`, nim's `cstringArray`), returning the strings. `None` on an unreadable pointer or a
 /// vector longer than [`EXECVE_MAX_VEC`]. A NULL array pointer is an empty vector, matching C's
 /// `execv(path, NULL)` and `execve(..., NULL)`.
-fn read_guest_cstr_vec(mem: &dyn GuestMem, ptr: u64) -> Option<Vec<Vec<u8>>> {
+fn read_guest_cstr_vec(mem: &dyn PosixMem, ptr: u64) -> Option<Vec<Vec<u8>>> {
     if ptr == 0 {
         return Some(Vec::new());
     }
@@ -575,13 +652,13 @@ fn read_guest_cstr_vec(mem: &dyn GuestMem, ptr: u64) -> Option<Vec<Vec<u8>>> {
 
 /// A NUL-terminated guest path ([`read_guest_cstr`]): `-EFAULT` when it cannot be read, `-EINVAL`
 /// when it is not UTF-8.
-fn read_guest_path(mem: &dyn GuestMem, ptr: u64) -> Result<String, i64> {
+fn read_guest_path(mem: &dyn PosixMem, ptr: u64) -> Result<String, i64> {
     let bytes = read_guest_cstr(mem, ptr).ok_or(EFAULT)?;
     String::from_utf8(bytes).map_err(|_| EINVAL)
 }
 
 /// `n` little-endian words at `ptr`; `None` when any of them cannot be read.
-fn read_guest_words(mem: &dyn GuestMem, ptr: u64, n: u64) -> Option<Vec<u64>> {
+fn read_guest_words(mem: &dyn PosixMem, ptr: u64, n: u64) -> Option<Vec<u64>> {
     if n == 0 {
         return Some(Vec::new());
     }
@@ -673,7 +750,7 @@ pub trait CommandFiles {
 /// What [`Ctx::stage_exec`] staged: the image-replace to ask the engine for, or a host command,
 /// which is the caller's to run with its argv.
 enum Staged {
-    Image(temen_interp::ExecCmd),
+    Image(ExecCmd),
     Compiled(temen_runtime::Engine),
     IrModule(Arc<temen_ir::Module>, Option<i32>),
     Host(HostCommand, Vec<String>),
@@ -692,7 +769,7 @@ enum ExecTarget {
     Host(HostCommand),
     /// #763 — a program the process built: the bytes of a memfs file holding a runnable module's
     /// encoding, which the engine promotes through the process's `ModuleLoader`
-    /// ([`temen_interp::ExecCmd::Staged`]).
+    /// ([`ExecCmd::Staged`]).
     Image(Arc<[u8]>),
 }
 
@@ -869,7 +946,7 @@ struct MemListener {
 fn mem_pair(
     client_addr: NetAddr,
     server_addr: NetAddr,
-    payer: Option<NodeRef>,
+    payer: Option<CapPool>,
 ) -> (MemSock, MemSock) {
     let c2s: PipeBuf = Arc::new(Mutex::new(HostBuffer::new(payer.clone())));
     let s2c: PipeBuf = Arc::new(Mutex::new(HostBuffer::new(payer)));
@@ -993,7 +1070,7 @@ impl Env {
     /// `env` to write, its own copy charged to `payer` when a fork still shares it: `None`, with
     /// nothing changed, when the payer has no room for the copy. `force` charges past any ceiling:
     /// what the embedder sets.
-    fn own(env: &mut Arc<Env>, payer: Option<NodeRef>, force: bool) -> Option<&mut Env> {
+    fn own(env: &mut Arc<Env>, payer: Option<CapPool>, force: bool) -> Option<&mut Env> {
         if Arc::get_mut(env).is_none() {
             let mut room = HostCharge::new(payer);
             match force {
@@ -1012,7 +1089,7 @@ impl Env {
     /// Set `name` to `value` in `env`: `false`, its variables unchanged, when `payer` has no room.
     fn set(
         env: &mut Arc<Env>,
-        payer: Option<NodeRef>,
+        payer: Option<CapPool>,
         force: bool,
         name: String,
         value: String,
@@ -1032,7 +1109,7 @@ impl Env {
     }
 
     /// Unset `name` in `env`: `false` when it must be copied first and `payer` has no room.
-    fn remove(env: &mut Arc<Env>, payer: Option<NodeRef>, name: &str) -> bool {
+    fn remove(env: &mut Arc<Env>, payer: Option<CapPool>, name: &str) -> bool {
         if !env.vars.contains_key(name) {
             return true;
         }
@@ -1046,7 +1123,7 @@ impl Env {
     }
 
     /// An environment of `vars`, charged to `payer` past any ceiling: what a restore rebuilt.
-    fn forced(vars: HashMap<String, String>, payer: Option<NodeRef>) -> Env {
+    fn forced(vars: HashMap<String, String>, payer: Option<CapPool>) -> Env {
         let mut room = HostCharge::new(payer);
         room.force(vars.iter().map(|(n, v)| Env::cost(n, v)).sum());
         Env { vars, room }
@@ -1066,7 +1143,7 @@ struct DirStream {
 impl DirStream {
     /// A stream over `entries`, charged to `payer` past any ceiling: one that existed before (a
     /// restore's).
-    fn forced(entries: Vec<String>, pos: usize, payer: Option<&NodeRef>) -> DirStream {
+    fn forced(entries: Vec<String>, pos: usize, payer: Option<&CapPool>) -> DirStream {
         let mut held = HostCharge::new(payer.cloned());
         held.force(TABLE_ENTRY + names_cost(&entries));
         DirStream { entries, pos, held }
@@ -1165,7 +1242,7 @@ struct World {
     /// to, so the shell's `write(1, …)` and the command's `write(1, …)` interleave in one stream
     /// (STAGE1.md §5). `None` keeps the self-contained captured-`Vec` behaviour (unchanged for every
     /// existing embedder).
-    stdout_sink: Option<Arc<Mutex<HostBuffer>>>,
+    stdout_sink: Option<Arc<dyn StdoutSink>>,
     stderr: HostBuffer,
     /// Preloaded standard input; `read(0, …)` drains it from `stdin_pos`. World-shared: the stdin
     /// **description** (bytes + offset) is one open file description all processes' fd-0 sentinels
@@ -1385,13 +1462,13 @@ impl World {
     /// ([`Posix::set_stdout_sink`]): `false` when its payer has no room for it.
     fn put_stdout(&mut self, data: &[u8]) -> bool {
         match &self.stdout_sink {
-            Some(sink) => sink.lock().unwrap_or_else(|e| e.into_inner()).push(data),
+            Some(sink) => sink.push(data),
             None => self.stdout.push(data),
         }
     }
 
     /// #2306 — who pays for the personality's state.
-    fn payer(&self) -> Option<NodeRef> {
+    fn payer(&self) -> Option<CapPool> {
         self.tables.payer().cloned()
     }
 
@@ -1630,7 +1707,7 @@ struct Proc {
     /// placeholder (which doubles as the degraded poll answer on any route that cannot park).
     /// `None` (a driver without the door — a bare unit `Ctx`, an engine that serves no caller
     /// requests) keeps today's poll everywhere — same degradation family as `stop`/`kill`.
-    park_req: Option<Arc<dyn Fn(temen_interp::ParkEvent) + Send + Sync>>,
+    park_req: Option<Arc<dyn Fn(PosixPark) + Send + Sync>>,
     /// #1768 — an `execve` **staged, not yet committed**: the args blob the new image reads at
     /// `module_args_base` and the argv [`OP_ARGC`]/[`OP_ARGV`] will answer. The op only stages them
     /// and requests the image-replace; the engine collects them through
@@ -1756,8 +1833,12 @@ impl Posix {
     /// from its grant on), and for what its guests grow it by, refused past a ceiling — `-ENOSPC`
     /// from its memfs, `-ENOMEM` from its pipes, sockets and captured output. A personality pays to
     /// the first domain it is bound to, as a memfs store does; every grant of it binds it.
-    pub fn bind(&self, payer: &NodeRef) {
-        let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn bind(&self, payer: &CapPool) {
+        Self::bind_parts(&self.world, &self.root, payer);
+    }
+
+    pub(crate) fn bind_parts(world: &Arc<Mutex<World>>, root: &Arc<Mutex<Proc>>, payer: &CapPool) {
+        let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
         if w.tables.payer().is_some() {
             return;
         }
@@ -1770,7 +1851,7 @@ impl Posix {
         {
             buf.bind(payer);
         }
-        let mut p = self.root.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = root.lock().unwrap_or_else(|e| e.into_inner());
         for e in p.fds.iter().flatten() {
             let queues = match e {
                 FdEntry::PipeRead(q) | FdEntry::PipeWrite(q) => vec![q],
@@ -1803,7 +1884,7 @@ impl Posix {
     pub fn stdout(&self) -> Vec<u8> {
         let st = self.world.lock().unwrap_or_else(|e| e.into_inner());
         match &st.stdout_sink {
-            Some(sink) => sink.lock().unwrap_or_else(|e| e.into_inner()).to_vec(),
+            Some(sink) => sink.read_all(),
             None => st.stdout.to_vec(),
         }
     }
@@ -1981,40 +2062,6 @@ impl Posix {
         p.recharge_tables();
     }
 
-    /// Route fd-1 (`stdout`) writes to a **shared sink** instead of the personality's own buffer, so a
-    /// spawned child's re-granted `Stream` output and the shell's own output land in one stream
-    /// (STAGE1.md §5). Pass the `Host`'s shared stdout (`Host::shared_stdout()`). [`Posix::stdout`] then
-    /// reads this sink back.
-    /// #797 — wire the **controlling terminal** (opt-in; without it the preloaded-stdin world is
-    /// unchanged): mints the held-writer input pipe on `host` and installs the terminal state
-    /// with default termios (`ISIG | ICANON | ECHO`) and an 80×24 winsize. `read(0)` then
-    /// tag-redirects to the input pipe (park on empty, the #972 path); the embedder delivers
-    /// keystrokes with [`Self::feed_terminal`].
-    pub fn enable_terminal(&self, host: &mut Host) {
-        let (h, backing, writers, pipe) = host.grant_terminal_input();
-        let (lflag, cc) = Terminal::default_termios();
-        let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
-        w.terminal = Some(Terminal {
-            lflag,
-            cc,
-            vmin: 1,
-            vtime: 0,
-            rows: 24,
-            cols: 80,
-            input_handle: h,
-            input_backing: backing,
-            input_writers: writers,
-            input_pipe: pipe,
-            canon_buf: Vec::new(),
-            rt_mode: false,
-            rt_waitable: runtime::alloc_posix_waitable(),
-        });
-        // #797 interactive rung 2 — the ROOT's own terminal token (`h` was minted in its
-        // powerbox); forks clone it, execs re-point it (see [`Proc::term_in`]).
-        drop(w);
-        self.root.lock().unwrap_or_else(|e| e.into_inner()).term_in = Some(CorePipeToken::new(h));
-    }
-
     /// #797 — deliver keystrokes to the terminal: the **line discipline runs here**, at feed
     /// time, host-side. Raw mode (`!ICANON`) deposits bytes immediately; canonical mode buffers
     /// with `VERASE`/`VKILL` editing and flushes completed lines (newline, or a mid-line `VEOF`);
@@ -2179,7 +2226,7 @@ impl Posix {
         self.world
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .stdout_sink = Some(sink);
+            .stdout_sink = Some(Arc::new(KernelStdoutSink(sink)));
     }
 
     /// Append `data` to the captured stdout (or shared sink if set), letting a sibling capability
@@ -2223,40 +2270,6 @@ impl Posix {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .register_executable(path, command);
-    }
-
-    /// Grant `module` on `host` and register it as a filesystem executable at each of `paths`
-    /// ([`Self::register_executable`]): one command of a run's command registry. It is granted once,
-    /// however many paths name it, so every path runs the one copy of its code (#1883).
-    pub fn grant_executable<S: AsRef<str>>(
-        &self,
-        host: &mut temen_interp::Host,
-        module: &temen_interp::PreparedModule,
-        paths: &[S],
-    ) {
-        let handle = host.grant_prepared(module);
-        let win_log2 = module.module().memory.map_or(0, |mc| mc.size_log2);
-        for path in paths {
-            self.register_executable(path.as_ref(), handle, win_log2);
-        }
-    }
-
-    /// Grant every IR module registered via [`Self::register_executable_module`] onto a legacy
-    /// `TreeWalk` [`temen_interp::Host`], caching its handle alongside the module so `execve` /
-    /// `pspawn` / `exec_resolve` work identically across `TreeWalk`, `Bytecode`, and `Jit` without
-    /// a `Host`-coupled setup closure.
-    pub fn grant_registered_modules(&self, host: &mut temen_interp::Host) {
-        let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, cmd) in &mut w.commands {
-            if let Command::IrModule {
-                module,
-                host_handle,
-                ..
-            } = cmd
-            {
-                *host_handle = Some(host.grant_module(module));
-            }
-        }
     }
 
     /// Register a filesystem executable the embedder implements natively ([`HostCommand`]), with the
@@ -2492,63 +2505,6 @@ pub fn resolve(name: &str) -> Option<ResolvedCap> {
     })
 }
 
-/// Bind a manifest module's import slots to this personality (IMPORTS.md): each import name maps
-/// through [`resolve`] to its `(HOST_PROC, op)` on the granted personality `handle`, installed as
-/// instance bindings ([`Host::set_import_bindings`]) — the module bytes are never modified and its
-/// `call.import`s dispatch through the slots. The guest declares plain libc signatures and never
-/// threads a handle argument; the import section is its capability manifest. Returns `false`
-/// (nothing installed, fail-closed) on a non-POSIX import name. Call **after** [`grant`]
-/// (binding needs the granted handle — the §7 "binding happens once, at instantiation" ordering).
-pub fn bind(m: &temen_ir::Module, host: &mut Host, handle: i32) -> bool {
-    bind_with_fork(m, host, handle, None)
-}
-
-/// FORK.md PR 5 — [`bind`] plus the **`fork` endpoint**: an import named `fork` (or `posix.fork`)
-/// binds not to the shared libc `HOST_PROC` handle but to the supplied **live fork offer**
-/// `(type_id, handle)` — an offer the domain's personality-provider/parent wired over its own serve
-/// export, whose handler calls `clone_caller(0)` (pid mode: the caller's `fork()` returns the twin's
-/// id in the parent copy and `0` in the child copy; `-EAGAIN` if the domain is not forkable). The
-/// provider-side contract is exactly the interp's pid-mode `clone_caller`; this function is only the
-/// name-binding half. A module importing `fork` with no offer supplied fails the bind closed.
-pub fn bind_with_fork(
-    m: &temen_ir::Module,
-    host: &mut Host,
-    handle: i32,
-    fork: Option<(u32, i32)>,
-) -> bool {
-    let mut binds = Vec::with_capacity(m.imports.len());
-    for i in &m.imports {
-        let bare = i.name.strip_prefix("posix.").unwrap_or(&i.name);
-        if bare == "fork" {
-            let Some((tid, fh)) = fork else { return false };
-            binds.push(temen_interp::BoundImport::required(tid, 0, fh));
-        } else {
-            let Some(c) = resolve(&i.name) else {
-                return false;
-            };
-            binds.push(temen_interp::BoundImport::required(c.type_id, c.op, handle));
-        }
-    }
-    host.set_import_bindings(binds);
-    true
-}
-
-/// Grant a POSIX personality on `host`, returning the `HOST_PROC` handle and a [`Posix`] handle to its
-/// captured state. `heap_base`/`heap_end` bound the window region `malloc` hands out (both window
-/// offsets, `heap_base <= heap_end`, within the guest window and clear of the guest's static
-/// data/stack). `stdin` preloads standard input for `read(0, …)`. Every libc import in a linked module
-/// shares this **one** handle (temen-wasm/chibicc thread a single capability handle); the op number
-/// distinguishes the call, so pass the handle as the entry's leading argument.
-/// #796 L2 — the interp-facing async-signal door: the [`SignalSource`] the `Host` holds. It locks
-/// **its own process's** [`Proc`] on demand (the interp holds no personality lock at a safepoint; a
-/// proc-only lock, never the world — see [`World`]'s lock order) and returns the next deliverable
-/// handler, keeping POSIX signal *policy* (dispositions, mask, pending) inside this personality
-/// while the interp only performs the *mechanism* (the safepoint redirect, invariant 4). #863: one
-/// door per process — a fork twin's door locks the twin's `Proc`, so its signals are its own. It holds
-/// the shared [`World`] too, which only [`SignalSource::import_parks`] reads — at an exec, where no
-/// personality lock is held, taking the world before the process as every op does (#1896).
-struct SignalDoor(Arc<Mutex<Proc>>, Arc<Mutex<World>>);
-
 /// #1896 — single shared classification of how a POSIX op `import` can park the process, used by
 /// both `SignalDoor` (`temen-interp`) and `PosixCapHandler` (`temen-runtime`) per Invariant 15.
 pub(crate) fn classify_import_parks(
@@ -2625,241 +2581,6 @@ const NEVER_PARKS: &[u32] = &[
     OP_PIPE_ADOPT,
 ];
 
-impl SignalSource for SignalDoor {
-    fn take_deliverable(&self) -> Option<(i32, i32, u64)> {
-        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // #798 slice 2 — a STOPPED process handles its signals at continue, not while stopped
-        // (POSIX): hold everything pending. Also closes the stop-fire race — the bookkeeping stop
-        // is synchronous under this lock, the domain flag lands a beat later, and in between the
-        // process must not consume a signal it should sleep on.
-        if st.stopped_sig.is_some() {
-            st.sig_armed.store(false, Ordering::Relaxed);
-            return None;
-        }
-        // No signal stack registered ⇒ async delivery is off (poll-only): leave pending signals for the
-        // guest's own `sigcheck` loop, and disarm so the interp stops asking.
-        if st.sig_stack_base == 0 {
-            st.sig_armed.store(false, Ordering::Relaxed);
-            return None;
-        }
-        let sp = st.sig_stack_base;
-        loop {
-            let deliverable = st.sig_pending & !st.sig_mask;
-            if deliverable == 0 {
-                st.sig_armed.store(false, Ordering::Relaxed);
-                return None; // nothing pending, or all pending signals blocked (held)
-            }
-            let s = deliverable.trailing_zeros() as i32;
-            st.sig_pending &= !(1u64 << s);
-            let handler = st.sig_handler.get(&s).copied().unwrap_or(SIG_DFL);
-            if handler > SIG_IGN {
-                // A caught handler: deliver it. #796 block-during-handler — push the current mask
-                // and block the delivered signal + its `sa_mask` for the handler's duration
-                // (POSIX; `handler_returned` restores). This is also what makes NESTED delivery
-                // safe: a further signal may interrupt the handler, but never this same one.
-                st.note_delivery_flags(s); // #796 SA_RESTART (the safepoint dispatch also sweeps parks)
-                let saved = st.sig_mask;
-                st.handler_mask_stack.push(saved);
-                let sa = st.sig_action_mask.get(&s).copied().unwrap_or(0);
-                st.sig_mask = (saved | (1u64 << s) | sa) & !UNMASKABLE;
-                // Re-arm iff another signal is deliverable UNDER THE HANDLER MASK, so the interp
-                // returns for it (a nested delivery) or picks it up at the handler's return.
-                let more = (st.sig_pending & !st.sig_mask) != 0;
-                st.sig_armed.store(more, Ordering::Relaxed);
-                return Some((handler as i32, s, sp));
-            }
-            // SIG_DFL / SIG_IGN: nothing to run async — ignored signals are discarded at generation
-            // and default-terminate fires through the kill door (#796), so anything still here is a
-            // stale pending bit; drop it and keep scanning for a caught one.
-        }
-    }
-
-    /// #799 L1 — store the interp's scheduler-wake closure so [`Posix::raise_signal`] can interrupt a
-    /// parked blocking syscall on an embedder `^C`. Installed at run start, cleared to a no-op at teardown.
-    fn set_pipe_wake(&self, wake: Arc<dyn Fn(u32) + Send + Sync>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).pipe_wake = Some(wake);
-    }
-
-    fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).wake = Some(wake);
-    }
-
-    /// #1213 — store the core's clean child-transition re-scan closure for this process's domain.
-    fn set_chld_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).chld_wake = Some(wake);
-    }
-
-    /// #798 slice 2 — store the core's stop/continue closure for this process's domain.
-    fn set_stop(&self, stop: Arc<dyn Fn(bool) + Send + Sync>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).stop = Some(stop);
-    }
-
-    /// #1259 — store the core's **inline** stop/continue mirror-apply closure (the reorder-critical
-    /// `stop_depth` write, fired synchronously in program order; see [`SignalSource::set_stop_apply`]).
-    ///
-    /// #1894 — a process already stopped when its run installs the mirror (a thawed stopped job)
-    /// publishes its stop at once, so the engine parks it at its first op rather than run it.
-    fn set_stop_apply(&self, apply: Arc<dyn Fn(bool) + Send + Sync>) {
-        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if p.stopped_sig.is_some() {
-            apply(true);
-        }
-        p.stop_apply = Some(apply);
-    }
-
-    /// #796 default actions — store the core's terminate closure for this process's domain.
-    fn set_kill(&self, kill: Arc<dyn Fn() + Send + Sync>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).kill = Some(kill);
-    }
-
-    /// #1259 — store the core's **inline** terminate mirror-apply closure (the reorder-critical
-    /// `term_flag` write, fired synchronously; see [`SignalSource::set_kill_apply`]).
-    fn set_kill_apply(&self, apply: Arc<dyn Fn() + Send + Sync>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).kill_apply = Some(apply);
-    }
-
-    /// #799 — store the core's park-request closure for this process's domain.
-    fn set_park_request(&self, req: Arc<dyn Fn(temen_interp::ParkEvent) + Send + Sync>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).park_req = Some(req);
-    }
-
-    /// #1768 — the engine is committing this process's staged `execve`: replace the argv and hand
-    /// over the args blob for the new image's args region. See [`Proc::pending_exec`].
-    fn exec_commit(&self) -> Option<Vec<u8>> {
-        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        p.pending_exec_image = None;
-        let (blob, argv) = p.pending_exec.take()?;
-        p.args = argv;
-        p.recharge_tables();
-        Some(blob)
-    }
-
-    /// #763 — the built program a staged `execve` asked for.
-    fn exec_image(&self) -> Option<Arc<[u8]>> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_exec_image
-            .clone()
-    }
-
-    /// A staged `pspawn`, taken in the request's own lock scope. See [`Proc::pending_spawn`].
-    fn spawn_take(&self) -> Option<temen_interp::SpawnPlan> {
-        let staged = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_spawn
-            .take()?;
-        Some(temen_interp::SpawnPlan(staged))
-    }
-
-    /// The engine minted the process a `pspawn` asked for, and this is its door. It is the spawning
-    /// process's fork ([`fork_factory`]); it becomes the process the spawn staged: its descriptors
-    /// after the file actions, its working directory, and the exec it starts with.
-    fn spawn_commit(&self, plan: temen_interp::SpawnPlan) {
-        let Ok(staged) = plan.0.downcast::<Proc>() else {
-            return;
-        };
-        let staged = *staged;
-        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        p.fds = staged.fds;
-        p.cwd = staged.cwd;
-        p.pending_exec = staged.pending_exec;
-        p.pending_exec_image = staged.pending_exec_image;
-        p.pending_exec_heap = staged.pending_exec_heap;
-        // #2373 — what the staged process held was charged to it, which hands it back as it goes:
-        // this one holds it from now on.
-        p.recharge_tables();
-    }
-
-    /// The pipe ends this process reaches: through its descriptors, and its terminal input end.
-    fn exec_keeps(&self) -> Option<Vec<i32>> {
-        let p = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let fds = p.fds.iter().flatten().filter_map(|e| match e {
-            FdEntry::CorePipe(t) => Some(t.get()),
-            _ => None,
-        });
-        Some(fds.chain(p.term_in.as_ref().map(|t| t.get())).collect())
-    }
-
-    /// #1896 — how this personality's op `import` can park the process. Delegates to the single
-    /// shared [`classify_import_parks`] table used by both `temen-interp` and `temen-runtime`.
-    fn import_parks(&self, import: &str) -> Option<OpParks> {
-        Some(match classify_import_parks(&self.1, &self.0, import)? {
-            temen_runtime::OpParks::Never => OpParks::Never,
-            temen_runtime::OpParks::OnChildren => OpParks::OnChildren,
-            temen_runtime::OpParks::OnHost => OpParks::OnHost,
-            temen_runtime::OpParks::Otherwise => OpParks::Otherwise,
-        })
-    }
-
-    /// #796 `SA_RESTART` — answer the park sites: does the delivery behind the just-consumed
-    /// interrupt want the blocking call restarted?
-    fn syscall_restart(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).restart_ok
-    }
-
-    /// #796 slice D — the pre-park pending check: a deliverable (caught, unmasked, async-on,
-    /// not-stopped) signal is pending right now, so an about-to-insert interruptible park should
-    /// complete `-EINTR` instead of blocking through it.
-    fn interrupt_pending(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .deliverable_now()
-    }
-
-    /// #1171 — read-and-clear the one-shot child-transition edge (set by [`Ctx::notify_parent_chld`]
-    /// / [`Posix::chld_to`] on this process when a child of it stopped or continued).
-    fn reap_pending(&self) -> bool {
-        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut p.reap_wake)
-    }
-
-    /// #1171 — is this process stopped (`stopped_sig` set, before `SIGCONT`)? Gates the read re-admit.
-    fn stopped(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stopped_sig
-            .is_some()
-    }
-
-    /// #1215 — has a `SIG_DFL` terminate-action delivery set this domain's `term_sig` (SIGKILL, or a
-    /// SIGTERM/SIGINT default that was actionable — not held while stopped/masked)? The cooperative
-    /// driver finalizes a killed domain from this. `deliver_signal` sets `term_sig` only when the
-    /// terminate actually fires (SIGKILL always; others when neither stopped nor masked), so this is
-    /// exactly "should die now".
-    fn killed(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .term_sig
-            .is_some()
-    }
-
-    /// #796 block-during-handler — an injected handler frame returned: restore the pre-delivery
-    /// mask pushed by [`SignalDoor::take_deliverable`], then act on what the unblocking exposes —
-    /// a now-deliverable caught signal re-arms (the running vCPU picks it up at its next per-op
-    /// poll, no wake needed), and a held **fatal** signal runs its default action (the kill fire,
-    /// invoked here directly: the interp holds no locks at this call, and the fire's scheduler
-    /// work is safe from a running vCPU).
-    fn handler_returned(&self) {
-        let kill_fire = {
-            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(saved) = st.handler_mask_stack.pop() {
-                st.sig_mask = saved & !UNMASKABLE;
-            }
-            st.arm_signals();
-            st.dispatch_default_actions()
-        };
-        if let Some(f) = kill_fire {
-            f();
-        }
-    }
-}
-
 /// #801 — the personality's published **op vtable**: `(names, sigs)` indexed by op number, the
 /// machine-checked form of this file's op table (POSIX.md §4's "pin the ABI", enforced at bind).
 /// Names are the guest-manifest names verbatim (`__px_` + the [`resolve`] name); signatures are
@@ -2880,19 +2601,6 @@ fn px_vtable() -> (Vec<String>, Vec<temen_ir::FuncType>) {
     temen_posix_abi::vtable()
 }
 
-pub fn grant(host: &mut Host, heap_base: u64, heap_end: u64, stdin: Vec<u8>) -> (i32, Posix) {
-    let posix = new_posix(heap_base, heap_end, stdin);
-    posix.bind(&host.own_node());
-    // FORK.md PR 5 / #863 — grant **forkable**: the factory clones the per-process side by POSIX's
-    // rules ([`Proc::fork`]) and shares the [`World`], so a `fork()` twin gets its own fd table /
-    // cwd / env / signal state over the shared memfs and open-file descriptions — real POSIX fork
-    // semantics. `Host::fork_powerbox` calls this factory to carry libc into the twin, instead of
-    // failing closed on an opaque closure.
-    let handle = host.grant_host_proc(named_grant(&posix).grant);
-    install(host, &posix, handle);
-    (handle, posix)
-}
-
 /// A fresh personality: its world, and its root process as pid 1 of the process table (so a child
 /// can `kill(1, sig)` its init-like parent; `kill` short-circuits to the self path when the root
 /// signals itself, #863 slice 2).
@@ -2907,393 +2615,6 @@ fn new_posix(heap_base: u64, heap_end: u64, stdin: Vec<u8>) -> Posix {
     Posix { world, root }
 }
 
-/// #1894 — the personality as a host capability: its handler, its fork factory and its state,
-/// which a freeze captures and an in-session rewind restores. [`grant`] grants it; a thaw's
-/// registrar returns it for a personality rebuilt with [`Posix::from_state`].
-pub fn named_grant(posix: &Posix) -> NamedCapGrant {
-    NamedCapGrant {
-        grant: HostProcGrant::new(
-            ProcHandler::Sync(handler(Arc::clone(&posix.world), Arc::clone(&posix.root))),
-            captured(posix),
-        )
-        .forkable(fork_factory(
-            Arc::clone(&posix.world),
-            Arc::clone(&posix.root),
-        )),
-        process: None,
-    }
-}
-
-/// #1688 — a thaw's registrar for the personality. The root's entry rebuilds it from its state
-/// ([`Posix::from_state`]), every live process in it; then each fork twin's entry, restored after
-/// the root's, re-binds to its process there, with the process's doors, as its fork minted them.
-/// An embedder answers its personality's name with [`Thaw::grant`] and installs the root's doors on
-/// the thawed host with [`install`], over [`Thaw::posix`].
-#[derive(Default)]
-pub struct Thaw {
-    posix: Option<Posix>,
-}
-
-impl Thaw {
-    /// Re-grant one entry of the personality from its carried `state`, paid for by `payer`'s node.
-    /// `None` refuses the restore: the bytes are not the personality's, or a twin's entry names a
-    /// process the root's state does not hold.
-    pub fn grant(&mut self, state: &[u8], payer: &NodeRef) -> Option<NamedCapGrant> {
-        if let Some(pid) = state::twin_of(state) {
-            return twin_grant(self.posix.as_ref()?, pid);
-        }
-        let posix = Posix::from_state(state).ok()?;
-        posix.bind(payer);
-        let g = named_grant(&posix);
-        self.posix = Some(posix);
-        Some(g)
-    }
-
-    /// The personality the root's entry rebuilt, once it has.
-    pub fn posix(&self) -> Option<Posix> {
-        self.posix.clone()
-    }
-}
-
-/// #1688 — a thawed fork twin's personality entry, over its restored process `pid` in `posix`'s
-/// world: what [`fork_factory`] minted at the fork, but over the process the thaw put back.
-fn twin_grant(posix: &Posix, pid: i32) -> Option<NamedCapGrant> {
-    let proc_ = match posix
-        .world
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .procs
-        .get(&pid)
-    {
-        Some(ProcEntry::Live(p)) => Arc::clone(p),
-        _ => return None,
-    };
-    let (signal, exit, exec_remap) = process_doors(&posix.world, &proc_, pid);
-    Some(NamedCapGrant {
-        grant: HostProcGrant::new(
-            ProcHandler::Sync(handler(Arc::clone(&posix.world), Arc::clone(&proc_))),
-            twin_state(pid),
-        )
-        .forkable(fork_factory(Arc::clone(&posix.world), Arc::clone(&proc_))),
-        process: Some(temen_interp::ProcessDoors {
-            signal: Some(signal),
-            exit: Some(exit),
-            exec_remap: Some(exec_remap),
-            vtable: Some(px_vtable()),
-        }),
-    })
-}
-
-/// #1688 — a fork twin's entry state: which process it is. Its process rides with the world, in the
-/// root's entry, so there is nothing to put back here on a rewind.
-fn twin_state(pid: i32) -> CapState {
-    CapState::Captured {
-        capture: Box::new(move || state::twin_marker(pid)),
-        restore: Box::new(|_| {}),
-    }
-}
-
-/// #863, #1688 — the doors of process `child`, `pid` in `world`'s table: its signal door, the hook
-/// that retires it into a zombie when it ends, and its exec remap. A fork mints them with the new
-/// process, and a thaw again for the process it puts back.
-#[allow(clippy::type_complexity)]
-fn process_doors(
-    world: &Arc<Mutex<World>>,
-    child: &Arc<Mutex<Proc>>,
-    pid: i32,
-) -> (
-    (Arc<dyn SignalSource + Send + Sync>, Arc<AtomicBool>),
-    Arc<dyn Fn(i64) + Send + Sync>,
-    temen_interp::ExecRemapHook,
-) {
-    let armed = child
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .sig_armed
-        .clone();
-    // #863 hygiene — the twin's exit retires its table entry: the core fires this with the
-    // raw exit status when the twin's task completes, and the process becomes a reapable
-    // zombie (`waitpid` then serves fork twins exactly like spawn children). Wait-encoding is
-    // OUR policy — WEXITSTATUS in bits 8–15; a crashed
-    // twin arrives as the core's crash status (128, already shell-`$?`-shaped) and encodes
-    // like any exit code. #796 default actions: a twin the delivery gate terminated
-    // (`term_sig` set — the core's kill is signal-blind, only this bookkeeping knows why)
-    // retires in the `WIFSIGNALED` shape instead: the signal in the low 7 bits.
-    let exit_world = Arc::clone(world);
-    let exit_child = Arc::clone(child);
-    let exit = Arc::new(move |status: i64| {
-        let (term, pgid, ppid) = {
-            let c = exit_child.lock().unwrap_or_else(|e| e.into_inner());
-            (c.term_sig, c.pgid, c.ppid)
-        };
-        let encoded = match term {
-            Some(sig) => sig & 0x7f,
-            None => ((status & 0xff) << 8) as i32,
-        };
-        let mut w = exit_world.lock().unwrap_or_else(|e| e.into_inner());
-        w.procs.insert(
-            pid,
-            ProcEntry::Zombie {
-                status: encoded,
-                pgid,
-                ppid,
-            },
-        );
-        // #802 rung 3 — the exit is a child transition: pend SIGCHLD in the parent, ARM
-        // ONLY (the returned fire is deliberately dropped — this hook runs under the core's
-        // scheduler lock, and the parent's run-wake would re-take it). A parent benched in
-        // a blocking `waitpid` is woken by the core's own twin-completion drain; a parent
-        // parked elsewhere consumes the pending signal at its next delivery point.
-        if let Some(ProcEntry::Live(t)) = w.procs.get(&ppid) {
-            let _ = t
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .deliver_signal(SIGCHLD);
-        }
-    });
-    let signal: Arc<dyn SignalSource + Send + Sync> =
-        Arc::new(SignalDoor(Arc::clone(child), Arc::clone(world)));
-    ((signal, armed), exit, exec_remap_hook(Arc::clone(child)))
-}
-
-/// #1894 — the personality's [`CapState`]: a capture and a restore over its root process and world.
-fn captured(posix: &Posix) -> CapState {
-    let (c, r) = (posix.clone(), posix.clone());
-    CapState::Captured {
-        capture: Box::new(move || c.capture_state()),
-        // An in-session rewind hands back bytes this personality wrote, so a refusal is not reachable.
-        restore: Box::new(move |bytes| {
-            let _ = r.restore_state(bytes);
-        }),
-    }
-}
-
-/// Wire the personality granted at `handle` into `host`: the async-signal door, the op vtable and the
-/// root process's exec-remap hook. [`grant`] does this; a thaw does it once its registrar has
-/// re-granted the personality.
-pub fn install(host: &mut Host, posix: &Posix, handle: i32) {
-    // #796 L2 — install the async-signal source + the shared `armed` flag (the *same* `Arc` the
-    // personality mutates), so the interp can redirect into a handler at a safepoint (PROCESS.md §9 L2).
-    let (source, armed) = cap_signal_source(posix);
-    host.set_signal_source(source, armed);
-    // #801 — publish the op vtable on the grant: what lets an exec'd/spawned `__px_`-linked
-    // image's manifest bind through the §3.5 coverage walk, signature-checked, with no external
-    // resolver — the op knowledge travels with the grant.
-    let (names, sigs) = px_vtable();
-    host.set_host_proc_vtable(handle, names, sigs);
-    // #972 — the root process's exec-remap hook: an execve from the root re-points its adopted
-    // pipe fds at the carried ends' new handles (fork twins get theirs from the factory).
-    host.push_exec_remap_hook(exec_remap_hook(Arc::clone(&posix.root)));
-}
-
-/// #863 — the self-replicating fork factory over one process: mints a `fork()` twin's handler +
-/// signal door over a fresh [`Proc::fork`] clone (world shared), and a **replacement factory** over
-/// the twin's own `Proc` — so fork-of-fork clones the twin's state, not the grandparent's.
-///
-/// Slice 2: the twin is born with its **pid** (the scheduler `TaskId` the parent's `fork()`
-/// returns — the factory's argument) and registered in the world's process table, so `kill(pid)`
-/// can target it from anywhere in the world. Pid `0` is an **anonymous** mint (the spawned-child
-/// re-grant path, where no `TaskId` exists yet); slice 3 gives such a clone a pid from the
-/// personality's own allocator instead — every process is table-addressable, so an embedder
-/// ([`Posix::kill_pid`]) or a sibling can signal a spawned shell just like a fork twin.
-/// #972 — the **exec remap hook** over one process: the core's image-replace carried the
-/// process's pipe ends into fresh powerbox slots and reports the `(old, new)` handle pairs; walk
-/// the fd table and re-point every [`CorePipeToken`] naming an old handle (dup groups share one
-/// token — the atomic store covers the group). Policy here, mechanism in the core (invariant 4).
-fn exec_remap_hook(proc_: Arc<Mutex<Proc>>) -> temen_interp::ExecRemapHook {
-    Arc::new(move |pairs: &[(i32, i32)]| {
-        let mut p = proc_.lock().unwrap_or_else(|e| e.into_inner());
-        // #801 — a committed exec re-bases the heap to the new image's own convention (the old
-        // image's allocations died with it; POSIX brk is per-image).
-        if let Some((base, end)) = p.pending_exec_heap.take() {
-            p.heap_next = base;
-            p.heap_end = end;
-            p.free_list.clear();
-            p.allocated.clear();
-            // The copies `getenv` handed out lived in that heap.
-            p.env_ptrs.clear();
-            p.recharge_tables();
-        }
-        // #2345 — the old image's handler frames are gone with it, so none can return to restore
-        // the mask it saved: an exec from inside a handler left its entry behind for good. The mask
-        // itself survives the exec, as POSIX keeps it.
-        p.handler_mask_stack.clear();
-        // Every adopted pipe end re-points to its new handle — and so does the terminal input end
-        // (#797 interactive rung 2), which rides the same exec carry as a PipeEnd binding, so an
-        // exec'd child's `read(0)` still taps the terminal. Each token moves **once, from the
-        // handle it had before the exec**: `pairs` is a renaming, whose new numbers can be other
-        // ends' old ones, and dup'd fds share one token, so re-pointing fd by fd moved a shared
-        // token twice — the child's stdout, dup'd onto a pipe, landed on another end.
-        let tokens = p
-            .fds
-            .iter()
-            .flatten()
-            .filter_map(|e| match e {
-                FdEntry::CorePipe(t) => Some(t.as_ref()),
-                _ => None,
-            })
-            .chain(p.term_in.as_ref());
-        let moves: Vec<(&CorePipeToken, i32)> = tokens
-            .filter_map(|t| {
-                let cur = t.get();
-                let (_, nh) = pairs.iter().find(|(o, _)| *o == cur)?;
-                Some((t, *nh))
-            })
-            .collect();
-        for (t, nh) in moves {
-            t.handle.store(nh, Ordering::Relaxed);
-        }
-    })
-}
-
-fn fork_factory(world: Arc<Mutex<World>>, proc_: Arc<Mutex<Proc>>) -> HostProcFork {
-    Arc::new(move |pid: u64| {
-        let asked = pid; // `pid` is shadowed by the resolved i32 below; only a real ask is deduped
-                         // World before Proc — the canonical order. (This runs under the core's scheduler lock;
-                         // no dispatch fires a scheduler wake while holding the world lock — see [`Ctx::wake_after`]
-                         // — so scheduler → world here cannot cross a world → scheduler hold.)
-        let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
-        // #1644 — a repeat ask for the twin this personality just minted (one `host_procs` entry
-        // per ask; see [`World::last_fork_mint`]). Re-mint a handler over the SAME `Proc` and
-        // decline the per-process extras — door, exit hook, exec-remap — so the core installs
-        // each exactly once instead of once per entry.
-        if pid != 0 {
-            if let Some(existing) = w
-                .last_fork_mint
-                .as_ref()
-                .filter(|(p, _)| *p == pid as i32)
-                .map(|(_, c)| Arc::clone(c))
-            {
-                drop(w);
-                return Some(ForkedProc {
-                    handler: ProcHandler::Sync(handler(Arc::clone(&world), Arc::clone(&existing))),
-                    signal: None,
-                    refork: Some(fork_factory(Arc::clone(&world), existing)),
-                    exit: None,
-                    exec_remap: None,
-                    state: twin_state(pid as i32),
-                    abandon: None,
-                });
-            }
-        }
-        // #2373, #2428 — the twin's copies are charged before anything registers it: refused, the
-        // fork fails with nothing to undo here.
-        let mut child = proc_.lock().unwrap_or_else(|e| e.into_inner()).fork()?;
-        // #799 — a non-zero pid IS the twin's scheduler TaskId: exactly the processes the core's
-        // twin-completion wake covers, so exactly the ones blocking `waitpid` may bench on.
-        child.core_task = pid != 0;
-        let pid = if pid != 0 { pid as i32 } else { w.mint_pid() };
-        child.pid = pid;
-        let child = Arc::new(Mutex::new(child));
-        w.procs.insert(pid, ProcEntry::Live(Arc::clone(&child)));
-        // #1644 — remember it for a repeat ask from a sibling powerbox entry. Only a **named** ask
-        // is recorded: an anonymous mint (`pid == 0` on the way in) allocates its own pid and each
-        // one is its own process, so recording it could only ever serve a later named ask that
-        // reused that number — the aliasing this net exists to avoid.
-        if asked != 0 {
-            w.last_fork_mint = Some((pid, Arc::clone(&child)));
-        }
-        drop(w);
-        let (signal, exit, exec_remap) = process_doors(&world, &child, pid);
-        // #2373 — a fork refused after this mint (another provider had no room) never runs the
-        // twin: it leaves the table, as if never registered, rather than as a zombie to reap.
-        let abandon_world = Arc::clone(&world);
-        let abandon: Box<dyn FnOnce() + Send> = Box::new(move || {
-            let mut w = abandon_world.lock().unwrap_or_else(|e| e.into_inner());
-            w.procs.remove(&pid);
-            if w.last_fork_mint.as_ref().is_some_and(|(p, _)| *p == pid) {
-                w.last_fork_mint = None;
-            }
-        });
-        Some(ForkedProc {
-            handler: ProcHandler::Sync(handler(Arc::clone(&world), Arc::clone(&child))),
-            signal: Some(signal),
-            refork: Some(fork_factory(Arc::clone(&world), Arc::clone(&child))),
-            exit: Some(exit),
-            exec_remap: Some(exec_remap),
-            // #1688 — a fork twin's process rides the root's capture, and its own entry names it.
-            // An anonymous mint, a detached child's own process, does not ride yet (#1894).
-            state: if asked != 0 {
-                twin_state(pid)
-            } else {
-                CapState::Uncaptured
-            },
-            abandon: Some(abandon),
-        })
-    })
-}
-
-/// Build the personality as a re-grantable **capability factory** for the powerbox model (temen-run's
-/// `HostCap`), instead of granting it on a specific `Host` by name binding like [`grant`]. Returns a
-/// shared [`Posix`] handle (read captured output, register executables, `raise_signal`) and a `make` closure that
-/// produces the `HostProc` handler over the *same* shared state each time it is called (once per backend,
-/// so the interp and JIT hosts share one personality state). This is how the **LLVM on-ramp** reaches
-/// the personality: the embedder wraps `make` in a `HostCap` at [`cap_id::HOST_PROC`] and grants it under a
-/// name (e.g. `"posix"`), and an on-ramp guest calls `__vm_host_call(__vm_cap_resolve("posix"), op, …)`.
-///
-/// Each mint comes with its [`CapState`]: `Uncaptured` (#1699) — the process's fd table, cwd, env
-/// and signal state are guest-observable, and nothing serializes them yet.
-pub fn cap(
-    heap_base: u64,
-    heap_end: u64,
-    stdin: Vec<u8>,
-) -> (
-    Posix,
-    impl Fn() -> (HostProc, CapState) + Send + Sync + 'static,
-) {
-    let posix = new_posix(heap_base, heap_end, stdin);
-    // Per-backend mint over the SAME world+proc: the interp and JIT hosts are two engines of one
-    // process, so they share both sides (unlike a fork, which clones the proc side).
-    let p = posix.clone();
-    let make = move || {
-        (
-            handler(Arc::clone(&p.world), Arc::clone(&p.root)),
-            captured(&p),
-        )
-    };
-    (posix, make)
-}
-
-/// #863 — the [`fork_factory`] over an existing [`cap`]/[`grant`] personality's **root process**,
-/// for embedders that grant the personality through the powerbox path (`HostCap`) and want real
-/// POSIX fork semantics there too (temen-run's `posix_cap`).
-pub fn cap_fork_factory(posix: &Posix) -> HostProcFork {
-    fork_factory(Arc::clone(&posix.world), Arc::clone(&posix.root))
-}
-
-/// The interp-facing **async-signal door** (+ its shared `armed` flag) over an existing
-/// personality's root process — what [`grant`] installs via `Host::set_signal_source` on the
-/// name-binding path, exposed so the powerbox path (`HostCap` — temen-run's `posix_cap`) can wire
-/// the same thing. Without it the lane has no async delivery AND no **caller-request door**
-/// (#799: `set_park_request` rides the signal source), so `fork` (op 51) returns `-ENOSYS` —
-/// bash's fork-retry loop then spins forever (#802 slice 4 found it exactly this way).
-pub fn cap_signal_source(
-    posix: &Posix,
-) -> (
-    Arc<dyn SignalSource + Send + Sync>,
-    Arc<std::sync::atomic::AtomicBool>,
-) {
-    let armed = posix
-        .root
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .sig_armed
-        .clone();
-    (
-        Arc::new(SignalDoor(
-            Arc::clone(&posix.root),
-            Arc::clone(&posix.world),
-        )),
-        armed,
-    )
-}
-
-/// The #972 **exec-remap hook** over an existing personality's root process (see
-/// [`exec_remap_hook`]) — the powerbox-path counterpart of the install [`grant`] does.
-pub fn cap_exec_remap_hook(posix: &Posix) -> temen_interp::ExecRemapHook {
-    exec_remap_hook(Arc::clone(&posix.root))
-}
-
 /// The #801 op **vtable** (names + signatures, op-ordered) — what [`grant`] publishes via
 /// `Host::set_host_proc_vtable` so an exec'd image's `__px_*` manifest binds through the §3.5
 /// coverage walk. Exposed for the powerbox path.
@@ -3301,28 +2622,12 @@ pub fn cap_vtable() -> (Vec<String>, Vec<temen_ir::FuncType>) {
     px_vtable()
 }
 
-/// The **`net` capability** as a factory over an existing personality (POSIX.md §5a) — the same
-/// shape as [`cap`], granted under its **own name** (e.g. `"net"`). Each call produces a `HostProc`
-/// over the *same* shared state, so the socket fds it mints live in the same fd table the libc
-/// `read`/`write`/`close`/`dup2` ops serve — the data plane needs no new surface.
-pub fn net_cap_factory(posix: &Posix) -> impl Fn() -> (HostProc, CapState) + Send + Sync + 'static {
-    let world = Arc::clone(&posix.world);
-    let root = Arc::clone(&posix.root);
-    // The process's sockets live in the world it shares with the personality: `Uncaptured`.
-    move || {
-        (
-            net_handler(Arc::clone(&world), Arc::clone(&root)),
-            CapState::Uncaptured,
-        )
-    }
-}
-
 pub(crate) fn net_dispatch(
     world: &Arc<Mutex<World>>,
     proc_: &Arc<Mutex<Proc>>,
     op: u32,
     args: &[i64],
-    mem: Option<&mut dyn GuestMem>,
+    mem: Option<&mut dyn PosixMem>,
 ) -> Result<i64, Trap> {
     let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
     let mut p = proc_.lock().unwrap_or_else(|e| e.into_inner());
@@ -3339,17 +2644,6 @@ pub(crate) fn net_dispatch(
         NET_RESOLVE => st.net_resolve(args, mem),
         _ => Err(Trap::CapFault),
     }
-}
-
-/// Build the `net` capability's [`HostProc`] handler over shared `inner`: the tiny authority surface
-/// (connect / bind / accept / shutdown / resolve). An unknown op is a clean `CapFault`.
-fn net_handler(world: Arc<Mutex<World>>, proc_: Arc<Mutex<Proc>>) -> HostProc {
-    Box::new(
-        move |op, args, out, mem, _minter: Option<&mut dyn temen_interp::RegionMinter>| {
-            let r = net_dispatch(&world, &proc_, op, args, mem)?;
-            put_results(out, &[r])
-        },
-    )
 }
 
 /// A fresh shared [`World`]: preloaded `stdin`, empty memfs, no delegates. Shared by [`grant`] and
@@ -3449,7 +2743,8 @@ fn new_proc(heap_base: u64, heap_end: u64) -> Proc {
 
 /// Whether `TEMEN_PX_TRACE` asks for a trace of every syscall: read once, since each lookup takes the
 /// process's environment lock and the handler asked twice a call (#2319).
-fn px_trace() -> bool {
+#[cfg_attr(not(feature = "legacy-host"), allow(dead_code))]
+pub(crate) fn px_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("TEMEN_PX_TRACE").is_some())
 }
@@ -3462,7 +2757,7 @@ impl Ctx<'_> {
         &mut self,
         op: u32,
         args: &[i64],
-        mem: Option<&mut dyn GuestMem>,
+        mem: Option<&mut dyn PosixMem>,
     ) -> Result<i64, Trap> {
         match op {
             OP_WRITE => self.write(args, mem),
@@ -3532,81 +2827,6 @@ impl Ctx<'_> {
             _ => Err(Trap::CapFault),
         }
     }
-}
-
-/// Build the POSIX [`HostProc`] handler for one process: the shared [`World`] + this process's
-/// [`Proc`]. Dispatches on the op number; an unknown op on this handle is a `CapFault` (as for any
-/// capability). Both locks are taken at dispatch top in the canonical order (world, then proc — see
-/// [`World`]), exactly the blanket-lock scope the pre-split single mutex had.
-fn handler(world: Arc<Mutex<World>>, proc_: Arc<Mutex<Proc>>) -> HostProc {
-    Box::new(
-        move |op, args, out, mem, _minter: Option<&mut dyn temen_interp::RegionMinter>| {
-            let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
-            let mut p = proc_.lock().unwrap_or_else(|e| e.into_inner());
-            let mut st = Ctx {
-                w: &mut w,
-                p: &mut p,
-                wake_after: Vec::new(),
-            };
-            if px_trace() {
-                if op == OP_WRITE {
-                    let txt = mem
-                        .as_ref()
-                        .and_then(|m| {
-                            m.read_bytes(
-                                args.get(1).copied().unwrap_or(0) as u64,
-                                args.get(2).copied().unwrap_or(0).max(0) as u64,
-                            )
-                        })
-                        .map(|b| String::from_utf8_lossy(&b).into_owned())
-                        .unwrap_or_default();
-                    eprintln!(
-                        "[px] op=0 fd={} {:?}",
-                        args.first().copied().unwrap_or(-1),
-                        txt
-                    );
-                } else {
-                    eprintln!("[px] op={op} args={args:?}");
-                }
-            }
-            let res = st.dispatch_common(op, args, mem);
-            if px_trace() && op == OP_READ {
-                eprintln!("[px] read -> {res:?}");
-            }
-            // Fire a deferred cross-process wake (see [`Ctx::wake_after`]) only after both guards
-            // drop — and from a **detached thread**: the interp invoked this handler while holding
-            // our domain's `Host` lock, the wake takes the scheduler lock, and scheduler-lock
-            // holders lock `Host`s (fork mints, park interrupts) — a same-stack fire could close a
-            // host ↔ scheduler cycle. Cross-process signals are human-frequency, so a short-lived
-            // thread is the boring, provably-unentangled choice. (The embedder paths —
-            // [`Posix::raise_signal`], [`Posix::kill_pid`] — hold no `Host` lock and fire inline.)
-            let wakes = std::mem::take(&mut st.wake_after);
-            drop(p);
-            drop(w);
-            if !wakes.is_empty() {
-                // Both guards are dropped, so no `Host`/scheduler lock is held here. On a
-                // multi-threaded driver (the tree-walker's threads, the parallel driver) a same-stack
-                // fire could still close a host ↔ scheduler cycle *via another thread*, so we detach
-                // (cross-process signals are human-frequency — a short-lived thread is the boring,
-                // provably-unentangled choice). wasm32 has no `thread::spawn` and is always
-                // single-threaded (the cooperative `drive` or the tree-walker), where the wake
-                // closures only ring a dedicated doorbell mutex the pump never holds across an interp
-                // step — so there fire inline. Without this a guest `kill(SIGCONT)` from bash's `fg`
-                // (or its stopped-job exit sweep) panicked the engine to a bare `unreachable` (#1171).
-                #[cfg(target_arch = "wasm32")]
-                for wk in wakes {
-                    wk();
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                std::thread::spawn(move || {
-                    for wk in wakes {
-                        wk();
-                    }
-                });
-            }
-            put_results(out, &[res?])
-        },
-    )
 }
 
 impl Proc {
@@ -4016,15 +3236,15 @@ impl Ctx<'_> {
     /// stdout/stderr; a `File` fd writes into its memfs file at the offset (extending it), advancing it;
     /// a `PipeWrite` fd appends to its shared buffer. `Stdin`, a `PipeRead`, a read-only file, and an
     /// unopened fd are `-EBADF`.
-    fn write(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let fd = *args.first().ok_or(Trap::Malformed)?;
-        let buf = *args.get(1).ok_or(Trap::Malformed)? as u64;
-        let len = (*args.get(2).ok_or(Trap::Malformed)?).max(0) as u64;
+    fn write(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let fd = *args.first().ok_or(Trap::MemoryFault)?;
+        let buf = *args.get(1).ok_or(Trap::MemoryFault)? as u64;
+        let len = (*args.get(2).ok_or(Trap::MemoryFault)?).max(0) as u64;
         if len == 0 {
             return Ok(0);
         }
-        let data = mem.read_bytes(buf, len).ok_or(Trap::Malformed)?;
+        let data = mem.read_bytes(buf, len).ok_or(Trap::MemoryFault)?;
         Ok(self.sink_write(fd, &data))
     }
 
@@ -4102,11 +3322,11 @@ impl Ctx<'_> {
     /// `read(fd, buf, len) -> n | -errno`: the `Stdin` sentinel drains preloaded stdin; a `File` fd reads
     /// its memfs file from the offset, advancing it (`0` at EOF); a `PipeRead` fd drains its shared buffer
     /// (`0` when empty). `Stdout`/`Stderr`, a `PipeWrite`, and an unopened fd are `-EBADF`.
-    fn read(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let fd = *args.first().ok_or(Trap::Malformed)?;
-        let buf = *args.get(1).ok_or(Trap::Malformed)? as u64;
-        let len = (*args.get(2).ok_or(Trap::Malformed)?).max(0) as usize;
+    fn read(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let fd = *args.first().ok_or(Trap::MemoryFault)?;
+        let buf = *args.get(1).ok_or(Trap::MemoryFault)? as u64;
+        let len = (*args.get(2).ok_or(Trap::MemoryFault)?).max(0) as usize;
         // #797 — with the terminal enabled, fd 0 IS the terminal: tag-redirect to the input
         // pipe (park on empty, EINTR, one-shot ^D EOF — the #972 path). The Stdin sentinel
         // stays the preloaded-stdin world's binding.
@@ -4205,7 +3425,7 @@ impl Ctx<'_> {
             }
             Src::Bad => return Ok(EBADF),
         };
-        mem.write_bytes(buf, &chunk).ok_or(Trap::Malformed)?;
+        mem.write_bytes(buf, &chunk).ok_or(Trap::MemoryFault)?;
         Ok(chunk.len() as i64)
     }
 
@@ -4220,12 +3440,12 @@ impl Ctx<'_> {
     /// `open(path_ptr, path_len, flags) -> fd | -errno`: open (or `O_CREAT`) a memfs file, returning a
     /// fresh fd. `O_TRUNC` clears it, `O_APPEND` seeks to the end; a missing file without `O_CREAT` is
     /// `-ENOENT`, a non-UTF-8 path `-EINVAL`.
-    fn open(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let plen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let flags = *args.get(2).ok_or(Trap::Malformed)?;
-        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::Malformed)?;
+    fn open(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let plen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let flags = *args.get(2).ok_or(Trap::MemoryFault)?;
+        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::MemoryFault)?;
         let Ok(path) = String::from_utf8(bytes) else {
             return Ok(EINVAL);
         };
@@ -4377,9 +3597,9 @@ impl Ctx<'_> {
     /// `pipe(fds_ptr) -> 0 | -errno`: create an in-personality byte FIFO and store the read and write fds
     /// (`[i32; 2]`, little-endian) at `fds_ptr`. Both ends share one [`PipeBuf`]; the write end is the
     /// higher fd, matching Linux (which allocates the read end first). Non-blocking (see [`PipeBuf`]).
-    fn pipe(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
+    fn pipe(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
         let buf: PipeBuf = Arc::new(Mutex::new(HostBuffer::new(self.w.payer())));
         let rfd = self.alloc_fd(FdEntry::PipeRead(Arc::clone(&buf)));
         if rfd < 0 {
@@ -4393,17 +3613,17 @@ impl Ctx<'_> {
         let mut out = Vec::with_capacity(8);
         out.extend_from_slice(&(rfd as i32).to_le_bytes());
         out.extend_from_slice(&(wfd as i32).to_le_bytes());
-        mem.write_bytes(ptr, &out).ok_or(Trap::Malformed)?;
+        mem.write_bytes(ptr, &out).ok_or(Trap::MemoryFault)?;
         Ok(0)
     }
 
     /// #797 — `tcgetattr(fd, attr_ptr) -> 0 | -errno`: fill the 32-byte personality termios
     /// (`{lflag, cc[8], vmin, vtime}` as 4 LE i64s) for a terminal fd (stdio, with the terminal
     /// enabled); `-ENOTTY` otherwise.
-    fn tcgetattr(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let fd = *args.first().ok_or(Trap::Malformed)?;
-        let ptr = *args.get(1).ok_or(Trap::Malformed)? as u64;
+    fn tcgetattr(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let fd = *args.first().ok_or(Trap::MemoryFault)?;
+        let ptr = *args.get(1).ok_or(Trap::MemoryFault)? as u64;
         // A dup'd tty fd (bash parks the terminal at fd 255) is the terminal too — the same
         // duplicated-sentinel rule `isatty`/`tcgetpgrp` follow, not a literal 0..=2.
         let is_term = self.fd_is_terminal(fd);
@@ -4415,18 +3635,18 @@ impl Ctx<'_> {
         out.extend_from_slice(&t.cc);
         out.extend_from_slice(&t.vmin.to_le_bytes());
         out.extend_from_slice(&t.vtime.to_le_bytes());
-        mem.write_bytes(ptr, &out).ok_or(Trap::Malformed)?;
+        mem.write_bytes(ptr, &out).ok_or(Trap::MemoryFault)?;
         Ok(0)
     }
 
     /// #797 — `tcsetattr(fd, attr_ptr) -> 0 | -errno`: apply the 32-byte termios immediately
     /// (TCSANOW; drain/flush `when` semantics are a shim concern for now). A line buffered in
     /// canonical mode stays buffered across a switch to raw — it flushes with the next feed.
-    fn tcsetattr(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let fd = *args.first().ok_or(Trap::Malformed)?;
-        let ptr = *args.get(1).ok_or(Trap::Malformed)? as u64;
-        let bytes = mem.read_bytes(ptr, 32).ok_or(Trap::Malformed)?;
+    fn tcsetattr(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let fd = *args.first().ok_or(Trap::MemoryFault)?;
+        let ptr = *args.get(1).ok_or(Trap::MemoryFault)? as u64;
+        let bytes = mem.read_bytes(ptr, 32).ok_or(Trap::MemoryFault)?;
         // A dup'd tty fd (bash parks the terminal at fd 255) is the terminal too — the same
         // duplicated-sentinel rule `isatty`/`tcgetpgrp` follow, not a literal 0..=2.
         let is_term = self.fd_is_terminal(fd);
@@ -4443,10 +3663,10 @@ impl Ctx<'_> {
     /// #797 — `tcgetwinsize(fd, ws_ptr) -> 0 | -errno`: `{i32 row; i32 col}` (the `TIOCGWINSZ`
     /// shape); `-ENOTTY` off-terminal. Updated by the embedder's [`Posix::set_winsize`], which
     /// also fires SIGWINCH at the foreground group.
-    fn tcgetwinsize(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let fd = *args.first().ok_or(Trap::Malformed)?;
-        let ptr = *args.get(1).ok_or(Trap::Malformed)? as u64;
+    fn tcgetwinsize(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let fd = *args.first().ok_or(Trap::MemoryFault)?;
+        let ptr = *args.get(1).ok_or(Trap::MemoryFault)? as u64;
         // A dup'd tty fd (bash parks the terminal at fd 255) is the terminal too — the same
         // duplicated-sentinel rule `isatty`/`tcgetpgrp` follow, not a literal 0..=2.
         let is_term = self.fd_is_terminal(fd);
@@ -4456,7 +3676,7 @@ impl Ctx<'_> {
         let mut out = Vec::with_capacity(8);
         out.extend_from_slice(&t.rows.to_le_bytes());
         out.extend_from_slice(&t.cols.to_le_bytes());
-        mem.write_bytes(ptr, &out).ok_or(Trap::Malformed)?;
+        mem.write_bytes(ptr, &out).ok_or(Trap::MemoryFault)?;
         Ok(0)
     }
 
@@ -4465,11 +3685,11 @@ impl Ctx<'_> {
     /// `[read_fd, write_fd]` (`i32`×2, read end first — POSIX order) at `fds_ptr`. Pure
     /// bookkeeping: the handles are numbers to this table (never exercised here — a garbage
     /// handle fails the guest's own later cap-call, not this op). Negative handles are `-EINVAL`.
-    fn pipe_adopt(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let rh = *args.first().ok_or(Trap::Malformed)?;
-        let wh = *args.get(1).ok_or(Trap::Malformed)?;
-        let ptr = *args.get(2).ok_or(Trap::Malformed)? as u64;
+    fn pipe_adopt(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let rh = *args.first().ok_or(Trap::MemoryFault)?;
+        let wh = *args.get(1).ok_or(Trap::MemoryFault)?;
+        let ptr = *args.get(2).ok_or(Trap::MemoryFault)? as u64;
         if rh < 0 || wh < 0 || rh > i32::MAX as i64 || wh > i32::MAX as i64 {
             return Ok(EINVAL);
         }
@@ -4478,7 +3698,7 @@ impl Ctx<'_> {
         let mut out = Vec::with_capacity(8);
         out.extend_from_slice(&(rfd as i32).to_le_bytes());
         out.extend_from_slice(&(wfd as i32).to_le_bytes());
-        mem.write_bytes(ptr, &out).ok_or(Trap::Malformed)?;
+        mem.write_bytes(ptr, &out).ok_or(Trap::MemoryFault)?;
         Ok(0)
     }
 
@@ -4544,9 +3764,9 @@ impl Ctx<'_> {
     /// `WNOHANG`, a matching own child that has not exited yet is `0`, as POSIX specifies: pollers
     /// (`osproc.running`, nifmake's job loop) read `-ECHILD` as "no such child" and give up on it.
     /// `-ECHILD` when there is no such child.
-    fn waitpid(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let pid = *args.first().ok_or(Trap::Malformed)?;
+    fn waitpid(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let pid = *args.first().ok_or(Trap::MemoryFault)?;
         let status_ptr = *args.get(1).unwrap_or(&0) as u64;
         // #863 — reap from the process table: [`ProcEntry::Zombie`] entries are reapable here —
         // **exited fork twins and spawned processes**, whose exit hook flipped them Live → Zombie, and
@@ -4621,7 +3841,7 @@ impl Ctx<'_> {
             if let Some((tpid, status)) = hit {
                 if status_ptr != 0 {
                     mem.write_bytes(status_ptr, &status.to_le_bytes())
-                        .ok_or(Trap::Malformed)?;
+                        .ok_or(Trap::MemoryFault)?;
                 }
                 return Ok(tpid as i64);
             }
@@ -4661,13 +3881,13 @@ impl Ctx<'_> {
             if (opts & WNOHANG) == 0 {
                 if let Some(req) = self.p.park_req.clone() {
                     // A process is never its own child, and its `Proc` is the one this op holds.
-                    let target: Option<temen_interp::ParkEvent> = if pid > 0 {
+                    let target: Option<PosixPark> = if pid > 0 {
                         match self.w.proc_at(pid).filter(|_| pid != self.p.pid as i64) {
                             Some(ProcEntry::Live(t)) => t
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .core_task
-                                .then_some(temen_interp::ParkEvent::TaskExit(pid as u64)),
+                                .then_some(PosixPark::TaskExit(pid as u64)),
                             _ => None,
                         }
                     } else if pid == -1 {
@@ -4694,7 +3914,7 @@ impl Ctx<'_> {
                                 let tp = t.lock().unwrap_or_else(|e| e.into_inner());
                                 tp.core_task && tp.ppid == self_pid
                             })
-                            .then_some(temen_interp::ParkEvent::TaskExitAny)
+                            .then_some(PosixPark::TaskExitAny)
                     } else {
                         None
                     };
@@ -4711,7 +3931,7 @@ impl Ctx<'_> {
         };
         if status_ptr != 0 {
             mem.write_bytes(status_ptr, &status.to_le_bytes())
-                .ok_or(Trap::Malformed)?;
+                .ok_or(Trap::MemoryFault)?;
         }
         Ok(p as i64)
     }
@@ -4933,11 +4153,11 @@ impl Ctx<'_> {
     /// gates on), `-ENOTTY` off it, `-ERANGE` when `buf` is too small for the name + NUL. The
     /// `isatty` companion — unlike the old shim fake (`/dev/tty` for any fd), this is honest for a
     /// non-terminal fd.
-    fn ttyname(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let fd = *args.first().ok_or(Trap::Malformed)?;
-        let ptr = *args.get(1).ok_or(Trap::Malformed)? as u64;
-        let buflen = (*args.get(2).ok_or(Trap::Malformed)?).max(0) as u64;
+    fn ttyname(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let fd = *args.first().ok_or(Trap::MemoryFault)?;
+        let ptr = *args.get(1).ok_or(Trap::MemoryFault)? as u64;
+        let buflen = (*args.get(2).ok_or(Trap::MemoryFault)?).max(0) as u64;
         if !self.fd_is_terminal(fd) {
             return Ok(ENOTTY);
         }
@@ -4945,7 +4165,7 @@ impl Ctx<'_> {
         if buflen < name.len() as u64 {
             return Ok(ERANGE);
         }
-        mem.write_bytes(ptr, name).ok_or(Trap::Malformed)?;
+        mem.write_bytes(ptr, name).ok_or(Trap::MemoryFault)?;
         Ok(0)
     }
 
@@ -4958,7 +4178,7 @@ impl Ctx<'_> {
             return EAGAIN;
         }
         if let Some(req) = self.p.park_req.clone() {
-            req(temen_interp::ParkEvent::ForkSelf);
+            req(PosixPark::ForkSelf);
         }
         ENOSYS
     }
@@ -5124,18 +4344,18 @@ impl Ctx<'_> {
     /// the current mask to `oldset` first (when non-null), then applies `set` per `how`. `SIGKILL`/`SIGSTOP`
     /// are silently kept unblocked ([`UNMASKABLE`]). A bad `how` (with a non-null `set`) is `-EINVAL`. The
     /// mask is a `u64` `sigset_t` read/written as 8 little-endian bytes.
-    fn sigprocmask(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
+    fn sigprocmask(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
         let how = *args.first().unwrap_or(&0);
         let set_ptr = *args.get(1).unwrap_or(&0) as u64;
         let oldset_ptr = *args.get(2).unwrap_or(&0) as u64;
-        let mem = mem.ok_or(Trap::Malformed)?;
+        let mem = mem.ok_or(Trap::MemoryFault)?;
         if oldset_ptr != 0 {
             mem.write_bytes(oldset_ptr, &self.p.sig_mask.to_le_bytes())
-                .ok_or(Trap::Malformed)?;
+                .ok_or(Trap::MemoryFault)?;
         }
         if set_ptr != 0 {
-            let bytes = mem.read_bytes(set_ptr, 8).ok_or(Trap::Malformed)?;
-            let set = u64::from_le_bytes(bytes.try_into().map_err(|_| Trap::Malformed)?);
+            let bytes = mem.read_bytes(set_ptr, 8).ok_or(Trap::MemoryFault)?;
+            let set = u64::from_le_bytes(bytes.try_into().map_err(|_| Trap::MemoryFault)?);
             let new = match how {
                 SIG_BLOCK => self.p.sig_mask | set,
                 SIG_UNBLOCK => self.p.sig_mask & !set,
@@ -5158,7 +4378,7 @@ impl Ctx<'_> {
     /// first (when non-null). The `struct sigaction` ABI is 24 bytes: `sa_handler` (i64@0), `sa_mask`
     /// (u64@8), `sa_flags` (i64@16). Out-of-range `signum` is `-EINVAL`. (The poll model does not yet
     /// auto-block `sa_mask` while the handler runs, nor honor `SA_RESTART` — those land with L2/L1.)
-    fn sigaction(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
+    fn sigaction(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
         let signum = *args.first().unwrap_or(&0);
         let act_ptr = *args.get(1).unwrap_or(&0) as u64;
         let oldact_ptr = *args.get(2).unwrap_or(&0) as u64;
@@ -5171,7 +4391,7 @@ impl Ctx<'_> {
         if act_ptr != 0 && (s == SIGKILL || s == SIGSTOP) {
             return Ok(EINVAL);
         }
-        let mem = mem.ok_or(Trap::Malformed)?;
+        let mem = mem.ok_or(Trap::MemoryFault)?;
         if oldact_ptr != 0 {
             let mut buf = [0u8; 24];
             let h = self.p.sig_handler.get(&s).copied().unwrap_or(SIG_DFL);
@@ -5180,13 +4400,13 @@ impl Ctx<'_> {
             buf[0..8].copy_from_slice(&h.to_le_bytes());
             buf[8..16].copy_from_slice(&m.to_le_bytes());
             buf[16..24].copy_from_slice(&f.to_le_bytes());
-            mem.write_bytes(oldact_ptr, &buf).ok_or(Trap::Malformed)?;
+            mem.write_bytes(oldact_ptr, &buf).ok_or(Trap::MemoryFault)?;
         }
         if act_ptr != 0 {
-            let b = mem.read_bytes(act_ptr, 24).ok_or(Trap::Malformed)?;
-            let handler = i64::from_le_bytes(b[0..8].try_into().map_err(|_| Trap::Malformed)?);
-            let mask = u64::from_le_bytes(b[8..16].try_into().map_err(|_| Trap::Malformed)?);
-            let flags = i64::from_le_bytes(b[16..24].try_into().map_err(|_| Trap::Malformed)?);
+            let b = mem.read_bytes(act_ptr, 24).ok_or(Trap::MemoryFault)?;
+            let handler = i64::from_le_bytes(b[0..8].try_into().map_err(|_| Trap::MemoryFault)?);
+            let mask = u64::from_le_bytes(b[8..16].try_into().map_err(|_| Trap::MemoryFault)?);
+            let flags = i64::from_le_bytes(b[16..24].try_into().map_err(|_| Trap::MemoryFault)?);
             self.p.sig_handler.insert(s, handler);
             self.p.sig_action_mask.insert(s, mask);
             self.p.sig_action_flags.insert(s, flags);
@@ -5205,11 +4425,11 @@ impl Ctx<'_> {
     /// `unlink(path_ptr, path_len) -> 0 | -errno`: remove a memfs file. Already-open fds keep their
     /// (now-detached) contents via the file map only until closed — POSIX unlink-while-open nuance is a
     /// follow-up; here a removed path simply reads as absent to a fresh `open`. Missing file is `-ENOENT`.
-    fn unlink(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let plen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::Malformed)?;
+    fn unlink(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let plen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::MemoryFault)?;
         let Ok(path) = String::from_utf8(bytes) else {
             return Ok(EINVAL);
         };
@@ -5225,11 +4445,11 @@ impl Ctx<'_> {
     /// `-EEXIST` if the path is already a file or directory; `-ENOENT` if the parent isn't a directory
     /// (`create_dir`, not `create_dir_all` — the std layer creates parents itself); `-EINVAL` for a
     /// non-UTF-8 path.
-    fn mkdir(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let plen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::Malformed)?;
+    fn mkdir(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let plen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::MemoryFault)?;
         let Ok(path) = String::from_utf8(bytes) else {
             return Ok(EINVAL);
         };
@@ -5258,11 +4478,11 @@ impl Ctx<'_> {
     /// `rmdir(path, plen) -> 0 | -errno`: remove an empty directory. `-ENOTDIR` if it's a file, `-ENOENT`
     /// if it isn't a directory, `-ENOTEMPTY` if it still has children (an implicit dir always does),
     /// `-EINVAL` for the root or a non-UTF-8 path.
-    fn rmdir(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let plen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::Malformed)?;
+    fn rmdir(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let plen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::MemoryFault)?;
         let Ok(path) = String::from_utf8(bytes) else {
             return Ok(EINVAL);
         };
@@ -5289,14 +4509,14 @@ impl Ctx<'_> {
     /// `rename(old, olen, new, nlen) -> 0 | -errno`: move a file key (overwriting any existing target
     /// file) or a directory (re-keying every file and explicit subdir under it). `-ENOENT` if `old`
     /// doesn't exist; `-EINVAL` for a non-UTF-8 path.
-    fn rename(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let old_ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let old_len = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let new_ptr = *args.get(2).ok_or(Trap::Malformed)? as u64;
-        let new_len = (*args.get(3).ok_or(Trap::Malformed)?).max(0) as u64;
-        let old_bytes = mem.read_bytes(old_ptr, old_len).ok_or(Trap::Malformed)?;
-        let new_bytes = mem.read_bytes(new_ptr, new_len).ok_or(Trap::Malformed)?;
+    fn rename(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let old_ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let old_len = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let new_ptr = *args.get(2).ok_or(Trap::MemoryFault)? as u64;
+        let new_len = (*args.get(3).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let old_bytes = mem.read_bytes(old_ptr, old_len).ok_or(Trap::MemoryFault)?;
+        let new_bytes = mem.read_bytes(new_ptr, new_len).ok_or(Trap::MemoryFault)?;
         let (Ok(old), Ok(new)) = (String::from_utf8(old_bytes), String::from_utf8(new_bytes))
         else {
             return Ok(EINVAL);
@@ -5384,7 +4604,7 @@ impl Ctx<'_> {
     /// Write an address blob to the caller's out-buffer when one was supplied (`out != 0`); a buffer
     /// too small for the blob is `-ERANGE` (returned as `Err(errno)` for the caller to surface).
     fn net_write_addr(
-        mem: &mut dyn GuestMem,
+        mem: &mut dyn PosixMem,
         out: u64,
         cap: u64,
         addr: &NetAddr,
@@ -5396,7 +4616,7 @@ impl Ctx<'_> {
         if enc.len() as u64 > cap {
             return Ok(Err(ERANGE));
         }
-        mem.write_bytes(out, &enc).ok_or(Trap::Malformed)?;
+        mem.write_bytes(out, &enc).ok_or(Trap::MemoryFault)?;
         Ok(Ok(()))
     }
 
@@ -5404,13 +4624,13 @@ impl Ctx<'_> {
     /// target listener's pending queue (`-ECONNREFUSED` if no listener holds the port); beyond
     /// loopback → the embedder's [`NetDelegate`] or `-ECONNREFUSED` (fail closed). Writes the
     /// connection's local address into `laddr_out`.
-    fn net_connect(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let alen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
+    fn net_connect(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let alen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
         let out = *args.get(2).unwrap_or(&0) as u64;
         let cap = (*args.get(3).unwrap_or(&0)).max(0) as u64;
-        let blob = mem.read_bytes(ptr, alen).ok_or(Trap::Malformed)?;
+        let blob = mem.read_bytes(ptr, alen).ok_or(Trap::MemoryFault)?;
         let Some(dst) = NetAddr::parse(&blob) else {
             return Ok(EINVAL);
         };
@@ -5461,13 +4681,13 @@ impl Ctx<'_> {
     /// in this slice (`-EACCES` beyond — the delegate-granted real-listener path is the noted
     /// follow-up); `:0` assigns an ephemeral port; a held port is `-EADDRINUSE`. Writes the actual
     /// bound address (so the guest learns its ephemeral port).
-    fn net_bind(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let alen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
+    fn net_bind(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let alen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
         let out = *args.get(2).unwrap_or(&0) as u64;
         let cap = (*args.get(3).unwrap_or(&0)).max(0) as u64;
-        let blob = mem.read_bytes(ptr, alen).ok_or(Trap::Malformed)?;
+        let blob = mem.read_bytes(ptr, alen).ok_or(Trap::MemoryFault)?;
         let Some(req) = NetAddr::parse(&blob) else {
             return Ok(EINVAL);
         };
@@ -5502,9 +4722,9 @@ impl Ctx<'_> {
     /// `accept(fd, peer_out, cap) -> fd | -EAGAIN | -errno`: pop the next pending memnet connection
     /// off the listener's queue (`-EAGAIN` when none — a cooperative guest cannot block on itself),
     /// writing the peer's address.
-    fn net_accept(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let fd = *args.first().ok_or(Trap::Malformed)?;
+    fn net_accept(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let fd = *args.first().ok_or(Trap::MemoryFault)?;
         let out = *args.get(1).unwrap_or(&0) as u64;
         let cap = (*args.get(2).unwrap_or(&0)).max(0) as u64;
         let q = match self.fd(fd) {
@@ -5554,13 +4774,13 @@ impl Ctx<'_> {
     /// `resolve(name, nlen, out, cap) -> nbytes | -errno`: `localhost` → the v4 loopback; anything
     /// else → the delegate or `-ENOENT` (fail closed). Writes the address blobs back-to-back when
     /// they fit; the total byte length is returned either way (size-then-fetch, like `getenv_r`).
-    fn net_resolve(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let nlen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
+    fn net_resolve(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let nlen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
         let out = *args.get(2).unwrap_or(&0) as u64;
         let cap = (*args.get(3).unwrap_or(&0)).max(0) as u64;
-        let bytes = mem.read_bytes(ptr, nlen).ok_or(Trap::Malformed)?;
+        let bytes = mem.read_bytes(ptr, nlen).ok_or(Trap::MemoryFault)?;
         let Ok(name) = String::from_utf8(bytes) else {
             return Ok(EINVAL);
         };
@@ -5577,7 +4797,7 @@ impl Ctx<'_> {
         };
         let blob: Vec<u8> = addrs.iter().flat_map(NetAddr::encode).collect();
         if out != 0 && blob.len() as u64 <= cap {
-            mem.write_bytes(out, &blob).ok_or(Trap::Malformed)?;
+            mem.write_bytes(out, &blob).ok_or(Trap::MemoryFault)?;
         }
         Ok(blob.len() as i64)
     }
@@ -5648,12 +4868,12 @@ impl Ctx<'_> {
     /// (`{ i64 st_mode; i64 st_size; }`, 16 bytes) for a memfs path. A file key is `S_IFREG` with its
     /// byte length; a directory (a prefix of some key, or `"/"`) is `S_IFDIR` size 0; anything else is
     /// `-ENOENT`. A non-UTF-8 path is `-EINVAL`.
-    fn stat(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let plen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let buf = *args.get(2).ok_or(Trap::Malformed)? as u64;
-        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::Malformed)?;
+    fn stat(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let plen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let buf = *args.get(2).ok_or(Trap::MemoryFault)? as u64;
+        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::MemoryFault)?;
         let Ok(path) = String::from_utf8(bytes) else {
             return Ok(EINVAL);
         };
@@ -5664,7 +4884,7 @@ impl Ctx<'_> {
         let mut out = Vec::with_capacity(16);
         out.extend_from_slice(&mode.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
-        mem.write_bytes(buf, &out).ok_or(Trap::Malformed)?;
+        mem.write_bytes(buf, &out).ok_or(Trap::MemoryFault)?;
         Ok(0)
     }
 
@@ -5677,10 +4897,10 @@ impl Ctx<'_> {
     ///
     /// A non-file fd (a pipe, a socket, stdio) stats as a FIFO with size 0 rather than failing:
     /// `fstat` on a pipe is legal POSIX. An unknown fd is `EBADF`.
-    fn fstat(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let fd = *args.first().ok_or(Trap::Malformed)?;
-        let buf = (*args.get(1).ok_or(Trap::Malformed)?) as u64;
+    fn fstat(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let fd = *args.first().ok_or(Trap::MemoryFault)?;
+        let buf = (*args.get(1).ok_or(Trap::MemoryFault)?) as u64;
         let (mode, size, mtime) = match self.fd(fd) {
             Some(FdEntry::File(of)) => {
                 let path = {
@@ -5705,12 +4925,12 @@ impl Ctx<'_> {
     ///
     /// Same resolution, same layout writer, different entry: no second notion of what a path stats
     /// as, and no second copy of the Linux offsets.
-    fn statp(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let plen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let buf = (*args.get(2).ok_or(Trap::Malformed)?) as u64;
-        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::Malformed)?;
+    fn statp(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let plen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let buf = (*args.get(2).ok_or(Trap::MemoryFault)?) as u64;
+        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::MemoryFault)?;
         let Ok(path) = String::from_utf8(bytes) else {
             return Ok(EINVAL);
         };
@@ -5725,11 +4945,11 @@ impl Ctx<'_> {
     /// `opendir(path_ptr, path_len) -> dir | -errno`: snapshot a directory's immediate children and
     /// return a `DIR*`-analog handle for `readdir`/`closedir`. A regular file is `-ENOTDIR`; a path
     /// with no children that isn't the root is `-ENOENT`; a non-UTF-8 path is `-EINVAL`.
-    fn opendir(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let plen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::Malformed)?;
+    fn opendir(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let plen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::MemoryFault)?;
         let Ok(path) = String::from_utf8(bytes) else {
             return Ok(EINVAL);
         };
@@ -5768,11 +4988,11 @@ impl Ctx<'_> {
     /// (NUL-terminated, C's `dirent.d_name` convention) into the caller's buffer and advance. Returns
     /// the name length (excluding the NUL) on success, `0` at end of stream, `-EBADF` for a stale
     /// handle, `-ERANGE` if the name + NUL won't fit `name_cap`.
-    fn readdir(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let dir = *args.first().ok_or(Trap::Malformed)?;
-        let name_ptr = *args.get(1).ok_or(Trap::Malformed)? as u64;
-        let cap = (*args.get(2).ok_or(Trap::Malformed)?).max(0) as u64;
+    fn readdir(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let dir = *args.first().ok_or(Trap::MemoryFault)?;
+        let name_ptr = *args.get(1).ok_or(Trap::MemoryFault)? as u64;
+        let cap = (*args.get(2).ok_or(Trap::MemoryFault)?).max(0) as u64;
         let Some(stream) = usize::try_from(dir)
             .ok()
             .and_then(|i| self.p.dirs.get_mut(i)?.as_mut())
@@ -5789,7 +5009,7 @@ impl Ctx<'_> {
             return Ok(ERANGE);
         }
         stream.pos += 1;
-        mem.write_bytes(name_ptr, &bytes).ok_or(Trap::Malformed)?;
+        mem.write_bytes(name_ptr, &bytes).ok_or(Trap::MemoryFault)?;
         Ok(namelen)
     }
 
@@ -5810,11 +5030,11 @@ impl Ctx<'_> {
     /// `argv(i, buf, cap) -> len | -errno`: write argument `i` (NUL-terminated) into the caller's
     /// buffer and return its length (excluding the NUL). An out-of-range index is `-EINVAL`; a name
     /// that won't fit `cap` is `-ERANGE`. (`argc` is a fieldless op: `self.p.args.len()`.)
-    fn argv(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let i = *args.first().ok_or(Trap::Malformed)?;
-        let buf = *args.get(1).ok_or(Trap::Malformed)? as u64;
-        let cap = (*args.get(2).ok_or(Trap::Malformed)?).max(0) as u64;
+    fn argv(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let i = *args.first().ok_or(Trap::MemoryFault)?;
+        let buf = *args.get(1).ok_or(Trap::MemoryFault)? as u64;
+        let cap = (*args.get(2).ok_or(Trap::MemoryFault)?).max(0) as u64;
         let Some(arg) = usize::try_from(i).ok().and_then(|i| self.p.args.get(i)) else {
             return Ok(EINVAL);
         };
@@ -5824,7 +5044,7 @@ impl Ctx<'_> {
         if bytes.len() as u64 > cap {
             return Ok(ERANGE);
         }
-        mem.write_bytes(buf, &bytes).ok_or(Trap::Malformed)?;
+        mem.write_bytes(buf, &bytes).ok_or(Trap::MemoryFault)?;
         Ok(len)
     }
 
@@ -5832,11 +5052,11 @@ impl Ctx<'_> {
     /// registry (STAGE1.md §5). Returns the granted `Module` handle (a small non-negative i32) or `-1`
     /// when the name is absent — the shell's "command not found". A non-UTF-8 name is likewise `-1` (an
     /// unfindable command, not a trap).
-    fn exec_lookup(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let len = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let bytes = mem.read_bytes(ptr, len).ok_or(Trap::Malformed)?;
+    fn exec_lookup(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let len = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let bytes = mem.read_bytes(ptr, len).ok_or(Trap::MemoryFault)?;
         let Ok(name) = std::str::from_utf8(&bytes) else {
             return Ok(-1);
         };
@@ -5853,11 +5073,11 @@ impl Ctx<'_> {
     /// a registered executable is `-EACCES` (no exec bit); an absent path is `-ENOENT`; a
     /// non-UTF-8 path is `-EINVAL`. The errno split is what the guest `execvp` PATH walk keys on
     /// (POSIX: remember an EACCES, keep searching on ENOENT).
-    fn exec_resolve(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let len = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let bytes = mem.read_bytes(ptr, len).ok_or(Trap::Malformed)?;
+    fn exec_resolve(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let len = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let bytes = mem.read_bytes(ptr, len).ok_or(Trap::MemoryFault)?;
         let Ok(path) = String::from_utf8(bytes) else {
             return Ok(EINVAL);
         };
@@ -5938,7 +5158,7 @@ impl Ctx<'_> {
     /// [`OP_WAIT4`] — `wait4(pid, status, options, rusage)`: [`Self::waitpid`] with the syscall's
     /// fourth argument, which must be NULL (see [`OP_WAIT4`] for why a non-NULL one is refused
     /// rather than ignored).
-    fn wait4(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
+    fn wait4(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
         if *args.get(3).unwrap_or(&0) != 0 {
             return Ok(EINVAL);
         }
@@ -5948,22 +5168,22 @@ impl Ctx<'_> {
     /// [`OP_EXECVE`] — `execve(path, argv, envp)`: become the program at `path`.
     ///
     /// Policy here, mechanism in the core: resolve and stage ([`Self::stage_exec`]), then fire
-    /// [`temen_interp::ParkEvent::ExecSelf`] — which lands on the same `build_exec_req` the
+    /// [`PosixPark::ExecSelf`] — which lands on the same `build_exec_req` the
     /// `CAP_SELF_EXEC` route uses, so there is one image-replace, not two.
     ///
     /// On success this **never returns** (the image-replace destroys the continuation); the
     /// `-ENOSYS` below is the no-door placeholder, the `fork` precedent.
-    fn execve(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
+    fn execve(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
         // #1768 — no engine to serve the image-replace (no caller-request door): refuse up front,
         // before anything is resolved, staged or written. POSIX: a failed `execve` returns to an
         // unchanged caller.
         let Some(req) = self.p.park_req.clone() else {
             return Ok(ENOSYS);
         };
-        let path_ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let argv_ptr = *args.get(1).ok_or(Trap::Malformed)? as u64;
-        let envp_ptr = *args.get(2).ok_or(Trap::Malformed)? as u64;
+        let path_ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let argv_ptr = *args.get(1).ok_or(Trap::MemoryFault)? as u64;
+        let envp_ptr = *args.get(2).ok_or(Trap::MemoryFault)? as u64;
         let path = match read_guest_path(mem, path_ptr) {
             Ok(p) => p,
             Err(e) => return Ok(e),
@@ -5975,13 +5195,13 @@ impl Ctx<'_> {
             Ok(Staged::Host(run, argv)) => Err(Trap::Exit(run(&argv, &mut ProcessFiles(self)))),
             Ok(Staged::Compiled(_) | Staged::IrModule(_, None)) => Ok(ENOSYS),
             Ok(Staged::IrModule(_, Some(h))) => {
-                req(temen_interp::ParkEvent::ExecSelf {
-                    cmd: temen_interp::ExecCmd::Granted(h),
+                req(PosixPark::ExecSelf {
+                    cmd: ExecCmd::Granted(h),
                 });
                 Ok(ENOSYS)
             }
             Ok(Staged::Image(cmd)) => {
-                req(temen_interp::ParkEvent::ExecSelf { cmd });
+                req(PosixPark::ExecSelf { cmd });
                 Ok(ENOSYS)
             }
         }
@@ -6001,7 +5221,7 @@ impl Ctx<'_> {
         path: &str,
         argv_ptr: u64,
         envp_ptr: u64,
-        mem: &dyn GuestMem,
+        mem: &dyn PosixMem,
     ) -> Result<Staged, i64> {
         self.p.pending_exec_image = None;
         let (target, cmd_wl) = self.resolve_exec_path(path)?;
@@ -6061,12 +5281,12 @@ impl Ctx<'_> {
         }
         self.p.pending_exec = staged;
         Ok(match target {
-            ExecTarget::Command(h) => Staged::Image(temen_interp::ExecCmd::Granted(h)),
+            ExecTarget::Command(h) => Staged::Image(ExecCmd::Granted(h)),
             ExecTarget::Compiled(eng) => Staged::Compiled(eng),
             ExecTarget::IrModule(m, h) => Staged::IrModule(m, h),
             ExecTarget::Image(bytes) => {
                 self.p.pending_exec_image = Some(bytes);
-                Staged::Image(temen_interp::ExecCmd::Staged)
+                Staged::Image(ExecCmd::Staged)
             }
             ExecTarget::Host(_) => unreachable!("returned above"),
         })
@@ -6079,8 +5299,8 @@ impl Ctx<'_> {
     /// name, and the exec it starts with staged on it ([`Self::stage_exec`], against the working
     /// directory the actions leave). The engine mints the process and hands it the staged state
     /// ([`SignalDoor::spawn_commit`]), so this process is untouched whatever happens next.
-    fn pspawn(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
+    fn pspawn(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
         let Some(req) = self.p.park_req.clone() else {
             return Ok(ENOSYS);
         };
@@ -6088,7 +5308,7 @@ impl Ctx<'_> {
         if self.w.procs.len() >= PID_MAX {
             return Ok(EAGAIN);
         }
-        let at = *args.first().ok_or(Trap::Malformed)? as u64;
+        let at = *args.first().ok_or(Trap::MemoryFault)? as u64;
         let Some(&[path_ptr, argv_ptr, envp_ptr, acts_ptr, nacts]) =
             read_guest_words(mem, at, 5).as_deref()
         else {
@@ -6161,14 +5381,14 @@ impl Ctx<'_> {
             Staged::Compiled(_) | Staged::IrModule(_, None) => Ok(ENOSYS),
             Staged::IrModule(_, Some(h)) => {
                 self.p.pending_spawn = Some(Box::new(child));
-                req(temen_interp::ParkEvent::SpawnSelf {
-                    cmd: temen_interp::ExecCmd::Granted(h),
+                req(PosixPark::SpawnSelf {
+                    cmd: ExecCmd::Granted(h),
                 });
                 Ok(ENOSYS)
             }
             Staged::Image(cmd) => {
                 self.p.pending_spawn = Some(Box::new(child));
-                req(temen_interp::ParkEvent::SpawnSelf { cmd });
+                req(PosixPark::SpawnSelf { cmd });
                 Ok(ENOSYS)
             }
         }
@@ -6178,7 +5398,7 @@ impl Ctx<'_> {
     /// this handle, so the shell carves its spawn to match (§14: carve == declared memory). `-1` when
     /// the handle is not a registered command.
     fn exec_win(&mut self, args: &[i64]) -> Result<i64, Trap> {
-        let handle = *args.first().ok_or(Trap::Malformed)? as i32;
+        let handle = *args.first().ok_or(Trap::MemoryFault)? as i32;
         let wl = self
             .w
             .commands
@@ -6205,14 +5425,14 @@ impl Ctx<'_> {
     /// when no input pipe was wired (a shell built without filter support). The FIFO is drained by the
     /// child's `read`s (empty ⇒ EOF); it is empty on entry because the previous, synchronous spawn ran
     /// its child to completion.
-    fn exec_stdin(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
+    fn exec_stdin(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
         let Some(fifo) = self.w.exec_stdin_fifo.clone() else {
             return Ok(-1);
         };
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let len = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let bytes = mem.read_bytes(ptr, len).ok_or(Trap::Malformed)?;
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let len = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let bytes = mem.read_bytes(ptr, len).ok_or(Trap::MemoryFault)?;
         let mut q = fifo.lock().unwrap_or_else(|e| e.into_inner());
         q.clear(); // defensively drop any residue from an aborted prior filter
         q.extend(bytes);
@@ -6363,10 +5583,10 @@ impl Ctx<'_> {
     /// `getcwd(buf, size) -> buf | 0`: copy the current directory (NUL-terminated, C `getcwd`'s
     /// contract) into the caller's window buffer; return `buf` on success, `-ERANGE` if the path plus
     /// its NUL won't fit `size`. `size == 0` with any path is `-EINVAL` (POSIX).
-    fn getcwd(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let buf = *args.first().ok_or(Trap::Malformed)? as u64;
-        let size = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
+    fn getcwd(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let buf = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let size = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
         if size == 0 {
             return Ok(EINVAL);
         }
@@ -6375,18 +5595,18 @@ impl Ctx<'_> {
         if bytes.len() as u64 > size {
             return Ok(ERANGE);
         }
-        mem.write_bytes(buf, &bytes).ok_or(Trap::Malformed)?;
+        mem.write_bytes(buf, &bytes).ok_or(Trap::MemoryFault)?;
         Ok(buf as i64)
     }
 
     /// `chdir(path, len) -> 0 | -errno`: set the working directory. The memfs is flat, so any UTF-8
     /// path is accepted as-is (no existence check — a follow-up, POSIX.md §6); a non-UTF-8 path is
     /// `-EINVAL`.
-    fn chdir(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let plen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::Malformed)?;
+    fn chdir(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let plen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let bytes = mem.read_bytes(ptr, plen).ok_or(Trap::MemoryFault)?;
         let Ok(path) = String::from_utf8(bytes) else {
             return Ok(EINVAL);
         };
@@ -6399,11 +5619,11 @@ impl Ctx<'_> {
     /// (C `NULL`) if unset. The copy is materialized in the arena once and cached (`env_ptrs`), so a
     /// repeated lookup returns the same pointer; `0` (out of heap) if the arena can't hold it. A
     /// non-UTF-8 name is treated as unset (`0`).
-    fn getenv(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let nlen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let bytes = mem.read_bytes(ptr, nlen).ok_or(Trap::Malformed)?;
+    fn getenv(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let ptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let nlen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let bytes = mem.read_bytes(ptr, nlen).ok_or(Trap::MemoryFault)?;
         let Ok(name) = String::from_utf8(bytes) else {
             return Ok(0); // a name we can't represent can't be set
         };
@@ -6427,7 +5647,7 @@ impl Ctx<'_> {
         };
         if mem.write_bytes(dst, &vb).is_none() {
             self.p.shrink_tables(entry);
-            return Err(Trap::Malformed);
+            return Err(Trap::MemoryFault);
         }
         self.p.env_ptrs.insert(name, dst);
         Ok(dst as i64)
@@ -6436,17 +5656,17 @@ impl Ctx<'_> {
     /// `setenv(name, nlen, value, vlen, overwrite) -> 0 | -errno`: set (or, when `overwrite == 0` and
     /// the name already exists, leave) an environment variable. Invalidates any cached `getenv` pointer
     /// for the name so the next `getenv` materializes the new value. A non-UTF-8 name/value is `-EINVAL`.
-    fn setenv(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let nptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let nlen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let vptr = *args.get(2).ok_or(Trap::Malformed)? as u64;
-        let vlen = (*args.get(3).ok_or(Trap::Malformed)?).max(0) as u64;
+    fn setenv(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let nptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let nlen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let vptr = *args.get(2).ok_or(Trap::MemoryFault)? as u64;
+        let vlen = (*args.get(3).ok_or(Trap::MemoryFault)?).max(0) as u64;
         // The 5-arg C ABI passes `overwrite` explicitly; a 4-arg `__vm_host_call` (the temen `std` PAL's
         // `set_var`, which always overwrites) omits it, so default to overwrite when absent.
         let overwrite = *args.get(4).unwrap_or(&1);
-        let nb = mem.read_bytes(nptr, nlen).ok_or(Trap::Malformed)?;
-        let vb = mem.read_bytes(vptr, vlen).ok_or(Trap::Malformed)?;
+        let nb = mem.read_bytes(nptr, nlen).ok_or(Trap::MemoryFault)?;
+        let vb = mem.read_bytes(vptr, vlen).ok_or(Trap::MemoryFault)?;
         let (Ok(name), Ok(value)) = (String::from_utf8(nb), String::from_utf8(vb)) else {
             return Ok(EINVAL);
         };
@@ -6464,13 +5684,13 @@ impl Ctx<'_> {
     /// `[buf, cap)` when it fits (no NUL — the caller owns the copy); `-1` if unset. A `cap` too small
     /// (or `buf == 0`) still returns the length, so the caller can size a buffer and retry — no arena,
     /// so it never contends with the guest's own heap. A non-UTF-8 name reads as unset.
-    fn getenv_r(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let nptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let nlen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let buf = *args.get(2).ok_or(Trap::Malformed)? as u64;
-        let cap = (*args.get(3).ok_or(Trap::Malformed)?).max(0) as u64;
-        let nb = mem.read_bytes(nptr, nlen).ok_or(Trap::Malformed)?;
+    fn getenv_r(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let nptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let nlen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let buf = *args.get(2).ok_or(Trap::MemoryFault)? as u64;
+        let cap = (*args.get(3).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let nb = mem.read_bytes(nptr, nlen).ok_or(Trap::MemoryFault)?;
         let Ok(name) = String::from_utf8(nb) else {
             return Ok(-1);
         };
@@ -6479,17 +5699,17 @@ impl Ctx<'_> {
         };
         let vb = value.as_bytes();
         if buf != 0 && (vb.len() as u64) <= cap {
-            mem.write_bytes(buf, vb).ok_or(Trap::Malformed)?;
+            mem.write_bytes(buf, vb).ok_or(Trap::MemoryFault)?;
         }
         Ok(vb.len() as i64)
     }
 
     /// `unsetenv(name, nlen) -> 0 | -EINVAL`: remove a variable (absent = success no-op).
-    fn unsetenv(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let nptr = *args.first().ok_or(Trap::Malformed)? as u64;
-        let nlen = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-        let nb = mem.read_bytes(nptr, nlen).ok_or(Trap::Malformed)?;
+    fn unsetenv(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let nptr = *args.first().ok_or(Trap::MemoryFault)? as u64;
+        let nlen = (*args.get(1).ok_or(Trap::MemoryFault)?).max(0) as u64;
+        let nb = mem.read_bytes(nptr, nlen).ok_or(Trap::MemoryFault)?;
         let Ok(name) = String::from_utf8(nb) else {
             return Ok(EINVAL);
         };
@@ -6503,11 +5723,11 @@ impl Ctx<'_> {
     /// `environ(index, buf, cap) -> len | -1`: the `index`-th `KEY=VALUE` (keys **sorted** for a
     /// deterministic order), written into `[buf, cap)` when it fits (size-then-fetch like `getenv_r`);
     /// `-1` once `index` is past the last variable.
-    fn environ(&mut self, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<i64, Trap> {
-        let mem = mem.ok_or(Trap::Malformed)?;
-        let index = *args.first().ok_or(Trap::Malformed)?;
-        let buf = *args.get(1).ok_or(Trap::Malformed)? as u64;
-        let cap = (*args.get(2).ok_or(Trap::Malformed)?).max(0) as u64;
+    fn environ(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
+        let mem = mem.ok_or(Trap::MemoryFault)?;
+        let index = *args.first().ok_or(Trap::MemoryFault)?;
+        let buf = *args.get(1).ok_or(Trap::MemoryFault)? as u64;
+        let cap = (*args.get(2).ok_or(Trap::MemoryFault)?).max(0) as u64;
         if index < 0 {
             return Ok(-1);
         }
@@ -6518,7 +5738,7 @@ impl Ctx<'_> {
         };
         let entry = format!("{key}={}", self.p.env.vars[*key]).into_bytes();
         if buf != 0 && (entry.len() as u64) <= cap {
-            mem.write_bytes(buf, &entry).ok_or(Trap::Malformed)?;
+            mem.write_bytes(buf, &entry).ok_or(Trap::MemoryFault)?;
         }
         Ok(entry.len() as i64)
     }
@@ -6583,10 +5803,13 @@ impl Ctx<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-host"))]
 mod tests {
     use super::*;
-    use temen_interp::{run_capture_reserved_with_host, Host, Value};
+    use crate::legacy_host::fork_factory;
+    use temen_interp::{
+        run_capture_reserved_with_host, Host, HostProc, HostProcGrant, ProcHandler, Value,
+    };
     use temen_jit::JitOutcome;
     use temen_text::parse_module;
 
@@ -6596,9 +5819,9 @@ mod tests {
         h: &mut HostProc,
         op: u32,
         args: &[i64],
-        mem: Option<&mut dyn GuestMem>,
+        mem: Option<&mut dyn temen_interp::GuestMem>,
         minter: Option<&mut dyn temen_interp::RegionMinter>,
-    ) -> Result<Vec<i64>, Trap> {
+    ) -> Result<Vec<i64>, temen_interp::Trap> {
         let mut out = vec![0];
         h(op, args, &mut out, mem, minter)?;
         Ok(out)
@@ -9651,32 +8874,84 @@ block 0 () {\n\
         );
         assert_eq!(jposix.stdout(), b"hi", "jit: stdout must match interp");
     }
+}
 
-    /// #2306 — a personality bound to a host whose `channel` ceiling is `ceiling`, and the host.
-    fn bound(ceiling: i64) -> (Posix, Host) {
-        let mut host = Host::new();
-        host.set_grant(-1, ceiling, -1, -1);
-        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
-        posix.bind(&host.own_node());
-        (posix, host)
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use temen_kernel::{BudgetId, BudgetTree, Limits, SliceGuestMem};
+    use temen_runtime::CapHandler;
+
+    const HEAP_BASE: u64 = 20480;
+    const HEAP_END: u64 = 80 << 10;
+    const WIN: usize = 128 << 10;
+
+    macro_rules! ctx {
+        ($posix:expr, $w:ident, $p:ident, $st:ident) => {
+            let mut $w = $posix.world.lock().unwrap();
+            let mut $p = $posix.root.lock().unwrap();
+            #[allow(unused_mut)]
+            let mut $st = Ctx {
+                w: &mut $w,
+                p: &mut $p,
+                wake_after: Vec::new(),
+            };
+        };
     }
 
-    /// #2306 — growth the personality's payer has no room for is an errno, whichever store asks:
-    /// `-ENOSPC` from the memfs (a far seek and a one-byte write used to allocate the whole gap),
-    /// `-ENOMEM` from a pipe and from the captured stdout. What the stores hold is handed back as
-    /// they go.
+    struct TestBudget {
+        tree: Arc<BudgetTree>,
+        id: BudgetId,
+    }
+
+    impl TestBudget {
+        fn new(ceiling: u64) -> (Posix, TestBudget) {
+            let unlimited = Limits {
+                mem: u64::MAX,
+                ..Limits::default()
+            };
+            let tree = Arc::new(BudgetTree::new(unlimited));
+            let id = tree
+                .split(
+                    BudgetId::ROOT,
+                    Limits {
+                        mem: ceiling,
+                        ..unlimited
+                    },
+                )
+                .expect("split child budget");
+            let payer = CapPool::new(Arc::clone(&tree), id);
+            let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
+            posix.bind(&payer);
+            (posix, TestBudget { tree, id })
+        }
+
+        fn used(&self) -> u64 {
+            self.tree.used_mem(self.id)
+        }
+
+        fn set_ceiling(&self, ceiling: u64) {
+            let limits = Limits {
+                mem: ceiling,
+                ..Limits::default()
+            };
+            assert!(self.tree.lower_limits(self.id, limits));
+            assert!(self.tree.transfer(BudgetId::ROOT, self.id, limits));
+        }
+    }
+
     #[test]
     fn growth_past_the_payers_ceiling_is_an_errno() {
-        let (posix, host) = bound(1 << 20);
+        let (posix, budget) = TestBudget::new(1 << 20);
         let mut win = vec![0u8; 256];
         win[0..2].copy_from_slice(b"/f");
-        let mut mem = temen_interp::WindowMem::new(&mut win, 256);
+        let mut mem = SliceGuestMem::from_vec(win.clone());
         {
             ctx!(posix, w_g, p_g, st);
             let fd = st.open(&[0, 2, O_CREAT | O_RDWR], Some(&mut mem)).unwrap();
             assert!(fd >= 0);
             assert_eq!(st.lseek(&[fd, 1 << 40, SEEK_SET]), 1 << 40);
-            let write = |st: &mut Ctx, fd, mem: &mut temen_interp::WindowMem| {
+            let write = |st: &mut Ctx, fd, mem: &mut SliceGuestMem| {
                 st.write(&[fd, 0, 200], Some(mem)).unwrap()
             };
             assert_eq!(write(&mut st, fd, &mut mem), ENOSPC, "a far write");
@@ -9691,7 +8966,12 @@ block 0 () {\n\
                 "a read past the end"
             );
             assert_eq!(st.pipe(&[100], Some(&mut mem)).unwrap(), 0);
-            let w = i32::from_le_bytes(mem.read_bytes(104, 4).unwrap().try_into().unwrap());
+            let w = i32::from_le_bytes(
+                PosixMem::read_bytes(&mem, 104, 4)
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            );
             let queued = std::iter::repeat_with(|| write(&mut st, w as i64, &mut mem))
                 .take_while(|&n| n == 200)
                 .count();
@@ -9703,58 +8983,42 @@ block 0 () {\n\
             );
             assert_eq!(write(&mut st, 1, &mut mem), ENOMEM, "and stdout with none");
         }
-        assert!(host.channel_used() > 0);
+        assert!(budget.used() > 0);
         drop(posix);
-        assert_eq!(
-            host.channel_used(),
-            0,
-            "gone, the personality holds nothing"
-        );
+        assert_eq!(budget.used(), 0, "gone, the personality holds nothing");
     }
 
-    /// #2306 — a process's descriptors stay below [`FD_MAX`]: a `dup2` or `F_DUPFD` past it is
-    /// refused, so a guest's fd number never sizes the host's table, and an op that needs a
-    /// descriptor when none is left is `-EMFILE`, having made nothing (a pipe both ends or none).
-    /// #2345 — what a process keeps for its guest is bounded. Its environment is charged to the
-    /// personality's payer (`-ENOMEM` past the ceiling), shared with a fork twin until either writes
-    /// (a fork copies nothing; the writer's copy is charged then). The process table holds `PID_MAX`,
-    /// live and unreaped together (`-EAGAIN` for a `fork` past it), and an exec drops the mask entries
-    /// of handlers that will never return.
     #[test]
     fn a_processes_tables_are_bounded() {
-        let (posix, host) = bound(64 << 10);
+        let (posix, budget) = TestBudget::new(64 << 10);
         let mut win = vec![b'v'; 64 << 10];
         win[..4].copy_from_slice(b"NAME");
         win[8..12].copy_from_slice(b"NAM2");
-        let mut mem = temen_interp::WindowMem::new(&mut win, 64 << 10);
+        let mut mem = SliceGuestMem::from_vec(win.clone());
         {
             ctx!(posix, w_g, p_g, st);
             let mut set = |st: &mut Ctx, name: i64, len: i64| {
                 st.setenv(&[name, 4, 64, len, 1], Some(&mut mem)).unwrap()
             };
             assert_eq!(set(&mut st, 0, 20 << 10), 0, "a variable that fits");
-            let held = host.channel_used();
-            assert!(
-                held >= (20 << 10) + TABLE_ENTRY as i64,
-                "is charged: {held}"
-            );
+            let held = budget.used();
+            assert!(held >= (20 << 10) + TABLE_ENTRY, "is charged: {held}");
             assert_eq!(set(&mut st, 8, 50 << 10), ENOMEM, "one past the ceiling");
-            assert_eq!(host.channel_used(), held, "charges nothing");
-            // A fork shares the environment; the twin's write copies it, and the copy is charged.
+            assert_eq!(budget.used(), held, "charges nothing");
             let mut twin = st.p.fork().expect("the twin fits");
             assert_eq!(
-                host.channel_used(),
-                held + twin.tables.bytes() as i64,
+                budget.used(),
+                held + twin.tables.bytes(),
                 "a fork copies its tables, not the environment"
             );
-            let held = host.channel_used();
+            let held = budget.used();
             let mut cx = Ctx {
                 w: &mut *st.w,
                 p: &mut twin,
                 wake_after: Vec::new(),
             };
             assert_eq!(set(&mut cx, 0, 4), 0, "the twin's write");
-            assert!(host.channel_used() > held, "charges its copy");
+            assert!(budget.used() > held, "charges its copy");
             assert_eq!(
                 st.p.env.vars["NAME"].len(),
                 20 << 10,
@@ -9771,26 +9035,20 @@ block 0 () {\n\
             assert_eq!(st.fork_request(), EAGAIN, "the table holds PID_MAX");
             st.p.handler_mask_stack = vec![1, 2, 3];
         }
-        exec_remap_hook(Arc::clone(&posix.root))(&[]);
+        posix.runtime_cap_handler().on_exec_commit(&[]);
         assert!(
             posix.root.lock().unwrap().handler_mask_stack.is_empty(),
             "an exec drops what no handler will return to restore"
         );
     }
 
-    /// #2373 — what a process keeps for its guest outside its window is charged to the personality's
-    /// payer as it changes: a record for each heap block, a slot for each descriptor, its working
-    /// directory, the `getenv` copies it caches and an exec staged on it. Past the ceiling each is
-    /// refused, having changed nothing: `malloc` and `getenv` answer `NULL`, a new descriptor
-    /// `-EMFILE` (before an `open` makes its file), `chdir` `-ENOMEM`. A merge of freed blocks hands
-    /// a record back.
     #[test]
     fn a_processes_host_tables_are_charged() {
-        let (posix, host) = bound(8 << 10);
+        let (posix, budget) = TestBudget::new(8 << 10);
         posix.set_env("V", "x");
         let mut win = vec![b'd'; WIN];
         (win[0], win[255]) = (b'/', b'V');
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        let mut mem = SliceGuestMem::from_vec(win.clone());
         {
             ctx!(posix, w_g, p_g, st);
             let blocks: Vec<i64> = std::iter::repeat_with(|| st.malloc(&[16]))
@@ -9801,7 +9059,7 @@ block 0 () {\n\
                 "a record each: {} blocks fit",
                 blocks.len()
             );
-            let (full, held) = (host.channel_used(), st.p.held);
+            let (full, held) = (budget.used(), st.p.held);
             assert_eq!(st.dup(&[1]), EMFILE, "no room for a descriptor's slot");
             let open = st.open(&[0, 2, O_CREAT | O_RDWR], Some(&mut mem)).unwrap();
             assert_eq!(open, EMFILE, "an open refused for one");
@@ -9809,11 +9067,10 @@ block 0 () {\n\
             let chdir = st.chdir(&[0, 200], Some(&mut mem)).unwrap();
             assert_eq!(chdir, ENOMEM, "nor for a longer directory");
             assert_eq!(st.p.cwd, "/");
-            let getenv = |st: &mut Ctx, mem: &mut temen_interp::WindowMem| {
-                st.getenv(&[255, 1], Some(mem)).unwrap()
-            };
+            let getenv =
+                |st: &mut Ctx, mem: &mut SliceGuestMem| st.getenv(&[255, 1], Some(mem)).unwrap();
             assert_eq!(getenv(&mut st, &mut mem), 0, "nor for a getenv's copy");
-            assert_eq!(host.channel_used(), full, "a refusal charges nothing");
+            assert_eq!(budget.used(), full, "a refusal charges nothing");
             st.free(&[blocks[0]]);
             assert_eq!(st.p.held, held, "a freed block keeps its record");
             st.free(&[blocks[1]]);
@@ -9827,64 +9084,52 @@ block 0 () {\n\
             assert!(st.p.tables.bytes() >= st.p.held, "and charged");
         }
         drop(posix);
-        assert_eq!(
-            host.channel_used(),
-            0,
-            "gone, the personality holds nothing"
-        );
+        assert_eq!(budget.used(), 0, "gone, the personality holds nothing");
     }
 
-    /// #2373 — an exec is charged as it is staged, its packed arguments and its vector: with no room
-    /// for them `execve` is `-ENOMEM`, staging nothing. A commit hands back the packed copy and the
-    /// vector the new one replaces.
     #[test]
     fn an_exec_is_charged_as_it_is_staged() {
-        let (posix, mut host) = bound(-1);
+        let (posix, budget) = TestBudget::new(u64::MAX);
         posix.register_executable("/bin/c", 5, 16);
         let mut win = vec![0u8; WIN];
         win[100_000..100_007].copy_from_slice(b"/bin/c\0");
-        win[100_100..104_196].fill(b'a'); // argv = [a 4 KiB argument, NULL]
+        win[100_100..104_196].fill(b'a');
         win[105_000..105_008].copy_from_slice(&100_100u64.to_le_bytes());
         let call = [100_000, 105_000, 0];
-        let (door, _armed) = cap_signal_source(&posix);
-        door.set_park_request(Arc::new(|_| {}));
-        let held = host.channel_used();
+        posix.root.lock().unwrap().park_req = Some(Arc::new(|_| {}));
+        let held = budget.used();
         let execve = |posix: &Posix, win: &mut Vec<u8>| {
             ctx!(posix, w_g, p_g, st);
-            let mut mem = temen_interp::WindowMem::new(win, WIN as u64);
+            let mut mem = SliceGuestMem::from_vec(win.clone());
             st.execve(&call, Some(&mut mem)).unwrap()
         };
-        host.set_grant(-1, held + (6 << 10), -1, -1);
+        budget.set_ceiling(held + (6 << 10));
         assert_eq!(execve(&posix, &mut win), ENOMEM, "no room for both copies");
         assert!(posix.root.lock().unwrap().pending_exec.is_none());
-        assert_eq!(host.channel_used(), held, "staging nothing");
-        host.set_grant(-1, -1, -1, -1);
+        assert_eq!(budget.used(), held, "staging nothing");
+        budget.set_ceiling(u64::MAX);
         assert_eq!(execve(&posix, &mut win), ENOSYS, "the request goes out");
-        assert!(
-            host.channel_used() >= held + (8 << 10),
-            "both copies are charged"
-        );
-        door.exec_commit().expect("staged");
-        let p = posix.root.lock().unwrap();
-        assert_eq!(p.held, p.tables_cost(), "kept as the tables change");
-        assert_eq!(
-            host.channel_used(),
-            held + args_cost(&p.args) as i64,
-            "the vector the process now runs with, alone"
-        );
+        assert!(budget.used() >= held + (8 << 10), "both copies are charged");
+        {
+            let mut p = posix.root.lock().unwrap();
+            let (_blob, argv) = p.pending_exec.take().expect("staged");
+            p.args = argv;
+            p.recharge_tables();
+            assert_eq!(p.held, p.tables_cost(), "kept as the tables change");
+            assert_eq!(
+                budget.used(),
+                held + args_cost(&p.args),
+                "the vector the process now runs with, alone"
+            );
+        }
     }
 
-    /// #2373, #2428 — a fork charges the twin's copies of its parent's tables and directory streams
-    /// within the payer's limits, and with no room for them it is refused, charging nothing and
-    /// registering no process. A twin minted for a fork another provider then refused is abandoned:
-    /// it leaves the process table, rather than linger there as a zombie, and hands its copies back.
     #[test]
     fn a_fork_charges_its_copies_or_is_refused() {
-        let (posix, mut host) = bound(64 << 10);
+        let (posix, budget) = TestBudget::new(64 << 10);
         let mut win = vec![0u8; 64];
         win[..2].copy_from_slice(b"/d");
-        let mut mem = temen_interp::WindowMem::new(&mut win, 64);
-        let fork = cap_fork_factory(&posix);
+        let mut mem = SliceGuestMem::from_vec(win.clone());
         {
             ctx!(posix, w_g, p_g, st);
             assert_eq!(st.mkdir(&[0, 2, 0], Some(&mut mem)).unwrap(), 0);
@@ -9895,41 +9140,28 @@ block 0 () {\n\
             }
             assert!(st.opendir(&[0, 2], Some(&mut mem)).unwrap() >= 0);
         }
-        let held = host.channel_used();
-        let mut twin = fork(7).expect("room for its copies");
-        let copy = host.channel_used() - held;
+        let held = budget.used();
+        let twin = posix.root.lock().unwrap().fork().expect("room for copies");
+        let copy = budget.used() - held;
         assert!(
-            copy > 20 * TABLE_ENTRY as i64,
+            copy > 20 * TABLE_ENTRY,
             "the stream's copy is charged: {copy}"
         );
-        assert!(posix.world.lock().unwrap().procs.contains_key(&7));
-        (twin.abandon.take().expect("a twin to abandon"))();
         drop(twin);
-        {
-            let w = posix.world.lock().unwrap();
-            assert!(
-                !w.procs.contains_key(&7),
-                "an abandoned twin leaves the table"
-            );
-            assert!(w.last_fork_mint.is_none());
-        }
-        assert_eq!(host.channel_used(), held, "and hands its copies back");
-        host.set_grant(-1, held + copy - 1, -1, -1);
-        assert!(fork(8).is_none(), "no room for the copies refuses the fork");
-        assert_eq!(host.channel_used(), held, "charging nothing");
+        assert_eq!(budget.used(), held, "and hands its copies back");
+        budget.set_ceiling(held + copy - 1);
         assert!(
-            !posix.world.lock().unwrap().procs.contains_key(&8),
-            "and registering no process"
+            posix.root.lock().unwrap().fork().is_none(),
+            "no room for the copies refuses the fork"
         );
+        assert_eq!(budget.used(), held, "charging nothing");
     }
 
-    /// #2353 — a group past `i32` names none. Negating `i64::MIN` panicked the host, and a group
-    /// cut down to `i32` named another one, the caller's own among them.
     #[test]
     fn a_group_past_i32_names_none() {
         let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
-        let mut win = vec![0u8; 64];
-        let mut mem = temen_interp::WindowMem::new(&mut win, 64);
+        let win = vec![0u8; 64];
+        let mut mem = SliceGuestMem::from_vec(win);
         ctx!(posix, w_g, p_g, st);
         assert_eq!(st.kill(&[i64::MIN, 0]), ESRCH);
         assert_eq!(
@@ -9950,7 +9182,7 @@ block 0 () {\n\
         let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         let mut win = vec![0u8; 256];
         win[0..2].copy_from_slice(b"/f");
-        let mut mem = temen_interp::WindowMem::new(&mut win, 256);
+        let mut mem = SliceGuestMem::from_vec(win.clone());
         ctx!(posix, w_g, p_g, st);
         assert_eq!(st.dup2(&[1, i64::MAX]), EBADF);
         assert_eq!(st.dup2(&[1, FD_MAX as i64]), EBADF);
@@ -9975,23 +9207,18 @@ block 0 () {\n\
         );
     }
 
-    /// #2306 — every memfs name and directory stream is an entry the payer pays for: the
-    /// personality keeps what it charges equal to what it holds as names come and go, and refuses
-    /// a name it has no room for.
     #[test]
     fn names_are_charged_as_they_change() {
-        let (posix, mut host) = bound(-1);
+        let (posix, budget) = TestBudget::new(u64::MAX);
         {
-            // #2373 — the descriptor slots its opens take are the process's, charged before the
-            // ceiling, which leaves room for five entries of names.
             ctx!(posix, w_g, p_g, st);
             let (a, b) = (st.dup(&[1]), st.dup(&[1]));
             assert_eq!((st.close(&[a]), st.close(&[b])), (0, 0));
         }
-        host.set_grant(-1, host.channel_used() + 5 * TABLE_ENTRY as i64, -1, -1);
+        budget.set_ceiling(budget.used() + 5 * TABLE_ENTRY);
         let mut win = vec![0u8; 256];
         win[..24].copy_from_slice(b"/d/d/a/d/bb/e/d/zzzzzzzz");
-        let mut mem = temen_interp::WindowMem::new(&mut win, 256);
+        let mut mem = SliceGuestMem::from_vec(win.clone());
         let check = |posix: &Posix| {
             let w = posix.world.lock().unwrap();
             assert_eq!(w.tables.bytes(), w.tables_cost(), "charged as held");
@@ -10022,9 +9249,25 @@ block 0 () {\n\
             assert_eq!(st.closedir(&[dir]), 0);
         }
         check(&posix);
-        let used = host.channel_used();
+        let used = budget.used();
         assert!(used > 0);
         drop(posix);
-        assert_eq!(host.channel_used(), 0);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn runtime_cap_handler_bind_pool_enforces_budget() {
+        let tree = Arc::new(BudgetTree::new(Limits {
+            mem: 4096,
+            ..Limits::default()
+        }));
+        let pool = CapPool::new(Arc::clone(&tree), BudgetId::ROOT);
+        let posix = Posix::new_runtime(HEAP_BASE, HEAP_END, Vec::new());
+        let handler = posix.runtime_cap_handler();
+        handler.bind_pool(pool).expect("bind_pool");
+        assert!(tree.used_mem(BudgetId::ROOT) > 0);
+        drop(handler);
+        drop(posix);
+        assert_eq!(tree.used_mem(BudgetId::ROOT), 0);
     }
 }

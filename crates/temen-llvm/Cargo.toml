@@ -30,7 +30,7 @@ temen-interp = { path = "../temen-interp" }
 # (#1534) exists to make an on-ramp C guest a durable domain, so the test that proves it freezes and
 # thaws a real translated guest (`tests/durable_shadow_arena.rs`).
 temen-durable = { path = "../temen-durable" }
-temen-snapshot = { path = "../temen-snapshot" }
+temen-snapshot = { path = "../temen-snapshot", features = ["interp"] }
 # The JIT, so every translation test is also an interp↔JIT differential (the §18 oracle).
 temen-jit = { path = "../temen-jit" }
 # The partial evaluator (§20c): the end-to-end Futamura demo specializes a real LLVM-translated
@@ -38,9 +38,9 @@ temen-jit = { path = "../temen-jit" }
 temen-peval = { path = "../temen-peval" }
 # The reference host/powerbox — drives a capability-using program (`_start`) end-to-end (the Lane C
 # demo: real stdout + exit code vs native), and resolves §7 named imports to concrete capabilities.
-temen-run = { path = "../temen-run" }
+temen-run = { path = "../temen-run", features = ["legacy-host"] }
 # The POSIX personality — the `posix_cap` bridge test grants it by name and reads its captured state.
-temen-posix = { path = "../temen-posix" }
+temen-posix = { path = "../temen-posix", features = ["legacy-host"] }
 # The W5 DAP server — drives a *real* LLVM-translated module (its §6 debug info, serialized to text)
 # through the Debug Adapter Protocol end-to-end, proving the LLVM producer feeds the DAP consumer.
 temen-dap = { path = "../temen-dap" }

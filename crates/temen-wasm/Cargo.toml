@@ -20,7 +20,7 @@ temen-jit = { path = "../temen-jit" }
 # The host glue (`cap_thunk`) for the import differential tests: bridges the JIT's `cap.call` ABI to a
 # reference `Host` so a transpiled import runs on both backends. Not a normal dep — the transpiler
 # itself emits only verifier-checked IR and never links the runtime.
-temen-run = { path = "../temen-run" }
+temen-run = { path = "../temen-run", features = ["legacy-host"] }
 wat = "1"
 # `wast` parses the `.wast` directive format (modules + `assert_return`/`assert_trap`) for the
 # spec-conformance harness (`tests/spec.rs`). Only exercised when `SPEC_DIR` points at the corpus.

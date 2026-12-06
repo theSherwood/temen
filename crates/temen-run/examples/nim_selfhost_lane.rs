@@ -47,7 +47,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use temen_interp::PreparedModule;
 
 fn collect(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
     let mut stack = vec![dir.to_path_buf()];
@@ -139,7 +138,6 @@ fn command_module(path: &str, what: &str) -> temen_ir::Module {
 fn relower(
     shoggoth: &temen_ir::Module,
     posix: &temen_posix::Posix,
-    make: &Arc<dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync>,
     cache: &str,
     main: &str,
     engine: temen_run::Backend,
@@ -179,7 +177,6 @@ fn relower(
         temen_run::nim_noc_run(
             shoggoth.clone(),
             posix,
-            Arc::clone(make),
             &argv,
             &temen_run::ExecGrants::default(),
             engine,
@@ -254,11 +251,10 @@ fn run_program(
     engine: temen_run::Backend,
     jit_code: &temen_run::JitCodeCache,
 ) -> Vec<u8> {
-    let (run, make) = temen_posix::cap(0, 0, Vec::new());
+    let run = temen_posix::Posix::new_runtime(0, 0, Vec::new());
     temen_run::nim_noc_run(
         module.clone(),
         &run,
-        Arc::new(make),
         &["prog".to_string()],
         &temen_run::ExecGrants::default(),
         engine,
@@ -425,8 +421,8 @@ fn main() {
     // walk finds a bare name.
     let shoggoth = phase(&shoggoth_p, "shoggoth");
     let nimony = phase(&nimony_p, "nimony");
-    let mut commands: Vec<(PreparedModule, Vec<String>)> = vec![(
-        PreparedModule::new(command_module(&sh_ir, "/bin/sh")),
+    let mut commands: Vec<(Arc<temen_ir::Module>, Vec<String>)> = vec![(
+        Arc::new(command_module(&sh_ir, "/bin/sh")),
         vec!["/bin/sh".to_string()],
     )];
     for (name, m) in [
@@ -439,13 +435,11 @@ fn main() {
         ("temen-link", phase(&link_p, "temen-link")),
     ] {
         let paths = vec![format!("{dir}/bin/{name}"), format!("/bin/{name}")];
-        commands.push((PreparedModule::new(m), paths));
+        commands.push((Arc::new(m), paths));
     }
 
     // One personality for every process: one memfs, one fd table, one stdout.
-    let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-    let make: Arc<dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync> =
-        Arc::new(make);
+    let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
     posix.set_env("PATH", "/bin");
     posix.set_cwd(&dir);
 
@@ -481,7 +475,6 @@ fn main() {
     let outcome = temen_run::nim_noc_run(
         nimony,
         &posix,
-        Arc::clone(&make),
         &argv,
         &temen_run::ExecGrants {
             commands: &commands,
@@ -509,8 +502,8 @@ fn main() {
             String::from_utf8_lossy(&posix.stderr())
         );
         // #1665 — a command that crashed reaps as status 128; this is where its trap survives.
-        for t in temen_interp::last_twin_traps() {
-            eprintln!("--- a command crashed ---\n{t}");
+        for (pid, t) in temen_run::last_twin_traps() {
+            eprintln!("--- a command crashed (pid {pid}) ---\n{t:?}");
         }
         panic!("`nimony t` did not build {prog_name}: {outcome:?}");
     };
@@ -561,7 +554,7 @@ fn main() {
     let mut first: Option<Vec<u8>> = None;
     for (i, &e) in engines.iter().enumerate() {
         if i > 0 {
-            relower(&shoggoth, &posix, &make, &cache, &main_stem, e, &jit_code);
+            relower(&shoggoth, &posix, &cache, &main_stem, e, &jit_code);
         }
         let stdout = run_program(&module, e, &jit_code);
         eprintln!(

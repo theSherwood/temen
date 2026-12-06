@@ -44,7 +44,7 @@
 //! each form), and a pipe the guest mints itself and reads with a direct `call.cap` on its handle —
 //! the shape a nim or chibicc program's `pipe`/`read` take through the tag protocol.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use temen_run::{
     instantiate_with_imports, Backend, HostCap, Imports, Outcome, RunConfig, SharedHostProc, Value,
@@ -1049,8 +1049,7 @@ fn run(form: Form, grant: Grant, body: Body, backend: Backend, cmd: Cmd) -> Outc
         Arc::new(make);
     // #1826 — the embedder's pipe ([`Body::PipeImported`]): minted once per run by whichever of its
     // three imports binds first, each import bound to its end's op.
-    let pipe: Arc<Mutex<Option<(i32, i32)>>> = Arc::default();
-    let pipe_end = |write: bool, op: u32| HostCap::pipe_end(1, &pipe, write, op);
+    let pipe_end = |write: bool, op: u32| HostCap::pipe_end(1, write, op);
     let slot = SharedHostProc::posix(&posix, {
         let make = Arc::clone(&make);
         move || (*make)()

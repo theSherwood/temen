@@ -34,6 +34,7 @@ use super::*;
 const VERSION: u8 = 2;
 
 /// #1688 — the first byte of a fork twin's entry state, which no version takes.
+#[cfg_attr(not(feature = "legacy-host"), allow(dead_code))]
 const TWIN: u8 = 0x80;
 
 /// Why a restore refused the bytes: they are not this format, or not well formed.
@@ -42,6 +43,7 @@ pub struct StateError;
 
 /// #1688 — what a fork twin's personality entry captures: which process it is. Its process rides
 /// with the world, in the root's entry.
+#[cfg_attr(not(feature = "legacy-host"), allow(dead_code))]
 pub(crate) fn twin_marker(pid: i32) -> Vec<u8> {
     let mut b = Writer(vec![TWIN]);
     b.ileb(pid as i64);
@@ -49,6 +51,7 @@ pub(crate) fn twin_marker(pid: i32) -> Vec<u8> {
 }
 
 /// The pid a [`twin_marker`] names, or `None` for any other state.
+#[cfg_attr(not(feature = "legacy-host"), allow(dead_code))]
 pub(crate) fn twin_of(bytes: &[u8]) -> Option<i32> {
     let mut r = Reader(bytes);
     if r.u8().ok()? != TWIN {
@@ -513,7 +516,7 @@ impl ProcState {
     }
 
     /// Put this state into `p`, its environment paid for by `payer`, the world's.
-    fn apply(self, p: &mut Proc, payer: Option<NodeRef>) {
+    fn apply(self, p: &mut Proc, payer: Option<CapPool>) {
         let ProcState {
             pid,
             ppid,

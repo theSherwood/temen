@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["interp"]
+default = []
 interp = ["dep:temen-interp"]
 
 [dependencies]
@@ -20,3 +20,6 @@ temen-kernel.workspace = true
 temen-durable.workspace = true
 temen-text.workspace = true
 temen-verify.workspace = true
+# Legacy `temen-interp` snapshot integration tests still exercise the `interp` feature until
+# Stage 3c-B4 retires them. Dev-only so normal builds and `--edges normal` stay free of `temen-interp`.
+temen-snapshot = { path = ".", features = ["interp"] }

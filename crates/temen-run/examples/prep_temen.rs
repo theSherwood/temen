@@ -60,15 +60,11 @@ fn main() {
     );
 
     let t = Instant::now();
-    let compiled = temen_interp::bytecode::compile_module(
-        &module.funcs,
-        &module.types,
-        module.memory.and_then(|x| x.shadow),
-    );
+    let compiled = temen_runtime::compile_bytecode(&module);
     println!(
-        "  bytecode compile {:>8.1?}  (interpreter cold cost, once at load; ok={})",
+        "  bytecode compile {:>8.1?}  (bytecode cold cost, once at load; ok={})",
         t.elapsed(),
-        compiled.is_some()
+        compiled.is_ok()
     );
 
     if let Some(out) = output {

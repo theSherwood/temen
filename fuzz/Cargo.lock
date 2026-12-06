@@ -793,8 +793,9 @@ name = "temen"
 version = "0.0.0"
 dependencies = [
  "temen-encode",
- "temen-interp",
  "temen-ir",
+ "temen-kernel",
+ "temen-runtime",
  "temen-text",
  "temen-verify",
 ]
@@ -884,6 +885,7 @@ dependencies = [
  "page_size",
  "temen-encode",
  "temen-ir",
+ "temen-kernel",
  "temen-mask",
  "temen-mem",
  "temen-verify",
@@ -999,6 +1001,7 @@ dependencies = [
  "temen-jit",
  "temen-kernel",
  "temen-mask",
+ "temen-mem",
  "temen-opt",
  "temen-peval",
  "temen-posix",

@@ -108,19 +108,16 @@ fn main() {
         .iter()
         .map(|t| vec![format!("{dir}/bin/{t}"), format!("/bin/{t}")])
         .collect();
-    let mut commands = vec![(
-        temen_interp::PreparedModule::new(sh.clone()),
-        vec!["/bin/sh".to_string()],
-    )];
+    let mut commands = vec![(Arc::new(sh.clone()), vec!["/bin/sh".to_string()])];
     for (m, p) in modules.iter().zip(&paths) {
-        commands.push((temen_interp::PreparedModule::new(m.clone()), p.clone()));
+        commands.push((Arc::new(m.clone()), p.clone()));
     }
 
     let tree_files = temen_run::nim_tree_files(Path::new(tree), &dir);
     let libc = read(&tools.join("libc.temeno"));
     let libc = ("/lib/temen/libc.temeno", libc.as_slice());
 
-    let (posix, make) = temen_posix::cap(0, 0, Vec::new());
+    let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
     posix.set_env("PATH", "/bin");
     posix.set_cwd(&dir);
     for path in [
@@ -144,7 +141,6 @@ fn main() {
     let outcome = temen_run::nim_noc_run(
         modules[0].clone(),
         &posix,
-        Arc::new(make),
         &argv,
         &temen_run::ExecGrants {
             commands: &commands,

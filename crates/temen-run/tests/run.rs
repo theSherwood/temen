@@ -1043,11 +1043,10 @@ fn a_threaded_program_given_an_argv_runs_on_the_bytecode_engine() {
            }\n\
          }\n",
     );
-    let (posix, make) = temen_posix::cap(0, 0, Vec::new());
+    let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
     let run = temen_run::nim_noc_run(
         m,
         &posix,
-        std::sync::Arc::new(make),
         &["prog".to_string()],
         &temen_run::ExecGrants::default(),
         temen_run::Backend::Bytecode,

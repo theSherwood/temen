@@ -1054,12 +1054,11 @@ block 0 () {
     .expect("parse nim");
     let nim_cache = temen_run::JitCodeCache::default();
     for backend in [Backend::Bytecode, Backend::Jit] {
-        let (posix, make) = temen_posix::cap(0, 0, Vec::new());
+        let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
         let cut_before = runtime_cutover_count();
         let out = temen_run::nim_noc_run(
             m_nim.clone(),
             &posix,
-            Arc::new(make),
             &["prog".to_string()],
             &temen_run::ExecGrants::default(),
             backend,
@@ -1132,12 +1131,11 @@ block 2 (cpid: i64) {
     .expect("parse fork module");
     let fork_cache = temen_run::JitCodeCache::default();
     for backend in [Backend::Bytecode, Backend::Jit] {
-        let (posix, make) = temen_posix::cap(0, 0, Vec::new());
+        let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
         let cut_before = runtime_cutover_count();
         let out = temen_run::nim_noc_run(
             m_fork.clone(),
             &posix,
-            Arc::new(make),
             &["prog".to_string()],
             &temen_run::ExecGrants::default(),
             backend,

@@ -71,20 +71,7 @@ impl<T> RwLockUnpoisoned<T> for RwLock<T> {
     }
 }
 
-/// A runtime value. Mirrors `ValType`.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Value {
-    I32(i32),
-    I64(i64),
-    F32(f32),
-    F64(f64),
-    /// A `v128` SIMD vector (§17/D58): 16 raw little-endian bytes. Lane interpretation is
-    /// per-op, never per-value — so the value carries only the bytes.
-    V128([u8; 16]),
-    /// An opaque 64-bit `ref` (GC.md §6 forward-compat reservation). Operationally identical to
-    /// `I64` — a distinct variant only so type confusion is compile-caught; it carries raw bits.
-    Ref(u64),
-}
+pub use temen_ir::Value;
 
 /// A raw value **slot** — the interpreter's in-frame storage for one live SSA value, replacing
 /// the 24-byte tagged [`Value`] on the hot path. A scalar lives in `lo` as its bit pattern in the
@@ -4681,17 +4668,7 @@ fn access_of(inst: &Inst, vals: &[Reg], mem: &Option<Mem>) -> MemAccess {
 /// instrumentation pass (`temen-opt`; `temen-run` re-exports this type for its hook API) and the
 /// debug-session **access sink** ([`bytecode::AccessSinkFn`]) — a differential pins the two
 /// streams equal on the same program.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MemEvent {
-    Load { addr: u64, width: u32 },
-    Store { addr: u64, width: u32 },
-    AtomicLoad { addr: u64, width: u32 },
-    AtomicStore { addr: u64, width: u32 },
-    AtomicRmw { addr: u64, width: u32 },
-    AtomicCmpxchg { addr: u64, width: u32 },
-    Copy { dst: u64, src: u64, len: u64 },
-    Fill { dst: u64, len: u64 },
-}
+pub use temen_ir::MemEvent;
 
 /// The [`MemEvent`] the op at hand would report, from the live SSA values — the sink-side
 /// counterpart of the W3 pass's per-op events: **raw pre-confinement addresses**, identical
@@ -22258,113 +22235,15 @@ const RESERVED: usize = BUDGET_DIMS;
 
 /// #2268 — the mappings the host keeps for itself out of the OS limit: its libraries, heap and
 /// threads, and its embedder's.
-const MAPS_HOST_RESERVE: u64 = 8192;
-
 pub use temen_ir::{window_runs_bound, WINDOW_RUNS};
-
-/// #2268 — what a live vCPU holds of the host's mappings: its thread's stack and guard page, and the
-/// alternate signal stack and guard page every Rust thread is given.
-pub const MAPS_PER_VCPU: u64 = 4;
-
-/// #2268 — what a domain holds of the host's mappings besides its window's runs past
-/// [`WINDOW_RUNS`]: those three, its code (the JIT's arena: its reservation, and its executable,
-/// read-only and writable runs) and its offload pool's [`OFFLOAD_POOL_THREADS`] threads, which its
-/// first blocking `submit` starts. Every engine charges it alike, with the domain's window.
-pub const MAPS_PER_DOMAIN: u64 = WINDOW_RUNS + 5 + OFFLOAD_POOL_THREADS as u64 * MAPS_PER_VCPU;
-
-/// #2268 — Linux's default `vm.max_map_count`, for a host that cannot read its own.
-const MAPS_LINUX_DEFAULT: u64 = 65530;
-
-/// #2268 — how many OS mappings the guests of this process may cause between them: Linux's (and so
-/// Android's) per-process `vm.max_map_count` less what the host keeps for itself
-/// ([`MAPS_HOST_RESERVE`]). One mapping past the OS limit fails an `mmap` or `mprotect` anywhere in
-/// the process, the host's own allocations included, which aborts it; so every `maps` charge, on
-/// every engine and in every run, is held against this as well as its own chain, and refused past it
-/// as past a ceiling, even one no grant refuses (a run's activation, [`Fits::Pool`]). A charge
-/// forced past every limit ([`Fits::Forced`]: a use that exists already, accounted again) counts
-/// here too, unrefused. Other hosts have no such limit: unbounded.
-pub fn maps_pool() -> u64 {
-    static POOL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *POOL.get_or_init(|| {
-        if cfg!(any(target_os = "linux", target_os = "android")) {
-            std::fs::read_to_string("/proc/sys/vm/max_map_count")
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(MAPS_LINUX_DEFAULT)
-                .saturating_sub(MAPS_HOST_RESERVE)
-        } else {
-            u64::MAX
-        }
-    })
-}
+pub use temen_kernel::{maps_pool, Pool, MAPS_IN_USE, MAPS_PER_DOMAIN, MAPS_PER_VCPU};
 
 /// #2305, #2517 — how much address space the windows of this process's guests may reserve between
 /// them, and (#2306) the host's mappings of their regions: half of what the host gives a process
 /// ([`temen_mem::user_address_bits`]; 47 bits where it cannot be read), so the host's own mappings
-/// keep the other half. That is 64 TiB on a 47-bit host and 256 GiB on a 39-bit phone. Every window
-/// reserves its whole mask domain up front ([`default_reserved_log2`]), so 512 windows of the default
-/// 128 GiB fill a 47-bit host's pool, and two fill a phone's. Past what the OS can give, a window
-/// could only be refused where it is built, which differs by engine (the interpreter falls back to
-/// a heap-backed window, the JIT cannot); so every domain's window is held against this at its
-/// admission ([`RESERVED`]), on every engine alike, and refused there as the pool of mappings
-/// refuses ([`maps_pool`]). A host without a 64-bit address space has no such pool: unbounded.
+/// keep the other half.
 pub fn reserved_pool() -> u64 {
     temen_mem::va_pool::limit()
-}
-
-/// #2268, #2305 — what every run in this process holds between them of a resource the process has a
-/// fixed amount of: its OS mappings ([`maps_pool`]), its address space ([`reserved_pool`]), or
-/// (#2306, `temen-run`'s) its file descriptors.
-#[derive(Debug, Default)]
-pub struct Pool(AtomicU64);
-
-/// #2268 — what every run holds of [`maps_pool`].
-static MAPS_IN_USE: Pool = Pool::new();
-
-impl Pool {
-    /// A pool nothing holds any of yet.
-    pub const fn new() -> Pool {
-        Pool(AtomicU64::new(0))
-    }
-
-    /// Take `n` for a charge: `false`, taking nothing, when that would hold more than `size`
-    /// (`check`). A [`Fits::Forced`] charge takes it regardless.
-    pub fn take(&self, n: u64, size: u64, check: bool) -> bool {
-        n == 0
-            || self.update(|used| {
-                let now = used.saturating_add(n);
-                (!check || now <= size).then_some(now)
-            })
-    }
-
-    /// Hand `n` back.
-    pub fn give(&self, n: u64) {
-        self.update(|used| Some(used.saturating_sub(n)));
-    }
-
-    /// What a run's tree holds of this goes from `was` to `now`: a restore putting a tree back.
-    fn settle(&self, was: u64, now: u64) {
-        self.update(|used| Some(used.saturating_add(now).saturating_sub(was)));
-    }
-
-    /// Make what is held what `f` makes of it, atomically: `false`, with nothing changed, when `f`
-    /// refuses. A compare-exchange loop, as `fetch_update` is deprecated on current nightly and
-    /// `try_update` is newer than the crate's minimum Rust.
-    fn update(&self, f: impl Fn(u64) -> Option<u64>) -> bool {
-        let mut used = self.0.load(Ordering::Acquire);
-        loop {
-            let Some(now) = f(used) else {
-                return false;
-            };
-            match self
-                .0
-                .compare_exchange_weak(used, now, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return true,
-                Err(seen) => used = seen,
-            }
-        }
-    }
 }
 
 /// #2268 — the limits a charge to the budget tree must fit.

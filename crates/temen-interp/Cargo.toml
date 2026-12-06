@@ -18,6 +18,7 @@ thaw-backstop-tests = []
 
 [dependencies]
 temen-ir.workspace = true
+temen-kernel.workspace = true
 temen-encode.workspace = true
 temen-mask.workspace = true
 # The shared guest-memory substrate (§12/§13): a demand-zeroed, raw-addressable region with real
