@@ -546,7 +546,7 @@ pub struct Runtime {
     /// `has_in_flight_offloads()` (including ABA on `carrier_state`).
     pub(crate) carrier_wake_seq: Arc<AtomicU64>,
     pub(crate) has_deadline: AtomicBool,
-    process_threads: Mutex<Vec<crate::parallel::CarrierJoinHandle>>,
+    process_threads: Mutex<Vec<(Option<DomainId>, crate::parallel::CarrierJoinHandle)>>,
 }
 
 #[derive(Default)]
@@ -1007,11 +1007,43 @@ impl Runtime {
         }
     }
 
+    fn push_domain_thread_inner(
+        &self,
+        dom: Option<DomainId>,
+        jh: crate::parallel::CarrierJoinHandle,
+    ) {
+        let finished: Vec<_> = {
+            let mut g = self
+                .process_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut done = Vec::new();
+            let mut i = 0;
+            while i < g.len() {
+                if g[i].1.is_finished() {
+                    done.push(g.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            g.push((dom, jh));
+            done
+        };
+        for h in finished {
+            h.join();
+        }
+    }
+
     pub(crate) fn push_process_thread(&self, jh: crate::parallel::CarrierJoinHandle) {
-        self.process_threads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(jh);
+        self.push_domain_thread_inner(None, jh);
+    }
+
+    pub(crate) fn push_child_domain_thread(
+        &self,
+        dom: DomainId,
+        jh: crate::parallel::CarrierJoinHandle,
+    ) {
+        self.push_domain_thread_inner(Some(dom), jh);
     }
 
     /// Spawn a parallel carrier thread through [`ParallelPlatform`] if installed, otherwise via
@@ -1163,6 +1195,31 @@ impl Runtime {
         all_done
     }
 
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn join_domain_thread(&self, dom: DomainId) -> bool {
+        let matched: Vec<_> = {
+            let mut g = self
+                .process_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < g.len() {
+                if g[i].0 == Some(dom) {
+                    out.push(g.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        };
+        let any = !matched.is_empty();
+        for h in matched {
+            h.join();
+        }
+        any
+    }
+
     pub(crate) fn join_process_threads(&self) {
         loop {
             let handles: Vec<_> = {
@@ -1177,7 +1234,7 @@ impl Runtime {
                 map.values().filter_map(Weak::upgrade).collect()
             };
             let mut joined_any = !handles.is_empty();
-            for h in handles {
+            for (_, h) in handles {
                 h.join();
             }
             for w in worlds {
@@ -4961,7 +5018,7 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
             let child_h = *args.first().unwrap_or(&0) as i32;
             match world.lookup_child_domain(child_h) {
                 Ok(child_world) => {
-                    child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+                    child_world.kill_domain_tree(ContextExit::Trapped(Trap::ThreadFault));
                     CapOutcome::Ready(vec![0])
                 }
                 Err(outcome) => outcome,

@@ -2700,9 +2700,13 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
         match &engine {
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(_) => {
+                // A detached thawed thread no longer occupies a slot in `world.threads` (another
+                // thread may have reused `t.slot` at a higher generation); pass `u16::MAX` as the
+                // completion slot so `finish_thread` never touches an unrelated occupant while
+                // `LiveDurableThread::thread_slot` still carries `t.slot` for re-freeze harvest.
                 pending_thread_launches.push((
                     tctx,
-                    tslot,
+                    if t.joinable { tslot } else { u16::MAX },
                     t.entry_func,
                     t.arg0,
                     t.arg1,
@@ -2812,6 +2816,7 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
                 ch_args.resize(arity, 0);
             }
             let carrier_guard = world.enter_spawned_carrier();
+            let child_id = child_world.domain.id;
             let ch = Arc::clone(&child_world);
             let jh = std::thread::spawn(move || {
                 let _carrier = carrier_guard;
@@ -2831,10 +2836,8 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
                 }
             });
             world
-                .os_threads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(crate::parallel::CarrierJoinHandle::Os(jh));
+                .runtime
+                .push_child_domain_thread(child_id, crate::parallel::CarrierJoinHandle::Os(jh));
         }
     }
 
@@ -3341,10 +3344,24 @@ impl DomainWorld {
 
     /// Domain-wide teardown (Invariant 6): record terminal exit, revoke domain waiters, close the
     /// live-callee `ServeQueue` (`-EPIPE`), release pager binding, retire pipes/offers/child
-    /// shared regions, kill non-detached children, refund this domain's memory & root task charges
-    /// once, and **then** notify any parent `join` so a joining parent immediately observes
-    /// refunded budgets (`#3223`).
+    /// shared regions, refund this domain's memory & root task charges once, and **then** notify
+    /// any parent `join` so a joining parent immediately observes refunded budgets (`#3223`).
+    ///
+    /// Matches `temen-interp` (`#1956`, `#2074`): root completion ends the whole run (killing all
+    /// `owned_children`), whereas a non-root §14 child finishing on its own lets its unjoined §14
+    /// grandchildren outlive it under their enclosing budgets and D66 lanes until explicitly killed
+    /// ([`Self::kill_domain_tree`]) or torn down at root exit.
     pub(crate) fn finish_domain(&self, exit: ContextExit) {
+        self.finish_domain_inner(exit, self.domain.id == temen_kernel::DomainId(0));
+    }
+
+    /// Explicit `Instantiator.kill` (op 12) teardown: end this domain and recursively kill every
+    /// non-detached child domain under it (`#2074`).
+    pub(crate) fn kill_domain_tree(&self, exit: ContextExit) {
+        self.finish_domain_inner(exit, true);
+    }
+
+    fn finish_domain_inner(&self, exit: ContextExit, kill_children: bool) {
         self.ctl.end(exit);
         self.budgets.notify_lane_waiters();
         if let Some(ref held) = self.held {
@@ -3444,8 +3461,10 @@ impl DomainWorld {
             }
         }
         drop(_retired_caps);
-        for child in owned {
-            child.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
+        if kill_children {
+            for child in owned {
+                child.kill_domain_tree(ContextExit::Trapped(Trap::ThreadFault));
+            }
         }
         if !self.cleaned.swap(true, Ordering::AcqRel) {
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -3686,7 +3705,7 @@ impl DomainWorld {
             let waitable = {
                 let mut tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ChildSlot::Thread(rec)) = tbl.table.get_mut(slot as usize) {
-                    if rec.ctx.is_none() || rec.ctx == Some(ctx) {
+                    if rec.exit.is_none() && (rec.ctx.is_none() || rec.ctx == Some(ctx)) {
                         rec.unwound = true;
                         Some(rec.waitable)
                     } else {
@@ -3711,7 +3730,7 @@ impl DomainWorld {
         let waitable = {
             let mut tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ChildSlot::Thread(rec)) = tbl.table.get_mut(slot as usize) {
-                if rec.ctx.is_none() || rec.ctx == Some(ctx) {
+                if rec.exit.is_none() && (rec.ctx.is_none() || rec.ctx == Some(ctx)) {
                     rec.exit = Some(exit.clone());
                     Some(rec.waitable)
                 } else {
@@ -3880,6 +3899,9 @@ impl DomainWorld {
                 }
             }
             for ch in children {
+                if self.runtime.join_domain_thread(ch.domain.id) {
+                    progressed = true;
+                }
                 if ch.join_all_subtree_os_threads_once() {
                     progressed = true;
                 }
@@ -3906,6 +3928,9 @@ impl DomainWorld {
             }
         }
         for ch in children {
+            if self.runtime.join_domain_thread(ch.domain.id) {
+                progressed = true;
+            }
             if ch.join_all_subtree_os_threads_once() {
                 progressed = true;
             }
@@ -7754,6 +7779,7 @@ pub(crate) fn spawn_child_domain(
                 }
                 RunMode::Parallel => {
                     let carrier_guard = parent.enter_spawned_carrier();
+                    let child_id = child.domain.id;
                     let child_for_err = Arc::clone(&child);
                     let win_id = child.foreign_window_id();
                     match parent.runtime.spawn_carrier(win_id, move || {
@@ -7792,24 +7818,7 @@ pub(crate) fn spawn_child_domain(
                         }
                     }) {
                         Ok(jh) => {
-                            let finished: Vec<_> = {
-                                let mut g =
-                                    parent.os_threads.lock().unwrap_or_else(|e| e.into_inner());
-                                let mut done = Vec::new();
-                                let mut i = 0;
-                                while i < g.len() {
-                                    if g[i].is_finished() {
-                                        done.push(g.swap_remove(i));
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                                g.push(jh);
-                                done
-                            };
-                            for h in finished {
-                                h.join();
-                            }
+                            parent.runtime.push_child_domain_thread(child_id, jh);
                         }
                         Err(()) => {
                             child_for_err
@@ -7822,6 +7831,7 @@ pub(crate) fn spawn_child_domain(
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         Engine::Cranelift(_) => {
             let carrier_guard = parent.enter_spawned_carrier();
+            let child_id = child.domain.id;
             let jh = std::thread::spawn(move || {
                 let _carrier = carrier_guard;
                 let exit = crate::cranelift::run_cranelift_session_call(
@@ -7844,23 +7854,9 @@ pub(crate) fn spawn_child_domain(
                     child.clear_fibers();
                 }
             });
-            let finished: Vec<_> = {
-                let mut g = parent.os_threads.lock().unwrap_or_else(|e| e.into_inner());
-                let mut done = Vec::new();
-                let mut i = 0;
-                while i < g.len() {
-                    if g[i].is_finished() {
-                        done.push(g.swap_remove(i));
-                    } else {
-                        i += 1;
-                    }
-                }
-                g.push(crate::parallel::CarrierJoinHandle::Os(jh));
-                done
-            };
-            for h in finished {
-                h.join();
-            }
+            parent
+                .runtime
+                .push_child_domain_thread(child_id, crate::parallel::CarrierJoinHandle::Os(jh));
         }
     }
 }
@@ -10788,6 +10784,96 @@ mod tests {
             world.lookup_thread_join(handle),
             ThreadJoinLookup::Spent
         ));
+    }
+
+    #[test]
+    fn detached_thread_finish_never_overwrites_restored_completed_slot() {
+        let m = temen_text::parse_module(
+            "memory 16\nfunc () -> (i64) {\nblock 0 () {\n  v0 = i64.const 0\n  return v0\n}\n}\n",
+        )
+        .unwrap();
+        let eng = compile_bytecode(&m).unwrap();
+        let world = DomainWorld::new(eng, RunConfig::default()).unwrap();
+
+        // Slot 0 was reused at gen 2 by joinable thread A, which completed before freeze and was
+        // restored with `rec.ctx == None` and `rec.exit == Some(Returned([107]))`.
+        world.threads.lock().unwrap().restore_completed_thread(
+            0,
+            2,
+            WaitableId(10),
+            ContextExit::Returned(vec![107]),
+            2,
+        );
+        let handle = temen_ir::handles::pack(0, 2);
+
+        // Detached thread B (which originally held slot 0 gen 1) finishes on thaw and reports exit
+        // `52`: even if passed slot 0, `finish_thread` must NEVER overwrite an already-completed
+        // slot whose `rec.ctx` is `None`.
+        let detached_ctx = world.domain.register_context(ContextKind::Thread, None);
+        world.finish_thread(detached_ctx, 0, ContextExit::Returned(vec![52]));
+
+        assert!(matches!(
+            world.lookup_thread_join(handle),
+            ThreadJoinLookup::FinishedThread(ContextExit::Returned(ref v)) if v == &[107]
+        ));
+    }
+
+    #[test]
+    fn non_root_child_finish_preserves_grandchild_while_kill_tree_kills_it() {
+        let m = temen_text::parse_module(
+            "memory 16\nfunc () -> (i64) {\nblock 0 () {\n  v0 = i64.const 0\n  return v0\n}\n}\n",
+        )
+        .unwrap();
+        let eng = compile_bytecode(&m).unwrap();
+        let root = DomainWorld::new(eng.clone(), RunConfig::default()).unwrap();
+        let make_child = |parent: &Arc<DomainWorld>| -> Arc<DomainWorld> {
+            let child = DomainWorld::new_in_runtime_full(
+                Arc::clone(&parent.runtime),
+                eng.clone(),
+                parent.domain.budget,
+                None,
+                parent.fuel_chunk,
+                parent.quantum,
+                parent.reserved_size_log2,
+                None,
+                None,
+                Arc::clone(parent.domain.hooks()),
+                Arc::clone(&parent.caps),
+                Vec::new(),
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+            parent
+                .powerbox
+                .lock()
+                .unwrap()
+                .owned_children
+                .push(Arc::clone(&child));
+            child
+        };
+
+        // 1. A non-root §14 child finishing normally does NOT kill its unjoined grandchild (#1956).
+        let child = make_child(&root);
+        let grandchild = make_child(&child);
+        child.finish_domain(ContextExit::Returned(vec![7]));
+        assert!(
+            grandchild.domain.terminal_exit().is_none(),
+            "grandchild must outlive its parent's normal return"
+        );
+
+        // 2. Explicit `Instantiator.kill` (`kill_domain_tree`) recursively kills owned descendants (#2074).
+        let doomed_child = make_child(&root);
+        let doomed_grandchild = make_child(&doomed_child);
+        doomed_child.kill_domain_tree(ContextExit::Trapped(Trap::ThreadFault));
+        assert!(
+            matches!(
+                doomed_grandchild.domain.terminal_exit(),
+                Some(ContextExit::Trapped(Trap::ThreadFault))
+            ),
+            "kill_domain_tree must recursively kill owned descendants"
+        );
     }
 
     #[test]
