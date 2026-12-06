@@ -211,6 +211,12 @@ pub trait GuestMem: Send + Sync {
 
     /// Record the domain's declared durable `ShadowArena` so page ops fence it per Invariant 16.
     fn set_shadow_arena(&self, _shadow: Option<temen_ir::durable_abi::ShadowArena>) {}
+
+    /// Capture the low `len` bytes of guest memory for post-run inspection, including bytes
+    /// preserved underneath `protect(PageProt::None)` pages (unmapped pages read as zero).
+    fn snapshot_prefix(&self, _len: usize) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Process-wide internal host caps outside the guest-visible 3-dimension `BudgetTree` (`#3187` §7).

@@ -25,7 +25,7 @@ use temen_verify::verify_module;
 /// Compile `src`, arm the kill-path on `temen-runtime`, and let a watchdog request the kill after
 /// `delay_ms`. Returns the outcome — which must be `Trapped(OutOfFuel)` once *every* vCPU (the
 /// root + its spawned siblings) has unwound.
-fn run_killed(src: &str, delay_ms: u64) -> Vec<JitOutcome> {
+fn run_killed(src: &str, delay_ms: u64) -> JitOutcome {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
     let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<temen_run::DomainControl>();
@@ -55,7 +55,7 @@ fn run_killed(src: &str, delay_ms: u64) -> Vec<JitOutcome> {
     )
     .expect("jit compiles");
     watchdog.join().unwrap();
-    vec![outcome]
+    outcome
 }
 
 /// The root vCPU spawns a sibling that **spins**, then spins itself: both poll the shared baked
@@ -87,7 +87,7 @@ block 1 (v2: i64) {
 ";
     assert_eq!(
         run_killed(src, 100),
-        vec![JitOutcome::Trapped(TrapKind::OutOfFuel); 2],
+        JitOutcome::Trapped(TrapKind::OutOfFuel),
         "a multithreaded spinning domain must be killed whole"
     );
 }
@@ -128,7 +128,7 @@ block 1 (v6: i64) {
 ";
     assert_eq!(
         run_killed(src, 100),
-        vec![JitOutcome::Trapped(TrapKind::OutOfFuel); 2],
+        JitOutcome::Trapped(TrapKind::OutOfFuel),
         "a sibling parked in an infinite futex wait must be woken and killed"
     );
 }
@@ -159,7 +159,7 @@ block 1 (v5: i64) {
     let started = std::time::Instant::now();
     assert_eq!(
         run_killed(src, 300),
-        vec![JitOutcome::Trapped(TrapKind::OutOfFuel); 2],
+        JitOutcome::Trapped(TrapKind::OutOfFuel),
         "the kill ends the run"
     );
     let took = started.elapsed();

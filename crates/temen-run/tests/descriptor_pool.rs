@@ -47,18 +47,17 @@ fn mint(jit: bool) -> i64 {
     host.set_region_factory(temen_run::new_shared_region);
     let a = host.grant_address_space(0, 1 << 16);
     if jit {
-        let (jo, _) =
-            temen_run::jit_cap_run(
-                &m,
-                0,
-                &[a as i64],
-                &temen_interp::MemLayout::image(Vec::new()),
-                24,
-                0,
-                &mut host,
-                None,
-            )
-            .expect("jit run");
+        let (jo, _) = temen_run::jit_cap_run(
+            &m,
+            0,
+            &[a as i64],
+            &temen_interp::MemLayout::image(Vec::new()),
+            24,
+            0,
+            &mut host,
+            None,
+        )
+        .expect("jit run");
         match jo {
             JitOutcome::Returned(v) => v[0],
             o => panic!("the JIT ends abnormally: {o:?}"),

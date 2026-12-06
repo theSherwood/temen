@@ -36,7 +36,9 @@ pub use temen_ir::thaw::{FrozenFiber, FrozenVCpu};
 pub use validate::x86::mutants::Report as ValidatorMutants;
 
 use cranelift_codegen::ir::condcodes::FloatCC;
-use cranelift_codegen::ir::types::{F32, F32X4, F64, F64X2, I16, I16X8, I32, I32X4, I64, I64X2, I8, I8X16};
+use cranelift_codegen::ir::types::{
+    F32, F32X4, F64, F64X2, I16, I16X8, I32, I32X4, I64, I64X2, I8, I8X16,
+};
 use cranelift_codegen::ir::{Endianness, InstBuilder, MemFlags, Type, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilder;
@@ -729,21 +731,35 @@ pub fn validator_mutants(m: &IrModule) -> Result<ValidatorMutants, JitError> {
 #[cfg(not(loom))]
 mod leaf {
     use super::*;
-    use temen_ir::FuncIdx;
     use crate::kernel_engine::{
         compile_kernel_module_opts, BoundMode, BridgeCapOutcome, CompiledKernelModule,
         KernelBridge, KernelCompileError, KernelFiber, KernelFiberStep, KernelInitialData,
         KernelMemory,
     };
     use std::sync::{OnceLock, Weak};
+    use temen_ir::FuncIdx;
     use temen_kernel::{FuelCell, Trap};
 
     const MAX_LEAF_FIBERS: usize = 16_384;
+    const LEAF_FIBER_GEN_SHIFT: u32 = 24;
+    const LEAF_FIBER_SLOT_MASK: u64 = (1u64 << LEAF_FIBER_GEN_SHIFT) - 1;
+    const LEAF_FIBER_GEN_MASK: u64 = 0xffff_ffff;
 
     enum LeafFiberSlot {
-        Ready(KernelFiber),
+        Ready(Option<KernelFiber>),
         Running,
         Finished,
+    }
+
+    struct LeafFiberEntry {
+        gen: u64,
+        state: LeafFiberSlot,
+    }
+
+    #[derive(Default)]
+    struct LeafFiberTable {
+        entries: Vec<LeafFiberEntry>,
+        free_slots: Vec<usize>,
     }
 
     /// Minimal single-threaded [`KernelBridge`] for leaf compute tests and benchmarks (empty
@@ -753,7 +769,7 @@ mod leaf {
         mem: Option<Arc<KernelMemory>>,
         poll: Arc<AtomicU64>,
         self_ref: OnceLock<Weak<LeafBridge>>,
-        fibers: Mutex<Vec<LeafFiberSlot>>,
+        fibers: Mutex<LeafFiberTable>,
         trap_bt: Mutex<Vec<JitFrameLoc>>,
         trap_fiber: Mutex<Option<i64>>,
     }
@@ -765,7 +781,7 @@ mod leaf {
                 mem: None,
                 poll: Arc::new(AtomicU64::new(0)),
                 self_ref: OnceLock::new(),
-                fibers: Mutex::new(Vec::new()),
+                fibers: Mutex::new(LeafFiberTable::default()),
                 trap_bt: Mutex::new(Vec::new()),
                 trap_fiber: Mutex::new(None),
             }
@@ -783,7 +799,7 @@ mod leaf {
                 mem: Some(mem),
                 poll,
                 self_ref: OnceLock::new(),
-                fibers: Mutex::new(Vec::new()),
+                fibers: Mutex::new(LeafFiberTable::default()),
                 trap_bt: Mutex::new(Vec::new()),
                 trap_fiber: Mutex::new(None),
             });
@@ -811,8 +827,8 @@ mod leaf {
             }
             let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::new();
-            for (idx, slot) in fibers.iter().enumerate() {
-                if let LeafFiberSlot::Ready(kf) = slot {
+            for (idx, entry) in fibers.entries.iter().enumerate() {
+                if let LeafFiberSlot::Ready(Some(kf)) = &entry.state {
                     if let Some(stack) = kf.parked_stack_slice() {
                         let mut frames: Vec<JitFrameLoc> = Vec::new();
                         for w in stack.chunks_exact(8) {
@@ -824,7 +840,10 @@ mod leaf {
                             }
                         }
                         if !frames.is_empty() {
-                            out.push((idx as i64, frames));
+                            let handle = (((entry.gen & LEAF_FIBER_GEN_MASK)
+                                << LEAF_FIBER_GEN_SHIFT)
+                                | (idx as u64)) as i64;
+                            out.push((handle, frames));
                         }
                     }
                 }
@@ -900,6 +919,7 @@ mod leaf {
             _func_idx: u32,
             _arg0: i64,
             _arg1: i64,
+            _fuel: &mut FuelCell,
         ) -> Result<i32, Trap> {
             Err(Trap::ThreadFault)
         }
@@ -918,22 +938,34 @@ mod leaf {
             let Some(bridge) = weak.upgrade() else {
                 return Err(Trap::FiberFault);
             };
-            let mut fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-            if fibers.len() >= MAX_LEAF_FIBERS {
-                return Err(Trap::FiberFault);
-            }
-            let handle = fibers.len() as i64;
+            let slot_idx = ((func_idx as u64) & compiled.fn_table_mask) as u32;
             let kfiber = KernelFiber::try_new(
                 Arc::clone(compiled),
-                func_idx,
+                slot_idx,
                 arg0,
                 Arc::clone(mem),
                 &self.poll,
                 0,
                 bridge,
-            )?;
-            fibers.push(LeafFiberSlot::Ready(kfiber));
-            Ok(handle)
+            )
+            .ok();
+            let mut fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
+            let (idx, gen) = if let Some(idx) = fibers.free_slots.pop() {
+                let entry = &mut fibers.entries[idx];
+                entry.state = LeafFiberSlot::Ready(kfiber);
+                (idx, entry.gen)
+            } else {
+                if fibers.entries.len() >= MAX_LEAF_FIBERS {
+                    return Err(Trap::FiberFault);
+                }
+                let idx = fibers.entries.len();
+                fibers.entries.push(LeafFiberEntry {
+                    gen: 0,
+                    state: LeafFiberSlot::Ready(kfiber),
+                });
+                (idx, 0)
+            };
+            Ok((((gen & LEAF_FIBER_GEN_MASK) << LEAF_FIBER_GEN_SHIFT) | (idx as u64)) as i64)
         }
 
         fn fiber_resume(
@@ -944,46 +976,75 @@ mod leaf {
             fuel: &mut FuelCell,
             carrier_tls: &mut i64,
         ) -> Result<(i32, i64), Trap> {
-            if handle < 0 {
-                return Err(Trap::FiberFault);
-            }
-            let idx = handle as usize;
+            let raw = handle as u64;
+            let idx = (raw & LEAF_FIBER_SLOT_MASK) as usize;
+            let req_gen = (raw >> LEAF_FIBER_GEN_SHIFT) & LEAF_FIBER_GEN_MASK;
             let kfiber = {
                 let mut fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(slot) = fibers.get_mut(idx) else {
+                let Some(entry) = fibers.entries.get_mut(idx) else {
                     return Err(Trap::FiberFault);
                 };
-                match std::mem::replace(slot, LeafFiberSlot::Running) {
-                    LeafFiberSlot::Ready(f) => f,
+                let cur_gen = entry.gen & LEAF_FIBER_GEN_MASK;
+                if req_gen != cur_gen {
+                    if req_gen < entry.gen {
+                        return Ok((temen_kernel::ERRNO_EBADF, 0));
+                    }
+                    return Err(Trap::FiberFault);
+                }
+                match std::mem::replace(&mut entry.state, LeafFiberSlot::Running) {
+                    LeafFiberSlot::Ready(Some(f)) => f,
+                    LeafFiberSlot::Ready(None) => {
+                        entry.state = LeafFiberSlot::Finished;
+                        entry.gen += 1;
+                        fibers.free_slots.push(idx);
+                        return Err(Trap::FiberFault);
+                    }
                     other => {
-                        *slot = other;
+                        entry.state = other;
                         return Err(Trap::FiberFault);
                     }
                 }
             };
             let (maybe_fiber, step) = kfiber.resume_owned(val, fuel, carrier_tls);
             let mut fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
+            let LeafFiberTable {
+                entries,
+                free_slots,
+            } = &mut *fibers;
+            let entry = &mut entries[idx];
             match step {
                 KernelFiberStep::Suspended(v) => {
-                    fibers[idx] = match maybe_fiber {
-                        Some(f) => LeafFiberSlot::Ready(f),
-                        None => LeafFiberSlot::Finished,
+                    entry.state = match maybe_fiber {
+                        Some(f) => LeafFiberSlot::Ready(Some(f)),
+                        None => {
+                            entry.gen += 1;
+                            free_slots.push(idx);
+                            LeafFiberSlot::Finished
+                        }
                     };
                     Ok((0, v))
                 }
                 KernelFiberStep::Complete(v) => {
-                    fibers[idx] = LeafFiberSlot::Finished;
+                    entry.state = LeafFiberSlot::Finished;
+                    entry.gen += 1;
+                    free_slots.push(idx);
                     Ok((1, v))
                 }
                 KernelFiberStep::Parked => {
-                    fibers[idx] = match maybe_fiber {
-                        Some(f) => LeafFiberSlot::Ready(f),
-                        None => LeafFiberSlot::Finished,
+                    entry.state = match maybe_fiber {
+                        Some(f) => LeafFiberSlot::Ready(Some(f)),
+                        None => {
+                            entry.gen += 1;
+                            free_slots.push(idx);
+                            LeafFiberSlot::Finished
+                        }
                     };
                     Ok((3, 0))
                 }
                 KernelFiberStep::Trapped(t) => {
-                    fibers[idx] = LeafFiberSlot::Finished;
+                    entry.state = LeafFiberSlot::Finished;
+                    entry.gen += 1;
+                    free_slots.push(idx);
                     let mut tf = self.trap_fiber.lock().unwrap_or_else(|e| e.into_inner());
                     if tf.is_none() {
                         *tf = Some(handle);
@@ -1147,8 +1208,11 @@ mod leaf {
             let poll = Arc::new(AtomicU64::new(0));
             let mut fuel = FuelCell::unlimited();
             let mut carrier_tls = 0i64;
-            let bridge =
-                LeafBridge::new(Arc::clone(&self.compiled), Arc::clone(&mem), Arc::clone(&poll));
+            let bridge = LeafBridge::new(
+                Arc::clone(&self.compiled),
+                Arc::clone(&mem),
+                Arc::clone(&poll),
+            );
             let res = self.compiled.run_entry(
                 self.entry,
                 args,
@@ -1173,12 +1237,11 @@ mod leaf {
                 }
             };
             let captured = match snapshot_cap {
-                Some(0) => Vec::new(),
-                cap => {
+                None => Vec::new(),
+                Some(0) => mem.snapshot_low().unwrap_or_default(),
+                Some(limit) => {
                     let mut bytes = mem.snapshot_low().unwrap_or_default();
-                    if let Some(limit) = cap {
-                        bytes.truncate(limit);
-                    }
+                    bytes.truncate(limit);
                     bytes
                 }
             };
@@ -1253,10 +1316,7 @@ mod leaf {
         #[cfg(test)]
         pub(crate) fn window_sizes(&self) -> (usize, usize) {
             match self.mem_size_log2 {
-                Some(s) => (
-                    1usize << s,
-                    1usize << self.reserved_log2.max(s),
-                ),
+                Some(s) => (1usize << s, 1usize << self.reserved_log2.max(s)),
                 None => (0, 0),
             }
         }
@@ -1274,7 +1334,7 @@ mod leaf {
         args: &[i64],
     ) -> Result<JitOutcome, JitError> {
         let mut cm = compile(m, func)?;
-        let (outcome, _) = cm.run(args, None, Some(0))?;
+        let (outcome, _) = cm.run(args, None, None)?;
         Ok(outcome)
     }
 
@@ -1299,7 +1359,7 @@ mod leaf {
     ) -> Result<(JitOutcome, Vec<u8>), JitError> {
         let mut cm = CompiledModule::compile_with_reserved(m, func, reserved_log2)?;
         let seed = (!init_mem.is_empty()).then_some(init_mem);
-        cm.run(args, seed, None)
+        cm.run(args, seed, Some(0))
     }
 }
 

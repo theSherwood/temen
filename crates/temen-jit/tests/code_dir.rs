@@ -58,7 +58,7 @@ impl KernelBridge for FortyOneBridge {
     fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
         Err(Trap::ThreadFault)
     }
-    fn thread_spawn(&self, _: u32, _: u32, _: i64, _: i64) -> Result<i32, Trap> {
+    fn thread_spawn(&self, _: u32, _: u32, _: i64, _: i64, _: &mut FuelCell) -> Result<i32, Trap> {
         Err(Trap::ThreadFault)
     }
     fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), Trap> {
@@ -67,7 +67,14 @@ impl KernelBridge for FortyOneBridge {
     fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
         Err(Trap::FiberFault)
     }
-    fn fiber_resume(&self, _: i64, _: i64, _: bool, _: &mut FuelCell, _: &mut i64) -> Result<(i32, i64), Trap> {
+    fn fiber_resume(
+        &self,
+        _: i64,
+        _: i64,
+        _: bool,
+        _: &mut FuelCell,
+        _: &mut i64,
+    ) -> Result<(i32, i64), Trap> {
         Err(Trap::FiberFault)
     }
     fn fiber_suspend(&self, _: i64) -> Result<i64, Trap> {
@@ -105,15 +112,25 @@ fn compile_and_run_here() {
     temen_verify::verify_module(&m).expect("verify");
     let demand_paged = std::env::var(PAGED).ok().is_some_and(|v| v == "1");
     let before = temen_jit::module_compiles();
-    let km = compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, demand_paged, None, Some(&dir))
-        .expect("compile");
+    let km =
+        compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, demand_paged, None, Some(&dir))
+            .expect("compile");
     let compiled = temen_jit::module_compiles() - before;
-    let mem = KernelMemory::try_new_growable(16, temen_ir::DEFAULT_RESERVED_LOG2, &[]).expect("mem");
+    let mem =
+        KernelMemory::try_new_growable(16, temen_ir::DEFAULT_RESERVED_LOG2, &[]).expect("mem");
     let poll = AtomicU64::new(0);
     let mut fuel = FuelCell::unlimited();
     let mut tls = 0i64;
     let answer = km
-        .run_entry(0, &[0], &mem, &poll, &mut fuel, &mut tls, Arc::new(FortyOneBridge))
+        .run_entry(
+            0,
+            &[0],
+            &mem,
+            &poll,
+            &mut fuel,
+            &mut tls,
+            Arc::new(FortyOneBridge),
+        )
         .expect("run")[0];
     std::fs::write(out, format!("{compiled} {answer}")).expect("write what this process saw");
 }
@@ -233,10 +250,6 @@ fn distinct_demand_paged_modes_never_alias_cached_code() {
         (0, 42),
         "and its own code is kept"
     );
-    assert_eq!(
-        in_a_process_paged(&dir, false),
-        (0, 42),
-        "beside the first"
-    );
+    assert_eq!(in_a_process_paged(&dir, false), (0, 42), "beside the first");
     let _ = std::fs::remove_dir_all(&dir);
 }

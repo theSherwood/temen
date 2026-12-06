@@ -33,7 +33,20 @@ fn run(wat: &str, entry: &str, args: &[Value]) -> i64 {
             other => panic!("unsupported arg {other:?}"),
         })
         .collect();
-    let jit = match temen_jit::compile_and_run(&t.module, idx, &jit_args).expect("jit compile") {
+    let mut host = temen_interp::Host::new();
+    let jit = match temen_run::jit_cap_run(
+        &t.module,
+        idx,
+        &jit_args,
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut host,
+        None,
+    )
+    .expect("jit compile")
+    .0
+    {
         temen_jit::JitOutcome::Returned(v) => v,
         other => panic!("jit did not return: {other:?}"),
     };

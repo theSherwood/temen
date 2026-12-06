@@ -38,6 +38,7 @@ path = "src/bin/bench.rs"
 # `validator-mutants`: the validator's mutation test over irgen modules (`validator_mutants.rs`, #2799).
 temen-jit = { workspace = true, features = ["validator-mutants"] }
 temen-kernel.workspace = true
+temen-runtime.workspace = true
 # The op × backend parity matrix — its `supports()` predicate is the single source of the Cranelift
 # supported-op set, which the generated differential corpus (`parity_corpus.rs`) is checked against.
 temen-parity.workspace = true

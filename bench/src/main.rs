@@ -1292,6 +1292,7 @@ impl temen_jit::kernel_engine::KernelBridge for BenchBridge {
         _flags: u32,
         _arg0: i64,
         _arg1: i64,
+        _fuel: &mut temen_kernel::FuelCell,
     ) -> Result<i32, temen_kernel::Trap> {
         Err(temen_kernel::Trap::CapFault)
     }

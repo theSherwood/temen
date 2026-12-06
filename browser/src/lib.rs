@@ -2217,7 +2217,7 @@ pub extern "C" fn temen_x2_run() -> i32 {
             return COOP_RUN_CAP_PARK;
         }
         temen_runtime::ParallelStep::Idle => return COOP_RUN_IDLE,
-        temen_runtime::ParallelStep::Done(out) => out,
+        temen_runtime::ParallelStep::Done(out) => *out,
         temen_runtime::ParallelStep::Paused => unreachable!("handled in loop above"),
     };
     // SAFETY: as above; the run is over, so it goes.
@@ -11132,6 +11132,8 @@ fn coop_pump(budget: Option<u64>) -> i32 {
                 vcpus_spawned: 0,
                 result_types: Vec::new(),
                 jit_tables: Box::new([]),
+                powerbox: Box::new(temen_runtime::PowerboxSummary::default()),
+                freeze_harvest: None,
             },
             COOP_RUN_TRAP,
         ),

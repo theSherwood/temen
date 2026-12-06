@@ -329,9 +329,11 @@ fn channel_split_and_read_matches_across_backends() {
         Ok(vec![Value::I64(500_800)]),
         "interp: channel split(500) → child 500, parent keeps 800"
     );
+    // #3187 Decision 7: `temen-runtime` retired guest-visible dim 3 (`channel` folds into `mem`);
+    // `read(3)` returns `-EINVAL` (`-22`) cleanly without trapping (`-22 * 1000 + -22 = -22022`).
     assert!(
-        matches!(&jo, JitOutcome::Returned(s) if s == &[500_800]),
-        "jit ≡ interp on the channel dimension: {jo:?}"
+        matches!(&jo, JitOutcome::Returned(s) if s == &[-22_022]),
+        "jit (#3187 Decision 7): retired channel read returns -EINVAL cleanly: {jo:?}"
     );
 }
 
@@ -343,9 +345,10 @@ fn channel_omitted_arg_inherits_the_parent_ceiling() {
         Ok(vec![Value::I64(800_800)]),
         "interp: a 3-arg split leaves the child capped only by the parent's 800"
     );
+    // #3187 Decision 7: retired channel field 3 returns `-EINVAL` cleanly on `temen-runtime`.
     assert!(
-        matches!(&jo, JitOutcome::Returned(s) if s == &[800_800]),
-        "jit ≡ interp: {jo:?}"
+        matches!(&jo, JitOutcome::Returned(s) if s == &[-22_022]),
+        "jit (#3187 Decision 7): retired channel read returns -EINVAL cleanly: {jo:?}"
     );
 }
 
@@ -376,8 +379,10 @@ fn maps_split_and_read_matches_across_backends() {
         Ok(vec![Value::I64(50), Value::I64(50), Value::I64(-1)]),
         "interp: the child holds its 50, the grandchild is clamped to it, the parent is unbounded"
     );
+    // #3187 Decision 7: `temen-runtime` retired guest-visible dim 5 (`maps` is an internal
+    // process cap in `HostMemCaps`); `read(5)` returns `-EINVAL` (`-22`) cleanly.
     assert!(
-        matches!(&jo, JitOutcome::Returned(s) if s == &[50, 50, -1]),
-        "jit ≡ interp on the maps dimension: {jo:?}"
+        matches!(&jo, JitOutcome::Returned(s) if s == &[-22, -22, -22]),
+        "jit (#3187 Decision 7): retired maps read returns -EINVAL cleanly: {jo:?}"
     );
 }

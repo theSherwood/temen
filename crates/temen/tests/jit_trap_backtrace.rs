@@ -233,13 +233,27 @@ fn trap_backtrace_attributes_a_spawned_vcpu_trap() {
     if !temen_jit::fiber_supported() {
         return; // no OS-thread vCPU runtime here — thread.spawn is inert, nothing to attribute
     }
-    let mut cm = compile(SPAWN_THEN_DIV_DBG);
-    let (outcome, _) = cm.run(&[0], None, None).expect("run");
-    assert!(
-        matches!(outcome, JitOutcome::Trapped(TrapKind::DivByZero)),
-        "the spawned worker's div-by-zero must propagate as DivByZero, got {outcome:?}"
+    let m = parse_module(SPAWN_THEN_DIV_DBG).expect("parse");
+    temen_verify::verify_module(&m).expect("verify");
+    let engine = temen_runtime::compile_cranelift(&m).expect("compile");
+    let out = temen_runtime::run(
+        engine,
+        0,
+        &[0],
+        temen_runtime::RunConfig {
+            mode: temen_runtime::RunMode::Parallel,
+            ..temen_runtime::RunConfig::default()
+        },
     );
-    let bt = cm.last_trap_backtrace();
+    assert!(
+        matches!(
+            out.exit,
+            temen_kernel::ContextExit::Trapped(temen_kernel::Trap::DivByZero)
+        ),
+        "the spawned worker's div-by-zero must propagate as DivByZero, got {:?}",
+        out.exit
+    );
+    let bt = &out.trap_backtrace;
     assert!(
         bt.iter().any(|f| f.func == 1 && f.line == 50),
         "the trap that originated on the spawned vCPU is symbolized to func1's div line, got {bt:?}"

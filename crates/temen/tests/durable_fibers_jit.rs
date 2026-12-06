@@ -715,8 +715,8 @@ fn jit_durable_fiber_past_the_arena_faults_like_the_oracle() {
 
     let mut jhost = Host::new();
     let jwin = init_durable_window(WINDOW, TEST_ARENA);
-    let (jout, jsnap) =
-        jit_durable(&m, &[], &jwin, &mut jhost).expect("JIT compiles + runs the durable fiber module");
+    let (jout, jsnap) = jit_durable(&m, &[], &jwin, &mut jhost)
+        .expect("JIT compiles + runs the durable fiber module");
     assert!(
         matches!(jout, JitOutcome::Trapped(temen_jit::TrapKind::FiberFault)),
         "the JIT refuses the same fiber: {jout:?}"

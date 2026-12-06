@@ -13103,16 +13103,15 @@ impl FiberRegistry {
     /// later resume sees as an ordinary lost claim.
     fn claim(&self, handle: i64) -> Result<(usize, Claimed), Trap> {
         let mut t = self.lock();
-        let mask = t.fibers.len().next_power_of_two() - 1; // len 0 ⇒ mask 0 ⇒ slot 0, caught below
-        let slot = (handle as u64 as usize) & mask; // the generation bits are above the slot mask
+        let slot = ((handle as u64) & ((1u64 << FIBER_GEN_SHIFT) - 1)) as usize;
         if slot >= t.fibers.len() {
             return Err(Trap::FiberFault);
         }
         // Generation check (recycling step 1/3): reject a handle whose generation doesn't match the
         // slot's current one — a stale handle to a slot's former occupant after the slot was recycled
         // (`finish` bumped the generation). Compared modulo `2^32` (the handle's field width, top byte
-        // reserved for a guest tag); a forged non-zero generation is rejected, exactly as a forged slot
-        // is masked-and-lost.
+        // reserved for a guest tag); a forged non-zero generation is rejected, exactly as an
+        // out-of-range slot faults.
         if fiber_handle_generation(handle) != (t.gens[slot] & FIBER_GEN_MASK) {
             return Err(Trap::FiberFault);
         }
@@ -13157,8 +13156,7 @@ impl FiberRegistry {
     /// of a handle `claim` refused, so a live claim never pays for it.
     fn spent(&self, handle: i64) -> bool {
         let t = self.lock();
-        let mask = t.fibers.len().next_power_of_two() - 1;
-        let slot = (handle as u64 as usize) & mask;
+        let slot = ((handle as u64) & ((1u64 << FIBER_GEN_SHIFT) - 1)) as usize;
         let issued = fiber_handle_generation(handle);
         slot < t.fibers.len() && issued != (t.gens[slot] & FIBER_GEN_MASK) && issued < t.gens[slot]
     }
@@ -22288,14 +22286,7 @@ pub fn maps_pool() -> u64 {
 /// admission ([`RESERVED`]), on every engine alike, and refused there as the pool of mappings
 /// refuses ([`maps_pool`]). A host without a 64-bit address space has no such pool: unbounded.
 pub fn reserved_pool() -> u64 {
-    static POOL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *POOL.get_or_init(|| {
-        if cfg!(target_pointer_width = "64") {
-            1 << (temen_mem::user_address_bits().unwrap_or(47) - 1)
-        } else {
-            u64::MAX
-        }
-    })
+    temen_mem::va_pool::limit()
 }
 
 /// #2268, #2305 — what every run in this process holds between them of a resource the process has a
@@ -22306,8 +22297,6 @@ pub struct Pool(AtomicU64);
 
 /// #2268 — what every run holds of [`maps_pool`].
 static MAPS_IN_USE: Pool = Pool::new();
-/// #2305 — what every run's windows and regions hold of [`reserved_pool`].
-static RESERVED_IN_USE: Pool = Pool::new();
 
 impl Pool {
     /// A pool nothing holds any of yet.
@@ -22511,7 +22500,7 @@ impl Drop for BudgetTree {
     fn drop(&mut self) {
         let (maps, reserved) = Self::pooled(self.0.get_mut().unwrap_or_else(|e| e.into_inner()));
         MAPS_IN_USE.give(maps);
-        RESERVED_IN_USE.give(reserved);
+        temen_mem::va_pool::give(reserved);
     }
 }
 
@@ -22664,7 +22653,7 @@ impl BudgetTree {
         if !MAPS_IN_USE.take(maps, maps_pool(), check) {
             return false;
         }
-        if !RESERVED_IN_USE.take(reserved, reserved_pool(), check) {
+        if !temen_mem::va_pool::try_take(reserved, check) {
             MAPS_IN_USE.give(maps);
             return false;
         }
@@ -22721,7 +22710,7 @@ impl BudgetTree {
         for &(d, a) in set {
             match d {
                 BUDGET_MAPS => MAPS_IN_USE.give(amount(a).min(held.used[d]).max(0) as u64),
-                RESERVED => RESERVED_IN_USE.give(a.min(held.reserved)),
+                RESERVED => temen_mem::va_pool::give(a.min(held.reserved)),
                 _ => {}
             }
         }
@@ -24840,6 +24829,9 @@ impl Drop for Completer {
 /// never touch the window (buffers are read at submit and written at completion on the vCPU
 /// thread — the ring's own discipline, kept as the registration contract).
 pub type OffloadHostProc = Box<dyn FnMut(u32, &[i64], &mut [i64]) -> OffloadOutcome + Send>;
+
+/// Shareable handle to submit a job onto a [`Host`]'s offload worker pool (`#2493`).
+pub type OffloadSubmitter = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
 
 /// A **live stream tee** ([`Host::set_stream_tee`]): called with each write to the run's stdout or
 /// stderr, and which of the two it went to, as the guest produces it, additively to the normal
@@ -29745,6 +29737,26 @@ impl Host {
         }
     }
 
+    /// Return a shareable closure that dispatches offloaded jobs onto this host's worker pool so
+    /// [`Self::quiesce_pool`] waits for every offloaded job (`#2493`).
+    pub fn offload_submitter(&mut self) -> OffloadSubmitter {
+        let pool = self
+            .pool
+            .get_or_insert_with(|| OffloadPool::new(OFFLOAD_POOL_THREADS));
+        let shared = Arc::clone(&pool.shared);
+        Arc::new(move |job| {
+            let mut s = shared.state.lock_unpoisoned();
+            if s.closed {
+                drop(s);
+                job();
+                return;
+            }
+            s.inflight += 1;
+            s.jobs.push_back(job);
+            shared.work.notify_one();
+        })
+    }
+
     /// §12 parking-on-blocking — the completion store ([`Completions`]). An eval loop clones this
     /// out **before** dropping the host lock, then waits on it for a `Pending` dispatch's result.
     pub fn completions(&self) -> Arc<Completions> {
@@ -29832,6 +29844,16 @@ impl Host {
     ) {
         self.sig_source = Some(source);
         self.sig_armed = armed;
+    }
+
+    /// Inspect the installed async-signal source and armed flag without taking ownership, so
+    /// `temen-run`'s `runtime_bridge` can forward async signals through `LifecycleHooks` (`#3235`).
+    pub fn peek_signal_source(
+        &self,
+    ) -> Option<(Arc<dyn SignalSource + Send + Sync>, Arc<AtomicBool>)> {
+        self.sig_source
+            .as_ref()
+            .map(|s| (Arc::clone(s), Arc::clone(&self.sig_armed)))
     }
 
     /// #796 L2 — the async-signal poll pair for the run loop: the cheap per-op `armed` flag and the
@@ -30270,7 +30292,13 @@ impl Host {
         lanes: u32,
         used_mem: u64,
     ) -> u32 {
-        let to_ceil = |v: u64| if v == u64::MAX { -1 } else { v.min(i64::MAX as u64) as i64 };
+        let to_ceil = |v: u64| {
+            if v == u64::MAX {
+                -1
+            } else {
+                v.min(i64::MAX as u64) as i64
+            }
+        };
         let to_lane = |v: u32| if v == u32::MAX { -1 } else { i64::from(v) };
         let mut ceiling = [-1i64; BUDGET_DIMS];
         ceiling[BUDGET_MEM] = to_ceil(mem);
@@ -30292,7 +30320,12 @@ impl Host {
 
     /// Pin a `Budget` handle at `(slot, generation)` pointing to `node` in this host's `BudgetTree`.
     pub fn pin_budget_slot(&mut self, slot: u32, generation: u32, node: u32) {
-        self.grant_at(slot, generation, temen_ir::cap_id::BUDGET, Binding::Budget(node));
+        self.grant_at(
+            slot,
+            generation,
+            temen_ir::cap_id::BUDGET,
+            Binding::Budget(node),
+        );
     }
 
     /// Set this host's own budget node index (`own_budget`).
@@ -30304,7 +30337,12 @@ impl Host {
     pub fn pin_durable_module_slot(&mut self, slot: u32, generation: u32, m: Arc<Module>) {
         let id = self.modules.len() as u32;
         self.modules.push(ModuleGrant::of(m, true));
-        self.grant_at(slot, generation, temen_ir::cap_id::MODULE, Binding::Module(id));
+        self.grant_at(
+            slot,
+            generation,
+            temen_ir::cap_id::MODULE,
+            Binding::Module(id),
+        );
     }
 
     /// Reinstate a captured table (DURABILITY.md §12.5): every slot's counter from `generations`
@@ -32043,6 +32081,16 @@ impl Host {
             None => self.stderr.extend_from_slice(bytes),
         }
     }
+
+    /// Return the shared stdout sink if one was previously created via [`Self::shared_stdout`].
+    pub fn peek_shared_stdout(&self) -> Option<Arc<Mutex<HostBuffer>>> {
+        self.out_sink.as_ref().map(Arc::clone)
+    }
+
+    /// Return the shared stderr sink if one was previously created via [`Self::shared_stderr`].
+    pub fn peek_shared_stderr(&self) -> Option<Arc<Mutex<HostBuffer>>> {
+        self.err_sink.as_ref().map(Arc::clone)
+    }
     pub fn grant_exit(&mut self) -> i32 {
         self.grant(cap_id::EXIT, Binding::Exit)
     }
@@ -32315,6 +32363,27 @@ impl Host {
         };
         let b = self.pipes.get(pipe as usize)?;
         Some((u64::from(b.3), write))
+    }
+
+    /// If `slot` holds an embedder-owned read-only input pipe created via [`Self::grant_input_pipe`]
+    /// (writer count 0), return its shared FIFO backing so `runtime_bridge` reads live bytes pushed
+    /// by personalities like `temen-posix` during the run.
+    pub fn peek_input_pipe_backing(
+        &self,
+        slot: u32,
+    ) -> Option<Arc<Mutex<std::collections::VecDeque<u8>>>> {
+        let Binding::PipeEnd { pipe, write } = self.table.get(slot as usize)?.entry? else {
+            return None;
+        };
+        if write {
+            return None;
+        }
+        let b = self.pipes.get(pipe as usize)?;
+        if b.1.load(Ordering::Acquire) == 0 {
+            Some(Arc::clone(&b.0))
+        } else {
+            None
+        }
     }
 
     /// Inspect a `Binding::Blocking` slot's `(block_for, rendezvous)`.
@@ -32620,6 +32689,17 @@ impl Host {
             .drain(..)
             .map(|d| (d.ticket, d.export, d.op, d.args))
             .collect()
+    }
+
+    /// Re-enqueue an unserved dispatch back onto `svc_queue` with its original `ticket` (e.g. when
+    /// a durable freeze unwinds before the serve loop pops it).
+    pub fn requeue_svc(&mut self, ticket: u64, export: u32, op: u32, args: Vec<i64>) {
+        self.svc_queue.push_back(SvcDispatch {
+            export,
+            op,
+            args,
+            ticket,
+        });
     }
 
     /// Record a completed `Reply` for pre-enqueued dispatch `ticket` (read back via `svc_result`).
@@ -34579,7 +34659,7 @@ impl Host {
     }
 
     /// #2219 — leave the embedder a note ([`Host::notes`]).
-    fn note(&self, note: String) {
+    pub fn note(&self, note: String) {
         self.notes.lock_unpoisoned().push(note);
     }
 
@@ -34597,6 +34677,11 @@ impl Host {
     /// descriptors: a guest's mint reaches it, so it must never panic.
     pub fn set_region_factory(&mut self, f: fn(usize) -> Result<RegionBacking, i64>) {
         self.region_factory = Some(f);
+    }
+
+    /// Return the installed guest-minted region factory, if any ([`Host::set_region_factory`]).
+    pub fn region_factory(&self) -> Option<fn(usize) -> Result<RegionBacking, i64>> {
+        self.region_factory
     }
 
     /// #1414 5d — build each detached child's window over a backing `make` makes, `2^size_log2`
@@ -35291,7 +35376,7 @@ impl Host {
         let mut tree = self.budgets.0.lock_unpoisoned();
         let (was, now) = (BudgetTree::pooled(&tree), BudgetTree::pooled(nodes));
         MAPS_IN_USE.settle(was.0, now.0);
-        RESERVED_IN_USE.settle(was.1, now.1);
+        temen_mem::va_pool::settle(was.1, now.1);
         *tree = nodes.to_vec();
     }
 

@@ -140,7 +140,7 @@ fn jit(parent: &Module, child: &Module) -> Result<i64, String> {
         &mut host,
         None,
     )
-        .expect("the JIT compiles a parent that spawns and uses fibers");
+    .expect("the JIT compiles a parent that spawns and uses fibers");
     match jo {
         JitOutcome::Returned(v) => Ok(v[0]),
         JitOutcome::Trapped(t) => Err(format!("{t:?}")),

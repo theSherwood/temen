@@ -132,7 +132,7 @@ fn hold_jit(
     } else {
         0
     };
-    let (cfg, std_pb) = match crate::runtime_bridge::translate_host_to_runtime(
+    let (cfg, std_pb, _stolen_procs) = match crate::runtime_bridge::translate_host_to_runtime(
         &m,
         reserved_log2,
         table_reserve_log2,

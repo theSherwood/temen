@@ -290,6 +290,9 @@ pub use temen_mem::SharedMem;
 pub enum CapResult {
     /// Standard kernel outcome (`Ready`, `Park`, `Trap`).
     Kernel(CapOutcome),
+    /// Allocation-free inline ready results (`vals[..len]`, `len <= 8`) for hot host capabilities
+    /// (`Clock`, `HostProc`, etc.; `#2486`).
+    ReadyInline([i64; 8], u8),
     /// Two-phase transactional image replacement (`execve`).
     ReplaceImage(ReplaceImagePlan),
     /// Clone the calling domain (`fork`): returns `child_pid` in parent, `0` in child.
@@ -541,7 +544,19 @@ pub struct RunConfig {
     /// Explicit durable-run override (`Some(false)` = non-durable run even if the module is
     /// durable-instrumented, `#2164`; `None` = infer from `engine.is_durable_instrumented()`).
     pub durable_run: Option<bool>,
+    /// Optional embedder factory for guest-minted §13 `SharedRegion` backings
+    /// (`AddressSpace.create_region`, `#2306`). When set, its `Err(errno)` (e.g. `-EMFILE` on
+    /// process descriptor-pool exhaustion) is returned directly to the guest.
+    pub region_factory: Option<RegionFactory>,
+    /// When `true`, the domain's `Powerbox` is authoritative even if `initial_grants` is empty:
+    /// any handle absent from the powerbox (`Named::Forged`) traps `CapFault` instead of falling
+    /// through to `caps` (enforces I2 for `Host`-translated runs).
+    pub strict_powerbox: bool,
 }
+
+/// Optional factory for guest-minted §13 `SharedRegion` backings (`AddressSpace.create_region`).
+pub type RegionFactory =
+    Arc<dyn Fn(usize) -> Result<Arc<dyn temen_kernel::SharedBacking>, i64> + Send + Sync>;
 
 /// Output cell receiving the [`temen_kernel::SvcReplySlot`] for a pre-enqueued serve request.
 pub type SvcReplySlotCell = Arc<std::sync::Mutex<Option<Arc<temen_kernel::SvcReplySlot>>>>;
@@ -626,6 +641,8 @@ impl Default for RunConfig {
             initial_end_post: None,
             empty_grants: Vec::new(),
             durable_run: None,
+            region_factory: None,
+            strict_powerbox: false,
         }
     }
 }

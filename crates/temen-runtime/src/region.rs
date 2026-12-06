@@ -63,6 +63,7 @@ impl RuntimeSharedRegion {
         budgets: &Arc<BudgetTree>,
         budget_id: BudgetId,
         host_caps: &Arc<HostMemCaps>,
+        region_factory: Option<&crate::RegionFactory>,
     ) -> Result<Arc<RuntimeSharedRegion>, i64> {
         use temen_ir::errno;
         if len == 0 || len > MAX_MINTED_REGION {
@@ -86,9 +87,13 @@ impl RuntimeSharedRegion {
             host_caps: Arc::clone(host_caps),
             charged_bytes: len,
         };
-        let mem = SharedMem::try_new(len as usize).map_err(|_| errno::ENOMEM)?;
+        let mem = if let Some(factory) = region_factory {
+            RegionStorage::External(factory(len as usize)?)
+        } else {
+            RegionStorage::Owned(SharedMem::try_new(len as usize).map_err(|_| errno::ENOMEM)?)
+        };
         Ok(Arc::new(RuntimeSharedRegion {
-            mem: RegionStorage::Owned(mem),
+            mem,
             region_id,
             mem_space,
             outside_writers: false,
@@ -326,9 +331,18 @@ impl BlockingState {
     /// sleeping `block_for` (used by overlap/concurrency tests).
     #[cfg(not(target_family = "wasm"))]
     pub fn with_rendezvous(block_for: Duration, parties: usize) -> Arc<BlockingState> {
+        Self::with_barrier(block_for, Arc::new(std::sync::Barrier::new(parties.max(1))))
+    }
+
+    /// Construct a `BlockingState` synchronizing concurrent callers on an existing `barrier`.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn with_barrier(
+        block_for: Duration,
+        barrier: Arc<std::sync::Barrier>,
+    ) -> Arc<BlockingState> {
         Arc::new(BlockingState {
             block_for,
-            rendezvous: Some(Arc::new(std::sync::Barrier::new(parties.max(1)))),
+            rendezvous: Some(barrier),
             active: AtomicUsize::new(0),
             max_active: AtomicUsize::new(0),
             pending: Mutex::new(HashMap::new()),

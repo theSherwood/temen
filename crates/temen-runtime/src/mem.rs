@@ -1126,4 +1126,29 @@ impl GuestMem for BytecodeMem {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.shadow = shadow;
     }
+
+    fn snapshot_prefix(&self, len: usize) -> Option<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        let page = self.page_size;
+        let mapped = self.mapped().min(len as u64);
+        if mapped == 0 {
+            return Some(out);
+        }
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let pages = mapped.div_ceil(page);
+        for pg in 0..pages {
+            let off = pg * page;
+            if off < self.null_guard {
+                continue;
+            }
+            let chunk = ((mapped - off) as usize).min(page as usize);
+            let dst = &mut out[off as usize..off as usize + chunk];
+            if let Some(bp) = st.backed.get(&pg) {
+                bp.backing.read_into(bp.region_off, dst);
+            } else if off + chunk as u64 <= self.region.len() {
+                self.region.read_into(off, dst);
+            }
+        }
+        Some(out)
+    }
 }

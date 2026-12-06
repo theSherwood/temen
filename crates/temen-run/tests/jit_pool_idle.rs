@@ -135,7 +135,7 @@ fn jit(parent: &Module, child: &Module) -> i64 {
         &mut host,
         None,
     )
-        .expect("the JIT compiles the parent");
+    .expect("the JIT compiles the parent");
     match jo {
         JitOutcome::Returned(v) => v[0],
         other => panic!("jit ended abnormally: {other:?}"),

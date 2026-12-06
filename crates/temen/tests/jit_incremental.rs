@@ -221,7 +221,11 @@ fn type_ids_are_structural_and_stable_across_units() {
     verify_module(&unit_b).expect("verify");
     let ub = dom.compile_unit(&unit_b);
 
-    assert_eq!(ua.func_type_id(0), ub.func_type_id(0), "same signature -> same structural TypeId");
+    assert_eq!(
+        ua.func_type_id(0),
+        ub.func_type_id(0),
+        "same signature -> same structural TypeId"
+    );
     assert_ne!(
         ua.func_type_id(0),
         dom.base.func_type_id(0),

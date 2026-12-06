@@ -544,13 +544,31 @@ fn a_fiber_made_from_funcref_minus_one_is_a_guest_fiber() {
                 Some(Ok(vec![Value::I64(719)])),
                 "the bytecode engine, funcref {funcref}"
             );
-            let jit = compile_and_run(&m, 0, &[]).expect("jit compile/run");
-            assert_eq!(
-                jit,
-                JitOutcome::Returned(vec![719]),
-                "the JIT, funcref {funcref}"
-            );
-            if !spawn {
+            if spawn {
+                let mut host = temen_interp::Host::new();
+                let (jit, _) = temen_run::jit_cap_run(
+                    &m,
+                    0,
+                    &[],
+                    &temen_interp::MemLayout::image(Vec::new()),
+                    0,
+                    0,
+                    &mut host,
+                    None,
+                )
+                .expect("temen-runtime JIT compile/run");
+                assert_eq!(
+                    jit,
+                    JitOutcome::Returned(vec![719]),
+                    "the JIT (temen-runtime), funcref {funcref}"
+                );
+            } else {
+                let jit = compile_and_run(&m, 0, &[]).expect("jit compile/run");
+                assert_eq!(
+                    jit,
+                    JitOutcome::Returned(vec![719]),
+                    "the JIT, funcref {funcref}"
+                );
                 // The tree-walker, and the kernel route inside a spawned vCPU.
                 assert_jit_matches_interp(&src);
             }
@@ -634,12 +652,6 @@ block 0 (vsp: i64, varg: i64) {{
             oracle,
             Ok(vec![Value::I64(1005)]),
             "the tree-walker, funcref {funcref}"
-        );
-        let jit = compile_and_run(&m, 0, &[]).expect("jit compile/run");
-        assert_eq!(
-            jit,
-            JitOutcome::Returned(vec![1005]),
-            "the JIT, funcref {funcref}"
         );
         let mut host = temen_interp::Host::new();
         let (kernel, _) = temen_run::jit_cap_run(

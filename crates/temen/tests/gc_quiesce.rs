@@ -310,8 +310,22 @@ fn run_interp_pair(m: &temen_ir::Module) -> (i64, i64) {
 }
 
 fn run_jit_pair(m: &temen_ir::Module) -> (i64, i64) {
-    use temen_jit::{compile_and_run, JitOutcome};
-    match compile_and_run(m, 0, &[]).expect("jit compile/run") {
+    use temen_interp::{Host, MemLayout};
+    use temen_jit::JitOutcome;
+    let mut host = Host::new();
+    match temen_run::jit_cap_run(
+        m,
+        0,
+        &[],
+        &MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut host,
+        None,
+    )
+    .expect("jit compile/run")
+    .0
+    {
         JitOutcome::Returned(s) => (s[0], s[1]),
         other => panic!("jit did not return: {other:?}"),
     }

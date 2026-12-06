@@ -47,7 +47,14 @@ impl KernelBridge for InertBridge {
         Err(Trap::ThreadFault)
     }
 
-    fn thread_spawn(&self, _unit_id: u32, _func_idx: u32, _arg0: i64, _arg1: i64) -> Result<i32, Trap> {
+    fn thread_spawn(
+        &self,
+        _unit_id: u32,
+        _func_idx: u32,
+        _arg0: i64,
+        _arg1: i64,
+        _fuel: &mut FuelCell,
+    ) -> Result<i32, Trap> {
         Err(Trap::ThreadFault)
     }
 
@@ -92,9 +99,9 @@ impl KernelBridge for InertBridge {
 pub fn to_jit_outcome(out: KernelRunOutcome) -> JitOutcome {
     match out {
         KernelRunOutcome::Returned(v) => JitOutcome::Returned(v),
-        KernelRunOutcome::Trapped(t) => {
-            JitOutcome::Trapped(TrapKind::from_code(t.code() as u32).unwrap_or(TrapKind::ThreadFault))
-        }
+        KernelRunOutcome::Trapped(t) => JitOutcome::Trapped(
+            TrapKind::from_code(t.code() as u32).unwrap_or(TrapKind::ThreadFault),
+        ),
         KernelRunOutcome::HostUnwind => JitOutcome::Trapped(TrapKind::ThreadFault),
     }
 }
@@ -163,17 +170,9 @@ impl KernelDomain {
     pub fn snapshot_mem(&self, len: usize) -> Vec<u8> {
         let mapped = self.mem.mapped() as usize;
         let n = len.min(mapped);
-        let mut buf = vec![0u8; n];
-        if n > 0 {
-            let mut off = 0usize;
-            while off < n {
-                let chunk = (n - off).min(4096);
-                self.mem
-                    .read_bytes(off as u64, &mut buf[off..off + chunk])
-                    .expect("read_bytes");
-                off += chunk;
-            }
+        if n == 0 {
+            return Vec::new();
         }
-        buf
+        self.mem.snapshot_prefix(n).unwrap_or_else(|| vec![0u8; n])
     }
 }

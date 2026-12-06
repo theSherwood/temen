@@ -88,7 +88,7 @@ pub fn jit_on_reserved(
         host,
         None,
     )
-        .expect("jit run");
+    .expect("jit run");
     jo
 }
 

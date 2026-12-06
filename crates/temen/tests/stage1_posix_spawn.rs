@@ -191,17 +191,9 @@ fn run(
     let init = vec![0u8; win];
 
     if jit {
-        let (jo, _) = temen_run::jit_cap_run(
-            &m,
-            0,
-            &[],
-            &MemLayout::image(init),
-            0,
-            0,
-            &mut host,
-            None,
-        )
-        .expect("jit");
+        let (jo, _) =
+            temen_run::jit_cap_run(&m, 0, &[], &MemLayout::image(init), 0, 0, &mut host, None)
+                .expect("jit");
         let code = match jo {
             JitOutcome::Returned(ref s) => s.first().copied().unwrap_or(0),
             JitOutcome::Exited(c) => c as i64,

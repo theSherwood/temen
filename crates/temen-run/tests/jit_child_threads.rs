@@ -94,7 +94,7 @@ fn jit(parent: &Module, child: &Module) -> Result<i64, String> {
         &mut host,
         None,
     )
-        .expect("the JIT compiles the parent");
+    .expect("the JIT compiles the parent");
     match jo {
         JitOutcome::Returned(v) => Ok(v[0]),
         JitOutcome::Trapped(t) => Err(format!("{t:?}")),

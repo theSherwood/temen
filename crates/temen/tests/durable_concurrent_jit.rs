@@ -1788,9 +1788,9 @@ fn an_armed_run_s_unrun_deferred_spawn_gives_back_what_it_took() {
     let cache = temen_run::JitCodeCache::new();
     let mut host = Host::new();
     host.set_durable(true);
-    // Room for exactly one child vCPU: if run N leaked its unrun child's charge, run N+1 would
-    // fail to spawn and trap ThreadFault.
-    host.set_grant(i64::MAX, i64::MAX, 1, i64::MAX);
+    // Room for the root plus one child vCPU: if run N leaked its unrun child's charge, run N+1
+    // would fail to spawn and trap ThreadFault (matching `root_grant.rs`: root spends 1 slot).
+    host.set_grant(i64::MAX, i64::MAX, 2, i64::MAX);
     for run in 1..=3 {
         let mut win = init_durable_window(WINDOW, TEST_ARENA);
         arm_freeze_after(&mut win, TEST_ARENA, 1_000_000);

@@ -82,10 +82,24 @@ fn vcpu_tls_round_trips_and_reads_write_on_the_root() {
 ))]
 mod threaded {
     use super::*;
-    use temen_jit::{compile_and_run, JitOutcome};
+    use temen_interp::{Host, MemLayout};
+    use temen_jit::JitOutcome;
 
     fn jit_i64s(m: &temen_ir::Module) -> Vec<i64> {
-        match compile_and_run(m, 0, &[]).expect("jit compile/run") {
+        let mut host = Host::new();
+        match temen_run::jit_cap_run(
+            m,
+            0,
+            &[],
+            &MemLayout::image(Vec::new()),
+            0,
+            0,
+            &mut host,
+            None,
+        )
+        .expect("jit compile/run")
+        .0
+        {
             JitOutcome::Returned(s) => s,
             other => panic!("jit did not return: {other:?}"),
         }

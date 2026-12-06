@@ -12,9 +12,10 @@ use temen_interp::{run_capture_reserved_with_host_layout, CapturedProt, Host, Me
 use temen_ir::{Memory, Module};
 use temen_snapshot::{freeze_with_prots, restore_with_prots, PageProt, PAGE};
 
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
+/// The shadow arena the durable test modules declare: `[65536, 131072)`, above `RO_OFF` (20480)
+/// and `RW_OFF` (32768) so `verify_module` accepts `data ro 20480` without `DataInShadowArena`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
-    temen_ir::durable_abi::ShadowArena::new(16448, 65536);
+    temen_ir::durable_abi::ShadowArena::new(65536, 131072);
 
 const SIZE_LOG2: u8 = 17;
 const WINDOW: usize = 1 << SIZE_LOG2;
@@ -268,9 +269,8 @@ fn jit_re_establishes_ro_so_a_thawed_write_faults() {
     // Thaw on the JIT with the restored protections: the store into the Ro page faults (real
     // mprotect/VirtualProtect → guard → MemoryFault), exactly as on the interpreter above.
     let mut h = Host::new();
-    let (faulted, _) =
-        temen_run::jit_cap_run(&m, 0, &[0i64], &thawed, SIZE_LOG2, 0, &mut h, None)
-            .expect("jit compiles");
+    let (faulted, _) = temen_run::jit_cap_run(&m, 0, &[0i64], &thawed, SIZE_LOG2, 0, &mut h, None)
+        .expect("jit compiles");
     assert!(
         matches!(faulted, JitOutcome::Trapped(TrapKind::MemoryFault)),
         "a JIT store to a restored Ro page must fault, got {faulted:?}"

@@ -127,11 +127,23 @@ fn install_at_rejects_invalid_targets() {
     let mut dom = KernelDomain::new(&base, DEFAULT_RESERVED_LOG2, 4);
     let unit = dom.compile_unit(&unit_mul_add(7));
 
-    assert!(!dom.table.install_at(0, Arc::clone(&unit), 0), "slot 0 is the real function");
-    assert!(!dom.table.install_at(16, Arc::clone(&unit), 0), "slot 16 is out of range");
-    assert!(!dom.table.install_at(99, Arc::clone(&unit), 0), "way out of range");
+    assert!(
+        !dom.table.install_at(0, Arc::clone(&unit), 0),
+        "slot 0 is the real function"
+    );
+    assert!(
+        !dom.table.install_at(16, Arc::clone(&unit), 0),
+        "slot 16 is out of range"
+    );
+    assert!(
+        !dom.table.install_at(99, Arc::clone(&unit), 0),
+        "way out of range"
+    );
 
-    assert!(dom.table.install_at(5, Arc::clone(&unit), 0), "slot 5 is installable padding");
+    assert!(
+        dom.table.install_at(5, Arc::clone(&unit), 0),
+        "slot 5 is installable padding"
+    );
     assert!(
         !dom.table.install_at(5, unit, 0),
         "install_at must refuse an occupied slot"

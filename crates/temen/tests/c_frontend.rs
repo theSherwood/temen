@@ -396,8 +396,18 @@ fn c_write_to_string_literal_faults() {
     grant(&mut hj);
     let mut fuel = 50_000_000u64;
     let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = temen_run::jit_cap_run(&m, 0, &[], &temen_interp::MemLayout::image(Vec::new()), 0, 0, &mut hj, None).map(|(o, _)| o)
-        .expect("jit compiles");
+    let jit = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
+    )
+    .map(|(o, _)| o)
+    .expect("jit compiles");
 
     assert_eq!(
         interp,
@@ -443,8 +453,18 @@ fn c_null_deref_faults_under_the_guard() {
     grant(&mut hj);
     let mut fuel = 50_000_000u64;
     let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = temen_run::jit_cap_run(&m, 0, &[], &temen_interp::MemLayout::image(Vec::new()), 0, 0, &mut hj, None).map(|(o, _)| o)
-        .expect("jit compiles");
+    let jit = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
+    )
+    .map(|(o, _)| o)
+    .expect("jit compiles");
     assert_eq!(
         interp,
         Err(Trap::MemoryFault),
@@ -751,8 +771,18 @@ fn c_ungrown_tail_access_faults() {
     grant(&mut hj);
     let mut fuel = 50_000_000u64;
     let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = temen_run::jit_cap_run(&m, 0, &[], &temen_interp::MemLayout::image(Vec::new()), 0, 0, &mut hj, None).map(|(o, _)| o)
-        .expect("jit compiles");
+    let jit = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
+    )
+    .map(|(o, _)| o)
+    .expect("jit compiles");
     assert_eq!(
         interp,
         Err(Trap::MemoryFault),
@@ -1594,8 +1624,18 @@ fn c_function_pointer_signature_mismatch_traps() {
     grant(&mut hj);
     let mut fuel = 50_000_000u64;
     let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = temen_run::jit_cap_run(&m, 0, &[], &temen_interp::MemLayout::image(Vec::new()), 0, 0, &mut hj, None).map(|(o, _)| o)
-        .expect("jit compiles");
+    let jit = temen_run::jit_cap_run(
+        &m,
+        0,
+        &[],
+        &temen_interp::MemLayout::image(Vec::new()),
+        0,
+        0,
+        &mut hj,
+        None,
+    )
+    .map(|(o, _)| o)
+    .expect("jit compiles");
     assert_eq!(
         interp,
         Err(Trap::IndirectCallType),

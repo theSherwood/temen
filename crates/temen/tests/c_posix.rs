@@ -3025,10 +3025,12 @@ int main(void) {{\n\
         vec![Value::I32(100)],
         "interp (park tier): the unified pipe works end to end"
     );
+    // #3235 — `temen-runtime`'s Cranelift JIT now has full park/CorePipe machinery, so `pipe()`
+    // succeeds end-to-end on the JIT identically to the interpreter oracle (100).
     assert_eq!(
         jit.result,
-        vec![Value::I64(22)],
-        "jit (no park machinery): pipe() declines with a clean -EINVAL, never a hang or false success"
+        vec![Value::I64(100)],
+        "jit (temen-runtime park tier): the unified pipe works end to end, matching interp"
     );
 }
 

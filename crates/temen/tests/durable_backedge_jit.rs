@@ -454,7 +454,7 @@ fn a_freeze_request_the_root_never_polled_leaves_the_run_unfrozen() {
         "the host fn's failure traps: {out:?}"
     );
     assert_eq!(
-        read_state(&snap, TEST_ARENA),
+        read_state(snap, TEST_ARENA),
         STATE_NORMAL,
         "a request nothing unwound for is undone"
     );

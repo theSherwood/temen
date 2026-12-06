@@ -1605,11 +1605,21 @@ mod cap {
         let mut fuel = 10_000_000u64;
         let interp = run_with_host(&m, 0, args, &mut fuel, hi);
         let slots: Vec<i64> = args.iter().copied().map(to_slot).collect();
-        let init = MemLayout::image(m.memory.map_or_else(Vec::new, |mem| {
-            vec![0u8; 1usize << mem.size_log2]
-        }));
-        let (jit, _) = temen_run::jit_cap_run(&m, 0, &slots, &init, 0, 0, hj, None)
-            .expect("jit compiles");
+        let init = MemLayout::image(
+            m.memory
+                .map_or_else(Vec::new, |mem| vec![0u8; 1usize << mem.size_log2]),
+        );
+        let (jit, _) = temen_run::jit_cap_run(
+            &m,
+            0,
+            &slots,
+            &init,
+            temen_ir::default_reserved_log2(),
+            0,
+            hj,
+            None,
+        )
+        .expect("jit compiles");
 
         compare_outcome(interp, jit, &results_ty, src, args);
         assert_eq!(hi.stdout, hj.stdout, "stdout differs on {src:?}");

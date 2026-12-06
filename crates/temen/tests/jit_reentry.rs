@@ -62,7 +62,14 @@ impl KernelBridge for ReentryBridge {
         Err(Trap::ThreadFault)
     }
 
-    fn thread_spawn(&self, _unit_id: u32, _func_idx: u32, _arg0: i64, _arg1: i64) -> Result<i32, Trap> {
+    fn thread_spawn(
+        &self,
+        _unit_id: u32,
+        _func_idx: u32,
+        _arg0: i64,
+        _arg1: i64,
+        _fuel: &mut FuelCell,
+    ) -> Result<i32, Trap> {
         Err(Trap::ThreadFault)
     }
 
@@ -152,8 +159,9 @@ impl Setup {
     }
 
     fn run(&self, args: &[i64]) -> (KernelRunOutcome, Vec<u8>) {
-        let mem = KernelMemory::try_new_growable(16, DEFAULT_RESERVED_LOG2, &self.base.initial_data)
-            .expect("kernel memory");
+        let mem =
+            KernelMemory::try_new_growable(16, DEFAULT_RESERVED_LOG2, &self.base.initial_data)
+                .expect("kernel memory");
         let poll = AtomicU64::new(0);
         let mut fuel = FuelCell::unlimited();
         let mut tls = 0i64;

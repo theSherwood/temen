@@ -573,10 +573,7 @@ mod tests {
         for name in ["temen.nothing", "temen.fast_cap.3.8.1.1"] {
             let mut code = sample();
             code.funcs[0].relocs[0].target = Target::Import(name.into());
-            assert!(
-                !code.fits_with(&ids, &bound),
-                "{name}, which nothing binds"
-            );
+            assert!(!code.fits_with(&ids, &bound), "{name}, which nothing binds");
         }
         let mut code = sample();
         code.funcs[0].relocs[2].target = Target::LibCall("Nothing".into());
@@ -629,9 +626,8 @@ mod tests {
         let digest = temen_encode::digest256(&temen_encode::encode_module(&m));
         let key = kernel_key(&digest, 0, false, crate::mem::page_size() as u64, None);
 
-        let compile = || {
-            compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, false, None, Some(&dir))
-        };
+        let compile =
+            || compile_kernel_module_cached(&m, BoundMode::DynamicVmCtx, false, None, Some(&dir));
         let run41 = |km: &crate::kernel_engine::CompiledKernelModule| {
             let mem = KernelMemory::empty();
             let poll = std::sync::atomic::AtomicU64::new(0);

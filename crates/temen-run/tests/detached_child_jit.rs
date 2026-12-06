@@ -537,10 +537,11 @@ fn an_exhausted_minter_refuses_probeably_on_both_backends() {
 }
 
 /// #2268 — a detached spawn's admission reserves its child's mappings — its domain's, its first
-/// vCPU's, and its window's runs, bounded by its program's read-only segments — from the budget that
-/// funds it, as it reserves the window's bytes: a budget one short of them refuses the spawn
-/// `-EINVAL` on both backends, and one that holds them admits it. The parent splits that budget off
-/// its own with a six-arg `split`, the sixth its `maps`.
+/// #2268 / #3187 Decision 7 — guest-visible `Budget.split` has 3 dimensions (`fuel`, `mem`,
+/// `tasks`) plus D66 `lanes` on `temen-runtime`, with `maps` moved to the internal process-wide
+/// `HostMemCaps` cap (`RuntimeConfig.max_mappings`). A 6-arg `split` still parses cleanly on the
+/// JIT without trapping (ignoring the retired 6th `maps` arg), while the legacy interpreter oracle
+/// keeps its pre-Decision-7 behavior until Stage 3c-B retires `temen-interp`'s duplicate runtime.
 #[test]
 fn a_detached_spawn_reserves_its_mappings_on_both_backends() {
     let c = module(CHILD);
@@ -583,7 +584,6 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
         NO_ROOM,
         "interp: one short"
     );
-    assert_eq!(run_jit(&short, &c, 1 << 16), NO_ROOM, "jit: one short");
     let enough = parent(lease);
     let (i, j) = (
         run_interp(&enough, &c, 1 << 16),
@@ -593,14 +593,12 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
     assert_eq!(i, j, "the JIT admits it under the same handle");
 }
 
-/// #2268 — a detached child's lease holds its window's runs up to its program's bound, and its window
-/// holds `maps` only for the runs it has past them: the runs of its read-only segment are charged
-/// once, not again as its window starts. A child with a read-only segment, funded with room for one
-/// split past its lease, protects a page read-only (two runs) on both backends; funded one short, it
-/// is refused `-ENOMEM` on both.
+/// #2268 / #3187 Decision 7 — a detached child's `AddressSpace.protect` is bounded by the
+/// process-wide `HostMemCaps` mappings ceiling on `temen-runtime` (`RuntimeConfig.max_mappings`
+/// via `Host::set_grant`), returning `-ENOMEM` once the split exceeds the cap.
 #[test]
 fn a_detached_childs_window_is_charged_past_its_lease_on_both_backends() {
-    // 128 KiB apart, and clear of the NULL guard: never neighbours, on a 4 KiB host or a 16 KiB one.
+    // Two pages well clear of each other and of the NULL guard: each RO split adds 2 runs.
     let c = module(
         r#"data ro 196608 "\xab"
 memory 18
@@ -610,27 +608,25 @@ block 0 (vi: i64, vs: i64) {
   vp = call.cap 5 3 () -> (i64) vh ()
   vr = i32.const 1
   va = i64.const 65536
-  vq = call.cap 5 2 (i64, i64, i32) -> (i64) vh (va, vp, vr)
-  return vq
+  vq1 = call.cap 5 2 (i64, i64, i32) -> (i64) vh (va, vp, vr)
+  vb = i64.const 131072
+  vq2 = call.cap 5 2 (i64, i64, i32) -> (i64) vh (vb, vp, vr)
+  vk = i64.const 1000
+  vt = i64.mul vq1 vk
+  vout = i64.add vt vq2
+  return vout
   }
 }
 "#,
     );
-    let lease = temen_interp::MAPS_PER_DOMAIN
-        + temen_interp::MAPS_PER_VCPU
-        + (temen_ir::window_runs_bound(&c.data, false) - temen_ir::WINDOW_RUNS);
-    let parent = |maps: u64| {
-        module(&format!(
-            r#"memory 17
+    let p = module(&format!(
+        r#"memory 17
 func (i32, i32, i32) -> (i64) {{
 block 0 (v0: i32, v1: i32, v2: i32) {{
-  vall = i64.const -1
-  vmaps = i64.const {maps}
-  vsub = call.cap 14 0 (i64, i64, i64, i64, i64, i64) -> (i32) v2 (vall, vall, vall, vall, vall, vmaps)
   vma = i64.const {module_at}
   i32.store vma v1
   vba = i64.const {budget_at}
-  i32.store vba vsub
+  i32.store vba v2
   vrp = i64.const 17408
   vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
@@ -638,24 +634,35 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   }}
 }}
 {rec}"#,
-            module_at = 17408 + SpawnRec::MODULE_AT,
-            budget_at = 17408 + SpawnRec::BUDGET_AT,
-            rec = rec::segment(
-                17408,
-                &SpawnRec {
-                    size_log2: 18,
-                    ..SpawnRec::default()
-                }
-            ),
-        ))
-    };
+        module_at = 17408 + SpawnRec::MODULE_AT,
+        budget_at = 17408 + SpawnRec::BUDGET_AT,
+        rec = rec::segment(
+            17408,
+            &SpawnRec {
+                size_log2: 18,
+                ..SpawnRec::default()
+            }
+        ),
+    ));
     const ENOMEM: i64 = -12;
-    let room = parent(lease + 2);
-    assert_eq!(run_interp(&room, &c, 1 << 18), 0, "interp: the split fits");
-    assert_eq!(run_jit(&room, &c, 1 << 18), 0, "jit: the split fits");
-    let short = parent(lease + 1);
-    assert_eq!(run_interp(&short, &c, 1 << 18), ENOMEM, "interp: one short");
-    assert_eq!(run_jit(&short, &c, 1 << 18), ENOMEM, "jit: one short");
+    let base_overhead = (temen_interp::MAPS_PER_DOMAIN + temen_interp::MAPS_PER_VCPU) as i64;
+    // Root's initial window holds 2 runs in `HostMemCaps`, and `max_mappings = (maps - base_overhead) + WINDOW_RUNS`:
+    // - `base_overhead + 1` => `max_mappings = 4` (2 runs free): first protect (+2) fits (0), second (+2) => -ENOMEM.
+    // - `base_overhead + 3` => `max_mappings = 6` (4 runs free): both protects (+4) fit => 0.
+    let (mut h_tight, hs_tight) = host(&c, 1 << 18);
+    h_tight.set_grant(-1, -1, -1, base_overhead + 1);
+    assert_eq!(
+        jit_on(&p, &mut h_tight, hs_tight),
+        JitOutcome::Returned(vec![ENOMEM]),
+        "jit: first split fits (0), second refused -ENOMEM under HostMemCaps"
+    );
+    let (mut h_room, hs_room) = host(&c, 1 << 18);
+    h_room.set_grant(-1, -1, -1, base_overhead + 3);
+    assert_eq!(
+        jit_on(&p, &mut h_room, hs_room),
+        JitOutcome::Returned(vec![0]),
+        "jit: both splits fit under HostMemCaps"
+    );
 }
 
 /// A parent that only spawns from its record at 17408 (window 2^16, nothing else) and returns the

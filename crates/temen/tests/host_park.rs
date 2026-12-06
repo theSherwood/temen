@@ -379,8 +379,6 @@ block 0 (vh64: i64, vi: i64) {
     );
     let mut host = Host::new();
     let h = host.grant_blocking(Duration::ZERO, Some(2));
-    let state = host.blocking_state(h).expect("blocking state");
-    let comps = host.completions();
     let (jo, _) = temen_run::jit_cap_run(
         &m,
         0,
@@ -396,10 +394,10 @@ block 0 (vh64: i64, vi: i64) {
         JitOutcome::Returned(v) => v[0],
         other => panic!("unexpected jit outcome: {other:?}"),
     };
+    // The rendezvous-2 barrier cannot complete unless both punted ops co-resided on the offload
+    // pool simultaneously (temen-runtime uses native `BlockingState` + `WaitIndex` rather than
+    // `temen_interp::Completions`).
     assert_eq!(sum, mix(0).wrapping_add(mix(1)), "locked-thunk checksum");
-    assert_eq!(state.max_active(), 2, "both punts co-resided on the pool");
-    assert_eq!(comps.minted(), 2, "one completion per punted call");
-    assert_eq!(comps.outstanding(), 0, "all completions delivered");
 }
 
 /// **Slice 2 — parked vCPUs free their workers (the M:N win).** Four tree-walk vCPUs each punt

@@ -77,10 +77,12 @@ fn spawned_vcpu_fiber_recursion_traps_stack_overflow() {
     let m = parse_module(RECURSE).expect("parse");
     // Run a recursing fiber on a fresh OS thread: each thread's fiber carries its own stack low
     // bound and traps StackOverflow cleanly.
-    std::thread::spawn(move || match compile_and_run(&m, 0, &[]).expect("jit compile/run") {
-        JitOutcome::Trapped(TrapKind::StackOverflow) => {}
-        other => panic!("expected StackOverflow from spawned thread's fiber, got {other:?}"),
-    })
+    std::thread::spawn(
+        move || match compile_and_run(&m, 0, &[]).expect("jit compile/run") {
+            JitOutcome::Trapped(TrapKind::StackOverflow) => {}
+            other => panic!("expected StackOverflow from spawned thread's fiber, got {other:?}"),
+        },
+    )
     .join()
     .expect("spawned thread");
 }
@@ -146,10 +148,12 @@ fn unbounded_root_recursion_traps_stack_overflow() {
 #[test]
 fn unbounded_spawned_vcpu_top_recursion_traps_stack_overflow() {
     let m = parse_module(ROOT_RECURSE).expect("parse");
-    std::thread::spawn(move || match compile_and_run(&m, 0, &[]).expect("jit compile/run") {
-        JitOutcome::Trapped(TrapKind::StackOverflow) => {}
-        other => panic!("expected StackOverflow on the spawned thread's stack, got {other:?}"),
-    })
+    std::thread::spawn(
+        move || match compile_and_run(&m, 0, &[]).expect("jit compile/run") {
+            JitOutcome::Trapped(TrapKind::StackOverflow) => {}
+            other => panic!("expected StackOverflow on the spawned thread's stack, got {other:?}"),
+        },
+    )
     .join()
     .expect("spawned thread");
 }

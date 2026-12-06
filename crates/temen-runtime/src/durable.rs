@@ -181,6 +181,7 @@ pub fn arm_freeze_after_mem(
 
 /// Tick the mid-run fiber-safepoint freeze countdown (`cont.resume` / `suspend`), mirroring
 /// `temen_interp::Mem::durable_tick_arm`. No-op unless the durable state word is `STATE_ARMED`.
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub(crate) fn tick_fiber_countdown(world: &DomainWorld) {
     let Some(shadow) = world.domain.shadow_arena() else {
         return;
@@ -769,6 +770,20 @@ pub(crate) fn is_window_unwinding(world: &DomainWorld) -> bool {
         return false;
     };
     read_freeze_state(mem.as_ref(), shadow) == STATE_UNWINDING
+}
+
+/// True if `world` is durable AND its in-window freeze control word is `STATE_UNWINDING` or
+/// `STATE_ARMED` (both defer `thread.spawn` until a join/freeze drain, matching the oracle `#1655`).
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub(crate) fn is_window_unwinding_or_armed(world: &DomainWorld) -> bool {
+    let Some(shadow) = world.domain.shadow_arena() else {
+        return false;
+    };
+    let Some(mem) = world.guest_mem_arc() else {
+        return false;
+    };
+    let state = read_freeze_state(mem.as_ref(), shadow);
+    state == STATE_UNWINDING || state == temen_ir::durable_abi::STATE_ARMED
 }
 
 /// Thaw a canonical `FORMAT_VERSION = 56` durable snapshot artifact onto `engine` (either

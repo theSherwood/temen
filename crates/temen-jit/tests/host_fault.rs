@@ -38,7 +38,7 @@ impl KernelBridge for FaultyBridge {
     fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
         Err(Trap::ThreadFault)
     }
-    fn thread_spawn(&self, _: u32, _: u32, _: i64, _: i64) -> Result<i32, Trap> {
+    fn thread_spawn(&self, _: u32, _: u32, _: i64, _: i64, _: &mut FuelCell) -> Result<i32, Trap> {
         Err(Trap::ThreadFault)
     }
     fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), Trap> {
@@ -47,7 +47,14 @@ impl KernelBridge for FaultyBridge {
     fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
         Err(Trap::FiberFault)
     }
-    fn fiber_resume(&self, _: i64, _: i64, _: bool, _: &mut FuelCell, _: &mut i64) -> Result<(i32, i64), Trap> {
+    fn fiber_resume(
+        &self,
+        _: i64,
+        _: i64,
+        _: bool,
+        _: &mut FuelCell,
+        _: &mut i64,
+    ) -> Result<(i32, i64), Trap> {
         Err(Trap::FiberFault)
     }
     fn fiber_suspend(&self, _: i64) -> Result<i64, Trap> {

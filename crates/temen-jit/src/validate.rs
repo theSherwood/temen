@@ -1012,6 +1012,9 @@ pub(crate) mod x86 {
                 }
                 Abi::Kernel { .. } => {
                     regs[reg::RDI as usize] = Fact::Vmctx;
+                    if let Some(n) = frame.sret_results {
+                        regs[reg::RSI as usize] = Fact::ReturnArea(n);
+                    }
                 }
             }
             regs[reg::RSP as usize] = Fact::Stack(Some(0));

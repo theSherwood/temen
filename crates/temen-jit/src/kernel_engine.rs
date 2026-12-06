@@ -545,7 +545,14 @@ pub trait KernelBridge: Send + Sync {
 
     /// `thread.spawn`: start a concurrent OS thread running `func_idx(arg0, arg1)` in module/unit
     /// `unit_id` (`0` = base module, `>= 1` = §22 guest-JIT unit).
-    fn thread_spawn(&self, unit_id: u32, func_idx: u32, arg0: i64, arg1: i64) -> Result<i32, Trap>;
+    fn thread_spawn(
+        &self,
+        unit_id: u32,
+        func_idx: u32,
+        arg0: i64,
+        arg1: i64,
+        fuel: &mut FuelCell,
+    ) -> Result<i32, Trap>;
 
     /// `thread.join`: wait for `handle`; returns `(status, exit_val)` where `status` is `0` or
     /// `-EBADF`.
@@ -1392,9 +1399,14 @@ impl GuestMem for KernelMemory {
         )?;
         let span_len = (last - first + 1) * page;
         if prot == PageProt::None {
-            self.window.unmap_to_none(offset, span_len)?;
+            let cur_mapped = self.mapped();
             for pg in first..=last {
-                st.backed.remove(&pg);
+                let pg_off = pg * page;
+                if st.backed.remove(&pg).is_some() {
+                    self.window.unmap_to_none(pg_off, page)?;
+                } else if pg_off < cur_mapped && !self.window.protect(pg_off, page, Prot::None) {
+                    return Err(errno::ENOMEM);
+                }
                 if (pg as usize) < st.prots.len() {
                     st.prots[pg as usize] = PageProt::None;
                 }
@@ -1545,6 +1557,42 @@ impl GuestMem for KernelMemory {
     fn set_shadow_arena(&self, shadow: Option<ShadowArena>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.shadow = shadow;
+    }
+
+    fn snapshot_prefix(&self, len: usize) -> Option<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        let mapped = self.mapped().min(len as u64);
+        if mapped == 0 || self.window.base().is_null() {
+            return Some(out);
+        }
+        let page = self.page_size();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        mem::install_guard();
+        let w = self.access_window();
+        let pages = mapped.div_ceil(page);
+        for pg in 0..pages {
+            let off = pg * page;
+            if off < self.null_guard {
+                continue;
+            }
+            let chunk = ((mapped - off) as usize).min(page as usize);
+            let prot = st.prots.get(pg as usize).copied().unwrap_or(PageProt::None);
+            let temp_ro = prot == PageProt::None && self.window.protect(off, page, Prot::Ro);
+            // SAFETY: `off + chunk <= mapped <= reserved`; `try_access` catches any unmapped page
+            // fault cleanly without panicking.
+            unsafe {
+                let mut acc = mem::Access::Copy {
+                    dst: out.as_mut_ptr().add(off as usize),
+                    src: self.window.base().add(off as usize),
+                    len: chunk,
+                };
+                let _ = mem::try_access(&w, &mut acc);
+            }
+            if temp_ro {
+                let _ = self.window.protect(off, page, Prot::None);
+            }
+        }
+        Some(out)
     }
 }
 
@@ -2162,13 +2210,13 @@ std::thread_local! {
     static ACTIVE_FIBERS: core::cell::RefCell<Vec<ActiveFiberFrame>> =
         const { core::cell::RefCell::new(Vec::new()) };
     /// Running [`KernelFiber`]s owned across [`KernelFiber::resume_owned`] on this Carrier OS
-    /// thread. Each entry is boxed for stable heap address across nested resumes (a nested
-    /// `cont.resume` may grow the `Vec` while the outer frame holds a pointer to its entry). If a
-    /// hardware `SIGSEGV`/VEH `siglongjmp`s out of a fiber straight back to
-    /// [`CompiledKernelModule::run_entry_ex`], `truncate_running_kfibers` drops every orphaned
-    /// `KernelFiber` (freeing its native stack and releasing its `Arc<dyn KernelBridge>`).
-    #[allow(clippy::vec_box)]
-    static RUNNING_KFIBERS: core::cell::RefCell<Vec<Box<KernelFiber>>> =
+    /// thread. Each `KernelFiber` owns a heap-allocated `KernelFiberInner` at a stable address
+    /// across nested resumes (a nested `cont.resume` may grow the `Vec` without moving the inner
+    /// allocation or allocating per resume). If a hardware `SIGSEGV`/VEH `siglongjmp`s out of a
+    /// fiber straight back to [`CompiledKernelModule::run_entry_ex`], `truncate_running_kfibers`
+    /// drops every orphaned `KernelFiber` (freeing its native stack and releasing its
+    /// `Arc<dyn KernelBridge>`).
+    static RUNNING_KFIBERS: core::cell::RefCell<Vec<KernelFiber>> =
         const { core::cell::RefCell::new(Vec::new()) };
 }
 
@@ -2212,7 +2260,7 @@ fn running_kfiber_depth() -> usize {
 fn truncate_running_kfibers(depth: usize) {
     #[cfg(fiber_rt)]
     {
-        let orphaned: Vec<Box<KernelFiber>> = RUNNING_KFIBERS.with(|s| {
+        let orphaned: Vec<KernelFiber> = RUNNING_KFIBERS.with(|s| {
             let mut v = s.borrow_mut();
             if v.len() > depth {
                 v.drain(depth..).collect()
@@ -2345,47 +2393,166 @@ fn current_stack_limit() -> u64 {
     crate::stack_check::thread_limit()
 }
 
-/// Owned migratable native guest fiber over `temen_fiber::Fiber` + stable `Box<KernelVmCtx>`.
+/// Pooled per-fiber control state owned behind a stable heap pointer in [`KernelFiber`].
 ///
-/// Because `vmctx` has a stable heap address for the fiber's lifetime, any Carrier OS thread can
-/// claim this fiber, refresh `vmctx.fuel` and `vmctx.carrier_tls` to its own Carrier cells, and
-/// resume the native machine stack cleanly across OS threads.
+/// Combining `vmctx`, `bridge_holder`, `yield_slot`, `setjmp_table`, and `serve_results` into one
+/// pooled heap allocation eliminates per-fiber `Box` allocations on `cont.new` and per-resume
+/// boxing on `cont.resume` (`#2486`).
 #[cfg(fiber_rt)]
-pub struct KernelFiber {
+struct KernelFiberInner {
     fiber: Option<temen_fiber::Fiber>,
-    vmctx: *mut KernelVmCtx,
-    bridge_holder: *mut KernelBridgeHolder,
-    yield_slot: *mut FiberYieldSlot,
-    setjmp_table: *mut KernelSetJmpTable,
-    serve_results: *mut Vec<i64>,
+    vmctx: KernelVmCtx,
+    bridge_holder: core::mem::MaybeUninit<KernelBridgeHolder>,
+    bridge_init: bool,
+    yield_slot: FiberYieldSlot,
+    setjmp_table: KernelSetJmpTable,
+    serve_results: Vec<i64>,
     is_serve: bool,
-    _memory: Arc<KernelMemory>,
-    _module: Arc<CompiledKernelModule>,
+    _memory: Option<Arc<KernelMemory>>,
+    _module: Option<Arc<CompiledKernelModule>>,
     _fn_table: Option<Arc<KernelFnTable>>,
     started: bool,
 }
 
+#[cfg(fiber_rt)]
+impl KernelFiberInner {
+    fn blank() -> Self {
+        Self {
+            fiber: None,
+            vmctx: KernelVmCtx {
+                domain_poll: core::ptr::null(),
+                fuel: core::ptr::null_mut(),
+                runtime_ctx: core::ptr::null_mut(),
+                mem_base: core::ptr::null_mut(),
+                mem_reserved: 0,
+                mem_mapped: core::ptr::null(),
+                fn_table: core::ptr::null(),
+                fn_table_mask: 0,
+                pages: core::ptr::null(),
+                got: core::ptr::null(),
+                trap_code: AtomicI64::new(0),
+                carrier_tls: core::ptr::null_mut(),
+                stack_limit: 0,
+                setjmp_table: core::ptr::null_mut(),
+                upcall_depth: core::sync::atomic::AtomicU32::new(0),
+                durable_shadow_base: 0,
+                trampolines: core::ptr::null(),
+                trampolines_len: 0,
+            },
+            bridge_holder: core::mem::MaybeUninit::uninit(),
+            bridge_init: false,
+            yield_slot: FiberYieldSlot {
+                kind: core::cell::Cell::new(YIELD_KIND_NONE),
+                yielder: core::cell::Cell::new(core::ptr::null()),
+            },
+            setjmp_table: KernelSetJmpTable::new(),
+            serve_results: Vec::new(),
+            is_serve: false,
+            _memory: None,
+            _module: None,
+            _fn_table: None,
+            started: false,
+        }
+    }
+}
+
+#[cfg(fiber_rt)]
+struct PooledFiberInner(*mut KernelFiberInner);
+
+// SAFETY: Pooled `KernelFiberInner` entries are idle, exclusively owned by the pool, and hold no
+// live `Fiber`, `Arc`, or Carrier pointers.
+#[cfg(fiber_rt)]
+unsafe impl Send for PooledFiberInner {}
+
+#[cfg(fiber_rt)]
+const MAX_POOLED_FIBER_INNERS: usize = 64;
+
+#[cfg(fiber_rt)]
+static FIBER_INNER_POOL: Mutex<Vec<PooledFiberInner>> = Mutex::new(Vec::new());
+
+#[cfg(fiber_rt)]
+fn alloc_fiber_inner() -> *mut KernelFiberInner {
+    if let Some(p) = FIBER_INNER_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+    {
+        return p.0;
+    }
+    Box::into_raw(Box::new(KernelFiberInner::blank()))
+}
+
+#[cfg(fiber_rt)]
+unsafe fn release_fiber_inner(raw: *mut KernelFiberInner) {
+    // Drop the `Fiber` stack FIRST before clearing the control fields its closure references.
+    (*raw).fiber.take();
+    if (*raw).bridge_init {
+        (*raw).bridge_init = false;
+        (*raw).bridge_holder.assume_init_drop();
+    }
+    (*raw)._memory = None;
+    (*raw)._module = None;
+    (*raw)._fn_table = None;
+    (*raw).setjmp_table.reset();
+    (*raw).serve_results.clear();
+    (*raw).is_serve = false;
+    (*raw).started = false;
+    (*raw).vmctx.domain_poll = core::ptr::null();
+    (*raw).vmctx.fuel = core::ptr::null_mut();
+    (*raw).vmctx.runtime_ctx = core::ptr::null_mut();
+    (*raw).vmctx.mem_base = core::ptr::null_mut();
+    (*raw).vmctx.mem_reserved = 0;
+    (*raw).vmctx.mem_mapped = core::ptr::null();
+    (*raw).vmctx.fn_table = core::ptr::null();
+    (*raw).vmctx.fn_table_mask = 0;
+    (*raw).vmctx.pages = core::ptr::null();
+    (*raw).vmctx.got = core::ptr::null();
+    (*raw).vmctx.trap_code.store(0, Ordering::Relaxed);
+    (*raw).vmctx.carrier_tls = core::ptr::null_mut();
+    (*raw).vmctx.stack_limit = 0;
+    (*raw).vmctx.setjmp_table = core::ptr::null_mut();
+    (*raw).vmctx.upcall_depth.store(0, Ordering::Relaxed);
+    (*raw).vmctx.durable_shadow_base = 0;
+    (*raw).vmctx.trampolines = core::ptr::null();
+    (*raw).vmctx.trampolines_len = 0;
+    (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
+    (*raw).yield_slot.yielder.set(core::ptr::null());
+
+    let mut pool = FIBER_INNER_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < MAX_POOLED_FIBER_INNERS {
+        pool.push(PooledFiberInner(raw));
+    } else {
+        drop(pool);
+        drop(Box::from_raw(raw));
+    }
+}
+
+/// Owned migratable native guest fiber over `temen_fiber::Fiber` + stable pooled `KernelFiberInner`.
+///
+/// Because `KernelFiberInner` lives at a stable heap address for the fiber's lifetime, any Carrier
+/// OS thread can claim this fiber, refresh `vmctx.fuel` and `vmctx.carrier_tls` to its own Carrier
+/// cells, and resume the native machine stack cleanly across OS threads with zero per-switch heap
+/// allocation.
+#[cfg(fiber_rt)]
+pub struct KernelFiber {
+    inner: *mut KernelFiberInner,
+}
+
 // SAFETY: `Domain::claim_fiber_resume` enforces exclusive single-Carrier access to `KernelFiber`
-// whenever it is running or migrated; `temen_fiber::Fiber` is `Send`, and `vmctx` /
-// `bridge_holder` / `yield_slot` / `setjmp_table` are exclusively owned by this `KernelFiber`.
+// whenever it is running or migrated; `temen_fiber::Fiber` is `Send`, and `KernelFiberInner` is
+// exclusively owned by this `KernelFiber`.
 #[cfg(fiber_rt)]
 unsafe impl Send for KernelFiber {}
 
 #[cfg(fiber_rt)]
 impl Drop for KernelFiber {
     fn drop(&mut self) {
-        // Drop the `Fiber` stack FIRST before freeing the allocations its closure references.
-        self.fiber.take();
-        // SAFETY: all pointers were created via `Box::into_raw` in `try_new_*` and are no
-        // longer aliased once `self.fiber` has been dropped.
-        unsafe {
-            drop(Box::from_raw(self.vmctx));
-            drop(Box::from_raw(self.yield_slot));
-            drop(Box::from_raw(self.bridge_holder));
-            drop(Box::from_raw(self.setjmp_table));
-            if !self.serve_results.is_null() {
-                drop(Box::from_raw(self.serve_results));
-            }
+        if !self.inner.is_null() {
+            let raw = self.inner;
+            self.inner = core::ptr::null_mut();
+            // SAFETY: `raw` is exclusively owned by `self` and was allocated via
+            // `alloc_fiber_inner`.
+            unsafe { release_fiber_inner(raw) };
         }
     }
 }
@@ -2450,49 +2617,61 @@ impl KernelFiber {
                 module.trampolines.len(),
             ),
         };
-        let bridge_holder = Box::into_raw(Box::new(KernelBridgeHolder { bridge }));
-        let setjmp_table = Box::into_raw(Box::new(KernelSetJmpTable::new()));
-        let vmctx = Box::into_raw(Box::new(KernelVmCtx {
-            domain_poll: domain_poll as *const AtomicU64,
-            fuel: core::ptr::null_mut(),
-            runtime_ctx: bridge_holder as *mut c_void,
-            mem_base: memory.base(),
-            mem_reserved: memory.reserved(),
-            mem_mapped: memory.mapped_ptr(),
-            fn_table: tbl_ptr,
-            fn_table_mask: tbl_mask,
-            pages: memory.access_table_ptr(),
-            got: core::ptr::null(),
-            trap_code: AtomicI64::new(0),
-            carrier_tls: core::ptr::null_mut(),
-            stack_limit: 0,
-            setjmp_table: setjmp_table as *mut c_void,
-            upcall_depth: core::sync::atomic::AtomicU32::new(0),
-            durable_shadow_base,
-            trampolines: tramp_ptr,
-            trampolines_len: tramp_len,
-        }));
-        let yield_slot = Box::into_raw(Box::new(FiberYieldSlot {
-            kind: core::cell::Cell::new(YIELD_KIND_NONE),
-            yielder: core::cell::Cell::new(core::ptr::null()),
-        }));
-        let vmctx_addr = vmctx as usize;
-        let slot_addr = yield_slot as usize;
+        let raw = alloc_fiber_inner();
+        let (vmctx_addr, slot_addr) = unsafe {
+            (*raw).bridge_holder.write(KernelBridgeHolder { bridge });
+            (*raw).bridge_init = true;
+            (*raw).setjmp_table.reset();
+            let bridge_ptr = (*raw).bridge_holder.as_mut_ptr() as *mut c_void;
+            let setjmp_ptr = (&raw mut (*raw).setjmp_table) as *mut c_void;
+            (*raw).vmctx = KernelVmCtx {
+                domain_poll: domain_poll as *const AtomicU64,
+                fuel: core::ptr::null_mut(),
+                runtime_ctx: bridge_ptr,
+                mem_base: memory.base(),
+                mem_reserved: memory.reserved(),
+                mem_mapped: memory.mapped_ptr(),
+                fn_table: tbl_ptr,
+                fn_table_mask: tbl_mask,
+                pages: memory.access_table_ptr(),
+                got: core::ptr::null(),
+                trap_code: AtomicI64::new(0),
+                carrier_tls: core::ptr::null_mut(),
+                stack_limit: 0,
+                setjmp_table: setjmp_ptr,
+                upcall_depth: core::sync::atomic::AtomicU32::new(0),
+                durable_shadow_base,
+                trampolines: tramp_ptr,
+                trampolines_len: tramp_len,
+            };
+            (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
+            (*raw).yield_slot.yielder.set(core::ptr::null());
+            (*raw).is_serve = false;
+            (*raw).started = false;
+            ((*raw)._memory, (*raw)._fn_table) = (Some(memory), fn_table);
+            (
+                (&raw mut (*raw).vmctx) as usize,
+                (&raw mut (*raw).yield_slot) as usize,
+            )
+        };
         let mod_clone = Arc::clone(&module);
+        unsafe {
+            (*raw)._module = Some(module);
+        }
 
         let Some(fiber) = temen_fiber::Fiber::new(KERNEL_FIBER_STACK_BYTES, move |y, first_arg| {
             let y_ptr = y as *const temen_fiber::Yielder;
             let s_ptr = slot_addr as *const FiberYieldSlot;
-            // SAFETY: `s_ptr` points into `KernelFiber.yield_slot`, exclusively owned by the
+            // SAFETY: `s_ptr` points into `KernelFiberInner.yield_slot`, exclusively owned by the
             // currently-resuming Carrier; `y` stays pinned on this fiber's stack across yields
             // and cross-thread migrations until this closure returns.
             unsafe {
                 (*s_ptr).yielder.set(y_ptr);
             }
             let vm_ptr = vmctx_addr as *mut KernelVmCtx;
-            // SAFETY: `vm_ptr` points into `KernelFiber.vmctx`, which outlives `KernelFiber.fiber`
-            // (`Drop` releases `fiber` first) and has fresh `fuel` / `carrier_tls` written by the
-            // resuming Carrier before each `resume`.
+            // SAFETY: `vm_ptr` points into `KernelFiberInner.vmctx`, which outlives
+            // `KernelFiberInner.fiber` (`Drop` releases `fiber` first) and has fresh `fuel` /
+            // `carrier_tls` written by the resuming Carrier before each `resume`.
             unsafe {
                 (*vm_ptr).stack_limit = y.stack_low();
             }
@@ -2506,29 +2685,14 @@ impl KernelFiber {
                 }
             }
         }) else {
-            // SAFETY: `fiber` was never created; free the four boxes before returning error.
-            unsafe {
-                drop(Box::from_raw(vmctx));
-                drop(Box::from_raw(yield_slot));
-                drop(Box::from_raw(bridge_holder));
-                drop(Box::from_raw(setjmp_table));
-            }
+            unsafe { release_fiber_inner(raw) };
             return Err(Trap::FiberFault);
         };
 
-        Ok(KernelFiber {
-            fiber: Some(fiber),
-            vmctx,
-            bridge_holder,
-            yield_slot,
-            setjmp_table,
-            serve_results: core::ptr::null_mut(),
-            is_serve: false,
-            _memory: memory,
-            _module: module,
-            _fn_table: fn_table,
-            started: false,
-        })
+        unsafe {
+            (*raw).fiber = Some(fiber);
+        }
+        Ok(KernelFiber { inner: raw })
     }
 
     /// Create a fresh unstarted [`KernelFiber`] for a §12a `ServeHandler` targeting arbitrary
@@ -2568,38 +2732,50 @@ impl KernelFiber {
                 module.trampolines.len(),
             ),
         };
-        let bridge_holder = Box::into_raw(Box::new(KernelBridgeHolder { bridge }));
-        let setjmp_table = Box::into_raw(Box::new(KernelSetJmpTable::new()));
-        let serve_results = Box::into_raw(Box::new(vec![0i64; usize::from(nresults)]));
-        let vmctx = Box::into_raw(Box::new(KernelVmCtx {
-            domain_poll: domain_poll as *const AtomicU64,
-            fuel: core::ptr::null_mut(),
-            runtime_ctx: bridge_holder as *mut c_void,
-            mem_base: memory.base(),
-            mem_reserved: memory.reserved(),
-            mem_mapped: memory.mapped_ptr(),
-            fn_table: tbl_ptr,
-            fn_table_mask: tbl_mask,
-            pages: memory.access_table_ptr(),
-            got: core::ptr::null(),
-            trap_code: AtomicI64::new(0),
-            carrier_tls: core::ptr::null_mut(),
-            stack_limit: 0,
-            setjmp_table: setjmp_table as *mut c_void,
-            upcall_depth: core::sync::atomic::AtomicU32::new(0),
-            durable_shadow_base,
-            trampolines: tramp_ptr,
-            trampolines_len: tramp_len,
-        }));
-        let yield_slot = Box::into_raw(Box::new(FiberYieldSlot {
-            kind: core::cell::Cell::new(YIELD_KIND_NONE),
-            yielder: core::cell::Cell::new(core::ptr::null()),
-        }));
-        let vmctx_addr = vmctx as usize;
-        let slot_addr = yield_slot as usize;
-        let res_addr = serve_results as usize;
-        let tramp_addr = tramp as usize;
+        let raw = alloc_fiber_inner();
         let mem_base_addr = memory.base() as usize;
+        let (vmctx_addr, slot_addr, res_addr) = unsafe {
+            (*raw).bridge_holder.write(KernelBridgeHolder { bridge });
+            (*raw).bridge_init = true;
+            (*raw).setjmp_table.reset();
+            (*raw).serve_results.clear();
+            (*raw).serve_results.resize(usize::from(nresults), 0i64);
+            let bridge_ptr = (*raw).bridge_holder.as_mut_ptr() as *mut c_void;
+            let setjmp_ptr = (&raw mut (*raw).setjmp_table) as *mut c_void;
+            (*raw).vmctx = KernelVmCtx {
+                domain_poll: domain_poll as *const AtomicU64,
+                fuel: core::ptr::null_mut(),
+                runtime_ctx: bridge_ptr,
+                mem_base: memory.base(),
+                mem_reserved: memory.reserved(),
+                mem_mapped: memory.mapped_ptr(),
+                fn_table: tbl_ptr,
+                fn_table_mask: tbl_mask,
+                pages: memory.access_table_ptr(),
+                got: core::ptr::null(),
+                trap_code: AtomicI64::new(0),
+                carrier_tls: core::ptr::null_mut(),
+                stack_limit: 0,
+                setjmp_table: setjmp_ptr,
+                upcall_depth: core::sync::atomic::AtomicU32::new(0),
+                durable_shadow_base,
+                trampolines: tramp_ptr,
+                trampolines_len: tramp_len,
+            };
+            (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
+            (*raw).yield_slot.yielder.set(core::ptr::null());
+            (*raw).is_serve = true;
+            (*raw).started = false;
+            (*raw)._memory = Some(memory);
+            (*raw)._module = Some(module);
+            (*raw)._fn_table = fn_table;
+            (
+                (&raw mut (*raw).vmctx) as usize,
+                (&raw mut (*raw).yield_slot) as usize,
+                (&raw mut (*raw).serve_results) as usize,
+            )
+        };
+        let tramp_addr = tramp as usize;
         let tbl_addr = tbl_ptr as usize;
 
         let Some(fiber) = temen_fiber::Fiber::new(KERNEL_FIBER_STACK_BYTES, move |y, _| {
@@ -2637,64 +2813,45 @@ impl KernelFiber {
             }
             0
         }) else {
-            unsafe {
-                drop(Box::from_raw(vmctx));
-                drop(Box::from_raw(yield_slot));
-                drop(Box::from_raw(bridge_holder));
-                drop(Box::from_raw(setjmp_table));
-                drop(Box::from_raw(serve_results));
-            }
+            unsafe { release_fiber_inner(raw) };
             return Err(Trap::FiberFault);
         };
 
-        Ok(KernelFiber {
-            fiber: Some(fiber),
-            vmctx,
-            bridge_holder,
-            yield_slot,
-            setjmp_table,
-            serve_results,
-            is_serve: true,
-            _memory: memory,
-            _module: module,
-            _fn_table: fn_table,
-            started: false,
-        })
+        unsafe {
+            (*raw).fiber = Some(fiber);
+        }
+        Ok(KernelFiber { inner: raw })
     }
 
     /// Take the multi-result vector produced by a completed [`Self::try_new_serve`] fiber.
     pub fn take_serve_results(&mut self) -> Vec<i64> {
-        if self.serve_results.is_null() {
+        if self.inner.is_null() {
             return Vec::new();
         }
-        unsafe { core::mem::take(&mut *self.serve_results) }
+        unsafe { core::mem::take(&mut (*self.inner).serve_results) }
     }
 
-    /// Resume this fiber on the calling Carrier, binding `fuel` and `carrier_tls` for the slice.
-    pub fn resume(
-        &mut self,
+    /// Resume a raw `KernelFiberInner` pointer on the calling Carrier without moving or boxing.
+    unsafe fn resume_raw(
+        raw: *mut KernelFiberInner,
         val: i64,
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
     ) -> KernelFiberStep {
-        let Some(ref mut fiber) = self.fiber else {
+        let Some(ref mut fiber) = (*raw).fiber else {
             return KernelFiberStep::Trapped(Trap::FiberFault);
         };
         // Exact IR fuel parity: `cont.resume` already charged 1 safepoint on entry to the fiber;
         // compensate for the fiber function prologue's `emit_safepoint` on first entry only.
-        if !self.started {
-            self.started = true;
-            if !self.is_serve && fuel.metered {
+        if !(*raw).started {
+            (*raw).started = true;
+            if !(*raw).is_serve && fuel.metered {
                 fuel.remaining = fuel.remaining.saturating_add(1);
             }
         }
-        // SAFETY: `&mut self` guarantees exclusive access while not running; `vmctx` and
-        // `yield_slot` remain live until `Drop`.
-        unsafe {
-            (*self.vmctx).fuel = fuel as *mut FuelCell;
-            (*self.vmctx).carrier_tls = carrier_tls as *mut i64;
-            (*self.yield_slot).kind.set(YIELD_KIND_NONE);
-        }
+        (*raw).vmctx.fuel = fuel as *mut FuelCell;
+        (*raw).vmctx.carrier_tls = carrier_tls as *mut i64;
+        (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
 
         // Push onto the *resuming* OS thread's `ACTIVE_FIBERS` stack so migrated fibers always
         // resolve their own `Yielder` on whichever Carrier runs their next slice (D57).
@@ -2706,10 +2863,14 @@ impl KernelFiber {
                 });
             }
         }
-        let fiber_fault_range = self._memory.window.fault_range();
+        let fiber_fault_range = (*raw)
+            ._memory
+            .as_ref()
+            .map_or((0, 0), |m| m.window.fault_range());
+        let yield_slot_ptr = &raw mut (*raw).yield_slot;
         ACTIVE_FIBERS.with(|s| {
             s.borrow_mut().push(ActiveFiberFrame {
-                yield_slot: self.yield_slot,
+                yield_slot: yield_slot_ptr,
                 fiber_fault_range,
             });
         });
@@ -2719,30 +2880,40 @@ impl KernelFiber {
         drop(_active_guard);
 
         // Detach Carrier pointers before returning so no dangling pointer can ever be observed.
-        unsafe {
-            (*self.vmctx).fuel = core::ptr::null_mut();
-            (*self.vmctx).carrier_tls = core::ptr::null_mut();
-        }
+        (*raw).vmctx.fuel = core::ptr::null_mut();
+        (*raw).vmctx.carrier_tls = core::ptr::null_mut();
 
         match st {
             temen_fiber::State::Yielded(v) => {
-                // SAFETY: exclusive access after `resume` returned.
-                let kind = unsafe { (*self.yield_slot).kind.get() };
+                let kind = (*raw).yield_slot.kind.get();
                 match kind {
                     YIELD_KIND_PARK => KernelFiberStep::Parked,
                     _ => KernelFiberStep::Suspended(v as i64),
                 }
             }
             temen_fiber::State::Complete(v) => {
-                self.fiber = None;
-                // SAFETY: exclusive access after `resume` returned.
-                if let Some(trap) = unsafe { (*self.vmctx).take_trap() } {
+                (*raw).fiber = None;
+                if let Some(trap) = (*raw).vmctx.take_trap() {
                     KernelFiberStep::Trapped(trap)
                 } else {
                     KernelFiberStep::Complete(v as i64)
                 }
             }
         }
+    }
+
+    /// Resume this fiber on the calling Carrier, binding `fuel` and `carrier_tls` for the slice.
+    pub fn resume(
+        &mut self,
+        val: i64,
+        fuel: &mut FuelCell,
+        carrier_tls: &mut i64,
+    ) -> KernelFiberStep {
+        if self.inner.is_null() {
+            return KernelFiberStep::Trapped(Trap::FiberFault);
+        }
+        // SAFETY: `&mut self` guarantees exclusive Carrier access while not running.
+        unsafe { Self::resume_raw(self.inner, val, fuel, carrier_tls) }
     }
 
     /// Resume `self` while stashing its ownership in the Carrier's thread-local
@@ -2766,28 +2937,25 @@ impl KernelFiber {
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
     ) -> (Option<KernelFiber>, KernelFiberStep, Vec<i64>) {
-        let mut boxed = Box::new(self);
-        let ptr: *mut KernelFiber = &mut *boxed;
-        RUNNING_KFIBERS.with(|s| s.borrow_mut().push(boxed));
-        // SAFETY: `boxed` lives on the heap inside `RUNNING_KFIBERS` at a stable address for the
-        // entire call (nested resumes may grow the `Vec`, not move the boxed `KernelFiber`), and
+        let raw = self.inner;
+        RUNNING_KFIBERS.with(|s| s.borrow_mut().push(self));
+        // SAFETY: `raw` lives on the heap inside `RUNNING_KFIBERS` at a stable address for the
+        // entire call (nested resumes may grow the `Vec`, not move `KernelFiberInner`), and
         // exclusive single-Carrier access is upheld by the caller.
-        let step = unsafe { (*ptr).resume(val, fuel, carrier_tls) };
-        let mut boxed = RUNNING_KFIBERS.with(|s| s.borrow_mut().pop());
+        let step = unsafe { Self::resume_raw(raw, val, fuel, carrier_tls) };
+        let mut kf = RUNNING_KFIBERS.with(|s| s.borrow_mut().pop());
         match step {
-            KernelFiberStep::Suspended(_) | KernelFiberStep::Parked => {
-                (boxed.map(|b| *b), step, Vec::new())
-            }
+            KernelFiberStep::Suspended(_) | KernelFiberStep::Parked => (kf, step, Vec::new()),
             KernelFiberStep::Complete(_) => {
-                let vals = boxed
+                let vals = kf
                     .as_mut()
-                    .map(|b| b.take_serve_results())
+                    .map(|f| f.take_serve_results())
                     .unwrap_or_default();
-                drop(boxed);
+                drop(kf);
                 (None, step, vals)
             }
             KernelFiberStep::Trapped(_) => {
-                drop(boxed);
+                drop(kf);
                 (None, step, Vec::new())
             }
         }
@@ -2796,17 +2964,22 @@ impl KernelFiber {
     /// Borrow the active portion of this parked fiber's native stack (`[sp, top)`), or `None` if
     /// not yet started or already finished.
     pub fn parked_stack_slice(&self) -> Option<&[u8]> {
-        if !self.started {
-            return None;
-        }
-        let f = self.fiber.as_ref()?;
-        let (lo, hi) = f.parked_extent();
-        if lo.is_null() || hi <= lo {
+        if self.inner.is_null() {
             return None;
         }
         // SAFETY: `self` is parked (not currently running on any carrier) and owns the stack;
         // `parked_extent()` returns `[saved_sp, stack_top)` within the allocated stack mapping.
-        Some(unsafe { core::slice::from_raw_parts(lo, hi.offset_from(lo) as usize) })
+        unsafe {
+            if !(*self.inner).started {
+                return None;
+            }
+            let f = (*self.inner).fiber.as_ref()?;
+            let (lo, hi) = f.parked_extent();
+            if lo.is_null() || hi <= lo {
+                return None;
+            }
+            Some(core::slice::from_raw_parts(lo, hi.offset_from(lo) as usize))
+        }
     }
 }
 
@@ -3005,7 +3178,8 @@ unsafe extern "C" fn krt_thread_spawn(
     let ctx = &*vmctx;
     let unit_id = (target >> 32) as u32;
     let func_idx = target as u32;
-    match bridge_of(ctx).thread_spawn(unit_id, func_idx, arg0, arg1) {
+    let fuel = &mut *ctx.fuel;
+    match bridge_of(ctx).thread_spawn(unit_id, func_idx, arg0, arg1, fuel) {
         Ok(h) => h,
         Err(t) => {
             ctx.raise_trap(t);
@@ -3340,6 +3514,10 @@ mod ksetjmp {
             }
         }
 
+        pub(super) fn reset(&mut self) {
+            self.live = 0;
+        }
+
         fn push(&mut self, token: u64, fp: usize, upcall_depth: u32) -> *mut c_void {
             if self.live == self.slots.len() {
                 self.slots.push(Checkpoint {
@@ -3498,6 +3676,7 @@ mod ksetjmp {
         pub(super) fn new() -> Self {
             Self
         }
+        pub(super) fn reset(&mut self) {}
     }
 }
 
@@ -3508,8 +3687,8 @@ use ksetjmp::KernelSetJmpTable;
 #[inline]
 fn clif_ty(t: ValType) -> Result<Type, KernelCompileError> {
     match t {
-        ValType::I32 | ValType::Ref | ValType::Cap => Ok(I32),
-        ValType::I64 => Ok(I64),
+        ValType::I32 | ValType::Cap => Ok(I32),
+        ValType::I64 | ValType::Ref => Ok(I64),
         ValType::F32 => Ok(F32),
         ValType::F64 => Ok(F64),
         ValType::V128 => Ok(I8X16),
@@ -3732,10 +3911,7 @@ fn compile_kernel_unit_inner(
         builder.symbol("krt_setjmp_slot", ksetjmp::krt_setjmp_slot as *const u8);
         builder.symbol("krt_setjmp_leave", ksetjmp::krt_setjmp_leave as *const u8);
         builder.symbol("krt_longjmp", ksetjmp::krt_longjmp as *const u8);
-        builder.symbol(
-            "krt_libc_setjmp",
-            ksetjmp::setjmp_addr() as *const u8,
-        );
+        builder.symbol("krt_libc_setjmp", ksetjmp::setjmp_addr() as *const u8);
     }
     if let Some(addr) = crate::trap_capture_addr() {
         builder.symbol("krt_trap_capture", addr as *const u8);
@@ -3752,7 +3928,9 @@ fn compile_kernel_unit_inner(
             .map_err(|e| KernelCompileError::Backend(e.to_string()))
     };
 
-    let trap_capture = if m.debug_info.is_some() && crate::trap_capture_addr().is_some() {
+    let trap_capture = if m.debug_info.as_ref().is_some_and(|di| !di.locs.is_empty())
+        && crate::trap_capture_addr().is_some()
+    {
         Some(decl_host(&mut jit, "krt_trap_capture")?)
     } else {
         None
@@ -3783,20 +3961,14 @@ fn compile_kernel_unit_inner(
         trap_capture,
     };
 
-    // Declare all guest functions with `CallConv::Tail` and hidden param 0 = `vmctx: I64`.
+    // Declare all guest functions with `CallConv::Tail` and hidden param 0 = `vmctx: I64`
+    // (plus param 1 = `sret: I64` return-area pointer when `results.len() > MAX_REG_RESULTS`).
     let mut func_ids: Vec<FuncId> = Vec::with_capacity(m.funcs.len());
     let mut type_ids: Vec<TypeId> = Vec::with_capacity(m.funcs.len());
     let mut func_arities: Vec<(u16, u8)> = Vec::with_capacity(m.funcs.len());
 
     for (idx, f) in m.funcs.iter().enumerate() {
-        let mut sig = Signature::new(CallConv::Tail);
-        sig.params.push(AbiParam::new(I64)); // vmctx
-        for &p in &f.params {
-            sig.params.push(AbiParam::new(clif_ty(p)?));
-        }
-        for &r in &f.results {
-            sig.returns.push(AbiParam::new(clif_ty(r)?));
-        }
+        let sig = kernel_sig(&f.params, &f.results)?;
         let id = jit
             .declare_function(&format!("kf_{idx}"), Linkage::Local, &sig)
             .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
@@ -3892,10 +4064,7 @@ fn compile_kernel_unit_inner(
     let mut ctx = jit.make_context();
 
     let kept_slot: Option<(&crate::CodeDir, [u8; 32])> = code_dir.and_then(|dir| {
-        if unit_id != 0
-            || ref_func_slots.is_some()
-            || srcloc_map.is_some()
-            || var_labels.is_some()
+        if unit_id != 0 || ref_func_slots.is_some() || srcloc_map.is_some() || var_labels.is_some()
         {
             return None;
         }
@@ -3914,6 +4083,11 @@ fn compile_kernel_unit_inner(
         Some((dir, key))
     });
 
+    let sret_for = |i: usize| {
+        m.funcs
+            .get(i)
+            .and_then(|f| uses_sret(&f.results).then_some(f.results.len() as u32))
+    };
     let resolve_krt = |name: &str| kernel_thunk_sig(name, c_cc);
     let replayed = if let Some((dir, key)) = kept_slot {
         if let Some(emitted) = dir
@@ -3921,9 +4095,14 @@ fn compile_kernel_unit_inner(
             .filter(|code| code.fits_with(&func_ids, &resolve_krt))
         {
             emitted
-                .replay_with(&mut jit, &func_ids, &resolve_krt, &guest, &callee, &|_| {
-                    None
-                })
+                .replay_with(
+                    &mut jit,
+                    &func_ids,
+                    &resolve_krt,
+                    &guest,
+                    &callee,
+                    &sret_for,
+                )
                 .map_err(map_jit_err)?
                 .is_some()
         } else {
@@ -3938,15 +4117,7 @@ fn compile_kernel_unit_inner(
         let mut keep_code = kept_slot.map(|_| crate::code_dir::EmittedCode::default());
         for (idx, f) in m.funcs.iter().enumerate() {
             ctx.clear();
-            let mut sig = Signature::new(CallConv::Tail);
-            sig.params.push(AbiParam::new(I64));
-            for &p in &f.params {
-                sig.params.push(AbiParam::new(clif_ty(p)?));
-            }
-            for &r in &f.results {
-                sig.returns.push(AbiParam::new(clif_ty(r)?));
-            }
-            ctx.func.signature = sig;
+            ctx.func.signature = kernel_sig(&f.params, &f.results)?;
             if var_labels.is_some() {
                 ctx.func.collect_debug_info();
             }
@@ -3999,13 +4170,14 @@ fn compile_kernel_unit_inner(
                 &mut fb_ctx,
             )?;
 
+            let sret_n = sret_for(idx);
             let checked = crate::validate::compile_verified(
                 jit.isa(),
                 &mut ctx,
                 func_ids[idx],
                 crate::validate::Entry::Guest(&guest),
                 &callee,
-                None,
+                sret_n,
             )
             .map_err(map_jit_err)?;
             #[cfg(all(any(test, feature = "validator-mutants"), target_arch = "x86_64"))]
@@ -4023,7 +4195,7 @@ fn compile_kernel_unit_inner(
                 own: guest.own.to_vec(),
                 type_hashes: guest.type_hashes.to_vec(),
                 contract: callee(func_ids[idx].as_u32()),
-                sret_results: None,
+                sret_results: sret_n,
             });
             code_bytes = code_bytes.saturating_add(checked.bytes().len());
             if let Some(ref mut emitted) = keep_code {
@@ -4122,39 +4294,27 @@ fn compile_kernel_unit_inner(
             let res_ptr = b.block_params(entry)[1];
             let vmctx = b.block_params(entry)[4];
 
-            let mut call_args = Vec::with_capacity(1 + f.params.len());
+            let sret = uses_sret(&f.results);
+            let mut call_args = Vec::with_capacity(1 + usize::from(sret) + f.params.len());
             call_args.push(vmctx);
+            if sret {
+                call_args.push(res_ptr);
+            }
             for (i, &pt) in f.params.iter().enumerate() {
                 let raw = b
                     .ins()
                     .load(I64, MemFlags::trusted(), args_ptr, (i * 8) as i32);
-                let v = match pt {
-                    ValType::I32 | ValType::Ref | ValType::Cap => b.ins().ireduce(I32, raw),
-                    ValType::I64 => raw,
-                    ValType::F32 => {
-                        let lo = b.ins().ireduce(I32, raw);
-                        b.ins().bitcast(F32, MemFlags::new(), lo)
-                    }
-                    ValType::F64 => b.ins().bitcast(F64, MemFlags::new(), raw),
-                    ValType::V128 => unreachable!(),
-                };
+                let v = decode_slot_val(&mut b, pt, raw);
                 call_args.push(v);
             }
             let call = b.ins().call(callee_ref, &call_args);
-            let results: Vec<Value> = b.inst_results(call).to_vec();
-            for (i, (&rt, &val)) in f.results.iter().zip(results.iter()).enumerate() {
-                let wide = match rt {
-                    ValType::I32 | ValType::Ref | ValType::Cap => b.ins().uextend(I64, val),
-                    ValType::I64 => val,
-                    ValType::F32 => {
-                        let bits = b.ins().bitcast(I32, MemFlags::new(), val);
-                        b.ins().uextend(I64, bits)
-                    }
-                    ValType::F64 => b.ins().bitcast(I64, MemFlags::new(), val),
-                    ValType::V128 => unreachable!(),
-                };
-                b.ins()
-                    .store(MemFlags::trusted(), wide, res_ptr, (i * 8) as i32);
+            if !sret {
+                let results: Vec<Value> = b.inst_results(call).to_vec();
+                for (i, (&rt, &val)) in f.results.iter().zip(results.iter()).enumerate() {
+                    let wide = encode_slot_val(&mut b, rt, val);
+                    b.ins()
+                        .store(MemFlags::trusted(), wide, res_ptr, (i * 8) as i32);
+                }
             }
             b.ins().return_(&[]);
             b.finalize();
@@ -4375,6 +4535,64 @@ struct KernelTypeContracts {
     own: Vec<u32>,
 }
 
+/// Maximum register return count before switching to hidden `sret` return-area pointer in param 1
+/// (`rsi` on SysV x86-64). Matches `validate::Fact::ReturnArea` and keeps Cranelift's Tail CC
+/// target-independent (`#9510`).
+const MAX_REG_RESULTS: usize = 4;
+
+#[inline]
+fn uses_sret(results: &[ValType]) -> bool {
+    results.len() > MAX_REG_RESULTS
+}
+
+fn kernel_sig(params: &[ValType], results: &[ValType]) -> Result<Signature, KernelCompileError> {
+    if uses_sret(results) && results.contains(&ValType::V128) {
+        return Err(KernelCompileError::Unsupported(
+            "v128 in a many-result signature",
+        ));
+    }
+    let mut sig = Signature::new(CallConv::Tail);
+    sig.params.push(AbiParam::new(I64)); // vmctx (rdi)
+    if uses_sret(results) {
+        sig.params.push(AbiParam::new(I64)); // sret return-area ptr (rsi)
+    }
+    for &p in params {
+        sig.params.push(AbiParam::new(clif_ty(p)?));
+    }
+    if !uses_sret(results) {
+        for &r in results {
+            sig.returns.push(AbiParam::new(clif_ty(r)?));
+        }
+    }
+    Ok(sig)
+}
+
+fn encode_slot_val(b: &mut FunctionBuilder, ty: ValType, val: Value) -> Value {
+    match ty {
+        ValType::I32 | ValType::Cap => b.ins().uextend(I64, val),
+        ValType::I64 | ValType::Ref => val,
+        ValType::F32 => {
+            let bits = b.ins().bitcast(I32, MemFlags::new(), val);
+            b.ins().uextend(I64, bits)
+        }
+        ValType::F64 => b.ins().bitcast(I64, MemFlags::new(), val),
+        ValType::V128 => unreachable!("v128 excluded from scalar slots"),
+    }
+}
+
+fn decode_slot_val(b: &mut FunctionBuilder, ty: ValType, raw: Value) -> Value {
+    match ty {
+        ValType::I32 | ValType::Cap => b.ins().ireduce(I32, raw),
+        ValType::I64 | ValType::Ref => raw,
+        ValType::F32 => {
+            let lo = b.ins().ireduce(I32, raw);
+            b.ins().bitcast(F32, MemFlags::new(), lo)
+        }
+        ValType::F64 => b.ins().bitcast(F64, MemFlags::new(), raw),
+        ValType::V128 => unreachable!("v128 excluded from scalar slots"),
+    }
+}
+
 fn kernel_type_contracts(
     m: &IrModule,
     func_type_ids: &[TypeId],
@@ -4393,14 +4611,7 @@ fn kernel_type_contracts(
             if let Some(pos) = hashes.iter().position(|&h| h == hash) {
                 return Ok(pos as u32);
             }
-            let mut sig = Signature::new(CallConv::Tail);
-            sig.params.push(AbiParam::new(I64));
-            for &p in params {
-                sig.params.push(AbiParam::new(clif_ty(p)?));
-            }
-            for &r in results {
-                sig.returns.push(AbiParam::new(clif_ty(r)?));
-            }
+            let sig = kernel_sig(params, results)?;
             let mut c = crate::validate::contract(&sig);
             if let Some(c) = c.as_mut() {
                 c.args = &[crate::validate::ArgTag::Vmctx];
@@ -4435,6 +4646,8 @@ struct LowerCtx<'a> {
     unit_id: u32,
     ref_func_slots: Option<&'a [u32]>,
     vmctx: Variable,
+    sret: Option<Variable>,
+    results: &'a [ValType],
     mem_base: Variable,
     mem_guard: Variable,
     /// Precomputed loop-invariant `usub_sat(mem_reserved, need - 1)` values in `entry_setup` for
@@ -4445,24 +4658,37 @@ struct LowerCtx<'a> {
     cap_buf: core::cell::Cell<Option<cranelift_codegen::ir::StackSlot>>,
     /// §2.2 demand-paged access table: `Some((declared_pages, page_shift, pages_table_var))`.
     demand_page: Option<(u64, u32, Variable)>,
-    /// Frame pointer variable for functions using `setjmp`/`longjmp`.
-    #[cfg_attr(not(setjmp_rt), allow(dead_code))]
-    fp_var: Option<Variable>,
     /// True when the function contains `Inst::SetJmp`, so every exit drops this frame's checkpoints.
     #[cfg_attr(not(setjmp_rt), allow(dead_code))]
     setjmp_leave: bool,
+    /// `#2877`: in a function that uses `setjmp`/`longjmp`, the variable holding its frame pointer,
+    /// read once at entry and laundered across each `setjmp` so every use stays validator-provable.
+    #[cfg_attr(not(setjmp_rt), allow(dead_code))]
+    fp_var: Option<Variable>,
     trap_blk: ClifBlock,
     unwind_blk: ClifBlock,
 }
 
-/// Collect every distinct `need = width + offset` used by memory ops in `f` so `DynamicVmCtx` can
-/// hoist `excl_limit = usub_sat(mem_reserved, need - 1)` once in `entry_setup` outside all loops.
-fn collect_mem_needs(f: &Func) -> Vec<u64> {
+/// Collect whether `f` has any memory op at all, plus every distinct limit key so `DynamicVmCtx`
+/// can hoist `mem_guard = umax(mem_reserved, page_size)` (even when every access overflows
+/// `width + offset` and redirects straight to `mem_guard`) and each `excl_limit = usub_sat(mem_reserved, key - 1)`
+/// once in `entry_setup` outside all loops.
+/// For `offset != 0 && width + offset > page`, `emit_confine` adds `offset` with overflow
+/// saturation first and bounds against `width` directly.
+fn collect_mem_needs(f: &Func) -> (bool, Vec<u64>) {
+    let page = mem::page_size() as u64;
+    let mut has_mem = false;
     let mut needs = Vec::new();
     let mut add = |offset: u64, width: u32| {
+        has_mem = true;
         if let Some(n) = (width as u64).checked_add(offset) {
-            if !needs.contains(&n) {
-                needs.push(n);
+            let key = if offset != 0 && n > page {
+                width as u64
+            } else {
+                n
+            };
+            if !needs.contains(&key) {
+                needs.push(key);
             }
         }
     };
@@ -4482,8 +4708,11 @@ fn collect_mem_needs(f: &Func) -> Vec<u64> {
             }
         }
     }
-    needs
+    (has_mem, needs)
 }
+
+type SrcLocsMap = std::collections::HashMap<(u32, u32, u32), u32>;
+type VarLabelsMap = std::collections::HashMap<(u32, u32), Vec<(u32, u32)>>;
 
 #[allow(clippy::too_many_arguments)]
 fn lower_func(
@@ -4497,8 +4726,8 @@ fn lower_func(
     demand_pages: u64,
     unit_id: u32,
     ref_func_slots: Option<&[u32]>,
-    srclocs: Option<&std::collections::HashMap<(u32, u32, u32), u32>>,
-    var_labels: Option<&std::collections::HashMap<(u32, u32), Vec<(u32, u32)>>>,
+    srclocs: Option<&SrcLocsMap>,
+    var_labels: Option<&VarLabelsMap>,
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), KernelCompileError> {
@@ -4514,25 +4743,30 @@ fn lower_func(
         return Err(KernelCompileError::Unsupported("setjmp"));
     }
 
-    let ret_tys: Vec<Type> = f
-        .results
-        .iter()
-        .map(|&t| clif_ty(t))
-        .collect::<Result<_, _>>()?;
+    let sret = uses_sret(&f.results);
+    let ret_tys: Vec<Type> = if sret {
+        Vec::new()
+    } else {
+        f.results
+            .iter()
+            .map(|&t| clif_ty(t))
+            .collect::<Result<_, _>>()?
+    };
     let val_types = temen_verify::func_value_types(f, &m.funcs, &m.types, m.memory.is_some());
-    let mem_needs = if bound_mode == BoundMode::DynamicVmCtx {
+    let (has_dyn_mem, mem_needs) = if bound_mode == BoundMode::DynamicVmCtx {
         collect_mem_needs(f)
     } else {
-        Vec::new()
+        (false, Vec::new())
     };
 
     let mut b = FunctionBuilder::new(clif_func, fb_ctx);
     let vmctx_var = b.declare_var(I64);
+    let sret_var = sret.then(|| b.declare_var(I64));
     let mem_base_var = b.declare_var(I64);
     let mem_guard_var = b.declare_var(I64);
     let poll_ptr_var = b.declare_var(I64);
-    let fp_var = uses_setjmp.then(|| b.declare_var(I64));
     let demand_page_var = (demand_pages > 0).then(|| b.declare_var(I64));
+    let fp_var = uses_setjmp.then(|| b.declare_var(I64));
 
     // Pre-create one CLIF block per IR block, plus dedicated trap/unwind blocks.
     let entry_setup = b.create_block();
@@ -4557,6 +4791,9 @@ fn lower_func(
     let entry_params: Vec<Value> = b.block_params(entry_setup).to_vec();
     let vmctx_val = entry_params[0];
     b.def_var(vmctx_var, vmctx_val);
+    if let Some(sv) = sret_var {
+        b.def_var(sv, entry_params[1]);
+    }
 
     // Always-on software stack-overflow check (STACK_GUARD.md): runs before any host call or
     // safepoint so unbounded recursion traps `Trap::StackOverflow` cleanly on both thread and
@@ -4581,11 +4818,6 @@ fn lower_func(
         b.switch_to_block(stack_ok);
     }
 
-    if let Some(fv) = fp_var {
-        let fp = b.ins().get_frame_pointer(I64);
-        b.def_var(fv, fp);
-    }
-
     let poll_ptr = b
         .ins()
         .load(I64, MemFlags::trusted(), vmctx_val, OFF_DOMAIN_POLL);
@@ -4594,6 +4826,10 @@ fn lower_func(
         .ins()
         .load(I64, MemFlags::trusted(), vmctx_val, OFF_MEM_BASE);
     b.def_var(mem_base_var, mem_base);
+    if let Some(fv) = fp_var {
+        let fp = b.ins().get_frame_pointer(I64);
+        b.def_var(fv, fp);
+    }
     let demand_page = demand_page_var.map(|pv| {
         let tbl = b.ins().load(I64, MemFlags::trusted(), vmctx_val, OFF_PAGES);
         b.def_var(pv, tbl);
@@ -4602,7 +4838,7 @@ fn lower_func(
     });
 
     let mut dyn_limits = std::collections::HashMap::with_capacity(mem_needs.len());
-    if !mem_needs.is_empty() {
+    if has_dyn_mem {
         let mem_reserved = b
             .ins()
             .load(I64, MemFlags::trusted(), vmctx_val, OFF_MEM_RESERVED);
@@ -4643,14 +4879,16 @@ fn lower_func(
         unit_id,
         ref_func_slots,
         vmctx: vmctx_var,
+        sret: sret_var,
+        results: &f.results,
         mem_base: mem_base_var,
         mem_guard: mem_guard_var,
         dyn_limits,
         poll_ptr: poll_ptr_var,
         cap_buf: core::cell::Cell::new(None),
         demand_page,
-        fp_var,
         setjmp_leave: has_setjmp,
+        fp_var,
         trap_blk,
         unwind_blk,
     };
@@ -4658,7 +4896,8 @@ fn lower_func(
     // Charge function-entry IR safepoint (Invariant 9).
     emit_safepoint(&mut b, &lctx);
 
-    let init_args: Vec<BlockArg> = entry_params[1..]
+    let param_start = if sret_var.is_some() { 2 } else { 1 };
+    let init_args: Vec<BlockArg> = entry_params[param_start..]
         .iter()
         .copied()
         .map(BlockArg::Value)
@@ -4750,11 +4989,9 @@ fn emit_setjmp_leave(b: &mut FunctionBuilder, lctx: &LowerCtx) {
     #[cfg(setjmp_rt)]
     {
         if lctx.setjmp_leave {
-            if let Some(fv) = lctx.fp_var {
-                let vm = b.use_var(lctx.vmctx);
-                let fp = b.use_var(fv);
-                b.ins().call(lctx.thunks.setjmp_leave, &[vm, fp]);
-            }
+            let vm = b.use_var(lctx.vmctx);
+            let fp = b.use_var(lctx.fp_var.expect("fp_var set when setjmp_leave"));
+            b.ins().call(lctx.thunks.setjmp_leave, &[vm, fp]);
         }
     }
     #[cfg(not(setjmp_rt))]
@@ -4859,10 +5096,17 @@ fn emit_setjmp(
             }
         }
 
-        // 3. Collect LowerCtx variables (including hoisted `DynamicVmCtx` limits and `fp_var`).
+        // 3. Collect LowerCtx variables (including hoisted `DynamicVmCtx` limits, `sret`, `fp_var`,
+        //    and `demand_page` table pointer).
         let mut ctx_vars = vec![lctx.vmctx, lctx.mem_base, lctx.mem_guard, lctx.poll_ptr];
-        if let Some(fv) = lctx.fp_var {
-            ctx_vars.push(fv);
+        if let Some(sv) = lctx.sret {
+            ctx_vars.push(sv);
+        }
+        if let Some(fp) = lctx.fp_var {
+            ctx_vars.push(fp);
+        }
+        if let Some((_, _, pv)) = lctx.demand_page {
+            ctx_vars.push(pv);
         }
         let mut lim_keys: Vec<u64> = lctx.dyn_limits.keys().copied().collect();
         lim_keys.sort_unstable();
@@ -4907,7 +5151,7 @@ fn emit_setjmp(
 
         // 4. Allocate checkpoint slot and call libc `_setjmp` inline in this guest frame.
         let vm = b.use_var(lctx.vmctx);
-        let fp = b.use_var(lctx.fp_var.expect("fp_var for SetJmp"));
+        let fp = b.use_var(lctx.fp_var.expect("fp_var set when uses_setjmp"));
         let c1 = b.ins().call(lctx.thunks.setjmp_slot, &[vm, fp, bufv]);
         let jbuf = b.inst_results(c1)[0];
         let c2 = b.ins().call(lctx.thunks.setjmp, &[jbuf]);
@@ -5021,18 +5265,18 @@ fn emit_confine(
     };
     let page = mem::page_size() as u64;
     let post_offset = offset != 0 && need <= page;
-    let eff = if offset == 0 || post_offset {
-        addr
-    } else {
-        let off = b.ins().iconst(I64, offset as i64);
-        b.ins().iadd(addr, off)
-    };
 
     let ptr = match lctx.bound_mode {
         BoundMode::BakedImmediate => {
             if lctx.baked_reserved == 0 {
                 return base;
             }
+            let eff = if offset == 0 || post_offset {
+                addr
+            } else {
+                let off = b.ins().iconst(I64, offset as i64);
+                b.ins().iadd(addr, off)
+            };
             let guard_off = lctx.baked_reserved.max(page);
             let guard = b.ins().iconst(I64, guard_off as i64);
             let oob = match lctx.baked_reserved.checked_sub(need) {
@@ -5047,11 +5291,25 @@ fn emit_confine(
         }
         BoundMode::DynamicVmCtx => {
             let guard = b.use_var(lctx.mem_guard);
-            let excl_lim = b.use_var(lctx.dyn_limits[&need]);
+            let (check_val, lim_key) = if offset == 0 || post_offset {
+                (addr, need)
+            } else {
+                // Non-zero offset past a single page: saturate `addr + offset` to `u64::MAX` on
+                // unsigned wraparound (always `>= excl_lim`), then confine the effective offset
+                // against `width` directly so `cmp`/`cmov` test and select the same register and
+                // `DynLimit(width - 1)` stays in the validator's small-displacement range.
+                let off = b.ins().iconst(I64, offset as i64);
+                let sum = b.ins().iadd(addr, off);
+                let ovf = b.ins().icmp(IntCC::UnsignedLessThan, sum, addr);
+                let sat = b.ins().iconst(I64, -1i64);
+                let safe_eff = b.ins().select(ovf, sat, sum);
+                (safe_eff, width as u64)
+            };
+            let excl_lim = b.use_var(lctx.dyn_limits[&lim_key]);
             let oob = b
                 .ins()
-                .icmp(IntCC::UnsignedGreaterThanOrEqual, addr, excl_lim);
-            let confined = b.ins().select_spectre_guard(oob, guard, eff);
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, check_val, excl_lim);
+            let confined = b.ins().select_spectre_guard(oob, guard, check_val);
             b.ins().iadd(base, confined)
         }
     };
@@ -5676,28 +5934,75 @@ fn lower_inst(
 
         // ---- Calls & capabilities ----
         Inst::Call { func, args } => {
+            let callee_results = &lctx.m.funcs[*func as usize].results;
+            let sret = uses_sret(callee_results);
             let vm = b.use_var(lctx.vmctx);
-            let mut call_args = Vec::with_capacity(1 + args.len());
+            let mut call_args = Vec::with_capacity(1 + usize::from(sret) + args.len());
             call_args.push(vm);
+            let sret_slot = if sret {
+                let slot = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (callee_results.len() * 8) as u32,
+                    3,
+                ));
+                call_args.push(b.ins().stack_addr(I64, slot, 0));
+                Some(slot)
+            } else {
+                None
+            };
             for &a in args.iter() {
                 call_args.push(v(a));
             }
             let call = b.ins().call(lctx.local_funcs[*func as usize], &call_args);
-            let results: Vec<Value> = b.inst_results(call).to_vec();
+            let results: Vec<Value> = if let Some(slot) = sret_slot {
+                callee_results
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &rt)| {
+                        let raw = b.ins().stack_load(I64, slot, (i * 8) as i32);
+                        decode_slot_val(b, rt, raw)
+                    })
+                    .collect()
+            } else {
+                b.inst_results(call).to_vec()
+            };
             emit_check_trap(b, lctx);
             results
         }
         Inst::CallIndirect(c) => {
             let ft = func_sig(lctx.m, c.ty)?;
             let (code_ptr, sig_ref) = emit_indirect_resolve(b, lctx, v(c.idx), ft)?;
+            let sret = uses_sret(&ft.results);
             let vm = b.use_var(lctx.vmctx);
-            let mut call_args = Vec::with_capacity(1 + c.args.len());
+            let mut call_args = Vec::with_capacity(1 + usize::from(sret) + c.args.len());
             call_args.push(vm);
+            let sret_slot = if sret {
+                let slot = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (ft.results.len() * 8) as u32,
+                    3,
+                ));
+                call_args.push(b.ins().stack_addr(I64, slot, 0));
+                Some(slot)
+            } else {
+                None
+            };
             for &a in c.args.iter() {
                 call_args.push(v(a));
             }
             let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
-            let results: Vec<Value> = b.inst_results(call).to_vec();
+            let results: Vec<Value> = if let Some(slot) = sret_slot {
+                ft.results
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &rt)| {
+                        let raw = b.ins().stack_load(I64, slot, (i * 8) as i32);
+                        decode_slot_val(b, rt, raw)
+                    })
+                    .collect()
+            } else {
+                b.inst_results(call).to_vec()
+            };
             emit_check_trap(b, lctx);
             results
         }
@@ -5835,7 +6140,7 @@ fn lower_inst(
             #[cfg(setjmp_rt)]
             {
                 let vm = b.use_var(lctx.vmctx);
-                let fp = b.use_var(lctx.fp_var.expect("fp_var for LongJmp"));
+                let fp = b.use_var(lctx.fp_var.expect("fp_var set when uses_setjmp"));
                 b.ins()
                     .call(lctx.thunks.longjmp, &[vm, fp, v(*buf), v(*val)]);
                 emit_check_trap(b, lctx);
@@ -6357,8 +6662,8 @@ fn emit_cap_call(
 
 fn widen_to_i64(b: &mut FunctionBuilder, ty: ValType, val: Value) -> Value {
     match ty {
-        ValType::I32 | ValType::Ref | ValType::Cap => b.ins().uextend(I64, val),
-        ValType::I64 => val,
+        ValType::I32 | ValType::Cap => b.ins().uextend(I64, val),
+        ValType::I64 | ValType::Ref => val,
         ValType::F32 => {
             let bits = b.ins().bitcast(I32, MemFlags::new(), val);
             b.ins().uextend(I64, bits)
@@ -6374,8 +6679,8 @@ fn narrow_from_i64(
     wide: Value,
 ) -> Result<Value, KernelCompileError> {
     Ok(match ty {
-        ValType::I32 | ValType::Ref | ValType::Cap => b.ins().ireduce(I32, wide),
-        ValType::I64 => wide,
+        ValType::I32 | ValType::Cap => b.ins().ireduce(I32, wide),
+        ValType::I64 | ValType::Ref => wide,
         ValType::F32 => {
             let lo = b.ins().ireduce(I32, wide);
             b.ins().bitcast(F32, MemFlags::new(), lo)
@@ -6418,14 +6723,7 @@ fn emit_indirect_resolve(
 
     b.switch_to_block(good_blk);
     let code_ptr = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 8);
-    let mut sig = Signature::new(CallConv::Tail);
-    sig.params.push(AbiParam::new(I64));
-    for &p in &ft.params {
-        sig.params.push(AbiParam::new(clif_ty(p)?));
-    }
-    for &r in &ft.results {
-        sig.returns.push(AbiParam::new(clif_ty(r)?));
-    }
+    let sig = kernel_sig(&ft.params, &ft.results)?;
     let sig_ref = b.import_signature(sig);
     Ok((code_ptr, sig_ref))
 }
@@ -6524,14 +6822,28 @@ fn lower_term(
         }
         Terminator::Return(rvals) => {
             emit_setjmp_leave(b, lctx);
-            let rv: Vec<Value> = rvals.iter().map(|&a| v(a)).collect();
-            b.ins().return_(&rv);
+            if let Some(sv) = lctx.sret {
+                let ptr = b.use_var(sv);
+                for (i, (&rt, &a)) in lctx.results.iter().zip(rvals.iter()).enumerate() {
+                    let wide = encode_slot_val(b, rt, v(a));
+                    b.ins()
+                        .store(MemFlags::trusted(), wide, ptr, (i * 8) as i32);
+                }
+                b.ins().return_(&[]);
+            } else {
+                let rv: Vec<Value> = rvals.iter().map(|&a| v(a)).collect();
+                b.ins().return_(&rv);
+            }
         }
         Terminator::ReturnCall { func, args } => {
             emit_setjmp_leave(b, lctx);
             let vm = b.use_var(lctx.vmctx);
-            let mut call_args = Vec::with_capacity(1 + args.len());
+            let mut call_args =
+                Vec::with_capacity(1 + usize::from(lctx.sret.is_some()) + args.len());
             call_args.push(vm);
+            if let Some(sv) = lctx.sret {
+                call_args.push(b.use_var(sv));
+            }
             for &a in args {
                 call_args.push(v(a));
             }
@@ -6543,8 +6855,12 @@ fn lower_term(
             let ft = func_sig(lctx.m, *ty)?;
             let (code_ptr, sig_ref) = emit_indirect_resolve(b, lctx, v(*idx), ft)?;
             let vm = b.use_var(lctx.vmctx);
-            let mut call_args = Vec::with_capacity(1 + args.len());
+            let mut call_args =
+                Vec::with_capacity(1 + usize::from(lctx.sret.is_some()) + args.len());
             call_args.push(vm);
+            if let Some(sv) = lctx.sret {
+                call_args.push(b.use_var(sv));
+            }
             for &a in args {
                 call_args.push(v(a));
             }
@@ -6596,6 +6912,7 @@ mod tests {
             _func_idx: u32,
             _arg0: i64,
             _arg1: i64,
+            _fuel: &mut FuelCell,
         ) -> Result<i32, Trap> {
             Err(Trap::ThreadFault)
         }

@@ -56,8 +56,8 @@ pub use held::hold;
 pub use runtime_bridge::JitCodeCache;
 #[doc(hidden)]
 pub use runtime_bridge::{external_proc_adapter_calls, runtime_cutover_count};
-pub use temen_kernel::{DomainControl, DomainId};
 use temen_jit::{JitOutcome, TrapKind};
+pub use temen_kernel::{DomainControl, DomainId};
 pub use temen_peval::{SpecArg, SpecConfig};
 
 /// Options for the CLI `--specialize` path — the §20c first Futamura projection driven from the
@@ -300,9 +300,7 @@ pub struct JitCapOpts {
     /// Optional async freeze trigger for durable runs.
     pub freeze: Option<std::sync::Arc<temen_jit::FreezeController>>,
     /// Optional callback invoked when each domain is created (e.g. external kill/interrupt/upcall).
-    pub on_domain_created: Option<
-        std::sync::Arc<dyn Fn(DomainId, DomainControl) + Send + Sync>,
-    >,
+    pub on_domain_created: Option<std::sync::Arc<dyn Fn(DomainId, DomainControl) + Send + Sync>>,
     /// Optional compiled code cache.
     pub code_cache: Option<JitCodeCache>,
 }
@@ -409,7 +407,7 @@ impl JitSession {
         watermark: usize,
         mut host: Host,
     ) -> Result<JitSession, temen_jit::JitError> {
-        let (cfg, std_pb) = crate::runtime_bridge::translate_host_to_runtime(
+        let (cfg, std_pb, _stolen_procs) = crate::runtime_bridge::translate_host_to_runtime(
             base,
             reserved_log2,
             table_reserve_log2,
@@ -6222,4 +6220,3 @@ mod nim_module_suffix_tests {
         );
     }
 }
-

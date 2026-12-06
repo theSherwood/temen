@@ -146,10 +146,7 @@ pub enum GrantKind {
     },
     /// Pre-restored §22 Guest-JIT code handle pointing directly at `(table_idx, unit_idx)` in
     /// `RunConfig::initial_jit_tables`.
-    RestoredJitCode {
-        table_idx: u32,
-        unit_idx: u32,
-    },
+    RestoredJitCode { table_idx: u32, unit_idx: u32 },
     /// Stateless pure guest offer (`OFFER_TRANSPORT.md` row 1): fresh empty world per call.
     PureOffer { engine: Engine, export_idx: u32 },
     /// Stateful animated library offer (`OFFER_TRANSPORT.md` row 2): persistent `DomainWorld`,
@@ -229,6 +226,19 @@ pub struct CapEntry {
     pub type_id: u32,
     pub label: Option<String>,
     pub kind: CapKind,
+}
+
+impl CapEntry {
+    /// Clone only the fields needed to dispatch a capability call (`type_id` + `kind`), omitting
+    /// `label: Option<String>` so hot `call.cap` lookups allocate nothing (`#2486`).
+    #[inline]
+    pub(crate) fn clone_for_dispatch(&self) -> CapEntry {
+        CapEntry {
+            type_id: self.type_id,
+            label: None,
+            kind: self.kind.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -518,6 +528,7 @@ pub struct Runtime {
     last_fault_addr: Mutex<Option<u64>>,
     notes: Mutex<Vec<String>>,
     child_window: std::sync::OnceLock<crate::ChildWindowFactory>,
+    region_factory: std::sync::OnceLock<crate::RegionFactory>,
     code_cache: std::sync::OnceLock<Arc<crate::CodeCache>>,
     fork_transform: std::sync::OnceLock<crate::ForkTransformFn>,
     jit_wasm_emitter: std::sync::OnceLock<crate::JitWasmEmitter>,
@@ -644,6 +655,7 @@ impl Runtime {
             last_fault_addr: Mutex::new(None),
             notes: Mutex::new(Vec::new()),
             child_window: std::sync::OnceLock::new(),
+            region_factory: std::sync::OnceLock::new(),
             code_cache: std::sync::OnceLock::new(),
             fork_transform: std::sync::OnceLock::new(),
             jit_wasm_emitter: std::sync::OnceLock::new(),
@@ -772,6 +784,14 @@ impl Runtime {
 
     pub(crate) fn child_window(&self) -> Option<&crate::ChildWindowFactory> {
         self.child_window.get()
+    }
+
+    pub(crate) fn set_region_factory(&self, f: crate::RegionFactory) {
+        let _ = self.region_factory.set(f);
+    }
+
+    pub(crate) fn region_factory(&self) -> Option<&crate::RegionFactory> {
+        self.region_factory.get()
     }
 
     pub(crate) fn set_code_cache(&self, cache: Arc<crate::CodeCache>) {
@@ -1322,6 +1342,8 @@ pub struct Powerbox {
     pub empty_grants: Vec<String>,
     /// True if any initial grant or runtime grant has populated this powerbox.
     pub active: bool,
+    /// When `true`, forged handles always trap `CapFault` instead of falling through to `caps`.
+    pub strict: bool,
 }
 
 impl Powerbox {
@@ -1335,6 +1357,7 @@ impl Powerbox {
             self_export_handles: HashMap::new(),
             empty_grants: Vec::new(),
             active: false,
+            strict: false,
         }
     }
 
@@ -1350,6 +1373,7 @@ impl Powerbox {
             self_export_handles: HashMap::new(),
             empty_grants: Vec::new(),
             active: !generations.is_empty(),
+            strict: false,
         }
     }
 
@@ -1641,6 +1665,7 @@ impl Powerbox {
             self_export_handles: HashMap::new(),
             empty_grants: self.empty_grants.clone(),
             active: self.active,
+            strict: self.strict,
         }
     }
 
@@ -1688,6 +1713,7 @@ impl Powerbox {
             }
         }
         next.empty_grants = self.empty_grants.clone();
+        next.strict = self.strict;
         (next, pairs)
     }
 }
@@ -2385,7 +2411,7 @@ pub(crate) fn dispatch_cap_call(
             let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
             match pb.caps.name(handle) {
                 Named::Live(slot) => {
-                    let entry = pb.caps.get(slot).unwrap().clone();
+                    let entry = pb.caps.get(slot).unwrap().clone_for_dispatch();
                     entry_covers_ops(&entry, &req_ops)
                         .and_then(|remap| remap.get(op_idx).copied().map(|m| (entry, m)))
                 }
@@ -2410,16 +2436,17 @@ pub(crate) fn dispatch_cap_call(
     let lookup = {
         let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
         let active = pb.active;
+        let strict = pb.strict;
         let named = pb.caps.name(handle);
         let entry = match named {
-            Named::Live(slot) => pb.caps.get(slot).cloned(),
+            Named::Live(slot) => pb.caps.get(slot).map(CapEntry::clone_for_dispatch),
             _ => None,
         };
-        (active, named, entry)
+        (active, strict, named, entry)
     };
 
     match lookup {
-        (_, Named::Live(_), Some(entry)) => {
+        (_, _, Named::Live(_), Some(entry)) => {
             let live_offer_generic =
                 matches!(entry.kind, CapKind::LiveOffer(_)) && type_id == cap_id::GUEST_IMPL_BASE;
             if entry.type_id != type_id && !live_offer_generic {
@@ -2432,10 +2459,15 @@ pub(crate) fn dispatch_cap_call(
                 parallel,
             )
         }
-        (_, Named::Spent, _) => {
+        (_, _, Named::Spent, _) => {
             DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![errno::EBADF])))
         }
-        (active, Named::Forged, _) => {
+        (active, strict, Named::Forged, _) => {
+            if strict {
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
+                    Trap::CapFault,
+                )));
+            }
             let is_builtin = matches!(
                 type_id,
                 cap_id::INSTANTIATOR
@@ -3438,11 +3470,9 @@ fn dispatch_powerbox_entry(
         CapKind::ModuleLoader => {
             DispatchOutcome::Result(CapResult::Kernel(dispatch_module_loader(world, op, args)))
         }
-        CapKind::Module(engine) | CapKind::NonDurableModule(engine) => {
-            DispatchOutcome::Result(CapResult::Kernel(dispatch_module_cap(
-                world, engine, op, args,
-            )))
-        }
+        CapKind::Module(engine) | CapKind::NonDurableModule(engine) => DispatchOutcome::Result(
+            CapResult::Kernel(dispatch_module_cap(world, engine, op, args)),
+        ),
         CapKind::Budget(bid) => DispatchOutcome::Result(CapResult::Kernel(dispatch_budget(
             world, handle, *bid, op, args,
         ))),
@@ -3461,9 +3491,14 @@ fn dispatch_powerbox_entry(
         CapKind::Blocking(st) => DispatchOutcome::Result(CapResult::Kernel(dispatch_blocking(
             world, ctx, handle, st, op, args,
         ))),
-        CapKind::Jit { table_idx, .. } => {
-            dispatch_jit_cap(world, *table_idx as usize, op, args, nresults)
-        }
+        CapKind::Jit { table_idx, config } => dispatch_jit_cap(
+            world,
+            *table_idx as usize,
+            config.strict_invoke_barrier,
+            op,
+            args,
+            nresults,
+        ),
         CapKind::JitCode { .. } | CapKind::StagedJitCode { .. } => {
             DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)))
         }
@@ -3538,6 +3573,7 @@ fn read_guest_slice(mem: Option<&dyn GuestMem>, ptr: u64, len: u64) -> Result<Ve
 fn dispatch_jit_cap(
     world: &Arc<DomainWorld>,
     table_idx: usize,
+    cap_strict_invoke_barrier: bool,
     op: u32,
     args: &[i64],
     nresults: u8,
@@ -3586,9 +3622,9 @@ fn dispatch_jit_cap(
                             .get(unit_idx as usize)
                             .and_then(|u| u.as_ref())
                             .cloned(),
-                        t.strict_invoke_barrier,
+                        t.strict_invoke_barrier || cap_strict_invoke_barrier,
                     ),
-                    None => (None, false),
+                    None => (None, cap_strict_invoke_barrier),
                 }
             };
             let Some(unit) = unit else {
@@ -4149,6 +4185,7 @@ fn dispatch_address_space(
                 &world.budgets,
                 world.domain.budget,
                 &world.runtime.host_caps,
+                world.runtime.region_factory(),
             ) {
                 Ok(r) => r,
                 Err(e) => return CapOutcome::Ready(vec![e]),
@@ -4830,7 +4867,7 @@ fn dispatch_budget(
                 tasks: opt_u64(3),
                 lanes,
             };
-            if world.budgets.transfer(bid, target_bid, lim) {
+            if world.budgets.transfer_add(bid, target_bid, lim) {
                 CapOutcome::Ready(vec![0])
             } else {
                 CapOutcome::Ready(vec![errno::EINVAL])
@@ -5104,10 +5141,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Authority.errno()]);
     }
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-    if parent_durable
-        && pager_export.is_some()
-        && matches!(world.engine(), Engine::Cranelift(_))
-    {
+    if parent_durable && pager_export.is_some() && matches!(world.engine(), Engine::Cranelift(_)) {
         return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
     }
 
@@ -5203,10 +5237,11 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
     // 8. Mint starter capabilities (`instantiator`, `addrspace`/`memory`, `budget`) and append
     //    parsed named grants.
     let child_log2 = size_override.or_else(|| child_engine.memory_size_log2());
-    let child_res_log2 = Some(temen_ir::default_reserved_log2());
+    let default_res = temen_ir::default_reserved_log2();
+    let child_res_log2 = Some(default_res);
     let child_res_bytes = child_log2
         .map(|l| {
-            let r = child_res_log2.unwrap_or(l).max(l);
+            let r = default_res.max(l);
             1u64.checked_shl(u32::from(r)).unwrap_or(u64::MAX)
         })
         .unwrap_or(u64::MAX);
@@ -5268,8 +5303,9 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         &child_empty_grants,
     ) {
         Ok(w) => w,
-        Err(Trap::MemoryFault) => return CapOutcome::Ready(vec![errno::ENOMEM]),
-        Err(Trap::ThreadFault) => return CapOutcome::Ready(vec![errno::EAGAIN]),
+        Err(Trap::MemoryFault | Trap::ThreadFault) => {
+            return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Room.errno()])
+        }
         Err(Trap::CapFault) => return CapOutcome::Ready(vec![errno::ENOENT]),
         Err(_) => return CapOutcome::Ready(vec![errno::EINVAL]),
     };

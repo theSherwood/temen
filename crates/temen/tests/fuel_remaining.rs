@@ -53,15 +53,9 @@ fn jit_i64(src: &str, args: &[i64], budget: u64) -> i64 {
         fuel: Some(budget),
         ..temen_run::JitCapOpts::default()
     };
-    let (outcome, _) = temen_run::jit_cap_run_opts(
-        &m,
-        0,
-        args,
-        &MemLayout::image(Vec::new()),
-        &mut host,
-        opts,
-    )
-    .expect("jit compiles");
+    let (outcome, _) =
+        temen_run::jit_cap_run_opts(&m, 0, args, &MemLayout::image(Vec::new()), &mut host, opts)
+            .expect("jit compiles");
     match outcome {
         JitOutcome::Returned(v) => v.first().copied().unwrap_or(0),
         other => panic!("jit did not return cleanly: {other:?}"),

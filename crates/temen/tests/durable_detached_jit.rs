@@ -2419,16 +2419,15 @@ fn waiting_handler(expected: i32, timeout_ns: i64) -> String {
     )
 }
 
+type ServeBothOutcome = (
+    Result<Vec<Value>, temen_interp::Trap>,
+    Option<Result<Vec<i64>, temen_jit::TrapKind>>,
+);
+
 /// The parent's answer to [`serving_child`]`(pre, handler)` on the oracle and on the JIT (`None` on a
 /// target without the child executor), on a thread of its own and bounded in time: a run that does
 /// not end fails rather than hangs.
-fn serve_on_both(
-    pre: &str,
-    handler: &str,
-) -> (
-    Result<Vec<Value>, temen_interp::Trap>,
-    Option<Result<Vec<i64>, temen_jit::TrapKind>>,
-) {
+fn serve_on_both(pre: &str, handler: &str) -> ServeBothOutcome {
     let (pre, handler) = (pre.to_owned(), handler.to_owned());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2438,13 +2437,7 @@ fn serve_on_both(
         .expect("both runs end")
 }
 
-fn serve_on_both_here(
-    pre: &str,
-    handler: &str,
-) -> (
-    Result<Vec<Value>, temen_interp::Trap>,
-    Option<Result<Vec<i64>, temen_jit::TrapKind>>,
-) {
+fn serve_on_both_here(pre: &str, handler: &str) -> ServeBothOutcome {
     let parent = serving_parent();
     let child = serving_child(pre, handler);
     let grand = confined(RETURNS_SEVEN);
