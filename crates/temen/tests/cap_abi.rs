@@ -125,8 +125,7 @@ fn on_both(src: &str) -> [Option<Result<Vec<temen_interp::Value>, temen_interp::
     temen_verify::verify_module(&m).expect("verify");
     let host = || {
         let mut h = Host::new();
-        let (posix, _) = temen_run::posix::posix_cap(1 << 15, 1 << 16, Vec::new());
-        let px = posix.install(&mut h, 0);
+        let (px, _) = temen_posix::grant(&mut h, 1 << 15, 1 << 16, Vec::new());
         (h, [Value::I32(px)])
     };
     let (mut h, args) = host();

@@ -4026,23 +4026,19 @@ fn nimonys_thread_tests_run_on_every_engine() {
         (
             name,
             file("nim").expect("test source"),
-            [output.clone(), output.clone(), output],
+            [output.clone(), output],
         )
     });
     // Theirs size the pool from the CPU count, the run's `self.parallelism` through the shim's
     // `sysconf`. This one asks for four, and the last prints the count: the bytecode engine runs
-    // every vCPU on one thread, the tree-walker's pool and the JIT the host's workers (#2254).
+    // every vCPU on one thread, the JIT the host's workers (#2254).
     let pool4_out = "workers: 4 sum: 499500\n".to_string();
-    let pool4 = (
-        "pool4",
-        POOL4.to_string(),
-        [pool4_out.clone(), pool4_out.clone(), pool4_out],
-    );
+    let pool4 = ("pool4", POOL4.to_string(), [pool4_out.clone(), pool4_out]);
     let workers = format!("{}\n", temen_interp::pool_workers());
     let cpus = (
         "cpus",
         "import std / [cpuinfo, syncio]\necho countProcessors()\n".to_string(),
-        [workers.clone(), "1\n".to_string(), workers],
+        ["1\n".to_string(), workers],
     );
     for (name, src, wants) in nimonys.into_iter().chain([pool4, cpus]) {
         let mods = compile_to_leng(&path, &src);
