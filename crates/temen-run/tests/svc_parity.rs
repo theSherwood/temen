@@ -90,7 +90,7 @@ fn a_serving_domain_behaves_identically_on_all_three_backends() {
     );
     let image = std::sync::Arc::new(temen_ir::child_image_at(&m, 1).expect("child image"));
     let inst = instantiate_with_imports(m, Imports::new()).expect("instantiate");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(
                 backend,
@@ -279,7 +279,7 @@ fn a_forking_server_answers_as_the_oracle_on_all_three_backends() {
     let image = |f| std::sync::Arc::new(temen_ir::child_image_at(&m, f).expect("child image"));
     let (server, caller) = (image(1), image(4));
     let inst = instantiate_with_imports(m, Imports::new()).expect("instantiate");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(
                 backend,
@@ -365,7 +365,7 @@ fn a_serving_root_with_a_thread_serves_on_all_three_backends() {
     temen_verify::verify_module(&m).expect("verify");
     let registry = Imports::new().provide("exit", HostCap::exit());
     let inst = instantiate_with_imports(m, registry).expect("instantiate");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(backend, &RunConfig::default(), &[])
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));

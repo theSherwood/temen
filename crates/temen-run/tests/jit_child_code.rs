@@ -129,12 +129,10 @@ fn run(backend: Backend, cfg: RunConfig) -> Outcome {
             .run_with_caps(backend, &cfg, &caps)
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"))
             .outcome;
-        if !matches!(backend, Backend::TreeWalk) {
-            assert!(
-                temen_run::runtime_cutover_count() > cut_before,
-                "jit_child_code on {backend:?} must execute natively on temen-runtime"
-            );
-        }
+        assert!(
+            temen_run::runtime_cutover_count() > cut_before,
+            "jit_child_code on {backend:?} must execute natively on temen-runtime"
+        );
         out
     })
 }
@@ -165,13 +163,11 @@ fn unmetered() -> RunConfig {
 #[test]
 fn a_run_compiles_each_detached_child_once_for_all_its_spawns() {
     let unmetered = unmetered();
-    for backend in [Backend::TreeWalk, Backend::Bytecode] {
-        assert_eq!(
-            run(backend, unmetered.clone()),
-            Outcome::Returned(vec![Value::I64(SUM)]),
-            "{backend:?}"
-        );
-    }
+    assert_eq!(
+        run(Backend::Bytecode, unmetered.clone()),
+        Outcome::Returned(vec![Value::I64(SUM)]),
+        "Bytecode"
+    );
     assert_eq!(
         compiles(&unmetered),
         2,

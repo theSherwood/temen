@@ -89,14 +89,14 @@ fn argv_main_echoes_args_and_returns_argc() {
         &[b"prog".as_slice()][..],
         &[b"myprog".as_slice(), b"hello", b"world"][..],
     ] {
-        let (ic, iout) = run(Backend::TreeWalk, args);
+        let (ic, iout) = run(Backend::Bytecode, args);
         let (jc, jout) = run(Backend::Jit, args);
         // The writable global "ok:" prints first (uncorrupted by the seeded argv), then each argv line.
         let mut expect: Vec<u8> = b"ok:\n".to_vec();
         expect.extend(args.iter().flat_map(|a| [a, b"\n".as_slice()].concat()));
-        assert_eq!(ic, args.len() as i64, "interp: exit code = argc");
-        assert_eq!(iout, expect, "interp: echoed argv");
-        assert_eq!(jc, ic, "jit: exit code matches interp");
-        assert_eq!(jout, iout, "jit: stdout matches interp");
+        assert_eq!(ic, args.len() as i64, "bytecode: exit code = argc");
+        assert_eq!(iout, expect, "bytecode: echoed argv");
+        assert_eq!(jc, ic, "jit: exit code matches bytecode");
+        assert_eq!(jout, iout, "jit: stdout matches bytecode");
     }
 }

@@ -617,7 +617,7 @@ block 0 () {
     let cap_upper = HostCap::cap_handler(0, || Arc::new(UpperHandler));
 
     let ext_before = external_proc_adapter_calls();
-    for backend in [Backend::Bytecode, Backend::Jit, Backend::TreeWalk] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let cut_before = runtime_cutover_count();
         let r = inst_upper
             .run_with_caps(
@@ -628,9 +628,7 @@ block 0 () {
             .expect("upper run");
         assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(3)]));
         assert_eq!(r.stdout, b"HI!");
-        if !matches!(backend, Backend::TreeWalk) {
-            assert!(runtime_cutover_count() > cut_before);
-        }
+        assert!(runtime_cutover_count() > cut_before);
     }
     assert_eq!(
         external_proc_adapter_calls(),

@@ -66,7 +66,7 @@ block 0 (vsp: i64, v0: i64) {
 
 #[test]
 fn exit_tears_down_parked_daemons() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let instance = powerbox(EXIT_WITH_PARKED_DAEMON);
         let t0 = Instant::now();
         let run = instance
@@ -116,7 +116,7 @@ block 0 (vsp: i64, v0: i64) {
 
 #[test]
 fn root_return_tears_down_parked_daemons() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let instance = powerbox(RETURN_WITH_PARKED_DAEMON);
         let t0 = Instant::now();
         let run = instance
@@ -162,7 +162,7 @@ block 0 (vsp: i64, v0: i64) {
 
 #[test]
 fn sibling_trap_tears_down_the_domain() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let instance = powerbox(SIBLING_TRAP_KILLS_DOMAIN);
         let t0 = Instant::now();
         let err = match instance.run(backend, &RunConfig::default()) {
@@ -216,7 +216,7 @@ block 0 (vsp: i64, varg: i64) {
 
 #[test]
 fn exit_tears_down_a_parked_fiber() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let module = temen_text::parse_module(EXIT_WHILE_FIBER_PARKED).expect("parse");
         temen_verify::verify_module(&module).expect("verify");
         let imports = Imports::new().provide("exit", HostCap::exit());

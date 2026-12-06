@@ -62,15 +62,13 @@ fn run(backend: Backend, ir: &str) -> i64 {
     }
 }
 
-/// Compile `src`, run on all three backends, assert they agree and equal `expect`.
+/// Compile `src`, run on both backends, assert they agree and equal `expect`.
 fn check(src: &str, expect: i64) {
     let ir = c_to_ir(src);
-    let tw = run(Backend::TreeWalk, &ir);
     let bc = run(Backend::Bytecode, &ir);
     let jit = run(Backend::Jit, &ir);
-    assert_eq!(tw, expect, "tree-walk result\nIR:\n{ir}");
-    assert_eq!(bc, tw, "bytecode disagrees with oracle\nIR:\n{ir}");
-    assert_eq!(jit, tw, "cranelift disagrees with oracle\nIR:\n{ir}");
+    assert_eq!(bc, expect, "bytecode result\nIR:\n{ir}");
+    assert_eq!(jit, bc, "cranelift disagrees with bytecode\nIR:\n{ir}");
 }
 
 /// `_mm_set_ps` (lane order), `_mm_set1_ps` (broadcast), `_mm_mul_ps`, `_mm_storeu_ps`:

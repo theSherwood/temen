@@ -89,15 +89,3 @@ fn lua_tlib_bytecode() {
 fn lua_tapi_bytecode() {
     check(TAPI, Backend::Bytecode);
 }
-
-#[test]
-#[ignore = "long on the tree-walker; scheduled/manual full-depth gate"]
-fn lua_tlib_tree_walker() {
-    check(TLIB, Backend::TreeWalk);
-}
-
-#[test]
-#[ignore = "long on the tree-walker; scheduled/manual full-depth gate"]
-fn lua_tapi_tree_walker() {
-    check(TAPI, Backend::TreeWalk);
-}

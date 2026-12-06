@@ -1,8 +1,9 @@
 # The in-memory `fs` capability backend + the shared fs-cap wire protocol (op codes, `stat` layout,
-# path vetting). Pure — depends only on `temen-interp` for the `HostFn`/`GuestMem` interface — so it
-# builds for **wasm** (the browser cdylib mounts a data-image `mem_fs` without a real filesystem),
-# unlike `temen-run` which pulls in the unix-only JIT. `temen-run` keeps the real-filesystem `host_fs`
-# backend and wraps these handlers in its `HostCap`. See `crates/temen-run/src/fs.rs`.
+# path vetting). Pure — depends only on `temen-kernel`/`temen-runtime` (`CapHandler` / `GuestMem`) —
+# so it builds for **wasm** (the browser cdylib mounts a data-image `mem_fs` without a real
+# filesystem), unlike `temen-run` which pulls in the unix-only JIT. `temen-run` keeps the
+# real-filesystem `host_fs` backend and wraps these handlers in its `HostCap`. See
+# `crates/temen-run/src/fs.rs`.
 [package]
 name = "temen-fs"
 version = "0.0.0"
@@ -13,7 +14,6 @@ publish = false
 
 [dependencies]
 temen-ir.workspace = true
-temen-interp.workspace = true
 temen-encode = { path = "../temen-encode" }
 temen-kernel.workspace = true
 temen-runtime = { path = "../temen-runtime", default-features = false }

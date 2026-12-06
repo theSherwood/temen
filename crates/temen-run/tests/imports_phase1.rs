@@ -79,7 +79,7 @@ fn call_import_runs_identically_on_all_three_backends() {
     let m = parse_module(NAMED_START).expect("parse");
     let inst = instantiate_with_imports(m, registry()).expect("instantiate");
     let mut runs = Vec::new();
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));

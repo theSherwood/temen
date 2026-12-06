@@ -115,11 +115,7 @@ block 0 () {
 #[test]
 fn builtin_stdout_and_each_backend_via_c_abi() {
     unsafe {
-        for backend in [
-            TEMEN_BACKEND_TREEWALK,
-            TEMEN_BACKEND_BYTECODE,
-            TEMEN_BACKEND_JIT,
-        ] {
+        for backend in [TEMEN_BACKEND_BYTECODE, TEMEN_BACKEND_JIT] {
             let ir = CString::new(HELLO).unwrap();
             let m = temen_module_parse_text(ir.as_ptr());
             assert!(!m.is_null(), "parse");
@@ -202,7 +198,7 @@ fn run_config_threads_fuel_and_memory() {
             temen_instantiate_with_imports(m, imports)
         };
 
-        for backend in [TEMEN_BACKEND_TREEWALK, TEMEN_BACKEND_JIT] {
+        for backend in [TEMEN_BACKEND_BYTECODE, TEMEN_BACKEND_JIT] {
             let inst = mk();
             let trapped = temen_instance_run(inst, backend, &cfg);
             assert!(
@@ -349,11 +345,7 @@ block 0 () {
 #[test]
 fn mem_hooks_observe_every_access_via_c_abi() {
     unsafe {
-        for backend in [
-            TEMEN_BACKEND_TREEWALK,
-            TEMEN_BACKEND_BYTECODE,
-            TEMEN_BACKEND_JIT,
-        ] {
+        for backend in [TEMEN_BACKEND_BYTECODE, TEMEN_BACKEND_JIT] {
             let ir = CString::new(MEM_KERNEL).unwrap();
             let m = temen_module_parse_text(ir.as_ptr());
             assert!(!m.is_null(), "parse (backend {backend})");
@@ -397,11 +389,7 @@ fn mem_hooks_observe_every_access_via_c_abi() {
 #[test]
 fn mem_hook_veto_aborts_the_run_via_c_abi() {
     unsafe {
-        for backend in [
-            TEMEN_BACKEND_TREEWALK,
-            TEMEN_BACKEND_BYTECODE,
-            TEMEN_BACKEND_JIT,
-        ] {
+        for backend in [TEMEN_BACKEND_BYTECODE, TEMEN_BACKEND_JIT] {
             let ir = CString::new(MEM_KERNEL).unwrap();
             let m = temen_module_parse_text(ir.as_ptr());
             let inst = temen_instantiate(m);
@@ -497,11 +485,7 @@ block 0 () {
 #[test]
 fn host_proc_reads_and_writes_guest_memory_via_c_abi() {
     unsafe {
-        for backend in [
-            TEMEN_BACKEND_TREEWALK,
-            TEMEN_BACKEND_BYTECODE,
-            TEMEN_BACKEND_JIT,
-        ] {
+        for backend in [TEMEN_BACKEND_BYTECODE, TEMEN_BACKEND_JIT] {
             let ir = CString::new(UPCASE_IR).unwrap();
             let m = temen_module_parse_text(ir.as_ptr());
             assert!(!m.is_null(), "parse");
@@ -532,5 +516,30 @@ fn host_proc_reads_and_writes_guest_memory_via_c_abi() {
             temen_run_free(run);
             temen_instance_free(inst);
         }
+    }
+}
+
+#[test]
+fn retired_treewalk_backend_fails_closed_via_c_abi() {
+    unsafe {
+        let ir = CString::new(HELLO).unwrap();
+        let m = temen_module_parse_text(ir.as_ptr());
+        assert!(!m.is_null());
+        let imports = temen_imports_new();
+        let n_write = CString::new("write").unwrap();
+        assert_eq!(
+            temen_imports_provide_stdout(imports, n_write.as_ptr()),
+            TEMEN_OK
+        );
+        let inst = temen_instantiate_with_imports(m, imports);
+        assert!(!inst.is_null());
+        let run = temen_instance_run(inst, TEMEN_BACKEND_TREEWALK, ptr::null());
+        assert!(
+            run.is_null(),
+            "retired TEMEN_BACKEND_TREEWALK must fail closed"
+        );
+        let err = CStr::from_ptr(temen_last_error()).to_string_lossy();
+        assert!(err.contains("retired"), "unexpected error: {err}");
+        temen_instance_free(inst);
     }
 }

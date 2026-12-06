@@ -76,7 +76,7 @@ int main() {
   return ok1 * 1000 + ok2 * 100 + v + exp2;               /* 1000 + 0 + 9 + 9 = 1018 */
 }"#,
     );
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         assert_eq!(run(backend, &ir), 1018, "{backend:?}\nIR:\n{ir}");
     }
 }

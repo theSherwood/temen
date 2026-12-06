@@ -30,7 +30,7 @@ extern "C" {
 #define TEMEN_ERR_PANIC 3
 
 /* Backend selectors for temen_instance_run. */
-#define TEMEN_BACKEND_TREEWALK 0
+#define TEMEN_BACKEND_TREEWALK 0 /* retired: fails closed; use BYTECODE or JIT */
 #define TEMEN_BACKEND_BYTECODE 1
 #define TEMEN_BACKEND_JIT 2
 

@@ -395,6 +395,13 @@ pub trait CapHandler: Send + Sync {
     fn stdin_blocking(&self) -> bool {
         false
     }
+
+    /// Bind this capability handler to the grantee domain's [`temen_kernel::CapPool`]
+    /// (`Budget.mem`, `#2306`). Invoked once when the domain is created; returning `Err(errno)`
+    /// refuses the grant.
+    fn bind_pool(&self, _pool: temen_kernel::CapPool) -> Result<(), i64> {
+        Ok(())
+    }
 }
 
 /// Default capability handler when no capabilities are granted: fails closed with `CapFault`.

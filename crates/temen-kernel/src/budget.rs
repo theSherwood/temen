@@ -388,6 +388,23 @@ impl BudgetTree {
         }
     }
 
+    /// Unconditionally charge `bytes` of `mem` up the ancestry chain from `id` (past ceilings),
+    /// used when binding pre-seeded or restored capability state to its grantee.
+    pub fn force_charge_mem(&self, id: BudgetId, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut nodes = lock_unpoisoned(&self.nodes);
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            let Some(n) = nodes.get_mut(nid.0 as usize) else {
+                break;
+            };
+            n.used_mem = n.used_mem.saturating_add(bytes);
+            cur = n.parent;
+        }
+    }
+
     /// Current `mem` usage recorded on budget node `id` (for deterministic debugger checkpoint
     /// accounting restore).
     pub fn used_mem(&self, id: BudgetId) -> u64 {
@@ -853,6 +870,264 @@ impl Drop for CapAlloc {
             self.budgets.refund_mem(self.budget, self.bytes);
             self.bytes = 0;
         }
+    }
+}
+
+/// Fixed host-memory charge per capability table entry (descriptor, path, mapping, job, etc.) so
+/// the number of entries a guest holds is bounded alongside the bytes they store (`#2306`).
+pub const TABLE_ENTRY: u64 = 128;
+
+/// Host memory a guest causes through a capability (file bytes, pipe/socket queues, job outputs,
+/// table entries), charged against `BudgetTree.mem` via an optional [`CapPool`] payer (`#2306`,
+/// `#3187` §7). Growing is all-or-nothing; shrinking refunds the difference; dropping refunds all.
+/// A `HostCharge` with `payer == None` tracks byte count without charging a budget (embedder state).
+#[derive(Default)]
+pub struct HostCharge {
+    payer: Option<CapPool>,
+    bytes: u64,
+}
+
+impl HostCharge {
+    /// An empty charge tracking bytes against `payer` as it grows.
+    pub fn new(payer: Option<CapPool>) -> HostCharge {
+        HostCharge { payer, bytes: 0 }
+    }
+
+    /// Who this charge bills, if bound.
+    #[inline]
+    pub fn payer(&self) -> Option<&CapPool> {
+        self.payer.as_ref()
+    }
+
+    /// Bytes currently charged.
+    #[inline]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Set the charged byte count to `bytes`; returns `false` (leaving the charge unchanged) when
+    /// growing would exceed an ancestor's `Budget.mem` ceiling.
+    #[inline]
+    pub fn resize(&mut self, bytes: u64) -> bool {
+        self.set(bytes, false)
+    }
+
+    /// Like [`Self::resize`], but charges past ceilings (for pre-seeded / restored state).
+    #[inline]
+    pub fn force(&mut self, bytes: u64) {
+        let _ = self.set(bytes, true);
+    }
+
+    /// Reserve room for at least `held` bytes, doubling when possible (or charging exact `held`
+    /// when doubling does not fit) to amortize budget-tree updates.
+    #[inline]
+    pub fn grow_to(&mut self, held: u64) -> bool {
+        held <= self.bytes
+            || [self.bytes.saturating_mul(2), held]
+                .into_iter()
+                .any(|r| r >= held && usize::try_from(r).is_ok() && self.resize(r))
+    }
+
+    /// Shrink charged capacity back down to `2 * held` once `held` falls below a quarter of room.
+    #[inline]
+    pub fn shrink_to(&mut self, held: u64) {
+        if held < self.bytes / 4 {
+            self.resize(held.saturating_mul(2));
+        }
+    }
+
+    /// Charge room for `len` bytes and fallibly reserve capacity in `bytes`.
+    pub fn reserve(&mut self, bytes: &mut Vec<u8>, len: u64) -> bool {
+        let had = self.bytes;
+        if !self.grow_to(len) {
+            return false;
+        }
+        if bytes.capacity() < len as usize
+            && bytes
+                .try_reserve_exact((self.bytes as usize).saturating_sub(bytes.len()))
+                .is_err()
+        {
+            self.resize(had);
+            return false;
+        }
+        true
+    }
+
+    /// Bind an unbound charge to `payer` unconditionally (seeded state).
+    pub fn bind(&mut self, payer: &CapPool) {
+        let _ = self.bind_as(payer, true);
+    }
+
+    /// Bind an unbound charge to `payer` for restored state.
+    pub fn rebind(&mut self, payer: &CapPool) -> bool {
+        self.bind_as(payer, true)
+    }
+
+    /// Bind an unbound charge to `payer` strictly within every `Budget.mem` ceiling (fork copy).
+    pub fn bind_within(&mut self, payer: &CapPool) -> bool {
+        self.bind_as(payer, false)
+    }
+
+    fn bind_as(&mut self, payer: &CapPool, forced: bool) -> bool {
+        if self.payer.is_some() {
+            return true;
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        self.payer = Some(payer.clone());
+        if self.set(bytes, forced) {
+            return true;
+        }
+        self.payer = None;
+        self.bytes = bytes;
+        false
+    }
+
+    #[inline]
+    fn set(&mut self, bytes: u64, forced: bool) -> bool {
+        if let Some(p) = self.payer.as_ref() {
+            if bytes < self.bytes {
+                p.budgets.refund_mem(p.budget, self.bytes - bytes);
+            } else if bytes > self.bytes {
+                let delta = bytes - self.bytes;
+                if forced {
+                    p.budgets.force_charge_mem(p.budget, delta);
+                } else if !p.budgets.charge_mem(p.budget, delta) {
+                    return false;
+                }
+            }
+        }
+        self.bytes = bytes;
+        true
+    }
+}
+
+impl Drop for HostCharge {
+    fn drop(&mut self) {
+        self.set(0, false);
+    }
+}
+
+/// Fallible, budget-charged byte buffer/queue held by host capabilities (`#2306`, `#3187` §7).
+///
+/// Charges `BudgetTree.mem` via [`HostCharge`] before allocating, grows by doubling (or exact fit),
+/// shrinks when under a quarter full, and supports O(1)-amortized front consumption via `consume`.
+#[derive(Default)]
+pub struct HostBuffer {
+    bytes: Vec<u8>,
+    head: usize,
+    room: HostCharge,
+}
+
+impl HostBuffer {
+    /// An empty buffer charging `payer` as it grows.
+    pub fn new(payer: Option<CapPool>) -> HostBuffer {
+        HostBuffer::from_parts(Vec::new(), HostCharge::new(payer))
+    }
+
+    /// Wrap pre-existing `bytes`, charging `payer` unconditionally (seeded or restored state).
+    pub fn forced(payer: Option<CapPool>, bytes: Vec<u8>) -> HostBuffer {
+        let mut room = HostCharge::new(payer);
+        room.force(bytes.capacity() as u64);
+        HostBuffer::from_parts(bytes, room)
+    }
+
+    /// Assemble from an existing `Vec<u8>` and its [`HostCharge`].
+    pub fn from_parts(bytes: Vec<u8>, room: HostCharge) -> HostBuffer {
+        HostBuffer {
+            bytes,
+            head: 0,
+            room,
+        }
+    }
+
+    /// [`HostCharge::bind`].
+    pub fn bind(&mut self, payer: &CapPool) {
+        self.room.bind(payer);
+    }
+
+    /// [`HostCharge::rebind`].
+    pub fn rebind(&mut self, payer: &CapPool) -> bool {
+        self.room.rebind(payer)
+    }
+
+    /// [`HostCharge::bind_within`].
+    pub fn bind_within(&mut self, payer: &CapPool) -> bool {
+        self.room.bind_within(payer)
+    }
+
+    /// Replace contents with `bytes`, charged unconditionally (state restore / rewind).
+    pub fn restore(&mut self, bytes: Vec<u8>) {
+        self.room.force(bytes.capacity() as u64);
+        self.bytes = bytes;
+        self.head = 0;
+    }
+
+    /// Resize logical length to `len` (zero-filling any growth). Returns `false` unchanged on OOM.
+    pub fn resize(&mut self, len: u64) -> bool {
+        let Some(end) = len.checked_add(self.head as u64) else {
+            return false;
+        };
+        if !self.room.reserve(&mut self.bytes, end) {
+            return false;
+        }
+        self.bytes.resize(end as usize, 0);
+        self.settle();
+        true
+    }
+
+    /// Write `data` at offset `at`, zero-filling any gap. Returns `false` unchanged on OOM.
+    pub fn write_at(&mut self, at: u64, data: &[u8]) -> bool {
+        let Some(end) = at.checked_add(data.len() as u64) else {
+            return false;
+        };
+        if end > self.len() as u64 && !self.resize(end) {
+            return false;
+        }
+        self[at as usize..end as usize].copy_from_slice(data);
+        true
+    }
+
+    /// Append `data` to the end of the buffer.
+    pub fn push(&mut self, data: &[u8]) -> bool {
+        self.write_at(self.len() as u64, data)
+    }
+
+    /// Drop the first `n` bytes (queue consumption).
+    pub fn consume(&mut self, n: usize) {
+        self.head += n.min(self.len());
+        self.settle();
+    }
+
+    /// Take all live bytes, leaving this buffer empty and releasing its budget charge.
+    pub fn take(&mut self) -> Vec<u8> {
+        let mut bytes = std::mem::take(&mut self.bytes);
+        bytes.drain(..std::mem::take(&mut self.head));
+        self.room.resize(0);
+        bytes
+    }
+
+    fn settle(&mut self) {
+        if self.head > 0 && self.head >= self.bytes.len() - self.head {
+            self.bytes.drain(..self.head);
+            self.head = 0;
+        }
+        if (self.bytes.len() as u64) < self.room.bytes() / 4 {
+            self.bytes.shrink_to_fit();
+            self.room.resize(self.bytes.capacity() as u64);
+        }
+    }
+}
+
+impl core::ops::Deref for HostBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[self.head..]
+    }
+}
+
+impl core::ops::DerefMut for HostBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[self.head..]
     }
 }
 

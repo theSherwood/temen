@@ -332,7 +332,6 @@ version = "0.0.0"
 dependencies = [
  "temen-bytecode",
  "temen-fs",
- "temen-interp",
  "temen-ir",
  "temen-kernel",
  "temen-runtime",
@@ -359,7 +358,6 @@ name = "temen-fs"
 version = "0.0.0"
 dependencies = [
  "temen-encode",
- "temen-interp",
  "temen-ir",
  "temen-kernel",
  "temen-runtime",
@@ -467,7 +465,6 @@ name = "temen-snapshot"
 version = "0.0.0"
 dependencies = [
  "temen-encode",
- "temen-interp",
  "temen-ir",
 ]
 

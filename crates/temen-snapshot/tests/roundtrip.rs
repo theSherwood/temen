@@ -12,6 +12,7 @@ use temen_interp::{
     Reply, Value,
 };
 use temen_ir::{Memory, Module};
+mod support;
 use temen_snapshot::{freeze, restore, FreezeError, RestoreError};
 
 /// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
@@ -2062,7 +2063,7 @@ fn a_memfs_round_trips_through_the_codec_with_its_files_and_cursors() {
     let inst = instrument(SRC);
     let mut host = Host::new();
     host.grant_clock();
-    let h = temen_fs::grant_vm_fs(&mut host, None);
+    let h = support::grant_vm_fs(&mut host, None);
     // Path "f" at 0, payload "hi" at 8.
     let mut mem = VecMem(vec![0u8; 32]);
     mem.0[0] = b'f';
@@ -2082,7 +2083,7 @@ fn a_memfs_round_trips_through_the_codec_with_its_files_and_cursors() {
     let artifact = freeze(&inst, &win, &host).expect("a named memfs is freezable");
 
     let mut thost = Host::new();
-    thost.set_named_cap_registrar(Box::new(temen_fs::regrant_vm_fs));
+    thost.set_named_cap_registrar(Box::new(support::regrant_vm_fs));
     restore(&artifact, &inst, &mut thost).expect("restore with a registrar that serves `vm_fs`");
     // #1699 — the registrar re-granted the store's state with its handler, so the next capture
     // (a freeze, a moment) reads it as the first did.

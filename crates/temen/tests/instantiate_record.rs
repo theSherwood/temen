@@ -19,16 +19,11 @@ use temen_run::{instantiate_with_imports, Backend, HostCap, Imports, Outcome, Ru
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-const BACKENDS: [Backend; 3] = [Backend::TreeWalk, Backend::Bytecode, Backend::Jit];
+const BACKENDS: [Backend; 2] = [Backend::Bytecode, Backend::Jit];
 
 /// Every driver a detached run takes: each backend, then the bytecode engine's parallel driver
 /// (`None`).
-const DRIVERS: [Option<Backend>; 4] = [
-    Some(Backend::TreeWalk),
-    Some(Backend::Bytecode),
-    Some(Backend::Jit),
-    None,
-];
+const DRIVERS: [Option<Backend>; 3] = [Some(Backend::Bytecode), Some(Backend::Jit), None];
 
 /// #744 — whether the cooperative bytecode driver runs `src` itself, serving its children, rather
 /// than declining it to the tree-walker: a `Backend::Bytecode` run of it then pins that driver.
@@ -1978,15 +1973,10 @@ block 0 (vinst: i64, vas64: i64) {{
 
 #[test]
 fn a_detached_childs_region_spends_its_budget_on_every_tier() {
+    // #3187 Decision 7: 3-dim `Budget` (`mem` dim 1 covers both the 64 KiB child window
+    // and the 64 KiB `SharedRegion`).
+    let src = region_program(1, 131_072);
     for b in BACKENDS {
-        let (dim, ceil) = if b == Backend::TreeWalk {
-            (3, 65536)
-        } else {
-            // #3187 Decision 7: 3-dim `Budget` (`mem` dim 1 covers both the 64 KiB child window
-            // and the 64 KiB `SharedRegion`).
-            (1, 131_072)
-        };
-        let src = region_program(dim, ceil);
         assert_eq!(run_detached(b, &src).expect("run"), 31, "{b:?}");
     }
 }

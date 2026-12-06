@@ -47,11 +47,6 @@ fn check(backend: Backend) {
 }
 
 #[test]
-fn lua_testsuite_tree_walker() {
-    check(Backend::TreeWalk);
-}
-
-#[test]
 fn lua_testsuite_bytecode() {
     check(Backend::Bytecode);
 }

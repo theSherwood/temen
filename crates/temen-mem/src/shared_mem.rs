@@ -275,6 +275,7 @@ mod imp {
         ptr: *mut u8,
         cap: usize,
         len: usize,
+        _guard: Option<Box<dyn core::any::Any + Send + Sync>>,
     }
 
     // SAFETY: `fd`/`ptr` refer to a process-wide shared-memory mapping with no thread affinity.
@@ -349,6 +350,7 @@ mod imp {
                 ptr: ptr as *mut u8,
                 cap,
                 len,
+                _guard: None,
             })
         }
 
@@ -396,7 +398,15 @@ mod imp {
                 ptr: ptr as *mut u8,
                 cap,
                 len,
+                _guard: None,
             })
+        }
+
+        /// Attach an opaque guard dropped right after `fd` closes (e.g. a process descriptor-pool
+        /// token).
+        pub fn with_guard(mut self, guard: impl core::any::Any + Send + Sync) -> Self {
+            self._guard = Some(Box::new(guard));
+            self
         }
 
         #[inline]

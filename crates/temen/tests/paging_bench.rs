@@ -205,7 +205,7 @@ fn run(backend: Backend, src: &str) -> i32 {
     }
 }
 
-const BACKENDS: [Backend; 3] = [Backend::TreeWalk, Backend::Bytecode, Backend::Jit];
+const BACKENDS: [Backend; 2] = [Backend::Bytecode, Backend::Jit];
 
 /// Correctness pin (runs in CI): all three backends agree on the checksum for `s` pager cycles of
 /// `p` sequential fault-service rounds each.
@@ -436,7 +436,7 @@ fn paged_access_overhead() {
         let mut ns = [0f64; 2];
         for (k, paged) in [false, true].into_iter().enumerate() {
             let src = steady_program(paged, scatter, passes);
-            let want = run_steady(Backend::TreeWalk, &steady_program(paged, scatter, 2))
+            let want = run_steady(Backend::Bytecode, &steady_program(paged, scatter, 2))
                 .wrapping_mul(2000); // the sum over `passes` = 2000 × the sum over 2
             assert_eq!(
                 run_steady(Backend::Jit, &src),
@@ -468,7 +468,7 @@ fn steady_programs_agree_across_backends() {
     for scatter in [false, true] {
         for paged in [false, true] {
             let src = steady_program(paged, scatter, 2);
-            let want = run_steady(Backend::TreeWalk, &src);
+            let want = run_steady(Backend::Bytecode, &src);
             for b in [Backend::Bytecode, Backend::Jit] {
                 assert_eq!(
                     run_steady(b, &src),

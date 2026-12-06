@@ -643,7 +643,10 @@ unsafe fn run_config(c: *const TemenRunConfig) -> RunConfig {
 
 fn backend_of(b: i32) -> Result<Backend, String> {
     match b {
-        TEMEN_BACKEND_TREEWALK => Ok(Backend::TreeWalk),
+        TEMEN_BACKEND_TREEWALK => Err(
+            "TEMEN_BACKEND_TREEWALK is retired; use TEMEN_BACKEND_BYTECODE or TEMEN_BACKEND_JIT"
+                .into(),
+        ),
         TEMEN_BACKEND_BYTECODE => Ok(Backend::Bytecode),
         TEMEN_BACKEND_JIT => Ok(Backend::Jit),
         other => Err(format!("unknown backend selector {other}")),

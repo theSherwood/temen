@@ -788,11 +788,7 @@ fn a_nim_programs_heap_grows_past_its_window() {
         (N * 8) >> 20,
         window >> 20
     );
-    for backend in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let out = run_io_capture(&posix, backend, &[], &[]).stdout();
         assert_eq!(
             String::from_utf8_lossy(&out),
@@ -837,11 +833,7 @@ fn a_nim_programs_high_byte_literals_keep_their_bytes() {
          \x20 if ch == '\\xef': n += 10\n\
          write(stdout, \"high:\" & $n & \"|\" & $s.len & \"\\n\")\n",
     );
-    for backend in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let out = run_io_capture(&m, backend, &[], &[]).stdout();
         assert_eq!(String::from_utf8_lossy(&out), "high:11|3\n", "{backend:?}");
     }
@@ -957,7 +949,7 @@ fn run_io_program(mods: &[(String, String)]) -> Vec<u8> {
     // (`instantiate_with_imports` → `Instance::run`), not a hand-wired host-binding harness. Each
     // engine gets its own fresh personality (separate fd table + stdout buffer); a divergence in the
     // two captured streams is a real engine bug on the W3 syscall seam.
-    let interp_out = run_io_capture(&m, temen_run::Backend::TreeWalk, &[], &[]).stdout();
+    let interp_out = run_io_capture(&m, temen_run::Backend::Bytecode, &[], &[]).stdout();
     let jit_out = run_io_capture(&m, temen_run::Backend::Jit, &[], &[]).stdout();
     assert_eq!(
         interp_out, jit_out,
@@ -2164,11 +2156,7 @@ fn import_sig_dbg(
 /// is also the engines' differential over real Nim programs: an engine bug shows as that engine
 /// diverging from native. [`run_on_edge`] runs each one or refuses: it never hands a module the
 /// bytecode engine declines to the tree-walker.
-const ENGINES: [temen_run::Backend; 3] = [
-    temen_run::Backend::TreeWalk,
-    temen_run::Backend::Bytecode,
-    temen_run::Backend::Jit,
-];
+const ENGINES: [temen_run::Backend; 2] = [temen_run::Backend::Bytecode, temen_run::Backend::Jit];
 
 /// The bottom edges every corpus program links on, by name: the POSIX edge `temen-link` links
 /// nimony's own build on, and the capability edge.
@@ -2741,7 +2729,7 @@ fn nim_memory_maps_a_file_through_the_posix_personality() {
     temen_verify::verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}"));
     let posix = run_io_capture(
         &m,
-        temen_run::Backend::TreeWalk,
+        temen_run::Backend::Bytecode,
         &[],
         &[("/in.txt", b"mapped bytes")],
     );
@@ -2799,7 +2787,7 @@ fn nim_unmapping_a_file_gives_its_pages_back() {
     )
     .unwrap_or_else(|e| panic!("posix-route link: {e}"));
     temen_verify::verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}"));
-    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Jit] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let posix = run_io_capture(
             &m,
             backend,
@@ -2937,11 +2925,7 @@ fn nim_shells_out_through_the_posix_sh() {
     // to refuse a nim `_start` the tree-walker admitted (one rule now, #1668) — and so must the JIT,
     // which forks by unwinding the parent into the shadow arena its link declares (#1768).
     let sh = posix_sh();
-    for engine in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let (posix, make) = temen_posix::cap(0, 0, Vec::new());
         let make: std::sync::Arc<
             dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync,
@@ -3031,11 +3015,7 @@ fn a_nim_process_that_polls_its_child_sleeps() {
          write(stdout, \"polls:\" & $polls & \"|exit:\" & $code)\n",
     );
     let sh = posix_sh();
-    for engine in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let (posix, make) = temen_posix::cap(0, 0, Vec::new());
         let make: std::sync::Arc<
             dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync,
@@ -3122,11 +3102,7 @@ fn an_execd_nim_programs_heap_grows_past_its_window() {
         window >> 20
     );
     let sh = posix_sh();
-    for engine in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let (posix, make) = temen_posix::cap(0, 0, Vec::new());
         let make: std::sync::Arc<
             dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync,
@@ -3200,11 +3176,7 @@ fn nim_reads_a_commands_output_through_execcmdex() {
          \x20 write(stdout, \"parent raised:\" & $e)\n",
     );
     let sh = posix_sh();
-    for engine in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let (posix, make) = temen_posix::cap(0, 0, Vec::new());
         let make: std::sync::Arc<
             dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync,
@@ -3276,11 +3248,7 @@ fn nim_forks_and_execs_a_nim_program() {
          else:\n\
          \x20 write(stdout, \"parent:\" & $WEXITSTATUS(status))\n",
     );
-    for engine in [
-        temen_run::Backend::TreeWalk,
-        temen_run::Backend::Bytecode,
-        temen_run::Backend::Jit,
-    ] {
+    for engine in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let (posix, make) = temen_posix::cap(0, 0, Vec::new());
         let make: std::sync::Arc<
             dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync,
@@ -3342,7 +3310,7 @@ fn nim_reads_and_writes_files_through_the_posix_personality() {
     temen_verify::verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}"));
     let posix = run_io_capture(
         &m,
-        temen_run::Backend::TreeWalk,
+        temen_run::Backend::Bytecode,
         &[],
         &[("/in.txt", b"hello from the memfs")],
     );
@@ -3627,7 +3595,7 @@ fn nifler2_run_vs_native(m: &temen_ir::Module, native_bin: &std::path::Path) {
     seeds.extend(extra.iter().map(|(g, b)| (g.as_str(), b.as_slice())));
     let seeded: std::collections::HashSet<String> =
         seeds.iter().map(|(p, _)| (*p).to_string()).collect();
-    let posix = run_io_capture(&m, Backend::TreeWalk, &argv, &seeds);
+    let posix = run_io_capture(&m, Backend::Bytecode, &argv, &seeds);
     let out = posix.stdout();
     if !out.is_empty() {
         eprintln!(
@@ -4091,11 +4059,7 @@ fn nimonys_thread_tests_run_on_every_engine() {
         )
         .unwrap_or_else(|e| panic!("{name}: link: {e}"));
         temen_verify::verify_module(&m).unwrap_or_else(|e| panic!("{name}: verify: {e:?}"));
-        let backends = [
-            temen_run::Backend::TreeWalk,
-            temen_run::Backend::Bytecode,
-            temen_run::Backend::Jit,
-        ];
+        let backends = [temen_run::Backend::Bytecode, temen_run::Backend::Jit];
         for (backend, want) in backends.into_iter().zip(wants) {
             let started = std::time::Instant::now();
             let run = temen_run::instantiate(m.clone())

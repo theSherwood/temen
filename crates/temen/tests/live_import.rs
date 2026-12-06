@@ -178,12 +178,7 @@ fn run(backend: Option<Backend>) -> Result<i32, String> {
 #[test]
 fn each_import_call_reaches_the_op_it_names() {
     let child = -5 + 100 * 7 + 10_000 * 3 + 1_000_000 * 101;
-    for b in [
-        Some(Backend::TreeWalk),
-        Some(Backend::Bytecode),
-        Some(Backend::Jit),
-        None,
-    ] {
+    for b in [Some(Backend::Bytecode), Some(Backend::Jit), None] {
         assert_eq!(run(b), Ok(child * 10 + 4), "{b:?}");
     }
 }

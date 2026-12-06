@@ -161,9 +161,9 @@ fn run(backend: Backend, src: &str) -> i32 {
     }
 }
 
-const BACKENDS: [Backend; 3] = [Backend::TreeWalk, Backend::Bytecode, Backend::Jit];
+const BACKENDS: [Backend; 2] = [Backend::Bytecode, Backend::Jit];
 
-/// Correctness pin (runs in CI): all three backends agree on the checksum for a serial N-round
+/// Correctness pin (runs in CI): both backends agree on the checksum for a serial N-round
 /// serve, and it equals `n(n+1)/2` wrapped. This is the piece the existing single-request svc
 /// parity tests do not cover — a serve loop driven through N sequential park/wake rounds.
 #[test]
@@ -194,8 +194,8 @@ fn serving_roundtrip_throughput() {
     }
 
     println!("\nserving round-trip — {n} requests, per-request ns:");
-    let mut treewalk_ns = 0f64;
     let mut bytecode_ns = 0f64;
+    let mut jit_ns = 0f64;
     for b in BACKENDS {
         // Warm, then best-of-5 to shed scheduler noise.
         run(b, &src);
@@ -209,19 +209,15 @@ fn serving_roundtrip_throughput() {
         }
         let per_req = best / n as f64;
         match b {
-            Backend::TreeWalk => treewalk_ns = per_req,
             Backend::Bytecode => bytecode_ns = per_req,
-            _ => {}
+            Backend::Jit => jit_ns = per_req,
         }
         println!("  {b:?}: {per_req:.0} ns/req  (total {:.2} ms)", best / 1e6);
     }
-    // The number that informs the §3.6 JIT-caller-side deferral: how much the native bytecode serve
-    // loop beats the folded oracle. Jit ≈ TreeWalk by the fold, so this ratio bounds what a native
-    // JIT caller side could recover on this shape.
-    if treewalk_ns.is_finite() && bytecode_ns > 0.0 {
+    if jit_ns.is_finite() && bytecode_ns > 0.0 {
         println!(
-            "  native serve win (TreeWalk ÷ Bytecode): {:.2}x",
-            treewalk_ns / bytecode_ns
+            "  serve ratio (Jit ÷ Bytecode): {:.2}x",
+            jit_ns / bytecode_ns
         );
     }
 }

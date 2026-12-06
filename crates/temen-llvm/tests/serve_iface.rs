@@ -333,12 +333,7 @@ fn run(
     }
 }
 
-const DRIVERS: [Option<Backend>; 4] = [
-    Some(Backend::TreeWalk),
-    Some(Backend::Bytecode),
-    Some(Backend::Jit),
-    None,
-];
+const DRIVERS: [Option<Backend>; 3] = [Some(Backend::Bytecode), Some(Backend::Jit), None];
 
 /// The Rust lane's interface name.
 const RUST_NAME: &str = "exec.host";

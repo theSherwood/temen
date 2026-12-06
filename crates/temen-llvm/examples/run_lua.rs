@@ -9,8 +9,7 @@ fn main() {
         .expect("usage: run_lua <file.ll> [backend]");
     let backend = match std::env::args().nth(2).as_deref() {
         Some("jit") => Backend::Jit,
-        Some("bytecode") => Backend::Bytecode,
-        _ => Backend::TreeWalk,
+        _ => Backend::Bytecode,
     };
     let t = temen_llvm::translate_ll_path(&path).expect("translate");
     let inst = temen_run::instantiate(t.module).expect("instantiate");

@@ -34,7 +34,7 @@ fn hello_instance() -> Instance {
 /// All three backends run the same program through one `RunConfig` and produce identical output.
 #[test]
 fn every_backend_runs_under_one_config() {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let run = hello_instance()
             .run(backend, &RunConfig::default())
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
@@ -105,7 +105,7 @@ fn fuel_bounds_every_backend() {
     };
     // A 1-safepoint budget out-of-fuels every backend before the program finishes its 100-iteration
     // counter loop.
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let run = loop_hello_instance().run(backend, &tight);
         assert!(
             run.as_ref().is_err_and(|e| e.contains("OutOfFuel")),
@@ -170,7 +170,7 @@ fn a_domains_threads_share_one_fuel_budget() {
         },
         ..RunConfig::default()
     };
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let inst = || instantiate(module.clone()).expect("instantiate");
         let run = inst().run(backend, &with_fuel(30_000));
         assert!(run.is_ok(), "{backend:?}: 30 000 fuel covers both: {run:?}");
@@ -190,7 +190,7 @@ fn memory_window_override_applies_to_every_backend() {
         memory_size_log2: Some(22), // 4 MiB — larger than the module's declared window
         ..RunConfig::default()
     };
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let run = hello_instance()
             .run(backend, &cfg)
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));

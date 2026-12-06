@@ -129,6 +129,35 @@ pub trait GuestMem: Send + Sync {
     /// Traps `MemoryFault` if out of bounds, unmapped, or inside the NULL guard.
     fn read_bytes(&self, offset: u64, out: &mut [u8]) -> Result<(), Trap>;
 
+    /// Copy `len` guest bytes starting at `offset` into a newly allocated `Vec<u8>`.
+    ///
+    /// Rejects ranges outside `[0, reserved_size())` up front and reads in 64 KiB chunks so an
+    /// unmapped or huge guest-supplied length (`1 << 40`, or an unmapped hole inside a 4 GiB
+    /// reservation) faults before the host allocates `len` bytes.
+    fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>, Trap> {
+        const CHUNK: usize = 64 * 1024;
+        let end = offset.checked_add(len).ok_or(Trap::MemoryFault)?;
+        if end > self.reserved_size() {
+            return Err(Trap::MemoryFault);
+        }
+        let total = usize::try_from(len).map_err(|_| Trap::MemoryFault)?;
+        if total <= CHUNK {
+            let mut buf = vec![0u8; total];
+            self.read_bytes(offset, &mut buf)?;
+            return Ok(buf);
+        }
+        let mut out = Vec::new();
+        let mut scratch = vec![0u8; CHUNK];
+        let mut done = 0usize;
+        while done < total {
+            let take = (total - done).min(CHUNK);
+            self.read_bytes(offset + done as u64, &mut scratch[..take])?;
+            out.extend_from_slice(&scratch[..take]);
+            done += take;
+        }
+        Ok(out)
+    }
+
     /// Copy `src` into guest memory starting at `offset`.
     /// Traps `MemoryFault` if out of bounds, unmapped, read-only, or inside the NULL guard.
     fn write_bytes(&self, offset: u64, src: &[u8]) -> Result<(), Trap>;
@@ -314,6 +343,108 @@ fn sub_saturating(cell: &AtomicU64, delta: u64) {
     }
 }
 
+/// In-memory [`GuestMem`] backed by a safe `Mutex<Vec<u8>>` for capability unit tests and
+/// host-side helpers (`#![forbid(unsafe_code)]`, wasm32- and Loom-clean).
+pub struct SliceGuestMem {
+    bytes: crate::sync::Mutex<Vec<u8>>,
+    page_size: u64,
+}
+
+impl SliceGuestMem {
+    /// Create a zeroed window of `len` bytes with 4 KiB pages.
+    pub fn new(len: usize) -> SliceGuestMem {
+        Self::from_vec(vec![0u8; len])
+    }
+
+    /// Wrap an existing byte buffer as a read-write [`GuestMem`].
+    pub fn from_vec(bytes: Vec<u8>) -> SliceGuestMem {
+        SliceGuestMem {
+            bytes: crate::sync::Mutex::new(bytes),
+            page_size: 4096,
+        }
+    }
+
+    /// Copy the current buffer contents out.
+    pub fn to_vec(&self) -> Vec<u8> {
+        crate::sync::lock_unpoisoned(&self.bytes).clone()
+    }
+
+    /// Borrow the underlying byte slice under the lock.
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let g = crate::sync::lock_unpoisoned(&self.bytes);
+        f(&g)
+    }
+
+    /// Mutably borrow the underlying byte slice under the lock.
+    pub fn with_bytes_mut<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        let mut g = crate::sync::lock_unpoisoned(&self.bytes);
+        f(&mut g)
+    }
+}
+
+impl GuestMem for SliceGuestMem {
+    fn window_size(&self) -> u64 {
+        crate::sync::lock_unpoisoned(&self.bytes).len() as u64
+    }
+
+    fn reserved_size(&self) -> u64 {
+        self.window_size()
+    }
+
+    fn page_size(&self) -> u64 {
+        self.page_size
+    }
+
+    fn read_bytes(&self, offset: u64, out: &mut [u8]) -> Result<(), Trap> {
+        let g = crate::sync::lock_unpoisoned(&self.bytes);
+        let start = usize::try_from(offset).map_err(|_| Trap::MemoryFault)?;
+        let end = start.checked_add(out.len()).ok_or(Trap::MemoryFault)?;
+        if end > g.len() {
+            return Err(Trap::MemoryFault);
+        }
+        out.copy_from_slice(&g[start..end]);
+        Ok(())
+    }
+
+    fn write_bytes(&self, offset: u64, src: &[u8]) -> Result<(), Trap> {
+        let mut g = crate::sync::lock_unpoisoned(&self.bytes);
+        let start = usize::try_from(offset).map_err(|_| Trap::MemoryFault)?;
+        let end = start.checked_add(src.len()).ok_or(Trap::MemoryFault)?;
+        if end > g.len() {
+            return Err(Trap::MemoryFault);
+        }
+        g[start..end].copy_from_slice(src);
+        Ok(())
+    }
+
+    fn protect(&self, _offset: u64, _len: u64, _prot: PageProt) -> Result<(), Trap> {
+        Ok(())
+    }
+
+    fn grow(&self, new_size: u64) -> Result<u64, Trap> {
+        let mut g = crate::sync::lock_unpoisoned(&self.bytes);
+        let old = g.len() as u64;
+        if new_size > old {
+            let target = usize::try_from(new_size).map_err(|_| Trap::MemoryFault)?;
+            g.resize(target, 0);
+        }
+        Ok(old)
+    }
+
+    fn page_runs(&self) -> Vec<PageRun> {
+        let len = self.window_size();
+        if len == 0 {
+            Vec::new()
+        } else {
+            vec![PageRun {
+                start: 0,
+                len,
+                prot: PageProt::Rw,
+            }]
+        }
+    }
+}
+
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
@@ -332,5 +463,16 @@ mod tests {
         assert!(!caps.try_charge_va(513));
         caps.refund_va(512);
         assert!(caps.try_charge_va(1024));
+    }
+
+    #[test]
+    fn slice_guest_mem_bounds_checked() {
+        let m = SliceGuestMem::new(16);
+        m.write_bytes(4, b"hello").expect("write");
+        let mut buf = [0u8; 5];
+        m.read_bytes(4, &mut buf).expect("read");
+        assert_eq!(&buf, b"hello");
+        assert_eq!(m.read_bytes(14, &mut buf), Err(Trap::MemoryFault));
+        assert_eq!(m.write_bytes(14, b"12345"), Err(Trap::MemoryFault));
     }
 }

@@ -56,9 +56,8 @@ fn main() {
     // browser runs), or jit (Cranelift — the compiling-backend proxy for the browser's wasm-jit).
     // The self-host differential runs all three to prove the guest compiles identically on each.
     let backend = match std::env::var("TEMEN_CHIBICC_BACKEND").as_deref() {
-        Ok("bytecode") => Backend::Bytecode,
+        Ok("bytecode") | Err(_) => Backend::Bytecode,
         Ok("jit") => Backend::Jit,
-        Ok("treewalk") | Err(_) => Backend::TreeWalk,
         Ok(other) => panic!("TEMEN_CHIBICC_BACKEND: unknown engine {other:?}"),
     };
 

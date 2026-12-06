@@ -51,11 +51,6 @@ fn check(backend: Backend) {
 }
 
 #[test]
-fn lua_coroutine_official_tree_walker() {
-    check(Backend::TreeWalk);
-}
-
-#[test]
 fn lua_coroutine_official_bytecode() {
     check(Backend::Bytecode);
 }

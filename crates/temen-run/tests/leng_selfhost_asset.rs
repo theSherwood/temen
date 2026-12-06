@@ -70,7 +70,7 @@ fn asset_translates_real_hexer_leng_byte_identical_to_native() {
         };
         let run = temen_run::instantiate(module.clone())
             .expect("instantiate temen-leng.temen")
-            .run(Backend::TreeWalk, &cfg)
+            .run(Backend::Bytecode, &cfg)
             .unwrap_or_else(|e| panic!("run temen-leng.temen over {name}: {e}"));
 
         assert!(

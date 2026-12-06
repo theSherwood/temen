@@ -1035,7 +1035,6 @@ fn run(form: Form, grant: Grant, body: Body, backend: Backend, cmd: Cmd) -> Outc
         _ => COMMAND,
     })
     .expect("parse command");
-    let cmd_wl = command.memory.expect("command window").size_log2;
 
     let (posix, make) = temen_posix::cap(0, 0, Vec::new());
     let image = temen_encode::encode_module(&command);
@@ -1092,29 +1091,7 @@ fn run(form: Form, grant: Grant, body: Body, backend: Backend, cmd: Cmd) -> Outc
         extra_caps.push(("module_loader", HostCap::module_loader()));
     }
 
-    if !matches!(backend, Backend::TreeWalk) {
-        return inst
-            .run_with_caps(backend, &cfg, &extra_caps)
-            .expect("run")
-            .outcome;
-    }
-
-    // TreeWalk oracle path: installs legacy `Host` signal doors / registered module handle.
-    let p = posix.clone();
-    let slot_for_setup = slot.clone();
-    let mut setup = move |host: &mut temen_interp::Host| {
-        let handle = slot_for_setup.install(host);
-        let (door, armed) = temen_posix::cap_signal_source(&p);
-        host.set_signal_source(door, armed);
-        host.push_exec_remap_hook(temen_posix::cap_exec_remap_hook(&p));
-        let (names, sigs) = temen_posix::cap_vtable();
-        host.set_host_proc_vtable(handle, names, sigs);
-        if cmd == Cmd::Registered {
-            let h = host.grant_module(&command);
-            p.register_executable("/bin/c", h, cmd_wl);
-        }
-    };
-    inst.run_with_caps_and_host(backend, &cfg, &extra_caps, Some(&mut setup))
+    inst.run_with_caps(backend, &cfg, &extra_caps)
         .expect("run")
         .outcome
 }
@@ -1122,7 +1099,7 @@ fn run(form: Form, grant: Grant, body: Body, backend: Backend, cmd: Cmd) -> Outc
 /// Every (form, grant, engine) cell of one behaviour must produce `want`. The message names the
 /// cell, because "which row disagreed" is the whole diagnostic.
 fn assert_parity(body: Body, cmd: Cmd, want: Outcome) {
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         for grant in Grant::all() {
             for form in Form::all() {
                 // A cell that never answers fails rather than hangs: a pipe or reap park is a resting

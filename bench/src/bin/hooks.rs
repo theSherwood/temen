@@ -117,7 +117,7 @@ fn main() {
     );
 
     // Sanity: one hooked run reports exactly the expected events on every backend.
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         count.store(0, Ordering::Relaxed);
         hooked_small
             .run(backend, &RunConfig::default())
@@ -134,7 +134,7 @@ fn main() {
         "{:>10}  {:>14}  {:>14}  {:>16}  {:>12}",
         "backend", "pristine/iter", "hooked/iter", "overhead/event", "hooked ev/s"
     );
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let base = per_iter(&pristine_small, &pristine_large, backend);
         let hooked = per_iter(&hooked_small, &hooked_large, backend);
         let per_event = (hooked - base) / EVENTS_PER_ITER as f64;

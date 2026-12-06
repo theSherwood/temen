@@ -177,11 +177,7 @@ fn a_replay_answers_what_the_recording_saw() {
 fn each_temen_run_backend_reports_its_drivers_workers() {
     use temen_run::{Backend, Outcome, RunConfig};
     let workers = pool_workers() as i64;
-    for (backend, want) in [
-        (Backend::TreeWalk, workers),
-        (Backend::Bytecode, 1),
-        (Backend::Jit, workers),
-    ] {
+    for (backend, want) in [(Backend::Bytecode, 1), (Backend::Jit, workers)] {
         let run = temen_run::instantiate(module(ASK))
             .expect("instantiates")
             .run(backend, &RunConfig::default());

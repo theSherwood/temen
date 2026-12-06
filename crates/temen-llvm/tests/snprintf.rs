@@ -58,7 +58,7 @@ fn check(name: &str, src: &str) {
         env: vec![],
         ..RunConfig::default()
     };
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let run = inst
             .run(backend, &config)
             .unwrap_or_else(|e| panic!("{name}: {backend:?} run failed: {e}"));

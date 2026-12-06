@@ -118,12 +118,10 @@ fn run_on(backend: Backend, cfg: &RunConfig) -> Outcome {
         .run_with_caps(backend, cfg, &[])
         .unwrap_or_else(|e| panic!("{backend:?}: {e}"))
         .outcome;
-    if !matches!(backend, Backend::TreeWalk) {
-        assert!(
-            temen_run::runtime_cutover_count() > cut_before,
-            "jit_shared_code on {backend:?} must execute natively on temen-runtime"
-        );
-    }
+    assert!(
+        temen_run::runtime_cutover_count() > cut_before,
+        "jit_shared_code on {backend:?} must execute natively on temen-runtime"
+    );
     out
 }
 
@@ -137,9 +135,11 @@ fn jit_compiles(cfg: &RunConfig) -> u64 {
 #[test]
 fn a_tree_compiles_its_program_once_for_its_twins_and_a_command_once_for_its_execs() {
     let plain = RunConfig::default();
-    for backend in [Backend::TreeWalk, Backend::Bytecode] {
-        assert_eq!(run_on(backend, &plain), Outcome::Exited(6), "{backend:?}");
-    }
+    assert_eq!(
+        run_on(Backend::Bytecode, &plain),
+        Outcome::Exited(6),
+        "Bytecode"
+    );
     assert_eq!(
         jit_compiles(&plain),
         2,

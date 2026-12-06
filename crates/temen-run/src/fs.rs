@@ -78,57 +78,15 @@ use cap_std::fs::Dir;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use temen_interp::{GuestMem, HostCharge, HostProc, NodeRef, RegionMinter, TABLE_ENTRY};
-use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem as KernelGuestMem};
+use temen_kernel::{CapOutcome, CapPool, ContextId, DomainId, GuestMem, HostCharge, TABLE_ENTRY};
 use temen_runtime::CapHandler;
 
-/// Internal guest-memory view shared by native `temen_kernel::GuestMem` and legacy
-/// `temen_interp::GuestMem` so `HostFsState` has one dispatch implementation (Invariant 15).
-trait HostFsMem {
-    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>>;
-    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()>;
-    fn read_path(&self, ptr: i64, len: i64) -> Result<String, i64>;
-    fn copy_to_guest(&mut self, buf: u64, len: u64, fill: &mut dyn FnMut(u64, &mut [u8])) -> bool;
+fn read_slice(mem: &dyn GuestMem, ptr: u64, len: u64) -> Option<Vec<u8>> {
+    mem.read_vec(ptr, len).ok()
 }
 
-struct KernelHostFsMem<'a>(&'a dyn KernelGuestMem);
-
-impl HostFsMem for KernelHostFsMem<'_> {
-    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-        let mut buf = vec![0u8; len as usize];
-        self.0.read_bytes(ptr, &mut buf).ok()?;
-        Some(buf)
-    }
-    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
-        self.0.write_bytes(ptr, bytes).ok()
-    }
-    fn read_path(&self, ptr: i64, len: i64) -> Result<String, i64> {
-        read_path_kernel(Some(self.0), ptr, len)
-    }
-    fn copy_to_guest(&mut self, buf: u64, len: u64, fill: &mut dyn FnMut(u64, &mut [u8])) -> bool {
-        copy_to_guest_kernel(self.0, buf, len, fill)
-    }
-}
-
-struct InterpHostFsMem<'a>(&'a mut dyn GuestMem);
-
-impl HostFsMem for InterpHostFsMem<'_> {
-    fn read_slice(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-        self.0.read_bytes(ptr, len)
-    }
-    fn write_slice(&mut self, ptr: u64, bytes: &[u8]) -> Option<()> {
-        self.0.write_bytes(ptr, bytes)
-    }
-    fn read_path(&self, ptr: i64, len: i64) -> Result<String, i64> {
-        read_path(Some(&*self.0), ptr, len)
-    }
-    fn copy_to_guest(&mut self, buf: u64, len: u64, fill: &mut dyn FnMut(u64, &mut [u8])) -> bool {
-        copy_to_guest(self.0, buf, len, fill)
-    }
-}
-
-fn read_path_host_mem(mem: Option<&dyn HostFsMem>, ptr: i64, len: i64) -> Result<String, i64> {
-    mem.ok_or(EFAULT)?.read_path(ptr, len)
+fn write_slice(mem: &dyn GuestMem, ptr: u64, bytes: &[u8]) -> Option<()> {
+    mem.write_bytes(ptr, bytes).ok()
 }
 
 // The shared fs-cap wire protocol, the in-memory backend, and the shippable data-image format live in
@@ -165,40 +123,12 @@ pub fn mem_fs_seeded(files: Vec<(String, Vec<u8>)>, dirs: Vec<String>) -> HostCa
 /// and `Jit`.
 pub fn mem_fs_shared_cap(handle: &temen_fs::MemFsHandle) -> HostCap {
     let h = handle.clone();
-    let h_rt = handle.clone();
-    HostCap::host_proc(0, move |payer, mint| {
-        let bound = match mint {
-            crate::Mint::Grant => {
-                h.bind(payer);
-                true
-            }
-            crate::Mint::Inherit => h.bind_within(payer),
-        };
-        bound.then(|| (h.handler(), h.cap_state()))
-    })
-    .with_runtime_cap_handler(0, move || h_rt.cap_handler())
+    HostCap::cap_handler(0, move || h.cap_handler())
 }
 
-/// A memfs [`HostCap`] whose every grant mints a fresh store from `store` **and declares its state**
-/// (#1491), so a checkpoint, a debugger rebuild and a §12 freeze carry the files, directories and
-/// open descriptors the guest has — not just the continuation that expects them. A `fork()` twin
-/// gets a fresh store, as [`HostCap::host_proc`] gives any `make`-built capability: charged within
-/// its grantee's limits, so a fork with no room for it fails (#2428).
+/// A memfs [`HostCap`] whose every grant mints a fresh store from `store`.
 fn mem_fs_cap(store: impl Fn() -> temen_fs::MemFsHandle + Send + Sync + 'static) -> HostCap {
-    let store = Arc::new(store);
-    let store_rt = Arc::clone(&store);
-    HostCap::host_proc(0, move |payer, mint| {
-        let fs = store();
-        let bound = match mint {
-            crate::Mint::Grant => {
-                fs.bind(payer);
-                true
-            }
-            crate::Mint::Inherit => fs.bind_within(payer),
-        };
-        bound.then(|| (fs.handler(), fs.cap_state()))
-    })
-    .with_runtime_cap_handler(0, move || store_rt().cap_handler())
+    HostCap::cap_handler(0, move || store().cap_handler())
 }
 
 /// Walk a host directory into a [`mem_fs_seeded`] capability — every regular file's bytes keyed by its
@@ -257,8 +187,8 @@ struct HostFsState {
 }
 
 impl HostFsState {
-    /// A fresh state over `root`, its tables charged to `payer`.
-    fn new(root: PathBuf, crash: Option<CrashCtl>, payer: &NodeRef) -> HostFsState {
+    /// A fresh state over `root`, its tables charged to `payer` (if bound).
+    fn new(root: PathBuf, crash: Option<CrashCtl>, payer: Option<CapPool>) -> HostFsState {
         HostFsState {
             root,
             dir: None,
@@ -266,20 +196,7 @@ impl HostFsState {
             opendirs: Vec::new(),
             maps: Vec::new(),
             crash,
-            tables: HostCharge::new(Some(payer.clone())),
-        }
-    }
-
-    /// A fresh state over `root` for native `temen-runtime` `CapHandler` execution.
-    fn new_untracked(root: PathBuf, crash: Option<CrashCtl>) -> HostFsState {
-        HostFsState {
-            root,
-            dir: None,
-            open: Vec::new(),
-            opendirs: Vec::new(),
-            maps: Vec::new(),
-            crash,
-            tables: HostCharge::default(),
+            tables: HostCharge::new(payer),
         }
     }
 
@@ -310,52 +227,19 @@ impl HostFsState {
     /// The guest's path at window `(p, l)`, and the granted directory to resolve it beneath.
     fn path_at(
         &mut self,
-        mem: Option<&dyn HostFsMem>,
+        mem: Option<&dyn GuestMem>,
         p: i64,
         l: i64,
     ) -> Result<(&Dir, String), i64> {
-        let path = read_path_host_mem(mem, p, l)?;
+        let path = read_path(mem, p, l)?;
         Ok((self.dir()?, path))
     }
 
-    fn handle(
-        &mut self,
-        op: u32,
-        args: &[i64],
-        mem: Option<&mut dyn GuestMem>,
-        minter: Option<&mut dyn RegionMinter>,
-    ) -> i64 {
-        let mut adapter = mem.map(InterpHostFsMem);
-        self.handle_mem(
-            op,
-            args,
-            adapter.as_mut().map(|a| a as &mut dyn HostFsMem),
-            minter,
-        )
-    }
-
-    fn handle_kernel(&mut self, op: u32, args: &[i64], mem: Option<&dyn KernelGuestMem>) -> i64 {
-        let mut adapter = mem.map(KernelHostFsMem);
-        self.handle_mem(
-            op,
-            args,
-            adapter.as_mut().map(|a| a as &mut dyn HostFsMem),
-            None,
-        )
-    }
-
-    fn handle_mem(
-        &mut self,
-        op: u32,
-        args: &[i64],
-        mem: Option<&mut dyn HostFsMem>,
-        minter: Option<&mut dyn RegionMinter>,
-    ) -> i64 {
-        let mut mem = mem;
+    fn handle(&mut self, op: u32, args: &[i64], mem: Option<&dyn GuestMem>) -> i64 {
         let a = |i: usize| args.get(i).copied().unwrap_or(0);
         match op {
             FS_OPEN => {
-                let (dir, path) = match self.path_at(mem.as_deref(), a(0), a(1)) {
+                let (dir, path) = match self.path_at(mem, a(0), a(1)) {
                     Ok(at) => at,
                     Err(e) => return e,
                 };
@@ -402,7 +286,7 @@ impl HostFsState {
                 if len == 0 {
                     return 0;
                 }
-                let Some(m) = mem.as_deref_mut() else {
+                let Some(m) = mem else {
                     return EFAULT;
                 };
                 // #2306 — a piece at a time, so a read as large as the guest's window never costs
@@ -416,9 +300,7 @@ impl HostFsState {
                         Err(_) if done > 0 => break,
                         Err(e) => return io_errno(&e),
                     };
-                    if m.write_slice(buf as u64 + done as u64, &piece[..n])
-                        .is_none()
-                    {
+                    if write_slice(m, buf as u64 + done as u64, &piece[..n]).is_none() {
                         return EFAULT;
                     }
                     done += n;
@@ -438,8 +320,8 @@ impl HostFsState {
                 if !o.writable {
                     return EBADF;
                 }
-                let bytes = match mem.as_deref() {
-                    Some(m) => match m.read_slice(a(1) as u64, a(2) as u64) {
+                let bytes = match mem {
+                    Some(m) => match read_slice(m, a(1) as u64, a(2) as u64) {
                         Some(b) => b,
                         None => return EFAULT,
                     },
@@ -475,7 +357,7 @@ impl HostFsState {
                 0
             }
             FS_REMOVE => {
-                let (dir, path) = match self.path_at(mem.as_deref(), a(0), a(1)) {
+                let (dir, path) = match self.path_at(mem, a(0), a(1)) {
                     Ok(at) => at,
                     Err(e) => return e,
                 };
@@ -485,11 +367,11 @@ impl HostFsState {
                 }
             }
             FS_RENAME => {
-                let from = match read_path_host_mem(mem.as_deref(), a(0), a(1)) {
+                let from = match read_path(mem, a(0), a(1)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
-                let (dir, to) = match self.path_at(mem.as_deref(), a(2), a(3)) {
+                let (dir, to) = match self.path_at(mem, a(2), a(3)) {
                     Ok(at) => at,
                     Err(e) => return e,
                 };
@@ -541,13 +423,13 @@ impl HostFsState {
                 if o.file.seek(SeekFrom::Start(foff as u64)).is_err() {
                     return io_errno(&std::io::Error::last_os_error());
                 }
-                let Some(m) = mem.as_deref_mut() else {
+                let Some(m) = mem else {
                     return EFAULT;
                 };
                 // Copy the file region into the guest buffer (zero-fill past EOF), a piece at a time
                 // (#2306).
                 let (mut failed, mut eof) = (None, false);
-                let copied = m.copy_to_guest(buf as u64, len as u64, &mut |_, piece| {
+                let copied = copy_to_guest(m, buf as u64, len as u64, |_, piece| {
                     let mut got = 0;
                     while !eof && failed.is_none() && got < piece.len() {
                         match o.file.read(&mut piece[got..]) {
@@ -590,10 +472,10 @@ impl HostFsState {
                 let n = (len as u64).min(map.base + map.len - buf as u64) as usize;
                 let file_pos = map.file_off + (buf as u64 - map.base);
                 let open_idx = map.open_idx;
-                let Some(m) = mem.as_deref() else {
+                let Some(m) = mem else {
                     return EFAULT;
                 };
-                let Some(bytes) = m.read_slice(buf as u64, n as u64) else {
+                let Some(bytes) = read_slice(m, buf as u64, n as u64) else {
                     return EFAULT;
                 };
                 if self.crash_barrier() {
@@ -620,7 +502,7 @@ impl HostFsState {
                 // Final flush of the whole mapping (self-contained munmap) — unless a crash froze the
                 // store, in which case a real munmap on a dead process would flush nothing.
                 if !self.crash_frozen() {
-                    let bytes = mem.as_deref().and_then(|m| m.read_slice(map.base, map.len));
+                    let bytes = mem.and_then(|m| read_slice(m, map.base, map.len));
                     if let (Some(bytes), Some(Some(o))) = (bytes, self.open.get_mut(map.open_idx)) {
                         let _ = o.file.seek(SeekFrom::Start(map.file_off));
                         let _ = o.file.write_all(&bytes);
@@ -631,36 +513,9 @@ impl HostFsState {
             FS_CRASH_ARM => arm_crash(self.crash.as_mut(), a(0)),
             // §4b zero-copy: mint a file-backed `SharedRegion` over the open file and return its
             // handle for the guest to `SharedRegion.map` into its window (real MAP_SHARED aliasing).
-            FS_MAP_REGION => {
-                let Some(minter) = minter else {
-                    return EINVAL; // not an mmap-capable grant (plain host_fs / mem_fs)
-                };
-                let (fd, foff, len) = (a(0), a(1), a(2));
-                if foff != 0 || len <= 0 {
-                    return EINVAL; // v1 maps the whole file from offset 0
-                }
-                let Some(Some(o)) = self.open.get(fd as usize) else {
-                    return EBADF;
-                };
-                // The backing holds its **own** fd (a dup) over the same OS file, so it outlives the
-                // guest's fd and both share one page cache — the map and the fs cap's pread/pwrite/
-                // fsync stay coherent. Unix only for now (the `FileBacking` is `#[cfg(unix)]`);
-                // elsewhere the op is unavailable and the guest shim falls back to copy-in.
-                #[cfg(unix)]
-                {
-                    match crate::new_file_region(&o.file, len as usize) {
-                        Ok(backing) => minter.grant_region(backing) as i64,
-                        Err(errno) => errno,
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = (minter, o, len); // region-mapping is unix-only for now
-                    EINVAL
-                }
-            }
+            FS_MAP_REGION => EINVAL,
             FS_STAT => {
-                let (dir, path) = match self.path_at(mem.as_deref(), a(0), a(1)) {
+                let (dir, path) = match self.path_at(mem, a(0), a(1)) {
                     Ok(at) => at,
                     Err(e) => return e,
                 };
@@ -673,17 +528,17 @@ impl HostFsState {
                 if a(2) < 0 || a(3) < STATBUF_LEN as i64 {
                     return EINVAL;
                 }
-                let Some(m) = mem.as_deref_mut() else {
+                let Some(m) = mem else {
                     return EFAULT;
                 };
-                if m.write_slice(a(2) as u64, &buf).is_some() {
+                if write_slice(m, a(2) as u64, &buf).is_some() {
                     0
                 } else {
                     EFAULT
                 }
             }
             FS_MKDIR => {
-                let (dir, path) = match self.path_at(mem.as_deref(), a(0), a(1)) {
+                let (dir, path) = match self.path_at(mem, a(0), a(1)) {
                     Ok(at) => at,
                     Err(e) => return e,
                 };
@@ -693,7 +548,7 @@ impl HostFsState {
                 }
             }
             FS_RMDIR => {
-                let (dir, path) = match self.path_at(mem.as_deref(), a(0), a(1)) {
+                let (dir, path) = match self.path_at(mem, a(0), a(1)) {
                     Ok(at) => at,
                     Err(e) => return e,
                 };
@@ -703,7 +558,7 @@ impl HostFsState {
                 }
             }
             FS_OPENDIR => {
-                let (dir, path) = match self.path_at(mem.as_deref(), a(0), a(1)) {
+                let (dir, path) = match self.path_at(mem, a(0), a(1)) {
                     Ok(at) => at,
                     Err(e) => return e,
                 };
@@ -764,7 +619,7 @@ impl HostFsState {
                 let Some(m) = mem else {
                     return EFAULT;
                 };
-                if m.write_slice(ptr as u64, name.as_bytes()).is_some() {
+                if write_slice(m, ptr as u64, name.as_bytes()).is_some() {
                     name.len() as i64
                 } else {
                     EFAULT
@@ -779,7 +634,7 @@ impl HostFsState {
                 0
             }
             FS_REPLACE => {
-                let path = match read_path_host_mem(mem.as_deref(), a(0), a(1)) {
+                let path = match read_path(mem, a(0), a(1)) {
                     Ok(p) => p,
                     Err(e) => return e,
                 };
@@ -787,10 +642,7 @@ impl HostFsState {
                 if buf < 0 || len < 0 {
                     return EINVAL;
                 }
-                let Some(bytes) = mem
-                    .as_deref()
-                    .and_then(|m| m.read_slice(buf as u64, len as u64))
-                else {
+                let Some(bytes) = mem.and_then(|m| read_slice(m, buf as u64, len as u64)) else {
                     return EFAULT;
                 };
                 if self.crash_frozen() {
@@ -1054,24 +906,9 @@ pub fn host_fs_crashy(root: PathBuf) -> HostCap {
 /// file into its window (zero-copy, page-cache coherent with the same file's `pread`/`pwrite`) instead
 /// of the copy-in emulation. The guest shim falls back to `FS_MMAP` when granted a plain `host_fs`.
 pub fn host_fs_mmap(root: PathBuf) -> HostCap {
-    let root_rt = root.clone();
-    HostCap::host_proc_region(0, move |payer| {
-        let mut st = HostFsState::new(root.clone(), None, payer);
-        let h = Box::new(
-            move |op: u32,
-                  args: &[i64],
-                  out: &mut [i64],
-                  mem: Option<&mut dyn GuestMem>,
-                  minter: Option<&mut dyn RegionMinter>| {
-                temen_interp::put_results(out, &[st.handle(op, args, mem, minter)])
-            },
-        ) as HostProc;
-        // Open host files and directories, guest-visible cursors: `Uncaptured` (#1699).
-        (h, temen_interp::CapState::Uncaptured)
-    })
-    .with_runtime_cap_handler(0, move || {
+    HostCap::cap_handler(0, move || {
         Arc::new(HostFsCapHandler {
-            st: Mutex::new(HostFsState::new_untracked(root_rt.clone(), None)),
+            st: Mutex::new(HostFsState::new(root.clone(), None, None)),
             allow_map_region: true,
         })
     })
@@ -1091,13 +928,13 @@ impl CapHandler for HostFsCapHandler {
         _type_id: u32,
         op: u32,
         args: &[i64],
-        mem: Option<&dyn KernelGuestMem>,
+        mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
         let r = self
             .st
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .handle_kernel(op, args, mem);
+            .handle(op, args, mem);
         CapOutcome::Ready(vec![r])
     }
 
@@ -1109,7 +946,7 @@ impl CapHandler for HostFsCapHandler {
         type_id: u32,
         op: u32,
         args: &[i64],
-        mem: Option<&dyn KernelGuestMem>,
+        mem: Option<&dyn GuestMem>,
     ) -> temen_runtime::CapResult {
         if op == FS_MAP_REGION {
             if !self.allow_map_region {
@@ -1126,9 +963,13 @@ impl CapHandler for HostFsCapHandler {
             };
             #[cfg(unix)]
             {
+                let held = match Descriptor::take() {
+                    Ok(d) => d,
+                    Err(e) => return temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![e])),
+                };
                 return match temen_runtime::SharedMem::try_from_file(&o.file, len as usize) {
                     Ok(shm) => temen_runtime::CapResult::MintSharedRegion {
-                        mem: shm,
+                        mem: shm.with_guard(held),
                         outside_writers: true,
                     },
                     Err(raw) => {
@@ -1145,33 +986,109 @@ impl CapHandler for HostFsCapHandler {
         }
         temen_runtime::CapResult::Kernel(self.call(domain, ctx, handle, type_id, op, args, mem))
     }
+
+    fn bind_pool(&self, pool: CapPool) -> Result<(), i64> {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.tables.payer().is_none() {
+            let cur = st.tables.bytes();
+            let mut next = HostCharge::new(Some(pool));
+            if cur > 0 && !next.resize(cur) {
+                return Err(ENOMEM);
+            }
+            st.tables = next;
+        }
+        Ok(())
+    }
+}
+
+/// Construct a native `temen-runtime` [`CapHandler`] for a confined host directory (see [`host_fs`]).
+pub fn host_fs_cap_handler(root: PathBuf) -> Arc<dyn CapHandler> {
+    Arc::new(HostFsCapHandler {
+        st: Mutex::new(HostFsState::new(root, None, None)),
+        allow_map_region: false,
+    })
 }
 
 fn host_fs_impl(root: PathBuf, crashy: bool) -> HostCap {
-    let root_rt = root.clone();
-    HostCap::host_proc(0, move |payer, _| {
-        let mut st = HostFsState::new(root.clone(), crashy.then(CrashCtl::default), payer);
-        let h = Box::new(
-            move |op: u32,
-                  args: &[i64],
-                  out: &mut [i64],
-                  mem: Option<&mut dyn GuestMem>,
-                  _minter: Option<&mut dyn temen_interp::RegionMinter>| {
-                temen_interp::put_results(out, &[st.handle(op, args, mem, None)])
-            },
-        ) as HostProc;
-        // Open host files and directories, guest-visible cursors: `Uncaptured` (#1699).
-        Some((h, temen_interp::CapState::Uncaptured))
-    })
-    .with_runtime_cap_handler(0, move || {
+    HostCap::cap_handler(0, move || {
         Arc::new(HostFsCapHandler {
-            st: Mutex::new(HostFsState::new_untracked(
-                root_rt.clone(),
+            st: Mutex::new(HostFsState::new(
+                root.clone(),
                 crashy.then(CrashCtl::default),
+                None,
             )),
             allow_map_region: false,
         })
     })
+}
+
+/// Legacy `temen-interp::Host` `CapState` adapter over a [`MemFsHandle`] (removed in Stage 3c-B3
+/// when `temen-run` drops `temen-interp`).
+pub fn mem_fs_cap_state(fs: &MemFsHandle) -> temen_interp::CapState {
+    let (c, r) = (fs.clone(), fs.clone());
+    temen_interp::CapState::Captured {
+        capture: Box::new(move || c.capture_state()),
+        restore: Box::new(move |b| {
+            let restored = r.restore_state(b);
+            debug_assert!(restored.is_ok(), "memfs state restore: {restored:?}");
+        }),
+    }
+}
+
+/// Legacy `temen-interp::HostProc` factory over a shared [`MemFsHandle`] (removed in Stage 3c-B3).
+pub fn mem_fs_shared_factory(
+    files: Vec<(String, Vec<u8>)>,
+    dirs: Vec<String>,
+) -> (
+    impl Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync + 'static,
+    MemFsHandle,
+) {
+    let handle = MemFsHandle::seeded(&files, &dirs);
+    let factory = {
+        let handle = handle.clone();
+        move || {
+            (
+                crate::cap_handler_as_host_proc(handle.cap_handler()),
+                mem_fs_cap_state(&handle),
+            )
+        }
+    };
+    (factory, handle)
+}
+
+/// Legacy `temen-interp::HostProc` seeded shared store (removed in Stage 3c-B3).
+pub fn mem_fs_seeded_shared(
+    files: Vec<(String, Vec<u8>)>,
+    dirs: Vec<String>,
+) -> (temen_interp::HostProc, MemFsHandle) {
+    let (factory, handle) = mem_fs_shared_factory(files, dirs);
+    (factory().0, handle)
+}
+
+/// Legacy `temen-interp::Host` `vm_fs` grant helper (removed in Stage 3c-B3).
+pub fn grant_vm_fs(host: &mut temen_interp::Host, seed: Option<&FsSeed>) -> i32 {
+    let fs = match seed {
+        Some((files, dirs)) => MemFsHandle::seeded(files, dirs),
+        None => MemFsHandle::new(false),
+    };
+    let make_proc =
+        |fs: &MemFsHandle| crate::cap_handler_as_host_proc(temen_fs::vm_fs_cap_handler(fs));
+    let fork_fs = fs.clone();
+    let fork: temen_interp::HostProcFork = Arc::new(move |_pid| {
+        Some(temen_interp::ForkedProc::shared(
+            temen_interp::ProcHandler::Sync(make_proc(&fork_fs)),
+            mem_fs_cap_state(&fork_fs),
+        ))
+    });
+    let h = host.grant_host_proc(
+        temen_interp::HostProcGrant::new(
+            temen_interp::ProcHandler::Sync(make_proc(&fs)),
+            mem_fs_cap_state(&fs),
+        )
+        .forkable(fork),
+    );
+    host.register_cap_name("vm_fs", h);
+    h
 }
 
 #[cfg(test)]
@@ -1245,82 +1162,81 @@ mod tests {
         }
 
         // A tiny flat window holding the path "data" at offset 0.
-        let mut win = vec![0u8; 4096];
-        win[..4].copy_from_slice(b"data");
+        let mem = temen_kernel::SliceGuestMem::new(4096);
+        mem.with_bytes_mut(|w| w[..4].copy_from_slice(b"data"));
         let open_args = [0i64, 4, O_READ | O_WRITE, 0];
 
-        // 1. The mmap-capable grant: open → map_region mints a live region of the file's size.
+        // 1. The mmap-capable grant: open → map_region mints a live SharedMem of the file's size.
         {
-            let mut host = Host::new();
-            let cap = host_fs_mmap(dir.clone());
-            let fs_h = (cap.grant)(&mut host, 0);
-            let mut wm = WindowMem::new(&mut win, 4096);
-            let fd = host
-                .cap_call(
-                    cap_id::HOST_PROC,
-                    FS_OPEN,
-                    fs_h,
-                    &open_args,
-                    1,
-                    Some(&mut wm),
-                )
-                .unwrap()[0];
+            let h = HostFsCapHandler {
+                st: Mutex::new(HostFsState::new(dir.clone(), None, None)),
+                allow_map_region: true,
+            };
+            let CapOutcome::Ready(res) = h.call(
+                DomainId(0),
+                ContextId(0),
+                0,
+                0,
+                FS_OPEN,
+                &open_args,
+                Some(&mem),
+            ) else {
+                panic!("expected Ready");
+            };
+            let fd = res[0];
             assert!(fd >= 0, "open failed: {fd}");
-            let region = host
-                .cap_call(
-                    cap_id::HOST_PROC,
-                    FS_MAP_REGION,
-                    fs_h,
-                    &[fd, 0, 8192],
-                    1,
-                    Some(&mut wm),
-                )
-                .unwrap()[0];
-            assert!(
-                region >= 0,
-                "FS_MAP_REGION should mint a region on host_fs_mmap: {region}"
-            );
-            // The returned handle is a live SharedRegion; op 2 `len()` reports the mapped size.
-            let len = host
-                .cap_call(
-                    cap_id::SHARED_REGION,
-                    2,
-                    region as i32,
-                    &[],
-                    1,
-                    Some(&mut wm),
-                )
-                .unwrap()[0];
-            assert_eq!(len, 8192, "the minted region maps the whole file");
+            match h.call_ex(
+                DomainId(0),
+                ContextId(0),
+                0,
+                0,
+                FS_MAP_REGION,
+                &[fd, 0, 8192],
+                Some(&mem),
+            ) {
+                temen_runtime::CapResult::MintSharedRegion {
+                    mem: shm,
+                    outside_writers,
+                } => {
+                    assert!(outside_writers);
+                    assert_eq!(shm.len(), 8192, "the minted region maps the whole file");
+                }
+                _ => panic!("FS_MAP_REGION should mint a region on host_fs_mmap"),
+            }
         }
 
         // 2. A plain host_fs has no minting authority → the op is unavailable (-EINVAL).
         {
-            let mut host = Host::new();
-            let cap = host_fs(dir.clone());
-            let fs_h = (cap.grant)(&mut host, 0);
-            let mut wm = WindowMem::new(&mut win, 4096);
-            let fd = host
-                .cap_call(
-                    cap_id::HOST_PROC,
-                    FS_OPEN,
-                    fs_h,
-                    &open_args,
-                    1,
-                    Some(&mut wm),
-                )
-                .unwrap()[0];
-            let region = host
-                .cap_call(
-                    cap_id::HOST_PROC,
-                    FS_MAP_REGION,
-                    fs_h,
-                    &[fd, 0, 8192],
-                    1,
-                    Some(&mut wm),
-                )
-                .unwrap()[0];
-            assert_eq!(region, EINVAL, "plain host_fs must refuse FS_MAP_REGION");
+            let h = HostFsCapHandler {
+                st: Mutex::new(HostFsState::new(dir.clone(), None, None)),
+                allow_map_region: false,
+            };
+            let CapOutcome::Ready(res) = h.call(
+                DomainId(0),
+                ContextId(0),
+                0,
+                0,
+                FS_OPEN,
+                &open_args,
+                Some(&mem),
+            ) else {
+                panic!("expected Ready");
+            };
+            let fd = res[0];
+            match h.call_ex(
+                DomainId(0),
+                ContextId(0),
+                0,
+                0,
+                FS_MAP_REGION,
+                &[fd, 0, 8192],
+                Some(&mem),
+            ) {
+                temen_runtime::CapResult::Kernel(CapOutcome::Ready(v)) => {
+                    assert_eq!(v[0], EINVAL, "plain host_fs must refuse FS_MAP_REGION");
+                }
+                _ => panic!("expected Ready(-EINVAL) on plain host_fs"),
+            }
         }
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -175,11 +175,6 @@ fn guest_frame_hashes_match_native_bytecode() {
     assert_matches_native(Backend::Bytecode);
 }
 
-#[test]
-#[ignore = "a whole VM on the tree-walker is long; scheduled/manual full-depth gate"]
-fn guest_frame_hashes_match_native_tree_walker() {
-    assert_matches_native(Backend::TreeWalk);
-}
 /// The CPU against the **golden opcode corpus** (`demos/uxn/corpus/opcodes.corpus`): 303 programs
 /// whose end states were recorded from uxn5's spec-compliant core — every non-control-flow opcode in
 /// every mode over random operands (stack and memory wrap-around included), every jump form, lambdas,

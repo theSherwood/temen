@@ -128,7 +128,7 @@ fn phases() -> Vec<DomainProgram> {
 fn driver_chains_two_phases_passing_output_to_input() {
     let m = parse_module(DRIVER).expect("parse driver");
     let inst = instantiate_with_imports(m, registry()).expect("instantiate driver");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(
                 backend,
@@ -326,7 +326,7 @@ fn phases4(fail_at_p3: bool) -> Vec<DomainProgram> {
 fn four_phase_pipeline_composes_when_every_phase_succeeds() {
     let m = parse_module(DRIVER4).expect("parse driver4");
     let inst = instantiate_with_imports(m, registry()).expect("instantiate driver4");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(
                 backend,
@@ -346,7 +346,7 @@ fn four_phase_pipeline_composes_when_every_phase_succeeds() {
 fn pipeline_aborts_with_the_failed_phase_status_and_skips_later_phases() {
     let m = parse_module(DRIVER4).expect("parse driver4");
     let inst = instantiate_with_imports(m, registry()).expect("instantiate driver4");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(
                 backend,
@@ -442,7 +442,7 @@ fn compiled_compute_phase() -> DomainProgram {
 fn driver_runs_a_real_temen_leng_compiled_program_as_an_exec_child() {
     let m = parse_module(DRIVER_REAL).expect("parse real driver");
     let inst = instantiate_with_imports(m, registry()).expect("instantiate driver");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         let r = inst
             .run_with_caps(
                 backend,
@@ -574,11 +574,11 @@ fn fs_phase(name: &str, src: &str) -> DomainProgram {
 fn driver_hands_off_a_file_between_phases_through_a_shared_memfs() {
     let m = parse_module(DRIVER_FS).expect("parse fs driver");
     let inst = instantiate_with_imports(m, registry()).expect("instantiate driver");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
+    for backend in [Backend::Bytecode, Backend::Jit] {
         // A fresh shared store per run: both phase children are granted one grant each from the same
-        // factory, so `gen`'s write and `use`'s read hit the same filesystem.
-        let (factory, _handle) = temen_run::fs::mem_fs_shared_factory(vec![], vec![]);
-        let child_fs = HostCap::host_proc(0, move |_, _| Some(factory()));
+        // handle, so `gen`'s write and `use`'s read hit the same filesystem.
+        let handle = temen_run::fs::MemFsHandle::new(false);
+        let child_fs = temen_run::fs::mem_fs_shared_cap(&handle);
         let phases = vec![fs_phase("gen", GEN_PHASE), fs_phase("use", USE_PHASE)];
         let r = inst
             .run_with_caps(
@@ -643,8 +643,8 @@ fn a_child_gets_fs_only_when_the_parent_grants_it() {
     // ambient authority, and a child cannot widen its own grant.
     let m = parse_module(DRIVER_PROBE).expect("parse probe driver");
     let inst = instantiate_with_imports(m, registry()).expect("instantiate driver");
-    for backend in [Backend::TreeWalk, Backend::Bytecode, Backend::Jit] {
-        let (factory, _h) = temen_run::fs::mem_fs_shared_factory(vec![], vec![]);
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let handle = temen_run::fs::MemFsHandle::new(false);
         let granted = inst
             .run_with_caps(
                 backend,
@@ -653,7 +653,7 @@ fn a_child_gets_fs_only_when_the_parent_grants_it() {
                     "exec",
                     domain_exec_with_fs(
                         vec![fs_phase("probe", PROBE_PHASE)],
-                        HostCap::host_proc(0, move |_, _| Some(factory())),
+                        temen_run::fs::mem_fs_shared_cap(&handle),
                     ),
                 )],
             )

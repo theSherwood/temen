@@ -72,9 +72,3 @@ fn lua_sweep_jit() {
 fn lua_sweep_bytecode() {
     check(Backend::Bytecode);
 }
-
-#[test]
-#[ignore = "long on the tree-walker; scheduled/manual full-depth gate"]
-fn lua_sweep_tree_walker() {
-    check(Backend::TreeWalk);
-}
