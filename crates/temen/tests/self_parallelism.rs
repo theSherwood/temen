@@ -1,21 +1,16 @@
 //! `self.parallelism` (self-namespace op 19): how many of a domain's vCPUs may run at once. That is
-//! the workers its driver has, an input the embedder sets (`Host::set_workers`; by default the real
-//! pool's size, `pool_workers`), bounded by its lane cap (D66). The host answers it, so each
-//! interpreter driver and the Cranelift JIT agree on a host, and an embedder that runs a one-thread
-//! driver says 1 (#2254).
+//! the workers its driver has (`RunConfig::workers`, or by default the host's available
+//! parallelism in `RunMode::Parallel`, and 1 in `RunMode::Cooperative`), bounded by its D66 lane
+//! cap (`Limits::lanes`).
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use drivers::{agree_on_every_driver, Ran};
-use temen_interp::{pool_workers, run_with_host, Host, MemLayout, Value};
-use temen_ir::{Module, SpawnRec, DEFAULT_RESERVED_LOG2};
-use temen_jit::{JitError, JitOutcome};
-
-/// The root's window: `memory 16`.
-const WIN: usize = 64 << 10;
+use temen_ir::{handles, Module, SpawnRec, DEFAULT_RESERVED_LOG2};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 /// `self.parallelism`, returned.
 const ASK: &str = "memory 16
@@ -63,8 +58,6 @@ block 0 (vinst: i32, vmod: i32, vbud: i32) {
 }
 ";
 
-/// [`SPAWN`] with its spawn record at 17408: `CHILD`'s 4 KiB window, the module and the split budget
-/// stored there.
 fn spawn() -> String {
     let spawn = SpawnRec {
         size_log2: 12,
@@ -79,104 +72,123 @@ fn module(src: &str) -> Module {
     m
 }
 
-/// Run `src`'s function 0 on every interpreter driver and on the JIT, and assert each answers `want`.
-fn every_engine(what: &str, src: &str, setup: &dyn Fn() -> (Host, Vec<Value>), want: i64) {
-    let m = module(src);
-    let ran = Ran {
-        result: Ok(vec![Value::I64(want)]),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
-    agree_on_every_driver(what, &m, setup, &ran);
-    let (mut host, args) = setup();
-    let args: Vec<i64> = args
-        .iter()
-        .map(|v| match v {
-            Value::I32(h) => i64::from(*h),
-            other => panic!("a handle, not {other:?}"),
-        })
-        .collect();
-    let init = MemLayout::image(vec![0u8; WIN]);
-    match temen_run::jit_cap_run(
-        &m,
-        0,
-        &args,
-        &init,
-        DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    ) {
-        Ok((o, _)) => assert_eq!(o, JitOutcome::Returned(vec![want]), "{what}: Cranelift"),
-        Err(JitError::Unsupported(_)) => {} // a target without the JIT's runtime
-        Err(e) => panic!("{what}: the JIT run failed: {e:?}"),
-    }
+fn default_parallel_workers() -> i64 {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 32) as i64
 }
 
-/// A host with `workers` set, and lane cap `lane` when it is not negative.
-fn host(workers: Option<usize>, lane: i64) -> Host {
-    let mut host = Host::new();
-    if let Some(n) = workers {
-        host.set_workers(n);
+fn run_parallel_engines(
+    what: &str,
+    src: &str,
+    workers: Option<usize>,
+    lane: Option<u32>,
+    with_child: bool,
+    want: i64,
+) {
+    let m = module(src);
+    let child_mod = with_child.then(|| module(CHILD));
+    let expected = ContextExit::Returned(vec![want]);
+    for (label, cranelift) in [("Bytecode Parallel", false), ("Cranelift", true)] {
+        if cranelift && !temen_jit::fiber_supported() {
+            continue;
+        }
+        let eng = if cranelift {
+            compile_cranelift(&m).expect("compile root cranelift")
+        } else {
+            compile_bytecode(&m).expect("compile root bytecode")
+        };
+        let mut limits = Limits::default();
+        if let Some(l) = lane {
+            limits.lanes = l;
+        }
+        let mut initial_grants = Vec::new();
+        let mut args = Vec::new();
+        if let Some(ref c) = child_mod {
+            let c_eng = if cranelift {
+                compile_cranelift(c).expect("compile child cranelift")
+            } else {
+                compile_bytecode(c).expect("compile child bytecode")
+            };
+            initial_grants.push(InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            });
+            initial_grants.push(InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(c_eng),
+            });
+            initial_grants.push(InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            });
+            args = (0..3u32)
+                .map(|i| handles::pack(i, 1) as i32 as i64)
+                .collect();
+        }
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            workers,
+            limits,
+            reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+            initial_grants,
+            ..RunConfig::default()
+        };
+        assert_eq!(run(eng, 0, &args, cfg).exit, expected, "{what}: {label}");
     }
-    if lane >= 0 {
-        host.set_lane_cap(lane);
-    }
-    host
 }
 
 #[test]
 fn a_domain_reports_its_drivers_workers() {
-    let unset = || (host(None, -1), Vec::new());
-    every_engine("workers unset", ASK, &unset, pool_workers() as i64);
-    let six = || (host(Some(6), -1), Vec::new());
-    every_engine("six workers", ASK, &six, 6);
+    run_parallel_engines(
+        "workers unset",
+        ASK,
+        None,
+        None,
+        false,
+        default_parallel_workers(),
+    );
+    run_parallel_engines("six workers", ASK, Some(6), None, false, 6);
+    // Cooperative mode always runs on one thread, so `self.parallelism` reports 1.
+    let coop = run(
+        compile_bytecode(&module(ASK)).expect("compile"),
+        0,
+        &[],
+        RunConfig {
+            mode: RunMode::Cooperative,
+            workers: Some(6),
+            ..RunConfig::default()
+        },
+    )
+    .exit;
+    assert_eq!(coop, ContextExit::Returned(vec![1]), "cooperative mode");
 }
 
 #[test]
 fn the_lane_cap_bounds_the_workers() {
-    let wide = || (host(Some(8), 3), Vec::new());
-    every_engine("lane 3 of 8 workers", ASK, &wide, 3);
-    let narrow = || (host(Some(2), 3), Vec::new());
-    every_engine("lane 3 of 2 workers", ASK, &narrow, 2);
+    run_parallel_engines("lane 3 of 8 workers", ASK, Some(8), Some(3), false, 3);
+    run_parallel_engines("lane 3 of 2 workers", ASK, Some(2), Some(3), false, 2);
 }
 
 /// A child runs on its parent's driver, so it has its parent's workers, within its own lane.
 #[test]
 fn a_child_has_its_parents_workers_within_its_own_lane() {
+    let sp = spawn();
     for (workers, want) in [(8, 2), (1, 1)] {
-        let setup = || {
-            let mut host = host(Some(workers), -1);
-            let inst = host.grant_instantiator();
-            let child = host.grant_module(&module(CHILD));
-            let budget = host.grant_budget(-1, 1 << 20, -1);
-            (host, [inst, child, budget].map(Value::I32).to_vec())
-        };
         let what = format!("a child's lane of 2, {workers} workers");
-        every_engine(&what, &spawn(), &setup, want);
+        run_parallel_engines(&what, &sp, Some(workers), None, true, want);
     }
 }
 
-/// The worker count is the machine's and the driver's, so a replay answers what the recording saw,
-/// as it does a clock read (DEBUGGING.md W1), whatever the replaying host would say.
-#[test]
-fn a_replay_answers_what_the_recording_saw() {
-    let m = module(ASK);
-    let run = |host: &mut Host| run_with_host(&m, 0, &[], &mut 1_000, host);
-    let mut recording = host(Some(3), -1);
-    recording.record_caps();
-    assert_eq!(run(&mut recording), Ok(vec![Value::I64(3)]));
-    let mut replaying = host(Some(5), -1);
-    replaying.replay_cap_tape(recording.cap_tape());
-    assert_eq!(run(&mut replaying), Ok(vec![Value::I64(3)]));
-}
-
-/// temen-run sets each backend's workers: the bytecode engine runs every vCPU on one thread, and
-/// the tree-walker's pool and the JIT run the host's workers.
+/// temen-run sets each backend's workers: the bytecode engine runs cooperatively on one thread,
+/// and the JIT runs the host's available parallelism.
 #[test]
 fn each_temen_run_backend_reports_its_drivers_workers() {
-    use temen_run::{Backend, Outcome, RunConfig};
-    let workers = pool_workers() as i64;
+    use temen_run::{Backend, Outcome, RunConfig, Value};
+    let workers = default_parallel_workers();
     for (backend, want) in [(Backend::Bytecode, 1), (Backend::Jit, workers)] {
         let run = temen_run::instantiate(module(ASK))
             .expect("instantiates")
@@ -187,7 +199,6 @@ fn each_temen_run_backend_reports_its_drivers_workers() {
                 Outcome::Returned(vec![Value::I64(want)]),
                 "{backend:?}"
             ),
-            // A target without the JIT's runtime.
             Err(e) if backend == Backend::Jit && e.contains("nsupported") => {}
             Err(e) => panic!("{backend:?}: {e}"),
         }

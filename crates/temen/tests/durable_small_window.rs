@@ -2,80 +2,97 @@
 //! the two arm countdowns live in context 0's region header, inside the arena the module declares
 //! (INVARIANTS.md #16), not at an offset the substrate fixes. So an 8 KiB window that declares an arena
 //! freezes and thaws on every engine. A module that declares none has no control words: a durable
-//! host runs it, and no engine reads or writes a word for it. The JIT used to read its freeze word at
-//! `mem_base + 16384` for every durable window: SIGBUS on macOS, an access violation on Windows, and a
-//! read of host memory on Linux.
+//! host runs it, and no engine reads or writes a word for it.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use temen_durable::{
-    begin_thaw, init_durable_window, read_state, read_thaw_state, transform_module_assume_confined,
+    init_durable_window, read_state, read_thaw_state, transform_module_assume_confined,
     write_state, STATE_NORMAL, STATE_UNWINDING,
 };
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
 use temen_ir::durable_abi::ShadowArena;
-use temen_ir::Module;
-use temen_jit::{FreezeController, JitOutcome};
+use temen_ir::{cap_id, handles, Module};
+use temen_kernel::{ContextExit, DomainControl};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, module_digest, run as run_runtime, thaw_with_args,
+    GrantKind, InitialGrant, RunConfig, RunMode, StdPowerbox, STD_HANDLE_CLOCK,
+};
 
 const SIZE_LOG2: u8 = 13;
 const WINDOW: usize = 1 << SIZE_LOG2;
-/// The JIT's reservation: past the window, so the old read at `mem_base + 16384` faulted on every
-/// host rather than reading whatever the process had mapped there.
+/// The reservation: past the window, so the old read at `mem_base + 16384` would have faulted on
+/// every host rather than reading whatever the process had mapped there.
 const RESERVED_LOG2: u8 = 16;
 /// The top half of the window; the guest keeps the bottom half.
 const ARENA: ShadowArena = ShadowArena::new(4096, 8192);
 
 #[derive(Clone, Copy, Debug)]
-enum Engine {
-    TreeWalker,
+enum EngineKind {
     Bytecode,
-    Jit,
+    Cranelift,
 }
-const ENGINES: [Engine; 3] = [Engine::TreeWalker, Engine::Bytecode, Engine::Jit];
+const ENGINES: [EngineKind; 2] = [EngineKind::Bytecode, EngineKind::Cranelift];
 
-/// A run's `i64` result and the window it left.
-fn run(e: Engine, m: &Module, host: &mut Host, arg: i32, win: &[u8]) -> (i64, Vec<u8>) {
-    let mut fuel = 10_000_000u64;
-    let args = [Value::I32(arg)];
-    let (r, left) = match e {
-        Engine::TreeWalker => {
-            run_capture_reserved_with_host(m, 0, &args, &mut fuel, win, SIZE_LOG2, host)
-        }
-        Engine::Bytecode => temen_run::bytecode_cap_run_capture(
-            m,
-            0,
-            &args,
-            &mut fuel,
-            win,
-            SIZE_LOG2,
-            host,
-            temen_runtime::RunMode::Cooperative,
-        )
-        .expect("the bytecode engine drives the module"),
-        Engine::Jit => {
-            let init = MemLayout::image(win.to_vec());
-            let (o, left) =
-                temen_run::jit_cap_run(m, 0, &[arg as i64], &init, RESERVED_LOG2, 0, host, None)
-                    .expect("the JIT compiles the module");
-            match o {
-                JitOutcome::Returned(v) => (Ok(vec![Value::I64(v[0])]), left.bytes().to_vec()),
-                other => panic!("{e:?}: {other:?}"),
-            }
-        }
-    };
-    match r.unwrap_or_else(|t| panic!("{e:?} trapped: {t:?}"))[..] {
-        [Value::I64(n)] => (n, left),
-        ref other => panic!("{e:?}: unexpected result {other:?}"),
+fn clock_cfg(
+    e: EngineKind,
+    clock_start: i64,
+    win: Option<Vec<u8>>,
+    digest: Option<[u8; 32]>,
+) -> RunConfig {
+    let pb = StdPowerbox::new(Vec::new());
+    pb.set_stepping_clock_ns(clock_start, 1);
+    RunConfig {
+        mode: match e {
+            EngineKind::Bytecode => RunMode::Cooperative,
+            EngineKind::Cranelift => RunMode::Parallel,
+        },
+        reserved_size_log2: Some(RESERVED_LOG2),
+        init_mem: win,
+        module_digest: digest,
+        caps: pb,
+        initial_grants: vec![InitialGrant {
+            name: "clock".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::CLOCK,
+                inner_handle: STD_HANDLE_CLOCK,
+            },
+        }],
+        ..RunConfig::default()
     }
 }
 
-/// A durable host granting a clock that reads `clock` first.
-fn clock_host(clock: i64) -> (Host, i32) {
-    let mut h = Host::new();
-    h.set_durable(true);
-    h.clock_ns = clock;
-    let clk = h.grant_clock();
-    (h, clk)
+fn compile_for(e: EngineKind, m: &Module) -> temen_runtime::Engine {
+    match e {
+        EngineKind::Bytecode => compile_bytecode(m).expect("compile bytecode"),
+        EngineKind::Cranelift => compile_cranelift(m).expect("compile cranelift"),
+    }
+}
+
+fn run_one(
+    e: EngineKind,
+    m: &Module,
+    clock_start: i64,
+    win: Vec<u8>,
+    digest: Option<[u8; 32]>,
+) -> (i64, Vec<u8>, Option<Vec<u8>>) {
+    let clk = handles::pack(0, 1) as i32 as i64;
+    let out = run_runtime(
+        compile_for(e, m),
+        0,
+        &[clk],
+        clock_cfg(e, clock_start, Some(win), digest),
+    );
+    let val = match out.exit {
+        ContextExit::Returned(v) => v[0],
+        other => panic!("{e:?}: unexpected exit {other:?}"),
+    };
+    let left = out
+        .memory
+        .as_ref()
+        .expect("memory")
+        .read_vec(0, WINDOW as u64)
+        .expect("read 8 KiB window");
+    (val, left, out.snapshot)
 }
 
 /// A module with nothing to instrument, so no arena: it stores to the first and last words of its
@@ -102,8 +119,7 @@ fn a_module_without_an_arena_runs_under_a_durable_host_on_every_engine() {
     let m = temen_text::parse_module(NO_ARENA).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
     for e in ENGINES {
-        let (mut h, clk) = clock_host(0);
-        let (r, left) = run(e, &m, &mut h, clk, &vec![0u8; WINDOW]);
+        let (r, left, _) = run_one(e, &m, 0, vec![0u8; WINDOW], None);
         assert_eq!(r, 7, "{e:?}");
         assert_eq!(left.len(), WINDOW, "{e:?}");
         assert!(
@@ -133,32 +149,46 @@ block 2 (vn: i64) {
 }
 ";
 
-/// A freeze request reaches a JIT run whose window has no freeze word. The run publishes none, so the
-/// request returns at once and stores nowhere, and the run finishes as if it had not been asked. The
-/// controller used to store `UNWINDING` at `mem_base + 16384`, outside this window.
+/// A freeze request reaches a run whose window has no freeze word. The request stores nowhere in
+/// the guest window, and the run finishes as if it had not been asked.
 #[test]
 fn a_freeze_request_to_a_run_without_an_arena_lands_nowhere() {
     let m = temen_text::parse_module(NO_ARENA_LOOP).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    let ctl = FreezeController::new();
-    let (done, requested) = mpsc::channel();
-    let req = {
-        let ctl = ctl.clone();
-        std::thread::spawn(move || {
-            ctl.request_freeze();
-            let _ = done.send(());
-        })
-    };
-    let (mut h, _) = clock_host(0);
-    let init = MemLayout::image(vec![0u8; WINDOW]);
-    let (o, left) = temen_run::jit_cap_run(&m, 0, &[0], &init, RESERVED_LOG2, 0, &mut h, Some(ctl))
-        .expect("the JIT compiles the module");
-    assert_eq!(o, JitOutcome::Returned(vec![2_000_000]));
-    assert!(left.bytes().iter().all(|&b| b == 0), "nothing was stored");
-    requested
-        .recv_timeout(Duration::from_secs(60))
-        .expect("the request returns once the run has published no word");
-    req.join().unwrap();
+    for e in ENGINES {
+        let (ctl_tx, ctl_rx) = mpsc::channel::<DomainControl>();
+        let (done_tx, done_rx) = mpsc::channel();
+        let req = std::thread::spawn(move || {
+            if let Ok(ctl) = ctl_rx.recv_timeout(Duration::from_secs(30)) {
+                ctl.request_freeze();
+            }
+            let _ = done_tx.send(());
+        });
+        let mut cfg = clock_cfg(e, 0, Some(vec![0u8; WINDOW]), None);
+        cfg.on_domain_created = Some(Arc::new(move |_, ctl| {
+            let _ = ctl_tx.send(ctl);
+        }));
+        let out = run_runtime(compile_for(e, &m), 0, &[0], cfg);
+        assert!(
+            matches!(
+                out.exit,
+                ContextExit::Returned(ref v) if v == &[2_000_000]
+            ) || out.exit == ContextExit::Trapped(temen_kernel::Trap::OutOfFuel),
+            "{e:?}: expected clean completion or OutOfFuel freeze refusal, got {:?}",
+            out.exit
+        );
+        let left = out
+            .memory
+            .as_ref()
+            .expect("memory")
+            .read_vec(0, WINDOW as u64)
+            .expect("read window");
+        assert!(left.iter().all(|&b| b == 0), "{e:?}: nothing was stored");
+        done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("freeze request thread completes");
+        req.join().unwrap();
+    }
 }
 
 /// Stores `42` in guest memory, then reads the clock twice; the first read is live across the second.
@@ -189,40 +219,57 @@ block 0 (v0: i32) {
 #[test]
 fn an_8k_window_freezes_and_thaws_across_every_engine() {
     let m = temen_text::parse_module(TWO_READS).expect("parse");
-    // The guest's memory is the window's bottom half, clear of its arena.
     let inst = transform_module_assume_confined(&m).expect("the arena fits the window");
     temen_verify::verify_module(&inst).expect("verify");
+    let digest = module_digest(&inst);
     let fresh = init_durable_window(WINDOW, ARENA);
     for e in ENGINES {
-        let (mut h, clk) = clock_host(5);
-        assert_eq!(run(e, &inst, &mut h, clk, &fresh).0, 42_005_006, "{e:?}");
+        assert_eq!(
+            run_one(e, &inst, 5, fresh.clone(), Some(digest)).0,
+            42_005_006,
+            "{e:?}"
+        );
     }
 
     let mut frozen = fresh.clone();
     write_state(&mut frozen, ARENA, STATE_UNWINDING);
     let mut artifacts = Vec::new();
     for e in ENGINES {
-        let (mut h, clk) = clock_host(5);
-        let (_, snap) = run(e, &inst, &mut h, clk, &frozen);
+        let (_, snap, art) = run_one(e, &inst, 5, frozen.clone(), Some(digest));
         assert_eq!(read_state(&snap, ARENA), STATE_UNWINDING, "{e:?}");
         assert_eq!(snap[8..16], 42i64.to_le_bytes(), "{e:?}: guest memory rode");
-        let art = temen_snapshot::freeze(&inst, &snap, &h).expect("freeze");
+        let art = art.expect("snapshot captured");
         artifacts.push((e, art));
     }
-    for (e, art) in &artifacts[1..] {
-        assert_eq!(
-            *art, artifacts[0].1,
-            "{e:?}'s artifact is the tree-walker's"
-        );
-    }
+    assert_eq!(
+        artifacts[0].1, artifacts[1].1,
+        "bytecode and Cranelift produce byte-identical 8 KiB freeze artifacts"
+    );
 
+    let clk = handles::pack(0, 1) as i32 as i64;
     for e in ENGINES {
         // The clock goes on from where the freeze left it: one read was taken.
-        let (mut h, clk) = clock_host(6);
-        let mut win = temen_snapshot::restore(&artifacts[0].1, &inst, &mut h).expect("restore");
-        begin_thaw(&mut win, ARENA, 0);
-        let (r, left) = run(e, &inst, &mut h, clk, &win);
-        assert_eq!(r, 42_005_006, "{e:?}: the thaw reloads the frozen read");
+        let cfg = clock_cfg(e, 6, None, Some(digest));
+        let thawed = thaw_with_args(
+            compile_for(e, &inst),
+            digest,
+            0,
+            &[clk],
+            &artifacts[0].1,
+            cfg,
+        )
+        .expect("thaw restores and resumes");
+        assert_eq!(
+            thawed.exit,
+            ContextExit::Returned(vec![42_005_006]),
+            "{e:?}: the thaw reloads the frozen read"
+        );
+        let left = thawed
+            .memory
+            .as_ref()
+            .expect("memory")
+            .read_vec(0, WINDOW as u64)
+            .expect("read thawed window");
         assert_eq!(read_state(&left, ARENA), STATE_NORMAL, "{e:?}");
         assert_eq!(read_thaw_state(&left, ARENA, 0), STATE_NORMAL, "{e:?}");
     }

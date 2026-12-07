@@ -1,8 +1,8 @@
 //! `synth_manifest_child_start`: a module a frontend linked itself (a runtime plus a program, no
 //! translator-made `_start`) runs as a §14 child. Its synthesized `_start` takes the starter
 //! capability, ignores it, calls the entry with the powerbox `sp`, and returns the entry's result
-//! widened to the `i64` status `join` reads — spawned detached through a spawn record, on the tree-walk
-//! oracle, the cooperative bytecode driver, and Cranelift.
+//! widened to the `i64` status `join` reads — spawned detached through a spawn record, on
+//! Cooperative Bytecode, Parallel Bytecode, and Cranelift.
 //!
 //! And `vm_region_create` in `CHILD_BINDABLE`: a child whose manifest imports it (a separately
 //! compiled runtime that can mint §13 regions) binds it to its own `AddressSpace` instead of failing
@@ -16,9 +16,11 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Trap, Value};
-use temen_ir::{Module, SpawnRec, ValType};
-use temen_jit::{JitError, JitOutcome};
+use temen_ir::{handles, Module, SpawnRec, ValType};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -90,71 +92,65 @@ fn child(src: &str) -> Module {
     m
 }
 
-fn powerbox(child: &Module) -> (Host, [i32; 3]) {
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let modh = host.grant_module(child);
-    let budget = host.grant_budget(-1, -1, -1);
-    (host, [inst, modh, budget])
-}
-
 fn log2(m: &Module) -> u8 {
     m.memory.expect("a window").size_log2
 }
 
-fn oracle(child: &Module) -> Result<Vec<Value>, Trap> {
-    let parent = parse(&parent(log2(child)));
-    let (mut host, h) = powerbox(child);
-    let mut fuel = 50_000_000u64;
-    let init = vec![0u8; 1 << PARENT_LOG2];
-    run_capture_reserved_with_host(
-        &parent,
-        0,
-        &h.map(Value::I32),
-        &mut fuel,
-        &init,
-        0,
-        &mut host,
-    )
-    .0
-}
-
-fn bytecode(child: &Module) -> Option<Result<Vec<Value>, Trap>> {
-    let parent = parse(&parent(log2(child)));
-    let (mut host, h) = powerbox(child);
-    let mut fuel = 50_000_000u64;
-    temen_run::bytecode_cap_run(&parent, 0, &h.map(Value::I32), &mut fuel, &mut host)
-}
-
-/// `None` on a target without the child executor.
-fn cranelift(child: &Module) -> Option<JitOutcome> {
-    let parent = parse(&parent(log2(child)));
-    let (mut host, h) = powerbox(child);
-    let init = vec![0u8; 1 << PARENT_LOG2];
-    let args = h.map(i64::from);
-    match temen_run::jit_cap_run(
-        &parent,
-        0,
-        &args,
-        &MemLayout::image(init.to_vec()),
-        PARENT_LOG2,
-        0,
-        &mut host,
-        None,
-    ) {
-        Ok((o, _)) => Some(o),
-        Err(JitError::Unsupported(_)) => None,
-        Err(e) => panic!("JIT run failed: {e:?}"),
-    }
+fn run_on(child_mod: &Module, cranelift: bool, mode: RunMode) -> ContextExit {
+    let parent_mod = parse(&parent(log2(child_mod)));
+    let (p_eng, c_eng) = if cranelift {
+        (
+            compile_cranelift(&parent_mod).expect("compile parent cranelift"),
+            compile_cranelift(child_mod).expect("compile child cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(&parent_mod).expect("compile parent bytecode"),
+            compile_bytecode(child_mod).expect("compile child bytecode"),
+        )
+    };
+    let args: [i64; 3] = std::array::from_fn(|i| handles::pack(i as u32, 1) as i32 as i64);
+    let cfg = RunConfig {
+        mode,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(c_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits::default()),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    run(p_eng, 0, &args, cfg).exit
 }
 
 /// Runs `child` on every engine and checks each returns `want`.
-fn every_engine(child: &Module, want: i64) {
-    assert_eq!(oracle(child), Ok(vec![Value::I64(want)]), "oracle");
-    let r = bytecode(child).expect("the bytecode engine lowers the parent");
-    assert_eq!(r, Ok(vec![Value::I64(want)]), "bytecode");
-    let o = cranelift(child).expect("Cranelift hosts §14 children here");
-    assert_eq!(o, JitOutcome::Returned(vec![want]), "Cranelift");
+fn every_engine(child_mod: &Module, want: i64) {
+    let expected = ContextExit::Returned(vec![want]);
+    assert_eq!(
+        run_on(child_mod, false, RunMode::Cooperative),
+        expected,
+        "bytecode cooperative"
+    );
+    assert_eq!(
+        run_on(child_mod, false, RunMode::Parallel),
+        expected,
+        "bytecode parallel"
+    );
+    if temen_jit::fiber_supported() {
+        assert_eq!(
+            run_on(child_mod, true, RunMode::Parallel),
+            expected,
+            "Cranelift"
+        );
+    }
 }
 
 #[test]

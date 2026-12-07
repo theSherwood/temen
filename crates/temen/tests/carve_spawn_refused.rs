@@ -1,25 +1,21 @@
 //! #1867 — **the carve spawn is refused on every engine.** Ops 0 (`instantiate`), 5
 //! (`instantiate_module`) and 13 (`instantiate_module_named`) spawned a child into a carve of its
-//! spawner's window. That placement is retired (INVARIANTS #13):
-//! each traps `CapFault` once the `Instantiator` resolves, the answer the oracle gives every op it
-//! has no arm for, on the tree-walker, each bytecode driver and the Cranelift JIT alike. No engine
-//! runs a spawn another refuses (INVARIANTS #9). The browser's nested path is pinned by
-//! `gencorpus`'s `carve_*` entries, against its wasm build.
+//! spawner's window. That placement is retired (INVARIANTS #13): each traps `CapFault` on
+//! Cooperative Bytecode, Parallel Bytecode, and the Cranelift JIT alike (INVARIANTS #9).
 //!
 //! Each form is otherwise well-formed — a granted module where one is named, a 4 KiB carve the
 //! window holds, an entry that exists — so only the form is refused, and the same harness runs an
 //! op-17 record of the same child to its join on every engine. A deleted coroutine op (op 2,
-//! #2069) rides along: the bytecode engine lowers every op the oracle has no arm for to the same
-//! trap, where it used to decline the whole module.
+//! #2069) rides along.
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{Host, MemLayout, Trap, Value};
-use temen_ir::{Module, SpawnRec};
-use temen_jit::{JitOutcome, TrapKind};
+use temen_ir::{handles, Module, SpawnRec, DEFAULT_RESERVED_LOG2};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 fn module(src: &str) -> Module {
     let m = temen_text::parse_module(src).expect("parse");
@@ -107,50 +103,63 @@ fn forms() -> Vec<(&'static str, Module)> {
     ]
 }
 
-/// The parent's powerbox: an `Instantiator` over its window, the granted child module, and a
-/// `Budget` a detached child's window spends, with their handles.
-fn powerbox() -> (Host, [i32; 3]) {
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let child = host.grant_module(&module(CHILD));
-    let budget = host.grant_budget(-1, 1 << 20, -1);
-    (host, [inst, child, budget])
-}
-
-fn setup() -> (Host, Vec<Value>) {
-    let (host, h) = powerbox();
-    (host, h.map(Value::I32).to_vec())
-}
-
-/// The Cranelift JIT as an embedder drives it (`temen_run::jit_cap_run`): the reference host and
-/// the production hooks a spawn's admission needs, without which a valid spawn faults too.
-fn cranelift(m: &Module) -> JitOutcome {
-    let (mut host, h) = powerbox();
-    temen_run::jit_cap_run(
-        m,
-        0,
-        &h.map(i64::from),
-        &MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("the JIT compiles the module")
-    .0
+fn run_on(m: &Module, cranelift: bool, mode: RunMode) -> ContextExit {
+    let child = module(CHILD);
+    let (root_eng, child_eng) = if cranelift {
+        (
+            compile_cranelift(m).expect("compile root cranelift"),
+            compile_cranelift(&child).expect("compile child cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(m).expect("compile root bytecode"),
+            compile_bytecode(&child).expect("compile child bytecode"),
+        )
+    };
+    let inst = handles::pack(0, 1) as i32 as i64;
+    let ch = handles::pack(1, 1) as i32 as i64;
+    let bud = handles::pack(2, 1) as i32 as i64;
+    let cfg = RunConfig {
+        mode,
+        reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    run(root_eng, 0, &[inst, ch, bud], cfg).exit
 }
 
 #[test]
 fn every_engine_traps_a_carve_spawn_with_capfault() {
     for (form, m) in forms() {
-        for driver in drivers::ALL {
-            let ran = drivers::run_on(driver, &m, &setup)
-                .unwrap_or_else(|| panic!("{form}: {driver:?} declined the module"));
-            assert_eq!(ran.result, Err(Trap::CapFault), "{form} on {driver:?}");
-        }
         assert_eq!(
-            cranelift(&m),
-            JitOutcome::Trapped(TrapKind::CapFault),
+            run_on(&m, false, RunMode::Cooperative),
+            ContextExit::Trapped(Trap::CapFault),
+            "{form} on bytecode cooperative"
+        );
+        assert_eq!(
+            run_on(&m, false, RunMode::Parallel),
+            ContextExit::Trapped(Trap::CapFault),
+            "{form} on bytecode parallel"
+        );
+        assert_eq!(
+            run_on(&m, true, RunMode::Parallel),
+            ContextExit::Trapped(Trap::CapFault),
             "{form} on the Cranelift JIT"
         );
     }
@@ -173,14 +182,22 @@ fn the_same_harness_runs_a_record_spawn() {
         ),
         &rec::segment(REC, &SpawnRec::default()),
     );
-    for driver in drivers::ALL {
-        let ran = drivers::run_on(driver, &m, &setup)
-            .unwrap_or_else(|| panic!("{driver:?} declined the module"));
-        assert_eq!(ran.result, Ok(vec![Value::I64(42)]), "{driver:?}");
-    }
+    let want = ContextExit::Returned(vec![42]);
     assert_eq!(
-        cranelift(&m),
-        JitOutcome::Returned(vec![42]),
-        "the Cranelift JIT"
+        run_on(&m, false, RunMode::Cooperative),
+        want,
+        "bytecode cooperative"
     );
+    assert_eq!(
+        run_on(&m, false, RunMode::Parallel),
+        want,
+        "bytecode parallel"
+    );
+    if temen_jit::fiber_supported() {
+        assert_eq!(
+            run_on(&m, true, RunMode::Parallel),
+            want,
+            "the Cranelift JIT"
+        );
+    }
 }

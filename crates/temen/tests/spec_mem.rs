@@ -1,37 +1,25 @@
 //! SPEC.md slice 5 — memory-op semantic vectors against the spec **window model**.
-//! For every load/store/bulk row, run the window-boundary vector lattice on all three
-//! backends and assert each matches the model: same loaded value, same trap kind, and
-//! — on completing runs — a **byte-identical final window** (the spec-level analogue
-//! of the §18 escape oracle, with the *expected* bytes computed by the model rather
-//! than only cross-compared between backends).
+//! For every load/store/bulk row, run the window-boundary vector lattice on both
+//! engines (native Bytecode via `temen-runtime` and Cranelift JIT via `temen-jit`)
+//! and assert each matches the model: same loaded value, same trap kind, and
+//! — on completing and faulting runs — a **byte-identical final window** (the spec-level
+//! analogue of the §18 escape oracle, with the *expected* bytes computed by the model
+//! rather than only cross-compared between backends).
 //!
 //! The model pins trap-confinement (§4): the whole access span,
-//! computed without wraparound, must lie in `[0, mapped)`; a wrapping effective
+//! computed without wraparound, must lie in `[NULL_GUARD, mapped)`; a wrapping effective
 //! address faults rather than aliasing; zero-length bulk ops are no-ops even at wild
 //! pointers; a faulting access mutates nothing.
-//!
-//! Window bytes are compared on every run — completing *and* faulting — on all three
-//! backends: a faulting access mutates nothing (the model, the interpreters, and now
-//! the JIT, whose bulk ops fault up-front via the `probe_span` guard read before the
-//! libcall, ISSUES.md I21). The JIT window is compared over the backed `mapped` prefix
-//! (its reservation is larger, §4).
 
-use temen_interp::{run_capture_reserved, Host, Trap, Value};
 use temen_jit::{compile, JitOutcome, TrapKind};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{compile_bytecode, run, Engine, RunConfig, RunMode};
 use temen_spec::{
     mem_rows, mem_vectors_for, module_for_mem, MemRow, SpecTrap, SpecVal, MEM_LOG2, MEM_OFFSETS,
     MEM_SIZE,
 };
 
-fn to_value(v: SpecVal) -> Value {
-    match v {
-        SpecVal::I32(x) => Value::I32(x),
-        SpecVal::I64(x) => Value::I64(x),
-        SpecVal::F32(b) => Value::F32(f32::from_bits(b)),
-        SpecVal::F64(b) => Value::F64(f64::from_bits(b)),
-        SpecVal::V128(_) => unreachable!("no memory row takes a v128"),
-    }
-}
+const NULL_GUARD: u64 = temen_ir::POWERBOX_NULL_GUARD;
 
 fn to_slot(v: SpecVal) -> i64 {
     match v {
@@ -43,21 +31,11 @@ fn to_slot(v: SpecVal) -> i64 {
     }
 }
 
-fn value_matches(expected: SpecVal, got: &Value) -> bool {
-    match (expected, got) {
-        (SpecVal::I32(e), Value::I32(g)) => e == *g,
-        (SpecVal::I64(e), Value::I64(g)) => e == *g,
-        // Pure moves — loads reproduce stored bits exactly, NaNs included.
-        (SpecVal::F32(e), Value::F32(g)) => e == g.to_bits(),
-        (SpecVal::F64(e), Value::F64(g)) => e == g.to_bits(),
-        _ => false,
-    }
-}
-
 fn slot_matches(expected: SpecVal, slot: i64) -> bool {
     match expected {
         SpecVal::I32(e) => e == slot as i32,
         SpecVal::I64(e) => e == slot,
+        // Pure moves — loads reproduce stored bits exactly, NaNs included.
         SpecVal::F32(e) => e == slot as u32,
         SpecVal::F64(e) => e == slot as u64,
         SpecVal::V128(_) => unreachable!("no memory row yields a v128"),
@@ -72,7 +50,7 @@ fn init_window() -> Vec<u8> {
         .collect()
 }
 
-/// One vector on all three backends against the model. `first_diff` keeps window
+/// One vector on both engines against the model. `first_diff` keeps window
 /// mismatch panics readable.
 fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
     if a.len() != b.len() {
@@ -83,7 +61,7 @@ fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
 
 fn check_vector(
     row: &MemRow,
-    m: &temen_ir::Module,
+    bc_eng: &Engine,
     cm: &mut temen_jit::CompiledModule,
     offset: u64,
     vector: &[SpecVal],
@@ -114,59 +92,44 @@ fn check_vector(
         )
     };
 
-    let args: Vec<Value> = vector.iter().copied().map(to_value).collect();
+    let slots: Vec<i64> = vector.iter().copied().map(to_slot).collect();
 
-    // Tree-walk interpreter. `reserved_log2 = MEM_LOG2` ⇒ a fully-mapped window
-    // (`mapped == reserved`), exactly the spec model — and a 64 KiB reservation
-    // instead of the default terabyte-scale one, which dominated the suite's runtime
-    // when created per vector.
-    let mut fuel = 10_000u64;
-    let (ir, imem) = run_capture_reserved(m, 0, &args, &mut fuel, init, MEM_LOG2);
-    match (&expected, &ir) {
-        (Ok(Some(e)), Ok(vs)) if vs.len() == 1 && value_matches(*e, &vs[0]) => {}
-        (Ok(None), Ok(vs)) if vs.is_empty() => {}
-        (Err(t), Err(tr)) if *tr == interp_trap(*t) => {}
-        _ => panic!("{}", ctx("interp", &ir)),
+    // Native Bytecode via `temen-runtime`, fully-mapped 64 KiB window (`reserved_size_log2 = MEM_LOG2`).
+    let cfg = RunConfig {
+        mode: RunMode::Cooperative,
+        reserved_size_log2: Some(MEM_LOG2),
+        init_mem: Some(init.to_vec()),
+        limits: Limits {
+            fuel: 10_000,
+            ..Limits::default()
+        },
+        ..RunConfig::default()
+    };
+    let bc_out = run(bc_eng.clone(), 0, &slots, cfg);
+    match (&expected, &bc_out.exit) {
+        (Ok(Some(e)), ContextExit::Returned(rs)) if rs.len() == 1 && slot_matches(*e, rs[0]) => {}
+        (Ok(None), ContextExit::Returned(rs)) if rs.is_empty() => {}
+        (Err(t), ContextExit::Trapped(tr)) if *tr == kernel_trap(*t) => {}
+        _ => panic!("{}", ctx("bytecode", &bc_out.exit)),
     }
-    // Faulting access mutates nothing, too.
-    assert!(
-        !mutates || imem == model,
-        "{}",
-        win_ctx("interp", &imem, model)
-    );
-
-    // Bytecode interpreter, same fully-mapped reservation (empty powerbox host —
-    // these modules make no call.cap calls).
-    let mut fuel = 10_000u64;
-    let mut host = Host::new();
-    let (bc, bmem) = temen_run::bytecode_cap_run_capture(
-        m,
-        0,
-        &args,
-        &mut fuel,
-        init,
-        MEM_LOG2,
-        &mut host,
-        temen_runtime::RunMode::Cooperative,
-    )
-    .unwrap_or_else(|| panic!("{}", ctx("bytecode", &"unsupported module")));
-    match (&expected, &bc) {
-        (Ok(Some(e)), Ok(vs)) if vs.len() == 1 && value_matches(*e, &vs[0]) => {}
-        (Ok(None), Ok(vs)) if vs.is_empty() => {}
-        (Err(t), Err(tr)) if *tr == interp_trap(*t) => {}
-        _ => panic!("{}", ctx("bytecode", &bc)),
+    if mutates {
+        let bmem = bc_out
+            .memory
+            .as_ref()
+            .expect("bytecode memory")
+            .read_vec(NULL_GUARD, MEM_SIZE - NULL_GUARD)
+            .expect("read bytecode window");
+        assert!(
+            bmem == model[NULL_GUARD as usize..],
+            "{}",
+            win_ctx("bytecode", &bmem, &model[NULL_GUARD as usize..])
+        );
     }
-    assert!(
-        !mutates || bmem == model,
-        "{}",
-        win_ctx("bytecode", &bmem, model)
-    );
 
     // Cranelift JIT. Bulk ops that overrun `mapped` inside the reservation now fault
     // up-front via the `probe_span` guard read (ISSUES.md I21, fixed) — including
     // `dst == src` and with no partial writes — so the JIT leg is pinned exactly like
-    // the interpreters, no carve-out.
-    let slots: Vec<i64> = vector.iter().copied().map(to_slot).collect();
+    // the bytecode engine, no carve-out.
     let (out, jmem) = cm
         .run(&slots, Some(init), Some(0)) // the backed prefix
         .unwrap_or_else(|e| panic!("{}", ctx("jit", &e)));
@@ -176,20 +139,20 @@ fn check_vector(
         (Err(t), JitOutcome::Trapped(k)) if *k == jit_trap(*t) => {}
         _ => panic!("{}", ctx("jit", &out)),
     }
-    // Window pinned over the backed `mapped` prefix on BOTH completing and faulting
-    // runs: a store row's completing run must match the model, and a faulting run must
-    // leave the window untouched (the model buffer equals `init` on a trap) — the JIT
-    // now faults bulk ops before any write (I21), so it matches the interpreters here.
     if mutates {
         assert!(
-            jmem[..model.len()] == model[..],
+            jmem[NULL_GUARD as usize..model.len()] == model[NULL_GUARD as usize..],
             "{}",
-            win_ctx("jit", &jmem[..model.len().min(jmem.len())], model)
+            win_ctx(
+                "jit",
+                &jmem[NULL_GUARD as usize..model.len().min(jmem.len())],
+                &model[NULL_GUARD as usize..]
+            )
         );
     }
 }
 
-fn interp_trap(t: SpecTrap) -> Trap {
+fn kernel_trap(t: SpecTrap) -> Trap {
     match t {
         SpecTrap::DivByZero => Trap::DivByZero,
         SpecTrap::IntOverflow => Trap::IntOverflow,
@@ -200,17 +163,14 @@ fn interp_trap(t: SpecTrap) -> Trap {
 
 fn jit_trap(t: SpecTrap) -> TrapKind {
     // The same trap on the shared wire code (#1735), not a second table.
-    TrapKind::from_code(interp_trap(t).code() as u32).expect("a trap kind")
+    TrapKind::from_code(kernel_trap(t).code() as u32).expect("a trap kind")
 }
 
 #[test]
 fn spec_mem_vectors_match_all_backends() {
     let init = init_window();
-    // Work units = (row, offset) modules, spread over worker threads: the interpreter
-    // legs pay a per-run window setup/teardown (~ms at a 64 KiB window), so the suite
-    // is wall-clock-bound on them — the units are independent (each thread owns its
-    // module, compiled JIT, and model buffer), and parallelism keeps the FULL
-    // boundary lattice within the CI budget instead of thinning it.
+    // Work units = (row, offset) modules, spread over worker threads: each unit compiles once for
+    // Bytecode and Cranelift and sweeps its full boundary lattice in parallel.
     let rows = mem_rows();
     let units: Vec<(usize, u64)> = rows
         .iter()
@@ -241,11 +201,17 @@ fn spec_mem_vectors_match_all_backends() {
                     temen::verify::verify_module(&m).unwrap_or_else(|e| {
                         panic!("spec mem module for {} fails verify: {e:?}", row.id)
                     });
+                    let bc_eng = compile_bytecode(&m).unwrap_or_else(|e| {
+                        panic!(
+                            "spec mem module for {} fails bytecode compile: {e:?}",
+                            row.id
+                        )
+                    });
                     let mut cm = compile(&m, 0).unwrap_or_else(|e| {
                         panic!("spec mem module for {} fails JIT compile: {e:?}", row.id)
                     });
                     for vector in mem_vectors_for(row) {
-                        check_vector(row, &m, &mut cm, offset, &vector, &init, &mut model);
+                        check_vector(row, &bc_eng, &mut cm, offset, &vector, &init, &mut model);
                         vectors_run.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }

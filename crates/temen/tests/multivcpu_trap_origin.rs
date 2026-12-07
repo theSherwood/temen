@@ -1,17 +1,13 @@
 //! §5 W3 / §23-D57 — **multi-vCPU trap-origin attribution**. A trap on a `thread.spawn`ed worker
-//! vCPU propagates to its `thread.join`er as a bare `Err(Trap)` — the parent re-traps with *its* frames
-//! at the join — so the interpreter's run outcome would name the *join site*, not where the guest
-//! actually trapped. The JIT (W3 Stage 3) hands the worker's capture to the run-scoped `Domain` and
-//! reports the origin; the interpreter now matches via a run-shared **first-wins trap-origin cell**
-//! (`Sched::trap_origin`), so `run_traced` names the origin too.
-//!
-//! This is an **interp↔JIT differential**: both engines must name the same innermost frame (the
-//! worker's faulting line) and the same trapping fiber (`-1` — a spawned worker runs its own root
-//! computation, no fiber). Unix-only (the JIT trap capture is unix here).
+//! vCPU propagates to its `thread.join`er — so a naive backtrace would name the *join site*, not
+//! where the guest actually trapped. Both Bytecode and Cranelift record the worker's origin frame
+//! on the run-scoped `DomainWorld`, so `RunOutput::trap_backtrace` names the worker's faulting
+//! line identically across engines.
 
 #![cfg(any(all(unix, target_arch = "x86_64"), all(unix, target_arch = "aarch64")))]
 
-use temen_interp::{func_name, run_traced, source_loc, IrPc};
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 use temen_text::parse_module;
 
 /// Root spawns worker `func1(sp, arg)` and joins it; the worker divides by zero. The join propagates
@@ -39,58 +35,79 @@ const WORKER_DIV0: &str = "func () -> (i64) {\n\
     debug.loc 0 0 1 0 30 3\n\
     debug.loc 1 0 1 0 70 3\n";
 
-/// The innermost frame of an interpreter backtrace as `(func index, name, line)`.
-fn interp_innermost(m: &temen_ir::Module, bt: &[IrPc]) -> Option<(u32, String, u32)> {
-    bt.first().map(|&pc| {
-        let s = source_loc(m, pc).expect("frame resolves to source under -g");
-        let name = func_name(m, pc.func)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("fn{}", pc.func));
-        (pc.func, name, s.line)
-    })
+#[test]
+fn bytecode_names_the_worker_origin_not_the_join_site() {
+    let m = parse_module(WORKER_DIV0).expect("parse");
+    temen_verify::verify_module(&m).expect("verify");
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let out = run(
+            compile_bytecode(&m).expect("compile bytecode"),
+            0,
+            &[],
+            RunConfig {
+                mode,
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(out.exit, ContextExit::Trapped(Trap::DivByZero), "{mode:?}");
+        let top = out
+            .trap_backtrace
+            .first()
+            .unwrap_or_else(|| panic!("{mode:?}: missing trap backtrace"));
+        assert_eq!(
+            (top.func, top.func_name.as_deref(), top.file.as_str(), top.line),
+            (1, Some("worker"), "t.c", 70),
+            "{mode:?}: the origin is the worker's div (func 1, line 70), not the root's join (line 30)"
+        );
+    }
 }
 
 #[test]
-fn interp_names_the_worker_origin_not_the_join_site() {
+fn bytecode_and_jit_agree_on_the_worker_trap_origin() {
     let m = parse_module(WORKER_DIV0).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    let mut fuel = 10_000_000u64;
-    let (res, bt, fiber) = run_traced(&m, 0, &[], &mut fuel);
-    assert!(
-        matches!(res, Err(temen_interp::Trap::DivByZero)),
-        "got {res:?}"
+
+    let bc = run(
+        compile_bytecode(&m).expect("compile bytecode"),
+        0,
+        &[],
+        RunConfig {
+            mode: RunMode::Parallel,
+            ..RunConfig::default()
+        },
+    );
+    let jit = run(
+        compile_cranelift(&m).expect("compile cranelift"),
+        0,
+        &[],
+        RunConfig {
+            mode: RunMode::Parallel,
+            ..RunConfig::default()
+        },
+    );
+    assert_eq!(bc.exit, ContextExit::Trapped(Trap::DivByZero));
+    assert_eq!(jit.exit, ContextExit::Trapped(Trap::DivByZero));
+
+    let bc_top = bc.trap_backtrace.first().expect("bytecode innermost frame");
+    let jit_top = jit.trap_backtrace.first().expect("JIT innermost frame");
+    assert_eq!(
+        (
+            bc_top.func,
+            bc_top.func_name.as_deref(),
+            bc_top.file.as_str(),
+            bc_top.line,
+        ),
+        (1, Some("worker"), "t.c", 70),
     );
     assert_eq!(
-        interp_innermost(&m, &bt),
-        Some((1, "worker".into(), 70)),
-        "the origin is the worker's div (func 1, line 70), not the root's join (line 30)"
-    );
-    assert_eq!(
-        fiber,
-        Some(-1),
-        "a spawned worker runs its own root computation — no fiber"
-    );
-}
-
-#[test]
-fn interp_and_jit_agree_on_the_worker_trap_origin() {
-    // Interpreter (the oracle).
-    let m = parse_module(WORKER_DIV0).expect("parse");
-    temen_verify::verify_module(&m).expect("verify");
-    let mut fuel = 10_000_000u64;
-    let (_res, bt, interp_fiber) = run_traced(&m, 0, &[], &mut fuel);
-    let interp = interp_innermost(&m, &bt).expect("interp innermost frame");
-    assert_eq!(interp, (1, "worker".into(), 70));
-    assert_eq!(interp_fiber, Some(-1));
-
-    // JIT via `temen-runtime` (`Instance::run(Backend::Jit)`): reports the worker's origin frame.
-    let inst = temen_run::instantiate(m).expect("instantiate");
-    let err = inst
-        .run(temen_run::Backend::Jit, &temen_run::RunConfig::default())
-        .expect_err("worker div-by-zero traps");
-    assert!(err.contains("DivByZero"), "expected DivByZero: {err}");
-    assert!(
-        err.contains("worker") && err.contains("t.c:70"),
-        "JIT trap backtrace must name the worker origin (worker at t.c:70), got: {err}"
+        (
+            jit_top.func,
+            jit_top.func_name.as_deref(),
+            jit_top.file.as_str(),
+            jit_top.line,
+        ),
+        (1, Some("worker"), "t.c", 70),
+        "JIT trap backtrace must name the worker origin (worker at t.c:70), got: {:?}",
+        jit.trap_backtrace
     );
 }

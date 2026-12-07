@@ -4,11 +4,12 @@
 //! offset within that block. A thread that copies the image into its own block and installs it in
 //! `vcpu.tls` sees every unit's initial values, never another thread's writes.
 
-use temen_interp::{run_with_host, Host, Inspector, IrPc, Stop, Value, VarValue};
 use temen_ir::{
     link, LinkError, LinkUnit, Module, POWERBOX_STACK_ALIGN, TLS_END_SYM, TLS_IMAGE_SYM,
     TLS_ROOT_SYM,
 };
+use temen_kernel::ContextExit;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 
 fn unit(src: &str) -> LinkUnit {
     let module = temen_text::parse_module(src).expect("parse unit");
@@ -99,19 +100,33 @@ fn linked() -> Module {
 #[test]
 fn each_thread_sees_every_units_initial_values_not_another_threads_writes() {
     let m = linked();
-    let want = Ok(vec![Value::I64(70542 * 1000 + 99)]);
-    let mut fuel = u64::MAX;
-    assert_eq!(
-        run_with_host(&m, 0, &[], &mut fuel, &mut Host::new()),
-        want,
-        "tree-walker"
-    );
-    let mut fuel = u64::MAX;
-    assert_eq!(
-        temen_run::bytecode_cap_run(&m, 0, &[], &mut fuel, &mut Host::new()),
-        Some(want),
-        "bytecode engine"
-    );
+    let want = ContextExit::Returned(vec![70542 * 1000 + 99]);
+
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let out = run(
+            compile_bytecode(&m).expect("compile bytecode"),
+            0,
+            &[],
+            RunConfig {
+                mode,
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(out.exit, want, "bytecode {mode:?}");
+    }
+
+    if temen_jit::fiber_supported() {
+        let out = run(
+            compile_cranelift(&m).expect("compile cranelift"),
+            0,
+            &[],
+            RunConfig {
+                mode: RunMode::Parallel,
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(out.exit, want, "Cranelift");
+    }
 }
 
 /// The window address a `data.sym "<name>" 0` resolved to: the linker rewrites each to an
@@ -193,17 +208,37 @@ block 0 () {
     let consts = main_consts(&m);
     assert_eq!(consts[0], consts[1], "an empty image");
     assert_eq!(consts[0], consts[2], "the three symbols name one address");
-    let mut fuel = u64::MAX;
-    assert_eq!(
-        run_with_host(&m, 0, &[], &mut fuel, &mut Host::new()),
-        Ok(vec![Value::I64(0)]),
-        "a block size of 0"
-    );
+    for (label, eng, mode) in [
+        (
+            "bytecode",
+            compile_bytecode(&m).expect("bytecode"),
+            RunMode::Cooperative,
+        ),
+        (
+            "cranelift",
+            compile_cranelift(&m).expect("cranelift"),
+            RunMode::Parallel,
+        ),
+    ] {
+        let out = run(
+            eng,
+            0,
+            &[],
+            RunConfig {
+                mode,
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![0]),
+            "{label}: a block size of 0"
+        );
+    }
 }
 
 #[test]
 fn a_thread_local_and_a_plain_reference_to_the_same_name_do_not_link() {
-    // A plain `data.sym` naming a thread-local export…
     let plain_ref = unit(
         r#"
 func () -> (i64) {
@@ -218,7 +253,6 @@ block 0 () {
         link(&[unit(LIB), plain_ref]).err(),
         Some(LinkError::TlsMismatch("t_lib".into()))
     );
-    // …and a `data.sym tls` naming a plain export.
     let lib = unit(
         r#"
 memory 16
@@ -252,7 +286,6 @@ fn the_linker_owns_the_three_thread_local_symbol_names() {
             "a unit may not define {name}"
         );
     }
-    // Two units exporting the same thread-local collide like any other symbol.
     assert_eq!(
         link(&[unit(LIB), unit(LIB)]).err(),
         Some(LinkError::DuplicateSymbol("t_lib".into()))
@@ -286,52 +319,24 @@ fn the_thread_local_forms_survive_the_text_and_binary_waists() {
 
 /// The debugger reads a thread-local **per thread**: stopped in the child just after it installs its
 /// block, `t_own` is the child's 7; switched to the root thread (parked in `thread.join`), it is the
-/// 99 `main` wrote into the root block. Both engines, through the linked module's `tls_root`.
+/// 99 `main` wrote into the root block — through the linked module's `tls_root`.
 #[test]
 fn the_debugger_shows_each_threads_own_copy() {
     let m = linked();
     let di = m.debug_info.as_ref().expect("merged debug info");
     assert!(di.tls_root.is_some(), "the linker records the root block");
     // Child (func 1), block 0, inst 5: `b = vcpu.tls.get`, just after `vcpu.tls.set blk`.
-    let bp = IrPc {
-        module: 0,
-        func: 1,
-        block: 0,
-        inst: 5,
-    };
-    let val = |v: Option<VarValue>| match v {
-        Some(VarValue::Bytes(b)) => i64::from_le_bytes(b.try_into().expect("8 bytes")),
-        other => panic!("expected window bytes, got {other:?}"),
-    };
-
-    let mut insp = Inspector::attach_scheduled(&m, 0, &[], u64::MAX, vec![]);
-    insp.set_breakpoint(bp);
-    assert!(matches!(insp.run_until_stop(), Stop::Break { pc, .. } if pc == bp));
-    assert_eq!(
-        val(insp.read_var(0, "t_own", 8)),
-        7,
-        "tree-walker: the child's copy"
-    );
-    let child = insp.stopped_task();
-    let root = insp.threads().into_iter().find(|&t| Some(t) != child);
-    assert!(insp.select_task(root.expect("the root thread is live")));
-    assert_eq!(
-        val(insp.read_var(0, "t_own", 8)),
-        99,
-        "tree-walker: the root thread's copy"
-    );
-
     let mut dbg = temen_runtime::debug::RuntimeDebugSession::new(
-        temen_runtime::compile_bytecode(&m).expect("compile"),
+        compile_bytecode(&m).expect("compile"),
         0,
         &[],
-        temen_runtime::RunConfig::default(),
+        RunConfig::default(),
     )
     .expect("bytecode debug session");
     let rt_bp = temen_runtime::debug::IrPc {
-        func: bp.func,
-        block: bp.block as u32,
-        inst: bp.inst as u32,
+        func: 1,
+        block: 0,
+        inst: 5,
     };
     dbg.add_breakpoint(rt_bp);
     assert!(matches!(

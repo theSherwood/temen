@@ -14,12 +14,13 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
-use temen_ir::{child_image, Module, SpawnRec};
-use temen_jit::JitOutcome;
+use temen_ir::{child_image, handles, Module, SpawnRec};
+use temen_kernel::ContextExit;
 use temen_runtime::driver::{CoopPump, PumpStep};
 use temen_runtime::tierup::Footprint;
-use temen_runtime::{compile_bytecode, GrantKind, InitialGrant, RunConfig};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -153,52 +154,9 @@ block 0 (vinst: i32, vmod: i32, vbud: i32) {{
     ))
 }
 
-fn powerbox() -> (Host, [i32; 3]) {
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let modh = host.grant_module(&image());
-    let budget = host.grant_budget(-1, -1, -1);
-    (host, [inst, modh, budget])
-}
-
-/// The image runs as a child on every engine, its `call.dyn` slot reaching the function it names.
-#[test]
-fn a_child_of_the_image_runs_on_every_engine() {
-    let p = parent(1);
-    let (mut host, h) = powerbox();
-    let mut fuel = 50_000_000u64;
-    let init = vec![0u8; 1 << PARENT_LOG2];
-    let oracle =
-        run_capture_reserved_with_host(&p, 0, &h.map(Value::I32), &mut fuel, &init, 0, &mut host).0;
-    assert_eq!(oracle, Ok(vec![Value::I64(42)]), "oracle");
-
-    let (mut host, h) = powerbox();
-    let mut fuel = 50_000_000u64;
-    let r = temen_run::bytecode_cap_run(&p, 0, &h.map(Value::I32), &mut fuel, &mut host)
-        .expect("the bytecode engine lowers the parent");
-    assert_eq!(r, Ok(vec![Value::I64(42)]), "bytecode");
-
-    let (mut host, h) = powerbox();
-    let (o, _) = temen_run::jit_cap_run(
-        &p,
-        0,
-        &h.map(i64::from),
-        &MemLayout::image(init),
-        PARENT_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("Cranelift runs the parent");
-    assert_eq!(o, JitOutcome::Returned(vec![42]), "Cranelift");
-}
-
-/// Three children of one granted module: the run compiles it once, so it holds two programs, the
-/// root's and the module's (it held one per child before #2219).
-#[test]
-fn a_run_compiles_a_granted_module_once() {
-    let img_engine = compile_bytecode(&image()).expect("compile child image");
-    let cfg = RunConfig {
+fn config(img_engine: temen_runtime::Engine, mode: RunMode) -> RunConfig {
+    RunConfig {
+        mode,
         reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
         initial_grants: vec![
             InitialGrant {
@@ -215,8 +173,54 @@ fn a_run_compiles_a_granted_module_once() {
             },
         ],
         ..RunConfig::default()
-    };
-    let h = [0u32, 1, 2].map(|s| i64::from(temen_ir::handles::pack(s, 1)));
+    }
+}
+
+/// The image runs as a child on every engine, its `call.dyn` slot reaching the function it names.
+#[test]
+fn a_child_of_the_image_runs_on_every_engine() {
+    let p = parent(1);
+    let img = image();
+    let h = [0u32, 1, 2].map(|s| i64::from(handles::pack(s, 1)));
+
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let out = run(
+            compile_bytecode(&p).expect("compile parent bytecode"),
+            0,
+            &h,
+            config(
+                compile_bytecode(&img).expect("compile image bytecode"),
+                mode,
+            ),
+        );
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![42]),
+            "bytecode {mode:?}"
+        );
+    }
+
+    if temen_jit::fiber_supported() {
+        let out = run(
+            compile_cranelift(&p).expect("compile parent cranelift"),
+            0,
+            &h,
+            config(
+                compile_cranelift(&img).expect("compile image cranelift"),
+                RunMode::Parallel,
+            ),
+        );
+        assert_eq!(out.exit, ContextExit::Returned(vec![42]), "Cranelift");
+    }
+}
+
+/// Three children of one granted module: the run compiles it once, so it holds two programs, the
+/// root's and the module's (it held one per child before #2219).
+#[test]
+fn a_run_compiles_a_granted_module_once() {
+    let img_engine = compile_bytecode(&image()).expect("compile child image");
+    let cfg = config(img_engine, RunMode::Cooperative);
+    let h = [0u32, 1, 2].map(|s| i64::from(handles::pack(s, 1)));
     let mut run = CoopPump::new(
         compile_bytecode(&parent(3)).expect("the bytecode engine runs it"),
         0,
@@ -227,7 +231,7 @@ fn a_run_compiles_a_granted_module_once() {
     match run.pump() {
         PumpStep::Done(out) => assert_eq!(
             out.exit,
-            temen_kernel::ContextExit::Returned(vec![126]),
+            ContextExit::Returned(vec![126]),
             "sum of 3 children"
         ),
         _ => panic!("the run did not finish"),

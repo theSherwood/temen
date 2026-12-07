@@ -1,27 +1,22 @@
-//! #2113 — **the root's grant is its node's ceilings**, on every engine: each interpreter driver and
-//! the Cranelift JIT.
+//! #2113 — **the root's grant is its node's ceilings**, on every engine: Cooperative Bytecode,
+//! Parallel Bytecode, and Cranelift.
 //!
-//! The embedder grants a run `mem`, `channel` and `spawn` as the ceilings of the run's own budget
-//! node (`Host::set_grant`, which `temen_run::Limits` maps to), and the root is charged against them
-//! like any domain against its own budget: its window and main vCPU from the start, then each live
-//! fiber `FIBER_STACK` of `mem`, each page it grows its window by, each live vCPU it spawns one
-//! `spawn`, all or nothing up the chain. Past a ceiling the op fails (`cont.new` traps `FiberFault`,
-//! `thread.spawn` traps `ThreadFault`, a `map` is `-ENOMEM`). A run whose embedder names no grant
-//! holds the default one, large enough for every program here.
-//!
-//! These replace the retired `Quota` (`max_fibers`, `max_vcpus`): the hard ceilings
-//! (`MAX_FIBERS`, `MAX_VCPUS`) stay, and the grant bounds a run below them.
+//! The embedder grants a run `mem` and `tasks` as the ceilings of the run's own budget node
+//! (`RunConfig::limits`), and the root is charged against them like any domain against its own
+//! budget: its window and main vCPU from the start, then each live fiber `FIBER_STACK` of `mem`,
+//! each page it grows its window by, each live vCPU it spawns one `tasks`, all or nothing up the
+//! chain. Past a ceiling the op fails (`cont.new` traps `FiberFault`, `thread.spawn` traps
+//! `ThreadFault`, a `map` is `-ENOMEM`). A run whose embedder names no grant holds the default
+//! one, large enough for every program here.
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
-
-use drivers::{agree_on_every_driver, Ran};
-use temen_interp::{Host, MemLayout, Trap, Value};
-use temen_ir::{Module, FIBER_STACK};
-use temen_jit::{JitError, JitOutcome, TrapKind};
+use temen_ir::{handles, Module, FIBER_STACK};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 /// The window every program here declares.
-const WINDOW: i64 = 1 << 16;
+const WINDOW: u64 = 1 << 16;
 
 /// Two fibers the root makes and never resumes.
 const TWO_FIBERS: &str = r#"
@@ -147,123 +142,208 @@ fn module(src: &str) -> Module {
     m
 }
 
-/// A powerbox granted `mem` bytes and `spawn` live vCPUs (`None`: the default grant), and the root's
-/// arguments: none, or with `space` an `AddressSpace` over 1 MiB of its reservation.
-fn granted(grant: Option<(i64, i64)>, space: bool) -> impl Fn() -> (Host, Vec<Value>) {
-    move || {
-        let mut h = Host::new();
-        if let Some((mem, spawn)) = grant {
-            h.set_grant(mem, -1, spawn, -1);
+fn make_cfg(
+    mode: RunMode,
+    grant: Option<(Option<u64>, Option<u64>)>,
+    space: bool,
+) -> (RunConfig, Vec<i64>) {
+    let mut limits = Limits::default();
+    if let Some((mem, tasks)) = grant {
+        if let Some(m) = mem {
+            limits.mem = m;
         }
-        let args = if space {
-            vec![Value::I32(h.grant_address_space(0, 1 << 20))]
-        } else {
-            Vec::new()
-        };
-        (h, args)
+        if let Some(t) = tasks {
+            limits.tasks = t;
+        }
     }
+    let mut initial_grants = Vec::new();
+    let mut args = Vec::new();
+    if space {
+        initial_grants.push(InitialGrant {
+            name: "memory".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: 1 << 20,
+            },
+        });
+        args.push(handles::pack(0, 1) as i32 as i64);
+    }
+    let cfg = RunConfig {
+        mode,
+        reserved_size_log2: Some(20),
+        limits,
+        initial_grants,
+        ..RunConfig::default()
+    };
+    (cfg, args)
 }
 
-/// Run `src`'s function 0 under `grant` on every interpreter driver and on the Cranelift JIT, where
-/// this target has its thread and fiber runtime, and assert each gives `want`.
-fn every_engine(what: &str, src: &str, grant: Option<(i64, i64)>, want: Result<i64, Trap>) {
-    run_everywhere(what, src, &granted(grant, false), want);
-}
-
-/// [`every_engine`] over the powerbox `setup` builds.
+/// Run `src`'s function 0 under `grant` on Cooperative Bytecode, Parallel Bytecode, and Cranelift
+/// (where supported) and assert each gives `want`.
 fn run_everywhere(
     what: &str,
     src: &str,
-    setup: &dyn Fn() -> (Host, Vec<Value>),
-    want: Result<i64, Trap>,
+    grant: Option<(Option<u64>, Option<u64>)>,
+    space: bool,
+    needs_fiber_rt: bool,
+    want: ContextExit,
 ) {
     let m = module(src);
-    let ran = Ran {
-        result: want.map(|v| vec![Value::I64(v)]),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
-    agree_on_every_driver(what, &m, setup, &ran);
-    let jit_want = match want {
-        Ok(v) => JitOutcome::Returned(vec![v]),
-        Err(Trap::FiberFault) => JitOutcome::Trapped(TrapKind::FiberFault),
-        Err(Trap::ThreadFault) => JitOutcome::Trapped(TrapKind::ThreadFault),
-        Err(t) => panic!("{what}: no JIT trap for {t:?}"),
-    };
-    let (mut host, args) = setup();
-    let args: Vec<i64> = args
-        .iter()
-        .map(|v| match v {
-            Value::I32(h) => i64::from(*h),
-            other => panic!("a handle, not {other:?}"),
-        })
-        .collect();
-    let init = MemLayout::image(vec![0u8; WINDOW as usize]);
-    match temen_run::jit_cap_run(&m, 0, &args, &init, 20, 0, &mut host, None) {
-        Ok((o, _)) => assert_eq!(o, jit_want, "{what}: Cranelift"),
-        Err(JitError::Unsupported(_)) => {} // a target without the fiber or thread runtime
-        Err(e) => panic!("{what}: the JIT run failed: {e:?}"),
+
+    for (label, mode) in [
+        ("bytecode-coop", RunMode::Cooperative),
+        ("bytecode-par", RunMode::Parallel),
+    ] {
+        let (cfg, args) = make_cfg(mode, grant, space);
+        let out = run(
+            compile_bytecode(&m).expect("compile bytecode"),
+            0,
+            &args,
+            cfg,
+        );
+        assert_eq!(out.exit, want, "{what}: {label}");
     }
+
+    if !needs_fiber_rt || temen_jit::fiber_supported() {
+        let (cfg, args) = make_cfg(RunMode::Parallel, grant, space);
+        let out = run(
+            compile_cranelift(&m).expect("compile cranelift"),
+            0,
+            &args,
+            cfg,
+        );
+        assert_eq!(out.exit, want, "{what}: Cranelift");
+    }
+}
+
+fn every_engine(
+    what: &str,
+    src: &str,
+    grant: Option<(Option<u64>, Option<u64>)>,
+    want: ContextExit,
+) {
+    run_everywhere(what, src, grant, false, true, want);
 }
 
 /// The root's fibers spend its `mem`, past its window: room for one, and the second `cont.new` traps.
 #[test]
 fn a_fiber_past_the_roots_mem_grant_traps() {
-    let fibers = |n: i64| Some((WINDOW + n * FIBER_STACK as i64, -1));
-    every_engine("room for one", TWO_FIBERS, fibers(1), Err(Trap::FiberFault));
-    every_engine("room for two", TWO_FIBERS, fibers(2), Ok(0));
-    every_engine("the default grant", TWO_FIBERS, None, Ok(0));
+    let fibers = |n: u64| Some((Some(WINDOW + n * FIBER_STACK), None));
+    every_engine(
+        "room for one",
+        TWO_FIBERS,
+        fibers(1),
+        ContextExit::Trapped(Trap::FiberFault),
+    );
+    every_engine(
+        "room for two",
+        TWO_FIBERS,
+        fibers(2),
+        ContextExit::Returned(vec![0]),
+    );
+    every_engine(
+        "the default grant",
+        TWO_FIBERS,
+        None,
+        ContextExit::Returned(vec![0]),
+    );
 }
 
 /// The root's window counts against its `mem`: a byte short of the window and two fibers is room for
 /// one fiber, not two.
 #[test]
 fn the_roots_window_spends_its_mem_grant() {
-    let short = Some((WINDOW + 2 * FIBER_STACK as i64 - 1, -1));
-    every_engine("a byte short", TWO_FIBERS, short, Err(Trap::FiberFault));
+    let short = Some((Some(WINDOW + 2 * FIBER_STACK - 1), None));
+    every_engine(
+        "a byte short",
+        TWO_FIBERS,
+        short,
+        ContextExit::Trapped(Trap::FiberFault),
+    );
 }
 
 /// The root's growth spends its `mem`: room for one 64 KiB map past the window, and the second is
 /// `-ENOMEM`.
 #[test]
 fn growth_past_the_roots_mem_grant_is_enomem() {
-    let grown = |n: i64| granted(Some((WINDOW + n * WINDOW, -1)), true);
-    run_everywhere("room for one", GROW_TWICE, &grown(1), Ok(-12));
-    run_everywhere("room for two", GROW_TWICE, &grown(2), Ok(0));
-    run_everywhere("the default grant", GROW_TWICE, &granted(None, true), Ok(0));
+    let grown = |n: u64| Some((Some(WINDOW + n * WINDOW), None));
+    run_everywhere(
+        "room for one",
+        GROW_TWICE,
+        grown(1),
+        true,
+        false,
+        ContextExit::Returned(vec![-12]),
+    );
+    run_everywhere(
+        "room for two",
+        GROW_TWICE,
+        grown(2),
+        true,
+        false,
+        ContextExit::Returned(vec![0]),
+    );
+    run_everywhere(
+        "the default grant",
+        GROW_TWICE,
+        None,
+        true,
+        false,
+        ContextExit::Returned(vec![0]),
+    );
 }
 
-/// The root's vCPUs spend its `spawn`, its main vCPU first: room for the root alone, and
+/// The root's vCPUs spend its `tasks`, its main vCPU first: room for the root alone, and
 /// `thread.spawn` traps.
 #[test]
 fn a_vcpu_past_the_roots_spawn_grant_traps() {
-    let vcpus = |n: i64| Some((-1, n));
+    let vcpus = |n: u64| Some((None, Some(n)));
     every_engine(
         "the root alone",
         SPAWN_JOIN,
         vcpus(1),
-        Err(Trap::ThreadFault),
+        ContextExit::Trapped(Trap::ThreadFault),
     );
-    every_engine("one more", SPAWN_JOIN, vcpus(2), Ok(5));
-    every_engine("the default grant", SPAWN_JOIN, None, Ok(5));
+    every_engine(
+        "one more",
+        SPAWN_JOIN,
+        vcpus(2),
+        ContextExit::Returned(vec![5]),
+    );
+    every_engine(
+        "the default grant",
+        SPAWN_JOIN,
+        None,
+        ContextExit::Returned(vec![5]),
+    );
 }
 
-/// `spawn` bounds live vCPUs, not spawns: a joined vCPU hands its `spawn` back, so room for one
+/// `tasks` bounds live vCPUs, not spawns: a joined vCPU hands its `tasks` back, so room for one
 /// beside the root is room for any number of them in turn.
 #[test]
 fn the_spawn_grant_bounds_live_vcpus_not_spawns() {
-    every_engine("one live", SPAWN_JOIN_LOOP, Some((-1, 2)), Ok(42));
+    every_engine(
+        "one live",
+        SPAWN_JOIN_LOOP,
+        Some((None, Some(2))),
+        ContextExit::Returned(vec![42]),
+    );
 }
 
 /// `mem` is the run's, not a vCPU's: a spawned vCPU's fiber spends the same grant as the root's.
 #[test]
 fn the_mem_grant_spans_the_runs_vcpus() {
-    let fibers = |n: i64| Some((WINDOW + n * FIBER_STACK as i64, -1));
+    let fibers = |n: u64| Some((Some(WINDOW + n * FIBER_STACK), None));
     every_engine(
         "room for one",
         FIBERS_ACROSS_VCPUS,
         fibers(1),
-        Err(Trap::FiberFault),
+        ContextExit::Trapped(Trap::FiberFault),
     );
-    every_engine("room for two", FIBERS_ACROSS_VCPUS, fibers(2), Ok(7));
+    every_engine(
+        "room for two",
+        FIBERS_ACROSS_VCPUS,
+        fibers(2),
+        ContextExit::Returned(vec![7]),
+    );
 }

@@ -1,7 +1,7 @@
-//! #1731 — a detached child's futex ops act on **its own** window, on every driver.
+//! #1731 — a detached child's futex ops act on **its own** window, on every engine.
 //!
 //! Every detached window starts at base 0, so a raw guest address is not a rendezvous identity across
-//! windows (#1283). The canonical key is `Mem::futex_key`: backing identity plus address. Two shapes:
+//! windows (#1283). The canonical key is backing identity plus address. Two shapes:
 //! - one detached child's `notify` at address A must not wake a sibling parked at A in its own window;
 //! - a detached child's `wait` at A must compare against A in its own window, not the root's.
 #![cfg(unix)]
@@ -9,12 +9,13 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, Trap, Value};
-use temen_ir::{Module, SpawnRec};
+use temen_ir::{handles, Module, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
-
-const WIN: usize = 256 << 10;
 
 /// `WAIT_TIMED_OUT`, as `i32.atomic.wait` returns it.
 const TIMED_OUT: i64 = 2;
@@ -128,42 +129,69 @@ fn parse(src: &str) -> Module {
     m
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Driver {
-    Oracle,
-    Cooperative,
-    Parallel,
-}
-
-fn run(driver: Driver, root_src: &str) -> Result<Vec<Value>, Trap> {
+fn run_on(root_src: &str, cranelift: bool, mode: RunMode) -> ContextExit {
     let root = parse(root_src);
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let waiter = host.grant_module(&parse(WAITER));
-    let notifier = host.grant_module(&parse(NOTIFIER));
-    let budget = host.grant_budget(-1, 1 << 20, -1);
-    let args = [inst, waiter, notifier, budget].map(Value::I32);
-    let mut fuel = 50_000_000u64;
-    match driver {
-        Driver::Oracle => {
-            let init = vec![0u8; WIN];
-            run_capture_reserved_with_host(&root, 0, &args, &mut fuel, &init, 0, &mut host).0
-        }
-        Driver::Cooperative => temen_run::bytecode_cap_run(&root, 0, &args, &mut fuel, &mut host)
-            .expect("the cooperative executor compiles this module"),
-        Driver::Parallel => {
-            temen_run::bytecode_cap_run_parallel(&root, 0, &args, &mut fuel, &mut host)
-                .expect("the parallel driver compiles this module")
-        }
-    }
+    let waiter = parse(WAITER);
+    let notifier = parse(NOTIFIER);
+    let (r_eng, w_eng, n_eng) = if cranelift {
+        (
+            compile_cranelift(&root).expect("compile root cranelift"),
+            compile_cranelift(&waiter).expect("compile waiter cranelift"),
+            compile_cranelift(&notifier).expect("compile notifier cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(&root).expect("compile root bytecode"),
+            compile_bytecode(&waiter).expect("compile waiter bytecode"),
+            compile_bytecode(&notifier).expect("compile notifier bytecode"),
+        )
+    };
+    let args: [i64; 4] = std::array::from_fn(|i| handles::pack(i as u32, 1) as i32 as i64);
+    let cfg = RunConfig {
+        mode,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "waiter".into(),
+                kind: GrantKind::Module(w_eng),
+            },
+            InitialGrant {
+                name: "notifier".into(),
+                kind: GrantKind::Module(n_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    run(r_eng, 0, &args, cfg).exit
 }
 
 fn on_every_driver(root_src: &str, want: i64, what: &str) {
-    for d in [Driver::Oracle, Driver::Cooperative, Driver::Parallel] {
+    let expected = ContextExit::Returned(vec![want]);
+    assert_eq!(
+        run_on(root_src, false, RunMode::Cooperative),
+        expected,
+        "{what} on Bytecode Cooperative"
+    );
+    assert_eq!(
+        run_on(root_src, false, RunMode::Parallel),
+        expected,
+        "{what} on Bytecode Parallel"
+    );
+    if temen_jit::fiber_supported() {
         assert_eq!(
-            run(d, root_src),
-            Ok(vec![Value::I64(want)]),
-            "{what} on {d:?}"
+            run_on(root_src, true, RunMode::Parallel),
+            expected,
+            "{what} on Cranelift"
         );
     }
 }

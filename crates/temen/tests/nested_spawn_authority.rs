@@ -4,19 +4,21 @@
 //! joins it, each through a spawn record. In the refusal cases the middle child names one handle it was
 //! never granted but the root holds: another module, a cap it re-grants by name, or a `Budget`.
 //! Invariant #3 (authority moves only down the grant graph) says each such spawn fails closed, and #9
-//! says every driver fails it exactly as the tree-walk oracle does. The control passes only handles
-//! the middle child holds, so the spawn machinery itself is known to work.
+//! says every driver fails it identically. The control passes only handles the middle child holds, so
+//! the spawn machinery itself is known to work.
 #![cfg(unix)]
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, StreamRole, Trap, Value};
-use temen_ir::{Module, SpawnRec};
+use temen_ir::{cap_id, handles, Module, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as run_runtime, Engine, GrantKind, InitialGrant,
+    RunConfig, RunMode, StdPowerbox, STD_HANDLE_STDERR, STD_HANDLE_STDOUT,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
-
-const WIN: usize = 128 << 10;
 
 /// The grandchild: a 64 KiB window whose entry returns a fixed value — reaching it means the spawn
 /// was admitted.
@@ -144,86 +146,144 @@ struct Unheld {
     budget: i32,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Driver {
+    Cooperative,
+    Parallel,
+    Cranelift,
+}
+
+fn compile_for(driver: Driver, m: &Module) -> Engine {
+    match driver {
+        Driver::Cooperative | Driver::Parallel => compile_bytecode(m).expect("compile bytecode"),
+        Driver::Cranelift => compile_cranelift(m).expect("compile cranelift"),
+    }
+}
+
 /// The root's powerbox, laid out slot for slot against the middle child's. A detached child holds its
 /// `Instantiator` and `AddressSpace` first, then its own `budget`, then its grants — here `mod`. The
 /// root holds a padding stream opposite the `AddressSpace`, a budget opposite the middle's own, and
 /// the **same** module opposite `mod`, so each of the middle's own handles names a cap of the same
 /// kind in either table: on a driver that looks in the root's table, an unheld handle is then reached
 /// rather than masked by an earlier lookup failing first. Everything after is the root's alone.
-fn powerbox(spawn: impl Fn(Unheld) -> Spawn) -> (Host, [Value; 4]) {
-    let grand = parse(GRAND);
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    host.grant_stream(StreamRole::Err);
-    let budget = host.grant_budget(-1, 1 << 20, -1);
-    let grand_h = host.grant_module(&grand);
+fn run(driver: Driver, spawn: impl Fn(Unheld) -> Spawn) -> ContextExit {
+    let root_m = parse(&root());
+    let grand_m = parse(GRAND);
     let unheld = Unheld {
-        stdout: host.grant_stream(StreamRole::Out),
-        module: host.grant_module(&grand),
-        budget: host.grant_budget(-1, 1 << 20, -1),
+        stdout: handles::pack(4, 1) as i32,
+        module: handles::pack(5, 1) as i32,
+        budget: handles::pack(6, 1) as i32,
     };
-    let mid = host.grant_module(&parse(&middle(spawn(unheld))));
-    (
-        host,
-        [
-            Value::I32(inst),
-            Value::I32(mid),
-            Value::I32(grand_h),
-            Value::I32(budget),
+    let mid_m = parse(&middle(spawn(unheld)));
+
+    let root_eng = compile_for(driver, &root_m);
+    let grand_eng = compile_for(driver, &grand_m);
+    let mid_eng = compile_for(driver, &mid_m);
+
+    let mode = match driver {
+        Driver::Cooperative => RunMode::Cooperative,
+        Driver::Parallel | Driver::Cranelift => RunMode::Parallel,
+    };
+    let budget_lim = Limits {
+        mem: 1 << 20,
+        ..Limits::default()
+    };
+    let cfg = RunConfig {
+        mode,
+        caps: StdPowerbox::new(Vec::new()),
+        initial_grants: vec![
+            // Slot 0: instantiator
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            // Slot 1: padding stream opposite child's AddressSpace
+            InitialGrant {
+                name: "stderr".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDERR,
+                },
+            },
+            // Slot 2: budget opposite middle child's own budget
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(budget_lim),
+            },
+            // Slot 3: grand module opposite middle child's `mod`
+            InitialGrant {
+                name: "grand".into(),
+                kind: GrantKind::Module(grand_eng.clone()),
+            },
+            // Slot 4: unheld stdout
+            InitialGrant {
+                name: "unheld_stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            },
+            // Slot 5: unheld module
+            InitialGrant {
+                name: "unheld_mod".into(),
+                kind: GrantKind::Module(grand_eng),
+            },
+            // Slot 6: unheld budget
+            InitialGrant {
+                name: "unheld_budget".into(),
+                kind: GrantKind::BudgetLimits(budget_lim),
+            },
+            // Slot 7: middle module
+            InitialGrant {
+                name: "mid".into(),
+                kind: GrantKind::Module(mid_eng),
+            },
         ],
-    )
+        ..RunConfig::default()
+    };
+    let args = [
+        handles::pack(0, 1) as i32 as i64,
+        handles::pack(7, 1) as i32 as i64,
+        handles::pack(3, 1) as i32 as i64,
+        handles::pack(2, 1) as i32 as i64,
+    ];
+    run_runtime(root_eng, 0, &args, cfg).exit
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Driver {
-    Oracle,
-    Cooperative,
-    Parallel,
-}
-
-fn run(driver: Driver, spawn: impl Fn(Unheld) -> Spawn) -> Result<Vec<Value>, Trap> {
-    let root = parse(&root());
-    let (mut host, args) = powerbox(spawn);
-    let mut fuel = 50_000_000u64;
-    match driver {
-        Driver::Oracle => {
-            let init = vec![0u8; WIN];
-            run_capture_reserved_with_host(&root, 0, &args, &mut fuel, &init, 0, &mut host).0
-        }
-        Driver::Cooperative => temen_run::bytecode_cap_run(&root, 0, &args, &mut fuel, &mut host)
-            .expect("the cooperative executor compiles this module"),
-        Driver::Parallel => {
-            temen_run::bytecode_cap_run_parallel(&root, 0, &args, &mut fuel, &mut host)
-                .expect("the parallel driver compiles this module")
-        }
+fn drivers() -> Vec<Driver> {
+    let mut ds = vec![Driver::Cooperative, Driver::Parallel];
+    if temen_jit::fiber_supported() {
+        ds.push(Driver::Cranelift);
     }
+    ds
 }
 
-/// The oracle refuses the spawn, so the middle child ends in a trap, which the root's join answers;
-/// every other driver must give the oracle's answer.
+/// Every driver refuses the spawn identically, so the middle child ends in a trap which the root's
+/// join answers with a non-zero status.
 fn refused_everywhere(spawn: impl Fn(Unheld) -> Spawn + Copy) {
-    let want = run(Driver::Oracle, spawn);
+    let want = run(Driver::Cooperative, spawn);
     assert!(
-        matches!(&want, Ok(v) if v.first() != Some(&Value::I64(0))),
-        "the oracle refuses the spawn, got {want:?}"
+        matches!(&want, ContextExit::Returned(v) if v.first().copied() != Some(0)),
+        "the middle child's spawn must be refused, got {want:?}"
     );
-    let wrong: Vec<_> = [Driver::Cooperative, Driver::Parallel]
+    let wrong: Vec<_> = drivers()
         .into_iter()
+        .skip(1)
         .map(|d| (d, run(d, spawn)))
         .filter(|(_, got)| *got != want)
         .collect();
     assert!(
         wrong.is_empty(),
-        "resolved the middle child's handle in the root's powerbox (oracle: {want:?}): {wrong:?}",
+        "resolved the middle child's handle in the root's powerbox (cooperative: {want:?}): {wrong:?}",
     );
 }
 
 #[test]
 fn control_a_middle_child_spawns_with_its_own_handles() {
-    for d in [Driver::Oracle, Driver::Cooperative, Driver::Parallel] {
+    for d in drivers() {
         assert_eq!(
             run(d, |_| Spawn::Own),
-            Ok(vec![Value::I64(0), Value::I64(4242)]),
+            ContextExit::Returned(vec![0, 4242]),
             "{d:?}"
         );
     }

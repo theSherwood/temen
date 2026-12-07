@@ -7,21 +7,22 @@
 //!
 //! The binary exports each applet by name, and the host grants each one's child image (#2219) under
 //! that name, so the shell looks a command up by name and spawns what it finds. BusyBox-multicall
-//! shape (a detached spawn record spawn with one named grant, + `join`), differential interp==JIT.
-//!
-//! Gated `#![cfg(unix)]` like the other JIT differential suites (temen-jit's guard page is unix-only).
+//! shape (a detached spawn record spawn with one named grant, + `join`), differential across
+//! Cooperative Bytecode, Parallel Bytecode, and Cranelift.
 #![cfg(unix)]
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, StreamRole, Trap, Value};
-use temen_ir::{module_args_base, Module, SpawnRec};
-use temen_jit::JitOutcome;
+use temen_ir::{cap_id, child_image_at, handles, module_args_base, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+    StdPowerbox, STD_HANDLE_STDOUT,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-const WIN: usize = 128 << 10;
 /// Where the parent stores the applet's argv before the spawn, in its own window.
 const TOKEN_AT: u64 = 16700;
 
@@ -99,75 +100,84 @@ block 0 (vci: i64) {{
     )
 }
 
-/// The module, and a host for it with the parent's three args: an `Instantiator`, the `stdout` it
-/// grants the applet, and the `Budget` that pays for the applet's window. The host grants each
-/// applet the binary exports by its name.
-fn setup(applet: &str, token: &[u8; 3]) -> (Module, Host, [i32; 3]) {
+#[derive(Clone, Copy, Debug)]
+enum Flavor {
+    BytecodeCoop,
+    BytecodePar,
+    Cranelift,
+}
+
+fn run_applet(flavor: Flavor, applet: &str, token: &[u8; 3]) -> (ContextExit, Vec<u8>) {
     let m = parse_module(&src(applet, token)).expect("parse");
     verify_module(&m).expect("verify");
-    let mut host = Host::new();
-    let ih = host.grant_instantiator();
-    let oh = host.grant_stream(StreamRole::Out);
-    let bh = host.grant_budget(-1, 1 << 20, -1);
+    let compile = |mod_: &temen_ir::Module| match flavor {
+        Flavor::BytecodeCoop | Flavor::BytecodePar => {
+            compile_bytecode(mod_).expect("compile bytecode")
+        }
+        Flavor::Cranelift => compile_cranelift(mod_).expect("compile cranelift"),
+    };
+    let pb = StdPowerbox::new(Vec::new());
+    let mut grants = vec![
+        InitialGrant {
+            name: "inst".into(),
+            kind: GrantKind::Instantiator,
+        },
+        InitialGrant {
+            name: "stdout".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDOUT,
+            },
+        },
+        InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                mem: 1 << 20,
+                ..Limits::default()
+            }),
+        },
+    ];
     for e in &m.exports {
-        let h = host.grant_module(&temen_ir::child_image_at(&m, e.func).expect("applet image"));
-        host.register_cap_name(&e.name, h);
+        let img = child_image_at(&m, e.func).expect("applet image");
+        grants.push(InitialGrant {
+            name: e.name.clone(),
+            kind: GrantKind::Module(compile(&img)),
+        });
     }
-    (m, host, [ih, oh, bh])
-}
-
-fn run_interp(applet: &str, token: &[u8; 3]) -> (Result<Vec<Value>, Trap>, Vec<u8>) {
-    let (m, mut host, args) = setup(applet, token);
-    let mut fuel = 5_000_000u64;
-    let (res, _snap) = run_capture_reserved_with_host(
-        &m,
-        0,
-        &args.map(Value::I32),
-        &mut fuel,
-        &[0u8; WIN],
-        0,
-        &mut host,
-    );
-    (res, host.stdout_bytes())
-}
-
-fn run_jit(applet: &str, token: &[u8; 3]) -> (JitOutcome, Vec<u8>) {
-    let (m, mut host, args) = setup(applet, token);
-    let (jo, _) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &args.map(i64::from),
-        &MemLayout::image(vec![0u8; WIN]),
-        0,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit");
-    (jo, host.stdout_bytes())
+    let cfg = RunConfig {
+        mode: match flavor {
+            Flavor::BytecodeCoop => RunMode::Cooperative,
+            Flavor::BytecodePar | Flavor::Cranelift => RunMode::Parallel,
+        },
+        caps: pb.clone(),
+        initial_grants: grants,
+        ..RunConfig::default()
+    };
+    let args = [0u32, 1, 2].map(|s| handles::pack(s, 1) as i32 as i64);
+    let out = run(compile(&m), 0, &args, cfg);
+    (out.exit, pb.stdout())
 }
 
 /// Spawning each applet yields its own `(status, stdout)`: `true`→(0,""), `false`→(1,""),
-/// `echo`→(3,"hey"). Both backends agree — the shell's dispatch can thread any command's exit code
+/// `echo`→(3,"hey"). Every engine agrees — the shell's dispatch can thread any command's exit code
 /// into `$?` and see its output on the inherited stream.
 #[test]
 fn dispatch_selects_applet_and_threads_its_status() {
-    // (applet, expected status, expected stdout)
     let cases: &[(&str, i64, &[u8])] = &[("true", 0, b""), ("false", 1, b""), ("echo", 3, b"hey")];
-    for &(applet, status, out) in cases {
+    let mut flavors = vec![Flavor::BytecodeCoop, Flavor::BytecodePar];
+    if temen_jit::fiber_supported() {
+        flavors.push(Flavor::Cranelift);
+    }
+    for &(applet, status, want_out) in cases {
         let token = b"hey";
-        let (ir, iout) = run_interp(applet, token);
-        let (jo, jout) = run_jit(applet, token);
-        assert_eq!(
-            ir.expect("interp run ok"),
-            vec![Value::I64(status)],
-            "interp: applet {applet} status"
-        );
-        assert_eq!(iout, out, "interp: applet {applet} stdout");
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[status]),
-            "jit: applet {applet} status must be {status}, got {jo:?}"
-        );
-        assert_eq!(jout, iout, "jit: applet {applet} stdout must match interp");
+        for &flavor in &flavors {
+            let (exit, got_out) = run_applet(flavor, applet, token);
+            assert_eq!(
+                exit,
+                ContextExit::Returned(vec![status]),
+                "{flavor:?}: applet {applet} status"
+            );
+            assert_eq!(got_out, want_out, "{flavor:?}: applet {applet} stdout");
+        }
     }
 }

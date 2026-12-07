@@ -10,12 +10,17 @@
     all(windows, target_arch = "x86_64")
 ))]
 
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use temen_durable::{init_durable_window, transform_module};
-use temen_interp::{host_page_size, Host, MemLayout, Value};
 use temen_ir::durable_abi::ShadowArena;
 use temen_ir::errno::EINVAL;
-use temen_jit::JitOutcome;
+use temen_ir::handles;
+use temen_kernel::{ContextExit, DomainControl};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, host_page_size, run, GrantKind, InitialGrant, RunConfig,
+    RunMode,
+};
 
 /// The arena the guests here declare: page-aligned on every host page size, past a gap above the
 /// NULL guard.
@@ -74,44 +79,41 @@ fn page_ops(arena: bool) -> temen_ir::Module {
     m
 }
 
-/// `m`'s entry on the tree-walker, the bytecode engine and the Cranelift JIT, given its
-/// `AddressSpace`: what it returned on each.
-fn on_every_engine(m: &temen_ir::Module) -> [Option<i64>; 3] {
-    let one = |r: Result<Vec<Value>, temen_interp::Trap>| match r.as_deref() {
-        Ok([Value::I64(x)]) => *x,
-        other => panic!("the guest ended {other:?}"),
-    };
-    let fresh = || {
-        let mut host = Host::new();
-        let space = host.grant_memory();
-        (host, space)
-    };
-    let (mut h, space) = fresh();
-    let mut fuel = u64::MAX / 2;
-    let tree_walker = one(temen_interp::run_with_host(
-        m,
-        0,
-        &[Value::I32(space)],
-        &mut fuel,
-        &mut h,
-    ));
-    let (mut h, space) = fresh();
-    let mut fuel = u64::MAX / 2;
-    let bytecode = temen_run::bytecode_cap_run(m, 0, &[Value::I32(space)], &mut fuel, &mut h)
-        .map(one)
-        .expect("the bytecode engine runs it");
-    let (mut h, space) = fresh();
-    let window = MemLayout::image(vec![0; 1 << 19]);
-    let reserved = temen_ir::DEFAULT_RESERVED_LOG2;
-    let jit =
-        match temen_run::jit_cap_run(m, 0, &[space as i64], &window, reserved, 0, &mut h, None)
-            .map(|(outcome, _)| outcome)
-        {
-            Ok(JitOutcome::Returned(v)) => Some(v[0]),
-            Err(temen_jit::JitError::Unsupported(_)) => None,
-            other => panic!("the JIT run ended {other:?}"),
+/// `m`'s entry on Cooperative Bytecode, Parallel Bytecode, and Cranelift, given its `AddressSpace`.
+fn on_every_engine(m: &temen_ir::Module) -> [(&'static str, i64); 3] {
+    let space = handles::pack(0, 1) as i32 as i64;
+    let run_one = |eng, mode| {
+        let cfg = RunConfig {
+            mode,
+            reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+            initial_grants: vec![InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
         };
-    [Some(tree_walker), Some(bytecode), jit]
+        match run(eng, 0, &[space], cfg).exit {
+            ContextExit::Returned(v) => v[0],
+            other => panic!("the guest ended {other:?}"),
+        }
+    };
+    [
+        (
+            "bytecode-coop",
+            run_one(compile_bytecode(m).expect("bytecode"), RunMode::Cooperative),
+        ),
+        (
+            "bytecode-par",
+            run_one(compile_bytecode(m).expect("bytecode"), RunMode::Parallel),
+        ),
+        (
+            "cranelift",
+            run_one(compile_cranelift(m).expect("cranelift"), RunMode::Parallel),
+        ),
+    ]
 }
 
 /// A module that declares an arena has its arena fenced, the page holding its control words with
@@ -121,13 +123,8 @@ fn on_every_engine(m: &temen_ir::Module) -> [Option<i64>; 3] {
 fn every_engine_refuses_page_ops_over_a_durable_modules_runtime_pages() {
     let fenced = 0b0011_0111;
     for (arena, want) in [(true, fenced), (false, 0)] {
-        for (engine, got) in ["tree-walker", "bytecode", "jit"]
-            .into_iter()
-            .zip(on_every_engine(&page_ops(arena)))
-        {
-            if let Some(got) = got {
-                assert_eq!(got, want, "{engine}, arena declared: {arena}");
-            }
+        for (engine, got) in on_every_engine(&page_ops(arena)) {
+            assert_eq!(got, want, "{engine}, arena declared: {arena}");
         }
     }
 }
@@ -183,38 +180,60 @@ block 1 (va: i64) {{
     m
 }
 
-/// Run `m` durably on the JIT while the embedder requests a freeze from another thread, and return
-/// how it ended: before #2426 the host faulted on the page the guest re-protected, killing this
-/// process with SIGSEGV.
-fn freeze_on_the_jit(m: &temen_ir::Module) -> Option<JitOutcome> {
-    let mut host = Host::new();
-    host.set_durable(true);
-    host.grant_freeze_authority();
-    let space = host.grant_memory();
-    let win = init_durable_window(1 << 19, ARENA);
-    let fc = temen_jit::FreezeController::new();
-    let ctl = {
-        let fc = fc.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            fc.request_freeze();
-        })
-    };
-    let r = temen_run::jit_cap_run(
-        m,
-        0,
-        &[space as i64],
-        &MemLayout::image(win),
-        19,
-        0,
-        &mut host,
-        Some(fc),
-    );
-    ctl.join().expect("controller");
-    match r {
-        Ok((outcome, _)) => Some(outcome),
-        Err(temen_jit::JitError::Unsupported(_)) => None,
-        Err(e) => panic!("the JIT run failed: {e:?}"),
+/// Run `m` durably on Cranelift (and Bytecode) while the embedder requests a freeze from another
+/// thread, and return how it ended: before #2426 the host faulted on the page the guest
+/// re-protected, killing this process with SIGSEGV.
+fn freeze_on_both_engines(m: &temen_ir::Module) {
+    let space = handles::pack(1, 1) as i32 as i64;
+    for (label, eng, mode) in [
+        (
+            "bytecode",
+            compile_bytecode(m).expect("compile bytecode"),
+            RunMode::Cooperative,
+        ),
+        (
+            "cranelift",
+            compile_cranelift(m).expect("compile cranelift"),
+            RunMode::Parallel,
+        ),
+    ] {
+        let win = init_durable_window(1 << 19, ARENA);
+        let (ctl_tx, ctl_rx) = mpsc::channel::<DomainControl>();
+        let ctl_thread = std::thread::spawn(move || {
+            if let Ok(ctl) = ctl_rx.recv_timeout(Duration::from_secs(30)) {
+                std::thread::sleep(Duration::from_millis(100));
+                ctl.request_freeze();
+            }
+        });
+        let cfg = RunConfig {
+            mode,
+            reserved_size_log2: Some(19),
+            init_mem: Some(win),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "freeze".into(),
+                    kind: GrantKind::FreezeAuthority,
+                },
+                InitialGrant {
+                    name: "memory".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+            ],
+            on_domain_created: Some(Arc::new(move |_, ctl| {
+                let _ = ctl_tx.send(ctl);
+            })),
+            ..RunConfig::default()
+        };
+        let out = run(eng, 0, &[space], cfg);
+        ctl_thread.join().expect("controller");
+        assert!(
+            matches!(out.exit, ContextExit::Returned(_)),
+            "{label}: expected clean freeze/return, got {:?}",
+            out.exit
+        );
     }
 }
 
@@ -224,20 +243,12 @@ fn freeze_on_the_jit(m: &temen_ir::Module) -> Option<JitOutcome> {
 fn a_freeze_rings_the_freeze_word_of_a_guest_that_tried_to_protect_it() {
     let page = host_page_size();
     let words = ARENA.freeze_word().expect("the arena's control words") / page * page;
-    let outcome = freeze_on_the_jit(&guest(words, 1));
-    assert!(
-        matches!(outcome, None | Some(JitOutcome::Returned(_))),
-        "{outcome:?}"
-    );
+    freeze_on_both_engines(&guest(words, 1));
 }
 
 /// The freeze flattens the parked fiber into its region: it reaches a guest that tried to make that
 /// region inaccessible.
 #[test]
 fn a_freeze_flattens_a_fiber_whose_region_the_guest_tried_to_close() {
-    let outcome = freeze_on_the_jit(&guest(ARENA.region_base(1), 0));
-    assert!(
-        matches!(outcome, None | Some(JitOutcome::Returned(_))),
-        "{outcome:?}"
-    );
+    freeze_on_both_engines(&guest(ARENA.region_base(1), 0));
 }

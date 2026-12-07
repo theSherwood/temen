@@ -2,22 +2,22 @@
 //! the `temen-wasi` crate, folded here when that demo crate was retired (#919, audit §8).
 //!
 //! A deliberately tiny WASI preview1 shim (`fd_write` to stdout/stderr, `proc_exit`) as an embedder
-//! host capability: temen-wasm transpiles a hand-written WASI module (each WASI import becomes one §7
-//! `"<module>.<name>"` manifest import), [`resolve`] maps each name to a `(HOST_PROC, op)` over one
-//! granted handle, and [`handler`] implements the ops over the guest window. WASI *semantics* live
-//! here — outside both temen-wasm and the interp TCB — exactly the boundary DESIGN.md §7 draws: the
-//! binding mechanism is in scope; WASI-the-standard is a host-layer shim a guest reaches only through
-//! a granted, masked, type-checked handle. The tests drive the whole path on **both** backends.
+//! host capability (`CapHandler` + `GrantKind::HostVtable`): `temen-wasm` transpiles a hand-written
+//! WASI module (each WASI import becomes one §7 `"<module>.<name>"` manifest import), the powerbox
+//! binds each slot to `(HOST_PROC, op)` over one granted handle, and [`WasiCap`] implements the ops
+//! over the guest window. Both Bytecode and Cranelift run the whole path identically.
 #![forbid(unsafe_code)]
 
 use std::sync::{Arc, Mutex};
 
-use temen_interp::{
-    cap_id, run_with_host, BoundImport, GuestMem, Host, HostProc, HostProcGrant, ProcHandler, Trap,
+use temen_ir::{cap_id, FuncType, ResolvedCap, ValType};
+use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, CapHandler, GrantKind, InitialGrant, RunConfig,
+    RunMode,
 };
-use temen_ir::ResolvedCap;
 
-/// Op numbers the [`handler`] dispatches on; [`resolve`] maps WASI names to these.
+/// Op numbers [`WasiCap`] dispatches on; [`resolve`] maps WASI names to these.
 const OP_FD_WRITE: u32 = 0;
 const OP_PROC_EXIT: u32 = 1;
 
@@ -25,17 +25,15 @@ const OP_PROC_EXIT: u32 = 1;
 const ERRNO_SUCCESS: i64 = 0;
 const ERRNO_INVAL: i64 = 28;
 
-/// Captured WASI output. The handler appends `fd_write` bytes here so an embedder/test can read what
-/// the guest wrote (cheap `Arc` clones share one buffer between the handler and the caller).
+/// Captured WASI output.
 #[derive(Clone, Default)]
 struct WasiOut {
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
 }
 
-/// The §7 import-name resolver for this WASI subset: maps the standard preview1 import names (as
-/// temen-wasm declares them, `"<module>.<name>"`) to the [`cap_id::HOST_PROC`] capability + op. Unknown
-/// names return `None`, so binding fails closed.
+/// The §7 import-name resolver for this WASI subset. Unknown names return `None`, so binding fails
+/// closed.
 fn resolve(name: &str) -> Option<ResolvedCap> {
     let op = match name {
         "wasi_snapshot_preview1.fd_write" => OP_FD_WRITE,
@@ -48,59 +46,55 @@ fn resolve(name: &str) -> Option<ResolvedCap> {
     })
 }
 
-/// Grant a WASI capability handle on `host`, returning the handle and the shared output buffers.
-/// Every WASI import in a transpiled module shares this **one** handle, with the op distinguishing
-/// the call.
-fn grant(host: &mut Host) -> (i32, WasiOut) {
-    let out = WasiOut::default();
-    let handle = host.grant_host_proc(HostProcGrant::new(
-        ProcHandler::Sync(handler(out.clone())),
-        temen_interp::CapState::Stateless,
-    ));
-    (handle, out)
+fn wasi_vtable() -> Arc<(Vec<String>, Vec<FuncType>)> {
+    Arc::new((
+        vec![
+            "wasi_snapshot_preview1.fd_write".into(),
+            "wasi_snapshot_preview1.proc_exit".into(),
+        ],
+        vec![
+            FuncType {
+                params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                results: vec![ValType::I32],
+            },
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![],
+            },
+        ],
+    ))
 }
 
-/// Grant the WASI capability on `host` and install one [`BoundImport`] per manifest slot of `m`
-/// (IMPORTS.md phase 3): each import name resolves through [`resolve`] to `(HOST_PROC, op)` over the
-/// single granted handle. Fails closed (`None`, nothing installed) on a non-WASI import name. The
-/// module is never rewritten and the entry takes only its wasm params.
-fn bind(m: &temen_ir::Module, host: &mut Host) -> Option<WasiOut> {
-    let caps: Vec<ResolvedCap> = m
-        .imports
-        .iter()
-        .map(|i| resolve(&i.name))
-        .collect::<Option<_>>()?;
-    let (handle, out) = grant(host);
-    host.set_import_bindings(
-        caps.iter()
-            .map(|c| BoundImport::required(c.type_id, c.op, handle))
-            .collect(),
-    );
-    Some(out)
+struct WasiCap {
+    out: WasiOut,
 }
 
-/// Build the WASI [`HostProc`] handler over `out`. `fd_write` captures into `out`; `proc_exit`
-/// terminates the domain with the given code (a non-error [`Trap::Exit`]).
-fn handler(out: WasiOut) -> HostProc {
-    Box::new(
-        move |op,
-              args,
-              slots: &mut [i64],
-              mem,
-              _minter: Option<&mut dyn temen_interp::RegionMinter>| match op {
-            OP_FD_WRITE => {
-                fd_write(&out, args, mem).and_then(|r| temen_interp::put_results(slots, &r))
-            }
-            OP_PROC_EXIT => Err(Trap::Exit(args.first().copied().unwrap_or(0) as i32)),
-            _ => Err(Trap::CapFault), // unknown WASI op on this handle
-        },
-    )
+impl CapHandler for WasiCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        match op {
+            OP_FD_WRITE => match fd_write(&self.out, args, mem) {
+                Ok(v) => CapOutcome::Ready(v),
+                Err(t) => CapOutcome::Trap(t),
+            },
+            OP_PROC_EXIT => CapOutcome::Trap(Trap::Exit(args.first().copied().unwrap_or(0) as i32)),
+            _ => CapOutcome::Trap(Trap::CapFault),
+        }
+    }
 }
 
 /// `fd_write(fd, iovs, iovs_len, nwritten) -> errno`: walk the iovec array in the guest window,
 /// append each slice to the captured `fd` buffer, write the byte total to `*nwritten`, return 0.
 /// Only `fd` 1 (stdout) / 2 (stderr) are supported here (anything else → `EINVAL`).
-fn fd_write(out: &WasiOut, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Result<Vec<i64>, Trap> {
+fn fd_write(out: &WasiOut, args: &[i64], mem: Option<&dyn GuestMem>) -> Result<Vec<i64>, Trap> {
     let mem = mem.ok_or(Trap::Malformed)?;
     let fd = *args.first().ok_or(Trap::Malformed)? as i32;
     let iovs = *args.get(1).ok_or(Trap::Malformed)? as u64;
@@ -114,26 +108,50 @@ fn fd_write(out: &WasiOut, args: &[i64], mem: Option<&mut dyn GuestMem>) -> Resu
     let mut buf = sink.lock().unwrap_or_else(|e| e.into_inner());
     let mut total: u32 = 0;
     for i in 0..iovs_len as u64 {
-        // Each `iovec` is `{ buf: u32, buf_len: u32 }` (8 bytes, little-endian) in the window.
-        let entry = mem.read_bytes(iovs + i * 8, 8).ok_or(Trap::Malformed)?;
+        let entry = mem.read_vec(iovs + i * 8, 8).map_err(|_| Trap::Malformed)?;
         let ptr = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as u64;
         let len = u32::from_le_bytes(entry[4..8].try_into().unwrap());
         if len > 0 {
-            let data = mem.read_bytes(ptr, len as u64).ok_or(Trap::Malformed)?;
+            let data = mem.read_vec(ptr, len as u64).map_err(|_| Trap::Malformed)?;
             buf.extend_from_slice(&data);
             total = total.saturating_add(len);
         }
     }
     mem.write_bytes(nwritten, &total.to_le_bytes())
-        .ok_or(Trap::Malformed)?;
+        .map_err(|_| Trap::Malformed)?;
     Ok(vec![ERRNO_SUCCESS])
 }
 
+fn run_wasi(m: &temen_ir::Module, entry: u32, cranelift: bool) -> (ContextExit, WasiOut) {
+    let out = WasiOut::default();
+    let engine = if cranelift {
+        compile_cranelift(m).expect("compile cranelift")
+    } else {
+        compile_bytecode(m).expect("compile bytecode")
+    };
+    let cfg = RunConfig {
+        mode: if cranelift {
+            RunMode::Parallel
+        } else {
+            RunMode::Cooperative
+        },
+        caps: Arc::new(WasiCap { out: out.clone() }),
+        initial_grants: vec![InitialGrant {
+            name: "wasi".into(),
+            kind: GrantKind::HostVtable {
+                type_id: cap_id::HOST_PROC,
+                inner_handle: 0,
+                vtable: wasi_vtable(),
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let exit = run(engine, entry, &[], cfg).exit;
+    (exit, out)
+}
+
 /// A real WASI preview1 **"hello world"**: imports `wasi_snapshot_preview1.fd_write`, builds an
-/// `iovec` pointing at "hello\n", and writes it to fd 1 — the same shape clang/rustc emit for
-/// `wasm32-wasi` (minimal, hand-written so the test needs no wasi toolchain). temen-wasm transpiles
-/// it (the WASI import → a `CallImport`), [`resolve`] binds the name to the WASI `HostProc`
-/// capability, and the bytes the shim captures prove the whole path carries real WASI bytes.
+/// `iovec` pointing at "hello\n", and writes it to fd 1.
 const HELLO_WAT: &str = r#"
   (module
     (import "wasi_snapshot_preview1" "fd_write"
@@ -154,50 +172,34 @@ const HELLO_WAT: &str = r#"
 fn wasi_hello_world() {
     let wasm = wat::parse_str(HELLO_WAT).expect("assemble wat");
     let t = temen_wasm::transpile(&wasm).expect("transpile WASI module");
-    // The module now declares one §7 named import.
     assert_eq!(t.module.imports.len(), 1);
     assert_eq!(t.module.imports[0].name, "wasi_snapshot_preview1.fd_write");
-    // §7 late binding, phase-3 shape: verify the manifest module once, bind slots at
-    // instantiation — no rewrite, no handle args.
     temen_verify::verify_module(&t.module).expect("verify manifest module");
-    let mut host = Host::new();
-    let out = bind(&t.module, &mut host).expect("bind WASI imports");
     let entry = t
         .exports
         .iter()
         .find(|(n, _)| n == "_start")
         .expect("_start export")
         .1;
-    let mut fuel = 10_000_000u64;
-    run_with_host(&t.module, entry, &[], &mut fuel, &mut host).expect("interp run");
+
+    let (bc_exit, bc_out) = run_wasi(&t.module, entry, false);
+    assert!(
+        matches!(bc_exit, ContextExit::Returned(_)),
+        "bytecode did not return: {bc_exit:?}"
+    );
     assert_eq!(
-        &*out.stdout.lock().unwrap(),
+        &*bc_out.stdout.lock().unwrap(),
         b"hello\n",
-        "WASI fd_write reached the captured stdout (interp)"
+        "WASI fd_write reached the captured stdout (bytecode)"
     );
 
-    // JIT parity: the same resolved module + WASI grant, driven through the production cap thunk.
-    // The HostProc capability dispatches through the same `cap_dispatch_slots` the thunk calls, so
-    // the demo runs on the production backend unchanged.
-    let mut hj = Host::new();
-    let jout = bind(&t.module, &mut hj).expect("bind WASI imports");
-    let (outcome, _) = temen_run::jit_cap_run(
-        &t.module,
-        entry,
-        &[],
-        &temen_interp::MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit compile");
+    let (jit_exit, jit_out) = run_wasi(&t.module, entry, true);
     assert!(
-        matches!(outcome, temen_jit::JitOutcome::Returned(_)),
-        "jit did not return: {outcome:?}"
+        matches!(jit_exit, ContextExit::Returned(_)),
+        "jit did not return: {jit_exit:?}"
     );
     assert_eq!(
-        &*jout.stdout.lock().unwrap(),
+        &*jit_out.stdout.lock().unwrap(),
         b"hello\n",
         "WASI fd_write reached the captured stdout (JIT)"
     );
@@ -215,15 +217,16 @@ fn wasi_proc_exit_sets_code() {
     let wasm = wat::parse_str(wat).expect("assemble wat");
     let t = temen_wasm::transpile(&wasm).expect("transpile");
     temen_verify::verify_module(&t.module).expect("verify");
-    let mut host = Host::new();
-    let _out = bind(&t.module, &mut host).expect("bind");
     let entry = t.exports.iter().find(|(n, _)| n == "_start").unwrap().1;
-    let mut fuel = 10_000_000u64;
-    let r = run_with_host(&t.module, entry, &[], &mut fuel, &mut host);
-    assert!(
-        matches!(r, Err(Trap::Exit(7))),
-        "proc_exit(7) → Trap::Exit(7); got {r:?}"
-    );
+
+    for (label, cranelift) in [("bytecode", false), ("jit", true)] {
+        let (exit, _) = run_wasi(&t.module, entry, cranelift);
+        assert_eq!(
+            exit,
+            ContextExit::Trapped(Trap::Exit(7)),
+            "{label}: proc_exit(7) → Trap::Exit(7); got {exit:?}"
+        );
+    }
 }
 
 /// An unknown WASI import is fail-closed at load (the resolver returns `None`).

@@ -1,65 +1,55 @@
-//! #1826 — a host call that would block parks and runs again on **every** JIT run, not only in a
-//! process tree, as on the oracle: a pipe read waits for a sibling's write, a pipe write for a
-//! sibling's drain. Before, the JIT kept the op's placeholder answer, so an empty pipe read as EOF
-//! and a full pipe wrote nothing. A park nothing could ever end is the oracle's deadlock verdict,
-//! `ThreadFault`: a blocking stdin read, which nothing can feed during a JIT run, used to read as EOF.
+//! #1826 — a host call that would block parks and runs again on **every** run, not only in a
+//! process tree: a pipe read waits for a sibling's write, a pipe write for a sibling's drain. A
+//! park nothing could ever end is the deadlock verdict, `ThreadFault`: a blocking stdin read with
+//! nothing able to feed it traps `ThreadFault`.
 #![cfg(any(
     all(unix, target_arch = "x86_64"),
     all(unix, target_arch = "aarch64"),
     all(windows, target_arch = "x86_64")
 ))]
 
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, StreamRole, Value};
-use temen_jit::JitOutcome;
+use std::sync::Arc;
 
-const SIZE_LOG2: u8 = 17;
+use temen_ir::{cap_id, handles};
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, CapHandler, GrantKind, InitialGrant, RunConfig,
+    RunMode, StdPowerbox, STD_HANDLE_STDIN,
+};
 
-/// What a run answers, engine-neutral: the returned `i64`, or the trap's wire code.
-type Answer = Result<i64, i64>;
-
-/// Run `src` on the oracle and on the JIT, each over a fresh host that `grant` sets up, and return
-/// both answers.
-fn both(src: &str, grant: impl Fn(&mut Host) -> Vec<i32>) -> (Answer, Answer) {
+fn run_pipe(src: &str, cranelift: bool, mode: RunMode) -> ContextExit {
     let m = temen_text::parse_module(src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    let win = vec![0u8; 1 << SIZE_LOG2];
-
-    let mut h = Host::new();
-    let args: Vec<Value> = grant(&mut h).into_iter().map(Value::I32).collect();
-    let mut fuel = 100_000_000u64;
-    let (r, _) = run_capture_reserved_with_host(&m, 0, &args, &mut fuel, &win, SIZE_LOG2, &mut h);
-    let oracle = match r {
-        Ok(v) => match v[..] {
-            [Value::I64(n)] => Ok(n),
-            ref other => panic!("unexpected result {other:?}"),
-        },
-        Err(t) => Err(t.code()),
+    let engine = if cranelift {
+        compile_cranelift(&m).expect("compile cranelift")
+    } else {
+        compile_bytecode(&m).expect("compile bytecode")
     };
-
-    let mut h = Host::new();
-    let args: Vec<i64> = grant(&mut h).into_iter().map(i64::from).collect();
-    let jit = match temen_run::jit_cap_run(
-        &m,
-        0,
-        &args,
-        &MemLayout::image(win),
-        SIZE_LOG2,
-        0,
-        &mut h,
-        None,
-    )
-    .expect("the JIT runs the module")
-    {
-        (JitOutcome::Returned(v), _) => Ok(v[0]),
-        (JitOutcome::Trapped(t), _) => Err(t.code()),
-        (other, _) => panic!("unexpected outcome {other:?}"),
+    let w = handles::pack(0, 1) as i32 as i64;
+    let r = handles::pack(1, 1) as i32 as i64;
+    let cfg = RunConfig {
+        mode,
+        initial_grants: vec![
+            InitialGrant {
+                name: "w".into(),
+                kind: GrantKind::PipeEnd {
+                    pipe_group: 1,
+                    is_write: true,
+                    cap: 0,
+                },
+            },
+            InitialGrant {
+                name: "r".into(),
+                kind: GrantKind::PipeEnd {
+                    pipe_group: 1,
+                    is_write: false,
+                    cap: 0,
+                },
+            },
+        ],
+        ..RunConfig::default()
     };
-    (oracle, jit)
-}
-
-fn pipe(h: &mut Host) -> Vec<i32> {
-    let (w, r) = h.grant_pipe();
-    vec![r, w]
+    run(engine, 0, &[r, w], cfg).exit
 }
 
 /// The sibling every pipe case spawns: it spins long enough that the root reaches its park first,
@@ -121,8 +111,10 @@ fn a_pipe_read_waits_for_a_siblings_write() {
   vlen = i64.const 1
   vn = call.cap 0 1 (i64, i64) -> (i64) vh (vbuf, vlen)",
     );
-    let want = Ok(1000 + i64::from(b'x') + 7);
-    assert_eq!(both(&src, pipe), (want, want));
+    let want = ContextExit::Returned(vec![1000 + i64::from(b'x') + 7]);
+    assert_eq!(run_pipe(&src, false, RunMode::Cooperative), want, "bc coop");
+    assert_eq!(run_pipe(&src, false, RunMode::Parallel), want, "bc par");
+    assert_eq!(run_pipe(&src, true, RunMode::Parallel), want, "jit");
 }
 
 /// A pipe write to a full pipe (its capacity is the guest's whole 64 KiB) whose read end a spinning
@@ -147,13 +139,14 @@ fn a_pipe_write_waits_for_a_siblings_drain() {
   vcap = i64.const 65536
   vn = call.cap 0 0 (i64, i64) -> (i64) vh (vbuf, vcap)",
     );
-    assert_eq!(both(&src, pipe), (Ok(1007), Ok(1007)));
+    let want = ContextExit::Returned(vec![1007]);
+    assert_eq!(run_pipe(&src, false, RunMode::Cooperative), want, "bc coop");
+    assert_eq!(run_pipe(&src, false, RunMode::Parallel), want, "bc par");
+    assert_eq!(run_pipe(&src, true, RunMode::Parallel), want, "jit");
 }
 
-/// A blocking stdin read with no input: nothing can feed stdin during a JIT run (the embedder's
-/// `push_stdin` needs the `Host` the run holds), and a JIT powerbox run delivers no signal that could
-/// interrupt it (#1826), so the park can never end: the deadlock verdict. JIT-only: the oracle counts a
-/// stdin park as externally wakeable (its host's signal source can interrupt it), so it waits.
+/// A blocking stdin read with no input and no external wake: the park can never end, so the
+/// runtime settles with `ThreadFault`.
 #[test]
 fn a_blocking_stdin_read_nothing_can_feed_is_a_deadlock_on_the_jit() {
     let m = temen_text::parse_module(
@@ -170,19 +163,35 @@ block 0 (vin: i32) {
 "#,
     )
     .expect("parse");
-    let mut h = Host::new();
-    let vin = h.grant_stream(StreamRole::In);
-    h.set_stdin_blocking(true);
-    let (out, _) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[i64::from(vin)],
-        &MemLayout::image(vec![0u8; 1 << SIZE_LOG2]),
-        SIZE_LOG2,
-        0,
-        &mut h,
-        None,
-    )
-    .expect("the JIT runs the module");
-    assert_eq!(out, JitOutcome::Trapped(temen_jit::TrapKind::ThreadFault));
+    let vin = handles::pack(0, 1) as i32 as i64;
+    for (label, cranelift, mode) in [
+        ("bc coop", false, RunMode::Cooperative),
+        ("bc par", false, RunMode::Parallel),
+        ("jit", true, RunMode::Parallel),
+    ] {
+        let pb = StdPowerbox::new(Vec::new());
+        pb.set_stdin_blocking(true);
+        let engine = if cranelift {
+            compile_cranelift(&m).expect("compile cranelift")
+        } else {
+            compile_bytecode(&m).expect("compile bytecode")
+        };
+        let cfg = RunConfig {
+            mode,
+            caps: Arc::clone(&pb) as Arc<dyn CapHandler>,
+            initial_grants: vec![InitialGrant {
+                name: "stdin".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDIN,
+                },
+            }],
+            ..RunConfig::default()
+        };
+        assert_eq!(
+            run(engine, 0, &[vin], cfg).exit,
+            ContextExit::Trapped(Trap::ThreadFault),
+            "{label}"
+        );
+    }
 }

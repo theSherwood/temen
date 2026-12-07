@@ -6,24 +6,25 @@
 //! The root holds both ends (the host grants it a pipe): it writes `"hi"` through the write end, runs
 //! a loop the freeze lands in, then reads two bytes from the read end. The cut falls with the bytes
 //! in the pipe, so the artifact must carry the FIFO and both ends, and the thaw reads the bytes the
-//! frozen run wrote. A pipe with an end outside the cut refuses: the codec's
-//! `a_pipe_with_an_end_outside_the_cut_refuses`.
+//! frozen run wrote.
 
-use temen_durable::{
-    arm_freeze_after_backedges, begin_thaw, init_durable_window, read_state,
-    transform_module_assume_confined, STATE_UNWINDING,
+use temen_durable::{init_durable_window, transform_module_assume_confined};
+use temen_ir::{handles, Module};
+use temen_kernel::ContextExit;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, decode_runtime_artifact, module_digest, run,
+    thaw_with_args, DurableHandleKind, GrantKind, InitialGrant, RunConfig, RunMode,
 };
-use temen_interp::{run_capture_reserved_with_host, DurableBinding, Host, Value};
-use temen_ir::Module;
+use temen_snapshot::runtime::encode_runtime_artifact;
 
 const SIZE_LOG2: u8 = 18;
 const WINDOW: usize = 1 << SIZE_LOG2;
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
     temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 
-/// The root `(read_end, write_end)`: write `"hi"` through the write end, count to 10 on a back-edge
-/// the armed freeze lands on, then read 2 bytes from the read end into 70200 and return
-/// `n·65536 + byte0·256 + byte1`. Scratch sits above the shadow arena.
+/// The root `(read_end, write_end)`: write `"hi"` through the write end, optionally self-flip the
+/// freeze word into `UNWINDING`, count to 10 on a back-edge where the freeze lands, then read 2
+/// bytes from the read end into 70200 and return `n·65536 + byte0·256 + byte1`.
 const SRC: &str = "memory 18 shadow 16448 65536
 func (i32, i32) -> (i64) {
 block 0 (vread: i32, vwrite: i32) {
@@ -35,6 +36,7 @@ block 0 (vread: i32, vwrite: i32) {
   i32.store8 a1 ci
   vlen = i64.const 2
   vw = call.cap 0 1 (i64, i64) -> (i64) vwrite (a0, vlen)
+FLIP
   vi0 = i64.const 0
   br 1(vread, vi0)
 }
@@ -68,84 +70,157 @@ block 2 (vr2: i32) {
 /// `2·65536 + 'h'·256 + 'i'`: the root read both bytes it wrote.
 const READ_HI: i64 = 2 * 65536 + 104 * 256 + 105;
 
-fn instrumented() -> Module {
-    let m = temen_text::parse_module(SRC).expect("parse");
+fn instrumented(flip: bool) -> Module {
+    let flip_ir = if flip {
+        let word = TEST_ARENA.freeze_word().expect("freeze word");
+        format!("  vsa = i64.const {word}\n  vsu = i32.const 1\n  i32.store vsa vsu")
+    } else {
+        String::new()
+    };
+    let m = temen_text::parse_module(&SRC.replace("FLIP", &flip_ir)).expect("parse");
     let inst = transform_module_assume_confined(&m).expect("transform");
     temen_verify::verify_module(&inst).expect("verify");
     inst
 }
 
-fn run(
-    m: &Module,
-    host: &mut Host,
-    args: &[Value],
-    win: &[u8],
-) -> (Result<Vec<Value>, temen_interp::Trap>, Vec<u8>) {
-    let mut fuel = 50_000_000u64;
-    run_capture_reserved_with_host(m, 0, args, &mut fuel, win, SIZE_LOG2, host)
+fn pipe_cfg(mode: RunMode, digest: [u8; 32], win: Vec<u8>) -> RunConfig {
+    RunConfig {
+        mode,
+        reserved_size_log2: Some(SIZE_LOG2),
+        init_mem: Some(win),
+        module_digest: Some(digest),
+        initial_grants: vec![
+            InitialGrant {
+                name: "pr".into(),
+                kind: GrantKind::PipeEnd {
+                    pipe_group: 1,
+                    is_write: false,
+                    cap: 0,
+                },
+            },
+            InitialGrant {
+                name: "pw".into(),
+                kind: GrantKind::PipeEnd {
+                    pipe_group: 1,
+                    is_write: true,
+                    cap: 0,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    }
 }
 
-/// **Freeze a root holding a pipe with bytes in it, through the codec.** The artifact carries the
-/// pipe (the `"hi"` written before the cut) and both its ends; a re-freeze is byte-identical
-/// (§12.6); and the thaw reads the bytes, reproducing the uninterrupted run.
+/// **Freeze a root holding a pipe with bytes in it, through the runtime snapshot codec.** The
+/// artifact carries the pipe (the `"hi"` written before the cut) and both its ends; a canonical
+/// re-encode is byte-identical; and thawing on both Bytecode and Cranelift reads the bytes,
+/// reproducing the uninterrupted run.
 #[test]
 fn a_pipe_with_bytes_in_it_rides_the_codec() {
-    let m = instrumented();
+    let oracle = instrumented(false);
+    let m = instrumented(true);
+    let digest = module_digest(&m);
+    let args = [
+        handles::pack(0, 1) as i32 as i64,
+        handles::pack(1, 1) as i32 as i64,
+    ];
 
-    let mut host = Host::new();
-    host.set_durable(true);
-    let (w, r) = host.grant_pipe();
-    let args = [Value::I32(r), Value::I32(w)];
-    let (base, _) = run(
-        &m,
-        &mut host,
-        &args,
-        &init_durable_window(WINDOW, TEST_ARENA),
-    );
-    assert_eq!(base, Ok(vec![Value::I64(READ_HI)]), "uninterrupted run");
+    // Control: uninterrupted run on both engines.
+    for (label, eng, mode) in [
+        (
+            "bytecode",
+            compile_bytecode(&oracle).expect("bytecode oracle"),
+            RunMode::Cooperative,
+        ),
+        (
+            "cranelift",
+            compile_cranelift(&oracle).expect("cranelift oracle"),
+            RunMode::Parallel,
+        ),
+    ] {
+        let out = run(
+            eng,
+            0,
+            &args,
+            pipe_cfg(
+                mode,
+                module_digest(&oracle),
+                init_durable_window(WINDOW, TEST_ARENA),
+            ),
+        );
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![READ_HI]),
+            "{label}: uninterrupted run"
+        );
+        assert!(
+            out.snapshot.is_none(),
+            "{label}: uninterrupted has no snapshot"
+        );
+    }
 
-    let mut fhost = Host::new();
-    fhost.set_durable(true);
+    let bc = compile_bytecode(&m).expect("compile bytecode");
+    let jit = compile_cranelift(&m).expect("compile cranelift");
+
+    // Freeze on both engines and cross-thaw onto both engines.
+    let mut artifacts = Vec::new();
+    for (from_label, eng, mode) in [
+        ("bytecode", bc.clone(), RunMode::Cooperative),
+        ("cranelift", jit.clone(), RunMode::Parallel),
+    ] {
+        let win = init_durable_window(WINDOW, TEST_ARENA);
+        let out = run(eng, 0, &args, pipe_cfg(mode, digest, win));
+        assert!(
+            matches!(out.exit, ContextExit::Returned(_)),
+            "{from_label}: freeze unwinds cleanly, got {:?}",
+            out.exit
+        );
+        let artifact = out
+            .snapshot
+            .expect("a pipe inside the cut serializes into a canonical snapshot");
+        let decoded = decode_runtime_artifact(&artifact).expect("decode artifact");
+        assert_eq!(decoded.pipes.len(), 1, "{from_label}: one pipe in the cut");
+        assert_eq!(
+            decoded.pipes[0].buffered, b"hi",
+            "{from_label}: buffered pipe bytes ride the artifact"
+        );
+        let ends = decoded
+            .handles
+            .iter()
+            .filter(|h| matches!(h.kind, DurableHandleKind::PipeEnd { .. }))
+            .count();
+        assert_eq!(
+            ends, 2,
+            "{from_label}: both pipe ends ride the root's table"
+        );
+        assert_eq!(
+            encode_runtime_artifact(&decoded),
+            artifact,
+            "{from_label}: canonical re-encode is byte-identical"
+        );
+
+        for (to_label, to_eng, to_mode) in [
+            ("bytecode", bc.clone(), RunMode::Cooperative),
+            ("cranelift", jit.clone(), RunMode::Parallel),
+        ] {
+            let thaw_cfg = RunConfig {
+                mode: to_mode,
+                reserved_size_log2: Some(SIZE_LOG2),
+                module_digest: Some(digest),
+                ..RunConfig::default()
+            };
+            let thawed = thaw_with_args(to_eng, digest, 0, &args, &artifact, thaw_cfg)
+                .expect("thaw restores the pipe and resumes");
+            assert_eq!(
+                thawed.exit,
+                ContextExit::Returned(vec![READ_HI]),
+                "{from_label} -> {to_label}: the thaw reads the bytes written before the cut"
+            );
+        }
+        artifacts.push(artifact);
+    }
     assert_eq!(
-        fhost.grant_pipe(),
-        (w, r),
-        "same handle values as the control"
-    );
-    let mut win = init_durable_window(WINDOW, TEST_ARENA);
-    arm_freeze_after_backedges(&mut win, TEST_ARENA, 3);
-    let (res, snap) = run(&m, &mut fhost, &args, &win);
-    assert!(res.is_ok(), "a freeze, not a refusal: {res:?}");
-    assert_eq!(
-        read_state(&snap, TEST_ARENA),
-        STATE_UNWINDING,
-        "frozen in the loop"
-    );
-    let ends = fhost
-        .capture_durable_handles()
-        .expect("both ends are inside the cut")
-        .iter()
-        .filter(|h| matches!(h.binding, DurableBinding::PipeEnd { .. }))
-        .count();
-    assert_eq!(ends, 2, "both ends ride the root's table");
-
-    let artifact =
-        temen_snapshot::freeze(&m, &snap, &fhost).expect("a pipe inside the cut serializes");
-
-    let mut thost = Host::new();
-    thost.set_durable(true);
-    let window = temen_snapshot::restore(&artifact, &m, &mut thost).expect("restores");
-    assert_eq!(
-        temen_snapshot::freeze(&m, &window, &thost).expect("re-freeze"),
-        artifact,
-        "canonical re-freeze byte-identical"
-    );
-
-    let mut twin = window;
-    begin_thaw(&mut twin, TEST_ARENA, 0);
-    let (tres, _) = run(&m, &mut thost, &args, &twin);
-    assert_eq!(
-        tres,
-        Ok(vec![Value::I64(READ_HI)]),
-        "the thaw reads the bytes written before the cut"
+        artifacts[0], artifacts[1],
+        "bytecode and Cranelift produce byte-identical pipe freeze artifacts"
     );
 }

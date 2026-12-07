@@ -1,8 +1,7 @@
-//! #1952 — a pipe or stdin op that must wait parks **the calling fiber**, on every engine: its resumer
-//! gets `FIBER_PARKED` and runs on, and the wake re-admits the fiber, whose op re-executes. Each case is
-//! one vCPU: the root resumes a fiber that parks, then does what ends the park (or not) itself — which
-//! only works if the park took the fiber alone. Before, a fiber's pipe op read as EOF (the oracle and
-//! the JIT), a fiber's stdin read read as EOF (the JIT), and the bytecode engine parked the whole vCPU.
+//! #1952 — a pipe or stdin op that must wait parks **the calling fiber**, on every engine: its
+//! resumer gets `FIBER_PARKED` and runs on, and the wake re-admits the fiber, whose op re-executes.
+//! Each case is one vCPU: the root resumes a fiber that parks, then does what ends the park (or not)
+//! itself — which only works if the park took the fiber alone.
 #![cfg(any(
     all(unix, target_arch = "x86_64"),
     all(unix, target_arch = "aarch64"),
@@ -10,8 +9,12 @@
 ))]
 
 use std::time::Duration;
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, StreamRole, Value};
-use temen_jit::JitOutcome;
+use temen_ir::{cap_id, handles};
+use temen_kernel::ContextExit;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as run_runtime, GrantKind, InitialGrant, RunConfig,
+    RunMode, StdPowerbox, STD_HANDLE_STDIN,
+};
 
 const SIZE_LOG2: u8 = 17;
 /// `cont.resume`'s status for a fiber that parked, and for one that returned.
@@ -20,111 +23,105 @@ const RETURNED: i64 = 1;
 
 #[derive(Clone, Copy, Debug)]
 enum Engine {
-    Interp,
-    /// The bytecode engine's cooperative pump (also the browser session's, and the wasm-jit's
-    /// interp-driven fold's).
+    /// Bytecode engine's cooperative Carrier.
     Bytecode,
-    /// The bytecode engine's OS-thread-parallel driver.
+    /// Bytecode engine's OS-thread-parallel Carriers.
     BytecodeParallel,
+    /// Cranelift JIT engine.
     Jit,
 }
 
-/// What a run answers, engine-neutral: the returned `i64`, or the trap's wire code.
-type Answer = Result<i64, i64>;
+#[derive(Clone, Copy)]
+enum Setup {
+    Pipe,
+    BlockingStdin,
+}
 
-/// Run `src` on `engine` over a fresh host `grant` sets up, failing (not hanging) after 20 s.
-fn run(engine: Engine, src: &str, grant: fn(&mut Host) -> Vec<i32>) -> Answer {
+/// Run `src` on `engine` with `setup`, failing (not hanging) after 20 s.
+fn run(engine: Engine, src: &str, setup: Setup) -> ContextExit {
     let m = temen_text::parse_module(src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut h = Host::new();
-        let args = grant(&mut h);
-        let win = vec![0u8; 1 << SIZE_LOG2];
-        let vals: Vec<Value> = args.iter().map(|&a| Value::I32(a)).collect();
-        let mut fuel = 100_000_000u64;
-        let of = |r: Result<Vec<Value>, temen_interp::Trap>| match r {
-            Ok(v) => match v[..] {
-                [Value::I64(n)] => Ok(n),
-                ref other => panic!("unexpected result {other:?}"),
-            },
-            Err(t) => Err(t.code()),
+        let mode = match engine {
+            Engine::Bytecode => RunMode::Cooperative,
+            Engine::BytecodeParallel | Engine::Jit => RunMode::Parallel,
         };
-        let answer = match engine {
-            Engine::Interp => of(run_capture_reserved_with_host(
-                &m, 0, &vals, &mut fuel, &win, SIZE_LOG2, &mut h,
-            )
-            .0),
-            Engine::Bytecode => of(temen_run::bytecode_cap_run_capture(
-                &m,
-                0,
-                &vals,
-                &mut fuel,
-                &win,
-                SIZE_LOG2,
-                &mut h,
-                temen_runtime::RunMode::Cooperative,
-            )
-            .expect("the bytecode engine runs the module")
-            .0),
-            Engine::BytecodeParallel => of(temen_run::bytecode_cap_run_capture(
-                &m,
-                0,
-                &vals,
-                &mut fuel,
-                &win,
-                SIZE_LOG2,
-                &mut h,
-                temen_runtime::RunMode::Parallel,
-            )
-            .expect("the parallel driver runs the module")
-            .0),
-            Engine::Jit => {
-                let slots: Vec<i64> = args.iter().map(|&a| i64::from(a)).collect();
-                match temen_run::jit_cap_run(
-                    &m,
-                    0,
-                    &slots,
-                    &MemLayout::image(win),
-                    SIZE_LOG2,
-                    0,
-                    &mut h,
-                    None,
-                )
-                .expect("the JIT runs the module")
-                {
-                    (JitOutcome::Returned(v), _) => Ok(v[0]),
-                    (JitOutcome::Trapped(t), _) => Err(t.code()),
-                    (other, _) => panic!("unexpected outcome {other:?}"),
-                }
+        let (cfg, args) = match setup {
+            Setup::Pipe => {
+                let cfg = RunConfig {
+                    mode,
+                    reserved_size_log2: Some(SIZE_LOG2),
+                    initial_grants: vec![
+                        InitialGrant {
+                            name: "pr".into(),
+                            kind: GrantKind::PipeEnd {
+                                pipe_group: 1,
+                                is_write: false,
+                                cap: 0,
+                            },
+                        },
+                        InitialGrant {
+                            name: "pw".into(),
+                            kind: GrantKind::PipeEnd {
+                                pipe_group: 1,
+                                is_write: true,
+                                cap: 0,
+                            },
+                        },
+                    ],
+                    ..RunConfig::default()
+                };
+                let args = vec![
+                    handles::pack(0, 1) as i32 as i64,
+                    handles::pack(1, 1) as i32 as i64,
+                ];
+                (cfg, args)
+            }
+            Setup::BlockingStdin => {
+                let pb = StdPowerbox::new(Vec::new());
+                pb.set_stdin_blocking(true);
+                let cfg = RunConfig {
+                    mode,
+                    reserved_size_log2: Some(SIZE_LOG2),
+                    caps: pb,
+                    initial_grants: vec![InitialGrant {
+                        name: "stdin".into(),
+                        kind: GrantKind::Host {
+                            type_id: cap_id::STREAM,
+                            inner_handle: STD_HANDLE_STDIN,
+                        },
+                    }],
+                    ..RunConfig::default()
+                };
+                let args = vec![handles::pack(0, 1) as i32 as i64, 0];
+                (cfg, args)
             }
         };
-        let _ = tx.send(answer);
+        let eng = match engine {
+            Engine::Bytecode | Engine::BytecodeParallel => {
+                compile_bytecode(&m).expect("compile bytecode")
+            }
+            Engine::Jit => compile_cranelift(&m).expect("compile cranelift"),
+        };
+        let out = run_runtime(eng, 0, &args, cfg);
+        let _ = tx.send(out.exit);
     });
     rx.recv_timeout(Duration::from_secs(20))
         .unwrap_or_else(|_| panic!("{engine:?}: the run completes"))
 }
 
 /// Every engine answers `want`.
-fn check(src: &str, grant: fn(&mut Host) -> Vec<i32>, want: i64) {
-    let got: Vec<(Engine, Answer)> = [
-        Engine::Interp,
-        Engine::Bytecode,
-        Engine::BytecodeParallel,
-        Engine::Jit,
-    ]
-    .into_iter()
-    .map(|e| (e, run(e, src, grant)))
-    .collect();
+fn check(src: &str, setup: Setup, want: i64) {
+    let want = ContextExit::Returned(vec![want]);
+    let got: Vec<(Engine, ContextExit)> = [Engine::Bytecode, Engine::BytecodeParallel, Engine::Jit]
+        .into_iter()
+        .map(|e| (e, run(e, src, setup)))
+        .collect();
     assert!(
-        got.iter().all(|(_, a)| *a == Ok(want)),
-        "want {want} on every engine; got {got:?}"
+        got.iter().all(|(_, a)| *a == want),
+        "want {want:?} on every engine; got {got:?}"
     );
-}
-
-fn pipe(h: &mut Host) -> Vec<i32> {
-    let (w, r) = h.grant_pipe();
-    vec![r, w]
 }
 
 /// The root's shape: resume the fiber (func 1) with `arg`, which parks it; do `between`; resume it
@@ -187,7 +184,7 @@ fn a_fibers_pipe_read_parks_the_fiber() {
     );
     check(
         &src,
-        pipe,
+        Setup::Pipe,
         PARKED * 100_000 + RETURNED * 10_000 + 1000 + i64::from(b'x'),
     );
 }
@@ -210,7 +207,11 @@ fn a_fibers_pipe_write_parks_the_fiber() {
   vr = i64.mul vn vk
   return vr",
     );
-    check(&src, pipe, PARKED * 100_000 + RETURNED * 10_000 + 1000);
+    check(
+        &src,
+        Setup::Pipe,
+        PARKED * 100_000 + RETURNED * 10_000 + 1000,
+    );
 }
 
 /// A fiber reads a blocking stdin with nothing to read and parks; its root, which nothing blocks,
@@ -244,20 +245,13 @@ block 0 (v0: i64, v1: i64) {
   }
 }
 "#;
-    fn stdin(h: &mut Host) -> Vec<i32> {
-        let vin = h.grant_stream(StreamRole::In);
-        h.set_stdin_blocking(true);
-        vec![vin, 0]
-    }
-    check(src, stdin, PARKED * 100 + 42);
+    check(src, Setup::BlockingStdin, PARKED * 100 + 42);
 }
 
-/// The same fiber pipe read on a **threaded** run (the JIT's locked thunk, which must release the
-/// domain's `Host` while the fiber waits): the root resumes its fiber, which parks on the empty pipe,
-/// then signals a sibling vCPU through a futex (so the write lands after the park, whatever the
-/// interleaving), joins it once it has written `x`, and resumes the fiber, `… + 1000·1 + 'x' + 7`. The
-/// bytecode engine's cooperative entry refuses `thread.*`, so its parallel driver answers it, with the
-/// oracle and the JIT.
+/// The same fiber pipe read on a **threaded** run: the root resumes its fiber, which parks on the
+/// empty pipe, then signals a sibling vCPU through a futex (so the write lands after the park,
+/// whatever the interleaving), joins it once it has written `x`, and resumes the fiber,
+/// `… + 1000·1 + 'x' + 7`.
 #[test]
 fn a_fibers_pipe_read_parks_the_fiber_on_a_threaded_run() {
     let src = r#"
@@ -321,8 +315,10 @@ block 0 (vsp: i64, varg: i64) {
   }
 }
 "#;
-    let want = Ok(PARKED * 100_000 + RETURNED * 10_000 + 1000 + i64::from(b'x') + 7);
-    for e in [Engine::Interp, Engine::BytecodeParallel, Engine::Jit] {
-        assert_eq!(run(e, src, pipe), want, "{e:?}");
+    let want = ContextExit::Returned(vec![
+        PARKED * 100_000 + RETURNED * 10_000 + 1000 + i64::from(b'x') + 7,
+    ]);
+    for e in [Engine::Bytecode, Engine::BytecodeParallel, Engine::Jit] {
+        assert_eq!(run(e, src, Setup::Pipe), want, "{e:?}");
     }
 }

@@ -1,58 +1,82 @@
 //! §14 `AddressSpace` capability + **attenuation** (iface 5), end-to-end through the real
-//! `call.cap` dispatch on **both** backends. An `AddressSpace` is the memory half of the
-//! `Instantiator`: a power-of-two window sub-range whose `map`/`unmap`/`protect` are confined to
-//! it, and whose `sub` op mints a *further-attenuated* child range (a parent can only sub-allocate
-//! what it holds). These tests pin two properties: the attenuated ops take effect (and agree
-//! interp↔JIT, the §18 oracle) *and* an op reaching outside the holder's sub-range is rejected
+//! `call.cap` dispatch on **both** engines (Bytecode and Cranelift). An `AddressSpace` is the
+//! memory half of the `Instantiator`: a power-of-two window sub-range whose `map`/`unmap`/`protect`
+//! are confined to it, and whose `sub` op mints a *further-attenuated* child range (a parent can only
+//! sub-allocate what it holds). These tests pin two properties: the attenuated ops take effect (and
+//! agree Bytecode↔Cranelift) *and* an op reaching outside the holder's sub-range is rejected
 //! (`-EINVAL`) without touching a byte the holder doesn't own — confinement of the authority, not
 //! just of the access.
 
-use temen_interp::{cap_id, run_capture_reserved_with_host, Host, MemLayout, Value};
-use temen_jit::JitOutcome;
+use temen_ir::errno::{EINVAL, EMFILE};
+use temen_ir::handles;
+use temen_kernel::ContextExit;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-use temen_ir::errno::EINVAL;
+const NULL_GUARD: u64 = temen_ir::POWERBOX_NULL_GUARD;
 
-/// Parse+verify `src`, grant **both** an interp `Host` and a JIT `Host` an identical root
-/// `AddressSpace` over the whole window `[0, 1<<size_log2)`, run the entry (the granted handle is
-/// `v0`) on each over a fully-mapped window seeded with `init`, and return both results and both
-/// final-window snapshots. The two `Host`s grant the root identically, so the minted child handles
-/// (slot+generation) match across backends and the snapshots are directly comparable.
-fn both(src: &str, size_log2: u8, init: &[u8]) -> (Value, Vec<u8>, JitOutcome, Vec<u8>) {
+fn snapshot_window(mem: &dyn temen_runtime::GuestMem, start: u64, end: u64) -> Vec<u8> {
+    let page = mem.page_size().max(4096);
+    let mut out = vec![0u8; (end - start) as usize];
+    let mut off = start;
+    while off < end {
+        let len = page.min(end - off);
+        if let Ok(chunk) = mem.read_vec(off, len) {
+            let dst = (off - start) as usize;
+            out[dst..dst + chunk.len()].copy_from_slice(&chunk);
+        }
+        off += len;
+    }
+    out
+}
+
+/// Parse+verify `src`, grant **both** Bytecode and Cranelift an identical root `AddressSpace` over
+/// `[0, 1<<size_log2)`, run entry 0 with the granted handle as `v0` over a window seeded with
+/// `init`, and return both exits and both `[NULL_GUARD, win)` snapshots.
+fn both(src: &str, size_log2: u8, init: &[u8]) -> (ContextExit, Vec<u8>, ContextExit, Vec<u8>) {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
     let win = 1u64 << size_log2;
+    let handle = handles::pack(0, 1) as i32 as i64;
 
-    let mut hi = Host::new();
-    let hi_handle = hi.grant_address_space(0, win);
-    let mut hj = Host::new();
-    let hj_handle = hj.grant_address_space(0, win);
-    assert_eq!(hi_handle, hj_handle, "root grants must encode identically");
+    let make_cfg = |mode: RunMode| RunConfig {
+        mode,
+        init_mem: Some(init.to_vec()),
+        initial_grants: vec![InitialGrant {
+            name: "memory".into(),
+            kind: GrantKind::AddressSpace { base: 0, size: win },
+        }],
+        ..RunConfig::default()
+    };
 
-    let mut fuel = 1_000_000u64;
-    let (ir, imem) = run_capture_reserved_with_host(
-        &m,
+    let bc_out = run(
+        compile_bytecode(&m).expect("compile bytecode"),
         0,
-        &[Value::I32(hi_handle)],
-        &mut fuel,
-        init,
-        0,
-        &mut hi,
+        &[handle],
+        make_cfg(RunMode::Cooperative),
     );
-    let (jo, jmem) = temen_run::jit_cap_run(
-        &m,
+    let bc_mem = snapshot_window(
+        bc_out.memory.as_deref().expect("bytecode memory"),
+        NULL_GUARD,
+        win,
+    );
+
+    let jit_out = run(
+        compile_cranelift(&m).expect("compile cranelift"),
         0,
-        &[hj_handle as i64],
-        &MemLayout::image(init.to_vec()),
-        0,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit");
-    let ival = ir.expect("interp ran ok").pop().expect("one result");
-    (ival, imem, jo, jmem.bytes().to_vec())
+        &[handle],
+        make_cfg(RunMode::Parallel),
+    );
+    let jit_mem = snapshot_window(
+        jit_out.memory.as_deref().expect("cranelift memory"),
+        NULL_GUARD,
+        win,
+    );
+
+    (bc_out.exit, bc_mem, jit_out.exit, jit_mem)
 }
 
 /// A 128 KiB window with a non-zero seed so an `unmap` (which makes a page read back as zero) is
@@ -66,8 +90,8 @@ fn seed_128k() -> Vec<u8> {
 /// Attenuate the root `AddressSpace` to a 64 KiB child at window offset 64 KiB, then through the
 /// **child** unmap its first 16 KiB (child-relative `[0, 16 KiB)` → window `[64 KiB, 80 KiB)`). A
 /// 16 KiB span is a whole multiple of every host page size (4 KiB / 16 KiB), so the unmap fully
-/// decommits it on either backend. It must succeed (return 0) and zero exactly that span, leaving
-/// the rest as seeded — so the attenuated, base-shifted op took effect identically interp↔JIT.
+/// decommits it on either engine. It must succeed (return 0) and zero exactly that span, leaving
+/// the rest as seeded — so the attenuated, base-shifted op took effect identically Bytecode↔JIT.
 #[test]
 fn attenuated_unmap_takes_effect_and_matches() {
     let src = "\
@@ -85,25 +109,31 @@ block 0 (v0: i32) {
 }
 ";
     let init = seed_128k();
-    let (ival, imem, jo, jmem) = both(src, 17, &init);
-    assert_eq!(ival, Value::I64(0), "attenuated unmap should succeed");
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[0]),
-        "jit: {jo:?}"
+    let (bc, bmem, jo, jmem) = both(src, 17, &init);
+    assert_eq!(
+        bc,
+        ContextExit::Returned(vec![0]),
+        "bytecode: attenuated unmap should succeed"
     );
     assert_eq!(
-        imem, jmem,
-        "interp/JIT windows diverge after attenuated unmap"
+        jo,
+        ContextExit::Returned(vec![0]),
+        "jit: attenuated unmap should succeed"
+    );
+    assert_eq!(
+        bmem, jmem,
+        "bytecode/JIT windows diverge after attenuated unmap"
     );
 
     let (base, span) = (64u64 << 10, 16u64 << 10);
-    for i in 0..(128u64 << 10) {
-        if (base..base + span).contains(&i) {
-            assert_eq!(imem[i as usize], 0, "child's unmapped byte {i} not zeroed");
+    for addr in NULL_GUARD..(128u64 << 10) {
+        let idx = (addr - NULL_GUARD) as usize;
+        if (base..base + span).contains(&addr) {
+            assert_eq!(bmem[idx], 0, "child's unmapped byte {addr} not zeroed");
         } else {
             assert_eq!(
-                imem[i as usize], init[i as usize],
-                "byte {i} outside the unmap changed"
+                bmem[idx], init[addr as usize],
+                "byte {addr} outside the unmap changed"
             );
         }
     }
@@ -130,64 +160,90 @@ block 0 (v0: i32) {
 }
 ";
     let init = seed_128k();
-    let (ival, imem, jo, jmem) = both(src, 17, &init);
+    let (bc, bmem, jo, jmem) = both(src, 17, &init);
     assert_eq!(
-        ival,
-        Value::I64(EINVAL),
-        "out-of-subrange unmap must be -EINVAL"
+        bc,
+        ContextExit::Returned(vec![EINVAL]),
+        "bytecode: out-of-subrange unmap must be -EINVAL"
     );
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[EINVAL]),
-        "jit: {jo:?}"
+    assert_eq!(
+        jo,
+        ContextExit::Returned(vec![EINVAL]),
+        "jit: out-of-subrange unmap must be -EINVAL"
     );
-    assert_eq!(imem, jmem, "interp/JIT windows diverge");
-    // A rejected op touches nothing — the whole window stays exactly as seeded.
-    assert_eq!(imem, init, "a rejected attenuated op perturbed the window");
+    assert_eq!(bmem, jmem, "bytecode/JIT windows diverge");
+    // A rejected op touches nothing — the whole guarded window stays exactly as seeded.
+    assert_eq!(
+        bmem,
+        &init[NULL_GUARD as usize..],
+        "a rejected attenuated op perturbed the window"
+    );
 }
 
 /// Attenuation is itself confined: `sub` only carves a power-of-two-aligned sub-range that lies
-/// **within** the holder's range. A child over the low 4 KiB cannot mint a grandchild that is
-/// larger than it, unaligned, or spilling past its end — each is `-EINVAL`. Driven directly on the
-/// host so the bounds logic is pinned independently of a particular backend.
+/// **within** the holder's range. A child over a 4 KiB range cannot mint a grandchild that is
+/// larger than it, unaligned, or spilling past its end — each is `-EINVAL`.
 #[test]
 fn sub_rejects_ranges_outside_the_holder() {
-    let mut h = Host::new();
-    let root = h.grant_address_space(0, 64 << 10); // a 64 KiB holder
+    let src = "\
+memory 16
+func (i32) -> (i64, i64, i64, i64, i64, i64, i64) {
+block 0 (v0: i32) {
+  c4k = i64.const 4096
+  l12 = i64.const 12
+  child = call.cap 5 4 (i64, i64) -> (i32) v0 (c4k, l12)
+  r0 = i64.extend_i32_s child
 
-    // A helper to call `sub(off, size_log2)` on `handle` and get the raw result.
-    let sub = |h: &mut Host, handle: i32, off: i64, size_log2: i64| -> i64 {
-        h.cap_call(cap_id::ADDRESS_SPACE, 4, handle, &[off, size_log2], 1, None)
-            .expect("dispatch")[0]
+  z = i64.const 0
+  l17 = i64.const 17
+  e1 = call.cap 5 4 (i64, i64) -> (i32) v0 (z, l17)
+  r1 = i64.extend_i32_s e1
+
+  one = i64.const 1
+  e2 = call.cap 5 4 (i64, i64) -> (i32) v0 (one, l12)
+  r2 = i64.extend_i32_s e2
+
+  c32k = i64.const 32768
+  l16 = i64.const 16
+  e3 = call.cap 5 4 (i64, i64) -> (i32) v0 (c32k, l16)
+  r3 = i64.extend_i32_s e3
+
+  l64 = i64.const 64
+  e4 = call.cap 5 4 (i64, i64) -> (i32) v0 (z, l64)
+  r4 = i64.extend_i32_s e4
+
+  e5 = call.cap 5 4 (i64, i64) -> (i32) child (z, l16)
+  r5 = i64.extend_i32_s e5
+
+  l11 = i64.const 11
+  gc = call.cap 5 4 (i64, i64) -> (i32) child (z, l11)
+  r6 = i64.extend_i32_s gc
+
+  return r0, r1, r2, r3, r4, r5, r6
+  }
+}
+";
+    let init = vec![0u8; 64 << 10];
+    let (bc, _bmem, jo, _jmem) = both(src, 16, &init);
+    assert_eq!(bc, jo, "bytecode and cranelift must agree");
+    let ContextExit::Returned(vals) = bc else {
+        panic!("expected return, got {bc:?}");
     };
-
-    // A legal 4 KiB child at offset 4 KiB → a fresh handle (>= 0), distinct from the root.
-    let child = sub(&mut h, root, 4 << 10, 12);
+    let root = handles::pack(0, 1) as i32 as i64;
     assert!(
-        child >= 0 && child != root as i64,
-        "legal sub should mint a child handle"
+        vals[0] >= 0 && vals[0] != root,
+        "legal sub should mint a fresh child handle: {}",
+        vals[0]
     );
-
-    // Too large (128 KiB > the 64 KiB holder), unaligned (offset 1), and spilling past the end
-    // (offset 32 KiB + a 64 KiB child) are all rejected.
-    assert_eq!(sub(&mut h, root, 0, 17), EINVAL, "child larger than holder");
-    assert_eq!(sub(&mut h, root, 1, 12), EINVAL, "unaligned child offset");
-    assert_eq!(
-        sub(&mut h, root, 32 << 10, 16),
-        EINVAL,
-        "child spills past holder end"
-    );
-    assert_eq!(sub(&mut h, root, 0, 64), EINVAL, "out-of-range size_log2");
-
-    // The minted child can attenuate again, but only within *its* 4 KiB — a 64 KiB grandchild fails.
-    let child = child as i32;
-    assert_eq!(
-        sub(&mut h, child, 0, 16),
-        EINVAL,
-        "grandchild can't exceed its parent"
-    );
+    assert_eq!(vals[1], EINVAL, "child larger than holder");
+    assert_eq!(vals[2], EINVAL, "unaligned child offset");
+    assert_eq!(vals[3], EINVAL, "child spills past holder end");
+    assert_eq!(vals[4], EINVAL, "out-of-range size_log2");
+    assert_eq!(vals[5], EINVAL, "grandchild can't exceed its parent");
     assert!(
-        sub(&mut h, child, 0, 11) >= 0,
-        "a 2 KiB grandchild within the child is fine"
+        vals[6] >= 0,
+        "a 2 KiB grandchild within the child is fine: {}",
+        vals[6]
     );
 }
 
@@ -195,12 +251,10 @@ fn sub_rejects_ranges_outside_the_holder() {
 /// `AddressSpace.sub` mints a handle each call; this loops it 1,100 times (past `CAP` = 1,024). Once the
 /// table fills, `sub` must return **-EMFILE** (-24), and the run must complete normally on **both**
 /// backends — in particular the JIT path routes `call.cap` through the `extern "C"` thunk, where a
-/// panic (the pre-fix `.expect("handle table full")`) would unwind across the FFI boundary and
-/// **abort the host process**. Reaching `block2` with -24 proves the table-full path is a clean
-/// errno, not a crash.
+/// panic would unwind across the FFI boundary and **abort the host process**. Reaching `block2`
+/// with -24 proves the table-full path is a clean errno, not a crash.
 #[test]
 fn minting_past_table_capacity_returns_emfile_not_panic() {
-    use temen_ir::errno::EMFILE;
     let src = "\
 memory 17
 func (i32) -> (i64) {
@@ -225,14 +279,15 @@ block 2 (v14: i64) {
   }
 }
 ";
-    let (ival, _imem, jo, _jmem) = both(src, 17, &seed_128k());
+    let (bc, _bmem, jo, _jmem) = both(src, 17, &seed_128k());
     assert_eq!(
-        ival,
-        Value::I64(EMFILE),
-        "interp: an over-capacity mint must return -EMFILE"
+        bc,
+        ContextExit::Returned(vec![EMFILE]),
+        "bytecode: an over-capacity mint must return -EMFILE"
     );
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[EMFILE]),
-        "jit: an over-capacity mint must return -EMFILE (not abort across the cap thunk): {jo:?}"
+    assert_eq!(
+        jo,
+        ContextExit::Returned(vec![EMFILE]),
+        "jit: an over-capacity mint must return -EMFILE (not abort across the cap thunk)"
     );
 }
