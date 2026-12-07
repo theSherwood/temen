@@ -141,6 +141,12 @@ impl<const N: usize> Table<N> {
         let used = self.used.load(Ordering::Acquire).min(N);
         (0..used).any(|i| self.read(i).is_some_and(|(lo, hi)| lo <= pc && pc < hi))
     }
+
+    /// Current seqlock counter of slot `i` (advances by 2 on every claim and every release).
+    #[cfg(test)]
+    pub(crate) fn seq(&self, i: usize) -> usize {
+        self.slots[i].seq.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) use live::*;
@@ -340,20 +346,24 @@ mod live {
 
         /// A module dropped before it is handed over (a compile that failed or declined) gives its
         /// slot back, and its arena with it (`NewModule::drop`; the arena's own drop would not free
-        /// it, since the probe is finalized). The unmap itself is not asserted: tests run in
-        /// parallel, and another test's mapping can take the freed range at once.
+        /// it, since the probe is finalized). Because `drop(new)` both releases the slot and unmaps
+        /// `base`, a parallel test's `VirtualAlloc`/`mmap` can immediately reuse `base` and publish
+        /// it into the global `TABLE` before `!pc_is_jit(base)` runs; observing the slot's own
+        /// seqlock (`seq_after >= seq_before + 2`) proves `NewModule::drop` released the slot
+        /// without racing against concurrent arena allocations.
         #[test]
         fn a_module_that_never_ran_gives_its_arena_back() {
             let new = fresh_arena();
-            let base = new
-                .slot
-                .as_ref()
-                .and_then(|s| TABLE.read(s.0))
-                .expect("published")
-                .0;
+            let slot_idx = new.slot.as_ref().expect("published").0;
+            let seq_before = TABLE.seq(slot_idx);
+            let base = TABLE.read(slot_idx).expect("published").0;
             assert!(pc_is_jit(base));
             drop(new);
-            assert!(!pc_is_jit(base), "the slot is released");
+            let seq_after = TABLE.seq(slot_idx);
+            assert!(
+                seq_after >= seq_before + 2,
+                "the slot is released (seq {seq_before} -> {seq_after})"
+            );
         }
 
         /// The probe's layout assumption, checked against the OS's own record of the reservation:
