@@ -1,20 +1,17 @@
 //! #2517 — the embedder chooses the reservation its process's windows take when what builds them
 //! names none (`temen_ir::set_default_reserved_log2`), and every engine builds the detached windows
 //! it chose: a child's starter `AddressSpace` maps up to that reservation, raised to the child's own
-//! size, and refuses a map past it, on the JIT and on every interpreter driver alike. Under the
-//! default 128 GiB, both maps past it would fit. Its own binary: the choice is the process's, and
-//! its first read fixes it.
+//! size, and refuses a map past it, on the JIT and on bytecode (cooperative and parallel) alike.
+//! Under the default 128 GiB, both maps past it would fit. Its own binary: the choice is the
+//! process's, and its first read fixes it.
 
 #[path = "support/detached.rs"]
 mod detached;
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 
-use detached::{jit_on_reserved, module};
-use drivers::{agree_on_every_driver, Ran};
-use temen_interp::{Host, Value};
-use temen_ir::{SpawnRec, DEFAULT_RESERVED_LOG2};
-use temen_jit::JitOutcome;
+use detached::{grant, module, returned_i64, run_on_reserved, BackendKind};
+use temen_ir::{handles, SpawnRec, DEFAULT_RESERVED_LOG2};
+use temen_kernel::Limits;
+use temen_runtime::{GrantKind, RunMode};
 
 /// The reservation chosen: 1 MiB.
 const CHOSEN: u8 = 20;
@@ -67,17 +64,6 @@ block 0 (vinst: i64, vas64: i64) {{
     )
 }
 
-/// The root's powerbox: an `Instantiator`, an unbounded `Budget` and the child image of its func 1.
-fn setup(m: &temen_ir::Module) -> impl Fn() -> (Host, Vec<Value>) + '_ {
-    move || {
-        let mut h = Host::new();
-        let i = h.grant_instantiator();
-        let b = h.grant_budget(-1, -1, -1);
-        let c = h.grant_module(&temen_ir::child_image_at(m, 1).expect("child image"));
-        (h, [i, b, c].map(Value::I32).to_vec())
-    }
-}
-
 #[test]
 fn every_engine_reserves_what_the_embedder_chose() {
     assert!(
@@ -93,24 +79,36 @@ fn every_engine_reserves_what_the_embedder_chose() {
         "and only once"
     );
     assert_eq!(temen_ir::default_reserved_log2(), CHOSEN);
-    let both = Ran {
-        result: Ok(vec![Value::I64(3)]),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
+
     // A window smaller than the choice reserves the choice; a larger one reserves itself.
     for (size_log2, limit) in [(16, CHOSEN), (22, 22)] {
         let m = module(&src(size_log2, limit));
+        let child = temen_ir::child_image_at(&m, 1).expect("child image");
         let what = format!("a 2^{size_log2} child");
-        agree_on_every_driver(&what, &m, &setup(&m), &both);
-        let (mut host, args) = setup(&m)();
-        let h = [0, 1, 2].map(|k| match args[k] {
-            Value::I32(h) => h,
-            other => panic!("a handle, not {other:?}"),
-        });
-        match jit_on_reserved(&m, &mut host, h, temen_ir::default_reserved_log2()) {
-            JitOutcome::Returned(v) => assert_eq!(v, [3], "{what} on the JIT"),
-            other => panic!("{what} on the JIT ended abnormally: {other:?}"),
+        for (label, backend, mode) in [
+            ("bytecode-coop", BackendKind::Bytecode, RunMode::Cooperative),
+            ("bytecode-par", BackendKind::Bytecode, RunMode::Parallel),
+            ("cranelift", BackendKind::Cranelift, RunMode::Parallel),
+        ] {
+            let grants = vec![
+                grant("instantiator", GrantKind::Instantiator),
+                grant("budget", GrantKind::BudgetLimits(Limits::default())),
+                grant("child", GrantKind::Module(backend.compile(&child))),
+            ];
+            let args = [
+                handles::pack(0, 1) as i32 as i64,
+                handles::pack(1, 1) as i32 as i64,
+                handles::pack(2, 1) as i32 as i64,
+            ];
+            let out = run_on_reserved(
+                backend,
+                &m,
+                grants,
+                &args,
+                Some(temen_ir::default_reserved_log2()),
+                |cfg| cfg.mode = mode,
+            );
+            assert_eq!(returned_i64(&out), 3, "{what} on {label}");
         }
     }
 }

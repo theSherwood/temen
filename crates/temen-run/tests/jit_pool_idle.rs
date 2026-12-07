@@ -24,7 +24,8 @@
 mod rec;
 
 use temen_ir::{Module, SpawnRec};
-use temen_jit::JitOutcome;
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode};
 
 const PARENT_LOG2: u8 = 23;
 const CHILD_LOG2: u8 = 16;
@@ -120,24 +121,35 @@ fn parse(src: &str) -> Module {
 
 /// Run `parent` (spawning `child`) on the JIT; return its single i64 result.
 fn jit(parent: &Module, child: &Module) -> i64 {
-    let mut host = temen_interp::Host::new();
-    let inst = host.grant_instantiator();
-    let module = host.grant_module(child);
-    let budget = host.grant_budget(-1, -1, -1);
-    let args = [inst, module, budget].map(i64::from);
-    let (jo, _) = temen_run::jit_cap_run(
-        parent,
-        0,
-        &args,
-        &temen_interp::MemLayout::image(Vec::new()),
-        PARENT_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("the JIT compiles the parent");
-    match jo {
-        JitOutcome::Returned(v) => v[0],
+    let eng = compile_cranelift(parent).expect("compile parent");
+    let child_eng = compile_cranelift(child).expect("compile child");
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    fuel: u64::MAX,
+                    mem: u64::MAX,
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let h = |slot: u32| i64::from(temen_ir::handles::pack(slot, 1));
+    let out = run(eng, 0, &[h(0), h(1), h(2)], cfg);
+    match out.exit {
+        ContextExit::Returned(v) => v[0],
         other => panic!("jit ended abnormally: {other:?}"),
     }
 }

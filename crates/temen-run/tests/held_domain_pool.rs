@@ -7,10 +7,9 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use temen_interp::{
-    maps_pool, reserved_pool, Executor, HeldDomain, Host, Reply, RootWindow, Value,
-    MAPS_PER_DOMAIN, MAPS_PER_VCPU,
-};
+
+use temen_kernel::{maps_pool, MAPS_PER_DOMAIN, MAPS_PER_VCPU};
+use temen_runtime::{compile_cranelift, DomainSession, HeldCallOutcome, RunConfig, RunMode};
 
 /// The address space a window of the default reservation holds of the pool.
 const WINDOW: u64 = 1 << temen_ir::DEFAULT_RESERVED_LOG2;
@@ -106,36 +105,43 @@ const WAIT_SIGNAL: u32 = 1;
 const SIGNAL: u32 = 2;
 const JOIN_WORKER: u32 = 3;
 
-/// An activation holding a window of the default reservation and nothing else, as another run of the
-/// process would: `None` when the pool has no room for it.
-fn window() -> Option<Host> {
-    let mut h = Host::new();
-    let window = RootWindow {
-        reserved: WINDOW,
-        ..RootWindow::default()
-    };
-    h.begin_activation(0, window)?;
-    Some(h)
+/// RAII lease holding `WINDOW` bytes of `temen_mem::va_pool`.
+struct HeldVa(u64);
+
+impl Drop for HeldVa {
+    fn drop(&mut self) {
+        temen_mem::va_pool::give(self.0);
+    }
 }
 
-/// Hold `entry` of [`DOMAIN`] on `on`, and run `f` with it on a thread of its own, so a run that
-/// hangs fails the test instead of stalling the suite.
+/// Hold a VA reservation of the default window size from `temen_mem::va_pool`, returning `None`
+/// when the pool has no room.
+fn take_window() -> Option<HeldVa> {
+    temen_mem::va_pool::try_take(WINDOW, true).then(|| HeldVa(WINDOW))
+}
+
+/// Hold `entry` of [`DOMAIN`] on `Engine::Cranelift`, and run `f` with it on a thread of its own,
+/// so a run that hangs fails the test instead of stalling the suite.
 fn with_held<T: Send + 'static>(
-    on: Executor,
     entry: u32,
-    f: impl FnOnce(HeldDomain) -> T + Send + 'static,
+    f: impl FnOnce(DomainSession) -> T + Send + 'static,
 ) -> T {
     let m = temen_text::parse_module(DOMAIN).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    let m = Arc::new(m);
-    let mut host = Host::new();
-    host.set_self_module(&m);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let (d, results) = temen_run::hold(on, m, entry, &[], u64::MAX, host)
-            .unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-        assert_eq!(d.executor(), on, "the domain runs where it was started");
-        assert_eq!(results, vec![Value::I64(1)]);
+        let eng = compile_cranelift(&m).expect("compile");
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            held: true,
+            reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+            ..RunConfig::default()
+        };
+        let mut d = DomainSession::new(eng, cfg).expect("session");
+        let results = d
+            .start_held(entry, &[])
+            .unwrap_or_else(|t| panic!("the entry ends in {t:?}"));
+        assert_eq!(results, vec![1]);
         let _ = tx.send(f(d));
     });
     rx.recv_timeout(Duration::from_secs(60))
@@ -143,54 +149,43 @@ fn with_held<T: Send + 'static>(
 }
 
 /// A call of `op` with `args` and fuel to spare.
-fn call(d: &HeldDomain, op: u32, args: &[i64]) -> Reply {
+fn call(d: &DomainSession, op: u32, args: &[i64]) -> HeldCallOutcome {
     let mut fuel = 1_000_000;
-    d.call(0, op, args, &mut fuel)
+    d.call_held(0, op, args, &mut fuel)
 }
 
 #[test]
 fn a_held_domain_holds_its_window_until_it_ends() {
     let _turn = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
-    let pool = reserved_pool();
+    let pool = temen_mem::va_pool::limit();
     let slots = pool / WINDOW;
     if pool == u64::MAX || maps_pool() < 2 * slots * (MAPS_PER_DOMAIN + MAPS_PER_VCPU) {
         eprintln!("skipped: no address-space pool, or a pool of mappings too small to fill it");
         return;
     }
-    // In turn, on every executor: the pool is the process's, so one at a time.
-    for on in [Executor::TreeWalker, Executor::Jit] {
-        holds_its_window_until_it_ends(on, slots);
-    }
-}
-
-fn holds_its_window_until_it_ends(on: Executor, slots: u64) {
-    // Other runs of the process hold every window but one.
-    let mut others: Vec<Host> = std::iter::from_fn(window).collect();
+    let mut others: Vec<HeldVa> = std::iter::from_fn(take_window).collect();
     assert_eq!(
         others.len() as u64,
         slots,
-        "the pool holds its windows before the {on:?} run"
+        "the pool holds its windows before the run"
     );
     others.pop();
-    let (while_held, trap, after) = with_held(on, PLAIN, |d| {
-        assert_eq!(call(&d, TWICE, &[21]), Reply::Results(vec![42]));
-        let while_held = window().is_some();
-        let (host, trap) = d.end();
-        // Back at the end, though the embedder still holds the host.
-        let after = window().is_some();
-        // The probes and the host let go before the report: the next run counts the pool's windows
-        // as soon as it hears, and anything still held would be one of them.
-        drop(host);
+    let (while_held, trap, after) = with_held(PLAIN, |d| {
+        assert_eq!(call(&d, TWICE, &[21]), HeldCallOutcome::Results(vec![42]));
+        let while_held = take_window().is_some();
+        let trap = d.finish_held();
+        drop(d);
+        let after = take_window().is_some();
         (while_held, trap, after)
     });
-    assert!(!while_held, "a held domain on {on:?} keeps its window");
+    assert!(!while_held, "a held domain keeps its window");
     assert_eq!(trap, None);
-    assert!(after, "its end on {on:?} hands the window back");
+    assert!(after, "its end hands the window back");
     drop(others);
 }
 
-/// What a held domain's call costs its caller on each executor, best of five rounds (a perf probe, run
-/// on demand, not in CI):
+/// What a held domain's call costs its caller, best of six rounds (a perf probe, run on demand,
+/// not in CI):
 ///
 ///   cargo test --release -p temen-run --test held_domain_pool -- --ignored --nocapture
 #[test]
@@ -199,20 +194,19 @@ fn held_call_cost() {
     let _turn = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
     const N: i64 = 100_000;
     println!("\na held domain's call of `twice`, {N} a round:");
-    for on in [Executor::TreeWalker, Executor::Jit] {
-        let ns = with_held(on, PLAIN, |d| {
-            let mut best = f64::INFINITY;
-            for _ in 0..6 {
-                let t = std::time::Instant::now();
-                for x in 0..N {
-                    assert_eq!(call(&d, TWICE, &[x]), Reply::Results(vec![2 * x]));
-                }
-                best = best.min(t.elapsed().as_nanos() as f64 / N as f64);
+    let ns = with_held(PLAIN, |d| {
+        let mut best = f64::INFINITY;
+        for _ in 0..6 {
+            let t = std::time::Instant::now();
+            for x in 0..N {
+                assert_eq!(call(&d, TWICE, &[x]), HeldCallOutcome::Results(vec![2 * x]));
             }
-            best
-        });
-        println!("  {on:?}: {ns:.0} ns a call");
-    }
+            best = best.min(t.elapsed().as_nanos() as f64 / N as f64);
+        }
+        let _ = d.finish_held();
+        best
+    });
+    println!("  Cranelift: {ns:.0} ns a call");
 }
 
 /// On the JIT, each call runs on its caller's thread, and one that parks resumes there (D2(a),
@@ -222,9 +216,9 @@ fn held_call_cost() {
 #[test]
 fn no_pool_worker_runs_a_call_on_the_jit() {
     let _turn = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
-    let trap = with_held(Executor::Jit, WITH_WORKER, |d| {
+    let trap = with_held(WITH_WORKER, |d| {
         for x in 0..10 {
-            assert_eq!(call(&d, TWICE, &[x]), Reply::Results(vec![2 * x]));
+            assert_eq!(call(&d, TWICE, &[x]), HeldCallOutcome::Results(vec![2 * x]));
         }
         let d = Arc::new(d);
         let waiter = std::thread::spawn({
@@ -233,11 +227,17 @@ fn no_pool_worker_runs_a_call_on_the_jit() {
         });
         // Let the waiter park first; if it has not, it finds the signal and answers the same.
         std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(call(&d, SIGNAL, &[]), Reply::Results(vec![1]));
-        assert_eq!(waiter.join().expect("the waiter"), Reply::Results(vec![1]));
-        assert_eq!(call(&d, JOIN_WORKER, &[]), Reply::Results(vec![70]));
+        assert_eq!(call(&d, SIGNAL, &[]), HeldCallOutcome::Results(vec![1]));
+        assert_eq!(
+            waiter.join().expect("the waiter"),
+            HeldCallOutcome::Results(vec![1])
+        );
+        assert_eq!(
+            call(&d, JOIN_WORKER, &[]),
+            HeldCallOutcome::Results(vec![70])
+        );
         let d = Arc::into_inner(d).expect("the waiter let go");
-        d.end().1
+        d.finish_held()
     });
     assert_eq!(trap, None);
 }

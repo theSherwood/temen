@@ -11,20 +11,36 @@
 //! `run_with_host`, the JIT via the embedder's `temen_run::jit_cap_run` (which gives a concurrent
 //! module the serialized thunk, #1166).
 
-use temen_interp::{run_with_host, BoundImport, Host, MemLayout, Value};
-use temen_jit::JitOutcome;
+use std::time::Duration;
+use temen_ir::Value;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, exit_values, run as runtime_run, BlockingState, GrantKind,
+    ImportSlotRule, InitialGrant, RunConfig, RunMode, StdPowerbox,
+};
 
-/// Transpile WAT with capability imports, verify, then run export `entry` on interp + JIT under a
-/// `Host` the same `bind` populates on each — granting the capabilities and returning the manifest
-/// bindings in import order, which are installed with [`Host::set_import_bindings`] (slot `i` =
-/// import `i`; no handle args, the phase-3 ABI). Asserts the single i64/i32 result agrees across
-/// backends and returns it.
-fn run_import(
-    wat: &str,
-    entry: &str,
-    bind: impl Fn(&mut Host) -> Vec<BoundImport>,
-    args: &[Value],
-) -> i64 {
+fn configure_imports(cfg: &mut RunConfig, slots: &[(&str, u32)]) {
+    let std_pb = StdPowerbox::new(Vec::new());
+    std_pb.set_stepping_clock_ns(0, 1);
+    std_pb.configure_run(cfg);
+    cfg.initial_grants.push(InitialGrant {
+        name: "blocking".into(),
+        kind: GrantKind::Blocking(BlockingState::new(Duration::ZERO)),
+    });
+    cfg.import_slot_rules = slots
+        .iter()
+        .map(|&(grant_name, op)| {
+            Some(ImportSlotRule::NamedOp {
+                grant_name: grant_name.into(),
+                op,
+            })
+        })
+        .collect();
+}
+
+/// Transpile WAT with capability imports, verify, then run export `entry` on Bytecode (Parallel) +
+/// Cranelift JIT under identical `temen-runtime` powerbox grants and manifest slot bindings.
+/// Asserts the single i64/i32 result agrees across backends and returns it.
+fn run_import(wat: &str, entry: &str, slots: &[(&str, u32)], args: &[Value]) -> i64 {
     let wasm = wat::parse_str(wat).expect("assemble wat");
     let t = temen_wasm::transpile(&wasm).expect("transpile");
     temen_verify::verify_module(&t.module).expect("verify transpiled IR");
@@ -35,21 +51,7 @@ fn run_import(
         .unwrap_or_else(|| panic!("no export {entry}"))
         .1;
 
-    // Interpreter: grant the caps and bind the manifest slots; the entry takes only its wasm params.
-    let mut hi = Host::new();
-    let bi = bind(&mut hi);
-    hi.set_import_bindings(bi.clone());
-    let mut fuel = 100_000_000u64;
-    let interp = run_with_host(&t.module, idx, args, &mut fuel, &mut hi).expect("interp run");
-
-    // JIT: the same grants + bindings (so the handle encoding matches), run the embedder's way —
-    // `call.import` dispatches host-side through the same bindings. `jit_cap_run` gives a module that
-    // spawns threads the locked thunk; the unlocked one raced the `Host` across workers (#1166).
-    let mut hj = Host::new();
-    let bj = bind(&mut hj);
-    assert_eq!(bi, bj, "binding encoding must match across hosts");
-    hj.set_import_bindings(bj);
-    let slots: Vec<i64> = args
+    let raw_args: Vec<i64> = args
         .iter()
         .map(|v| match v {
             Value::I32(x) => *x as i64,
@@ -57,52 +59,45 @@ fn run_import(
             other => panic!("unsupported arg {other:?}"),
         })
         .collect();
-    let jit = match temen_run::jit_cap_run(
-        &t.module,
-        idx,
-        &slots,
-        &MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit compile")
-    .0
-    {
-        JitOutcome::Returned(v) => v,
-        other => panic!("jit did not return: {other:?}"),
+    let is_i32 = matches!(
+        t.module.funcs[idx as usize].results.first(),
+        Some(temen_ir::ValType::I32)
+    );
+
+    let run_engine = |engine| {
+        let mut cfg = RunConfig {
+            mode: RunMode::Parallel,
+            limits: temen_runtime::temen_kernel::Limits {
+                fuel: 100_000_000,
+                ..temen_runtime::temen_kernel::Limits::default()
+            },
+            reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+            ..RunConfig::default()
+        };
+        configure_imports(&mut cfg, slots);
+        let out = runtime_run(engine, idx, &raw_args, cfg);
+        let vals = exit_values(&out.exit).unwrap_or_else(|| panic!("run failed: {:?}", out.exit));
+        if is_i32 {
+            vals[0] as u32 as i64 & 0xFFFF_FFFF
+        } else {
+            vals[0]
+        }
     };
 
-    let iv = match interp[0] {
-        Value::I64(x) => x,
-        Value::I32(x) => x as i64,
-        other => panic!("unexpected interp value {other:?}"),
-    };
-    let jv = match t.module.funcs[idx as usize].results[0] {
-        temen_ir::ValType::I32 => jit[0] as u32 as i64 & 0xFFFF_FFFF,
-        _ => jit[0],
-    };
-    let iv_cmp = match t.module.funcs[idx as usize].results[0] {
-        temen_ir::ValType::I32 => iv as u32 as i64 & 0xFFFF_FFFF,
-        _ => iv,
-    };
-    assert_eq!(iv_cmp, jv, "interp != jit (result {iv} vs {})", jit[0]);
-    iv
+    let bc = run_engine(compile_bytecode(&t.module).expect("bytecode compile"));
+    let jit = run_engine(compile_cranelift(&t.module).expect("jit compile"));
+    assert_eq!(bc, jit, "bytecode != jit (result {bc} vs {jit})");
+    bc
 }
 
-/// The same deterministic transform the `Blocking` capability's `work(arg)` applies (op 0). Mirrors
-/// `temen_interp::Host::mix` so the test can compute the oracle independently.
+/// The same deterministic transform the `Blocking` capability's `work(arg)` applies (op 0).
 fn mix(arg: i64) -> i64 {
     arg.wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407)
 }
 
-/// One `Blocking`-cap binding (type_id 10, op 0) for a module whose only import is `("10","0")`.
-fn bind_blocking(h: &mut Host) -> Vec<BoundImport> {
-    let bh = h.grant_blocking(std::time::Duration::ZERO, None);
-    vec![BoundImport::required(10, 0, bh)]
-}
+/// One `Blocking`-cap binding (op 0) for a module whose only import is `("10","0")`.
+const BIND_BLOCKING: &[(&str, u32)] = &[("blocking", 0)];
 
 /// A `call` to an imported **no-arg** capability op (Clock.now — type_id 2, op 0, `() -> i64`):
 /// loop-call it `N` times and sum. The reference clock is deterministic (0, 1, 2, …), so the sum is
@@ -123,12 +118,7 @@ fn import_clock_now_loop_sum() {
     (local.get $acc)))
 "#;
     let n = 12i64;
-    let got = run_import(
-        wat,
-        "run",
-        |h| vec![BoundImport::required(2, 0, h.grant_clock())],
-        &[Value::I64(n)],
-    );
+    let got = run_import(wat, "run", &[("clock", 0)], &[Value::I64(n)]);
     assert_eq!(got, n * (n - 1) / 2);
 }
 
@@ -151,7 +141,7 @@ fn import_blocking_work_sum() {
     (local.get $acc)))
 "#;
     let n = 10i64;
-    let got = run_import(wat, "run", bind_blocking, &[Value::I64(n)]);
+    let got = run_import(wat, "run", BIND_BLOCKING, &[Value::I64(n)]);
     let want: i64 = (0..n).map(mix).fold(0i64, |a, x| a.wrapping_add(x));
     assert_eq!(got, want);
 }
@@ -170,7 +160,7 @@ fn import_reaches_through_defined_call() {
     (call $helper (local.get $a))))
 "#;
     let a = 7i64;
-    let got = run_import(wat, "run", bind_blocking, &[Value::I64(a)]);
+    let got = run_import(wat, "run", BIND_BLOCKING, &[Value::I64(a)]);
     assert_eq!(got, mix(a).wrapping_add(mix(a + 1)));
 }
 
@@ -191,9 +181,9 @@ fn import_reaches_through_call_indirect() {
   (func (export "run") (param $sel i32) (param $x i64) (result i64)
     (call_indirect (type $unary) (local.get $x) (local.get $sel))))
 "#;
-    let got_a = run_import(wat, "run", bind_blocking, &[Value::I32(0), Value::I64(5)]);
+    let got_a = run_import(wat, "run", BIND_BLOCKING, &[Value::I32(0), Value::I64(5)]);
     assert_eq!(got_a, mix(5));
-    let got_b = run_import(wat, "run", bind_blocking, &[Value::I32(1), Value::I64(5)]);
+    let got_b = run_import(wat, "run", BIND_BLOCKING, &[Value::I32(1), Value::I64(5)]);
     assert_eq!(got_b, mix(5).wrapping_add(1));
 }
 
@@ -236,19 +226,7 @@ fn import_multiple_interfaces_bind_distinct_slots() {
     (i64.add (call $now) (call $work (i64.const 5)))))
 "#;
     // Slot 0 = Clock, slot 1 = Blocking (import order). The reference clock's first read is 0.
-    let got = run_import(
-        wat,
-        "f",
-        |h| {
-            let c = h.grant_clock();
-            let b = h.grant_blocking(std::time::Duration::ZERO, None);
-            vec![
-                BoundImport::required(2, 0, c),
-                BoundImport::required(10, 0, b),
-            ]
-        },
-        &[],
-    );
+    let got = run_import(wat, "f", &[("clock", 0), ("blocking", 0)], &[]);
     assert_eq!(got, mix(5), "clock.now (=0) + work(5) (=mix(5))");
 }
 
@@ -267,29 +245,16 @@ fn import_two_slots_reach_through_defined_call() {
   (func (export "f") (result i64)
     (i64.add (call $step (i64.const 5)) (call $step (i64.const 7)))))
 "#;
-    let got = run_import(
-        wat,
-        "f",
-        |h| {
-            let c = h.grant_clock();
-            let b = h.grant_blocking(std::time::Duration::ZERO, None);
-            vec![
-                BoundImport::required(2, 0, c),
-                BoundImport::required(10, 0, b),
-            ]
-        },
-        &[],
-    );
+    let got = run_import(wat, "f", &[("clock", 0), ("blocking", 0)], &[]);
     // step(5): clock=0 + mix(5). step(7): clock=1 + mix(7). Sum = 1 + mix(5) + mix(7).
     assert_eq!(got, 1i64.wrapping_add(mix(5)).wrapping_add(mix(7)));
 }
 
 /// **`wasi:thread/spawn` *alongside* a capability import** (§12). The import bindings are instance
-/// state on the shared `Host`, so a spawned worker's `call.import` dispatches through them with no
+/// state on the domain powerbox, so a spawned worker's `call.import` dispatches through them with no
 /// per-spawn plumbing (the old window handle stash is gone — IMPORTS.md phase 3). Here each of `n`
 /// workers computes `work(its start_arg)` (the `Blocking` capability, a deterministic `mix`) and
-/// atomically adds it to a shared sum — which is `Σ mix(i)` on every interleaving (so interp's M:N
-/// executor and the JIT's real OS threads must agree).
+/// atomically adds it to a shared sum — which is `Σ mix(i)` on every interleaving.
 #[test]
 fn spawn_alongside_capability_import() {
     let wat = r#"
@@ -319,7 +284,7 @@ fn spawn_alongside_capability_import() {
     (i64.atomic.load (i32.const 16392))))
 "#;
     let n = 6i64;
-    let got = run_import(wat, "run", bind_blocking, &[Value::I32(n as i32)]);
+    let got = run_import(wat, "run", BIND_BLOCKING, &[Value::I32(n as i32)]);
     let want: i64 = (0..n).map(mix).fold(0i64, |a, x| a.wrapping_add(x));
     assert_eq!(got, want, "Σ mix(i) over {n} spawned workers using the cap");
 }

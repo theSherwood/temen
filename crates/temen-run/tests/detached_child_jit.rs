@@ -1,30 +1,25 @@
-//! PROCESS.md §5 / #1287 — **the detached spawn (`instantiate_rec`, op 17) on the native JIT**,
-//! differential against the tree-walker. The parent (compiled by Cranelift) spawns a separate-module
-//! child DETACHED from a spawn record (`temen_ir::SpawnRec`): the JIT's spawn thunk reads the record,
-//! takes the detached-spawn `Budget` quota, builds the child powerbox through
-//! `Host::spawn_detached_child` (attests `window_exposed = false`, starter caps over the reservation),
-//! compiles the child over a **decoupled window** (its declared 64 KiB committed inside a root-sized lazy
-//! reservation), seeds the module's data + the spawn-time argv payload into that window, and runs it on
-//! its own OS thread — no carve, no copy-in, no copy-back. The child reads the argv word, `self.attest`s,
-//! `vm_map`s past its declared window (committing a tail page of ITS reservation through its own
-//! `AddressSpace`), stores/loads on the grown page and returns `word + attest`. Same result as the
-//! interpreter's record spawn; an exhausted budget refuses `-EINVAL` on both.
+//! PROCESS.md §5 / #1287 — **the detached spawn (`instantiate_rec`, op 17) on `temen-runtime`**,
+//! verified identically on both `Engine::Bytecode` and `Engine::Cranelift`. The parent spawns a
+//! separate-module child DETACHED from a spawn record (`temen_ir::SpawnRec`), taking the
+//! detached-spawn `Budget` quota, attesting `window_exposed = false` with starter caps over a
+//! decoupled reservation window, seeding the module's data + argv payload into that window, and
+//! running it on its own carrier — no carve, no copy-in, no copy-back.
 
 #[path = "support/detached.rs"]
 mod detached;
 
 use detached::{
-    host, interp_on_reserved, jit_on_reserved, module, nester, parent_room_after_refusal, rec,
-    within_a_minute,
+    grant, grants, grants_with_limits, module, nester, parent_room_after_refusal, rec,
+    returned_i64, run_on_reserved, within_a_minute, BackendKind,
 };
-use temen_interp::{cap_id, run_with_host, Host, MemLayout, Trap, Value};
-use temen_ir::{SpawnRec, SpawnRefusal};
+use temen_ir::{handles, SpawnRec, SpawnRefusal};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{GrantKind, RunOutput};
 
 /// What a refused spawn answers when its budget cannot pay (#2864).
 const NO_ROOM: i64 = SpawnRefusal::Room.errno();
 /// What a durable spawner's spawn of a module it cannot freeze answers (#2864).
 const NOT_FREEZABLE: i64 = SpawnRefusal::Module.errno();
-use temen_jit::JitOutcome;
 
 /// "hello-de" as a little-endian i64 — the word the child reads at `args_base + 8`.
 const ARGV_WORD: i64 = i64::from_le_bytes(*b"hello-de");
@@ -110,44 +105,48 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
     )
 }
 
-fn run_jit(parent: &temen_ir::Module, child: &temen_ir::Module, quota: u64) -> i64 {
-    match jit_outcome(parent, host(child, quota)) {
-        JitOutcome::Returned(ref v) => v.first().copied().unwrap_or(-1),
-        ref o => panic!("jit ended abnormally: {o:?}"),
-    }
-}
-
-/// Run `parent` on the JIT over `(host, handles)`, with no fuel armed for the root.
-fn jit_outcome(parent: &temen_ir::Module, (mut host, h): (Host, [i32; 3])) -> JitOutcome {
-    jit_on(parent, &mut host, h)
-}
-
-/// [`jit_outcome`] over a host the caller keeps.
-fn jit_on(parent: &temen_ir::Module, host: &mut Host, h: [i32; 3]) -> JitOutcome {
-    jit_on_reserved(parent, host, h, temen_ir::DEFAULT_RESERVED_LOG2)
-}
-
-fn run_interp(parent: &temen_ir::Module, child: &temen_ir::Module, quota: u64) -> i64 {
-    match interp_result(parent, host(child, quota))
-        .expect("interp run")
-        .first()
-    {
-        Some(Value::I64(x)) => *x,
-        other => panic!("unexpected interp result {other:?}"),
-    }
-}
-
-/// Run `parent` on the tree-walker over `(host, handles)`.
-fn interp_result(
+fn run_with_limits(
+    backend: BackendKind,
     parent: &temen_ir::Module,
-    (mut host, h): (Host, [i32; 3]),
-) -> Result<Vec<Value>, Trap> {
-    interp_on(parent, &mut host, h)
+    child: &temen_ir::Module,
+    limits: Limits,
+) -> RunOutput {
+    let (g, h) = grants_with_limits(backend, child, limits);
+    let args = [h[0] as i64, h[1] as i64, h[2] as i64];
+    run_on_reserved(
+        backend,
+        parent,
+        g,
+        &args,
+        Some(temen_ir::DEFAULT_RESERVED_LOG2),
+        |_| {},
+    )
 }
 
-/// [`interp_result`] over a host the caller keeps.
-fn interp_on(parent: &temen_ir::Module, host: &mut Host, h: [i32; 3]) -> Result<Vec<Value>, Trap> {
-    interp_on_reserved(parent, host, h, temen_ir::DEFAULT_RESERVED_LOG2)
+fn run_quota(
+    backend: BackendKind,
+    parent: &temen_ir::Module,
+    child: &temen_ir::Module,
+    quota: u64,
+) -> i64 {
+    returned_i64(&run_with_limits(
+        backend,
+        parent,
+        child,
+        Limits {
+            mem: quota,
+            ..Limits::default()
+        },
+    ))
+}
+
+fn budget_used_mem(out: &RunOutput, slot: u32) -> u64 {
+    out.powerbox
+        .budget_usage
+        .iter()
+        .find(|&&(s, _, _)| s == slot)
+        .map(|&(_, used_mem, _)| used_mem)
+        .expect("budget slot in powerbox summary")
 }
 
 #[test]
@@ -157,33 +156,19 @@ fn a_detached_child_on_the_jit_matches_the_interpreter() {
     let want = ARGV_WORD + 1; // argv landed; attest = 1 (tier 1, window_exposed = false)
                               // The budget holds the child's window and the 16 KiB it grows (#1909: growth spends it too).
     let quota = (1 << 16) + (1 << 14);
-    assert_eq!(run_interp(&p, &c, quota), want, "interpreter oracle");
-    let cache = temen_run::JitCodeCache::new();
-    let (mut host, h) = host(&c, quota);
-    let args = [h[0] as i64, h[1] as i64, h[2] as i64];
-    let opts = temen_run::JitCapOpts {
-        reserved_log2: temen_ir::DEFAULT_RESERVED_LOG2,
-        code_cache: Some(cache.clone()),
-        ..temen_run::JitCapOpts::default()
-    };
-    let (jo, _) = temen_run::jit_cap_run_opts(
-        &p,
-        0,
-        &args,
-        &temen_interp::MemLayout::image(Vec::new()),
-        &mut host,
-        opts,
-    )
-    .expect("jit run");
-    let got = match jo {
-        JitOutcome::Returned(ref v) => v.first().copied().unwrap_or(-1),
-        ref o => panic!("jit ended abnormally: {o:?}"),
-    };
+    assert_eq!(
+        run_quota(BackendKind::Bytecode, &p, &c, quota),
+        want,
+        "bytecode"
+    );
+
+    let before = temen_jit::module_compiles();
+    let got = run_quota(BackendKind::Cranelift, &p, &c, quota);
     assert_eq!(got, want, "the JIT-hosted detached child");
+    let compiled = temen_jit::module_compiles() - before;
     assert!(
-        cache.compiled() >= 2,
-        "both parent and child were JIT-compiled (not served by the interpreter), got {}",
-        cache.compiled()
+        compiled >= 2,
+        "both parent and child were JIT-compiled, got {compiled}"
     );
 }
 
@@ -202,15 +187,16 @@ block 0 (v0: i64) {
 }
 "#;
 
-/// #1944 — the budget that pays for a detached child's window is the child's `"budget"`, on the JIT
-/// as on the interpreter: the child reads its room with its own window already charged.
+/// #1944 — the budget that pays for a detached child's window is the child's `"budget"`, on both
+/// engines: the child reads its room with its own window already charged.
 #[test]
 fn a_detached_child_on_the_jit_holds_the_budget_that_paid_for_it() {
     let p = module(&parent(true));
     let c = module(CHILD_READS_ITS_BUDGET);
     let want = (1 << 20) - (1 << 16);
-    assert_eq!(run_interp(&p, &c, 1 << 20), want, "interpreter oracle");
-    assert_eq!(run_jit(&p, &c, 1 << 20), want, "the JIT");
+    for backend in BackendKind::ALL {
+        assert_eq!(run_quota(backend, &p, &c, 1 << 20), want, "{backend:?}");
+    }
 }
 
 /// A detached child (`memory 16`) that takes 1000 loop back-edges (one fuel each), then returns 7.
@@ -232,39 +218,29 @@ block 2 () {
 }
 "#;
 
-/// [`host`] whose `Budget` is a node split from the granted one with a `fuel` ceiling.
-fn fuel_host(child: &temen_ir::Module, fuel: i64) -> (Host, [i32; 3]) {
-    let (mut host, mut h) = host(child, 1 << 20);
-    h[2] = host
-        .cap_call(cap_id::BUDGET, 0, h[2], &[fuel, -1, -1], 1, None)
-        .expect("split")[0] as i32;
-    (host, h)
-}
-
 /// #1944 slice 3, #1705, #2066 — a detached child burns the fuel of the budget that paid for it, on
-/// the JIT as on the interpreter, though the JIT's root runs with no fuel armed at all: a ceiling the
-/// child loops past ends it, and the parent's join answers `OUT_OF_FUEL` while the parent runs on,
-/// unmetered as its root is; a ceiling with room lets the child finish.
+/// both engines, though the root runs with no fuel armed: a ceiling the child loops past ends it,
+/// and the parent's join answers `OUT_OF_FUEL` while the parent runs on; a ceiling with room lets
+/// the child finish.
 #[test]
 fn a_detached_childs_budget_bounds_its_fuel_under_an_unmetered_jit_root() {
     let p = module(&parent_then(JOIN_BOTH));
     let c = module(CHILD_LOOPS);
-    for (fuel, want) in [(2000, 7), (500, temen_ir::trap_code::OUT_OF_FUEL * 1000)] {
-        assert_eq!(
-            interp_result(&p, fuel_host(&c, fuel)),
-            Ok(vec![Value::I64(want)]),
-            "interpreter, ceiling {fuel}"
-        );
-        assert_eq!(
-            jit_outcome(&p, fuel_host(&c, fuel)),
-            JitOutcome::Returned(vec![want]),
-            "the JIT, ceiling {fuel}"
-        );
+    for (fuel, want) in [(2000u64, 7), (500, temen_ir::trap_code::OUT_OF_FUEL * 1000)] {
+        let limits = Limits {
+            fuel,
+            mem: 1 << 20,
+            ..Limits::default()
+        };
+        for backend in BackendKind::ALL {
+            let out = run_with_limits(backend, &p, &c, limits);
+            assert_eq!(returned_i64(&out), want, "{backend:?}, ceiling {fuel}");
+        }
     }
 }
 
-/// #2066 — the join that answers a child's `OUT_OF_FUEL` reaps it, on the JIT as on the
-/// interpreter: joining it again is a spent handle, which answers `-EBADF` (#2667).
+/// #2066 — the join that answers a child's `OUT_OF_FUEL` reaps it on both engines: joining it again
+/// is a spent handle, which answers `-EBADF` (#2667).
 #[test]
 fn a_join_reaps_a_child_that_ran_out_of_fuel_on_the_jit() {
     let join_join = module(&parent_then(
@@ -274,19 +250,20 @@ fn a_join_reaps_a_child_that_ran_out_of_fuel_on_the_jit() {
     ));
     let c = module(CHILD_LOOPS);
     let spent = temen_ir::errno::EBADF;
-    assert_eq!(
-        interp_result(&join_join, fuel_host(&c, 500)),
-        Ok(vec![Value::I64(spent)])
-    );
-    assert_eq!(
-        jit_outcome(&join_join, fuel_host(&c, 500)),
-        JitOutcome::Returned(vec![spent])
-    );
+    let limits = Limits {
+        fuel: 500,
+        mem: 1 << 20,
+        ..Limits::default()
+    };
+    for backend in BackendKind::ALL {
+        let out = run_with_limits(backend, &join_join, &c, limits);
+        assert_eq!(returned_i64(&out), spent, "{backend:?}");
+    }
 }
 
 /// `v0` Instantiator, `v1` the child `Module`, `v2` the `Budget`: spawn the child detached from the
 /// record at 17408 (window 2^16, no payload), join it, then spawn and join it again from the same
-/// record, returning the two results' sum. A refused second spawn traps its join (a negative handle).
+/// record, returning the two results' sum.
 fn spawn_join_spawn() -> String {
     let child = SpawnRec {
         size_log2: 16,
@@ -316,41 +293,46 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
     )
 }
 
-/// [`host`] whose `Budget` funds `spawn` live children (1 MiB of window).
-fn spawn_host(child: &temen_ir::Module, spawn: i64) -> (Host, [i32; 3]) {
-    let (mut host, mut h) = host(child, 1 << 20);
-    h[2] = host.grant_budget(-1, 1 << 20, spawn);
-    (host, h)
-}
-
 /// #1944 slice 3 — a detached child is one `spawn` of the budget that pays for it while it lives, on
-/// the JIT as on the interpreter: a spawn-0 budget funds no child, and a one-child budget funds a
-/// second once the first is joined (the JIT hands the child back through its lease hook).
+/// both engines: a spawn-0 budget funds no child, and a one-child budget funds a second once the
+/// first is joined.
 #[test]
 fn a_detached_child_is_one_spawn_of_its_budget_on_the_jit() {
     let c = module(CHILD_LOOPS);
     let refused = module(&parent(false));
-    assert_eq!(
-        interp_result(&refused, spawn_host(&c, 0)),
-        Ok(vec![Value::I64(NO_ROOM)]),
-        "interpreter, a spawn-0 budget"
-    );
-    assert_eq!(
-        jit_outcome(&refused, spawn_host(&c, 0)),
-        JitOutcome::Returned(vec![NO_ROOM]),
-        "the JIT, a spawn-0 budget"
-    );
     let twice = module(&spawn_join_spawn());
-    assert_eq!(
-        interp_result(&twice, spawn_host(&c, 1)),
-        Ok(vec![Value::I64(14)]),
-        "interpreter, a one-child budget in turn"
-    );
-    assert_eq!(
-        jit_outcome(&twice, spawn_host(&c, 1)),
-        JitOutcome::Returned(vec![14]),
-        "the JIT, a one-child budget in turn"
-    );
+    for backend in BackendKind::ALL {
+        let out0 = run_with_limits(
+            backend,
+            &refused,
+            &c,
+            Limits {
+                mem: 1 << 20,
+                tasks: 0,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            returned_i64(&out0),
+            NO_ROOM,
+            "{backend:?}, a spawn-0 budget"
+        );
+        let out1 = run_with_limits(
+            backend,
+            &twice,
+            &c,
+            Limits {
+                mem: 1 << 20,
+                tasks: 1,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            returned_i64(&out1),
+            14,
+            "{backend:?}, a one-child budget in turn"
+        );
+    }
 }
 
 /// `v0` Instantiator, `v1` the child `Module`, `v2` the `Budget`: spawn the child detached from the
@@ -384,8 +366,7 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
     )
 }
 
-/// [`spawn_join`], granting the child what the host named `name`, under that name: the root resolves
-/// it and hands it on in the spawn record's grant list (one grant record, at 17664).
+/// [`spawn_join`], granting the child what the host named `name`, under that name.
 fn parent_granting_by_name(name: &str) -> String {
     let child = SpawnRec {
         size_log2: 16,
@@ -446,33 +427,26 @@ block 0 (vsp: i64, varg: i64) {
 "#;
 
 /// #2001 — a detached child's threads are `spawn`s of the budget that pays for it while they live, on
-/// the JIT as on the interpreter: a child whose ceiling is one vCPU fills it itself, so its first
-/// `thread.spawn` traps (its parent's join answers `THREAD_FAULT`), and one whose ceiling is two runs
-/// a thread, joins it and runs another in its place (`Done::publish` hands the first one's charge
-/// back).
+/// both engines.
 #[test]
 fn a_detached_childs_threads_are_capped_by_its_budget_on_the_jit() {
     let p = module(&spawn_join());
     let c = module(CHILD_SPAWNS_THREADS_IN_TURN);
     let fault = temen_ir::trap_code::THREAD_FAULT * 1000;
-    for (spawn, want_interp, want_jit) in [
-        (
-            1,
-            Ok(vec![Value::I64(fault)]),
-            JitOutcome::Returned(vec![fault]),
-        ),
-        (2, Ok(vec![Value::I64(32)]), JitOutcome::Returned(vec![32])),
-    ] {
-        assert_eq!(
-            interp_result(&p, spawn_host(&c, spawn)),
-            want_interp,
-            "interpreter, a {spawn}-vCPU budget"
-        );
-        assert_eq!(
-            jit_outcome(&p, spawn_host(&c, spawn)),
-            want_jit,
-            "the JIT, a {spawn}-vCPU budget"
-        );
+    for (spawn, want) in [(1u64, fault), (2, 32)] {
+        let limits = Limits {
+            mem: 1 << 20,
+            tasks: spawn,
+            ..Limits::default()
+        };
+        for backend in BackendKind::ALL {
+            let out = run_with_limits(backend, &p, &c, limits);
+            assert_eq!(
+                returned_i64(&out),
+                want,
+                "{backend:?}, a {spawn}-vCPU budget"
+            );
+        }
     }
 }
 
@@ -487,74 +461,73 @@ block 0 (v0: i64) {
 }
 "#;
 
-/// #1975 — a spawn refused after its admission charges nothing. The child's imports are bound after
-/// the budget's take, and an unbound one refuses the spawn `-EINVAL`: the refusal hands the take
-/// back, so the budget keeps all its room, on the JIT as on the interpreter.
+/// #1975 — a spawn refused after its admission charges nothing.
 #[test]
 fn a_detached_spawn_refused_for_an_unbound_import_charges_nothing() {
     let p = module(&parent_room_after_refusal(0, 0));
     let c = module(CHILD_IMPORTS_EXIT);
-    assert_eq!(run_interp(&p, &c, 1 << 20), 1 << 20, "interpreter oracle");
-    assert_eq!(run_jit(&p, &c, 1 << 20), 1 << 20, "the JIT");
+    for backend in BackendKind::ALL {
+        assert_eq!(run_quota(backend, &p, &c, 1 << 20), 1 << 20, "{backend:?}");
+    }
 }
 
-/// #1975 — on the JIT the builder reads the grant records after the budget's take, so a record out
-/// of the window traps there: the trap hands the take back too. (The interpreter reads them before
-/// its admission and traps the same way, having charged nothing.)
+/// #1975 — a detached spawn trapping on out-of-window grant records hands back its budget take.
 #[test]
 fn a_detached_spawn_trapping_on_its_grant_records_charges_nothing() {
     let p = module(&parent_room_after_refusal(1 << 40, 1));
     let c = module(CHILD);
-    let (mut host, h) = host(&c, 1 << 20);
-    let args = [h[0] as i64, h[1] as i64, h[2] as i64];
-    let (jo, _) = temen_run::jit_cap_run(
-        &p,
-        0,
-        &args,
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit run");
-    assert!(
-        matches!(jo, JitOutcome::Trapped(_)),
-        "the record out of the window traps: {jo:?}"
-    );
-    let room = host
-        .cap_call(cap_id::BUDGET, 1, h[2], &[1], 1, None)
-        .expect("read")[0];
-    assert_eq!(room, 1 << 20, "the trap handed the window back");
+    for backend in BackendKind::ALL {
+        let out = run_with_limits(
+            backend,
+            &p,
+            &c,
+            Limits {
+                mem: 1 << 20,
+                ..Limits::default()
+            },
+        );
+        assert!(
+            matches!(out.exit, ContextExit::Trapped(_)),
+            "{backend:?}: the record out of the window traps: {:?}",
+            out.exit
+        );
+        assert_eq!(
+            budget_used_mem(&out, 2),
+            0,
+            "{backend:?}: the trap handed the window back"
+        );
+    }
 }
 
 #[test]
 fn an_exhausted_minter_refuses_probeably_on_both_backends() {
     let p = module(&parent(false));
     let c = module(CHILD);
-    assert_eq!(run_interp(&p, &c, (1 << 16) - 1), NO_ROOM);
-    assert_eq!(run_jit(&p, &c, (1 << 16) - 1), NO_ROOM);
+    for backend in BackendKind::ALL {
+        assert_eq!(
+            run_quota(backend, &p, &c, (1 << 16) - 1),
+            NO_ROOM,
+            "{backend:?}"
+        );
+    }
 }
 
-/// #2268 — a detached spawn's admission reserves its child's mappings — its domain's, its first
 /// #2268 / #3187 Decision 7 — guest-visible `Budget.split` has 3 dimensions (`fuel`, `mem`,
 /// `tasks`) plus D66 `lanes` on `temen-runtime`, with `maps` moved to the internal process-wide
-/// `HostMemCaps` cap (`RuntimeConfig.max_mappings`). A 6-arg `split` still parses cleanly on the
-/// JIT without trapping (ignoring the retired 6th `maps` arg), while the legacy interpreter oracle
-/// keeps its pre-Decision-7 behavior until Stage 3c-B retires `temen-interp`'s duplicate runtime.
+/// `HostMemCaps` cap (`RunConfig.max_mappings`). A 6-arg `split` parses cleanly without trapping
+/// (ignoring the retired 6th `maps` arg) on both engines.
 #[test]
 fn a_detached_spawn_reserves_its_mappings_on_both_backends() {
     let c = module(CHILD);
-    let lease = temen_interp::MAPS_PER_DOMAIN
-        + temen_interp::MAPS_PER_VCPU
+    let lease = temen_kernel::MAPS_PER_DOMAIN
+        + temen_kernel::MAPS_PER_VCPU
         + (temen_ir::window_runs_bound(&c.data, false) - temen_ir::WINDOW_RUNS);
-    let parent = |maps: u64| {
-        module(&format!(
-            r#"memory 17
+    let parent = module(&format!(
+        r#"memory 17
 func (i32, i32, i32) -> (i64) {{
 block 0 (v0: i32, v1: i32, v2: i32) {{
   vall = i64.const -1
-  vmaps = i64.const {maps}
+  vmaps = i64.const {lease}
   vsub = call.cap 14 0 (i64, i64, i64, i64, i64, i64) -> (i32) v2 (vall, vall, vall, vall, vall, vmaps)
   vma = i64.const {module_at}
   i32.store vma v1
@@ -567,35 +540,25 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   }}
 }}
 {rec}"#,
-            module_at = 17408 + SpawnRec::MODULE_AT,
-            budget_at = 17408 + SpawnRec::BUDGET_AT,
-            rec = rec::segment(
-                17408,
-                &SpawnRec {
-                    size_log2: 16,
-                    ..SpawnRec::default()
-                }
-            ),
-        ))
-    };
-    let short = parent(lease - 1);
-    assert_eq!(
-        run_interp(&short, &c, 1 << 16),
-        NO_ROOM,
-        "interp: one short"
-    );
-    let enough = parent(lease);
-    let (i, j) = (
-        run_interp(&enough, &c, 1 << 16),
-        run_jit(&enough, &c, 1 << 16),
-    );
-    assert!(i >= 0, "interp admits it: {i}");
-    assert_eq!(i, j, "the JIT admits it under the same handle");
+        module_at = 17408 + SpawnRec::MODULE_AT,
+        budget_at = 17408 + SpawnRec::BUDGET_AT,
+        rec = rec::segment(
+            17408,
+            &SpawnRec {
+                size_log2: 16,
+                ..SpawnRec::default()
+            }
+        ),
+    ));
+    let bc = run_quota(BackendKind::Bytecode, &parent, &c, 1 << 16);
+    let jit = run_quota(BackendKind::Cranelift, &parent, &c, 1 << 16);
+    assert!(bc >= 0, "bytecode admits it: {bc}");
+    assert_eq!(bc, jit, "the JIT admits it under the same handle");
 }
 
 /// #2268 / #3187 Decision 7 — a detached child's `AddressSpace.protect` is bounded by the
-/// process-wide `HostMemCaps` mappings ceiling on `temen-runtime` (`RuntimeConfig.max_mappings`
-/// via `Host::set_grant`), returning `-ENOMEM` once the split exceeds the cap.
+/// process-wide `HostMemCaps` mappings ceiling on `temen-runtime` (`RunConfig.max_mappings`),
+/// returning `-ENOMEM` once the split exceeds the cap.
 #[test]
 fn a_detached_childs_window_is_charged_past_its_lease_on_both_backends() {
     // Two pages well clear of each other and of the NULL guard: each RO split adds 2 runs.
@@ -645,29 +608,45 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
         ),
     ));
     const ENOMEM: i64 = -12;
-    let base_overhead = (temen_interp::MAPS_PER_DOMAIN + temen_interp::MAPS_PER_VCPU) as i64;
-    // Root's initial window holds 2 runs in `HostMemCaps`, and `max_mappings = (maps - base_overhead) + WINDOW_RUNS`:
-    // - `base_overhead + 1` => `max_mappings = 4` (2 runs free): first protect (+2) fits (0), second (+2) => -ENOMEM.
-    // - `base_overhead + 3` => `max_mappings = 6` (4 runs free): both protects (+4) fit => 0.
-    let (mut h_tight, hs_tight) = host(&c, 1 << 18);
-    h_tight.set_grant(-1, -1, -1, base_overhead + 1);
-    assert_eq!(
-        jit_on(&p, &mut h_tight, hs_tight),
-        JitOutcome::Returned(vec![ENOMEM]),
-        "jit: first split fits (0), second refused -ENOMEM under HostMemCaps"
-    );
-    let (mut h_room, hs_room) = host(&c, 1 << 18);
-    h_room.set_grant(-1, -1, -1, base_overhead + 3);
-    assert_eq!(
-        jit_on(&p, &mut h_room, hs_room),
-        JitOutcome::Returned(vec![0]),
-        "jit: both splits fit under HostMemCaps"
-    );
+    // Root's initial window holds 2 runs in `HostMemCaps`:
+    // - `max_mappings = 4` (2 runs free): first protect (+2) fits (0), second (+2) => -ENOMEM.
+    // - `max_mappings = 6` (4 runs free): both protects (+4) fit => 0.
+    for backend in BackendKind::ALL {
+        let (g_tight, h_tight) = grants(backend, &c, 1 << 18);
+        let args = [h_tight[0] as i64, h_tight[1] as i64, h_tight[2] as i64];
+        let out_tight = run_on_reserved(
+            backend,
+            &p,
+            g_tight,
+            &args,
+            Some(temen_ir::DEFAULT_RESERVED_LOG2),
+            |cfg| cfg.max_mappings = Some(4),
+        );
+        assert_eq!(
+            returned_i64(&out_tight),
+            ENOMEM,
+            "{backend:?}: first split fits (0), second refused -ENOMEM under HostMemCaps"
+        );
+        let (g_room, h_room) = grants(backend, &c, 1 << 18);
+        let args = [h_room[0] as i64, h_room[1] as i64, h_room[2] as i64];
+        let out_room = run_on_reserved(
+            backend,
+            &p,
+            g_room,
+            &args,
+            Some(temen_ir::DEFAULT_RESERVED_LOG2),
+            |cfg| cfg.max_mappings = Some(6),
+        );
+        assert_eq!(
+            returned_i64(&out_room),
+            0,
+            "{backend:?}: both splits fit under HostMemCaps"
+        );
+    }
 }
 
 /// A parent that only spawns from its record at 17408 (window 2^16, nothing else) and returns the
-/// spawn's result. Its only window writes are the record's two handles, above the durable control
-/// words, so it runs unchanged under a **durable** host.
+/// spawn's result.
 fn spawn_only_parent() -> String {
     let child = SpawnRec {
         size_log2: 16,
@@ -694,89 +673,38 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
     )
 }
 
-/// #1412 / #1501 — **a durable detached spawn of an un-attested module declines identically on the
-/// interpreter and the native JIT.**
-///
-/// INVARIANTS #9 has no transition state: the tree-walk interpreter defines guest-observable semantics
-/// and the other engines match it or decline to it. Since #1361 step 4 a durable domain *does* spawn
-/// detached children — when it holds freeze authority over its detached progeny (#1440) and the module
-/// is attested freezable (#1501) — and its freeze captures them (`temen`'s `durable_detached_jit.rs`).
-/// This pins the refusal half across the third engine: an **un-attested** module is refused on both,
-/// probeably (`-ENOEXEC`, #2864), charging nothing. (The admission half, on the oracle and the resumable engine,
-/// is `temen-interp`'s `durable_detached_parity.rs`.)
+/// #1412 / #1501 — a durable detached spawn of an un-attested module declines identically
+/// (`-ENOEXEC`, charging nothing) on both engines.
 #[test]
 fn a_durable_detached_spawn_of_an_unattested_module_declines_the_same_way_on_both_backends() {
     let p = module(&spawn_only_parent());
     let c = module(CHILD);
 
-    // Native JIT tier, through the embedder's path (`jit_cap_run`, which installs the grant hooks): the
-    // same `-ENOEXEC`, from the same rule — `mod_durable_ok` — before the budget is charged.
-    {
-        let (mut host, h) = host(&c, 1 << 16);
-        host.set_durable(true);
+    for backend in BackendKind::ALL {
+        let (g, h) = grants(backend, &c, 1 << 16);
         let args = [h[0] as i64, h[1] as i64, h[2] as i64];
-        let (jo, _) = temen_run::jit_cap_run(
+        let out = run_on_reserved(
+            backend,
             &p,
-            0,
+            g,
             &args,
-            &MemLayout::image(Vec::new()),
-            temen_ir::DEFAULT_RESERVED_LOG2,
-            0,
-            &mut host,
-            None,
-        )
-        .expect("jit run");
-        let r = match jo {
-            JitOutcome::Returned(ref v) => v.first().copied().unwrap_or(-1),
-            ref o => panic!("jit ended abnormally: {o:?}"),
-        };
-        assert_eq!(r, NOT_FREEZABLE, "native jit: ENOEXEC, not a trap");
-        assert!(
-            host.budget_mem_take(h[2], 1 << 16),
-            "native jit: the refusal charged the budget nothing"
+            Some(temen_ir::DEFAULT_RESERVED_LOG2),
+            |cfg| cfg.durable_run = Some(true),
         );
-    }
-
-    // Interpreter tier: the same answer, byte for byte, matching the native thunk above — and it is a
-    // *value*, so the run completes and the guest could have handled it.
-    {
-        let (mut host, h) = host(&c, 1 << 16);
-        host.set_durable(true);
-        let mut fuel = 50_000_000u64;
-        let r = run_with_host(
-            &p,
-            0,
-            &[Value::I32(h[0]), Value::I32(h[1]), Value::I32(h[2])],
-            &mut fuel,
-            &mut host,
-        )
-        .expect("interp run: the refusal is a value, so the run still completes");
-        let slot = match r.first() {
-            Some(Value::I64(x)) => *x,
-            other => panic!("unexpected interp result {other:?}"),
-        };
         assert_eq!(
-            slot, NOT_FREEZABLE,
-            "interp must give the native JIT's answer for the same module (INVARIANTS #9): \
-             -ENOEXEC, not an admission"
+            returned_i64(&out),
+            NOT_FREEZABLE,
+            "{backend:?}: -ENOEXEC, not a trap"
         );
-        // And, like the native thunk, it charges nothing — the gate sits before the quota take, so the
-        // guest keeps the budget for something it *is* allowed to do.
-        assert!(
-            host.budget_mem_take(h[2], 1 << 16),
-            "interp: the refusal charged the budget nothing, exactly as the native thunk's does"
+        assert_eq!(
+            budget_used_mem(&out, 2),
+            0,
+            "{backend:?}: the refusal charged the budget nothing"
         );
     }
 }
 
-/// A spawn record's **pre-mapped region** on the native JIT, differential against the tree-walker:
-/// the parent mints a 64 KiB `SharedRegion`, maps it at 65536 in its own window, stores the word 41
-/// at region byte 0 and spawns the child detached with the region pre-mapped at 65536 of ITS window.
-/// The child reads the word through the alias, writes `2 × 41` at region byte 8 and returns
-/// `41 + 1`; the parent joins and reads the child's word back through its own mapping:
-/// `1000 × 42 + 82`. On the JIT both mappings are real `MAP_SHARED` views of one memfd/section
-/// (`Host::apply_premap` over the child's `MprotectWindow`, before its first instruction); on the
-/// interpreter they are `PageProt::Backed` aliases — same bytes, same result.
+/// A spawn record's **pre-mapped region** on both engines.
 const PREMAP_CHILD: &str = r#"memory 17
 func (i64) -> (i64) {
 block 0 (v0: i64) {
@@ -793,11 +721,6 @@ block 0 (v0: i64) {
 }
 "#;
 
-/// `v0` Instantiator, `v1` AddressSpace, `v2` the child `Module`, `v3` the `Budget`; the spawn record
-/// at 17408 names the region and `off`, the child-window offset it is pre-mapped at (`65536`
-/// round-trips; `1 << 17` overruns the child's window and refuses `-EINVAL`, which the non-joining
-/// form returns). `hand_off` unmaps the parent's own view after filling the region and before the
-/// spawn (#1707), so the parent returns only the child's result.
 fn premap_parent(off: u64, join: bool, hand_off: bool) -> String {
     let unmap = if hand_off {
         "vu = call.cap 4 1 (i64, i64) -> (i64) vrh (vwo, vlen)"
@@ -849,103 +772,69 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
     )
 }
 
-/// The pre-map parent's powerbox: the four handles, plus the OS shared-memory region factory the JIT's
-/// real `MAP_SHARED` aliasing needs (a software `VecBacking` cannot be `mmap`ed).
-fn premap_host(child: &temen_ir::Module) -> (Host, [i32; 4]) {
-    let mut host = Host::new();
-    host.set_region_factory(temen_run::new_shared_region);
-    let inst = host.grant_instantiator();
-    let aspace = host.grant_address_space(0, 1u64 << 17);
-    let modh = host.grant_module(child);
-    let budget = host.grant_budget(-1, 1i64 << 17, -1);
-    (host, [inst, aspace, modh, budget])
-}
-
-fn run_premap_jit(parent: &temen_ir::Module, child: &temen_ir::Module) -> i64 {
-    let (mut host, h) = premap_host(child);
-    let args = [h[0] as i64, h[1] as i64, h[2] as i64, h[3] as i64];
-    let (jo, _) = temen_run::jit_cap_run(
+fn run_premap(backend: BackendKind, parent: &temen_ir::Module, child: &temen_ir::Module) -> i64 {
+    let grants = vec![
+        grant("instantiator", GrantKind::Instantiator),
+        grant(
+            "addrspace",
+            GrantKind::AddressSpace {
+                base: 0,
+                size: 1u64 << 17,
+            },
+        ),
+        grant("child", GrantKind::Module(backend.compile(child))),
+        grant(
+            "budget",
+            GrantKind::BudgetLimits(Limits {
+                mem: 1u64 << 17,
+                ..Limits::default()
+            }),
+        ),
+    ];
+    let args = [
+        handles::pack(0, 1) as i32 as i64,
+        handles::pack(1, 1) as i32 as i64,
+        handles::pack(2, 1) as i32 as i64,
+        handles::pack(3, 1) as i32 as i64,
+    ];
+    returned_i64(&run_on_reserved(
+        backend,
         parent,
-        0,
+        grants,
         &args,
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit run");
-    match jo {
-        JitOutcome::Returned(ref v) => v.first().copied().unwrap_or(-1),
-        ref o => panic!("jit ended abnormally: {o:?}"),
-    }
-}
-
-fn run_premap_interp(parent: &temen_ir::Module, child: &temen_ir::Module) -> i64 {
-    let (mut host, h) = premap_host(child);
-    let mut fuel = 50_000_000u64;
-    let r = run_with_host(
-        parent,
-        0,
-        &[
-            Value::I32(h[0]),
-            Value::I32(h[1]),
-            Value::I32(h[2]),
-            Value::I32(h[3]),
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("interp run");
-    match r.first() {
-        Some(Value::I64(x)) => *x,
-        other => panic!("unexpected interp result {other:?}"),
-    }
+        Some(temen_ir::DEFAULT_RESERVED_LOG2),
+        |_| {},
+    ))
 }
 
 #[test]
 fn a_pre_mapped_region_round_trips_bulk_data_on_the_jit_as_on_the_interpreter() {
     let parent = module(&premap_parent(65536, true, false));
     let child = module(PREMAP_CHILD);
-    let interp = run_premap_interp(&parent, &child);
-    assert_eq!(interp, 42_082, "the oracle's round trip");
-    assert_eq!(
-        run_premap_jit(&parent, &child),
-        interp,
-        "the JIT matches the oracle"
-    );
+    for backend in BackendKind::ALL {
+        assert_eq!(run_premap(backend, &parent, &child), 42_082, "{backend:?}");
+    }
 }
 
 /// #1707 — fill a region, unmap your own view of it, hand it on: the child reads what was written.
-/// The JIT's `unmap` used to zero the region through the parent's view, so the child read 0.
 #[test]
 fn a_region_handed_off_after_its_parent_unmaps_it_keeps_its_bytes() {
     let parent = module(&premap_parent(65536, true, true));
     let child = module(PREMAP_CHILD);
-    let interp = run_premap_interp(&parent, &child);
-    assert_eq!(interp, 42, "the child reads the parent's 41");
-    assert_eq!(
-        run_premap_jit(&parent, &child),
-        interp,
-        "the JIT matches the oracle"
-    );
+    for backend in BackendKind::ALL {
+        assert_eq!(run_premap(backend, &parent, &child), 42, "{backend:?}");
+    }
 }
 
 #[test]
 fn a_pre_map_overrunning_the_child_window_refuses_probeably_on_both_backends() {
     let parent = module(&premap_parent(1 << 17, false, false));
     let child = module(PREMAP_CHILD);
-    assert_eq!(run_premap_interp(&parent, &child), -22);
-    assert_eq!(
-        run_premap_jit(&parent, &child),
-        -22,
-        "EINVAL, not a trap, on the JIT too"
-    );
+    for backend in BackendKind::ALL {
+        assert_eq!(run_premap(backend, &parent, &child), -22, "{backend:?}");
+    }
 }
 
-/// `v0` Instantiator, `v1` the [`nester`] module, `v2` the `Budget`: spawn it detached from the record
-/// at 17408 with depth `d` as its payload and itself granted as `"nester"`, join it, and return its
-/// result.
 fn nest_root(d: i64) -> String {
     let child = SpawnRec {
         size_log2: 16,
@@ -980,57 +869,48 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
     )
 }
 
-/// The `mem` room left along `budget`'s chain (Budget op 1, field 1).
-fn mem_room(host: &mut Host, budget: i32) -> i64 {
-    host.cap_call(cap_id::BUDGET, 1, budget, &[1], 1, None)
-        .expect("read")[0]
-}
-
-/// #1956 — a detached child spawns and joins detached children of its own on the JIT, as on the
-/// interpreter, at every depth: each level has a nursery of its own, which spawns through the
-/// child's own powerbox and pays from its own budget.
+/// #1956 — a detached child spawns and joins detached children of its own at every depth.
 #[test]
 fn detached_children_nest_three_deep_on_the_jit_as_on_the_interpreter() {
     let c = module(&nester(false));
     for (d, want) in [(0, 7), (1, 71), (2, 712), (3, 7123)] {
         let p = module(&nest_root(d));
-        assert_eq!(run_interp(&p, &c, 1 << 20), want, "interpreter, depth {d}");
-        assert_eq!(run_jit(&p, &c, 1 << 20), want, "the JIT, depth {d}");
+        for backend in BackendKind::ALL {
+            assert_eq!(
+                run_quota(backend, &p, &c, 1 << 20),
+                want,
+                "{backend:?}, depth {d}"
+            );
+        }
     }
 }
 
 /// #1956, #3240 — an unjoined grandchild ends with its parent (strict structured lifetimes,
-/// INVARIANTS #6) and hands its window back to the child's budget, on the JIT as on the
-/// interpreter, so every byte of the run's budget is free again after the run.
+/// INVARIANTS #6) and hands its window back to the child's budget.
 #[test]
 fn an_unjoined_grandchild_ends_with_its_parent_and_hands_its_window_back_on_the_jit() {
     let c = module(&nester(true));
     let p = module(&nest_root(1));
-    let (mut host, h) = host(&c, 1 << 20);
-    assert_eq!(
-        interp_on(&p, &mut host, h),
-        Ok(vec![Value::I64(5)]),
-        "interpreter"
-    );
-    assert_eq!(
-        mem_room(&mut host, h[2]),
-        1 << 20,
-        "interpreter: all returned"
-    );
-    let (mut host, h) = self::host(&c, 1 << 20);
-    assert_eq!(
-        jit_on(&p, &mut host, h),
-        JitOutcome::Returned(vec![5]),
-        "the JIT"
-    );
-    assert_eq!(mem_room(&mut host, h[2]), 1 << 20, "the JIT: all returned");
+    for backend in BackendKind::ALL {
+        let out = run_with_limits(
+            backend,
+            &p,
+            &c,
+            Limits {
+                mem: 1 << 20,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(returned_i64(&out), 5, "{backend:?}");
+        assert_eq!(budget_used_mem(&out, 2), 0, "{backend:?}: all returned");
+    }
 }
 
 /// #3240 — strict structured lifetimes: when a child ends (normal return OR own trap) after
 /// spawning a grandchild that would otherwise stay parked forever (both unjoined and explicitly
 /// `detach`ed via op 10), the grandchild is torn down immediately with its parent — BEFORE the
 /// root's `join(child)` returns — so the root itself observes the full budget `mem` room
-/// reclaimed while still running, on both `temen-interp` and `temen-runtime` (Cranelift JIT).
+/// reclaimed while still running.
 #[test]
 fn a_parent_ending_tears_down_both_joinable_and_detached_grandchildren() {
     let root_src = {
@@ -1130,63 +1010,78 @@ block 0 (v0: i64) {{
         ("detached + trap", true, true),
     ] {
         let child = make_child(detach, trap);
-        let setup = || {
-            let mut h = Host::new();
-            let inst = h.grant_instantiator();
-            let mc = h.grant_module(&child);
-            let bud = h.grant_budget(-1, cap_mem, -1);
-            let mp = h.grant_module(&parker);
-            (h, [inst, mc, bud, mp])
-        };
-        let (mut ih, ia) = setup();
-        let mut fuel = u64::MAX;
-        let iargs: Vec<Value> = ia.iter().map(|&x| Value::I32(x)).collect();
-        let ires = run_with_host(&root, 0, &iargs, &mut fuel, &mut ih).expect("interp");
-        assert_eq!(
-            ires,
-            vec![Value::I64(cap_mem)],
-            "interp ({label}): root sees full budget room immediately after join(child)"
-        );
-
-        let (mut jh, ja) = setup();
-        let jargs: Vec<i64> = ja.iter().map(|&x| i64::from(x)).collect();
-        let (jo, _) = temen_run::jit_cap_run(
-            &root,
-            0,
-            &jargs,
-            &temen_interp::MemLayout::image(Vec::new()),
-            temen_ir::DEFAULT_RESERVED_LOG2,
-            0,
-            &mut jh,
-            None,
-        )
-        .expect("jit");
-        assert_eq!(
-            jo,
-            JitOutcome::Returned(vec![cap_mem]),
-            "jit ({label}): root sees full budget room immediately after join(child)"
-        );
+        for backend in BackendKind::ALL {
+            let grants = vec![
+                grant("instantiator", GrantKind::Instantiator),
+                grant("child", GrantKind::Module(backend.compile(&child))),
+                grant(
+                    "budget",
+                    GrantKind::BudgetLimits(Limits {
+                        mem: cap_mem as u64,
+                        ..Limits::default()
+                    }),
+                ),
+                grant("parker", GrantKind::Module(backend.compile(&parker))),
+            ];
+            let args = [
+                handles::pack(0, 1) as i32 as i64,
+                handles::pack(1, 1) as i32 as i64,
+                handles::pack(2, 1) as i32 as i64,
+                handles::pack(3, 1) as i32 as i64,
+            ];
+            let out = run_on_reserved(
+                backend,
+                &root,
+                grants,
+                &args,
+                Some(temen_ir::DEFAULT_RESERVED_LOG2),
+                |_| {},
+            );
+            assert_eq!(
+                returned_i64(&out),
+                cap_mem,
+                "{backend:?} ({label}): root sees full budget room immediately after join(child)"
+            );
+        }
     }
 }
 
-/// #1956 — under a run lane cap of 1, a child that joins its own child must step aside for it, on
-/// the JIT as on the interpreter. The child runs as a task on the JIT's executor, so its `join`
-/// parks the task (handing its worker and its lanes back) rather than blocking the worker, and the
-/// grandchild, gated on every lane up to the root's, runs in its place.
+/// #1956 — under a run lane cap of 1, a child that joins its own child must step aside for it.
 #[test]
 fn a_child_joining_its_child_under_a_lane_cap_of_one_steps_aside_on_the_jit() {
-    let (interp, jit) = within_a_minute("depth 2 under a lane cap of 1", || {
+    let (bc, jit) = within_a_minute("depth 2 under a lane cap of 1", || {
         let c = module(&nester(false));
         let p = module(&nest_root(2));
-        let capped = || {
-            let (mut host, h) = host(&c, 1 << 20);
-            host.set_lane_cap(1);
-            (host, h)
+        let run_one = |backend: BackendKind| {
+            let (g, h) = grants(backend, &c, 1 << 20);
+            let args = [h[0] as i64, h[1] as i64, h[2] as i64];
+            let out = run_on_reserved(
+                backend,
+                &p,
+                g,
+                &args,
+                Some(temen_ir::DEFAULT_RESERVED_LOG2),
+                |cfg| {
+                    cfg.mode = temen_runtime::RunMode::Parallel;
+                    cfg.limits.lanes = 1;
+                },
+            );
+            assert!(
+                temen_runtime::exit_values(&out.exit).is_some(),
+                "{backend:?}: exit={:?} vcpus={} notes={:?}",
+                out.exit,
+                out.vcpus_spawned,
+                out.notes
+            );
+            returned_i64(&out)
         };
-        (interp_result(&p, capped()), jit_outcome(&p, capped()))
+        (
+            run_one(BackendKind::Bytecode),
+            run_one(BackendKind::Cranelift),
+        )
     });
-    assert_eq!(interp, Ok(vec![Value::I64(712)]), "interpreter");
-    assert_eq!(jit, JitOutcome::Returned(vec![712]), "the JIT");
+    assert_eq!(bc, 712, "bytecode");
+    assert_eq!(jit, 712, "cranelift");
 }
 
 /// A detached child (`memory 16`) whose thread spawns a grandchild (the image of func 2, which returns
@@ -1244,30 +1139,51 @@ block 0 (v0: i64) {{
     )
 }
 
-/// #1956 — a detached child's thread that joins a grandchild gives back its own lanes while it waits,
-/// on the JIT as on the interpreter: the child's budget holds one lane, which the thread runs in and
-/// the grandchild needs too.
+/// #1956 — a detached child's thread that joins a grandchild gives back its own lanes while it waits.
 #[test]
 fn a_childs_thread_joining_a_grandchild_gives_back_the_childs_lane_on_the_jit() {
-    let (interp, jit) = within_a_minute("a child's thread joining a grandchild", || {
+    let (bc, jit) = within_a_minute("a child's thread joining a grandchild", || {
         let c = module(&child_thread_spawns());
         let grandchild = temen_ir::child_image_at(&c, 2).expect("grandchild image");
         let p = module(&parent_granting_by_name("grandchild"));
-        // The run's budget, narrowed to a node with one lane: the child's lane. The host names the
-        // grandchild's image as the child program exports it, and the root grants it on.
-        let one_lane = || {
-            let (mut host, mut h) = host(&c, 1 << 20);
-            let g = host.grant_module(&grandchild);
-            host.register_cap_name("grandchild", g);
-            h[2] = host
-                .cap_call(cap_id::BUDGET, 0, h[2], &[-1, 1 << 20, -1, -1, 1], 1, None)
-                .expect("split")[0] as i32;
-            (host, h)
+        let run_one = |backend: BackendKind| {
+            let grants = vec![
+                grant("instantiator", GrantKind::Instantiator),
+                grant("child", GrantKind::Module(backend.compile(&c))),
+                grant(
+                    "budget",
+                    GrantKind::BudgetLimits(Limits {
+                        mem: 1 << 20,
+                        lanes: 1,
+                        ..Limits::default()
+                    }),
+                ),
+                grant(
+                    "grandchild",
+                    GrantKind::Module(backend.compile(&grandchild)),
+                ),
+            ];
+            let args = [
+                handles::pack(0, 1) as i32 as i64,
+                handles::pack(1, 1) as i32 as i64,
+                handles::pack(2, 1) as i32 as i64,
+            ];
+            returned_i64(&run_on_reserved(
+                backend,
+                &p,
+                grants,
+                &args,
+                Some(temen_ir::DEFAULT_RESERVED_LOG2),
+                |_| {},
+            ))
         };
-        (interp_result(&p, one_lane()), jit_outcome(&p, one_lane()))
+        (
+            run_one(BackendKind::Bytecode),
+            run_one(BackendKind::Cranelift),
+        )
     });
-    assert_eq!(interp, Ok(vec![Value::I64(105)]), "interpreter");
-    assert_eq!(jit, JitOutcome::Returned(vec![105]), "the JIT");
+    assert_eq!(bc, 105, "bytecode");
+    assert_eq!(jit, 105, "cranelift");
 }
 
 /// A child that spins forever.
@@ -1322,12 +1238,7 @@ block 1 () {
 }
 "#;
 
-/// #2074 — `kill` (op 12) ends a detached child however it is occupied, on the JIT as on the
-/// interpreter: spinning, parked on a word of its own window, or with its thread parked while its main
-/// joins it. The parent sleeps 50 ms so the child is spinning or parked first, kills it, and joins it:
-/// each join answers `THREAD_FAULT` (#2066). A kill that only flags a parked child leaves the join
-/// hanging (or, on the interpreter with nothing else alive, ends the run as a deadlock), so neither
-/// stands in for it.
+/// #2074 — `kill` (op 12) ends a detached child however it is occupied, on both engines.
 #[test]
 fn kill_ends_a_detached_child_spinning_or_parked() {
     let p = module(&parent_then(
@@ -1345,27 +1256,20 @@ fn kill_ends_a_detached_child_spinning_or_parked() {
         ("parked", CHILD_PARKS),
         ("thread parked", CHILD_THREAD_PARKS),
     ];
-    for (name, child) in children {
-        let (p, c) = (p.clone(), module(child));
-        assert_eq!(
-            within_a_minute(&format!("interpreter, {name}"), move || interp_result(
-                &p,
-                host(&c, 1 << 20)
-            )),
-            Ok(vec![Value::I64(fault)]),
-            "interpreter, {name}"
-        );
-    }
-    for (name, child) in children {
-        let (p, c) = (p.clone(), module(child));
-        assert_eq!(
-            within_a_minute(&format!("the JIT, {name}"), move || jit_outcome(
-                &p,
-                host(&c, 1 << 20)
-            )),
-            JitOutcome::Returned(vec![fault]),
-            "the JIT, {name}"
-        );
+    for backend in BackendKind::ALL {
+        for (name, child) in children {
+            let (p, c) = (p.clone(), module(child));
+            assert_eq!(
+                within_a_minute(&format!("{backend:?}, {name}"), move || run_quota(
+                    backend,
+                    &p,
+                    &c,
+                    1 << 20
+                )),
+                fault,
+                "{backend:?}, {name}"
+            );
+        }
     }
 }
 
@@ -1397,10 +1301,7 @@ block 1 () {
 }
 "#;
 
-/// #2088 — a kill on the JIT survives the child's host calls: each successful `call.cap` used to
-/// reset the trap cell, which erased a kill that landed during (or before) one, so the child ran on
-/// and its parent's join hung (#2499 made the cell write-once). The parent kills each child as soon
-/// as it is spawned; both joins answer `THREAD_FAULT`, as on the interpreter.
+/// #2088 — a kill on the JIT survives the child's host calls.
 #[test]
 fn a_kill_survives_the_childs_host_calls_on_the_jit() {
     let p = module(&parent_then(
@@ -1413,32 +1314,35 @@ fn a_kill_survives_the_childs_host_calls_on_the_jit() {
         ("a host call, then a spin", CHILD_CALLS_THEN_SPINS),
         ("a host call every iteration", CHILD_SPINS_CALLING),
     ] {
-        let (pi, ci) = (p.clone(), module(child));
+        let (pb, cb) = (p.clone(), module(child));
         assert_eq!(
-            within_a_minute(&format!("interpreter, {name}"), move || interp_result(
-                &pi,
-                host(&ci, 1 << 20)
+            within_a_minute(&format!("bytecode, {name}"), move || run_quota(
+                BackendKind::Bytecode,
+                &pb,
+                &cb,
+                1 << 20
             )),
-            Ok(vec![Value::I64(fault)]),
-            "interpreter, {name}"
+            fault,
+            "bytecode, {name}"
         );
         for round in 0..20 {
             let (pj, cj) = (p.clone(), module(child));
             assert_eq!(
-                within_a_minute(&format!("the JIT, {name}"), move || jit_outcome(
+                within_a_minute(&format!("cranelift, {name}"), move || run_quota(
+                    BackendKind::Cranelift,
                     &pj,
-                    host(&cj, 1 << 20)
+                    &cj,
+                    1 << 20
                 )),
-                JitOutcome::Returned(vec![fault]),
-                "the JIT, {name}, round {round}"
+                fault,
+                "cranelift, {name}, round {round}"
             );
         }
     }
 }
 
-/// #1978 — a detached child that mints a 64 KiB `SharedRegion` through its own `AddressSpace`
-/// (resolved by name), maps it at 65536 of its window, stores 41 through the mapping and loads it
-/// back: it returns the map's status plus the word (41 when both work).
+/// #1978 — a detached child that mints a 64 KiB `SharedRegion` through its own `AddressSpace`,
+/// maps it at 65536 of its window, stores 41 and loads it back.
 const MINTING_CHILD: &str = r#"memory 17
 data 20000 "addrspace"
 func (i64) -> (i64) {
@@ -1471,8 +1375,6 @@ block 2 (verr: i64) {
 }
 "#;
 
-/// `v0` Instantiator, `v1` the [`MINTING_CHILD`] module, `v2` the `Budget`: spawn it detached from the
-/// record at 17408, with a window of `2^17`, join it, and return its result.
 fn minting_parent() -> String {
     let child = SpawnRec {
         size_log2: 17,
@@ -1499,36 +1401,20 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
     )
 }
 
-/// #1978 — a detached child maps a region it minted itself on the JIT, as on the interpreter. Its
-/// host inherits the embedder's OS shared-memory region factory (`Host::child_host`); before, it
-/// minted a software `VecBacking` the JIT cannot `mmap`, and the map answered `-EINVAL`.
+/// #1978 — a detached child maps a region it minted itself on both engines.
 #[test]
 fn a_detached_child_maps_a_region_it_minted_on_the_jit_as_on_the_interpreter() {
     let parent = module(&minting_parent());
     let child = module(MINTING_CHILD);
-    let minting_host = || {
-        let (mut host, h) = host(&child, 1 << 20);
-        host.set_region_factory(temen_run::new_shared_region);
-        (host, h)
-    };
-    let interp = match interp_result(&parent, minting_host())
-        .expect("interp run")
-        .first()
-    {
-        Some(Value::I64(x)) => *x,
-        other => panic!("unexpected interp result {other:?}"),
-    };
-    assert_eq!(interp, 41, "the oracle maps the child's own region");
-    let jit = match jit_outcome(&parent, minting_host()) {
-        JitOutcome::Returned(ref v) => v.first().copied().unwrap_or(-1),
-        ref o => panic!("jit ended abnormally: {o:?}"),
-    };
-    assert_eq!(jit, interp, "the JIT matches the oracle (was -22, #1978)");
+    for backend in BackendKind::ALL {
+        assert_eq!(
+            run_quota(backend, &parent, &child, 1 << 20),
+            41,
+            "{backend:?}"
+        );
+    }
 }
 
-/// #2219 — `v0` Instantiator, `v1` the child `Module`, `v2` the `Budget`: spawn the child's entry 0
-/// detached by an op-17 record, with `grants` (each handle written as given) as its grant list. A
-/// refused spawn returns its `-errno`; an admitted one is joined.
 fn parent_granting(grants: &[(&str, u32)]) -> String {
     const REC: u64 = 17536;
     const GRANTS: u64 = 17664;
@@ -1584,34 +1470,32 @@ block 2 (vi: i32, vc: i32) {{
     )
 }
 
-/// #2219 — the JIT honors an empty grant as the interpreter does: a child whose `exit` nothing grants
-/// is refused, and noted by name, until the parent empties it, by name, by `*` or by a prefix.
+/// #2219 — empty grants admit a child whose `exit` nothing grants, and unbound refusals record a
+/// note naming `exit`, on both engines.
 #[test]
 fn an_empty_grant_admits_a_child_on_the_jit_as_on_the_interpreter() {
     let c = module(CHILD_IMPORTS_EXIT);
-    let empty = temen_interp::GRANT_EMPTY;
-    for (grants, want) in [
+    let empty = temen_ir::GRANT_EMPTY;
+    for (glist, want) in [
         (vec![], temen_ir::SpawnRefusal::Unbound.errno()),
         (vec![("exit", empty)], 42),
         (vec![("*", empty)], 42),
         (vec![("ex*", empty)], 42),
     ] {
-        let p = module(&parent_granting(&grants));
-        let (mut ih, h) = host(&c, 1 << 20);
-        let interp = interp_on(&p, &mut ih, h).expect("interp run");
-        assert_eq!(
-            interp,
-            vec![Value::I64(want)],
-            "interpreter oracle, {grants:?}"
-        );
-        let (mut jh, h) = host(&c, 1 << 20);
-        let jit = jit_on(&p, &mut jh, h);
-        assert!(
-            matches!(jit, JitOutcome::Returned(ref v) if v == &[want]),
-            "the JIT, {grants:?}: {jit:?}"
-        );
-        let noted = |h: &Host| h.take_notes().iter().any(|n| n.contains("`exit`"));
-        assert_eq!(noted(&ih), want < 0, "the interpreter's note, {grants:?}");
-        assert_eq!(noted(&jh), want < 0, "the JIT's note, {grants:?}");
+        let p = module(&parent_granting(&glist));
+        for backend in BackendKind::ALL {
+            let out = run_with_limits(
+                backend,
+                &p,
+                &c,
+                Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                },
+            );
+            assert_eq!(returned_i64(&out), want, "{backend:?}, {glist:?}");
+            let noted = out.notes.iter().any(|n| n.contains("`exit`"));
+            assert_eq!(noted, want < 0, "{backend:?} note, {glist:?}");
+        }
     }
 }

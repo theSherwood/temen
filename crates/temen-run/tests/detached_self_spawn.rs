@@ -5,16 +5,9 @@
 //! pre-mapped (`Instantiator` op 17, from a spawn record that names the region) — no grant list, no
 //! `map` in the child. The child reads the parent's word through the alias, writes its answer beside
 //! it, returns; the parent reads the answer back after `join`.
-//!
-//! Three things this pins: the by-name spawn grants both reference powerboxes make
-//! (`Host::grant_detached_spawn_caps` — `"child"` is the program's child image, `"budget"` a window's
-//! worth of detached memory); the cooperative executor servicing the record spawn as a fresh-window
-//! task (the bytecode engine's `drive`, what the browser on-ramp runs on); and the CLI's JIT
-//! resolving a `Module` grant for the spawn (`module_resolver`). The tree-walk oracle is the
-//! reference.
 
-use std::sync::Arc;
-use temen_interp::{run_with_host, Host, Value};
+use temen_ir::Value;
+use temen_run::{instantiate, run_powerbox, Backend, Outcome, RunConfig};
 
 /// The card's source, verbatim.
 const DEMO: &str = r#"memory 17
@@ -82,20 +75,6 @@ block 0 (v0: i64) {
 }
 "#;
 
-/// The powerbox the browser on-ramp and the CLI both present (`grant_onramp_caps` /
-/// `grant_powerbox_prefix`): the §3e prefix, the by-name `instantiator`, and the spawn companions.
-fn powerbox(m: &temen_ir::Module) -> Host {
-    let win = 1u64 << m.memory.expect("declares memory").size_log2;
-    let mut h = Host::new();
-    h.set_self_module(&Arc::new(m.clone()));
-    h.set_region_factory(temen_run::new_shared_region);
-    h.grant_powerbox_prefix(win);
-    let inst = h.grant_instantiator();
-    h.register_cap_name("instantiator", inst);
-    h.grant_detached_spawn_caps(win);
-    h
-}
-
 const EXPECT: i64 = 42 * 1000 + 82;
 
 #[test]
@@ -103,22 +82,23 @@ fn self_spawned_detached_child_over_a_premapped_region_on_every_engine() {
     let m = temen_text::parse_module(DEMO).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
 
-    let mut h = powerbox(&m);
-    let mut fuel = 50_000_000u64;
-    let oracle = run_with_host(&m, 0, &[], &mut fuel, &mut h).expect("tree-walk runs");
-    assert_eq!(oracle, vec![Value::I64(EXPECT)], "tree-walk oracle");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let out = instantiate(m.clone())
+            .expect("instantiate")
+            .run(backend, &RunConfig::default())
+            .unwrap_or_else(|e| panic!("{backend:?} failed: {e}"))
+            .outcome;
+        assert_eq!(
+            out,
+            Outcome::Returned(vec![Value::I64(EXPECT)]),
+            "{backend:?}"
+        );
+    }
 
-    let mut h = powerbox(&m);
-    let mut fuel = 50_000_000u64;
-    let bc = temen_run::bytecode_cap_run(&m, 0, &[], &mut fuel, &mut h)
-        .expect("bytecode compiles")
-        .expect("bytecode runs");
-    assert_eq!(bc, vec![Value::I64(EXPECT)], "bytecode executor");
-
-    let run = temen_run::run_powerbox(&m, b"").expect("CLI powerbox (JIT) runs");
+    let run = run_powerbox(&m, b"").expect("CLI powerbox (JIT) runs");
     assert_eq!(
         run.outcome,
-        temen_run::Outcome::Returned(vec![Value::I64(EXPECT)]),
+        Outcome::Returned(vec![Value::I64(EXPECT)]),
         "CLI powerbox on the JIT"
     );
 }

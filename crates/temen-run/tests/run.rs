@@ -145,26 +145,23 @@ fn a_stdin_source_may_have_nothing_yet() {
            }\n\
          }\n",
     );
-    let inst = temen_run::instantiate(m).expect("instantiate");
-    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+    for jit in [false, true] {
         let mut answers = vec![None, Some(b"ab".to_vec()), Some(Vec::new())].into_iter();
-        let mut setup = |h: &mut temen_interp::Host| {
-            let mut answers = std::mem::take(&mut answers);
-            h.set_stdin_source(Box::new(move || answers.next().unwrap_or_default()));
+        let pb = std::sync::Arc::new(temen_runtime::StdPowerbox::new(Vec::new()));
+        pb.set_stdin_source(move || answers.next().unwrap_or_default());
+        let mut cfg = temen_runtime::RunConfig::default();
+        pb.configure_run(&mut cfg);
+        let eng = if jit {
+            temen_runtime::compile_cranelift(&m).expect("compile jit")
+        } else {
+            temen_runtime::compile_bytecode(&m).expect("compile bytecode")
         };
-        let run = inst
-            .run_with_caps_and_host(
-                backend,
-                &temen_run::RunConfig::default(),
-                &[],
-                Some(&mut setup),
-            )
-            .expect("run");
-        assert_eq!(run.stdout, b"ab", "{backend:?}");
+        let out = temen_runtime::run(eng, 0, &[], cfg);
+        assert_eq!(pb.stdout(), b"ab", "jit={jit}");
         assert_eq!(
-            run.outcome,
-            Outcome::Returned(vec![Value::I32(189)]),
-            "{backend:?}"
+            out.exit,
+            temen_kernel::ContextExit::Returned(vec![189]),
+            "jit={jit}"
         );
     }
 }
@@ -1107,8 +1104,7 @@ fn a_nimony_tree_seeds_its_files_in_path_order_without_bin_or_nimcache() {
 /// seeded.
 #[test]
 fn a_library_pack_is_the_librarys_cache_in_write_order() {
-    let mut host = temen_interp::Host::new();
-    let (_px, posix) = temen_posix::grant(&mut host, 0, 0, Vec::new());
+    let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
     // Any module's encoding: what a built plugin is.
     let executable = temen_encode::encode_module(&load(
         "memory 17\n\

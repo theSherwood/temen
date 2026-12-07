@@ -6,7 +6,8 @@
 //! index, whose slots stay `RUNNING` with no frame of theirs ever unwound. The arena's count of live
 //! stacks is process-wide, so this is a test binary of its own, with one test.
 
-use temen_jit::JitOutcome;
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{compile_cranelift, exit_values, run, RunConfig, RunMode};
 
 /// A spawned thread makes one fiber and resumes it; the fiber, while it runs, loads past the window.
 const FAULTS_IN_A_FIBER: &str = "memory 16
@@ -87,41 +88,34 @@ fn a_kernel_run_hands_back_the_stacks_of_fibers_it_abandons() {
     temen_verify::verify_module(&m).expect("verify");
     let parks = temen_text::parse_module(PARKS_IN_FIBERS).expect("parse");
     temen_verify::verify_module(&parks).expect("verify");
-    // Bounded, as every suite's kernel lane is: a join that never wakes after the fault fails the
-    // test, saying so.
-    let run = |m: &temen_ir::Module| {
-        let mut host = temen_interp::Host::new();
-        temen_run::jit_cap_run(
-            m,
-            0,
-            &[],
-            &temen_interp::MemLayout::image(Vec::new()),
-            temen_ir::DEFAULT_RESERVED_LOG2,
-            0,
-            &mut host,
-            None,
-        )
-        .expect("jit_cap_run")
-        .0
+    let m_eng = compile_cranelift(&m).expect("compile fault module");
+    let parks_eng = compile_cranelift(&parks).expect("compile parks module");
+    let run_one = |eng: &temen_runtime::Engine| {
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+            ..RunConfig::default()
+        };
+        run(eng.clone(), 0, &[], cfg).exit
     };
     // Before the first run: a one-time leak is a leak too. The arena itself keeps no stack live.
     let before = temen_fiber::live_stacks();
     for i in 1..=5 {
-        let out = run(&m);
-        assert_eq!(
-            out,
-            JitOutcome::Trapped(temen_jit::TrapKind::MemoryFault),
-            "run {i}"
+        let out = run_one(&m_eng);
+        assert!(
+            matches!(out, ContextExit::Trapped(Trap::MemoryFault)),
+            "run {i}: {out:?}"
         );
         assert_eq!(
             temen_fiber::live_stacks(),
             before,
             "run {i} left its abandoned fiber's stack live"
         );
+        let out_parks = run_one(&parks_eng);
         assert_eq!(
-            run(&parks),
-            JitOutcome::Returned(vec![4]),
-            "parking run {i}"
+            exit_values(&out_parks),
+            Some([4i64].as_slice()),
+            "parking run {i}: {out_parks:?}"
         );
         assert_eq!(
             temen_fiber::live_stacks(),

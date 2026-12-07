@@ -5,7 +5,7 @@
 //!
 //! The only test in its binary, so the process-wide compile counter moves only for its runs.
 
-use temen_interp::Value;
+use temen_ir::Value;
 use temen_run::{instantiate, Backend, JitCodeCache, Outcome, RunConfig};
 use temen_text::parse_module;
 

@@ -3868,53 +3868,84 @@ fn a_nim_domain_and_a_c_domain_share_a_ring() {
     let producer = temen_ir::child_image_at(&nim, entry).expect("the producer's image");
     let c = chibicc_child("ring_consumer", RING_CONSUMER, &[]);
     let parent = ring_parent();
-    let host = || {
-        let mut host = temen_interp::Host::new();
-        let inst = host.grant_instantiator();
-        let aspace = host.grant_address_space(0, 1 << 17);
-        let nim = host.grant_module(&producer);
-        let c = host.grant_module(&c);
-        let budget = host.grant_budget(-1, (1 << 24) + (1 << 17), -1);
-        (host, [inst, aspace, nim, c, budget])
+    let args: [i64; 5] = [0, 1, 2, 3, 4].map(|slot| i64::from(temen_ir::handles::pack(slot, 1)));
+    let make_cfg = |mode, prod_eng, c_eng| temen_runtime::RunConfig {
+        mode,
+        limits: temen_runtime::temen_kernel::Limits {
+            fuel: 1_000_000_000,
+            ..temen_runtime::temen_kernel::Limits::default()
+        },
+        reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+        initial_grants: vec![
+            temen_runtime::InitialGrant {
+                name: "instantiator".into(),
+                kind: temen_runtime::GrantKind::Instantiator,
+            },
+            temen_runtime::InitialGrant {
+                name: "memory".into(),
+                kind: temen_runtime::GrantKind::AddressSpace {
+                    base: 0,
+                    size: 1 << 17,
+                },
+            },
+            temen_runtime::InitialGrant {
+                name: "producer".into(),
+                kind: temen_runtime::GrantKind::Module(prod_eng),
+            },
+            temen_runtime::InitialGrant {
+                name: "consumer".into(),
+                kind: temen_runtime::GrantKind::Module(c_eng),
+            },
+            temen_runtime::InitialGrant {
+                name: "budget".into(),
+                kind: temen_runtime::GrantKind::BudgetLimits(temen_runtime::temen_kernel::Limits {
+                    mem: (1 << 24) + (1 << 17),
+                    ..temen_runtime::temen_kernel::Limits::default()
+                }),
+            },
+        ],
+        ..temen_runtime::RunConfig::default()
     };
-    let want = vec![Value::I64(RING_COUNT), Value::I64(0)];
 
-    let (mut h, args) = host();
-    let mut fuel = 1_000_000_000u64;
-    let tw = temen_interp::run_with_host(&parent, 0, &args.map(Value::I32), &mut fuel, &mut h);
-    assert_eq!(
-        tw,
-        Ok(want.clone()),
-        "tree-walker: (sent, wrong at the consumer)"
-    );
-
-    let (mut h, args) = host();
-    let mut fuel = 1_000_000_000u64;
-    let bc = temen_run::bytecode_cap_run(&parent, 0, &args.map(Value::I32), &mut fuel, &mut h)
-        .expect("the bytecode engine runs the ring, not the tree-walker for it");
-    assert_eq!(bc, Ok(want), "bytecode: (sent, wrong at the consumer)");
+    for mode in [
+        temen_runtime::RunMode::Cooperative,
+        temen_runtime::RunMode::Parallel,
+    ] {
+        let out = temen_runtime::run(
+            temen_runtime::compile_bytecode(&parent).expect("parent bc"),
+            0,
+            &args,
+            make_cfg(
+                mode,
+                temen_runtime::compile_bytecode(&producer).expect("producer bc"),
+                temen_runtime::compile_bytecode(&c).expect("consumer bc"),
+            ),
+        );
+        let vals = temen_runtime::exit_values(&out.exit)
+            .unwrap_or_else(|| panic!("bytecode ({mode:?}) trapped: {:?}", out.exit));
+        assert_eq!(
+            vals,
+            &[RING_COUNT, 0],
+            "bytecode ({mode:?}): (sent, wrong at the consumer)"
+        );
+    }
 
     if !temen_jit::fiber_supported() {
         return;
     }
-    let (mut h, args) = host();
-    // The JIT maps the region into each child's window for real, so it must be OS shared memory.
-    h.set_region_factory(temen_run::new_shared_region);
-    let (jit, _) = temen_run::jit_cap_run(
-        &parent,
+    let out = temen_runtime::run(
+        temen_runtime::compile_cranelift(&parent).expect("parent jit"),
         0,
-        &args.map(i64::from),
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut h,
-        None,
-    )
-    .expect("jit");
-    assert!(
-        matches!(&jit, temen_jit::JitOutcome::Returned(v) if v[..] == [RING_COUNT, 0]),
-        "JIT: (sent, wrong at the consumer): {jit:?}"
+        &args,
+        make_cfg(
+            temen_runtime::RunMode::Parallel,
+            temen_runtime::compile_cranelift(&producer).expect("producer jit"),
+            temen_runtime::compile_cranelift(&c).expect("consumer jit"),
+        ),
     );
+    let vals = temen_runtime::exit_values(&out.exit)
+        .unwrap_or_else(|| panic!("JIT trapped: {:?}", out.exit));
+    assert_eq!(vals, &[RING_COUNT, 0], "JIT: (sent, wrong at the consumer)");
 }
 
 /// A pool of four workers sums 0..999, one task per number.

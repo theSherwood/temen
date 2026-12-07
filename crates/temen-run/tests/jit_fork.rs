@@ -14,9 +14,7 @@
 //! covers the shapes of the program around them.
 
 use std::time::Duration;
-use temen_run::{
-    instantiate_with_imports, Backend, HostCap, Imports, Limits, Outcome, RunConfig, SharedHostProc,
-};
+use temen_run::{instantiate_with_imports, Backend, HostCap, Imports, Limits, Outcome, RunConfig};
 use temen_text::parse_module;
 
 /// The personality slots every guest declares, and the window: the shadow arena is where the JIT
@@ -36,17 +34,10 @@ fn run_on(src: &str, head: bool, backend: Backend, cfg: &RunConfig) -> Outcome {
         src.to_string()
     };
     let module = parse_module(&text).expect("parse guest");
-    let (posix, make) = temen_posix::cap(0, 0, Vec::new());
-    let slot = SharedHostProc::posix(&posix, make);
+    let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
     let imports = Imports::new()
-        .provide(
-            "fork",
-            HostCap::host_proc_shared(temen_posix::OP_FORK, &slot),
-        )
-        .provide(
-            "wait4",
-            HostCap::host_proc_shared(temen_posix::OP_WAIT4, &slot),
-        )
+        .provide("fork", HostCap::posix_op(&posix, temen_posix::OP_FORK))
+        .provide("wait4", HostCap::posix_op(&posix, temen_posix::OP_WAIT4))
         .provide("exit", HostCap::exit())
         .provide("vm_protect", HostCap::memory(2));
     let inst = instantiate_with_imports(module, imports).expect("instantiate");
@@ -324,21 +315,15 @@ export 0 func \"_start\" 0
 #[test]
 fn a_crashing_twin_reaps_as_128_identically_on_every_engine() {
     for backend in [Backend::Bytecode, Backend::Jit] {
-        // A run that publishes nothing leaves this empty slot, not the previous run's record.
-        temen_interp::publish_twin_traps(Vec::new());
         assert_eq!(
             run_on(FORK_CRASH, true, backend, &RunConfig::default()),
             Outcome::Exited(128),
             "{backend:?}"
         );
-        let traps = temen_interp::last_twin_traps();
+        let traps = temen_run::last_twin_traps();
         assert_eq!(traps.len(), 1, "{backend:?}: {traps:?}");
-        assert_eq!(traps[0].task, 2, "{backend:?}");
-        assert_eq!(
-            traps[0].trap,
-            temen_interp::Trap::Unreachable,
-            "{backend:?}"
-        );
+        assert_eq!(traps[0].0, 2, "{backend:?}");
+        assert_eq!(traps[0].1, temen_kernel::Trap::Unreachable, "{backend:?}");
     }
 }
 
@@ -769,15 +754,14 @@ fn the_runs_fuel_stops_a_spinning_twin_on_every_engine() {
         ..RunConfig::default()
     };
     for backend in [Backend::Bytecode, Backend::Jit] {
-        temen_interp::publish_twin_traps(Vec::new());
         assert_eq!(
             run_on(FORK_SPIN, true, backend, &cfg),
             Outcome::Exited(128),
             "{backend:?}"
         );
-        let traps = temen_interp::last_twin_traps();
+        let traps = temen_run::last_twin_traps();
         assert_eq!(traps.len(), 1, "{backend:?}: {traps:?}");
-        assert_eq!(traps[0].trap, temen_interp::Trap::OutOfFuel, "{backend:?}");
+        assert_eq!(traps[0].1, temen_kernel::Trap::OutOfFuel, "{backend:?}");
     }
 }
 

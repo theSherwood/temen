@@ -16,7 +16,6 @@
 use std::sync::Barrier;
 use std::time::Instant;
 
-use temen_interp::Value;
 use temen_ir::Module;
 
 // xorshift64*: `x ^= x<<13; x ^= x>>7; x ^= x<<17` for `n` iterations, returning the final state.
@@ -51,7 +50,7 @@ block 2 (v18: i64) {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Engine {
-    TreeWalk,
+    RuntimeCranelift,
     Bytecode,
     Jit,
 }
@@ -69,16 +68,16 @@ fn worker(engine: Engine, m: &Module, n: i32, barrier: &Barrier) {
             let r = cm.run(&[n as i64], None, None).expect("jit run");
             std::hint::black_box(&r);
         }
-        Engine::Bytecode => {
-            let eng = temen_runtime::compile_bytecode(m).expect("bc compile");
+        Engine::RuntimeCranelift => {
+            let eng = temen_runtime::compile_cranelift(m).expect("cranelift compile");
             barrier.wait();
             let r = temen_runtime::run(eng, 0, &[n as i64], temen_runtime::RunConfig::default());
             std::hint::black_box(&r);
         }
-        Engine::TreeWalk => {
+        Engine::Bytecode => {
+            let eng = temen_runtime::compile_bytecode(m).expect("bc compile");
             barrier.wait();
-            let mut fuel = u64::MAX;
-            let r = temen_interp::run(m, 0, &[Value::I32(n)], &mut fuel);
+            let r = temen_runtime::run(eng, 0, &[n as i64], temen_runtime::RunConfig::default());
             std::hint::black_box(&r);
         }
     }
@@ -121,8 +120,8 @@ fn main() {
     );
     for (engine, name, n) in [
         (Engine::Jit, "jit", 100_000_000i32),
+        (Engine::RuntimeCranelift, "runtime-cranelift", 100_000_000),
         (Engine::Bytecode, "bytecode", 4_000_000),
-        (Engine::TreeWalk, "tree-walk", 2_000_000),
     ] {
         println!("{name} (xorshift, n={n} per thread):");
         println!(

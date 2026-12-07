@@ -1,13 +1,16 @@
 //! #3020 — a §14 child that ends with fibers parked on an event gives their stacks back, as a run's
-//! root does: its domain's fiber table ends with it ([`temen_jit`]'s `finish_child`). Alone in its
-//! binary: the count of live stacks is the process's.
+//! root does: its domain's fiber table ends with it. Alone in its binary: the count of live stacks
+//! is the process's.
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::Host;
-use temen_ir::SpawnRec;
-use temen_jit::JitOutcome;
+use std::sync::Arc;
+use temen_ir::{handles, SpawnRec};
+use temen_kernel::Limits;
+use temen_runtime::{
+    compile_cranelift, exit_values, run, CodeCache, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 /// `v0` Instantiator, `v1` the child's module, `v2` its Budget: spawn the child detached from the
 /// record at 17408 and join it; answer its result.
@@ -92,42 +95,51 @@ fn a_child_gives_back_the_stacks_of_fibers_it_left_parked() {
     };
     let p = module(&parent());
     let child = module(CHILD);
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let cm_child = host.grant_module(&child);
-    let budget = host.grant_budget(-1, 8i64 << 20, -1);
-    let cache = temen_run::JitCodeCache::new();
-    let args = [inst as i64, cm_child as i64, budget as i64];
-    let run_once = |host: &mut Host| {
-        let opts = temen_run::JitCapOpts {
-            code_cache: Some(cache.clone()),
-            ..temen_run::JitCapOpts::default()
+    let p_eng = compile_cranelift(&p).expect("compile parent");
+    let c_eng = compile_cranelift(&child).expect("compile child");
+    let cache = Arc::new(CodeCache::new());
+    let args = [
+        handles::pack(0, 1) as i32 as i64,
+        handles::pack(1, 1) as i32 as i64,
+        handles::pack(2, 1) as i32 as i64,
+    ];
+    let run_once = || {
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            code_cache: Some(Arc::clone(&cache)),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "instantiator".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(c_eng.clone()),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::BudgetLimits(Limits {
+                        mem: 8u64 << 20,
+                        fuel: u64::MAX,
+                        tasks: u64::MAX,
+                        lanes: u32::MAX,
+                    }),
+                },
+            ],
+            ..RunConfig::default()
         };
-        temen_run::jit_cap_run_opts(
-            &p,
-            0,
-            &args,
-            &temen_interp::MemLayout::image(Vec::new()),
-            host,
-            opts,
-        )
-        .expect("run")
-        .0
+        run(p_eng.clone(), 0, &args, cfg).exit
     };
     // The first run warms whatever the pool keeps; every later one must leave the count where the
     // first did.
-    assert_eq!(run_once(&mut host), JitOutcome::Returned(vec![8]), "run 1");
+    assert_eq!(exit_values(&run_once()), Some([8i64].as_slice()), "run 1");
     let after_one = temen_fiber::live_stacks();
-    for run in 2..=5 {
-        assert_eq!(
-            run_once(&mut host),
-            JitOutcome::Returned(vec![8]),
-            "run {run}"
-        );
+    for r in 2..=5 {
+        assert_eq!(exit_values(&run_once()), Some([8i64].as_slice()), "run {r}");
         assert_eq!(
             temen_fiber::live_stacks(),
             after_one,
-            "run {run}'s child left its parked fibers' stacks live"
+            "run {r}'s child left its parked fibers' stacks live"
         );
     }
 }

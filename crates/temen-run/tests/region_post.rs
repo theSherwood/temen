@@ -16,16 +16,14 @@
 
 use std::sync::Arc;
 
-use temen_interp::{Host, MemLayout, Trap, Value};
-use temen_ir::{Module, SpawnRec};
-use temen_jit::JitOutcome;
+use temen_ir::{handles, Module, SpawnRec};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, Engine, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
-
-use drivers::{agree_on_every_driver, Ran};
 
 /// Where the parent maps its region: the notification's bits are at `MAP`, its sequence at `MAP + 8`.
 const MAP: u64 = 65536;
@@ -47,66 +45,88 @@ fn module(src: &str) -> Module {
     m
 }
 
-/// The parent's powerbox: its `Instantiator` and `AddressSpace` over its 256 KiB window, a 2 MiB
-/// `Budget` that pays for its children, and the child image of each function it exports, under the
-/// export's name. Regions are OS shared memory, so the JIT can map them.
-fn setup(m: &Module) -> impl Fn() -> (Host, Vec<Value>) + '_ {
-    move || {
-        let mut h = Host::new();
-        h.set_region_factory(temen_run::new_shared_region);
-        let i = h.grant_instantiator();
-        let a = h.grant_address_space(0, 1 << 18);
-        let b = h.grant_budget(-1, 1 << 21, -1);
-        for e in &m.exports {
-            let image = temen_ir::child_image_at(m, e.func).expect("child image");
-            let mh = h.grant_module(&image);
-            h.register_cap_name(&e.name, mh);
-        }
-        (h, vec![Value::I32(i), Value::I32(a), Value::I32(b)])
+fn compile_for(m: &Module, jit: bool) -> Engine {
+    if jit {
+        compile_cranelift(m).expect("compile jit")
+    } else {
+        compile_bytecode(m).expect("compile bytecode")
     }
 }
 
-fn ok(v: i64) -> Ran {
-    Ran {
-        result: Ok(vec![Value::I64(v)]),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
+fn setup_config(m: &Module, jit: bool, mode: RunMode) -> (RunConfig, [i64; 3]) {
+    let mut grants = vec![
+        InitialGrant {
+            name: "inst".into(),
+            kind: GrantKind::Instantiator,
+        },
+        InitialGrant {
+            name: "aspace".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: 1 << 18,
+            },
+        },
+        InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                fuel: u64::MAX,
+                mem: 1 << 21,
+                tasks: u64::MAX,
+                lanes: u32::MAX,
+            }),
+        },
+    ];
+    for e in &m.exports {
+        let image = temen_ir::child_image_at(m, e.func).expect("child image");
+        grants.push(InitialGrant {
+            name: e.name.clone(),
+            kind: GrantKind::Module(compile_for(&image, jit)),
+        });
     }
+    let cfg = RunConfig {
+        mode,
+        initial_grants: grants,
+        region_factory: Some(Arc::new(temen_run::new_runtime_shared_region)),
+        ..RunConfig::default()
+    };
+    let h = |slot: u32| i64::from(handles::pack(slot, 1));
+    (cfg, [h(0), h(1), h(2)])
 }
 
-/// `m` on the Cranelift JIT, over the powerbox [`setup`] builds, on a thread of its own: a run that
-/// hangs fails here instead of stalling the suite.
-fn on_the_jit(m: &Module) -> Result<Vec<Value>, Trap> {
+type Want = Result<i64, Trap>;
+
+fn ok(v: i64) -> Want {
+    Ok(v)
+}
+
+fn run_on(m: &Module, jit: bool, mode: RunMode) -> Want {
     let m = Arc::new(m.clone());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let (mut host, args) = setup(&m)();
-        let args: Vec<i64> = args
-            .iter()
-            .map(|v| match v {
-                Value::I32(x) => i64::from(*x),
-                other => panic!("unexpected arg {other:?}"),
-            })
-            .collect();
-        let window = MemLayout::image(vec![0u8; 1 << 18]);
-        let (jo, _) = temen_run::jit_cap_run(&m, 0, &args, &window, 0, 0, &mut host, None)
-            .expect("the JIT compiles it");
-        let _ = tx.send(jo);
+        let eng = compile_for(&m, jit);
+        let (cfg, args) = setup_config(&m, jit, mode);
+        let out = run(eng, 0, &args, cfg);
+        let _ = tx.send(out.exit);
     });
     match rx
         .recv_timeout(std::time::Duration::from_secs(60))
-        .expect("the JIT run hung")
+        .expect("run hung")
     {
-        JitOutcome::Returned(v) => Ok(v.into_iter().map(Value::I64).collect()),
-        JitOutcome::Trapped(k) => Err(Trap::from_code(k as i64).expect("a trap code")),
-        other => panic!("the JIT run ended as {other:?}"),
+        ContextExit::Returned(v) => Ok(v[0]),
+        ContextExit::Trapped(t) => Err(t),
+        other => panic!("ended as {other:?}"),
     }
 }
 
-/// `m` gives `want` on the oracle, every bytecode driver and the Cranelift JIT.
-fn agree_everywhere(what: &str, m: &Module, want: &Ran) {
-    agree_on_every_driver(what, m, &setup(m), want);
-    assert_eq!(on_the_jit(m), want.result, "{what}: the Cranelift JIT");
+/// `m` gives `want` on cooperative bytecode, parallel bytecode, and the Cranelift JIT.
+fn agree_everywhere(what: &str, m: &Module, want: &Want) {
+    for (label, jit, mode) in [
+        ("bytecode-coop", false, RunMode::Cooperative),
+        ("bytecode-par", false, RunMode::Parallel),
+        ("cranelift-jit", true, RunMode::Parallel),
+    ] {
+        assert_eq!(run_on(m, jit, mode), *want, "{what}: {label}");
+    }
 }
 
 // ---- Text-IR pieces. Each takes a register prefix `p`, so two uses in one function do not clash.
@@ -519,12 +539,7 @@ fn an_end_grant_must_be_a_post() {
     body.push_str(&spawn("s", 0, "c", (END_NAME, 3), "vr", "vc"));
     body.push_str("  vr64 = i64.extend_i32_s vc\n  return vr64\n");
     let m = module(&parent(&body, "", &[("c", CHILD_RETURNS)]));
-    let want = Ran {
-        result: Err(Trap::CapFault),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
-    agree_everywhere("a region is not an end post", &m, &want);
+    agree_everywhere("a region is not an end post", &m, &Err(Trap::CapFault));
 }
 
 /// A child whose root returns while a thread it spawned still runs: its end post is signalled

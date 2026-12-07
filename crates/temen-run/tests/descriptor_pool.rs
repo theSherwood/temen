@@ -1,15 +1,20 @@
 //! #2306 — the process's descriptor pool: each descriptor a guest causes holds one of the pool's
 //! while it is open, and one the pool has no room for is refused with `-EMFILE` before the host asks
-//! the OS for it, never a panic. Covered: a guest's region mint, on the tree-walker and on the JIT;
+//! the OS for it, never a panic. Covered: a guest's region mint, on Bytecode and on Cranelift;
 //! the directory a host-directory grant holds, and an open under it; and an `FS_MAP_REGION`. The
 //! test lowers the soft limit first, so the pool is small on any host. Its own binary: the pool and
 //! the limit are the process's.
 #![cfg(unix)]
 
+use std::sync::Arc;
 use temen_fs::{FS_MAP_REGION, FS_OPEN, O_READ, O_WRITE};
-use temen_interp::{cap_id, run_with_host, Host, Value, WindowMem};
 use temen_ir::errno::EMFILE;
-use temen_jit::JitOutcome;
+use temen_ir::{handles, Value};
+use temen_run::{instantiate, Backend, Outcome, RunConfig as RunCfg};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, exit_values, run, GrantKind, InitialGrant, RunConfig,
+    RunMode,
+};
 
 /// The soft limit the test runs under: a pool of 256 less the host's 64.
 const SOFT_LIMIT: u64 = 256;
@@ -26,6 +31,46 @@ block 0 (vas: i32) {
 }
 "#;
 
+/// Resolve `"fs"` by name, open `"data"`, and attempt `FS_MAP_REGION` on it.
+/// Returns `open_res` if `open_res < 0`, else `map_res`.
+fn fs_open_and_map_guest() -> temen_ir::Module {
+    let src = format!(
+        r#"memory 16
+data 16384 "fs"
+data 16392 "data"
+func () -> (i64) {{
+block 0 () {{
+  vfp = i64.const 16384
+  vfl = i64.const 2
+  vfs = self.resolve vfp vfl
+  vp = i64.const 16392
+  vpl = i64.const 4
+  vflags = i64.const {flags}
+  vz = i64.const 0
+  vfd = call.cap 13 {open} (i64, i64, i64, i64) -> (i64) vfs (vp, vpl, vflags, vz)
+  vneg = i64.lt_s vfd vz
+  br_if vneg 1(vfd) 2(vfs, vfd)
+}}
+block 1 (verr: i64) {{
+  return verr
+}}
+block 2 (vfs2: i32, vfd2: i64) {{
+  voff = i64.const 0
+  vlen = i64.const 4096
+  vm = call.cap 13 {map} (i64, i64, i64) -> (i64) vfs2 (vfd2, voff, vlen)
+  return vm
+  }}
+}}
+"#,
+        flags = O_READ | O_WRITE,
+        open = FS_OPEN,
+        map = FS_MAP_REGION,
+    );
+    let m = temen_text::parse_module(&src).expect("parse");
+    temen_verify::verify_module(&m).expect("verify");
+    m
+}
+
 #[allow(clippy::unnecessary_cast)] // `rlim_t` is `u64` here, narrower on some hosts
 fn lower_soft_limit(to: u64) {
     let mut lim = libc::rlimit {
@@ -40,34 +85,36 @@ fn lower_soft_limit(to: u64) {
     }
 }
 
-/// The guest's mint on the tree-walker (`jit` false) or the JIT: the handle, or the errno.
+/// The guest's mint on Bytecode (`jit` false) or Cranelift (`jit` true): the handle, or the errno.
 fn mint(jit: bool) -> i64 {
     let m = temen_text::parse_module(MINT).expect("parse");
-    let mut host = Host::new();
-    host.set_region_factory(temen_run::new_shared_region);
-    let a = host.grant_address_space(0, 1 << 16);
-    if jit {
-        let (jo, _) = temen_run::jit_cap_run(
-            &m,
-            0,
-            &[a as i64],
-            &temen_interp::MemLayout::image(Vec::new()),
-            24,
-            0,
-            &mut host,
-            None,
-        )
-        .expect("jit run");
-        match jo {
-            JitOutcome::Returned(v) => v[0],
-            o => panic!("the JIT ends abnormally: {o:?}"),
-        }
+    let eng = if jit {
+        compile_cranelift(&m).expect("compile cranelift")
     } else {
-        let mut fuel = 1_000_000;
-        match run_with_host(&m, 0, &[Value::I32(a)], &mut fuel, &mut host).as_deref() {
-            Ok([Value::I64(h)]) => *h,
-            r => panic!("the tree-walker ends abnormally: {r:?}"),
-        }
+        compile_bytecode(&m).expect("compile bytecode")
+    };
+    let cfg = RunConfig {
+        mode: if jit {
+            RunMode::Parallel
+        } else {
+            RunMode::Cooperative
+        },
+        reserved_size_log2: Some(24),
+        region_factory: Some(Arc::new(temen_run::new_runtime_shared_region)),
+        initial_grants: vec![InitialGrant {
+            name: "addrspace".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: 1 << 16,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let a = handles::pack(0, 1) as i32 as i64;
+    let out = run(eng, 0, &[a], cfg);
+    match exit_values(&out.exit) {
+        Some([h]) => *h,
+        _ => panic!("unexpected exit (jit={jit}): {:?}", out.exit),
     }
 }
 
@@ -80,43 +127,52 @@ fn a_descriptor_the_pool_cannot_hold_is_refused_with_emfile() {
     std::fs::write(dir.join("data"), [0u8; 4096]).expect("a file");
 
     // Regions the embedder holds, a descriptor each, until the pool is full.
-    let mut held: Vec<_> = std::iter::from_fn(|| temen_run::new_shared_region(4096).ok()).collect();
+    let mut held: Vec<_> =
+        std::iter::from_fn(|| temen_run::new_runtime_shared_region(4096).ok()).collect();
     assert_eq!(
         held.len() as u64,
         SOFT_LIMIT - 64,
         "the pool is the soft limit less the host's"
     );
-    assert_eq!(temen_run::new_shared_region(4096).err(), Some(EMFILE));
+    assert_eq!(
+        temen_run::new_runtime_shared_region(4096).err(),
+        Some(EMFILE)
+    );
     for jit in [false, true] {
         assert_eq!(mint(jit), EMFILE, "a guest's mint is refused (JIT: {jit})");
     }
 
-    // The host-directory grant: its first path op opens its root, which takes one, and an open takes
-    // one more, so a region over the file has none left.
-    let mut host = Host::new();
-    let fs_h = temen_run::fs::host_fs_mmap(dir.clone()).install(&mut host, 0);
-    let mut win = vec![0u8; 4096];
-    win[..4].copy_from_slice(b"data");
-    let mut wm = WindowMem::new(&mut win, 4096);
-    let mut call = |op, args: &[i64]| {
-        host.cap_call(cap_id::HOST_PROC, op, fs_h, args, 1, Some(&mut wm))
-            .expect("dispatch")[0]
+    // The host-directory grant: its first path op opens its root (1 fd), `FS_OPEN` takes 1 more,
+    // and `FS_MAP_REGION` takes 1 more (3 total). With 0, 1, or 2 free descriptors, the guest's
+    // open+map sequence fails with -EMFILE; with 3 free, all three succeed and return a handle >= 0.
+    let fs_mod = fs_open_and_map_guest();
+    let run_fs = || -> i64 {
+        let cap = temen_run::fs::host_fs_mmap(dir.clone());
+        let res = instantiate(fs_mod.clone())
+            .expect("inst")
+            .run_with_caps(Backend::Bytecode, &RunCfg::default(), &[("fs", cap)])
+            .expect("run");
+        match res.outcome {
+            Outcome::Returned(ref v) => match v.as_slice() {
+                [Value::I64(x)] => *x,
+                other => panic!("unexpected values: {other:?}"),
+            },
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     };
-    let open = [0i64, 4, O_READ | O_WRITE, 0];
-    assert_eq!(call(FS_OPEN, &open), EMFILE, "an open is refused");
+    assert_eq!(run_fs(), EMFILE, "0 free: open is refused");
+    held.pop();
+    assert_eq!(run_fs(), EMFILE, "1 free: root takes it, open is refused");
     held.pop();
     assert_eq!(
-        call(FS_OPEN, &open),
+        run_fs(),
         EMFILE,
-        "the descriptor handed back is the root's"
+        "2 free: root + open take them, file region is refused"
     );
     held.pop();
-    let fd = call(FS_OPEN, &open);
-    assert!(fd >= 0, "the next one handed back is the open's: {fd}");
-    assert_eq!(
-        call(FS_MAP_REGION, &[fd, 0, 4096]),
-        EMFILE,
-        "and a file region is refused"
+    assert!(
+        run_fs() >= 0,
+        "3 free: root + open + file region all go through"
     );
 
     // Handed back, every use goes through.
@@ -124,9 +180,5 @@ fn a_descriptor_the_pool_cannot_hold_is_refused_with_emfile() {
     for jit in [false, true] {
         assert!(mint(jit) >= 0, "a guest's mint goes through (JIT: {jit})");
     }
-    assert!(
-        call(FS_MAP_REGION, &[fd, 0, 4096]) >= 0,
-        "a file region goes through"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -146,18 +146,24 @@ block 0 () {
     )
     .expect("parse");
 
+    struct AdderCap;
+    impl temen_runtime::CapHandler for AdderCap {
+        fn call(
+            &self,
+            _domain: temen_kernel::DomainId,
+            _ctx: temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> temen_kernel::CapOutcome {
+            let sum = args.first().copied().unwrap_or(0) + args.get(1).copied().unwrap_or(0);
+            temen_kernel::CapOutcome::Ready(vec![sum])
+        }
+    }
     let inst = instantiate(m).expect("instantiate");
-    let cap = HostCap::host_proc(0, |_node, _mint| {
-        Some((
-            Box::new(|_op, args, out, _mem, _minter| {
-                if let Some(dst) = out.first_mut() {
-                    *dst = args.first().copied().unwrap_or(0) + args.get(1).copied().unwrap_or(0);
-                }
-                Ok(())
-            }),
-            temen_interp::CapState::Stateless,
-        ))
-    });
+    let cap = HostCap::cap_handler(0, || Arc::new(AdderCap));
 
     for backend in [Backend::Bytecode, Backend::Jit] {
         let before = runtime_cutover_count();
@@ -458,10 +464,7 @@ block 0 () {
     let shape = temen_run::IfaceShape::new()
         .op("read", rw.clone())
         .op("write", rw);
-    let iface_imports = Imports::new().provide(
-        "io",
-        HostCap::iface(&shape, |h, _| h.grant_stream(temen_interp::StreamRole::Out)),
-    );
+    let iface_imports = Imports::new().provide("io", HostCap::iface_of(&shape, HostCap::stdout()));
     let iface_inst = instantiate_with_imports(iface_mod, iface_imports).expect("inst iface");
     for backend in [Backend::Bytecode, Backend::Jit] {
         let before = runtime_cutover_count();
@@ -1560,13 +1563,17 @@ block 0 () {
     }
 }
 
-/// Stage 3b-7 (`#3191`): `JitSession` and `jit_kernel::run_fresh` both execute natively on
-/// `temen-runtime` (`Engine::Cranelift`).
-#[test]
-fn stage3b7_jitsession_and_jit_kernel_execute_on_temen_runtime() {
-    // 1. `JitSession`: compile once, retain window state across prompts, re-arm fuel per prompt.
-    let m_sess = parse_module(
-        r#"
+#[cfg(feature = "legacy-host")]
+mod legacy_cutover {
+    use super::*;
+
+    /// Stage 3b-7 (`#3191`): `JitSession` and `jit_kernel::run_fresh` both execute natively on
+    /// `temen-runtime` (`Engine::Cranelift`).
+    #[test]
+    fn stage3b7_jitsession_and_jit_kernel_execute_on_temen_runtime() {
+        // 1. `JitSession`: compile once, retain window state across prompts, re-arm fuel per prompt.
+        let m_sess = parse_module(
+            r#"
 memory 16
 func (i64) -> (i64) {
 block 0 (delta: i64) {
@@ -1578,31 +1585,31 @@ block 0 (delta: i64) {
 }
 }
 "#,
-    )
-    .expect("parse session module");
-    let cut_before = runtime_cutover_count();
-    let mut sess = temen_run::JitSession::new(
-        &m_sess,
-        0,
-        temen_ir::default_reserved_log2(),
-        8,
-        0,
-        0,
-        temen_interp::Host::new(),
-    )
-    .expect("JitSession::new");
-    let r1 = sess.run_prompt(&[10]).expect("run 1");
-    let r2 = sess.run_prompt(&[32]).expect("run 2");
-    assert_eq!(r1, temen_jit::JitOutcome::Returned(vec![10]));
-    assert_eq!(r2, temen_jit::JitOutcome::Returned(vec![42]));
-    assert!(
-        runtime_cutover_count() > cut_before,
-        "JitSession must execute natively on temen-runtime"
-    );
+        )
+        .expect("parse session module");
+        let cut_before = runtime_cutover_count();
+        let mut sess = temen_run::JitSession::new(
+            &m_sess,
+            0,
+            temen_ir::default_reserved_log2(),
+            8,
+            0,
+            0,
+            temen_interp::Host::new(),
+        )
+        .expect("JitSession::new");
+        let r1 = sess.run_prompt(&[10]).expect("run 1");
+        let r2 = sess.run_prompt(&[32]).expect("run 2");
+        assert_eq!(r1, temen_jit::JitOutcome::Returned(vec![10]));
+        assert_eq!(r2, temen_jit::JitOutcome::Returned(vec![42]));
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "JitSession must execute natively on temen-runtime"
+        );
 
-    // 2. Multi-vCPU thread + futex notify parity on temen-runtime via `jit_cap_run`.
-    let m_kern = parse_module(
-        r#"
+        // 2. Multi-vCPU thread + futex notify parity on temen-runtime via `jit_cap_run`.
+        let m_kern = parse_module(
+            r#"
 memory 16
 func () -> (i64) {
 block 0 () {
@@ -1630,36 +1637,36 @@ block 0 (a: i64, b: i64) {
 }
 }
 "#,
-    )
-    .expect("parse kernel module");
-    let cut_before = runtime_cutover_count();
-    let mut host = temen_interp::Host::new();
-    let (out, _) = temen_run::jit_cap_run(
-        &m_kern,
-        0,
-        &[],
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit_cap_run");
-    assert_eq!(out, temen_jit::JitOutcome::Returned(vec![42]));
-    assert!(
-        runtime_cutover_count() > cut_before,
-        "threaded jit_cap_run must execute natively on temen-runtime"
-    );
-}
+        )
+        .expect("parse kernel module");
+        let cut_before = runtime_cutover_count();
+        let mut host = temen_interp::Host::new();
+        let (out, _) = temen_run::jit_cap_run(
+            &m_kern,
+            0,
+            &[],
+            &temen_interp::MemLayout::image(Vec::new()),
+            temen_ir::DEFAULT_RESERVED_LOG2,
+            0,
+            &mut host,
+            None,
+        )
+        .expect("jit_cap_run");
+        assert_eq!(out, temen_jit::JitOutcome::Returned(vec![42]));
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "threaded jit_cap_run must execute natively on temen-runtime"
+        );
+    }
 
-/// Stage 3b-8 (`#3191`): `temen_run::hold(Executor::Jit, ...)` executes natively on
-/// `temen-runtime::DomainSession` (`Engine::Cranelift`) with shared `HeldGate` serialization,
-/// caller-lent fuel, `root_tls`, and clean teardown.
-#[test]
-fn stage3b8_held_domain_executes_on_temen_runtime() {
-    let m = Arc::new(
-        parse_module(
-            r#"
+    /// Stage 3b-8 (`#3191`): `temen_run::hold(Executor::Jit, ...)` executes natively on
+    /// `temen-runtime::DomainSession` (`Engine::Cranelift`) with shared `HeldGate` serialization,
+    /// caller-lent fuel, `root_tls`, and clean teardown.
+    #[test]
+    fn stage3b8_held_domain_executes_on_temen_runtime() {
+        let m = Arc::new(
+            parse_module(
+                r#"
 memory 16
 type 0 func (i64) -> (i64)
 type 1 func () -> (i64)
@@ -1692,41 +1699,42 @@ block 0 () {
 }
 }
 "#,
-        )
-        .expect("parse held module"),
-    );
-    let mut host = temen_interp::Host::new();
-    host.set_self_module(&m);
-    let cut_before = runtime_cutover_count();
-    let (d, init_vals) = temen_run::hold(temen_interp::Executor::Jit, m, 0, &[], u64::MAX, host)
-        .map_err(|(t, _)| t)
-        .expect("hold");
-    assert_eq!(d.executor(), temen_interp::Executor::Jit);
-    assert_eq!(init_vals, vec![Value::I64(1)]);
-    assert!(
-        runtime_cutover_count() > cut_before,
-        "temen_run::hold(Executor::Jit) must execute natively on temen-runtime"
-    );
+            )
+            .expect("parse held module"),
+        );
+        let mut host = temen_interp::Host::new();
+        host.set_self_module(&m);
+        let cut_before = runtime_cutover_count();
+        let (d, init_vals) =
+            temen_run::hold(temen_interp::Executor::Jit, m, 0, &[], u64::MAX, host)
+                .map_err(|(t, _)| t)
+                .expect("hold");
+        assert_eq!(d.executor(), temen_interp::Executor::Jit);
+        assert_eq!(init_vals, vec![Value::I64(1)]);
+        assert!(
+            runtime_cutover_count() > cut_before,
+            "temen_run::hold(Executor::Jit) must execute natively on temen-runtime"
+        );
 
-    let mut fuel = 10_000u64;
-    assert_eq!(
-        d.call(0, 0, &[32], &mut fuel),
-        temen_interp::Reply::Results(vec![42])
-    );
-    assert_eq!(fuel, 10_000, "activation entry prologue is free (#3138)");
-    assert_eq!(
-        d.call(0, 1, &[], &mut fuel),
-        temen_interp::Reply::Results(vec![9876])
-    );
-    let (_host, trap) = d.end();
-    assert_eq!(trap, None);
-}
+        let mut fuel = 10_000u64;
+        assert_eq!(
+            d.call(0, 0, &[32], &mut fuel),
+            temen_interp::Reply::Results(vec![42])
+        );
+        assert_eq!(fuel, 10_000, "activation entry prologue is free (#3138)");
+        assert_eq!(
+            d.call(0, 1, &[], &mut fuel),
+            temen_interp::Reply::Results(vec![9876])
+        );
+        let (_host, trap) = d.end();
+        assert_eq!(trap, None);
+    }
 
-#[test]
-fn stage3b9_instance_run_with_caps_and_host_jit_cuts_over_to_temen_runtime() {
-    // Guest resolves clock grant "clk" installed via `setup_host` closure and invokes `clock.now()`.
-    let m = parse_module(
-        r#"
+    #[test]
+    fn stage3b9_instance_run_with_caps_and_host_jit_cuts_over_to_temen_runtime() {
+        // Guest resolves clock grant "clk" installed via `setup_host` closure and invokes `clock.now()`.
+        let m = parse_module(
+            r#"
 memory 16
 data 32768 "clk"
 func () -> (i64) {
@@ -1744,34 +1752,34 @@ block 0 () {
 }
 }
 "#,
-    )
-    .expect("parse");
-
-    let inst = instantiate(m).expect("instantiate");
-    let before = runtime_cutover_count();
-    let r = inst
-        .run_with_caps_and_host(
-            Backend::Jit,
-            &RunConfig::default(),
-            &[],
-            Some(&mut |host: &mut temen_interp::Host| {
-                let h = host.grant_clock();
-                host.register_cap_name("clk", h);
-            }),
         )
-        .expect("run_with_caps_and_host(Backend::Jit, Some(setup))");
-    assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(42)]));
-    assert!(
+        .expect("parse");
+
+        let inst = instantiate(m).expect("instantiate");
+        let before = runtime_cutover_count();
+        let r = inst
+            .run_with_caps_and_host(
+                Backend::Jit,
+                &RunConfig::default(),
+                &[],
+                Some(&mut |host: &mut temen_interp::Host| {
+                    let h = host.grant_clock();
+                    host.register_cap_name("clk", h);
+                }),
+            )
+            .expect("run_with_caps_and_host(Backend::Jit, Some(setup))");
+        assert_eq!(r.outcome, Outcome::Returned(vec![Value::I64(42)]));
+        assert!(
         runtime_cutover_count() > before,
         "Instance::run_with_caps_and_host(Backend::Jit, ..., Some(setup)) must execute on temen-runtime (#3234)"
     );
-}
+    }
 
-#[test]
-fn stage3b9_non_durable_jit_cap_run_cuts_over_to_temen_runtime() {
-    let m = Arc::new(
-        parse_module(
-            r#"
+    #[test]
+    fn stage3b9_non_durable_jit_cap_run_cuts_over_to_temen_runtime() {
+        let m = Arc::new(
+            parse_module(
+                r#"
 memory 16
 type 0 func (i64) -> (i64)
 type 1 interface { bump: 0 }
@@ -1791,45 +1799,45 @@ block 0 (x: i64) {
 }
 }
 "#,
+            )
+            .expect("parse"),
+        );
+
+        let mut host = temen_interp::Host::new();
+        host.set_self_module(&m);
+        let ticket = host.svc_enqueue(0, 0, vec![32]).expect("enqueue");
+
+        let before = runtime_cutover_count();
+        let (out, _mem) = temen_run::jit_cap_run(
+            &m,
+            0,
+            &[],
+            &temen_interp::MemLayout::image(Vec::new()),
+            temen_ir::DEFAULT_RESERVED_LOG2,
+            0,
+            &mut host,
+            None,
         )
-        .expect("parse"),
-    );
+        .expect("jit_cap_run");
+        assert!(
+            matches!(out, temen_jit::JitOutcome::Returned(ref v) if v == &[1]),
+            "expected Returned([1]), got {out:?}"
+        );
+        assert_eq!(
+            host.svc_result(ticket),
+            Some(temen_interp::Reply::Results(vec![42])),
+            "pre-queued host svc request must complete through temen-runtime"
+        );
+        assert!(
+            runtime_cutover_count() > before,
+            "non-durable jit_cap_run must execute on temen-runtime (#3234)"
+        );
+    }
 
-    let mut host = temen_interp::Host::new();
-    host.set_self_module(&m);
-    let ticket = host.svc_enqueue(0, 0, vec![32]).expect("enqueue");
-
-    let before = runtime_cutover_count();
-    let (out, _mem) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[],
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit_cap_run");
-    assert!(
-        matches!(out, temen_jit::JitOutcome::Returned(ref v) if v == &[1]),
-        "expected Returned([1]), got {out:?}"
-    );
-    assert_eq!(
-        host.svc_result(ticket),
-        Some(temen_interp::Reply::Results(vec![42])),
-        "pre-queued host svc request must complete through temen-runtime"
-    );
-    assert!(
-        runtime_cutover_count() > before,
-        "non-durable jit_cap_run must execute on temen-runtime (#3234)"
-    );
-}
-
-#[test]
-fn stage3b9_two_children_premap_shared_region_ring_exact_budget() {
-    let prod = parse_module(
-        r#"
+    #[test]
+    fn stage3b9_two_children_premap_shared_region_ring_exact_budget() {
+        let prod = parse_module(
+            r#"
 memory 24
 export 0 func "main" 1
 func (i64) -> (i64) {
@@ -1849,10 +1857,10 @@ block 0 (a: i64, b: i64, c: i64, d: i64) {
 }
 }
 "#,
-    )
-    .expect("parse prod");
-    let cons = parse_module(
-        r#"
+        )
+        .expect("parse prod");
+        let cons = parse_module(
+            r#"
 memory 17
 func (i64) -> (i64) {
 block 0 (x: i64) {
@@ -1876,11 +1884,11 @@ block 3 (res: i64) {
 }
 }
 "#,
-    )
-    .expect("parse cons");
+        )
+        .expect("parse cons");
 
-    let mut parent = parse_module(&format!(
-        r#"
+        let mut parent = parse_module(&format!(
+            r#"
 memory 17
 func (i32, i32, i32, i32, i32) -> (i64, i64) {{
 block 0 (inst: i32, aspace: i32, nim: i32, c: i32, budget: i32) {{
@@ -1909,55 +1917,56 @@ block 0 (inst: i32, aspace: i32, nim: i32, c: i32, budget: i32) {{
 }}
 }}
 "#,
-        nma = 17408 + temen_ir::SpawnRec::MODULE_AT,
-        nba = 17408 + temen_ir::SpawnRec::BUDGET_AT,
-        nra = 17408 + temen_ir::SpawnRec::REGION_AT,
-        cma = 17536 + temen_ir::SpawnRec::MODULE_AT,
-        cba = 17536 + temen_ir::SpawnRec::BUDGET_AT,
-        cra = 17536 + temen_ir::SpawnRec::REGION_AT,
-    ))
-    .expect("parse parent");
-    let nim_rec = temen_ir::SpawnRec {
-        size_log2: 24,
-        child_off: 8388608,
-        ..temen_ir::SpawnRec::default()
-    };
-    let c_rec = temen_ir::SpawnRec {
-        size_log2: 17,
-        child_off: 65536,
-        ..temen_ir::SpawnRec::default()
-    };
-    parent.data.push(temen_ir::Data {
-        offset: 17408,
-        readonly: false,
-        bytes: nim_rec.encode().to_vec(),
-    });
-    parent.data.push(temen_ir::Data {
-        offset: 17536,
-        readonly: false,
-        bytes: c_rec.encode().to_vec(),
-    });
+            nma = 17408 + temen_ir::SpawnRec::MODULE_AT,
+            nba = 17408 + temen_ir::SpawnRec::BUDGET_AT,
+            nra = 17408 + temen_ir::SpawnRec::REGION_AT,
+            cma = 17536 + temen_ir::SpawnRec::MODULE_AT,
+            cba = 17536 + temen_ir::SpawnRec::BUDGET_AT,
+            cra = 17536 + temen_ir::SpawnRec::REGION_AT,
+        ))
+        .expect("parse parent");
+        let nim_rec = temen_ir::SpawnRec {
+            size_log2: 24,
+            child_off: 8388608,
+            ..temen_ir::SpawnRec::default()
+        };
+        let c_rec = temen_ir::SpawnRec {
+            size_log2: 17,
+            child_off: 65536,
+            ..temen_ir::SpawnRec::default()
+        };
+        parent.data.push(temen_ir::Data {
+            offset: 17408,
+            readonly: false,
+            bytes: nim_rec.encode().to_vec(),
+        });
+        parent.data.push(temen_ir::Data {
+            offset: 17536,
+            readonly: false,
+            bytes: c_rec.encode().to_vec(),
+        });
 
-    let mut host = temen_interp::Host::new();
-    let inst = host.grant_instantiator();
-    let aspace = host.grant_address_space(0, 1 << 17);
-    let nim = host.grant_module(&prod);
-    let c = host.grant_module(&cons);
-    let budget = host.grant_budget(-1, (1 << 24) + (1 << 17), -1);
-    host.set_region_factory(temen_run::new_shared_region);
-    let (out, _) = temen_run::jit_cap_run(
-        &parent,
-        0,
-        &[inst, aspace, nim, c, budget].map(i64::from),
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit_cap_run");
-    assert!(
-        matches!(out, temen_jit::JitOutcome::Returned(ref v) if v == &[42, 42]),
-        "expected Returned([42, 42]), got {out:?}"
-    );
+        let mut host = temen_interp::Host::new();
+        let inst = host.grant_instantiator();
+        let aspace = host.grant_address_space(0, 1 << 17);
+        let nim = host.grant_module(&prod);
+        let c = host.grant_module(&cons);
+        let budget = host.grant_budget(-1, (1 << 24) + (1 << 17), -1);
+        host.set_region_factory(temen_run::new_shared_region);
+        let (out, _) = temen_run::jit_cap_run(
+            &parent,
+            0,
+            &[inst, aspace, nim, c, budget].map(i64::from),
+            &temen_interp::MemLayout::image(Vec::new()),
+            temen_ir::DEFAULT_RESERVED_LOG2,
+            0,
+            &mut host,
+            None,
+        )
+        .expect("jit_cap_run");
+        assert!(
+            matches!(out, temen_jit::JitOutcome::Returned(ref v) if v == &[42, 42]),
+            "expected Returned([42, 42]), got {out:?}"
+        );
+    }
 }

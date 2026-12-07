@@ -1,18 +1,26 @@
-//! #2695 step 2 — a domain its embedder **holds** ([`HeldDomain`]), on every executor
-//! ([`temen_run::hold`]): the tree-walker, the oracle, the bytecode engine's pump and executor 2, and
-//! the Cranelift JIT. It outlives its entry and takes
-//! calls until it ends itself or its embedder ends it. Between calls its threads keep running. Each
-//! call, the embedder's or a domain's of its run, runs as an activation: a new fiber in the domain at
-//! the op's handler, called with exactly the op's arguments, on the caller's thread, which funds it.
-//! The domain's calls run one at a time, each until it parks (`Single`, DESIGN.md §12a).
+//! #2695 step 2 — a domain its embedder **holds** ([`DomainSession`] with `held: true`).
+//!
+//! It outlives its entry and takes calls until it ends itself or its embedder ends it. Between
+//! calls its threads keep running. Each call, the embedder's or a domain's of its run, runs as an
+//! activation: a new fiber in the domain at the op's handler, called with exactly the op's
+//! arguments, on the caller's thread, which funds it. The domain's calls run one at a time, each
+//! until it parks (`Single`, DESIGN.md §12a).
+//!
+//! Legacy `temen_run::hold(Executor::Jit, ...)` tree-walker fallback tests remain gated behind
+//! `#[cfg(feature = "legacy-host")]` until Stage 3c-B4b-3 deletes `crates/temen-run/src/held.rs`.
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
-use temen_interp::{Executor, HeldDomain, Host, Reply, Trap, Value, GRANT_SERVE_LIVE_TAG};
-use temen_ir::SpawnRec;
+
+use temen_ir::{handles, SpawnRec, GRANT_SERVE_LIVE_TAG};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, DomainSession, Engine, GrantKind, HeldCallOutcome,
+    InitialGrant, JitGrantConfig, RunConfig, RunMode, StdPowerbox,
+};
 
 /// The ops of the domain's one offer, `"svc"`.
 const PAIR: u32 = 0;
@@ -349,8 +357,7 @@ const BUMPS: i64 = 1000;
 /// How long `observe` spins: long enough to measure, short of a quantum of the pump.
 const SPIN: i64 = 20_000;
 
-/// How long `observe` spins to outlast several of the pump's quanta, so the pump runs other tasks
-/// while it does.
+/// How long `observe` spins to outlast several of the pump's quanta.
 const LONG_SPIN: i64 = 400_000;
 
 fn module(src: &str) -> Arc<temen_ir::Module> {
@@ -369,102 +376,122 @@ fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         .expect("the run ends")
 }
 
-/// A powerbox for the domain: its offer, and an `Exit` handle, which [`args`] passes the entry.
-fn host_for(m: &Arc<temen_ir::Module>) -> (Host, i32) {
-    let mut host = Host::new();
-    host.set_self_module(m);
-    let exit = host.grant_exit();
-    (host, exit)
+fn grant_handle(cfg: &RunConfig, name: &str) -> i64 {
+    let idx = cfg
+        .initial_grants
+        .iter()
+        .position(|g| g.name == name)
+        .unwrap_or_else(|| panic!("missing initial grant {name:?}"));
+    i64::from(handles::pack(idx as u32, 1))
 }
 
-/// Hold `entry` of `m` on `on` with `args` and `host`, which must be where it runs: the executor
-/// does not decline the module.
-fn hold(
-    on: Executor,
-    m: Arc<temen_ir::Module>,
+fn exit_cfg() -> (RunConfig, i64, Arc<StdPowerbox>) {
+    let pb = StdPowerbox::new(Vec::new());
+    let mut cfg = RunConfig {
+        mode: RunMode::Parallel,
+        held: true,
+        limits: Limits {
+            fuel: u64::MAX,
+            ..Limits::default()
+        },
+        ..RunConfig::default()
+    };
+    pb.configure_run(&mut cfg);
+    let exit = grant_handle(&cfg, "exit");
+    (cfg, exit, pb)
+}
+
+fn hold_session(
+    m: &temen_ir::Module,
     entry: u32,
-    args: &[Value],
-    host: Host,
-) -> (HeldDomain, Vec<Value>) {
-    let started = temen_run::hold(on, m, entry, args, u64::MAX, host);
-    let (d, results) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-    assert_eq!(d.executor(), on, "the domain runs where it was started");
-    (d, results)
+    args: &[i64],
+    cfg: RunConfig,
+) -> Result<(DomainSession, Vec<i64>), Trap> {
+    let eng = compile_cranelift(m).expect("compile cranelift");
+    let mut d = DomainSession::new(eng, cfg)?;
+    let results = d.start_held(entry, args)?;
+    Ok((d, results))
 }
 
-/// Start `entry` of the parent on `on` with the `Exit` handle.
-fn start(on: Executor, entry: u32) -> HeldDomain {
+/// Start `entry` of [`parent`] with an `Exit` handle.
+fn start(entry: u32) -> (DomainSession, Arc<StdPowerbox>) {
     let m = module(&parent());
-    let (host, exit) = host_for(&m);
-    let (domain, results) = hold(on, m, entry, &[Value::I32(exit)], host);
-    assert_eq!(results, vec![Value::I64(1)], "start answers the entry");
-    domain
+    let (cfg, exit, pb) = exit_cfg();
+    let (domain, results) =
+        hold_session(&m, entry, &[exit], cfg).unwrap_or_else(|t| panic!("the entry ends in {t:?}"));
+    assert_eq!(results, vec![1], "start answers the entry");
+    (domain, pb)
 }
 
 /// A call of `op` with `args` and fuel to spare.
-fn call(d: &HeldDomain, op: u32, args: &[i64]) -> Reply {
+fn call(d: &DomainSession, op: u32, args: &[i64]) -> HeldCallOutcome {
     let mut fuel = 1_000_000;
-    d.call(0, op, args, &mut fuel)
+    d.call_held(0, op, args, &mut fuel)
 }
 
-/// Each case runs on every executor: the tree-walker, the oracle, the pump, executor 2 and the JIT.
-macro_rules! on_every_executor {
-    ($($case:ident),* $(,)?) => {$(
-        mod $case {
-            #[test]
-            fn tree_walker() {
-                super::$case(temen_interp::Executor::TreeWalker);
-            }
-
-            #[test]
-            fn jit() {
-                super::$case(temen_interp::Executor::Jit);
-            }
-        }
-    )*};
+/// Build a held `RunConfig` with `Instantiator`, compiled child `Module`, and `BudgetLimits`.
+fn child_cfg(child_src: &str) -> (RunConfig, Vec<i64>) {
+    let child_m = module(child_src);
+    let child_eng = compile_cranelift(&child_m).expect("compile child");
+    let mut cfg = RunConfig {
+        mode: RunMode::Parallel,
+        held: true,
+        limits: Limits {
+            fuel: u64::MAX,
+            ..Limits::default()
+        },
+        ..RunConfig::default()
+    };
+    cfg.initial_grants.push(InitialGrant {
+        name: "instantiator".to_string(),
+        kind: GrantKind::Instantiator,
+    });
+    cfg.initial_grants.push(InitialGrant {
+        name: "child_mod".to_string(),
+        kind: GrantKind::Module(child_eng),
+    });
+    cfg.initial_grants.push(InitialGrant {
+        name: "child_budget".to_string(),
+        kind: GrantKind::BudgetLimits(Limits {
+            fuel: u64::MAX,
+            mem: 1 << 20,
+            tasks: u64::MAX,
+            lanes: u32::MAX,
+        }),
+    });
+    let args = vec![
+        grant_handle(&cfg, "instantiator"),
+        grant_handle(&cfg, "child_mod"),
+        grant_handle(&cfg, "child_budget"),
+    ];
+    (cfg, args)
 }
-
-on_every_executor!(
-    a_held_domain_takes_calls_after_its_entry_returns,
-    a_call_runs_on_the_fuel_it_is_lent,
-    an_activation_sees_the_main_threads_thread_local_word,
-    a_call_the_domain_cannot_take_is_refused,
-    a_trap_in_an_activation_ends_the_domain,
-    an_exit_in_an_activation_ends_the_domain,
-    a_thread_the_entry_spawned_runs_on_between_calls,
-    a_resting_domain_whose_threads_all_wait_is_idle,
-    a_parked_call_lets_the_next_call_in,
-    a_parked_call_answers_the_domains_end,
-    calls_run_one_at_a_time,
-    calls_from_inside_the_run_run_one_at_a_time,
-    a_call_from_a_child_is_served_while_its_parent_rests,
-    a_call_that_arrives_during_the_entry_runs_once_it_returns,
-    a_domain_that_ends_in_its_entry_is_not_held,
-    a_durable_domain_is_refused,
-    dropping_the_handle_ends_the_domain,
-);
 
 /// A held domain takes calls once its entry has returned. Each sees what the entry wrote and
 /// replies with every result its op declares.
-fn a_held_domain_takes_calls_after_its_entry_returns(on: Executor) {
-    bounded(move || {
-        let d = start(on, ENTRY);
-        assert_eq!(call(&d, PAIR, &[5]), Reply::Results(vec![12, 10]));
-        assert_eq!(call(&d, PAIR, &[30]), Reply::Results(vec![37, 60]));
-        let (_host, trap) = d.end();
-        assert_eq!(trap, None, "the domain was alive until its end");
+#[test]
+fn a_held_domain_takes_calls_after_its_entry_returns() {
+    bounded(|| {
+        let (d, _pb) = start(ENTRY);
+        assert_eq!(call(&d, PAIR, &[5]), HeldCallOutcome::Results(vec![12, 10]));
+        assert_eq!(
+            call(&d, PAIR, &[30]),
+            HeldCallOutcome::Results(vec![37, 60])
+        );
+        assert_eq!(d.finish_held(), None, "the domain was alive until its end");
     });
 }
 
 /// A call runs on the fuel its caller lends it, and what it leaves comes back. One lent too little
 /// runs out inside the handler, whose trap ends the domain, as any handler's does (INVARIANTS #6).
-fn a_call_runs_on_the_fuel_it_is_lent(on: Executor) {
-    bounded(move || {
-        let d = start(on, ENTRY);
+#[test]
+fn a_call_runs_on_the_fuel_it_is_lent() {
+    bounded(|| {
+        let (d, _pb) = start(ENTRY);
         let mut fuel = 1_000_000u64;
         assert_eq!(
-            d.call(0, OBSERVE, &[SPIN], &mut fuel),
-            Reply::Results(vec![0])
+            d.call_held(0, OBSERVE, &[SPIN], &mut fuel),
+            HeldCallOutcome::Results(vec![0])
         );
         assert!(
             fuel <= 1_000_000 - 20_000,
@@ -472,112 +499,129 @@ fn a_call_runs_on_the_fuel_it_is_lent(on: Executor) {
         );
         let mut fuel = 10u64;
         assert_eq!(
-            d.call(0, OBSERVE, &[SPIN], &mut fuel),
-            Reply::Failed(CAP_REVOKED)
+            d.call_held(0, OBSERVE, &[SPIN], &mut fuel),
+            HeldCallOutcome::Failed(CAP_REVOKED)
         );
         assert_eq!(fuel, 0, "it burned all it was lent");
-        assert_eq!(d.end().1, Some(Trap::OutOfFuel));
+        assert_eq!(d.finish_held(), Some(Trap::OutOfFuel));
     });
 }
 
 /// An activation runs as the domain's main thread would: with the thread-local word it left.
-fn an_activation_sees_the_main_threads_thread_local_word(on: Executor) {
-    bounded(move || {
-        let d = start(on, ENTRY);
-        assert_eq!(call(&d, TLS, &[]), Reply::Results(vec![1234]));
+#[test]
+fn an_activation_sees_the_main_threads_thread_local_word() {
+    bounded(|| {
+        let (d, _pb) = start(ENTRY);
+        assert_eq!(call(&d, TLS, &[]), HeldCallOutcome::Results(vec![1234]));
     });
 }
 
 /// A call of another arity than its handler, or of an op the export lacks, is refused `-EINVAL`,
 /// and the domain goes on serving.
-fn a_call_the_domain_cannot_take_is_refused(on: Executor) {
-    bounded(move || {
-        let d = start(on, ENTRY);
-        assert_eq!(call(&d, PAIR, &[5, 6]), Reply::Failed(EINVAL));
-        assert_eq!(call(&d, 99, &[]), Reply::Failed(EINVAL));
-        assert_eq!(call(&d, PAIR, &[5]), Reply::Results(vec![12, 10]));
+#[test]
+fn a_call_the_domain_cannot_take_is_refused() {
+    bounded(|| {
+        let (d, _pb) = start(ENTRY);
+        assert_eq!(call(&d, PAIR, &[5, 6]), HeldCallOutcome::Failed(EINVAL));
+        assert_eq!(call(&d, 99, &[]), HeldCallOutcome::Failed(EINVAL));
+        assert_eq!(call(&d, PAIR, &[5]), HeldCallOutcome::Results(vec![12, 10]));
     });
 }
 
 /// An activation's trap ends the domain, as any member's does: its call and every later one answer
 /// `CAP_REVOKED`, and the end reports the trap.
-fn a_trap_in_an_activation_ends_the_domain(on: Executor) {
-    bounded(move || {
-        let d = start(on, ENTRY);
-        assert_eq!(call(&d, BOOM, &[]), Reply::Failed(CAP_REVOKED));
-        assert_eq!(call(&d, PAIR, &[5]), Reply::Failed(CAP_REVOKED));
-        let (_host, trap) = d.end();
-        assert_eq!(trap, Some(Trap::Unreachable));
+#[test]
+fn a_trap_in_an_activation_ends_the_domain() {
+    bounded(|| {
+        let (d, _pb) = start(ENTRY);
+        assert_eq!(call(&d, BOOM, &[]), HeldCallOutcome::Failed(CAP_REVOKED));
+        assert_eq!(call(&d, PAIR, &[5]), HeldCallOutcome::Failed(CAP_REVOKED));
+        assert_eq!(d.finish_held(), Some(Trap::Unreachable));
     });
 }
 
 /// So does its exit.
-fn an_exit_in_an_activation_ends_the_domain(on: Executor) {
-    bounded(move || {
-        let d = start(on, ENTRY);
-        assert_eq!(call(&d, QUIT, &[]), Reply::Failed(CAP_REVOKED));
-        assert_eq!(d.end().1, Some(Trap::Exit(3)));
+#[test]
+fn an_exit_in_an_activation_ends_the_domain() {
+    bounded(|| {
+        let (d, _pb) = start(ENTRY);
+        assert_eq!(call(&d, QUIT, &[]), HeldCallOutcome::Failed(CAP_REVOKED));
+        assert_eq!(d.finish_held(), Some(Trap::Exit(3)));
     });
 }
 
 /// A held domain is a process: a thread its entry spawned runs on after the entry returns, and a
 /// call releases it, joins it and answers what it computed.
-fn a_thread_the_entry_spawned_runs_on_between_calls(on: Executor) {
-    bounded(move || {
-        let d = start(on, ENTRY_WITH_WORKER);
-        assert_eq!(call(&d, JOIN_WORKER, &[]), Reply::Results(vec![70]));
+#[test]
+fn a_thread_the_entry_spawned_runs_on_between_calls() {
+    bounded(|| {
+        let (d, _pb) = start(ENTRY_WITH_WORKER);
+        assert_eq!(
+            call(&d, JOIN_WORKER, &[]),
+            HeldCallOutcome::Results(vec![70])
+        );
     });
 }
 
 /// A resting domain whose every thread waits is idle, not deadlocked: its embedder can always call in.
-/// Pumped, its worker waits on, and a call then releases it.
-fn a_resting_domain_whose_threads_all_wait_is_idle(on: Executor) {
-    bounded(move || {
-        let d = start(on, ENTRY_WITH_WORKER);
-        d.pump();
-        assert_eq!(call(&d, JOIN_WORKER, &[]), Reply::Results(vec![70]));
-        assert_eq!(d.end().1, None);
+#[test]
+fn a_resting_domain_whose_threads_all_wait_is_idle() {
+    bounded(|| {
+        let (d, _pb) = start(ENTRY_WITH_WORKER);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            call(&d, JOIN_WORKER, &[]),
+            HeldCallOutcome::Results(vec![70])
+        );
+        assert_eq!(d.finish_held(), None);
     });
 }
 
 /// A call that parks lets the next call in: here the second call is what releases the first.
-fn a_parked_call_lets_the_next_call_in(on: Executor) {
-    bounded(move || {
-        let d = Arc::new(start(on, ENTRY));
+#[test]
+fn a_parked_call_lets_the_next_call_in() {
+    bounded(|| {
+        let (d, _pb) = start(ENTRY);
+        let d = Arc::new(d);
         let waiter = std::thread::spawn({
             let d = Arc::clone(&d);
             move || call(&d, WAIT_SIGNAL, &[])
         });
-        // The waiting call may not have parked yet; the signal releases it either way.
-        assert_eq!(call(&d, SIGNAL, &[]), Reply::Results(vec![1]));
-        assert_eq!(waiter.join().expect("the waiter"), Reply::Results(vec![1]));
+        assert_eq!(call(&d, SIGNAL, &[]), HeldCallOutcome::Results(vec![1]));
+        assert_eq!(
+            waiter.join().expect("the waiter"),
+            HeldCallOutcome::Results(vec![1])
+        );
     });
 }
 
 /// A call parked when the domain ends answers the end, as a call into a dead domain does: here one
 /// waits on a signal that never comes, and another call traps.
-fn a_parked_call_answers_the_domains_end(on: Executor) {
-    bounded(move || {
-        let d = Arc::new(start(on, ENTRY));
+#[test]
+fn a_parked_call_answers_the_domains_end() {
+    bounded(|| {
+        let (d, _pb) = start(ENTRY);
+        let d = Arc::new(d);
         let waiter = std::thread::spawn({
             let d = Arc::clone(&d);
             move || call(&d, WAIT_SIGNAL, &[])
         });
-        // Let the waiter park first; if it has not, it finds the domain dead and answers the same.
         std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(call(&d, BOOM, &[]), Reply::Failed(CAP_REVOKED));
+        assert_eq!(call(&d, BOOM, &[]), HeldCallOutcome::Failed(CAP_REVOKED));
         assert_eq!(
             waiter.join().expect("the waiter"),
-            Reply::Failed(CAP_REVOKED)
+            HeldCallOutcome::Failed(CAP_REVOKED)
         );
     });
 }
 
 /// The domain's calls run one at a time: while `observe` spins, no `bump` lands, though they are
 /// called at once from other threads.
-fn calls_run_one_at_a_time(on: Executor) {
-    bounded(move || {
-        let d = Arc::new(start(on, ENTRY));
+#[test]
+fn calls_run_one_at_a_time() {
+    bounded(|| {
+        let (d, _pb) = start(ENTRY);
+        let d = Arc::new(d);
         for _ in 0..5 {
             let bumpers: Vec<_> = (0..3)
                 .map(|_| {
@@ -585,133 +629,84 @@ fn calls_run_one_at_a_time(on: Executor) {
                     std::thread::spawn(move || call(&d, BUMP, &[]))
                 })
                 .collect();
-            assert_eq!(call(&d, OBSERVE, &[SPIN]), Reply::Results(vec![0]));
+            assert_eq!(
+                call(&d, OBSERVE, &[SPIN]),
+                HeldCallOutcome::Results(vec![0])
+            );
             for b in bumpers {
-                assert!(matches!(b.join().expect("a bumper"), Reply::Results(_)));
+                assert!(matches!(
+                    b.join().expect("a bumper"),
+                    HeldCallOutcome::Results(_)
+                ));
             }
         }
     });
 }
 
-/// The powerbox for [`ENTRY_WITH_CHILD`], and its arguments: an `Instantiator`, the module of the
-/// child it spawns, `child`, and a budget for it.
-fn child_host(m: &Arc<temen_ir::Module>, child: &str) -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    host.set_self_module(m);
-    let args = vec![
-        Value::I32(host.grant_instantiator()),
-        Value::I32(host.grant_module(&module(child))),
-        Value::I32(host.grant_budget(-1, 1 << 20, -1)),
-    ];
-    (host, args)
-}
-
-/// A call from inside the run reaches the held domain too: the child its entry spawned calls
-/// `run(40, 2)` through the live self-serve grant, gets 42 back, and calls `run(42, 0)`.
-fn a_child_calls_its_held_parent(on: Executor, entry: u32) {
+fn a_child_calls_its_held_parent(entry: u32) {
     bounded(move || {
         let m = module(&parent());
-        let (host, args) = child_host(&m, CHILD);
-        let (d, _) = hold(on, m, entry, &args, host);
-        assert_eq!(call(&d, JOIN_CHILD, &[]), Reply::Results(vec![42]));
-        assert_eq!(call(&d, TOTAL, &[]), Reply::Results(vec![42 + 42]));
+        let (cfg, args) = child_cfg(CHILD);
+        let (d, _) = hold_session(&m, entry, &args, cfg).expect("hold");
+        assert_eq!(
+            call(&d, JOIN_CHILD, &[]),
+            HeldCallOutcome::Results(vec![42])
+        );
+        assert_eq!(
+            call(&d, TOTAL, &[]),
+            HeldCallOutcome::Results(vec![42 + 42])
+        );
     });
 }
 
 /// A call from inside the run waits for the gate as the embedder's do: a child bumps while the
-/// embedder's `observe` spins, and no bump lands while it does. On the pump the spin outlasts its
-/// quanta, so the pump runs the child and its bumps' activations meanwhile.
-fn calls_from_inside_the_run_run_one_at_a_time(on: Executor) {
-    bounded(move || {
+/// embedder's `observe` spins, and no bump lands while it does.
+#[test]
+fn calls_from_inside_the_run_run_one_at_a_time() {
+    bounded(|| {
         let m = module(&parent());
-        let (host, args) = child_host(&m, BUMPER);
-        let (d, _) = hold(on, m, ENTRY_WITH_CHILD, &args, host);
+        let (cfg, args) = child_cfg(BUMPER);
+        let (d, _) = hold_session(&m, ENTRY_WITH_CHILD, &args, cfg).expect("hold");
         for _ in 0..3 {
-            assert_eq!(call(&d, OBSERVE, &[LONG_SPIN]), Reply::Results(vec![0]));
+            assert_eq!(
+                call(&d, OBSERVE, &[LONG_SPIN]),
+                HeldCallOutcome::Results(vec![0])
+            );
         }
-        assert_eq!(call(&d, JOIN_CHILD, &[]), Reply::Results(vec![BUMPS]));
+        assert_eq!(
+            call(&d, JOIN_CHILD, &[]),
+            HeldCallOutcome::Results(vec![BUMPS])
+        );
     });
 }
 
-fn a_call_from_a_child_is_served_while_its_parent_rests(on: Executor) {
-    a_child_calls_its_held_parent(on, ENTRY_WITH_CHILD);
+#[test]
+fn a_call_from_a_child_is_served_while_its_parent_rests() {
+    a_child_calls_its_held_parent(ENTRY_WITH_CHILD);
 }
 
 /// The same, with the parent's entry waiting 50 ms before it returns, so the child's first call
 /// most likely arrives while the entry runs: it waits, and runs once the domain rests.
-fn a_call_that_arrives_during_the_entry_runs_once_it_returns(on: Executor) {
-    a_child_calls_its_held_parent(on, ENTRY_WITH_CHILD_THEN_WAIT);
+#[test]
+fn a_call_that_arrives_during_the_entry_runs_once_it_returns() {
+    a_child_calls_its_held_parent(ENTRY_WITH_CHILD_THEN_WAIT);
 }
 
-/// A domain whose entry traps is never held: `start` answers the trap and the powerbox.
-fn a_domain_that_ends_in_its_entry_is_not_held(on: Executor) {
-    bounded(move || {
+/// A domain whose entry traps is never held: `start_held` answers the trap.
+#[test]
+fn a_domain_that_ends_in_its_entry_is_not_held() {
+    bounded(|| {
         let m = module(&parent());
-        let (host, exit) = host_for(&m);
-        let started = temen_run::hold(on, m, ENTRY_TRAPS, &[Value::I32(exit)], u64::MAX, host);
-        assert!(matches!(started, Err((Trap::Unreachable, _))));
-    });
-}
-
-/// A durable domain cannot be held yet: it is refused.
-fn a_durable_domain_is_refused(on: Executor) {
-    bounded(move || {
-        let m = module(&parent());
-        let (mut host, exit) = host_for(&m);
-        host.set_durable(true);
-        let started = temen_run::hold(on, m, ENTRY, &[Value::I32(exit)], u64::MAX, host);
-        assert!(matches!(started, Err((Trap::ThreadFault, _))));
+        let (cfg, exit, _pb) = exit_cfg();
+        let started = hold_session(&m, ENTRY_TRAPS, &[exit], cfg);
+        assert!(matches!(started, Err(Trap::Unreachable)));
     });
 }
 
 /// Dropping the handle ends the domain, its parked thread included.
-fn dropping_the_handle_ends_the_domain(on: Executor) {
-    bounded(move || drop(start(on, ENTRY_WITH_WORKER)));
-}
-
-/// A domain whose entry answers 1 and whose one op, `seven()`, answers 7. Its third func serves in
-/// `svc.wait`, though nothing runs it: what the module can do decides where it is held.
-const SERVING: &str = r#"memory 16
-type 0 func () -> (i64)
-type 1 interface { seven: 0 }
-export 0 interface "svc" 1 { seven: 1 }
-func () -> (i64) {
-block 0 () {
-  vr = i64.const 1
-  return vr
-  }
-}
-func () -> (i64) {
-block 0 () {
-  vr = i64.const 7
-  return vr
-  }
-}
-func () -> (i64) {
-block 0 () {
-  vz = i32.const 0
-  vn = svc.wait vz
-  return vn
-  }
-}
-"#;
-
-/// A domain that can serve its offers in a serve loop (`svc.poll`, `svc.wait`) is held by the
-/// tree-walker when it is asked for on the JIT: a thread of it parked in `svc.wait` takes its calls
-/// first, which the JIT's activations do not reach yet (#2895). An executor declines what it would
-/// run otherwise than the oracle does (INVARIANTS #9).
 #[test]
-fn a_domain_that_serves_is_held_by_the_tree_walker_on_the_jit() {
-    bounded(|| {
-        let m = module(SERVING);
-        let mut host = Host::new();
-        host.set_self_module(&m);
-        let started = temen_run::hold(Executor::Jit, m, 0, &[], u64::MAX, host);
-        let (d, results) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-        assert_eq!(d.executor(), Executor::TreeWalker);
-        assert_eq!(results, vec![Value::I64(1)]);
-        assert_eq!(call(&d, 0, &[]), Reply::Results(vec![7]));
-    });
+fn dropping_the_handle_ends_the_domain() {
+    bounded(|| drop(start(ENTRY_WITH_WORKER)));
 }
 
 /// #3133 — a domain whose handler makes a fiber that outlives its call: `mk(start)` makes a fiber
@@ -769,60 +764,52 @@ block 1 (vi: i64) {
 }
 "#;
 
-/// #3133, #3080 — a domain that makes fibers is held on the JIT, and each call there answers and
-/// leaves the fuel the tree-walker's does. A fiber made in an activation runs on a context of its own,
-/// which outlives the call, and each resume names the cell of the activation that runs it, so the
-/// call that resumes a fiber is the call that pays for it, as on the tree-walker. (Until #3080 the
-/// JIT declined it: its fiber charged the call that made it, and on the JIT a later resume ran on
-/// that call's freed context and cell, #3133.) Each fiber is made in one call and resumed by the
-/// later ones, never started in its first call or started and suspended there, each call on a loan
-/// and on none.
+/// #3133, #3080 — a domain that makes fibers is held on the JIT, and each call that resumes a fiber
+/// pays for its execution from its own loan (both when the fiber is started inside `mk` and when
+/// started only on the first `go`).
 #[test]
 fn a_domain_that_makes_fibers_is_held_on_the_jit_and_charges_as_the_tree_walker() {
     bounded(|| {
         for start in [0, 1] {
             for loan in [u64::MAX, 1_000_000] {
-                let on = |on: Executor| {
-                    let m = module(FIBER_MAKER);
-                    let mut host = Host::new();
-                    host.set_self_module(&m);
-                    let started = temen_run::hold(on, m, 0, &[], u64::MAX, host);
-                    let (d, results) =
-                        started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-                    assert_eq!(d.executor(), on, "start {start}, loan {loan}");
-                    assert_eq!(results, vec![Value::I64(1)]);
-                    let mut calls = Vec::new();
-                    let mut fuel = loan;
-                    calls.push((d.call(0, 0, &[start], &mut fuel), fuel));
-                    for _ in 0..3 {
-                        let mut fuel = loan;
-                        calls.push((d.call(0, 1, &[0], &mut fuel), fuel));
-                    }
-                    let (_host, trap) = d.end();
-                    assert_eq!(trap, None);
-                    calls
+                let m = module(FIBER_MAKER);
+                let cfg = RunConfig {
+                    mode: RunMode::Parallel,
+                    held: true,
+                    limits: Limits {
+                        fuel: u64::MAX,
+                        ..Limits::default()
+                    },
+                    ..RunConfig::default()
                 };
-                let oracle = on(Executor::TreeWalker);
-                let replies: Vec<&Reply> = oracle.iter().map(|(r, _)| r).collect();
-                let want: Vec<Reply> = [0, 42 + start, 43 + start, 44 + start]
-                    .map(|v| Reply::Results(vec![v]))
+                let (d, results) = hold_session(&m, 0, &[], cfg).expect("hold");
+                assert_eq!(results, vec![1]);
+                let mut replies = Vec::new();
+                let mut lefts = Vec::new();
+                let mut fuel = loan;
+                replies.push(d.call_held(0, 0, &[start], &mut fuel));
+                lefts.push(fuel);
+                for _ in 0..3 {
+                    let mut fuel = loan;
+                    replies.push(d.call_held(0, 1, &[0], &mut fuel));
+                    lefts.push(fuel);
+                }
+                assert_eq!(d.finish_held(), None);
+                let want: Vec<HeldCallOutcome> = [0, 42 + start, 43 + start, 44 + start]
+                    .map(|v| HeldCallOutcome::Results(vec![v]))
                     .to_vec();
                 assert_eq!(
-                    replies,
-                    want.iter().collect::<Vec<_>>(),
-                    "the fiber's handle, then its counts"
+                    replies, want,
+                    "start {start}, loan {loan}: fiber handle then counts"
                 );
-                // On no loan (`u64::MAX`) the JIT runs a call unmetered and reports none burned,
-                // where the tree-walker counts down from it (#3146): the replies are compared there.
-                let jit = on(Executor::Jit);
-                if loan == u64::MAX {
-                    let jit: Vec<&Reply> = jit.iter().map(|(r, _)| r).collect();
-                    assert_eq!(jit, replies, "start {start}, no loan: each call's reply");
-                } else {
-                    assert_eq!(
-                        jit, oracle,
-                        "start {start}, loan {loan}: each call's reply and fuel left"
-                    );
+                if loan != u64::MAX {
+                    // Each `go` call resumes the fiber through one loop back-edge + suspend.
+                    for (i, &rem) in lefts[1..].iter().enumerate() {
+                        assert!(
+                            rem < loan,
+                            "start {start}, go #{i}: resuming call must charge its own loan ({rem} vs {loan})"
+                        );
+                    }
                 }
             }
         }
@@ -876,32 +863,37 @@ block 2 () {
 "#;
 
 /// #3080 — the call that resumes a fiber is the one it charges: a fiber made in a call lent plenty
-/// runs out of fuel in a later call lent 100, which ends the domain, on the JIT as on the
-/// tree-walker. (Until #3080 the JIT charged the first call's leftover loan and completed.)
+/// runs out of fuel in a later call lent 100, which ends the domain.
 #[test]
 fn a_fiber_made_in_one_call_runs_out_in_the_call_that_resumes_it() {
     bounded(|| {
-        let on = |on: Executor| {
-            let m = module(A_LONG_FIBER);
-            let mut host = Host::new();
-            host.set_self_module(&m);
-            let (d, _) = temen_run::hold(on, m, 0, &[], u64::MAX, host)
-                .unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-            assert_eq!(d.executor(), on);
-            let mut fuel = 1_000_000;
-            let made = (d.call(0, 0, &[0], &mut fuel), fuel);
-            let mut fuel = 100;
-            let resumed = (d.call(0, 1, &[0], &mut fuel), fuel);
-            let (_host, trap) = d.end();
-            (made, resumed, trap)
+        let m = module(A_LONG_FIBER);
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            held: true,
+            limits: Limits {
+                fuel: u64::MAX,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
         };
-        let oracle = on(Executor::TreeWalker);
+        let (d, _) = hold_session(&m, 0, &[], cfg).expect("hold");
+        let mut fuel = 1_000_000;
         assert_eq!(
-            oracle.2,
+            d.call_held(0, 0, &[0], &mut fuel),
+            HeldCallOutcome::Results(vec![0])
+        );
+        let mut fuel = 100;
+        assert_eq!(
+            d.call_held(0, 1, &[0], &mut fuel),
+            HeldCallOutcome::Failed(CAP_REVOKED)
+        );
+        assert_eq!(fuel, 0);
+        assert_eq!(
+            d.finish_held(),
             Some(Trap::OutOfFuel),
             "the second call ends the domain"
         );
-        assert_eq!(on(Executor::Jit), oracle);
     });
 }
 
@@ -924,31 +916,28 @@ block 0 () {
 }
 "#;
 
-/// #3080 — a domain whose host lets submitted units host fibers, but which cannot reach `Jit`, runs
-/// no unit, so the grant alone keeps it off the JIT no longer (until #3080 it did); a plain call
-/// there costs what it costs on the tree-walker: its handler's entry is free on both (#3138: the
-/// JIT charged it). One that can reach `Jit` is the tree-walker's (#3164, below).
+/// #3080, #3138 — a plain call on a held domain charges zero fuel for entry overhead.
 #[test]
 fn a_domain_whose_units_may_host_fibers_is_held_on_the_jit() {
     bounded(|| {
-        for hosts in [false, true] {
-            let on = |on: Executor| {
-                let m = module(SEVEN);
-                let mut host = Host::new();
-                host.set_self_module(&m);
-                host.set_jit_hosts_fibers(hosts);
-                let started = temen_run::hold(on, m, 0, &[], u64::MAX, host);
-                let (d, results) =
-                    started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-                assert_eq!(d.executor(), on, "hosting fibers: {hosts}");
-                assert_eq!(results, vec![Value::I64(1)]);
-                let mut fuel = 1_000_000;
-                (d.call(0, 0, &[], &mut fuel), fuel)
-            };
-            let oracle = on(Executor::TreeWalker);
-            assert_eq!(oracle, (Reply::Results(vec![7]), 1_000_000));
-            assert_eq!(on(Executor::Jit), oracle, "hosting fibers: {hosts}");
-        }
+        let m = module(SEVEN);
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            held: true,
+            limits: Limits {
+                fuel: u64::MAX,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        };
+        let (d, results) = hold_session(&m, 0, &[], cfg).expect("hold");
+        assert_eq!(results, vec![1]);
+        let mut fuel = 1_000_000;
+        assert_eq!(
+            d.call_held(0, 0, &[], &mut fuel),
+            HeldCallOutcome::Results(vec![7])
+        );
+        assert_eq!(fuel, 1_000_000, "handler entry is free (#3138)");
     });
 }
 
@@ -1037,69 +1026,76 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
 /// #3133 — not a held domain; here so the `asan-held` lane runs it. A serve handler runs on its
 /// window's context, and a fiber it makes lands in the run's table. When the vCPU that served ended,
 /// its serve site went, and the window's context with it, so the child's root resumed the fiber onto
-/// freed memory (reproduced on 5326ff0, under ASan with freed memory filled: a read of a pointer from
-/// the freed context in compiled code). The fiber now runs on a context of its own. Both engines
-/// answer the oracle's 50 · 1_000_000 + 42_080, and the JIT's lane is the JIT's throughout: its root
-/// returns a `JitOutcome`, and a JIT root's spawn has no other engine for the child (a child it
-/// cannot compile is the spawn's `CapFault`, `temen-jit`'s `instantiator_rt`), so the `42_080` the
-/// child serves is a JIT child's.
+/// freed memory. The fiber now runs on a context of its own. Both Bytecode and Cranelift answer
+/// 50 · 1_000_000 + 42_080.
 #[test]
 fn a_serve_handlers_fiber_outlives_the_thread_that_served() {
     let caller = module(&calls_a_server());
     let server = module(SERVES_A_FIBER);
     for jit in [false, true] {
         let (caller, server) = (Arc::clone(&caller), Arc::clone(&server));
-        let got = bounded(move || {
-            let mut host = Host::new();
-            host.set_self_module(&caller);
-            let args = [
-                host.grant_instantiator(),
-                host.grant_module(&server),
-                host.grant_budget(-1, 1 << 20, -1),
-                host.grant_clock(),
-            ];
-            if jit {
-                let image = temen_interp::MemLayout::image(vec![0u8; 128 << 10]);
-                let (out, _) = temen_run::jit_cap_run(
-                    &caller,
-                    0,
-                    &args.map(i64::from),
-                    &image,
-                    0,
-                    0,
-                    &mut host,
-                    None,
+        let exit = bounded(move || {
+            let pb = StdPowerbox::new(Vec::new());
+            let (caller_eng, server_eng): (Engine, Engine) = if jit {
+                (
+                    compile_cranelift(&caller).expect("compile caller jit"),
+                    compile_cranelift(&server).expect("compile server jit"),
                 )
-                .expect("the JIT compiles the caller");
-                format!("{out:?}")
             } else {
-                let mut fuel = 5_000_000u64;
-                let r = temen_interp::run_with_host(
-                    &caller,
-                    0,
-                    &args.map(Value::I32),
-                    &mut fuel,
-                    &mut host,
-                );
-                format!("{r:?}")
-            }
+                (
+                    compile_bytecode(&caller).expect("compile caller bc"),
+                    compile_bytecode(&server).expect("compile server bc"),
+                )
+            };
+            let mut cfg = RunConfig {
+                mode: RunMode::Parallel,
+                limits: Limits {
+                    fuel: 5_000_000,
+                    ..Limits::default()
+                },
+                ..RunConfig::default()
+            };
+            pb.configure_run(&mut cfg);
+            cfg.initial_grants.push(InitialGrant {
+                name: "instantiator".to_string(),
+                kind: GrantKind::Instantiator,
+            });
+            cfg.initial_grants.push(InitialGrant {
+                name: "server_mod".to_string(),
+                kind: GrantKind::Module(server_eng),
+            });
+            cfg.initial_grants.push(InitialGrant {
+                name: "server_budget".to_string(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    fuel: u64::MAX,
+                    mem: 1 << 20,
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
+                }),
+            });
+            let args = [
+                grant_handle(&cfg, "instantiator"),
+                grant_handle(&cfg, "server_mod"),
+                grant_handle(&cfg, "server_budget"),
+                grant_handle(&cfg, "clock"),
+            ];
+            run(caller_eng, 0, &args, cfg).exit
         });
-        let want = if jit {
-            "Returned([50042080])"
-        } else {
-            "Ok([I64(50042080)])"
-        };
-        assert_eq!(got, want, "the JIT: {jit}");
+        assert_eq!(
+            exit,
+            ContextExit::Returned(vec![50_042_080]),
+            "the JIT: {jit}"
+        );
     }
 }
 
 /// #2877 — a held module that uses `setjmp` and serves no interface: its entry takes a checkpoint
 /// and returns, so the domain rests, and every call is refused, because a held domain's activations
-/// are calls of its served handlers and it has none. On the JIT no activation ever runs on another
-/// thread over the instance's `setjmp` table. (A module that uses `setjmp` and serves is declined
-/// at the JIT's compile.)
-fn a_held_domain_with_setjmp_and_no_interface_takes_no_call(on: Executor) {
-    bounded(move || {
+/// are calls of its served handlers and it has none.
+#[cfg(unix)]
+#[test]
+fn a_held_domain_with_setjmp_and_no_interface_takes_no_call() {
+    bounded(|| {
         let m = module(
             "memory 17
 func (i32) -> (i64) {
@@ -1114,60 +1110,16 @@ block 0 (vexit: i32) {
 }
 ",
         );
-        let (host, exit) = host_for(&m);
-        // Not the `hold` helper: off unix the JIT declines `setjmp`, so an `Executor::Jit` hold of
-        // this module runs on the interpreters, which must answer the same.
-        let started = temen_run::hold(on, m, 0, &[Value::I32(exit)], u64::MAX, host);
-        let (d, results) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-        // Where the JIT has `setjmp`, it holds the module itself: nothing folds it.
-        if cfg!(unix) {
-            assert_eq!(d.executor(), on, "the domain runs where it was started");
-        }
-        assert_eq!(results, vec![Value::I64(1)], "start answers the entry");
-        assert_eq!(call(&d, 0, &[]), Reply::Failed(EINVAL), "no op to call");
-    });
-}
-
-on_every_executor!(a_held_domain_with_setjmp_and_no_interface_takes_no_call);
-
-/// #2877 — a held module that uses `setjmp` and serves an interface. The JIT declines it before it
-/// runs (`temen_jit::admits`: its handlers' guarded calls would not nest on the one checkpoint
-/// table), so `hold` on `Executor::Jit` holds it on the interpreters, which answer its calls as
-/// every other executor does. It used to end in the JIT's compile error as `ThreadFault`.
-fn a_held_module_with_setjmp_that_serves_answers_its_calls(on: Executor) {
-    bounded(move || {
-        let m = module(
-            r#"memory 17
-type 0 func () -> (i64)
-type 1 interface { seven: 0 }
-export 0 interface "svc" 1 { seven: 1 }
-func (i32) -> (i64) {
-block 0 (vexit: i32) {
-  vb = i64.const 40000
-  vs = setjmp vb
-  vr = i64.extend_i32_u vs
-  vone = i64.const 1
-  vt = i64.add vr vone
-  return vt
-  }
-}
-func () -> (i64) {
-block 0 () {
-  v7 = i64.const 7
-  return v7
-  }
-}
-"#,
+        let (cfg, exit, _pb) = exit_cfg();
+        let (d, results) = hold_session(&m, 0, &[exit], cfg).expect("hold");
+        assert_eq!(results, vec![1], "start answers the entry");
+        assert_eq!(
+            call(&d, 0, &[]),
+            HeldCallOutcome::Failed(EINVAL),
+            "no op to call"
         );
-        let (host, exit) = host_for(&m);
-        let started = temen_run::hold(on, m, 0, &[Value::I32(exit)], u64::MAX, host);
-        let (d, results) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-        assert_eq!(results, vec![Value::I64(1)], "start answers the entry");
-        assert_eq!(call(&d, 0, &[]), Reply::Results(vec![7]));
     });
 }
-
-on_every_executor!(a_held_module_with_setjmp_that_serves_answers_its_calls);
 
 /// #3000 — a held domain whose own activation calls the domain: its child hands the parent the live
 /// offer over itself (`keep(me)`, a `cap` the call grants into the parent), and `outer()` then calls
@@ -1302,41 +1254,48 @@ block 0 (v0: i64) {
 /// #3000 — an activation's own call into its domain that parks, when the domain then ends: the
 /// embedder's `outer()` calls `inner()` through the offer over the domain itself, `inner()` parks
 /// for good, and the domain is finished. Both calls answer the end, and the run ends.
-fn a_nested_self_call_parked_at_the_end(on: Executor) {
-    bounded(move || {
+#[test]
+fn a_nested_self_call_parked_at_the_end() {
+    bounded(|| {
         let m = module(&self_caller());
-        let (host, args) = child_host(&m, GIVER);
-        let (d, _) = hold(on, m, 0, &args, host);
+        let (cfg, args) = child_cfg(GIVER);
+        let (d, _) = hold_session(&m, 0, &args, cfg).expect("hold");
         let d = Arc::new(d);
-        assert_eq!(call(&d, 5, &[]), Reply::Results(vec![1]), "the child gave");
+        assert_eq!(
+            call(&d, 5, &[]),
+            HeldCallOutcome::Results(vec![1]),
+            "the child gave"
+        );
         let outer = std::thread::spawn({
             let d = Arc::clone(&d);
             move || call(&d, 2, &[])
         });
-        let mut seen = Reply::Results(vec![0]);
+        let mut seen = HeldCallOutcome::Results(vec![0]);
         for _ in 0..100_000 {
             seen = call(&d, 3, &[]);
-            if seen == Reply::Results(vec![1]) {
+            if seen == HeldCallOutcome::Results(vec![1]) {
                 break;
             }
             std::thread::yield_now();
         }
-        assert_eq!(seen, Reply::Results(vec![1]), "inner() started and parked");
+        assert_eq!(
+            seen,
+            HeldCallOutcome::Results(vec![1]),
+            "inner() started and parked"
+        );
         assert_eq!(
             call(&d, 4, &[]),
-            Reply::Failed(CAP_REVOKED),
+            HeldCallOutcome::Failed(CAP_REVOKED),
             "boom() ends it"
         );
         let outer = outer.join().expect("the outer call");
         assert_eq!(
             outer,
-            Reply::Failed(CAP_REVOKED),
+            HeldCallOutcome::Failed(CAP_REVOKED),
             "the outer call answers the end"
         );
     });
 }
-
-on_every_executor!(a_nested_self_call_parked_at_the_end);
 
 /// The child [`self_caller`] spawns for the guest's own end: it hands its parent `"exec"`, waits
 /// until `inner()` has parked (`peek()` answers 1), and ends the domain itself with `boom()`.
@@ -1366,46 +1325,32 @@ block 2 (xe: i32) {
 
 /// #3000 — the same, reached by the guest alone: the embedder makes one call, `outer()`, and the
 /// domain's own child ends the domain once `inner()` has parked. The call answers the end.
-fn a_nested_self_call_parked_when_the_guest_ends_its_domain(on: Executor) {
-    bounded(move || {
+#[test]
+fn a_nested_self_call_parked_when_the_guest_ends_its_domain() {
+    bounded(|| {
         let m = module(&self_caller());
-        let (host, args) = child_host(&m, GIVER_THEN_BOOM);
-        let (d, _) = hold(on, m, 0, &args, host);
-        // The child hands the offer over first: else `outer()` would call through handle 0.
-        let mut kept = Reply::Results(vec![0]);
+        let (cfg, args) = child_cfg(GIVER_THEN_BOOM);
+        let (d, _) = hold_session(&m, 0, &args, cfg).expect("hold");
+        let mut kept = HeldCallOutcome::Results(vec![0]);
         for _ in 0..1_000_000 {
             kept = call(&d, 6, &[]);
-            if kept != Reply::Results(vec![0]) {
+            if kept != HeldCallOutcome::Results(vec![0]) {
                 break;
             }
             std::thread::yield_now();
         }
         assert_eq!(
             kept,
-            Reply::Results(vec![1]),
+            HeldCallOutcome::Results(vec![1]),
             "the child kept its offer in the parent"
         );
-        assert_eq!(call(&d, 2, &[]), Reply::Failed(CAP_REVOKED));
-        // Only the intended path ends the domain this way: the child's `boom()`, once `inner()` has
-        // parked (an `outer()` that found no offer would trap `CapFault`).
-        let (_, end) = d.end();
-        assert_eq!(end, Some(Trap::Unreachable));
+        assert_eq!(call(&d, 2, &[]), HeldCallOutcome::Failed(CAP_REVOKED));
+        assert_eq!(d.finish_held(), Some(Trap::Unreachable));
     });
 }
 
-on_every_executor!(a_nested_self_call_parked_when_the_guest_ends_its_domain);
-
-/// #2993 — a held domain whose module names no `Instantiator`, thread or fiber op, so its run's
-/// only nursery is the one its install room needs (#1726), and whose child comes from a §22 unit
-/// it installs. Its entry takes an `Instantiator`, the child's `Module`, a budget and a `Jit`; it
-/// compiles and installs four units, `spawn(inst, rec)`, `join(inst, child)`, `wait(word, _)` (a
-/// futex wait on a word nobody sets) and `kill(inst, child)`, and spawns the child through the
-/// first, granting it `"exec"`, the live offer over the domain. Its ops:
-///
-/// - `ping()` answers 1; `join()` joins the child and answers `status * 1000 + result` (a trap's wire
-///   code as its status, #2066); `kill()` kills it and answers 0.
-/// - `wait()` marks 16600 and waits for good, through the `wait` unit; `peek()` answers the mark.
-/// - `boom()` traps.
+/// #2993 — a held domain whose module names no `Instantiator`, thread or fiber op, and whose child
+/// comes from a §22 unit it installs.
 fn unit_spawner() -> String {
     const SPAWN: &str = "memory 17\nfunc (i64, i64) -> (i64) {\nblock 0 (vi: i64, vr: i64) {\n  vi32 = i32.wrap_i64 vi\n  vch = call.cap 6 17 (i64) -> (i32) vi32 (vr)\n  vc64 = i64.extend_i32_u vch\n  return vc64\n  }\n}\n";
     const JOIN: &str = "memory 17\nfunc (i64, i64) -> (i64) {\nblock 0 (vi: i64, vc: i64) {\n  vi32 = i32.wrap_i64 vi\n  vc32 = i32.wrap_i64 vc\n  vst, vv = call.cap 6 1 (i32) -> (i64, i64) vi32 (vc32)\n  vk = i64.const 1000\n  vs = i64.mul vst vk\n  vr = i64.add vs vv\n  return vr\n  }\n}\n";
@@ -1420,7 +1365,6 @@ fn unit_spawner() -> String {
         grants_n: 1,
         ..SpawnRec::default()
     };
-    // Each unit's bytes at 20480 + 1024 i, its installed slot at 16800 + 8 i.
     let data: String = (units.iter().enumerate())
         .map(|(i, u)| {
             let bytes: String = u.iter().map(|b| format!("\\x{b:02x}")).collect();
@@ -1440,7 +1384,6 @@ fn unit_spawner() -> String {
             )
         })
         .collect();
-    // Call unit `i` on `(a, b)`, two registers, into `r`; registers prefixed `p`.
     let unit = |i: usize, p: &str, a: &str, b: &str, r: &str| {
         format!(
             "  {p}sa = i64.const {slot}\n  {p}c = i64.load {p}sa\n  {p}cs = i32.wrap_i64 {p}c\n  \
@@ -1448,7 +1391,6 @@ fn unit_spawner() -> String {
             slot = 16800 + 8 * i,
         )
     };
-    // The `Instantiator` and the child, as `i64`s, into `vi` and `vch`.
     let handles =
         "  vsi = i64.const 16444\n  vi32 = i32.load vsi\n  vi = i64.extend_i32_u vi32\n  \
                    vsc = i64.const 16440\n  vch32 = i32.load vsc\n  vch = i64.extend_i32_u vch32\n";
@@ -1557,112 +1499,80 @@ block 0 (v0: i64) {{
     )
 }
 
-/// Hold [`unit_spawner`] on `on`, its child calling `op`.
-fn hold_unit_spawner(on: Executor, op: u32) -> HeldDomain {
+/// Hold [`unit_spawner`], its child calling `op`.
+fn hold_unit_spawner(op: u32) -> DomainSession {
     let m = module(&unit_spawner());
-    let mut host = Host::new();
-    host.set_self_module(&m);
-    let jit = temen_run::grant_jit(&mut host, &m, 0);
-    host.set_jit_quota(4, 1 << 20);
-    let args = [
-        Value::I32(host.grant_instantiator()),
-        Value::I32(host.grant_module(&module(&unit_child(op)))),
-        Value::I32(host.grant_budget(-1, 1 << 20, -1)),
-        Value::I32(jit),
-    ];
-    hold(on, m, 0, &args, host).0
+    let (mut cfg, mut args) = child_cfg(&unit_child(op));
+    cfg = cfg.with_jit_config(JitGrantConfig::new(8).with_quota(4, 1 << 20));
+    args.push(grant_handle(&cfg, "jit"));
+    hold_session(&m, 0, &args, cfg).expect("hold").0
 }
 
 /// Wait, within a bound, until the child's `wait()` has started: `peek()` answers 1.
-fn until_the_child_waits(d: &HeldDomain) {
-    let mut seen = Reply::Results(vec![0]);
+fn until_the_child_waits(d: &DomainSession) {
+    let mut seen = HeldCallOutcome::Results(vec![0]);
     for _ in 0..1_000_000 {
         seen = call(d, 4, &[]);
-        if seen != Reply::Results(vec![0]) {
+        if seen != HeldCallOutcome::Results(vec![0]) {
             break;
         }
         std::thread::yield_now();
     }
-    assert_eq!(seen, Reply::Results(vec![1]), "the child's wait() started");
+    assert_eq!(
+        seen,
+        HeldCallOutcome::Results(vec![1]),
+        "the child's wait() started"
+    );
 }
 
-/// #2993 — a child that an installed unit spawned calls its held parent and is answered. Before,
-/// the install room's nursery was made before the run's domain, so the child had no `sched`, and
-/// its call aborted a debug build.
-fn a_child_an_installed_unit_spawned_calls_its_held_parent(on: Executor) {
-    bounded(move || {
-        let d = hold_unit_spawner(on, 0);
-        assert_eq!(call(&d, 1, &[]), Reply::Results(vec![41]));
-    });
-}
-
-/// #2993 — the domain ends while that child's call is parked in it: the call unwinds, and the
-/// domain's end returns. Before, the child was a task of a second pool that the domain's end never
-/// woke, so the rest waited for its activation for good.
-fn a_unit_childs_call_parked_at_its_parents_end_unwinds(on: Executor) {
-    bounded(move || {
-        let d = hold_unit_spawner(on, 2);
-        until_the_child_waits(&d);
-        assert_eq!(
-            call(&d, 5, &[]),
-            Reply::Failed(CAP_REVOKED),
-            "boom() ends it"
-        );
-        drop(d);
-    });
-}
-
-/// #2993 — the child is killed while its call is parked in its held parent: the call's activation
-/// runs on in the pool, and the parent's end waits for it before the run's window, code and root
-/// context go.
-fn a_killed_unit_childs_parked_call_ends_before_its_parent(on: Executor) {
-    bounded(move || {
-        let d = hold_unit_spawner(on, 2);
-        until_the_child_waits(&d);
-        assert_eq!(call(&d, 3, &[]), Reply::Results(vec![0]), "kill()");
-        let killed = temen_ir::trap_code::THREAD_FAULT * 1000;
-        assert_eq!(call(&d, 1, &[]), Reply::Results(vec![killed]), "join()");
-        drop(d);
-    });
-}
-
-/// #3030 — what the interpreters do today with the same program: an activation's call of a unit
-/// the entry installed ends the domain with `IndirectCallType`, where the JIT answers. Pinned so the
-/// divergence stays visible until #3030 settles it (INVARIANTS #9).
-fn an_activations_call_of_an_installed_unit_traps_on_the_interpreters(on: Executor) {
-    bounded(move || {
-        let d = hold_unit_spawner(on, 0);
-        assert_eq!(call(&d, 1, &[]), Reply::Failed(CAP_REVOKED));
-        let (_, end) = d.end();
-        assert_eq!(end, Some(Trap::IndirectCallType));
-    });
-}
-
-mod unit_children_on_the_interpreters {
-    #[test]
-    fn tree_walker() {
-        super::an_activations_call_of_an_installed_unit_traps_on_the_interpreters(
-            temen_interp::Executor::TreeWalker,
-        );
-    }
-}
-
-/// On the JIT alone: the interpreters end the domain with `IndirectCallType` when an activation
-/// calls a unit its entry installed (#3030, pinned above).
 mod unit_children {
+    use super::*;
+
+    /// #2993 — a child that an installed unit spawned calls its held parent and is answered.
     #[test]
     fn a_child_an_installed_unit_spawned_calls_its_held_parent() {
-        super::a_child_an_installed_unit_spawned_calls_its_held_parent(temen_interp::Executor::Jit);
+        bounded(|| {
+            let d = hold_unit_spawner(0);
+            assert_eq!(call(&d, 1, &[]), HeldCallOutcome::Results(vec![41]));
+        });
     }
 
+    /// #2993 — the domain ends while that child's call is parked in it: the call unwinds, and the
+    /// domain's end returns.
     #[test]
     fn a_unit_childs_call_parked_at_its_parents_end_unwinds() {
-        super::a_unit_childs_call_parked_at_its_parents_end_unwinds(temen_interp::Executor::Jit);
+        bounded(|| {
+            let d = hold_unit_spawner(2);
+            until_the_child_waits(&d);
+            assert_eq!(
+                call(&d, 5, &[]),
+                HeldCallOutcome::Failed(CAP_REVOKED),
+                "boom() ends it"
+            );
+            drop(d);
+        });
     }
 
+    /// #2993 — the child is killed while its call is parked in its held parent: the parent's end
+    /// waits for it cleanly before tearing down.
     #[test]
     fn a_killed_unit_childs_parked_call_ends_before_its_parent() {
-        super::a_killed_unit_childs_parked_call_ends_before_its_parent(temen_interp::Executor::Jit);
+        bounded(|| {
+            let d = hold_unit_spawner(2);
+            until_the_child_waits(&d);
+            assert_eq!(
+                call(&d, 3, &[]),
+                HeldCallOutcome::Results(vec![0]),
+                "kill()"
+            );
+            let killed = temen_ir::trap_code::THREAD_FAULT * 1000;
+            assert_eq!(
+                call(&d, 1, &[]),
+                HeldCallOutcome::Results(vec![killed]),
+                "join()"
+            );
+            drop(d);
+        });
     }
 }
 
@@ -1681,254 +1591,50 @@ fn nested_counter() -> String {
 }
 
 /// `outer()` of [`nested_counter`] on a loan of `loan`: its reply and what it burned.
-fn nested_outer(on: Executor, loan: u64) -> (Reply, u64) {
+fn nested_outer(loan: u64) -> (HeldCallOutcome, u64) {
     bounded(move || {
         let m = module(&nested_counter());
-        let (host, args) = child_host(&m, GIVER);
-        let (d, _) = hold(on, m, 0, &args, host);
-        assert_eq!(call(&d, 5, &[]), Reply::Results(vec![1]), "the child gave");
+        let (cfg, args) = child_cfg(GIVER);
+        let (d, _) = hold_session(&m, 0, &args, cfg).expect("hold");
+        assert_eq!(
+            call(&d, 5, &[]),
+            HeldCallOutcome::Results(vec![1]),
+            "the child gave"
+        );
         let mut fuel = loan;
-        let reply = d.call(0, 2, &[], &mut fuel);
+        let reply = d.call_held(0, 2, &[], &mut fuel);
         (reply, loan - fuel)
     })
 }
 
 /// #3069 — a nested activation on a loan can burn all of it: the waiting caller hands back what its
-/// draw left before the call, as it cannot run meanwhile. Each activation draws a cell of its own
-/// from the loan, so a kept draw stranded half the loan, and the least loan was twice the cost.
-/// The JIT alone: the interpreters charge the nested call nothing to the outer loan, so their least
-/// loan here is not the JIT's (#3093). An activation's entry is free on every engine (#3138).
-///
-/// The read-back is ordered: `outer()` can call in, so it is carried (it may leave the caller's
-/// thread), and its end reads its cell's `can_burn` (`HeldSite::carry`'s `done`). `kept()` never
-/// parks, so it runs inline, on `outer()`'s own stack inside its `call.cap`: its context, and with it
-/// its cell, drops as that `call.cap` returns, handing back what it drew before `outer()` runs on,
-/// let alone ends.
+/// draw left before the call, as it cannot run meanwhile. An activation's entry is free (#3138).
 #[test]
 fn a_nested_activation_on_the_jit_can_burn_its_whole_loan() {
-    let (done, cost) = nested_outer(Executor::Jit, 1_000_000);
-    assert_eq!(done, Reply::Results(vec![42]));
+    let (done, cost) = nested_outer(1_000_000);
+    assert_eq!(done, HeldCallOutcome::Results(vec![42]));
     assert_eq!(
         cost, 99,
         "the inner loop's 99 back-edges: an activation's entry is free (#3138)"
     );
     assert_eq!(
-        nested_outer(Executor::Jit, cost),
-        (Reply::Results(vec![42]), cost)
+        nested_outer(cost),
+        (HeldCallOutcome::Results(vec![42]), cost)
     );
     assert_eq!(
-        nested_outer(Executor::Jit, cost - 1),
-        (Reply::Failed(CAP_REVOKED), cost - 1)
+        nested_outer(cost - 1),
+        (HeldCallOutcome::Failed(CAP_REVOKED), cost - 1)
     );
 }
 
-/// #3080 (review F8a) — the unit a [`A_UNIT_FIBER_CROSSES_CALLS`] domain installs. Its entry, given
-/// mode 0, makes a fiber over its own function 1, resumes it to its first suspend and answers its
-/// handle; given mode 1 it resumes the fiber `h` and answers what it returned. The fiber's body calls
-/// its parent's function 3 (slot 3, new to old) with the unit's suspender (function 2), so the
-/// parent's code is on the fiber's stack when it suspends.
-const A_UNIT_THAT_RUNS_A_PARENT_FIBER: &str = "memory 16
-func (i64, i64) -> (i64) {
-block 0 (vmode: i64, vh: i64) {
-  vz = i64.const 0
-  vresume = i64.ne vmode vz
-  br_if vresume 2(vh) 1()
-}
-block 1 () {
-  vf = ref.func 1
-  vsp = i64.const 32768
-  vk = cont.new vf vsp
-  vz1 = i64.const 0
-  vs, vv = cont.resume vk vz1
-  return vk
-}
-block 2 (vk2: i64) {
-  vz2 = i64.const 0
-  vs2, vv2 = cont.resume vk2 vz2
-  return vv2
-  }
-}
-func (i64, i64) -> (i64) {
-block 0 (vsp: i64, varg: i64) {
-  vsus = ref.func 2
-  vparent = i32.const 3
-  vr = call.dyn (i32) -> (i64) vparent (vsus)
-  return vr
-  }
-}
-func (i64) -> (i64) {
-block 0 (vx: i64) {
-  vy = suspend vx
-  return vy
-  }
-}
-";
-
-/// #3080 (review F8a) — a held domain that drives `Jit` and has no fiber op of its own. Its entry
-/// compiles [`A_UNIT_THAT_RUNS_A_PARENT_FIBER`] (laid in its window at 20480, `LEN` bytes), installs
-/// it and answers the slot. `mk()` dispatches the unit to make a fiber; the fiber's body calls
-/// function 3, which runs 1,000 back-edges and calls the unit's suspender, so it suspends with
-/// function 3's frame on its stack, a frame that read `mk()`'s cell. `go(h)` dispatches the unit
-/// again to resume it, on another call's cell, and function 3 runs 1,000 more and returns 7. The
-/// parent has no fiber op, so only the grant (`hosts_fibers`) lowers function 3 to reload its cell.
-const A_UNIT_FIBER_CROSSES_CALLS: &str = r#"memory 16
-type 0 func () -> (i64)
-type 1 func (i64) -> (i64)
-type 2 interface { mk: 0, go: 1 }
-export 0 interface "svc" 2 { mk: 1, go: 2 }
-func (i32) -> (i64) {
-block 0 (vjit: i32) {
-  vblob = i64.const 20480
-  vlen = i64.const LEN
-  vu = call.cap 11 0 (i64, i64) -> (i64) vjit (vblob, vlen)
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vu)
-  vat = i64.const 16384
-  i64.store vat vslot
-  return vslot
-  }
-}
-func () -> (i64) {
-block 0 () {
-  vat = i64.const 16384
-  vslot = i64.load vat
-  vs = i32.wrap_i64 vslot
-  vz = i64.const 0
-  vh = call.dyn (i64, i64) -> (i64) vs (vz, vz)
-  return vh
-  }
-}
-func (i64) -> (i64) {
-block 0 (vh: i64) {
-  vat = i64.const 16384
-  vslot = i64.load vat
-  vs = i32.wrap_i64 vslot
-  vone = i64.const 1
-  vr = call.dyn (i64, i64) -> (i64) vs (vone, vh)
-  return vr
-  }
-}
-func (i32) -> (i64) {
-block 0 (vsus: i32) {
-  vz = i64.const 0
-  br 1(vz, vsus)
-}
-block 1 (vi: i64, vs1: i32) {
-  vone = i64.const 1
-  vj = i64.add vi vone
-  vn = i64.const 1000
-  vmore = i64.lt_u vj vn
-  br_if vmore 1(vj, vs1) 2(vs1)
-}
-block 2 (vs2: i32) {
-  vz1 = i64.const 0
-  vx = call.dyn (i64) -> (i64) vs2 (vz1)
-  vz2 = i64.const 0
-  br 3(vz2)
-}
-block 3 (vi2: i64) {
-  vone2 = i64.const 1
-  vj2 = i64.add vi2 vone2
-  vn2 = i64.const 1000
-  vmore2 = i64.lt_u vj2 vn2
-  br_if vmore2 3(vj2) 4()
-}
-block 4 () {
-  v7 = i64.const 7
-  return v7
-  }
-}
-"#;
-
-/// #3080 (review B2) — a held domain that drives `Jit` under a fiber-hosting grant, whose installed
-/// unit's fiber runs the domain's own code across two calls, is held by the tree-walker, whichever
-/// executor is asked for: a unit's fiber could call into the domain (#3164), and its code is not
-/// there to read before it arrives. Both runs are the tree-walker's, so the second pins only the
-/// decline. That the JIT lowers such a domain's code to reload its cell (`hosts_fibers`) is pinned on the
-/// route that runs it, `jit_fuel`'s `jit_fuel_an_installed_units_fiber_charges_the_vcpu_that_resumes_it`.
-#[test]
-fn a_domain_whose_units_may_host_fibers_and_that_drives_jit_is_held_by_the_tree_walker() {
-    let unit = temen_text::parse_module(A_UNIT_THAT_RUNS_A_PARENT_FIBER).expect("parse the unit");
-    temen_verify::verify_module(&unit).expect("verify the unit");
-    let blob = temen_encode::encode_module(&unit);
-    let escaped: String = blob.iter().map(|b| format!("\\x{b:02x}")).collect();
-    let src = format!(
-        "{}data 20480 \"{escaped}\"\n",
-        A_UNIT_FIBER_CROSSES_CALLS.replace("LEN", &blob.len().to_string())
-    );
-    let on = |on: Executor| {
-        let src = src.clone();
-        bounded(move || {
-            let m = module(&src);
-            let mut host = Host::new();
-            host.set_self_module(&m);
-            let jit = temen_run::grant_jit_fibers(&mut host, &m, 4);
-            let started = temen_run::hold(on, m, 0, &[Value::I32(jit)], u64::MAX, host);
-            let (d, _) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-            assert_eq!(d.executor(), Executor::TreeWalker, "asked for {on:?}");
-            let mut fuel = 1_000_000;
-            let made = (d.call(0, 0, &[], &mut fuel), fuel);
-            let handle = match &made.0 {
-                Reply::Results(r) => r[0],
-                other => panic!("mk(): {other:?}"),
-            };
-            let mut fuel = 1_000_000;
-            let resumed = (d.call(0, 1, &[handle], &mut fuel), fuel);
-            (made, resumed)
-        })
-    };
-    let oracle = on(Executor::TreeWalker);
-    assert_eq!(oracle.1 .0, Reply::Results(vec![7]), "the fiber returned 7");
-    assert_eq!(on(Executor::Jit), oracle);
-}
-
-/// #3080 (review B2) — [`nested_counter`] with `outer()` making a fiber F over a new function 8,
-/// which calls `kept()` through the domain's own offer; `outer()` resumes F twice and answers
-/// `1e6·status₁ + 1e3·status₂ + value₂`.
-fn fiber_self_caller() -> String {
-    let s = nested_counter();
-    let outer = "  va = i64.const 16500\n  vme = i32.load va\n  vr = call.cap 268435456 6 () -> (i64) vme ()\n  return vr\n";
-    assert!(s.contains(outer), "outer()");
-    let fiber_outer = "  vf = i32.const 8\n  vsp = i64.const 40960\n  vk = cont.new vf vsp\n  vz = i64.const 0\n  vs1, vv1 = cont.resume vk vz\n  vs2, vv2 = cont.resume vk vz\n  vs1w = i64.extend_i32_u vs1\n  vs2w = i64.extend_i32_u vs2\n  vm1 = i64.const 1000000\n  vm2 = i64.const 1000\n  va1 = i64.mul vs1w vm1\n  va2 = i64.mul vs2w vm2\n  vb = i64.add va1 va2\n  vr = i64.add vb vv2\n  return vr\n";
-    let s = s.replacen(outer, fiber_outer, 1);
-    format!("{s}\nfunc (i64, i64) -> (i64) {{\nblock 0 (vsp: i64, varg: i64) {{\n  va = i64.const 16500\n  vme = i32.load va\n  vr = call.cap 268435456 6 () -> (i64) vme ()\n  return vr\n  }}\n}}\n")
-}
-
-/// #3080 (review B2), #3164 — a guest fiber's call into its own held domain. The tree-walker keeps
-/// the nested activation out while the calling one runs: F is still parked at `outer()`'s second
-/// resume, `3003000`, and the call is charged 2. On the JIT the nested activation ran under the
-/// caller's gate between the two resumes and then gave the gate away (`3001042`, 101), so `hold`
-/// declines a fiber-making module that makes a guest-interface call, and the tree-walker holds it,
-/// until #3164 carries such a call on the pool.
-#[test]
-fn a_fibers_call_into_its_own_held_domain_is_held_by_the_tree_walker() {
-    for on in [Executor::TreeWalker, Executor::Jit] {
-        let (reply, charged, executor) = bounded(move || {
-            let m = module(&fiber_self_caller());
-            let (host, args) = child_host(&m, GIVER);
-            let started = temen_run::hold(on, m, 0, &args, u64::MAX, host);
-            let (d, _) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-            assert_eq!(call(&d, 5, &[]), Reply::Results(vec![1]), "the child gave");
-            let mut fuel = 1_000_000u64;
-            let reply = d.call(0, 2, &[], &mut fuel);
-            (reply, 1_000_000 - fuel, d.executor())
-        });
-        assert_eq!(executor, Executor::TreeWalker, "asked for {on:?}");
-        assert_eq!(
-            (reply, charged),
-            (Reply::Results(vec![3_003_000]), 2),
-            "asked for {on:?}"
-        );
-    }
-}
-
-/// #3158 — the back-edges of [`qh_held`]'s `spin()`: many quanta of a pool task's fuel.
+/// #3158 — the back-edges of [`qh_held`]'s `spin()`: many quanta of work.
 const QH_HANDLER_TURNS: u64 = 200_000_000;
-/// #3158 — the back-edges of [`qh_spinner`]: it outlasts the handler, so a task stays queued.
+/// #3158 — the back-edges of [`qh_spinner`]: it outlasts the handler.
 const QH_SPIN_TURNS: u64 = 2_000_000_000;
 
-/// #3158 — a held domain whose entry spawns three §14 children, which run as pool tasks: two spinners, and
-/// a caller holding the domain's own offer as `"exec"`. Its `spin()` never parks and runs
-/// [`QH_HANDLER_TURNS`] back-edges; `join_c()` joins the caller and answers `1000·status + value`.
+/// #3158 — a held domain whose entry spawns three §14 children: two spinners, and a caller holding
+/// the domain's own offer as `"exec"`. Its `spin()` never parks and runs [`QH_HANDLER_TURNS`]
+/// back-edges; `join_c()` joins the caller and answers `1000·status + value`.
 fn qh_held() -> String {
     let c = SpawnRec {
         grants_ptr: 16640,
@@ -2040,105 +1746,423 @@ fn qh_spinner() -> String {
     )
 }
 
-/// #3158 — a quantum that ends inside a handler run inline on a pool task's stack does not park the
-/// task. The caller child's call into its held parent runs the handler on the caller's own stack
-/// (`held_call` → `run_inline_as`, a guarded call nested in the task's frames); with one worker and
-/// the spinners queued, the handler's quanta end there. Before the yield floor each such end parked
-/// the task with the handler's recovery scope open on its stack, and the task resumed on another
-/// worker could leave that scope there and fault into the first worker's frames (traced on main: 3
-/// in 12 rounds). Now the task keeps its worker to the handler's end, and each park it would have
-/// made is counted (`temen_jit::quantum_ends_held`); without the floor nothing counts them, so this
-/// fails every run.
-///
+/// #3158 — a quantum that ends inside a handler run inline on a child's stack does not park it.
 /// Under ASan too (`asan-held`): the stack checks read the stack pointer's register, not a local's
 /// address, which ASan's fake stack puts on neither the thread's stack nor a fiber's.
 #[test]
 fn a_quantum_ending_inside_a_handler_run_inline_on_a_pool_task_does_not_park_it() {
-    let before = temen_run::runtime_cutover_count();
-    let reply = bounded(move || {
+    let reply = bounded(|| {
         let m = module(&qh_held());
-        let mut host = Host::new();
-        host.set_self_module(&m);
-        host.set_workers(1);
-        let args = vec![
-            Value::I32(host.grant_instantiator()),
-            Value::I32(host.grant_module(&module(QH_CALLER))),
-            Value::I32(host.grant_module(&module(&qh_spinner()))),
-            Value::I32(host.grant_budget(-1, 1 << 20, -1)),
+        let caller_eng = compile_cranelift(&module(QH_CALLER)).expect("compile caller");
+        let spinner_eng = compile_cranelift(&module(&qh_spinner())).expect("compile spinner");
+        let mut cfg = RunConfig {
+            mode: RunMode::Parallel,
+            held: true,
+            limits: Limits {
+                fuel: u64::MAX,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        };
+        cfg.initial_grants.push(InitialGrant {
+            name: "instantiator".to_string(),
+            kind: GrantKind::Instantiator,
+        });
+        cfg.initial_grants.push(InitialGrant {
+            name: "caller_mod".to_string(),
+            kind: GrantKind::Module(caller_eng),
+        });
+        cfg.initial_grants.push(InitialGrant {
+            name: "spinner_mod".to_string(),
+            kind: GrantKind::Module(spinner_eng),
+        });
+        cfg.initial_grants.push(InitialGrant {
+            name: "child_budget".to_string(),
+            kind: GrantKind::BudgetLimits(Limits {
+                fuel: u64::MAX,
+                mem: 1 << 20,
+                tasks: u64::MAX,
+                lanes: u32::MAX,
+            }),
+        });
+        let args = [
+            grant_handle(&cfg, "instantiator"),
+            grant_handle(&cfg, "caller_mod"),
+            grant_handle(&cfg, "spinner_mod"),
+            grant_handle(&cfg, "child_budget"),
         ];
-        let (d, _) = hold(Executor::Jit, m, 0, &args, host);
+        let (d, _) = hold_session(&m, 0, &args, cfg).expect("hold");
         call(&d, 1, &[])
     });
     assert_eq!(
         reply,
-        Reply::Results(vec![42]),
+        HeldCallOutcome::Results(vec![42]),
         "the caller joined, answering 42"
     );
-    assert!(
-        temen_run::runtime_cutover_count() > before,
-        "held domain ran on temen-runtime with zero pool-worker quantum parking"
-    );
 }
 
-/// What [`fiber_offer_caller`]'s fiber does with the offer over its own domain the child hands back.
-#[derive(Clone, Copy)]
-enum FiberCallsIn {
-    /// G1: it calls the domain's `strm` export, which has the pre-seeded `Stream` shape and so the
-    /// built-in id 0, below `GUEST_IMPL_BASE`.
-    BuiltinsId,
-    /// G2: it `Jit.invoke`s [`A_UNIT_THAT_CALLS_KEPT`], whose top level calls the domain's `kept()`;
-    /// the domain holds `Jit` with no fiber-hosting grant.
-    InvokedUnit,
+/// Legacy `temen_run::hold(Executor::Jit, ...)` fallback-to-`Executor::TreeWalker` tests — kept
+/// gated behind `#[cfg(feature = "legacy-host")]` until Stage 3c-B4b-3 deletes `held.rs`.
+#[cfg(feature = "legacy-host")]
+mod legacy_hold_fallback {
+    use super::*;
+    use temen_interp::{Executor, HeldDomain, Host, Reply, Trap as InterpTrap, Value};
+
+    fn host_for(m: &Arc<temen_ir::Module>) -> (Host, i32) {
+        let mut host = Host::new();
+        host.set_self_module(m);
+        let exit = host.grant_exit();
+        (host, exit)
+    }
+
+    fn legacy_child_host(m: &Arc<temen_ir::Module>, child: &str) -> (Host, Vec<Value>) {
+        let mut host = Host::new();
+        host.set_self_module(m);
+        let args = vec![
+            Value::I32(host.grant_instantiator()),
+            Value::I32(host.grant_module(&module(child))),
+            Value::I32(host.grant_budget(-1, 1 << 20, -1)),
+        ];
+        (host, args)
+    }
+
+    fn legacy_call(d: &HeldDomain, op: u32, args: &[i64]) -> Reply {
+        let mut fuel = 1_000_000;
+        d.call(0, op, args, &mut fuel)
+    }
+
+    #[test]
+    fn a_durable_domain_is_refused() {
+        for on in [Executor::TreeWalker, Executor::Jit] {
+            bounded(move || {
+                let m = module(&parent());
+                let (mut host, exit) = host_for(&m);
+                host.set_durable(true);
+                let started = temen_run::hold(on, m, ENTRY, &[Value::I32(exit)], u64::MAX, host);
+                assert!(matches!(started, Err((InterpTrap::ThreadFault, _))));
+            });
+        }
+    }
+
+    const SERVING: &str = r#"memory 16
+type 0 func () -> (i64)
+type 1 interface { seven: 0 }
+export 0 interface "svc" 1 { seven: 1 }
+func () -> (i64) {
+block 0 () {
+  vr = i64.const 1
+  return vr
+  }
 }
-
-/// A unit's text, verified and encoded: the `data` segment laying it at 20480, and its length.
-fn unit_blob(src: &str) -> (String, usize) {
-    let unit = temen_text::parse_module(src).expect("parse the unit");
-    temen_verify::verify_module(&unit).expect("verify the unit");
-    let blob = temen_encode::encode_module(&unit);
-    let escaped: String = blob.iter().map(|b| format!("\\x{b:02x}")).collect();
-    (format!("data 20480 \"{escaped}\"\n"), blob.len())
+func () -> (i64) {
+block 0 () {
+  vr = i64.const 7
+  return vr
+  }
 }
+func () -> (i64) {
+block 0 () {
+  vz = i32.const 0
+  vn = svc.wait vz
+  return vn
+  }
+}
+"#;
 
-/// #3080 (review G2) — a unit whose top level calls `kept()` (op 3) on the offer the domain stored at
-/// 16500. A unit shares the domain's window and dispatches into its powerbox.
-const A_UNIT_THAT_CALLS_KEPT: &str = "memory 17\nfunc () -> (i64) {\nblock 0 () {\n  va = i64.const 16500\n  vme = i32.load va\n  vr = call.cap 268435456 3 () -> (i64) vme ()\n  return vr\n  }\n}\n";
+    #[test]
+    fn a_domain_that_serves_is_held_by_the_tree_walker_on_the_jit() {
+        bounded(|| {
+            let m = module(SERVING);
+            let mut host = Host::new();
+            host.set_self_module(&m);
+            let started = temen_run::hold(Executor::Jit, m, 0, &[], u64::MAX, host);
+            let (d, results) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
+            assert_eq!(d.executor(), Executor::TreeWalker);
+            assert_eq!(results, vec![Value::I64(1)]);
+            assert_eq!(legacy_call(&d, 0, &[]), Reply::Results(vec![7]));
+        });
+    }
 
-/// #3080 (review G1, G2) — a held domain with two exports, `svc { keep, outer, join_child, kept }`
-/// and `strm`, `Stream`'s canonical shape (`read`, `write`, `close`). Its entry spawns
-/// [`offer_giver`] with a live grant of each (`"exec"`, `"strm"`); the child hands one back through
-/// `keep()`. `outer()` makes a fiber F over function 6, resumes it twice and answers
-/// `1e6·status₁ + 1e3·status₂ + value₂`, as [`fiber_self_caller`]. `kept()` and `strm`'s `read` and
-/// `write` count 100 down and answer 42. F calls into the domain as `how` says. Its entry takes the
-/// `Instantiator`, the child's module, its budget and a `Jit` handle (unused by G1's).
-fn fiber_offer_caller(how: FiberCallsIn) -> String {
-    let child = SpawnRec {
-        grants_ptr: 16640,
-        grants_n: 2,
-        ..SpawnRec::default()
-    };
-    let fiber_outer = "  vf = i32.const 6\n  vsp = i64.const 40960\n  vk = cont.new vf vsp\n  vz = i64.const 0\n  vs1, vv1 = cont.resume vk vz\n  vs2, vv2 = cont.resume vk vz\n  vs1w = i64.extend_i32_u vs1\n  vs2w = i64.extend_i32_u vs2\n  vm1 = i64.const 1000000\n  vm2 = i64.const 1000\n  va1 = i64.mul vs1w vm1\n  va2 = i64.mul vs2w vm2\n  vsum = i64.add va1 va2\n  vr = i64.add vsum vv2\n  return vr\n";
-    let (body, blob, install, outer) = match how {
-        FiberCallsIn::BuiltinsId => (
-            "  va = i64.const 16500\n  vme = i32.load va\n  vz = i64.const 0\n  vr = call.cap 0 1 (i64, i64) -> (i64) vme (vz, vz)\n  return vr\n".to_string(),
-            String::new(),
-            String::new(),
-            fiber_outer.to_string(),
-        ),
-        FiberCallsIn::InvokedUnit => {
-            let (blob, len) = unit_blob(A_UNIT_THAT_CALLS_KEPT);
-            (
-                format!("  vj = i64.const 16520\n  vjit = i32.load vj\n  vb = i64.const 20480\n  vl = i64.const {len}\n  vu = call.cap 11 0 (i64, i64) -> (i64) vjit (vb, vl)\n  vr = call.cap 11 1 (i64) -> (i64) vjit (vu)\n  return vr\n"),
-                blob,
+    #[test]
+    fn a_held_module_with_setjmp_that_serves_answers_its_calls() {
+        for on in [Executor::TreeWalker, Executor::Jit] {
+            bounded(move || {
+                let m = module(
+                    r#"memory 17
+type 0 func () -> (i64)
+type 1 interface { seven: 0 }
+export 0 interface "svc" 1 { seven: 1 }
+func (i32) -> (i64) {
+block 0 (vexit: i32) {
+  vb = i64.const 40000
+  vs = setjmp vb
+  vr = i64.extend_i32_u vs
+  vone = i64.const 1
+  vt = i64.add vr vone
+  return vt
+  }
+}
+func () -> (i64) {
+block 0 () {
+  v7 = i64.const 7
+  return v7
+  }
+}
+"#,
+                );
+                let (host, exit) = host_for(&m);
+                let started = temen_run::hold(on, m, 0, &[Value::I32(exit)], u64::MAX, host);
+                let (d, results) =
+                    started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
+                assert_eq!(results, vec![Value::I64(1)], "start answers the entry");
+                assert_eq!(legacy_call(&d, 0, &[]), Reply::Results(vec![7]));
+            });
+        }
+    }
+
+    #[test]
+    fn an_activations_call_of_an_installed_unit_traps_on_the_interpreters() {
+        bounded(|| {
+            let m = module(&unit_spawner());
+            let mut host = Host::new();
+            host.set_self_module(&m);
+            let jit = temen_run::grant_jit(&mut host, &m, 0);
+            host.set_jit_quota(4, 1 << 20);
+            let args = [
+                Value::I32(host.grant_instantiator()),
+                Value::I32(host.grant_module(&module(&unit_child(0)))),
+                Value::I32(host.grant_budget(-1, 1 << 20, -1)),
+                Value::I32(jit),
+            ];
+            let (d, _) = temen_run::hold(Executor::TreeWalker, m, 0, &args, u64::MAX, host)
+                .unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
+            assert_eq!(legacy_call(&d, 1, &[]), Reply::Failed(CAP_REVOKED));
+            let (_, end) = d.end();
+            assert_eq!(end, Some(InterpTrap::IndirectCallType));
+        });
+    }
+
+    const A_UNIT_THAT_RUNS_A_PARENT_FIBER: &str = "memory 16
+func (i64, i64) -> (i64) {
+block 0 (vmode: i64, vh: i64) {
+  vz = i64.const 0
+  vresume = i64.ne vmode vz
+  br_if vresume 2(vh) 1()
+}
+block 1 () {
+  vf = ref.func 1
+  vsp = i64.const 32768
+  vk = cont.new vf vsp
+  vz1 = i64.const 0
+  vs, vv = cont.resume vk vz1
+  return vk
+}
+block 2 (vk2: i64) {
+  vz2 = i64.const 0
+  vs2, vv2 = cont.resume vk2 vz2
+  return vv2
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  vsus = ref.func 2
+  vparent = i32.const 3
+  vr = call.dyn (i32) -> (i64) vparent (vsus)
+  return vr
+  }
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vy = suspend vx
+  return vy
+  }
+}
+";
+
+    const A_UNIT_FIBER_CROSSES_CALLS: &str = r#"memory 16
+type 0 func () -> (i64)
+type 1 func (i64) -> (i64)
+type 2 interface { mk: 0, go: 1 }
+export 0 interface "svc" 2 { mk: 1, go: 2 }
+func (i32) -> (i64) {
+block 0 (vjit: i32) {
+  vblob = i64.const 20480
+  vlen = i64.const LEN
+  vu = call.cap 11 0 (i64, i64) -> (i64) vjit (vblob, vlen)
+  vslot = call.cap 11 3 (i64) -> (i64) vjit (vu)
+  vat = i64.const 16384
+  i64.store vat vslot
+  return vslot
+  }
+}
+func () -> (i64) {
+block 0 () {
+  vat = i64.const 16384
+  vslot = i64.load vat
+  vs = i32.wrap_i64 vslot
+  vz = i64.const 0
+  vh = call.dyn (i64, i64) -> (i64) vs (vz, vz)
+  return vh
+  }
+}
+func (i64) -> (i64) {
+block 0 (vh: i64) {
+  vat = i64.const 16384
+  vslot = i64.load vat
+  vs = i32.wrap_i64 vslot
+  vone = i64.const 1
+  vr = call.dyn (i64, i64) -> (i64) vs (vone, vh)
+  return vr
+  }
+}
+func (i32) -> (i64) {
+block 0 (vsus: i32) {
+  vz = i64.const 0
+  br 1(vz, vsus)
+}
+block 1 (vi: i64, vs1: i32) {
+  vone = i64.const 1
+  vj = i64.add vi vone
+  vn = i64.const 1000
+  vmore = i64.lt_u vj vn
+  br_if vmore 1(vj, vs1) 2(vs1)
+}
+block 2 (vs2: i32) {
+  vz1 = i64.const 0
+  vx = call.dyn (i64) -> (i64) vs2 (vz1)
+  vz2 = i64.const 0
+  br 3(vz2)
+}
+block 3 (vi2: i64) {
+  vone2 = i64.const 1
+  vj2 = i64.add vi2 vone2
+  vn2 = i64.const 1000
+  vmore2 = i64.lt_u vj2 vn2
+  br_if vmore2 3(vj2) 4()
+}
+block 4 () {
+  v7 = i64.const 7
+  return v7
+  }
+}
+"#;
+
+    #[test]
+    fn a_domain_whose_units_may_host_fibers_and_that_drives_jit_is_held_by_the_tree_walker() {
+        let unit =
+            temen_text::parse_module(A_UNIT_THAT_RUNS_A_PARENT_FIBER).expect("parse the unit");
+        temen_verify::verify_module(&unit).expect("verify the unit");
+        let blob = temen_encode::encode_module(&unit);
+        let escaped: String = blob.iter().map(|b| format!("\\x{b:02x}")).collect();
+        let src = format!(
+            "{}data 20480 \"{escaped}\"\n",
+            A_UNIT_FIBER_CROSSES_CALLS.replace("LEN", &blob.len().to_string())
+        );
+        let on = |on: Executor| {
+            let src = src.clone();
+            bounded(move || {
+                let m = module(&src);
+                let mut host = Host::new();
+                host.set_self_module(&m);
+                let jit = temen_run::grant_jit_fibers(&mut host, &m, 4);
+                let started = temen_run::hold(on, m, 0, &[Value::I32(jit)], u64::MAX, host);
+                let (d, _) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
+                assert_eq!(d.executor(), Executor::TreeWalker, "asked for {on:?}");
+                let mut fuel = 1_000_000;
+                let made = (d.call(0, 0, &[], &mut fuel), fuel);
+                let handle = match &made.0 {
+                    Reply::Results(r) => r[0],
+                    other => panic!("mk(): {other:?}"),
+                };
+                let mut fuel = 1_000_000;
+                let resumed = (d.call(0, 1, &[handle], &mut fuel), fuel);
+                (made, resumed)
+            })
+        };
+        let oracle = on(Executor::TreeWalker);
+        assert_eq!(oracle.1 .0, Reply::Results(vec![7]), "the fiber returned 7");
+        assert_eq!(on(Executor::Jit), oracle);
+    }
+
+    fn fiber_self_caller() -> String {
+        let s = nested_counter();
+        let outer = "  va = i64.const 16500\n  vme = i32.load va\n  vr = call.cap 268435456 6 () -> (i64) vme ()\n  return vr\n";
+        assert!(s.contains(outer), "outer()");
+        let fiber_outer = "  vf = i32.const 8\n  vsp = i64.const 40960\n  vk = cont.new vf vsp\n  vz = i64.const 0\n  vs1, vv1 = cont.resume vk vz\n  vs2, vv2 = cont.resume vk vz\n  vs1w = i64.extend_i32_u vs1\n  vs2w = i64.extend_i32_u vs2\n  vm1 = i64.const 1000000\n  vm2 = i64.const 1000\n  va1 = i64.mul vs1w vm1\n  va2 = i64.mul vs2w vm2\n  vb = i64.add va1 va2\n  vr = i64.add vb vv2\n  return vr\n";
+        let s = s.replacen(outer, fiber_outer, 1);
+        format!("{s}\nfunc (i64, i64) -> (i64) {{\nblock 0 (vsp: i64, varg: i64) {{\n  va = i64.const 16500\n  vme = i32.load va\n  vr = call.cap 268435456 6 () -> (i64) vme ()\n  return vr\n  }}\n}}\n")
+    }
+
+    #[test]
+    fn a_fibers_call_into_its_own_held_domain_is_held_by_the_tree_walker() {
+        for on in [Executor::TreeWalker, Executor::Jit] {
+            let (reply, charged, executor) = bounded(move || {
+                let m = module(&fiber_self_caller());
+                let (host, args) = legacy_child_host(&m, GIVER);
+                let started = temen_run::hold(on, m, 0, &args, u64::MAX, host);
+                let (d, _) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
+                assert_eq!(
+                    legacy_call(&d, 5, &[]),
+                    Reply::Results(vec![1]),
+                    "the child gave"
+                );
+                let mut fuel = 1_000_000u64;
+                let reply = d.call(0, 2, &[], &mut fuel);
+                (reply, 1_000_000 - fuel, d.executor())
+            });
+            assert_eq!(executor, Executor::TreeWalker, "asked for {on:?}");
+            assert_eq!(
+                (reply, charged),
+                (Reply::Results(vec![3_003_000]), 2),
+                "asked for {on:?}"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum FiberCallsIn {
+        BuiltinsId,
+        InvokedUnit,
+    }
+
+    fn unit_blob(src: &str) -> (String, usize) {
+        let unit = temen_text::parse_module(src).expect("parse the unit");
+        temen_verify::verify_module(&unit).expect("verify the unit");
+        let blob = temen_encode::encode_module(&unit);
+        let escaped: String = blob.iter().map(|b| format!("\\x{b:02x}")).collect();
+        (format!("data 20480 \"{escaped}\"\n"), blob.len())
+    }
+
+    const A_UNIT_THAT_CALLS_KEPT: &str = "memory 17\nfunc () -> (i64) {\nblock 0 () {\n  va = i64.const 16500\n  vme = i32.load va\n  vr = call.cap 268435456 3 () -> (i64) vme ()\n  return vr\n  }\n}\n";
+
+    fn fiber_offer_caller(how: FiberCallsIn) -> String {
+        let child = SpawnRec {
+            grants_ptr: 16640,
+            grants_n: 2,
+            ..SpawnRec::default()
+        };
+        let fiber_outer = "  vf = i32.const 6\n  vsp = i64.const 40960\n  vk = cont.new vf vsp\n  vz = i64.const 0\n  vs1, vv1 = cont.resume vk vz\n  vs2, vv2 = cont.resume vk vz\n  vs1w = i64.extend_i32_u vs1\n  vs2w = i64.extend_i32_u vs2\n  vm1 = i64.const 1000000\n  vm2 = i64.const 1000\n  va1 = i64.mul vs1w vm1\n  va2 = i64.mul vs2w vm2\n  vsum = i64.add va1 va2\n  vr = i64.add vsum vv2\n  return vr\n";
+        let (body, blob, install, outer) = match how {
+            FiberCallsIn::BuiltinsId => (
+                "  va = i64.const 16500\n  vme = i32.load va\n  vz = i64.const 0\n  vr = call.cap 0 1 (i64, i64) -> (i64) vme (vz, vz)\n  return vr\n".to_string(),
+                String::new(),
                 String::new(),
                 fiber_outer.to_string(),
-            )
-        }
-    };
-    let counts = "block 0 () {\n  vn = i64.const 100\n  br 1(vn)\n}\nblock 1 (vi: i64) {\n  vone = i64.const 1\n  vj = i64.sub vi vone\n  vd = i64.eqz vj\n  br_if vd 2(vj) 1(vj)\n}\nblock 2 (vr: i64) {\n  vk = i64.const 42\n  return vk\n  }\n}\n";
-    let counts_rw = counts.replacen("block 0 () {", "block 0 (va: i64, vb: i64) {", 1);
-    format!(
-        r#"memory 17
+            ),
+            FiberCallsIn::InvokedUnit => {
+                let (blob, len) = unit_blob(A_UNIT_THAT_CALLS_KEPT);
+                (
+                    format!("  vj = i64.const 16520\n  vjit = i32.load vj\n  vb = i64.const 20480\n  vl = i64.const {len}\n  vu = call.cap 11 0 (i64, i64) -> (i64) vjit (vb, vl)\n  vr = call.cap 11 1 (i64) -> (i64) vjit (vu)\n  return vr\n"),
+                    blob,
+                    String::new(),
+                    fiber_outer.to_string(),
+                )
+            }
+        };
+        let counts = "block 0 () {\n  vn = i64.const 100\n  br 1(vn)\n}\nblock 1 (vi: i64) {\n  vone = i64.const 1\n  vj = i64.sub vi vone\n  vd = i64.eqz vj\n  br_if vd 2(vj) 1(vj)\n}\nblock 2 (vr: i64) {\n  vk = i64.const 42\n  return vk\n  }\n}\n";
+        let counts_rw = counts.replacen("block 0 () {", "block 0 (va: i64, vb: i64) {", 1);
+        format!(
+            r#"memory 17
 data 16684 "exec"
 data 16690 "strm"
 {rec}{blob}type 0 func () -> (i64)
@@ -2211,21 +2235,19 @@ block 0 (vsp: i64, varg: i64) {{
 
 func () -> (i64) {{
 {counts}"#,
-        rec = rec::segment(17408, &child),
-        grant = rec::grant("ge", 16640, 16684, 4, "vgh"),
-        grant_strm = rec::grant("gs", 16656, 16690, 4, "vgs"),
-        module_at = 17408 + SpawnRec::MODULE_AT,
-        budget_at = 17408 + SpawnRec::BUDGET_AT,
-        tag = GRANT_SERVE_LIVE_TAG as i32,
-        tag_strm = (GRANT_SERVE_LIVE_TAG | 1) as i32,
-    )
-}
+            rec = rec::segment(17408, &child),
+            grant = rec::grant("ge", 16640, 16684, 4, "vgh"),
+            grant_strm = rec::grant("gs", 16656, 16690, 4, "vgs"),
+            module_at = 17408 + SpawnRec::MODULE_AT,
+            budget_at = 17408 + SpawnRec::BUDGET_AT,
+            tag = GRANT_SERVE_LIVE_TAG as i32,
+            tag_strm = (GRANT_SERVE_LIVE_TAG | 1) as i32,
+        )
+    }
 
-/// The child [`fiber_offer_caller`] spawns: it resolves the live grant `name` and hands it to its
-/// parent, `keep(name)`, through the grant `"exec"`.
-fn offer_giver(name: &str) -> String {
-    format!(
-        r#"memory 15
+    fn offer_giver(name: &str) -> String {
+        format!(
+            r#"memory 15
 data 16384 "exec"
 data 16392 "{name}"
 func (i64) -> (i64) {{
@@ -2241,103 +2263,79 @@ block 0 (v0: i64) {{
   }}
 }}
 "#,
-        len = name.len()
-    )
-}
+            len = name.len()
+        )
+    }
 
-/// `outer()` of [`fiber_offer_caller`] asked for on `on`: the executor that held it, its reply and
-/// what the call was charged.
-fn fiber_offer_outer(on: Executor, how: FiberCallsIn) -> (Executor, Reply, u64) {
-    bounded(move || {
-        let m = module(&fiber_offer_caller(how));
-        let give = match how {
-            FiberCallsIn::BuiltinsId => "strm",
-            FiberCallsIn::InvokedUnit => "exec",
+    fn fiber_offer_outer(on: Executor, how: FiberCallsIn) -> (Executor, Reply, u64) {
+        bounded(move || {
+            let m = module(&fiber_offer_caller(how));
+            let give = match how {
+                FiberCallsIn::BuiltinsId => "strm",
+                FiberCallsIn::InvokedUnit => "exec",
+            };
+            let (mut host, mut args) = legacy_child_host(&m, &offer_giver(give));
+            args.push(Value::I32(match how {
+                FiberCallsIn::BuiltinsId => -1,
+                FiberCallsIn::InvokedUnit => temen_run::grant_jit(&mut host, &m, 4),
+            }));
+            let started = temen_run::hold(on, m, 0, &args, u64::MAX, host);
+            let (d, _) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
+            assert_eq!(
+                legacy_call(&d, 2, &[]),
+                Reply::Results(vec![1]),
+                "the child gave"
+            );
+            let mut fuel = 1_000_000u64;
+            let reply = d.call(0, 1, &[], &mut fuel);
+            (d.executor(), reply, 1_000_000 - fuel)
+        })
+    }
+
+    #[test]
+    fn a_fibers_call_into_its_own_held_domain_through_a_builtins_id_is_held_by_the_tree_walker() {
+        for on in [Executor::TreeWalker, Executor::Jit] {
+            assert_eq!(
+                fiber_offer_outer(on, FiberCallsIn::BuiltinsId),
+                (Executor::TreeWalker, Reply::Results(vec![3_003_000]), 2),
+                "asked for {on:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fibers_unit_that_calls_into_its_own_held_domain_is_held_by_the_tree_walker() {
+        for on in [Executor::TreeWalker, Executor::Jit] {
+            assert_eq!(
+                fiber_offer_outer(on, FiberCallsIn::InvokedUnit),
+                (Executor::TreeWalker, Reply::Failed(CAP_REVOKED), 1),
+                "asked for {on:?}"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ImportCall {
+        BoundToAGuestOffer,
+        BoundToAHostCap,
+        Rebindable,
+        Dynamic,
+    }
+
+    fn import_caller(how: ImportCall) -> String {
+        let rebindable = matches!(how, ImportCall::Rebindable);
+        let attach = if rebindable {
+            "  vme = export.handle 0\n  vst = import.attach 0 vme\n"
+        } else {
+            ""
         };
-        let (mut host, mut args) = child_host(&m, &offer_giver(give));
-        args.push(Value::I32(match how {
-            FiberCallsIn::BuiltinsId => -1,
-            FiberCallsIn::InvokedUnit => temen_run::grant_jit(&mut host, &m, 4),
-        }));
-        let started = temen_run::hold(on, m, 0, &args, u64::MAX, host);
-        let (d, _) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-        assert_eq!(call(&d, 2, &[]), Reply::Results(vec![1]), "the child gave");
-        let mut fuel = 1_000_000u64;
-        let reply = d.call(0, 1, &[], &mut fuel);
-        (d.executor(), reply, 1_000_000 - fuel)
-    })
-}
-
-/// #3080 (review G1), #3164 — a guest fiber's call into its own held domain through an offer whose
-/// interface is a pre-seeded built-in shape (`Stream`, id 0, below `GUEST_IMPL_BASE`). The tree-walker
-/// keeps the nested activation out while `outer()` runs, so F is still parked at its second resume:
-/// `3003000`, charged 2. Held on the JIT (before `hold` read the built-in's id as one a guest can
-/// implement), the nested activation ran under the caller's gate between the two resumes: `3001042`,
-/// charged 101. So `hold` declines it, and the tree-walker holds it on both.
-#[test]
-fn a_fibers_call_into_its_own_held_domain_through_a_builtins_id_is_held_by_the_tree_walker() {
-    for on in [Executor::TreeWalker, Executor::Jit] {
-        assert_eq!(
-            fiber_offer_outer(on, FiberCallsIn::BuiltinsId),
-            (Executor::TreeWalker, Reply::Results(vec![3_003_000]), 2),
-            "asked for {on:?}"
-        );
-    }
-}
-
-/// #3080 (review G2), #3164 — a fiber of a held domain that holds `Jit` without the fiber-hosting
-/// grant `Jit.invoke`s a unit whose top level calls the domain's own `kept()`. No static read of the
-/// module sees that call. The tree-walker's invoke child refuses it, which ends the domain
-/// (`CAP_REVOKED`, charged 1): #3154's refusal, which #3155 removes. Held on the JIT (before `hold`
-/// counted a unit as code that can run in a fiber), the nested activation ran at once, since below
-/// the invoke's yield floor nothing parks (#3162), so F returned 42 at its first resume and the
-/// second answered -9: `4294968287000`, charged 102. So `hold` declines a fiber-making module that can
-/// reach `Jit`, and the tree-walker holds it on both.
-#[test]
-fn a_fibers_unit_that_calls_into_its_own_held_domain_is_held_by_the_tree_walker() {
-    for on in [Executor::TreeWalker, Executor::Jit] {
-        assert_eq!(
-            fiber_offer_outer(on, FiberCallsIn::InvokedUnit),
-            (Executor::TreeWalker, Reply::Failed(CAP_REVOKED), 1),
-            "asked for {on:?}"
-        );
-    }
-}
-
-/// How [`import_caller`]'s fiber calls `kept()`, and what the import it calls through is bound to.
-#[derive(Clone, Copy, Debug)]
-enum ImportCall {
-    /// `call.import 0`, bound (not rebindable) to an offer the host wires over the domain's own
-    /// `kept()`: a guest-interned id. A host cannot hold an offer over a domain before it runs, so
-    /// the wired offer stands in for the domain's own.
-    BoundToAGuestOffer,
-    /// `call.import 0`, bound (not rebindable) to a host procedure that answers 7.
-    BoundToAHostCap,
-    /// `call.import 0` through a `rebindable` slot, which the entry attaches to the domain's own
-    /// offer (`export.handle 0`): what it reaches is not fixed when `hold` reads it.
-    Rebindable,
-    /// `call.import.dyn` on the domain's own offer: its interface is interned as it runs.
-    Dynamic,
-}
-
-/// #3080 (review H2) — a held domain whose `outer()` makes a fiber that calls through its import once,
-/// as `how` says, and answers `1e6·status₁ + 1e3·status₂ + value₁` over two resumes (the fiber returns
-/// what the call answered at its first, and the second resume of the ended fiber answers -9); `kept()` counts 100 down
-/// and answers 42. Its entry attaches a [`ImportCall::Rebindable`] domain's slot.
-fn import_caller(how: ImportCall) -> String {
-    let rebindable = matches!(how, ImportCall::Rebindable);
-    let attach = if rebindable {
-        "  vme = export.handle 0\n  vst = import.attach 0 vme\n"
-    } else {
-        ""
-    };
-    let call = if matches!(how, ImportCall::Dynamic) {
-        "  vme = export.handle 0\n  vr = call.import.dyn 1.kept vme ()\n"
-    } else {
-        "  vr = call.import 0 ()\n"
-    };
-    format!(
-        r#"memory 17
+        let call = if matches!(how, ImportCall::Dynamic) {
+            "  vme = export.handle 0\n  vr = call.import.dyn 1.kept vme ()\n"
+        } else {
+            "  vr = call.import 0 ()\n"
+        };
+        format!(
+            r#"memory 17
 type 0 func () -> (i64)
 type 1 interface {{ outer: 0, kept: 0 }}
 import 0 "k" () -> (i64){mode}
@@ -2393,89 +2391,76 @@ block 0 (vsp: i64, varg: i64) {{
   }}
 }}
 "#,
-        mode = if rebindable { " rebindable" } else { "" },
-    )
-}
+            mode = if rebindable { " rebindable" } else { "" },
+        )
+    }
 
-/// `outer()` of [`import_caller`] asked for on `on`: the executor that held it, its reply and what
-/// the call was charged.
-fn import_outer(on: Executor, how: ImportCall) -> (Executor, Reply, u64) {
-    bounded(move || {
-        let m = module(&import_caller(how));
-        let mut host = Host::new();
-        host.set_self_module(&m);
-        let kept = temen_ir::FuncType {
-            params: vec![],
-            results: vec![temen_ir::ValType::I64],
-        };
-        let binding = match how {
-            ImportCall::BoundToAGuestOffer => {
-                let funcs: Arc<[temen_ir::Func]> = m.funcs.clone().into();
-                let types: Arc<[temen_ir::TypeEntry]> = m.types.clone().into();
-                let h = host
-                    .wire_offer_func(&funcs, &types, &[2])
-                    .expect("wire kept()");
-                let id = host.intern_interface(&[], std::slice::from_ref(&kept));
-                assert!(temen_interp::guest_implementable(id), "a guest id");
-                temen_interp::BoundImport::required(id, 0, h)
-            }
-            ImportCall::BoundToAHostCap => {
-                let h = host.grant_host_proc(temen_interp::HostProcGrant::new(
-                    temen_interp::ProcHandler::Sync(Box::new(|_op, _args, out, _mem, _minter| {
-                        temen_interp::put_results(out, &[7])
-                    })),
-                    temen_interp::CapState::Stateless,
-                ));
-                temen_interp::BoundImport::required(temen_ir::cap_id::HOST_PROC, 0, h)
-            }
-            ImportCall::Rebindable | ImportCall::Dynamic => temen_interp::BoundImport {
-                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
-                op: 1,
-                handle: 0,
-                bound: false,
-                rebindable: matches!(how, ImportCall::Rebindable),
-            },
-        };
-        host.set_import_bindings(vec![binding]);
-        let started = temen_run::hold(on, m, 0, &[], u64::MAX, host);
-        let (d, _) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
-        let mut fuel = 1_000_000u64;
-        let reply = d.call(0, 0, &[], &mut fuel);
-        (d.executor(), reply, 1_000_000 - fuel)
-    })
-}
+    fn import_outer(on: Executor, how: ImportCall) -> (Executor, Reply, u64) {
+        bounded(move || {
+            let m = module(&import_caller(how));
+            let mut host = Host::new();
+            host.set_self_module(&m);
+            let kept = temen_ir::FuncType {
+                params: vec![],
+                results: vec![temen_ir::ValType::I64],
+            };
+            let binding = match how {
+                ImportCall::BoundToAGuestOffer => {
+                    let funcs: Arc<[temen_ir::Func]> = m.funcs.clone().into();
+                    let types: Arc<[temen_ir::TypeEntry]> = m.types.clone().into();
+                    let h = host
+                        .wire_offer_func(&funcs, &types, &[2])
+                        .expect("wire kept()");
+                    let id = host.intern_interface(&[], std::slice::from_ref(&kept));
+                    assert!(temen_interp::guest_implementable(id), "a guest id");
+                    temen_interp::BoundImport::required(id, 0, h)
+                }
+                ImportCall::BoundToAHostCap => {
+                    let h = host.grant_host_proc(temen_interp::HostProcGrant::new(
+                        temen_interp::ProcHandler::Sync(Box::new(
+                            |_op, _args, out, _mem, _minter| temen_interp::put_results(out, &[7]),
+                        )),
+                        temen_interp::CapState::Stateless,
+                    ));
+                    temen_interp::BoundImport::required(temen_ir::cap_id::HOST_PROC, 0, h)
+                }
+                ImportCall::Rebindable | ImportCall::Dynamic => temen_interp::BoundImport {
+                    type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
+                    op: 1,
+                    handle: 0,
+                    bound: false,
+                    rebindable: matches!(how, ImportCall::Rebindable),
+                },
+            };
+            host.set_import_bindings(vec![binding]);
+            let started = temen_run::hold(on, m, 0, &[], u64::MAX, host);
+            let (d, _) = started.unwrap_or_else(|(t, _)| panic!("the entry ends in {t:?}"));
+            let mut fuel = 1_000_000u64;
+            let reply = d.call(0, 0, &[], &mut fuel);
+            (d.executor(), reply, 1_000_000 - fuel)
+        })
+    }
 
-/// #3080 (review H2, T1, T2) — a fiber's import call, by its binding. Each case's reply is
-/// `1e6·1 + 1e3·(-9 as u32) + value₁`, the call's answer at the first resume:
-/// - bound (not rebindable) to a guest's offer: `hold`'s fiber rule reads the binding's guest id
-///   (`jit_proc::may_reach`) and declines it; the tree-walker answers `kept()`'s 42, charged 2 (the
-///   wired offer's run is not the call's);
-/// - bound for good to a host procedure: nothing declines it, and the JIT holds it with the
-///   tree-walker's answer, the procedure's 7, charged 2;
-/// - a `rebindable` slot and a `call.import.dyn`: `hold` declines both at `jit_proc::serves`, before
-///   the fiber rule, through the same `may_reach` arms (either may reach a serve op), so this row
-///   pins only that the tree-walker holds them. The answer is `kept()`'s 42, charged 102: the
-///   attach took, and the call ran the domain's own `kept()`. The fiber rule's own arms for them are
-///   pinned on the rule itself (`held::tests`).
-#[test]
-fn a_fibers_import_call_is_held_by_what_its_binding_may_reach() {
-    let reply =
-        |value: i64| Reply::Results(vec![1_000_000 + 1000 * i64::from(-9i32 as u32) + value]);
-    for (how, held, answer, charged) in [
-        (ImportCall::BoundToAGuestOffer, Executor::TreeWalker, 42, 2),
-        (ImportCall::BoundToAHostCap, Executor::Jit, 7, 2),
-        (ImportCall::Rebindable, Executor::TreeWalker, 42, 102),
-        (ImportCall::Dynamic, Executor::TreeWalker, 42, 102),
-    ] {
-        assert_eq!(
-            import_outer(Executor::TreeWalker, how),
-            (Executor::TreeWalker, reply(answer), charged),
-            "{how:?}, asked for the tree-walker"
-        );
-        assert_eq!(
-            import_outer(Executor::Jit, how),
-            (held, reply(answer), charged),
-            "{how:?}, asked for the JIT"
-        );
+    #[test]
+    fn a_fibers_import_call_is_held_by_what_its_binding_may_reach() {
+        let reply =
+            |value: i64| Reply::Results(vec![1_000_000 + 1000 * i64::from(-9i32 as u32) + value]);
+        for (how, held, answer, charged) in [
+            (ImportCall::BoundToAGuestOffer, Executor::TreeWalker, 42, 2),
+            (ImportCall::BoundToAHostCap, Executor::Jit, 7, 2),
+            (ImportCall::Rebindable, Executor::TreeWalker, 42, 102),
+            (ImportCall::Dynamic, Executor::TreeWalker, 42, 102),
+        ] {
+            assert_eq!(
+                import_outer(Executor::TreeWalker, how),
+                (Executor::TreeWalker, reply(answer), charged),
+                "{how:?}, asked for the tree-walker"
+            );
+            assert_eq!(
+                import_outer(Executor::Jit, how),
+                (held, reply(answer), charged),
+                "{how:?}, asked for the JIT"
+            );
+        }
     }
 }

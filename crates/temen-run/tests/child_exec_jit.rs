@@ -15,9 +15,13 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_with_host, Host, Value};
-use temen_ir::SpawnRec;
-use temen_jit::JitOutcome;
+use std::sync::Arc;
+use temen_ir::{handles, SpawnRec};
+use temen_kernel::Limits;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, exit_values, run, CodeCache, GrantKind, InitialGrant,
+    RunConfig, RunMode,
+};
 
 fn module(text: &str) -> temen_ir::Module {
     let m = temen_text::parse_module(text).expect("parse");
@@ -98,8 +102,7 @@ const TAIL_LEAVE: &str = "vr = i64.const 7
   return vr";
 
 /// A spinner over the shared region: bump RUN (region byte 0), note a violation at VIOL (byte 8) if
-/// another spinner was already running, spin, drop RUN. The interpreter's `lanes.rs` sibling, as a
-/// detached child.
+/// another spinner was already running, spin, drop RUN.
 const SPINNER: &str = r#"memory 17
 func (i64) -> (i64) {
 block 0 (v0: i64) {
@@ -183,24 +186,56 @@ block 0 (v0: i64) {
 }
 "#;
 
-fn host(a: &temen_ir::Module, b: &temen_ir::Module, lane_cap: i64) -> (Host, [i32; 5]) {
-    let mut host = Host::new();
-    host.set_region_factory(temen_run::new_shared_region);
-    host.set_lane_cap(lane_cap);
-    let inst = host.grant_instantiator();
-    let aspace = host.grant_address_space(0, 1u64 << 17);
-    let ma = host.grant_module(a);
-    let mb = host.grant_module(b);
-    let budget = host.grant_budget(-1, 2i64 << 17, -1);
-    (host, [inst, aspace, ma, mb, budget])
+fn make_grants(
+    a_eng: temen_runtime::Engine,
+    b_eng: temen_runtime::Engine,
+) -> (Vec<InitialGrant>, [i64; 5]) {
+    let grants = vec![
+        InitialGrant {
+            name: "instantiator".into(),
+            kind: GrantKind::Instantiator,
+        },
+        InitialGrant {
+            name: "addrspace".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: 1u64 << 17,
+            },
+        },
+        InitialGrant {
+            name: "a".into(),
+            kind: GrantKind::Module(a_eng),
+        },
+        InitialGrant {
+            name: "b".into(),
+            kind: GrantKind::Module(b_eng),
+        },
+        InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                mem: 2u64 << 17,
+                fuel: u64::MAX,
+                tasks: u64::MAX,
+                lanes: u32::MAX,
+            }),
+        },
+    ];
+    let args = std::array::from_fn(|i| handles::pack(i as u32, 1) as i32 as i64);
+    (grants, args)
+}
+
+fn lane_limit(cap: i64) -> u32 {
+    if cap < 0 {
+        u32::MAX
+    } else {
+        (cap as u64).min(u32::MAX as u64) as u32
+    }
 }
 
 fn run_jit(p: &temen_ir::Module, a: &temen_ir::Module, b: &temen_ir::Module, cap: i64) -> i64 {
     run_jit_on(p, a, b, cap, None)
 }
 
-/// [`run_jit`] with the host's driver holding `workers`, and so the run's child pool (#1991); the
-/// host's default when `None`.
 fn run_jit_on(
     p: &temen_ir::Module,
     a: &temen_ir::Module,
@@ -208,36 +243,47 @@ fn run_jit_on(
     cap: i64,
     workers: Option<usize>,
 ) -> i64 {
-    let (mut host, h) = host(a, b, cap);
-    if let Some(n) = workers {
-        host.set_workers(n);
-    }
-    let args: Vec<i64> = h.iter().map(|&x| x as i64).collect();
-    let (jo, _) = temen_run::jit_cap_run(
-        p,
-        0,
-        &args,
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit run");
-    match jo {
-        JitOutcome::Returned(ref v) => v.first().copied().unwrap_or(-1),
-        ref o => panic!("jit ended abnormally: {o:?}"),
+    let p_eng = compile_cranelift(p).expect("compile p");
+    let a_eng = compile_cranelift(a).expect("compile a");
+    let b_eng = compile_cranelift(b).expect("compile b");
+    let (grants, args) = make_grants(a_eng, b_eng);
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        limits: Limits {
+            lanes: lane_limit(cap),
+            ..Limits::default()
+        },
+        workers,
+        reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+        initial_grants: grants,
+        ..RunConfig::default()
+    };
+    let out = run(p_eng, 0, &args, cfg);
+    match exit_values(&out.exit) {
+        Some(v) => v.first().copied().unwrap_or(-1),
+        None => panic!("jit ended abnormally: {:?}", out.exit),
     }
 }
 
 fn run_interp(p: &temen_ir::Module, a: &temen_ir::Module, b: &temen_ir::Module, cap: i64) -> i64 {
-    let (mut host, h) = host(a, b, cap);
-    let args: Vec<Value> = h.iter().map(|&x| Value::I32(x)).collect();
-    let mut fuel = u64::MAX;
-    let r = run_with_host(p, 0, &args, &mut fuel, &mut host).expect("interp run");
-    match r.first() {
-        Some(Value::I64(x)) => *x,
-        other => panic!("unexpected interp result {other:?}"),
+    let p_eng = compile_bytecode(p).expect("compile p");
+    let a_eng = compile_bytecode(a).expect("compile a");
+    let b_eng = compile_bytecode(b).expect("compile b");
+    let (grants, args) = make_grants(a_eng, b_eng);
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        limits: Limits {
+            lanes: lane_limit(cap),
+            ..Limits::default()
+        },
+        reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+        initial_grants: grants,
+        ..RunConfig::default()
+    };
+    let out = run(p_eng, 0, &args, cfg);
+    match exit_values(&out.exit) {
+        Some(v) => v.first().copied().unwrap_or(-1),
+        None => panic!("bytecode ended abnormally: {:?}", out.exit),
     }
 }
 
@@ -1021,32 +1067,35 @@ fn reused_jit(
     let (tx, rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let t = std::thread::spawn(move || {
-        let (mut host, h) = host(&a, &b, cap);
-        let cache = temen_run::JitCodeCache::new();
-        let args: Vec<i64> = h.iter().map(|&x| x as i64).collect();
-        for run in 1..=runs {
-            let opts = temen_run::JitCapOpts {
-                code_cache: Some(cache.clone()),
-                ..temen_run::JitCapOpts::default()
+        let p_eng = compile_cranelift(&p).expect("compile p");
+        let a_eng = compile_cranelift(&a).expect("compile a");
+        let b_eng = compile_cranelift(&b).expect("compile b");
+        let cache = Arc::new(CodeCache::new());
+        for r_idx in 1..=runs {
+            let (grants, args) = make_grants(a_eng.clone(), b_eng.clone());
+            let cfg = RunConfig {
+                mode: RunMode::Parallel,
+                limits: Limits {
+                    lanes: lane_limit(cap),
+                    ..Limits::default()
+                },
+                code_cache: Some(Arc::clone(&cache)),
+                reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+                initial_grants: grants,
+                ..RunConfig::default()
             };
-            let (jo, _) = temen_run::jit_cap_run_opts(
-                &p,
-                0,
-                &args,
-                &temen_interp::MemLayout::image(Vec::new()),
-                &mut host,
-                opts,
-            )
-            .expect("jit run");
-            let r = match jo {
-                JitOutcome::Returned(ref v) => v.first().copied().unwrap_or(-1),
-                ref o => panic!("run {run} of one compile ended abnormally: {o:?}"),
+            let out = run(p_eng.clone(), 0, &args, cfg);
+            let r = match exit_values(&out.exit) {
+                Some(v) => v.first().copied().unwrap_or(-1),
+                None => panic!(
+                    "run {r_idx} of one compile ended abnormally: {:?}",
+                    out.exit
+                ),
             };
             if tx.send(r).is_err() {
                 return;
             }
         }
-        drop(host);
         let _ = done_tx.send(());
     });
     let mut t = Some(t);

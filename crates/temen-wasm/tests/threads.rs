@@ -9,10 +9,13 @@
 //! the JIT spawns real 1:1 OS threads (`compile_and_run`). The totals are interleaving-invariant, so
 //! the two backends must agree (the in-`run` differential), and the value pins correctness.
 
-use temen_interp::Value;
+use temen_ir::Value;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, exit_values, run as runtime_run, RunConfig, RunMode,
+};
 
-/// Transpile WAT → IR, verify, run `entry(args)` on interp **and** JIT (both genuinely multi-threaded
-/// for a spawning module), assert they agree, return the i64 result.
+/// Transpile WAT → IR, verify, run `entry(args)` on Bytecode (Parallel) **and** Cranelift JIT
+/// (both genuinely multi-threaded for a spawning module), assert they agree, return the i64 result.
 fn run(wat: &str, entry: &str, args: &[Value]) -> i64 {
     let wasm = wat::parse_str(wat).expect("assemble wat");
     let t = temen_wasm::transpile(&wasm).expect("transpile");
@@ -23,9 +26,7 @@ fn run(wat: &str, entry: &str, args: &[Value]) -> i64 {
         .find(|(n, _)| n == entry)
         .unwrap_or_else(|| panic!("no export {entry}"))
         .1;
-    let mut fuel = 1_000_000_000u64;
-    let interp = temen_interp::run(&t.module, idx, args, &mut fuel).expect("interp run");
-    let jit_args: Vec<i64> = args
+    let raw_args: Vec<i64> = args
         .iter()
         .map(|v| match v {
             Value::I32(x) => *x as i64,
@@ -33,30 +34,31 @@ fn run(wat: &str, entry: &str, args: &[Value]) -> i64 {
             other => panic!("unsupported arg {other:?}"),
         })
         .collect();
-    let mut host = temen_interp::Host::new();
-    let jit = match temen_run::jit_cap_run(
-        &t.module,
-        idx,
-        &jit_args,
-        &temen_interp::MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit compile")
-    .0
-    {
-        temen_jit::JitOutcome::Returned(v) => v,
-        other => panic!("jit did not return: {other:?}"),
+    let is_i32 = matches!(
+        t.module.funcs[idx as usize].results.first(),
+        Some(temen_ir::ValType::I32)
+    );
+    let run_engine = |engine| {
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            limits: temen_runtime::temen_kernel::Limits {
+                fuel: 1_000_000_000,
+                ..temen_runtime::temen_kernel::Limits::default()
+            },
+            ..RunConfig::default()
+        };
+        let out = runtime_run(engine, idx, &raw_args, cfg);
+        let vals = exit_values(&out.exit).unwrap_or_else(|| panic!("run failed: {:?}", out.exit));
+        if is_i32 {
+            vals[0] as i32 as i64
+        } else {
+            vals[0]
+        }
     };
-    let iv = match interp[0] {
-        Value::I32(x) => x as i64,
-        Value::I64(x) => x,
-        other => panic!("unexpected interp value {other:?}"),
-    };
-    assert_eq!(iv, jit[0], "interp != jit");
-    iv
+    let bc = run_engine(compile_bytecode(&t.module).expect("bytecode compile"));
+    let jit = run_engine(compile_cranelift(&t.module).expect("jit compile"));
+    assert_eq!(bc, jit, "bytecode != jit");
+    bc
 }
 
 /// A wasi-threads-ABI module: a parallel atomic counter. `run` initializes the worker count, spawns

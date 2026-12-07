@@ -15,8 +15,8 @@
 //! the number `notify` said it woke* — so it is race-free: whatever the scheduler does to
 //! registration timing, the two numbers must agree.
 
-use temen_interp::{run_with_host, Host, MemLayout, Value};
-use temen_jit::JitOutcome;
+use temen_kernel::ContextExit;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, Engine, RunConfig, RunMode};
 
 fn module(text: &str) -> temen_ir::Module {
     let m = temen_text::parse_module(text).expect("parse");
@@ -24,34 +24,23 @@ fn module(text: &str) -> temen_ir::Module {
     m
 }
 
-/// Run `m` on both engines and return `(interp, jit)` (Cranelift on `temen-runtime` via `jit_cap_run`).
+/// Run `m` on both engines (`Bytecode` and `Cranelift`) on `temen-runtime` and return
+/// `(bytecode, jit)`.
 fn both(m: &temen_ir::Module, _declined: Option<&'static str>) -> (i64, i64) {
-    let mut host = Host::new();
-    let mut fuel = u64::MAX;
-    let interp = match run_with_host(m, 0, &[], &mut fuel, &mut host)
-        .expect("interp run")
-        .first()
-    {
-        Some(Value::I64(x)) => *x,
-        other => panic!("unexpected interp result {other:?}"),
+    let run_one = |eng: Engine, label: &str| {
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            ..RunConfig::default()
+        };
+        let out = run(eng, 0, &[], cfg);
+        match out.exit {
+            ContextExit::Returned(v) => v.first().copied().unwrap_or(-1),
+            other => panic!("{label} ended abnormally: {other:?}"),
+        }
     };
-    let mut jhost = Host::new();
-    let (jo, _) = temen_run::jit_cap_run(
-        m,
-        0,
-        &[],
-        &MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut jhost,
-        None,
-    )
-    .expect("jit run");
-    let jit = match jo {
-        JitOutcome::Returned(ref v) => v.first().copied().unwrap_or(-1),
-        ref o => panic!("jit ended abnormally: {o:?}"),
-    };
-    (interp, jit)
+    let bc = run_one(compile_bytecode(m).expect("compile bytecode"), "bytecode");
+    let jit = run_one(compile_cranelift(m).expect("compile jit"), "jit");
+    (bc, jit)
 }
 
 /// Three siblings park on one key with a finite timeout, each bumping PARKED on the way in and

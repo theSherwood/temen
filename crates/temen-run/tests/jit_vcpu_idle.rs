@@ -18,10 +18,11 @@
     all(windows, target_arch = "x86_64")
 ))]
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use temen_jit::{JitOutcome, TrapKind};
-use temen_run::JitCapOpts;
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{compile_cranelift, run, RunConfig, RunMode};
 
 /// How long the run idles before the host fires the kill door.
 const IDLE_MS: u64 = 300;
@@ -85,39 +86,30 @@ fn an_idle_runs_parked_vcpus_wake_only_for_the_kill() {
     temen_verify::verify_module(&m).expect("verify");
     let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let run = std::thread::spawn(move || {
-        let mut host = temen_interp::Host::new();
-        let opts = JitCapOpts {
-            on_domain_created: Some(std::sync::Arc::new(move |_, ctrl| {
+    let run_handle = std::thread::spawn(move || {
+        let eng = compile_cranelift(&m).expect("compile");
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            on_domain_created: Some(Arc::new(move |_, ctrl| {
                 let _ = ctrl_tx.send(ctrl);
             })),
-            ..JitCapOpts::default()
+            ..RunConfig::default()
         };
-        let (outcome, _) = temen_run::jit_cap_run_opts(
-            &m,
-            0,
-            &[0],
-            &temen_interp::MemLayout::image(Vec::new()),
-            &mut host,
-            opts,
-        )
-        .expect("the JIT compiles it");
-        let _ = done_tx.send(outcome);
+        let out = run(eng, 0, &[0], cfg);
+        let _ = done_tx.send(out.exit);
     });
 
     let ctrl = ctrl_rx.recv_timeout(GIVE_UP).expect("domain created");
     std::thread::sleep(SETTLE + Duration::from_millis(IDLE_MS));
     let fired = std::time::Instant::now();
-    ctrl.end(temen_kernel::ContextExit::Trapped(
-        temen_kernel::Trap::OutOfFuel,
-    ));
+    ctrl.end(ContextExit::Trapped(Trap::OutOfFuel));
     let outcome = done_rx
         .recv_timeout(GIVE_UP)
         .expect("the kill ended the run: a park the door did not wake would hang it");
     let took = fired.elapsed();
-    run.join().expect("the run's thread");
+    run_handle.join().expect("the run's thread");
 
-    assert_eq!(outcome, JitOutcome::Trapped(TrapKind::OutOfFuel), "killed");
+    assert_eq!(outcome, ContextExit::Trapped(Trap::OutOfFuel), "killed");
     // The interrupt woke the parks: without it the run would end only when func 2's 10 s wait ran out.
     assert!(
         took < Duration::from_secs(5),

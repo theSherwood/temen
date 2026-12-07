@@ -1,31 +1,131 @@
 //! The detached-spawn fixtures more than one test binary drives: a parent that spawns a child
-//! detached from a spawn record (`Instantiator` op 17, [`temen_ir::SpawnRec`]), the host that grants
-//! it, and its run on the tree-walker and the JIT. A binary that holds a process-wide resource (the
-//! address space, #2305) needs its own process, so it includes these by `#[path]` rather than
-//! copying them.
+//! detached from a spawn record (`Instantiator` op 17, [`temen_ir::SpawnRec`]), the powerbox grants
+//! for it, and its run on `temen-runtime` (`Engine::Bytecode` and `Engine::Cranelift`). A binary
+//! that holds a process-wide resource (the address space, #2305) needs its own process, so it
+//! includes these by `#[path]` rather than copying them.
 #![allow(dead_code)] // each including binary uses a different subset
 
 #[path = "../../../temen-interp/tests/support/rec.rs"]
 pub mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, Trap, Value};
-use temen_ir::SpawnRec;
-use temen_jit::JitOutcome;
+use temen_ir::{handles, Module, SpawnRec};
+use temen_kernel::Limits;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, exit_values, run, Engine, GrantKind, InitialGrant,
+    RunConfig, RunMode, RunOutput,
+};
 
-pub fn module(text: &str) -> temen_ir::Module {
+pub fn grant(name: &str, kind: GrantKind) -> InitialGrant {
+    InitialGrant {
+        name: name.to_string(),
+        kind,
+    }
+}
+
+pub fn module(text: &str) -> Module {
     let m = temen_text::parse_module(text).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
     m
 }
 
-/// A host granting the parent `[Instantiator, child Module, Budget]` — a budget of `minter_quota`
-/// bytes of `mem`.
-pub fn host(child: &temen_ir::Module, minter_quota: u64) -> (Host, [i32; 3]) {
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let modh = host.grant_module(child);
-    let budget = host.grant_budget(-1, (minter_quota) as i64, -1);
-    (host, [inst, modh, budget])
+/// The two native `temen-runtime` engines exercised by detached-spawn tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendKind {
+    Bytecode,
+    Cranelift,
+}
+
+impl BackendKind {
+    pub const ALL: [BackendKind; 2] = [BackendKind::Bytecode, BackendKind::Cranelift];
+
+    pub fn compile(self, m: &Module) -> Engine {
+        match self {
+            BackendKind::Bytecode => compile_bytecode(m).expect("compile bytecode"),
+            BackendKind::Cranelift => compile_cranelift(m).expect("compile cranelift"),
+        }
+    }
+
+    pub fn mode(self) -> RunMode {
+        match self {
+            BackendKind::Bytecode => RunMode::Cooperative,
+            BackendKind::Cranelift => RunMode::Parallel,
+        }
+    }
+}
+
+/// Build the standard 3 grants `[Instantiator, child Module, Budget(limits)]` and their packed
+/// guest `i32` handles `[0, 1, 2]`.
+pub fn grants_with_limits(
+    backend: BackendKind,
+    child: &Module,
+    limits: Limits,
+) -> (Vec<InitialGrant>, [i32; 3]) {
+    let grants = vec![
+        grant("instantiator", GrantKind::Instantiator),
+        grant("child", GrantKind::Module(backend.compile(child))),
+        grant("budget", GrantKind::BudgetLimits(limits)),
+    ];
+    let h = [
+        handles::pack(0, 1) as i32,
+        handles::pack(1, 1) as i32,
+        handles::pack(2, 1) as i32,
+    ];
+    (grants, h)
+}
+
+/// Unbounded budget limits (`lanes: u32::MAX` means inherit the spawner's lane ceiling).
+pub fn unbounded_limits() -> Limits {
+    Limits {
+        mem: u64::MAX,
+        fuel: u64::MAX,
+        tasks: u64::MAX,
+        lanes: u32::MAX,
+    }
+}
+
+/// Standard 3 grants `[Instantiator, child Module, Budget(mem = minter_quota)]`.
+pub fn grants(
+    backend: BackendKind,
+    child: &Module,
+    minter_quota: u64,
+) -> (Vec<InitialGrant>, [i32; 3]) {
+    grants_with_limits(
+        backend,
+        child,
+        Limits {
+            mem: minter_quota,
+            ..unbounded_limits()
+        },
+    )
+}
+
+/// Run `parent` on `backend` with `initial_grants`, `args`, optional `reserved_log2`, and an
+/// optional `RunConfig` customizer.
+pub fn run_on_reserved(
+    backend: BackendKind,
+    parent: &Module,
+    initial_grants: Vec<InitialGrant>,
+    args: &[i64],
+    reserved_log2: Option<u8>,
+    customize: impl FnOnce(&mut RunConfig),
+) -> RunOutput {
+    let engine = backend.compile(parent);
+    let mut cfg = RunConfig {
+        mode: backend.mode(),
+        reserved_size_log2: reserved_log2,
+        initial_grants,
+        ..RunConfig::default()
+    };
+    customize(&mut cfg);
+    run(engine, 0, args, cfg)
+}
+
+/// Extract the first `i64` return word from `out`, panicking on trap or exit.
+pub fn returned_i64(out: &RunOutput) -> i64 {
+    match exit_values(&out.exit) {
+        Some(v) => v.first().copied().unwrap_or(-1),
+        None => panic!("expected normal return, got {:?}", out.exit),
+    }
 }
 
 /// `v0` Instantiator, `v1` the child `Module`, `v2` the `Budget`: spawn the child detached from the
@@ -67,42 +167,6 @@ block 2 () {{
         budget_at = 17408 + SpawnRec::BUDGET_AT,
         rec = rec::segment(17408, &child),
     )
-}
-
-/// Run `parent` on the JIT over `host` and its `h` handles, its window reserving
-/// `2^reserved_log2` bytes, with no fuel armed for the root.
-pub fn jit_on_reserved(
-    parent: &temen_ir::Module,
-    host: &mut Host,
-    h: [i32; 3],
-    reserved_log2: u8,
-) -> JitOutcome {
-    let args = [h[0] as i64, h[1] as i64, h[2] as i64];
-    let (jo, _) = temen_run::jit_cap_run(
-        parent,
-        0,
-        &args,
-        &temen_interp::MemLayout::image(Vec::new()),
-        reserved_log2,
-        0,
-        host,
-        None,
-    )
-    .expect("jit run");
-    jo
-}
-
-/// Run `parent` on the tree-walker over `host` and its `h` handles, its window reserving
-/// `2^reserved_log2` bytes.
-pub fn interp_on_reserved(
-    parent: &temen_ir::Module,
-    host: &mut Host,
-    h: [i32; 3],
-    reserved_log2: u8,
-) -> Result<Vec<Value>, Trap> {
-    let mut fuel = 50_000_000u64;
-    let args = [Value::I32(h[0]), Value::I32(h[1]), Value::I32(h[2])];
-    run_capture_reserved_with_host(parent, 0, &args, &mut fuel, &[], reserved_log2, host).0
 }
 
 /// #1956 — a detached child (`memory 16`) that reads a depth `d` from its payload. While `d > 0` it

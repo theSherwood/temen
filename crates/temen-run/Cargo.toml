@@ -66,18 +66,28 @@ temen-opt.workspace = true
 cap-std = "4"
 
 [dev-dependencies]
-# #1236: the Forth session freeze/thaw tests serialize the kernel's durable domain through the §12
-# codec. Test-only; temen-snapshot depends on temen-interp only, so no cycle.
-temen-snapshot = { workspace = true, features = ["interp"] }
+# #1236: the Forth session freeze/thaw tests decode the engine-neutral `temen-snapshot::runtime`
+# container (zero `temen-interp` dependency).
+temen-snapshot = { workspace = true }
 # W4 (NIM.md §3c): run a *real* temen-leng-compiled program as an isolated `domain_exec` child, not a
 # hand-written stand-in phase. Test-only, and temen-leng does not depend on temen-run, so no cycle.
 temen-leng = { path = "../temen-leng" }
 # #3020: `child_fiber_stacks.rs` reads the live control-stack count. Test-only.
 temen-fiber.workspace = true
-# Legacy integration tests (including ASan CI tests `held_domain`, `pool_after_teardown`,
-# `kernel_fiber_stacks`, and `held::tests`) still exercise `legacy-host` until Stage 3c-B4 retires
-# them. Dev-only so production builds and `--edges normal` stay completely free of `temen-interp`.
-temen-run = { path = ".", features = ["legacy-host"] }
+
+# Strictly-legacy-bridge tests (`JitSession`, `MprotectWindow`, `FutexWindow`) — gated behind
+# `legacy-host` until Stage 3c-B4b-3 retires those shims alongside `legacy-host`.
+[[test]]
+name = "forth_session"
+required-features = ["legacy-host"]
+
+[[test]]
+name = "mprotect_window"
+required-features = ["legacy-host"]
+
+[[test]]
+name = "futex_window"
+required-features = ["legacy-host"]
 
 [target.'cfg(unix)'.dependencies]
 # Real `map`/`unmap`/`protect` for the Memory capability (§3e): `mprotect` on the JIT window

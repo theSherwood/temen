@@ -5,23 +5,20 @@
 //! A parent that splits a node per child, to cap each child's fuel at its endowment (theSherwood/unir's
 //! binding does), would otherwise keep a handle per child it has ever spawned and fill its table.
 //!
-//! Every case runs on the tree-walk oracle, every bytecode driver ([`drivers::ALL`]) and the Cranelift
-//! JIT, and each must give the oracle's answer. The op is one arm of the shared dispatch.
+//! Every case runs on `temen-runtime` (`Engine::Bytecode` Cooperative & Parallel, and
+//! `Engine::Cranelift`).
 
-use std::sync::Arc;
-
-use temen_interp::{Host, MemLayout, Trap, Value};
 use temen_ir::errno::EBADF;
 use temen_ir::trap_code::OUT_OF_FUEL;
-use temen_ir::{Module, SpawnRec};
-use temen_jit::JitOutcome;
+use temen_ir::{handles, Module, SpawnRec};
+use temen_kernel::Limits;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, exit_values, run, GrantKind, InitialGrant, RunConfig,
+    RunMode,
+};
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
-
-use drivers::{agree_on_every_driver, Ran};
 
 /// Splits and closes past the table's 1,024 slots (#2365).
 const SPLITS: u64 = 1100;
@@ -117,47 +114,6 @@ block 2 () {{
     )
 }
 
-/// The root's powerbox: an `Instantiator` over its window, an unbounded `Budget` its nodes are split
-/// from, and the child image.
-fn setup(m: &Module) -> impl Fn() -> (Host, Vec<Value>) + '_ {
-    move || {
-        let mut h = Host::new();
-        let i = h.grant_instantiator();
-        let b = h.grant_budget(-1, -1, -1);
-        let c = h.grant_module(&temen_ir::child_image_at(m, 1).expect("child image"));
-        (h, [i, b, c].map(Value::I32).to_vec())
-    }
-}
-
-/// `m` on the Cranelift JIT, over the powerbox [`setup`] builds, on a thread of its own: a run that
-/// hangs fails here instead of stalling the suite.
-fn on_the_jit(m: &Module) -> Result<Vec<Value>, Trap> {
-    let m = Arc::new(m.clone());
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let (mut host, args) = setup(&m)();
-        let args: Vec<i64> = args
-            .iter()
-            .map(|v| match v {
-                Value::I32(x) => i64::from(*x),
-                other => panic!("unexpected arg {other:?}"),
-            })
-            .collect();
-        let window = MemLayout::image(vec![0u8; 1 << 16]);
-        let (jo, _) = temen_run::jit_cap_run(&m, 0, &args, &window, 0, 0, &mut host, None)
-            .expect("the JIT compiles it");
-        let _ = tx.send(jo);
-    });
-    match rx
-        .recv_timeout(std::time::Duration::from_secs(60))
-        .expect("the JIT run hung")
-    {
-        JitOutcome::Returned(v) => Ok(v.into_iter().map(Value::I64).collect()),
-        JitOutcome::Trapped(k) => Err(Trap::from_code(k as i64).expect("a trap code")),
-        other => panic!("the JIT run ended as {other:?}"),
-    }
-}
-
 /// **A closed `Budget` handle frees its slot, and its node still caps a child.** The root splits and
 /// closes [`SPLITS`] nodes, more than its table holds, and every split succeeds and every close
 /// answers 0. Then it spawns a child from a node with a small fuel ceiling and closes that node's
@@ -166,16 +122,69 @@ fn on_the_jit(m: &Module) -> Result<Vec<Value>, Trap> {
 #[test]
 fn a_closed_budget_frees_its_slot_and_its_node_still_caps_a_child() {
     let m = module(&src());
+    let child = temen_ir::child_image_at(&m, 1).expect("child image");
     let want = (EBADF + 100) * 1000 + OUT_OF_FUEL;
-    let want = Ran {
-        result: Ok(vec![Value::I64(want)]),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
+    let unbounded = Limits {
+        mem: u64::MAX,
+        fuel: u64::MAX,
+        tasks: u64::MAX,
+        lanes: u32::MAX,
     };
-    agree_on_every_driver("Budget.close", &m, &setup(&m), &want);
-    assert_eq!(
-        on_the_jit(&m),
-        want.result,
-        "Budget.close: the Cranelift JIT"
-    );
+
+    for (label, cranelift, mode) in [
+        ("bytecode-coop", false, RunMode::Cooperative),
+        ("bytecode-par", false, RunMode::Parallel),
+        ("cranelift", true, RunMode::Parallel),
+    ] {
+        let m_clone = m.clone();
+        let child_clone = child.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (root_eng, child_eng) = if cranelift {
+                (
+                    compile_cranelift(&m_clone).expect("compile root"),
+                    compile_cranelift(&child_clone).expect("compile child"),
+                )
+            } else {
+                (
+                    compile_bytecode(&m_clone).expect("compile root"),
+                    compile_bytecode(&child_clone).expect("compile child"),
+                )
+            };
+            let grants = vec![
+                InitialGrant {
+                    name: "instantiator".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::BudgetLimits(unbounded),
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(child_eng),
+                },
+            ];
+            let args = [
+                handles::pack(0, 1) as i32 as i64,
+                handles::pack(1, 1) as i32 as i64,
+                handles::pack(2, 1) as i32 as i64,
+            ];
+            let cfg = RunConfig {
+                mode,
+                initial_grants: grants,
+                ..RunConfig::default()
+            };
+            let out = run(root_eng, 0, &args, cfg);
+            let _ = tx.send(out.exit);
+        });
+        let exit = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("Budget.close on {label} hung"));
+        assert_eq!(
+            exit_values(&exit),
+            Some([want].as_slice()),
+            "Budget.close on {label}: {exit:?}"
+        );
+    }
 }

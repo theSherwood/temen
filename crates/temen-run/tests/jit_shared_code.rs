@@ -16,7 +16,6 @@
 
 use temen_run::{
     instantiate_with_imports, Backend, HostCap, Imports, JitCodeCache, Limits, Outcome, RunConfig,
-    SharedHostProc,
 };
 use temen_text::parse_module;
 
@@ -103,10 +102,9 @@ block 0 (v0: i64) {
 fn run_on(backend: Backend, cfg: &RunConfig) -> Outcome {
     let parent = parse_module(PARENT).expect("parse parent");
     let command = parse_module(COMMAND).expect("parse command");
-    let (posix, make) = temen_posix::cap(0, 0, Vec::new());
+    let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
     posix.register_executable_module("/bin/c", std::sync::Arc::new(command));
-    let slot = SharedHostProc::posix(&posix, make);
-    let cap = |op| HostCap::host_proc_shared(op, &slot);
+    let cap = |op| HostCap::posix_op(&posix, op);
     let imports = Imports::new()
         .provide("execve", cap(temen_posix::OP_EXECVE))
         .provide("exit", HostCap::exit())

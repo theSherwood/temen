@@ -1385,38 +1385,52 @@ fn temen_call_host(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -> i6
     }
 }
 
-/// [`temen_call_host`] through the real capability path (#2319): `temen_run::jit_cap_run` over a
-/// fresh [`dispatch_host`], whose host procedure's handle the kernel takes first (`lead`).
+/// [`temen_call_host`] through the real capability path (#2319): `temen_runtime::run` over a
+/// fresh host procedure grant (`x -> x+1`), whose handle the kernel takes first (`lead`).
 fn temen_call_dispatch(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -> i64 {
-    let (mut host, handle) = dispatch_host();
+    struct IncCap;
+    impl temen_runtime::CapHandler for IncCap {
+        fn call(
+            &self,
+            _domain: temen_runtime::temen_kernel::DomainId,
+            _ctx: temen_runtime::temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            args: &[i64],
+            _mem: Option<&dyn temen_runtime::GuestMem>,
+        ) -> temen_runtime::temen_kernel::CapOutcome {
+            temen_runtime::temen_kernel::CapOutcome::Ready(vec![args
+                .first()
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(1)])
+        }
+    }
+    let handle = dispatch_host_handle();
     assert_eq!(lead, [handle as i64], "a fresh host's first grant");
-    match temen_run::jit_cap_run(
-        m,
-        entry,
-        &[handle as i64, n],
-        &temen_interp::MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut host,
-        None,
-    ) {
-        Ok((JitOutcome::Returned(s), _)) => s[0],
-        Ok((other, _)) => panic!("temen jit (dispatch) produced {other:?}"),
-        Err(e) => panic!("temen jit (dispatch) errored {e:?}"),
+    let eng = temen_runtime::compile_cranelift(m).expect("temen jit (dispatch) compile");
+    let cfg = temen_runtime::RunConfig {
+        caps: std::sync::Arc::new(IncCap),
+        initial_grants: vec![temen_runtime::InitialGrant {
+            name: "inc".into(),
+            kind: temen_runtime::GrantKind::Host {
+                type_id: temen_ir::cap_id::HOST_PROC,
+                inner_handle: 0,
+            },
+        }],
+        ..temen_runtime::RunConfig::default()
+    };
+    let out = temen_runtime::run(eng, entry, &[handle as i64, n], cfg);
+    match temen_runtime::exit_values(&out.exit) {
+        Some(s) => s[0],
+        None => panic!("temen jit (dispatch) produced {:?}", out.exit),
     }
 }
 
-/// A host granted one host procedure, `x -> x+1` (`bench_thunk`'s op 0), and its handle.
-fn dispatch_host() -> (temen_interp::Host, i32) {
-    use temen_interp::{put_results, CapState, HostProcGrant, ProcHandler};
-    let mut host = temen_interp::Host::new();
-    let handle = host.grant_host_proc(HostProcGrant::new(
-        ProcHandler::Sync(Box::new(|_op, args, out, _mem, _minter| {
-            put_results(out, &[args.first().copied().unwrap_or(0).wrapping_add(1)])
-        })),
-        CapState::Stateless,
-    ));
-    (host, handle)
+/// First granted host-procedure handle in a fresh `temen-runtime` domain powerbox.
+const fn dispatch_host_handle() -> i32 {
+    temen_ir::handles::pack(0, 1)
 }
 
 /// What a kernel measures. `Compute` kernels run an import-less wasm module and the no-cap
@@ -1637,7 +1651,7 @@ block 3 (v17: i64) {
 "
         .into(),
         entry: 0,
-        lead_args: vec![dispatch_host().1 as i64],
+        lead_args: vec![dispatch_host_handle() as i64],
         wat32: hostcall_kernel().wat32,
         wat64: None,
         mode: Mode::Dispatch,

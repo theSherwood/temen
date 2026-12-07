@@ -8,8 +8,15 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::Arc;
 
-use temen_interp::{put_results, CapState, Host, HostProcGrant, ProcHandler, Value};
+use temen_ir::{cap_id, handles};
+use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, exit_values, run,
+    std_caps::{StdPowerbox, STD_HANDLE_CLOCK},
+    CapHandler, CapResult, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 struct Counting;
 
@@ -186,61 +193,104 @@ block 1 (v0: i64) {
     )
 }
 
-/// A host granted the loop's capability: the clock, or a host procedure answering `x + 1`.
-fn host(proc: bool) -> (Host, i32) {
-    let mut host = Host::new();
-    let handle = if proc {
-        host.grant_host_proc(HostProcGrant::new(
-            ProcHandler::Sync(Box::new(|_op, args, out, _mem, _minter| {
-                put_results(out, &[args.first().copied().unwrap_or(0).wrapping_add(1)])
-            })),
-            CapState::Stateless,
-        ))
-    } else {
-        host.grant_clock()
-    };
-    (host, handle)
+/// Zero-allocation host procedure answering `x + 1` via `CapResult::ReadyInline`.
+struct AddOneCap;
+
+impl CapHandler for AddOneCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        CapOutcome::Ready(vec![args.first().copied().unwrap_or(0).wrapping_add(1)])
+    }
+
+    fn call_ex(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapResult {
+        CapResult::ReadyInline(
+            [
+                args.first().copied().unwrap_or(0).wrapping_add(1),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            1,
+        )
+    }
 }
 
-/// The engines, each running module `m`'s loop `n` times over a fresh host.
+/// The engines, each running module `m`'s loop `n` times on `temen-runtime`.
 #[derive(Clone, Copy, Debug)]
 enum Engine {
     Jit,
     Bytecode,
-    TreeWalker,
 }
 
-const ENGINES: [Engine; 3] = [Engine::Jit, Engine::Bytecode, Engine::TreeWalker];
+const ENGINES: [Engine; 2] = [Engine::Jit, Engine::Bytecode];
 
 impl Engine {
     fn run(self, m: &temen_ir::Module, proc: bool) -> impl FnMut(i64) + '_ {
+        let compiled = match self {
+            Engine::Jit => compile_cranelift(m).expect("compile cranelift"),
+            Engine::Bytecode => compile_bytecode(m).expect("compile bytecode"),
+        };
         move |n| {
-            let (mut host, handle) = host(proc);
-            let mut fuel = u64::MAX;
-            let args = [Value::I32(handle), Value::I64(n)];
-            let ok = match self {
-                Engine::Jit => {
-                    let slots = [handle as i64, n];
-                    temen_run::jit_cap_run(
-                        m,
-                        0,
-                        &slots,
-                        &temen_interp::MemLayout::image(Vec::new()),
-                        0,
-                        0,
-                        &mut host,
-                        None,
-                    )
-                    .is_ok()
-                }
-                Engine::Bytecode => temen_run::bytecode_cap_run(m, 0, &args, &mut fuel, &mut host)
-                    .expect("the bytecode engine runs it, not the tree-walker")
-                    .is_ok(),
-                Engine::TreeWalker => {
-                    temen_interp::run_with_host(m, 0, &args, &mut fuel, &mut host).is_ok()
-                }
+            let (caps, grant): (Arc<dyn CapHandler>, InitialGrant) = if proc {
+                (
+                    Arc::new(AddOneCap),
+                    InitialGrant {
+                        name: "proc".into(),
+                        kind: GrantKind::Host {
+                            type_id: cap_id::HOST_PROC,
+                            inner_handle: 0,
+                        },
+                    },
+                )
+            } else {
+                (
+                    StdPowerbox::new(Vec::new()),
+                    InitialGrant {
+                        name: "clock".into(),
+                        kind: GrantKind::Host {
+                            type_id: cap_id::CLOCK,
+                            inner_handle: STD_HANDLE_CLOCK,
+                        },
+                    },
+                )
             };
-            assert!(ok, "{self:?} ran the loop to its end");
+            let handle = handles::pack(0, 1) as i32 as i64;
+            let cfg = RunConfig {
+                mode: match self {
+                    Engine::Jit => RunMode::Parallel,
+                    Engine::Bytecode => RunMode::Cooperative,
+                },
+                caps,
+                initial_grants: vec![grant],
+                ..RunConfig::default()
+            };
+            let out = run(compiled.clone(), 0, &[handle, n], cfg);
+            assert!(
+                exit_values(&out.exit).is_some(),
+                "{self:?} ran the loop to its end: {:?}",
+                out.exit
+            );
         }
     }
 }

@@ -13,9 +13,11 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
 use temen_ir::{Module, SpawnRec};
-use temen_jit::JitOutcome;
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 const PARENT_LOG2: u8 = 23;
 const CHILD_LOG2: u8 = 16;
@@ -103,56 +105,55 @@ fn parse(src: &str) -> Module {
     m
 }
 
-fn powerbox(child: &Module) -> (Host, [i32; 3]) {
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let module = host.grant_module(child);
-    let budget = host.grant_budget(-1, -1, -1);
-    (host, [inst, module, budget])
-}
-
-/// The tree-walk oracle's result, or its trap's name.
-fn oracle(parent: &Module, child: &Module) -> Result<i64, String> {
-    let (mut host, h) = powerbox(child);
-    let mut fuel = 10_000_000u64;
-    let init = vec![0u8; 1 << PARENT_LOG2];
-    let args = h.map(Value::I32);
-    match run_capture_reserved_with_host(parent, 0, &args, &mut fuel, &init, 0, &mut host).0 {
-        Ok(v) => match v.as_slice() {
-            [Value::I64(x)] => Ok(*x),
-            other => panic!("unexpected oracle result {other:?}"),
-        },
-        Err(t) => Err(format!("{t:?}")),
-    }
-}
-
-/// The JIT's result, or its trap's name.
-fn jit(parent: &Module, child: &Module) -> Result<i64, String> {
-    let (mut host, h) = powerbox(child);
-    let args = h.map(i64::from);
-    let (jo, _) = temen_run::jit_cap_run(
-        parent,
-        0,
-        &args,
-        &temen_interp::MemLayout::image(Vec::new()),
-        PARENT_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("the JIT compiles a parent that spawns and uses fibers");
-    match jo {
-        JitOutcome::Returned(v) => Ok(v[0]),
-        JitOutcome::Trapped(t) => Err(format!("{t:?}")),
-        o => panic!("jit ended abnormally: {o:?}"),
+fn run_engine(parent: &Module, child: &Module, jit: bool) -> Result<i64, String> {
+    let (eng, child_eng) = if jit {
+        (
+            compile_cranelift(parent).expect("compile jit"),
+            compile_cranelift(child).expect("compile child jit"),
+        )
+    } else {
+        (
+            compile_bytecode(parent).expect("compile bytecode"),
+            compile_bytecode(child).expect("compile child bytecode"),
+        )
+    };
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    fuel: u64::MAX,
+                    mem: u64::MAX,
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let h = |slot: u32| i64::from(temen_ir::handles::pack(slot, 1));
+    let out = run(eng, 0, &[h(0), h(1), h(2)], cfg);
+    match out.exit {
+        ContextExit::Returned(v) => Ok(v[0]),
+        ContextExit::Trapped(t) => Err(format!("{t:?}")),
+        o => panic!("ended abnormally: {o:?}"),
     }
 }
 
 fn parity(parent: &str, child: &str) -> Result<i64, String> {
     let (p, c) = (parse(parent), parse(child));
-    let want = oracle(&p, &c);
+    let want = run_engine(&p, &c, false);
     let before = temen_jit::module_compiles();
-    assert_eq!(jit(&p, &c), want, "the JIT matches the oracle");
+    assert_eq!(run_engine(&p, &c, true), want, "the JIT matches bytecode");
     assert!(
         temen_jit::module_compiles() >= before + 2,
         "the child was JIT-compiled"

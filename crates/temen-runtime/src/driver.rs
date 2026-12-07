@@ -1264,7 +1264,7 @@ impl DomainWorld {
         let mut kernel_mem = None;
         let mut initial_mem_bytes = 0u64;
         let mut va_pool_charge = 0u64;
-        let charge_child_va = runtime.has_domains();
+        let charge_child_va = runtime.has_domains() || held;
 
         match &engine {
             Engine::Bytecode(code) => {

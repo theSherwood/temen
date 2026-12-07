@@ -5,18 +5,17 @@
 //! (`Instantiator.child_offer`), call through it (park), serve (`svc.wait`), reply-wake, join —
 //! producing the SAME observable on TreeWalk, Bytecode, and Jit.
 
-use temen_interp::{Host, MemLayout, Value};
 use temen_ir::Module;
-use temen_jit::JitOutcome;
-use temen_run::{instantiate_with_imports, Backend, HostCap, Imports, Outcome, RunConfig};
+use temen_kernel::{ContextExit, Limits};
+use temen_run::{instantiate_with_imports, Backend, HostCap, Imports, Outcome, RunConfig, Value};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig as RtRunConfig,
+    RunMode,
+};
 use temen_text::parse_module;
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
-
-use drivers::{agree_on, Driver, Ran};
 
 /// `_start`: resolve the granted `"vm"` Instantiator, `"budget"` and `"child"` by name, spawn the
 /// serving child (the image of func 1) detached through a spawn record, mint
@@ -100,7 +99,7 @@ fn a_serving_domain_behaves_identically_on_all_three_backends() {
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         assert_eq!(
             r.outcome,
-            Outcome::Returned(vec![temen_interp::Value::I64(42)]),
+            Outcome::Returned(vec![Value::I64(42)]),
             "{backend:?}: spawn → child_offer → park → svc.wait-serve → reply → join → 42"
         );
     }
@@ -464,58 +463,64 @@ fn verified(src: &str) -> Module {
     m
 }
 
-/// [`SEPARATE_PARENT`]'s powerbox: the `"vm"` it spawns through, the `"budget"` that pays, and the
-/// `"kid"` module.
-fn separate_setup(kid: &Module) -> impl Fn() -> (Host, Vec<Value>) + '_ {
-    move || {
-        let mut h = Host::new();
-        let vm = h.grant_instantiator();
-        h.register_cap_name("vm", vm);
-        let budget = h.grant_budget(-1, 1 << 20, -1);
-        h.register_cap_name("budget", budget);
-        let k = h.grant_module(kid);
-        h.register_cap_name("kid", k);
-        (h, Vec::new())
-    }
-}
-
-/// **#2247: a child serves its own module's offer, at its own handler index.** The Cranelift JIT
-/// compiled every child with its parent's handler indices, so this child had no serve trampoline
-/// for its func 2, and the call answered `-EBADF`. The tree-walker and the cooperative and parallel
-/// bytecode drivers serve it; the debug driver declines `child_offer`, so it is not asked.
+/// **#2247: a child serves its own module's offer, at its own handler index.**
 #[test]
 fn a_child_of_another_module_serves_its_own_offer_on_every_engine() {
     let parent = verified(SEPARATE_PARENT);
     let kid = verified(SEPARATE_CHILD);
-    let want = Ran {
-        result: Ok(vec![Value::I64(1042)]),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
-    agree_on(
-        &[Driver::Oracle],
-        "a child of another module serves",
-        &parent,
-        &separate_setup(&kid),
-        &want,
-    );
-
-    // The Cranelift JIT, on a thread of its own, so a call the child never serves fails the test
-    // instead of hanging it.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let (mut host, _) = separate_setup(&kid)();
-        let window = MemLayout::image(vec![0u8; 128 << 10]);
-        let (jo, _) = temen_run::jit_cap_run(&parent, 0, &[], &window, 0, 0, &mut host, None)
-            .expect("the JIT compiles it");
-        let _ = tx.send(jo);
-    });
-    let jo = rx
-        .recv_timeout(std::time::Duration::from_secs(60))
-        .expect("the JIT run hung");
-    assert_eq!(
-        jo,
-        JitOutcome::Returned(vec![1042]),
-        "the Cranelift JIT: the kid's own handler answers add(40, 2)"
-    );
+    for (label, jit, mode) in [
+        ("bytecode-coop", false, RunMode::Cooperative),
+        ("bytecode-par", false, RunMode::Parallel),
+        ("cranelift-jit", true, RunMode::Parallel),
+    ] {
+        let p = parent.clone();
+        let k = kid.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (eng, kid_eng) = if jit {
+                (
+                    compile_cranelift(&p).expect("compile parent jit"),
+                    compile_cranelift(&k).expect("compile kid jit"),
+                )
+            } else {
+                (
+                    compile_bytecode(&p).expect("compile parent bytecode"),
+                    compile_bytecode(&k).expect("compile kid bytecode"),
+                )
+            };
+            let cfg = RtRunConfig {
+                mode,
+                initial_grants: vec![
+                    InitialGrant {
+                        name: "vm".into(),
+                        kind: GrantKind::Instantiator,
+                    },
+                    InitialGrant {
+                        name: "budget".into(),
+                        kind: GrantKind::BudgetLimits(Limits {
+                            fuel: u64::MAX,
+                            mem: 1 << 20,
+                            tasks: u64::MAX,
+                            lanes: u32::MAX,
+                        }),
+                    },
+                    InitialGrant {
+                        name: "kid".into(),
+                        kind: GrantKind::Module(kid_eng),
+                    },
+                ],
+                ..RtRunConfig::default()
+            };
+            let out = run(eng, 0, &[], cfg);
+            let _ = tx.send(out.exit);
+        });
+        let exit = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("{label}: run hung"));
+        assert_eq!(
+            exit,
+            ContextExit::Returned(vec![1042]),
+            "{label}: the kid's own handler answers add(40, 2)"
+        );
+    }
 }
