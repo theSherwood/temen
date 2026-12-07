@@ -9,9 +9,14 @@
 //! pins).
 #![allow(dead_code)] // each including binary uses a different subset
 
-use temen_interp::{run_capture_reserved_with_host, Host, Trap, Value};
-use temen_ir::Module;
-use temen_jit::{JitError, JitOutcome};
+use temen_interp::{Trap, Value};
+use temen_ir::{handles, Module};
+use temen_jit::{JitError, JitOutcome, TrapKind};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as rt_run, BuildError, GrantKind, InitialGrant,
+    RunConfig, RunMode,
+};
 
 /// The root's declared window, `log2`.
 pub const ROOT_LOG2: u8 = 16;
@@ -87,17 +92,6 @@ block 0 (vi: i32, vm: i32, vb: i32) {{
     m
 }
 
-/// The powerbox the root runs against, granted in one fixed order so every engine's host holds the
-/// same handles: an `Instantiator` over the root's window, `child` as a `Module`, and an unbounded
-/// `Budget`. Returns the host and the root's arguments.
-pub fn powerbox(child: &Module) -> (Host, [i32; 3]) {
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let module = host.grant_module(child);
-    let budget = host.grant_budget(-1, -1, -1);
-    (host, [inst, module, budget])
-}
-
 /// What the root reports: how its child ended (`Ok(value)`, or `Err(trap code)`) and the canary.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Report {
@@ -134,45 +128,139 @@ impl Report {
     }
 }
 
-/// Run [`root`] over `child` on the tree-walk oracle, `init` seeding the root's window, with `fuel`:
-/// the root's report (or its own trap) and its final window.
+fn capture_window(out: &temen_runtime::RunOutput, init: &[u8]) -> Vec<u8> {
+    let win_len = 1usize << ROOT_LOG2;
+    let mut buf = vec![0u8; win_len];
+    let n = init.len().min(win_len);
+    buf[..n].copy_from_slice(&init[..n]);
+    if let Some(mem) = out.memory.as_ref() {
+        let guard = temen_ir::POWERBOX_NULL_GUARD as usize;
+        let cap = (mem.window_size() as usize).min(win_len);
+        if cap > guard {
+            let _ = mem.read_bytes(guard as u64, &mut buf[guard..cap]);
+        }
+    }
+    buf
+}
+
+fn run_runtime(
+    root: &Module,
+    child: &Module,
+    init: &[u8],
+    fuel: Option<u64>,
+    mode: RunMode,
+    cranelift: bool,
+) -> Result<(ContextExit, Vec<u8>), BuildError> {
+    let (root_eng, child_eng) = if cranelift {
+        (compile_cranelift(root)?, compile_cranelift(child)?)
+    } else {
+        (compile_bytecode(root)?, compile_bytecode(child)?)
+    };
+    let init_mem = (!init.is_empty()).then(|| {
+        let mut buf = init.to_vec();
+        for seg in &root.data {
+            let start = seg.offset as usize;
+            let end = start + seg.bytes.len();
+            if end > buf.len() {
+                buf.resize(end, 0);
+            }
+            buf[start..end].copy_from_slice(&seg.bytes);
+        }
+        buf
+    });
+    let mut cfg = RunConfig {
+        mode,
+        init_mem,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: u64::MAX,
+                    fuel: u64::MAX,
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    if let Some(f) = fuel {
+        cfg.limits.fuel = f;
+    }
+    let args = [
+        i64::from(handles::pack(0, 1)),
+        i64::from(handles::pack(1, 1)),
+        i64::from(handles::pack(2, 1)),
+    ];
+    let out = rt_run(root_eng, 0, &args, cfg);
+    let mem = capture_window(&out, init);
+    Ok((out.exit, mem))
+}
+
+/// Run [`root`] over `child` on Cooperative Bytecode, Parallel Bytecode, and Cranelift.
+pub fn run_every_engine(child: &Module) -> Vec<(String, Report)> {
+    let root = root();
+    let lanes = [
+        ("BytecodeCoop", RunMode::Cooperative, false),
+        ("BytecodeParallel", RunMode::Parallel, false),
+        ("Cranelift", RunMode::Parallel, true),
+    ];
+    lanes
+        .into_iter()
+        .map(|(name, mode, cranelift)| {
+            let (exit, _) = run_runtime(&root, child, &[], Some(5_000_000), mode, cranelift)
+                .unwrap_or_else(|e| panic!("{name}: compile failed: {e}"));
+            match exit {
+                ContextExit::Returned(v) => (name.into(), Report::of(&v)),
+                other => panic!("{name}: the probe root did not return: {other:?}"),
+            }
+        })
+        .collect()
+}
+
+/// Run [`root`] over `child` on the cooperative bytecode engine, `init` seeding the root's window,
+/// with `fuel`: the root's report (or its own trap) and its final window.
 pub fn run_oracle(
     root: &Module,
     child: &Module,
     init: &[u8],
     fuel: u64,
 ) -> (Result<Report, Trap>, Vec<u8>) {
-    let (mut host, args) = powerbox(child);
-    let mut fuel = fuel;
-    let (r, mem) = run_capture_reserved_with_host(
-        root,
-        0,
-        &args.map(Value::I32),
-        &mut fuel,
-        init,
-        0,
-        &mut host,
-    );
-    (r.map(|v| Report::of_values(&v)), mem)
+    let (exit, mem) = run_runtime(root, child, init, Some(fuel), RunMode::Cooperative, false)
+        .expect("bytecode compiles probe");
+    let res = match exit {
+        ContextExit::Returned(v) => Ok(Report::of(&v)),
+        ContextExit::Exited(c) => Err(Trap::Exit(c)),
+        ContextExit::Trapped(t) => Err(Trap::from_code(t.code()).unwrap_or(Trap::CapFault)),
+    };
+    (res, mem)
 }
 
-/// [`run_oracle`] on the Cranelift JIT, through `temen_run::jit_cap_run`. The JIT arms no
-/// fuel here, so a child the oracle runs out of fuel may still finish on it.
+/// [`run_oracle`] on the Cranelift JIT via `temen_runtime`.
 pub fn run_jit(
     root: &Module,
     child: &Module,
     init: &[u8],
 ) -> Result<(JitOutcome, Vec<u8>), JitError> {
-    let (mut host, args) = powerbox(child);
-    let (jo, mem) = temen_run::jit_cap_run(
-        root,
-        0,
-        &args.map(i64::from),
-        &temen_interp::MemLayout::image(init.to_vec()),
-        0,
-        0,
-        &mut host,
-        None,
-    )?;
-    Ok((jo, mem.bytes().to_vec()))
+    let (exit, mem) =
+        run_runtime(root, child, init, None, RunMode::Parallel, true).map_err(|e| match e {
+            BuildError::Cranelift(k) => JitError::Backend(k.to_string()),
+            other => JitError::Backend(other.to_string()),
+        })?;
+    let jo = match exit {
+        ContextExit::Returned(v) => JitOutcome::Returned(v),
+        ContextExit::Exited(_) => JitOutcome::Trapped(TrapKind::Unreachable),
+        ContextExit::Trapped(t) => JitOutcome::Trapped(
+            TrapKind::from_code(t.code() as u32).unwrap_or(TrapKind::Unreachable),
+        ),
+    };
+    Ok((jo, mem))
 }

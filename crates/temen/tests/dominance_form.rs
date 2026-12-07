@@ -119,14 +119,49 @@ fn raise_and_localize_generated_programs() {
         // The raised program on the other engines: the bytecode engine bit-exact with the oracle
         // (fuel included: the same IR charges the same safepoints), the Cranelift JIT through the
         // shared differential and its escape oracle.
-        if let Some(bc) =
-            temen_run::bytecode_cap_run(&r, 0, &args, &mut fuel(), &mut temen_interp::Host::new())
         {
-            assert!(
-                same(&native, &bc),
-                "seed {seed}: bytecode {bc:?}, oracle {native:?}\n{}",
-                temen::text::print_module(&r)
-            );
+            let mut cfg = temen_runtime::RunConfig::default();
+            cfg.limits.fuel = fuel();
+            let raw_args: Vec<i64> = args
+                .iter()
+                .map(|v| match v {
+                    Value::I32(x) => i64::from(*x),
+                    Value::I64(x) => *x,
+                    Value::F32(x) => i64::from(x.to_bits()),
+                    Value::F64(x) => x.to_bits() as i64,
+                    Value::Ref(x) => *x as i64,
+                    Value::V128(_) => 0,
+                })
+                .collect();
+            if !args.iter().any(|v| matches!(v, Value::V128(_)))
+                && !r.funcs[0]
+                    .results
+                    .iter()
+                    .any(|t| matches!(t, temen::ir::ValType::V128))
+            {
+                let out = temen_runtime::run_module(&r, 0, &raw_args, cfg).expect("bytecode");
+                let bc_ok = match (&native, &out.exit) {
+                    (Ok(ev), temen_kernel::ContextExit::Returned(got)) => {
+                        ev.len() == got.len()
+                            && ev.iter().zip(got).all(|(a, &b)| match a {
+                                Value::I32(x) => *x == b as i32,
+                                Value::I64(x) => *x == b,
+                                Value::F32(x) => x.to_bits() == b as u32,
+                                Value::F64(x) => x.to_bits() == b as u64,
+                                Value::Ref(x) => *x == b as u64,
+                                Value::V128(_) => false,
+                            })
+                    }
+                    (Err(et), temen_kernel::ContextExit::Trapped(gt)) => et.code() == gt.code(),
+                    _ => false,
+                };
+                assert!(
+                    bc_ok,
+                    "seed {seed}: bytecode {:?}, oracle {native:?}\n{}",
+                    out.exit,
+                    temen::text::print_module(&r)
+                );
+            }
         }
         if seed % 4 == 0 {
             run_differential(&r, &args);
@@ -181,9 +216,16 @@ block 3 in 0 (r: i64, y3 = 0.y) {
             want,
             "tree-walker, localized"
         );
-        let bc =
-            temen_run::bytecode_cap_run(&m, 0, &args, &mut 1_000, &mut temen_interp::Host::new());
-        assert_eq!(bc, Some(want), "bytecode");
+        let mut cfg = temen_runtime::RunConfig::default();
+        cfg.limits.fuel = 1_000;
+        let bc = temen_runtime::run_module(&m, 0, &[5, i64::from(c)], cfg)
+            .expect("bytecode")
+            .exit;
+        assert_eq!(
+            bc,
+            temen_kernel::ContextExit::Returned(vec![sum]),
+            "bytecode"
+        );
         match temen_jit::compile_and_run(&m, 0, &[5, c as i64]) {
             Ok(temen_jit::JitOutcome::Returned(r)) => assert_eq!(r, [sum], "Cranelift JIT"),
             other => panic!("Cranelift JIT: {other:?}"),
@@ -401,14 +443,16 @@ block 5 in 2 () {
     );
     assert_eq!(run(&m, 0, &args, &mut 1_000), want, "tree-walker");
     for (what, module) in [("localized", &l), ("raised", &m)] {
-        let bc = temen_run::bytecode_cap_run(
-            module,
-            0,
-            &args,
-            &mut 1_000,
-            &mut temen_interp::Host::new(),
+        let mut cfg = temen_runtime::RunConfig::default();
+        cfg.limits.fuel = 1_000;
+        let bc = temen_runtime::run_module(module, 0, &[10], cfg)
+            .expect("bytecode")
+            .exit;
+        assert_eq!(
+            bc,
+            temen_kernel::ContextExit::Returned(vec![10]),
+            "bytecode, {what}"
         );
-        assert_eq!(bc, Some(want.clone()), "bytecode, {what}");
         match temen_jit::compile_and_run(module, 0, &[10]) {
             Ok(temen_jit::JitOutcome::Returned(r)) => assert_eq!(r, [10], "Cranelift JIT, {what}"),
             // The JIT runs `setjmp` on unix only (temen-jit's `setjmp_rt`). Elsewhere it declines,

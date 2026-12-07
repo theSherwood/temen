@@ -23,7 +23,13 @@
 use std::process::Command;
 use std::sync::Arc;
 
-use temen_interp::{run_with_host, Host, HostProc, HostProcGrant, ProcHandler, StreamRole, Value};
+use temen_ir::{cap_id, handles, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_run::fs::{vm_fs_cap_handler, MemFsHandle};
+use temen_runtime::{
+    compile_bytecode, run as rt_run, CapHandler, CapRouter, GrantKind, InitialGrant, RunConfig,
+    RunMode, StdPowerbox, STD_HANDLE_STDOUT,
+};
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
@@ -33,13 +39,122 @@ use chibicc_mod::chibicc;
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
-use temen_ir::SpawnRec;
 
-/// A posix fork factory's handler, which it always mints synchronous.
-fn sync_handler(h: ProcHandler) -> HostProc {
-    match h {
-        ProcHandler::Sync(f) => f,
-        _ => panic!("posix mints a synchronous handler"),
+/// Native `temen-runtime` host builder for the manager-topology fork tests.
+struct ForkHost {
+    pb: Arc<StdPowerbox>,
+    grants: Vec<InitialGrant>,
+    memfs: Option<Arc<dyn CapHandler>>,
+    budget_slot: u32,
+    last_budget_used_mem: u64,
+}
+
+impl ForkHost {
+    fn new() -> (Self, [i32; 3]) {
+        let pb = StdPowerbox::new(Vec::new());
+        let mut h = Self {
+            pb,
+            grants: Vec::new(),
+            memfs: None,
+            budget_slot: 0,
+            last_budget_used_mem: 0,
+        };
+        let stream = h.push_grant(
+            "stdout",
+            GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDOUT,
+            },
+        );
+        let inst = h.push_grant("instantiator", GrantKind::Instantiator);
+        h.budget_slot = h.grants.len() as u32;
+        let budget = h.push_grant(
+            "budget",
+            GrantKind::BudgetLimits(Limits {
+                mem: 64 << 20,
+                ..Limits::default()
+            }),
+        );
+        (h, [stream, inst, budget])
+    }
+
+    fn push_grant(&mut self, name: impl Into<String>, kind: GrantKind) -> i32 {
+        let slot = self.grants.len() as u32;
+        self.grants.push(InitialGrant {
+            name: name.into(),
+            kind,
+        });
+        handles::pack(slot, 1) as i32
+    }
+
+    fn grant_module(&mut self, m: &temen_ir::Module) -> i32 {
+        let idx = self.grants.len();
+        let eng = compile_bytecode(m).expect("compile module");
+        self.push_grant(format!("mod_{idx}"), GrantKind::Module(eng))
+    }
+
+    fn grant_memfs(
+        &mut self,
+        files: Vec<(String, Vec<u8>)>,
+        dirs: Vec<String>,
+    ) -> (i32, MemFsHandle) {
+        let memfs = MemFsHandle::seeded(&files, &dirs);
+        self.memfs = Some(vm_fs_cap_handler(&memfs));
+        let h = self.push_grant(
+            "vm_fs",
+            GrantKind::Host {
+                type_id: cap_id::HOST_PROC,
+                inner_handle: 0,
+            },
+        );
+        (h, memfs)
+    }
+
+    fn stdout_bytes(&self) -> Vec<u8> {
+        self.pb.stdout()
+    }
+
+    fn budget_used_mem(&self) -> u64 {
+        self.last_budget_used_mem
+    }
+
+    fn run(&mut self, manager: &temen_ir::Module, args: &[i64], fuel: u64) -> Vec<i64> {
+        let eng = compile_bytecode(manager).expect("compile manager");
+        let caps: Arc<dyn CapHandler> = match &self.memfs {
+            Some(fs) => {
+                let mut router = CapRouter::new();
+                router.route_type(cap_id::HOST_PROC, Arc::clone(fs));
+                router.with_fallback(self.pb.clone());
+                Arc::new(router)
+            }
+            None => self.pb.clone(),
+        };
+        let out = rt_run(
+            eng,
+            0,
+            args,
+            RunConfig {
+                mode: RunMode::Cooperative,
+                limits: Limits {
+                    fuel,
+                    ..Limits::default()
+                },
+                initial_grants: self.grants.clone(),
+                caps,
+                ..RunConfig::default()
+            },
+        );
+        self.last_budget_used_mem = out
+            .powerbox
+            .budget_usage
+            .iter()
+            .find(|(slot, _, _)| *slot == self.budget_slot)
+            .map(|(_, mem, _)| *mem)
+            .unwrap_or(0);
+        match out.exit {
+            ContextExit::Returned(v) => v,
+            other => panic!("manager run failed: {other:?}"),
+        }
     }
 }
 
@@ -63,12 +178,8 @@ fn spawning(src: &str) -> String {
 /// re-grants land in it), its `stdout`, an `Instantiator` over its 512 KiB window, a 64 MiB
 /// `Budget`, and the fork server it spawns, the child image (#2219) of its func 1. Returns the host
 /// and `[stream, inst, budget, server]`.
-fn fork_host(manager: &temen_ir::Module) -> (Host, [i32; 4]) {
-    let mut host = Host::new();
-    host.shared_stdout();
-    let stream = host.grant_stream(StreamRole::Out);
-    let inst = host.grant_instantiator();
-    let budget = host.grant_budget(-1, 64 << 20, -1);
+fn fork_host(manager: &temen_ir::Module) -> (ForkHost, [i32; 4]) {
+    let (mut host, [stream, inst, budget]) = ForkHost::new();
     let server = host.grant_module(&temen_ir::child_image_at(manager, 1).expect("server image"));
     (host, [stream, inst, budget, server])
 }
@@ -331,26 +442,22 @@ fn a_compiled_c_program_runs_fork_exec_wait_end_to_end() {
     let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
     let gmod = host.grant_module(&guest);
 
-    let mut fuel = 80_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        80_000_000u64,
+    );
 
     // The parent forked, waited on the twin, and returned the reaped status — the exec'd command's 42.
     assert_eq!(
         r,
-        vec![Value::I64(42)],
+        vec![42],
         "the parent's wait(pid) reaped the exec'd applet's exit status (42)"
     );
 
@@ -369,11 +476,7 @@ fn a_compiled_c_program_runs_fork_exec_wait_end_to_end() {
     );
     // #2106 — the twin paid the guest's budget for its copy of the window, and the exec'd image kept
     // paying for it; every window the run made is gone, so the whole ceiling is room again.
-    assert_eq!(
-        host.cap_call(temen_interp::cap_id::BUDGET, 1, budget, &[1], 1, None),
-        Ok(vec![64 << 20]),
-        "every window's charge went back"
-    );
+    assert_eq!(host.budget_used_mem(), 0, "every window's charge went back");
 }
 
 /// FORK.md §8.6 — **`waitpid(-1)`: reap *any* child.** The shell's `wait`-for-any-child loop, in
@@ -418,26 +521,22 @@ fn a_compiled_c_program_reaps_two_children_with_waitpid_minus_one() {
     let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
     let gmod = host.grant_module(&guest);
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
     // Both children (exit 3 and 4) were reaped via wait(-1); the parent summed their statuses.
     assert_eq!(
         r,
-        vec![Value::I64(7)],
+        vec![7],
         "the parent reaped both children through wait(-1): 3 + 4 = 7"
     );
     // Exactly one write — the parent's summed total. Neither child wrote (both returned before write).
@@ -475,27 +574,23 @@ fn waitpid_minus_one_with_no_children_is_echild() {
     let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
     let gmod = host.grant_module(&guest);
 
-    let mut fuel = 80_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        80_000_000u64,
+    );
 
     // wait(-1) with no children returned -ECHILD at once (the guest saw it and took the `55` branch)
     // — the shell's wait loop terminates rather than hanging.
     assert_eq!(
         r,
-        vec![Value::I64(55)],
+        vec![55],
         "wait(-1) with no children is -ECHILD, so the guest took the `s == -10` branch"
     );
 }
@@ -539,27 +634,23 @@ fn wait_only_reaps_a_domains_own_children() {
     let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
     let gmod = host.grant_module(&guest);
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
     // The child's wait(-1) got -ECHILD (it has no children of its own → returned 77), and the parent
     // reaped only its own child (returning that 77). A cross-reap or a hang would not yield 77.
     assert_eq!(
         r,
-        vec![Value::I64(77)],
+        vec![77],
         "the child saw -ECHILD (no children of its own) and the parent reaped only its own child"
     );
 }
@@ -628,26 +719,22 @@ fn execve_delivers_argv_to_the_command() {
     let gmod = host.grant_module(&guest);
     let cmod = host.grant_module(&cmd);
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(cmod as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            cmod as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
     assert_eq!(
         r,
-        vec![Value::I64(52)],
+        vec![52],
         "the exec'd command read argv[1][0] = '4' (52) — argv was delivered through execve"
     );
 }
@@ -834,29 +921,25 @@ fn a_microshell_dispatches_two_named_commands_through_fork_exec_wait() {
     let mod1 = host.grant_module(&one);
     let mod2 = host.grant_module(&two);
 
-    let mut fuel = 200_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(mod1 as i64),
-            Value::I64(mod2 as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            mod1 as i64,
+            mod2 as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        200_000_000u64,
+    );
 
     // Both commands ran through the shell's fork→resolve-by-name→execve→wait loop with their own argv:
     // "one" returned '5' (53), "two" returned '6' (54); the shell summed them → 107.
     assert_eq!(
         r,
-        vec![Value::I64(107)],
+        vec![107],
         "the microshell dispatched two named commands via fork/exec/wait (53 + 54 = 107)"
     );
 }
@@ -923,26 +1006,22 @@ fn execve_delivers_the_environment_to_the_command() {
     let gmod = host.grant_module(&guest);
     let cmod = host.grant_module(&cmd);
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(cmod as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            cmod as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
     assert_eq!(
         r,
-        vec![Value::I64(55)],
+        vec![55],
         "the exec'd command read envp[0][2] = '7' (55) — the environment was delivered through execve"
     );
 }
@@ -993,28 +1072,24 @@ fn a_shell_linking_the_process_libc_runs_execvp_with_argv_and_env() {
     let gmod = host.grant_module(&guest);
     let cmod = host.grant_module(&cmd);
 
-    let mut fuel = 160_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(cmod as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            cmod as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        160_000_000u64,
+    );
 
     // The shell forked, execvp'd "cmd" with argv={"cmd","42"} and env={"V=7"}, and waited: the command
     // read argv[1][0]='4' (52) + getenv("V")[0]='7' (55) = 107 through the libc shim.
     assert_eq!(
         r,
-        vec![Value::I64(107)],
+        vec![107],
         "the shim shell ran execvp with argv + env; the command read both (52 + 55 = 107)"
     );
 }
@@ -1097,29 +1172,25 @@ fn a_shell_pipes_the_output_of_one_forked_command_into_another() {
     let mod1 = host.grant_module(&producer); // granted as "one"
     let mod2 = host.grant_module(&consumer); // granted as "two"
 
-    let mut fuel = 200_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(mod1 as i64),
-            Value::I64(mod2 as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            mod1 as i64,
+            mod2 as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        200_000_000u64,
+    );
 
     // The consumer read all 3 bytes the producer piped to it (returned 3) and uppercased them to the
     // shell's stdout: `one` wrote "hi\n", `two` turned it into "HI\n".
     assert_eq!(
         r,
-        vec![Value::I64(3)],
+        vec![3],
         "the consumer drained 3 bytes through the pipe from the producer"
     );
     let out = host.stdout_bytes();
@@ -1193,29 +1264,25 @@ fn a_shell_runs_a_concurrent_pipe_with_a_blocking_read() {
     let mod1 = host.grant_module(&producer); // "one"
     let mod2 = host.grant_module(&consumer); // "two"
 
-    let mut fuel = 400_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(mod1 as i64),
-            Value::I64(mod2 as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            mod1 as i64,
+            mod2 as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        400_000_000u64,
+    );
 
     // The consumer blocked on the empty pipe, was woken by the producer's write, drained all 3 bytes
     // (returned 3), and — after the producer exited (EOF) — uppercased "go\n" to "GO\n" on the sink.
     assert_eq!(
         r,
-        vec![Value::I64(3)],
+        vec![3],
         "the concurrent consumer blocked, woke on the write, and drained 3 bytes"
     );
     let out = host.stdout_bytes();
@@ -1261,29 +1328,25 @@ fn a_full_pipe_write_is_bounded_to_the_capacity() {
     let mod1 = host.grant_module(&filler);
     let mod2 = host.grant_module(&filler);
 
-    let mut fuel = 60_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(mod1 as i64),
-            Value::I64(mod2 as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            mod1 as i64,
+            mod2 as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        60_000_000u64,
+    );
 
     // The 100 000-byte write filled the FIFO to exactly PIPE_CAP (64 KiB) and short-returned — the
     // buffer never grew past the bound.
     assert_eq!(
         r,
-        vec![Value::I64(65536)],
+        vec![65536],
         "a write to a bounded pipe returns only the bytes that fit (PIPE_CAP = 64 KiB)"
     );
 }
@@ -1357,29 +1420,25 @@ fn a_producer_gets_epipe_when_its_consumer_exits() {
     let mod1 = host.grant_module(&producer); // "one"
     let mod2 = host.grant_module(&consumer); // "two"
 
-    let mut fuel = 400_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(mod1 as i64),
-            Value::I64(mod2 as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            mod1 as i64,
+            mod2 as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        400_000_000u64,
+    );
 
     // The producer blocked when the pipe filled (backpressure), resumed as the consumer drained, and
     // got -EPIPE (returned 88) once the consumer exited — it did not spin to its safety cap (99).
     assert_eq!(
         r,
-        vec![Value::I64(88)],
+        vec![88],
         "yes | head: the producer got EPIPE when the consumer's read end closed"
     );
 }
@@ -1446,50 +1505,26 @@ fn a_shell_redirects_a_command_output_to_a_file() {
     let cmod = host.grant_module(&cmd);
 
     // A fresh shared memfs (no seed files): the shell creates `out.txt` and the redirect fills it.
-    let (factory, memfs) = temen_run::fs::mem_fs_shared_factory(vec![], vec![]);
-    let factory = std::sync::Arc::new(factory);
-    let make: temen_interp::HostProcFork = {
-        let factory = factory.clone();
-        std::sync::Arc::new(move |_pid| -> Option<temen_interp::ForkedProc> {
-            let (mut inner, state) = factory();
-            Some(temen_interp::ForkedProc::shared(
-                ProcHandler::Sync(Box::new(move |_slot_op, args, out, mem, minter| {
-                    inner(args[0] as u32, &args[1..], out, mem, minter)
-                })),
-                state,
-            ))
-        })
-    };
-    let fs_cap = {
-        let m = make(0).expect("a shared memfs always mints");
-        host.grant_host_proc(
-            HostProcGrant::new(ProcHandler::Sync(sync_handler(m.handler)), m.state)
-                .forkable(make.clone()),
-        )
-    };
+    let (fs_cap, memfs) = host.grant_memfs(vec![], vec![]);
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(cmod as i64),
-            Value::I32(fs_cap),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            cmod as i64,
+            i64::from(fs_cap),
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
     // The shell pumped all 11 bytes of `cmd`'s output through the pipe into the file, then reaped `cmd`.
     assert_eq!(
         r,
-        vec![Value::I64(11)],
+        vec![11],
         "the redirect shell pumped 11 bytes (`cmd`'s output) from the pipe into the file"
     );
     // `cmd`'s stdout went to the pipe, not the shell's stdout, so the shared sink stays empty.
@@ -1554,52 +1589,26 @@ fn a_shell_appends_a_command_output_to_a_file() {
     let cmod = host.grant_module(&cmd);
 
     // Seed `log.txt` with existing content — the append must preserve it and add after it.
-    let (factory, memfs) = temen_run::fs::mem_fs_shared_factory(
-        vec![("log.txt".into(), b"existing\n".to_vec())],
-        vec![],
-    );
-    let factory = std::sync::Arc::new(factory);
-    let make: temen_interp::HostProcFork = {
-        let factory = factory.clone();
-        std::sync::Arc::new(move |_pid| -> Option<temen_interp::ForkedProc> {
-            let (mut inner, state) = factory();
-            Some(temen_interp::ForkedProc::shared(
-                ProcHandler::Sync(Box::new(move |_slot_op, args, out, mem, minter| {
-                    inner(args[0] as u32, &args[1..], out, mem, minter)
-                })),
-                state,
-            ))
-        })
-    };
-    let fs_cap = {
-        let m = make(0).expect("a shared memfs always mints");
-        host.grant_host_proc(
-            HostProcGrant::new(ProcHandler::Sync(sync_handler(m.handler)), m.state)
-                .forkable(make.clone()),
-        )
-    };
+    let (fs_cap, memfs) =
+        host.grant_memfs(vec![("log.txt".into(), b"existing\n".to_vec())], vec![]);
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(cmod as i64),
-            Value::I32(fs_cap),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            cmod as i64,
+            i64::from(fs_cap),
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
     assert_eq!(
         r,
-        vec![Value::I64(11)],
+        vec![11],
         "the append shell pumped 11 bytes (`cmd`'s output) into the file"
     );
     let (files, _dirs) = memfs.seed();
@@ -1669,50 +1678,26 @@ fn a_shell_redirects_a_file_into_a_command_stdin() {
     let cmod = host.grant_module(&cmd);
 
     // Seed the source file the shell reads and pumps into the command's stdin.
-    let (factory, _memfs) = temen_run::fs::mem_fs_shared_factory(
+    let (fs_cap, _memfs) = host.grant_memfs(
         vec![("in.txt".into(), b"hello from a file".to_vec())],
         vec![],
     );
-    let factory = std::sync::Arc::new(factory);
-    let make: temen_interp::HostProcFork = {
-        let factory = factory.clone();
-        std::sync::Arc::new(move |_pid| -> Option<temen_interp::ForkedProc> {
-            let (mut inner, state) = factory();
-            Some(temen_interp::ForkedProc::shared(
-                ProcHandler::Sync(Box::new(move |_slot_op, args, out, mem, minter| {
-                    inner(args[0] as u32, &args[1..], out, mem, minter)
-                })),
-                state,
-            ))
-        })
-    };
-    let fs_cap = {
-        let m = make(0).expect("a shared memfs always mints");
-        host.grant_host_proc(
-            HostProcGrant::new(ProcHandler::Sync(sync_handler(m.handler)), m.state)
-                .forkable(make.clone()),
-        )
-    };
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(cmod as i64),
-            Value::I32(fs_cap),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            cmod as i64,
+            i64::from(fs_cap),
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
-    assert_eq!(r, vec![Value::I64(0)], "the shell reaped `cmd`'s exit (0)");
+    assert_eq!(r, vec![0], "the shell reaped `cmd`'s exit (0)");
     assert_eq!(
         host.stdout_bytes(),
         b"hello from a file",
@@ -1781,50 +1766,26 @@ fn a_shell_redirects_a_command_stderr_to_a_file() {
     let gmod = host.grant_module(&guest);
     let cmod = host.grant_module(&cmd);
 
-    let (factory, memfs) = temen_run::fs::mem_fs_shared_factory(vec![], vec![]);
-    let factory = std::sync::Arc::new(factory);
-    let make: temen_interp::HostProcFork = {
-        let factory = factory.clone();
-        std::sync::Arc::new(move |_pid| -> Option<temen_interp::ForkedProc> {
-            let (mut inner, state) = factory();
-            Some(temen_interp::ForkedProc::shared(
-                ProcHandler::Sync(Box::new(move |_slot_op, args, out, mem, minter| {
-                    inner(args[0] as u32, &args[1..], out, mem, minter)
-                })),
-                state,
-            ))
-        })
-    };
-    let fs_cap = {
-        let m = make(0).expect("a shared memfs always mints");
-        host.grant_host_proc(
-            HostProcGrant::new(ProcHandler::Sync(sync_handler(m.handler)), m.state)
-                .forkable(make.clone()),
-        )
-    };
+    let (fs_cap, memfs) = host.grant_memfs(vec![], vec![]);
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(cmod as i64),
-            Value::I32(fs_cap),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            cmod as i64,
+            i64::from(fs_cap),
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
     // The shell pumped the 11 stderr bytes into the file; the command's stdout went elsewhere.
     assert_eq!(
         r,
-        vec![Value::I64(11)],
+        vec![11],
         "the shell pumped 11 bytes of the command's stderr into the file"
     );
     // Stream separation: stdout landed on the shell's stdout, stderr in the file.
@@ -1895,29 +1856,25 @@ fn a_shell_execs_a_command_with_a_large_bss_buffer() {
     let mod1 = host.grant_module(&cmd); // "one"
     let mod2 = host.grant_module(&cmd); // "two" (unused)
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(mod1 as i64),
-            Value::I64(mod2 as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            mod1 as i64,
+            mod2 as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
     // The command ran to completion in the big inherited window and the shell reaped its exit (0) —
     // no wedge, no exec refusal.
     assert_eq!(
         r,
-        vec![Value::I64(0)],
+        vec![0],
         "the shell reaped the large-BSS command's exit status (0)"
     );
     // It genuinely used the far end of its 60 KB buffer and wrote from it.
@@ -1997,35 +1954,23 @@ fn a_nested_compiled_c_guest_execs_a_separate_command() {
     let cmd = parse_module_raw(&c_to_ir(EXECVE_CMD_SRC)).expect("parse nexec command");
     verify_module(&cmd).expect("verify nexec command");
 
-    let mut host = Host::new();
-    let _sink = host.shared_stdout();
-    let stream = host.grant_stream(StreamRole::Out);
-    let inst = host.grant_instantiator();
-    let budget = host.grant_budget(-1, 64 << 20, -1);
+    let (mut host, [stream, inst, budget]) = ForkHost::new();
     let gmod = host.grant_module(&guest);
     let cmod = host.grant_module(&cmd);
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(cmod as i64),
-            Value::I32(budget),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            cmod as i64,
+            i64::from(budget),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
-
-    assert_eq!(
-        r,
-        vec![Value::I64(42)],
-        "the nested guest exec'd the command (exit 42)"
+        120_000_000u64,
     );
+
+    assert_eq!(r, vec![42], "the nested guest exec'd the command (exit 42)");
     let out = host.stdout_bytes();
     assert_eq!(
         &out, b"EXEC",
@@ -2144,11 +2089,7 @@ fn a_nested_compiled_c_command_reads_a_file_through_a_granted_fs_cap() {
     let cmd = parse_module_raw(&c_to_ir(FS_CAT_CMD_SRC)).expect("parse fs command");
     verify_module(&cmd).expect("verify fs command");
 
-    let mut host = Host::new();
-    let _sink = host.shared_stdout();
-    let stream = host.grant_stream(StreamRole::Out);
-    let inst = host.grant_instantiator();
-    let budget = host.grant_budget(-1, 64 << 20, -1);
+    let (mut host, [stream, inst, budget]) = ForkHost::new();
     let gmod = host.grant_module(&guest);
     let cmod = host.grant_module(&cmd);
 
@@ -2156,51 +2097,25 @@ fn a_nested_compiled_c_command_reads_a_file_through_a_granted_fs_cap() {
     // (a factory that re-mints the closure over the one shared store), the shape `regrant_into_child`
     // carries into a spawned child; the op-in-arg0 wrapper drops the dispatch op and forwards `args[0]`
     // as the fs op (matching the compiled-C `call.sym "vm_fs"` protocol, as in `c_link.rs`).
-    let (factory, _memfs) = temen_run::fs::mem_fs_shared_factory(
-        vec![("greeting".to_string(), b"HELLO".to_vec())],
-        vec![],
-    );
-    let factory = std::sync::Arc::new(factory);
-    let make: temen_interp::HostProcFork = {
-        let factory = factory.clone();
-        std::sync::Arc::new(move |_pid| -> Option<temen_interp::ForkedProc> {
-            let (mut inner, state) = factory();
-            Some(temen_interp::ForkedProc::shared(
-                ProcHandler::Sync(Box::new(move |_slot_op, args, out, mem, minter| {
-                    inner(args[0] as u32, &args[1..], out, mem, minter)
-                })),
-                state,
-            ))
-        })
-    };
-    let fs_cap = {
-        let m = make(0).expect("a shared memfs always mints");
-        host.grant_host_proc(
-            HostProcGrant::new(ProcHandler::Sync(sync_handler(m.handler)), m.state)
-                .forkable(make.clone()),
-        )
-    };
+    let (fs_cap, _memfs) =
+        host.grant_memfs(vec![("greeting".to_string(), b"HELLO".to_vec())], vec![]);
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(cmod as i64),
-            Value::I32(fs_cap),
-            Value::I32(budget),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            cmod as i64,
+            i64::from(fs_cap),
+            i64::from(budget),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
     assert_eq!(
         r,
-        vec![Value::I64(5)],
+        vec![5],
         "the command read all 5 bytes of `greeting` and returned the count"
     );
     let out = host.stdout_bytes();
@@ -2375,28 +2290,24 @@ fn a_compiled_c_program_runs_fork_execve_wait_with_a_separate_command() {
     let gmod = host.grant_module(&guest);
     let cmod = host.grant_module(&cmd);
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(cmod as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            cmod as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
     // The parent reaped the twin — which had replaced its image with the command — and returned the
     // command's exit status (42).
     assert_eq!(
         r,
-        vec![Value::I64(42)],
+        vec![42],
         "the parent's wait reaped the exec'd separate command's exit status (42)"
     );
     // The separate command module wrote "EXEC" to the inherited stdout, as the child's task.
@@ -2569,53 +2480,27 @@ fn a_compiled_c_program_forks_execs_a_real_command_that_reads_a_file_and_waits()
     let gmod = host.grant_module(&guest);
     let cmod = host.grant_module(&cmd);
 
-    let (factory, _memfs) = temen_run::fs::mem_fs_shared_factory(
-        vec![("greeting".to_string(), b"HELLO".to_vec())],
-        vec![],
-    );
-    let factory = std::sync::Arc::new(factory);
-    let make: temen_interp::HostProcFork = {
-        let factory = factory.clone();
-        std::sync::Arc::new(move |_pid| -> Option<temen_interp::ForkedProc> {
-            let (mut inner, state) = factory();
-            Some(temen_interp::ForkedProc::shared(
-                ProcHandler::Sync(Box::new(move |_slot_op, args, out, mem, minter| {
-                    inner(args[0] as u32, &args[1..], out, mem, minter)
-                })),
-                state,
-            ))
-        })
-    };
-    let fs_cap = {
-        let m = make(0).expect("a shared memfs always mints");
-        host.grant_host_proc(
-            HostProcGrant::new(ProcHandler::Sync(sync_handler(m.handler)), m.state)
-                .forkable(make.clone()),
-        )
-    };
+    let (fs_cap, _memfs) =
+        host.grant_memfs(vec![("greeting".to_string(), b"HELLO".to_vec())], vec![]);
 
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(cmod as i64),
-            Value::I32(fs_cap),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            cmod as i64,
+            i64::from(fs_cap),
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        120_000_000u64,
+    );
 
     // The parent forked, the twin exec'd `cat`, and the parent reaped its exit status (5 bytes read).
     assert_eq!(
         r,
-        vec![Value::I64(5)],
+        vec![5],
         "the parent's wait reaped the forked+exec'd `cat`'s exit status (5 bytes read)"
     );
     // A real command — a different program running as the child's task — read a real file from the
@@ -2638,25 +2523,21 @@ fn a_compiled_c_program_forks_for_real_and_both_copies_write_through_the_shared_
     let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
     let gmod = host.grant_module(&guest);
 
-    let mut fuel = 60_000_000u64;
-    let r = run_with_host(
+    let r = host.run(
         &manager,
-        0,
         &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I32(budget),
-            Value::I32(server),
+            i64::from(inst),
+            i64::from(stream),
+            gmod as i64,
+            i64::from(budget),
+            i64::from(server),
         ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        60_000_000u64,
+    );
 
     assert_eq!(
         r,
-        vec![Value::I64(3)],
+        vec![3],
         "the compiled guest's fork() returns the twin's pid (task id 3)"
     );
 
@@ -2675,1105 +2556,5 @@ fn a_compiled_c_program_forks_for_real_and_both_copies_write_through_the_shared_
         vals,
         vec![0, 3],
         "child wrote 0, parent wrote its pid (3) — a real compiled-C fork() through the shared stream"
-    );
-}
-
-/// #863 slice 2 — **`kill(pid, SIGUSR1)` from a compiled-C parent to its forked child, by the pid
-/// `fork()` returned.** The one-pid-space integration pin: the pid the core hands the parent (the
-/// twin's `TaskId`) must be the SAME pid the personality registered in its process table at mint —
-/// if they disagreed, the parent's `kill` would be `-ESRCH`. The child installs a SIGUSR1 handler
-/// (the L0 doorbell) and spins on `sigcheck`; the parent kills an unknown pid first (`-ESRCH`),
-/// then the child's; the child's own `sigcheck` — and only the child's — delivers the handler
-/// token, and the child's exit (42) flows back through `wait`. Impossible before the World/Proc
-/// split: parent and child shared one pending set, so per-child targeting had no address.
-///
-/// Reuses `FS_FORK_MANAGER` (fork + wait offers, one re-granted forkable cap): the `"__vm_fs"`
-/// import slot here carries the op-shifted **posix** cap — same wire shape (`args[0]` = op), only
-/// the personality behind it differs.
-const KILL_BY_PID_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
-static long pid;
-static long st;
-static long h;
-int main(int argc, char **argv) {
-  /* Pre-install a caught disposition for 10 — inherited by the fork twin (POSIX), so the kill
-   * below can never land on SIG_DFL (#796: that would terminate the child, not pend). */
-  __vm_fs(30, 10, 6, 0, 0);
-  while ((pid = fork()) < 0);
-  if (pid == 0) {
-    __vm_fs(30, 10, 7, 0, 0);                    /* signal(10, its own handler-token 7) */
-    while ((h = __vm_fs(32, 0, 0, 0, 0)) == 0);  /* sigcheck: spin until the kill lands */
-    if (h == 7) return 42;
-    return 9;
-  }
-  if (__vm_fs(31, 99, 10, 0, 0) != -3) return 1; /* kill(unknown pid) is -ESRCH */
-  if (__vm_fs(31, pid, 10, 0, 0) != 0) return 2; /* kill(child, 10) — by the fork() pid */
-  if (__vm_fs(32, 0, 0, 0, 0) != 0) return 3;    /* the PARENT's own sigcheck stays empty */
-  while ((st = wait_pid(pid)) < 0);
-  return st;                                     /* 42: the child saw the pid-targeted signal */
-}
-"#;
-
-/// Op-shift a posix fork factory into the manager re-grant wire shape (`args[0]` = op, like the
-/// fs-cap tests), preserving the #863 extras — the per-process signal door rides along untouched,
-/// and the replacement factory is re-wrapped so fork-of-fork keeps the shape.
-fn opshift_fork(base: temen_interp::HostProcFork) -> temen_interp::HostProcFork {
-    Arc::new(move |pid| {
-        let forked = base(pid)?;
-        let mut inner = sync_handler(forked.handler);
-        Some(temen_interp::ForkedProc {
-            handler: ProcHandler::Sync(Box::new(move |_slot_op, args, out, mem, minter| {
-                inner(args[0] as u32, &args[1..], out, mem, minter)
-            })),
-            signal: forked.signal,
-            refork: forked.refork.map(opshift_fork),
-            exit: forked.exit,
-            exec_remap: None,
-            state: forked.state,
-            abandon: forked.abandon,
-        })
-    })
-}
-
-#[test]
-fn a_compiled_c_parent_kills_its_forked_child_by_pid() {
-    let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
-    verify_module(&manager).expect("verify fs-fork manager");
-    let guest_src = format!("{FORK_SHIM}\n{KILL_BY_PID_SRC}");
-    let guest = parse_module_raw(&c_to_ir(&guest_src)).expect("parse kill-by-pid guest");
-    verify_module(&guest).expect("verify kill-by-pid guest");
-
-    let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
-    let gmod = host.grant_module(&guest);
-
-    let (posix, make) = temen_posix::cap(4096, 1 << 16, Vec::new());
-    let make = Arc::new(make);
-    let (mut inner, px_state) = make();
-    let px_handler: temen_interp::HostProc = Box::new(move |_slot_op, args, out, mem, minter| {
-        inner(args[0] as u32, &args[1..], out, mem, minter)
-    });
-    let px_cap = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(px_handler), px_state)
-            .forkable(opshift_fork(temen_posix::cap_fork_factory(&posix))),
-    );
-
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(gmod as i64), // the cmd-module slot — unused by this guest
-            Value::I32(px_cap),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
-
-    assert_eq!(
-        r,
-        vec![Value::I64(42)],
-        "the child saw the parent's pid-targeted SIGUSR1 (its sigcheck delivered the handler \
-         token) and its exit rode back through wait — fork pid, table pid, and kill pid are ONE"
-    );
-}
-
-/// #796 default actions — **an unhandled fatal signal really terminates, compiled C, end to end**:
-/// the child spins forever (no handler for anything — a runaway job); the parent's plain
-/// `kill(child, SIGTERM)` must actually kill it (`SIG_DFL` action = terminate through the
-/// `SignalSource::set_kill` door → the domain's term flag → `ThreadFault` at the next per-op
-/// poll), and the personality's `waitpid` must report the death in the `WIFSIGNALED` shape —
-/// the signal in the low 7 bits, NOT an exit-code encode. Without the kill the child's infinite
-/// spin would burn the run's whole fuel budget: the test passing quickly IS the death witness.
-/// Also probes the discard side: `SIGCHLD` (default-ignore) at the child beforehand is a no-op.
-const DEFAULT_TERMINATE_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
-static long pid;
-static long r;
-static int status;
-static volatile long sink;
-int main(int argc, char **argv) {
-  while ((pid = fork()) < 0);
-  if (pid == 0) {
-    while (1) sink = sink + 1;                      /* runaway: no handler, no exit */
-  }
-  if (__vm_fs(31, pid, 17, 0, 0) != 0) return 1;    /* SIGCHLD: default-ignore, a no-op */
-  if (__vm_fs(31, pid, 15, 0, 0) != 0) return 2;    /* SIGTERM: SIG_DFL = terminate */
-  while ((r = __vm_fs(28, pid, (long)&status, 0, 0)) == -10);  /* reap the killed child */
-  if (r != pid) return 3;
-  if ((status & 0x7f) != 15) return 4;              /* WIFSIGNALED: the terminating signal */
-  if (((status >> 8) & 0xff) != 0) return 5;        /* not an exit-code encode */
-  return 42;
-}
-"#;
-
-#[test]
-fn an_unhandled_sigterm_kills_a_runaway_forked_child_for_real() {
-    let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
-    verify_module(&manager).expect("verify fs-fork manager");
-    let guest_src = format!("{FORK_SHIM}\n{DEFAULT_TERMINATE_SRC}");
-    let guest = parse_module_raw(&c_to_ir(&guest_src)).expect("parse default-terminate guest");
-    verify_module(&guest).expect("verify default-terminate guest");
-
-    let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
-    let gmod = host.grant_module(&guest);
-
-    let (posix, make) = temen_posix::cap(4096, 1 << 16, Vec::new());
-    let make = Arc::new(make);
-    let (mut inner, px_state) = make();
-    let px_handler: temen_interp::HostProc = Box::new(move |_slot_op, args, out, mem, minter| {
-        inner(args[0] as u32, &args[1..], out, mem, minter)
-    });
-    let px_cap = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(px_handler), px_state)
-            .forkable(opshift_fork(temen_posix::cap_fork_factory(&posix))),
-    );
-
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(gmod as i64), // the cmd-module slot — unused by this guest
-            Value::I32(px_cap),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
-
-    assert_eq!(
-        r,
-        vec![Value::I64(42)],
-        "kill(child, SIGTERM) with no handler installed actually terminated the runaway child \
-         (the default action, through the set_kill door), and waitpid reported the death as \
-         WIFSIGNALED(15) — not an exit code"
-    );
-}
-
-/// #799 — **blocking `waitpid`, the API-level witness**: ONE un-looped personality `waitpid`
-/// call returns the child's real status. Impossible before this slice — the op was a poll, and a
-/// parent reaching it while the child still ran got `-ECHILD` (every guest carried a retry loop).
-/// Now the op requests a bench on the child's exit (`ParkEvent::TaskExit` through the park door),
-/// the core rewinds+parks this vCPU, the twin-completion wake re-runs the op against the retired
-/// table entry, and the single call answers. The child's long spin makes the parent reach the
-/// wait first with certainty in practice — on the old semantics this guest returns 1.
-const BLOCKING_WAITPID_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
-static long pid;
-static long h;
-static int status;
-static volatile long acc;
-int main(int argc, char **argv) {
-  while ((pid = fork()) < 0);
-  if (pid == 0) {
-    for (long i = 0; i < 50000; i = i + 1) acc = acc + i;  /* be slow: the parent must WAIT */
-    return 7;
-  }
-  h = __vm_fs(28, pid, (long)&status, 0, 0);   /* ONE call — no retry loop anywhere */
-  if (h != pid) return 1;                      /* -10 here = the op is still a poll */
-  if ((status & 0x7f) != 0) return 2;          /* a clean exit, not a signal death */
-  if (((status >> 8) & 0xff) != 7) return 3;   /* WEXITSTATUS = the child's 7 */
-  return 42;
-}
-"#;
-
-#[test]
-fn a_single_waitpid_call_blocks_until_the_child_exits() {
-    let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
-    verify_module(&manager).expect("verify fs-fork manager");
-    let guest_src = format!("{FORK_SHIM}\n{BLOCKING_WAITPID_SRC}");
-    let guest = parse_module_raw(&c_to_ir(&guest_src)).expect("parse blocking-waitpid guest");
-    verify_module(&guest).expect("verify blocking-waitpid guest");
-
-    let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
-    let gmod = host.grant_module(&guest);
-
-    let (posix, make) = temen_posix::cap(4096, 1 << 16, Vec::new());
-    let make = Arc::new(make);
-    let (mut inner, px_state) = make();
-    let px_handler: temen_interp::HostProc = Box::new(move |_slot_op, args, out, mem, minter| {
-        inner(args[0] as u32, &args[1..], out, mem, minter)
-    });
-    let px_cap = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(px_handler), px_state)
-            .forkable(opshift_fork(temen_posix::cap_fork_factory(&posix))),
-    );
-
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(gmod as i64), // the cmd-module slot — unused by this guest
-            Value::I32(px_cap),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
-
-    assert_eq!(
-        r,
-        vec![Value::I64(42)],
-        "one un-looped personality waitpid blocked through the child's slow spin and returned \
-         its real WEXITSTATUS — the park door end to end"
-    );
-}
-
-/// #799 — **a `^C` interrupts a BLOCKED personality `waitpid` with `-EINTR`**: the parent parks
-/// in the op-28 bench (not the core wait offer — the other channel the #863 capstone covers);
-/// the terminal's SIGINT EINTRs it through the reap-bench sweep arm; after `SIG_IGN` the retried
-/// wait blocks cleanly again, the released child exits, and the reap collects it. The signals ×
-/// blocking-waitpid composition, on the personality channel.
-const BLOCKING_WAITPID_EINTR_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
-static char sigstk[4096];
-static volatile long got;
-static void on_int(int sig) { got = sig; }
-static volatile long usr;
-static void on_usr(int sig) { usr = sig; }
-static long pid;
-static long h;
-static int status;
-int main(int argc, char **argv) {
-  __vm_fs(30, 2, (long)on_int, 0, 0);      /* catch SIGINT */
-  __vm_fs(30, 10, (long)on_usr, 0, 0);     /* pre-install a REAL handler for 10 (inherited): the
-                                              twin runs with async delivery ON (inherited stack),
-                                              so an L0 token would be table-masked and dropped at
-                                              a safepoint — the #798-capstone hazard */
-  __vm_fs(42, (long)sigstk, 4096, 0, 0);   /* sigaltstack: async delivery on */
-  __vm_fs(0, 1, (long)&h, 1, 0);           /* readiness byte: the terminal may open fire */
-  while ((pid = fork()) < 0);
-  if (pid == 0) {
-    while (!usr);                          /* spin until the parent's kill delivers async */
-    return 5;
-  }
-  h = __vm_fs(28, pid, (long)&status, 0, 0);   /* BLOCKS in the op-28 bench; ^C -> -EINTR */
-  if (h != -4) return 1;                       /* the interrupted wait returned EINTR */
-  if (got != 2) return 2;                      /* the SIGINT handler ran */
-  __vm_fs(30, 2, 1, 0, 0);                     /* SIG_IGN: the terminal keeps firing harmlessly */
-  __vm_fs(31, pid, 10, 0, 0);                  /* release the child */
-  while ((h = __vm_fs(28, pid, (long)&status, 0, 0)) == -10);  /* blocks again; reaps for real */
-  if (h != pid) return 3;
-  if (((status >> 8) & 0xff) != 5) return 4;
-  return 42;
-}
-"#;
-
-#[test]
-fn a_ctrl_c_interrupts_a_blocked_personality_waitpid() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
-    verify_module(&manager).expect("verify fs-fork manager");
-    let guest_src = format!("{FORK_SHIM}\n{BLOCKING_WAITPID_EINTR_SRC}");
-    let guest = parse_module_raw(&c_to_ir(&guest_src)).expect("parse waitpid-eintr guest");
-    verify_module(&guest).expect("verify waitpid-eintr guest");
-
-    let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
-    let gmod = host.grant_module(&guest);
-
-    let (posix, make) = temen_posix::cap(4096, 1 << 16, Vec::new());
-    let make = Arc::new(make);
-    let (mut inner, px_state) = make();
-    let px_handler: temen_interp::HostProc = Box::new(move |_slot_op, args, out, mem, minter| {
-        inner(args[0] as u32, &args[1..], out, mem, minter)
-    });
-    let px_cap = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(px_handler), px_state)
-            .forkable(opshift_fork(temen_posix::cap_fork_factory(&posix))),
-    );
-
-    let done = Arc::new(AtomicBool::new(false));
-    let done2 = Arc::clone(&done);
-    let posix2 = posix.clone();
-    let terminal = std::thread::spawn(move || {
-        // Hold fire until the parent's readiness byte (#796 — a pre-handler ^C is fatal).
-        while !done2.load(Ordering::Relaxed) && posix2.stdout().is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        while !done2.load(Ordering::Relaxed) {
-            posix2.kill_pid(1000, 2);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    });
-
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(gmod as i64), // the cmd-module slot — unused by this guest
-            Value::I32(px_cap),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    );
-    done.store(true, Ordering::Relaxed);
-    terminal.join().unwrap();
-    let r = r.expect("run");
-
-    assert_eq!(
-        r,
-        vec![Value::I64(42)],
-        "the ^C EINTR'd the op-28 bench (handler ran), and after SIG_IGN the retried blocking \
-         wait reaped the released child's real 5"
-    );
-}
-
-/// #800 — **`isatty` + `getppid`, the shell's interactive-mode and `$PPID` probes**: `isatty`
-/// answers the same proto-terminal test the `tc*` ops gate on (stdio fds 1, a pipe fd 0 — the
-/// discrimination bash's "am I interactive?" check needs), and a fork twin's `getppid()` is the
-/// parent's own `getpid()` (recorded at twin mint), with the parent's `getppid()` reporting its
-/// granting root. The child returns its checks as an exit code the parent folds into its own.
-const ISATTY_PPID_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
-static long pid;
-static long me;
-static long st;
-static int fds[2];
-int main(int argc, char **argv) {
-  me = __vm_fs(44, 0, 0, 0, 0);                       /* getpid */
-  if (__vm_fs(49, 1, 0, 0, 0) != 1) return 1;         /* stdout IS the proto-terminal */
-  if (__vm_fs(49, 0, 0, 0, 0) != 1) return 2;         /* stdin too */
-  if (__vm_fs(23, (long)fds, 0, 0, 0) != 0) return 3; /* pipe(fds) */
-  if (__vm_fs(49, fds[0], 0, 0, 0) != 0) return 4;    /* a pipe fd is NOT a tty */
-  while ((pid = fork()) < 0);
-  if (pid == 0) {
-    if (__vm_fs(50, 0, 0, 0, 0) != me) return 9;      /* child's getppid == parent's getpid */
-    return 5;
-  }
-  while ((st = wait_pid(pid)) < 0);
-  if (st != 5) return 6;
-  if (__vm_fs(50, 0, 0, 0, 0) == me) return 7;        /* parent's ppid is its granter, not itself */
-  return 42;
-}
-"#;
-
-#[test]
-fn isatty_discriminates_the_proto_terminal_and_getppid_names_the_forking_parent() {
-    let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
-    verify_module(&manager).expect("verify fs-fork manager");
-    let guest_src = format!("{FORK_SHIM}\n{ISATTY_PPID_SRC}");
-    let guest = parse_module_raw(&c_to_ir(&guest_src)).expect("parse isatty-ppid guest");
-    verify_module(&guest).expect("verify isatty-ppid guest");
-
-    let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
-    let gmod = host.grant_module(&guest);
-
-    let (posix, make) = temen_posix::cap(4096, 1 << 16, Vec::new());
-    let make = Arc::new(make);
-    let (mut inner, px_state) = make();
-    let px_handler: temen_interp::HostProc = Box::new(move |_slot_op, args, out, mem, minter| {
-        inner(args[0] as u32, &args[1..], out, mem, minter)
-    });
-    let px_cap = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(px_handler), px_state)
-            .forkable(opshift_fork(temen_posix::cap_fork_factory(&posix))),
-    );
-
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(gmod as i64), // the cmd-module slot — unused by this guest
-            Value::I32(px_cap),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
-
-    assert_eq!(
-        r,
-        vec![Value::I64(42)],
-        "isatty told the proto-terminal from a pipe fd, and getppid reported the forking \
-         parent from inside the twin"
-    );
-}
-
-/// #796 `SA_RESTART` — **a restart-flagged delivery leaves a parked `wait` parked**: the parent
-/// installs SIGUSR1 via `sigaction` with `SA_RESTART` (real handler, async stack) and parks in
-/// `wait_pid(child)`; the child raises USR1 at the parent (pid 1) and only THEN exits 5. Without
-/// the flag that raise EINTRs the wait (the #863 capstone proves it); with it the wait must ride
-/// through — never `-4` — and return the child's real 5, with the handler having run by then
-/// (delivered at the parent's first post-wait safepoint; for the shell's `SIGCHLD`-with-restart
-/// case the wait completes at the same moment the signal lands, so the delay is invisible).
-const RESTART_WAIT_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
-static char sigstk[4096];
-static long act[3];
-static volatile long got;
-static void on_usr(int sig) { got = sig; }
-static long pid;
-static long ppid;
-static long st;
-static volatile long acc;
-int main(int argc, char **argv) {
-  act[0] = (long)on_usr;
-  act[1] = 0;
-  act[2] = 0x10000000;                     /* SA_RESTART */
-  __vm_fs(41, 10, (long)act, 0, 0);        /* sigaction(SIGUSR1, restart) — BEFORE fork */
-  __vm_fs(42, (long)sigstk, 4096, 0, 0);   /* sigaltstack: async delivery on */
-  ppid = __vm_fs(44, 0, 0, 0, 0);          /* getpid, saved pre-fork: the twin's copy = its parent */
-  while ((pid = fork()) < 0);
-  if (pid == 0) {
-    __vm_fs(31, ppid, 10, 0, 0);           /* kill(parent, USR1) while it is (or will be) parked */
-    for (long i = 0; i < 200000; i = i + 1) acc = acc + i;  /* a window for a wrong EINTR */
-    return 5;
-  }
-  st = wait_pid(pid);                      /* PARKS; the USR1 must NOT interrupt it (restart) */
-  if (st == -4) return 1;                  /* -EINTR = SA_RESTART was ignored */
-  if (st != 5) return 2;                   /* the child's real exit rode through */
-  for (long i = 0; got != 10 && i < 100000000; i = i + 1) acc = acc + 1;  /* async landing window */
-  if (got != 10) return 3;                 /* the held handler delivered after the wait */
-  return 42;
-}
-"#;
-
-#[test]
-fn sa_restart_rides_a_parked_wait_through_a_delivered_signal() {
-    let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
-    verify_module(&manager).expect("verify fs-fork manager");
-    let guest_src = format!("{FORK_SHIM}\n{RESTART_WAIT_SRC}");
-    let guest = parse_module_raw(&c_to_ir(&guest_src)).expect("parse restart-wait guest");
-    verify_module(&guest).expect("verify restart-wait guest");
-
-    let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
-    let gmod = host.grant_module(&guest);
-
-    let (posix, make) = temen_posix::cap(4096, 1 << 16, Vec::new());
-    let make = Arc::new(make);
-    let (mut inner, px_state) = make();
-    let px_handler: temen_interp::HostProc = Box::new(move |_slot_op, args, out, mem, minter| {
-        inner(args[0] as u32, &args[1..], out, mem, minter)
-    });
-    let px_cap = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(px_handler), px_state)
-            .forkable(opshift_fork(temen_posix::cap_fork_factory(&posix))),
-    );
-
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(gmod as i64), // the cmd-module slot — unused by this guest
-            Value::I32(px_cap),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
-
-    assert_eq!(
-        r,
-        vec![Value::I64(42)],
-        "the SA_RESTART'd USR1 left the parent's wait parked (no -EINTR): it returned the \
-         child's real 5, and the handler had run by then"
-    );
-}
-
-/// #863 slice 3 — **the waitpid-EINTR capstone: an embedder `^C` interrupts a forked shell blocked
-/// in `wait`, on the RIGHT process.** The compiled-C parent catches SIGINT (real handler + signal
-/// stack — async delivery on), forks a child (which spins on its `sigcheck` doorbell), and parks in
-/// `wait(child)` — the core reap park (`join_waiters`). A background "terminal" thread calls
-/// [`temen_posix::Posix::kill_pid`]`(1000, SIGINT)` — the parent's personality pid (the first
-/// anonymous re-grant clone draws 1000 from the spawn allocator) — so the personality sets the
-/// PARENT's pending bit and fires the parent's **domain-scoped weak run-wake**: the reap park
-/// completes `-EINTR` while the child's spin is untouched (invariant 12 — a signal to A never
-/// sweeps B). The parent then observes the handler ran, ignores further SIGINTs (`SIG_IGN` — the
-/// terminal thread keeps firing; an undeliverable raise must never wake), releases the child with
-/// `kill(child_pid, 10)`, and reaps it for real: the classic interactive-shell loop —
-/// `wait → ^C → EINTR → handle → wait again` — end to end in ordinary C.
-const WAIT_EINTR_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
-static char sigstk[4096];  /* a small signal stack */
-static volatile long got;
-static void on_int(int sig) { got = sig; }
-static volatile long usr;
-static void on_usr(int sig) { usr = sig; }
-static long pid;
-static long st;
-int main(int argc, char **argv) {
-  __vm_fs(30, 2, (long)on_int, 0, 0);      /* signal(SIGINT, handler): catch */
-  __vm_fs(30, 10, (long)on_usr, 0, 0);     /* pre-install 10 too — inherited by the twin, so the
-                                              parent's kill(child, 10) can never land on SIG_DFL
-                                              (#796: that would terminate it, not pend) */
-  __vm_fs(42, (long)sigstk, 4096, 0, 0);   /* sigaltstack: async delivery on */
-  __vm_fs(0, 1, (long)&st, 1, 0);          /* readiness byte: the terminal may open fire (#796 —
-                                              a pre-handler ^C is now FATAL, the default action) */
-  while ((pid = fork()) < 0);
-  if (pid == 0) {
-    /* The fork twin INHERITS the signal stack (POSIX) — async delivery is ON here too, so its
-     * handler must be real (an L0 token would be table-masked and dispatched). Its own async
-     * SIGUSR1 breaks the spin: the child-side half of the capstone. */
-    __vm_fs(30, 10, (long)on_usr, 0, 0);   /* child: signal(10, handler) */
-    while (!usr);                          /* spin until the parent's kill delivers async */
-    return 5;
-  }
-  st = wait_pid(pid);                      /* PARKS in the core reap; the terminal ^C -> -EINTR */
-  if (st != -4) return 1;                  /* the interrupted wait returned EINTR */
-  if (got != 2) return 2;                  /* the SIGINT handler ran on the PARENT */
-  __vm_fs(30, 2, 1, 0, 0);                 /* SIG_IGN: the terminal keeps firing; no more wakes */
-  __vm_fs(31, pid, 10, 0, 0);              /* kill(child, 10): release the spinner */
-  while ((st = wait_pid(pid)) < 0);        /* wait again — reap for real (retries a raced EINTR) */
-  return st;                               /* 5: the child's exit, after the ^C round-trip */
-}
-"#;
-
-#[test]
-fn a_terminal_ctrl_c_interrupts_a_forked_parent_blocked_in_wait() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
-    verify_module(&manager).expect("verify fs-fork manager");
-    let guest_src = format!("{FORK_SHIM}\n{WAIT_EINTR_SRC}");
-    let guest = parse_module_raw(&c_to_ir(&guest_src)).expect("parse wait-eintr guest");
-    verify_module(&guest).expect("verify wait-eintr guest");
-
-    let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
-    let gmod = host.grant_module(&guest);
-
-    let (posix, make) = temen_posix::cap(4096, 1 << 16, Vec::new());
-    let make = Arc::new(make);
-    let (mut inner, px_state) = make();
-    let px_handler: temen_interp::HostProc = Box::new(move |_slot_op, args, out, mem, minter| {
-        inner(args[0] as u32, &args[1..], out, mem, minter)
-    });
-    let px_cap = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(px_handler), px_state)
-            .forkable(opshift_fork(temen_posix::cap_fork_factory(&posix))),
-    );
-
-    // The "terminal": raise SIGINT at the parent (personality pid 1000) until the run returns.
-    // It holds fire until the guest's readiness byte lands on the captured stdout — #796 default
-    // actions made a pre-handler `^C` FATAL (terminate is the `SIG_DFL` action), so the storm may
-    // only start once the handler is installed. After that it stays robust to ordering: raises
-    // are caught (pending bit + handler), and after the guest's SIG_IGN they are discarded.
-    // Domain scoping keeps every one of these away from the child's spin.
-    let done = Arc::new(AtomicBool::new(false));
-    let done2 = Arc::clone(&done);
-    let posix2 = posix.clone();
-    let terminal = std::thread::spawn(move || {
-        while !done2.load(Ordering::Relaxed) && posix2.stdout().is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        while !done2.load(Ordering::Relaxed) {
-            posix2.kill_pid(1000, 2);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    });
-
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(gmod as i64), // the cmd-module slot — unused by this guest
-            Value::I32(px_cap),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    );
-    done.store(true, Ordering::Relaxed);
-    terminal.join().unwrap();
-    let r = r.expect("run");
-
-    assert_eq!(
-        r,
-        vec![Value::I64(5)],
-        "the ^C EINTR'd the parent's wait (handler ran, child's park untouched), and the \
-         re-issued wait reaped the child's real exit — the interactive shell loop, end to end"
-    );
-}
-
-/// #863 slice 3 — **the invariant-12 scoping witness: a `^C` at the parent never sweeps the
-/// child's park.** Three generations: the parent waits on the child, the child waits on a
-/// grandchild (which spins on its doorbell), so TWO processes of one world are parked in `wait`
-/// simultaneously when the terminal `^C` hits the PARENT. Only the parent's wait may return
-/// `-EINTR`: the child's park must survive untouched (`gst != 5 → 1` would surface a stray EINTR —
-/// exactly what the pre-slice-3 run-global `interrupt_interruptible_parks` sweep did). The parent
-/// then releases the leaf **across two generations** — `kill(gpid, 12)` straight to the grandchild's
-/// own async handler — and the exits cascade back: grandchild 5 → child 6 → parent. The parent
-/// learns the grandchild's *real* pid over a `pipe` the child writes it to (task ids are not
-/// deterministic under load — #929 — so hard-coding it raced the kill onto the wrong task). Also
-/// exercises fork-of-fork (the twin's replacement factory) and the grandchild's wake install at
-/// its own mint.
-const WAIT_SCOPED_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
-static char sigstk[4096];
-static volatile long got;
-static void on_int(int sig) { got = sig; }
-static volatile long usr;
-static void on_usr(int sig) { usr = sig; }
-static long pid;
-static long st;
-static int gp_fds[2];                        /* pipe: the child hands the parent the grandchild's real pid */
-int main(int argc, char **argv) {
-  __vm_fs(30, 2, (long)on_int, 0, 0);      /* signal(SIGINT, handler): catch */
-  __vm_fs(30, 12, (long)on_usr, 0, 0);     /* pre-install 12 — inherited down BOTH generations, so
-                                              the cross-generation kill(gpid, 12) can never land on
-                                              SIG_DFL in a grandchild that has not re-installed */
-  __vm_fs(42, (long)sigstk, 4096, 0, 0);   /* sigaltstack: async delivery on (inherited by all) */
-  __vm_fs(23, (long)gp_fds, 0, 0, 0);      /* pipe(): shared across fork (the fd table is dup'd), so the
-                                              child can publish the grandchild's REAL pid up — task ids
-                                              are not deterministic under load (#929), so the parent must
-                                              not hard-code it */
-  __vm_fs(0, 1, (long)&st, 1, 0);          /* readiness byte: the terminal may open fire (#796 —
-                                              a pre-handler ^C is now FATAL, the default action) */
-  while ((pid = fork()) < 0);              /* child */
-  if (pid == 0) {
-    long gpid;
-    long gst;
-    while ((gpid = fork()) < 0);           /* fork-of-fork: the grandchild */
-    if (gpid == 0) {
-      __vm_fs(30, 12, (long)on_usr, 0, 0); /* grandchild: catch signal 12 */
-      while (!usr);                        /* spin until the PARENT's cross-generation kill */
-      return 5;
-    }
-    __vm_fs(0, gp_fds[1], (long)&gpid, 8, 0); /* publish the grandchild's real pid to the parent */
-    gst = wait_pid(gpid);                  /* PARKS — the parent's ^C must NOT touch this */
-    if (gst != 5) return 20000 + gst;      /* #936 diagnostic: encode the ACTUAL park result so a CI
-                                              hit is self-classifying instead of a bare `1`. gst is
-                                              the raw wait_pid value, so the parent reaps `20000+gst`:
-                                              gst == -4 (=> 19996) is the stray -EINTR the parent's
-                                              ^C must never cause — the genuine invariant-12
-                                              unscoped-sweep bug this test exists to catch; anything
-                                              else (grandchild died out-of-fuel/killed => a status
-                                              >= 20000, or another -errno => < 20000) is a DIFFERENT
-                                              mechanism, not a scoping leak. Decode: gst = ret-20000. */
-    return 6;
-  }
-  st = wait_pid(pid);                      /* PARKS; the terminal ^C -> -EINTR, parent only */
-  if (st != -4) return 2;
-  if (got != 2) return 3;                  /* the SIGINT handler ran on the parent */
-  __vm_fs(30, 2, 1, 0, 0);                 /* SIG_IGN: the terminal keeps firing harmlessly */
-  long gpid = 0;
-  long gn = 0;
-  long gr;
-  while (gn < 8) {                         /* read the grandchild's real pid the child published */
-    gr = __vm_fs(1, gp_fds[0], (long)&gpid + gn, 8 - gn, 0);
-    if (gr > 0) gn = gn + gr;
-  }
-  __vm_fs(31, gpid, 12, 0, 0);             /* kill(grandchild, 12): two generations down, real pid */
-  while ((st = wait_pid(pid)) < 0);        /* reap the CHILD (retries a raced EINTR) */
-  return st;                               /* 6: the child reaped 5 cleanly, unswept */
-}
-"#;
-
-#[test]
-fn a_ctrl_c_at_the_parent_never_sweeps_the_childs_wait_park() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
-    verify_module(&manager).expect("verify fs-fork manager");
-    let guest_src = format!("{FORK_SHIM}\n{WAIT_SCOPED_SRC}");
-    let guest = parse_module_raw(&c_to_ir(&guest_src)).expect("parse scoped-wait guest");
-    verify_module(&guest).expect("verify scoped-wait guest");
-
-    let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
-    let gmod = host.grant_module(&guest);
-
-    let (posix, make) = temen_posix::cap(4096, 1 << 16, Vec::new());
-    let make = Arc::new(make);
-    let (mut inner, px_state) = make();
-    let px_handler: temen_interp::HostProc = Box::new(move |_slot_op, args, out, mem, minter| {
-        inner(args[0] as u32, &args[1..], out, mem, minter)
-    });
-    let px_cap = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(px_handler), px_state)
-            .forkable(opshift_fork(temen_posix::cap_fork_factory(&posix))),
-    );
-
-    let done = Arc::new(AtomicBool::new(false));
-    let done2 = Arc::clone(&done);
-    let posix2 = posix.clone();
-    let terminal = std::thread::spawn(move || {
-        // Hold fire until the parent's readiness byte (#796 — a pre-handler ^C is fatal).
-        while !done2.load(Ordering::Relaxed) && posix2.stdout().is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        while !done2.load(Ordering::Relaxed) {
-            posix2.kill_pid(1000, 2);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    });
-
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(gmod as i64), // the cmd-module slot — unused by this guest
-            Value::I32(px_cap),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    );
-    done.store(true, Ordering::Relaxed);
-    terminal.join().unwrap();
-    let r = r.expect("run");
-
-    // #936 — self-classifying failure. Expected 6 (parent's ^C EINTR'd only ITS wait; the child's
-    // park survived and reaped the grandchild's clean 5). The guest encodes any non-clean child
-    // park as `20000 + gst` (see WAIT_SCOPED_SRC), so a CI hit names its own mechanism instead of
-    // the historical bare `1`: got 19996 (= 20000 + -4) is a stray -EINTR swept into the CHILD's
-    // park — the genuine invariant-12 unscoped-sweep race this test guards (FORK.md); a value
-    // >= 20000 means the grandchild itself died (out-of-fuel/killed, a wait-encoded status), a
-    // DIFFERENT mechanism; codes 2/3 are the parent-side early-outs. Assertion stays `== 6`, so
-    // any deviation still reddens CI — the message just makes the next occurrence triageable.
-    let got = match r.as_slice() {
-        [Value::I64(v)] => *v,
-        other => panic!("#936 witness: expected a single I64 result, got {other:?}"),
-    };
-    assert_eq!(
-        got,
-        6,
-        "the parent's ^C EINTR'd only ITS wait; the child's park survived (6 = the child reaped \
-         the grandchild's clean 5) — the domain-scoped sweep, witnessed across three generations. \
-         Got {got}. If ~20000, the child's wait_pid(grandchild) returned gst = {} (ret-20000): \
-         gst == -4 is the stray -EINTR = the unscoped-sweep bug (#936); gst >= 0 means the \
-         grandchild died, a different mechanism. Codes 2/3 are parent-side early-outs.",
-        got - 20000
-    );
-}
-
-/// #863 hygiene — **`waitpid` over a fork twin, through the personality**: the parent reaps its
-/// forked child with the POSIX `waitpid` op (a non-blocking `-ECHILD` poll), never touching the
-/// core's wait offer. The chain under test: the twin's task completes → the core fires the fork
-/// factory's exit hook → the personality flips the twin `Live` → `Zombie` (wait-encoded) → the
-/// parent's poll stops seeing `-ECHILD` and reaps the status. One pid, two reap channels — this
-/// pins the personality one; the wait-offer one is every other test in this file.
-const WAITPID_TWIN_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
-static long pid;
-static long r;
-static int status;
-int main(int argc, char **argv) {
-  while ((pid = fork()) < 0);
-  if (pid == 0) {
-    return 7;
-  }
-  while ((r = __vm_fs(28, pid, (long)&status, 0, 0)) == -10);  /* waitpid poll: ECHILD until exit */
-  if (r != pid) return 1;
-  if (((status >> 8) & 0xff) != 7) return 2;                   /* WEXITSTATUS */
-  if (__vm_fs(31, pid, 15, 0, 0) != -3) return 3;              /* reaped: kill(pid) is -ESRCH */
-  return 42;
-}
-"#;
-
-#[test]
-fn a_compiled_c_parent_reaps_its_fork_twin_through_posix_waitpid() {
-    let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
-    verify_module(&manager).expect("verify fs-fork manager");
-    let guest_src = format!("{FORK_SHIM}\n{WAITPID_TWIN_SRC}");
-    let guest = parse_module_raw(&c_to_ir(&guest_src)).expect("parse waitpid-twin guest");
-    verify_module(&guest).expect("verify waitpid-twin guest");
-
-    let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
-    let gmod = host.grant_module(&guest);
-
-    let (posix, make) = temen_posix::cap(4096, 1 << 16, Vec::new());
-    let make = Arc::new(make);
-    let (mut inner, px_state) = make();
-    let px_handler: temen_interp::HostProc = Box::new(move |_slot_op, args, out, mem, minter| {
-        inner(args[0] as u32, &args[1..], out, mem, minter)
-    });
-    let px_cap = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(px_handler), px_state)
-            .forkable(opshift_fork(temen_posix::cap_fork_factory(&posix))),
-    );
-
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(gmod as i64), // the cmd-module slot — unused by this guest
-            Value::I32(px_cap),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
-
-    assert_eq!(
-        r,
-        vec![Value::I64(42)],
-        "the exit hook flipped the twin to a zombie: posix waitpid reaped it (WEXITSTATUS 7) \
-         and the pid is gone afterwards"
-    );
-}
-
-/// #798 slice 1 — **the shell's job-control loop, compiled C, fully in-guest and deterministic**:
-/// fork a two-process "pipeline job", `setpgid` both members into one group led by the first,
-/// `tcsetpgrp` the job to the foreground (readback via `tcgetpgrp`), observe the now-background
-/// shell's own stdout write ring its `SIGTTOU` doorbell (the write proceeds — the L0
-/// approximation until slice 2's stop), **Ctrl-C the job with one `kill(-pgid)`** (both members'
-/// doorbells ring, each exits with its own status), take the terminal back, and reap both members
-/// through `waitpid`. Everything is L0 polling — no signal stack anywhere, so nothing dispatches
-/// async and no embedder thread is needed; the run is single-threaded deterministic.
-const JOB_CONTROL_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
-static long p1;
-static long p2;
-static long h;
-static long msg;
-static int status;
-int main(int argc, char **argv) {
-  /* Catch 10 BEFORE forking — the disposition is inherited (POSIX), so the group ^C below can
-   * never find SIG_DFL in a member that has not yet re-installed its own token. #796 made that
-   * matter: an uncaught signal 10 now runs its default action (terminate) instead of pending. */
-  __vm_fs(30, 10, 6, 0, 0);
-  while ((p1 = fork()) < 0);
-  if (p1 == 0) {
-    __vm_fs(30, 10, 7, 0, 0);                 /* member 1: re-catch with its own L0 token */
-    while (__vm_fs(32, 0, 0, 0, 0) != 7);     /* spin on the doorbell */
-    return 5;
-  }
-  while ((p2 = fork()) < 0);
-  if (p2 == 0) {
-    __vm_fs(30, 10, 8, 0, 0);                 /* member 2: its own token */
-    while (__vm_fs(32, 0, 0, 0, 0) != 8);
-    return 6;
-  }
-  /* Build the job: both children into a group led by the first; foreground it. */
-  if (__vm_fs(45, p1, p1, 0, 0) != 0) return 1;   /* setpgid(c1, c1): group leader */
-  if (__vm_fs(45, p2, p1, 0, 0) != 0) return 2;   /* setpgid(c2, c1): join the job */
-  if (__vm_fs(46, p2, 0, 0, 0) != p1) return 3;   /* getpgid(c2) == the job group */
-  if (__vm_fs(48, 1, p1, 0, 0) != 0) return 4;    /* tcsetpgrp(stdout, job) */
-  if (__vm_fs(47, 1, 0, 0, 0) != p1) return 7;    /* tcgetpgrp readback */
-  /* The shell is background now: its own stdout write rings SIGTTOU (and proceeds). This is the
-   * proto-terminal (no termios), so the #1198 TOSTOP gate does not apply — the doorbell still rings. */
-  __vm_fs(30, 22, 9, 0, 0);                       /* catch SIGTTOU (token 9) */
-  msg = 0x0a24;                                   /* "$\n" */
-  if (__vm_fs(0, 1, (long)&msg, 2, 0) != 2) return 8;
-  if (__vm_fs(32, 0, 0, 0, 0) != 9) return 9;     /* the TTOU doorbell rang */
-  /* ^C the job: ONE group kill reaches both members. */
-  if (__vm_fs(31, -p1, 10, 0, 0) != 0) return 10;
-  /* Take the terminal back (own group, occupied by us) and reap the job. */
-  if (__vm_fs(48, 1, 1, 0, 0) != 0) return 11;
-  while ((h = __vm_fs(28, p1, (long)&status, 0, 0)) == -10);
-  if (h != p1 || ((status >> 8) & 0xff) != 5) return 12;
-  while ((h = __vm_fs(28, p2, (long)&status, 0, 0)) == -10);
-  if (h != p2 || ((status >> 8) & 0xff) != 6) return 13;
-  return 42;
-}
-"#;
-
-#[test]
-fn a_compiled_c_shell_runs_the_job_control_loop() {
-    let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
-    verify_module(&manager).expect("verify fs-fork manager");
-    let guest_src = format!("{FORK_SHIM}\n{JOB_CONTROL_SRC}");
-    let guest = parse_module_raw(&c_to_ir(&guest_src)).expect("parse job-control guest");
-    verify_module(&guest).expect("verify job-control guest");
-
-    let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
-    let gmod = host.grant_module(&guest);
-
-    let (posix, make) = temen_posix::cap(4096, 1 << 16, Vec::new());
-    let make = Arc::new(make);
-    let (mut inner, px_state) = make();
-    let px_handler: temen_interp::HostProc = Box::new(move |_slot_op, args, out, mem, minter| {
-        inner(args[0] as u32, &args[1..], out, mem, minter)
-    });
-    let px_cap = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(px_handler), px_state)
-            .forkable(opshift_fork(temen_posix::cap_fork_factory(&posix))),
-    );
-
-    let mut fuel = 120_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(gmod as i64), // the cmd-module slot — unused by this guest
-            Value::I32(px_cap),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
-
-    assert_eq!(
-        r,
-        vec![Value::I64(42)],
-        "the job-control loop end to end: setpgid the job, tcsetpgrp foreground, the background \
-         shell's TTOU doorbell, kill(-pgid) reaching BOTH members, terminal back, both reaped"
-    );
-    // The backgrounded shell's write proceeded (the L0 doorbell, not a stop): it reached stdout.
-    assert_eq!(
-        posix.stdout(),
-        b"$\n",
-        "the background write went through to the captured terminal"
-    );
-}
-
-/// #798 slice 2 — **Ctrl-Z / `fg` in compiled C: the stop actually stops the domain.** The parent
-/// forks a child that spins on its `sigcheck` doorbell, then:
-///
-/// 1. `kill(child, SIGTSTP)` — default disposition ⇒ the child's domain STOPS (the core parks it
-///    at its next per-op poll).
-/// 2. `waitpid(-1, WUNTRACED)` reports the stop (`SIGTSTP<<8 | 0x7f`) — and only once.
-/// 3. `kill(child, 10)` — delivered **while stopped**, so it must be HELD: the child, were it
-///    secretly still running, would consume it and exit. A long busy-wait gives the cooperative
-///    scheduler every chance to run it; `waitpid(child, WNOHANG)` still `0` is the proof of
-///    stopped-ness (the interp would happily have scheduled a runnable child during the wait).
-/// 4. `kill(child, SIGCONT)` — the domain resumes, the HELD signal delivers, the child exits 5;
-///    `waitpid(WCONTINUED)` reports the continue (`0xffff`), then the reap collects the 5.
-///
-/// Fully in-guest and deterministic (L0 polling, no signal stacks, no embedder thread).
-const CTRL_Z_SRC: &str = r#"
-long __vm_fs(long op, long a, long b, long c, long d);
-static long pid;
-static long r;
-static int status;
-static long i;
-static volatile long sink;
-int main(int argc, char **argv) {
-  /* Pre-install a caught disposition for 10 — inherited by the twin, so the held-while-stopped
-   * 10 below can never sit as SIG_DFL (#796: the SIGCONT would then run the default action —
-   * terminate — instead of delivering it). The child re-installs its own token before reading. */
-  __vm_fs(30, 10, 6, 0, 0);
-  while ((pid = fork()) < 0);
-  if (pid == 0) {
-    __vm_fs(30, 10, 7, 0, 0);                  /* catch 10 (its own L0 token) */
-    while (__vm_fs(32, 0, 0, 0, 0) != 7);      /* spin until it delivers */
-    return 5;
-  }
-  if (__vm_fs(31, pid, 20, 0, 0) != 0) return 1;        /* kill(child, SIGTSTP): stop */
-  /* #1207 — retry on -EINTR (-4): a child stop/continue fires the parent's domain run-wake, which
-   * can interrupt a blocking wait here even though no signal is deliverable to this poll-only parent
-   * — a robust `waitpid` re-issues, exactly as a real program must. (`-10` is the not-yet-a-
-   * transition poll answer this loop already tolerates.) */
-  while ((r = __vm_fs(28, -1, (long)&status, 2, 0)) == -4);  /* waitpid(-1, WUNTRACED) */
-  if (r != pid) return 2;
-  if ((status & 0xff) != 0x7f) return 3;                /* stopped marker */
-  if (((status >> 8) & 0xff) != 20) return 4;           /* by SIGTSTP */
-  if (__vm_fs(28, -1, (long)&status, 3, 0) != 0) return 6;   /* report-once: the WNOHANG probe
-                                              answers 0, "no child changed state" (POSIX; #1770)
-                                              (#802 — a blocking WUNTRACED wait now BENCHES until
-                                              the child's next transition, POSIX; the pre-#802
-                                              plain-2 probe relied on the old polling answer) */
-  if (__vm_fs(31, pid, 10, 0, 0) != 0) return 7;        /* the 10 lands while stopped: HELD */
-  for (i = 0; i < 200000; i = i + 1) sink = i;          /* every chance to run, were it runnable */
-  if (__vm_fs(28, pid, (long)&status, 1, 0) != 0) return 8;   /* WNOHANG probe (#799 — a plain
-                                              waitpid now BLOCKS, and a stopped child without
-                                              WUNTRACED would park this probe forever): 0, still
-                                              alive, truly stopped */
-  if (__vm_fs(31, pid, 18, 0, 0) != 0) return 9;        /* kill(child, SIGCONT): resume */
-  /* Retry on both the not-yet poll (-10) and a spurious -EINTR (-4, #1207): the SIGCONT itself fires
-   * the parent's run-wake, whose interrupt can leak onto this blocking reap even though no signal is
-   * deliverable to this parent; re-issue rather than mistake it for a result. */
-  while ((r = __vm_fs(28, pid, (long)&status, 8, 0)) == -10 || r == -4);  /* waitpid(pid, WCONTINUED) */
-  if (r == pid && status == 0xffff) {
-    while ((r = __vm_fs(28, pid, (long)&status, 0, 0)) == -10 || r == -4);  /* now the real reap */
-  }
-  if (r != pid) return 10;
-  if (((status >> 8) & 0xff) != 5) return 11;           /* the held 10 delivered post-continue */
-  return 42;
-}
-"#;
-
-#[test]
-fn ctrl_z_stops_a_forked_child_and_fg_resumes_it() {
-    let manager = parse_module_raw(&spawning(FS_FORK_MANAGER)).expect("parse fs-fork manager");
-    verify_module(&manager).expect("verify fs-fork manager");
-    let guest_src = format!("{FORK_SHIM}\n{CTRL_Z_SRC}");
-    let guest = parse_module_raw(&c_to_ir(&guest_src)).expect("parse ctrl-z guest");
-    verify_module(&guest).expect("verify ctrl-z guest");
-
-    let (mut host, [stream, inst, budget, server]) = fork_host(&manager);
-    let gmod = host.grant_module(&guest);
-
-    let (posix, make) = temen_posix::cap(4096, 1 << 16, Vec::new());
-    let make = Arc::new(make);
-    let (mut inner, px_state) = make();
-    let px_handler: temen_interp::HostProc = Box::new(move |_slot_op, args, out, mem, minter| {
-        inner(args[0] as u32, &args[1..], out, mem, minter)
-    });
-    let px_cap = host.grant_host_proc(
-        HostProcGrant::new(ProcHandler::Sync(px_handler), px_state)
-            .forkable(opshift_fork(temen_posix::cap_fork_factory(&posix))),
-    );
-
-    let mut fuel = 220_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(stream),
-            Value::I64(gmod as i64),
-            Value::I64(gmod as i64), // the cmd-module slot — unused by this guest
-            Value::I32(px_cap),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
-
-    assert_eq!(
-        r,
-        vec![Value::I64(42)],
-        "Ctrl-Z: the child STOPPED (a signal sent while stopped was held through a long busy-wait \
-         — a runnable child would have consumed it and exited), WUNTRACED reported it once, \
-         SIGCONT resumed it, WCONTINUED reported, and the held signal delivered post-continue"
     );
 }

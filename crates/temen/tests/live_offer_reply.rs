@@ -15,8 +15,13 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_with_host, Host, MemLayout, Trap, Value};
-use temen_jit::JitOutcome;
+use temen_interp::{Trap, Value};
+use temen_ir::handles;
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as rt_run, GrantKind, InitialGrant, RunConfig,
+    RunMode, STD_HANDLE_CLOCK,
+};
 
 /// `CAP_REVOKED`: the errno a call through a dead callee answers.
 const CAP_REVOKED: i64 = -9;
@@ -132,79 +137,113 @@ fn module(src: &str) -> temen_ir::Module {
     m
 }
 
-/// An engine's run of the caller's entry over `host`.
-type Entry = fn(&temen_ir::Module, &[i32; 4], &mut Host) -> Result<Vec<Value>, Trap>;
-
-fn tree_walker(m: &temen_ir::Module, args: &[i32; 4], host: &mut Host) -> Result<Vec<Value>, Trap> {
-    let mut fuel = 5_000_000u64;
-    run_with_host(m, 0, &args.map(Value::I32), &mut fuel, host)
+/// An engine's run of the caller's entry over native `temen-runtime`.
+#[derive(Clone, Copy)]
+struct Lane {
+    mode: RunMode,
+    cranelift: bool,
 }
 
-fn bytecode_engine(
-    m: &temen_ir::Module,
-    args: &[i32; 4],
-    host: &mut Host,
-) -> Result<Vec<Value>, Trap> {
-    let mut fuel = 5_000_000u64;
-    temen_run::bytecode_cap_run(m, 0, &args.map(Value::I32), &mut fuel, host)
-        .expect("bytecode engine runs the caller")
-}
+struct ZeroClock;
 
-/// Executor 2, the bytecode engine's parallel driver: a thread per task.
-fn parallel(m: &temen_ir::Module, args: &[i32; 4], host: &mut Host) -> Result<Vec<Value>, Trap> {
-    let mut fuel = 5_000_000u64;
-    let args = args.map(Value::I32);
-    temen_run::bytecode_cap_run_parallel(m, 0, &args, &mut fuel, host)
-        .expect("executor 2 runs the caller")
-}
-
-fn jit(m: &temen_ir::Module, args: &[i32; 4], host: &mut Host) -> Result<Vec<Value>, Trap> {
-    let image = MemLayout::image(vec![0u8; 128 << 10]);
-    let (out, _) = temen_run::jit_cap_run(m, 0, &args.map(i64::from), &image, 0, 0, host, None)
-        .expect("the JIT compiles the caller");
-    match out {
-        JitOutcome::Returned(slots) => Ok(slots.into_iter().map(Value::I64).collect()),
-        JitOutcome::Trapped(k) => Err(Trap::from_code(k.code()).expect("a trap")),
-        other => panic!("the JIT run ended otherwise: {other:?}"),
+impl temen_runtime::CapHandler for ZeroClock {
+    fn call(
+        &self,
+        _domain: temen_kernel::DomainId,
+        _ctx: temen_kernel::ContextId,
+        _handle: i32,
+        type_id: u32,
+        op: u32,
+        _args: &[i64],
+        _mem: Option<&dyn temen_kernel::GuestMem>,
+    ) -> temen_kernel::CapOutcome {
+        if type_id == temen_ir::cap_id::CLOCK && op == 0 {
+            temen_kernel::CapOutcome::Ready(vec![0])
+        } else {
+            temen_kernel::CapOutcome::Trap(temen_kernel::Trap::CapFault)
+        }
     }
 }
 
-/// Run `caller` with the serving child `server` on `entry`, direct handoff on or off. The run is on
-/// its own thread, so a call no engine answers fails the test instead of stalling the suite, naming
-/// the test, its row (`row`, empty for a test of one), the engine (`name`) and the handoff.
+fn run_lane(lane: Lane, a: &temen_ir::Module, b: &temen_ir::Module) -> Result<Vec<Value>, Trap> {
+    let (a_eng, b_eng) = if lane.cranelift {
+        (
+            compile_cranelift(a).expect("Cranelift compiles caller"),
+            compile_cranelift(b).expect("Cranelift compiles server"),
+        )
+    } else {
+        (
+            compile_bytecode(a).expect("bytecode compiles caller"),
+            compile_bytecode(b).expect("bytecode compiles server"),
+        )
+    };
+    let mut cfg = RunConfig {
+        mode: lane.mode,
+        caps: std::sync::Arc::new(ZeroClock),
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "server".into(),
+                kind: GrantKind::Module(b_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    fuel: u64::MAX,
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
+                }),
+            },
+            InitialGrant {
+                name: "clock".into(),
+                kind: GrantKind::Host {
+                    type_id: temen_ir::cap_id::CLOCK,
+                    inner_handle: STD_HANDLE_CLOCK,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = 5_000_000;
+    let args = [
+        i64::from(handles::pack(0, 1)),
+        i64::from(handles::pack(1, 1)),
+        i64::from(handles::pack(2, 1)),
+        i64::from(handles::pack(3, 1)),
+    ];
+    let out = rt_run(a_eng, 0, &args, cfg);
+    match out.exit {
+        ContextExit::Returned(slots) => Ok(slots.into_iter().map(Value::I64).collect()),
+        ContextExit::Exited(c) => Err(Trap::Exit(c)),
+        ContextExit::Trapped(t) => Err(Trap::from_code(t.code()).expect("a trap")),
+    }
+}
+
+/// Run `caller` with the serving child `server` on `lane`. The run is on its own thread, so a call
+/// no engine answers fails the test instead of stalling the suite, naming the test, its row (`row`,
+/// empty for a test of one), and the engine (`name`).
 fn run_on(
     (row, name): (&str, &str),
-    entry: Entry,
+    lane: Lane,
     caller: &str,
     server: &str,
-    handoff: bool,
 ) -> Result<Vec<Value>, Trap> {
     let (a, b) = (module(caller), module(server));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut host = Host::new();
-        // The caller's own module, as an embedder's instantiation records it: what a live
-        // self-serve grant over one of its exports offers its child (#744).
-        host.set_self_module(&std::sync::Arc::new(a.clone()));
-        host.set_handoff(handoff);
-        let args = [
-            host.grant_instantiator(),
-            host.grant_module(&b),
-            host.grant_budget(-1, 1 << 20, -1),
-            host.grant_clock(),
-        ];
-        let _ = tx.send(entry(&a, &args, &mut host));
+        let _ = tx.send(run_lane(lane, &a, &b));
     });
     let test = std::thread::current().name().unwrap_or("?").to_string();
     rx.recv_timeout(std::time::Duration::from_secs(60))
-        .unwrap_or_else(|e| {
-            panic!("the run hung ({e:?}): {test}, row {row:?}, on {name}, the handoff {handoff}")
-        })
+        .unwrap_or_else(|e| panic!("the run hung ({e:?}): {test}, row {row:?}, on {name}"))
 }
 
-/// Run `caller` with the serving child `server` on the tree-walker, natively on the bytecode engine's
-/// two executors, and on the Cranelift JIT, each with the direct handoff off and on, and answer their
-/// one result: every engine and transport answers as the tree-walker does with the handoff off.
+/// Run `caller` with the serving child `server` on Cooperative Bytecode, Parallel Bytecode, and
+/// Cranelift, and answer their one result: every engine must agree.
 fn run(caller: &str, server: &str) -> Result<Vec<Value>, Trap> {
     assert!(
         temen_runtime::compile_bytecode(&module(caller)).is_ok(),
@@ -218,36 +257,46 @@ fn run(caller: &str, server: &str) -> Result<Vec<Value>, Trap> {
 }
 
 /// Every engine of this file, by name.
-const ENGINES: [(&str, Entry); 4] = [
-    ("the tree-walker", tree_walker),
-    ("the bytecode engine", bytecode_engine),
-    ("executor 2", parallel),
-    ("the JIT", jit),
+const ENGINES: [(&str, Lane); 3] = [
+    (
+        "the bytecode engine",
+        Lane {
+            mode: RunMode::Cooperative,
+            cranelift: false,
+        },
+    ),
+    (
+        "executor 2",
+        Lane {
+            mode: RunMode::Parallel,
+            cranelift: false,
+        },
+    ),
+    (
+        "the JIT",
+        Lane {
+            mode: RunMode::Parallel,
+            cranelift: true,
+        },
+    ),
 ];
 
-/// Run `caller` with the serving child `server` on each of `engines` (the tree-walker first, the
-/// oracle), each with the direct handoff off and on, and answer the oracle's result, which every
-/// other run must give. `row` names the test's row in a hang's message (empty for a test of one).
+/// Run `caller` with the serving child `server` on each of `engines` (the first is the oracle) and
+/// answer the oracle's result, which every other run must give.
 fn agree(
     row: &str,
     caller: &str,
     server: &str,
-    engines: &[(&str, Entry)],
+    engines: &[(&str, Lane)],
 ) -> Result<Vec<Value>, Trap> {
-    let oracle = run_on((row, engines[0].0), engines[0].1, caller, server, false);
-    for &(name, entry) in engines {
-        for handoff in [false, true] {
-            if (name, handoff) == (engines[0].0, false) {
-                continue;
-            }
-            assert_eq!(
-                run_on((row, name), entry, caller, server, handoff),
-                oracle,
-                "{name} with the handoff {} answers as {} does",
-                if handoff { "on" } else { "off" },
-                engines[0].0,
-            );
-        }
+    let oracle = run_on((row, engines[0].0), engines[0].1, caller, server);
+    for &(name, lane) in &engines[1..] {
+        assert_eq!(
+            run_on((row, name), lane, caller, server),
+            oracle,
+            "{name} answers as {} does",
+            engines[0].0,
+        );
     }
     oracle
 }
@@ -927,7 +976,7 @@ fn a_serve_loop_that_returns_revokes_its_parked_handler_s_call() {
         "",
         &caller(call, ""),
         POLL_UNTIL_PARKED,
-        &[ENGINES[0], ENGINES[3]],
+        &[ENGINES[0], ENGINES[2]],
     );
     assert_eq!(r, Ok(vec![Value::I64(77 * 1_000_000 + CAP_REVOKED)]));
 }
@@ -978,7 +1027,7 @@ block 0 (va: i64, vb: i64) {{
   }}
 }}
 {rec}"#,
-        tag = temen_interp::GRANT_SERVE_LIVE_TAG as i32,
+        tag = temen_ir::GRANT_SERVE_LIVE_TAG as i32,
         grant = rec::grant("ge", 17536, 17600, 4, "vgh"),
         rec = rec::segment(17408, &child),
     )
@@ -1089,7 +1138,7 @@ fn a_serving_vcpu_s_end_revokes_its_parked_handler_s_call_at_once() {
             row,
             &caller(call, ""),
             &format!("{HANG_ADD}{server}"),
-            &[ENGINES[0], ENGINES[3]],
+            &[ENGINES[0], ENGINES[2]],
         );
         assert_eq!(
             r,
@@ -1238,7 +1287,7 @@ fn a_fibers_serve_op_is_the_running_vcpus() {
             row,
             &caller(call, ""),
             &format!("{HANG_ADD}{server}{HANG_ADD_HANDLERS}{POLL_IN_A_FIBER}"),
-            &[ENGINES[0], ENGINES[3]],
+            &[ENGINES[0], ENGINES[2]],
         );
         assert_eq!(
             r,
@@ -1292,7 +1341,7 @@ block 0 (vk: i64, vz: i64) {
         "",
         &caller(call, fibers),
         &server(ADDMUL_TYPES, ADDMUL),
-        &[ENGINES[0], ENGINES[3]],
+        &[ENGINES[0], ENGINES[2]],
     );
     assert_eq!(r, served(42_087));
 }
@@ -1422,7 +1471,7 @@ fn a_serve_loop_that_traps_revokes_its_parked_handler_s_call() {
         "block 2 () {\n  unreachable\n  }",
     );
     assert_ne!(server, POLL_UNTIL_PARKED);
-    let r = agree("", &caller(call, ""), &server, &[ENGINES[0], ENGINES[3]]);
+    let r = agree("", &caller(call, ""), &server, &[ENGINES[0], ENGINES[2]]);
     assert_eq!(r, Ok(vec![Value::I64(CAP_REVOKED)]));
 }
 
@@ -1516,7 +1565,7 @@ block 0 (va: i64, vb: i64) {
 "#,
     )
     .replace("memory 12", "memory 17");
-    let r = agree("", &caller(call, fiber), &server, &[ENGINES[0], ENGINES[3]]);
+    let r = agree("", &caller(call, fiber), &server, &[ENGINES[0], ENGINES[2]]);
     let Ok(v) = &r else {
         panic!("the parent ran: {r:?}")
     };
@@ -1549,7 +1598,7 @@ block 0 (va: i64, vb: i64) {
         "",
         &caller(IN_A_FIBER, ADDMUL_FIBER),
         &server(ADDMUL_TYPES, handler),
-        &[ENGINES[0], ENGINES[3]],
+        &[ENGINES[0], ENGINES[2]],
     );
     assert_eq!(r, served(42_080));
 }

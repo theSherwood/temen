@@ -8,10 +8,29 @@
 //! Gated `#![cfg(unix)]` like the other JIT differential suites.
 #![cfg(unix)]
 
-use temen_interp::put_results;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem};
 use temen_run::{
     instantiate, instantiate_with_imports, Backend, HostCap, Imports, Outcome, RunConfig, Value,
 };
+use temen_runtime::CapHandler;
+
+struct FnCap<F>(F);
+impl<F: Fn(u32, &[i64]) -> i64 + Send + Sync> CapHandler for FnCap<F> {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        CapOutcome::Ready(vec![(self.0)(op, args)])
+    }
+}
 
 /// Two **arbitrary-named** host-function imports — `add_seven` and `triple` — each its own handle but
 /// the same nominal interface (`HOST_PROC`), distinguished object-capability-style by which slot the
@@ -53,24 +72,14 @@ fn arbitrary_named_host_capabilities_bind_and_run() {
     let imports = Imports::new()
         .provide(
             "add_seven",
-            HostCap::host_proc(0, |_, _| {
-                Some((
-                    Box::new(|_op, args, out, _mem, _| put_results(out, &[args[0] + 7])),
-                    temen_interp::CapState::Stateless,
-                ))
-            }),
+            HostCap::cap_handler(0, || Arc::new(FnCap(|_op: u32, args: &[i64]| args[0] + 7))),
         )
         .provide(
             "triple",
-            HostCap::host_proc(0, |_, _| {
-                Some((
-                    Box::new(|_op, args, out, _mem, _| put_results(out, &[args[0] * 3])),
-                    temen_interp::CapState::Stateless,
-                ))
-            }),
+            HostCap::cap_handler(0, || Arc::new(FnCap(|_op: u32, args: &[i64]| args[0] * 3))),
         );
 
-    // Bound by name; runs interp + JIT under identical capabilities (interp == jit asserted inside).
+    // Bound by name; runs bytecode + JIT under identical capabilities.
     let instance = instantiate_with_imports(module, imports).expect("instantiate by name");
     let run = instance.call("_start", &[]).expect("run via the wrapper");
     assert_eq!(
@@ -86,7 +95,7 @@ fn arbitrary_named_host_capabilities_bind_and_run() {
 /// reach the *same* provider instance. The provider is a stateful cell (op 0 stores, op 1 loads):
 /// the guest stores 41 through the `kv.set` slot, loads through the `kv.get` slot, adds 1, and
 /// returns 42. A per-name (non-shared) grant would read a fresh cell (0) and return 1 — so the value
-/// itself proves the instance is shared. All three backends.
+/// itself proves the instance is shared. All backends.
 const MODULE_SRC: &str = "\
 memory 15
 export 0 func \"_start\" 0
@@ -112,22 +121,15 @@ fn module_bindings_share_one_instance() {
         // One provider, two fields: `set` is op 0, `get` is op 1 — one closure, one cell.
         let imports = Imports::new().provide_module(
             "kv",
-            HostCap::host_proc(0, |_, _| {
-                let mut cell = 0i64;
-                let h: temen_interp::HostProc = Box::new(move |op, args, out, _mem, _| {
-                    put_results(
-                        out,
-                        &[match op {
-                            0 => {
-                                cell = args[0];
-                                0
-                            }
-                            _ => cell,
-                        }],
-                    )
-                });
-                // The cell is guest-observable and nothing serializes it.
-                Some((h, temen_interp::CapState::Uncaptured))
+            HostCap::cap_handler(0, || {
+                let cell = AtomicI64::new(0);
+                Arc::new(FnCap(move |op: u32, args: &[i64]| match op {
+                    0 => {
+                        cell.store(args[0], Ordering::SeqCst);
+                        0
+                    }
+                    _ => cell.load(Ordering::SeqCst),
+                }))
             }),
             &[("set", 0), ("get", 1)],
         );
@@ -151,12 +153,7 @@ fn unbound_name_fails_closed() {
     // Provide only one of the two imports.
     let imports = Imports::new().provide(
         "add_seven",
-        HostCap::host_proc(0, |_, _| {
-            Some((
-                Box::new(|_op, args, out, _mem, _| put_results(out, &[args[0]])),
-                temen_interp::CapState::Stateless,
-            ))
-        }),
+        HostCap::cap_handler(0, || Arc::new(FnCap(|_op: u32, args: &[i64]| args[0]))),
     );
     let err = match instantiate_with_imports(module, imports) {
         Ok(_) => panic!("instantiation must fail closed when `triple` is unbound"),

@@ -22,10 +22,16 @@ mod repo_root_mod;
 
 use repo_root_mod::repo_root;
 
+use std::collections::VecDeque;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
-use temen_interp::{run_capture_reserved_with_host, Host, StreamRole, Trap};
-use temen_jit::JitOutcome;
+use temen_ir::{cap_id, handles};
+use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as run_runtime, CapHandler, GrantKind, InitialGrant,
+    RunConfig, RunMode,
+};
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
@@ -150,175 +156,62 @@ fn run_shell(
     run_shell_ex(stdin, env, files, args, &[])
 }
 
-/// As [`run_shell`], plus a **PATH registry** of external commands `(name, C source)`: each is compiled
-/// `--child-entry`, granted as a `Module`, and registered so an unknown command name in the script is
-/// `exec`'d as an external child (STAGE1.md §5) instead of `<cmd>: not found`. With no `cmds` (the
-/// [`run_shell`] case) `exec_lookup` always misses, so the `not found` path is unchanged.
-fn run_shell_ex(
-    stdin: &[u8],
-    env: &[(&str, &str)],
-    files: &[&str],
-    args: &[&str],
-    cmds: &[(&str, &str)],
-) -> (Vec<u8>, Vec<u8>) {
-    let src = format!("{SHIM}\n{RING}\n{SHELL_MAIN}");
-    let ir = c_to_ir(&src);
-    let raw = parse_module_raw(&ir)
-        .unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
-    let win = 1usize << raw.memory.expect("frontend declares a window").size_log2;
-
-    // The external command `Module`s (shared by both hosts), compiled with the spawnable child ABI.
-    let cmd_mods: Vec<(&str, temen_ir::Module)> = cmds
-        .iter()
-        .map(|&(name, csrc)| {
-            // Phase 3: keep the manifest — the spawn binds the child's slots. (The `__stage`
-            // ring runner needs no special linking: its region ops are chibicc `__vm_region_*`
-            // builtins, inline `call.cap`s dispatched on the runtime-minted region handles.)
-            let m = parse_module_raw(&c_to_ir_child(csrc)).expect("parse cmd");
-            verify_module(&m).expect("verify cmd");
-            // The `__stage` runner lays its ring maps out for a `1 << TEMEN_STAGE_LOG2` window (18
-            // natively) and pins its declared memory there with a pad; this assert makes any drift
-            // between the two loud instead of a ring mapped past the window.
-            if name == "__stage" {
-                assert_eq!(
-                    m.memory.map(|mm| mm.size_log2),
-                    Some(18),
-                    "__stage runner must declare memory 18 (its ring layout's window)"
-                );
-            }
-            (name, m)
-        })
-        .collect();
-
-    // Grant a personality + the spawn caps on one host; identical grant order across the two hosts keeps
-    // the handles equal (so the guest's reflection scan discovers the same handles on both, keeping the
-    // differential exact). The `Instantiator` (over the whole window) and a
-    // forwardable stdout `Stream` back the shell's `__spawn`/`exec_stdout`; the personality's fd-1 writes
-    // route to the same shared sink as the child's re-granted `Stream`, unifying their output.
-    let setup = |host: &mut Host| -> (temen_posix::Posix, i32, i32) {
-        // Ring pipelines (STAGE1.md item 6): regions minted by the shell are real OS shared-memory
-        // objects, so the JIT (parent map + child maps) gets hardware aliasing; the interpreter's
-        // software aliasing is backing-agnostic, so both hosts get the same factory (differential
-        // symmetry).
-        host.set_region_factory(temen_run::new_shared_region);
-        let sink = host.shared_stdout();
-        let out_h = host.grant_stream(StreamRole::Out);
-        let (in_h, in_fifo) = host.grant_input_pipe();
-        let inst_h = host.grant_instantiator();
-        let _as_h = host.grant_address_space(0, win as u64);
-        // The `Budget` every spawned command / ring stage's detached window is paid from (op 17),
-        // returned when the child ends: room for the widest pipeline's three concurrent stages.
-        let _budget_h = host.grant_budget(-1, 4 << 20, -1);
-        let cmd_handles: Vec<(&str, i32, u8)> = cmd_mods
-            .iter()
-            .map(|(n, m)| {
-                (
-                    *n,
-                    host.grant_module(m),
-                    m.memory.map_or(0, |mm| mm.size_log2),
-                )
-            })
-            .collect();
-        // The shell never `malloc`s, so the personality heap (top 64 KiB) is never touched — it just
-        // stays clear of the shell's globals and stack.
-        let (px_h, posix) =
-            temen_posix::grant(host, (win - (64 << 10)) as u64, win as u64, stdin.to_vec());
-        posix.set_interp_stdout_sink(sink);
-        posix.set_exec_stdout(out_h);
-        posix.set_exec_stdin(in_h, in_fifo);
-        for (n, h, wl) in &cmd_handles {
-            posix.register_command(n, *h, *wl);
-        }
-        for (k, v) in env {
-            posix.set_env(k, v);
-        }
-        for path in files {
-            posix.write_file(path, b"");
-        }
-        if !args.is_empty() {
-            posix.set_args(args);
-        }
-        (posix, px_h, inst_h)
-    };
-
-    let mut ih = Host::new();
-    let (iposix, ipx, iinst) = setup(&mut ih);
-    let mut jh = Host::new();
-    let (jposix, jpx, jinst) = setup(&mut jh);
-    assert_eq!(
-        (ipx, iinst),
-        (jpx, jinst),
-        "identical grant order → identical handles"
-    );
-
-    let m = temen_ir::resolve_imports_with(&raw, link_shim)
-        .unwrap_or_else(|e| panic!("resolve imports: {e:?}\n--- IR ---\n{ir}"));
-    verify_module(&m).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    let init = vec![0u8; win];
-
-    // Interpreter: the shell loops to EOF and returns 0 (or `exit`s, a `Trap::Exit`).
-    let mut fuel = 200_000_000u64;
-    // How the interp arm ended, kept for the differential message below: a dropped-output flake reads
-    // very differently depending on whether the shell returned normally or `exit`ed early, and the
-    // assertion used to discard it (#1430).
-    let iend = match run_capture_reserved_with_host(&m, 0, &[], &mut fuel, &init, 0, &mut ih).0 {
-        Ok(_) => "returned".to_string(),
-        Err(Trap::Exit(c)) => format!("exit({c})"),
-        Err(e) => panic!(
-            "interp trapped: {e:?}\n--- stdout so far ---\n{}\n--- IR (head) ---\n{}",
-            String::from_utf8_lossy(&iposix.stdout()),
-            &ir[..ir.len().min(400)]
-        ),
-    };
-    // JIT — given the module resolver + named-grant hooks op 17 needs.
-    let (jout, _) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[],
-        &temen_interp::MemLayout::image(init.clone()),
-        0,
-        0,
-        &mut jh,
-        None,
-    )
-    .expect("jit compiles");
-    assert!(
-        matches!(jout, JitOutcome::Returned(_) | JitOutcome::Exited(_)),
-        "jit ended abnormally: {jout:?}\n--- IR ---\n{ir}"
-    );
-
-    // Bytecode cooperative engine — the browser's wasm-safe entry (`posix_shell_exec` runs this exact
-    // path in the playground). External-command spawns (op 17) and concurrent ring pipelines
-    // (op 11 + `SharedRegion` + futex) run single-thread/clockless here; its output must match interp,
-    // making the differential interp==JIT==bytecode across the whole shell surface.
-    let bout = shell_bytecode_stdout(&m, &cmd_mods, win, stdin, env, files, args);
-    // Name both sides explicitly, and render them as text. `assert_eq!` labels its arguments `left`
-    // and `right`, and the old message ("bytecode … must match interp") did not say which was which —
-    // #1430 read the raw `left: [97, 10, 98, 10] / right: []` the wrong way round and spent its whole
-    // analysis on the coop engine, when the empty side was the OS-threaded interp (the #1022 defect).
-    // A differential assert that can be misread costs more than the characters it saves.
-    assert_eq!(
-        bout,
-        iposix.stdout(),
-        "ring/spawn differential mismatch — left is the BYTECODE coop engine, right is the \
-         OS-threaded INTERP (which ended {iend}).\n  bytecode: {:?}\n  interp:   {:?}",
-        String::from_utf8_lossy(&bout),
-        String::from_utf8_lossy(&iposix.stdout()),
-    );
-
-    (iposix.stdout(), jposix.stdout())
+struct ShellStreamCap {
+    posix: temen_posix::Posix,
+    in_fifo: Arc<Mutex<VecDeque<u8>>>,
 }
 
-/// Run the already-built shell module on the **bytecode cooperative engine** — the browser's wasm-safe
-/// entry ([`bytecode::compile_and_run_with_host`], the same one `posix_shell_exec` drives in the
-/// playground). Unlike [`run_shell_ex`]'s interp/JIT arms (OS threads + a wall clock), this is
-/// single-thread and clockless: external-command spawns (op 17) and concurrent ring pipelines
-/// (op 11 + `SharedRegion` + futex) run cooperatively — the browser-parity path slices 1–2 unblocked,
-/// plus the child-manifest binding this slice added (a chibicc command's `write` resolves).
-/// Regions use the default software backing (`VecBacking`) — no OS shared memory, exactly as the
-/// browser gets (memfd shm is native-only). Returns the personality's captured stdout.
+impl CapHandler for ShellStreamCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        if type_id != cap_id::STREAM {
+            return CapOutcome::Trap(Trap::CapFault);
+        }
+        match (handle, op) {
+            (1, 1) => {
+                let Some(m) = mem else {
+                    return CapOutcome::Ready(vec![temen_ir::errno::EFAULT]);
+                };
+                let ptr = args.first().copied().unwrap_or(0) as u64;
+                let len = args.get(1).copied().unwrap_or(0).max(0) as usize;
+                let mut buf = vec![0u8; len];
+                if len > 0 && m.read_bytes(ptr, &mut buf).is_err() {
+                    return CapOutcome::Ready(vec![temen_ir::errno::EFAULT]);
+                }
+                self.posix.push_stdout(&buf);
+                CapOutcome::Ready(vec![len as i64])
+            }
+            (2, 0) => {
+                let Some(m) = mem else {
+                    return CapOutcome::Ready(vec![temen_ir::errno::EFAULT]);
+                };
+                let ptr = args.first().copied().unwrap_or(0) as u64;
+                let cap = args.get(1).copied().unwrap_or(0).max(0) as usize;
+                let mut fifo = self.in_fifo.lock().unwrap_or_else(|e| e.into_inner());
+                let n = cap.min(fifo.len());
+                let chunk: Vec<u8> = fifo.drain(..n).collect();
+                drop(fifo);
+                if !chunk.is_empty() && m.write_bytes(ptr, &chunk).is_err() {
+                    return CapOutcome::Ready(vec![temen_ir::errno::EFAULT]);
+                }
+                CapOutcome::Ready(vec![n as i64])
+            }
+            (_, 2) => CapOutcome::Ready(vec![0]),
+            _ => CapOutcome::Trap(Trap::CapFault),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn shell_bytecode_stdout(
+fn run_shell_lane(
     m: &temen_ir::Module,
     cmd_mods: &[(&str, temen_ir::Module)],
     win: usize,
@@ -326,35 +219,76 @@ fn shell_bytecode_stdout(
     env: &[(&str, &str)],
     files: &[&str],
     args: &[&str],
+    mode: RunMode,
+    cranelift: bool,
 ) -> Vec<u8> {
-    let mut host = Host::new();
-    // NB: no `set_region_factory` — the cooperative engine uses the reference `VecBacking` (software
-    // aliasing, backing-agnostic), which is what the browser gets.
-    let sink = host.shared_stdout();
-    let out_h = host.grant_stream(StreamRole::Out);
-    let (in_h, in_fifo) = host.grant_input_pipe();
-    let _inst_h = host.grant_instantiator();
-    let _as_h = host.grant_address_space(0, win as u64);
-    // The `Budget` every spawned command / ring stage's detached window is paid from (op 17),
-    // returned when the child ends: room for the widest pipeline's three concurrent stages.
-    let _budget_h = host.grant_budget(-1, 4 << 20, -1);
-    let cmd_handles: Vec<(&str, i32, u8)> = cmd_mods
-        .iter()
-        .map(|(n, cm)| {
-            (
-                *n,
-                host.grant_module(cm),
-                cm.memory.map_or(0, |mm| mm.size_log2),
-            )
-        })
-        .collect();
-    let (_px_h, posix) = temen_posix::grant(
-        &mut host,
-        (win - (64 << 10)) as u64,
-        win as u64,
-        stdin.to_vec(),
-    );
-    posix.set_interp_stdout_sink(sink);
+    let eng = if cranelift {
+        compile_cranelift(m).expect("compile shell cranelift")
+    } else {
+        compile_bytecode(m).expect("compile shell bytecode")
+    };
+    let in_fifo = Arc::new(Mutex::new(VecDeque::new()));
+    let mut initial_grants = vec![
+        InitialGrant {
+            name: "stdout".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: 1,
+            },
+        },
+        InitialGrant {
+            name: "stdin".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: 2,
+            },
+        },
+        InitialGrant {
+            name: "instantiator".into(),
+            kind: GrantKind::Instantiator,
+        },
+        InitialGrant {
+            name: "addrspace".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: win as u64,
+            },
+        },
+        InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                mem: 4 << 20,
+                ..Limits::default()
+            }),
+        },
+    ];
+    let out_h = handles::pack(0, 1);
+    let in_h = handles::pack(1, 1);
+    let mut cmd_handles: Vec<(&str, i32, u8)> = Vec::with_capacity(cmd_mods.len());
+    for (n, cm) in cmd_mods {
+        let cmd_eng = if cranelift {
+            compile_cranelift(cm).expect("compile cmd cranelift")
+        } else {
+            compile_bytecode(cm).expect("compile cmd bytecode")
+        };
+        let slot = initial_grants.len() as u32;
+        initial_grants.push(InitialGrant {
+            name: String::new(),
+            kind: GrantKind::Module(cmd_eng),
+        });
+        cmd_handles.push((
+            *n,
+            handles::pack(slot, 1),
+            cm.memory.map_or(0, |mm| mm.size_log2),
+        ));
+    }
+
+    let posix =
+        temen_posix::Posix::new_runtime((win - (64 << 10)) as u64, win as u64, stdin.to_vec());
+    let stream_cap: Arc<dyn CapHandler> = Arc::new(ShellStreamCap {
+        posix: posix.clone(),
+        in_fifo: Arc::clone(&in_fifo),
+    });
     posix.set_exec_stdout(out_h);
     posix.set_exec_stdin(in_h, in_fifo);
     for (n, h, wl) in &cmd_handles {
@@ -369,16 +303,112 @@ fn shell_bytecode_stdout(
     if !args.is_empty() {
         posix.set_args(args);
     }
-    let mut fuel = 200_000_000u64;
-    match temen_run::bytecode_cap_run(m, 0, &[], &mut fuel, &mut host) {
-        Some(Ok(_)) | Some(Err(Trap::Exit(_))) => {}
-        Some(Err(e)) => panic!(
-            "bytecode trapped: {e:?}\n--- stdout so far ---\n{}",
-            String::from_utf8_lossy(&posix.stdout())
+
+    let mut cfg = RunConfig {
+        mode,
+        limits: Limits {
+            fuel: 200_000_000,
+            ..Limits::default()
+        },
+        caps: stream_cap,
+        initial_grants,
+        ..RunConfig::default()
+    };
+    posix.configure_run(&mut cfg);
+    let exit = run_runtime(eng, 0, &[], cfg).exit;
+    assert!(
+        matches!(
+            exit,
+            ContextExit::Returned(_) | ContextExit::Exited(_) | ContextExit::Trapped(Trap::Exit(_))
         ),
-        None => panic!("bytecode engine declined the shell module (fell back to the tree-walker)"),
-    }
+        "shell ended abnormally ({mode:?}, cranelift={cranelift}): {exit:?}\n--- stdout so far ---\n{}",
+        String::from_utf8_lossy(&posix.stdout())
+    );
     posix.stdout()
+}
+
+/// As [`run_shell`], plus a **PATH registry** of external commands `(name, C source)`. Runs
+/// Cooperative Bytecode, Parallel Bytecode, and Cranelift natively via `temen-runtime`, asserting
+/// Cooperative Bytecode == Parallel Bytecode and returning `(parallel_bytecode_stdout, cranelift_stdout)`.
+fn run_shell_ex(
+    stdin: &[u8],
+    env: &[(&str, &str)],
+    files: &[&str],
+    args: &[&str],
+    cmds: &[(&str, &str)],
+) -> (Vec<u8>, Vec<u8>) {
+    let src = format!("{SHIM}\n{RING}\n{SHELL_MAIN}");
+    let ir = c_to_ir(&src);
+    let raw = parse_module_raw(&ir)
+        .unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
+    let win = 1usize << raw.memory.expect("frontend declares a window").size_log2;
+
+    let cmd_mods: Vec<(&str, temen_ir::Module)> = cmds
+        .iter()
+        .map(|&(name, csrc)| {
+            let m = parse_module_raw(&c_to_ir_child(csrc)).expect("parse cmd");
+            verify_module(&m).expect("verify cmd");
+            if name == "__stage" {
+                assert_eq!(
+                    m.memory.map(|mm| mm.size_log2),
+                    Some(18),
+                    "__stage runner must declare memory 18 (its ring layout's window)"
+                );
+            }
+            (name, m)
+        })
+        .collect();
+
+    let m = temen_ir::resolve_imports_with(&raw, link_shim)
+        .unwrap_or_else(|e| panic!("resolve imports: {e:?}\n--- IR ---\n{ir}"));
+    verify_module(&m).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
+
+    let coop_out = run_shell_lane(
+        &m,
+        &cmd_mods,
+        win,
+        stdin,
+        env,
+        files,
+        args,
+        RunMode::Cooperative,
+        false,
+    );
+    let par_out = run_shell_lane(
+        &m,
+        &cmd_mods,
+        win,
+        stdin,
+        env,
+        files,
+        args,
+        RunMode::Parallel,
+        false,
+    );
+    assert_eq!(
+        coop_out,
+        par_out,
+        "shell differential mismatch — coop vs parallel bytecode.\n  coop: {:?}\n  par:  {:?}",
+        String::from_utf8_lossy(&coop_out),
+        String::from_utf8_lossy(&par_out),
+    );
+    let jit_out = if temen_jit::fiber_supported() {
+        run_shell_lane(
+            &m,
+            &cmd_mods,
+            win,
+            stdin,
+            env,
+            files,
+            args,
+            RunMode::Parallel,
+            true,
+        )
+    } else {
+        par_out.clone()
+    };
+
+    (par_out, jit_out)
 }
 
 /// The headline milestone: a real script runs through the shell loop end to end on the personality,

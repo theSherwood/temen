@@ -65,25 +65,22 @@ block 2 (v4: i32) {
 ";
 
 /// Run `src` on the JIT with a counted-fuel budget of `budget`; returns the outcome and the *remaining*
-/// fuel the guest wrote back into the cell.
+/// fuel left unspent.
 fn jit_fuel(src: &str, args: &[i64], budget: u64) -> (JitOutcome, u64) {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut host = temen_interp::Host::new();
-    let opts = temen_run::JitCapOpts {
-        fuel: Some(budget),
-        ..temen_run::JitCapOpts::default()
+    let eng = temen_runtime::compile_cranelift(&m).expect("jit compiles");
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = budget;
+    let out = temen_runtime::run(eng, 0, args, cfg);
+    let outcome = match out.exit {
+        temen_kernel::ContextExit::Returned(v) => JitOutcome::Returned(v),
+        temen_kernel::ContextExit::Exited(_) => JitOutcome::Trapped(TrapKind::Unreachable),
+        temen_kernel::ContextExit::Trapped(t) => JitOutcome::Trapped(
+            TrapKind::from_code(t.code() as u32).unwrap_or(TrapKind::Unreachable),
+        ),
     };
-    let (outcome, _) = temen_run::jit_cap_run_opts(
-        &m,
-        0,
-        args,
-        &temen_interp::MemLayout::image(Vec::new()),
-        &mut host,
-        opts,
-    )
-    .expect("jit compiles");
-    (outcome, host.fuel_left())
+    (outcome, budget.saturating_sub(out.fuel_used))
 }
 
 #[test]
@@ -1346,48 +1343,49 @@ fn jit_fuel_an_installed_units_fiber_charges_the_vcpu_that_resumes_it() {
     verify_module(&m).expect("verify");
     let mut init = vec![0u8; 20480 + blob.len()];
     init[20480..].copy_from_slice(&blob);
-    // The tree-walker: its answer and what it charged.
-    let mut host = temen_interp::Host::new();
-    let jit = temen_run::grant_jit_fibers(&mut host, &m, 4);
     let budget = 50_000_000u64;
-    let mut left = budget;
-    let oracle = temen_interp::run_capture_reserved_with_host(
-        &m,
+    let make_cfg = |mode: temen_runtime::RunMode| {
+        let mut cfg = temen_runtime::RunConfig {
+            mode,
+            init_mem: Some(init.clone()),
+            ..temen_runtime::RunConfig::default()
+        }
+        .with_jit(4);
+        cfg.limits.fuel = budget;
+        cfg
+    };
+    let jit_handle = i64::from(temen_ir::handles::pack(0, 1));
+    // Bytecode oracle: its answer and what it charged.
+    let bc_eng = temen_runtime::compile_bytecode(&m).expect("bytecode compiles it");
+    let bc_out = temen_runtime::run(
+        bc_eng,
         0,
-        &[Value::I32(jit)],
-        &mut left,
-        &init,
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        &mut host,
-    )
-    .0
-    .expect("the tree-walker runs it");
-    let [Value::I64(answer)] = oracle[..] else {
-        panic!("the tree-walker answered {oracle:?}");
+        &[jit_handle],
+        make_cfg(temen_runtime::RunMode::Cooperative),
+    );
+    let temen_kernel::ContextExit::Returned(bc_vals) = bc_out.exit else {
+        panic!("bytecode ended abnormally: {:?}", bc_out.exit);
+    };
+    let [answer] = bc_vals[..] else {
+        panic!("bytecode answered {bc_vals:?}");
     };
     assert_eq!(answer % 1000, 7, "the fiber returned 7");
-    let oracle_charge = budget - left;
-    // The JIT's own route (`jit_cap_run`, which meters the run on its host's node).
-    let mut host = temen_interp::Host::new();
-    let jit = temen_run::grant_jit_fibers(&mut host, &m, 4);
-    let (out, _) = temen_run::jit_cap_run(
-        &m,
+    let oracle_charge = bc_out.fuel_used;
+    // Cranelift JIT via temen_runtime.
+    let cl_eng = temen_runtime::compile_cranelift(&m).expect("cranelift compiles it");
+    let cl_out = temen_runtime::run(
+        cl_eng,
         0,
-        &[jit as i64],
-        &temen_interp::MemLayout::image(init),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        4,
-        &mut host,
-        None,
-    )
-    .expect("the JIT compiles it");
+        &[jit_handle],
+        make_cfg(temen_runtime::RunMode::Parallel),
+    );
     assert!(
-        matches!(out, JitOutcome::Returned(ref v) if v == &[answer]),
-        "{out:?}: what the root saw spent, and the fiber's 7, as the oracle's {answer}"
+        matches!(cl_out.exit, temen_kernel::ContextExit::Returned(ref v) if v == &[answer]),
+        "{:?}: what the root saw spent, and the fiber's 7, as bytecode's {answer}",
+        cl_out.exit
     );
     assert_eq!(
-        temen_interp::DEFAULT_FUEL - host.fuel_left(),
-        oracle_charge,
-        "the JIT charges what the oracle charges"
+        cl_out.fuel_used, oracle_charge,
+        "the JIT charges what the bytecode oracle charges"
     );
 }

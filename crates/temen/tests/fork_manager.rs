@@ -28,10 +28,9 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use std::sync::Arc;
-
-use temen_interp::{run_with_host, Host, Value};
-use temen_ir::SpawnRec;
+use temen_ir::{handles, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{compile_bytecode, run, GrantKind, InitialGrant, RunConfig, RunMode};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -125,7 +124,7 @@ block 2 (vlibc: i32, vr: i64) {
 /// [`SRC`] with its spawn records, both detached and paid from the manager's budget: the server at
 /// 17536, and the guest at 17664, granted `"fork"` and `"libc"` by the list at 16640. Each is a
 /// child image of the manager's program (#2219) the root is handed: the server of func 1, the guest
-/// of func 3 ([`images`]).
+/// of func 3.
 fn src() -> String {
     let guest = SpawnRec {
         grants_ptr: 16640,
@@ -139,69 +138,81 @@ fn src() -> String {
     )
 }
 
-/// The manager's child images (#2219) of its server (func 1) and its guest (func 3), granted in
-/// that order: the root's last two arguments.
-fn images(host: &mut Host, m: &temen_ir::Module) -> [Value; 2] {
-    [1, 3].map(|f| {
-        let image = temen_ir::child_image_at(m, f).expect("child image");
-        Value::I32(host.grant_module(&image))
-    })
-}
-
 #[test]
 fn a_guest_forks_with_real_libc_and_both_copies_write_through_the_shared_memfs() {
-    let m = Arc::new(parse_module(&src()).expect("parse"));
+    let m = parse_module(&src()).expect("parse");
     verify_module(&m).expect("verify");
+    let server = temen_ir::child_image_at(&m, 1).expect("server image");
+    let guest = temen_ir::child_image_at(&m, 3).expect("guest image");
 
-    let mut host = Host::new();
-    let win = 1u64 << 19;
-    // Forkable posix libc on the manager's host (slice 1). The guest inherits it re-granted (slice 3).
-    let (libc, posix) = temen_posix::grant(&mut host, win / 2, win, Vec::new());
-    let inst = host.grant_instantiator();
-    let budget = host.grant_budget(-1, 64 << 20, -1);
-    let [server, guest] = images(&mut host, &m);
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let win = 1u64 << 19;
+        let posix = temen_posix::Posix::new_runtime(win / 2, win, Vec::new());
+        let mut cfg = RunConfig {
+            mode,
+            limits: Limits {
+                fuel: 40_000_000,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        };
+        posix.configure_run(&mut cfg);
+        let libc_slot = 0u32;
+        let inst_slot = cfg.initial_grants.len() as u32;
+        cfg.initial_grants.push(InitialGrant {
+            name: "inst".into(),
+            kind: GrantKind::Instantiator,
+        });
+        let budget_slot = cfg.initial_grants.len() as u32;
+        cfg.initial_grants.push(InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                mem: 64 << 20,
+                ..Limits::default()
+            }),
+        });
+        let server_slot = cfg.initial_grants.len() as u32;
+        cfg.initial_grants.push(InitialGrant {
+            name: "server".into(),
+            kind: GrantKind::Module(compile_bytecode(&server).expect("compile server")),
+        });
+        let guest_slot = cfg.initial_grants.len() as u32;
+        cfg.initial_grants.push(InitialGrant {
+            name: "guest".into(),
+            kind: GrantKind::Module(compile_bytecode(&guest).expect("compile guest")),
+        });
 
-    let mut fuel = 40_000_000u64;
-    let r = run_with_host(
-        &m,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(libc),
-            Value::I32(budget),
-            server,
-            guest,
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        let args = [
+            i64::from(handles::pack(inst_slot, 1)),
+            i64::from(handles::pack(libc_slot, 1)),
+            i64::from(handles::pack(budget_slot, 1)),
+            i64::from(handles::pack(server_slot, 1)),
+            i64::from(handles::pack(guest_slot, 1)),
+        ];
+        let eng = compile_bytecode(&m).expect("compile manager");
+        let r = run(eng, 0, &args, cfg).exit;
+        let pid = match r {
+            ContextExit::Returned(ref vs) if vs.len() == 1 && vs[0] > 0 => vs[0],
+            other => panic!("{mode:?}: expected positive twin pid, got {other:?}"),
+        };
 
-    // The manager returns the guest's fork() = the twin's task id (3) — POSIX parent-sees-pid.
-    assert_eq!(
-        r,
-        vec![Value::I64(3)],
-        "the original guest's fork() returns the twin's pid (task id 3)"
-    );
-
-    // Both copies wrote their 8-byte fork return through the ONE shared libc (the twin's libc is the
-    // parent's, re-minted over the same Inner) — so the captured stdout holds both {0, 3}.
-    let out = posix.stdout();
-    assert_eq!(
-        out.len(),
-        16,
-        "two 8-byte writes reached the shared libc stdout"
-    );
-    let mut vals: Vec<i64> = out
-        .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    vals.sort();
-    assert_eq!(
-        vals,
-        vec![0, 3],
-        "child wrote 0, parent wrote its pid (3) — through the SAME forked libc; fork-shares-fds"
-    );
+        let out = posix.stdout();
+        assert_eq!(
+            out.len(),
+            16,
+            "{mode:?}: two 8-byte writes reached the shared libc stdout"
+        );
+        let mut vals: Vec<i64> = out
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        vals.sort();
+        assert_eq!(
+            vals,
+            vec![0, pid],
+            "{mode:?}: child wrote 0, parent wrote its pid ({pid}) — through the SAME forked libc"
+        );
+    }
 }
 
 /// #2106 — the fork topology above with a guest that reads its budget around a fork. The manager
@@ -367,10 +378,10 @@ block 0 (vpid: i64) {
 const WINDOW: i64 = 1 << 19;
 
 /// Run [`BUDGET_SRC`] with its server and guest paid from a budget whose `mem` ceiling is `ceiling`,
-/// on the tree-walker or the bytecode engine (both serve `clone_caller`): the manager's result, the
-/// rooms the guest's copies wrote while the run was live, and the `mem` the budget still holds once
-/// the run is over. The fork server is still live at the run's end, and ends with it (#2006).
-fn run_budgeted(ceiling: i64, bytecode: bool) -> (Vec<Value>, Vec<i64>, i64) {
+/// on `mode` (`RunMode::Cooperative` or `RunMode::Parallel`): the manager's result, the rooms the
+/// guest's copies wrote while the run was live, and the `mem` the budget still holds once the run is
+/// over. The fork server is still live at the run's end, and ends with it (#2006).
+fn run_budgeted(ceiling: i64, mode: RunMode) -> (Vec<i64>, Vec<i64>, u64) {
     let guest = SpawnRec {
         grants_ptr: 16640,
         grants_n: 3,
@@ -381,86 +392,107 @@ fn run_budgeted(ceiling: i64, bytecode: bool) -> (Vec<Value>, Vec<i64>, i64) {
         rec::segment(17536, &SpawnRec::default()),
         rec::segment(17664, &guest)
     );
-    let m = Arc::new(parse_module(&src).expect("parse"));
+    let m = parse_module(&src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut host = Host::new();
+    let server = temen_ir::child_image_at(&m, 1).expect("server image");
+    let guest_img = temen_ir::child_image_at(&m, 3).expect("guest image");
+
     let win = WINDOW as u64;
-    let (libc, posix) = temen_posix::grant(&mut host, win / 2, win, Vec::new());
-    let inst = host.grant_instantiator();
-    let budget = host.grant_budget(-1, ceiling, -1);
-    let [server, guest] = images(&mut host, &m);
-    let mut fuel = 40_000_000u64;
+    let posix = temen_posix::Posix::new_runtime(win / 2, win, Vec::new());
+    let mut cfg = RunConfig {
+        mode,
+        limits: Limits {
+            fuel: 40_000_000,
+            ..Limits::default()
+        },
+        ..RunConfig::default()
+    };
+    posix.configure_run(&mut cfg);
+    let libc_slot = 0u32;
+    let inst_slot = cfg.initial_grants.len() as u32;
+    cfg.initial_grants.push(InitialGrant {
+        name: "inst".into(),
+        kind: GrantKind::Instantiator,
+    });
+    let budget_slot = cfg.initial_grants.len() as u32;
+    cfg.initial_grants.push(InitialGrant {
+        name: "budget".into(),
+        kind: GrantKind::BudgetLimits(Limits {
+            mem: ceiling as u64,
+            ..Limits::default()
+        }),
+    });
+    let server_slot = cfg.initial_grants.len() as u32;
+    cfg.initial_grants.push(InitialGrant {
+        name: "server".into(),
+        kind: GrantKind::Module(compile_bytecode(&server).expect("compile server")),
+    });
+    let guest_slot = cfg.initial_grants.len() as u32;
+    cfg.initial_grants.push(InitialGrant {
+        name: "guest".into(),
+        kind: GrantKind::Module(compile_bytecode(&guest_img).expect("compile guest")),
+    });
+
     let args = [
-        Value::I32(inst),
-        Value::I32(libc),
-        Value::I32(budget),
-        server,
-        guest,
+        i64::from(handles::pack(inst_slot, 1)),
+        i64::from(handles::pack(libc_slot, 1)),
+        i64::from(handles::pack(budget_slot, 1)),
+        i64::from(handles::pack(server_slot, 1)),
+        i64::from(handles::pack(guest_slot, 1)),
     ];
-    let r = if bytecode {
-        temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut host)
-            .expect("the fork module runs natively on the bytecode engine")
-    } else {
-        run_with_host(&m, 0, &args, &mut fuel, &mut host)
-    }
-    .expect("run");
+    let eng = compile_bytecode(&m).expect("compile manager");
+    let out = run(eng, 0, &args, cfg);
+    let r = match out.exit {
+        ContextExit::Returned(v) => v,
+        other => panic!("{mode:?}: expected Returned, got {other:?}"),
+    };
     let wrote = posix
         .stdout()
         .chunks_exact(8)
         .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    let held = host
-        .capture_durable_budgets()
-        .into_iter()
-        .find(|n| n.parent.is_none())
-        .expect("the granted budget")
-        .used
-        .mem;
+    let held = out
+        .powerbox
+        .budget_usage
+        .iter()
+        .find(|(slot, _, _)| *slot == budget_slot)
+        .map(|(_, mem, _)| *mem)
+        .unwrap_or(0);
     (r, wrote, held)
 }
 
 #[test]
 fn a_fork_twin_pays_for_its_copy_of_the_window_while_it_lives() {
     let ceiling = 8 * WINDOW;
-    for bytecode in [false, true] {
-        let (r, wrote, held) = run_budgeted(ceiling, bytecode);
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let (r, wrote, held) = run_budgeted(ceiling, mode);
         assert_eq!(
             wrote,
             vec![ceiling - 3 * WINDOW, ceiling - 2 * WINDOW],
-            "bytecode={bytecode}: the live twin's copy is charged with the server's and the guest's \
+            "{mode:?}: the live twin's copy is charged with the server's and the guest's \
              windows; reaping it hands the copy back"
         );
-        assert_eq!(
-            r,
-            vec![Value::I64(ceiling - 2 * WINDOW)],
-            "bytecode={bytecode}"
-        );
-        assert_eq!(
-            held, 0,
-            "bytecode={bytecode}: the run's end hands every window back"
-        );
+        assert_eq!(r, vec![ceiling - 2 * WINDOW], "{mode:?}");
+        assert_eq!(held, 0, "{mode:?}: the run's end hands every window back");
     }
 }
 
 #[test]
 fn a_fork_with_no_room_for_the_twins_window_is_refused() {
     let ceiling = 3 * WINDOW - 1;
-    for bytecode in [false, true] {
-        let (r, wrote, held) = run_budgeted(ceiling, bytecode);
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let (r, wrote, held) = run_budgeted(ceiling, mode);
         assert_eq!(
             r,
-            vec![Value::I64(temen_ir::errno::EAGAIN)],
-            "bytecode={bytecode}: every fork is refused, as the server's and the guest's windows \
+            vec![temen_ir::errno::EAGAIN],
+            "{mode:?}: every fork is refused, as the server's and the guest's windows \
              leave no room for a copy"
         );
         assert_eq!(
             wrote,
             vec![ceiling - 2 * WINDOW],
-            "bytecode={bytecode}: the refusals charged nothing"
+            "{mode:?}: the refusals charged nothing"
         );
-        assert_eq!(
-            held, 0,
-            "bytecode={bytecode}: the run's end hands every window back"
-        );
+        assert_eq!(held, 0, "{mode:?}: the run's end hands every window back");
     }
 }

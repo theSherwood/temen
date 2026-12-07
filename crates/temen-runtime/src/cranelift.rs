@@ -412,7 +412,21 @@ impl CraneliftBridge {
             .domain
             .evaluate_poll(flags, upcall_depth as usize)
         {
-            PollAction::Continue => Ok(None),
+            PollAction::Continue => {
+                if self
+                    .world
+                    .domain
+                    .hooks()
+                    .should_restart_park(self.world.domain.id)
+                {
+                    Ok(None)
+                } else {
+                    Ok(Some(BridgeCapOutcome::Interrupted {
+                        upcall: None,
+                        restart: false,
+                    }))
+                }
+            }
             PollAction::Terminate(t) => Err(self.terminal_trap(t)),
             PollAction::Freeze => {
                 if self.world.trigger_window_freeze() {

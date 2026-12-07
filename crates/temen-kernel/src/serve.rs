@@ -98,6 +98,10 @@ pub struct SvcRequest {
     /// pager domain that copies the supplied page bytes into the faulting child synchronously on
     /// handler return (zero TOCTOU between enqueue and concurrent server pop).
     pub page_sink_id: Option<u64>,
+    /// Calling domain that enqueued this live-offer request (`None` for host-enqueued requests).
+    /// Used by `self.reap` (`FORK.md §8.6`) to scope child reaping strictly to the caller's own
+    /// forked twins.
+    pub caller_domain: Option<DomainId>,
 }
 
 struct InFlight {
@@ -233,7 +237,29 @@ impl ServeQueue {
         args: Vec<i64>,
         reply_waitable: WaitableId,
     ) -> Result<(CallId, Arc<SvcReplySlot>), i64> {
-        self.enqueue_with_sink(waits, export_idx, op, args, reply_waitable, None)
+        self.enqueue_inner(waits, None, export_idx, op, args, reply_waitable, None)
+    }
+
+    /// Like [`Self::enqueue`], tagging the request with the calling [`DomainId`] so `self.reap`
+    /// scopes forked twins strictly to the caller that forked them (`FORK.md §8.6`).
+    pub fn enqueue_from_domain(
+        &self,
+        waits: &WaitIndex,
+        caller_domain: DomainId,
+        export_idx: u32,
+        op: u32,
+        args: Vec<i64>,
+        reply_waitable: WaitableId,
+    ) -> Result<(CallId, Arc<SvcReplySlot>), i64> {
+        self.enqueue_inner(
+            waits,
+            Some(caller_domain),
+            export_idx,
+            op,
+            args,
+            reply_waitable,
+            None,
+        )
     }
 
     /// Like [`Self::enqueue`], tagging the request with an optional pre-registered §2.2
@@ -241,6 +267,28 @@ impl ServeQueue {
     pub fn enqueue_with_sink(
         &self,
         waits: &WaitIndex,
+        export_idx: u32,
+        op: u32,
+        args: Vec<i64>,
+        reply_waitable: WaitableId,
+        page_sink_id: Option<u64>,
+    ) -> Result<(CallId, Arc<SvcReplySlot>), i64> {
+        self.enqueue_inner(
+            waits,
+            None,
+            export_idx,
+            op,
+            args,
+            reply_waitable,
+            page_sink_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_inner(
+        &self,
+        waits: &WaitIndex,
+        caller_domain: Option<DomainId>,
         export_idx: u32,
         op: u32,
         args: Vec<i64>,
@@ -266,6 +314,7 @@ impl ServeQueue {
                 reply_waitable,
                 reply: Arc::clone(&reply),
                 page_sink_id,
+                caller_domain,
             });
             (call_id, reply)
         };

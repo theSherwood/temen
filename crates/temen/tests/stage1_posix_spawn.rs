@@ -21,16 +21,55 @@
 #![cfg(unix)]
 
 use std::process::Command;
+use std::sync::Arc;
 
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, StreamRole, Trap};
-use temen_ir::Resolved;
-use temen_jit::JitOutcome;
+use temen_ir::{cap_id, handles, Resolved};
+use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as run_runtime, CapHandler, GrantKind, InitialGrant,
+    RunConfig, RunMode,
+};
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
 #[path = "support/chibicc.rs"]
 mod chibicc_mod;
 use chibicc_mod::chibicc;
+
+struct ShellStdoutCap {
+    posix: temen_posix::Posix,
+}
+
+impl CapHandler for ShellStdoutCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        if type_id == cap_id::STREAM && handle == 1 && op == 1 {
+            let Some(m) = mem else {
+                return CapOutcome::Ready(vec![temen_ir::errno::EFAULT]);
+            };
+            let ptr = args.first().copied().unwrap_or(0) as u64;
+            let len = args.get(1).copied().unwrap_or(0).max(0) as usize;
+            let mut buf = vec![0u8; len];
+            if len > 0 && m.read_bytes(ptr, &mut buf).is_err() {
+                return CapOutcome::Ready(vec![temen_ir::errno::EFAULT]);
+            }
+            self.posix.push_stdout(&buf);
+            return CapOutcome::Ready(vec![len as i64]);
+        }
+        if type_id == cap_id::STREAM && op == 2 {
+            return CapOutcome::Ready(vec![0]);
+        }
+        CapOutcome::Trap(temen_kernel::Trap::CapFault)
+    }
+}
 
 /// Compile `src` to text IR; `child_entry` selects the §14 spawnable entry ABI.
 fn c_to_ir(src: &str, child_entry: bool) -> String {
@@ -151,99 +190,119 @@ int main(void){
 }
 "#;
 
-/// Link the shim's import names — the shell demo's one resolver ([`temen_run::shell_demo_resolver`]):
-/// `__px_*` through [`temen_posix::resolve`], `__spawn_rec` the shell's own `Instantiator` op 17 (its
-/// join is chibicc's `__vm_instantiate_join` builtin, op 1). No handle is baked at link: each lowered
-/// `call.cap` dispatches on the guest's own
-/// handle operand, discovered at run time via `__vm_cap_count`/`__vm_cap_at` reflection (§3c
-/// protection at the boundary, IMPORTS.md §2.3 dynamic mode).
+/// Link the shim's import names — the shell demo's one resolver ([`temen_run::shell_demo_resolver`]).
 fn link_shim(name: &str) -> Option<Resolved> {
     temen_run::shell_demo_resolver(name)
 }
 
-/// Run the shell with `argv` (`argv[0]` = shell name, `argv[1]` = command, `argv[2..]` = its args);
-/// return (status, unified stdout). Both the shell's own output and a spawned command's output land in
-/// the one shared sink.
+/// Run the shell with `argv` on Cooperative Bytecode, Parallel Bytecode, or Cranelift.
 fn run(
     shell: &temen_ir::Module,
     cmd: &temen_ir::Module,
     argv: &[&str],
-    jit: bool,
+    mode: RunMode,
+    cranelift: bool,
 ) -> (i64, Vec<u8>) {
-    let win = 1usize << shell.memory.expect("shell window").size_log2;
-    let mut host = Host::new();
-    let sink = host.shared_stdout(); // the child's re-granted Stream writes here…
-    let out_h = host.grant_stream(StreamRole::Out);
-    let _inst_h = host.grant_instantiator();
-    let echo_h = host.grant_module(cmd);
-    let _budget_h = host.grant_budget(-1, 1 << 20, -1); // the command's window is paid from this
-                                                        // The personality's heap sits in the top 64 KiB, clear of the shell's data/stack (a lean shell
-                                                        // never `malloc`s, so this region stays untouched).
-    let (_px_h, posix) =
-        temen_posix::grant(&mut host, (win - (64 << 10)) as u64, win as u64, Vec::new());
-    posix.set_interp_stdout_sink(sink); // …and the shell's own fd-1 writes land in the same sink.
+    let m = temen_ir::resolve_imports_with(shell, link_shim).expect("resolve");
+    verify_module(&m).expect("verify shell");
+    let win = 1u64 << m.memory.expect("shell window").size_log2;
+
+    let (eng, cmd_eng) = if cranelift {
+        (
+            compile_cranelift(&m).expect("compile shell cranelift"),
+            compile_cranelift(cmd).expect("compile cmd cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(&m).expect("compile shell bytecode"),
+            compile_bytecode(cmd).expect("compile cmd bytecode"),
+        )
+    };
+
+    let posix = temen_posix::Posix::new_runtime(win - (64 << 10), win, Vec::new());
+    let stream_cap: Arc<dyn CapHandler> = Arc::new(ShellStdoutCap {
+        posix: posix.clone(),
+    });
+    let out_h = handles::pack(0, 1);
+    let echo_h = handles::pack(2, 1);
     posix.set_exec_stdout(out_h);
     posix.register_command("echo", echo_h, cmd.memory.map_or(0, |mm| mm.size_log2));
     posix.set_args(argv);
 
-    let m = temen_ir::resolve_imports_with(shell, link_shim).expect("resolve");
-    verify_module(&m).expect("verify shell");
-    let init = vec![0u8; win];
-
-    if jit {
-        let (jo, _) =
-            temen_run::jit_cap_run(&m, 0, &[], &MemLayout::image(init), 0, 0, &mut host, None)
-                .expect("jit");
-        let code = match jo {
-            JitOutcome::Returned(ref s) => s.first().copied().unwrap_or(0),
-            JitOutcome::Exited(c) => c as i64,
-            ref o => panic!("jit ended abnormally: {o:?}"),
-        };
-        (code, posix.stdout())
-    } else {
-        let mut fuel = 200_000_000u64;
-        let res = run_capture_reserved_with_host(&m, 0, &[], &mut fuel, &init, 0, &mut host);
-        let code = match res.0 {
-            Ok(ref v) => match v.first() {
-                Some(temen_interp::Value::I32(x)) => *x as i64,
-                Some(temen_interp::Value::I64(x)) => *x,
-                _ => 0,
+    let mut cfg = RunConfig {
+        mode,
+        limits: Limits {
+            fuel: 200_000_000,
+            ..Limits::default()
+        },
+        caps: stream_cap,
+        initial_grants: vec![
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: 1,
+                },
             },
-            Err(Trap::Exit(c)) => c as i64,
-            Err(e) => panic!("interp trapped: {e:?}"),
-        };
-        (code, posix.stdout())
-    }
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "echo".into(),
+                kind: GrantKind::Module(cmd_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    posix.configure_run(&mut cfg);
+
+    let out = run_runtime(eng, 0, &[], cfg).exit;
+    let code = match out {
+        ContextExit::Returned(ref s) => s.first().copied().unwrap_or(0),
+        ContextExit::Exited(c) => i64::from(c),
+        other => panic!("ended abnormally: {other:?}"),
+    };
+    (code, posix.stdout())
 }
 
 /// A shell on the real POSIX personality dispatches an unknown command to a spawned external child
 /// (echoing its argv to the shared sink, its `argc` the shell's status), handles a builtin without
-/// spawning, and reports `not found` — identically on both backends. This is op 17 folded onto the
-/// personality's `exec` surface, stdout unified through the `Host` sink.
+/// spawning, and reports `not found` — identically across Cooperative Bytecode, Parallel Bytecode,
+/// and Cranelift.
 #[test]
 fn posix_shell_spawns_external_command() {
     let shell = parse_module_raw(&c_to_ir(SHELL, false)).expect("parse shell");
-    // Phase 3: keep the manifest — the spawn binds the child's slots.
     let cmd = parse_module_raw(&c_to_ir(CMD, true)).expect("parse cmd");
     verify_module(&cmd).expect("verify cmd");
 
-    // (argv, expected stdout, expected status)
     let cases: &[(&[&str], &[u8], i64)] = &[
-        // builtin: handled in the shell, no spawn.
         (&["sh", "hi"], b"hi from shell\n", 0),
-        // external command: spawned, echoes its argv (`argv[0]` = the command name), returns argc.
         (&["sh", "echo", "a", "bb"], b"echo\na\nbb\n", 3),
         (&["sh", "echo", "one"], b"echo\none\n", 2),
-        // not found: exec_lookup returns -1.
         (&["sh", "nope"], b"nope: not found\n", 127),
     ];
 
+    let mut lanes = vec![
+        ("CoopBytecode", RunMode::Cooperative, false),
+        ("ParallelBytecode", RunMode::Parallel, false),
+    ];
+    if temen_jit::fiber_supported() {
+        lanes.push(("Cranelift", RunMode::Parallel, true));
+    }
+
     for &(argv, expect_out, expect_st) in cases {
-        let (ic, iout) = run(&shell, &cmd, argv, false);
-        let (jc, jout) = run(&shell, &cmd, argv, true);
-        assert_eq!(iout, expect_out, "interp: stdout for {argv:?}");
-        assert_eq!(ic, expect_st, "interp: status for {argv:?}");
-        assert_eq!(jout, iout, "jit: stdout must match interp for {argv:?}");
-        assert_eq!(jc, ic, "jit: status must match interp for {argv:?}");
+        for &(name, mode, cranelift) in &lanes {
+            let (code, out) = run(&shell, &cmd, argv, mode, cranelift);
+            assert_eq!(out, expect_out, "{name}: stdout for {argv:?}");
+            assert_eq!(code, expect_st, "{name}: status for {argv:?}");
+        }
     }
 }

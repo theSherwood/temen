@@ -1666,16 +1666,16 @@ impl DomainWorld {
         twin: Arc<DomainWorld>,
         join_waitable: WaitableId,
     ) {
-        self.serve_twins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                pid,
-                crate::powerbox::ServeTwin::Live {
-                    world: twin,
-                    join_waitable,
-                },
-            );
+        let mut map = self.serve_twins.lock().unwrap_or_else(|e| e.into_inner());
+        let parent = map.get(&pid).and_then(|st| st.parent());
+        map.insert(
+            pid,
+            crate::powerbox::ServeTwin::Live {
+                parent,
+                world: twin,
+                join_waitable,
+            },
+        );
     }
 
     pub(crate) fn abandon_serve_twin(&self, pid: i32) {
@@ -2143,11 +2143,29 @@ impl DomainWorld {
     }
 
     pub(crate) fn take_final_powerbox_summary(&self) -> PowerboxSummary {
-        self.pre_finish_powerbox
+        let mut summary = self
+            .pre_finish_powerbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-            .unwrap_or_else(|| self.capture_powerbox_summary())
+            .unwrap_or_else(|| self.capture_powerbox_summary());
+        let snaps = self.budgets.snapshot();
+        for (slot, _, kind) in &mut summary.slots {
+            if let PowerboxSlotKind::Budget {
+                rt_id, used_mem, ..
+            } = kind
+            {
+                if let Some(b) = snaps.iter().find(|b| b.id.0 == *rt_id) {
+                    *used_mem = b.used_mem;
+                    if let Some(entry) = summary.budget_usage.iter_mut().find(|(s, _, _)| s == slot)
+                    {
+                        entry.1 = b.used_mem;
+                        entry.2 = b.used_tasks;
+                    }
+                }
+            }
+        }
+        summary
     }
 
     pub(crate) fn capture_powerbox_summary(&self) -> PowerboxSummary {
@@ -5103,8 +5121,14 @@ fn handle_cap_interrupted(
             }
         }
         PollAction::Continue => {
-            // Spurious/masked/ignored interrupt: no handler ran, so re-check the syscall cleanly.
-            task.exec.rewind_for_reexec();
+            // A sibling context in this domain may already have consumed the deliverable upcall
+            // that triggered `interrupt_parks()` (e.g. a sibling thread calling `kill(self)`).
+            // Honor `should_restart_park` so non-`SA_RESTART` signals still surface `-EINTR`.
+            if world.domain.hooks().should_restart_park(world.domain.id) {
+                task.exec.rewind_for_reexec();
+            } else {
+                task.exec.deliver_results(&[temen_ir::errno::EINTR]);
+            }
             None
         }
     }
@@ -6004,6 +6028,11 @@ fn step_carrier_once(
             }
 
             Step::FiberSuspend { val } => {
+                if task.exec.in_invoke_barrier() {
+                    let exit = ContextExit::Trapped(Trap::FiberFault);
+                    world.ctl.end(exit.clone());
+                    return CarrierPause::Finished(exit);
+                }
                 let Some(active) = task.fiber_stack.pop() else {
                     // Suspending from Root or Thread traps FiberFault.
                     let exit = ContextExit::Trapped(Trap::FiberFault);
@@ -6426,7 +6455,13 @@ fn step_carrier_once(
                         }
                     }
                 }
-                if type_id == temen_ir::cap_id::INSTANTIATOR && task.exec.in_invoke_barrier() {
+                if type_id == temen_ir::cap_id::INSTANTIATOR
+                    && (task.exec.in_invoke_barrier()
+                        || task
+                            .fiber_stack
+                            .iter()
+                            .any(|f| f.resumer_exec.in_invoke_barrier()))
+                {
                     let exit = ContextExit::Trapped(Trap::CapFault);
                     world.ctl.end(exit.clone());
                     return CarrierPause::Finished(exit);
@@ -8472,6 +8507,7 @@ fn drive_cooperative_ex(
     }
     if finish_on_return || root_exit.is_domain_terminal() {
         root_world.finish_domain(root_exit.clone());
+        root_world.runtime.shutdown_child_domains(root_id);
         root_world.runtime.shutdown_all_domains();
     } else {
         root_world.runtime.shutdown_child_domains(root_id);
@@ -11973,6 +12009,9 @@ impl CoopPump {
             exit
         } else {
             self.root_world.finish_domain(exit.clone());
+            self.root_world
+                .runtime
+                .shutdown_child_domains(self.root_world.domain.id);
             self.root_world.runtime.shutdown_all_domains();
             self.root_world.domain.terminal_exit().unwrap_or(exit)
         };

@@ -20,14 +20,14 @@
 //! A durable spawner's refusals are pinned beside its freezes (`durable_detached_jit.rs`), and a
 //! pre-mapped region's in `crates/temen-interp/tests/detached_premap.rs`.
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{cap_id, Host, MemLayout, Trap, Value};
-use temen_ir::{Module, SpawnRec, SpawnRefusal};
-use temen_jit::JitOutcome;
+use temen_ir::{handles, Module, SpawnRec, SpawnRefusal};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 fn module(src: &str) -> Module {
     let m = temen_text::parse_module(src).expect("parse");
@@ -190,78 +190,103 @@ const PLAIN: Powerbox = Powerbox {
     pipe: false,
 };
 
-/// The parent's powerbox: an `Instantiator`, the child module, and a `Budget` its window spends,
-/// then a pipe's write and read ends if `p` has one.
-fn powerbox(p: Powerbox) -> (Host, Vec<i32>) {
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let child = host.grant_module(&module(p.child));
-    let mut budget = host.grant_budget(-1, p.mem, -1);
-    if let Some((cap, lane)) = p.lanes {
-        // A budget split off with its own lane, then the spawner's cap, which the lane is wider than.
-        let split = host.cap_call(
-            cap_id::BUDGET,
-            0,
-            budget,
-            &[-1, p.mem, -1, -1, lane],
-            1,
-            None,
-        );
-        budget = split.expect("the split")[0] as i32;
-        host.set_lane_cap(cap);
-    }
-    let mut handles = vec![inst, child, budget];
-    if p.pipe {
-        let (w, r) = host.grant_pipe();
-        handles.extend([w, r]);
-    }
-    (host, handles)
-}
-
-/// `m` on the Cranelift JIT, as an embedder drives it (`temen_run::jit_cap_run`).
-fn cranelift(m: &Module, p: Powerbox) -> Result<i64, Trap> {
-    let (mut host, h) = powerbox(p);
-    host.set_self_module(&std::sync::Arc::new(m.clone()));
-    let args: Vec<i64> = h.into_iter().map(i64::from).collect();
-    let out = temen_run::jit_cap_run(
-        m,
-        0,
-        &args,
-        &MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("the JIT compiles the module")
-    .0;
-    match out {
-        JitOutcome::Returned(v) => Ok(v[0]),
-        JitOutcome::Trapped(k) => Err(Trap::from_code(k.code()).expect("a trap kind is a trap")),
-        o => panic!("unexpected JIT outcome {o:?}"),
-    }
-}
-
-/// `m` ends as `want` on every interpreter driver and the Cranelift JIT, over powerbox `p`. The
-/// powerbox runs `m` as its program, as an embedder's `Instance` sets it, so a live self-serve grant
-/// of one of `m`'s impl-exports names a shape.
-fn each_engine_over(what: &str, m: &Module, p: Powerbox, want: Result<i64, Trap>) {
-    let program = std::sync::Arc::new(m.clone());
-    let setup = || {
-        let (mut host, h) = powerbox(p);
-        host.set_self_module(&program);
-        (host, h.into_iter().map(Value::I32).collect())
+fn run_lane(m: &Module, p: Powerbox, mode: RunMode, cranelift: bool) -> Result<i64, Trap> {
+    let child_mod = module(p.child);
+    let (eng, child_eng) = if cranelift {
+        (
+            compile_cranelift(m).expect("compile cranelift"),
+            compile_cranelift(&child_mod).expect("compile child cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(m).expect("compile bytecode"),
+            compile_bytecode(&child_mod).expect("compile child bytecode"),
+        )
     };
-    for driver in drivers::ALL {
-        let ran = drivers::run_on(driver, m, &setup)
-            .unwrap_or_else(|| panic!("{what}: {driver:?} declined the module"));
-        let got = ran.result.map(|v| match v[..] {
-            [Value::I64(r)] => r,
-            _ => panic!("{what}: {driver:?} returned {v:?}"),
+    let (root_lanes, budget_lanes) = match p.lanes {
+        Some((cap, lane)) => (
+            if cap < 0 { u32::MAX } else { cap as u32 },
+            if lane < 0 { u32::MAX } else { lane as u32 },
+        ),
+        None => (u32::MAX, u32::MAX),
+    };
+    let mut initial_grants = vec![
+        InitialGrant {
+            name: "inst".into(),
+            kind: GrantKind::Instantiator,
+        },
+        InitialGrant {
+            name: "child".into(),
+            kind: GrantKind::Module(child_eng),
+        },
+        InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                mem: if p.mem < 0 { u64::MAX } else { p.mem as u64 },
+                fuel: u64::MAX,
+                tasks: u64::MAX,
+                lanes: budget_lanes,
+            }),
+        },
+    ];
+    let mut args = vec![
+        i64::from(handles::pack(0, 1)),
+        i64::from(handles::pack(1, 1)),
+        i64::from(handles::pack(2, 1)),
+    ];
+    if p.pipe {
+        let w_slot = initial_grants.len() as u32;
+        initial_grants.push(InitialGrant {
+            name: "pw".into(),
+            kind: GrantKind::PipeEnd {
+                pipe_group: 1,
+                is_write: true,
+                cap: 0,
+            },
         });
-        assert_eq!(got, want, "{what} on {driver:?}");
+        let r_slot = initial_grants.len() as u32;
+        initial_grants.push(InitialGrant {
+            name: "pr".into(),
+            kind: GrantKind::PipeEnd {
+                pipe_group: 1,
+                is_write: false,
+                cap: 0,
+            },
+        });
+        args.push(i64::from(handles::pack(w_slot, 1)));
+        args.push(i64::from(handles::pack(r_slot, 1)));
     }
-    assert_eq!(cranelift(m, p), want, "{what} on the Cranelift JIT");
+    let cfg = RunConfig {
+        mode,
+        limits: Limits {
+            mem: u64::MAX,
+            fuel: 50_000_000,
+            tasks: u64::MAX,
+            lanes: root_lanes,
+        },
+        initial_grants,
+        ..RunConfig::default()
+    };
+    match run(eng, 0, &args, cfg).exit {
+        ContextExit::Returned(v) => Ok(v[0]),
+        ContextExit::Trapped(t) => Err(t),
+        other => panic!("unexpected exit {other:?}"),
+    }
+}
+
+/// `m` ends as `want` on Cooperative Bytecode, Parallel Bytecode, and Cranelift, over powerbox `p`.
+fn each_engine_over(what: &str, m: &Module, p: Powerbox, want: Result<i64, Trap>) {
+    let mut lanes = vec![
+        ("CoopBytecode", RunMode::Cooperative, false),
+        ("ParallelBytecode", RunMode::Parallel, false),
+    ];
+    if temen_jit::fiber_supported() {
+        lanes.push(("Cranelift", RunMode::Parallel, true));
+    }
+    for (name, mode, cranelift) in lanes {
+        let got = run_lane(m, p, mode, cranelift);
+        assert_eq!(got, want, "{what} on {name}");
+    }
 }
 
 fn each_engine(what: &str, m: &Module, want: Result<i64, Trap>) {
@@ -455,10 +480,10 @@ fn a_record_payload_or_grant_list_on_an_absent_page_faults_on_the_jit() {
         ("a payload", by_record(TAIL, 8, false)),
         ("a grant list", grants),
     ] {
-        assert_eq!(
-            cranelift(&m, PLAIN),
+        each_engine(
+            &format!("{what} on an absent page"),
+            &m,
             Err(Trap::MemoryFault),
-            "{what} on an absent page"
         );
     }
 }
@@ -830,7 +855,7 @@ data {NAME} \"exec\"
 /// spawned, did not run in.
 #[test]
 fn unbound_admits_a_live_self_serve_grant_as_the_spawn_does_on_every_engine() {
-    let tag = temen_interp::GRANT_SERVE_LIVE_TAG as i32;
+    let tag = temen_ir::GRANT_SERVE_LIVE_TAG as i32;
     let p = Powerbox {
         child: CHILD_IMPORTS_EXEC,
         ..PLAIN

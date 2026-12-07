@@ -1465,18 +1465,9 @@ fn chibicc_ref() -> &'static Path {
 fn cc1_imports(files: Vec<(String, Vec<u8>)>, dirs: Vec<String>) -> temen_run::Imports {
     use temen_run::HostCap;
     // The fs seam: op-in-arg0 over one shared mem_fs store (fresh per host grant, deterministic seed).
-    let fs = HostCap::host_proc(0, move |_, _| {
-        let (mut inner, handle) = temen_run::fs::mem_fs_seeded_shared(files.clone(), dirs.clone());
-        let h: temen_interp::HostProc = Box::new(
-            move |_slot_op: u32,
-                  args: &[i64],
-                  out: &mut [i64],
-                  mem: Option<&mut dyn temen_interp::GuestMem>,
-                  minter: Option<&mut dyn temen_interp::RegionMinter>| {
-                inner(args[0] as u32, &args[1..], out, mem, minter)
-            },
-        );
-        Some((h, temen_run::fs::mem_fs_cap_state(&handle)))
+    let fs = HostCap::cap_handler(0, move || {
+        let handle = temen_run::fs::MemFsHandle::seeded(&files, &dirs);
+        temen_run::fs::vm_fs_cap_handler(&handle)
     });
     temen_run::Imports::new()
         .provide("stream_write", HostCap::stdout())

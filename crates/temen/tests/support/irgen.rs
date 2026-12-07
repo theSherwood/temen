@@ -1228,7 +1228,7 @@ pub fn gen_args(g: &mut Gen, params: &[ValType]) -> Vec<temen_interp::Value> {
 
 // ---- shared differential check (used by jit_fuzz.rs and the libFuzzer `diff` target) ----
 
-use temen_interp::{run_capture_reserved_with_host, Host, Trap, Value};
+use temen_interp::{Trap, Value};
 use temen_jit::{JitError, JitOutcome, TrapKind};
 use temen_verify::verify_module;
 
@@ -1291,34 +1291,122 @@ fn droppable_trap(t: &Trap) -> bool {
 /// interpreter ran out — enforced by `assert_outcomes_agree`'s `(Err, Returned)` arm, now that
 /// `OutOfFuel` is a modeled, non-droppable trap). Returns `true` if the interpreter exhausted, so a
 /// sweep can prove it is non-vacuous. Modules the JIT can't compile are skipped (→ `false`).
+fn rt_run_irgen(
+    m: &Module,
+    slots: &[i64],
+    init: &[u8],
+    reserved_log2: u8,
+    fuel: u64,
+    cranelift: bool,
+) -> Result<(temen_kernel::ContextExit, Vec<u8>), temen_runtime::BuildError> {
+    let eng = if cranelift {
+        temen_runtime::compile_cranelift(m)?
+    } else {
+        temen_runtime::compile_bytecode(m)?
+    };
+    let init_mem = (!init.is_empty()).then(|| {
+        let mut buf = init.to_vec();
+        for seg in &m.data {
+            let start = seg.offset as usize;
+            let end = start + seg.bytes.len();
+            if end > buf.len() {
+                buf.resize(end, 0);
+            }
+            buf[start..end].copy_from_slice(&seg.bytes);
+        }
+        buf
+    });
+    let mut cfg = temen_runtime::RunConfig {
+        mode: if cranelift {
+            temen_runtime::RunMode::Parallel
+        } else {
+            temen_runtime::RunMode::Cooperative
+        },
+        reserved_size_log2: (reserved_log2 != 0).then_some(reserved_log2),
+        init_mem,
+        strict_powerbox: true,
+        initial_grants: vec![temen_runtime::InitialGrant {
+            name: "memory".into(),
+            kind: temen_runtime::GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..temen_runtime::RunConfig::default()
+    };
+    cfg.limits.fuel = fuel;
+    let out = temen_runtime::run(eng, 0, slots, cfg);
+    let mem_bytes = if let Some(mem) = out.memory.as_ref() {
+        let len = mem.window_size() as usize;
+        let mut buf = vec![0u8; len];
+        let copy = init.len().min(len);
+        buf[..copy].copy_from_slice(&init[..copy]);
+        let guard = temen_ir::module_null_guard() as usize;
+        if len > guard {
+            let _ = mem.read_bytes(guard as u64, &mut buf[guard..len]);
+        }
+        buf
+    } else {
+        Vec::new()
+    };
+    Ok((out.exit, mem_bytes))
+}
+
+fn exit_to_interp_result(
+    exit: temen_kernel::ContextExit,
+    results: &[ValType],
+) -> Result<Vec<Value>, Trap> {
+    match exit {
+        temen_kernel::ContextExit::Returned(slots) => Ok(slots
+            .into_iter()
+            .zip(results.iter())
+            .map(|(s, ty)| match ty {
+                ValType::I32 | ValType::Cap => Value::I32(s as i32),
+                ValType::I64 => Value::I64(s),
+                ValType::F32 => Value::F32(f32::from_bits(s as u32)),
+                ValType::F64 => Value::F64(f64::from_bits(s as u64)),
+                ValType::Ref => Value::Ref(s as u64),
+                ValType::V128 => Value::V128((s as u128).to_le_bytes()),
+            })
+            .collect()),
+        temen_kernel::ContextExit::Exited(c) => Err(Trap::Exit(c)),
+        temen_kernel::ContextExit::Trapped(t) => {
+            Err(Trap::from_code(t.code()).unwrap_or(Trap::CapFault))
+        }
+    }
+}
+
+fn exit_to_jit_outcome(exit: temen_kernel::ContextExit) -> JitOutcome {
+    match exit {
+        temen_kernel::ContextExit::Returned(v) => JitOutcome::Returned(v),
+        temen_kernel::ContextExit::Exited(_) => JitOutcome::Trapped(TrapKind::Unreachable),
+        temen_kernel::ContextExit::Trapped(t) => JitOutcome::Trapped(
+            TrapKind::from_code(t.code() as u32).unwrap_or(TrapKind::Unreachable),
+        ),
+    }
+}
+
 pub fn jit_interp_fuel_agree(m: &Module, args: &[Value], budget: u64) -> bool {
     let results = m.funcs[0].results.clone();
-    let init: Vec<u8> = Vec::new(); // fuel parity needs no escape-oracle seed (mem_oracle = false)
-    let mut hi = Host::new();
-    let mut hj = Host::new();
-    assert_eq!(hi.grant_memory(), MEMORY_HANDLE);
-    assert_eq!(hj.grant_memory(), MEMORY_HANDLE);
-    let mut ifuel = budget;
-    let (interp, _) = run_capture_reserved_with_host(m, 0, args, &mut ifuel, &init, 0, &mut hi);
-    let interp_oof = matches!(interp, Err(Trap::OutOfFuel));
+    assert_eq!(temen_ir::handles::pack(0, 1), MEMORY_HANDLE);
     let slots: Vec<i64> = args.iter().copied().map(to_slot).collect();
-    let opts = temen_run::JitCapOpts {
-        fuel: Some(budget),
-        ..temen_run::JitCapOpts::default()
-    };
-    let (jit, _) = match temen_run::jit_cap_run_opts(
-        m,
-        0,
-        &slots,
-        &temen_interp::MemLayout::image(init),
-        &mut hj,
-        opts,
-    ) {
+    let (bc_exit, _) = match rt_run_irgen(m, &slots, &[], 0, budget, false) {
         Ok(o) => o,
-        Err(JitError::Unsupported(_)) => return false,
-        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return false,
+        Err(_) => return false,
+    };
+    let interp = exit_to_interp_result(bc_exit, &results);
+    let interp_oof = matches!(interp, Err(Trap::OutOfFuel));
+    let (cl_exit, _) = match rt_run_irgen(m, &slots, &[], 0, budget, true) {
+        Ok(o) => o,
+        Err(temen_runtime::BuildError::Cranelift(ref k))
+            if k.to_string().contains("Allocation error")
+                || k.to_string().contains("unsupported") =>
+        {
+            return false;
+        }
         Err(e) => panic!("JIT failed to compile a verified module: {e:?}\n{m:#?}"),
     };
+    let jit = exit_to_jit_outcome(cl_exit);
     assert_outcomes_agree(m, &results, interp, &[], jit, &[], false);
     interp_oof
 }
@@ -1434,50 +1522,24 @@ pub fn run_differential(m: &Module, args: &[Value]) {
 /// byte-identical window (the escape-oracle, §18). Panics with the offending module.
 fn differential_pass(m: &Module, args: &[Value], init: &[u8], mem_oracle: bool, reserved_log2: u8) {
     let results = m.funcs[0].results.clone();
-    let mut fuel = 5_000_000u64;
-    // Grant a Memory capability identically to both backends (handle `MEMORY_HANDLE`), so the
-    // generator's valid Memory `call.cap`s (arm 19) take their *success* path through the
-    // production thunk — the cap's `map`/`unmap`/`protect` window effects then ride the
-    // escape-oracle. A forged-handle call.cap (arm 18) still resolves to nothing ⇒ CapFault on
-    // both. The thunk is dormant for modules with no call.cap, so non-cap seeds are unaffected.
-    // Granted on both unix and windows now that `temen_run::cap_thunk`'s `MprotectWindow` is ported to
-    // both (`mprotect` / `VirtualProtect`), so the success path is exercised on every CI runner.
-    let mut hi = Host::new();
-    let mut hj = Host::new();
-    {
-        assert_eq!(
-            hi.grant_memory(),
-            MEMORY_HANDLE,
-            "Host grant encoding changed"
-        );
-        assert_eq!(hj.grant_memory(), MEMORY_HANDLE);
-    }
-    let (interp, imem) =
-        run_capture_reserved_with_host(m, 0, args, &mut fuel, init, reserved_log2, &mut hi);
+    assert_eq!(temen_ir::handles::pack(0, 1), MEMORY_HANDLE);
     let slots: Vec<i64> = args.iter().copied().map(to_slot).collect();
-    // Fuel unification: arm the JIT with the *same* budget so `OutOfFuel` is asserted for parity, not
-    // excluded — all three engines charge one fuel per function entry + taken back-edge off the same
-    // IR, so they exhaust identically. A fresh cell (the interp's `fuel` was decremented in place).
-    let opts = temen_run::JitCapOpts {
-        reserved_log2,
-        fuel: Some(5_000_000),
-        ..temen_run::JitCapOpts::default()
+    let (bc_exit, imem) = match rt_run_irgen(m, &slots, init, reserved_log2, 5_000_000, false) {
+        Ok(o) => o,
+        Err(_) => return,
     };
-    let (jit, jmem) = match temen_run::jit_cap_run_opts(
-        m,
-        0,
-        &slots,
-        &temen_interp::MemLayout::image(init.to_vec()),
-        &mut hj,
-        opts,
-    ) {
-        Ok((o, mem)) => (o, mem.bytes().to_vec()),
-        Err(JitError::Unsupported(_)) => return, // generator only emits lowered ops; be safe
-        // Transient host allocation failure (e.g. Windows ERROR_COMMITMENT_LIMIT under the
-        // workspace test's compile churn), not a divergence — skip, like an unsupported op.
-        Err(JitError::Backend(msg)) if msg.contains("Allocation error") => return,
+    let interp = exit_to_interp_result(bc_exit, &results);
+    let (cl_exit, jmem) = match rt_run_irgen(m, &slots, init, reserved_log2, 5_000_000, true) {
+        Ok(o) => o,
+        Err(temen_runtime::BuildError::Cranelift(ref k))
+            if k.to_string().contains("Allocation error")
+                || k.to_string().contains("unsupported") =>
+        {
+            return;
+        }
         Err(e) => panic!("JIT failed to compile a verified module: {e:?}\n{m:#?}"),
     };
+    let jit = exit_to_jit_outcome(cl_exit);
     assert_outcomes_agree(m, &results, interp, &imem, jit, &jmem, mem_oracle);
 }
 

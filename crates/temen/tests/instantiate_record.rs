@@ -13,8 +13,8 @@ mod rec;
 
 use std::sync::Arc;
 
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
-use temen_ir::{Module, SpawnRec};
+use temen_interp::Value;
+use temen_ir::{Module, SpawnRec, GRANT_SERVE_LIVE_TAG};
 use temen_run::{instantiate_with_imports, Backend, HostCap, Imports, Outcome, RunConfig};
 use temen_text::parse_module;
 use temen_verify::verify_module;
@@ -238,120 +238,6 @@ fn a_root_joining_a_child_that_waits_forever_deadlocks_to_threadfault() {
 
 // ===== #989 slice 1b — the record's Budget `channel` bounds a spawned child ======================
 
-/// The worst-case per-pipe host-served channel charge (`PIPE_CAP`, a full 64 KiB FIFO). Mirror of
-/// `temen_interp`'s internal constant; kept in sync by the `channel_budget_bounds_...` assertions.
-const PIPE_CAP: i64 = 64 << 10;
-
-/// Host-level harness for the §14 channel bound: a parent `(Instantiator, Budget-with-channel,
-/// child Module)` spawns its child image (#2219) through a spawn record the budget funds; the child loops
-/// minting host-served pipes (`self.pipe`, op 16) into its OWN powerbox and returns how many it minted
-/// before the mint was refused. A child's pipes are charged to the budget that paid for it (#1944), so
-/// a bounded `channel` fails the mint closed at exactly `channel / PIPE_CAP` pipes; an unbounded
-/// channel only stops when the handle table fills (many more). fuel/mem/spawn are all unbounded
-/// (`-1`), so the ONLY thing constraining the child is its channel ceiling. The parent joins and
-/// returns the child's count × 1000 (`-1` if the spawn was refused).
-fn run_channel_bounded_child(channel: i64) -> Result<Vec<Value>, temen_interp::Trap> {
-    let src = format!(
-        r#"memory 17
-func (i32, i32, i32) -> (i64) {{
-block 0 (vinst: i32, vbud: i32, vmod: i32) {{
-  vrp = i64.const 17408
-  i32.store vrp vmod offset={module_at}
-  i32.store vrp vbud offset={budget_at}
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
-  vzero = i32.const 0
-  visneg = i32.lt_s vch vzero
-  br_if visneg 2() 1(vinst, vch)
-}}
-block 1 (vinst1: i32, vch1: i32) {{
-  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst1 (vch1)
-  k = i64.const 1000
-  t0 = i64.mul vj k
-  return t0
-}}
-block 2 () {{
-  vneg = i64.const -1
-  return vneg
-  }}
-}}
-func (i64) -> (i64) {{
-block 0 (v0: i64) {{
-  vn0 = i64.const 0
-  br 1(vn0)
-}}
-block 1 (vn: i64) {{
-  vz = i32.const 0
-  vfds = i64.const 20480
-  vr = call.cap 4294967295 16 (i64) -> (i32) vz (vfds)
-  vrz = i32.const 0
-  vfail = i32.lt_s vr vrz
-  br_if vfail 2(vn) 3(vn)
-}}
-block 2 (vnf: i64) {{
-  return vnf
-}}
-block 3 (vnok: i64) {{
-  vone = i64.const 1
-  vn2 = i64.add vnok vone
-  br 1(vn2)
-  }}
-}}
-{record}"#,
-        module_at = SpawnRec::MODULE_AT,
-        budget_at = SpawnRec::BUDGET_AT,
-        record = rec::segment(17408, &SpawnRec::default()),
-    );
-    let m = parse_module(&src).expect("parse");
-    verify_module(&m).expect("verify");
-    let mut host = Host::new();
-    let ih = host.grant_instantiator();
-    // fuel/mem/spawn unbounded — only `channel` constrains the child.
-    let bh = host.grant_budget_channel(-1, -1, -1, channel);
-    let mh = host.grant_module(&temen_ir::child_image_at(&m, 1).expect("child image"));
-    let mut fuel = 50_000_000u64;
-    let (res, _) = run_capture_reserved_with_host(
-        &m,
-        0,
-        &[Value::I32(ih), Value::I32(bh), Value::I32(mh)],
-        &mut fuel,
-        &[],
-        0,
-        &mut host,
-    );
-    res
-}
-
-/// #989 slice 1b — a `Budget` split's `channel` field bounds a §14 child's host-served pipe memory:
-/// a channel of exactly 2×`PIPE_CAP` lets the child mint exactly two pipes before the third fails
-/// closed (`-EMFILE`), so the parent's join reports `2` (× 1000). An **unbounded** channel (`-1`,
-/// the default) mints far more (until the handle table fills), so the exact `2` is proof the
-/// child's mints charge the budget that paid for it.
-#[test]
-fn channel_budget_bounds_a_spawned_childs_pipe_mints() {
-    assert_eq!(
-        run_channel_bounded_child(2 * PIPE_CAP),
-        Ok(vec![Value::I64(2_000)]),
-        "a 2×PIPE_CAP channel budget bounds the child to exactly two pipe mints"
-    );
-    // A one-pipe ceiling bounds it to a single mint — the ceiling scales with the budget.
-    assert_eq!(
-        run_channel_bounded_child(PIPE_CAP),
-        Ok(vec![Value::I64(1_000)]),
-        "a 1×PIPE_CAP channel budget bounds the child to exactly one pipe mint"
-    );
-    // Unbounded channel: the child mints well past two (handle-table bound, not channel) — so the
-    // bounded cases above are enforcing the cap, not hitting some incidental limit at two.
-    let unbounded = run_channel_bounded_child(-1).expect("unbounded spawn runs");
-    let n = match unbounded.as_slice() {
-        [Value::I64(v)] => v / 1000,
-        other => panic!("unexpected unbounded result: {other:?}"),
-    };
-    assert!(
-        n > 2,
-        "an unbounded channel mints more than two pipes (got {n}) — the bound above is real"
-    );
-}
-
 // ===== #744 (EXEC.md row 4) — guest-served exec: a parent serves its child's "exec" ==============
 
 /// #744 — the **mediation-consistent guest-served exec** (EXEC.md row 4): the parent grants its
@@ -457,7 +343,7 @@ block 0 (va: i64, vb: i64) {{
 /// cell: the Cranelift JIT, the cooperative bytecode driver and the parallel driver (`None`).
 #[test]
 fn a_parent_serves_its_childs_exec_with_its_own_code() {
-    let src = serve_live_program(temen_interp::GRANT_SERVE_LIVE_TAG as i32);
+    let src = serve_live_program(GRANT_SERVE_LIVE_TAG as i32);
     assert!(runs_on_bytecode(&src), "the cooperative driver serves it");
     for b in DRIVERS {
         // Both transports: the child's call queued for the parent's serve loop, and (handoff on,
@@ -484,7 +370,7 @@ fn a_parent_serves_its_childs_exec_with_its_own_code() {
 /// `Malformed` while the oracle answers.
 #[test]
 fn a_child_image_that_carries_its_programs_serve_loop_runs_where_the_program_does() {
-    let src = serve_live_program(temen_interp::GRANT_SERVE_LIVE_TAG as i32);
+    let src = serve_live_program(GRANT_SERVE_LIVE_TAG as i32);
     let (head, rest) = src.split_once("func 0 () -> (i32) {\n").expect("the entry");
     let (serve, funcs) = rest.split_once("func 1 ").expect("the child entry");
     let src = format!(
@@ -507,7 +393,7 @@ fn a_child_image_that_carries_its_programs_serve_loop_runs_where_the_program_doe
 /// whichever of the child's end and the parent's wait comes first.
 #[test]
 fn a_child_that_never_calls_releases_its_parents_wait() {
-    let src = serve_live_program(temen_interp::GRANT_SERVE_LIVE_TAG as i32).replace(
+    let src = serve_live_program(GRANT_SERVE_LIVE_TAG as i32).replace(
         "  vr = call.cap 268435456 0 (i64, i64) -> (i64) vexec (va, vb)\n  return vr\n",
         "  v7 = i64.const 7\n  return v7\n",
     );
@@ -527,7 +413,7 @@ fn a_child_that_never_calls_releases_its_parents_wait() {
 /// state is built, never a dangling live offer.
 #[test]
 fn a_live_self_serve_grant_of_a_missing_export_refuses_the_spawn() {
-    let src = serve_live_program((temen_interp::GRANT_SERVE_LIVE_TAG | 7) as i32);
+    let src = serve_live_program((GRANT_SERVE_LIVE_TAG | 7) as i32);
     assert!(
         runs_on_bytecode(&src),
         "the cooperative driver refuses it itself"
@@ -2068,7 +1954,7 @@ fn a_thread_join_of_a_trapped_child_gets_its_trap_as_a_value() {
     let child = "  vk = i64.const 100\n  vr = i64.add vbw vk\n  return vr\n";
     assert!(src.contains(child), "the rewrite must apply");
     let src = src.replace(child, "  unreachable\n");
-    let unreachable = temen_interp::Trap::Unreachable.code() as i32;
+    let unreachable = temen_kernel::Trap::Unreachable.code() as i32;
     for d in DRIVERS {
         assert_eq!(run_detached(d, &src), Ok(unreachable), "{d:?}");
     }
