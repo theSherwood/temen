@@ -2717,7 +2717,7 @@ pub(crate) fn cap_run_on_runtime_mode(
     bytecode_mode: Option<RunMode>,
 ) -> Result<(temen_jit::JitOutcome, temen_interp::MemLayout), temen_jit::JitError> {
     let reserved_log2 = opts.reserved_log2;
-    let table_reserve_log2 = opts.table_reserve_log2;
+    let table_reserve_log2 = opts.table_reserve_log2.max(host.jit_table_log2());
     let fuel_limit = opts.fuel.unwrap_or(temen_interp::DEFAULT_FUEL);
     let freeze = opts.freeze;
     let user_on_domain_created = opts.on_domain_created;

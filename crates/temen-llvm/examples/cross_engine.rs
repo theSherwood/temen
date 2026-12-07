@@ -176,7 +176,11 @@ fn main() {
                             &[sp, SMALL as i64],
                             temen_runtime::RunConfig::default(),
                         );
-                        let want = temen_runtime::exit_values(&out.exit).expect("bytecode")[0];
+                        let raw_want = temen_runtime::exit_values(&out.exit).expect("bytecode")[0];
+                        let want = match t.module.funcs[e as usize].results.first() {
+                            Some(temen_ir::ValType::I32) => raw_want as i32 as i64,
+                            _ => raw_want,
+                        };
                         if res != want {
                             eprintln!(
                                 "temen-bytecode-wasm MISCOMPILE on {disp}: wasm={res} native-bytecode={want}"
@@ -222,7 +226,11 @@ fn main() {
                             &[sp, SMALL as i64],
                             temen_runtime::RunConfig::default(),
                         );
-                        let want = temen_runtime::exit_values(&out.exit).expect("bytecode")[0];
+                        let raw_want = temen_runtime::exit_values(&out.exit).expect("bytecode")[0];
+                        let want = match t.module.funcs[e as usize].results.first() {
+                            Some(temen_ir::ValType::I32) => raw_want as i32 as i64,
+                            _ => raw_want,
+                        };
                         if res != want {
                             eprintln!(
                                 "temen-wasmjit MISCOMPILE on {disp}: wasm-jit={res} native-bytecode={want}"
