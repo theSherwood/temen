@@ -79,7 +79,9 @@ fn child_entry_writes_through_a_regranted_stdout() {
     let powerbox = || {
         let mut host = Host::new();
         let out_h = host.grant_stream(StreamRole::Out);
-        let (inst, modh, budget) = temen_run::grant_conductor(&mut host, &child);
+        let inst = host.grant_instantiator();
+        let modh = host.grant_module(&child);
+        let budget = host.grant_budget(-1, -1, -1);
         (host, [inst, modh, budget, out_h].map(Value::I32).to_vec())
     };
     for driver in drivers::ALL {

@@ -8318,10 +8318,8 @@ int f(void) {
         )),
         "expected self.count + self.get (as call.cap CAP_SELF 0/1)"
     );
-    // Run on the interpreter with a granted powerbox: 8 capabilities held → count 8.
+    // Run on the interpreter with a granted powerbox: 7 capabilities held → count 7.
     let mut h = Host::new();
-    h.set_region_factory(temen_run::new_shared_region);
-    h.set_jit_validator(temen_run::jit_blob_validator);
     let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
     let _handles = [
         h.grant_stream(StreamRole::Out),
@@ -8355,8 +8353,6 @@ fn grant_powerbox(
     block: std::time::Duration,
 ) -> Vec<Value> {
     use temen_interp::StreamRole;
-    h.set_region_factory(temen_run::new_shared_region);
-    h.set_jit_validator(temen_run::jit_blob_validator);
     let mem_log2 = (win != 0).then(|| win.trailing_zeros() as u8);
     let all = [
         h.grant_stream(StreamRole::Out),

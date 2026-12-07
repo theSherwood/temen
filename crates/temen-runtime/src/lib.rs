@@ -286,7 +286,7 @@ pub struct SpawnProcessPlan {
     pub child_pid: Option<i32>,
 }
 
-pub use temen_mem::SharedMem;
+pub use temen_mem::{host_page_size, host_region_granularity, SharedMem};
 
 /// Extended capability call outcome supporting `temen-runtime` domain process ops alongside
 /// standard [`CapOutcome`].

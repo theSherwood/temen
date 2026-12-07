@@ -1,5 +1,5 @@
-//! #2112 — **a live fiber spends `Budget.mem`**, on every engine: each interpreter driver and the
-//! Cranelift JIT.
+//! #2112 — **a live fiber spends `Budget.mem`**, on every engine: Cooperative Bytecode, Parallel
+//! Bytecode, and the Cranelift JIT.
 //!
 //! Each fiber `cont.new` makes is `FIBER_STACK` of its domain's `mem`, charged to the domain's node and
 //! every ancestor, all or nothing: past a ceiling `cont.new` traps `FiberFault`. The charge goes back
@@ -9,15 +9,14 @@
 //! The child reads the budget's `mem` room around its fibers: one it runs to its return, then one it
 //! leaves unfinished. The parent reads the room again once the child has ended.
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use drivers::{agree_on_every_driver, Ran};
-use temen_interp::{Host, MemLayout, Value};
-use temen_ir::{Module, SpawnRec, FIBER_STACK};
-use temen_jit::{JitError, JitOutcome};
+use temen_ir::{handles, Module, SpawnRec, FIBER_STACK};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 /// The child's window: the module's declared memory, which a self-spawned detached child takes.
 const WINDOW: i64 = 1 << 16;
@@ -100,40 +99,65 @@ fn module() -> Module {
     m
 }
 
-/// A powerbox whose `Budget` holds the child's window and `fibers` fibers' worth of `mem`, and the
-/// child.
-fn setup(m: &Module, fibers: i64) -> impl Fn() -> (Host, Vec<Value>) + '_ {
-    move || {
-        let mut h = Host::new();
-        let i = h.grant_instantiator();
-        let b = h.grant_budget(-1, WINDOW + fibers * FIBER_STACK as i64, -1);
-        let c = h.grant_module(&temen_ir::child_image_at(m, 1).expect("child image"));
-        (h, [i, b, c].map(Value::I32).to_vec())
-    }
+fn run_on(m: &Module, fibers: i64, cranelift: bool, mode: RunMode) -> ContextExit {
+    let child = temen_ir::child_image_at(m, 1).expect("child image");
+    let (root_eng, child_eng) = if cranelift {
+        (
+            compile_cranelift(m).expect("compile root cranelift"),
+            compile_cranelift(&child).expect("compile child cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(m).expect("compile root bytecode"),
+            compile_bytecode(&child).expect("compile child bytecode"),
+        )
+    };
+    let inst = handles::pack(0, 1) as i32 as i64;
+    let bud = handles::pack(1, 1) as i32 as i64;
+    let ch = handles::pack(2, 1) as i32 as i64;
+    let cfg = RunConfig {
+        mode,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: (WINDOW + fibers * FIBER_STACK as i64) as u64,
+                    ..Limits::default()
+                }),
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    run(root_eng, 0, &[inst, bud, ch], cfg).exit
 }
 
-/// Run `m` on every interpreter driver and on the Cranelift JIT, where this target has its child
-/// executor, and assert each returns `want`.
-fn every_engine(what: &str, m: &Module, setup: &dyn Fn() -> (Host, Vec<Value>), want: i64) {
-    let ran = Ran {
-        result: Ok(vec![Value::I64(want)]),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
-    agree_on_every_driver(what, m, setup, &ran);
-    let (mut host, args) = setup();
-    let args: Vec<i64> = args
-        .iter()
-        .map(|v| match v {
-            Value::I32(h) => i64::from(*h),
-            other => panic!("a handle, not {other:?}"),
-        })
-        .collect();
-    let init = MemLayout::image(vec![0u8; 1 << 16]);
-    match temen_run::jit_cap_run(m, 0, &args, &init, 16, 0, &mut host, None) {
-        Ok((o, _)) => assert_eq!(o, JitOutcome::Returned(vec![want]), "{what}: Cranelift"),
-        Err(JitError::Unsupported(_)) => {} // a target without the child executor
-        Err(e) => panic!("{what}: the JIT run failed: {e:?}"),
+/// Run `m` on Cooperative Bytecode, Parallel Bytecode, and Cranelift, and assert each returns `want`.
+fn every_engine(what: &str, m: &Module, fibers: i64, want: i64) {
+    let expected = ContextExit::Returned(vec![want]);
+    assert_eq!(
+        run_on(m, fibers, false, RunMode::Cooperative),
+        expected,
+        "{what}: bytecode cooperative"
+    );
+    assert_eq!(
+        run_on(m, fibers, false, RunMode::Parallel),
+        expected,
+        "{what}: bytecode parallel"
+    );
+    if temen_jit::fiber_supported() {
+        assert_eq!(
+            run_on(m, fibers, true, RunMode::Parallel),
+            expected,
+            "{what}: Cranelift"
+        );
     }
 }
 
@@ -143,7 +167,7 @@ fn every_engine(what: &str, m: &Module, setup: &dyn Fn() -> (Host, Vec<Value>), 
 fn a_fiber_spends_its_domains_mem_until_it_returns_or_the_domain_ends_on_every_engine() {
     let m = module();
     let ceiling = WINDOW + 2 * FIBER_STACK as i64;
-    every_engine("fibers", &m, &setup(&m, 2), 7 * 10_000_000 + ceiling);
+    every_engine("fibers", &m, 2, 7 * 10_000_000 + ceiling);
 }
 
 /// With no room past the child's window, its first `cont.new` traps `FiberFault`, which the parent's
@@ -155,7 +179,7 @@ fn a_fiber_past_the_ceiling_traps_and_charges_nothing_on_every_engine() {
     every_engine(
         "a fiber past the ceiling",
         &m,
-        &setup(&m, 0),
+        0,
         fiber_fault * 1000 * 10_000_000 + WINDOW,
     );
 }

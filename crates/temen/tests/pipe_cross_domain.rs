@@ -1,19 +1,17 @@
-//! PROCESS.md §4 / S4 — a **cross-domain pipe**: a parent mints a pipe (`grant_pipe`), keeps the read
+//! PROCESS.md §4 / S4 — a **cross-domain pipe**: a parent holds a pipe pair, keeps the read
 //! end, and re-grants the **write end** into a §14 child via the spawn record's named-grant list — the
 //! child resolves it as `"g"`. The child writes bytes to its granted end; after `join` the parent reads
 //! them from its read end. The FIFO is `Arc`-shared, so the two domains see the same queue — the
 //! substrate half of `cmd1 | cmd2`.
-//!
-//! Both backends re-grant the pipe end through the **same** `Host::regrant_into_child` (the interp
-//! grant-list path and the JIT's production grant hooks, which `jit_cap_run` installs, both route
-//! through it), so this is a cross-backend differential.
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
-use temen_ir::{Module, SpawnRec};
-use temen_jit::JitOutcome;
+use temen_ir::{handles, Module, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -87,8 +85,7 @@ block 0 (vci: i64, vca: i64) {
 }
 ";
 
-/// [`SRC`] with its spawn record, and a host for it with the parent's five args.
-fn setup() -> (Module, Host, [i32; 5]) {
+fn module() -> Module {
     let spawn = SpawnRec {
         grants_ptr: 20488,
         grants_n: 1,
@@ -96,56 +93,85 @@ fn setup() -> (Module, Host, [i32; 5]) {
     };
     let m = parse_module(&format!("{SRC}{}", rec::segment(20544, &spawn))).expect("parse");
     verify_module(&m).expect("verify");
-    let mut host = Host::new();
-    let ih = host.grant_instantiator();
-    let (w, r) = host.grant_pipe();
-    let budget = host.grant_budget(-1, 1 << 20, -1);
-    let child = host.grant_module(&temen_ir::child_image_at(&m, 1).expect("child image"));
-    (m, host, [ih, r, w, budget, child])
+    m
 }
 
-fn run_interp() -> Result<Vec<Value>, temen_interp::Trap> {
-    let (m, mut host, args) = setup();
-    let mut fuel = 50_000_000u64;
-    run_capture_reserved_with_host(
-        &m,
-        0,
-        &args.map(Value::I32),
-        &mut fuel,
-        &[0u8; 128 << 10],
-        0,
-        &mut host,
-    )
-    .0
-}
-
-fn run_jit() -> JitOutcome {
-    let (m, mut host, args) = setup();
-    temen_run::jit_cap_run(
-        &m,
-        0,
-        &args.map(i64::from),
-        &MemLayout::image(vec![0u8; 128 << 10]),
-        0,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit")
-    .0
+fn run_on(m: &Module, cranelift: bool, mode: RunMode) -> ContextExit {
+    let child = temen_ir::child_image_at(m, 1).expect("child image");
+    let (root_eng, child_eng) = if cranelift {
+        (
+            compile_cranelift(m).expect("compile root cranelift"),
+            compile_cranelift(&child).expect("compile child cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(m).expect("compile root bytecode"),
+            compile_bytecode(&child).expect("compile child bytecode"),
+        )
+    };
+    let ih = handles::pack(0, 1) as i32 as i64;
+    let w = handles::pack(1, 1) as i32 as i64;
+    let r = handles::pack(2, 1) as i32 as i64;
+    let budget = handles::pack(3, 1) as i32 as i64;
+    let child_h = handles::pack(4, 1) as i32 as i64;
+    let cfg = RunConfig {
+        mode,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "pipe_w".into(),
+                kind: GrantKind::PipeEnd {
+                    pipe_group: 1,
+                    is_write: true,
+                    cap: 0,
+                },
+            },
+            InitialGrant {
+                name: "pipe_r".into(),
+                kind: GrantKind::PipeEnd {
+                    pipe_group: 1,
+                    is_write: false,
+                    cap: 0,
+                },
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    run(root_eng, 0, &[ih, r, w, budget, child_h], cfg).exit
 }
 
 #[test]
 fn child_writes_pipe_parent_reads_matches_interp() {
-    let ir = run_interp();
-    let jo = run_jit();
+    let m = module();
     assert_eq!(
-        ir,
-        Ok(vec![Value::I64(157_801)]),
-        "interp: parent read 'hi' the child wrote through the granted pipe end"
+        run_on(&m, false, RunMode::Cooperative),
+        ContextExit::Returned(vec![157_801]),
+        "bytecode coop: parent read 'hi' the child wrote through the granted pipe end"
     );
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[157_801]),
-        "jit: cross-domain pipe must match interp, got {jo:?}"
+    assert_eq!(
+        run_on(&m, false, RunMode::Parallel),
+        ContextExit::Returned(vec![157_801]),
+        "bytecode parallel: cross-domain pipe"
     );
+    if temen_jit::fiber_supported() {
+        assert_eq!(
+            run_on(&m, true, RunMode::Parallel),
+            ContextExit::Returned(vec![157_801]),
+            "jit: cross-domain pipe must match bytecode"
+        );
+    }
 }

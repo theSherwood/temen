@@ -4,10 +4,8 @@
 //! Every vCPU runs the same finalized code, so a **spinning** sibling already polls the one baked
 //! interrupt cell and trips `OutOfFuel` on its own. The subtle case is a **parked** sibling —
 //! blocked in a futex `wait` or `thread.join` — which isn't executing guest code and so can't poll:
-//! `os_thread_rt` re-checks the interrupt cell on a bounded interval while parked, so it wakes and
-//! unwinds too. Without that, `join_all` at teardown would hang forever on a vCPU that never
-//! finishes. These tests would *hang* (CI timeout) if the mechanism regressed; passing means the
-//! whole domain terminates as `OutOfFuel`.
+//! the runtime wakes parked waiters on kill so teardown never hangs. These tests would *hang*
+//! (CI timeout) if the mechanism regressed; passing means the whole domain terminates as `OutOfFuel`.
 //!
 //! Gated to the targets with the JIT thread runtime (`os_thread_rt`).
 #![cfg(any(
@@ -16,46 +14,47 @@
     all(windows, target_arch = "x86_64")
 ))]
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use temen_jit::{JitOutcome, TrapKind};
+use temen_kernel::{ContextExit, DomainControl, Limits, Trap};
+use temen_runtime::{compile_cranelift, run, RunConfig, RunMode};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
 /// Compile `src`, arm the kill-path on `temen-runtime`, and let a watchdog request the kill after
 /// `delay_ms`. Returns the outcome — which must be `Trapped(OutOfFuel)` once *every* vCPU (the
 /// root + its spawned siblings) has unwound.
-fn run_killed(src: &str, delay_ms: u64) -> JitOutcome {
+fn run_killed(src: &str, delay_ms: u64) -> ContextExit {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<temen_run::DomainControl>();
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<DomainControl>();
     let watchdog = std::thread::spawn(move || {
         if let Ok(ctrl) = ctrl_rx.recv_timeout(Duration::from_secs(30)) {
             std::thread::sleep(Duration::from_millis(delay_ms));
-            ctrl.end(temen_kernel::ContextExit::Trapped(
-                temen_kernel::Trap::OutOfFuel,
-            ));
+            ctrl.end(ContextExit::Trapped(Trap::OutOfFuel));
         }
     });
-    let mut host = temen_interp::Host::new();
-    let opts = temen_run::JitCapOpts {
-        fuel: Some(u64::MAX),
-        on_domain_created: Some(std::sync::Arc::new(move |_, ctrl| {
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        limits: Limits {
+            fuel: u64::MAX,
+            ..Limits::default()
+        },
+        on_domain_created: Some(Arc::new(move |_, ctrl| {
             let _ = ctrl_tx.send(ctrl);
         })),
-        ..temen_run::JitCapOpts::default()
+        ..RunConfig::default()
     };
-    let (outcome, _) = temen_run::jit_cap_run_opts(
-        &m,
+    let exit = run(
+        compile_cranelift(&m).expect("jit compiles"),
         0,
         &[0i64],
-        &temen_interp::MemLayout::image(Vec::new()),
-        &mut host,
-        opts,
+        cfg,
     )
-    .expect("jit compiles");
+    .exit;
     watchdog.join().unwrap();
-    outcome
+    exit
 }
 
 /// The root vCPU spawns a sibling that **spins**, then spins itself: both poll the shared baked
@@ -87,7 +86,7 @@ block 1 (v2: i64) {
 ";
     assert_eq!(
         run_killed(src, 100),
-        JitOutcome::Trapped(TrapKind::OutOfFuel),
+        ContextExit::Trapped(Trap::OutOfFuel),
         "a multithreaded spinning domain must be killed whole"
     );
 }
@@ -95,8 +94,7 @@ block 1 (v2: i64) {
 /// The root vCPU spawns a sibling that parks in an **infinite futex `wait`** (timeout `-1`, never
 /// notified), then the root spins. The root trips on the interrupt; the *parked* sibling has no
 /// guest code running to poll it, so the bounded re-check while parked is what wakes it — it then
-/// unwinds (and trips `OutOfFuel` in the spin it falls into). The run terminates; without the
-/// re-check, `join_all` would hang on the parked sibling forever.
+/// unwinds (and trips `OutOfFuel` in the spin it falls into).
 #[test]
 fn killpath_wakes_parked_futex_waiter() {
     let src = "memory 16
@@ -128,7 +126,7 @@ block 1 (v6: i64) {
 ";
     assert_eq!(
         run_killed(src, 100),
-        JitOutcome::Trapped(TrapKind::OutOfFuel),
+        ContextExit::Trapped(Trap::OutOfFuel),
         "a sibling parked in an infinite futex wait must be woken and killed"
     );
 }
@@ -159,7 +157,7 @@ block 1 (v5: i64) {
     let started = std::time::Instant::now();
     assert_eq!(
         run_killed(src, 300),
-        JitOutcome::Trapped(TrapKind::OutOfFuel),
+        ContextExit::Trapped(Trap::OutOfFuel),
         "the kill ends the run"
     );
     let took = started.elapsed();

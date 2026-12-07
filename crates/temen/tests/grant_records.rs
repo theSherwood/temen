@@ -1,21 +1,16 @@
 //! The §14 by-name grant list is guest data: `grants_n` records of 16 bytes
-//! `{name_off: u32, name_len: u32, handle: i32, flags: u32}` read out of the spawner's window. Every
-//! engine parses it with one reader (`temen_interp::read_grant_records`, #1736), so a malformed list
-//! gets one answer everywhere — a trap in the guest, never a host failure.
-//!
-//! The case that motivated pinning it: a huge `grants_n`. The native reader used to pre-size its
-//! list on the untrusted count, so on Cranelift the guest aborted the host process on the allocation.
-//! Since #2349 the count is bounded before anything is read (`MAX_SPAWN_GRANTS`): a longer list is
-//! malformed, `CapFault`, on every engine. Within the bound, a record outside the window is the read's
-//! `MemoryFault`.
+//! `{name_off: u32, name_len: u32, handle: i32, flags: u32}` read out of the spawner's window.
+//! Every engine enforces the same reader and `MAX_SPAWN_GRANTS` bound (#1736, #2349): a longer
+//! list is `CapFault`, and within the bound a record outside the window is `MemoryFault`.
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{Host, MemLayout, StreamRole, Trap, Value};
-use temen_ir::{SpawnRec, DEFAULT_RESERVED_LOG2};
-use temen_jit::{JitOutcome, TrapKind};
-use temen_run::jit_cap_run;
+use temen_ir::{handles, SpawnRec, DEFAULT_RESERVED_LOG2};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -64,70 +59,101 @@ block 0 (v0: i64) {
 }
 "#;
 
-/// The entry's four arguments: the `Instantiator`, the child `Module`, a copyable stream to grant, and
-/// the `Budget` that pays for the child.
-fn host() -> (Host, [i32; 4]) {
+fn run_on(m: &temen_ir::Module, cranelift: bool, mode: RunMode) -> ContextExit {
     let child = parse_module(CHILD).expect("parse child");
     verify_module(&child).expect("verify child");
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let module = host.grant_module(&child);
-    let out = host.grant_stream(StreamRole::Out);
-    let budget = host.grant_budget(-1, 1 << 20, -1);
-    (host, [inst, module, out, budget])
-}
-
-fn oracle(m: &temen_ir::Module) -> Result<Vec<Value>, Trap> {
-    let (mut host, h) = host();
-    let mut fuel = 50_000_000u64;
-    temen_interp::run_with_host(m, 0, &h.map(Value::I32), &mut fuel, &mut host)
-}
-
-fn bytecode_engine(m: &temen_ir::Module) -> Result<Vec<Value>, Trap> {
-    let (mut host, h) = host();
-    let mut fuel = 50_000_000u64;
-    temen_run::bytecode_cap_run(m, 0, &h.map(Value::I32), &mut fuel, &mut host)
-        .expect("the bytecode engine accepts the guest")
-}
-
-fn cranelift(m: &temen_ir::Module) -> JitOutcome {
-    let (mut host, h) = host();
-    jit_cap_run(
-        m,
-        0,
-        &h.map(i64::from),
-        &MemLayout::image(Vec::new()),
-        DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit run")
-    .0
+    let (root_eng, child_eng) = if cranelift {
+        (
+            compile_cranelift(m).expect("compile root cranelift"),
+            compile_cranelift(&child).expect("compile child cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(m).expect("compile root bytecode"),
+            compile_bytecode(&child).expect("compile child bytecode"),
+        )
+    };
+    let inst = handles::pack(0, 1) as i32 as i64;
+    let module = handles::pack(1, 1) as i32 as i64;
+    let out = handles::pack(2, 1) as i32 as i64;
+    let budget = handles::pack(3, 1) as i32 as i64;
+    let cfg = RunConfig {
+        mode,
+        reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::PipeEnd {
+                    pipe_group: 1,
+                    is_write: true,
+                    cap: 0,
+                },
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    run(root_eng, 0, &[inst, module, out, budget], cfg).exit
 }
 
 /// A count past the bound is refused before anything is read, wherever the list starts.
 #[test]
 fn a_huge_grant_count_is_refused_on_every_engine() {
     let m = guest(-16, 1 << 60);
-    assert_eq!(oracle(&m), Err(Trap::CapFault), "oracle");
-    assert_eq!(bytecode_engine(&m), Err(Trap::CapFault), "bytecode");
-    assert!(
-        matches!(cranelift(&m), JitOutcome::Trapped(TrapKind::CapFault)),
-        "cranelift"
+    assert_eq!(
+        run_on(&m, false, RunMode::Cooperative),
+        ContextExit::Trapped(Trap::CapFault),
+        "bytecode cooperative"
     );
+    assert_eq!(
+        run_on(&m, false, RunMode::Parallel),
+        ContextExit::Trapped(Trap::CapFault),
+        "bytecode parallel"
+    );
+    if temen_jit::fiber_supported() {
+        assert_eq!(
+            run_on(&m, true, RunMode::Parallel),
+            ContextExit::Trapped(Trap::CapFault),
+            "cranelift"
+        );
+    }
 }
 
 /// Within the bound, a list starting past any window fails at record 0: the read's `MemoryFault`.
 #[test]
 fn a_record_outside_the_window_is_a_memory_fault_on_every_engine() {
-    let m = guest(-16, temen_interp::MAX_SPAWN_GRANTS as i64);
-    assert_eq!(oracle(&m), Err(Trap::MemoryFault), "oracle");
-    assert_eq!(bytecode_engine(&m), Err(Trap::MemoryFault), "bytecode");
-    assert!(
-        matches!(cranelift(&m), JitOutcome::Trapped(TrapKind::MemoryFault)),
-        "cranelift"
+    let m = guest(-16, handles::SLOTS as i64);
+    assert_eq!(
+        run_on(&m, false, RunMode::Cooperative),
+        ContextExit::Trapped(Trap::MemoryFault),
+        "bytecode cooperative"
     );
+    assert_eq!(
+        run_on(&m, false, RunMode::Parallel),
+        ContextExit::Trapped(Trap::MemoryFault),
+        "bytecode parallel"
+    );
+    if temen_jit::fiber_supported() {
+        assert_eq!(
+            run_on(&m, true, RunMode::Parallel),
+            ContextExit::Trapped(Trap::MemoryFault),
+            "cranelift"
+        );
+    }
 }
 
 /// Control: two well-formed records inside the window grant the stream, and the child spawns: its
@@ -135,15 +161,22 @@ fn a_record_outside_the_window_is_a_memory_fault_on_every_engine() {
 #[test]
 fn a_grant_list_inside_the_window_spawns() {
     let m = guest(16640, 2);
-    let first = i64::from(temen_ir::handles::pack(0, 1));
+    let first = i64::from(handles::pack(0, 1));
     assert_eq!(
-        oracle(&m),
-        Ok(vec![Value::I64(first)]),
-        "oracle: the first child's handle"
+        run_on(&m, false, RunMode::Cooperative),
+        ContextExit::Returned(vec![first]),
+        "bytecode cooperative: the first child's handle"
     );
-    assert_eq!(bytecode_engine(&m), Ok(vec![Value::I64(first)]), "bytecode");
-    assert!(
-        matches!(cranelift(&m), JitOutcome::Returned(ref v) if v == &[first]),
-        "cranelift"
+    assert_eq!(
+        run_on(&m, false, RunMode::Parallel),
+        ContextExit::Returned(vec![first]),
+        "bytecode parallel"
     );
+    if temen_jit::fiber_supported() {
+        assert_eq!(
+            run_on(&m, true, RunMode::Parallel),
+            ContextExit::Returned(vec![first]),
+            "cranelift"
+        );
+    }
 }

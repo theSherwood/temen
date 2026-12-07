@@ -1,22 +1,23 @@
-//! PROCESS.md S1b/S1c — the **JIT half of the canonical-key futex**. The interpreter already keys a
-//! `Backed` page's futex on the region's canonical `(backing, offset)` identity (`futex_region_canonical.rs`);
-//! this pins the same for the JIT, whose futex previously keyed on the raw window-absolute address.
+//! PROCESS.md S1b/S1c — **canonical-key futex** across aliased `SharedRegion` mappings on both
+//! Bytecode and Cranelift JIT.
 //!
-//! One guest mints a §13 region, maps it at **two** window offsets (alias A at `0`, alias B at the
-//! granule `G`), spawns a thread that spin-`notify`s the shared region byte through **alias A**, and
-//! `atomic.wait`s on the *same region byte* through **alias B** with the value left at its expected `0`
-//! (so only a `notify` can wake it). The two aliases are different window-absolute addresses backed by
-//! the same region page: with canonical keys they produce the same futex key and the waiter wakes
-//! (status `0`); without them the `notify` misses and the child spins to a fuel trap. Differential
-//! interp==JIT — the interp already passes, so this is the JIT catching up.
+//! One guest mints a §13 region, maps it at **two** window offsets (alias A at `65536`, alias B at
+//! `65536 + G`), spawns a thread that spin-`notify`s the shared region byte through **alias A**,
+//! and `atomic.wait`s on the *same region byte* through **alias B** with the value left at its
+//! expected `0` (so only a `notify` can wake it). The two aliases are different window-absolute
+//! addresses backed by the same region page: with canonical keys they produce the same futex key
+//! and the waiter wakes (status `0`).
 #![cfg(any(
     all(unix, target_arch = "x86_64"),
     all(unix, target_arch = "aarch64"),
     all(windows, target_arch = "x86_64")
 ))]
 
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
-use temen_jit::JitOutcome;
+use temen_ir::handles;
+use temen_kernel::ContextExit;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -30,9 +31,7 @@ use temen_verify::verify_module;
 /// timeout never elapses. Returns the wait status: `0` iff a `notify` woke it.
 ///
 /// func 1 (child): spin-`notify` **alias A** (window `65536`, region byte 0) until it reports a waiter woken
-/// (return `7`), bounded to `LIM` iterations so it self-terminates on a regression (return `-1`) rather
-/// than spinning forever — the JIT has no fuel bound. `LIM` is far more than the microseconds the parent
-/// needs to park, so a real wakeup is never missed on success.
+/// (return `7`), bounded to `LIM` iterations so it self-terminates on a regression (return `-1`).
 const SRC: &str = "memory 18\n\
 func (i32) -> (i64) {\n\
 block 0 (v0: i32) {\n\
@@ -89,47 +88,43 @@ block 4 () {\n\
 fn notify_through_alias_wakes_waiter_on_the_other_jit() {
     let m = parse_module(SRC).expect("parse");
     verify_module(&m).expect("verify");
-    const WIN: usize = 256 << 10;
+    const WIN: u64 = 256 << 10;
+    let as_h = handles::pack(0, 1) as i32 as i64;
 
     for iter in 0..4 {
-        // Interpreter reference (already canonical).
-        let mut hi = Host::new();
-        hi.set_region_factory(temen_run::new_shared_region);
-        let ai = hi.grant_address_space(0, WIN as u64);
-        let mut fuel = 50_000_000u64;
-        let (ir, _) = run_capture_reserved_with_host(
-            &m,
+        let make_cfg = |mode: RunMode| RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "as".into(),
+                kind: GrantKind::AddressSpace { base: 0, size: WIN },
+            }],
+            ..RunConfig::default()
+        };
+
+        let bc = run(
+            compile_bytecode(&m).expect("compile bytecode"),
             0,
-            &[Value::I32(ai)],
-            &mut fuel,
-            &[0u8; WIN],
-            0,
-            &mut hi,
-        );
+            &[as_h],
+            make_cfg(RunMode::Cooperative),
+        )
+        .exit;
         assert_eq!(
-            ir,
-            Ok(vec![Value::I64(0)]),
-            "iter {iter}: interp — notify through alias A must wake the waiter on alias B (status 0)"
+            bc,
+            ContextExit::Returned(vec![0]),
+            "iter {iter}: bytecode — notify through alias A must wake the waiter on alias B (status 0)"
         );
 
-        // JIT: must match — the canonical key makes the two aliases rendezvous.
-        let mut hj = Host::new();
-        hj.set_region_factory(temen_run::new_shared_region);
-        let aj = hj.grant_address_space(0, WIN as u64);
-        let (jo, _) = temen_run::jit_cap_run(
-            &m,
+        let jit = run(
+            compile_cranelift(&m).expect("compile cranelift"),
             0,
-            &[aj as i64],
-            &temen_interp::MemLayout::image(vec![0u8; WIN]),
-            0,
-            0,
-            &mut hj,
-            None,
+            &[as_h],
+            make_cfg(RunMode::Parallel),
         )
-        .expect("jit");
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[0]),
-            "iter {iter}: jit — notify through alias A must wake the waiter on alias B; got {jo:?}"
+        .exit;
+        assert_eq!(
+            jit,
+            ContextExit::Returned(vec![0]),
+            "iter {iter}: jit — notify through alias A must wake the waiter on alias B; got {jit:?}"
         );
     }
 }

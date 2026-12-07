@@ -712,6 +712,7 @@ impl Runtime {
         is_root: bool,
     ) -> Option<(u32, [u8; 32], Arc<temen_ir::Module>)> {
         let img = world.image();
+        #[allow(clippy::infallible_destructuring_match)]
         let code = match &img.engine {
             Engine::Bytecode(c) => c,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -6707,6 +6708,7 @@ fn clone_bytecode_domain_inner(
     fork_factory: crate::TwinFactory,
 ) -> Result<(Arc<DomainWorld>, ExecState, Option<LaneGuard>), i64> {
     let parent_img = parent.image();
+    #[allow(clippy::infallible_destructuring_match)]
     let code = match &parent_img.engine {
         Engine::Bytecode(c) => c,
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
