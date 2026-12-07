@@ -6028,6 +6028,11 @@ fn step_carrier_once(
             }
 
             Step::FiberSuspend { val } => {
+                if task.exec.in_invoke_barrier() {
+                    let exit = ContextExit::Trapped(Trap::FiberFault);
+                    world.ctl.end(exit.clone());
+                    return CarrierPause::Finished(exit);
+                }
                 let Some(active) = task.fiber_stack.pop() else {
                     // Suspending from Root or Thread traps FiberFault.
                     let exit = ContextExit::Trapped(Trap::FiberFault);
@@ -6450,12 +6455,13 @@ fn step_carrier_once(
                         }
                     }
                 }
-                let in_barrier = task.exec.in_invoke_barrier()
-                    || task
-                        .fiber_stack
-                        .iter()
-                        .any(|f| f.resumer_exec.in_invoke_barrier());
-                if type_id == temen_ir::cap_id::INSTANTIATOR && in_barrier {
+                if type_id == temen_ir::cap_id::INSTANTIATOR
+                    && (task.exec.in_invoke_barrier()
+                        || task
+                            .fiber_stack
+                            .iter()
+                            .any(|f| f.resumer_exec.in_invoke_barrier()))
+                {
                     let exit = ContextExit::Trapped(Trap::CapFault);
                     world.ctl.end(exit.clone());
                     return CarrierPause::Finished(exit);

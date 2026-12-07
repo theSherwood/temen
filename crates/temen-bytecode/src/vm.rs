@@ -658,6 +658,9 @@ impl BytecodeFnTable {
     }
 }
 
+const FRAME_JIT_INVOKE: u8 = 1;
+const FRAME_INVOKE_BARRIER: u8 = 2;
+
 #[derive(Clone, Debug)]
 struct Frame {
     /// `None` = base module (`code` passed to `step`); `Some(unit)` = §22 guest-JIT unit.
@@ -669,12 +672,9 @@ struct Frame {
     base_reg: usize,
     /// Where to write results in the *caller's* register window (`usize::MAX` for root frame).
     ret_dst: usize,
-    /// Whether this frame entered across a strict `Jit.invoke` barrier (`#1578`: forbids
-    /// `Instantiator` calls and top-level `suspend` inside a seam-free leaf).
-    invoke_barrier: bool,
-    /// Whether this frame was pushed by `Jit.invoke` (floors intra-Context `longjmp` so an
-    /// invoked unit can never jump across the host call into its invoker's `setjmp` checkpoint).
-    is_jit_invoke: bool,
+    /// Bitflags: `FRAME_JIT_INVOKE` (pushed by `Jit.invoke`, floors `longjmp`) and
+    /// `FRAME_INVOKE_BARRIER` (strict `Jit.invoke` barrier, forbids `Instantiator`/`suspend`).
+    invoke_flags: u8,
 }
 
 /// One intra-Context `setjmp` checkpoint (never crosses Context boundaries).
@@ -768,8 +768,7 @@ impl ExecState {
                 pc: 0,
                 base_reg: 0,
                 ret_dst: usize::MAX,
-                invoke_barrier: false,
-                is_jit_invoke: false,
+                invoke_flags: 0,
             }],
             entry_pending_safepoint: true,
             pending: None,
@@ -850,8 +849,7 @@ impl ExecState {
             pc: 0,
             base_reg: new_base,
             ret_dst: p.base_reg + p.dst_reg as usize,
-            invoke_barrier: false,
-            is_jit_invoke: false,
+            invoke_flags: 0,
         });
         if let Some(ref mut tu) = self.tierup {
             if tu.samples_interp(func) {
@@ -893,6 +891,11 @@ impl ExecState {
         for (i, &a) in args.iter().enumerate() {
             self.regs[new_base + i] = Reg::from_i64(a);
         }
+        let invoke_flags = if invoke_barrier {
+            FRAME_JIT_INVOKE | FRAME_INVOKE_BARRIER
+        } else {
+            FRAME_JIT_INVOKE
+        };
         self.frames.push(Frame {
             unit_code: Some(unit_code),
             unit_id,
@@ -900,18 +903,27 @@ impl ExecState {
             pc: 0,
             base_reg: new_base,
             ret_dst: p.base_reg + p.dst_reg as usize,
-            invoke_barrier,
-            is_jit_invoke: true,
+            invoke_flags,
         });
         self.entry_pending_safepoint = true;
         Ok(())
     }
 
     /// Whether any active frame on this context's call stack entered through a strict `Jit.invoke`
-    /// barrier (`#1578`: forbids `Instantiator` calls inside a seam-free leaf).
+    /// barrier (`#1578`: forbids `Instantiator` calls and top-level `suspend` inside a seam-free leaf).
     #[inline]
     pub fn in_invoke_barrier(&self) -> bool {
-        self.frames.iter().any(|f| f.invoke_barrier)
+        self.frames
+            .iter()
+            .any(|f| (f.invoke_flags & FRAME_INVOKE_BARRIER) != 0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn crosses_jit_invoke(&self, frame_depth: usize) -> bool {
+        self.frames[frame_depth..]
+            .iter()
+            .any(|f| (f.invoke_flags & FRAME_JIT_INVOKE) != 0)
     }
 
     /// Set the guest-memory durable shadow-region base returned by `Inst::DurableShadowBase`.
@@ -1121,8 +1133,7 @@ impl ExecState {
             pc: 0,
             base_reg: new_base,
             ret_dst: usize::MAX,
-            invoke_barrier: false,
-            is_jit_invoke: false,
+            invoke_flags: 0,
         });
         self.entry_pending_safepoint = false;
         self.upcall_frames.push(self.frames.len());
@@ -1209,8 +1220,7 @@ impl ExecState {
             pc: 0,
             base_reg: 0,
             ret_dst: usize::MAX,
-            invoke_barrier: false,
-            is_jit_invoke: false,
+            invoke_flags: 0,
         });
         self.regs.clear();
         self.regs.resize(f.num_regs as usize, Reg::default());
@@ -1911,9 +1921,6 @@ fn step_inner<const SINGLE_STEP: bool>(
                 return Step::FiberResume { handle, val, block };
             }
             BcOp::Suspend { dst, val } => {
-                if state.in_invoke_barrier() {
-                    return Step::Finished(ContextExit::Trapped(Trap::FiberFault));
-                }
                 let v = r!(val).i64();
                 state.pending = Some(PendingResult {
                     base_reg: base,
@@ -1958,9 +1965,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                 let cp = state.setjmps[pos].clone();
                 if cp.frame_depth == 0
                     || cp.frame_depth > state.frames.len()
-                    || state.frames[cp.frame_depth..]
-                        .iter()
-                        .any(|f| f.is_jit_invoke)
+                    || state.crosses_jit_invoke(cp.frame_depth)
                 {
                     return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 }
@@ -2044,8 +2049,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                     pc: 0,
                     base_reg: new_base,
                     ret_dst: base + dst as usize,
-                    invoke_barrier: false,
-                    is_jit_invoke: false,
+                    invoke_flags: 0,
                 });
                 if cur_unit_id == 0 {
                     if let Some(ref mut tu) = state.tierup {
@@ -2121,8 +2125,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                     pc: 0,
                     base_reg: new_base,
                     ret_dst: base + dst as usize,
-                    invoke_barrier: false,
-                    is_jit_invoke: false,
+                    invoke_flags: 0,
                 });
                 if target_unit_id == 0 {
                     if let Some(ref mut tu) = state.tierup {

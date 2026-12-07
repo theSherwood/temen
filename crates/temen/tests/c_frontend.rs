@@ -30,9 +30,8 @@ use temen_kernel::{ContextExit, Trap as KernelTrap};
 use temen_runtime::debug::{DebugStop, IrPc, RuntimeDebugSession, VarValue};
 use temen_runtime::jit::JitGrantConfig;
 use temen_runtime::{
-    compile_bytecode, compile_cranelift, run as rt_run, BlockingState, DomainSession, GrantKind,
-    InitialGrant, RunConfig, RunMode, StdPowerbox, STD_HANDLE_EXIT, STD_HANDLE_STDIN,
-    STD_HANDLE_STDOUT,
+    compile_bytecode, compile_cranelift, run as rt_run, BlockingState, GrantKind, InitialGrant,
+    RunConfig, RunMode, StdPowerbox, STD_HANDLE_EXIT, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
 };
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
@@ -3268,7 +3267,7 @@ fn run_jit_repl_session(
     let eng = compile_cranelift(&m).expect("compile cranelift");
     let (mut cfg, pb) = rt_c_cfg(win, 0, RunMode::Parallel);
     cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
-    let mut session = DomainSession::new(eng, cfg).expect("session");
+    let mut session = temen_runtime::DomainSession::new(eng, cfg).expect("session");
 
     let mut results = Vec::new();
     let mut compactions = 0usize;

@@ -1460,17 +1460,19 @@ block 0 (vh: i32) {{
         o2 = BLOB_OFF + fiber_unit.len(),
         l2 = plain_unit.len(),
     );
-    let (bout, _, jout, _) = run_both(&guest, &both, &[], jit_cfg_fibers(3));
+    let (bout, _) = run_bc(&guest, &both, &[], jit_cfg_fibers(3));
     assert_eq!(
         bout,
         JitOutcome::Returned(vec![42]),
         "bytecode admits the fiber unit and runs the plain one"
     );
-    assert_eq!(
-        jout,
-        JitOutcome::Returned(vec![42]),
-        "temen-runtime gives each Context/fiber its own setjmp table, so Cranelift also admits the fiber unit and runs the plain one"
-    );
+    jit_half(&guest, &both, jit_cfg_fibers(3), |jout| {
+        assert_eq!(
+            jout,
+            JitOutcome::Returned(vec![42]),
+            "temen-runtime gives each Context/fiber its own setjmp table, so Cranelift also admits the fiber unit and runs the plain one"
+        );
+    });
 }
 
 // #3158 — a yield of a fiber across a `Jit.invoke`. On the JIT the invoked unit runs under a guarded
