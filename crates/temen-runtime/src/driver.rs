@@ -6365,6 +6365,7 @@ fn step_carrier_once(
                 // Bytecode mode (Cooperative, Parallel, CoopPump) so handlers share `task.tls`,
                 // lend tier-up state, and can park into `task.parked_serves` without blocking the
                 // serving carrier.
+                let mut serve_empty_park: Option<CapResult> = None;
                 if type_id == temen_ir::CAP_SELF_TYPE_ID
                     && (op == 9 || op == 10)
                     && !world.caps.handles_external_powerbox()
@@ -6402,7 +6403,27 @@ fn step_carrier_once(
                         NextServeAction::Trap(t) => {
                             return CarrierPause::Finished(ContextExit::Trapped(t));
                         }
-                        NextServeAction::Empty => {}
+                        NextServeAction::Empty => {
+                            // #3250: never fall through to `dispatch_cap_call` here. A request
+                            // arriving in the TOCTOU window between `advance_serve_loop`'s
+                            // `try_pop()` and `dispatch_self`'s second `try_pop()` would run
+                            // synchronously in `run_serve_request`/`run_inline_func` without
+                            // `parked_serves`, hanging mutually-calling servers. Park directly on
+                            // `inbox_waitable` with `WaitCheck::ServeInbox`; if a request arrived
+                            // meanwhile, `register_object_checked` returns `Immediate`, rewinds,
+                            // and re-executes `svc.wait` through `advance_serve_loop`.
+                            let key = WaitKey::Object(world.serve.inbox_waitable());
+                            world.runtime.register_wait_check(
+                                key,
+                                crate::powerbox::WaitCheck::ServeInbox(Arc::clone(&world.serve)),
+                            );
+                            let deadline = timeout_ns.and_then(|ns| (ns > 0).then_some(ns as u64));
+                            serve_empty_park = Some(CapResult::Kernel(CapOutcome::Park {
+                                key,
+                                deadline,
+                                interruptible: true,
+                            }));
+                        }
                     }
                 }
                 if type_id == temen_ir::cap_id::INSTANTIATOR && task.exec.in_invoke_barrier() {
@@ -6410,89 +6431,93 @@ fn step_carrier_once(
                     world.ctl.end(exit.clone());
                     return CarrierPause::Finished(exit);
                 }
-                let cap_res = match dispatch_cap_call(
-                    world,
-                    carrier_id,
-                    task.ctx,
-                    task.kind,
-                    handle,
-                    type_id,
-                    op,
-                    &args[..nargs as usize],
-                    nresults,
-                    fuel,
-                    &mut task.tls,
-                    parallel,
-                ) {
-                    DispatchOutcome::InvokeJitUnit {
-                        unit,
-                        invoke_barrier,
-                    } => {
-                        let invoke_args = &args[1..nargs as usize];
-                        if allow_coop_yields {
-                            if let Some(ref wasm) = unit.wasm {
-                                if invoke_args.len() != unit.entry_params.len()
-                                    || nresults as usize != unit.entry_results.len()
-                                {
-                                    let exit = ContextExit::Trapped(Trap::CapFault);
-                                    world.ctl.end(exit.clone());
-                                    return CarrierPause::Finished(exit);
-                                }
-                                if let Some(mapped) = crate::tierup::tierup_extent(
-                                    img.bytecode_mem.as_deref(),
-                                    task.exec.tierup_page_checked(),
-                                ) {
-                                    return CarrierPause::JitInvoke {
-                                        unit_id: unit.unit_id,
-                                        wasm: Arc::clone(wasm),
-                                        argv: invoke_args.to_vec().into_boxed_slice(),
-                                        params: unit.entry_params.clone(),
-                                        results: unit.entry_results.clone(),
-                                        mapped,
-                                        memory: img
-                                            .bytecode_mem
-                                            .as_ref()
-                                            .and_then(|m| m.foreign_id()),
-                                    };
+                let cap_res = if let Some(res) = serve_empty_park {
+                    res
+                } else {
+                    match dispatch_cap_call(
+                        world,
+                        carrier_id,
+                        task.ctx,
+                        task.kind,
+                        handle,
+                        type_id,
+                        op,
+                        &args[..nargs as usize],
+                        nresults,
+                        fuel,
+                        &mut task.tls,
+                        parallel,
+                    ) {
+                        DispatchOutcome::InvokeJitUnit {
+                            unit,
+                            invoke_barrier,
+                        } => {
+                            let invoke_args = &args[1..nargs as usize];
+                            if allow_coop_yields {
+                                if let Some(ref wasm) = unit.wasm {
+                                    if invoke_args.len() != unit.entry_params.len()
+                                        || nresults as usize != unit.entry_results.len()
+                                    {
+                                        let exit = ContextExit::Trapped(Trap::CapFault);
+                                        world.ctl.end(exit.clone());
+                                        return CarrierPause::Finished(exit);
+                                    }
+                                    if let Some(mapped) = crate::tierup::tierup_extent(
+                                        img.bytecode_mem.as_deref(),
+                                        task.exec.tierup_page_checked(),
+                                    ) {
+                                        return CarrierPause::JitInvoke {
+                                            unit_id: unit.unit_id,
+                                            wasm: Arc::clone(wasm),
+                                            argv: invoke_args.to_vec().into_boxed_slice(),
+                                            params: unit.entry_params.clone(),
+                                            results: unit.entry_results.clone(),
+                                            mapped,
+                                            memory: img
+                                                .bytecode_mem
+                                                .as_ref()
+                                                .and_then(|m| m.foreign_id()),
+                                        };
+                                    }
                                 }
                             }
+                            let Some(unit_code) = unit.code.as_bytecode().cloned() else {
+                                let exit = ContextExit::Trapped(Trap::CapFault);
+                                world.ctl.end(exit.clone());
+                                return CarrierPause::Finished(exit);
+                            };
+                            if let Err(t) = task.exec.push_invoke_frame(
+                                unit_code,
+                                unit.unit_id,
+                                invoke_args,
+                                cfg.max_call_depth,
+                                invoke_barrier,
+                            ) {
+                                let exit = ContextExit::Trapped(t);
+                                world.ctl.end(exit.clone());
+                                return CarrierPause::Finished(exit);
+                            }
+                            continue;
                         }
-                        let Some(unit_code) = unit.code.as_bytecode().cloned() else {
-                            let exit = ContextExit::Trapped(Trap::CapFault);
-                            world.ctl.end(exit.clone());
-                            return CarrierPause::Finished(exit);
-                        };
-                        if let Err(t) = task.exec.push_invoke_frame(
-                            unit_code,
-                            unit.unit_id,
-                            invoke_args,
-                            cfg.max_call_depth,
-                            invoke_barrier,
-                        ) {
-                            let exit = ContextExit::Trapped(t);
-                            world.ctl.end(exit.clone());
-                            return CarrierPause::Finished(exit);
-                        }
-                        continue;
-                    }
-                    DispatchOutcome::CloneCaller {
-                        server,
-                        twin_domain,
-                        reply_orig,
-                        reply_twin,
-                    } => {
-                        let reply = crate::powerbox::execute_clone_caller_bytecode(
-                            world,
-                            &task.exec,
-                            task.tls,
+                        DispatchOutcome::CloneCaller {
                             server,
                             twin_domain,
                             reply_orig,
                             reply_twin,
-                        );
-                        CapResult::Kernel(CapOutcome::Ready(vec![reply]))
+                        } => {
+                            let reply = crate::powerbox::execute_clone_caller_bytecode(
+                                world,
+                                &task.exec,
+                                task.tls,
+                                server,
+                                twin_domain,
+                                reply_orig,
+                                reply_twin,
+                            );
+                            CapResult::Kernel(CapOutcome::Ready(vec![reply]))
+                        }
+                        DispatchOutcome::Result(res) => res,
                     }
-                    DispatchOutcome::Result(res) => res,
                 };
                 match cap_res {
                     CapResult::ReplaceImage(plan) => match execute_replace_image(world, plan) {
