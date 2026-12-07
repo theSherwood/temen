@@ -490,6 +490,7 @@ mod imp {
         section: HANDLE,
         ptr: *mut u8,
         len: usize,
+        _guard: Option<Box<dyn core::any::Any + Send + Sync>>,
     }
 
     // SAFETY: process-wide section mapping with atomic accesses; no thread affinity.
@@ -527,7 +528,15 @@ mod imp {
                 section,
                 ptr: view.Value as *mut u8,
                 len,
+                _guard: None,
             })
+        }
+
+        /// Attach an opaque guard dropped right after `section` closes (e.g. a process
+        /// descriptor-pool token).
+        pub fn with_guard(mut self, guard: impl core::any::Any + Send + Sync) -> Self {
+            self._guard = Some(Box::new(guard));
+            self
         }
 
         #[inline]
@@ -608,6 +617,7 @@ mod imp {
     pub struct SharedMem {
         region: Region,
         len: u64,
+        _guard: Option<Box<dyn core::any::Any + Send + Sync>>,
     }
 
     impl SharedMem {
@@ -616,7 +626,14 @@ mod imp {
             Ok(SharedMem {
                 region: Region::new(len_u64.max(1), 4096),
                 len: len_u64,
+                _guard: None,
             })
+        }
+
+        /// Attach an opaque guard dropped with this `SharedMem`.
+        pub fn with_guard(mut self, guard: impl core::any::Any + Send + Sync) -> Self {
+            self._guard = Some(Box::new(guard));
+            self
         }
 
         #[inline]
