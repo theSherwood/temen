@@ -798,15 +798,21 @@ pub fn validate_and_link_unit(
         Err(_) => return Err(errno::EINVAL),
     };
     let m = if domain_is_durable {
-        match durable_mode {
+        let enforce_r9 = match durable_mode {
             JitDurableMode::Disabled => return Err(errno::EINVAL),
-            JitDurableMode::Strict => {
-                temen_durable::transform_module(&m).map_err(|_| errno::EINVAL)?
-            }
-            JitDurableMode::AssumeConfined => {
-                temen_durable::transform_module_assume_confined(&m).map_err(|_| errno::EINVAL)?
-            }
-        }
+            JitDurableMode::Strict => true,
+            JitDurableMode::AssumeConfined => false,
+        };
+        temen_durable::transform(
+            &m,
+            &temen_durable::TransformOpts {
+                enforce_r9,
+                external_tainted: tainted_sigs,
+                ..temen_durable::TransformOpts::DURABLE
+            },
+        )
+        .map(|t| t.module)
+        .map_err(|_| errno::EINVAL)?
     } else {
         m
     };

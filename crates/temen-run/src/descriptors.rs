@@ -1,13 +1,14 @@
 //! #2306 — the process's file descriptors, a pool every run's guests share, as they share its OS
-//! mappings ([`temen_interp::maps_pool`]) and its address space ([`temen_interp::reserved_pool`]).
+//! mappings ([`temen_kernel::maps_pool`]) and its address space ([`temen_mem::va_pool`]).
 //! One descriptor past the process's limit fails the next `open`, `memfd_create` or `pipe` anywhere
 //! in it, the host's own included; so each descriptor a guest causes holds one of the pool's
 //! ([`Descriptor`]) for as long as it is open, and one the pool has no room for is refused with
 //! `-EMFILE`, as the OS itself would refuse it, before the host asks the OS for it.
 
-use std::sync::OnceLock;
-use temen_ir::errno::EMFILE;
-use temen_kernel::Pool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use temen_ir::errno::{EMFILE, ENOMEM};
+use temen_kernel::{MemSpaceId, Pool, SharedBacking};
 
 /// What every run's guests hold of [`pool`] between them.
 static IN_USE: Pool = Pool::new();
@@ -86,4 +87,22 @@ pub fn raise_descriptor_limit() {
             }
         }
     }
+}
+
+static NEXT_POOLED_REGION_ID: AtomicU64 = AtomicU64::new(1u64 << 61);
+
+/// #2306 — allocate an OS shared-memory `SharedRegion` backing charged against the process's
+/// descriptor pool (`Descriptor::take()`), returning `-EMFILE` if the pool is exhausted.
+pub fn new_runtime_shared_region(len: usize) -> Result<Arc<dyn SharedBacking>, i64> {
+    let held = Descriptor::take()?;
+    let shm = temen_mem::SharedMem::try_new(len)
+        .map_err(|_| ENOMEM)?
+        .with_guard(held);
+    let id = NEXT_POOLED_REGION_ID.fetch_add(1, Ordering::Relaxed);
+    Ok(temen_runtime::region::RuntimeSharedRegion::from_shared_mem(
+        shm,
+        id,
+        MemSpaceId(id),
+        false,
+    ))
 }

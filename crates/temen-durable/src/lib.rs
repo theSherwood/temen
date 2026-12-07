@@ -226,6 +226,12 @@ pub struct TransformOpts<'a> {
     pub carries_thread: bool,
     /// Which functions a `call.dyn` can select, for the may-suspend taint (see [`IndirectReach`]).
     pub indirect: IndirectReach,
+    /// Additional may-suspend function signatures already present in the enclosing domain's
+    /// dispatch table (e.g. the host program's [`tainted_signatures_of`] when transforming a §22
+    /// guest-JIT unit). Without these, a unit's `call.dyn` reaching a suspending host function
+    /// (such as Forth's `cr` → `emit` → `flush` → `write`) would be left uninstrumented and drop
+    /// its frame on freeze.
+    pub external_tainted: &'a [temen_ir::FuncType],
 }
 
 /// Which functions a `call.dyn` of a given signature can select — the may-suspend taint's reading
@@ -278,6 +284,7 @@ impl<'a> TransformOpts<'a> {
         loop_polls: true,
         carries_thread: false,
         indirect: IndirectReach::Signature,
+        external_tainted: &[],
     };
 
     /// A **fork**'s instrumentation (#1768, FORK.md §9.5): the unwind a guest's own call starts, at
@@ -293,6 +300,7 @@ impl<'a> TransformOpts<'a> {
             loop_polls: false,
             carries_thread: true,
             indirect: IndirectReach::AddressTaken,
+            external_tainted: &[],
         }
     }
 
@@ -347,7 +355,7 @@ pub fn transform(m: &Module, opts: &TransformOpts) -> Result<Instrumented, Trans
     let func_results: Vec<Vec<ValType>> = m.funcs.iter().map(|f| f.results.clone()).collect();
     let targets = indirect_targets(m, opts.indirect);
     let may_suspend = compute_may_suspend(&m.funcs, &m.types, opts, &targets);
-    let tainted_sigs = tainted_signatures(&m.funcs, &may_suspend, &targets);
+    let tainted_sigs = tainted_signatures(&m.funcs, &may_suspend, &targets, opts.external_tainted);
     let any_instrumented = may_suspend.iter().any(|&s| s);
 
     // R9 enforcement: the arena shares the window with guest memory, with nothing confining the
@@ -732,7 +740,7 @@ fn compute_may_suspend(
         // function it can select (`targets`, per [`IndirectReach`]) has that exact signature.
         // Re-derived each round from the live `ms`; collect the newly-tainted functions first, then
         // apply.
-        let sigs = tainted_signatures(funcs, &ms, targets);
+        let sigs = tainted_signatures(funcs, &ms, targets, opts.external_tainted);
         let tainted = |ty: u32| sigs.contains(sig_of(types, ty));
         let to_mark: Vec<usize> = funcs
             .iter()
@@ -775,8 +783,18 @@ fn compute_may_suspend(
 /// tainted set a `call.dyn` checks its type against (see [`compute_may_suspend`]). Computed once
 /// from the final `ms` and threaded into `transform_func` so it recognizes indirect suspend sites
 /// the same way.
-fn tainted_signatures(funcs: &[Func], ms: &[bool], targets: &[bool]) -> Vec<temen_ir::FuncType> {
-    let mut sigs: Vec<temen_ir::FuncType> = Vec::new();
+fn tainted_signatures(
+    funcs: &[Func],
+    ms: &[bool],
+    targets: &[bool],
+    external: &[temen_ir::FuncType],
+) -> Vec<temen_ir::FuncType> {
+    let mut sigs: Vec<temen_ir::FuncType> = Vec::with_capacity(external.len());
+    for ty in external {
+        if !sigs.contains(ty) {
+            sigs.push(ty.clone());
+        }
+    }
     for (i, f) in funcs.iter().enumerate() {
         if ms[i] && targets[i] {
             let ty = temen_ir::FuncType {
@@ -799,7 +817,7 @@ pub fn tainted_signatures_of(funcs: &[Func], types: &[TypeEntry]) -> Vec<temen_i
     let opts = TransformOpts::DURABLE;
     let targets = vec![true; funcs.len()];
     let ms = compute_may_suspend(funcs, types, &opts, &targets);
-    tainted_signatures(funcs, &ms, &targets)
+    tainted_signatures(funcs, &ms, &targets, &[])
 }
 
 /// The durable-JIT install fence (DURABILITY.md §12.5, R8 fork-critical case). Returns `true`
@@ -820,7 +838,10 @@ pub fn unit_suspends_untainted(
     if unit_funcs.is_empty() {
         return false; // no entry to invoke; the empty-unit case is rejected elsewhere
     }
-    let opts = TransformOpts::DURABLE;
+    let opts = TransformOpts {
+        external_tainted: program_tainted,
+        ..TransformOpts::DURABLE
+    };
     let targets = vec![true; unit_funcs.len()];
     let ms = compute_may_suspend(unit_funcs, unit_types, &opts, &targets);
     if !ms[0] {

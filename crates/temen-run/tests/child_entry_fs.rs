@@ -1,91 +1,84 @@
 //! **#1011 slice 3c — a §14 child-entry phase reads and writes files through a re-granted shared memfs.**
 //!
-//! The nim compiler driver spawns each phase (`nifler → nimsem → hexer → …`) as a §14 child that
-//! *reads* its input file and *writes* its output — `nifler p <in> <out>` parses `<in>.nim` into
-//! `<out>.nif`, and the next phase reads that `.nif`. Every prior child-entry test re-granted only a
-//! `stdout` **Stream** (`child_entry_io*`), or proved a child *resolves* a granted cap over shared
-//! state without a spawn (`confined_child_grant`). These two tests compose the pieces on
-//! the real filesystem seam:
-//!
-//!   1. the parent holds a **forkable** `mem_fs_shared_factory` host proc (the re-grantable shape —
-//!      `can_regrant` requires `fork.is_some()`), whose store its own `MemFsHandle` observes;
-//!   2. it **spawns** a child-entry module with a one-entry grant list `{"fs" → that handle}`,
-//!      so the spawn `regrant_into_child`s the memfs (re-minting the handler over the *same* store)
-//!      and `register_cap_name("fs", …)` in the child powerbox;
-//!   3. the child resolves `"fs"` by name and does file I/O through it — [`child_entry_writes_a_file…`]
-//!      just writes (the emit half), [`child_entry_copies_a_file…`] `read`s a parent-seeded input and
-//!      `write`s it back out (the full read→write shape a phase performs);
-//!   4. the parent reads the emitted file back out of its shared handle and sees the child's bytes.
-//!
-//! That is exactly the hand-off a JIT'd `nifler` uses: it reads its `<in>.nim` and emits its `<out>.nif`
-//! into a memfs its parent (the Rust-on-Temen driver guest) seeded and then reads. Proven here with
-//! hand-written text-IR children so it needs no toolchain and pins the plumbing, not the phase. Window
-//! confinement (invariant 2) is untouched: the children's `open`/`read`/`write` name *window-relative*
-//! buffers, masked to their own window; the shared authority is the granted cap (§3), not any window address.
-//! The memfs cap is relative-only (it refuses absolute paths, `EACCES`), so the guests name `in.bin` /
-//! `out.bin` — the same keys the parent seeds and reads back.
-//!
-//! The parent is [`temen_run::conductor`], which spawns the child detached through a spawn record. Each
-//! test runs on the tree-walk oracle and every bytecode driver ([`drivers::ALL`]).
+//! The parent is [`temen_run::conductor`], which spawns the child detached through a spawn record.
+//! Each test runs on `temen-runtime` (`Engine::Bytecode` Cooperative & Parallel, and
+//! `Engine::Cranelift`).
 
-use std::cell::RefCell;
-use std::sync::Arc;
-
-use temen_interp::{ForkedProc, Host, HostProcFork, HostProcGrant, ProcHandler, Value};
-use temen_ir::Module;
-use temen_run::fs::MemFsHandle;
+use temen_fs::MemFsHandle;
+use temen_ir::{cap_id, handles, Module};
+use temen_kernel::Limits;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, exit_values, run, GrantKind, InitialGrant, RunConfig,
+    RunMode,
+};
 use temen_text::parse_module;
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
-
-/// Spawn `child` through the [`temen_run::conductor`] on `driver`, re-granting a forkable memfs
-/// (seeded with `seed`) as `"fs"`. Returns the child's joined value (its join answered status 0: it
-/// returned) and the shared `MemFsHandle` (seed it before / read it after).
+/// Spawn `child` through [`temen_run::conductor`] on `temen-runtime`, re-granting a shared memfs
+/// (seeded with `seed`) as `"fs"`.
 fn spawn_child_over_memfs(
-    driver: drivers::Driver,
+    cranelift: bool,
+    mode: RunMode,
     child: &Module,
     seed: &[(String, Vec<u8>)],
 ) -> (i64, MemFsHandle) {
     temen_verify::verify_module(child).expect("child verifies");
     let parent = temen_run::conductor(&["fs"], &[]);
-    let handle = RefCell::new(None);
-    let powerbox = || {
-        // A cross-domain shared memfs: every `HostProc` the factory yields (the parent's grant and the
-        // child's re-mint) closes over one store, which the `MemFsHandle` also observes — so a file
-        // the child writes is readable after the run, and a file seeded here is readable by the child.
-        let (factory, h) = temen_run::fs::mem_fs_shared_factory(seed.to_vec(), vec![]);
-        *handle.borrow_mut() = Some(h);
-        let factory = Arc::new(factory);
-        let mut host = Host::new();
-        // Grant the parent a *forkable* memfs host proc: the initial handler plus a fork factory
-        // minting a fresh handler over the same store. `regrant_into_child` needs `fork.is_some()` to
-        // carry it into a child (a factory-less host proc fails `can_regrant`, fail-closed).
-        let (init, init_state) = (*factory)();
-        let fork: HostProcFork = {
-            let factory = Arc::clone(&factory);
-            Arc::new(move |_pid| {
-                let (h, s) = (*factory)();
-                Some(ForkedProc::shared(ProcHandler::Sync(h), s))
-            })
-        };
-        let fs_h = host.grant_host_proc(
-            HostProcGrant::new(ProcHandler::Sync(init), init_state).forkable(fork),
-        );
-        let (inst, modh, budget) = temen_run::grant_conductor(&mut host, child);
-        let args = [inst, modh, budget, fs_h].map(Value::I32).to_vec();
-        (host, args)
+    let (parent_eng, child_eng) = if cranelift {
+        (
+            compile_cranelift(&parent).expect("compile parent"),
+            compile_cranelift(child).expect("compile child"),
+        )
+    } else {
+        (
+            compile_bytecode(&parent).expect("compile parent"),
+            compile_bytecode(child).expect("compile child"),
+        )
     };
-    let ran = drivers::run_on(driver, &parent, &powerbox)
-        .unwrap_or_else(|| panic!("{driver:?} declined the conductor"));
-    let r = match ran.result {
-        Ok(r) => match r[..] {
-            [Value::I64(0), Value::I64(v)] => v,
-            _ => panic!("{driver:?}: the child did not return: {r:?}"),
+    let handle = MemFsHandle::seeded(seed, &[]);
+    let grants = vec![
+        InitialGrant {
+            name: "instantiator".into(),
+            kind: GrantKind::Instantiator,
         },
-        Err(t) => panic!("{driver:?}: the parent trapped: {t:?}"),
+        InitialGrant {
+            name: "child".into(),
+            kind: GrantKind::Module(child_eng),
+        },
+        InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                mem: 1 << 24,
+                fuel: u64::MAX,
+                tasks: u64::MAX,
+                lanes: u32::MAX,
+            }),
+        },
+        InitialGrant {
+            name: "fs".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::HOST_PROC,
+                inner_handle: 0,
+            },
+        },
+    ];
+    let args = [
+        handles::pack(0, 1) as i32 as i64,
+        handles::pack(1, 1) as i32 as i64,
+        handles::pack(2, 1) as i32 as i64,
+        handles::pack(3, 1) as i32 as i64,
+    ];
+    let cfg = RunConfig {
+        mode,
+        caps: handle.cap_handler(),
+        initial_grants: grants,
+        ..RunConfig::default()
     };
-    (r, handle.into_inner().expect("the run built its powerbox"))
+    let out = run(parent_eng, 0, &args, cfg);
+    let r = match exit_values(&out.exit) {
+        Some([0, v]) => *v,
+        _ => panic!("the child did not return cleanly: {:?}", out.exit),
+    };
+    (r, handle)
 }
 
 fn read_back(handle: &MemFsHandle, key: &str) -> Vec<u8> {
@@ -97,11 +90,6 @@ fn read_back(handle: &MemFsHandle, key: &str) -> Vec<u8> {
         .unwrap_or_else(|| panic!("child wrote no `{key}` into the shared memfs"))
 }
 
-// A child-entry guest (its `Instantiator` starter arrives as `v0`, unused): resolve `"fs"` by name,
-// `open("out.bin", O_WRITE|O_CREATE|O_TRUNC = 2|16|8 = 26)`, `write` its 9-byte `"hello.nif"` data
-// segment, `close`, and return the bytes written. Fs ops are `call.cap HOST_PROC(=13) <op>` — op 0
-// open, 2 write, 4 close (fs.rs op protocol). The child window is 64 KiB (>= the 16384 guard), so it is
-// itself guarded — its scratch sits above the #1094 NULL guard (16384..).
 const WRITER: &str = r#"
 memory 16
 data 16384 "fs"
@@ -129,25 +117,21 @@ block 0 (vstarter: i64) {
 #[test]
 fn child_entry_writes_a_file_through_a_regranted_memfs() {
     let child = parse_module(WRITER).expect("parse writer");
-    for driver in drivers::ALL {
-        let (r, handle) = spawn_child_over_memfs(driver, &child, &[]);
-
-        // The child's `write` returned 9, joined back through op-1.
-        assert_eq!(r, 9, "{driver:?}: child wrote 9 bytes, joined back");
+    for (label, cranelift, mode) in [
+        ("bytecode-coop", false, RunMode::Cooperative),
+        ("bytecode-par", false, RunMode::Parallel),
+        ("cranelift", true, RunMode::Parallel),
+    ] {
+        let (r, handle) = spawn_child_over_memfs(cranelift, mode, &child, &[]);
+        assert_eq!(r, 9, "{label}: child wrote 9 bytes, joined back");
         assert_eq!(
             read_back(&handle, "out.bin"),
             b"hello.nif",
-            "{driver:?}: the child-entry guest wrote its payload through the re-granted memfs; the \
-             parent read it back via the shared handle — the `.nif` hand-back a spawned nifler uses"
+            "{label}: the child-entry guest wrote its payload through the re-granted memfs"
         );
     }
 }
 
-// A child-entry guest that does the full read→write of a phase: resolve `"fs"`, `open("in.bin", O_READ
-// = 1)`, `read` up to 256 bytes into a scratch buffer at window offset 16640 (above the #1094 NULL
-// guard), `open("out.bin", O_WRITE|O_CREATE|O_TRUNC = 26)`, `write` exactly those bytes back, close
-// both, and return the byte count. Copying `in.bin → out.bin` proves the input the *parent* seeded flowed through the child and
-// back out — the data path `nifler <in> <out>` rides. Ops: 0 open, 1 read, 2 write, 4 close.
 const COPIER: &str = r#"
 memory 16
 data 16384 "fs"
@@ -181,22 +165,20 @@ block 0 (vstarter: i64) {
 #[test]
 fn child_entry_copies_a_parent_seeded_file_through_a_regranted_memfs() {
     let child = parse_module(COPIER).expect("parse copier");
-    let input = b"hello nifler".to_vec(); // 12 bytes the parent seeds into the shared store
+    let input = b"hello nifler".to_vec();
     let seed = [("in.bin".to_string(), input.clone())];
-    for driver in drivers::ALL {
-        let (r, handle) = spawn_child_over_memfs(driver, &child, &seed);
-
-        // The child read 12 bytes and wrote all 12 back; the count joined through op-1.
+    for (label, cranelift, mode) in [
+        ("bytecode-coop", false, RunMode::Cooperative),
+        ("bytecode-par", false, RunMode::Parallel),
+        ("cranelift", true, RunMode::Parallel),
+    ] {
+        let (r, handle) = spawn_child_over_memfs(cranelift, mode, &child, &seed);
         let n = input.len() as i64;
-        assert_eq!(
-            r, n,
-            "{driver:?}: child copied {n} bytes, status joined back"
-        );
+        assert_eq!(r, n, "{label}: child copied {n} bytes, status joined back");
         assert_eq!(
             read_back(&handle, "out.bin"),
             input,
-            "{driver:?}: the child read the parent-seeded `in.bin` and wrote it to `out.bin` through \
-             the re-granted memfs — the full read→write a spawned nifler does over its `<in>`/`<out>`"
+            "{label}: the child read the parent-seeded `in.bin` and wrote it to `out.bin`"
         );
     }
 }

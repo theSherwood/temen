@@ -8,14 +8,11 @@
 
 use std::sync::Arc;
 
-use temen_interp::{Host, MemLayout, Trap, Value};
-use temen_ir::Module;
-use temen_jit::JitOutcome;
-
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
-
-use drivers::{agree_on_every_driver, Ran};
+use temen_ir::{handles, Module};
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 /// The window: 256 KiB, the region mapped at 64 KiB.
 const WINDOW_LOG2: u32 = 18;
@@ -26,53 +23,50 @@ fn module(src: &str) -> Module {
     m
 }
 
-/// The powerbox: an `AddressSpace` over the whole window, which mints the regions. Regions are OS
-/// shared memory, so the JIT aliases them for real.
-fn setup() -> (Host, Vec<Value>) {
-    let mut h = Host::new();
-    h.set_region_factory(temen_run::new_shared_region);
-    let a = h.grant_address_space(0, 1 << WINDOW_LOG2);
-    (h, vec![Value::I32(a)])
-}
-
-/// `m` on the Cranelift JIT, over the powerbox [`setup`] builds, on a thread of its own: a run that
-/// hangs fails here instead of stalling the suite.
-fn on_the_jit(m: &Module) -> Result<Vec<Value>, Trap> {
+fn run_on(m: &Module, jit: bool, mode: RunMode) -> Result<i64, Trap> {
     let m = Arc::new(m.clone());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let (mut host, args) = setup();
-        let args: Vec<i64> = args
-            .iter()
-            .map(|v| match v {
-                Value::I32(x) => i64::from(*x),
-                other => panic!("unexpected arg {other:?}"),
-            })
-            .collect();
-        let window = MemLayout::image(vec![0u8; 1 << WINDOW_LOG2]);
-        let (jo, _) = temen_run::jit_cap_run(&m, 0, &args, &window, 0, 0, &mut host, None)
-            .expect("the JIT compiles it");
-        let _ = tx.send(jo);
+        let eng = if jit {
+            compile_cranelift(&m).expect("compile jit")
+        } else {
+            compile_bytecode(&m).expect("compile bytecode")
+        };
+        let cfg = RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "aspace".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: 1 << WINDOW_LOG2,
+                },
+            }],
+            region_factory: Some(Arc::new(temen_run::new_runtime_shared_region)),
+            ..RunConfig::default()
+        };
+        let aspace = i64::from(handles::pack(0, 1));
+        let out = run(eng, 0, &[aspace], cfg);
+        let _ = tx.send(out.exit);
     });
     match rx
         .recv_timeout(std::time::Duration::from_secs(60))
-        .expect("the JIT run hung")
+        .expect("run hung")
     {
-        JitOutcome::Returned(v) => Ok(v.into_iter().map(Value::I64).collect()),
-        JitOutcome::Trapped(k) => Err(Trap::from_code(k as i64).expect("a trap code")),
-        other => panic!("the JIT run ended as {other:?}"),
+        ContextExit::Returned(v) => Ok(v[0]),
+        ContextExit::Trapped(t) => Err(t),
+        other => panic!("ended as {other:?}"),
     }
 }
 
-/// `m` returns `want` on the oracle, every bytecode driver and the Cranelift JIT.
+/// `m` returns `want` on cooperative bytecode, parallel bytecode, and the Cranelift JIT.
 fn agree_everywhere(what: &str, m: &Module, want: i64) {
-    let want = Ran {
-        result: Ok(vec![Value::I64(want)]),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
-    agree_on_every_driver(what, m, &setup, &want);
-    assert_eq!(on_the_jit(m), want.result, "{what}: the Cranelift JIT");
+    for (label, jit, mode) in [
+        ("bytecode-coop", false, RunMode::Cooperative),
+        ("bytecode-par", false, RunMode::Parallel),
+        ("cranelift-jit", true, RunMode::Parallel),
+    ] {
+        assert_eq!(run_on(m, jit, mode), Ok(want), "{what}: {label}");
+    }
 }
 
 /// Text IR that folds `vals` (each in `-100..900`) into `dst` as three decimal digits apiece, each

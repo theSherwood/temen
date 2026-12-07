@@ -6,7 +6,7 @@
 //! and drives it through the same static-mode `call.import` as any required import — on all
 //! three backends, with no module rewriting anywhere.
 
-use temen_interp::cap_id;
+use temen_ir::cap_id;
 use temen_run::{instantiate_with_imports, Backend, HostCap, Imports, Outcome, RunConfig};
 use temen_text::{parse_module, print_module};
 

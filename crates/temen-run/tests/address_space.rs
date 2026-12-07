@@ -1,6 +1,6 @@
 //! #2305 — a window the address space has no room for is refused, never a host panic. Every window
 //! reserves `2^DEFAULT_RESERVED_LOG2` bytes (128 GiB) of the process's address space. The process's
-//! pool of it (`temen_interp::reserved_pool`) refuses a window at its admission before the address
+//! pool of it (`temen_mem::va_pool`) refuses a window at its admission before the address
 //! space runs out, unless other mappings fill it first, which is what this test does: it holds the
 //! address space itself, leaving no gap a window fits in. A run on the JIT then ends with
 //! `ThreadFault` before it starts, and a detached spawn answers `-EINVAL`, its budget charged
@@ -11,8 +11,10 @@
 #[path = "support/detached.rs"]
 mod detached;
 
-use detached::{host, jit_on_reserved, module, parent_room_after_refusal};
-use temen_jit::JitOutcome;
+use detached::{
+    grants, module, parent_room_after_refusal, returned_i64, run_on_reserved, BackendKind,
+};
+use temen_ir::Value;
 use temen_run::{instantiate, Backend, Outcome, RunConfig};
 
 const SEVEN: &str = r#"memory 16
@@ -105,7 +107,7 @@ impl Drop for Exhausted {
 }
 
 /// `m` run on the JIT, a root window of the default reservation.
-fn run_jit(m: &temen_ir::Module) -> Result<Vec<temen_interp::Value>, String> {
+fn run_jit(m: &temen_ir::Module) -> Result<Vec<Value>, String> {
     match instantiate(m.clone())?
         .run(Backend::Jit, &RunConfig::default())?
         .outcome
@@ -119,11 +121,16 @@ fn run_jit(m: &temen_ir::Module) -> Result<Vec<temen_interp::Value>, String> {
 /// left in the funding budget when the spawn is refused, else `-1`.
 fn spawn_detached() -> i64 {
     let (p, c) = (module(&parent_room_after_refusal(0, 0)), module(CHILD));
-    let (mut host, h) = host(&c, 1 << 20);
-    match jit_on_reserved(&p, &mut host, h, 24) {
-        JitOutcome::Returned(v) => v[0],
-        o => panic!("the parent ends abnormally: {o:?}"),
-    }
+    let (g, h) = grants(BackendKind::Cranelift, &c, 1 << 20);
+    let args = [h[0] as i64, h[1] as i64, h[2] as i64];
+    returned_i64(&run_on_reserved(
+        BackendKind::Cranelift,
+        &p,
+        g,
+        &args,
+        Some(24),
+        |_| {},
+    ))
 }
 
 #[test]
@@ -148,10 +155,6 @@ fn a_window_the_address_space_cannot_hold_is_refused_not_a_panic() {
         "a detached spawn with no room for its window is refused, its budget charged nothing"
     );
     drop(exhausted);
-    assert_eq!(
-        run_jit(&seven),
-        Ok(vec![temen_interp::Value::I64(7)]),
-        "runs again"
-    );
+    assert_eq!(run_jit(&seven), Ok(vec![Value::I64(7)]), "runs again");
     assert_eq!(spawn_detached(), -1, "spawns again");
 }

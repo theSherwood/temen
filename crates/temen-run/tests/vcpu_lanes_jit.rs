@@ -12,8 +12,12 @@
 //! lane back** — under a cap of 1 a waiter that kept it would prevent the very peer that would
 //! satisfy it from running, and each of these programs would deadlock instead of completing.
 
-use temen_interp::{run_with_host, Host, Value};
-use temen_jit::JitOutcome;
+use temen_ir::handles;
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, JitGrantConfig, RunConfig,
+    RunMode,
+};
 
 fn module(text: &str) -> temen_ir::Module {
     let m = temen_text::parse_module(text).expect("parse");
@@ -21,39 +25,35 @@ fn module(text: &str) -> temen_ir::Module {
     m
 }
 
-/// Run `m` on both engines under `lane_cap` and return `(interp, jit)`.
+/// Run `m` on both engines (`Bytecode` and `Cranelift`) under `lane_cap` (`None` = unbounded) and
+/// return `(bytecode, jit)`.
 fn both(m: &temen_ir::Module, lane_cap: i64) -> (i64, i64) {
-    let one = |cap: i64, jit: bool| -> i64 {
-        let mut host = Host::new();
-        host.set_lane_cap(cap);
-        if jit {
-            let (jo, _) = temen_run::jit_cap_run(
-                m,
-                0,
-                &[],
-                &temen_interp::MemLayout::image(Vec::new()),
-                temen_ir::DEFAULT_RESERVED_LOG2,
-                0,
-                &mut host,
-                None,
-            )
-            .expect("jit run");
-            match jo {
-                JitOutcome::Returned(ref v) => v.first().copied().unwrap_or(-1),
-                ref o => panic!("jit ended abnormally: {o:?}"),
-            }
+    let lanes = if lane_cap < 0 {
+        u32::MAX
+    } else {
+        lane_cap as u32
+    };
+    let one = |jit: bool| -> i64 {
+        let eng = if jit {
+            compile_cranelift(m).expect("compile jit")
         } else {
-            let mut fuel = u64::MAX;
-            match run_with_host(m, 0, &[], &mut fuel, &mut host)
-                .expect("interp run")
-                .first()
-            {
-                Some(Value::I64(x)) => *x,
-                other => panic!("unexpected interp result {other:?}"),
-            }
+            compile_bytecode(m).expect("compile bytecode")
+        };
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            limits: Limits {
+                lanes,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        };
+        let out = run(eng, 0, &[], cfg);
+        match out.exit {
+            ContextExit::Returned(v) => v.first().copied().unwrap_or(-1),
+            other => panic!("jit={jit} ended abnormally: {other:?}"),
         }
     };
-    (one(lane_cap, false), one(lane_cap, true))
+    (one(false), one(true))
 }
 
 /// Four `thread.spawn` siblings, each: bump a shared running counter, note a violation if it was
@@ -252,32 +252,27 @@ fn a_cap_of_one_still_lets_a_joining_vcpu_reap_the_sibling_it_joins() {
 #[test]
 fn a_lane_of_zero_faults_rather_than_hanging() {
     let m = module(JOIN_UNDER_CAP);
-    let mut host = Host::new();
-    host.set_lane_cap(0);
-    let mut fuel = u64::MAX;
-    let r = run_with_host(&m, 0, &[], &mut fuel, &mut host);
-    assert!(
-        r.is_err(),
-        "the oracle refuses a domain granted no parallelism: {r:?}"
-    );
-
-    let mut host = Host::new();
-    host.set_lane_cap(0);
-    let (jo, _) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[],
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit run");
-    assert!(
-        !matches!(jo, JitOutcome::Returned(_)),
-        "the JIT refuses it too rather than hanging: {jo:?}"
-    );
+    for jit in [false, true] {
+        let eng = if jit {
+            compile_cranelift(&m).expect("compile jit")
+        } else {
+            compile_bytecode(&m).expect("compile bytecode")
+        };
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            limits: Limits {
+                lanes: 0,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        };
+        let out = run(eng, 0, &[], cfg);
+        assert!(
+            !matches!(out.exit, ContextExit::Returned(_)),
+            "jit={jit} refuses a domain granted no parallelism rather than hanging: {:?}",
+            out.exit
+        );
+    }
 }
 
 /// The guest of [`an_installed_units_threads_take_the_runs_lane_on_the_jit`]: install the unit
@@ -295,14 +290,7 @@ block 0 (vjit: i32, vcode: i32) {
 }
 "#;
 
-/// #3018 — a run's own lane bounds the threads an installed unit spawns when the run's thread domain
-/// is made after its grant hooks are set. `jit_cap_run` sets the hooks, which carry the run's
-/// `(domain, lane cap)`, before a `Jit` that hosts threads makes the domain; the domain used to take
-/// no lane chain then, so the unit's four siblings ran at once under a cap of one, while the run's
-/// §14 children were held to it. The unit is [`FOUR_SPINNERS`], its entry taking the call's
-/// argument; the oracle counts no overlap (`a_lane_cap_of_one_serializes_four_spinning_siblings_on_both_engines`).
-/// With the lane installed, 0 holds by construction (a cap of one admits one runner at a time), so
-/// the row cannot flake; only the unfixed code's overlap count depends on timing (3 of 4 in 5/5).
+/// #3018 — a run's own lane bounds the threads an installed unit spawns on the JIT.
 #[test]
 fn an_installed_units_threads_take_the_runs_lane_on_the_jit() {
     let guest = module(INSTALLS_SPINNERS);
@@ -311,28 +299,35 @@ fn an_installed_units_threads_take_the_runs_lane_on_the_jit() {
         "func (i64) -> (i64) {\nblock 0 (varg0: i64) {",
         1,
     ));
-    let mut host = Host::new();
-    host.set_lane_cap(1);
-    host.set_self_module(&std::sync::Arc::new(guest.clone()));
-    let jit = temen_run::grant_jit_threads(&mut host, &guest, 4);
-    let code = host
-        .jit_compile(jit, &temen_encode::encode_module(&unit))
-        .expect("no trap")
-        .expect("compile ok")
-        .handle;
-    let (jo, _) = temen_run::jit_cap_run(
-        &guest,
-        0,
-        &[jit as i64, code as i64],
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        4,
-        &mut host,
-        None,
-    )
-    .expect("jit run");
+    let eng = compile_cranelift(&guest).expect("compile guest");
+    let blob = temen_encode::encode_module(&unit);
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        limits: Limits {
+            lanes: 1,
+            ..Limits::default()
+        },
+        initial_grants: vec![
+            InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::Jit(JitGrantConfig::new(4)),
+            },
+            InitialGrant {
+                name: "code".into(),
+                kind: GrantKind::JitCode {
+                    jit_name: "jit".into(),
+                    blob,
+                    symtab: None,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let h = |slot: u32| i64::from(handles::pack(slot, 1));
+    let out = run(eng, 0, &[h(0), h(1)], cfg);
     assert!(
-        matches!(jo, JitOutcome::Returned(ref v) if v == &[0]),
-        "no two of the unit's threads ran at once under a lane of one: {jo:?}"
+        matches!(out.exit, ContextExit::Returned(ref v) if v == &[0]),
+        "no two of the unit's threads ran at once under a lane of one: {:?}",
+        out.exit
     );
 }

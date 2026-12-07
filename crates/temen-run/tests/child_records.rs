@@ -1,35 +1,20 @@
 //! **#2359 — a parent keeps no powerbox of a child it has joined or detached**, nor its kill flag or
 //! its result. A supervisor or server that spawns a child per request or per connection otherwise
 //! grows with every child it has ever had.
-//!
-//! A root spawns a small child (func 1's child image, from a spawn record) and joins it, or polls
-//! until it has ended and detaches it, `n` times. The test binary counts every byte the process holds, and a
-//! run's peak, less what was held before it, is what the run grew to. Two runs, of [`FEW`] and
-//! [`MANY`] children, show what each child left behind: the difference over the children between
-//! them. Before #2359 the tree-walker and the Cranelift JIT kept each child's whole powerbox, and the
-//! bytecode drivers a fresh one in its place: about 11 KiB a child on each.
-//!
-//! The root polls each child to its end before it detaches it, so the peak holds what ended
-//! children left, never children still running. A root that detaches each child at once outruns
-//! them by as many as the host's scheduling lets it, and those still running hold their whole
-//! powerbox: on CI's macOS runners, enough to read as 1.3 KiB a child.
-//!
-//! The debug driver is left out: it keeps every child domain for time travel, by design.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use temen_interp::{Host, MemLayout, Value};
-use temen_ir::{Module, SpawnRec};
-use temen_jit::JitOutcome;
+use temen_ir::{handles, Module, SpawnRec};
+use temen_kernel::Limits;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, exit_values, run, GrantKind, InitialGrant, RunConfig,
+    RunMode,
+};
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
-
-use drivers::{run_on, Driver};
 
 /// Every byte this process holds, and the most it has held since [`held_at_most`] last reset it.
 struct Counting;
@@ -85,8 +70,8 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 const FEW: u64 = 40;
 const MANY: u64 = 440;
 
-/// What a joined or detached child may leave behind: its spent slot (#2380), with the JIT's
-/// completion cell beside it.
+/// What a joined or detached child may leave behind: its spent slot (#2380), with the completion
+/// cell beside it.
 const PER_CHILD: usize = 512;
 
 /// What `run` grew the process to, past what it held before.
@@ -97,18 +82,12 @@ fn held_at_most(run: impl FnOnce()) -> usize {
     PEAK.load(Ordering::Relaxed).saturating_sub(before)
 }
 
-/// The root's last act on each child: `join` (op 1), or `poll` (op 9) until it has ended, then
-/// `detach` (op 10).
 #[derive(Clone, Copy, Debug)]
 enum End {
     Join,
     Detach,
 }
 
-/// A root that spawns func 1's child image `n` times from the record at 17408, paid from its
-/// `Budget`, and joins or detaches each. It returns the sum of what the joined children returned (7
-/// apiece), or, when it detaches them, how many answered `poll` that they had returned (`n`). Func 2
-/// is the poll loop.
 fn src(n: u64, end: End) -> String {
     let take = match end {
         End::Join => "vst, vr = call.cap 6 1 (i32) -> (i64, i64) vi (vch)",
@@ -180,7 +159,6 @@ fn module(n: u64, end: End) -> Module {
     m
 }
 
-/// What the root returns.
 fn want(n: u64, end: End) -> i64 {
     match end {
         End::Join => 7 * n as i64,
@@ -188,51 +166,61 @@ fn want(n: u64, end: End) -> i64 {
     }
 }
 
-/// The root's powerbox: an `Instantiator` over its window, an unbounded `Budget` its children are paid
-/// from, and the child image.
-fn setup(m: &Module) -> impl Fn() -> (Host, Vec<Value>) + '_ {
-    move || {
-        let mut h = Host::new();
-        let i = h.grant_instantiator();
-        let b = h.grant_budget(-1, -1, -1);
-        let c = h.grant_module(&temen_ir::child_image_at(m, 1).expect("child image"));
-        (h, [i, b, c].map(Value::I32).to_vec())
-    }
-}
-
-/// The run on `driver`.
-fn on_driver(driver: Driver, n: u64, end: End) {
+fn run_on_engine(cranelift: bool, n: u64, end: End) {
     let m = module(n, end);
-    let ran = run_on(driver, &m, &setup(&m)).expect("the driver runs it");
+    let child = temen_ir::child_image_at(&m, 1).expect("child image");
+    let (root_eng, child_eng) = if cranelift {
+        (
+            compile_cranelift(&m).expect("compile root"),
+            compile_cranelift(&child).expect("compile child"),
+        )
+    } else {
+        (
+            compile_bytecode(&m).expect("compile root"),
+            compile_bytecode(&child).expect("compile child"),
+        )
+    };
+    let args = [
+        handles::pack(0, 1) as i32 as i64,
+        handles::pack(1, 1) as i32 as i64,
+        handles::pack(2, 1) as i32 as i64,
+    ];
+    let cfg = RunConfig {
+        mode: if cranelift {
+            RunMode::Parallel
+        } else {
+            RunMode::Cooperative
+        },
+        initial_grants: vec![
+            InitialGrant {
+                name: "instantiator".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: u64::MAX,
+                    fuel: u64::MAX,
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
+                }),
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let out = run(root_eng, 0, &args, cfg);
     assert_eq!(
-        ran.result,
-        Ok(vec![Value::I64(want(n, end))]),
-        "{driver:?}, {end:?}, {n} children"
+        exit_values(&out.exit),
+        Some([want(n, end)].as_slice()),
+        "cranelift={cranelift}, {end:?}, {n} children: {:?}",
+        out.exit
     );
 }
 
-/// The run on the Cranelift JIT.
-fn on_the_jit(n: u64, end: End) {
-    let m = Arc::new(module(n, end));
-    let (mut host, args) = setup(&m)();
-    let args: Vec<i64> = args
-        .iter()
-        .map(|v| match v {
-            Value::I32(x) => i64::from(*x),
-            other => panic!("unexpected arg {other:?}"),
-        })
-        .collect();
-    let window = MemLayout::image(vec![0u8; 1 << 16]);
-    let (jo, _) = temen_run::jit_cap_run(&m, 0, &args, &window, 0, 0, &mut host, None)
-        .expect("the JIT compiles it");
-    match jo {
-        JitOutcome::Returned(v) => assert_eq!(v, [want(n, end)], "the JIT, {end:?}, {n} children"),
-        other => panic!("the JIT, {end:?}, {n} children: {other:?}"),
-    }
-}
-
-/// What a child left behind on `engine`, in bytes: the growth of [`MANY`] children's run over
-/// [`FEW`]'s, over the children between them. A first run warms whatever the engine builds once.
 fn left_per_child(engine: &str, run: impl Fn(u64)) -> usize {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     run(FEW);
@@ -245,18 +233,13 @@ fn left_per_child(engine: &str, run: impl Fn(u64)) -> usize {
 
 fn check(end: End) {
     let mut over = Vec::new();
-    {
-        let driver = Driver::Oracle;
-        let per = left_per_child(&format!("{driver:?} {end:?}"), |n| {
-            on_driver(driver, n, end)
+    for (label, cranelift) in [("Bytecode", false), ("JIT", true)] {
+        let per = left_per_child(&format!("{label} {end:?}"), |n| {
+            run_on_engine(cranelift, n, end)
         });
         if per > PER_CHILD {
-            over.push(format!("{driver:?}: {per} B, past {PER_CHILD}"));
+            over.push(format!("{label}: {per} B, past {PER_CHILD}"));
         }
-    }
-    let per = left_per_child(&format!("JIT {end:?}"), |n| on_the_jit(n, end));
-    if per > PER_CHILD {
-        over.push(format!("JIT: {per} B, past {PER_CHILD}"));
     }
     assert!(
         over.is_empty(),

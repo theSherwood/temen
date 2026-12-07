@@ -334,7 +334,7 @@ fn a_grouped_host_interface_binds_a_subset_and_dispatches_across_backends() {
             "log",
             // A host-native `Stream` (stdout) offered as a whole interface; the consumer binds a
             // subset and the remap routes its `write` to the stream's native op 1.
-            HostCap::iface(&shape, |h, _| h.grant_stream(temen_interp::StreamRole::Out)),
+            HostCap::iface_of(&shape, HostCap::stdout()),
         )
         .provide("exit", HostCap::exit());
     let inst = instantiate_with_imports(consumer, registry).expect("instantiate");
@@ -367,10 +367,7 @@ fn a_grouped_host_interface_that_does_not_cover_fails_instantiation() {
     )
     .expect("consumer parses");
     let shape = stream_shape(); // read is (i64,i64)->(i64), not (i32)->(i32)
-    let registry = Imports::new().provide(
-        "log",
-        HostCap::iface(&shape, |h, _| h.grant_stream(temen_interp::StreamRole::Out)),
-    );
+    let registry = Imports::new().provide("log", HostCap::iface_of(&shape, HostCap::stdout()));
     let err = match instantiate_with_imports(consumer, registry) {
         Err(e) => e,
         Ok(_) => panic!("a non-covering grouped import must refuse instantiation"),
@@ -388,13 +385,10 @@ fn a_grouped_host_interface_from_the_preseeded_builtin_shape_dispatches() {
     // by hand — `IfaceShape::builtin` sources the canonical shape. The consumer's `write` still
     // routes through the remap to the stream's native op 1, identically on every backend.
     let consumer = parse_module(GROUPED_CONSUMER).expect("consumer parses");
-    let shape = temen_run::IfaceShape::builtin(temen_interp::cap_id::STREAM)
+    let shape = temen_run::IfaceShape::builtin(temen_ir::cap_id::STREAM)
         .expect("Stream is a pre-seeded built-in");
     let registry = Imports::new()
-        .provide(
-            "log",
-            HostCap::iface(&shape, |h, _| h.grant_stream(temen_interp::StreamRole::Out)),
-        )
+        .provide("log", HostCap::iface_of(&shape, HostCap::stdout()))
         .provide("exit", HostCap::exit());
     let inst = instantiate_with_imports(consumer, registry).expect("instantiate");
     for backend in [Backend::Bytecode, Backend::Jit] {
@@ -421,13 +415,10 @@ fn a_grouped_import_dispatches_an_op_past_its_first_on_every_backend() {
         "type 1 interface { read: 0, write: 0 }",
     ))
     .expect("consumer parses");
-    let shape = temen_run::IfaceShape::builtin(temen_interp::cap_id::STREAM)
+    let shape = temen_run::IfaceShape::builtin(temen_ir::cap_id::STREAM)
         .expect("Stream is a pre-seeded built-in");
     let registry = Imports::new()
-        .provide(
-            "log",
-            HostCap::iface(&shape, |h, _| h.grant_stream(temen_interp::StreamRole::Out)),
-        )
+        .provide("log", HostCap::iface_of(&shape, HostCap::stdout()))
         .provide("exit", HostCap::exit());
     let inst = instantiate_with_imports(consumer, registry).expect("instantiate");
     for backend in [Backend::Bytecode, Backend::Jit] {

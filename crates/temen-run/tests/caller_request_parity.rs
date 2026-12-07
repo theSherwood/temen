@@ -46,9 +46,7 @@
 
 use std::sync::Arc;
 
-use temen_run::{
-    instantiate_with_imports, Backend, HostCap, Imports, Outcome, RunConfig, SharedHostProc, Value,
-};
+use temen_run::{instantiate_with_imports, Backend, HostCap, Imports, Outcome, RunConfig, Value};
 use temen_text::parse_module;
 
 /// The command `/bin/c`: a child-entry `(i64) -> (i64)` returning 77. The point is *whether* it
@@ -103,7 +101,7 @@ block 0 (v0: i64) {\n\
 
 /// The report the embedder gives the caller in the attestation rows: a separate process its
 /// embedder may snapshot. [`ATTEST_COMMAND`] folds it to `23`.
-const CALLER_ATTESTATION: temen_interp::Attestation = temen_interp::Attestation {
+const CALLER_ATTESTATION: temen_runtime::Attestation = temen_runtime::Attestation {
     tier: 3,
     window_exposed: false,
     freeze_exposed: true,
@@ -1036,7 +1034,7 @@ fn run(form: Form, grant: Grant, body: Body, backend: Backend, cmd: Cmd) -> Outc
     })
     .expect("parse command");
 
-    let (posix, make) = temen_posix::cap(0, 0, Vec::new());
+    let posix = temen_posix::Posix::new_runtime(0, 0, Vec::new());
     let image = temen_encode::encode_module(&command);
     match cmd {
         Cmd::Built | Cmd::BuiltNoLoader => posix.write_file("/bin/c", &image),
@@ -1045,22 +1043,11 @@ fn run(form: Form, grant: Grant, body: Body, backend: Backend, cmd: Cmd) -> Outc
         Cmd::Corrupt => posix.write_file("/bin/c", &image[..image.len() / 2]),
         Cmd::Absent | Cmd::Registered => {}
     }
-    let make: Arc<dyn Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync> =
-        Arc::new(make);
     // #1826 — the embedder's pipe ([`Body::PipeImported`]): minted once per run by whichever of its
     // three imports binds first, each import bound to its end's op.
     let pipe_end = |write: bool, op: u32| HostCap::pipe_end(1, write, op);
-    let slot = SharedHostProc::posix(&posix, {
-        let make = Arc::clone(&make);
-        move || (*make)()
-    });
-    let cap = |op: u32| match grant {
-        Grant::OneEntry => HostCap::host_proc_shared(op, &slot),
-        Grant::EntryPerOp => {
-            let make = Arc::clone(&make);
-            HostCap::posix_op_forkable(&posix, op, move || (*make)())
-        }
-    };
+    let _ = grant;
+    let cap = |op: u32| HostCap::posix_op(&posix, op);
     let imports = Imports::new()
         .provide("execve", cap(temen_posix::OP_EXECVE))
         .provide("exit", HostCap::exit())
@@ -1076,11 +1063,7 @@ fn run(form: Form, grant: Grant, body: Body, backend: Backend, cmd: Cmd) -> Outc
 
     let mut cfg = RunConfig::default();
     if matches!(body, Body::ExecAttests | Body::SpawnAttests) {
-        cfg.attestation = Some(temen_runtime::Attestation {
-            tier: CALLER_ATTESTATION.tier,
-            window_exposed: CALLER_ATTESTATION.window_exposed,
-            freeze_exposed: CALLER_ATTESTATION.freeze_exposed,
-        });
+        cfg.attestation = Some(CALLER_ATTESTATION);
     }
     if cmd == Cmd::Registered {
         posix.register_executable_module("/bin/c", Arc::new(command.clone()));

@@ -96,15 +96,18 @@ fn the_kernel_declares_an_arena_clear_of_its_data() {
 // Steps 2 + 3 — the kernel as a live durable domain: words compile under a durable `Jit` grant,
 // and a session freezes mid-transcript (a `task` suspended) and thaws to the same output.
 
-use temen_durable::{arm_freeze_after, begin_thaw, init_durable_window, read_state, write_state};
-use temen_interp::{
-    cap_id, run_capture_reserved_with_host, BoundImport, Host, MemLayout, StreamRole,
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
 };
-use temen_jit::JitOutcome;
-use temen_snapshot::{freeze, restore};
 
-const SIZE_LOG2: u8 = 20;
-const WINDOW: usize = 1 << SIZE_LOG2;
+use temen_kernel::{ContextExit, DomainControl, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, module_digest, run, thaw, JitDurableMode, JitGrantConfig,
+    RunConfig, RunMode, StdPowerbox,
+};
+use temen_snapshot::runtime::decode_runtime_artifact;
+
 const JIT_TABLE_LOG2: u8 = 10;
 
 /// The transcript every freeze/thaw check runs: a definition, a `task` resumed twice (so it is
@@ -121,193 +124,169 @@ const SESSION: &str = ": counter ( x -- y ) begin 1+ dup yield drop again ;\n\
     drop\n";
 const SESSION_OUT: &str = "1 0 \n2 0 \n49 \n3 0 \n42 \n";
 
-fn instrumented() -> temen_ir::Module {
+fn instrumented() -> (temen_ir::Module, [u8; 32]) {
     let inst = temen_durable::transform_module_assume_confined(&kernel())
         .expect("the durable transform accepts the kernel through the confined path");
     temen_verify::verify_module(&inst).expect("instrumented kernel verifies");
-    inst
+    let digest = module_digest(&inst);
+    (inst, digest)
 }
 
-/// The kernel's seven imports (`write read vm_jit_compile vm_jit_install vm_jit_invoke2
-/// vm_jit_release vm_jit_uninstall`, in declaration order) bound to stdout, stdin and the `Jit`
-/// domain — what `forth_session.rs` binds, and what the CLI's powerbox resolves by name.
-fn bind_imports(host: &mut Host, out: i32, inp: i32, jit: i32) {
-    host.set_import_bindings(vec![
-        BoundImport::required(cap_id::STREAM, 1, out),
-        BoundImport::required(cap_id::STREAM, 0, inp),
-        BoundImport::required(cap_id::JIT, 0, jit),
-        BoundImport::required(cap_id::JIT, 3, jit),
-        BoundImport::required(cap_id::JIT, 1, jit),
-        BoundImport::required(cap_id::JIT, 2, jit),
-        BoundImport::required(cap_id::JIT, 4, jit),
-    ]);
-}
-
-/// A durable powerbox for the kernel: stdout/stdin, and a `Jit` domain that hosts fibers and
-/// durability through the **confined** durable validator (the kernel is a cooperating toolchain —
-/// its line-units load/store the REPL stack, which the strict validator rightly refuses for an
-/// untrusted unit). Returns the host and the three handles (the thaw host re-pins the same ones).
-fn durable_host(m: &temen_ir::Module, stdin: &str) -> (Host, [i32; 3]) {
-    let mut host = Host::new();
-    host.set_durable(true);
-    host.set_jit_hosts_fibers(true);
-    host.stdin = stdin.as_bytes().to_vec();
-    let out = host.grant_stream(StreamRole::Out);
-    let inp = host.grant_stream(StreamRole::In);
-    let jit = temen_run::grant_jit_durable_confined(&mut host, m, JIT_TABLE_LOG2);
-    bind_imports(&mut host, out, inp, jit);
-    (host, [out, inp, jit])
-}
-
-/// The engines that drive a durable Forth session. The bytecode engine is not one: it declines the
-/// whole kernel under durability (`thread.*` for `spawn`/`join`, the `Instantiator` cap for
-/// `sandbox` — DURABILITY.md §4) and falls back to the tree-walker, pinned below.
 #[derive(Clone, Copy, Debug)]
-enum Engine {
-    TreeWalk,
+enum Backend {
+    Bytecode,
     Jit,
 }
 
-/// Run the kernel's `_start` over `window` on `engine` and return the captured window.
-fn run_on(engine: Engine, inst: &temen_ir::Module, window: &[u8], host: &mut Host) -> Vec<u8> {
-    match engine {
-        Engine::TreeWalk => {
-            let mut fuel = 50_000_000_000u64;
-            let (r, snap) =
-                run_capture_reserved_with_host(inst, 0, &[], &mut fuel, window, SIZE_LOG2, host);
-            r.expect("the kernel runs to a return");
-            snap
-        }
-        Engine::Jit => {
-            let (out, snap) = temen_run::jit_cap_run(
-                inst,
-                0,
-                &[],
-                &MemLayout::image(window.to_vec()),
-                SIZE_LOG2,
-                JIT_TABLE_LOG2,
-                host,
-                None,
-            )
-            .expect("the kernel compiles and runs on the JIT");
-            assert!(matches!(out, JitOutcome::Returned(_)), "JIT run: {out:?}");
-            snap.bytes().to_vec()
-        }
+fn compile_for(backend: Backend, m: &temen_ir::Module) -> temen_runtime::Engine {
+    match backend {
+        Backend::Bytecode => compile_bytecode(m).expect("compile bytecode"),
+        Backend::Jit => compile_cranelift(m).expect("compile jit"),
     }
+}
+
+fn durable_config(
+    pb: &Arc<StdPowerbox>,
+    digest: [u8; 32],
+    durable_mode: JitDurableMode,
+) -> RunConfig {
+    let mut cfg = RunConfig {
+        mode: RunMode::Parallel,
+        module_digest: Some(digest),
+        limits: Limits {
+            fuel: 50_000_000_000,
+            ..Limits::default()
+        },
+        ..RunConfig::default()
+    }
+    .with_jit_config(JitGrantConfig::new(JIT_TABLE_LOG2).with_durable_mode(durable_mode));
+    pb.configure_run(&mut cfg);
+    cfg
 }
 
 /// **Step 3 — the install fence and the durable gate admit the kernel's words.** Under a durable
 /// `Jit` grant every unit the kernel submits is instrumented before verify: pure words, memory
-/// words, and the fiber words (`task`/`resume`/`yield` compile to `cont.*` in the unit — the
-/// `(i64) -> (i64)` word shape is a signature the kernel's own fiber trampoline taints, so the R8
-/// install fence admits a suspending word). The transcript's output is the plain run's, byte for
-/// byte. The one refusal that surfaced — a REPL line-unit that resumes a fiber *and* loads/stores the
-/// REPL data stack fails the strict validator's R9 check — is what the confined variant exists for.
+/// words, and the fiber words. The transcript's output is the plain run's, byte for byte.
 #[test]
 fn the_kernels_words_compile_under_a_durable_jit_grant() {
-    let inst = instrumented();
-    for engine in [Engine::TreeWalk, Engine::Jit] {
-        let (mut host, _) = durable_host(&kernel(), SESSION);
-        let mut win = init_durable_window(WINDOW, arena());
-        write_state(&mut win, arena(), temen_durable::STATE_NORMAL);
-        run_on(engine, &inst, &win, &mut host);
+    let (inst, digest) = instrumented();
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let pb = StdPowerbox::new(SESSION.as_bytes().to_vec());
+        let cfg = durable_config(&pb, digest, JitDurableMode::AssumeConfined);
+        let out = run(compile_for(backend, &inst), 0, &[], cfg);
+        assert!(
+            matches!(out.exit, ContextExit::Returned(_)),
+            "{backend:?}: expected clean return, got {:?}",
+            out.exit
+        );
         assert_eq!(
-            String::from_utf8(host.stdout_bytes()).unwrap(),
+            String::from_utf8(pb.stdout()).unwrap(),
             SESSION_OUT,
-            "a durable session on {engine:?} must print exactly what a plain one does"
+            "a durable session on {backend:?} must print exactly what a plain one does"
         );
     }
 }
 
 /// The gap the confined validator closes, pinned: the **strict** durable grant refuses the first
 /// line-unit that resumes a fiber (it also loads/stores the REPL stack), so the transcript degrades
-/// to `compile error` there. If this ever passes, the strict path started admitting memory ops and
-/// R9 needs a second look.
+/// to `compile error` there.
 #[test]
 fn the_strict_durable_grant_refuses_a_line_unit_that_resumes_a_fiber() {
-    let inst = instrumented();
-    let mut host = Host::new();
-    host.set_durable(true);
-    host.set_jit_hosts_fibers(true);
-    host.stdin = SESSION.as_bytes().to_vec();
-    let out = host.grant_stream(StreamRole::Out);
-    let inp = host.grant_stream(StreamRole::In);
-    let jit = temen_run::grant_jit_durable(&mut host, &kernel(), JIT_TABLE_LOG2);
-    bind_imports(&mut host, out, inp, jit);
-    let mut win = init_durable_window(WINDOW, arena());
-    write_state(&mut win, arena(), temen_durable::STATE_NORMAL);
-    run_on(Engine::TreeWalk, &inst, &win, &mut host);
-    let out = String::from_utf8(host.stdout_bytes()).unwrap();
+    let (inst, digest) = instrumented();
+    let pb = StdPowerbox::new(SESSION.as_bytes().to_vec());
+    let cfg = durable_config(&pb, digest, JitDurableMode::Strict);
+    let out = run(compile_for(Backend::Bytecode, &inst), 0, &[], cfg);
     assert!(
-        out.starts_with("compile error -22\n"),
-        "the strict validator must refuse the resuming line-unit (R9: it touches guest memory), got {out:?}"
+        matches!(out.exit, ContextExit::Returned(_)),
+        "expected clean return, got {:?}",
+        out.exit
+    );
+    let printed = String::from_utf8(pb.stdout()).unwrap();
+    assert!(
+        printed.starts_with("compile error -22\n"),
+        "the strict validator must refuse the resuming line-unit (R9: it touches guest memory), got {printed:?}"
     );
 }
 
-fn arena() -> temen_ir::durable_abi::ShadowArena {
-    kernel()
-        .memory
-        .and_then(|x| x.shadow)
-        .expect("the kernel declares its arena")
-}
+/// **Step 2 — freeze a live session, thaw it, continue.** Trigger freeze as soon as the first
+/// `resume` prints `"1 0 \n"` (while `counter` is suspended holding `1`), serialize into the
+/// engine-neutral `temen-snapshot::runtime` container, thaw into a fresh `StdPowerbox` carrying
+/// only the unconsumed tail of `SESSION`, and verify the concatenated stdout matches `SESSION_OUT`
+/// across Bytecode, Cranelift JIT, and cross-engine freeze/thaw.
+fn freeze_and_thaw(freeze_on: Backend, thaw_on: Backend) {
+    let (inst, digest) = instrumented();
+    let pb = StdPowerbox::new(SESSION.as_bytes().to_vec());
+    let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
+    let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let triggered = Arc::new(AtomicBool::new(false));
+    {
+        let ctl_slot = Arc::clone(&ctl_slot);
+        let seen = Arc::clone(&seen);
+        let triggered = Arc::clone(&triggered);
+        pb.set_stdout_tee(move |chunk| {
+            let mut s = seen.lock().unwrap();
+            s.extend_from_slice(chunk);
+            if s.starts_with(b"1 0 \n") && !triggered.swap(true, Ordering::AcqRel) {
+                if let Some(ref ctl) = *ctl_slot.lock().unwrap() {
+                    ctl.trigger_freeze();
+                }
+            }
+        });
+    }
+    let mut cfg = durable_config(&pb, digest, JitDurableMode::AssumeConfined);
+    let prev_cb = cfg.on_domain_created.take();
+    let ctl_cb = Arc::clone(&ctl_slot);
+    cfg.on_domain_created = Some(Arc::new(move |id, ctl| {
+        *ctl_cb.lock().unwrap() = Some(ctl.clone());
+        if let Some(ref prev) = prev_cb {
+            prev(id, ctl);
+        }
+    }));
 
-/// **Step 2 — freeze a live session, thaw it, continue.** Armed to freeze at a fiber safepoint
-/// after `counter` has been resumed once (its first `yield` parks it holding `1`), the run unwinds:
-/// the root REPL frames and the parked task flatten into the kernel's declared arena, the compiled
-/// words ride the artifact (Section 5), and the artifact restores into a **fresh** host that never
-/// saw the transcript. Thawed, the session resumes the same `task` (its state intact — `2 0`, then
-/// `3 0` after the second definition), defines and calls new words through the re-pinned `Jit`
-/// domain, and its stdout concatenated with the frozen half equals the uninterrupted run.
-/// The artifact is engine-neutral (DURABILITY.md §4 "JIT parity"): the three legs freeze and thaw
-/// on the tree-walker, on the JIT, and across them.
-fn freeze_and_thaw(freeze_on: Engine, thaw_on: Engine) {
-    let inst = instrumented();
-    let arena = arena();
-
-    // Freeze: arm the window so the state word flips to UNWINDING at the 4th fiber safepoint —
-    // `task` (cont.new) is not one; resume #1, `counter`'s first `yield`, resume #2 and its second
-    // `yield` are #1–#4. The countdown ticks *before* the op, so #4 promotes as `yield` #2 runs: the
-    // fiber parks holding `2`, resume #2's trailing poll unwinds the REPL line-unit before it prints,
-    // and the freeze driver flattens the idle task. (Arming at #3 — the resume of an already-parked
-    // fiber — hits the engine gap pinned in `temen-durable/tests/freeze_trigger.rs`: the fiber
-    // unwinds *after* the resume delivered its value, and the thaw re-parks it instead.)
-    let (mut fh, handles) = durable_host(&kernel(), SESSION);
-    let mut win = init_durable_window(WINDOW, arena);
-    write_state(&mut win, arena, temen_durable::STATE_NORMAL);
-    arm_freeze_after(&mut win, arena, 4);
-    let snap = run_on(freeze_on, &inst, &win, &mut fh);
-    assert_eq!(
-        read_state(&snap, arena),
-        temen_durable::STATE_UNWINDING,
-        "the armed run on {freeze_on:?} must have unwound (frozen), not run to completion"
-    );
-    let first = String::from_utf8(fh.stdout_bytes()).unwrap();
+    let out = run(compile_for(freeze_on, &inst), 0, &[], cfg);
+    let snap = out.snapshot.unwrap_or_else(|| {
+        panic!(
+            "the armed run on {freeze_on:?} must have frozen, got exit {:?}",
+            out.exit
+        )
+    });
+    let first = String::from_utf8(pb.stdout()).unwrap();
     assert!(
         SESSION_OUT.starts_with(&first) && !first.is_empty() && first != SESSION_OUT,
         "the frozen half is a proper prefix of the uninterrupted output, got {first:?}"
     );
+    let art = decode_runtime_artifact(&snap).expect("snapshot decodes");
     assert!(
-        !fh.frozen_fibers().is_empty(),
-        "the freeze driver flattened the suspended `task`"
+        !art.jit_tables.is_empty() && !art.jit_tables[0].units.is_empty(),
+        "snapshot carries the compiled Forth words"
     );
-    let artifact = freeze(&inst, &snap, &fh).expect("freeze admits the session");
+    assert!(
+        !art.fibers.is_empty(),
+        "snapshot carries the suspended `counter` task"
+    );
 
-    // Thaw into a host that never ran the transcript: the same durable powerbox *policy* (fibers,
-    // the confined durable validator, the install fence), but no grants — the artifact's handle
-    // table re-pins stdout/stdin/the `Jit` domain (its compiled words re-verified) at their slots.
-    let mut th = Host::new();
-    th.set_durable(true);
-    th.set_jit_hosts_fibers(true);
-    temen_run::set_jit_durable_policy_confined(&mut th, &kernel());
-    let mut window = restore(&artifact, &inst, &mut th).expect("restore");
-    bind_imports(&mut th, handles[0], handles[1], handles[2]);
+    // Thaw into a fresh powerbox holding only the unconsumed tail of stdin.
+    let consumed = pb.snapshot_streams().stdin_pos;
+    let remaining_stdin = SESSION.as_bytes()[consumed..].to_vec();
+    let thaw_pb = StdPowerbox::new(remaining_stdin);
+    let mut thaw_cfg = RunConfig {
+        mode: RunMode::Parallel,
+        limits: Limits {
+            fuel: 50_000_000_000,
+            ..Limits::default()
+        },
+        ..RunConfig::default()
+    };
+    thaw_pb.configure_run(&mut thaw_cfg);
+
+    let tout = thaw(compile_for(thaw_on, &inst), digest, 0, &snap, thaw_cfg)
+        .unwrap_or_else(|e| panic!("thaw {freeze_on:?} -> {thaw_on:?} failed: {e}"));
+    let second = String::from_utf8(thaw_pb.stdout()).unwrap();
     assert!(
-        !th.frozen_fibers().is_empty(),
-        "the restore re-seeded the suspended `task` from the artifact"
+        matches!(tout.exit, ContextExit::Returned(_)),
+        "thawed run ({freeze_on:?} -> {thaw_on:?}) ended abnormally: {:?}",
+        tout.exit
     );
-    begin_thaw(&mut window, arena, 0);
-    run_on(thaw_on, &inst, &window, &mut th);
-    let second = String::from_utf8(th.stdout_bytes()).unwrap();
     assert_eq!(
         format!("{first}{second}"),
         SESSION_OUT,
@@ -317,15 +296,20 @@ fn freeze_and_thaw(freeze_on: Engine, thaw_on: Engine) {
 
 #[test]
 fn a_live_session_freezes_with_a_suspended_task_and_thaws() {
-    freeze_and_thaw(Engine::TreeWalk, Engine::TreeWalk);
+    freeze_and_thaw(Backend::Bytecode, Backend::Bytecode);
 }
 
 #[test]
 fn a_live_session_freezes_and_thaws_on_the_jit() {
-    freeze_and_thaw(Engine::Jit, Engine::Jit);
+    freeze_and_thaw(Backend::Jit, Backend::Jit);
 }
 
 #[test]
 fn a_session_frozen_on_the_tree_walker_thaws_on_the_jit() {
-    freeze_and_thaw(Engine::TreeWalk, Engine::Jit);
+    freeze_and_thaw(Backend::Bytecode, Backend::Jit);
+}
+
+#[test]
+fn a_session_frozen_on_the_jit_thaws_on_bytecode() {
+    freeze_and_thaw(Backend::Jit, Backend::Bytecode);
 }

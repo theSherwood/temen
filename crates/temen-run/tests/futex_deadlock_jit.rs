@@ -11,7 +11,9 @@
 //! These runs arm nothing on purpose. That is the shape that hung.
 
 use std::time::{Duration, Instant};
-use temen_interp::{run_with_host, Host, MemLayout, Trap};
+
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 
 fn module(text: &str) -> temen_ir::Module {
     let m = temen_text::parse_module(text).expect("parse");
@@ -20,39 +22,35 @@ fn module(text: &str) -> temen_ir::Module {
 }
 
 /// Run `m` on an **unarmed** Cranelift JIT domain on `temen-runtime`.
-fn jit_unarmed(m: &temen_ir::Module) -> Vec<Result<temen_jit::JitOutcome, String>> {
-    let mut host = Host::new();
-    let res = temen_run::jit_cap_run(
-        m,
-        0,
-        &[],
-        &MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .map(|(jo, _)| jo)
-    .map_err(|e| format!("{e:?}"));
-    vec![res]
+fn jit_unarmed(m: &temen_ir::Module) -> (ContextExit, Duration) {
+    let eng = compile_cranelift(m).expect("compile");
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        ..RunConfig::default()
+    };
+    let t0 = Instant::now();
+    let out = run(eng, 0, &[], cfg);
+    (out.exit, t0.elapsed())
 }
 
-/// Run `m` on the tree-walking oracle. Returns its `Trap` and how long the run took — the elapsed
-/// time is half the assertion for #1624, because the bug it fixed was *also* a ten-second stall.
-fn interp_trap(m: &temen_ir::Module) -> (Trap, Duration) {
-    let mut host = Host::new();
-    let mut fuel = u64::MAX;
+/// Run `m` on the bytecode engine (cooperative and parallel) and return `(trap, elapsed)`.
+fn bytecode_trap(m: &temen_ir::Module, mode: RunMode) -> (Trap, Duration) {
+    let eng = compile_bytecode(m).expect("compile");
+    let cfg = RunConfig {
+        mode,
+        ..RunConfig::default()
+    };
     let t0 = Instant::now();
-    let r = run_with_host(m, 0, &[], &mut fuel, &mut host);
+    let out = run(eng, 0, &[], cfg);
     let dt = t0.elapsed();
-    match r {
-        Err(t) => (t, dt),
-        Ok(v) => panic!("an unsatisfiable wait must not return a value, got {v:?} in {dt:?}"),
+    match out.exit {
+        ContextExit::Trapped(t) => (t, dt),
+        other => panic!("an unsatisfiable wait must trap, got {other:?} in {dt:?}"),
     }
 }
 
-/// Well under the interpreter's 10 s `MAX_WAIT` backstop, well over CI jitter: proof the verdict came
-/// from the deadlock predicate and not from the clamp that used to decide it.
+/// Well under any 10 s backstop, well over CI jitter: proof the verdict came from the deadlock
+/// predicate and not from a timeout clamp.
 const PROMPT: Duration = Duration::from_secs(4);
 
 /// The lone waiter: an infinite wait on a word nothing will ever store or notify, with no sibling
@@ -70,52 +68,43 @@ block 0 () {
 }
 "#;
 
-/// **The hang, closed.** An unarmed JIT run must end rather than block forever. It used to print
-/// nothing and sit until the test harness was killed.
+/// **The hang, closed.** An unarmed JIT run must end promptly rather than block forever.
 #[test]
 fn a_lone_infinite_wait_ends_instead_of_hanging_an_unarmed_jit_run() {
     let m = module(LONE_INFINITE_WAIT);
-    for jo in jit_unarmed(&m) {
-        assert!(
-            !matches!(jo, Ok(temen_jit::JitOutcome::Returned(_))),
-            "an unsatisfiable wait must not come back as an ordinary result: {jo:?}"
-        );
-    }
-}
-
-/// **The oracle agrees, and promptly (#1624).** `thread_wait` has always claimed it surfaces
-/// `WAIT_DEADLOCK` as a `ThreadFault` *"matching the interpreter"*. It did not: `run_deadlocked` never
-/// consulted `wait_waiters`, so a futex-parked vCPU was invisible to it and the run was ended by the
-/// `MAX_WAIT` anti-wedge backstop instead — ten seconds, then `WAIT_TIMED_OUT`, a status nobody asked
-/// for, chosen by a constant whose own doc calls it "never semantics".
-///
-/// Both halves are pinned here, because a fix that traded the wrong status for the wrong latency
-/// would satisfy the first assertion alone.
-#[test]
-fn the_oracle_faults_on_a_lone_infinite_wait_without_waiting_out_the_backstop() {
-    let (trap, dt) = interp_trap(&module(LONE_INFINITE_WAIT));
-    assert_eq!(
-        trap,
-        Trap::ThreadFault,
-        "an unsatisfiable wait is an error, not a timeout ({dt:?})"
+    let (exit, dt) = jit_unarmed(&m);
+    assert!(
+        !matches!(exit, ContextExit::Returned(_)),
+        "an unsatisfiable wait must not come back as an ordinary result: {exit:?}"
     );
     assert!(
         dt < PROMPT,
-        "the verdict must come from the predicate, not the 10 s MAX_WAIT backstop: took {dt:?}"
+        "deadlock verdict must be prompt, not a backstop timeout: took {dt:?}"
     );
+}
+
+/// **The bytecode engine agrees, and promptly (#1624).**
+#[test]
+fn the_oracle_faults_on_a_lone_infinite_wait_without_waiting_out_the_backstop() {
+    let m = module(LONE_INFINITE_WAIT);
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let (trap, dt) = bytecode_trap(&m, mode);
+        assert_eq!(
+            trap,
+            Trap::ThreadFault,
+            "{mode:?}: an unsatisfiable wait is an error, not a timeout ({dt:?})"
+        );
+        assert!(
+            dt < PROMPT,
+            "{mode:?}: the verdict must come from the predicate, not a backstop: took {dt:?}"
+        );
+    }
 }
 
 /// **A mutual deadlock resolves for both vCPUs.** The root spawns a sibling; each parks in an
 /// infinite wait on a word only the *other* would ever store. Both are blocked, so `live == parked`
 /// and neither can be satisfied — the "mutual" half of the predicate's own comment, which the
 /// lone-waiter case above does not reach.
-///
-/// The **exit** wake is what carries it, not the park. The waiter that parks second checks
-/// `peers_live` after its own park is counted, so it breaks without being woken at all; the first is
-/// freed by the second one finishing — a completing vCPU drops `live` and broadcasts, as
-/// `Domain::child_finished` and `run_child` do. (An earlier draft of #1623 added a notify to
-/// `ParkGuard` on the theory that the sleeping waiter had to learn its peer had blocked. Mutating it
-/// back out showed the loom model and both of these tests passing without it, so it came out again.)
 const MUTUAL_DEADLOCK: &str = r#"memory 16
 func () -> (i64) {
 block 0 () {
@@ -145,10 +134,13 @@ block 0 (vsp: i64, varg: i64) {
 #[test]
 fn a_mutual_deadlock_ends_instead_of_hanging_an_unarmed_jit_run() {
     let m = module(MUTUAL_DEADLOCK);
-    for jo in jit_unarmed(&m) {
-        assert!(
-            !matches!(jo, Ok(temen_jit::JitOutcome::Returned(_))),
-            "two vCPUs each blocked on the other must not come back as a result: {jo:?}"
-        );
-    }
+    let (exit, dt) = jit_unarmed(&m);
+    assert!(
+        !matches!(exit, ContextExit::Returned(_)),
+        "two vCPUs each blocked on the other must not come back as a result: {exit:?}"
+    );
+    assert!(
+        dt < PROMPT,
+        "mutual deadlock verdict must be prompt: took {dt:?}"
+    );
 }

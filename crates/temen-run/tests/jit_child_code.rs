@@ -20,8 +20,8 @@ mod detached;
 
 use detached::{module, nester, rec, within_a_minute};
 use std::path::PathBuf;
-use temen_interp::Value;
 use temen_ir::SpawnRec;
+use temen_ir::Value;
 use temen_run::{instantiate, Backend, JitCodeCache, Limits, Outcome, RunConfig};
 
 /// What the nester returns from depth 2 (`10 * (10 * 7 + 1) + 2`), times its four spawns.

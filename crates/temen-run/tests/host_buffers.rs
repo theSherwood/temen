@@ -187,7 +187,7 @@ block 0 () {
             .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         assert_eq!(
             r.outcome,
-            temen_run::Outcome::Returned(vec![temen_interp::Value::I64(ENOMEM)]),
+            temen_run::Outcome::Returned(vec![temen_ir::Value::I64(ENOMEM)]),
             "{backend:?}: runaway `yes` must be killed with -ENOMEM under Limits.mem"
         );
     }

@@ -62,7 +62,6 @@ pub(crate) fn parallel_wat(nworkers: u32, steps: u32) -> String {
 /// Time the parallel `run` on Temen (compiled once; `thread.spawn` = native OS threads). Returns
 /// `(result, best_of_reps)`.
 fn run_temen(wasm: &[u8], reps: usize) -> (i64, Duration) {
-    use temen_jit::JitOutcome;
     let t = temen_wasm::transpile(wasm).expect("temen transpile");
     let run_idx = t
         .exports
@@ -70,29 +69,23 @@ fn run_temen(wasm: &[u8], reps: usize) -> (i64, Duration) {
         .find(|(n, _)| n == "run")
         .expect("run export")
         .1;
-    let cache = temen_run::JitCodeCache::new();
-    let empty = temen_interp::MemLayout::image(Vec::new());
-    // Warm the compiled code cache once before timing reps.
+    let engine = temen_runtime::compile_cranelift(&t.module).expect("temen compile");
+    // Warm once before timing reps.
     let mut best = Duration::MAX;
     let mut result = 0i64;
     for i in 0..=reps {
-        let mut host = temen_interp::Host::new();
-        let opts = temen_run::JitCapOpts {
-            reserved_log2: temen_ir::DEFAULT_RESERVED_LOG2,
-            code_cache: Some(cache.clone()),
-            ..temen_run::JitCapOpts::default()
+        let cfg = temen_runtime::RunConfig {
+            mode: temen_runtime::RunMode::Parallel,
+            reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+            ..temen_runtime::RunConfig::default()
         };
         let t0 = Instant::now();
-        let (out, _) =
-            temen_run::jit_cap_run_opts(&t.module, run_idx, &[], &empty, &mut host, opts)
-                .expect("temen run");
+        let out = temen_runtime::run(engine.clone(), run_idx, &[], cfg);
         if i > 0 {
             best = best.min(t0.elapsed());
         }
-        result = match out {
-            JitOutcome::Returned(v) => v[0],
-            other => panic!("temen run did not return: {other:?}"),
-        };
+        result = temen_runtime::exit_values(&out.exit)
+            .unwrap_or_else(|| panic!("temen run did not return: {:?}", out.exit))[0];
     }
     (result, best)
 }

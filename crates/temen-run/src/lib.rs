@@ -40,8 +40,8 @@ pub use temen_ir::{MemEvent, Value};
 // also depend on `temen-opt`.
 pub use temen_opt::instrument::MemHookStats;
 mod descriptors;
-pub use descriptors::raise_descriptor_limit;
 use descriptors::Descriptor;
+pub use descriptors::{new_runtime_shared_region, raise_descriptor_limit};
 pub mod exec;
 pub mod fs;
 #[cfg(feature = "legacy-host")]
@@ -1787,14 +1787,37 @@ impl IfaceShape {
     }
     /// The canonical shape of a **pre-seeded built-in interface** (IMPORTS.md §3.5), so an
     /// embedder can offer a host-native handle as a whole interface without re-declaring its op
-    /// names and signatures by hand — e.g. `IfaceShape::builtin(temen_interp::cap_id::STREAM)` for a
+    /// names and signatures by hand — e.g. `IfaceShape::builtin(temen_ir::cap_id::STREAM)` for a
     /// host stream. Returns `None` for a built-in that is not pre-seeded (handle-typed built-ins,
     /// `HOST_PROC`) or an unknown id.
-    #[cfg(feature = "legacy-host")]
     pub fn builtin(id: u32) -> Option<IfaceShape> {
-        temen_interp::builtin_iface_shape(id).map(|ops| IfaceShape {
-            ops: ops.into_iter().map(|(n, s)| (n.to_string(), s)).collect(),
-        })
+        use temen_ir::{FuncType, ValType};
+        match id {
+            cap_id::STREAM => {
+                let rw = FuncType {
+                    params: vec![ValType::I64, ValType::I64],
+                    results: vec![ValType::I64],
+                };
+                let unit = FuncType {
+                    params: vec![],
+                    results: vec![],
+                };
+                Some(
+                    IfaceShape::new()
+                        .op("read", rw.clone())
+                        .op("write", rw)
+                        .op("close", unit),
+                )
+            }
+            cap_id::EXIT => Some(IfaceShape::new().op(
+                "exit",
+                FuncType {
+                    params: vec![ValType::I32],
+                    results: vec![],
+                },
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -2543,6 +2566,55 @@ impl HostCap {
         }
     }
 
+    /// §3.5 (IMPORTS.md): native grouped host-native interface provider wrapping an existing
+    /// standard (`stdout`, `stdin`, `exit`, `clock`) or `cap_handler` capability under `shape`.
+    pub fn iface_of(shape: &IfaceShape, inner: HostCap) -> HostCap {
+        let ops = Arc::new(shape.ops.clone());
+        let runtime_grant = match inner.runtime_grant {
+            Some(runtime_bridge::RuntimeGrant::Std {
+                type_id,
+                inner_handle,
+                ..
+            }) => runtime_bridge::RuntimeGrant::IfaceNative {
+                shape: Arc::clone(&ops),
+                type_id,
+                inner_handle,
+                handler: None,
+            },
+            Some(runtime_bridge::RuntimeGrant::CapHandler { make, .. }) => {
+                runtime_bridge::RuntimeGrant::IfaceNative {
+                    shape: Arc::clone(&ops),
+                    type_id: inner.type_id,
+                    inner_handle: 0,
+                    handler: Some(make),
+                }
+            }
+            _ => panic!("HostCap::iface_of requires a standard or CapHandler capability"),
+        };
+        HostCap {
+            type_id: 0,
+            op: 0,
+            #[cfg(feature = "legacy-host")]
+            grant: inner.grant,
+            unbound: false,
+            #[cfg(feature = "legacy-host")]
+            offer: None,
+            #[cfg(feature = "legacy-host")]
+            iface: Some(ops),
+            runtime_grant: Some(runtime_grant),
+        }
+    }
+
+    /// Shape of a grouped host-native interface provider, if any.
+    fn iface_shape(&self) -> Option<&[(String, temen_ir::FuncType)]> {
+        match &self.runtime_grant {
+            Some(runtime_bridge::RuntimeGrant::IfaceNative { shape, .. }) => Some(shape),
+            #[cfg(feature = "legacy-host")]
+            Some(runtime_bridge::RuntimeGrant::Iface { shape, .. }) => Some(shape),
+            _ => None,
+        }
+    }
+
     /// Phase-2 (IMPORTS.md): a **template-only** binding for a `rebindable` import.
     pub fn template(type_id: u32, op: u32) -> HostCap {
         HostCap {
@@ -2866,16 +2938,7 @@ pub fn instantiate_with_imports(module: Module, imports: Imports) -> Result<Inst
                 runtime_bridge::RuntimeGrant::PureOffer { .. }
                     | runtime_bridge::RuntimeGrant::AnimatedOffer { .. }
             )
-        ) || {
-            #[cfg(feature = "legacy-host")]
-            {
-                cap.iface.is_some()
-            }
-            #[cfg(not(feature = "legacy-host"))]
-            {
-                false
-            }
-        }
+        ) || cap.iface_shape().is_some()
     };
     if let Some(name) = order.iter().find(|n| {
         let cap = &imports.map[n.as_str()];
@@ -2886,21 +2949,18 @@ pub fn instantiate_with_imports(module: Module, imports: Imports) -> Result<Inst
              dynamic mode (`call.cap` on a live handle, IMPORTS.md §2.2)"
         ));
     }
-    #[cfg(feature = "legacy-host")]
     for (i, name) in order.iter().enumerate() {
-        let Some(shape) = &imports.map[name.as_str()].iface else {
+        let Some(shape) = imports.map[name.as_str()].iface_shape() else {
             continue;
         };
         let req = module.import_named_ops(i as u32).ok_or_else(|| {
             format!("grouped import `{name}` has a malformed type-section reference")
         })?;
-        let (rn, rs): (Vec<String>, Vec<FuncType>) = req
+        let req_owned: Vec<(String, temen_ir::FuncType)> = req
             .into_iter()
             .map(|(n, s)| (n.to_string(), s.clone()))
-            .unzip();
-        let sn: Vec<String> = shape.iter().map(|(n, _)| n.clone()).collect();
-        let ss: Vec<FuncType> = shape.iter().map(|(_, s)| s.clone()).collect();
-        if temen_interp::coverage_remap(&rn, &rs, &sn, &ss).is_none() {
+            .collect();
+        if temen_runtime::powerbox::coverage_remap(&req_owned, shape).is_none() {
             return Err(format!(
                 "grouped import `{name}` is not covered by the provided host interface \
                  (IMPORTS.md §3.5: every required op present by name with an equal signature)"

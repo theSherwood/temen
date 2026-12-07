@@ -2,8 +2,29 @@
 //! a declared Temen `import` + `call.import`, with its signature fixed from the call site. The runtime
 //! binds the import by name at instantiation (like `write`); here we bind a mock host fn and run.
 
-use temen_interp::put_results;
-use temen_interp::{run_with_host, BoundImport, Host, HostProcGrant, ProcHandler, Value};
+use std::sync::Arc;
+use temen_runtime::temen_kernel::CapOutcome;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, exit_values, run as runtime_run, CapHandler, GrantKind,
+    ImportSlotRule, InitialGrant, RunConfig,
+};
+
+struct DoubleCap;
+
+impl CapHandler for DoubleCap {
+    fn call(
+        &self,
+        _domain: temen_runtime::temen_kernel::DomainId,
+        _ctx: temen_runtime::temen_kernel::ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        args: &[i64],
+        _mem: Option<&dyn temen_runtime::GuestMem>,
+    ) -> CapOutcome {
+        CapOutcome::Ready(vec![args[0] * 2])
+    }
+}
 
 const MOD: &str = "\
 (stmts
@@ -57,22 +78,29 @@ fn importc_proc_becomes_an_import() {
 fn import_runs_when_bound() {
     let m = temen_leng::translate(MOD).unwrap();
     // Bind import slot 0 to a host fn `ext_double(x) = x * 2`, then use_ext(x) = x*2 + 1.
-    let mut host = Host::new();
-    let handle = host.grant_host_proc(HostProcGrant::new(
-        ProcHandler::Sync(Box::new(|_op, args, out, _mem, _| {
-            put_results(out, &[args[0] * 2])
-        })),
-        temen_interp::CapState::Stateless,
-    ));
-    host.set_import_bindings(vec![BoundImport::required(
-        temen_interp::cap_id::HOST_PROC,
-        0,
-        handle,
-    )]);
-
-    let mut fuel = u64::MAX;
-    let out = run_with_host(&m, 0, &[Value::I64(20)], &mut fuel, &mut host).expect("run");
-    assert_eq!(out.as_slice(), &[Value::I64(41)], "use_ext(20) = 20*2 + 1");
+    for engine in [
+        compile_bytecode(&m).expect("bytecode compile"),
+        compile_cranelift(&m).expect("cranelift compile"),
+    ] {
+        let mut cfg = RunConfig {
+            caps: Arc::new(DoubleCap),
+            ..RunConfig::default()
+        };
+        cfg.initial_grants.push(InitialGrant {
+            name: "ext_double.0.m".into(),
+            kind: GrantKind::Host {
+                type_id: temen_ir::cap_id::HOST_PROC,
+                inner_handle: 0,
+            },
+        });
+        cfg.import_slot_rules.push(Some(ImportSlotRule::NamedOp {
+            grant_name: "ext_double.0.m".into(),
+            op: 0,
+        }));
+        let out = runtime_run(engine, 0, &[20], cfg);
+        let vals = exit_values(&out.exit).expect("run");
+        assert_eq!(vals, &[41], "use_ext(20) = 20*2 + 1");
+    }
 }
 
 #[test]

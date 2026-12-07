@@ -5,9 +5,11 @@
 mod rec;
 
 use std::time::Duration;
-use temen_interp::Host;
-use temen_ir::{Module, SpawnRec};
-use temen_jit::JitOutcome;
+use temen_ir::{handles, Module, SpawnRec};
+use temen_kernel::Limits;
+use temen_runtime::{
+    compile_cranelift, exit_values, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 const PARENT_LOG2: u8 = 23;
 const CHILD_LOG2: u8 = 16;
@@ -41,11 +43,6 @@ fn bounded(f: impl FnOnce() + Send + 'static) {
 /// filed after is ended as it is filed, and the pool is joined once the last vCPU is (#3018).
 /// Before, a stray worker read the freed `Domain` (a host SIGSEGV in 7 of 10 runs on main, ASan:
 /// heap-use-after-free in `Domain::hub`). Here, at each run's return, no worker of a pool is alive.
-/// `pool_workers_live` counts the whole process's, so the assert is sound only because this binary
-/// runs this one test: a test added here must start no pool. A weak detector now: a stray filing is
-/// ended as it is filed and its worker returns within microseconds, so what excludes a stray worker
-/// is the teardown's order (the pool ended before the vCPUs' join, joined once after it), not this
-/// assert.
 #[test]
 fn a_child_a_thread_spawns_as_its_root_returns_ends_with_the_run() {
     bounded(three_runs);
@@ -137,29 +134,51 @@ block 3 (yn: i64) {
 }
 ",
     );
+    let parent_eng = compile_cranelift(&parent).expect("compile parent");
+    let spinner_eng = compile_cranelift(&spinner).expect("compile spinner");
     for _ in 0..3 {
-        let mut host = Host::new();
-        host.set_lane_cap(4);
-        let (inst, module, budget) = (
-            host.grant_instantiator(),
-            host.grant_module(&spinner),
-            host.grant_budget(-1, -1, -1),
-        );
-        let args = [inst as i64, module as i64, budget as i64];
-        let (jo, _) = temen_run::jit_cap_run(
-            &parent,
-            0,
-            &args,
-            &temen_interp::MemLayout::image(Vec::new()),
-            PARENT_LOG2,
-            4,
-            &mut host,
-            None,
-        )
-        .expect("the JIT compiles the parent");
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref v) if v == &[1]),
-            "{jo:?}"
+        let grants = vec![
+            InitialGrant {
+                name: "instantiator".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "spinner".into(),
+                kind: GrantKind::Module(spinner_eng.clone()),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: u64::MAX,
+                    fuel: u64::MAX,
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
+                }),
+            },
+        ];
+        let args = [
+            handles::pack(0, 1) as i32 as i64,
+            handles::pack(1, 1) as i32 as i64,
+            handles::pack(2, 1) as i32 as i64,
+        ];
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            limits: Limits {
+                lanes: 4,
+                ..Limits::default()
+            },
+            reserved_size_log2: Some(PARENT_LOG2),
+            initial_grants: grants,
+            ..RunConfig::default()
+        };
+        let out = run(parent_eng.clone(), 0, &args, cfg);
+        assert_eq!(
+            exit_values(&out.exit),
+            Some([1i64].as_slice()),
+            "exit={:?} vcpus={} notes={:?}",
+            out.exit,
+            out.vcpus_spawned,
+            out.notes
         );
     }
 }

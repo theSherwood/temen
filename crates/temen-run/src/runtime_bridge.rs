@@ -116,6 +116,14 @@ pub(crate) enum RuntimeGrant {
         shape: Arc<Vec<(String, temen_ir::FuncType)>>,
         grant: IfaceGrantFn,
     },
+    /// Native grouped host-native interface provider (`HostCap::iface_of`) backed by either a
+    /// `StdPowerbox` handle (`handler: None`) or a native [`CapHandler`] (`handler: Some`).
+    IfaceNative {
+        shape: Arc<Vec<(String, temen_ir::FuncType)>>,
+        type_id: u32,
+        inner_handle: i32,
+        handler: Option<CapHandlerFactory>,
+    },
     /// Native `temen-runtime` [`CapHandler`] capability (`mem_fs`, `host_fs`, `exec`, `net_cap`,
     /// `temen-capi` callbacks, `HostCap::cap_handler`) dispatched directly on `CapRouter` using
     /// `temen_kernel::GuestMem` with zero `ExternalProcAdapter` overhead.
@@ -666,6 +674,33 @@ fn wire_host_cap(
             // Grouped HostVtable auto-binds via `Powerbox::bind_imports_with_rules` step 1.
             Some(None)
         }
+        RuntimeGrant::IfaceNative {
+            shape,
+            type_id,
+            inner_handle,
+            handler,
+        } => {
+            let inner = if let Some(make) = handler {
+                let h = *next_inner_handle;
+                *next_inner_handle += 1;
+                router.route_handle(*type_id, h, (make)());
+                h
+            } else {
+                *inner_handle
+            };
+            let (op_names, op_sigs): (Vec<String>, Vec<temen_ir::FuncType>) =
+                shape.iter().cloned().unzip();
+            cfg.initial_grants.push(InitialGrant {
+                name: name.to_string(),
+                kind: GrantKind::HostVtable {
+                    type_id: *type_id,
+                    inner_handle: inner,
+                    vtable: Arc::new((op_names, op_sigs)),
+                },
+            });
+            // Grouped HostVtable auto-binds via `Powerbox::bind_imports_with_rules` step 1.
+            Some(None)
+        }
         RuntimeGrant::CapHandler {
             op,
             make,
@@ -824,6 +859,7 @@ fn build_native_setup(
         args_blob,
         deadline: limits.deadline,
         code_cache: code_cache.cloned(),
+        region_factory: Some(Arc::new(crate::descriptors::new_runtime_shared_region)),
         ..RuntimeConfig::default()
     };
 
