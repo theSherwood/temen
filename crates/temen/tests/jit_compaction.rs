@@ -15,10 +15,13 @@ mod support {
 use std::sync::Arc;
 use support::kernel_unit::KernelDomain;
 use temen_encode::encode_module;
-use temen_interp::Host;
-use temen_ir::{Module, DEFAULT_RESERVED_LOG2};
+use temen_ir::{handles, Module, DEFAULT_RESERVED_LOG2};
 use temen_jit::{JitOutcome, TrapKind};
-use temen_run::{grant_jit, JitSession};
+use temen_kernel::ContextExit;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, DomainSession, GrantKind, InitialGrant, JitGrantConfig,
+    RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -174,177 +177,149 @@ fn unit_blob(k: i32) -> Vec<u8> {
 /// `BLOBLEN` is patched to the blob's byte length before parsing.
 const REPL_INVOKE_SHELL: &str = "memory 16\nfunc (i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32) {\n  v2 = i64.const 20480\n  v3 = i64.const BLOBLEN\n  v4 = call.cap 11 0 (i64, i64) -> (i64) v0 (v2, v3)\n  v5 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v4, v1, v1)\n  v6 = call.cap 11 2 (i64) -> (i64) v0 (v4)\n  v7 = i64.const 16384\n  v8 = i32.load v7\n  v9 = i32.add v8 v5\n  i32.store v7 v9\n  return v9\n  }\n}\n";
 
-/// Drive a `watermark`-auto-compacting `JitSession` for `n` prompts; the blob is seeded at window
-/// offset 20480 once and reused every prompt. Returns `(per-prompt results, final window[..16],
-/// final occupancy, compactions run)`.
-fn run_session(watermark: usize, n: usize) -> (Vec<i64>, Vec<u8>, usize, usize) {
+/// Drive a `watermark`-compacting `DomainSession` for `n` prompts; the blob is seeded at window
+/// offset 20480 once and reused every prompt. Returns `(per-prompt results, final window[16384..16400],
+/// final code-byte occupancy, compactions run)`.
+fn run_session(
+    shell: &str,
+    use_cranelift: bool,
+    watermark: usize,
+    n: usize,
+) -> (Vec<i64>, Vec<u8>, usize, usize) {
     let blob = unit_blob(10); // x*x + 10
-    let base_src = REPL_INVOKE_SHELL.replace("BLOBLEN", &blob.len().to_string());
+    let base_src = shell.replace("BLOBLEN", &blob.len().to_string());
     let base = parse_module(&base_src).expect("parse shell");
     verify_module(&base).expect("verify shell");
 
-    let mut host = Host::new();
-    let jit_h = grant_jit(&mut host, &base, 0); // invoke-only: no install table needed
-    let domain = host.resolve_jit_domain(jit_h).expect("domain");
-    // The session takes ownership of the host (boxed `Mutex<Host>`, stable address).
-    let mut session = JitSession::new(&base, 0, DEFAULT_RESERVED_LOG2, 0, domain, watermark, host)
-        .expect("session");
-
-    // Seed the blob into the carried window at offset 20480 (above the #1094 NULL guard, where the
-    // guest `call.cap compile`s it); it persists across prompts like any guest state.
+    let eng = if use_cranelift {
+        compile_cranelift(&base).expect("compile cranelift")
+    } else {
+        compile_bytecode(&base).expect("compile bytecode")
+    };
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        initial_grants: vec![InitialGrant {
+            name: "jit".into(),
+            kind: GrantKind::Jit(JitGrantConfig::new(0)),
+        }],
+        ..RunConfig::default()
+    };
+    let jit_h = i64::from(handles::pack(0, 1));
+    let mut session = DomainSession::new(eng, cfg).expect("session");
     session.seed_window(20480, &blob);
 
     let mut results = Vec::new();
+    let mut compactions = 0usize;
     for i in 0..n {
         let x = (i as i64) + 2;
-        let out = session.run_prompt(&[jit_h as i64, x]).expect("prompt");
-        match out {
-            JitOutcome::Returned(s) if s.len() == 1 => results.push(s[0]),
+        let out = session.call_func(0, &[jit_h, x]);
+        match out.exit {
+            ContextExit::Returned(s) if s.len() == 1 => results.push(s[0]),
             other => panic!("prompt returned {other:?}"),
+        }
+        if watermark > 0 && session.jit_code_bytes() >= watermark {
+            let reclaimed = session.compact_jit();
+            assert!(
+                reclaimed > 0,
+                "watermark tripped with dead units to reclaim"
+            );
+            compactions += 1;
         }
     }
     (
         results,
-        session.window()[..16].to_vec(),
-        session.occupancy(),
-        session.compactions(),
+        session.read_window(16384, 16),
+        session.jit_code_bytes(),
+        compactions,
     )
 }
 
-/// **Auto-compaction keeps a long REPL's arena bounded, transparently — on a byte-accurate
+/// **Compaction keeps a long REPL's retained JIT code bounded, transparently — on a byte-accurate
 /// watermark.** A 30-prompt session that JITs + invokes + releases a fresh unit every prompt
-/// produces identical per-prompt results and window state whether auto-compaction is off
-/// (`watermark = 0`) or on (a byte watermark of ~4 units), and with it on the session compacts and
-/// keeps its **byte** occupancy near the watermark while off it grows with every prompt. The
-/// watermark is derived from a one-prompt probe so the test is robust to per-platform code sizes.
+/// produces identical per-prompt results and window state whether compaction is off (`watermark = 0`)
+/// or on (a byte watermark of ~4 units), across both Bytecode and Cranelift.
 #[test]
 fn jit_session_auto_compacts_transparently() {
     let n = 30;
-    // Probe: one prompt's code-byte cost (a fresh unit + trampoline), to set a watermark that
-    // triggers roughly every ~4 prompts regardless of the target's instruction encoding.
-    let (_, _, unit_bytes, _) = run_session(0, 1);
-    assert!(
-        unit_bytes > 0,
-        "a compiled unit must report nonzero code bytes"
-    );
-    let watermark = unit_bytes * 4;
+    let mut backends = vec![("Bytecode", false)];
+    if temen_jit::fiber_supported() {
+        backends.push(("Cranelift", true));
+    }
+    for (name, use_cranelift) in backends {
+        let (_, _, unit_bytes, _) = run_session(REPL_INVOKE_SHELL, use_cranelift, 0, 1);
+        assert!(
+            unit_bytes > 0,
+            "{name}: a compiled unit must report nonzero code bytes"
+        );
+        let watermark = unit_bytes * 4;
 
-    let (r_off, w_off, occ_off, c_off) = run_session(0, n);
-    let (r_on, w_on, occ_on, c_on) = run_session(watermark, n);
+        let (r_off, w_off, occ_off, c_off) = run_session(REPL_INVOKE_SHELL, use_cranelift, 0, n);
+        let (r_on, w_on, occ_on, c_on) =
+            run_session(REPL_INVOKE_SHELL, use_cranelift, watermark, n);
 
-    assert_eq!(r_off, r_on, "per-prompt results must be identical");
-    assert_eq!(w_off, w_on, "persistent window must be identical");
-    // The accumulator advanced: each prompt added x*x + 10 for x = 2..(n+1).
-    let expected: i64 = (0..n as i64).map(|i| (i + 2) * (i + 2) + 10).sum();
-    assert_eq!(*r_on.last().unwrap(), expected);
+        assert_eq!(r_off, r_on, "{name}: per-prompt results must be identical");
+        assert_eq!(w_off, w_on, "{name}: persistent window must be identical");
+        let expected: i64 = (0..n as i64).map(|i| (i + 2) * (i + 2) + 10).sum();
+        assert_eq!(*r_on.last().unwrap(), expected, "{name}");
 
-    assert_eq!(c_off, 0, "watermark 0 disables auto-compaction");
-    assert!(c_on > 0, "the byte watermark must trip auto-compaction");
-    assert!(
-        occ_off > watermark,
-        "without compaction the byte occupancy grows past the watermark: {occ_off}"
-    );
-    // After each prompt the session compacts once occupancy reaches the watermark; since every unit
-    // is released, a compaction drops occupancy to ~0, so the final occupancy is bounded by the
-    // watermark plus at most one prompt's worth.
-    assert!(
-        occ_on <= watermark + unit_bytes && occ_on < occ_off,
-        "auto-compaction must bound byte occupancy near the watermark: {occ_on} (off {occ_off}, wm {watermark})"
-    );
+        assert_eq!(c_off, 0, "{name}: watermark 0 disables compaction");
+        assert!(c_on > 0, "{name}: the byte watermark must trip compaction");
+        assert!(
+            occ_off > watermark,
+            "{name}: without compaction occupancy grows past watermark: {occ_off}"
+        );
+        assert!(
+            occ_on <= watermark + unit_bytes && occ_on < occ_off,
+            "{name}: compaction bounds byte occupancy: {occ_on} (off {occ_off}, wm {watermark})"
+        );
+    }
 }
 
 /// A **multi-threaded** REPL shell: `(jit, x) -> (i32)` spawns a worker that compiles+invokes+
 /// releases `(7,7)=59` while main compiles+invokes+releases `(x,x)=x*x+10`, joins (so the prompt is
-/// quiescent at its end), and accumulates `main+worker` into window[16384] (above the #1094 NULL guard). `BLOBLEN` is patched in. Each
-/// prompt redefines (compile) + releases two units, so the arena accumulates dead code that
-/// compaction reclaims — exactly the single-threaded REPL pattern, but threaded.
+/// quiescent at its end), and accumulates `main+worker` into window[16384].
 const REPL_THREADED_SHELL: &str = "memory 16\nfunc (i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32) {\n  v2 = i64.extend_i32_u v0\n  v3 = i64.const 2048\n  v4 = thread.spawn 1 v3 v2\n  v5 = i64.const 20480\n  v6 = i64.const BLOBLEN\n  v7 = call.cap 11 0 (i64, i64) -> (i64) v0 (v5, v6)\n  v8 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v7, v1, v1)\n  v9 = call.cap 11 2 (i64) -> (i64) v0 (v7)\n  v10_st, v10 = thread.join v4\n  v11 = i32.wrap_i64 v10\n  v12 = i64.const 16384\n  v13 = i32.load v12\n  v14 = i32.add v13 v8\n  v15 = i32.add v14 v11\n  i32.store v12 v15\n  return v15\n  }\n}\nfunc (i64, i64) -> (i64) {\nblock 0 (v0: i64, v1: i64) {\n  v2 = i32.wrap_i64 v1\n  v3 = i64.const 20480\n  v4 = i64.const BLOBLEN\n  v5 = call.cap 11 0 (i64, i64) -> (i64) v2 (v3, v4)\n  v6 = i32.const 7\n  v7 = call.cap 11 1 (i64, i32, i32) -> (i32) v2 (v5, v6, v6)\n  v8 = call.cap 11 2 (i64) -> (i64) v2 (v5)\n  v9 = i64.extend_i32_u v7\n  return v9\n  }\n}\n";
 
-/// Drive a `watermark`-auto-compacting `JitSession` for a **multi-threaded** guest: each prompt
-/// spawns a worker that concurrently `Jit.compile`s (so the session's `Mutex<Host>` serialization is
-/// exercised), the prompt joins it (quiescent end), and compaction runs between prompts. Returns
-/// `(per-prompt results, final window[..8], final occupancy, compactions)`.
-#[cfg(any(
-    all(unix, target_arch = "x86_64"),
-    all(unix, target_arch = "aarch64"),
-    all(windows, target_arch = "x86_64")
-))]
-fn run_threaded_session(watermark: usize, n: usize) -> (Vec<i64>, Vec<u8>, usize, usize) {
-    let blob = unit_blob(10);
-    let base_src = REPL_THREADED_SHELL.replace("BLOBLEN", &blob.len().to_string());
-    let base = parse_module(&base_src).expect("parse threaded shell");
-    verify_module(&base).expect("verify threaded shell");
-
-    let mut host = Host::new();
-    let jit_h = grant_jit(&mut host, &base, 0);
-    let domain = host.resolve_jit_domain(jit_h).expect("domain");
-    let mut session = JitSession::new(&base, 0, DEFAULT_RESERVED_LOG2, 0, domain, watermark, host)
-        .expect("session");
-    session.seed_window(20480, &blob);
-
-    let mut results = Vec::new();
-    for i in 0..n {
-        let x = (i as i64) + 2;
-        let out = session.run_prompt(&[jit_h as i64, x]).expect("prompt");
-        match out {
-            JitOutcome::Returned(s) if s.len() == 1 => results.push(s[0]),
-            other => panic!("threaded prompt returned {other:?}"),
-        }
-    }
-    (
-        results,
-        session.window()[..8].to_vec(),
-        session.occupancy(),
-        session.compactions(),
-    )
-}
-
-/// **Compaction works for a multi-threaded guest — byte-accurate watermark.** A 12-prompt session
-/// whose every prompt spawns a worker that concurrently `Jit.compile`s produces identical per-prompt
-/// results and window state whether auto-compaction is off (`watermark=0`) or on (a byte watermark
-/// of ~2 prompts), and with it on the session compacts and bounds its **byte** occupancy. This pins
-/// both the threaded-compile serialization through `JitSession`'s `Mutex<Host>` and that compaction
-/// (a quiescent, between-prompts rebuild re-baking the locked thunk) is transparent across it.
+/// **Compaction works for a multi-threaded guest — byte-accurate watermark.**
 #[test]
-#[cfg(any(
-    all(unix, target_arch = "x86_64"),
-    all(unix, target_arch = "aarch64"),
-    all(windows, target_arch = "x86_64")
-))]
 fn threaded_session_compacts_transparently() {
     let n = 12;
-    // Probe one prompt's code-byte cost (main + worker each compile a unit), so the watermark is
-    // robust to per-platform code sizes.
-    let (_, _, prompt_bytes, _) = run_threaded_session(0, 1);
-    assert!(
-        prompt_bytes > 0,
-        "a prompt's compiled units must report nonzero code bytes"
-    );
-    let watermark = prompt_bytes * 2;
+    let mut backends = vec![("Bytecode", false)];
+    if temen_jit::fiber_supported() {
+        backends.push(("Cranelift", true));
+    }
+    for (name, use_cranelift) in backends {
+        let (_, _, prompt_bytes, _) = run_session(REPL_THREADED_SHELL, use_cranelift, 0, 1);
+        assert!(
+            prompt_bytes > 0,
+            "{name}: a prompt's compiled units must report nonzero code bytes"
+        );
+        let watermark = prompt_bytes * 2;
 
-    let (r_off, w_off, occ_off, c_off) = run_threaded_session(0, n);
-    let (r_on, w_on, occ_on, c_on) = run_threaded_session(watermark, n);
+        let (r_off, w_off, occ_off, c_off) = run_session(REPL_THREADED_SHELL, use_cranelift, 0, n);
+        let (r_on, w_on, occ_on, c_on) =
+            run_session(REPL_THREADED_SHELL, use_cranelift, watermark, n);
 
-    assert_eq!(
-        r_off, r_on,
-        "per-prompt results must match with/without compaction"
-    );
-    assert_eq!(w_off, w_on, "persistent window must match");
-    // Each prompt adds main (x*x+10, x=2..n+1) + worker (7*7+10 = 59).
-    let expected: i64 = (0..n as i64).map(|i| (i + 2) * (i + 2) + 10 + 59).sum();
-    assert_eq!(*r_on.last().unwrap(), expected);
+        assert_eq!(
+            r_off, r_on,
+            "{name}: per-prompt results must match with/without compaction"
+        );
+        assert_eq!(w_off, w_on, "{name}: persistent window must match");
+        let expected: i64 = (0..n as i64).map(|i| (i + 2) * (i + 2) + 10 + 59).sum();
+        assert_eq!(*r_on.last().unwrap(), expected, "{name}");
 
-    assert_eq!(c_off, 0, "watermark 0 disables auto-compaction");
-    assert!(
-        c_on > 0,
-        "the byte watermark must trip auto-compaction in the threaded session"
-    );
-    assert!(
-        occ_off > watermark,
-        "no-compaction byte occupancy grows past the watermark, got {occ_off}"
-    );
-    assert!(
-        occ_on <= watermark + prompt_bytes && occ_on < occ_off,
-        "auto-compaction bounds the threaded session's byte occupancy: {occ_on} (off {occ_off}, wm {watermark})"
-    );
+        assert_eq!(c_off, 0, "{name}: watermark 0 disables compaction");
+        assert!(
+            c_on > 0,
+            "{name}: the byte watermark must trip compaction in the threaded session"
+        );
+        assert!(
+            occ_off > watermark,
+            "{name}: no-compaction byte occupancy grows past watermark, got {occ_off}"
+        );
+        assert!(
+            occ_on <= watermark + prompt_bytes && occ_on < occ_off,
+            "{name}: compaction bounds threaded session occupancy: {occ_on} (off {occ_off}, wm {watermark})"
+        );
+    }
 }

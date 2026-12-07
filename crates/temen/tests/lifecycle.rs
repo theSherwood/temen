@@ -16,77 +16,124 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
-use temen_ir::{Module, SpawnRec};
-use temen_jit::JitOutcome;
+use temen_ir::{cap_id, handles, Module, SpawnRec};
+use temen_kernel::{ContextExit, Limits, MemSpaceId, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+    RuntimeSharedRegion, StdPowerbox, STD_HANDLE_STDOUT,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-/// `src` with its spawn record (at 20480), and a host for it: the guest's three args, an
-/// `Instantiator`, the `Budget` that pays for the child, and the child, func 1's child image (#2219).
-/// The host also holds a 64 KiB `SharedRegion` the guest can resolve as `"region"`, over an OS
-/// shared-memory object so the JIT can alias it into a child's window, and a stdout stream it can
-/// resolve as `"out"`, a cap it may grant into a child.
-fn setup(src: &str) -> (Module, Host, [i32; 3]) {
+#[derive(Clone, Copy, Debug)]
+enum Lane {
+    CoopBytecode,
+    ParallelBytecode,
+    Cranelift,
+}
+
+fn lanes() -> Vec<Lane> {
+    let mut out = vec![Lane::CoopBytecode, Lane::ParallelBytecode];
+    if temen_jit::fiber_supported() {
+        out.push(Lane::Cranelift);
+    }
+    out
+}
+
+fn parse_with_rec(src: &str) -> Module {
     let src = format!("{src}{}", rec::segment(20480, &SpawnRec::default()));
     let m = parse_module(&src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut h = Host::new();
-    let ih = h.grant_instantiator();
-    let bh = h.grant_budget(-1, 1 << 20, -1);
-    let region =
-        h.grant_shared_region_backed(temen_run::new_shared_region(64 << 10).expect("a region"));
-    h.register_cap_name("region", region);
-    let out = h.grant_stream(temen_interp::StreamRole::Out);
-    h.register_cap_name("out", out);
-    let ch = h.grant_module(&temen_ir::child_image_at(&m, 1).expect("child image"));
-    (m, h, [ih, bh, ch])
+    m
 }
 
 /// `run` on its own thread with a deadline, so a run that never ends (a child the run waits for)
 /// fails the test instead of hanging the binary.
-fn bounded<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+fn bounded<T: Send + 'static>(run_fn: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(run());
+        let _ = tx.send(run_fn());
     });
     rx.recv_timeout(std::time::Duration::from_secs(60))
         .unwrap_or_else(|e| panic!("the run did not finish: {e}"))
 }
 
-fn run_interp(src: &str) -> Result<Vec<Value>, temen_interp::Trap> {
-    let (m, mut h, args) = setup(src);
-    bounded(move || {
-        let mut fuel = 50_000_000u64;
-        run_capture_reserved_with_host(
-            &m,
-            0,
-            &args.map(Value::I32),
-            &mut fuel,
-            &[0u8; 128 << 10],
-            0,
-            &mut h,
-        )
-        .0
+fn run_lane(src: &str, lane: Lane) -> Result<Vec<i64>, Trap> {
+    let m = parse_with_rec(src);
+    let child_mod = temen_ir::child_image_at(&m, 1).expect("child image");
+    let (eng, child_eng, mode) = match lane {
+        Lane::CoopBytecode => (
+            compile_bytecode(&m).expect("compile bytecode"),
+            compile_bytecode(&child_mod).expect("compile child bytecode"),
+            RunMode::Cooperative,
+        ),
+        Lane::ParallelBytecode => (
+            compile_bytecode(&m).expect("compile bytecode"),
+            compile_bytecode(&child_mod).expect("compile child bytecode"),
+            RunMode::Parallel,
+        ),
+        Lane::Cranelift => (
+            compile_cranelift(&m).expect("compile cranelift"),
+            compile_cranelift(&child_mod).expect("compile child cranelift"),
+            RunMode::Parallel,
+        ),
+    };
+    let std_pb = StdPowerbox::new(Vec::new());
+    let region = RuntimeSharedRegion::try_new_embedder(64 << 10, 1, MemSpaceId(1), false)
+        .expect("shared region");
+    let cfg = RunConfig {
+        mode,
+        limits: Limits {
+            fuel: 50_000_000,
+            ..Limits::default()
+        },
+        caps: std_pb,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+            InitialGrant {
+                name: "region".into(),
+                kind: GrantKind::SharedRegion(region),
+            },
+            InitialGrant {
+                name: "out".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let args = [
+        i64::from(handles::pack(0, 1)),
+        i64::from(handles::pack(1, 1)),
+        i64::from(handles::pack(4, 1)),
+    ];
+    bounded(move || match run(eng, 0, &args, cfg).exit {
+        ContextExit::Returned(v) => Ok(v),
+        ContextExit::Trapped(t) => Err(t),
+        other => panic!("{lane:?}: unexpected exit {other:?}"),
     })
 }
 
-fn run_jit(src: &str) -> JitOutcome {
-    let (m, mut h, args) = setup(src);
-    bounded(move || {
-        temen_run::jit_cap_run(
-            &m,
-            0,
-            &args.map(i64::from),
-            &MemLayout::image(vec![0u8; 128 << 10]),
-            0,
-            0,
-            &mut h,
-            None,
-        )
-        .expect("jit")
-        .0
-    })
+fn pin_all(src: &str, want: Result<Vec<i64>, Trap>, msg: &str) {
+    for lane in lanes() {
+        assert_eq!(run_lane(src, lane), want, "{lane:?}: {msg}");
+    }
 }
 
 /// The portable poll idiom: spawn the child, `poll` it in a loop — yielding the worker with a short
@@ -135,21 +182,14 @@ block 0 (vci: i64) {{
 }
 
 /// A child that returns cleanly: the parent `join`s it once `poll` is non-zero. The terminal status
-/// is `1` (returned) on every backend — the interpreter may take several loop turns to get there,
-/// the JIT often reaches it on turn one.
+/// is `1` (returned) on every backend.
 #[test]
 fn poll_terminal_status_converges_returning_child() {
     let src = poll_loop(
         "vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) v0c (vchc)",
         "  v7 = i64.const 7\n  return v7",
     );
-    let i = run_interp(&src);
-    let j = run_jit(&src);
-    assert_eq!(i, Ok(vec![Value::I64(1)]), "interp: returned");
-    assert!(
-        matches!(j, JitOutcome::Returned(ref s) if s == &[1]),
-        "jit: returned, as the interpreter; got {j:?}"
-    );
+    pin_all(&src, Ok(vec![1]), "returned");
 }
 
 /// A child that **traps** (the crash-handling shape — a bad command must not kill the shell): it
@@ -161,13 +201,7 @@ fn poll_terminal_status_converges_trapping_child() {
         "vd = call.cap 6 10 (i32) -> (i32) v0c (vchc)",
         "  va = i64.const 1\n  vb = i64.const 0\n  vd = i64.div_s va vb\n  return vd",
     );
-    let i = run_interp(&src);
-    let j = run_jit(&src);
-    assert_eq!(i, Ok(vec![Value::I64(2)]), "interp: trapped");
-    assert!(
-        matches!(j, JitOutcome::Returned(ref s) if s == &[2]),
-        "jit: trapped, as the interpreter; got {j:?}"
-    );
+    pin_all(&src, Ok(vec![2]), "trapped");
 }
 
 /// `poll` of a child that never finishes is `0` (running), and `detach` lets the parent return
@@ -199,25 +233,14 @@ block 1 () {
 
 #[test]
 fn poll_running_is_zero_and_detach_does_not_block() {
-    assert_eq!(
-        run_interp(POLL_RUNNING_THEN_DETACH),
-        Ok(vec![Value::I64(0)]),
-        "interp: running, detached, the run ended"
-    );
-    let jo = run_jit(POLL_RUNNING_THEN_DETACH);
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[0]),
-        "jit: running, detached, the run ended; got {jo:?}"
+    pin_all(
+        POLL_RUNNING_THEN_DETACH,
+        Ok(vec![0]),
+        "running, detached, the run ended",
     );
 }
 
 /// `kill` ends a running child: race-free and discriminating, not a fuel-exhaustion false positive.
-/// The parent maps the `"region"` at 65536 and pre-maps it into the child's window at the same offset
-/// (record offsets 72 and 80). The child spins until the go-byte at region byte 0 is set, then would
-/// return `7`. The parent `kill`s it, *then* sets the go-byte, then polls (yielding) until the child is
-/// no longer running, and returns the final status. The kill flag is set before the go-byte and checked
-/// at every back-edge, so a working kill ends the child before it can see the byte: `poll` reports `2`.
-/// A kill that did nothing would let it return `7`, and `poll` would report `1`: the test fails fast.
 const KILL_RUNNING: &str = "memory 17
 data 16384 \"region\"
 func (i32, i32, i32) -> (i64) {
@@ -284,22 +307,11 @@ block 2 () {
 
 #[test]
 fn kill_ends_a_running_child_before_it_can_return() {
-    assert_eq!(
-        run_interp(KILL_RUNNING),
-        Ok(vec![Value::I64(2)]),
-        "interp: killed, never returned"
-    );
-    let jo = run_jit(KILL_RUNNING);
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[2]),
-        "jit: killed, never returned; got {jo:?}"
-    );
+    pin_all(KILL_RUNNING, Ok(vec![2]), "killed, never returned");
 }
 
 /// `instantiate` a child (returns 7), then `kill` and `detach` it; return `kill_status*10 +
-/// detach_status` = `0` (both are harmless successes on a finished child). No `poll` loop / futex, so
-/// the result is backend-stable: `0` on the interpreter (kill flags the child, detach drops the claim)
-/// and `0` on the JIT.
+/// detach_status` = `0` (both are harmless successes on a finished child).
 const KILL_DETACH: &str = "memory 17
 func (i32, i32, i32) -> (i64) {
 block 0 (v0: i32, vb: i32, vmod: i32) {
@@ -328,22 +340,13 @@ block 0 (vci: i64) {
 
 #[test]
 fn kill_detach_match_interp() {
-    let ir = run_interp(KILL_DETACH);
-    let jo = run_jit(KILL_DETACH);
-    assert_eq!(ir, Ok(vec![Value::I64(0)]), "interp: kill+detach both 0");
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[0]),
-        "jit: kill+detach must match interp (0), got {jo:?}"
-    );
+    pin_all(KILL_DETACH, Ok(vec![0]), "kill+detach both 0");
 }
 
 /// **Concurrency proof** (S1c): the child runs a long bounded loop before returning `7`, so when the
 /// parent — running *concurrently on its own thread* — `poll`s it immediately after `instantiate`, the
 /// child is still running (`poll` = 0). The parent records that first poll, then spins `poll` to
-/// completion (`1`) and returns `first*10 + final`. The async OS-thread executor yields `0*10 + 1 = 1`;
-/// a **synchronous** `instantiate` (child fully run before it returns) would see the child already done
-/// at the first poll → `1*10 + 1 = 11`. So `== 1` is a deterministic witness that the child executed
-/// concurrently with the parent — the whole point of async children (the substrate for a pipeline).
+/// completion (`1`) and returns `first*10 + final`.
 const POLL_RUNNING: &str = "memory 17
 func (i32, i32, i32) -> (i64) {
 block 0 (v0: i32, vb: i32, vmod: i32) {
@@ -391,16 +394,21 @@ block 2 () {
 
 #[test]
 fn jit_poll_observes_a_concurrently_running_child() {
-    let jo = run_jit(POLL_RUNNING);
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[1]),
-        "jit: the first poll must see the child still running (0) — proof it runs concurrently on its \
-         own thread (async); got {jo:?} (11 would mean the child ran synchronously before instantiate \
-         returned)"
+    assert_eq!(
+        run_lane(POLL_RUNNING, Lane::ParallelBytecode),
+        Ok(vec![1]),
+        "parallel bytecode: first poll observes child running (0) then returns (1)"
     );
+    if temen_jit::fiber_supported() {
+        assert_eq!(
+            run_lane(POLL_RUNNING, Lane::Cranelift),
+            Ok(vec![1]),
+            "cranelift: first poll observes child running (0) then returns (1)"
+        );
+    }
 }
 
-// ---- #2378: a spent or forged child handle gets the oracle's answer on the JIT ------------------
+// ---- #2378: a spent or forged child handle gets the oracle's answer on every backend ------------
 
 /// A root that spawns three children (func 1, each returning 7: slots 0, 1 and 2 at generation 1),
 /// resolves its `"out"` stream as `vout`, then runs `ops`, which leaves its answer in `vr`.
@@ -435,36 +443,14 @@ block 0 (vci: i64) {{
     )
 }
 
-/// `src` on both engines, as one result shape.
-fn both(src: &str) -> [Result<Vec<i64>, temen_interp::Trap>; 2] {
-    let interp = run_interp(src).map(|v| {
-        v.into_iter()
-            .map(|x| match x {
-                Value::I64(x) => x,
-                other => panic!("an i64 result, got {other:?}"),
-            })
-            .collect()
-    });
-    let jit = match run_jit(src) {
-        JitOutcome::Returned(v) => Ok(v),
-        JitOutcome::Trapped(k) => {
-            Err(temen_interp::Trap::from_code(k as i64).expect("a trap code"))
-        }
-        other => panic!("the JIT run ended as {other:?}"),
-    };
-    [interp, jit]
-}
-
 /// Every child op resolves a handle by the domain's child table (`temen_ir::handles`, #2043): child
 /// 0 spent by a join or a detach, a negative handle, and one past the table (slot 3 never issued).
 /// On a spent handle `join`, `poll`, `detach` and `kill` answer `-EBADF` (#2667); on a forged one
-/// they trap `ThreadFault`; `child_offer` and `grant` answer `-EINVAL` for both. The JIT trapped
-/// `CapFault` on a bad `poll` or `detach`, and killed a joined child.
+/// they trap `ThreadFault`; `child_offer` and `grant` answer `-EINVAL` for both.
 #[test]
 fn a_spent_or_forged_handle_gets_the_oracles_answer_on_the_jit() {
-    use temen_interp::Trap;
-    let child0 = format!("  vbad = i32.const {}\n", temen_ir::handles::pack(0, 1));
-    let past = format!("  vbad = i32.const {}\n", temen_ir::handles::pack(3, 1));
+    let child0 = format!("  vbad = i32.const {}\n", handles::pack(0, 1));
+    let past = format!("  vbad = i32.const {}\n", handles::pack(3, 1));
     let spend = [
         (
             "joined",
@@ -480,8 +466,6 @@ fn a_spent_or_forged_handle_gets_the_oracles_answer_on_the_jit() {
     let fault = Err(Trap::ThreadFault);
     let ebadf = Ok(vec![temen_ir::errno::EBADF]);
     let einval = Ok(vec![temen_ir::errno::EINVAL]);
-    // Each op, and whether a spent handle gets `-EBADF` from it (else what a forged one gets). The
-    // join leaves its status in `vr`.
     let ops = [
         ("join", "  vr, vv = call.cap 6 1 (i32) -> (i64, i64) vinst (vbad)\n", true),
         ("poll", "  vo = call.cap 6 9 (i32) -> (i32) vinst (vbad)\n  vr = i64.extend_i32_s vo\n", true),
@@ -507,53 +491,48 @@ fn a_spent_or_forged_handle_gets_the_oracles_answer_on_the_jit() {
                 (true, false) => &fault,
                 (false, _) => &einval,
             };
-            let got = both(&three_children(&format!("{prelude}{call}")));
-            if got.iter().any(|g| g != want) {
-                wrong.push(format!(
-                    "{op} on a {handle} handle: interp {:?}, JIT {:?}",
-                    got[0], got[1]
-                ));
+            let src = three_children(&format!("{prelude}{call}"));
+            for lane in lanes() {
+                let got = run_lane(&src, lane);
+                if &got != want {
+                    wrong.push(format!(
+                        "{op} on a {handle} handle ({lane:?}): {got:?} != {want:?}"
+                    ));
+                }
             }
         }
     }
     assert!(
         wrong.is_empty(),
-        "want the oracle's answer:\n{}",
+        "want uniform answers across all backends:\n{}",
         wrong.join("\n")
     );
 }
 
-/// #2043 — a handle names a slot at a generation on the JIT too: slot 1's first handle joins child
-/// 1, and once child 1 is detached a fourth child takes its slot at the next generation, while child
-/// 1's own handle stays spent: its join's status is `-EBADF` (#2667).
+/// #2043 — a handle names a slot at a generation: slot 1's first handle joins child 1, and once
+/// child 1 is detached a fourth child takes its slot at the next generation, while child 1's own
+/// handle stays spent: its join's status is `-EBADF` (#2667).
 #[test]
 fn a_handle_names_its_slot_at_a_generation_on_the_jit() {
-    let joined = both(&three_children(&format!(
-        "  vn = i32.const {}\n  vst, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (vn)\n",
-        temen_ir::handles::pack(1, 1)
-    )));
-    assert_eq!(
-        joined,
-        [Ok(vec![7]), Ok(vec![7])],
-        "slot 1, generation 1 joins child 1"
+    pin_all(
+        &three_children(&format!(
+            "  vn = i32.const {}\n  vst, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (vn)\n",
+            handles::pack(1, 1)
+        )),
+        Ok(vec![7]),
+        "slot 1, generation 1 joins child 1",
     );
     let detach_then_spawn = "  vd = call.cap 6 10 (i32) -> (i32) vinst (vh1)\n  vh3 = call.cap 6 17 (i64) -> (i32) vinst (vrp)\n";
-    let reissued = both(&three_children(&format!(
-        "{detach_then_spawn}  vr = i64.extend_i32_s vh3\n"
-    )));
-    let next = Ok(vec![i64::from(temen_ir::handles::pack(1, 2))]);
-    assert_eq!(
-        reissued,
-        [next.clone(), next],
-        "the fourth child takes slot 1, generation 2"
+    pin_all(
+        &three_children(&format!("{detach_then_spawn}  vr = i64.extend_i32_s vh3\n")),
+        Ok(vec![i64::from(handles::pack(1, 2))]),
+        "the fourth child takes slot 1, generation 2",
     );
-    let spent = both(&three_children(&format!(
-        "{detach_then_spawn}  vr, vv = call.cap 6 1 (i32) -> (i64, i64) vinst (vh1)\n"
-    )));
-    let ebadf = Ok(vec![temen_ir::errno::EBADF]);
-    assert_eq!(
-        spent,
-        [ebadf.clone(), ebadf],
-        "and child 1's handle stays spent"
+    pin_all(
+        &three_children(&format!(
+            "{detach_then_spawn}  vr, vv = call.cap 6 1 (i32) -> (i64, i64) vinst (vh1)\n"
+        )),
+        Ok(vec![temen_ir::errno::EBADF]),
+        "and child 1's handle stays spent",
     );
 }

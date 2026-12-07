@@ -9,10 +9,11 @@ mod support {
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use support::kernel_unit::KernelDomain;
-use temen_interp::{run, Value};
 use temen_ir::DEFAULT_RESERVED_LOG2;
 use temen_jit::kernel_engine::{compile_kernel_unit, BoundMode};
 use temen_jit::{JitOutcome, TrapKind};
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{compile_bytecode, run, RunConfig};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -22,19 +23,15 @@ fn compile(src: &str) -> KernelDomain {
     KernelDomain::new(&m, DEFAULT_RESERVED_LOG2, 0)
 }
 
-fn interp(src: &str, args: &[Value]) -> Vec<i64> {
+fn ref_run(src: &str, args: &[i64]) -> Result<Vec<i64>, Trap> {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut fuel = 1_000_000u64;
-    run(&m, 0, args, &mut fuel)
-        .expect("interp")
-        .into_iter()
-        .map(|v| match v {
-            Value::I32(x) => x as i64,
-            Value::I64(x) => x,
-            other => panic!("scalar result expected, got {other:?}"),
-        })
-        .collect()
+    let eng = compile_bytecode(&m).expect("compile bytecode");
+    match run(eng, 0, args, RunConfig::default()).exit {
+        ContextExit::Returned(v) => Ok(v),
+        ContextExit::Trapped(t) => Err(t),
+        other => panic!("unexpected exit {other:?}"),
+    }
 }
 
 const ADD: &str =
@@ -43,9 +40,9 @@ const ADD: &str =
 #[test]
 fn compile_then_run_twice_matches_interp() {
     let dom = compile(ADD);
-    for (a, b) in [(2, 40), (-7, 7)] {
-        let out = dom.run_base(0, &[a as i64, b as i64]);
-        let want = interp(ADD, &[Value::I32(a), Value::I32(b)]);
+    for (a, b) in [(2i64, 40i64), (-7, 7)] {
+        let out = dom.run_base(0, &[a, b]);
+        let want = ref_run(ADD, &[a, b]).expect("bytecode ref");
         assert!(
             matches!(out, JitOutcome::Returned(ref s) if s == &want),
             "{out:?} != {want:?}"
@@ -70,7 +67,7 @@ fn define_extra_pure_function_matches_interp() {
     verify_module(&extra).expect("verify");
     let unit = dom.compile_unit(&extra);
     let out = dom.run_in(&unit, 0, &[6, 7]);
-    let want = interp(extra_src, &[Value::I32(6), Value::I32(7)]);
+    let want = ref_run(extra_src, &[6, 7]).expect("bytecode ref");
     assert!(matches!(out, JitOutcome::Returned(ref s) if s == &want));
 }
 
@@ -82,7 +79,7 @@ fn define_extra_unit_local_direct_calls() {
     verify_module(&extra).expect("verify");
     let unit = dom.compile_unit(&extra);
     let out = dom.run_in(&unit, 0, &[5]);
-    let want = interp(extra_src, &[Value::I32(5)]);
+    let want = ref_run(extra_src, &[5]).expect("bytecode ref");
     assert!(matches!(out, JitOutcome::Returned(ref s) if s == &want));
 }
 
@@ -176,9 +173,7 @@ fn define_extra_masking_matches_interp_memory_effects() {
     let store_src = "memory 16\nfunc () -> (i32) {\nblock 0 () {\n  v0 = i64.const 16392\n  v1 = i32.const 171\n  i32.store8 v0 v1\n  v2 = i64.const 16392\n  v3 = i32.load8_u v2\n  return v3\n  }\n}\n";
     let extra = parse_module(store_src).expect("parse");
     verify_module(&extra).expect("verify");
-    let mut fuel = 1_000_000u64;
-    let want = run(&parse_module(store_src).expect("parse"), 0, &[], &mut fuel).expect("interp");
-    assert_eq!(want, vec![Value::I32(171)]);
+    assert_eq!(ref_run(store_src, &[]), Ok(vec![171]));
 
     let unit = dom.compile_unit(&extra);
     let out = dom.run_in(&unit, 0, &[]);
@@ -193,11 +188,10 @@ fn define_extra_masking_matches_interp_memory_effects() {
     let fault_src = "memory 16\nfunc () -> (i32) {\nblock 0 () {\n  v0 = i64.const 1048584\n  v1 = i32.const 171\n  i32.store8 v0 v1\n  v2 = i32.const 0\n  return v2\n  }\n}\n";
     let extra = parse_module(fault_src).expect("parse");
     verify_module(&extra).expect("verify");
-    let mut fuel = 1_000_000u64;
     assert_eq!(
-        run(&parse_module(fault_src).expect("parse"), 0, &[], &mut fuel),
-        Err(temen_interp::Trap::MemoryFault),
-        "interp: a store past the backed extent must fault"
+        ref_run(fault_src, &[]),
+        Err(Trap::MemoryFault),
+        "bytecode: a store past the backed extent must fault"
     );
     let unit = dom.compile_unit(&extra);
     let out = dom.run_in(&unit, 0, &[]);

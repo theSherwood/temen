@@ -15,46 +15,51 @@
 #[path = "support/kernel_lane.rs"]
 mod kernel_lane;
 
-use temen_interp::{run, Trap, Value};
+use temen_kernel::ContextExit;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 use temen_text::parse_module;
 
 // The programs' words: every waiter waits on `W` (16384); a woken thread stores its status at
 // `STATUS` (16392) and sets `FLAG` (16396).
 
-/// A bound, not a clock: no row comes near it.
-const FUEL: u64 = 10_000_000_000;
-
-/// `src`'s function 0 on the three engines, each asserted to have run it: (tree-walker, pump,
-/// executor 2).
-fn engines(src: &str) -> [Result<Vec<Value>, Trap>; 3] {
+/// Assert every engine answers `want`: Cooperative Bytecode, Parallel Bytecode, Cranelift, and the
+/// kernel-lane fiber driver.
+fn pin(src: &str, want: i64) {
     let m = parse_module(src).unwrap_or_else(|e| panic!("parse: {e:?}\n{src}"));
     temen_verify::verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}\n{src}"));
-    let mut f = FUEL;
-    let tw = run(&m, 0, &[], &mut f);
-    let mut f = FUEL;
-    let pump = temen_run::bytecode_cap_run(&m, 0, &[], &mut f, &mut temen_interp::Host::new())
-        .expect("the pump ran it");
-    let mut f = FUEL;
-    let par =
-        temen_run::bytecode_cap_run_parallel(&m, 0, &[], &mut f, &mut temen_interp::Host::new())
-            .expect("executor 2 ran it");
-    [tw, pump, par]
-}
-
-/// Assert every engine answers `want`, the oracle's answer.
-fn pin(src: &str, want: i64) {
-    let [tw, pump, par] = engines(src);
-    let i64_want = want;
-    let want = Ok(vec![Value::I64(want)]);
-    assert_eq!(tw, want, "the oracle\n{src}");
-    assert_eq!(pump, want, "the pump against the oracle\n{src}");
-    assert_eq!(par, want, "executor 2 against the oracle\n{src}");
+    let bc = compile_bytecode(&m).expect("compile bytecode");
+    for (name, eng, mode) in [
+        ("CoopBytecode", bc.clone(), RunMode::Cooperative),
+        ("ParallelBytecode", bc, RunMode::Parallel),
+    ] {
+        let cfg = RunConfig {
+            mode,
+            ..RunConfig::default()
+        };
+        assert_eq!(
+            run(eng, 0, &[], cfg).exit,
+            ContextExit::Returned(vec![want]),
+            "{name}\n{src}"
+        );
+    }
+    if temen_jit::fiber_supported() {
+        let jit = compile_cranelift(&m).expect("compile cranelift");
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            ..RunConfig::default()
+        };
+        assert_eq!(
+            run(jit, 0, &[], cfg).exit,
+            ContextExit::Returned(vec![want]),
+            "Cranelift\n{src}"
+        );
+    }
     // #3078 slice 3 — a native fiber's waiter is an entry of the same index, in the same order.
     for fuel in kernel_lane::FUELS {
         assert_eq!(
             kernel_lane::i64_on_kernel(src, fuel),
-            i64_want,
-            "the kernel route against the oracle, fuel {fuel}\n{src}"
+            want,
+            "the kernel route, fuel {fuel}\n{src}"
         );
     }
 }

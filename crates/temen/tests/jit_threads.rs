@@ -13,12 +13,12 @@
     all(windows, target_arch = "x86_64")
 ))]
 
-use temen_interp::{run, Host, MemLayout, Trap, Value};
-use temen_jit::{JitOutcome, TrapKind};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-/// A 4-thread × 100 atomic-increment counter (→ 400), shared by the differential and seed-sweep tests.
+/// A 4-thread × 100 atomic-increment counter (→ 400), shared by the differential and parallel tests.
 const ATOMIC4: &str = "memory 16\n\
     func () -> (i64) {\n\
     block 0 () {\n\
@@ -91,54 +91,29 @@ const ATOMIC4: &str = "memory 16\n\
       }\n\
     }\n";
 
-fn to_slot(v: &Value) -> i64 {
-    match v {
-        Value::I32(x) => *x as i64,
-        Value::I64(x) => *x,
-        Value::F32(x) => x.to_bits() as i64,
-        Value::F64(x) => x.to_bits() as i64,
-        Value::V128(b) => i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-        Value::Ref(x) => *x as i64,
-    }
+fn run_engine(eng: temen_runtime::Engine, mode: RunMode) -> ContextExit {
+    let cfg = RunConfig {
+        mode,
+        limits: Limits {
+            fuel: 100_000_000,
+            ..Limits::default()
+        },
+        ..RunConfig::default()
+    };
+    run(eng, 0, &[], cfg).exit
 }
 
-fn trap_matches(t: &Trap, k: &TrapKind) -> bool {
-    t.code() == k.code() // one wire code for both engines (#1735)
-}
-
-/// The JIT's outcome on each route a case runs on while both exist (#2958): today's thread runtime,
-/// and the kernel's, unless `declined` names the clause that keeps the case off it.
-fn jit_routes(m: &temen_ir::Module, _declined: Option<&'static str>) -> Vec<JitOutcome> {
-    let mut host = Host::new();
-    let (jo, _) = temen_run::jit_cap_run(
-        m,
-        0,
-        &[],
-        &MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit compile/run");
-    vec![jo]
-}
-
-fn assert_jit_matches_interp(src: &str, declined: Option<&'static str>) {
+fn assert_jit_matches_bytecode(src: &str) -> ContextExit {
     let m = parse_module(src).unwrap_or_else(|e| panic!("parse: {e:?}\n{src}"));
     verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}\n{src}"));
-    let mut fuel = 50_000_000u64;
-    let interp = run(&m, 0, &[], &mut fuel);
-    for jit in jit_routes(&m, declined) {
-        match (&interp, &jit) {
-            (Ok(vals), JitOutcome::Returned(slots)) => {
-                let want: Vec<i64> = vals.iter().map(to_slot).collect();
-                assert_eq!(&want, slots, "interp vs jit results differ\n{src}");
-            }
-            (Err(t), JitOutcome::Trapped(k)) if trap_matches(t, k) => {}
-            _ => panic!("interp {interp:?} vs jit {jit:?} disagree\n{src}"),
-        }
-    }
+    let bc = compile_bytecode(&m).expect("compile bytecode");
+    let coop = run_engine(bc.clone(), RunMode::Cooperative);
+    let par = run_engine(bc, RunMode::Parallel);
+    assert_eq!(coop, par, "coop vs parallel bytecode disagree\n{src}");
+    let jit = compile_cranelift(&m).expect("compile cranelift");
+    let cl = run_engine(jit, RunMode::Parallel);
+    assert_eq!(coop, cl, "bytecode vs cranelift disagree\n{src}");
+    coop
 }
 
 /// Spawn three worker threads that each just return their argument; the root joins all three and sums
@@ -167,7 +142,10 @@ fn thread_spawn_join_sums_results() {
         \x20 return v1\n\
           }\n\
         }\n";
-    assert_jit_matches_interp(src, None);
+    assert_eq!(
+        assert_jit_matches_bytecode(src),
+        ContextExit::Returned(vec![60])
+    );
 }
 
 /// Four worker threads each `atomic.rmw.add` a shared counter 100×; the total is exactly 400 on every
@@ -175,25 +153,25 @@ fn thread_spawn_join_sums_results() {
 /// i64 counter, `mem[16400+4i]` i32 handle of worker `i`.
 #[test]
 fn thread_atomic_counter() {
-    assert_jit_matches_interp(ATOMIC4, None);
+    assert_eq!(
+        assert_jit_matches_bytecode(ATOMIC4),
+        ContextExit::Returned(vec![400])
+    );
 }
 
-/// **Real multi-core execution.** The same counter with four vCPUs on real OS threads (1:1, the VM's
-/// only thread primitive — no scheduler), contending on the shared counter via hardware atomics. The
-/// total is exactly 400 every run (a lost update — a non-atomic RMW — would drop it). Many runs to
-/// shake out races; the deterministic exhaustive-interleaving check is the interpreter oracle
-/// (`run_scheduled`/`explore_all`), against which this run is differential-tested.
+/// **Real multi-core execution.** The same counter with four vCPUs on real OS threads contending on
+/// the shared counter via hardware atomics. The total is exactly 400 every run.
 #[test]
 fn thread_parallel_atomic_counter() {
     let m = parse_module(ATOMIC4).expect("parse");
     verify_module(&m).expect("verify");
+    let jit = compile_cranelift(&m).expect("compile cranelift");
     for _ in 0..40 {
-        for jit in jit_routes(&m, None) {
-            match jit {
-                JitOutcome::Returned(x) => assert_eq!(x, [400], "parallel total wrong"),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
+        assert_eq!(
+            run_engine(jit.clone(), RunMode::Parallel),
+            ContextExit::Returned(vec![400]),
+            "parallel total wrong"
+        );
     }
 }
 
@@ -233,7 +211,10 @@ const FUTEX: &str = "memory 16\n\
 
 #[test]
 fn thread_futex_handoff() {
-    assert_jit_matches_interp(FUTEX, None);
+    assert_eq!(
+        assert_jit_matches_bytecode(FUTEX),
+        ContextExit::Returned(vec![987654])
+    );
 }
 
 /// The futex handoff with real parallel vCPUs: the consumer genuinely parks on `atomic.wait` (on its
@@ -243,20 +224,19 @@ fn thread_futex_handoff() {
 fn thread_parallel_futex_handoff() {
     let m = parse_module(FUTEX).expect("parse");
     verify_module(&m).expect("verify");
+    let jit = compile_cranelift(&m).expect("compile cranelift");
     for _ in 0..40 {
-        for jit in jit_routes(&m, None) {
-            match jit {
-                JitOutcome::Returned(x) => assert_eq!(x, [987654], "parallel futex payload wrong"),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
+        assert_eq!(
+            run_engine(jit.clone(), RunMode::Parallel),
+            ContextExit::Returned(vec![987654]),
+            "parallel futex payload wrong"
+        );
     }
 }
 
 /// **Fibers + threads in one module** (the closed gap): a worker thread internally drives a generator
 /// fiber. `main` spawns the worker with arg 5; the worker `cont.new`s a generator (func 2), resumes it
-/// (it `suspend`s 42), and returns 42 + 5 = 47; `main` joins → 47. The JIT now gives each vCPU its own
-/// fiber runtime, so this runs (cooperatively) and matches the interpreter rather than bailing.
+/// (it `suspend`s 42), and returns 42 + 5 = 47; `main` joins → 47.
 #[test]
 fn thread_with_fiber_inside() {
     let src = "func () -> (i64) {\n\
@@ -287,13 +267,14 @@ fn thread_with_fiber_inside() {
         \x20 return v2\n\
           }\n\
         }\n";
-    assert_jit_matches_interp(src, None);
+    assert_eq!(
+        assert_jit_matches_bytecode(src),
+        ContextExit::Returned(vec![47])
+    );
 }
 
 /// Fibers + threads on the **parallel** pool: four worker threads each drive their own generator fiber
-/// (each returns `iters + 42` where the fiber yields 42) and `main` sums the joins. Each vCPU has its
-/// own fiber runtime, so the per-thread coroutines don't interfere — runs on real cores, exact sum
-/// every time. (`mem[16400+4i]`, above the #1094 NULL guard, holds worker `i`'s handle; result = Σ (i*10 + 42) for i in 0..4.)
+/// (each returns `iters + 42` where the fiber yields 42) and `main` sums the joins.
 #[test]
 fn thread_parallel_with_fibers() {
     let src = "memory 16\n\
@@ -366,17 +347,19 @@ fn thread_parallel_with_fibers() {
         }\n";
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
+    let jit = compile_cranelift(&m).expect("compile cranelift");
     // Σ over i in 0..4 of (i*10 + 42) = (0+10+20+30) + 4*42 = 60 + 168 = 228.
     for _ in 0..40 {
-        for jit in jit_routes(&m, None) {
-            match jit {
-                JitOutcome::Returned(x) => assert_eq!(x, [228], "parallel fiber+thread sum wrong"),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
+        assert_eq!(
+            run_engine(jit.clone(), RunMode::Parallel),
+            ContextExit::Returned(vec![228]),
+            "parallel fiber+thread sum wrong"
+        );
     }
-    // And it matches the interpreter (cooperative).
-    assert_jit_matches_interp(src, None);
+    assert_eq!(
+        assert_jit_matches_bytecode(src),
+        ContextExit::Returned(vec![228])
+    );
 }
 
 /// Joining the same handle twice finds it spent the second time → status `-EBADF` (#2667), on both
@@ -398,15 +381,13 @@ fn thread_double_join_is_spent() {
         \x20 return v1\n\
           }\n\
         }\n";
-    assert_jit_matches_interp(src, None);
+    assert_eq!(
+        assert_jit_matches_bytecode(src),
+        ContextExit::Returned(vec![temen_ir::errno::EBADF])
+    );
 }
 
-/// **The fiber handle namespace is domain-wide on both backends (D57 3b-ii).** The JIT's fiber
-/// table is now one `SharedFiberTable` per domain (like the interp's run-shared registry), so a
-/// fiber created on a spawned vCPU gets the *next domain slot* — not slot 0 of a private
-/// per-thread table. Root creates fiber 0 before spawning; the worker's `cont.new` must yield
-/// handle **1** (the old per-thread tables gave it 0, diverging from the interpreter). Both
-/// fibers are also driven to completion, proving the distinct slots both work.
+/// **The fiber handle namespace is domain-wide on both backends (D57 3b-ii).**
 #[test]
 fn fiber_namespace_is_domain_wide() {
     let src = "func () -> (i64) {\n\
@@ -444,22 +425,13 @@ fn fiber_namespace_is_domain_wide() {
         \x20 return v1\n\
           }\n\
         }\n";
-    assert_jit_matches_interp(src, None);
-    // Pin the absolute result too (worker handle 1 ⇒ join 1 ⇒ 100, + root fiber's 7+41 = 148):
-    // the old per-thread JIT tables produced 48 here (worker handle 0).
-    let m = parse_module(src).expect("parse");
-    let mut fuel = 1_000_000u64;
-    assert_eq!(run(&m, 0, &[], &mut fuel), Ok(vec![Value::I64(148)]));
+    assert_eq!(
+        assert_jit_matches_bytecode(src),
+        ContextExit::Returned(vec![148])
+    );
 }
 
-/// **Stackful fiber migration, differentially (D57 3c — the headline).** A fiber created and
-/// part-run on the root (it suspends, capturing its first-resume argument 5 in its parked
-/// *native stack*) is resumed from a **spawned vCPU on another OS thread**: the JIT claims the
-/// slot through the loom-verified `Ownership` CAS and resumes the saved stack with the *same*
-/// `temen-fiber` switch — and must produce exactly what the interpreter's migrating registry
-/// (3b-i, the oracle) does: `10*7 + 5 = 75`, the `+ 5` proving the stack state captured on the
-/// root survived the migration intact (a restart would lose it). Until 3c this test pinned the
-/// staged divergence (the JIT's foreign claim faulted); it is now the migration differential.
+/// **Stackful fiber migration, differentially (D57 3c — the headline).**
 #[test]
 fn fiber_suspended_on_root_migrates_to_spawned_vcpu() {
     let src = "func () -> (i64) {\n\
@@ -490,32 +462,15 @@ fn fiber_suspended_on_root_migrates_to_spawned_vcpu() {
         \x20 return v3\n\
           }\n\
         }\n";
-    // Both backends agree (the differential)…
-    assert_jit_matches_interp(src, None);
-    // …and the absolute migration semantics: the fiber *continued* on the worker, stack intact.
-    let m = parse_module(src).expect("parse");
-    let mut fuel = 1_000_000u64;
-    assert_eq!(run(&m, 0, &[], &mut fuel), Ok(vec![Value::I64(75)]));
+    assert_eq!(
+        assert_jit_matches_bytecode(src),
+        ContextExit::Returned(vec![75])
+    );
 }
 
-/// **Concurrent steal stress (the D57 3c empirical net, layer 5).** K=16 fibers are created on
-/// the root; **round 1** spawns 4 workers that race over an atomic work index, each claiming and
-/// first-resuming fibers (every fiber yields `3*id + 1` and parks, published `RUNNABLE`); after a
-/// join barrier, **round 2** spawns 4 *fresh* OS threads that race a second index and resume each
-/// parked fiber to completion (`7*id + 2`) — so **all 16 second resumes are cross-thread
-/// migrations of saved native stacks**, claimed concurrently through the `Ownership` CAS while
-/// siblings race. The atomic sum is schedule-invariant: `Σ (10·id + 3) = 1248` — any torn switch,
-/// lost claim, or double-resume changes it (or faults via the guard page / single-owner assert).
-/// 30 reps on the JIT (real cores) + the interp differential.
+/// **Concurrent steal stress (the D57 3c empirical net, layer 5).**
 #[test]
 fn concurrent_fiber_steal_stress() {
-    // All addresses are above the #1094 NULL guard (base 16384). mem[16400]: round-1 work index;
-    // mem[16404]: round-2 work index; mem[16896+8i]: fiber i's i64 handle; mem[16512]: the i64 atomic
-    // sum. Fiber identity rides its `sp` (= its index i). (The handle array is at 16896/stride-8 —
-    // an i64 handle is 8 bytes, so a stride-8 array kept clear of the sum at 16512.)
-    // Worker body (funcs 1 and 2, differing only in the work-index address):
-    //   loop: i = i32.atomic.rmw.add idx 1; if i >= 16 return 0;
-    //         h = i64.load(16896+8i); (st, v) = cont.resume h 0; i64.atomic.rmw.add mem[16512] v
     let worker = |idx_addr: u64| -> String {
         format!(
             "func (i64, i64) -> (i64) {{\n\
@@ -550,7 +505,6 @@ fn concurrent_fiber_steal_stress() {
              }}\n"
         )
     };
-    // Root: create the 16 fibers (handle at 16896+8i, sp = i), then two rounds of spawn-4 / join-4.
     let mut root = String::from(
         "memory 16\n\
          func () -> (i64) {\n\
@@ -577,8 +531,6 @@ fn concurrent_fiber_steal_stress() {
          }\n\
          block 3 () {\n",
     );
-    // Two rounds: spawn 4 workers of func `r` (1 then 2), storing thread handles at 16640+…, then
-    // join all 4 — the barrier between first-resumes and the migrating second-resumes.
     let mut v = 13;
     for r in 1..=2u32 {
         for w in 0..4 {
@@ -616,7 +568,6 @@ fn concurrent_fiber_steal_stress() {
         a = v,
         b = v + 1,
     ));
-    // The fiber body: yield 3*sp+1 (parking RUNNABLE for round 2), then return 7*sp+2.
     root.push_str(&worker(16400));
     root.push_str(&worker(16404));
     root.push_str(
@@ -637,17 +588,18 @@ fn concurrent_fiber_steal_stress() {
     );
     let m = parse_module(&root).unwrap_or_else(|e| panic!("parse: {e:?}\n{root}"));
     verify_module(&m).expect("verify");
+    let jit = compile_cranelift(&m).expect("compile cranelift");
     // Σ over id in 0..16 of (3·id+1) + (7·id+2) = 10·(0+…+15) + 3·16 = 1200 + 48 = 1248.
     let reps = if cfg!(windows) { 10 } else { 30 };
     for _ in 0..reps {
-        for jit in jit_routes(&m, None) {
-            match jit {
-                JitOutcome::Returned(x) => assert_eq!(x, [1248], "steal-stress sum wrong"),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
+        assert_eq!(
+            run_engine(jit.clone(), RunMode::Parallel),
+            ContextExit::Returned(vec![1248]),
+            "steal-stress sum wrong"
+        );
     }
-    // And the interpreter (its real M:N pool) agrees on the invariant.
-    let mut fuel = 100_000_000u64;
-    assert_eq!(run(&m, 0, &[], &mut fuel), Ok(vec![Value::I64(1248)]));
+    assert_eq!(
+        assert_jit_matches_bytecode(&root),
+        ContextExit::Returned(vec![1248])
+    );
 }

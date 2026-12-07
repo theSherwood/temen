@@ -6,11 +6,29 @@
 //! `ref.func` alone: the JIT refused a fork beneath a call through such a pointer, and link-time DCE
 //! had to skip any program whose units baked one.
 
-use temen_interp::{run, Value};
 use temen_ir::{
     data_funcref_targets, link, taken_funcs, Data, LinkUnit, Module, POWERBOX_STACK_ALIGN,
 };
+use temen_kernel::ContextExit;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig};
 use temen_verify::{verify_module, VerifyError};
+
+fn run_i64(module: &Module, func: u32) -> i64 {
+    let bc = compile_bytecode(module).expect("compile bytecode");
+    let got_bc = match run(bc, func, &[], RunConfig::default()).exit {
+        ContextExit::Returned(v) if v.len() == 1 => v[0],
+        other => panic!("bytecode: unexpected exit {other:?}"),
+    };
+    if temen_jit::fiber_supported() {
+        let jit = compile_cranelift(module).expect("compile cranelift");
+        let got_jit = match run(jit, func, &[], RunConfig::default()).exit {
+            ContextExit::Returned(v) if v.len() == 1 => v[0],
+            other => panic!("cranelift: unexpected exit {other:?}"),
+        };
+        assert_eq!(got_bc, got_jit, "bytecode vs cranelift disagree");
+    }
+    got_bc
+}
 
 fn unit(src: &str) -> LinkUnit {
     let module = temen_text::parse_module(src).expect("parse unit");
@@ -87,11 +105,9 @@ fn link_records_every_funcref_it_bakes() {
         vec![Some(0)],
         "the slot holds `twice`, the library's function 0"
     );
-    let mut fuel = 1_000_000;
-    let r = run(&linked, 1, &[], &mut fuel).expect("run main");
     assert_eq!(
-        r,
-        vec![Value::I64(42)],
+        run_i64(&linked, 1),
+        42,
         "main calls `twice` through the pointer"
     );
 }
@@ -113,9 +129,7 @@ fn a_relinked_module_shifts_the_slots_it_holds() {
         "`twice` moved up past `pad`, and the image's index moved with it"
     );
     let main = relinked.resolve_export("main").expect("main");
-    let mut fuel = 1_000_000;
-    let r = run(&relinked, main, &[], &mut fuel).expect("run main");
-    assert_eq!(r, vec![Value::I64(42)]);
+    assert_eq!(run_i64(&relinked, main), 42);
 }
 
 /// `synth_manifest_start` prepends `_start` as function 0, so every funcidx shifts up by one — the
@@ -133,9 +147,7 @@ fn a_prepended_start_shifts_the_slots_too() {
         vec![Some(1)],
         "`twice` moved up past `_start`, and the image's index moved with it"
     );
-    let mut fuel = 1_000_000;
-    let r = run(&wrapped, 0, &[], &mut fuel).expect("run _start");
-    assert_eq!(r, vec![Value::I64(42)]);
+    assert_eq!(run_i64(&wrapped, 0), 42);
 }
 
 fn unit_of(module: Module) -> LinkUnit {

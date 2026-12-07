@@ -14,15 +14,15 @@
 //!
 //! Before #1578 the invoke route spawned on the oracle and Cranelift and `CapFault`ed on bytecode.
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{Host, MemLayout, Trap, Value};
-use temen_ir::{SpawnRec, DEFAULT_RESERVED_LOG2};
-use temen_jit::{JitOutcome, TrapKind};
-use temen_run::{grant_jit, grant_jit_threads, jit_cap_run};
+use temen_ir::{handles, SpawnRec};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, JitGrantConfig, RunConfig,
+    RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -94,7 +94,7 @@ block 0 (vi64: i64) {{
     )
 }
 
-/// What a run came to, in one vocabulary across the three engines.
+/// What a run came to, in one vocabulary across all engines.
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Returned(i64),
@@ -113,66 +113,80 @@ fn guest(route: &str) -> temen_ir::Module {
     m
 }
 
-/// A fresh host with the `Jit`, an `Instantiator` over the whole window, a `"budget"` for the unit's
-/// children and the `"kid"` module, the guest registered as the running module, and the unit naming
-/// `module` compiled into it — deterministic, so every engine sees the same handles
-/// `[jit, code, instantiator]`. With `threads`, the `Jit` hosts threads (`grant_jit_threads`).
-fn setup(guest: &temen_ir::Module, module: &str, threads: bool) -> (Host, [i32; 3]) {
-    let mut host = Host::new();
-    host.set_self_module(&std::sync::Arc::new(guest.clone()));
-    let grant = if threads {
-        grant_jit_threads
+fn grants(module: &str, threads: bool, cranelift: bool) -> (Vec<InitialGrant>, [i64; 3]) {
+    let kid = parse_module(KID).expect("parse kid");
+    verify_module(&kid).expect("verify kid");
+    let kid_eng = if cranelift {
+        compile_cranelift(&kid).expect("compile kid cranelift")
     } else {
-        grant_jit
+        compile_bytecode(&kid).expect("compile kid bytecode")
     };
-    let jit = grant(&mut host, guest, 4);
-    let inst = host.grant_instantiator();
-    let budget = host.grant_budget(-1, 1 << 20, -1);
-    host.register_cap_name("budget", budget);
-    let kid = host.grant_module(&parse_module(KID).expect("parse kid"));
-    host.register_cap_name("kid", kid);
-    let unit = parse_module(&unit(module)).expect("parse unit");
-    verify_module(&unit).expect("verify unit");
-    let code = host
-        .jit_compile(jit, &temen_encode::encode_module(&unit))
-        .expect("no trap")
-        .expect("compile ok")
-        .handle;
-    (host, [jit, code, inst])
+    let unit_mod = parse_module(&unit(module)).expect("parse unit");
+    verify_module(&unit_mod).expect("verify unit");
+    let blob = temen_encode::encode_module(&unit_mod);
+    let jit_cfg = JitGrantConfig::new(4)
+        .with_hosts_threads(threads)
+        .with_strict_invoke_barrier(true);
+    let list = vec![
+        InitialGrant {
+            name: "jit".into(),
+            kind: GrantKind::Jit(jit_cfg),
+        },
+        InitialGrant {
+            name: "code".into(),
+            kind: GrantKind::JitCode {
+                jit_name: "jit".into(),
+                blob,
+                symtab: None,
+            },
+        },
+        InitialGrant {
+            name: "inst".into(),
+            kind: GrantKind::Instantiator,
+        },
+        InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                mem: 1 << 20,
+                ..Limits::default()
+            }),
+        },
+        InitialGrant {
+            name: "kid".into(),
+            kind: GrantKind::Module(kid_eng),
+        },
+    ];
+    let args = [
+        i64::from(handles::pack(0, 1)),
+        i64::from(handles::pack(1, 1)),
+        i64::from(handles::pack(2, 1)),
+    ];
+    (list, args)
 }
 
-fn interp(r: Result<Vec<Value>, Trap>) -> Outcome {
-    match r.as_deref() {
-        Ok([Value::I64(x)]) => Outcome::Returned(*x),
-        Err(Trap::CapFault) => Outcome::CapFault,
+fn run_lane(
+    module: &str,
+    threads: bool,
+    cranelift: bool,
+    eng: temen_runtime::Engine,
+    mode: RunMode,
+) -> Outcome {
+    let (initial_grants, args) = grants(module, threads, cranelift);
+    let cfg = RunConfig {
+        mode,
+        jit_table_log2: 4,
+        initial_grants,
+        ..RunConfig::default()
+    };
+    match run(eng, 0, &args, cfg).exit {
+        ContextExit::Returned(v) if v.len() == 1 => Outcome::Returned(v[0]),
+        ContextExit::Trapped(Trap::CapFault) => Outcome::CapFault,
         other => Outcome::Other(format!("{other:?}")),
     }
 }
 
-fn cranelift(m: &temen_ir::Module, module: &str, threads: bool) -> Outcome {
-    let (mut host, h) = setup(m, module, threads);
-    let slots: Vec<i64> = h.iter().map(|&x| x as i64).collect();
-    let (out, _) = jit_cap_run(
-        m,
-        0,
-        &slots,
-        &MemLayout::image(Vec::new()),
-        DEFAULT_RESERVED_LOG2,
-        4,
-        &mut host,
-        None,
-    )
-    .expect("jit run");
-    match out {
-        JitOutcome::Returned(v) if v.len() == 1 => Outcome::Returned(v[0]),
-        JitOutcome::Trapped(TrapKind::CapFault) => Outcome::CapFault,
-        other => Outcome::Other(format!("{other:?}")),
-    }
-}
-
-/// Assert that `route` reaching the unit that spawns `module` comes to `want` on every engine: the
-/// tree-walk oracle, the four bytecode drivers ([`drivers::ALL`]) and Cranelift. A failure names
-/// every engine that disagreed.
+/// Assert that `route` reaching the unit that spawns `module` comes to `want` on Cooperative
+/// Bytecode, Parallel Bytecode, and Cranelift.
 fn on_every_engine(route: &str, module: &str, want: Outcome) {
     on_every_engine_with(route, module, false, want);
 }
@@ -180,19 +194,24 @@ fn on_every_engine(route: &str, module: &str, want: Outcome) {
 /// [`on_every_engine`], the `Jit` hosting threads when `threads`.
 fn on_every_engine_with(route: &str, module: &str, threads: bool, want: Outcome) {
     let m = guest(route);
-    let powerbox = || {
-        let (host, h) = setup(&m, module, threads);
-        (host, h.map(Value::I32).to_vec())
-    };
-    let mut got: Vec<(String, Outcome)> = drivers::ALL
-        .iter()
-        .map(|&d| {
-            let o = drivers::run_on(d, &m, &powerbox)
-                .map_or(Outcome::Other("declined".into()), |r| interp(r.result));
-            (format!("{d:?}"), o)
-        })
-        .collect();
-    got.push(("Cranelift".into(), cranelift(&m, module, threads)));
+    let bc = compile_bytecode(&m).expect("compile bytecode");
+    let mut got = vec![
+        (
+            "CoopBytecode",
+            run_lane(module, threads, false, bc.clone(), RunMode::Cooperative),
+        ),
+        (
+            "ParallelBytecode",
+            run_lane(module, threads, false, bc, RunMode::Parallel),
+        ),
+    ];
+    if temen_jit::fiber_supported() {
+        let jit = compile_cranelift(&m).expect("compile cranelift");
+        got.push((
+            "Cranelift",
+            run_lane(module, threads, true, jit, RunMode::Parallel),
+        ));
+    }
     let wrong: Vec<_> = got.iter().filter(|(_, o)| *o != want).collect();
     assert!(
         wrong.is_empty(),

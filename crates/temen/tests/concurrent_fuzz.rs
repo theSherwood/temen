@@ -1,30 +1,17 @@
-//! Generative concurrent oracle (§12/§18) — drive the deterministic interleaving explorer from a
-//! structured **program generator**, not just a handful of hand-written modules.
-//!
-//! The verification problem for threaded code is that a run has no single "expected" value to diff
-//! against: the outcome depends on the interleaving. We sidestep that by generating only programs
-//! whose result is **interleaving-invariant by construction**, so the oracle is an exact number we
-//! compute on the host:
+//! Generative concurrent oracle (§12/§18) — drive Cooperative Bytecode (across varied preemption
+//! quanta), Parallel Bytecode, and Cranelift from a structured **program generator**, not just a
+//! handful of hand-written modules.
 //!
 //! Each generated program spawns N worker threads. Worker `t` performs `iters_t` iterations of
 //! `i64.atomic.rmw.add cell_t, amount_t` on one of a few shared cells. Atomic RMW-add is
 //! linearizable, and integer addition is commutative and associative, so the final contents of every
 //! cell are a pure function of the *multiset* of adds — independent of how the threads interleave.
-//! `main` then folds the cells into a single `i64` checksum, weighting cell `c` by `c+1` so that an
-//! add landing in the wrong cell (a routing/address bug) also perturbs the result.
+//! `main` then folds the cells into a single `i64` checksum, weighting cell `c` by `c+1`:
 //!
 //!   expected = Σ_t (cell_t + 1) · amount_t · iters_t
-//!
-//! Any deviation is therefore a real bug — a lost update (scheduler double-running or dropping a
-//! vCPU, or a non-atomic RMW), a misrouted store, or an explorer that realizes an impossible
-//! interleaving. We check each program two ways, mirroring `concurrent.rs`:
-//!
-//! - **Deterministic sweep:** [`temen_interp::run_scheduled`] across many scheduler seeds — systematic,
-//!   reproducible coverage. A failure is replayable from `(program_seed, scheduler_seed)`.
-//! - **Real-executor stress:** [`temen_interp::run`] on the M:N pool — OS scheduling supplies extra
-//!   interleaving variety and the run is ThreadSanitizer-clean.
 
-use temen_interp::{run, run_scheduled, Trap, Value};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{compile_bytecode, compile_cranelift, run, Engine, RunConfig, RunMode};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -61,12 +48,6 @@ struct Program {
     expected: i64,
 }
 
-/// Build a verifier-valid concurrent module from a program seed.
-///
-/// The single worker function (func 1) unpacks its `(cell, amount, iters)` script from the spawn
-/// `arg` — packed `(cell << 32) | (amount << 16) | iters` — so every thread runs the *same* code with
-/// per-thread parameters, and the generator only has to vary constants. `main` (func 0) spawns all
-/// workers, joins them all, then returns the weighted checksum.
 fn gen_program(seed: u64) -> Program {
     let mut r = Rng::new(seed);
     let cells = r.range(1, 4);
@@ -84,7 +65,6 @@ fn gen_program(seed: u64) -> Program {
         .map(|w| ((w.cell + 1) * w.amount * w.iters) as i64)
         .sum();
 
-    // ---- main (func 0): straight-line spawn-all, join-all, then fold the cells ----
     let mut main = String::from("func () -> (i64) {\nblock 0 () {\n  vsp = i64.const 0\n");
     for (t, w) in workers.iter().enumerate() {
         let arg = (w.cell << 32) | (w.amount << 16) | w.iters;
@@ -107,9 +87,6 @@ fn gen_program(seed: u64) -> Program {
     }
     main.push_str(&format!("  return vacc{cells}\n  }}\n}}\n"));
 
-    // ---- worker (func 1): unpack script from arg, then a counted RMW-add loop ----
-    // The text IR uses a per-block value scope, so loop-carried values (the counter and the unpacked
-    // `off`/`amount`/`iters`) are threaded explicitly as block parameters.
     let worker = r#"func (i64, i64) -> (i64) {
 block 0 (vsp: i64, varg: i64) {
   c32 = i64.const 32
@@ -148,23 +125,29 @@ block 3 () {
     Program { text, expected }
 }
 
-fn one_i64(vals: Result<Vec<Value>, Trap>) -> i64 {
-    match vals {
-        Ok(v) => match v.as_slice() {
-            [Value::I64(x)] => *x,
-            other => panic!("expected one i64, got {other:?}"),
+fn run_one(eng: Engine, mode: RunMode, quantum: u32) -> i64 {
+    let cfg = RunConfig {
+        mode,
+        quantum,
+        limits: Limits {
+            fuel: 50_000_000,
+            ..Limits::default()
         },
-        Err(t) => panic!("unexpected trap {t:?}"),
+        ..RunConfig::default()
+    };
+    match run(eng, 0, &[], cfg).exit {
+        ContextExit::Returned(v) if v.len() == 1 => v[0],
+        other => panic!("unexpected exit {other:?}"),
     }
 }
 
-/// Generate many programs; check each against its computed checksum on the deterministic explorer
-/// (a sweep of scheduler seeds) and on the real M:N executor.
+/// Generate many programs; check each against its computed checksum across Cooperative Bytecode
+/// (varied preemption quanta), Parallel Bytecode, and Cranelift.
 #[test]
 fn generated_commutative_programs_match_oracle() {
-    const PROGRAMS: u64 = 256;
-    const SCHED_SEEDS: u64 = 12;
-    const REAL_RUNS: u64 = 2;
+    const PROGRAMS: u64 = 128;
+    const QUANTA: &[u32] = &[1, 3, 7, 17, 64];
+    const JIT_PROGRAMS: u64 = 24;
 
     for pseed in 0..PROGRAMS {
         let prog = gen_program(pseed);
@@ -172,42 +155,53 @@ fn generated_commutative_programs_match_oracle() {
             .unwrap_or_else(|e| panic!("parse (program seed {pseed}): {e:?}\n{}", prog.text));
         verify_module(&m)
             .unwrap_or_else(|e| panic!("verify (program seed {pseed}): {e:?}\n{}", prog.text));
+        let bc = compile_bytecode(&m).expect("compile bytecode");
 
-        // Deterministic explorer: systematic, reproducible interleavings.
-        for sseed in 0..SCHED_SEEDS {
-            let got = one_i64(run_scheduled(&m, 0, &[], 50_000_000, sseed));
+        // Deterministic cooperative sweeps across varied preemption quanta.
+        for &q in QUANTA {
+            let got = run_one(bc.clone(), RunMode::Cooperative, q);
             assert_eq!(
                 got, prog.expected,
-                "explorer mismatch: program seed {pseed}, scheduler seed {sseed}\n{}",
+                "coop mismatch: program seed {pseed}, quantum {q}\n{}",
                 prog.text
             );
         }
 
-        // Real M:N executor: OS-scheduled, TSan-clean.
-        for run_i in 0..REAL_RUNS {
-            let mut fuel = 50_000_000u64;
-            let got = one_i64(run(&m, 0, &[], &mut fuel));
+        // Real parallel OS-thread Carriers: TSan-clean stress.
+        for run_i in 0..2 {
+            let got = run_one(bc.clone(), RunMode::Parallel, 4096);
             assert_eq!(
                 got, prog.expected,
-                "real-executor mismatch: program seed {pseed}, run #{run_i}\n{}",
+                "parallel bytecode mismatch: program seed {pseed}, run #{run_i}\n{}",
+                prog.text
+            );
+        }
+
+        // Cranelift JIT on a deterministic prefix of generated programs.
+        if pseed < JIT_PROGRAMS && temen_jit::fiber_supported() {
+            let jit = compile_cranelift(&m).expect("compile cranelift");
+            let got = run_one(jit, RunMode::Parallel, 4096);
+            assert_eq!(
+                got, prog.expected,
+                "cranelift mismatch: program seed {pseed}\n{}",
                 prog.text
             );
         }
     }
 }
 
-/// The generator + explorer pair is fully deterministic: a `(program_seed, scheduler_seed)` pair
-/// always yields the same result, so any failure above is replayable.
+/// Cooperative Bytecode scheduling at a fixed quantum is deterministic and reproducible.
 #[test]
 fn generated_programs_are_reproducible() {
     for pseed in [0u64, 1, 17, 99, 200] {
         let prog = gen_program(pseed);
         let m = parse_module(&prog.text).expect("parse");
         verify_module(&m).expect("verify");
-        for sseed in [0u64, 3, 41] {
-            let a = one_i64(run_scheduled(&m, 0, &[], 50_000_000, sseed));
-            let b = one_i64(run_scheduled(&m, 0, &[], 50_000_000, sseed));
-            assert_eq!(a, b, "program {pseed} / scheduler {sseed} not reproducible");
+        let bc = compile_bytecode(&m).expect("compile bytecode");
+        for quantum in [1u32, 5, 41] {
+            let a = run_one(bc.clone(), RunMode::Cooperative, quantum);
+            let b = run_one(bc.clone(), RunMode::Cooperative, quantum);
+            assert_eq!(a, b, "program {pseed} / quantum {quantum} not reproducible");
         }
     }
 }

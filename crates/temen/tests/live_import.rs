@@ -8,19 +8,18 @@
 //! - slot 1 as `calc2 { add }`, so a call there is op 0 of slot 1, whose packed `call.import`
 //!   operand (`slot | op << 16`) is `1`.
 //!
-//! Each of those once reached the wrong op: the bytecode engine and the Cranelift JIT read the packed
-//! operand as the op, the tree-walker added the call's op to the slot's first, and the binder matched
-//! a live grant by shape alone. The child answers `neg(5) + 100·sub(10, 3) + 10⁴·add(1, 2) +
-//! 10⁶·add(100, 1)` and the parent `join · 10 + served`.
+//! The child answers `neg(5) + 100·sub(10, 3) + 10⁴·add(1, 2) + 10⁶·add(100, 1)` and the parent
+//! `join · 10 + served`.
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use std::sync::Arc;
-
-use temen_interp::Value;
-use temen_ir::SpawnRec;
-use temen_run::{instantiate, Backend, HostCap, Outcome, RunConfig};
+use temen_ir::{SpawnRec, GRANT_SERVE_LIVE_TAG};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as run_runtime, GrantKind, InitialGrant, RunConfig,
+    RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -109,7 +108,7 @@ block 0 (va: i64) {{
         rec = rec::segment(17408, &child),
         g0 = rec::grant("ga", 16640, 16684, 4, "vgh"),
         g1 = rec::grant("gb", 16656, 16692, 5, "vgh"),
-        tag = temen_interp::GRANT_SERVE_LIVE_TAG as i32,
+        tag = GRANT_SERVE_LIVE_TAG as i32,
         budget_at = 17408 + SpawnRec::BUDGET_AT,
         module_at = 17408 + SpawnRec::MODULE_AT,
     )
@@ -148,37 +147,67 @@ block 0 (v0: i64) {
 }
 ";
 
-fn run(backend: Option<Backend>) -> Result<i32, String> {
+#[derive(Clone, Copy, Debug)]
+enum Flavor {
+    BytecodeCoop,
+    BytecodePar,
+    Cranelift,
+}
+
+fn run(flavor: Flavor) -> ContextExit {
     let pm = parse_module(&parent()).expect("parse parent");
     verify_module(&pm).expect("verify parent");
     let cm = parse_module(CHILD).expect("parse child");
     verify_module(&cm).expect("verify child");
-    let cm = Arc::new(cm);
-    let inst = instantiate(pm).expect("instantiate");
-    let caps = [
-        ("vm", HostCap::instantiator()),
-        ("budget", HostCap::detached_budget(1 << 20)),
-        ("child", HostCap::module(cm)),
-    ];
-    let cfg = RunConfig::default();
-    let r = match backend {
-        Some(b) => inst.run_with_caps(b, &cfg, &caps),
-        None => inst.run_with_caps_parallel(&cfg, &caps),
-    }
-    .map_err(|e| e.to_string())?;
-    match r.outcome {
-        Outcome::Returned(v) => match v[..] {
-            [Value::I32(x)] => Ok(x),
-            _ => Err(format!("result {v:?}")),
-        },
-        o => Err(format!("outcome {o:?}")),
-    }
+    let (p_eng, c_eng, mode) = match flavor {
+        Flavor::BytecodeCoop => (
+            compile_bytecode(&pm).expect("bytecode parent"),
+            compile_bytecode(&cm).expect("bytecode child"),
+            RunMode::Cooperative,
+        ),
+        Flavor::BytecodePar => (
+            compile_bytecode(&pm).expect("bytecode parent"),
+            compile_bytecode(&cm).expect("bytecode child"),
+            RunMode::Parallel,
+        ),
+        Flavor::Cranelift => (
+            compile_cranelift(&pm).expect("cranelift parent"),
+            compile_cranelift(&cm).expect("cranelift child"),
+            RunMode::Parallel,
+        ),
+    };
+    let cfg = RunConfig {
+        mode,
+        initial_grants: vec![
+            InitialGrant {
+                name: "vm".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(c_eng),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    run_runtime(p_eng, 0, &[], cfg).exit
 }
 
 #[test]
 fn each_import_call_reaches_the_op_it_names() {
-    let child = -5 + 100 * 7 + 10_000 * 3 + 1_000_000 * 101;
-    for b in [Some(Backend::Bytecode), Some(Backend::Jit), None] {
-        assert_eq!(run(b), Ok(child * 10 + 4), "{b:?}");
+    let child = -5i64 + 100 * 7 + 10_000 * 3 + 1_000_000 * 101;
+    let mut flavors = vec![Flavor::BytecodeCoop, Flavor::BytecodePar];
+    if temen_jit::fiber_supported() {
+        flavors.push(Flavor::Cranelift);
+    }
+    for f in flavors {
+        assert_eq!(run(f), ContextExit::Returned(vec![child * 10 + 4]), "{f:?}");
     }
 }

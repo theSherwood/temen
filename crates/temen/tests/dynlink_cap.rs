@@ -9,10 +9,12 @@
 //! identically on both backends, like every other `Jit` op.
 
 use temen_encode::{encode_module, encode_symbol_table};
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
-use temen_ir::{Resolved, SymbolTable, DEFAULT_RESERVED_LOG2};
-use temen_jit::{JitOutcome, TrapKind};
-use temen_run::{grant_jit, jit_cap_run};
+use temen_ir::{handles, Resolved, SymbolTable, DEFAULT_RESERVED_LOG2};
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, JitGrantConfig, RunConfig,
+    RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -29,65 +31,51 @@ fn unresolved_blob(src: &str) -> Vec<u8> {
     encode_module(&parse_module(src).expect("parse unresolved blob"))
 }
 
-/// Run `guest_src`'s func 0 on both backends over the prepared `init` window image (handle = arg 0,
-/// then `user_args`), reserving a `2^table_log2`-slot `call.dyn` table identically on each;
-/// assert the outcomes + final memory agree and return the JIT's `(outcome, final_mem)`.
-fn diff(guest_src: &str, init: &[u8], user_args: &[i64], table_log2: u8) -> (JitOutcome, Vec<u8>) {
+fn snap_mem(mem: &dyn temen_kernel::GuestMem) -> Vec<u8> {
+    let size = mem.window_size() as usize;
+    let mut out = vec![0u8; size];
+    let guard = temen_ir::module_null_guard() as usize;
+    if size > guard {
+        let _ = mem.read_bytes(guard as u64, &mut out[guard..size]);
+    }
+    out
+}
+
+/// Run `guest_src`'s func 0 on Bytecode and Cranelift over the prepared `init` window image
+/// (handle = arg 0, then `user_args`), reserving a `2^table_log2`-slot `call.dyn` table identically
+/// on each; assert the outcomes + final memory agree and return `(exit, final_mem)`.
+fn diff(guest_src: &str, init: &[u8], user_args: &[i64], table_log2: u8) -> (ContextExit, Vec<u8>) {
     let m = parse_module(guest_src).expect("parse guest");
     verify_module(&m).expect("verify guest");
+    let jit_h = i64::from(handles::pack(0, 1));
+    let mut args = vec![jit_h];
+    args.extend_from_slice(user_args);
 
-    // Interpreter.
-    let mut host_i = Host::new();
-    let h_i = grant_jit(&mut host_i, &m, table_log2);
-    let mut iargs = vec![Value::I32(h_i)];
-    iargs.extend(user_args.iter().map(|&a| Value::I32(a as i32)));
-    let mut fuel = 50_000_000u64;
-    let (ires, imem) = run_capture_reserved_with_host(
-        &m,
-        0,
-        &iargs,
-        &mut fuel,
-        init,
-        DEFAULT_RESERVED_LOG2,
-        &mut host_i,
-    );
+    let make_cfg = |mode: RunMode| RunConfig {
+        mode,
+        init_mem: Some(init.to_vec()),
+        reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+        jit_table_log2: table_log2,
+        initial_grants: vec![InitialGrant {
+            name: "jit".into(),
+            kind: GrantKind::Jit(JitGrantConfig::new(table_log2)),
+        }],
+        ..RunConfig::default()
+    };
 
-    // JIT — a fresh Host configured identically (deterministic grant ⇒ identical handle value).
-    let mut host_j = Host::new();
-    let h_j = grant_jit(&mut host_j, &m, table_log2);
-    assert_eq!(h_i, h_j, "identical powerbox setup mints identical handles");
-    let mut jargs = vec![h_j as i64];
-    jargs.extend_from_slice(user_args);
-    let (jout, jmem) = jit_cap_run(
-        &m,
-        0,
-        &jargs,
-        &MemLayout::image(init.to_vec()),
-        DEFAULT_RESERVED_LOG2,
-        table_log2,
-        &mut host_j,
-        None,
-    )
-    .expect("jit run");
+    let bc = compile_bytecode(&m).expect("compile bytecode");
+    let out_bc = run(bc, 0, &args, make_cfg(RunMode::Cooperative));
+    let mem_bc = snap_mem(out_bc.memory.as_deref().expect("bytecode window"));
 
-    match (&ires, &jout) {
-        (Ok(vals), JitOutcome::Returned(slots)) => {
-            assert_eq!(vals.len(), slots.len(), "result arity");
-            for (v, s) in vals.iter().zip(slots) {
-                let iv = match v {
-                    Value::I32(x) => *x as i64,
-                    Value::I64(x) => *x,
-                    other => panic!("scalar result expected, got {other:?}"),
-                };
-                assert_eq!(iv, *s, "interp {ires:?} != jit {jout:?}");
-            }
-        }
-        // The same trap on both engines: one wire code (#1735).
-        (Err(t), JitOutcome::Trapped(k)) if t.code() == k.code() => {}
-        other => panic!("backends disagree: {other:?}"),
+    if temen_jit::fiber_supported() {
+        let jit = compile_cranelift(&m).expect("compile cranelift");
+        let out_jit = run(jit, 0, &args, make_cfg(RunMode::Parallel));
+        let mem_jit = snap_mem(out_jit.memory.as_deref().expect("cranelift window"));
+        assert_eq!(out_bc.exit, out_jit.exit, "bytecode vs cranelift disagree");
+        assert_eq!(mem_bc, mem_jit, "final memory must be byte-identical");
     }
-    assert_eq!(imem, jmem.bytes(), "final memory must be byte-identical");
-    (jout, jmem.bytes().to_vec())
+
+    (out_bc.exit, mem_bc)
 }
 
 // Window layout shared by the guests below (all above the #1094 NULL guard at 16384).
@@ -158,9 +146,10 @@ fn guest_compiles_links_and_invokes_by_name_across_backends() {
     let guest = install_link_invoke_guest(svc.len(), unit.len());
 
     let (out, _) = diff(&guest, &init, &[5, 2], 4);
-    assert!(
-        matches!(out, JitOutcome::Returned(ref s) if s == &[127]),
-        "the guest-linked unit reached the installed service by name: expected 127, got {out:?}"
+    assert_eq!(
+        out,
+        ContextExit::Returned(vec![127]),
+        "the guest-linked unit reached the installed service by name: expected 127"
     );
 }
 
@@ -181,9 +170,10 @@ fn linking_to_a_wrong_typed_slot_traps_not_confuses() {
     let guest = install_link_invoke_guest(svc.len(), unit.len());
 
     let (out, _) = diff(&guest, &init, &[5, 2], 4);
-    assert!(
-        matches!(out, JitOutcome::Trapped(TrapKind::IndirectCallType)),
-        "a mis-typed link must trap (IndirectCallType), never dispatch type-confused: got {out:?}"
+    assert_eq!(
+        out,
+        ContextExit::Trapped(Trap::IndirectCallType),
+        "a mis-typed link must trap (IndirectCallType), never dispatch type-confused"
     );
 }
 
@@ -220,9 +210,10 @@ fn compile_linked_unresolved_symbol_fails_closed() {
     let init = seed_unit_and_symtab(&unit, &symtab);
     let guest = compile_linked_only(unit.len(), symtab.len());
     let (out, _) = diff(&guest, &init, &[], 0);
-    assert!(
-        matches!(out, JitOutcome::Returned(ref s) if s == &[-22]),
-        "an unresolved import must fail closed (-EINVAL) on both backends, got {out:?}"
+    assert_eq!(
+        out,
+        ContextExit::Returned(vec![-22]),
+        "an unresolved import must fail closed (-EINVAL) on both backends"
     );
 }
 
@@ -236,9 +227,10 @@ fn compile_linked_malformed_symtab_fails_closed() {
     let init = seed_unit_and_symtab(&unit, &symtab);
     let guest = compile_linked_only(unit.len(), symtab.len());
     let (out, _) = diff(&guest, &init, &[], 0);
-    assert!(
-        matches!(out, JitOutcome::Returned(ref s) if s == &[-22]),
-        "a malformed symbol table must fail closed (-EINVAL) on both backends, got {out:?}"
+    assert_eq!(
+        out,
+        ContextExit::Returned(vec![-22]),
+        "a malformed symbol table must fail closed (-EINVAL) on both backends"
     );
 }
 
@@ -256,7 +248,7 @@ fn compile_linked_with_a_resolvable_table_returns_a_handle() {
     // Reserve a table (log2=4) so Slot(1) is a valid index the verifier/compile accept.
     let (out, _) = diff(&guest, &init, &[], 4);
     assert!(
-        matches!(out, JitOutcome::Returned(ref s) if s[0] >= 0),
+        matches!(out, ContextExit::Returned(ref s) if s[0] >= 0),
         "a resolvable import compiles to a handle on both backends, got {out:?}"
     );
 }
@@ -334,9 +326,9 @@ fn data_guest(unit_len: usize, symtab_len: usize, invoke: bool) -> String {
 }
 
 /// The returned scalar of a differential run.
-fn result(out: &JitOutcome) -> i64 {
+fn result(out: &ContextExit) -> i64 {
     match out {
-        JitOutcome::Returned(s) if s.len() == 1 => s[0],
+        ContextExit::Returned(s) if s.len() == 1 => s[0],
         other => panic!("expected one result, got {other:?}"),
     }
 }
@@ -470,9 +462,9 @@ fn freeze_thaw_guest(unit_len: usize, symtab_len: usize) -> String {
     )
 }
 
-/// A loaded unit's globals survive freeze → restore: its code persists in the linked form (its data
-/// addresses are constants), and its data lives in the window, so a thawed domain carries on where it
-/// stopped — on the tree-walker and on the JIT alike.
+/// A loaded unit's globals survive snapshot → restore: its linked IR persists in `JitTableSnap`
+/// (its data addresses are constants) and its data lives in the window, so a restored domain
+/// carries on where it stopped — on Bytecode and Cranelift alike.
 #[test]
 fn a_link_units_globals_survive_freeze_and_thaw() {
     let unit = object(DATA_UNIT);
@@ -482,50 +474,66 @@ fn a_link_units_globals_survive_freeze_and_thaw() {
     let m = parse_module(&freeze_thaw_guest(unit.len(), symtab.len())).expect("parse guest");
     verify_module(&m).expect("verify guest");
 
-    let mut host = Host::new();
-    let h = grant_jit(&mut host, &m, 0);
-    let mut fuel = 50_000_000u64;
-    let (r1, window) = run_capture_reserved_with_host(
-        &m,
-        0,
-        &[Value::I32(h)],
-        &mut fuel,
-        &init,
-        DEFAULT_RESERVED_LOG2,
-        &mut host,
-    );
-    assert_eq!(r1.expect("phase 1"), [Value::I64(1042)]);
-    let artifact = temen_snapshot::freeze(&m, &window, &host).expect("freeze");
-
-    let thaw = || {
-        let mut thost = Host::new();
-        let window = temen_snapshot::restore(&artifact, &m, &mut thost).expect("restore");
-        (thost, window)
+    let jit_cfg = JitGrantConfig::new(0);
+    let jit_h = i64::from(handles::pack(0, 1));
+    let phase1_cfg = RunConfig {
+        mode: RunMode::Cooperative,
+        init_mem: Some(init),
+        reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+        initial_grants: vec![InitialGrant {
+            name: "jit".into(),
+            kind: GrantKind::Jit(jit_cfg),
+        }],
+        ..RunConfig::default()
     };
-    // count was 42 at the freeze: 42 + 2 + base.
-    let (mut thost, restored) = thaw();
-    let mut fuel = 50_000_000u64;
-    let (r2, _) = run_capture_reserved_with_host(
-        &m,
-        1,
-        &[Value::I32(h)],
-        &mut fuel,
-        &restored,
-        DEFAULT_RESERVED_LOG2,
-        &mut thost,
+    let bc = compile_bytecode(&m).expect("compile bytecode");
+    let out1 = run(bc.clone(), 0, &[jit_h], phase1_cfg);
+    assert_eq!(out1.exit, ContextExit::Returned(vec![1042]), "phase 1");
+    let snap_window = snap_mem(out1.memory.as_deref().expect("phase 1 window"));
+    assert_eq!(out1.jit_tables.len(), 1, "one persisted JIT table");
+    assert_eq!(out1.powerbox.jit_codes.len(), 1, "one live JitCode handle");
+    let (code_slot, _code_gen, table_idx, unit_idx) = out1.powerbox.jit_codes[0];
+
+    let make_phase2_cfg = |mode: RunMode| RunConfig {
+        mode,
+        init_mem: Some(snap_window.clone()),
+        reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+        initial_jit_tables: out1.jit_tables.to_vec(),
+        initial_slot_generations: out1.powerbox.slot_generations.clone(),
+        initial_grants: vec![
+            InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::RestoredJit {
+                    table_idx,
+                    config: jit_cfg,
+                },
+            },
+            InitialGrant {
+                name: "code".into(),
+                kind: GrantKind::RestoredJitCode {
+                    table_idx,
+                    unit_idx,
+                },
+            },
+        ],
+        initial_grant_slots: vec![0, code_slot],
+        ..RunConfig::default()
+    };
+
+    // count was 42 at the snapshot: 42 + 2 + base (1000) = 1044.
+    let out2_bc = run(bc, 1, &[jit_h], make_phase2_cfg(RunMode::Cooperative));
+    assert_eq!(
+        out2_bc.exit,
+        ContextExit::Returned(vec![1044]),
+        "phase 2 on Bytecode"
     );
-    assert_eq!(r2.expect("phase 2 on the tree-walker"), [Value::I64(1044)]);
-    let (mut jhost, restored) = thaw();
-    let (out, _) = jit_cap_run(
-        &m,
-        1,
-        &[h as i64],
-        &MemLayout::image(restored),
-        DEFAULT_RESERVED_LOG2,
-        0,
-        &mut jhost,
-        None,
-    )
-    .expect("jit run");
-    assert_eq!(result(&out), 1044, "phase 2 on the JIT");
+    if temen_jit::fiber_supported() {
+        let cl = compile_cranelift(&m).expect("compile cranelift");
+        let out2_cl = run(cl, 1, &[jit_h], make_phase2_cfg(RunMode::Parallel));
+        assert_eq!(
+            out2_cl.exit,
+            ContextExit::Returned(vec![1044]),
+            "phase 2 on Cranelift"
+        );
+    }
 }

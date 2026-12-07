@@ -10,46 +10,72 @@
 //! every interpreter driver by temen-interp's `spawn_every_driver.rs`, and on the JIT by
 //! `lifecycle.rs`.
 
-use temen_interp::Value;
-use temen_run::{instantiate, Backend, Outcome, RunConfig};
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 
-const ALL: [Backend; 2] = [Backend::Bytecode, Backend::Jit];
+#[derive(Clone, Copy, Debug)]
+enum Lane {
+    CoopBytecode,
+    ParallelBytecode,
+    Cranelift,
+}
 
-/// Run `src` on `backend`: its results, or how it ended abnormally.
-fn run_on(src: &str, backend: Backend) -> Result<Vec<Value>, String> {
+fn lanes() -> Vec<Lane> {
+    let mut out = vec![Lane::CoopBytecode, Lane::ParallelBytecode];
+    if temen_jit::fiber_supported() {
+        out.push(Lane::Cranelift);
+    }
+    out
+}
+
+/// Run `src` on `lane`: its results, or the trap it ended with.
+fn run_on(src: &str, lane: Lane) -> Result<Vec<i64>, Trap> {
     let module = temen_text::parse_module(src).expect("parse");
     temen_verify::verify_module(&module).expect("verify");
-    let instance = instantiate(module).expect("instantiate");
-    match instance.run(backend, &RunConfig::default()) {
-        Ok(run) => match run.outcome {
-            Outcome::Returned(vals) => Ok(vals),
-            Outcome::Exited(code) => Err(format!("exited {code}")),
-        },
-        Err(e) => Err(e),
+    let (eng, mode) = match lane {
+        Lane::CoopBytecode => (
+            compile_bytecode(&module).expect("compile bytecode"),
+            RunMode::Cooperative,
+        ),
+        Lane::ParallelBytecode => (
+            compile_bytecode(&module).expect("compile bytecode"),
+            RunMode::Parallel,
+        ),
+        Lane::Cranelift => (
+            compile_cranelift(&module).expect("compile cranelift"),
+            RunMode::Parallel,
+        ),
+    };
+    let cfg = RunConfig {
+        mode,
+        ..RunConfig::default()
+    };
+    match run(eng, 0, &[], cfg).exit {
+        ContextExit::Returned(vals) => Ok(vals),
+        ContextExit::Trapped(t) => Err(t),
+        other => panic!("{lane:?}: unexpected exit {other:?}"),
     }
 }
 
 /// Every backend returns `want` from `src`.
 fn pin_returns(src: &str, what: &str, want: &[i64]) {
-    let want: Vec<Value> = want.iter().map(|&v| Value::I64(v)).collect();
-    for backend in ALL {
-        assert_eq!(
-            run_on(src, backend),
-            Ok(want.clone()),
-            "{backend:?}: {what}"
-        );
+    for lane in lanes() {
+        assert_eq!(run_on(src, lane), Ok(want.to_vec()), "{lane:?}: {what}");
     }
 }
 
 /// Every backend ends `src` with the trap named `trap`.
 fn pin_traps(src: &str, what: &str, trap: &str) {
-    for backend in ALL {
-        match run_on(src, backend) {
-            Err(e) => assert!(
-                e.contains(trap),
-                "{backend:?}: {what}: want {trap}, got {e}"
-            ),
-            Ok(vals) => panic!("{backend:?}: {what}: want {trap}, got {vals:?}"),
+    for lane in lanes() {
+        match run_on(src, lane) {
+            Err(t) => {
+                let got = format!("{t:?}");
+                assert!(
+                    got.contains(trap),
+                    "{lane:?}: {what}: want {trap}, got {got}"
+                );
+            }
+            Ok(vals) => panic!("{lane:?}: {what}: want {trap}, got {vals:?}"),
         }
     }
 }

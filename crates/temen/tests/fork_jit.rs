@@ -20,9 +20,12 @@
 mod rec;
 
 use temen_encode::encode_module;
-use temen_interp::{run_with_host, Host, StreamRole, Value};
-use temen_ir::SpawnRec;
-use temen_run::grant_jit;
+use temen_ir::{cap_id, handles, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, run, GrantKind, InitialGrant, JitGrantConfig, RunConfig, RunMode,
+    StdPowerbox, STD_HANDLE_STDOUT,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -195,57 +198,90 @@ block 4 (vr: i64, vho: i32, vhj: i32, vc: i64, vs0: i64) {{
     )
 }
 
-/// Run on the tree-walker (`bytecode = false`) or the bytecode engine; returns the run's value and
-/// the shared stdout sink's i64 words, sorted (twin/original write order is scheduler-dependent).
-fn run(bytecode: bool) -> (Vec<Value>, Vec<i64>) {
+/// Run on `mode` (`RunMode::Cooperative` or `RunMode::Parallel`); returns the run's value and the
+/// shared stdout sink's i64 words, sorted (twin/original write order is scheduler-dependent).
+fn run_mode(mode: RunMode) -> (Vec<i64>, Vec<i64>) {
     let m = parse_module(&src()).expect("parse");
     verify_module(&m).expect("verify");
-    let mut host = Host::new();
-    let ih = host.grant_instantiator();
-    let sink = host.shared_stdout();
-    let out_h = host.grant_stream(StreamRole::Out);
-    let jh = grant_jit(&mut host, &m, 4); // 16 install slots, carried into C by the grant
-    let hb = host.grant_budget(-1, 64 << 20, -1);
-    // S and C are the program's child images (#2219) of its funcs 1 and 4.
-    let [sm, cm] =
-        [1, 4].map(|f| host.grant_module(&temen_ir::child_image_at(&m, f).expect("child image")));
-    let args = [ih, out_h, jh, hb, sm, cm].map(Value::I32);
-    let mut fuel = 40_000_000u64;
-    let r = if bytecode {
-        temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut host)
-            .expect("the fork module runs natively on the bytecode engine")
-            .expect("bytecode run")
-    } else {
-        run_with_host(&m, 0, &args, &mut fuel, &mut host).expect("oracle run")
+    let eng = compile_bytecode(&m).expect("compile bytecode");
+    let sm = compile_bytecode(&temen_ir::child_image_at(&m, 1).expect("server image"))
+        .expect("compile server");
+    let cm = compile_bytecode(&temen_ir::child_image_at(&m, 4).expect("caller image"))
+        .expect("compile caller");
+
+    let std_pb = StdPowerbox::new(Vec::new());
+    let cfg = RunConfig {
+        mode,
+        jit_table_log2: 4,
+        limits: Limits {
+            fuel: 40_000_000,
+            ..Limits::default()
+        },
+        caps: std_pb.clone(),
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            },
+            InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::Jit(JitGrantConfig::new(4)),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 64 << 20,
+                    ..Limits::default()
+                }),
+            },
+            InitialGrant {
+                name: "sm".into(),
+                kind: GrantKind::Module(sm),
+            },
+            InitialGrant {
+                name: "cm".into(),
+                kind: GrantKind::Module(cm),
+            },
+        ],
+        ..RunConfig::default()
     };
-    let bytes = sink.lock().unwrap_or_else(|e| e.into_inner()).to_vec();
+    let args: Vec<i64> = (0..6u32).map(|s| i64::from(handles::pack(s, 1))).collect();
+    let out = run(eng, 0, &args, cfg);
+    let vals = match out.exit {
+        ContextExit::Returned(v) => v,
+        other => panic!("{mode:?}: unexpected exit {other:?}"),
+    };
+    let bytes = std_pb.stdout();
     let mut words: Vec<i64> = bytes
         .chunks_exact(8)
         .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
         .collect();
     words.sort();
-    (r, words)
+    (vals, words)
 }
 
 #[test]
 fn a_domain_with_live_jit_state_forks_and_both_copies_keep_their_own_table() {
-    let (tw, tw_words) = run(false);
-    assert_eq!(
-        tw,
-        vec![Value::I64(100)],
-        "tree-walker: the original resumes with reply_orig — the fork was admitted"
-    );
-    // Both copies: the pre-fork install (slot 5) dispatches to the unit (42), and the post-fork
-    // install lands at slot 6 in EACH copy's own table.
-    assert_eq!(
-        tw_words,
-        vec![42_006, 42_006],
-        "tree-walker: original + twin both call.dyn the inherited slot and install into their own table"
-    );
-    let (bc, bc_words) = run(true);
-    assert_eq!(bc, tw, "bytecode engine agrees on the run value");
-    assert_eq!(
-        bc_words, tw_words,
-        "bytecode engine agrees on both copies' writes"
-    );
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let (vals, words) = run_mode(mode);
+        assert_eq!(
+            vals,
+            vec![100],
+            "{mode:?}: the original resumes with reply_orig — the fork was admitted"
+        );
+        // Both copies: the pre-fork install (slot 5) dispatches to the unit (42), and the post-fork
+        // install lands at slot 6 in EACH copy's own table.
+        assert_eq!(
+            words,
+            vec![42_006, 42_006],
+            "{mode:?}: original + twin both call.dyn the inherited slot and install into their own table"
+        );
+    }
 }

@@ -305,19 +305,33 @@ fn e_a_prechanged_cell_insta_wakes_the_parking_fiber_everywhere() {
     pin_all(&insta_wake(), 31_142);
 }
 
-/// Explorer coverage: `run_scheduled` keeps whole-vCPU parks for fiber waits (its documented
-/// subset — see the module doc), and the semantics-agnostic poll loop must still finish with
-/// the fiber's 42 on every seed, via the explorer's logical clock.
+/// Virtual-clock coverage: `CoopPump` drives the poll loop on its deterministic logical clock
+/// (advancing virtual time each cooperative slice without wall-clock sleep) and completes with
+/// the fiber's `2_042` across varied step budgets.
 #[test]
-fn f_the_explorer_finishes_the_poll_loop_on_its_logical_clock() {
+fn f_the_coop_pump_finishes_the_poll_loop_on_its_logical_clock() {
     let src = poll_loop();
     let m = temen_text::parse_module(&src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    for seed in 0..20 {
+    let eng = temen_runtime::compile_bytecode(&m).expect("compile bytecode");
+    for slice_ops in [16u64, 64, 256, 1024] {
+        let mut pump =
+            temen_runtime::CoopPump::new(eng.clone(), 0, &[], temen_runtime::RunConfig::default())
+                .expect("coop pump");
+        let exit = loop {
+            match pump.pump_for(slice_ops) {
+                temen_runtime::PumpStep::Done(out) => break out.exit,
+                temen_runtime::PumpStep::Paused => pump.pass_time(1_000_000),
+                temen_runtime::PumpStep::Idle {
+                    next_deadline_ns: Some(ns),
+                } => pump.pass_time(ns.max(1)),
+                _ => panic!("slice {slice_ops}: unexpected pump step"),
+            }
+        };
         assert_eq!(
-            temen_interp::run_scheduled(&m, 0, &[], 50_000_000, seed),
-            Ok(vec![temen_interp::Value::I64(2_042)]),
-            "explorer seed {seed}"
+            exit,
+            temen_kernel::ContextExit::Returned(vec![2_042]),
+            "slice {slice_ops}"
         );
     }
 }

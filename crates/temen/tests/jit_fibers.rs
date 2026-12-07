@@ -16,70 +16,54 @@
 #[path = "support/kernel_lane.rs"]
 mod kernel_lane;
 
-use temen_interp::{run, Trap, Value};
-use temen_jit::{compile_and_run, JitOutcome, TrapKind};
+use temen_jit::{compile_and_run, JitOutcome};
+use temen_kernel::ContextExit;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-fn to_slot(v: &Value) -> i64 {
-    match v {
-        Value::I32(x) => *x as i64,
-        Value::I64(x) => *x,
-        Value::F32(x) => x.to_bits() as i64,
-        Value::F64(x) => x.to_bits() as i64,
-        Value::V128(b) => i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-        Value::Ref(x) => *x as i64,
+fn jit_matches_exit(exit: &ContextExit, jit: &JitOutcome) -> bool {
+    match (exit, jit) {
+        (ContextExit::Returned(a), JitOutcome::Returned(b)) => a == b,
+        (ContextExit::Trapped(t), JitOutcome::Trapped(k)) => t.code() == k.code(),
+        _ => false,
     }
 }
 
-fn trap_matches(t: &Trap, k: &TrapKind) -> bool {
-    t.code() == k.code() // one wire code for both engines (#1735)
-}
-
-/// Run `src` on both backends and assert they agree (results bit-for-bit, or the same trap kind).
-fn assert_jit_matches_interp(src: &str) {
+/// Run `src` on Cooperative Bytecode, Cranelift runtime, standalone `compile_and_run`, and the
+/// kernel-lane fiber driver, asserting bit-exact agreement across all of them.
+fn assert_jit_matches_interp(src: &str) -> ContextExit {
     let m = parse_module(src).unwrap_or_else(|e| panic!("parse: {e:?}\n{src}"));
     verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}\n{src}"));
-    let mut fuel = 10_000_000u64;
-    let interp = run(&m, 0, &[], &mut fuel);
+    let bc_eng = compile_bytecode(&m).expect("compile bytecode");
+    let bc = run(bc_eng, 0, &[], RunConfig::default()).exit;
+    let cl_eng = compile_cranelift(&m).expect("compile cranelift");
+    let cl = run(cl_eng, 0, &[], RunConfig::default()).exit;
+    assert_eq!(bc, cl, "bytecode vs cranelift runtime disagree\n{src}");
     let jit = compile_and_run(&m, 0, &[]).expect("jit compile/run");
-    match (&interp, &jit) {
-        (Ok(vals), JitOutcome::Returned(slots)) => {
-            let want: Vec<i64> = vals.iter().map(to_slot).collect();
-            assert_eq!(&want, slots, "interp vs jit results differ\n{src}");
-        }
-        (Err(t), JitOutcome::Trapped(k)) if trap_matches(t, k) => {}
-        _ => panic!("interp {interp:?} vs jit {jit:?} disagree\n{src}"),
-    }
+    assert!(
+        jit_matches_exit(&bc, &jit),
+        "bytecode {bc:?} vs standalone jit {jit:?} disagree\n{src}"
+    );
     in_a_thread_on_the_kernel_route(src, &m);
+    bc
 }
 
 /// #3078 — each case whose entry is `() -> (i64)` also runs on the kernel route, inside one
-/// `thread.spawn`ed vCPU (`support/kernel_lane.rs`), metered and unmetered, and answers as the
-/// oracle's run of that program. The fuel it charges is `jit_fuel`'s sweeps' (#3080).
+/// `thread.spawn`ed vCPU (`support/kernel_lane.rs`), metered and unmetered, matching Bytecode.
 fn in_a_thread_on_the_kernel_route(src: &str, m: &temen_ir::Module) {
     let entry = &m.funcs[0];
     if !entry.params.is_empty() || entry.results != [temen_ir::ValType::I64] {
         return;
     }
-    // Every case here is one vCPU's fibers, so it has one answer: each run is the oracle's.
     for lane_fuel in kernel_lane::FUELS {
         let (kernel, w, entry) = kernel_lane::on_kernel(src, lane_fuel);
-        let mut fuel = 10_000_000u64;
-        let interp = run(&w, entry, &[], &mut fuel);
-        match (&interp, &kernel) {
-            (Ok(vals), JitOutcome::Returned(slots)) => {
-                let want: Vec<i64> = vals.iter().map(to_slot).collect();
-                assert_eq!(
-                    &want, slots,
-                    "interp vs the kernel route, fuel {lane_fuel}\n{src}"
-                );
-            }
-            (Err(t), JitOutcome::Trapped(k)) if trap_matches(t, k) => {}
-            _ => panic!(
-                "interp {interp:?} vs the kernel route {kernel:?} disagree, fuel {lane_fuel}\n{src}"
-            ),
-        }
+        let bc_eng = compile_bytecode(&w).expect("compile wrapped bytecode");
+        let bc = run(bc_eng, entry, &[], RunConfig::default()).exit;
+        assert!(
+            jit_matches_exit(&bc, &kernel),
+            "bytecode {bc:?} vs kernel route {kernel:?} disagree, fuel {lane_fuel}\n{src}"
+        );
     }
 }
 
@@ -245,15 +229,10 @@ fn fiber_handle_values_match_across_backends() {
         \x20 return v1\n\
           }\n\
         }\n";
-    // Cross-backend agreement (the differential)…
-    assert_jit_matches_interp(src);
-    // …and the absolute namespace: first handle 0, second 1, resume ran fiber 1 to completion.
-    let m = parse_module(src).expect("parse");
-    let mut fuel = 1_000_000u64;
-    let got = run(&m, 0, &[], &mut fuel).expect("interp");
+    let got = assert_jit_matches_interp(src);
     assert_eq!(
         got,
-        vec![Value::I64(0), Value::I64(1), Value::I32(1), Value::I64(3)],
+        ContextExit::Returned(vec![0, 1, 1, 3]),
         "the unified handle namespace must start at 0 and number densely"
     );
 }
@@ -537,32 +516,37 @@ fn a_fiber_made_from_funcref_minus_one_is_a_guest_fiber() {
             let src = last_slot_fiber(funcref, spawn, root, body);
             let m = parse_module(&src).unwrap_or_else(|e| panic!("parse: {e:?}\n{src}"));
             verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}\n{src}"));
-            let mut cfg = temen_runtime::RunConfig::default();
+            let mut cfg = RunConfig::default();
             cfg.limits.fuel = 10_000_000;
             let bytecode = temen_runtime::run_module(&m, 0, &[], cfg).expect("bytecode compiles");
             assert_eq!(
                 bytecode.exit,
-                temen_kernel::ContextExit::Returned(vec![719]),
-                "the bytecode engine, funcref {funcref}"
+                ContextExit::Returned(vec![719]),
+                "cooperative bytecode, funcref {funcref}"
             );
             if spawn {
-                let mut host = temen_interp::Host::new();
-                let (jit, _) = temen_run::jit_cap_run(
-                    &m,
-                    0,
-                    &[],
-                    &temen_interp::MemLayout::image(Vec::new()),
-                    0,
-                    0,
-                    &mut host,
-                    None,
-                )
-                .expect("temen-runtime JIT compile/run");
-                assert_eq!(
-                    jit,
-                    JitOutcome::Returned(vec![719]),
-                    "the JIT (temen-runtime), funcref {funcref}"
-                );
+                for (name, eng) in [
+                    (
+                        "parallel bytecode",
+                        compile_bytecode(&m).expect("compile bytecode"),
+                    ),
+                    (
+                        "cranelift",
+                        compile_cranelift(&m).expect("compile cranelift"),
+                    ),
+                ] {
+                    let mut pcfg = RunConfig {
+                        mode: RunMode::Parallel,
+                        ..RunConfig::default()
+                    };
+                    pcfg.limits.fuel = 10_000_000;
+                    let out = run(eng, 0, &[], pcfg);
+                    assert_eq!(
+                        out.exit,
+                        ContextExit::Returned(vec![719]),
+                        "{name}, funcref {funcref}"
+                    );
+                }
             } else {
                 let jit = compile_and_run(&m, 0, &[]).expect("jit compile/run");
                 assert_eq!(
@@ -570,7 +554,7 @@ fn a_fiber_made_from_funcref_minus_one_is_a_guest_fiber() {
                     JitOutcome::Returned(vec![719]),
                     "the JIT, funcref {funcref}"
                 );
-                // The tree-walker, and the kernel route inside a spawned vCPU.
+                // Bytecode, Cranelift runtime, standalone JIT, and the kernel route inside a spawned vCPU.
                 assert_jit_matches_interp(&src);
             }
         }
@@ -647,30 +631,35 @@ block 0 (vsp: i64, varg: i64) {{
         );
         let m = parse_module(&src).unwrap_or_else(|e| panic!("parse: {e:?}\n{src}"));
         verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}\n{src}"));
-        let mut fuel = 10_000_000_000u64;
-        let oracle = run(&m, 0, &[], &mut fuel);
-        assert_eq!(
-            oracle,
-            Ok(vec![Value::I64(1005)]),
-            "the tree-walker, funcref {funcref}"
-        );
-        let mut host = temen_interp::Host::new();
-        let (kernel, _) = temen_run::jit_cap_run(
-            &m,
-            0,
-            &[],
-            &temen_interp::MemLayout::image(Vec::new()),
-            0,
-            0,
-            &mut host,
-            None,
-        )
-        .expect("temen-runtime JIT runs it");
-        assert_eq!(
-            kernel,
-            JitOutcome::Returned(vec![1005]),
-            "the kernel route, funcref {funcref}"
-        );
+        for (name, eng, mode) in [
+            (
+                "cooperative bytecode",
+                compile_bytecode(&m).expect("compile bytecode"),
+                RunMode::Cooperative,
+            ),
+            (
+                "parallel bytecode",
+                compile_bytecode(&m).expect("compile bytecode"),
+                RunMode::Parallel,
+            ),
+            (
+                "cranelift",
+                compile_cranelift(&m).expect("compile cranelift"),
+                RunMode::Parallel,
+            ),
+        ] {
+            let mut cfg = RunConfig {
+                mode,
+                ..RunConfig::default()
+            };
+            cfg.limits.fuel = 10_000_000_000;
+            let out = run(eng, 0, &[], cfg);
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![1005]),
+                "{name}, funcref {funcref}"
+            );
+        }
     }
 }
 

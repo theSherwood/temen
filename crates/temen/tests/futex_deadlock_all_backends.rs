@@ -41,62 +41,49 @@ use temen_jit::JitOutcome;
 #[path = "support/kernel_lane.rs"]
 mod kernel_lane;
 
-use temen_run::{instantiate, Backend, RunConfig};
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 
-/// Where a case runs: each backend through the embedder's entry (`Instance::run`), plus direct
-/// `temen_run::jit_cap_run`.
 #[derive(Clone, Copy, Debug)]
 enum Lane {
-    Engine(Backend),
-    JitCapRun,
+    CoopBytecode,
+    ParallelBytecode,
+    Cranelift,
 }
 
-/// Every backend this contract binds. Named once so a future engine is added here, not forgotten.
-const ALL: [Lane; 3] = [
-    Lane::Engine(Backend::Bytecode),
-    Lane::Engine(Backend::Jit),
-    Lane::JitCapRun,
-];
+fn lanes() -> Vec<Lane> {
+    let mut out = vec![Lane::CoopBytecode, Lane::ParallelBytecode];
+    if temen_jit::fiber_supported() {
+        out.push(Lane::Cranelift);
+    }
+    out
+}
 
-/// Run `src` on `lane`, returning `Ok(description)` if it produced an ordinary result and
-/// `Err(description)` if it ended abnormally, plus how long it took.
-fn run_on(
-    src: &str,
-    lane: Lane,
-    _declined: Option<&'static str>,
-) -> Option<(Result<String, String>, Duration)> {
+/// Run `src` on `lane`, returning its `ContextExit` and how long it took.
+fn run_on(src: &str, lane: Lane) -> (ContextExit, Duration) {
     let module = temen_text::parse_module(src).expect("parse");
     temen_verify::verify_module(&module).expect("verify");
+    let (eng, mode) = match lane {
+        Lane::CoopBytecode => (
+            compile_bytecode(&module).expect("compile bytecode"),
+            RunMode::Cooperative,
+        ),
+        Lane::ParallelBytecode => (
+            compile_bytecode(&module).expect("compile bytecode"),
+            RunMode::Parallel,
+        ),
+        Lane::Cranelift => (
+            compile_cranelift(&module).expect("compile cranelift"),
+            RunMode::Parallel,
+        ),
+    };
+    let cfg = RunConfig {
+        mode,
+        ..RunConfig::default()
+    };
     let t0 = Instant::now();
-    let jit = |o: JitOutcome| match o {
-        JitOutcome::Returned(v) => Ok(v.iter().map(|x| format!("I64({x})")).collect()),
-        o => Err(format!("{o:?}")),
-    };
-    let r = match lane {
-        Lane::Engine(backend) => {
-            let instance = instantiate(module).expect("instantiate");
-            match instance.run(backend, &RunConfig::default()) {
-                Ok(run) => Ok(format!("{:?}", run.outcome)),
-                Err(e) => Err(e),
-            }
-        }
-        Lane::JitCapRun => {
-            let mut host = temen_interp::Host::new();
-            let (jo, _) = temen_run::jit_cap_run(
-                &module,
-                0,
-                &[],
-                &temen_interp::MemLayout::image(Vec::new()),
-                0,
-                0,
-                &mut host,
-                None,
-            )
-            .expect("jit");
-            jit(jo)
-        }
-    };
-    Some((r, t0.elapsed()))
+    let exit = run(eng, 0, &[], cfg).exit;
+    (exit, t0.elapsed())
 }
 
 /// The deadlock verdict must come from the predicate, not from a 10 s `MAX_WAIT` backstop —
@@ -105,24 +92,17 @@ fn run_on(
 const PROMPT: Duration = Duration::from_secs(4);
 
 /// Assert every backend ends `src` abnormally — a `ThreadFault` — and promptly.
-fn pin_all_fault(src: &str, what: &str, declined: Option<&'static str>) {
-    for backend in ALL {
-        let Some((r, dt)) = run_on(src, backend, declined) else {
-            continue;
-        };
-        let e = match r {
-            Ok(out) => panic!(
-                "{backend:?}: {what} must not come back as an ordinary result, got {out} in {dt:?}"
-            ),
-            Err(e) => e,
-        };
-        assert!(
-            e.contains("ThreadFault"),
-            "{backend:?}: {what} must fault, got {e:?} in {dt:?}"
+fn pin_all_fault(src: &str, what: &str) {
+    for lane in lanes() {
+        let (exit, dt) = run_on(src, lane);
+        assert_eq!(
+            exit,
+            ContextExit::Trapped(Trap::ThreadFault),
+            "{lane:?}: {what} must fault ThreadFault in {dt:?}"
         );
         assert!(
             dt < PROMPT,
-            "{backend:?}: {what} must be decided by the deadlock predicate, not waited out \
+            "{lane:?}: {what} must be decided by the deadlock predicate, not waited out \
              on the 10 s MAX_WAIT backstop: took {dt:?}"
         );
     }
@@ -146,11 +126,7 @@ block 0 () {
 
 #[test]
 fn a_lone_infinite_wait_faults_on_every_backend() {
-    pin_all_fault(
-        LONE_INFINITE_WAIT,
-        "a lone unsatisfiable infinite wait",
-        None,
-    );
+    pin_all_fault(LONE_INFINITE_WAIT, "a lone unsatisfiable infinite wait");
 }
 
 /// **Shape 2 — the fiber case**, which #1638 calls out separately because it reaches a
@@ -202,7 +178,6 @@ fn an_infinite_wait_inside_a_fiber_faults_on_every_backend() {
     pin_all_fault(
         FIBER_INFINITE_WAIT,
         "an unsatisfiable infinite wait inside a fiber",
-        Some("fiber only"),
     );
     // #3078 slice 3 — and inside one spawned vCPU, which the kernel route admits: its verdict is
     // the rules' (`Stalled`), promptly.
@@ -241,28 +216,21 @@ block 0 () {
 
 #[test]
 fn a_finite_wait_with_no_notifier_still_times_out_on_every_backend() {
-    for backend in ALL {
-        let (r, dt) = run_on(LONE_TIMED_WAIT, backend, None).expect("in the kernel's scope");
-        let out = r.unwrap_or_else(|e| {
-            panic!("{backend:?}: a finite wait is a timeout, not a deadlock: {e} in {dt:?}")
-        });
-        assert!(
-            out.contains("I64(2)"),
-            "{backend:?}: expected WAIT_TIMED_OUT(2), got {out} in {dt:?}"
-        );
-    }
+    pin_all_completes(
+        LONE_TIMED_WAIT,
+        2,
+        "a finite wait is a timeout, not a deadlock",
+    );
 }
 
-/// Assert every backend runs `src` to an ordinary result containing `want`.
-fn pin_all_completes(src: &str, want: &str, what: &str, declined: Option<&'static str>) {
-    for backend in ALL {
-        let Some((r, dt)) = run_on(src, backend, declined) else {
-            continue;
-        };
-        let out = r.unwrap_or_else(|e| panic!("{backend:?}: {what} must complete: {e} in {dt:?}"));
-        assert!(
-            out.contains(want),
-            "{backend:?}: {what}: expected {want}, got {out} in {dt:?}"
+/// Assert every backend runs `src` to `Returned([want])`.
+fn pin_all_completes(src: &str, want: i64, what: &str) {
+    for lane in lanes() {
+        let (exit, dt) = run_on(src, lane);
+        assert_eq!(
+            exit,
+            ContextExit::Returned(vec![want]),
+            "{lane:?}: {what} in {dt:?}"
         );
     }
 }
@@ -325,12 +293,7 @@ block 0 (vsp: i64, varg: i64) {
 
 #[test]
 fn a_joiner_whose_child_finished_is_not_counted_blocked() {
-    pin_all_completes(
-        JOIN_THEN_NOTIFY,
-        "I64(300)",
-        "join, then notify a waiting sibling",
-        None,
-    );
+    pin_all_completes(JOIN_THEN_NOTIFY, 300, "join, then notify a waiting sibling");
 }
 
 /// **A vCPU driving a fiber whose wait was just claimed is not blocked.** V drives, with
@@ -420,9 +383,7 @@ block 0 (vsp: i64, varg: i64) {
 fn a_vcpu_driving_a_just_notified_fiber_is_not_counted_blocked() {
     pin_all_completes(
         NOTIFY_A_BLOCK_DRIVEN_FIBER_THEN_WAIT,
-        "I64(300)",
+        300,
         "notify a block-driven fiber, then wait for its reply",
-        // #3078 slice 3 — a native fiber's wait is the kernel's: admitted.
-        None,
     );
 }
