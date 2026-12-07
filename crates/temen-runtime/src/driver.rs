@@ -4905,13 +4905,33 @@ fn step_carrier_once(
                 if task.kind == ContextKind::GuestFiber {
                     if let Some(active) = task.fiber_stack.pop() {
                         if crate::durable::is_window_unwinding(world) {
-                            task.ctx = active.resumer_ctx;
-                            task.kind = active.resumer_kind;
-                            task.durable_slot = active.resumer_durable_slot;
-                            task.exec = active.resumer_exec;
-                            task.exec
-                                .deliver_fiber_resume(temen_ir::durable_abi::FIBER_FROZEN, 0);
-                            continue;
+                            if let (Some(sh), Some(dslot), Some(mem)) = (
+                                world.domain.shadow_arena(),
+                                task.durable_slot,
+                                world.guest_mem_arc(),
+                            ) {
+                                let sp = crate::durable::read_shadow_sp(
+                                    mem.as_ref(),
+                                    sh,
+                                    dslot as usize,
+                                );
+                                if !temen_ir::thaw::extent_fits(sh, dslot as usize, sp) {
+                                    let exit = ContextExit::Trapped(Trap::Unreachable);
+                                    world.ctl.end(exit.clone());
+                                    return CarrierPause::Finished(exit);
+                                }
+                                if sp != sh.frame_base(dslot as usize) {
+                                    task.ctx = active.resumer_ctx;
+                                    task.kind = active.resumer_kind;
+                                    task.durable_slot = active.resumer_durable_slot;
+                                    task.exec = active.resumer_exec;
+                                    task.exec.deliver_fiber_resume(
+                                        temen_ir::durable_abi::FIBER_FROZEN,
+                                        0,
+                                    );
+                                    continue;
+                                }
+                            }
                         }
                         world
                             .fibers
@@ -4959,16 +4979,36 @@ fn step_carrier_once(
                             return CarrierPause::Finished(exit);
                         }
                         if crate::durable::is_window_unwinding(world) {
-                            // Fiber unwound cleanly into its durable shadow slot for a freeze snapshot:
-                            // keep the fiber alive in `world.fibers`, restore resumer, and deliver
-                            // `FIBER_FROZEN` so the resumer unwinds too!
-                            task.ctx = active.resumer_ctx;
-                            task.kind = active.resumer_kind;
-                            task.durable_slot = active.resumer_durable_slot;
-                            task.exec = active.resumer_exec;
-                            task.exec
-                                .deliver_fiber_resume(temen_ir::durable_abi::FIBER_FROZEN, 0);
-                            continue;
+                            if let (Some(sh), Some(dslot), Some(mem)) = (
+                                world.domain.shadow_arena(),
+                                task.durable_slot,
+                                world.guest_mem_arc(),
+                            ) {
+                                let sp = crate::durable::read_shadow_sp(
+                                    mem.as_ref(),
+                                    sh,
+                                    dslot as usize,
+                                );
+                                if !temen_ir::thaw::extent_fits(sh, dslot as usize, sp) {
+                                    let exit = ContextExit::Trapped(Trap::Unreachable);
+                                    world.ctl.end(exit.clone());
+                                    return CarrierPause::Finished(exit);
+                                }
+                                if sp != sh.frame_base(dslot as usize) {
+                                    // Fiber unwound cleanly into its durable shadow slot for a freeze snapshot:
+                                    // keep the fiber alive in `world.fibers`, restore resumer, and deliver
+                                    // `FIBER_FROZEN` so the resumer unwinds too!
+                                    task.ctx = active.resumer_ctx;
+                                    task.kind = active.resumer_kind;
+                                    task.durable_slot = active.resumer_durable_slot;
+                                    task.exec = active.resumer_exec;
+                                    task.exec.deliver_fiber_resume(
+                                        temen_ir::durable_abi::FIBER_FROZEN,
+                                        0,
+                                    );
+                                    continue;
+                                }
+                            }
                         }
                         let ret_val = match exit {
                             ContextExit::Returned(ref v) => v.first().copied().unwrap_or(0),
@@ -5380,11 +5420,6 @@ fn step_carrier_once(
             }
 
             Step::FiberResume { handle, val, block } => {
-                if crate::durable::is_window_unwinding(world) {
-                    task.exec
-                        .deliver_fiber_resume(temen_ir::durable_abi::FIBER_FROZEN, 0);
-                    continue;
-                }
                 world.expire_fiber_if_timed_out(handle);
                 match world.domain.claim_fiber_resume(handle, carrier_id) {
                     FiberResumeClaim::Claimed { ctx, wake } => {
@@ -5418,6 +5453,15 @@ fn step_carrier_once(
                                         return CarrierPause::Finished(exit);
                                     }
                                 }
+                            } else if matches!(reason, WakeReason::Freeze) {
+                                if world.trigger_window_freeze() {
+                                    world.mark_reissue(fiber_slot);
+                                    fiber_exec.deliver_results(&[0]);
+                                } else {
+                                    let exit = ContextExit::Trapped(Trap::OutOfFuel);
+                                    world.ctl.end(exit.clone());
+                                    return CarrierPause::Finished(exit);
+                                }
                             } else if matches!(reason, WakeReason::Revoked)
                                 && world.domain.poll_flags().contains(PollFlags::ENDED)
                             {
@@ -5445,6 +5489,11 @@ fn step_carrier_once(
                         task.durable_slot = fiber_slot;
                     }
                     FiberResumeClaim::StillParked => {
+                        if crate::durable::is_window_unwinding(world) {
+                            task.exec
+                                .deliver_fiber_resume(temen_ir::durable_abi::FIBER_FROZEN, 0);
+                            continue;
+                        }
                         if block {
                             if let Some((key, slot, deadline, _)) = world.fiber_park_slot(handle) {
                                 task.exec.rewind_for_reexec();
