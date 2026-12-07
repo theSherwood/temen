@@ -24,8 +24,10 @@
 
 #![cfg(target_os = "linux")]
 
-use temen_interp::{
-    run_with_host, ForkedProc, Host, HostProcFork, HostProcGrant, ProcHandler, Value,
+use temen_ir::{cap_id, handles};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
 };
 
 // A child-entry `main(argc, argv)` mini-nifler: resolve `"fs"`, open `argv[1]` (O_READ), read up to 256
@@ -138,61 +140,87 @@ fn on_ramp_child_reads_argv_paths_and_copies_a_file_over_a_regranted_memfs() {
     // A cross-domain shared memfs seeded with the input the child will read as `/in.nim` (key `in.nim`,
     // after the guest strips the leading `/`). The parent's `MemFsHandle` observes the same store.
     let input = b"proc main() = echo 42".to_vec();
-    let (factory, handle) =
-        temen_run::fs::mem_fs_shared_factory(vec![("in.nim".to_string(), input.clone())], vec![]);
-    let factory = std::sync::Arc::new(factory);
-
-    let mut host = Host::new();
-    let (init, init_state) = (*factory)();
-    let fork: HostProcFork = {
-        let factory = std::sync::Arc::clone(&factory);
-        std::sync::Arc::new(move |_pid| {
-            let (h, s) = (*factory)();
-            Some(ForkedProc::shared(ProcHandler::Sync(h), s))
-        })
-    };
-    let fs_h = host
-        .grant_host_proc(HostProcGrant::new(ProcHandler::Sync(init), init_state).forkable(fork));
-    let (inst, modh, budget) = temen_run::grant_conductor(&mut host, &child);
-
-    let mut fuel = 200_000_000u64;
-    let r = run_with_host(
-        &parent,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(modh),
-            Value::I32(budget),
-            Value::I32(fs_h),
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("parent run");
-
-    // The child returned the byte count it copied (== the input length), joined back.
     let n = input.len() as i64;
-    let got = match r.as_slice() {
-        [Value::I64(0), Value::I64(m)] => *m,
-        other => panic!("the child did not return: {other:?}"),
-    };
-    assert_eq!(
-        got, n,
-        "child parsed argv, opened argv[1], and copied {n} bytes to argv[2]; status joined back"
-    );
+    for cranelift in [false, true] {
+        let handle =
+            temen_run::fs::MemFsHandle::seeded(&[("in.nim".to_string(), input.clone())], &[]);
+        let (parent_eng, child_eng) = if cranelift {
+            (
+                compile_cranelift(&parent).expect("compile parent"),
+                compile_cranelift(&child).expect("compile child"),
+            )
+        } else {
+            (
+                compile_bytecode(&parent).expect("compile parent"),
+                compile_bytecode(&child).expect("compile child"),
+            )
+        };
+        let cfg = RunConfig {
+            mode: if cranelift {
+                RunMode::Parallel
+            } else {
+                RunMode::Cooperative
+            },
+            caps: handle.cap_handler(),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "instantiator".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(child_eng),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::BudgetLimits(Limits {
+                        mem: 1 << 24,
+                        fuel: u64::MAX,
+                        tasks: u64::MAX,
+                        lanes: u32::MAX,
+                    }),
+                },
+                InitialGrant {
+                    name: "fs".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::HOST_PROC,
+                        inner_handle: 0,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let args = [
+            handles::pack(0, 1) as i32 as i64,
+            handles::pack(1, 1) as i32 as i64,
+            handles::pack(2, 1) as i32 as i64,
+            handles::pack(3, 1) as i32 as i64,
+        ];
+        let out = run(parent_eng, 0, &args, cfg);
 
-    // Read `out.nif` back out of the shared store — the parent half of the `nifler p <in> <out>`
-    // hand-off, with the emitted bytes now present.
-    let (files, _dirs) = handle.seed();
-    let emitted = files
-        .into_iter()
-        .find(|(name, _)| name == "out.nif")
-        .map(|(_, bytes)| bytes)
-        .expect("child wrote `out.nif` into the re-granted shared memfs");
-    assert_eq!(
-        emitted, input,
-        "the on-ramp child read the parent-seeded `/in.nim` named by argv[1] and wrote it to the \
-         `/out.nif` named by argv[2] through the re-granted memfs — the full `nifler p <in> <out>` \
-         shape, argv and all"
-    );
+        // The child returned the byte count it copied (== the input length), joined back.
+        let got = match out.exit {
+            ContextExit::Returned(ref v) if v.len() == 2 && v[0] == 0 => v[1],
+            other => panic!("the child did not return (cranelift={cranelift}): {other:?}"),
+        };
+        assert_eq!(
+            got, n,
+            "child parsed argv, opened argv[1], and copied {n} bytes to argv[2]; status joined back"
+        );
+
+        // Read `out.nif` back out of the shared store — the parent half of the `nifler p <in> <out>`
+        // hand-off, with the emitted bytes now present.
+        let (files, _dirs) = handle.seed();
+        let emitted = files
+            .into_iter()
+            .find(|(name, _)| name == "out.nif")
+            .map(|(_, bytes)| bytes)
+            .expect("child wrote `out.nif` into the re-granted shared memfs");
+        assert_eq!(
+            emitted, input,
+            "the on-ramp child read the parent-seeded `/in.nim` named by argv[1] and wrote it to the \
+             `/out.nif` named by argv[2] through the re-granted memfs — the full `nifler p <in> <out>` \
+             shape, argv and all"
+        );
+    }
 }

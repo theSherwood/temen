@@ -1,6 +1,6 @@
 //! #1730 — a detached child's `readonly` data segments are read-only in its own window on
-//! Cranelift, as on the oracle and as in a root on either engine. A detached child is root-shaped, so
-//! a write to its const data is a `MemoryFault`, not a successful store.
+//! Bytecode and Cranelift, just like in a root on either engine. A detached child is root-shaped,
+//! so a write to its const data is a `MemoryFault`, not a successful store.
 #![cfg(any(
     all(unix, target_arch = "x86_64"),
     all(unix, target_arch = "aarch64"),
@@ -10,13 +10,13 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Trap, Value};
-use temen_ir::{Module, SpawnRec};
-use temen_jit::{JitError, JitOutcome};
+use temen_ir::{handles, Module, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
-
-const PARENT_LOG2: u8 = 18;
 
 /// The parent (256 KiB, args `(instantiator, child module, budget)`): spawn the child detached through
 /// the spawn record at 17408 ([`parent`] lays it: a 64 KiB window), join it, and return
@@ -74,48 +74,44 @@ fn parent() -> Module {
     parse(&format!("{PARENT}{}", rec::segment(17408, &spawn)))
 }
 
-/// The parent's powerbox: `(instantiator, child module, budget)`.
-fn powerbox(child: &Module) -> (Host, [i32; 3]) {
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let modh = host.grant_module(child);
-    let budget = host.grant_budget(-1, 1 << 20, -1);
-    (host, [inst, modh, budget])
-}
-
-fn oracle(child: &Module) -> Result<i64, Trap> {
-    let parent = parent();
-    let (mut host, h) = powerbox(child);
-    let init = vec![0u8; 1 << PARENT_LOG2];
-    let mut fuel = 50_000_000u64;
-    let args = h.map(Value::I32);
-    let r = run_capture_reserved_with_host(&parent, 0, &args, &mut fuel, &init, 0, &mut host).0;
-    r.map(|v| match v[..] {
-        [Value::I64(n)] => n,
-        ref other => panic!("unexpected result {other:?}"),
-    })
-}
-
-/// `None` on a target without the child executor.
-fn cranelift(child: &Module) -> Option<JitOutcome> {
-    let parent = parent();
-    let (mut host, h) = powerbox(child);
-    let args = h.map(i64::from);
-    let init = vec![0u8; 1 << PARENT_LOG2];
-    match temen_run::jit_cap_run(
-        &parent,
-        0,
-        &args,
-        &MemLayout::image(init.to_vec()),
-        PARENT_LOG2,
-        0,
-        &mut host,
-        None,
-    ) {
-        Ok((o, _)) => Some(o),
-        Err(JitError::Unsupported(_)) => None,
-        Err(e) => panic!("JIT run failed: {e:?}"),
-    }
+fn run_on(child_mod: &Module, cranelift: bool, mode: RunMode) -> ContextExit {
+    let parent_mod = parent();
+    let (p_eng, c_eng) = if cranelift {
+        (
+            compile_cranelift(&parent_mod).expect("compile parent cranelift"),
+            compile_cranelift(child_mod).expect("compile child cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(&parent_mod).expect("compile parent bytecode"),
+            compile_bytecode(child_mod).expect("compile child bytecode"),
+        )
+    };
+    let inst = handles::pack(0, 1) as i32 as i64;
+    let modh = handles::pack(1, 1) as i32 as i64;
+    let bud = handles::pack(2, 1) as i32 as i64;
+    let cfg = RunConfig {
+        mode,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(c_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    run(p_eng, 0, &[inst, modh, bud], cfg).exit
 }
 
 /// `"abcd"` and `"wxyz"` as the little-endian i32 a load reads.
@@ -127,9 +123,18 @@ const WXYZ: i64 = 0x7a79_7877;
 fn a_detached_child_reads_its_data_segments() {
     for (at, want) in [(16384, ABCD), (32768, WXYZ)] {
         let c = parse(&child("", at));
-        assert_eq!(oracle(&c), Ok(want), "oracle reads {at}");
-        if let Some(o) = cranelift(&c) {
-            assert_eq!(o, JitOutcome::Returned(vec![want]), "Cranelift reads {at}");
+        let expected = ContextExit::Returned(vec![want]);
+        assert_eq!(
+            run_on(&c, false, RunMode::Cooperative),
+            expected,
+            "bytecode reads {at}"
+        );
+        if temen_jit::fiber_supported() {
+            assert_eq!(
+                run_on(&c, true, RunMode::Parallel),
+                expected,
+                "Cranelift reads {at}"
+            );
         }
     }
 }
@@ -141,9 +146,10 @@ fn a_detached_child_writes_its_writable_segment() {
         "  va = i64.const 32768\n  vz = i32.const 7\n  i32.store va vz\n",
         32768,
     ));
-    assert_eq!(oracle(&c), Ok(7));
-    if let Some(o) = cranelift(&c) {
-        assert_eq!(o, JitOutcome::Returned(vec![7]));
+    let expected = ContextExit::Returned(vec![7]);
+    assert_eq!(run_on(&c, false, RunMode::Cooperative), expected);
+    if temen_jit::fiber_supported() {
+        assert_eq!(run_on(&c, true, RunMode::Parallel), expected);
     }
 }
 
@@ -155,8 +161,13 @@ fn a_detached_childs_store_to_its_readonly_segment_faults() {
         16384,
     ));
     let faulted = temen_ir::trap_code::MEMORY_FAULT * 1000;
-    assert_eq!(oracle(&c), Ok(faulted), "oracle");
-    if let Some(o) = cranelift(&c) {
-        assert_eq!(o, JitOutcome::Returned(vec![faulted]), "Cranelift");
+    let expected = ContextExit::Returned(vec![faulted]);
+    assert_eq!(
+        run_on(&c, false, RunMode::Cooperative),
+        expected,
+        "bytecode"
+    );
+    if temen_jit::fiber_supported() {
+        assert_eq!(run_on(&c, true, RunMode::Parallel), expected, "Cranelift");
     }
 }

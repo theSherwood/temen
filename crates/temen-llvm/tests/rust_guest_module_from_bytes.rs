@@ -20,10 +20,12 @@
 #![cfg(target_os = "linux")]
 
 use std::sync::{Arc, Mutex};
-use temen_interp::{
-    run_capture_reserved_with_host, ForkedProc, Host, HostProc, HostProcGrant, ProcHandler, Value,
+use temen_ir::cap_id;
+use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, CapHandler, GrantKind, InitialGrant, RunConfig,
+    RunMode,
 };
-use temen_jit::JitOutcome;
 
 // The child (identical to `rust_guest_op13`'s): its `Instantiator` arrives as `v0` (unused). It seeds
 // the name `"fs"` (`0x7366` little-endian) into its own window, resolves it, and calls the granted
@@ -113,34 +115,30 @@ pub extern "C" fn run() -> i64 {{
     )
 }
 
-/// The granted `"fs"` shape: a forkable host-proc counter (the re-grantable form a shared memfs takes),
-/// one shared `Arc` so a call from inside the confined child is observable here.
-fn grant_fs(host: &mut Host, counter: &Arc<Mutex<i64>>) -> i32 {
-    let c1 = Arc::clone(counter);
-    let handler: HostProc = Box::new(move |_op, _args, out, _mem, _| {
-        let mut c = c1.lock().unwrap();
+/// The granted `"fs"` shape: a re-grantable counter capability so a call from inside the confined
+/// child is observable here.
+struct CounterCap {
+    counter: Arc<Mutex<i64>>,
+}
+
+impl CapHandler for CounterCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        type_id: u32,
+        _op: u32,
+        _args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        if type_id != cap_id::HOST_PROC {
+            return CapOutcome::Ready(vec![temen_ir::errno::ENOSYS]);
+        }
+        let mut c = self.counter.lock().unwrap();
         *c += 1;
-        temen_interp::put_results(out, &[*c])
-    });
-    let c2 = Arc::clone(counter);
-    let fork = Arc::new(move |_pid: u64| {
-        let c = Arc::clone(&c2);
-        Some(ForkedProc::shared(
-            ProcHandler::Sync(Box::new(move |_op, _args, out, _mem, _| {
-                let mut c = c.lock().unwrap();
-                *c += 1;
-                temen_interp::put_results(out, &[*c])
-            })),
-            temen_interp::CapState::Stateless,
-        ))
-    });
-    host.grant_host_proc(
-        HostProcGrant::new(
-            ProcHandler::Sync(handler),
-            temen_interp::CapState::Stateless,
-        )
-        .forkable(fork),
-    )
+        CapOutcome::Ready(vec![*c])
+    }
 }
 
 /// `rustc --emit=llvm-ir` the guest to a textual `.ll` (single-crate `no_std`). False if `rustc` is
@@ -169,58 +167,59 @@ fn parse_child() -> temen_ir::Module {
     m
 }
 
-/// A host granting `inst` (Instantiator), `loader` (ModuleLoader — the run-in-guest cap), `budget`, and `fs` by
-/// name over a fresh counter. **No** `child` module is host-granted — the guest mints it from bytes.
-fn granted_host() -> (Host, Arc<Mutex<i64>>) {
+/// Run on native `temen-runtime` (`Engine::Bytecode` or `Engine::Cranelift`): returns `(result, counter)`.
+fn run_engine(m: &temen_ir::Module, entry: u32, sp: i64, cranelift: bool) -> (i64, i64) {
     let counter = Arc::new(Mutex::new(0i64));
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let loader = temen_run::grant_module_loader(&mut host);
-    let budget = host.grant_budget(-1, 1 << 17, -1); // the child's window
-    let fsh = grant_fs(&mut host, &counter);
-    host.register_cap_name("inst", inst);
-    host.register_cap_name("loader", loader);
-    host.register_cap_name("budget", budget);
-    host.register_cap_name("fs", fsh);
-    (host, counter)
-}
-
-/// Interpreter (cooperative engine — honors the grant list inline): returns `(result, counter)`.
-fn run_interp(m: &temen_ir::Module, entry: u32, sp: i64) -> (i64, i64) {
-    let (mut host, counter) = granted_host();
-    let mut fuel = 200_000_000u64;
-    let (r, _) =
-        run_capture_reserved_with_host(m, entry, &[Value::I64(sp)], &mut fuel, &[], 0, &mut host);
-    let out = match r.expect("interp run").as_slice() {
-        [Value::I64(x)] => *x,
-        [Value::I32(x)] => *x as i64,
-        other => panic!("interp result: {other:?}"),
+    let eng = if cranelift {
+        compile_cranelift(m).expect("compile cranelift")
+    } else {
+        compile_bytecode(m).expect("compile bytecode")
+    };
+    let cfg = RunConfig {
+        mode: if cranelift {
+            RunMode::Parallel
+        } else {
+            RunMode::Cooperative
+        },
+        caps: Arc::new(CounterCap {
+            counter: Arc::clone(&counter),
+        }),
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "loader".into(),
+                kind: GrantKind::ModuleLoader,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 17,
+                    fuel: u64::MAX,
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
+                }),
+            },
+            InitialGrant {
+                name: "fs".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::HOST_PROC,
+                    inner_handle: 0,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let out = run(eng, entry, &[sp], cfg);
+    let val = match out.exit {
+        ContextExit::Returned(ref v) => v.first().copied().unwrap_or(0),
+        ContextExit::Exited(c) => c as i64,
+        ref o => panic!("engine (cranelift={cranelift}) ended abnormally: {o:?}"),
     };
     let cval = *counter.lock().unwrap();
-    (out, cval)
-}
-
-/// JIT (through `temen_run::jit_cap_run`): returns `(result, counter)`.
-fn run_jit(m: &temen_ir::Module, entry: u32, sp: i64) -> (i64, i64) {
-    let (mut host, counter) = granted_host();
-    let (jo, _) = temen_run::jit_cap_run(
-        m,
-        entry,
-        &[sp],
-        &temen_interp::MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit run");
-    let out = match jo {
-        JitOutcome::Returned(ref v) => v.first().copied().unwrap_or(0),
-        JitOutcome::Exited(c) => c as i64,
-        ref o => panic!("jit ended abnormally: {o:?}"),
-    };
-    let cval = *counter.lock().unwrap();
-    (out, cval)
+    (val, cval)
 }
 
 #[test]
@@ -249,23 +248,23 @@ fn rust_guest_mints_module_from_bytes_then_spawns_it() {
         .expect("guest exports `run`")
         .1;
     let sp = t.entry_sp as i64;
-    let (io, ic) = run_interp(&t.module, entry, sp);
-    let (jo, jc) = run_jit(&t.module, entry, sp);
+    let (bo, bc) = run_engine(&t.module, entry, sp, false);
+    let (jo, jc) = run_engine(&t.module, entry, sp, true);
 
     assert_eq!(
-        io, 1,
-        "interp: the guest minted the child from its bytes, spawned it, and joined its result (1)"
+        bo, 1,
+        "bytecode: the guest minted the child from its bytes, spawned it, and joined its result (1)"
     );
     assert_eq!(
         jo, 1,
         "jit: same from_bytes -> spawn, same joined result (1)"
     );
     assert_eq!(
-        io, jo,
+        bo, jo,
         "§9 the guest's from_bytes+spawn run agrees on both engines"
     );
     assert_eq!(
-        (ic, jc),
+        (bc, jc),
         (1, 1),
         "the re-granted `fs` ran once inside the child minted from bytes, on each engine"
     );

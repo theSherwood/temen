@@ -1,63 +1,57 @@
-//! PROCESS.md §4 / S4 — a **host-served pipe**: `Host::grant_pipe()` mints one FIFO and grants both
+//! PROCESS.md §4 / S4 — a **host-served pipe**: `GrantKind::PipeEnd` mints one FIFO and grants both
 //! ends as `Stream`-typed handles (a pipe end *is* a stream — read/write/close). Bytes written to the
 //! write end are drained, FIFO order, by the read end. The personality's intra-domain byte IPC (a shell
 //! wiring `cmd1 | cmd2` hands each side one end).
-//!
-//! A pipe end dispatches through the same generic `call.cap` → `Host` path as any `Stream`, so the
-//! interpreter and JIT service it identically — these run each program on both backends and assert
-//! equal results (parity for free, like `Budget`/`Clock`).
 
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
-use temen_jit::JitOutcome;
+use temen_ir::handles;
+use temen_kernel::ContextExit;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-fn run_interp(
-    src: &str,
-    host: &mut Host,
-    w: i32,
-    r: i32,
-) -> Result<Vec<Value>, temen_interp::Trap> {
+fn run_on(src: &str, cranelift: bool, mode: RunMode) -> ContextExit {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut fuel = 5_000_000u64;
-    run_capture_reserved_with_host(
-        &m,
-        0,
-        &[Value::I32(w), Value::I32(r)],
-        &mut fuel,
-        &[0u8; 128 << 10],
-        0,
-        host,
-    )
-    .0
+    let engine = if cranelift {
+        compile_cranelift(&m).expect("compile cranelift")
+    } else {
+        compile_bytecode(&m).expect("compile bytecode")
+    };
+    let w = handles::pack(0, 1) as i32 as i64;
+    let r = handles::pack(1, 1) as i32 as i64;
+    let cfg = RunConfig {
+        mode,
+        initial_grants: vec![
+            InitialGrant {
+                name: "w".into(),
+                kind: GrantKind::PipeEnd {
+                    pipe_group: 1,
+                    is_write: true,
+                    cap: 0,
+                },
+            },
+            InitialGrant {
+                name: "r".into(),
+                kind: GrantKind::PipeEnd {
+                    pipe_group: 1,
+                    is_write: false,
+                    cap: 0,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    };
+    run(engine, 0, &[w, r], cfg).exit
 }
 
-fn run_jit(src: &str, host: &mut Host, w: i32, r: i32) -> JitOutcome {
-    let m = parse_module(src).expect("parse");
-    verify_module(&m).expect("verify");
-    temen_run::jit_cap_run(
-        &m,
-        0,
-        &[w as i64, r as i64],
-        &MemLayout::image(vec![0u8; 128 << 10]),
-        0,
-        0,
-        host,
-        None,
+fn both(src: &str) -> (ContextExit, ContextExit, ContextExit) {
+    (
+        run_on(src, false, RunMode::Cooperative),
+        run_on(src, false, RunMode::Parallel),
+        run_on(src, true, RunMode::Parallel),
     )
-    .expect("jit")
-    .0
-}
-
-fn both(src: &str) -> (Result<Vec<Value>, temen_interp::Trap>, JitOutcome) {
-    let mut ih = Host::new();
-    let (iw, ir_) = ih.grant_pipe();
-    let ir = run_interp(src, &mut ih, iw, ir_);
-    let mut jh = Host::new();
-    let (jw, jr) = jh.grant_pipe();
-    let jo = run_jit(src, &mut jh, jw, jr);
-    (ir, jo)
 }
 
 /// func 0 `(write_end, read_end)`: write `"hi"` to the write end, read 2 bytes back from the read end,
@@ -94,8 +88,6 @@ block 0 (vw: i32, vr: i32) {\n\
 /// func 0 `(write_end, read_end)`: **close the write end** (op 2 → writer count 0, so the pipe is at
 /// EOF), read from the now-writerless pipe (empty ⇒ `0`), then try to **write to the read end** (wrong
 /// direction → `-EINVAL` = `-22`). Encode `empty_read * 1000 + (0 - bad_write)` = `0*1000 + 22` = `22`.
-/// (FORK.md §8.6: a pipe read blocks while a writer is open; closing the sole write end first makes the
-/// empty read a clean EOF on both backends — a single-vCPU program can't park on a live writer.)
 const EMPTY_AND_WRONG_DIRECTION: &str = "memory 17\n\
 func (i32, i32) -> (i64) {\n\
 block 0 (vw: i32, vr: i32) {\n\
@@ -115,36 +107,28 @@ block 0 (vw: i32, vr: i32) {\n\
 
 #[test]
 fn write_then_read_flows_through_fifo_on_both() {
-    let (ir, jo) = both(WRITE_THEN_READ);
-    assert_eq!(
-        ir,
-        Ok(vec![Value::I64(157_801)]),
-        "interp: read 2 bytes 'h','i' back through the pipe"
-    );
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[157_801]),
-        "jit: pipe read must match interp, got {jo:?}"
-    );
+    let (bc, bp, jit) = both(WRITE_THEN_READ);
+    let want = ContextExit::Returned(vec![157_801]);
+    assert_eq!(bc, want, "bytecode coop: read 2 bytes 'h','i'");
+    assert_eq!(bp, want, "bytecode parallel");
+    assert_eq!(jit, want, "jit: pipe read must match bytecode");
 }
 
 #[test]
 fn empty_read_and_wrong_direction_on_both() {
-    let (ir, jo) = both(EMPTY_AND_WRONG_DIRECTION);
+    let (bc, bp, jit) = both(EMPTY_AND_WRONG_DIRECTION);
+    let want = ContextExit::Returned(vec![22]);
     assert_eq!(
-        ir,
-        Ok(vec![Value::I64(22)]),
-        "interp: empty read is 0; writing the read end is -EINVAL"
+        bc, want,
+        "bytecode coop: empty read is 0; writing the read end is -EINVAL"
     );
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[22]),
-        "jit: must match interp, got {jo:?}"
-    );
+    assert_eq!(bp, want, "bytecode parallel");
+    assert_eq!(jit, want, "jit: must match bytecode");
 }
 
 /// func 0 `(write_end, read_end)`: spawn a thread that returns at once and join it, then write `x` to
 /// the write end and read it back. A thread shares its domain's powerbox, and so its pipe ends: its
-/// exit closes nothing (#1917). Encode `written * 1000 + read` = `1001`; with the domain's ends
-/// released by the thread's exit the write would fail `-EPIPE` (`-32000` or below).
+/// exit closes nothing (#1917). Encode `written * 1000 + read` = `1001`.
 const THREAD_EXIT_KEEPS_THE_ENDS: &str = "memory 17\n\
 func (i32, i32) -> (i64) {\n\
 block 0 (vw: i32, vr: i32) {\n\
@@ -172,13 +156,12 @@ block 0 (vsp: i64, varg: i64) {\n\
 }\n";
 
 /// #1917 — a thread finishing leaves its domain's pipe ends open: only the domain ending releases
-/// them, as the bytecode engine (per domain) and the JIT (per process) already do.
+/// them.
 #[test]
 fn a_finishing_thread_leaves_its_domains_pipe_ends_open() {
-    let (ir, jo) = both(THREAD_EXIT_KEEPS_THE_ENDS);
-    assert_eq!(ir, Ok(vec![Value::I64(1001)]), "interp");
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[1001]),
-        "jit: {jo:?}"
-    );
+    let (bc, bp, jit) = both(THREAD_EXIT_KEEPS_THE_ENDS);
+    let want = ContextExit::Returned(vec![1001]);
+    assert_eq!(bc, want, "bytecode coop");
+    assert_eq!(bp, want, "bytecode parallel");
+    assert_eq!(jit, want, "jit");
 }

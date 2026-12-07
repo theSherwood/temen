@@ -1,10 +1,10 @@
 //! #2101 — in a run that is not durable, the bytes at the guard base are the guest's own data, not a
 //! freeze phase. A `1` there (a data segment's first word, or a store before a `thread.spawn`) is
-//! `STATE_UNWINDING`'s value; the tree-walker used to carry it into the scheduler, where a parked
-//! vCPU in that phase reads as a freeze in flight and every park is re-admitted as if for one.
+//! `STATE_UNWINDING`'s value; previously a parked vCPU read that as a freeze in flight and every
+//! park was re-admitted as if for one.
 
-use temen_interp::{Host, MemLayout, Value};
-use temen_jit::JitOutcome;
+use temen_kernel::ContextExit;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 
 /// A timed wait on a word nobody changes, which times out (`2`), in the root or in the thread it
 /// spawns. The root first stores `word` at the guard base; `segment` puts a `1` there before the run
@@ -36,33 +36,52 @@ fn waiter(segment: bool, word: i32, root_waits: bool) -> temen_ir::Module {
     m
 }
 
-/// What the wait returned on the tree-walker, the bytecode engine and the Cranelift JIT.
+/// What the wait returned on cooperative bytecode, parallel bytecode, and the Cranelift JIT.
 fn on_every_engine(m: &temen_ir::Module) -> [i64; 3] {
-    let one = |r: Result<Vec<Value>, temen_interp::Trap>| match r.as_deref() {
-        Ok([Value::I64(x)]) => *x,
-        other => panic!("the guest ended {other:?}"),
+    let one = |exit: ContextExit, label: &str| match exit {
+        ContextExit::Returned(v) if v.len() == 1 => v[0],
+        other => panic!("{label} ended {other:?}"),
     };
-    let mut fuel = u64::MAX / 2;
-    let tree_walker = one(temen_interp::run_with_host(
-        m,
-        0,
-        &[],
-        &mut fuel,
-        &mut Host::new(),
-    ));
-    let mut fuel = u64::MAX / 2;
-    let bytecode = temen_run::bytecode_cap_run(m, 0, &[], &mut fuel, &mut Host::new())
-        .map(one)
-        .expect("the bytecode engine runs it");
-    let window = MemLayout::image(vec![0; 1 << 17]);
-    let reserved = temen_ir::DEFAULT_RESERVED_LOG2;
-    let jit = match temen_run::jit_cap_run(m, 0, &[], &window, reserved, 0, &mut Host::new(), None)
-        .map(|(outcome, _)| outcome)
-    {
-        Ok(JitOutcome::Returned(v)) => v[0],
-        other => panic!("the JIT run ended {other:?}"),
-    };
-    [tree_walker, bytecode, jit]
+    let bc_coop = one(
+        run(
+            compile_bytecode(m).expect("compile bytecode"),
+            0,
+            &[],
+            RunConfig {
+                mode: RunMode::Cooperative,
+                ..RunConfig::default()
+            },
+        )
+        .exit,
+        "bytecode coop",
+    );
+    let bc_par = one(
+        run(
+            compile_bytecode(m).expect("compile bytecode"),
+            0,
+            &[],
+            RunConfig {
+                mode: RunMode::Parallel,
+                ..RunConfig::default()
+            },
+        )
+        .exit,
+        "bytecode parallel",
+    );
+    let jit = one(
+        run(
+            compile_cranelift(m).expect("compile cranelift"),
+            0,
+            &[],
+            RunConfig {
+                mode: RunMode::Parallel,
+                ..RunConfig::default()
+            },
+        )
+        .exit,
+        "cranelift",
+    );
+    [bc_coop, bc_par, jit]
 }
 
 const TIMED_OUT: i64 = 2;

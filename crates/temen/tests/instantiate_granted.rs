@@ -8,18 +8,18 @@
 //! (`self.resolve`) instead of receiving a third entry arg. A forged / non-copyable handle (an
 //! index-carrying or window-coordinate cap) still fails the whole spawn closed (`CapFault`) at the
 //! record's grant-list validation.
-//!
-//! The interpreter and the JIT run the same program. The JIT keeps the `Host` opaque, so the child
-//! powerbox is built host-side by temen-run's production grant hooks, which `jit_cap_run` installs —
-//! so both backends hand the child an identical set of handles and share the parent's stdout sink
-//! (stdio inheritance).
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, StreamRole, Trap, Value};
-use temen_ir::{Module, SpawnRec};
-use temen_jit::{JitOutcome, TrapKind};
+use std::sync::Arc;
+
+use temen_ir::{cap_id, handles, Module, SpawnRec};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+    StdPowerbox, STD_HANDLE_STDOUT,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -97,87 +97,105 @@ fn module() -> Module {
     m
 }
 
-/// A host for `m` and the parent's four args. `stream_grant` picks the second: the re-grantable
-/// `Stream` (happy path) or the non-copyable `Instantiator` (negative path), to prove it is refused.
-fn host(m: &Module, stream_grant: bool) -> (Host, [i32; 4]) {
-    let mut host = Host::new();
-    let ih = host.grant_instantiator();
-    let sh = host.grant_stream(StreamRole::Out);
-    let budget = host.grant_budget(-1, 1 << 20, -1);
-    let child = host.grant_module(&temen_ir::child_image_at(m, 1).expect("child image"));
+fn run_on(stream_grant: bool, cranelift: bool, mode: RunMode) -> (ContextExit, Vec<u8>) {
+    let m = module();
+    let child = temen_ir::child_image_at(&m, 1).expect("child image");
+    let (root_eng, child_eng) = if cranelift {
+        (
+            compile_cranelift(&m).expect("compile root cranelift"),
+            compile_cranelift(&child).expect("compile child cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(&m).expect("compile root bytecode"),
+            compile_bytecode(&child).expect("compile child bytecode"),
+        )
+    };
+    let pb = StdPowerbox::new(Vec::new());
+    let ih = handles::pack(0, 1) as i32 as i64;
+    let sh = handles::pack(1, 1) as i32 as i64;
+    let budget = handles::pack(2, 1) as i32 as i64;
+    let child_h = handles::pack(3, 1) as i32 as i64;
     let grant = if stream_grant { sh } else { ih };
-    (host, [ih, grant, budget, child])
-}
-
-/// Run [`SRC`] on the interpreter: the parent's result and the effective stdout bytes (the child's
-/// output, shared into the parent's sink).
-fn run_interp(stream_grant: bool) -> (Result<Vec<Value>, Trap>, Vec<u8>) {
-    let m = module();
-    let (mut host, args) = host(&m, stream_grant);
-    let mut fuel = 5_000_000u64;
-    let (res, _snap) = run_capture_reserved_with_host(
-        &m,
-        0,
-        &args.map(Value::I32),
-        &mut fuel,
-        &[0u8; 128 << 10],
-        0,
-        &mut host,
-    );
-    (res, host.stdout_bytes())
-}
-
-/// Run [`SRC`] on the JIT. Same shape as [`run_interp`].
-fn run_jit(stream_grant: bool) -> (JitOutcome, Vec<u8>) {
-    let m = module();
-    let (mut host, args) = host(&m, stream_grant);
-    let (jo, _) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &args.map(i64::from),
-        &MemLayout::image(vec![0u8; 128 << 10]),
-        0,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit");
-    (jo, host.stdout_bytes())
+    let cfg = RunConfig {
+        mode,
+        caps: Arc::clone(&pb) as Arc<dyn temen_runtime::CapHandler>,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let exit = run(root_eng, 0, &[ih, grant, budget, child_h], cfg).exit;
+    (exit, pb.stdout())
 }
 
 #[test]
 fn granted_child_writes_stdout_on_both() {
-    let (ir, iout) = run_interp(true);
-    let (jo, jout) = run_jit(true);
-    // Interpreter reference: the child ran, wrote through the re-granted stdout, and joined.
-    let joined = match ir.as_deref() {
-        Ok([Value::I64(r)]) if r % 100 == 7 => *r,
-        other => panic!("interp: child ran and joined, got {other:?}"),
+    let (bc, bout) = run_on(true, false, RunMode::Cooperative);
+    let (bp, bpout) = run_on(true, false, RunMode::Parallel);
+    let joined = match &bc {
+        ContextExit::Returned(v) if v.len() == 1 && v[0] % 100 == 7 => v[0],
+        other => panic!("bytecode coop: child ran and joined, got {other:?}"),
     };
     assert_eq!(
-        iout, b"hi\n",
-        "interp: child output through re-granted stdout"
+        bout, b"hi\n",
+        "bytecode coop: child output through re-granted stdout"
     );
-    // JIT parity: the same result — the child's `"g"` is the same handle, since the JIT builds the
-    // child's powerbox in the oracle's order — and the same bytes into the same (shared) sink.
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[joined]),
-        "jit: granted child must join with {joined}, as the interpreter, got {jo:?}"
-    );
-    assert_eq!(jout, iout, "jit: granted child's stdout must match interp");
+    assert_eq!(bp, ContextExit::Returned(vec![joined]), "bytecode parallel");
+    assert_eq!(bpout, bout, "bytecode parallel stdout");
+    if temen_jit::fiber_supported() {
+        let (jo, jout) = run_on(true, true, RunMode::Parallel);
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![joined]),
+            "jit: granted child must join with {joined}, as bytecode, got {jo:?}"
+        );
+        assert_eq!(
+            jout, bout,
+            "jit: granted child's stdout must match bytecode"
+        );
+    }
 }
 
 #[test]
 fn non_copyable_grant_capfaults_on_both() {
     // Granting the Instantiator handle (a window-coordinate cap) is refused by the spawn's grant-list
     // validation, so the spawn is a `CapFault` on both backends — never a silent success.
-    let (ir, iout) = run_interp(false);
-    let (jo, jout) = run_jit(false);
-    assert_eq!(ir, Err(Trap::CapFault), "interp: non-copyable grant faults");
-    assert!(
-        matches!(jo, JitOutcome::Trapped(TrapKind::CapFault)),
-        "jit: non-copyable grant must fault, got {jo:?}"
+    let (bc, bout) = run_on(false, false, RunMode::Cooperative);
+    assert_eq!(
+        bc,
+        ContextExit::Trapped(Trap::CapFault),
+        "bytecode: non-copyable grant faults"
     );
-    assert!(iout.is_empty(), "interp: nothing written");
-    assert!(jout.is_empty(), "jit: nothing written");
+    assert!(bout.is_empty(), "bytecode: nothing written");
+    if temen_jit::fiber_supported() {
+        let (jo, jout) = run_on(false, true, RunMode::Parallel);
+        assert_eq!(
+            jo,
+            ContextExit::Trapped(Trap::CapFault),
+            "jit: non-copyable grant must fault, got {jo:?}"
+        );
+        assert!(jout.is_empty(), "jit: nothing written");
+    }
 }

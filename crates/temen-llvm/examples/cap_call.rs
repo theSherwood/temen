@@ -19,7 +19,11 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use temen_interp::{Host, Value};
-use temen_ir::Module;
+use temen_ir::{cap_id, handles, Module};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+    StdPowerbox, STD_HANDLE_CLOCK,
+};
 
 // `(i32 clk, i32 n) -> i64`: loop `n` times, each calling `Clock.now()` (type_id 2, op 0, **0 args** —
 // the real signature, so the §9/D45 fast resolver `(CLOCK,0,0,1)` actually engages) and folding the
@@ -92,9 +96,6 @@ fn per_iter(mut run_n: impl FnMut(i32)) -> f64 {
 }
 
 /// Time a module that takes `(clk, n)` (cap version) or `(n)` (baseline) on all engines.
-/// `has_cap` selects the arg shape and whether a clock is granted. Returns
-/// `(tree-walk, bytecode, jit-generic, jit-fast)` per-iter ns — the JIT both through the generic
-/// `cap_thunk` and through the §9/D45 devirtualized **fast resolver** (`run_powerbox`'s production path).
 fn time_engines(m: &Module, has_cap: bool) -> (f64, f64, f64) {
     let args_iv = |clk: i32, n: i32| -> Vec<Value> {
         if has_cap {
@@ -103,12 +104,29 @@ fn time_engines(m: &Module, has_cap: bool) -> (f64, f64, f64) {
             vec![Value::I32(n)]
         }
     };
-    let args_i64 = |clk: i32, n: i32| -> Vec<i64> {
+    let rt_clk = handles::pack(0, 1) as i32;
+    let args_i64 = |n: i32| -> Vec<i64> {
         if has_cap {
-            vec![clk as i64, n as i64]
+            vec![rt_clk as i64, n as i64]
         } else {
             vec![n as i64]
         }
+    };
+    let make_cfg = |mode: RunMode| {
+        let pb = StdPowerbox::new(Vec::new());
+        let mut cfg = RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "clock".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::CLOCK,
+                    inner_handle: STD_HANDLE_CLOCK,
+                },
+            }],
+            ..RunConfig::default()
+        };
+        pb.configure_run(&mut cfg);
+        cfg
     };
 
     let tw = per_iter(|n| {
@@ -118,27 +136,25 @@ fn time_engines(m: &Module, has_cap: bool) -> (f64, f64, f64) {
         let r = temen_interp::run_with_host(m, 0, &args_iv(clk, n), &mut fuel, &mut host);
         black_box(&r);
     });
+    let bc_eng = compile_bytecode(m).expect("compile bytecode");
     let bc = per_iter(|n| {
-        let mut host = Host::new();
-        let clk = host.grant_clock();
-        let mut fuel = u64::MAX;
-        let r = temen_run::bytecode_cap_run(m, 0, &args_iv(clk, n), &mut fuel, &mut host);
-        black_box(&r);
-    });
-    let jit = per_iter(|n| {
-        let mut host = Host::new();
-        let clk = host.grant_clock();
-        let r = temen_run::jit_cap_run(
-            m,
+        let r = run(
+            bc_eng.clone(),
             0,
-            &args_i64(clk, n),
-            &temen_interp::MemLayout::image(Vec::new()),
-            0,
-            0,
-            &mut host,
-            None,
+            &args_i64(n),
+            make_cfg(RunMode::Cooperative),
         );
-        black_box(&r);
+        black_box(&r.exit);
+    });
+    let jit_eng = compile_cranelift(m).expect("compile cranelift");
+    let jit = per_iter(|n| {
+        let r = run(
+            jit_eng.clone(),
+            0,
+            &args_i64(n),
+            make_cfg(RunMode::Parallel),
+        );
+        black_box(&r.exit);
     });
     (tw, bc, jit)
 }

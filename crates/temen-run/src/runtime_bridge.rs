@@ -171,18 +171,18 @@ mod legacy;
 #[cfg(feature = "legacy-host")]
 pub(crate) use legacy::*;
 
-static LAST_TWIN_TRAPS: Mutex<Vec<(i32, KernelTrap)>> = Mutex::new(Vec::new());
+thread_local! {
+    static LAST_TWIN_TRAPS: std::cell::RefCell<Vec<(i32, KernelTrap)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
-/// Return the twin traps recorded by the most recent `temen-runtime` run.
+/// Return the twin traps recorded by the most recent `temen-runtime` run on this thread.
 pub fn last_twin_traps() -> Vec<(i32, KernelTrap)> {
-    LAST_TWIN_TRAPS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    LAST_TWIN_TRAPS.with(|c| c.borrow().clone())
 }
 
 pub(crate) fn publish_runtime_twin_traps(traps: &[(i32, KernelTrap)]) {
-    *LAST_TWIN_TRAPS.lock().unwrap_or_else(|e| e.into_inner()) = traps.to_vec();
+    LAST_TWIN_TRAPS.with(|c| *c.borrow_mut() = traps.to_vec());
     #[cfg(feature = "legacy-host")]
     legacy::publish_legacy_twin_traps(traps);
 }
@@ -1773,5 +1773,24 @@ impl std::fmt::Debug for JitCodeCache {
         f.debug_struct("JitCodeCache")
             .field("compiled", &self.compiled())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #3252: a concurrent run on another thread publishing empty twin traps must never clobber
+    /// the traps published by the calling thread's most recent run.
+    #[test]
+    fn last_twin_traps_is_thread_local_and_isolated_across_concurrent_runs() {
+        publish_runtime_twin_traps(&[(2, KernelTrap::Unreachable)]);
+        std::thread::spawn(|| {
+            publish_runtime_twin_traps(&[]);
+            assert!(last_twin_traps().is_empty());
+        })
+        .join()
+        .unwrap();
+        assert_eq!(last_twin_traps(), vec![(2, KernelTrap::Unreachable)]);
     }
 }

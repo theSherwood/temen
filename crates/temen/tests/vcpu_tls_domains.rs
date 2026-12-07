@@ -1,24 +1,16 @@
-//! #1775 — a vCPU's `vcpu.tls` word starts at its id **in its domain**, on every engine: each
-//! interpreter driver and the Cranelift JIT. A domain's root starts at 0, a §14 child's root among
-//! them, and its threads at 1, 2, … in the order the domain spawns them, whatever other domains
-//! spawned in between.
-//!
-//! Before, only the JIT numbered within the domain. The tree-walker seeded each vCPU with its
-//! run-wide task id, so a child's root started nonzero; the cooperative and debug drivers numbered
-//! threads across the run; and the parallel driver's count took in the child's spawn too.
+//! #1775 — a vCPU's `vcpu.tls` word starts at its id **in its domain**, on every engine:
+//! Cooperative Bytecode, Parallel Bytecode, and the Cranelift JIT. A domain's root starts at 0,
+//! a §14 child's root among them, and its threads at 1, 2, … in the order the domain spawns them,
+//! whatever other domains spawned in between.
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use drivers::{agree_on, Driver, Ran};
-use temen_interp::{Host, MemLayout, Value};
-use temen_ir::{Module, SpawnRec, DEFAULT_RESERVED_LOG2};
-use temen_jit::{JitError, JitOutcome};
-
-/// The root's window: `memory 18`.
-const WIN: usize = 256 << 10;
+use temen_ir::{handles, Module, SpawnRec, DEFAULT_RESERVED_LOG2};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 /// The root (args `(instantiator, CHILD, budget)`): a thread, then a detached `CHILD` (through the v1
 /// record at 17408 that [`root`] lays), then another thread, each joined before the next starts.
@@ -94,54 +86,66 @@ fn root() -> Module {
     module(&format!("{ROOT}{}", rec::segment(17408, &spawn)))
 }
 
-fn setup() -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let child = host.grant_module(&module(CHILD));
-    let budget = host.grant_budget(-1, 1 << 20, -1);
-    (host, [inst, child, budget].map(Value::I32).to_vec())
+fn run_on(root_mod: &Module, child_mod: &Module, cranelift: bool, mode: RunMode) -> ContextExit {
+    let (root_eng, child_eng) = if cranelift {
+        (
+            compile_cranelift(root_mod).expect("compile root cranelift"),
+            compile_cranelift(child_mod).expect("compile child cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(root_mod).expect("compile root bytecode"),
+            compile_bytecode(child_mod).expect("compile child bytecode"),
+        )
+    };
+    let inst = handles::pack(0, 1) as i32 as i64;
+    let child = handles::pack(1, 1) as i32 as i64;
+    let budget = handles::pack(2, 1) as i32 as i64;
+    let cfg = RunConfig {
+        mode,
+        reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    run(root_eng, 0, &[inst, child, budget], cfg).exit
 }
 
 #[test]
 fn a_domains_vcpus_are_numbered_within_it() {
     let m = root();
-    let want = Ran {
-        result: Ok(WANT.map(Value::I64).to_vec()),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
-    agree_on(&[Driver::Oracle], "the vcpu.tls seeds", &m, &setup, &want);
-    for (name, parallel) in [("Coop", false), ("Parallel", true)] {
-        let (mut host, args) = setup();
-        let mut fuel = 50_000_000u64;
-        let got = if parallel {
-            temen_run::bytecode_cap_run_parallel(&m, 0, &args, &mut fuel, &mut host)
-        } else {
-            temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut host)
-        };
-        assert_eq!(got, Some(want.result.clone()), "{name}");
-    }
-    let (mut host, args) = setup();
-    let args: Vec<i64> = args
-        .iter()
-        .map(|v| match v {
-            Value::I32(h) => i64::from(*h),
-            other => panic!("a handle, not {other:?}"),
-        })
-        .collect();
-    let init = MemLayout::image(vec![0u8; WIN]);
-    match temen_run::jit_cap_run(
-        &m,
-        0,
-        &args,
-        &init,
-        DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    ) {
-        Ok((o, _)) => assert_eq!(o, JitOutcome::Returned(WANT.to_vec()), "Cranelift"),
-        Err(JitError::Unsupported(_)) => {} // a target without the thread runtime
-        Err(e) => panic!("the JIT run failed: {e:?}"),
+    let child = module(CHILD);
+    let want = ContextExit::Returned(WANT.to_vec());
+    assert_eq!(
+        run_on(&m, &child, false, RunMode::Cooperative),
+        want,
+        "Coop"
+    );
+    assert_eq!(
+        run_on(&m, &child, false, RunMode::Parallel),
+        want,
+        "Parallel"
+    );
+    if temen_jit::fiber_supported() {
+        assert_eq!(
+            run_on(&m, &child, true, RunMode::Parallel),
+            want,
+            "Cranelift"
+        );
     }
 }

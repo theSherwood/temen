@@ -15,14 +15,16 @@
 
 #![cfg(all(unix, target_arch = "x86_64"))]
 
-use temen_durable::{
-    arm_freeze_after_backedges, begin_thaw, init_durable_window, read_state, STATE_UNWINDING,
-};
-use temen_interp::{
-    cap_id, run_capture_reserved_with_host, BoundImport, Host, MemLayout, StreamRole,
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use temen_ir::durable_abi::{ShadowArena, DEFAULT_SHADOW_STRIDE, MAX_SHADOW_CONTEXTS};
 use temen_ir::Module;
+use temen_kernel::{ContextExit, DomainControl};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, module_digest, run, thaw, Engine as RuntimeEngine,
+    RunConfig, RunMode, StdPowerbox,
+};
+use temen_snapshot::runtime::decode_runtime_artifact;
 
 /// The probe's five lines, the uninterrupted run's stdout.
 const FULL_OUT: &str = "tick\ntick\ntick\ntick\ntick\n";
@@ -224,97 +226,102 @@ fn the_region_stride_is_declared_and_range_checked() {
     }
 }
 
-/// The engines a durable translated guest runs on. `jit_cap_run` is the Cranelift tier; the
-/// bytecode engine's scope is pinned separately below.
+/// The `temen-runtime` engines a durable translated guest runs on.
 #[derive(Clone, Copy, Debug)]
 enum Engine {
-    TreeWalk,
-    Jit,
+    Bytecode,
+    Cranelift,
 }
 
-const JIT_TABLE_LOG2: u8 = 10;
-
-/// Run the guest's `_start` over `window` on `engine`, returning the captured window.
-fn run_on(engine: Engine, inst: &Module, window: &[u8], size_log2: u8, host: &mut Host) -> Vec<u8> {
+fn compile_for(engine: Engine, inst: &Module) -> RuntimeEngine {
     match engine {
-        Engine::TreeWalk => {
-            let mut fuel = 5_000_000_000u64;
-            let (r, snap) =
-                run_capture_reserved_with_host(inst, 0, &[], &mut fuel, window, size_log2, host);
-            r.expect("the guest runs to a return");
-            snap
-        }
-        Engine::Jit => {
-            let (out, snap) = temen_run::jit_cap_run(
-                inst,
-                0,
-                &[],
-                &MemLayout::image(window.to_vec()),
-                size_log2,
-                JIT_TABLE_LOG2,
-                host,
-                None,
-            )
-            .expect("the guest compiles and runs on the JIT");
-            assert!(
-                matches!(out, temen_jit::JitOutcome::Returned(_)),
-                "JIT run: {out:?}"
-            );
-            snap.bytes().to_vec()
-        }
+        Engine::Bytecode => compile_bytecode(inst).expect("compile bytecode"),
+        Engine::Cranelift => compile_cranelift(inst).expect("compile cranelift"),
     }
 }
 
-/// A durable host with the probe's one import (`write`) bound to a fresh stdout.
-fn durable_host() -> (Host, i32) {
-    let mut h = Host::new();
-    h.set_durable(true);
-    let out = h.grant_stream(StreamRole::Out);
-    h.set_import_bindings(vec![BoundImport::required(cap_id::STREAM, 1, out)]);
-    (h, out)
+fn mode_for(engine: Engine) -> RunMode {
+    match engine {
+        Engine::Bytecode => RunMode::Cooperative,
+        Engine::Cranelift => RunMode::Parallel,
+    }
 }
 
 /// The whole point: a translated C guest **freezes mid-loop and thaws to finish**. The run unwinds
-/// into its declared arena with the loop counter live in a shadow frame; the artifact restores into a
-/// host that never ran the guest, and the thawed half prints exactly the lines the frozen half did
-/// not. The artifact is engine-neutral (DURABILITY.md §4 "JIT parity"), so the legs freeze and thaw
-/// on the tree-walker, on the JIT, and across them.
+/// into its declared arena with the loop counter live in a shadow frame; the canonical v56 artifact
+/// thaws into a fresh host that never ran the guest, and the thawed half prints exactly the lines
+/// the frozen half did not. The artifact is engine-neutral (DURABILITY.md §4 "JIT parity"), so
+/// every freeze/thaw engine combination (`Bytecode <-> Cranelift`) produces the exact same output.
 fn freeze_and_thaw(freeze_on: Engine, thaw_on: Engine) {
     let m = translated(Some(4)).expect("translate");
     let inst = temen_durable::transform_module(&m).expect("transform");
     temen_verify::verify_module(&inst).expect("instrumented verifies");
-    let arena = arena_of(&m);
-    let size_log2 = m.memory.expect("window").size_log2;
+    let digest = module_digest(&inst);
 
-    // Freeze. Three branch terminators per iteration, so the 7th promotes the state word partway
-    // through the third: two lines are out, the loop counter is live, and the next poll unwinds.
-    let (mut fh, out) = durable_host();
-    let mut win = init_durable_window(1usize << size_log2, arena);
-    arm_freeze_after_backedges(&mut win, arena, 7);
-    let snap = run_on(freeze_on, &inst, &win, size_log2, &mut fh);
-    assert_eq!(
-        read_state(&snap, arena),
-        STATE_UNWINDING,
-        "the armed run on {freeze_on:?} must have unwound (frozen), not run to completion"
-    );
-    let first = String::from_utf8(fh.stdout_bytes()).expect("utf8");
+    // Freeze right after the 2nd stdout write so the first half is a non-empty proper prefix and
+    // the loop counter is live in the shadow frame.
+    let ctl_slot: Arc<Mutex<Option<DomainControl>>> = Arc::new(Mutex::new(None));
+    let ctl_for_cb = Arc::clone(&ctl_slot);
+    let ctl_for_tee = Arc::clone(&ctl_slot);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let writes_for_tee = Arc::clone(&writes);
+
+    let freeze_pb = StdPowerbox::new(Vec::new());
+    freeze_pb.set_stdout_tee(move |_chunk| {
+        if writes_for_tee.fetch_add(1, Ordering::AcqRel) == 1 {
+            if let Some(ref ctl) = *ctl_for_tee.lock().unwrap() {
+                ctl.trigger_freeze();
+            }
+        }
+    });
+    let mut freeze_cfg = RunConfig {
+        mode: mode_for(freeze_on),
+        module_digest: Some(digest),
+        import_slot_rules: vec![Some(temen_runtime::ImportSlotRule::NamedOp {
+            grant_name: "stdout".into(),
+            op: 1,
+        })],
+        on_domain_created: Some(Arc::new(move |_id, ctl| {
+            *ctl_for_cb.lock().unwrap() = Some(ctl);
+        })),
+        ..RunConfig::default()
+    };
+    freeze_pb.configure_run(&mut freeze_cfg);
+
+    let frozen = run(compile_for(freeze_on, &inst), 0, &[], freeze_cfg);
+    let artifact = frozen
+        .snapshot
+        .unwrap_or_else(|| panic!("expected freeze snapshot on {freeze_on:?}"));
+    let decoded = decode_runtime_artifact(&artifact).expect("decode canonical v56 artifact");
+    assert_eq!(decoded.module_digest, digest);
+    assert!(decoded.shadow.is_some());
+
+    let first = String::from_utf8(freeze_pb.stdout()).expect("utf8");
     assert!(
         FULL_OUT.starts_with(&first) && !first.is_empty() && first != FULL_OUT,
         "the frozen half is a proper prefix of the uninterrupted output, got {first:?}"
     );
-    let artifact = temen_snapshot::freeze(&inst, &snap, &fh).expect("freeze admits the guest");
 
-    // Thaw into a host that never ran the guest: the artifact's handle table re-pins stdout at the
-    // same slot, and the rewind picks the loop up where the freeze left it.
-    let mut th = Host::new();
-    th.set_durable(true);
-    let mut window = temen_snapshot::restore(&artifact, &inst, &mut th).expect("restore");
-    th.set_import_bindings(vec![BoundImport::required(cap_id::STREAM, 1, out)]);
-    begin_thaw(&mut window, arena, 0);
-    let second = {
-        run_on(thaw_on, &inst, &window, size_log2, &mut th);
-        String::from_utf8(th.stdout_bytes()).expect("utf8")
+    // Thaw into a fresh host that never ran the guest.
+    let thaw_pb = StdPowerbox::new(Vec::new());
+    let mut thaw_cfg = RunConfig {
+        mode: mode_for(thaw_on),
+        import_slot_rules: vec![Some(temen_runtime::ImportSlotRule::NamedOp {
+            grant_name: "stdout".into(),
+            op: 1,
+        })],
+        ..RunConfig::default()
     };
+    thaw_pb.configure_run(&mut thaw_cfg);
+
+    let thawed = thaw(compile_for(thaw_on, &inst), digest, 0, &artifact, thaw_cfg)
+        .unwrap_or_else(|e| panic!("thaw {freeze_on:?} -> {thaw_on:?}: {e}"));
+    assert!(
+        matches!(thawed.exit, ContextExit::Returned(_)),
+        "thawed exit on {thaw_on:?}: {:?}",
+        thawed.exit
+    );
+    let second = String::from_utf8(thaw_pb.stdout()).expect("utf8");
     assert_eq!(
         format!("{first}{second}"),
         FULL_OUT,
@@ -324,39 +331,16 @@ fn freeze_and_thaw(freeze_on: Engine, thaw_on: Engine) {
 
 #[test]
 fn a_translated_c_guest_freezes_mid_loop_and_thaws() {
-    freeze_and_thaw(Engine::TreeWalk, Engine::TreeWalk);
+    freeze_and_thaw(Engine::Bytecode, Engine::Bytecode);
 }
 
 #[test]
-fn a_guest_frozen_on_the_tree_walker_thaws_on_the_jit() {
-    freeze_and_thaw(Engine::TreeWalk, Engine::Jit);
+fn a_guest_frozen_on_bytecode_thaws_on_cranelift() {
+    freeze_and_thaw(Engine::Bytecode, Engine::Cranelift);
 }
 
-/// Why there is no *freeze*-on-the-JIT leg: the back-edge **countdown** is the interpreter's
-/// deterministic test oracle (its window is private and synchronous), while the JIT's trigger for
-/// the same poll is the async `FreezeController` — so an armed window runs to completion on the JIT
-/// with the arm never promoting. That is the tree's existing split (`temen/tests/durable_backedge_jit.rs`
-/// freezes on the interpreter and thaws on the JIT, as the leg above does), not something this
-/// guest's arena changes. If the JIT ever ticks the countdown, this pin fails and the
-/// `Jit → Jit` leg becomes free.
 #[test]
-fn the_backedge_countdown_oracle_is_interpreter_only() {
-    let m = translated(Some(4)).expect("translate");
-    let inst = temen_durable::transform_module(&m).expect("transform");
-    let arena = arena_of(&m);
-    let size_log2 = m.memory.expect("window").size_log2;
-    let (mut h, _) = durable_host();
-    let mut win = init_durable_window(1usize << size_log2, arena);
-    arm_freeze_after_backedges(&mut win, arena, 7);
-    let snap = run_on(Engine::Jit, &inst, &win, size_log2, &mut h);
-    assert_eq!(
-        read_state(&snap, arena),
-        temen_durable::STATE_ARMED,
-        "the JIT does not tick the deterministic countdown; the arm stays pending"
-    );
-    assert_eq!(
-        String::from_utf8(h.stdout_bytes()).expect("utf8"),
-        FULL_OUT,
-        "so the run finishes normally"
-    );
+fn a_guest_frozen_on_cranelift_thaws_on_bytecode_and_cranelift() {
+    freeze_and_thaw(Engine::Cranelift, Engine::Bytecode);
+    freeze_and_thaw(Engine::Cranelift, Engine::Cranelift);
 }

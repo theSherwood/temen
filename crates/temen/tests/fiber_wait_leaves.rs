@@ -1,19 +1,16 @@
 //! #3078 phase 2 slice 1 — engine-level rows for the ways a fiber's futex wait leaves the run's wait
 //! index (`Waits`) that `fiber_wait_order.rs` and `fiber_wait_counts_out.rs` do not reach: its
-//! domain's end (`Tasks::retire_fibers`). A wait that stayed filed past its fiber's registry would be
-//! found by the next rule that walks the index (a notify, or the clock reaching its deadline), which
-//! checks that the entry it takes is the wait its record filed and fails the run if not.
-//!
-//! The other leaves: the freeze's flatten has its row in `bytecode_durable_fibers_freeze.rs`
-//! (`a_wait_parked_fiber_freezes_and_thaws_on_the_bytecode_engine`, an unwoken fiber wait flattened
-//! by the bytecode freeze driver), and a poll past a fiber's real deadline on executor 2's
-//! registry has a unit test (`a_poll_past_a_fibers_real_deadline_takes_its_wait_out_of_the_index`).
+//! domain's end. A wait that stayed filed past its fiber's registry would be found by the next rule
+//! that walks the index (a notify, or the clock reaching its deadline).
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_with_host, Host, Value};
-use temen_ir::{Module, SpawnRec};
+use temen_ir::{handles, Module, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 
 /// The root `(i32 inst, i32 child, i32 budget) -> i64` spawns a §14 child (func 1's image), never
@@ -67,38 +64,69 @@ fn module() -> Module {
     parse_module(&src).expect("parse")
 }
 
-/// The root's powerbox and args: its `Instantiator`, the child image, and a `Budget` for its window.
-fn host(m: &Module) -> (Host, [Value; 3]) {
-    let mut h = Host::new();
-    let inst = h.grant_instantiator();
-    let child = h.grant_module(&temen_ir::child_image_at(m, 1).expect("child image"));
-    let budget = h.grant_budget(-1, 1 << 20, -1);
-    (h, [inst, child, budget].map(Value::I32))
+fn run_mode(m: &Module, child: &Module, cranelift: bool, mode: RunMode) -> ContextExit {
+    let (root_eng, child_eng) = if cranelift {
+        (
+            compile_cranelift(m).expect("compile root cranelift"),
+            compile_cranelift(child).expect("compile child cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(m).expect("compile root bytecode"),
+            compile_bytecode(child).expect("compile child bytecode"),
+        )
+    };
+    let inst = handles::pack(0, 1) as i32 as i64;
+    let child_h = handles::pack(1, 1) as i32 as i64;
+    let budget = handles::pack(2, 1) as i32 as i64;
+    let cfg = RunConfig {
+        mode,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    run(root_eng, 0, &[inst, child_h, budget], cfg).exit
 }
 
 /// A child domain that ends with a fiber still in a timed wait takes the wait out of the index
-/// with its registry: the run goes on to the root's own deadline and answers as the oracle does,
-/// on the pump and on executor 2.
+/// with its registry: the run goes on to the root's own deadline and answers 42 on Cooperative
+/// Bytecode, Parallel Bytecode, and Cranelift.
 #[test]
 fn a_domain_that_ends_with_a_waiting_fiber_takes_its_wait_out_of_the_index() {
     let m = module();
     temen_verify::verify_module(&m).expect("verify");
-    let want = Ok(vec![Value::I64(42)]);
-    let (mut h, args) = host(&m);
-    let mut fuel = 50_000_000u64;
+    let child = temen_ir::child_image_at(&m, 1).expect("child image");
+    let want = ContextExit::Returned(vec![42]);
     assert_eq!(
-        run_with_host(&m, 0, &args, &mut fuel, &mut h),
+        run_mode(&m, &child, false, RunMode::Cooperative),
         want,
-        "the oracle"
+        "bytecode cooperative"
     );
-    let (mut h, args) = host(&m);
-    let mut fuel = 50_000_000u64;
-    let pump = temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut h)
-        .expect("the pump runs the root");
-    assert_eq!(pump, want, "the pump");
-    let (mut h, args) = host(&m);
-    let mut fuel = 50_000_000u64;
-    let par = temen_run::bytecode_cap_run_parallel(&m, 0, &args, &mut fuel, &mut h)
-        .expect("executor 2 runs the root");
-    assert_eq!(par, want, "executor 2");
+    assert_eq!(
+        run_mode(&m, &child, false, RunMode::Parallel),
+        want,
+        "bytecode parallel"
+    );
+    if temen_jit::fiber_supported() {
+        assert_eq!(
+            run_mode(&m, &child, true, RunMode::Parallel),
+            want,
+            "cranelift"
+        );
+    }
 }

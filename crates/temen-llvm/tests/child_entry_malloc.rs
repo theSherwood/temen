@@ -93,7 +93,9 @@ fn child_entry_malloc_grows_heap_in_its_window() {
     let parent = temen_run::conductor(&[], &[]);
     let powerbox = || {
         let mut host = Host::new();
-        let (inst, modh, budget) = temen_run::grant_conductor(&mut host, &child);
+        let inst = host.grant_instantiator();
+        let modh = host.grant_module(&child);
+        let budget = host.grant_budget(-1, -1, -1);
         (host, [inst, modh, budget].map(Value::I32).to_vec())
     };
     for driver in drivers::ALL {

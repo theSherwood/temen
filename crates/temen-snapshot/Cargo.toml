@@ -20,6 +20,29 @@ temen-kernel.workspace = true
 temen-durable.workspace = true
 temen-text.workspace = true
 temen-verify.workspace = true
-# Legacy `temen-interp` snapshot integration tests still exercise the `interp` feature until
-# Stage 3c-B4 retires them. Dev-only so normal builds and `--edges normal` stay free of `temen-interp`.
-temen-snapshot = { path = ".", features = ["interp"] }
+# Legacy `temen-interp` snapshot integration tests are gated behind `required-features = ["interp"]`
+# until Stage 3c-B4c deletes `interp_codec.rs`. Default `cargo test -p temen-snapshot` stays 100%
+# free of `temen-interp` and tests the canonical v56 `temen_snapshot::runtime` codec.
+[[test]]
+name = "binding_validation"
+required-features = ["interp"]
+
+[[test]]
+name = "detached_roundtrip"
+required-features = ["interp"]
+
+[[test]]
+name = "jit_roundtrip"
+required-features = ["interp"]
+
+[[test]]
+name = "prots"
+required-features = ["interp"]
+
+[[test]]
+name = "roundtrip"
+required-features = ["interp"]
+
+[[test]]
+name = "window_bound"
+required-features = ["interp"]

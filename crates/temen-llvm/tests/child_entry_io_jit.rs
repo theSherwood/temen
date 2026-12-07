@@ -7,8 +7,12 @@
 
 #![cfg(target_os = "linux")]
 
-use temen_interp::{Host, StreamRole, Value};
-use temen_jit::JitOutcome;
+use temen_ir::{cap_id, handles};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode, StdPowerbox,
+    STD_HANDLE_STDOUT,
+};
 
 const GUEST: &str = r##"
 #![no_std]
@@ -91,35 +95,59 @@ fn child_entry_write_binds_stdout_on_the_jit() {
     temen_verify::verify_module(&child).expect("child verifies");
     let parent = temen_run::conductor(&["stdout"], &[]);
 
-    let mut host = Host::new();
-    let sink = host.shared_stdout();
-    let out_h = host.grant_stream(StreamRole::Out);
-    let (inst, modh, budget) = temen_run::grant_conductor(&mut host, &child);
-
-    let args = [inst as i64, modh as i64, budget as i64, out_h as i64];
-    let (jo, _) = temen_run::jit_cap_run(
-        &parent,
-        0,
-        &args,
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit run");
+    let pb = StdPowerbox::new(Vec::new());
+    let child_eng = compile_cranelift(&child).expect("compile child");
+    let parent_eng = compile_cranelift(&parent).expect("compile parent");
+    let mut cfg = RunConfig {
+        mode: RunMode::Parallel,
+        reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+        initial_grants: vec![
+            InitialGrant {
+                name: "instantiator".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 24,
+                    fuel: u64::MAX,
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
+                }),
+            },
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    };
+    pb.configure_run(&mut cfg);
+    let args = [
+        handles::pack(0, 1) as i32 as i64,
+        handles::pack(1, 1) as i32 as i64,
+        handles::pack(2, 1) as i32 as i64,
+        handles::pack(3, 1) as i32 as i64,
+    ];
+    let out = run(parent_eng, 0, &args, cfg);
     // The conductor answers `(status, value)`, as the join did (#2066).
-    let status = match jo {
-        JitOutcome::Returned(ref v) if v.len() == 2 && v[0] == 0 => v[1],
+    let status = match out.exit {
+        ContextExit::Returned(ref v) if v.len() == 2 && v[0] == 0 => v[1],
         ref o => panic!("the child did not return on the jit: {o:?}"),
     };
-    assert!(
-        matches!(status, 0),
+    assert_eq!(
+        status, 0,
         "child status 0 joined back on the JIT: {status:?}"
     );
-    let _ = Value::I64(0);
     assert_eq!(
-        &sink.lock().unwrap()[..],
+        pb.stdout().as_slice(),
         b"hi",
         "the child-entry write bound to the re-granted stdout on the JIT"
     );
@@ -148,24 +176,41 @@ fn child_entry_malloc_binds_vm_map_on_the_jit() {
     // `vm_map`, bound to its auto-granted AddressSpace — so the grant list is empty.
     let parent = temen_run::conductor(&[], &[]);
 
-    let mut host = Host::new();
-    let (inst, modh, budget) = temen_run::grant_conductor(&mut host, &child);
-
-    let args = [inst as i64, modh as i64, budget as i64];
-    let (jo, _) = temen_run::jit_cap_run(
-        &parent,
-        0,
-        &args,
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit run");
+    let child_eng = compile_cranelift(&child).expect("compile child");
+    let parent_eng = compile_cranelift(&parent).expect("compile parent");
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+        initial_grants: vec![
+            InitialGrant {
+                name: "instantiator".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 24,
+                    fuel: u64::MAX,
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let args = [
+        handles::pack(0, 1) as i32 as i64,
+        handles::pack(1, 1) as i32 as i64,
+        handles::pack(2, 1) as i32 as i64,
+    ];
+    let out = run(parent_eng, 0, &args, cfg);
     // The conductor answers `(status, value)`, as the join did (#2066).
-    let status = match jo {
-        JitOutcome::Returned(ref v) if v.len() == 2 && v[0] == 0 => v[1],
+    let status = match out.exit {
+        ContextExit::Returned(ref v) if v.len() == 2 && v[0] == 0 => v[1],
         ref o => panic!("the child did not return on the jit: {o:?}"),
     };
     assert_eq!(

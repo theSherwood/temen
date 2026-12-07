@@ -29,9 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use temen_ir::{cap_id, ResolvedCap};
-use temen_kernel::{
-    CapPool, GuestMem as KernelGuestMem, HostBuffer, HostCharge, Trap, TABLE_ENTRY,
-};
+use temen_kernel::{CapPool, HostBuffer, HostCharge, Trap, TABLE_ENTRY};
 
 #[cfg(feature = "legacy-host")]
 mod legacy_host;
@@ -51,7 +49,7 @@ pub(crate) trait PosixMem {
     fn window_size(&self) -> u64;
 }
 
-impl PosixMem for &dyn KernelGuestMem {
+impl PosixMem for &dyn temen_kernel::GuestMem {
     fn read_bytes(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
         (*self).read_vec(ptr, len).ok()
     }
@@ -68,15 +66,15 @@ impl PosixMem for &dyn KernelGuestMem {
 #[cfg(test)]
 impl PosixMem for temen_kernel::SliceGuestMem {
     fn read_bytes(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-        KernelGuestMem::read_vec(self, ptr, len).ok()
+        temen_kernel::GuestMem::read_vec(self, ptr, len).ok()
     }
 
     fn write_bytes(&mut self, ptr: u64, data: &[u8]) -> Option<()> {
-        KernelGuestMem::write_bytes(self, ptr, data).ok()
+        temen_kernel::GuestMem::write_bytes(self, ptr, data).ok()
     }
 
     fn window_size(&self) -> u64 {
-        KernelGuestMem::reserved_size(self).max(KernelGuestMem::window_size(self))
+        temen_kernel::GuestMem::reserved_size(self).max(temen_kernel::GuestMem::window_size(self))
     }
 }
 
@@ -5810,14 +5808,9 @@ impl Ctx<'_> {
 }
 
 #[cfg(all(test, feature = "legacy-host"))]
-mod tests {
+mod legacy_host_tests {
     use super::*;
-    use crate::legacy_host::fork_factory;
-    use temen_interp::{
-        run_capture_reserved_with_host, Host, HostProc, HostProcGrant, ProcHandler, Value,
-    };
-    use temen_jit::JitOutcome;
-    use temen_text::parse_module;
+    use temen_interp::{Host, HostProc, ProcHandler};
 
     /// A forked process's handler, which this personality always mints synchronous.
     /// Call a handler with one result slot, as these tests read it (#2319).
@@ -5854,14 +5847,12 @@ mod tests {
             };
         };
     }
-    use temen_verify::verify_module;
 
     // Heap arena, shifted up by the #1094 NULL guard (16384) so every malloc/getenv-materialized
     // pointer lands above the unconditionally-unmapped `[0, 16384)` region: base 4096 -> 20480,
-    // end 65536 -> 81920 (arena size preserved). Still well within the WIN window below.
+    // end 65536 -> 81920 (arena size preserved).
     const HEAP_BASE: u64 = 20480;
     const HEAP_END: u64 = 80 << 10;
-    const WIN: usize = 128 << 10;
 
     /// #863 slice 1 — the World/Proc fork contract, unit-level. [`Proc::fork`] copies the
     /// per-process side (cwd/env/dispositions copied, **pending cleared**) while fd-table entries
@@ -6862,6 +6853,33 @@ mod tests {
             "no stop fired for a caught TSTP"
         );
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temen_ir::handles;
+    use temen_kernel::{ContextExit, SliceGuestMem};
+    use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
+    use temen_text::parse_module;
+    use temen_verify::verify_module;
+
+    macro_rules! ctx {
+        ($posix:expr, $w:ident, $p:ident, $st:ident) => {
+            let mut $w = $posix.world.lock().unwrap();
+            let mut $p = $posix.root.lock().unwrap();
+            #[allow(unused_mut)]
+            let mut $st = Ctx {
+                w: &mut $w,
+                p: &mut $p,
+                wake_after: Vec::new(),
+            };
+        };
+    }
+
+    const HEAP_BASE: u64 = 20480;
+    const HEAP_END: u64 = 80 << 10;
+    const WIN: usize = 128 << 10;
 
     /// func 0 `(host_proc_handle) -> i64`: `malloc(2)`, store `"hi"` into the returned buffer,
     /// `write(1, ptr, 2)`, then encode `write_result * 1_000_000 + ptr`. `malloc` hands out the aligned
@@ -6887,43 +6905,45 @@ block 0 (vph: i32) {\n\
   }\n\
 }\n";
 
-    fn run_interp(src: &str, stdin: &[u8]) -> (Result<Vec<Value>, temen_interp::Trap>, Vec<u8>) {
+    fn run_on_with(
+        src: &str,
+        stdin: &[u8],
+        cranelift: bool,
+        pass_handle: bool,
+        setup: impl FnOnce(&Posix),
+    ) -> (ContextExit, Posix) {
         let m = parse_module(src).expect("parse");
         verify_module(&m).expect("verify");
-        let mut host = Host::new();
-        let (h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, stdin.to_vec());
-        let mut fuel = 5_000_000u64;
-        let r = run_capture_reserved_with_host(
-            &m,
-            0,
-            &[Value::I32(h)],
-            &mut fuel,
-            &[0u8; WIN],
-            0,
-            &mut host,
-        )
-        .0;
-        (r, posix.stdout())
+        let posix = new_posix(HEAP_BASE, HEAP_END, stdin.to_vec());
+        setup(&posix);
+        let engine = if cranelift {
+            compile_cranelift(&m).expect("compile cranelift")
+        } else {
+            compile_bytecode(&m).expect("compile bytecode")
+        };
+        let mut cfg = RunConfig {
+            mode: if cranelift {
+                RunMode::Parallel
+            } else {
+                RunMode::Cooperative
+            },
+            ..RunConfig::default()
+        };
+        posix.configure_run(&mut cfg);
+        let h = handles::pack(0, 1) as i32 as i64;
+        let args: &[i64] = if pass_handle { &[h] } else { &[] };
+        let out = run(engine, 0, args, cfg);
+        (out.exit, posix)
     }
 
-    fn run_jit(src: &str, stdin: &[u8]) -> (JitOutcome, Vec<u8>) {
-        let m = parse_module(src).expect("parse");
-        verify_module(&m).expect("verify");
-        let mut host = Host::new();
-        let (h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, stdin.to_vec());
-        let jo = temen_run::jit_cap_run(
-            &m,
-            0,
-            &[h as i64],
-            &temen_interp::MemLayout::image(vec![0u8; WIN]),
-            0,
-            0,
-            &mut host,
-            None,
-        )
-        .expect("jit")
-        .0;
-        (jo, posix.stdout())
+    fn run_bc(src: &str, stdin: &[u8]) -> (ContextExit, Vec<u8>) {
+        let (exit, posix) = run_on_with(src, stdin, false, true, |_| {});
+        (exit, posix.stdout())
+    }
+
+    fn run_jit(src: &str, stdin: &[u8]) -> (ContextExit, Vec<u8>) {
+        let (exit, posix) = run_on_with(src, stdin, true, true, |_| {});
+        (exit, posix.stdout())
     }
 
     /// func 0 `(handle) -> i64`: `read(0, buf, 8)` into a `malloc`'d buffer, then `write(1, buf, n)` —
@@ -6954,15 +6974,20 @@ block 0 (vph: i32) {\n\
 
     #[test]
     fn read_echo_matches_across_backends() {
-        let (ir, iout) = run_interp(READ_ECHO, b"cat\n");
+        let (br, bout) = run_bc(READ_ECHO, b"cat\n");
         let (jo, jout) = run_jit(READ_ECHO, b"cat\n");
-        assert_eq!(ir, Ok(vec![Value::I64(4)]), "interp: read 4 bytes of stdin");
-        assert_eq!(iout, b"cat\n", "interp: echoed stdin to stdout");
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[4]),
-            "jit: read count must match interp, got {jo:?}"
+        assert_eq!(
+            br,
+            ContextExit::Returned(vec![4]),
+            "bytecode: read 4 bytes of stdin"
         );
-        assert_eq!(jout, iout, "jit: echoed output must match interp");
+        assert_eq!(bout, b"cat\n", "bytecode: echoed stdin to stdout");
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![4]),
+            "jit: read count must match bytecode"
+        );
+        assert_eq!(jout, bout, "jit: echoed output must match bytecode");
     }
 
     /// func 0 `(handle) -> i64`: `a = malloc(32)`, `b = malloc(32)`, `free(a)`, `c = malloc(32)`, then
@@ -6988,28 +7013,34 @@ block 0 (vph: i32) {\n\
 
     #[test]
     fn free_list_reuses_a_freed_block_on_both() {
-        let (ir, _iout) = run_interp(MALLOC_FREE_REUSE, b"");
+        let (br, _bout) = run_bc(MALLOC_FREE_REUSE, b"");
         let (jo, _jout) = run_jit(MALLOC_FREE_REUSE, b"");
         // c reused a (diff 0); b is 32 bytes above a → 0*1_000_000 + 32 = 32.
         assert_eq!(
-            ir,
-            Ok(vec![Value::I64(32)]),
-            "interp: free then malloc reuses the block"
+            br,
+            ContextExit::Returned(vec![32]),
+            "bytecode: free then malloc reuses the block"
         );
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[32]),
-            "jit: allocator must match interp, got {jo:?}"
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![32]),
+            "jit: allocator must match bytecode"
         );
     }
 
     #[test]
     fn exit_terminates_on_both_backends() {
-        let (ir, _iout) = run_interp(EXIT_42, b"");
+        let (br, _bout) = run_bc(EXIT_42, b"");
         let (jo, _jout) = run_jit(EXIT_42, b"");
-        assert_eq!(ir, Err(temen_interp::Trap::Exit(42)), "interp: exit(42)");
-        assert!(
-            matches!(jo, JitOutcome::Exited(42)),
-            "jit: exit(42) must terminate the domain, got {jo:?}"
+        assert_eq!(
+            br,
+            ContextExit::Trapped(Trap::Exit(42)),
+            "bytecode: exit(42)"
+        );
+        assert_eq!(
+            jo,
+            ContextExit::Trapped(Trap::Exit(42)),
+            "jit: exit(42) must terminate the domain"
         );
     }
 
@@ -7043,24 +7074,24 @@ block 0 (vph: i32) {\n\
 
     #[test]
     fn malloc_store_write_matches_across_backends() {
-        let (ir, iout) = run_interp(MALLOC_WRITE, b"");
+        let (br, bout) = run_bc(MALLOC_WRITE, b"");
         let (jo, jout) = run_jit(MALLOC_WRITE, b"");
-        // Interpreter reference: malloc → 20480, write → 2, so 2*1_000_000 + 20480 = 2_020480; "hi" out.
+        // Bytecode reference: malloc → 20480, write → 2, so 2*1_000_000 + 20480 = 2_020480; "hi" out.
         assert_eq!(
-            ir,
-            Ok(vec![Value::I64(2_020_480)]),
-            "interp: malloc+write result"
+            br,
+            ContextExit::Returned(vec![2_020_480]),
+            "bytecode: malloc+write result"
         );
         assert_eq!(
-            iout, b"hi",
-            "interp: bytes written to stdout via the personality"
+            bout, b"hi",
+            "bytecode: bytes written to stdout via the personality"
         );
-        // JIT parity: the HostProc dispatches through the same Host path, so identical result + output.
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[2_020_480]),
-            "jit: must match interp, got {jo:?}"
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![2_020_480]),
+            "jit: must match bytecode"
         );
-        assert_eq!(jout, iout, "jit: stdout must match interp");
+        assert_eq!(jout, bout, "jit: stdout must match bytecode");
     }
 
     /// func 0 `(handle) -> i64`: `open("f", O_CREAT|O_RDWR)`, `write` "Hi!", `lseek` to 0, `read` it
@@ -7102,58 +7133,30 @@ block 0 (vph: i32) {\n\
 
     #[test]
     fn file_open_write_seek_read_matches_across_backends() {
-        // Interpreter.
-        let mut ih = Host::new();
-        let (h, iposix) = grant(&mut ih, HEAP_BASE, HEAP_END, Vec::new());
-        let m = parse_module(FILE_ROUNDTRIP).expect("parse");
-        verify_module(&m).expect("verify");
-        let mut fuel = 5_000_000u64;
-        let ir = run_capture_reserved_with_host(
-            &m,
-            0,
-            &[Value::I32(h)],
-            &mut fuel,
-            &[0u8; WIN],
-            0,
-            &mut ih,
-        )
-        .0;
-        // JIT.
-        let mut jh = Host::new();
-        let (jhh, jposix) = grant(&mut jh, HEAP_BASE, HEAP_END, Vec::new());
-        let jo = temen_run::jit_cap_run(
-            &m,
-            0,
-            &[jhh as i64],
-            &temen_interp::MemLayout::image(vec![0u8; WIN]),
-            0,
-            0,
-            &mut jh,
-            None,
-        )
-        .expect("jit")
-        .0;
+        let (br, bposix) = run_on_with(FILE_ROUNDTRIP, b"", false, true, |_| {});
+        let (jo, jposix) = run_on_with(FILE_ROUNDTRIP, b"", true, true, |_| {});
 
         // fd 3, 3 bytes read → 3_000003; the file and the echoed stdout both hold "Hi!".
         assert_eq!(
-            ir,
-            Ok(vec![Value::I64(3_000_003)]),
-            "interp: file roundtrip"
+            br,
+            ContextExit::Returned(vec![3_000_003]),
+            "bytecode: file roundtrip"
         );
-        assert_eq!(iposix.stdout(), b"Hi!", "interp: echoed the file's bytes");
+        assert_eq!(bposix.stdout(), b"Hi!", "bytecode: echoed the file's bytes");
         assert_eq!(
-            iposix.read_file("f").as_deref(),
+            bposix.read_file("f").as_deref(),
             Some(&b"Hi!"[..]),
-            "interp: memfs file written"
+            "bytecode: memfs file written"
         );
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[3_000_003]),
-            "jit: file roundtrip must match interp, got {jo:?}"
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![3_000_003]),
+            "jit: file roundtrip must match bytecode"
         );
         assert_eq!(
             jposix.stdout(),
             b"Hi!",
-            "jit: echoed bytes must match interp"
+            "jit: echoed bytes must match bytecode"
         );
         assert_eq!(
             jposix.read_file("f").as_deref(),
@@ -7185,46 +7188,22 @@ block 0 (vph: i32) {\n\
 
     #[test]
     fn unlink_removes_then_open_is_enoent_on_both() {
-        let m = parse_module(UNLINK_THEN_OPEN).expect("parse");
-        verify_module(&m).expect("verify");
-        let mut ih = Host::new();
-        let (h, iposix) = grant(&mut ih, HEAP_BASE, HEAP_END, Vec::new());
-        iposix.write_file("g", b"x");
-        let mut fuel = 5_000_000u64;
-        let ir = run_capture_reserved_with_host(
-            &m,
-            0,
-            &[Value::I32(h)],
-            &mut fuel,
-            &[0u8; WIN],
-            0,
-            &mut ih,
-        )
-        .0;
-        let mut jh = Host::new();
-        let (jhh, jposix) = grant(&mut jh, HEAP_BASE, HEAP_END, Vec::new());
-        jposix.write_file("g", b"x");
-        let jo = temen_run::jit_cap_run(
-            &m,
-            0,
-            &[jhh as i64],
-            &temen_interp::MemLayout::image(vec![0u8; WIN]),
-            0,
-            0,
-            &mut jh,
-            None,
-        )
-        .expect("jit")
-        .0;
+        let (br, bposix) = run_on_with(UNLINK_THEN_OPEN, b"", false, true, |p| {
+            p.write_file("g", b"x");
+        });
+        let (jo, jposix) = run_on_with(UNLINK_THEN_OPEN, b"", true, true, |p| {
+            p.write_file("g", b"x");
+        });
         assert_eq!(
-            ir,
-            Ok(vec![Value::I64(2)]),
-            "interp: unlink 0, then open -ENOENT"
+            br,
+            ContextExit::Returned(vec![2]),
+            "bytecode: unlink 0, then open -ENOENT"
         );
-        assert_eq!(iposix.read_file("g"), None, "interp: file is gone");
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[2]),
-            "jit: must match interp, got {jo:?}"
+        assert_eq!(bposix.read_file("g"), None, "bytecode: file is gone");
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![2]),
+            "jit: must match bytecode"
         );
         assert_eq!(jposix.read_file("g"), None, "jit: file is gone");
     }
@@ -7258,48 +7237,28 @@ block 0 (vph: i32) {\n\
 
     #[test]
     fn dup2_redirects_stdout_to_a_file_on_both_backends() {
-        let (ir, iout) = run_interp(DUP2_REDIRECT, b"");
-        let (jo, jout) = run_jit(DUP2_REDIRECT, b"");
-        assert_eq!(ir, Ok(vec![Value::I64(2)]), "interp: write count 2");
+        let (br, bposix) = run_on_with(DUP2_REDIRECT, b"", false, true, |_| {});
+        let (jo, jposix) = run_on_with(DUP2_REDIRECT, b"", true, true, |_| {});
         assert_eq!(
-            iout, b"",
-            "interp: nothing reached stdout — fd 1 was redirected to the file"
+            br,
+            ContextExit::Returned(vec![2]),
+            "bytecode: write count 2"
         );
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[2]),
-            "jit: must match interp, got {jo:?}"
-        );
-        assert_eq!(jout, b"", "jit: nothing reached stdout either");
-        // Both backends wrote "Yo" into the memfs file the redirected fd 1 named.
-        let (mut ih, mut jh) = (Host::new(), Host::new());
-        let (h, iposix) = grant(&mut ih, HEAP_BASE, HEAP_END, Vec::new());
-        let (jhh, jposix) = grant(&mut jh, HEAP_BASE, HEAP_END, Vec::new());
-        let m = parse_module(DUP2_REDIRECT).expect("parse");
-        let mut fuel = 5_000_000u64;
-        let _ = run_capture_reserved_with_host(
-            &m,
-            0,
-            &[Value::I32(h)],
-            &mut fuel,
-            &[0u8; WIN],
-            0,
-            &mut ih,
-        );
-        temen_run::jit_cap_run(
-            &m,
-            0,
-            &[jhh as i64],
-            &temen_interp::MemLayout::image(vec![0u8; WIN]),
-            0,
-            0,
-            &mut jh,
-            None,
-        )
-        .expect("jit");
         assert_eq!(
-            iposix.read_file("f").as_deref(),
+            bposix.stdout(),
+            b"",
+            "bytecode: nothing reached stdout — fd 1 was redirected to the file"
+        );
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![2]),
+            "jit: must match bytecode"
+        );
+        assert_eq!(jposix.stdout(), b"", "jit: nothing reached stdout either");
+        assert_eq!(
+            bposix.read_file("f").as_deref(),
             Some(&b"Yo"[..]),
-            "interp: file holds redirected bytes"
+            "bytecode: file holds redirected bytes"
         );
         assert_eq!(
             jposix.read_file("f").as_deref(),
@@ -7313,12 +7272,11 @@ block 0 (vph: i32) {\n\
         // A host-level unit for the POSIX process/fd surface (slice 1). Exercises the whole fd model:
         // pipe round-trip, dup2 redirect + shared buffer, dup lowest-free, F_DUPFD ≥ arg, ESPIPE on a
         // pipe lseek, EBADF fail-closed, and stdio fds as ordinary (closable, reusable) table entries.
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         ctx!(posix, w_g, p_g, st);
         let mut win = vec![0u8; WIN];
         win[16..21].copy_from_slice(b"hello");
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        let mut mem = SliceGuestMem::from_vec(win);
 
         // pipe(fds@0) → 0, and stores [rfd=3, wfd=4] (the first free fds after stdio 0/1/2).
         assert_eq!(st.pipe(&[0], Some(&mut mem)).unwrap(), 0, "pipe returns 0");
@@ -7422,358 +7380,363 @@ block 0 (vph: i32) {\n\
         assert_eq!(st.close(&[1]), EBADF, "double close is EBADF");
     }
 
-    /// #1883 — a command is granted once, however many paths name it: every path runs that grant.
-    #[test]
-    fn an_executable_is_granted_once_at_every_path() {
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
-        let m = temen_text::parse_module(
-            "memory 16\nfunc () -> () {\nblock 0 () {\n  return\n  }\n}\n",
-        )
-        .expect("parse");
-        let paths = ["/work/bin/c", "/bin/c"];
-        posix.grant_executable(&mut host, &temen_interp::PreparedModule::new(m), &paths);
-        let w = posix.world.lock().unwrap();
-        let handles: Vec<i32> = paths
-            .iter()
-            .map(|p| match w.commands.iter().find(|(n, _)| n == p) {
-                Some((_, Command::Module { handle, win_log2 })) => {
-                    assert_eq!(*win_log2, 16, "{p} runs in the module's declared window");
-                    *handle
-                }
-                _ => panic!("{p} is not a registered module"),
-            })
-            .collect();
-        assert_eq!(handles[0], handles[1], "one grant behind both paths");
-        assert!(w.executables.contains("/bin/c") && w.executables.contains("/work/bin/c"));
-    }
+    #[cfg(feature = "legacy-host")]
+    mod legacy_exec_tests {
+        use super::*;
+        use crate::legacy_host::fork_factory;
+        use temen_interp::Host;
 
-    /// #1768 — `execve` changes nothing the exec replaces until an engine COMMITS the image-replace.
-    /// With no caller-request door (no engine to serve it) it is `-ENOSYS` before anything is resolved
-    /// or written. With a door it only stages: the request goes out, and the caller's args region and
-    /// argv stay as they were — an engine that then refuses returns to an untouched caller — until
-    /// [`SignalDoor::exec_commit`] hands the blob over and replaces the argv, once.
-    #[test]
-    fn execve_stages_its_argv_and_only_a_commit_applies_it() {
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
-        posix.register_executable("/bin/c", 5, 16);
-        let args_base = temen_ir::module_args_base() as usize;
-        let mut win = vec![0u8; WIN];
-        win[100_000..100_007].copy_from_slice(b"/bin/c\0");
-        win[100_100..100_102].copy_from_slice(b"x\0");
-        win[100_200..100_208].copy_from_slice(&100_100u64.to_le_bytes()); // argv = ["x", NULL]
-        let call = [100_000, 100_200, 0];
-        let argv_before = posix.root.lock().unwrap().args.clone();
-
-        // No door: refused up front, nothing touched.
-        {
-            ctx!(posix, w_g, p_g, st);
-            let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
-            assert_eq!(st.execve(&call, Some(&mut mem)).unwrap(), ENOSYS);
+        /// #1883 — a command is granted once, however many paths name it: every path runs that grant.
+        #[test]
+        fn an_executable_is_granted_once_at_every_path() {
+            let mut host = Host::new();
+            let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+            let m = temen_text::parse_module(
+                "memory 16\nfunc () -> () {\nblock 0 () {\n  return\n  }\n}\n",
+            )
+            .expect("parse");
+            let paths = ["/work/bin/c", "/bin/c"];
+            posix.grant_executable(&mut host, &temen_interp::PreparedModule::new(m), &paths);
+            let w = posix.world.lock().unwrap();
+            let handles: Vec<i32> = paths
+                .iter()
+                .map(|p| match w.commands.iter().find(|(n, _)| n == p) {
+                    Some((_, Command::Module { handle, win_log2 })) => {
+                        assert_eq!(*win_log2, 16, "{p} runs in the module's declared window");
+                        *handle
+                    }
+                    _ => panic!("{p} is not a registered module"),
+                })
+                .collect();
+            assert_eq!(handles[0], handles[1], "one grant behind both paths");
+            assert!(w.executables.contains("/bin/c") && w.executables.contains("/work/bin/c"));
         }
-        assert!(
-            win[args_base..args_base + 64].iter().all(|&b| b == 0),
-            "args region written"
-        );
-        assert_eq!(
-            posix.root.lock().unwrap().args,
-            argv_before,
-            "argv replaced"
-        );
 
-        // A door: the request goes out, and still nothing the exec replaces has changed.
-        let (door, _armed) = cap_signal_source(&posix);
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let rec = Arc::clone(&seen);
-        door.set_park_request(Arc::new(move |ev| rec.lock().unwrap().push(ev)));
-        {
-            ctx!(posix, w_g, p_g, st);
-            let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
-            assert_eq!(st.execve(&call, Some(&mut mem)).unwrap(), ENOSYS);
-        }
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![temen_interp::ParkEvent::ExecSelf {
-                cmd: temen_interp::ExecCmd::Granted(5)
-            }]
-        );
-        assert!(
-            win[args_base..args_base + 64].iter().all(|&b| b == 0),
-            "args region written"
-        );
-        assert_eq!(
-            posix.root.lock().unwrap().args,
-            argv_before,
-            "argv replaced"
-        );
+        /// #1768 — `execve` changes nothing the exec replaces until an engine COMMITS the image-replace.
+        /// With no caller-request door (no engine to serve it) it is `-ENOSYS` before anything is resolved
+        /// or written. With a door it only stages: the request goes out, and the caller's args region and
+        /// argv stay as they were — an engine that then refuses returns to an untouched caller — until
+        /// [`SignalDoor::exec_commit`] hands the blob over and replaces the argv, once.
+        #[test]
+        fn execve_stages_its_argv_and_only_a_commit_applies_it() {
+            let mut host = Host::new();
+            let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+            posix.register_executable("/bin/c", 5, 16);
+            let args_base = temen_ir::module_args_base() as usize;
+            let mut win = vec![0u8; WIN];
+            win[100_000..100_007].copy_from_slice(b"/bin/c\0");
+            win[100_100..100_102].copy_from_slice(b"x\0");
+            win[100_200..100_208].copy_from_slice(&100_100u64.to_le_bytes()); // argv = ["x", NULL]
+            let call = [100_000, 100_200, 0];
+            let argv_before = posix.root.lock().unwrap().args.clone();
 
-        // The commit: the blob for the new image's args region, and the argv, exactly once.
-        assert_eq!(
-            door.exec_commit(),
-            Some(temen_ir::write_args_blob(&[b"x"], &[]))
-        );
-        assert_eq!(posix.root.lock().unwrap().args, vec!["x".to_string()]);
-        assert_eq!(
-            door.exec_commit(),
-            None,
-            "a commit consumes the staged exec"
-        );
-    }
-
-    /// `pspawn` stages the new process whole and leaves the caller as it was: the caller's fork with
-    /// the file actions applied (the pipe's read end onto stdin, both ends closed, a `chdir`), and the
-    /// exec it starts with, its relative path resolved in the directory the actions leave. The engine
-    /// takes the plan with the request and commits it to the process it mints, whose exec then
-    /// carries only the pipe end a descriptor still names.
-    #[test]
-    fn pspawn_stages_the_child_and_leaves_the_caller_as_it_was() {
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
-        posix.register_executable("/bin/c", 5, 16);
-        let mut win = vec![0u8; WIN];
-        let put = |win: &mut [u8], at: usize, words: &[u64]| {
-            for (i, w) in words.iter().enumerate() {
-                win[at + i * 8..at + i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+            // No door: refused up front, nothing touched.
+            {
+                ctx!(posix, w_g, p_g, st);
+                let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+                assert_eq!(st.execve(&call, Some(&mut mem)).unwrap(), ENOSYS);
             }
-        };
-        win[100_100..100_102].copy_from_slice(b"c\0");
-        win[100_200..100_205].copy_from_slice(b"/bin\0");
-        win[100_300..100_302].copy_from_slice(b"x\0");
-        put(&mut win, 100_400, &[100_300, 0]); // argv = ["x", NULL]
-        let (rfd, wfd) = (3, 4); // the pipe's ends, adopted below over handles 11 and 12
-        put(
-            &mut win,
-            100_600,
-            &[
-                PSPAWN_DUP2,
-                rfd,
-                0,
-                0, //
-                PSPAWN_CLOSE,
-                rfd,
-                0,
-                0, //
-                PSPAWN_CLOSE,
-                wfd,
-                0,
-                0, //
-                PSPAWN_CHDIR,
-                0,
-                0,
-                100_200,
-            ],
-        );
-        let request = |win: &mut [u8], nactions: u64| {
-            put(win, 100_000, &[100_100, 100_400, 0, 100_600, nactions]);
-        };
-        request(&mut win, 4);
-        {
-            ctx!(posix, w_g, p_g, st);
-            let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
-            assert_eq!(
-                st.pipe_adopt(&[11, 12, 100_500], Some(&mut mem)).unwrap(),
-                0
-            );
-            // No door: refused up front.
-            assert_eq!(st.pspawn(&[100_000], Some(&mut mem)).unwrap(), ENOSYS);
-        }
-        assert!(posix.root.lock().unwrap().pending_spawn.is_none());
-
-        let (door, _armed) = cap_signal_source(&posix);
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let rec = Arc::clone(&seen);
-        door.set_park_request(Arc::new(move |ev| rec.lock().unwrap().push(ev)));
-        let spawn = |win: &mut Vec<u8>| -> i64 {
-            ctx!(posix, w_g, p_g, st);
-            let mut mem = temen_interp::WindowMem::new(win, WIN as u64);
-            st.pspawn(&[100_000], Some(&mut mem)).unwrap()
-        };
-        // Refusals stage nothing and ask for nothing.
-        put(&mut win, 101_000, &[PSPAWN_DUP2, 9, 0, 0]);
-        put(&mut win, 100_000, &[100_100, 100_400, 0, 101_000, 1]);
-        assert_eq!(spawn(&mut win), EBADF, "dup2 from a closed fd");
-        put(&mut win, 101_000, &[99, 0, 0, 0]);
-        assert_eq!(spawn(&mut win), EINVAL, "an unknown action");
-        put(&mut win, 100_000, &[100_100, 100_400, 0, 100_600, 3]);
-        assert_eq!(spawn(&mut win), ENOENT, "`c` without the chdir is `/c`");
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "a refusal asks for nothing"
-        );
-        assert!(posix.root.lock().unwrap().pending_spawn.is_none());
-
-        request(&mut win, 4);
-        assert_eq!(
-            spawn(&mut win),
-            ENOSYS,
-            "the placeholder: the engine answers"
-        );
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![temen_interp::ParkEvent::SpawnSelf {
-                cmd: temen_interp::ExecCmd::Granted(5)
-            }]
-        );
-        {
-            let root = posix.root.lock().unwrap();
-            assert_eq!(root.cwd, "/", "the caller's directory");
             assert!(
-                matches!(root.fds[3], Some(FdEntry::CorePipe(_))),
-                "the caller's fds"
+                win[args_base..args_base + 64].iter().all(|&b| b == 0),
+                "args region written"
             );
-            assert!(matches!(root.fds[4], Some(FdEntry::CorePipe(_))));
-            assert!(root.pending_exec.is_none(), "the caller's exec");
+            assert_eq!(
+                posix.root.lock().unwrap().args,
+                argv_before,
+                "argv replaced"
+            );
+
+            // A door: the request goes out, and still nothing the exec replaces has changed.
+            let (door, _armed) = cap_signal_source(&posix);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let rec = Arc::clone(&seen);
+            door.set_park_request(Arc::new(move |ev| rec.lock().unwrap().push(ev)));
+            {
+                ctx!(posix, w_g, p_g, st);
+                let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+                assert_eq!(st.execve(&call, Some(&mut mem)).unwrap(), ENOSYS);
+            }
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![temen_interp::ParkEvent::ExecSelf {
+                    cmd: temen_interp::ExecCmd::Granted(5)
+                }]
+            );
+            assert!(
+                win[args_base..args_base + 64].iter().all(|&b| b == 0),
+                "args region written"
+            );
+            assert_eq!(
+                posix.root.lock().unwrap().args,
+                argv_before,
+                "argv replaced"
+            );
+
+            // The commit: the blob for the new image's args region, and the argv, exactly once.
+            assert_eq!(
+                door.exec_commit(),
+                Some(temen_ir::write_args_blob(&[b"x"], &[]))
+            );
+            assert_eq!(posix.root.lock().unwrap().args, vec!["x".to_string()]);
+            assert_eq!(
+                door.exec_commit(),
+                None,
+                "a commit consumes the staged exec"
+            );
         }
-        let plan = door.spawn_take().expect("staged");
-        assert!(door.spawn_take().is_none(), "taken once");
 
-        // The engine mints the process (the fork factory, as `Host::fork_powerbox` runs it) and
-        // commits the plan to it.
-        let forked = fork_factory(Arc::clone(&posix.world), Arc::clone(&posix.root))(7)
-            .expect("the twin fits");
-        let (child, _) = forked.signal.expect("the child's door");
-        child.spawn_commit(plan);
-        assert_eq!(
-            child.exec_keeps(),
-            Some(vec![11]),
-            "stdin's end, and only it"
-        );
-        assert_eq!(
-            child.exec_commit(),
-            Some(temen_ir::write_args_blob(&[b"x"], &[]))
-        );
-        let root = posix.root.lock().unwrap();
-        let w = posix.world.lock().unwrap();
-        let Some(ProcEntry::Live(c)) = w.procs.get(&7) else {
-            panic!("the child is registered live");
-        };
-        let c = c.lock().unwrap();
-        assert_eq!((c.ppid, c.cwd.as_str()), (root.pid, "/bin"));
-        assert_eq!(c.args, vec!["x".to_string()]);
-        assert!(c.fds[3].is_none() && c.fds[4].is_none());
-        assert!(matches!(c.fds[0], Some(FdEntry::CorePipe(_))));
-    }
-
-    /// #763 — a memfs file holding a runnable module's encoding is a program the process built:
-    /// `execve` stages its bytes and asks for [`temen_interp::ExecCmd::Staged`], which the engine
-    /// promotes through the process's `ModuleLoader`. Any other memfs file stays `-EACCES`.
-    /// `exec_resolve`, which can only report a registered handle, refuses a built program. An image
-    /// declaring a window larger than the caller's is `-E2BIG` before anything is staged, and the
-    /// commit clears the staged image.
-    #[test]
-    fn execve_of_a_built_program_stages_its_image() {
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
-        let module = |size_log2| {
-            temen_encode::encode_module(&temen_ir::Module {
-                memory: Some(temen_ir::Memory {
-                    size_log2,
-                    shadow: None,
-                }),
-                ..temen_ir::Module::default()
-            })
-        };
-        let prog = module(16);
-        posix.write_file("/out/prog", &prog);
-        posix.write_file("/out/big", &module(40));
-        posix.write_file("/out/notes", b"not a program");
-        let (door, _armed) = cap_signal_source(&posix);
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let rec = Arc::clone(&seen);
-        door.set_park_request(Arc::new(move |ev| rec.lock().unwrap().push(ev)));
-        let mut win = vec![0u8; WIN];
-        win[100_100..100_102].copy_from_slice(b"x\0");
-        win[100_200..100_208].copy_from_slice(&100_100u64.to_le_bytes()); // argv = ["x", NULL]
-        let mut run = |path: &str, op: &str| -> i64 {
-            win[100_000..100_000 + path.len()].copy_from_slice(path.as_bytes());
-            win[100_000 + path.len()] = 0;
-            ctx!(posix, w_g, p_g, st);
-            let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
-            let r = match op {
-                "execve" => st.execve(&[100_000, 100_200, 0], Some(&mut mem)),
-                _ => st.exec_resolve(&[100_000, path.len() as i64], Some(&mut mem)),
+        /// `pspawn` stages the new process whole and leaves the caller as it was: the caller's fork with
+        /// the file actions applied (the pipe's read end onto stdin, both ends closed, a `chdir`), and the
+        /// exec it starts with, its relative path resolved in the directory the actions leave. The engine
+        /// takes the plan with the request and commits it to the process it mints, whose exec then
+        /// carries only the pipe end a descriptor still names.
+        #[test]
+        fn pspawn_stages_the_child_and_leaves_the_caller_as_it_was() {
+            let mut host = Host::new();
+            let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+            posix.register_executable("/bin/c", 5, 16);
+            let mut win = vec![0u8; WIN];
+            let put = |win: &mut [u8], at: usize, words: &[u64]| {
+                for (i, w) in words.iter().enumerate() {
+                    win[at + i * 8..at + i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+                }
             };
-            r.unwrap()
-        };
+            win[100_100..100_102].copy_from_slice(b"c\0");
+            win[100_200..100_205].copy_from_slice(b"/bin\0");
+            win[100_300..100_302].copy_from_slice(b"x\0");
+            put(&mut win, 100_400, &[100_300, 0]); // argv = ["x", NULL]
+            let (rfd, wfd) = (3, 4); // the pipe's ends, adopted below over handles 11 and 12
+            put(
+                &mut win,
+                100_600,
+                &[
+                    PSPAWN_DUP2,
+                    rfd,
+                    0,
+                    0, //
+                    PSPAWN_CLOSE,
+                    rfd,
+                    0,
+                    0, //
+                    PSPAWN_CLOSE,
+                    wfd,
+                    0,
+                    0, //
+                    PSPAWN_CHDIR,
+                    0,
+                    0,
+                    100_200,
+                ],
+            );
+            let request = |win: &mut [u8], nactions: u64| {
+                put(win, 100_000, &[100_100, 100_400, 0, 100_600, nactions]);
+            };
+            request(&mut win, 4);
+            {
+                ctx!(posix, w_g, p_g, st);
+                let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+                assert_eq!(
+                    st.pipe_adopt(&[11, 12, 100_500], Some(&mut mem)).unwrap(),
+                    0
+                );
+                // No door: refused up front.
+                assert_eq!(st.pspawn(&[100_000], Some(&mut mem)).unwrap(), ENOSYS);
+            }
+            assert!(posix.root.lock().unwrap().pending_spawn.is_none());
 
-        assert_eq!(run("/out/notes", "execve"), EACCES, "not an executable");
-        assert_eq!(
-            run("/out/big", "execve"),
-            E2BIG,
-            "window larger than the caller's"
-        );
-        assert_eq!(
-            run("/out/prog", "exec_resolve"),
-            EACCES,
-            "no handle to report"
-        );
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "a refusal asks for nothing"
-        );
-        assert_eq!(door.exec_image(), None);
+            let (door, _armed) = cap_signal_source(&posix);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let rec = Arc::clone(&seen);
+            door.set_park_request(Arc::new(move |ev| rec.lock().unwrap().push(ev)));
+            let spawn = |win: &mut Vec<u8>| -> i64 {
+                ctx!(posix, w_g, p_g, st);
+                let mut mem = temen_interp::WindowMem::new(win, WIN as u64);
+                st.pspawn(&[100_000], Some(&mut mem)).unwrap()
+            };
+            // Refusals stage nothing and ask for nothing.
+            put(&mut win, 101_000, &[PSPAWN_DUP2, 9, 0, 0]);
+            put(&mut win, 100_000, &[100_100, 100_400, 0, 101_000, 1]);
+            assert_eq!(spawn(&mut win), EBADF, "dup2 from a closed fd");
+            put(&mut win, 101_000, &[99, 0, 0, 0]);
+            assert_eq!(spawn(&mut win), EINVAL, "an unknown action");
+            put(&mut win, 100_000, &[100_100, 100_400, 0, 100_600, 3]);
+            assert_eq!(spawn(&mut win), ENOENT, "`c` without the chdir is `/c`");
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "a refusal asks for nothing"
+            );
+            assert!(posix.root.lock().unwrap().pending_spawn.is_none());
 
-        assert_eq!(
-            run("out/prog", "execve"),
-            ENOSYS,
-            "found relative to the cwd"
-        );
-        seen.lock().unwrap().clear();
-        assert_eq!(
-            run("/out/prog", "execve"),
-            ENOSYS,
-            "the request's placeholder"
-        );
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![temen_interp::ParkEvent::ExecSelf {
-                cmd: temen_interp::ExecCmd::Staged
-            }]
-        );
-        assert_eq!(door.exec_image().as_deref(), Some(prog.as_slice()));
-        assert_eq!(
-            door.exec_commit(),
-            Some(temen_ir::write_args_blob(&[b"x"], &[]))
-        );
-        assert_eq!(
-            door.exec_image(),
-            None,
-            "the commit clears the staged image"
-        );
-    }
+            request(&mut win, 4);
+            assert_eq!(
+                spawn(&mut win),
+                ENOSYS,
+                "the placeholder: the engine answers"
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![temen_interp::ParkEvent::SpawnSelf {
+                    cmd: temen_interp::ExecCmd::Granted(5)
+                }]
+            );
+            {
+                let root = posix.root.lock().unwrap();
+                assert_eq!(root.cwd, "/", "the caller's directory");
+                assert!(
+                    matches!(root.fds[3], Some(FdEntry::CorePipe(_))),
+                    "the caller's fds"
+                );
+                assert!(matches!(root.fds[4], Some(FdEntry::CorePipe(_))));
+                assert!(root.pending_exec.is_none(), "the caller's exec");
+            }
+            let plan = door.spawn_take().expect("staged");
+            assert!(door.spawn_take().is_none(), "taken once");
 
-    /// An exec renames the process's pipe ends, and each end moves once, from the handle it had
-    /// before: the new numbers can be other ends' old ones, and dup'd fds share one token. Here the
-    /// end dup'd onto two fds moves 5 → 6 and must stay there, not follow the other end's 6 → 7.
-    #[test]
-    fn an_exec_moves_each_pipe_end_once() {
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
-        let dup = Arc::new(CorePipeToken::new(5));
-        let other = Arc::new(CorePipeToken::new(6));
-        posix.root.lock().unwrap().fds = vec![
-            Some(FdEntry::CorePipe(Arc::clone(&dup))),
-            Some(FdEntry::CorePipe(Arc::clone(&dup))),
-            Some(FdEntry::CorePipe(Arc::clone(&other))),
-        ];
-        (cap_exec_remap_hook(&posix))(&[(5, 6), (6, 7)]);
-        assert_eq!((dup.get(), other.get()), (6, 7));
+            // The engine mints the process (the fork factory, as `Host::fork_powerbox` runs it) and
+            // commits the plan to it.
+            let forked = fork_factory(Arc::clone(&posix.world), Arc::clone(&posix.root))(7)
+                .expect("the twin fits");
+            let (child, _) = forked.signal.expect("the child's door");
+            child.spawn_commit(plan);
+            assert_eq!(
+                child.exec_keeps(),
+                Some(vec![11]),
+                "stdin's end, and only it"
+            );
+            assert_eq!(
+                child.exec_commit(),
+                Some(temen_ir::write_args_blob(&[b"x"], &[]))
+            );
+            let root = posix.root.lock().unwrap();
+            let w = posix.world.lock().unwrap();
+            let Some(ProcEntry::Live(c)) = w.procs.get(&7) else {
+                panic!("the child is registered live");
+            };
+            let c = c.lock().unwrap();
+            assert_eq!((c.ppid, c.cwd.as_str()), (root.pid, "/bin"));
+            assert_eq!(c.args, vec!["x".to_string()]);
+            assert!(c.fds[3].is_none() && c.fds[4].is_none());
+            assert!(matches!(c.fds[0], Some(FdEntry::CorePipe(_))));
+        }
+
+        /// #763 — a memfs file holding a runnable module's encoding is a program the process built:
+        /// `execve` stages its bytes and asks for [`temen_interp::ExecCmd::Staged`], which the engine
+        /// promotes through the process's `ModuleLoader`. Any other memfs file stays `-EACCES`.
+        /// `exec_resolve`, which can only report a registered handle, refuses a built program. An image
+        /// declaring a window larger than the caller's is `-E2BIG` before anything is staged, and the
+        /// commit clears the staged image.
+        #[test]
+        fn execve_of_a_built_program_stages_its_image() {
+            let mut host = Host::new();
+            let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+            let module = |size_log2| {
+                temen_encode::encode_module(&temen_ir::Module {
+                    memory: Some(temen_ir::Memory {
+                        size_log2,
+                        shadow: None,
+                    }),
+                    ..temen_ir::Module::default()
+                })
+            };
+            let prog = module(16);
+            posix.write_file("/out/prog", &prog);
+            posix.write_file("/out/big", &module(40));
+            posix.write_file("/out/notes", b"not a program");
+            let (door, _armed) = cap_signal_source(&posix);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let rec = Arc::clone(&seen);
+            door.set_park_request(Arc::new(move |ev| rec.lock().unwrap().push(ev)));
+            let mut win = vec![0u8; WIN];
+            win[100_100..100_102].copy_from_slice(b"x\0");
+            win[100_200..100_208].copy_from_slice(&100_100u64.to_le_bytes()); // argv = ["x", NULL]
+            let mut run = |path: &str, op: &str| -> i64 {
+                win[100_000..100_000 + path.len()].copy_from_slice(path.as_bytes());
+                win[100_000 + path.len()] = 0;
+                ctx!(posix, w_g, p_g, st);
+                let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+                let r = match op {
+                    "execve" => st.execve(&[100_000, 100_200, 0], Some(&mut mem)),
+                    _ => st.exec_resolve(&[100_000, path.len() as i64], Some(&mut mem)),
+                };
+                r.unwrap()
+            };
+
+            assert_eq!(run("/out/notes", "execve"), EACCES, "not an executable");
+            assert_eq!(
+                run("/out/big", "execve"),
+                E2BIG,
+                "window larger than the caller's"
+            );
+            assert_eq!(
+                run("/out/prog", "exec_resolve"),
+                EACCES,
+                "no handle to report"
+            );
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "a refusal asks for nothing"
+            );
+            assert_eq!(door.exec_image(), None);
+
+            assert_eq!(
+                run("out/prog", "execve"),
+                ENOSYS,
+                "found relative to the cwd"
+            );
+            seen.lock().unwrap().clear();
+            assert_eq!(
+                run("/out/prog", "execve"),
+                ENOSYS,
+                "the request's placeholder"
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![temen_interp::ParkEvent::ExecSelf {
+                    cmd: temen_interp::ExecCmd::Staged
+                }]
+            );
+            assert_eq!(door.exec_image().as_deref(), Some(prog.as_slice()));
+            assert_eq!(
+                door.exec_commit(),
+                Some(temen_ir::write_args_blob(&[b"x"], &[]))
+            );
+            assert_eq!(
+                door.exec_image(),
+                None,
+                "the commit clears the staged image"
+            );
+        }
+
+        /// An exec renames the process's pipe ends, and each end moves once, from the handle it had
+        /// before: the new numbers can be other ends' old ones, and dup'd fds share one token. Here the
+        /// end dup'd onto two fds moves 5 → 6 and must stay there, not follow the other end's 6 → 7.
+        #[test]
+        fn an_exec_moves_each_pipe_end_once() {
+            let mut host = Host::new();
+            let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+            let dup = Arc::new(CorePipeToken::new(5));
+            let other = Arc::new(CorePipeToken::new(6));
+            posix.root.lock().unwrap().fds = vec![
+                Some(FdEntry::CorePipe(Arc::clone(&dup))),
+                Some(FdEntry::CorePipe(Arc::clone(&dup))),
+                Some(FdEntry::CorePipe(Arc::clone(&other))),
+            ];
+            (cap_exec_remap_hook(&posix))(&[(5, 6), (6, 7)]);
+            assert_eq!((dup.get(), other.get()), (6, 7));
+        }
     }
 
     /// A registered executable is a file: an `execve` finds it where its path resolves against the
     /// cwd, as every file op finds a file — not by the spelling it was registered under.
     #[test]
     fn an_executable_is_found_where_its_path_resolves() {
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         posix.register_executable("/work/bin/c", 5, 16);
         posix.register_executable("tools/t", 6, 16);
-        let mut win = vec![0u8; WIN];
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; WIN]);
         let mut resolve = |path: &str| -> i64 {
-            win[100_000..100_000 + path.len()].copy_from_slice(path.as_bytes());
+            mem.write_bytes(100_000, path.as_bytes()).unwrap();
             ctx!(posix, w_g, p_g, st);
-            let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
             st.exec_resolve(&[100_000, path.len() as i64], Some(&mut mem))
                 .unwrap()
         };
@@ -7796,8 +7759,7 @@ block 0 (vph: i32) {\n\
         // Host-level unit for the L0 signal doorbell (slice 3): install dispositions, raise (guest `kill`
         // and embedder `raise_signal`), and poll — caught signals deliver their handler once, ignored and
         // default ones are dropped, lowest number first.
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         ctx!(posix, w_g, p_g, st);
 
         assert_eq!(st.sigcheck(), 0, "nothing pending");
@@ -7901,16 +7863,17 @@ block 0 (vph: i32) {\n\
 
     #[test]
     fn signal_doorbell_round_trips_on_both_backends() {
-        let (ir, _) = run_interp(SIG_DOORBELL, b"");
+        let (br, _) = run_bc(SIG_DOORBELL, b"");
         let (jo, _) = run_jit(SIG_DOORBELL, b"");
         assert_eq!(
-            ir,
-            Ok(vec![Value::I64(999)]),
-            "interp: signal→kill→sigcheck delivers the installed handler"
+            br,
+            ContextExit::Returned(vec![999]),
+            "bytecode: signal→kill→sigcheck delivers the installed handler"
         );
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[999]),
-            "jit: doorbell must match interp, got {jo:?}"
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![999]),
+            "jit: doorbell must match bytecode"
         );
     }
 
@@ -7944,67 +7907,32 @@ block 0 (vph: i32) {\n\
 
     #[test]
     fn getenv_returns_stable_ptr_and_value_on_both() {
-        let m = parse_module(GETENV_ECHO).expect("parse");
-        verify_module(&m).expect("verify");
-        // Interpreter.
-        let mut ih = Host::new();
-        let (h, iposix) = grant(&mut ih, HEAP_BASE, HEAP_END, Vec::new());
-        iposix.set_env("PATH", "/bin");
-        let mut fuel = 5_000_000u64;
-        let ir = run_capture_reserved_with_host(
-            &m,
-            0,
-            &[Value::I32(h)],
-            &mut fuel,
-            &[0u8; WIN],
-            0,
-            &mut ih,
-        )
-        .0;
-        // JIT.
-        let mut jh = Host::new();
-        let (jhh, jposix) = grant(&mut jh, HEAP_BASE, HEAP_END, Vec::new());
-        jposix.set_env("PATH", "/bin");
-        let jo = temen_run::jit_cap_run(
-            &m,
-            0,
-            &[jhh as i64],
-            &temen_interp::MemLayout::image(vec![0u8; WIN]),
-            0,
-            0,
-            &mut jh,
-            None,
-        )
-        .expect("jit")
-        .0;
+        let (br, bposix) = run_on_with(GETENV_ECHO, b"", false, true, |p| {
+            p.set_env("PATH", "/bin");
+        });
+        let (jo, jposix) = run_on_with(GETENV_ECHO, b"", true, true, |p| {
+            p.set_env("PATH", "/bin");
+        });
         // getenv materializes "/bin\0" at the aligned heap base (20480) and returns it.
         assert_eq!(
-            ir,
-            Ok(vec![Value::I64(HEAP_BASE as i64)]),
-            "interp: getenv returns the arena pointer"
+            br,
+            ContextExit::Returned(vec![HEAP_BASE as i64]),
+            "bytecode: getenv returns the arena pointer"
         );
-        assert_eq!(iposix.stdout(), b"/bin", "interp: echoed the env value");
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[HEAP_BASE as i64]),
-            "jit: getenv pointer must match interp, got {jo:?}"
+        assert_eq!(bposix.stdout(), b"/bin", "bytecode: echoed the env value");
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![HEAP_BASE as i64]),
+            "jit: getenv pointer must match bytecode"
         );
         assert_eq!(
             jposix.stdout(),
             b"/bin",
-            "jit: echoed value must match interp"
+            "jit: echoed value must match bytecode"
         );
     }
 
-    /// FORK.md PR 5 — `temen_posix::grant` is **forkable**: the fork factory (`cap`'s `make`) mints libc
-    /// handlers over the *same* shared `Inner` (memfs + fd table + cwd/env), so a `fork()` twin's libc
-    /// inherits the parent's open-file state — POSIX fork-shares-open-file-descriptions. This pins the
-    /// factory half at the personality level: a handler minted by the factory sees a file the shared
-    /// `Posix` handle wrote host-side. (The interp half — `fork_powerbox` carrying the factory across a
-    /// twin — is pinned by `temen-interp`'s `fork_carries_a_forkable_host_proc_via_its_factory`.)
-    ///
-    /// func 0 `(handle) -> i64`: stage `"greet"` at offset 16384 (above the #1094 NULL guard),
-    /// `open(., 5, O_RDONLY)` → fd, `read(fd, buf=16416, 3)`, `write(1, buf, 3)` echoing to stdout,
-    /// return the byte count.
+    #[cfg(feature = "legacy-host")]
     const READ_GREET: &str = "memory 17\n\
 func (i32) -> (i64) {\n\
 block 0 (vph: i32) {\n\
@@ -8036,16 +7964,18 @@ block 0 (vph: i32) {\n\
   }\n\
 }\n";
 
+    #[cfg(feature = "legacy-host")]
     #[test]
     fn grant_is_forkable_and_the_factory_shares_the_memfs() {
+        use temen_interp::{
+            run_capture_reserved_with_host, Host, HostProcGrant, ProcHandler, Value,
+        };
         let m = parse_module(READ_GREET).expect("parse");
         verify_module(&m).expect("verify");
-        // `cap()` exposes the fork factory `make` — the exact factory `grant` now registers as forkable.
-        // A handler minted from it (a `fork()` twin's libc) must observe the shared memfs.
         let (posix, make) = cap(HEAP_BASE, HEAP_END, Vec::new());
-        posix.write_file("greet", b"hi!"); // host writes into the shared memfs
+        posix.write_file("greet", b"hi!");
         let mut host = Host::new();
-        let (f, state) = make(); // a factory-minted libc handler (the twin's libc)
+        let (f, state) = make();
         let h = host.grant_host_proc(HostProcGrant::new(ProcHandler::Sync(f), state));
         let mut fuel = 5_000_000u64;
         let ir = run_capture_reserved_with_host(
@@ -8107,35 +8037,35 @@ block 0 (vph: i32) {\n\
 
     #[test]
     fn chdir_then_getcwd_roundtrips_on_both() {
-        let (ir, iout) = run_interp(CHDIR_GETCWD, b"");
+        let (br, bout) = run_bc(CHDIR_GETCWD, b"");
         let (jo, jout) = run_jit(CHDIR_GETCWD, b"");
         // chdir 0, getcwd returns buf (16416) → 0*1_000_000 + 16416 = 16416; stdout "/tmp".
         assert_eq!(
-            ir,
-            Ok(vec![Value::I64(16416)]),
-            "interp: chdir then getcwd roundtrip"
+            br,
+            ContextExit::Returned(vec![16416]),
+            "bytecode: chdir then getcwd roundtrip"
         );
-        assert_eq!(iout, b"/tmp", "interp: getcwd wrote the new cwd");
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[16416]),
-            "jit: roundtrip must match interp, got {jo:?}"
+        assert_eq!(bout, b"/tmp", "bytecode: getcwd wrote the new cwd");
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![16416]),
+            "jit: roundtrip must match bytecode"
         );
-        assert_eq!(jout, iout, "jit: getcwd output must match interp");
+        assert_eq!(jout, bout, "jit: getcwd output must match bytecode");
     }
 
     #[test]
     fn setenv_updates_and_getenv_repoints_at_the_new_value() {
         // A host-level unit for the setenv/getenv cache-invalidation contract (no guest module needed):
         // getenv caches a pointer; setenv must invalidate it so the next getenv reflects the new value.
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         ctx!(posix, w_g, p_g, st);
         // Stage the name "K" at offset 0 and value "v2" at offset 8 in a scratch window.
         let mut win = vec![0u8; WIN];
         win[0] = b'K';
         win[8] = b'v';
         win[9] = b'2';
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        let mut mem = SliceGuestMem::from_vec(win);
         // setenv("K", "v1", overwrite=1): name@0 len 1, value staged separately — reuse offset 8 with "v1".
         Env::set(&mut st.p.env, None, true, "K".into(), "v1".into());
         // getenv("K") materializes "v1\0" and caches the pointer.
@@ -8166,14 +8096,12 @@ block 0 (vph: i32) {\n\
         // relative path could never match an absolute memfs key. hexer hit it as soon as it could
         // map files: it derives its sibling index relatively, asked for `m.s.idx.nif`, and the
         // memfs held `/m.s.idx.nif`.
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         posix.write_file("/m.s.idx.nif", b"index");
         posix.write_file("/sub/deep.txt", b"deep");
         posix.write_file("g", b"x"); // a *relative* key, as `write_file` allows
 
-        let mut win = vec![0u8; WIN];
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; WIN]);
         ctx!(posix, w_g, p_g, st);
 
         // Relative, from the default cwd `/` — the exact shape hexer asked for.
@@ -8236,13 +8164,12 @@ block 0 (vph: i32) {\n\
         //
         // Pins the geometry, not just the value: a short `{mode, size}` struct like `OP_STAT`'s
         // would put the size at offset 8 and be read as garbage rather than rejected.
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         posix.write_file("/tmp/a", b"hello");
 
         let mut win = vec![0u8; WIN];
         win[..6].copy_from_slice(b"/tmp/a");
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        let mut mem = SliceGuestMem::from_vec(win);
         ctx!(posix, w_g, p_g, st);
 
         let fd = st.open(&[0, 6, 0], Some(&mut mem)).unwrap();
@@ -8292,9 +8219,8 @@ block 0 (vph: i32) {\n\
     /// writes a zero timespec for that reason), but it does know the order it was written in.
     #[test]
     fn a_freshness_check_can_tell_which_file_was_written_last() {
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
-        let mut win = vec![0u8; WIN];
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; WIN]);
         ctx!(posix, w_g, p_g, st);
 
         // `st_mtim.tv_sec` of `$path`, read back through the declared Linux layout — the same
@@ -8302,8 +8228,7 @@ block 0 (vph: i32) {\n\
         macro_rules! mtime {
             ($path:expr) => {{
                 let p: &str = $path;
-                win[..p.len()].copy_from_slice(p.as_bytes());
-                let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+                win_write(&mut mem, 0, p.as_bytes());
                 let plen = p.len() as i64;
                 assert_eq!(st.statp(&[0, plen, 500], Some(&mut mem)).unwrap(), 0);
                 i64::from_le_bytes(
@@ -8330,8 +8255,7 @@ block 0 (vph: i32) {\n\
         // Reading does not make a file newer — otherwise `stat` would report the last *reader* and
         // the comparison would flip the moment anything looked at the source.
         {
-            win[..8].copy_from_slice(b"/src.nim");
-            let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+            win_write(&mut mem, 0, b"/src.nim");
             let fd = st.open(&[0, 8, 0], Some(&mut mem)).unwrap();
             assert!(fd >= 0, "open /src.nim for reading: {fd}");
         }
@@ -8350,8 +8274,7 @@ block 0 (vph: i32) {\n\
     /// their `st_mtim` stamps compare in, not the order of their names.
     #[test]
     fn files_list_in_the_order_they_were_last_written() {
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         posix.write_file("/b.nim", b"1");
         posix.write_file("/a.p.nif", b"2");
         posix.write_file("/c.s.nif", b"3");
@@ -8369,8 +8292,7 @@ block 0 (vph: i32) {\n\
     /// came from is left with none.
     #[test]
     fn a_personality_continues_in_the_files_it_adopts() {
-        let mut host = Host::new();
-        let (_h, last) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let last = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         last.write_file("/src.nim", b"echo 1");
         last.write_file("/cache/src.nif", b"built");
         last.world
@@ -8378,8 +8300,7 @@ block 0 (vph: i32) {\n\
             .unwrap()
             .explicit_dirs
             .insert("/empty".into());
-        let mut host = Host::new();
-        let (_h, next) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let next = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         next.adopt_files(&last);
         assert_eq!(next.file_names_by_write(), ["/src.nim", "/cache/src.nif"]);
         assert!(next.world.lock().unwrap().explicit_dirs.contains("/empty"));
@@ -8409,13 +8330,11 @@ block 0 (vph: i32) {\n\
         // That is why nimsem could not start: `cannot find <input>` before any work.
         //
         // Asserts both layouts off the same path, so the split cannot silently collapse.
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         posix.write_file("/tmp/a", b"hello");
 
-        let mut win = vec![0u8; WIN];
-        win[..6].copy_from_slice(b"/tmp/a");
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; WIN]);
+        win_write(&mut mem, 0, b"/tmp/a");
         ctx!(posix, w_g, p_g, st);
 
         assert_eq!(st.statp(&[0, 6, 500], Some(&mut mem)).unwrap(), 0);
@@ -8436,8 +8355,7 @@ block 0 (vph: i32) {\n\
 
         // A directory is `S_IFDIR`, so `dirExists` works too — the half that a compose of
         // `open` + `fstat` + `close` could not have served.
-        win[..4].copy_from_slice(b"/tmp");
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        win_write(&mut mem, 0, b"/tmp");
         assert_eq!(st.statp(&[0, 4, 500], Some(&mut mem)).unwrap(), 0);
         let mode = u32::from_le_bytes(
             mem.read_bytes(500 + STAT_MODE_OFF as u64, 4)
@@ -8449,15 +8367,13 @@ block 0 (vph: i32) {\n\
 
         // And the short form still answers where it always did, at *its* offsets — the two are
         // different layouts of one lookup, not two notions of what a path is.
-        win[..6].copy_from_slice(b"/tmp/a");
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        win_write(&mut mem, 0, b"/tmp/a");
         assert_eq!(st.stat(&[0, 6, 600], Some(&mut mem)).unwrap(), 0);
         let short_size = i64::from_le_bytes(mem.read_bytes(608, 8).unwrap().try_into().unwrap());
         assert_eq!(short_size, 5, "OP_STAT keeps its 16-byte convention");
 
         // A path that is neither file nor directory is ENOENT, not a zeroed struct.
-        win[..3].copy_from_slice(b"/no");
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        win_write(&mut mem, 0, b"/no");
         assert_eq!(st.statp(&[0, 3, 500], Some(&mut mem)).unwrap(), ENOENT);
     }
 
@@ -8466,8 +8382,7 @@ block 0 (vph: i32) {\n\
         // A host-level unit for the fs-metadata surface (stat + the opendir/readdir/closedir stream):
         // a file stats as a regular file with its size; a path with children stats as a directory and
         // enumerates its immediate children (files *and* the subdir once), sorted, ending at `0`.
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         posix.write_file("/tmp/a", b"hello");
         posix.write_file("/tmp/b", b"hi");
         posix.write_file("/tmp/sub/c", b"x");
@@ -8475,9 +8390,9 @@ block 0 (vph: i32) {\n\
         let mut win = vec![0u8; WIN];
         win[..6].copy_from_slice(b"/tmp/a"); // path at offset 0
         win[100..104].copy_from_slice(b"/tmp"); // dir path at offset 100
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        let mut mem = SliceGuestMem::from_vec(win);
         ctx!(posix, w_g, p_g, st);
-        let rd = |mem: &temen_interp::WindowMem, off: u64| {
+        let rd = |mem: &SliceGuestMem, off: u64| {
             i64::from_le_bytes(mem.read_bytes(off, 8).unwrap().try_into().unwrap())
         };
 
@@ -8518,13 +8433,11 @@ block 0 (vph: i32) {\n\
         // The directory-mutation surface: `mkdir` records an explicit empty dir (visible to stat and
         // readdir), `rename` moves a file or a whole subtree, `rmdir` removes only an empty dir — each
         // with the POSIX errnos `std::fs` maps to `ErrorKind`s.
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         posix.write_file("/data/seed", b"x");
         posix.write_file("/data/d/inner", b"yy");
 
-        let mut win = vec![0u8; WIN];
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; WIN]);
         win_write(&mut mem, 0, b"/data/sub");
         win_write(&mut mem, 16, b"/data/seed");
         win_write(&mut mem, 32, b"/gone/x");
@@ -8535,7 +8448,7 @@ block 0 (vph: i32) {\n\
         win_write(&mut mem, 112, b"/data/e/inner");
         win_write(&mut mem, 128, b"/data/d/inner");
         ctx!(posix, w_g, p_g, st);
-        let rd = |mem: &temen_interp::WindowMem, off: u64| {
+        let rd = |mem: &SliceGuestMem, off: u64| {
             i64::from_le_bytes(mem.read_bytes(off, 8).unwrap().try_into().unwrap())
         };
 
@@ -8603,10 +8516,8 @@ block 0 (vph: i32) {\n\
         // both ways through the libc read/write ops (the data plane needs no net surface) → EAGAIN
         // on empty → close flips the peer's reads to EOF. Plus the refusal edges: connect with no
         // listener, bind beyond loopback, bind on a held port.
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
-        let mut win = vec![0u8; WIN];
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; WIN]);
         // bind blob: v4 loopback :0 at offset 0 → [4, 0,0, 127,0,0,1]
         win_write(&mut mem, 0, &[4u8, 0, 0, 127, 0, 0, 1]);
         ctx!(posix, w_g, p_g, st);
@@ -8723,11 +8634,9 @@ block 0 (vph: i32) {\n\
                 }])
             }
         }
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         posix.set_net(Scripted);
-        let mut win = vec![0u8; WIN];
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; WIN]);
         ctx!(posix, w_g, p_g, st);
 
         // resolve("localhost") → the loopback blob, no delegate involved.
@@ -8755,8 +8664,8 @@ block 0 (vph: i32) {\n\
         assert_eq!(mem.read_bytes(400, n as u64).unwrap(), b"HTTP/1.1 200 OK");
     }
 
-    /// Write `bytes` into `mem` at `off` (test helper — `WindowMem` has no direct slice setter).
-    fn win_write(mem: &mut temen_interp::WindowMem, off: u64, bytes: &[u8]) {
+    /// Write `bytes` into `mem` at `off`.
+    fn win_write(mem: &mut SliceGuestMem, off: u64, bytes: &[u8]) {
         mem.write_bytes(off, bytes).unwrap();
     }
 
@@ -8764,11 +8673,9 @@ block 0 (vph: i32) {\n\
     fn argc_argv_deliver_the_argument_vector() {
         // The host-side argument vector (the `sh -c "…"` path): `argc` reports the count, `argv(i, …)`
         // writes arg `i` NUL-terminated; an out-of-range index is -EINVAL.
-        let mut host = Host::new();
-        let (_h, posix) = grant(&mut host, HEAP_BASE, HEAP_END, Vec::new());
+        let posix = new_posix(HEAP_BASE, HEAP_END, Vec::new());
         posix.set_args(&["sh", "-c", "echo hi"]);
-        let mut win = vec![0u8; WIN];
-        let mut mem = temen_interp::WindowMem::new(&mut win, WIN as u64);
+        let mut mem = SliceGuestMem::from_vec(vec![0u8; WIN]);
         ctx!(posix, w_g, p_g, st);
 
         assert_eq!(st.p.args.len() as i64, 3, "argc");
@@ -8797,14 +8704,14 @@ block 0 (vph: i32) {\n\
     /// module *imports* the libc names `malloc`/`write` (never hand-writes a `call.cap`), each
     /// call site carries a dummy `i32.const 0` handle operand (vestigial in static dispatch —
     /// IMPORTS.md §2.5), and the entry takes **no capability parameters at all** — the granted
-    /// handle arrives through the slot binding ([`bind`]), never through an entry argument
-    /// (→ `2_020480`, `"hi"` — malloc base above the #1094 NULL guard).
+    /// handle arrives through the `HostVtable` import binding (`Posix::configure_run`), never
+    /// through an entry argument (→ `2_020480`, `"hi"` — malloc base above the #1094 NULL guard).
     const IMPORT_BOUND_MALLOC_WRITE: &str = "memory 17\n\
 func () -> (i64) {\n\
 block 0 () {\n\
   vph = i32.const 0\n\
   vsz = i64.const 2\n\
-  vptr = call.sym \"malloc\" (i64) -> (i64) vph (vsz)\n\
+  vptr = call.sym \"__px_malloc\" (i64) -> (i64) vph (vsz)\n\
   vh = i32.const 104\n\
   i32.store8 vptr vh\n\
   vone = i64.const 1\n\
@@ -8813,7 +8720,7 @@ block 0 () {\n\
   i32.store8 vp1 vi\n\
   vph2 = i32.const 0\n\
   vfd = i64.const 1\n\
-  vn = call.sym \"write\" (i64, i64, i64) -> (i64) vph2 (vfd, vptr, vsz)\n\
+  vn = call.sym \"__px_write\" (i64, i64, i64) -> (i64) vph2 (vfd, vptr, vsz)\n\
   vk = i64.const 1000000\n\
   vt = i64.mul vn vk\n\
   vr = i64.add vt vptr\n\
@@ -8829,56 +8736,29 @@ block 0 () {\n\
                 .iter()
                 .map(|i| i.name.as_str())
                 .collect::<Vec<_>>(),
-            ["malloc", "write"],
+            ["__px_malloc", "__px_write"],
             "the module declares the libc names it imports"
         );
 
-        // Grant FIRST (resolution needs the handle), on two identical hosts; deterministic grant
-        // order gives both backends the same handle value, so one resolved module serves both.
-        let mut ih = Host::new();
-        let (h, iposix) = grant(&mut ih, HEAP_BASE, HEAP_END, Vec::new());
-        let mut jh = Host::new();
-        let (jhh, jposix) = grant(&mut jh, HEAP_BASE, HEAP_END, Vec::new());
-        assert_eq!(h, jhh, "identical grant order → identical handle");
-
-        // Phase 3: no rewrite — the manifest stays and each slot binds to the personality.
-        assert!(bind(&m, &mut ih, h), "posix names bind");
-        assert!(bind(&m, &mut jh, jhh), "posix names bind");
-        let resolved = m;
-        verify_module(&resolved).expect("verify the manifest module");
-
-        // No entry args: the program holds no capability parameters — authority came in at resolve.
-        let mut fuel = 5_000_000u64;
-        let ir =
-            run_capture_reserved_with_host(&resolved, 0, &[], &mut fuel, &[0u8; WIN], 0, &mut ih).0;
-        let jo = temen_run::jit_cap_run(
-            &resolved,
-            0,
-            &[],
-            &temen_interp::MemLayout::image(vec![0u8; WIN]),
-            0,
-            0,
-            &mut jh,
-            None,
-        )
-        .expect("jit")
-        .0;
+        let (br, bposix) = run_on_with(IMPORT_BOUND_MALLOC_WRITE, b"", false, false, |_| {});
+        let (jo, jposix) = run_on_with(IMPORT_BOUND_MALLOC_WRITE, b"", true, false, |_| {});
 
         assert_eq!(
-            ir,
-            Ok(vec![Value::I64(2_020_480)]),
-            "interp: bound-handle malloc+write"
+            br,
+            ContextExit::Returned(vec![2_020_480]),
+            "bytecode: bound-handle malloc+write"
         );
         assert_eq!(
-            iposix.stdout(),
+            bposix.stdout(),
             b"hi",
-            "interp: the write reached the personality"
+            "bytecode: the write reached the personality"
         );
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[2_020_480]),
-            "jit: must match interp, got {jo:?}"
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![2_020_480]),
+            "jit: must match bytecode, got {jo:?}"
         );
-        assert_eq!(jposix.stdout(), b"hi", "jit: stdout must match interp");
+        assert_eq!(jposix.stdout(), b"hi", "jit: stdout must match bytecode");
     }
 }
 

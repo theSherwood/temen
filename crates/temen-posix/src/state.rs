@@ -803,8 +803,23 @@ mod tests {
         );
     }
 
+    /// A stopped job's stop rides across capture/restore and clears on an in-session rewind.
+    #[test]
+    fn a_restored_stop_roundtrips_and_clears_on_rewind() {
+        let posix = seeded();
+        posix.root.lock().unwrap().stopped_sig = Some(19);
+        let back = Posix::from_state(&posix.capture_state()).expect("restore");
+        assert_eq!(back.root.lock().unwrap().stopped_sig, Some(19));
+
+        // An in-session rewind to a running state clears the stop.
+        back.restore_state(&seeded().capture_state())
+            .expect("restore");
+        assert_eq!(back.root.lock().unwrap().stopped_sig, None);
+    }
+
     /// A stopped job's stop rides, and the thawed run's engine hears of it the moment it installs its
     /// stop mirror, so the domain parks at its first op instead of running on.
+    #[cfg(feature = "legacy-host")]
     #[test]
     fn a_restored_stop_reaches_the_engine_when_the_run_installs_its_mirror() {
         let posix = seeded();

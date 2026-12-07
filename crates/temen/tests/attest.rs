@@ -2,13 +2,9 @@
 //! platform-vouched provenance (isolation tier + whether an ancestor can read/snapshot it) as a packed
 //! `i32` — `tier | (window_exposed << 8) | (freeze_exposed << 9)`. Being a D46 `cap.self` intrinsic
 //! (runtime-resolved, never a handle), no nested host can interpose and forge it.
-//!
-//! `attest` routes through the same `Host::self_dispatch` on every backend (like `self.count`), so
-//! the **root** report is a cross-backend differential. A detached child's report is
-//! `spawn_every_driver.rs`'s `a_detached_child_attests_its_spawners_tier`.
 
-use temen_interp::{run_capture_reserved_with_host, Attestation, Host, MemLayout, Value};
-use temen_jit::JitOutcome;
+use temen_kernel::ContextExit;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, Attestation, RunConfig, RunMode};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -22,63 +18,44 @@ block 0 (v0: i32) {\n\
   }\n\
 }\n";
 
-fn run_interp(src: &str, host: &mut Host) -> Result<Vec<Value>, temen_interp::Trap> {
+fn run_on(src: &str, att: Attestation, cranelift: bool) -> ContextExit {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut fuel = 5_000_000u64;
-    run_capture_reserved_with_host(
-        &m,
-        0,
-        &[Value::I32(0)],
-        &mut fuel,
-        &[0u8; 128 << 10],
-        0,
-        host,
-    )
-    .0
-}
-
-fn run_jit(src: &str, host: &mut Host) -> JitOutcome {
-    let m = parse_module(src).expect("parse");
-    verify_module(&m).expect("verify");
-    temen_run::jit_cap_run(
-        &m,
-        0,
-        &[0i64],
-        &MemLayout::image(vec![0u8; 128 << 10]),
-        0,
-        0,
-        host,
-        None,
-    )
-    .expect("jit")
-    .0
-}
-
-/// The root's `attest` report packs `tier | (exposed << 8) | (freeze << 9)` and is byte-identical on
-/// both backends (`self_dispatch` is shared). Checked across a few provenance configs.
-fn both_root(att: Attestation) -> (Result<Vec<Value>, temen_interp::Trap>, JitOutcome) {
-    let mut ih = Host::new();
-    ih.set_attestation(att);
-    let ir = run_interp(ATTEST_SELF, &mut ih);
-    let mut jh = Host::new();
-    jh.set_attestation(att);
-    let jo = run_jit(ATTEST_SELF, &mut jh);
-    (ir, jo)
+    let engine = if cranelift {
+        compile_cranelift(&m).expect("compile cranelift")
+    } else {
+        compile_bytecode(&m).expect("compile bytecode")
+    };
+    let cfg = RunConfig {
+        mode: if cranelift {
+            RunMode::Parallel
+        } else {
+            RunMode::Cooperative
+        },
+        attestation: Some(att),
+        ..RunConfig::default()
+    };
+    run(engine, 0, &[0i64], cfg).exit
 }
 
 fn expect_both(att: Attestation, packed: i64) {
-    let (ir, jo) = both_root(att);
-    assert_eq!(ir, Ok(vec![Value::I64(packed)]), "interp: attest packing");
-    assert!(
-        matches!(jo, JitOutcome::Returned(ref s) if s == &[packed]),
-        "jit: attest must match interp ({packed}), got {jo:?}"
+    let bc = run_on(ATTEST_SELF, att, false);
+    let jit = run_on(ATTEST_SELF, att, true);
+    assert_eq!(
+        bc,
+        ContextExit::Returned(vec![packed]),
+        "bytecode: attest packing"
+    );
+    assert_eq!(
+        jit,
+        ContextExit::Returned(vec![packed]),
+        "jit: attest must match bytecode ({packed}), got {jit:?}"
     );
 }
 
 #[test]
 fn root_attest_default_is_tier1_unexposed() {
-    // A fresh Host is a root domain: tier 1, no ancestor read, not ancestor-freezable → packed 1.
+    // A fresh domain is a root domain: tier 1, no ancestor read, not ancestor-freezable → packed 1.
     expect_both(Attestation::default(), 1);
 }
 
