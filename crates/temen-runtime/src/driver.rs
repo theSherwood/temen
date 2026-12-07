@@ -4355,8 +4355,9 @@ struct ActiveFiber {
     block: bool,
 }
 
-/// Active nested `ServeHandler` frame pushed onto a Carrier when cooperative tier-up is active
-/// so the handler runs in the same step loop with the server's lent tier-up tracker (`#744`/`#2742`).
+/// Active nested `ServeHandler` frame pushed onto a Carrier (`#744`/`#2742`) so the handler runs
+/// in the same step loop, shares `task.tls`, lends tier-up state, and can park into
+/// `task.parked_serves` without blocking the serving vCPU.
 struct ActiveServe {
     req: temen_kernel::SvcRequest,
     func_idx: u32,
@@ -4367,6 +4368,55 @@ struct ActiveServe {
     resumer_durable_slot: Option<u32>,
     resumer_exec: ExecState,
     served: i64,
+    wait: bool,
+    timeout_ns: Option<i64>,
+}
+
+/// A §12a Bytecode `ServeHandler` that parked mid-call (e.g. on a self-call, parent live offer,
+/// futex, or pipe) and is owned by the serving [`CarrierTask`]. Dropping it revokes the pending
+/// wait and completes any unreplied caller with `CAP_REVOKED` (`-EBADF`, `#2742`).
+struct ParkedBytecodeServe {
+    world: Arc<DomainWorld>,
+    req: Option<temen_kernel::SvcRequest>,
+    func_idx: u32,
+    handler_ctx: ContextId,
+    durable_slot: Option<u32>,
+    exec: Option<ExecState>,
+    key: WaitKey,
+    slot: Arc<WaitSlot>,
+    deadline: Option<Deadline>,
+    park_kind: ParkKind,
+}
+
+impl Drop for ParkedBytecodeServe {
+    fn drop(&mut self) {
+        if let Some(req) = self.req.take() {
+            let _ = self
+                .world
+                .waits
+                .cancel(self.key, self.handler_ctx, WakeReason::Revoked);
+            self.world
+                .pending_live_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.handler_ctx);
+            self.world.domain.finish_context(self.handler_ctx);
+            let already = self
+                .world
+                .active_serve_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req.call_id)
+                .is_some_and(|r| r.replied);
+            if !already {
+                self.world.serve.complete(
+                    &self.world.waits,
+                    &req,
+                    temen_kernel::SvcReply::Err(temen_ir::errno::EBADF),
+                );
+            }
+        }
+    }
 }
 
 enum NextServeAction {
@@ -4374,28 +4424,247 @@ enum NextServeAction {
     Pushed,
     /// Delivered a final result (`served` count or errno) into `task.exec`; continue stepping.
     Delivered,
-    /// Queue was empty with `served == 0`; fall through to `dispatch_cap_call`.
+    /// Queue was empty with `served == 0` and no parked handlers; fall through to `dispatch_cap_call`.
     Empty,
+    /// Serving carrier must pause/block waiting on either inbox arrival or a parked handler's wake.
+    WaitServe(Box<CarrierPause>),
     /// Terminal trap while starting/finishing a serve handler.
     Trap(Trap),
 }
 
-/// Pop and push the next queued `SvcRequest` onto `task.serve_stack` for cooperative `svc.poll` /
-/// `svc.wait` (`allow_coop_yields`). Matches `dispatch_self` (`powerbox.rs`): drains every
-/// already-queued request before returning the total `served` count.
-fn try_push_next_serve(
+#[allow(clippy::too_many_arguments)]
+fn push_serve_frame(
+    task: &mut CarrierTask,
+    req: temen_kernel::SvcRequest,
+    func_idx: u32,
+    handler_ctx: ContextId,
+    durable_slot: Option<u32>,
+    mut handler_exec: ExecState,
+    served: i64,
+    wait: bool,
+    timeout_ns: Option<i64>,
+) {
+    let lent = task.exec.take_tierup();
+    handler_exec.restore_tierup(lent);
+    let resumer_exec = std::mem::replace(&mut task.exec, handler_exec);
+    let call_id = req.call_id;
+    task.serve_stack.push(ActiveServe {
+        req,
+        func_idx,
+        handler_ctx,
+        durable_slot,
+        resumer_ctx: task.ctx,
+        resumer_kind: task.kind,
+        resumer_durable_slot: task.durable_slot,
+        resumer_exec,
+        served,
+        wait,
+        timeout_ns,
+    });
+    task.ctx = handler_ctx;
+    task.kind = ContextKind::ServeHandler(call_id);
+    task.durable_slot = durable_slot;
+}
+
+/// Advance the §12a Bytecode serve loop (`svc.poll` / `svc.wait`) for `task`:
+/// 1. Resume any ready handler in `task.parked_serves`.
+/// 2. Pop and start the next queued `SvcRequest` from `world.serve`.
+/// 3. Return `served` when `!wait || served > 0`, fall through to `dispatch_cap_call` when
+///    `parked_serves` is empty, or park the serving carrier on `ParkKind::ServeWait` waiting for
+///    either a new inbox request or any parked handler's wake (`#2742`).
+fn advance_serve_loop(
     world: &Arc<DomainWorld>,
     code: &Code,
     task: &mut CarrierTask,
     served: i64,
+    wait: bool,
+    timeout_ns: Option<i64>,
 ) -> NextServeAction {
     loop {
-        if crate::durable::is_window_unwinding(world) {
-            if served > 0 {
-                task.exec.deliver_results(&[0]);
-                return NextServeAction::Delivered;
+        // 1. Resume any ready parked `ServeHandler` owned by this carrier.
+        let mut ready_idx: Option<(usize, WakeReason)> = None;
+        for i in 0..task.parked_serves.len() {
+            let reason = if let Some(r) = task.parked_serves[i].slot.poll() {
+                Some(r)
+            } else if task.parked_serves[i]
+                .deadline
+                .is_some_and(|dl| world.runtime.deadline_expired(dl))
+            {
+                let h = &task.parked_serves[i];
+                if world
+                    .waits
+                    .cancel(h.key, h.handler_ctx, WakeReason::Timeout)
+                {
+                    Some(WakeReason::Timeout)
+                } else {
+                    Some(h.slot.poll().unwrap_or(WakeReason::Timeout))
+                }
+            } else {
+                None
+            };
+            if let Some(r) = reason {
+                ready_idx = Some((i, r));
+                break;
             }
-            return NextServeAction::Empty;
+        }
+        if let Some((idx, reason)) = ready_idx {
+            let mut h = task.parked_serves.remove(idx);
+            let req = h.req.take().expect("parked serve has req");
+            let mut exec = h.exec.take().expect("parked serve has exec");
+            let mut trap_err: Option<Trap> = None;
+            match h.park_kind.clone() {
+                ParkKind::Futex => {
+                    if matches!(reason, WakeReason::Freeze) {
+                        let _ = world.trigger_window_freeze();
+                    }
+                    match wake_to_futex_status(reason) {
+                        Ok(st) => exec.deliver_i32(st),
+                        Err(t) => trap_err = Some(t),
+                    }
+                }
+                ParkKind::Reexec | ParkKind::ServeWait => {
+                    if matches!(reason, WakeReason::Freeze) {
+                        let _ = world.trigger_window_freeze();
+                    }
+                    let pf = world.domain.poll_flags();
+                    if matches!(reason, WakeReason::Revoked)
+                        && (pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL))
+                    {
+                        let fallback = if pf.contains(PollFlags::KILL) {
+                            Trap::Killed
+                        } else {
+                            Trap::OutOfFuel
+                        };
+                        trap_err = Some(
+                            world
+                                .domain
+                                .terminal_exit()
+                                .and_then(|e| match e {
+                                    ContextExit::Trapped(t) => Some(t),
+                                    ContextExit::Exited(c) => Some(Trap::Exit(c)),
+                                    ContextExit::Returned(_) => None,
+                                })
+                                .unwrap_or(fallback),
+                        );
+                    }
+                }
+                ParkKind::CapCall => match reason {
+                    WakeReason::Freeze => {
+                        if world.trigger_window_freeze() {
+                            if h.key != WaitKey::Object(world.serve.inbox_waitable()) {
+                                world.mark_reissue(h.durable_slot);
+                            }
+                            exec.deliver_results(&[0]);
+                        } else {
+                            trap_err = Some(Trap::OutOfFuel);
+                        }
+                    }
+                    WakeReason::Revoked => {
+                        let pf = world.domain.poll_flags();
+                        if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
+                            let fallback = if pf.contains(PollFlags::KILL) {
+                                Trap::Killed
+                            } else {
+                                Trap::OutOfFuel
+                            };
+                            trap_err = Some(
+                                world
+                                    .domain
+                                    .terminal_exit()
+                                    .and_then(|e| match e {
+                                        ContextExit::Trapped(t) => Some(t),
+                                        ContextExit::Exited(c) => Some(Trap::Exit(c)),
+                                        ContextExit::Returned(_) => None,
+                                    })
+                                    .unwrap_or(fallback),
+                            );
+                        } else {
+                            exec.rewind_for_reexec();
+                        }
+                    }
+                    WakeReason::Timeout
+                        if h.key == WaitKey::Object(world.serve.inbox_waitable()) =>
+                    {
+                        exec.deliver_results(&[0]);
+                    }
+                    WakeReason::Ready
+                    | WakeReason::NotEqual
+                    | WakeReason::Timeout
+                    | WakeReason::Interrupted
+                    | WakeReason::Paused => {
+                        exec.rewind_for_reexec();
+                    }
+                },
+                ParkKind::PageFault { reply, addr } => {
+                    let pf = world.domain.poll_flags();
+                    if matches!(reason, WakeReason::Revoked)
+                        && (pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL))
+                    {
+                        let fallback = if pf.contains(PollFlags::KILL) {
+                            Trap::Killed
+                        } else {
+                            Trap::OutOfFuel
+                        };
+                        trap_err = Some(
+                            world
+                                .domain
+                                .terminal_exit()
+                                .and_then(|e| match e {
+                                    ContextExit::Trapped(t) => Some(t),
+                                    ContextExit::Exited(c) => Some(Trap::Exit(c)),
+                                    ContextExit::Returned(_) => None,
+                                })
+                                .unwrap_or(fallback),
+                        );
+                    } else if !matches!(reply.take(), Some(temen_kernel::SvcReply::Ok(_))) {
+                        world.record_fault_addr(addr);
+                        trap_err = Some(Trap::MemoryFault);
+                    }
+                }
+            }
+            if let Some(t) = trap_err {
+                let outcome = crate::powerbox::finish_serve_request(
+                    world,
+                    &req,
+                    h.func_idx,
+                    h.handler_ctx,
+                    h.durable_slot,
+                    task.tls,
+                    InlineOutcome::Trapped(t),
+                );
+                match outcome {
+                    CapOutcome::Ready(vals) => {
+                        task.serve_wait_deadline = None;
+                        if served > 0 {
+                            task.exec.deliver_results(&[served]);
+                        } else {
+                            task.exec.deliver_results(&vals);
+                        }
+                        return NextServeAction::Delivered;
+                    }
+                    CapOutcome::Trap(tr) => return NextServeAction::Trap(tr),
+                    CapOutcome::Park { .. } => unreachable!(),
+                }
+            }
+            push_serve_frame(
+                task,
+                req,
+                h.func_idx,
+                h.handler_ctx,
+                h.durable_slot,
+                exec,
+                served,
+                wait,
+                timeout_ns,
+            );
+            return NextServeAction::Pushed;
+        }
+
+        // 2. Pop the next queued `SvcRequest` from the inbox (unless a freeze is unwinding).
+        if crate::durable::is_window_unwinding(world) {
+            task.serve_wait_deadline = None;
+            task.exec.deliver_results(&[0]);
+            return NextServeAction::Delivered;
         }
         match world.serve.try_pop() {
             Ok(Some(req)) => match crate::powerbox::start_serve_request(world, req) {
@@ -4414,6 +4683,7 @@ fn try_push_next_serve(
                             );
                             match outcome {
                                 CapOutcome::Ready(vals) => {
+                                    task.serve_wait_deadline = None;
                                     if served > 0 {
                                         task.exec.deliver_results(&[served]);
                                     } else {
@@ -4427,28 +4697,22 @@ fn try_push_next_serve(
                         }
                     };
                     handler_exec.set_durable_shadow_base(world.durable_shadow_base(durable_slot));
-                    let lent = task.exec.take_tierup();
-                    handler_exec.restore_tierup(lent);
-                    let resumer_exec = std::mem::replace(&mut task.exec, handler_exec);
-                    let call_id = req.call_id;
-                    task.serve_stack.push(ActiveServe {
+                    push_serve_frame(
+                        task,
                         req,
                         func_idx,
                         handler_ctx,
                         durable_slot,
-                        resumer_ctx: task.ctx,
-                        resumer_kind: task.kind,
-                        resumer_durable_slot: task.durable_slot,
-                        resumer_exec,
+                        handler_exec,
                         served,
-                    });
-                    task.ctx = handler_ctx;
-                    task.kind = ContextKind::ServeHandler(call_id);
-                    task.durable_slot = durable_slot;
+                        wait,
+                        timeout_ns,
+                    );
                     return NextServeAction::Pushed;
                 }
                 Err(crate::powerbox::StartServeErr::Skipped) => continue,
                 Err(crate::powerbox::StartServeErr::Outcome(CapOutcome::Ready(vals))) => {
+                    task.serve_wait_deadline = None;
                     if served > 0 {
                         task.exec.deliver_results(&[served]);
                     } else {
@@ -4464,17 +4728,141 @@ fn try_push_next_serve(
                 }
             },
             Err(e) => {
+                task.serve_wait_deadline = None;
                 task.exec
                     .deliver_results(&[if served > 0 { served } else { e }]);
                 return NextServeAction::Delivered;
             }
             Ok(None) => {
-                if served > 0 {
+                if !wait || served > 0 {
+                    task.serve_wait_deadline = None;
                     task.exec.deliver_results(&[served]);
                     return NextServeAction::Delivered;
                 }
-                return NextServeAction::Empty;
+                if timeout_ns == Some(0)
+                    || task
+                        .serve_wait_deadline
+                        .is_some_and(|dl| world.runtime.deadline_remaining(dl).is_zero())
+                    || world.serve.take_client_gone()
+                {
+                    task.serve_wait_deadline = None;
+                    task.exec.deliver_results(&[0]);
+                    return NextServeAction::Delivered;
+                }
+                if task.parked_serves.is_empty() {
+                    task.serve_wait_deadline = None;
+                    return NextServeAction::Empty;
+                }
+                let inbox_key = WaitKey::Object(world.serve.inbox_waitable());
+                let spec = WaiterSpec {
+                    domain: world.domain.id,
+                    ctx: task.ctx,
+                    kind: task.kind,
+                    interruptible: true,
+                };
+                match world.waits.register_object_checked(
+                    inbox_key,
+                    spec,
+                    || {
+                        world.domain.poll_flags().is_empty()
+                            && world.serve.should_wait_inbox()
+                            && !task.has_ready_parked_serve(&world.runtime)
+                    },
+                    || world.domain.is_interrupt_pending(),
+                ) {
+                    RegisteredPark::Immediate(_) => continue,
+                    RegisteredPark::Paused => {
+                        task.exec.rewind_for_reexec();
+                        return NextServeAction::WaitServe(Box::new(CarrierPause::Paused));
+                    }
+                    RegisteredPark::Interrupted => {
+                        if let Some(pause) = handle_cap_interrupted(world, task) {
+                            return NextServeAction::WaitServe(Box::new(pause));
+                        }
+                        continue;
+                    }
+                    RegisteredPark::Revoked => {
+                        let fallback = if world.domain.poll_flags().contains(PollFlags::KILL) {
+                            Trap::Killed
+                        } else {
+                            Trap::OutOfFuel
+                        };
+                        let exit = world
+                            .domain
+                            .terminal_exit()
+                            .unwrap_or(ContextExit::Trapped(fallback));
+                        return NextServeAction::WaitServe(Box::new(CarrierPause::Finished(exit)));
+                    }
+                    RegisteredPark::Parked { slot, .. } => {
+                        let earliest = task.earliest_serve_deadline(&world.runtime);
+                        let earliest_ns = earliest.map(|dl| {
+                            world
+                                .runtime
+                                .deadline_remaining(dl)
+                                .as_nanos()
+                                .min(u64::MAX as u128) as u64
+                        });
+                        task.exec.rewind_for_reexec();
+                        return NextServeAction::WaitServe(Box::new(CarrierPause::BlockOn {
+                            key: inbox_key,
+                            slot,
+                            deadline: earliest,
+                            timeout_ns: earliest_ns,
+                            kind: ParkKind::ServeWait,
+                        }));
+                    }
+                }
             }
+        }
+    }
+}
+
+/// Suspend the active `ServeHandler` on top of `task.serve_stack` into `task.parked_serves` and
+/// immediately advance the serve loop so the serving vCPU can handle other requests (including
+/// self-calls, `#2742`) or return from `svc.poll`.
+#[allow(clippy::too_many_arguments)]
+fn park_active_serve(
+    world: &Arc<DomainWorld>,
+    code: &Code,
+    task: &mut CarrierTask,
+    key: WaitKey,
+    slot: Arc<WaitSlot>,
+    deadline: Option<Deadline>,
+    park_kind: ParkKind,
+) -> Option<CarrierPause> {
+    let serve = task.serve_stack.pop().expect("ServeHandler on serve_stack");
+    let lent = task.exec.take_tierup();
+    let handler_exec = std::mem::replace(&mut task.exec, serve.resumer_exec);
+    task.exec.restore_tierup(lent);
+    task.ctx = serve.resumer_ctx;
+    task.kind = serve.resumer_kind;
+    task.durable_slot = serve.resumer_durable_slot;
+    task.parked_serves.push(ParkedBytecodeServe {
+        world: Arc::clone(world),
+        req: Some(serve.req),
+        func_idx: serve.func_idx,
+        handler_ctx: serve.handler_ctx,
+        durable_slot: serve.durable_slot,
+        exec: Some(handler_exec),
+        key,
+        slot,
+        deadline,
+        park_kind,
+    });
+    match advance_serve_loop(
+        world,
+        code,
+        task,
+        serve.served,
+        serve.wait,
+        serve.timeout_ns,
+    ) {
+        NextServeAction::Pushed | NextServeAction::Delivered => None,
+        NextServeAction::WaitServe(pause) => Some(*pause),
+        NextServeAction::Trap(t) => Some(CarrierPause::Finished(ContextExit::Trapped(t))),
+        NextServeAction::Empty => {
+            task.exec.rewind_for_reexec();
+            None
         }
     }
 }
@@ -4527,6 +4915,7 @@ enum ParkKind {
     Futex,
     Reexec,
     CapCall,
+    ServeWait,
     PageFault {
         reply: Arc<temen_kernel::SvcReplySlot>,
         addr: u64,
@@ -4541,6 +4930,8 @@ struct CarrierTask {
     exec: ExecState,
     fiber_stack: Vec<ActiveFiber>,
     serve_stack: Vec<ActiveServe>,
+    parked_serves: Vec<ParkedBytecodeServe>,
+    serve_wait_deadline: Option<Deadline>,
     tls: i64,
     thread_slot: Option<u16>,
     durable_slot: Option<u32>,
@@ -4556,6 +4947,8 @@ impl CarrierTask {
             exec,
             fiber_stack: Vec::new(),
             serve_stack: Vec::new(),
+            parked_serves: Vec::new(),
+            serve_wait_deadline: None,
             tls: 0,
             thread_slot: None,
             durable_slot,
@@ -4581,10 +4974,35 @@ impl CarrierTask {
             exec,
             fiber_stack: Vec::new(),
             serve_stack: Vec::new(),
+            parked_serves: Vec::new(),
+            serve_wait_deadline: None,
             tls,
             thread_slot: Some(slot),
             durable_slot,
         }
+    }
+
+    fn has_ready_parked_serve(&self, runtime: &Runtime) -> bool {
+        self.parked_serves.iter().any(|h| {
+            h.slot.poll().is_some() || h.deadline.is_some_and(|dl| runtime.deadline_expired(dl))
+        })
+    }
+
+    fn earliest_serve_deadline(&self, runtime: &Runtime) -> Option<Deadline> {
+        let mut best = self.serve_wait_deadline;
+        for h in &self.parked_serves {
+            if let Some(dl) = h.deadline {
+                best = Some(match best {
+                    Some(cur)
+                        if runtime.deadline_remaining(cur) <= runtime.deadline_remaining(dl) =>
+                    {
+                        cur
+                    }
+                    _ => dl,
+                });
+            }
+        }
+        best
     }
 }
 
@@ -5052,20 +5470,30 @@ fn step_carrier_once(
                         ) {
                             CapOutcome::Ready(ref vals) if vals.as_slice() == [1] => {
                                 let next_served = serve.served + 1;
-                                match try_push_next_serve(world, code, task, next_served) {
+                                match advance_serve_loop(
+                                    world,
+                                    code,
+                                    task,
+                                    next_served,
+                                    serve.wait,
+                                    serve.timeout_ns,
+                                ) {
                                     NextServeAction::Pushed | NextServeAction::Delivered => {
                                         continue;
                                     }
                                     NextServeAction::Empty => {
+                                        task.serve_wait_deadline = None;
                                         task.exec.deliver_results(&[next_served]);
                                         continue;
                                     }
+                                    NextServeAction::WaitServe(pause) => return *pause,
                                     NextServeAction::Trap(t) => {
                                         return CarrierPause::Finished(ContextExit::Trapped(t));
                                     }
                                 }
                             }
                             CapOutcome::Ready(vals) => {
+                                task.serve_wait_deadline = None;
                                 task.exec.deliver_results(&vals);
                                 continue;
                             }
@@ -5289,6 +5717,22 @@ fn step_carrier_once(
                             }
                             if active.block {
                                 task.exec.rewind_for_reexec();
+                                if matches!(task.kind, ContextKind::ServeHandler(_))
+                                    && !task.serve_stack.is_empty()
+                                {
+                                    if let Some(pause) = park_active_serve(
+                                        world,
+                                        code,
+                                        task,
+                                        key,
+                                        slot,
+                                        deadline,
+                                        ParkKind::Reexec,
+                                    ) {
+                                        return pause;
+                                    }
+                                    continue;
+                                }
                                 return CarrierPause::BlockOn {
                                     key,
                                     slot,
@@ -5298,6 +5742,22 @@ fn step_carrier_once(
                                 };
                             }
                             task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
+                            continue;
+                        }
+                        if matches!(task.kind, ContextKind::ServeHandler(_))
+                            && !task.serve_stack.is_empty()
+                        {
+                            if let Some(pause) = park_active_serve(
+                                world,
+                                code,
+                                task,
+                                key,
+                                slot,
+                                deadline,
+                                ParkKind::Futex,
+                            ) {
+                                return pause;
+                            }
                             continue;
                         }
                         return CarrierPause::BlockOn {
@@ -5497,6 +5957,22 @@ fn step_carrier_once(
                         if block {
                             if let Some((key, slot, deadline, _)) = world.fiber_park_slot(handle) {
                                 task.exec.rewind_for_reexec();
+                                if matches!(task.kind, ContextKind::ServeHandler(_))
+                                    && !task.serve_stack.is_empty()
+                                {
+                                    if let Some(pause) = park_active_serve(
+                                        world,
+                                        code,
+                                        task,
+                                        key,
+                                        slot,
+                                        deadline,
+                                        ParkKind::Reexec,
+                                    ) {
+                                        return pause;
+                                    }
+                                    continue;
+                                }
                                 let timeout_ns = deadline.map(|dl| {
                                     world
                                         .runtime
@@ -5848,6 +6324,22 @@ fn step_carrier_once(
                                     continue;
                                 }
                                 task.exec.rewind_for_reexec();
+                                if matches!(task.kind, ContextKind::ServeHandler(_))
+                                    && !task.serve_stack.is_empty()
+                                {
+                                    if let Some(pause) = park_active_serve(
+                                        world,
+                                        code,
+                                        task,
+                                        key,
+                                        slot,
+                                        None,
+                                        ParkKind::Reexec,
+                                    ) {
+                                        return pause;
+                                    }
+                                    continue;
+                                }
                                 return CarrierPause::BlockOn {
                                     key,
                                     slot,
@@ -5869,18 +6361,44 @@ fn step_carrier_once(
                 nargs,
                 nresults,
             } => {
-                // #744/#2742: when cooperative tier-up is active, run a popped `ServeHandler`
-                // directly in this step loop with the server's lent tier-up tracker so eligible
-                // calls inside the handler tier up over the server's window.
-                if allow_coop_yields
-                    && !parallel
-                    && type_id == temen_ir::CAP_SELF_TYPE_ID
+                // #744/#2742: drive `svc.poll` / `svc.wait` directly in this step loop for every
+                // Bytecode mode (Cooperative, Parallel, CoopPump) so handlers share `task.tls`,
+                // lend tier-up state, and can park into `task.parked_serves` without blocking the
+                // serving carrier.
+                if type_id == temen_ir::CAP_SELF_TYPE_ID
                     && (op == 9 || op == 10)
                     && !world.caps.handles_external_powerbox()
-                    && !crate::durable::is_window_unwinding(world)
                 {
-                    match try_push_next_serve(world, code, task, 0) {
+                    if let Some((req_args, req_results)) = temen_ir::served_contract(type_id, op) {
+                        if (nargs as usize) < req_args.len()
+                            || usize::from(nresults) != req_results.len()
+                        {
+                            let exit = ContextExit::Trapped(Trap::CapFault);
+                            world.ctl.end(exit.clone());
+                            return CarrierPause::Finished(exit);
+                        }
+                    }
+                    if matches!(task.kind, ContextKind::ServeHandler(_)) {
+                        task.exec.deliver_results(&[temen_ir::errno::EINVAL]);
+                        continue;
+                    }
+                    let wait = op == 10;
+                    let timeout_ns = if wait && nargs >= 1 {
+                        Some(args[0])
+                    } else {
+                        None
+                    };
+                    if wait && task.serve_wait_deadline.is_none() {
+                        if let Some(ns) = timeout_ns {
+                            if ns > 0 {
+                                task.serve_wait_deadline =
+                                    Some(world.runtime.deadline_after(ns as u64));
+                            }
+                        }
+                    }
+                    match advance_serve_loop(world, code, task, 0, wait, timeout_ns) {
                         NextServeAction::Pushed | NextServeAction::Delivered => continue,
+                        NextServeAction::WaitServe(pause) => return *pause,
                         NextServeAction::Trap(t) => {
                             return CarrierPause::Finished(ContextExit::Trapped(t));
                         }
@@ -6274,6 +6792,22 @@ fn step_carrier_once(
                                     }
                                     if active.block {
                                         task.exec.rewind_for_reexec();
+                                        if matches!(task.kind, ContextKind::ServeHandler(_))
+                                            && !task.serve_stack.is_empty()
+                                        {
+                                            if let Some(pause) = park_active_serve(
+                                                world,
+                                                code,
+                                                task,
+                                                key,
+                                                slot,
+                                                deadline,
+                                                ParkKind::Reexec,
+                                            ) {
+                                                return pause;
+                                            }
+                                            continue;
+                                        }
                                         return CarrierPause::BlockOn {
                                             key,
                                             slot,
@@ -6283,6 +6817,22 @@ fn step_carrier_once(
                                         };
                                     }
                                     task.exec.deliver_fiber_resume(FIBER_PARKED, 0);
+                                    continue;
+                                }
+                                if matches!(task.kind, ContextKind::ServeHandler(_))
+                                    && !task.serve_stack.is_empty()
+                                {
+                                    if let Some(pause) = park_active_serve(
+                                        world,
+                                        code,
+                                        task,
+                                        key,
+                                        slot,
+                                        deadline,
+                                        ParkKind::CapCall,
+                                    ) {
+                                        return pause;
+                                    }
                                     continue;
                                 }
                                 // Keep `task.exec.pending` set while parked so `WakeReason::Interrupted`
@@ -6320,6 +6870,22 @@ fn step_carrier_once(
                     || world.domain.is_interrupt_pending(),
                 ) {
                     RegisteredPark::Parked { slot, .. } => {
+                        if matches!(task.kind, ContextKind::ServeHandler(_))
+                            && !task.serve_stack.is_empty()
+                        {
+                            if let Some(pause) = park_active_serve(
+                                world,
+                                code,
+                                task,
+                                key,
+                                slot,
+                                deadline,
+                                ParkKind::Reexec,
+                            ) {
+                                return pause;
+                            }
+                            continue;
+                        }
                         return CarrierPause::BlockOn {
                             key,
                             slot,
@@ -6378,6 +6944,22 @@ fn step_carrier_once(
                             .register_object_checked(key, spec, still_waiting, || false)
                         {
                             RegisteredPark::Parked { slot, .. } => {
+                                if matches!(task.kind, ContextKind::ServeHandler(_))
+                                    && !task.serve_stack.is_empty()
+                                {
+                                    if let Some(pause) = park_active_serve(
+                                        world,
+                                        code,
+                                        task,
+                                        key,
+                                        slot,
+                                        None,
+                                        ParkKind::PageFault { reply, addr },
+                                    ) {
+                                        return pause;
+                                    }
+                                    continue;
+                                }
                                 return CarrierPause::BlockOn {
                                     key,
                                     slot,
@@ -6701,6 +7283,8 @@ pub(crate) fn run_parallel_bounce(
         exec: bounce_exec,
         fiber_stack: Vec::new(),
         serve_stack: Vec::new(),
+        parked_serves: Vec::new(),
+        serve_wait_deadline: None,
         tls,
         thread_slot: thread_slot.map(|s| s as u16),
         durable_slot,
@@ -6916,21 +7500,61 @@ fn drive_parallel_loop(
                 let timed: Option<Duration> = deadline
                     .map(|dl| world.runtime.deadline_remaining(dl))
                     .or_else(|| timeout_ns.map(Duration::from_nanos));
-                let reason = match timed {
-                    Some(rem) => match world.runtime.wait_slot_timeout(&slot, rem) {
-                        Some(r) => r,
-                        None => {
-                            if world.waits.cancel(key, task.ctx, WakeReason::Timeout) {
-                                WakeReason::Timeout
-                            } else {
-                                slot.poll().unwrap_or(WakeReason::Timeout)
+                let reason = if matches!(kind, ParkKind::ServeWait) {
+                    loop {
+                        if let Some(r) = slot.poll() {
+                            break r;
+                        }
+                        if task.has_ready_parked_serve(&world.runtime) {
+                            let _ = world.waits.cancel(key, task.ctx, WakeReason::Ready);
+                            break WakeReason::Ready;
+                        }
+                        let epoch = world.runtime.doorbell_epoch();
+                        if let Some(r) = slot.poll() {
+                            break r;
+                        }
+                        if task.has_ready_parked_serve(&world.runtime) {
+                            let _ = world.waits.cancel(key, task.ctx, WakeReason::Ready);
+                            break WakeReason::Ready;
+                        }
+                        let rem = deadline.map(|dl| world.runtime.deadline_remaining(dl));
+                        match rem {
+                            Some(d) if d.is_zero() => {
+                                let _ = world.waits.cancel(key, task.ctx, WakeReason::Timeout);
+                                break WakeReason::Timeout;
+                            }
+                            Some(d) => {
+                                world.runtime.wait_doorbell_timeout(epoch, d);
+                            }
+                            None => {
+                                if let Err(t) =
+                                    world.runtime.wait_doorbell_untimed_checked(epoch, || {
+                                        world.can_detect_parallel_deadlock()
+                                    })
+                                {
+                                    let _ = world.waits.cancel(key, task.ctx, WakeReason::Revoked);
+                                    return ContextExit::Trapped(t);
+                                }
                             }
                         }
-                    },
-                    None => match world.wait_slot_untimed(&slot) {
-                        Ok(r) => r,
-                        Err(t) => return ContextExit::Trapped(t),
-                    },
+                    }
+                } else {
+                    match timed {
+                        Some(rem) => match world.runtime.wait_slot_timeout(&slot, rem) {
+                            Some(r) => r,
+                            None => {
+                                if world.waits.cancel(key, task.ctx, WakeReason::Timeout) {
+                                    WakeReason::Timeout
+                                } else {
+                                    slot.poll().unwrap_or(WakeReason::Timeout)
+                                }
+                            }
+                        },
+                        None => match world.wait_slot_untimed(&slot) {
+                            Ok(r) => r,
+                            Err(t) => return ContextExit::Trapped(t),
+                        },
+                    }
                 };
                 if matches!(reason, WakeReason::Paused) {
                     if matches!(kind, ParkKind::Futex | ParkKind::CapCall) {
@@ -7001,7 +7625,7 @@ fn drive_parallel_loop(
                             }
                         }
                     }
-                    ParkKind::Reexec => {
+                    ParkKind::Reexec | ParkKind::ServeWait => {
                         if matches!(reason, WakeReason::Freeze) {
                             let _ = world.trigger_window_freeze();
                         }
@@ -7362,6 +7986,16 @@ fn drive_cooperative_ex(
         while i < parked.len() {
             #[allow(unused_mut)]
             let mut ready_reason = parked[i].slot.poll();
+            if ready_reason.is_none()
+                && matches!(parked[i].kind, ParkKind::ServeWait)
+                && parked[i].entry.task.has_ready_parked_serve(&runtime)
+            {
+                let p = &parked[i];
+                let _ = runtime
+                    .waits
+                    .cancel(p.key, p.entry.task.ctx, WakeReason::Ready);
+                ready_reason = Some(WakeReason::Ready);
+            }
             if ready_reason.is_none() {
                 if let Some(dl) = parked[i].deadline {
                     if runtime.deadline_expired(dl) {
@@ -7413,7 +8047,7 @@ fn drive_cooperative_ex(
                             }
                         }
                     }
-                    ParkKind::Reexec => {
+                    ParkKind::Reexec | ParkKind::ServeWait => {
                         if matches!(reason, WakeReason::Freeze) {
                             let _ = p.entry.world.trigger_window_freeze();
                         }
@@ -7573,7 +8207,11 @@ fn drive_cooperative_ex(
                     || pf.contains(PollFlags::ENDED)
                     || pf.contains(PollFlags::KILL)
             });
-            let any_ready = parked.iter().any(|p| p.slot.poll().is_some());
+            let any_ready = parked.iter().any(|p| {
+                p.slot.poll().is_some()
+                    || (matches!(p.kind, ParkKind::ServeWait)
+                        && p.entry.task.has_ready_parked_serve(&runtime))
+            });
             if has_inbox || any_unpaused || any_ready || root_world.domain.terminal_exit().is_some()
             {
                 continue;
@@ -7707,7 +8345,9 @@ fn drive_cooperative_ex(
                                             }
                                             p.entry.task.exec.deliver_results(&[0])
                                         }
-                                        ParkKind::Reexec | ParkKind::PageFault { .. } => {}
+                                        ParkKind::Reexec
+                                        | ParkKind::ServeWait
+                                        | ParkKind::PageFault { .. } => {}
                                     }
                                     to_unwind.push(p.entry);
                                 } else {
@@ -10701,6 +11341,8 @@ impl CoopPump {
             exec: bounce_exec,
             fiber_stack: Vec::new(),
             serve_stack: Vec::new(),
+            parked_serves: Vec::new(),
+            serve_wait_deadline: None,
             tls,
             thread_slot,
             durable_slot,
@@ -10965,7 +11607,17 @@ impl CoopPump {
             // Poll parked tasks for ready slots (deadlines are virtual and advanced by `pass_time`).
             let mut i = 0;
             while i < self.parked.len() {
-                let ready_reason = self.parked[i].slot.poll();
+                let mut ready_reason = self.parked[i].slot.poll();
+                if ready_reason.is_none()
+                    && matches!(self.parked[i].kind, ParkKind::ServeWait)
+                    && self.parked[i].entry.task.has_ready_parked_serve(&runtime)
+                {
+                    let p = &self.parked[i];
+                    let _ = runtime
+                        .waits
+                        .cancel(p.key, p.entry.task.ctx, WakeReason::Ready);
+                    ready_reason = Some(WakeReason::Ready);
+                }
                 if let Some(reason) = ready_reason {
                     let mut p = self.parked.remove(i);
                     if matches!(reason, WakeReason::Paused) {
@@ -11009,7 +11661,7 @@ impl CoopPump {
                                 }
                             },
                         },
-                        ParkKind::Reexec => {
+                        ParkKind::Reexec | ParkKind::ServeWait => {
                             let pf = p.entry.world.domain.poll_flags();
                             if matches!(reason, WakeReason::Revoked)
                                 && (pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL))

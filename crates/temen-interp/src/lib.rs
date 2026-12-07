@@ -31793,6 +31793,16 @@ impl Host {
         Some((st.block_for, st.rendezvous.clone()))
     }
 
+    /// Record peak concurrency observed by `temen-runtime`'s native `BlockingState` back onto
+    /// `self`'s `AsyncState` for `slot` so callers inspecting [`Self::blocking_state`] observe it.
+    pub fn note_blocking_max_active(&self, slot: u32, max_active: usize) {
+        if let Some(Binding::Blocking(idx)) = self.table.get(slot as usize).and_then(|s| s.entry) {
+            if let Some(st) = self.blockings.get(idx as usize) {
+                st.max_active.fetch_max(max_active, Ordering::SeqCst);
+            }
+        }
+    }
+
     /// #1954 — whether `handle` names a declared host-completed cap ([`ProcHandler::HostAnswered`]),
     /// whose calls the embedder finishes: one parks without the caller's frames ([`OpParks::OnHost`]).
     pub fn parks_on_host(&self, handle: i32) -> bool {

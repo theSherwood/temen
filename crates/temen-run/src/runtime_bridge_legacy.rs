@@ -1899,8 +1899,12 @@ fn reconstruct_mem_layout(
             }
         }
         // Process mapped tail `>= declared` (never iterates over `PageProt::None`).
-        if run_end > declared && run.prot != PageProt::None {
-            let mut off = run.start.max(declared);
+        // On hosts whose OS page exceeds `declared` (e.g. 16 KiB Apple Silicon with `memory 13`),
+        // page 0 covers `[0, page)` and its declared prefix is already in `bytes[..declared]`;
+        // only pages starting at or past `declared.next_multiple_of(page)` are tail pages.
+        let tail_start = declared.next_multiple_of(page);
+        if run_end > tail_start && run.prot != PageProt::None {
+            let mut off = run.start.max(tail_start);
             while off < run_end {
                 if !backed_pages.contains(&off) {
                     let prot = match run.prot {
@@ -2896,11 +2900,12 @@ pub(crate) fn cap_run_on_runtime_mode(
             });
     }
 
-    let blocking_states: Vec<Arc<temen_runtime::BlockingState>> = cfg
+    let blocking_states: Vec<(u32, Arc<temen_runtime::BlockingState>)> = cfg
         .initial_grants
         .iter()
-        .filter_map(|g| match &g.kind {
-            GrantKind::Blocking(st) => Some(Arc::clone(st)),
+        .zip(cfg.initial_grant_slots.iter().copied())
+        .filter_map(|(g, slot)| match &g.kind {
+            GrantKind::Blocking(st) => Some((slot, Arc::clone(st))),
             _ => None,
         })
         .collect();
@@ -2908,7 +2913,11 @@ pub(crate) fn cap_run_on_runtime_mode(
     let out = runtime_run(engine, entry, args, cfg);
     drop(_freeze_guard);
     stolen_procs.restore_into(host);
-    let total_punts: u64 = blocking_states.iter().map(|st| st.punts()).sum();
+    let mut total_punts: u64 = 0;
+    for (slot, st) in &blocking_states {
+        total_punts += st.punts();
+        host.note_blocking_max_active(*slot, st.max_active());
+    }
     host.completions().note_minted(total_punts);
     host.sync_slot_generations_and_retire(&out.powerbox.slot_generations, &out.powerbox.live_slots);
     let mut rt_region_backing: HashMap<u64, Arc<dyn temen_interp::SharedBacking>> = HashMap::new();

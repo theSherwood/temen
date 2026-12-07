@@ -952,7 +952,6 @@ impl Runtime {
     /// Block a parallel carrier untimed on the cooperative doorbell while participating in
     /// linearizable last-sleeper deadlock detection via `carrier_state` + `carrier_wake_seq`
     /// (drained atomically inside `on_wake` before any waker returns).
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn wait_doorbell_untimed_checked(
         &self,
         seen_epoch: u64,
@@ -1007,12 +1006,19 @@ impl Runtime {
 
     /// Block the cooperative Carrier until either the doorbell advances past `seen_epoch` or
     /// `dur` elapses.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn wait_doorbell_timeout(&self, seen_epoch: u64, dur: std::time::Duration) {
-        let (lock, cv) = &*self.coop_doorbell;
-        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if state.0 == seen_epoch {
-            let _ = cv.wait_timeout(state, dur);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (lock, cv) = &*self.coop_doorbell;
+            let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.0 == seen_epoch {
+                let _ = cv.wait_timeout(state, dur);
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = dur;
+            self.wait_doorbell(seen_epoch);
         }
     }
 
