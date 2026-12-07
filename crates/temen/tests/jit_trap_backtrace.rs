@@ -13,7 +13,6 @@
 
 #![cfg(unix)]
 
-use temen_interp::{Inspector, Stop, Value};
 use temen_ir::DEFAULT_RESERVED_LOG2;
 use temen_jit::{CompiledModule, JitOutcome, TrapKind};
 use temen_text::parse_module;
@@ -260,36 +259,32 @@ fn trap_backtrace_attributes_a_spawned_vcpu_trap() {
     );
 }
 
-/// The **differential oracle** the W3 scope was premised on: the JIT's trap-time backtrace must match
-/// the *interpreter's* call stack at the same trap. The interpreter reifies its stack as `Vec<Frame>`
-/// and leaves it intact on a trap (it returns `Err` without unwinding), so an `Inspector` driven to
-/// the trap exposes it via `backtrace()` — no interpreter changes needed. Compares `(func, file,
-/// line)` per frame, innermost first (both engines order that way). Single-threaded guests only (the
-/// `Inspector` is single-threaded); the spawned-vCPU case is covered separately.
-fn assert_jit_backtrace_matches_interp(src: &str, arg: i32) {
+/// Differential check: `CompiledModule::last_trap_backtrace`, Bytecode runtime `trap_backtrace`,
+/// and Cranelift runtime `trap_backtrace` must all produce identical `(func, file, line)` stacks,
+/// innermost frame first.
+fn assert_jit_backtrace_matches_bytecode(src: &str, arg: i32) {
     let m = parse_module(src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
 
-    // Interpreter oracle: drive to the trap, read its trap-time call stack.
-    let mut insp = Inspector::attach(&m, 0, &[Value::I32(arg)], u64::MAX);
-    let stop = insp.run_until_stop();
-    assert!(
-        matches!(stop, Stop::Finished(Err(_))),
-        "the guest must trap on the interpreter, got {stop:?}"
+    let bc_eng = temen_runtime::compile_bytecode(&m).expect("compile bytecode");
+    let bc_out = temen_runtime::run(
+        bc_eng,
+        0,
+        &[arg as i64],
+        temen_runtime::RunConfig::default(),
     );
-    let interp: Vec<(u32, String, u32)> = insp
-        .backtrace()
+    assert!(
+        matches!(bc_out.exit, temen_kernel::ContextExit::Trapped(_)),
+        "the guest must trap on bytecode, got {:?}",
+        bc_out.exit
+    );
+    let bc: Vec<(u32, String, u32)> = bc_out
+        .trap_backtrace
         .iter()
-        .map(|f| {
-            let s = f
-                .source
-                .as_ref()
-                .expect("each guest frame carries a source loc under -g");
-            (f.pc.func, s.file.clone(), s.line)
-        })
+        .map(|f| (f.func, f.file.clone(), f.line))
         .collect();
 
-    // JIT under test.
+    // Standalone JIT under test.
     let mut cm = compile(src);
     cm.run(&[arg as i64], None, None).expect("run");
     let jit: Vec<(u32, String, u32)> = cm
@@ -299,18 +294,42 @@ fn assert_jit_backtrace_matches_interp(src: &str, arg: i32) {
         .collect();
 
     assert_eq!(
-        jit, interp,
-        "JIT trap backtrace must match the interpreter oracle for:\n{src}"
+        jit, bc,
+        "JIT trap backtrace must match Bytecode runtime for:\n{src}"
     );
+
+    if temen_jit::fiber_supported() {
+        let cl_eng = temen_runtime::compile_cranelift(&m).expect("compile cranelift");
+        let cl_out = temen_runtime::run(
+            cl_eng,
+            0,
+            &[arg as i64],
+            temen_runtime::RunConfig::default(),
+        );
+        assert!(
+            matches!(cl_out.exit, temen_kernel::ContextExit::Trapped(_)),
+            "the guest must trap on cranelift, got {:?}",
+            cl_out.exit
+        );
+        let cl: Vec<(u32, String, u32)> = cl_out
+            .trap_backtrace
+            .iter()
+            .map(|f| (f.func, f.file.clone(), f.line))
+            .collect();
+        assert_eq!(
+            cl, bc,
+            "Cranelift runtime trap backtrace must match Bytecode runtime for:\n{src}"
+        );
+    }
 }
 
 #[test]
-fn jit_trap_backtrace_matches_the_interpreter_oracle() {
+fn jit_trap_backtrace_matches_the_bytecode_oracle() {
     // Both trap families (memory fault + explicit check), single- and multi-frame.
-    assert_jit_backtrace_matches_interp(STORE_OOB_DBG, 0);
-    assert_jit_backtrace_matches_interp(CALL_THEN_FAULT_DBG, 0);
-    assert_jit_backtrace_matches_interp(DIV_BY_ZERO_DBG, 7);
-    assert_jit_backtrace_matches_interp(CALL_THEN_DIV_DBG, 7);
+    assert_jit_backtrace_matches_bytecode(STORE_OOB_DBG, 0);
+    assert_jit_backtrace_matches_bytecode(CALL_THEN_FAULT_DBG, 0);
+    assert_jit_backtrace_matches_bytecode(DIV_BY_ZERO_DBG, 7);
+    assert_jit_backtrace_matches_bytecode(CALL_THEN_DIV_DBG, 7);
 }
 
 #[test]

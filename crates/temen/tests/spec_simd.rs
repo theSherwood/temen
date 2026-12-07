@@ -15,29 +15,15 @@
 #[path = "support/opcode_pin.rs"]
 mod opcode_pin;
 
-use temen_interp::{run, run_capture_reserved, Trap, Value};
 use temen_ir::{Block, Func, Inst, Memory, Module, Terminator, VShape, ValType};
 use temen_jit::{compile, JitOutcome, TrapKind};
+use temen_kernel::{ContextExit, Trap};
 use temen_spec::simd::{
     encode_probe_module, module_for_simd_batch, simd_rows, simd_vectors_for, SimdRow,
 };
 use temen_spec::{SpecVal, MEM_LOG2, MEM_SIZE};
 
 const BATCH: usize = 16;
-
-fn value_slots(v: &Value) -> Vec<i64> {
-    match v {
-        Value::I32(x) => vec![*x as i64],
-        Value::I64(x) => vec![*x],
-        Value::F32(x) => vec![x.to_bits() as i64],
-        Value::F64(x) => vec![x.to_bits() as i64],
-        Value::V128(b) => vec![
-            i64::from_le_bytes(b[..8].try_into().unwrap()),
-            i64::from_le_bytes(b[8..].try_into().unwrap()),
-        ],
-        Value::Ref(x) => vec![*x as i64],
-    }
-}
 
 /// Compare one expected value against its observation slots, lane-NaN-aware.
 fn expected_matches(expected: SpecVal, nan_lanes: Option<VShape>, slots: &[i64]) -> bool {
@@ -115,20 +101,13 @@ fn check_batch(row: &SimdRow, batch: &[Vec<SpecVal>]) {
         }
     };
 
-    // Tree-walk interpreter.
-    let mut fuel = 100_000u64;
-    let ir = run(&m, 0, &[], &mut fuel);
-    let vs = ir.unwrap_or_else(|t| panic!("interp trapped a total SIMD batch ({}): {t:?}", row.id));
-    let slots: Vec<i64> = vs.iter().flat_map(value_slots).collect();
-    check_slots("interp", &slots);
-
     // Bytecode interpreter.
     let mut cfg = temen_runtime::RunConfig::default();
     cfg.limits.fuel = 100_000;
     let bc = temen_runtime::run_module(&m, 0, &[], cfg)
         .unwrap_or_else(|e| panic!("bytecode does not support the {} batch: {e:?}", row.id));
     let slots = match bc.exit {
-        temen_kernel::ContextExit::Returned(s) => s,
+        ContextExit::Returned(s) => s,
         other => panic!(
             "bytecode trapped a total SIMD batch ({}): {other:?}",
             row.id
@@ -138,7 +117,7 @@ fn check_batch(row: &SimdRow, batch: &[Vec<SpecVal>]) {
 
     // Cranelift JIT — one compile per batch. `i64x2` min/max is a **documented**
     // JIT bail (temen-jit's `ensure_supported`: no legalizable Cranelift lowering on
-    // the target ISAs; wasm never emits it; the interpreters remain the oracle) —
+    // the target ISAs; wasm never emits it; bytecode remains the oracle) —
     // exactly those four rows skip the JIT leg. Any other `Unsupported` is a finding.
     const DOCUMENTED_JIT_BAILS: &[&str] = &["i64x2.mins", "i64x2.minu", "i64x2.maxs", "i64x2.maxu"];
     let mut cm = match compile(&m, 0) {
@@ -193,10 +172,6 @@ fn spec_simd_vectors_match_all_backends() {
 }
 
 // --- v128.load / v128.store: the widened 16-byte masked access (D58) -------------------
-
-fn interp_trap_mem() -> Trap {
-    Trap::MemoryFault
-}
 
 fn init_window() -> Vec<u8> {
     (0..MEM_SIZE as usize)
@@ -337,10 +312,8 @@ fn spec_v128_load_store_boundary_lattice() {
     }
 }
 
-/// Run a memory-observing module on all three backends; `check(outcome, window)` gets
-/// `Ok(slots)` or `Err(())` for a MemoryFault (any other trap panics). The JIT's
-/// faulting window is not checked (see spec_mem's I21 note; scalar-path v128 accesses
-/// don't partial-write, but keep the two suites' policies aligned).
+/// Run a memory-observing module on Bytecode runtime and Cranelift JIT; `check(outcome, window)`
+/// gets `Ok(slots)` or `Err(())` for a MemoryFault (any other trap panics).
 fn run_all_mem(
     m: &Module,
     init: &[u8],
@@ -349,17 +322,6 @@ fn run_all_mem(
     offset: u64,
     check: impl Fn(Result<&[i64], ()>, &[u8]),
 ) {
-    let mut fuel = 10_000u64;
-    let (ir, imem) = run_capture_reserved(m, 0, &[], &mut fuel, init, MEM_LOG2);
-    match &ir {
-        Ok(vs) => {
-            let slots: Vec<i64> = vs.iter().flat_map(value_slots).collect();
-            check(Ok(&slots), &imem);
-        }
-        Err(t) if *t == interp_trap_mem() => check(Err(()), &imem),
-        Err(t) => panic!("[interp] {what} addr={addr:#x} offset={offset:#x}: {t:?}"),
-    }
-
     let mut cfg = temen_runtime::RunConfig {
         init_mem: Some(init.to_vec()),
         reserved_size_log2: Some(MEM_LOG2),
@@ -377,12 +339,10 @@ fn run_all_mem(
         }
     }
     match &out.exit {
-        temen_kernel::ContextExit::Returned(slots) => {
+        ContextExit::Returned(slots) => {
             check(Ok(slots), &bmem);
         }
-        temen_kernel::ContextExit::Trapped(t) if t.code() == interp_trap_mem().code() => {
-            check(Err(()), &bmem)
-        }
+        ContextExit::Trapped(Trap::MemoryFault) => check(Err(()), &bmem),
         other => panic!("[bytecode] {what} addr={addr:#x} offset={offset:#x}: {other:?}"),
     }
 

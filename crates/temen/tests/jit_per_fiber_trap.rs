@@ -6,50 +6,63 @@
 //! fiber may resume on a different vCPU thread than it last suspended on — the thread no longer
 //! identifies the fiber, but the published handle does.
 //!
-//! Unix-only (the trap capture lives in `trap_shim.c`/`trap_capture.c`; the Windows VEH path reads the
-//! same current-fiber TLS but isn't exercised here).
-//!
-//! This is an **interp↔JIT differential**: the interpreter (single-OS-thread M:N executor, so it always
-//! knows the running fiber — no migration to confuse it) is the oracle, exposing the same attribution
-//! via `run_traced`'s trapping-fiber field. Fiber handles are cross-backend-identical (`(generation <<
-//! FIBER_GEN_SHIFT) | slot`), so the two engines must report the *same* handle for the same trap — the
-//! standard methodology that validates the JIT's at-the-trap-instant capture against the oracle.
+//! Also cross-checks Bytecode and Cranelift runtime `RunOutput::trap_backtrace` on each trapping
+//! module to ensure both engines symbolize the exact faulting source line.
 
 #![cfg(any(all(unix, target_arch = "x86_64"), all(unix, target_arch = "aarch64")))]
 
-use temen_interp::run_traced;
 use temen_ir::DEFAULT_RESERVED_LOG2;
 use temen_jit::{CompiledModule, JitOutcome, TrapKind};
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 use temen_text::parse_module;
 
-fn compile(src: &str) -> CompiledModule {
+fn parse_and_verify(src: &str) -> temen_ir::Module {
     let m = parse_module(src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
+    m
+}
+
+fn compile(src: &str) -> CompiledModule {
+    let m = parse_and_verify(src);
     CompiledModule::compile_with_reserved(&m, 0, DEFAULT_RESERVED_LOG2).expect("jit compiles")
 }
 
-/// The interpreter's trapping-fiber attribution for `src` (the oracle): `Some(handle)` / `Some(-1)`
-/// root / `None` clean — read from `run_traced`'s third field.
-fn interp_trap_fiber(src: &str) -> Option<i64> {
-    let m = parse_module(src).expect("parse");
-    temen_verify::verify_module(&m).expect("verify");
-    let mut fuel = 10_000_000u64;
-    let (_res, _bt, fiber) = run_traced(&m, 0, &[], &mut fuel);
-    fiber
-}
-
-/// Run `src` on the JIT and assert its `last_trap_fiber` **agrees with the interpreter oracle**;
-/// returns the agreed-upon attribution so each test can pin the exact handle.
-fn differential_trap_fiber(src: &str) -> Option<i64> {
-    let mut cm = compile(src);
-    let _ = cm.run(&[], None, None).expect("run");
-    let jit = cm.last_trap_fiber();
-    let interp = interp_trap_fiber(src);
-    assert_eq!(
-        jit, interp,
-        "JIT and interpreter disagree on the trapping fiber\n{src}"
-    );
-    jit
+/// Assert `temen-runtime` Bytecode and Cranelift both trap `DivByZero` at `expected_line`.
+fn check_runtime_backtrace(src: &str, expected_line: u32) {
+    let m = parse_and_verify(src);
+    for (label, eng, mode) in [
+        (
+            "bytecode",
+            compile_bytecode(&m).expect("compile bytecode"),
+            RunMode::Cooperative,
+        ),
+        (
+            "cranelift",
+            compile_cranelift(&m).expect("compile cranelift"),
+            RunMode::Parallel,
+        ),
+    ] {
+        let out = run(
+            eng,
+            0,
+            &[],
+            RunConfig {
+                mode,
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(
+            out.exit,
+            ContextExit::Trapped(Trap::DivByZero),
+            "{label}: expected DivByZero"
+        );
+        assert!(
+            out.trap_backtrace.iter().any(|f| f.line == expected_line),
+            "{label}: backtrace should name line {expected_line}: {:?}",
+            out.trap_backtrace
+        );
+    }
 }
 
 /// Root creates a fiber (`cont.new` → the first fiber: slot 0, generation 0 → **handle 0**) and resumes
@@ -89,20 +102,17 @@ fn trap_in_a_resumed_fiber_is_attributed_to_that_fiber() {
         Some(0),
         "the trap originated in the first fiber (handle 0), not the root"
     );
-    // The backtrace still names where: the fiber's div line.
     let bt = cm.last_trap_backtrace();
     assert!(
         bt.iter().any(|f| f.line == 30),
         "backtrace should name the fiber's div line (30): {bt:?}"
     );
-    // …and the interpreter oracle agrees it was fiber 0.
-    assert_eq!(differential_trap_fiber(FIBER_DIV0), Some(0));
+    check_runtime_backtrace(FIBER_DIV0, 30);
 }
 
 /// **Nested resume**: root → fiber A (handle 0) → fiber B (handle 1), and B divides by zero. The
 /// running-fiber publication is save/restore-bracketed across each resume, so the innermost running
-/// fiber (B) is attributed — pinning the stack discipline that a single-fiber test can't reach. Both
-/// engines must name **fiber 1**.
+/// fiber (B) is attributed — pinning the stack discipline that a single-fiber test can't reach.
 const NESTED_DIV0: &str = "func () -> (i64) {\n\
     block 0 () {\n\
     \x20 v0 = ref.func 1\n\
@@ -136,11 +146,15 @@ const NESTED_DIV0: &str = "func () -> (i64) {\n\
 
 #[test]
 fn nested_resume_attributes_the_innermost_fiber() {
+    let mut cm = compile(NESTED_DIV0);
+    let (outcome, _) = cm.run(&[], None, None).expect("run");
+    assert!(matches!(outcome, JitOutcome::Trapped(TrapKind::DivByZero)));
     assert_eq!(
-        differential_trap_fiber(NESTED_DIV0),
+        cm.last_trap_fiber(),
         Some(1),
         "the innermost (second) fiber is handle 1"
     );
+    check_runtime_backtrace(NESTED_DIV0, 50);
 }
 
 /// A trap in the **root** computation (no fiber running) is attributed to the root sentinel `-1`.
@@ -166,7 +180,7 @@ fn trap_in_the_root_is_attributed_to_no_fiber() {
         Some(-1),
         "a root trap is not attributed to any fiber"
     );
-    assert_eq!(differential_trap_fiber(ROOT_DIV0), Some(-1));
+    check_runtime_backtrace(ROOT_DIV0, 7);
 }
 
 /// After the fiber traps and is attributed, a subsequent **clean** run clears the attribution — the
@@ -188,5 +202,4 @@ fn a_clean_run_clears_the_trap_fiber() {
         None,
         "a clean run leaves no trap-fiber attribution"
     );
-    assert_eq!(differential_trap_fiber(CLEAN), None);
 }

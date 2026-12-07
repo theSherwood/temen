@@ -17,13 +17,12 @@
 //! that silently fell back to the interpreter fails the test.
 
 use std::sync::Arc;
-use temen_interp::{Region, Value};
 use temen_ir::{Module, ValType, DEFAULT_RESERVED_LOG2};
 use temen_kernel::{ContextExit, Trap};
 use temen_runtime::driver::{CoopPump, PumpStep};
 use temen_runtime::jit::JitGrantConfig;
 use temen_runtime::tierup::{ProgramEmit, TierUpConfig};
-use temen_runtime::{compile_bytecode, GrantKind, InitialGrant, RunConfig};
+use temen_runtime::{compile_bytecode, GrantKind, InitialGrant, Region, RunConfig};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
@@ -228,7 +227,7 @@ enum Mode {
 
 /// Run the guest to completion on the pump: it runtime-`compile`s `unit_src` (staged in its window),
 /// then `invoke`s it once, run as `mode` says.
-fn run_guest(unit_src: &str, mode: Mode) -> Result<Vec<Value>, Trap> {
+fn run_guest(unit_src: &str, mode: Mode) -> Result<Vec<i64>, Trap> {
     let unit_m = parse_module(unit_src).unwrap();
     verify_module(&unit_m).expect("verify unit");
     let blob = temen_encode::encode_module(&unit_m);
@@ -285,7 +284,6 @@ fn run_guest(unit_src: &str, mode: Mode) -> Result<Vec<Value>, Trap> {
     )
     .expect("root");
 
-    let ret_ty = entry.results[0];
     let mut emitted_ran = false;
     loop {
         match run.pump() {
@@ -296,14 +294,7 @@ fn run_guest(unit_src: &str, mode: Mode) -> Result<Vec<Value>, Trap> {
                         mode == Mode::Wasm,
                         "a codegen run executes emitted wasm, and only a codegen run does"
                     );
-                    let decoded = vals
-                        .into_iter()
-                        .map(|raw| match ret_ty {
-                            ValType::I32 => Value::I32(raw as i32),
-                            _ => Value::I64(raw),
-                        })
-                        .collect();
-                    return Ok(decoded);
+                    return Ok(vals);
                 }
                 ContextExit::Trapped(t) => return Err(t),
                 ContextExit::Exited(c) => return Err(Trap::Exit(c)),
@@ -353,32 +344,17 @@ fn invoke_shape(params: &[ValType]) -> (String, String, String) {
 
 // ---- the emitter mechanism check (no vCPU) -------------------------------------------------------
 
-/// The interpreter oracle for a unit run directly over `argv` slots.
+/// The bytecode oracle for a unit run directly over `argv` slots.
 fn oracle_unit(unit: &Module, argv: &[i64]) -> Result<Vec<i64>, Trap> {
-    let args: Vec<Value> = unit.funcs[0]
-        .params
-        .iter()
-        .zip(argv)
-        .map(|(t, s)| match t {
-            ValType::I32 => Value::I32(*s as i32),
-            _ => Value::I64(*s),
-        })
-        .collect();
-    let mut fuel = u64::MAX;
-    temen_interp::run(unit, 0, &args, &mut fuel)
-        .map(|vals| {
-            vals.iter()
-                .map(|v| match v {
-                    Value::I32(x) => *x as i64,
-                    Value::I64(x) => *x,
-                    _ => panic!("non-integer unit result"),
-                })
-                .collect()
-        })
-        .map_err(|t| Trap::from_code(t.code()).unwrap_or(Trap::Malformed))
+    let eng = compile_bytecode(unit).expect("compile bytecode");
+    match temen_runtime::run(eng, 0, argv, RunConfig::default()).exit {
+        ContextExit::Returned(vals) => Ok(vals),
+        ContextExit::Trapped(t) => Err(t),
+        ContextExit::Exited(c) => Err(Trap::Exit(c)),
+    }
 }
 
-/// The wasm emitter produces wasm that runs identically to the interpreter — the mechanism in
+/// The wasm emitter produces wasm that runs identically to bytecode — the mechanism in
 /// isolation over the same compile gate a runtime guest reaches.
 #[test]
 fn compile_stashes_wasm_matching_the_interpreter() {
@@ -395,7 +371,7 @@ fn compile_stashes_wasm_matching_the_interpreter() {
         let got = run_unit_on_wasm(&unit_m, &wasm, &argv);
         assert_eq!(
             want, got,
-            "{name}: emitted wasm diverged from the interpreter"
+            "{name}: emitted wasm diverged from the bytecode oracle"
         );
     }
 }
@@ -406,11 +382,7 @@ fn compile_stashes_wasm_matching_the_interpreter() {
 fn runtime_compile_invoke_i64_matches_interp() {
     let want = run_guest(UNIT_I64, Mode::Interp);
     let got = run_guest(UNIT_I64, Mode::Wasm);
-    assert_eq!(
-        want,
-        Ok(vec![Value::I64(17)]),
-        "interp reference: unit(4,5)=17"
-    );
+    assert_eq!(want, Ok(vec![17]), "interp reference: unit(4,5)=17");
     assert_eq!(
         got, want,
         "wasm-emitted runtime-compiled i64 unit diverged from interp"
@@ -421,11 +393,7 @@ fn runtime_compile_invoke_i64_matches_interp() {
 fn runtime_compile_invoke_i32_matches_interp() {
     let want = run_guest(UNIT_I32, Mode::Interp);
     let got = run_guest(UNIT_I32, Mode::Wasm);
-    assert_eq!(
-        want,
-        Ok(vec![Value::I32(17)]),
-        "interp reference: unit(4,5)=17"
-    );
+    assert_eq!(want, Ok(vec![17]), "interp reference: unit(4,5)=17");
     assert_eq!(
         got, want,
         "wasm-emitted runtime-compiled i32 unit diverged from interp"

@@ -11,44 +11,50 @@
     all(windows, target_arch = "x86_64")
 ))]
 
-use temen_interp::Value;
 use temen_jit::{compile_and_run, JitOutcome};
+use temen_kernel::ContextExit;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig};
 use temen_text::parse_module;
 
-/// Run `func 0` (no args) on all three engines; return `Ok(ret0)` if they agree on a returned value,
-/// `Err(())` if they agree it traps. Panics if the engines disagree (a differential miscompile).
+/// Run `func 0` (no args) across Bytecode runtime, Cranelift runtime, and standalone
+/// `temen_jit::compile_and_run`; return `Ok(ret0)` if they agree on a returned value, `Err(())` if
+/// they agree it traps. Panics if any engine disagrees.
 fn run_all(src: &str) -> Result<i64, ()> {
     let m = parse_module(src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
 
-    let mut fuel = u64::MAX;
-    let tw = temen_interp::run(&m, 0, &[], &mut fuel);
-    let bc_out = temen_runtime::run_module(&m, 0, &[], temen_runtime::RunConfig::default())
-        .expect("bytecode compile");
-    let jit = compile_and_run(&m, 0, &[]).expect("jit compile/run");
-
-    let tw = tw.map(|v| as_i64(v[0])).map_err(|_| ());
-    let bc = match bc_out.exit {
-        temen_kernel::ContextExit::Returned(v) => Ok(v[0]),
-        temen_kernel::ContextExit::Trapped(_) => Err(()),
+    let bc = match run(
+        compile_bytecode(&m).expect("bytecode compile"),
+        0,
+        &[],
+        RunConfig::default(),
+    )
+    .exit
+    {
+        ContextExit::Returned(v) => Ok(v[0]),
+        ContextExit::Trapped(_) => Err(()),
         other => panic!("unexpected bytecode outcome: {other:?}"),
     };
-    let jit = match jit {
+    let rt_jit = match run(
+        compile_cranelift(&m).expect("cranelift compile"),
+        0,
+        &[],
+        RunConfig::default(),
+    )
+    .exit
+    {
+        ContextExit::Returned(v) => Ok(v[0]),
+        ContextExit::Trapped(_) => Err(()),
+        other => panic!("unexpected cranelift runtime outcome: {other:?}"),
+    };
+    let jit = match compile_and_run(&m, 0, &[]).expect("jit compile/run") {
         JitOutcome::Returned(v) => Ok(v[0]),
         JitOutcome::Trapped(_) => Err(()),
         other => panic!("unexpected jit outcome: {other:?}"),
     };
-    assert_eq!(tw, bc, "tree-walker vs bytecode disagree");
-    assert_eq!(tw, jit, "interp vs jit disagree");
-    tw
-}
-
-fn as_i64(v: Value) -> i64 {
-    match v {
-        Value::I64(x) => x,
-        Value::I32(x) => x as i64,
-        other => panic!("unexpected {other:?}"),
-    }
+    assert_eq!(bc, rt_jit, "bytecode vs cranelift runtime disagree");
+    assert_eq!(bc, jit, "bytecode vs standalone jit disagree");
+    bc
 }
 
 /// `mem.fill` then `mem.copy`: fill `[16384,16400)` with 0xAB, copy it to `[16484,16500)`, read back

@@ -139,20 +139,36 @@ fn a_computed_indirect_index_still_selects_the_same_slot() {
         params: vec![ValType::I64],
         results: vec![ValType::I64],
     })];
-    let run = |m: &Module| {
-        let mut fuel = 100_000u64;
-        temen_interp::run_fast(m, 0, &[temen_interp::Value::I64(0)], &mut fuel)
+    let run_mod = |m: &Module| -> Result<i64, temen_kernel::Trap> {
+        let bc = temen_runtime::compile_bytecode(m).expect("compile bytecode");
+        let got_bc = match temen_runtime::run(bc, 0, &[0], temen_runtime::RunConfig::default()).exit
+        {
+            temen_kernel::ContextExit::Returned(v) => Ok(v[0]),
+            temen_kernel::ContextExit::Trapped(t) => Err(t),
+            other => panic!("bytecode: unexpected exit {other:?}"),
+        };
+        if temen_jit::fiber_supported() {
+            let jit = temen_runtime::compile_cranelift(m).expect("compile cranelift");
+            let got_jit =
+                match temen_runtime::run(jit, 0, &[0], temen_runtime::RunConfig::default()).exit {
+                    temen_kernel::ContextExit::Returned(v) => Ok(v[0]),
+                    temen_kernel::ContextExit::Trapped(t) => Err(t),
+                    other => panic!("cranelift: unexpected exit {other:?}"),
+                };
+            assert_eq!(got_bc, got_jit, "bytecode vs cranelift disagree");
+        }
+        got_bc
     };
     // Slot 3 holds `leaf(77)`, and nothing in the module references it.
     assert_eq!(
-        run(&m).expect("runs before")[0],
-        temen_interp::Value::I64(77),
+        run_mod(&m).expect("runs before"),
+        77,
         "the computed index selects funcidx 3"
     );
     let gc = temen_ir::stub_unreachable_funcs(&mut m, &[]).expect("gc");
     assert_eq!(gc.stubbed, 3, "1, 2 and 3 are unreachable by the walk");
     assert!(
-        run(&m).is_err(),
+        run_mod(&m).is_err(),
         "the emptied slot traps; it must not run some other function"
     );
     assert!(temen_verify::verify_module(&m).is_ok());
@@ -166,18 +182,27 @@ fn the_survivors_still_compute_what_they_computed() {
         vec![leaf(10), leaf(11), caller(4), leaf(13), leaf(99)],
         &[("main", 2)],
     );
-    let run = |m: &Module, f: u32| {
-        let mut fuel = 100_000u64;
-        let out =
-            temen_interp::run_fast(m, f, &[temen_interp::Value::I64(0)], &mut fuel).expect("runs");
-        match out[0] {
-            temen_interp::Value::I64(v) => v,
-            other => panic!("expected i64, got {other:?}"),
+    let run_mod = |m: &Module, f: u32| -> i64 {
+        let bc = temen_runtime::compile_bytecode(m).expect("compile bytecode");
+        let got_bc = match temen_runtime::run(bc, f, &[0], temen_runtime::RunConfig::default()).exit
+        {
+            temen_kernel::ContextExit::Returned(v) => v[0],
+            other => panic!("bytecode: unexpected exit {other:?}"),
+        };
+        if temen_jit::fiber_supported() {
+            let jit = temen_runtime::compile_cranelift(m).expect("compile cranelift");
+            let got_jit =
+                match temen_runtime::run(jit, f, &[0], temen_runtime::RunConfig::default()).exit {
+                    temen_kernel::ContextExit::Returned(v) => v[0],
+                    other => panic!("cranelift: unexpected exit {other:?}"),
+                };
+            assert_eq!(got_bc, got_jit, "bytecode vs cranelift disagree");
         }
+        got_bc
     };
-    let before = run(&m, 2);
+    let before = run_mod(&m, 2);
     temen_ir::stub_unreachable_funcs(&mut m, &[]).expect("gc");
-    let after = run(&m, 2);
+    let after = run_mod(&m, 2);
     assert_eq!(before, 99, "the entry returns its helper's value");
     assert_eq!(after, before, "…and the same one after the collection");
 }

@@ -71,6 +71,7 @@ pub use std_caps::{
 pub use temen_bytecode::{callprof_reset, callprof_snapshot};
 pub use temen_kernel;
 pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
+pub use temen_mem::Region;
 pub use temen_snapshot::runtime::{
     decode_runtime_artifact, DurableHandleKind, DurableHandleSnap, JitTableSnap, JitUnitSnap,
     RuntimeArtifact, RuntimeSnapshotError,

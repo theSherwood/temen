@@ -7,15 +7,16 @@
 //! as a **library** over shared memory + futex (PROCESS.md §4 "library first") instead of new runtime
 //! rendezvous machinery.
 //!
-//! Pinned on every driver (`drivers::ALL`).
+//! Pinned across Cooperative Bytecode, Parallel Bytecode, and Cranelift.
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{Host, Value};
-use temen_ir::{Module, SpawnRec};
+use temen_ir::{handles, Module, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 fn module(src: &str) -> Module {
     let m = temen_text::parse_module(src).expect("parse");
@@ -23,10 +24,10 @@ fn module(src: &str) -> Module {
     m
 }
 
-/// The parent `(Instantiator, AddressSpace, child Module, Budget) -> i64`: mints a 64 KiB region, maps
-/// it at 128 KiB, spawns the child detached through the spawn record at 17408 with the region pre-mapped
-/// at 64 KiB of the child's window, then runs `body` (which sees the child as `vc` and the region
-/// byte 20480 as `va`) and returns its `vr`.
+/// The parent `(Instantiator, AddressSpace, child Module, Budget) -> i64`: mints a 64 KiB region,
+/// maps it at 128 KiB, spawns the child detached through the spawn record at 17408 with the region
+/// pre-mapped at 64 KiB of the child's window, then runs `body` (which sees the child as `vc` and
+/// the region byte 20480 as `va`) and returns its `vr`.
 fn parent(body: &str) -> Module {
     let spawn = SpawnRec {
         size_log2: 17,
@@ -62,30 +63,74 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
     ))
 }
 
-/// The powerbox: an `Instantiator` and an `AddressSpace` over the parent's 256 KiB window, the child
-/// module, and a `Budget` for exactly one 128 KiB child window.
-fn setup(child: &str) -> impl Fn() -> (Host, Vec<Value>) {
-    let child = module(child);
-    move || {
-        let mut host = Host::new();
-        let inst = host.grant_instantiator();
-        let aspace = host.grant_address_space(0, 1 << 18);
-        let modh = host.grant_module(&child);
-        let budget = host.grant_budget(-1, 1 << 17, -1);
-        (host, [inst, aspace, modh, budget].map(Value::I32).to_vec())
+#[derive(Clone, Copy, Debug)]
+enum Driver {
+    BytecodeCoop,
+    BytecodePar,
+    Cranelift,
+}
+
+fn drivers() -> Vec<Driver> {
+    let mut ds = vec![Driver::BytecodeCoop, Driver::BytecodePar];
+    if temen_jit::fiber_supported() {
+        ds.push(Driver::Cranelift);
     }
+    ds
+}
+
+fn run_on(driver: Driver, parent_m: &Module, child_m: &Module) -> ContextExit {
+    let (p_eng, c_eng, mode) = match driver {
+        Driver::BytecodeCoop => (
+            compile_bytecode(parent_m).expect("compile parent bytecode"),
+            compile_bytecode(child_m).expect("compile child bytecode"),
+            RunMode::Cooperative,
+        ),
+        Driver::BytecodePar => (
+            compile_bytecode(parent_m).expect("compile parent bytecode"),
+            compile_bytecode(child_m).expect("compile child bytecode"),
+            RunMode::Parallel,
+        ),
+        Driver::Cranelift => (
+            compile_cranelift(parent_m).expect("compile parent cranelift"),
+            compile_cranelift(child_m).expect("compile child cranelift"),
+            RunMode::Parallel,
+        ),
+    };
+    let cfg = RunConfig {
+        mode,
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: 1 << 18,
+                },
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(c_eng),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 17,
+                    ..Limits::default()
+                }),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let args = [0u32, 1, 2, 3].map(|s| handles::pack(s, 1) as i32 as i64);
+    run(p_eng, 0, &args, cfg).exit
 }
 
 /// Deterministic rendezvous — the key-space proof. The parent parks on `atomic.wait` at its address
 /// of region byte 20480 (expected 0; no store ever changes it). The child spin-`notify`s **its**
-/// address of that byte, `64 KiB + 20480`, until the notify reports a waiter woken. If the keys did
-/// not collide, the parent would never wake and the child would spin to fuel exhaustion; instead the
-/// parent wakes (status 0 = woken, never 1 = not-equal since the value stays 0) and joins the
-/// child's 7.
-///
-/// Ordering is safe on every executor shape: on a single cooperative worker the parent runs until
-/// it parks (the spawn enqueues the child, no switch), so the child's first notify finds it; with
-/// real parallel workers the child spins until the park lands.
+/// address of that byte, `64 KiB + 20480`, until the notify reports a waiter woken.
 #[test]
 fn parent_waits_child_notifies_across_domains() {
     let m = parent(
@@ -98,7 +143,8 @@ fn parent_waits_child_notifies_across_domains() {
   vwh = i64.mul vw64 vh
   vr = i64.add vwh vj",
     );
-    let child = "memory 17
+    let child = module(
+        "memory 17
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   br 1()
@@ -116,28 +162,24 @@ block 2 () {
   return v6
   }
 }
-";
-    // status 0 (woken) * 100 + child result 7 — any other status means the keys diverged.
-    drivers::agree_on_every_driver(
-        "the parent is woken by the child's notify of the same region byte",
-        &m,
-        &setup(child),
-        &drivers::Ran {
-            result: Ok(vec![Value::I64(7)]),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        },
+",
     );
+    // status 0 (woken) * 100 + child result 7 — any other status means the keys diverged.
+    for d in drivers() {
+        assert_eq!(
+            run_on(d, &m, &child),
+            ContextExit::Returned(vec![7]),
+            "{d:?}: the parent is woken by the child's notify of the same region byte"
+        );
+    }
 }
 
 /// The inverse direction, racy by nature (the parent cannot spin-notify without starving a
 /// single-worker executor, so it stores + notifies once). The child `atomic.wait`s its address of
 /// region byte 20480 (expected 0); the parent stores 1 and notifies once at its own address of that
-/// byte, then joins. The futex compare-and-park makes every interleaving safe, and both legal
-/// outcomes prove the cross-domain semantics:
+/// byte, then joins. Both legal outcomes prove the cross-domain semantics:
 ///   child parked first  → notify wakes it:   child status 0, parent saw 1 woken → result  1
 ///   store landed first  → compare sees 1:    child status 1, notify woke 0      → result 10
-/// A hang or any other value means the shared-region futex contract is broken.
 #[test]
 fn child_waits_parent_notifies_across_domains() {
     let m = parent(
@@ -150,7 +192,8 @@ fn child_waits_parent_notifies_across_domains() {
   vn64 = i64.extend_i32_u vn
   vr = i64.add vj10 vn64",
     );
-    let child = "memory 17
+    let child = module(
+        "memory 17
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   v1 = i64.const 86016
@@ -161,14 +204,13 @@ block 0 (v0: i64) {
   return v5
   }
 }
-";
-    for driver in drivers::ALL {
-        let r = drivers::run_on(driver, &m, &setup(child))
-            .unwrap_or_else(|| panic!("{driver:?} declined the module"))
-            .result;
+",
+    );
+    for d in drivers() {
+        let r = run_on(d, &m, &child);
         assert!(
-            r == Ok(vec![Value::I64(1)]) || r == Ok(vec![Value::I64(10)]),
-            "{driver:?}: expected (woken,1)=1 or (not-equal,0)=10, got {r:?}"
+            r == ContextExit::Returned(vec![1]) || r == ContextExit::Returned(vec![10]),
+            "{d:?}: expected (woken,1)=1 or (not-equal,0)=10, got {r:?}"
         );
     }
 }

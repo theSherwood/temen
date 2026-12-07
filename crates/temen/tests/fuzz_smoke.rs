@@ -5,13 +5,13 @@
 //! Invariants asserted (the "fail-closed, never crash" property of the escape-TCB):
 //!   1. `decode_module` never panics / OOMs / hangs on arbitrary bytes.
 //!   2. `verify_module` never panics on any decoded module.
-//!   3. A *verified* module never panics the interpreter (bounded by fuel).
+//!   3. A *verified* module never panics the bytecode runtime (bounded by fuel).
 //!   4. Binary round-trip is identity on every decodable module; text round-trip is
 //!      identity on every verified module (mirrors the `roundtrip` fuzz target).
 
-use temen::default_args;
 use temen_encode::{decode_module, decode_unit, encode_module, encode_unit, DecodeError};
-use temen_interp::run;
+use temen_kernel::Limits;
+use temen_runtime::{compile_bytecode, run, RunConfig};
 use temen_verify::verify_module;
 
 /// Tiny deterministic PRNG (xorshift64*) — no external deps.
@@ -69,11 +69,19 @@ fn drive(bytes: &[u8]) {
                 Ok(m.clone()),
                 "text round-trip"
             );
-            // 3. A verified module is safe to interpret (bounded by fuel).
-            for (fi, f) in m.funcs.iter().enumerate() {
-                let args = default_args(&f.params);
-                let mut fuel = 10_000u64;
-                let _ = run(&m, fi as u32, &args, &mut fuel);
+            // 3. A verified module is safe to compile & execute on `temen-runtime` (bounded by fuel).
+            if let Ok(eng) = compile_bytecode(&m) {
+                for (fi, f) in m.funcs.iter().enumerate() {
+                    let args = vec![0i64; f.params.len()];
+                    let cfg = RunConfig {
+                        limits: Limits {
+                            fuel: 10_000,
+                            ..Limits::default()
+                        },
+                        ..RunConfig::default()
+                    };
+                    let _ = run(eng.clone(), fi as u32, &args, cfg);
+                }
             }
         }
     }
@@ -127,7 +135,6 @@ block 0 () { v0 = i64.const 7
         let base = encode_module(&m);
         for _ in 0..50_000 {
             let mut buf = base.clone();
-            // Apply 1..=4 random single-byte mutations.
             let muts = 1 + rng.range(4);
             for _ in 0..muts {
                 if !buf.is_empty() {

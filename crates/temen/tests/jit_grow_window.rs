@@ -16,11 +16,11 @@
 //!    that invoke and runs it interpreted, staying correct.
 
 use std::sync::Arc;
-use temen_interp::{Region, Value};
 use temen_kernel::{ContextExit, Trap};
 use temen_runtime::driver::{CoopPump, PumpStep};
 use temen_runtime::jit::JitGrantConfig;
 use temen_runtime::tierup::{ProgramEmit, TierUpConfig};
+use temen_runtime::Region;
 use temen_runtime::{compile_bytecode, GrantKind, InitialGrant, RunConfig};
 use temen_text::parse_module;
 use temen_verify::verify_module;
@@ -216,7 +216,7 @@ fn run_unit_over_live_window(
 
 /// Run `guest(jit, code, as, probe)` on the pump over a reserved live window, its one `Jit.invoke`
 /// run as `mode` says. Returns the frame outcome and how many invokes ran on emitted wasm.
-fn run_guest(guest_src: &str, probe: i64, mode: Mode) -> (Result<Vec<Value>, Trap>, u32) {
+fn run_guest(guest_src: &str, probe: i64, mode: Mode) -> (Result<Vec<i64>, Trap>, u32) {
     let m = build(guest_src);
     let unit_m = build(UNIT);
     let win_size = 1usize << RESERVED_LOG2;
@@ -277,9 +277,7 @@ fn run_guest(guest_src: &str, probe: i64, mode: Mode) -> (Result<Vec<Value>, Tra
     let out = loop {
         match run.pump() {
             PumpStep::Done(o) => match o.exit {
-                ContextExit::Returned(vals) => {
-                    break Ok(vals.into_iter().map(Value::I64).collect())
-                }
+                ContextExit::Returned(vals) => break Ok(vals),
                 ContextExit::Trapped(t) => break Err(t),
                 ContextExit::Exited(c) => break Err(Trap::Exit(c)),
             },
@@ -302,28 +300,18 @@ fn run_guest(guest_src: &str, probe: i64, mode: Mode) -> (Result<Vec<Value>, Tra
     (out, emitted_ran)
 }
 
-fn as_i64(vals: &[Value]) -> Vec<i64> {
-    vals.iter()
-        .map(|v| match v {
-            Value::I64(x) => *x,
-            Value::I32(x) => *x as i64,
-            _ => panic!("non-integer result"),
-        })
-        .collect()
-}
-
 #[test]
 fn grown_region_invoke_matches_interpreter() {
     // The §22 arm of the #717 symptom: the codegen-run unit round-trips a store/load through the
     // `vm_map`-grown region and must agree with the interpreted invoke (both succeed).
     let (want, _) = run_guest(GUEST_GROW, PROBE_GROWN, Mode::Interp);
-    assert_eq!(as_i64(&want.expect("oracle ok")), vec![PROBE_GROWN]);
+    assert_eq!(want.expect("oracle ok"), vec![PROBE_GROWN]);
     let (got, emitted_ran) = run_guest(GUEST_GROW, PROBE_GROWN, Mode::WasmSynced);
     assert_eq!(
         emitted_ran, 1,
         "the invoke must actually run on emitted wasm"
     );
-    assert_eq!(as_i64(&got.expect("codegen ok")), vec![PROBE_GROWN]);
+    assert_eq!(got.expect("codegen ok"), vec![PROBE_GROWN]);
 }
 
 #[test]
@@ -355,7 +343,7 @@ fn unsynced_codegen_diverges_without_host_sync() {
         "the invoke must actually run on emitted wasm"
     );
     assert_eq!(
-        as_i64(&got.expect("unsynced codegen sails through — the divergence the sync fixes")),
+        got.expect("unsynced codegen sails through — the divergence the sync fixes"),
         vec![PROBE_UNCOMMITTED]
     );
 }
@@ -367,11 +355,11 @@ fn sparse_map_declines_codegen_and_stays_correct() {
     // the unit has emitted wasm, and the frame still matches the oracle exactly.
     let probe = 98304 + 16; // inside the sparse-mapped island: the interpreter admits it
     let (want, _) = run_guest(GUEST_SPARSE, probe, Mode::Interp);
-    assert_eq!(as_i64(&want.expect("oracle ok")), vec![probe]);
+    assert_eq!(want.expect("oracle ok"), vec![probe]);
     let (got, emitted_ran) = run_guest(GUEST_SPARSE, probe, Mode::WasmSynced);
     assert_eq!(
         emitted_ran, 0,
         "an unrepresentable extent must never reach emitted wasm"
     );
-    assert_eq!(as_i64(&got.expect("declined invoke ok")), vec![probe]);
+    assert_eq!(got.expect("declined invoke ok"), vec![probe]);
 }

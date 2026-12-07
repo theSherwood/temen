@@ -13,15 +13,14 @@
 //! Before #2322 Cranelift trapped `ThreadFault` at every one of these joins: a task's join was refused
 //! from any stack but the task's own, before the outcome was even read.
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use drivers::{Driver, Ran};
-use temen_interp::{Host, MemLayout, Value};
-use temen_ir::{trap_code, Module, SpawnRec};
-use temen_jit::{JitError, JitOutcome};
+use temen_ir::{handles, trap_code, Module, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 
 /// Where the root's record for the child sits.
 const CHILD_REC: u64 = 17408;
@@ -209,41 +208,79 @@ block 2 () {{
     )
 }
 
-/// An `Instantiator`, a `Budget` with room for every window and fiber, and the child: func 1's child
-/// image (#2219). The child images of funcs 3–6, which the child spawns, are named `"g3"`–`"g6"`
-/// for the root to grant on. `lanes` is the run's lane cap (`-1`: unbounded).
-fn setup(m: &Module, lanes: i64) -> (Host, Vec<Value>) {
-    let mut h = Host::new();
-    h.set_lane_cap(lanes);
-    let inst = h.grant_instantiator();
-    let budget = h.grant_budget(-1, -1, -1);
-    let child = h.grant_module(&temen_ir::child_image_at(m, 1).expect("child image"));
-    for f in 3..=6 {
-        let g = h.grant_module(&temen_ir::child_image_at(m, f).expect("child image"));
-        h.register_cap_name(&format!("g{f}"), g);
+fn compile_for(m: &Module, cranelift: bool) -> temen_runtime::Engine {
+    if cranelift {
+        compile_cranelift(m).expect("compile cranelift")
+    } else {
+        compile_bytecode(m).expect("compile bytecode")
     }
-    (h, [inst, budget, child].map(Value::I32).to_vec())
+}
+
+/// Build `RunConfig` + root args `(Instantiator, Budget, child Module)` with `"g3"`–`"g6"` granted
+/// for the root to pass down. `lanes` caps concurrent lanes (`<= 0` = default 64).
+fn make_cfg(m: &Module, lanes: i64, mode: RunMode, cranelift: bool) -> (RunConfig, [i64; 3]) {
+    let mut initial_grants = vec![
+        InitialGrant {
+            name: "inst".into(),
+            kind: GrantKind::Instantiator,
+        },
+        InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                mem: u64::MAX,
+                fuel: u64::MAX,
+                tasks: u64::MAX,
+                lanes: if lanes > 0 { lanes as u32 } else { 64 },
+            }),
+        },
+        InitialGrant {
+            name: "child".into(),
+            kind: GrantKind::Module(compile_for(
+                &temen_ir::child_image_at(m, 1).expect("child image"),
+                cranelift,
+            )),
+        },
+    ];
+    for f in 3..=6 {
+        let img = temen_ir::child_image_at(m, f).expect("child image");
+        initial_grants.push(InitialGrant {
+            name: format!("g{f}"),
+            kind: GrantKind::Module(compile_for(&img, cranelift)),
+        });
+    }
+    let cfg = RunConfig {
+        mode,
+        limits: Limits {
+            mem: u64::MAX,
+            fuel: u64::MAX,
+            tasks: u64::MAX,
+            lanes: if lanes > 0 { lanes as u32 } else { 64 },
+        },
+        initial_grants,
+        ..RunConfig::default()
+    };
+    let args = [
+        i64::from(handles::pack(0, 1)),
+        i64::from(handles::pack(1, 1)),
+        i64::from(handles::pack(2, 1)),
+    ];
+    (cfg, args)
 }
 
 /// `run` on its own thread with a deadline, so an engine that never finishes fails the test.
-fn bounded<T: Send + 'static>(what: String, run: impl FnOnce() -> T + Send + 'static) -> T {
+fn bounded<T: Send + 'static>(what: String, run_fn: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(run());
+        let _ = tx.send(run_fn());
     });
     rx.recv_timeout(std::time::Duration::from_secs(120))
         .unwrap_or_else(|e| panic!("{what}: no result ({e})"))
 }
 
-/// Run the program with `fiber` as its joining fiber's body on `drivers` and on Cranelift, under lane
-/// cap `lanes` — that fiber resumed by the child's root, then by another fiber — and assert each
-/// returns `want`. A failure names every engine that disagreed.
-fn on_every_engine(what: &str, fiber: &str, drivers: &[Driver], lanes: i64, want: i64) {
-    let ran = Ran {
-        result: Ok(vec![Value::I64(want)]),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
+/// Run the program with `fiber` as its joining fiber's body on Cooperative Bytecode, Parallel
+/// Bytecode, and Cranelift, under lane cap `lanes` — that fiber resumed by the child's root, then
+/// by another fiber — and assert each returns `want`.
+fn on_every_engine(what: &str, fiber: &str, lanes: i64, want: i64) {
     let mut wrong = Vec::new();
     for outer in [false, true] {
         let m = program(fiber, outer);
@@ -252,33 +289,24 @@ fn on_every_engine(what: &str, fiber: &str, drivers: &[Driver], lanes: i64, want
         } else {
             "under the root"
         };
-        for &d in drivers {
+        let mut engine_lanes = vec![
+            ("CoopBytecode", RunMode::Cooperative, false),
+            ("ParallelBytecode", RunMode::Parallel, false),
+        ];
+        if temen_jit::fiber_supported() {
+            engine_lanes.push(("Cranelift", RunMode::Parallel, true));
+        }
+        for (name, mode, cranelift) in engine_lanes {
             let m = m.clone();
-            let got = bounded(format!("{what}, {at}: {d:?}"), move || {
-                drivers::run_on(d, &m, &|| setup(&m, lanes))
+            let got = bounded(format!("{what}, {at}: {name}"), move || {
+                let eng = compile_for(&m, cranelift);
+                let (cfg, args) = make_cfg(&m, lanes, mode, cranelift);
+                run(eng, 0, &args, cfg).exit
             });
             match got {
-                Some(got) if got == ran => {}
-                Some(got) => wrong.push(format!("  {at}, {d:?}: {got:?}")),
-                None => wrong.push(format!("  {at}, {d:?}: declined the module")),
+                ContextExit::Returned(v) if v == [want] => {}
+                other => wrong.push(format!("  {at}, {name}: {other:?}")),
             }
-        }
-        let got = bounded(format!("{what}, {at}: Cranelift"), move || {
-            let (mut host, args) = setup(&m, lanes);
-            let args: Vec<i64> = args
-                .iter()
-                .map(|v| match v {
-                    Value::I32(h) => i64::from(*h),
-                    other => panic!("a handle, not {other:?}"),
-                })
-                .collect();
-            let init = MemLayout::image(vec![0u8; 128 << 10]);
-            temen_run::jit_cap_run(&m, 0, &args, &init, 0, 0, &mut host, None).map(|(o, _)| o)
-        });
-        match got {
-            Ok(JitOutcome::Returned(v)) if v == [want] => {}
-            Err(JitError::Unsupported(_)) => {} // a target without the child executor
-            other => wrong.push(format!("  {at}, Cranelift: {other:?}")),
         }
     }
     assert!(
@@ -313,7 +341,6 @@ fn a_childs_fiber_joins_running_children_on_every_engine() {
     on_every_engine(
         "a fiber joins a running child, then another",
         &fiber,
-        &drivers::ALL,
         1,
         (42 * 1000) * 1000 + 7,
     );
@@ -364,7 +391,6 @@ fn a_childs_fiber_joins_a_child_that_returned_on_every_engine() {
     on_every_engine(
         "a fiber joins a child that returned",
         &fiber,
-        &drivers::ALL,
         -1,
         (1000 * 1000) + 5,
     );
@@ -384,7 +410,6 @@ fn a_childs_fiber_joins_a_child_that_trapped_on_every_engine() {
     on_every_engine(
         "a fiber joins a child that trapped",
         &fiber,
-        &drivers::ALL,
         -1,
         2 * 1000 + trap_code::UNREACHABLE,
     );

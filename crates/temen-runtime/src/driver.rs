@@ -6713,6 +6713,7 @@ fn step_carrier_once(
                                 }
                                 let pf = world.domain.poll_flags();
                                 if task.kind == ContextKind::GuestFiber
+                                    && !(type_id == temen_ir::cap_id::INSTANTIATOR && op == 1)
                                     && !pf.contains(PollFlags::ENDED)
                                     && !pf.contains(PollFlags::KILL)
                                     && !pf.contains(PollFlags::PAUSED)
@@ -6783,7 +6784,9 @@ fn step_carrier_once(
                                 }
                             }
                             RegisteredPark::Parked { slot, decision } => {
-                                if decision == ParkDecision::YieldFiber {
+                                if decision == ParkDecision::YieldFiber
+                                    && !(type_id == temen_ir::cap_id::INSTANTIATOR && op == 1)
+                                {
                                     let active =
                                         task.fiber_stack.pop().expect("GuestFiber has resumer");
                                     let mut fiber_exec =

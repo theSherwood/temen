@@ -12,10 +12,11 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use std::sync::Arc;
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
-use temen_ir::{Module, SpawnRec};
-use temen_jit::JitOutcome;
+use temen_ir::{handles, Module, SpawnRec};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -94,9 +95,7 @@ block 0 (va: i64, vb: i64) {
 }
 "#;
 
-/// A parent that spawns a grant-free record child, then tries op 14 on it. With the grant hooks
-/// installed the record routes through the named path (retained → mints, interp parity); on a
-/// hookless harness nothing is retained and op 14 refuses `-EINVAL` fail-closed.
+/// A parent that spawns a grant-free record child, then tries op 14 on it.
 const PLAIN_SRC: &str = r#"memory 17
 type 0 func (i64, i64) -> (i64)
 type 1 interface { add: 0 }
@@ -130,110 +129,121 @@ block 0 (va: i64, vb: i64) {
 }
 "#;
 
-/// `src` with its spawn record (at 17536), and a host for it: the parent's three args, an
-/// `Instantiator`, the `Budget` that pays for the child, and the child, func 1's child image (#2219).
-fn setup(src: &str) -> (Arc<Module>, Host, [i32; 3]) {
+#[derive(Clone, Copy, Debug)]
+enum Lane {
+    CoopBytecode,
+    ParallelBytecode,
+    Cranelift,
+}
+
+fn lanes() -> Vec<Lane> {
+    let mut out = vec![Lane::CoopBytecode, Lane::ParallelBytecode];
+    if temen_jit::fiber_supported() {
+        out.push(Lane::Cranelift);
+    }
+    out
+}
+
+fn parse_with_rec(src: &str) -> Module {
     let src = format!("{src}{}", rec::segment(17536, &SpawnRec::default()));
     let m = parse_module(&src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut host = Host::new();
-    let ih = host.grant_instantiator();
-    let bh = host.grant_budget(-1, 1 << 20, -1);
-    let ch = host.grant_module(&temen_ir::child_image_at(&m, 1).expect("child image"));
-    (Arc::new(m), host, [ih, bh, ch])
+    m
 }
 
-fn run_jit_i64_knob(src: &str, handoff: bool) -> i64 {
-    let src = src.to_string();
+fn run_lane_i64(src: &str, lane: Lane) -> i64 {
+    let m = parse_with_rec(src);
+    let child_mod = temen_ir::child_image_at(&m, 1).expect("child image");
+    let (eng, child_eng, mode) = match lane {
+        Lane::CoopBytecode => (
+            compile_bytecode(&m).expect("compile bytecode"),
+            compile_bytecode(&child_mod).expect("compile child bytecode"),
+            RunMode::Cooperative,
+        ),
+        Lane::ParallelBytecode => (
+            compile_bytecode(&m).expect("compile bytecode"),
+            compile_bytecode(&child_mod).expect("compile child bytecode"),
+            RunMode::Parallel,
+        ),
+        Lane::Cranelift => (
+            compile_cranelift(&m).expect("compile cranelift"),
+            compile_cranelift(&child_mod).expect("compile child cranelift"),
+            RunMode::Parallel,
+        ),
+    };
+    let cfg = RunConfig {
+        mode,
+        limits: Limits {
+            fuel: 50_000_000,
+            ..Limits::default()
+        },
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let args = [
+        i64::from(handles::pack(0, 1)),
+        i64::from(handles::pack(1, 1)),
+        i64::from(handles::pack(2, 1)),
+    ];
     let (tx, rx) = std::sync::mpsc::channel();
-    // The run is on its own thread so a hang (a call the child never serves, a join on it) fails
-    // this test instead of stalling the suite.
     std::thread::spawn(move || {
-        let (am, mut host, args) = setup(&src);
-        host.set_handoff(handoff);
-        let (jo, _) = temen_run::jit_cap_run(
-            &am,
-            0,
-            &args.map(i64::from),
-            &MemLayout::image(vec![0u8; 128 << 10]),
-            0,
-            0,
-            &mut host,
-            None,
-        )
-        .expect("jit");
-        let _ = tx.send(jo);
+        let _ = tx.send(run(eng, 0, &args, cfg).exit);
     });
-    let jo = rx
+    let exit = rx
         .recv_timeout(std::time::Duration::from_secs(60))
-        .expect("the JIT run hung");
-    match jo {
-        JitOutcome::Returned(v) => v.first().copied().unwrap_or(i64::MIN),
-        other => panic!("jit did not return cleanly: {other:?}"),
+        .unwrap_or_else(|e| panic!("{lane:?}: run hung ({e})"));
+    match exit {
+        ContextExit::Returned(v) => v.first().copied().unwrap_or(i64::MIN),
+        other => panic!("{lane:?}: did not return cleanly: {other:?}"),
     }
 }
 
-fn run_jit_i64(src: &str) -> i64 {
-    run_jit_i64_knob(src, false)
-}
-
-/// Like [`run_jit_i64`] for standard record-child runs.
-fn run_interp_i64(src: &str) -> i64 {
-    let (am, mut host, args) = setup(src);
-    let mut fuel = 5_000_000u64;
-    let (res, _snap) = run_capture_reserved_with_host(
-        &am,
-        0,
-        &args.map(Value::I32),
-        &mut fuel,
-        &[0u8; 128 << 10],
-        0,
-        &mut host,
-    );
-    match res.expect("interp ok").as_slice() {
-        [Value::I64(v)] => *v,
-        other => panic!("unexpected interp result shape: {other:?}"),
+fn pin_all(src: &str, want: i64, msg: &str) {
+    for lane in lanes() {
+        assert_eq!(run_lane_i64(src, lane), want, "{lane:?}: {msg}");
     }
 }
 
-/// **The 5c.0 pin.** Op 14 on the JIT mints a real handle (≥ 0) over a granted child — no longer
-/// the blanket `-EINVAL` — and the interp mints on the same program too (mint parity).
+/// **The 5c.0 pin.** Op 14 mints a real handle (≥ 0) over a granted child across all engines.
 #[test]
 fn child_offer_mints_on_the_jit_and_matches_interp() {
-    let jit = run_jit_i64(MINT_SRC);
-    let interp = run_interp_i64(MINT_SRC);
-    assert!(jit >= 0, "JIT op 14 mints a live-impl handle, got {jit}");
-    assert!(interp >= 0, "interp op 14 mints, got {interp}");
+    for lane in lanes() {
+        let h = run_lane_i64(MINT_SRC, lane);
+        assert!(h >= 0, "{lane:?}: op 14 mints a live-impl handle, got {h}");
+    }
 }
 
-/// **The 5c.1 equality flip** (promised in the 5c.0 PR): a call **through** the minted handle now
-/// completes on BOTH backends — the interp via its eval-loop transport, the JIT via the 5c.1b
-/// parked transport (enqueue on the child's shared cell → the child's `svc.wait` block-waits,
-/// serves, settles → the thread-blocked caller wakes with the reply).
+/// **The 5c.1 equality flip**: a call **through** the minted handle completes on all engines.
 #[test]
 fn call_through_minted_offer_completes_on_both_backends() {
-    assert_eq!(
-        run_interp_i64(CALL_SRC),
-        42,
-        "interp: the live call enqueues, the child serves, add(40,2)"
-    );
-    assert_eq!(
-        run_jit_i64(CALL_SRC),
-        42,
-        "JIT: the parked transport — enqueue, child serves, thread-blocked caller wakes"
-    );
+    pin_all(CALL_SRC, 42, "live call enqueues, child serves add(40, 2)");
 }
 
-/// §3d flipped this pin to **interp parity**: with the grant hooks installed (this harness installs
-/// them) the record child is retained and op 14 mints — exactly the interpreter, which retains every
-/// child's powerbox. The fail-closed edge that remains is the **hookless** embedder: with no grant
-/// hooks nothing can build a detached child's powerbox, so the spawn itself is a `CapFault`.
+/// Record children are retained and op 14 mints across all engines.
 #[test]
 fn child_offer_on_a_hooked_record_child_mints_hookless_refuses() {
-    assert!(
-        run_jit_i64(PLAIN_SRC) >= 0,
-        "hooked harness: record children are retained (interp parity)"
-    );
+    for lane in lanes() {
+        assert!(
+            run_lane_i64(PLAIN_SRC, lane) >= 0,
+            "{lane:?}: record children are retained"
+        );
+    }
 }
 
 /// CALLS.md 5c.2 — the **settlement** module: the parent calls `add(40,2)` through the minted
@@ -402,55 +412,24 @@ block 0 (va: i64, vb: i64) {
 // (The parking handler's futex word sits at 17408 — above the NULL guard and the control words a
 // detached window keeps above it, #1206.)
 
-/// **The 5c.2 pin**: handoff-on ≡ handoff-off ≡ interp, on the result AND the callee's
-/// served-count observation (the §10.2 settlement rule). With the knob on, whether a given run
-/// claims (child parked in time) or falls back to enqueue is a race — and the pin's point is
-/// that the observables are identical either way.
+/// **The 5c.2 pin**: result AND callee served-count observation (the §10.2 settlement rule) match
+/// across Cooperative Bytecode, Parallel Bytecode, and Cranelift.
 #[test]
 fn direct_handoff_matches_parked_and_settles() {
-    assert_eq!(run_interp_i64(JOIN_SRC), 4201, "interp: 42*100 + served(1)");
-    assert_eq!(
-        run_jit_i64_knob(JOIN_SRC, false),
-        4201,
-        "JIT parked transport"
-    );
-    assert_eq!(run_jit_i64_knob(JOIN_SRC, true), 4201, "JIT direct handoff");
+    pin_all(JOIN_SRC, 4201, "42*100 + served(1)");
 }
 
 /// **The 5c.4 pin**: a handler that parks mid-serve (timed futex wait) completes identically
-/// under handoff (the claimer's thread blocks inline — the arm-6 thread-block flavor) and under
-/// the parked transport (the child's thread blocks).
+/// across all engines.
 #[test]
 fn direct_handoff_with_parking_handler_matches() {
-    assert_eq!(run_interp_i64(PARK_SRC), 4201, "interp");
-    assert_eq!(
-        run_jit_i64_knob(PARK_SRC, false),
-        4201,
-        "JIT parked transport"
-    );
-    assert_eq!(run_jit_i64_knob(PARK_SRC, true), 4201, "JIT direct handoff");
+    pin_all(PARK_SRC, 4201, "parking handler completes");
 }
 
-/// #2160 — a serving child's handler that calls `svc.poll` gets `-EINVAL` on every transport: the
-/// child's own serve loop (the parked transport) and the caller's thread running the handler inline
-/// (direct handoff). Under handoff the nested poll used to wait on the claim its own thread held.
+/// #2160 — a serving child's handler that calls `svc.poll` gets `-EINVAL` on every engine.
 #[test]
 fn a_childs_serve_nested_under_its_handler_is_refused() {
-    assert_eq!(
-        run_interp_i64(NESTED_SRC),
-        -2199,
-        "interp: -22*100 + served(1)"
-    );
-    assert_eq!(
-        run_jit_i64_knob(NESTED_SRC, false),
-        -2199,
-        "JIT parked transport"
-    );
-    assert_eq!(
-        run_jit_i64_knob(NESTED_SRC, true),
-        -2199,
-        "JIT direct handoff"
-    );
+    pin_all(NESTED_SRC, -2199, "-22*100 + served(1)");
 }
 
 /// #2166 — like [`JOIN_SRC`], but the handler stores to `addr` before it answers, and the parent
@@ -470,44 +449,26 @@ fn faulting_handler_src(addr: u64) -> String {
         )
 }
 
-/// #2166 — a serving child whose handler faults dies of it on every transport, as the oracle's does:
-/// its caller's call answers the dead-callee errno (`CAP_REVOKED`, -9) and its join reports the
-/// child's `MemoryFault`. Both addresses fault: the NULL guard, and the first word past the child's
-/// mapped window (inside its reservation). The JIT's child routes used to lose the first fault (the
-/// child kept running) and not recover the second at all (the process died of SIGSEGV).
+/// #2166 — a serving child whose handler faults dies of it on every engine: its caller's call
+/// answers the dead-callee errno (`CAP_REVOKED`, -9) and its join reports the child's
+/// `MemoryFault`. Both addresses fault: the NULL guard, and the first word past the child's mapped
+/// window (inside its reservation).
 #[test]
 fn a_childs_faulting_handler_kills_the_child_on_every_transport() {
-    let want = -9 * 100_000 + temen_interp::Trap::MemoryFault.code();
+    let want = -9 * 100_000 + Trap::MemoryFault.code();
     for addr in [8u64, (128 << 10) + 8] {
         let src = faulting_handler_src(addr);
         assert!(
             src.contains("vj, vj_v = call.cap 6 1") && src.contains("i64.store vbad va"),
             "the rewrites must apply"
         );
-        assert_eq!(run_interp_i64(&src), want, "interp, store at {addr}");
-        assert_eq!(
-            run_jit_i64_knob(&src, false),
-            want,
-            "JIT parked transport, store at {addr}"
-        );
-        assert_eq!(
-            run_jit_i64_knob(&src, true),
-            want,
-            "JIT direct handoff, store at {addr}"
-        );
+        pin_all(&src, want, &format!("store at {addr}"));
     }
 }
 
 /// #3018 — the parent's spawned vCPU calls a serving child's handler that never returns, and the
-/// parent's root returns meanwhile. Under direct handoff the vCPU claims the call and runs the
-/// handler on its own thread, polling the *child's* end, not the run's: the run's teardown ends the
-/// child's pool task (`Nursery::end_children`) before it joins the run's vCPUs, so the handler
-/// stops and the vCPU's join returns. With the pool ended only after the vCPUs' join, that join
-/// waited for the spinning handler for good.
-///
-/// The root waits until the vCPU is about to call (16400); the vCPU claims the call when the child
-/// is parked in its `svc.wait` in time, else the call is queued and the child's own thread runs the
-/// handler, which the same end stops. Either way the run returns 7.
+/// parent's root returns meanwhile. The run's teardown ends the child before joining vCPUs, so the
+/// handler stops and the run returns 7 cleanly.
 const SPIN_SRC: &str = r#"memory 17
 type 0 func (i64, i64) -> (i64)
 type 1 interface { spin: 0 }
@@ -584,7 +545,13 @@ block 0 (vsp: i64, varg: i64) {
 
 #[test]
 fn a_vcpu_running_a_spinning_childs_handler_ends_with_the_run() {
-    for _ in 0..20 {
-        assert_eq!(run_jit_i64_knob(SPIN_SRC, true), 7, "the run ends");
+    for lane in lanes() {
+        let iters = match lane {
+            Lane::CoopBytecode => 3,
+            Lane::ParallelBytecode | Lane::Cranelift => 20,
+        };
+        for _ in 0..iters {
+            assert_eq!(run_lane_i64(SPIN_SRC, lane), 7, "{lane:?}: the run ends");
+        }
     }
 }
