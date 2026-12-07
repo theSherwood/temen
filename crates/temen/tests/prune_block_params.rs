@@ -6,12 +6,40 @@
 //! pass drops every parameter no path carries to a use — a backward fixpoint through the edges, since
 //! a pass-through keeps itself referenced — and must change nothing a program or a debugger can see.
 
-use temen_interp::Value;
 use temen_ir::{DebugInfo, Module, SsaLoc, VarInfo, VarLoc};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{compile_bytecode, compile_cranelift, run as run_runtime, RunConfig, RunMode};
 
-fn run(m: &Module, n: i64) -> Result<Vec<Value>, temen_interp::Trap> {
-    let mut fuel = 1_000_000u64;
-    temen_interp::run(m, 0, &[Value::I64(n)], &mut fuel)
+fn run(m: &Module, n: i64) -> ContextExit {
+    let bc = run_runtime(
+        compile_bytecode(m).expect("compile bytecode"),
+        0,
+        &[n],
+        RunConfig {
+            limits: Limits {
+                fuel: 1_000_000,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        },
+    )
+    .exit;
+    let jit = run_runtime(
+        compile_cranelift(m).expect("compile cranelift"),
+        0,
+        &[n],
+        RunConfig {
+            mode: RunMode::Parallel,
+            limits: Limits {
+                fuel: 1_000_000,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        },
+    )
+    .exit;
+    assert_eq!(bc, jit, "bytecode and cranelift must agree for n={n}");
+    bc
 }
 
 fn params(m: &Module) -> Vec<usize> {
@@ -56,7 +84,7 @@ fn a_value_threaded_around_a_loop_and_never_read_is_pruned() {
     for n in [0, 1, 5, 30] {
         assert_eq!(run(&pruned, n), run(&m, n), "sum({n})");
     }
-    assert_eq!(run(&pruned, 5), Ok(vec![Value::I64(15)]));
+    assert_eq!(run(&pruned, 5), ContextExit::Returned(vec![15]));
     // Pruning is idempotent.
     let mut again = pruned.clone();
     temen_ir::prune_block_params(&mut again);

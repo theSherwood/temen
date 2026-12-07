@@ -3,9 +3,10 @@
 //! temen provides **no** world-stop primitive — STW is pure guest code over the existing window
 //! atomics + futex (`i32.atomic.load` / `i32.atomic.store` / `i32.atomic.wait` /
 //! `atomic.notify`) and `thread.spawn`/`thread.join`. This test *is* the reference: it builds the
-//! barrier parametrically in `N` vCPUs and exercises it end-to-end on **both** backends, so a guest
-//! (e.g. JACL) has a tested pattern to copy. temen wraps only the collector↔vCPU rendezvous; the
-//! safepoint poll + park lives in the guest scheduler (here, the mutator vCPUs).
+//! barrier parametrically in `N` vCPUs and exercises it end-to-end on **both** engines (Parallel
+//! Bytecode and Cranelift), so a guest (e.g. JACL) has a tested pattern to copy. temen wraps only
+//! the collector↔vCPU rendezvous; the safepoint poll + park lives in the guest scheduler (here,
+//! the mutator vCPUs).
 //!
 //! Protocol (single-writer i32 window slots, so **no atomic read-modify-write** is needed):
 //!   - The collector bumps `EPOCH` and waits until every mutator's `parked[i] == 1`.
@@ -19,9 +20,7 @@
 //! `STOPPED == 1` during work — impossible if the barrier holds, since all mutators are blocked on
 //! `RELEASE` before the collector raises `STOPPED`), and `WORKFAIL` (the collector sets it if a
 //! parked mutator's `work[i]` is `0` — i.e. the `parked[i]` release/acquire failed to publish the
-//! mutator's work, a happens-before bug). Run for N=2 and N=4. Both backends (soundness, not
-//! interp↔JIT equality — GC.md §3.2); gated to the stack-switch substrate like the cross-vCPU
-//! `gc.roots` test.
+//! mutator's work, a happens-before bug). Run for N=2 and N=4.
 
 #![cfg(any(
     all(unix, target_arch = "x86_64"),
@@ -31,7 +30,8 @@
 
 use std::fmt::Write as _;
 
-use temen_interp::{run, Value};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{compile_bytecode, compile_cranelift, run, Engine, RunConfig, RunMode};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -130,10 +130,7 @@ block 8 () {
 ";
 
 /// Build the collector (func 0, entry `() -> (i64, i64)` returning `(VIOLATION, WORKFAIL)`) for
-/// `m = n_vcpus - 1` mutators, followed by the shared [`MUTATOR`]. The collector's blocks are
-/// self-contained (state lives in window slots, not block params), so each just recomputes its
-/// constant addresses and branches. Block indices: 0 = spawn; per mutator i a 4-block wait-parked
-/// group at `1 + 4i`; `stw` at `1 + 4m`; per mutator i a join block at `2 + 4m + i`; final at `2 + 5m`.
+/// `m = n_vcpus - 1` mutators, followed by the shared [`MUTATOR`].
 fn build_quiesce_module(n_vcpus: usize) -> String {
     assert!(n_vcpus >= 2);
     let m = (n_vcpus - 1) as i64; // mutator count
@@ -147,7 +144,6 @@ fn build_quiesce_module(n_vcpus: usize) -> String {
     let stw = 1 + 4 * m; // stopped-the-world block
     let join = |i: i64| 2 + 4 * m + i; // join block for mutator i
     let final_blk = 2 + 5 * m;
-    // The block reached after mutator i's parked-check succeeds (next mutator, or the STW block).
     let next_after = |i: i64| if i < m - 1 { wp(i + 1) } else { stw };
 
     // ---- block0: spawn the mutators, request the stop, wake any early waiters. ----
@@ -182,7 +178,6 @@ fn build_quiesce_module(n_vcpus: usize) -> String {
         let pa_off = PARKED_BASE + i * 4;
         let wa_off = WORK_BASE + i * 4;
 
-        // wp(i): spin/wait until parked[i] == 1.
         writeln!(s, "block {} () {{", wp(i)).unwrap();
         let pa = fresh(&mut nv);
         let p = fresh(&mut nv);
@@ -194,7 +189,6 @@ fn build_quiesce_module(n_vcpus: usize) -> String {
         writeln!(s, "  {iseq} = i32.eq {p} {one}").unwrap();
         writeln!(s, "  br_if {iseq} {}() {}()", wpc(i), wpw(i)).unwrap();
 
-        // wpw(i): block on parked[i] (futex), then re-check.
         writeln!(s, "  }}").unwrap();
         writeln!(s, "block {} () {{", wpw(i)).unwrap();
         let pa2 = fresh(&mut nv);
@@ -207,7 +201,6 @@ fn build_quiesce_module(n_vcpus: usize) -> String {
         writeln!(s, "  {wres} = i32.atomic.wait {pa2} {z} {to}").unwrap();
         writeln!(s, "  br {}()", wp(i)).unwrap();
 
-        // wpc(i): parked ⟹ work[i] must be non-zero (the release/acquire published it).
         writeln!(s, "  }}").unwrap();
         writeln!(s, "block {} () {{", wpc(i)).unwrap();
         let wa = fresh(&mut nv);
@@ -220,7 +213,6 @@ fn build_quiesce_module(n_vcpus: usize) -> String {
         writeln!(s, "  {nz} = i32.ne {w} {z2}").unwrap();
         writeln!(s, "  br_if {nz} {}() {}()", next_after(i), setwf(i)).unwrap();
 
-        // setwf(i): publish the work-publish failure, then continue.
         writeln!(s, "  }}").unwrap();
         writeln!(s, "block {} () {{", setwf(i)).unwrap();
         let wf = fresh(&mut nv);
@@ -239,7 +231,6 @@ fn build_quiesce_module(n_vcpus: usize) -> String {
     writeln!(s, "  {sa} = i64.const {STOPPED}").unwrap();
     writeln!(s, "  {one} = i32.const 1").unwrap();
     writeln!(s, "  i32.atomic.store {sa} {one}").unwrap();
-    // (a real collector calls gc.roots(…) here — see gc_roots.rs; orthogonal to the barrier.)
     let sa2 = fresh(&mut nv);
     let z = fresh(&mut nv);
     writeln!(s, "  {sa2} = i64.const {STOPPED}").unwrap();
@@ -295,43 +286,23 @@ fn build_quiesce_module(n_vcpus: usize) -> String {
     s
 }
 
-/// Run the collector (entry 0) on a backend and return `(violations, workfails)` — both must be 0.
-fn run_interp_pair(m: &temen_ir::Module) -> (i64, i64) {
-    let mut fuel = 200_000_000u64;
-    let out = run(m, 0, &[], &mut fuel).unwrap_or_else(|t| panic!("interp trapped: {t:?}"));
-    let got: Vec<i64> = out
-        .iter()
-        .map(|v| match v {
-            Value::I64(x) => *x,
-            other => panic!("expected i64, got {other:?}"),
-        })
-        .collect();
-    (got[0], got[1])
-}
-
-fn run_jit_pair(m: &temen_ir::Module) -> (i64, i64) {
-    use temen_interp::{Host, MemLayout};
-    use temen_jit::JitOutcome;
-    let mut host = Host::new();
-    match temen_run::jit_cap_run(
-        m,
-        0,
-        &[],
-        &MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit compile/run")
-    .0
-    {
-        JitOutcome::Returned(s) => (s[0], s[1]),
-        other => panic!("jit did not return: {other:?}"),
+/// Run the collector (entry 0) on an engine and return `(violations, workfails)` — both must be 0.
+fn run_pair(eng: Engine, mode: RunMode) -> (i64, i64) {
+    let cfg = RunConfig {
+        mode,
+        limits: Limits {
+            fuel: 200_000_000,
+            ..Limits::default()
+        },
+        ..RunConfig::default()
+    };
+    match run(eng, 0, &[], cfg).exit {
+        ContextExit::Returned(s) => (s[0], s[1]),
+        other => panic!("did not return: {other:?}"),
     }
 }
 
-/// The reference barrier completes correctly on both backends for N=2 and N=4 vCPUs: every mutator
+/// The reference barrier completes correctly on every engine for N=2 and N=4 vCPUs: every mutator
 /// parks (so the collector's `parked == N-1` rendezvous fires), no mutator runs work inside the
 /// stopped window (`VIOLATION == 0`), the parked mutators' work is published to the collector
 /// (`WORKFAIL == 0`), and all vCPUs resume and join (the run returns rather than hanging).
@@ -342,18 +313,29 @@ fn quiesce_barrier_stops_and_resumes_all_vcpus() {
             .unwrap_or_else(|e| panic!("parse (N={n}): {e:?}"));
         verify_module(&m).unwrap_or_else(|e| panic!("verify (N={n}): {e:?}"));
 
-        let (vi, wf) = run_interp_pair(&m);
-        assert_eq!(
-            (vi, wf),
-            (0, 0),
-            "interp (N={n}): VIOLATION/WORKFAIL must be 0 (got violation={vi}, workfail={wf})"
-        );
-
-        let (vj, wfj) = run_jit_pair(&m);
-        assert_eq!(
-            (vj, wfj),
-            (0, 0),
-            "jit (N={n}): VIOLATION/WORKFAIL must be 0 (got violation={vj}, workfail={wfj})"
-        );
+        for (label, eng, mode) in [
+            (
+                "bytecode-coop",
+                compile_bytecode(&m).expect("bytecode"),
+                RunMode::Cooperative,
+            ),
+            (
+                "bytecode-par",
+                compile_bytecode(&m).expect("bytecode"),
+                RunMode::Parallel,
+            ),
+            (
+                "cranelift",
+                compile_cranelift(&m).expect("cranelift"),
+                RunMode::Parallel,
+            ),
+        ] {
+            let (vi, wf) = run_pair(eng, mode);
+            assert_eq!(
+                (vi, wf),
+                (0, 0),
+                "{label} (N={n}): VIOLATION/WORKFAIL must be 0 (got violation={vi}, workfail={wf})"
+            );
+        }
     }
 }

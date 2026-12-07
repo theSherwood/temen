@@ -2230,7 +2230,13 @@ fn step_inner<const SINGLE_STEP: bool>(
                     let mut out = Vec::with_capacity(v_len);
                     for i in 0..v_len {
                         let reg = f.arg_regs[v_start + i] as usize;
-                        out.push(state.regs[base + reg].i64());
+                        let raw = state.regs[base + reg];
+                        let val = if f.result_types.get(i) == Some(&ValType::I32) {
+                            i64::from(raw.i32())
+                        } else {
+                            raw.i64()
+                        };
+                        out.push(val);
                     }
                     state.regs.clear();
                     return Step::Finished(ContextExit::Returned(out));
@@ -2794,6 +2800,28 @@ mod tests {
         assert_eq!(
             run_simple(&m, &[], None).0,
             Step::Finished(ContextExit::Returned(vec![99]))
+        );
+    }
+
+    #[test]
+    fn negative_i32_return_sign_extends_to_i64() {
+        let m = Module {
+            funcs: vec![Func {
+                params: vec![],
+                results: vec![ValType::I32],
+                blocks: vec![Block {
+                    parent: 0,
+                    captures: vec![],
+                    params: vec![],
+                    insts: vec![Inst::ConstI32(-7)],
+                    term: Terminator::Return(vec![0]),
+                }],
+            }],
+            ..Module::default()
+        };
+        assert_eq!(
+            run_simple(&m, &[], None).0,
+            Step::Finished(ContextExit::Returned(vec![-7]))
         );
     }
 }

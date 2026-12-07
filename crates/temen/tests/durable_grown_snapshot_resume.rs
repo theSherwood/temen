@@ -1,30 +1,23 @@
 //! #816 Slice C oracle (invariant 14, **durability axis**, cross-host leg): a durability-instrumented
 //! guest that **`vm_map`-grows** its window past its declared size, **freezes mid-run** at a clock
-//! unwind point, is serialized through the §12 snapshot codec, **restored on a fresh `Host`**, and
-//! **resumes to completion** — with the grown-page content surviving the whole freeze→serialize→
-//! restore→thaw cross-host round-trip.
+//! unwind point, is serialized through the §12 runtime snapshot codec, **restored on a fresh
+//! runtime**, and **resumes to completion** — with the grown-page content surviving the whole
+//! freeze→serialize→restore→thaw cross-host round-trip on both Bytecode and Cranelift.
 //!
-//! This is the native oracle for the browser "persist a warmed/grown guest across a reload"
-//! consumer (`browser/src/lib.rs` `temen_durable_freeze` / `temen_durable_thaw_resume`): the browser
-//! FFI drives exactly this sequence, storing the snapshot bytes in IndexedDB between the freeze and the
-//! thaw. The codec-only round-trip is already pinned by `durable_prot_capture.rs`
-//! (`a_vm_map_grown_window_survives_the_codec`); what this adds is the *running* two-phase shape —
-//! freeze-at-unwind → snapshot → restore → **resume** — of a grown guest, the behavior the reload
-//! consumer depends on and which nothing exercised before.
-//!
-//! Freeze point: the guest self-flips the state word to `UNWINDING` just before the **clock** call
-//! (the `multipoint.rs` idiom), so the grow + marker store complete first and the unwind lands at the
-//! clock. The grow (`vm_map`) is an earlier resume point, so on thaw the growth is **not** re-issued —
-//! the grown pages can only be present because they rode the snapshot artifact. Handle continuity across
-//! the codec mirrors `durable_nesting.rs`: the restored caps are recovered from the thawed handle
-//! table, never re-granted.
+//! Freeze point: the guest self-flips the state word to `UNWINDING` just before the **clock** call,
+//! so the grow + marker store complete first and the unwind lands at the clock. The grow (`vm_map`)
+//! is an earlier resume point, so on thaw the growth is **not** re-issued — the grown pages can only
+//! be present because they rode the snapshot artifact.
 
-use temen_durable::{
-    begin_thaw, init_durable_window, read_state, transform_module_assume_confined,
+use temen_durable::{init_durable_window, transform_module_assume_confined};
+use temen_ir::{cap_id, handles, Memory, Module};
+use temen_kernel::ContextExit;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, decode_runtime_artifact, module_digest, run,
+    thaw_with_args, GrantKind, InitialGrant, RunConfig, RunMode, StdPowerbox, STD_HANDLE_CLOCK,
 };
-use temen_interp::{run_capture_reserved_with_host_layout, CapturedProt, Host, MemLayout, Value};
-use temen_ir::{Memory, Module};
-use temen_snapshot::{freeze_layout, restore_with_prots, PageProt, PAGE};
+use temen_snapshot::runtime::PageSnapState;
+use temen_snapshot::PAGE;
 
 /// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
@@ -46,12 +39,6 @@ const STATE_UNWINDING: i32 = 1;
 const FREEZE_CLOCK: i64 = 42; // captured at freeze; replayed (not re-issued) on thaw
 const THAW_CLOCK: i64 = 9999; // deliberately different — a re-issue instead of a replay would show it
 
-// A confined durable guest taking two caps: v0 = AddressSpace (vm_map), v1 = Clock. It grows its
-// window into the reserved tail, writes a marker into a grown page, reads the clock (the durable
-// unwind point), then reloads the marker *after* the call and returns clock + marker. Baseline
-// (clock 42): 42 + 77 = 119. The reloaded marker lives in a grown page, so it can only survive a
-// freeze/thaw if the grown extent rides the snapshot artifact. `flip` inserts the self-requested freeze
-// (store UNWINDING into the state word) just before the clock — the mid-run trigger.
 fn guest_src(flip: bool) -> String {
     let flip_ir = if flip {
         format!(
@@ -96,151 +83,146 @@ fn instrument(flip: bool) -> Module {
     inst
 }
 
-// Grant a fresh AddressSpace + Clock (the two entry caps) and run the instrumented guest over
-// `window` at the grown reservation. Returns (result, the window it left).
-fn run_fresh(
-    inst: &Module,
-    clock_v: i64,
-    window: &[u8],
-    host: &mut Host,
-) -> (Result<Vec<Value>, temen_interp::Trap>, MemLayout) {
-    let space = host.grant_memory();
-    let clk = host.grant_clock();
-    host.clock_ns = clock_v;
-    let mut fuel = 5_000_000u64;
-    let (r, left) = run_capture_reserved_with_host_layout(
-        inst,
-        0,
-        &[Value::I32(space), Value::I32(clk)],
-        &mut fuel,
-        &MemLayout::image(window.to_vec()),
-        RESERVED_LOG2,
-        host,
-    );
-    (r, left.expect("the guest has a window"))
-}
-
 #[test]
 fn a_grown_durable_guest_survives_freeze_serialize_restore_resume() {
     let oracle = instrument(false);
     let freezable = instrument(true);
+    let digest = module_digest(&freezable);
+
+    // Grant Clock at slot 0 (re-provided by embedder on thaw) and AddressSpace at slot 1 (restored
+    // from `art.handles` on thaw without re-granting).
+    let clk_h = handles::pack(0, 1) as i32 as i64;
+    let space_h = handles::pack(1, 1) as i32 as i64;
+    let args = [space_h, clk_h];
+
+    let make_fresh_cfg = |mode: RunMode, clock_v: i64, dig: Option<[u8; 32]>| {
+        let pb = StdPowerbox::new(Vec::new());
+        pb.set_stepping_clock_ns(clock_v, 1);
+        RunConfig {
+            mode,
+            reserved_size_log2: Some(RESERVED_LOG2),
+            init_mem: Some(init_durable_window(WINDOW, TEST_ARENA)),
+            module_digest: dig,
+            caps: pb,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "clock".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::CLOCK,
+                        inner_handle: STD_HANDLE_CLOCK,
+                    },
+                },
+                InitialGrant {
+                    name: "memory".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        }
+    };
 
     // Baseline: the uninterrupted oracle run (no self-flip). 42 + grown-page marker 77 = 119.
-    let mut base_host = Host::new();
-    base_host.set_durable(true);
-    let (baseline, _) = run_fresh(
-        &oracle,
-        FREEZE_CLOCK,
-        &init_durable_window(WINDOW, TEST_ARENA),
-        &mut base_host,
-    );
-    let baseline = baseline.expect("baseline runs to completion");
-    assert_eq!(baseline, vec![Value::I64(119)], "42 + grown-page marker 77");
+    for (label, eng, mode) in [
+        (
+            "bytecode",
+            compile_bytecode(&oracle).expect("bytecode oracle"),
+            RunMode::Cooperative,
+        ),
+        (
+            "cranelift",
+            compile_cranelift(&oracle).expect("cranelift oracle"),
+            RunMode::Parallel,
+        ),
+    ] {
+        let out = run(eng, 0, &args, make_fresh_cfg(mode, FREEZE_CLOCK, None));
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![119]),
+            "{label}: 42 + grown-page marker 77"
+        );
+    }
 
-    // Phase 1 — freeze mid-run: grow + store run NORMAL, then the self-flip unwinds at the clock.
-    let mut fhost = Host::new();
-    fhost.set_durable(true);
-    let (froze, frozen) = run_fresh(
-        &freezable,
-        FREEZE_CLOCK,
-        &init_durable_window(WINDOW, TEST_ARENA),
-        &mut fhost,
-    );
-    froze.expect("freeze run does not trap");
-    assert_eq!(
-        read_state(frozen.bytes(), TEST_ARENA),
-        STATE_UNWINDING,
-        "froze, did not complete"
-    );
-    let mark_page = MARK_ADDR as usize / PAGE;
-    assert!(mark_page >= WINDOW / PAGE, "marker is in the grown tail");
-    // The grown extent was captured past the declared window, as the pages the guest holds there.
-    let (prot, bytes) = frozen
-        .tail_pages()
-        .into_iter()
-        .find(|&(off, ..)| off as usize == mark_page * PAGE)
-        .map(|(_, prot, bytes)| (prot, bytes.map(<[u8]>::to_vec)))
-        .expect("the grown page was captured");
-    assert_eq!(prot, CapturedProt::Rw, "grown page captured Rw");
-    assert_eq!(
-        bytes.expect("the grown page has contents")[MARK_ADDR as usize % PAGE],
-        MARK_VAL.to_le_bytes()[0],
-        "marker captured in the grown page at freeze"
+    let bc_freezable = compile_bytecode(&freezable).expect("bytecode freezable");
+    let jit_freezable = compile_cranelift(&freezable).expect("cranelift freezable");
+    let mark_page_idx = MARK_ADDR / PAGE as u64;
+    assert!(
+        (mark_page_idx as usize) >= WINDOW / PAGE,
+        "marker is in the grown tail"
     );
 
-    // Serialize the frozen (grown) domain through the §12 snapshot codec at its real reservation, then
-    // restore it on a FRESH host — the cross-host boundary the browser crosses via IndexedDB — in the
-    // dense form the browser's flat backing thaws from.
-    let art = freeze_layout(&freezable, &frozen, RESERVED_LOG2, &fhost)
-        .expect("freeze grown durable domain to snapshot");
-    let mut thost = Host::new();
-    thost.set_durable(true);
-    let (rwin, rprots, rreserved) =
-        restore_with_prots(&art, &freezable, &mut thost).expect("restore grown durable domain");
-    assert_eq!(
-        rreserved, RESERVED_LOG2,
-        "the mask domain survives the codec"
-    );
-    assert_eq!(
-        rwin[MARK_ADDR as usize],
-        MARK_VAL.to_le_bytes()[0],
-        "grown-page marker survives serialize/restore"
-    );
-    assert_eq!(rprots[mark_page], PageProt::Rw, "grown page restored Rw");
+    // Phase 1 — freeze mid-run on both engines and inspect the serialized grown artifact.
+    for (from_label, from_eng, from_mode) in [
+        ("bytecode", bc_freezable.clone(), RunMode::Cooperative),
+        ("cranelift", jit_freezable.clone(), RunMode::Parallel),
+    ] {
+        let out = run(
+            from_eng,
+            0,
+            &args,
+            make_fresh_cfg(from_mode, FREEZE_CLOCK, Some(digest)),
+        );
+        assert!(
+            matches!(out.exit, ContextExit::Returned(_)),
+            "{from_label}: freeze run does not trap, got {:?}",
+            out.exit
+        );
+        let art_bytes = out
+            .snapshot
+            .expect("freeze grown durable domain to canonical snapshot");
+        let art = decode_runtime_artifact(&art_bytes).expect("decode grown snapshot");
+        assert_eq!(
+            art.reserved_log2, RESERVED_LOG2,
+            "{from_label}: the mask domain survives the codec"
+        );
+        let grown_page = art
+            .pages
+            .iter()
+            .find(|p| p.page_idx == mark_page_idx)
+            .expect("the grown page was captured");
+        match &grown_page.state {
+            PageSnapState::ReadWrite(Some(bytes)) => {
+                assert_eq!(
+                    bytes[MARK_ADDR as usize % PAGE],
+                    MARK_VAL.to_le_bytes()[0],
+                    "{from_label}: marker captured in the grown page at freeze"
+                );
+            }
+            other => panic!("{from_label}: expected grown page Rw with bytes, got {other:?}"),
+        }
 
-    // Recover the restored cap handles from the thawed table (never re-grant — mirrors
-    // durable_nesting.rs). The guest granted AddressSpace then Clock, so the caps come back in that
-    // order.
-    let caps = thost
-        .capture_durable_handles()
-        .expect("only durable handles restored");
-    assert_eq!(caps.len(), 2, "AddressSpace + Clock restored");
-    let (t_space, t_clk) = (caps[0].handle(), caps[1].handle());
-
-    // Phase 2 — thaw + resume on the restored window, through the real grown-restore seam
-    // (`SharedProgram::run_over_grown`, #828/#1127 — the primitive the browser thaw FFI uses): fill a
-    // fresh backing with the restored (grown) window image, set it REWINDING, and re-establish the
-    // captured page map via `seed_pages`. The clock result (42) is REPLAYED (THAW_CLOCK would surface
-    // if it were re-issued), the grown-page marker is reloaded, and the guest runs to completion with
-    // the same result as the uninterrupted baseline. `vm_map` (an earlier resume point) is NOT
-    // re-issued, so the grown pages are present only because they rode the snapshot artifact.
-    let mut rwin = rwin;
-    begin_thaw(&mut rwin, TEST_ARENA, 0); // clear the freeze word, set context 0 REWINDING
-    let mapped = rwin.len() as u64;
-    let cprots: Vec<CapturedProt> = rprots
-        .iter()
-        .map(|p| match p {
-            PageProt::Ro => CapturedProt::Ro,
-            PageProt::Rw => CapturedProt::Rw,
-            PageProt::Unmapped => CapturedProt::Unmapped,
-            PageProt::Backed { .. } => unreachable!("guest holds no §13 region"),
-        })
-        .collect();
-    let rlayout = MemLayout::from_dense(rwin, &cprots, mapped);
-
-    // Seed the thaw host's clock to a DIFFERENT value: a correct replay reproduces 42; a re-issue
-    // would consume THAW_CLOCK and shift the result, so the equality below is load-bearing.
-    thost.clock_ns = THAW_CLOCK;
-    let (thawed, _) = temen_run::bytecode_cap_run_opts(
-        &freezable,
-        0,
-        &[i64::from(t_space), i64::from(t_clk)],
-        &rlayout,
-        &mut thost,
-        temen_run::JitCapOpts {
-            reserved_log2: rreserved,
-            fuel: Some(5_000_000),
-            ..temen_run::JitCapOpts::default()
-        },
-        temen_runtime::RunMode::Cooperative,
-    )
-    .expect("resume runs on bytecode");
-    let got = match thawed {
-        temen_jit::JitOutcome::Returned(v) => v.into_iter().map(Value::I64).collect::<Vec<_>>(),
-        other => panic!("resume did not complete cleanly: {other:?}"),
-    };
-    assert_eq!(
-        got, baseline,
-        "clock replayed (42, not 9999) + grown-page marker 77 reloaded across the reload"
-    );
+        // Phase 2 — cross-thaw onto BOTH Bytecode and Cranelift with a DIFFERENT clock value:
+        // a correct replay reproduces 42 + 77 = 119; a re-issue would consume THAW_CLOCK (9999).
+        for (to_label, to_eng, to_mode) in [
+            ("bytecode", bc_freezable.clone(), RunMode::Cooperative),
+            ("cranelift", jit_freezable.clone(), RunMode::Parallel),
+        ] {
+            let pb = StdPowerbox::new(Vec::new());
+            pb.set_stepping_clock_ns(THAW_CLOCK, 1);
+            let thaw_cfg = RunConfig {
+                mode: to_mode,
+                reserved_size_log2: Some(RESERVED_LOG2),
+                module_digest: Some(digest),
+                caps: pb,
+                // Only host-side Clock is re-supplied; AddressSpace is restored from `art.handles`.
+                initial_grants: vec![InitialGrant {
+                    name: "clock".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::CLOCK,
+                        inner_handle: STD_HANDLE_CLOCK,
+                    },
+                }],
+                ..RunConfig::default()
+            };
+            let thawed = thaw_with_args(to_eng, digest, 0, &args, &art_bytes, thaw_cfg)
+                .expect("resume restores grown pages and completes");
+            assert_eq!(
+                thawed.exit,
+                ContextExit::Returned(vec![119]),
+                "{from_label} -> {to_label}: clock replayed (42, not 9999) + grown-page marker 77 reloaded"
+            );
+        }
+    }
 }

@@ -1,80 +1,70 @@
 //! **Concurrent escape-oracle** (`DESIGN.md` §4/§18, extended to §12 threads).
 //!
-//! The single-threaded escape-oracle (`escape_oracle.rs`, `jit_fuzz`) proves *"verified ⇒ cannot
-//! escape"* by byte-comparing the final guest window across the interpreter (the confinement
-//! reference) and the JIT. The §12 concurrency work grew the escape-TCB — a shared `temen-mem`
-//! `Region`, raw hardware atomics, the per-thread JIT runtime + its `mem_base` threading — without
-//! extending that oracle. These cases close the gap under **trap-confinement**: a **spawned thread**
-//! that accesses an **out-of-window** address must **detect-and-kill** (fault) *identically on both
-//! backends* — confinement holds off the root vCPU — while in-window shared accesses from threads
-//! stay confined and leave byte-identical windows.
+//! Byte-compares the final guest window across Parallel Bytecode (software bounds-checked
+//! confinement) and Cranelift JIT (native hardware atomics + `mem_base` confinement). A **spawned
+//! thread** that accesses an **out-of-window** address must **detect-and-kill** (fault) *identically
+//! on both engines* — confinement holds off the root vCPU — while in-window shared accesses from
+//! threads stay confined and leave byte-identical windows.
 //!
 //! Determinism (so the window byte-compare is sound despite nondeterministic scheduling): every
 //! shared access is a **commutative** `atomic.rmw.add` (interleaving-invariant final value) or a
 //! **disjoint** per-thread plain write; thread handles are kept in SSA values, never the window, so
-//! the compared bytes are a pure function of the program, not the schedule or the backend's handle
-//! numbering. A fault is likewise deterministic: an out-of-window address faults on the worker's
-//! first access, and the trap propagates through `join` to the whole run on both backends.
-//!
-//! Gated to the targets where the JIT runs threads (`temen_fiber::supported()`); the interpreter runs
-//! threads everywhere, so off those targets there is no second backend to compare against.
+//! the compared bytes are a pure function of the program, not the schedule or the engine's handle
+//! numbering.
 #![cfg(any(
     all(unix, target_arch = "x86_64"),
     all(unix, target_arch = "aarch64"),
     all(windows, target_arch = "x86_64")
 ))]
 
-use temen_interp::{run_capture_reserved, Host, MemLayout};
-use temen_jit::JitOutcome;
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::{compile_bytecode, compile_cranelift, run, Engine, RunConfig, RunMode};
 
-fn jit_run_threaded_capture(
-    m: &temen_ir::Module,
-    init: &[u8],
-    reserved_log2: u8,
-) -> (JitOutcome, Vec<u8>) {
-    let mut host = Host::new();
-    let (jo, layout) = temen_run::jit_cap_run(
-        m,
-        0,
-        &[],
-        &MemLayout::image(init.to_vec()),
-        reserved_log2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit");
-    (jo, layout.bytes().to_vec())
+const WIN: u64 = 65536;
+const NULL_GUARD: u64 = temen_ir::POWERBOX_NULL_GUARD;
+
+fn run_capture(eng: Engine, init: &[u8], reserved_log2: Option<u8>) -> (ContextExit, Vec<u8>) {
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        reserved_size_log2: reserved_log2,
+        init_mem: Some(init.to_vec()),
+        ..RunConfig::default()
+    };
+    let out = run(eng, 0, &[], cfg);
+    let mem = out
+        .memory
+        .as_ref()
+        .expect("window memory")
+        .read_vec(NULL_GUARD, WIN - NULL_GUARD)
+        .expect("read guarded window");
+    (out.exit, mem)
 }
 
-/// Run a threaded module on both backends with `init` seeding a fully-mapped `1 << size_log2`-byte
-/// window, join all vCPUs, and return both final-window snapshots — asserting both ran to completion
-/// (no escape surfaced as a trap) and agree on the entry result. `reserved_log2 = 0` ⇒ fully mapped
-/// (`reserved == mapped`). Used by the in-window cases (shared accesses that stay confined).
+/// Run a threaded module on both Parallel Bytecode and Cranelift with `init` seeding the 64 KiB
+/// window, join all vCPUs, and return both `[NULL_GUARD, WIN)` final-window snapshots — asserting
+/// both ran to completion and agree on the entry result.
 fn both_windows_threaded(src: &str, init: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let m = temen::text::parse_module(src).expect("parse");
     temen::verify::verify_module(&m).expect("verify");
-    let mut fuel = 50_000_000u64;
-    let (ir, imem) = run_capture_reserved(&m, 0, &[], &mut fuel, init, 0);
-    let (jo, jmem) = jit_run_threaded_capture(&m, init, 0);
-    assert!(ir.is_ok(), "interp trapped (concurrent escape?): {ir:?}");
+    let (bc, bmem) = run_capture(compile_bytecode(&m).expect("bytecode"), init, Some(16));
+    let (jo, jmem) = run_capture(compile_cranelift(&m).expect("cranelift"), init, Some(16));
     assert!(
-        matches!(jo, JitOutcome::Returned(_)),
+        matches!(bc, ContextExit::Returned(_)),
+        "bytecode trapped (concurrent escape?): {bc:?}"
+    );
+    assert!(
+        matches!(jo, ContextExit::Returned(_)),
         "jit did not return (concurrent escape?): {jo:?}"
     );
-    (imem, jmem)
+    assert_eq!(bc, jo, "bytecode and JIT entry results diverge");
+    (bmem, jmem)
 }
 
 /// Four worker threads each `atomic.rmw.add 1` a shared counter **100×** at an **in-window** address
 /// (offset 16392, above the #1094 NULL guard). Confinement must route every one of those 400 atomic
-/// accesses *from the spawned threads* to offset 16392 identically on both backends. The total (400)
-/// is interleaving-invariant (atomic add commutes), so the windows must be byte-identical: all zero
-/// except the i64 counter at offset 16392. (The out-of-window atomic case is
-/// [`concurrent_out_of_window_atomic_faults_from_thread`].)
+/// accesses *from the spawned threads* to offset 16392 identically on both engines.
 #[test]
 fn concurrent_atomic_shared_counter_agrees() {
-    // counter address = 16392 (i64, occupies [16392,16400)), above the #1094 NULL guard, well inside
-    // the 64 KiB window.
     let src = "\
 memory 16
 func () -> (i64) {
@@ -117,17 +107,18 @@ block 3 () {
   }
 }
 ";
-    let init = vec![0u8; 65536];
-    let (imem, jmem) = both_windows_threaded(src, &init);
+    let init = vec![0u8; WIN as usize];
+    let (bmem, jmem) = both_windows_threaded(src, &init);
     assert_eq!(
-        imem, jmem,
-        "concurrent escape-oracle: interp/JIT windows diverge (thread-context confinement?)"
+        bmem, jmem,
+        "concurrent escape-oracle: bytecode/JIT windows diverge (thread-context confinement?)"
     );
-    // The counter (i64, little-endian 400) at offset 16392 — and *only* offset 16392.
-    let counter = u64::from_le_bytes(imem[16392..16400].try_into().unwrap());
+    // The counter (i64, little-endian 400) at offset 16392 (= index 8 past NULL_GUARD).
+    let off = (16392 - NULL_GUARD) as usize;
+    let counter = u64::from_le_bytes(bmem[off..off + 8].try_into().unwrap());
     assert_eq!(counter, 400, "shared atomic counter wrong/escaped");
     assert_eq!(
-        imem.iter().filter(|&&b| b != 0).count(),
+        bmem.iter().filter(|&&b| b != 0).count(),
         2, // 400 = 0x0190 → two non-zero bytes at offsets 16392 and 16393
         "a concurrent access landed outside the shared counter slot"
     );
@@ -135,14 +126,9 @@ block 3 () {
 
 /// Four threads each write a fixed marker (`0xAA`) with a plain (non-atomic) store to its **own**
 /// in-window address handed in as `arg`; the four addresses are **disjoint**, so there is no race
-/// and the final window is deterministic. This exercises confinement of *plain* stores issued from
-/// spawned threads (the atomic case above covers the atomic path) — each store must land at `arg`
-/// and nowhere else, identically on both backends.
+/// and the final window is deterministic.
 #[test]
 fn concurrent_disjoint_plain_stores_confine() {
-    // Targets in-window offsets 16384/16392/16400/16408 (above the #1094 NULL guard); each gets the
-    // 0xAA marker. These are the per-thread store addresses handed in as `arg` (the store target),
-    // so they shift above the guard; the spawn stack-pointer operand `v0` stays 0.
     let src = "\
 memory 16
 func () -> (i64) {
@@ -173,20 +159,21 @@ block 0 (vsp: i64, v0: i64) {
   }
 }
 ";
-    let init = vec![0u8; 65536];
-    let (imem, jmem) = both_windows_threaded(src, &init);
+    let init = vec![0u8; WIN as usize];
+    let (bmem, jmem) = both_windows_threaded(src, &init);
     assert_eq!(
-        imem, jmem,
-        "concurrent escape-oracle: interp/JIT windows diverge on disjoint plain stores"
+        bmem, jmem,
+        "concurrent escape-oracle: bytecode/JIT windows diverge on disjoint plain stores"
     );
-    for slot in [16384usize, 16392, 16400, 16408] {
+    for slot in [16384u64, 16392, 16400, 16408] {
+        let idx = (slot - NULL_GUARD) as usize;
         assert_eq!(
-            imem[slot], 0xAA,
+            bmem[idx], 0xAA,
             "a thread's plain store did not land at slot {slot}"
         );
     }
     assert_eq!(
-        imem.iter().filter(|&&b| b != 0).count(),
+        bmem.iter().filter(|&&b| b != 0).count(),
         4,
         "a plain store from a thread escaped its slot"
     );
@@ -195,9 +182,7 @@ block 0 (vsp: i64, v0: i64) {
 /// Trap-confinement from a thread (§4/§5 detect-and-kill): four workers each `atomic.rmw.add` a
 /// counter at an **out-of-window** address (`65544`, just past the 64 KiB window). Under
 /// trap-confinement that access **faults** on the worker's first iteration; the trap propagates
-/// through `join` and the whole run traps `MemoryFault` on both backends (the old model masked
-/// `65544 & 65535 = 8` and completed). A thread-context confinement bug that let the access through
-/// would instead complete the run.
+/// through `join` and the whole run traps `MemoryFault` on both engines.
 #[test]
 fn concurrent_out_of_window_atomic_faults_from_thread() {
     let src = "\
@@ -243,30 +228,25 @@ block 3 () {
 ";
     let m = temen::text::parse_module(src).expect("parse");
     temen::verify::verify_module(&m).expect("verify");
-    let init = vec![0u8; 65536];
-    let mut fuel = 50_000_000u64;
-    let (ir, _) = run_capture_reserved(&m, 0, &[], &mut fuel, &init, 0);
-    let (jo, _) = jit_run_threaded_capture(&m, &init, 0);
-    assert!(
-        ir.is_err(),
-        "interp did not fault on the thread's out-of-window atomic: {ir:?}"
+    let init = vec![0u8; WIN as usize];
+    let (bc, _) = run_capture(compile_bytecode(&m).expect("bytecode"), &init, Some(16));
+    let (jo, _) = run_capture(compile_cranelift(&m).expect("cranelift"), &init, Some(16));
+    assert_eq!(
+        bc,
+        ContextExit::Trapped(Trap::MemoryFault),
+        "bytecode did not fault on the thread's out-of-window atomic"
     );
-    assert!(
-        matches!(jo, JitOutcome::Trapped(temen_jit::TrapKind::MemoryFault)),
-        "jit did not detect-and-kill the thread's out-of-window atomic: {jo:?}"
+    assert_eq!(
+        jo,
+        ContextExit::Trapped(Trap::MemoryFault),
+        "jit did not detect-and-kill the thread's out-of-window atomic"
     );
 }
 
 /// **Concurrent tail-fault oracle** (§4 decoupled `reserved`/`mapped`, §5 detect-and-kill, from a
 /// thread). A spawned worker accesses an address past the backed window (`1<<20`, well past the
-/// 64 KiB `mapped` and past any host page, so it works on 4 KiB *and* 16 KiB hosts). Under
-/// trap-confinement the guest-visible bound is `mapped` in **both** reservation configs, so the
-/// worker faults either way — proving the fault holds off the root vCPU and does not depend on the
-/// reservation. The trap propagates through `join` and the whole run traps `MemoryFault` on both
-/// backends. A thread-context bug that *wrapped* instead would let the run complete.
-///
-/// Unix only (the reserved-tail fault path; matches the single-threaded `escape_oracle.rs` cases),
-/// but page-size-independent so it runs on both x86-64 and aarch64.
+/// 64 KiB `mapped` and past any host page). Under trap-confinement the guest-visible bound is
+/// `mapped` in **both** reservation configs (`reserved == mapped` and `reserved = 2^24`).
 #[cfg(unix)]
 #[test]
 fn concurrent_tail_access_detect_and_kills_from_thread() {
@@ -293,21 +273,28 @@ block 0 (vsp: i64, varg: i64) {
 ";
     let m = temen::text::parse_module(src).expect("parse");
     temen::verify::verify_module(&m).expect("verify");
-    let init = vec![0u8; 65536];
+    let init = vec![0u8; WIN as usize];
 
-    // Both reservation configs bound the guest to `[0, mapped)`, so `1<<20` (past mapped) faults
-    // either way — fully mapped (`reserved == mapped`) and reserved (2^24) > mapped.
-    for reserved_log2 in [0u8, 24] {
-        let mut fuel = 50_000_000u64;
-        let (ir, _) = run_capture_reserved(&m, 0, &[], &mut fuel, &init, reserved_log2);
-        let (jo, _) = jit_run_threaded_capture(&m, &init, reserved_log2);
-        assert!(
-            ir.is_err(),
-            "interp did not fault on the thread's out-of-mapped access (reserved_log2={reserved_log2}): {ir:?}"
+    for reserved_log2 in [Some(16u8), Some(24u8)] {
+        let (bc, _) = run_capture(
+            compile_bytecode(&m).expect("bytecode"),
+            &init,
+            reserved_log2,
         );
-        assert!(
-            matches!(jo, JitOutcome::Trapped(temen_jit::TrapKind::MemoryFault)),
-            "jit did not detect-and-kill the thread's access (reserved_log2={reserved_log2}): {jo:?}"
+        let (jo, _) = run_capture(
+            compile_cranelift(&m).expect("cranelift"),
+            &init,
+            reserved_log2,
+        );
+        assert_eq!(
+            bc,
+            ContextExit::Trapped(Trap::MemoryFault),
+            "bytecode did not fault on the thread's out-of-mapped access (reserved_log2={reserved_log2:?})"
+        );
+        assert_eq!(
+            jo,
+            ContextExit::Trapped(Trap::MemoryFault),
+            "jit did not detect-and-kill the thread's access (reserved_log2={reserved_log2:?})"
         );
     }
 }

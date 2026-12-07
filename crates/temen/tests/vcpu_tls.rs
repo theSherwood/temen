@@ -3,27 +3,34 @@
 //! One i64 of temen per-vCPU state, read/written **at the execution point**, seeded at vCPU creation to
 //! a dense id (root = 0, children sequential). In temen's M:N model a fiber migrates between vCPUs
 //! (D57), so "which vCPU am I on now" is dynamic and only the runtime knows it — `get` returns the
-//! *current* vCPU's word, correct across migration. The guest derives a vCPU id (the seed) and full
-//! `__thread`-style TLS (overwrite the word with a per-CPU block pointer) on top. Both backends
-//! (soundness/uniformity framing per GC.md §3.2, not exact-value interp↔JIT equality); the threaded
-//! tests are gated to the stack-switch substrate like the cross-vCPU `gc.roots` test.
+//! *current* vCPU's word, correct across migration.
 
 use temen_encode::{decode_module, encode_module};
-use temen_interp::{run, Value};
+use temen_kernel::ContextExit;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 use temen_text::{parse_module, print_module};
 use temen_verify::verify_module;
 
-/// Run entry 0 on the interpreter, returning its i64 results.
-fn interp_i64s(m: &temen_ir::Module) -> Vec<i64> {
-    let mut fuel = 200_000_000u64;
-    run(m, 0, &[], &mut fuel)
-        .unwrap_or_else(|t| panic!("interp trapped: {t:?}"))
-        .iter()
-        .map(|v| match v {
-            Value::I64(x) => *x,
-            other => panic!("expected i64, got {other:?}"),
-        })
-        .collect()
+fn run_i64s(m: &temen_ir::Module, cranelift: bool, mode: RunMode) -> Vec<i64> {
+    let engine = if cranelift {
+        compile_cranelift(m).expect("compile cranelift")
+    } else {
+        compile_bytecode(m).expect("compile bytecode")
+    };
+    match run(
+        engine,
+        0,
+        &[],
+        RunConfig {
+            mode,
+            ..RunConfig::default()
+        },
+    )
+    .exit
+    {
+        ContextExit::Returned(s) => s,
+        other => panic!("engine did not return: {other:?}"),
+    }
 }
 
 /// `vcpu.tls.get`/`set` survive text + binary round-trips and read/write the root vCPU's word: the
@@ -54,9 +61,9 @@ fn vcpu_tls_round_trips_and_reads_write_on_the_root() {
     );
 
     assert_eq!(
-        interp_i64s(&m),
+        run_i64s(&m, false, RunMode::Cooperative),
         vec![0, 42],
-        "interp: root seed 0, then set 42"
+        "bytecode: root seed 0, then set 42"
     );
 
     #[cfg(any(
@@ -65,11 +72,11 @@ fn vcpu_tls_round_trips_and_reads_write_on_the_root() {
         all(windows, target_arch = "x86_64")
     ))]
     {
-        use temen_jit::{compile_and_run, JitOutcome};
-        match compile_and_run(&m, 0, &[]).expect("jit compile/run") {
-            JitOutcome::Returned(s) => assert_eq!(s, vec![0, 42], "jit: root seed 0, then set 42"),
-            other => panic!("jit did not return: {other:?}"),
-        }
+        assert_eq!(
+            run_i64s(&m, true, RunMode::Parallel),
+            vec![0, 42],
+            "jit: root seed 0, then set 42"
+        );
     }
 }
 
@@ -82,36 +89,12 @@ fn vcpu_tls_round_trips_and_reads_write_on_the_root() {
 ))]
 mod threaded {
     use super::*;
-    use temen_interp::{Host, MemLayout};
-    use temen_jit::JitOutcome;
-
-    fn jit_i64s(m: &temen_ir::Module) -> Vec<i64> {
-        let mut host = Host::new();
-        match temen_run::jit_cap_run(
-            m,
-            0,
-            &[],
-            &MemLayout::image(Vec::new()),
-            0,
-            0,
-            &mut host,
-            None,
-        )
-        .expect("jit compile/run")
-        .0
-        {
-            JitOutcome::Returned(s) => s,
-            other => panic!("jit did not return: {other:?}"),
-        }
-    }
 
     /// **Distinct seed per vCPU.** Three spawned vCPUs each store their own `vcpu.tls.get()` (the
     /// seed temen assigned) into `slot[idx]`; the root reads the three slots back. Each vCPU's seed must
-    /// be distinct and non-zero (the root, seeded 0, is not among the children). Asserted on each
-    /// backend (the exact ids are an implementation detail — GC.md §3.2 — so we check structure).
+    /// be distinct and non-zero (the root, seeded 0, is not among the children).
     #[test]
     fn vcpu_tls_seed_is_distinct_per_vcpu() {
-        // child(sp, idx): store vcpu.tls.get() at 17408 + idx*8 (1024 above the #1094 NULL guard), return 0.
         let src = "memory 16\n\
             func () -> (i64, i64, i64) {\n\
             block 0 () {\n\
@@ -159,17 +142,16 @@ mod threaded {
                 "{backend}: vCPU seeds must be distinct; got {seeds:?}"
             );
         };
-        check(&interp_i64s(&m), "interp");
-        check(&jit_i64s(&m), "jit");
+        check(&run_i64s(&m, false, RunMode::Cooperative), "bytecode coop");
+        check(&run_i64s(&m, false, RunMode::Parallel), "bytecode par");
+        check(&run_i64s(&m, true, RunMode::Parallel), "jit");
     }
 
-    /// **The headline: read at the execution point is correct across fiber migration.** vCPU A (the
-    /// root) creates fiber F and resumes it once — F reads `vcpu.tls.get()` (= A's word, 0), records
-    /// it, and `suspend`s. The root then spawns vCPU B, handing it F's handle; B `cont.resume`s the
+    /// **Read at the execution point is correct across fiber migration.** vCPU A (the root)
+    /// creates fiber F and resumes it once — F reads `vcpu.tls.get()` (= A's word, 0), records it,
+    /// and `suspend`s. The root then spawns vCPU B, handing it F's handle; B `cont.resume`s the
     /// **same** fiber (a cross-vCPU resume = migration), so F continues on B's thread, reads
-    /// `vcpu.tls.get()` again (= B's word, ≠ 0), and returns it. The two reads of the *same* fiber
-    /// differ — proving the register tracks the *current* vCPU, not the fiber. Both backends share the
-    /// fiber registry across vCPUs, so this holds on each (soundness per GC.md §3.2).
+    /// `vcpu.tls.get()` again (= B's word, ≠ 0), and returns it.
     #[test]
     fn vcpu_tls_tracks_current_vcpu_across_migration() {
         let src = "memory 16\n\
@@ -221,7 +203,8 @@ mod threaded {
                  got read_a={read_a}, read_b={read_b}"
             );
         };
-        check(&interp_i64s(&m), "interp");
-        check(&jit_i64s(&m), "jit");
+        check(&run_i64s(&m, false, RunMode::Cooperative), "bytecode coop");
+        check(&run_i64s(&m, false, RunMode::Parallel), "bytecode par");
+        check(&run_i64s(&m, true, RunMode::Parallel), "jit");
     }
 }

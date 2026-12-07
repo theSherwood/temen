@@ -1,22 +1,19 @@
-//! §14 **separate-module children on the JIT**, differentially vs. the interpreter — the
-//! "plugin-in-plugin" story end to end. The host verifies a *different* module, grants both backends
-//! an identical `Module` capability (iface 8), and the parent guest spawns a child domain running
-//! that module through a spawn record (op 17). On the JIT the child module is resolved through
-//! `temen_run::module_resolver` (a host callback, never guest-reachable) and **compiled at the
-//! spawn** — §14's "nesting cost paid at setup" for foreign code. Both backends must agree on the
-//! child's result (its data segments seeded into its own window), a forged module handle's
-//! `CapFault`, and the final parent window bytes.
+//! §14 **separate-module children on Bytecode and Cranelift JIT** — the "plugin-in-plugin" story
+//! end to end. The host verifies a *different* module, grants an identical `Module` capability
+//! (iface 8), and the parent guest spawns a child domain running that module through a spawn
+//! record (op 17). Both engines must agree on the child's result (its data segments seeded into
+//! its own window) and a forged module handle's `CapFault`.
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Trap, Value};
-use temen_ir::SpawnRec;
-use temen_jit::{JitOutcome, TrapKind};
+use temen_ir::{handles, SpawnRec};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
-
-type BothOut = (Result<Vec<Value>, Trap>, Vec<u8>, JitOutcome, Vec<u8>);
 
 /// The child ("plugin") module [`both`] grants: a 64 KiB window, `data 16484 "VM"` (above the NULL
 /// guard, #1206), and an entry that reads its data byte, stores a marker, and returns `byte + 1000`.
@@ -39,69 +36,90 @@ block 0 (v0: i64) {
 "
 }
 
-/// Run `parent_src` on both backends with identical grants: an `Instantiator` over the whole 128 KiB
-/// window and a `Module` capability for `child_src` (their handles passed as the entry's two args),
-/// and a `"budget"` a detached spawn pays from.
-fn both(parent_src: &str) -> BothOut {
+fn both(parent_src: &str) -> (ContextExit, Vec<u8>, ContextExit, Vec<u8>) {
     both_with(parent_src, child_src())
 }
 
-/// [`both`] over a given child module.
-fn both_with(parent_src: &str, child_src: &str) -> BothOut {
+fn both_with(parent_src: &str, child_src: &str) -> (ContextExit, Vec<u8>, ContextExit, Vec<u8>) {
     let parent = parse_module(parent_src).expect("parse parent");
     verify_module(&parent).expect("verify parent");
     let child = parse_module(child_src).expect("parse child");
     verify_module(&child).expect("verify child");
-    let init: Vec<u8> = (0..(128u64 << 10))
+    const WIN: usize = 128 << 10;
+    let mut init: Vec<u8> = (0..WIN)
         .map(|i| (i as u8).wrapping_mul(31) ^ 0xa5)
         .collect();
-    let grant = |h: &mut Host| {
-        let budget = h.grant_budget(-1, 1 << 20, -1);
-        h.register_cap_name("budget", budget);
-        (h.grant_instantiator(), h.grant_module(&child))
+    for seg in &parent.data {
+        let off = seg.offset as usize;
+        init[off..off + seg.bytes.len()].copy_from_slice(&seg.bytes);
+    }
+    let ih = handles::pack(1, 1) as i32 as i64;
+    let mh = handles::pack(2, 1) as i32 as i64;
+
+    let make_cfg = |child_eng, mode: RunMode| RunConfig {
+        mode,
+        init_mem: Some(init.clone()),
+        initial_grants: vec![
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+        ],
+        ..RunConfig::default()
     };
 
-    let mut hi = Host::new();
-    let (ii, mi) = grant(&mut hi);
-    let mut hj = Host::new();
-    let (ij, mj) = grant(&mut hj);
-    assert_eq!((ii, mi), (ij, mj), "grants must encode identically");
-
-    let mut fuel = 5_000_000u64;
-    let (ir, imem) = run_capture_reserved_with_host(
-        &parent,
+    let bc_out = run(
+        compile_bytecode(&parent).expect("compile parent bytecode"),
         0,
-        &[Value::I32(ii), Value::I32(mi)],
-        &mut fuel,
-        &init,
-        0,
-        &mut hi,
+        &[ih, mh],
+        make_cfg(
+            compile_bytecode(&child).expect("compile child bytecode"),
+            RunMode::Cooperative,
+        ),
     );
-    let (jo, jmem) = temen_run::jit_cap_run(
-        &parent,
+    let bc_mem = bc_out
+        .memory
+        .as_ref()
+        .expect("bytecode memory")
+        .read_vec(16384, (WIN - 16384) as u64)
+        .expect("read bytecode window");
+    let jit_out = run(
+        compile_cranelift(&parent).expect("compile parent cranelift"),
         0,
-        &[ij as i64, mj as i64],
-        &MemLayout::image(init),
-        0,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit");
-    (ir, imem, jo, jmem.bytes().to_vec())
+        &[ih, mh],
+        make_cfg(
+            compile_cranelift(&child).expect("compile child cranelift"),
+            RunMode::Parallel,
+        ),
+    );
+    let jit_mem = jit_out
+        .memory
+        .as_ref()
+        .expect("cranelift memory")
+        .read_vec(16384, (WIN - 16384) as u64)
+        .expect("read cranelift window");
+    (bc_out.exit, bc_mem, jit_out.exit, jit_mem)
 }
 
 /// #1720 — a module nests **as built**: a powerbox `_start` (no params — how every program is built
-/// to start) is a module child on the JIT exactly as on the interpreter. An `i32` status joins
-/// sign-extended (the JIT's trampoline stores it as an interpreter `Reg` holds it), and an empty
-/// result joins as `0`.
+/// to start) is a module child on the JIT exactly as on Bytecode. An `i32` status joins
+/// sign-extended, and an empty result joins as `0`.
 #[test]
 fn jit_powerbox_entry_child_matches_interp() {
     if !temen_jit::fiber_supported() {
-        return; // no JIT nesting runtime on this target
+        return;
     }
-    // Spawn the module's entry 0 detached, through a spawn record paid from its `"budget"` → join →
-    // the child's result.
     let parent = format!(
         "memory 17
 data 16640 \"budget\"
@@ -141,22 +159,26 @@ block 0 () {
 }
 ";
     for (child, want) in [(status, -7i64), (nothing, 0)] {
-        let (ir, imem, jo, jmem) = both_with(&parent, child);
-        assert_eq!(ir, Ok(vec![Value::I64(want)]), "interp, child:\n{child}");
-        assert!(
-            matches!(jo, JitOutcome::Returned(ref s) if s == &[want]),
+        let (bc, bmem, jo, jmem) = both_with(&parent, child);
+        assert_eq!(
+            bc,
+            ContextExit::Returned(vec![want]),
+            "bytecode, child:\n{child}"
+        );
+        assert_eq!(
+            jo,
+            ContextExit::Returned(vec![want]),
             "jit: {jo:?}, child:\n{child}"
         );
         assert_eq!(
-            imem, jmem,
-            "interp/JIT parent windows diverge, child:\n{child}"
+            bmem, jmem,
+            "bytecode/JIT parent windows diverge, child:\n{child}"
         );
     }
 }
 
 /// Validation parity: a forged module handle — the parent's `Instantiator` named as the record's
-/// module — is a `CapFault` on both backends. (A window size other than the module's declared memory
-/// is `instantiate_record.rs`'s `a_v1_record_with_size_zero_gets_the_declared_window`.)
+/// module — is a `CapFault` on both backends.
 #[test]
 fn a_forged_module_handle_faults_on_both_backends() {
     if !temen_jit::fiber_supported() {
@@ -183,7 +205,11 @@ block 0 (v0: i32, v1: i32) {{
 {}",
         rec::segment(17408, &SpawnRec::default())
     );
-    let (ir, _i, jo, _j) = both(&parent);
-    assert_eq!(ir, Err(Trap::CapFault), "interp: a forged module handle");
-    assert_eq!(jo, JitOutcome::Trapped(TrapKind::CapFault), "jit");
+    let (bc, _bmem, jo, _jmem) = both(&parent);
+    assert_eq!(
+        bc,
+        ContextExit::Trapped(Trap::CapFault),
+        "bytecode: a forged module handle"
+    );
+    assert_eq!(jo, ContextExit::Trapped(Trap::CapFault), "jit");
 }

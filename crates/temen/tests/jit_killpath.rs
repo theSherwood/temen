@@ -1,33 +1,28 @@
-//! §5 the **fuel/epoch kill-path on the JIT** — a host can stop a *runaway* guest (an infinite
-//! loop / unbounded tail recursion), matching the interpreter's `Trap::OutOfFuel`. The interpreter
-//! has always bounded execution via its per-step fuel counter; this proves the production backend
-//! now has the matching, **guest-undisableable** kill-path: the lowering polls a host-owned
-//! interrupt cell at every loop back-edge and function entry and traps `OutOfFuel` the moment the
-//! host sets it. Both backends agree on the outcome for a non-terminating program: it terminates,
-//! reported as OutOfFuel, rather than hanging the host thread.
-//!
-//! The differential here is on the **outcome**, not the window/step-count: the interpreter trips on
-//! a deterministic fuel budget, the JIT on a wall-clock watchdog (the realistic host mechanism), so
-//! they stop at different points — but both must stop, and both must report OutOfFuel.
+//! §5 the **fuel/epoch kill-path on Bytecode and Cranelift** — a host can stop a *runaway* guest
+//! (an infinite loop / unbounded tail recursion), trapping `OutOfFuel`. Bytecode bounds execution
+//! via its per-step fuel counter; Cranelift polls the host-owned interrupt cell at every loop
+//! back-edge and function entry and traps `OutOfFuel` the moment the host sets it. Both engines
+//! agree on the outcome for a non-terminating program: it terminates as `Trap::OutOfFuel` rather
+//! than hanging the host thread.
 
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use temen_interp::{run, Trap, Value};
-use temen_ir::SpawnRec;
-use temen_jit::{compile_and_run, JitOutcome, TrapKind};
-use temen_run::Limits;
+use temen_ir::{child_image, SpawnRec};
+use temen_jit::{compile_and_run, JitOutcome};
+use temen_kernel::{ContextExit, DomainControl, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-/// Serialize this binary's tests (the ISSUES.md I4 pattern, applied per I33): every test here
-/// races a wall-clock watchdog against deliberately-runaway guest code, and sibling tests
-/// competing for the process's cores distort exactly that timing — I33 recorded the runaway-child
-/// leg flaking under full-workspace parallel load (twice locally, once on macOS CI, all
-/// 2026-07-20) while passing consistently in isolation. A poisoned lock (an earlier test failed)
-/// is fine to reuse — take the inner guard.
+/// Serialize this binary's tests (I33): every test here races a wall-clock watchdog against
+/// deliberately-runaway guest code, and sibling tests competing for the process's cores distort
+/// that timing.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -78,63 +73,71 @@ block 2 (v4: i32) {
 }
 ";
 
-/// Run a non-terminating module on the JIT with the kill-path armed by a watchdog thread that sets
-/// the interrupt cell after `delay`. Returns the JIT outcome — which must be `Trapped(OutOfFuel)`,
-/// reached within a bounded time of the watchdog firing (else the mechanism is broken and the test
-/// would hang — a CI timeout is then the failure signal).
-fn jit_with_watchdog(src: &str, delay: Duration) -> JitOutcome {
+/// Run a non-terminating module on Cranelift with the kill-path armed by a watchdog thread that
+/// ends the domain after `delay`. Returns the exit — which must be `Trapped(Trap::OutOfFuel)`.
+fn jit_with_watchdog(src: &str, delay: Duration) -> ContextExit {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
 
-    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<temen_run::DomainControl>();
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<DomainControl>();
     let watchdog = std::thread::spawn(move || {
         if let Ok(ctrl) = ctrl_rx.recv_timeout(Duration::from_secs(30)) {
             std::thread::sleep(delay);
-            ctrl.end(temen_kernel::ContextExit::Trapped(
-                temen_kernel::Trap::OutOfFuel,
-            ));
+            ctrl.end(ContextExit::Trapped(Trap::OutOfFuel));
         }
     });
 
-    let mut host = temen_interp::Host::new();
-    let opts = temen_run::JitCapOpts {
-        fuel: Some(u64::MAX),
-        on_domain_created: Some(std::sync::Arc::new(move |_, ctrl| {
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        limits: Limits {
+            fuel: u64::MAX,
+            ..Limits::default()
+        },
+        on_domain_created: Some(Arc::new(move |_, ctrl| {
             let _ = ctrl_tx.send(ctrl);
         })),
-        ..temen_run::JitCapOpts::default()
+        ..RunConfig::default()
     };
-    let (outcome, _) = temen_run::jit_cap_run_opts(
-        &m,
+    let out = run(
+        compile_cranelift(&m).expect("compile cranelift"),
         0,
         &[0i64],
-        &temen_interp::MemLayout::image(Vec::new()),
-        &mut host,
-        opts,
-    )
-    .expect("jit compiles");
+        cfg,
+    );
     watchdog.join().unwrap();
-    outcome
+    out.exit
 }
 
 #[test]
 fn jit_killpath_stops_infinite_loop() {
     let _serial = serial();
-    // Interp: a small fuel budget bounds the infinite loop → OutOfFuel.
+    // Bytecode: a small fuel budget bounds the infinite loop → OutOfFuel.
     let m = parse_module(INFINITE_LOOP).expect("parse");
     verify_module(&m).expect("verify");
-    let mut fuel = 100_000u64;
-    let interp = run(&m, 0, &[Value::I64(0)], &mut fuel);
-    assert!(
-        matches!(interp, Err(Trap::OutOfFuel)),
-        "interp must bound the infinite loop, got {interp:?}"
+    let bc = run(
+        compile_bytecode(&m).expect("compile bytecode"),
+        0,
+        &[0i64],
+        RunConfig {
+            limits: Limits {
+                fuel: 100_000,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        },
+    )
+    .exit;
+    assert_eq!(
+        bc,
+        ContextExit::Trapped(Trap::OutOfFuel),
+        "bytecode must bound the infinite loop"
     );
 
-    // JIT: a watchdog arms the kill-path; the per-back-edge poll trips it → OutOfFuel.
+    // Cranelift: a watchdog arms the kill-path; the per-back-edge poll trips it → OutOfFuel.
     let jit = jit_with_watchdog(INFINITE_LOOP, Duration::from_millis(100));
     assert_eq!(
         jit,
-        JitOutcome::Trapped(TrapKind::OutOfFuel),
+        ContextExit::Trapped(Trap::OutOfFuel),
         "JIT must stop the runaway loop with OutOfFuel"
     );
 }
@@ -142,22 +145,34 @@ fn jit_killpath_stops_infinite_loop() {
 #[test]
 fn jit_killpath_stops_infinite_tail_recursion() {
     let _serial = serial();
-    // Interp: fuel bounds the unbounded tail recursion → OutOfFuel.
+    // Bytecode: fuel bounds the unbounded tail recursion → OutOfFuel.
     let m = parse_module(INFINITE_TAIL_RECURSION).expect("parse");
     verify_module(&m).expect("verify");
-    let mut fuel = 100_000u64;
-    let interp = run(&m, 0, &[Value::I64(0)], &mut fuel);
-    assert!(
-        matches!(interp, Err(Trap::OutOfFuel)),
-        "interp must bound the tail recursion, got {interp:?}"
+    let bc = run(
+        compile_bytecode(&m).expect("compile bytecode"),
+        0,
+        &[0i64],
+        RunConfig {
+            limits: Limits {
+                fuel: 100_000,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        },
+    )
+    .exit;
+    assert_eq!(
+        bc,
+        ContextExit::Trapped(Trap::OutOfFuel),
+        "bytecode must bound the tail recursion"
     );
 
-    // JIT: the *function-entry* check (not the back-edge one) is what catches this — tail calls
-    // never grow the stack, so without it the guest would spin forever.
+    // Cranelift: the *function-entry* check (not the back-edge one) is what catches this — tail
+    // calls never grow the stack, so without it the guest would spin forever.
     let jit = jit_with_watchdog(INFINITE_TAIL_RECURSION, Duration::from_millis(100));
     assert_eq!(
         jit,
-        JitOutcome::Trapped(TrapKind::OutOfFuel),
+        ContextExit::Trapped(Trap::OutOfFuel),
         "JIT must stop the runaway tail recursion with OutOfFuel"
     );
 }
@@ -165,33 +180,42 @@ fn jit_killpath_stops_infinite_tail_recursion() {
 #[test]
 fn jit_armed_finite_run_completes_normally() {
     let _serial = serial();
-    // Arm the kill-path on a *finite* program whose watchdog never fires: the per-iteration poll
-    // sees the poll word stay zero and never false-trips, so the run returns its real result.
     let m = parse_module(FINITE_COUNTDOWN).expect("parse");
     verify_module(&m).expect("verify");
 
-    let mut fuel = 10_000_000u64;
-    let interp = run(&m, 0, &[Value::I32(1000)], &mut fuel).expect("interp ok");
-    assert_eq!(interp, vec![Value::I32(0)], "countdown returns 0");
-
-    let mut host = temen_interp::Host::new();
-    let opts = temen_run::JitCapOpts {
-        fuel: Some(u64::MAX),
-        on_domain_created: Some(std::sync::Arc::new(|_, _ctrl| {})),
-        ..temen_run::JitCapOpts::default()
-    };
-    let (jit, _) = temen_run::jit_cap_run_opts(
-        &m,
+    let bc = run(
+        compile_bytecode(&m).expect("compile bytecode"),
         0,
         &[1000i64],
-        &temen_interp::MemLayout::image(Vec::new()),
-        &mut host,
-        opts,
+        RunConfig {
+            limits: Limits {
+                fuel: 10_000_000,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        },
     )
-    .expect("jit compiles");
+    .exit;
+    assert_eq!(bc, ContextExit::Returned(vec![0]), "countdown returns 0");
+
+    let jit = run(
+        compile_cranelift(&m).expect("compile cranelift"),
+        0,
+        &[1000i64],
+        RunConfig {
+            mode: RunMode::Parallel,
+            limits: Limits {
+                fuel: u64::MAX,
+                ..Limits::default()
+            },
+            on_domain_created: Some(Arc::new(|_, _ctrl| {})),
+            ..RunConfig::default()
+        },
+    )
+    .exit;
     assert_eq!(
         jit,
-        JitOutcome::Returned(vec![0]),
+        ContextExit::Returned(vec![0]),
         "an armed-but-untripped finite run must complete normally"
     );
 }
@@ -199,8 +223,6 @@ fn jit_armed_finite_run_completes_normally() {
 #[test]
 fn jit_unarmed_path_is_unchanged() {
     let _serial = serial();
-    // Sanity: the ordinary (kill-path-not-armed) entry still runs the same finite program to
-    // completion — arming is strictly opt-in, so existing call sites are unaffected.
     let m = parse_module(FINITE_COUNTDOWN).expect("parse");
     verify_module(&m).expect("verify");
     let jit = compile_and_run(&m, 0, &[1000i64]).expect("jit");
@@ -208,11 +230,11 @@ fn jit_unarmed_path_is_unchanged() {
 }
 
 /// A §14 parent (a powerbox `_start`) that spawns its `"child"` (its child image, #2219: func 1,
-/// exported as `_child`) detached through a spawn record at 17408, paid from its `"budget"`, and `join`s
-/// it. The child **spins forever**, so the run's kill must reach
-/// *into the child*: the host's deadline watchdog sets the run's interrupt cell, the parent's parked
-/// `join` traps `OutOfFuel`, and the run's teardown ends the running child with it. Without that, the
-/// run waits on the child and hangs.
+/// exported as `_child`) detached through a spawn record at 17408, paid from its `"budget"`, and
+/// `join`s it. The child **spins forever**, so the run's kill must reach *into the child*: the
+/// host's deadline watchdog sets the run's interrupt cell, the parent's parked `join` traps
+/// `OutOfFuel`, and the run's teardown ends the running child with it. Without that, the run waits
+/// on the child and hangs.
 const PARENT_WITH_RUNAWAY_CHILD: &str = "\
 memory 17
 export 0 func \"_start\" 0
@@ -258,7 +280,7 @@ block 1 (v1: i64) {
 fn jit_killpath_stops_runaway_child() {
     let _serial = serial();
     if !temen_jit::fiber_supported() {
-        return; // no JIT nesting runtime here — a spawn is an inert CapFault, not a child run
+        return;
     }
     let src = format!(
         "{PARENT_WITH_RUNAWAY_CHILD}{}",
@@ -266,21 +288,49 @@ fn jit_killpath_stops_runaway_child() {
     );
     let m = parse_module(&src).expect("parse");
     verify_module(&m).expect("verify");
-    let limits = Limits {
-        deadline: Some(Duration::from_millis(100)),
-        ..Limits::default()
-    };
+    let child_m = child_image(&m)
+        .expect("exports _child")
+        .expect("valid child image");
+    verify_module(&child_m).expect("verify child");
+
     // The run is on its own thread so a hang fails this test instead of stalling the suite.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(temen_run::run_powerbox_cfg(&m, b"", &[], &[], limits));
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            deadline: Some(Duration::from_millis(100)),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "instantiator".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::OwnBudget,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(
+                        compile_cranelift(&child_m).expect("compile child cranelift"),
+                    ),
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out = run(
+            compile_cranelift(&m).expect("compile parent cranelift"),
+            0,
+            &[],
+            cfg,
+        );
+        let _ = tx.send(out.exit);
     });
-    let err = rx
+    let exit = rx
         .recv_timeout(Duration::from_secs(20))
-        .expect("the run hung on its runaway child")
-        .expect_err("a runaway detached JIT child must be killed, not returned");
-    assert!(
-        err.contains("OutOfFuel"),
-        "expected an OutOfFuel detect-and-kill, got: {err}"
+        .expect("the run hung on its runaway child");
+    assert_eq!(
+        exit,
+        ContextExit::Trapped(Trap::Killed),
+        "a runaway detached JIT child must be killed when the deadline expires"
     );
 }

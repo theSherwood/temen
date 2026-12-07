@@ -1,51 +1,61 @@
-//! Multi-result function ABI on the JIT (target-uniform return-area / "sret").
+//! Multi-result function ABI on Bytecode and Cranelift JIT (target-uniform return-area / "sret").
 //!
 //! Cranelift's `Tail` calling convention returns values in registers, with a per-ABI budget — so a
 //! function returning more results than fit (≈8+ on x86-64, fewer on aarch64) used to be *rejected*
 //! by the JIT on one target while compiling on another (`Unsupported: Too many return values to fit
 //! in registers, #9510`). That asymmetry — a valid module accepted on one supported target and not
-//! another — is now gone: results beyond [`MAX_REG_RESULTS`] spill to a caller-provided memory
+//! another — is now gone: results beyond `MAX_REG_RESULTS` spill to a caller-provided memory
 //! return-area pointer (like wasm engines do for multi-value), which is identical codegen on every
-//! target. These differential tests (interp == JIT) exercise that path through every shape that
-//! lays out the ABI: a plain multi-result return, mixed result types (the 8-byte-slot
+//! target. These differential tests (Bytecode == Cranelift) exercise that path through every shape
+//! that lays out the ABI: a plain multi-result return, mixed result types (the 8-byte-slot
 //! encode/decode), and direct / indirect / tail calls to a many-result callee.
 
-use temen_interp::{run, Value};
 use temen_jit::{compile_and_run, JitOutcome};
+use temen_kernel::ContextExit;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-/// Encode an interpreter `Value` into its i64 calling-convention slot, matching the JIT's
-/// `encode_slot` (i32/f32 zero-extended from 32 bits) so the two backends are comparable.
-fn to_slot(v: &Value) -> i64 {
-    match v {
-        Value::I32(x) => *x as u32 as i64,
-        Value::I64(x) => *x,
-        Value::F32(x) => x.to_bits() as i64,
-        Value::F64(x) => x.to_bits() as i64,
-        other => panic!("unexpected result type in a multi-return test: {other:?}"),
-    }
-}
-
-/// Run `src`'s function 0 on both backends and assert the (multi-)result agrees.
+/// Run `src`'s function 0 on Bytecode, Cranelift runtime, and standalone `compile_and_run`, and
+/// assert all three agree on the multi-result.
 fn diff(src: &str) {
     let m = parse_module(src).unwrap_or_else(|e| panic!("parse: {e:?}\n{src}"));
     verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}\n{src}"));
-    let mut fuel = 1_000_000u64;
-    let want: Vec<i64> = run(&m, 0, &[], &mut fuel)
-        .unwrap_or_else(|t| panic!("interp trapped: {t:?}\n{src}"))
-        .iter()
-        .map(to_slot)
-        .collect();
-    let got = match compile_and_run(&m, 0, &[]).expect("jit compile/run") {
+    let bc = match run(
+        compile_bytecode(&m).expect("compile bytecode"),
+        0,
+        &[],
+        RunConfig::default(),
+    )
+    .exit
+    {
+        ContextExit::Returned(s) => s,
+        other => panic!("bytecode did not return: {other:?}\n{src}"),
+    };
+    let cl = match run(
+        compile_cranelift(&m).expect("compile cranelift"),
+        0,
+        &[],
+        RunConfig {
+            mode: RunMode::Parallel,
+            ..RunConfig::default()
+        },
+    )
+    .exit
+    {
+        ContextExit::Returned(s) => s,
+        other => panic!("cranelift runtime did not return: {other:?}\n{src}"),
+    };
+    let jit = match compile_and_run(&m, 0, &[]).expect("jit compile/run") {
         JitOutcome::Returned(s) => s,
         other => panic!("jit did not return: {other:?}\n{src}"),
     };
-    assert_eq!(want, got, "interp vs jit multi-result mismatch\n{src}");
+    assert_eq!(bc, cl, "bytecode vs cranelift runtime mismatch\n{src}");
+    assert_eq!(bc, jit, "bytecode vs standalone jit mismatch\n{src}");
 }
 
 /// **Nine results returned directly.** This exact shape (9 register returns) was rejected by the
-/// x86-64 JIT with #9510 before the sret path existed; it must now compile and match the interpreter.
+/// x86-64 JIT with #9510 before the sret path existed; it must now compile and match Bytecode.
 #[test]
 fn nine_i64_results_returned_directly() {
     diff(
@@ -67,7 +77,7 @@ fn nine_i64_results_returned_directly() {
 }
 
 /// **Mixed result types past the register budget** — exercises the 8-byte-slot encode/decode on the
-/// sret path (i32 results are zero-extended into / reduced out of their slots).
+/// sret path.
 #[test]
 fn mixed_i64_i32_results_via_sret() {
     diff(

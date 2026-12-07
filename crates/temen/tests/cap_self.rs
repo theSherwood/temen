@@ -1,38 +1,58 @@
-//! §7 capability **reflection** (`self.count` / `self.get`): an always-available, read-only
-//! intrinsic by which a guest discovers the capabilities its host granted *this* domain — the live
-//! handle-table entries as `(handle, type_id)`. It confers no authority (the guest already holds
-//! every handle it sees), so it is ambient and safe (DESIGN.md §7). These run on **both** backends:
-//! the interpreter services `self.*` directly, the JIT lowers them to a `call.cap` thunk with the
-//! reserved `CAP_SELF_TYPE_ID`, and both share one host `self_dispatch` — so they agree.
+//! §7 capability **reflection** (`self.count` / `self.get` / `self.label`): an always-available,
+//! read-only intrinsic by which a guest discovers the capabilities its host granted *this* domain —
+//! the live handle-table entries as `(handle, type_id)`. It confers no authority (the guest already
+//! holds every handle it sees), so it is ambient and safe (DESIGN.md §7). These run on **both**
+//! engines (Bytecode and Cranelift) through `temen-runtime`'s shared `CAP_SELF_TYPE_ID` dispatch.
 
-use temen_interp::{run_with_host, Host, MemLayout, StreamRole, Value};
-use temen_jit::JitOutcome;
+use std::sync::Arc;
+use temen_ir::{cap_id, handles};
+use temen_kernel::ContextExit;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as run_runtime, GrantKind, InitialGrant, RunConfig,
+    RunMode, StdPowerbox, STD_HANDLE_EXIT, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
 /// Grant the standard 3-handle powerbox (stdout, stdin, exit) in order; the handle values are the
-/// entry's arguments. Granting into a fresh `Host` is deterministic, so the interp and JIT hosts get
-/// identical handle encodings.
-fn grant3(host: &mut Host) -> Vec<Value> {
-    vec![
-        Value::I32(host.grant_stream(StreamRole::Out)), // slot 0 — Stream (stdout)
-        Value::I32(host.grant_stream(StreamRole::In)),  // slot 1 — Stream (stdin)
-        Value::I32(host.grant_exit()),                  // slot 2 — Exit
-    ]
+/// entry's arguments.
+fn grant3_cfg(mode: RunMode) -> (RunConfig, [i64; 3], Arc<StdPowerbox>) {
+    let pb = StdPowerbox::new(Vec::new());
+    let cfg = RunConfig {
+        mode,
+        caps: pb.clone(),
+        initial_grants: vec![
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            },
+            InitialGrant {
+                name: "stdin".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDIN,
+                },
+            },
+            InitialGrant {
+                name: "exit".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::EXIT,
+                    inner_handle: STD_HANDLE_EXIT,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let args = [0u32, 1, 2].map(|s| handles::pack(s, 1) as i32 as i64);
+    (cfg, args, pb)
 }
 
-fn as_i64(v: &Value) -> i64 {
-    match v {
-        Value::I32(x) => *x as i64,
-        Value::I64(x) => *x,
-        other => panic!("unexpected value {other:?}"),
-    }
-}
-
-/// Parse + verify, round-trip the text form, then run entry 0 on **both** backends with the 3-handle
-/// powerbox; assert they agree and return the interpreter's results. (The single-`i32` results these
-/// tests use compare directly.)
-fn run(src: &str) -> Vec<Value> {
+/// Parse + verify, round-trip the text form, then run entry 0 on **both** engines with the 3-handle
+/// powerbox; assert they agree and return the results.
+fn run(src: &str) -> Vec<i64> {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
     assert_eq!(
@@ -41,35 +61,33 @@ fn run(src: &str) -> Vec<Value> {
         "self.* must round-trip through the text form"
     );
 
-    let mut hi = Host::new();
-    let iargs = grant3(&mut hi);
-    let mut fuel = 10_000_000u64;
-    let interp = run_with_host(&m, 0, &iargs, &mut fuel, &mut hi).expect("interp run");
-
-    let mut hj = Host::new();
-    let jslots: Vec<i64> = grant3(&mut hj).iter().map(as_i64).collect();
-    let jit = match temen_run::jit_cap_run(
-        &m,
+    let (bc_cfg, bc_args, _) = grant3_cfg(RunMode::Cooperative);
+    let bc = match run_runtime(
+        compile_bytecode(&m).expect("compile bytecode"),
         0,
-        &jslots,
-        &MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut hj,
-        None,
+        &bc_args,
+        bc_cfg,
     )
-    .map(|(o, _)| o)
-    .expect("jit compile")
+    .exit
     {
-        JitOutcome::Returned(v) => v,
-        other => panic!("jit did not return: {other:?}"),
+        ContextExit::Returned(v) => v,
+        other => panic!("bytecode did not return: {other:?}"),
     };
-    assert_eq!(
-        interp.iter().map(as_i64).collect::<Vec<_>>(),
-        jit,
-        "interp and JIT must agree on self.*"
-    );
-    interp
+
+    let (jit_cfg, jit_args, _) = grant3_cfg(RunMode::Parallel);
+    let jit = match run_runtime(
+        compile_cranelift(&m).expect("compile cranelift"),
+        0,
+        &jit_args,
+        jit_cfg,
+    )
+    .exit
+    {
+        ContextExit::Returned(v) => v,
+        other => panic!("cranelift did not return: {other:?}"),
+    };
+    assert_eq!(bc, jit, "bytecode and Cranelift must agree on self.*");
+    bc
 }
 
 /// `self.count` reports exactly the number of capabilities the host granted this domain.
@@ -81,7 +99,7 @@ fn count_reflects_the_granted_powerbox() {
                \x20 return v3\n\
                  }\n\
                }\n";
-    assert_eq!(run(src), vec![Value::I32(3)], "three handles were granted");
+    assert_eq!(run(src), vec![3], "three handles were granted");
 }
 
 /// `self.get(i)` yields the i-th held capability's `(handle, type_id)`. Entry 2 (the 3rd grant)
@@ -95,7 +113,7 @@ fn get_reports_the_interface_type_id() {
                \x20 return v5\n\
                  }\n\
                }\n";
-    assert_eq!(run(src), vec![Value::I32(1)], "entry 2 is Exit (type_id 1)");
+    assert_eq!(run(src), vec![1], "entry 2 is Exit (type_id 1)");
 }
 
 /// The *handle* `self.get` returns is the very handle the host granted — so a guest can use what
@@ -113,12 +131,12 @@ fn get_returns_the_usable_granted_handle() {
                }\n";
     assert_eq!(
         run(src),
-        vec![Value::I32(0)],
+        vec![0],
         "the discovered handle equals the granted one"
     );
 }
 
-/// An out-of-range index is fail-closed on **both** backends (the guest bounds it by the count).
+/// An out-of-range index is fail-closed on **both** engines (the guest bounds it by the count).
 #[test]
 fn get_out_of_range_traps() {
     let src = "func (i32, i32, i32) -> (i32) {\n\
@@ -131,32 +149,32 @@ fn get_out_of_range_traps() {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
 
-    let mut hi = Host::new();
-    let iargs = grant3(&mut hi);
-    let mut fuel = 10_000_000u64;
+    let (bc_cfg, bc_args, _) = grant3_cfg(RunMode::Cooperative);
+    let bc = run_runtime(
+        compile_bytecode(&m).expect("compile bytecode"),
+        0,
+        &bc_args,
+        bc_cfg,
+    )
+    .exit;
     assert!(
-        run_with_host(&m, 0, &iargs, &mut fuel, &mut hi).is_err(),
-        "out-of-range self.get must fail closed (interp)"
+        matches!(bc, ContextExit::Trapped(_)),
+        "out-of-range self.get must fail closed (bytecode), got {bc:?}"
     );
 
-    let mut hj = Host::new();
-    let jslots: Vec<i64> = grant3(&mut hj).iter().map(as_i64).collect();
-    let outcome = temen_run::jit_cap_run(
-        &m,
+    let (jit_cfg, jit_args, _) = grant3_cfg(RunMode::Parallel);
+    let jit = run_runtime(
+        compile_cranelift(&m).expect("compile cranelift"),
         0,
-        &jslots,
-        &MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut hj,
-        None,
+        &jit_args,
+        jit_cfg,
     )
-    .map(|(o, _)| o)
-    .expect("jit compile");
+    .exit;
     assert!(
-        matches!(outcome, JitOutcome::Trapped(_)),
-        "out-of-range self.get must trap on the JIT too, got {outcome:?}"
+        matches!(jit, ContextExit::Trapped(_)),
+        "out-of-range self.get must trap on the JIT too, got {jit:?}"
     );
+    assert_eq!(bc, jit, "trap kinds must match across engines");
 }
 
 /// The reflection intrinsics survive the binary form (`temen-encode`) — opcodes 0x7A/0x7B/0x7E
@@ -188,30 +206,57 @@ fn binary_round_trip() {
     assert_eq!(back, m, "self.* must round-trip through the binary form");
 }
 
-/// `Host::cap_label` (F9) is the host-side reverse of the name directory: a registered handle resolves
-/// to its label, an unregistered/forged one to `None` — the accessor an embedder uses in diagnostics.
+/// `self.label` is the reverse of the name directory: a labeled handle yields its UTF-8 label
+/// bytes, while a forged handle fails cleanly with `-ENOENT` — on both engines.
 #[test]
-fn host_cap_label_round_trips_and_misses() {
-    let mut h = Host::new();
-    let handle = h.grant_stream(StreamRole::Out);
-    assert_eq!(h.cap_label(handle), None, "a grant is unlabeled by default");
-    h.register_cap_name("stdout", handle);
-    assert_eq!(
-        h.cap_label(handle),
-        Some("stdout"),
-        "labeled after register"
-    );
-    assert_eq!(
-        h.cap_label(handle + 999),
-        None,
-        "a handle with no registered label resolves to None"
-    );
+fn cap_label_round_trips_and_misses() {
+    let src = "memory 16\n\
+               func (i32, i32, i32) -> (i32, i32) {\n\
+               block 0 (v0: i32, v1: i32, v2: i32) {\n\
+               \x20 ptr = i64.const 16384\n\
+               \x20 cap = i64.const 16\n\
+               \x20 n_ok = self.label v0 ptr cap\n\
+               \x20 bad = i32.const 99999\n\
+               \x20 n_miss = self.label bad ptr cap\n\
+               \x20 return n_ok, n_miss\n\
+                 }\n\
+               }\n";
+    let m = parse_module(src).expect("parse");
+    verify_module(&m).expect("verify");
+
+    for (label, eng, mode) in [
+        (
+            "bytecode",
+            compile_bytecode(&m).expect("bytecode"),
+            RunMode::Cooperative,
+        ),
+        (
+            "cranelift",
+            compile_cranelift(&m).expect("cranelift"),
+            RunMode::Parallel,
+        ),
+    ] {
+        let (cfg, args, _) = grant3_cfg(mode);
+        let out = run_runtime(eng, 0, &args, cfg);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![6, 0]),
+            "{label}: labeled stdout returns 6, unknown handle returns 0"
+        );
+        let bytes = out
+            .memory
+            .as_ref()
+            .expect("memory")
+            .read_vec(16384, 6)
+            .expect("read label");
+        assert_eq!(bytes, b"stdout", "{label}: label bytes match");
+    }
 }
 
 /// The capstone: a guest **discovers a capability it holds and uses it** at runtime, with no
-/// compile-time knowledge of which handle it is — on **both** backends. It reflects entry 0, confirms
+/// compile-time knowledge of which handle it is — on **both** engines. It reflects entry 0, confirms
 /// it's a `Stream` (`type_id == 0`), and writes "hi" through the *discovered* handle; the bytes
-/// reaching each host's stdout prove the discovered handle is a usable capability.
+/// reaching each powerbox's stdout prove the discovered handle is a usable capability.
 #[test]
 fn discover_then_use_a_granted_capability() {
     let src = "memory 16\n\
@@ -229,36 +274,41 @@ fn discover_then_use_a_granted_capability() {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
 
-    let mut hi = Host::new();
-    let iargs = grant3(&mut hi);
-    let mut fuel = 10_000_000u64;
-    let interp = run_with_host(&m, 0, &iargs, &mut fuel, &mut hi).expect("interp run");
-    assert_eq!(interp, vec![Value::I32(0)], "entry 0 reflects as a Stream");
+    let (bc_cfg, bc_args, bc_pb) = grant3_cfg(RunMode::Cooperative);
+    let bc = run_runtime(
+        compile_bytecode(&m).expect("compile bytecode"),
+        0,
+        &bc_args,
+        bc_cfg,
+    )
+    .exit;
     assert_eq!(
-        hi.stdout, b"hi",
-        "wrote through the discovered handle (interp)"
+        bc,
+        ContextExit::Returned(vec![0]),
+        "entry 0 reflects as a Stream (bytecode)"
+    );
+    assert_eq!(
+        bc_pb.stdout(),
+        b"hi",
+        "wrote through the discovered handle (bytecode)"
     );
 
-    let mut hj = Host::new();
-    let jslots: Vec<i64> = grant3(&mut hj).iter().map(as_i64).collect();
-    let jit = temen_run::jit_cap_run(
-        &m,
+    let (jit_cfg, jit_args, jit_pb) = grant3_cfg(RunMode::Parallel);
+    let jit = run_runtime(
+        compile_cranelift(&m).expect("compile cranelift"),
         0,
-        &jslots,
-        &MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut hj,
-        None,
+        &jit_args,
+        jit_cfg,
     )
-    .map(|(o, _)| o)
-    .expect("jit compile");
-    assert!(
-        matches!(jit, JitOutcome::Returned(ref v) if v[0] == 0),
-        "jit: {jit:?}"
+    .exit;
+    assert_eq!(
+        jit,
+        ContextExit::Returned(vec![0]),
+        "entry 0 reflects as a Stream (JIT)"
     );
     assert_eq!(
-        hj.stdout, b"hi",
+        jit_pb.stdout(),
+        b"hi",
         "wrote through the discovered handle (JIT)"
     );
 }

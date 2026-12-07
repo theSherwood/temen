@@ -4,11 +4,12 @@
 //! format break. Today there is no instruction that *produces* a `ref` literal, but a `ref` value
 //! can still flow as a param/result/block-arg, where it is operationally an opaque `i64`. These
 //! tests pin that the type is genuinely wired end-to-end — text + binary round-trip and an
-//! identity function that threads a `ref` through and returns it, bit-identically on interp + JIT.
+//! identity function that threads a `ref` through and returns it, bit-identically on Bytecode + JIT.
 
 use temen_encode::{decode_module, encode_module};
-use temen_interp::{run, Value};
 use temen_jit::{compile_and_run, JitOutcome};
+use temen_kernel::ContextExit;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 use temen_text::{parse_module, print_module};
 use temen_verify::verify_module;
 
@@ -48,20 +49,41 @@ fn ref_value_threads_through_identically_on_interp_and_jit() {
     verify_module(&m).expect("verify");
 
     // A `ref` is an opaque 64-bit word; thread an arbitrary bit-pattern through the identity fn.
-    let bits: u64 = 0xDEAD_BEEF_0BAD_F00D;
+    let bits: i64 = 0xDEAD_BEEF_0BAD_F00Du64 as i64;
 
-    let mut fuel = 1_000_000u64;
-    let interp = run(&m, 0, &[Value::Ref(bits)], &mut fuel).expect("interp run");
+    let bc = run(
+        compile_bytecode(&m).expect("compile bytecode"),
+        0,
+        &[bits],
+        RunConfig::default(),
+    )
+    .exit;
     assert_eq!(
-        interp,
-        vec![Value::Ref(bits)],
-        "the interpreter must return the ref unchanged (opaque i64-width)"
+        bc,
+        ContextExit::Returned(vec![bits]),
+        "bytecode must return the ref unchanged (opaque i64-width)"
     );
 
-    match compile_and_run(&m, 0, &[bits as i64]).expect("jit compile/run") {
+    let cl = run(
+        compile_cranelift(&m).expect("compile cranelift"),
+        0,
+        &[bits],
+        RunConfig {
+            mode: RunMode::Parallel,
+            ..RunConfig::default()
+        },
+    )
+    .exit;
+    assert_eq!(
+        cl,
+        ContextExit::Returned(vec![bits]),
+        "cranelift runtime must return the ref unchanged"
+    );
+
+    match compile_and_run(&m, 0, &[bits]).expect("jit compile/run") {
         JitOutcome::Returned(slots) => assert_eq!(
             slots,
-            vec![bits as i64],
+            vec![bits],
             "the JIT must return the ref slot unchanged (ref lowers as i64)"
         ),
         other => panic!("jit did not return: {other:?}"),

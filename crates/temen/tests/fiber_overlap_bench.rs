@@ -8,13 +8,11 @@
 //! blocking `call.cap` (block = 2 ms) — every punt's pool job is dispatched at park time, so all
 //! `n` co-reside on the K=4 offload pool and the batch completes in ~ceil(n/K)·2 ms instead of
 //! the serialized n·2 ms. The **root lane** (the same `n` punts made sequentially from the root,
-//! each vCPU-parking alone) is the in-file serialized baseline; the retirement record's anchors
-//! (ring ~5.2–5.8 ms/batch, threaded lane ~5.1–5.5 ms at n=8/block=2 ms/`max_active` 4;
-//! 18.5 ms serialized) are the historical comparison.
+//! each vCPU-parking alone) is the in-file serialized baseline.
 //!
-//! Checksums are asserted across all three engines *before* timing (never benchmark a
-//! miscompile); the timing itself is print-only — the rendezvous-pinned correctness lives in
-//! `fiber_punt_jit.rs` / `fiber_punt_diff.rs`, never here.
+//! Checksums are asserted across all engines *before* timing (never benchmark a miscompile); the
+//! timing itself is print-only — the rendezvous-pinned correctness lives in `fiber_punt_jit.rs` /
+//! `fiber_punt_diff.rs`, never here.
 #![cfg(any(
     all(unix, target_arch = "x86_64"),
     all(unix, target_arch = "aarch64"),
@@ -23,20 +21,25 @@
 
 use std::time::{Duration, Instant};
 
-use temen_interp::{run_with_host, Host, Value};
-use temen_jit::JitOutcome;
+use temen_ir::handles;
+use temen_kernel::ContextExit;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, BlockingState, Engine, GrantKind, InitialGrant,
+    RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-/// The `Blocking` cap's deterministic transform (mirrors `AsyncState::mix`).
+/// The `Blocking` cap's deterministic transform (mirrors `BlockingState::mix`).
 fn mix(arg: i64) -> i64 {
     arg.wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407)
 }
 
-/// Fiber lane `(i32 h) -> (i64)`: create `n` fibers (handles stored at window 16400+8i, above the #1094 NULL guard), resume
-/// each once (each punts `Blocking.work(i)` and parks — its pool job is now in flight), then
-/// poll each to completion in order, summing `mix(i)`. The resume arg packs `h | (i << 16)`.
+/// Fiber lane `(i32 h) -> (i64)`: create `n` fibers (handles stored at window 16400+8i, above the
+/// #1094 NULL guard), resume each once (each punts `Blocking.work(i)` and parks — its pool job is
+/// now in flight), then poll each to completion in order, summing `mix(i)`. The resume arg packs
+/// `h | (i << 16)`.
 fn fiber_lane(n: u64) -> String {
     format!(
         "memory 16
@@ -165,6 +168,25 @@ fn want(n: u64) -> i64 {
     (0..n as i64).map(mix).fold(0i64, |a, b| a.wrapping_add(b))
 }
 
+fn run_blocking(eng: Engine, mode: RunMode) -> (i64, u64) {
+    let bs = BlockingState::new(BLOCK);
+    let h = handles::pack(0, 1) as i32 as i64;
+    let cfg = RunConfig {
+        mode,
+        initial_grants: vec![InitialGrant {
+            name: "blocking".into(),
+            kind: GrantKind::Blocking(bs.clone()),
+        }],
+        ..RunConfig::default()
+    };
+    let out = run(eng, 0, &[h], cfg);
+    let val = match out.exit {
+        ContextExit::Returned(vals) => vals[0],
+        other => panic!("unexpected outcome {other:?}"),
+    };
+    (val, bs.punts())
+}
+
 fn time_lane(label: &str, w: i64, mut run_once: impl FnMut() -> i64) {
     for _ in 0..WARM {
         assert_eq!(
@@ -202,105 +224,31 @@ fn single_vcpu_fiber_overlap_vs_serialized_root() {
         BLOCK
     );
 
-    println!("fiber lane (one vCPU, n fibers — the promotion overlap; jit lanes include a per-run compile):");
-    time_lane("tree-walk", want(N), || {
-        let mut h = Host::new();
-        let hh = h.grant_blocking(BLOCK, None);
-        let mut fuel = u64::MAX;
-        match run_with_host(&fiber_m, 0, &[Value::I32(hh)], &mut fuel, &mut h)
-            .expect("oracle ok")
-            .pop()
-        {
-            Some(Value::I64(x)) => x,
-            o => panic!("unexpected {o:?}"),
-        }
+    println!("fiber lane (one vCPU, n fibers — the promotion overlap):");
+    let fiber_bc = compile_bytecode(&fiber_m).expect("bytecode");
+    let fiber_jit = compile_cranelift(&fiber_m).expect("cranelift");
+    time_lane("bytecode-coop", want(N), || {
+        run_blocking(fiber_bc.clone(), RunMode::Cooperative).0
     });
-    time_lane("bytecode", want(N), || {
-        let mut h = Host::new();
-        let hh = h.grant_blocking(BLOCK, None);
-        let mut fuel = u64::MAX;
-        match temen_run::bytecode_cap_run(&fiber_m, 0, &[Value::I32(hh)], &mut fuel, &mut h)
-            .expect("in subset")
-            .expect("bytecode ok")
-            .pop()
-        {
-            Some(Value::I64(x)) => x,
-            o => panic!("unexpected {o:?}"),
-        }
+    time_lane("bytecode-par", want(N), || {
+        run_blocking(fiber_bc.clone(), RunMode::Parallel).0
     });
     time_lane("cranelift-jit", want(N), || {
-        let mut h = Host::new();
-        let hh = h.grant_blocking(BLOCK, None);
-        match temen_run::jit_cap_run(
-            &fiber_m,
-            0,
-            &[hh as i64],
-            &temen_interp::MemLayout::image(Vec::new()),
-            0,
-            0,
-            &mut h,
-            None,
-        )
-        .expect("jit compiles")
-        .0
-        {
-            JitOutcome::Returned(vals) => vals[0],
-            o => panic!("unexpected jit outcome {o:?}"),
-        }
+        run_blocking(fiber_jit.clone(), RunMode::Parallel).0
     });
 
     println!("root lane (sequential punts — the serialized baseline):");
-    time_lane("tree-walk (root)", want(N), || {
-        let mut h = Host::new();
-        let hh = h.grant_blocking(BLOCK, None);
-        let mut fuel = u64::MAX;
-        match run_with_host(&root_m, 0, &[Value::I32(hh)], &mut fuel, &mut h)
-            .expect("oracle ok")
-            .pop()
-        {
-            Some(Value::I64(x)) => x,
-            o => panic!("unexpected {o:?}"),
-        }
+    let root_bc = compile_bytecode(&root_m).expect("bytecode");
+    let root_jit = compile_cranelift(&root_m).expect("cranelift");
+    let floor_jit = compile_cranelift(&floor_m).expect("cranelift");
+    time_lane("bytecode (root)", want(N), || {
+        run_blocking(root_bc.clone(), RunMode::Cooperative).0
     });
     time_lane("cranelift-jit (floor)", 0, || {
-        let mut h = Host::new();
-        let hh = h.grant_blocking(BLOCK, None);
-        match temen_run::jit_cap_run(
-            &floor_m,
-            0,
-            &[hh as i64],
-            &temen_interp::MemLayout::image(Vec::new()),
-            0,
-            0,
-            &mut h,
-            None,
-        )
-        .expect("jit compiles")
-        .0
-        {
-            JitOutcome::Returned(vals) => vals[0],
-            o => panic!("unexpected jit outcome {o:?}"),
-        }
+        run_blocking(floor_jit.clone(), RunMode::Parallel).0
     });
     time_lane("cranelift-jit (root)", want(N), || {
-        let mut h = Host::new();
-        let hh = h.grant_blocking(BLOCK, None);
-        match temen_run::jit_cap_run(
-            &root_m,
-            0,
-            &[hh as i64],
-            &temen_interp::MemLayout::image(Vec::new()),
-            0,
-            0,
-            &mut h,
-            None,
-        )
-        .expect("jit compiles")
-        .0
-        {
-            JitOutcome::Returned(vals) => vals[0],
-            o => panic!("unexpected jit outcome {o:?}"),
-        }
+        run_blocking(root_jit.clone(), RunMode::Parallel).0
     });
 }
 
@@ -311,31 +259,25 @@ fn the_fiber_lane_punts_on_every_engine() {
     let m = parse(&fiber_lane(N));
     let w = want(N);
 
-    let mut h = Host::new();
-    let hh = h.grant_blocking(BLOCK, None);
-    let comps = h.completions();
-    let mut fuel = u64::MAX;
-    let r = run_with_host(&m, 0, &[Value::I32(hh)], &mut fuel, &mut h).expect("oracle ok");
-    assert_eq!(r, vec![Value::I64(w)]);
-    assert_eq!(comps.minted(), N, "oracle: one punt per fiber");
-
-    let mut h = Host::new();
-    let hh = h.grant_blocking(BLOCK, None);
-    let comps = h.completions();
-    let (jo, _) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[hh as i64],
-        &temen_interp::MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut h,
-        None,
-    )
-    .expect("jit compiles");
-    match jo {
-        JitOutcome::Returned(vals) => assert_eq!(vals[0], w),
-        o => panic!("unexpected jit outcome {o:?}"),
+    for (label, eng, mode) in [
+        (
+            "bytecode-coop",
+            compile_bytecode(&m).expect("bytecode"),
+            RunMode::Cooperative,
+        ),
+        (
+            "bytecode-par",
+            compile_bytecode(&m).expect("bytecode"),
+            RunMode::Parallel,
+        ),
+        (
+            "cranelift",
+            compile_cranelift(&m).expect("cranelift"),
+            RunMode::Parallel,
+        ),
+    ] {
+        let (got, punts) = run_blocking(eng, mode);
+        assert_eq!(got, w, "{label}: checksum");
+        assert_eq!(punts, N, "{label}: one punt per fiber");
     }
-    assert_eq!(comps.minted(), N, "jit: one punt per fiber");
 }

@@ -10,26 +10,17 @@
 //! spawned child spin-`notify`s the *same region byte* via **alias A**. With canonical keys the two
 //! aliases produce the same futex key and the parent is woken (`atomic.wait` → status `0`); without
 //! them the notify misses, the parent never wakes, and the child spins to a fuel trap — so a
-//! regression turns this from `Ok(I64(0))` into a trap. Ordering is safe on any worker count: on a
-//! single worker the parent parks (freeing the worker) before the child runs, so the child's first
-//! notify lands; on several workers the child spins until the parent has parked.
+//! regression turns this from `Returned([0])` into a trap.
 
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
+use temen_ir::handles;
+use temen_kernel::{ContextExit, Limits, MemSpaceId};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
+    RuntimeSharedRegion,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-/// func 0 (parent): query the region granule `G` (op 3), map the region at window offset `65536`
-/// (alias A — #1094: above the NULL guard AND aligned to every real granule including the Windows
-/// 64 KiB allocation granularity, matching the `region_page_size` alignment contract the JIT's
-/// `MapViewOfFile3` path enforces) and again at `65536 + G` (alias B) — both covering region
-/// byte 0 — spawn the notifier child, then `atomic.wait` on **alias B** (window `65536 + G`, region
-/// byte 0), expected `0`, no timeout. Returns the wait status: `0` iff a `notify` woke it. The window
-/// is `memory 18` (256 KiB) so both aliases fit above the guard even at a 64 KiB granule (Windows):
-/// alias B ends at `65536 + 2*G` = 196608 &lt; 262144.
-///
-/// func 1 (child): spin-`notify` **alias A** (window `65536`, region byte 0) until it reports a waiter
-/// woken, then return `7`. Unbounded on purpose — if the keys don't match this never succeeds and the
-/// child fuel-traps, which fails the test loudly instead of hanging.
 const SRC: &str = "memory 18\n\
 func (i32) -> (i64) {\n\
 block 0 (v0: i32) {\n\
@@ -72,18 +63,42 @@ fn notify_through_alias_wakes_waiter_on_the_other() {
     let m = parse_module(SRC).expect("parse");
     verify_module(&m).expect("verify");
 
-    // Run several times to exercise different real-pool interleavings; every run must wake (status 0).
-    for iter in 0..16 {
-        let mut host = Host::new();
-        let h = host.grant_shared_region(1 << 16); // 64 KiB region ≥ any host granule
-        let mut fuel = 50_000_000u64;
-        let (res, _snap) =
-            run_capture_reserved_with_host(&m, 0, &[Value::I32(h)], &mut fuel, &[], 0, &mut host);
-        assert_eq!(
-            res,
-            Ok(vec![Value::I64(0)]),
-            "iter {iter}: a notify through alias A must wake the waiter parked through alias B \
-             (status 0 = woken); a trap/other status means the aliases keyed differently"
-        );
+    let bc = compile_bytecode(&m).expect("compile bytecode");
+    let jit =
+        temen_jit::fiber_supported().then(|| compile_cranelift(&m).expect("compile cranelift"));
+    let h = handles::pack(0, 1) as i32 as i64;
+
+    // Run several times across Cooperative Bytecode, Parallel Bytecode, and Cranelift to exercise
+    // different real-pool interleavings; every run must wake (status 0).
+    for iter in 0..8 {
+        for (label, eng, mode) in [
+            ("bytecode-coop", bc.clone(), RunMode::Cooperative),
+            ("bytecode-par", bc.clone(), RunMode::Parallel),
+        ]
+        .into_iter()
+        .chain(jit.clone().map(|j| ("cranelift", j, RunMode::Parallel)))
+        {
+            let region = RuntimeSharedRegion::try_new_embedder(1 << 16, 1, MemSpaceId(1), false)
+                .expect("region");
+            let cfg = RunConfig {
+                mode,
+                limits: Limits {
+                    fuel: 50_000_000,
+                    ..Limits::default()
+                },
+                initial_grants: vec![InitialGrant {
+                    name: "region".into(),
+                    kind: GrantKind::SharedRegion(region),
+                }],
+                ..RunConfig::default()
+            };
+            let out = run(eng, 0, &[h], cfg);
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![0]),
+                "{label} iter {iter}: a notify through alias A must wake the waiter parked through \
+                 alias B (status 0 = woken); a trap/other status means the aliases keyed differently"
+            );
+        }
     }
 }

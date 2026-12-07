@@ -618,6 +618,7 @@ pub enum BcOp {
 pub struct CompiledFunc {
     pub num_params: u16,
     pub num_results: u8,
+    pub result_types: Vec<temen_ir::ValType>,
     pub num_regs: u32,
     pub type_id: TypeId,
     pub ops: Vec<BcOp>,
@@ -1749,6 +1750,7 @@ fn compile_func(
     Ok(CompiledFunc {
         num_params: f.params.len() as u16,
         num_results: f.results.len() as u8,
+        result_types: f.results.clone(),
         num_regs: next_reg,
         type_id,
         ops,
