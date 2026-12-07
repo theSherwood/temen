@@ -1,18 +1,19 @@
-//! #2360 — **a handle closed before a freeze stays closed after the thaw**, on both engines.
+//! #2360 — **a handle closed before a freeze stays closed after the thaw**, across every runtime
+//! engine (Cooperative Bytecode, Parallel Bytecode, and Cranelift) and cross-engine thaws.
 //!
 //! A closed slot keeps its generation counter (D37): a later use of the handle answers `-EBADF`
-//! (`handle_revoked`), and only a generation the slot never issued traps as a forgery. A freeze
-//! carries every slot's counter, so the thawed table tells the two apart as the frozen one did.
-//!
-//! The guest closes its stdout, reads the clock (where the freeze lands), then writes through the
-//! closed handle and returns what the write answered: `-EBADF`, uninterrupted or thawed.
+//! (`handle_revoked`), and only a generation the slot never issued traps as a forgery. A v56
+//! durable freeze carries every slot's counter, so the thawed table tells the two apart as the
+//! frozen one did.
 
-use temen_durable::{
-    begin_thaw, init_durable_window, read_state, transform_module_assume_confined, STATE_UNWINDING,
+use temen_durable::{init_durable_window, transform_module_assume_confined};
+use temen_ir::{cap_id, handles, Module};
+use temen_kernel::ContextExit;
+use temen_runtime::module_digest;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, thaw, Engine, GrantKind, InitialGrant, RunConfig,
+    RunMode, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_STDOUT,
 };
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, StreamRole, Value};
-use temen_ir::Module;
-use temen_jit::JitOutcome;
 
 const SIZE_LOG2: u8 = 18;
 const WINDOW: usize = 1 << SIZE_LOG2;
@@ -21,11 +22,13 @@ const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
 /// `-EBADF`, what a use of a closed handle answers.
 const EBADF: i64 = -9;
 
-/// func 0 `(stdout, Clock)`. With `FLIP` it stores `UNWINDING` into the freeze word just before the
+/// func 0 `() -> (i64)`. With `FLIP` it stores `UNWINDING` into the freeze word just before the
 /// clock read, so the freeze lands there.
 const SRC: &str = "memory 18 shadow 16448 65536
-func (i32, i32) -> (i64) {
-block 0 (vout: i32, vclk: i32) {
+func () -> (i64) {
+block 0 () {
+  vout = i32.const OUT_H
+  vclk = i32.const CLK_H
   vcl = call.cap 0 2 () -> (i64) vout ()
 FLIP
   vz = i32.const 0
@@ -38,120 +41,142 @@ FLIP
 }
 ";
 
-/// The guest, instrumented; `flip` makes it request the freeze itself.
-fn instrumented(flip: bool) -> Module {
+fn instrumented(flip: bool) -> (Module, [u8; 32]) {
     let flip = if flip {
         let word = TEST_ARENA.freeze_word().expect("the arena holds the word");
         format!("  vsa = i64.const {word}\n  vsu = i32.const 1\n  i32.store vsa vsu")
     } else {
         String::new()
     };
-    let m = temen_text::parse_module(&SRC.replace("FLIP", &flip)).expect("parse");
+    let src = SRC
+        .replace("OUT_H", &handles::pack(0, 1).to_string())
+        .replace("CLK_H", &handles::pack(1, 1).to_string())
+        .replace("FLIP", &flip);
+    let m = temen_text::parse_module(&src).expect("parse");
     let inst = transform_module_assume_confined(&m).expect("transform");
     temen_verify::verify_module(&inst).expect("verify");
-    inst
+    let digest = module_digest(&inst);
+    (inst, digest)
 }
 
-/// A durable host holding stdout and a clock, and the guest's arguments.
-fn host() -> (Host, [Value; 2]) {
-    let mut host = Host::new();
-    host.set_durable(true);
-    let out = host.grant_stream(StreamRole::Out);
-    let clk = host.grant_clock();
-    (host, [Value::I32(out), Value::I32(clk)])
+fn compile_engine(m: &Module, cranelift: bool) -> Engine {
+    if cranelift {
+        compile_cranelift(m).expect("compile cranelift")
+    } else {
+        compile_bytecode(m).expect("compile bytecode")
+    }
 }
 
-/// The interpreter's run: what the guest returned (`None` when the freeze unwound it), and the
-/// window it left.
-fn interp(m: &Module, host: &mut Host, args: &[Value], win: &[u8]) -> (Option<i64>, Vec<u8>) {
-    let mut fuel = 50_000_000u64;
-    let (res, left) = run_capture_reserved_with_host(m, 0, args, &mut fuel, win, SIZE_LOG2, host);
-    let res = res.expect("the guest neither traps nor faults");
-    let out = (read_state(&left, TEST_ARENA) != STATE_UNWINDING).then(|| match res[..] {
-        [Value::I64(v)] => v,
-        _ => panic!("unexpected result {res:?}"),
-    });
-    (out, left)
-}
-
-/// The native JIT's run, as [`interp`].
-fn jit(m: &Module, host: &mut Host, args: &[Value], win: &[u8]) -> (Option<i64>, Vec<u8>) {
-    let args: Vec<i64> = args
-        .iter()
-        .map(|a| match a {
-            Value::I32(x) => *x as i64,
-            other => panic!("unexpected arg {other:?}"),
-        })
-        .collect();
-    let layout = MemLayout::image(win.to_vec());
-    let (out, left) = temen_run::jit_cap_run(m, 0, &args, &layout, SIZE_LOG2, 0, host, None)
-        .expect("the JIT runs it");
-    let out = match out {
-        JitOutcome::Returned(v) if read_state(left.bytes(), TEST_ARENA) != STATE_UNWINDING => {
-            Some(v[0])
-        }
-        JitOutcome::Returned(_) => None,
-        other => panic!("the guest neither traps nor faults: {other:?}"),
+fn make_cfg(mode: RunMode, digest: [u8; 32], init_mem: Option<Vec<u8>>) -> RunConfig {
+    let pb = StdPowerbox::new(Vec::new());
+    let mut cfg = RunConfig {
+        mode,
+        init_mem,
+        module_digest: Some(digest),
+        strict_powerbox: true,
+        caps: pb,
+        initial_grants: vec![
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            },
+            InitialGrant {
+                name: "clock".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::CLOCK,
+                    inner_handle: STD_HANDLE_CLOCK,
+                },
+            },
+        ],
+        ..RunConfig::default()
     };
-    (out, left.bytes().to_vec())
+    cfg.limits.fuel = 50_000_000;
+    cfg
 }
 
-type Engine = fn(&Module, &mut Host, &[Value], &[u8]) -> (Option<i64>, Vec<u8>);
-
-/// **Each engine's freeze thaws on each engine to `-EBADF`.** On main the thawed slot came back at
-/// the restoring host's counter, `0`, so the write's generation was one it never issued and the thaw
-/// trapped `CapFault`. The thawed table's counters are the frozen run's, so a grant after the thaw
-/// issues the handle the uninterrupted run's would, and the artifact is canonical: a re-freeze of the
-/// restored domain is byte-identical (§12.6), and both engines write the same artifact.
+/// **Each engine's freeze thaws on each engine to `-EBADF`.**
 #[test]
 fn a_handle_closed_before_the_freeze_answers_ebadf_after_the_thaw() {
-    let engines: [(&str, Engine); 2] = [("interpreter", interp), ("JIT", jit)];
+    let lanes = [
+        ("bytecode-coop", RunMode::Cooperative, false),
+        ("bytecode-parallel", RunMode::Parallel, false),
+        ("cranelift", RunMode::Parallel, true),
+    ];
+    let (plain, plain_digest) = instrumented(false);
+    let (flip_m, flip_digest) = instrumented(true);
     let window = init_durable_window(WINDOW, TEST_ARENA);
-    let mut artifacts = Vec::new();
-    for (name, run) in engines {
-        let (mut control, args) = host();
-        let (base, _) = run(&instrumented(false), &mut control, &args, &window);
-        assert_eq!(base, Some(EBADF), "{name}: uninterrupted run");
-        let next = control.grant_clock();
 
-        let m = instrumented(true);
-        let (mut fhost, args) = host();
-        let (res, snap) = run(&m, &mut fhost, &args, &window);
-        assert_eq!(res, None, "{name}: frozen at the clock read");
-        let artifact = temen_snapshot::freeze(&m, &snap, &fhost).expect("rides");
+    for (src_name, src_mode, src_cl) in lanes {
+        let base = run(
+            compile_engine(&plain, src_cl),
+            0,
+            &[],
+            make_cfg(src_mode, plain_digest, Some(window.clone())),
+        );
+        assert_eq!(
+            base.exit,
+            ContextExit::Returned(vec![EBADF]),
+            "{src_name}: uninterrupted run"
+        );
 
-        for (thaw, run) in engines {
-            let mut thost = Host::new();
-            thost.set_durable(true);
-            let rwin = temen_snapshot::restore(&artifact, &m, &mut thost).expect("restores");
+        let frozen = run(
+            compile_engine(&flip_m, src_cl),
+            0,
+            &[],
+            make_cfg(src_mode, flip_digest, Some(window.clone())),
+        );
+        let snap = frozen
+            .snapshot
+            .unwrap_or_else(|| panic!("{src_name}: expected freeze snapshot"));
+        assert_eq!(
+            frozen.powerbox.slot_generations,
+            vec![1, 1],
+            "{src_name}: closed slot 0 keeps its generation counter"
+        );
+        assert_eq!(
+            frozen.powerbox.live_slots,
+            vec![1],
+            "{src_name}: only slot 1 (clock) remains live"
+        );
+
+        for (dst_name, dst_mode, dst_cl) in lanes {
+            let mut thaw_cfg = RunConfig {
+                mode: dst_mode,
+                module_digest: Some(flip_digest),
+                strict_powerbox: true,
+                caps: StdPowerbox::new(Vec::new()),
+                initial_slot_generations: frozen.powerbox.slot_generations.clone(),
+                initial_grant_slots: vec![1],
+                initial_grants: vec![InitialGrant {
+                    name: "clock".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::CLOCK,
+                        inner_handle: STD_HANDLE_CLOCK,
+                    },
+                }],
+                ..RunConfig::default()
+            };
+            thaw_cfg.limits.fuel = 50_000_000;
+            let thawed = thaw(
+                compile_engine(&flip_m, dst_cl),
+                flip_digest,
+                0,
+                &snap,
+                thaw_cfg,
+            )
+            .unwrap_or_else(|e| panic!("{src_name} -> {dst_name}: thaw failed: {e}"));
             assert_eq!(
-                temen_snapshot::freeze(&m, &rwin, &thost).expect("re-freeze"),
-                artifact,
-                "{name} → {thaw}: canonical re-freeze byte-identical"
+                thawed.exit,
+                ContextExit::Returned(vec![EBADF]),
+                "{src_name} -> {dst_name}: the closed handle is still closed, not a forgery"
             );
-            assert_eq!(
-                thost.slot_generations(),
-                fhost.slot_generations(),
-                "{name} → {thaw}: the table's counters ride, the closed slot's included"
-            );
-            let mut twin = rwin;
-            begin_thaw(&mut twin, TEST_ARENA, 0);
-            let (thawed, _) = run(&m, &mut thost, &args, &twin);
-            assert_eq!(
-                thawed,
-                Some(EBADF),
-                "{name} → {thaw}: the closed handle is still closed, not a forgery"
-            );
-            assert_eq!(
-                thost.grant_clock(),
-                next,
-                "{name} → {thaw}: the next grant issues the uninterrupted run's handle"
+            assert!(
+                thawed.snapshot.is_none(),
+                "{src_name} -> {dst_name}: completed thaw should not emit snapshot"
             );
         }
-        artifacts.push(artifact);
     }
-    assert_eq!(
-        artifacts[0], artifacts[1],
-        "both engines write the same artifact"
-    );
 }

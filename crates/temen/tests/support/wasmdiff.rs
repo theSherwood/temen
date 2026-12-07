@@ -37,7 +37,7 @@ mod irgen;
 use irgen::{gen_args, values_equal};
 pub use irgen::{gen_module, has_float, Gen};
 
-use temen_interp::{run_capture_reserved_with_host, Host, Trap, Value};
+use temen_interp::{run_capture_reserved, Trap, Value};
 use temen_ir::{Module, ValType};
 use temen_verify::verify_module;
 use wasmi::{Caller, Config, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
@@ -243,8 +243,7 @@ pub fn run_differential_wasm(m: &Module, args: &[Value]) {
     // Oracle: tree-walk interpreter, fully-mapped window (`reserved_log2 = 0`), no caps granted (an
     // accepted module has no call.cap). Returns the result and the final window.
     let mut fuel = FUEL;
-    let mut host = Host::new();
-    let (interp, imem) = run_capture_reserved_with_host(m, 0, args, &mut fuel, &init, 0, &mut host);
+    let (interp, imem) = run_capture_reserved(m, 0, args, &mut fuel, &init, 0);
     for wasm in [&structured, &dispatched] {
         agree(
             m,

@@ -377,15 +377,18 @@ fn on_every_engine(src: &str, x: i64) -> [Ended; 3] {
             .map(wide)
             .map_err(|t| t.code()),
     );
-    let mut fuel = 1_000_000u64;
-    let byte = temen_run::bytecode_cap_run(
-        &m,
-        0,
-        &[Value::I64(x)],
-        &mut fuel,
-        &mut temen_interp::Host::new(),
-    )
-    .map(|r| r.map(wide).map_err(|t| t.code()));
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = 1_000_000;
+    let byte = Some(
+        match temen_runtime::run_module(&m, 0, &[x], cfg)
+            .expect("bytecode")
+            .exit
+        {
+            temen_kernel::ContextExit::Returned(vs) => Ok(vs),
+            temen_kernel::ContextExit::Trapped(t) => Err(t.code()),
+            other => panic!("bytecode: {other:?}"),
+        },
+    );
     // The JIT's `setjmp` is unix-only (`setjmp_rt`); elsewhere it declines every module with one, so
     // a routed run folds to the interpreters, whose answer the row already holds.
     let jit = if jit_has_setjmp(&m) {
@@ -827,15 +830,16 @@ block 0 () {
         run(&m, 0, &[Value::I64(3)], &mut fuel),
         Ok(vec![Value::I64(3)])
     );
-    let mut fuel = 1_000_000u64;
-    let byte = temen_run::bytecode_cap_run(
-        &m,
-        0,
-        &[Value::I64(3)],
-        &mut fuel,
-        &mut temen_interp::Host::new(),
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = 1_000_000;
+    let byte = temen_runtime::run_module(&m, 0, &[3], cfg)
+        .expect("bytecode")
+        .exit;
+    assert_eq!(
+        byte,
+        temen_kernel::ContextExit::Returned(vec![3]),
+        "bytecode"
     );
-    assert_eq!(byte, Some(Ok(vec![Value::I64(3)])), "bytecode");
     assert!(
         matches!(
             compile_and_run(&m, 0, &[3]),

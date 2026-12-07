@@ -24,15 +24,15 @@
 //! Gated `#![cfg(unix)]` (needs the chibicc toolchain).
 #![cfg(unix)]
 
-use temen_interp::put_results;
-
 use std::process::Command;
+use std::sync::Arc;
 
-use temen_interp::{
-    run_capture_reserved_with_host, GuestMem, Host, HostProcGrant, ProcHandler, StreamRole, Trap,
+use temen_ir::{cap_id, handles, Resolved, ResolvedCap};
+use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as run_runtime, CapHandler, CapRouter, GrantKind,
+    InitialGrant, RunConfig, RunMode, StdPowerbox, STD_HANDLE_STDOUT,
 };
-use temen_ir::{Resolved, ResolvedCap};
-use temen_jit::JitOutcome;
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
@@ -152,35 +152,48 @@ int main(int argc, char **argv){
 }
 "#;
 
-/// The embedder's PATH → `Module` map + stdout handle, as one host fn (op 0 = stdout handle, op 1 =
-/// look a command name up). Returns handle values valid in the shell's own cap table.
-fn exec_host(out_h: i32, echo_h: i32) -> temen_interp::HostProc {
-    Box::new(
-        move |op: u32,
-              args: &[i64],
-              out: &mut [i64],
-              mem: Option<&mut dyn GuestMem>,
-              _minter: Option<&mut dyn temen_interp::RegionMinter>| match op {
-            0 => put_results(out, &[out_h as i64]),
-            1 => {
-                let mem = mem.ok_or(Trap::Malformed)?;
-                let ptr = *args.first().ok_or(Trap::Malformed)? as u64;
-                let len = (*args.get(1).ok_or(Trap::Malformed)?).max(0) as u64;
-                let name = mem.read_bytes(ptr, len).ok_or(Trap::Malformed)?;
-                put_results(out, &[if name == b"echo" { echo_h as i64 } else { -1 }])
-            }
-            _ => Err(Trap::CapFault),
-        },
-    )
+/// The embedder's PATH → `Module` map + stdout handle, as one `CapHandler` (op 0 = stdout handle,
+/// op 1 = look a command name up).
+struct ExecHost {
+    out_h: i32,
+    echo_h: i32,
 }
 
-/// Link the shell's import names to their interfaces — link-time symbol resolution (the phase-4
-/// linker-only `resolve_imports_with`; IMPORTS.md §2.5): `exec_stdout`/`exec_lookup` are the embedder
-/// host fn's ops (0 / 1); `stream_write` is `Stream.write` (the spawn helper's Instantiator calls are
-/// frontend builtins, already static `call.cap`s). No handle is baked at link: each lowered `call.cap`
-/// dispatches on the guest's own handle operand, discovered at run time via
-/// `__vm_cap_count`/`__vm_cap_at` reflection (§3c protection at the boundary, IMPORTS.md §2.3 dynamic
-/// mode).
+impl CapHandler for ExecHost {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        match op {
+            0 => CapOutcome::Ready(vec![i64::from(self.out_h)]),
+            1 => {
+                let Some(m) = mem else {
+                    return CapOutcome::Trap(Trap::Malformed);
+                };
+                let ptr = args.first().copied().unwrap_or(0) as u64;
+                let len = args.get(1).copied().unwrap_or(0).max(0) as usize;
+                let mut name = vec![0u8; len];
+                if len > 0 && m.read_bytes(ptr, &mut name).is_err() {
+                    return CapOutcome::Trap(Trap::Malformed);
+                }
+                CapOutcome::Ready(vec![if name == b"echo" {
+                    i64::from(self.echo_h)
+                } else {
+                    -1
+                }])
+            }
+            _ => CapOutcome::Trap(Trap::CapFault),
+        }
+    }
+}
+
+/// Link the shell's import names to their interfaces.
 fn link_shim(name: &str) -> Option<Resolved> {
     let cap = match name {
         "stream_write" => ResolvedCap { type_id: 0, op: 1 },
@@ -208,103 +221,115 @@ fn run(
     shell: &temen_ir::Module,
     cmd: &temen_ir::Module,
     argv: &[&str],
-    jit: bool,
+    mode: RunMode,
+    cranelift: bool,
 ) -> (i64, Vec<u8>) {
-    let win = 1usize << shell.memory.expect("shell window").size_log2;
-    let mut host = Host::new();
-    let _sink = host.shared_stdout(); // route the stdout Stream + re-granted child streams to one sink
-    let out_h = host.grant_stream(StreamRole::Out);
-    let _inst_h = host.grant_instantiator();
-    // The `Budget` each child's detached window spends (`vm_spawn` finds it by reflection).
-    let _budget_h = host.grant_budget(-1, 1 << 20, -1);
-    let echo_h = host.grant_module(cmd);
-    let _exec_h = host.grant_host_proc(HostProcGrant::new(
-        ProcHandler::Sync(exec_host(out_h, echo_h)),
-        temen_interp::CapState::Stateless,
-    ));
-    // Link the shell's imports to their interfaces; the guest discovers the handles by reflection.
     let m = temen_ir::resolve_imports_with(shell, link_shim).expect("resolve");
     verify_module(&m).expect("verify shell");
-    // Seed the shell's own args buffer where its guard-shifted `_start` reads it (#1059/#1094:
-    // `module_args_base` = guard + POWERBOX_ARGS_BASE, the unconditional guarded layout).
-    let mut init = vec![0u8; win];
-    let blob = args_blob(argv);
-    let args_base = temen_ir::module_args_base() as usize;
-    init[args_base..args_base + blob.len()].copy_from_slice(&blob);
 
-    if jit {
-        let (jo, _) = temen_run::jit_cap_run(
-            &m,
-            0,
-            &[],
-            &temen_interp::MemLayout::image(init),
-            0,
-            0,
-            &mut host,
-            None,
+    let (eng, cmd_eng) = if cranelift {
+        (
+            compile_cranelift(&m).expect("compile shell cranelift"),
+            compile_cranelift(cmd).expect("compile cmd cranelift"),
         )
-        .expect("jit");
-        let code = match jo {
-            JitOutcome::Returned(ref s) => s.first().copied().unwrap_or(0),
-            JitOutcome::Exited(c) => c as i64,
-            ref o => panic!("jit ended abnormally: {o:?}"),
-        };
-        (code, host.stdout_bytes())
     } else {
-        let mut fuel = 200_000_000u64;
-        let res = run_capture_reserved_with_host(&m, 0, &[], &mut fuel, &init, 0, &mut host);
-        let code = match res.0 {
-            Ok(ref v) => match v.first() {
-                Some(temen_interp::Value::I32(x)) => *x as i64,
-                Some(temen_interp::Value::I64(x)) => *x,
-                _ => 0,
+        (
+            compile_bytecode(&m).expect("compile shell bytecode"),
+            compile_bytecode(cmd).expect("compile cmd bytecode"),
+        )
+    };
+
+    let out_h = handles::pack(0, 1);
+    let echo_h = handles::pack(3, 1);
+    let std_pb = StdPowerbox::new(Vec::new());
+    let exec_cap: Arc<dyn CapHandler> = Arc::new(ExecHost { out_h, echo_h });
+    let mut router = CapRouter::new();
+    router.route_type(cap_id::HOST_PROC, exec_cap);
+    router.with_fallback(std_pb.clone());
+
+    let cfg = RunConfig {
+        mode,
+        limits: Limits {
+            fuel: 200_000_000,
+            ..Limits::default()
+        },
+        args_blob: Some(args_blob(argv)),
+        caps: Arc::new(router),
+        initial_grants: vec![
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
             },
-            Err(Trap::Exit(c)) => c as i64,
-            Err(e) => panic!("interp trapped: {e:?}"),
-        };
-        (code, host.stdout_bytes())
-    }
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    ..Limits::default()
+                }),
+            },
+            InitialGrant {
+                name: "echo".into(),
+                kind: GrantKind::Module(cmd_eng),
+            },
+            InitialGrant {
+                name: "exec".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::HOST_PROC,
+                    inner_handle: 0,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    };
+
+    let out = run_runtime(eng, 0, &[], cfg).exit;
+    let code = match out {
+        ContextExit::Returned(ref s) => s.first().copied().unwrap_or(0),
+        ContextExit::Exited(c) => i64::from(c),
+        other => panic!("ended abnormally: {other:?}"),
+    };
+    (code, std_pb.stdout())
 }
 
-/// The compiled shell execs the compiled `echo` command with inherited stdout, identically on both
-/// backends: the command's argv reaches its stdout (the shell's sink) and its `argc` is the shell's
-/// exit status. This is the record spawn (op 17) driven end to end by the frontend.
+fn lanes() -> Vec<(&'static str, RunMode, bool)> {
+    let mut v = vec![
+        ("CoopBytecode", RunMode::Cooperative, false),
+        ("ParallelBytecode", RunMode::Parallel, false),
+    ];
+    if temen_jit::fiber_supported() {
+        v.push(("Cranelift", RunMode::Parallel, true));
+    }
+    v
+}
+
 #[test]
 fn compiled_shell_execs_command_via_vm_spawn() {
-    // Parse the shell raw — its imports (`exec_*`/`stream_write`) are resolved per-run by
-    // `resolver` against that run's handles, so the names must survive parsing.
     let shell = parse_module_raw(&c_to_ir(&format!("{SPAWN_C}\n{SHELL_MAIN}"), false))
         .expect("parse shell");
-    // Phase 3: keep the manifest — the spawn binds the child's slots by name.
     let cmd = parse_module_raw(&c_to_ir(CMD, true)).expect("parse cmd");
     verify_module(&cmd).expect("verify cmd");
 
     for argv in [&["sh", "echo", "hi"][..], &["sh", "echo", "a", "bb"][..]] {
-        let (ic, iout) = run(&shell, &cmd, argv, false);
-        let (jc, jout) = run(&shell, &cmd, argv, true);
-        // The command echoes its argv (`argv[1..]` of the shell) and returns that count.
         let cmd_argv = &argv[1..];
         let expect: Vec<u8> = cmd_argv
             .iter()
             .flat_map(|a| [a.as_bytes(), b"\n"].concat())
             .collect();
-        assert_eq!(
-            iout, expect,
-            "interp: command echoed its argv to the shell's sink"
-        );
-        assert_eq!(
-            ic,
-            cmd_argv.len() as i64,
-            "interp: shell status = command argc"
-        );
-        assert_eq!(jout, iout, "jit: exec output must match interp");
-        assert_eq!(jc, ic, "jit: exec status must match interp");
+        for (name, mode, cranelift) in lanes() {
+            let (code, out) = run(&shell, &cmd, argv, mode, cranelift);
+            assert_eq!(out, expect, "{name}: command echoed its argv");
+            assert_eq!(code, cmd_argv.len() as i64, "{name}: status = argc");
+        }
     }
 }
 
-/// Two children of one parent, two powerboxes: the child handed `stdout` resolves it and prints; its
-/// twin, spawned from the same module with an empty grant list, cannot. Attenuation is the grant
-/// list — nothing else distinguishes the two spawns. Identically on both backends.
 #[test]
 fn siblings_get_the_powerboxes_their_grant_lists_say() {
     let parent = parse_module_raw(&c_to_ir(&format!("{SPAWN_C}\n{TWO_CHILDREN}"), false))
@@ -312,10 +337,9 @@ fn siblings_get_the_powerboxes_their_grant_lists_say() {
     let probe = parse_module_raw(&c_to_ir(PROBE, true)).expect("parse probe");
     verify_module(&probe).expect("verify probe");
 
-    let (ic, iout) = run(&parent, &probe, &["p"], false);
-    assert_eq!(iout, b"granted\n", "interp: only the granted child printed");
-    assert_eq!(ic, 10, "interp: A (granted) = 1, B (not granted) = 0");
-    let (jc, jout) = run(&parent, &probe, &["p"], true);
-    assert_eq!(jout, iout, "jit: output must match interp");
-    assert_eq!(jc, ic, "jit: status must match interp");
+    for (name, mode, cranelift) in lanes() {
+        let (code, out) = run(&parent, &probe, &["p"], mode, cranelift);
+        assert_eq!(out, b"granted\n", "{name}: only the granted child printed");
+        assert_eq!(code, 10, "{name}: A (granted) = 1, B (not granted) = 0");
+    }
 }

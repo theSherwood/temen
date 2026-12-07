@@ -385,6 +385,7 @@ pub(crate) enum PendingLiveCall {
 pub(crate) struct ActiveServeReq {
     pub reply_waitable: WaitableId,
     pub reply_slot: Arc<SvcReplySlot>,
+    pub caller_domain: Option<DomainId>,
     pub replied: bool,
 }
 
@@ -392,12 +393,21 @@ pub(crate) struct ActiveServeReq {
 #[derive(Clone)]
 pub(crate) enum ServeTwin {
     /// Pre-registered by `clone_caller` before the waking caller completes cloning.
-    Pending,
+    Pending { parent: Option<DomainId> },
     /// Cloned twin domain running (or finished, awaiting reap).
     Live {
+        parent: Option<DomainId>,
         world: Arc<DomainWorld>,
         join_waitable: WaitableId,
     },
+}
+
+impl ServeTwin {
+    pub(crate) fn parent(&self) -> Option<DomainId> {
+        match self {
+            ServeTwin::Pending { parent } | ServeTwin::Live { parent, .. } => *parent,
+        }
+    }
 }
 
 /// Paused animated-offer invocation handed back on mid-run park (`OfferParked`, Bytecode).
@@ -1596,6 +1606,13 @@ impl Powerbox {
             let (_, entry) = self.caps.get_live(h)?;
             if let Some(remap) = entry_covers_ops(entry, &req_ops) {
                 return Some((h, remap));
+            }
+            if matches!(im.shape, temen_ir::ImportShape::Func(_))
+                && req_ops.len() == 1
+                && entry_offer_ops(entry)
+                    .is_some_and(|ops| ops.len() == 1 && ops[0].1 == req_ops[0].1)
+            {
+                return Some((h, vec![0]));
             }
             if req_ops.len() == 1
                 && matches!(
@@ -2937,11 +2954,11 @@ fn dispatch_self(
                         None
                     } else {
                         r.replied = true;
-                        Some((r.reply_waitable, Arc::clone(&r.reply_slot)))
+                        Some((r.reply_waitable, Arc::clone(&r.reply_slot), r.caller_domain))
                     }
                 })
             };
-            let Some((reply_waitable, reply_slot)) = req_info else {
+            let Some((reply_waitable, reply_slot, caller_domain)) = req_info else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             };
             let twin_domain = world.runtime.alloc_domain_id();
@@ -2950,7 +2967,12 @@ fn dispatch_self(
                 .serve_twins
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(pid, ServeTwin::Pending);
+                .insert(
+                    pid,
+                    ServeTwin::Pending {
+                        parent: caller_domain,
+                    },
+                );
             let dummy_req = SvcRequest {
                 call_id,
                 export_idx: 0,
@@ -2959,6 +2981,7 @@ fn dispatch_self(
                 reply_waitable,
                 reply: reply_slot,
                 page_sink_id: None,
+                caller_domain,
             };
             world.serve.complete(
                 &world.waits,
@@ -2977,21 +3000,34 @@ fn dispatch_self(
             let ContextKind::ServeHandler(call_id) = kind else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             };
+            let caller_domain = world
+                .active_serve_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&call_id)
+                .and_then(|r| r.caller_domain);
             let pid = args.first().copied().unwrap_or(-1);
             let nohang = (args.get(1).copied().unwrap_or(0) & 1) != 0;
             let mut twins = world.serve_twins.lock().unwrap_or_else(|e| e.into_inner());
             let target_pid = if pid == -1 {
-                // Any child: prefer an already-exited twin, else any live/pending twin.
+                // Any child of this caller: prefer an already-exited twin, else any live/pending twin.
                 if let Some((&p, _)) = twins.iter().find(|(_, st)| {
-                    matches!(st, ServeTwin::Live { world, .. } if world.domain.terminal_exit().is_some())
+                    st.parent() == caller_domain
+                        && matches!(st, ServeTwin::Live { world, .. } if world.domain.terminal_exit().is_some())
                 }) {
                     Some(p)
                 } else {
-                    twins.keys().next().copied()
+                    twins
+                        .iter()
+                        .find(|(_, st)| st.parent() == caller_domain)
+                        .map(|(&p, _)| p)
                 }
             } else if pid > 0 {
                 let p = pid as i32;
-                twins.contains_key(&p).then_some(p)
+                twins
+                    .get(&p)
+                    .is_some_and(|st| st.parent() == caller_domain)
+                    .then_some(p)
             } else {
                 None
             };
@@ -3000,10 +3036,11 @@ fn dispatch_self(
             };
             match twins.get(&p).cloned() {
                 None => CapOutcome::Ready(vec![errno::ECHILD]),
-                Some(ServeTwin::Pending) => CapOutcome::Ready(vec![errno::EAGAIN]),
+                Some(ServeTwin::Pending { .. }) => CapOutcome::Ready(vec![errno::EAGAIN]),
                 Some(ServeTwin::Live {
                     world: twin_world,
                     join_waitable,
+                    ..
                 }) => {
                     if let Some(exit) = twin_world.domain.terminal_exit() {
                         twins.remove(&p);
@@ -3024,11 +3061,15 @@ fn dispatch_self(
                                     None
                                 } else {
                                     r.replied = true;
-                                    Some((r.reply_waitable, Arc::clone(&r.reply_slot)))
+                                    Some((
+                                        r.reply_waitable,
+                                        Arc::clone(&r.reply_slot),
+                                        r.caller_domain,
+                                    ))
                                 }
                             })
                         };
-                        let Some((reply_waitable, reply_slot)) = req_info else {
+                        let Some((reply_waitable, reply_slot, caller_domain)) = req_info else {
                             return CapOutcome::Ready(vec![errno::EINVAL]);
                         };
                         let dummy_req = SvcRequest {
@@ -3039,6 +3080,7 @@ fn dispatch_self(
                             reply_waitable,
                             reply: reply_slot,
                             page_sink_id: None,
+                            caller_domain,
                         };
                         world.serve.complete(
                             &world.waits,
@@ -3340,6 +3382,7 @@ pub(crate) fn start_serve_request(
             ActiveServeReq {
                 reply_waitable: req.reply_waitable,
                 reply_slot: Arc::clone(&req.reply),
+                caller_domain: req.caller_domain,
                 replied: false,
             },
         );
@@ -6082,8 +6125,9 @@ fn invoke_live_offer(
                 }
             }
             let reply_w = caller_world.runtime.alloc_waitable();
-            match live.target.serve.enqueue(
+            match live.target.serve.enqueue_from_domain(
                 &caller_world.waits,
+                caller_world.domain.id,
                 live.export_idx,
                 mapped_op,
                 call_args,

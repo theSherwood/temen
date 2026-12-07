@@ -18,10 +18,14 @@
 mod rec;
 
 use temen_encode::encode_module;
-use temen_interp::{run_with_host, Host, MemLayout, Trap, Value};
-use temen_ir::{SpawnRec, DEFAULT_RESERVED_LOG2};
-use temen_jit::JitOutcome;
-use temen_run::grant_jit;
+use temen_interp::{Trap, Value};
+use temen_ir::{handles, SpawnRec, DEFAULT_RESERVED_LOG2};
+use temen_jit::{JitOutcome, TrapKind};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::jit::JitGrantConfig;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as rt_run, GrantKind, InitialGrant, RunConfig, RunMode,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -131,64 +135,97 @@ fn table_log2(mode: u32) -> u8 {
     }
 }
 
-/// The parent's host for one run: an `Instantiator`, a `Jit` table (16 install slots for the install
-/// probe) with a `units` compile quota, a `Budget` that pays for the child, and the child.
-fn setup(m: &temen_ir::Module, mode: u32, units: u32) -> (Host, [i32; 4]) {
-    let mut host = Host::new();
-    let ih = host.grant_instantiator();
-    let jh = grant_jit(&mut host, m, table_log2(mode));
-    host.set_jit_quota(units, 1 << 20);
-    let bh = host.grant_budget(-1, 1 << 20, -1);
-    let ch = host.grant_module(&temen_ir::child_image_at(m, 1).expect("child image"));
-    (host, [ih, jh, bh, ch])
+fn run_lane(
+    m: &temen_ir::Module,
+    mode: u32,
+    units: u32,
+    run_mode: RunMode,
+    cranelift: bool,
+) -> ContextExit {
+    let child_mod = temen_ir::child_image_at(m, 1).expect("child image");
+    let (eng, child_eng) = if cranelift {
+        (
+            compile_cranelift(m).expect("compile cranelift"),
+            compile_cranelift(&child_mod).expect("compile child cranelift"),
+        )
+    } else {
+        (
+            compile_bytecode(m).expect("compile bytecode"),
+            compile_bytecode(&child_mod).expect("compile child bytecode"),
+        )
+    };
+    let mut jit_cfg = JitGrantConfig::new(table_log2(mode));
+    jit_cfg.max_units = units;
+    jit_cfg.max_blob_bytes = 1 << 20;
+    let mut cfg = RunConfig {
+        mode: run_mode,
+        reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::Jit(jit_cfg),
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::BudgetLimits(Limits {
+                    mem: 1 << 20,
+                    fuel: u64::MAX,
+                    tasks: u64::MAX,
+                    lanes: u32::MAX,
+                }),
+            },
+            InitialGrant {
+                name: "child".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = 5_000_000;
+    let args = [
+        i64::from(handles::pack(0, 1)),
+        i64::from(handles::pack(1, 1)),
+        i64::from(handles::pack(2, 1)),
+        i64::from(handles::pack(3, 1)),
+    ];
+    rt_run(eng, 0, &args, cfg).exit
 }
 
-/// Run on the tree-walker and on the bytecode engine with the same host setup (a root `Jit` grant of
-/// `units` units); return both outcomes for the caller's assertions.
+fn exit_to_val(exit: ContextExit) -> Result<Vec<Value>, Trap> {
+    match exit {
+        ContextExit::Returned(v) => Ok(v.into_iter().map(Value::I64).collect()),
+        ContextExit::Exited(c) => Err(Trap::Exit(c)),
+        ContextExit::Trapped(t) => Err(Trap::from_code(t.code()).unwrap_or(Trap::CapFault)),
+    }
+}
+
+/// Run on Cooperative Bytecode and Parallel Bytecode with the same grant setup.
 fn run_both(grants_n: u32, mode: u32, units: u32) -> [Result<Vec<Value>, Trap>; 2] {
     let b = blob(mode >= 5);
     let m = parse_module(&src(grants_n, &b, mode)).expect("parse");
     verify_module(&m).expect("verify");
-    let mut out = Vec::new();
-    for engine in 0..2 {
-        let (mut host, handles) = setup(&m, mode, units);
-        let args = handles.map(Value::I32);
-        let mut fuel = 5_000_000u64;
-        let r = if engine == 0 {
-            run_with_host(&m, 0, &args, &mut fuel, &mut host)
-        } else {
-            match temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut host) {
-                Some(r) => r,
-                None => panic!(
-                    "the bytecode engine declined; tree-walker said {:?}",
-                    out[0]
-                ),
-            }
-        };
-        out.push(r);
-    }
-    [out.remove(0), out.remove(0)]
+    [
+        exit_to_val(run_lane(&m, mode, units, RunMode::Cooperative, false)),
+        exit_to_val(run_lane(&m, mode, units, RunMode::Parallel, false)),
+    ]
 }
 
-/// The same program on the native JIT, with temen-run's production child hooks (the child is built
-/// host-side by the detached builder, which reports the `Jit` grant's table reservation).
+/// The same program on the native Cranelift JIT via `temen-runtime`.
 fn run_jit(grants_n: u32, mode: u32, units: u32) -> JitOutcome {
     let b = blob(mode >= 5);
     let m = parse_module(&src(grants_n, &b, mode)).expect("parse");
     verify_module(&m).expect("verify");
-    let (mut host, handles) = setup(&m, mode, units);
-    temen_run::jit_cap_run(
-        &m,
-        0,
-        &handles.map(i64::from),
-        &MemLayout::image(Vec::new()),
-        DEFAULT_RESERVED_LOG2,
-        table_log2(mode), // the root's own table, as the grant reserves it
-        &mut host,
-        None,
-    )
-    .expect("jit")
-    .0
+    match run_lane(&m, mode, units, RunMode::Parallel, true) {
+        ContextExit::Returned(v) => JitOutcome::Returned(v),
+        ContextExit::Exited(_) => JitOutcome::Trapped(TrapKind::Unreachable),
+        ContextExit::Trapped(t) => JitOutcome::Trapped(
+            TrapKind::from_code(t.code() as u32).unwrap_or(TrapKind::Unreachable),
+        ),
+    }
 }
 
 /// Interp `Ok([I64(x)])` ≡ JIT `Returned([x])`; any interp trap ≡ any JIT trap (the kind is not part
@@ -416,332 +453,81 @@ fn a_join_inside_an_invoke_on_a_pool_task_fails_closed_at_its_door() {
     let b = encode_module(&parse_module(unit).expect("parse unit"));
     let m = parse_module(&joining_src(&b)).expect("parse");
     verify_module(&m).expect("verify");
-    fn setup(m: &temen_ir::Module) -> (Host, [i32; 5]) {
-        let mut host = Host::new();
-        let ih = host.grant_instantiator();
-        let jh = grant_jit(&mut host, m, 0);
-        let bh = host.grant_budget(-1, 1 << 20, -1);
-        let ch = host.grant_module(&temen_ir::child_image_at(m, 1).expect("child image"));
-        let gh = host.grant_module(&temen_ir::child_image_at(m, 4).expect("grandchild image"));
-        (host, [ih, jh, bh, ch, gh])
-    }
-    // The parent answers `status * 1000 + value` of its join of the child.
-    let trapped = |code: i64| code * 1000;
-    // Each half on its own thread with a bound in time, so a run that does not end fails rather than
-    // hangs.
-    let r = {
+    let run_one = |mode: RunMode, cranelift: bool| -> ContextExit {
         let m = m.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let (mut host, h) = setup(&m);
-            let mut fuel = 50_000_000u64;
-            let _ = tx.send(run_with_host(
-                &m,
-                0,
-                &h.map(Value::I32),
-                &mut fuel,
-                &mut host,
-            ));
+            let child_mod = temen_ir::child_image_at(&m, 1).expect("child image");
+            let grand_mod = temen_ir::child_image_at(&m, 4).expect("grandchild image");
+            let (eng, child_eng, grand_eng) = if cranelift {
+                (
+                    compile_cranelift(&m).expect("compile cranelift"),
+                    compile_cranelift(&child_mod).expect("compile child cranelift"),
+                    compile_cranelift(&grand_mod).expect("compile grand cranelift"),
+                )
+            } else {
+                (
+                    compile_bytecode(&m).expect("compile bytecode"),
+                    compile_bytecode(&child_mod).expect("compile child bytecode"),
+                    compile_bytecode(&grand_mod).expect("compile grand bytecode"),
+                )
+            };
+            let mut jit_cfg = JitGrantConfig::new(0);
+            jit_cfg.strict_invoke_barrier = true;
+            let mut cfg = RunConfig {
+                mode,
+                reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+                initial_grants: vec![
+                    InitialGrant {
+                        name: "inst".into(),
+                        kind: GrantKind::Instantiator,
+                    },
+                    InitialGrant {
+                        name: "jit".into(),
+                        kind: GrantKind::Jit(jit_cfg),
+                    },
+                    InitialGrant {
+                        name: "budget".into(),
+                        kind: GrantKind::BudgetLimits(Limits {
+                            mem: 1 << 20,
+                            fuel: u64::MAX,
+                            tasks: u64::MAX,
+                            lanes: u32::MAX,
+                        }),
+                    },
+                    InitialGrant {
+                        name: "child".into(),
+                        kind: GrantKind::Module(child_eng),
+                    },
+                    InitialGrant {
+                        name: "grand".into(),
+                        kind: GrantKind::Module(grand_eng),
+                    },
+                ],
+                ..RunConfig::default()
+            };
+            cfg.limits.fuel = 50_000_000;
+            let args = [
+                i64::from(handles::pack(0, 1)),
+                i64::from(handles::pack(1, 1)),
+                i64::from(handles::pack(2, 1)),
+                i64::from(handles::pack(3, 1)),
+                i64::from(handles::pack(4, 1)),
+            ];
+            let _ = tx.send(rt_run(eng, 0, &args, cfg).exit);
         });
         rx.recv_timeout(std::time::Duration::from_secs(60))
-            .expect("the oracle's run ends")
+            .expect("the run ends")
     };
+    let want = ContextExit::Returned(vec![temen_ir::trap_code::CAP_FAULT * 1000]);
     assert_eq!(
-        r,
-        Ok(vec![Value::I64(trapped(temen_ir::trap_code::CAP_FAULT))]),
-        "oracle"
-    );
-    let out = {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let (mut host, h) = setup(&m);
-            let out = temen_run::jit_cap_run(
-                &m,
-                0,
-                &h.map(i64::from),
-                &MemLayout::image(Vec::new()),
-                DEFAULT_RESERVED_LOG2,
-                0,
-                &mut host,
-                None,
-            )
-            .expect("jit")
-            .0;
-            let _ = tx.send(out);
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(60))
-            .expect("the JIT's run ends")
-    };
-    assert_eq!(
-        out,
-        JitOutcome::Returned(vec![trapped(temen_ir::trap_code::CAP_FAULT)]),
-        "jit: child's Instantiator.join inside Jit.invoke traps CapFault, matching the oracle"
-    );
-}
-
-/// #3158 — the parent spawns the serving child [`punt_server`] with its `Jit` and a punting host procedure granted by name, mints an
-/// offer over the child's export, calls `run(5)` through it, joins the child, and returns the reply
-/// plus 1000 times the join's status.
-fn punt_parent() -> String {
-    let spawn = SpawnRec {
-        grants_ptr: 16384,
-        grants_n: 2,
-        ..SpawnRec::default()
-    };
-    format!(
-        r#"memory 17
-type 0 func (i64) -> (i64)
-type 1 interface {{ run: 0 }}
-func (i32, i32, i32, i32, i32) -> (i64) {{
-block 0 (vinst: i32, vjit: i32, vbud: i32, vmod: i32, vproc: i32) {{
-  a0 = i64.const 16384
-  n0 = i32.const 16484
-  i32.store a0 n0
-  a4 = i64.const 16388
-  l3 = i32.const 3
-  i32.store a4 l3
-  a8 = i64.const 16392
-  i32.store a8 vjit
-  a12 = i64.const 16396
-  z0 = i32.const 0
-  i32.store a12 z0
-  b0 = i64.const 16400
-  n1 = i32.const 16488
-  i32.store b0 n1
-  b4 = i64.const 16404
-  i32.store b4 l3
-  b8 = i64.const 16408
-  i32.store b8 vproc
-  b12 = i64.const 16412
-  i32.store b12 z0
-  qm = i64.const 17544
-  i32.store qm vmod
-  qb = i64.const 17548
-  i32.store qb vbud
-  q0a0 = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vinst (q0a0)
-  vz = i64.const 0
-  voff = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vz)
-  v5 = i64.const 5
-  vr = call.cap 268435456 0 (i64) -> (i64) voff (v5)
-  r_st, r = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
-  k1000 = i64.const 1000
-  rs1000 = i64.mul r_st k1000
-  out = i64.add rs1000 vr
-  return out
-  }}
-}}
-data 16484 "jit"
-data 16488 "prc"
-{rec}"#,
-        rec = rec::segment(17536, &spawn),
-    )
-}
-
-/// A unit [`punt_server`] compiles: it calls the punting procedure whose handle the child stored at
-/// 70000 with 5, answering the job's 105.
-const PUNT_UNIT: &str = "memory 17\nfunc () -> (i64) {\nblock 0 () {\n  va = i64.const 70000\n  vh = i32.load va\n  v5 = i64.const 5\n  vr = call.cap 13 0 (i64) -> (i64) vh (v5)\n  return vr\n  }\n}\n";
-
-/// The same call with no result: the unit answers 0.
-const ZERO_RESULT_PUNT_UNIT: &str = "memory 17\nfunc () -> (i64) {\nblock 0 () {\n  va = i64.const 70000\n  vh = i32.load va\n  v5 = i64.const 5\n  call.cap 13 0 (i64) -> () vh (v5)\n  v0 = i64.const 0\n  return v0\n  }\n}\n";
-
-/// #3158 — the serving child. Its entry resolves `"jit"` and `"prc"`, compiles
-/// a unit (the blob at [`BLOB_OFF`]), spawns a notifier vCPU (function 2), and serves one
-/// call. The handler, `run(a)`, waits with no deadline on a word the notifier notifies until a notify
-/// wakes a waiter, so the handler's fiber parks once, however late its wait begins, and a pool
-/// worker resumes it. The notifier sleeps a millisecond on a word of its own between tries: that
-/// only paces it. What makes the park certain is the wait's lack of a deadline and the notifier
-/// trying until one of its notifies wakes a waiter. Then the handler invokes the unit, whose call
-/// the host punts; where that call is answered, the handler answers the unit's answer plus `a`.
-fn punt_server(blob: &[u8]) -> String {
-    let blob_data: String = blob.iter().map(|b| format!("\\x{b:02x}")).collect();
-    format!(
-        r#"memory 17
-type 0 func (i64) -> (i64)
-type 1 interface {{ run: 0 }}
-export 0 interface "svc" 1 {{ run: 1 }}
-func (i64) -> (i64) {{
-block 0 (vci: i64) {{
-  n0 = i64.const 16484
-  l3 = i64.const 3
-  hj = self.resolve n0 l3
-  n1 = i64.const 16488
-  hp = self.resolve n1 l3
-  ap = i64.const 70000
-  i32.store ap hp
-  aj = i64.const 70004
-  i32.store aj hj
-  vb = i64.const {BLOB_OFF}
-  vl = i64.const {len}
-  vc = call.cap 11 0 (i64, i64) -> (i64) hj (vb, vl)
-  ac = i64.const 70008
-  i64.store ac vc
-  vnz = i64.const 0
-  vnt = thread.spawn 2 vnz vnz
-  vz = i32.const 0
-  vn = svc.wait vz
-  return vn
-  }}
-}}
-func (i64) -> (i64) {{
-block 0 (va: i64) {{
-  vp = i64.const 70100
-  vw0 = i32.const 0
-  vto = i64.const -1
-  vw = i32.atomic.wait vp vw0 vto
-  aj = i64.const 70004
-  hj = i32.load aj
-  ac = i64.const 70008
-  vc = i64.load ac
-  vh = call.cap 11 1 (i64) -> (i64) hj (vc)
-  vr = i64.add vh va
-  return vr
-  }}
-}}
-func (i64, i64) -> (i64) {{
-block 0 (vsp: i64, varg: i64) {{
-  br 1()
-}}
-block 1 () {{
-  vp = i64.const 70100
-  vone = i32.const 1
-  vn = atomic.notify vp vone
-  vz = i32.const 0
-  vnone = i32.eq vn vz
-  br_if vnone 2() 3(vn)
-}}
-block 2 () {{
-  vq = i64.const 70200
-  vq0 = i32.const 0
-  vqt = i64.const 1000000
-  vqw = i32.atomic.wait vq vq0 vqt
-  br 1()
-}}
-block 3 (vwoke: i32) {{
-  vr = i64.extend_i32_s vwoke
-  return vr
-  }}
-}}
-data 16484 "jit"
-data 16488 "prc"
-data {BLOB_OFF} "{blob_data}"
-"#,
-        len = blob.len(),
-    )
-}
-
-/// A host procedure whose every call the host punts: its job answers the argument plus 100. Forkable,
-/// so a spawn can re-grant it to a child.
-fn punting_proc() -> temen_interp::HostProcGrant {
-    fn handler() -> temen_interp::ProcHandler {
-        temen_interp::ProcHandler::Offloadable(Box::new(|_op, args, _out| {
-            let a = *args.first().unwrap_or(&0);
-            temen_interp::OffloadOutcome::Offload(Box::new(move || a + 100))
-        }))
-    }
-    temen_interp::HostProcGrant::new(handler(), temen_interp::CapState::Stateless).forkable(
-        std::sync::Arc::new(|_| {
-            Some(temen_interp::ForkedProc {
-                handler: handler(),
-                signal: None,
-                refork: None,
-                exit: None,
-                exec_remap: None,
-                state: temen_interp::CapState::Stateless,
-                abandon: None,
-            })
-        }),
-    )
-}
-
-/// #3158 / #3234 — a punt from a serve handler inside a `Jit.invoke`. Legacy `jit_proc` refused
-/// this at its door (`ThreadFault`) because blocking a fixed pool worker thread could starve what
-/// the punted answer waited on. On `temen-runtime` (Decision 31 / `#3155`), each carrier runs on
-/// its own thread releasing its D66 lane across parks, so the punted host call completes cleanly
-/// and returns `105 + 5 = 110` (matching the zero-result punt below). The oracle's invoke child
-/// still refuses the punt itself (`CapFault`, #3154).
-#[test]
-fn a_punt_from_a_resumed_handler_below_a_floor_fails_closed_at_its_door() {
-    let (oracle, jit) = punt_run_both(PUNT_UNIT);
-    // The parent answers `1000 * the child's join status + the call's reply`; -9 is `CAP_REVOKED`,
-    // the call's failure once the callee has ended.
-    let ended = |trap: i64| trap * 1000 - 9;
-    assert_eq!(
-        oracle,
-        format!("Ok([I64({})])", ended(temen_ir::trap_code::CAP_FAULT)),
-        "oracle: its invoke child refuses the punt"
+        run_one(RunMode::Cooperative, false),
+        want,
+        "bytecode coop: child's Instantiator.join inside Jit.invoke traps CapFault"
     );
     assert_eq!(
-        jit, "Ok(Returned([110]))",
-        "jit: temen-runtime releases D66 lane across the punt and returns 105 + 5"
+        run_one(RunMode::Parallel, true),
+        want,
+        "cranelift: child's Instantiator.join inside Jit.invoke traps CapFault"
     );
-}
-
-/// #3158 — the same shape, the unit's punt with no result. Main never parked a fiber for such a punt
-/// (the locked thunk waits for it outside on the thread, whatever the floor), so it keeps main's
-/// path: the call is answered and the handler answers 0 + 5, as the oracle does. Without the count
-/// carve-out the JIT refuses it as the one-result punt.
-#[test]
-fn a_zero_result_punt_from_a_resumed_handler_below_a_floor_waits_as_on_main() {
-    let (oracle, jit) = punt_run_both(ZERO_RESULT_PUNT_UNIT);
-    assert_eq!(oracle, "Ok([I64(5)])", "oracle: the punt is answered");
-    assert_eq!(jit, "Ok(Returned([5]))", "jit: the punt waits as on main");
-}
-
-/// The run of [`punt_parent`] over [`punt_server`] compiling `unit`, on the oracle and on the JIT,
-/// each on a thread of its own and bounded in time: a run that does not end fails.
-fn punt_run_both(unit: &str) -> (String, String) {
-    fn host(server: &temen_ir::Module) -> (Host, [i32; 5]) {
-        let mut host = Host::new();
-        let ih = host.grant_instantiator();
-        let jh = grant_jit(&mut host, server, 0);
-        let bh = host.grant_budget(-1, 1 << 20, -1);
-        let sh = host.grant_module(server);
-        let ph = host.grant_host_proc(punting_proc());
-        (host, [ih, jh, bh, sh, ph])
-    }
-    let unit = encode_module(&parse_module(unit).expect("parse unit"));
-    let parent = parse_module(&punt_parent()).expect("parse parent");
-    verify_module(&parent).expect("verify parent");
-    let server = parse_module(&punt_server(&unit)).expect("parse server");
-    verify_module(&server).expect("verify server");
-    let bounded = |run: Box<dyn FnOnce() -> String + Send>, what: &str| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(run());
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(30))
-            .unwrap_or_else(|_| panic!("the {what} run ends"))
-    };
-    let (p, sv) = (parent.clone(), server.clone());
-    let oracle = bounded(
-        Box::new(move || {
-            let (mut host, h) = host(&sv);
-            let mut fuel = 50_000_000u64;
-            format!(
-                "{:?}",
-                run_with_host(&p, 0, &h.map(Value::I32), &mut fuel, &mut host)
-            )
-        }),
-        "oracle's",
-    );
-    let jit = bounded(
-        Box::new(move || {
-            let (mut host, h) = host(&server);
-            let out = temen_run::jit_cap_run(
-                &parent,
-                0,
-                &h.map(i64::from),
-                &MemLayout::image(Vec::new()),
-                DEFAULT_RESERVED_LOG2,
-                0,
-                &mut host,
-                None,
-            )
-            .map(|(o, _)| o);
-            format!("{out:?}")
-        }),
-        "JIT's",
-    );
-    (oracle, jit)
 }

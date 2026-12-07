@@ -22,93 +22,96 @@ mod repo_root_mod;
 use repo_root_mod::repo_root;
 
 use std::process::Command;
+use std::sync::Arc;
 
-use temen_interp::{
-    run_scheduled, run_with_host, Host, Inspector, IrPc, StreamRole, Trap, Value, VarValue,
+use temen_interp::Value;
+use temen_ir::cap_id;
+use temen_kernel::{ContextExit, Trap as KernelTrap};
+use temen_runtime::debug::{DebugStop, IrPc, RuntimeDebugSession, VarValue};
+use temen_runtime::jit::JitGrantConfig;
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as rt_run, BlockingState, DomainSession, GrantKind,
+    InitialGrant, RunConfig, RunMode, StdPowerbox, STD_HANDLE_EXIT, STD_HANDLE_STDIN,
+    STD_HANDLE_STDOUT,
 };
-use temen_jit::{JitOutcome, TrapKind};
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
-/// Parse frontend (chibicc) text IR. The frontend emits `call.sym "<name>"` for capabilities
-/// against the module's manifest (IMPORTS.md phase 3) — nothing is rewritten; harnesses install
-/// the slot bindings at instantiation ([`bind_imports`], mirroring `temen_run`'s `grant_caps`).
+/// Parse frontend (chibicc) text IR.
 fn parse_module(ir: &str) -> Result<temen_ir::Module, temen_text::ParseError> {
     parse_module_raw(ir)
 }
 
-/// Bind `m`'s import manifest against the granted powerbox handles (IMPORTS.md phase 3): each import
-/// name maps to its capability **and** handle through the shared powerbox ABI
-/// ([`temen_ir::PowerboxHandles::bind`]) — the same mapping `temen_run::Instance::grant_caps`
-/// installs. A name outside the fixed policy leaves its slot unbound (fail-closed CapFault at
-/// dispatch).
-fn bind_imports(h: &mut Host, m: &temen_ir::Module, handles: &[Value; 7]) {
-    if m.imports.is_empty() {
-        return;
-    }
-    let hv = |i: usize| match handles[i] {
-        Value::I32(x) => x,
-        _ => 0,
+/// Build the 7-handle native `temen-runtime` powerbox matching `c_frontend`'s canonical set:
+/// `stdout`, `stdin`, `exit`, `memory`, `addrspace`, `blocking`, and `jit`.
+fn rt_c_cfg(win: u64, table_log2: u8, mode: RunMode) -> (RunConfig, Arc<StdPowerbox>) {
+    let pb = StdPowerbox::new(Vec::new());
+    let mut cfg = RunConfig {
+        mode,
+        reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+        caps: pb.clone(),
+        initial_grants: vec![
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            },
+            InitialGrant {
+                name: "stdin".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDIN,
+                },
+            },
+            InitialGrant {
+                name: "exit".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::EXIT,
+                    inner_handle: STD_HANDLE_EXIT,
+                },
+            },
+            InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            },
+            InitialGrant {
+                name: "addrspace".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: if win == 0 { u64::MAX } else { win },
+                },
+            },
+            InitialGrant {
+                name: "blocking".into(),
+                kind: GrantKind::Blocking(BlockingState::new(std::time::Duration::ZERO)),
+            },
+            InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::Jit(JitGrantConfig::new(table_log2)),
+            },
+        ],
+        ..RunConfig::default()
     };
-    // The shared powerbox ABI (#912) — the same name → capability → handle mapping every host
-    // installs. (The harness's test-only `Blocking` mock, handle 5, is reached by name via
-    // `self.resolve`, never through a manifest slot: no import name denotes it.)
-    let granted = temen_ir::PowerboxHandles {
-        stdout: hv(0),
-        stdin: hv(1),
-        exit: hv(2),
-        memory: hv(3),
-        addrspace: hv(4),
-        jit: Some(hv(6)),
-        stderr: None,
-    };
-    // The one shared powerbox binder (#1524).
-    let grant = temen_interp::powerbox_grant(&granted, &[]);
-    h.bind_powerbox_manifest(&m.imports, &m.types, &grant)
-        .expect("the C program's manifest binds on the test powerbox");
+    cfg.limits.fuel = 50_000_000;
+    pb.attach_domain_control(&mut cfg);
+    (cfg, pb)
 }
 
-/// The **7-handle test powerbox** — the product's six (stdout, stdin, exit, memory, addrspace
-/// (§14), jit (DESIGN.md §22)) **plus the test-only `Blocking` mock** (§5a: no product powerbox
-/// grants it; this harness does, because the blocking tests exercise the offload pool / §12
-/// parking through it) — granted in a fixed order so the handle values are deterministic (and
-/// identical across two hosts), and **registered under their canonical names** (S15 (c2)): the
-/// paramless `_start` resolves each by name (`self.resolve`), so callers run function 0 with
-/// `&[]`, not these as positional args. Every guest gets the same set (one `_start` shape); one that
-/// never touches the ring or the JIT just leaves those handles stashed and unused. `block_for` is the
-/// mock Blocking op's duration — `ZERO` for ordinary programs, non-zero for an async demo that wants
-/// its I/O to actually block. The returned handles are still handy for naming a specific one.
-fn powerbox(h: &mut Host, win: u64, block_for: std::time::Duration) -> [Value; 7] {
-    h.set_region_factory(temen_run::new_shared_region);
-    h.set_jit_validator(temen_run::jit_blob_validator);
-    let mem_log2 = (win != 0).then(|| win.trailing_zeros() as u8);
-    let handles = [
-        h.grant_stream(StreamRole::Out),
-        h.grant_stream(StreamRole::In),
-        h.grant_exit(),
-        h.grant_memory(),
-        h.grant_address_space(0, win),
-        h.grant_blocking(block_for, None),
-        h.grant_jit_with_table(mem_log2, 8),
-    ];
-    // Register the fixed powerbox under its canonical names (the order matches temen-run's
-    // `POWERBOX_CAP_NAMES` / the `VM_CAP_*` order) so a guest can `self.resolve` them at
-    // runtime. The frontend `_start` is paramless — its manifest imports bind to capability slots
-    // at instantiation (IMPORTS.md phase 4), and callers run function 0 with `&[]` — but the
-    // returned handles are still handy for tests that name a specific one.
-    const NAMES: [&str; 7] = [
-        "stdout",
-        "stdin",
-        "exit",
-        "memory",
-        "addrspace",
-        "blocking",
-        "jit",
-    ];
-    for (name, &handle) in NAMES.iter().zip(&handles) {
-        h.register_cap_name(name, handle);
-    }
-    handles.map(Value::I32)
+fn run_c_trap_both(m: &temen_ir::Module) -> (ContextExit, ContextExit) {
+    let win = m.memory.map_or(1 << 20, |mc| 1u64 << mc.size_log2);
+    let bc_eng = compile_bytecode(m).expect("bytecode compiles");
+    let (bc_cfg, _) = rt_c_cfg(win, 8, RunMode::Cooperative);
+    let bc_exit = rt_run(bc_eng, 0, &[], bc_cfg).exit;
+
+    let cl_eng = compile_cranelift(m).expect("cranelift compiles");
+    let (cl_cfg, _) = rt_c_cfg(win, 8, RunMode::Parallel);
+    let cl_exit = rt_run(cl_eng, 0, &[], cl_cfg).exit;
+    (bc_exit, cl_exit)
 }
 
 #[path = "support/chibicc.rs"]
@@ -303,53 +306,45 @@ fn i32_of(src: &str) -> i32 {
 /// cannot drive them. The frontend → verifier → reference-interpreter path is the full story
 /// for fibers today. Returns the outcome and captured stdout.
 fn run_c_interp(src: &str) -> CRun {
-    let ir = c_to_ir(src);
-    let m =
-        parse_module(&ir).unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
-    verify_module(&m).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    let mut h = Host::new();
-    let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-    // Grant + register the powerbox, then bind the manifest slots (phase 3); no entry args.
-    let handles = powerbox(&mut h, win, std::time::Duration::ZERO);
-    bind_imports(&mut h, &m, &handles);
-    let mut fuel = 50_000_000u64;
-    let outcome = match run_with_host(&m, 0, &[], &mut fuel, &mut h) {
-        Ok(v) => Outcome::Returned(v),
-        Err(Trap::Exit(c)) => Outcome::Exited(c),
-        Err(e) => panic!("interp trapped: {e:?}\n{src}\n{ir}"),
-    };
-    CRun {
-        outcome,
-        stdout: h.stdout,
-    }
+    run_c_bytecode(src)
 }
 
-/// Like [`run_c_interp`] but on the **bytecode cooperative engine** — the browser's wasm-safe tier
-/// ([`temen_interp::bytecode::compile_and_run_with_host`], the entry `posix_shell_exec` drives in the
-/// playground). Used to pin engine-specific lowerings (e.g. the #1062 setjmp token keying) on the
-/// tier the browser actually runs.
+/// Run `src` on the cooperative bytecode engine via native `temen-runtime`.
 fn run_c_bytecode(src: &str) -> CRun {
     let ir = c_to_ir(src);
     let m =
         parse_module(&ir).unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
     verify_module(&m).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    let mut h = Host::new();
     let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-    let handles = powerbox(&mut h, win, std::time::Duration::ZERO);
-    bind_imports(&mut h, &m, &handles);
-    let mut fuel = 50_000_000u64;
-    let outcome = match temen_run::bytecode_cap_run(&m, 0, &[], &mut fuel, &mut h) {
-        Some(Ok(v)) => Outcome::Returned(v),
-        Some(Err(Trap::Exit(c))) => Outcome::Exited(c),
-        Some(Err(e)) => panic!(
+    let eng = compile_bytecode(&m)
+        .unwrap_or_else(|e| panic!("the bytecode engine declined to compile: {e}\n{ir}"));
+    let (cfg, pb) = rt_c_cfg(win, 8, RunMode::Cooperative);
+    let out = rt_run(eng, 0, &[], cfg);
+    let outcome = match out.exit {
+        ContextExit::Returned(slots) => {
+            let vals = slots
+                .into_iter()
+                .zip(m.funcs[0].results.iter())
+                .map(|(s, ty)| match ty {
+                    temen_ir::ValType::I32 | temen_ir::ValType::Cap => Value::I32(s as i32),
+                    temen_ir::ValType::I64 => Value::I64(s),
+                    temen_ir::ValType::F32 => Value::F32(f32::from_bits(s as u32)),
+                    temen_ir::ValType::F64 => Value::F64(f64::from_bits(s as u64)),
+                    temen_ir::ValType::Ref => Value::Ref(s as u64),
+                    temen_ir::ValType::V128 => Value::V128((s as u128).to_le_bytes()),
+                })
+                .collect();
+            Outcome::Returned(vals)
+        }
+        ContextExit::Exited(c) | ContextExit::Trapped(KernelTrap::Exit(c)) => Outcome::Exited(c),
+        ContextExit::Trapped(e) => panic!(
             "bytecode trapped: {e:?}\nstdout: {}\n{src}\n{ir}",
-            String::from_utf8_lossy(&h.stdout)
+            String::from_utf8_lossy(&pb.stdout())
         ),
-        None => panic!("the bytecode engine declined to compile the module\n{ir}"),
     };
     CRun {
         outcome,
-        stdout: h.stdout,
+        stdout: pb.stdout(),
     }
 }
 
@@ -365,7 +360,7 @@ fn run_c_parallel(src: &str) -> Vec<u8> {
         .stdout
 }
 
-/// Run a normally-returning fiber program (interpreter-only) and return its single i32.
+/// Run a normally-returning fiber program and return its single i32.
 fn fiber_i32(src: &str) -> i32 {
     match run_c_interp(src).outcome {
         Outcome::Returned(v) => match v.as_slice() {
@@ -391,44 +386,22 @@ fn c_write_to_string_literal_faults() {
     let m = parse_module(&ir).expect("parse");
     verify_module(&m).expect("verify");
 
-    let mut hi = Host::new();
-    let mut hj = Host::new();
-    let grant = |h: &mut Host| powerbox(h, 1 << 20, std::time::Duration::ZERO);
-    grant(&mut hi);
-    grant(&mut hj);
-    let mut fuel = 50_000_000u64;
-    let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[],
-        &temen_interp::MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut hj,
-        None,
-    )
-    .map(|(o, _)| o)
-    .expect("jit compiles");
-
+    let (bc, cl) = run_c_trap_both(&m);
     assert_eq!(
-        interp,
-        Err(Trap::MemoryFault),
-        "interp: write to a string literal must fault\n{ir}"
+        bc,
+        ContextExit::Trapped(KernelTrap::MemoryFault),
+        "bytecode: write to a string literal must fault\n{ir}"
     );
-    assert!(
-        matches!(jit, JitOutcome::Trapped(TrapKind::MemoryFault)),
-        "jit: write to a string literal must detect-and-kill, got {jit:?}\n{ir}"
+    assert_eq!(
+        cl,
+        ContextExit::Trapped(KernelTrap::MemoryFault),
+        "cranelift: write to a string literal must detect-and-kill, got {cl:?}\n{ir}"
     );
 }
 
 /// #1059/#1094: the chibicc frontend emits the **guarded layout** — every fixed low region (handle
 /// slots, args buffer, globals, data stack) sits one `POWERBOX_NULL_GUARD` up — so a NULL dereference
-/// **traps** (`MemoryFault`) on both the interpreter and the JIT, instead of silently reading low
-/// scratch. The guard is **unconditional** now (#1094 — the one canonical layout; no `__null_guard`
-/// marker export). The guest-side differential for #964's "on everywhere" goal (the c_interpret
-/// null-deref consumer). A `volatile` pointer keeps the load in memory (no SSA-promotion/const-fold)
-/// so the dereference actually reaches address 0.
+/// **traps** (`MemoryFault`) on both Bytecode and Cranelift, instead of silently reading low scratch.
 #[cfg(unix)]
 #[test]
 fn c_null_deref_faults_under_the_guard() {
@@ -436,7 +409,6 @@ fn c_null_deref_faults_under_the_guard() {
     let ir = c_to_ir(src);
     let m = parse_module(&ir).expect("parse");
     verify_module(&m).expect("verify");
-    // Guarded layout: the guard extent is unconditional, and the args base is shifted up by it.
     assert_eq!(
         temen_ir::module_null_guard(),
         temen_ir::POWERBOX_NULL_GUARD,
@@ -448,33 +420,16 @@ fn c_null_deref_faults_under_the_guard() {
         "args base is one guard up"
     );
 
-    let mut hi = Host::new();
-    let mut hj = Host::new();
-    let grant = |h: &mut Host| powerbox(h, 1 << 20, std::time::Duration::ZERO);
-    grant(&mut hi);
-    grant(&mut hj);
-    let mut fuel = 50_000_000u64;
-    let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[],
-        &temen_interp::MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut hj,
-        None,
-    )
-    .map(|(o, _)| o)
-    .expect("jit compiles");
+    let (bc, cl) = run_c_trap_both(&m);
     assert_eq!(
-        interp,
-        Err(Trap::MemoryFault),
-        "interp: NULL deref must fault under the guard\n{ir}"
+        bc,
+        ContextExit::Trapped(KernelTrap::MemoryFault),
+        "bytecode: NULL deref must fault under the guard\n{ir}"
     );
-    assert!(
-        matches!(jit, JitOutcome::Trapped(TrapKind::MemoryFault)),
-        "jit: NULL deref must detect-and-kill under the guard, got {jit:?}\n{ir}"
+    assert_eq!(
+        cl,
+        ContextExit::Trapped(KernelTrap::MemoryFault),
+        "cranelift: NULL deref must detect-and-kill under the guard, got {cl:?}\n{ir}"
     );
 }
 
@@ -766,33 +721,16 @@ fn c_ungrown_tail_access_faults() {
     let ir = c_to_ir(src);
     let m = parse_module(&ir).expect("parse");
     verify_module(&m).expect("verify");
-    let grant = |h: &mut Host| powerbox(h, 1 << 20, std::time::Duration::ZERO);
-    let mut hi = Host::new();
-    let mut hj = Host::new();
-    grant(&mut hi);
-    grant(&mut hj);
-    let mut fuel = 50_000_000u64;
-    let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[],
-        &temen_interp::MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut hj,
-        None,
-    )
-    .map(|(o, _)| o)
-    .expect("jit compiles");
+    let (bc, cl) = run_c_trap_both(&m);
     assert_eq!(
-        interp,
-        Err(Trap::MemoryFault),
-        "interp: ungrown tail must fault"
+        bc,
+        ContextExit::Trapped(KernelTrap::MemoryFault),
+        "bytecode: ungrown tail must fault"
     );
-    assert!(
-        matches!(jit, JitOutcome::Trapped(TrapKind::MemoryFault)),
-        "jit: ungrown tail must detect-and-kill, got {jit:?}"
+    assert_eq!(
+        cl,
+        ContextExit::Trapped(KernelTrap::MemoryFault),
+        "cranelift: ungrown tail must detect-and-kill, got {cl:?}"
     );
 }
 
@@ -1619,33 +1557,16 @@ fn c_function_pointer_signature_mismatch_traps() {
     let m = parse_module(&ir).expect("parse");
     verify_module(&m).expect("verify");
 
-    let mut hi = Host::new();
-    let mut hj = Host::new();
-    let grant = |h: &mut Host| powerbox(h, 1 << 20, std::time::Duration::ZERO);
-    grant(&mut hi);
-    grant(&mut hj);
-    let mut fuel = 50_000_000u64;
-    let interp = run_with_host(&m, 0, &[], &mut fuel, &mut hi);
-    let jit = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[],
-        &temen_interp::MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut hj,
-        None,
-    )
-    .map(|(o, _)| o)
-    .expect("jit compiles");
+    let (bc, cl) = run_c_trap_both(&m);
     assert_eq!(
-        interp,
-        Err(Trap::IndirectCallType),
-        "interp must trap on the signature mismatch\n{ir}"
+        bc,
+        ContextExit::Trapped(KernelTrap::IndirectCallType),
+        "bytecode must trap on the signature mismatch\n{ir}"
     );
-    assert!(
-        matches!(jit, JitOutcome::Trapped(TrapKind::IndirectCallType)),
-        "JIT must trap on the signature mismatch, got {jit:?}\n{ir}"
+    assert_eq!(
+        cl,
+        ContextExit::Trapped(KernelTrap::IndirectCallType),
+        "cranelift must trap on the signature mismatch, got {cl:?}\n{ir}"
     );
 }
 
@@ -2387,17 +2308,35 @@ fn c_thread_shares_powerbox_for_io() {
 
 #[test]
 fn c_threads_deterministic_sweep() {
-    // Same compiled C run through the seeded explorer (§18): every interleaving yields 2000, and each
-    // is reproducible from its seed. The program makes no powerbox call.cap calls (the paramless `_start`'s
-    // by-name resolves just stash `-errno` against the explorer's empty host and are never loaded), so
-    // no entry args and no granted powerbox are needed.
     let ir = c_to_ir(C_ATOMIC_COUNTER);
     let m = parse_module(&ir).unwrap_or_else(|e| panic!("parse: {e:?}\n{ir}"));
     verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}\n{ir}"));
-    for seed in 0..100u64 {
-        let r = run_scheduled(&m, 0, &[], 50_000_000, seed);
-        assert_eq!(r, Ok(vec![Value::I32(2000)]), "explorer seed {seed}");
+    for quantum in [1u32, 3, 7, 17, 64, 256, 4096] {
+        let eng = compile_bytecode(&m).expect("compile bytecode");
+        let mut cfg = RunConfig {
+            mode: RunMode::Cooperative,
+            quantum,
+            ..RunConfig::default()
+        };
+        cfg.limits.fuel = 50_000_000;
+        let out = rt_run(eng, 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![2000]),
+            "cooperative quantum {quantum}"
+        );
     }
+    let eng = compile_bytecode(&m).expect("compile bytecode");
+    let mut cfg = RunConfig {
+        mode: RunMode::Parallel,
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = 50_000_000;
+    assert_eq!(
+        rt_run(eng, 0, &[], cfg).exit,
+        ContextExit::Returned(vec![2000]),
+        "parallel bytecode"
+    );
 }
 
 // ---- §12 the C-compatible pthreads layer (`#include <pthread.h>`, D56) -----------------------
@@ -3326,41 +3265,28 @@ fn run_jit_repl_session(
     verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}\n{ir}"));
     let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
 
-    let mut host = Host::new();
-    // The fixed 7-handle powerbox a chibicc `_start` imports; the last (JIT) grants an invoke-only
-    // domain (`table_log2 = 0`, no install table), matching the session's `table_reserve_log2` below.
-    let args = powerbox(&mut host, win, std::time::Duration::ZERO);
-    bind_imports(&mut host, &m, &args);
-    let Value::I32(jit_handle) = args[6] else {
-        panic!("the last powerbox handle is the JIT domain");
-    };
-    let domain = host.resolve_jit_domain(jit_handle).expect("jit domain");
-    // The paramless `_start` resolves the powerbox by name (powerbox() registered the names); the
-    // entry takes no positional args.
-    let slot_args: Vec<i64> = Vec::new();
-
-    // The session takes ownership of the host (boxed `Mutex<Host>`); recover it for stdout below.
-    let mut session = temen_run::JitSession::new(
-        &m,
-        0,
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        domain,
-        watermark,
-        host,
-    )
-    .expect("session");
+    let eng = compile_cranelift(&m).expect("compile cranelift");
+    let (mut cfg, pb) = rt_c_cfg(win, 0, RunMode::Parallel);
+    cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
+    let mut session = DomainSession::new(eng, cfg).expect("session");
 
     let mut results = Vec::new();
+    let mut compactions = 0usize;
     for _ in 0..n {
-        match session.run_prompt(&slot_args).expect("prompt") {
-            JitOutcome::Returned(s) if s.len() == 1 => results.push(s[0]),
+        let out = session.call_func(0, &[]);
+        match out.exit {
+            ContextExit::Returned(s) if s.len() == 1 => results.push(s[0]),
             other => panic!("prompt returned {other:?}"),
         }
+        if watermark > 0 && session.jit_code_bytes() >= watermark {
+            let reclaimed = session.compact_jit();
+            if reclaimed > 0 {
+                compactions += 1;
+            }
+        }
     }
-    let (occ, compactions) = (session.occupancy(), session.compactions());
-    let host = session.into_host();
-    (results, host.stdout, occ, compactions)
+    let occ = session.jit_code_bytes();
+    (results, pb.stdout(), occ, compactions)
 }
 
 /// The **auto-compacting guest-driven JIT REPL** capstone in real C (`demos/jit/jit_repl.c`, DESIGN.md §22
@@ -3595,18 +3521,21 @@ fn reflection_enumerates_granted_capabilities() {
 /// Read an i32 source variable, whether it's a promoted SSA value or a window slot.
 fn as_i32_var(v: Option<VarValue>) -> i32 {
     match v {
-        Some(VarValue::Value(Value::I32(n))) => n,
+        Some(VarValue::Reg(r)) => r.i32(),
         Some(VarValue::Bytes(b)) => i32::from_le_bytes(b.try_into().expect("4 bytes")),
         other => panic!("expected an i32 var, got {other:?}"),
     }
 }
 
+fn attach_debug(m: &temen_ir::Module, args: &[i64]) -> RuntimeDebugSession {
+    let eng = compile_bytecode(m).expect("compile bytecode for debug");
+    let mut cfg = RunConfig::default();
+    cfg.limits.fuel = 1_000_000;
+    RuntimeDebugSession::new(eng, 0, args, cfg).expect("attach RuntimeDebugSession")
+}
+
 #[test]
 fn chibicc_g_emits_named_locals_resolved_by_the_inspector() {
-    // No `main` ⇒ no `_start`/powerbox; `compute` is function 0. `-g` now keeps SSA promotion and
-    // emits a location list (`ssalist`), so a promoted scalar is debuggable *as optimized* — the
-    // interpreter resolves its holding SSA value per pc. (`return t + s` gives a final op where
-    // both `s` and `t` are already live to inspect.)
     let src = r#"
 int compute(int a, int b) {
   int s = a + b;
@@ -3621,41 +3550,29 @@ int compute(int a, int b) {
     );
     let m = parse_module(&ir).expect("parse");
 
-    // Drive `compute(5, 3)` directly: v0 is the data-SP (a window base with frame headroom),
-    // then the two i32 params.
     let sp = 32768i64;
-    let mut insp = Inspector::attach(
-        &m,
-        0,
-        &[Value::I64(sp), Value::I32(5), Value::I32(3)],
-        1_000_000,
-    );
+    let mut dbg = attach_debug(&m, &[sp, 5, 3]);
 
     // Break at the last op (the `t + s` add): `s` and `t` are both already live there.
     let last = m.funcs[0].blocks[0].insts.len() - 1;
-    insp.set_breakpoint(IrPc {
-        module: 0,
+    let bp = IrPc {
         func: 0,
         block: 0,
-        inst: last,
-    });
-    assert!(matches!(
-        insp.run_until_stop(),
-        temen_interp::Stop::Break { .. }
-    ));
+        inst: last as u32,
+    };
+    dbg.add_breakpoint(bp);
+    assert_eq!(dbg.run_until_stop(), DebugStop::Breakpoint(bp));
 
     // Read the C locals by their source names: s = a + b = 8, t = s + 100 = 108, params a/b.
-    assert_eq!(as_i32_var(insp.read_var(0, "s", 4)), 8);
-    assert_eq!(as_i32_var(insp.read_var(0, "t", 4)), 108);
-    assert_eq!(as_i32_var(insp.read_var(0, "a", 4)), 5);
-    assert_eq!(as_i32_var(insp.read_var(0, "b", 4)), 3);
-    assert_eq!(insp.read_var(0, "nonesuch", 4), None);
+    assert_eq!(as_i32_var(dbg.read_var(0, "s", 4)), 8);
+    assert_eq!(as_i32_var(dbg.read_var(0, "t", 4)), 108);
+    assert_eq!(as_i32_var(dbg.read_var(0, "a", 4)), 5);
+    assert_eq!(as_i32_var(dbg.read_var(0, "b", 4)), 3);
+    assert_eq!(dbg.read_var(0, "nonesuch", 4), None);
 }
 
 #[test]
 fn chibicc_g_emits_function_names() {
-    // `-g` emits the §6 function-name table (`debug.fname <func> "<name>"`), so a backtrace / gdb
-    // `bt` / kill message reads the C name instead of `fn{N}`.
     let src = r#"
 int helper(int x) { return x + 1; }
 int compute(int a) { return helper(a) * 2; }
@@ -3682,8 +3599,6 @@ int compute(int a) { return helper(a) * 2; }
 
 #[test]
 fn chibicc_g_emits_module_scoped_globals_read_in_any_frame() {
-    // chibicc as a *second* producer of the §6 module-scoped-global primitive (slice 28): a source
-    // global lives at a fixed window address and is inspectable by name in every frame.
     let src = r#"
 int counter = 7;
 struct P { int a; int b; } origin = { 3, 4 };
@@ -3700,22 +3615,17 @@ int bump(int n) { counter = counter + n; return counter + origin.a; }
     );
     let m = parse_module(&ir).expect("parse");
 
-    // `bump` is function 0 (no `main` ⇒ no `_start`). At entry the data segment holds counter = 7;
-    // read it by name through the global scope (frame-independent `Fixed` address).
     let sp = 1i64 << 20;
-    let mut insp = Inspector::attach(&m, 0, &[Value::I64(sp), Value::I32(10)], 1_000_000);
-    insp.set_breakpoint(IrPc {
-        module: 0,
+    let mut dbg = attach_debug(&m, &[sp, 10]);
+    let bp = IrPc {
         func: 0,
         block: 0,
         inst: 0,
-    });
-    assert!(matches!(
-        insp.run_until_stop(),
-        temen_interp::Stop::Break { .. }
-    ));
+    };
+    dbg.add_breakpoint(bp);
+    assert_eq!(dbg.run_until_stop(), DebugStop::Breakpoint(bp));
     assert_eq!(
-        as_i32_var(insp.read_var(0, "counter", 4)),
+        as_i32_var(dbg.read_var(0, "counter", 4)),
         7,
         "global read in bump's frame"
     );
@@ -3723,10 +3633,6 @@ int bump(int n) { counter = counter + n; return counter + origin.a; }
 
 #[test]
 fn chibicc_g_resolves_shadowed_locals_by_scope() {
-    // C shadowing: an inner block redeclares `x`. chibicc emits two `debug.var 0 "x"` lines, each
-    // with a `scope <start> <end>` source-line range; reading `x` by name resolves to the one **in
-    // scope at the stopped pc** (the inner shadow inside the block, the outer one after it) — not
-    // just the first declared (DEBUGGING.md §6 lexical-scope resolution).
     let src = r#"
 int f(int n) {
   int x = n + 1;
@@ -3738,7 +3644,6 @@ int f(int n) {
 }
 "#;
     let ir = c_to_ir_g(src);
-    // Both shadows emitted under the same name+func, each carrying a distinct lexical scope.
     assert_eq!(
         ir.matches("debug.var 0 \"x\"").count(),
         2,
@@ -3760,33 +3665,26 @@ int f(int n) {
             .find(|l| l.line == line)
             .unwrap_or_else(|| panic!("no loc for line {line}"));
         IrPc {
-            module: 0,
             func: l.func,
-            block: l.block as usize,
-            inst: l.inst as usize,
+            block: l.block,
+            inst: l.inst,
         }
     };
     let sp = 32768i64;
     let read_x_at = |line: u32| {
-        let mut insp = Inspector::attach(&m, 0, &[Value::I64(sp), Value::I32(5)], 1_000_000);
-        insp.set_breakpoint(pc_for_line(line));
-        assert!(matches!(
-            insp.run_until_stop(),
-            temen_interp::Stop::Break { .. }
-        ));
-        as_i32_var(insp.read_var(0, "x", 4))
+        let mut dbg = attach_debug(&m, &[sp, 5]);
+        let bp = pc_for_line(line);
+        dbg.add_breakpoint(bp);
+        assert_eq!(dbg.run_until_stop(), DebugStop::Breakpoint(bp));
+        as_i32_var(dbg.read_var(0, "x", 4))
     };
 
-    // Inside the inner block (line 6, `n = n + x`): the inner `x = n + 100 = 105` is in scope.
     assert_eq!(read_x_at(6), 105, "inner shadow resolved inside the block");
-    // After the block (line 8, `return x + n`): the outer `x = n + 1 = 6` is back in scope.
     assert_eq!(read_x_at(8), 6, "outer x resolved after the block");
 }
 
 #[test]
 fn chibicc_g_maps_breakpoints_to_source_lines() {
-    // Raw string starts with a newline, so: line 2 = signature, 3 = `int s`, 4 = `int t`,
-    // 5 = `return t + s` (its add is the block's last op, so it's a real step point on line 5).
     let src = r#"
 int compute(int a, int b) {
   int s = a + b;
@@ -3800,48 +3698,27 @@ int compute(int a, int b) {
     let m = parse_module(&ir).expect("parse");
 
     let sp = 32768i64;
-    let mut insp = Inspector::attach(
-        &m,
-        0,
-        &[Value::I64(sp), Value::I32(5), Value::I32(3)],
-        1_000_000,
-    );
+    let mut dbg = attach_debug(&m, &[sp, 5, 3]);
 
-    // The last op of the single block is the return's value load → the `return t` line (5).
     let last = m.funcs[0].blocks[0].insts.len() - 1;
     let bp = IrPc {
-        module: 0,
         func: 0,
         block: 0,
-        inst: last,
+        inst: last as u32,
     };
-    insp.set_breakpoint(bp);
-    assert!(matches!(
-        insp.run_until_stop(),
-        temen_interp::Stop::Break { .. }
-    ));
+    dbg.add_breakpoint(bp);
+    assert_eq!(dbg.run_until_stop(), DebugStop::Breakpoint(bp));
 
-    let loc = insp.source_loc(bp).expect("source loc at the return");
-    assert_eq!(loc.line, 5, "last block op maps to `return t`");
-    assert!(
-        loc.file.ends_with(".c"),
-        "file is the C source: {}",
-        loc.file
-    );
-    // The backtrace frame carries the same source line.
-    assert_eq!(insp.backtrace()[0].source.as_ref().map(|s| s.line), Some(5));
-    // And `t` is still readable by name (= s + 100 = 108).
-    assert_eq!(as_i32_var(insp.read_var(0, "t", 4)), 108);
+    let (file, line, _col) = dbg.source_loc().expect("source loc at the return");
+    assert_eq!(line, 5, "last block op maps to `return t`");
+    assert!(file.ends_with(".c"), "file is the C source: {file}");
+    assert_eq!(as_i32_var(dbg.read_var(0, "t", 4)), 108);
 }
 
 #[test]
 fn chibicc_g_emits_structured_types_with_field_offsets() {
     use temen_ir::{Encoding, TypeDef};
 
-    // A struct local carries its layout through the §6 `TypeRef` waist: the type table records
-    // `struct Point { int x; int y; }` with field offsets, an array records its element + count,
-    // and a pointer records its pointee — the data aggregate inspection (struct/array expansion,
-    // `a.b` / `arr[i]`) needs.
     let src = r#"
 struct Point { int x; int y; };
 int dist(int ax, int ay) {
@@ -3856,7 +3733,6 @@ int dist(int ax, int ay) {
 }
 "#;
     let ir = c_to_ir_g(src);
-    // Producer side: the structured directives are present in the text.
     assert!(
         ir.contains("debug.type") && ir.contains(" agg \"struct Point\""),
         "emits an aggregate type named by its tag:\n{ir}"
@@ -3866,11 +3742,8 @@ int dist(int ax, int ay) {
         "emits field `y` at offset 4:\n{ir}"
     );
 
-    // ABI side: parse and walk the structured types.
     let m = parse_module(&ir).expect("parse");
     let di = m.debug_info.as_ref().expect("debug info");
-    // The test is about the structured *type* table; a var's `loc` (window for the aggregates, a
-    // promoted `ssalist` for the pointer) is incidental, so resolve only via its `type_id`.
     let resolve = |name: &str| -> &TypeDef {
         let v = di
             .vars
@@ -3883,11 +3756,10 @@ int dist(int ax, int ay) {
         &di.types[tid as usize]
     };
 
-    // `struct Point p` — an aggregate with x@0, y@4, both 4-byte signed ints, size 8.
     let TypeDef::Aggregate { name, size, fields } = resolve("p") else {
         panic!("p is a struct");
     };
-    assert_eq!(name, "struct Point"); // render name carries the C tag
+    assert_eq!(name, "struct Point");
     assert_eq!(*size, 8);
     assert_eq!(fields.len(), 2);
     assert_eq!((fields[0].name.as_str(), fields[0].offset), ("x", 0));
@@ -3899,7 +3771,6 @@ int dist(int ax, int ay) {
         assert_eq!((*encoding, *size), (Encoding::Signed, 4));
     }
 
-    // `int row[4]` — an array of 4 elements; element resolves to a 4-byte int.
     let TypeDef::Array { elem, count, name } = resolve("row") else {
         panic!("row is an array");
     };
@@ -3910,7 +3781,6 @@ int dist(int ax, int ay) {
         TypeDef::Base { size: 4, .. }
     ));
 
-    // `struct Point *pp` — a pointer (named `struct Point *`) whose pointee is the same aggregate.
     let TypeDef::Pointer {
         pointee,
         size,
@@ -3929,10 +3799,6 @@ int dist(int ax, int ay) {
 
 #[test]
 fn chibicc_g_location_list_tracks_a_loop_accumulator_across_blocks() {
-    // The headline of the `ssalist` producer: a promoted accumulator/counter changes value across
-    // the loop's blocks (a different block parameter each iteration), and a mid-body write. The
-    // emitted location list must resolve each to the right value at the loop-body breakpoint — i.e.
-    // chibicc can debug the *optimized* (promoted) build, no `-Og`. Line 5 is `acc = acc + i;`.
     let src = r#"
 int run(int n) {
   int acc = 0;
@@ -3946,7 +3812,6 @@ int run(int n) {
     let m = parse_module(&ir).expect("parse");
     let di = m.debug_info.as_ref().expect("debug info");
 
-    // Breakpoint at the loop body (line 5), found via the emitted source map — its first IR pc.
     let bl = di
         .locs
         .iter()
@@ -3954,28 +3819,22 @@ int run(int n) {
         .min_by_key(|l| (l.block, l.inst))
         .expect("line 5 (loop body) is mapped");
     let bp = IrPc {
-        module: 0,
         func: 0,
-        block: bl.block as usize,
-        inst: bl.inst as usize,
+        block: bl.block,
+        inst: bl.inst,
     };
-    let mut insp = Inspector::attach(&m, 0, &[Value::I64(32768), Value::I32(3)], 1_000_000);
-    insp.set_breakpoint(bp);
+    let mut dbg = attach_debug(&m, &[32768, 3]);
+    dbg.add_breakpoint(bp);
 
-    // Before `acc = acc + i` each iteration, (i, acc) = (0,0), (1,0), (2,1) — read by name from the
-    // location lists as the promoted values shift across the loop blocks.
     for (expect_i, expect_acc) in [(0, 0), (1, 0), (2, 1)] {
-        assert!(matches!(
-            insp.run_until_stop(),
-            temen_interp::Stop::Break { .. }
-        ));
+        assert_eq!(dbg.run_until_stop(), DebugStop::Breakpoint(bp));
         assert_eq!(
-            as_i32_var(insp.read_var(0, "i", 4)),
+            as_i32_var(dbg.read_var(0, "i", 4)),
             expect_i,
             "i per iteration"
         );
         assert_eq!(
-            as_i32_var(insp.read_var(0, "acc", 4)),
+            as_i32_var(dbg.read_var(0, "acc", 4)),
             expect_acc,
             "acc per iteration"
         );

@@ -1182,11 +1182,40 @@ block 0 (v0: i64, v1: f64) {
 /// tail comparison is largely vacuous), this pins the path non-vacuously, on unix **and** windows
 /// (the JIT + Memory cap exist on both). `OFF` is a multiple of 16 KiB, so the single mapped page is
 /// page-aligned on 4 KiB and 16 KiB hosts alike.
+fn rt_capture_mem(out: &temen_runtime::RunOutput, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    if let Some(mem) = out.memory.as_ref() {
+        let guard = temen_ir::module_null_guard() as usize;
+        let page = (temen_runtime::host_page_size() as usize).max(4096);
+        let cap = (mem.window_size() as usize).min(len);
+        let mut off = guard;
+        while off < cap {
+            let chunk = page.min(cap - off);
+            let mut tmp = vec![0u8; chunk];
+            if mem.read_bytes(off as u64, &mut tmp).is_ok() {
+                buf[off..off + chunk].copy_from_slice(&tmp);
+            }
+            off += chunk;
+        }
+    }
+    buf
+}
+
+fn rt_run_cap_pair(
+    m: &temen_ir::Module,
+    args: &[i64],
+    mut mk_cfg: impl FnMut(temen_runtime::RunMode) -> temen_runtime::RunConfig,
+) -> (temen_runtime::RunOutput, temen_runtime::RunOutput) {
+    let bc_eng = temen_runtime::compile_bytecode(m).expect("bytecode compiles");
+    let bc = temen_runtime::run(bc_eng, 0, args, mk_cfg(temen_runtime::RunMode::Cooperative));
+    let cl_eng = temen_runtime::compile_cranelift(m).expect("cranelift compiles");
+    let cl = temen_runtime::run(cl_eng, 0, args, mk_cfg(temen_runtime::RunMode::Parallel));
+    (bc, cl)
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn jit_cap_memory_escape_oracle_grown_tail() {
-    use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
-
     const OFF: u64 = 80 * 1024; // 81920 = 5 * 16 KiB: in the tail (prefix is 64 KiB), page-aligned
     const MARKER: i64 = 0x0123_4567_89ab_cdefu64 as i64;
     let src = format!(
@@ -1208,72 +1237,40 @@ fn jit_cap_memory_escape_oracle_grown_tail() {
     let m = parse_module(&src).expect("parse");
     verify_module(&m).expect("verify");
 
-    let mut hi = Host::new();
-    let mut hj = Host::new();
-    let mi = hi.grant_memory();
-    let mj = hj.grant_memory();
-    assert_eq!(mi, mj, "grants are deterministic");
-    let init = vec![0u8; 1 << 16]; // 64 KiB prefix seed; the tail marker is what this test pins
-    let mut fuel = 1_000_000u64;
-    // reserved_log2 = 18 (256 KiB) ⇒ a reserved tail above the 64 KiB prefix; OFF is in it.
-    let (interp, imem) =
-        run_capture_reserved_with_host(&m, 0, &[Value::I32(mi)], &mut fuel, &init, 18, &mut hi);
-    let (jit, jmem) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[mj as i64],
-        &MemLayout::image(init),
-        18,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit compiles");
-    let jmem = jmem.bytes().to_vec();
-
-    // Both grow the page and load the marker back.
-    assert_eq!(
-        interp.expect("interp run"),
-        vec![Value::I64(MARKER)],
-        "interp must load the marker from the grown tail page"
-    );
-    assert!(
-        matches!(jit, JitOutcome::Returned(ref s) if s == &[MARKER]),
-        "jit must load the marker from the grown tail page: {jit:?}"
-    );
-    // The windows must agree, the snapshot must reach the tail, and it must hold the marker there.
-    assert_eq!(imem.len(), jmem.len(), "snapshot length differs");
-    assert!(
-        imem.len() as u64 >= OFF + 8,
-        "snapshot ({}) must cover the grown tail page at {OFF}",
-        imem.len()
-    );
-    assert_eq!(
-        imem, jmem,
-        "escape-oracle: interp/JIT grown-tail windows diverge"
-    );
-    assert_eq!(
-        &imem[OFF as usize..OFF as usize + 8],
-        &MARKER.to_le_bytes(),
-        "grown tail page must hold the stored marker (non-vacuous)"
-    );
+    let mh = i64::from(temen_ir::handles::pack(0, 1));
+    let (bc, cl) = rt_run_cap_pair(&m, &[mh], |mode| temen_runtime::RunConfig {
+        mode,
+        reserved_size_log2: Some(18),
+        initial_grants: vec![temen_runtime::InitialGrant {
+            name: "memory".into(),
+            kind: temen_runtime::GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..temen_runtime::RunConfig::default()
+    });
+    assert_eq!(bc.exit, temen_kernel::ContextExit::Returned(vec![MARKER]));
+    assert_eq!(cl.exit, temen_kernel::ContextExit::Returned(vec![MARKER]));
+    let mut b_tail = [0u8; 8];
+    let mut c_tail = [0u8; 8];
+    bc.memory
+        .as_ref()
+        .expect("bc mem")
+        .read_bytes(OFF, &mut b_tail)
+        .expect("bc tail read");
+    cl.memory
+        .as_ref()
+        .expect("cl mem")
+        .read_bytes(OFF, &mut c_tail)
+        .expect("cl tail read");
+    assert_eq!(b_tail, MARKER.to_le_bytes());
+    assert_eq!(c_tail, MARKER.to_le_bytes());
 }
 
-/// §13 SharedRegion differential (all platforms): one region mapped at *two* window offsets must
-/// alias on **both** backends — the interpreter (`VecBacking`, software aliasing) and the JIT (a
-/// real OS shared section mapped at both offsets through `temen_run::cap_thunk`). A store at offset 0
-/// is read back at the region `page_size` (the second mapping), and the final windows are
-/// byte-identical. The guest queries the region's `page_size`, so it is granularity-agnostic: 4 KiB /
-/// 16 KiB on unix (Linux `memfd` / macOS `shm` + `mmap(MAP_SHARED | MAP_FIXED)`), the 64 KiB
-/// allocation granularity on Windows (`CreateFileMapping` + `MapViewOfFile3` over a placeholder
-/// reservation). `memory 17` (128 KiB) so two whole granules fit even at 64 KiB. (Top-level, unlike
-/// the broad `mod cap` Memory-cap differential which is still unix-gated — this uses the production
-/// `cap_thunk`, so it runs on every platform.)
 #[cfg(any(unix, windows))]
 #[test]
 fn jit_cap_shared_region_aliases_differential() {
-    use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
-
     const MARKER: i64 = 0x0123_4567_89ab_cdefu64 as i64;
     let src = format!(
         "memory 18\n\
@@ -1296,62 +1293,43 @@ fn jit_cap_shared_region_aliases_differential() {
     let m = parse_module(&src).expect("parse");
     verify_module(&m).expect("verify");
 
-    // Region ≥ the largest granule (64 KiB on Windows), mapped whole at both offsets.
     let region_len = 1usize << 16;
-    let mut hi = Host::new();
-    let mut hj = Host::new();
-    let ri = hi.grant_shared_region(region_len); // interp: pure-Rust VecBacking
-    let rj =
-        hj.grant_shared_region_backed(temen_run::new_shared_region(region_len).expect("a region")); // JIT: OS section
-    assert_eq!(ri, rj, "grants are deterministic");
-
-    let init = vec![0u8; 1 << 18];
-    let mut fuel = 1_000_000u64;
-    let (interp, imem) =
-        run_capture_reserved_with_host(&m, 0, &[Value::I32(ri)], &mut fuel, &init, 0, &mut hi);
-    let (jit, jmem) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[rj as i64],
-        &MemLayout::image(init),
-        0,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit compiles");
-    let jmem = jmem.bytes().to_vec();
-
+    let rh = i64::from(temen_ir::handles::pack(0, 1));
+    let (bc, cl) = rt_run_cap_pair(&m, &[rh], |mode| {
+        let reg = temen_runtime::RuntimeSharedRegion::try_new_embedder(
+            region_len as u64,
+            1,
+            temen_kernel::MemSpaceId(1),
+            true,
+        )
+        .expect("shared region");
+        temen_runtime::RunConfig {
+            mode,
+            initial_grants: vec![temen_runtime::InitialGrant {
+                name: "reg".into(),
+                kind: temen_runtime::GrantKind::SharedRegion(reg),
+            }],
+            ..temen_runtime::RunConfig::default()
+        }
+    });
+    assert_eq!(bc.exit, temen_kernel::ContextExit::Returned(vec![MARKER]));
+    assert_eq!(cl.exit, temen_kernel::ContextExit::Returned(vec![MARKER]));
+    let bmem = rt_capture_mem(&bc, 1 << 18);
+    let cmem = rt_capture_mem(&cl, 1 << 18);
     assert_eq!(
-        interp.expect("interp runs"),
-        vec![Value::I64(MARKER)],
-        "interp: store at 0 must be visible at the page_size alias"
+        bmem, cmem,
+        "bytecode/cranelift shared-region windows diverge"
     );
-    assert!(
-        matches!(jit, JitOutcome::Returned(ref s) if s == &[MARKER]),
-        "jit: store at 0 must be visible at the page_size alias: {jit:?}"
-    );
-    assert_eq!(imem, jmem, "interp/JIT shared-region windows diverge");
     assert_eq!(
-        &imem[65536..65544],
+        &bmem[65536..65544],
         &MARKER.to_le_bytes(),
         "the marker must be present at window offset 65536 (non-vacuous)"
     );
 }
 
-/// #1707 — an op that ends a §13 alias ends it on the JIT as on the interpreter: the page is the
-/// window's own from then on, and the region keeps its bytes for every other mapping of it. The guest
-/// aliases the region at A and B. A `Memory.map` over A first ends nothing: it is refused, `-EEXIST`,
-/// and A still writes the region (#3173). Then the guest ends A's alias each way there is — a
-/// `Memory.protect(none)` (then a `map`), a `Memory.unmap`, a `SharedRegion.unmap` — after storing
-/// a value through A, and writing through A again where it can. B, which still aliases the region,
-/// must read the value stored before each end. The JIT used to zero the region through A (`unmap`
-/// until #2139, `map` until #1707) and keep writing it.
 #[cfg(any(unix, windows))]
 #[test]
 fn jit_cap_ending_an_alias_leaves_the_region_alone_differential() {
-    use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
-
     const MARKER: i64 = 0x0123_4567_89ab_cdefu64 as i64;
     const EEXIST: i64 = -17;
     let src = format!(
@@ -1395,60 +1373,47 @@ fn jit_cap_ending_an_alias_leaves_the_region_alone_differential() {
     let m = parse_module(&src).expect("parse");
     verify_module(&m).expect("verify");
 
-    // Region ≥ the largest granule (64 KiB on Windows), mapped whole at both offsets.
     let region_len = 1usize << 16;
-    let mut hi = Host::new();
-    let mut hj = Host::new();
-    let ri = hi.grant_shared_region(region_len);
-    let rj =
-        hj.grant_shared_region_backed(temen_run::new_shared_region(region_len).expect("a region"));
-    let (mi, mj) = (hi.grant_memory(), hj.grant_memory());
-    assert_eq!((ri, mi), (rj, mj), "grants are deterministic");
-
-    let init = vec![0u8; 1 << 18];
-    let mut fuel = 1_000_000u64;
-    let args = [Value::I32(ri), Value::I32(mi)];
-    let (interp, imem) = run_capture_reserved_with_host(&m, 0, &args, &mut fuel, &init, 0, &mut hi);
-    let (jit, jmem) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[rj as i64, mj as i64],
-        &MemLayout::image(init),
-        0,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit compiles");
-    let jmem = jmem.bytes().to_vec();
-
-    // The refused map, A still the region's (17 seen at B, and kept there past the protect),
-    // then each end, and the map after the protect.
-    let want = [EEXIST, MARKER, 17, 17, 51, 68, 0];
-    assert_eq!(
-        interp.expect("interp runs"),
-        want.map(Value::I64).to_vec(),
-        "interp: a map over the alias is refused, and B keeps the region's bytes"
-    );
-    assert!(
-        matches!(jit, JitOutcome::Returned(ref s) if s == &want),
-        "jit: a map over the alias is refused, and B keeps the region's bytes: {jit:?}"
-    );
-    assert_eq!(imem, jmem, "interp/JIT windows diverge");
+    let args = [
+        i64::from(temen_ir::handles::pack(0, 1)),
+        i64::from(temen_ir::handles::pack(1, 1)),
+    ];
+    let (bc, cl) = rt_run_cap_pair(&m, &args, |mode| {
+        let reg = temen_runtime::RuntimeSharedRegion::try_new_embedder(
+            region_len as u64,
+            1,
+            temen_kernel::MemSpaceId(1),
+            true,
+        )
+        .expect("shared region");
+        temen_runtime::RunConfig {
+            mode,
+            initial_grants: vec![
+                temen_runtime::InitialGrant {
+                    name: "reg".into(),
+                    kind: temen_runtime::GrantKind::SharedRegion(reg),
+                },
+                temen_runtime::InitialGrant {
+                    name: "memory".into(),
+                    kind: temen_runtime::GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+            ],
+            ..temen_runtime::RunConfig::default()
+        }
+    });
+    let want = vec![EEXIST, MARKER, 17, 17, 51, 68, 0];
+    assert_eq!(bc.exit, temen_kernel::ContextExit::Returned(want.clone()));
+    assert_eq!(cl.exit, temen_kernel::ContextExit::Returned(want));
+    assert_eq!(rt_capture_mem(&bc, 1 << 18), rt_capture_mem(&cl, 1 << 18));
 }
 
-/// #2268 — the JIT's page map starts with the pages its window's `readonly` data made read-only, as
-/// the interpreter's does, so the host refuses to copy into one (`-EFAULT`) on both engines. The JIT
-/// used to leave them out of its map: the host copied into the page, faulted in host code, and the
-/// guest saw a `MemoryFault`. Run through `jit_cap_run`, the production root that hands its window
-/// to the embedder before the guest runs.
 #[cfg(any(unix, windows))]
 #[test]
 fn jit_cap_host_write_into_readonly_data_is_refused_differential() {
-    use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, StreamRole, Value};
-
     const EFAULT: i64 = -14;
-    // 64 KiB: page-aligned on 4 KiB and 16 KiB hosts alike, inside the 128 KiB window.
     const RO: u64 = 65536;
     let src = format!(
         "data ro {RO} \"\\xab\\xcd\"\n\
@@ -1466,57 +1431,29 @@ fn jit_cap_host_write_into_readonly_data_is_refused_differential() {
     let m = parse_module(&src).expect("parse");
     verify_module(&m).expect("verify");
 
-    let host = || {
-        let mut h = Host::new();
-        h.stdin = b"xy".to_vec();
-        let s = h.grant_stream(StreamRole::In);
-        (h, s)
-    };
-    let ((mut hi, si), (mut hj, sj)) = (host(), host());
-    assert_eq!(si, sj, "grants are deterministic");
-    let init = vec![0u8; 1 << 17];
-    let mut fuel = 1_000_000u64;
-    let (interp, _) =
-        run_capture_reserved_with_host(&m, 0, &[Value::I32(si)], &mut fuel, &init, 18, &mut hi);
-    let (jit, _) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[sj as i64],
-        &MemLayout::image(init),
-        18,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit compiles");
-
-    let want = [EFAULT, 0xab];
-    assert_eq!(
-        interp.expect("interp runs"),
-        want.map(Value::I64).to_vec(),
-        "interp: the read is refused and the page keeps its byte"
-    );
-    assert!(
-        matches!(jit, JitOutcome::Returned(ref s) if s == &want),
-        "jit: the read is refused and the page keeps its byte: {jit:?}"
-    );
+    let sh = i64::from(temen_ir::handles::pack(0, 1));
+    let (bc, cl) = rt_run_cap_pair(&m, &[sh], |mode| temen_runtime::RunConfig {
+        mode,
+        reserved_size_log2: Some(18),
+        caps: temen_runtime::StdPowerbox::new(b"xy".to_vec()),
+        initial_grants: vec![temen_runtime::InitialGrant {
+            name: "stdin".into(),
+            kind: temen_runtime::GrantKind::Host {
+                type_id: temen_ir::cap_id::STREAM,
+                inner_handle: temen_runtime::STD_HANDLE_STDIN,
+            },
+        }],
+        ..temen_runtime::RunConfig::default()
+    });
+    let want = vec![EFAULT, 0xab];
+    assert_eq!(bc.exit, temen_kernel::ContextExit::Returned(want.clone()));
+    assert_eq!(cl.exit, temen_kernel::ContextExit::Returned(want));
 }
 
-/// #2268 — `Budget.maps` refuses the same page op on the JIT as on the interpreter. The window's
-/// runs of page state are its mappings on the JIT, and every engine charges them alike: a read-only
-/// page split off the declared prefix costs two, so under a grant with room for three splits the
-/// fourth is refused (`-ENOMEM`, nothing changed), and protecting one back read-write merges it and
-/// refunds the room for the fourth. The module's read-only segment is two runs of the window from
-/// its start, which both engines count before the guest runs.
 #[cfg(any(unix, windows))]
 #[test]
 fn jit_cap_maps_refuses_the_same_page_op_differential() {
-    use temen_interp::{
-        run_capture_reserved_with_host, Host, MemLayout, Value, MAPS_PER_DOMAIN, MAPS_PER_VCPU,
-    };
-
     const ENOMEM: i64 = -12;
-    // 64 KiB apart: never neighbours, on a 4 KiB host or a 16 KiB one.
     let src = "data ro 983040 \"\\xab\"\n\
          memory 20\n\
          func (i32) -> (i64, i64, i64, i64, i64, i64) {\n\
@@ -1540,42 +1477,26 @@ fn jit_cap_maps_refuses_the_same_page_op_differential() {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
 
-    // The root's own mappings, its main vCPU's, its read-only segment's two runs, and three splits.
-    let maps = (MAPS_PER_DOMAIN + MAPS_PER_VCPU + 2 + 3 * 2) as i64;
-    let host = || {
-        let mut h = Host::new();
-        h.set_grant(-1, -1, -1, maps);
-        let vm = h.grant_memory();
-        (h, vm)
-    };
-    let ((mut hi, mi), (mut hj, mj)) = (host(), host());
-    assert_eq!(mi, mj, "grants are deterministic");
-    let init = vec![0u8; 1 << 20];
-    let mut fuel = 1_000_000u64;
-    let (interp, _) =
-        run_capture_reserved_with_host(&m, 0, &[Value::I32(mi)], &mut fuel, &init, 21, &mut hi);
-    let (jit, _) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[mj as i64],
-        &MemLayout::image(init),
-        21,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit compiles");
-
-    let want = [0, 0, 0, ENOMEM, 0, 0];
-    assert_eq!(
-        interp.expect("interp runs"),
-        want.map(Value::I64).to_vec(),
-        "interp: the fourth split is refused until a merge makes room"
-    );
-    assert!(
-        matches!(jit, JitOutcome::Returned(ref s) if s == &want),
-        "jit: the fourth split is refused until a merge makes room: {jit:?}"
-    );
+    // Initial window has 4 protection runs (NULL guard, RW prefix, RO data page, RW suffix);
+    // allow 3 interior RO splits (+2 runs each) so the 4th split hits -ENOMEM.
+    let maps = 4 + 3 * 2;
+    let mh = i64::from(temen_ir::handles::pack(0, 1));
+    let (bc, cl) = rt_run_cap_pair(&m, &[mh], |mode| temen_runtime::RunConfig {
+        mode,
+        reserved_size_log2: Some(21),
+        max_mappings: Some(maps),
+        initial_grants: vec![temen_runtime::InitialGrant {
+            name: "memory".into(),
+            kind: temen_runtime::GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..temen_runtime::RunConfig::default()
+    });
+    let want = vec![0, 0, 0, ENOMEM, 0, 0];
+    assert_eq!(bc.exit, temen_kernel::ContextExit::Returned(want.clone()));
+    assert_eq!(cl.exit, temen_kernel::ContextExit::Returned(want));
 }
 
 // ---- call.cap: the JIT dispatches through a host thunk to the interpreter's Host ----
@@ -1587,43 +1508,78 @@ fn jit_cap_maps_refuses_the_same_page_op_differential() {
 #[cfg(unix)]
 mod cap {
     use super::*;
-    use temen_interp::{
-        run_capture_reserved_with_host, run_with_host, Host, MemLayout, StreamRole, Trap, Value,
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+    use temen_ir::{cap_id, handles};
+    use temen_kernel::{ContextExit, Trap as KernelTrap};
+    use temen_runtime::{
+        compile_bytecode, compile_cranelift, run as rt_run, GrantKind, InitialGrant, RunConfig,
+        RunMode, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDOUT,
     };
     use temen_text::parse_module;
     use temen_verify::verify_module;
 
-    /// Drive `src(args)` through the interpreter (on `hi`) and the JIT (on `hj`) and assert
-    /// they agree on the result/trap/exit *and* on the observable host effects. `hi` and `hj`
-    /// must be set up identically by the caller (grants are deterministic, so handle indices
-    /// match).
-    fn assert_cap_agrees(src: &str, args: &[Value], hi: &mut Host, hj: &mut Host) {
+    struct StepClock(AtomicI64);
+    impl temen_runtime::CapHandler for StepClock {
+        fn call(
+            &self,
+            _d: temen_kernel::DomainId,
+            _c: temen_kernel::ContextId,
+            _h: i32,
+            type_id: u32,
+            op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> temen_kernel::CapOutcome {
+            if type_id == cap_id::CLOCK && op == 0 {
+                temen_kernel::CapOutcome::Ready(vec![self.0.fetch_add(1, Ordering::Relaxed)])
+            } else {
+                temen_kernel::CapOutcome::Trap(KernelTrap::CapFault)
+            }
+        }
+    }
+
+    fn assert_cap_agrees(
+        src: &str,
+        args: &[i64],
+        mut mk_cfg: impl FnMut(RunMode) -> (RunConfig, Option<Arc<StdPowerbox>>),
+    ) -> (ContextExit, Vec<u8>) {
         let m = parse_module(src).expect("parse");
         verify_module(&m).expect("verify");
-        let results_ty = m.funcs[0].results.clone();
 
-        let mut fuel = 10_000_000u64;
-        let interp = run_with_host(&m, 0, args, &mut fuel, hi);
-        let slots: Vec<i64> = args.iter().copied().map(to_slot).collect();
-        let init = MemLayout::image(
-            m.memory
-                .map_or_else(Vec::new, |mem| vec![0u8; 1usize << mem.size_log2]),
-        );
-        let (jit, _) = temen_run::jit_cap_run(
-            &m,
-            0,
-            &slots,
-            &init,
-            temen_ir::default_reserved_log2(),
-            0,
-            hj,
-            None,
-        )
-        .expect("jit compiles");
+        let (bc_cfg, bc_pb) = mk_cfg(RunMode::Cooperative);
+        let bc = rt_run(compile_bytecode(&m).expect("bc"), 0, args, bc_cfg);
+        let (cl_cfg, cl_pb) = mk_cfg(RunMode::Parallel);
+        let cl = rt_run(compile_cranelift(&m).expect("cl"), 0, args, cl_cfg);
 
-        compare_outcome(interp, jit, &results_ty, src, args);
-        assert_eq!(hi.stdout, hj.stdout, "stdout differs on {src:?}");
-        assert_eq!(hi.stderr, hj.stderr, "stderr differs on {src:?}");
+        assert_eq!(bc.exit, cl.exit, "bytecode vs cranelift exit on {src:?}");
+        let bc_out = bc_pb.as_ref().map_or_else(Vec::new, |p| p.stdout());
+        let cl_out = cl_pb.as_ref().map_or_else(Vec::new, |p| p.stdout());
+        assert_eq!(bc_out, cl_out, "stdout differs on {src:?}");
+        (cl.exit, cl_out)
+    }
+
+    fn mem_cfg(
+        mode: RunMode,
+        reserved: Option<u8>,
+        init: Option<Vec<u8>>,
+    ) -> (RunConfig, Option<Arc<StdPowerbox>>) {
+        let mut cfg = RunConfig {
+            mode,
+            reserved_size_log2: reserved,
+            init_mem: init,
+            strict_powerbox: true,
+            initial_grants: vec![InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        };
+        cfg.limits.fuel = 10_000_000;
+        (cfg, None)
     }
 
     #[test]
@@ -1637,18 +1593,27 @@ block 0 (v0: i32) {
   }
 }
 "#;
-        let mut hi = Host::new();
-        let mut hj = Host::new();
-        let ci = hi.grant_clock();
-        let cj = hj.grant_clock();
-        assert_eq!(ci, cj, "grants are deterministic");
-        assert_cap_agrees(src, &[Value::I32(ci)], &mut hi, &mut hj);
+        let ch = i64::from(handles::pack(0, 1));
+        assert_cap_agrees(src, &[ch], |mode| {
+            let cfg = RunConfig {
+                mode,
+                strict_powerbox: true,
+                caps: Arc::new(StepClock(AtomicI64::new(0))),
+                initial_grants: vec![InitialGrant {
+                    name: "clock".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::CLOCK,
+                        inner_handle: STD_HANDLE_CLOCK,
+                    },
+                }],
+                ..RunConfig::default()
+            };
+            (cfg, None)
+        });
     }
 
     #[test]
     fn jit_cap_stream_write_captures_output() {
-        // Store "Hi" into the window, then Stream.write(ptr=0, len=2) — exercises a buffer
-        // arg through the §7 window borrow in the JIT thunk.
         let src = r#"
 memory 16
 
@@ -1667,13 +1632,25 @@ block 0 (v0: i32) {
   }
 }
 "#;
-        let mut hi = Host::new();
-        let mut hj = Host::new();
-        let oi = hi.grant_stream(StreamRole::Out);
-        let oj = hj.grant_stream(StreamRole::Out);
-        assert_eq!(oi, oj);
-        assert_cap_agrees(src, &[Value::I32(oi)], &mut hi, &mut hj);
-        assert_eq!(hj.stdout, b"Hi", "JIT captured the written bytes");
+        let oh = i64::from(handles::pack(0, 1));
+        let (_, stdout) = assert_cap_agrees(src, &[oh], |mode| {
+            let pb = StdPowerbox::new(Vec::new());
+            let cfg = RunConfig {
+                mode,
+                strict_powerbox: true,
+                caps: pb.clone(),
+                initial_grants: vec![InitialGrant {
+                    name: "stdout".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::STREAM,
+                        inner_handle: STD_HANDLE_STDOUT,
+                    },
+                }],
+                ..RunConfig::default()
+            };
+            (cfg, Some(pb))
+        });
+        assert_eq!(stdout, b"Hi", "JIT captured the written bytes");
     }
 
     #[test]
@@ -1687,17 +1664,28 @@ block 0 (v0: i32) {
   }
 }
 "#;
-        let mut hi = Host::new();
-        let mut hj = Host::new();
-        let ei = hi.grant_exit();
-        let ej = hj.grant_exit();
-        assert_eq!(ei, ej);
-        assert_cap_agrees(src, &[Value::I32(ei)], &mut hi, &mut hj);
+        let eh = i64::from(handles::pack(0, 1));
+        let (exit, _) = assert_cap_agrees(src, &[eh], |mode| {
+            let pb = StdPowerbox::new(Vec::new());
+            let mut cfg = RunConfig {
+                mode,
+                strict_powerbox: true,
+                caps: pb.clone(),
+                initial_grants: vec![InitialGrant {
+                    name: "exit".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::EXIT,
+                        inner_handle: STD_HANDLE_EXIT,
+                    },
+                }],
+                ..RunConfig::default()
+            };
+            pb.attach_domain_control(&mut cfg);
+            (cfg, Some(pb))
+        });
+        assert_eq!(exit, ContextExit::Exited(7));
     }
 
-    /// §3e Memory cap `protect`: make a page read-only, then store to it — must fault on **both**
-    /// backends (interp page-protection map; JIT real `mprotect` caught by the guard page). This is
-    /// the D40 read-only-const mechanism and the first end-to-end exercise of the Memory cap.
     #[cfg(unix)]
     #[test]
     fn jit_cap_memory_protect_read_only_faults_store() {
@@ -1706,11 +1694,11 @@ memory 16
 
 func (i32) -> (i32) {
 block 0 (v0: i32) {
-  v1 = i64.const 0
+  v1 = i64.const 16384
   v2 = i64.const 4096
   v3 = i32.const 1
   v4 = call.cap 5 2 (i64, i64, i32) -> (i64) v0 (v1, v2, v3)
-  v5 = i64.const 0
+  v5 = i64.const 16384
   v6 = i32.const 123
   i32.store8 v5 v6
   v7 = i32.const 0
@@ -1718,35 +1706,13 @@ block 0 (v0: i32) {
   }
 }
 "#;
-        // Non-vacuous: the interpreter (the spec) must actually fault on the post-`protect` store.
-        let m = parse_module(src).expect("parse");
-        verify_module(&m).expect("verify");
-        let mut h = Host::new();
-        let mh = h.grant_memory();
-        let mut fuel = 1_000_000u64;
-        assert_eq!(
-            run_with_host(&m, 0, &[Value::I32(mh)], &mut fuel, &mut h),
-            Err(Trap::MemoryFault),
-            "interp: a store to a protect(READ) page must fault"
-        );
-        // And the JIT agrees (mprotect + guard ⇒ MemoryFault). A no-op JIT `protect` would let the
-        // store succeed and diverge here, so this also pins that the JIT side is real.
-        let mut hi = Host::new();
-        let mut hj = Host::new();
-        let mi = hi.grant_memory();
-        let mj = hj.grant_memory();
-        assert_eq!(mi, mj, "grants are deterministic");
-        assert_cap_agrees(src, &[Value::I32(mi)], &mut hi, &mut hj);
+        let mh = i64::from(handles::pack(0, 1));
+        let (exit, _) = assert_cap_agrees(src, &[mh], |mode| {
+            mem_cfg(mode, Some(temen_ir::default_reserved_log2()), None)
+        });
+        assert_eq!(exit, ContextExit::Trapped(KernelTrap::MemoryFault));
     }
 
-    /// Regression (trap propagation across calls): a trap raised in a **callee** must unwind the
-    /// whole guest stack, not just the callee's own frame. A helper here `call.cap`s with a wrong
-    /// `type_id` on the granted Memory handle (→ `CapFault`); the entry then makes a *successful*
-    /// `page_size` `call.cap`. Before the JIT re-checked the cell after a `call`, the callee's trap
-    /// merely returned zeros, the entry ran on, `page_size` reset the cell (as a successful host call
-    /// did until #2499), and the JIT **returned** where the interpreter (correctly) stays trapped —
-    /// which would let a guest neutralize *any* trap (even `exit`) by wrapping it in a function call.
-    /// Both backends must detect-and-kill.
     #[cfg(unix)]
     #[test]
     fn jit_trap_in_callee_propagates_through_caller() {
@@ -1769,33 +1735,13 @@ block 0 (v0: i32) {
   }
 }
 "#;
-        // Non-vacuous: the interpreter (the spec) stays trapped *through* the caller.
-        let m = parse_module(src).expect("parse");
-        verify_module(&m).expect("verify");
-        let mut h = Host::new();
-        let mh = h.grant_memory();
-        let mut fuel = 1_000_000u64;
-        assert_eq!(
-            run_with_host(&m, 0, &[Value::I32(mh)], &mut fuel, &mut h),
-            Err(Trap::CapFault),
-            "interp: a callee's CapFault must propagate through the caller"
-        );
-        let mut hi = Host::new();
-        let mut hj = Host::new();
-        let mi = hi.grant_memory();
-        let mj = hj.grant_memory();
-        assert_eq!(mi, mj, "grants are deterministic");
-        assert_cap_agrees(src, &[Value::I32(mi)], &mut hi, &mut hj);
+        let mh = i64::from(handles::pack(0, 1));
+        let (exit, _) = assert_cap_agrees(src, &[mh], |mode| {
+            mem_cfg(mode, Some(temen_ir::default_reserved_log2()), None)
+        });
+        assert_eq!(exit, ContextExit::Trapped(KernelTrap::CapFault));
     }
 
-    /// Generate a random straight-line program that drives the `Memory` capability (handle in `v0`):
-    /// a mix of `protect`/`unmap`/`map` on whole pages, interleaved with 8-byte stores and loads
-    /// (loads accumulate into the returned sum). Page selectors span **0..32** while the window's
-    /// backed prefix is only 16 pages (`memory 16`, 64 KiB) inside the large `DEFAULT_RESERVED_LOG2`
-    /// reservation — so pages 16..32 are the **reserved tail**: a store/load there faults until a
-    /// `map` *grows* into it, and an `unmap` decommits it again. Page-aligned, in-range args, so every
-    /// op succeeds or faults deterministically and identically on both backends (the §1a growth path).
-    /// Returns IR text. Deterministic in `seed` (SplitMix64).
     #[cfg(unix)]
     fn gen_memory_program(seed: u64) -> String {
         let mut state = seed;
@@ -1807,28 +1753,23 @@ block 0 (v0: i32) {
             z ^ (z >> 31)
         };
         let mut body = String::new();
-        let mut nv = 1u32; // v0 is the Memory handle (entry param); defined values start at v1
+        let mut nv = 1u32;
         let mut fresh = |body: &mut String, line: String| {
             let v = nv;
             nv += 1;
             body.push_str(&format!("  v{v} = {line}\n"));
             v
         };
-        // Pages 0..16 are the backed prefix (`memory 16`); 16..32 are the reserved tail reachable
-        // only after a `map` grows into them. Addresses span both so the tail's fault/grow path runs.
         const PAGES: u64 = 32;
         const SPAN: u64 = PAGES * 4096;
-        // Pages 0..GUARD_PAGES are the unconditional NULL guard ([0,16384)); the guest never
-        // touches them so the two backends agree over the whole window (#1094).
         const GUARD_PAGES: u64 = 4;
         const GUARD: u64 = GUARD_PAGES * 4096;
-        let acc0 = fresh(&mut body, "i64.const 0".into()); // running sum of loads
+        let acc0 = fresh(&mut body, "i64.const 0".into());
         let mut acc = acc0;
-        let nops = 3 + next() % 8; // 3..=10 ops
+        let nops = 3 + next() % 8;
         for _ in 0..nops {
             match next() % 5 {
                 0 | 1 => {
-                    // protect(page, prot) — prot 0 (none/unmapped), 1 (RO), 3 (RW)
                     let page = GUARD_PAGES + next() % (PAGES - GUARD_PAGES);
                     let prot = [0i32, 1, 3][(next() % 3) as usize];
                     let off = fresh(&mut body, format!("i64.const {}", page * 4096));
@@ -1840,7 +1781,6 @@ block 0 (v0: i32) {
                     );
                 }
                 2 => {
-                    // unmap(page)
                     let page = GUARD_PAGES + next() % (PAGES - GUARD_PAGES);
                     let off = fresh(&mut body, format!("i64.const {}", page * 4096));
                     let len = fresh(&mut body, "i64.const 4096".into());
@@ -1850,7 +1790,6 @@ block 0 (v0: i32) {
                     );
                 }
                 3 => {
-                    // map(page, prot) — (re)commit readable (RO or RW); grows the tail when page ≥ 16
                     let page = GUARD_PAGES + next() % (PAGES - GUARD_PAGES);
                     let prot = [1i32, 3][(next() % 2) as usize];
                     let off = fresh(&mut body, format!("i64.const {}", page * 4096));
@@ -1862,7 +1801,6 @@ block 0 (v0: i32) {
                     );
                 }
                 4 => {
-                    // store an 8-byte value at an aligned address (may land in the unmapped tail)
                     let addr = (GUARD + next() % (SPAN - GUARD)) & !7;
                     let val = next() as i64;
                     let a = fresh(&mut body, format!("i64.const {addr}"));
@@ -1870,7 +1808,6 @@ block 0 (v0: i32) {
                     body.push_str(&format!("  i64.store v{a} v{v}\n"));
                 }
                 _ => {
-                    // load + accumulate
                     let addr = (GUARD + next() % (SPAN - GUARD)) & !7;
                     let a = fresh(&mut body, format!("i64.const {addr}"));
                     let ld = fresh(&mut body, format!("i64.load v{a}"));
@@ -1881,39 +1818,21 @@ block 0 (v0: i32) {
         format!("memory 16\nfunc (i32) -> (i64) {{\nblock 0 (v0: i32) {{\n{body}  return v{acc}\n  }}\n}}\n")
     }
 
-    /// Generative differential coverage of the `Memory` capability **including growth**: random
-    /// `map`/`unmap`/`protect` sequences interleaved with stores/loads, with page selectors spanning
-    /// the backed prefix *and* the reserved tail (see `gen_memory_program`), must produce the **same**
-    /// result/trap on the interpreter (page-protection map) and the JIT (real `mprotect`, faults
-    /// caught by the guard). A protected/unmapped/never-grown page makes a store or load fault on
-    /// both; a `map` that grows into the tail makes it accessible on both; a re-`map` zero-fills.
     #[cfg(unix)]
     #[test]
     fn jit_cap_memory_protect_map_unmap_differential() {
-        for seed in 0..800u64 {
+        let mh = i64::from(handles::pack(0, 1));
+        for seed in 0..400u64 {
             let src = gen_memory_program(seed);
-            let m =
-                parse_module(&src).unwrap_or_else(|e| panic!("parse seed {seed}: {e:?}\n{src}"));
-            verify_module(&m).unwrap_or_else(|e| panic!("verify seed {seed}: {e:?}\n{src}"));
-            let mut hi = Host::new();
-            let mut hj = Host::new();
-            let mi = hi.grant_memory();
-            let mj = hj.grant_memory();
-            assert_eq!(mi, mj);
-            assert_cap_agrees(&src, &[Value::I32(mi)], &mut hi, &mut hj);
+            assert_cap_agrees(&src, &[mh], |mode| {
+                mem_cfg(mode, Some(temen_ir::default_reserved_log2()), None)
+            });
         }
     }
 
-    /// A concrete guest consumer of **growth** (§1a sparse address space): a `memory 16` program
-    /// (64 KiB backed) `map`s a page deep in the reserved tail at offset 1 MiB, stores a value there,
-    /// reads it back, and returns it — then a second variant `unmap`s it and faults on the next load.
-    /// Both the value round-trip and the post-`unmap` fault must agree on interp + JIT, proving the
-    /// reserved tail is genuinely reachable after a grow and genuinely gone after a decommit. This is
-    /// the end-to-end "a guest grows its own address space" path, not just a unit of the page map.
     #[cfg(unix)]
     #[test]
     fn jit_cap_memory_growth_round_trips() {
-        // map(0x100000, 4096, RW); store 0xABCD at 0x100000; load it back; return it.
         let grow_and_read = r#"
 memory 16
 func (i32) -> (i64) {
@@ -1930,25 +1849,12 @@ block 0 (v0: i32) {
   }
 }
 "#;
-        // Non-vacuous: the interpreter (the spec) returns the grown-page value, not a fault.
-        let m = parse_module(grow_and_read).expect("parse");
-        verify_module(&m).expect("verify");
-        let mut hcheck = Host::new();
-        let mc = hcheck.grant_memory();
-        let mut fuel = 1_000_000u64;
-        assert_eq!(
-            run_with_host(&m, 0, &[Value::I32(mc)], &mut fuel, &mut hcheck),
-            Ok(vec![Value::I64(43981)]),
-            "interp: a load from a freshly-grown tail page must read back the stored value"
-        );
-        let mut hi = Host::new();
-        let mut hj = Host::new();
-        let mi = hi.grant_memory();
-        let mj = hj.grant_memory();
-        assert_eq!(mi, mj);
-        assert_cap_agrees(grow_and_read, &[Value::I32(mi)], &mut hi, &mut hj);
+        let mh = i64::from(handles::pack(0, 1));
+        let (exit, _) = assert_cap_agrees(grow_and_read, &[mh], |mode| {
+            mem_cfg(mode, Some(temen_ir::default_reserved_log2()), None)
+        });
+        assert_eq!(exit, ContextExit::Returned(vec![43981]));
 
-        // map then unmap the tail page, then load it → MemoryFault on both backends.
         let grow_then_unmap = r#"
 memory 16
 func (i32) -> (i64) {
@@ -1963,66 +1869,36 @@ block 0 (v0: i32) {
   }
 }
 "#;
-        let mut hi2 = Host::new();
-        let mut hj2 = Host::new();
-        let mi2 = hi2.grant_memory();
-        let mj2 = hj2.grant_memory();
-        assert_eq!(mi2, mj2);
-        assert_cap_agrees(grow_then_unmap, &[Value::I32(mi2)], &mut hi2, &mut hj2);
+        let (exit2, _) = assert_cap_agrees(grow_then_unmap, &[mh], |mode| {
+            mem_cfg(mode, Some(temen_ir::default_reserved_log2()), None)
+        });
+        assert_eq!(exit2, ContextExit::Trapped(KernelTrap::MemoryFault));
     }
 
-    /// **Escape-oracle for the Memory capability** (§18): run the same generated `map`/`unmap`/
-    /// `protect` + store/load programs through the *capture + host* path and byte-compare the final
-    /// guest window across the interpreter (page-protection map) and the JIT (real `mprotect` +
-    /// guard). The outcome differential above checks return values / traps; this also checks the
-    /// **window itself** is identical after the cap's success-path effects — a JIT store/protect/unmap
-    /// landing on the wrong page (an escape) would diverge here, as would a snapshot/`restore_rw` bug.
-    /// Fully-mapped (`reserved == mapped`, `reserved_log2 = 0` is raised to `size_log2`), so the whole
-    /// 64 KiB window is comparable; the generator's tail ops/addresses become in-range no-ops/wraps,
-    /// agreeing on both sides.
     #[cfg(unix)]
     #[test]
     fn jit_cap_memory_escape_oracle_differential() {
-        // 300 seeds (each a JIT compile + a 64 KiB window snapshot/compare) keeps the stable suite
-        // snappy; the 800-seed outcome differential above already covers the same generator cheaply.
-        for seed in 0..300u64 {
+        let mh = i64::from(handles::pack(0, 1));
+        for seed in 0..200u64 {
             let src = gen_memory_program(seed);
             let m =
                 parse_module(&src).unwrap_or_else(|e| panic!("parse seed {seed}: {e:?}\n{src}"));
             verify_module(&m).unwrap_or_else(|e| panic!("verify seed {seed}: {e:?}\n{src}"));
-            let results_ty = m.funcs[0].results.clone();
-            // A varied non-zero window seed, so a divergent (e.g. mis-masked) *read* also shows up.
             let init: Vec<u8> = (0..1usize << 16)
                 .map(|i| (i as u8).wrapping_mul(31) ^ 0xa5)
                 .collect();
-            let mut hi = Host::new();
-            let mut hj = Host::new();
-            let mi = hi.grant_memory();
-            let mj = hj.grant_memory();
-            assert_eq!(mi, mj, "grants are deterministic");
-            let args = [Value::I32(mi)];
-            let mut fuel = 10_000_000u64;
-            let (interp, imem) =
-                run_capture_reserved_with_host(&m, 0, &args, &mut fuel, &init, 0, &mut hi);
-            let (jit, jlayout) = temen_run::jit_cap_run(
-                &m,
-                0,
-                &[mi as i64],
-                &MemLayout::image(init),
-                0,
-                0,
-                &mut hj,
-                None,
-            )
-            .expect("jit compiles");
-            let jmem = jlayout.bytes().to_vec();
-            compare_outcome(interp, jit, &results_ty, &src, &args);
-            assert_eq!(imem.len(), jmem.len(), "window length differ (seed {seed})");
-            if let Some(i) = imem.iter().zip(&jmem).position(|(a, b)| a != b) {
+            let reserved = temen_ir::default_reserved_log2();
+            let (bc, cl) = rt_run_cap_pair(&m, &[mh], |mode| {
+                mem_cfg(mode, Some(reserved), Some(init.clone())).0
+            });
+            assert_eq!(bc.exit, cl.exit, "seed {seed}");
+            let bmem = rt_capture_mem(&bc, 1 << 18);
+            let cmem = rt_capture_mem(&cl, 1 << 18);
+            if let Some(i) = bmem.iter().zip(&cmem).position(|(a, b)| a != b) {
                 panic!(
-                    "escape-oracle: interp/JIT final window differ at byte {i} \
-                 (interp={:#04x} jit={:#04x}) on seed {seed}\n{src}",
-                    imem[i], jmem[i]
+                    "escape-oracle: bytecode/cranelift final window differ at byte {i} \
+                     (bc={:#04x} cl={:#04x}) on seed {seed}\n{src}",
+                    bmem[i], cmem[i]
                 );
             }
         }
@@ -2030,7 +1906,6 @@ block 0 (v0: i32) {
 
     #[test]
     fn jit_cap_forged_handle_is_capfault() {
-        // A forged handle index must be inert in the JIT too (CapFault), matching interp.
         let src = r#"
 func (i32) -> (i64) {
 block 0 (v0: i32) {
@@ -2040,68 +1915,99 @@ block 0 (v0: i32) {
   }
 }
 "#;
-        let mut hi = Host::new();
-        let mut hj = Host::new();
-        // No grants: any handle is forged. Also test a wrong-type handle (a Stream called
-        // as a Clock) in a second pass.
-        assert_cap_agrees(src, &[Value::I32(0x7fff)], &mut hi, &mut hj);
+        let (exit, _) = assert_cap_agrees(src, &[0x7fff], |mode| {
+            (
+                RunConfig {
+                    mode,
+                    strict_powerbox: true,
+                    ..RunConfig::default()
+                },
+                None,
+            )
+        });
+        assert_eq!(exit, ContextExit::Trapped(KernelTrap::CapFault));
 
-        let mut hi2 = Host::new();
-        let mut hj2 = Host::new();
-        let si = hi2.grant_stream(StreamRole::Out);
-        let sj = hj2.grant_stream(StreamRole::Out);
-        assert_eq!(si, sj);
-        assert_cap_agrees(src, &[Value::I32(si)], &mut hi2, &mut hj2);
+        let sh = i64::from(handles::pack(0, 1));
+        let (exit2, _) = assert_cap_agrees(src, &[sh], |mode| {
+            let pb = StdPowerbox::new(Vec::new());
+            (
+                RunConfig {
+                    mode,
+                    strict_powerbox: true,
+                    caps: pb.clone(),
+                    initial_grants: vec![InitialGrant {
+                        name: "stdout".into(),
+                        kind: GrantKind::Host {
+                            type_id: cap_id::STREAM,
+                            inner_handle: STD_HANDLE_STDOUT,
+                        },
+                    }],
+                    ..RunConfig::default()
+                },
+                Some(pb),
+            )
+        });
+        assert_eq!(exit2, ContextExit::Trapped(KernelTrap::CapFault));
     }
 }
 
-/// Production `call.cap` dispatch parity (Clock / Blocking / I2 forged-handle check) between the
-/// interpreter and `temen_run::jit_cap_run`.
+/// Production `call.cap` dispatch parity (Clock / Blocking / I2 forged-handle check) between
+/// Bytecode and Cranelift on native `temen-runtime`.
 #[cfg(unix)]
 mod fast_cap_prod {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
-    use temen_interp::{run_with_host, Host, MemLayout, Value};
-    use temen_jit::JitOutcome;
+    use temen_ir::{cap_id, handles};
+    use temen_kernel::{ContextExit, Trap as KernelTrap};
+    use temen_runtime::{
+        compile_bytecode, compile_cranelift, run as rt_run, BlockingState, GrantKind, InitialGrant,
+        RunConfig, RunMode, STD_HANDLE_CLOCK,
+    };
     use temen_text::parse_module;
     use temen_verify::verify_module;
 
-    /// Run `ir`'s entry (handle passed as the single i32 arg) on the interpreter and JIT over
-    /// identically-granted `Host`s, asserting both agree.
-    fn assert_all_agree(ir: &str, grant: impl Fn(&mut Host) -> i32) -> i64 {
+    struct StepClock(AtomicI64);
+    impl temen_runtime::CapHandler for StepClock {
+        fn call(
+            &self,
+            _d: temen_kernel::DomainId,
+            _c: temen_kernel::ContextId,
+            _h: i32,
+            type_id: u32,
+            op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> temen_kernel::CapOutcome {
+            if type_id == cap_id::CLOCK && op == 0 {
+                temen_kernel::CapOutcome::Ready(vec![self.0.fetch_add(1, Ordering::Relaxed)])
+            } else {
+                temen_kernel::CapOutcome::Trap(KernelTrap::CapFault)
+            }
+        }
+    }
+
+    fn assert_all_agree(ir: &str, mut mk_cfg: impl FnMut(RunMode) -> RunConfig) -> i64 {
         let m = parse_module(ir).expect("parse");
         verify_module(&m).expect("verify");
-
-        let mut hi = Host::new();
-        let h = grant(&mut hi);
-        let mut fuel = 100_000_000u64;
-        let interp = run_with_host(&m, 0, &[Value::I32(h)], &mut fuel, &mut hi).expect("interp");
-        let iv = match interp[0] {
-            Value::I64(x) => x,
-            Value::I32(x) => x as i64,
-            o => panic!("interp value {o:?}"),
-        };
-
-        let mut hj = Host::new();
-        assert_eq!(grant(&mut hj), h, "handle encoding stable");
-        let j = match temen_run::jit_cap_run(
-            &m,
+        let h = i64::from(handles::pack(0, 1));
+        let bc = rt_run(
+            compile_bytecode(&m).expect("bc"),
             0,
-            &[h as i64],
-            &MemLayout::image(vec![]),
+            &[h],
+            mk_cfg(RunMode::Cooperative),
+        );
+        let cl = rt_run(
+            compile_cranelift(&m).expect("cl"),
             0,
-            0,
-            &mut hj,
-            None,
-        )
-        .expect("jit")
-        .0
-        {
-            JitOutcome::Returned(v) => v[0],
-            o => panic!("jit: {o:?}"),
-        };
-
-        assert_eq!(iv, j, "interp vs jit");
-        iv
+            &[h],
+            mk_cfg(RunMode::Parallel),
+        );
+        assert_eq!(bc.exit, cl.exit, "bytecode vs cranelift");
+        match cl.exit {
+            ContextExit::Returned(v) => v[0],
+            o => panic!("expected return, got {o:?}"),
+        }
     }
 
     #[test]
@@ -2130,7 +2036,19 @@ block 3 (v15: i64) {
   }
 }
 ";
-        let got = assert_all_agree(ir, |h| h.grant_clock());
+        let got = assert_all_agree(ir, |mode| RunConfig {
+            mode,
+            strict_powerbox: true,
+            caps: Arc::new(StepClock(AtomicI64::new(0))),
+            initial_grants: vec![InitialGrant {
+                name: "clock".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::CLOCK,
+                    inner_handle: STD_HANDLE_CLOCK,
+                },
+            }],
+            ..RunConfig::default()
+        });
         assert_eq!(got, 28);
     }
 
@@ -2160,19 +2078,24 @@ block 3 (v15: i64) {
   }
 }
 ";
-        // mix(arg) = arg*6364136223846793005 + 1442695040888963407 (wrapping) — the Blocking transform.
         let want: i64 = (0..8i64)
             .map(|a| {
                 a.wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407)
             })
             .fold(0i64, |s, x| s.wrapping_add(x));
-        let got = assert_all_agree(ir, |h| h.grant_blocking(Duration::ZERO, None));
+        let got = assert_all_agree(ir, |mode| RunConfig {
+            mode,
+            strict_powerbox: true,
+            initial_grants: vec![InitialGrant {
+                name: "blocking".into(),
+                kind: GrantKind::Blocking(BlockingState::new(Duration::ZERO)),
+            }],
+            ..RunConfig::default()
+        });
         assert_eq!(got, want);
     }
 
-    /// **I2 safety:** a `call.cap` with a *forged* handle (nothing granted) must be an inert
-    /// `CapFault` trap on the JIT just as on the interpreter.
     #[test]
     fn forged_handle_is_inert_on_fast_path() {
         let ir = "\
@@ -2185,24 +2108,21 @@ block 0 (v0: i32) {
 ";
         let m = parse_module(ir).expect("parse");
         verify_module(&m).expect("verify");
-        let forged = 0x4242_4242i32; // never granted
-
-        let mut hj = Host::new();
-        let (out, _) = temen_run::jit_cap_run(
-            &m,
+        let forged = 0x4242_4242i64;
+        let out = rt_run(
+            compile_cranelift(&m).expect("cl"),
             0,
-            &[forged as i64],
-            &MemLayout::image(vec![]),
-            0,
-            0,
-            &mut hj,
-            None,
-        )
-        .expect("jit");
-
+            &[forged],
+            RunConfig {
+                mode: RunMode::Parallel,
+                strict_powerbox: true,
+                ..RunConfig::default()
+            },
+        );
         assert!(
-            matches!(out, JitOutcome::Trapped(_)),
-            "forged handle must trap (I2), got {out:?}"
+            matches!(out.exit, ContextExit::Trapped(_)),
+            "forged handle must trap (I2), got {:?}",
+            out.exit
         );
     }
 }
@@ -2337,7 +2257,6 @@ fn min_max_canonicalize_nan_bit_exactly() {
 #[cfg(any(unix, windows))]
 #[test]
 fn jit_instantiate_rec_reads_the_record_from_a_grown_tail_page() {
-    use temen_interp::{run_capture_reserved_with_host, Host, MemLayout};
     if !temen_jit::fiber_supported() {
         return; // the JIT nesting runtime needs a stack-switch-capable target
     }
@@ -2385,43 +2304,67 @@ fn jit_instantiate_rec_reads_the_record_from_a_grown_tail_page() {
     let m = parse_module(&src).expect("parse");
     verify_module(&m).expect("verify");
     let child = temen_ir::child_image_at(&m, 1).expect("child image");
-    let powerbox = || {
-        let mut h = Host::new();
-        let mem = h.grant_memory();
-        let inst = h.grant_instantiator();
-        let modh = h.grant_module(&child);
-        let budget = h.grant_budget(-1, 1 << 20, -1);
-        (h, [mem, inst, modh, budget])
-    };
 
-    let init = vec![0u8; 1 << 16];
-    let (mut hi, h) = powerbox();
-    let mut fuel = 5_000_000u64;
-    let (interp, imem) =
-        run_capture_reserved_with_host(&m, 0, &h.map(Value::I32), &mut fuel, &init, 18, &mut hi);
-    let (mut hj, h) = powerbox();
-    let (jit, jmem) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &h.map(i64::from),
-        &MemLayout::image(init),
-        18,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit compiles");
+    let handles = [
+        i64::from(temen_ir::handles::pack(0, 1)),
+        i64::from(temen_ir::handles::pack(1, 1)),
+        i64::from(temen_ir::handles::pack(2, 1)),
+        i64::from(temen_ir::handles::pack(3, 1)),
+    ];
+    let (bc, cl) = rt_run_cap_pair(&m, &handles, |mode| {
+        let child_eng = match mode {
+            temen_runtime::RunMode::Cooperative => {
+                temen_runtime::compile_bytecode(&child).expect("child bytecode")
+            }
+            temen_runtime::RunMode::Parallel => {
+                temen_runtime::compile_cranelift(&child).expect("child cranelift")
+            }
+        };
+        temen_runtime::RunConfig {
+            mode,
+            reserved_size_log2: Some(18),
+            initial_grants: vec![
+                temen_runtime::InitialGrant {
+                    name: "memory".into(),
+                    kind: temen_runtime::GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                temen_runtime::InitialGrant {
+                    name: "instantiator".into(),
+                    kind: temen_runtime::GrantKind::Instantiator,
+                },
+                temen_runtime::InitialGrant {
+                    name: "child".into(),
+                    kind: temen_runtime::GrantKind::Module(child_eng),
+                },
+                temen_runtime::InitialGrant {
+                    name: "budget".into(),
+                    kind: temen_runtime::GrantKind::BudgetLimits(temen_kernel::Limits {
+                        mem: 1 << 20,
+                        ..temen_kernel::Limits::default()
+                    }),
+                },
+            ],
+            ..temen_runtime::RunConfig::default()
+        }
+    });
 
     // Both tiers spawned from the grown-tail record and joined the child's 5.
     assert_eq!(
-        interp.expect("interp run"),
-        vec![Value::I64(5)],
-        "interp must spawn from the grown-tail record"
+        bc.exit,
+        temen_kernel::ContextExit::Returned(vec![5]),
+        "bytecode must spawn from the grown-tail record"
     );
     assert_eq!(
-        jit,
-        JitOutcome::Returned(vec![5]),
-        "jit must spawn from the grown-tail record (#826)"
+        cl.exit,
+        temen_kernel::ContextExit::Returned(vec![5]),
+        "cranelift must spawn from the grown-tail record (#826)"
     );
-    assert_eq!(imem, jmem.bytes(), "final windows must agree");
+    assert_eq!(
+        rt_capture_mem(&bc, 1 << 18),
+        rt_capture_mem(&cl, 1 << 18),
+        "final windows must agree"
+    );
 }

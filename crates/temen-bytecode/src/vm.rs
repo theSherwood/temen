@@ -670,8 +670,11 @@ struct Frame {
     /// Where to write results in the *caller's* register window (`usize::MAX` for root frame).
     ret_dst: usize,
     /// Whether this frame entered across a strict `Jit.invoke` barrier (`#1578`: forbids
-    /// `Instantiator` calls inside a seam-free leaf).
+    /// `Instantiator` calls and top-level `suspend` inside a seam-free leaf).
     invoke_barrier: bool,
+    /// Whether this frame was pushed by `Jit.invoke` (floors intra-Context `longjmp` so an
+    /// invoked unit can never jump across the host call into its invoker's `setjmp` checkpoint).
+    is_jit_invoke: bool,
 }
 
 /// One intra-Context `setjmp` checkpoint (never crosses Context boundaries).
@@ -766,6 +769,7 @@ impl ExecState {
                 base_reg: 0,
                 ret_dst: usize::MAX,
                 invoke_barrier: false,
+                is_jit_invoke: false,
             }],
             entry_pending_safepoint: true,
             pending: None,
@@ -847,6 +851,7 @@ impl ExecState {
             base_reg: new_base,
             ret_dst: p.base_reg + p.dst_reg as usize,
             invoke_barrier: false,
+            is_jit_invoke: false,
         });
         if let Some(ref mut tu) = self.tierup {
             if tu.samples_interp(func) {
@@ -896,6 +901,7 @@ impl ExecState {
             base_reg: new_base,
             ret_dst: p.base_reg + p.dst_reg as usize,
             invoke_barrier,
+            is_jit_invoke: true,
         });
         self.entry_pending_safepoint = true;
         Ok(())
@@ -1116,6 +1122,7 @@ impl ExecState {
             base_reg: new_base,
             ret_dst: usize::MAX,
             invoke_barrier: false,
+            is_jit_invoke: false,
         });
         self.entry_pending_safepoint = false;
         self.upcall_frames.push(self.frames.len());
@@ -1203,6 +1210,7 @@ impl ExecState {
             base_reg: 0,
             ret_dst: usize::MAX,
             invoke_barrier: false,
+            is_jit_invoke: false,
         });
         self.regs.clear();
         self.regs.resize(f.num_regs as usize, Reg::default());
@@ -1903,6 +1911,9 @@ fn step_inner<const SINGLE_STEP: bool>(
                 return Step::FiberResume { handle, val, block };
             }
             BcOp::Suspend { dst, val } => {
+                if state.in_invoke_barrier() {
+                    return Step::Finished(ContextExit::Trapped(Trap::FiberFault));
+                }
                 let v = r!(val).i64();
                 state.pending = Some(PendingResult {
                     base_reg: base,
@@ -1945,7 +1956,12 @@ fn step_inner<const SINGLE_STEP: bool>(
                     return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 };
                 let cp = state.setjmps[pos].clone();
-                if cp.frame_depth == 0 || cp.frame_depth > state.frames.len() {
+                if cp.frame_depth == 0
+                    || cp.frame_depth > state.frames.len()
+                    || state.frames[cp.frame_depth..]
+                        .iter()
+                        .any(|f| f.is_jit_invoke)
+                {
                     return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 }
                 // Discard any checkpoints deeper than the target frame, keep target reusable.
@@ -2029,6 +2045,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                     base_reg: new_base,
                     ret_dst: base + dst as usize,
                     invoke_barrier: false,
+                    is_jit_invoke: false,
                 });
                 if cur_unit_id == 0 {
                     if let Some(ref mut tu) = state.tierup {
@@ -2105,6 +2122,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                     base_reg: new_base,
                     ret_dst: base + dst as usize,
                     invoke_barrier: false,
+                    is_jit_invoke: false,
                 });
                 if target_unit_id == 0 {
                     if let Some(ref mut tu) = state.tierup {

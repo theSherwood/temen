@@ -330,21 +330,22 @@ fn generated_fiber_programs_never_panic_and_are_deterministic() {
     all(windows, target_arch = "x86_64")
 ))]
 fn generated_fiber_programs_agree_on_interp_and_jit() {
-    use temen_interp::{run_with_host, Host, MemLayout, Value};
-    use temen_jit::{JitError, JitOutcome};
+    use temen_kernel::ContextExit;
+    use temen_runtime::{
+        compile_bytecode, compile_cranelift, run as rt_run, BuildError, RunConfig, RunMode,
+    };
 
-    // A **low, symmetric fiber bound** on both backends: the root's `mem` grant (#2113) holds
-    // `MAX_FIBERS_Q` live fibers, `FIBER_STACK` each (#2112). Interp fibers are cheap heap
-    // `Vec<Frame>`s, but each JIT fiber `mmap`s a guard-paged native stack, so a program that creates
-    // thousands is `Ok` on the interp yet exhausts the OS map limit on the JIT. `fiber_new` charges
-    // the fiber *before* allocating its stack, so a bomb is a clean `FiberFault` on both — and an
-    // interp run that *completes* under it held ≤ `MAX_FIBERS_Q` fibers at once, bounding the JIT to
-    // that many stacks.
-    const MAX_FIBERS_Q: i64 = 64;
-    let granted = || {
-        let mut host = Host::new();
-        host.set_grant(MAX_FIBERS_Q * temen_ir::FIBER_STACK as i64, -1, -1, -1);
-        host
+    // A **low, symmetric fiber bound** on both backends: the root's `mem` limit holds
+    // `MAX_FIBERS_Q` live fibers, `FIBER_STACK` each (#2112).
+    const MAX_FIBERS_Q: u64 = 64;
+    let make_cfg = |mode: RunMode| {
+        let mut cfg = RunConfig {
+            mode,
+            ..RunConfig::default()
+        };
+        cfg.limits.mem = MAX_FIBERS_Q * temen_ir::FIBER_STACK;
+        cfg.limits.fuel = 20_000;
+        cfg
     };
 
     // Windows commits every page against the system commit limit (no overcommit), and the JIT's
@@ -357,53 +358,35 @@ fn generated_fiber_programs_agree_on_interp_and_jit() {
         let m = gen_module_acyclic(&mut rng);
         verify_module(&m).expect("generated module must verify");
 
-        // The fiber entry shape is `(i64 sp, i64 arg)`; a modest fuel keeps a runaway program's
-        // interp run short (it bails `OutOfFuel`) while completing every bounded one.
-        let args = [Value::I64(4096), Value::I64(1)];
-        let mut fuel = 20_000u64;
-        let mut host = granted();
-        let interp = run_with_host(&m, 0, &args, &mut fuel, &mut host);
+        let bc_eng = compile_bytecode(&m).expect("bytecode compiles verified fiber module");
+        let bc_out = rt_run(bc_eng, 0, &[4096, 1], make_cfg(RunMode::Cooperative));
 
-        // Only the JIT-safe (interp-terminating, fiber-bounded) programs are run on the JIT — see the
+        // Only the JIT-safe (terminating, fiber-bounded) programs are run on the JIT — see the
         // doc comment.
-        let Ok(vals) = interp else {
+        let ContextExit::Returned(want) = bc_out.exit else {
             continue;
         };
 
-        let mut jhost = granted();
-        let (jit, _) = match temen_run::jit_cap_run(
-            &m,
-            0,
-            &[4096, 1],
-            &MemLayout::image(Vec::new()),
-            temen_ir::DEFAULT_RESERVED_LOG2,
-            0,
-            &mut jhost,
-            None,
-        ) {
-            Ok(out) => out,
-            Err(JitError::Unsupported(_)) => continue, // off a fiber_rt target / an unlowered op
-            Err(JitError::Backend(msg)) if msg.contains("Allocation error") => continue, // transient host OOM (Windows commit limit), not a divergence
+        let cl_eng = match compile_cranelift(&m) {
+            Ok(e) => e,
+            Err(BuildError::Cranelift(ref k))
+                if k.to_string().contains("Allocation error")
+                    || k.to_string().contains("unsupported") =>
+            {
+                continue;
+            }
             Err(e) => panic!("JIT failed to compile a verified fiber module: {e:?}\n{m:#?}"),
         };
+        let cl_out = rt_run(cl_eng, 0, &[4096, 1], make_cfg(RunMode::Parallel));
 
-        match jit {
-            JitOutcome::Returned(slots) => {
-                let want: Vec<i64> = vals
-                    .iter()
-                    .map(|v| match v {
-                        Value::I32(x) => *x as i64,
-                        Value::I64(x) => *x,
-                        other => panic!("unexpected fiber result type {other:?}"),
-                    })
-                    .collect();
+        match cl_out.exit {
+            ContextExit::Returned(slots) => {
                 assert_eq!(
                     want, slots,
-                    "interp completed but the JIT diverged on a fiber program\n{m:#?}"
+                    "bytecode completed but Cranelift diverged on a fiber program\n{m:#?}"
                 );
             }
-            // The interp returned a value, so the program terminates; the JIT must too, identically.
-            other => panic!("interp returned {vals:?} but the JIT gave {other:?}\n{m:#?}"),
+            other => panic!("bytecode returned {want:?} but Cranelift gave {other:?}\n{m:#?}"),
         }
         compared += 1;
     }
@@ -441,7 +424,6 @@ fn generated_fiber_programs_agree_on_interp_and_jit() {
 fn generated_migration_schedules_agree_on_interp_and_jit() {
     use std::fmt::Write as _;
     use temen_interp::{run, Value};
-    use temen_interp::{Host, MemLayout};
     use temen_jit::JitOutcome;
 
     /// One generated step: executor `exec` (0 = root, 1.. = worker) resumes fiber `fiber` with a
@@ -596,21 +578,27 @@ fn generated_migration_schedules_agree_on_interp_and_jit() {
         let interp = run(&m, 0, &[], &mut fuel).unwrap_or_else(|t| {
             panic!("interp trapped on a by-construction-valid program: {t:?}\n{src}")
         });
-        // JIT — the real cross-thread stack switches; must match exactly, on both of its routes
-        // while both exist (#2958): today's thread runtime, and the kernel's, which runs every
-        // worker as a kernel task (#3078 slice 2), metered since #3080.
-        let mut jhost = Host::new();
-        let (jit_out, _) = temen_run::jit_cap_run(
-            &m,
+        // Cranelift JIT via temen_runtime.
+        let cl_eng = temen_runtime::compile_cranelift(&m).expect("jit compile");
+        let cl_out = temen_runtime::run(
+            cl_eng,
             0,
             &[],
-            &MemLayout::image(Vec::new()),
-            0,
-            0,
-            &mut jhost,
-            None,
-        )
-        .expect("jit compile/run");
+            temen_runtime::RunConfig {
+                mode: temen_runtime::RunMode::Parallel,
+                ..temen_runtime::RunConfig::default()
+            },
+        );
+        let jit_out = match cl_out.exit {
+            temen_kernel::ContextExit::Returned(v) => JitOutcome::Returned(v),
+            temen_kernel::ContextExit::Exited(_) => {
+                JitOutcome::Trapped(temen_jit::TrapKind::Unreachable)
+            }
+            temen_kernel::ContextExit::Trapped(t) => JitOutcome::Trapped(
+                temen_jit::TrapKind::from_code(t.code() as u32)
+                    .unwrap_or(temen_jit::TrapKind::Unreachable),
+            ),
+        };
         for (route, jit) in [jit_out].into_iter().enumerate() {
             #[cfg(not(windows))]
             let _ = route; // counted only where a stack reservation can fail transiently

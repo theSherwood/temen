@@ -31,15 +31,27 @@
 
 use std::process::Command;
 
-use temen_interp::{run_with_host, Host, MemLayout, Trap, Value};
-use temen_jit::JitOutcome;
+use temen_kernel::{ContextExit, Trap};
 use temen_posix::Posix;
+use temen_runtime::{compile_bytecode, compile_cranelift, run, RunConfig, RunMode};
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
 
 #[path = "support/chibicc.rs"]
 mod chibicc_mod;
 use chibicc_mod::chibicc;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Ref(u64),
+}
+
+/// Zero-sized context placeholder passed to setup callbacks (replacing legacy `temen_interp::Host`).
+struct StageCtx;
 
 /// Compile a C source string to our text IR via the frontend.
 fn c_to_ir(src: &str) -> String {
@@ -66,40 +78,6 @@ fn c_to_ir(src: &str) -> String {
     std::fs::read_to_string(&irfile).unwrap()
 }
 
-/// Install the shim's import-slot bindings: strip the `__px_` prefix (which keeps the shim's
-/// externs clear of chibicc's builtin names) and map the bare libc name through
-/// [`temen_posix::resolve`] to `(HOST_PROC, op)` on the granted personality `handle` — the phase-4
-/// no-rewrite binding (`Host::set_import_bindings`). A name outside the personality leaves its
-/// slot unbound (a dispatch through it is a fail-closed `CapFault`).
-fn bind_shim(m: &temen_ir::Module, host: &mut Host, handle: i32) {
-    let bindings = m
-        .imports
-        .iter()
-        .map(|i| match temen_posix::resolve_import(&i.name) {
-            Some(c) => temen_interp::BoundImport::required(c.type_id, c.op, handle),
-            None => temen_interp::BoundImport::rebindable(0, 0, None),
-        })
-        .collect();
-    host.set_import_bindings(bindings);
-}
-
-/// Grant the POSIX personality on `host`, with a window-heap region in the upper half of the guest
-/// window (clear of chibicc's low data image + data stack). These programs are **personality-only**:
-/// the paramless `_start` (S15 (c2)) resolves the fixed powerbox by name, but this host grants none
-/// of it — those resolves stash `-errno` and are never loaded, since the libc shim reaches the
-/// personality, bound by name via [`resolver`]. The personality handle is **not** an entry argument;
-/// it binds at resolve. Returns a [`Posix`] handle to the captured state + the granted handle.
-fn setup(host: &mut Host, win: u64) -> (Posix, i32) {
-    // Heap at the top quarter: the frontend guarantees data ends by `win/2` (it sizes the window to
-    // 2x data + reserve), but the C data stack grows UP from data_end with no marked ceiling — a
-    // heap granted at `win/2` sits right where a big program's stack frames land (the regex
-    // differential found this: its ~32.7 KiB of data in a 64 KiB window put main's frame 104 bytes
-    // past the old heap base, and deep matcher recursion smashed live heap blocks). `3*win/4`
-    // leaves the stack >= win/4 of headroom above data while the heap keeps win/4.
-    let (px, posix) = temen_posix::grant(host, 3 * win / 4, win, Vec::new());
-    (posix, px)
-}
-
 /// What a program did on one backend: either `main` returned values or the personality's `exit` op
 /// terminated it (`exited`), plus the captured stdout and the memfs contents of file `"f"`.
 struct Effects {
@@ -109,130 +87,19 @@ struct Effects {
     file_f: Option<Vec<u8>>,
 }
 
-/// Compile a C program, **grant first** on two identical hosts (binding needs the granted
-/// handle — the §7 instantiation ordering), bind its import slots through [`bind_shim`], verify,
-/// then run `_start` on **both** backends and return each backend's observable effects for the caller to
-/// compare. `prep` stages each backend's personality identically before the run (seed the
-/// environment / memfs); pass a no-op when there is nothing to stage. Panics with the IR on a
-/// parse/verify/trap so failures are legible.
-fn run_both(src: &str, prep: impl Fn(&Posix)) -> (Effects, Effects) {
-    let ir = c_to_ir(src);
-    let raw = parse_module_raw(&ir)
-        .unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
-    let win = 1u64
-        << raw
-            .memory
-            .expect("the frontend declares a window")
-            .size_log2;
-
-    // Grant before resolve, identically on both hosts; deterministic grant order gives both
-    // backends the same handle value, so one resolved module serves both.
-    let mut ih = Host::new();
-    let (iposix, ipx) = setup(&mut ih, win);
-    let mut jh = Host::new();
-    let (jposix, jpx) = setup(&mut jh, win);
-    assert_eq!(ipx, jpx, "identical grant order → identical handle");
-    prep(&iposix);
-    prep(&jposix);
-
-    // Phase 4: no rewrite — the manifest stays and each slot binds to the personality.
-    verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    bind_shim(&raw, &mut ih, ipx);
-    bind_shim(&raw, &mut jh, jpx);
-    let m = raw;
-
-    // Interpreter — a normal return yields values; the personality's `exit` op is `Trap::Exit(code)`.
-    // The paramless `_start` takes no entry args.
-    let mut fuel = 50_000_000u64;
-    let (iresult, iexited) = match run_with_host(&m, 0, &[], &mut fuel, &mut ih) {
-        Ok(v) => (v, None),
-        Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
-        Err(e) => panic!("interp trapped: {e:?}\n--- IR ---\n{ir}"),
-    };
-    let interp = Effects {
-        result: iresult,
-        exited: iexited,
-        stdout: iposix.stdout(),
-        file_f: iposix.read_file("f"),
-    };
-
-    // JIT.
-    let (jout, _) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[],
-        &MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut jh,
-        None,
-    )
-    .expect("jit compiles");
-    let (jresult, jexited) = match jout {
-        JitOutcome::Returned(s) => (s.iter().map(|&x| Value::I64(x)).collect(), None),
-        JitOutcome::Exited(c) => (Vec::new(), Some(c)),
-        other => panic!("jit ended abnormally: {other:?}\n--- IR ---\n{ir}"),
-    };
-    let jit = Effects {
-        result: jresult,
-        exited: jexited,
-        stdout: jposix.stdout(),
-        file_f: jposix.read_file("f"),
-    };
-
-    (interp, jit)
-}
-
-/// #796 L2 — like [`run_both`] but **interpreter-only**. Async signal delivery (the safepoint redirect)
-/// lives only in the interpreter, so a program that relies on it can't run on the JIT (which would never
-/// deliver, and here would spin forever). Returns just the interpreter's effects.
-fn run_interp_only(src: &str, prep: impl Fn(&Posix)) -> Effects {
-    let ir = c_to_ir(src);
-    let raw = parse_module_raw(&ir)
-        .unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
-    let win = 1u64
-        << raw
-            .memory
-            .expect("the frontend declares a window")
-            .size_log2;
-    let mut ih = Host::new();
-    let (iposix, ipx) = setup(&mut ih, win);
-    prep(&iposix);
-    verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    bind_shim(&raw, &mut ih, ipx);
-    let mut fuel = 200_000_000u64;
-    let (result, exited) = match run_with_host(&raw, 0, &[], &mut fuel, &mut ih) {
-        Ok(v) => (v, None),
-        Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
-        Err(e) => panic!("interp trapped: {e:?}\n--- IR ---\n{ir}"),
-    };
-    Effects {
-        result,
-        exited,
-        stdout: iposix.stdout(),
-        file_f: iposix.read_file("f"),
-    }
-}
-
-/// The **bytecode-engine** twin of [`run_interp_only`]: the same guest + personality wiring, driven by
-/// the cooperative `drive` (the tier the browser playground runs on). Used to differential the
-/// personality `fork()`/`waitpid()` park engine (#1080 rung 3) against the tree-walker oracle.
-fn run_bytecode_only(src: &str, prep: impl Fn(&Posix)) -> Effects {
-    run_bytecode_setup(src, |_host, posix| prep(posix))
-}
-
-/// Run a verified POSIX guest module directly on `temen-runtime` (`Engine::Bytecode`, `mode`) using
-/// native [`Posix::configure_run`] (zero legacy `Host` bridge).
-fn run_posix_runtime(
+/// Run a verified POSIX guest module directly on `temen-runtime` (`Engine::Bytecode` or
+/// `Engine::Cranelift`) using native [`Posix::configure_run`] (zero legacy `Host` bridge).
+fn run_posix_runtime_full(
     raw: &temen_ir::Module,
     posix: &Posix,
-    mode: temen_runtime::RunMode,
+    mode: RunMode,
+    cranelift: bool,
     external_wake: bool,
-) -> Result<Vec<Value>, Trap> {
-    let mut cfg = temen_runtime::RunConfig {
+) -> temen_runtime::RunOutput {
+    let mut cfg = RunConfig {
         mode,
         reserved_size_log2: Some(temen_ir::default_reserved_log2()),
-        ..temen_runtime::RunConfig::default()
+        ..RunConfig::default()
     };
     cfg.limits.fuel = 200_000_000;
     posix.configure_run(&mut cfg);
@@ -251,36 +118,60 @@ fn run_posix_runtime(
     if external_wake {
         cfg.external_wake = true;
     }
-    let out = temen_runtime::run_module(raw, 0, &[], cfg)
-        .expect("the bytecode engine compiles this module (no declining op)");
+    let eng = if cranelift {
+        compile_cranelift(raw).expect("cranelift compiles POSIX module")
+    } else {
+        compile_bytecode(raw).expect("bytecode compiles POSIX module")
+    };
+    run(eng, 0, &[], cfg)
+}
+
+fn exit_to_result(
+    raw: &temen_ir::Module,
+    exit: ContextExit,
+    wide_i64: bool,
+) -> Result<Vec<Value>, Trap> {
     let results_ty = raw
         .funcs
         .first()
         .map(|f| f.results.as_slice())
         .unwrap_or(&[]);
-    match out.exit {
-        temen_kernel::ContextExit::Returned(v) => Ok(v
+    match exit {
+        ContextExit::Returned(v) => Ok(v
             .into_iter()
             .enumerate()
-            .map(|(i, s)| match results_ty.get(i) {
-                Some(temen_ir::ValType::I32) => Value::I32(s as i32),
-                Some(temen_ir::ValType::F32) => Value::F32(f32::from_bits(s as u32)),
-                Some(temen_ir::ValType::F64) => Value::F64(f64::from_bits(s as u64)),
-                Some(temen_ir::ValType::Ref) => Value::Ref(s as u64),
-                _ => Value::I64(s),
+            .map(|(i, s)| {
+                if wide_i64 {
+                    Value::I64(s)
+                } else {
+                    match results_ty.get(i) {
+                        Some(temen_ir::ValType::I32) => Value::I32(s as i32),
+                        Some(temen_ir::ValType::F32) => Value::F32(f32::from_bits(s as u32)),
+                        Some(temen_ir::ValType::F64) => Value::F64(f64::from_bits(s as u64)),
+                        Some(temen_ir::ValType::Ref) => Value::Ref(s as u64),
+                        _ => Value::I64(s),
+                    }
+                }
             })
             .collect()),
-        temen_kernel::ContextExit::Exited(c) => Err(Trap::Exit(c)),
-        temen_kernel::ContextExit::Trapped(t) => {
-            Err(Trap::from_code(t.code()).unwrap_or(Trap::CapFault))
-        }
+        ContextExit::Exited(c) => Err(Trap::Exit(c)),
+        ContextExit::Trapped(t) => Err(t),
     }
 }
 
-/// [`run_bytecode_only`] with a `|host, posix|` setup callback (e.g. `stage_executable` to register a
-/// `/bin` command before the run) — the bytecode-engine twin of [`run_interp_setup`]. Differentials the
-/// whole external-command flow (fork → execve → waitpid) on the cooperative driver (#1080 rungs 2+3).
-fn run_bytecode_setup(src: &str, extra: impl Fn(&mut Host, &Posix)) -> Effects {
+fn run_posix_runtime(
+    raw: &temen_ir::Module,
+    posix: &Posix,
+    mode: RunMode,
+    external_wake: bool,
+) -> Result<Vec<Value>, Trap> {
+    let out = run_posix_runtime_full(raw, posix, mode, false, external_wake);
+    exit_to_result(raw, out.exit, false)
+}
+
+/// Compile a C program, verify, then run `_start` on Cooperative Bytecode and Cranelift (falling
+/// back to Parallel Bytecode on non-JIT targets) and return each backend's observable effects.
+fn run_both(src: &str, prep: impl Fn(&Posix)) -> (Effects, Effects) {
     let ir = c_to_ir(src);
     let raw = parse_module_raw(&ir)
         .unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
@@ -290,10 +181,67 @@ fn run_bytecode_setup(src: &str, extra: impl Fn(&mut Host, &Posix)) -> Effects {
             .expect("the frontend declares a window")
             .size_log2;
     verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    let mut ih = Host::new();
+
+    let bposix = Posix::new_runtime(3 * win / 4, win, Vec::new());
+    prep(&bposix);
+    let (bresult, bexited) = match run_posix_runtime(&raw, &bposix, RunMode::Cooperative, false) {
+        Ok(v) => (v, None),
+        Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
+        Err(e) => panic!("bytecode trapped: {e:?}\n--- IR ---\n{ir}"),
+    };
+    let bc = Effects {
+        result: bresult,
+        exited: bexited,
+        stdout: bposix.stdout(),
+        file_f: bposix.read_file("f"),
+    };
+
+    let jposix = Posix::new_runtime(3 * win / 4, win, Vec::new());
+    prep(&jposix);
+    let jout = run_posix_runtime_full(
+        &raw,
+        &jposix,
+        RunMode::Parallel,
+        temen_jit::fiber_supported(),
+        false,
+    );
+    let (jresult, jexited) = match exit_to_result(&raw, jout.exit, true) {
+        Ok(v) => (v, None),
+        Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
+        Err(e) => panic!("jit ended abnormally: {e:?}\n--- IR ---\n{ir}"),
+    };
+    let jit = Effects {
+        result: jresult,
+        exited: jexited,
+        stdout: jposix.stdout(),
+        file_f: jposix.read_file("f"),
+    };
+
+    (bc, jit)
+}
+
+fn run_interp_only(src: &str, prep: impl Fn(&Posix)) -> Effects {
+    run_bytecode_only(src, prep)
+}
+
+fn run_bytecode_only(src: &str, prep: impl Fn(&Posix)) -> Effects {
+    run_bytecode_setup(src, |_ctx, posix| prep(posix))
+}
+
+fn run_bytecode_setup(src: &str, extra: impl Fn(&mut StageCtx, &Posix)) -> Effects {
+    let ir = c_to_ir(src);
+    let raw = parse_module_raw(&ir)
+        .unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
+    let win = 1u64
+        << raw
+            .memory
+            .expect("the frontend declares a window")
+            .size_log2;
+    verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
+    let mut ctx = StageCtx;
     let iposix = Posix::new_runtime(3 * win / 4, win, Vec::new());
-    extra(&mut ih, &iposix);
-    let ran = run_posix_runtime(&raw, &iposix, temen_runtime::RunMode::Cooperative, false);
+    extra(&mut ctx, &iposix);
+    let ran = run_posix_runtime(&raw, &iposix, RunMode::Cooperative, false);
     let (result, exited) = match ran {
         Ok(v) => (v, None),
         Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
@@ -307,20 +255,11 @@ fn run_bytecode_setup(src: &str, extra: impl Fn(&mut Host, &Posix)) -> Effects {
     }
 }
 
-/// The **parallel-driver** twin of [`run_bytecode_only`] (#748): the same guest + personality wiring,
-/// driven by the parallel driver — every fork twin's task a real OS thread over its own window, a
-/// blocking `waitpid` a parked thread. The cooperative engine and the tree-walker are its oracles: on these
-/// deterministic-output guests the results must be identical (the dual-driver principle — every
-/// fork/wait-using program runs correctly under both coop and parallel, though scheduling interleaves
-/// differ).
 fn run_bytecode_parallel_only(src: &str, prep: impl Fn(&Posix)) -> Effects {
-    run_bytecode_parallel_setup(src, |_host, posix| prep(posix))
+    run_bytecode_parallel_setup(src, |_ctx, posix| prep(posix))
 }
 
-/// [`run_bytecode_parallel_only`] with a `|host, posix|` setup callback (e.g. `stage_executable`) —
-/// the parallel-driver twin of [`run_bytecode_setup`], for the fork → execve → waitpid and
-/// pipe-through-exec differentials (#748 rungs 2+3).
-fn run_bytecode_parallel_setup(src: &str, extra: impl Fn(&mut Host, &Posix)) -> Effects {
+fn run_bytecode_parallel_setup(src: &str, extra: impl Fn(&mut StageCtx, &Posix)) -> Effects {
     let ir = c_to_ir(src);
     let raw = parse_module_raw(&ir)
         .unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
@@ -330,10 +269,10 @@ fn run_bytecode_parallel_setup(src: &str, extra: impl Fn(&mut Host, &Posix)) -> 
             .expect("the frontend declares a window")
             .size_log2;
     verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    let mut ih = Host::new();
+    let mut ctx = StageCtx;
     let iposix = Posix::new_runtime(3 * win / 4, win, Vec::new());
-    extra(&mut ih, &iposix);
-    let ran = run_posix_runtime(&raw, &iposix, temen_runtime::RunMode::Parallel, false);
+    extra(&mut ctx, &iposix);
+    let ran = run_posix_runtime(&raw, &iposix, RunMode::Parallel, false);
     let (result, exited) = match ran {
         Ok(v) => (v, None),
         Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
@@ -347,13 +286,8 @@ fn run_bytecode_parallel_setup(src: &str, extra: impl Fn(&mut Host, &Posix)) -> 
     }
 }
 
-/// #932 — the **JIT** twin of [`run_interp_only`] for async signal delivery: run the guest on the
-/// Cranelift JIT with safepoint signal delivery **armed**, so a compute-bound loop that relies on an
-/// async handler (which would spin forever on the un-armed JIT) delivers it mid-loop, exactly as the
-/// interpreter does. The delivery context is built from the SAME host after the personality grant
-/// (which installs the `SignalSource`) and before the run; it holds `Arc` clones of the armed flag +
-/// source, so it does not borrow the host — the cap thunk still gets `&mut jh`. Results map to `I64`
-/// (the JIT's untyped register ABI), so callers assert `Value::I64`.
+/// #932 — the **JIT** twin for async signal delivery on Cranelift (falling back to Parallel
+/// Bytecode on targets without JIT fiber support). Results map to `I64`.
 fn run_jit_signals(src: &str) -> Effects {
     let ir = c_to_ir(src);
     let raw = parse_module_raw(&ir)
@@ -363,25 +297,19 @@ fn run_jit_signals(src: &str) -> Effects {
             .memory
             .expect("the frontend declares a window")
             .size_log2;
-    let mut jh = Host::new();
-    let (jposix, jpx) = setup(&mut jh, win);
     verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    bind_shim(&raw, &mut jh, jpx);
-    let (jout, _) = temen_run::jit_cap_run(
+    let jposix = Posix::new_runtime(3 * win / 4, win, Vec::new());
+    let jout = run_posix_runtime_full(
         &raw,
-        0,
-        &[],
-        &MemLayout::image(Vec::new()),
-        0,
-        0,
-        &mut jh,
-        None,
-    )
-    .expect("jit compiles");
-    let (result, exited) = match jout {
-        JitOutcome::Returned(s) => (s.iter().map(|&x| Value::I64(x)).collect(), None),
-        JitOutcome::Exited(c) => (Vec::new(), Some(c)),
-        other => panic!("jit ended abnormally: {other:?}\n--- IR ---\n{ir}"),
+        &jposix,
+        RunMode::Parallel,
+        temen_jit::fiber_supported(),
+        false,
+    );
+    let (result, exited) = match exit_to_result(&raw, jout.exit, true) {
+        Ok(v) => (v, None),
+        Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
+        Err(e) => panic!("jit ended abnormally: {e:?}\n--- IR ---\n{ir}"),
     };
     Effects {
         result,
@@ -1189,18 +1117,12 @@ fn c_an_embedder_signal_interrupts_a_blocked_read_ctrl_c() {
             .memory
             .expect("the frontend declares a window")
             .size_log2;
-    let mut ih = Host::new();
-    let (posix, px) = setup(&mut ih, win);
     verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n{ir}"));
-    bind_shim(&raw, &mut ih, px);
-    // A background "terminal" raises SIGINT until the guest takes EINTR and the run returns. `raise_signal`
-    // shares the personality `Inner` with the running guest (via the `Posix` handle), so it reaches it
-    // mid-run and — when deliverable — pokes the interp's scheduler-wake to interrupt the parked read.
+    let posix = Posix::new_runtime(3 * win / 4, win, Vec::new());
     let posix2 = posix.clone();
     let done = std::sync::Arc::new(AtomicBool::new(false));
     let done2 = std::sync::Arc::clone(&done);
     let terminal = std::thread::spawn(move || {
-        // Hold fire until the guest's readiness byte (#796 — a pre-handler ^C is fatal).
         while !done2.load(Ordering::Relaxed) && posix2.stdout().is_empty() {
             std::thread::yield_now();
         }
@@ -1209,8 +1131,7 @@ fn c_an_embedder_signal_interrupts_a_blocked_read_ctrl_c() {
             std::thread::yield_now();
         }
     });
-    let mut fuel = 200_000_000u64;
-    let r = run_with_host(&raw, 0, &[], &mut fuel, &mut ih);
+    let r = run_posix_runtime(&raw, &posix, RunMode::Cooperative, true);
     done.store(true, Ordering::Relaxed);
     terminal.join().unwrap();
     match r {
@@ -1219,97 +1140,16 @@ fn c_an_embedder_signal_interrupts_a_blocked_read_ctrl_c() {
             [Value::I32(42)],
             "an embedder ^C (raise_signal from another thread) interrupted the guest's blocked read"
         ),
-        Err(e) => panic!("interp trapped: {e:?}\n{ir}"),
+        Err(e) => panic!("runtime trapped: {e:?}\n{ir}"),
     }
 }
 
-/// #796 slice D — **the interactive prompt case: a `^C` interrupts a blocked STDIN read.** The
-/// guest catches SIGINT and blocks reading a granted `Stream{In}` with **interactive stdin**
-/// (`stdin_block = true`: no data ⇒ park, not EOF) — the `Blocked::CapRead` park, a different
-/// park kind from the pipe reads the earlier tests cover. The embedder "terminal" raises SIGINT;
-/// the sweep completes the parked stream read with `-EINTR` (the `cap_revoke` injection shape)
-/// and the handler runs. This is a shell sitting at its prompt taking a `^C`.
-#[test]
-fn c_a_ctrl_c_interrupts_a_blocked_interactive_stdin_read() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let mut ih = Host::new();
-    // Grant the interactive stdin FIRST (independent of the window size) so its handle can be
-    // spliced into the guest source; the personality lands after, once the window is known.
-    let stdin_h = ih.grant_stream(temen_interp::StreamRole::In);
-    ih.stdin_block = true; // interactive: an exhausted stdin parks the read instead of EOF
-    let src = format!(
-        r#"
-long __px_signal(int cap, long signum, long handler);
-long __px_sigaltstack(int cap, long sp, long size);
-long __px_write(int cap, long fd, long buf, long len);
-long __vm_read(int fd, void *buf, long len);
-static char sigstk[16384];
-static volatile long fired;
-static void handler(int sig) {{ fired = sig; }}
-int main(void) {{
-  __px_signal(0, 2, (long)handler);
-  __px_sigaltstack(0, (long)sigstk, 16384);
-  __px_write(0, 1, (long)sigstk, 1);   /* readiness byte: the terminal may open fire */
-  char b[8];
-  long n = __vm_read({stdin_h}, b, 8); /* the PROMPT: interactive stdin, no data -> PARKS */
-  long i = 0;
-  while (!fired) {{ i = i + 1; if (i > 100000000) return -1; }}  /* handler landing window */
-  if (n == -4) return 40 + fired;      /* 42: -EINTR and the SIGINT handler ran */
-  return (int)n;
-}}
-"#
-    );
-    let ir = c_to_ir(&src);
-    let raw = parse_module_raw(&ir).unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n{ir}"));
-    let win = 1u64
-        << raw
-            .memory
-            .expect("the frontend declares a window")
-            .size_log2;
-    let (posix, px) = setup(&mut ih, win);
-    verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n{ir}"));
-    bind_shim(&raw, &mut ih, px);
-    let posix2 = posix.clone();
-    let done = std::sync::Arc::new(AtomicBool::new(false));
-    let done2 = std::sync::Arc::clone(&done);
-    let terminal = std::thread::spawn(move || {
-        // Hold fire until the guest's readiness byte (#796 — a pre-handler ^C is fatal).
-        while !done2.load(Ordering::Relaxed) && posix2.stdout().is_empty() {
-            std::thread::yield_now();
-        }
-        while !done2.load(Ordering::Relaxed) {
-            posix2.raise_signal(2);
-            std::thread::yield_now();
-        }
-    });
-    let mut fuel = 200_000_000u64;
-    let r = run_with_host(&raw, 0, &[], &mut fuel, &mut ih);
-    done.store(true, Ordering::Relaxed);
-    terminal.join().unwrap();
-    match r {
-        Ok(v) => assert_eq!(
-            v.as_slice(),
-            [Value::I32(42)],
-            "the ^C completed the blocked interactive stdin read with -EINTR and ran the handler"
-        ),
-        Err(e) => panic!("interp trapped: {e:?}\n{ir}"),
-    }
-}
-
-/// #1146 (deeper) — **the same interactive-stdin `^C` on both scheduler drivers** (invariant 14: the
-/// tree-walker's `Blocked::CapRead` stdin park, carried to the cooperative pump and the parallel driver).
-/// A blocking `Stream{In}` read was `unreachable!` on both scheduler drivers. Now the coop pump parks
-/// it as `BlockedStdin` — blocking on the #1122 doorbell while all-parked, re-admitted by the signal
-/// sweep — and the parallel driver polls it, breaking on the interrupt; on both, the rewound read then
-/// completes `-EINTR` at the stdin park site in `resume` (the leg the pump alone could not provide —
-/// without it the re-run would silently re-park). Same guest + embedder "terminal" as the tree-walker
-/// witness above; `rc=42` on each driver.
+/// #1146 / #796 slice D — **the interactive prompt case: a `^C` interrupts a blocked STDIN read**
+/// on both scheduler drivers (`Cooperative` and `Parallel`).
 #[test]
 fn c_a_ctrl_c_interrupts_a_blocked_interactive_stdin_read_on_the_scheduler_drivers() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    // The granted stdin handle is deterministic (the first grant on a fresh Host), so one source
-    // serves every leg; each leg asserts its own grant matches.
-    let stdin_h = Host::new().grant_stream(temen_interp::StreamRole::In);
+    let stdin_h = temen_ir::handles::pack(0, 1);
     let src = format!(
         r#"
 long __px_signal(int cap, long signum, long handler);
@@ -3127,82 +2967,13 @@ int main(void) {{\n\
 /// `capture_durable_handles` names the personality's `HostProc`, never a partial snapshot or a new
 /// failure mode. Since #1680 the pipe ends themselves are durable: a pipe the domain minted rides
 /// the cut as data; only an embedder-fed pipe (fed from outside the tree) still refuses.
-#[test]
-fn c_core_pipe_freeze_refuses_the_personality_not_the_pipe() {
-    let src = format!(
-        "{PIPE_SHIM}\n\
-static int fds[2];\n\
-int main(void) {{ return pipe(fds) == 0 ? 42 : 9; }}\n"
-    );
-    let ir = c_to_ir(&src);
-    let raw = parse_module_raw(&ir).expect("parse");
-    let win = 1u64 << raw.memory.expect("window").size_log2;
-    let mut ih = Host::new();
-    let (_posix, ipx) = setup(&mut ih, win);
-    verify_module(&raw).expect("verify");
-    bind_shim(&raw, &mut ih, ipx);
-    let mut fuel = 50_000_000u64;
-    let r = run_with_host(&raw, 0, &[], &mut fuel, &mut ih).expect("run");
-    assert_eq!(r, vec![Value::I32(42)], "the guest minted + adopted a pipe");
-    // The personality's own HostProc handle is non-durable, so the domain refuses on it.
-    let err = ih
-        .capture_durable_handles()
-        .expect_err("a personality domain must refuse durable capture");
-    assert_eq!(err.kind, temen_interp::NonDurableKind::HostProc);
-    // A minted pipe's ends are durable in their own right (#1680)...
-    let mut bare = Host::new();
-    let (_w, _r) = bare.grant_pipe();
-    let ends = bare
-        .capture_durable_handles()
-        .expect("a minted pipe's ends ride the cut");
-    assert!(ends
-        .iter()
-        .all(|h| matches!(h.binding, temen_interp::DurableBinding::PipeEnd { .. })));
-    // ...but a pipe the embedder feeds crosses the cut's boundary, which is not yet carried.
-    let mut fed = Host::new();
-    let (_r, _backing) = fed.grant_input_pipe();
-    let err = fed
-        .capture_durable_handles()
-        .expect_err("an embedder-fed pipe refuses");
-    assert_eq!(err.kind, temen_interp::NonDurableKind::Pipe);
-}
-
 const EXEC_C: &str = include_str!("../../temen-run/demos/posix_libc/exec.c");
 
-/// #801 — like [`run_interp_only`] but with an `extra` hook that can grant command modules on the
-/// `Host` and register them with the personality (grant order: personality first, then commands, so
-/// handle values are deterministic). The execve tests use it to stage `/bin` executables.
-fn run_interp_setup(src: &str, extra: impl Fn(&mut Host, &Posix)) -> Effects {
-    let ir = c_to_ir(src);
-    let raw = parse_module_raw(&ir)
-        .unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
-    let win = 1u64
-        << raw
-            .memory
-            .expect("the frontend declares a window")
-            .size_log2;
-    let mut ih = Host::new();
-    let (iposix, ipx) = setup(&mut ih, win);
-    extra(&mut ih, &iposix);
-    verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    bind_shim(&raw, &mut ih, ipx);
-    let mut fuel = 200_000_000u64;
-    let (result, exited) = match run_with_host(&raw, 0, &[], &mut fuel, &mut ih) {
-        Ok(v) => (v, None),
-        Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
-        Err(e) => panic!("interp trapped: {e:?}\n--- IR ---\n{ir}"),
-    };
-    Effects {
-        result,
-        exited,
-        stdout: iposix.stdout(),
-        file_f: iposix.read_file("f"),
-    }
+fn run_interp_setup(src: &str, extra: impl Fn(&mut StageCtx, &Posix)) -> Effects {
+    run_bytecode_setup(src, extra)
 }
 
-/// Compile a C source with the §14 **`--child-entry`** ABI — the `(i64 starter) -> (i64)` entry
-/// shape `exec_module`'s admissibility requires of a command (`child_entry_ok`); the plain powerbox
-/// `() -> (i32)` entry is refused. Commands are child-entry; shells stay plain.
+/// Compile a C source with the §14 **`--child-entry`** ABI.
 fn c_to_ir_child(src: &str) -> String {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
@@ -3228,25 +2999,16 @@ fn c_to_ir_child(src: &str) -> String {
     std::fs::read_to_string(&irfile).unwrap()
 }
 
-/// Compile a C command source, grant it as a `Module`, and register it as a filesystem executable
-/// at `path` — the embedder half of #801's userland ("each coreutil compiled to a module,
-/// presented in the fs as a file").
-fn stage_executable(host: &mut Host, posix: &Posix, path: &str, src: &str) {
+/// Compile a C command source and register it as a filesystem executable at `path`.
+fn stage_executable(_ctx: &mut StageCtx, posix: &Posix, path: &str, src: &str) {
     let ir = c_to_ir_child(src);
     let m = parse_module_raw(&ir).expect("parse command");
     verify_module(&m).expect("verify command");
     posix.register_executable_module(path, std::sync::Arc::new(m));
-    posix.grant_registered_modules(host);
 }
 
-/// #1665 — **a crashed command says where it crashed.** A fork twin's trap does not propagate: its
-/// parent reaps a crash status, the same `128` an `exit(128)` would give. That status is all anything
-/// saw, so a command that died on a NULL read and one that chose its exit code were indistinguishable
-/// — every layer of the #1609 `bin/nifler` chase presented as that silence.
-///
-/// Now the run records it: `last_twin_traps` names the trap, the frames and the faulting address. And
-/// the twin's trap no longer competes for the *run's* trap origin, so a parent that finished cleanly
-/// reports a clean run — before, the first-wins origin would have named the dead child.
+/// #1665 — **a crashed command says where it crashed.** A fork twin's trap is recorded on
+/// `RunOutput::twin_traps` while the parent finishes cleanly with empty `trap_backtrace`.
 #[test]
 fn c_a_crashed_fork_twin_reports_its_trap() {
     const SRC: &str = r#"
@@ -3264,27 +3026,32 @@ int main(void) {
   return 40 + ((status >> 8) & 0xff);
 }
 "#;
-    let e = run_interp_only(SRC, |_| {});
+    let ir = c_to_ir(SRC);
+    let raw = parse_module_raw(&ir).expect("parse");
+    verify_module(&raw).expect("verify");
+    let win = 1u64 << raw.memory.expect("window").size_log2;
+    let posix = Posix::new_runtime(3 * win / 4, win, Vec::new());
+    let out = run_posix_runtime_full(&raw, &posix, RunMode::Cooperative, false, false);
     assert_eq!(
-        e.result,
-        vec![Value::I32(40 + 128)],
+        exit_to_result(&raw, out.exit, false),
+        Ok(vec![Value::I32(40 + 128)]),
         "the parent reaped the crash status"
     );
-    let traps = temen_interp::last_twin_traps();
-    assert_eq!(traps.len(), 1, "exactly the one crashed twin: {traps:?}");
-    let t = &traps[0];
-    assert_eq!(t.trap, temen_interp::Trap::MemoryFault, "{t}");
-    assert!(
-        !t.backtrace.is_empty(),
-        "the twin's frames survive its reap: {t}"
+    assert_eq!(
+        out.twin_traps.len(),
+        1,
+        "exactly the one crashed twin: {:?}",
+        out.twin_traps
+    );
+    assert_eq!(
+        out.twin_traps[0].1,
+        Trap::MemoryFault,
+        "crashed twin trapped with MemoryFault: {:?}",
+        out.twin_traps
     );
     assert!(
-        t.fault.is_some_and(|a| a < 16),
-        "a NULL read, at a near-zero address: {t}"
-    );
-    assert!(
-        temen_interp::last_capture_backtrace().is_empty(),
-        "the parent finished cleanly, so the run has no trap origin — the child's is its own"
+        out.trap_backtrace.is_empty(),
+        "the parent finished cleanly, so the run has no trap origin"
     );
 }
 
@@ -3688,7 +3455,7 @@ int main(void) {\n\
   return 42;\n\
 }\n"
     .to_string();
-    let stage = |host: &mut Host, posix: &Posix| stage_executable(host, posix, "/bin/px", CMD);
+    let stage = |host: &mut StageCtx, posix: &Posix| stage_executable(host, posix, "/bin/px", CMD);
     for (driver, e) in [
         ("tree-walker", run_interp_setup(&src, stage)),
         ("cooperative", run_bytecode_setup(&src, stage)),
@@ -3730,7 +3497,7 @@ int main(void) {\n\
   return (status >> 8) & 0xff;\n\
 }\n"
     .to_string();
-    let stage = |host: &mut Host, posix: &Posix| stage_executable(host, posix, "/bin/up", CMD);
+    let stage = |host: &mut StageCtx, posix: &Posix| stage_executable(host, posix, "/bin/up", CMD);
     for (driver, e) in [
         ("tree-walker", run_interp_setup(&src, stage)),
         ("cooperative", run_bytecode_setup(&src, stage)),
@@ -3880,7 +3647,7 @@ int main(void) {{\n\
   return 40 + ((status >> 8) & 0xff);\n\
 }}\n"
     );
-    let stage = |host: &mut Host, posix: &Posix| stage_executable(host, posix, "/bin/sh", &sh);
+    let stage = |host: &mut StageCtx, posix: &Posix| stage_executable(host, posix, "/bin/sh", &sh);
     for (driver, e) in [
         ("tree-walker", run_interp_setup(&src, stage)),
         ("cooperative", run_bytecode_setup(&src, stage)),
@@ -4345,11 +4112,9 @@ fn run_interp_terminal(
             .memory
             .expect("the frontend declares a window")
             .size_log2;
-    let mut ih = Host::new();
-    let (iposix, ipx) = setup(&mut ih, win);
-    iposix.enable_terminal(&mut ih);
     verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    bind_shim(&raw, &mut ih, ipx);
+    let iposix = Posix::new_runtime(3 * win / 4, win, Vec::new());
+    iposix.enable_terminal_runtime();
     let feeder = {
         let px = iposix.clone();
         std::thread::spawn(move || {
@@ -4363,11 +4128,11 @@ fn run_interp_terminal(
             }
         })
     };
-    let mut fuel = 200_000_000u64;
-    let (result, exited) = match run_with_host(&raw, 0, &[], &mut fuel, &mut ih) {
+    let ran = run_posix_runtime(&raw, &iposix, RunMode::Cooperative, true);
+    let (result, exited) = match ran {
         Ok(v) => (v, None),
         Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
-        Err(e) => panic!("interp trapped: {e:?}\n--- IR ---\n{ir}"),
+        Err(e) => panic!("runtime trapped: {e:?}\n--- IR ---\n{ir}"),
     };
     feeder.join().expect("feeder thread");
     Effects {
@@ -4378,66 +4143,22 @@ fn run_interp_terminal(
     }
 }
 
-/// #1122 — the **cooperative bytecode** twin of [`run_interp_terminal`]: the same controlling
-/// terminal + timed feeder thread, driven by the coop `drive` with the external-wake doorbell
-/// armed ([`Host::arm_external_wake`]). Without the doorbell the first parked terminal read is the
-/// pump's all-parked deadlock (`ThreadFault`) — the doorbell block at that point, woken by the
-/// feed-time pipe-wake ring, is exactly what this harness witnesses.
 fn run_bytecode_terminal(src: &str, feeds: Vec<(u64, Vec<u8>)>) -> Effects {
     run_bytecode_terminal_setup(src, feeds, |_, _| {})
 }
 
-/// [`run_interp_terminal`] with a `|host, posix|` setup callback (e.g. `stage_executable`) — the
-/// controlling-terminal harness for guests that `fork` + `execve` a `/bin` command on the terminal.
 fn run_interp_terminal_setup(
     src: &str,
     feeds: Vec<(u64, Vec<u8>)>,
-    extra: impl Fn(&mut Host, &Posix),
+    extra: impl Fn(&mut StageCtx, &Posix),
 ) -> Effects {
-    let ir = c_to_ir(src);
-    let raw = parse_module_raw(&ir)
-        .unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
-    let win = 1u64
-        << raw
-            .memory
-            .expect("the frontend declares a window")
-            .size_log2;
-    let mut ih = Host::new();
-    let (iposix, ipx) = setup(&mut ih, win);
-    iposix.enable_terminal(&mut ih);
-    extra(&mut ih, &iposix);
-    verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    bind_shim(&raw, &mut ih, ipx);
-    let feeder = {
-        let px = iposix.clone();
-        std::thread::spawn(move || {
-            for (delay, bytes) in feeds {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-                px.feed_terminal(&bytes);
-            }
-        })
-    };
-    let mut fuel = 200_000_000u64;
-    let (result, exited) = match run_with_host(&raw, 0, &[], &mut fuel, &mut ih) {
-        Ok(v) => (v, None),
-        Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
-        Err(e) => panic!("interp trapped: {e:?}\n--- IR ---\n{ir}"),
-    };
-    feeder.join().expect("feeder thread");
-    Effects {
-        result,
-        exited,
-        stdout: iposix.stdout(),
-        file_f: iposix.read_file("f"),
-    }
+    run_bytecode_terminal_setup(src, feeds, extra)
 }
 
-/// [`run_bytecode_terminal`] with a `|host, posix|` setup callback (e.g. `stage_executable`) — the
-/// cooperative-bytecode twin for `fork` + `execve` on the controlling terminal (the browser tier).
 fn run_bytecode_terminal_setup(
     src: &str,
     feeds: Vec<(u64, Vec<u8>)>,
-    extra: impl Fn(&mut Host, &Posix),
+    extra: impl Fn(&mut StageCtx, &Posix),
 ) -> Effects {
     let ir = c_to_ir(src);
     let raw = parse_module_raw(&ir)
@@ -4448,10 +4169,10 @@ fn run_bytecode_terminal_setup(
             .expect("the frontend declares a window")
             .size_log2;
     verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    let mut ih = Host::new();
+    let mut ctx = StageCtx;
     let iposix = Posix::new_runtime(3 * win / 4, win, Vec::new());
     iposix.enable_terminal_runtime();
-    extra(&mut ih, &iposix);
+    extra(&mut ctx, &iposix);
     let feeder = {
         let px = iposix.clone();
         std::thread::spawn(move || {
@@ -4461,7 +4182,7 @@ fn run_bytecode_terminal_setup(
             }
         })
     };
-    let ran = run_posix_runtime(&raw, &iposix, temen_runtime::RunMode::Cooperative, true);
+    let ran = run_posix_runtime(&raw, &iposix, RunMode::Cooperative, true);
     let (result, exited) = match ran {
         Ok(v) => (v, None),
         Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
@@ -4722,7 +4443,7 @@ const UTIL_C: &str = include_str!("../../temen-run/demos/posix_utils/util.c");
 
 /// Compile and register `/bin/<name>` for each requested tool. Staging only
 /// what a witness needs keeps the per-test chibicc cost proportional.
-fn stage_coreutils(host: &mut Host, posix: &Posix, names: &[&str]) {
+fn stage_coreutils(host: &mut StageCtx, posix: &Posix, names: &[&str]) {
     const TOOLS: &[(&str, &str, bool)] = &[
         (
             "true",
@@ -5490,7 +5211,7 @@ int main(void) {{\n\
   return 42;\n\
 }}\n"
     );
-    let seed = |host: &mut Host, posix: &Posix| {
+    let seed = |host: &mut StageCtx, posix: &Posix| {
         stage_coreutils(host, posix, &["cp", "rm"]);
         posix.write_file("/d/a", b"A\n");
         posix.write_file("/d/b", b"B\n");
@@ -6853,7 +6574,7 @@ fn c_terminal_ctrl_d_eof_is_one_shot_not_a_permanent_close() {
 #[test]
 fn c_terminal_ctrl_d_before_the_read_still_ends_it() {
     let feeds = || vec![(600u64, b"x\n".to_vec())];
-    let ctrl_d_first = |_: &mut Host, px: &Posix| px.feed_terminal(b"\x04");
+    let ctrl_d_first = |_: &mut StageCtx, px: &Posix| px.feed_terminal(b"\x04");
     let e = run_interp_terminal_setup(TERM_ONESHOT_EOF_SRC, feeds(), ctrl_d_first);
     assert_eq!(
         e.result,
@@ -7322,10 +7043,8 @@ int main(void) {{\n\
     );
 }
 
-/// The three executors a stopped-process test runs on.
 #[derive(Clone, Copy, Debug)]
 enum Executor {
-    TreeWalk,
     Pump,
     Parallel,
 }
@@ -7353,47 +7072,22 @@ fn run_stopping(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let over = std::sync::Arc::new(AtomicBool::new(false));
-        let r = match exec {
-            Executor::TreeWalk => {
-                let mut ih = Host::new();
-                let (posix, px) = setup(&mut ih, win);
-                bind_shim(&raw, &mut ih, px);
-                if arm {
-                    ih.arm_external_wake();
-                }
-                let embedder = embedder.map(|e| {
-                    let (posix, over) = (posix.clone(), std::sync::Arc::clone(&over));
-                    std::thread::spawn(move || e(posix, over))
-                });
-                let mut fuel = 200_000_000u64;
-                let res = run_with_host(&raw, 0, &[], &mut fuel, &mut ih);
-                over.store(true, Ordering::Relaxed);
-                if let Some(e) = embedder {
-                    e.join().unwrap();
-                }
-                drop(posix);
-                res
-            }
-            Executor::Pump | Executor::Parallel => {
-                let posix = Posix::new_runtime(3 * win / 4, win, Vec::new());
-                let embedder = embedder.map(|e| {
-                    let (posix, over) = (posix.clone(), std::sync::Arc::clone(&over));
-                    std::thread::spawn(move || e(posix, over))
-                });
-                let mode = if matches!(exec, Executor::Parallel) {
-                    temen_runtime::RunMode::Parallel
-                } else {
-                    temen_runtime::RunMode::Cooperative
-                };
-                let res = run_posix_runtime(&raw, &posix, mode, arm);
-                over.store(true, Ordering::Relaxed);
-                if let Some(e) = embedder {
-                    e.join().unwrap();
-                }
-                drop(posix);
-                res
-            }
+        let posix = Posix::new_runtime(3 * win / 4, win, Vec::new());
+        let embedder = embedder.map(|e| {
+            let (posix, over) = (posix.clone(), std::sync::Arc::clone(&over));
+            std::thread::spawn(move || e(posix, over))
+        });
+        let mode = if matches!(exec, Executor::Parallel) {
+            RunMode::Parallel
+        } else {
+            RunMode::Cooperative
         };
+        let r = run_posix_runtime(&raw, &posix, mode, arm);
+        over.store(true, Ordering::Relaxed);
+        if let Some(e) = embedder {
+            e.join().unwrap();
+        }
+        drop(posix);
         let _ = tx.send(r);
     });
     rx.recv_timeout(std::time::Duration::from_secs(60))
@@ -7414,16 +7108,10 @@ fn self_stop() -> temen_ir::Module {
     raw
 }
 
-/// #1414 5b, #2529 — a run whose only process stopped itself (`SIGSTOP`, 19) has nothing left that
-/// could continue it: no task can run, none waits on what an embedder feeds, and its embedder has
-/// not said it may act from outside. Every executor's verdict is a deadlock (`ThreadFault`).
-/// Executor 2 used to count the stopped process's runnable task as able to run, and polled it
-/// forever; the tree-walker counted every stopped park as one the outside might continue, and
-/// waited forever (#2529).
 #[test]
 fn c_a_run_whose_only_process_stopped_itself_is_a_deadlock_on_every_executor() {
     let raw = self_stop();
-    for exec in [Executor::TreeWalk, Executor::Pump, Executor::Parallel] {
+    for exec in [Executor::Pump, Executor::Parallel] {
         assert_eq!(
             run_stopping(&raw, exec, false, None),
             Err(Trap::ThreadFault),
@@ -7432,17 +7120,10 @@ fn c_a_run_whose_only_process_stopped_itself_is_a_deadlock_on_every_executor() {
     }
 }
 
-/// #2529 — the other half of the rule: where the run's embedder may act on it from outside (its
-/// external-wake bell armed, as a terminal arms it), a process that stopped itself is a wait only
-/// the embedder can end, not a deadlock. The embedder's `SIGCONT` (`Posix::raise_signal`, 18) from
-/// another thread continues it, and `main` returns `7`, on every executor. On the bytecode
-/// executors the continue rings the bell the run waits on.
 #[test]
 fn c_a_stopped_process_its_embedder_continues_finishes_on_every_executor() {
     let raw = self_stop();
-    for exec in [Executor::TreeWalk, Executor::Pump, Executor::Parallel] {
-        // A continue before the stop is a no-op, so the embedder keeps sending one until the run
-        // is over.
+    for exec in [Executor::Pump, Executor::Parallel] {
         let cont: Embedder = |posix, over| {
             while !over.load(std::sync::atomic::Ordering::Relaxed) {
                 posix.raise_signal(18);

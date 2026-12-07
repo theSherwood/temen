@@ -12,8 +12,6 @@ use temen_jit::{compile, compile_and_run_capture, compile_and_run_capture_reserv
 
 #[path = "support/detached_probe.rs"]
 mod detached_probe;
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 
 use detached_probe::Report;
 
@@ -334,31 +332,10 @@ block 0 (vs: i64) {{
     m
 }
 
-/// The probe root's report for `child` on every engine: the tree-walk oracle, each bytecode driver
-/// ([`drivers::ALL`]) and the Cranelift JIT.
+/// The probe root's report for `child` on every runtime engine (Cooperative Bytecode, Parallel
+/// Bytecode, and Cranelift).
 fn every_engine(child: &temen_ir::Module) -> Vec<(String, Report)> {
-    let root = detached_probe::root();
-    let powerbox = || {
-        let (host, args) = detached_probe::powerbox(child);
-        (host, args.map(Value::I32).to_vec())
-    };
-    let mut reports: Vec<(String, Report)> = drivers::ALL
-        .into_iter()
-        .map(|d| {
-            let ran = drivers::run_on(d, &root, &powerbox)
-                .unwrap_or_else(|| panic!("{d:?} declined the probe root"));
-            let r = ran
-                .result
-                .unwrap_or_else(|t| panic!("{d:?}: the probe root trapped: {t:?}"));
-            (format!("{d:?}"), Report::of_values(&r))
-        })
-        .collect();
-    let (jo, _) = detached_probe::run_jit(&root, child, &[]).expect("jit");
-    match jo {
-        JitOutcome::Returned(v) => reports.push(("Jit".into(), Report::of(&v))),
-        other => panic!("Jit: the probe root did not return: {other:?}"),
-    }
-    reports
+    detached_probe::run_every_engine(child)
 }
 
 /// A detached child stores at its window's top byte and loads it back: both land, identically on every

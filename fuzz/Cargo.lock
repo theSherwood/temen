@@ -864,6 +864,7 @@ dependencies = [
  "temen-interp",
  "temen-ir",
  "temen-jit",
+ "temen-kernel",
  "temen-llvm",
  "temen-mask",
  "temen-opt",

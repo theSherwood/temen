@@ -7,12 +7,13 @@
 
 use temen::{assemble, load};
 use temen_encode::{decode_module, encode_module};
-use temen_interp::{
-    run, run_with_host, run_with_host_fast, Host, MemLayout, StreamRole, Trap, Value,
+use temen_interp::{run, Trap, Value};
+use temen_ir::{cap_id, handles, BinOp, Inst, IntTy};
+use temen_kernel::{ContextExit, Trap as KernelTrap};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as rt_run, GrantKind, InitialGrant, RunConfig,
+    RunMode, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
 };
-use temen_ir::{BinOp, Inst, IntTy, DEFAULT_RESERVED_LOG2};
-use temen_jit::{JitOutcome, TrapKind};
-use temen_run::jit_cap_run;
 use temen_text::{parse_module, print_module};
 use temen_verify::{verify_module, VerifyError};
 
@@ -1741,6 +1742,15 @@ block 0 (v0: i32) {
 }
 "#;
 
+fn rt_run_cap(m: &temen_ir::Module, args: &[i64], cfg: RunConfig, cranelift: bool) -> ContextExit {
+    let eng = if cranelift {
+        compile_cranelift(m).expect("cranelift compile")
+    } else {
+        compile_bytecode(m).expect("bytecode compile")
+    };
+    rt_run(eng, 0, args, cfg).exit
+}
+
 #[test]
 fn cap_stream_write_captures_output() {
     let m = parse_module(CAP_WRITE).expect("parse");
@@ -1749,12 +1759,25 @@ fn cap_stream_write_captures_output() {
     assert_eq!(m, decode_module(&encode_module(&m)).unwrap(), "binary");
     assert_eq!(m, parse_module(&print_module(&m)).unwrap(), "text");
 
-    let mut host = Host::new();
-    let stdout = host.grant_stream(StreamRole::Out);
-    let mut fuel = 10_000u64;
-    let r = run_with_host(&m, 0, &[Value::I32(stdout)], &mut fuel, &mut host).unwrap();
-    assert_eq!(r, vec![Value::I64(2)], "write returns the byte count");
-    assert_eq!(host.stdout, b"Hi", "host captured the written bytes");
+    let pb = StdPowerbox::new(Vec::new());
+    let cfg = RunConfig {
+        caps: pb.clone(),
+        initial_grants: vec![InitialGrant {
+            name: "stdout".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDOUT,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let h = i64::from(handles::pack(0, 1));
+    assert_eq!(
+        rt_run_cap(&m, &[h], cfg, false),
+        ContextExit::Returned(vec![2]),
+        "write returns the byte count"
+    );
+    assert_eq!(pb.stdout(), b"Hi", "host captured the written bytes");
 }
 
 // read(ptr=16384, len=4) from the Stream handle, then load the first byte back.
@@ -1777,14 +1800,22 @@ block 0 (v0: i32) {
 fn cap_stream_read_fills_memory() {
     let m = parse_module(CAP_READ).unwrap();
     verify_module(&m).unwrap();
-    let mut host = Host::new();
-    host.stdin = b"ABCD".to_vec();
-    let stdin = host.grant_stream(StreamRole::In);
-    let mut fuel = 10_000u64;
-    let r = run_with_host(&m, 0, &[Value::I32(stdin)], &mut fuel, &mut host).unwrap();
+    let pb = StdPowerbox::new(b"ABCD".to_vec());
+    let cfg = RunConfig {
+        caps: pb,
+        initial_grants: vec![InitialGrant {
+            name: "stdin".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDIN,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let h = i64::from(handles::pack(0, 1));
     assert_eq!(
-        r,
-        vec![Value::I32(65)],
+        rt_run_cap(&m, &[h], cfg, false),
+        ContextExit::Returned(vec![65]),
         "first byte 'A' read into the window"
     );
 }
@@ -1804,11 +1835,21 @@ block 0 (v0: i32) {
 fn cap_exit_traps_with_code() {
     let m = parse_module(CAP_EXIT).unwrap();
     verify_module(&m).unwrap();
-    let mut host = Host::new();
-    let exit = host.grant_exit();
-    let mut fuel = 1000u64;
-    let r = run_with_host(&m, 0, &[Value::I32(exit)], &mut fuel, &mut host);
-    assert_eq!(r, Err(Trap::Exit(7)));
+    let pb = StdPowerbox::new(Vec::new());
+    let mut cfg = RunConfig {
+        caps: pb.clone(),
+        initial_grants: vec![InitialGrant {
+            name: "exit".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::EXIT,
+                inner_handle: STD_HANDLE_EXIT,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    pb.attach_domain_control(&mut cfg);
+    let h = i64::from(handles::pack(0, 1));
+    assert_eq!(rt_run_cap(&m, &[h], cfg, false), ContextExit::Exited(7));
 }
 
 const CAP_CLOCK: &str = r#"
@@ -1823,16 +1864,50 @@ block 0 (v0: i32) {
 
 #[test]
 fn cap_clock_is_deterministic_and_monotonic() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    struct StepClock(AtomicI64);
+    impl temen_runtime::CapHandler for StepClock {
+        fn call(
+            &self,
+            _d: temen_kernel::DomainId,
+            _c: temen_kernel::ContextId,
+            _h: i32,
+            type_id: u32,
+            op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> temen_kernel::CapOutcome {
+            if type_id == cap_id::CLOCK && op == 0 {
+                temen_kernel::CapOutcome::Ready(vec![self.0.fetch_add(1, Ordering::Relaxed)])
+            } else {
+                temen_kernel::CapOutcome::Trap(KernelTrap::CapFault)
+            }
+        }
+    }
     let m = parse_module(CAP_CLOCK).unwrap();
     verify_module(&m).unwrap();
-    let mut host = Host::new();
-    let clk = host.grant_clock();
-    let mut fuel = 1000u64;
-    let a = run_with_host(&m, 0, &[Value::I32(clk)], &mut fuel, &mut host).unwrap();
-    let mut fuel = 1000u64;
-    let b = run_with_host(&m, 0, &[Value::I32(clk)], &mut fuel, &mut host).unwrap();
-    assert_eq!(a, vec![Value::I64(0)]);
-    assert_eq!(b, vec![Value::I64(1)], "clock advances deterministically");
+    let clk = std::sync::Arc::new(StepClock(AtomicI64::new(0)));
+    let make_cfg = || RunConfig {
+        caps: clk.clone(),
+        initial_grants: vec![InitialGrant {
+            name: "clock".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::CLOCK,
+                inner_handle: STD_HANDLE_CLOCK,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let h = i64::from(handles::pack(0, 1));
+    assert_eq!(
+        rt_run_cap(&m, &[h], make_cfg(), false),
+        ContextExit::Returned(vec![0])
+    );
+    assert_eq!(
+        rt_run_cap(&m, &[h], make_cfg(), false),
+        ContextExit::Returned(vec![1]),
+        "clock advances deterministically"
+    );
 }
 
 #[test]
@@ -1843,53 +1918,74 @@ fn cap_forged_wrong_type_and_closed_handles_are_inert() {
     verify_module(&m).unwrap();
 
     // (a) A forged index into an empty table.
-    let mut host = Host::new();
-    let mut fuel = 1000u64;
+    let cfg = RunConfig {
+        strict_powerbox: true,
+        caps: StdPowerbox::new(Vec::new()),
+        ..RunConfig::default()
+    };
     assert_eq!(
-        run_with_host(&m, 0, &[Value::I32(0x7fff)], &mut fuel, &mut host),
-        Err(Trap::CapFault),
+        rt_run_cap(&m, &[0x7fff], cfg, false),
+        ContextExit::Trapped(KernelTrap::CapFault),
     );
 
     // (b) A real handle of the WRONG interface type (a Stream invoked as a Clock).
-    let mut host = Host::new();
-    let stream = host.grant_stream(StreamRole::Out);
-    let mut fuel = 1000u64;
+    let cfg = RunConfig {
+        strict_powerbox: true,
+        caps: StdPowerbox::new(Vec::new()),
+        initial_grants: vec![InitialGrant {
+            name: "stdout".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDOUT,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let stream = i64::from(handles::pack(0, 1));
     assert_eq!(
-        run_with_host(&m, 0, &[Value::I32(stream)], &mut fuel, &mut host),
-        Err(Trap::CapFault),
+        rt_run_cap(&m, &[stream], cfg, false),
+        ContextExit::Trapped(KernelTrap::CapFault),
     );
 
     // (c) A closed handle — dead generation. Since I41 (graceful revocation) a once-valid
-    // revoked handle completes with the probeable `-EBADF` errno (the same value the §3.6
-    // revocation-unpark delivers) instead of trapping — still inert, still no escape; the
-    // trap stays reserved for the forgery in (a) and the type confusion in (b).
-    let mut host = Host::new();
-    let clk = host.grant_clock();
-    host.close(clk);
-    let mut fuel = 1000u64;
+    // revoked handle completes with the probeable `-EBADF` errno (-9) instead of trapping.
+    let cfg = RunConfig {
+        strict_powerbox: true,
+        caps: StdPowerbox::new(Vec::new()),
+        initial_slot_generations: vec![1],
+        ..RunConfig::default()
+    };
+    let clk = i64::from(handles::pack(0, 1));
     assert_eq!(
-        run_with_host(&m, 0, &[Value::I32(clk)], &mut fuel, &mut host),
-        Ok(vec![Value::I64(-9)]),
+        rt_run_cap(&m, &[clk], cfg, false),
+        ContextExit::Returned(vec![-9]),
     );
 }
 
 #[test]
 fn cap_reusing_a_closed_slot_does_not_alias_old_handle() {
-    // Close a handle, then grant another (reusing the slot). The old handle value must
-    // still be inert — the per-slot generation advanced (ABA-safe). Since I41 the stale
-    // handle answers the revocation errno (it was once valid) rather than trapping; the
-    // point pinned here is that it must NEVER resolve to the new grant — a successful
-    // clock read (`0`) through the old handle would be the aliasing escape.
+    // Close a handle, then grant another (reusing slot 0 at generation 2). The old generation-1
+    // handle must answer `-EBADF` (-9) and never alias the new generation-2 grant.
     let m = parse_module(CAP_CLOCK).unwrap();
     verify_module(&m).unwrap();
-    let mut host = Host::new();
-    let old = host.grant_clock();
-    host.close(old);
-    let _new = host.grant_clock(); // reuses the freed slot, bumps its generation
-    let mut fuel = 1000u64;
+    let cfg = RunConfig {
+        strict_powerbox: true,
+        caps: StdPowerbox::new(Vec::new()),
+        initial_slot_generations: vec![2],
+        initial_grant_slots: vec![0],
+        initial_grants: vec![InitialGrant {
+            name: "clock".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::CLOCK,
+                inner_handle: STD_HANDLE_CLOCK,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let old = i64::from(handles::pack(0, 1));
     assert_eq!(
-        run_with_host(&m, 0, &[Value::I32(old)], &mut fuel, &mut host),
-        Ok(vec![Value::I64(-9)]),
+        rt_run_cap(&m, &[old], cfg, false),
+        ContextExit::Returned(vec![-9]),
         "stale handle must not alias the new grant in the same slot",
     );
 }
@@ -1913,12 +2009,25 @@ block 0 (v0: i32) {
 fn cap_buffer_out_of_range_is_efault_not_trap() {
     let m = parse_module(CAP_WRITE_OOB).unwrap();
     verify_module(&m).unwrap();
-    let mut host = Host::new();
-    let stdout = host.grant_stream(StreamRole::Out);
-    let mut fuel = 10_000u64;
-    let r = run_with_host(&m, 0, &[Value::I32(stdout)], &mut fuel, &mut host).unwrap();
-    assert_eq!(r, vec![Value::I64(-14)], "-EFAULT, a recoverable guest bug");
-    assert!(host.stdout.is_empty(), "nothing written on EFAULT");
+    let pb = StdPowerbox::new(Vec::new());
+    let cfg = RunConfig {
+        caps: pb.clone(),
+        initial_grants: vec![InitialGrant {
+            name: "stdout".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDOUT,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let stdout = i64::from(handles::pack(0, 1));
+    assert_eq!(
+        rt_run_cap(&m, &[stdout], cfg, false),
+        ContextExit::Returned(vec![-14]),
+        "-EFAULT, a recoverable guest bug"
+    );
+    assert!(pb.stdout().is_empty(), "nothing written on EFAULT");
 }
 
 #[test]
@@ -1935,14 +2044,9 @@ fn verifier_rejects_cap_call_non_i32_handle() {
 }
 
 // ---------------------------------------------------------------------------
-// ISSUES.md I41 — **graceful revocation** (formerly `revocation_errno.rs`; merged here so the
-// branch adds no extra heavy-link test binary — ISSUES.md I30): a `call.cap` through a handle
-// that was once granted and has since been revoked completes with the probeable `-EBADF` errno
-// the §3.6 revocation-unpark already delivers. The D37 trap stays reserved for a **forgery**
-// (a generation the slot never issued) and type-confusion on a **live** handle. No tombstone
-// storage: a slot's generation advances only at (re)grant, so every generation `1..=current`
-// was once live — a dead-but-issued generation IS the tombstone. Differential across all three
-// backends; the JIT case additionally exercises the D45 `Clock.now` fast-cap path.
+// ISSUES.md I41 — **graceful revocation**: a `call.cap` through a handle that was once granted and
+// has since been revoked completes with `-EBADF` (-9). Forgery and type-confusion on a live handle
+// stay `Trap::CapFault`. Differential across Cooperative Bytecode, Parallel Bytecode, and Cranelift.
 // ---------------------------------------------------------------------------
 
 /// `main(stream_h, clock_h)`: write through the stream handle, read the clock, and pack both
@@ -1964,8 +2068,8 @@ block 0 (vs: i32, vc: i32) {
 }
 "#;
 
-/// A **forged** handle — slot 200 with generation 5, never granted by any test host (a fresh
-/// powerbox grants two handles into slots 0/1) — must still trap: `(5 << 10) | 200 = 5320`.
+/// A **forged** handle — slot 200 with generation 5, never granted by any test host — must still
+/// trap: `(5 << 10) | 200 = 5320`.
 const FORGER: &str = r#"
 memory 12
 
@@ -1986,100 +2090,69 @@ fn rev_module(src: &str) -> temen_ir::Module {
     m
 }
 
-/// A host with a granted-then-revoked stdout stream and clock; returns `(host, hs, hc)`.
-fn revoked_host() -> (Host, i32, i32) {
-    let mut host = Host::new();
-    let hs = host.grant_stream(StreamRole::Out);
-    let hc = host.grant_clock();
-    host.close(hs);
-    host.close(hc);
-    (host, hs, hc)
-}
-
 /// A revoked-once-valid handle answers `-EBADF` on every backend — never a trap.
 #[test]
 fn a_revoked_handle_completes_with_an_errno_on_all_backends() {
     let m = rev_module(CALLER);
-    assert!(
-        temen_runtime::compile_bytecode(&m).is_ok(),
-        "the caller must run natively on the bytecode engine (a real 3-way differential)"
-    );
-    let expect = vec![Value::I64(-9 * 1000 + -9)];
-
-    let (mut hi, hs, hc) = revoked_host();
-    let mut fuel = 1_000_000u64;
-    let args = [Value::I32(hs), Value::I32(hc)];
-    assert_eq!(
-        run_with_host(&m, 0, &args, &mut fuel, &mut hi),
-        Ok(expect.clone())
-    );
-
-    let (mut hb, hs, hc) = revoked_host();
-    let mut fuel = 1_000_000u64;
-    let args = [Value::I32(hs), Value::I32(hc)];
-    assert_eq!(
-        temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut hb),
-        Some(Ok(expect))
-    );
-
-    let (mut hj, hs, hc) = revoked_host();
-    let (jout, _) = jit_cap_run(
-        &m,
-        0,
-        &[hs as i64, hc as i64],
-        &MemLayout::image(Vec::new()),
-        DEFAULT_RESERVED_LOG2,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit run");
-    assert_eq!(
-        jout,
-        JitOutcome::Returned(vec![-9009]),
-        "the JIT (incl. the Clock fast-cap path) answers the same errno"
-    );
+    let hs = i64::from(handles::pack(0, 1));
+    let hc = i64::from(handles::pack(1, 1));
+    for (mode, cl) in [
+        (RunMode::Cooperative, false),
+        (RunMode::Parallel, false),
+        (RunMode::Parallel, true),
+    ] {
+        let cfg = RunConfig {
+            mode,
+            strict_powerbox: true,
+            caps: StdPowerbox::new(Vec::new()),
+            initial_slot_generations: vec![1, 1],
+            ..RunConfig::default()
+        };
+        assert_eq!(
+            rt_run_cap(&m, &[hs, hc], cfg, cl),
+            ContextExit::Returned(vec![-9009]),
+            "mode={mode:?} cranelift={cl}: revoked handle answers -EBADF"
+        );
+    }
 }
 
 /// A forged handle — a generation the slot never issued — still traps on every backend (D37).
 #[test]
 fn a_forged_handle_still_traps_on_all_backends() {
     let m = rev_module(FORGER);
-    assert!(temen_runtime::compile_bytecode(&m).is_ok());
-
-    let mut hi = Host::new();
-    hi.grant_stream(StreamRole::Out);
-    hi.grant_clock();
-    let mut fuel = 1_000_000u64;
-    assert_eq!(
-        run_with_host(&m, 0, &[], &mut fuel, &mut hi),
-        Err(Trap::CapFault)
-    );
-
-    let mut hb = Host::new();
-    hb.grant_stream(StreamRole::Out);
-    hb.grant_clock();
-    let mut fuel = 1_000_000u64;
-    assert_eq!(
-        run_with_host_fast(&m, 0, &[], &mut fuel, &mut hb),
-        Err(Trap::CapFault)
-    );
-
-    let mut hj = Host::new();
-    hj.grant_stream(StreamRole::Out);
-    hj.grant_clock();
-    let (jout, _) = jit_cap_run(
-        &m,
-        0,
-        &[],
-        &MemLayout::image(Vec::new()),
-        DEFAULT_RESERVED_LOG2,
-        0,
-        &mut hj,
-        None,
-    )
-    .expect("jit run");
-    assert_eq!(jout, JitOutcome::Trapped(TrapKind::CapFault));
+    for (mode, cl) in [
+        (RunMode::Cooperative, false),
+        (RunMode::Parallel, false),
+        (RunMode::Parallel, true),
+    ] {
+        let cfg = RunConfig {
+            mode,
+            strict_powerbox: true,
+            caps: StdPowerbox::new(Vec::new()),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "stdout".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::STREAM,
+                        inner_handle: STD_HANDLE_STDOUT,
+                    },
+                },
+                InitialGrant {
+                    name: "clock".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::CLOCK,
+                        inner_handle: STD_HANDLE_CLOCK,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        };
+        assert_eq!(
+            rt_run_cap(&m, &[], cfg, cl),
+            ContextExit::Trapped(KernelTrap::CapFault),
+            "mode={mode:?} cranelift={cl}: forged handle must trap"
+        );
+    }
 }
 
 /// Type confusion on a **live** handle stays a trap: revocation softened exactly one failure
@@ -2088,12 +2161,34 @@ fn a_forged_handle_still_traps_on_all_backends() {
 fn a_wrong_type_use_of_a_live_handle_still_traps() {
     // The caller writes through its FIRST arg as a stream — hand it the (live) clock handle.
     let m = rev_module(CALLER);
-    let mut hi = Host::new();
-    let _hs = hi.grant_stream(StreamRole::Out);
-    let hc = hi.grant_clock();
-    let mut fuel = 1_000_000u64;
-    assert_eq!(
-        run_with_host(&m, 0, &[Value::I32(hc), Value::I32(hc)], &mut fuel, &mut hi),
-        Err(Trap::CapFault)
-    );
+    let hc = i64::from(handles::pack(1, 1));
+    for (mode, cl) in [(RunMode::Cooperative, false), (RunMode::Parallel, true)] {
+        let cfg = RunConfig {
+            mode,
+            strict_powerbox: true,
+            caps: StdPowerbox::new(Vec::new()),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "stdout".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::STREAM,
+                        inner_handle: STD_HANDLE_STDOUT,
+                    },
+                },
+                InitialGrant {
+                    name: "clock".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::CLOCK,
+                        inner_handle: STD_HANDLE_CLOCK,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        };
+        assert_eq!(
+            rt_run_cap(&m, &[hc, hc], cfg, cl),
+            ContextExit::Trapped(KernelTrap::CapFault),
+            "mode={mode:?} cranelift={cl}: type confusion must trap"
+        );
+    }
 }

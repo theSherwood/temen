@@ -59,20 +59,23 @@ block 0 () {{
             (w, (n + 1) as u32)
         }
     };
-    let mut host = temen_interp::Host::new();
-    let opts = temen_run::JitCapOpts {
-        fuel: Some(fuel),
-        ..temen_run::JitCapOpts::default()
+    let eng = temen_runtime::compile_cranelift(&m).expect("temen-runtime JIT compiles it");
+    let mut cfg = temen_runtime::RunConfig {
+        mode: temen_runtime::RunMode::Parallel,
+        ..temen_runtime::RunConfig::default()
     };
-    let (o, _) = temen_run::jit_cap_run_opts(
-        &m,
-        entry,
-        &[],
-        &temen_interp::MemLayout::image(Vec::new()),
-        &mut host,
-        opts,
-    )
-    .expect("temen-runtime JIT runs it");
+    cfg.limits.fuel = fuel;
+    let out = temen_runtime::run(eng, entry, &[], cfg);
+    let o = match out.exit {
+        temen_kernel::ContextExit::Returned(v) => JitOutcome::Returned(v),
+        temen_kernel::ContextExit::Exited(_) => {
+            JitOutcome::Trapped(temen_jit::TrapKind::Unreachable)
+        }
+        temen_kernel::ContextExit::Trapped(t) => JitOutcome::Trapped(
+            temen_jit::TrapKind::from_code(t.code() as u32)
+                .unwrap_or(temen_jit::TrapKind::Unreachable),
+        ),
+    };
     (o, m, entry)
 }
 

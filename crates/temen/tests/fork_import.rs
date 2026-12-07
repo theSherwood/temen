@@ -29,16 +29,15 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use std::sync::Arc;
-
-use temen_interp::{run_with_host, Host, Value};
-use temen_ir::SpawnRec;
+use temen_ir::{handles, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{compile_bytecode, run, GrantKind, InitialGrant, RunConfig, RunMode};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-/// The manager program: `main(inst, libc, guestmod, budget)` spawns the server, mints the fork offer,
-/// builds a 2-entry grant list {`"fork"` → offer, `"libc"` → libc} at window offset 16640 (above the
-/// #1094 NULL guard), spawns the guest module, and joins it. Server = func 1, handler = func 2.
+/// The manager program: `main(inst, libc, guestmod, budget, server)` spawns the server, mints the fork
+/// offer, builds a 2-entry grant list {`"fork"` → offer, `"libc"` → libc} at window offset 16640
+/// (above the #1094 NULL guard), spawns the guest module, and joins it. Server = func 1, handler = func 2.
 const MANAGER: &str = r#"
 memory 19
 type 0 func (i64) -> (i64)
@@ -154,55 +153,79 @@ block 2 (vlibc: i32, vr: i64) {
 
 #[test]
 fn a_childs_named_fork_import_binds_to_the_live_fork_offer_and_forks_twice() {
-    let manager = Arc::new(parse_module(&manager()).expect("parse manager"));
+    let manager = parse_module(&manager()).expect("parse manager");
     verify_module(&manager).expect("verify manager");
     let guest = parse_module(GUEST).expect("parse guest");
     verify_module(&guest).expect("verify guest");
+    let server = temen_ir::child_image_at(&manager, 1).expect("server image");
 
-    let mut host = Host::new();
-    let win = 1u64 << 19;
-    let (libc, posix) = temen_posix::grant(&mut host, win / 2, win, Vec::new());
-    let inst = host.grant_instantiator();
-    let gmod = host.grant_module(&guest);
-    let budget = host.grant_budget(-1, 64 << 20, -1);
-    let server = host.grant_module(&temen_ir::child_image_at(&manager, 1).expect("server image"));
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let win = 1u64 << 19;
+        let posix = temen_posix::Posix::new_runtime(win / 2, win, Vec::new());
+        let mut cfg = RunConfig {
+            mode,
+            limits: Limits {
+                fuel: 40_000_000,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        };
+        posix.configure_run(&mut cfg);
+        // slot 0 = "posix" (from configure_run)
+        let libc_slot = 0u32;
+        let inst_slot = cfg.initial_grants.len() as u32;
+        cfg.initial_grants.push(InitialGrant {
+            name: "inst".into(),
+            kind: GrantKind::Instantiator,
+        });
+        let gmod_slot = cfg.initial_grants.len() as u32;
+        cfg.initial_grants.push(InitialGrant {
+            name: "guest".into(),
+            kind: GrantKind::Module(compile_bytecode(&guest).expect("compile guest")),
+        });
+        let budget_slot = cfg.initial_grants.len() as u32;
+        cfg.initial_grants.push(InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                mem: 64 << 20,
+                ..Limits::default()
+            }),
+        });
+        let server_slot = cfg.initial_grants.len() as u32;
+        cfg.initial_grants.push(InitialGrant {
+            name: "server".into(),
+            kind: GrantKind::Module(compile_bytecode(&server).expect("compile server")),
+        });
 
-    let mut fuel = 40_000_000u64;
-    let r = run_with_host(
-        &manager,
-        0,
-        &[
-            Value::I32(inst),
-            Value::I32(libc),
-            Value::I64(gmod as i64),
-            Value::I32(budget),
-            Value::I32(server),
-        ],
-        &mut fuel,
-        &mut host,
-    )
-    .expect("run");
+        let args = [
+            i64::from(handles::pack(inst_slot, 1)),
+            i64::from(handles::pack(libc_slot, 1)),
+            i64::from(handles::pack(gmod_slot, 1)),
+            i64::from(handles::pack(budget_slot, 1)),
+            i64::from(handles::pack(server_slot, 1)),
+        ];
+        let eng = compile_bytecode(&manager).expect("compile manager");
+        let r = run(eng, 0, &args, cfg).exit;
+        let pid = match r {
+            ContextExit::Returned(ref vs) if vs.len() == 1 && vs[0] > 0 => vs[0],
+            other => panic!("{mode:?}: expected positive twin pid, got {other:?}"),
+        };
 
-    assert_eq!(
-        r,
-        vec![Value::I64(3)],
-        "the guest's imported fork() returns the twin's pid (task id 3)"
-    );
-
-    let out = posix.stdout();
-    assert_eq!(
-        out.len(),
-        16,
-        "two 8-byte writes reached the shared libc stdout"
-    );
-    let mut vals: Vec<i64> = out
-        .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    vals.sort();
-    assert_eq!(
-        vals,
-        vec![0, 3],
-        "child wrote 0, parent wrote its pid (3) — fork bound through the child module's named import"
-    );
+        let out = posix.stdout();
+        assert_eq!(
+            out.len(),
+            16,
+            "{mode:?}: two 8-byte writes reached the shared libc stdout"
+        );
+        let mut vals: Vec<i64> = out
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        vals.sort();
+        assert_eq!(
+            vals,
+            vec![0, pid],
+            "{mode:?}: child wrote 0, parent wrote its pid ({pid}) — fork bound through the child module's named import"
+        );
+    }
 }

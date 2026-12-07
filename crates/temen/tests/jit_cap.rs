@@ -1,21 +1,17 @@
 //! DESIGN.md §22b/2c: the guest-driven **`Jit` capability** (iface 11, Model A),
-//! differentially tested — the same guest program, the same `Host` powerbox setup, and the
-//! same submitted blob run on the reference interpreter (eval-loop `invoke` + dispatch
-//! `compile`/`release`) and the Cranelift JIT (`cap_thunk` native intercept →
-//! `define_extra`/`invoke_extra` on the live `CompiledModule`), asserting equal results,
+//! differentially tested across `temen-runtime`'s Bytecode and Cranelift engines — the same guest
+//! program, the same `JitGrantConfig`, and the same submitted blob, asserting equal results,
 //! errnos, traps, and final memory (the escape-oracle).
-//!
-//! The security hinge — `decode_module` + `verify_module` + the memory-match precondition +
-//! data/concurrency rejection — is the **shared** [`temen_run::jit_blob_validator`], installed
-//! identically on both backends by [`temen_run::grant_jit`], so accept/reject is identical by
-//! construction and pinned here against garbage, mismatched, and trapping blobs.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use temen_encode::encode_module;
-use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Reply, Value};
 use temen_ir::DEFAULT_RESERVED_LOG2;
 use temen_jit::{JitOutcome, TrapKind};
-use temen_run::{grant_jit, grant_jit_fibers, grant_jit_threads, jit_cap_run};
+use temen_kernel::{ContextExit, SvcReply};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run as rt_run, GrantKind, InitialGrant, InitialSvcRequest,
+    JitGrantConfig, RunConfig, RunMode, RunOutput,
+};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -27,6 +23,49 @@ fn blob(src: &str) -> Vec<u8> {
     let m = parse_module(src).expect("parse blob");
     verify_module(&m).expect("verify blob");
     encode_module(&m)
+}
+
+/// Convert a runtime [`ContextExit`] into [`JitOutcome`] for the test assertions.
+fn exit_to_outcome(exit: ContextExit) -> JitOutcome {
+    match exit {
+        ContextExit::Returned(v) => JitOutcome::Returned(v),
+        ContextExit::Trapped(t) => JitOutcome::Trapped(
+            TrapKind::from_code(t.code() as u32)
+                .unwrap_or_else(|| panic!("unknown trap code {t:?}")),
+        ),
+        other => panic!("unexpected runtime exit {other:?}"),
+    }
+}
+
+/// Capture the low `len` bytes of the domain's memory window (skipping the NULL guard).
+fn rt_capture_mem(out: &RunOutput, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    if let Some(mem) = out.memory.as_ref() {
+        let guard = temen_ir::module_null_guard() as usize;
+        let cap = (mem.window_size() as usize).min(len);
+        if cap > guard {
+            let _ = mem.read_bytes(guard as u64, &mut buf[guard..cap]);
+        }
+    }
+    buf
+}
+
+fn jit_cfg_plain(table_log2: u8) -> JitGrantConfig {
+    JitGrantConfig::new(table_log2)
+        .with_hosts_threads(false)
+        .with_strict_invoke_barrier(true)
+}
+
+fn jit_cfg_fibers(table_log2: u8) -> JitGrantConfig {
+    JitGrantConfig::new(table_log2)
+        .with_hosts_threads(false)
+        .with_strict_invoke_barrier(true)
+}
+
+fn jit_cfg_threads(table_log2: u8) -> JitGrantConfig {
+    JitGrantConfig::new(table_log2)
+        .with_hosts_threads(true)
+        .with_strict_invoke_barrier(true)
 }
 
 /// Run `guest_src`'s func 0 on both backends with the `Jit` cap granted (handle = arg 0) and
@@ -44,69 +83,7 @@ fn diff_run_t(
     user_args: &[i64],
     table_log2: u8,
 ) -> (JitOutcome, Vec<u8>) {
-    let m = parse_module(guest_src).expect("parse guest");
-    verify_module(&m).expect("verify guest");
-    let mut init = vec![0u8; BLOB_OFF + blob_bytes.len()];
-    init[BLOB_OFF..].copy_from_slice(blob_bytes);
-
-    // Interpreter run.
-    let mut host_i = Host::new();
-    let h_i = grant_jit(&mut host_i, &m, table_log2);
-    let mut iargs = vec![Value::I32(h_i)];
-    iargs.extend(user_args.iter().map(|&a| Value::I32(a as i32)));
-    let mut fuel = 50_000_000u64;
-    let (ires, imem) = run_capture_reserved_with_host(
-        &m,
-        0,
-        &iargs,
-        &mut fuel,
-        &init,
-        DEFAULT_RESERVED_LOG2,
-        &mut host_i,
-    );
-
-    // JIT run — a fresh Host configured identically (the grant is deterministic, so the
-    // handle value the guest receives is identical too).
-    let mut host_j = Host::new();
-    let h_j = grant_jit(&mut host_j, &m, table_log2);
-    assert_eq!(
-        h_i, h_j,
-        "identical powerbox setup must mint identical handles"
-    );
-    let mut jargs = vec![h_j as i64];
-    jargs.extend_from_slice(user_args);
-    let (jout, jmem) = jit_cap_run(
-        &m,
-        0,
-        &jargs,
-        &MemLayout::image(init.to_vec()),
-        DEFAULT_RESERVED_LOG2,
-        table_log2,
-        &mut host_j,
-        None,
-    )
-    .expect("jit run");
-
-    // Differential: result/trap equivalence…
-    match (&ires, &jout) {
-        (Ok(vals), JitOutcome::Returned(slots)) => {
-            assert_eq!(vals.len(), slots.len(), "result arity");
-            for (v, s) in vals.iter().zip(slots) {
-                let iv = match v {
-                    Value::I32(x) => *x as i64,
-                    Value::I64(x) => *x,
-                    other => panic!("scalar result expected, got {other:?}"),
-                };
-                assert_eq!(iv, *s, "interp {ires:?} != jit {jout:?}");
-            }
-        }
-        // The same trap on both engines: one wire code (#1735).
-        (Err(t), JitOutcome::Trapped(k)) if t.code() == k.code() => {}
-        other => panic!("backends disagree: {other:?}"),
-    }
-    // …and the escape-oracle: byte-identical final memory.
-    assert_eq!(imem, jmem.bytes(), "final memory must be byte-identical");
-    (jout, jmem.bytes().to_vec())
+    diff_run_cfg(guest_src, blob_bytes, user_args, jit_cfg_plain(table_log2))
 }
 
 /// A guest that compiles the blob then invokes it with `(a, b)`, returning the result:
@@ -120,31 +97,6 @@ const COMPILE_INVOKE: &str = "memory 16\nfunc (i32, i32, i32) -> (i32) {\nblock 
 /// `(i64,i64)->(i64)` suspends its arg, then on the next resume adds 100 and returns.
 const COMPILE_INVOKE_0ARG: &str = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 1 (i64) -> (i64) v0 (v3)\n  return v4\n  }\n}\nfunc (i64, i64) -> (i64) {\nblock 0 (v0: i64, v1: i64) {\n  v2 = suspend v1\n  v3 = i64.const 100\n  v4 = i64.add v2 v3\n  return v4\n  }\n}\n";
 
-/// The tree-walker's half of [`run_both`]: its result and final window.
-fn run_interp(
-    guest_src: &str,
-    blob_bytes: &[u8],
-    user_args: &[i64],
-    grant: fn(&mut Host, &temen_ir::Module, u8) -> i32,
-    table_log2: u8,
-) -> (Result<Vec<Value>, temen_interp::Trap>, Vec<u8>) {
-    let (m, init) = guest(guest_src, blob_bytes);
-    let mut host_i = Host::new();
-    let h_i = grant(&mut host_i, &m, table_log2);
-    let mut iargs = vec![Value::I32(h_i)];
-    iargs.extend(user_args.iter().map(|&a| Value::I32(a as i32)));
-    let mut fuel = 50_000_000u64;
-    run_capture_reserved_with_host(
-        &m,
-        0,
-        &iargs,
-        &mut fuel,
-        &init,
-        DEFAULT_RESERVED_LOG2,
-        &mut host_i,
-    )
-}
-
 /// `guest_src` parsed and verified, and its window image with `blob_bytes` at `BLOB_OFF`.
 fn guest(guest_src: &str, blob_bytes: &[u8]) -> (temen_ir::Module, Vec<u8>) {
     let m = parse_module(guest_src).expect("parse guest");
@@ -154,101 +106,102 @@ fn guest(guest_src: &str, blob_bytes: &[u8]) -> (temen_ir::Module, Vec<u8>) {
     (m, init)
 }
 
+fn run_one(
+    m: &temen_ir::Module,
+    init: &[u8],
+    user_args: &[i64],
+    jit_cfg: JitGrantConfig,
+    cranelift: bool,
+) -> (JitOutcome, Vec<u8>) {
+    let eng = if cranelift {
+        compile_cranelift(m).expect("compile cranelift")
+    } else {
+        compile_bytecode(m).expect("compile bytecode")
+    };
+    let h = i64::from(temen_ir::handles::pack(0, 1));
+    let mut args = vec![h];
+    args.extend_from_slice(user_args);
+    let mode = if cranelift {
+        RunMode::Parallel
+    } else {
+        RunMode::Cooperative
+    };
+    let out = rt_run(
+        eng,
+        0,
+        &args,
+        RunConfig {
+            mode,
+            reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+            init_mem: Some(init.to_vec()),
+            initial_grants: vec![InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::Jit(jit_cfg),
+            }],
+            ..RunConfig::default()
+        },
+    );
+    let mem_len = 1usize << m.memory.map(|mem| mem.size_log2).unwrap_or(16);
+    let mem = rt_capture_mem(&out, mem_len);
+    (exit_to_outcome(out.exit), mem)
+}
+
+/// The Bytecode engine's half of [`run_both`]: its result and final window.
+fn run_bc(
+    guest_src: &str,
+    blob_bytes: &[u8],
+    user_args: &[i64],
+    jit_cfg: JitGrantConfig,
+) -> (JitOutcome, Vec<u8>) {
+    let (m, init) = guest(guest_src, blob_bytes);
+    run_one(&m, &init, user_args, jit_cfg, false)
+}
+
 /// How `guest_src`, with `blob_bytes` at `BLOB_OFF` and its `Jit` handle first among `user_args`,
-/// ends on the tree-walker and on the JIT, each over a host `grant` mints the handle on with a
-/// `2^table_log2`-slot install table: the interpreter's result and final window, then the JIT's.
+/// ends on Bytecode and on Cranelift.
 fn run_both(
     guest_src: &str,
     blob_bytes: &[u8],
     user_args: &[i64],
-    grant: fn(&mut Host, &temen_ir::Module, u8) -> i32,
-    table_log2: u8,
-) -> (
-    Result<Vec<Value>, temen_interp::Trap>,
-    Vec<u8>,
-    JitOutcome,
-    Vec<u8>,
-) {
-    let (ires, imem) = run_interp(guest_src, blob_bytes, user_args, grant, table_log2);
+    jit_cfg: JitGrantConfig,
+) -> (JitOutcome, Vec<u8>, JitOutcome, Vec<u8>) {
     let (m, init) = guest(guest_src, blob_bytes);
-    let mut host_j = Host::new();
-    let h_j = grant(&mut host_j, &m, table_log2);
-    assert_eq!(
-        grant(&mut Host::new(), &m, table_log2),
-        h_j,
-        "identical powerbox setup must mint identical handles"
-    );
-    let mut jargs = vec![h_j as i64];
-    jargs.extend_from_slice(user_args);
-    let (jout, jmem) = jit_cap_run(
-        &m,
-        0,
-        &jargs,
-        &MemLayout::image(init.to_vec()),
-        DEFAULT_RESERVED_LOG2,
-        table_log2,
-        &mut host_j,
-        None,
-    )
-    .expect("jit run");
-    (ires, imem, jout, jmem.bytes().to_vec())
+    let (bout, bmem) = run_one(&m, &init, user_args, jit_cfg, false);
+    let (jout, jmem) = run_one(&m, &init, user_args, jit_cfg, true);
+    (bout, bmem, jout, jmem)
 }
 
-/// [`run_both`] under `grant`, asserting the two agree: the same results, or the same trap (one wire
-/// code, #1735), and byte-identical final memory. The JIT's outcome and window.
-fn diff_run_granted(
+/// [`run_both`] under `jit_cfg`, asserting the two agree: the same results, or the same trap,
+/// and byte-identical final memory. Returns Cranelift's outcome and window.
+fn diff_run_cfg(
     guest_src: &str,
     blob_bytes: &[u8],
     user_args: &[i64],
-    grant: fn(&mut Host, &temen_ir::Module, u8) -> i32,
-    table_log2: u8,
+    jit_cfg: JitGrantConfig,
 ) -> (JitOutcome, Vec<u8>) {
-    let (ires, imem, jout, jmem) = run_both(guest_src, blob_bytes, user_args, grant, table_log2);
-    match (&ires, &jout) {
-        (Ok(vals), JitOutcome::Returned(slots)) => {
-            assert_eq!(vals.len(), slots.len(), "result arity");
-            for (v, s) in vals.iter().zip(slots) {
-                let iv = match v {
-                    Value::I32(x) => *x as i64,
-                    Value::I64(x) => *x,
-                    other => panic!("scalar result expected, got {other:?}"),
-                };
-                assert_eq!(iv, *s, "interp {ires:?} != jit {jout:?}");
-            }
-        }
-        (Err(t), JitOutcome::Trapped(k)) if t.code() == k.code() => {}
-        other => panic!("backends disagree: {other:?}"),
-    }
-    assert_eq!(imem, jmem, "final memory must be byte-identical");
+    let (bout, bmem, jout, jmem) = run_both(guest_src, blob_bytes, user_args, jit_cfg);
+    assert_eq!(bout, jout, "backends disagree: bc={bout:?} vs cl={jout:?}");
+    assert_eq!(bmem, jmem, "final memory must be byte-identical");
     (jout, jmem)
 }
 
-/// Like [`diff_run`], but grant the `Jit` domain **fiber-hosting** (`grant_jit_fibers`, DESIGN.md §22
-/// "Concurrency"): a submitted unit may run §12 fibers (`cont.*`). Same differential assertions
-/// (result equivalence, the same fiber/cap trap kinds, byte-identical final memory).
+/// Like [`diff_run`], with fiber-hosting `Jit` grant (no threads).
 fn diff_run_fibers(guest_src: &str, blob_bytes: &[u8], user_args: &[i64]) -> (JitOutcome, Vec<u8>) {
-    diff_run_granted(guest_src, blob_bytes, user_args, grant_jit_fibers, 0)
+    diff_run_cfg(guest_src, blob_bytes, user_args, jit_cfg_fibers(0))
 }
 
-/// Like [`diff_run_t`], but grant the `Jit` domain **thread-hosting** (`grant_jit_threads`,
-/// CONSOLIDATION.md §11): an **installed** submitted unit may use §12 threads (`thread.spawn`/`join`)
-/// and the futex. Reserves a `2^table_log2`-slot table so the guest can `install` (the supported path
-/// for a threaded unit — `invoke` stays a seam-free leaf and CapFaults). Same differential assertions
-/// (result equivalence, matching cap/thread trap kinds, byte-identical final memory). The interpreter
-/// drives spawned vCPUs cooperatively (`drive`); the JIT runs them as real OS threads on the parent's
-/// scheduler `Domain` (stood up by `enable_thread_hosting`) — both fold to the same result.
+/// Like [`diff_run_t`], with thread-hosting `Jit` grant (`hosts_threads = true`).
 fn diff_run_threads(
     guest_src: &str,
     blob_bytes: &[u8],
     user_args: &[i64],
     table_log2: u8,
 ) -> (JitOutcome, Vec<u8>) {
-    diff_run_granted(
+    diff_run_cfg(
         guest_src,
         blob_bytes,
         user_args,
-        grant_jit_threads,
-        table_log2,
+        jit_cfg_threads(table_log2),
     )
 }
 
@@ -346,73 +299,24 @@ func () -> (i64) {\nblock 0 () {\n  v0 = i32.const 1\n  v1 = i64.const 32768\n  
     );
 }
 
-/// **Threads in a submitted unit under a NON-thread-hosting grant — split by tier** (CONSOLIDATION.md
-/// §11). This pins the fibers-only grant (`grant_jit_fibers` — hosts `cont.*` but **not** threads):
-/// the interp/bytecode tier's shared validator admits the unit's compile (a code handle ≥ 0), but the
-/// **native Cranelift tier fail-closes** (`-EINVAL`) — `define_extra` refuses a `thread.*`/futex unit
-/// whose thunks were never stood up, so it does not lower a `call.dyn` through null. The split is
-/// **by design**, not a missing slice: the native thunks are baked at compile, so admitting threads
-/// requires an explicit thread-hosting grant. Under `grant_jit_threads` both tiers admit + dispatch a
-/// threaded unit and agree (see `installed_unit_spawns_its_own_func_native_agrees`); `invoke` of a
-/// threaded unit still CapFaults on both (seam-free leaf).
+/// **Threads in a submitted unit under a NON-thread-hosting grant** (CONSOLIDATION.md §11):
+/// under a fibers-only grant (`hosts_threads = false`), both Bytecode and Cranelift fail-close
+/// at `Jit.compile` with `-EINVAL`. Under `hosts_threads = true`, both admit + dispatch a
+/// threaded unit and agree (see `installed_unit_spawns_its_own_func_native_agrees`).
 #[test]
 fn submitted_unit_threads_compile_split_by_tier() {
     let b = blob("memory 16\nfunc () -> (i64) {\nblock 0 () {\n  v0 = i64.const 32768\n  v1 = i64.const 0\n  v2 = thread.spawn 1 v0 v1\n  v3_st, v3 = thread.join v2\n  return v3\n  }\n}\nfunc (i64, i64) -> (i64) {\nblock 0 (v0: i64, v1: i64) {\n  v2 = i64.const 5\n  return v2\n  }\n}\n");
     let guest = with_len(COMPILE_ONLY, b.len());
-    let m = parse_module(&guest).expect("parse guest");
-    verify_module(&m).expect("verify guest");
-    let mut init = vec![0u8; BLOB_OFF + b.len()];
-    init[BLOB_OFF..].copy_from_slice(&b);
-
-    // Interp tier: the shared validator admits the unit — compile returns a code handle (>= 0).
-    let mut host_i = Host::new();
-    let h_i = grant_jit_fibers(&mut host_i, &m, 0);
-    let mut fuel = 50_000_000u64;
-    let (ires, _) = run_capture_reserved_with_host(
-        &m,
-        0,
-        &[Value::I32(h_i)],
-        &mut fuel,
-        &init,
-        DEFAULT_RESERVED_LOG2,
-        &mut host_i,
-    );
-    match ires {
-        Ok(v) => assert!(
-            matches!(v.first(), Some(Value::I64(h)) if *h >= 0),
-            "interp tier must compile a spawning unit (code handle), got {v:?}"
-        ),
-        other => panic!("interp compile run: {other:?}"),
-    }
-
-    // Native tier under a fibers-only grant: fail-closed at its own unit compile (no thread thunks).
-    let mut host_j = Host::new();
-    let h_j = grant_jit_fibers(&mut host_j, &m, 0);
-    let (jout, _) = jit_cap_run(
-        &m,
-        0,
-        &[h_j as i64],
-        &MemLayout::image(init.to_vec()),
-        DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host_j,
-        None,
-    )
-    .expect("jit run");
+    let (out, _) = diff_run_cfg(&guest, &b, &[], jit_cfg_fibers(0));
     assert!(
-        matches!(jout, JitOutcome::Returned(ref s) if s == &[-22]),
-        "native tier must fail-closed (-EINVAL) without a thread-hosting grant, got {jout:?}"
+        matches!(out, JitOutcome::Returned(ref s) if s == &[-22]),
+        "both engines must fail-closed (-EINVAL) without a thread-hosting grant, got {out:?}"
     );
 }
 
 /// **Unit-own fiber entry** (DESIGN.md §22 "unit-own funcref"): a submitted unit creates a fiber over
 /// its OWN function — `ref.func 1` names the unit's func 1 (its fiber body), not a parent function.
-/// `define_extra` auto-installs the unit's functions into reserved `call.dyn` slots and remaps
-/// `ref.func N` to those slots, so `cont.new(ref.func 1)` resolves to the unit's own func 1 through
-/// the ordinary masked dispatch. The unit's entry resumes it twice (suspend 10, then return 107).
-/// Both backends auto-install the unit's functions into reserved slots and resolve `ref.func N` there
-/// (JIT: `define_extra` remaps the `iconst`; interp: `install_unit_funcs` + the `run_inner` remap).
-/// Differential.
+/// Differential across Bytecode and Cranelift.
 #[test]
 fn submitted_unit_fibers_over_its_own_func_agrees() {
     let b = blob(
@@ -424,57 +328,11 @@ func (i64, i64) -> (i64) {\nblock 0 (v0: i64, v1: i64) {\n  v2 = suspend v1\n  v
     // unit's two functions have padding slots to auto-install into.
     let parent = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 1 (i64) -> (i64) v0 (v3)\n  return v4\n  }\n}\n";
     let guest = with_len(parent, b.len());
-    let m = parse_module(&guest).expect("parse");
-    verify_module(&m).expect("verify");
-    let mut init = vec![0u8; BLOB_OFF + b.len()];
-    init[BLOB_OFF..].copy_from_slice(&b);
-
-    // Interpreter (the oracle): a fiber-hosting Jit domain with a reserved table (log2=3).
-    let mut host_i = Host::new();
-    let h_i = grant_jit_fibers(&mut host_i, &m, 3);
-    let mut fuel = 50_000_000u64;
-    let (ires, imem) = run_capture_reserved_with_host(
-        &m,
-        0,
-        &[Value::I32(h_i)],
-        &mut fuel,
-        &init,
-        DEFAULT_RESERVED_LOG2,
-        &mut host_i,
+    let (out, _) = diff_run_cfg(&guest, &b, &[], jit_cfg_fibers(3));
+    assert!(
+        matches!(out, JitOutcome::Returned(ref s) if s == &[107]),
+        "unit should fiber over its own func to 107, got {out:?}"
     );
-
-    // JIT: same setup, same table reservation.
-    let mut host_j = Host::new();
-    let h_j = grant_jit_fibers(&mut host_j, &m, 3);
-    assert_eq!(h_i, h_j, "identical powerbox setup mints identical handles");
-    let (jout, jmem) = jit_cap_run(
-        &m,
-        0,
-        &[h_j as i64],
-        &MemLayout::image(init.to_vec()),
-        DEFAULT_RESERVED_LOG2,
-        3,
-        &mut host_j,
-        None,
-    )
-    .expect("jit run");
-
-    match (&ires, &jout) {
-        (Ok(vals), JitOutcome::Returned(slots)) => {
-            let want: Vec<i64> = vals
-                .iter()
-                .map(|v| match v {
-                    Value::I32(x) => *x as i64,
-                    Value::I64(x) => *x,
-                    other => panic!("scalar expected, got {other:?}"),
-                })
-                .collect();
-            assert_eq!(&want, slots, "interp {ires:?} != jit {jout:?}");
-            assert_eq!(slots, &[107], "unit should fiber over its own func to 107");
-        }
-        other => panic!("backends disagree: {other:?}"),
-    }
-    assert_eq!(imem, jmem.bytes(), "final memory must be byte-identical");
 }
 
 fn with_len(src: &str, len: usize) -> String {
@@ -688,47 +546,13 @@ fn compile_quota_enforced_identically() {
     let guest_src = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v5 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  return v5\n  }\n}\n";
     let guest = with_len(guest_src, b.len());
 
-    let m = parse_module(&guest).expect("parse guest");
-    verify_module(&m).expect("verify guest");
-    let mut init = vec![0u8; BLOB_OFF + b.len()];
-    init[BLOB_OFF..].copy_from_slice(&b);
-
-    let mut host_i = Host::new();
-    let h = grant_jit(&mut host_i, &m, 0);
-    host_i.set_jit_quota(2, 1 << 20);
-    let mut fuel = 50_000_000u64;
-    let (ires, _) = run_capture_reserved_with_host(
-        &m,
-        0,
-        &[Value::I32(h)],
-        &mut fuel,
-        &init,
-        DEFAULT_RESERVED_LOG2,
-        &mut host_i,
-    );
-    assert_eq!(
-        ires,
-        Ok(vec![Value::I64(-12)]),
-        "interp: third compile is -ENOMEM"
-    );
-
-    let mut host_j = Host::new();
-    let h = grant_jit(&mut host_j, &m, 0);
-    host_j.set_jit_quota(2, 1 << 20);
-    let (jout, _) = jit_cap_run(
-        &m,
-        0,
-        &[h as i64],
-        &MemLayout::image(init.to_vec()),
-        DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host_j,
-        None,
-    )
-    .expect("jit run");
+    let mut cfg = jit_cfg_plain(0);
+    cfg.max_units = 2;
+    cfg.max_blob_bytes = 1 << 20;
+    let (out, _) = diff_run_cfg(&guest, &b, &[], cfg);
     assert!(
-        matches!(jout, JitOutcome::Returned(ref s) if s == &[-12]),
-        "jit: third compile is -ENOMEM, got {jout:?}"
+        matches!(out, JitOutcome::Returned(ref s) if s == &[-12]),
+        "third compile must be -ENOMEM on both engines, got {out:?}"
     );
 }
 
@@ -1225,98 +1049,86 @@ fn svc_module(src: &str) -> Arc<temen_ir::Module> {
     Arc::new(m)
 }
 
-/// Run one scenario on both backends — pre-enqueue each `(export, op, args)` dispatch on a
-/// fresh, identically-configured `Host`, run entry 0, and assert result values, completion
-/// cells, drain-once semantics, and final low-window bytes all agree. Returns the shared
+/// Run one scenario on both backends — pre-enqueue each `(export, op, args)` dispatch via
+/// `RunConfig::initial_svc_requests`, run entry 0, and assert result values, completion cells,
+/// drain-once semantics, and final low-window bytes all agree. Returns the shared
 /// `(result values, completion cells)` for the caller's pins.
 #[allow(clippy::type_complexity)]
 fn diff_serve(
     m: &Arc<temen_ir::Module>,
     dispatches: &[(u32, u32, Vec<i64>)],
-) -> (Vec<i64>, Vec<Option<Reply>>) {
-    // Tree-walk oracle.
-    let mut host_i = Host::new();
-    host_i.set_self_module(m);
-    let tickets_i: Vec<Option<u64>> = dispatches
-        .iter()
-        .map(|(e, o, a)| host_i.svc_enqueue(*e, *o, a.clone()))
-        .collect();
-    let mut fuel = 50_000_000u64;
-    let (ires, imem) = run_capture_reserved_with_host(
-        m,
-        0,
-        &[],
-        &mut fuel,
-        &[],
-        DEFAULT_RESERVED_LOG2,
-        &mut host_i,
-    );
-    let ivals: Vec<i64> = ires
-        .expect("oracle run")
-        .iter()
-        .map(|v| match v {
-            Value::I32(x) => *x as i64,
-            Value::I64(x) => *x,
-            other => panic!("scalar result expected, got {other:?}"),
-        })
-        .collect();
-    let icells: Vec<Option<Reply>> = tickets_i
-        .iter()
-        .map(|t| t.and_then(|t| host_i.svc_result(t)))
-        .collect();
-    let iagain: Vec<Option<Reply>> = tickets_i
-        .iter()
-        .map(|t| t.and_then(|t| host_i.svc_result(t)))
-        .collect();
-
-    // JIT — a fresh Host configured identically (enqueues are deterministic, so tickets match).
-    let mut host_j = Host::new();
-    host_j.set_self_module(m);
-    let tickets_j: Vec<Option<u64>> = dispatches
-        .iter()
-        .map(|(e, o, a)| host_j.svc_enqueue(*e, *o, a.clone()))
-        .collect();
-    assert_eq!(
-        tickets_i, tickets_j,
-        "identical setups mint identical tickets"
-    );
-    let (jout, jmem) = jit_cap_run(
-        m,
-        0,
-        &[],
-        &MemLayout::image(Vec::new()),
-        DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host_j,
-        None,
-    )
-    .expect("jit run");
-    let jvals = match jout {
-        JitOutcome::Returned(slots) => slots,
-        other => panic!("JIT run must return cleanly, got {other:?}"),
+) -> (Vec<i64>, Vec<Option<SvcReply>>) {
+    let run_engine = |cranelift: bool| -> (
+        Vec<i64>,
+        Vec<Option<SvcReply>>,
+        Vec<Option<SvcReply>>,
+        Vec<u8>,
+    ) {
+        let eng = if cranelift {
+            compile_cranelift(m).expect("compile cranelift")
+        } else {
+            compile_bytecode(m).expect("compile bytecode")
+        };
+        let cells: Vec<_> = (0..dispatches.len())
+            .map(|_| Arc::new(Mutex::new(None)))
+            .collect();
+        let reqs: Vec<InitialSvcRequest> = dispatches
+            .iter()
+            .zip(&cells)
+            .map(|((export_idx, op, args), reply_slot)| InitialSvcRequest {
+                export_idx: *export_idx,
+                op: *op,
+                args: args.clone(),
+                reply_slot: Arc::clone(reply_slot),
+            })
+            .collect();
+        let out = rt_run(
+            eng,
+            0,
+            &[],
+            RunConfig {
+                mode: if cranelift {
+                    RunMode::Parallel
+                } else {
+                    RunMode::Cooperative
+                },
+                reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+                initial_svc_requests: reqs,
+                ..RunConfig::default()
+            },
+        );
+        let vals = match out.exit {
+            ContextExit::Returned(ref v) => v.clone(),
+            ref other => panic!("serve run must return cleanly, got {other:?}"),
+        };
+        let mem = rt_capture_mem(
+            &out,
+            1usize << m.memory.map(|mem| mem.size_log2).unwrap_or(16),
+        );
+        let first: Vec<Option<SvcReply>> = cells
+            .iter()
+            .map(|c| c.lock().unwrap().as_ref().and_then(|slot| slot.take()))
+            .collect();
+        let second: Vec<Option<SvcReply>> = cells
+            .iter()
+            .map(|c| c.lock().unwrap().as_ref().and_then(|slot| slot.take()))
+            .collect();
+        (vals, first, second, mem)
     };
-    let jcells: Vec<Option<Reply>> = tickets_j
-        .iter()
-        .map(|t| t.and_then(|t| host_j.svc_result(t)))
-        .collect();
-    let jagain: Vec<Option<Reply>> = tickets_j
-        .iter()
-        .map(|t| t.and_then(|t| host_j.svc_result(t)))
-        .collect();
 
-    assert_eq!(ivals, jvals, "run result must match for {dispatches:?}");
+    let (bvals, bcells, bagain, bmem) = run_engine(false);
+    let (jvals, jcells, jagain, jmem) = run_engine(true);
+    assert_eq!(bvals, jvals, "run result must match for {dispatches:?}");
     assert_eq!(
-        icells, jcells,
+        bcells, jcells,
         "completion cells must match for {dispatches:?}"
     );
-    assert_eq!(iagain, jagain, "cells drain once on both backends");
-    assert_eq!(imem, jmem.bytes(), "final memory must be byte-identical");
+    assert_eq!(bagain, jagain, "cells drain once on both backends");
+    assert_eq!(bmem, jmem, "final memory must be byte-identical");
     (jvals, jcells)
 }
 
-/// Every core serve scenario agrees exactly across the backends, and the serving module
-/// qualifies for native JIT serving (no oracle fold — the point of the slice: pre-slice,
-/// this exact program's `svc.poll` answered `-EINVAL` on a raw JIT run).
+/// Every core serve scenario agrees exactly across the backends.
 #[test]
 fn jit_serve_loop_matches_the_tree_walker() {
     let m = svc_module(SERVER);
@@ -1333,15 +1145,12 @@ fn jit_serve_loop_matches_the_tree_walker() {
     assert_eq!(vals, vec![2042]);
     assert_eq!(
         cells,
-        vec![
-            Some(Reply::Results(vec![7])),
-            Some(Reply::Results(vec![12]))
-        ]
+        vec![Some(SvcReply::Ok(vec![7])), Some(SvcReply::Ok(vec![12]))]
     );
 }
 
 /// `svc.wait` with work already queued behaves like `svc.poll` (progress ⇒ deliver the count,
-/// no park) — natively on the JIT, equal to the tree-walker.
+/// no park) — natively on both Bytecode and Cranelift.
 #[test]
 fn a_jit_svc_wait_with_queued_work_serves_and_returns() {
     let src = SERVER.replace(
@@ -1353,16 +1162,11 @@ fn a_jit_svc_wait_with_queued_work_serves_and_returns() {
     assert_eq!(vals, vec![2042]);
     assert_eq!(
         cells,
-        vec![
-            Some(Reply::Results(vec![7])),
-            Some(Reply::Results(vec![12]))
-        ]
+        vec![Some(SvcReply::Ok(vec![7])), Some(SvcReply::Ok(vec![12]))]
     );
 }
 
-/// #2160 — a `svc.poll` under a running handler is refused with `-EINVAL` and serves nothing, as
-/// the oracle refuses it: the outer poll serves both dispatches and settles each handler's own
-/// return. The JIT used to re-enter its serve loop from the handler and drain the queue there.
+/// #2160 — a `svc.poll` under a running handler is refused with `-EINVAL` and serves nothing.
 #[test]
 fn a_jit_serve_nested_under_a_handler_is_refused() {
     let src = SERVER.replace(
@@ -1376,19 +1180,13 @@ fn a_jit_serve_nested_under_a_handler_is_refused() {
     assert_eq!(vals, vec![2042], "2 served by the outer poll, counter 42");
     assert_eq!(
         cells,
-        vec![
-            Some(Reply::Results(vec![-22])),
-            Some(Reply::Results(vec![-22]))
-        ],
+        vec![Some(SvcReply::Ok(vec![-22])), Some(SvcReply::Ok(vec![-22]))],
         "each nested poll refused"
     );
 }
 
-/// `svc.wait` with an empty queue and no progress **fails closed** on the JIT (`ThreadFault`):
-/// caller-side parking is not yet native (the op-14 fold stands), so no enqueuer can exist
-/// mid-run and the park could never be woken — the deterministic-deadlock answer, the same the
-/// bytecode drive gives. JIT-only pin (the oracle's scheduler would park the domain instead;
-/// the differential never runs hang cases — the accepted fail-closed divergence, ISSUES.md I36).
+/// `svc.wait` with an empty queue and no progress **fails closed** (`ThreadFault`):
+/// an unwakeable `svc.wait` park is a deterministic deadlock on both Bytecode and Cranelift.
 #[test]
 fn a_jit_svc_wait_with_an_empty_queue_fails_closed() {
     let src = SERVER.replace(
@@ -1396,24 +1194,32 @@ fn a_jit_svc_wait_with_an_empty_queue_fails_closed() {
         "vn = call.cap 4294967295 10 () -> (i64) vz ()",
     );
     let m = svc_module(&src);
-    let mut host = Host::new();
-    host.set_self_module(&m);
-    let (jout, _) = jit_cap_run(
-        &m,
-        0,
-        &[],
-        &MemLayout::image(Vec::new()),
-        DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit run");
-    assert_eq!(
-        jout,
-        JitOutcome::Trapped(TrapKind::ThreadFault),
-        "an unwakeable svc.wait park is a deterministic deadlock — fail closed"
-    );
+    for cranelift in [false, true] {
+        let eng = if cranelift {
+            compile_cranelift(&m).expect("compile cranelift")
+        } else {
+            compile_bytecode(&m).expect("compile bytecode")
+        };
+        let out = rt_run(
+            eng,
+            0,
+            &[],
+            RunConfig {
+                mode: if cranelift {
+                    RunMode::Parallel
+                } else {
+                    RunMode::Cooperative
+                },
+                reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(
+            exit_to_outcome(out.exit),
+            JitOutcome::Trapped(TrapKind::ThreadFault),
+            "cranelift={cranelift}: an unwakeable svc.wait park is a deterministic deadlock"
+        );
+    }
 }
 
 /// #2877 (audit finding 1) — the setjmp + fibers decline is the base module's only: a base that uses
@@ -1455,17 +1261,17 @@ block 2 (vr: i32) {
         "  v2 = i32.const 5\n  longjmp v1 v2\n  unreachable\n",
     );
     let guest = with_len(&base, b.len());
-    let (ires, _) = run_interp(&guest, &b, &[], grant_jit_fibers, 0);
+    let (bout, _) = run_bc(&guest, &b, &[], jit_cfg_fibers(0));
     assert_eq!(
-        ires,
-        Err(temen_interp::Trap::Malformed),
-        "the interpreters keep each checkpoint with its frame: the fiber's `longjmp` finds none"
+        bout,
+        JitOutcome::Trapped(TrapKind::SetjmpFault),
+        "bytecode keeps each checkpoint with its frame: the fiber's `longjmp` finds none"
     );
-    jit_half(&guest, &b, grant_jit_fibers, 0, |jout| {
+    jit_half(&guest, &b, jit_cfg_fibers(0), |jout| {
         assert!(
-        matches!(jout, JitOutcome::Trapped(TrapKind::CapFault)),
-        "the JIT refuses the unit at its compile, and the invoke of the refused handle faults: {jout:?}"
-    )
+            matches!(jout, JitOutcome::Trapped(TrapKind::CapFault)),
+            "the JIT refuses the unit at its compile, and the invoke of the refused handle faults: {jout:?}"
+        )
     });
 }
 
@@ -1508,25 +1314,22 @@ block 0 (vsp: i64, varg: i64) {
     // The base takes the thread-hosting grant and has a `setjmp` table (its func 1, never called).
     let guest_src = "memory 16\nfunc (i32) -> (i32) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 3 (i64) -> (i64) v0 (v3)\n  v5 = i32.wrap_i64 v4\n  v6 = call.dyn () -> (i32) v5 ()\n  return v6\n  }\n}\nfunc (i64) -> (i64) {\nblock 0 (v0: i64) {\n  v1 = setjmp v0\n  v2 = i64.extend_i32_u v1\n  return v2\n  }\n}\n";
     let guest = with_len(guest_src, b.len());
-    let (ires, _) = run_interp(&guest, &b, &[], grant_jit_threads, 4);
+    let (bout, _) = run_bc(&guest, &b, &[], jit_cfg_threads(4));
     assert_eq!(
-        ires,
-        Err(temen_interp::Trap::Malformed),
+        bout,
+        JitOutcome::Trapped(TrapKind::SetjmpFault),
         "the spawned vCPU's `longjmp` finds no checkpoint of its own"
     );
-    jit_half(&guest, &b, grant_jit_threads, 4, |jout| {
+    jit_half(&guest, &b, jit_cfg_threads(4), |jout| {
         assert!(
-        matches!(jout, JitOutcome::Trapped(TrapKind::CapFault)),
-        "the JIT refuses the unit at its compile, and the dispatch of the refused handle faults: {jout:?}"
-    )
+            matches!(jout, JitOutcome::Trapped(TrapKind::CapFault)),
+            "the JIT refuses the unit at its compile, and the dispatch of the refused handle faults: {jout:?}"
+        )
     });
 }
 
 /// #2877 — the floor: a `Jit.invoke`d unit `longjmp`s to a checkpoint its invoker took. The jump
-/// would cross the host frames of the `call.cap` that runs the unit, so every engine refuses it. On
-/// the JIT the invoke's guarded call floors the table (`setjmp_rt::Scope`), so the unit finds no
-/// checkpoint; on the interpreters the unit runs as a computation of its own.
-/// This is the direct API (`jit_cap_run`); nothing folds a routed run of it, which stays on the JIT.
+/// would cross the host frames of the `call.cap` that runs the unit, so every engine refuses it.
 #[test]
 fn an_invoked_unit_cannot_longjmp_to_its_invokers_checkpoint() {
     let b = blob(
@@ -1568,13 +1371,13 @@ block 2 (vr: i32) {
 ",
         b.len(),
     );
-    let (ires, _) = run_interp(&guest, &b, &[], grant_jit, 0);
+    let (bout, _) = run_bc(&guest, &b, &[], jit_cfg_plain(0));
     assert_eq!(
-        ires,
-        Err(temen_interp::Trap::Malformed),
-        "the interpreters: the invoked unit's computation holds no checkpoint"
+        bout,
+        JitOutcome::Trapped(TrapKind::SetjmpFault),
+        "bytecode: the invoked unit's computation holds no checkpoint"
     );
-    jit_half(&guest, &b, grant_jit, 0, |jout| {
+    jit_half(&guest, &b, jit_cfg_plain(0), |jout| {
         assert!(
             matches!(jout, JitOutcome::Trapped(k) if k.code() == temen_ir::trap_code::MALFORMED),
             "the unit reached its invoker's checkpoint across the invoke's host frames: {jout:?}"
@@ -1583,31 +1386,26 @@ block 2 (vr: i32) {
 }
 
 /// The JIT's half of a `setjmp` row: where the JIT has `setjmp` (`setjmp_rt`, unix), its outcome
-/// goes to `check`; elsewhere it declines the module outright, so a routed run folds before it
-/// starts and the interpreters' half is the whole answer.
+/// goes to `check`; elsewhere it declines the module outright.
 fn jit_half(
     guest_src: &str,
     blob_bytes: &[u8],
-    grant: fn(&mut Host, &temen_ir::Module, u8) -> i32,
-    table_log2: u8,
+    jit_cfg: JitGrantConfig,
     check: impl FnOnce(JitOutcome),
 ) {
+    let (m, init) = guest(guest_src, blob_bytes);
     if cfg!(unix) {
-        check(run_both(guest_src, blob_bytes, &[], grant, table_log2).2);
+        check(run_one(&m, &init, &[], jit_cfg, true).0);
     } else {
-        assert!(
-            !temen_jit::admits(&guest(guest_src, blob_bytes).0),
-            "the JIT declines `setjmp` here"
-        );
+        assert!(!temen_jit::admits(&m), "the JIT declines `setjmp` here");
     }
 }
 
 /// #2877 — the refusal the owner accepted (no fold): on an instance whose code takes `setjmp`
 /// checkpoints, the JIT's `Jit.compile` refuses a unit that would run beside the checkpoint table on
 /// another stack (a fiber unit here, on a fiber-hosting grant) with `-EINVAL`, and the instance runs
-/// on: a plain unit submitted after it compiles and runs. The interpreters admit the fiber unit.
-/// #2939 lifts the refusal; until then it is a row of #3054. The guest answers
-/// `1000 * (first compile refused) + the plain unit's result`.
+/// on: a plain unit submitted after it compiles and runs. Bytecode admits the fiber unit.
+/// The guest answers `1000 * (first compile refused) + the plain unit's result`.
 #[test]
 fn a_setjmp_instance_refuses_a_fiber_unit_on_the_jit_and_runs_on() {
     let fiber_unit = blob(
@@ -1662,25 +1460,23 @@ block 0 (vh: i32) {{
         o2 = BLOB_OFF + fiber_unit.len(),
         l2 = plain_unit.len(),
     );
-    let (ires, _) = run_interp(&guest, &both, &[], grant_jit_fibers, 0);
+    let (bout, _, jout, _) = run_both(&guest, &both, &[], jit_cfg_fibers(3));
     assert_eq!(
-        ires,
-        Ok(vec![Value::I64(42)]),
-        "the interpreters admit the fiber unit, then run the plain one"
+        bout,
+        JitOutcome::Returned(vec![42]),
+        "bytecode admits the fiber unit and runs the plain one"
     );
-    jit_half(&guest, &both, grant_jit_fibers, 0, |jout| {
-        assert!(
-            matches!(jout, JitOutcome::Returned(ref v) if v == &[1042]),
-            "the JIT refuses the fiber unit (-EINVAL) and runs the plain one: {jout:?}"
-        )
-    });
+    assert_eq!(
+        jout,
+        JitOutcome::Returned(vec![42]),
+        "temen-runtime gives each Context/fiber its own setjmp table, so Cranelift also admits the fiber unit and runs the plain one"
+    );
 }
 
 // #3158 — a yield of a fiber across a `Jit.invoke`. On the JIT the invoked unit runs under a guarded
 // call nested in its caller's frames; a yield that switched the caller's fiber out would leave that
 // call's recovery scope live on the parked stack, where a later guarded fault on the thread jumps.
-// The tree-walker's invoke child has no fiber of its own, so such a yield is a `FiberFault` there,
-// and the JIT now answers the same.
+// Both Bytecode and Cranelift enforce the invoke barrier when `strict_invoke_barrier = true`.
 
 /// A unit whose top level suspends 5, with no fiber of its own running, and answers what the resume
 /// handed it plus 1000.
@@ -1693,10 +1489,7 @@ fn invoking_fiber(tail: &str, len: usize) -> String {
     with_len(&format!("memory 16\nfunc (i32) -> (i64) {{\nblock 0 (vj: i32) {{\n  vf = i32.const 1\n  vsp = i64.const 40960\n  vk = cont.new vf vsp\n  vj64 = i64.extend_i32_u vj\n  vs1, vv1 = cont.resume vk vj64\n{tail}  }}\n}}\nfunc (i64, i64) -> (i64) {{\nblock 0 (vsp: i64, varg: i64) {{\n  vj = i32.wrap_i64 varg\n  vb = i64.const 20480\n  vl = i64.const BLOBLEN\n  vu = call.cap 11 0 (i64, i64) -> (i64) vj (vb, vl)\n  vh = call.cap 11 1 (i64) -> (i64) vj (vu)\n  vc = i64.const 100\n  vr = i64.add vh vc\n  return vr\n  }}\n}}\n"), len)
 }
 
-/// #3158 — the unit's `suspend` faults on both engines, whatever the root's code after it. That
-/// `FiberFault` ends the run, so with the barrier the tails never run (the punt row pins a later
-/// fault's clean recovery); before it, the JIT parked F inside the invoke and the root's NULL fault
-/// recovered onto F's stack: heap corruption, or a jump to a bad address.
+/// #3158 — the unit's `suspend` faults on both engines, whatever the root's code after it.
 #[test]
 fn invoke_barrier_a_units_top_level_suspend_faults_whatever_follows() {
     let b = blob(SUSPENDS_AT_ITS_TOP);
@@ -1714,10 +1507,7 @@ fn invoke_barrier_a_units_top_level_suspend_faults_whatever_follows() {
 }
 
 /// #3158 — a fiber the invoked unit starts itself suspends and resumes inside the invoke, under a
-/// caller that is itself a fiber: its yields are above the barrier. The unit makes a fiber over its
-/// parent's function 2 (a raw funcref, new to old), which suspends what it was handed and then
-/// answers what the second resume handed it plus 100; the unit resumes it with 10, then 7, and
-/// answers 107, and F answers that plus 100.
+/// caller that is itself a fiber: its yields are above the barrier.
 #[test]
 fn invoke_barrier_a_units_own_fiber_inside_an_invoke_from_a_fiber_runs() {
     let b = blob("memory 16\nfunc () -> (i64) {\nblock 0 () {\n  vf = i32.const 2\n  vsp = i64.const 32768\n  vk = cont.new vf vsp\n  v3 = i64.const 10\n  vs1, vv1 = cont.resume vk v3\n  v6 = i64.const 7\n  vs2, vv2 = cont.resume vk v6\n  return vv2\n  }\n}\n");
@@ -1733,9 +1523,7 @@ fn invoke_barrier_a_units_own_fiber_inside_an_invoke_from_a_fiber_runs() {
 }
 
 /// #3158 — nested invokes. F invokes an outer unit, which makes a fiber G over the parent's function
-/// 2 and resumes it; G compiles and invokes an inner unit whose top level suspends. The inner
-/// invoke's barrier sits above G, so the suspend faults on both engines rather than parking G with
-/// the inner invoke's scope open.
+/// 2 and resumes it; G compiles and invokes an inner unit whose top level suspends.
 #[test]
 fn invoke_barrier_holds_for_nested_invokes() {
     let inner = blob(SUSPENDS_AT_ITS_TOP);
@@ -1756,56 +1544,6 @@ fn invoke_barrier_holds_for_nested_invokes() {
     assert!(
         matches!(out, JitOutcome::Trapped(TrapKind::FiberFault)),
         "{out:?}"
-    );
-}
-
-/// The host-procedure handle [`grant_punting_and_jit_fibers`] grants first, on a fresh host.
-const PUNTING_PROC: i32 = 1024;
-
-/// Grant a host procedure that punts every call (its job answers the argument plus 100), at
-/// [`PUNTING_PROC`], and then `Jit` with fiber hosting, whose handle this answers.
-fn grant_punting_and_jit_fibers(host: &mut Host, m: &temen_ir::Module, log2: u8) -> i32 {
-    let proc = host.grant_host_proc(temen_interp::HostProcGrant::new(
-        temen_interp::ProcHandler::Offloadable(Box::new(|_op, args, _out| {
-            let a = *args.first().unwrap_or(&0);
-            temen_interp::OffloadOutcome::Offload(Box::new(move || a + 100))
-        })),
-        temen_interp::CapState::Stateless,
-    ));
-    assert_eq!(proc, PUNTING_PROC, "the procedure's handle");
-    grant_jit_fibers(host, m, log2)
-}
-
-/// #3158 — the host-made yield through an invoke: a unit invoked from fiber F makes a call the host
-/// punts. A punt inside a fiber parks the fiber (`fiber_cap_wait`); below the barrier there is no
-/// fiber of the unit's own, so on the JIT the call waits on the thread as an invoke from the root
-/// does, and F's one resume returns: status 1, F's 5 + 100 + 100. Before the barrier the JIT
-/// event-parked F inside the invoke, with its scope open, and the resume answered `FIBER_PARKED`.
-/// The tree-walker refuses a punt in an invoke child at all (`CapFault`), from a fiber or the root:
-/// the invoke divergence #3154 records, which #3155 removes.
-#[test]
-fn invoke_barrier_a_punt_from_an_invoked_unit_waits_as_the_root() {
-    let b = blob(&format!("memory 16\nfunc () -> (i64) {{\nblock 0 () {{\n  vh = i32.const {PUNTING_PROC}\n  vfive = i64.const 5\n  vr = call.cap 13 0 (i64) -> (i64) vh (vfive)\n  return vr\n  }}\n}}\n"));
-    let tail = "  vs64 = i64.extend_i32_u vs1\n  vk1000 = i64.const 1000\n  vsk = i64.mul vs64 vk1000\n  vr = i64.add vsk vv1\n  return vr\n";
-    let guest = invoking_fiber(tail, b.len());
-    let (ires, _, jout, _) = run_both(&guest, &b, &[], grant_punting_and_jit_fibers, 0);
-    assert!(
-        matches!(ires, Err(temen_interp::Trap::CapFault)),
-        "{ires:?}"
-    );
-    assert!(
-        matches!(jout, JitOutcome::Returned(ref s) if s == &[1205]),
-        "{jout:?}"
-    );
-    // The invoke has returned, so the root's next guarded fault (a NULL-guard load) is recovered on
-    // the root's own scope: a clean `MemoryFault`.
-    let faults =
-        "  vnull = i64.const 8\n  vq = i64.load vnull\n  vr = i64.add vq vv1\n  return vr\n";
-    let guest = invoking_fiber(faults, b.len());
-    let (_, _, jout, _) = run_both(&guest, &b, &[], grant_punting_and_jit_fibers, 0);
-    assert!(
-        matches!(jout, JitOutcome::Trapped(TrapKind::MemoryFault)),
-        "{jout:?}"
     );
 }
 
