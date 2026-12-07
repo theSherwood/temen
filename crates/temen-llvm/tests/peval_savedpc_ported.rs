@@ -112,15 +112,11 @@ fn tw(m: &Module, e: u32, args: &[i64]) -> i64 {
     }
 }
 fn bc(m: &Module, e: u32, args: &[i64]) -> i64 {
-    let mut fuel = u64::MAX;
-    let vs: Vec<Value> = args.iter().map(|&a| Value::I64(a)).collect();
-    match temen_interp::bytecode::compile_and_run(m, e, &vs, &mut fuel)
-        .expect("in subset")
-        .expect("no trap")
-        .as_slice()
-    {
-        [Value::I64(x)] => *x,
-        o => panic!("bad result {o:?}"),
+    let out = temen_runtime::run_module(m, e, args, temen_runtime::RunConfig::default())
+        .expect("bytecode compiles");
+    match temen_runtime::exit_values(&out.exit) {
+        Some(&[x]) => x,
+        _ => panic!("bad result {:?}", out.exit),
     }
 }
 fn jit(m: &Module, e: u32, args: &[i64]) -> i64 {

@@ -28,8 +28,15 @@
 #![allow(dead_code)] // included via `#[path]` by both the fuzz target and the stable test.
 
 use std::sync::{Arc, OnceLock};
-use temen_interp::bytecode::{CoopEvent, CoopRun, ProgramEmit, TierUpConfig};
-use temen_interp::{host_page_size, Host, Region, Trap, Value};
+use temen::kernel::{ContextExit, Trap};
+use temen::runtime::{
+    compile_bytecode,
+    driver::{CoopPump, PumpStep},
+    powerbox::{GrantKind, InitialGrant},
+    tierup::{ProgramEmit, TierUpConfig},
+    RunConfig,
+};
+use temen_interp::{host_page_size, Region};
 use temen_wasm_jit::{compile_module_tierup, TRAP_MEMORY_FAULT, TRAP_OUT_OF_FUEL};
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
 
@@ -307,42 +314,58 @@ fn run_emitted(
 fn frame(g: &Guest, tail: &[i64], tier: bool) -> (Outcome, Vec<u8>, u32) {
     let win_size = 1usize << RESERVED_LOG2;
     let (back, base, layout) = shared_window(win_size);
-    let mut host = Host::new();
-    let handle = host.grant_memory();
-    let mut args = vec![Value::I64(handle as i64)];
-    args.extend(tail.iter().map(|&a| Value::I64(a)));
-    let tierup = tier.then(|| TierUpConfig {
-        root: ProgramEmit {
-            eligible: Arc::clone(&g.eligible),
-            page_checked: false,
-            ..Default::default()
-        },
-        leaf: None,
-        modules: None,
-    });
-    let mut run = CoopRun::new_over(&g.m, 0, &args, FUEL, host, tierup, &[], RESERVED_LOG2, back)
-        .expect("supported")
-        .expect("entry in range");
+    let handle = temen_ir::handles::pack(0, 1);
+    let mut args = vec![handle as i64];
+    args.extend_from_slice(tail);
+    let tierup = if tier {
+        TierUpConfig {
+            root: ProgramEmit {
+                eligible: Arc::clone(&g.eligible),
+                page_checked: false,
+                ..Default::default()
+            },
+            leaf: None,
+            modules: None,
+        }
+    } else {
+        Default::default()
+    };
+    let mut cfg = RunConfig {
+        external_region: Some(back),
+        external_region_seed: true,
+        reserved_size_log2: Some(RESERVED_LOG2),
+        initial_grants: vec![InitialGrant {
+            name: "memory".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = FUEL;
+    let mut run = CoopPump::new_with_tierup(
+        compile_bytecode(&g.m).expect("compile"),
+        0,
+        &args,
+        cfg,
+        tierup,
+    )
+    .expect("entry in range");
     let emit_m = bumped_for_emit(&g.m);
 
     let mut tierups = 0u32;
     let out = loop {
-        match run.run() {
-            CoopEvent::Done(vals) => {
-                break Outcome::Vals(
-                    vals.iter()
-                        .map(|v| match v {
-                            Value::I64(x) => *x,
-                            Value::I32(x) => *x as i64,
-                            _ => panic!("non-integer result"),
-                        })
-                        .collect(),
-                )
-            }
-            CoopEvent::Trapped(Trap::MemoryFault) => break Outcome::Trap(TrapKind::MemoryFault),
-            CoopEvent::Trapped(Trap::OutOfFuel) => break Outcome::Trap(TrapKind::OutOfFuel),
-            CoopEvent::Trapped(_) => break Outcome::Trap(TrapKind::Other),
-            CoopEvent::TierUp {
+        match run.pump() {
+            PumpStep::Done(o) => match o.exit {
+                ContextExit::Returned(vals) => break Outcome::Vals(vals),
+                ContextExit::Trapped(Trap::MemoryFault) => {
+                    break Outcome::Trap(TrapKind::MemoryFault)
+                }
+                ContextExit::Trapped(Trap::OutOfFuel) => break Outcome::Trap(TrapKind::OutOfFuel),
+                _ => break Outcome::Trap(TrapKind::Other),
+            },
+            PumpStep::TierUp {
                 func, argv, mapped, ..
             } => {
                 tierups += 1;
@@ -353,11 +376,11 @@ fn frame(g: &Guest, tail: &[i64], tier: bool) -> (Outcome, Vec<u8>, u32) {
                 }
             }
             // One task over one window, serviced only for tier-up.
-            CoopEvent::Paused
-            | CoopEvent::Idle { .. }
-            | CoopEvent::CapPark { .. }
-            | CoopEvent::Resume { .. }
-            | CoopEvent::JitInvoke { .. } => panic!("unexpected event on a one-task run"),
+            PumpStep::Paused
+            | PumpStep::Idle { .. }
+            | PumpStep::CapPark { .. }
+            | PumpStep::Resume { .. }
+            | PumpStep::JitInvoke { .. } => panic!("unexpected event on a one-task run"),
         }
     };
     drop(run);

@@ -6,7 +6,8 @@
 //! tests pin the eligibility bitmap and differential-run each emitted `f{i}` against the bytecode
 //! interpreter, the same MISCOMPILE-grade contract the whole-module path holds.
 
-use temen_interp::{bytecode, Trap, Value};
+use temen_interp::Value;
+use temen_kernel::{ContextExit, Trap};
 use temen_wasm_jit::{
     compile_module_tierup, compile_module_tierup_b2, compile_module_tierup_live, BounceHost,
     TRAP_MEMORY_FAULT, TRAP_OUT_OF_FUEL,
@@ -35,11 +36,35 @@ enum TrapKind {
 /// Run Temen function `func` standalone on the bytecode interpreter (the oracle for what the emitted
 /// `f{func}` region must compute).
 fn oracle(m: &temen_ir::Module, func: u32, args: &[Value]) -> Outcome {
-    let mut fuel = FUEL;
-    match bytecode::compile_and_run(m, func, args, &mut fuel) {
-        None => panic!("oracle: module unsupported by the bytecode engine"),
-        Some(Ok(vals)) => Outcome::Vals(vals),
-        Some(Err(t)) => Outcome::Trap(match t {
+    let raw_args: Vec<i64> = args
+        .iter()
+        .map(|v| match *v {
+            Value::I32(x) => x as u32 as i64,
+            Value::I64(x) => x,
+            Value::F32(x) => x.to_bits() as i64,
+            Value::F64(x) => x.to_bits() as i64,
+            _ => panic!("unexpected arg {v:?}"),
+        })
+        .collect();
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = FUEL;
+    let out = temen_runtime::run_module(m, func, &raw_args, cfg).expect("bytecode compiles");
+    let sig = &m.funcs[func as usize];
+    match out.exit {
+        ContextExit::Returned(vals) => Outcome::Vals(
+            sig.results
+                .iter()
+                .zip(vals)
+                .map(|(t, raw)| match t {
+                    temen_ir::ValType::I32 => Value::I32(raw as i32),
+                    temen_ir::ValType::I64 => Value::I64(raw),
+                    temen_ir::ValType::F32 => Value::F32(f32::from_bits(raw as u32)),
+                    temen_ir::ValType::F64 => Value::F64(f64::from_bits(raw as u64)),
+                    _ => panic!("unexpected result type {t:?}"),
+                })
+                .collect(),
+        ),
+        ContextExit::Trapped(t) => Outcome::Trap(match t {
             Trap::DivByZero => TrapKind::DivByZero,
             Trap::IntOverflow | Trap::BadConversion => TrapKind::OverflowOrConv,
             Trap::MemoryFault => TrapKind::MemoryFault,
@@ -47,6 +72,7 @@ fn oracle(m: &temen_ir::Module, func: u32, args: &[Value]) -> Outcome {
             Trap::OutOfFuel => TrapKind::OutOfFuel,
             _ => TrapKind::Other,
         }),
+        other => panic!("unexpected exit: {other:?}"),
     }
 }
 

@@ -13,17 +13,64 @@
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use crate::drivers::{run_on, Driver, Pumped};
+use crate::drivers::{run_on, Driver};
 use crate::probes::{self, Embedder, Outside, Stopper, ARENA};
 use temen_durable::{begin_thaw, init_durable_window, read_state, write_state};
-use temen_interp::bytecode::{
-    module_spawns_threads, CoopEvent, CoopRun, Reactor, SchedStop, ScheduledDebugRun,
-};
 use temen_interp::{Host, Inspector, MemLayout, Stop, Trap, Value};
 use temen_ir::durable_abi::STATE_UNWINDING;
 use temen_ir::Module;
 use temen_parity::run_modes::{Config, Executor, Property, Props};
+use temen_runtime::debug::{DebugStop, RuntimeDebugSession};
+use temen_runtime::driver::{CoopPump, DomainSession, PumpStep};
+use temen_runtime::tierup::TierUpConfig;
+use temen_runtime::{compile_bytecode, RunMode, StdPowerbox};
 use temen_snapshot::FreezeError;
+
+/// Cooperative vs parallel held pump mode.
+#[derive(Clone, Copy, Debug)]
+pub enum Pumped {
+    Pump,
+    Threads,
+}
+
+fn module_spawns_threads(m: &Module) -> bool {
+    m.funcs.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i, temen_ir::Inst::ThreadSpawn { .. }))
+        })
+    })
+}
+
+fn values_to_slots(args: &[Value]) -> Option<Vec<i64>> {
+    let mut out = Vec::with_capacity(args.len());
+    for v in args {
+        match *v {
+            Value::I32(x) => out.push(i64::from(x)),
+            Value::I64(x) => out.push(x),
+            Value::F32(x) => out.push(i64::from(x.to_bits() as i32)),
+            Value::F64(x) => out.push(x.to_bits() as i64),
+            Value::Ref(x) => out.push(x as i64),
+            Value::V128(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn end_of_exit(exit: temen_kernel::ContextExit) -> End {
+    match exit {
+        temen_kernel::ContextExit::Returned(v) => match v[..] {
+            [x] => End::Value(x),
+            _ => End::Stuck(format!("returned {v:?}")),
+        },
+        temen_kernel::ContextExit::Trapped(t) => {
+            let t = Trap::from_code(t.code()).unwrap_or(Trap::Malformed);
+            End::Trap(format!("{t:?}"))
+        }
+        temen_kernel::ContextExit::Exited(code) => End::Trap(format!("{:?}", Trap::Exit(code))),
+    }
+}
 
 /// The fuel every run gets.
 pub const FUEL: u64 = 50_000_000;
@@ -155,8 +202,18 @@ pub fn once(way: Way, g: &Guest, armed: bool, want: Option<&End>) -> End {
     let one_shot = |d| run_on(d, m, &unheld).map_or(End::Declined, |ran| End::of(ran.result));
     let end = match way {
         Way::OneShot(Executor::TreeWalk) => one_shot(Driver::Oracle),
-        Way::OneShot(Executor::Pump) => one_shot(Driver::Coop),
-        Way::OneShot(Executor::Parallel) => one_shot(Driver::Parallel),
+        Way::OneShot(Executor::Pump) => {
+            let (mut host, args) = unheld();
+            let mut fuel = FUEL;
+            temen_run::bytecode_cap_run(m, 0, &args, &mut fuel, &mut host)
+                .map_or(End::Declined, End::of)
+        }
+        Way::OneShot(Executor::Parallel) => {
+            let (mut host, args) = unheld();
+            let mut fuel = FUEL;
+            temen_run::bytecode_cap_run_parallel(m, 0, &args, &mut fuel, &mut host)
+                .map_or(End::Declined, End::of)
+        }
         // Over a window seeded at its declared size in the default reservation, as
         // `temen_run::Instance` runs it.
         Way::OneShot(Executor::Cranelift) => {
@@ -292,26 +349,39 @@ fn debugged(
         Outside::Nothing | Outside::Continue => None,
     };
     host.set_stdin_blocking(feed.is_some());
-    let Some(mut d) = ScheduledDebugRun::new_with_host(m, 0, &args, host) else {
+    let Some(slots) = values_to_slots(&args) else {
         return End::Declined;
     };
-    let mut fuel = FUEL;
+    let Ok(engine) = compile_bytecode(m) else {
+        return End::Declined;
+    };
+    let Ok((cfg, std_pb)) =
+        temen_run::bridge_host_for_runtime(m, temen_ir::default_reserved_log2(), FUEL, &mut host)
+    else {
+        return End::Declined;
+    };
+    let Ok(mut d) = RuntimeDebugSession::new(engine, 0, &slots, cfg) else {
+        return End::Declined;
+    };
     loop {
-        match d.run_until_stop(&mut fuel) {
-            SchedStop::Finished(r) => return End::of(r),
-            SchedStop::Declined => return End::Declined,
-            SchedStop::Break { .. } | SchedStop::CapPark { .. } => {}
-            SchedStop::Idle { .. } if stopper.is_stopped() => stopper.set(false),
-            SchedStop::Idle { .. } if !d.stdin_parked() => std::thread::sleep(ANSWER_POLL),
-            SchedStop::Idle { .. } if feed.is_some() => {
-                d.provide_stdin(feed.take().unwrap_or_default())
+        match d.run_until_stop() {
+            DebugStop::Exited(exit) => return end_of_exit(exit),
+            DebugStop::Breakpoint(_)
+            | DebugStop::Step
+            | DebugStop::MemWatch { .. }
+            | DebugStop::ValueWatch { .. } => {}
+            DebugStop::Idle if stopper.is_stopped() => stopper.set(false),
+            DebugStop::Idle if !std_pb.is_stdin_parked() => std::thread::sleep(ANSWER_POLL),
+            DebugStop::Idle if feed.is_some() => {
+                let bytes = feed.take().unwrap_or_default();
+                std_pb.provide_stdin(bytes, Some(d.wait_index()));
             }
-            other => return End::Stuck(format!("{other:?}")),
+            DebugStop::Idle => return End::Stuck("Idle".into()),
         }
     }
 }
 
-/// Hold `m` as a `CoopRun` on `exec` and resume it to its end ([`pump`]).
+/// Hold `m` as a `CoopPump` on `exec` and resume it to its end ([`pump`]).
 fn held(
     exec: Pumped,
     m: &Module,
@@ -320,36 +390,42 @@ fn held(
     stopper: &Stopper,
 ) -> End {
     host.set_stdin_blocking(matches!(outside, Outside::Feed(_)));
-    let reserved = temen_ir::default_reserved_log2();
-    let run = match exec {
-        Pumped::Pump => CoopRun::new_reserved(m, 0, &args, FUEL, host, None, &[], reserved),
-        Pumped::Threads => {
-            CoopRun::new_parallel(m, 0, &args, FUEL, host, &[], reserved, None, true)
-        }
+    let Some(slots) = values_to_slots(&args) else {
+        return End::Declined;
     };
-    match run {
-        None => End::Declined,
-        Some(Err(t)) => End::Stuck(format!("{t:?} at the start")),
-        Some(Ok(mut run)) => pump(&mut run, outside, stopper),
+    let Ok(engine) = compile_bytecode(m) else {
+        return End::Declined;
+    };
+    let reserved = temen_ir::default_reserved_log2();
+    let Ok((mut cfg, std_pb)) = temen_run::bridge_host_for_runtime(m, reserved, FUEL, &mut host)
+    else {
+        return End::Declined;
+    };
+    cfg.mode = match exec {
+        Pumped::Pump => RunMode::Cooperative,
+        Pumped::Threads => RunMode::Parallel,
+    };
+    match CoopPump::new(engine, 0, &slots, cfg) {
+        Err(t) => End::Stuck(format!("{t:?} at the start")),
+        Ok(mut run) => pump(&mut run, &std_pb, outside, stopper),
     }
 }
 
 /// Resume a held `run` to its end, as its embedder. A run idle on a stopped process gets it
 /// continued, and one idle on what the embedder feeds gets the probe's bytes once; idle otherwise,
 /// it waits on an answer the probe gives itself, and is resumed shortly, the time it waited passed.
-fn pump(run: &mut CoopRun, outside: Outside, stopper: &Stopper) -> End {
+fn pump(run: &mut CoopPump, std_pb: &StdPowerbox, outside: Outside, stopper: &Stopper) -> End {
     let mut feed = match outside {
         Outside::Feed(bytes) => Some(bytes),
         Outside::Nothing | Outside::Continue => None,
     };
     loop {
-        match run.run() {
-            CoopEvent::Done(v) => return End::of(Ok(v)),
-            CoopEvent::Trapped(t) => return End::of(Err(t)),
-            CoopEvent::CapPark { .. } | CoopEvent::Paused => {}
-            CoopEvent::Idle { .. } if stopper.is_stopped() => stopper.set(false),
-            CoopEvent::Idle { .. } => match feed.take() {
-                Some(bytes) => run.host_mut().push_stdin(bytes),
+        match run.pump() {
+            PumpStep::Done(out) => return end_of_exit(out.exit),
+            PumpStep::CapPark { .. } | PumpStep::Paused => {}
+            PumpStep::Idle { .. } if stopper.is_stopped() => stopper.set(false),
+            PumpStep::Idle { .. } => match feed.take() {
+                Some(bytes) => std_pb.provide_stdin(bytes, Some(&run.waits())),
                 None => {
                     std::thread::sleep(ANSWER_POLL);
                     // The run's timers see the time it waited, as an embedder's do (#2557).
@@ -364,16 +440,17 @@ fn pump(run: &mut CoopRun, outside: Outside, stopper: &Stopper) -> End {
 /// How many frames a reactor run calls its entry for: one, and one more over what it left.
 const FRAMES: usize = 2;
 
-/// Run `g` on the pump's reactor (`bytecode::Reactor`, the engine under the browser's reactors) as
-/// [`FRAMES`] frames: its entry called again over the window and the powerbox the frame before it
-/// left, each frame run to its end, or with `held`, each a `coop_call` this harness holds and
-/// resumes ([`pump`]). Each frame is fed afresh. The frames are held to the oracle's
-/// ([`oracle_frames`]): a first frame that does not give the oracle's answer is what the run gives,
-/// a later one leaves the run stuck, and a frame that does not return is the reactor's last.
+/// Run `g` on the pump's reactor (`temen_runtime::driver::DomainSession`, the engine under the
+/// browser's reactors) as [`FRAMES`] frames: its entry called again over the window and the
+/// powerbox the frame before it left, each frame run to its end, or with `held`, each a
+/// `begin_pump` this harness holds and resumes ([`pump`]). Each frame is fed afresh. The frames
+/// are held to the oracle's ([`oracle_frames`]): a first frame that does not give the oracle's
+/// answer is what the run gives, a later one leaves the run stuck, and a frame that does not
+/// return is the reactor's last.
 fn reactor(g: &Guest, held: bool, armed: bool) -> End {
     let want = oracle_frames(g, armed || held);
     let m = g.module;
-    let Some(mut r) = Reactor::open(m) else {
+    let Ok(engine) = compile_bytecode(m) else {
         return End::Declined;
     };
     let e = Embedder::default();
@@ -384,22 +461,33 @@ fn reactor(g: &Guest, held: bool, armed: bool) -> End {
     } else {
         unheld(m, g, &e, armed)
     };
+    let Some(slots) = values_to_slots(&args) else {
+        e.stopper.close();
+        return End::Declined;
+    };
+    let Ok((cfg, std_pb)) =
+        temen_run::bridge_host_for_runtime(m, temen_ir::default_reserved_log2(), FUEL, &mut host)
+    else {
+        e.stopper.close();
+        return End::Declined;
+    };
+    let Ok(mut session) = DomainSession::new(engine, cfg) else {
+        e.stopper.close();
+        return End::Declined;
+    };
     for (frame, want) in want.iter().enumerate() {
         let got = if held {
-            match r.coop_call(0, &args, FUEL, std::mem::take(&mut host), None, None) {
+            match session.begin_pump(0, &slots, TierUpConfig::default()) {
                 Err(t) => End::Stuck(format!("{t:?} at the start of frame {frame}")),
-                Ok(mut run) => {
-                    let got = pump(&mut run, g.outside, &e.stopper);
-                    host = r.end_coop_call(&mut run);
-                    got
-                }
+                Ok(mut run) => pump(&mut run, &std_pb, g.outside, &e.stopper),
             }
         } else {
             if frame > 0 {
-                feed_again(&mut host, g);
+                if let Outside::Feed(bytes) = g.outside {
+                    std_pb.provide_stdin(bytes, None);
+                }
             }
-            let mut fuel = FUEL;
-            End::of(r.call(0, &args, &mut fuel, &mut host))
+            end_of_exit(session.call_func(0, &slots).exit)
         };
         if got != *want {
             e.stopper.close();
@@ -581,18 +669,43 @@ fn durable_run(
             );
             (End::of(r), snap, host)
         }
-        Executor::Pump => match temen_interp::bytecode::compile_and_run_capture_reserved_with_host(
-            inst,
-            0,
-            &args,
-            &mut fuel,
-            &window.to_dense().0,
-            DURABLE_RESERVED_LOG2,
-            &mut host,
-        ) {
-            Some((r, snap)) => (End::of(r), Some(MemLayout::image(snap)), host),
-            None => (End::Declined, None, host),
-        },
+        Executor::Pump => {
+            let Some(slots) = values_to_slots(&args) else {
+                return (End::Declined, None, host);
+            };
+            let table = host.jit_table_log2();
+            let run = temen_run::bytecode_cap_run_opts(
+                inst,
+                0,
+                &slots,
+                window,
+                &mut host,
+                temen_run::JitCapOpts {
+                    reserved_log2: DURABLE_RESERVED_LOG2,
+                    table_reserve_log2: table,
+                    fuel: Some(fuel),
+                    ..temen_run::JitCapOpts::default()
+                },
+                RunMode::Cooperative,
+            );
+            let trap = |t: Trap| End::Trap(format!("{t:?}"));
+            match run {
+                Ok((temen_jit::JitOutcome::Returned(v), snap)) => match v[..] {
+                    [x] => (End::Value(x), Some(snap), host),
+                    _ => (End::Stuck(format!("returned {v:?}")), None, host),
+                },
+                Ok((temen_jit::JitOutcome::Trapped(k), snap)) => {
+                    let t = Trap::from_code(k.code()).expect("a trap kind is a trap");
+                    (trap(t), Some(snap), host)
+                }
+                Ok((temen_jit::JitOutcome::Exited(code), snap)) => {
+                    (trap(Trap::Exit(code)), Some(snap), host)
+                }
+                Ok((other, _)) => (End::Stuck(format!("{other:?}")), None, host),
+                Err(temen_jit::JitError::Unsupported(_)) => (End::Declined, None, host),
+                Err(e) => (End::Stuck(format!("{e:?}")), None, host),
+            }
+        }
         Executor::Cranelift => on_cranelift(inst, (host, args), window, DURABLE_RESERVED_LOG2),
         Executor::Parallel => unreachable!("executor 2 has no durable runner (#2541)"),
     }

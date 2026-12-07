@@ -760,6 +760,7 @@ block 0 () {
                             source: ExecImageSource::Compiled(self.child_eng.clone()),
                             args_blob: None,
                             keep_handles: None,
+                            named_grants: None,
                             on_commit: Box::new(|_| {}),
                             on_rollback: None,
                         },

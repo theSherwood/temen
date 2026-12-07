@@ -77,16 +77,16 @@ The property rows are the columns' properties again.
 
 | a program that… | tree-walk interpreter | bytecode, one thread | bytecode, thread per task | Cranelift JIT | under a debugger | frozen and thawed | held by the embedder | from a warm snapshot | re-entered per frame | in the browser | with the wasm-JIT |
 |----|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|
-| spawns threads | ✅ | ✅ | ✅ | 🔶 | ✅ | 🚧 | ✅ | ❔ | ✅ | ❔ | ❔ |
+| spawns threads | ✅ | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
 | runs fibers | ✅ | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
-| spawns a child domain (§14) | ✅ | ✅ | ✅ | 🔶 | 🚧 | 🚧 | ✅ | ❔ | ✅ | ❔ | ❔ |
+| spawns a child domain (§14) | ✅ | ✅ | ✅ | 🔶 | 🚧 | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
 | forks itself (clone_caller) | ✅ | ✅ | ✅ | 🚧 | 🚧 | 🚧 | ✅ | ❔ | ✅ | ❔ | ❔ |
-| execs another image (exec_module) | ✅ | ✅ | ✅ | 🚧 | 🚧 | 🚧 | ✅ | ❔ | 🚧 | ❔ | ❔ |
+| execs another image (exec_module) | ✅ | ✅ | ✅ | ✅ | 🚧 | 🚧 | ✅ | ❔ | 🚧 | ❔ | ❔ |
 | makes a call the embedder answers | ✅ | ✅ | ✅ | ✅ | 🚧 | 🚧 | ✅ | ❔ | ✅ | ❔ | ❔ |
 | makes a call a pool thread answers | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
 | reads input that arrives later | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
-| is stopped and continued (job control) | ✅ | ✅ | ✅ | 🚧 | 🚧 | 🚧 | ✅ | ❔ | ✅ | ❔ | ❔ |
-| grows its window | ✅ | ✅ | ✅ | ✅ | ✅ | 🚧 | ✅ | ❔ | ✅ | ❔ | ❔ |
+| is stopped and continued (job control) | ✅ | ✅ | ✅ | ✅ | 🚧 | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
+| grows its window | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
 | maps a shared region (§13) | ✅ | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
 | compiles code at runtime (§22) | ✅ | ✅ | ✅ | ✅ | 🚧 | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
 | serves calls on its offer | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
@@ -95,7 +95,7 @@ The property rows are the columns' properties again.
 
 | a run… | tree-walk interpreter | bytecode, one thread | bytecode, thread per task | Cranelift JIT | under a debugger | frozen and thawed | held by the embedder | from a warm snapshot | re-entered per frame | in the browser | with the wasm-JIT |
 |----|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|
-| under a debugger | 🚧 | 🚧 | ⛔ | ⛔ | · | 🚧 | 🚧 | ❔ | ❔ | ❔ | ❔ |
+| under a debugger | 🚧 | ✅ | ⛔ | ⛔ | · | 🚧 | ✅ | ❔ | ❔ | ❔ | ❔ |
 | frozen and thawed | 🚧 | 🚧 | 🚧 | 🚧 | · | · | 🚧 | ❔ | ❔ | ❔ | ❔ |
 | held by the embedder | ⛔ | ✅ | ✅ | 🚧 | · | · | · | ❔ | 🚧 | ❔ | ❔ |
 | from a warm snapshot | ❔ | ❔ | ❔ | ❔ | · | · | · | · | ❔ | ❔ | ❔ |
@@ -107,7 +107,6 @@ The property rows are the columns' properties again.
 
 **spawns threads**
 - *Cranelift JIT* 🔶 — on the fiber_rt targets (unix x86-64, unix aarch64, Windows x86-64); elsewhere the JIT declines the module
-- *frozen and thawed* 🚧 — bytecode, one thread: the bytecode tier's durable entry declines a module with threads or §14 children, and the pump hands it to the tree-walker (#2533)
 - *frozen and thawed* 🔶 — Cranelift JIT: on the fiber_rt targets (unix x86-64, unix aarch64, Windows x86-64); elsewhere the JIT declines the module
 
 **runs fibers**
@@ -117,22 +116,17 @@ The property rows are the columns' properties again.
 **spawns a child domain (§14)**
 - *Cranelift JIT* 🔶 — on the fiber_rt targets (unix x86-64, unix aarch64, Windows x86-64); elsewhere the JIT declines the module
 - *under a debugger* 🚧 — tree-walk interpreter: the tree-walk Inspector runs one vCPU over the powerbox, or every vCPU over none, so a child's join blocks (#2560)
-- *frozen and thawed* 🚧 — bytecode, one thread: the bytecode tier's durable entry declines a module with threads or §14 children, and the pump hands it to the tree-walker (#2533)
 - *frozen and thawed* 🔶 — Cranelift JIT: on the fiber_rt targets (unix x86-64, unix aarch64, Windows x86-64); elsewhere the JIT declines the module
 
 **forks itself (clone_caller)**
 - *Cranelift JIT* 🚧 — declines a module with clone_caller or reap, which an Instance run folds to the bytecode engine; FORK.md §9.3 plans them natively (#2855). The POSIX personality's own fork runs there (§9.5)
 - *under a debugger* 🚧 — tree-walk interpreter: the tree-walk Inspector blocks on a fork (#2560)
-- *under a debugger* 🚧 — bytecode, one thread: the bytecode debug scheduler declines every process seam: fork, exec, spawn, wait and pipes (#2554)
-- *frozen and thawed* 🚧 — bytecode, one thread: the bytecode tier's durable entry declines a module with threads or §14 children, and the pump hands it to the tree-walker (#2533)
+- *frozen and thawed* 🚧 — bytecode, one thread: durable fork on the bytecode pump is still tracked under #2533
 - *frozen and thawed* 🚧 — Cranelift JIT: declines a module with clone_caller or reap, which an Instance run folds to the bytecode engine; FORK.md §9.3 plans them natively (#2855). The POSIX personality's own fork runs there (§9.5)
 
 **execs another image (exec_module)**
-- *Cranelift JIT* 🚧 — declines exec_module, the op C's execve replaces its image with, and an Instance run folds the module to the bytecode engine (#2555); the POSIX personality's OP_EXECVE runs there (FORK.md §9.4)
 - *under a debugger* 🚧 — tree-walk interpreter: the tree-walk Inspector traps FiberFault on an exec (#2560)
-- *under a debugger* 🚧 — bytecode, one thread: the bytecode debug scheduler declines every process seam: fork, exec, spawn, wait and pipes (#2554)
-- *frozen and thawed* 🚧 — tree-walk interpreter; bytecode, one thread: a durable domain refuses exec_module with -EINVAL (#1696)
-- *frozen and thawed* 🚧 — Cranelift JIT: declines exec_module, the op C's execve replaces its image with, and an Instance run folds the module to the bytecode engine (#2555); the POSIX personality's OP_EXECVE runs there (FORK.md §9.4)
+- *frozen and thawed* 🚧 — tree-walk interpreter; bytecode, one thread; Cranelift JIT: a durable domain refuses exec_module with -EINVAL (#1696)
 - *re-entered per frame* 🚧 — bytecode, one thread: the frame that execs drops the reactor's window, so the next frame traps Malformed (#2660)
 
 **makes a call the embedder answers**
@@ -140,13 +134,7 @@ The property rows are the columns' properties again.
 - *frozen and thawed* 🚧 — tree-walk interpreter; bytecode, one thread; Cranelift JIT: a durable run declines a host-answered call with CapFault before its embedder sees it: no caller in a durable run parks on a call (#2504)
 
 **is stopped and continued (job control)**
-- *Cranelift JIT* 🚧 — serves no job control, so a stopped process runs on (#1826)
 - *under a debugger* 🚧 — tree-walk interpreter: the tree-walk Inspector runs a stopped process on (#2560)
-- *under a debugger* 🚧 — bytecode, one thread: the bytecode debug scheduler runs a stopped process on: its pick never asks whether the process is stopped (#2615)
-- *frozen and thawed* 🚧 — Cranelift JIT: serves no job control, so a stopped process runs on (#1826)
-
-**grows its window**
-- *frozen and thawed* 🚧 — bytecode, one thread: the bytecode tier's durable entry takes a flat window, so a thaw traps MemoryFault on a page the run mapped past its declared memory (#2628)
 
 **maps a shared region (§13)**
 - *Cranelift JIT* 🔶 — for a region over an OS shared-memory object (temen_run::new_shared_region), which the JIT maps by its descriptor; a software-only one (Host::grant_shared_region) has none, so its map answers -EINVAL there
@@ -162,27 +150,21 @@ The property rows are the columns' properties again.
 - *tree-walk interpreter* 🚧 — makes a call the embedder answers: the tree-walk Inspector traps CapFault on a host-answered call (#2560)
 - *tree-walk interpreter* 🚧 — is stopped and continued (job control): the tree-walk Inspector runs a stopped process on (#2560)
 - *tree-walk interpreter* 🚧 — compiles code at runtime (§22): the tree-walk Inspector traps IndirectCallType at the installed unit's call.dyn (#2560)
-- *bytecode, one thread* 🚧 — forks itself (clone_caller); execs another image (exec_module): the bytecode debug scheduler declines every process seam: fork, exec, spawn, wait and pipes (#2554)
-- *bytecode, one thread* 🚧 — is stopped and continued (job control): the bytecode debug scheduler runs a stopped process on: its pick never asks whether the process is stopped (#2615)
 - *bytecode, thread per task* ⛔ — the debug scheduler owns the schedule, every task on one thread, which is what makes a replay see the same interleaving (DEBUGGING.md); executor 2 runs its tasks at once
 - *Cranelift JIT* ⛔ — the interpreter is the debug engine and the JIT the production engine, differential-checked against it (DEBUGGING.md)
 - *frozen and thawed* 🚧 — tree-walk interpreter; bytecode, one thread: a debugger runs no durable run: its checkpoints refuse a durable host, and nothing freezes a run under it (#2658)
-- *held by the embedder* 🚧 — forks itself (clone_caller); execs another image (exec_module): the bytecode debug scheduler declines every process seam: fork, exec, spawn, wait and pipes (#2554)
-- *held by the embedder* 🚧 — is stopped and continued (job control): the bytecode debug scheduler runs a stopped process on: its pick never asks whether the process is stopped (#2615)
 
 **frozen and thawed**
 - *tree-walk interpreter* 🚧 — execs another image (exec_module): a durable domain refuses exec_module with -EINVAL (#1696)
 - *tree-walk interpreter* 🚧 — makes a call the embedder answers: a durable run declines a host-answered call with CapFault before its embedder sees it: no caller in a durable run parks on a call (#2504)
-- *bytecode, one thread* 🚧 — spawns threads; spawns a child domain (§14); forks itself (clone_caller): the bytecode tier's durable entry declines a module with threads or §14 children, and the pump hands it to the tree-walker (#2533)
+- *bytecode, one thread* 🚧 — forks itself (clone_caller): durable fork on the bytecode pump is still tracked under #2533
 - *bytecode, one thread* 🚧 — execs another image (exec_module): a durable domain refuses exec_module with -EINVAL (#1696)
 - *bytecode, one thread* 🚧 — makes a call the embedder answers: a durable run declines a host-answered call with CapFault before its embedder sees it: no caller in a durable run parks on a call (#2504)
-- *bytecode, one thread* 🚧 — grows its window: the bytecode tier's durable entry takes a flat window, so a thaw traps MemoryFault on a page the run mapped past its declared memory (#2628)
 - *bytecode, thread per task* 🚧 — executor 2 has no freeze across its threads yet; a durable run asked to run on it runs on the pump (#2541)
 - *Cranelift JIT* 🔶 — spawns threads; runs fibers; spawns a child domain (§14): on the fiber_rt targets (unix x86-64, unix aarch64, Windows x86-64); elsewhere the JIT declines the module
 - *Cranelift JIT* 🚧 — forks itself (clone_caller): declines a module with clone_caller or reap, which an Instance run folds to the bytecode engine; FORK.md §9.3 plans them natively (#2855). The POSIX personality's own fork runs there (§9.5)
-- *Cranelift JIT* 🚧 — execs another image (exec_module): declines exec_module, the op C's execve replaces its image with, and an Instance run folds the module to the bytecode engine (#2555); the POSIX personality's OP_EXECVE runs there (FORK.md §9.4)
+- *Cranelift JIT* 🚧 — execs another image (exec_module): a durable domain refuses exec_module with -EINVAL (#1696)
 - *Cranelift JIT* 🚧 — makes a call the embedder answers: a durable run declines a host-answered call with CapFault before its embedder sees it: no caller in a durable run parks on a call (#2504)
-- *Cranelift JIT* 🚧 — is stopped and continued (job control): serves no job control, so a stopped process runs on (#1826)
 - *Cranelift JIT* 🔶 — maps a shared region (§13): for a region over an OS shared-memory object (temen_run::new_shared_region), which the JIT maps by its descriptor; a software-only one (Host::grant_shared_region) has none, so its map answers -EINVAL there
 - *held by the embedder* 🚧 — bytecode, one thread: a held run cannot be frozen: CoopRun takes no freeze (#2659)
 

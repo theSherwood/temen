@@ -363,11 +363,14 @@ impl CraneliftBridge {
     /// Park the Carrier on `Domain::pause_cv` (zero busy-spin) while `PollFlags::PAUSED` is set,
     /// refunding Carrier fuel while stopped and redrawing on resume.
     fn wait_pause_gate(&self, fuel: &mut FuelCell) -> Result<(), Trap> {
+        if crate::durable::is_window_unwinding(&self.world) {
+            return Ok(());
+        }
         if !is_external_fuel_loan() {
             self.fuel_world.refund_fuel(fuel);
         }
         self.release_carrier_gate_for_park();
-        let resumed = self.world.domain.wait_while_paused();
+        let wait_res = self.world.wait_while_paused_with_deadlock_check();
         if !self.reacquire_carrier_gate_after_park() {
             return Err(if self.caller_ended() {
                 Trap::Killed
@@ -375,6 +378,7 @@ impl CraneliftBridge {
                 self.terminal_fallback()
             });
         }
+        let resumed = wait_res?;
         if !resumed {
             return Err(self.terminal_fallback());
         }
@@ -1517,6 +1521,9 @@ impl KernelBridge for CraneliftBridge {
                     for (dst, &src) in results.iter_mut().zip(vals[..n].iter()) {
                         *dst = src;
                     }
+                    if self.world.domain.is_paused() {
+                        self.wait_pause_gate(fuel)?;
+                    }
                     return Ok(BridgeCapOutcome::Ready);
                 }
                 CapResult::Kernel(CapOutcome::Ready(vals)) => {
@@ -1524,6 +1531,9 @@ impl KernelBridge for CraneliftBridge {
                     results.fill(0);
                     for (dst, &src) in results.iter_mut().zip(vals.iter()) {
                         *dst = src;
+                    }
+                    if self.world.domain.is_paused() {
+                        self.wait_pause_gate(fuel)?;
                     }
                     return Ok(BridgeCapOutcome::Ready);
                 }

@@ -3,8 +3,14 @@
 //! first exec compiled. nimony's driver builds a program this way, forking and execing a compiler
 //! per module, and the browser runs it on this driver.
 
-use temen_interp::bytecode::{CoopEvent, CoopRun, Footprint};
-use temen_interp::{BoundImport, Host, Trap};
+use temen_kernel::Trap;
+use temen_posix::Posix;
+use temen_runtime::{
+    compile_bytecode,
+    driver::{CoopPump, PumpStep},
+    tierup::Footprint,
+    RunConfig, RunMode,
+};
 
 /// `/bin/c`: a command that returns 7.
 const COMMAND: &str = "memory 17\n\
@@ -20,7 +26,7 @@ block 0 (v0: i64) {\n\
 const GUEST: &str = "memory 17\n\
 import 0 \"__px_execve\" (i64, i64, i64) -> (i64)\n\
 import 1 \"__px_exit\" (i64) -> ()\n\
-import 2 \"__px_fork\" () -> (i64)\n\
+import 2 \"__px_fork\" (i64) -> (i64)\n\
 import 3 \"__px_wait4\" (i64, i64, i64, i64) -> (i64)\n\
 data 40000 \"/bin/c\\x00\"\n\
 func () -> () {\n\
@@ -34,8 +40,8 @@ block 1 (wn: i64) {\n\
   br_if vdone 5() 2(wn)\n\
   }\n\
 block 2 (xn: i64) {\n\
-  vpid = call.import 2 ()\n\
   vz = i64.const 0\n\
+  vpid = call.import 2 (vz)\n\
   vchild = i64.eq vpid vz\n\
   br_if vchild 3() 4(xn, vpid)\n\
   }\n\
@@ -72,34 +78,29 @@ fn module(text: &str) -> temen_ir::Module {
 #[test]
 fn a_process_tree_holds_what_is_running() {
     let guest = module(GUEST);
-    let mut host = Host::new();
-    let (px, posix) = temen_posix::grant(&mut host, 0, 0, Vec::new());
-    let binds = guest
-        .imports
-        .iter()
-        .map(|i| {
-            let c = temen_posix::resolve_import(&i.name).expect("a personality op");
-            BoundImport::required(c.type_id, c.op, px)
-        })
-        .collect();
-    host.set_import_bindings(binds);
-    let command = host.grant_module(&module(COMMAND));
-    posix.register_executable("/bin/c", command, 17);
-    let mut run = CoopRun::new_reserved(
-        &guest,
+    let posix = Posix::new_runtime(0, 0, Vec::new());
+    posix.register_runtime_executable(
+        "/bin/c",
+        compile_bytecode(&module(COMMAND)).expect("compile /bin/c"),
+    );
+    let mut cfg = RunConfig {
+        mode: RunMode::Cooperative,
+        ..RunConfig::default()
+    };
+    posix.configure_run(&mut cfg);
+    let mut run = CoopPump::new(
+        compile_bytecode(&guest).expect("compile guest"),
         0,
         &[],
-        u64::MAX,
-        host,
-        None,
-        &[],
-        temen_ir::DEFAULT_RESERVED_LOG2,
+        cfg,
     )
-    .expect("the bytecode engine runs it")
     .expect("it starts");
-    match run.run() {
-        CoopEvent::Trapped(Trap::Exit(0)) | CoopEvent::Done(_) => {}
-        CoopEvent::Trapped(t) => panic!("the run trapped: {t:?}"),
+    match run.pump() {
+        PumpStep::Done(out) => match out.exit {
+            temen_kernel::ContextExit::Trapped(Trap::Exit(0))
+            | temen_kernel::ContextExit::Returned(_) => {}
+            other => panic!("the run ended unexpectedly: {other:?}"),
+        },
         _ => panic!("the run paused"),
     }
     assert_eq!(

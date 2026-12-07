@@ -337,15 +337,11 @@ fn run_with_heap(r: &Module, e: u32, w: &[u8], x: u64, p: &[i64]) -> i64 {
 }
 fn bc_with_heap(r: &Module, e: u32, w: &[u8], x: u64, p: &[i64]) -> i64 {
     let (m, wr) = wrap_with_heap(r, e, w, x, p.len());
-    let mut fuel = u64::MAX;
-    let vs: Vec<Value> = p.iter().map(|&a| Value::I64(a)).collect();
-    match temen_interp::bytecode::compile_and_run(&m, wr, &vs, &mut fuel)
-        .expect("subset")
-        .expect("no trap")
-        .as_slice()
-    {
-        [Value::I64(v)] => *v,
-        o => panic!("bad {o:?}"),
+    let out = temen_runtime::run_module(&m, wr, p, temen_runtime::RunConfig::default())
+        .expect("bytecode compiles");
+    match temen_runtime::exit_values(&out.exit) {
+        Some(&[v]) => v,
+        _ => panic!("bad {:?}", out.exit),
     }
 }
 fn jit_with_heap(r: &Module, e: u32, w: &[u8], x: u64, p: &[i64]) -> i64 {

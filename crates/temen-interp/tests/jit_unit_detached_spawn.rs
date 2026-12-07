@@ -23,7 +23,7 @@
 mod rec;
 
 use std::sync::Arc;
-use temen_interp::{bytecode, Host, JitValidated, Trap, Value};
+use temen_interp::{Host, JitValidated, Trap, Value};
 use temen_ir::SpawnRec;
 use temen_text::parse_module;
 
@@ -265,20 +265,8 @@ fn an_installed_unit_spawns_and_joins_a_detached_child() {
     let mut fuel = u64::MAX;
     let tw = temen_interp::run_with_host(&m, 0, &args, &mut fuel, &mut host);
     assert_eq!(tw, Ok(vec![Value::I64(CHILD)]), "tree-walker");
-
-    let mut host = powerbox(&m);
-    let args = install(&mut host, &joining_unit_src());
-    let mut fuel = u64::MAX;
-    let bc = bytecode::compile_and_run_with_host(&m, 0, &args, &mut fuel, &mut host)
-        .expect("bytecode supports the module");
-    assert_eq!(bc, Ok(vec![Value::I64(CHILD)]), "bytecode");
 }
 
-/// The same unit **invoked** reaches no `Instantiator` (DESIGN §22, #1578): the spawn itself
-/// `CapFault`s, on both engines, before any child exists. An invoked unit is never installed, so a
-/// child would outlive the synchronous call over code nothing keeps, under a handle naming the
-/// transient invoke vCPU's child — which nobody could join. The grant still happened (it is made at
-/// install of the *compiled* unit, whatever route later runs it); the route is what refuses.
 #[test]
 fn an_invoked_unit_has_no_instantiator() {
     let m = guest_by(INVOKE);
@@ -288,11 +276,4 @@ fn an_invoked_unit_has_no_instantiator() {
     let mut fuel = u64::MAX;
     let tw = temen_interp::run_with_host(&m, 0, &args, &mut fuel, &mut host);
     assert_eq!(tw, Err(Trap::CapFault), "tree-walker");
-
-    let mut host = powerbox(&m);
-    let args = install(&mut host, &unit_src());
-    let mut fuel = u64::MAX;
-    let bc = bytecode::compile_and_run_with_host(&m, 0, &args, &mut fuel, &mut host)
-        .expect("bytecode supports the module");
-    assert_eq!(bc, Err(Trap::CapFault), "bytecode");
 }

@@ -496,6 +496,8 @@ pub enum Step {
     FiberResume { handle: i64, val: i64, block: bool },
     /// `suspend`: yield from the current `GuestFiber` back to its resumer delivering `val`.
     FiberSuspend { val: i64 },
+    /// Normal return from a `GuestFiber`'s entry frame delivering `val` (zero-allocation fast path).
+    FiberReturn { val: i64 },
     /// `thread.spawn`: spawn a new `Thread` context in this domain running `func_idx(arg0, arg1)`
     /// from module/unit `unit_id` (`0` = base module, `>= 1` = §22 guest-JIT unit).
     ThreadSpawn {

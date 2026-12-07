@@ -353,10 +353,6 @@ fn check(name: &str, parent: temen_ir::Module, child: temen_ir::Module) {
             .any(|i| i.name == name && matches!(i.shape, temen_ir::ImportShape::Interface(_))),
         "the child imports `exec` as one grouped slot"
     );
-    assert!(
-        temen_interp::bytecode::admits(&parent),
-        "the bytecode engine serves the parent itself: no handler can park"
-    );
     let child = Arc::new(child);
     for b in DRIVERS {
         assert_eq!(run(&parent, &child, b), Ok(ANSWER), "{b:?}");

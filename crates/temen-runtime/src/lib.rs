@@ -249,6 +249,9 @@ pub struct ReplaceImagePlan {
     pub args_blob: Option<Vec<u8>>,
     /// Optional set of capability handles to keep across `execve`; `None` carries all handles.
     pub keep_handles: Option<Vec<i32>>,
+    /// Optional explicit `(name, old_handle)` grants from `self.exec_module` (FORK.md §8.6),
+    /// bound under `name` in the replacement image's powerbox for `self.resolve`.
+    pub named_grants: Option<Vec<(String, i32)>>,
     /// Invoked once on commit with `(old_handle, new_handle)` pairs (rebases `brk`, clears
     /// handler mask stack, commits `argv`, remaps kept handles).
     pub on_commit: ExecCommitFn,

@@ -13,7 +13,7 @@
 //! the identical safepoint. These tests assert strict equality (`== interp`), and the differential
 //! harnesses assert `OutOfFuel` parity rather than excluding it (`bytecode_diff`, `jit_fuzz`).
 
-use temen_interp::{bytecode, run, Trap, Value};
+use temen_interp::{run, Trap, Value};
 use temen_jit::{compile_and_run, JitOutcome, TrapKind};
 use temen_text::parse_module;
 use temen_verify::verify_module;
@@ -197,18 +197,19 @@ fn on_all_three(src: &str, budget: u64) -> [(Ended, u64); 3] {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
     let tw = on_the_oracle(src, budget);
-    let mut bc_left = budget;
-    let bc = match bytecode::compile_and_run(&m, 0, &[] as &[Value], &mut bc_left)
-        .expect("the kernel is in the bytecode engine's subset")
-    {
-        Ok(v) => match v.as_slice() {
-            [Value::I64(x)] => Ended::Returned(*x),
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = budget;
+    let bc_out = temen_runtime::run_module(&m, 0, &[], cfg)
+        .expect("the kernel is in the bytecode engine's subset");
+    let bc = match bc_out.exit {
+        temen_kernel::ContextExit::Returned(v) => match v.as_slice() {
+            [x] => Ended::Returned(*x),
             other => panic!("Bytecode returned {other:?}"),
         },
-        Err(Trap::OutOfFuel) => Ended::OutOfFuel,
-        Err(t) => panic!("Bytecode trapped {t:?}"),
+        temen_kernel::ContextExit::Trapped(temen_kernel::Trap::OutOfFuel) => Ended::OutOfFuel,
+        other => panic!("Bytecode trapped {other:?}"),
     };
-    [tw, (bc, budget - bc_left), on_the_jit(src, budget)]
+    [tw, (bc, bc_out.fuel_used), on_the_jit(src, budget)]
 }
 
 /// How the tree-walker ends `src` on `budget`, and the fuel it charged.

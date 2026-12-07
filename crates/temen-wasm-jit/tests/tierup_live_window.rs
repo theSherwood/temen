@@ -16,8 +16,15 @@
 //! the interpreter-only frame (same result, same trap). A divergence here is the JACL fault.
 
 use std::sync::Arc;
-use temen_interp::bytecode::{CoopEvent, ProgramEmit, TierUpConfig};
-use temen_interp::{bytecode, Host, Region, Trap, Value};
+use temen_interp::Value;
+use temen_kernel::{ContextExit, Trap};
+use temen_mem::Region;
+use temen_runtime::{
+    compile_bytecode,
+    driver::{CoopPump, PumpStep},
+    tierup::{ProgramEmit, TierUpConfig},
+    RunConfig,
+};
 use temen_wasm_jit::{compile_module_tierup, TRAP_MEMORY_FAULT, TRAP_OUT_OF_FUEL};
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
 
@@ -185,26 +192,26 @@ fn tiered_frame(
         leaf: None,
         modules: None,
     };
-    let args = [Value::I64(arg)];
-    let mut run = bytecode::CoopRun::new_over(
-        m,
+    let mut cfg = RunConfig {
+        external_region: Some(back),
+        external_region_seed: true,
+        reserved_size_log2: Some(size_log2),
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = FUEL;
+    let mut run = CoopPump::new_with_tierup(
+        compile_bytecode(m).expect("compile"),
         entry,
-        &args,
-        FUEL,
-        Host::new(),
-        Some(tierup),
-        &[],
-        size_log2,
-        back,
+        &[arg],
+        cfg,
+        tierup,
     )
-    .expect("supported")
     .expect("entry in range");
     let mut tierups = 0;
     let out = loop {
-        match run.run() {
-            CoopEvent::Done(v) => break Ok(v),
-            CoopEvent::Trapped(t) => break Err(t),
-            CoopEvent::TierUp {
+        match run.pump() {
+            PumpStep::Done(o) => break o.exit,
+            PumpStep::TierUp {
                 func, argv, mapped, ..
             } => {
                 tierups += 1;
@@ -215,11 +222,11 @@ fn tiered_frame(
                 }
             }
             // One task over one window, serviced only for tier-up.
-            CoopEvent::Paused
-            | CoopEvent::Idle { .. }
-            | CoopEvent::CapPark { .. }
-            | CoopEvent::Resume { .. }
-            | CoopEvent::JitInvoke { .. } => panic!("unexpected event on a one-task run"),
+            PumpStep::Paused
+            | PumpStep::Idle { .. }
+            | PumpStep::CapPark { .. }
+            | PumpStep::Resume { .. }
+            | PumpStep::JitInvoke { .. } => panic!("unexpected event on a one-task run"),
         }
     };
     drop(run);
@@ -228,10 +235,10 @@ fn tiered_frame(
     assert_eq!(tierups, 1, "the leaf ran emitted");
 
     match out {
-        Ok(v) => Outcome::Vals(v.iter().map(as_i64).collect()),
-        Err(Trap::OutOfFuel) => Outcome::Trap(TrapKind::OutOfFuel),
-        Err(Trap::MemoryFault) => Outcome::Trap(TrapKind::MemoryFault),
-        Err(_) => Outcome::Trap(TrapKind::Other),
+        ContextExit::Returned(v) => Outcome::Vals(v),
+        ContextExit::Trapped(Trap::OutOfFuel) => Outcome::Trap(TrapKind::OutOfFuel),
+        ContextExit::Trapped(Trap::MemoryFault) => Outcome::Trap(TrapKind::MemoryFault),
+        _ => Outcome::Trap(TrapKind::Other),
     }
 }
 
@@ -240,8 +247,8 @@ fn oracle(m: &temen_ir::Module, entry: u32, arg: i64) -> Outcome {
     let mut fuel = FUEL;
     match temen_interp::run(m, entry, &[Value::I64(arg)], &mut fuel) {
         Ok(v) => Outcome::Vals(v.iter().map(as_i64).collect()),
-        Err(Trap::MemoryFault) => Outcome::Trap(TrapKind::MemoryFault),
-        Err(Trap::OutOfFuel) => Outcome::Trap(TrapKind::OutOfFuel),
+        Err(temen_interp::Trap::MemoryFault) => Outcome::Trap(TrapKind::MemoryFault),
+        Err(temen_interp::Trap::OutOfFuel) => Outcome::Trap(TrapKind::OutOfFuel),
         Err(_) => Outcome::Trap(TrapKind::Other),
     }
 }

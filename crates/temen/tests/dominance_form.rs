@@ -8,7 +8,7 @@ mod irgen;
 use irgen::{gen_args, gen_module, run_differential, Gen};
 use temen::ir::{Func, Module};
 use temen::verify::{func_value_types, verify_module, VerifyError};
-use temen_interp::{bytecode, run, Trap, Value};
+use temen_interp::{run, Trap, Value};
 
 /// Every function of `m` raised into dominance form.
 fn raised(m: &Module) -> Module {
@@ -119,7 +119,9 @@ fn raise_and_localize_generated_programs() {
         // The raised program on the other engines: the bytecode engine bit-exact with the oracle
         // (fuel included: the same IR charges the same safepoints), the Cranelift JIT through the
         // shared differential and its escape oracle.
-        if let Some(bc) = bytecode::compile_and_run(&r, 0, &args, &mut fuel()) {
+        if let Some(bc) =
+            temen_run::bytecode_cap_run(&r, 0, &args, &mut fuel(), &mut temen_interp::Host::new())
+        {
             assert!(
                 same(&native, &bc),
                 "seed {seed}: bytecode {bc:?}, oracle {native:?}\n{}",
@@ -179,7 +181,8 @@ block 3 in 0 (r: i64, y3 = 0.y) {
             want,
             "tree-walker, localized"
         );
-        let bc = bytecode::compile_and_run(&m, 0, &args, &mut 1_000);
+        let bc =
+            temen_run::bytecode_cap_run(&m, 0, &args, &mut 1_000, &mut temen_interp::Host::new());
         assert_eq!(bc, Some(want), "bytecode");
         match temen_jit::compile_and_run(&m, 0, &[5, c as i64]) {
             Ok(temen_jit::JitOutcome::Returned(r)) => assert_eq!(r, [sum], "Cranelift JIT"),
@@ -398,7 +401,13 @@ block 5 in 2 () {
     );
     assert_eq!(run(&m, 0, &args, &mut 1_000), want, "tree-walker");
     for (what, module) in [("localized", &l), ("raised", &m)] {
-        let bc = bytecode::compile_and_run(module, 0, &args, &mut 1_000);
+        let bc = temen_run::bytecode_cap_run(
+            module,
+            0,
+            &args,
+            &mut 1_000,
+            &mut temen_interp::Host::new(),
+        );
         assert_eq!(bc, Some(want.clone()), "bytecode, {what}");
         match temen_jit::compile_and_run(module, 0, &[10]) {
             Ok(temen_jit::JitOutcome::Returned(r)) => assert_eq!(r, [10], "Cranelift JIT, {what}"),

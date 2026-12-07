@@ -395,7 +395,7 @@ const INTERPRETERS: [(&str, Capture); 2] = [
     (
         "bytecode",
         |m, func, args, fuel, init_mem, reserved_log2, host| {
-            temen_interp::bytecode::compile_and_run_capture_reserved_with_host(
+            temen_run::bytecode_cap_run_capture(
                 m,
                 func,
                 args,
@@ -403,6 +403,7 @@ const INTERPRETERS: [(&str, Capture); 2] = [
                 init_mem,
                 reserved_log2,
                 host,
+                temen_runtime::RunMode::Cooperative,
             )
             .expect("the bytecode engine runs the installer")
         },

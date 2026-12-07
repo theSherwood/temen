@@ -16,7 +16,7 @@
 use std::sync::Barrier;
 use std::time::Instant;
 
-use temen_interp::{bytecode, Value};
+use temen_interp::Value;
 use temen_ir::Module;
 
 // xorshift64*: `x ^= x<<13; x ^= x>>7; x ^= x<<17` for `n` iterations, returning the final state.
@@ -70,11 +70,9 @@ fn worker(engine: Engine, m: &Module, n: i32, barrier: &Barrier) {
             std::hint::black_box(&r);
         }
         Engine::Bytecode => {
-            // The bytecode compile is ~µs (negligible vs the timed run at this n); it recompiles in
-            // `compile_and_run`, so sync first, then run.
+            let eng = temen_runtime::compile_bytecode(m).expect("bc compile");
             barrier.wait();
-            let mut fuel = u64::MAX;
-            let r = bytecode::compile_and_run(m, 0, &[Value::I32(n)], &mut fuel);
+            let r = temen_runtime::run(eng, 0, &[n as i64], temen_runtime::RunConfig::default());
             std::hint::black_box(&r);
         }
         Engine::TreeWalk => {

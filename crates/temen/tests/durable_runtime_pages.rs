@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 use temen_durable::{init_durable_window, transform_module};
-use temen_interp::{bytecode, host_page_size, Host, MemLayout, Value};
+use temen_interp::{host_page_size, Host, MemLayout, Value};
 use temen_ir::durable_abi::ShadowArena;
 use temen_ir::errno::EINVAL;
 use temen_jit::JitOutcome;
@@ -97,10 +97,9 @@ fn on_every_engine(m: &temen_ir::Module) -> [Option<i64>; 3] {
     ));
     let (mut h, space) = fresh();
     let mut fuel = u64::MAX / 2;
-    let bytecode =
-        bytecode::compile_and_run_with_host(m, 0, &[Value::I32(space)], &mut fuel, &mut h)
-            .map(one)
-            .expect("the bytecode engine runs it");
+    let bytecode = temen_run::bytecode_cap_run(m, 0, &[Value::I32(space)], &mut fuel, &mut h)
+        .map(one)
+        .expect("the bytecode engine runs it");
     let (mut h, space) = fresh();
     let window = MemLayout::image(vec![0; 1 << 19]);
     let reserved = temen_ir::DEFAULT_RESERVED_LOG2;

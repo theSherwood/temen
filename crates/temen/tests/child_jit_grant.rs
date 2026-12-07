@@ -18,7 +18,7 @@
 mod rec;
 
 use temen_encode::encode_module;
-use temen_interp::{bytecode, run_with_host, Host, MemLayout, Trap, Value};
+use temen_interp::{run_with_host, Host, MemLayout, Trap, Value};
 use temen_ir::{SpawnRec, DEFAULT_RESERVED_LOG2};
 use temen_jit::JitOutcome;
 use temen_run::grant_jit;
@@ -157,7 +157,7 @@ fn run_both(grants_n: u32, mode: u32, units: u32) -> [Result<Vec<Value>, Trap>; 
         let r = if engine == 0 {
             run_with_host(&m, 0, &args, &mut fuel, &mut host)
         } else {
-            match bytecode::compile_and_run_with_host(&m, 0, &args, &mut fuel, &mut host) {
+            match temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut host) {
                 Some(r) => r,
                 None => panic!(
                     "the bytecode engine declined; tree-walker said {:?}",
@@ -289,24 +289,6 @@ fn a_childs_uninstall_leaves_the_parents_slot_mirror_alone() {
     assert_eq!(bc, tw, "bytecode engine agrees");
     let jo = run_jit(1, 7, 4096);
     assert!(agrees(&tw, &jo), "native JIT agrees: {jo:?}");
-
-    // The cooperative driver's B2 mirror is the root's emitted dispatch table: the child's
-    // uninstall of its own slot 2 must not empty the root's.
-    let b = blob(true);
-    let m = parse_module(&src(1, &b, 7)).expect("parse");
-    verify_module(&m).expect("verify");
-    let (host, handles) = setup(&m, 7, 4096);
-    let mut run = bytecode::CoopRun::new(&m, 0, &handles.map(Value::I32), 5_000_000, host, None)
-        .expect("bytecode coverage")
-        .expect("entry in range");
-    let bytecode::CoopEvent::Done(v) = run.run() else {
-        panic!("the run ends");
-    };
-    assert_eq!(v, vec![Value::I64(2 << 16)]);
-    assert!(
-        run.slot_unit(2).is_some(),
-        "the root's mirror still names its own unit at slot 2"
-    );
 }
 
 /// #3158 — a whole-vCPU park made inside a `Jit.invoke`, on a pool task. The child [`joining_src`]

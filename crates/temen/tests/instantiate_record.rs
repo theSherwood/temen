@@ -28,7 +28,7 @@ const DRIVERS: [Option<Backend>; 3] = [Some(Backend::Bytecode), Some(Backend::Ji
 /// #744 — whether the cooperative bytecode driver runs `src` itself, serving its children, rather
 /// than declining it to the tree-walker: a `Backend::Bytecode` run of it then pins that driver.
 fn runs_on_bytecode(src: &str) -> bool {
-    temen_interp::bytecode::admits(&parse_module(src).expect("parse"))
+    temen_runtime::compile_bytecode(&parse_module(src).expect("parse")).is_ok()
 }
 
 /// #1217, the granted-offer shape: the root spawns a **server** child (`"server"`, one `svc.wait`,

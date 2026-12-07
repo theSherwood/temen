@@ -12,7 +12,7 @@ use temen_durable::{
     begin_thaw, init_durable_window, read_state, read_thaw_state, transform_module_assume_confined,
     write_state, STATE_NORMAL, STATE_UNWINDING,
 };
-use temen_interp::{bytecode, run_capture_reserved_with_host, Host, MemLayout, Value};
+use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
 use temen_ir::durable_abi::ShadowArena;
 use temen_ir::Module;
 use temen_jit::{FreezeController, JitOutcome};
@@ -41,8 +41,15 @@ fn run(e: Engine, m: &Module, host: &mut Host, arg: i32, win: &[u8]) -> (i64, Ve
         Engine::TreeWalker => {
             run_capture_reserved_with_host(m, 0, &args, &mut fuel, win, SIZE_LOG2, host)
         }
-        Engine::Bytecode => bytecode::compile_and_run_capture_reserved_with_host(
-            m, 0, &args, &mut fuel, win, SIZE_LOG2, host,
+        Engine::Bytecode => temen_run::bytecode_cap_run_capture(
+            m,
+            0,
+            &args,
+            &mut fuel,
+            win,
+            SIZE_LOG2,
+            host,
+            temen_runtime::RunMode::Cooperative,
         )
         .expect("the bytecode engine drives the module"),
         Engine::Jit => {

@@ -20,7 +20,7 @@
 mod rec;
 
 use temen_encode::encode_module;
-use temen_interp::{bytecode, run_with_host, Host, StreamRole, Value};
+use temen_interp::{run_with_host, Host, StreamRole, Value};
 use temen_ir::SpawnRec;
 use temen_run::grant_jit;
 use temen_text::parse_module;
@@ -212,7 +212,7 @@ fn run(bytecode: bool) -> (Vec<Value>, Vec<i64>) {
     let args = [ih, out_h, jh, hb, sm, cm].map(Value::I32);
     let mut fuel = 40_000_000u64;
     let r = if bytecode {
-        bytecode::compile_and_run_with_host(&m, 0, &args, &mut fuel, &mut host)
+        temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut host)
             .expect("the fork module runs natively on the bytecode engine")
             .expect("bytecode run")
     } else {

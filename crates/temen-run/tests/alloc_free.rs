@@ -233,11 +233,9 @@ impl Engine {
                     )
                     .is_ok()
                 }
-                Engine::Bytecode => temen_interp::bytecode::compile_and_run_with_host(
-                    m, 0, &args, &mut fuel, &mut host,
-                )
-                .expect("the bytecode engine runs it, not the tree-walker")
-                .is_ok(),
+                Engine::Bytecode => temen_run::bytecode_cap_run(m, 0, &args, &mut fuel, &mut host)
+                    .expect("the bytecode engine runs it, not the tree-walker")
+                    .is_ok(),
                 Engine::TreeWalker => {
                     temen_interp::run_with_host(m, 0, &args, &mut fuel, &mut host).is_ok()
                 }

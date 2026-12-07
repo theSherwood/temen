@@ -19,9 +19,9 @@ enum Got {
 }
 
 fn bytecode_support(m: &temen_ir::Module) -> Got {
-    match temen_interp::bytecode::SharedProgram::compile(m) {
-        Some(_) => Got::Supported,
-        None => Got::Declined,
+    match temen_runtime::compile_bytecode(m) {
+        Ok(_) => Got::Supported,
+        Err(_) => Got::Declined,
     }
 }
 

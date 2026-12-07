@@ -151,15 +151,11 @@ fn tree_walk(m: &Module, entry: u32, args: &[i64]) -> i64 {
 }
 
 fn bytecode(m: &Module, entry: u32, args: &[i64]) -> i64 {
-    let mut fuel = u64::MAX;
-    let vs: Vec<temen_interp::Value> = args.iter().map(|&a| temen_interp::Value::I64(a)).collect();
-    match temen_interp::bytecode::compile_and_run(m, entry, &vs, &mut fuel) {
-        Some(Ok(v)) => match v.as_slice() {
-            [temen_interp::Value::I64(x)] => *x,
-            o => panic!("bad bytecode result {o:?}"),
-        },
-        Some(Err(t)) => panic!("bytecode trapped: {t:?}"),
-        None => panic!("bytecode declined the module"),
+    let out = temen_runtime::run_module(m, entry, args, temen_runtime::RunConfig::default())
+        .expect("bytecode compiles");
+    match temen_runtime::exit_values(&out.exit) {
+        Some(&[x]) => x,
+        _ => panic!("bad bytecode result {:?}", out.exit),
     }
 }
 

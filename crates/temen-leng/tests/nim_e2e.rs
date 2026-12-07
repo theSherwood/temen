@@ -2282,9 +2282,6 @@ fn run_on_edge(
             stderr: posix.stderr(),
         });
     };
-    if matches!(engine, temen_run::Backend::Bytecode) && !temen_interp::bytecode::admits(m) {
-        return Err("the bytecode engine does not admit this module".into());
-    }
     let cfg = temen_run::RunConfig {
         limits: temen_run::Limits {
             fuel: None,
@@ -3893,14 +3890,8 @@ fn a_nim_domain_and_a_c_domain_share_a_ring() {
 
     let (mut h, args) = host();
     let mut fuel = 1_000_000_000u64;
-    let bc = temen_interp::bytecode::compile_and_run_with_host(
-        &parent,
-        0,
-        &args.map(Value::I32),
-        &mut fuel,
-        &mut h,
-    )
-    .expect("the bytecode engine runs the ring, not the tree-walker for it");
+    let bc = temen_run::bytecode_cap_run(&parent, 0, &args.map(Value::I32), &mut fuel, &mut h)
+        .expect("the bytecode engine runs the ring, not the tree-walker for it");
     assert_eq!(bc, Ok(want), "bytecode: (sent, wrong at the consumer)");
 
     if !temen_jit::fiber_supported() {

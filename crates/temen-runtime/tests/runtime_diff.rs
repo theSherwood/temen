@@ -3958,6 +3958,7 @@ block 0 () {{
                         )),
                         args_blob: None,
                         keep_handles: None,
+                        named_grants: None,
                         on_commit: Box::new(move |_| {
                             cm.store(true, Ordering::Release);
                         }),
@@ -3985,6 +3986,7 @@ block 0 () {{
                             source: ExecImageSource::Compiled(self.target.clone()),
                             args_blob: Some(vec![7]),
                             keep_handles: None,
+                            named_grants: None,
                             on_commit: Box::new(|_| {}),
                             on_rollback: None,
                         },
@@ -4011,6 +4013,7 @@ block 0 () {{
                         source: ExecImageSource::Compiled(self.target.clone()),
                         args_blob: Some(vec![23]),
                         keep_handles: None,
+                        named_grants: None,
                         on_commit: Box::new(move |_| {
                             cm.store(true, Ordering::Release);
                         }),

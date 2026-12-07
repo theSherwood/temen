@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use temen::{ir, text};
-use temen_interp::{bytecode, Value};
+use temen_interp::Value;
 
 fn main() {
     // `chase` (16 KiB, L1, constant-stride) and `chase_rand` (4 MiB, LCG permutation) are
@@ -40,10 +40,14 @@ fn main() {
         });
         println!("temen-tree-walk,{name},{tw:.4}");
 
+        let eng = temen::runtime::compile_bytecode(&m).expect("bytecode compiles");
         let bc = per_iter(small, large, |n| {
-            let mut fuel = u64::MAX;
-            let r = bytecode::compile_and_run(&m, 0, &[Value::I32(n)], &mut fuel)
-                .expect("bytecode drives the kernel");
+            let r = temen::runtime::run(
+                eng.clone(),
+                0,
+                &[n as i64],
+                temen::runtime::RunConfig::default(),
+            );
             std::hint::black_box(&r);
         });
         println!("temen-bytecode,{name},{bc:.4}");

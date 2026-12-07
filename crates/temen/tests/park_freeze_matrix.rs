@@ -278,8 +278,15 @@ fn run(
             }
             Engine::Bytecode => {
                 let mut fuel = 10_000_000u64;
-                let (r, snap) = temen_interp::bytecode::compile_and_run_capture_reserved_with_host(
-                    &inst, 0, &args, &mut fuel, &win, SIZE_LOG2, &mut h,
+                let (r, snap) = temen_run::bytecode_cap_run_capture(
+                    &inst,
+                    0,
+                    &args,
+                    &mut fuel,
+                    &win,
+                    SIZE_LOG2,
+                    &mut h,
+                    temen_runtime::RunMode::Cooperative,
                 )
                 .expect("the bytecode engine runs the module");
                 let r = match r {

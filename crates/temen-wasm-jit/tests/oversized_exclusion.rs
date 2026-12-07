@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use temen_interp::{bytecode, Region, Value};
+use temen_interp::Value;
 use temen_wasm_jit::compile_module_reactor_capped;
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
 
@@ -145,7 +145,7 @@ fn run(m: &temen_ir::Module, wasm: &[u8], arg: i64) -> i64 {
                   args_ptr: i32|
                   -> Result<(), wasmi::Error> {
                 let callee = &mod_cb.funcs[func as usize];
-                let args: Vec<Value> = {
+                let args: Vec<i64> = {
                     let data = mem.data(&caller);
                     let mut off = args_ptr as usize;
                     callee
@@ -154,50 +154,36 @@ fn run(m: &temen_ir::Module, wasm: &[u8], arg: i64) -> i64 {
                         .map(|t| {
                             let o = off;
                             off += if *t == temen_ir::ValType::V128 { 16 } else { 8 };
-                            let raw = u64::from_le_bytes(data[o..o + 8].try_into().unwrap());
-                            match t {
-                                temen_ir::ValType::I32 => Value::I32(raw as i32),
-                                temen_ir::ValType::I64 => Value::I64(raw as i64),
-                                temen_ir::ValType::F32 => Value::F32(f32::from_bits(raw as u32)),
-                                temen_ir::ValType::F64 => Value::F64(f64::from_bits(raw)),
-                                _ => panic!("test callee is all-i64"),
-                            }
+                            i64::from_le_bytes(data[o..o + 8].try_into().unwrap())
                         })
                         .collect()
                 };
                 let base = mem.data_mut(&mut caller).as_mut_ptr();
                 // SAFETY: single-threaded; the 2-page wasm memory outlives this call and does not grow.
-                let back =
-                    Arc::new(unsafe { Region::shared(base.add(WIN_BASE as usize), WIN_SIZE) });
-                let mut fuel = u64::MAX;
-                match bytecode::compile_and_run_capture_over(
-                    &mod_cb,
-                    func as u32,
-                    &args,
-                    &mut fuel,
-                    &[],
-                    back,
-                ) {
-                    Some((Ok(vals), _)) => {
+                let back = Arc::new(unsafe {
+                    temen_mem::Region::shared(base.add(WIN_BASE as usize), WIN_SIZE)
+                });
+                let cfg = temen_runtime::RunConfig {
+                    external_region: Some(back),
+                    external_region_seed: false,
+                    ..temen_runtime::RunConfig::default()
+                };
+                let out = temen_runtime::run_module(&mod_cb, func as u32, &args, cfg)
+                    .expect("cross-tier callee compiles");
+                match out.exit {
+                    temen_kernel::ContextExit::Returned(vals) => {
                         let data = mem.data_mut(&mut caller);
                         let mut off = args_ptr as usize;
-                        for v in vals.iter() {
-                            let raw = match v {
-                                Value::I32(x) => *x as u32 as u64,
-                                Value::I64(x) => *x as u64,
-                                Value::F32(x) => x.to_bits() as u64,
-                                Value::F64(x) => x.to_bits(),
-                                _ => panic!("test callee is all-i64"),
-                            };
-                            data[off..off + 8].copy_from_slice(&raw.to_le_bytes());
+                        for &raw in vals.iter() {
+                            data[off..off + 8].copy_from_slice(&(raw as u64).to_le_bytes());
                             off += 8;
                         }
                         Ok(())
                     }
-                    Some((Err(_), _)) => Err(wasmi::Error::from(
+                    temen_kernel::ContextExit::Trapped(_) => Err(wasmi::Error::from(
                         wasmi::core::TrapCode::UnreachableCodeReached,
                     )),
-                    None => panic!("cross-tier callee unsupported"),
+                    other => panic!("cross-tier callee unexpected exit: {other:?}"),
                 }
             },
         )

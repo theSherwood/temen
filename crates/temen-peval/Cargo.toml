@@ -43,5 +43,6 @@ temen-interp.workspace = true
 # compile it to native code — the "ship a specialized artifact" path.
 temen-encode.workspace = true
 temen-jit.workspace = true
+temen-runtime.workspace = true
 # The dispatch-ROI harness (tests/lua_dispatch_roi.rs) writes its bytecode-VM skeleton in textual IR.
 temen-text.workspace = true

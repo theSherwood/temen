@@ -24,7 +24,7 @@
 use std::time::Instant;
 
 use temen::{encode, ir, verify};
-use temen_interp::{bytecode, Value};
+use temen_interp::Value;
 
 fn main() {
     // `--threads`: only the concurrency section (the slow, noisy one), for A/B runs of a scheduler
@@ -87,12 +87,20 @@ fn main() {
             assert!(r.is_ok(), "{name} trapped on the tree-walker: {r:?}");
             std::hint::black_box(&r);
         });
-        let bc = per_iter(&m, small, large, |m, n| {
-            let mut fuel = u64::MAX;
-            let r = bytecode::compile_and_run(m, 0, &[Value::I32(n)], &mut fuel)
-                .expect("bytecode engine drives the kernel");
-            assert!(r.is_ok(), "{name} trapped on the bytecode engine: {r:?}");
-            std::hint::black_box(&r);
+        let eng = temen::runtime::compile_bytecode(&m).expect("bytecode compiles");
+        let bc = per_iter(&m, small, large, |_, n| {
+            let out = temen::runtime::run(
+                eng.clone(),
+                0,
+                &[n as i64],
+                temen::runtime::RunConfig::default(),
+            );
+            assert!(
+                matches!(out.exit, temen::kernel::ContextExit::Returned(_)),
+                "{name} trapped on the bytecode engine: {:?}",
+                out.exit
+            );
+            std::hint::black_box(&out.exit);
         });
         println!("{name:>12}  {tw:>10.2}ns  {bc:>10.2}ns  {:>7.2}×", tw / bc);
     }
@@ -104,11 +112,6 @@ fn main() {
 /// per task, on the pump's rules). Per-iteration cost by subtraction, as the A/B above, so each
 /// run's compile, window and thread start-up cancel out. The parallel column is real OS threads, so
 /// it is noisier: compare runs of two builds on the same box, interleaved.
-///
-/// `blocks` is how many times per iteration a parallel-driver thread's park blocked in the OS
-/// ([`bytecode::thread_blocks`]): a pingpong iteration is two hand-offs, and most of its cost is
-/// its blocks. `jit` is `temen-run`'s JIT backend, for the pingpong kernels, with `--features run`:
-/// these modules use §12 ops, so it runs them on the kernel route, as executor 2 tasks (#2958).
 fn concurrency(only: &[String]) {
     println!("\nconcurrency (ns per iteration, compute-isolated by subtraction):");
     println!(
@@ -144,24 +147,32 @@ fn concurrency(only: &[String]) {
             let r = temen_interp::run(m, 0, &[Value::I32(n)], &mut fuel);
             std::hint::black_box(r.expect("the kernel runs to completion"));
         });
-        let pump = per_iter(&m, small, large, |m, n| {
-            let mut fuel = u64::MAX;
-            let r = bytecode::compile_and_run(m, 0, &[Value::I32(n)], &mut fuel)
-                .expect("bytecode engine drives the kernel");
-            std::hint::black_box(r.expect("the kernel runs to completion"));
+        let eng = temen::runtime::compile_bytecode(&m).expect("bytecode compiles");
+        let pump = per_iter(&m, small, large, |_, n| {
+            let cfg = temen::runtime::RunConfig {
+                mode: temen::runtime::RunMode::Cooperative,
+                ..temen::runtime::RunConfig::default()
+            };
+            let out = temen::runtime::run(eng.clone(), 0, &[n as i64], cfg);
+            assert!(matches!(out.exit, temen::kernel::ContextExit::Returned(_)));
+            std::hint::black_box(out.exit);
         });
-        let parallel = per_iter(&m, small, large, |m, n| {
-            std::hint::black_box(run_parallel(m, n));
+        let parallel = per_iter(&m, small, large, |_, n| {
+            let cfg = temen::runtime::RunConfig {
+                mode: temen::runtime::RunMode::Parallel,
+                ..temen::runtime::RunConfig::default()
+            };
+            let out = temen::runtime::run(eng.clone(), 0, &[n as i64], cfg);
+            assert!(matches!(out.exit, temen::kernel::ContextExit::Returned(_)));
+            std::hint::black_box(out.exit);
         });
-        let blocks = blocks_per_iter(&m, small, large);
+        let blocks = format!("{:>7}", "-");
         let jit = (name.starts_with("pingpong")).then(|| jit_per_iter(&src, small, large));
         let jit = match jit.flatten() {
             Some(ns) => format!("{ns:>10.1}ns"),
             None => format!("{:>12}", "-"),
         };
-        println!(
-            "{name:>18}  {tw:>10.1}ns  {pump:>10.1}ns  {parallel:>10.1}ns  {blocks:>7.3}  {jit}"
-        );
+        println!("{name:>18}  {tw:>10.1}ns  {pump:>10.1}ns  {parallel:>10.1}ns  {blocks}  {jit}");
     }
     if only.is_empty() || only.iter().any(|o| o == "pingpong_work") {
         pingpong_work();
@@ -181,44 +192,34 @@ fn pingpong_work() {
         "{:>12}  {:>9}  {:>10}  {:>8}  {:>8}  {:>9}  {:>8}",
         "lane", "count", "hand-off", "work", "left", "blocks", "cpu"
     );
-    // (lane, its run of a kernel, whether it counts executor 2's blocks). The `jit` lane runs on the
-    // kernel route, whose tasks park on executor 2's parks, so its blocks are counted too (#2985).
-    type Lane = (&'static str, fn(&ir::Module), bool);
+    type Lane = (&'static str, fn(&ir::Module));
     #[cfg(feature = "run")]
-    let extra: &[Lane] = &[
-        ("jit", lane_jit, true),
-        ("rt-pump", lane_rt_pump, false),
-        ("rt-par", lane_rt_par, false),
-    ];
+    let extra: &[Lane] = &[("jit", lane_jit)];
     #[cfg(not(feature = "run"))]
     let extra: &[Lane] = &[];
     let lanes: [Lane; 3] = [
-        ("tree-walker", lane_tree_walker, false),
-        ("pump", lane_pump, false),
-        ("parallel", lane_parallel, true),
+        ("tree-walker", lane_tree_walker),
+        ("pump", lane_pump),
+        ("parallel", lane_parallel),
     ];
-    for (name, lane, counts_blocks) in lanes.into_iter().chain(extra.iter().copied()) {
+    for (name, lane) in lanes.into_iter().chain(extra.iter().copied()) {
         let step = baked_per_iter(&work_alone(10_000), 20, 220, lane) / 10_000.0;
         let count = ((WORK_NS as f64 / step) as u64).max(1);
         let work = baked_per_iter(&work_alone(count), 20, 120, lane);
         let src = pingpong(0, count);
         let hand_off = baked_per_iter(&src, 20, 120, lane) / 2.0;
-        // One more pair of runs for the counts: the blocks, and the CPU every thread spent.
+        // One more pair of runs for the CPU every thread spent.
         let (small, large) = (
             ir_from_text(&baked(&src, 20)),
             ir_from_text(&baked(&src, 120)),
         );
-        let (b0, c0) = (bytecode::thread_blocks(), cpu_ns());
+        let c0 = cpu_ns();
         lane(&small);
-        let (b1, c1) = (bytecode::thread_blocks(), cpu_ns());
+        let c1 = cpu_ns();
         lane(&large);
-        let (b2, c2) = (bytecode::thread_blocks(), cpu_ns());
+        let c2 = cpu_ns();
         let per = |a: u64, b: u64, c: u64| ((c - b) as f64 - (b - a) as f64) / 200.0;
-        let blocks = if counts_blocks {
-            format!("{:>9.3}", per(b0, b1, b2))
-        } else {
-            format!("{:>9}", "-")
-        };
+        let blocks = format!("{:>9}", "-");
         let cpu = match (c0, c1, c2) {
             (Some(a), Some(b), Some(c)) => format!("{:>7.1}µs", per(a, b, c) / 1_000.0),
             _ => format!("{:>8}", "-"),
@@ -264,13 +265,21 @@ fn lane_tree_walker(m: &ir::Module) {
 }
 
 fn lane_pump(m: &ir::Module) {
-    let mut fuel = u64::MAX;
-    let r = bytecode::compile_and_run(m, 0, &[], &mut fuel).expect("bytecode engine drives it");
-    std::hint::black_box(r.expect("the kernel runs to completion"));
+    let eng = temen::runtime::compile_bytecode(m).expect("temen-runtime compiles bytecode");
+    let cfg = temen::runtime::RunConfig {
+        mode: temen::runtime::RunMode::Cooperative,
+        ..temen::runtime::RunConfig::default()
+    };
+    std::hint::black_box(temen::runtime::run(eng, 0, &[], cfg).exit);
 }
 
 fn lane_parallel(m: &ir::Module) {
-    std::hint::black_box(run_parallel_args(m, &[]));
+    let eng = temen::runtime::compile_bytecode(m).expect("temen-runtime compiles bytecode");
+    let cfg = temen::runtime::RunConfig {
+        mode: temen::runtime::RunMode::Parallel,
+        ..temen::runtime::RunConfig::default()
+    };
+    std::hint::black_box(temen::runtime::run(eng, 0, &[], cfg).exit);
 }
 
 /// `temen-run`'s JIT backend, with fuel unmetered: executes through `temen-runtime` (`Engine::Cranelift`).
@@ -281,26 +290,6 @@ fn lane_jit(m: &ir::Module) {
     config.limits.fuel = Some(u64::MAX);
     let run = inst.run_with_caps(temen_run::Backend::Jit, &config, &[]);
     std::hint::black_box(run.expect("the JIT runs the kernel").outcome);
-}
-
-#[cfg(feature = "run")]
-fn lane_rt_pump(m: &ir::Module) {
-    let eng = temen::runtime::compile_bytecode(m).expect("temen-runtime compiles bytecode");
-    let cfg = temen::runtime::RunConfig {
-        mode: temen::runtime::RunMode::Cooperative,
-        ..temen::runtime::RunConfig::default()
-    };
-    std::hint::black_box(temen::runtime::run(eng, 0, &[], cfg).exit);
-}
-
-#[cfg(feature = "run")]
-fn lane_rt_par(m: &ir::Module) {
-    let eng = temen::runtime::compile_bytecode(m).expect("temen-runtime compiles bytecode");
-    let cfg = temen::runtime::RunConfig {
-        mode: temen::runtime::RunMode::Parallel,
-        ..temen::runtime::RunConfig::default()
-    };
-    std::hint::black_box(temen::runtime::run(eng, 0, &[], cfg).exit);
 }
 
 /// Per-iteration ns of `src` on today's Cranelift JIT, with `--features run`.
@@ -314,17 +303,6 @@ fn jit_per_iter(src: &str, small: i32, large: i32) -> Option<f64> {
     }
 }
 
-/// How many times per iteration a parallel-driver thread's park blocked in the OS
-/// ([`bytecode::thread_blocks`]), over one run at each count.
-fn blocks_per_iter(m: &ir::Module, small: i32, large: i32) -> f64 {
-    let b0 = bytecode::thread_blocks();
-    run_parallel(m, small);
-    let b1 = bytecode::thread_blocks();
-    run_parallel(m, large);
-    let b2 = bytecode::thread_blocks();
-    ((b2 - b1) as f64 - (b1 - b0) as f64) / (large - small) as f64
-}
-
 /// The CPU time every thread of this process has spent, ended ones included, in ns: Linux's
 /// `/proc/self/stat`, at its 100 Hz tick. `None` elsewhere.
 fn cpu_ns() -> Option<u64> {
@@ -332,28 +310,6 @@ fn cpu_ns() -> Option<u64> {
     let fields: Vec<&str> = stat[stat.rfind(')')? + 2..].split_whitespace().collect();
     let ticks = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
     Some(ticks * 10_000_000)
-}
-
-/// `m`'s function 0 on the parallel driver, as `temen-run`'s `run_with_caps_parallel` drives it.
-fn run_parallel(m: &ir::Module, n: i32) -> Vec<Value> {
-    run_parallel_args(m, &[Value::I32(n)])
-}
-
-/// [`run_parallel`] with the entry's arguments `args`.
-fn run_parallel_args(m: &ir::Module, args: &[Value]) -> Vec<Value> {
-    let mut host = temen_interp::Host::new();
-    let mut fuel = u64::MAX;
-    let (r, _image) = bytecode::compile_and_run_capture_over_parallel_with_host(
-        m,
-        0,
-        args,
-        &mut fuel,
-        &[],
-        None,
-        &mut host,
-    )
-    .expect("the parallel driver drives the kernel");
-    r.expect("the kernel runs to completion")
 }
 
 /// Four threads each run an `n`-step add loop; the root joins them. No scheduler events past the
@@ -979,42 +935,98 @@ fn ir_once(kernel: &str, engine: &str, n: i32) {
         _ => panic!("no kernel {kernel}"),
     };
     let m = ir_from_text(&src);
-    let mut fuel = u64::MAX;
-    let r = match (kernel, engine) {
-        ("hostcall", _) => {
-            let (mut host, handle) = hostcall_host();
-            let args = [Value::I32(handle), Value::I32(n)];
-            match engine {
-                "bytecode" => {
-                    bytecode::compile_and_run_with_host(&m, 0, &args, &mut fuel, &mut host)
-                        .expect("bytecode engine drives the kernel")
-                }
-                "tree-walker" => temen_interp::run_with_host(&m, 0, &args, &mut fuel, &mut host),
-                _ => panic!("no engine {engine}"),
-            }
-        }
-        (_, "bytecode") => bytecode::compile_and_run(&m, 0, &[Value::I32(n)], &mut fuel)
-            .expect("bytecode engine drives the kernel"),
-        (_, "tree-walker") => temen_interp::run(&m, 0, &[Value::I32(n)], &mut fuel),
-        _ => panic!("no engine {engine}"),
-    };
-    // The kernel's answer, so a count can only come from a run that did the kernel's work: a
-    // dispatch that began answering an errno, say, would read cheaper and still be `Ok`.
-    let want = match kernel {
+    let want_i64: i64 = match kernel {
         // `acc += n; n -= 1`, down to 1.
-        "alu" => vec![Value::I32((1..=n).fold(0i32, |a, i| a.wrapping_add(i)))],
+        "alu" => (1..=n).fold(0i32, |a, i| a.wrapping_add(i)) as u32 as i64,
         // One `+1` per iteration: a call, an indirect call, a store and a load, a host call.
-        "call" | "call_indirect" | "mem" | "hostcall" => vec![Value::I32(n)],
-        // The word, set to 1, read once per iteration.
-        "tls" => vec![Value::I32(n)],
+        "call" | "call_indirect" | "mem" | "hostcall" | "tls" => n as u32 as i64,
         // The fiber's count after its `n`th suspend.
-        "fiber_switch" => vec![Value::I64(n as i64)],
+        "fiber_switch" => n as i64,
         // The fiber only parks (never suspends with a value), so each resume yields 0. This answer
         // does not count iterations; the row is reported, not gated.
-        "fiber_wait" => vec![Value::I64(0)],
+        "fiber_wait" => 0,
         _ => unreachable!(),
     };
-    assert_eq!(r, Ok(want), "{kernel} on the {engine}");
+    match engine {
+        "bytecode" => {
+            struct IncCap;
+            impl temen::runtime::CapHandler for IncCap {
+                fn call(
+                    &self,
+                    _domain: temen::kernel::DomainId,
+                    _ctx: temen::kernel::ContextId,
+                    _handle: i32,
+                    _type_id: u32,
+                    _op: u32,
+                    args: &[i64],
+                    _mem: Option<&dyn temen::kernel::GuestMem>,
+                ) -> temen::kernel::CapOutcome {
+                    temen::kernel::CapOutcome::Ready(vec![args[0] + 1])
+                }
+                fn call_ex(
+                    &self,
+                    _domain: temen::kernel::DomainId,
+                    _ctx: temen::kernel::ContextId,
+                    _handle: i32,
+                    _type_id: u32,
+                    _op: u32,
+                    args: &[i64],
+                    _mem: Option<&dyn temen::kernel::GuestMem>,
+                ) -> temen::runtime::CapResult {
+                    let mut out = [0i64; 8];
+                    out[0] = args[0] + 1;
+                    temen::runtime::CapResult::ReadyInline(out, 1)
+                }
+            }
+            let (cfg, args): (temen::runtime::RunConfig, Vec<i64>) = if kernel == "hostcall" {
+                let handle = ir::handles::pack(0, 1);
+                let cfg = temen::runtime::RunConfig {
+                    caps: std::sync::Arc::new(IncCap),
+                    initial_grants: vec![temen::runtime::powerbox::InitialGrant {
+                        name: "inc".into(),
+                        kind: temen::runtime::powerbox::GrantKind::Host {
+                            type_id: 13,
+                            inner_handle: 0,
+                        },
+                    }],
+                    ..temen::runtime::RunConfig::default()
+                };
+                (cfg, vec![handle as i64, n as i64])
+            } else {
+                (temen::runtime::RunConfig::default(), vec![n as i64])
+            };
+            let out = temen::runtime::run_module(&m, 0, &args, cfg)
+                .expect("bytecode engine drives the kernel");
+            let got = match out.exit {
+                temen::kernel::ContextExit::Returned(v) if v.len() == 1 => v[0],
+                other => panic!("{kernel} on bytecode ended unexpectedly: {other:?}"),
+            };
+            let mask = matches!(
+                kernel,
+                "alu" | "call" | "call_indirect" | "mem" | "hostcall" | "tls"
+            );
+            let got = if mask { (got as u32) as i64 } else { got };
+            assert_eq!(got, want_i64, "{kernel} on the {engine}");
+        }
+        "tree-walker" => {
+            let mut fuel = u64::MAX;
+            let r = if kernel == "hostcall" {
+                let (mut host, handle) = hostcall_host();
+                let args = [Value::I32(handle), Value::I32(n)];
+                temen_interp::run_with_host(&m, 0, &args, &mut fuel, &mut host)
+            } else {
+                temen_interp::run(&m, 0, &[Value::I32(n)], &mut fuel)
+            };
+            let want = match kernel {
+                "alu" | "call" | "call_indirect" | "mem" | "hostcall" | "tls" => {
+                    vec![Value::I32(want_i64 as i32)]
+                }
+                _ => vec![Value::I64(want_i64)],
+            };
+            assert_eq!(r, Ok(want), "{kernel} on the {engine}");
+        }
+        _ => panic!("no engine {engine}"),
+    }
 }
 
 /// Each iteration reads the vCPU's TLS word (`vcpu.tls.get`), which every thread-local access in

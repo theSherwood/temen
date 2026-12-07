@@ -23,7 +23,7 @@
 
 use std::time::{Duration, Instant};
 
-use temen_interp::{bytecode, run_with_host, Host, Value};
+use temen_interp::{run_with_host, Host, Value};
 use temen_jit::JitOutcome;
 use temen_text::parse_module;
 use temen_verify::verify_module;
@@ -219,7 +219,7 @@ fn single_vcpu_fiber_overlap_vs_serialized_root() {
         let mut h = Host::new();
         let hh = h.grant_blocking(BLOCK, None);
         let mut fuel = u64::MAX;
-        match bytecode::compile_and_run_with_host(&fiber_m, 0, &[Value::I32(hh)], &mut fuel, &mut h)
+        match temen_run::bytecode_cap_run(&fiber_m, 0, &[Value::I32(hh)], &mut fuel, &mut h)
             .expect("in subset")
             .expect("bytecode ok")
             .pop()

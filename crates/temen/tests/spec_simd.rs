@@ -15,7 +15,7 @@
 #[path = "support/opcode_pin.rs"]
 mod opcode_pin;
 
-use temen_interp::{bytecode, run, run_capture_reserved, Host, Trap, Value};
+use temen_interp::{run, run_capture_reserved, Trap, Value};
 use temen_ir::{Block, Func, Inst, Memory, Module, Terminator, VShape, ValType};
 use temen_jit::{compile, JitOutcome, TrapKind};
 use temen_spec::simd::{
@@ -123,12 +123,17 @@ fn check_batch(row: &SimdRow, batch: &[Vec<SpecVal>]) {
     check_slots("interp", &slots);
 
     // Bytecode interpreter.
-    let mut fuel = 100_000u64;
-    let bc = bytecode::compile_and_run(&m, 0, &[], &mut fuel)
-        .unwrap_or_else(|| panic!("bytecode does not support the {} batch", row.id));
-    let vs =
-        bc.unwrap_or_else(|t| panic!("bytecode trapped a total SIMD batch ({}): {t:?}", row.id));
-    let slots: Vec<i64> = vs.iter().flat_map(value_slots).collect();
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = 100_000;
+    let bc = temen_runtime::run_module(&m, 0, &[], cfg)
+        .unwrap_or_else(|e| panic!("bytecode does not support the {} batch: {e:?}", row.id));
+    let slots = match bc.exit {
+        temen_kernel::ContextExit::Returned(s) => s,
+        other => panic!(
+            "bytecode trapped a total SIMD batch ({}): {other:?}",
+            row.id
+        ),
+    };
     check_slots("bytecode", &slots);
 
     // Cranelift JIT — one compile per batch. `i64x2` min/max is a **documented**
@@ -355,25 +360,30 @@ fn run_all_mem(
         Err(t) => panic!("[interp] {what} addr={addr:#x} offset={offset:#x}: {t:?}"),
     }
 
-    let mut fuel = 10_000u64;
-    let mut host = Host::new();
-    let (bc, bmem) = bytecode::compile_and_run_capture_reserved_with_host(
-        m,
-        0,
-        &[],
-        &mut fuel,
-        init,
-        MEM_LOG2,
-        &mut host,
-    )
-    .unwrap_or_else(|| panic!("[bytecode] {what}: unsupported module"));
-    match &bc {
-        Ok(vs) => {
-            let slots: Vec<i64> = vs.iter().flat_map(value_slots).collect();
-            check(Ok(&slots), &bmem);
+    let mut cfg = temen_runtime::RunConfig {
+        init_mem: Some(init.to_vec()),
+        reserved_size_log2: Some(MEM_LOG2),
+        ..temen_runtime::RunConfig::default()
+    };
+    cfg.limits.fuel = 10_000;
+    let out = temen_runtime::run_module(m, 0, &[], cfg)
+        .unwrap_or_else(|e| panic!("[bytecode] {what}: unsupported module: {e:?}"));
+    let mut bmem = init.to_vec();
+    if let Some(mem) = out.memory.as_ref() {
+        let guard = temen_ir::module_null_guard() as usize;
+        let n = (mem.window_size() as usize).min(bmem.len());
+        if n > guard {
+            let _ = mem.read_bytes(guard as u64, &mut bmem[guard..n]);
         }
-        Err(t) if *t == interp_trap_mem() => check(Err(()), &bmem),
-        Err(t) => panic!("[bytecode] {what} addr={addr:#x} offset={offset:#x}: {t:?}"),
+    }
+    match &out.exit {
+        temen_kernel::ContextExit::Returned(slots) => {
+            check(Ok(slots), &bmem);
+        }
+        temen_kernel::ContextExit::Trapped(t) if t.code() == interp_trap_mem().code() => {
+            check(Err(()), &bmem)
+        }
+        other => panic!("[bytecode] {what} addr={addr:#x} offset={offset:#x}: {other:?}"),
     }
 
     let mut cm = compile(m, 0).unwrap();

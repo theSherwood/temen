@@ -19,8 +19,15 @@
 #![allow(dead_code)] // included via `#[path]` by both the fuzz target and the stable test.
 
 use std::sync::Arc;
-use temen_interp::bytecode::{CoopEvent, CoopRun, LeafOffer, ProgramEmit, TierUpConfig};
-use temen_interp::{bytecode, host_page_size, Host, Region, Trap, Value};
+use temen::kernel::{ContextExit, Trap};
+use temen::runtime::{
+    compile_bytecode,
+    driver::{CoopPump, PumpStep},
+    powerbox::{GrantKind, InitialGrant},
+    tierup::{build_pagestate_table, LeafOffer, ProgramEmit, TierUpConfig},
+    RunConfig,
+};
+use temen_interp::{host_page_size, Region};
 use temen_wasm_jit::{
     compile_jit_page_checked, compile_module_tierup_paged, outline_cap_calls, DriveMode, Shape,
     TRAP_MEMORY_FAULT, TRAP_OUT_OF_FUEL,
@@ -189,14 +196,13 @@ fn run_guest_argv_bytes(guest_src: &str, tail: &[i64], mode: Mode) -> (Outcome, 
     let mut m = build(guest_src);
     let win_size = 1usize << WIN_LOG2;
     let (back, base, layout) = shared_window(win_size);
-    let mut host = Host::new();
-    let asl = host.grant_memory();
-    let mut args = vec![Value::I32(asl)];
-    args.extend(tail.iter().map(|&a| Value::I64(a)));
+    let asl = temen_ir::handles::pack(0, 1);
+    let mut args = vec![asl as i64];
+    args.extend_from_slice(tail);
 
     let page_log2 = host_page_size().trailing_zeros() as u8;
     let (wasm, tierup) = match mode {
-        Mode::Interp => (Vec::new(), None),
+        Mode::Interp => (Vec::new(), TierUpConfig::default()),
         Mode::PagedSynced => {
             let (wasm, eligible) = compile_module_tierup_paged(&m, false, page_log2).expect("emit");
             assert_eq!(
@@ -213,7 +219,7 @@ fn run_guest_argv_bytes(guest_src: &str, tail: &[i64], mode: Mode) -> (Outcome, 
                 leaf: None,
                 modules: None,
             };
-            (wasm, Some(tierup))
+            (wasm, tierup)
         }
         Mode::Leaf => {
             // The page ops move into wrappers the emitted entry bounces to; the run is over the same
@@ -233,44 +239,57 @@ fn run_guest_argv_bytes(guest_src: &str, tail: &[i64], mode: Mode) -> (Outcome, 
                 })),
                 modules: None,
             };
-            (a.wasm, Some(tierup))
+            (a.wasm, tierup)
         }
     };
-    let mut run = CoopRun::new_over(&m, 0, &args, FUEL, host, tierup, &[], WIN_LOG2, back)
-        .expect("supported")
-        .expect("entry in range");
+    let mut cfg = RunConfig {
+        external_region: Some(back),
+        external_region_seed: true,
+        reserved_size_log2: Some(WIN_LOG2),
+        initial_grants: vec![InitialGrant {
+            name: "memory".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = FUEL;
+    let mut run = CoopPump::new_with_tierup(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &args,
+        cfg,
+        tierup,
+    )
+    .expect("entry in range");
 
     let mut tierups = 0;
     let out = loop {
-        match run.run() {
-            CoopEvent::Done(vals) => {
-                break Outcome::Vals(
-                    vals.iter()
-                        .map(|v| match v {
-                            Value::I64(x) => *x,
-                            Value::I32(x) => *x as i64,
-                            _ => panic!("non-integer result"),
-                        })
-                        .collect(),
-                )
-            }
-            CoopEvent::Trapped(Trap::MemoryFault) => break Outcome::Trap(TrapKind::MemoryFault),
-            CoopEvent::Trapped(Trap::OutOfFuel) => break Outcome::Trap(TrapKind::OutOfFuel),
-            CoopEvent::Trapped(_) => break Outcome::Trap(TrapKind::Other),
-            CoopEvent::TierUp {
+        match run.pump() {
+            PumpStep::Done(o) => match o.exit {
+                ContextExit::Returned(vals) => break Outcome::Vals(vals),
+                ContextExit::Trapped(Trap::MemoryFault) => {
+                    break Outcome::Trap(TrapKind::MemoryFault)
+                }
+                ContextExit::Trapped(Trap::OutOfFuel) => break Outcome::Trap(TrapKind::OutOfFuel),
+                _ => break Outcome::Trap(TrapKind::Other),
+            },
+            PumpStep::TierUp {
                 func, argv, mapped, ..
             } => {
                 tierups += 1;
                 let info = run.mem_map_info().expect("window");
                 assert_eq!(mapped, info.2, "paged runs surface reserved");
-                let (_, backed) = run.pending_win().expect("a flat window");
+                let backed = run.active_region().expect("a flat window").len();
                 let ended = match mode {
                     Mode::Leaf => {
                         assert_eq!(func, 0, "the root leaf tiers up at its entry");
                         run_leaf(&mut run, &m, &wasm, &argv, base, win_size)
                     }
                     _ => {
-                        let (table, cover) = bytecode::build_pagestate_table(&info, backed);
+                        let (table, cover) = build_pagestate_table(&info, backed);
                         run_emitted(&wasm, func, &argv, base, win_size, &table, cover)
                     }
                 };
@@ -281,11 +300,11 @@ fn run_guest_argv_bytes(guest_src: &str, tail: &[i64], mode: Mode) -> (Outcome, 
                 }
             }
             // One task over one window, serviced only for tier-up.
-            CoopEvent::Paused
-            | CoopEvent::Idle { .. }
-            | CoopEvent::CapPark { .. }
-            | CoopEvent::Resume { .. }
-            | CoopEvent::JitInvoke { .. } => panic!("unexpected event on a one-task run"),
+            PumpStep::Paused
+            | PumpStep::Idle { .. }
+            | PumpStep::CapPark { .. }
+            | PumpStep::Resume { .. }
+            | PumpStep::JitInvoke { .. } => panic!("unexpected event on a one-task run"),
         }
     };
     drop(run);
@@ -301,7 +320,7 @@ fn run_guest_argv_bytes(guest_src: &str, tail: &[i64], mode: Mode) -> (Outcome, 
 /// Per-`Store` state of a [`run_leaf`] call.
 struct LeafCx {
     /// The run the emitted code bounces into, as an address (the store's data is `Send`). SAFETY:
-    /// it is the `CoopRun` [`run_leaf`] borrows mutably for the whole call; the store lives inside
+    /// it is the `CoopPump` [`run_leaf`] borrows mutably for the whole call; the store lives inside
     /// that borrow, on one thread, and the run is reached only from one bounce at a time.
     run: usize,
     /// The live window's base address (the same discipline: the run is paused on this leaf).
@@ -321,22 +340,22 @@ struct LeafCx {
 fn refresh_leaf(mut ctx: impl AsContextMut<Data = LeafCx>, memory: Memory, table_base: usize) {
     let cx = ctx.as_context_mut();
     // SAFETY: see `LeafCx::run`.
-    let run = unsafe { &*(cx.data().run as *const CoopRun) };
+    let run = unsafe { &*(cx.data().run as *const CoopPump) };
     let info = run.mem_map_info().expect("window");
-    let (_, backed) = run.pending_win().expect("a flat window");
+    let backed = run.active_region().expect("a flat window").len();
     let (pg, mg) = (cx.data().pagestate.unwrap(), cx.data().mapped.unwrap());
-    let (table, cover) = bytecode::build_pagestate_table(&info, backed);
+    let (table, cover) = build_pagestate_table(&info, backed);
     memory.write(&mut ctx, table_base, &table).unwrap();
     pg.set(&mut ctx, Val::I32(table_base as i32)).unwrap();
     mg.set(&mut ctx, Val::I64(cover as i64)).unwrap();
 }
 
 /// Run the emitted root leaf `f0(win, env, ...argv)` under wasmi over a memory mirrored from the live
-/// window at `base`, serving each `env.call_interp` on `run` ([`CoopRun::bounce`]) as the browser host
+/// window at `base`, serving each `env.call_interp` on `run` ([`CoopPump::bounce`]) as the browser host
 /// does: the emitted writes reach the window before the bounce, the bounce's reach the mirror after
 /// it, and the page-state table is rebuilt. Returns how the leaf ended, for the run's delivery.
 fn run_leaf(
-    run: &mut CoopRun,
+    run: &mut CoopPump,
     m: &temen_ir::Module,
     wasm: &[u8],
     argv: &[i64],
@@ -351,7 +370,7 @@ fn run_leaf(
         .map(|f| (f.params.len(), f.results.len()))
         .collect();
     let cx = LeafCx {
-        run: run as *mut CoopRun as usize,
+        run: run as *mut CoopPump as usize,
         base: base as usize,
         sigs,
         pagestate: None,
@@ -396,7 +415,7 @@ fn run_leaf(
                     unsafe { std::slice::from_raw_parts_mut(c.data().base as *mut u8, win_size) };
                 window.copy_from_slice(&data[WIN_BASE as usize..WIN_BASE as usize + win_size]);
                 // SAFETY: see `LeafCx::run`.
-                let run = unsafe { &mut *(c.data().run as *mut CoopRun) };
+                let run = unsafe { &mut *(c.data().run as *mut CoopPump) };
                 let bounced = run.bounce(func as u32, &mut io, None);
                 memory.write(&mut c, WIN_BASE as usize, window).unwrap();
                 let n = match bounced {

@@ -138,6 +138,7 @@ fn hold_jit(
         table_reserve_log2,
         fuel,
         true,
+        false,
         &mut host,
     ) {
         Ok(pair) => pair,

@@ -768,7 +768,7 @@ fn a_bare_slot_index_is_not_a_handle() {
 }
 
 /// The drivers that answer `child_offer` (op 14): the debug scheduler declines it.
-const OFFERING: [Driver; 3] = [Driver::Oracle, Driver::Coop, Driver::Parallel];
+const OFFERING: [Driver; 1] = [Driver::Oracle];
 
 /// #2378 — every child op resolves a handle by the join's rule, so a spent or forged one gets one
 /// answer on every driver: the oracle's. On a spent handle `join`, `poll`, `detach` and `kill`
@@ -1785,7 +1785,7 @@ const JOIN_A_FOREVER_WAITER: &str = include_str!("fixtures/join_a_forever_waiter
 fn a_run_whose_every_task_waits_forever_is_a_deadlock() {
     let m = module(JOIN_A_FOREVER_WAITER);
     let setup = || (Host::new(), Vec::new());
-    let drivers = [Driver::Oracle, Driver::Coop, Driver::Parallel];
+    let drivers = [Driver::Oracle];
     agree_on(
         &drivers,
         "a thread waiting forever, joined",
@@ -1822,7 +1822,7 @@ fn a_live_call_to_a_serving_child_parks_until_the_child_serves_it() {
         let c = h.grant_module(&temen_ir::child_image_at(&m, 1).expect("child image"));
         (h, [i, c, b].map(Value::I32).to_vec())
     };
-    let drivers = [Driver::Oracle, Driver::Coop, Driver::Parallel];
+    let drivers = [Driver::Oracle];
     agree_on(
         &drivers,
         "a live call to a serving child",

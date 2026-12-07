@@ -1974,7 +1974,13 @@ impl RuntimeDebugSession {
                     }
                     DebugParkKind::CapCall => {
                         // Already rewound before parking so `current_ir_pc()` points at the call
-                        // while parked.
+                        // while parked. If `svc.wait(timeout_ns)` timed out, emit a one-shot wake
+                        // token so the re-executed `svc.wait` returns `0` instead of re-parking.
+                        if matches!(reason, WakeReason::Timeout)
+                            && p.key == WaitKey::Object(p.task.world.serve.inbox_waitable())
+                        {
+                            p.task.world.serve.notify_client_gone(&p.task.world.waits);
+                        }
                         self.runnable.push_back(p.task);
                     }
                 }
@@ -2382,6 +2388,25 @@ impl RuntimeDebugSession {
                 self.runnable.push_back(task);
                 self.maybe_checkpoint();
                 DebugStop::Step
+            }
+
+            Step::FiberReturn { val } => {
+                if let Some(active) = task.fiber_stack.pop() {
+                    task.world
+                        .fibers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&active.ctx);
+                    task.world.domain.finish_fiber(active.handle);
+                    task.ctx = active.resumer_ctx;
+                    task.kind = active.resumer_kind;
+                    task.exec = active.resumer_exec;
+                    task.exec.deliver_fiber_resume(FIBER_RETURNED, val);
+                    self.runnable.push_back(task);
+                    self.maybe_checkpoint();
+                    return DebugStop::Step;
+                }
+                self.handle_task_finished(task, ContextExit::Returned(vec![val]), root_id)
             }
 
             Step::Finished(exit) => {
@@ -2981,6 +3006,13 @@ impl RuntimeDebugSession {
                         return DebugStop::Step;
                     }
                 }
+                if type_id == temen_ir::cap_id::INSTANTIATOR && task.exec.in_invoke_barrier() {
+                    return self.handle_task_finished(
+                        task,
+                        ContextExit::Trapped(Trap::CapFault),
+                        root_id,
+                    );
+                }
                 let cap_res = match dispatch_cap_call(
                     &task.world,
                     carrier_id,
@@ -2995,7 +3027,10 @@ impl RuntimeDebugSession {
                     &mut task.tls,
                     false,
                 ) {
-                    DispatchOutcome::InvokeJitUnit { unit, .. } => {
+                    DispatchOutcome::InvokeJitUnit {
+                        unit,
+                        invoke_barrier,
+                    } => {
                         let Some(unit_code) = unit.code.as_bytecode().cloned() else {
                             return self.handle_task_finished(
                                 task,
@@ -3008,6 +3043,7 @@ impl RuntimeDebugSession {
                             unit.unit_id,
                             &args[1..nargs as usize],
                             DEFAULT_MAX_CALL_DEPTH,
+                            invoke_barrier,
                         ) {
                             return self.handle_task_finished(
                                 task,

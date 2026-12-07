@@ -32,9 +32,9 @@ INVARIANTS.md #14 says an accepted capability must hold across **seven axes**. `
 | `Exit` | ✅ | ✅ | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `Clock` | ✅ | ✅ | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `PipeEnd` | ✅ | 🔶 | ✅ | ❔ | ✅ | ✅ | ✅ |
-| `SharedRegion` | ✅ | 🔶 | 🔶 | ❔ | 🔶 | ✅ | 🔶 |
+| `SharedRegion` | ✅ | 🔶 | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `AddressSpace` | ⛔ | ✅ | ✅ | ❔ | ✅ | ✅ | ✅ |
-| `Instantiator` | ⛔ | 🚧 | ✅ | ❔ | ✅ | ⛔ | 🔶 |
+| `Instantiator` | ⛔ | 🚧 | ✅ | ❔ | ✅ | ⛔ | ✅ |
 | `Budget` | ⛔ | ✅ | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `Module` | ✅ | 🔶 | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `ModuleLoader` | ⛔ | ⛔ | ✅ | ❔ | ✅ | ✅ | ✅ |
@@ -51,19 +51,15 @@ INVARIANTS.md #14 says an accepted capability must hold across **seven axes**. `
 - *durability* 🔶 — a pipe the tree minted rides the cut (#1680); an embedder-fed pipe, or one with an end outside the cut, is the boundary, not yet carried
 
 **`SharedRegion`**
-- *durability* 🔶 — a region the cut wholly holds rides with its aliases, across detached children, on the native JIT and in a bytecode reactor's save-state too (#2025, #2051); one held outside the cut or host-file-backed is the boundary. The bytecode tier also declines a module that calls op 4 (#1511), as on every axis it runs
-- *backend* 🔶 — map, unmap, len, page_size and close run; the bytecode lowering vetoes op 4, the guest-minted region's grant (#1511: unbuilt, -EINVAL where it runs), by name, so the bytecode tier declines a module that calls it to the oracle
-- *concurrency* 🔶 — map, unmap, len, page_size and close run; the bytecode lowering vetoes op 4, the guest-minted region's grant (#1511: unbuilt, -EINVAL where it runs), by name, so the bytecode tier declines a module that calls it to the oracle
-- *debugger* 🔶 — map, unmap, len, page_size and close run; the bytecode lowering vetoes op 4, the guest-minted region's grant (#1511: unbuilt, -EINVAL where it runs), by name, so the bytecode tier declines a module that calls it to the oracle
+- *durability* 🔶 — a region the cut wholly holds rides with its aliases, across detached children, on the native JIT and in a bytecode reactor's save-state too (#2025, #2051); one held outside the cut or host-file-backed is the boundary
 
 **`AddressSpace`**
 - *nesting* ⛔ — the child is minted its own over its own window; the parent's names coordinates the child cannot use
 
 **`Instantiator`**
 - *nesting* ⛔ — the child is minted its own over its own window; the parent's names coordinates the child cannot use
-- *durability* 🚧 — rides a freeze on the tree-walker and the Cranelift JIT; the bytecode tier's durable entry declines a module that calls it (#2533)
+- *durability* 🚧 — op 17 (durable spawn/exec) diverges across freeze+thaw on bytecode and Cranelift JIT (#2533)
 - *code origin* ⛔ — an installed unit answers as the base module does (#1726); an invoked unit is a seam-free leaf with no Instantiator, so every op CapFaults there (§22, #1578)
-- *debugger* 🔶 — join/instantiate_rec run on the debug scheduler through the executor's admission (#1855), and so does grant (op 19, #2220); child_offer (op 14) reaches the debug scheduler and is declined
 
 **`Budget`**
 - *nesting* ⛔ — not re-grantable by name: a child's own budget is the node its spawn charged (#1944)

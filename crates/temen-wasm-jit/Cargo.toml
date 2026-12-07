@@ -22,6 +22,9 @@ temen-verify.workspace = true
 temen-interp.workspace = true
 temen-jit.workspace = true
 temen-encode.workspace = true
+temen-kernel.workspace = true
+temen-mem.workspace = true
+temen-runtime.workspace = true
 wasmi = { version = "0.47", features = ["simd"] }
 # Validates what `wasmi` cannot run: an emit over a shared memory, whose atomics are the threads
 # proposal's ops (#2608). The version `temen-wasm` already uses.

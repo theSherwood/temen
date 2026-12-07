@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use temen_interp::{bytecode, Value};
+use temen_interp::Value;
 use temen_wasm_jit::{compile_jit, DriveMode, Shape, ENV_CELL_BYTES};
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
 
@@ -87,41 +87,36 @@ fn mixed(m: &temen_ir::Module, arg: i64) -> Result<i64, ()> {
                     let o = args_ptr as usize + i * 8;
                     u64::from_le_bytes(data[o..o + 8].try_into().unwrap())
                 };
-                let args: Vec<Value> = {
+                let args: Vec<i64> = {
                     let data = mem.data(&caller);
-                    callee
-                        .params
-                        .iter()
-                        .enumerate()
-                        .map(|(i, t)| match t {
-                            temen_ir::ValType::I32 => Value::I32(slot(data, i) as i32),
-                            _ => Value::I64(slot(data, i) as i64),
-                        })
+                    (0..callee.params.len())
+                        .map(|i| slot(data, i) as i64)
                         .collect()
                 };
-                let mut fuel = u64::MAX;
-                match bytecode::compile_and_run(&mod_cb, func as u32, &args, &mut fuel) {
-                    Some(Ok(vals)) => {
+                let out = temen_runtime::run_module(
+                    &mod_cb,
+                    func as u32,
+                    &args,
+                    temen_runtime::RunConfig::default(),
+                )
+                .expect("bytecode compile");
+                match out.exit {
+                    temen_kernel::ContextExit::Returned(vals) => {
                         let data = mem.data_mut(&mut caller);
-                        for (i, v) in vals.iter().enumerate() {
-                            let raw = match v {
-                                Value::I32(x) => *x as u32 as u64,
-                                Value::I64(x) => *x as u64,
-                                _ => panic!("non-integer cross-tier result"),
-                            };
+                        for (i, &raw) in vals.iter().enumerate() {
                             let o = args_ptr as usize + i * 8;
-                            data[o..o + 8].copy_from_slice(&raw.to_le_bytes());
+                            data[o..o + 8].copy_from_slice(&(raw as u64).to_le_bytes());
                         }
                         Ok(())
                     }
-                    Some(Err(_trap)) => {
+                    temen_kernel::ContextExit::Trapped(_)
+                    | temen_kernel::ContextExit::Exited(_) => {
                         // Record a nonzero marker and trap the wasm (kind parity is checked coarsely).
                         *caller.data_mut() = 99;
                         Err(wasmi::Error::from(
                             wasmi::core::TrapCode::UnreachableCodeReached,
                         ))
                     }
-                    None => panic!("interp leaf unsupported by the engine"),
                 }
             },
         )

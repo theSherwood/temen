@@ -584,8 +584,8 @@ block 1 (vhsvc: i32, vho: i32) {
   br_if vistwin 4(vr, vho) 2(vr, vhsvc, vho)
   }
 block 2 (vr: i64, vhsvc: i32, vho: i32) {
-  vpid3 = i64.const 3
-  vstatus = call.cap 268435456 1 (i64) -> (i64) vhsvc (vpid3)
+  vpid_any = i64.const -1
+  vstatus = call.cap 268435456 1 (i64) -> (i64) vhsvc (vpid_any)
   veagain = i64.const -11
   viseagain = i64.eq vstatus veagain
   br_if viseagain 2(vr, vhsvc, vho) 3(vr, vstatus, vhsvc, vho)

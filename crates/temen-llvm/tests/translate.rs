@@ -2998,13 +2998,17 @@ fn check_setjmp_vs_native(name: &str, src: &str, seed: i32) {
 
     // The **bytecode** engine implements setjmp/longjmp too (interpreter-grade) and must agree — it
     // runs the module (does not decline) and matches the tree-walker + native.
-    let mut bfuel = 100_000_000u64;
-    let bc_out = temen_interp::bytecode::compile_and_run(&module, func, &full, &mut bfuel)
-        .expect("bytecode engine should run setjmp/longjmp (not decline)")
-        .expect("bytecode run");
-    let btemen = match bc_out.first() {
-        Some(Value::I32(x)) => *x as u8,
-        other => panic!("{name}: bytecode expected i32 result, got {other:?}"),
+    let slots: Vec<i64> = full.iter().map(to_slot).collect();
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = 100_000_000;
+    let bc_out = temen_runtime::run_module(&module, func, &slots, cfg)
+        .expect("bytecode engine should run setjmp/longjmp (not decline)");
+    let btemen = match temen_runtime::exit_values(&bc_out.exit) {
+        Some(&[x, ..]) => x as i32 as u8,
+        _ => panic!(
+            "{name}: bytecode expected i32 result, got {:?}",
+            bc_out.exit
+        ),
     };
     assert_eq!(
         btemen, native,
@@ -3016,7 +3020,6 @@ fn check_setjmp_vs_native(name: &str, src: &str, seed: i32) {
     // exists (`setjmp_rt` = unix among `fiber_rt`). It must agree with the interpreters + native. On a
     // target without the runtime it declines cleanly (the interpreters above already proved
     // correctness); either way it must never miscompile.
-    let slots: Vec<i64> = full.iter().map(to_slot).collect();
     match temen_jit::compile_and_run(&module, func, &slots) {
         Ok(JitOutcome::Returned(s)) => {
             let jtemen = s[0] as i32 as u8;
@@ -3081,20 +3084,22 @@ fn check_run_byte_vs_native(name: &str, src: &str, seed: i32) {
         "{name}: tree-walker={temen} vs native cc={native}"
     );
 
-    let mut bfuel = 100_000_000u64;
-    let bc_out = temen_interp::bytecode::compile_and_run(&module, func, &full, &mut bfuel)
-        .expect("bytecode compile")
-        .expect("bytecode run");
-    let btemen = match bc_out.first() {
-        Some(Value::I32(x)) => *x as u8,
-        other => panic!("{name}: bytecode expected i32 result, got {other:?}"),
+    let slots: Vec<i64> = full.iter().map(to_slot).collect();
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = 100_000_000;
+    let bc_out = temen_runtime::run_module(&module, func, &slots, cfg).expect("bytecode compile");
+    let btemen = match temen_runtime::exit_values(&bc_out.exit) {
+        Some(&[x, ..]) => x as i32 as u8,
+        _ => panic!(
+            "{name}: bytecode expected i32 result, got {:?}",
+            bc_out.exit
+        ),
     };
     assert_eq!(
         btemen, native,
         "{name}: bytecode={btemen} vs native cc={native}"
     );
 
-    let slots: Vec<i64> = full.iter().map(to_slot).collect();
     match temen_jit::compile_and_run(&module, func, &slots) {
         Ok(JitOutcome::Returned(s)) => {
             let jtemen = s[0] as i32 as u8;
@@ -3300,16 +3305,16 @@ done:\n\
             Some(&Value::I32(expect)),
             "tree-walker seed={seed}"
         );
-        let mut bf = 1_000_000u64;
-        let bc = temen_interp::bytecode::compile_and_run(&module, 0, &full, &mut bf)
-            .expect("bytecode compile")
-            .expect("bytecode run");
-        assert_eq!(
-            bc.first(),
-            Some(&Value::I32(expect)),
-            "bytecode seed={seed}"
-        );
         let slots: Vec<i64> = full.iter().map(to_slot).collect();
+        let mut cfg = temen_runtime::RunConfig::default();
+        cfg.limits.fuel = 1_000_000;
+        let bc = temen_runtime::run_module(&module, 0, &slots, cfg).expect("bytecode compile");
+        assert_eq!(
+            temen_runtime::exit_values(&bc.exit).and_then(|v| v.first().map(|&x| x as i32)),
+            Some(expect),
+            "bytecode seed={seed}: {:?}",
+            bc.exit
+        );
         match temen_jit::compile_and_run(&module, 0, &slots) {
             Ok(JitOutcome::Returned(s)) => assert_eq!(s[0] as i32, expect, "JIT seed={seed}"),
             Ok(o) => panic!("unexpected JIT outcome {o:?}"),

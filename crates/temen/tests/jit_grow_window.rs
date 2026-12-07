@@ -16,9 +16,12 @@
 //!    that invoke and runs it interpreted, staying correct.
 
 use std::sync::Arc;
-use temen_interp::bytecode::{CoopEvent, CoopRun, ProgramEmit, TierUpConfig};
-use temen_interp::{Host, Region, Trap, Value};
-use temen_run::grant_jit;
+use temen_interp::{Region, Value};
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::driver::{CoopPump, PumpStep};
+use temen_runtime::jit::JitGrantConfig;
+use temen_runtime::tierup::{ProgramEmit, TierUpConfig};
+use temen_runtime::{compile_bytecode, GrantKind, InitialGrant, RunConfig};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
@@ -117,8 +120,8 @@ fn shared_window(size: usize) -> (Arc<Region>, *mut u8, std::alloc::Layout) {
 /// bumped to the reservation first, so the emitted mask covers the guest's upper address range (the
 /// driver convention everywhere) — which also makes the emitted `"mapped"` default the full
 /// reservation, exactly why the sync is mandatory here.
-fn emit_unit(blob: &[u8]) -> Option<Vec<u8>> {
-    let mut e = temen_encode::decode_module(blob).ok()?;
+fn emit_unit(unit: &temen_ir::Module) -> Option<Arc<[u8]>> {
+    let mut e = unit.clone();
     if let Some(mc) = e.memory.as_mut() {
         assert!(mc.size_log2 < RESERVED_LOG2, "test wants a real tail");
         mc.size_log2 = RESERVED_LOG2;
@@ -126,7 +129,7 @@ fn emit_unit(blob: &[u8]) -> Option<Vec<u8>> {
     let a = temen_wasm_jit::compile_jit(&e, temen_wasm_jit::Shape::Batch { entry: 0 }, false)
         .expect("unit emits");
     assert!(a.emitted[0], "the memory-touching unit must be in-subset");
-    Some(a.wasm)
+    Some(Arc::from(a.wasm))
 }
 
 /// Run the emitted unit's `f0(win, env, probe)` under wasmi over a memory **mirrored from the live
@@ -219,25 +222,41 @@ fn run_guest(guest_src: &str, probe: i64, mode: Mode) -> (Result<Vec<Value>, Tra
     let win_size = 1usize << RESERVED_LOG2;
     let (back, base, layout) = shared_window(win_size);
 
-    let mut host = Host::new();
-    let jit = grant_jit(&mut host, &m, 4);
-    if mode != Mode::Interp {
-        host.set_jit_wasm_emitter(emit_unit);
-    }
-    let asl = host.grant_memory();
     let blob = temen_encode::encode_module(&unit_m);
-    let code = host
-        .jit_compile(jit, &blob)
-        .expect("no trap")
-        .expect("compile ok")
-        .handle;
+    let mut cfg = RunConfig {
+        external_region: Some(back),
+        external_region_seed: true,
+        reserved_size_log2: Some(RESERVED_LOG2),
+        jit_wasm_emitter: (mode != Mode::Interp).then(|| Arc::new(emit_unit) as _),
+        initial_grants: vec![
+            InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::Jit(JitGrantConfig::new(4)),
+            },
+            InitialGrant {
+                name: "code".into(),
+                kind: GrantKind::JitCode {
+                    jit_name: "jit".into(),
+                    blob,
+                    symtab: None,
+                },
+            },
+            InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            },
+        ],
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = FUEL;
 
-    let args = [
-        Value::I32(jit),
-        Value::I32(code),
-        Value::I32(asl),
-        Value::I64(probe),
-    ];
+    let jit = temen_ir::handles::pack(0, 1);
+    let code = temen_ir::handles::pack(1, 1);
+    let asl = temen_ir::handles::pack(2, 1);
+    let args = [i64::from(jit), i64::from(code), i64::from(asl), probe];
     // A root emit with no function eligible: no tier-ups, but the run's units may surface to the
     // emitted tier.
     let tierup = TierUpConfig {
@@ -245,26 +264,26 @@ fn run_guest(guest_src: &str, probe: i64, mode: Mode) -> (Result<Vec<Value>, Tra
         leaf: None,
         modules: None,
     };
-    let mut run = CoopRun::new_over(
-        &m,
+    let mut run = CoopPump::new_with_tierup(
+        compile_bytecode(&m).expect("in bytecode subset"),
         0,
         &args,
-        FUEL,
-        host,
-        Some(tierup),
-        &[],
-        RESERVED_LOG2,
-        back,
+        cfg,
+        tierup,
     )
-    .expect("in bytecode subset")
     .expect("root");
 
     let mut emitted_ran = 0u32;
     let out = loop {
-        match run.run() {
-            CoopEvent::Done(vals) => break Ok(vals),
-            CoopEvent::Trapped(t) => break Err(t),
-            CoopEvent::JitInvoke {
+        match run.pump() {
+            PumpStep::Done(o) => match o.exit {
+                ContextExit::Returned(vals) => {
+                    break Ok(vals.into_iter().map(Value::I64).collect())
+                }
+                ContextExit::Trapped(t) => break Err(t),
+                ContextExit::Exited(c) => break Err(Trap::Exit(c)),
+            },
+            PumpStep::JitInvoke {
                 wasm, argv, mapped, ..
             } => {
                 emitted_ran += 1;

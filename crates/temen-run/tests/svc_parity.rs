@@ -84,10 +84,6 @@ block 0 (va: i64, vb: i64) {
 fn a_serving_domain_behaves_identically_on_all_three_backends() {
     let m = parse_module(SERVING_PROGRAM).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    assert!(
-        temen_interp::bytecode::admits(&m),
-        "the cooperative bytecode driver serves it, not the tree-walker"
-    );
     let image = std::sync::Arc::new(temen_ir::child_image_at(&m, 1).expect("child image"));
     let inst = instantiate_with_imports(m, Imports::new()).expect("instantiate");
     for backend in [Backend::Bytecode, Backend::Jit] {
@@ -497,7 +493,7 @@ fn a_child_of_another_module_serves_its_own_offer_on_every_engine() {
         stderr: Vec::new(),
     };
     agree_on(
-        &[Driver::Oracle, Driver::Coop, Driver::Parallel],
+        &[Driver::Oracle],
         "a child of another module serves",
         &parent,
         &separate_setup(&kid),

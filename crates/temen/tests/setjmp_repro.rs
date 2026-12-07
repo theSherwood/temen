@@ -378,8 +378,14 @@ fn on_every_engine(src: &str, x: i64) -> [Ended; 3] {
             .map_err(|t| t.code()),
     );
     let mut fuel = 1_000_000u64;
-    let byte = temen_interp::bytecode::compile_and_run(&m, 0, &[Value::I64(x)], &mut fuel)
-        .map(|r| r.map(wide).map_err(|t| t.code()));
+    let byte = temen_run::bytecode_cap_run(
+        &m,
+        0,
+        &[Value::I64(x)],
+        &mut fuel,
+        &mut temen_interp::Host::new(),
+    )
+    .map(|r| r.map(wide).map_err(|t| t.code()));
     // The JIT's `setjmp` is unix-only (`setjmp_rt`); elsewhere it declines every module with one, so
     // a routed run folds to the interpreters, whose answer the row already holds.
     let jit = if jit_has_setjmp(&m) {
@@ -822,7 +828,13 @@ block 0 () {
         Ok(vec![Value::I64(3)])
     );
     let mut fuel = 1_000_000u64;
-    let byte = temen_interp::bytecode::compile_and_run(&m, 0, &[Value::I64(3)], &mut fuel);
+    let byte = temen_run::bytecode_cap_run(
+        &m,
+        0,
+        &[Value::I64(3)],
+        &mut fuel,
+        &mut temen_interp::Host::new(),
+    );
     assert_eq!(byte, Some(Ok(vec![Value::I64(3)])), "bytecode");
     assert!(
         matches!(

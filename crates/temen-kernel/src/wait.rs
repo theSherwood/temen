@@ -683,7 +683,8 @@ impl WaitIndex {
             }
             was_paused
         };
-        if was_paused {
+        let n = self.deliver_wakes(woken, WakeReason::Revoked);
+        if was_paused || n == 0 {
             if let Some(cb) = &self.on_wake {
                 cb(
                     WaiterSpec {
@@ -696,7 +697,7 @@ impl WaitIndex {
                 );
             }
         }
-        self.deliver_wakes(woken, WakeReason::Revoked)
+        n
     }
 
     /// Clear `domain`'s revoked marker when rewinding a time-travel debug checkpoint.
@@ -777,7 +778,21 @@ impl WaitIndex {
                     .fetch_add(woken.len() as u64, Ordering::SeqCst);
             }
         }
-        self.deliver_wakes(woken, reason)
+        let n = self.deliver_wakes(woken, reason);
+        if n == 0 && matches!(reason, WakeReason::Freeze) {
+            if let Some(cb) = &self.on_wake {
+                cb(
+                    WaiterSpec {
+                        domain,
+                        ctx: ContextId(0),
+                        kind: ContextKind::Root,
+                        interruptible: false,
+                    },
+                    reason,
+                );
+            }
+        }
+        n
     }
 
     /// Wake every queued waiter belonging to `(domain, ctx)` with `reason`.

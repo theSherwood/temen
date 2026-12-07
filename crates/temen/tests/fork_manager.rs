@@ -398,7 +398,7 @@ fn run_budgeted(ceiling: i64, bytecode: bool) -> (Vec<Value>, Vec<i64>, i64) {
         guest,
     ];
     let r = if bytecode {
-        temen_interp::bytecode::compile_and_run_with_host(&m, 0, &args, &mut fuel, &mut host)
+        temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut host)
             .expect("the fork module runs natively on the bytecode engine")
     } else {
         run_with_host(&m, 0, &args, &mut fuel, &mut host)

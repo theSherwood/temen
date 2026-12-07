@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
-use temen_interp::{bytecode, Value};
+use temen_interp::Value;
 
 // (display name, exported C symbol). `fma` is `fma_k` in C (libm owns `fma`).
 const KERNELS: &[(&str, &str)] = &[
@@ -123,15 +123,15 @@ fn main() {
         });
         println!("temen-tree-walk,{disp},{tw:.4}");
 
-        let bcn = per_iter(|n| {
-            let mut fuel = u64::MAX;
-            let r = bytecode::compile_and_run(
-                &t.module,
-                e,
-                &[Value::I64(sp), Value::I32(n)],
-                &mut fuel,
-            )
+        let bc_eng = temen_runtime::compile_bytecode(&t.module)
             .expect("bytecode drives the frontend kernel");
+        let bcn = per_iter(|n| {
+            let r = temen_runtime::run(
+                bc_eng.clone(),
+                e,
+                &[sp, n as i64],
+                temen_runtime::RunConfig::default(),
+            );
             black_box(&r);
         });
         println!("temen-bytecode,{disp},{bcn:.4}");
@@ -170,17 +170,17 @@ fn main() {
                         it.next().and_then(|l| l.trim().parse::<f64>().ok()),
                         it.next().and_then(|l| l.trim().parse::<i64>().ok()),
                     ) {
-                        let mut fuel = u64::MAX;
-                        let want = as_i64(
-                            bytecode::compile_and_run(
-                                &t.module,
-                                e,
-                                &[Value::I64(sp), Value::I32(SMALL)],
-                                &mut fuel,
-                            )
-                            .expect("bytecode")
-                            .unwrap()[0],
+                        let out = temen_runtime::run(
+                            bc_eng.clone(),
+                            e,
+                            &[sp, SMALL as i64],
+                            temen_runtime::RunConfig::default(),
                         );
+                        let raw_want = temen_runtime::exit_values(&out.exit).expect("bytecode")[0];
+                        let want = match t.module.funcs[e as usize].results.first() {
+                            Some(temen_ir::ValType::I32) => raw_want as i32 as i64,
+                            _ => raw_want,
+                        };
                         if res != want {
                             eprintln!(
                                 "temen-bytecode-wasm MISCOMPILE on {disp}: wasm={res} native-bytecode={want}"
@@ -220,17 +220,17 @@ fn main() {
                         it.next().and_then(|l| l.trim().parse::<f64>().ok()),
                         it.next().and_then(|l| l.trim().parse::<i64>().ok()),
                     ) {
-                        let mut fuel = u64::MAX;
-                        let want = as_i64(
-                            bytecode::compile_and_run(
-                                &t.module,
-                                e,
-                                &[Value::I64(sp), Value::I32(SMALL)],
-                                &mut fuel,
-                            )
-                            .expect("bytecode")
-                            .unwrap()[0],
+                        let out = temen_runtime::run(
+                            bc_eng.clone(),
+                            e,
+                            &[sp, SMALL as i64],
+                            temen_runtime::RunConfig::default(),
                         );
+                        let raw_want = temen_runtime::exit_values(&out.exit).expect("bytecode")[0];
+                        let want = match t.module.funcs[e as usize].results.first() {
+                            Some(temen_ir::ValType::I32) => raw_want as i32 as i64,
+                            _ => raw_want,
+                        };
                         if res != want {
                             eprintln!(
                                 "temen-wasmjit MISCOMPILE on {disp}: wasm-jit={res} native-bytecode={want}"
@@ -254,16 +254,6 @@ fn main() {
     }
     let _ = std::fs::remove_file(&bc);
     let _ = std::fs::remove_file(&temenc);
-}
-
-/// Widen a kernel's first result to `i64` for the cross-engine correctness check (kernels return
-/// `i32` or `i64`).
-fn as_i64(v: Value) -> i64 {
-    match v {
-        Value::I32(x) => x as i64,
-        Value::I64(x) => x,
-        other => panic!("unexpected {other:?}"),
-    }
 }
 
 /// Per-iteration compute (ns), isolated by large/small-`n` subtraction, min over reps.

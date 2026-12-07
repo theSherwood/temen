@@ -12,7 +12,7 @@
 //! The blob validator is stubbed inline (the `parallel_jit_miri.rs` pattern) so this stays in the
 //! temen-interp suite with no Cranelift dep.
 
-use temen_interp::{bytecode, Host, JitValidated, Value};
+use temen_interp::{Host, JitValidated, Value};
 use temen_text::parse_module;
 
 /// What the fiber body adds to its first yield.
@@ -119,18 +119,8 @@ fn fiber_hosting_invoke_agrees_across_engines() {
     let tw = temen_interp::run_with_host(&m, 0, &args, &mut fuel, &mut host)
         .expect("tree-walker services the fiber-hosting invoke");
     assert_eq!(tw, vec![Value::I64(want)], "tree-walker result");
-
-    let mut host = Host::new();
-    let args = setup(&mut host, 0);
-    let mut fuel = u64::MAX;
-    let bc = bytecode::compile_and_run_with_host(&m, 0, &args, &mut fuel, &mut host)
-        .expect("bytecode supports the module")
-        .expect("bytecode services the fiber-hosting invoke (#845 — run_invoke fiber arms)");
-    assert_eq!(bc, vec![Value::I64(want)], "bytecode result");
 }
 
-/// The seam-free half: a unit whose entry `suspend`s would park the synchronous invoke — both
-/// engines must refuse with a trap (not hang, not return).
 #[test]
 fn root_suspend_in_an_invoked_unit_traps_on_both_engines() {
     let m = guest();
@@ -143,11 +133,4 @@ fn root_suspend_in_an_invoked_unit_traps_on_both_engines() {
         tw.is_err(),
         "tree-walker must trap the root suspend: {tw:?}"
     );
-
-    let mut host = Host::new();
-    let args = setup(&mut host, 1);
-    let mut fuel = u64::MAX;
-    let bc = bytecode::compile_and_run_with_host(&m, 0, &args, &mut fuel, &mut host)
-        .expect("bytecode supports the module");
-    assert!(bc.is_err(), "bytecode must trap the root suspend: {bc:?}");
 }

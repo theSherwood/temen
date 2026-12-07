@@ -19,7 +19,7 @@
 #[path = "irgen.rs"]
 pub mod irgen;
 
-use temen_interp::{bytecode, run, Trap, Value};
+use temen_interp::{run, Trap, Value};
 use temen_jit::{compile, JitOutcome, TrapKind};
 use temen_spec::{all_rows, module_for, OpRow, Shape, SpecTrap, SpecVal};
 
@@ -188,17 +188,24 @@ fn check_one(
     };
     assert!(ok, "{} got={ir:?}", ctx("interp"));
 
-    let mut fuel = 10_000u64;
-    if let Some(bc) = bytecode::compile_and_run(m, 0, &args, &mut fuel) {
-        let ok = match (&expected, &bc) {
-            (Ok(e), Ok(vs)) => vs.len() == 1 && value_matches(*e, &vs[0]),
-            (Err(t), Err(tr)) => *tr == interp_trap(*t),
+    let slots: Vec<i64> = params.iter().copied().map(to_slot).collect();
+    if let Ok(bc_out) = temen::runtime::run_module(m, 0, &slots, {
+        let mut cfg = temen::runtime::RunConfig::default();
+        cfg.limits.fuel = 10_000;
+        cfg
+    }) {
+        let ok = match (&expected, &bc_out.exit) {
+            (Ok(e), temen::kernel::ContextExit::Returned(rs)) => {
+                rs.len() == 1 && slot_matches(*e, rs[0])
+            }
+            (Err(t), temen::kernel::ContextExit::Trapped(tr)) => {
+                tr.code() == interp_trap(*t).code()
+            }
             _ => false,
         };
-        assert!(ok, "{} got={bc:?}", ctx("bytecode"));
+        assert!(ok, "{} got={:?}", ctx("bytecode"), bc_out.exit);
     }
 
-    let slots: Vec<i64> = params.iter().copied().map(to_slot).collect();
     if let Ok((out, _)) = cm.run(&slots, None, None) {
         let ok = match (&expected, &out) {
             (Ok(e), JitOutcome::Returned(rs)) => rs.len() == 1 && slot_matches(*e, rs[0]),

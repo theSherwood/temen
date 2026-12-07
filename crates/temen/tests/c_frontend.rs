@@ -89,7 +89,7 @@ fn powerbox(h: &mut Host, win: u64, block_for: std::time::Duration) -> [Value; 7
         h.grant_memory(),
         h.grant_address_space(0, win),
         h.grant_blocking(block_for, None),
-        h.grant_jit(mem_log2),
+        h.grant_jit_with_table(mem_log2, 8),
     ];
     // Register the fixed powerbox under its canonical names (the order matches temen-run's
     // `POWERBOX_CAP_NAMES` / the `VM_CAP_*` order) so a guest can `self.resolve` them at
@@ -338,13 +338,15 @@ fn run_c_bytecode(src: &str) -> CRun {
     let handles = powerbox(&mut h, win, std::time::Duration::ZERO);
     bind_imports(&mut h, &m, &handles);
     let mut fuel = 50_000_000u64;
-    let outcome =
-        match temen_interp::bytecode::compile_and_run_with_host(&m, 0, &[], &mut fuel, &mut h) {
-            Some(Ok(v)) => Outcome::Returned(v),
-            Some(Err(Trap::Exit(c))) => Outcome::Exited(c),
-            Some(Err(e)) => panic!("bytecode trapped: {e:?}\n{src}\n{ir}"),
-            None => panic!("the bytecode engine declined to compile the module\n{ir}"),
-        };
+    let outcome = match temen_run::bytecode_cap_run(&m, 0, &[], &mut fuel, &mut h) {
+        Some(Ok(v)) => Outcome::Returned(v),
+        Some(Err(Trap::Exit(c))) => Outcome::Exited(c),
+        Some(Err(e)) => panic!(
+            "bytecode trapped: {e:?}\nstdout: {}\n{src}\n{ir}",
+            String::from_utf8_lossy(&h.stdout)
+        ),
+        None => panic!("the bytecode engine declined to compile the module\n{ir}"),
+    };
     CRun {
         outcome,
         stdout: h.stdout,

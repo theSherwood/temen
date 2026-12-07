@@ -16,7 +16,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
-use temen_interp::{bytecode, cap_id, Host, MemLayout, Value};
+use temen_interp::{cap_id, Host, MemLayout, Value};
 use temen_ir::ValType;
 use temen_jit::JitOutcome;
 
@@ -466,7 +466,7 @@ pub fn on_every_engine(m: &temen_ir::Module) -> [Outcome; 3] {
     let (mut h, handles) = powerbox(m);
     let args: Vec<Value> = handles.into_iter().map(Value::I32).collect();
     let mut fuel = FUEL;
-    let bytecode = bytecode::compile_and_run_with_host(m, 0, &args, &mut fuel, &mut h).map(interp);
+    let bytecode = temen_run::bytecode_cap_run(m, 0, &args, &mut fuel, &mut h).map(interp);
     let (mut h, handles) = powerbox(m);
     let args: Vec<i64> = handles.into_iter().map(i64::from).collect();
     let window = MemLayout::image(vec![0; WINDOW as usize]);

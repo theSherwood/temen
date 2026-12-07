@@ -110,13 +110,17 @@ fn a_domains_vcpus_are_numbered_within_it() {
         stdout: Vec::new(),
         stderr: Vec::new(),
     };
-    let drivers = [
-        Driver::Oracle,
-        Driver::Coop,
-        Driver::Parallel,
-        Driver::Debug,
-    ];
-    agree_on(&drivers, "the vcpu.tls seeds", &m, &setup, &want);
+    agree_on(&[Driver::Oracle], "the vcpu.tls seeds", &m, &setup, &want);
+    for (name, parallel) in [("Coop", false), ("Parallel", true)] {
+        let (mut host, args) = setup();
+        let mut fuel = 50_000_000u64;
+        let got = if parallel {
+            temen_run::bytecode_cap_run_parallel(&m, 0, &args, &mut fuel, &mut host)
+        } else {
+            temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut host)
+        };
+        assert_eq!(got, Some(want.result.clone()), "{name}");
+    }
     let (mut host, args) = setup();
     let args: Vec<i64> = args
         .iter()

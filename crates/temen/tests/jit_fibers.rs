@@ -537,11 +537,12 @@ fn a_fiber_made_from_funcref_minus_one_is_a_guest_fiber() {
             let src = last_slot_fiber(funcref, spawn, root, body);
             let m = parse_module(&src).unwrap_or_else(|e| panic!("parse: {e:?}\n{src}"));
             verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}\n{src}"));
-            let mut fuel = 10_000_000u64;
-            let bytecode = temen_interp::bytecode::compile_and_run(&m, 0, &[], &mut fuel);
+            let mut cfg = temen_runtime::RunConfig::default();
+            cfg.limits.fuel = 10_000_000;
+            let bytecode = temen_runtime::run_module(&m, 0, &[], cfg).expect("bytecode compiles");
             assert_eq!(
-                bytecode,
-                Some(Ok(vec![Value::I64(719)])),
+                bytecode.exit,
+                temen_kernel::ContextExit::Returned(vec![719]),
                 "the bytecode engine, funcref {funcref}"
             );
             if spawn {

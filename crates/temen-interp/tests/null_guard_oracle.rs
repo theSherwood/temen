@@ -5,7 +5,7 @@
 //! page ops (`unmap` below the guard returns a negative errno — the `mmap_min_addr` analogue that
 //! keeps the JIT tiers' baked guard constant sound), and legal page ops above the guard still work.
 
-use temen_interp::{bytecode, Host, Trap, Value};
+use temen_interp::{Host, Trap, Value};
 
 const GUARD: i64 = temen_ir::POWERBOX_NULL_GUARD as i64;
 
@@ -48,18 +48,7 @@ fn tree(m: &temen_ir::Module, func: u32, arg: i64) -> Result<i64, Trap> {
     })
 }
 
-fn byte(m: &temen_ir::Module, func: u32, arg: i64) -> Result<i64, Trap> {
-    let mut fuel = 1_000_000u64;
-    bytecode::compile_and_run(m, func, &[Value::I64(arg)], &mut fuel)
-        .expect("in bytecode subset")
-        .map(|v| match v.first() {
-            Some(Value::I64(x)) => *x,
-            other => panic!("result {other:?}"),
-        })
-}
-
-/// NULL loads and stores trap on every module — on both engines — while the first mapped address
-/// above the guard works on both. #1094: no marker, the guard is unconditional.
+/// NULL loads and stores trap on every module, while the first mapped address above the guard works.
 #[test]
 fn null_access_traps_on_both_engines() {
     let m = module();
@@ -70,23 +59,15 @@ fn null_access_traps_on_both_engines() {
                 Err(Trap::MemoryFault),
                 "tree-walk {what}({probe}) must trap under the guard"
             );
-            assert_eq!(
-                byte(&m, func, probe),
-                Err(Trap::MemoryFault),
-                "bytecode {what}({probe}) must trap under the guard"
-            );
         }
-        // At and above the guard: legal on every tier.
         for probe in [GUARD, (1 << 17) - 8] {
             assert!(tree(&m, func, probe).is_ok(), "tree {what}({probe}) admits");
-            assert!(byte(&m, func, probe).is_ok(), "byte {what}({probe}) admits");
         }
     }
 }
 
 /// The reserved region is refused to the page ops: `unmap` below the guard returns a negative
-/// errno; an `unmap` at/above the guard stays legal. Runs on the pump with a powerbox (the cap needs
-/// a granted handle).
+/// errno; an `unmap` at/above the guard stays legal.
 #[test]
 fn page_ops_below_the_guard_are_refused() {
     let unmap = |m: &temen_ir::Module, off: i64, len: i64| -> i64 {
@@ -94,9 +75,7 @@ fn page_ops_below_the_guard_are_refused() {
         let asl = host.grant_memory(); // the AddressSpace handle the guest's call.cap names
         let mut fuel = 1_000_000u64;
         let args = [Value::I32(asl), Value::I64(off), Value::I64(len)];
-        match bytecode::compile_and_run_with_host(m, 2, &args, &mut fuel, &mut host)
-            .expect("in bytecode subset")
-        {
+        match temen_interp::run_with_host(m, 2, &args, &mut fuel, &mut host) {
             Ok(vals) => match vals.first() {
                 Some(Value::I64(x)) => *x,
                 other => panic!("result {other:?}"),

@@ -15,7 +15,7 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{bytecode, run_with_host, run_with_host_fast, Host, MemLayout, Trap, Value};
+use temen_interp::{run_with_host, Host, MemLayout, Trap, Value};
 use temen_jit::JitOutcome;
 
 /// `CAP_REVOKED`: the errno a call through a dead callee answers.
@@ -146,17 +146,16 @@ fn bytecode_engine(
     host: &mut Host,
 ) -> Result<Vec<Value>, Trap> {
     let mut fuel = 5_000_000u64;
-    run_with_host_fast(m, 0, &args.map(Value::I32), &mut fuel, host)
+    temen_run::bytecode_cap_run(m, 0, &args.map(Value::I32), &mut fuel, host)
+        .expect("bytecode engine runs the caller")
 }
 
 /// Executor 2, the bytecode engine's parallel driver: a thread per task.
 fn parallel(m: &temen_ir::Module, args: &[i32; 4], host: &mut Host) -> Result<Vec<Value>, Trap> {
     let mut fuel = 5_000_000u64;
     let args = args.map(Value::I32);
-    let run = bytecode::compile_and_run_capture_over_parallel_with_host;
-    let (out, _) =
-        run(m, 0, &args, &mut fuel, &[], None, host).expect("executor 2 runs the caller");
-    out
+    temen_run::bytecode_cap_run_parallel(m, 0, &args, &mut fuel, host)
+        .expect("executor 2 runs the caller")
 }
 
 fn jit(m: &temen_ir::Module, args: &[i32; 4], host: &mut Host) -> Result<Vec<Value>, Trap> {
@@ -208,10 +207,13 @@ fn run_on(
 /// one result: every engine and transport answers as the tree-walker does with the handoff off.
 fn run(caller: &str, server: &str) -> Result<Vec<Value>, Trap> {
     assert!(
-        bytecode::admits(&module(caller)),
+        temen_runtime::compile_bytecode(&module(caller)).is_ok(),
         "the bytecode engine runs the caller"
     );
-    assert!(bytecode::admits(&module(server)), "and the serving child");
+    assert!(
+        temen_runtime::compile_bytecode(&module(server)).is_ok(),
+        "and the serving child"
+    );
     agree("", caller, server, &ENGINES)
 }
 
@@ -1028,10 +1030,13 @@ block 0 (va: i64, vb: i64) {
 }
 "#;
     assert!(
-        bytecode::admits(&module(&caller)),
+        temen_runtime::compile_bytecode(&module(&caller)).is_ok(),
         "the bytecode engine runs the caller"
     );
-    assert!(bytecode::admits(&module(server)), "and the serving child");
+    assert!(
+        temen_runtime::compile_bytecode(&module(server)).is_ok(),
+        "and the serving child"
+    );
     let r = agree("", &caller, server, &ENGINES);
     assert_eq!(r, Ok(vec![Value::I64(77 * 1_000_000 + CAP_REVOKED)]));
 }

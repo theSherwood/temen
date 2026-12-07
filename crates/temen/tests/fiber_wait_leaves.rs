@@ -12,7 +12,7 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{bytecode, run_with_host, Host, Value};
+use temen_interp::{run_with_host, Host, Value};
 use temen_ir::{Module, SpawnRec};
 use temen_text::parse_module;
 
@@ -93,20 +93,12 @@ fn a_domain_that_ends_with_a_waiting_fiber_takes_its_wait_out_of_the_index() {
     );
     let (mut h, args) = host(&m);
     let mut fuel = 50_000_000u64;
-    let pump = bytecode::compile_and_run_with_host(&m, 0, &args, &mut fuel, &mut h)
+    let pump = temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut h)
         .expect("the pump runs the root");
     assert_eq!(pump, want, "the pump");
     let (mut h, args) = host(&m);
     let mut fuel = 50_000_000u64;
-    let (par, _) = bytecode::compile_and_run_capture_over_parallel_with_host(
-        &m,
-        0,
-        &args,
-        &mut fuel,
-        &[],
-        None,
-        &mut h,
-    )
-    .expect("executor 2 runs the root");
+    let par = temen_run::bytecode_cap_run_parallel(&m, 0, &args, &mut fuel, &mut h)
+        .expect("executor 2 runs the root");
     assert_eq!(par, want, "executor 2");
 }

@@ -12,7 +12,7 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{bytecode, Host, MemLayout, StreamRole, Trap, Value};
+use temen_interp::{Host, MemLayout, StreamRole, Trap, Value};
 use temen_ir::{SpawnRec, DEFAULT_RESERVED_LOG2};
 use temen_jit::{JitOutcome, TrapKind};
 use temen_run::jit_cap_run;
@@ -86,7 +86,7 @@ fn oracle(m: &temen_ir::Module) -> Result<Vec<Value>, Trap> {
 fn bytecode_engine(m: &temen_ir::Module) -> Result<Vec<Value>, Trap> {
     let (mut host, h) = host();
     let mut fuel = 50_000_000u64;
-    bytecode::compile_and_run_with_host(m, 0, &h.map(Value::I32), &mut fuel, &mut host)
+    temen_run::bytecode_cap_run(m, 0, &h.map(Value::I32), &mut fuel, &mut host)
         .expect("the bytecode engine accepts the guest")
 }
 

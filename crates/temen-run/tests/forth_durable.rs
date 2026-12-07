@@ -98,7 +98,7 @@ fn the_kernel_declares_an_arena_clear_of_its_data() {
 
 use temen_durable::{arm_freeze_after, begin_thaw, init_durable_window, read_state, write_state};
 use temen_interp::{
-    bytecode, cap_id, run_capture_reserved_with_host, BoundImport, Host, MemLayout, StreamRole,
+    cap_id, run_capture_reserved_with_host, BoundImport, Host, MemLayout, StreamRole,
 };
 use temen_jit::JitOutcome;
 use temen_snapshot::{freeze, restore};
@@ -217,25 +217,6 @@ fn the_kernels_words_compile_under_a_durable_jit_grant() {
             "a durable session on {engine:?} must print exactly what a plain one does"
         );
     }
-}
-
-/// The bytecode engine's scope pin: it declines the kernel under durability (the `thread.*` /
-/// `Instantiator` ops of `spawn`/`join`/`sandbox` put the module outside its durable subset), so
-/// the tree-walker and the JIT are the two engines a durable Forth session runs on. If this ever
-/// returns `Some`, the engine widened its scope and the freeze/thaw checks below want a third leg.
-#[test]
-fn the_bytecode_engine_declines_the_kernel_under_durability() {
-    let inst = instrumented();
-    let (mut host, _) = durable_host(&kernel(), SESSION);
-    let win = init_durable_window(WINDOW, arena());
-    let mut fuel = 50_000_000_000u64;
-    assert!(
-        bytecode::compile_and_run_capture_reserved_with_host(
-            &inst, 0, &[], &mut fuel, &win, SIZE_LOG2, &mut host
-        )
-        .is_none(),
-        "the bytecode engine falls back to the tree-walker for a durable kernel with thread/nesting ops"
-    );
 }
 
 /// The gap the confined validator closes, pinned: the **strict** durable grant refuses the first

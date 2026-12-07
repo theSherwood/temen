@@ -20,7 +20,6 @@
 use std::path::Path;
 use std::process::Command;
 
-use temen_interp::bytecode;
 use temen_ir::Module;
 
 /// Peak (`VmHWM`) and current (`VmRSS`) resident set, in KiB, from `/proc/self/status`.
@@ -63,10 +62,7 @@ fn main() {
         let _hold: Box<dyn std::any::Any> = match args[2].as_str() {
             "none" => Box::new(()), // load-only baseline (module decoded, nothing built)
             "tree-walk" => Box::new(m), // the module itself is the tree-walker's whole footprint
-            "bytecode" => Box::new(
-                bytecode::compile_module(&m.funcs, &m.types, m.memory.and_then(|x| x.shadow))
-                    .expect("bc compile"),
-            ),
+            "bytecode" => Box::new(temen_runtime::compile_bytecode(&m).expect("bc compile")),
             "jit" => Box::new(jit_compile(&m).0),
             other => panic!("unknown engine {other}"),
         };
@@ -93,9 +89,11 @@ fn main() {
         .map(|b| b.insts.len())
         .sum();
     let n_funcs = m.funcs.len();
-    let bc_ops = bytecode::compile_module(&m.funcs, &m.types, m.memory.and_then(|x| x.shadow))
-        .expect("bc compile")
-        .op_count();
+    let bc_ops: usize = match temen_runtime::compile_bytecode(&m).expect("bc compile") {
+        temen_runtime::Engine::Bytecode(code) => code.funcs.iter().map(|f| f.ops.len()).sum(),
+        #[allow(unreachable_patterns)]
+        _ => unreachable!(),
+    };
     let (_cm, jit_bytes) = jit_compile(&m);
 
     let file = Path::new(path).file_name().unwrap().to_string_lossy();

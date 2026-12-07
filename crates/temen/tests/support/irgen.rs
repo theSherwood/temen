@@ -646,7 +646,7 @@ fn gen_inst(bb: &mut BB, fi: usize, sigs: &[(Vec<ValType>, Vec<ValType>)], has_m
                 // libcall, so the two backends legitimately diverge (UB on the JIT side — ASan reports
                 // `memcpy-param-overlap`). That is an out-of-contract program, not a miscompile, so the
                 // differential generator must not emit it. `MemCopy`'s non-overlapping lowering is
-                // instead covered by the fixed-address differential unit tests in `temen-jit/tests/bulk_mem.rs`.
+                // instead covered by the fixed-address differential unit tests in `temen/tests/bulk_mem.rs`.
                 let dst = bb.want(ValType::I64);
                 let n = bb.g.below(1024) as i64;
                 let len = bb.push(Inst::ConstI64(n), ValType::I64);

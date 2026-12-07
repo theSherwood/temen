@@ -30,9 +30,7 @@ use temen_durable::{
     arm_freeze_after, begin_thaw, init_durable_window, transform_module_assume_confined,
     write_state, STATE_UNWINDING,
 };
-use temen_interp::{
-    bytecode, run_capture_reserved_with_host, FrozenFiber, FrozenVCpu, Host, Value,
-};
+use temen_interp::{run_capture_reserved_with_host, FrozenFiber, FrozenVCpu, Host, Value};
 use temen_ir::durable_abi::{ShadowArena, DEFAULT_SHADOW_STRIDE};
 use temen_ir::{Memory, Module};
 
@@ -547,8 +545,15 @@ fn run(
                 Engine::Interp => run_capture_reserved_with_host(
                     inst, 0, &args, &mut fuel, win, SIZE_LOG2, &mut h,
                 ),
-                _ => bytecode::compile_and_run_capture_reserved_with_host(
-                    inst, 0, &args, &mut fuel, win, SIZE_LOG2, &mut h,
+                _ => temen_run::bytecode_cap_run_capture(
+                    inst,
+                    0,
+                    &args,
+                    &mut fuel,
+                    win,
+                    SIZE_LOG2,
+                    &mut h,
+                    temen_runtime::RunMode::Cooperative,
                 )
                 .expect("the bytecode engine drives a single-vCPU durable module"),
             };

@@ -1106,7 +1106,7 @@ pub struct Ran {
 /// - bytecode `None` / JIT `Unsupported` = fail-closed on a construct → that backend skipped;
 /// - any *other* outcome (wrong value, trap, other error) is a miscompile.
 pub fn check(ll: &str, oracle: i64) -> Result<Ran, String> {
-    use temen_interp::{bytecode, Value};
+    use temen_interp::Value;
     let mut ran = Ran {
         translated: false,
         bc: false,
@@ -1131,11 +1131,12 @@ pub fn check(ll: &str, oracle: i64) -> Result<Ran, String> {
         Ok(v) if v == vec![Value::I64(oracle)] => {}
         other => return Err(format!("tree-walk = {other:?}, oracle = {oracle}")),
     }
-    let mut fuel = 50_000_000u64;
-    match bytecode::compile_and_run(&t.module, run, &[Value::I64(sp)], &mut fuel) {
-        None => {}
-        Some(Ok(v)) if v == vec![Value::I64(oracle)] => ran.bc = true,
-        other => return Err(format!("bytecode = {other:?}, oracle = {oracle}")),
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = 50_000_000;
+    match temen_runtime::run_module(&t.module, run, &[sp], cfg) {
+        Err(_) => {}
+        Ok(out) if temen_runtime::exit_values(&out.exit) == Some(&[oracle]) => ran.bc = true,
+        Ok(out) => return Err(format!("bytecode = {:?}, oracle = {oracle}", out.exit)),
     }
     match temen_jit::compile_and_run(&t.module, run, &[sp]) {
         Err(temen_jit::JitError::Unsupported(_)) => {}

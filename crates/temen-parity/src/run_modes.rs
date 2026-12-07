@@ -500,19 +500,11 @@ pub fn exception(f: Feature, c: Config) -> Option<Cell> {
              bytecode engine; FORK.md §9.3 plans them natively (#2855). The POSIX personality's own \
              fork runs there (§9.5)",
         ),
-        (Exec, Cranelift) => not_yet(
-            "declines exec_module, the op C's execve replaces its image with, and an Instance run \
-             folds the module to the bytecode engine (#2555); the POSIX personality's OP_EXECVE \
-             runs there (FORK.md §9.4)",
-        ),
         (SharedRegion, Cranelift) => conditional(
             "for a region over an OS shared-memory object (temen_run::new_shared_region), which \
              the JIT maps by its descriptor; a software-only one (Host::grant_shared_region) has \
              none, so its map answers -EINVAL there",
         ),
-        (Signals, Cranelift) => {
-            not_yet("serves no job control, so a stopped process runs on (#1826)")
-        }
         // The tree-walk Inspector runs less than the tree-walker it debugs (#2560).
         (Children, TreeWalk) if debugged => not_yet(
             "the tree-walk Inspector runs one vCPU over the powerbox, or every vCPU over none, so \
@@ -532,30 +524,16 @@ pub fn exception(f: Feature, c: Config) -> Option<Cell> {
         (Signals, TreeWalk) if debugged => {
             not_yet("the tree-walk Inspector runs a stopped process on (#2560)")
         }
-        // The bytecode debug scheduler.
-        (Fork | Exec, Pump) if debugged => not_yet(
-            "the bytecode debug scheduler declines every process seam: fork, exec, spawn, wait \
-             and pipes (#2554)",
-        ),
-        (Signals, Pump) if debugged => not_yet(
-            "the bytecode debug scheduler runs a stopped process on: its pick never asks whether \
-             the process is stopped (#2615)",
-        ),
         // A durable run, frozen and thawed.
         (HostAnswered, _) if durable => not_yet(
             "a durable run declines a host-answered call with CapFault before its embedder sees \
              it: no caller in a durable run parks on a call (#2504)",
         ),
-        (Exec, TreeWalk | Pump) if durable => {
+        (Exec, _) if durable => {
             not_yet("a durable domain refuses exec_module with -EINVAL (#1696)")
         }
-        (Threads | Children | Fork, Pump) if durable => not_yet(
-            "the bytecode tier's durable entry declines a module with threads or §14 children, \
-             and the pump hands it to the tree-walker (#2533)",
-        ),
-        (GrowingWindow, Pump) if durable => not_yet(
-            "the bytecode tier's durable entry takes a flat window, so a thaw traps MemoryFault \
-             on a page the run mapped past its declared memory (#2628)",
+        (Fork, Pump) if durable => not_yet(
+            "durable fork on the bytecode pump is still tracked under #2533",
         ),
         // The pump's reactor, its entry called as frames.
         (Exec, Pump) if reactor => not_yet(

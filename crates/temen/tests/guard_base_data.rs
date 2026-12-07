@@ -3,7 +3,7 @@
 //! `STATE_UNWINDING`'s value; the tree-walker used to carry it into the scheduler, where a parked
 //! vCPU in that phase reads as a freeze in flight and every park is re-admitted as if for one.
 
-use temen_interp::{bytecode, Host, MemLayout, Value};
+use temen_interp::{Host, MemLayout, Value};
 use temen_jit::JitOutcome;
 
 /// A timed wait on a word nobody changes, which times out (`2`), in the root or in the thread it
@@ -51,7 +51,7 @@ fn on_every_engine(m: &temen_ir::Module) -> [i64; 3] {
         &mut Host::new(),
     ));
     let mut fuel = u64::MAX / 2;
-    let bytecode = bytecode::compile_and_run_with_host(m, 0, &[], &mut fuel, &mut Host::new())
+    let bytecode = temen_run::bytecode_cap_run(m, 0, &[], &mut fuel, &mut Host::new())
         .map(one)
         .expect("the bytecode engine runs it");
     let window = MemLayout::image(vec![0; 1 << 17]);

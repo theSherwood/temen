@@ -4,9 +4,7 @@
 //! offset within that block. A thread that copies the image into its own block and installs it in
 //! `vcpu.tls` sees every unit's initial values, never another thread's writes.
 
-use temen_interp::{
-    bytecode, run_with_host, run_with_host_fast, Host, Inspector, IrPc, Stop, Value, VarValue,
-};
+use temen_interp::{run_with_host, Host, Inspector, IrPc, Stop, Value, VarValue};
 use temen_ir::{
     link, LinkError, LinkUnit, Module, POWERBOX_STACK_ALIGN, TLS_END_SYM, TLS_IMAGE_SYM,
     TLS_ROOT_SYM,
@@ -110,8 +108,8 @@ fn each_thread_sees_every_units_initial_values_not_another_threads_writes() {
     );
     let mut fuel = u64::MAX;
     assert_eq!(
-        run_with_host_fast(&m, 0, &[], &mut fuel, &mut Host::new()),
-        want,
+        temen_run::bytecode_cap_run(&m, 0, &[], &mut fuel, &mut Host::new()),
+        Some(want),
         "bytecode engine"
     );
 }
@@ -323,23 +321,42 @@ fn the_debugger_shows_each_threads_own_copy() {
         "tree-walker: the root thread's copy"
     );
 
-    let mut dbg = bytecode::ScheduledDebugRun::new(&m, 0, &[]).expect("bytecode debug session");
-    dbg.set_breakpoints(vec![bp]);
-    let mut fuel = u64::MAX;
+    let mut dbg = temen_runtime::debug::RuntimeDebugSession::new(
+        temen_runtime::compile_bytecode(&m).expect("compile"),
+        0,
+        &[],
+        temen_runtime::RunConfig::default(),
+    )
+    .expect("bytecode debug session");
+    let rt_bp = temen_runtime::debug::IrPc {
+        func: bp.func,
+        block: bp.block as u32,
+        inst: bp.inst as u32,
+    };
+    dbg.add_breakpoint(rt_bp);
     assert!(matches!(
-        dbg.run_until_stop(&mut fuel),
-        bytecode::SchedStop::Break { pc, .. } if pc == bp
+        dbg.run_until_stop(),
+        temen_runtime::debug::DebugStop::Breakpoint(pc) if pc == rt_bp
     ));
+    let rt_val = |v: Option<temen_runtime::debug::VarValue>| match v {
+        Some(temen_runtime::debug::VarValue::Bytes(b)) => {
+            i64::from_le_bytes(b.try_into().expect("8 bytes"))
+        }
+        other => panic!("expected window bytes, got {other:?}"),
+    };
     assert_eq!(
-        val(dbg.read_var(0, "t_own", 8)),
+        rt_val(dbg.read_var(0, "t_own", 8)),
         7,
         "bytecode: the child's copy"
     );
-    let child = dbg.stopped_task();
-    let root = dbg.threads().into_iter().find(|&t| Some(t) != child);
-    assert!(dbg.select_task(root.expect("the root thread is live")));
+    let root = dbg
+        .threads()
+        .into_iter()
+        .find(|t| t.ctx == temen_kernel::ContextId(0))
+        .expect("the root thread is live");
+    assert!(dbg.select_thread(root.domain, root.ctx));
     assert_eq!(
-        val(dbg.read_var(0, "t_own", 8)),
+        rt_val(dbg.read_var(0, "t_own", 8)),
         99,
         "bytecode: the root thread's copy"
     );
