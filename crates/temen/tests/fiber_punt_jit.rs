@@ -20,8 +20,7 @@ use std::time::Duration;
 use temen_interp::put_results;
 
 use temen_interp::{
-    bytecode, run_with_host, Host, HostProcGrant, OffloadHostProc, OffloadOutcome, ProcHandler,
-    Value,
+    run_with_host, Host, HostProcGrant, OffloadHostProc, OffloadOutcome, ProcHandler, Value,
 };
 use temen_jit::JitOutcome;
 use temen_text::parse_module;
@@ -55,7 +54,7 @@ fn pin_three(m: &temen_ir::Module, mk_host: &dyn Fn() -> (Host, i32), want: i64,
     let (mut hb, hbh) = mk_host();
     let comps_b = hb.completions();
     let mut fuel = 2_000_000_000u64;
-    let r = bytecode::compile_and_run_with_host(m, 0, &[Value::I32(hbh)], &mut fuel, &mut hb)
+    let r = temen_run::bytecode_cap_run(m, 0, &[Value::I32(hbh)], &mut fuel, &mut hb)
         .expect("bytecode: in subset")
         .expect("bytecode: no trap");
     assert_eq!(r, vec![Value::I64(want)], "{label}: bytecode composite");

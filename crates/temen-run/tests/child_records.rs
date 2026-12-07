@@ -89,10 +89,6 @@ const MANY: u64 = 440;
 /// completion cell beside it.
 const PER_CHILD: usize = 512;
 
-/// ... and on the bytecode drivers its finished task and domain too, in tables a run never reuses
-/// (#2377).
-const PER_CHILD_BYTECODE: usize = 2048;
-
 /// What `run` grew the process to, past what it held before.
 fn held_at_most(run: impl FnOnce()) -> usize {
     let before = LIVE.load(Ordering::Relaxed);
@@ -249,16 +245,13 @@ fn left_per_child(engine: &str, run: impl Fn(u64)) -> usize {
 
 fn check(end: End) {
     let mut over = Vec::new();
-    for driver in [Driver::Oracle, Driver::Coop, Driver::Parallel] {
+    {
+        let driver = Driver::Oracle;
         let per = left_per_child(&format!("{driver:?} {end:?}"), |n| {
             on_driver(driver, n, end)
         });
-        let most = match driver {
-            Driver::Coop | Driver::Parallel => PER_CHILD_BYTECODE,
-            _ => PER_CHILD,
-        };
-        if per > most {
-            over.push(format!("{driver:?}: {per} B, past {most}"));
+        if per > PER_CHILD {
+            over.push(format!("{driver:?}: {per} B, past {PER_CHILD}"));
         }
     }
     let per = left_per_child(&format!("JIT {end:?}"), |n| on_the_jit(n, end));

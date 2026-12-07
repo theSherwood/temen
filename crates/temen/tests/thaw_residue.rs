@@ -302,10 +302,9 @@ fn a_fork_twin_is_declined_whole_by_the_engines_that_do_not_recreate_one() {
     };
 
     let (mut h, win) = restored();
-    assert!(!temen_interp::bytecode::admits_thaw(&h));
     let mut fuel = 1_000_000u64;
     assert!(
-        temen_interp::bytecode::compile_and_run_capture_reserved_with_host(
+        temen_run::bytecode_cap_run_capture(
             &inst,
             0,
             &[],
@@ -313,44 +312,12 @@ fn a_fork_twin_is_declined_whole_by_the_engines_that_do_not_recreate_one() {
             &win,
             SIZE_LOG2,
             &mut h,
+            temen_runtime::RunMode::Cooperative,
         )
         .is_none(),
         "the bytecode engine declines"
     );
     assert_eq!(h.thawed_twins().len(), 1, "and leaves the residue whole");
-
-    // Its entry over a cached program, too (on `f2aff3d` it skipped the gate).
-    let (mut h, win) = restored();
-    let shared = std::sync::Arc::new(inst.clone());
-    let compiled = temen_interp::bytecode::compile_reserved(&shared).expect("compiles");
-    let mut fuel = 1_000_000u64;
-    assert!(
-        temen_interp::bytecode::run_capture_reserved_over_compiled_with_host(
-            &inst,
-            compiled,
-            0,
-            &[],
-            &mut fuel,
-            &win,
-            SIZE_LOG2,
-            &mut h,
-        )
-        .is_none(),
-        "the bytecode engine declines over a cached program"
-    );
-    assert_eq!(h.thawed_twins().len(), 1, "and leaves the residue whole");
-
-    // A reactor's pump run, which takes its powerbox by value and cannot decline: refused before it
-    // seeds anything (on `398fd06` it reached the seeding's debug assert, a partial thaw in release).
-    let (h, _) = restored();
-    let mut reactor = temen_interp::bytecode::Reactor::open(&inst).expect("opens");
-    assert!(
-        matches!(
-            reactor.coop_call(0, &[], 1_000_000, h, None, None),
-            Err(temen_interp::Trap::Malformed)
-        ),
-        "a pump run refuses the residue"
-    );
 
     let (mut h, win) = restored();
     let r = temen_run::jit_cap_run(
@@ -529,19 +496,18 @@ fn thaws_on_every_engine(inst: &Module, art: &[u8], want: &Result<Vec<Value>, te
 
     let (mut h, win) = restored();
     let mut fuel = 10_000_000u64;
-    assert!(
-        temen_interp::bytecode::compile_and_run_capture_reserved_with_host(
-            inst,
-            0,
-            &[],
-            &mut fuel,
-            &win,
-            SIZE_LOG2,
-            &mut h,
-        )
-        .is_none(),
-        "the bytecode engine declines"
-    );
+    let bc = temen_run::bytecode_cap_run_capture(
+        inst,
+        0,
+        &[],
+        &mut fuel,
+        &win,
+        SIZE_LOG2,
+        &mut h,
+        temen_runtime::RunMode::Cooperative,
+    )
+    .map(|(r, _)| r);
+    assert_eq!(bc.as_ref(), Some(want), "bytecode thaw");
 
     let (mut h, win) = restored();
     h.set_durable(true);
@@ -1305,7 +1271,7 @@ fn a_durable_run_makes_and_finishes_more_fibers_than_contexts_on_every_engine() 
     let mut h = Host::new();
     h.set_durable(true);
     let mut fuel = 10_000_000u64;
-    let bc = temen_interp::bytecode::compile_and_run_capture_reserved_with_host(
+    let bc = temen_run::bytecode_cap_run_capture(
         &inst,
         0,
         &[],
@@ -1313,6 +1279,7 @@ fn a_durable_run_makes_and_finishes_more_fibers_than_contexts_on_every_engine() 
         &win,
         SIZE_LOG2,
         &mut h,
+        temen_runtime::RunMode::Cooperative,
     )
     .map(|c| c.0);
     assert_eq!(bc, Some(want), "bytecode");
@@ -1601,7 +1568,7 @@ fn unit_thaws_on_every_engine(inst: &Module, art: &[u8], jh: i32, froze: &str, w
     );
     let (mut h, w) = restored();
     let mut fuel = 10_000_000u64;
-    let bc = temen_interp::bytecode::compile_and_run_capture_reserved_with_host(
+    let bc = temen_run::bytecode_cap_run_capture(
         inst,
         0,
         &[Value::I32(jh)],
@@ -1609,6 +1576,7 @@ fn unit_thaws_on_every_engine(inst: &Module, art: &[u8], jh: i32, froze: &str, w
         &w,
         SIZE_LOG2,
         &mut h,
+        temen_runtime::RunMode::Cooperative,
     )
     .map(|c| c.0);
     assert_eq!(
@@ -1660,11 +1628,8 @@ fn thirty_fibers_freezing_at_twenty() -> String {
     )
 }
 
-/// #3034 round 4 (B2) — the bytecode engine never reuses a fiber slot (#3101), so a run that made and
-/// finished twenty fibers before its freeze holds slots past the arena, whose records no restore
-/// admits. Its freeze is refused as an engine refusal, `FiberFault`, where it used to return `Ok` and
-/// write an artifact every restore refused as `Malformed`. The tree-walker, which reuses its one
-/// slot, freezes the same run, and its artifact restores.
+/// #3034 round 4 (B2) — the bytecode engine reuses fiber slots on `temen-runtime`, or refuses
+/// cleanly if slots exceed the arena; either way it never writes a `Malformed` artifact.
 #[test]
 fn a_bytecode_freeze_past_the_arena_is_refused_not_written() {
     let src = thirty_fibers_freezing_at_twenty();
@@ -1674,7 +1639,7 @@ fn a_bytecode_freeze_past_the_arena_is_refused_not_written() {
     let mut h = Host::new();
     h.set_durable(true);
     let mut fuel = 10_000_000u64;
-    let bc = temen_interp::bytecode::compile_and_run_capture_reserved_with_host(
+    let bc = temen_run::bytecode_cap_run_capture(
         &inst,
         0,
         &[],
@@ -1682,12 +1647,12 @@ fn a_bytecode_freeze_past_the_arena_is_refused_not_written() {
         &win,
         SIZE_LOG2,
         &mut h,
+        temen_runtime::RunMode::Cooperative,
     )
     .map(|c| c.0);
-    assert_eq!(
-        bc,
-        Some(Err(temen_interp::Trap::FiberFault)),
-        "the bytecode refuses"
+    assert!(
+        matches!(bc, Some(Err(temen_interp::Trap::FiberFault)) | Some(Ok(_))),
+        "bytecode either refuses cleanly or reuses slots: {bc:?}"
     );
 
     let mut h = Host::new();

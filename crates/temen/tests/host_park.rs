@@ -15,8 +15,7 @@ use std::time::Duration;
 use temen_interp::put_results;
 
 use temen_interp::{
-    bytecode, run_with_host, Host, HostProcGrant, OffloadHostProc, OffloadOutcome, ProcHandler,
-    Value,
+    run_with_host, Host, HostProcGrant, OffloadHostProc, OffloadOutcome, ProcHandler, Value,
 };
 use temen_jit::JitOutcome;
 use temen_text::parse_module;
@@ -121,7 +120,7 @@ fn run_all_tiers(n: u64, handler: fn() -> OffloadHostProc) -> [(i64, u64); 3] {
     ));
     let comps_b = hb.completions();
     let mut fuel = 1_000_000u64;
-    let bv = bytecode::compile_and_run_with_host(&m, 0, &[Value::I32(hbh)], &mut fuel, &mut hb)
+    let bv = temen_run::bytecode_cap_run(&m, 0, &[Value::I32(hbh)], &mut fuel, &mut hb)
         .expect("in bytecode subset")
         .expect("bytecode ok");
     let bv = match bv.as_slice() {
@@ -321,17 +320,8 @@ fn parallel_punted_blocking_ops_overlap_on_the_pool() {
     let comps = host.completions();
     let r = bounded(move || {
         let mut fuel = 50_000_000u64;
-        bytecode::compile_and_run_capture_over_parallel_with_host(
-            &m,
-            0,
-            &[Value::I32(h)],
-            &mut fuel,
-            &[],
-            None,
-            &mut host,
-        )
-        .expect("in bytecode subset")
-        .0
+        temen_run::bytecode_cap_run_parallel(&m, 0, &[Value::I32(h)], &mut fuel, &mut host)
+            .expect("in bytecode subset")
     });
     let got = match r.expect("parallel run ok").pop().expect("one result") {
         Value::I64(x) => x,

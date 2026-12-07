@@ -172,10 +172,11 @@ fn tree_walk(m: &Module, n: i64) -> i64 {
 }
 
 fn bytecode(m: &Module, n: i64) -> i64 {
-    let mut fuel = u64::MAX;
-    match temen_interp::bytecode::compile_and_run(m, 0, &[Value::I64(n)], &mut fuel) {
-        Some(r) => one(r),
-        None => panic!("bytecode declined the module (out of subset)"),
+    let out = temen_runtime::run_module(m, 0, &[n], temen_runtime::RunConfig::default())
+        .expect("bytecode compiles");
+    match temen_runtime::exit_values(&out.exit) {
+        Some(&[x]) => x,
+        _ => panic!("bad bytecode exit {:?}", out.exit),
     }
 }
 

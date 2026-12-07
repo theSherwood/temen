@@ -39,15 +39,3 @@ temen-posix = { path = ".", features = ["legacy-host"] }
 [[test]]
 name = "fork_bind"
 required-features = ["legacy-host"]
-
-[[test]]
-name = "host_command"
-required-features = ["legacy-host"]
-
-[[test]]
-name = "leaf_tierup"
-required-features = ["legacy-host"]
-
-[[test]]
-name = "process_tree_footprint"
-required-features = ["legacy-host"]

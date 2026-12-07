@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use temen_interp::{bytecode, Region, Value};
+use temen_interp::Value;
 use temen_wasm_jit::{compile_module_reactor, ENV_CELL_BYTES};
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
 
@@ -140,24 +140,25 @@ fn reactor_run(m: &temen_ir::Module, arg: i64) -> i64 {
                         })
                         .collect()
                 };
-                // The SHARED window: a Region over the wasm memory at the guest window base, so the
-                // interpreter's stores land in the same bytes the emitted code reads.
-                let base = mem.data_mut(&mut caller).as_mut_ptr();
-                // SAFETY: single-threaded; the wasm memory (2 pages) outlives this call and does not
-                // grow, so `base + WIN_BASE` addresses `WIN_SIZE` valid bytes for the interpreter run.
-                let back =
-                    Arc::new(unsafe { Region::shared(base.add(WIN_BASE as usize), WIN_SIZE) });
+                let win_slice = mem.data(&caller)
+                    [WIN_BASE as usize..WIN_BASE as usize + WIN_SIZE as usize]
+                    .to_vec();
+                let mut host = temen_interp::Host::new();
                 let mut fuel = u64::MAX;
-                match bytecode::compile_and_run_capture_over(
+                let (res, cap) = temen_interp::run_capture_reserved_with_host(
                     &mod_cb,
                     func as u32,
                     &args,
                     &mut fuel,
-                    &[],
-                    back,
-                ) {
-                    Some((Ok(vals), _)) => {
+                    &win_slice,
+                    WIN_SIZE.trailing_zeros() as u8,
+                    &mut host,
+                );
+                match res {
+                    Ok(vals) => {
                         let data = mem.data_mut(&mut caller);
+                        let n = cap.len().min(WIN_SIZE as usize);
+                        data[WIN_BASE as usize..WIN_BASE as usize + n].copy_from_slice(&cap[..n]);
                         // Mirrors the browser servicer's `write_slot_value` + running `slot_offs`
                         // (result slots overlay arg slots; a `v128` result takes two, #749).
                         let mut off = args_ptr as usize;
@@ -182,13 +183,12 @@ fn reactor_run(m: &temen_ir::Module, arg: i64) -> i64 {
                         }
                         Ok(())
                     }
-                    Some((Err(_), _)) => {
+                    Err(_) => {
                         *caller.data_mut() = 99;
                         Err(wasmi::Error::from(
                             wasmi::core::TrapCode::UnreachableCodeReached,
                         ))
                     }
-                    None => panic!("cross-tier callee unsupported by the engine"),
                 }
             },
         )

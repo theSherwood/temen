@@ -12,8 +12,14 @@
 //! (The emitted↔interpreter cross-tier bridge is proven by `cross_tier.rs`; the full end-to-end with a
 //! real `display` cap on the f64 Mandelbrot guest is proven by the browser JIT-reactor test.)
 
-use temen_interp::put_results;
-use temen_interp::{bytecode, Host, HostProcGrant, ProcHandler, Value};
+use std::sync::Arc;
+use temen_kernel::{CapOutcome, ContextId, DomainId, GuestMem};
+use temen_runtime::{
+    compile_bytecode,
+    driver::DomainSession,
+    powerbox::{GrantKind, InitialGrant},
+    CapHandler, RunConfig,
+};
 use temen_wasm_jit::{compile_module_reactor, outline_cap_calls};
 
 // The entry (`f0`) is otherwise-emittable integer compute, but makes one inline `call.cap` to a
@@ -39,22 +45,44 @@ fn parse(src: &str) -> temen_ir::Module {
     m
 }
 
+struct AddCap;
+impl CapHandler for AddCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        op: u32,
+        args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        assert_eq!(op, 0, "the guest calls op 0");
+        CapOutcome::Ready(vec![args[0] + args[1]])
+    }
+}
+
 /// Run `f0` on the bytecode interpreter with a host-fn capability that adds its two args, passing the
 /// granted handle as the arg. Services the module's `call.cap` (inline before outlining, in the wrapper
 /// after) identically either way.
-fn run(m: &temen_ir::Module) -> Vec<Value> {
-    let mut host = Host::new();
-    let handle = host.grant_host_proc(HostProcGrant::new(
-        ProcHandler::Sync(Box::new(|op, args, out, _mem, _| {
-            assert_eq!(op, 0, "the guest calls op 0");
-            put_results(out, &[args[0] + args[1]])
-        })),
-        temen_interp::CapState::Stateless,
-    ));
-    let mut r = bytecode::Reactor::open(m).expect("open reactor");
-    let mut fuel = u64::MAX;
-    r.call(0, &[Value::I32(handle)], &mut fuel, &mut host)
+fn run(m: &temen_ir::Module) -> Vec<i64> {
+    let cfg = RunConfig {
+        caps: Arc::new(AddCap),
+        initial_grants: vec![InitialGrant {
+            name: "add".into(),
+            kind: GrantKind::Host {
+                type_id: 13,
+                inner_handle: 0,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let mut r = DomainSession::new(compile_bytecode(m).expect("compile"), cfg).expect("open");
+    let handle = temen_ir::handles::pack(0, 1);
+    let out = r.call_func(0, &[handle as i64]);
+    temen_runtime::exit_values(&out.exit)
         .expect("run f0")
+        .to_vec()
 }
 
 #[test]
@@ -68,7 +96,7 @@ fn outlining_flips_emittability_and_preserves_semantics() {
         "an inline call.cap in the entry blocks emit",
     );
     let before = run(&m);
-    assert_eq!(before, vec![Value::I64(35)], "10 + 20 (host_proc) + 5");
+    assert_eq!(before, vec![35], "10 + 20 (host_proc) + 5");
 
     // Outline the call.cap into a wrapper function.
     outline_cap_calls(&mut m);

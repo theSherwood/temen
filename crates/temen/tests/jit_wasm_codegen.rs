@@ -17,10 +17,13 @@
 //! that silently fell back to the interpreter fails the test.
 
 use std::sync::Arc;
-use temen_interp::bytecode::{CoopEvent, CoopRun, ProgramEmit, TierUpConfig};
-use temen_interp::{Host, Region, Trap, Value};
+use temen_interp::{Region, Value};
 use temen_ir::{Module, ValType, DEFAULT_RESERVED_LOG2};
-use temen_run::grant_jit;
+use temen_kernel::{ContextExit, Trap};
+use temen_runtime::driver::{CoopPump, PumpStep};
+use temen_runtime::jit::JitGrantConfig;
+use temen_runtime::tierup::{ProgramEmit, TierUpConfig};
+use temen_runtime::{compile_bytecode, GrantKind, InitialGrant, RunConfig};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
@@ -36,17 +39,16 @@ const BLOB_OFF: u64 = 0x4000;
 
 // ---- the wasm-JIT emitter the browser tier installs (here: non-shared memory for native wasmi) ----
 
-/// A [`temen_interp::JitWasmEmitter`]: emit the wasm that runs a validated closed unit's entry as
+/// A [`temen_runtime::JitWasmEmitter`]: emit the wasm that runs a validated closed unit's entry as
 /// `f0(win, env, args…)`, or `None` if it is outside the emitter subset (then `invoke` falls back to
-/// the interpreter). A bare `fn`, so the `temen-wasm-jit` dependency stays out of the core.
-fn emit_unit(blob: &[u8]) -> Option<Vec<u8>> {
-    let m = temen_encode::decode_module(blob).ok()?;
-    match temen_wasm_jit::compile_jit(&m, temen_wasm_jit::Shape::Batch { entry: 0 }, false) {
+/// the interpreter).
+fn emit_unit(m: &Module) -> Option<Arc<[u8]>> {
+    match temen_wasm_jit::compile_jit(m, temen_wasm_jit::Shape::Batch { entry: 0 }, false) {
         Ok(temen_wasm_jit::Artifact {
             wasm,
             drive: temen_wasm_jit::DriveMode::WasmDriven { .. },
             ..
-        }) => Some(wasm),
+        }) => Some(Arc::from(wasm)),
         // Interp-driven (or unsupported) ⇒ there is nothing to run as `f0`; fail closed to the interp.
         _ => None,
     }
@@ -247,15 +249,25 @@ fn run_guest(unit_src: &str, mode: Mode) -> Result<Vec<Value>, Trap> {
         parse_module(&guest_src).unwrap_or_else(|e| panic!("guest parse: {e}\n{guest_src}"));
     verify_module(&guest_m).expect("verify guest");
 
-    let mut host = Host::new();
-    let jit = grant_jit(&mut host, &guest_m, 4); // 2^4 = 16-slot table; mem_log2 from `memory 16`
-    if mode == Mode::Wasm {
-        host.set_jit_wasm_emitter(emit_unit);
-    }
-
     // Stage the blob at `BLOB_OFF` in the window so the guest's `compile (ptr, len)` reads it there.
     let mut init_mem = vec![0u8; BLOB_OFF as usize];
     init_mem.extend_from_slice(&blob);
+
+    let mut cfg = RunConfig {
+        external_region: Some(window()),
+        external_region_seed: true,
+        init_mem: Some(init_mem),
+        reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+        jit_wasm_emitter: (mode == Mode::Wasm).then(|| Arc::new(emit_unit) as _),
+        initial_grants: vec![InitialGrant {
+            name: "jit".into(),
+            kind: GrantKind::Jit(JitGrantConfig::new(4)),
+        }],
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = 50_000_000;
+
+    let jit = temen_ir::handles::pack(0, 1);
 
     // A root emit with no function eligible: no tier-ups, but the run's units may surface to the
     // emitted tier.
@@ -264,33 +276,39 @@ fn run_guest(unit_src: &str, mode: Mode) -> Result<Vec<Value>, Trap> {
         leaf: None,
         modules: None,
     };
-    let mut run = CoopRun::new_over(
-        &guest_m,
+    let mut run = CoopPump::new_with_tierup(
+        compile_bytecode(&guest_m).expect("in bytecode subset"),
         0,
-        &[Value::I32(jit)],
-        50_000_000,
-        host,
-        Some(tierup),
-        &init_mem,
-        DEFAULT_RESERVED_LOG2,
-        window(),
+        &[i64::from(jit)],
+        cfg,
+        tierup,
     )
-    .expect("in bytecode subset")
     .expect("root");
 
+    let ret_ty = entry.results[0];
     let mut emitted_ran = false;
     loop {
-        match run.run() {
-            CoopEvent::Done(vals) => {
-                assert_eq!(
-                    emitted_ran,
-                    mode == Mode::Wasm,
-                    "a codegen run executes emitted wasm, and only a codegen run does"
-                );
-                return Ok(vals);
-            }
-            CoopEvent::Trapped(t) => return Err(t),
-            CoopEvent::JitInvoke {
+        match run.pump() {
+            PumpStep::Done(out) => match out.exit {
+                ContextExit::Returned(vals) => {
+                    assert_eq!(
+                        emitted_ran,
+                        mode == Mode::Wasm,
+                        "a codegen run executes emitted wasm, and only a codegen run does"
+                    );
+                    let decoded = vals
+                        .into_iter()
+                        .map(|raw| match ret_ty {
+                            ValType::I32 => Value::I32(raw as i32),
+                            _ => Value::I64(raw),
+                        })
+                        .collect();
+                    return Ok(decoded);
+                }
+                ContextExit::Trapped(t) => return Err(t),
+                ContextExit::Exited(c) => return Err(Trap::Exit(c)),
+            },
+            PumpStep::JitInvoke {
                 wasm, argv, mapped, ..
             } => {
                 // #717 host sync: a fully-mapped guest window reports its declared size as the
@@ -333,7 +351,7 @@ fn invoke_shape(params: &[ValType]) -> (String, String, String) {
     (setup, ops.join(", "), sig.join(", "))
 }
 
-// ---- the Host-level mechanism check (no vCPU) ----------------------------------------------------
+// ---- the emitter mechanism check (no vCPU) -------------------------------------------------------
 
 /// The interpreter oracle for a unit run directly over `argv` slots.
 fn oracle_unit(unit: &Module, argv: &[i64]) -> Result<Vec<i64>, Trap> {
@@ -347,19 +365,21 @@ fn oracle_unit(unit: &Module, argv: &[i64]) -> Result<Vec<i64>, Trap> {
         })
         .collect();
     let mut fuel = u64::MAX;
-    temen_interp::run(unit, 0, &args, &mut fuel).map(|vals| {
-        vals.iter()
-            .map(|v| match v {
-                Value::I32(x) => *x as i64,
-                Value::I64(x) => *x,
-                _ => panic!("non-integer unit result"),
-            })
-            .collect()
-    })
+    temen_interp::run(unit, 0, &args, &mut fuel)
+        .map(|vals| {
+            vals.iter()
+                .map(|v| match v {
+                    Value::I32(x) => *x as i64,
+                    Value::I64(x) => *x,
+                    _ => panic!("non-integer unit result"),
+                })
+                .collect()
+        })
+        .map_err(|t| Trap::from_code(t.code()).unwrap_or(Trap::Malformed))
 }
 
-/// `Host::jit_compile` + the emitter hook stash wasm that runs identically to the interpreter — the
-/// mechanism in isolation, over the same compile gate a runtime guest reaches.
+/// The wasm emitter produces wasm that runs identically to the interpreter — the mechanism in
+/// isolation over the same compile gate a runtime guest reaches.
 #[test]
 fn compile_stashes_wasm_matching_the_interpreter() {
     for (name, src, argv) in [
@@ -368,18 +388,8 @@ fn compile_stashes_wasm_matching_the_interpreter() {
     ] {
         let unit_m = parse_module(src).unwrap();
         verify_module(&unit_m).expect("verify unit");
-        let blob = temen_encode::encode_module(&unit_m);
-
-        let mut host = Host::new();
-        let jit = grant_jit(&mut host, &unit_m, 4); // the unit *is* the parent here (memory-match)
-        host.set_jit_wasm_emitter(emit_unit);
-        let c = host
-            .jit_compile(jit, &blob)
-            .expect("no trap")
-            .expect("compile ok");
-        let wasm = host
-            .jit_unit_wasm_or_emit(c.domain, c.unit)
-            .unwrap_or_else(|| panic!("{name}: emitter hook produced no wasm"));
+        let wasm =
+            emit_unit(&unit_m).unwrap_or_else(|| panic!("{name}: emitter hook produced no wasm"));
 
         let want = oracle_unit(&unit_m, &argv);
         let got = run_unit_on_wasm(&unit_m, &wasm, &argv);

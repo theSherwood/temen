@@ -59,6 +59,7 @@ fn apply_exec_commit(
     }
     // Old image's signal-handler frames are gone with it; mask itself survives exec (POSIX).
     p.handler_mask_stack.clear();
+    p.rt_term_read_authorized = false;
     let tokens = p
         .fds
         .iter()
@@ -118,6 +119,9 @@ impl LifecycleHooks for PosixHooks {
             let handler = st.sig_handler.get(&s).copied().unwrap_or(SIG_DFL);
             if handler > SIG_IGN {
                 st.note_delivery_flags(s);
+                if !st.restart_ok {
+                    st.rt_term_read_authorized = false;
+                }
                 let saved = st.sig_mask;
                 st.handler_mask_stack.push(saved);
                 let sa = st.sig_action_mask.get(&s).copied().unwrap_or(0);
@@ -469,6 +473,7 @@ impl CapHandler for PosixCapHandler {
                                             source,
                                             args_blob: Some(args_blob),
                                             keep_handles: Some(keeps),
+                                            named_grants: None,
                                             on_commit: Box::new(move |remap| {
                                                 apply_exec_commit(
                                                     &proc_for_commit,
@@ -506,6 +511,7 @@ impl CapHandler for PosixCapHandler {
                     self.handle_rt_terminal_read(&mut st, args, mem_dyn)
                 }
                 OP_WAITPID | OP_WAIT | OP_WAIT4 => {
+                    st.p.rt_term_read_authorized = false;
                     let (pid_filter, opts, res) = match op {
                         OP_WAIT => (
                             -1i64,
@@ -540,10 +546,13 @@ impl CapHandler for PosixCapHandler {
                         Err(t) => CapResult::Kernel(CapOutcome::Trap(t)),
                     }
                 }
-                _ => match st.dispatch_common(op, args, mem_dyn) {
-                    Ok(v) => CapResult::Kernel(CapOutcome::Ready(vec![v])),
-                    Err(t) => CapResult::Kernel(CapOutcome::Trap(t)),
-                },
+                _ => {
+                    st.p.rt_term_read_authorized = false;
+                    match st.dispatch_common(op, args, mem_dyn) {
+                        Ok(v) => CapResult::Kernel(CapOutcome::Ready(vec![v])),
+                        Err(t) => CapResult::Kernel(CapOutcome::Trap(t)),
+                    }
+                }
             };
 
             let wakes = std::mem::take(&mut st.wake_after);
@@ -584,7 +593,9 @@ impl CapHandler for PosixCapHandler {
                 return empty && term.input_writers.load(Ordering::SeqCst) > 0;
             }
         }
-        false
+        // Foreign waitable (e.g. `StdPowerbox::stdin_waitable` or `DeclaredCapHub`): do not
+        // veto `CapRouter::still_waiting`.
+        true
     }
 
     fn on_exec_commit(&self, remap_pairs: &[(i32, i32)]) {
@@ -628,11 +639,14 @@ impl PosixCapHandler {
         mem: Option<&mut dyn PosixMem>,
     ) -> CapResult {
         let Some(mem) = mem else {
+            st.p.rt_term_read_authorized = false;
             return CapResult::Kernel(CapOutcome::Trap(KernelTrap::MemoryFault));
         };
         let buf = *args.get(1).unwrap_or(&0) as u64;
         let len = (*args.get(2).unwrap_or(&0)).max(0) as usize;
-        st.tty_background_check(SIGTTIN);
+        if !st.p.rt_term_read_authorized {
+            st.tty_background_check(SIGTTIN);
+        }
         let term = st.w.terminal.as_ref().expect("checked rt_mode");
         let waitable = term.rt_waitable;
         if st.p.stopped_sig.is_some() {
@@ -655,6 +669,7 @@ impl PosixCapHandler {
                 }
             }
             drop(backing);
+            st.p.rt_term_read_authorized = false;
             if mem.write_bytes(buf, &chunk).is_none() {
                 return CapResult::Kernel(CapOutcome::Trap(KernelTrap::MemoryFault));
             }
@@ -664,8 +679,10 @@ impl PosixCapHandler {
         if term.input_writers.load(Ordering::SeqCst) == 0 {
             // One-shot `^D` EOF (#1926): restore writer count so subsequent prompt reads block.
             term.input_writers.store(1, Ordering::SeqCst);
+            st.p.rt_term_read_authorized = false;
             return CapResult::Kernel(CapOutcome::Ready(vec![0]));
         }
+        st.p.rt_term_read_authorized = true;
         CapResult::Kernel(CapOutcome::Park {
             key: WaitKey::Object(waitable),
             deadline: None,
@@ -817,6 +834,7 @@ impl PosixCapHandler {
                 source,
                 args_blob: Some(args_blob),
                 keep_handles: Some(keeps),
+                named_grants: None,
                 on_commit: Box::new(move |remap| {
                     if let Some(child_proc) = minted_for_commit
                         .lock()
@@ -931,6 +949,31 @@ impl Posix {
                 vtable,
             },
         });
+        // Grant every registered `Command::IrModule` so guest-side `execve` (`__px_exec_resolve` +
+        // `__vm_exec_module`, `demos/posix_libc/exec.c`) gets real `temen-runtime` `Module`
+        // handles that survive `fork` and `exec_module` (#801).
+        {
+            let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+            let mut idx = 0usize;
+            for (_, cmd) in &mut w.commands {
+                if let Command::IrModule {
+                    module,
+                    host_handle,
+                    ..
+                } = cmd
+                {
+                    if let Ok(eng) = temen_runtime::compile_bytecode(module) {
+                        let slot = cfg.initial_grants.len() as u32;
+                        cfg.initial_grants.push(InitialGrant {
+                            name: format!("__px_exec_mod_{idx}"),
+                            kind: GrantKind::Module(eng),
+                        });
+                        *host_handle = Some(temen_ir::handles::pack(slot, 1));
+                        idx += 1;
+                    }
+                }
+            }
+        }
         let root = Arc::clone(&self.root);
         let prev_cb = cfg.on_domain_created.take();
         cfg.on_domain_created = Some(Arc::new(move |dom_id, ctl| {

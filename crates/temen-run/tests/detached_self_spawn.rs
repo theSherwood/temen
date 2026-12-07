@@ -14,7 +14,7 @@
 //! reference.
 
 use std::sync::Arc;
-use temen_interp::{bytecode, run_with_host, Host, Value};
+use temen_interp::{run_with_host, Host, Value};
 
 /// The card's source, verbatim.
 const DEMO: &str = r#"memory 17
@@ -110,7 +110,7 @@ fn self_spawned_detached_child_over_a_premapped_region_on_every_engine() {
 
     let mut h = powerbox(&m);
     let mut fuel = 50_000_000u64;
-    let bc = bytecode::compile_and_run_with_host(&m, 0, &[], &mut fuel, &mut h)
+    let bc = temen_run::bytecode_cap_run(&m, 0, &[], &mut fuel, &mut h)
         .expect("bytecode compiles")
         .expect("bytecode runs");
     assert_eq!(bc, vec![Value::I64(EXPECT)], "bytecode executor");

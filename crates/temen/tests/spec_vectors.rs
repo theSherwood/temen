@@ -11,7 +11,7 @@
 //! NaN policy (§3b): NaN bit patterns are host-defined in default mode, so a NaN
 //! expectation asserts "is a NaN" only; everything else compares bit-exact.
 
-use temen_interp::{bytecode, run, Trap, Value};
+use temen_interp::{run, Trap, Value};
 use temen_jit::{compile, CompiledModule, JitOutcome, TrapKind};
 use temen_spec::{all_rows, module_for, vectors_for, OpRow, Shape, SpecTrap, SpecVal};
 
@@ -112,20 +112,22 @@ fn check_vector(row: &OpRow, m: &temen_ir::Module, cm: &mut CompiledModule, vect
     };
     assert!(ok, "{}", ctx("interp", &interp));
 
-    // Bytecode interpreter. The scalar core must be supported (`None` = unsupported
-    // module shape, which for these single-op modules would itself be a finding).
-    let mut fuel = 10_000u64;
-    let bc = bytecode::compile_and_run(m, 0, &args, &mut fuel)
-        .unwrap_or_else(|| panic!("{}", ctx("bytecode", &"unsupported module")));
-    let ok = match (&expected, &bc) {
-        (Ok(e), Ok(vs)) => vs.len() == 1 && value_matches(*e, &vs[0]),
-        (Err(t), Err(tr)) => *tr == interp_trap(*t),
+    // Bytecode interpreter. The scalar core must be supported.
+    let slots: Vec<i64> = params.iter().copied().map(to_slot).collect();
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = 10_000;
+    let bc = temen_runtime::run_module(m, 0, &slots, cfg)
+        .unwrap_or_else(|e| panic!("{}", ctx("bytecode", &e)));
+    let ok = match (&expected, &bc.exit) {
+        (Ok(e), temen_kernel::ContextExit::Returned(rs)) => {
+            rs.len() == 1 && slot_matches(*e, rs[0])
+        }
+        (Err(t), temen_kernel::ContextExit::Trapped(tr)) => tr.code() == interp_trap(*t).code(),
         _ => false,
     };
-    assert!(ok, "{}", ctx("bytecode", &bc));
+    assert!(ok, "{}", ctx("bytecode", &bc.exit));
 
     // Cranelift JIT.
-    let slots: Vec<i64> = params.iter().copied().map(to_slot).collect();
     let (out, _mem) = cm
         .run(&slots, None, None)
         .unwrap_or_else(|e| panic!("{}", ctx("jit", &e)));

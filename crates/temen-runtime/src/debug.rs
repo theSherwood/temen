@@ -2384,6 +2384,25 @@ impl RuntimeDebugSession {
                 DebugStop::Step
             }
 
+            Step::FiberReturn { val } => {
+                if let Some(active) = task.fiber_stack.pop() {
+                    task.world
+                        .fibers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&active.ctx);
+                    task.world.domain.finish_fiber(active.handle);
+                    task.ctx = active.resumer_ctx;
+                    task.kind = active.resumer_kind;
+                    task.exec = active.resumer_exec;
+                    task.exec.deliver_fiber_resume(FIBER_RETURNED, val);
+                    self.runnable.push_back(task);
+                    self.maybe_checkpoint();
+                    return DebugStop::Step;
+                }
+                self.handle_task_finished(task, ContextExit::Returned(vec![val]), root_id)
+            }
+
             Step::Finished(exit) => {
                 if let Some(active) = task.fiber_stack.pop() {
                     if exit.is_domain_terminal() {
@@ -2981,6 +3000,13 @@ impl RuntimeDebugSession {
                         return DebugStop::Step;
                     }
                 }
+                if type_id == temen_ir::cap_id::INSTANTIATOR && task.exec.in_invoke_barrier() {
+                    return self.handle_task_finished(
+                        task,
+                        ContextExit::Trapped(Trap::CapFault),
+                        root_id,
+                    );
+                }
                 let cap_res = match dispatch_cap_call(
                     &task.world,
                     carrier_id,
@@ -2995,7 +3021,10 @@ impl RuntimeDebugSession {
                     &mut task.tls,
                     false,
                 ) {
-                    DispatchOutcome::InvokeJitUnit { unit, .. } => {
+                    DispatchOutcome::InvokeJitUnit {
+                        unit,
+                        invoke_barrier,
+                    } => {
                         let Some(unit_code) = unit.code.as_bytecode().cloned() else {
                             return self.handle_task_finished(
                                 task,
@@ -3008,6 +3037,7 @@ impl RuntimeDebugSession {
                             unit.unit_id,
                             &args[1..nargs as usize],
                             DEFAULT_MAX_CALL_DEPTH,
+                            invoke_barrier,
                         ) {
                             return self.handle_task_finished(
                                 task,

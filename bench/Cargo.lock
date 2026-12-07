@@ -1426,6 +1426,7 @@ dependencies = [
  "temen-opt",
  "temen-peval",
  "temen-run",
+ "temen-runtime",
  "temen-text",
  "temen-verify",
  "temen-wasm",

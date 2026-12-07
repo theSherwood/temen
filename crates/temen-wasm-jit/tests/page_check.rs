@@ -20,8 +20,15 @@
 //! trap-parity divergence, never an escape (INVARIANTS #2) — same argument as the #717 live bound.
 
 use std::sync::Arc;
-use temen_interp::bytecode::{CoopEvent, CoopRun, ProgramEmit, TierUpConfig};
-use temen_interp::{bytecode, host_page_size, Host, Region, Trap, Value};
+use temen_kernel::{ContextExit, Trap};
+use temen_mem::{host_page_size, Region};
+use temen_runtime::{
+    compile_bytecode,
+    driver::{CoopPump, DomainSession, PumpStep},
+    powerbox::{GrantKind, InitialGrant},
+    tierup::{build_pagestate_table, ProgramEmit, TierUpConfig},
+    RunConfig,
+};
 use temen_wasm_jit::{
     compile_module_tierup, compile_module_tierup_b2_paged, compile_module_tierup_paged, BounceHost,
     ENV_FAULT_OFF, TRAP_MEMORY_FAULT, TRAP_OUT_OF_FUEL,
@@ -391,14 +398,8 @@ fn run_guest(guest_src: &str, off: u64, len: u64, probe: i64, mode: Mode) -> (Ou
     let m = build(guest_src);
     let win_size = 1usize << WIN_LOG2;
     let (back, base, layout) = shared_window(win_size);
-    let mut host = Host::new();
-    let asl = host.grant_memory();
-    let args = [
-        Value::I32(asl),
-        Value::I64(off as i64),
-        Value::I64(len as i64),
-        Value::I64(probe),
-    ];
+    let asl = temen_ir::handles::pack(0, 1);
+    let args = [asl as i64, off as i64, len as i64, probe];
     let (wasm, tierup) = if mode != Mode::Interp {
         let page_log2 = host_page_size().trailing_zeros() as u8;
         let (wasm, eligible) = compile_module_tierup_paged(&m, false, page_log2).expect("emit");
@@ -407,13 +408,32 @@ fn run_guest(guest_src: &str, off: u64, len: u64, probe: i64, mode: Mode) -> (Ou
             vec![false, true],
             "paged mode: the page-op entry stays interpreted, the pure leaf emits"
         );
-        (wasm, Some(paged_tierup(eligible)))
+        (wasm, paged_tierup(eligible))
     } else {
-        (Vec::new(), None)
+        (Vec::new(), TierUpConfig::default())
     };
-    let mut run = CoopRun::new_over(&m, 0, &args, FUEL, host, tierup, &[], WIN_LOG2, back)
-        .expect("supported")
-        .expect("entry in range");
+    let mut cfg = RunConfig {
+        external_region: Some(back),
+        external_region_seed: true,
+        reserved_size_log2: Some(WIN_LOG2),
+        initial_grants: vec![InitialGrant {
+            name: "memory".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = FUEL;
+    let mut run = CoopPump::new_with_tierup(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &args,
+        cfg,
+        tierup,
+    )
+    .expect("entry in range");
     let out = pump(&mut run, &wasm, base, win_size, mode);
     drop(run);
     // SAFETY: the run (and its `Mem` aliasing the region) is dropped; free the window buffer.
@@ -424,7 +444,7 @@ fn run_guest(guest_src: &str, off: u64, len: u64, probe: i64, mode: Mode) -> (Ou
 /// Pump `run` to its end, servicing each tier-up on `wasm` over the live window at `base` with the
 /// page-check driver contract `mode` names. Returns the outcome and how many tier-ups ran.
 fn pump(
-    run: &mut CoopRun,
+    run: &mut CoopPump,
     wasm: &[u8],
     base: *mut u8,
     win_size: usize,
@@ -432,22 +452,16 @@ fn pump(
 ) -> (Outcome, u32) {
     let mut tierups = 0u32;
     let out = loop {
-        match run.run() {
-            CoopEvent::Done(vals) => {
-                break Outcome::Vals(
-                    vals.iter()
-                        .map(|v| match v {
-                            Value::I64(x) => *x,
-                            Value::I32(x) => *x as i64,
-                            _ => panic!("non-integer result"),
-                        })
-                        .collect(),
-                )
-            }
-            CoopEvent::Trapped(Trap::MemoryFault) => break Outcome::Trap(TrapKind::MemoryFault),
-            CoopEvent::Trapped(Trap::OutOfFuel) => break Outcome::Trap(TrapKind::OutOfFuel),
-            CoopEvent::Trapped(_) => break Outcome::Trap(TrapKind::Other),
-            CoopEvent::TierUp {
+        match run.pump() {
+            PumpStep::Done(o) => match o.exit {
+                ContextExit::Returned(vals) => break Outcome::Vals(vals),
+                ContextExit::Trapped(Trap::MemoryFault) => {
+                    break Outcome::Trap(TrapKind::MemoryFault)
+                }
+                ContextExit::Trapped(Trap::OutOfFuel) => break Outcome::Trap(TrapKind::OutOfFuel),
+                _ => break Outcome::Trap(TrapKind::Other),
+            },
+            PumpStep::TierUp {
                 func, argv, mapped, ..
             } => {
                 tierups += 1;
@@ -455,14 +469,13 @@ fn pump(
                 // #750: a page-checked run surfaces the RESERVED mask-domain size, never a decline
                 // — the driver then narrows the global to its table coverage below.
                 assert_eq!(mapped, info.2, "paged runs surface reserved");
-                let (_, backed) = run.pending_win().expect("a flat window");
+                let backed = run.active_region().expect("a flat window").len();
                 let (table, cover) = match mode {
-                    Mode::PagedSynced => bytecode::build_pagestate_table(&info, backed),
+                    Mode::PagedSynced => build_pagestate_table(&info, backed),
                     // The broken driver: region defaults only, the guest's remaps ignored.
-                    Mode::PagedUnsynced => bytecode::build_pagestate_table(
-                        &(info.0, info.1, info.2, Vec::new()),
-                        backed,
-                    ),
+                    Mode::PagedUnsynced => {
+                        build_pagestate_table(&(info.0, info.1, info.2, Vec::new()), backed)
+                    }
                     Mode::Interp => unreachable!("an interpreted run never tiers up"),
                 };
                 match run_emitted(wasm, func, &argv, base, win_size, &table, cover) {
@@ -472,11 +485,11 @@ fn pump(
                 }
             }
             // One task over one window, serviced only for tier-up.
-            CoopEvent::Paused
-            | CoopEvent::Idle { .. }
-            | CoopEvent::CapPark { .. }
-            | CoopEvent::Resume { .. }
-            | CoopEvent::JitInvoke { .. } => panic!("unexpected event on a one-task run"),
+            PumpStep::Paused
+            | PumpStep::Idle { .. }
+            | PumpStep::CapPark { .. }
+            | PumpStep::Resume { .. }
+            | PumpStep::JitInvoke { .. } => panic!("unexpected event on a one-task run"),
         }
     };
     (out, tierups)
@@ -921,30 +934,42 @@ fn reactor_frame(probe: i64, paged: bool) -> (Outcome, u32) {
     let (back, base, layout) = shared_window(win_size);
     let page = host_page_size();
     let (off, len) = ((1u64 << WIN_LOG2) - page, page);
-    let mut reactor = bytecode::Reactor::open_over(&m, back).expect("supported");
-    let mut host = Host::new();
-    let asl = host.grant_memory();
-    let start = [
-        Value::I32(asl),
-        Value::I64(off as i64),
-        Value::I64(len as i64),
-    ];
-    reactor
-        .call(0, &start, &mut FUEL.clone(), &mut host)
-        .expect("_start");
+    let mut cfg = RunConfig {
+        external_region: Some(back),
+        external_region_seed: true,
+        reserved_size_log2: Some(WIN_LOG2),
+        initial_grants: vec![InitialGrant {
+            name: "memory".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = FUEL;
+    let mut reactor =
+        DomainSession::new(compile_bytecode(&m).expect("compile"), cfg).expect("supported");
+    let asl = temen_ir::handles::pack(0, 1);
+    let start = [asl as i64, off as i64, len as i64];
+    let start_out = reactor.call_func(0, &start);
+    assert!(
+        matches!(start_out.exit, ContextExit::Returned(_)),
+        "_start: {:?}",
+        start_out.exit
+    );
     let (wasm, tierup) = if paged {
         let (wasm, eligible) =
             compile_module_tierup_paged(&m, false, page.trailing_zeros() as u8).expect("emit");
         assert!(eligible[2], "the load leaf must be paged-eligible");
-        (wasm, Some(paged_tierup(eligible)))
+        (wasm, paged_tierup(eligible))
     } else {
-        (Vec::new(), None)
+        (Vec::new(), TierUpConfig::default())
     };
     let mut run = reactor
-        .coop_call(1, &[Value::I64(probe)], FUEL, host, tierup, None)
+        .begin_pump(1, &[probe], tierup)
         .expect("the frame starts");
     let out = pump(&mut run, &wasm, base, win_size, Mode::PagedSynced);
-    reactor.end_coop_call(&mut run);
     drop((run, reactor));
     // SAFETY: the run and the reactor (and the `Mem` aliasing the region) are dropped; free the
     // window buffer.
@@ -1048,23 +1073,29 @@ fn paged_faults_report_the_oracles_address() {
 }
 
 /// The oracle's faulting address for `guest(as, off, len, probe)`: the interpreter run as a coop
-/// session, whose end records it (`last_capture_fault_addr`), as an embedder reads it.
+/// session, whose `RunOutput::fault_addr` records it.
 fn oracle_fault(guest_src: &str, off: u64, len: u64, probe: i64) -> Option<u64> {
     let m = build(guest_src);
-    let mut host = Host::new();
-    let asl = host.grant_memory();
-    let args = [
-        Value::I32(asl),
-        Value::I64(off as i64),
-        Value::I64(len as i64),
-        Value::I64(probe),
-    ];
-    let mut run = bytecode::CoopRun::new(&m, 0, &args, FUEL, host, None)
-        .expect("in the bytecode subset")
-        .expect("builds");
-    assert!(matches!(
-        run.run(),
-        bytecode::CoopEvent::Trapped(Trap::MemoryFault)
-    ));
-    temen_interp::last_capture_fault_addr()
+    let asl = temen_ir::handles::pack(0, 1);
+    let args = [asl as i64, off as i64, len as i64, probe];
+    let mut cfg = RunConfig {
+        initial_grants: vec![InitialGrant {
+            name: "memory".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = FUEL;
+    let mut run =
+        CoopPump::new(compile_bytecode(&m).expect("compile"), 0, &args, cfg).expect("builds");
+    match run.pump() {
+        PumpStep::Done(out) => {
+            assert_eq!(out.exit, ContextExit::Trapped(Trap::MemoryFault));
+            out.fault_addr
+        }
+        _ => panic!("expected MemoryFault"),
+    }
 }

@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
-use temen_interp::{bytecode, Value};
+use temen_interp::Value;
 
 const KERNELS: &[(&str, &str)] = &[
     ("alu", "alu"),
@@ -138,12 +138,11 @@ fn main() {
             black_box(&r);
         });
         let (bc_cold, bc_iter) = fit(|n| {
-            let mut fuel = u64::MAX;
-            let r = bytecode::compile_and_run(
+            let r = temen_runtime::run_module(
                 &t.module,
                 e,
-                &[Value::I64(sp), Value::I32(n)],
-                &mut fuel,
+                &[sp, n as i64],
+                temen_runtime::RunConfig::default(),
             )
             .expect("bytecode");
             black_box(&r);

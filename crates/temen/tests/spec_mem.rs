@@ -16,7 +16,7 @@
 //! libcall, ISSUES.md I21). The JIT window is compared over the backed `mapped` prefix
 //! (its reservation is larger, §4).
 
-use temen_interp::{bytecode, run_capture_reserved, Host, Trap, Value};
+use temen_interp::{run_capture_reserved, Host, Trap, Value};
 use temen_jit::{compile, JitOutcome, TrapKind};
 use temen_spec::{
     mem_rows, mem_vectors_for, module_for_mem, MemRow, SpecTrap, SpecVal, MEM_LOG2, MEM_OFFSETS,
@@ -139,8 +139,15 @@ fn check_vector(
     // these modules make no call.cap calls).
     let mut fuel = 10_000u64;
     let mut host = Host::new();
-    let (bc, bmem) = bytecode::compile_and_run_capture_reserved_with_host(
-        m, 0, &args, &mut fuel, init, MEM_LOG2, &mut host,
+    let (bc, bmem) = temen_run::bytecode_cap_run_capture(
+        m,
+        0,
+        &args,
+        &mut fuel,
+        init,
+        MEM_LOG2,
+        &mut host,
+        temen_runtime::RunMode::Cooperative,
     )
     .unwrap_or_else(|| panic!("{}", ctx("bytecode", &"unsupported module")));
     match (&expected, &bc) {

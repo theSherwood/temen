@@ -45,9 +45,6 @@ pub enum Continuation {
     /// why it works identically on every tier, without the `temen-durable` instrumentation an
     /// arbitrary-safepoint freeze needs, DURABILITY.md §2).
     None,
-    /// The **scheduled bytecode debug engine**'s continuation (the sole bytecode debug engine since
-    /// slice 4): every task's `Vm`, the run-shared fiber registry, and any §14 child environments.
-    Bytecode(crate::bytecode::ScheduledContinuation),
     /// The **tree-walk oracle**'s continuation: the sole vCPU's call stack and fuel.
     ShadowStack(ShadowStack),
 }
@@ -57,15 +54,6 @@ impl Continuation {
     pub fn as_shadow_stack(&self) -> Option<&ShadowStack> {
         match self {
             Continuation::ShadowStack(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    /// The [`ScheduledContinuation`](crate::bytecode::ScheduledContinuation) this holds, or `None` for
-    /// another variant — for the bytecode engine's restore.
-    pub fn as_bytecode(&self) -> Option<&crate::bytecode::ScheduledContinuation> {
-        match self {
-            Continuation::Bytecode(c) => Some(c),
             _ => None,
         }
     }
@@ -898,10 +886,9 @@ mod ladder_tests {
     fn ladder_is_continuation_agnostic() {
         // A distinct continuation per variant, all with the same one-page window so byte accounting is
         // identical. `Bytecode` is built from an empty scheduled continuation via its test constructor.
-        let variants: [fn() -> Continuation; 3] = [
+        let variants: [fn() -> Continuation; 2] = [
             || Continuation::None,
             || Continuation::ShadowStack(ShadowStack::new(Vec::new(), 0)),
-            || Continuation::Bytecode(crate::bytecode::ScheduledContinuation::empty_for_test()),
         ];
         let mut coords_seen: Option<Vec<u64>> = None;
         for make in variants {

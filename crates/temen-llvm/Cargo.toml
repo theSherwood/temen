@@ -26,6 +26,8 @@ temen-posix-abi = { path = "../temen-posix-abi" }
 [dev-dependencies]
 temen-verify = { path = "../temen-verify" }
 temen-interp = { path = "../temen-interp" }
+temen-kernel = { path = "../temen-kernel" }
+temen-runtime = { path = "../temen-runtime" }
 # The durable transform + shadow-arena window helpers, and the freeze/thaw codec: `--shadow-arena`
 # (#1534) exists to make an on-ramp C guest a durable domain, so the test that proves it freezes and
 # thaws a real translated guest (`tests/durable_shadow_arena.rs`).

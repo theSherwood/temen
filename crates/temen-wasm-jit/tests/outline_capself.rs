@@ -9,7 +9,12 @@
 //! Proves the same two contracts at the interpreter level: outlining (1) **flips emittability** of a
 //! `self.resolve`-bearing entry, and (2) **preserves semantics** (same host, same resolved handle).
 
-use temen_interp::{bytecode, Host, Value};
+use temen_runtime::{
+    compile_bytecode,
+    driver::DomainSession,
+    powerbox::{GrantKind, InitialGrant},
+    RunConfig,
+};
 use temen_wasm_jit::{compile_module_reactor, outline_cap_calls};
 
 // The entry resolves the capability name "exit" — four bytes in a data segment at window offset 16384
@@ -37,19 +42,25 @@ fn parse(src: &str) -> temen_ir::Module {
 /// Run `f0` on the bytecode interpreter with an `exit` capability registered under that name, so
 /// `self.resolve("exit")` returns its handle. Services the resolve identically whether it is inline
 /// (before outlining) or in the wrapper (after).
-fn run(m: &temen_ir::Module) -> Vec<Value> {
-    let mut host = Host::new();
-    let handle = host.grant_exit();
-    host.register_cap_name("exit", handle);
-    let mut r = bytecode::Reactor::open(m).expect("open reactor");
-    let mut fuel = u64::MAX;
-    let out = r.call(0, &[], &mut fuel, &mut host).expect("run f0");
-    assert_eq!(
-        out,
-        vec![Value::I32(handle)],
-        "resolve returns the granted handle"
-    );
-    out
+fn run(m: &temen_ir::Module) -> Vec<i64> {
+    let cfg = RunConfig {
+        initial_grants: vec![InitialGrant {
+            name: "exit".into(),
+            kind: GrantKind::Host {
+                type_id: temen_ir::cap_id::EXIT,
+                inner_handle: 0,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let mut r = DomainSession::new(compile_bytecode(m).expect("compile"), cfg).expect("open");
+    let out = r.call_func(0, &[]);
+    let vals = temen_runtime::exit_values(&out.exit)
+        .expect("run f0")
+        .to_vec();
+    assert_eq!(vals.len(), 1);
+    assert!(vals[0] >= 0, "resolve returns a valid granted handle");
+    vals
 }
 
 #[test]

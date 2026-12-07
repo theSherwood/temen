@@ -11,9 +11,7 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use std::sync::Arc;
-use temen_interp::bytecode::{self, SchedStop, ScheduledDebugRun};
-use temen_interp::{run_capture_reserved_with_host, Host, Region, StreamRole, Trap, Value};
+use temen_interp::{run_capture_reserved_with_host, Host, StreamRole, Trap, Value};
 use temen_ir::{Module, SpawnRec};
 use temen_text::parse_module;
 use temen_verify::verify_module;
@@ -181,7 +179,6 @@ enum Driver {
     Oracle,
     Cooperative,
     Parallel,
-    Debug,
 }
 
 fn run(driver: Driver, spawn: impl Fn(Unheld) -> Spawn) -> Result<Vec<Value>, Trap> {
@@ -193,41 +190,11 @@ fn run(driver: Driver, spawn: impl Fn(Unheld) -> Spawn) -> Result<Vec<Value>, Tr
             let init = vec![0u8; WIN];
             run_capture_reserved_with_host(&root, 0, &args, &mut fuel, &init, 0, &mut host).0
         }
-        Driver::Cooperative => {
-            bytecode::compile_and_run_with_host(&root, 0, &args, &mut fuel, &mut host)
-                .expect("the cooperative executor compiles this module")
-        }
+        Driver::Cooperative => temen_run::bytecode_cap_run(&root, 0, &args, &mut fuel, &mut host)
+            .expect("the cooperative executor compiles this module"),
         Driver::Parallel => {
-            let layout = std::alloc::Layout::from_size_align(WIN, 8).unwrap();
-            // SAFETY: non-zero, 8-aligned layout; freed below once every borrow of `base` is gone.
-            let base = unsafe { std::alloc::alloc_zeroed(layout) };
-            assert!(!base.is_null(), "window allocation");
-            // SAFETY: `base` owns `WIN` zeroed bytes and outlives every vCPU (the run joins first).
-            let back = Arc::new(unsafe { Region::shared(base, WIN as u64) });
-            let (result, _image) = bytecode::compile_and_run_capture_over_parallel_with_host(
-                &root,
-                0,
-                &args,
-                &mut fuel,
-                &[],
-                Some(Arc::clone(&back)),
-                &mut host,
-            )
-            .expect("the parallel driver compiles this module");
-            drop(back);
-            // SAFETY: same layout; the region and every borrow of `base` are gone.
-            unsafe { std::alloc::dealloc(base, layout) };
-            result
-        }
-        Driver::Debug => {
-            let mut dbg = ScheduledDebugRun::new_with_host(&root, 0, &args, host).expect("subset");
-            loop {
-                match dbg.run_until_stop(&mut fuel) {
-                    SchedStop::Finished(r) => break r,
-                    SchedStop::Break { .. } => continue,
-                    other => panic!("the debug scheduler stopped early: {other:?}"),
-                }
-            }
+            temen_run::bytecode_cap_run_parallel(&root, 0, &args, &mut fuel, &mut host)
+                .expect("the parallel driver compiles this module")
         }
     }
 }
@@ -240,7 +207,7 @@ fn refused_everywhere(spawn: impl Fn(Unheld) -> Spawn + Copy) {
         matches!(&want, Ok(v) if v.first() != Some(&Value::I64(0))),
         "the oracle refuses the spawn, got {want:?}"
     );
-    let wrong: Vec<_> = [Driver::Cooperative, Driver::Parallel, Driver::Debug]
+    let wrong: Vec<_> = [Driver::Cooperative, Driver::Parallel]
         .into_iter()
         .map(|d| (d, run(d, spawn)))
         .filter(|(_, got)| *got != want)
@@ -253,12 +220,7 @@ fn refused_everywhere(spawn: impl Fn(Unheld) -> Spawn + Copy) {
 
 #[test]
 fn control_a_middle_child_spawns_with_its_own_handles() {
-    for d in [
-        Driver::Oracle,
-        Driver::Cooperative,
-        Driver::Parallel,
-        Driver::Debug,
-    ] {
+    for d in [Driver::Oracle, Driver::Cooperative, Driver::Parallel] {
         assert_eq!(
             run(d, |_| Spawn::Own),
             Ok(vec![Value::I64(0), Value::I64(4242)]),

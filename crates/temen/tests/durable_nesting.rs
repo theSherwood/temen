@@ -246,31 +246,6 @@ fn freeze_after_detached_child_joined_thaws_and_reloads_the_join_result() {
     );
 }
 
-/// The bytecode engine's durable-capture entry must **decline** a §14 module (fall back to the
-/// tree-walker, which owns the durable nesting rules): its own instantiate arm has neither the
-/// admission check nor the fail-closed, so driving a durable §14 module there would mint the exact
-/// thaw-faulting artifact the tree-walker refuses. (temen-run's bytecode backend falls back on
-/// `None`, so an embedder always lands on the enforced path.)
-#[test]
-fn bytecode_durable_capture_declines_a_nesting_module() {
-    let parent = instrument_parent(PARENT_DETACHED_JOIN_THEN_FIBER);
-    let (mut host, args) = detached_powerbox();
-    let mut fuel = 5_000_000u64;
-    let r = temen_interp::bytecode::compile_and_run_capture_reserved_with_host(
-        &parent,
-        0,
-        &args,
-        &mut fuel,
-        &init_durable_window(WINDOW, TEST_ARENA),
-        SIZE_LOG2,
-        &mut host,
-    );
-    assert!(
-        r.is_none(),
-        "the bytecode durable entry must decline §14 modules (tree-walker owns the nesting rules)"
-    );
-}
-
 /// #1412 (owner decision 2026-09-14) — **a freeze can no longer be killed by this path.**
 ///
 /// Under #1289 R1 a durable domain could spawn a detached child, and freezing while that child was

@@ -34,7 +34,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
-use temen_interp::{bytecode, Value};
+use temen_interp::Value;
 
 struct Bench {
     /// display name
@@ -366,17 +366,14 @@ fn main() {
             )
             .unwrap()[0],
         );
-        let mut fuel = u64::MAX;
-        let bcv = as_i64(
-            bytecode::compile_and_run(
-                &t.module,
-                e,
-                &[Value::I64(sp), Value::I64(VERIFY_N)],
-                &mut fuel,
-            )
-            .expect("bytecode")
-            .unwrap()[0],
-        );
+        let bc_out = temen_runtime::run_module(
+            &t.module,
+            e,
+            &[sp, VERIFY_N],
+            temen_runtime::RunConfig::default(),
+        )
+        .expect("bytecode");
+        let bcv = temen_runtime::exit_values(&bc_out.exit).expect("bytecode")[0];
         let jitv = match temen_jit::compile_and_run(&t.module, e, &[sp, VERIFY_N]).unwrap() {
             temen_jit::JitOutcome::Returned(v) => v[0],
             o => panic!("jit: {o:?}"),

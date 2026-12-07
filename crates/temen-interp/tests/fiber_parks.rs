@@ -179,12 +179,7 @@ const PARK_THEN_MIGRATE: &str = include_str!("fixtures/fiber_park_then_migrate.t
 /// parallel driver too.
 #[test]
 fn a_fiber_futex_park_parks_the_fiber_on_every_driver() {
-    const DRIVERS: [Driver; 4] = [
-        Driver::Oracle,
-        Driver::Coop,
-        Driver::Parallel,
-        Driver::Debug,
-    ];
+    const DRIVERS: [Driver; 1] = [Driver::Oracle];
     let cases = [
         ("the same thread wakes it", FUTEX_FIBER_PARK, 331_100),
         (

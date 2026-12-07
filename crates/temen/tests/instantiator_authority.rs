@@ -10,7 +10,7 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{bytecode, Host, MemLayout, Trap, Value};
+use temen_interp::{Host, MemLayout, Trap, Value};
 use temen_ir::{SpawnRec, DEFAULT_RESERVED_LOG2};
 use temen_jit::{JitOutcome, TrapKind};
 use temen_run::jit_cap_run;
@@ -76,7 +76,7 @@ fn oracle(m: &temen_ir::Module) -> Result<Vec<Value>, Trap> {
 fn bytecode_engine(m: &temen_ir::Module) -> Option<Result<Vec<Value>, Trap>> {
     let (mut host, args) = host(m);
     let mut fuel = 10_000_000u64;
-    bytecode::compile_and_run_with_host(m, 0, &args.map(Value::I32), &mut fuel, &mut host)
+    temen_run::bytecode_cap_run(m, 0, &args.map(Value::I32), &mut fuel, &mut host)
 }
 
 fn cranelift(m: &temen_ir::Module) -> JitOutcome {

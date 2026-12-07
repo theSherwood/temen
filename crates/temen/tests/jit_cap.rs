@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 use temen_encode::encode_module;
-use temen_interp::{bytecode, run_capture_reserved_with_host, Host, MemLayout, Reply, Value};
+use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Reply, Value};
 use temen_ir::DEFAULT_RESERVED_LOG2;
 use temen_jit::{JitOutcome, TrapKind};
 use temen_run::{grant_jit, grant_jit_fibers, grant_jit_threads, jit_cap_run};
@@ -1219,50 +1219,6 @@ block 0 (vx: i64) {
 }
 "#;
 
-/// As `SERVER`, plus an unreachable third function containing a futex wait — a park-capable
-/// seam that must fail the serve qualification (module-wide scan), keeping the oracle fold.
-const SERVER_WITH_PARK_SEAM: &str = r#"
-memory 16
-type 0 func (i64) -> (i64)
-type 1 interface { bump: 0 }
-export 0 interface "counter" 1 { bump: 1 }
-
-func () -> (i64) {
-block 0 () {
-  va = i64.const 16384
-  vseed = i64.const 7
-  i64.store va vseed
-  vz = i32.const 0
-  vn = call.cap 4294967295 9 () -> (i64) vz ()
-  vafter = i64.load va
-  vk = i64.const 1000
-  vm = i64.mul vn vk
-  vr = i64.add vm vafter
-  return vr
-  }
-}
-
-func (i64) -> (i64) {
-block 0 (vx: i64) {
-  va = i64.const 16384
-  vold = i64.load va
-  vnew = i64.add vold vx
-  i64.store va vnew
-  return vold
-  }
-}
-
-func () -> (i32) {
-block 0 () {
-  va = i64.const 16392
-  vexp = i32.const 0
-  vto = i64.const 1000
-  vst = i32.atomic.wait va vexp vto
-  return vst
-  }
-}
-"#;
-
 fn svc_module(src: &str) -> Arc<temen_ir::Module> {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
@@ -1364,10 +1320,6 @@ fn diff_serve(
 #[test]
 fn jit_serve_loop_matches_the_tree_walker() {
     let m = svc_module(SERVER);
-    assert!(
-        bytecode::serve_qualifies(&m.funcs),
-        "the pure serving module must qualify — otherwise this differential only re-tests the fold"
-    );
     let cases: &[&[(u32, u32, Vec<i64>)]] = &[
         &[],                                       // empty poll → 0 served, seed untouched
         &[(0, 0, vec![5]), (0, 0, vec![30])],      // two bumps, ordered
@@ -1397,7 +1349,6 @@ fn a_jit_svc_wait_with_queued_work_serves_and_returns() {
         "vn = call.cap 4294967295 10 () -> (i64) vz ()",
     );
     let m = svc_module(&src);
-    assert!(bytecode::serve_qualifies(&m.funcs));
     let (vals, cells) = diff_serve(&m, &[(0, 0, vec![5]), (0, 0, vec![30])]);
     assert_eq!(vals, vec![2042]);
     assert_eq!(
@@ -1421,7 +1372,6 @@ fn a_jit_serve_nested_under_a_handler_is_refused() {
     .replace("  return vold\n", "  return vinner\n");
     assert_ne!(src, SERVER, "the handler now polls");
     let m = svc_module(&src);
-    assert!(bytecode::serve_qualifies(&m.funcs));
     let (vals, cells) = diff_serve(&m, &[(0, 0, vec![5]), (0, 0, vec![30])]);
     assert_eq!(vals, vec![2042], "2 served by the outer poll, counter 42");
     assert_eq!(
@@ -1464,24 +1414,6 @@ fn a_jit_svc_wait_with_an_empty_queue_fails_closed() {
         JitOutcome::Trapped(TrapKind::ThreadFault),
         "an unwakeable svc.wait park is a deterministic deadlock — fail closed"
     );
-}
-
-/// The routing veto: a park-capable seam anywhere in a serving module (here a futex wait in a
-/// function nothing calls) fails the qualification, so temen-run keeps folding it to the oracle —
-/// the same module-wide predicate the bytecode engine's compile veto applies (one definition).
-#[test]
-fn a_park_seam_fails_the_serve_qualification() {
-    let m = svc_module(SERVER_WITH_PARK_SEAM);
-    assert!(
-        !bytecode::serve_qualifies(&m.funcs),
-        "a serving module with a futex wait must keep the oracle fold (module-wide veto)"
-    );
-    // And the pure-compute corpus without any service point doesn't qualify either — there is
-    // nothing to serve natively (`module_serves` never routes it here).
-    let plain = svc_module(
-        "memory 12\nfunc () -> (i64) {\nblock 0 () {\n  v = i64.const 7\n  return v\n  }\n}\n",
-    );
-    assert!(!bytecode::serve_qualifies(&plain.funcs));
 }
 
 /// #2877 (audit finding 1) — the setjmp + fibers decline is the base module's only: a base that uses

@@ -218,6 +218,185 @@ pub fn jit_cap_run(
     )
 }
 
+/// [`jit_cap_run_opts`] targeting `temen-runtime` (`Engine::Bytecode`, `mode`).
+pub fn bytecode_cap_run_opts(
+    m: &Module,
+    entry: u32,
+    args: &[i64],
+    init: &temen_interp::MemLayout,
+    host: &mut Host,
+    opts: JitCapOpts,
+    mode: temen_runtime::RunMode,
+) -> Result<(JitOutcome, temen_interp::MemLayout), temen_jit::JitError> {
+    runtime_bridge::cap_run_on_runtime_mode(m, entry, args, init, host, opts, Some(mode))
+}
+
+/// Run `m` on `temen-runtime` (`Engine::Bytecode`, Cooperative) over a legacy `&mut Host`,
+/// syncing outputs and remaining fuel back onto `host`/`fuel`.
+pub fn bytecode_cap_run(
+    m: &Module,
+    entry: u32,
+    args: &[temen_ir::Value],
+    fuel: &mut u64,
+    host: &mut Host,
+) -> Option<Result<Vec<temen_ir::Value>, temen_interp::Trap>> {
+    bytecode_cap_run_mode(
+        m,
+        entry,
+        args,
+        fuel,
+        None,
+        None,
+        host,
+        temen_runtime::RunMode::Cooperative,
+    )
+    .map(|(r, _)| r)
+}
+
+/// Run `m` on `temen-runtime` (`Engine::Bytecode`, Parallel) over a legacy `&mut Host`.
+pub fn bytecode_cap_run_parallel(
+    m: &Module,
+    entry: u32,
+    args: &[temen_ir::Value],
+    fuel: &mut u64,
+    host: &mut Host,
+) -> Option<Result<Vec<temen_ir::Value>, temen_interp::Trap>> {
+    bytecode_cap_run_mode(
+        m,
+        entry,
+        args,
+        fuel,
+        None,
+        None,
+        host,
+        temen_runtime::RunMode::Parallel,
+    )
+    .map(|(r, _)| r)
+}
+
+/// Run `m` on `temen-runtime` (`Engine::Bytecode`, `mode`) starting from optional `init_bytes` and
+/// `reserved_log2`, returning the result and the captured post-run dense window bytes.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn bytecode_cap_run_capture(
+    m: &Module,
+    entry: u32,
+    args: &[temen_ir::Value],
+    fuel: &mut u64,
+    init_bytes: &[u8],
+    reserved_log2: u8,
+    host: &mut Host,
+    mode: temen_runtime::RunMode,
+) -> Option<(Result<Vec<temen_ir::Value>, temen_interp::Trap>, Vec<u8>)> {
+    let init =
+        (!init_bytes.is_empty()).then(|| temen_interp::MemLayout::image(init_bytes.to_vec()));
+    let (res, layout) =
+        bytecode_cap_run_mode(m, entry, args, fuel, init, Some(reserved_log2), host, mode)?;
+    Some((res, layout.to_dense().0))
+}
+
+/// Translate a legacy [`Host`] into a `temen-runtime` [`temen_runtime::RunConfig`] and
+/// [`temen_runtime::StdPowerbox`] for parity/session drivers (`RuntimeDebugSession`, `CoopPump`,
+/// `DomainSession`).
+pub fn bridge_host_for_runtime(
+    m: &Module,
+    reserved_log2: u8,
+    fuel_limit: u64,
+    host: &mut Host,
+) -> Result<
+    (
+        temen_runtime::RunConfig,
+        std::sync::Arc<temen_runtime::StdPowerbox>,
+    ),
+    temen_jit::JitError,
+> {
+    let table_reserve_log2 = host.jit_table_log2();
+    let (mut cfg, std_pb, _stolen) = runtime_bridge::translate_host_to_runtime(
+        m,
+        reserved_log2,
+        table_reserve_log2,
+        fuel_limit,
+        false,
+        true,
+        host,
+    )?;
+    for (_ticket, export, op, req_args) in host.drain_svc_queue() {
+        cfg.initial_svc_requests
+            .push(temen_runtime::InitialSvcRequest {
+                export_idx: export,
+                op,
+                args: req_args,
+                reply_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            });
+    }
+    Ok((cfg, std_pb))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn bytecode_cap_run_mode(
+    m: &Module,
+    entry: u32,
+    args: &[temen_ir::Value],
+    fuel: &mut u64,
+    init: Option<temen_interp::MemLayout>,
+    reserved_log2: Option<u8>,
+    host: &mut Host,
+    mode: temen_runtime::RunMode,
+) -> Option<(
+    Result<Vec<temen_ir::Value>, temen_interp::Trap>,
+    temen_interp::MemLayout,
+)> {
+    let mut slots = Vec::with_capacity(args.len());
+    for v in args {
+        match *v {
+            temen_ir::Value::I32(x) => slots.push(i64::from(x)),
+            temen_ir::Value::I64(x) => slots.push(x),
+            temen_ir::Value::F32(x) => slots.push(i64::from(x.to_bits() as i32)),
+            temen_ir::Value::F64(x) => slots.push(x.to_bits() as i64),
+            temen_ir::Value::Ref(x) => slots.push(x as i64),
+            temen_ir::Value::V128(_) => return None,
+        }
+    }
+    let win_len = m.memory.map_or(0, |mc| 1usize << mc.size_log2);
+    let init = init.unwrap_or_else(|| temen_interp::MemLayout::image(vec![0u8; win_len]));
+    let reserved = reserved_log2
+        .unwrap_or_else(temen_ir::default_reserved_log2)
+        .max(m.memory.map_or(0, |mc| mc.size_log2));
+    let opts = JitCapOpts {
+        reserved_log2: reserved,
+        table_reserve_log2: host.jit_table_log2(),
+        fuel: Some(*fuel),
+        ..JitCapOpts::default()
+    };
+    let (outcome, layout) =
+        runtime_bridge::cap_run_on_runtime_mode(m, entry, &slots, &init, host, opts, Some(mode))
+            .ok()?;
+    *fuel = host.fuel_left();
+    let results_ty = m
+        .funcs
+        .get(entry as usize)
+        .map(|f| f.results.as_slice())
+        .unwrap_or(&[]);
+    let res = match outcome {
+        JitOutcome::Returned(vals) => Ok(vals
+            .into_iter()
+            .enumerate()
+            .map(|(i, raw)| match results_ty.get(i) {
+                Some(temen_ir::ValType::I32) => temen_ir::Value::I32(raw as i32),
+                Some(temen_ir::ValType::F32) => temen_ir::Value::F32(f32::from_bits(raw as u32)),
+                Some(temen_ir::ValType::F64) => temen_ir::Value::F64(f64::from_bits(raw as u64)),
+                Some(temen_ir::ValType::Ref) => temen_ir::Value::Ref(raw as u64),
+                _ => temen_ir::Value::I64(raw),
+            })
+            .collect()),
+        JitOutcome::Exited(code) => Err(temen_interp::Trap::Exit(code)),
+        JitOutcome::Trapped(k) => {
+            Err(temen_interp::Trap::from_code(k.code()).unwrap_or(temen_interp::Trap::Malformed))
+        }
+        _ => Err(temen_interp::Trap::Malformed),
+    };
+    Some((res, layout))
+}
+
 /// A long-lived **guest-driven JIT REPL session** over one domain (DESIGN.md §22): the persistent
 /// `CompiledModule` + window an embedder re-enters once per prompt, with **automatic compaction**
 /// when code-arena occupancy crosses a watermark. This is the auto-trigger policy that turns the
@@ -287,6 +466,7 @@ impl JitSession {
             reserved_log2,
             table_reserve_log2,
             temen_interp::DEFAULT_FUEL,
+            false,
             false,
             &mut host,
         )?;

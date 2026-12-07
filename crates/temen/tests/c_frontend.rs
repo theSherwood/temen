@@ -338,13 +338,12 @@ fn run_c_bytecode(src: &str) -> CRun {
     let handles = powerbox(&mut h, win, std::time::Duration::ZERO);
     bind_imports(&mut h, &m, &handles);
     let mut fuel = 50_000_000u64;
-    let outcome =
-        match temen_interp::bytecode::compile_and_run_with_host(&m, 0, &[], &mut fuel, &mut h) {
-            Some(Ok(v)) => Outcome::Returned(v),
-            Some(Err(Trap::Exit(c))) => Outcome::Exited(c),
-            Some(Err(e)) => panic!("bytecode trapped: {e:?}\n{src}\n{ir}"),
-            None => panic!("the bytecode engine declined to compile the module\n{ir}"),
-        };
+    let outcome = match temen_run::bytecode_cap_run(&m, 0, &[], &mut fuel, &mut h) {
+        Some(Ok(v)) => Outcome::Returned(v),
+        Some(Err(Trap::Exit(c))) => Outcome::Exited(c),
+        Some(Err(e)) => panic!("bytecode trapped: {e:?}\n{src}\n{ir}"),
+        None => panic!("the bytecode engine declined to compile the module\n{ir}"),
+    };
     CRun {
         outcome,
         stdout: h.stdout,

@@ -22,6 +22,8 @@ temen-text.workspace = true
 # wire-encoded module — the host re-decodes it for the unit's type section (#922 interning).
 temen-encode.workspace = true
 temen-interp.workspace = true
+temen-kernel.workspace = true
+temen-runtime.workspace = true
 temen-jit.workspace = true
 temen-wasm-jit.workspace = true
 temen-run = { path = "../temen-run", features = ["legacy-host"] }

@@ -12,7 +12,7 @@
 //! Run:  `cargo test -p temen-run --test doom_diff -- --ignored --nocapture`
 
 use temen_interp::put_results;
-use temen_interp::{bytecode, Host, HostProcGrant, ProcHandler, StreamRole};
+use temen_interp::{Host, HostProcGrant, ProcHandler, StreamRole};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
@@ -122,7 +122,7 @@ fn doom_frame_hashes_match_native() {
 
     // func 0 = _start → main → doomgeneric_Create + the N-frame loop, printing a hash per frame.
     let mut fuel = u64::MAX;
-    bytecode::compile_and_run_with_host(&m, 0, &[], &mut fuel, &mut host)
+    temen_run::bytecode_cap_run(&m, 0, &[], &mut fuel, &mut host)
         .expect("engine supports the module")
         .expect("guest runs without trapping");
 

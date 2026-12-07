@@ -120,7 +120,7 @@ fn the_fuzzers_finds_stay_fixed() {
 
 /// The guest `src` (taking the POSIX personality's handle) on both interpreters.
 fn on_both(src: &str) -> [Option<Result<Vec<temen_interp::Value>, temen_interp::Trap>>; 2] {
-    use temen_interp::{bytecode, run_with_host, Host, Value};
+    use temen_interp::{run_with_host, Host, Value};
     let m = temen_text::parse_module(src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
     let host = || {
@@ -131,7 +131,7 @@ fn on_both(src: &str) -> [Option<Result<Vec<temen_interp::Value>, temen_interp::
     let (mut h, args) = host();
     let tw = run_with_host(&m, 0, &args, &mut 1_000_000, &mut h);
     let (mut h, args) = host();
-    let bc = bytecode::compile_and_run_with_host(&m, 0, &args, &mut 1_000_000, &mut h);
+    let bc = temen_run::bytecode_cap_run(&m, 0, &args, &mut 1_000_000, &mut h);
     [Some(tw), bc]
 }
 

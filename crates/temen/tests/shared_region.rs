@@ -142,7 +142,7 @@ fn host_buffer_copies_go_through_the_alias_on_both_interpreters() {
         let args = [Value::I32(region), Value::I32(w), Value::I32(r)];
         let mut fuel = 1_000_000u64;
         let (res, _snap) = if bytecode {
-            temen_interp::bytecode::compile_and_run_capture_reserved_with_host(
+            temen_run::bytecode_cap_run_capture(
                 &m,
                 0,
                 &args,
@@ -150,6 +150,7 @@ fn host_buffer_copies_go_through_the_alias_on_both_interpreters() {
                 &[],
                 0,
                 &mut host,
+                temen_runtime::RunMode::Cooperative,
             )
             .expect("in the bytecode engine's subset")
         } else {

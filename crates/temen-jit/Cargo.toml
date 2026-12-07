@@ -27,8 +27,7 @@ validator-mutants = []
 [dev-dependencies]
 # Parse hand-written text IR in the `stack-check` guard test (temen-text → temen-ir; no dep cycle).
 temen-text = { path = "../temen-text" }
-# The bulk-memory differential test (`bulk_mem.rs`) cross-checks the JIT against both interpreters.
-# It does not depend on temen-jit, so there is no cycle.
+# `trap_code.rs` cross-checks JIT trap codes against `temen_interp::Trap`.
 temen-interp = { path = "../temen-interp" }
 # #2481 — the **second decoder** the hand-rolled machine-code validator (`validate`) is cross-checked
 # against: a test compiles real modules and asserts our decoder's instruction boundaries and

@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use temen_interp::{bytecode, Value};
+use temen_runtime::{compile_bytecode, run, RunConfig};
 use wasmtime::{Config, Engine, Instance, Module, Store, Val};
 
 const REPS: u32 = 25;
@@ -127,15 +127,12 @@ fn temenjit_runner(cfile: &Path, small: i64) -> Option<(impl FnMut(i64) -> i64, 
 /// ~600× native. Returns `(per_iter_ns, run(small))`.
 fn temenc_lane(cfile: &Path, small: i64, large: i64) -> Option<(f64, i64)> {
     let (module, sp, e) = translate(cfile)?;
+    let eng = compile_bytecode(&module).expect("bytecode compiles");
     let runner = move |n: i64| -> i64 {
-        let mut fuel = u64::MAX;
-        match bytecode::compile_and_run(&module, e, &[Value::I64(sp), Value::I64(n)], &mut fuel)
-            .expect("bytecode compiles")
-            .expect("bytecode run")[0]
-        {
-            Value::I64(v) => v,
-            Value::I32(v) => v as i64,
-            other => panic!("bytecode did not return i64: {other:?}"),
+        let out = run(eng.clone(), e, &[sp, n], RunConfig::default());
+        match temen_runtime::exit_values(&out.exit) {
+            Some(&[v]) => v,
+            _ => panic!("bytecode did not return i64: {:?}", out.exit),
         }
     };
     let want = runner(small);

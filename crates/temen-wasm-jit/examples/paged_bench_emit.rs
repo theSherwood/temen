@@ -19,8 +19,6 @@
 
 use std::time::Instant;
 
-use temen_interp::{bytecode, Value};
-
 /// The run's software page size (4 KiB — the common host page; baked into the emitted shift).
 const PAGE_LOG2: u8 = 12;
 /// The NULL-page guard for the third variant (`compile_module_tierup_nullguard`): one 4 KiB page.
@@ -198,22 +196,20 @@ fn main() {
     let mut rows = String::new();
     let total = KERNELS.len() * MASKS.len();
     let mut row = 0;
+    let eng = temen_runtime::compile_bytecode(&m).expect("kernel compiles to bytecode");
     for (name, func) in KERNELS.iter() {
         for mask in MASKS {
             row += 1;
-            let mut fuel = u64::MAX;
             let t = Instant::now();
-            let vals = bytecode::compile_and_run(
-                &m,
+            let out = temen_runtime::run(
+                eng.clone(),
                 *func,
-                &[Value::I64(INTERP_ITERS), Value::I64(mask)],
-                &mut fuel,
-            )
-            .expect("kernel in bytecode subset")
-            .expect("kernel runs clean");
+                &[INTERP_ITERS, mask],
+                temen_runtime::RunConfig::default(),
+            );
             let ns_per_op = t.elapsed().as_nanos() as f64 / INTERP_ITERS as f64;
-            let Some(Value::I64(sum)) = vals.first() else {
-                panic!("kernel result");
+            let Some(&[sum]) = temen_runtime::exit_values(&out.exit) else {
+                panic!("kernel result: {:?}", out.exit);
             };
             let ws_mib = ((mask + 1) * 8) >> 20;
             println!("interp  {name:<11} {ws_mib:>3} MiB {ns_per_op:>7.2} ns/op   checksum {sum}");

@@ -221,6 +221,62 @@ fn run_bytecode_only(src: &str, prep: impl Fn(&Posix)) -> Effects {
     run_bytecode_setup(src, |_host, posix| prep(posix))
 }
 
+/// Run a verified POSIX guest module directly on `temen-runtime` (`Engine::Bytecode`, `mode`) using
+/// native [`Posix::configure_run`] (zero legacy `Host` bridge).
+fn run_posix_runtime(
+    raw: &temen_ir::Module,
+    posix: &Posix,
+    mode: temen_runtime::RunMode,
+    external_wake: bool,
+) -> Result<Vec<Value>, Trap> {
+    let mut cfg = temen_runtime::RunConfig {
+        mode,
+        reserved_size_log2: Some(temen_ir::default_reserved_log2()),
+        ..temen_runtime::RunConfig::default()
+    };
+    cfg.limits.fuel = 200_000_000;
+    posix.configure_run(&mut cfg);
+    cfg.import_slot_rules = raw
+        .imports
+        .iter()
+        .map(|i| {
+            temen_posix::resolve_import(&i.name).map(|c| {
+                temen_runtime::powerbox::ImportSlotRule::NamedOp {
+                    grant_name: "posix".to_string(),
+                    op: c.op,
+                }
+            })
+        })
+        .collect();
+    if external_wake {
+        cfg.external_wake = true;
+    }
+    let out = temen_runtime::run_module(raw, 0, &[], cfg)
+        .expect("the bytecode engine compiles this module (no declining op)");
+    let results_ty = raw
+        .funcs
+        .first()
+        .map(|f| f.results.as_slice())
+        .unwrap_or(&[]);
+    match out.exit {
+        temen_kernel::ContextExit::Returned(v) => Ok(v
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| match results_ty.get(i) {
+                Some(temen_ir::ValType::I32) => Value::I32(s as i32),
+                Some(temen_ir::ValType::F32) => Value::F32(f32::from_bits(s as u32)),
+                Some(temen_ir::ValType::F64) => Value::F64(f64::from_bits(s as u64)),
+                Some(temen_ir::ValType::Ref) => Value::Ref(s as u64),
+                _ => Value::I64(s),
+            })
+            .collect()),
+        temen_kernel::ContextExit::Exited(c) => Err(Trap::Exit(c)),
+        temen_kernel::ContextExit::Trapped(t) => {
+            Err(Trap::from_code(t.code()).unwrap_or(Trap::CapFault))
+        }
+    }
+}
+
 /// [`run_bytecode_only`] with a `|host, posix|` setup callback (e.g. `stage_executable` to register a
 /// `/bin` command before the run) — the bytecode-engine twin of [`run_interp_setup`]. Differentials the
 /// whole external-command flow (fork → execve → waitpid) on the cooperative driver (#1080 rungs 2+3).
@@ -233,14 +289,11 @@ fn run_bytecode_setup(src: &str, extra: impl Fn(&mut Host, &Posix)) -> Effects {
             .memory
             .expect("the frontend declares a window")
             .size_log2;
-    let mut ih = Host::new();
-    let (iposix, ipx) = setup(&mut ih, win);
-    extra(&mut ih, &iposix);
     verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    bind_shim(&raw, &mut ih, ipx);
-    let mut fuel = 200_000_000u64;
-    let ran = temen_interp::bytecode::compile_and_run_with_host(&raw, 0, &[], &mut fuel, &mut ih)
-        .expect("the bytecode engine compiles this module (no declining op)");
+    let mut ih = Host::new();
+    let iposix = Posix::new_runtime(3 * win / 4, win, Vec::new());
+    extra(&mut ih, &iposix);
+    let ran = run_posix_runtime(&raw, &iposix, temen_runtime::RunMode::Cooperative, false);
     let (result, exited) = match ran {
         Ok(v) => (v, None),
         Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
@@ -276,23 +329,12 @@ fn run_bytecode_parallel_setup(src: &str, extra: impl Fn(&mut Host, &Posix)) -> 
             .memory
             .expect("the frontend declares a window")
             .size_log2;
-    let mut ih = Host::new();
-    let (iposix, ipx) = setup(&mut ih, win);
-    extra(&mut ih, &iposix);
     verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    bind_shim(&raw, &mut ih, ipx);
-    let mut fuel = 200_000_000u64;
-    let ran = temen_interp::bytecode::compile_and_run_capture_over_parallel_with_host(
-        &raw,
-        0,
-        &[],
-        &mut fuel,
-        &[],
-        None,
-        &mut ih,
-    )
-    .expect("the bytecode engine compiles this module (no declining op)");
-    let (result, exited) = match ran.0 {
+    let mut ih = Host::new();
+    let iposix = Posix::new_runtime(3 * win / 4, win, Vec::new());
+    extra(&mut ih, &iposix);
+    let ran = run_posix_runtime(&raw, &iposix, temen_runtime::RunMode::Parallel, false);
+    let (result, exited) = match ran {
         Ok(v) => (v, None),
         Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
         Err(e) => panic!("bytecode-parallel trapped: {e:?}\n--- IR ---\n{ir}"),
@@ -1301,15 +1343,6 @@ int main(void) {{
     // A fresh host per leg: interactive stdin granted FIRST (same handle every time), the
     // personality after, the doorbell armed so the all-parked coop run BLOCKS for the `^C` instead
     // of faulting as a deadlock, then the shim bound.
-    let build = |ih: &mut Host| -> Posix {
-        let h = ih.grant_stream(temen_interp::StreamRole::In);
-        assert_eq!(h, stdin_h, "deterministic stdin grant");
-        ih.stdin_block = true;
-        let (posix, px) = setup(ih, win);
-        ih.arm_external_wake();
-        bind_shim(&raw, ih, px);
-        posix
-    };
     // The embedder "terminal": hold fire until the guest's readiness byte, then raise SIGINT until
     // the run ends (#796 — a pre-handler ^C is fatal).
     let spawn_terminal = |posix: Posix, done: std::sync::Arc<AtomicBool>| {
@@ -1323,56 +1356,74 @@ int main(void) {{
             }
         })
     };
-
-    // ▶ Cooperative driver: park (`BlockedStdin`) → bell-block → sweep-interrupt → `-EINTR` re-run.
-    {
-        let mut ih = Host::new();
-        let posix = build(&mut ih);
+    let run_with_blocking_stdin = |mode: temen_runtime::RunMode| {
+        let posix = Posix::new_runtime(3 * win / 4, win, Vec::new());
         let done = std::sync::Arc::new(AtomicBool::new(false));
         let terminal = spawn_terminal(posix.clone(), std::sync::Arc::clone(&done));
-        let mut fuel = 200_000_000u64;
-        let ran =
-            temen_interp::bytecode::compile_and_run_with_host(&raw, 0, &[], &mut fuel, &mut ih)
-                .expect("the bytecode engine compiles this module (no declining op)");
+        let std_pb = temen_runtime::StdPowerbox::new(Vec::new());
+        std_pb.set_stdin_blocking(true);
+        let mut cfg = temen_runtime::RunConfig {
+            mode,
+            caps: std_pb,
+            reserved_size_log2: Some(temen_ir::default_reserved_log2()),
+            initial_grants: vec![temen_runtime::InitialGrant {
+                name: "stdin".to_string(),
+                kind: temen_runtime::GrantKind::Host {
+                    type_id: temen_ir::cap_id::STREAM,
+                    inner_handle: temen_runtime::STD_HANDLE_STDIN,
+                },
+            }],
+            ..temen_runtime::RunConfig::default()
+        };
+        cfg.limits.fuel = 200_000_000;
+        posix.configure_run(&mut cfg);
+        cfg.import_slot_rules = raw
+            .imports
+            .iter()
+            .map(|i| {
+                temen_posix::resolve_import(&i.name).map(|c| {
+                    temen_runtime::powerbox::ImportSlotRule::NamedOp {
+                        grant_name: "posix".to_string(),
+                        op: c.op,
+                    }
+                })
+            })
+            .collect();
+        cfg.external_wake = true;
+        let out = temen_runtime::run_module(&raw, 0, &[], cfg)
+            .expect("the bytecode engine compiles this module (no declining op)");
         done.store(true, Ordering::Relaxed);
         terminal.join().expect("terminal thread");
-        match ran {
-            Ok(v) => assert_eq!(
-                v,
-                vec![Value::I32(42)],
-                "coop: the ^C completed the parked interactive stdin read with -EINTR and ran the handler"
-            ),
-            Err(e) => panic!("coop bytecode trapped: {e:?}\n{ir}"),
+        match out.exit {
+            temen_kernel::ContextExit::Returned(v) => Ok(v
+                .into_iter()
+                .map(|x| Value::I32(x as i32))
+                .collect::<Vec<_>>()),
+            temen_kernel::ContextExit::Exited(c) => Err(Trap::Exit(c)),
+            temen_kernel::ContextExit::Trapped(t) => {
+                Err(Trap::from_code(t.code()).unwrap_or(Trap::CapFault))
+            }
         }
+    };
+
+    // ▶ Cooperative driver: park (`BlockedStdin`) → bell-block → sweep-interrupt → `-EINTR` re-run.
+    match run_with_blocking_stdin(temen_runtime::RunMode::Cooperative) {
+        Ok(v) => assert_eq!(
+            v,
+            vec![Value::I32(42)],
+            "coop: the ^C completed the parked interactive stdin read with -EINTR and ran the handler"
+        ),
+        Err(e) => panic!("coop bytecode trapped: {e:?}\n{ir}"),
     }
 
     // ▶ Parallel driver: the stdin poll loop breaks on the interrupt; the re-run `-EINTR`s.
-    {
-        let mut ih = Host::new();
-        let posix = build(&mut ih);
-        let done = std::sync::Arc::new(AtomicBool::new(false));
-        let terminal = spawn_terminal(posix.clone(), std::sync::Arc::clone(&done));
-        let mut fuel = 200_000_000u64;
-        let ran = temen_interp::bytecode::compile_and_run_capture_over_parallel_with_host(
-            &raw,
-            0,
-            &[],
-            &mut fuel,
-            &[],
-            None,
-            &mut ih,
-        )
-        .expect("the bytecode engine compiles this module (no declining op)");
-        done.store(true, Ordering::Relaxed);
-        terminal.join().expect("terminal thread");
-        match ran.0 {
-            Ok(v) => assert_eq!(
-                v,
-                vec![Value::I32(42)],
-                "parallel: the ^C completed the parked interactive stdin read with -EINTR and ran the handler"
-            ),
-            Err(e) => panic!("bytecode-parallel trapped: {e:?}\n{ir}"),
-        }
+    match run_with_blocking_stdin(temen_runtime::RunMode::Parallel) {
+        Ok(v) => assert_eq!(
+            v,
+            vec![Value::I32(42)],
+            "parallel: the ^C completed the parked interactive stdin read with -EINTR and ran the handler"
+        ),
+        Err(e) => panic!("bytecode-parallel trapped: {e:?}\n{ir}"),
     }
 }
 
@@ -3184,9 +3235,8 @@ fn stage_executable(host: &mut Host, posix: &Posix, path: &str, src: &str) {
     let ir = c_to_ir_child(src);
     let m = parse_module_raw(&ir).expect("parse command");
     verify_module(&m).expect("verify command");
-    let wl = m.memory.expect("command window").size_log2;
-    let h = host.grant_module(&m);
-    posix.register_executable(path, h, wl);
+    posix.register_executable_module(path, std::sync::Arc::new(m));
+    posix.grant_registered_modules(host);
 }
 
 /// #1665 — **a crashed command says where it crashed.** A fork twin's trap does not propagate: its
@@ -4334,44 +4384,7 @@ fn run_interp_terminal(
 /// pump's all-parked deadlock (`ThreadFault`) — the doorbell block at that point, woken by the
 /// feed-time pipe-wake ring, is exactly what this harness witnesses.
 fn run_bytecode_terminal(src: &str, feeds: Vec<(u64, Vec<u8>)>) -> Effects {
-    let ir = c_to_ir(src);
-    let raw = parse_module_raw(&ir)
-        .unwrap_or_else(|e| panic!("parse IR failed: {e:?}\n--- IR ---\n{ir}"));
-    let win = 1u64
-        << raw
-            .memory
-            .expect("the frontend declares a window")
-            .size_log2;
-    let mut ih = Host::new();
-    let (iposix, ipx) = setup(&mut ih, win);
-    iposix.enable_terminal(&mut ih);
-    ih.arm_external_wake();
-    verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    bind_shim(&raw, &mut ih, ipx);
-    let feeder = {
-        let px = iposix.clone();
-        std::thread::spawn(move || {
-            for (delay, bytes) in feeds {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-                px.feed_terminal(&bytes);
-            }
-        })
-    };
-    let mut fuel = 200_000_000u64;
-    let ran = temen_interp::bytecode::compile_and_run_with_host(&raw, 0, &[], &mut fuel, &mut ih)
-        .expect("the bytecode engine compiles this module (no declining op)");
-    let (result, exited) = match ran {
-        Ok(v) => (v, None),
-        Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
-        Err(e) => panic!("bytecode trapped: {e:?}\n--- IR ---\n{ir}"),
-    };
-    feeder.join().expect("feeder thread");
-    Effects {
-        result,
-        exited,
-        stdout: iposix.stdout(),
-        file_f: iposix.read_file("f"),
-    }
+    run_bytecode_terminal_setup(src, feeds, |_, _| {})
 }
 
 /// [`run_interp_terminal`] with a `|host, posix|` setup callback (e.g. `stage_executable`) — the
@@ -4434,13 +4447,11 @@ fn run_bytecode_terminal_setup(
             .memory
             .expect("the frontend declares a window")
             .size_log2;
-    let mut ih = Host::new();
-    let (iposix, ipx) = setup(&mut ih, win);
-    iposix.enable_terminal(&mut ih);
-    ih.arm_external_wake();
-    extra(&mut ih, &iposix);
     verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n--- IR ---\n{ir}"));
-    bind_shim(&raw, &mut ih, ipx);
+    let mut ih = Host::new();
+    let iposix = Posix::new_runtime(3 * win / 4, win, Vec::new());
+    iposix.enable_terminal_runtime();
+    extra(&mut ih, &iposix);
     let feeder = {
         let px = iposix.clone();
         std::thread::spawn(move || {
@@ -4450,9 +4461,7 @@ fn run_bytecode_terminal_setup(
             }
         })
     };
-    let mut fuel = 200_000_000u64;
-    let ran = temen_interp::bytecode::compile_and_run_with_host(&raw, 0, &[], &mut fuel, &mut ih)
-        .expect("the bytecode engine compiles this module (no declining op)");
+    let ran = run_posix_runtime(&raw, &iposix, temen_runtime::RunMode::Cooperative, true);
     let (result, exited) = match ran {
         Ok(v) => (v, None),
         Err(Trap::Exit(c)) => (Vec::new(), Some(c)),
@@ -6008,6 +6017,7 @@ int main(void){
     long hh = px_h_(r);
     if (hh >= 0){ long n = __vm_read((int)hh, b, 8); return n <= 0 ? 20 : 7; }
     if (r == -85 || r == -4) continue;   /* ERESTART/EINTR: re-issue */
+    if (r >= 0) return r == 0 ? 20 : 7;
     return 30;
   }
 }
@@ -7236,7 +7246,7 @@ fn c_terminal_coop_session_suspends_on_idle_and_resumes_on_feed() {
 }
 
 fn terminal_session(parallel: bool) {
-    use temen_interp::bytecode::{CoopEvent, CoopRun};
+    use temen_runtime::driver::{CoopPump, PumpStep};
     let src = format!(
         "{PIPE_SHIM}\n\
 static char b[8];\n\
@@ -7256,55 +7266,53 @@ int main(void) {{\n\
             .expect("the frontend declares a window")
             .size_log2;
     verify_module(&raw).unwrap_or_else(|e| panic!("verify failed: {e:?}\n{ir}"));
-    let mut ih = Host::new();
-    let (posix, px) = setup(&mut ih, win);
-    posix.enable_terminal(&mut ih);
-    // Deliberately NO `arm_external_wake`: the session shape needs no doorbell.
-    bind_shim(&raw, &mut ih, px);
-    let fuel = 200_000_000;
-    let run = if parallel {
-        CoopRun::new_parallel(
-            &raw,
-            0,
-            &[],
-            fuel,
-            ih,
-            &[],
-            temen_ir::default_reserved_log2(),
-            None,
-            true,
-        )
-    } else {
-        CoopRun::new(&raw, 0, &[], fuel, ih, None)
+    let posix = Posix::new_runtime(3 * win / 4, win, Vec::new());
+    posix.enable_terminal_runtime();
+    let mut cfg = temen_runtime::RunConfig {
+        mode: if parallel {
+            temen_runtime::RunMode::Parallel
+        } else {
+            temen_runtime::RunMode::Cooperative
+        },
+        reserved_size_log2: Some(temen_ir::default_reserved_log2()),
+        ..temen_runtime::RunConfig::default()
     };
-    let mut run = run
-        .expect("the bytecode engine compiles this module")
-        .expect("the run schedules");
+    cfg.limits.fuel = 200_000_000;
+    posix.configure_run(&mut cfg);
+    let mut run = CoopPump::new(
+        temen_runtime::compile_bytecode(&raw).expect("the bytecode engine compiles this module"),
+        0,
+        &[],
+        cfg,
+    )
+    .expect("the run schedules");
     assert!(
-        matches!(run.run(), CoopEvent::Idle { .. }),
+        matches!(run.pump(), PumpStep::Idle { .. }),
         "parallel {parallel}: the first terminal read parks and the run yields Idle"
     );
     posix.feed_terminal(b"h"); // canonical mode: buffered, nothing deposited
     assert!(
-        matches!(run.run(), CoopEvent::Idle { .. }),
+        matches!(run.pump(), PumpStep::Idle { .. }),
         "parallel {parallel}: a partial line deposits nothing — the re-settle finds the reader \
          still parked, Idle again"
     );
     posix.feed_terminal(b"i\n"); // the completed line is deposited (and echoed)
     assert!(
-        matches!(run.run(), CoopEvent::Idle { .. }),
+        matches!(run.pump(), PumpStep::Idle { .. }),
         "parallel {parallel}: the line was read (3 bytes); the second read parks — Idle"
     );
     posix.feed_terminal(b"\x04"); // ^D on an empty line: one-shot EOF
-    match run.run() {
-        CoopEvent::Done(v) => assert_eq!(
-            v,
-            vec![Value::I32(42)],
-            "parallel {parallel}: both reads completed across the suspensions"
-        ),
-        CoopEvent::Idle { .. } => panic!("parallel {parallel}: still idle after ^D"),
-        CoopEvent::Trapped(t) => panic!("parallel {parallel}: trapped: {t:?}"),
-        _ => panic!("parallel {parallel}: unexpected tier-up/invoke event on a plain run"),
+    match run.pump() {
+        PumpStep::Done(out) => match out.exit {
+            temen_kernel::ContextExit::Returned(v) => assert_eq!(
+                v,
+                vec![42],
+                "parallel {parallel}: both reads completed across the suspensions"
+            ),
+            other => panic!("parallel {parallel}: unexpected exit: {other:?}"),
+        },
+        PumpStep::Idle { .. } => panic!("parallel {parallel}: still idle after ^D"),
+        _ => panic!("parallel {parallel}: unexpected pump step on a plain run"),
     }
     assert_eq!(
         posix.stdout(),
@@ -7344,43 +7352,48 @@ fn run_stopping(
     let raw = raw.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut ih = Host::new();
-        let (posix, px) = setup(&mut ih, win);
-        bind_shim(&raw, &mut ih, px);
-        if arm {
-            ih.arm_external_wake();
-        }
         let over = std::sync::Arc::new(AtomicBool::new(false));
-        let embedder = embedder.map(|e| {
-            let (posix, over) = (posix.clone(), std::sync::Arc::clone(&over));
-            std::thread::spawn(move || e(posix, over))
-        });
-        let mut fuel = 200_000_000u64;
         let r = match exec {
-            Executor::TreeWalk => run_with_host(&raw, 0, &[], &mut fuel, &mut ih),
-            Executor::Pump => {
-                temen_interp::bytecode::compile_and_run_with_host(&raw, 0, &[], &mut fuel, &mut ih)
-                    .expect("the bytecode engine compiles this module")
+            Executor::TreeWalk => {
+                let mut ih = Host::new();
+                let (posix, px) = setup(&mut ih, win);
+                bind_shim(&raw, &mut ih, px);
+                if arm {
+                    ih.arm_external_wake();
+                }
+                let embedder = embedder.map(|e| {
+                    let (posix, over) = (posix.clone(), std::sync::Arc::clone(&over));
+                    std::thread::spawn(move || e(posix, over))
+                });
+                let mut fuel = 200_000_000u64;
+                let res = run_with_host(&raw, 0, &[], &mut fuel, &mut ih);
+                over.store(true, Ordering::Relaxed);
+                if let Some(e) = embedder {
+                    e.join().unwrap();
+                }
+                drop(posix);
+                res
             }
-            Executor::Parallel => {
-                temen_interp::bytecode::compile_and_run_capture_over_parallel_with_host(
-                    &raw,
-                    0,
-                    &[],
-                    &mut fuel,
-                    &[],
-                    None,
-                    &mut ih,
-                )
-                .expect("the bytecode engine compiles this module")
-                .0
+            Executor::Pump | Executor::Parallel => {
+                let posix = Posix::new_runtime(3 * win / 4, win, Vec::new());
+                let embedder = embedder.map(|e| {
+                    let (posix, over) = (posix.clone(), std::sync::Arc::clone(&over));
+                    std::thread::spawn(move || e(posix, over))
+                });
+                let mode = if matches!(exec, Executor::Parallel) {
+                    temen_runtime::RunMode::Parallel
+                } else {
+                    temen_runtime::RunMode::Cooperative
+                };
+                let res = run_posix_runtime(&raw, &posix, mode, arm);
+                over.store(true, Ordering::Relaxed);
+                if let Some(e) = embedder {
+                    e.join().unwrap();
+                }
+                drop(posix);
+                res
             }
         };
-        over.store(true, Ordering::Relaxed);
-        if let Some(e) = embedder {
-            e.join().unwrap();
-        }
-        drop(posix);
         let _ = tx.send(r);
     });
     rx.recv_timeout(std::time::Duration::from_secs(60))

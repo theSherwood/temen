@@ -9,10 +9,12 @@
 //! the grant is a `call.cap`, not a window access.
 
 use std::sync::{Arc, Mutex};
-use temen_interp::put_results;
-
-use temen_interp::{
-    bytecode, ForkedProc, Host, HostProc, HostProcGrant, ProcHandler, Region, Value,
+use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem};
+use temen_mem::Region;
+use temen_runtime::{
+    compile_bytecode,
+    powerbox::{GrantKind, InitialGrant},
+    CapHandler, RunConfig,
 };
 use temen_wasm_jit::compile_module_reactor;
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
@@ -53,59 +55,60 @@ fn parse() -> temen_ir::Module {
     m
 }
 
-// A fresh host holding the granted counter cap registered as `"fs"` (the shape a shared memfs takes),
-// plus the shared counter so a call from inside the child is observable.
-fn granted_host() -> (Host, Arc<Mutex<i64>>) {
-    let counter = Arc::new(Mutex::new(0i64));
-    let mut host = Host::new();
-    let c1 = Arc::clone(&counter);
-    let handler: HostProc = Box::new(move |_op, _args, out, _mem, _| {
-        let mut c = c1.lock().unwrap();
+struct CounterCap(Arc<Mutex<i64>>);
+impl CapHandler for CounterCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        _args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        let mut c = self.0.lock().unwrap();
         *c += 1;
-        put_results(out, &[*c])
-    });
-    let c2 = Arc::clone(&counter);
-    let fork = Arc::new(move |_pid: u64| {
-        let c = Arc::clone(&c2);
-        Some(ForkedProc::shared(
-            ProcHandler::Sync(Box::new(move |_op, _args, out, _mem, _| {
-                let mut c = c.lock().unwrap();
-                *c += 1;
-                put_results(out, &[*c])
-            })),
-            temen_interp::CapState::Stateless,
-        ))
-    });
-    let h = host.grant_host_proc(
-        HostProcGrant::new(
-            ProcHandler::Sync(handler),
-            temen_interp::CapState::Stateless,
-        )
-        .forkable(fork),
-    );
-    host.register_cap_name("fs", h);
-    (host, counter)
+        CapOutcome::Ready(vec![*c])
+    }
+}
+
+fn granted_cfg(counter: Arc<Mutex<i64>>, back: Arc<Region>, seed: bool) -> RunConfig {
+    RunConfig {
+        caps: Arc::new(CounterCap(counter)),
+        initial_grants: vec![InitialGrant {
+            name: "fs".into(),
+            kind: GrantKind::Host {
+                type_id: 13,
+                inner_handle: 0,
+            },
+        }],
+        external_region: Some(back),
+        external_region_seed: seed,
+        ..RunConfig::default()
+    }
 }
 
 /// Interpreter oracle: run `f0` over a flat window with the granted host — `f1`'s `call.cap` resolves
 /// `"fs"` inline. Returns `f0(arg)`.
 fn oracle(m: &temen_ir::Module, arg: i64) -> (i64, i64) {
-    let (mut host, counter) = granted_host();
-    let prog = bytecode::SharedProgram::compile(m).expect("compile");
+    let counter = Arc::new(Mutex::new(0i64));
+    let eng = compile_bytecode(m).expect("compile");
     let mut backing = vec![0u8; WIN_SIZE as usize].into_boxed_slice();
     // SAFETY: `backing` outlives the run; the region is this call's exclusive window.
     let back = Arc::new(unsafe { Region::shared(backing.as_mut_ptr(), WIN_SIZE) });
-    let mut fuel = u64::MAX;
-    let r = prog
-        .run_over(0, &[Value::I64(arg)], &mut fuel, back, &mut host, true)
-        .expect("oracle run");
-    let out = match r.first() {
-        Some(Value::I64(x)) => *x,
-        Some(Value::I32(x)) => *x as i64,
-        _ => panic!("oracle result"),
+    let out = temen_runtime::run(
+        eng,
+        0,
+        &[arg],
+        granted_cfg(Arc::clone(&counter), back, true),
+    );
+    let val = match out.exit {
+        ContextExit::Returned(vals) => vals[0],
+        other => panic!("oracle result: {other:?}"),
     };
     let cval = *counter.lock().unwrap();
-    (out, cval)
+    (val, cval)
 }
 
 /// JIT run: `f0` on wasmi; `f1` bounces cross-tier and runs on the interpreter **over the granted
@@ -118,9 +121,8 @@ fn jit_run(m: &temen_ir::Module, arg: i64) -> (i64, i64) {
         "f0 emits; the call.cap leaf f1 is cross-tier"
     );
 
-    let (host, counter) = granted_host();
-    let host = Arc::new(Mutex::new(host));
-    let prog = Arc::new(bytecode::SharedProgram::compile(m).expect("compile"));
+    let counter = Arc::new(Mutex::new(0i64));
+    let eng_cb = compile_bytecode(m).expect("compile");
 
     let engine = Engine::default();
     let module = WModule::new(&engine, &wasm).expect("emitted wasm validates");
@@ -133,8 +135,7 @@ fn jit_run(m: &temen_ir::Module, arg: i64) -> (i64, i64) {
         .unwrap();
 
     let mem = memory;
-    let prog_cb = Arc::clone(&prog);
-    let host_cb = Arc::clone(&host);
+    let counter_cb = Arc::clone(&counter);
     let mod_cb = Arc::new(m.clone());
     linker
         .func_wrap(
@@ -145,20 +146,14 @@ fn jit_run(m: &temen_ir::Module, arg: i64) -> (i64, i64) {
                   args_ptr: i32|
                   -> Result<(), wasmi::Error> {
                 let callee = &mod_cb.funcs[func as usize];
-                let args: Vec<Value> = {
+                let args: Vec<i64> = {
                     let data = mem.data(&caller);
                     let mut off = args_ptr as usize;
-                    callee
-                        .params
-                        .iter()
-                        .map(|t| {
+                    (0..callee.params.len())
+                        .map(|_| {
                             let o = off;
                             off += 8;
-                            let raw = u64::from_le_bytes(data[o..o + 8].try_into().unwrap());
-                            match t {
-                                temen_ir::ValType::I32 => Value::I32(raw as i32),
-                                _ => Value::I64(raw as i64),
-                            }
+                            i64::from_le_bytes(data[o..o + 8].try_into().unwrap())
                         })
                         .collect()
                 };
@@ -166,28 +161,24 @@ fn jit_run(m: &temen_ir::Module, arg: i64) -> (i64, i64) {
                 // SAFETY: single-threaded; the 2-page wasm memory outlives the call and does not grow.
                 let back =
                     Arc::new(unsafe { Region::shared(base.add(WIN_BASE as usize), WIN_SIZE) });
-                let mut fuel = u64::MAX;
-                let r = prog_cb
-                    .run_over(
-                        func as u32,
-                        &args,
-                        &mut fuel,
-                        back,
-                        &mut host_cb.lock().unwrap(),
-                        false,
-                    )
-                    .map_err(|_| {
-                        wasmi::Error::from(wasmi::core::TrapCode::UnreachableCodeReached)
-                    })?;
+                let out = temen_runtime::run(
+                    eng_cb.clone(),
+                    func as u32,
+                    &args,
+                    granted_cfg(Arc::clone(&counter_cb), back, false),
+                );
+                let vals = match out.exit {
+                    ContextExit::Returned(v) => v,
+                    _ => {
+                        return Err(wasmi::Error::from(
+                            wasmi::core::TrapCode::UnreachableCodeReached,
+                        ))
+                    }
+                };
                 let data = mem.data_mut(&mut caller);
                 let mut off = args_ptr as usize;
-                for v in &r {
-                    let raw = match v {
-                        Value::I32(x) => *x as u32 as u64,
-                        Value::I64(x) => *x as u64,
-                        _ => 0,
-                    };
-                    data[off..off + 8].copy_from_slice(&raw.to_le_bytes());
+                for &raw in &vals {
+                    data[off..off + 8].copy_from_slice(&(raw as u64).to_le_bytes());
                     off += 8;
                 }
                 Ok(())

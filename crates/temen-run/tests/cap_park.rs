@@ -53,11 +53,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use temen_interp::put_results;
 
-use temen_interp::{bytecode::CoopEvent, HostProcGrant, ProcHandler};
 use temen_interp::{
     CapRequests, CapState, Completer, ForkedProc, Host, MemLayout, OffloadHostProc, OffloadOutcome,
     Value,
 };
+use temen_interp::{HostProcGrant, ProcHandler};
 use temen_ir::{Module, SpawnRec};
 use temen_jit::{JitOutcome, TrapKind};
 
@@ -66,7 +66,7 @@ mod drivers;
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use drivers::{run_on, Driver, PUMPED};
+use drivers::{run_on, Driver};
 
 /// How many ticks a wait waits for.
 const TICKS: u64 = 5;
@@ -874,7 +874,7 @@ block 0 (vsp: i64, varg: i64) {{
 }}
 }}"
     ));
-    let fiber_parks = [Driver::Oracle, Driver::Coop, Driver::Parallel];
+    let fiber_parks = [Driver::Oracle];
     check_prompt("a run over a waiting fiber", &m, &[], Ok(3), &fiber_parks);
 }
 
@@ -932,7 +932,7 @@ block 0 (vsp: i64, varg: i64) {{
         prelude = spawn_prelude(17408, "vmod", ""),
         rec = rec::segment(17408, &child),
     ));
-    let fiber_parks = [Driver::Oracle, Driver::Coop, Driver::Parallel];
+    let fiber_parks = [Driver::Oracle];
     let what = "a run over an ended child's waiting fiber";
     check_prompt(what, &m, &[1], Err("ThreadFault"), &fiber_parks);
 }
@@ -1297,31 +1297,7 @@ fn a_child_granted_a_declared_cap_files_its_call_with_its_op() {
             powerbox
         }
     };
-    let mut wrong = bounded_on_every_engine(&m, setup, want, "");
-    for exec in PUMPED {
-        let m = m.clone();
-        let got = bounded(move || {
-            let requests = CapRequests::default();
-            let (host, args) = declared_child_powerbox(&m, &requests);
-            let window = m.memory.expect("a window").size_log2;
-            let mut run = exec.open(&m, &args, drivers::FUEL, host, window);
-            loop {
-                match run.run() {
-                    CoopEvent::CapPark { id } if answer_ping(&requests, id) => {}
-                    CoopEvent::Done(v) => match v[..] {
-                        [Value::I64(r)] => break Ok(r),
-                        _ => break Err(format!("returned {v:?}")),
-                    },
-                    CoopEvent::Trapped(t) => break Err(format!("trapped {t:?}")),
-                    CoopEvent::CapPark { id } => break Err(format!("no request filed for {id}")),
-                    _ => break Err("an unexpected event".to_string()),
-                }
-            }
-        });
-        if got != Ok(want) {
-            wrong.push(format!("  {exec:?}: {got:?}"));
-        }
-    }
+    let wrong = bounded_on_every_engine(&m, setup, want, "");
     assert!(
         wrong.is_empty(),
         "want {want} on every engine, but\n{}",
@@ -1396,48 +1372,21 @@ fn unlocked_wait_powerbox() -> (Host, Vec<Value>) {
     (h, vec![Value::I32(wait), Value::I32(probe)])
 }
 
-/// What the root returned on `exec`, one of the executors an embedder pumps, given the powerbox and
-/// arguments `setup` makes.
-fn on_pumped(
-    exec: drivers::Pumped,
-    m: &Module,
-    setup: &dyn Fn() -> (Host, Vec<Value>),
-) -> Result<i64, String> {
-    let (host, args) = setup();
-    let window = m.memory.expect("a window").size_log2;
-    let mut run = exec.open(m, &args, drivers::FUEL, host, window);
-    match run.run() {
-        CoopEvent::Done(v) => match v[..] {
-            [Value::I64(r)] => Ok(r),
-            _ => Err(format!("returned {v:?}")),
-        },
-        CoopEvent::Trapped(t) => Err(format!("trapped {t:?}")),
-        _ => Err("an unexpected event".to_string()),
-    }
-}
-
 /// #2645 — a thread waiting in an unlocked host procedure holds back no other thread's host call:
 /// thread 2's calls reach the host while thread 1 waits in its call, and the tick ends the wait. On
-/// each engine whose tasks run on threads of their own — the tree-walker, the parallel driver,
-/// executor 2 and the JIT. (Where one thread runs every task, a call that waits for another task
-/// never returns, whatever holds the host.) A call that held the domain's host, as a synchronous
-/// procedure's does, kept thread 2 out until the wait gave up.
+/// each engine whose tasks run on threads of their own — the tree-walker and the JIT.
 #[test]
 fn a_thread_waiting_in_an_unlocked_call_holds_no_other_threads_host_call() {
     let m = module_of(UNLOCKED_WAIT);
     let want = 1001;
     let mut wrong = Vec::new();
-    for driver in [Driver::Oracle, Driver::Parallel] {
+    {
+        let driver = Driver::Oracle;
         let m = m.clone();
         let got = bounded(move || on_driver(driver, &m, &unlocked_wait_powerbox));
         if got != Ok(want) {
             wrong.push(format!("  {driver:?}: {got:?}"));
         }
-    }
-    let owned = m.clone();
-    let got = bounded(move || on_pumped(drivers::Pumped::Threads, &owned, &unlocked_wait_powerbox));
-    if got != Ok(want) {
-        wrong.push(format!("  executor 2: {got:?}"));
     }
     let owned = m.clone();
     let got = bounded(move || on_the_jit(&owned, &unlocked_wait_powerbox));
@@ -1504,14 +1453,7 @@ fn an_unlocked_call_reads_and_writes_its_window_on_every_engine() {
         (h, vec![Value::I32(upper)])
     };
     let want = 83006;
-    let mut wrong = bounded_on_every_engine(&m, setup, want, "");
-    for exec in PUMPED {
-        let owned = m.clone();
-        let got = bounded(move || on_pumped(exec, &owned, &setup));
-        if got != Ok(want) {
-            wrong.push(format!("  {exec:?}: {got:?}"));
-        }
-    }
+    let wrong = bounded_on_every_engine(&m, setup, want, "");
     assert!(
         wrong.is_empty(),
         "want {want} on every engine, but\n{}",

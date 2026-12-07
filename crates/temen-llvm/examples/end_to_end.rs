@@ -23,7 +23,7 @@ use std::hint::black_box;
 use std::process::Command;
 use std::time::Instant;
 
-use temen_interp::{bytecode, Value};
+use temen_interp::Value;
 
 // (name, large_fast, large_bc, large_tw, src). The JIT recompiles every call (~6 ms), so it needs a
 // big `n` for the compile to wash out of the per-iter subtraction; the interpreters are 20–150× slower
@@ -239,17 +239,14 @@ fn main() {
             )
             .unwrap()[0],
         );
-        let mut fuel = u64::MAX;
-        let bc_chk = as_i64(
-            bytecode::compile_and_run(
-                &t.module,
-                e,
-                &[Value::I64(sp), Value::I64(VERIFY_N)],
-                &mut fuel,
-            )
-            .expect("bytecode supports program")
-            .unwrap()[0],
+        let bc_eng = temen_runtime::compile_bytecode(&t.module).expect("bytecode supports program");
+        let bc_out = temen_runtime::run(
+            bc_eng.clone(),
+            e,
+            &[sp, VERIFY_N],
+            temen_runtime::RunConfig::default(),
         );
+        let bc_chk = temen_runtime::exit_values(&bc_out.exit).expect("bytecode")[0];
         let jit_chk = match temen_jit::compile_and_run(&t.module, e, &[sp, VERIFY_N]).unwrap() {
             temen_jit::JitOutcome::Returned(v) => v[0],
             o => panic!("jit: {o:?}"),
@@ -265,12 +262,11 @@ fn main() {
             black_box(temen_jit::compile_and_run(&t.module, e, &[sp, n]).unwrap());
         });
         let bc_ns = per_iter(large_bc, |n| {
-            let mut fuel = u64::MAX;
-            let r = bytecode::compile_and_run(
-                &t.module,
+            let r = temen_runtime::run(
+                bc_eng.clone(),
                 e,
-                &[Value::I64(sp), Value::I64(n)],
-                &mut fuel,
+                &[sp, n],
+                temen_runtime::RunConfig::default(),
             );
             black_box(&r);
         });

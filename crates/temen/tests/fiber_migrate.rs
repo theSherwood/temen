@@ -305,45 +305,36 @@ fn windowed(src: &str) -> temen_ir::Module {
     module(&format!("memory 16\n{src}"))
 }
 
-fn i64_result(r: Result<Vec<Value>, Trap>) -> Result<i64, Trap> {
-    r.map(|vals| match vals.as_slice() {
-        [Value::I64(v)] => *v,
-        other => panic!("expected one i64 result, got {other:?}"),
-    })
-}
-
 /// The bytecode engine's cooperative driver.
 fn bytecode_coop(src: &str) -> Result<i64, Trap> {
-    let mut f = 10_000_000u64;
-    let (r, _) =
-        temen_interp::bytecode::compile_and_run_capture(&windowed(src), 0, &[], &mut f, &[])
-            .expect("bytecode compiles the fixture");
-    i64_result(r)
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = 10_000_000;
+    cfg.mode = temen_runtime::RunMode::Cooperative;
+    let out = temen_runtime::run_module(&windowed(src), 0, &[], cfg)
+        .expect("bytecode compiles the fixture");
+    match out.exit {
+        temen_kernel::ContextExit::Returned(v) => Ok(v[0]),
+        temen_kernel::ContextExit::Trapped(t) => {
+            Err(Trap::from_code(t.code()).unwrap_or(Trap::Malformed))
+        }
+        temen_kernel::ContextExit::Exited(c) => Err(Trap::Exit(c)),
+    }
 }
 
 /// The bytecode engine's parallel driver: one OS thread per vCPU over one shared window.
 fn bytecode_parallel(src: &str) -> Result<i64, Trap> {
-    let size = 1usize << 16;
-    let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
-    // SAFETY: non-zero layout; the buffer is this window's alone until freed below.
-    let base = unsafe { std::alloc::alloc_zeroed(layout) };
-    assert!(!base.is_null());
-    // SAFETY: `base` is `size` valid 8-aligned bytes, freed only after the region is dropped.
-    let back = std::sync::Arc::new(unsafe { temen_interp::Region::shared(base, size as u64) });
-    let mut f = 10_000_000u64;
-    let (r, _) = temen_interp::bytecode::compile_and_run_capture_over_parallel(
-        &windowed(src),
-        0,
-        &[],
-        &mut f,
-        &[],
-        Some(std::sync::Arc::clone(&back)),
-    )
-    .expect("bytecode compiles the fixture");
-    drop(back);
-    // SAFETY: same layout; the region and every borrow of `base` are gone (the run joined its vCPUs).
-    unsafe { std::alloc::dealloc(base, layout) };
-    i64_result(r)
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = 10_000_000;
+    cfg.mode = temen_runtime::RunMode::Parallel;
+    let out = temen_runtime::run_module(&windowed(src), 0, &[], cfg)
+        .expect("bytecode compiles the fixture");
+    match out.exit {
+        temen_kernel::ContextExit::Returned(v) => Ok(v[0]),
+        temen_kernel::ContextExit::Trapped(t) => {
+            Err(Trap::from_code(t.code()).unwrap_or(Trap::Malformed))
+        }
+        temen_kernel::ContextExit::Exited(c) => Err(Trap::Exit(c)),
+    }
 }
 
 #[test]

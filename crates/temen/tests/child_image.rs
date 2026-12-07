@@ -14,10 +14,12 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::bytecode::{CoopEvent, CoopRun, Footprint};
-use temen_interp::{bytecode, run_capture_reserved_with_host, Host, MemLayout, Value};
+use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Value};
 use temen_ir::{child_image, Module, SpawnRec};
 use temen_jit::JitOutcome;
+use temen_runtime::driver::{CoopPump, PumpStep};
+use temen_runtime::tierup::Footprint;
+use temen_runtime::{compile_bytecode, GrantKind, InitialGrant, RunConfig};
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
@@ -172,7 +174,7 @@ fn a_child_of_the_image_runs_on_every_engine() {
 
     let (mut host, h) = powerbox();
     let mut fuel = 50_000_000u64;
-    let r = bytecode::compile_and_run_with_host(&p, 0, &h.map(Value::I32), &mut fuel, &mut host)
+    let r = temen_run::bytecode_cap_run(&p, 0, &h.map(Value::I32), &mut fuel, &mut host)
         .expect("the bytecode engine lowers the parent");
     assert_eq!(r, Ok(vec![Value::I64(42)]), "bytecode");
 
@@ -195,21 +197,39 @@ fn a_child_of_the_image_runs_on_every_engine() {
 /// root's and the module's (it held one per child before #2219).
 #[test]
 fn a_run_compiles_a_granted_module_once() {
-    let (host, h) = powerbox();
-    let mut run = CoopRun::new_reserved(
-        &parent(3),
+    let img_engine = compile_bytecode(&image()).expect("compile child image");
+    let cfg = RunConfig {
+        reserved_size_log2: Some(temen_ir::DEFAULT_RESERVED_LOG2),
+        initial_grants: vec![
+            InitialGrant {
+                name: "inst".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "mod".into(),
+                kind: GrantKind::Module(img_engine),
+            },
+            InitialGrant {
+                name: "bud".into(),
+                kind: GrantKind::OwnBudget,
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let h = [0u32, 1, 2].map(|s| i64::from(temen_ir::handles::pack(s, 1)));
+    let mut run = CoopPump::new(
+        compile_bytecode(&parent(3)).expect("the bytecode engine runs it"),
         0,
-        &h.map(Value::I32),
-        u64::MAX,
-        host,
-        None,
-        &[],
-        temen_ir::DEFAULT_RESERVED_LOG2,
+        &h,
+        cfg,
     )
-    .expect("the bytecode engine runs it")
     .expect("it starts");
-    match run.run() {
-        CoopEvent::Done(r) => assert_eq!(r, vec![Value::I64(126)]),
+    match run.pump() {
+        PumpStep::Done(out) => assert_eq!(
+            out.exit,
+            temen_kernel::ContextExit::Returned(vec![126]),
+            "sum of 3 children"
+        ),
         _ => panic!("the run did not finish"),
     }
     assert_eq!(

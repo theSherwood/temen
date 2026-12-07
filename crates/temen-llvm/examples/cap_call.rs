@@ -18,7 +18,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use temen_interp::{bytecode, Host, Value};
+use temen_interp::{Host, Value};
 use temen_ir::Module;
 
 // `(i32 clk, i32 n) -> i64`: loop `n` times, each calling `Clock.now()` (type_id 2, op 0, **0 args** —
@@ -122,7 +122,7 @@ fn time_engines(m: &Module, has_cap: bool) -> (f64, f64, f64) {
         let mut host = Host::new();
         let clk = host.grant_clock();
         let mut fuel = u64::MAX;
-        let r = bytecode::compile_and_run_with_host(m, 0, &args_iv(clk, n), &mut fuel, &mut host);
+        let r = temen_run::bytecode_cap_run(m, 0, &args_iv(clk, n), &mut fuel, &mut host);
         black_box(&r);
     });
     let jit = per_iter(|n| {

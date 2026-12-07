@@ -8,14 +8,21 @@
 //! flow is bounded by `fuel` (a stand-in for §5 metering), so it always terminates.
 #![forbid(unsafe_code)]
 
-/// Phase-1b bytecode-dispatch engine (see `INTERP_PERF.md`) — a flat, operand-resolved execution
-/// path, not yet the default; gated by the equality harness against this interpreter.
-pub mod bytecode;
+#[cfg(test)]
 mod futex_count;
-pub mod journal;
 pub mod moment;
 #[cfg(all(loom, test))]
 mod park_listen_loom;
+
+pub(crate) fn child_entry_args(arity: usize, inst: i32, space: i32) -> Vec<Value> {
+    temen_ir::child_entry_handles(arity, inst, space)
+        .map(Value::I64)
+        .collect()
+}
+
+pub(crate) fn read_spawn_rec(m: &Mem, rp: u64) -> Result<temen_ir::SpawnRec, Trap> {
+    temen_ir::SpawnRec::parse(&m.read_window(rp, temen_ir::SPAWN_REC_LEN)?).ok_or(Trap::CapFault)
+}
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
@@ -838,26 +845,6 @@ pub struct Inspector {
 /// Capture a checkpoint at most every this many ops. Small enough that `step_back` replays a bounded
 /// tail, large enough that the per-checkpoint snapshot (frames + window bytes) amortizes well.
 const SEEK_CHECKPOINT_STRIDE: u64 = 1024;
-
-/// The undo journal's compact record of the host's run-mutable state at one op (#1557) — a handful of
-/// scalars plus the lengths of the append-only buffers, so it is `Copy` and O(1) to take and to put
-/// back. See [`Host::journal_cursor`] for why this exists rather than a [`HostReplaySubstate`] clone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HostCursor {
-    pub(crate) stdin_pos: usize,
-    pub(crate) stdout_len: usize,
-    pub(crate) stderr_len: usize,
-    pub(crate) clock_ns: i64,
-    pub(crate) cap_consumed: usize,
-    pub(crate) cap_record_len: usize,
-    /// #2113 — the host's half of its window's accounting ([`WindowHeld`]): the tree an undo puts
-    /// back holds the charges, this what they are for.
-    pub(crate) held: WindowHeld,
-    /// The `Jit` tables' [`compile_mark`](Host::jit_compile_mark) — not restored but compared: a
-    /// `compile` adds a unit and a `JitCode` handle, which a cursor cannot take back, so an undo across
-    /// one declines (#2015).
-    pub(crate) jit_mark: (usize, u64),
-}
 
 /// #2026 — which backing each of a host's §13 region ids names, and the handles that name them: with
 /// the backings' bytes, which a [`moment::Moment`] holds, what a debugger checkpoint carries of a
@@ -2335,21 +2322,17 @@ enum HeldOn {
         /// The run, until the handle ends it.
         run: Option<HeldRun>,
     },
-    Pump(Box<bytecode::HeldPump>),
-    Threads(Box<bytecode::HeldThreads>),
     Engine(Box<dyn HeldEngine>),
 }
 
 /// The thread a held domain's run is on, which answers the run and hands the powerbox back.
 type HeldRun = std::thread::JoinHandle<(Result<Vec<Value>, Trap>, Host)>;
 
-/// #2695 step 2 — who holds a domain ([`Host::held`]): the tree-walker's run, through its link, the
-/// bytecode engine's ([`bytecode::HeldPump`], [`bytecode::HeldThreads`]), or an engine outside this
-/// crate ([`HeldEngine`]), with the site its calls enter once the domain rests
-/// ([`Host::held_site`]).
+/// #2695 step 2 — who holds a domain ([`Host::held`]): the tree-walker's run, through its link, or
+/// an engine outside this crate ([`HeldEngine`]), with the site its calls enter once the domain
+/// rests ([`Host::held_site`]).
 pub(crate) enum Holder {
     Tree(Arc<HeldLink>),
-    Bytecode,
     Engine(Option<Arc<dyn std::any::Any + Send + Sync>>),
 }
 
@@ -2360,33 +2343,13 @@ impl HeldDomain {
     /// answers the trap that ended it and the powerbox. A durable domain cannot be held yet: it is
     /// refused with `ThreadFault`.
     pub fn start(
-        on: Executor,
+        _on: Executor,
         m: Arc<Module>,
         entry: FuncIdx,
         args: &[Value],
         fuel: u64,
-        host: Host,
+        mut host: Host,
     ) -> Result<(HeldDomain, Vec<Value>), (Trap, Box<Host>)> {
-        let mut host = match on {
-            Executor::Pump => match bytecode::HeldPump::start(&m, entry, args, fuel, host) {
-                Ok(Ok((p, results))) => {
-                    let on = HeldOn::Pump(Box::new(p));
-                    return Ok((HeldDomain { on }, results));
-                }
-                Ok(Err(refused)) => return Err(refused),
-                // The pump declines the module, and the oracle holds it.
-                Err(host) => *host,
-            },
-            Executor::Threads => match bytecode::HeldThreads::start(&m, entry, args, fuel, host) {
-                Ok(Ok((t, results))) => {
-                    let on = HeldOn::Threads(Box::new(t));
-                    return Ok((HeldDomain { on }, results));
-                }
-                Ok(Err(refused)) => return Err(refused),
-                Err(host) => *host,
-            },
-            Executor::TreeWalker | Executor::Jit => host,
-        };
         if host.is_durable() {
             return Err((Trap::ThreadFault, Box::new(host)));
         }
@@ -2423,8 +2386,6 @@ impl HeldDomain {
     pub fn call(&self, export: u32, op: u32, args: &[i64], fuel: &mut u64) -> Reply {
         let link = match &self.on {
             HeldOn::Tree { link, .. } => link,
-            HeldOn::Pump(p) => return p.call(export, op, args, fuel),
-            HeldOn::Threads(t) => return t.call(export, op, args, fuel),
             HeldOn::Engine(e) => return e.call(export, op, args, fuel),
         };
         let Some(sched) = link.scheduler() else {
@@ -2454,21 +2415,13 @@ impl HeldDomain {
     }
 
     /// Let the domain run on this thread until nothing in it can run without something outside it
-    /// acting. Only a domain on the pump needs it: its threads run only on a thread its embedder
-    /// lends it. On the other executors they run on their own, and this returns at once.
-    pub fn pump(&self) {
-        if let HeldOn::Pump(p) = &self.on {
-            p.pump();
-        }
-    }
+    /// acting.
+    pub fn pump(&self) {}
 
-    /// The executor the domain runs on: the one it was started on, or the tree-walker if the pump
-    /// declined its module.
+    /// The executor the domain runs on.
     pub fn executor(&self) -> Executor {
         match &self.on {
             HeldOn::Tree { .. } => Executor::TreeWalker,
-            HeldOn::Pump(_) => Executor::Pump,
-            HeldOn::Threads(_) => Executor::Threads,
             HeldOn::Engine(e) => e.executor(),
         }
     }
@@ -2491,8 +2444,6 @@ impl HeldDomain {
     fn finish(&mut self) -> Option<(Host, Option<Trap>)> {
         let (link, run) = match &mut self.on {
             HeldOn::Tree { link, run } => (link, run.take()?),
-            HeldOn::Pump(p) => return p.finish(),
-            HeldOn::Threads(t) => return t.finish(),
             HeldOn::Engine(e) => return e.finish(),
         };
         if let Some(sched) = link.scheduler() {
@@ -2545,7 +2496,7 @@ pub fn run_with_host_traced(
 /// powerbox, fibers, threads, durability), so it is used only when the run needs none of them:
 ///
 /// * the host is **not durable** (durability needs the shadow-stack swap in [`drive`]), and
-/// * [`bytecode::compile_and_run`] accepts the module — it returns `None` for any op that needs a
+/// * `temen-bytecode` accepts the module — it returns `None` for any op that needs a
 ///   seam (capability / thread / fiber / continuation / `memory.wait` ops), so an accepted module is
 ///   pure compute + memory + (direct/indirect) calls, which a granted-capability host never affects.
 ///
@@ -2558,23 +2509,9 @@ pub fn run_with_host_fast(
     fuel: &mut u64,
     host: &mut Host,
 ) -> Result<Vec<Value>, Trap> {
-    if !host.is_durable() {
-        if let Some(result) = bytecode::compile_and_run_with_host(m, func, args, fuel, host) {
-            return result;
-        }
-    }
     run_with_host(m, func, args, fuel, host)
 }
 
-/// Trap-time-backtrace counterpart of [`run_with_host_fast`]: the [`run_with_host_traced`] semantics
-/// (return the guest's trap-time call stack — innermost frame first, as [`IrPc`]s; empty on a clean
-/// finish, resolvable with [`source_loc`]) on whichever backend runs. The [`bytecode`] engine carries
-/// its own backtrace ([`bytecode::compile_and_run_with_host_traced`]); when it declines the module —
-/// a durable host, an out-of-subset op, or a step that reaches a concurrency seam (backtraces are
-/// single-vCPU scope, DEBUGGING.md S4) — this falls back to the tree-walker [`run_with_host_traced`],
-/// so the backtrace is always *some* faithful engine's, never dropped. Both backends resolve to the
-/// same source program points (the bytecode engine reports tree-walker-identical [`IrPc`]s, gated by
-/// `bytecode_traced.rs`), so a kill diagnostic reads the same regardless of which one ran.
 pub fn run_with_host_fast_traced(
     m: &Module,
     func: FuncIdx,
@@ -2582,12 +2519,6 @@ pub fn run_with_host_fast_traced(
     fuel: &mut u64,
     host: &mut Host,
 ) -> TracedRun {
-    if !host.is_durable() {
-        if let Some(result) = bytecode::compile_and_run_with_host_traced(m, func, args, fuel, host)
-        {
-            return result;
-        }
-    }
     run_with_host_traced(m, func, args, fuel, host)
 }
 
@@ -3324,7 +3255,7 @@ fn relaunch_twin(s: &mut Sched, sched: &Arc<Scheduler>, parent: &VCpu, tt: LiveT
     }
     // Entry args are inert under a rewind (the prologue reloads spilled values).
     let arity = funcs.get(entry as usize).map_or(0, |f| f.params.len());
-    let args = bytecode::child_entry_args(arity, 0, 0);
+    let args = child_entry_args(arity, 0, 0);
     let bell = Arc::new(AtomicBool::new(s.twins_rung));
     let domain = Domain::new(
         Arc::clone(&twin_host),
@@ -3488,7 +3419,7 @@ fn relaunch_detached(s: &mut Sched, sched: &Arc<Scheduler>, spawner: &mut VCpu, 
     // Entry args are inert under a rewind (the prologue reloads spilled values), so pass zero
     // placeholders of the entry's shape, as the nested re-attach does.
     let arity = funcs.first().map_or(0, |f| f.params.len());
-    let args = bytecode::child_entry_args(arity, 0, 0);
+    let args = child_entry_args(arity, 0, 0);
     let cid = mint_task(s);
     s.live += 1;
     let cdt = Arc::new(DomainTable::new(
@@ -4666,73 +4597,9 @@ fn access_of(inst: &Inst, vals: &[Reg], mem: &Option<Mem>) -> MemAccess {
 ///
 /// The shared access vocabulary of Temen's two observation seams (INTERACTIVE_EMBEDDING.md): the W3
 /// instrumentation pass (`temen-opt`; `temen-run` re-exports this type for its hook API) and the
-/// debug-session **access sink** ([`bytecode::AccessSinkFn`]) — a differential pins the two
+/// debug-session **access sink** (`AccessSinkFn`) — a differential pins the two
 /// streams equal on the same program.
 pub use temen_ir::MemEvent;
-
-/// The [`MemEvent`] the op at hand would report, from the live SSA values — the sink-side
-/// counterpart of the W3 pass's per-op events: **raw pre-confinement addresses**, identical
-/// vocabulary (the `access_sink_diff` differential pins the streams equal). `None` for a
-/// non-memory op or an unreadable operand.
-pub(crate) fn mem_event_of(inst: &Inst, vals: &[Reg]) -> Option<MemEvent> {
-    let v = |i: ValIdx| get(vals, i).map(|s| s.i64() as u64).ok();
-    Some(match inst {
-        Inst::Load {
-            op, addr, offset, ..
-        } => MemEvent::Load {
-            addr: v(*addr)?.wrapping_add(*offset),
-            width: op.info().2,
-        },
-        Inst::Store {
-            op, addr, offset, ..
-        } => MemEvent::Store {
-            addr: v(*addr)?.wrapping_add(*offset),
-            width: op.info().2,
-        },
-        Inst::V128Load { addr, offset, .. } => MemEvent::Load {
-            addr: v(*addr)?.wrapping_add(*offset),
-            width: 16,
-        },
-        Inst::V128Store { addr, offset, .. } => MemEvent::Store {
-            addr: v(*addr)?.wrapping_add(*offset),
-            width: 16,
-        },
-        Inst::AtomicLoad {
-            ty, addr, offset, ..
-        } => MemEvent::AtomicLoad {
-            addr: v(*addr)?.wrapping_add(*offset),
-            width: atomic_width(*ty),
-        },
-        Inst::AtomicStore {
-            ty, addr, offset, ..
-        } => MemEvent::AtomicStore {
-            addr: v(*addr)?.wrapping_add(*offset),
-            width: atomic_width(*ty),
-        },
-        Inst::AtomicRmw {
-            ty, addr, offset, ..
-        } => MemEvent::AtomicRmw {
-            addr: v(*addr)?.wrapping_add(*offset),
-            width: atomic_width(*ty),
-        },
-        Inst::AtomicCmpxchg {
-            ty, addr, offset, ..
-        } => MemEvent::AtomicCmpxchg {
-            addr: v(*addr)?.wrapping_add(*offset),
-            width: atomic_width(*ty),
-        },
-        Inst::MemCopy { dst, src, len } | Inst::MemMove { dst, src, len } => MemEvent::Copy {
-            dst: v(*dst)?,
-            src: v(*src)?,
-            len: v(*len)?,
-        },
-        Inst::MemFill { dst, len, .. } => MemEvent::Fill {
-            dst: v(*dst)?,
-            len: v(*len)?,
-        },
-        _ => return None,
-    })
-}
 
 /// The watched-range analysis of one op, **bulk and v128 ops included** — up to two confined
 /// range accesses: `[dst-write, src-read]` for `mem.copy`/`mem.move`, `[dst-write, None]` for
@@ -7511,11 +7378,6 @@ impl EmbedderReply {
     fn post(&self, reply: Reply, fuel: u64) {
         *self.cell.lock_unpoisoned() = Some((reply, fuel));
         self.ready.notify_all();
-    }
-
-    /// The reply, if it has been posted.
-    fn take(&self) -> Option<(Reply, u64)> {
-        self.cell.lock_unpoisoned().take()
     }
 
     fn wait(&self) -> (Reply, u64) {
@@ -16785,8 +16647,7 @@ fn run_inner(v: &mut VCpu, quantum: u64) -> Result<Inner, Trap> {
                             // Shared layout decode (#911); budget/grant/pager handling stays
                             // tier-local (this arm alone validates the pager export against
                             // `self_module`).
-                            let rec =
-                                bytecode::read_spawn_rec(mem.as_ref().ok_or(Trap::Malformed)?, rp)?;
+                            let rec = read_spawn_rec(mem.as_ref().ok_or(Trap::Malformed)?, rp)?;
                             // §2.2: the record's pager binding, threaded into the spawn tail (the
                             // child's window starts demand-paged and holds the pager substrate-side).
                             // A pager that is not a `{ page: (i64) -> (i64) }` export fails the
@@ -16981,7 +16842,7 @@ fn run_inner(v: &mut VCpu, quantum: u64) -> Result<Inner, Trap> {
                                         rs.wire_signal_doors(&child_host);
                                     }
                                     let child_host_keep = Arc::clone(&child_host);
-                                    let child_args = bytecode::child_entry_args(arity, cinst, cas);
+                                    let child_args = child_entry_args(arity, cinst, cas);
                                     // D66 — the child's own lane cap, from the funding budget (the
                                     // admission already reserved it against ours).
                                     child_host.lock_unpoisoned().set_lane_cap(child_lane_val);
@@ -21260,29 +21121,6 @@ impl PipeWakers {
     }
 }
 
-/// #2757 — a waker registered on a pipe ([`PipeProbe::listen`]), until a store fires it or this is
-/// dropped.
-pub(crate) struct PipeListen {
-    wakers: Arc<PipeWakers>,
-    waker: Arc<dyn Fn() + Send + Sync>,
-}
-
-impl Drop for PipeListen {
-    fn drop(&mut self) {
-        let mut wakers = self.wakers.wakers.lock_unpoisoned();
-        let me = Arc::as_ptr(&self.waker).cast::<()>();
-        if let Some(i) = wakers
-            .iter()
-            .position(|w| Arc::as_ptr(w).cast::<()>() == me)
-        {
-            wakers.swap_remove(i);
-            self.wakers
-                .count
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-}
-
 /// #1826 — one end of a pipe, as a parked op sees it: whether the op can proceed, readable from the
 /// pipe's shared state alone, so a waiter can re-check it without the `Host` (a JIT park waits with
 /// the `Host` released, for a sibling's write to get in). The one readiness rule: the `Host`'s own
@@ -21294,7 +21132,6 @@ pub struct PipeProbe {
     others: Arc<std::sync::atomic::AtomicUsize>,
     gid: u32,
     write: bool,
-    wakers: Arc<PipeWakers>,
 }
 
 impl PipeProbe {
@@ -21314,22 +21151,6 @@ impl PipeProbe {
     /// The pipe's global id, its park/wake key across domains.
     pub fn gid(&self) -> u32 {
         self.gid
-    }
-
-    /// #2757 — register `waker` for the next store that can end a park on this pipe, until the
-    /// returned listen is dropped. Register before the look that decides to park: a store between
-    /// the two is then either seen by the look or fires the waker.
-    pub(crate) fn listen(&self, waker: &Arc<dyn Fn() + Send + Sync>) -> PipeListen {
-        let mut wakers = self.wakers.wakers.lock_unpoisoned();
-        wakers.push(Arc::clone(waker));
-        self.wakers
-            .count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        drop(wakers);
-        PipeListen {
-            wakers: Arc::clone(&self.wakers),
-            waker: Arc::clone(waker),
-        }
     }
 }
 
@@ -21861,11 +21682,6 @@ pub trait FutexWindow {
     /// The rendezvous key of `site` ([`FutexKey`]): what a waiter files under and a notifier wakes,
     /// and what the no-wake count's stripe is a function of.
     fn site_key(&self, site: FutexSite) -> FutexKey;
-}
-
-/// The rendezvous key of confined `base` in `w` (#1731): its site's key.
-fn futex_key_of(w: &dyn FutexWindow, base: u64) -> FutexKey {
-    w.site_key(w.futex_site(base))
 }
 
 /// §4/§7 a JIT cap-path window **page map** ([`CapPages`]), shared + persistent across a run's
@@ -22911,11 +22727,6 @@ impl<C: Cost> Held<C> {
     pub(crate) fn none() -> Self {
         Held(None, core::marker::PhantomData)
     }
-
-    /// Whether this holds a charge.
-    pub(crate) fn held(&self) -> bool {
-        self.0.is_some()
-    }
 }
 
 impl<C: Cost> Drop for Held<C> {
@@ -23404,29 +23215,6 @@ impl Drop for Fuel {
         if let Some(s) = self.src.as_ref().filter(|_| !self.native) {
             s.give_back(self.left);
         }
-    }
-}
-
-/// #1944 slice 3 — an embedder's `u64` counter lent as a fixed allowance for one call, and written
-/// back (what is left) when the call ends, however it ends. The debug tiers run on these: a
-/// checkpoint or a seek must capture a vCPU's fuel whole, so it cannot draw from a shared tree.
-pub(crate) struct LentFuel<'a> {
-    pub(crate) fuel: Fuel,
-    out: &'a mut u64,
-}
-
-impl<'a> LentFuel<'a> {
-    pub(crate) fn new(out: &'a mut u64) -> LentFuel<'a> {
-        LentFuel {
-            fuel: Fuel::fixed(*out),
-            out,
-        }
-    }
-}
-
-impl Drop for LentFuel<'_> {
-    fn drop(&mut self) {
-        *self.out = self.fuel.can_burn();
     }
 }
 
@@ -24114,57 +23902,6 @@ impl PoolShared {
     }
 }
 
-/// A run's doorbell (#1122): how many times it has rung, and the condvar each ring notifies. The
-/// embedder's ([`Host::arm_external_wake`]) rings when it feeds the run or signals it; a store rings
-/// it when an answer posts, while a driver waits on it ([`Completions::wait_any`]).
-pub(crate) type Bell = Arc<(Mutex<u64>, Condvar)>;
-
-/// Ring `bell` once: count the ring, and wake whoever waits on it.
-pub(crate) fn ring(bell: &Bell) {
-    *bell.0.lock_unpoisoned() += 1;
-    bell.1.notify_all();
-}
-
-/// The hook a store calls each time an answer posts ([`Completions::set_notify`]): ring `bell`, for
-/// as long as it lasts.
-pub(crate) fn ring_on_answer(bell: &Bell) -> Arc<dyn Fn() + Send + Sync> {
-    let bell = Arc::downgrade(bell);
-    Arc::new(move || {
-        if let Some(bell) = bell.upgrade() {
-            ring(&bell);
-        }
-    })
-}
-
-/// [`ring`] `bell`, unless its lock is busy: whether it rang. It never waits, so a thread that
-/// cannot block rings through it ([`bytecode::RunDoor::wake`]).
-pub(crate) fn try_ring(bell: &Bell) -> bool {
-    let mut rung = match bell.0.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return false,
-    };
-    *rung += 1;
-    drop(rung);
-    bell.1.notify_all();
-    true
-}
-
-/// Wait on `bell` until it rings past count `seen`, or for at most `within`: whether it rang.
-pub(crate) fn wait_for_ring(bell: &Bell, seen: u64, within: Option<std::time::Duration>) -> bool {
-    let (rung, cv) = &**bell;
-    let g = rung.lock_unpoisoned();
-    let not_yet = |g: &mut u64| *g == seen;
-    let g = match within {
-        None => cv.wait_while(g, not_yet).unwrap_or_else(|e| e.into_inner()),
-        Some(d) => {
-            let waited = cv.wait_timeout_while(g, d, not_yet);
-            waited.unwrap_or_else(|e| e.into_inner()).0
-        }
-    };
-    *g != seen
-}
-
 /// §12 parking-on-blocking — the **completion store** behind a `Pending` dispatch. When an
 /// offloadable handler punts ([`OffloadOutcome::Offload`]) on the parking-aware dispatch face
 /// ([`Host::cap_dispatch_slots_deferring`]), the dispatch mints an id here, hands the job to the
@@ -24450,40 +24187,6 @@ impl Completions {
         self.cv.notify_all();
     }
 
-    /// Block until one of `calls` (each a store and an id minted there) has its answer in, or
-    /// `bell` (a run's doorbell, and the ring count already seen) rings again, or for at most
-    /// `within`, and leave the answer for its drain to take: a cooperative driver's idle wait
-    /// (#2047), its wait for its next deadline (#1979) and the debug scheduler's, while callers in
-    /// any number of domains are parked, each domain's calls in its own store (#2424). One wait
-    /// for every wake source (#2480): each store rings the bell when an answer posts
-    /// ([`Completions::set_notify`]), hung before any is looked at, so an answer posted meanwhile is
-    /// not missed; with no bell, the wait rings one of its own. Whether something came. The hook
-    /// outlives the wait, ringing a bell no one may be waiting on.
-    pub(crate) fn wait_any(
-        calls: &[(Arc<Completions>, u64)],
-        bell: Option<(&Bell, u64)>,
-        within: Option<std::time::Duration>,
-    ) -> bool {
-        let own: Bell;
-        let (bell, seen) = match bell {
-            Some(rung) => rung,
-            None => {
-                own = Arc::new((Mutex::new(0), Condvar::new()));
-                (&own, 0)
-            }
-        };
-        for (comps, _) in calls {
-            comps.set_notify(Some(ring_on_answer(bell)));
-        }
-        let arrived = |(comps, id): &(Arc<Completions>, u64)| {
-            comps.mx.lock_unpoisoned().ready.contains_key(id)
-        };
-        if calls.iter().any(arrived) {
-            return true;
-        }
-        wait_for_ring(bell, seen, within)
-    }
-
     /// Take completion `id`'s result if it has already arrived (non-blocking) — the ordered
     /// drain's probe and the park path's register-then-recheck. Exactly one taker wins; the
     /// loser's wake attempt is an idempotent no-op.
@@ -24683,7 +24386,7 @@ pub enum OffloadOutcome {
     /// every domain wherever the caller can park; it declines with `CapFault` before `submit` runs
     /// on the sync face and in a durable run (invariant 9: never hang), and after it where the
     /// caller cannot park (a reply that is not one `i64`). A driver its embedder pumps
-    /// ([`bytecode::CoopRun`], the debug run) hands control back while such a
+    /// (`CoopPump`, the debug run) hands control back while such a
     /// call waits, so a single-threaded embedder (the `wasm32` cdylib, where no offload pool can
     /// exist) answers between pumps.
     Host(HostCompletion),
@@ -24706,7 +24409,7 @@ pub struct Completer {
 
 impl Completer {
     /// The call's completion id: what a driver that hands control back reports the call by
-    /// ([`bytecode::CoopEvent::CapPark`], [`bytecode::SchedStop::CapPark`]). Unique in the process.
+    /// (cooperative cap-park events). Unique in the process.
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -25135,36 +24838,6 @@ type HostFnVtable = Arc<(Vec<String>, Vec<FuncType>)>;
 /// A slot's retained §3.5 requirement set: the manifest's `(names, sigs)`, shared with the
 /// attach-time coverage walk.
 type ImportReq = Arc<(Vec<String>, Vec<FuncType>)>;
-
-/// #1866 — a detached child's powerbox as the scheduled debugger's checkpoint carries it, in memory:
-/// its handle table by the freeze's own durable capture, and what its spawn decided beside it — its
-/// names, import bindings, program, attestation, budget node and lane. Only a table of plain values
-/// is carried (streams, the exit and clock, address spaces, instantiators, freeze authority,
-/// budgets), so a rebuild needs no thaw seam; any other binding keeps the run out of the
-/// checkpointable subset, and a seek replays from an earlier checkpoint ([`Host::child_powerbox`]).
-/// Its module grants ride whole, each at its slot: a child that spawns holds the modules it spawns
-/// (#2219), and the checkpoint stays in the run, so nothing re-pins them by digest.
-#[derive(Clone)]
-pub(crate) struct ChildPowerbox {
-    /// Every slot's counter ([`Host::slot_generations`]), so a handle closed before the
-    /// checkpoint stays closed after it (#2360).
-    generations: Vec<u32>,
-    handles: Vec<DurableHandle>,
-    /// `(slot, generation, type_id, index into modules)` of each module handle.
-    module_slots: Vec<(u32, u32, u32, u32)>,
-    modules: Vec<ModuleGrant>,
-    names: Vec<(String, i32)>,
-    import_bindings: Vec<BoundImport>,
-    import_remaps: Vec<Option<Arc<[u32]>>>,
-    import_reqs: Vec<Option<ImportReq>>,
-    self_module: Option<Arc<Module>>,
-    attestation: Attestation,
-    durable: bool,
-    own_budget: u32,
-    /// #1909, #2268 — its window's accounting, which the restored tree still charges.
-    held: WindowHeld,
-    lane_cap: i64,
-}
 
 /// §3.5 coverage walk: for every required `(name, sig)`, find the same-named,
 /// signature-equal provider op; extra provider ops are ignored. Name-less providers (legacy
@@ -26432,24 +26105,13 @@ type IfaceKey = (Arc<[String]>, Arc<[FuncType]>);
 
 /// #3037 — the facts of a [`Host`] executor 2's rules read under the run lock, without the `Host`'s
 /// own lock, in one shared object: the `Host` writes them, a domain's
-/// [`DomainHost`](bytecode::DomainHost) holds the same `Arc`, so no setter can leave a copy stale.
+/// `DomainHost` holds the same `Arc`, so no setter can leave a copy stale.
 /// Each is written only by its setter: `durable` by [`Host::set_durable`], `records` by
 /// [`Host::record_caps`] and a replay restore (both turn it on; nothing turns it off).
 #[derive(Default)]
 pub(crate) struct HostFacts {
     durable: AtomicBool,
     records: AtomicBool,
-}
-
-impl HostFacts {
-    /// Whether the host runs a durable module ([`Host::is_durable`]).
-    pub(crate) fn durable(&self) -> bool {
-        self.durable.load(Ordering::Acquire)
-    }
-    /// Whether the host tapes its calls ([`Host::records_caps`]).
-    pub(crate) fn records(&self) -> bool {
-        self.records.load(Ordering::Acquire)
-    }
 }
 
 /// The host: the **host-owned handle table** (the powerbox) plus deterministic mock
@@ -26659,9 +26321,6 @@ pub struct Host {
     /// installs an OS-shared-memory factory ([`Host::set_region_factory`], e.g.
     /// `temen_run::new_shared_region`) so a JIT guest can `map` what it mints for real aliasing.
     region_factory: Option<fn(usize) -> Result<RegionBacking, i64>>,
-    /// #1414 5d — where a detached child's window lives ([`Host::set_child_window`]): a backing the
-    /// embedder makes. `None` (the default) builds it in the engine's own memory.
-    child_window: Option<bytecode::ChildBacking>,
     /// §12 `Blocking` capability backings, indexed by the id a [`Binding::Blocking`] carries. Each is
     /// a `Send + Sync` [`AsyncState`] a `submit` batch can run on the offload pool.
     blockings: Vec<Arc<AsyncState>>,
@@ -26694,10 +26353,6 @@ pub struct Host {
     /// `self.covers`, and `export.handle` resolve through one host-side entry on all three
     /// backends. `None` until registered (the ops then fail closed, probeable).
     self_module: Option<Arc<Module>>,
-    /// #2168 — the embedder's bytecode compile memo ([`Host::set_compile_memo`]): a module this host
-    /// grants a child is compiled through it, so functions a previous run compiled at the same
-    /// positions are reused. `None` compiles every child afresh.
-    compile_memo: Option<Arc<std::sync::Mutex<bytecode::FuncMemo>>>,
     /// #2245 — the `modules` index of the running program's child image, once
     /// [`Host::grant_child_image`] granted it. The image is a pure function of the program, so the
     /// restoring powerbox grants it again and a handle to it rides a freeze
@@ -26888,12 +26543,6 @@ pub struct Host {
     /// `feed_terminal` — from another OS thread, or another wasm-thread instantiation in the
     /// browser — unblocks the pump. `None` (the default) leaves deadlock detection untouched.
     external_wake: Option<Arc<(Mutex<u64>, Condvar)>>,
-    /// #1414 S5a — the embedder's door into this host's run on executor 2 from outside it
-    /// ([`Host::set_run_door`]). `None` (the default): only the run itself ends it.
-    run_door: Option<Arc<bytecode::RunDoor>>,
-    /// #1414 B6 — how the parallel driver starts this run's threads and reads its clock
-    /// ([`Host::set_thread_platform`]); the OS's unless an embedder hands it another.
-    thread_platform: bytecode::ThreadPlatform,
     /// #1768 — the caller-request arm of an engine that serves its personality's `fork`/`execve`/
     /// blocking `waitpid` **from the `call.cap` thunk** (the JIT's process driver): `None` — this run
     /// does not; `Some(None)` — armed ([`Host::arm_caller_requests`]); `Some(Some(img))` — an admitted
@@ -27414,16 +27063,7 @@ struct ModuleGrant {
     /// vCPU from ([`Self::tables`]): made the first time it is asked for, and shared by every copy of
     /// this grant.
     tables: Arc<std::sync::OnceLock<Tables>>,
-    /// The module's bytecode programs ([`Self::program`]), made and shared as `tables` are, so a
-    /// host that grants the same module run after run ([`PreparedModule`], a toolchain's commands)
-    /// compiles it once, not once a run (#2366).
-    programs: Arc<GrantPrograms>,
 }
-
-/// A grant's bytecode program for a run whose driver serves its children (`[1]`) and for one whose
-/// driver does not (`[0]`): the two ways a run admits a module ([`bytecode::compile_granted`]).
-/// `None` inside for a module the bytecode engine does not run.
-type GrantPrograms = [std::sync::OnceLock<Option<Arc<bytecode::Compiled>>>; 2];
 
 /// A function table and its type section, as a vCPU owns them.
 type Tables = (Arc<[Func]>, Arc<[temen_ir::TypeEntry]>);
@@ -27437,7 +27077,6 @@ impl ModuleGrant {
             module: m,
             durable,
             tables: Arc::default(),
-            programs: Arc::default(),
         }
     }
 
@@ -27452,8 +27091,7 @@ impl ModuleGrant {
     }
 
     /// The module's function table and type section as shared slices: what the tree-walker, and a
-    /// JIT re-launching a thawed detached child, run a child of this grant from. The bytecode engine
-    /// and the JIT's spawns compile from `module` and never make them.
+    /// JIT re-launching a thawed detached child, run a child of this grant from.
     fn tables(&self) -> Tables {
         let (funcs, types) = self.tables.get_or_init(|| {
             (
@@ -27462,18 +27100,6 @@ impl ModuleGrant {
             )
         });
         (Arc::clone(funcs), Arc::clone(types))
-    }
-
-    /// The module's bytecode program for a run whose driver does or does not `serve` its children:
-    /// `compile`d the first time it is asked for, and shared by every copy of this grant.
-    fn program(
-        &self,
-        serve: bool,
-        compile: impl FnOnce() -> Option<bytecode::Compiled>,
-    ) -> Option<Arc<bytecode::Compiled>> {
-        self.programs[serve as usize]
-            .get_or_init(|| compile().map(Arc::new))
-            .clone()
     }
 }
 
@@ -27498,13 +27124,6 @@ impl PreparedModule {
     /// The module it grants.
     pub fn module(&self) -> &Arc<Module> {
         &self.0.module
-    }
-
-    /// Its bytecode program as the root of a reserved-window run runs it
-    /// ([`bytecode::compile_reserved`]), compiled once and kept with the grant: the program an exec
-    /// of it in such a run runs too (#2366). `None` for a module the bytecode engine does not run.
-    pub fn program(&self) -> Option<Arc<bytecode::Compiled>> {
-        bytecode::granted_root_program(&self.0)
     }
 }
 
@@ -27602,7 +27221,6 @@ impl Host {
             attestation: Attestation::default(),
             modules: Vec::new(),
             region_factory: None,
-            child_window: None,
             blockings: Vec::new(),
             host_procs: Vec::new(),
             offers: Vec::new(),
@@ -27610,7 +27228,6 @@ impl Host {
             import_remaps: Vec::new(),
             import_reqs: Vec::new(),
             self_module: None,
-            compile_memo: None,
             child_image: None,
             self_instance: None,
             self_reified: BTreeMap::new(),
@@ -27648,8 +27265,6 @@ impl Host {
             term_flag: Arc::new(AtomicBool::new(false)),
             park_request: Arc::new(AtomicU64::new(0)),
             external_wake: None,
-            run_door: None,
-            thread_platform: bytecode::ThreadPlatform::OS,
             exec_replace: None,
             cap_pages: None,
             cap_shadow: ShadowArena::EMPTY,
@@ -28496,15 +28111,6 @@ impl Host {
             || self.park_request.load(Ordering::Relaxed) != 0
     }
 
-    /// #2958 slice 5 — whether the last dispatch left any per-op park flag: a transient
-    /// ([`Self::transients_left`]), the stdin park or the interrupt latch, every flag
-    /// `bytecode::DispatchParks::take` drains. The cheap test a call that left none (most calls)
-    /// stops at, before a drain.
-    #[inline]
-    pub(crate) fn parks_left(&self) -> bool {
-        self.transients_left() || self.stdin_parked || self.sig_interrupt
-    }
-
     /// #1826 — every park transient the last dispatch left, drained at once ([`ParkTransients`]):
     /// the one drain the interpreters' call arms use, for an engine that decides outside this crate
     /// (a JIT process tree, `jit_proc`). #2847 — `None` when it left none, as most calls do: a few
@@ -28548,23 +28154,13 @@ impl Host {
     /// #1826 — end `write` of domain-local pipe `pipe`, as a [`PipeProbe`]: its readiness, readable
     /// without this `Host`. `None` for no such pipe.
     pub fn pipe_probe(&self, pipe: u32, write: bool) -> Option<PipeProbe> {
-        let (fifo, writers, readers, gid, _, _, wakers) = self.pipes.get(pipe as usize)?;
+        let (fifo, writers, readers, gid, _, _, _) = self.pipes.get(pipe as usize)?;
         Some(PipeProbe {
             fifo: Arc::clone(fifo),
             others: Arc::clone(if write { readers } else { writers }),
             gid: *gid,
             write,
-            wakers: Arc::clone(wakers),
         })
-    }
-
-    /// #1146 (deeper) — blocking-stdin readiness for the bytecode scheduler drivers: a task parked in a
-    /// `Stream{In}` read under [`Self::set_stdin_blocking`] ([`TaskState::BlockedStdin`]) re-admits once
-    /// the stdin buffer has unconsumed bytes, or once the embedder ends stdin by turning blocking off:
-    /// the re-run read then sees EOF (#1414 5b-2). The stdin twin of a pipe park's [`PipeProbe`]; a
-    /// root-host resource (never per-`env`).
-    pub(crate) fn stdin_ready(&self) -> bool {
-        self.stdin_pos < self.stdin.len() || !self.stdin_block
     }
 
     /// #796 L1 — set the transient "a signal interrupted a blocking syscall" flag, so the next re-run of
@@ -28824,11 +28420,6 @@ impl Host {
     /// The residue this powerbox holds (see [`Host::set_thaw`]).
     pub fn residue(&self) -> &Residue {
         &self.residue
-    }
-
-    /// Record the fibers a freeze flattened.
-    pub(crate) fn put_frozen_fibers(&mut self, frozen: Vec<FrozenFiber>) {
-        self.residue.fibers = frozen;
     }
 
     /// The fibers the freeze driver flattened on the last freeze run (slice 3.1.5) — the host-side
@@ -29155,97 +28746,6 @@ impl Host {
             return Err(moment::Refusal::JitUnit);
         }
         Ok(())
-    }
-
-    /// The **undo journal's** compact host cursor (#1557): the few scalars and append-only lengths
-    /// that, together with the window pre-images and the continuation, put the host back exactly as it
-    /// was before an op ran.
-    ///
-    /// This is deliberately *not* [`replay_substate`](Host::replay_substate). That clones `stdout`,
-    /// `stderr` and the whole cap tape, which is O(output) per capture and therefore quadratic if taken
-    /// every op — ruinous for a `printf` guest. Every field a normal op can move is either a scalar or
-    /// the **length of an append-only buffer**, so recording lengths and truncating back inverts them in
-    /// O(1). What is *not* invertible this way — the §3.6 serve queue (it drains, so it is not
-    /// append-only) and each capability's opaque declared state — is excluded by
-    /// [`journal_invertible`](Host::journal_invertible) instead of being restored wrongly.
-    pub(crate) fn journal_cursor(&self) -> HostCursor {
-        // #2055: a stream promoted into a shared cell (a child re-granted it) writes there.
-        let len = |cell: &Option<Arc<Mutex<HostBuffer>>>, own: &Vec<u8>| {
-            cell.as_ref()
-                .map_or(own.len(), |c| c.lock_unpoisoned().len())
-        };
-        HostCursor {
-            stdin_pos: self.stdin_pos,
-            stdout_len: len(&self.out_sink, &self.stdout),
-            stderr_len: len(&self.err_sink, &self.stderr),
-            clock_ns: self.clock_ns,
-            cap_consumed: self.cap_consumed,
-            cap_record_len: self.cap_record.as_ref().map_or(0, |v| v.len()),
-            held: self.window_held(),
-            jit_mark: self.jit_compile_mark(),
-        }
-    }
-
-    /// Every `Jit` table's units, counted, and remaining blob bytes, summed: it moves with every
-    /// `compile` attempt, a rejected one included (its bytes are charged).
-    pub(crate) fn jit_compile_mark(&self) -> (usize, u64) {
-        self.jit_tables
-            .iter()
-            .fold((0, 0), |(u, b), d| (u + d.units.len(), b + d.bytes_left))
-    }
-
-    /// Put back a [`journal_cursor`](Host::journal_cursor): truncate the append-only buffers to the
-    /// lengths they had and restore the scalars. The cap-replay cursor moves with `cap_consumed`, so a
-    /// forward step after an undo re-serves the identical taped input — the tape stays in step with the
-    /// journal by construction rather than by separate bookkeeping.
-    pub(crate) fn restore_journal_cursor(&mut self, c: &HostCursor) {
-        self.stdin_pos = c.stdin_pos;
-        // #2055: truncate where the bytes went — the shared cell, once promoted.
-        match &self.out_sink {
-            Some(cell) => {
-                cell.lock_unpoisoned().resize(c.stdout_len as u64);
-            }
-            None => self.stdout.truncate(c.stdout_len),
-        }
-        match &self.err_sink {
-            Some(cell) => {
-                cell.lock_unpoisoned().resize(c.stderr_len as u64);
-            }
-            None => self.stderr.truncate(c.stderr_len),
-        }
-        self.clock_ns = c.clock_ns;
-        self.cap_consumed = c.cap_consumed;
-        if let Some(slot) = self.cap_replay.as_mut() {
-            slot.1 = c.cap_consumed;
-        }
-        if let Some(rec) = self.cap_record.as_mut() {
-            rec.truncate(c.cap_record_len);
-        }
-        self.set_window_held(c.held);
-    }
-
-    /// Whether this host's run-mutable state is invertible by a [`HostCursor`] alone — the journal's
-    /// fail-closed gate (#1557).
-    ///
-    /// False when the guest is using the §3.6 **serve** path (its queue drains rather than appends, so a
-    /// length cannot restore it) or holds a capability with **declared state** (an embedder
-    /// capture/restore blob has no inverse a cursor could apply). A run that answers false still
-    /// time-travels: the journal declines to undo across such a point and the checkpoint-plus-replay
-    /// path serves it, restoring the capability's state from the checkpoint.
-    ///
-    /// Recording the crossings doesn't lift this: a replay re-runs a capability with declared state so
-    /// its state follows the program, and an undo has no copy of that state to rewind it to.
-    pub(crate) fn journal_invertible(&self) -> bool {
-        let (queue, results, _) = self.svc_state();
-        // A promoted stdin (#1720) keeps its cursor in the shared cell a child also advances, which a
-        // host-local journal record cannot invert.
-        self.in_shared.is_none()
-            && queue.is_empty()
-            && results.is_empty()
-            && self
-                .host_procs
-                .iter()
-                .all(|e| matches!(e.state, CapState::Stateless))
     }
 
     /// Whether every **live** host capability can be reconstructed: it carries a registered name, and
@@ -31537,17 +31037,6 @@ impl Host {
         self.threads_started.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// #3037 — the counter [`Self::next_vcpu_id`] draws from, shared, so a scheduler can number a
-    /// thread without this `Host`'s lock.
-    pub(crate) fn vcpu_ids(&self) -> Arc<std::sync::atomic::AtomicI64> {
-        Arc::clone(&self.threads_started)
-    }
-
-    /// #3037 — this `Host`'s [`HostFacts`], shared, so a scheduler reads them without its lock.
-    pub(crate) fn facts(&self) -> Arc<HostFacts> {
-        Arc::clone(&self.facts)
-    }
-
     /// #3100 — the `mem` and `channel` this domain's own node and every level above it have left:
     /// what a restore's windows and its §13 regions must fit, since their thaws charge them past every
     /// ceiling. `None` for a dimension no level bounds.
@@ -32525,19 +32014,6 @@ impl Host {
             policy,
         });
         Some(self.grant(type_id, Binding::Offer(idx)))
-    }
-
-    /// #2168 — hand this host a bytecode compile memo ([`bytecode::FuncMemo`]): a module it grants a
-    /// child is compiled through it, reusing what an earlier compile at the same positions produced.
-    /// An embedder that runs program after program linked against the same libraries keeps one memo
-    /// across those runs.
-    pub fn set_compile_memo(&mut self, memo: Arc<std::sync::Mutex<bytecode::FuncMemo>>) {
-        self.compile_memo = Some(memo);
-    }
-
-    /// The memo [`Host::set_compile_memo`] handed this host, if any.
-    pub(crate) fn compile_memo(&self) -> Option<&Arc<std::sync::Mutex<bytecode::FuncMemo>>> {
-        self.compile_memo.as_ref()
     }
 
     /// §3.5: register the running module's self-referential surface (type-section interfaces,
@@ -34561,7 +34037,6 @@ impl Host {
     pub(crate) fn child_host(&self) -> Host {
         let mut child = Host::new();
         child.region_factory = self.region_factory;
-        child.child_window = self.child_window;
         child.notes = Arc::clone(&self.notes);
         child.workers = self.workers;
         child
@@ -34591,20 +34066,6 @@ impl Host {
     /// Return the installed guest-minted region factory, if any ([`Host::set_region_factory`]).
     pub fn region_factory(&self) -> Option<fn(usize) -> Result<RegionBacking, i64>> {
         self.region_factory
-    }
-
-    /// #1414 5d — build each detached child's window over a backing `make` makes, `2^size_log2`
-    /// bytes to start with, apart from the engine's own memory: a browser's is a
-    /// `WebAssembly.Memory` of the child's own ([`Region::foreign`]). The run's children's children
-    /// follow ([`Host::child_host`]), on either executor. A backing `make` cannot make refuses the
-    /// spawn. Without it a child's window is built in the engine's memory.
-    pub fn set_child_window(&mut self, make: bytecode::ChildBacking) {
-        self.child_window = Some(make);
-    }
-
-    /// Where this host's detached children's windows live ([`Host::set_child_window`]).
-    pub(crate) fn child_window(&self) -> Option<bytecode::ChildBacking> {
-        self.child_window
     }
 
     /// Resolve a handle as a §13 `SharedRegion` and return its backing (an `Arc` clone — the same
@@ -35204,91 +34665,6 @@ impl Host {
         }
     }
 
-    /// #1866 — this (detached child's) powerbox as a [`ChildPowerbox`], or `None` when its table holds
-    /// a binding that is neither a plain value nor a module grant.
-    pub(crate) fn child_powerbox(&self) -> Option<ChildPowerbox> {
-        let handles = self.capture_handles(true).ok()?;
-        let plain = handles.iter().all(|h| {
-            matches!(
-                h.binding,
-                DurableBinding::Stream { .. }
-                    | DurableBinding::Exit
-                    | DurableBinding::Clock
-                    | DurableBinding::AddressSpace { .. }
-                    | DurableBinding::Instantiator
-                    | DurableBinding::FreezeAuthority
-                    | DurableBinding::Budget { .. }
-            )
-        });
-        let module_slots = self
-            .table
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, s)| match s.entry {
-                Some(Binding::Module(id)) => Some((slot as u32, s.generation, s.type_id, id)),
-                _ => None,
-            })
-            .collect();
-        plain.then(|| ChildPowerbox {
-            generations: self.slot_generations(),
-            handles,
-            module_slots,
-            modules: self.modules.clone(),
-            names: self.cap_names.clone(),
-            import_bindings: self.import_bindings.clone(),
-            import_remaps: self.import_remaps.clone(),
-            import_reqs: self.import_reqs.clone(),
-            self_module: self.self_module.clone(),
-            attestation: self.attestation,
-            durable: self.is_durable(),
-            own_budget: self.own_budget,
-            held: self.window_held(),
-            lane_cap: self.lane_cap,
-        })
-    }
-
-    /// #1866 — rebuild a child's [`ChildPowerbox`] under this, its spawner's, powerbox: its handles
-    /// re-pinned as a thaw re-pins them, its node in this run's budget tree, and the stdio it inherited
-    /// aliased to this host's, as the spawn aliased it ([`Host::alias_inherited_stdio`]).
-    pub(crate) fn rebuild_child_powerbox(&mut self, pb: &ChildPowerbox) -> Host {
-        let mut child = self.child_host();
-        child.set_durable(pb.durable);
-        child.attestation = pb.attestation;
-        child.budgets = Arc::clone(&self.budgets);
-        child.own_budget = pb.own_budget;
-        // #1909, #2268 — what the checkpoint's window held, which the restored tree still charges.
-        child.set_window_held(pb.held);
-        child.lane_cap = pb.lane_cap;
-        child.restore_durable_handles(&pb.generations, &pb.handles);
-        child.modules = pb.modules.clone();
-        for &(slot, generation, type_id, id) in &pb.module_slots {
-            child.grant_at(slot, generation, type_id, Binding::Module(id));
-        }
-        child.cap_names = pb.names.clone();
-        child.import_bindings = pb.import_bindings.clone();
-        child.import_remaps = pb.import_remaps.clone();
-        child.import_reqs = pb.import_reqs.clone();
-        child.set_self_module_opt(pb.self_module.clone());
-        self.alias_inherited_stdio(&mut child);
-        child
-    }
-
-    /// #1866 — every node of this run's budget tree, with its ceilings and charges. Every domain of the
-    /// run shares the tree, so one copy puts them all back ([`Host::set_budget_tree`]).
-    pub(crate) fn budget_tree(&self) -> Vec<BudgetNode> {
-        self.budgets.0.lock_unpoisoned().clone()
-    }
-
-    /// #1866 — put this run's budget tree back as [`Host::budget_tree`] captured it. #2268, #2305 —
-    /// the process's pools follow what the tree holds of `maps` and of address space.
-    pub(crate) fn set_budget_tree(&self, nodes: &[BudgetNode]) {
-        let mut tree = self.budgets.0.lock_unpoisoned();
-        let (was, now) = (BudgetTree::pooled(&tree), BudgetTree::pooled(nodes));
-        MAPS_IN_USE.settle(was.0, now.0);
-        temen_mem::va_pool::settle(was.1, now.1);
-        *tree = nodes.to_vec();
-    }
-
     /// PROCESS.md §5 / #1287 — build a **detached** child's powerbox: each of `grants` (a list of
     /// `(name, handle)`) re-granted under its name, so the child discovers them by `self.resolve`
     /// (stdout/stderr grants share the spawner's sinks), or `None` if any handle is forged or not
@@ -35556,36 +34932,9 @@ impl Host {
         self.external_wake.clone()
     }
 
-    /// #1414 B6 — hand this host's run the way it starts threads and reads the clock on the parallel
-    /// driver, in place of the OS's ([`bytecode::ThreadPlatform::OS`]). A browser does: it starts a
-    /// thread as a Web Worker, and wasm32 has no clock of its own.
-    pub fn set_thread_platform(&mut self, platform: bytecode::ThreadPlatform) {
-        self.thread_platform = platform;
-    }
-
-    /// How the parallel driver starts this run's threads and reads its clock.
-    pub(crate) fn thread_platform(&self) -> bytecode::ThreadPlatform {
-        self.thread_platform.clone()
-    }
-
-    /// #1414 S5a — let `door` stop this host's run on executor 2, or wake the thread that pumps it
-    /// ([`bytecode::RunDoor`]).
-    pub fn set_run_door(&mut self, door: Arc<bytecode::RunDoor>) {
-        self.run_door = Some(door);
-    }
-
-    /// #2958 — put `door` in place of the door this host's run has, if any, and hand that one back:
-    /// an embedder that sets a door for one run gives the host its own back after it.
-    pub fn replace_run_door(
-        &mut self,
-        door: Option<Arc<bytecode::RunDoor>>,
-    ) -> Option<Arc<bytecode::RunDoor>> {
-        std::mem::replace(&mut self.run_door, door)
-    }
-
-    /// The run's door, if its embedder set one ([`Host::set_run_door`]).
-    pub(crate) fn run_door(&self) -> Option<Arc<bytecode::RunDoor>> {
-        self.run_door.clone()
+    /// Whether [`Host::arm_external_wake`] has been called on this host.
+    pub fn has_external_wake(&self) -> bool {
+        self.external_wake.is_some()
     }
 
     pub(crate) fn wire_park_door(&self) {
@@ -35801,7 +35150,7 @@ impl Host {
     /// FORK.md §8.6 / #1768 — **admit and build** an `execve` image-replace: the one rule every engine
     /// admits an exec by, and the one place its new powerbox is built. The command `m`
     /// ([`Self::exec_module`]) is entered at `entry`, which must be a shape a §14 child may enter by
-    /// ([`bytecode::child_entry_ok`]); its declared memory must fit `window_reserved`, the
+    /// (`child_entry_ok`); its declared memory must fit `window_reserved`, the
     /// reservation the image runs in; and every inherited grant must be regrantable. Then the fresh
     /// powerbox is built ([`Self::spawn_child_powerbox`]) and the process state carried into it
     /// ([`Self::exec_carry`]).
@@ -35845,7 +35194,7 @@ impl Host {
     ) -> Result<ExecImage, i64> {
         let g = &m.0;
         let f = g.module.funcs.get(entry as usize).ok_or(EINVAL)?;
-        let arity = bytecode::child_entry_ok(&f.params, &f.results)
+        let arity = temen_ir::child_entry_ok(&f.params, &f.results)
             .then_some(f.params.len())
             .ok_or(EINVAL)?;
         let memory_log2 = g.memory_log2().ok_or(EINVAL)?;
@@ -35943,7 +35292,7 @@ impl Host {
         Ok(ExecImage {
             zeroed_pipes,
             host,
-            entry_args: bytecode::child_entry_handles(arity, starters[0], starters[1]).collect(),
+            entry_args: temen_ir::child_entry_handles(arity, starters[0], starters[1]).collect(),
             entry,
             child_size,
             digest: g.digest,
@@ -38692,38 +38041,6 @@ impl Mem {
             && (!write || last < run.ro_lo * self.page || base >= run.ro_hi * self.page)
     }
 
-    /// `addr + offset` when the whole `width`-byte access lies in the window's [`FastRun`]: it needs
-    /// neither the page map nor [`confine_checked`](Mem::confine_checked)'s `last_fault` reset. The
-    /// reserved bound is temen-mask's, as there.
-    #[inline]
-    fn fast_access(&self, addr: u64, offset: u64, width: u32, write: bool) -> Option<u64> {
-        let abs = self.window.checked_reserved(addr, offset, width)?;
-        self.in_fast_run(abs, abs + width as u64 - 1, write)
-            .then_some(abs)
-    }
-
-    /// #1009 paged tier-up: the current page-map version (see the [`map_version`](Mem::map_version)
-    /// field) — a cheap `O(1)` read a page-checked driver compares between events to decide whether
-    /// its page-state table needs rebuilding.
-    pub(crate) fn map_version(&self) -> u64 {
-        self.map_version.load(Ordering::Acquire)
-    }
-
-    /// #2026 — the page-map version once this window has aliased a §13 region, `0` before: what an
-    /// undo compares to decline across a `map`/`unmap` that moved an alias, which the journal's
-    /// pre-images do not record.
-    pub(crate) fn alias_version(&self) -> u64 {
-        match self.has_aliased() {
-            true => self.map_version(),
-            false => 0,
-        }
-    }
-
-    /// Whether this window has ever aliased a §13 region: a page whose bytes are the region's.
-    pub(crate) fn has_aliased(&self) -> bool {
-        self.has_regions.load(Ordering::Relaxed)
-    }
-
     /// Build the memory view a spawned vCPU (`thread.spawn`) starts with (§12): it shares the **same**
     /// everything — the `Arc<Region>` bytes *and* the `Arc<RwLock<AddrSpace>>` address space — so a
     /// `map`/`unmap`/`protect` (or §13 alias) by any vCPU is immediately visible to the others.
@@ -38921,45 +38238,6 @@ impl Mem {
         self.page_fault(base, base.max(start))
     }
 
-    /// The **scalar-representable committed extent** (#717 wasm-JIT host sync): `Some(H)` iff the
-    /// admitted byte set — for loads and stores alike — is exactly `[0, H)`, i.e. the fixed mapped
-    /// prefix extended by a contiguous run of explicitly-`Rw` pages, **and** the backing holds all
-    /// of it ([`win_flat_len`](Mem::win_flat_len)). Any other explicit page state breaks the
-    /// single-bound shape (`Ro` splits the read/write sets, `Unmapped`/`Backed` change
-    /// admitted-or-bytes anywhere, an `Rw` page beyond a hole leaves the set non-contiguous), and a
-    /// fixed backing shorter than the reservation cannot serve the pages a `map` committed past it
-    /// (#1153: the interpreter drops those accesses) — each returns `None`, telling the tier-up
-    /// driver to **decline** emitted code for the call and interpret it instead, fail-closed. The
-    /// bound goes to emitted code that addresses the backing directly, so it must never pass the
-    /// backing's end. An `Rw` re-commit inside the prefix is set-neutral and ignored. The value is
-    /// window-relative, matching the emitted tier's `win`-relative bounds check (its `"mapped"`
-    /// global).
-    pub(crate) fn scalar_extent(&self) -> Option<u64> {
-        let extent = self.admitted_prefix()?;
-        (extent <= self.win_flat_len()).then_some(extent)
-    }
-
-    /// The admitted byte set as one bound `[0, H)`, whatever the backing holds
-    /// ([`scalar_extent`](Mem::scalar_extent)'s shape test).
-    fn admitted_prefix(&self) -> Option<u64> {
-        let space = self.space_read();
-        let mut high = self.window.mapped();
-        // BTreeMap iteration is ascending, so a contiguous grown tail is consumed page-by-page at
-        // exactly the running boundary; anything else is unrepresentable.
-        for (&page, prot) in space.prot.iter() {
-            let start = page.saturating_mul(self.page);
-            match prot {
-                PageProt::Rw if start < high => {} // set-neutral re-commit inside [0, high)
-                PageProt::Rw if start == high => high = high.saturating_add(self.page),
-                // #964: the canonical NULL-guard prefix — set-neutral, because a marked module's
-                // emitted tier carries its own baked guard check for exactly this range.
-                PageProt::Unmapped if start < self.null_guard => {}
-                _ => return None, // Ro/Unmapped/Backed anywhere, or Rw beyond a hole
-            }
-        }
-        Some(high.min(self.window.reserved()))
-    }
-
     /// The window's reserved (mask-domain) size — what a #750 page-checked driver writes to the
     /// emitted `"mapped"` global so the bound check never under-admits a table-admitted page.
     pub(crate) fn reserved_size(&self) -> u64 {
@@ -38970,56 +38248,6 @@ impl Mem {
     /// one or is spawned with its geometry (#2106, [`Host::process_powerbox`]).
     pub(crate) fn mapped_size(&self) -> u64 {
         self.window.mapped()
-    }
-
-    /// Re-establish a **restored explicit page-state map** (#816 warm-snapshot restore): re-insert
-    /// each captured [`Mem::map_info`] entry (`(byte offset, kind)` — `0 = Ro`, `1 = Rw`,
-    /// `2 = Unmapped`) **without zeroing** — the caller has already restored the pages' bytes (a
-    /// fresh `map` would wipe them). Covers everything a real warm image holds: the on-ramp's
-    /// `protect`ed rodata inside the prefix AND the `vm_map`-grown tail. A `Backed` (§13) entry is
-    /// never fed here — the capture side rejects it (a byte restore cannot reproduce an alias).
-    /// Offsets past the reservation are ignored.
-    ///
-    /// A `vm_map`-grown tail that is **contiguous** from the mapped boundary is not re-inserted page
-    /// by page: it becomes the window's mapped prefix (`Rw` is the prefix default, so the two are the
-    /// same map). A cross-tier bounce re-seeds this map into a fresh `Mem` on **every** crossing, and a
-    /// guest whose heap grows to hundreds of MiB otherwise pays a per-page insert + collect + scan on
-    /// each of its thousands of bounces — measured at up to 8 ms per bounce, ~40 % of nimsem's
-    /// wall-clock (#1540). Anything the prefix cannot express (`Ro`, `Unmapped`, an `Rw` page beyond
-    /// a hole) stays an explicit entry, exactly as before. Entries arrive in [`Mem::map_info`]'s
-    /// ascending order; an unsorted list simply folds less.
-    ///
-    /// The fold makes the map handed back afterwards **relative to the raised prefix**: a tail folded
-    /// here is `map_info().1`, not an entry. So a caller re-seeding a *post-run* map must pass that
-    /// prefix back as `mapped` (the cross-tier bounce does); `0` means the declared window.
-    pub(crate) fn seed_pages(&mut self, mapped: u64, entries: &[(u64, u8)]) {
-        let reserved = self.window.reserved();
-        let mut high = self.window.mapped().max(mapped.min(reserved));
-        for &(off, kind) in entries {
-            if kind == 1 && off == high {
-                high = high.saturating_add(self.page).min(reserved);
-            }
-        }
-        if high > self.window.mapped() {
-            self.window = Window::with_mapped(reserved.trailing_zeros() as u8, high);
-            self.refresh_fast();
-        }
-        if entries.is_empty() {
-            return;
-        }
-        let mut space = self.space_write();
-        for &(off, kind) in entries {
-            if off >= reserved {
-                continue;
-            }
-            let prot = match kind {
-                0 => PageProt::Ro,
-                1 if off < high => continue, // the prefix default — folded above
-                1 => PageProt::Rw,
-                _ => PageProt::Unmapped,
-            };
-            space.prot.insert(off / self.page, prot);
-        }
     }
 
     /// The module-declared shadow arena ([`ShadowArena::EMPTY`] when it declared none).
@@ -39400,134 +38628,6 @@ impl Mem {
             }
         }
         self.writes += 1;
-        Ok(())
-    }
-
-    /// Bytecode-engine fast path for `MemCopy`/`MemMove` (Phase 2). Same whole-span confinement +
-    /// per-page protection scan as the oracle [`Mem::mem_copy`], but the copy body is one bulk
-    /// [`Region::copy_within`] (a `memmove`) instead of the oracle's scalar snapshot loop — the same
-    /// single-threaded cooperative contract the bytecode engine already relies on for
-    /// [`Mem::load_scalar`]/`read_word`. The `§13`-regions path keeps the byte-at-a-time
-    /// [`Mem::copy_span`] (region redirection is not a `back`-contiguous span). The tree-walk oracle
-    /// stays on scalar `mem_copy`, so it remains the independent reference the JIT + this path are
-    /// differentially checked against.
-    fn mem_copy_fast(&mut self, dst: u64, src: u64, len: u64) -> Result<(), Trap> {
-        if len == 0 {
-            return Ok(());
-        }
-        let sbase = self.confine_span(src, len)?;
-        let dbase = self.confine_span(dst, len)?;
-        self.check_prot_span(sbase, len, false)?;
-        self.check_prot_span(dbase, len, true)?;
-        if !self.has_regions.load(Ordering::Relaxed) {
-            self.back.copy_within(dbase, sbase, len);
-        } else {
-            self.copy_span(dbase, sbase, len);
-        }
-        self.writes += 1;
-        Ok(())
-    }
-
-    /// Bytecode-engine fast path for `MemFill` — the [`Mem::mem_copy_fast`] counterpart: one bulk
-    /// [`Region::fill`] (a `memset`) instead of the oracle's scalar byte loop.
-    fn mem_fill_fast(&mut self, dst: u64, val: u8, len: u64) -> Result<(), Trap> {
-        if len == 0 {
-            return Ok(());
-        }
-        let base = self.confine_span(dst, len)?;
-        self.check_prot_span(base, len, true)?;
-        if !self.has_regions.load(Ordering::Relaxed) {
-            self.back.fill(base, len, val);
-        } else {
-            for k in 0..len {
-                self.set_byte(base + k, val);
-            }
-        }
-        self.writes += 1;
-        Ok(())
-    }
-
-    /// Bytecode-engine scalar load (Phase 2): the slot-returning fast path. When the access lies
-    /// wholly in the window's [`FastRun`] ([`Mem::fast_access`], #2577), read straight through — skipping the per-op `last_fault` atomic store in `confine_checked` and the
-    /// `check_prot` page scan. **Semantically identical** to the cold [`Mem::load`] for this case (the
-    /// escape-oracle byte-compares it); any other case (RO/unmapped/past the run/regions, or a
-    /// recoverable demand fault) falls to the cold path, which keeps the exact trap + `last_fault`
-    /// semantics. Returns the [`Reg`] slot directly, dropping the `Value` round-trip the bytecode
-    /// engine paid via `Reg::from_value(load(..))`.
-    ///
-    /// #2486: the fast path inlines into the engine's loop, and the cold path stays out of line, so
-    /// a load the run admits costs no call.
-    #[inline(always)]
-    fn load_scalar(&self, addr: u64, offset: u64, op: LoadOp) -> Result<Reg, Trap> {
-        let (width, sext) = load_shape(op);
-        match self.fast_access(addr, offset, width, false) {
-            // The run holds no `Backed` page, so the bytes live in `back` (no §13 redirect); the
-            // cooperative bytecode engine is the sole accessor, so a single non-atomic word read is
-            // sound (and one instruction, not `width` atomic byte loads).
-            Some(abs) => Ok(loaded_slot(self.back.read_word(abs, width), width, sext)),
-            None => self.load_scalar_cold(addr, offset, width, sext),
-        }
-    }
-
-    /// [`Mem::load_scalar`] for an access that leaves the [`FastRun`] (an unmapped or aliased page,
-    /// the NULL guard, the reserved tail). It runs the *exact* confine + protection check the oracle
-    /// [`Mem::load`] does (identical trap / `last_fault` / demand-fault semantics), but when `back` is
-    /// contiguous (no §13 region redirect) still finishes with **one** wide non-atomic read rather
-    /// than `load`'s per-byte atomic `read_le` — the same cooperative sole-accessor contract as the
-    /// fast path. The profile showed this byte-at-a-time read dominating rodata guests, whose hot
-    /// Lua-stack accesses are all to plain `Rw` pages yet took the per-byte path.
-    #[cold]
-    #[inline(never)]
-    fn load_scalar_cold(
-        &self,
-        addr: u64,
-        offset: u64,
-        width: u32,
-        sext: bool,
-    ) -> Result<Reg, Trap> {
-        let base = self.confine_checked(addr, offset, width)?;
-        self.check_prot(base, width, false)?;
-        let raw = if self.has_regions.load(Ordering::Relaxed) {
-            self.read_le(base, width)
-        } else {
-            self.back.read_word(base, width)
-        };
-        Ok(loaded_slot(raw, width, sext))
-    }
-
-    /// Bytecode-engine scalar store (Phase 2): the fast path of [`Mem::store`], taking the value as
-    /// raw slot `lo` bits (no `Value` wrap). Same fast-path gate + cold fallback as
-    /// [`Mem::load_scalar`], inlined the same way (#2486); `write_le` truncates to the op width.
-    #[inline(always)]
-    fn store_scalar(&mut self, addr: u64, offset: u64, op: StoreOp, lo: u64) -> Result<(), Trap> {
-        let (_, _, width) = op.info();
-        match self.fast_access(addr, offset, width, true) {
-            Some(abs) => self.back.write_word(abs, width, lo),
-            None => self.store_scalar_cold(addr, offset, width, lo)?,
-        }
-        self.writes += 1;
-        Ok(())
-    }
-
-    /// [`Mem::store_scalar`] for an access that leaves the [`FastRun`], by the reasoning of
-    /// [`Mem::load_scalar_cold`]: the exact confine + protection check the oracle [`Mem::store`]
-    /// does, then one wide non-atomic write when `back` is contiguous.
-    #[cold]
-    #[inline(never)]
-    fn store_scalar_cold(
-        &mut self,
-        addr: u64,
-        offset: u64,
-        width: u32,
-        lo: u64,
-    ) -> Result<(), Trap> {
-        let base = self.confine_checked(addr, offset, width)?;
-        self.check_prot(base, width, true)?;
-        if self.has_regions.load(Ordering::Relaxed) {
-            self.write_le(base, width, lo);
-        } else {
-            self.back.write_word(base, width, lo);
-        }
         Ok(())
     }
 
@@ -40091,7 +39191,7 @@ impl Mem {
     /// Read one byte; unwritten anonymous pages read as zero. A [`PageProt::Backed`] page redirects
     /// to its §13 region buffer (so an aliased page reads whatever the shared backing holds).
     /// Read `len` raw bytes at an **already-confined absolute** address — the form
-    /// [`watch_accesses`] reports, so the undo journal ([`crate::journal`]) pairs with it directly
+    /// [`watch_accesses`] reports, so the undo journal (undo journal) pairs with it directly
     /// rather than re-confining a window-relative one through [`read_window`](Self::read_window).
     ///
     /// The pure byte view: bounds are the caller's (the address came from `confine_checked`) and no
@@ -40099,16 +39199,6 @@ impl Mem {
     /// on. Routes through [`byte`](Self::byte), so a §13 `Backed` page reads its region's bytes.
     pub(crate) fn read_abs(&self, abs: u64, len: usize) -> Vec<u8> {
         (0..len as u64).map(|k| self.byte(abs + k)).collect()
-    }
-
-    /// Write raw bytes back at an absolute address — the symmetric restore for
-    /// [`read_abs`](Self::read_abs), used to re-apply a journal pre-image. Protection-free for the
-    /// same reason: undo must be able to put back a byte on a page whose protection changed after
-    /// the write it is undoing.
-    pub(crate) fn write_abs(&mut self, abs: u64, data: &[u8]) {
-        for (k, b) in data.iter().enumerate() {
-            self.set_byte(abs + k as u64, *b);
-        }
     }
 
     fn byte(&self, off: u64) -> u8 {
@@ -40234,69 +39324,12 @@ impl Mem {
         self.snapshot(self.window.mapped())
     }
 
-    /// Read-only **memory-map introspection** (INTERACTIVE_EMBEDDING.md slice 5, W6 tooling):
-    /// `(page_size, mapped, reserved, pages)`, where `pages` lists every page with an explicit
-    /// state as `(page_base_offset, kind)` — kind `0` = read-only (`protect`ed), `1` = read-write
-    /// (grown/re-committed, e.g. `vm_map` in the reserved tail), `2` = unmapped hole, `3` =
-    /// region-backed (§13 alias). Pages absent from the list take the region default: read-write
-    /// below `mapped`, unmapped above. Pure observation over existing state.
-    pub fn map_info(&self) -> (u64, u64, u64, Vec<(u64, u8)>) {
-        let sp = self.space.read_unpoisoned();
-        let pages = sp
-            .prot
-            .iter()
-            .map(|(page, p)| {
-                let kind = match p {
-                    PageProt::Ro => 0u8,
-                    PageProt::Rw => 1,
-                    PageProt::Unmapped => 2,
-                    PageProt::Backed { .. } => 3,
-                };
-                (page * self.page, kind)
-            })
-            .collect();
-        (
-            self.page,
-            self.window.mapped(),
-            self.window.reserved(),
-            pages,
-        )
-    }
-
-    /// Whether the live memory state round-trips through a [`layout_snapshot`](Mem::layout_snapshot) /
-    /// [`restore_layout`](Mem::restore_layout) pair — the precondition for time-travel checkpointing a
-    /// **page-mapping** window (W1). Weaker than [`snapshot_safe`](Mem::snapshot_safe): because the
-    /// page-protection map is captured *alongside* the bytes, this admits `protect`ed (`Ro`), `unmap`ped,
-    /// and grown reserved-tail (`Rw`) pages — a window that manages its own layout via `map`/`unmap`/
-    /// `protect`. The one disqualifier is §13 region aliasing: a `Backed` page's bytes live in a shared
-    /// `SharedRegion`, not this window's own backing, so a bytes-plus-protmap capture cannot reproduce
-    /// it. `has_regions` is the monotonic "ever aliased a region" flag, set at the same choke as the
-    /// `Backed` insert, so its clear state proves no `Backed` page exists. The **root** window no longer
-    /// needs this: a debugger checkpoint carries the root host's regions and re-aliases the window onto
-    /// them (#2026), so it gates the child windows, whose hosts are rebuilt without regions.
-    fn layout_snapshot_safe(&self) -> bool {
-        !self.has_regions.load(Ordering::Relaxed)
-    }
-
-    /// The embedder's id of the memory this window lives in when it is not the engine's own
-    /// ([`Region::Foreign`]): what a thread that steps over the window must be able to reach.
-    pub(crate) fn foreign_id(&self) -> Option<u32> {
-        self.back.foreign_id()
-    }
-
     /// #816 env-routed tier-up: the **flat base address** of this window — the backing region's raw
     /// base — or `None` when the backing is non-flat (`Sparse`, `Paged` or `Foreign`: no contiguous
     /// address, so the emitted tier cannot serve this window and it stays interpreted — the
     /// fail-closed arm of the tier-up eligibility gate).
     pub(crate) fn flat_win_base(&self) -> Option<*const u8> {
         self.back.raw_base_at(0).map(|p| p as *const u8)
-    }
-
-    /// Whether emitted `win + addr` code can address this window as one span: a flat backing
-    /// ([`Self::flat_win_base`]), or a memory of its own ([`Self::foreign_id`], #1414 5d), whose
-    /// window starts past its header.
-    pub(crate) fn one_span(&self) -> bool {
-        self.flat_win_base().is_some() || self.foreign_id().is_some()
     }
 
     /// #816/#1312 — the **flat span** this window's base actually addresses: its reservation, clamped to
@@ -40728,105 +39761,6 @@ impl GuestMem for Mem {
     fn shadow(&self) -> ShadowArena {
         self.shadow
     }
-}
-
-/// The bytecode engine's view of its [`Mem`], which it hands to every host call (#2109). The call's
-/// guest buffers move in one copy ([`Mem::read_run`]/[`Mem::write_run`]) instead of one relaxed
-/// atomic per byte, which the `+atomics` browser build turns into a sequentially consistent
-/// `i32.atomic.store8` for every byte written. That is the contract the engine's loads, stores and
-/// `memory.copy` already rely on ([`Mem::load_scalar`], [`Mem::mem_copy_fast`]): nothing else
-/// touches the window while the engine runs. In its parallel driver the contract is that the guest
-/// does not race, so a host copy races only a guest that races on its own syscall buffer. The
-/// tree-walker hands host calls the `Mem` itself, whose copies stay per-byte atomics;
-/// `bytecode_diff` holds the two engines against each other. Every other op forwards unchanged.
-struct SoleMem<'a>(&'a mut Mem);
-
-impl GuestMem for SoleMem<'_> {
-    fn window_size(&self) -> u64 {
-        self.0.window_size()
-    }
-    fn read_bytes(&self, ptr: u64, len: u64) -> Option<Vec<u8>> {
-        let at = self.0.buffer(ptr, len, false)?;
-        Some(self.0.read_run(at, len))
-    }
-    fn write_bytes(&mut self, ptr: u64, data: &[u8]) -> Option<()> {
-        let at = self.0.buffer(ptr, data.len() as u64, true)?;
-        self.0.write_run(at, data);
-        Some(())
-    }
-    fn map(&mut self, offset: u64, len: u64, prot: i32) -> i64 {
-        self.0.map(offset, len, prot)
-    }
-    fn unmap(&mut self, offset: u64, len: u64) -> i64 {
-        self.0.unmap(offset, len)
-    }
-    fn protect(&mut self, offset: u64, len: u64, prot: i32) -> i64 {
-        self.0.protect(offset, len, prot)
-    }
-    fn tail_bytes(&self, offset: u64, len: u64) -> TailBytes {
-        self.0.tail_bytes(offset, len)
-    }
-    fn page_runs(&self, offset: u64, len: u64, change: ClassChange) -> (u64, u64) {
-        self.0.page_runs(offset, len, change)
-    }
-    fn window_runs(&self) -> u64 {
-        self.0.window_runs()
-    }
-    fn map_region(
-        &mut self,
-        win_off: u64,
-        region_off: u64,
-        len: u64,
-        prot: i32,
-        region: u32,
-        backing: RegionBacking,
-    ) -> i64 {
-        self.0
-            .map_region(win_off, region_off, len, prot, region, backing)
-    }
-    fn maps_region(&self, region: u32) -> bool {
-        self.0.maps_region(region)
-    }
-    fn page_size(&self) -> i64 {
-        self.0.page_size()
-    }
-    fn region_page_size(&self) -> i64 {
-        self.0.region_page_size()
-    }
-    fn shadow(&self) -> ShadowArena {
-        self.0.shadow()
-    }
-}
-
-/// #2486 — how a load of `op` fills its slot ([`loaded_slot`]): its width in bytes, and whether its
-/// bytes sign-extend. An i32 slot holds its value sign-extended ([`Reg::from_i32`]), so a
-/// full-width i32 load sign-extends too; a float's bits zero-extend. The slot [`decode_loaded`]'s
-/// `Value` makes, without the `Value` (`load_shape_matches_decode_loaded`).
-#[inline(always)]
-fn load_shape(op: LoadOp) -> (u32, bool) {
-    match op {
-        LoadOp::I32 => (4, true),
-        LoadOp::I64 | LoadOp::F64 => (8, false),
-        LoadOp::F32 => (4, false),
-        LoadOp::I32_8S | LoadOp::I64_8S => (1, true),
-        LoadOp::I32_8U | LoadOp::I64_8U => (1, false),
-        LoadOp::I32_16S | LoadOp::I64_16S => (2, true),
-        LoadOp::I32_16U | LoadOp::I64_16U => (2, false),
-        LoadOp::I64_32S => (4, true),
-        LoadOp::I64_32U => (4, false),
-    }
-}
-
-/// The slot a load of [`load_shape`] `(width, sext)` leaves: `raw`, the `width` bytes read
-/// zero-extended, sign-extended from their top bit when `sext`.
-#[inline(always)]
-fn loaded_slot(raw: u64, width: u32, sext: bool) -> Reg {
-    let shift = 64 - 8 * width;
-    let lo = match sext {
-        true => (((raw << shift) as i64) >> shift) as u64,
-        false => raw,
-    };
-    Reg { lo, hi: 0 }
 }
 
 /// Turn `width` raw little-endian bytes into the loaded value, sign- or zero-
@@ -43968,69 +42902,11 @@ mod prot_tests {
             assert!(!fast(&m, 0, false), "the NULL guard");
         }
         assert_eq!(
-            m.store_scalar(ro, 0, StoreOp::I64, 1),
+            m.store(ro, 0, StoreOp::I64, Value::I64(1)),
             Err(Trap::MemoryFault)
         );
-        assert_eq!(m.store_scalar(top + p, 0, StoreOp::I64, 9), Ok(()));
-        assert_eq!(
-            m.load_scalar(top + p, 0, LoadOp::I64),
-            Ok(Reg::from_value(Value::I64(9)))
-        );
-    }
-
-    /// #2486 — the bytecode engine's scalar loads and stores leave what the oracle's do, on the fast
-    /// path and the cold one, for every op: [`load_shape`] and [`loaded_slot`] stand in for
-    /// [`decode_loaded`]'s `Value`, and [`Mem::store_scalar`] for [`Mem::store`].
-    #[test]
-    fn scalar_loads_and_stores_match_the_oracle_on_both_paths() {
-        let p = page();
-        let mut m = Mem::with_reservation(22, 20, None);
-        assert_eq!(m.unmap(2 * p, p), 0);
-        // Unaligned on purpose; above the hole is outside the run, so the cold path serves it.
-        let (fast, cold) = (p + 3, 3 * p + 5);
-        assert!(m.in_fast_run(fast, fast + 7, true));
-        assert!(!m.in_fast_run(cold, cold + 7, false));
-        let bits = [
-            0,
-            0x7f,
-            0x80,
-            0xff,
-            0x7fff,
-            0x8000,
-            0xffff,
-            0x7fff_ffff,
-            0x8000_0000,
-            0xffff_ffff,
-            0x0123_4567_89ab_cdef,
-            0x8000_0000_0000_0000,
-            u64::MAX,
-        ];
-        for at in [fast, cold] {
-            for &b in &bits {
-                for op in LoadOp::ALL {
-                    m.store(at, 0, StoreOp::I64, Value::I64(b as i64)).unwrap();
-                    let want = m.load(at, 0, op).map(Reg::from_value);
-                    assert_eq!(
-                        m.load_scalar(at, 0, op),
-                        want,
-                        "{op:?} of {b:#x} at {at:#x}"
-                    );
-                }
-                for op in StoreOp::ALL {
-                    m.store(at, 0, StoreOp::I64, Value::I64(!b as i64)).unwrap();
-                    let v = Reg::from_i64(b as i64).to_value(op.info().1);
-                    m.store(at, 0, op, v).unwrap();
-                    let want = m.load(at, 0, LoadOp::I64).unwrap();
-                    m.store(at, 0, StoreOp::I64, Value::I64(!b as i64)).unwrap();
-                    m.store_scalar(at, 0, op, b).unwrap();
-                    assert_eq!(
-                        m.load(at, 0, LoadOp::I64),
-                        Ok(want),
-                        "{op:?} of {b:#x} at {at:#x}"
-                    );
-                }
-            }
-        }
+        assert_eq!(m.store(top + p, 0, StoreOp::I64, Value::I64(9)), Ok(()));
+        assert_eq!(m.load(top + p, 0, LoadOp::I64), Ok(Value::I64(9)));
     }
 
     /// #2577 — the run is the address space's, so a page one vCPU protects leaves it for every vCPU
@@ -44044,7 +42920,7 @@ mod prot_tests {
         assert_eq!(a.protect(p, p, PROT_READ), 0);
         assert!(!b.in_fast_run(p, p + 7, true));
         assert_eq!(
-            b.store_scalar(p, 0, StoreOp::I64, 1),
+            b.store(p, 0, StoreOp::I64, Value::I64(1)),
             Err(Trap::MemoryFault)
         );
         assert_eq!(a.unmap(2 * p, p), 0);
@@ -44056,17 +42932,6 @@ mod prot_tests {
             !b.in_fast_run(3 * p, 3 * p + 7, false),
             "nor what lies above the hole"
         );
-    }
-
-    /// #2577 — a window re-seeded across a tier bounce folds its grown tail into the mapped prefix
-    /// ([`Mem::seed_pages`]), and the run follows it.
-    #[test]
-    fn a_reseeded_windows_run_covers_its_folded_tail() {
-        let (p, top) = (page(), 1u64 << 20);
-        let mut m = Mem::with_reservation(22, 20, None);
-        m.seed_pages(0, &[(top, 1), (top + p, 1)]);
-        assert!(m.in_fast_run(top + p, top + p + 7, true));
-        assert!(!m.in_fast_run(top + 2 * p, top + 2 * p + 7, false));
     }
 
     /// #2370 — the runs an op can change: the whole span when it grants access, else the declared
@@ -45762,67 +44627,5 @@ mod take_from_cell_tests {
             cell_alive.upgrade().is_none(),
             "and the cell with the child's"
         );
-    }
-}
-
-#[cfg(test)]
-mod pipe_wakers_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-
-    /// #2757 — a store that can end a park on a pipe takes and fires the wakers its parked ops
-    /// registered ([`PipeProbe::listen`]), whichever domain makes it: a write, a read that drains a
-    /// full pipe, and the close of its last writer. A store fires a waker once, and nothing fires one
-    /// whose listen is gone.
-    #[test]
-    fn a_pipe_store_fires_the_wakers_its_parked_ops_registered_once() {
-        let mut h = Host::new();
-        let (w, _r) = h.grant_pipe();
-        // A second domain holds the write end too, as a forked or granted child would.
-        let mut peer = Host::new();
-        let (write, backing) = h.resolve_pipe_end(w).expect("a pipe end");
-        peer.install_pipe_end(write, backing);
-        let fired = Arc::new(AtomicUsize::new(0));
-        let f = Arc::clone(&fired);
-        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            f.fetch_add(1, SeqCst);
-        });
-        let mut win = vec![0u8; 2 * PIPE_CAP];
-        let mut op = |h: &mut Host, write: bool, op: u32, len: usize| {
-            let mut m = WindowMem::new(&mut win, 2 * PIPE_CAP as u64);
-            h.pipe_op(0, write, op, &[0, len as i64], Some(&mut m))
-                .expect("a pipe op")
-        };
-        let listen = |h: &Host| h.pipe_probe(0, false).expect("the read end").listen(&waker);
-
-        // Nothing registered: a store fires nothing.
-        assert_eq!(op(&mut peer, true, 1, 1), 1);
-        let _a = listen(&h);
-        // The peer's write fills the pipe: it fires the waker, once.
-        assert_eq!(op(&mut peer, true, 1, PIPE_CAP), (PIPE_CAP - 1) as i64);
-        assert_eq!(fired.load(SeqCst), 1, "the peer's write fired the waker");
-        assert_eq!(op(&mut h, false, 0, 1), 1);
-        assert_eq!(fired.load(SeqCst), 1, "a store fires a waker once");
-        // A read from a full pipe makes room for a parked writer.
-        assert_eq!(op(&mut peer, true, 1, 1), 1);
-        let _b = listen(&h);
-        assert_eq!(op(&mut h, false, 0, 1), 1);
-        assert_eq!(fired.load(SeqCst), 2, "the read from a full pipe fired it");
-        let _c = listen(&h);
-        assert_eq!(op(&mut h, false, 0, 1), 1);
-        assert_eq!(
-            fired.load(SeqCst),
-            2,
-            "a read from a pipe with room ends no park"
-        );
-        // The last writer's close fires it: a parked read then sees EOF.
-        assert!(!peer.drop_pipe_writer(0), "one writer is left");
-        assert_eq!(fired.load(SeqCst), 2, "a writer is left");
-        assert!(h.drop_pipe_writer(0), "the last writer is gone");
-        assert_eq!(fired.load(SeqCst), 3, "the last writer's close fired it");
-        // A listen dropped before a store leaves nothing to fire.
-        drop(listen(&h));
-        assert!(h.drop_pipe_reader(0), "the last reader is gone");
-        assert_eq!(fired.load(SeqCst), 3, "nothing is registered any more");
     }
 }

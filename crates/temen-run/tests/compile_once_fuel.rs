@@ -154,13 +154,15 @@ fn a_jit_session_prompt_cannot_resume_an_earlier_prompts_fiber() {
         Err(temen_jit::TrapKind::FiberFault.code()),
         "the tree-walker"
     );
-    let mut fuel = u64::MAX;
-    match temen_interp::bytecode::compile_and_run(&base, 0, &args, &mut fuel) {
-        Some(bc) => assert_eq!(
-            bc.map_err(|t| t.code()),
-            Err(temen_jit::TrapKind::FiberFault.code()),
-            "the bytecode engine"
+    let bc_out =
+        temen_runtime::run_module(&base, 0, &[1, v[0]], temen_runtime::RunConfig::default())
+            .expect("bytecode compiles a fiber module");
+    assert!(
+        matches!(
+            bc_out.exit,
+            temen_kernel::ContextExit::Trapped(temen_kernel::Trap::FiberFault)
         ),
-        None => panic!("the bytecode engine declined a fiber module"),
-    }
+        "the bytecode engine: {:?}",
+        bc_out.exit
+    );
 }

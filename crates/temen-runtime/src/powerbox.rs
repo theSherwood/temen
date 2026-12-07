@@ -416,6 +416,8 @@ pub(crate) struct CoopSpawn {
     pub entry: Option<(u32, Vec<i64>)>,
     /// True for §14 `spawn` (eligible for `TierUpConfig::modules` as well as `leaf`).
     pub is_child_spawn: bool,
+    /// Present when queuing a sibling thread (e.g. thawed bytecode thread) rather than a domain root.
+    pub thread_info: Option<(ContextId, u16, Option<u32>)>,
 }
 
 /// Wait-predicate target registered with [`Runtime`] so `still_waiting(key)` prevents lost wakes
@@ -950,7 +952,7 @@ impl Runtime {
     /// Block a parallel carrier untimed on the cooperative doorbell while participating in
     /// linearizable last-sleeper deadlock detection via `carrier_state` + `carrier_wake_seq`
     /// (drained atomically inside `on_wake` before any waker returns).
-    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn wait_doorbell_untimed_checked(
         &self,
         seen_epoch: u64,
@@ -975,7 +977,14 @@ impl Runtime {
                     break;
                 }
                 if !can_deadlock() {
-                    self.notify_pump();
+                    state.0 = state.0.wrapping_add(1);
+                    let drained = std::mem::take(&mut state.1);
+                    if drained > 0 {
+                        self.carrier_wake_seq.fetch_add(1, Ordering::SeqCst);
+                        self.carrier_state
+                            .fetch_sub(u64::from(drained), Ordering::SeqCst);
+                    }
+                    cv.notify_all();
                     break;
                 }
                 let seq2 = self.carrier_wake_seq.load(Ordering::SeqCst);
@@ -1163,6 +1172,38 @@ impl Runtime {
                 ctl.kill();
             }
         }
+    }
+
+    /// Terminate any non-root child domains in this runtime and refund their resources when a
+    /// persistent reactor frame returns while keeping `root_id` alive for subsequent frames.
+    pub(crate) fn shutdown_child_domains(&self, root_id: DomainId) {
+        let child_worlds: Vec<Arc<DomainWorld>> = {
+            let map = self.worlds.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|(&id, _)| id != root_id)
+                .filter_map(|(_, w)| Weak::upgrade(w))
+                .collect()
+        };
+        for w in child_worlds {
+            w.finish_domain(ContextExit::Trapped(Trap::Killed));
+        }
+        let live: Vec<Arc<Domain>> = {
+            let map = self.domains.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|(&id, _)| id != root_id)
+                .filter_map(|(_, w)| Weak::upgrade(w))
+                .collect()
+        };
+        for dom in live {
+            if dom.terminal_exit().is_none() {
+                let ctl = temen_kernel::DomainControl::new(dom, Arc::clone(&self.waits));
+                ctl.kill();
+            }
+        }
+        self.coop_inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Non-blocking stop of every live domain with `Trap::OutOfFuel` (for `RunDoor::stop` on the
@@ -2594,7 +2635,8 @@ fn finish_host_cap_result(world: &Arc<DomainWorld>, res: CapResult) -> CapResult
 /// powerbox args region packed at `temen_ir::module_args_base()` (`[argc, envc, strings...]`).
 /// Returns `-errno` on refusal; never returns on success.
 fn dispatch_self_exec(world: &Arc<DomainWorld>, kind: ContextKind, args: &[i64]) -> CapResult {
-    if kind != ContextKind::Root {
+    let durable = world.is_durable_run(world.image().engine.is_durable_instrumented());
+    if kind != ContextKind::Root || durable {
         return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
     }
     let module_h = *args.first().unwrap_or(&-1) as i32;
@@ -2604,7 +2646,7 @@ fn dispatch_self_exec(world: &Arc<DomainWorld>, kind: ContextKind, args: &[i64])
         return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
     };
 
-    let keep_handles = if grants_n > 0 {
+    let (keep_handles, named_grants) = if grants_n > 0 {
         if grants_n > 256 {
             return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
         }
@@ -2616,13 +2658,27 @@ fn dispatch_self_exec(world: &Arc<DomainWorld>, kind: ContextKind, args: &[i64])
             return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
         }
         let mut keeps = Vec::with_capacity(grants_n as usize);
+        let mut named = Vec::with_capacity(grants_n as usize);
         for chunk in raw.chunks_exact(16) {
-            let h = i32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let name_ptr = u32::from_le_bytes(chunk[0..4].try_into().unwrap()) as u64;
+            let name_len = u32::from_le_bytes(chunk[4..8].try_into().unwrap()) as usize;
+            let h = i32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            if name_len > MAX_GRANT_NAME {
+                return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
+            }
+            let mut nbuf = vec![0u8; name_len];
+            if name_len > 0 && mem.read_bytes(name_ptr, &mut nbuf).is_err() {
+                return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
+            }
+            let Ok(name) = String::from_utf8(nbuf) else {
+                return CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL]));
+            };
             keeps.push(h);
+            named.push((name, h));
         }
-        Some(keeps)
+        (Some(keeps), Some(named))
     } else {
-        None
+        (None, None)
     };
 
     // Carry over the caller-packed `{argc: u32, envc: u32, NUL-strings...}` args region from
@@ -2663,6 +2719,7 @@ fn dispatch_self_exec(world: &Arc<DomainWorld>, kind: ContextKind, args: &[i64])
         source: ExecImageSource::GrantedHandle(module_h),
         args_blob: carried_args,
         keep_handles,
+        named_grants,
         on_commit: Box::new(move |remap| caps.on_exec_commit(remap)),
         on_rollback: None,
     })
@@ -2796,6 +2853,9 @@ fn dispatch_self(
             }
             let mut served = 0i64;
             loop {
+                if crate::durable::is_window_unwinding(world) {
+                    return CapOutcome::Ready(vec![0]);
+                }
                 match world.serve.try_pop() {
                     Ok(Some(req)) => {
                         match run_serve_request(world, carrier_id, req, fuel, tls, parallel) {
@@ -6241,6 +6301,7 @@ pub(crate) fn prepare_exec_image(
     source: &ExecImageSource,
     args_blob: Option<&[u8]>,
     keep_handles: Option<&[i32]>,
+    named_grants: Option<&[(String, i32)]>,
     charge_budget: bool,
 ) -> Result<PreparedExecImage, i64> {
     let caller_eng = caller_world.engine();
@@ -6304,6 +6365,14 @@ pub(crate) fn prepare_exec_image(
             .unwrap_or_else(|e| e.into_inner());
         pb.carry_for_exec(keep_handles, target_engine.imports().len())
     };
+    if let Some(grants) = named_grants {
+        for (name, old_h) in grants {
+            let Some(&(_, new_h)) = remap_pairs.iter().find(|&&(o, _)| o == *old_h) else {
+                return Err(errno::EINVAL);
+            };
+            new_pb.names.insert(name.clone(), new_h);
+        }
+    }
     if new_pb.bind_imports(&target_engine).is_err() {
         return Err(errno::EINVAL);
     }
@@ -6430,6 +6499,7 @@ pub(crate) fn execute_replace_image(
         source,
         args_blob,
         keep_handles,
+        named_grants,
         on_commit,
         on_rollback,
     } = plan;
@@ -6442,6 +6512,7 @@ pub(crate) fn execute_replace_image(
         &source,
         args_blob.as_deref(),
         keep_handles.as_deref(),
+        named_grants.as_deref(),
         false,
     ) {
         Ok(p) => p,
@@ -6488,6 +6559,7 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
         source,
         args_blob,
         keep_handles,
+        named_grants,
         on_commit,
         on_rollback,
     } = image;
@@ -6509,6 +6581,7 @@ pub(crate) fn execute_spawn_process(parent: &Arc<DomainWorld>, plan: SpawnProces
         &source,
         args_blob.as_deref(),
         keep_handles.as_deref(),
+        named_grants.as_deref(),
         true,
     ) {
         Ok(p) => p,
@@ -6642,7 +6715,7 @@ fn clone_bytecode_domain_inner(
     }
     if mem_bytes > 0 && !parent.budgets.charge_mem(budget, mem_bytes) {
         parent.budgets.refund_tasks(budget, 1);
-        return Err(errno::ENOMEM);
+        return Err(errno::EAGAIN);
     }
     let needs_lane = match parent.runtime.mode {
         RunMode::Cooperative => false,

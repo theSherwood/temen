@@ -1747,6 +1747,10 @@ struct Proc {
     /// Stage 2c (`#3202`): active blocking `waitpid(pid, opts)` filter while this process is
     /// parked on `chld_waitable` (consulted by `PosixCapHandler::still_waiting`).
     waiting_waitpid: Option<(i64, i64)>,
+    /// Stage 2c (`#3202`): true while this process has already passed `tty_background_check(SIGTTIN)`
+    /// for an in-flight parked `handle_rt_terminal_read` (matching the tree-walker oracle, where
+    /// `__px_read` minted the pipe handle once before parking in `__vm_read`).
+    rt_term_read_authorized: bool,
 }
 
 /// One dispatch's view over the two personality lock domains — the shared [`World`] and the calling
@@ -2735,6 +2739,7 @@ fn new_proc(heap_base: u64, heap_end: u64) -> Proc {
         rt_ctl: None,
         chld_waitable: runtime::alloc_posix_waitable(),
         waiting_waitpid: None,
+        rt_term_read_authorized: false,
     };
     // Unbound until the personality is: what it holds is charged at its grant ([`Posix::bind`]).
     p.recharge_tables();
@@ -3156,6 +3161,7 @@ impl Proc {
             rt_ctl: None,
             chld_waitable: runtime::alloc_posix_waitable(),
             waiting_waitpid: None,
+            rt_term_read_authorized: false,
         };
         twin.held = twin.tables_cost();
         twin.tables.resize(twin.held).then_some(twin)

@@ -877,6 +877,7 @@ pub(crate) fn translate_host_to_runtime(
     table_reserve_log2: u8,
     fuel_limit: u64,
     held: bool,
+    use_bytecode: bool,
     host: &mut Host,
 ) -> Result<(RuntimeConfig, Arc<StdPowerbox>, StolenHostProcs), temen_jit::JitError> {
     let mut regions = HostRegionBridgeMap::default();
@@ -886,6 +887,7 @@ pub(crate) fn translate_host_to_runtime(
         table_reserve_log2,
         fuel_limit,
         held,
+        use_bytecode,
         host,
         &mut regions,
         None,
@@ -937,6 +939,7 @@ pub(crate) fn translate_host_to_runtime_with_regions(
     table_reserve_log2: u8,
     fuel_limit: u64,
     held: bool,
+    use_bytecode: bool,
     host: &mut Host,
     region_map: &mut HostRegionBridgeMap,
     shared_std_pb: Option<Arc<StdPowerbox>>,
@@ -1213,11 +1216,13 @@ pub(crate) fn translate_host_to_runtime_with_regions(
                 let child_mod = modules_by_slot
                     .remove(&nd.slot)
                     .ok_or(temen_jit::JitError::Unsupported("missing Module grant"))?;
-                let child_eng = match code_cache {
-                    Some(cc) => cc.get_or_compile_cranelift(&child_mod),
-                    None => compile_cranelift(&child_mod),
+                let child_eng = match (use_bytecode, code_cache) {
+                    (true, Some(cc)) => cc.get_or_compile_bytecode(&child_mod),
+                    (true, None) => compile_bytecode(&child_mod),
+                    (false, Some(cc)) => cc.get_or_compile_cranelift(&child_mod),
+                    (false, None) => compile_cranelift(&child_mod),
                 }
-                .map_err(|_| temen_jit::JitError::Unsupported("child Cranelift compile"))?;
+                .map_err(|_| temen_jit::JitError::Unsupported("child module compile"))?;
                 GrantKind::NonDurableModule(child_eng)
             }
             NonDurableKind::HostProc => install_host_proc(nd.slot)?,
@@ -1333,11 +1338,13 @@ pub(crate) fn translate_host_to_runtime_with_regions(
                 let child_mod = modules_by_slot
                     .remove(&dh.slot)
                     .ok_or(temen_jit::JitError::Unsupported("missing Module grant"))?;
-                let child_eng = match code_cache {
-                    Some(cc) => cc.get_or_compile_cranelift(&child_mod),
-                    None => compile_cranelift(&child_mod),
+                let child_eng = match (use_bytecode, code_cache) {
+                    (true, Some(cc)) => cc.get_or_compile_bytecode(&child_mod),
+                    (true, None) => compile_bytecode(&child_mod),
+                    (false, Some(cc)) => cc.get_or_compile_cranelift(&child_mod),
+                    (false, None) => compile_cranelift(&child_mod),
                 }
-                .map_err(|_| temen_jit::JitError::Unsupported("child Cranelift compile"))?;
+                .map_err(|_| temen_jit::JitError::Unsupported("child module compile"))?;
                 if host.durable_module_by_digest(digest).is_some() {
                     GrantKind::Module(child_eng)
                 } else {
@@ -1451,6 +1458,7 @@ pub(crate) fn translate_host_to_runtime_with_regions(
             rf
         }),
         strict_powerbox: true,
+        external_wake: host.has_external_wake(),
         ..RuntimeConfig::default()
     };
     std_pb.attach_domain_control(&mut cfg);
@@ -1461,6 +1469,17 @@ pub(crate) fn translate_host_to_runtime_with_regions(
             if id == DomainId(0) {
                 let _ = sh.ctl.set(ctl.clone());
                 sh.sync_arm();
+                let ctl_apply = ctl.clone();
+                sh.door.set_stop_apply(Arc::new(move |stopped| {
+                    ctl_apply.set_paused(stopped);
+                }));
+                let ctl_wake = ctl.clone();
+                sh.door.set_stop(Arc::new(move |stopped| {
+                    ctl_wake.set_paused(stopped);
+                }));
+                if sh.door.stopped() {
+                    ctl.set_paused(true);
+                }
             }
             if let Some(ref prev) = prev_cb {
                 prev(id, ctl);
@@ -1562,6 +1581,7 @@ pub(crate) fn run_host_on_runtime(
         crate::CLI_JIT_TABLE_LOG2,
         limits.fuel(),
         false,
+        matches!(backend, Backend::Bytecode),
         host,
     )
     .map_err(|e| format!("JIT compile failed: {e:?}"))?;
@@ -1631,6 +1651,7 @@ fn captured_prot_to_kernel(p: temen_interp::CapturedProt) -> PageProt {
 }
 
 fn build_init_pages(
+    m: &Module,
     init: &temen_interp::MemLayout,
     host: &Host,
     region_map: &mut HostRegionBridgeMap,
@@ -1693,10 +1714,11 @@ fn build_init_pages(
             }
         }
         // Dense layouts (e.g. `MemLayout::from_dense(bytes, &prots, mapped)`) carry grown pages
-        // past `init.mapped()` directly in `init.bytes()` + `dense_prots`; promote any non-None
-        // dense host page at `off >= init.mapped()` into `tail_pages` so `driver.rs` maps and
-        // seeds it above the declared window.
-        let mapped = init.mapped();
+        // past the declared module window directly in `init.bytes()` + `dense_prots`; promote any
+        // non-None dense host page at `off >= declared` (or `init.mapped()`) into `tail_pages` so
+        // `driver.rs` maps and seeds it above the declared window.
+        let declared = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
+        let mapped = init.mapped().min(declared);
         for (idx, &prot) in dense_prots.iter().enumerate() {
             let off = (idx as u64).saturating_mul(page);
             if off < mapped || prot == PageProt::None || by_host_page.contains_key(&off) {
@@ -1988,6 +2010,7 @@ fn build_thaw_seed(
     task: u64,
     rewind_root: bool,
     table_reserve_log2: u8,
+    use_bytecode: bool,
     region_map: &mut HostRegionBridgeMap,
     durable_modules: &mut HashMap<[u8; 32], Arc<Module>>,
     shared_std_pb: &Arc<StdPowerbox>,
@@ -2135,19 +2158,25 @@ fn build_thaw_seed(
             launch.task,
             true,
             table_reserve_log2,
+            use_bytecode,
             region_map,
             durable_modules,
             shared_std_pb,
         )?;
-        let ch_eng = compile_cranelift(&r.module)
-            .map_err(|_| temen_jit::JitError::Unsupported("detached child Cranelift compile"))?;
-        let ch_init_pages = build_init_pages(&window, &child, region_map);
+        let ch_eng = if use_bytecode {
+            compile_bytecode(&r.module)
+        } else {
+            compile_cranelift(&r.module)
+        }
+        .map_err(|_| temen_jit::JitError::Unsupported("detached child compile"))?;
+        let ch_init_pages = build_init_pages(&r.module, &window, &child, region_map);
         let (mut ch_cfg, _ch_std_pb, _ch_stolen_procs) = translate_host_to_runtime_with_regions(
             &r.module,
             ch_res_log2,
             table_reserve_log2,
             temen_interp::DEFAULT_FUEL,
             false,
+            use_bytecode,
             &mut child,
             region_map,
             Some(Arc::clone(shared_std_pb)),
@@ -2674,13 +2703,26 @@ pub(crate) fn jit_cap_run_on_runtime(
     host: &mut Host,
     opts: crate::JitCapOpts,
 ) -> Result<(temen_jit::JitOutcome, temen_interp::MemLayout), temen_jit::JitError> {
+    cap_run_on_runtime_mode(m, entry, args, init, host, opts, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cap_run_on_runtime_mode(
+    m: &Module,
+    entry: u32,
+    args: &[i64],
+    init: &temen_interp::MemLayout,
+    host: &mut Host,
+    opts: crate::JitCapOpts,
+    bytecode_mode: Option<RunMode>,
+) -> Result<(temen_jit::JitOutcome, temen_interp::MemLayout), temen_jit::JitError> {
     let reserved_log2 = opts.reserved_log2;
     let table_reserve_log2 = opts.table_reserve_log2;
     let fuel_limit = opts.fuel.unwrap_or(temen_interp::DEFAULT_FUEL);
     let freeze = opts.freeze;
     let user_on_domain_created = opts.on_domain_created;
     let code_cache = opts.code_cache;
-    let durable = host.is_durable();
+    let durable = host.is_durable() || !host.residue().is_empty();
     if durable && host.jit_hosts_threads() {
         return Err(temen_jit::JitError::Unsupported(
             "durable JIT run hosting a unit's threads: the tree-walker declines their freezes",
@@ -2700,8 +2742,10 @@ pub(crate) fn jit_cap_run_on_runtime(
             ));
         }
     }
-    // Compile first so a Cranelift refusal leaves `host` untouched.
-    let engine = if let Some(ref cc) = code_cache {
+    // Compile first so a refusal leaves `host` untouched.
+    let engine = if bytecode_mode.is_some() {
+        compile_bytecode(m)
+    } else if let Some(ref cc) = code_cache {
         cc.runtime_cache().get_or_compile_cranelift(m)
     } else {
         compile_cranelift(m)
@@ -2737,6 +2781,7 @@ pub(crate) fn jit_cap_run_on_runtime(
     let had_shared_stderr = host.peek_shared_stderr().is_some();
     let root_std_pb = build_std_powerbox_from_host(host);
     let mut region_map = HostRegionBridgeMap::default();
+    let use_bytecode = bytecode_mode.is_some();
     let initial_thaw = if durable {
         build_thaw_seed(
             m,
@@ -2744,6 +2789,7 @@ pub(crate) fn jit_cap_run_on_runtime(
             0,
             false,
             table_reserve_log2,
+            use_bytecode,
             &mut region_map,
             &mut durable_modules,
             &root_std_pb,
@@ -2751,7 +2797,7 @@ pub(crate) fn jit_cap_run_on_runtime(
     } else {
         None
     };
-    let init_pages = build_init_pages(init, host, &mut region_map);
+    let init_pages = build_init_pages(m, init, host, &mut region_map);
     let mut jit_handles: Vec<(u32, u32, i32)> = {
         let (handles, _) = host.peek_all_slots();
         let gens = host.slot_generations();
@@ -2773,6 +2819,7 @@ pub(crate) fn jit_cap_run_on_runtime(
         table_reserve_log2,
         fuel_limit,
         false,
+        use_bytecode,
         host,
         &mut region_map,
         Some(root_std_pb),
@@ -2780,6 +2827,9 @@ pub(crate) fn jit_cap_run_on_runtime(
     )?;
     if let Some(ref cc) = code_cache {
         cfg.code_cache = Some(Arc::clone(cc.runtime_cache()));
+    }
+    if let Some(mode) = bytecode_mode {
+        cfg.mode = mode;
     }
     let mut rt_region_to_host_id = region_map.rt_to_host;
     // Drop `region_map.by_key` before running so temporary `Arc` handles to pre-existing host

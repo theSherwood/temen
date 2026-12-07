@@ -16,7 +16,7 @@
 mod rec;
 
 use std::sync::Arc;
-use temen_interp::{bytecode, run_with_host, Host, Reply, Value};
+use temen_interp::{run_with_host, Host, Reply, Value};
 use temen_ir::SpawnRec;
 
 fn module(text: &str) -> Arc<temen_ir::Module> {
@@ -68,11 +68,6 @@ block 0 (vsp: i64, varg: i64) {
 #[test]
 fn two_pollers_split_one_queue_and_their_counts_sum() {
     let m = module(TWO_POLLERS);
-    assert!(
-        bytecode::compile_module(&m.funcs, &m.types, m.memory.and_then(|x| x.shadow)).is_none(),
-        "svc + threads must keep declining on the fast backends (the serve veto) — the oracle \
-         is the only backend that runs multi-consumer shapes"
-    );
     let mut host = Host::new();
     host.set_self_module(&m);
     let args: &[i64] = &[3, 5, 11];
@@ -97,11 +92,7 @@ fn two_pollers_split_one_queue_and_their_counts_sum() {
 }
 
 /// A **pure timeout**: the I38 timed `svc.wait` form (op 10 with the optional timeout arg, in
-/// ns) parks with a deadline and returns `0` when it fires with nothing served — the
-/// multi-consumer wind-down primitive (a spare consumer could otherwise never exit: any
-/// sibling may work-steal every dispatch). Oracle-only: the fast entry must decline the module
-/// (`serve_qualifies` treats the timed form as a park seam) and fall back — pinned by running
-/// both entries.
+/// ns) parks with a deadline and returns `0` when it fires with nothing served.
 const TIMED_WAIT_TIMES_OUT: &str = r#"
 memory 12
 type 0 func (i64) -> (i64)
@@ -127,13 +118,6 @@ block 0 (vx: i64) {
 #[test]
 fn a_timed_svc_wait_with_no_work_returns_zero() {
     let m = module(TIMED_WAIT_TIMES_OUT);
-    assert!(
-        !bytecode::serve_qualifies(&m.funcs),
-        "the timed form is oracle-only (deadline machinery lives in the scheduler)"
-    );
-    assert!(
-        bytecode::compile_module(&m.funcs, &m.types, m.memory.and_then(|x| x.shadow)).is_none()
-    );
     let mut host = Host::new();
     host.set_self_module(&m);
     let mut fuel = u64::MAX;

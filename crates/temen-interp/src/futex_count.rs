@@ -39,6 +39,8 @@
 //!
 //! [loom]: https://docs.rs/loom
 
+#![cfg_attr(not(test), allow(dead_code))]
+
 #[cfg(all(loom, test))]
 use loom::sync::atomic::{fence, AtomicU64, Ordering};
 #[cfg(not(all(loom, test)))]
@@ -100,6 +102,7 @@ impl FutexCount {
     }
 
     /// The sum of every stripe: what a run's waits account for (a debug check at their end).
+    #[cfg(not(loom))]
     pub(crate) fn total(&self) -> u64 {
         (0..STRIPES).map(|s| self.peek(s)).sum()
     }

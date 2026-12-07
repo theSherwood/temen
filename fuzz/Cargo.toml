@@ -19,6 +19,7 @@ temen-encode = { path = "../crates/temen-encode" }
 temen-verify = { path = "../crates/temen-verify" }
 temen-spec = { path = "../crates/temen-spec" } # executable ISA spec — oracle for the spec_* targets
 temen-interp = { path = "../crates/temen-interp" }
+temen-runtime = { path = "../crates/temen-runtime" }
 temen-jit = { path = "../crates/temen-jit", features = ["validator-mutants"] } # the validator_mutants target (#2799)
 temen-durable = { path = "../crates/temen-durable" }
 temen-snapshot = { path = "../crates/temen-snapshot", features = ["interp"] } # §12 snapshot codec, exercised x-backend by durable_jit

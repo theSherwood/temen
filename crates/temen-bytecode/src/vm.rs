@@ -669,6 +669,9 @@ struct Frame {
     base_reg: usize,
     /// Where to write results in the *caller's* register window (`usize::MAX` for root frame).
     ret_dst: usize,
+    /// Whether this frame entered across a strict `Jit.invoke` barrier (`#1578`: forbids
+    /// `Instantiator` calls inside a seam-free leaf).
+    invoke_barrier: bool,
 }
 
 /// One intra-Context `setjmp` checkpoint (never crosses Context boundaries).
@@ -710,6 +713,9 @@ pub struct ExecState {
     durable_shadow_base: u64,
     /// Optional browser wasm-JIT tier-up tracker (`None` on all non-tier-up paths).
     tierup: Option<Box<crate::tierup::TierUpTracker>>,
+    /// True when this `ExecState` drives a `GuestFiber` (`(i64, i64) -> i64`); top-level return
+    /// emits `Step::FiberReturn { val }` with zero heap allocation.
+    is_fiber: bool,
 }
 
 impl ExecState {
@@ -759,6 +765,7 @@ impl ExecState {
                 pc: 0,
                 base_reg: 0,
                 ret_dst: usize::MAX,
+                invoke_barrier: false,
             }],
             entry_pending_safepoint: true,
             pending: None,
@@ -768,6 +775,7 @@ impl ExecState {
             upcall_frames: Vec::new(),
             durable_shadow_base: 0,
             tierup: None,
+            is_fiber: false,
         })
     }
 
@@ -838,6 +846,7 @@ impl ExecState {
             pc: 0,
             base_reg: new_base,
             ret_dst: p.base_reg + p.dst_reg as usize,
+            invoke_barrier: false,
         });
         if let Some(ref mut tu) = self.tierup {
             if tu.samples_interp(func) {
@@ -859,6 +868,7 @@ impl ExecState {
         unit_id: u32,
         args: &[i64],
         max_call_depth: usize,
+        invoke_barrier: bool,
     ) -> Result<(), Trap> {
         let Some(callee) = unit_code.funcs.first() else {
             return Err(Trap::CapFault);
@@ -885,9 +895,17 @@ impl ExecState {
             pc: 0,
             base_reg: new_base,
             ret_dst: p.base_reg + p.dst_reg as usize,
+            invoke_barrier,
         });
         self.entry_pending_safepoint = true;
         Ok(())
+    }
+
+    /// Whether any active frame on this context's call stack entered through a strict `Jit.invoke`
+    /// barrier (`#1578`: forbids `Instantiator` calls inside a seam-free leaf).
+    #[inline]
+    pub fn in_invoke_barrier(&self) -> bool {
+        self.frames.iter().any(|f| f.invoke_barrier)
     }
 
     /// Set the guest-memory durable shadow-region base returned by `Inst::DurableShadowBase`.
@@ -1097,6 +1115,7 @@ impl ExecState {
             pc: 0,
             base_reg: new_base,
             ret_dst: usize::MAX,
+            invoke_barrier: false,
         });
         self.entry_pending_safepoint = false;
         self.upcall_frames.push(self.frames.len());
@@ -1116,6 +1135,7 @@ impl ExecState {
         let mut s = Self::new_entry(code, func_idx, &[arg0, 0])?;
         // `cont.resume` already charges the IR-anchored safepoint on entry to the fiber (Invariant 9).
         s.entry_pending_safepoint = false;
+        s.is_fiber = true;
         Ok(s)
     }
 
@@ -1135,7 +1155,88 @@ impl ExecState {
         }
         let mut s = Self::new_unit_entry(unit_code, unit_id, func_idx, &[arg0, 0])?;
         s.entry_pending_safepoint = false;
+        s.is_fiber = true;
         Ok(s)
+    }
+
+    /// Re-initialize a pooled `ExecState` in place as a fresh `GuestFiber` entry without allocating
+    /// once its `frames`/`regs` capacities have warmed.
+    pub fn reset_fiber_entry(&mut self, code: &Code, func_idx: u32, arg0: i64) -> Result<(), Trap> {
+        self.reset_fiber_entry_inner(None, 0, code, func_idx, arg0)
+    }
+
+    /// Re-initialize a pooled `ExecState` in place as a §22 guest-JIT unit `GuestFiber` entry.
+    pub fn reset_unit_fiber_entry(
+        &mut self,
+        unit_code: Arc<Code>,
+        unit_id: u32,
+        func_idx: u32,
+        arg0: i64,
+    ) -> Result<(), Trap> {
+        let f_ref: &Code = &unit_code;
+        self.reset_fiber_entry_inner(None, unit_id, f_ref, func_idx, arg0)?;
+        self.frames[0].unit_code = Some(unit_code);
+        Ok(())
+    }
+
+    fn reset_fiber_entry_inner(
+        &mut self,
+        unit_code: Option<Arc<Code>>,
+        unit_id: u32,
+        code: &Code,
+        func_idx: u32,
+        arg0: i64,
+    ) -> Result<(), Trap> {
+        let f = code
+            .funcs
+            .get(func_idx as usize)
+            .ok_or(Trap::IndirectCallType)?;
+        if f.type_id != TypeId::fiber_entry() || f.num_params != 2 {
+            return Err(Trap::IndirectCallType);
+        }
+        self.frames.clear();
+        self.frames.push(Frame {
+            unit_code,
+            unit_id,
+            func: func_idx,
+            pc: 0,
+            base_reg: 0,
+            ret_dst: usize::MAX,
+            invoke_barrier: false,
+        });
+        self.regs.clear();
+        self.regs.resize(f.num_regs as usize, Reg::default());
+        self.regs[0] = Reg::from_i64(arg0);
+        self.regs[1] = Reg::from_i64(0);
+        self.entry_pending_safepoint = false;
+        self.pending = None;
+        self.setjmps.clear();
+        self.next_setjmp_token = 0x5E71_0001;
+        self.scratch_moves.clear();
+        self.upcall_frames.clear();
+        self.durable_shadow_base = 0;
+        self.tierup = None;
+        self.is_fiber = true;
+        Ok(())
+    }
+
+    /// Drop any held `Arc<Code>` / transient state while preserving `frames`/`regs` Vec capacity
+    /// before placing this `ExecState` in a domain's fiber pool.
+    pub fn clear_for_pool(&mut self) {
+        self.frames.clear();
+        self.regs.clear();
+        self.pending = None;
+        self.setjmps.clear();
+        self.scratch_moves.clear();
+        self.upcall_frames.clear();
+        self.tierup = None;
+        self.durable_shadow_base = 0;
+    }
+
+    /// Clear `entry_pending_safepoint` when the caller already charged the entry safepoint
+    /// (e.g. `thread.spawn` charges the spawned thread's entry safepoint at spawn time per #1642).
+    pub fn clear_entry_pending_safepoint(&mut self) {
+        self.entry_pending_safepoint = false;
     }
 
     /// Deliver `arg1` on a `GuestFiber`'s very first resume before stepping it.
@@ -1927,6 +2028,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                     pc: 0,
                     base_reg: new_base,
                     ret_dst: base + dst as usize,
+                    invoke_barrier: false,
                 });
                 if cur_unit_id == 0 {
                     if let Some(ref mut tu) = state.tierup {
@@ -2002,6 +2104,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                     pc: 0,
                     base_reg: new_base,
                     ret_dst: base + dst as usize,
+                    invoke_barrier: false,
                 });
                 if target_unit_id == 0 {
                     if let Some(ref mut tu) = state.tierup {
@@ -2114,6 +2217,16 @@ fn step_inner<const SINGLE_STEP: bool>(
                 let v_start = vals_start as usize;
                 let v_len = vals_len as usize;
                 if state.frames.is_empty() {
+                    if state.is_fiber {
+                        let val = if v_len > 0 {
+                            let reg = f.arg_regs[v_start] as usize;
+                            state.regs[base + reg].i64()
+                        } else {
+                            0
+                        };
+                        state.regs.clear();
+                        return Step::FiberReturn { val };
+                    }
                     let mut out = Vec::with_capacity(v_len);
                     for i in 0..v_len {
                         let reg = f.arg_regs[v_start + i] as usize;

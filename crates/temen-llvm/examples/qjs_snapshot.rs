@@ -25,12 +25,17 @@
 //! Usage: `cargo run --release --example qjs_snapshot -- /tmp/qjs_snapshot.temen`
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use temen_interp::bytecode::SharedProgram;
-use temen_interp::{cap_id, BoundImport, Host, Region, StreamRole, Trap, Value};
-use temen_ir::{Module, POWERBOX_HEAP_BRK, POWERBOX_HEAP_TOP};
+use temen_interp::Region;
+use temen_ir::{cap_id, Module, POWERBOX_HEAP_BRK, POWERBOX_HEAP_TOP};
+use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem, Trap};
+use temen_runtime::{
+    compile_bytecode,
+    powerbox::{GrantKind, ImportSlotRule, InitialGrant},
+    CapHandler, Engine, JitGrantConfig, RunConfig,
+};
 
 const FUEL: u64 = 100_000_000_000;
 /// The `Jit` install-table log2 (`temen-run`'s `CLI_JIT_TABLE_LOG2`); inert here (QuickJS never JITs).
@@ -47,7 +52,7 @@ const MAPPED_LOG2: u8 = 26;
 /// The fixed per-module facts the run helpers need: the compiled program, the module (for imports), the
 /// window sizing, and the entry data-stack pointer.
 struct Ctx<'a> {
-    prog: &'a SharedProgram,
+    prog: &'a Engine,
     module: &'a Module,
     /// Bytes of the mapped window we run under, `1 << MAPPED_LOG2` (also the shared `back` size).
     win: u64,
@@ -86,54 +91,57 @@ fn seed_heap(base: *mut u8, ctx: &Ctx) {
     }
 }
 
-/// Grant the fixed §3e powerbox on a fresh host and bind `module`'s manifest import slots to it — the
-/// same setup `temen-run`'s instantiation does for an on-ramp guest (`grant_powerbox_prefix` + the
-/// `default_cap_resolver` name→handle map). Without this a `warmup`/`eval_run` that reaches libc
-/// (`write`/`read`/`exit`, or `malloc`'s `vm_map`) traps `CapFault`: those are manifest imports the host
-/// must bind, not `_start` args. Grants are deterministic, so a fresh host per Run sees identical
-/// handles — the snapshot's window-relative state stays valid across restores. `win` is the mapped
-/// window size (the whole-window `AddressSpace` grant).
-fn powerbox_host(module: &Module, win: u64, stdin: &[u8]) -> Host {
-    let mut h = Host::new();
-    h.stdin = stdin.to_vec();
-    // Grant order is canonical (stdout, stdin, exit, memory, addrspace, jit, stderr) so handle values
-    // match temen-run's; QuickJS only reaches write/read/exit + malloc's vm_map, but grant the full set.
-    let stdout = h.grant_stream(StreamRole::Out);
-    let stdin_h = h.grant_stream(StreamRole::In);
-    let exit = h.grant_exit();
-    let memory = h.grant_memory();
-    let mem_log2 = (win != 0).then(|| win.trailing_zeros() as u8);
-    let addrspace = h.grant_address_space(0, win);
-    let jit = h.grant_jit_with_table(mem_log2, JIT_TABLE_LOG2);
-    let stderr = h.grant_stream(StreamRole::Err);
-    // Bind each import slot by name (mirrors `default_cap_resolver` + the `None`-arm handle picking).
-    let bindings: Vec<BoundImport> = module
-        .imports
-        .iter()
-        .map(|im| match im.name.as_str() {
-            "write" => BoundImport::required(cap_id::STREAM, 1, stdout),
-            "read" => BoundImport::required(cap_id::STREAM, 0, stdin_h),
-            "stderr" => BoundImport::required(cap_id::STREAM, 1, stderr),
-            "exit" => BoundImport::required(cap_id::EXIT, 0, exit),
-            "vm_map" => BoundImport::required(cap_id::ADDRESS_SPACE, 0, memory),
-            "vm_unmap" => BoundImport::required(cap_id::ADDRESS_SPACE, 1, memory),
-            "vm_protect" => BoundImport::required(cap_id::ADDRESS_SPACE, 2, memory),
-            "vm_page_size" => BoundImport::required(cap_id::ADDRESS_SPACE, 3, memory),
-            "vm_region_create" => BoundImport::required(cap_id::ADDRESS_SPACE, 5, addrspace),
-            "vm_jit_compile" => BoundImport::required(cap_id::JIT, 0, jit),
-            "vm_jit_invoke2" => BoundImport::required(cap_id::JIT, 1, jit),
-            "vm_jit_release" => BoundImport::required(cap_id::JIT, 2, jit),
-            "vm_jit_install" => BoundImport::required(cap_id::JIT, 3, jit),
-            "vm_jit_uninstall" => BoundImport::required(cap_id::JIT, 4, jit),
-            "vm_jit_compile_linked" => BoundImport::required(cap_id::JIT, 5, jit),
-            // Unknown name: declared but unbound — a dispatch through it is a fail-closed CapFault.
-            _ => BoundImport::rebindable(0, 0, None),
-        })
-        .collect();
-    if !module.imports.is_empty() {
-        h.set_import_bindings(bindings);
+struct StdioCap {
+    stdin: Mutex<(Vec<u8>, usize)>,
+    stdout: Mutex<Vec<u8>>,
+}
+
+impl CapHandler for StdioCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        match (type_id, op) {
+            (cap_id::EXIT, 0) => {
+                CapOutcome::Trap(Trap::Exit(args.first().copied().unwrap_or(0) as i32))
+            }
+            (cap_id::STREAM, 0) => {
+                let (ptr, len) = (args[0] as u64, args[1] as usize);
+                let mut st = self.stdin.lock().unwrap();
+                let avail = st.0.len().saturating_sub(st.1).min(len);
+                if avail > 0 {
+                    if let Some(m) = mem {
+                        let start = st.1;
+                        if m.write_bytes(ptr, &st.0[start..start + avail]).is_err() {
+                            return CapOutcome::Ready(vec![-14]);
+                        }
+                    }
+                    st.1 += avail;
+                }
+                CapOutcome::Ready(vec![avail as i64])
+            }
+            (cap_id::STREAM, 1) => {
+                let (ptr, len) = (args[0] as u64, args[1] as usize);
+                let mut buf = vec![0u8; len];
+                if let Some(m) = mem {
+                    if m.read_bytes(ptr, &mut buf).is_err() {
+                        return CapOutcome::Ready(vec![-14]);
+                    }
+                }
+                if handle == 0 {
+                    self.stdout.lock().unwrap().extend_from_slice(&buf);
+                }
+                CapOutcome::Ready(vec![len as i64])
+            }
+            _ => CapOutcome::Trap(Trap::CapFault),
+        }
     }
-    h
 }
 
 /// Run `func` over `back` (a fresh seeded window, or a restored snapshot), returning captured stdout.
@@ -141,17 +149,143 @@ fn powerbox_host(module: &Module, win: u64, stdin: &[u8]) -> Host {
 /// data segments (pass `true` for a fresh window). `Exit`/normal return both count as success (the guest
 /// returns 0); a real trap panics (the prototype wants to know).
 fn run_capture(ctx: &Ctx, func: u32, back: Arc<Region>, stdin: &[u8], seed_data: bool) -> Vec<u8> {
-    let mut host = powerbox_host(ctx.module, ctx.win, stdin);
-    let mut fuel = FUEL;
-    let args = [Value::I64(ctx.entry_sp as i64)];
-    match ctx
-        .prog
-        .run_over(func, &args, &mut fuel, back, &mut host, seed_data)
-    {
-        Ok(_) | Err(Trap::Exit(_)) => {}
-        Err(t) => panic!("func {func} trapped: {t:?}"),
+    let cap = Arc::new(StdioCap {
+        stdin: Mutex::new((stdin.to_vec(), 0)),
+        stdout: Mutex::new(Vec::new()),
+    });
+    let jit_cfg = JitGrantConfig::new(JIT_TABLE_LOG2);
+    let initial_grants = vec![
+        InitialGrant {
+            name: "stdout".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: 0,
+            },
+        },
+        InitialGrant {
+            name: "stdin".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: 1,
+            },
+        },
+        InitialGrant {
+            name: "exit".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::EXIT,
+                inner_handle: 2,
+            },
+        },
+        InitialGrant {
+            name: "memory".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: u64::MAX,
+            },
+        },
+        InitialGrant {
+            name: "addrspace".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: ctx.win,
+            },
+        },
+        InitialGrant {
+            name: "jit".into(),
+            kind: GrantKind::Jit(jit_cfg),
+        },
+        InitialGrant {
+            name: "stderr".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: 3,
+            },
+        },
+    ];
+    let import_slot_rules: Vec<Option<ImportSlotRule>> = ctx
+        .module
+        .imports
+        .iter()
+        .map(|im| match im.name.as_str() {
+            "write" => Some(ImportSlotRule::NamedOp {
+                grant_name: "stdout".into(),
+                op: 1,
+            }),
+            "read" => Some(ImportSlotRule::NamedOp {
+                grant_name: "stdin".into(),
+                op: 0,
+            }),
+            "stderr" => Some(ImportSlotRule::NamedOp {
+                grant_name: "stderr".into(),
+                op: 1,
+            }),
+            "exit" => Some(ImportSlotRule::NamedOp {
+                grant_name: "exit".into(),
+                op: 0,
+            }),
+            "vm_map" => Some(ImportSlotRule::NamedOp {
+                grant_name: "memory".into(),
+                op: 0,
+            }),
+            "vm_unmap" => Some(ImportSlotRule::NamedOp {
+                grant_name: "memory".into(),
+                op: 1,
+            }),
+            "vm_protect" => Some(ImportSlotRule::NamedOp {
+                grant_name: "memory".into(),
+                op: 2,
+            }),
+            "vm_page_size" => Some(ImportSlotRule::NamedOp {
+                grant_name: "memory".into(),
+                op: 3,
+            }),
+            "vm_region_create" => Some(ImportSlotRule::NamedOp {
+                grant_name: "addrspace".into(),
+                op: 5,
+            }),
+            "vm_jit_compile" => Some(ImportSlotRule::NamedOp {
+                grant_name: "jit".into(),
+                op: 0,
+            }),
+            "vm_jit_invoke2" => Some(ImportSlotRule::NamedOp {
+                grant_name: "jit".into(),
+                op: 1,
+            }),
+            "vm_jit_release" => Some(ImportSlotRule::NamedOp {
+                grant_name: "jit".into(),
+                op: 2,
+            }),
+            "vm_jit_install" => Some(ImportSlotRule::NamedOp {
+                grant_name: "jit".into(),
+                op: 3,
+            }),
+            "vm_jit_uninstall" => Some(ImportSlotRule::NamedOp {
+                grant_name: "jit".into(),
+                op: 4,
+            }),
+            "vm_jit_compile_linked" => Some(ImportSlotRule::NamedOp {
+                grant_name: "jit".into(),
+                op: 5,
+            }),
+            _ => None,
+        })
+        .collect();
+    let mut cfg = RunConfig {
+        caps: Arc::clone(&cap) as Arc<dyn CapHandler>,
+        initial_grants,
+        import_slot_rules,
+        external_region: Some(back),
+        external_region_seed: seed_data,
+        ..RunConfig::default()
+    };
+    cfg.limits.fuel = FUEL;
+    let out = temen_runtime::run(ctx.prog.clone(), func, &[ctx.entry_sp as i64], cfg);
+    match out.exit {
+        ContextExit::Returned(_) | ContextExit::Trapped(Trap::Exit(_)) => {}
+        other => panic!("func {func} ended unexpectedly: {other:?}"),
     }
-    host.stdout
+    let out = cap.stdout.lock().unwrap().clone();
+    out
 }
 
 fn main() {
@@ -197,7 +331,7 @@ fn main() {
     let entry_sp = temen_ir::powerbox_entry_sp(&m);
     println!("entries: main=f{cold}  warmup=f{warmup}  eval_run=f{eval_run}  sp=0x{entry_sp:x}\n");
 
-    let prog = SharedProgram::compile(&m).expect("module in bytecode subset");
+    let prog = compile_bytecode(&m).expect("module in bytecode subset");
     let ctx = Ctx {
         prog: &prog,
         module: &m,

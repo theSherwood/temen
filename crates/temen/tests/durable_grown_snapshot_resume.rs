@@ -19,13 +19,10 @@
 //! the codec mirrors `durable_nesting.rs`: the restored caps are recovered from the thawed handle
 //! table, never re-granted.
 
-use std::sync::Arc;
 use temen_durable::{
     begin_thaw, init_durable_window, read_state, transform_module_assume_confined,
 };
-use temen_interp::{
-    bytecode, run_capture_reserved_with_host_layout, CapturedProt, Host, MemLayout, Region, Value,
-};
+use temen_interp::{run_capture_reserved_with_host_layout, CapturedProt, Host, MemLayout, Value};
 use temen_ir::{Memory, Module};
 use temen_snapshot::{freeze_layout, restore_with_prots, PageProt, PAGE};
 
@@ -207,50 +204,43 @@ fn a_grown_durable_guest_survives_freeze_serialize_restore_resume() {
     // if it were re-issued), the grown-page marker is reloaded, and the guest runs to completion with
     // the same result as the uninterrupted baseline. `vm_map` (an earlier resume point) is NOT
     // re-issued, so the grown pages are present only because they rode the snapshot artifact.
-    let prog = bytecode::SharedProgram::compile(&freezable).expect("compile for resume");
     let mut rwin = rwin;
     begin_thaw(&mut rwin, TEST_ARENA, 0); // clear the freeze word, set context 0 REWINDING
-
-    // A growable backing of the restored image's length, pre-filled with it, not the artifact's
-    // reservation: past it the window grows by `map`, charged first. As `temen_durable_thaw_resume`
-    // builds it (#3100) — a copy of that entry's body, not a call to it (it is the browser's wasm32
-    // FFI), so this row cannot see that entry regress; it pins that the bytecode resume runs over
-    // such a backing.
-    let back = Arc::new(Region::growable(rwin.len() as u64, PAGE as u64).expect("a backing"));
-    back.write_from(0, &rwin);
-
-    // The restored per-page protection map, as `seed_pages` entries (kind: 0=Ro, 1=Rw, 2=Unmapped).
-    let entries: Vec<(u64, u8)> = rprots
+    let mapped = rwin.len() as u64;
+    let cprots: Vec<CapturedProt> = rprots
         .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let kind = match p {
-                PageProt::Ro => 0u8,
-                PageProt::Rw => 1,
-                PageProt::Unmapped => 2,
-                PageProt::Backed { .. } => unreachable!("guest holds no §13 region"),
-            };
-            (i as u64 * PAGE as u64, kind)
+        .map(|p| match p {
+            PageProt::Ro => CapturedProt::Ro,
+            PageProt::Rw => CapturedProt::Rw,
+            PageProt::Unmapped => CapturedProt::Unmapped,
+            PageProt::Backed { .. } => unreachable!("guest holds no §13 region"),
         })
         .collect();
+    let rlayout = MemLayout::from_dense(rwin, &cprots, mapped);
 
     // Seed the thaw host's clock to a DIFFERENT value: a correct replay reproduces 42; a re-issue
     // would consume THAW_CLOCK and shift the result, so the equality below is load-bearing.
     thost.clock_ns = THAW_CLOCK;
-    let mut fuel = 5_000_000u64;
-    let (thawed, _, _) = prog.run_over_grown(
+    let (thawed, _) = temen_run::bytecode_cap_run_opts(
+        &freezable,
         0,
-        &[Value::I32(t_space), Value::I32(t_clk)],
-        &mut fuel,
-        back,
+        &[i64::from(t_space), i64::from(t_clk)],
+        &rlayout,
         &mut thost,
-        false, // bytes already restored into the backing — do not re-init data segments
-        rreserved,
-        temen_interp::PageMap::from_entries(temen_interp::host_page_size(), 0, &entries).as_ref(),
-    );
+        temen_run::JitCapOpts {
+            reserved_log2: rreserved,
+            fuel: Some(5_000_000),
+            ..temen_run::JitCapOpts::default()
+        },
+        temen_runtime::RunMode::Cooperative,
+    )
+    .expect("resume runs on bytecode");
+    let got = match thawed {
+        temen_jit::JitOutcome::Returned(v) => v.into_iter().map(Value::I64).collect::<Vec<_>>(),
+        other => panic!("resume did not complete cleanly: {other:?}"),
+    };
     assert_eq!(
-        thawed.expect("resume runs to completion"),
-        baseline,
+        got, baseline,
         "clock replayed (42, not 9999) + grown-page marker 77 reloaded across the reload"
     );
 }

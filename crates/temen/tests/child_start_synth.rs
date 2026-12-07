@@ -16,7 +16,7 @@
 #[path = "../../temen-interp/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::{bytecode, run_capture_reserved_with_host, Host, MemLayout, Trap, Value};
+use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, Trap, Value};
 use temen_ir::{Module, SpawnRec, ValType};
 use temen_jit::{JitError, JitOutcome};
 use temen_text::parse_module;
@@ -123,7 +123,7 @@ fn bytecode(child: &Module) -> Option<Result<Vec<Value>, Trap>> {
     let parent = parse(&parent(log2(child)));
     let (mut host, h) = powerbox(child);
     let mut fuel = 50_000_000u64;
-    bytecode::compile_and_run_with_host(&parent, 0, &h.map(Value::I32), &mut fuel, &mut host)
+    temen_run::bytecode_cap_run(&parent, 0, &h.map(Value::I32), &mut fuel, &mut host)
 }
 
 /// `None` on a target without the child executor.

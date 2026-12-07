@@ -104,6 +104,21 @@ pub fn read_freeze_state(mem: &dyn GuestMem, shadow: ShadowArena) -> i32 {
     }
 }
 
+/// True if `world`'s durable shadow arena has the one-shot `quiesce_flag` armed (`!= 0`).
+pub(crate) fn is_quiesce_armed(world: &DomainWorld) -> bool {
+    let Some(shadow) = world.domain.shadow_arena() else {
+        return false;
+    };
+    let Some(off) = shadow.quiesce_flag() else {
+        return false;
+    };
+    let Some(mem) = world.guest_mem_arc() else {
+        return false;
+    };
+    let mut b = [0u8; 1];
+    mem.read_bytes(off, &mut b).is_ok() && b[0] != 0
+}
+
 /// Write per-context thaw state (`STATE_NORMAL` / `STATE_REWINDING`) for shadow slot `slot`.
 pub fn write_thaw_state(
     mem: &dyn GuestMem,

@@ -16,7 +16,7 @@
 mod rec;
 
 use std::sync::Arc;
-use temen_interp::{bytecode, run_with_host, Host, StreamRole, Trap, Value};
+use temen_interp::{run_with_host, Host, StreamRole, Trap, Value};
 use temen_ir::SpawnRec;
 
 /// The `SRC_TWIN` topology with the two reply constants tokenized: a manager spawns a server + a
@@ -225,7 +225,7 @@ pub fn fuzz_one(data: &[u8]) {
     // (`None`) would be a routing regression, so surface it rather than skip.
     let bc = observe(&m, |m, args, host| {
         let mut fuel = 40_000_000u64;
-        bytecode::compile_and_run_with_host(m, 0, args, &mut fuel, host)
+        temen_run::bytecode_cap_run(m, 0, args, &mut fuel, host)
     });
     let Some((b_res, b_out)) = bc else {
         panic!(

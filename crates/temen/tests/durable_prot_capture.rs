@@ -1000,21 +1000,33 @@ fn a_held_span_thaws_on_every_engine_as_the_frozen_window_held_it() {
         assert_eq!(r, Err(trap), "the tree-walker, entry {entry}");
     }
 
-    let reactor = || {
-        let mut r = temen_interp::bytecode::Reactor::open(&m).expect("open");
-        assert!(r.restore_window(&restored, &Host::new()));
-        r
+    let bc = |entry| {
+        let mut hb = Host::new();
+        temen_run::bytecode_cap_run_opts(
+            &m,
+            entry,
+            &[],
+            &restored,
+            &mut hb,
+            temen_run::JitCapOpts {
+                reserved_log2: reserved,
+                fuel: Some(1_000_000),
+                ..temen_run::JitCapOpts::default()
+            },
+            temen_runtime::RunMode::Cooperative,
+        )
+        .expect("bytecode")
+        .0
     };
-    let mut fuel = 1_000_000;
     assert_eq!(
-        reactor().call(0, &[], &mut fuel, &mut Host::new()),
-        Ok(vec![Value::I64(want)]),
+        bc(0),
+        temen_jit::JitOutcome::Returned(vec![want]),
         "the bytecode engine"
     );
     for entry in [1, 2] {
         assert_eq!(
-            reactor().call(entry, &[], &mut fuel, &mut Host::new()),
-            Err(Trap::MemoryFault),
+            bc(entry),
+            temen_jit::JitOutcome::Trapped(temen_jit::TrapKind::MemoryFault),
             "the bytecode engine, entry {entry}"
         );
     }
@@ -1097,12 +1109,25 @@ fn a_real_runs_growth_restores_under_exactly_the_grant_it_ran_under() {
         &mut Host::new(),
     );
     assert_eq!(ir, Ok(vec![Value::I64(424242)]), "the tree-walker");
-    let mut r = temen_interp::bytecode::Reactor::open(&m).expect("open");
-    assert!(r.restore_window(&restored, &Host::new()));
-    let mut fuel = 1_000_000;
+    let mut hb = Host::new();
+    hb.set_durable(true);
+    let (bo, _) = temen_run::bytecode_cap_run_opts(
+        &m,
+        1,
+        &[0],
+        &restored,
+        &mut hb,
+        temen_run::JitCapOpts {
+            reserved_log2: reserved,
+            fuel: Some(1_000_000),
+            ..temen_run::JitCapOpts::default()
+        },
+        temen_runtime::RunMode::Cooperative,
+    )
+    .expect("bytecode");
     assert_eq!(
-        r.call(1, &[Value::I32(0)], &mut fuel, &mut Host::new()),
-        Ok(vec![Value::I64(424242)]),
+        bo,
+        temen_jit::JitOutcome::Returned(vec![424242]),
         "the bytecode engine"
     );
     if temen_jit::fiber_supported() {

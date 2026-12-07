@@ -24,7 +24,7 @@ use repo_root_mod::repo_root;
 
 use std::process::Command;
 
-use temen_interp::{bytecode, run_capture_reserved_with_host, Host, StreamRole, Trap};
+use temen_interp::{run_capture_reserved_with_host, Host, StreamRole, Trap};
 use temen_jit::JitOutcome;
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
@@ -370,7 +370,7 @@ fn shell_bytecode_stdout(
         posix.set_args(args);
     }
     let mut fuel = 200_000_000u64;
-    match bytecode::compile_and_run_with_host(m, 0, &[], &mut fuel, &mut host) {
+    match temen_run::bytecode_cap_run(m, 0, &[], &mut fuel, &mut host) {
         Some(Ok(_)) | Some(Err(Trap::Exit(_))) => {}
         Some(Err(e)) => panic!(
             "bytecode trapped: {e:?}\n--- stdout so far ---\n{}",

@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
-use temen_interp::bytecode::{CoopEvent, CoopRun};
-use temen_interp::{BoundImport, Host, Trap};
+use temen_kernel::{ContextExit, Trap};
+use temen_posix::Posix;
+use temen_runtime::{compile_bytecode, run, RunConfig, RunMode};
 
 /// `execve("/bin/h", ["/bin/h", "out.txt"], NULL)`, then `exit(9)` if that returned.
 const GUEST: &str = "memory 17\n\
@@ -30,17 +31,7 @@ export 0 func \"_start\" 0\n";
 fn a_host_command_runs_over_the_process_files_and_ends_it() {
     let guest = temen_text::parse_module(GUEST).expect("parse");
     temen_verify::verify_module(&guest).expect("verify");
-    let mut host = Host::new();
-    let (px, posix) = temen_posix::grant(&mut host, 0, 0, Vec::new());
-    let binds = guest
-        .imports
-        .iter()
-        .map(|i| {
-            let c = temen_posix::resolve_import(&i.name).expect("a personality op");
-            BoundImport::required(c.type_id, c.op, px)
-        })
-        .collect();
-    host.set_import_bindings(binds);
+    let posix = Posix::new_runtime(0, 0, Vec::new());
     posix.set_cwd("/w");
     posix.write_file("/w/in.txt", b"hi");
     // Upper-cases `in.txt` into the file its argument names, and says how it was called.
@@ -62,20 +53,15 @@ fn a_host_command_runs_over_the_process_files_and_ends_it() {
             }
         }),
     );
-    let mut run = CoopRun::new_reserved(
-        &guest,
-        0,
-        &[],
-        u64::MAX,
-        host,
-        None,
-        &[],
-        temen_ir::DEFAULT_RESERVED_LOG2,
-    )
-    .expect("the bytecode engine runs it")
-    .expect("it starts");
-    assert!(
-        matches!(run.run(), CoopEvent::Trapped(Trap::Exit(7))),
+    let mut cfg = RunConfig {
+        mode: RunMode::Cooperative,
+        ..RunConfig::default()
+    };
+    posix.configure_run(&mut cfg);
+    let out = run(compile_bytecode(&guest).expect("compile"), 0, &[], cfg);
+    assert_eq!(
+        out.exit,
+        ContextExit::Trapped(Trap::Exit(7)),
         "the process exits with the command's status"
     );
     assert_eq!(

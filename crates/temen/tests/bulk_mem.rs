@@ -1,7 +1,7 @@
 //! Differential + confinement tests for the bulk-memory ops `mem.copy`/`mem.move`/`mem.fill` (D62).
 //!
-//! The three engines — tree-walker (`temen_interp::run`), bytecode interp
-//! (`temen_interp::bytecode::compile_and_run`), and the JIT (`temen_jit::compile_and_run`, which lowers
+//! The three engines — tree-walker (`temen_interp::run`), bytecode engine
+//! (`temen_runtime::run_module`), and the JIT (`temen_jit::compile_and_run`, which lowers
 //! these to the platform `memcpy`/`memmove`/`memset` libcall behind a single span range-check) — must
 //! agree on every case: the same returned value, and the same `MemoryFault` when a span escapes the
 //! window `[0, reserved)`. That equivalence is the whole point of the op (§18 escape oracle).
@@ -11,7 +11,7 @@
     all(windows, target_arch = "x86_64")
 ))]
 
-use temen_interp::{bytecode, Value};
+use temen_interp::Value;
 use temen_jit::{compile_and_run, JitOutcome};
 use temen_text::parse_module;
 
@@ -23,20 +23,21 @@ fn run_all(src: &str) -> Result<i64, ()> {
 
     let mut fuel = u64::MAX;
     let tw = temen_interp::run(&m, 0, &[], &mut fuel);
-    let mut fuel = u64::MAX;
-    let bc = bytecode::compile_and_run(&m, 0, &[], &mut fuel).expect("bytecode in-subset");
+    let bc_out = temen_runtime::run_module(&m, 0, &[], temen_runtime::RunConfig::default())
+        .expect("bytecode compile");
     let jit = compile_and_run(&m, 0, &[]).expect("jit compile/run");
 
-    let tw = tw.map(|v| as_i64(v[0]));
-    let bc = bc.map(|v| as_i64(v[0]));
+    let tw = tw.map(|v| as_i64(v[0])).map_err(|_| ());
+    let bc = match bc_out.exit {
+        temen_kernel::ContextExit::Returned(v) => Ok(v[0]),
+        temen_kernel::ContextExit::Trapped(_) => Err(()),
+        other => panic!("unexpected bytecode outcome: {other:?}"),
+    };
     let jit = match jit {
         JitOutcome::Returned(v) => Ok(v[0]),
         JitOutcome::Trapped(_) => Err(()),
         other => panic!("unexpected jit outcome: {other:?}"),
     };
-    // Normalize traps to `Err(())` (the trap *kind* is checked separately where it matters).
-    let norm = |r: Result<i64, temen_interp::Trap>| r.map_err(|_| ());
-    let (tw, bc) = (norm(tw), norm(bc));
     assert_eq!(tw, bc, "tree-walker vs bytecode disagree");
     assert_eq!(tw, jit, "interp vs jit disagree");
     tw

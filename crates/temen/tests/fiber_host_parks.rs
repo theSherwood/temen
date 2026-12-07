@@ -10,7 +10,7 @@
 ))]
 
 use std::time::Duration;
-use temen_interp::{bytecode, run_capture_reserved_with_host, Host, MemLayout, StreamRole, Value};
+use temen_interp::{run_capture_reserved_with_host, Host, MemLayout, StreamRole, Value};
 use temen_jit::JitOutcome;
 
 const SIZE_LOG2: u8 = 17;
@@ -27,17 +27,6 @@ enum Engine {
     /// The bytecode engine's OS-thread-parallel driver.
     BytecodeParallel,
     Jit,
-}
-
-/// A zeroed window the test leaks, for the drivers that run over a caller's backing.
-fn backing() -> std::sync::Arc<temen_interp::Region> {
-    let size = 1usize << SIZE_LOG2;
-    let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
-    // SAFETY: a non-zero, 8-aligned layout; leaked for the test's lifetime, never freed.
-    let base = unsafe { std::alloc::alloc_zeroed(layout) };
-    assert!(!base.is_null());
-    // SAFETY: `size` valid, 8-aligned bytes owned here and never freed.
-    std::sync::Arc::new(unsafe { temen_interp::Region::shared(base, size as u64) })
 }
 
 /// What a run answers, engine-neutral: the returned `i64`, or the trap's wire code.
@@ -66,24 +55,30 @@ fn run(engine: Engine, src: &str, grant: fn(&mut Host) -> Vec<i32>) -> Answer {
                 &m, 0, &vals, &mut fuel, &win, SIZE_LOG2, &mut h,
             )
             .0),
-            Engine::Bytecode => of(bytecode::compile_and_run_capture_reserved_with_host(
-                &m, 0, &vals, &mut fuel, &win, SIZE_LOG2, &mut h,
+            Engine::Bytecode => of(temen_run::bytecode_cap_run_capture(
+                &m,
+                0,
+                &vals,
+                &mut fuel,
+                &win,
+                SIZE_LOG2,
+                &mut h,
+                temen_runtime::RunMode::Cooperative,
             )
             .expect("the bytecode engine runs the module")
             .0),
-            Engine::BytecodeParallel => {
-                of(bytecode::compile_and_run_capture_over_parallel_with_host(
-                    &m,
-                    0,
-                    &vals,
-                    &mut fuel,
-                    &win,
-                    Some(backing()),
-                    &mut h,
-                )
-                .expect("the parallel driver runs the module")
-                .0)
-            }
+            Engine::BytecodeParallel => of(temen_run::bytecode_cap_run_capture(
+                &m,
+                0,
+                &vals,
+                &mut fuel,
+                &win,
+                SIZE_LOG2,
+                &mut h,
+                temen_runtime::RunMode::Parallel,
+            )
+            .expect("the parallel driver runs the module")
+            .0),
             Engine::Jit => {
                 let slots: Vec<i64> = args.iter().map(|&a| i64::from(a)).collect();
                 match temen_run::jit_cap_run(

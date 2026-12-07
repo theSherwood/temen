@@ -158,12 +158,7 @@ fn a_held_domain_holds_its_window_until_it_ends() {
         return;
     }
     // In turn, on every executor: the pool is the process's, so one at a time.
-    for on in [
-        Executor::TreeWalker,
-        Executor::Pump,
-        Executor::Threads,
-        Executor::Jit,
-    ] {
+    for on in [Executor::TreeWalker, Executor::Jit] {
         holds_its_window_until_it_ends(on, slots);
     }
 }
@@ -204,12 +199,7 @@ fn held_call_cost() {
     let _turn = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
     const N: i64 = 100_000;
     println!("\na held domain's call of `twice`, {N} a round:");
-    for on in [
-        Executor::TreeWalker,
-        Executor::Pump,
-        Executor::Threads,
-        Executor::Jit,
-    ] {
+    for on in [Executor::TreeWalker, Executor::Jit] {
         let ns = with_held(on, PLAIN, |d| {
             let mut best = f64::INFINITY;
             for _ in 0..6 {

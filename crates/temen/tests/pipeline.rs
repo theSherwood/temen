@@ -8,7 +8,7 @@
 use temen::{assemble, load};
 use temen_encode::{decode_module, encode_module};
 use temen_interp::{
-    bytecode, run, run_with_host, run_with_host_fast, Host, MemLayout, StreamRole, Trap, Value,
+    run, run_with_host, run_with_host_fast, Host, MemLayout, StreamRole, Trap, Value,
 };
 use temen_ir::{BinOp, Inst, IntTy, DEFAULT_RESERVED_LOG2};
 use temen_jit::{JitOutcome, TrapKind};
@@ -2001,7 +2001,7 @@ fn revoked_host() -> (Host, i32, i32) {
 fn a_revoked_handle_completes_with_an_errno_on_all_backends() {
     let m = rev_module(CALLER);
     assert!(
-        bytecode::compile_module(&m.funcs, &m.types, m.memory.and_then(|x| x.shadow)).is_some(),
+        temen_runtime::compile_bytecode(&m).is_ok(),
         "the caller must run natively on the bytecode engine (a real 3-way differential)"
     );
     let expect = vec![Value::I64(-9 * 1000 + -9)];
@@ -2018,8 +2018,8 @@ fn a_revoked_handle_completes_with_an_errno_on_all_backends() {
     let mut fuel = 1_000_000u64;
     let args = [Value::I32(hs), Value::I32(hc)];
     assert_eq!(
-        run_with_host_fast(&m, 0, &args, &mut fuel, &mut hb),
-        Ok(expect)
+        temen_run::bytecode_cap_run(&m, 0, &args, &mut fuel, &mut hb),
+        Some(Ok(expect))
     );
 
     let (mut hj, hs, hc) = revoked_host();
@@ -2045,9 +2045,7 @@ fn a_revoked_handle_completes_with_an_errno_on_all_backends() {
 #[test]
 fn a_forged_handle_still_traps_on_all_backends() {
     let m = rev_module(FORGER);
-    assert!(
-        bytecode::compile_module(&m.funcs, &m.types, m.memory.and_then(|x| x.shadow)).is_some()
-    );
+    assert!(temen_runtime::compile_bytecode(&m).is_ok());
 
     let mut hi = Host::new();
     hi.grant_stream(StreamRole::Out);

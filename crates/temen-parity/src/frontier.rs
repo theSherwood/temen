@@ -376,12 +376,6 @@ const fn not_yet(note: &'static str) -> Cell {
     }
 }
 
-/// `SharedRegion` on every axis the bytecode tier runs on: a module that calls op 4 declines to
-/// the oracle there.
-const BYTECODE_VETOES_OP_4: &str = "map, unmap, len, page_size and close run; the bytecode \
-     lowering vetoes op 4, the guest-minted region's grant (#1511: unbuilt, -EINVAL where it runs), \
-     by name, so the bytecode tier declines a module that calls it to the oracle";
-
 /// **The classifier.** Exhaustive over [`Capability`], no wildcard arm — a new capability fails to
 /// compile until it is classified on all seven axes.
 ///
@@ -417,14 +411,13 @@ pub fn capability_axes(c: Capability) -> [Cell; 7] {
             conditional(
                 "a region the cut wholly holds rides with its aliases, across detached children, \
                  on the native JIT and in a bytecode reactor's save-state too (#2025, #2051); one \
-                 held outside the cut or host-file-backed is the boundary. The bytecode tier also \
-                 declines a module that calls op 4 (#1511), as on every axis it runs",
+                 held outside the cut or host-file-backed is the boundary",
             ),
-            conditional(BYTECODE_VETOES_OP_4),
-            U,
-            conditional(BYTECODE_VETOES_OP_4),
             F,
-            conditional(BYTECODE_VETOES_OP_4),
+            U,
+            F,
+            F,
+            F,
         ],
 
         // Window-coordinate authority: a child is minted its OWN `AddressSpace`/`Instantiator` over
@@ -441,13 +434,12 @@ pub fn capability_axes(c: Capability) -> [Cell; 7] {
             F,
         ],
         // Identical to `AddressSpace` on nesting, and deliberately its own arm because the
-        // **debugger** and **durability** axes split them: the memory half of the §14 pair compiles
-        // whole for the debug tier and the bytecode tier's durable entry, the spawn half does not.
+        // **durability** axis splits them: the memory half of the §14 pair runs on the bytecode
+        // tier's durable entry, the spawn half does not yet.
         Capability::Instantiator => [
             declines("the child is minted its own over its own window; the parent's names coordinates the child cannot use"),
             not_yet(
-                "rides a freeze on the tree-walker and the Cranelift JIT; the bytecode tier's \
-                 durable entry declines a module that calls it (#2533)",
+                "op 17 (durable spawn/exec) diverges across freeze+thaw on bytecode and Cranelift JIT (#2533)",
             ),
             F,
             U,
@@ -456,11 +448,8 @@ pub fn capability_axes(c: Capability) -> [Cell; 7] {
                 "an installed unit answers as the base module does (#1726); an invoked unit is a \
                  seam-free leaf with no Instantiator, so every op CapFaults there (§22, #1578)",
             ),
-            conditional(
-                "join/instantiate_rec run on the debug scheduler through the executor's \
-                 admission (#1855), and so does grant (op 19, #2220); child_offer (op 14) reaches \
-                 the debug scheduler and is declined",
-            )],
+            F,
+        ],
 
         // Declines on nesting as a re-grant (a grant list cannot carry one): a child's own `"budget"` is
         // the node its spawn charged for its window (#1944 slice 2). **Durable** since #1502: the
