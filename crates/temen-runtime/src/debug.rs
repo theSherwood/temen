@@ -1974,7 +1974,13 @@ impl RuntimeDebugSession {
                     }
                     DebugParkKind::CapCall => {
                         // Already rewound before parking so `current_ir_pc()` points at the call
-                        // while parked.
+                        // while parked. If `svc.wait(timeout_ns)` timed out, emit a one-shot wake
+                        // token so the re-executed `svc.wait` returns `0` instead of re-parking.
+                        if matches!(reason, WakeReason::Timeout)
+                            && p.key == WaitKey::Object(p.task.world.serve.inbox_waitable())
+                        {
+                            p.task.world.serve.notify_client_gone(&p.task.world.waits);
+                        }
                         self.runnable.push_back(p.task);
                     }
                 }

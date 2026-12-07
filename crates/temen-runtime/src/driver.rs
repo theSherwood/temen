@@ -7032,6 +7032,11 @@ fn drive_parallel_loop(
                             }
                             task.exec.rewind_for_reexec();
                         }
+                        WakeReason::Timeout
+                            if key == WaitKey::Object(world.serve.inbox_waitable()) =>
+                        {
+                            task.exec.deliver_results(&[0]);
+                        }
                         WakeReason::Ready
                         | WakeReason::NotEqual
                         | WakeReason::Timeout
@@ -7439,6 +7444,12 @@ fn drive_cooperative_ex(
                                 p.entry.task.exec.rewind_for_reexec();
                                 runnable.push_back(p.entry);
                             }
+                        }
+                        WakeReason::Timeout
+                            if p.key == WaitKey::Object(p.entry.world.serve.inbox_waitable()) =>
+                        {
+                            p.entry.task.exec.deliver_results(&[0]);
+                            runnable.push_back(p.entry);
                         }
                         WakeReason::Ready
                         | WakeReason::NotEqual
@@ -10998,6 +11009,13 @@ impl CoopPump {
                                     p.entry.task.exec.rewind_for_reexec();
                                     self.runnable.push_back(p.entry);
                                 }
+                            }
+                            WakeReason::Timeout
+                                if p.key
+                                    == WaitKey::Object(p.entry.world.serve.inbox_waitable()) =>
+                            {
+                                p.entry.task.exec.deliver_results(&[0]);
+                                self.runnable.push_back(p.entry);
                             }
                             _ => {
                                 p.entry.task.exec.rewind_for_reexec();
