@@ -611,6 +611,41 @@ pub enum BcOp {
     DurableShadowBase {
         dst: u32,
     },
+    // ---- Stage 4 PIC shared-library ops (`#3192`, all <= 16 bytes — zero `BcOp` size growth) ----
+    PicDataSelf {
+        dst: u32,
+        offset: u64,
+        tls: bool,
+    },
+    PicDataSym {
+        dst: u32,
+        sym_idx: u32,
+        addend: i64,
+    },
+    PicDataTop {
+        dst: u32,
+    },
+    PicRefFunc {
+        dst: u32,
+        func: u32,
+    },
+    PicRefSym {
+        dst: u32,
+        sym_idx: u32,
+    },
+    PicCallSym {
+        dst: u32,
+        sym_idx: u32,
+        args_start: u32,
+        args_len: u16,
+        nresults: u8,
+    },
+    PicThreadSpawn {
+        dst: u32,
+        func: u32,
+        arg0: u32,
+        arg1: u32,
+    },
 }
 
 /// One compiled function in [`Code`].
@@ -644,6 +679,21 @@ pub struct InitialData {
     pub bytes: Vec<u8>,
 }
 
+/// Stage 4 compile-once PIC shared-library metadata attached to [`Code`] (`#3192`).
+#[derive(Clone, Debug)]
+pub struct BcPicMeta {
+    pub layout: temen_ir::PicLayout,
+    pub unit_exports: Vec<(String, u32)>,
+    pub data_exports: Vec<temen_ir::DataExport>,
+    pub raw_data: Vec<temen_ir::Data>,
+    pub raw_tls: Vec<temen_ir::Data>,
+    pub data_ptrs: Vec<temen_ir::DataPtr>,
+    pub data_funcrefs: Vec<temen_ir::DataFuncref>,
+    pub data_funcref_slots: Vec<u64>,
+    pub data_span: u64,
+    pub tls_span: u64,
+}
+
 /// Compiled, immutable module artifact for `Engine::Bytecode`.
 #[derive(Clone, Debug)]
 pub struct Code {
@@ -670,6 +720,8 @@ pub struct Code {
     /// `CompiledKernelModule::source_module` so wasm-JIT leaf/module offers and demand paging
     /// can inspect the module without re-plumbing every embedder.
     pub source_module: Option<std::sync::Arc<Module>>,
+    /// Stage 4 PIC shared-library metadata (`Some` iff compiled via [`compile_library`]).
+    pub pic_meta: Option<Box<BcPicMeta>>,
 }
 
 impl Code {
@@ -701,9 +753,45 @@ fn func_sig(m: &Module, ty: u32) -> Result<&FuncType, CompileError> {
     }
 }
 
+struct BcPicIndex {
+    layout: temen_ir::PicLayout,
+    data_sym_idx: std::collections::HashMap<(String, bool), u32>,
+    ref_sym_idx: std::collections::HashMap<String, u32>,
+    call_sym_idx: std::collections::HashMap<u32, u32>,
+}
+
+impl BcPicIndex {
+    fn from_layout(layout: temen_ir::PicLayout) -> Self {
+        let data_sym_idx = layout
+            .data_syms
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i as u32))
+            .collect();
+        let ref_sym_idx = layout
+            .ref_syms
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i as u32))
+            .collect();
+        let call_sym_idx = layout
+            .call_syms
+            .iter()
+            .enumerate()
+            .map(|(i, &imp)| (imp, i as u32))
+            .collect();
+        Self {
+            layout,
+            data_sym_idx,
+            ref_sym_idx,
+            call_sym_idx,
+        }
+    }
+}
+
 /// Compile a verified [`Module`] into [`Code`].
 pub fn compile_module(m: &Module) -> Result<Code, CompileError> {
-    compile_module_with_ref_slots(m, None)
+    compile_module_inner(m, None, None)
 }
 
 /// Compile a verified [`Module`] or §22 guest-JIT unit into [`Code`].
@@ -714,6 +802,21 @@ pub fn compile_module_with_ref_slots(
     m: &Module,
     ref_func_slots: Option<&[u32]>,
 ) -> Result<Code, CompileError> {
+    compile_module_inner(m, ref_func_slots, None)
+}
+
+/// Compile a verified object-dialect [`temen_ir::LinkUnit`] **once** into a position-independent
+/// [`Code`] artifact for Stage 4 shared libraries (`#3192`).
+pub fn compile_library(unit: &temen_ir::LinkUnit) -> Result<Code, CompileError> {
+    compile_module_inner(&unit.module, None, Some(unit))
+}
+
+fn compile_module_inner(
+    m: &Module,
+    ref_func_slots: Option<&[u32]>,
+    pic_unit: Option<&temen_ir::LinkUnit>,
+) -> Result<Code, CompileError> {
+    let pic_index = pic_unit.map(|_| BcPicIndex::from_layout(temen_ir::PicLayout::from_module(m)));
     let func_results: Vec<u8> = m.funcs.iter().map(|f| f.results.len() as u8).collect();
     let func_type_ids: Vec<TypeId> = m
         .funcs
@@ -729,6 +832,7 @@ pub fn compile_module_with_ref_slots(
             &func_results,
             func_type_ids[idx],
             ref_func_slots,
+            pic_index.as_ref(),
         )?);
     }
     let fn_table_mask = (m.funcs.len().max(1).next_power_of_two() - 1) as u32;
@@ -750,6 +854,21 @@ pub fn compile_module_with_ref_slots(
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
     let durable_instrumented = temen_ir::module_is_durable(m);
+    let pic_meta = match (pic_unit, pic_index) {
+        (Some(u), Some(pi)) => Some(Box::new(BcPicMeta {
+            layout: pi.layout,
+            unit_exports: u.exports.clone(),
+            data_exports: u.data_exports.clone(),
+            raw_data: m.data.clone(),
+            raw_tls: m.tls.clone(),
+            data_ptrs: m.data_ptrs.clone(),
+            data_funcrefs: m.data_funcrefs.clone(),
+            data_funcref_slots: m.data_funcref_slots.clone(),
+            data_span: temen_ir::unit_data_span(m),
+            tls_span: temen_ir::tls_span(m),
+        })),
+        _ => None,
+    };
 
     Ok(Code {
         funcs,
@@ -766,9 +885,9 @@ pub fn compile_module_with_ref_slots(
         impl_exports: m.impl_exports.clone(),
         tainted_sigs: Vec::new(),
         child_entry_ok,
-        source_module: ref_func_slots
-            .is_none()
+        source_module: (ref_func_slots.is_none() && pic_unit.is_none())
             .then(|| std::sync::Arc::new(m.clone())),
+        pic_meta,
     })
 }
 
@@ -814,6 +933,7 @@ fn compile_func(
     func_results: &[u8],
     type_id: TypeId,
     ref_func_slots: Option<&[u32]>,
+    pic_index: Option<&BcPicIndex>,
 ) -> Result<CompiledFunc, CompileError> {
     if f.blocks.is_empty() {
         return Err(CompileError::EmptyFunc(func_idx));
@@ -921,10 +1041,14 @@ fn compile_func(
                 Inst::ConstF64(bits) => BcOp::ConstF64 { dst, bits: *bits },
                 Inst::ConstV128(bytes) => BcOp::ConstV128 { dst, bytes: *bytes },
                 Inst::RefFunc { func } => {
-                    let slot = ref_func_slots
-                        .and_then(|slots| slots.get(*func as usize).copied())
-                        .unwrap_or(*func);
-                    BcOp::RefFunc { dst, func: slot }
+                    if pic_index.is_some() {
+                        BcOp::PicRefFunc { dst, func: *func }
+                    } else {
+                        let slot = ref_func_slots
+                            .and_then(|slots| slots.get(*func as usize).copied())
+                            .unwrap_or(*func);
+                        BcOp::RefFunc { dst, func: slot }
+                    }
                 }
 
                 Inst::IntBin {
@@ -1251,12 +1375,23 @@ fn compile_func(
                 Inst::VcpuTlsGet => BcOp::VcpuTlsGet { dst },
                 Inst::VcpuTlsSet { val } => BcOp::VcpuTlsSet { val: r(*val) },
 
-                Inst::ThreadSpawn { func, arg0, arg1 } => BcOp::ThreadSpawn {
-                    dst,
-                    func: *func,
-                    arg0: r(*arg0),
-                    arg1: r(*arg1),
-                },
+                Inst::ThreadSpawn { func, arg0, arg1 } => {
+                    if pic_index.is_some() {
+                        BcOp::PicThreadSpawn {
+                            dst,
+                            func: *func,
+                            arg0: r(*arg0),
+                            arg1: r(*arg1),
+                        }
+                    } else {
+                        BcOp::ThreadSpawn {
+                            dst,
+                            func: *func,
+                            arg0: r(*arg0),
+                            arg1: r(*arg1),
+                        }
+                    }
+                }
                 Inst::ThreadJoin { handle } => BcOp::ThreadJoin {
                     dst,
                     handle: r(*handle),
@@ -1550,14 +1685,28 @@ fn compile_func(
                     for &a in &c.args {
                         arg_regs.push(r(a));
                     }
-                    BcOp::CapCall {
-                        dst,
-                        nresults: ft.results.len() as u8,
-                        type_id: CAP_IMPORT_TYPE_ID,
-                        op: c.import,
-                        handle: None,
-                        args_start,
-                        args_len: c.args.len() as u16,
+                    if let Some(pi) = pic_index {
+                        let &sym_idx = pi
+                            .call_sym_idx
+                            .get(&c.import)
+                            .ok_or(CompileError::InvalidTypeRef(c.import))?;
+                        BcOp::PicCallSym {
+                            dst,
+                            sym_idx,
+                            args_start,
+                            args_len: c.args.len() as u16,
+                            nresults: ft.results.len() as u8,
+                        }
+                    } else {
+                        BcOp::CapCall {
+                            dst,
+                            nresults: ft.results.len() as u8,
+                            type_id: CAP_IMPORT_TYPE_ID,
+                            op: c.import,
+                            handle: None,
+                            args_start,
+                            args_len: c.args.len() as u16,
+                        }
                     }
                 }
                 Inst::CallImportDyn(c) => {
@@ -1624,9 +1773,52 @@ fn compile_func(
                     }
                 }
 
-                // Link-form ops (exhaustively matched — zero silent fallthrough).
-                Inst::DataSym(_) | Inst::DataSelf { .. } | Inst::DataTop | Inst::RefSym { .. } => {
-                    return Err(CompileError::Unsupported("link-form op"))
+                // Link-form ops (lowered via GOT for PIC libraries; fail-closed otherwise).
+                Inst::DataSelf { offset, tls } => {
+                    if pic_index.is_some() {
+                        BcOp::PicDataSelf {
+                            dst,
+                            offset: *offset,
+                            tls: *tls,
+                        }
+                    } else {
+                        return Err(CompileError::Unsupported("link-form op"));
+                    }
+                }
+                Inst::DataSym(d) => {
+                    let Some(pi) = pic_index else {
+                        return Err(CompileError::Unsupported("link-form op"));
+                    };
+                    let name = core::str::from_utf8(&d.name)
+                        .unwrap_or_default()
+                        .to_string();
+                    let &sym_idx = pi
+                        .data_sym_idx
+                        .get(&(name, d.tls))
+                        .ok_or(CompileError::Unsupported("data.sym"))?;
+                    BcOp::PicDataSym {
+                        dst,
+                        sym_idx,
+                        addend: d.addend,
+                    }
+                }
+                Inst::DataTop => {
+                    if pic_index.is_some() {
+                        BcOp::PicDataTop { dst }
+                    } else {
+                        return Err(CompileError::Unsupported("link-form op"));
+                    }
+                }
+                Inst::RefSym { name } => {
+                    let Some(pi) = pic_index else {
+                        return Err(CompileError::Unsupported("link-form op"));
+                    };
+                    let key = core::str::from_utf8(name).unwrap_or_default();
+                    let &sym_idx = pi
+                        .ref_sym_idx
+                        .get(key)
+                        .ok_or(CompileError::Unsupported("ref.sym"))?;
+                    BcOp::PicRefSym { dst, sym_idx }
                 }
                 Inst::DurableShadowBase => BcOp::DurableShadowBase { dst },
             };

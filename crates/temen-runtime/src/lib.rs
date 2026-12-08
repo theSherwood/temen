@@ -22,6 +22,7 @@ pub mod jit;
 pub mod mem;
 pub mod moment;
 pub mod parallel;
+pub mod pic_link;
 pub mod powerbox;
 pub mod region;
 pub mod std_caps;
@@ -59,6 +60,12 @@ pub use moment::{
 pub use parallel::{
     EmittedCall, EmittedTarget, ParallelPlatform, ParallelRun, ParallelStep, ParallelTier,
     ParallelTierRun, RunDoor, ThreadStart,
+};
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+pub use pic_link::compile_library_cranelift;
+pub use pic_link::{
+    compile_library_bytecode, link_libraries, link_libraries_closed, link_unit_digest,
+    CompiledLibrary, LibraryLinkError, LinkedProgram,
 };
 pub use powerbox::{CodeCap, GrantKind, ImportSlotRule, InitialGrant, OfferPolicy, Runtime};
 pub use region::{PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
@@ -801,16 +808,20 @@ fn bound_mode_tag(mode: temen_jit::kernel_engine::BoundMode) -> u8 {
 
 type CodeCacheKey = ([u8; 32], CodeFlavor);
 type CodeCacheSlot = Arc<std::sync::Mutex<Option<Engine>>>;
+type LibCacheKey = ([u8; 32], bool);
+type LibCacheSlot = Arc<std::sync::Mutex<Option<CompiledLibrary>>>;
 
-/// Thread-safe, single-flight cache of compiled [`Engine`] artifacts keyed by canonical module
-/// digest (`durable::module_digest`) and engine flavor (`Bytecode` / `Cranelift`).
+/// Thread-safe, single-flight cache of compiled [`Engine`] and Stage 4 PIC [`CompiledLibrary`]
+/// artifacts keyed by canonical digest and engine flavor (`Bytecode` / `Cranelift`).
 ///
-/// Immutable `Engine` artifacts carry zero per-domain state (`BoundMode::DynamicVmCtx` on
-/// Cranelift, pure `Arc<Code>` on Bytecode), so sharing one `CodeCache` across runs, `execve`,
-/// `ModuleLoader`, and §14 child spawns compiles each distinct module strictly once.
+/// Immutable `Engine` and `CompiledLibrary` artifacts carry zero per-domain state
+/// (`BoundMode::DynamicVmCtx` on Cranelift, pure `Arc<Code>` on Bytecode), so sharing one
+/// `CodeCache` across runs, `execve`, `ModuleLoader`, PIC library links, and §14 child spawns
+/// compiles each distinct module or library strictly once.
 #[derive(Clone, Default)]
 pub struct CodeCache {
     slots: Arc<std::sync::Mutex<std::collections::HashMap<CodeCacheKey, CodeCacheSlot>>>,
+    lib_slots: Arc<std::sync::Mutex<std::collections::HashMap<LibCacheKey, LibCacheSlot>>>,
     disk_replays: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     disk_dir: Option<temen_jit::CodeDir>,
@@ -828,6 +839,7 @@ impl CodeCache {
     pub fn with_disk_dir(dir: temen_jit::CodeDir) -> Self {
         Self {
             slots: Arc::default(),
+            lib_slots: Arc::default(),
             disk_replays: Arc::default(),
             disk_dir: Some(dir),
         }
@@ -844,10 +856,60 @@ impl CodeCache {
             .count()
     }
 
+    /// Number of finalized Stage 4 PIC compiled libraries currently held in this cache.
+    pub fn compiled_libraries(&self) -> usize {
+        self.lib_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|slot| slot.try_lock().is_ok_and(|g| g.is_some()))
+            .count()
+    }
+
     /// Number of Cranelift modules loaded into this cache by replaying validated machine code from
     /// an on-disk [`temen_jit::CodeDir`] rather than compiling via Cranelift.
     pub fn disk_replays(&self) -> u64 {
         self.disk_replays.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn get_or_compile_lib(
+        &self,
+        unit: &temen_ir::LinkUnit,
+        is_cranelift: bool,
+        compile: impl FnOnce() -> Result<CompiledLibrary, BuildError>,
+    ) -> Result<CompiledLibrary, BuildError> {
+        let key = (crate::pic_link::link_unit_digest(unit), is_cranelift);
+        let slot = {
+            let mut map = self.lib_slots.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(std::sync::Mutex::new(None))),
+            )
+        };
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref lib) = *guard {
+            return Ok(lib.clone());
+        }
+        let lib = compile()?;
+        *guard = Some(lib.clone());
+        Ok(lib)
+    }
+
+    /// Look up or compile a Stage 4 PIC [`temen_ir::LinkUnit`] to `Engine::Bytecode`.
+    pub fn get_or_compile_library_bytecode(
+        &self,
+        unit: &temen_ir::LinkUnit,
+    ) -> Result<CompiledLibrary, BuildError> {
+        self.get_or_compile_lib(unit, false, || compile_library_bytecode(unit))
+    }
+
+    /// Look up or compile a Stage 4 PIC [`temen_ir::LinkUnit`] to `Engine::Cranelift`.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub fn get_or_compile_library_cranelift(
+        &self,
+        unit: &temen_ir::LinkUnit,
+    ) -> Result<CompiledLibrary, BuildError> {
+        self.get_or_compile_lib(unit, true, || compile_library_cranelift(unit))
     }
 
     fn get_or_compile(
@@ -991,6 +1053,7 @@ impl std::fmt::Debug for CodeCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CodeCache")
             .field("compiled", &self.compiled())
+            .field("compiled_libraries", &self.compiled_libraries())
             .finish()
     }
 }
@@ -1010,6 +1073,38 @@ pub fn run_with_ctl<G>(
     on_ctl: impl FnOnce(DomainControl) -> G,
 ) -> RunOutput {
     driver::run_entry_with_ctl(engine, entry_func, args, cfg, on_ctl)
+}
+
+/// Instantiate and run a Stage 4 compile-once PIC [`LinkedProgram`] at its default entry with
+/// `args` under `cfg` without recompiling any library code (`#3192`).
+pub fn run_linked(prog: &LinkedProgram, args: &[i64], cfg: RunConfig) -> RunOutput {
+    let (entry_lib, entry_func) = prog.entry();
+    driver::run_linked_with_ctl(prog, entry_lib, entry_func, args, cfg, |_| {})
+}
+
+/// Instantiate and run a Stage 4 compile-once PIC [`LinkedProgram`] at an explicit
+/// `(entry_lib, entry_func)` with `args` under `cfg`.
+pub fn run_linked_entry(
+    prog: &LinkedProgram,
+    entry_lib: usize,
+    entry_func: u32,
+    args: &[i64],
+    cfg: RunConfig,
+) -> RunOutput {
+    driver::run_linked_with_ctl(prog, entry_lib, entry_func, args, cfg, |_| {})
+}
+
+/// Like [`run_linked_entry`], invoking `on_ctl` with the domain's [`DomainControl`] before guest
+/// execution starts and keeping the returned guard alive until completion.
+pub fn run_linked_with_ctl<G>(
+    prog: &LinkedProgram,
+    entry_lib: usize,
+    entry_func: u32,
+    args: &[i64],
+    cfg: RunConfig,
+    on_ctl: impl FnOnce(DomainControl) -> G,
+) -> RunOutput {
+    driver::run_linked_with_ctl(prog, entry_lib, entry_func, args, cfg, on_ctl)
 }
 
 /// Verify, compile to `Engine::Bytecode`, and run `entry_func(args)` with `cfg`.

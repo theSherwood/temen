@@ -75,6 +75,7 @@ const G4: Guest<'static> = Guest {
     types: &[],
     own: &[],
     type_hashes: &[],
+    got: None,
 };
 
 /// A callee that takes the context in its second argument register (rsi): a host function.

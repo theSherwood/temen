@@ -571,9 +571,44 @@ pub(crate) struct DomainImage {
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) kernel_mem: Option<Arc<temen_jit::kernel_engine::KernelMemory>>,
     pub(crate) initial_mem_bytes: u64,
+    /// Merged powerbox manifest imports for Stage 4 multi-library PIC domains (`None` for single
+    /// modules, falling back to `engine.imports()`).
+    pub(crate) override_imports: Option<Arc<[temen_ir::Import]>>,
+    /// Merged type section for Stage 4 multi-library PIC domains (`None` for single modules,
+    /// falling back to `engine.types()`).
+    pub(crate) override_types: Option<Arc<[temen_ir::TypeEntry]>>,
 }
 
 impl DomainImage {
+    #[inline]
+    pub(crate) fn imports(&self) -> &[temen_ir::Import] {
+        self.override_imports
+            .as_deref()
+            .unwrap_or_else(|| self.engine.imports())
+    }
+
+    #[inline]
+    pub(crate) fn types(&self) -> &[temen_ir::TypeEntry] {
+        self.override_types
+            .as_deref()
+            .unwrap_or_else(|| self.engine.types())
+    }
+
+    pub(crate) fn interface_named_ops(
+        &self,
+        ty_idx: u32,
+    ) -> Option<Vec<(String, temen_ir::FuncType)>> {
+        crate::powerbox::interface_named_ops_from_types(self.types(), ty_idx)
+    }
+
+    pub(crate) fn import_named_ops(
+        &self,
+        import_idx: u32,
+    ) -> Option<Vec<(String, temen_ir::FuncType)>> {
+        let im = self.imports().get(import_idx as usize)?;
+        crate::powerbox::import_named_ops_from_types(im, self.types())
+    }
+
     #[inline]
     pub(crate) fn has_guest_mem(&self) -> bool {
         if self.bytecode_mem.is_some() {
@@ -852,6 +887,35 @@ pub fn probe_module_imports(m: &temen_ir::Module, cfg: &RunConfig) -> Vec<bool> 
 impl DomainWorld {
     /// Instantiate a fresh root [`DomainWorld`] for `engine` under `cfg`.
     pub fn new(engine: Engine, cfg: RunConfig) -> Result<Arc<DomainWorld>, Trap> {
+        Self::new_with_linked_seed(engine, None, cfg)
+    }
+
+    /// Instantiate a fresh root [`DomainWorld`] from a Stage 4 compile-once PIC [`crate::LinkedProgram`]
+    /// targeting `(entry_lib, entry_func)` under `cfg` without recompiling any library code.
+    pub fn new_linked(
+        prog: &crate::pic_link::LinkedProgram,
+        entry_lib: usize,
+        entry_func: u32,
+        cfg: RunConfig,
+    ) -> Result<Arc<DomainWorld>, Trap> {
+        let mut table_log2 = cfg.jit_table_log2;
+        for g in &cfg.initial_grants {
+            if let crate::GrantKind::Jit(jc) = &g.kind {
+                table_log2 = table_log2.max(jc.table_log2);
+            }
+        }
+        let seed = prog
+            .materialize_domain_seed(entry_lib, entry_func, table_log2)
+            .map_err(|_| Trap::Malformed)?;
+        let engine = seed.engine.clone();
+        Self::new_with_linked_seed(engine, Some(seed), cfg)
+    }
+
+    fn new_with_linked_seed(
+        engine: Engine,
+        linked: Option<crate::pic_link::LinkedDomainSeed>,
+        cfg: RunConfig,
+    ) -> Result<Arc<DomainWorld>, Trap> {
         let runtime = Runtime::new_with_options(
             cfg.limits,
             cfg.mode,
@@ -885,7 +949,7 @@ impl DomainWorld {
         if let Some(w) = cfg.workers {
             runtime.set_workers(w);
         }
-        Self::new_from_cfg_in_runtime(runtime, engine, BudgetId::ROOT, cfg)
+        Self::new_from_cfg_in_runtime_inner(runtime, engine, linked, BudgetId::ROOT, cfg)
     }
 
     /// Instantiate a [`DomainWorld`] from a [`RunConfig`] inside an existing [`Runtime`] (used by
@@ -894,6 +958,16 @@ impl DomainWorld {
     pub(crate) fn new_from_cfg_in_runtime(
         runtime: Arc<Runtime>,
         engine: Engine,
+        budget: BudgetId,
+        cfg: RunConfig,
+    ) -> Result<Arc<DomainWorld>, Trap> {
+        Self::new_from_cfg_in_runtime_inner(runtime, engine, None, budget, cfg)
+    }
+
+    fn new_from_cfg_in_runtime_inner(
+        runtime: Arc<Runtime>,
+        engine: Engine,
+        linked: Option<crate::pic_link::LinkedDomainSeed>,
         budget: BudgetId,
         cfg: RunConfig,
     ) -> Result<Arc<DomainWorld>, Trap> {
@@ -951,6 +1025,7 @@ impl DomainWorld {
             &initial_slot_generations,
             &initial_grant_slots,
             cfg.held,
+            linked,
         )?;
         world.set_durable_run(durable_run);
         if cfg.strict_powerbox {
@@ -1205,6 +1280,7 @@ impl DomainWorld {
             &[],
             &[],
             false,
+            None,
         )
     }
 
@@ -1232,16 +1308,20 @@ impl DomainWorld {
         initial_slot_generations: &[u32],
         initial_grant_slots: &[u32],
         held: bool,
+        mut linked: Option<crate::pic_link::LinkedDomainSeed>,
     ) -> Result<Arc<DomainWorld>, Trap> {
         let metered = runtime
             .budgets
             .remaining(budget)
             .is_some_and(|l| l.fuel != u64::MAX);
 
+        let effective_imports_len = linked
+            .as_ref()
+            .map_or_else(|| engine.imports().len(), |s| s.merged_imports.len());
         let mut powerbox = if initial_slot_generations.is_empty() {
-            Powerbox::new(engine.imports().len())
+            Powerbox::new(effective_imports_len)
         } else {
-            Powerbox::from_generations(engine.imports().len(), initial_slot_generations)
+            Powerbox::from_generations(effective_imports_len, initial_slot_generations)
         };
         if !initial_slot_generations.is_empty() && initial_grant_slots.len() == grants.len() {
             for ((name, entry), &slot) in grants.into_iter().zip(initial_grant_slots.iter()) {
@@ -1266,9 +1346,17 @@ impl DomainWorld {
         let mut va_pool_charge = 0u64;
         let charge_child_va = runtime.has_domains() || held;
 
+        let linked_mem_log2 = linked.as_ref().and_then(|s| s.memory_size_log2);
         match &engine {
             Engine::Bytecode(code) => {
-                if let Some(size_log2) = size_override.or(code.memory_size_log2) {
+                let effective_log2 = size_override.or_else(|| {
+                    if linked.is_some() {
+                        linked_mem_log2
+                    } else {
+                        code.memory_size_log2
+                    }
+                });
+                if let Some(size_log2) = effective_log2 {
                     let bytes = 1u64
                         .checked_shl(u32::from(size_log2))
                         .ok_or(Trap::MemoryFault)?;
@@ -1304,12 +1392,25 @@ impl DomainWorld {
                         },
                         None => None,
                     };
+                    let linked_bc_data: Option<Vec<temen_bytecode::compile::InitialData>> =
+                        linked.as_ref().map(|s| {
+                            s.initial_data
+                                .iter()
+                                .map(|d| temen_bytecode::compile::InitialData {
+                                    offset: d.offset,
+                                    readonly: d.readonly,
+                                    bytes: d.bytes.clone(),
+                                })
+                                .collect()
+                        });
+                    let seed_data: &[temen_bytecode::compile::InitialData] =
+                        linked_bc_data.as_deref().unwrap_or(&code.initial_data);
                     let mem_res = match region {
                         Some(region) => BytecodeMem::new_over_region_with_opts(
                             region,
                             size_log2,
                             res_log2,
-                            &code.initial_data,
+                            seed_data,
                             if is_root_ext {
                                 external_region_seed
                             } else {
@@ -1321,7 +1422,7 @@ impl DomainWorld {
                                 None
                             },
                         ),
-                        None => BytecodeMem::new(size_log2, res_log2, &code.initial_data),
+                        None => BytecodeMem::new(size_log2, res_log2, seed_data),
                     };
                     match mem_res {
                         Ok(m) => {
@@ -1342,7 +1443,14 @@ impl DomainWorld {
                     external_region_seed,
                     external_region_page_map,
                 );
-                if let Some(size_log2) = size_override.or(compiled.memory_size_log2) {
+                let effective_log2 = size_override.or_else(|| {
+                    if linked.is_some() {
+                        linked_mem_log2
+                    } else {
+                        compiled.memory_size_log2
+                    }
+                });
+                if let Some(size_log2) = effective_log2 {
                     let bytes = 1u64
                         .checked_shl(u32::from(size_log2))
                         .ok_or(Trap::MemoryFault)?;
@@ -1362,10 +1470,21 @@ impl DomainWorld {
                         }
                         va_pool_charge = reserved;
                     }
+                    let linked_k_data: Option<Vec<temen_jit::kernel_engine::KernelInitialData>> =
+                        linked.as_ref().map(|s| {
+                            s.initial_data
+                                .iter()
+                                .map(|d| temen_jit::kernel_engine::KernelInitialData {
+                                    offset: d.offset,
+                                    readonly: d.readonly,
+                                    bytes: d.bytes.clone(),
+                                })
+                                .collect()
+                        });
+                    let seed_data: &[temen_jit::kernel_engine::KernelInitialData] =
+                        linked_k_data.as_deref().unwrap_or(&compiled.initial_data);
                     let Some(kmem) = temen_jit::kernel_engine::KernelMemory::try_new_growable(
-                        size_log2,
-                        res_log2,
-                        &compiled.initial_data,
+                        size_log2, res_log2, seed_data,
                     ) else {
                         temen_mem::va_pool::give(va_pool_charge);
                         runtime.budgets.refund_mem(budget, bytes);
@@ -1387,7 +1506,16 @@ impl DomainWorld {
         // Bind imports after budget admission so `-ENOMEM` precedes `-ENOENT` (#2864),
         // refunding all budget charges on refusal.
         if !caps.handles_external_powerbox() {
-            if let Err(missing) = powerbox.bind_imports_with_rules(&engine, import_slot_rules) {
+            let bind_res = if let Some(ref s) = linked {
+                powerbox.bind_imports_with_rules_from(
+                    &s.merged_imports,
+                    &s.merged_types,
+                    import_slot_rules,
+                )
+            } else {
+                powerbox.bind_imports_with_rules(&engine, import_slot_rules)
+            };
+            if let Err(missing) = bind_res {
                 temen_mem::va_pool::give(va_pool_charge);
                 runtime.budgets.refund_tasks(budget, 1);
                 runtime.budgets.refund_mem(budget, initial_mem_bytes);
@@ -1414,7 +1542,13 @@ impl DomainWorld {
         let ctl = DomainControl::new(Arc::clone(&domain), Arc::clone(&waits));
         let serve = ServeQueue::new(runtime.alloc_waitable());
         let mem_space = runtime.alloc_mem_space();
-        let domain_mem_log2 = size_override.or_else(|| engine.memory_size_log2());
+        let domain_mem_log2 = size_override.or_else(|| {
+            if linked.is_some() {
+                linked_mem_log2
+            } else {
+                engine.memory_size_log2()
+            }
+        });
         let mut jit_state = if !initial_jit_tables.is_empty() {
             match DomainJitState::restore_from_snapshot(
                 &engine,
@@ -1438,6 +1572,15 @@ impl DomainWorld {
             }
             s
         };
+        if let Some(ref mut s) = linked {
+            if let Some(tbl) = s.bytecode_fn_table.take() {
+                jit_state.bytecode_fn_table = Some(tbl);
+            }
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            if let Some(tbl) = s.kernel_fn_table.take() {
+                jit_state.kernel_fn_table = Some(tbl);
+            }
+        }
         if let Err(t) = bind_staged_jit_grants(
             &mut powerbox,
             &engine,
@@ -1454,12 +1597,18 @@ impl DomainWorld {
             jit_state.init_fn_table(&engine, jit_state.table_log2);
         }
 
+        let (override_imports, override_types) = match linked {
+            Some(s) => (Some(s.merged_imports), Some(s.merged_types)),
+            None => (None, None),
+        };
         let image = DomainImage {
             engine,
             bytecode_mem,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             kernel_mem,
             initial_mem_bytes,
+            override_imports,
+            override_types,
         };
 
         let world = Arc::new(DomainWorld {
@@ -2673,7 +2822,7 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
                     let mask = (tbl.len() - 1) as u32;
                     tbl.resolve_slot(fidx & mask)
                         .and_then(|(uc, uid, resolved)| {
-                            if uid == 0 {
+                            if uid == 0 && !tbl.is_linked() {
                                 ExecState::new_fiber_entry(code, resolved, f.arg0).ok()
                             } else {
                                 ExecState::new_unit_fiber_entry(uc, uid, resolved, f.arg0).ok()
@@ -5949,7 +6098,7 @@ fn step_carrier_once(
                     let slot_idx = func_idx & mask;
                     let fe = match tbl.resolve_slot(slot_idx) {
                         Some((uc, uid, fidx)) => {
-                            if uid == 0 {
+                            if uid == 0 && !tbl.is_linked() {
                                 init_fiber_exec(pooled, None, fidx)
                             } else {
                                 init_fiber_exec(pooled, Some((uc, uid)), fidx)
@@ -6229,20 +6378,33 @@ fn step_carrier_once(
                 arg0,
                 arg1,
             } => {
-                let unit_code = if unit_id == 0 {
-                    None
-                } else {
-                    match world.bytecode_jit_unit(unit_id) {
-                        Some(uc) => Some(uc),
-                        None => {
-                            let exit = ContextExit::Trapped(Trap::ThreadFault);
-                            world.ctl.end(exit.clone());
-                            return CarrierPause::Finished(exit);
+                let (unit_code, resolved_unit_id, resolved_func_idx) =
+                    if unit_id == temen_bytecode::PIC_SLOT_UNIT_ID {
+                        match world
+                            .bytecode_fn_table()
+                            .and_then(|tbl| tbl.resolve_slot(func_idx))
+                        {
+                            Some((uc, uid, fidx)) => (Some(uc), uid, fidx),
+                            None => {
+                                let exit = ContextExit::Trapped(Trap::ThreadFault);
+                                world.ctl.end(exit.clone());
+                                return CarrierPause::Finished(exit);
+                            }
                         }
-                    }
-                };
+                    } else if unit_id == 0 {
+                        (None, 0, func_idx)
+                    } else {
+                        match world.bytecode_jit_unit(unit_id) {
+                            Some(uc) => (Some(uc), unit_id, func_idx),
+                            None => {
+                                let exit = ContextExit::Trapped(Trap::ThreadFault);
+                                world.ctl.end(exit.clone());
+                                return CarrierPause::Finished(exit);
+                            }
+                        }
+                    };
                 let target_code: &Code = unit_code.as_deref().unwrap_or(code);
-                let Some(f) = target_code.funcs.get(func_idx as usize) else {
+                let Some(f) = target_code.funcs.get(resolved_func_idx as usize) else {
                     let exit = ContextExit::Trapped(Trap::ThreadFault);
                     world.ctl.end(exit.clone());
                     return CarrierPause::Finished(exit);
@@ -6286,8 +6448,13 @@ fn step_carrier_once(
                     }
                 };
                 let exec = match unit_code {
-                    Some(uc) => ExecState::new_unit_entry(uc, unit_id, func_idx, &[arg0, arg1]),
-                    None => ExecState::new_entry(code, func_idx, &[arg0, arg1]),
+                    Some(uc) => ExecState::new_unit_entry(
+                        uc,
+                        resolved_unit_id,
+                        resolved_func_idx,
+                        &[arg0, arg1],
+                    ),
+                    None => ExecState::new_entry(code, resolved_func_idx, &[arg0, arg1]),
                 };
                 let mut exec = match exec {
                     Ok(e) => e,
@@ -9587,24 +9754,76 @@ pub fn run_entry_with_ctl<G>(
     let deadline = cfg.deadline;
     let world = match DomainWorld::new(engine, cfg) {
         Ok(w) => w,
-        Err(t) => {
-            return RunOutput {
-                exit: ContextExit::Trapped(t),
-                fuel_used: 0,
-                memory: None,
-                snapshot: None,
-                trap_backtrace: Vec::new(),
-                fault_addr: None,
-                notes: Vec::new(),
-                twin_traps: Vec::new(),
-                vcpus_spawned: 0,
-                result_types: Vec::new(),
-                jit_tables: Box::new([]),
-                powerbox: Box::new(PowerboxSummary::default()),
-                freeze_harvest: None,
-            };
-        }
+        Err(t) => return trapped_run_output(t),
     };
+    run_world_entry(
+        world,
+        None,
+        entry_func,
+        args,
+        mode,
+        #[cfg(not(target_family = "wasm"))]
+        deadline,
+        on_ctl,
+    )
+}
+
+/// Top-level entry point for Stage 4 compile-once PIC [`crate::LinkedProgram`] domains
+/// (`#3192`), sharing the single run driver with [`run_entry_with_ctl`] (Invariant 15).
+pub fn run_linked_with_ctl<G>(
+    prog: &crate::pic_link::LinkedProgram,
+    entry_lib: usize,
+    entry_func: u32,
+    args: &[i64],
+    cfg: RunConfig,
+    on_ctl: impl FnOnce(DomainControl) -> G,
+) -> RunOutput {
+    let mode = cfg.mode;
+    #[cfg(not(target_family = "wasm"))]
+    let deadline = cfg.deadline;
+    let world = match DomainWorld::new_linked(prog, entry_lib, entry_func, cfg) {
+        Ok(w) => w,
+        Err(t) => return trapped_run_output(t),
+    };
+    run_world_entry(
+        world,
+        Some(entry_lib as u32),
+        entry_func,
+        args,
+        mode,
+        #[cfg(not(target_family = "wasm"))]
+        deadline,
+        on_ctl,
+    )
+}
+
+fn trapped_run_output(t: Trap) -> RunOutput {
+    RunOutput {
+        exit: ContextExit::Trapped(t),
+        fuel_used: 0,
+        memory: None,
+        snapshot: None,
+        trap_backtrace: Vec::new(),
+        fault_addr: None,
+        notes: Vec::new(),
+        twin_traps: Vec::new(),
+        vcpus_spawned: 0,
+        result_types: Vec::new(),
+        jit_tables: Box::new([]),
+        powerbox: Box::new(PowerboxSummary::default()),
+        freeze_harvest: None,
+    }
+}
+
+fn run_world_entry<G>(
+    world: Arc<DomainWorld>,
+    linked_entry_lib: Option<u32>,
+    entry_func: u32,
+    args: &[i64],
+    mode: RunMode,
+    #[cfg(not(target_family = "wasm"))] deadline: Option<std::time::Duration>,
+    on_ctl: impl FnOnce(DomainControl) -> G,
+) -> RunOutput {
     world.set_active_entry_func(entry_func);
 
     let _ctl_guard = on_ctl(world.ctl.clone());
@@ -9638,7 +9857,11 @@ pub fn run_entry_with_ctl<G>(
     let root_img = world.image();
     let exit = match &root_img.engine {
         Engine::Bytecode(code) => {
-            let root_exec = match ExecState::new_entry(code, entry_func, args) {
+            let root_exec = match linked_entry_lib {
+                Some(uid) => ExecState::new_unit_entry(Arc::clone(code), uid, entry_func, args),
+                None => ExecState::new_entry(code, entry_func, args),
+            };
+            let root_exec = match root_exec {
                 Ok(e) => e,
                 Err(t) => {
                     drop(root_lane);
@@ -10119,6 +10342,8 @@ pub(crate) fn run_thawed_entry(
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         kernel_mem,
         initial_mem_bytes: 0,
+        override_imports: None,
+        override_types: None,
     };
     let world = DomainWorld::from_prepared(
         Arc::clone(&runtime),
@@ -10201,7 +10426,7 @@ pub(crate) fn run_thawed_entry(
             Engine::Bytecode(code) => {
                 let mut fexec = if let Some(ref tbl) = thaw_bc_table {
                     tbl.resolve_slot(f.entry_func).and_then(|(uc, uid, fidx)| {
-                        if uid == 0 {
+                        if uid == 0 && !tbl.is_linked() {
                             ExecState::new_fiber_entry(code, fidx, f.arg0).ok()
                         } else {
                             ExecState::new_unit_fiber_entry(uc, uid, fidx, f.arg0).ok()

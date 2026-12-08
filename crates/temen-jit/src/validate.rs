@@ -336,6 +336,24 @@ pub(crate) enum Abi {
     Kernel { dynamic_window: bool },
 }
 
+/// Read-only per-library Global Offset Table layout for Stage 4 PIC shared libraries (`#3192`).
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(not(target_os = "windows"), test, feature = "validator-mutants")
+    )),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GotLayout<'a> {
+    /// Total valid byte extent of `LibraryGot` (`total_words * 8`).
+    pub total_bytes: u64,
+    /// Byte offset where the `call_syms: [(code_ptr, callee_got)]` array starts.
+    pub call_start: u64,
+    /// For each `call_syms[i]`, the index into `Guest::types` matching its compile-time signature.
+    pub call_sigs: &'a [u32],
+}
+
 #[cfg_attr(
     not(all(
         target_arch = "x86_64",
@@ -352,6 +370,8 @@ pub(crate) struct Guest<'a> {
     pub own: &'a [u32],
     /// Canonical 64-bit structural `TypeId` hashes aligned with `types` for [`Abi::Kernel`].
     pub type_hashes: &'a [u64],
+    /// Optional Stage 4 PIC GOT layout (`Some` only for compiled PIC shared libraries).
+    pub got: Option<GotLayout<'a>>,
 }
 
 /// What the validator knows of a function's entry (#2603). A guest function enters with its context
@@ -572,6 +592,7 @@ impl CapturedFn {
             types: &self.types,
             own: &self.own,
             type_hashes: &self.type_hashes,
+            got: None,
         }
     }
 }
@@ -758,6 +779,10 @@ pub(crate) mod x86 {
         /// Materialized pointer to a proven-in-bounds 8-byte `fn_table` slot (when `lea`/`add`
         /// computes `fn_table + slot * 8` before the 8-byte record-pointer load).
         FnTableSlot,
+        /// Stage 4 PIC Global Offset Table pointer (`KernelVmCtx.got`, `KernelFnRecord.got`, or
+        /// `GotCallEntry.callee_got`): read-only within `Guest::got` bounds, and the sole value
+        /// provenance permitted when writing `KernelVmCtx.got`.
+        Got,
         /// No information.
         Unknown,
     }
@@ -1562,6 +1587,7 @@ pub(crate) mod x86 {
         types: &[],
         own: &[],
         type_hashes: &[],
+        got: None,
     };
 
     impl Ctx<'_> {
@@ -4238,6 +4264,28 @@ pub(crate) mod x86 {
         match (base, index, m.disp) {
             (Some(Fact::FnTableSlot), None, 0) => Fact::Record(None),
             (Some(Fact::Record(Some(ty))), None, 8) => Fact::FnPtr(ty),
+            (Some(Fact::Record(_)), None, 16) if matches!(guest.abi, Abi::Kernel { .. }) => {
+                Fact::Got
+            }
+            (Some(Fact::Got), None, d) => {
+                if let Some(got) = guest.got {
+                    if d >= 0 && d % 8 == 0 {
+                        let off = d as u64;
+                        if off.saturating_add(8) <= got.total_bytes && off >= got.call_start {
+                            let rel = off - got.call_start;
+                            let idx = (rel / 16) as usize;
+                            if let Some(&ty) = got.call_sigs.get(idx) {
+                                return if rel.is_multiple_of(16) {
+                                    Fact::FnPtr(ty)
+                                } else {
+                                    Fact::Got
+                                };
+                            }
+                        }
+                    }
+                }
+                Fact::Unknown
+            }
             (Some(Fact::Vmctx), None, d) => vmctx_field(d, guest).map_or(Fact::Unknown, |f| f.1),
             #[cfg(test)]
             (Some(Fact::Cell(Cell::Fuel)), None, d) if d == i64::from(LEGACY_FUEL_REFILL_OFF) => {
@@ -4318,6 +4366,7 @@ pub(crate) mod x86 {
                     d if d == i64::from(k::OFF_FN_TABLE) => (false, Fact::FnTableBase),
                     d if d == i64::from(k::OFF_FN_TABLE_MASK) => (false, Fact::FnTableMask),
                     d if d == i64::from(k::OFF_PAGES) => (false, Fact::PageTable),
+                    d if d == i64::from(k::OFF_GOT) => (true, Fact::Got),
                     d if d == i64::from(k::OFF_TRAP_CODE) => (true, Fact::Unknown),
                     d if d == i64::from(k::OFF_CARRIER_TLS) => {
                         (false, Fact::Cell(Cell::CarrierTls))
@@ -4794,21 +4843,43 @@ pub(crate) mod x86 {
             }
             return;
         }
-        // A record a slot names: its type id or its code pointer, read.
+        // A record a slot names: its type id, code pointer, or (Abi::Kernel) GOT pointer, read.
         if let Some(Fact::Record(_)) = base_f {
             let valid_field = match ctx.guest.abi {
                 #[cfg(test)]
                 Abi::Legacy => matches!((mem.disp, width), (0, 4) | (8, 8)),
-                Abi::Kernel { .. } => matches!((mem.disp, width), (0, 8) | (8, 8)),
+                Abi::Kernel { .. } => matches!((mem.disp, width), (0, 8) | (8, 8) | (16, 8)),
             };
             if mem.index.is_some() || !valid_field {
                 flag(format!(
-                    "record access of {width} bytes at +0x{:x} is neither its type id nor its code \
-                     pointer",
+                    "record access of {width} bytes at +0x{:x} is neither its type id, code \
+                     pointer, nor GOT pointer",
                     mem.disp
                 ));
             } else if write {
                 flag("write to a fn-table record".into());
+            }
+            return;
+        }
+
+        // Stage 4 PIC GOT (`#3192`): immutable 8-byte-aligned read-only table within `Guest::got`.
+        if let Some(Fact::Got) = base_f {
+            if write {
+                flag("write to read-only PIC GOT".into());
+            } else if let Some(got) = ctx.guest.got {
+                if mem.index.is_some()
+                    || width != 8
+                    || mem.disp < 0
+                    || mem.disp % 8 != 0
+                    || (mem.disp as u64).saturating_add(8) > got.total_bytes
+                {
+                    flag(format!(
+                        "PIC GOT read of {width} bytes at +0x{:x} is misaligned or past 0x{:x} bytes",
+                        mem.disp, got.total_bytes
+                    ));
+                }
+            } else {
+                flag("dereference of PIC GOT in non-PIC function".into());
             }
             return;
         }
@@ -4858,7 +4929,25 @@ pub(crate) mod x86 {
                 .into_iter()
                 .find(|&(at, w, _)| at == mem.disp && u64::from(w) == width);
             match (mem.index, field) {
-                (None, Some((_, _, writable))) if writable || !write => {}
+                (None, Some((_, _, writable))) if writable || !write => {
+                    // Fail-closed: `KernelVmCtx.got` may only be written with a value proven to
+                    // carry `Fact::Got` (never an arbitrary guest integer).
+                    #[cfg(not(loom))]
+                    if write
+                        && matches!(base_f, Some(Fact::Vmctx))
+                        && matches!(ctx.guest.abi, Abi::Kernel { .. })
+                        && mem.disp == i64::from(crate::kernel_engine::OFF_GOT)
+                    {
+                        let stores_got = matches!(
+                            d.eff,
+                            Eff::StoreReg { src, w: 8 }
+                                if matches!(state.regs[src as usize & 15], Fact::Got)
+                        );
+                        if !stores_got {
+                            flag("write of non-GOT value to KernelVmCtx.got".into());
+                        }
+                    }
+                }
                 (None, Some(_)) => flag(format!(
                     "write to the read-only host field at +0x{:x}",
                     mem.disp
@@ -7386,6 +7475,7 @@ pub(crate) mod x86 {
             types: &[Some(TAIL0), Some(TAIL16)],
             own: &[],
             type_hashes: &[],
+            got: None,
         };
 
         /// The length of the overflow-check prologue [`checked`] prepends.
@@ -10337,6 +10427,7 @@ pub(crate) mod x86 {
                 types: &types,
                 own: &[],
                 type_hashes: &hashes,
+                got: None,
             };
             let h = TYPE_HASH.to_le_bytes();
             let ok = [
@@ -10616,6 +10707,252 @@ pub(crate) mod x86 {
             assert!(
                 has(&f, "call argument 0"),
                 "forged krt_cap_call vmctx was accepted: {f:?}"
+            );
+        }
+
+        /// Stage 4 (`#3192`) fail-closed PIC Global Offset Table (GOT) validator rules:
+        /// accepts valid `GotLayout` header/call_syms reads, `Fact::Got` `vmctx.got` swap/restore,
+        /// and indirect `CallSym`; rejects forged `vmctx.got` stores, writes into `LibraryGot`,
+        /// OOB or unaligned GOT reads, GOT dereference when `guest.got == None`, calling a header
+        /// or `callee_got` word, and unconfined dereference of a GOT-loaded data address.
+        #[cfg(not(loom))]
+        #[test]
+        fn kernel_abi_pic_got_security_rules() {
+            use crate::kernel_engine as ke;
+            const CALL_CONTRACT: Contract = Contract {
+                clobbers: SYSV_CLOBBERS,
+                pops: Some(0),
+                args: &[ArgTag::Vmctx],
+                safepoint: false,
+                ret: Ret::Unknown,
+            };
+            let types = [Some(CALL_CONTRACT)];
+            let call_sigs = [0u32];
+            let got_layout = crate::validate::GotLayout {
+                total_bytes: 64, // 5 header words (40) + 1 data_sym (8) + 1 call_sym pair (16)
+                call_start: 48,
+                call_sigs: &call_sigs,
+            };
+            let pic_guest = Guest {
+                abi: Abi::Kernel {
+                    dynamic_window: true,
+                },
+                window: G.window,
+                table: 4,
+                types: &types,
+                own: &[],
+                type_hashes: &[0x1122_3344_5566_7788],
+                got: Some(got_layout),
+            };
+            let non_pic_guest = Guest {
+                got: None,
+                ..pic_guest
+            };
+
+            // Positive control: save rbx/r12, stack check, load got -> rbx, load header [rbx+0],
+            // load fn_ptr [rbx+48] & callee_got [rbx+56], swap [rdi+OFF_GOT]=callee_got, call
+            // fn_ptr, restore [rdi+OFF_GOT]=rbx, pop r12/rbx, ret.
+            let ok = [
+                0x53, // push rbx
+                0x41,
+                0x54, // push r12
+                // Save vmctx in r12 so we can restore vmctx.got after the call:
+                0x49,
+                0x89,
+                0xfc, // mov r12, rdi
+                // Stack-overflow check dominating the call:
+                0x48,
+                0x8b,
+                0x57,
+                ke::OFF_STACK_LIMIT as u8, // mov rdx, [rdi + OFF_STACK_LIMIT]
+                0x48,
+                0x8d,
+                0x84,
+                0x24,
+                0x00,
+                0xc0,
+                0xff,
+                0xff, // lea rax, [rsp - 0x4000]
+                0x48,
+                0x39,
+                0xd0, // cmp rax, rdx
+                0x73,
+                0x02, // jae +2
+                0x0f,
+                0x0b, // ud2
+                // Load GOT into callee-saved rbx:
+                0x48,
+                0x8b,
+                0x5f,
+                ke::OFF_GOT as u8, // mov rbx, [rdi + OFF_GOT]
+                // Read header word (dbase) at [rbx + 0]:
+                0x48,
+                0x8b,
+                0x03, // mov rax, [rbx]
+                // Load call_syms[0] = (fn_ptr at +48, callee_got at +56):
+                0x48,
+                0x8b,
+                0x4b,
+                48, // mov rcx, [rbx + 48]  -> Fact::FnPtr(0)
+                0x48,
+                0x8b,
+                0x53,
+                56, // mov rdx, [rbx + 56]  -> Fact::Got
+                // Swap vmctx.got = callee_got:
+                0x48,
+                0x89,
+                0x57,
+                ke::OFF_GOT as u8, // mov [rdi + OFF_GOT], rdx
+                // CallSym indirect call (vmctx already in rdi):
+                0xff,
+                0xd1, // call rcx
+                // Restore vmctx.got = saved_got (rbx) via saved vmctx (r12):
+                0x49,
+                0x89,
+                0x5c,
+                0x24,
+                ke::OFF_GOT as u8, // mov [r12 + OFF_GOT], rbx
+                0x41,
+                0x5c, // pop r12
+                0x5b, // pop rbx
+                0xc3, // ret
+            ];
+            let f = check(&ok, &[], Entry::Guest(&pic_guest), Frame::UNKNOWN);
+            assert!(f.is_empty(), "valid PIC GOT sequence was rejected: {f:?}");
+
+            // Negative 1: forged `vmctx.got` store (`mov [rdi + OFF_GOT], rsi`, where rsi is Unknown).
+            let forged_got_write = [
+                0x48,
+                0x89,
+                0x77,
+                ke::OFF_GOT as u8, // mov [rdi + OFF_GOT], rsi
+                0xc3,
+            ];
+            let f = check(
+                &forged_got_write,
+                &[],
+                Entry::Guest(&pic_guest),
+                Frame::UNKNOWN,
+            );
+            assert!(
+                !f.is_empty(),
+                "forged non-Got write to vmctx.got was accepted!"
+            );
+
+            // Negative 2: writing into read-only `LibraryGot` (`mov [rax + 0], rsi`).
+            let got_write = [
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_GOT as u8, // mov rax, [rdi + OFF_GOT]
+                0x48,
+                0x89,
+                0x30, // mov [rax], rsi
+                0xc3,
+            ];
+            let f = check(&got_write, &[], Entry::Guest(&pic_guest), Frame::UNKNOWN);
+            assert!(!f.is_empty(), "write into LibraryGot was accepted!");
+
+            // Negative 3: OOB `LibraryGot` read (`[rax + 64]` when `total_bytes = 64`).
+            let got_oob = [
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_GOT as u8, // mov rax, [rdi + OFF_GOT]
+                0x48,
+                0x8b,
+                0x48,
+                64, // mov rcx, [rax + 64]
+                0xc3,
+            ];
+            let f = check(&got_oob, &[], Entry::Guest(&pic_guest), Frame::UNKNOWN);
+            assert!(!f.is_empty(), "OOB LibraryGot read was accepted!");
+
+            // Negative 4: unaligned `LibraryGot` read (`[rax + 4]`).
+            let got_unaligned = [
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_GOT as u8, // mov rax, [rdi + OFF_GOT]
+                0x48,
+                0x8b,
+                0x48,
+                4, // mov rcx, [rax + 4]
+                0xc3,
+            ];
+            let f = check(
+                &got_unaligned,
+                &[],
+                Entry::Guest(&pic_guest),
+                Frame::UNKNOWN,
+            );
+            assert!(!f.is_empty(), "unaligned LibraryGot read was accepted!");
+
+            // Negative 5: dereferencing `Fact::Got` in a non-PIC guest (`got: None`).
+            let got_in_non_pic = [
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_GOT as u8, // mov rax, [rdi + OFF_GOT]
+                0x48,
+                0x8b,
+                0x08, // mov rcx, [rax]
+                0xc3,
+            ];
+            let f = check(
+                &got_in_non_pic,
+                &[],
+                Entry::Guest(&non_pic_guest),
+                Frame::UNKNOWN,
+            );
+            assert!(
+                !f.is_empty(),
+                "LibraryGot dereference in non-PIC guest was accepted!"
+            );
+
+            // Negative 6: calling a header word (`[rbx + 0]`, yields Fact::Unknown, NOT FnPtr).
+            let mut call_header = ok;
+            // Replace `mov rcx, [rbx + 48]` disp byte `48` with `0`.
+            let pos = call_header
+                .windows(4)
+                .position(|w| w == [0x48, 0x8b, 0x4b, 48])
+                .unwrap();
+            call_header[pos + 3] = 0;
+            let f = check(&call_header, &[], Entry::Guest(&pic_guest), Frame::UNKNOWN);
+            assert!(!f.is_empty(), "calling a GOT header word was accepted!");
+
+            // Negative 7: calling `callee_got` (`[rbx + 56]`, yields Fact::Got, NOT FnPtr).
+            let mut call_got_ptr = ok;
+            call_got_ptr[pos + 3] = 56;
+            let f = check(&call_got_ptr, &[], Entry::Guest(&pic_guest), Frame::UNKNOWN);
+            assert!(
+                !f.is_empty(),
+                "calling a GOT callee_got pointer was accepted!"
+            );
+
+            // Negative 8: dereferencing GOT-loaded `data_base` directly as a host pointer (no D63).
+            let unconfined_dbase = [
+                0x48,
+                0x8b,
+                0x47,
+                ke::OFF_GOT as u8, // mov rax, [rdi + OFF_GOT]
+                0x48,
+                0x8b,
+                0x08, // mov rcx, [rax]   -> Fact::Unknown
+                0x48,
+                0x8b,
+                0x01, // mov rax, [rcx]   -> UNCONFINED!
+                0xc3,
+            ];
+            let f = check(
+                &unconfined_dbase,
+                &[],
+                Entry::Guest(&pic_guest),
+                Frame::UNKNOWN,
+            );
+            assert!(
+                !f.is_empty(),
+                "unconfined dereference of GOT data_base was accepted!"
             );
         }
     }

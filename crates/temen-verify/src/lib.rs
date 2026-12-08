@@ -215,12 +215,24 @@ pub fn verify_module(m: &Module) -> Result<(), VerifyError> {
     verify_module_on(m, threads_for(m))
 }
 
+/// Verify an object-dialect [`temen_ir::LinkUnit`]'s module for Stage 4 compile-once PIC shared
+/// libraries (`#3192`). Runs the exact same single linear verification pass as [`verify_module`],
+/// differing only in allowing pre-link object relocations (`data_ptrs`, `data_funcrefs`, `tls`,
+/// and `tls` `data_exports`) that the domain linker relocates per domain at link time.
+pub fn verify_link_unit_module(m: &Module) -> Result<(), VerifyError> {
+    verify_module_impl(m, threads_for(m), true)
+}
+
 /// [`verify_module`], checking function bodies on up to `threads` threads (#2596). Every check is the
 /// same, and so is the answer: the module-level checks run in order on the calling thread, and the
 /// error from the bodies is the one an in-order pass meets first ([`verify_funcs`]). A build without
 /// `temen-ir`'s `std` feature checks the bodies in order on the calling thread, whatever `threads`
 /// says.
 pub fn verify_module_on(m: &Module, threads: usize) -> Result<(), VerifyError> {
+    verify_module_impl(m, threads, false)
+}
+
+fn verify_module_impl(m: &Module, threads: usize, object_unit: bool) -> Result<(), VerifyError> {
     // A declared window must have a representable size (`1 << size_log2`, with the
     // mask `size - 1` well-defined). `size_log2 == 63` is the largest window.
     if let Some(mem) = &m.memory {
@@ -282,18 +294,20 @@ pub fn verify_module_on(m: &Module, threads: usize) -> Result<(), VerifyError> {
             }
         }
     }
-    // A runnable module carries no `data.ptr` relocations — `link` resolves them into the data
-    // image and clears the list. A survivor means the module was never linked; its placeholder
-    // bytes would be read unpatched, so it is fail-closed here (a data pointer has no execution
-    // site to trap at, unlike the `data.sym`/`data.self` instruction forms).
-    if let Some(p) = m.data_ptrs.first() {
-        return Err(VerifyError::UnlinkedDataPtr { at: p.at });
-    }
-    // Likewise a runnable module carries no `data.funcref` relocations — `link` resolves each into a
-    // baked function index and clears the list. A survivor was never linked; its placeholder bytes
-    // would be loaded and dispatched unpatched.
-    if let Some(r) = m.data_funcrefs.first() {
-        return Err(VerifyError::UnlinkedDataFuncref { at: r.at });
+    if !object_unit {
+        // A runnable module carries no `data.ptr` relocations — `link` resolves them into the data
+        // image and clears the list. A survivor means the module was never linked; its placeholder
+        // bytes would be read unpatched, so it is fail-closed here (a data pointer has no execution
+        // site to trap at, unlike the `data.sym`/`data.self` instruction forms).
+        if let Some(p) = m.data_ptrs.first() {
+            return Err(VerifyError::UnlinkedDataPtr { at: p.at });
+        }
+        // Likewise a runnable module carries no `data.funcref` relocations — `link` resolves each
+        // into a baked function index and clears the list. A survivor was never linked; its
+        // placeholder bytes would be loaded and dispatched unpatched.
+        if let Some(r) = m.data_funcrefs.first() {
+            return Err(VerifyError::UnlinkedDataFuncref { at: r.at });
+        }
     }
     // #1830 — what `link` recorded of those it baked: the slots ascend, each clear of the one
     // before, and each is four bytes the data image lays down that name a function of this module.
@@ -306,13 +320,15 @@ pub fn verify_module_on(m: &Module, threads: usize) -> Result<(), VerifyError> {
             return Err(VerifyError::DataFuncrefSlot { slot: i as u32 });
         }
     }
-    // Likewise a thread-local template (#1715): `link` places it in the window as plain data, and a
-    // runnable module carries no thread-local export.
-    if !m.tls.is_empty() {
-        return Err(VerifyError::UnlinkedTls);
-    }
-    if let Some(i) = m.data_exports.iter().position(|e| e.tls) {
-        return Err(VerifyError::UnlinkedTlsExport { export: i });
+    if !object_unit {
+        // Likewise a thread-local template (#1715): `link` places it in the window as plain data,
+        // and a runnable module carries no thread-local export.
+        if !m.tls.is_empty() {
+            return Err(VerifyError::UnlinkedTls);
+        }
+        if let Some(i) = m.data_exports.iter().position(|e| e.tls) {
+            return Err(VerifyError::UnlinkedTlsExport { export: i });
+        }
     }
     // Validate the import manifest (§7 / IMPORTS.md phase 1) in one pass, before `verify_func`
     // checks any call against it. Two properties per entry:
