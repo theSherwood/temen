@@ -193,7 +193,7 @@ impl TestHost {
         self.push_grant(
             &format!("proc_{inner}"),
             GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: inner,
             },
         )
@@ -223,7 +223,7 @@ impl TestHost {
     ) -> RunConfig {
         let mut router = CapRouter::new();
         for (inner, handler) in &self.proc_caps {
-            router.route_handle(cap_id::HOST_PROC, *inner, Arc::clone(handler));
+            router.route_handle(cap_id::GUEST_IMPL_BASE, *inner, Arc::clone(handler));
         }
         router.with_fallback(Arc::clone(&self.std_pb) as Arc<dyn CapHandler>);
 

@@ -381,11 +381,11 @@ fn wire_host_proc_handler(
         } else {
             let inner = *next_inner_handle;
             *next_inner_handle += 1;
-            router.route_handle(cap_id::HOST_PROC, inner, make_handler());
+            router.route_handle(cap_id::GUEST_IMPL_BASE, inner, make_handler());
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: inner,
                 },
             });
@@ -395,11 +395,11 @@ fn wire_host_proc_handler(
     } else {
         let inner = *next_inner_handle;
         *next_inner_handle += 1;
-        router.route_handle(cap_id::HOST_PROC, inner, make_handler());
+        router.route_handle(cap_id::GUEST_IMPL_BASE, inner, make_handler());
         cfg.initial_grants.push(InitialGrant {
             name: name.to_string(),
             kind: GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: inner,
             },
         });
@@ -666,11 +666,15 @@ fn wire_host_cap(
         } => {
             let inner = *next_inner_handle;
             *next_inner_handle += 1;
-            router.route_handle(cap_id::HOST_PROC, inner, hub.handler(cap_name.clone()));
+            router.route_handle(
+                cap_id::GUEST_IMPL_BASE,
+                inner,
+                hub.handler(cap_name.clone()),
+            );
             cfg.initial_grants.push(InitialGrant {
                 name: name.to_string(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: inner,
                 },
             });
@@ -765,7 +769,7 @@ fn build_native_setup(
         let inner = next_inner_handle;
         next_inner_handle += 1;
         router.route_handle(
-            cap_id::HOST_PROC,
+            cap_id::GUEST_IMPL_BASE,
             inner,
             Arc::new(MemHookCapHandler {
                 hook: Mutex::new((hooks.make)()),
@@ -774,7 +778,7 @@ fn build_native_setup(
         cfg.initial_grants.push(InitialGrant {
             name: String::new(),
             kind: GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: inner,
             },
         });
@@ -1325,7 +1329,7 @@ fn posix_fork_transform(m: &Module) -> Option<(Module, u32)> {
         temen_ir::Inst::CallImport(c) => fork_imports.contains(&c.import),
         temen_ir::Inst::CallSym(c) => fork_imports.contains(&c.import),
         temen_ir::Inst::CapCall(c) => {
-            c.type_id == temen_ir::cap_id::HOST_PROC && c.op == temen_posix::OP_FORK
+            temen_ir::is_non_builtin_iface(c.type_id) && c.op == temen_posix::OP_FORK
         }
         _ => false,
     };

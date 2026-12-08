@@ -145,7 +145,7 @@ block 2 (vlibc: i32, vr: i64) {
   i64.store vp16 vr
   vfd1 = i64.const 1
   veight = i64.const 8
-  vw = call.cap 13 0 (i64, i64, i64) -> (i64) vlibc (vfd1, vp16, veight)
+  vw = call.cap 268435456 0 (i64, i64, i64) -> (i64) vlibc (vfd1, vp16, veight)
   return vr
   }
 }

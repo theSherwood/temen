@@ -56,7 +56,7 @@ fn spawn_child_over_memfs(
         InitialGrant {
             name: "fs".into(),
             kind: GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: 0,
             },
         },
@@ -104,11 +104,11 @@ block 0 (vstarter: i64) {
   vplen = i64.const 7
   vflags = i64.const 26
   vzero = i64.const 0
-  vfd = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags, vzero)
+  vfd = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags, vzero)
   vbuf = i64.const 16416
   vblen = i64.const 9
-  vn = call.cap 13 2 (i64, i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen, vzero)
-  vc = call.cap 13 4 (i64, i64, i64, i64) -> (i64) vfs (vfd, vzero, vzero, vzero)
+  vn = call.cap 268435456 2 (i64, i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen, vzero)
+  vc = call.cap 268435456 4 (i64, i64, i64, i64) -> (i64) vfs (vfd, vzero, vzero, vzero)
   return vn
   }
 }
@@ -146,17 +146,17 @@ block 0 (vstarter: i64) {
   vinp = i64.const 16392
   vinl = i64.const 6
   vrd = i64.const 1
-  vfin = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vfs (vinp, vinl, vrd, vzero)
+  vfin = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vfs (vinp, vinl, vrd, vzero)
   vbuf = i64.const 16640
   vcap = i64.const 256
-  vn = call.cap 13 1 (i64, i64, i64, i64) -> (i64) vfs (vfin, vbuf, vcap, vzero)
+  vn = call.cap 268435456 1 (i64, i64, i64, i64) -> (i64) vfs (vfin, vbuf, vcap, vzero)
   voutp = i64.const 16400
   voutl = i64.const 7
   vwr = i64.const 26
-  vfout = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vfs (voutp, voutl, vwr, vzero)
-  vw = call.cap 13 2 (i64, i64, i64, i64) -> (i64) vfs (vfout, vbuf, vn, vzero)
-  vc1 = call.cap 13 4 (i64, i64, i64, i64) -> (i64) vfs (vfin, vzero, vzero, vzero)
-  vc2 = call.cap 13 4 (i64, i64, i64, i64) -> (i64) vfs (vfout, vzero, vzero, vzero)
+  vfout = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vfs (voutp, voutl, vwr, vzero)
+  vw = call.cap 268435456 2 (i64, i64, i64, i64) -> (i64) vfs (vfout, vbuf, vn, vzero)
+  vc1 = call.cap 268435456 4 (i64, i64, i64, i64) -> (i64) vfs (vfin, vzero, vzero, vzero)
+  vc2 = call.cap 268435456 4 (i64, i64, i64, i64) -> (i64) vfs (vfout, vzero, vzero, vzero)
   return vw
   }
 }

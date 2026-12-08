@@ -70,7 +70,7 @@ fn run(m: &temen_ir::Module) -> Vec<i64> {
         initial_grants: vec![InitialGrant {
             name: "hostfn".into(),
             kind: GrantKind::Host {
-                type_id: 13,
+                type_id: 268435456,
                 inner_handle: 0,
             },
         }],

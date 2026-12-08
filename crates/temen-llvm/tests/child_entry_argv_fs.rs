@@ -183,7 +183,7 @@ fn on_ramp_child_reads_argv_paths_and_copies_a_file_over_a_regranted_memfs() {
                 InitialGrant {
                     name: "fs".into(),
                     kind: GrantKind::Host {
-                        type_id: cap_id::HOST_PROC,
+                        type_id: cap_id::GUEST_IMPL_BASE,
                         inner_handle: 0,
                     },
                 },

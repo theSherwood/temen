@@ -127,7 +127,9 @@ pub enum Capability {
     Jit,
     Budget,
     Attester,
-    HostProc,
+    /// A host-provided non-builtin interface (`GrantKind::Host` / `HostVtable`, interned above
+    /// `cap_id::GUEST_IMPL_BASE`, `#3263`).
+    HostIface,
     /// A pipe end — a `Stream`-typed handle carrying a shared FIFO backing, classified separately
     /// because its index-carrying shape makes it behave unlike a plain `Stream` on both axes.
     PipeEnd,
@@ -155,7 +157,7 @@ impl Capability {
         Capability::ModuleLoader,
         Capability::Jit,
         Capability::Attester,
-        Capability::HostProc,
+        Capability::HostIface,
         Capability::Offer,
         Capability::LiveImpl,
     ];
@@ -176,14 +178,15 @@ impl Capability {
             Capability::ModuleLoader => "ModuleLoader",
             Capability::Jit => "Jit",
             Capability::Attester => "Attester",
-            Capability::HostProc => "HostProc",
+            Capability::HostIface => "HostIface",
             Capability::Offer => "Offer",
             Capability::LiveImpl => "LiveImpl",
         }
     }
 
-    /// The `temen_ir::cap_id` value, where the capability has one. `None` for the two guest-side
-    /// shapes above `GUEST_IMPL_BASE` and for `PipeEnd` (a `Stream`-typed handle, not its own id).
+    /// The `temen_ir::cap_id` value, where the capability has one. `None` for the non-builtin
+    /// shapes above `GUEST_IMPL_BASE` (`HostIface`, `Offer`, `LiveImpl`) and for `PipeEnd` (a
+    /// `Stream`-typed handle, not its own id).
     pub fn cap_id(self) -> Option<u32> {
         use temen_ir::cap_id as c;
         Some(match self {
@@ -199,8 +202,7 @@ impl Capability {
             Capability::Jit => c::JIT,
             Capability::Budget => c::BUDGET,
             Capability::Attester => c::ATTESTER,
-            Capability::HostProc => c::HOST_PROC,
-            Capability::Offer | Capability::LiveImpl => return None,
+            Capability::HostIface | Capability::Offer | Capability::LiveImpl => return None,
         })
     }
 }
@@ -525,10 +527,10 @@ pub fn capability_axes(c: Capability) -> [Cell; 7] {
         ],
         // Only a *forkable* host proc crosses (one carrying a provider fork factory); a factory-less
         // opaque closure cannot be re-minted over the shared provider state.
-        Capability::HostProc => [
+        Capability::HostIface => [
             Cell {
                 status: Status::Conditional,
-                note: "only a forkable host proc (one carrying a fork factory) crosses; a factory-less one cannot",
+                note: "only a forkable host interface (one carrying a fork factory) crosses; a factory-less one cannot",
             },
             Cell {
                 status: Status::Conditional,
@@ -536,7 +538,7 @@ pub fn capability_axes(c: Capability) -> [Cell; 7] {
                        provider's `CapState` isn't `Uncaptured` (#1699): the closure cannot be \
                        serialized, but the name is a reconstruction rule the thaw's registrar acts \
                        on, and the provider says what state crosses with it. Otherwise \
-                       NonDurableKind::HostProc",
+                       NonDurable",
             },
             F,
             U,

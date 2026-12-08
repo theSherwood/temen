@@ -29,8 +29,8 @@ block 0 (v0: i32) {
 }
 func (i32) -> (i64) {
 block 0 (v0: i32) {
-  v1 = call.cap 13 0 () -> (i64) v0 ()
-  v2 = call.cap 13 0 () -> (i64) v0 ()
+  v1 = call.cap 268435456 0 () -> (i64) v0 ()
+  v2 = call.cap 268435456 0 () -> (i64) v0 ()
   v3 = i64.add v1 v2
   return v3
   }

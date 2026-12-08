@@ -610,9 +610,9 @@ const TWO_CALLS: &str = r#"memory 16
 func (i32) -> (i64) {
 block 0 (vh: i32) {
   vfive = i64.const 5
-  vr0 = call.cap 13 1 (i64) -> (i64) vh (vfive)
+  vr0 = call.cap 268435456 1 (i64) -> (i64) vh (vfive)
   vseven = i64.const 7
-  vr1 = call.cap 13 1 (i64) -> (i64) vh (vseven)
+  vr1 = call.cap 268435456 1 (i64) -> (i64) vh (vseven)
   vk = i64.const 1000
   vm = i64.mul vr0 vk
   vsum = i64.add vm vr1
@@ -665,8 +665,8 @@ const STOP_SELF: &str = r#"memory 16
 func (i32, i32) -> (i64) {
 block 0 (vstop: i32, vcont: i32) {
   vz = i64.const 0
-  vs = call.cap 13 0 (i64) -> (i64) vstop (vz)
-  vc = call.cap 13 0 (i64) -> (i64) vcont (vz)
+  vs = call.cap 268435456 0 (i64) -> (i64) vstop (vz)
+  vc = call.cap 268435456 0 (i64) -> (i64) vcont (vz)
   vk = i64.const 1000
   vr = i64.add vk vc
   return vr

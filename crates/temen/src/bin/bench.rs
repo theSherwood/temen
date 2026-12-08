@@ -985,7 +985,7 @@ fn ir_once(kernel: &str, engine: &str, n: i32) {
                     initial_grants: vec![temen::runtime::powerbox::InitialGrant {
                         name: "inc".into(),
                         kind: temen::runtime::powerbox::GrantKind::Host {
-                            type_id: 13,
+                            type_id: 268435456,
                             inner_handle: 0,
                         },
                     }],
@@ -1063,7 +1063,7 @@ block 0 (v0: i32, v1: i32) {
 }
 block 1 (v3: i32, v4: i32, v5: i32) {
   v6 = i64.extend_i32_u v4
-  v7 = call.cap 13 0 (i64) -> (i64) v5 (v6)
+  v7 = call.cap 268435456 0 (i64) -> (i64) v5 (v6)
   v8 = i32.wrap_i64 v7
   v9 = i32.const 1
   v10 = i32.sub v3 v9

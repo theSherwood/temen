@@ -109,7 +109,7 @@ fn doom_frame_hashes_match_native() {
         cursors: Mutex::new(Vec::new()),
     });
     let mut router = CapRouter::new();
-    router.route_type(cap_id::HOST_PROC, wad_fs);
+    router.route_type(cap_id::GUEST_IMPL_BASE, wad_fs);
     router.with_fallback(std_pb.clone());
 
     let eng = compile_bytecode(&m).expect("compile bytecode");
@@ -148,7 +148,7 @@ fn doom_frame_hashes_match_native() {
             InitialGrant {
                 name: "fs".into(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: 0,
                 },
             },

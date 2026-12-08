@@ -291,7 +291,7 @@ fn the_uncheckable_rows_are_exactly_the_ones_that_need_a_live_peer_or_a_host_clo
         .collect();
     assert_eq!(
         uncovered,
-        vec!["PipeEnd", "Post", "HostProc", "Offer", "LiveImpl"],
+        vec!["PipeEnd", "Post", "HostIface", "Offer", "LiveImpl"],
         "the set of rows this test cannot mint changed."
     );
 }

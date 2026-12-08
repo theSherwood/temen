@@ -23,7 +23,7 @@ use temen_runtime::{
 use temen_wasm_jit::{compile_module_reactor, outline_cap_calls};
 
 // The entry (`f0`) is otherwise-emittable integer compute, but makes one inline `call.cap` to a
-// host-fn capability (`cap_id::HOST_PROC` = type_id 13, op 0) whose handle arrives as the arg: it computes
+// host-fn capability (`cap_id::GUEST_IMPL_BASE` = type_id 13, op 0) whose handle arrives as the arg: it computes
 // `host_proc(10, 20) + 5`. The host-fn adds its two args, so the result is `10 + 20 + 5 = 35`.
 const SRC: &str = r#"
 memory 16
@@ -31,7 +31,7 @@ func (i32) -> (i64) {
 block 0 (v0: i32) {
   v1 = i64.const 10
   v2 = i64.const 20
-  vr = call.cap 13 0 (i64, i64) -> (i64) v0(v1, v2)
+  vr = call.cap 268435456 0 (i64, i64) -> (i64) v0(v1, v2)
   v3 = i64.const 5
   vsum = i64.add vr v3
   return vsum
@@ -71,7 +71,7 @@ fn run(m: &temen_ir::Module) -> Vec<i64> {
         initial_grants: vec![InitialGrant {
             name: "add".into(),
             kind: GrantKind::Host {
-                type_id: 13,
+                type_id: 268435456,
                 inner_handle: 0,
             },
         }],

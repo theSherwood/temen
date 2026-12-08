@@ -47,8 +47,11 @@ pub const MAX_GRANT_NAME: usize = 256;
 /// so calling it traps `CapFault`.
 pub use temen_ir::GRANT_EMPTY;
 
-/// Base ID for structurally interned guest interface types (D59: `0x1000_0000`).
-const IFACE_ID_BASE: u32 = cap_id::GUEST_IMPL_BASE;
+/// Base ID for structurally interned interface types (D59, `#3263`). `cap_id::GUEST_IMPL_BASE`
+/// (`0x1000_0000`) itself is reserved as the generic dynamic-dispatch id for `__vm_host_call` and
+/// un-vtabled host capabilities; interned interfaces (both host `HostVtable` and guest offers)
+/// receive canonical IDs starting at `GUEST_IMPL_BASE + 1`.
+const IFACE_ID_BASE: u32 = cap_id::GUEST_IMPL_BASE + 1;
 
 /// High-bit namespace reserved for `temen-runtime`-owned waitables (`ChildExit`, `ServeInbox`,
 /// `ServeReply`, `FutexEq`, `BlockingJob`, `Pipe`) so they cannot collide with embedder
@@ -2331,16 +2334,29 @@ fn materialize_grant_kind(
             type_id,
             inner_handle,
             vtable,
-        } => Ok(CapEntry {
-            type_id: *type_id,
-            label,
-            kind: CapKind::Host {
-                type_id: *type_id,
-                inner_handle: *inner_handle,
-                vtable: Some(Arc::clone(vtable)),
-            },
-            trust,
-        }),
+        } => {
+            let entry_type_id = if temen_ir::is_non_builtin_iface(*type_id) {
+                let ops: Vec<(String, FuncType)> = vtable
+                    .0
+                    .iter()
+                    .cloned()
+                    .zip(vtable.1.iter().cloned())
+                    .collect();
+                runtime.intern_iface(&ops)
+            } else {
+                *type_id
+            };
+            Ok(CapEntry {
+                type_id: entry_type_id,
+                label,
+                kind: CapKind::Host {
+                    type_id: *type_id,
+                    inner_handle: *inner_handle,
+                    vtable: Some(Arc::clone(vtable)),
+                },
+                trust,
+            })
+        }
         GrantKind::PureOffer { engine, export_idx } => {
             let imp = engine
                 .impl_exports()
@@ -2691,9 +2707,9 @@ pub(crate) fn dispatch_cap_call(
         match pb.caps.name(handle) {
             Named::Live(slot) => match pb.caps.get(slot) {
                 Some(entry) => {
-                    let live_offer_generic = matches!(entry.kind, CapKind::LiveOffer(_))
-                        && type_id == cap_id::GUEST_IMPL_BASE;
-                    if entry.type_id == type_id || live_offer_generic {
+                    let non_builtin_generic = type_id == cap_id::GUEST_IMPL_BASE
+                        && temen_ir::is_non_builtin_iface(entry.type_id);
+                    if entry.type_id == type_id || non_builtin_generic {
                         CapLookup::Live(entry.kind.clone())
                     } else {
                         CapLookup::TypeMismatch
@@ -5436,14 +5452,12 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
             if child_world.child_join_exit().is_some() {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
-            if matches!(
-                cap_entry.kind,
-                CapKind::Jit { .. }
-                    | CapKind::Host {
-                        type_id: cap_id::HOST_PROC,
-                        ..
-                    }
-            ) {
+            if matches!(cap_entry.kind, CapKind::Jit { .. })
+                || matches!(
+                    cap_entry.kind,
+                    CapKind::Host { type_id, .. } if temen_ir::is_non_builtin_iface(type_id)
+                )
+            {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
             cap_entry.label = None;
@@ -6610,10 +6624,7 @@ fn resolve_exec_entry_args(
                 .find_map(|(h, e)| {
                     matches!(
                         e.kind,
-                        CapKind::Host {
-                            type_id: cap_id::HOST_PROC,
-                            ..
-                        }
+                        CapKind::Host { type_id, .. } if temen_ir::is_non_builtin_iface(type_id)
                     )
                     .then_some(h)
                 })

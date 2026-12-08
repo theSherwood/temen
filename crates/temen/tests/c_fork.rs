@@ -103,7 +103,7 @@ impl ForkHost {
         let h = self.push_grant(
             "vm_fs",
             GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: 0,
             },
         );
@@ -123,7 +123,7 @@ impl ForkHost {
         let caps: Arc<dyn CapHandler> = match &self.memfs {
             Some(fs) => {
                 let mut router = CapRouter::new();
-                router.route_type(cap_id::HOST_PROC, Arc::clone(fs));
+                router.route_type(cap_id::GUEST_IMPL_BASE, Arc::clone(fs));
                 router.with_fallback(self.pb.clone());
                 Arc::new(router)
             }

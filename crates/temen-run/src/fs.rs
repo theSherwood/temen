@@ -1054,7 +1054,7 @@ mod tests {
             DomainId(0),
             ContextId(0),
             h,
-            cap_id::HOST_PROC,
+            cap_id::GUEST_IMPL_BASE,
             op,
             args,
             Some(&mem),
@@ -1073,11 +1073,11 @@ mod tests {
         (at as i64, s.len() as i64)
     }
 
-    /// `temen-llvm` pins the `HostProc` interface id numerically (it produces `temen-ir` and cannot depend
-    /// on the interpreter crate); this locks the pin to the real constant.
+    /// `temen-llvm` lowers `__vm_host_call` to `cap_id::GUEST_IMPL_BASE` (`0x1000_0000`); this
+    /// locks the constant to its canonical value (`#3263`).
     #[test]
-    fn host_proc_type_id_matches() {
-        assert_eq!(cap_id::HOST_PROC, 13);
+    fn guest_iface_type_id_matches() {
+        assert_eq!(cap_id::GUEST_IMPL_BASE, 0x1000_0000);
     }
 
     /// `temen-llvm` pins `SharedRegion`'s interface id numerically (`SHARED_REGION_TYPE_ID`, for the

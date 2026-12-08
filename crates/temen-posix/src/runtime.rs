@@ -250,7 +250,7 @@ fn wrap_with_fallback(
     match fallback {
         Some(fb) => {
             let mut router = temen_runtime::CapRouter::new();
-            router.route_handle(cap_id::HOST_PROC, 0, handler);
+            router.route_handle(cap_id::GUEST_IMPL_BASE, 0, handler);
             router.with_fallback(fb);
             Arc::new(router)
         }
@@ -413,7 +413,7 @@ impl CapHandler for PosixCapHandler {
         args: &[i64],
         mem: Option<&dyn KernelGuestMem>,
     ) -> CapResult {
-        if type_id != cap_id::HOST_PROC {
+        if !temen_ir::is_non_builtin_iface(type_id) {
             return CapResult::Kernel(CapOutcome::Trap(KernelTrap::CapFault));
         }
 
@@ -944,7 +944,7 @@ impl Posix {
         cfg.initial_grants.push(InitialGrant {
             name: "posix".to_string(),
             kind: GrantKind::HostVtable {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: 0,
                 vtable,
             },

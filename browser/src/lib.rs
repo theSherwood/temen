@@ -2753,7 +2753,7 @@ fn onramp_probe_grants(m: &temen_ir::Module) -> Vec<temen_runtime::InitialGrant>
         temen_runtime::InitialGrant {
             name: "vm_fs".to_string(),
             kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::HOST_PROC,
+                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle: ONRAMP_CAP_VM_FS,
             },
         },
@@ -2965,14 +2965,14 @@ impl OnrampCaps {
                 _ => continue,
             };
             router.route_handle(
-                temen_ir::cap_id::HOST_PROC,
+                temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle,
                 std::sync::Arc::clone(&handler),
             );
             grants.push(temen_runtime::InitialGrant {
                 name: name.to_string(),
                 kind: temen_runtime::GrantKind::Host {
-                    type_id: temen_ir::cap_id::HOST_PROC,
+                    type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                     inner_handle,
                 },
             });
@@ -3331,14 +3331,14 @@ fn grant_onramp_caps_runtime(
     let vm_fs = if m.imports.iter().any(|im| im.name == "vm_fs") {
         let memfs = temen_fs::MemFsHandle::new(false);
         router.route_handle(
-            temen_ir::cap_id::HOST_PROC,
+            temen_ir::cap_id::GUEST_IMPL_BASE,
             ONRAMP_CAP_VM_FS,
             temen_fs::vm_fs_cap_handler(&memfs),
         );
         grants.push(temen_runtime::InitialGrant {
             name: "vm_fs".to_string(),
             kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::HOST_PROC,
+                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle: ONRAMP_CAP_VM_FS,
             },
         });
@@ -3399,14 +3399,14 @@ fn grant_onramp_caps_runtime(
         for (i, name) in names.iter().enumerate() {
             let inner_handle = ONRAMP_CAP_DECLARED_BASE + i as i32;
             router.route_handle(
-                temen_ir::cap_id::HOST_PROC,
+                temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle,
                 hub.handler(name.clone()),
             );
             grants.push(temen_runtime::InitialGrant {
                 name: name.clone(),
                 kind: temen_runtime::GrantKind::Host {
-                    type_id: temen_ir::cap_id::HOST_PROC,
+                    type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                     inner_handle,
                 },
             });
@@ -4201,7 +4201,7 @@ fn pg_runtime_setup(
     router
         .with_fallback(std::sync::Arc::clone(&pb) as std::sync::Arc<dyn temen_runtime::CapHandler>);
     router.route_handle(
-        temen_ir::cap_id::HOST_PROC,
+        temen_ir::cap_id::GUEST_IMPL_BASE,
         ONRAMP_CAP_FS,
         fs_handle.cap_handler(),
     );
@@ -4237,7 +4237,7 @@ fn pg_runtime_setup(
         temen_runtime::InitialGrant {
             name: "fs".to_string(),
             kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::HOST_PROC,
+                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle: ONRAMP_CAP_FS,
             },
         },
@@ -4253,14 +4253,14 @@ fn pg_runtime_setup(
     }
     if m.imports.iter().any(|im| im.name == "vm_fs") {
         router.route_handle(
-            temen_ir::cap_id::HOST_PROC,
+            temen_ir::cap_id::GUEST_IMPL_BASE,
             ONRAMP_CAP_VM_FS,
             temen_fs::vm_fs_cap_handler(&fs_handle),
         );
         initial_grants.push(temen_runtime::InitialGrant {
             name: "vm_fs".to_string(),
             kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::HOST_PROC,
+                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle: ONRAMP_CAP_VM_FS,
             },
         });
@@ -8836,7 +8836,7 @@ pub extern "C" fn temen_mem_profile(
     // Slot 0 of a fresh `temen-runtime` Powerbox deterministically receives handle `pack(0, 1)`.
     let handle = temen_ir::handles::pack(0, 1);
     let spec = temen_opt::instrument::MemHookSpec {
-        type_id: temen_ir::cap_id::HOST_PROC,
+        type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
         handle,
     };
     let (im, _stats) = temen_opt::instrument::instrument_mem_hooks(&m, spec);
@@ -8914,7 +8914,7 @@ pub extern "C" fn temen_mem_profile(
         initial_grants: vec![temen_runtime::InitialGrant {
             name: "mem_hook".to_string(),
             kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::HOST_PROC,
+                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle: 0,
             },
         }],
@@ -9216,7 +9216,7 @@ pub fn reflect_exec(m: &temen_ir::Module, arg: i64) -> (i32, i64) {
     router.route_type(temen_ir::cap_id::STREAM, std::sync::Arc::clone(&pb_arc));
     router.route_type(temen_ir::cap_id::EXIT, pb_arc);
     router.route_type(
-        temen_ir::cap_id::HOST_PROC,
+        temen_ir::cap_id::GUEST_IMPL_BASE,
         std::sync::Arc::new(NoopHostProc),
     );
     let mut cfg = temen_runtime::RunConfig {
@@ -9239,7 +9239,7 @@ pub fn reflect_exec(m: &temen_ir::Module, arg: i64) -> (i32, i64) {
             temen_runtime::InitialGrant {
                 name: "host_proc".to_string(),
                 kind: temen_runtime::GrantKind::Host {
-                    type_id: temen_ir::cap_id::HOST_PROC,
+                    type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                     inner_handle: 0,
                 },
             },
@@ -10634,7 +10634,20 @@ fn emit_regions(
         && (m.data.iter().any(|d| d.readonly)
             || temen_wasm_jit::module_uses_addr_space_page_ops(&m));
     let spill = false;
-    let host = temen_wasm_jit::BounceHost { spill, parks };
+    let uses_instantiator = m.funcs.iter().any(|f| {
+        f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i,
+                temen_ir::Inst::CapCall(c) if c.type_id == temen_ir::cap_id::INSTANTIATOR
+            )
+        })
+    });
+    let sync_only_ifaces = m.impl_exports.is_empty() && !uses_instantiator;
+    let host = temen_wasm_jit::BounceHost {
+        spill,
+        parks,
+        sync_only_ifaces,
+    };
     let page_log2 = temen_mem::host_page_size().trailing_zeros() as u8;
     let emitted_res = if paged {
         temen_wasm_jit::compile_module_tierup_b2_paged(

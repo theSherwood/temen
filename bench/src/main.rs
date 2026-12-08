@@ -1415,7 +1415,7 @@ fn temen_call_dispatch(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -
         initial_grants: vec![temen_runtime::InitialGrant {
             name: "inc".into(),
             kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::HOST_PROC,
+                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle: 0,
             },
         }],
@@ -1638,7 +1638,7 @@ block 1 (v4: i32, v5: i64, v6: i64, v7: i64) {
   br_if v8 3(v6) 2(v4, v5, v6, v7)
 }
 block 2 (v9: i32, v10: i64, v11: i64, v12: i64) {
-  v13 = call.cap 13 0 (i64) -> (i64) v9(v12)
+  v13 = call.cap 268435456 0 (i64) -> (i64) v9(v12)
   v14 = i64.add v11 v13
   v15 = i64.const 1
   v16 = i64.add v12 v15

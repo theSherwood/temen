@@ -1407,7 +1407,7 @@ impl HostCap {
     /// A per-op native POSIX [`HostCap`] backed by a shared [`temen_posix::Posix`] personality.
     pub fn posix_op(posix: &temen_posix::Posix, op: u32) -> HostCap {
         Self::from_runtime(
-            cap_id::HOST_PROC,
+            cap_id::GUEST_IMPL_BASE,
             op,
             runtime_bridge::RuntimeGrant::PosixOp {
                 posix: posix.clone(),
@@ -1529,7 +1529,7 @@ impl HostCap {
         let make = Arc::new(make);
         let rt_make = Arc::clone(&make);
         HostCap {
-            type_id: cap_id::HOST_PROC,
+            type_id: cap_id::GUEST_IMPL_BASE,
             op,
             unbound: false,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::CapHandler {
@@ -1563,7 +1563,7 @@ impl HostCap {
         op: u32,
     ) -> HostCap {
         Self::from_runtime(
-            cap_id::HOST_PROC,
+            cap_id::GUEST_IMPL_BASE,
             op,
             runtime_bridge::RuntimeGrant::DeclaredCap {
                 hub,
@@ -2069,8 +2069,8 @@ pub fn instantiate_with_imports(module: Module, imports: Imports) -> Result<Inst
 fn generic_dispatch_iface(type_id: u32) -> bool {
     matches!(
         type_id,
-        cap_id::STREAM | cap_id::EXIT | cap_id::CLOCK | cap_id::ADDRESS_SPACE | cap_id::HOST_PROC
-    )
+        cap_id::STREAM | cap_id::EXIT | cap_id::CLOCK | cap_id::ADDRESS_SPACE
+    ) || temen_ir::is_non_builtin_iface(type_id)
 }
 
 impl Instance {
@@ -2115,7 +2115,7 @@ impl Instance {
         // the value the instrumented code must bake in as its `call.cap` handle constant.
         let handle = temen_ir::handles::pack(0, 1);
         let spec = temen_opt::instrument::MemHookSpec {
-            type_id: cap_id::HOST_PROC,
+            type_id: cap_id::GUEST_IMPL_BASE,
             handle,
         };
         let (m, stats) = temen_opt::instrument::instrument_mem_hooks(&self.module, spec);

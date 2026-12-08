@@ -4441,19 +4441,16 @@ fn callee_name(c: &crate::ll::ast::Call) -> Option<String> {
 // vestigial dummy handle operand, and the slot binding is the dispatch. This keeps the translator
 // pure mechanism — it never interprets host semantics, just defers the bind (§2a).
 
-/// The `HostProc` interface id (`temen_interp::cap_id::HOST_PROC`) — the **embedder-registered** capability
-/// (§7 "host-defined capabilities"), reached from C via `__vm_host_call`. Pinned here numerically
-/// (temen-llvm produces `temen-ir` and does not depend on the interpreter crate); `temen-run`'s
-/// `host_proc_type_id_matches` test locks the two together.
-const HOST_PROC_TYPE_ID: u32 = 13;
-/// The `SharedRegion` interface id (`temen_interp::cap_id::SHARED_REGION`) — the §13 window-aliasing
-/// capability, reached from C via `__vm_region_call` (the zero-copy file-mmap bridge, §4b). Pinned
-/// numerically like [`HOST_PROC_TYPE_ID`]; `temen-run`'s `shared_region_type_id_matches` test locks them.
+/// The generic non-builtin interface id (`temen_ir::cap_id::GUEST_IMPL_BASE`) — reached from C via
+/// `__vm_host_call` so calls dispatch transparently to both host-provided (`Host`/`HostVtable`) and
+/// parent-provided (`PureOffer`/`AnimatedOffer`/`LiveOffer`) non-builtin interfaces (`#3263`).
+const GUEST_IFACE_TYPE_ID: u32 = temen_ir::cap_id::GUEST_IMPL_BASE;
+/// The `SharedRegion` interface id (`temen_ir::cap_id::SHARED_REGION`) — the §13 window-aliasing
+/// capability, reached from C via `__vm_region_call` (the zero-copy file-mmap bridge, §4b).
 const SHARED_REGION_TYPE_ID: u32 = 4;
-/// The `Instantiator` interface id (`temen_interp::cap_id::INSTANTIATOR`) — the §14 VM-in-VM spawner,
-/// reached from a guest via `__vm_instantiate_rec` (op 17, the spawn record) and `__vm_join`
-/// (op 1). Pinned numerically like [`HOST_PROC_TYPE_ID`]; `temen-run`'s
-/// `instantiator_type_id_matches` test locks the two together.
+/// The `Instantiator` interface id (`temen_ir::cap_id::INSTANTIATOR`) — the §14 VM-in-VM spawner,
+/// reached from a guest via `__vm_instantiate_rec` (op 0, the spawn record) and `__vm_join`
+/// (op 1).
 const INSTANTIATOR_TYPE_ID: u32 = 6;
 /// The `ModuleLoader` interface id (`temen_interp::cap_id::MODULE_LOADER`) — the §14 authority to
 /// promote guest bytes to a spawnable `Module`, reached from a guest via `__vm_module_from_bytes`
@@ -13742,7 +13739,7 @@ fn lower_vm_builtin(
             };
             let sig = ctx.intern_sig(sig); // #922
             let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: HOST_PROC_TYPE_ID,
+                type_id: GUEST_IFACE_TYPE_ID,
                 op: op_const,
                 sig,
                 handle,

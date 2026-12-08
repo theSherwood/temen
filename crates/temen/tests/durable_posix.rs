@@ -34,20 +34,20 @@ func () -> (i64) {
 block 0 () {
   vl = i32.const POSIX_H
   v16 = i64.const 16
-  vp1 = call.cap 13 2 (i64) -> (i64) vl (v16)
+  vp1 = call.cap 268435456 2 (i64) -> (i64) vl (v16)
   vpath = i64.const 66000
   vplen = i64.const 2
   vflags = i64.const 65
-  vfd = call.cap 13 5 (i64, i64, i64) -> (i64) vl (vpath, vplen, vflags)
+  vfd = call.cap 268435456 5 (i64, i64, i64) -> (i64) vl (vpath, vplen, vflags)
   vdir = i64.const 66010
-  vc = call.cap 13 10 (i64, i64) -> (i64) vl (vdir, vplen)
+  vc = call.cap 268435456 10 (i64, i64) -> (i64) vl (vdir, vplen)
   vz = i64.const 0
   br 1(vl, vfd, vp1, vz)
 }
 block 1 (vl1: i32, vfd1: i64, vp11: i64, vi: i64) {
   vx = i64.const 66020
   vone = i64.const 1
-  vw = call.cap 13 0 (i64, i64, i64) -> (i64) vl1 (vfd1, vx, vone)
+  vw = call.cap 268435456 0 (i64, i64, i64) -> (i64) vl1 (vfd1, vx, vone)
   vi2 = i64.add vi vone
   vten = i64.const FREEZE_AT
   vflip = i64.eq vi2 vten
@@ -66,15 +66,15 @@ block 3 (vl4: i32, vfd4: i64, vp14: i64, vi4: i64) {
 }
 block 4 (vl2: i32, vfd2: i64, vp12: i64) {
   v16b = i64.const 16
-  vp2 = call.cap 13 2 (i64) -> (i64) vl2 (v16b)
-  vcl = call.cap 13 6 (i64) -> (i64) vl2 (vfd2)
+  vp2 = call.cap 268435456 2 (i64) -> (i64) vl2 (v16b)
+  vcl = call.cap 268435456 6 (i64) -> (i64) vl2 (vfd2)
   vpath2 = i64.const 66000
   vplen2 = i64.const 2
   vro = i64.const 0
-  vfd3 = call.cap 13 5 (i64, i64, i64) -> (i64) vl2 (vpath2, vplen2, vro)
+  vfd3 = call.cap 268435456 5 (i64, i64, i64) -> (i64) vl2 (vpath2, vplen2, vro)
   vbuf = i64.const 67000
   vcap = i64.const 100
-  vn = call.cap 13 1 (i64, i64, i64) -> (i64) vl2 (vfd3, vbuf, vcap)
+  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vl2 (vfd3, vbuf, vcap)
   vk = i64.const 1000
   vnk = i64.mul vn vk
   vgap = i64.sub vp2 vp12

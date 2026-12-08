@@ -32,11 +32,11 @@ block 0 (vstarter: i64) {
   vplen = i64.const 7
   vflags = i64.const 26
   vzero = i64.const 0
-  vfd = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags, vzero)
+  vfd = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags, vzero)
   vbuf = i64.const 16416
   vblen = i64.const 12
-  vn = call.cap 13 2 (i64, i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen, vzero)
-  vc = call.cap 13 4 (i64, i64, i64, i64) -> (i64) vfs (vfd, vzero, vzero, vzero)
+  vn = call.cap 268435456 2 (i64, i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen, vzero)
+  vc = call.cap 268435456 4 (i64, i64, i64, i64) -> (i64) vfs (vfd, vzero, vzero, vzero)
   vsp = i64.const 16392
   vsl = i64.const 6
   vs = self.resolve vsp vsl
@@ -67,7 +67,7 @@ fn run_multicap(cranelift: bool, mode: RunMode, label: &str) {
     let fs = MemFsHandle::new(false);
     let std_pb = StdPowerbox::new(Vec::new());
     let mut router = CapRouter::new();
-    router.route_type(cap_id::HOST_PROC, fs.cap_handler());
+    router.route_type(cap_id::GUEST_IMPL_BASE, fs.cap_handler());
     router.with_fallback(std_pb.clone());
 
     let grants = vec![
@@ -112,7 +112,7 @@ fn run_multicap(cranelift: bool, mode: RunMode, label: &str) {
         InitialGrant {
             name: "fs".into(),
             kind: GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: 0,
             },
         },

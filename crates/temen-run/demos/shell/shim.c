@@ -9,13 +9,13 @@ static int __capof(int want) {
   while (i < n) {
     int t = 0;
     int h = __vm_cap_at(i, &t);
-    if (t == want) return h;
+    if (want == 0x10000000 ? t >= 0x10000000 : t == want) return h;
     i = i + 1;
   }
   return -1;
 }
 static int __h_px = -1;
-static int __px(void) { if (__h_px < 0) __h_px = __capof(13); return __h_px; }   /* HOST_FN = 13 */
+static int __px(void) { if (__h_px < 0) __h_px = __capof(0x10000000); return __h_px; }
 static int __h_inst = -1;
 static int __inst(void) { if (__h_inst < 0) __h_inst = __capof(6); return __h_inst; } /* Instantiator = 6 */
 static int __h_budget = -1;

@@ -540,7 +540,7 @@ const PRESENT_CHILD: &str = "  vpx = i64.const 16448
   vrgba = i32.const 1144201745
   i32.store vpx vrgba
   vwh = i64.const 1
-  vr = call.cap 13 0 (i64, i64, i64) -> (i64) vh2 (vpx, vwh, vwh)
+  vr = call.cap 268435456 0 (i64, i64, i64) -> (i64) vh2 (vpx, vwh, vwh)
   vd = i64.const 68
   vres = i64.add vr vd
   return vres";
@@ -548,7 +548,7 @@ const PRESENT_CHILD: &str = "  vpx = i64.const 16448
 /// The `keyboard` / `mouse` child: polls one event and answers its low 16 bits (`-1`, empty, reads as
 /// `0xffff`), so the byte it answers is the one the page pushed.
 const POLL_CHILD: &str = "  vm = i64.const 65535
-  ve = call.cap 13 0 (i64) -> (i64) vh2 (vm)
+  ve = call.cap 268435456 0 (i64) -> (i64) vh2 (vm)
   vk = i64.and ve vm
   return vk";
 
@@ -560,10 +560,10 @@ fn read_child() -> String {
   i64.store vnp vname2
   vnl = i64.const 8
   vfl = i64.const 0
-  vfd = call.cap 13 0 (i64, i64, i64) -> (i64) vh2 (vnp, vnl, vfl)
+  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vh2 (vnp, vnl, vfl)
   vbuf = i64.const 16464
   vone = i64.const 1
-  vn = call.cap 13 1 (i64, i64, i64) -> (i64) vh2 (vfd, vbuf, vone)
+  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh2 (vfd, vbuf, vone)
   vb = i64.load vbuf
   return vb",
         packed("data.bin")

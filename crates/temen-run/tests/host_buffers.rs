@@ -162,7 +162,7 @@ block 0 () {
   vap = i64.const 16392
   val = i64.const 3
   vz = i64.const 0
-  vr = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)
+  vr = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)
   return vr
   }
 }

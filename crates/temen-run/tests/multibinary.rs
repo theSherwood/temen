@@ -83,15 +83,15 @@ block 0 () {
   vp1l = i64.const 2
   vsp = i64.const 16400
   vsl = i64.const 1
-  vjob1 = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh (vp1, vp1l, vsp, vsl)
+  vjob1 = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vp1, vp1l, vsp, vsl)
   vbuf1 = i64.const 16416
   vcap = i64.const 16
-  vn1 = call.cap 13 1 (i64, i64, i64) -> (i64) vh (vjob1, vbuf1, vcap)
+  vn1 = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh (vjob1, vbuf1, vcap)
   vp2 = i64.const 16396
   vp2l = i64.const 2
-  vjob2 = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh (vp2, vp2l, vbuf1, vn1)
+  vjob2 = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vp2, vp2l, vbuf1, vn1)
   vbuf2 = i64.const 16448
-  vn2 = call.cap 13 1 (i64, i64, i64) -> (i64) vh (vjob2, vbuf2, vcap)
+  vn2 = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh (vjob2, vbuf2, vcap)
   vw = call.import 0 (vbuf2, vn2)
   vcode = i32.wrap_i64 vn2
   call.import 1 (vcode)
@@ -230,11 +230,11 @@ block 0 () {
   vln0 = i64.const 2
   vsp0 = i64.const 16408
   vsl0 = i64.const 1
-  vj0 = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh0 (va0, vln0, vsp0, vsl0)
+  vj0 = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh0 (va0, vln0, vsp0, vsl0)
   vb0 = i64.const 16448
   vc0 = i64.const 32
-  vn0 = call.cap 13 1 (i64, i64, i64) -> (i64) vh0 (vj0, vb0, vc0)
-  vs0 = call.cap 13 3 (i64) -> (i64) vh0 (vj0)
+  vn0 = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh0 (vj0, vb0, vc0)
+  vs0 = call.cap 268435456 3 (i64) -> (i64) vh0 (vj0)
   vs0w = i32.wrap_i64 vs0
   br_if vs0w 5(vs0) 1(vn0)
 }
@@ -245,11 +245,11 @@ block 1 (q1: i64) {
   va1 = i64.const 16396
   vln1 = i64.const 2
   vsp1 = i64.const 16448
-  vj1 = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh1 (va1, vln1, vsp1, q1)
+  vj1 = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh1 (va1, vln1, vsp1, q1)
   vb1 = i64.const 16512
   vc1 = i64.const 32
-  vn1 = call.cap 13 1 (i64, i64, i64) -> (i64) vh1 (vj1, vb1, vc1)
-  vs1 = call.cap 13 3 (i64) -> (i64) vh1 (vj1)
+  vn1 = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh1 (vj1, vb1, vc1)
+  vs1 = call.cap 268435456 3 (i64) -> (i64) vh1 (vj1)
   vs1w = i32.wrap_i64 vs1
   br_if vs1w 5(vs1) 2(vn1)
 }
@@ -260,11 +260,11 @@ block 2 (q2: i64) {
   va2 = i64.const 16400
   vln2 = i64.const 2
   vsp2 = i64.const 16512
-  vj2 = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh2 (va2, vln2, vsp2, q2)
+  vj2 = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh2 (va2, vln2, vsp2, q2)
   vb2 = i64.const 16576
   vc2 = i64.const 32
-  vn2 = call.cap 13 1 (i64, i64, i64) -> (i64) vh2 (vj2, vb2, vc2)
-  vs2 = call.cap 13 3 (i64) -> (i64) vh2 (vj2)
+  vn2 = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh2 (vj2, vb2, vc2)
+  vs2 = call.cap 268435456 3 (i64) -> (i64) vh2 (vj2)
   vs2w = i32.wrap_i64 vs2
   br_if vs2w 5(vs2) 3(vn2)
 }
@@ -275,11 +275,11 @@ block 3 (q3: i64) {
   va3 = i64.const 16404
   vln3 = i64.const 2
   vsp3 = i64.const 16576
-  vj3 = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh3 (va3, vln3, vsp3, q3)
+  vj3 = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh3 (va3, vln3, vsp3, q3)
   vb3 = i64.const 16640
   vc3 = i64.const 32
-  vn3 = call.cap 13 1 (i64, i64, i64) -> (i64) vh3 (vj3, vb3, vc3)
-  vs3 = call.cap 13 3 (i64) -> (i64) vh3 (vj3)
+  vn3 = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh3 (vj3, vb3, vc3)
+  vs3 = call.cap 268435456 3 (i64) -> (i64) vh3 (vj3)
   vs3w = i32.wrap_i64 vs3
   br_if vs3w 5(vs3) 4(vn3)
 }
@@ -416,8 +416,8 @@ block 0 () {
   vname = i64.const 16392
   vnamelen = i64.const 7
   vzero = i64.const 0
-  vjob = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh (vname, vnamelen, vzero, vzero)
-  vstatus = call.cap 13 3 (i64) -> (i64) vh (vjob)
+  vjob = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vname, vnamelen, vzero, vzero)
+  vstatus = call.cap 268435456 3 (i64) -> (i64) vh (vjob)
   vcode = i32.wrap_i64 vstatus
   call.import 0 (vcode)
   unreachable
@@ -488,11 +488,11 @@ block 0 () {
   vpath = i64.const 16388
   vplen = i64.const 3
   vflags = i64.const 18
-  vfd = call.cap 13 0 (i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags)
+  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags)
   vbuf = i64.const 16392
   vblen = i64.const 2
-  vn = call.cap 13 2 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen)
-  vcl = call.cap 13 4 (i64) -> (i64) vfs (vfd)
+  vn = call.cap 268435456 2 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen)
+  vcl = call.cap 268435456 4 (i64) -> (i64) vfs (vfd)
   vz = i64.const 0
   return vz
   }
@@ -514,12 +514,12 @@ block 0 () {
   vpath = i64.const 16388
   vplen = i64.const 3
   vflags = i64.const 1
-  vfd = call.cap 13 0 (i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags)
+  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags)
   vbuf = i64.const 16448
   vcap = i64.const 32
-  vn = call.cap 13 1 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vcap)
+  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vfs (vfd, vbuf, vcap)
   vw = call.import 0 (vbuf, vn)
-  vcl = call.cap 13 4 (i64) -> (i64) vfs (vfd)
+  vcl = call.cap 268435456 4 (i64) -> (i64) vfs (vfd)
   return vn
   }
 }
@@ -542,16 +542,16 @@ block 0 () {
   vgen = i64.const 16392
   vgenl = i64.const 3
   vzero = i64.const 0
-  vjg = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh (vgen, vgenl, vzero, vzero)
-  vsg = call.cap 13 3 (i64) -> (i64) vh (vjg)
+  vjg = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vgen, vgenl, vzero, vzero)
+  vsg = call.cap 268435456 3 (i64) -> (i64) vh (vjg)
   vuse = i64.const 16396
   vusel = i64.const 3
-  vju = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh (vuse, vusel, vzero, vzero)
+  vju = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vuse, vusel, vzero, vzero)
   vbuf = i64.const 16448
   vcap = i64.const 32
-  vnu = call.cap 13 1 (i64, i64, i64) -> (i64) vh (vju, vbuf, vcap)
+  vnu = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh (vju, vbuf, vcap)
   vw = call.import 0 (vbuf, vnu)
-  vsu = call.cap 13 3 (i64) -> (i64) vh (vju)
+  vsu = call.cap 268435456 3 (i64) -> (i64) vh (vju)
   vcode = i32.wrap_i64 vsu
   call.import 1 (vcode)
   unreachable
@@ -626,8 +626,8 @@ block 0 () {
   vname = i64.const 16392
   vnamel = i64.const 5
   vzero = i64.const 0
-  vj = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh (vname, vnamel, vzero, vzero)
-  vs = call.cap 13 3 (i64) -> (i64) vh (vj)
+  vj = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vname, vnamel, vzero, vzero)
+  vs = call.cap 268435456 3 (i64) -> (i64) vh (vj)
   vcode = i32.wrap_i64 vs
   call.import 0 (vcode)
   unreachable

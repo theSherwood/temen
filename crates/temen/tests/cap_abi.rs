@@ -55,7 +55,7 @@ fn random_capability_calls_never_crash_the_host() {
         temen_ir::cap_id::BUDGET,
         temen_ir::cap_id::CLOCK,
         temen_ir::cap_id::MODULE_LOADER,
-        temen_ir::cap_id::HOST_PROC,
+        temen_ir::cap_id::GUEST_IMPL_BASE,
         temen_ir::cap_id::JIT,
         temen_ir::CAP_SELF_TYPE_ID,
     ] {
@@ -138,7 +138,7 @@ fn on_both(src: &str) -> [temen_kernel::ContextExit; 2] {
             initial_grants: vec![InitialGrant {
                 name: "posix".into(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: 0,
                 },
             }],
@@ -157,10 +157,10 @@ fn on_both(src: &str) -> [temen_kernel::ContextExit; 2] {
 fn a_process_waiting_on_itself_is_echild() {
     let [coop, par] = on_both(
         "memory 16\nfunc (i32) -> (i64, i64) {\nblock 0 (vp: i32) {\n\
-           vpid = call.cap 13 44 () -> (i64) vp ()\n  vz = i64.const 0\n\
-           vw = call.cap 13 28 (i64, i64, i64) -> (i64) vp (vpid, vz, vz)\n\
+           vpid = call.cap 268435456 44 () -> (i64) vp ()\n  vz = i64.const 0\n\
+           vw = call.cap 268435456 28 (i64, i64, i64) -> (i64) vp (vpid, vz, vz)\n\
            vhi = i64.const 4294967296\n  vfar = i64.add vpid vhi\n\
-           vk = call.cap 13 31 (i64, i64) -> (i64) vp (vfar, vz)\n  return vw vk\n  }\n}\n",
+           vk = call.cap 268435456 31 (i64, i64) -> (i64) vp (vfar, vz)\n  return vw vk\n  }\n}\n",
     );
     let want =
         temen_kernel::ContextExit::Returned(vec![temen_ir::errno::ECHILD, temen_ir::errno::ESRCH]);

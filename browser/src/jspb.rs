@@ -86,14 +86,14 @@ pub(crate) fn grant_js_caps_runtime(
     for (slot, name) in names.iter().enumerate() {
         let inner_handle = JS_CAP_HANDLE_BASE + slot as i32;
         router.route_handle(
-            temen_ir::cap_id::HOST_PROC,
+            temen_ir::cap_id::GUEST_IMPL_BASE,
             inner_handle,
             Arc::clone(&handler),
         );
         grants.push(temen_runtime::InitialGrant {
             name: name.clone(),
             kind: temen_runtime::GrantKind::Host {
-                type_id: temen_ir::cap_id::HOST_PROC,
+                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle,
             },
         });

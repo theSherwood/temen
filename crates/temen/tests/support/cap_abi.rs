@@ -84,26 +84,26 @@ const H_EXEC: i32 = 103;
 
 /// The powerbox, in the order the entry function takes its handles, with each one's type.
 const CAPS: [u32; 15] = [
-    cap_id::STREAM,        // 0 stdout
-    cap_id::STREAM,        // 1 stderr
-    cap_id::STREAM,        // 2 stdin
-    cap_id::INSTANTIATOR,  // 3
-    cap_id::ADDRESS_SPACE, // 4
-    cap_id::BUDGET,        // 5
-    cap_id::CODE,          // 6 the program's child image
-    cap_id::MODULE_LOADER, // 7
-    cap_id::CLOCK,         // 8
-    cap_id::SHARED_REGION, // 9
-    cap_id::HOST_PROC,     // 10 memfs
-    cap_id::HOST_PROC,     // 11 vm_fs
-    cap_id::HOST_PROC,     // 12 the POSIX personality
-    cap_id::HOST_PROC,     // 13 a scripted exec
-    cap_id::JIT,           // 14
+    cap_id::STREAM,          // 0 stdout
+    cap_id::STREAM,          // 1 stderr
+    cap_id::STREAM,          // 2 stdin
+    cap_id::INSTANTIATOR,    // 3
+    cap_id::ADDRESS_SPACE,   // 4
+    cap_id::BUDGET,          // 5
+    cap_id::CODE,            // 6 the program's child image
+    cap_id::MODULE_LOADER,   // 7
+    cap_id::CLOCK,           // 8
+    cap_id::SHARED_REGION,   // 9
+    cap_id::GUEST_IMPL_BASE, // 10 memfs
+    cap_id::GUEST_IMPL_BASE, // 11 vm_fs
+    cap_id::GUEST_IMPL_BASE, // 12 the POSIX personality
+    cap_id::GUEST_IMPL_BASE, // 13 a scripted exec
+    cap_id::JIT,             // 14
 ];
 
 /// Types a call may name other than its handle's own: every built-in one, the self/attest
 /// namespaces, and the dynamic forms.
-const TYPES: [u32; 19] = [
+const TYPES: [u32; 18] = [
     cap_id::STREAM,
     cap_id::EXIT,
     cap_id::CLOCK,
@@ -117,7 +117,6 @@ const TYPES: [u32; 19] = [
     cap_id::BUDGET,
     cap_id::FREEZE_AUTHORITY,
     cap_id::ATTESTER,
-    cap_id::HOST_PROC,
     cap_id::GUEST_IMPL_BASE,
     temen_ir::CAP_SELF_TYPE_ID,
     temen_ir::CAP_ATTEST_TYPE_ID,
@@ -442,14 +441,18 @@ fn powerbox_config(m: &temen_ir::Module, mode: RunMode) -> (RunConfig, Vec<i64>)
 
     let mut router = CapRouter::new();
     router.with_fallback(Arc::clone(&std_pb) as Arc<dyn CapHandler>);
-    router.route_handle(cap_id::HOST_PROC, H_MEMFS, memfs.cap_handler());
+    router.route_handle(cap_id::GUEST_IMPL_BASE, H_MEMFS, memfs.cap_handler());
     router.route_handle(
-        cap_id::HOST_PROC,
+        cap_id::GUEST_IMPL_BASE,
         H_VMFS,
         temen_run::fs::vm_fs_cap_handler(&vmfs_backing),
     );
-    router.route_handle(cap_id::HOST_PROC, H_POSIX, posix.runtime_cap_handler());
-    router.route_handle(cap_id::HOST_PROC, H_EXEC, exec_handler);
+    router.route_handle(
+        cap_id::GUEST_IMPL_BASE,
+        H_POSIX,
+        posix.runtime_cap_handler(),
+    );
+    router.route_handle(cap_id::GUEST_IMPL_BASE, H_EXEC, exec_handler);
 
     let child_mod = temen_ir::child_image_at(m, 1).expect("function 1 is a child entry");
     let child_eng = compile_bytecode(&child_mod).expect("compile child image");
@@ -520,28 +523,28 @@ fn powerbox_config(m: &temen_ir::Module, mode: RunMode) -> (RunConfig, Vec<i64>)
         InitialGrant {
             name: "memfs".into(),
             kind: GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: H_MEMFS,
             },
         },
         InitialGrant {
             name: "vmfs".into(),
             kind: GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: H_VMFS,
             },
         },
         InitialGrant {
             name: "posix".into(),
             kind: GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: H_POSIX,
             },
         },
         InitialGrant {
             name: "exec".into(),
             kind: GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: H_EXEC,
             },
         },

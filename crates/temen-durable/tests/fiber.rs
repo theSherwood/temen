@@ -884,7 +884,7 @@ const SRC_CONSUMED_PARK: &str = "memory 18 shadow 16448 65536\n\
     \x20 v3 = cont.new v1 v2\n\
     \x20 v5 = i64.const 0\n\
     \x20 v6, v7 = cont.resume v3 v5\n\
-    \x20 v8 = call.cap 13 0 () -> (i64) v0 ()\n\
+    \x20 v8 = call.cap 268435456 0 () -> (i64) v0 ()\n\
     \x20 v9 = i64.const 10\n\
     \x20 v10, v11 = cont.resume v3 v9\n\
     \x20 return v7 v11\n\
