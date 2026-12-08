@@ -23,10 +23,13 @@ fn parse(src: &str) -> Module {
     m
 }
 
+/// Stage constant strings/blobs into guest memory without marking their host page `PROT_READ`:
+/// several tests place strings at `28672` (`0x7000`) while writing scratch buffers at
+/// `16384..24576`, which share the same 16 KiB host page `[16384, 32768)` on macOS ARM64.
 fn push_bytes(m: &mut Module, offset: u64, bytes: &[u8]) {
     m.data.push(Data {
         offset,
-        readonly: true,
+        readonly: false,
         bytes: bytes.to_vec(),
     });
 }
