@@ -124,9 +124,7 @@ fn grants(module: &str, threads: bool, cranelift: bool) -> (Vec<InitialGrant>, [
     let unit_mod = parse_module(&unit(module)).expect("parse unit");
     verify_module(&unit_mod).expect("verify unit");
     let blob = temen_encode::encode_module(&unit_mod);
-    let jit_cfg = JitGrantConfig::new(4)
-        .with_hosts_threads(threads)
-        .with_strict_invoke_barrier(true);
+    let jit_cfg = JitGrantConfig::new(4).with_hosts_threads(threads);
     let list = vec![
         InitialGrant {
             name: "jit".into(),
@@ -232,10 +230,11 @@ fn an_installed_units_minus_one_names_no_module() {
     on_every_engine(INSTALL, MINUS_ONE, Outcome::CapFault);
 }
 
-/// #1578 — the same unit, invoked, reaches no `Instantiator` at all: a `CapFault` at the spawn.
+/// Decision 31 (#3155) — an invoked unit runs in the caller's own frames, so it reaches
+/// `Instantiator` identically to an installed unit and spawns + joins the granted module.
 #[test]
-fn an_invoked_unit_has_no_instantiator() {
-    on_every_engine(INVOKE, NAMES_KID, Outcome::CapFault);
+fn an_invoked_unit_spawns_a_granted_module() {
+    on_every_engine(INVOKE, NAMES_KID, Outcome::Returned(42));
 }
 
 /// #2993 — the same, the `Jit` hosting threads: the run's thread domain is made after the compile's

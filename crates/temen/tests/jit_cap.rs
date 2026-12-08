@@ -51,21 +51,15 @@ fn rt_capture_mem(out: &RunOutput, len: usize) -> Vec<u8> {
 }
 
 fn jit_cfg_plain(table_log2: u8) -> JitGrantConfig {
-    JitGrantConfig::new(table_log2)
-        .with_hosts_threads(false)
-        .with_strict_invoke_barrier(true)
+    JitGrantConfig::new(table_log2).with_hosts_threads(false)
 }
 
 fn jit_cfg_fibers(table_log2: u8) -> JitGrantConfig {
-    JitGrantConfig::new(table_log2)
-        .with_hosts_threads(false)
-        .with_strict_invoke_barrier(true)
+    JitGrantConfig::new(table_log2).with_hosts_threads(false)
 }
 
 fn jit_cfg_threads(table_log2: u8) -> JitGrantConfig {
-    JitGrantConfig::new(table_log2)
-        .with_hosts_threads(true)
-        .with_strict_invoke_barrier(true)
+    JitGrantConfig::new(table_log2).with_hosts_threads(true)
 }
 
 /// Run `guest_src`'s func 0 on both backends with the `Jit` cap granted (handle = arg 0) and
@@ -254,25 +248,22 @@ fn installed_unit_futex_wait_native_agrees() {
     );
 }
 
-/// **Invoke of a threaded unit stays a seam-free leaf — native tier** (CONSOLIDATION.md §11): even
-/// under a thread-hosting grant, `Jit.invoke` of a unit that uses `thread.*`/futex **refuses**
-/// (CapFault) on both backends — the interpreter's `run_invoke` CapFaults any scheduler event, and
-/// the native tier matches by refusing at the invoke dispatch before it trampolines (`install` +
-/// dispatch is the supported path, exercised by `installed_unit_spawns_its_own_func_native_agrees`).
-/// The native twin of `bytecode_parallel_jit.rs::invoked_spawning_unit_stays_capfault`.
+/// **Invoke of a threaded unit runs in the caller's own frames** (Decision 31 `#3155`): under a
+/// thread-hosting grant (`hosts_threads = true`), `Jit.invoke` of a unit that uses `thread.spawn`
+/// / `thread.join` spawns its own `f1`, joins it, and returns `7` on both Bytecode and Cranelift
+/// (byte-identical memory).
 #[test]
-fn invoked_threaded_unit_capfaults_native_agrees() {
-    // The unit's `f0() -> i32` spawns its own `f1`, so it uses threads.
+fn invoked_threaded_unit_runs_native_agrees() {
+    // The unit's `f0() -> i32` spawns its own `f1` (→ 7), joins it, and returns 7.
     let unit = "memory 16\nfunc () -> (i32) {\nblock 0 () {\n  vsp = i64.const 0\n  varg = i64.const 0\n  vt = thread.spawn 1 vsp varg\n  vr_st, vr = thread.join vt\n  vr32 = i32.wrap_i64 vr\n  return vr32\n  }\n}\nfunc (i64, i64) -> (i64) {\nblock 0 (vsp: i64, varg: i64) {\n  v7 = i64.const 7\n  return v7\n  }\n}\n";
     let b = blob(unit);
-    // (jit) -> i32:  return invoke(compile(blob))  — invoke of a threaded unit is a CapFault.
+    // (jit) -> i32:  return invoke(compile(blob))
     let guest_src = "memory 16\nfunc (i32) -> (i32) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 9 1 (i64) -> (i32) v0 (v3)\n  return v4\n  }\n}\n";
     let guest = with_len(guest_src, b.len());
-    // Reserve a table so the grant permits install room (the invoke is refused regardless).
     let (out, _) = diff_run_threads(&guest, &b, &[], 4);
     assert!(
-        matches!(out, JitOutcome::Trapped(TrapKind::CapFault)),
-        "invoke of a threaded unit must CapFault on the native tier, got {out:?}"
+        matches!(out, JitOutcome::Returned(ref s) if s == &[7]),
+        "Decision 31: invoke of a threaded unit under hosts_threads=true must return 7, got {out:?}"
     );
 }
 
@@ -1476,10 +1467,11 @@ block 0 (vh: i32) {{
     });
 }
 
-// #3158 — a yield of a fiber across a `Jit.invoke`. On the JIT the invoked unit runs under a guarded
-// call nested in its caller's frames; a yield that switched the caller's fiber out would leave that
-// call's recovery scope live on the parked stack, where a later guarded fault on the thread jumps.
-// Both Bytecode and Cranelift enforce the invoke barrier when `strict_invoke_barrier = true`.
+// Decision 31 (#3155, retiring #3158's legacy `strict_invoke_barrier`): `Jit.invoke` runs directly
+// in the caller's own frames with no nested recovery scope, so a unit's top-level `suspend`
+// suspends the enclosing fiber cleanly on both Bytecode and Cranelift. The `invoke_barrier_` name
+// prefix is retained so CI's `asan-held` lane exercises all of these under ASan with freed-memory
+// fill.
 
 /// A unit whose top level suspends 5, with no fiber of its own running, and answers what the resume
 /// handed it plus 1000.
@@ -1492,25 +1484,41 @@ fn invoking_fiber(tail: &str, len: usize) -> String {
     with_len(&format!("memory 16\nfunc (i32) -> (i64) {{\nblock 0 (vj: i32) {{\n  vf = i32.const 1\n  vsp = i64.const 40960\n  vk = cont.new vf vsp\n  vj64 = i64.extend_i32_u vj\n  vs1, vv1 = cont.resume vk vj64\n{tail}  }}\n}}\nfunc (i64, i64) -> (i64) {{\nblock 0 (vsp: i64, varg: i64) {{\n  vj = i32.wrap_i64 varg\n  vb = i64.const 20480\n  vl = i64.const BLOBLEN\n  vu = call.cap 9 0 (i64, i64) -> (i64) vj (vb, vl)\n  vh = call.cap 9 1 (i64) -> (i64) vj (vu)\n  vc = i64.const 100\n  vr = i64.add vh vc\n  return vr\n  }}\n}}\n"), len)
 }
 
-/// #3158 — the unit's `suspend` faults on both engines, whatever the root's code after it.
+/// Decision 31 (#3155) — a unit's top-level `suspend` suspends the enclosing fiber F on both
+/// engines: returning immediately drops F cleanly while parked inside `Jit.invoke`, faulting in the
+/// root recovers cleanly while F is parked, and resuming F completes the invoked unit and returns
+/// `(9 + 1000) + 100 = 1109`.
 #[test]
-fn invoke_barrier_a_units_top_level_suspend_faults_whatever_follows() {
+fn invoke_barrier_a_units_top_level_suspend_suspends_enclosing_fiber() {
     let b = blob(SUSPENDS_AT_ITS_TOP);
-    for tail in [
-        "  return vv1\n",
-        "  vnull = i64.const 8\n  vq = i64.load vnull\n  vr = i64.add vq vv1\n  return vr\n",
-        "  vnine = i64.const 9\n  vs2, vv2 = cont.resume vk vnine\n  return vv2\n",
+    for (tail, want) in [
+        ("  return vv1\n", JitOutcome::Returned(vec![5])),
+        (
+            "  vnull = i64.const 8\n  vq = i64.load vnull\n  vr = i64.add vq vv1\n  return vr\n",
+            JitOutcome::Trapped(TrapKind::MemoryFault),
+        ),
+        (
+            "  vnine = i64.const 9\n  vs2, vv2 = cont.resume vk vnine\n  return vv2\n",
+            JitOutcome::Returned(vec![1109]),
+        ),
     ] {
         let (out, _) = diff_run_fibers(&invoking_fiber(tail, b.len()), &b, &[]);
-        assert!(
-            matches!(out, JitOutcome::Trapped(TrapKind::FiberFault)),
-            "{tail:?}: {out:?}"
-        );
+        assert_eq!(out, want, "{tail:?}: got {out:?}");
     }
 }
 
-/// #3158 — a fiber the invoked unit starts itself suspends and resumes inside the invoke, under a
-/// caller that is itself a fiber: its yields are above the barrier.
+/// Decision 31 (#3155, ASan coverage) — a guarded fault *after* an invoked unit suspends and is
+/// resumed recovers cleanly on both engines with zero stale recovery scope.
+#[test]
+fn invoke_barrier_a_fault_after_units_suspend_and_resume_is_recovered_cleanly() {
+    let b = blob("memory 16\nfunc () -> (i64) {\nblock 0 () {\n  v5 = i64.const 5\n  vx = suspend v5\n  vnull = i64.const 8\n  vq = i64.load vnull\n  vr = i64.add vx vq\n  return vr\n  }\n}\n");
+    let tail = "  vnine = i64.const 9\n  vs2, vv2 = cont.resume vk vnine\n  return vv2\n";
+    let (out, _) = diff_run_fibers(&invoking_fiber(tail, b.len()), &b, &[]);
+    assert_eq!(out, JitOutcome::Trapped(TrapKind::MemoryFault));
+}
+
+/// #3158 / #3155 — a fiber the invoked unit starts itself suspends and resumes inside the invoke,
+/// under a caller that is itself a fiber.
 #[test]
 fn invoke_barrier_a_units_own_fiber_inside_an_invoke_from_a_fiber_runs() {
     let b = blob("memory 16\nfunc () -> (i64) {\nblock 0 () {\n  vf = i32.const 2\n  vsp = i64.const 32768\n  vk = cont.new vf vsp\n  v3 = i64.const 10\n  vs1, vv1 = cont.resume vk v3\n  v6 = i64.const 7\n  vs2, vv2 = cont.resume vk v6\n  return vv2\n  }\n}\n");
@@ -1525,13 +1533,15 @@ fn invoke_barrier_a_units_own_fiber_inside_an_invoke_from_a_fiber_runs() {
     );
 }
 
-/// #3158 — nested invokes. F invokes an outer unit, which makes a fiber G over the parent's function
-/// 2 and resumes it; G compiles and invokes an inner unit whose top level suspends.
+/// Decision 31 (#3155) — nested invokes. F invokes an outer unit, which makes a fiber G over the
+/// parent's function 2 and resumes it; G compiles and invokes an inner unit whose top level
+/// suspends 5 (suspending G back to outer), then outer resumes G with 9 and returns `1009 + 100`.
 #[test]
-fn invoke_barrier_holds_for_nested_invokes() {
+fn invoke_barrier_nested_invokes_suspend_inner_fiber_cleanly() {
     let inner = blob(SUSPENDS_AT_ITS_TOP);
-    // The outer unit, `(jit) -> i64`: G over parent slot 2, resumed with the jit handle.
-    let outer = blob("memory 16\nfunc (i64) -> (i64) {\nblock 0 (vj: i64) {\n  vf = i32.const 2\n  vsp = i64.const 32768\n  vk = cont.new vf vsp\n  vs, vv = cont.resume vk vj\n  return vv\n  }\n}\n");
+    // The outer unit, `(jit) -> i64`: G over parent slot 2, resumed with the jit handle (gets 5),
+    // then resumed again with 9 (gets 1009), returning 5 * 10000 + 1009 = 51009.
+    let outer = blob("memory 16\nfunc (i64) -> (i64) {\nblock 0 (vj: i64) {\n  vf = i32.const 2\n  vsp = i64.const 32768\n  vk = cont.new vf vsp\n  vs1, vv1 = cont.resume vk vj\n  vnine = i64.const 9\n  vs2, vv2 = cont.resume vk vnine\n  vk10k = i64.const 10000\n  vp = i64.mul vv1 vk10k\n  vr = i64.add vp vv2\n  return vr\n  }\n}\n");
     const INNER_AT: usize = 24576;
     // F (function 1) invokes the outer unit with the jit handle; G (function 2) compiles the inner
     // blob and invokes it.
@@ -1544,18 +1554,11 @@ fn invoke_barrier_holds_for_nested_invokes() {
     blobs.resize(INNER_AT - BLOB_OFF, 0);
     blobs.extend_from_slice(&inner);
     let (out, _) = diff_run_fibers(&guest, &blobs, &[]);
-    assert!(
-        matches!(out, JitOutcome::Trapped(TrapKind::FiberFault)),
-        "{out:?}"
-    );
+    assert_eq!(out, JitOutcome::Returned(vec![51009]));
 }
 
-/// #3158 — the fault path: a guarded fault inside a fiber the invoked unit started, inside the
-/// invoke, under a caller fiber. The invoke's guard catches it, drops the fibers resumed inside it
-/// and their yielders back to its entry depth (`abandon_after_fault`), and restores the yield floor
-/// as it returns; the trap is the domain's (`MemoryFault`), on both engines, and nothing runs on a
-/// stack the recovery left. A trap in invoked code is terminal for the domain (DESIGN.md §22), so
-/// the caller does not go on: what this pins is that the recovery is clean, not a later suspend.
+/// #3158 / #3155 — the fault path: a guarded fault inside a fiber the invoked unit started, inside
+/// the invoke, under a caller fiber is recovered cleanly as `MemoryFault` on both engines.
 #[test]
 fn invoke_barrier_a_fault_in_a_units_own_fiber_is_recovered_cleanly() {
     // The unit makes a fiber over its parent's function 2, which loads from the NULL guard.

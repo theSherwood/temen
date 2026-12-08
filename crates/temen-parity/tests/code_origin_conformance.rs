@@ -143,8 +143,8 @@ fn on_pump(m: &Module, setup: &dyn Fn() -> (ProbeBox, Vec<i64>)) -> Verdict {
     verdict(once(Way::OneShot(Executor::Pump), &g, false, None))
 }
 
-/// Grant the `Jit` (with strict invoke barrier per §22 #1578) and pre-compiled `JitCode` unit on
-/// **both** sides so the two grant tables match slot for slot.
+/// Grant the `Jit` and pre-compiled `JitCode` unit on **both** sides so the two grant tables match
+/// slot for slot.
 fn install_unit(
     pb: &mut ProbeBox,
     iface: u32,
@@ -155,7 +155,7 @@ fn install_unit(
 ) -> (i32, i32) {
     let unit = unit_module_with(iface, op, argc, res, real);
     let blob = temen_encode::encode_module(&unit);
-    let jit = pb.grant_jit(JitGrantConfig::new(4).with_strict_invoke_barrier(true));
+    let jit = pb.grant_jit(JitGrantConfig::new(4));
     let code = pb.grant_jit_code("jit", blob);
     (jit, code)
 }
@@ -241,17 +241,10 @@ fn col(a: Axis) -> usize {
     Axis::ALL.iter().position(|x| *x == a).expect("axis listed")
 }
 
-/// The §22 invoke contract (#1578): inside a `Jit.invoke` the `Instantiator` is unavailable, so its
-/// ops `CapFault` there whatever the base module answers. The one invoke-route difference that is a
-/// recorded decline rather than a gap.
-fn invoke_contract(row: &Row, unit: &Verdict) -> bool {
-    row.iface == temen_ir::cap_id::INSTANTIATOR && *unit == Verdict::CapFault
-}
-
 /// **The pin.** For every drivable capability, the manifest's `code origin` cell must match what a
 /// unit actually gets out of that capability's ops, compared with the base module, on both routes:
-/// `Full` when both agree everywhere, `Declines` when the only difference is the invoke contract,
-/// `NotYet` for anything else.
+/// `Full` when both agree everywhere, `NotYet` for anything else (Decision 31 `#3155`: `Jit.invoke`
+/// runs in the caller's own frames with no invoke barrier).
 #[test]
 fn the_code_origin_column_matches_what_a_unit_and_the_base_module_actually_get() {
     let k = col(Axis::CodeOrigin);
@@ -264,25 +257,20 @@ fn the_code_origin_column_matches_what_a_unit_and_the_base_module_actually_get()
             row.ops.to_vec()
         };
         let mut found: Vec<(String, Verdict, Verdict)> = Vec::new();
-        let mut declined = false;
         for op in &ops {
             found.extend(
                 divergences(&row, *op, Route::Install)
                     .into_iter()
                     .map(|(s, b, u)| (format!("install: {s}"), b, u)),
             );
-            for (s, b, u) in divergences(&row, *op, Route::Invoke) {
-                if invoke_contract(&row, &u) {
-                    declined = true;
-                } else {
-                    found.push((format!("invoke: {s}"), b, u));
-                }
-            }
+            found.extend(
+                divergences(&row, *op, Route::Invoke)
+                    .into_iter()
+                    .map(|(s, b, u)| (format!("invoke: {s}"), b, u)),
+            );
         }
         let observed = if !found.is_empty() {
             Status::NotYet
-        } else if declined {
-            Status::Declines
         } else {
             Status::Full
         };
@@ -308,14 +296,11 @@ fn the_code_origin_column_matches_what_a_unit_and_the_base_module_actually_get()
 }
 
 /// The `Instantiator` row's two routes, pinned as specific facts so a change names itself instead of
-/// just moving a cell (#1578, #1726).
+/// just moving a cell (#1578, #1726, Decision 31 #3155).
 ///
-/// From the base module, on the same host with the same handle, `instantiate_rec` (17, refused for
-/// want of a `Budget`) and `child_offer` (14) each answer `-EINVAL` probeably, and `join` (1)
-/// gives the forgery trap for its forged child handle. An **installed** unit gets exactly
-/// those answers — it runs in the caller's frames. An **invoked** unit gets a `CapFault` for every
-/// one: the §22 seam-free leaf has no `Instantiator` (the cross-engine differential for a real spawn
-/// is `crates/temen/tests/unit_instantiator.rs`).
+/// Under Decision 31 (`#3155`), both an **installed** unit and an **invoked** unit run in the
+/// caller's own frames and get the exact same answers as the base module (the cross-engine
+/// differential for a real spawn is `crates/temen/tests/unit_instantiator.rs`).
 #[test]
 fn the_instantiator_row_by_route() {
     let row = rows()
@@ -357,8 +342,8 @@ fn the_instantiator_row_by_route() {
         );
         assert_eq!(
             from_unit(Route::Invoke, row.iface, mint, op, argc, "i32", &args),
-            Verdict::CapFault,
-            "op {op} from an invoked §22 unit — no Instantiator inside a seam-free leaf"
+            base_says,
+            "op {op} from an invoked §22 unit — Decision 31 runs in the caller's own frames"
         );
     }
 }

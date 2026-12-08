@@ -125,7 +125,7 @@ impl KernelBridge for ReentryBridge {
         Ok(BridgeCapOutcome::InvokeUnit {
             tramp: unit.entry_trampoline_addr(),
             args_offset: 0,
-            invoke_barrier: false,
+            got: temen_jit::kernel_engine::KernelGotHandle::NULL,
         })
     }
 }
@@ -174,6 +174,7 @@ impl Setup {
             &mut tls,
             0,
             Some(&self.table),
+            temen_jit::kernel_engine::KernelGotHandle::NULL,
             Arc::clone(&self.bridge) as Arc<dyn KernelBridge>,
         );
         let mut snap = vec![0u8; 1 << 16];

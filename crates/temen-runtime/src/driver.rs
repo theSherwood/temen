@@ -1574,10 +1574,12 @@ impl DomainWorld {
         };
         if let Some(ref mut s) = linked {
             if let Some(tbl) = s.bytecode_fn_table.take() {
+                jit_state.base_unit_count = tbl.linked_count().max(1) as u32;
                 jit_state.bytecode_fn_table = Some(tbl);
             }
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             if let Some(tbl) = s.kernel_fn_table.take() {
+                jit_state.base_unit_count = tbl.linked_count().max(1) as u32;
                 jit_state.kernel_fn_table = Some(tbl);
             }
         }
@@ -1593,8 +1595,8 @@ impl DomainWorld {
             runtime.budgets.refund_mem(budget, initial_mem_bytes);
             return Err(t);
         }
-        if jit_state.table_log2 > 0 {
-            jit_state.init_fn_table(&engine, jit_state.table_log2);
+        if jit_state.table_log2 > 0 || !jit_state.tables.is_empty() {
+            jit_state.ensure_fn_table(&engine);
         }
 
         let (override_imports, override_types) = match linked {
@@ -6318,11 +6320,6 @@ fn step_carrier_once(
             }
 
             Step::FiberSuspend { val } => {
-                if task.exec.in_invoke_barrier() {
-                    let exit = ContextExit::Trapped(Trap::FiberFault);
-                    world.ctl.end(exit.clone());
-                    return CarrierPause::Finished(exit);
-                }
                 let Some(active) = task.fiber_stack.pop() else {
                     // Suspending from Root or Thread traps FiberFault.
                     let exit = ContextExit::Trapped(Trap::FiberFault);
@@ -6791,17 +6788,6 @@ fn step_carrier_once(
                         }
                     }
                 }
-                if type_id == temen_ir::cap_id::INSTANTIATOR
-                    && (task.exec.in_invoke_barrier()
-                        || task
-                            .fiber_stack
-                            .iter()
-                            .any(|f| f.resumer_exec.in_invoke_barrier()))
-                {
-                    let exit = ContextExit::Trapped(Trap::CapFault);
-                    world.ctl.end(exit.clone());
-                    return CarrierPause::Finished(exit);
-                }
                 let cap_res = if let Some(res) = serve_empty_park {
                     res
                 } else {
@@ -6828,10 +6814,7 @@ fn step_carrier_once(
                         &mut task.tls,
                         parallel,
                     ) {
-                        DispatchOutcome::InvokeJitUnit {
-                            unit,
-                            invoke_barrier,
-                        } => {
+                        DispatchOutcome::InvokeJitUnit { unit } => {
                             let invoke_args = &args[1..nargs as usize];
                             if allow_coop_yields {
                                 if let Some(ref wasm) = unit.wasm {
@@ -6871,7 +6854,6 @@ fn step_carrier_once(
                                 unit.unit_id,
                                 invoke_args,
                                 cfg.max_call_depth,
-                                invoke_barrier,
                             ) {
                                 let exit = ContextExit::Trapped(t);
                                 world.ctl.end(exit.clone());
@@ -9203,9 +9185,6 @@ pub(crate) fn resume_inline_bytecode(
                 nargs,
                 nresults,
             } => {
-                if type_id == temen_ir::cap_id::INSTANTIATOR && exec.in_invoke_barrier() {
-                    return InlineOutcome::Trapped(Trap::CapFault);
-                }
                 let cap_res = match dispatch_cap_call(
                     target_world,
                     carrier_id,
@@ -9220,10 +9199,7 @@ pub(crate) fn resume_inline_bytecode(
                     tls,
                     parallel,
                 ) {
-                    DispatchOutcome::InvokeJitUnit {
-                        unit,
-                        invoke_barrier,
-                    } => {
+                    DispatchOutcome::InvokeJitUnit { unit } => {
                         let Some(unit_code) = unit.code.as_bytecode().cloned() else {
                             return InlineOutcome::Trapped(Trap::CapFault);
                         };
@@ -9232,7 +9208,6 @@ pub(crate) fn resume_inline_bytecode(
                             unit.unit_id,
                             &args[1..nargs as usize],
                             cfg.max_call_depth,
-                            invoke_barrier,
                         ) {
                             return InlineOutcome::Trapped(t);
                         }

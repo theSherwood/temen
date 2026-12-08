@@ -106,6 +106,32 @@ pub enum LinkedCallTarget {
     CapThunk { call_sym_idx: usize },
 }
 
+/// Opaque, `Send + Sync`, `#![forbid(unsafe_code)]`-friendly handle to an immutable pinned
+/// `LibraryGot` owned by a domain's [`KernelFnTable`] (`#3192`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelGotHandle(*const c_void);
+
+impl KernelGotHandle {
+    /// Null GOT handle for non-PIC modules/units.
+    pub const NULL: Self = Self(core::ptr::null());
+
+    #[inline]
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+}
+
+impl Default for KernelGotHandle {
+    fn default() -> Self {
+        Self::NULL
+    }
+}
+
+// SAFETY: non-null `KernelGotHandle`s are only constructed from immutable `Box<[u64]>` GOT
+// allocations pinned inside a `KernelFnTable` for its full lifetime.
+unsafe impl Send for KernelGotHandle {}
+unsafe impl Sync for KernelGotHandle {}
+
 /// Immutable per-domain-instance Global Offset Table (`Box<[u64]>`) owned by [`KernelFnTable`] for
 /// the domain's lifetime (`#3192`).
 struct OwnedLibraryGot {
@@ -122,6 +148,7 @@ enum KernelSlotMeta {
     Occupied {
         module: Arc<CompiledKernelModule>,
         func_idx: u32,
+        got: KernelGotHandle,
     },
     Reserved,
 }
@@ -132,6 +159,12 @@ struct KernelFnTableState {
     /// so racing `call.dyn` readers never dereference moved or freed memory (`#2680`).
     #[allow(clippy::vec_box)]
     installed_records: Vec<Box<KernelFnRecord>>,
+    /// Append-only heap-pinned GOTs for dynamic §22 `Jit.compile_linked` PIC units (`#3192`).
+    /// Never moved or freed while this table lives so live fibers, installed slots, and threads
+    /// keep valid GOT pointers across concurrent `compile_linked` calls.
+    dynamic_gots: Vec<Box<[u64]>>,
+    /// Maps dynamic `unit_id` -> pinned GOT pointer inside `dynamic_gots`.
+    dynamic_unit_gots: std::collections::HashMap<u32, KernelGotHandle>,
     /// Per-slot ownership metadata for `cont.new`, `invoke_upcall`, `uninstall`, and slot reuse.
     slot_meta: Vec<Option<KernelSlotMeta>>,
 }
@@ -179,6 +212,7 @@ impl KernelFnTable {
                 slot_meta.push(Some(KernelSlotMeta::Occupied {
                     module: Arc::clone(&base),
                     func_idx: i as u32,
+                    got: KernelGotHandle::NULL,
                 }));
             } else if table_log2 == 0 {
                 slot_meta.push(Some(KernelSlotMeta::Reserved));
@@ -193,6 +227,8 @@ impl KernelFnTable {
             linked_gots: Vec::new(),
             state: Mutex::new(KernelFnTableState {
                 installed_records: Vec::new(),
+                dynamic_gots: Vec::new(),
+                dynamic_unit_gots: std::collections::HashMap::new(),
                 slot_meta,
             }),
         })
@@ -290,6 +326,7 @@ impl KernelFnTable {
                 slot_meta.push(Some(KernelSlotMeta::Occupied {
                     module: Arc::clone(lib),
                     func_idx: fi as u32,
+                    got: KernelGotHandle(lib_got),
                 }));
             }
         }
@@ -309,6 +346,8 @@ impl KernelFnTable {
             linked_gots,
             state: Mutex::new(KernelFnTableState {
                 installed_records,
+                dynamic_gots: Vec::new(),
+                dynamic_unit_gots: std::collections::HashMap::new(),
                 slot_meta,
             }),
         });
@@ -341,6 +380,11 @@ impl KernelFnTable {
     }
 
     #[inline]
+    pub fn linked_count(&self) -> usize {
+        self.linked_gots.len()
+    }
+
+    #[inline]
     pub fn base_module(&self) -> &Arc<CompiledKernelModule> {
         &self.base
     }
@@ -358,16 +402,83 @@ impl KernelFnTable {
         core::ptr::null()
     }
 
+    /// Pin an immutable per-instance `LibraryGot` for a dynamic §22 `Jit.compile_linked` PIC unit
+    /// (`#3192`), patching `call_syms` from immutable base/linked dispatch slots `< n_own`.
+    ///
+    /// Returns `None` if `module` has no PIC metadata or any target slot is out of immutable range.
+    pub fn register_pic_unit(
+        &self,
+        unit_id: u32,
+        module: &CompiledKernelModule,
+        got_words: Vec<u64>,
+        call_sym_slots: &[u32],
+    ) -> Option<KernelGotHandle> {
+        let pic = module.pic_meta.as_deref()?;
+        if call_sym_slots.len() != pic.layout.call_syms.len() {
+            return None;
+        }
+        let mut boxed = got_words.into_boxed_slice();
+        if boxed.len() < pic.layout.total_words() {
+            return None;
+        }
+        for (ci, &target_slot) in call_sym_slots.iter().enumerate() {
+            let idx = target_slot as usize;
+            if idx >= self.n_own {
+                return None;
+            }
+            let rec_ptr = self.slots[idx].load(Ordering::Acquire);
+            // SAFETY: slots `< n_own` point to immutable `base.own_records` or pinned
+            // `installed_records` living for the entire lifetime of `self`.
+            let rec = unsafe { *rec_ptr };
+            if rec.type_id == TypeId::PADDING.0 || rec.code_ptr.is_null() {
+                return None;
+            }
+            let w = pic.layout.call_sym_word(ci);
+            boxed[w] = rec.code_ptr as usize as u64;
+            boxed[w + 1] = rec.got as usize as u64;
+        }
+        let handle = KernelGotHandle(boxed.as_ptr() as *const c_void);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.dynamic_gots.push(boxed);
+        st.dynamic_unit_gots.insert(unit_id, handle);
+        Some(handle)
+    }
+
+    /// Look up the pinned [`KernelGotHandle`] registered for dynamic PIC `unit_id` (`NULL` if none).
+    pub fn unit_got(&self, unit_id: u32) -> KernelGotHandle {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.dynamic_unit_gots
+            .get(&unit_id)
+            .copied()
+            .unwrap_or(KernelGotHandle::NULL)
+    }
+
     /// Install `module.own_records[func_idx]` into the first free padding slot `>= n_own`,
     /// publishing the immutable [`KernelFnRecord`] pointer with `Ordering::Release` (`#2680`).
     pub fn install(&self, module: Arc<CompiledKernelModule>, func_idx: u32) -> Option<u32> {
-        let rec = *module.own_records.get(func_idx as usize)?;
+        self.install_with_got(module, func_idx, KernelGotHandle::NULL)
+    }
+
+    /// Like [`Self::install`], binding `got` into the installed [`KernelFnRecord`] and slot metadata
+    /// (so `call.dyn`, `cont.new`, and `thread.spawn` enter a dynamic PIC unit with its exact GOT).
+    pub fn install_with_got(
+        &self,
+        module: Arc<CompiledKernelModule>,
+        func_idx: u32,
+        got: KernelGotHandle,
+    ) -> Option<u32> {
+        let mut rec = *module.own_records.get(func_idx as usize)?;
+        rec.got = got.0;
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let slot = (self.n_own..self.slots.len()).find(|&i| st.slot_meta[i].is_none())?;
         let boxed = Box::new(rec);
         let ptr = (&*boxed as *const KernelFnRecord) as *mut KernelFnRecord;
         st.installed_records.push(boxed);
-        st.slot_meta[slot] = Some(KernelSlotMeta::Occupied { module, func_idx });
+        st.slot_meta[slot] = Some(KernelSlotMeta::Occupied {
+            module,
+            func_idx,
+            got,
+        });
         self.slots[slot].store(ptr, Ordering::Release);
         Some(slot as u32)
     }
@@ -375,21 +486,38 @@ impl KernelFnTable {
     /// Install `module.own_records[func_idx]` at an explicit slot `>= n_own` (used on thaw to
     /// reproduce exact pre-freeze `call.dyn` slot indices).
     pub fn install_at(&self, slot: u32, module: Arc<CompiledKernelModule>, func_idx: u32) -> bool {
+        self.install_at_with_got(slot, module, func_idx, KernelGotHandle::NULL)
+    }
+
+    /// Like [`Self::install_at`], binding `got` into the installed record and slot metadata.
+    pub fn install_at_with_got(
+        &self,
+        slot: u32,
+        module: Arc<CompiledKernelModule>,
+        func_idx: u32,
+        got: KernelGotHandle,
+    ) -> bool {
         let idx = slot as usize;
         if idx < self.n_own || idx >= self.slots.len() {
             return false;
         }
-        let Some(&rec) = module.own_records.get(func_idx as usize) else {
+        let Some(&orig) = module.own_records.get(func_idx as usize) else {
             return false;
         };
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.slot_meta[idx].is_some() {
             return false;
         }
+        let mut rec = orig;
+        rec.got = got.0;
         let boxed = Box::new(rec);
         let ptr = (&*boxed as *const KernelFnRecord) as *mut KernelFnRecord;
         st.installed_records.push(boxed);
-        st.slot_meta[idx] = Some(KernelSlotMeta::Occupied { module, func_idx });
+        st.slot_meta[idx] = Some(KernelSlotMeta::Occupied {
+            module,
+            func_idx,
+            got,
+        });
         self.slots[idx].store(ptr, Ordering::Release);
         true
     }
@@ -410,6 +538,36 @@ impl KernelFnTable {
             st.slot_meta[s] = Some(KernelSlotMeta::Reserved);
         }
         Some(free.into_iter().map(|s| s as u32).collect())
+    }
+
+    /// Atomically reserve a **contiguous** run `[base .. base + count)` of free padding slots
+    /// `>= n_own` for a dynamic PIC unit (`got.ref_func_base = base`, `#3192`).
+    pub fn reserve_contiguous_slots(&self, count: usize) -> Option<Vec<u32>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let len = self.slots.len();
+        let mut run_start = self.n_own;
+        let mut run_len = 0usize;
+        for i in self.n_own..len {
+            if st.slot_meta[i].is_none() {
+                if run_len == 0 {
+                    run_start = i;
+                }
+                run_len += 1;
+                if run_len == count {
+                    let end = run_start + count;
+                    for s in run_start..end {
+                        st.slot_meta[s] = Some(KernelSlotMeta::Reserved);
+                    }
+                    return Some((run_start as u32..end as u32).collect());
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+        None
     }
 
     /// Reserve explicit slot indices (used on thaw for units with persisted `ref_slots`).
@@ -448,17 +606,30 @@ impl KernelFnTable {
 
     /// Publish all functions of `module` into its reserved slots (`slots[i]` -> `module.funcs[i]`).
     pub fn publish_reserved_slots(&self, slots: &[u32], module: Arc<CompiledKernelModule>) {
+        self.publish_reserved_slots_with_got(slots, module, KernelGotHandle::NULL);
+    }
+
+    /// Like [`Self::publish_reserved_slots`], binding `got` into every published record and slot.
+    pub fn publish_reserved_slots_with_got(
+        &self,
+        slots: &[u32],
+        module: Arc<CompiledKernelModule>,
+        got: KernelGotHandle,
+    ) {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for (fi, &s) in slots.iter().enumerate() {
             let idx = s as usize;
             if idx >= self.n_own && idx < self.slots.len() {
-                if let Some(&rec) = module.own_records.get(fi) {
+                if let Some(&orig) = module.own_records.get(fi) {
+                    let mut rec = orig;
+                    rec.got = got.0;
                     let boxed = Box::new(rec);
                     let ptr = (&*boxed as *const KernelFnRecord) as *mut KernelFnRecord;
                     st.installed_records.push(boxed);
                     st.slot_meta[idx] = Some(KernelSlotMeta::Occupied {
                         module: Arc::clone(&module),
                         func_idx: fi as u32,
+                        got,
                     });
                     self.slots[idx].store(ptr, Ordering::Release);
                 }
@@ -482,10 +653,13 @@ impl KernelFnTable {
         true
     }
 
-    /// Resolve a live dispatch slot to its owning `(CompiledKernelModule, func_idx)` (for
+    /// Resolve a live dispatch slot to its owning `(CompiledKernelModule, func_idx, got)` (for
     /// `cont.new(funcref)` and PIC `thread.spawn` over base functions, linked libraries, and
     /// installed §22 units).
-    pub fn resolve_slot(&self, slot: u32) -> Option<(Arc<CompiledKernelModule>, u32)> {
+    pub fn resolve_slot_with_got(
+        &self,
+        slot: u32,
+    ) -> Option<(Arc<CompiledKernelModule>, u32, KernelGotHandle)> {
         let idx = slot as usize;
         if idx >= self.slots.len() {
             return None;
@@ -493,10 +667,17 @@ impl KernelFnTable {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match st.slot_meta.get(idx)? {
             Some(KernelSlotMeta::Occupied {
-                module, func_idx, ..
-            }) => Some((Arc::clone(module), *func_idx)),
+                module,
+                func_idx,
+                got,
+            }) => Some((Arc::clone(module), *func_idx, *got)),
             _ => None,
         }
+    }
+
+    /// Resolve a live dispatch slot to its owning `(CompiledKernelModule, func_idx)`.
+    pub fn resolve_slot(&self, slot: u32) -> Option<(Arc<CompiledKernelModule>, u32)> {
+        self.resolve_slot_with_got(slot).map(|(m, f, _)| (m, f))
     }
 
     /// Structural [`TypeId`] currently installed at `slot`, or `None` if OOB / padding.
@@ -657,7 +838,7 @@ pub enum BridgeCapOutcome {
     InvokeUnit {
         tramp: usize,
         args_offset: usize,
-        invoke_barrier: bool,
+        got: KernelGotHandle,
     },
 }
 
@@ -766,14 +947,6 @@ pub trait KernelBridge: Send + Sync {
     fn demand_page_miss(&self, _off: u64, _len: u64, _flags: u64) -> Result<(), Trap> {
         Err(Trap::MemoryFault)
     }
-
-    /// Called right before `BridgeCapOutcome::InvokeUnit` enters a §22 unit so the runtime can
-    /// install an invoke barrier (preventing top-level `suspend` or punted caps inside the unit
-    /// from yielding the caller's enclosing fiber, `#3158`).
-    fn enter_invoke_barrier(&self) {}
-
-    /// Paired with [`Self::enter_invoke_barrier`] on return or unwind from `InvokeUnit`.
-    fn leave_invoke_barrier(&self) {}
 }
 
 /// Thin stack/heap holder whose address lives in `KernelVmCtx.runtime_ctx`.
@@ -2070,6 +2243,7 @@ impl CompiledKernelModule {
             carrier_tls,
             0,
             None,
+            KernelGotHandle::NULL,
             bridge,
         ) {
             KernelRunOutcome::Returned(v) => Ok(v),
@@ -2100,12 +2274,15 @@ impl CompiledKernelModule {
             carrier_tls,
             durable_shadow_base,
             None,
+            KernelGotHandle::NULL,
             bridge,
         )
     }
 
     /// Execute `func_idx(args)` under hardware guard recovery, optionally binding a per-domain
-    /// mutable [`KernelFnTable`] (for §22 `Jit.install`/`uninstall` + `ref.func` dispatch).
+    /// mutable [`KernelFnTable`] (for §22 `Jit.install`/`uninstall` + `ref.func` dispatch) and
+    /// explicit per-instance [`KernelGotHandle`] (falls back to `ft.got_for_module(self)` when
+    /// `KernelGotHandle::NULL`).
     #[allow(clippy::too_many_arguments)]
     pub fn run_entry_with_table(
         &self,
@@ -2117,6 +2294,7 @@ impl CompiledKernelModule {
         carrier_tls: &mut i64,
         durable_shadow_base: u64,
         fn_table: Option<&KernelFnTable>,
+        initial_got: KernelGotHandle,
         bridge: Arc<dyn KernelBridge>,
     ) -> KernelRunOutcome {
         let idx = func_idx as usize;
@@ -2130,20 +2308,24 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return KernelRunOutcome::Trapped(Trap::IndirectCallType);
         }
-        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, initial_got) = match fn_table {
+        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, got_ptr) = match fn_table {
             Some(ft) => (
                 ft.base_ptr(),
                 ft.mask(),
                 ft.base_module().trampolines.as_ptr(),
                 ft.base_module().trampolines.len(),
-                ft.got_for_module(self),
+                if initial_got.is_null() {
+                    ft.got_for_module(self)
+                } else {
+                    initial_got.0
+                },
             ),
             None => (
                 self.default_slots.as_ptr(),
                 self.fn_table_mask,
                 self.trampolines.as_ptr(),
                 self.trampolines.len(),
-                core::ptr::null(),
+                initial_got.0,
             ),
         };
         let holder = KernelBridgeHolder { bridge };
@@ -2159,7 +2341,7 @@ impl CompiledKernelModule {
             fn_table: tbl_ptr,
             fn_table_mask: tbl_mask,
             pages: memory.access_table_ptr(),
-            got: initial_got,
+            got: got_ptr,
             trap_code: AtomicI64::new(0),
             carrier_tls: carrier_tls as *mut i64,
             stack_limit: current_stack_limit(),
@@ -2264,6 +2446,7 @@ impl CompiledKernelModule {
                 carrier_tls,
                 durable_shadow_base,
                 fn_table,
+                KernelGotHandle::NULL,
                 bridge,
             ) {
                 KernelRunOutcome::Returned(v) => Ok(v),
@@ -2785,13 +2968,15 @@ impl KernelFiber {
             domain_poll,
             durable_shadow_base,
             None,
+            KernelGotHandle::NULL,
             bridge,
         )
     }
 
     /// Create a fresh unstarted [`KernelFiber`] targeting `module.funcs[func_idx]`, dispatching
     /// indirect calls through `fn_table` when provided (supports fibers whose entry is an installed
-    /// §22 guest-JIT unit function).
+    /// §22 guest-JIT unit function) and binding `initial_got` (falls back to
+    /// `ft.got_for_module(&module)` when `KernelGotHandle::NULL`).
     #[allow(clippy::too_many_arguments)]
     pub fn try_new_with_table(
         module: Arc<CompiledKernelModule>,
@@ -2801,6 +2986,7 @@ impl KernelFiber {
         domain_poll: &AtomicU64,
         durable_shadow_base: u64,
         fn_table: Option<Arc<KernelFnTable>>,
+        initial_got: KernelGotHandle,
         bridge: Arc<dyn KernelBridge>,
     ) -> Result<KernelFiber, Trap> {
         let idx = func_idx as usize;
@@ -2809,20 +2995,24 @@ impl KernelFiber {
         {
             return Err(Trap::IndirectCallType);
         }
-        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, initial_got) = match fn_table.as_deref() {
+        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, got_ptr) = match fn_table.as_deref() {
             Some(ft) => (
                 ft.base_ptr(),
                 ft.mask(),
                 ft.base_module().trampolines.as_ptr(),
                 ft.base_module().trampolines.len(),
-                ft.got_for_module(&module),
+                if initial_got.is_null() {
+                    ft.got_for_module(&module)
+                } else {
+                    initial_got.0
+                },
             ),
             None => (
                 module.default_slots.as_ptr(),
                 module.fn_table_mask,
                 module.trampolines.as_ptr(),
                 module.trampolines.len(),
-                core::ptr::null(),
+                initial_got.0,
             ),
         };
         let raw = alloc_fiber_inner();
@@ -2842,7 +3032,7 @@ impl KernelFiber {
                 fn_table: tbl_ptr,
                 fn_table_mask: tbl_mask,
                 pages: memory.access_table_ptr(),
-                got: initial_got,
+                got: got_ptr,
                 trap_code: AtomicI64::new(0),
                 carrier_tls: core::ptr::null_mut(),
                 stack_limit: 0,
@@ -3220,6 +3410,7 @@ impl KernelFiber {
         _domain_poll: &AtomicU64,
         _durable_shadow_base: u64,
         _fn_table: Option<Arc<KernelFnTable>>,
+        _initial_got: KernelGotHandle,
         _bridge: Arc<dyn KernelBridge>,
     ) -> Result<KernelFiber, Trap> {
         Err(Trap::FiberFault)
@@ -3511,45 +3702,34 @@ unsafe extern "C" fn krt_cap_call(
             Ok(BridgeCapOutcome::InvokeUnit {
                 tramp,
                 args_offset,
-                invoke_barrier,
+                got,
             }) => {
                 if tramp == 0 || args_offset > args.len() {
                     ctx.raise_trap(Trap::CapFault);
                     break;
                 }
-                struct InvokeUnitGuard<'a> {
-                    bridge: &'a dyn KernelBridge,
+                struct InvokeUnitGuard {
                     vmctx: *mut KernelVmCtx,
                     saved_setjmp: *mut c_void,
                     saved_got: *const c_void,
-                    invoke_barrier: bool,
                 }
-                impl Drop for InvokeUnitGuard<'_> {
+                impl Drop for InvokeUnitGuard {
                     fn drop(&mut self) {
                         unsafe {
                             (*self.vmctx).setjmp_table = self.saved_setjmp;
                             (*self.vmctx).got = self.saved_got;
                         }
-                        if self.invoke_barrier {
-                            self.bridge.leave_invoke_barrier();
-                        }
                     }
-                }
-                let bridge = bridge_of(ctx);
-                if invoke_barrier {
-                    bridge.enter_invoke_barrier();
                 }
                 let mut unit_setjmp = KernelSetJmpTable::new();
                 let saved_setjmp = (*vmctx).setjmp_table;
                 let saved_got = (*vmctx).got;
                 (*vmctx).setjmp_table = (&mut unit_setjmp as *mut KernelSetJmpTable) as *mut c_void;
-                (*vmctx).got = core::ptr::null();
+                (*vmctx).got = got.0;
                 let _guard = InvokeUnitGuard {
-                    bridge,
                     vmctx,
                     saved_setjmp,
                     saved_got,
-                    invoke_barrier,
                 };
                 let unit_args = &args[args_offset..];
                 let f: unsafe extern "C" fn(

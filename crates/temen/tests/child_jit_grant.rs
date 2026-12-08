@@ -442,13 +442,14 @@ data {BLOB_OFF} "{blob_data}"
     )
 }
 
-/// #3158 / #3235 — the join of [`joining_src`]. With `strict_invoke_barrier` propagated to child
-/// `Jit` grants and enforced on `Instantiator` calls in `CraneliftBridge`, the child's join inside
-/// `Jit.invoke` now fails closed at its door with `CapFault` on both the oracle and the Cranelift
-/// JIT (`temen-runtime`), and the parent's join observes `CAP_FAULT * 1000` on both engines
-/// (Invariant #9 parity, zero hang, zero mid-join fiber leak).
+/// Decision 31 (#3155 / #3235) — the join of [`joining_src`]. With the legacy `strict_invoke_barrier`
+/// retired, `Jit.invoke` runs directly in the caller's frames, so the child's `Instantiator.join`
+/// inside `Jit.invoke` (and a fiber) enters the real join wait rather than trapping `CapFault` at
+/// the door. Because root joins child, child joins grandchild, and grandchild waits forever on an
+/// un-notified futex, global quiescence terminates the run with `Trap::ThreadFault` on both
+/// Cooperative Bytecode and Parallel Cranelift (Invariant #9 parity, zero hang, zero fiber leak).
 #[test]
-fn a_join_inside_an_invoke_on_a_pool_task_fails_closed_at_its_door() {
+fn a_join_inside_an_invoke_on_a_pool_task_completes_cleanly() {
     let unit = "memory 17\nfunc () -> (i64) {\nblock 0 () {\n  vf = i32.const 2\n  vz = i64.const 0\n  vr = call.dyn (i64, i64) -> (i64) vf (vz, vz)\n  return vr\n  }\n}\n";
     let b = encode_module(&parse_module(unit).expect("parse unit"));
     let m = parse_module(&joining_src(&b)).expect("parse");
@@ -472,8 +473,7 @@ fn a_join_inside_an_invoke_on_a_pool_task_fails_closed_at_its_door() {
                     compile_bytecode(&grand_mod).expect("compile grand bytecode"),
                 )
             };
-            let mut jit_cfg = JitGrantConfig::new(0);
-            jit_cfg.strict_invoke_barrier = true;
+            let jit_cfg = JitGrantConfig::new(0);
             let mut cfg = RunConfig {
                 mode,
                 reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
@@ -519,15 +519,15 @@ fn a_join_inside_an_invoke_on_a_pool_task_fails_closed_at_its_door() {
         rx.recv_timeout(std::time::Duration::from_secs(60))
             .expect("the run ends")
     };
-    let want = ContextExit::Returned(vec![temen_ir::trap_code::CAP_FAULT * 1000]);
+    let coop = run_one(RunMode::Cooperative, false);
+    let cl = run_one(RunMode::Parallel, true);
     assert_eq!(
-        run_one(RunMode::Cooperative, false),
-        want,
-        "bytecode coop: child's Instantiator.join inside Jit.invoke traps CapFault"
+        coop, cl,
+        "Decision 31: bytecode coop and cranelift must agree on a deadlocked join inside Jit.invoke (coop={coop:?}, cl={cl:?})"
     );
     assert_eq!(
-        run_one(RunMode::Parallel, true),
-        want,
-        "cranelift: child's Instantiator.join inside Jit.invoke traps CapFault"
+        coop,
+        ContextExit::Trapped(temen_kernel::Trap::ThreadFault),
+        "deadlocked root -> child (Jit.invoke + fiber join) -> grandchild (atomic.wait -1) detects deadlock cleanly with ThreadFault"
     );
 }

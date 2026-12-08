@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use temen_jit::kernel_engine::{
     park_current_fiber, suspend_current_fiber, BridgeCapOutcome, CompiledKernelModule,
-    KernelBridge, KernelFiber, KernelFiberStep, KernelMemory, KernelRunOutcome,
+    KernelBridge, KernelFiber, KernelFiberStep, KernelGotHandle, KernelMemory, KernelRunOutcome,
 };
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
@@ -35,9 +35,6 @@ struct CarrierFrame {
     carrier_id: CarrierId,
     /// Active context stack on this Carrier: `[Root/Thread, Fiber1, ...]`.
     ctx_stack: Vec<(ContextId, ContextKind, Option<u32>)>,
-    /// Nesting depth of `Jit.invoke` barriers active on this Carrier (#1578: an invoked unit is a
-    /// seam-free leaf with no `Instantiator`).
-    invoke_barrier_depth: u32,
     /// D66 lane ownership for this Carrier OS thread: released across every park and re-acquired
     /// via `LaneGuard::acquire_blocking` before resuming guest code (INVARIANTS #3 D66).
     lane_budget: Option<(Arc<temen_kernel::BudgetTree>, temen_kernel::BudgetId)>,
@@ -186,14 +183,6 @@ impl Drop for CarrierGuard {
     }
 }
 
-fn in_invoke_barrier() -> bool {
-    CARRIER.with(|c| {
-        c.borrow()
-            .as_ref()
-            .is_some_and(|f| f.invoke_barrier_depth > 0)
-    })
-}
-
 fn install_carrier(
     carrier_id: CarrierId,
     ctx: ContextId,
@@ -206,7 +195,6 @@ fn install_carrier(
         *c.borrow_mut() = Some(CarrierFrame {
             carrier_id,
             ctx_stack: vec![(ctx, kind, durable_slot)],
-            invoke_barrier_depth: 0,
             lane_budget,
             lane,
         });
@@ -1074,15 +1062,25 @@ impl KernelBridge for CraneliftBridge {
     fn fiber_new(&self, func_idx: u32, arg0: i64) -> Result<i64, Trap> {
         let compiled = self.compiled();
         let fn_table = self.world.kernel_fn_table();
-        let (entry_compiled, entry_func, slot_idx) = if let Some(ref tbl) = fn_table {
+        let (entry_compiled, entry_func, entry_got, slot_idx) = if let Some(ref tbl) = fn_table {
             let slot_idx = ((func_idx as u64) & tbl.mask()) as u32;
-            match tbl.resolve_slot(slot_idx) {
-                Some((m, f)) => (m, f, slot_idx),
-                None => (Arc::clone(&compiled), u32::MAX, slot_idx),
+            match tbl.resolve_slot_with_got(slot_idx) {
+                Some((m, f, g)) => (m, f, g, slot_idx),
+                None => (
+                    Arc::clone(&compiled),
+                    u32::MAX,
+                    KernelGotHandle::NULL,
+                    slot_idx,
+                ),
             }
         } else {
             let slot_idx = ((func_idx as u64) & compiled.fn_table_mask) as u32;
-            (Arc::clone(&compiled), slot_idx, slot_idx)
+            (
+                Arc::clone(&compiled),
+                slot_idx,
+                KernelGotHandle::NULL,
+                slot_idx,
+            )
         };
         let Some(mem_charge) =
             crate::driver::FiberMemCharge::charge(&self.world.budgets, self.world.domain.budget)
@@ -1112,6 +1110,7 @@ impl KernelBridge for CraneliftBridge {
             self.world.domain.poll_word(),
             shadow_base,
             fn_table,
+            entry_got,
             bridge,
         )
         .ok();
@@ -1404,26 +1403,6 @@ impl KernelBridge for CraneliftBridge {
         suspend_current_fiber(val).ok_or(Trap::FiberFault)
     }
 
-    fn enter_invoke_barrier(&self) {
-        let (ctx, _) = current_ctx_and_kind();
-        let slot = current_durable_slot();
-        push_ctx(ctx, ContextKind::Root, slot);
-        CARRIER.with(|c| {
-            if let Some(ref mut f) = *c.borrow_mut() {
-                f.invoke_barrier_depth = f.invoke_barrier_depth.saturating_add(1);
-            }
-        });
-    }
-
-    fn leave_invoke_barrier(&self) {
-        CARRIER.with(|c| {
-            if let Some(ref mut f) = *c.borrow_mut() {
-                f.invoke_barrier_depth = f.invoke_barrier_depth.saturating_sub(1);
-            }
-        });
-        pop_fiber_ctx();
-    }
-
     fn cap_call(
         &self,
         handle: i32,
@@ -1435,9 +1414,6 @@ impl KernelBridge for CraneliftBridge {
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
     ) -> Result<BridgeCapOutcome, Trap> {
-        if type_id == temen_ir::cap_id::INSTANTIATOR && in_invoke_barrier() {
-            return Err(Trap::CapFault);
-        }
         let (ctx, kind) = current_ctx_and_kind();
         let carrier_id = current_carrier_id();
         loop {
@@ -1455,19 +1431,20 @@ impl KernelBridge for CraneliftBridge {
                 carrier_tls,
                 true,
             ) {
-                DispatchOutcome::InvokeJitUnit {
-                    unit,
-                    invoke_barrier,
-                } => {
+                DispatchOutcome::InvokeJitUnit { unit } => {
                     let tramp = unit
                         .code
                         .as_cranelift()
                         .map(|c| c.entry_trampoline_addr())
                         .ok_or(Trap::CapFault)?;
+                    let got = self
+                        .world
+                        .kernel_fn_table()
+                        .map_or(KernelGotHandle::NULL, |t| t.unit_got(unit.unit_id));
                     return Ok(BridgeCapOutcome::InvokeUnit {
                         tramp,
                         args_offset: 1,
-                        invoke_barrier,
+                        got,
                     });
                 }
                 DispatchOutcome::CloneCaller {
@@ -1893,11 +1870,14 @@ pub(crate) fn make_thawed_cranelift_fiber(
     };
     let kmem = Arc::clone(img.kernel_mem.as_ref()?);
     let fn_table = world.kernel_fn_table();
-    let (entry_compiled, entry_func) = if let Some(ref tbl) = fn_table {
-        tbl.resolve_slot(func_idx)
-            .unwrap_or((Arc::clone(&compiled), func_idx))
+    let (entry_compiled, entry_func, entry_got) = if let Some(ref tbl) = fn_table {
+        tbl.resolve_slot_with_got(func_idx).unwrap_or((
+            Arc::clone(&compiled),
+            func_idx,
+            KernelGotHandle::NULL,
+        ))
     } else {
-        (compiled, func_idx)
+        (compiled, func_idx, KernelGotHandle::NULL)
     };
     let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge::new(Arc::clone(world)));
     KernelFiber::try_new_with_table(
@@ -1908,6 +1888,7 @@ pub(crate) fn make_thawed_cranelift_fiber(
         world.domain.poll_word(),
         durable_shadow_base,
         fn_table,
+        entry_got,
         bridge,
     )
     .ok()
@@ -2187,6 +2168,7 @@ pub(crate) fn run_cranelift_held_activation(
         &mut tls,
         0,
         fn_table.as_deref(),
+        KernelGotHandle::NULL,
         bridge,
     );
     world.domain.finish_context(ctx);
@@ -2815,30 +2797,37 @@ pub(crate) fn run_cranelift_thread_ex(
             .expect("Engine::Cranelift initializes KernelMemory"),
     );
     drop(img);
-    let (compiled, resolved_func) = if unit_id == temen_jit::kernel_engine::PIC_SLOT_UNIT_ID {
-        match world
-            .kernel_fn_table()
-            .and_then(|tbl| tbl.resolve_slot(func_idx))
-        {
-            Some(pair) => pair,
-            None => {
-                drop(lane_guard);
-                world.finish_thread(ctx, slot, ContextExit::Trapped(Trap::ThreadFault));
-                return;
+    let fn_table = world.kernel_fn_table();
+    let (compiled, resolved_func, entry_got) =
+        if unit_id == temen_jit::kernel_engine::PIC_SLOT_UNIT_ID {
+            match fn_table
+                .as_ref()
+                .and_then(|tbl| tbl.resolve_slot_with_got(func_idx))
+            {
+                Some(triple) => triple,
+                None => {
+                    drop(lane_guard);
+                    world.finish_thread(ctx, slot, ContextExit::Trapped(Trap::ThreadFault));
+                    return;
+                }
             }
-        }
-    } else if unit_id == 0 {
-        (base_compiled, func_idx)
-    } else {
-        match world.cranelift_jit_unit(unit_id) {
-            Some(u) => (u, func_idx),
-            None => {
-                drop(lane_guard);
-                world.finish_thread(ctx, slot, ContextExit::Trapped(Trap::ThreadFault));
-                return;
+        } else if unit_id == 0 {
+            (base_compiled, func_idx, KernelGotHandle::NULL)
+        } else {
+            match world.cranelift_jit_unit(unit_id) {
+                Some(u) => {
+                    let g = fn_table
+                        .as_ref()
+                        .map_or(KernelGotHandle::NULL, |t| t.unit_got(unit_id));
+                    (u, func_idx, g)
+                }
+                None => {
+                    drop(lane_guard);
+                    world.finish_thread(ctx, slot, ContextExit::Trapped(Trap::ThreadFault));
+                    return;
+                }
             }
-        }
-    };
+        };
     let durable_slot = world.domain.shadow_arena().and_then(|sh| {
         if durable_shadow_base >= sh.base {
             Some(((durable_shadow_base - sh.base) / sh.stride) as u32)
@@ -2872,7 +2861,6 @@ pub(crate) fn run_cranelift_thread_ex(
     );
     let mut fuel = initial_fuel.unwrap_or_else(|| world.make_fuel_cell());
     let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge::new(Arc::clone(&world)));
-    let fn_table = world.kernel_fn_table();
 
     let res = compiled.run_entry_with_table(
         resolved_func,
@@ -2883,6 +2871,7 @@ pub(crate) fn run_cranelift_thread_ex(
         &mut tls,
         durable_shadow_base,
         fn_table.as_deref(),
+        entry_got,
         bridge,
     );
     world.refund_fuel(&mut fuel);
@@ -3076,6 +3065,7 @@ fn run_cranelift_entry_inner(
             &mut tls,
             shadow_base,
             fn_table.as_deref(),
+            KernelGotHandle::NULL,
             Arc::clone(&bridge),
         ) {
             KernelRunOutcome::Returned(vals) => {

@@ -162,6 +162,7 @@ impl KernelDomain {
             &mut tls,
             0,
             Some(&self.table),
+            temen_jit::kernel_engine::KernelGotHandle::NULL,
             Arc::new(InertBridge),
         );
         to_jit_outcome(out)
