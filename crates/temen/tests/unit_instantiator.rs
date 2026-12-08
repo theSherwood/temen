@@ -14,7 +14,7 @@
 //!
 //! Before #1578 the invoke route spawned on the oracle and Cranelift and `CapFault`ed on bytecode.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, SpawnRec};

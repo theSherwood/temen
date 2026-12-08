@@ -13,7 +13,7 @@ use temen_runtime::{
     RunMode,
 };
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 /// Every byte this process holds, and the most it has held since [`held_at_most`] last reset it.

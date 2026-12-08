@@ -105,7 +105,7 @@ fn time_interp(m: &temen_ir::Module, entry_sp: u64, n: i32) -> (i32, std::time::
     let args = [Value::I64(entry_sp as i64), Value::I32(n)];
     let mut fuel = u64::MAX;
     let t = Instant::now();
-    let r = temen_interp::run_fast(m, 0, &args, &mut fuel).expect("interp run");
+    let r = temen_interp::run(m, 0, &args, &mut fuel).expect("interp run");
     let dt = t.elapsed();
     (
         match r[0] {

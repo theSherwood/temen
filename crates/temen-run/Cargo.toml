@@ -26,13 +26,6 @@ path = "src/main.rs"
 name = "temen-strip"
 path = "src/bin/temen_strip.rs"
 
-[features]
-default = []
-# Legacy `temen-interp::Host` compatibility bridge (`jit_cap_run*`, `grant_jit*`,
-# `MprotectWindow`, `held::hold`, `HostCap::host_proc*`, `SharedHostProc`, `ExternalProcAdapter`).
-# Zero production crates enable this feature; retired completely in Stage 3c-B4.
-legacy-host = ["dep:temen-interp", "temen-posix/legacy-host"]
-
 [dependencies]
 # A start decodes and verifies a large module's function bodies on the host's threads (#2596).
 temen-ir = { workspace = true, features = ["std"] }
@@ -42,7 +35,6 @@ temen-verify.workspace = true
 # §4 durability × §22 guest-JIT: the durable instrumentation pass, run on submitted units in a durable
 # domain (grant_jit_durable). Tooling-tier (temen-durable → temen-ir only), so no TCB layering concern.
 temen-durable.workspace = true
-temen-interp = { workspace = true, optional = true }
 # #2958 slice 3: the kernel's futex reads of a JIT window confine through the fuzzed bound.
 temen-mask.workspace = true
 temen-mem.workspace = true

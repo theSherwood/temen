@@ -11,7 +11,7 @@
 //! The child answers `neg(5) + 100·sub(10, 3) + 10⁴·add(1, 2) + 10⁶·add(100, 1)` and the parent
 //! `join · 10 + served`.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{SpawnRec, GRANT_SERVE_LIVE_TAG};

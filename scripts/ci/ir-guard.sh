@@ -66,7 +66,7 @@ if [ "$update" = 0 ]; then
   fi
 fi
 
-cargo build --release -p temen --features legacy-interp --bin temen-bench
+cargo build --release -p temen --bin temen-bench
 bin="${CARGO_TARGET_DIR:-target}/release/temen-bench"
 
 # A count from a run that failed (a trap, a panic) would measure the failure, so a run that does not

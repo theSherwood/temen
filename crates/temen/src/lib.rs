@@ -6,8 +6,6 @@
 #![forbid(unsafe_code)]
 
 pub use temen_encode as encode;
-#[cfg(feature = "legacy-interp")]
-pub use temen_interp as interp;
 pub use temen_ir as ir;
 pub use temen_kernel as kernel;
 pub use temen_runtime as runtime;

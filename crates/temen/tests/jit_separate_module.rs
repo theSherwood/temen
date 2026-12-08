@@ -4,7 +4,7 @@
 //! record (op 17). Both engines must agree on the child's result (its data segments seeded into
 //! its own window) and a forged module handle's `CapFault`.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, SpawnRec};

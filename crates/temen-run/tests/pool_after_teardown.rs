@@ -1,7 +1,7 @@
 //! #2993 (review A) — a run's pool is joined before the run returns, even for a task filed into it
 //! while its teardown runs. One test in this binary: it counts the process's pool workers.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use std::time::Duration;

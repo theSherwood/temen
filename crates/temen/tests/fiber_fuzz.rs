@@ -21,7 +21,6 @@
 //! hang-/bomb-proof by construction while exercising thousands of real resume chains.
 
 use temen_encode::{decode_module, encode_module};
-use temen_interp::run;
 use temen_ir::{Block, Func, Inst, IntTy, Module, Terminator, ValType};
 use temen_text::{parse_module, print_module};
 use temen_verify::verify_module;
@@ -290,16 +289,17 @@ fn generated_fiber_programs_never_panic_and_are_deterministic() {
             "text round-trip changed a generated fiber module"
         );
 
-        // Interpret every function: never panics, and is deterministic across two runs.
+        // Execute every function on `temen-runtime` (`Engine::Bytecode`): never panics, and is
+        // deterministic across two runs.
+        let eng = temen_runtime::compile_bytecode(&m).expect("bytecode compiles verified module");
         for fi in 0..m.funcs.len() as u32 {
-            let args = [temen_interp::Value::I64(4096), temen_interp::Value::I64(1)];
-            // Fuel is metered at IR safepoints (function entries, taken back-edges, and — since the
-            // fiber-safepoint fix — `cont.resume`), not per op. With resume metered, fuel again bounds
-            // fiber-recursion, so this corpus runs in ~5 s debug at the original 8_000 budget.
-            let mut fuel_a = 8_000u64;
-            let mut fuel_b = 8_000u64;
-            let a = run(&m, fi, &args, &mut fuel_a);
-            let b = run(&m, fi, &args, &mut fuel_b);
+            let make_cfg = || {
+                let mut cfg = temen_runtime::RunConfig::default();
+                cfg.limits.fuel = 8_000;
+                cfg
+            };
+            let a = temen_runtime::run(eng.clone(), fi, &[4096, 1], make_cfg()).exit;
+            let b = temen_runtime::run(eng.clone(), fi, &[4096, 1], make_cfg()).exit;
             assert_eq!(a, b, "interpretation was non-deterministic");
             executed += 1;
         }
@@ -423,7 +423,6 @@ fn generated_fiber_programs_agree_on_interp_and_jit() {
 ))]
 fn generated_migration_schedules_agree_on_interp_and_jit() {
     use std::fmt::Write as _;
-    use temen_interp::{run, Value};
     use temen_jit::JitOutcome;
 
     /// One generated step: executor `exec` (0 = root, 1.. = worker) resumes fiber `fiber` with a
@@ -573,11 +572,20 @@ fn generated_migration_schedules_agree_on_interp_and_jit() {
         let m = parse_module(&src).unwrap_or_else(|e| panic!("parse: {e:?}\n{src}"));
         verify_module(&m).unwrap_or_else(|e| panic!("verify: {e:?}\n{src}"));
 
-        // Interp (the migrating oracle) — deterministic, must complete.
-        let mut fuel = 10_000_000u64;
-        let interp = run(&m, 0, &[], &mut fuel).unwrap_or_else(|t| {
-            panic!("interp trapped on a by-construction-valid program: {t:?}\n{src}")
-        });
+        // Bytecode (Parallel) oracle — deterministic, must complete.
+        let bc_eng = temen_runtime::compile_bytecode(&m).expect("bytecode compile");
+        let mut bc_cfg = temen_runtime::RunConfig {
+            mode: temen_runtime::RunMode::Parallel,
+            ..temen_runtime::RunConfig::default()
+        };
+        bc_cfg.limits.fuel = 10_000_000;
+        let bc_out = temen_runtime::run(bc_eng, 0, &[], bc_cfg);
+        let interp = match bc_out.exit {
+            temen_kernel::ContextExit::Returned(v) => v,
+            other => {
+                panic!("bytecode trapped on a by-construction-valid program: {other:?}\n{src}")
+            }
+        };
         // Cranelift JIT via temen_runtime.
         let cl_eng = temen_runtime::compile_cranelift(&m).expect("jit compile");
         let cl_out = temen_runtime::run(
@@ -604,16 +612,9 @@ fn generated_migration_schedules_agree_on_interp_and_jit() {
             let _ = route; // counted only where a stack reservation can fail transiently
             match jit {
                 JitOutcome::Returned(slots) => {
-                    let want: Vec<i64> = interp
-                        .iter()
-                        .map(|x| match x {
-                            Value::I64(x) => *x,
-                            other => panic!("unexpected result type {other:?}"),
-                        })
-                        .collect();
                     assert_eq!(
-                        want, slots,
-                        "interp and JIT diverged on a migration schedule\n{src}"
+                        interp, slots,
+                        "bytecode and JIT diverged on a migration schedule\n{src}"
                     );
                 }
                 other => {

@@ -3,7 +3,7 @@
 //! domain's end. A wait that stayed filed past its fiber's registry would be found by the next rule
 //! that walks the index (a notify, or the clock reaching its deadline).
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, Module, SpawnRec};

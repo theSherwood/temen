@@ -3,7 +3,7 @@
 //! Every engine enforces the same reader and `MAX_SPAWN_GRANTS` bound (#1736, #2349): a longer
 //! list is `CapFault`, and within the bound a record outside the window is `MemoryFault`.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, SpawnRec, DEFAULT_RESERVED_LOG2};

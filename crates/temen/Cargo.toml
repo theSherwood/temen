@@ -16,17 +16,15 @@ asan = ["temen-jit/asan"]
 # umbrella crate. **Off by default** — the default build stays the dependency-free, auditable
 # pipeline core (see the comment above). Opt in with `--features run`.
 run = ["dep:temen-run", "temen-runtime/cranelift"]
-# Legacy `temen-interp` re-export & `temen-bench` binary (retired in Stage 3c-B4).
-legacy-interp = ["dep:temen-interp"]
 
 [dependencies]
 temen-ir.workspace = true
 temen-text.workspace = true
 temen-encode.workspace = true
 temen-verify.workspace = true
+temen-interp.workspace = true
 temen-kernel.workspace = true
 temen-runtime = { path = "../temen-runtime", default-features = false }
-temen-interp = { workspace = true, optional = true }
 # Optional embedding runtime, gated by the `run` feature (see [features]); keeps the default core
 # Cranelift-free. Also a dev-dependency below (the differential tests use it unconditionally).
 temen-run = { path = "../temen-run", optional = true }
@@ -34,12 +32,10 @@ temen-run = { path = "../temen-run", optional = true }
 [[bin]]
 name = "temen-bench"
 path = "src/bin/bench.rs"
-required-features = ["legacy-interp"]
 
 # The Cranelift JIT is pulled in only for the differential tests (§18), so it stays
 # out of the umbrella crate's normal build and the auditable dependency-free core.
 [dev-dependencies]
-temen-interp.workspace = true
 # `validator-mutants`: the validator's mutation test over irgen modules (`validator_mutants.rs`, #2799).
 temen-jit = { workspace = true, features = ["validator-mutants"] }
 temen-kernel.workspace = true

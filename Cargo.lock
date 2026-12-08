@@ -873,15 +873,9 @@ name = "temen-interp"
 version = "0.0.0"
 dependencies = [
  "libm",
- "loom",
  "page_size",
- "temen-durable",
- "temen-encode",
- "temen-interp",
  "temen-ir",
- "temen-kernel",
  "temen-mask",
- "temen-mem",
  "temen-text",
  "temen-verify",
 ]
@@ -961,6 +955,8 @@ dependencies = [
  "libm",
  "temen-interp",
  "temen-ir",
+ "temen-kernel",
+ "temen-runtime",
  "temen-verify",
 ]
 
@@ -1001,7 +997,6 @@ version = "0.0.0"
 dependencies = [
  "temen-durable",
  "temen-encode",
- "temen-interp",
  "temen-ir",
  "temen-kernel",
  "temen-posix-abi",
@@ -1028,7 +1023,6 @@ dependencies = [
  "temen-exec",
  "temen-fiber",
  "temen-fs",
- "temen-interp",
  "temen-ir",
  "temen-jit",
  "temen-kernel",
@@ -1068,7 +1062,6 @@ name = "temen-snapshot"
 version = "0.0.0"
 dependencies = [
  "temen-encode",
- "temen-interp",
  "temen-ir",
  "temen-kernel",
 ]

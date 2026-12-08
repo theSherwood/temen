@@ -60,7 +60,7 @@
 
 #[path = "support/run_probes.rs"]
 mod probes;
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 #[path = "support/runners.rs"]
 mod runners;

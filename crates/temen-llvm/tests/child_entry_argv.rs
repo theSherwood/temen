@@ -7,7 +7,7 @@
 
 #![cfg(target_os = "linux")]
 
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
+use temen_interp::{run_capture_reserved, Value};
 
 // A child-entry Rust guest `main(argc, argv)`. It calls `snprintf` (forcing a synthesized powerbox
 // `_start` — no runtime cap needed) and returns `argc*100 + argv[1][0]`, so the result depends on both
@@ -95,18 +95,9 @@ fn child_entry_parses_argv() {
     init[base + 4..base + 8].copy_from_slice(&0u32.to_le_bytes());
     init[base + 8..base + 8 + 6].copy_from_slice(b"p\0Z\0q\0");
 
-    let mut host = Host::new();
     let mut fuel = 50_000_000u64;
     // Run func 0 (the child-entry `_start`) with a dummy starter capability (ignored).
-    let (r, _) = run_capture_reserved_with_host(
-        &t.module,
-        0,
-        &[Value::I64(0)],
-        &mut fuel,
-        &init,
-        0,
-        &mut host,
-    );
+    let (r, _) = run_capture_reserved(&t.module, 0, &[Value::I64(0)], &mut fuel, &init, 0);
     let out = match r.expect("run").as_slice() {
         [Value::I64(x)] => *x,
         [Value::I32(x)] => *x as i64,

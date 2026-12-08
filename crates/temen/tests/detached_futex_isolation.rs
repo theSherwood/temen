@@ -6,7 +6,7 @@
 //! - a detached child's `wait` at A must compare against A in its own window, not the root's.
 #![cfg(unix)]
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, Module, SpawnRec};

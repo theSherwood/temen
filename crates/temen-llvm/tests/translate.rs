@@ -6159,24 +6159,37 @@ fn stub_trap_names_the_extern() {
         .find(|e| e.name == "run")
         .map(|e| e.func)
         .expect("run export");
-    let mut fuel = 1_000_000u64;
-    let (res, backtrace, _) = temen_interp::run_fast_traced(
-        &module,
+    let eng = temen_runtime::compile_bytecode(&module).expect("compile bytecode");
+    let out = temen_runtime::run(
+        eng,
         run,
-        &[Value::I64(entry_sp), Value::I32(7)],
-        &mut fuel,
+        &[entry_sp, 7],
+        temen_runtime::RunConfig {
+            mode: temen_runtime::RunMode::Cooperative,
+            limits: temen_kernel::Limits {
+                fuel: 1_000_000,
+                ..temen_kernel::Limits::default()
+            },
+            ..temen_runtime::RunConfig::default()
+        },
     );
     assert!(
-        matches!(res, Err(temen_interp::Trap::Unreachable)),
-        "the called stub must trap Unreachable, got {res:?}"
+        matches!(
+            out.exit,
+            temen_kernel::ContextExit::Trapped(temen_kernel::Trap::Unreachable)
+        ),
+        "the called stub must trap Unreachable, got {:?}",
+        out.exit
     );
-    let named = backtrace
+    let named = out
+        .trap_backtrace
         .first()
-        .and_then(|pc| temen_interp::func_name(&module, pc.func));
+        .and_then(|f| temen_interp::func_name(&module, f.func));
     assert_eq!(
         named,
         Some("frobnicate_widget"),
-        "the innermost trapped frame must name the missing extern (backtrace: {backtrace:?})"
+        "the innermost trapped frame must name the missing extern (backtrace: {:?})",
+        out.trap_backtrace
     );
 }
 
@@ -7854,16 +7867,48 @@ fn translate_verified(name: &str, src: &str) -> Option<(temen_ir::Module, u64)> 
     Some((t.module, t.entry_sp))
 }
 
-/// Run the **first defined function** (index 0 — the unit under test, since no powerbox is
-/// synthesized for a pure-compute program) on the reference interpreter, the universal oracle for
-/// fibers/threads/atomics/GC (the JIT bails `Unsupported` on fibers/`cap.self`, like the chibicc
-/// tests). Returns the result values, or `None` if clang is unavailable.
+/// Run the **first defined function** (index 0 — the unit under test) on `temen-runtime`
+/// (`Engine::Bytecode`, `RunMode::Parallel`), supporting fibers, threads, futexes, and vCPU TLS.
+/// Returns the typed result values, or `None` if clang is unavailable.
 fn run_interp(name: &str, src: &str, args: &[Value]) -> Option<Vec<Value>> {
     let (m, entry_sp) = translate_verified(name, src)?;
-    let mut full = vec![Value::I64(entry_sp as i64)];
-    full.extend_from_slice(args);
-    let mut fuel = 200_000_000u64;
-    Some(temen_interp::run(&m, 0, &full, &mut fuel).expect("interp run"))
+    let mut raw_args = vec![entry_sp as i64];
+    for a in args {
+        let slot = match *a {
+            Value::I32(x) => i64::from(x),
+            Value::I64(x) => x,
+            Value::F32(x) => i64::from(x.to_bits() as i32),
+            Value::F64(x) => x.to_bits() as i64,
+            Value::Ref(x) => x as i64,
+            Value::V128(_) => panic!("v128 arg unsupported in run_interp"),
+        };
+        raw_args.push(slot);
+    }
+    let eng = temen_runtime::compile_bytecode(&m).expect("compile bytecode");
+    let mut cfg = temen_runtime::RunConfig {
+        mode: temen_runtime::RunMode::Parallel,
+        ..temen_runtime::RunConfig::default()
+    };
+    cfg.limits.fuel = 200_000_000;
+    let out = temen_runtime::run(eng, 0, &raw_args, cfg);
+    let raw = match out.exit {
+        temen_kernel::ContextExit::Returned(v) => v,
+        other => panic!("runtime run failed: {other:?}"),
+    };
+    let typed = m.funcs[0]
+        .results
+        .iter()
+        .zip(raw)
+        .map(|(ty, slot)| match ty {
+            temen_ir::ValType::I32 | temen_ir::ValType::Cap => Value::I32(slot as i32),
+            temen_ir::ValType::I64 => Value::I64(slot),
+            temen_ir::ValType::F32 => Value::F32(f32::from_bits(slot as u32)),
+            temen_ir::ValType::F64 => Value::F64(f64::from_bits(slot as u64)),
+            temen_ir::ValType::Ref => Value::Ref(slot as u64),
+            temen_ir::ValType::V128 => panic!("v128 result unsupported in run_interp"),
+        })
+        .collect();
+    Some(typed)
 }
 
 /// Does any function's body contain an instruction matching `pred`? (Structural lowering check.)
@@ -8293,7 +8338,13 @@ long twice(long x) { return x + x; }
 #[test]
 #[cfg(unix)]
 fn vm_cap_reflection() {
-    use temen_interp::{Host, StreamRole};
+    use temen_ir::cap_id;
+    use temen_kernel::{ContextExit, Limits};
+    use temen_runtime::{
+        compile_bytecode, run, BlockingState, GrantKind, InitialGrant, JitGrantConfig, RunConfig,
+        RunMode, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDIN,
+        STD_HANDLE_STDOUT,
+    };
     let src = r#"
 int __vm_cap_count(void);
 int __vm_cap_at(int i, int *type_id_out);
@@ -8318,107 +8369,82 @@ int f(void) {
         )),
         "expected self.count + self.get (as call.cap CAP_SELF 0/1)"
     );
-    // Run on the interpreter with a granted powerbox: 7 capabilities held → count 7.
-    let mut h = Host::new();
+    // Run on temen-runtime with a 7-grant powerbox: 7 capabilities held → count 7.
     let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-    let _handles = [
-        h.grant_stream(StreamRole::Out),
-        h.grant_stream(StreamRole::In),
-        h.grant_exit(),
-        h.grant_memory(),
-        h.grant_address_space(0, win),
-        h.grant_blocking(std::time::Duration::ZERO, None),
-        h.grant_jit(None),
-    ];
-    let mut fuel = 50_000_000u64;
-    let r = temen_interp::run_with_host(&m, 0, &[Value::I64(entry_sp as i64)], &mut fuel, &mut h)
-        .expect("interp run");
+    let std_pb = StdPowerbox::new(Vec::new());
+    let cfg = RunConfig {
+        mode: RunMode::Cooperative,
+        limits: Limits {
+            fuel: 50_000_000,
+            ..Limits::default()
+        },
+        initial_grants: vec![
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            },
+            InitialGrant {
+                name: "stdin".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDIN,
+                },
+            },
+            InitialGrant {
+                name: "exit".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::EXIT,
+                    inner_handle: STD_HANDLE_EXIT,
+                },
+            },
+            InitialGrant {
+                name: "clock".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::CLOCK,
+                    inner_handle: STD_HANDLE_CLOCK,
+                },
+            },
+            InitialGrant {
+                name: "addrspace".into(),
+                kind: GrantKind::AddressSpace { base: 0, size: win },
+            },
+            InitialGrant {
+                name: "blocking".into(),
+                kind: GrantKind::Blocking(BlockingState::new(std::time::Duration::ZERO)),
+            },
+            InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::Jit(JitGrantConfig::new(0)),
+            },
+        ],
+        caps: std_pb,
+        ..RunConfig::default()
+    };
+    let eng = compile_bytecode(&m).expect("compile bytecode");
+    let out = run(eng, 0, &[entry_sp as i64], cfg);
     assert_eq!(
-        r,
-        vec![Value::I32(71)],
+        out.exit,
+        ContextExit::Returned(vec![71]),
         "cap reflection: 7 caps, type_id >= 0"
     );
 }
 
-// ---- §12 Blocking / test powerbox helpers -------------------------------------------------------
-
-/// Grant a powerbox on an interpreter `Host`, returning the first `n` handles (the prefix `_start`
-/// declares) as call args. Mirrors `temen/tests/c_frontend.rs::powerbox`; `block` is the `Blocking`
-/// op's dwell so an async batch is genuinely in flight when a vCPU parks.
-#[cfg(unix)]
-fn grant_powerbox(
-    h: &mut temen_interp::Host,
-    win: u64,
-    n: usize,
-    block: std::time::Duration,
-) -> Vec<Value> {
-    use temen_interp::StreamRole;
-    let mem_log2 = (win != 0).then(|| win.trailing_zeros() as u8);
-    let all = [
-        h.grant_stream(StreamRole::Out),
-        h.grant_stream(StreamRole::In),
-        h.grant_exit(),
-        h.grant_memory(),
-        h.grant_address_space(0, win),
-        h.grant_blocking(block, None),
-        h.grant_jit(mem_log2),
-    ];
-    // Register each granted cap under its canonical name (`self.resolve` — the discovery tier;
-    // `__vm_blocking_handle` and `__vm_cap_resolve` use it). The entry runs with `&[]`. This is the
-    // *test* powerbox: the product's six names (`temen_ir::POWERBOX_CAP_NAMES`) plus the test-only
-    // `Blocking` mock (§5a — the blocking tests exercise the offload pool / §12 parking through
-    // it, so this harness grants and names it itself).
-    const TEST_NAMES: [&str; 7] = [
-        "stdout",
-        "stdin",
-        "exit",
-        "memory",
-        "addrspace",
-        "blocking",
-        "jit",
-    ];
-    for (name, &handle) in TEST_NAMES.iter().zip(&all[..n]) {
-        h.register_cap_name(name, handle);
-    }
-    all[..n].iter().map(|&x| Value::I32(x)).collect()
-}
-
-/// Bind `m`'s import manifest against the powerbox handles [`grant_powerbox`] granted (IMPORTS.md
-/// phase 3): each import name maps to its capability **and** handle through the shared powerbox ABI
-/// ([`temen_ir::PowerboxHandles::bind`]) — the same mapping `temen_run`'s `grant_caps` installs. Call
-/// after `grant_powerbox` for any harness that drives `run_with_host` directly.
-fn bind_powerbox_imports(h: &mut temen_interp::Host, m: &temen_ir::Module, granted: &[Value]) {
-    if m.imports.is_empty() {
-        return;
-    }
-    let hv = |i: usize| match granted.get(i) {
-        Some(Value::I32(x)) => *x,
-        _ => 0,
-    };
-    // The shared powerbox ABI (#912) — one definition of name → capability → handle, so this
-    // harness binds exactly what the runner does. (Handle 5, the test-only `Blocking` mock, is
-    // reached by name via `self.resolve`: no import name denotes it.)
-    let granted = temen_ir::PowerboxHandles {
-        stdout: hv(0),
-        stdin: hv(1),
-        exit: hv(2),
-        memory: hv(3),
-        addrspace: hv(4),
-        jit: Some(hv(6)),
-        stderr: None,
-    };
-    // The one shared powerbox binder (#1524).
-    let grant = temen_interp::powerbox_grant(&granted, &[]);
-    h.bind_powerbox_manifest(&m.imports, &m.types, &grant)
-        .expect("the translated module's manifest binds on the test powerbox");
-}
-
 /// `__vm_cap(i)` reaches the **tail** powerbox handles (`i ≥ 4`): `__vm_cap(5)` (the test
 /// powerbox's Blocking slot) must equal `__vm_blocking_handle()` — the generic index reader and the
-/// named builtin agree. Run on the interpreter under the 7-handle test powerbox.
+/// named builtin agree.
 #[test]
 #[cfg(unix)]
 fn vm_cap_index_reaches_tail_handles() {
+    use temen_ir::cap_id;
+    use temen_kernel::{ContextExit, Limits};
+    use temen_runtime::{
+        compile_bytecode, run, BlockingState, GrantKind, InitialGrant, JitGrantConfig, RunConfig,
+        RunMode, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDIN,
+        STD_HANDLE_STDOUT,
+    };
     let src = r#"
 int __vm_blocking_handle(void);
 int __vm_cap(int i);
@@ -8442,14 +8468,63 @@ int main(void) { return (__vm_cap(5) == __vm_blocking_handle()) ? 7 : 0; }
         "phase 3: no resolve prologue in _start"
     );
     let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-    let mut h = temen_interp::Host::new();
-    let granted = grant_powerbox(&mut h, win, 7, std::time::Duration::ZERO);
-    bind_powerbox_imports(&mut h, &m, &granted);
-    let mut fuel = 50_000_000u64;
-    let r = temen_interp::run_with_host(&m, 0, &[], &mut fuel, &mut h).expect("interp run");
+    let std_pb = StdPowerbox::new(Vec::new());
+    let mut cfg = RunConfig {
+        mode: RunMode::Cooperative,
+        limits: Limits {
+            fuel: 50_000_000,
+            ..Limits::default()
+        },
+        initial_grants: vec![
+            InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            },
+            InitialGrant {
+                name: "stdin".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDIN,
+                },
+            },
+            InitialGrant {
+                name: "exit".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::EXIT,
+                    inner_handle: STD_HANDLE_EXIT,
+                },
+            },
+            InitialGrant {
+                name: "memory".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::CLOCK,
+                    inner_handle: STD_HANDLE_CLOCK,
+                },
+            },
+            InitialGrant {
+                name: "addrspace".into(),
+                kind: GrantKind::AddressSpace { base: 0, size: win },
+            },
+            InitialGrant {
+                name: "blocking".into(),
+                kind: GrantKind::Blocking(BlockingState::new(std::time::Duration::ZERO)),
+            },
+            InitialGrant {
+                name: "jit".into(),
+                kind: GrantKind::Jit(JitGrantConfig::new(0)),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    std_pb.configure_run(&mut cfg);
+    let eng = compile_bytecode(&m).expect("compile bytecode");
+    let out = run(eng, 0, &[], cfg);
     assert_eq!(
-        r,
-        vec![Value::I32(7)],
+        out.exit,
+        ContextExit::Returned(vec![7]),
         "__vm_cap(5) == __vm_blocking_handle()"
     );
 }

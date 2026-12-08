@@ -315,7 +315,15 @@ fn add_wraps_two_complement() {
     assert_eq!(r, vec![Value::I32(i32::MIN)]);
 }
 
-// ---- §12 fibers: stack switching on the interpreter ----
+// ---- §12 fibers: stack switching on temen-runtime (Engine::Bytecode) ----
+
+fn run_fiber(m: &temen_ir::Module) -> temen_kernel::ContextExit {
+    let mut cfg = temen_runtime::RunConfig::default();
+    cfg.limits.fuel = 1_000_000;
+    temen_runtime::run_module(m, 0, &[], cfg)
+        .expect("bytecode compile")
+        .exit
+}
 
 #[test]
 fn fiber_suspend_then_resume_threads_values() {
@@ -344,17 +352,10 @@ fn fiber_suspend_then_resume_threads_values() {
         }\n";
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut fuel = 1_000_000u64;
-    let r = run(&m, 0, &[], &mut fuel).unwrap();
     // (status=SUSPENDED=0, yielded=10), (status=RETURNED=1, returned=107).
     assert_eq!(
-        r,
-        vec![
-            Value::I32(0),
-            Value::I64(10),
-            Value::I32(1),
-            Value::I64(107)
-        ]
+        run_fiber(&m),
+        temen_kernel::ContextExit::Returned(vec![0, 10, 1, 107])
     );
 }
 
@@ -395,9 +396,10 @@ fn fiber_generator_loop_sums_a_sequence() {
         }\n";
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut fuel = 1_000_000u64;
-    let r = run(&m, 0, &[], &mut fuel).unwrap();
-    assert_eq!(r, vec![Value::I64(1 + 2 + 3 + 4)]);
+    assert_eq!(
+        run_fiber(&m),
+        temen_kernel::ContextExit::Returned(vec![1 + 2 + 3 + 4])
+    );
 }
 
 #[test]
@@ -439,11 +441,12 @@ fn fiber_nested_resume_chain() {
         }\n";
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut fuel = 1_000_000u64;
-    let r = run(&m, 0, &[], &mut fuel).unwrap();
     // First root resume: A resumes B (B yields 11), A suspends yielding 11 -> root sees 11.
     // Second root resume: A resumes B again (B returns 22), A returns 22 -> root sees 22.
-    assert_eq!(r, vec![Value::I64(11), Value::I64(22)]);
+    assert_eq!(
+        run_fiber(&m),
+        temen_kernel::ContextExit::Returned(vec![11, 22])
+    );
 }
 
 #[test]
@@ -468,10 +471,9 @@ fn fiber_resume_after_return_is_spent() {
         }\n";
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut fuel = 1_000_000u64;
     assert_eq!(
-        run(&m, 0, &[], &mut fuel),
-        Ok(vec![Value::I32(temen_ir::errno::EBADF as i32)])
+        run_fiber(&m),
+        temen_kernel::ContextExit::Returned(vec![temen_ir::errno::EBADF])
     );
 }
 
@@ -487,8 +489,10 @@ fn fiber_suspend_at_root_traps() {
         }\n";
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut fuel = 1_000_000u64;
-    assert_eq!(run(&m, 0, &[], &mut fuel), Err(Trap::FiberFault));
+    assert_eq!(
+        run_fiber(&m),
+        temen_kernel::ContextExit::Trapped(temen_kernel::Trap::FiberFault)
+    );
 }
 
 #[test]
@@ -505,8 +509,10 @@ fn fiber_forged_handle_is_inert() {
         }\n";
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut fuel = 1_000_000u64;
-    assert_eq!(run(&m, 0, &[], &mut fuel), Err(Trap::FiberFault));
+    assert_eq!(
+        run_fiber(&m),
+        temen_kernel::ContextExit::Trapped(temen_kernel::Trap::FiberFault)
+    );
 }
 
 // ---- the verifier must reject ill-typed / ill-formed modules (fail-closed) ----

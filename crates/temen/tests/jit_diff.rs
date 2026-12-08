@@ -4,7 +4,7 @@
 //! escape-freedom argument leans on, so it is wired up alongside the very first JIT
 //! slice and grows with the lowering.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_interp::{run, Trap, Value};

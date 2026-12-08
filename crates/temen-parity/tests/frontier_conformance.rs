@@ -9,7 +9,7 @@
 //! | nesting | `Instantiator` op 17 (`instantiate_rec`) re-grant admission on `temen-runtime` |
 //! | durability (non-probe rows & `Module` attestation) | `validate_durable_cut` + v56 snapshot capture on `temen-runtime` |
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 mod support;
 

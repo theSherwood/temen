@@ -20,7 +20,7 @@
     all(windows, target_arch = "x86_64")
 ))]
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{Module, SpawnRec};

@@ -12,7 +12,7 @@
 //! - **canonical futex keys across windows**: `atomic.wait`/`notify` in different windows key on
 //!   the backing identity and rendezvous.
 
-#[path = "../../temen-interp/tests/support/pipeline.rs"]
+#[path = "support/pipeline.rs"]
 mod pipeline;
 
 use temen_ir::{handles, Module, DEFAULT_RESERVED_LOG2};

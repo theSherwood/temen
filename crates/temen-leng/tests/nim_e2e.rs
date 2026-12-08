@@ -3755,7 +3755,7 @@ int main(void) {
 }
 "#;
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 /// The parent, over `(Instantiator, AddressSpace, Nim producer, C module, Budget)`: it mints a 64 KiB
@@ -4031,7 +4031,13 @@ fn nimonys_thread_tests_run_on_every_engine() {
     // every vCPU on one thread, the JIT the host's workers (#2254).
     let pool4_out = "workers: 4 sum: 499500\n".to_string();
     let pool4 = ("pool4", POOL4.to_string(), [pool4_out.clone(), pool4_out]);
-    let workers = format!("{}\n", temen_interp::pool_workers());
+    let workers = format!(
+        "{}\n",
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 32)
+    );
     let cpus = (
         "cpus",
         "import std / [cpuinfo, syncio]\necho countProcessors()\n".to_string(),

@@ -26,6 +26,7 @@ temen-posix-abi = { path = "../temen-posix-abi" }
 [dev-dependencies]
 temen-verify = { path = "../temen-verify" }
 temen-interp = { path = "../temen-interp" }
+temen-mem = { path = "../temen-mem" }
 temen-kernel = { path = "../temen-kernel" }
 temen-runtime = { path = "../temen-runtime" }
 # The durable transform + shadow-arena window helpers, and the freeze/thaw codec: `--shadow-arena`

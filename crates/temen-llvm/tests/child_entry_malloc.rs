@@ -11,10 +11,9 @@
 
 #![cfg(target_os = "linux")]
 
-use temen_interp::{Host, Value};
-
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
+use temen_ir::handles;
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{compile_bytecode, run, GrantKind, InitialGrant, RunConfig, RunMode};
 
 // A child-entry Rust guest that allocates. `malloc`/`free` externs + a `GlobalAlloc` over them make the
 // on-ramp link its `vm_map`-backed heap; the `Vec` growth exercises it. Returns
@@ -91,20 +90,37 @@ fn child_entry_malloc_grows_heap_in_its_window() {
     temen_verify::verify_module(&child).expect("child verifies");
 
     let parent = temen_run::conductor(&[], &[]);
-    let powerbox = || {
-        let mut host = Host::new();
-        let inst = host.grant_instantiator();
-        let modh = host.grant_module(&child);
-        let budget = host.grant_budget(-1, -1, -1);
-        (host, [inst, modh, budget].map(Value::I32).to_vec())
-    };
-    for driver in drivers::ALL {
-        let ran = drivers::run_on(driver, &parent, &powerbox)
-            .unwrap_or_else(|| panic!("{driver:?} declined the conductor"));
+    let parent_eng = compile_bytecode(&parent).expect("compile conductor");
+    let child_eng = compile_bytecode(&child).expect("compile child");
+    let args = [
+        i64::from(handles::pack(0, 1)),
+        i64::from(handles::pack(1, 1)),
+        i64::from(handles::pack(2, 1)),
+    ];
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let cfg = RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(child_eng.clone()),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::BudgetLimits(Limits::default()),
+                },
+            ],
+            ..RunConfig::default()
+        };
+        let out = run(parent_eng.clone(), 0, &args, cfg);
         assert_eq!(
-            ran.result,
-            Ok(vec![Value::I64(0), Value::I64(4950)]),
-            "{driver:?}: the allocating child grew its heap (sum 0..100) and joined its result"
+            out.exit,
+            ContextExit::Returned(vec![0, 4950]),
+            "{mode:?}: the allocating child grew its heap (sum 0..100) and joined its result"
         );
     }
 }

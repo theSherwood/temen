@@ -14,7 +14,7 @@ use temen_runtime::{
 };
 use temen_text::parse_module;
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 /// `_start`: resolve the granted `"vm"` Instantiator, `"budget"` and `"child"` by name, spawn the

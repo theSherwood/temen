@@ -9,7 +9,7 @@
 //! index-carrying or window-coordinate cap) still fails the whole spawn closed (`CapFault`) at the
 //! record's grant-list validation.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use std::sync::Arc;

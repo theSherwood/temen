@@ -5,7 +5,7 @@
 //! includes these by `#[path]` rather than copying them.
 #![allow(dead_code)] // each including binary uses a different subset
 
-#[path = "../../../temen-interp/tests/support/rec.rs"]
+#[path = "../../../temen-runtime/tests/support/rec.rs"]
 pub mod rec;
 
 use temen_ir::{handles, Module, SpawnRec};

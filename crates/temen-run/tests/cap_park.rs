@@ -37,7 +37,7 @@ use temen_runtime::{
     GrantKind, InitialGrant, OpParks, RunConfig, RunMode,
 };
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 /// How many ticks a wait waits for.

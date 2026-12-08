@@ -15,8 +15,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "legacy-host")]
-use temen_interp::{Host, HostProc};
 use temen_ir::Value;
 use temen_ir::{cap_id, Module, ValType};
 use temen_kernel::{
@@ -39,10 +37,6 @@ use crate::{Backend, HostCap, Instance, Limits, Outcome, Run, RunConfig};
 /// Used by `tests/runtime_cutover.rs` to assert cutover paths actually run on `temen-runtime`.
 static RUNTIME_CUTOVER_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Monotonic diagnostic counter incremented each time a capability call falls back through
-/// `ExternalProcAdapter` instead of running as a native `CapHandler`.
-static EXTERNAL_PROC_ADAPTER_CALLS: AtomicU64 = AtomicU64::new(0);
-
 #[doc(hidden)]
 pub fn runtime_cutover_count() -> u64 {
     RUNTIME_CUTOVER_COUNT.load(Ordering::Acquire)
@@ -50,17 +44,13 @@ pub fn runtime_cutover_count() -> u64 {
 
 #[doc(hidden)]
 pub fn external_proc_adapter_calls() -> u64 {
-    EXTERNAL_PROC_ADAPTER_CALLS.load(Ordering::Acquire)
+    0
 }
 
 pub(crate) fn note_cutover() {
     RUNTIME_CUTOVER_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 
-#[cfg(feature = "legacy-host")]
-pub(crate) type IfaceGrantFn = Arc<dyn Fn(&mut Host, u64) -> i32 + Send + Sync>;
-#[cfg(feature = "legacy-host")]
-pub(crate) type ExternalProcFactory = Arc<dyn Fn() -> HostProc + Send + Sync>;
 pub(crate) type CapHandlerFactory = Arc<dyn Fn() -> Arc<dyn CapHandler> + Send + Sync>;
 
 /// Native `temen-runtime` grant descriptor attached to built-in [`HostCap`] constructors so
@@ -110,12 +100,6 @@ pub(crate) enum RuntimeGrant {
     },
     /// Empty `rebindable` import template (`HostCap::template`).
     Template { type_id: u32, op: u32 },
-    /// Grouped host-native interface provider (`HostCap::iface`).
-    #[cfg(feature = "legacy-host")]
-    Iface {
-        shape: Arc<Vec<(String, temen_ir::FuncType)>>,
-        grant: IfaceGrantFn,
-    },
     /// Native grouped host-native interface provider (`HostCap::iface_of`) backed by either a
     /// `StdPowerbox` handle (`handler: None`) or a native [`CapHandler`] (`handler: Some`).
     IfaceNative {
@@ -126,20 +110,11 @@ pub(crate) enum RuntimeGrant {
     },
     /// Native `temen-runtime` [`CapHandler`] capability (`mem_fs`, `host_fs`, `exec`, `net_cap`,
     /// `temen-capi` callbacks, `HostCap::cap_handler`) dispatched directly on `CapRouter` using
-    /// `temen_kernel::GuestMem` with zero `ExternalProcAdapter` overhead.
+    /// `temen_kernel::GuestMem`.
     CapHandler {
         op: u32,
         make: CapHandlerFactory,
         /// Non-`None` when multiple import names share one powerbox handle.
-        shared_key: Option<usize>,
-    },
-    #[cfg(feature = "legacy-host")]
-    /// Legacy external `HostProc` callback routed through `ExternalProcAdapter` (only for caller-
-    /// provided `HostCap::host_proc` closures not yet migrated to `HostCap::cap_handler`).
-    ExternalProc {
-        op: u32,
-        make: ExternalProcFactory,
-        /// Non-`None` for `SharedHostProc` so multiple import names share one powerbox handle.
         shared_key: Option<usize>,
     },
     /// Native `temen-posix` personality (`posix_cap` / `posix_cap_terminal`).
@@ -165,12 +140,6 @@ pub(crate) enum RuntimeGrant {
     },
 }
 
-#[cfg(feature = "legacy-host")]
-#[path = "runtime_bridge_legacy.rs"]
-mod legacy;
-#[cfg(feature = "legacy-host")]
-pub(crate) use legacy::*;
-
 thread_local! {
     static LAST_TWIN_TRAPS: std::cell::RefCell<Vec<(i32, KernelTrap)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -183,8 +152,6 @@ pub fn last_twin_traps() -> Vec<(i32, KernelTrap)> {
 
 pub(crate) fn publish_runtime_twin_traps(traps: &[(i32, KernelTrap)]) {
     LAST_TWIN_TRAPS.with(|c| *c.borrow_mut() = traps.to_vec());
-    #[cfg(feature = "legacy-host")]
-    legacy::publish_legacy_twin_traps(traps);
 }
 
 /// Native `CapHandler` backing `Instance::with_mem_hooks` on `temen-runtime`.
@@ -217,7 +184,6 @@ impl CapHandler for MemHookCapHandler {
 /// Process-wide OS mappings (#2268 `maps_pool`) and virtual address space (#2305 `reserved_pool`)
 /// admission guard. Holds the run's root activation against the shared process pools until dropped,
 /// refusing admission with `ThreadFault` before window allocation when the process pool is full.
-/// Moves into `temen-mem` / `temen-runtime` when `temen-interp` is retired in Stage 3c-2.
 struct PoolGuard {
     maps: u64,
     reserved: u64,
@@ -236,13 +202,6 @@ impl PoolGuard {
             temen_ir::window_runs_bound(&module.data, false).saturating_sub(temen_ir::WINDOW_RUNS);
         let maps = temen_kernel::MAPS_PER_DOMAIN + runs + temen_kernel::MAPS_PER_VCPU;
         Self::acquire_counts(maps, reserved).ok_or_else(crate::no_room_for_run)
-    }
-
-    #[cfg(feature = "legacy-host")]
-    fn acquire_window(window: temen_interp::RootWindow) -> Option<Self> {
-        let runs = window.runs.saturating_sub(temen_ir::WINDOW_RUNS);
-        let maps = temen_kernel::MAPS_PER_DOMAIN + runs + temen_kernel::MAPS_PER_VCPU;
-        Self::acquire_counts(maps, window.reserved)
     }
 
     fn acquire_counts(maps: u64, reserved: u64) -> Option<Self> {
@@ -379,37 +338,15 @@ fn snapshot_low_window(mem: Option<&dyn GuestMem>, cap: usize) -> Vec<u8> {
 /// Output collectors paired with a native `temen-runtime` [`RuntimeConfig`].
 struct NativeOutputs {
     std_pb: Arc<StdPowerbox>,
-    #[cfg(feature = "legacy-host")]
-    iface_adapters: Vec<Arc<IfaceHostAdapter>>,
 }
 
 impl NativeOutputs {
     fn drain_outputs(&self) -> (Vec<u8>, Vec<u8>) {
-        #[allow(unused_mut)]
-        let mut stdout = self.std_pb.take_stdout();
-        #[allow(unused_mut)]
-        let mut stderr = self.std_pb.take_stderr();
-        #[cfg(feature = "legacy-host")]
-        for ad in &self.iface_adapters {
-            let (o, e) = ad.take_outputs();
-            stdout.extend_from_slice(&o);
-            stderr.extend_from_slice(&e);
-        }
-        (stdout, stderr)
+        (self.std_pb.take_stdout(), self.std_pb.take_stderr())
     }
 
     fn peek_outputs(&self) -> (Vec<u8>, Vec<u8>) {
-        #[allow(unused_mut)]
-        let mut stdout = self.std_pb.stdout();
-        #[allow(unused_mut)]
-        let mut stderr = self.std_pb.stderr();
-        #[cfg(feature = "legacy-host")]
-        for ad in &self.iface_adapters {
-            let h = ad.host.lock().unwrap_or_else(|e| e.into_inner());
-            stdout.extend_from_slice(&h.stdout_bytes());
-            stderr.extend_from_slice(&h.stderr_bytes());
-        }
-        (stdout, stderr)
+        (self.std_pb.stdout(), self.std_pb.stderr())
     }
 }
 
@@ -484,7 +421,6 @@ fn wire_host_cap(
     code_cache: Option<&Arc<CodeCache>>,
     cfg: &mut RuntimeConfig,
     router: &mut CapRouter,
-    #[cfg(feature = "legacy-host")] iface_adapters: &mut Vec<Arc<IfaceHostAdapter>>,
     shared_handles: &mut HashMap<usize, (String, i32)>,
     next_inner_handle: &mut i32,
     posix_attached: &mut Option<(temen_posix::Posix, bool)>,
@@ -648,32 +584,6 @@ fn wire_host_cap(
             });
             Some(rule)
         }
-        #[cfg(feature = "legacy-host")]
-        RuntimeGrant::Iface { shape, grant } => {
-            let mut host = Host::new();
-            let host_handle = (grant)(&mut host, win);
-            let tid = host.type_id_of(host_handle)?;
-            let inner = *next_inner_handle;
-            *next_inner_handle += 1;
-            let adapter = Arc::new(IfaceHostAdapter {
-                host: Mutex::new(host),
-                host_handle,
-            });
-            router.route_handle(tid, inner, Arc::clone(&adapter) as Arc<dyn CapHandler>);
-            iface_adapters.push(adapter);
-            let (op_names, op_sigs): (Vec<String>, Vec<temen_ir::FuncType>) =
-                shape.iter().cloned().unzip();
-            cfg.initial_grants.push(InitialGrant {
-                name: name.to_string(),
-                kind: GrantKind::HostVtable {
-                    type_id: tid,
-                    inner_handle: inner,
-                    vtable: Arc::new((op_names, op_sigs)),
-                },
-            });
-            // Grouped HostVtable auto-binds via `Powerbox::bind_imports_with_rules` step 1.
-            Some(None)
-        }
         RuntimeGrant::IfaceNative {
             shape,
             type_id,
@@ -711,27 +621,6 @@ fn wire_host_cap(
             *shared_key,
             for_import_slot,
             || (make)(),
-            cfg,
-            router,
-            shared_handles,
-            next_inner_handle,
-        )),
-        #[cfg(feature = "legacy-host")]
-        RuntimeGrant::ExternalProc {
-            op,
-            make,
-            shared_key,
-        } => Some(wire_host_proc_handler(
-            name,
-            *op,
-            *shared_key,
-            for_import_slot,
-            || {
-                Arc::new(ExternalProcAdapter {
-                    proc_fn: Arc::new(Mutex::new(Some((make)()))),
-                    signal_hooks: None,
-                }) as Arc<dyn CapHandler>
-            },
             cfg,
             router,
             shared_handles,
@@ -863,8 +752,6 @@ fn build_native_setup(
         ..RuntimeConfig::default()
     };
 
-    #[cfg(feature = "legacy-host")]
-    let mut iface_adapters = Vec::new();
     let mut shared_handles = HashMap::new();
     let mut next_inner_handle = 100i32;
     let mut posix_attached: Option<(temen_posix::Posix, bool)> = None;
@@ -907,8 +794,6 @@ fn build_native_setup(
                     code_cache,
                     &mut cfg,
                     &mut router,
-                    #[cfg(feature = "legacy-host")]
-                    &mut iface_adapters,
                     &mut shared_handles,
                     &mut next_inner_handle,
                     &mut posix_attached,
@@ -1008,8 +893,6 @@ fn build_native_setup(
             code_cache,
             &mut cfg,
             &mut router,
-            #[cfg(feature = "legacy-host")]
-            &mut iface_adapters,
             &mut shared_handles,
             &mut next_inner_handle,
             &mut posix_attached,
@@ -1032,11 +915,7 @@ fn build_native_setup(
 
     Some(NativeRunSetup {
         cfg,
-        outputs: NativeOutputs {
-            std_pb,
-            #[cfg(feature = "legacy-host")]
-            iface_adapters,
-        },
+        outputs: NativeOutputs { std_pb },
     })
 }
 

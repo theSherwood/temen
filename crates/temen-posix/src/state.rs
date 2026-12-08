@@ -33,33 +33,9 @@ use super::*;
 /// each live fork twin's process rides after the root's.
 const VERSION: u8 = 2;
 
-/// #1688 — the first byte of a fork twin's entry state, which no version takes.
-#[cfg_attr(not(feature = "legacy-host"), allow(dead_code))]
-const TWIN: u8 = 0x80;
-
 /// Why a restore refused the bytes: they are not this format, or not well formed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StateError;
-
-/// #1688 — what a fork twin's personality entry captures: which process it is. Its process rides
-/// with the world, in the root's entry.
-#[cfg_attr(not(feature = "legacy-host"), allow(dead_code))]
-pub(crate) fn twin_marker(pid: i32) -> Vec<u8> {
-    let mut b = Writer(vec![TWIN]);
-    b.ileb(pid as i64);
-    b.0
-}
-
-/// The pid a [`twin_marker`] names, or `None` for any other state.
-#[cfg_attr(not(feature = "legacy-host"), allow(dead_code))]
-pub(crate) fn twin_of(bytes: &[u8]) -> Option<i32> {
-    let mut r = Reader(bytes);
-    if r.u8().ok()? != TWIN {
-        return None;
-    }
-    let pid = r.i32().ok()?;
-    r.0.is_empty().then_some(pid)
-}
 
 /// The descriptions the processes' fd tables share, in first-appearance order across them.
 #[derive(Default)]
@@ -815,30 +791,6 @@ mod tests {
         back.restore_state(&seeded().capture_state())
             .expect("restore");
         assert_eq!(back.root.lock().unwrap().stopped_sig, None);
-    }
-
-    /// A stopped job's stop rides, and the thawed run's engine hears of it the moment it installs its
-    /// stop mirror, so the domain parks at its first op instead of running on.
-    #[cfg(feature = "legacy-host")]
-    #[test]
-    fn a_restored_stop_reaches_the_engine_when_the_run_installs_its_mirror() {
-        let posix = seeded();
-        posix.root.lock().unwrap().stopped_sig = Some(19);
-        let back = Posix::from_state(&posix.capture_state()).expect("restore");
-        let applied: Arc<Mutex<Vec<bool>>> = Arc::default();
-        let log = Arc::clone(&applied);
-        let (door, _) = cap_signal_source(&back);
-        door.set_stop_apply(Arc::new(move |s| log.lock().unwrap().push(s)));
-        assert_eq!(
-            *applied.lock().unwrap(),
-            vec![true],
-            "the stop was published"
-        );
-
-        // An in-session rewind to a running state publishes the continue.
-        back.restore_state(&seeded().capture_state())
-            .expect("restore");
-        assert_eq!(*applied.lock().unwrap(), vec![true, false]);
     }
 
     #[test]

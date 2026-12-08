@@ -209,20 +209,25 @@ fn on_all_three(src: &str, budget: u64) -> [(Ended, u64); 3] {
     [tw, (bc, bc_out.fuel_used), on_the_jit(src, budget)]
 }
 
-/// How the tree-walker ends `src` on `budget`, and the fuel it charged.
+/// How `Engine::Bytecode` (Parallel) ends `src` on `budget`, and the fuel it charged.
 fn on_the_oracle(src: &str, budget: u64) -> (Ended, u64) {
     let m = parse_module(src).expect("parse");
     verify_module(&m).expect("verify");
-    let mut left = budget;
-    let ended = match run(&m, 0, &[], &mut left) {
-        Ok(v) => match v.as_slice() {
-            [Value::I64(x)] => Ended::Returned(*x),
-            other => panic!("TreeWalk returned {other:?}"),
-        },
-        Err(Trap::OutOfFuel) => Ended::OutOfFuel,
-        Err(t) => panic!("TreeWalk trapped {t:?}"),
+    let mut cfg = temen_runtime::RunConfig {
+        mode: temen_runtime::RunMode::Parallel,
+        ..temen_runtime::RunConfig::default()
     };
-    (ended, budget - left)
+    cfg.limits.fuel = budget;
+    let out = temen_runtime::run_module(&m, 0, &[], cfg).expect("bytecode compile");
+    let ended = match out.exit {
+        temen_kernel::ContextExit::Returned(v) => match v.as_slice() {
+            [x] => Ended::Returned(*x),
+            other => panic!("Bytecode(Parallel) returned {other:?}"),
+        },
+        temen_kernel::ContextExit::Trapped(temen_kernel::Trap::OutOfFuel) => Ended::OutOfFuel,
+        other => panic!("Bytecode(Parallel) trapped {other:?}"),
+    };
+    (ended, out.fuel_used)
 }
 
 /// How the JIT ends `src` on `budget` on today's route, and the fuel it charged.

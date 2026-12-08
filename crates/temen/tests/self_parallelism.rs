@@ -3,7 +3,7 @@
 //! parallelism in `RunMode::Parallel`, and 1 in `RunMode::Cooperative`), bounded by its D66 lane
 //! cap (`Limits::lanes`).
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, Module, SpawnRec, DEFAULT_RESERVED_LOG2};

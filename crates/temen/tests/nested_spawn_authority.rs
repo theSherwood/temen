@@ -8,7 +8,7 @@
 //! the spawn machinery itself is known to work.
 #![cfg(unix)]
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{cap_id, handles, Module, SpawnRec};

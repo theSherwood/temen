@@ -32,11 +32,11 @@ use temen::kernel::{ContextExit, Trap};
 use temen::runtime::{
     compile_bytecode,
     driver::{CoopPump, PumpStep},
+    host_page_size,
     powerbox::{GrantKind, InitialGrant},
     tierup::{ProgramEmit, TierUpConfig},
-    RunConfig,
+    Region, RunConfig,
 };
-use temen_interp::{host_page_size, Region};
 use temen_wasm_jit::{compile_module_tierup, TRAP_MEMORY_FAULT, TRAP_OUT_OF_FUEL};
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
 

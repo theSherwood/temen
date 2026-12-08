@@ -143,17 +143,9 @@ fn reactor_run(m: &temen_ir::Module, arg: i64) -> i64 {
                 let win_slice = mem.data(&caller)
                     [WIN_BASE as usize..WIN_BASE as usize + WIN_SIZE as usize]
                     .to_vec();
-                let mut host = temen_interp::Host::new();
                 let mut fuel = u64::MAX;
-                let (res, cap) = temen_interp::run_capture_reserved_with_host(
-                    &mod_cb,
-                    func as u32,
-                    &args,
-                    &mut fuel,
-                    &win_slice,
-                    WIN_SIZE.trailing_zeros() as u8,
-                    &mut host,
-                );
+                let (res, cap) =
+                    temen_interp::run_capture(&mod_cb, func as u32, &args, &mut fuel, &win_slice);
                 match res {
                     Ok(vals) => {
                         let data = mem.data_mut(&mut caller);

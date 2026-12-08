@@ -303,7 +303,8 @@ fn wasm_dwarf_ingests_module_scoped_globals() {
 fn wasm_global_reads_its_value_at_runtime() {
     // The fixed linear address maps to the window directly, so the data-segment value reads back: at
     // `bump`'s entry the global `counter` holds its initializer 7.
-    use temen_interp::{Inspector, IrPc, Stop, Value, VarValue};
+    use temen_runtime::debug::{IrPc, VarValue};
+    use temen_runtime::{compile_bytecode, DebugStop, RunConfig, RuntimeDebugSession};
 
     let t = temen_wasm::transpile(GLOBALS).expect("transpile");
     temen_verify::verify_module(&t.module).expect("verify");
@@ -314,22 +315,25 @@ fn wasm_global_reads_its_value_at_runtime() {
         .expect("bump export")
         .1;
 
-    let mut insp = Inspector::attach(&t.module, bump, &[Value::I32(10)], 5_000_000);
-    insp.set_breakpoint(IrPc {
-        module: 0,
+    let eng = compile_bytecode(&t.module).expect("compile");
+    let mut cfg = RunConfig::default();
+    cfg.limits.fuel = 5_000_000;
+    let mut dbg = RuntimeDebugSession::new(eng, bump, &[10], cfg).expect("debug sess");
+    let bp = IrPc {
         func: bump,
         block: 0,
         inst: 0,
-    });
-    assert!(
-        matches!(insp.run_until_stop(), Stop::Break { .. }),
+    };
+    dbg.add_breakpoint(bp);
+    assert_eq!(
+        dbg.run_until_stop(),
+        DebugStop::Breakpoint(bp),
         "stopped at bump entry"
     );
-    let v = insp.read_var(0, "counter", 4).expect("counter readable");
+    let v = dbg.read_var(0, "counter", 4).expect("counter readable");
     let got = match v {
         VarValue::Bytes(b) => i32::from_le_bytes(b[..4].try_into().unwrap()),
-        VarValue::Value(Value::I32(n)) => n,
-        other => panic!("unexpected {other:?}"),
+        VarValue::Reg(r) => r.i32(),
     };
     assert_eq!(got, 7, "counter's initializer read through the global");
 }

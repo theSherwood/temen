@@ -37,7 +37,7 @@ use temen_verify::verify_module;
 mod chibicc_mod;
 use chibicc_mod::chibicc;
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 /// Native `temen-runtime` host builder for the manager-topology fork tests.

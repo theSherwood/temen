@@ -1009,16 +1009,14 @@ fn ir_once(kernel: &str, engine: &str, n: i32) {
             assert_eq!(got, want_i64, "{kernel} on the {engine}");
         }
         "tree-walker" => {
+            assert_ne!(
+                kernel, "hostcall",
+                "hostcall runs on temen-runtime (bytecode), not the stateless OpOracle"
+            );
             let mut fuel = u64::MAX;
-            let r = if kernel == "hostcall" {
-                let (mut host, handle) = hostcall_host();
-                let args = [Value::I32(handle), Value::I32(n)];
-                temen_interp::run_with_host(&m, 0, &args, &mut fuel, &mut host)
-            } else {
-                temen_interp::run(&m, 0, &[Value::I32(n)], &mut fuel)
-            };
+            let r = temen_interp::run(&m, 0, &[Value::I32(n)], &mut fuel);
             let want = match kernel {
-                "alu" | "call" | "call_indirect" | "mem" | "hostcall" | "tls" => {
+                "alu" | "call" | "call_indirect" | "mem" | "tls" => {
                     vec![Value::I32(want_i64 as i32)]
                 }
                 _ => vec![Value::I64(want_i64)],
@@ -1076,21 +1074,6 @@ block 2 (v11: i32) {
   }
 }
 "#;
-
-/// A host whose one capability (type 13, the `HOSTCALL` kernel's) adds 1 to its argument.
-fn hostcall_host() -> (temen_interp::Host, i32) {
-    use temen_interp::{CapState, Host, HostProcGrant, ProcHandler};
-    let mut host = Host::new();
-    let handle = host.grant_host_proc(HostProcGrant::new(
-        ProcHandler::Sync(Box::new(
-            |_op: u32, args: &[i64], out: &mut [i64], _mem, _| {
-                temen_interp::put_results(out, &[args[0] + 1])
-            },
-        )),
-        CapState::Stateless,
-    ));
-    (host, handle)
-}
 
 fn ir_from_text(src: &str) -> ir::Module {
     temen::text::parse_module(src).expect("corpus program must parse")

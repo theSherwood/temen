@@ -52,7 +52,7 @@ use wasmi::{
 
 #[path = "support/pg_heap.rs"]
 mod pg_heap;
-#[path = "../../crates/temen-interp/tests/support/rec.rs"]
+#[path = "../../crates/temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 /// The coop session statics are process-global (single-threaded wasm by design) — serialize the tests

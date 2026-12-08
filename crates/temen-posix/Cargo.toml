@@ -10,18 +10,11 @@ publish = false
 # the guest reaches the personality only through a masked, type-checked capability handle. Generalizes
 # the WASI shim from a WASI subset to the POSIX subset BusyBox/Bash link against.
 
-[features]
-default = []
-# Legacy `temen-interp::Host` compatibility shim (retired in Stage 3c-B4).
-# Zero production crates enable this feature.
-legacy-host = ["dep:temen-interp"]
-
 [dependencies]
 temen-ir = { path = "../temen-ir" }
 temen-kernel = { path = "../temen-kernel" }
 temen-runtime = { path = "../temen-runtime", default-features = false }
 temen-posix-abi = { path = "../temen-posix-abi" }
-temen-interp = { path = "../temen-interp", optional = true }
 # #763 — `execve` recognizes a runnable module's encoding (and reads its declared window) in a file.
 temen-encode = { path = "../temen-encode" }
 
@@ -30,7 +23,3 @@ temen-text = { path = "../temen-text" }
 temen-verify = { path = "../temen-verify" }
 temen-durable = { path = "../temen-durable" }
 temen-runtime = { path = "../temen-runtime" }
-
-[[test]]
-name = "fork_bind"
-required-features = ["legacy-host"]

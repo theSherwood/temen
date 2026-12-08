@@ -11,7 +11,7 @@
 //! Driven by the `fork_diff` libFuzzer target and a stable seed-sweep test (`fork_fuzz.rs`).
 #![allow(dead_code)]
 
-#[path = "../../../temen-interp/tests/support/rec.rs"]
+#[path = "../../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use std::sync::Arc;
