@@ -974,7 +974,6 @@ name = "temen-posix"
 version = "0.0.0"
 dependencies = [
  "temen-encode",
- "temen-interp",
  "temen-ir",
  "temen-kernel",
  "temen-posix-abi",
@@ -998,7 +997,6 @@ dependencies = [
  "temen-encode",
  "temen-exec",
  "temen-fs",
- "temen-interp",
  "temen-ir",
  "temen-jit",
  "temen-kernel",
@@ -1034,7 +1032,6 @@ name = "temen-snapshot"
 version = "0.0.0"
 dependencies = [
  "temen-encode",
- "temen-interp",
  "temen-ir",
 ]
 

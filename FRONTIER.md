@@ -16,13 +16,13 @@ INVARIANTS.md #14 says an accepted capability must hold across **seven axes**. `
 
 ## Axes
 
-- **nesting** — can a §14 child hold it? (`Host::can_regrant`) *(conformance-tested)*
-- **durability** — the oracle's answer when frozen and thawed (the tree-walker, the pump, the Cranelift JIT)? Rows no probe mints: `capture_durable_handles` *(conformance-tested)*
-- **backend** — the oracle's answer on the bytecode pump, the Cranelift JIT and the wasm-JIT? (see OPS_PARITY.md for op-level detail) *(conformance-tested)*
+- **nesting** — can a §14 child hold it? (`temen_runtime::powerbox::can_regrant`) *(conformance-tested)*
+- **durability** — the reference answer when frozen and thawed (the pump, the Cranelift JIT)? Rows no probe mints: `validate_durable_cut` *(conformance-tested)*
+- **backend** — the reference answer on the bytecode pump, the Cranelift JIT and the wasm-JIT? (see OPS_PARITY.md for op-level detail) *(conformance-tested)*
 - **target** — same on native / wasm32 / Windows?
-- **concurrency** — the oracle's answer on the pump (every task on one thread) and on executor 2 (a thread per task)? *(conformance-tested)*
+- **concurrency** — the reference answer on the pump (every task on one thread) and on executor 2 (a thread per task)? *(conformance-tested)*
 - **code origin** — usable from a §22 guest-JIT unit as from the base module? *(conformance-tested)*
-- **debugger** — the oracle's answer under a debugger (the tree-walk Inspector, the bytecode debug scheduler)? *(conformance-tested)*
+- **debugger** — the reference answer under a debugger (the bytecode debug scheduler)? *(conformance-tested)*
 
 ## Matrix
 

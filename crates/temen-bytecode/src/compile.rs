@@ -1634,6 +1634,16 @@ fn compile_func(
             pc_to_ir.push((bi as u32, ii as u32));
         }
 
+        if m.memory.as_ref().and_then(|mem| mem.shadow).is_some()
+            && matches!(
+                &b.term,
+                Terminator::Br { .. } | Terminator::BrIf { .. } | Terminator::BrTable { .. }
+            )
+        {
+            ops.push(BcOp::DurableShadowBase { dst: u32::MAX });
+            pc_to_ir.push((bi as u32, b.insts.len() as u32));
+        }
+
         let term = match &b.term {
             Terminator::Br { target, args } => {
                 let edge = push_edge(

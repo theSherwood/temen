@@ -47,8 +47,6 @@
 //! on each axis this file runs but `durability`, where the codec's classifier decides them
 //! (`frontier_conformance.rs`).
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "support/run_probes.rs"]
 mod probes;
 #[path = "../../temen-interp/tests/support/rec.rs"]
@@ -61,8 +59,9 @@ use std::sync::mpsc;
 
 use probes::{Embedder, Outside};
 use runners::{once, way, End, Guest, Setup, Way, BOUND};
-use support::capability_probe::{probe_module_with, rows, Mint, Row, MAX_ARGC, PROBE_BEYOND};
-use temen_interp::{Host, Value};
+use support::capability_probe::{
+    probe_module_with, rows, Mint, ProbeBox, Row, MAX_ARGC, PROBE_BEYOND,
+};
 use temen_ir::Module;
 use temen_parity::frontier::{capability_axes, Axis, Capability};
 use temen_parity::run_modes::{fold_status, Config, Executor, Property};
@@ -151,9 +150,9 @@ fn swept(cap: Capability, runners: Vec<Config>) -> Vec<Run> {
 fn sweep(row: &Row, runners: &[Config], ran: &dyn Fn()) -> Vec<Run> {
     let mut out = Vec::new();
     for mint in &row.mints {
-        let setup = |_: &Module, _: &Embedder| -> (Host, Vec<Value>) {
-            let (host, handle, _) = mint();
-            (host, vec![Value::I32(handle)])
+        let setup = |_: &Module, _: &Embedder| -> (ProbeBox, Vec<i64>) {
+            let (pb, handle, _) = mint();
+            (pb, vec![i64::from(handle)])
         };
         for op in ops(row) {
             let mut reached = false;
@@ -187,10 +186,11 @@ fn sweep(row: &Row, runners: &[Config], ran: &dyn Fn()) -> Vec<Run> {
 /// reach: an empty interface's are all miscalled, and `Exit`'s ends the run. So the run calls a
 /// clock it is also granted, and freezes there with the handle in its powerbox.
 fn hold(mint: &Mint, runners: &[Config], ran: &dyn Fn(), out: &mut Vec<Run>) {
-    let setup = |_: &Module, _: &Embedder| -> (Host, Vec<Value>) {
-        let (mut host, _, _) = mint();
-        let clock = host.grant_clock();
-        (host, vec![Value::I32(clock)])
+    let setup = |_: &Module, _: &Embedder| -> (ProbeBox, Vec<i64>) {
+        let (mut pb, _, _) = mint();
+        pb.std_pb.set_stepping_clock_ns(0, 1);
+        let clock = pb.grant_clock();
+        (pb, vec![i64::from(clock)])
     };
     let durable: Vec<Config> = runners
         .iter()
@@ -209,8 +209,8 @@ fn hold(mint: &Mint, runners: &[Config], ran: &dyn Fn(), out: &mut Vec<Run>) {
     );
 }
 
-/// Run `m` over the powerbox `setup` builds on the oracle and on each of `runners`, and push the
-/// runs that had an answer to compare: whether any did. `ran` hears each run end.
+/// Run `m` over the powerbox `setup` builds on the reference pump and on each of `runners`, and
+/// push the runs that had an answer to compare: whether any did. `ran` hears each run end.
 fn compare(
     m: &Module,
     setup: &Setup,
@@ -225,7 +225,7 @@ fn compare(
         setup,
         outside: Outside::Nothing,
     };
-    let want = once(Way::OneShot(Executor::TreeWalk), &g, false, None);
+    let want = once(Way::OneShot(Executor::Pump), &g, false, None);
     ran();
     let mut reached = false;
     for &config in runners {
@@ -380,9 +380,9 @@ fn the_spawn_sweep_reaches_admission() {
         .map(|(_, i, v)| (*i, *v))
         .collect();
     let m = probe_module_with(row.iface, 17, 1, "i32", &real);
-    let setup = |_: &Module, _: &Embedder| -> (Host, Vec<Value>) {
-        let (host, handle, _) = mint();
-        (host, vec![Value::I32(handle)])
+    let setup = |_: &Module, _: &Embedder| -> (ProbeBox, Vec<i64>) {
+        let (pb, handle, _) = mint();
+        (pb, vec![i64::from(handle)])
     };
     let g = Guest {
         module: &m,

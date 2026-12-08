@@ -1,17 +1,5 @@
-//! **Durability overhead.** The durable-execution machinery (DURABILITY.md) rewrites a module
-//! (`transform_module`) to insert may-suspend safepoints + deterministic **back-edge polls**, so a
-//! running fiber can be frozen mid-loop, serialized, restored on a fresh host, and thawed to a
-//! bit-identical continuation. That power has a cost; this driver quantifies it on the interpreter:
-//!
-//!  1. **Steady-state tax** — per-iteration cost of running a durable (transformed) loop vs the same
-//!     loop un-transformed. This is the *always-on* price of being freezable (the back-edge poll: a
-//!     load of the control word + a not-taken branch each iteration), isolated by large/small-`n`
-//!     subtraction so per-call window setup cancels.
-//!  2. **Freeze / thaw** — the wall-time of actually checkpointing, decomposed: freeze (run to a
-//!     mid-loop checkpoint with the freeze armed, then unwind to the safepoint + spill the
-//!     loop-carried state into the window) and thaw (restore the image on a fresh host, rewind the
-//!     frame to the checkpoint, run to completion).
-//!  3. **Snapshot size** — the serialized window image a freeze produces.
+//! **Durability overhead.** Quantifies the steady-state poll tax and freeze/thaw wall time on
+//! `temen-runtime`'s bytecode engine.
 //!
 //! Run: cargo run --release --example durable_overhead -p temen-durable
 
@@ -22,10 +10,10 @@ use temen_durable::{
     arm_freeze_after_backedges, begin_thaw, init_durable_window, read_state, transform_module,
     STATE_UNWINDING,
 };
-use temen_interp::{run, run_capture_reserved_with_host, Host, Value};
 use temen_ir::{Memory, Module};
+use temen_kernel::Limits;
+use temen_runtime::{compile_bytecode, run, RunConfig, RunMode, RunOutput};
 
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
     temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 
@@ -34,12 +22,9 @@ const WINDOW: usize = 1 << SIZE_LOG2;
 const SMALL: i64 = 1_000;
 const LARGE: i64 = 2_000_000;
 
-// Each kernel is `(i64 n) -> (i64)`: loop `n` times carrying an accumulator across a back-edge (the
-// transform instruments the header). Two body weights bracket the overhead: `tight` maximizes the
-// *relative* poll tax (minimal body), `lcg` is a realistic arithmetic body.
 const KERNELS: &[(&str, &str)] = &[
     (
-        "tight", // acc += 1 — the poll is the dominant per-iter cost
+        "tight",
         r#"
 func (i64) -> (i64) {
 block 0 (v0: i64) {
@@ -60,7 +45,7 @@ block 2 (v9: i64) {
 "#,
     ),
     (
-        "lcg", // acc = acc*M + c — a realistic body; the poll is a smaller fraction
+        "lcg",
         r#"
 func (i64) -> (i64) {
 block 0 (v0: i64) {
@@ -94,9 +79,37 @@ fn parse(src: &str) -> Module {
     m
 }
 
-/// Min-of-reps wall time of `f`.
+fn capture_window(out: &RunOutput, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    if let Some(ref mem) = out.memory {
+        let page = mem.page_size().max(4096) as usize;
+        let total = len.min(mem.window_size() as usize);
+        let mut off = 0usize;
+        while off < total {
+            let chunk = (total - off).min(page);
+            let _ = mem.read_bytes(off as u64, &mut buf[off..off + chunk]);
+            off += chunk;
+        }
+    }
+    buf
+}
+
+fn run_cfg(win: Option<Vec<u8>>, durable: bool) -> RunConfig {
+    RunConfig {
+        mode: RunMode::Cooperative,
+        limits: Limits {
+            fuel: u64::MAX,
+            ..Limits::default()
+        },
+        reserved_size_log2: Some(SIZE_LOG2),
+        init_mem: win,
+        durable_run: Some(durable),
+        ..RunConfig::default()
+    }
+}
+
 fn best(reps: usize, mut f: impl FnMut()) -> f64 {
-    f(); // warm up
+    f();
     let mut b = f64::MAX;
     for _ in 0..reps {
         let t = Instant::now();
@@ -106,7 +119,6 @@ fn best(reps: usize, mut f: impl FnMut()) -> f64 {
     b
 }
 
-/// Per-iteration ns via the two-point `(T(LARGE) − T(SMALL)) / Δn` fit.
 fn per_iter(mut run_n: impl FnMut(i64)) -> f64 {
     let mut m = |n: i64| best(9, || run_n(n));
     (m(LARGE) - m(SMALL)) / (LARGE - SMALL) as f64
@@ -122,27 +134,17 @@ fn main() {
         temen_verify::verify_module(&orig).expect("verify original");
         let dur = transform_module(&orig).expect("transform");
         temen_verify::verify_module(&dur).expect("verify durable");
+        let orig_eng = compile_bytecode(&orig).expect("compile orig");
+        let dur_eng = compile_bytecode(&dur).expect("compile dur");
 
-        // 1. Steady-state: plain (un-transformed, no window) vs durable (transformed, unarmed window).
         let plain = per_iter(|n| {
-            let mut fuel = u64::MAX;
-            black_box(&run(&orig, 0, &[Value::I64(n)], &mut fuel));
+            let out = run(orig_eng.clone(), 0, &[n], run_cfg(None, false));
+            black_box(&out.exit);
         });
         let durable = per_iter(|n| {
-            let mut fuel = u64::MAX;
             let win = init_durable_window(WINDOW, TEST_ARENA);
-            let mut host = Host::new();
-            host.set_durable(true);
-            let r = run_capture_reserved_with_host(
-                &dur,
-                0,
-                &[Value::I64(n)],
-                &mut fuel,
-                &win,
-                SIZE_LOG2,
-                &mut host,
-            );
-            black_box(&r);
+            let out = run(dur_eng.clone(), 0, &[n], run_cfg(Some(win), true));
+            black_box(&out.exit);
         });
         let tax = durable - plain;
         println!(
@@ -151,73 +153,37 @@ fn main() {
         );
     }
 
-    // 2 + 3. Freeze and thaw decomposed + snapshot size, on the `lcg` kernel at a fixed checkpoint.
     let orig = parse(KERNELS[1].1);
     let dur = transform_module(&orig).expect("transform");
+    let dur_eng = compile_bytecode(&dur).expect("compile dur");
     let n = LARGE;
     let half = n / 2;
 
-    // Confirm the freeze lands mid-loop, and capture the snapshot the thaw will resume from.
     let mut probe = init_durable_window(WINDOW, TEST_ARENA);
     arm_freeze_after_backedges(&mut probe, TEST_ARENA, half);
-    let mut fuel = u64::MAX;
-    let mut host = Host::new();
-    host.set_durable(true);
-    let (_, snap) = run_capture_reserved_with_host(
-        &dur,
-        0,
-        &[Value::I64(n)],
-        &mut fuel,
-        &probe,
-        SIZE_LOG2,
-        &mut host,
-    );
+    let out = run(dur_eng.clone(), 0, &[n], run_cfg(Some(probe), true));
+    let snap = capture_window(&out, WINDOW);
     let froze = read_state(&snap, TEST_ARENA) == STATE_UNWINDING;
 
-    // FREEZE: run the first `half` back-edges, then unwind to the safepoint + spill into the window.
     let freeze = best(15, || {
         let mut win = init_durable_window(WINDOW, TEST_ARENA);
         arm_freeze_after_backedges(&mut win, TEST_ARENA, half);
-        let mut fuel = u64::MAX;
-        let mut host = Host::new();
-        host.set_durable(true);
-        let r = run_capture_reserved_with_host(
-            &dur,
-            0,
-            &[Value::I64(n)],
-            &mut fuel,
-            &win,
-            SIZE_LOG2,
-            &mut host,
-        );
-        black_box(&r);
+        let out = run(dur_eng.clone(), 0, &[n], run_cfg(Some(win), true));
+        black_box(&out.exit);
     });
 
-    // THAW: restore the snapshot on a fresh host, rewind the frame to the checkpoint, run to the end.
     let thaw = best(15, || {
         let mut img = snap.clone();
         begin_thaw(&mut img, TEST_ARENA, 0);
-        let mut fuel = u64::MAX;
-        let mut host = Host::new();
-        host.set_durable(true);
-        let r = run_capture_reserved_with_host(
-            &dur,
-            0,
-            &[Value::I64(n)],
-            &mut fuel,
-            &img,
-            SIZE_LOG2,
-            &mut host,
-        );
-        black_box(&r);
+        let out = run(dur_eng.clone(), 0, &[n], run_cfg(Some(img), true));
+        black_box(&out.exit);
     });
 
     println!(
         "\nfreeze / thaw (lcg, n={n}, checkpoint at the n/2 back-edge):{}\n  \
          freeze (run to n/2 + unwind + spill) : {:>9.1} µs\n  \
          thaw   (restore + rewind + run to n) : {:>9.1} µs\n  \
-         snapshot window image                : {} KiB serialized (full reserved window;\n  \
-         {:>38} the live loop-carried spill is a small prefix)",
+         snapshot window image                : {} KiB serialized",
         if froze {
             ""
         } else {
@@ -226,15 +192,5 @@ fn main() {
         freeze / 1e3,
         thaw / 1e3,
         WINDOW / 1024,
-        "",
-    );
-    println!(
-        "\n(Both are end-to-end and dominated by loop execution at this n, not by the snapshot copy.\n \
-         freeze runs to the checkpoint with the freeze *armed* — the pending-freeze countdown adds\n \
-         per-back-edge work beyond the inert poll above — then unwinds + spills. thaw restores the\n \
-         image and *rewinds the loop header to the checkpoint* before resuming, so thaw cost grows\n \
-         with how deep the freeze point is. Takeaways: being freezable costs ~+25-28 ns/iter always;\n \
-         a checkpoint deep in a hot loop is expensive to re-reach on thaw — checkpoint at shallow\n \
-         safepoints / loop boundaries, not deep inside long-running loops.)"
     );
 }

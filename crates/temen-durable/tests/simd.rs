@@ -1,17 +1,17 @@
-//! #1300 Phase 2 (item 3, v128 half) — a **`v128` live across a suspend point** freezes/thaws on the
-//! real interpreter. The vector spills through `v128.store` into its 16-byte frame slot and reloads
-//! through `v128.load`; a lane extracted after the thaw carries the pre-freeze value, and the thawed
-//! run on a fresh host equals the uninterrupted run. Before this the transform refused the module
-//! (`UnsupportedInst`), so a durable domain narrowed what SIMD code its guest could run.
+//! #1300 Phase 2 (item 3, v128 half) — a **`v128` live across a suspend point** freezes/thaws on
+//! `temen-runtime`.
 
+#[path = "support/rt.rs"]
+mod rt;
+
+use rt::TestHost;
 use temen_durable::{
     begin_thaw, init_durable_window, read_state, read_thaw_state, transform_module, write_state,
     STATE_NORMAL, STATE_UNWINDING,
 };
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
 use temen_ir::{Memory, Module};
+use temen_kernel::Trap;
 
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
     temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 
@@ -29,28 +29,14 @@ fn instrument(src: &str) -> Module {
     inst
 }
 
-fn run(
-    inst: &Module,
-    clock_ns: i64,
-    window: &[u8],
-) -> (Result<Vec<Value>, temen_interp::Trap>, Vec<u8>) {
-    let mut host = Host::new();
-    host.clock_ns = clock_ns;
+fn run(inst: &Module, clock_ns: i64, window: &[u8]) -> (Result<Vec<i64>, Trap>, Vec<u8>) {
+    let mut host = TestHost::new();
+    host.set_clock_ns(clock_ns);
     let clk = host.grant_clock();
-    let mut fuel = 1_000_000u64;
-    run_capture_reserved_with_host(
-        inst,
-        0,
-        &[Value::I32(clk)],
-        &mut fuel,
-        window,
-        SIZE_LOG2,
-        &mut host,
-    )
+    let (r, win, _) = host.run_capture(inst, 0, &[i64::from(clk)], 1_000_000, window, SIZE_LOG2);
+    (r, win)
 }
 
-/// Two vectors are live across the clock read: `i64x2.splat 7` (lane 1 read after) and an
-/// `i32x4` sum `[1,2,3,4] + [10,20,30,40]` (lane 2 = 33 read after). Baseline = 42 + 7 + 33 = 82.
 const V128_ACROSS: &str = r#"
 func (i32) -> (i64) {
 block 0 (v0: i32)
@@ -77,11 +63,7 @@ fn a_v128_live_across_the_suspend_point_survives_freeze_and_thaw() {
     let inst = instrument(V128_ACROSS);
     let (baseline, _) = run(&inst, 42, &init_durable_window(WINDOW, TEST_ARENA));
     let baseline = baseline.expect("baseline runs to completion");
-    assert_eq!(
-        baseline,
-        vec![Value::I64(42 + 7 + 33)],
-        "baseline: clock + 7 + 33"
-    );
+    assert_eq!(baseline, vec![42 + 7 + 33], "baseline: clock + 7 + 33");
 
     let mut win = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut win, TEST_ARENA, STATE_UNWINDING);

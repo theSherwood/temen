@@ -177,6 +177,9 @@ pub enum GrantKind {
         is_write: bool,
         cap: usize,
     },
+    /// Pre-constructed [`PipeEndHandle`] (e.g. an embedder-fed pipe whose other end lives outside
+    /// the domain, marking the snapshot cut boundary).
+    SharedPipeEnd(PipeEndHandle),
 }
 
 /// Pure stateless guest offer (`OfferEntry.state = None` in `OFFER_TRANSPORT.md`).
@@ -434,7 +437,6 @@ pub(crate) struct CoopSpawn {
 /// identically across `Engine::Bytecode` and `Engine::Cranelift`.
 #[derive(Clone)]
 pub(crate) enum WaitCheck {
-    ChildExit(Arc<Domain>),
     ChildJoinExit(Arc<DomainWorld>),
     ThreadExit {
         world: Arc<DomainWorld>,
@@ -457,7 +459,6 @@ pub(crate) enum WaitCheck {
 impl WaitCheck {
     pub(crate) fn still_waiting(&self) -> bool {
         match self {
-            WaitCheck::ChildExit(dom) => dom.terminal_exit().is_none(),
             WaitCheck::ChildJoinExit(world) => world.child_join_exit().is_none(),
             WaitCheck::ThreadExit { world, handle } => world.is_thread_running(*handle),
             WaitCheck::ServeInbox(q) => q.should_wait_inbox(),
@@ -2330,6 +2331,11 @@ pub(crate) fn materialize_grant(
                 kind: CapKind::PipeEnd(PipeEndHandle::new(pipe, *is_write)),
             })
         }
+        GrantKind::SharedPipeEnd(end) => Ok(CapEntry {
+            type_id: cap_id::STREAM,
+            label,
+            kind: CapKind::PipeEnd(end.clone()),
+        }),
     }
 }
 
@@ -3013,7 +3019,7 @@ fn dispatch_self(
                 // Any child of this caller: prefer an already-exited twin, else any live/pending twin.
                 if let Some((&p, _)) = twins.iter().find(|(_, st)| {
                     st.parent() == caller_domain
-                        && matches!(st, ServeTwin::Live { world, .. } if world.domain.terminal_exit().is_some())
+                        && matches!(st, ServeTwin::Live { world, .. } if world.child_join_exit().is_some())
                 }) {
                     Some(p)
                 } else {
@@ -3042,7 +3048,7 @@ fn dispatch_self(
                     join_waitable,
                     ..
                 }) => {
-                    if let Some(exit) = twin_world.domain.terminal_exit() {
+                    if let Some(exit) = twin_world.child_join_exit() {
                         twins.remove(&p);
                         drop(twins);
                         CapOutcome::Ready(vec![reap_exit_status(&exit)])
@@ -6247,14 +6253,14 @@ fn wait_or_reap_serve_twin(
         caller_world.runtime.unregister_wait_check(key);
         return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![status])));
     }
-    let twin_domain = {
+    let twin_world = {
         let twins = srv.serve_twins.lock().unwrap_or_else(|e| e.into_inner());
         match twins.get(&pid) {
-            Some(ServeTwin::Live { world, .. }) => Some(Arc::clone(&world.domain)),
+            Some(ServeTwin::Live { world, .. }) => Some(Arc::clone(world)),
             _ => None,
         }
     };
-    let Some(twin_dom) = twin_domain else {
+    let Some(twin_world) = twin_world else {
         caller_world
             .pending_live_calls
             .lock()
@@ -6277,7 +6283,7 @@ fn wait_or_reap_serve_twin(
         );
     caller_world
         .runtime
-        .register_wait_check(key, WaitCheck::ChildExit(twin_dom));
+        .register_wait_check(key, WaitCheck::ChildJoinExit(twin_world));
     DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Park {
         key,
         deadline: None,
@@ -6356,8 +6362,9 @@ pub(crate) fn prepare_exec_image(
     charge_budget: bool,
 ) -> Result<PreparedExecImage, i64> {
     let caller_eng = caller_world.engine();
-    // 1. Resolve & compile target `Engine`.
-    let target_engine = match source {
+    // 1. Resolve & compile target `Engine`, ensuring its backend flavor matches `caller_eng`
+    //    because `exec` replaces the image in-place inside the caller's active runner loop.
+    let raw_target = match source {
         ExecImageSource::GrantedHandle(h) => {
             let pb = caller_world
                 .powerbox
@@ -6396,6 +6403,17 @@ pub(crate) fn prepare_exec_image(
             .compile_same_for_runtime(module, &caller_world.runtime)
             .map_err(|_| errno::ENOEXEC)?,
     };
+    let target_engine =
+        if std::mem::discriminant(&caller_eng) == std::mem::discriminant(&raw_target) {
+            raw_target
+        } else {
+            let Some(src) = raw_target.source_module() else {
+                return Err(errno::ENOEXEC);
+            };
+            caller_eng
+                .compile_same_for_runtime(src, &caller_world.runtime)
+                .map_err(|_| errno::ENOEXEC)?
+        };
 
     // 2. Validate window fit against caller's reservation / current window size (`-E2BIG`).
     let caller_cap_bytes = caller_world

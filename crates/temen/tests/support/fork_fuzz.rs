@@ -1,13 +1,12 @@
 //! Shared fork **differential** harness (FORK.md §9 / OPS_PARITY.md `clone_caller`/`reap`).
 //!
-//! Native fork on the fast tiers lives on the bytecode cooperative `drive`; today it is pinned by a
-//! single hand-written topology (`clone_caller.rs::bytecode_forks_the_twin_identically_to_the_oracle`).
-//! This harness hardens that: it builds the same `SRC_TWIN` fork topology with **fuzz-chosen reply /
-//! reaped-status values** and asserts the **bytecode** run matches the **tree-walk oracle** on the
-//! observable result — the return value plus the *sorted* shared-stdout multiset. Order-independence
-//! is deliberate: fork's post-return twin ordering is unspecified (the oracle's Real scheduler
-//! interleaves the two copies; INVARIANTS.md #6 "post-teardown sibling effects are unspecified"), so
-//! only the multiset is a semantic fact. A divergence here is a bytecode-fork miscompile.
+//! Native fork runs on `temen-runtime` across both schedulers (`RunMode::Cooperative` and
+//! `RunMode::Parallel`). This harness builds the `SRC_TWIN` fork topology with **fuzz-chosen
+//! reply / reaped-status values** and asserts the cooperative and parallel schedulers agree on
+//! the observable result — the return value plus the *sorted* shared-stdout multiset (and match
+//! the expected return-twice semantics). Order-independence is deliberate: fork's post-return twin
+//! ordering is unspecified (INVARIANTS.md #6 "post-teardown sibling effects are unspecified"), so
+//! only the multiset is a semantic fact.
 //!
 //! Driven by the `fork_diff` libFuzzer target and a stable seed-sweep test (`fork_fuzz.rs`).
 #![allow(dead_code)]
@@ -16,14 +15,17 @@
 mod rec;
 
 use std::sync::Arc;
-use temen_interp::{run_with_host, Host, StreamRole, Trap, Value};
-use temen_ir::SpawnRec;
+use temen_ir::{cap_id, handles, SpawnRec};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, run, GrantKind, InitialGrant, RunConfig, RunMode, StdPowerbox,
+    STD_HANDLE_STDOUT,
+};
 
 /// The `SRC_TWIN` topology with the two reply constants tokenized: a manager spawns a server + a
 /// guest, the guest `fork()`s (`clone_caller(__RO__, __RT__)`), the twin runs over a private window +
 /// duplicated powerbox, both copies write their reply to the shared stdout, and the parent `wait`s
-/// the twin (`reap`). Returns the original's reply (`__RO__`). (Kept in lockstep with `SRC_TWIN` in
-/// `crates/temen-interp/tests/clone_caller.rs`.)
+/// the twin (`reap`). Returns the original's reply (`__RO__`).
 const TEMPLATE: &str = r#"
 memory 18
 type 0 func (i64) -> (i64)
@@ -180,76 +182,92 @@ fn sorted_i64(bytes: &[u8]) -> Vec<i64> {
     v
 }
 
-/// A run's outcome (or `None` when the engine folds/declines the module).
-type RunOut = Option<Result<Vec<Value>, Trap>>;
-/// A run's observable: its result plus the sorted shared-stdout multiset.
-type Observed = Option<(Result<Vec<Value>, Trap>, Vec<i64>)>;
+/// A run's observable: its exit outcome plus the sorted shared-stdout multiset.
+type Observed = (ContextExit, Vec<i64>);
 
-fn results_eq(a: &Result<Vec<Value>, Trap>, b: &Result<Vec<Value>, Trap>) -> bool {
-    match (a, b) {
-        (Ok(x), Ok(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p == q),
-        (Err(x), Err(y)) => x == y,
-        _ => false,
-    }
+fn observe(m: &Arc<temen_ir::Module>, mode: RunMode) -> Observed {
+    let std_pb = StdPowerbox::new(Vec::new());
+    let eng_root = compile_bytecode(m).expect("compile root");
+    let eng_s = compile_bytecode(&temen_ir::child_image_at(m, 1).expect("server child image"))
+        .expect("compile server child");
+    let eng_c = compile_bytecode(&temen_ir::child_image_at(m, 4).expect("caller child image"))
+        .expect("compile caller child");
+
+    let initial_grants = vec![
+        InitialGrant {
+            name: "inst".into(),
+            kind: GrantKind::Instantiator,
+        },
+        InitialGrant {
+            name: "stdout".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDOUT,
+            },
+        },
+        InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                mem: 64 << 20,
+                ..Limits::default()
+            }),
+        },
+        InitialGrant {
+            name: "mod_s".into(),
+            kind: GrantKind::Module(eng_s),
+        },
+        InitialGrant {
+            name: "mod_c".into(),
+            kind: GrantKind::Module(eng_c),
+        },
+    ];
+    let args: Vec<i64> = (0..5)
+        .map(|slot| i64::from(handles::pack(slot as u32, 1)))
+        .collect();
+    let cfg = RunConfig {
+        mode,
+        limits: Limits {
+            fuel: 40_000_000,
+            ..Limits::default()
+        },
+        caps: Arc::clone(&std_pb) as _,
+        initial_grants,
+        ..RunConfig::default()
+    };
+    let out = run(eng_root, 0, &args, cfg);
+    (out.exit, sorted_i64(&std_pb.stdout()))
 }
 
-fn observe(
-    m: &Arc<temen_ir::Module>,
-    run: impl FnOnce(&Arc<temen_ir::Module>, &[Value], &mut Host) -> RunOut,
-) -> Observed {
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let sink = host.shared_stdout();
-    let out = host.grant_stream(StreamRole::Out);
-    let budget = host.grant_budget(-1, 64 << 20, -1);
-    let [s, c] =
-        [1, 4].map(|f| host.grant_module(&temen_ir::child_image_at(m, f).expect("child image")));
-    let r = run(m, &[inst, out, budget, s, c].map(Value::I32), &mut host)?;
-    let bytes = sink.lock().unwrap_or_else(|e| e.into_inner()).to_vec();
-    Some((r, sorted_i64(&bytes)))
-}
-
-/// One differential iteration: build the fork topology for the fuzz-chosen replies, run it on the
-/// oracle and on the bytecode engine, and assert they agree (and match the expected observable).
+/// One differential iteration: build the fork topology for the fuzz-chosen replies, run it on
+/// `RunMode::Cooperative` and `RunMode::Parallel`, and assert they agree (and match the expected
+/// observable).
 pub fn fuzz_one(data: &[u8]) {
     let (ro, rt) = params(data);
     let Some(m) = build(ro, rt) else { return };
 
-    let oracle = observe(&m, |m, args, host| {
-        let mut fuel = 40_000_000u64;
-        Some(run_with_host(m, 0, args, &mut fuel, host))
-    });
-    let Some((o_res, o_out)) = oracle else { return };
+    let (coop_res, coop_out) = observe(&m, RunMode::Cooperative);
+    let (par_res, par_out) = observe(&m, RunMode::Parallel);
 
-    // Fork modules run natively on the bytecode drive (the `bytecode_serves_fork` escape); a fold
-    // (`None`) would be a routing regression, so surface it rather than skip.
-    let bc = observe(&m, |m, args, host| {
-        let mut fuel = 40_000_000u64;
-        temen_run::bytecode_cap_run(m, 0, args, &mut fuel, host)
-    });
-    let Some((b_res, b_out)) = bc else {
-        panic!(
-            "fork module folded on the bytecode engine (expected native fork); replies {ro}/{rt}"
-        );
-    };
-
-    assert!(
-        results_eq(&o_res, &b_res),
-        "fork result diverged (replies {ro}/{rt}): oracle {o_res:?} vs bytecode {b_res:?}"
+    assert_eq!(
+        coop_res, par_res,
+        "fork result diverged (replies {ro}/{rt}): cooperative {coop_res:?} vs parallel {par_res:?}"
     );
-    assert_eq!(o_out, b_out, "fork stdout diverged (replies {ro}/{rt})");
+    assert_eq!(
+        coop_out, par_out,
+        "fork stdout diverged (replies {ro}/{rt})"
+    );
 
-    // Sanity (catches a both-engines-wrong regression): the original resumed past `fork()` with
+    // Sanity (catches a both-schedulers-wrong regression): the original resumed past `fork()` with
     // `reply_orig`, and both replies reached the shared sink — return-twice.
     assert_eq!(
-        o_res.as_ref().ok().and_then(|v| v.first()),
-        Some(&Value::I64(ro)),
+        coop_res,
+        ContextExit::Returned(vec![ro]),
         "the original resumes with reply_orig ({ro})"
     );
     let mut want = [ro, rt];
     want.sort_unstable();
     assert_eq!(
-        o_out,
+        coop_out,
         want.to_vec(),
         "both copies wrote their reply ({ro}/{rt})"
     );

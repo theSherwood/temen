@@ -118,41 +118,54 @@ fn the_fuzzers_finds_stay_fixed() {
     }
 }
 
-/// The guest `src` (taking the POSIX personality's handle) on both interpreters.
-fn on_both(src: &str) -> [Option<Result<Vec<temen_interp::Value>, temen_interp::Trap>>; 2] {
-    use temen_interp::{run_with_host, Host, Value};
+/// The guest `src` (taking the POSIX personality's handle) on Cooperative and Parallel Bytecode.
+fn on_both(src: &str) -> [temen_kernel::ContextExit; 2] {
+    use temen_ir::{cap_id, handles};
+    use temen_kernel::Limits;
+    use temen_runtime::{compile_bytecode, run, GrantKind, InitialGrant, RunConfig, RunMode};
     let m = temen_text::parse_module(src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
-    let host = || {
-        let mut h = Host::new();
-        let (px, _) = temen_posix::grant(&mut h, 1 << 15, 1 << 16, Vec::new());
-        (h, [Value::I32(px)])
+    let run_mode = |mode| {
+        let px = temen_posix::Posix::new_runtime(1 << 15, 1 << 16, Vec::new());
+        let cfg = RunConfig {
+            mode,
+            limits: Limits {
+                fuel: 1_000_000,
+                ..Limits::default()
+            },
+            caps: px.runtime_cap_handler(),
+            hooks: px.runtime_hooks(),
+            initial_grants: vec![InitialGrant {
+                name: "posix".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::HOST_PROC,
+                    inner_handle: 0,
+                },
+            }],
+            ..RunConfig::default()
+        };
+        let eng = compile_bytecode(&m).expect("compile");
+        let h = handles::pack(0, 1);
+        run(eng, 0, &[i64::from(h)], cfg).exit
     };
-    let (mut h, args) = host();
-    let tw = run_with_host(&m, 0, &args, &mut 1_000_000, &mut h);
-    let (mut h, args) = host();
-    let bc = temen_run::bytecode_cap_run(&m, 0, &args, &mut 1_000_000, &mut h);
-    [Some(tw), bc]
+    [run_mode(RunMode::Cooperative), run_mode(RunMode::Parallel)]
 }
 
 /// #2353 — a process is never its own child: `waitpid` of its own pid is `-ECHILD`, and a pid past
 /// `i32` names no process (cut down, it named the caller's own, whose lock the op holds).
 #[test]
 fn a_process_waiting_on_itself_is_echild() {
-    let [tw, bc] = on_both(
+    let [coop, par] = on_both(
         "memory 16\nfunc (i32) -> (i64, i64) {\nblock 0 (vp: i32) {\n\
            vpid = call.cap 13 44 () -> (i64) vp ()\n  vz = i64.const 0\n\
            vw = call.cap 13 28 (i64, i64, i64) -> (i64) vp (vpid, vz, vz)\n\
            vhi = i64.const 4294967296\n  vfar = i64.add vpid vhi\n\
            vk = call.cap 13 31 (i64, i64) -> (i64) vp (vfar, vz)\n  return vw vk\n  }\n}\n",
     );
-    use temen_interp::Value::I64;
-    let want = Ok(vec![
-        I64(temen_ir::errno::ECHILD),
-        I64(temen_ir::errno::ESRCH),
-    ]);
-    assert_eq!(tw, Some(want.clone()), "tree-walker");
-    assert_eq!(bc, Some(want), "bytecode");
+    let want =
+        temen_kernel::ContextExit::Returned(vec![temen_ir::errno::ECHILD, temen_ir::errno::ESRCH]);
+    assert_eq!(coop, want, "cooperative");
+    assert_eq!(par, want, "parallel");
 }
 
 /// One call to make: its type, op, the place of its handle in the powerbox, and its args (type,

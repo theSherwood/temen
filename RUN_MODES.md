@@ -15,7 +15,7 @@ Every cell comes from **runs**: each feature's probe on each configuration that 
 
 On each executor a cell uses the runner that adds its properties and the fewest others. A cell is ✅ when every run gives the oracle's answer, 🚧 when any run is a known gap, ⛔ when every run declines by design, 🔶 for any other mix, and ❔ when no runner covers it. Each pair of properties appears once, in the earlier property's row.
 
-**124 of 192 cells audited.** Every 🚧 cell cites the issue tracking its gap.
+**107 of 172 cells audited.** Every 🚧 cell cites the issue tracking its gap.
 
 ## Legend
 
@@ -27,10 +27,9 @@ On each executor a cell uses the runner that adds its properties and the fewest 
 
 ## Columns
 
-- **tree-walk interpreter** (executor) — the tree-walk interpreter, the oracle every other mode is held to
-- **bytecode, one thread** (executor) — the bytecode tier's cooperative executor (the pump): every task takes turns on one thread
+- **bytecode, one thread** (executor) — the bytecode tier's cooperative executor (the pump): every task takes turns on one thread — the reference executor every other mode is held to
 - **bytecode, thread per task** (executor) — the bytecode tier's parallel executor (executor 2): every task on a thread of its own, under the pump's rules
-- **Cranelift JIT** (executor) — native code from the Cranelift JIT, run through temen-run
+- **Cranelift JIT** (executor) — native code from the Cranelift JIT, run through temen-runtime
 - **under a debugger** (property) — a debugger steps the run: the tree-walk Inspector (the DAP's default engine) on the tree-walker, the bytecode debug scheduler (ScheduledDebugRun) on the pump
 - **frozen and thawed** (property) — the run is frozen part-way and thawed, and finishes as if it had never stopped
 - **held by the embedder** (property) — the embedder holds the run and resumes it (CoopRun, CoopSession, the debug scheduler): the run hands control back at each call the embedder answers, when it can only wait on the embedder, and at its end
@@ -59,49 +58,46 @@ The property rows are the columns' properties again.
 
 ## Runners
 
-- **tree-walk interpreter** — temen_interp::run_with_host
-- **bytecode, one thread** — bytecode::compile_and_run_with_host
-- **bytecode, thread per task** — bytecode::compile_and_run_capture_over_parallel_with_host
-- **Cranelift JIT** — temen_run::jit_cap_run
-- **tree-walk interpreter, under a debugger** — the tree-walk Inspector, the DAP's default engine
-- **bytecode, one thread, under a debugger, held by the embedder** — the bytecode debug scheduler (ScheduledDebugRun), the DAP's bytecode engine
-- **bytecode, one thread, held by the embedder** — CoopRun on the pump
-- **bytecode, thread per task, held by the embedder** — CoopRun on executor 2
-- **tree-walk interpreter, frozen and thawed** — run_capture_reserved_with_host_layout over an instrumented module: frozen at its first safepoint, serialized by the §12 codec, restored into a fresh powerbox and thawed
-- **bytecode, one thread, frozen and thawed** — bytecode::compile_and_run_capture_reserved_with_host, frozen and thawed the same way
-- **Cranelift JIT, frozen and thawed** — temen_run::jit_cap_run over a durable host, frozen and thawed the same way
-- **bytecode, one thread, re-entered per frame** — bytecode::Reactor, the engine under the browser's reactors: the entry called as two frames over one window and one powerbox, each run to its end, and held to the tree-walker's capture entry called the same way
-- **bytecode, one thread, held by the embedder, re-entered per frame** — bytecode::Reactor::coop_call, each frame a CoopRun the embedder holds
+- **bytecode, one thread** — temen_runtime::run on Engine::Bytecode (RunMode::Cooperative)
+- **bytecode, thread per task** — temen_runtime::run on Engine::Bytecode (RunMode::Parallel)
+- **Cranelift JIT** — temen_runtime::run on Engine::Cranelift (RunMode::Parallel)
+- **bytecode, one thread, under a debugger, held by the embedder** — RuntimeDebugSession on Engine::Bytecode, the DAP's debug engine
+- **bytecode, one thread, held by the embedder** — CoopPump on RunMode::Cooperative
+- **bytecode, thread per task, held by the embedder** — CoopPump on RunMode::Parallel
+- **bytecode, one thread, frozen and thawed** — temen_runtime::run + v56 temen_runtime::thaw_with_args on Engine::Bytecode: frozen at its first safepoint, serialized by the v56 codec, and thawed
+- **Cranelift JIT, frozen and thawed** — temen_runtime::run + v56 temen_runtime::thaw_with_args on Engine::Cranelift, frozen and thawed the same way
+- **bytecode, one thread, re-entered per frame** — DomainSession::call_func, the engine under the browser's reactors: the entry called as two frames over one window and one powerbox, each run to its end
+- **bytecode, one thread, held by the embedder, re-entered per frame** — DomainSession::begin_pump, each frame a CoopPump the embedder holds
 
 ## Features
 
-| a program that… | tree-walk interpreter | bytecode, one thread | bytecode, thread per task | Cranelift JIT | under a debugger | frozen and thawed | held by the embedder | from a warm snapshot | re-entered per frame | in the browser | with the wasm-JIT |
-|----|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|
-| spawns threads | ✅ | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
-| runs fibers | ✅ | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
-| spawns a child domain (§14) | ✅ | ✅ | ✅ | 🔶 | 🚧 | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
-| forks itself (clone_caller) | ✅ | ✅ | ✅ | 🚧 | 🚧 | 🚧 | ✅ | ❔ | ✅ | ❔ | ❔ |
-| execs another image (exec_module) | ✅ | ✅ | ✅ | ✅ | 🚧 | 🚧 | ✅ | ❔ | 🚧 | ❔ | ❔ |
-| makes a call the embedder answers | ✅ | ✅ | ✅ | ✅ | 🚧 | 🚧 | ✅ | ❔ | ✅ | ❔ | ❔ |
-| makes a call a pool thread answers | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
-| reads input that arrives later | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
-| is stopped and continued (job control) | ✅ | ✅ | ✅ | ✅ | 🚧 | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
-| grows its window | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
-| maps a shared region (§13) | ✅ | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
-| compiles code at runtime (§22) | ✅ | ✅ | ✅ | ✅ | 🚧 | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
-| serves calls on its offer | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
+| a program that… | bytecode, one thread | bytecode, thread per task | Cranelift JIT | under a debugger | frozen and thawed | held by the embedder | from a warm snapshot | re-entered per frame | in the browser | with the wasm-JIT |
+|----|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|
+| spawns threads | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
+| runs fibers | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
+| spawns a child domain (§14) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
+| forks itself (clone_caller) | ✅ | ✅ | 🚧 | ✅ | 🚧 | ✅ | ❔ | ✅ | ❔ | ❔ |
+| execs another image (exec_module) | ✅ | ✅ | ✅ | ✅ | 🚧 | ✅ | ❔ | 🚧 | ❔ | ❔ |
+| makes a call the embedder answers | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
+| makes a call a pool thread answers | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
+| reads input that arrives later | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
+| is stopped and continued (job control) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
+| grows its window | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
+| maps a shared region (§13) | ✅ | ✅ | 🔶 | ✅ | 🔶 | ✅ | ❔ | ✅ | ❔ | ❔ |
+| compiles code at runtime (§22) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
+| serves calls on its offer | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ | ❔ | ❔ |
 
 ## Properties
 
-| a run… | tree-walk interpreter | bytecode, one thread | bytecode, thread per task | Cranelift JIT | under a debugger | frozen and thawed | held by the embedder | from a warm snapshot | re-entered per frame | in the browser | with the wasm-JIT |
-|----|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|
-| under a debugger | 🚧 | ✅ | ⛔ | ⛔ | · | 🚧 | ✅ | ❔ | ❔ | ❔ | ❔ |
-| frozen and thawed | 🚧 | 🚧 | 🚧 | 🚧 | · | · | 🚧 | ❔ | ❔ | ❔ | ❔ |
-| held by the embedder | ⛔ | ✅ | ✅ | 🚧 | · | · | · | ❔ | 🚧 | ❔ | ❔ |
-| from a warm snapshot | ❔ | ❔ | ❔ | ❔ | · | · | · | · | ❔ | ❔ | ❔ |
-| re-entered per frame | 🚧 | 🚧 | 🚧 | 🚧 | · | · | · | · | · | ❔ | ❔ |
-| in the browser | ❔ | ❔ | ❔ | ❔ | · | · | · | · | · | · | ❔ |
-| with the wasm-JIT | ❔ | ❔ | ❔ | ❔ | · | · | · | · | · | · | · |
+| a run… | bytecode, one thread | bytecode, thread per task | Cranelift JIT | under a debugger | frozen and thawed | held by the embedder | from a warm snapshot | re-entered per frame | in the browser | with the wasm-JIT |
+|----|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|
+| under a debugger | ✅ | ⛔ | ⛔ | · | 🚧 | ✅ | ❔ | ❔ | ❔ | ❔ |
+| frozen and thawed | 🚧 | 🚧 | 🚧 | · | · | 🚧 | ❔ | ❔ | ❔ | ❔ |
+| held by the embedder | ✅ | ✅ | 🚧 | · | · | · | ❔ | 🚧 | ❔ | ❔ |
+| from a warm snapshot | ❔ | ❔ | ❔ | · | · | · | · | ❔ | ❔ | ❔ |
+| re-entered per frame | 🚧 | 🚧 | 🚧 | · | · | · | · | · | ❔ | ❔ |
+| in the browser | ❔ | ❔ | ❔ | · | · | · | · | · | · | ❔ |
+| with the wasm-JIT | ❔ | ❔ | ❔ | · | · | · | · | · | · | · |
 
 ## Notes
 
@@ -115,67 +111,42 @@ The property rows are the columns' properties again.
 
 **spawns a child domain (§14)**
 - *Cranelift JIT* 🔶 — on the fiber_rt targets (unix x86-64, unix aarch64, Windows x86-64); elsewhere the JIT declines the module
-- *under a debugger* 🚧 — tree-walk interpreter: the tree-walk Inspector runs one vCPU over the powerbox, or every vCPU over none, so a child's join blocks (#2560)
 - *frozen and thawed* 🔶 — Cranelift JIT: on the fiber_rt targets (unix x86-64, unix aarch64, Windows x86-64); elsewhere the JIT declines the module
 
 **forks itself (clone_caller)**
 - *Cranelift JIT* 🚧 — declines a module with clone_caller or reap, which an Instance run folds to the bytecode engine; FORK.md §9.3 plans them natively (#2855). The POSIX personality's own fork runs there (§9.5)
-- *under a debugger* 🚧 — tree-walk interpreter: the tree-walk Inspector blocks on a fork (#2560)
 - *frozen and thawed* 🚧 — bytecode, one thread: durable fork on the bytecode pump is still tracked under #2533
 - *frozen and thawed* 🚧 — Cranelift JIT: declines a module with clone_caller or reap, which an Instance run folds to the bytecode engine; FORK.md §9.3 plans them natively (#2855). The POSIX personality's own fork runs there (§9.5)
 
 **execs another image (exec_module)**
-- *under a debugger* 🚧 — tree-walk interpreter: the tree-walk Inspector traps FiberFault on an exec (#2560)
-- *frozen and thawed* 🚧 — tree-walk interpreter; bytecode, one thread; Cranelift JIT: a durable domain refuses exec_module with -EINVAL (#1696)
+- *frozen and thawed* 🚧 — bytecode, one thread; Cranelift JIT: a durable domain refuses exec_module with -EINVAL (#1696)
 - *re-entered per frame* 🚧 — bytecode, one thread: the frame that execs drops the reactor's window, so the next frame traps Malformed (#2660)
 
-**makes a call the embedder answers**
-- *under a debugger* 🚧 — tree-walk interpreter: the tree-walk Inspector traps CapFault on a host-answered call (#2560)
-- *frozen and thawed* 🚧 — tree-walk interpreter; bytecode, one thread; Cranelift JIT: a durable run declines a host-answered call with CapFault before its embedder sees it: no caller in a durable run parks on a call (#2504)
-
-**is stopped and continued (job control)**
-- *under a debugger* 🚧 — tree-walk interpreter: the tree-walk Inspector runs a stopped process on (#2560)
-
 **maps a shared region (§13)**
-- *Cranelift JIT* 🔶 — for a region over an OS shared-memory object (temen_run::new_shared_region), which the JIT maps by its descriptor; a software-only one (Host::grant_shared_region) has none, so its map answers -EINVAL there
-- *frozen and thawed* 🔶 — Cranelift JIT: for a region over an OS shared-memory object (temen_run::new_shared_region), which the JIT maps by its descriptor; a software-only one (Host::grant_shared_region) has none, so its map answers -EINVAL there
-
-**compiles code at runtime (§22)**
-- *under a debugger* 🚧 — tree-walk interpreter: the tree-walk Inspector traps IndirectCallType at the installed unit's call.dyn (#2560)
+- *Cranelift JIT* 🔶 — for a region over an OS shared-memory object (temen_run::new_runtime_shared_region), which the JIT maps by its descriptor; a software-only one has none, so its map answers -EINVAL there
+- *frozen and thawed* 🔶 — Cranelift JIT: for a region over an OS shared-memory object (temen_run::new_runtime_shared_region), which the JIT maps by its descriptor; a software-only one has none, so its map answers -EINVAL there
 
 **under a debugger**
-- *tree-walk interpreter* 🚧 — spawns a child domain (§14): the tree-walk Inspector runs one vCPU over the powerbox, or every vCPU over none, so a child's join blocks (#2560)
-- *tree-walk interpreter* 🚧 — forks itself (clone_caller): the tree-walk Inspector blocks on a fork (#2560)
-- *tree-walk interpreter* 🚧 — execs another image (exec_module): the tree-walk Inspector traps FiberFault on an exec (#2560)
-- *tree-walk interpreter* 🚧 — makes a call the embedder answers: the tree-walk Inspector traps CapFault on a host-answered call (#2560)
-- *tree-walk interpreter* 🚧 — is stopped and continued (job control): the tree-walk Inspector runs a stopped process on (#2560)
-- *tree-walk interpreter* 🚧 — compiles code at runtime (§22): the tree-walk Inspector traps IndirectCallType at the installed unit's call.dyn (#2560)
 - *bytecode, thread per task* ⛔ — the debug scheduler owns the schedule, every task on one thread, which is what makes a replay see the same interleaving (DEBUGGING.md); executor 2 runs its tasks at once
-- *Cranelift JIT* ⛔ — the interpreter is the debug engine and the JIT the production engine, differential-checked against it (DEBUGGING.md)
-- *frozen and thawed* 🚧 — tree-walk interpreter; bytecode, one thread: a debugger runs no durable run: its checkpoints refuse a durable host, and nothing freezes a run under it (#2658)
+- *Cranelift JIT* ⛔ — the bytecode tier is the debug engine and Cranelift the native tier, differential-checked against it (DEBUGGING.md)
+- *frozen and thawed* 🚧 — bytecode, one thread: a debugger runs no durable run: its checkpoints refuse a durable host, and nothing freezes a run under it (#2658)
 
 **frozen and thawed**
-- *tree-walk interpreter* 🚧 — execs another image (exec_module): a durable domain refuses exec_module with -EINVAL (#1696)
-- *tree-walk interpreter* 🚧 — makes a call the embedder answers: a durable run declines a host-answered call with CapFault before its embedder sees it: no caller in a durable run parks on a call (#2504)
 - *bytecode, one thread* 🚧 — forks itself (clone_caller): durable fork on the bytecode pump is still tracked under #2533
 - *bytecode, one thread* 🚧 — execs another image (exec_module): a durable domain refuses exec_module with -EINVAL (#1696)
-- *bytecode, one thread* 🚧 — makes a call the embedder answers: a durable run declines a host-answered call with CapFault before its embedder sees it: no caller in a durable run parks on a call (#2504)
 - *bytecode, thread per task* 🚧 — executor 2 has no freeze across its threads yet; a durable run asked to run on it runs on the pump (#2541)
 - *Cranelift JIT* 🔶 — spawns threads; runs fibers; spawns a child domain (§14): on the fiber_rt targets (unix x86-64, unix aarch64, Windows x86-64); elsewhere the JIT declines the module
 - *Cranelift JIT* 🚧 — forks itself (clone_caller): declines a module with clone_caller or reap, which an Instance run folds to the bytecode engine; FORK.md §9.3 plans them natively (#2855). The POSIX personality's own fork runs there (§9.5)
 - *Cranelift JIT* 🚧 — execs another image (exec_module): a durable domain refuses exec_module with -EINVAL (#1696)
-- *Cranelift JIT* 🚧 — makes a call the embedder answers: a durable run declines a host-answered call with CapFault before its embedder sees it: no caller in a durable run parks on a call (#2504)
-- *Cranelift JIT* 🔶 — maps a shared region (§13): for a region over an OS shared-memory object (temen_run::new_shared_region), which the JIT maps by its descriptor; a software-only one (Host::grant_shared_region) has none, so its map answers -EINVAL there
-- *held by the embedder* 🚧 — bytecode, one thread: a held run cannot be frozen: CoopRun takes no freeze (#2659)
+- *Cranelift JIT* 🔶 — maps a shared region (§13): for a region over an OS shared-memory object (temen_run::new_runtime_shared_region), which the JIT maps by its descriptor; a software-only one has none, so its map answers -EINVAL there
+- *held by the embedder* 🚧 — bytecode, one thread: a held run cannot be frozen: CoopPump takes no freeze (#2659)
 
 **held by the embedder**
-- *tree-walk interpreter* ⛔ — the tree-walker runs every run to its end: the oracle's only run an embedder holds is its debugger's, the Inspector
 - *Cranelift JIT* 🚧 — an embedder holds and resumes a run only on the bytecode tier; whether a Cranelift run can be held, and at what cost, is #2561
 - *re-entered per frame* 🚧 — execs another image (exec_module): the frame that execs drops the reactor's window, so the next frame traps Malformed (#2660)
 
 **re-entered per frame**
-- *tree-walk interpreter* 🚧 — only the pump's reactor runs an embedder's powerbox: the tree-walker's and the JIT's are temen_run::Session, which runs a single-threaded on-ramp module, and executor 2 has none (#2662)
 - *bytecode, one thread* 🚧 — execs another image (exec_module): the frame that execs drops the reactor's window, so the next frame traps Malformed (#2660)
-- *bytecode, thread per task* 🚧 — only the pump's reactor runs an embedder's powerbox: the tree-walker's and the JIT's are temen_run::Session, which runs a single-threaded on-ramp module, and executor 2 has none (#2662)
-- *Cranelift JIT* 🚧 — only the pump's reactor runs an embedder's powerbox: the tree-walker's and the JIT's are temen_run::Session, which runs a single-threaded on-ramp module, and executor 2 has none (#2662)
+- *bytecode, thread per task* 🚧 — only the pump's reactor runs an embedder's powerbox: Cranelift's is temen_run::Session, which runs a single-threaded on-ramp module, and executor 2 has none (#2662)
+- *Cranelift JIT* 🚧 — only the pump's reactor runs an embedder's powerbox: Cranelift's is temen_run::Session, which runs a single-threaded on-ramp module, and executor 2 has none (#2662)
 

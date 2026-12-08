@@ -3,9 +3,9 @@
 //! a random sequence of `call.cap`s — any type, op, handle, signature and arguments, the handles and
 //! arguments drawn from the powerbox, earlier results, pointers into fuzzer-chosen window bytes and
 //! raw values — against a powerbox holding each capability a default one grants a guest, under
-//! small budgets. It runs on the tree-walker, the bytecode engine and the Cranelift JIT (#2400), so
-//! it reaches both the host's dispatch and each engine's own arms (spawns, joins, page ops, the JIT's
-//! window and thunks), each set up as production sets it up.
+//! small budgets. It runs on `temen-runtime` Bytecode (Cooperative and Parallel) and the Cranelift
+//! JIT (#2400), so it reaches both the host's dispatch and each engine's own arms (spawns, joins,
+//! page ops, the JIT's window and thunks), each set up as production sets it up.
 //!
 //! A find is a host panic, an abort, or one host allocation past [`ALLOC_LIMIT`] ([`Bounded`]
 //! refuses it, and the allocation-failure handler aborts). A refusal, a trap or an errno is the
@@ -16,9 +16,14 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
-use temen_interp::{cap_id, Host, MemLayout, Value};
-use temen_ir::ValType;
-use temen_jit::JitOutcome;
+use std::sync::Arc;
+use temen_ir::{cap_id, durable_abi, handles, FuncType, ValType};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, compile_cranelift, run, CapHandler, CapRouter, Engine, GrantKind,
+    InitialGrant, JitGrantConfig, RunConfig, RunMode, RuntimeSharedRegion, StdPowerbox,
+    STD_HANDLE_CLOCK, STD_HANDLE_STDERR, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
+};
 
 /// The most one host allocation may take: well above what the budgets below let a guest hold, so
 /// a larger one is a size the guest chose that nothing charged.
@@ -67,9 +72,15 @@ const SCRATCH: i64 = 1 << 16;
 /// Fuel for a run; a spawned child draws its own from the granted budget.
 const FUEL: u64 = 1_000_000;
 /// The root's ceilings: `mem`, `channel`, `spawn`, `maps`.
-const GRANT: (i64, i64, i64, i64) = (64 << 20, 16 << 20, 16, 4096);
+const GRANT: (u64, u64, u32, u32) = (64 << 20, 16 << 20, 16, 4096);
 /// The `call.dyn` table a `Jit.install` may fill: 16 slots.
 const TABLE_LOG2: u8 = 4;
+
+/// Inner handles in `CapRouter` for the four `HOST_PROC` capabilities in `CAPS`.
+const H_MEMFS: i32 = 100;
+const H_VMFS: i32 = 101;
+const H_POSIX: i32 = 102;
+const H_EXEC: i32 = 103;
 
 /// The powerbox, in the order the entry function takes its handles, with each one's type.
 const CAPS: [u32; 15] = [
@@ -150,6 +161,27 @@ const DICT: [i64; 32] = [
     -2,
     -4096,
 ];
+
+/// Canonical op signatures for pre-seeded built-in interfaces (IMPORTS.md §3.5: `STREAM`, `EXIT`).
+fn builtin_iface_op_sig(type_id: u32, op: u32) -> Option<FuncType> {
+    let rw = || FuncType {
+        params: vec![ValType::I64, ValType::I64],
+        results: vec![ValType::I64],
+    };
+    let unit = || FuncType {
+        params: vec![],
+        results: vec![],
+    };
+    match (type_id, op) {
+        (cap_id::STREAM, 0 | 1) => Some(rw()),
+        (cap_id::STREAM, 2) => Some(unit()),
+        (cap_id::EXIT, 0) => Some(FuncType {
+            params: vec![ValType::I32],
+            results: vec![],
+        }),
+        _ => None,
+    }
+}
 
 /// The fuzzer's bytes, read front to back; zeros once they run out.
 struct Bytes<'a>(&'a [u8]);
@@ -271,19 +303,23 @@ impl Prog {
         let op = if type_id == temen_ir::CAP_SELF_TYPE_ID && o >= 0xF0 {
             // The packed self ops: `type_id`, `covers`, `export.handle` of entry `idx`.
             (6 + o as u32 % 3) | ((b.byte() as u32 % 4) << 8)
+        } else if o < 48 {
+            // Hit op 0 directly so fail-closed single-op capabilities (`Clock`, `ModuleLoader`)
+            // and primary entry ops (`Jit.compile`, `AddressSpace.map`, `Budget.split`) are
+            // reached often instead of trapping `CapFault` on unknown op numbers.
+            0
         } else if o < 192 {
             // Most capabilities' ops are in the low twenties.
             o as u32 % 24
         } else {
             o as u32 % 64
         };
-        // The signature: an op's pinned one, where its type has one ([`builtin_iface_shape`]);
-        // otherwise most often six `i64`s to one, which a handler reading its arguments by index
-        // accepts whatever it takes; otherwise any.
+        // The signature: an op's pinned one, where its type has one; otherwise most often six
+        // `i64`s to one, which a handler reading its arguments by index accepts whatever it takes;
+        // otherwise any.
         let shape = b.byte();
         let widths = b.byte();
-        let pinned = temen_interp::builtin_iface_shape(type_id)
-            .and_then(|ops| ops.get(op as usize).map(|(_, ft)| ft.clone()));
+        let pinned = builtin_iface_op_sig(type_id, op);
         let (params, rwide): (Vec<bool>, Vec<bool>) = match pinned {
             Some(ft) if shape < 192 => (
                 ft.params.iter().map(|t| *t == ValType::I64).collect(),
@@ -299,14 +335,10 @@ impl Prog {
                     .collect(),
             ),
         };
-        // `svc.poll` and `svc.wait` sleep as long as the guest asks, which the interpreters do not
-        // bound by the clock (only the JIT's watchdog does): their arguments stay short, so a run
-        // ends.
+        // `svc.poll` and `svc.wait` sleep as long as the guest asks: their arguments stay short,
+        // so a run ends promptly.
         let svc = type_id == temen_ir::CAP_SELF_TYPE_ID
-            && matches!(
-                op,
-                temen_interp::CAP_SELF_SVC_POLL | temen_interp::CAP_SELF_SVC_WAIT
-            );
+            && matches!(op, durable_abi::SVC_POLL_OP | durable_abi::SVC_WAIT_OP);
         let args: Vec<String> = params
             .iter()
             .map(|&wide| match svc {
@@ -395,39 +427,150 @@ pub fn guest(data: &[u8]) -> String {
     program(data).0
 }
 
-/// A fresh host holding the powerbox [`CAPS`] lists, and the entry's arguments: its handles.
-fn powerbox(m: &temen_ir::Module) -> (Host, Vec<i32>) {
-    let mut h = Host::new();
-    let (mem, channel, spawn, maps) = GRANT;
-    h.set_grant(mem, channel, spawn, maps);
-    // OS-backed regions, which the JIT maps for real, as production's are.
-    h.set_region_factory(temen_run::new_shared_region);
-    let handles = [
-        h.grant_stream(temen_interp::StreamRole::Out),
-        h.grant_stream(temen_interp::StreamRole::Err),
-        h.grant_stream(temen_interp::StreamRole::In),
-        h.grant_instantiator(),
-        h.grant_address_space(0, WINDOW as u64),
-        h.grant_budget(FUEL as i64, 4 << 20, 4),
-        // #2219: a spawn starts at its module's function 0, so the program is granted as the child
-        // image of its child entry, function 1.
-        h.grant_module(&temen_ir::child_image_at(m, 1).expect("function 1 is a child entry")),
-        temen_run::grant_module_loader(&mut h),
-        h.grant_clock(),
-        h.grant_shared_region(1 << 16),
-        temen_run::fs::mem_fs().install(&mut h, 0),
-        temen_run::fs::grant_vm_fs(&mut h, None),
-        temen_run::posix::grant(&mut h, WINDOW as u64 / 2, WINDOW as u64, Vec::new()).0,
-        temen_run::exec::scripted_exec(vec![temen_run::exec::ScriptedEntry {
+/// Build a fresh `temen-runtime` `RunConfig` holding the 15-cap powerbox [`CAPS`] lists, plus the
+/// entry's handle arguments (`i64` slots matching `p0..p14`).
+fn powerbox_config(m: &temen_ir::Module, mode: RunMode) -> (RunConfig, Vec<i64>) {
+    let std_pb = StdPowerbox::new(Vec::new());
+    let memfs = temen_run::fs::MemFsHandle::new(false);
+    let vmfs_backing = temen_run::fs::MemFsHandle::new(false);
+    let (_, posix) = temen_run::posix::posix_cap(WINDOW as u64 / 2, WINDOW as u64, Vec::new());
+    let exec_handler =
+        temen_run::exec::scripted_exec_cap_handler(vec![temen_run::exec::ScriptedEntry {
             argv_prefix: vec!["echo".into()],
             stdout: b"hi\n".to_vec(),
             stderr: Vec::new(),
             exit: 0,
-        }])
-        .install(&mut h, 0),
-        temen_run::grant_jit(&mut h, m, TABLE_LOG2),
+        }])();
+
+    let mut router = CapRouter::new();
+    router.with_fallback(Arc::clone(&std_pb) as Arc<dyn CapHandler>);
+    router.route_handle(cap_id::HOST_PROC, H_MEMFS, memfs.cap_handler());
+    router.route_handle(
+        cap_id::HOST_PROC,
+        H_VMFS,
+        temen_run::fs::vm_fs_cap_handler(&vmfs_backing),
+    );
+    router.route_handle(cap_id::HOST_PROC, H_POSIX, posix.runtime_cap_handler());
+    router.route_handle(cap_id::HOST_PROC, H_EXEC, exec_handler);
+
+    let child_mod = temen_ir::child_image_at(m, 1).expect("function 1 is a child entry");
+    let child_eng = compile_bytecode(&child_mod).expect("compile child image");
+    let backing = temen_run::new_runtime_shared_region(1 << 16).expect("shared region backing");
+    let region = RuntimeSharedRegion::from_backing(backing);
+
+    let initial_grants = vec![
+        InitialGrant {
+            name: "stdout".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDOUT,
+            },
+        },
+        InitialGrant {
+            name: "stderr".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDERR,
+            },
+        },
+        InitialGrant {
+            name: "stdin".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::STREAM,
+                inner_handle: STD_HANDLE_STDIN,
+            },
+        },
+        InitialGrant {
+            name: "inst".into(),
+            kind: GrantKind::Instantiator,
+        },
+        InitialGrant {
+            name: "addr".into(),
+            kind: GrantKind::AddressSpace {
+                base: 0,
+                size: WINDOW as u64,
+            },
+        },
+        InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::BudgetLimits(Limits {
+                fuel: FUEL,
+                mem: 4 << 20,
+                tasks: 4,
+                ..Limits::default()
+            }),
+        },
+        InitialGrant {
+            name: "child".into(),
+            kind: GrantKind::Module(child_eng),
+        },
+        InitialGrant {
+            name: "loader".into(),
+            kind: GrantKind::ModuleLoader,
+        },
+        InitialGrant {
+            name: "clock".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::CLOCK,
+                inner_handle: STD_HANDLE_CLOCK,
+            },
+        },
+        InitialGrant {
+            name: "region".into(),
+            kind: GrantKind::SharedRegion(region),
+        },
+        InitialGrant {
+            name: "memfs".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::HOST_PROC,
+                inner_handle: H_MEMFS,
+            },
+        },
+        InitialGrant {
+            name: "vmfs".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::HOST_PROC,
+                inner_handle: H_VMFS,
+            },
+        },
+        InitialGrant {
+            name: "posix".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::HOST_PROC,
+                inner_handle: H_POSIX,
+            },
+        },
+        InitialGrant {
+            name: "exec".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::HOST_PROC,
+                inner_handle: H_EXEC,
+            },
+        },
+        InitialGrant {
+            name: "jit".into(),
+            kind: GrantKind::Jit(JitGrantConfig::new(TABLE_LOG2)),
+        },
     ];
-    (h, handles.to_vec())
+    let args: Vec<i64> = (0..CAPS.len())
+        .map(|slot| i64::from(handles::pack(slot as u32, 1)))
+        .collect();
+    let (mem, _channel, spawn, _maps) = GRANT;
+    let cfg = RunConfig {
+        mode,
+        limits: Limits {
+            fuel: FUEL,
+            mem,
+            tasks: u64::from(spawn),
+            ..Limits::default()
+        },
+        caps: Arc::new(router),
+        hooks: posix.runtime_hooks(),
+        initial_grants,
+        region_factory: Some(Arc::new(temen_run::new_runtime_shared_region)),
+        ..RunConfig::default()
+    };
+    (cfg, args)
 }
 
 /// What one input did, for the stable test to check the harness reaches the capabilities: how the
@@ -446,42 +589,31 @@ pub struct Runs {
 /// module.
 pub type Outcome = Option<Result<Vec<i64>, i64>>;
 
-/// `m`'s entry on the tree-walker, the bytecode engine and the Cranelift JIT, each over a fresh
-/// powerbox, which it takes as its arguments.
+fn exit_to_outcome(exit: ContextExit) -> Result<Vec<i64>, i64> {
+    match exit {
+        ContextExit::Returned(vals) => Ok(vals),
+        ContextExit::Trapped(trap) => Err(trap.code()),
+        ContextExit::Exited(code) => Err(temen_ir::trap_code::exit(code)),
+    }
+}
+
+fn run_one(
+    m: &temen_ir::Module,
+    eng: Result<Engine, impl std::fmt::Display>,
+    mode: RunMode,
+) -> Outcome {
+    let Ok(eng) = eng else { return None };
+    let (cfg, args) = powerbox_config(m, mode);
+    Some(exit_to_outcome(run(eng, 0, &args, cfg).exit))
+}
+
+/// `m`'s entry on Bytecode (Cooperative), Bytecode (Parallel), and the Cranelift JIT, each over a
+/// fresh powerbox, which it takes as its arguments.
 pub fn on_every_engine(m: &temen_ir::Module) -> [Outcome; 3] {
-    let interp = |r: Result<Vec<Value>, temen_interp::Trap>| {
-        let wide = |v: &Value| match v {
-            Value::I64(x) => *x,
-            _ => i64::MIN,
-        };
-        r.map(|vals| vals.iter().map(wide).collect())
-            .map_err(temen_interp::Trap::code)
-    };
-    let (mut h, handles) = powerbox(m);
-    let args: Vec<Value> = handles.into_iter().map(Value::I32).collect();
-    let mut fuel = FUEL;
-    let tree_walker = Some(interp(temen_interp::run_with_host(
-        m, 0, &args, &mut fuel, &mut h,
-    )));
-    let (mut h, handles) = powerbox(m);
-    let args: Vec<Value> = handles.into_iter().map(Value::I32).collect();
-    let mut fuel = FUEL;
-    let bytecode = temen_run::bytecode_cap_run(m, 0, &args, &mut fuel, &mut h).map(interp);
-    let (mut h, handles) = powerbox(m);
-    let args: Vec<i64> = handles.into_iter().map(i64::from).collect();
-    let window = MemLayout::image(vec![0; WINDOW as usize]);
-    // The reservation the interpreters' runs take, so a page op past the declared window reaches
-    // the same tail on every engine.
-    let reserved = temen_ir::DEFAULT_RESERVED_LOG2;
-    let jit = match temen_run::jit_cap_run(m, 0, &args, &window, reserved, TABLE_LOG2, &mut h, None)
-    {
-        Ok((JitOutcome::Returned(vals), _)) => Some(Ok(vals)),
-        Ok((JitOutcome::Trapped(kind), _)) => Some(Err(kind as i64)),
-        Ok((JitOutcome::Exited(code), _)) => Some(Err(temen_ir::trap_code::exit(code))),
-        Ok((JitOutcome::HostUnwound, _)) => Some(Err(temen_jit::HOST_UNWIND_CODE.into())),
-        Err(_) => None,
-    };
-    [tree_walker, bytecode, jit]
+    let bc_coop = run_one(m, compile_bytecode(m), RunMode::Cooperative);
+    let bc_par = run_one(m, compile_bytecode(m), RunMode::Parallel);
+    let jit = run_one(m, compile_cranelift(m), RunMode::Parallel);
+    [bc_coop, bc_par, jit]
 }
 
 /// Run the guest `data` becomes on every engine ([`on_every_engine`]). A host panic or abort is the

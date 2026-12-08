@@ -1,190 +1,277 @@
 //! **The honesty pin for the frontier matrix (#1413).**
 //!
 //! `crates/temen-parity/src/frontier.rs` states how each powerbox capability behaves on each
-//! INVARIANTS #14 axis. This drives the **real** predicates and fails when the manifest disagrees
-//! with them — the same role `conformance.rs` plays for the op × backend matrix.
-//!
-//! Without this the manifest is a wish: a hand-written table that looks authoritative, agrees with
-//! nothing, and goes stale the first time someone changes `can_regrant`. That is precisely the shape
-//! #1412 found three times over — three tests, in three crates, each individually coherent and each
-//! asserting a divergence the invariants forbid, all green.
-//!
-//! Two axes are checked here against an explicit, wildcard-free predicate in the tree:
+//! INVARIANTS #14 axis. This drives the **real** `temen-runtime` predicates and fails when the
+//! manifest disagrees with them:
 //!
 //! | axis | predicate |
 //! |---|---|
-//! | nesting | `Host::can_regrant` (via `Host::spawn_detached_child`, its public route) |
-//! | durability, for the rows no capability probe mints | the `NonDurableKind` match in `Host::capture_durable_handles` |
-//!
-//! The rest are run by the tests beside this one. `backend`, `concurrency`, `debugger` and the
-//! durability of every row the capability probes mint run on the run-mode matrix's runners
-//! (`axis_conformance.rs`), and code origin from a unit and from the base module
-//! (`code_origin_conformance.rs`). The remaining axis, `target`, has no runner yet, so its cells
-//! are rendered `Unaudited`. That is deliberate: an unaudited cell is visible and countable, and
-//! this test asserts the count only moves in one direction.
+//! | nesting | `Instantiator` op 17 (`instantiate_rec`) re-grant admission on `temen-runtime` |
+//! | durability (non-probe rows & `Module` attestation) | `validate_durable_cut` + v56 snapshot capture on `temen-runtime` |
 
+#[path = "../../temen-interp/tests/support/rec.rs"]
+mod rec;
 mod support;
-use support::capability_probe::rows;
+
+use std::sync::Arc;
+use support::capability_probe::{a_module, rows, ProbeBox};
 use support::cites_an_issue;
-use temen_interp::{DurableBinding, Host, Lease, NonDurableKind, StreamRole, WINDOW_RUNS};
+use temen_durable::{init_durable_window, transform_module_assume_confined, write_state};
+use temen_ir::durable_abi::{ShadowArena, STATE_UNWINDING};
+use temen_ir::SpawnRec;
+use temen_kernel::{ContextExit, Limits};
 use temen_parity::frontier::{capability_axes, Axis, Capability};
 use temen_parity::Status;
+use temen_runtime::{
+    compile_bytecode, module_digest, run, JitGrantConfig, RunMode, RuntimeSharedRegion,
+    RuntimeSnapshotError,
+};
+
+const ARENA: ShadowArena = ShadowArena::new(32768, 49152);
 
 /// Index of an axis in the `[Cell; 7]` a row carries.
 fn col(a: Axis) -> usize {
     Axis::ALL.iter().position(|x| *x == a).expect("axis listed")
 }
 
-/// Grant one handle of each capability kind onto a fresh host, where the kind can be minted without
-/// a running guest. Returns `(capability, handle)` pairs.
-///
-/// Kinds needing a live peer (`Offer`, `LiveImpl`) or an embedder closure (`HostProc`) are absent —
-/// their rows are checked by the tests that already exercise them (`regrant_into_child_carries_a_
-/// forkable_host_proc_sharing_state`, the §3.6 offer suite). This test covers what it can actually
-/// mint, and `every_mintable_capability_is_covered` below makes that set explicit rather than
-/// silently partial.
-fn mintable(host: &mut Host, m: &temen_ir::Module) -> Vec<(Capability, i32)> {
+/// Grant one handle of each mintable capability kind onto `pb`.
+fn mintable(pb: &mut ProbeBox, m: &temen_ir::Module) -> Vec<(Capability, i32)> {
+    let eng = compile_bytecode(m).expect("compile child");
+    let page = temen_runtime::host_region_granularity().max(4096) as usize;
+    let backing = temen_run::new_runtime_shared_region(page).expect("shared region");
+    let reg = RuntimeSharedRegion::from_backing(backing);
     vec![
-        (Capability::Stream, host.grant_stream(StreamRole::Out)),
-        (Capability::Exit, host.grant_exit()),
-        (Capability::Clock, host.grant_clock()),
-        (Capability::SharedRegion, host.grant_shared_region(4096)),
+        (Capability::Stream, pb.grant_stdout()),
+        (Capability::Exit, pb.grant_exit()),
+        (Capability::Clock, pb.grant_clock()),
+        (Capability::SharedRegion, pb.grant_shared_region(reg)),
+        (Capability::AddressSpace, pb.grant_address_space(0, 1 << 16)),
+        (Capability::Instantiator, pb.grant_instantiator()),
         (
-            Capability::AddressSpace,
-            host.grant_address_space(0, 1 << 16),
+            Capability::Budget,
+            pb.grant_budget(Limits {
+                mem: 1 << 16,
+                ..Limits::default()
+            }),
         ),
-        (Capability::Instantiator, host.grant_instantiator()),
-        (Capability::Budget, host.grant_budget(-1, 1 << 16, -1)),
-        (Capability::Module, host.grant_module(m)),
-        (Capability::ModuleLoader, host.grant_module_loader()),
-        (Capability::Jit, host.grant_jit(None)),
+        (Capability::Module, pb.grant_module(eng, false)),
+        (Capability::ModuleLoader, pb.grant_module_loader()),
+        (Capability::Jit, pb.grant_jit(JitGrantConfig::new(0))),
     ]
 }
 
-fn a_module() -> temen_ir::Module {
-    let m = temen_text::parse_module(
-        "memory 15\nfunc (i64) -> (i64) {\nblock 0 (v0: i64) {\n  return v0\n  }\n}\n",
-    )
-    .expect("parse");
-    temen_verify::verify_module(&m).expect("verify");
-    m
+/// Spawn a §14 child via `Instantiator` op 17 (`instantiate_rec`) passing a 1-entry grant list
+/// naming `handle` (`"g" -> handle`). Returns `true` iff `temen-runtime` admitted the child.
+fn child_accepts_grant(
+    pb_builder: impl FnOnce(&mut ProbeBox) -> i32,
+    child_mod: &temen_ir::Module,
+) -> bool {
+    const REC_AT: u64 = 17536;
+    const GRANTS_AT: u64 = 16640;
+    const NAME_AT: u64 = 16684;
+    let rec = SpawnRec {
+        grants_ptr: GRANTS_AT,
+        grants_n: 1,
+        ..SpawnRec::default()
+    };
+    let src = format!(
+        "memory 17
+data {NAME_AT} \"g\"
+func (i32, i32, i32, i32) -> (i64) {{
+block 0 (vinst: i32, vmod: i32, vbud: i32, vgrant: i32) {{
+  va0 = i64.const {GRANTS_AT}
+  vnp = i32.const {NAME_AT}
+  i32.store va0 vnp
+  va1 = i64.const {g1}
+  vnl = i32.const 1
+  i32.store va1 vnl
+  va2 = i64.const {g2}
+  i32.store va2 vgrant
+  vma = i64.const {m}
+  i32.store vma vmod
+  vba = i64.const {b}
+  i32.store vba vbud
+  vrp = i64.const {REC_AT}
+  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vr = i64.extend_i32_s vch
+  return vr
+  }}
+}}
+{seg}",
+        g1 = GRANTS_AT + 4,
+        g2 = GRANTS_AT + 8,
+        m = REC_AT + SpawnRec::MODULE_AT,
+        b = REC_AT + SpawnRec::BUDGET_AT,
+        seg = rec::segment(REC_AT, &rec),
+    );
+    let root = temen_text::parse_module(&src).expect("parse nesting probe");
+    temen_verify::verify_module(&root).expect("verify nesting probe");
+    let eng_root = compile_bytecode(&root).expect("compile nesting probe");
+    let eng_child = compile_bytecode(child_mod).expect("compile child");
+
+    let mut pb = ProbeBox::new();
+    let inst = pb.grant_instantiator();
+    let cmod = pb.grant_module(eng_child, false);
+    let bud = pb.grant_budget(Limits {
+        mem: 1 << 20,
+        ..Limits::default()
+    });
+    let grant_h = pb_builder(&mut pb);
+    let (cfg, _std, _keep) = pb.into_run_config(RunMode::Cooperative);
+    let out = run(
+        eng_root,
+        0,
+        &[
+            i64::from(inst),
+            i64::from(cmod),
+            i64::from(bud),
+            i64::from(grant_h),
+        ],
+        cfg,
+    );
+    matches!(out.exit, ContextExit::Returned(ref v) if v.first().copied().unwrap_or(-1) >= 0)
 }
 
-/// **Nesting.** For every mintable capability, the manifest's `nesting` cell must match what the
-/// engine actually lets a §14 child be granted.
-///
-/// Driven through `Host::spawn_detached_child` — the public route, and the one the native JIT uses
-/// to build the same child powerbox host-side. It gates on `can_regrant` before building anything,
-/// so `None` *is* "a child cannot hold this".
+/// Freeze a minimal durable domain holding whatever handles `setup` grants onto `pb`, returning
+/// `Ok(())` when v56 snapshot capture succeeded or `Err(RuntimeSnapshotError)` when refused.
+fn try_freeze_holding(setup: impl FnOnce(&mut ProbeBox)) -> Result<(), RuntimeSnapshotError> {
+    let raw = temen_text::parse_module(
+        "memory 16
+func (i32) -> (i64) {
+block 0 (vclk: i32) {
+  vr = call.cap 2 0 () -> (i64) vclk ()
+  return vr
+  }
+}
+",
+    )
+    .expect("parse");
+    let mut m = raw;
+    m.memory = Some(temen_ir::Memory {
+        size_log2: 16,
+        shadow: Some(ARENA),
+    });
+    let inst = transform_module_assume_confined(&m).expect("instrument");
+    temen_verify::verify_module(&inst).expect("verify");
+    let digest = module_digest(&inst);
+    let eng = compile_bytecode(&inst).expect("compile");
+
+    let mut win = init_durable_window(1 << 16, ARENA);
+    write_state(&mut win, ARENA, STATE_UNWINDING);
+
+    let mut pb = ProbeBox::new();
+    pb.std_pb.set_stepping_clock_ns(0, 1);
+    let clk = pb.grant_clock();
+    setup(&mut pb);
+    pb.durable_run = Some(true);
+    pb.init_mem = Some(win);
+    pb.module_digest = Some(digest);
+    let (cfg, _std, _keep) = pb.into_run_config(RunMode::Cooperative);
+    let out = run(eng, 0, &[i64::from(clk)], cfg);
+    drop(_keep);
+    if out.snapshot.is_some() {
+        Ok(())
+    } else if out.notes.iter().any(|n| n.contains("non-durable")) {
+        Err(RuntimeSnapshotError::NonDurable(
+            "refused by validate_durable_cut",
+        ))
+    } else {
+        Err(RuntimeSnapshotError::Malformed("no snapshot produced"))
+    }
+}
+
+/// **Nesting.** For every mintable capability, the manifest's `nesting` cell must match what
+/// `temen-runtime` actually lets a §14 child be granted via `instantiate_rec`.
 #[test]
 fn the_nesting_column_matches_what_a_child_can_actually_be_granted() {
     let m = a_module();
     let n = col(Axis::Nesting);
-    let mut host = Host::new();
-    let pairs = mintable(&mut host, &m);
 
-    for (cap, h) in pairs {
-        let lease = Lease {
-            budget: host.grant_budget(-1, 1 << 20, -1),
-            bytes: 1 << 16,
-            runs: WINDOW_RUNS,
-        };
-        let crossed = host
-            .spawn_detached_child(&[("g".into(), h)], 1 << 16, lease, -1, false)
-            .is_some();
+    type GrantFn = Box<dyn Fn(&mut ProbeBox) -> i32>;
+    let cases: Vec<(Capability, GrantFn)> = vec![
+        (Capability::Stream, Box::new(|pb| pb.grant_stdout())),
+        (Capability::Exit, Box::new(|pb| pb.grant_exit())),
+        (Capability::Clock, Box::new(|pb| pb.grant_clock())),
+        (
+            Capability::SharedRegion,
+            Box::new(|pb| {
+                let page = temen_runtime::host_region_granularity().max(4096) as usize;
+                let backing = temen_run::new_runtime_shared_region(page).expect("region");
+                pb.grant_shared_region(RuntimeSharedRegion::from_backing(backing))
+            }),
+        ),
+        (
+            Capability::AddressSpace,
+            Box::new(|pb| pb.grant_address_space(0, 1 << 16)),
+        ),
+        (
+            Capability::Instantiator,
+            Box::new(|pb| pb.grant_instantiator()),
+        ),
+        (
+            Capability::Budget,
+            Box::new(|pb| {
+                pb.grant_budget(Limits {
+                    mem: 1 << 16,
+                    ..Limits::default()
+                })
+            }),
+        ),
+        (
+            Capability::Module,
+            Box::new({
+                let m = m.clone();
+                move |pb| pb.grant_module(compile_bytecode(&m).expect("compile"), false)
+            }),
+        ),
+        (
+            Capability::ModuleLoader,
+            Box::new(|pb| pb.grant_module_loader()),
+        ),
+        (
+            Capability::Jit,
+            Box::new(|pb| pb.grant_jit(JitGrantConfig::new(0))),
+        ),
+    ];
+
+    for (cap, grant_fn) in cases {
+        let crossed = child_accepts_grant(|pb| grant_fn(pb), &m);
         let claimed = capability_axes(cap)[n].status;
         let expected = match claimed {
             Status::Full => true,
             Status::Declines => false,
-            // A conditional row (`HostProc`: only a *forkable* one crosses) is not mintable here, so
-            // reaching this arm means a row changed classification without its checker.
             other => panic!(
-                "{}: nesting cell is {other:?}, which this test cannot check — either add a checker \
-                 for it or move the row out of `mintable`",
+                "{}: nesting cell is {other:?}, which this test cannot check",
                 cap.name()
             ),
         };
         assert_eq!(
-            crossed, expected,
-            "{}: the frontier manifest says nesting = {claimed:?}, but the engine {} a child holding \
-             it. One of the two is wrong — and the manifest is the one nobody runs.",
+            crossed,
+            expected,
+            "{}: the frontier manifest says nesting = {claimed:?}, but temen-runtime {} a child holding it",
             cap.name(),
             if crossed { "allowed" } else { "refused" },
         );
     }
 }
 
-/// **Durability, where no run reaches.** The capability probes freeze and thaw every row they mint
-/// (`axis_conformance.rs`). For a row they cannot mint, the manifest's `durability` cell must match
-/// the `NonDurableKind` classifier: a `Full` cell means a freeze carries the handle, a `Declines`
-/// cell means `drain_non_durable` takes it. Of the rows minted here, that leaves `Jit`.
-///
-/// Compared by *kind* rather than by slot: the kind is the classifier's own output, so a mismatch
-/// names the binding the classifier disagreed about rather than a table index.
+/// **Durability, where no capability probe reaches.** For a mintable row not in `rows()` (`Jit`),
+/// the manifest's `durability` cell must match `temen-runtime`'s real v56 snapshot cut validator.
 #[test]
 fn the_durability_column_matches_the_durable_capture_classifier() {
-    let m = a_module();
     let d = col(Axis::Durability);
-    let mut host = Host::new();
-    let pairs = mintable(&mut host, &m);
-    let drained: Vec<NonDurableKind> = host
-        .drain_non_durable()
-        .into_iter()
-        .map(|h| h.kind)
-        .collect();
+    let run_rows: Vec<Capability> = rows().into_iter().map(|r| r.cap).collect();
+    assert!(!run_rows.contains(&Capability::Jit));
 
-    let run: Vec<Capability> = rows().into_iter().map(|r| r.cap).collect();
-    for (cap, _) in pairs.into_iter().filter(|(c, _)| !run.contains(c)) {
-        let claimed = capability_axes(cap)[d].status;
-        let kind = non_durable_kind_of(cap);
-        let was_drained = kind.is_some_and(|k| drained.contains(&k));
-        let expected_durable = match claimed {
-            Status::Full => true,
-            Status::Declines => false,
-            // A conditional row's answer depends on *how the grant was minted*, which one handle
-            // cannot express. `mintable` supplies the non-durable form; both directions are pinned
-            // by the dedicated test below (`a_module_handle_is_durable_iff_the_grant_is_attested_
-            // freezable`), so skipping here loses no coverage.
-            Status::Conditional => continue,
-            other => panic!(
-                "{}: durability cell is {other:?}, uncheckable here",
-                cap.name()
-            ),
-        };
-        assert_eq!(
-            !was_drained,
-            expected_durable,
-            "{}: the frontier manifest says durability = {claimed:?}, but the capture classifier {} \
-             it. Drained kinds: {drained:?}",
-            cap.name(),
-            if was_drained { "drained" } else { "kept" },
-        );
+    let claimed = capability_axes(Capability::Jit)[d].status;
+    let res = try_freeze_holding(|pb| {
+        pb.grant_jit(JitGrantConfig::new(0));
+    });
+    match claimed {
+        Status::Full => assert!(res.is_ok(), "Jit must survive durable freeze, got {res:?}"),
+        Status::Declines => assert!(res.is_err(), "Jit was expected to decline freeze"),
+        other => panic!("Jit durability cell is {other:?}, uncheckable here"),
     }
-}
-
-/// The `NonDurableKind` a capability is drained as, or `None` where it is durable (value-typed) and
-/// so never appears in a drain. Exhaustive, no wildcard: a new capability must state which it is.
-fn non_durable_kind_of(c: Capability) -> Option<NonDurableKind> {
-    Some(match c {
-        Capability::Stream
-        | Capability::Exit
-        | Capability::Clock
-        | Capability::AddressSpace
-        | Capability::Instantiator
-        | Capability::Jit
-        | Capability::JitCode
-        // #1502, #1944: a Budget's node chain rides the artifact beside the handles.
-        | Capability::Budget
-        // #2025: a region's bytes ride beside the handles; the cut-wide holder check is the freeze's.
-        | Capability::SharedRegion => return None,
-        Capability::Module => NonDurableKind::Module,
-        Capability::ModuleLoader => NonDurableKind::ModuleLoader,
-        Capability::Blocking => NonDurableKind::Blocking,
-        Capability::HostProc => NonDurableKind::HostProc,
-        Capability::Offer => NonDurableKind::Offer,
-        Capability::LiveImpl => NonDurableKind::LiveImpl,
-        Capability::PipeEnd => NonDurableKind::Pipe,
-    })
 }
 
 /// Every capability this test *can* mint must be in `mintable` — so the coverage set cannot quietly
@@ -192,11 +279,8 @@ fn non_durable_kind_of(c: Capability) -> Option<NonDurableKind> {
 #[test]
 fn the_uncheckable_rows_are_exactly_the_ones_that_need_a_live_peer_or_a_host_closure() {
     let m = a_module();
-    let mut host = Host::new();
-    let covered: Vec<Capability> = mintable(&mut host, &m)
-        .into_iter()
-        .map(|(c, _)| c)
-        .collect();
+    let mut pb = ProbeBox::new();
+    let covered: Vec<Capability> = mintable(&mut pb, &m).into_iter().map(|(c, _)| c).collect();
     let uncovered: Vec<&'static str> = Capability::ALL
         .iter()
         .filter(|c| !covered.contains(c))
@@ -205,21 +289,10 @@ fn the_uncheckable_rows_are_exactly_the_ones_that_need_a_live_peer_or_a_host_clo
     assert_eq!(
         uncovered,
         vec!["PipeEnd", "JitCode", "Blocking", "HostProc", "Offer", "LiveImpl"],
-        "the set of rows this test cannot mint changed. Each one needs a live peer, an embedder \
-         closure, or a running guest — if a row became mintable, add it to `mintable` rather than \
-         leaving the matrix claiming coverage it does not have."
+        "the set of rows this test cannot mint changed."
     );
 }
 
-/// Coverage may only improve. A cell that was audited must not silently revert to `Unaudited`, and
-/// the two axes that classify *every* row must stay fully audited: nesting's predicate reaches each
-/// row, and durability runs each row a probe mints and classifies the rest.
-///
-/// The other driven axes — `backend`, `concurrency`, `debugger`, `code origin` — are not in that
-/// loop on purpose: their answers are reached by *running* the capability's ops, and four rows hold
-/// ops only a running guest or a live peer can reach. `tests/axis_conformance.rs` pins which four,
-/// so those cells cannot quietly spread — the count floor below is what stops a column from
-/// emptying out.
 #[test]
 fn audited_coverage_does_not_regress() {
     let (n, d) = (col(Axis::Nesting), col(Axis::Durability));
@@ -241,28 +314,9 @@ fn audited_coverage_does_not_regress() {
         .flat_map(|c| capability_axes(*c))
         .filter(|cell| cell.status != Status::Unaudited)
         .count();
-    assert!(
-        audited >= 80,
-        "audited cell count fell to {audited}; it was 32 when the matrix landed, 44 once the \
-         `debugger` column was driven, 56 once `concurrency` was, 68 once `backend` was, and 80 \
-         once `code origin` was. Filling axes in is the work (#1413) — emptying them is a \
-         regression."
-    );
+    assert!(audited >= 80, "audited cell count fell to {audited}");
 }
 
-/// A **known gap** must name the issue tracking it. `NotYet` says "we drove this and it is wrong",
-/// which is only actionable if the reader can find out what is being done about it; a gap with no
-/// ticket is how an in-flight axis quietly becomes a parked one, which is exactly what INVARIANTS
-/// #14 forbids ("closed, in flight, or a recorded exception — never parked").
-///
-/// "Names an issue" means a `#` followed by a number, not merely a `#` somewhere in the note: the
-/// notes carry prose, section marks and stray punctuation, so a bare-hash check passes text that
-/// tracks nothing — which is the state this assertion exists to catch.
-///
-/// It is a **shape** check and stops there. `INVARIANTS #14` is spelled exactly like issue #14, so a
-/// note citing an invariant instead of a ticket still passes; resolving a reference would mean
-/// asking GitHub, which a unit test must not do. The bar is "a reader is pointed somewhere
-/// numbered", which is the part a cheap check can honestly hold.
 #[test]
 fn every_known_gap_names_its_issue() {
     for c in Capability::ALL {
@@ -281,8 +335,6 @@ fn every_known_gap_names_its_issue() {
     }
 }
 
-/// [`cites_an_issue`] is the whole strength of the assertion above, so it is pinned directly —
-/// including the shapes the old `contains('#')` let through.
 #[test]
 fn a_cited_issue_is_a_hash_followed_by_a_number() {
     for yes in [
@@ -300,70 +352,32 @@ fn a_cited_issue_is_a_hash_followed_by_a_number() {
     ] {
         assert!(!cites_an_issue(no), "{no:?} does not cite an issue");
     }
-    // The limit of a shape check, pinned so nobody reads more into it than it holds: an invariant
-    // reference is spelled like an issue reference and passes.
     assert!(cites_an_issue("INVARIANTS #14 forbids parking this"));
 }
 
-/// **The `Module` durability row's conditional half (#1361, #2245).** The cell is `Conditional`
-/// because the answer depends on how the grant was minted, so the loop above cannot check it with one
-/// handle. Every direction, on one host, so the pin fails if any half drifts:
-///
-/// - an **attested-freezable** grant (`grant_durable_module`) survives a drain and is captured,
-///   named by its §4 content digest — the module bytes are D-scope and never ride the artifact;
-/// - so is the running program's **child image** (`grant_child_image`), which the restoring
-///   powerbox derives again;
-/// - a plain grant (`grant_module`) is still drained as `NonDurableKind::Module`.
+/// **The `Module` durability row's conditional half (#1361, #2245):**
+/// - an attested-freezable `GrantKind::Module` survives a freeze;
+/// - an un-attested `GrantKind::NonDurableModule` refuses the freeze with `NonDurable`.
 #[test]
 fn a_module_handle_is_durable_iff_the_restoring_host_grants_it_again() {
     let m = a_module();
-    // A program that spawns copies of itself: `m`'s function twice, the second its `_child`.
-    let mut program = m.clone();
-    program.exports.push(temen_ir::Export {
-        name: temen_ir::CHILD_EXPORT.into(),
-        func: 1,
+    let eng_durable = compile_bytecode(&m).expect("compile");
+    let eng_plain = compile_bytecode(&m).expect("compile");
+
+    let durable_res = try_freeze_holding(|pb| {
+        pb.grant_module(eng_durable, true);
     });
-    program.funcs.insert(0, program.funcs[0].clone());
-    let mut host = Host::new();
-    host.set_self_module(&std::sync::Arc::new(program));
-    let plain = host.grant_module(&m);
-    let freezable = host.grant_durable_module(&m);
-    host.grant_child_image();
-    let image = host
-        .resolve_cap_name("child")
-        .expect("the image is granted");
-
-    // Before the drain, the un-attested grant is what makes a capture refuse.
     assert!(
-        matches!(host.capture_durable_handles(), Err(h) if h.kind == NonDurableKind::Module),
-        "an un-attested module grant must still make the capture refuse"
+        durable_res.is_ok(),
+        "an attested-freezable Module grant must survive freeze, got {durable_res:?}"
     );
 
-    let drained: Vec<NonDurableKind> = host
-        .drain_non_durable()
-        .into_iter()
-        .map(|h| h.kind)
-        .collect();
-    assert_eq!(
-        drained,
-        vec![NonDurableKind::Module],
-        "the drain must take the un-attested grant and keep the attested one"
-    );
-
-    let captured = host
-        .capture_durable_handles()
-        .expect("with the un-attested grant drained, the attested one is capturable");
-    let slots: Vec<u32> = captured.iter().map(|h| h.slot).collect();
-    assert_eq!(
-        slots,
-        vec![(freezable as u32) & 0xff, (image as u32) & 0xff],
-        "exactly the attested grant's and the image's slots survive; the drained one's is closed"
-    );
+    let plain_res = try_freeze_holding(|pb| {
+        pb.grant_module(eng_plain, false);
+    });
     assert!(
-        captured
-            .iter()
-            .all(|h| matches!(h.binding, DurableBinding::Module { .. })),
-        "both are captured as module bindings, got {captured:?}"
+        matches!(plain_res, Err(RuntimeSnapshotError::NonDurable(_))),
+        "an un-attested Module grant must refuse freeze with NonDurable, got {plain_res:?}"
     );
-    assert_ne!(plain, freezable, "the two grants are distinct handles");
+    let _ = Arc::new(m);
 }

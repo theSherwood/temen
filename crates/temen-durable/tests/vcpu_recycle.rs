@@ -1,24 +1,12 @@
-//! Phase-3.2 — **vCPU-context recycling** (interpreter). A durable domain assigns each spawned
-//! `thread.spawn` child a shadow context growing down from `MAX_SHADOW_CTX` (~15); before recycling
-//! those grew monotonically, capping a durable domain at ~15 **lifetime** spawns. Now a child's
-//! context is freed back to the registry when it genuinely finishes (a `u16` occupancy mask + a
-//! free-on-finish hook), so the bound is *peak concurrent* vCPUs.
-//!
-//! **Freeze/thaw note.** The thaw reconstruction is now gap-tolerant *by construction* — it derives
-//! each re-spawned child's context from its restored shadow-SP and seeds the registry's occupancy mask
-//! from that, rather than assuming the live children occupy the top `n` contexts densely. But a freeze
-//! that *captures a recycled-context child* is not reachable today: a freeze-from-start drives every
-//! vCPU to `UNWINDING` at t=0 (so no child finishes-and-recycles — the residue is always dense), and a
-//! *mid-run* multi-vCPU freeze would need a true stop-the-world (the `arm_freeze_after` trigger only
-//! promotes the **running** vCPU's per-context state word, so a sibling keeps its own state and never
-//! freezes). That STW is Phase-4 work; until it lands, the gap path is exercised only on the dense path
-//! (`multivcpu.rs`, `roundtrip.rs`), and this file pins the reachable headline: the lifted cap.
+//! Phase-3.2 — **vCPU-context recycling** on `temen-runtime`.
 
+#[path = "support/rt.rs"]
+mod rt;
+
+use rt::TestHost;
 use temen_durable::{init_durable_window, transform_module_assume_confined};
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
 use temen_ir::{Memory, Module};
 
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
     temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 
@@ -36,10 +24,6 @@ fn instrument(src: &str) -> Module {
     inst
 }
 
-// A durable root that spawns + joins a trivial child 20 times in a loop (well past the ~15 lifetime
-// ceiling). Each child returns 1 and finishes, freeing its shadow context; the next spawn reuses it.
-// Without recycling the 16th `thread.spawn` would `ThreadFault` (the vCPU pool growing down meets the
-// fiber pool growing up). Result = 20.
 const LOOP_SRC: &str = r#"
 func () -> (i64) {
 block 0 () {
@@ -77,31 +61,23 @@ block 0 (v0: i64, v1: i64) {
 #[test]
 fn recycling_lifts_the_lifetime_spawn_cap() {
     let inst = instrument(LOOP_SRC);
-    let mut h = Host::new();
-    h.set_durable(true); // durable ⇒ each spawn reserves a shadow context (the capped resource)
-    let mut fuel = 10_000_000u64;
-    let (r, _) = run_capture_reserved_with_host(
+    let mut h = TestHost::new();
+    h.set_durable(true);
+    let (r, _, _) = h.run_capture(
         &inst,
         0,
         &[],
-        &mut fuel,
+        10_000_000,
         &init_durable_window(WINDOW, TEST_ARENA),
         SIZE_LOG2,
-        &mut h,
     );
     assert_eq!(
         r,
-        Ok(vec![Value::I64(20)]),
-        "20 sequential spawn/join cycles complete — joined children's contexts recycle \
-         (without recycling the 16th spawn would ThreadFault)"
+        Ok(vec![20]),
+        "20 sequential spawn/join cycles complete — joined children's contexts recycle"
     );
 }
 
-// Two children live at once (peak concurrent = 2), 8 iterations ⇒ 16 lifetime spawns. Each iteration
-// reserves two top contexts and frees them on join, so the next iteration reuses them — exercising the
-// multi-bit occupancy mask (and the lowest-occupied frontier) as well as the recycling. Without
-// recycling the 16th lifetime spawn would `ThreadFault`. Handles ride registers (no memory). Result =
-// 16.
 const PAIR_SRC: &str = r#"
 func () -> (i64) {
 block 0 () {
@@ -141,22 +117,19 @@ block 0 (v0: i64, v1: i64) {
 #[test]
 fn recycling_handles_concurrent_contexts() {
     let inst = instrument(PAIR_SRC);
-    let mut h = Host::new();
+    let mut h = TestHost::new();
     h.set_durable(true);
-    let mut fuel = 50_000_000u64;
-    let (r, _) = run_capture_reserved_with_host(
+    let (r, _, _) = h.run_capture(
         &inst,
         0,
         &[],
-        &mut fuel,
+        50_000_000,
         &init_durable_window(WINDOW, TEST_ARENA),
         SIZE_LOG2,
-        &mut h,
     );
     assert_eq!(
         r,
-        Ok(vec![Value::I64(16)]),
-        "8 iterations × 2 concurrent children (16 lifetime, 2 peak) — each iteration reuses the \
-         previous pair's freed contexts (without recycling the 16th spawn would ThreadFault)"
+        Ok(vec![16]),
+        "8 iterations × 2 concurrent children (16 lifetime, 2 peak) reuse freed contexts"
     );
 }

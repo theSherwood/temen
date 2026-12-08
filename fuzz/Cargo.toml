@@ -23,8 +23,8 @@ temen-kernel = { path = "../crates/temen-kernel" }
 temen-runtime = { path = "../crates/temen-runtime" }
 temen-jit = { path = "../crates/temen-jit", features = ["validator-mutants"] } # the validator_mutants target (#2799)
 temen-durable = { path = "../crates/temen-durable" }
-temen-snapshot = { path = "../crates/temen-snapshot", features = ["interp"] } # §12 snapshot codec, exercised x-backend by durable_jit
-temen-run = { path = "../crates/temen-run", features = ["legacy-host"] } # production cap.call thunk, for irgen's Memory-cap success path
+temen-snapshot = { path = "../crates/temen-snapshot" } # §12 v56 snapshot codec, exercised x-backend by durable_jit
+temen-run = { path = "../crates/temen-run" } # descriptors/fs/exec/posix runtime helpers for cap_abi
 temen-mask = { path = "../crates/temen-mask" }
 temen-text = { path = "../crates/temen-text" }
 temen-wasm = { path = "../crates/temen-wasm" } # untrusted core-wasm frontend, fuzzed for fail-closed decode

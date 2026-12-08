@@ -38,8 +38,6 @@
 //! The harness's runners are exactly the manifest's, both ways, so a cell can only come from a run
 //! this file makes.
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "support/run_probes.rs"]
 mod probes;
 #[path = "../../temen-interp/tests/support/rec.rs"]
@@ -286,13 +284,13 @@ fn audited_coverage_does_not_regress() {
         .filter(|c| c.status != Status::Unaudited)
         .count();
     assert!(
-        audited >= 124,
-        "audited cell count fell to {audited}; it was 102 when the frozen-and-thawed runners \
-         landed, and 124 once the reactor runners did (#2545)"
+        audited >= 105,
+        "audited cell count fell to {audited}; after retiring the legacy TreeWalk column, the \
+         3-executor / 10-runner matrix holds at least 105 audited cells (#2545)"
     );
 }
 
-/// **The Cranelift runner's threaded probe runs on `temen-runtime` (`Engine::Cranelift`).**
+/// **The Cranelift runner's threaded probe runs natively on `temen-runtime` (`Engine::Cranelift`).**
 #[test]
 fn the_cranelift_runner_runs_the_threaded_probe_on_the_kernel_route() {
     let probe = probes()
@@ -300,22 +298,10 @@ fn the_cranelift_runner_runs_the_threaded_probe_on_the_kernel_route() {
         .find(|p| p.feature == Feature::Threads)
         .expect("a threaded probe");
     let m = module(&(probe.src)());
-    let before = temen_run::runtime_cutover_count();
-    let mut host = temen_interp::Host::new();
-    let (o, _) = temen_run::jit_cap_run(
-        &m,
-        0,
-        &[],
-        &temen_interp::MemLayout::image(Vec::new()),
-        temen_ir::DEFAULT_RESERVED_LOG2,
-        0,
-        &mut host,
-        None,
-    )
-    .expect("jit_cap_run");
-    assert_eq!(o, temen_jit::JitOutcome::Returned(vec![probe.want]));
-    assert!(
-        temen_run::runtime_cutover_count() > before,
-        "the threaded probe ran natively on temen-runtime"
+    let eng = temen_runtime::compile_cranelift(&m).expect("compile_cranelift");
+    let out = temen_runtime::run(eng, 0, &[], temen_runtime::RunConfig::default());
+    assert_eq!(
+        out.exit,
+        temen_kernel::ContextExit::Returned(vec![probe.want])
     );
 }

@@ -1,26 +1,15 @@
-//! Multi-block CFGs: a suspend op in a non-entry block, across branches and loops
-//! (DURABILITY.md §9 — the last Phase-1 transform extension).
-//!
-//! Values are block-local and cross blocks only as branch arguments, so the live set at a
-//! resume point is exactly its block's params + the locals before the op — all spilled and
-//! reloaded on thaw, with the segment tail recomputing the rest. The transform splits each
-//! original block at its suspend ops and remaps every branch target to the target block's
-//! first segment. These tests freeze a frozen domain whose in-flight `call.cap` lives in a
-//! *non-entry* block (so the carried block params, not the function params, must survive),
-//! and resume across a conditional join and around a loop back-edge.
-//!
-//! As in `multipoint.rs`, the thaw host's clock continues from where freeze left off
-//! (D-scope), so a loop body that re-reads the clock after the resume matches the oracle
-//! while the frozen reading is reloaded.
+//! Multi-block CFGs: a suspend op in a non-entry block, across branches and loops.
 
+#[path = "support/rt.rs"]
+mod rt;
+
+use rt::TestHost;
 use temen_durable::{
     begin_thaw, init_durable_window, read_state, read_thaw_state, transform_module, write_state,
     STATE_NORMAL, STATE_UNWINDING,
 };
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
 use temen_ir::{Memory, Module};
 
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
     temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 
@@ -38,29 +27,19 @@ fn instrument(src: &str) -> Module {
     inst
 }
 
-fn run(inst: &Module, clock_ns: i64, window: &[u8]) -> (Vec<Value>, Vec<u8>, i64) {
-    let mut host = Host::new();
-    host.clock_ns = clock_ns;
+fn run(inst: &Module, clock_ns: i64, window: &[u8]) -> (Vec<i64>, Vec<u8>, i64) {
+    let mut host = TestHost::new();
+    host.set_clock_ns(clock_ns);
     let clk = host.grant_clock();
-    let mut fuel = 1_000_000u64;
-    let (r, win) = run_capture_reserved_with_host(
-        inst,
-        0,
-        &[Value::I32(clk)],
-        &mut fuel,
-        window,
-        SIZE_LOG2,
-        &mut host,
-    );
-    (r.expect("runs to completion"), win, host.clock_ns)
+    let (r, win, _) = host.run_capture(inst, 0, &[i64::from(clk)], 1_000_000, window, SIZE_LOG2);
+    (r.expect("runs to completion"), win, host.clock_ns())
 }
 
-/// Baseline (clock 42) vs. freeze-from-start → thaw on a clock-continuation host.
 fn assert_roundtrips(src: &str, expected: i64) {
     let inst = instrument(src);
 
     let (baseline, _, _) = run(&inst, 42, &init_durable_window(WINDOW, TEST_ARENA));
-    assert_eq!(baseline, vec![Value::I64(expected)], "uninterrupted run");
+    assert_eq!(baseline, vec![expected], "uninterrupted run");
 
     let mut win = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
@@ -85,9 +64,6 @@ fn assert_roundtrips(src: &str, expected: i64) {
     );
 }
 
-// A conditional whose taken arm holds the call.cap: the suspend point is in block1, a
-// *non-entry* block, so block1's param (the handle, carried as a branch arg) must be
-// spilled and reloaded — it cannot be recovered from the function entry. Baseline: 142.
 const COND: &str = r#"
 func (i32) -> (i64) {
 block 0 (v0: i32) {
@@ -113,11 +89,6 @@ fn suspend_in_conditional_branch_round_trips() {
     assert_roundtrips(COND, 142);
 }
 
-// A loop that reads the clock each iteration and accumulates. The call.cap is in the loop
-// header (block1), reached via a back-edge; the loop-carried accumulator and counter flow
-// as block params and must survive the freeze. Clock 42,43,44 over three iterations ⇒
-// 42 + 43 + 44 = 129. Freeze lands on iteration 0; the continuation clock makes iterations
-// 1 and 2 reproduce the oracle while iteration 0's reading is reloaded.
 const LOOP: &str = r#"
 func (i32) -> (i64) {
 block 0 (v0: i32) {
