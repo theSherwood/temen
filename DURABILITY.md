@@ -1,17 +1,17 @@
 # Durable Domains — Snapshot / Restore / Clone
 
-> **Status: Phases 1–2 landed + Phase 3.1 (single-fiber freeze/thaw) complete on the interpreter
-> + Phase 3.3 (JIT parity) complete single-vCPU and multi-vCPU freeze + thaw + **slice 3.4 (full
-> multi-vCPU scope: nested spawns + child-owned fibers, both backends, snapshot v4)**.** This file is the single source of truth for the *design and
-> implementation status* of durable domains. Built so far: the `temen-durable` IR→IR transform
-> (arbitrary single-vCPU CFGs **+ the §12 fiber control ops**), the `temen-interp` handle-table
-> durability primitives (§12.5) **+ the per-fiber shadow-SP swap / freeze driver (D-fiber-cont
-> option A)**, the `temen-snapshot` artifact codec (§12 container + window image + handle table +
-> the R5 identity gate **+ Section-2 fiber residue**), and **per-page protection capture +
-> re-establish on both backends** (Phase 2). A single-fiber domain round-trips
-> `freeze → serialize → restore → thaw` end-to-end. The master design is `DESIGN.md` (D-notes,
-> §-sections). Keep this doc and `DESIGN.md` in step — if code and
-> a doc disagree, fix one of them in the same change (per `AGENTS.md`).
+> **Status (2026-12, `#3187` / `#3191`): unified on `temen-runtime` across `Engine::Bytecode` and
+> `Engine::Cranelift`.** This file is the single source of truth for the *design and implementation
+> status* of durable domains. Built: the `temen-durable` IR→IR transform (arbitrary multi-vCPU CFGs
+> + §12 fiber control ops + guest-JIT `TAG_JIT`), the unified freeze/thaw driver and handle-table
+> durability in **`temen-runtime`** (`src/durable.rs` / `src/moment.rs`, replacing the deleted
+> legacy per-engine drivers in `temen-interp` and `temen-jit`'s `os_thread_rt`/`fiber_rt`/
+> `instantiator_rt`/`jit_proc`), the pure-codec **`temen-snapshot`** crate (depending only on
+> `temen-ir`/`temen-encode`, with no `temen-interp` dependency or `interp` feature), per-page
+> protection capture + re-establish, detached child subtrees, and `SharedRegion` consistent-cut
+> co-snapshotting. Historical references below to `temen-interp` / `os_thread_rt` / `fiber_rt` /
+> `instantiator_rt` record how the protocol evolved before Stage 3 unified all engines on
+> `temen-runtime`. The master design is `DESIGN.md` (D-notes, §-sections).
 >
 > Proposed decision: **D60** (D59 is currently the last). See bottom of file.
 
@@ -96,7 +96,7 @@ M:N runtime (orthogonal; honours D22/D56 — the VM ships *mechanism, not a
 scheduler*).
 
 **Clarification — a reactor *moment* is not a counter-example to the first non-goal (2026-09-15,
-#1457).** A reactor moment (a `temen_interp::moment::Moment` whose continuation is `None`) captures an **un-instrumented**
+#1457).** A reactor moment (a `temen_runtime::moment::Moment` — moved from retired `temen_interp::moment::Moment` in `#3236` — whose continuation is `None`) captures an **un-instrumented**
 guest — a Doom/bounce/life reactor pays none of §2's transform cost — which reads like the
 non-goal above until you see what it does *not* capture: a continuation. A reactor's `tick`
 returns to the host every frame, so at a frame boundary there is no guest stack, no shadow stack
@@ -1368,8 +1368,15 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done
   than enter a new blocking host call once a freeze has landed, narrowing R6), and **handle hardening**
   (`Host::drain_non_durable` closes the live non-durable handles so a domain that held out-of-line authority
   becomes snapshottable — the actionable form of "freeze refuses unless drained"; §12.5). **Remaining:** the
-  rest of the non-STW Phase-4 items — CoW clone, `SharedRegion` consistent-cut (R4), full `Blocking.work`
+  rest of the non-STW Phase-4 items — CoW clone, full `Blocking.work`
   offload cancellation (R2), and in-flight `Blocking` residue draining (idle handles drain today).
+- **[x] Stage 3 — Single-runtime convergence (`#3187` / `#3191` / `#3236`).** All per-engine
+  freeze/thaw drivers (`temen-interp` and `temen-jit`'s `os_thread_rt`/`fiber_rt`/`instantiator_rt`/
+  `jit_proc`) are deleted; durable freeze/thaw, shadow-slot management (`Domain::try_alloc_durable_slot`),
+  `SharedRegion` consistent-cut co-snapshotting (`#2025`), `TAG_JIT` durability, and `Moment` now
+  live on **one** path in `temen-runtime` (`src/durable.rs`, `src/moment.rs`) shared across
+  `Engine::Bytecode` and `Engine::Cranelift`, and `temen-snapshot` carries zero dependency on
+  `temen-interp`.
 
 ---
 

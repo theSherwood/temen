@@ -11,6 +11,20 @@
 >
 > Proposed decision: **D63** (D62 is currently the last). See bottom of file.
 >
+> **Single-runtime convergence (2026-12, `#3187` / `#3191`):** the process substrate has landed on
+> **one** shared runtime kernel (`temen-kernel` + `temen-runtime`) across `Engine::Bytecode` and
+> `Engine::Cranelift` (`RunMode::{Cooperative, Parallel}`), retiring the deleted legacy per-engine
+> runtimes (`temen-interp`'s `Host`/`SignalSource` runtime and `temen-jit`'s `instantiator_rt.rs` /
+> `child_exec.rs` / `jit_proc.rs` / `native_scope`). Concretely:
+> - **Simplified `Budget` (`temen_kernel::BudgetTree`):** 3 guest-visible durable dimensions (`mem`,
+>   `fuel`, `tasks`) plus D66 parallelism `lanes`, with `max_mappings` and `RLIMIT_NOFILE` enforced
+>   as internal host caps in `temen-mem` and the fd wrapper (INVARIANTS #3).
+> - **4 OS-neutral lifecycle hooks (`DomainControl` + `LifecycleHooks`):** replacing the retired
+>   21-method `SignalSource` — `set_paused(bool)`, `interrupt_parks()`, async upcall (`arm_upcall` /
+>   `take_upcall`), and `end`/`replace_image`/`clone_quiescent`.
+> - **Structured §14 child lifetimes (INVARIANTS #6, `#3240`):** every non-root child domain is
+>   owned by its spawner and torn down on parent end.
+>
 > **The carve placement is retired (owner, 2026-09-29 — INVARIANTS.md #13 ruling; #1814, #1289;
 > deleted in #1867).** Every §14 child gets a **detached** window (§5). The nested carve — a child in
 > a sub-range of its parent's window, and with it the "parent sees the child's memory" superset — is
@@ -574,9 +588,12 @@ only placement.)*
 
 **Accounting = budget lineage.** `Budget` is §15's principle — "every meterable resource
 is already a capability with a quota" — promoted to a passable node of the run's **budget tree**
-(#1944): per dimension a ceiling on the node's whole subtree. The dimensions: fuel, memory, live
-vCPUs (`spawn`), host-served channel memory, the lane, and (#2268) `maps`, the host's OS memory
-mappings — a resource the process holds a fixed number of, which every domain in it shares.
+(`temen_kernel::BudgetTree`, `#1944`; simplified in `#3187` decision 7 / INVARIANTS #3): per
+dimension a ceiling on the node's whole subtree. The guest-visible dimensions are **`mem`** (guest
+windows + `SharedRegion`s + `CapPool` host buffers), **`fuel`**, and **`tasks`** (live `Context`s /
+cgroups `pids.max`), plus D66 parallelism **`lanes`**. Process-wide OS limits (`max_mappings` for
+Linux `vm.max_map_count` and `max_fds` for `RLIMIT_NOFILE`) are enforced as internal host caps in
+`temen-mem` and the fd wrapper rather than guest-visible budget dimensions.
 
 ```
 split(budget, fuel, mem, spawn)  -> sub_budget | -errno    (a child node: ceilings clamped to this

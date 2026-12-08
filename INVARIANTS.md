@@ -39,6 +39,23 @@ converges, the name `temen-mask`/`mask_addr` is legacy vocabulary for a retired 
 (INVARIANTS #13 — a rename is tracked, not assumed). Nothing about the security property changed here; the invariant's
 description of it was simply stale, on the one page a reader is told to read first.
 
+**Single-runtime TCB hardening (2026-12-08, `#3187` / `#3191`):** four structural seams now pin the
+escape-TCB boundary directly:
+- **D74 dominance certificates (`#2454`):** verified in `temen-verify`'s single linear forward pass
+  so cross-block captures name only proper dominators without building a dominator tree.
+- **Single Cranelift confinement gate:** every guest memory access in `temen-jit`
+  (`kernel_engine::emit_confine`) funnels through one branchless `select_spectre_guard` lowering
+  (supporting both standardized-VA `BakedImmediate` and `DynamicVmCtx`).
+- **Fail-closed machine-code validator (`#2536` / `#2603` / `#3213`):** every
+  `JITModule::define_function_bytes` call goes through `validate::define_checked(&CheckedCode)` —
+  fail-closed on x86-64 SysV across fresh compiles, lazy compiles, trampolines, and `CodeDir`
+  replays; Windows x86-64 (`#2820`) and aarch64 (`#2642`) pass through the same gate unchecked
+  until their contracts land.
+- **Browser foreign-window seam (`#3211`):** wasm32 `target_feature = "atomics"` foreign-window
+  minting and indirect function-table dispatch live inside `temen-mem::wasm_foreign` (leaving
+  `browser/` with zero function-pointer `transmute`s and zero raw `foreign_mint`/`foreign_release`
+  FFI calls).
+
 ## 3. Authority moves only down the grant graph
 
 Every capability transfer is mediated by an authority holding both ends: spawn grants,
@@ -179,6 +196,17 @@ lane in exchange for not stranding idle capacity; revisit if a workload needs th
 path that takes a worker without a lane, or a grant that exceeds the grantor's cap. (DESIGN.md §23
 "Child-domain scheduling".)
 
+**Simplified single-runtime `BudgetTree` (2026-12-08, `#3187` decision 7 / `#3191`):** the
+guest-visible durable `Budget` (`temen_kernel::BudgetTree` / `Limits`) now carries **three
+dimensions** — `mem` (guest windows + `SharedRegion`s + `CapPool` host buffers), `fuel`
+(IR-anchored fuel), and `tasks` (live `Context`s, cgroups `pids.max`) — plus D66 parallelism
+`lanes` (`Σ granted child lanes <= parent.lanes`). Process-wide OS limits (`max_mappings` for
+Linux `vm.max_map_count` and `max_fds` for `RLIMIT_NOFILE`) remain enforced as internal host caps
+in `temen-mem` and the fd wrapper, outside the guest-visible `Budget` ABI. The legacy
+`temen-interp::Host` hook names above (`Host::set_grant`, `Host::begin_activation`,
+`Host::set_budget_thaw_hook`) are retired history; all engines now charge through one
+`temen-kernel` `BudgetTree` configured via `temen_runtime::RunConfig`.
+
 ## 4. Host = mechanism, guest = policy
 
 The host's inter-domain layer is a waiter table, wake plumbing, and lifecycle cleanup —
@@ -255,24 +283,37 @@ payload, a handle that crosses untranslated, or any hot path routed through hand
 originally ISSUES.md I39 — retired, resolve via `git log`; the c_shell rings. Renegotiated in
 #2738: a reply was one untranslated scalar.)
 
-## 9. The interpreter is the oracle; decline, never diverge
+## 9. The oracle defines op semantics; decline, never diverge
 
-The tree-walk interpreter defines **guest-observable semantics** — results, traps, errnos,
-memory; the three fast backends (**bytecode interpreter**, **Cranelift JIT**, **wasm-JIT** —
-the four-backend taxonomy and naming standard live in DESIGN.md §3) run only what they can run
-identically and **decline the rest** (compile vetoes, routing folds — one shared predicate, one
-definition) back to the oracle. Each fast backend is differential-tested against the tree-walk
-oracle: the bytecode interpreter bit-exact, the Cranelift JIT and wasm-JIT NaN-insensitive.
-Anything a backend or a step can't handle refuses probeably or falls back — it never runs wrong
+**Pure-IR op semantics** — results, traps, confined linear memory, `setjmp`/`longjmp`, and
+IR-anchored fuel — are defined by the stateless **`OpOracle`** (`temen-interp`, ~2.8k lines,
+`#![forbid(unsafe_code)]`) together with **`temen-spec`**. The execution backends (**bytecode
+interpreter** `temen-bytecode`, **Cranelift JIT** `temen-jit`, and **wasm-JIT** `temen-wasm-jit` —
+taxonomy and naming standard in DESIGN.md §3) run only what they can run identically and **decline
+the rest** (compile vetoes, routing folds — one shared predicate, one definition). Each fast
+backend is differential-tested against `OpOracle`: `temen-bytecode` bit-exact, `temen-jit` and
+`temen-wasm-jit` NaN-insensitive. Anything a backend or a step can't handle refuses probeably or
+falls back (`Engine::WasmJit` folds unsupported ops to `Engine::Bytecode`) — it never runs wrong
 and never hangs where refusal is possible. Differential tests gate every backend feature.
-*Violated by:* a fast-backend feature without an oracle counterpart, a second copy of a veto
-predicate, silent divergence documented as a quirk, or naming that hides which engine ran (bare
-"JIT" is ambiguous — say "Cranelift JIT" or "wasm-JIT"). (DESIGN.md §3/§18; the
-serve-qualification veto.)
+*Violated by:* an IR op or pure-backend behavior without an `OpOracle`/`temen-spec` counterpart, a
+second copy of a veto predicate, silent divergence documented as a quirk, or naming that hides
+which engine ran (bare "JIT" is ambiguous — say "Cranelift JIT" or "wasm-JIT"). (DESIGN.md
+§3/§18.)
+
+**Single-path runtime protocols (amended 2026-12-08, `#3187` / `#3236`):** the legacy 45k-line
+tree-walk runtime and the legacy 16k-line `temen-jit` runtime (`os_thread_rt` / `child_exec` /
+`instantiator_rt` / `fiber_rt` / `jit_proc` / `native_scope`) are deleted. `OpOracle` carries no
+`Host`, no capabilities, no concurrency runtime, and no durability (reaching host/concurrency ops
+fails closed with `CapFault`/`FiberFault`/`ThreadFault`). Runtime protocols — threads, fibers,
+futexes, §14 children, offers/serve, signals, and durability — now have **one** implementation
+path in `temen-kernel` + `temen-runtime` (Invariant 15), shared across `Engine::Bytecode` and
+`Engine::Cranelift` rather than declining to a separate tree-walk runtime, and are verified by
+**Loom** (`crates/temen-kernel/src/loom_tests.rs`), **deterministic cooperative replay**
+(`RunMode::Cooperative`), cross-engine runtime differential tests (`runtime_diff`), and fuzzing.
 
 **Fuel is a checked cross-engine quantity, not an excluded difference.** Fuel is charged at
 **IR-anchored safepoints** — one per taken back-edge, per function entry (`call`/`call.dyn`/
-`return_call*` and the *top-level* entry), and per `cont.resume` — so the tree-walk oracle, the
+`return_call*` and the *top-level* entry), and per `cont.resume` — so `OpOracle`, the
 bytecode interpreter, and the Cranelift JIT all charge off the *same* IR structure and a run either
 completes on all three or traps `OutOfFuel` at the *identical* safepoint. The differential harnesses
 therefore **assert** `OutOfFuel` parity rather than skipping it (`bytecode_diff` bit-exact on the
@@ -282,20 +323,20 @@ different unit (per-op, or a safepoint another backend doesn't charge), a harnes
 (INTERP_PERF.md "Fuel unification"; owner-approved 2026-07-25.)
 
 **Observability corollary.** Debugging/tracing is a *view onto* execution, not part of the
-semantic contract, and is deliberately tiered by backend (stepping and time travel want an
-interpreter; DWARF/gdb want native code) — but three clauses keep the tiering disciplined:
+semantic contract, and is deliberately tiered by backend (stepping and time travel ride
+`Engine::Bytecode` via `temen-runtime::RuntimeDebugSession`; DWARF/gdb want native code) — but
+three clauses keep the tiering disciplined:
 (a) **facts agree where comparable** — when two backends report the same kind of fact (a
 trap backtrace, a source location) they report the *same* fact, differentially pinned
 (identical `IrPc`s, the cursor-advance parity); (b) **observation never perturbs
 semantics** — debug hooks are inert unless armed, single-step is pinned bit-identical to
 run-to-completion, and no guest-visible "am I traced" bit exists; every new debug feature
 lands with its own inertness pin; (c) **a tool that can't see something refuses or falls
-back — it never reports a fiction** (the traced fast entry declines to the oracle so a
-backtrace is always some faithful engine's; the explorer and checkpointing refuse outside
-their subsets). Genuine semantic divergences are either provably unwitnessable by the
-differential (refusal-vs-hang: diverging *toward refusal* is fail-closed winning, kept as a
-short enumerated list) or **tracked debt with a convergence plan** (the `poll` eager/lazy
-child divergence) — never quietly normalized.
+back — it never reports a fiction** (traced/stepping sessions route onto `Engine::Bytecode` so a
+backtrace is always some faithful engine's; checkpointing refuses outside its subset). Genuine
+semantic divergences are either provably unwitnessable by the differential (refusal-vs-hang:
+diverging *toward refusal* is fail-closed winning, kept as a short enumerated list) or **tracked
+debt with a convergence plan** — never quietly normalized.
 
 ## 10. Identity is structural
 
@@ -408,27 +449,31 @@ new feature lands on the carve path. **It is gone (#1867, 2026-10-15):**
 
 ## 14. One frontier, consistent across every axis
 
-The set of **accepted** guest-observable capabilities is the *frontier*. New functionality may be
-**spiked on the interpreter** (the oracle) alone — the proving ground. But the moment a capability is
-**accepted** — merged as a *supported* feature, not an experimental flag — holding the frontier
-consistent is the **highest priority**: the immediate follow-up is to carry that capability across
-every axis it can reach —
+The set of **accepted** guest-observable capabilities is the *frontier*. New pure-IR ops may be
+**spiked on `OpOracle`/`temen-spec`** first, and runtime capabilities on `temen-runtime`'s shared
+kernel — the proving ground. The moment a capability is **accepted** — merged as a *supported*
+feature, not an experimental flag — holding the frontier consistent is the **highest priority**:
+the immediate follow-up is to carry that capability across every axis it can reach —
 
-- **Runtime backend** — bytecode interpreter, Cranelift JIT, wasm-JIT: each runs it identically or
-  *declines to the oracle* (invariant 9), never a limiting workaround.
+- **Runtime backend** — `Engine::Bytecode` (`temen-bytecode`), `Engine::Cranelift` (`temen-jit`),
+  and `Engine::WasmJit` (`temen-wasm-jit`, leaf accelerator folding unsupported ops to
+  `Engine::Bytecode`): `Bytecode` and `Cranelift` share **one** runtime kernel (`temen-kernel` +
+  `temen-runtime`), and every backend runs pure-IR ops identically to `OpOracle` (Invariant 9),
+  never a limiting workaround.
 - **Host target** — native (x86/arm), wasm32, Windows: a guest never behaves differently by platform;
   a capability landing native-first is not done until it reaches the others.
-- **Concurrency model** — the cooperative multiplex driver (`CoopRun`) and the genuinely-parallel
-  driver (executor 2: a thread per task, an OS thread natively and a Worker in the browser) both
-  carry it.
+- **Concurrency model** — `RunMode::Cooperative` (deterministic single-carrier multiplex / browser
+  `CoopPump`) and `RunMode::Parallel` (multi-carrier OS threads natively and Web Workers in the
+  browser) both drive the same `temen-runtime` kernel state machine and carry it identically.
 - **Code origin** — the host-translated base module and a §22 guest-JIT unit (`vm_jit_*`,
-  runtime-compiled by the guest) both support it.
+  runtime-compiled by the guest into the domain's unified dispatch table) both support it.
 - **Nesting** — it holds for a confined §14 child, a fork/clone twin, and a spawned thread, not just
   the root.
-- **Debugger** — it stays observable under the debug tier, disciplined by invariant 9's observability
-  corollary (which governs *how* that tiering may differ).
-- **Durability** — its live state is capturable + restorable (warm snapshot) and representable in the
-  durable codec — not a `GeometryMismatch` refusal.
+- **Debugger** — it stays observable under `temen-runtime::RuntimeDebugSession` (`temen-dap`),
+  disciplined by Invariant 9's observability corollary (which governs *how* that tiering may differ).
+- **Durability** — its live state is capturable + restorable (warm snapshot via `temen-runtime` +
+  `temen-snapshot`) and representable in the unified `temen-durable` codec — not a
+  `GeometryMismatch` refusal.
 
 Invariant 1 gates *admission* to the frontier (don't spike speculative capabilities — the frontier is
 expensive to hold); **this** invariant gates *propagation across* it: once admitted, **no partial
@@ -441,7 +486,8 @@ it"; a snapshot that refuses a grown extent) **is** the gap, disguised — not a
 consumer"; a standing pre-size / over-allocate / refuse workaround with no tracked plan; a "decline"
 that hides un-wired support rather than proven impossibility; a spike merged as a supported feature
 without either propagation or a recorded exception. (Owner decision 2026-08-27; sharpens invariants
-1 + 9 + 13; the #816 warm-coop-grows-but-single-shot-JIT-pre-sizes gap.)
+1 + 9 + 13; the #816 warm-coop-grows-but-single-shot-JIT-pre-sizes gap; runtime axes updated
+2026-12-08 for the single `temen-runtime` kernel, `#3187` / `#3191`.)
 
 **Ruling — freeze authority is an explicit, attenuating capability (2026-09-08, #1289 R1; closes
 O14's conceptual half):** who may snapshot a domain is a capability (invariant 3), not a consequence of
@@ -519,10 +565,11 @@ the residue had silently dropped the rest.)
 
 **The deliberate second implementation is exempt, and it is exempt by naming its differential.** A
 second implementation whose *whole purpose* is to disagree — `temen-spec` restating the semantics
-independently of `temen-interp`, the tree-walk/bytecode seam, `Region::Paged` as an independent
-reference backing — is not a duplicated path; it is a test instrument, and the test that consumes it
-is what makes it legitimate. The rule for admitting one: **name the differential it feeds.** If no
-test compares the two, they are not independent implementations, they are a fork.
+independently of `OpOracle` (`temen-interp`), `OpOracle` vs `temen-bytecode`/`temen-jit`,
+`Region::Paged` as an independent reference backing — is not a duplicated path; it is a test
+instrument, and the test that consumes it is what makes it legitimate. The rule for admitting one:
+**name the differential it feeds.** If no test compares the two, they are not independent
+implementations, they are a fork.
 
 *Violated by:* a second run loop, dispatch table, or host-glue family that mirrors an existing one by
 hand; a new `*_with_*` entry point where an options struct would do; a test file copied to cover
