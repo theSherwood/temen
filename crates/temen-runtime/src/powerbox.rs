@@ -225,6 +225,16 @@ impl Drop for LiveOffer {
     }
 }
 
+/// Host-precompiled JIT unit staged before `DomainWorld` binds it to its named `Jit` grant.
+/// Boxed inside [`CodeCap::StagedJit`] so this transient variant does not bloat [`CapKind`] on the
+/// hot capability-dispatch path.
+#[derive(Clone)]
+pub struct StagedJitUnit {
+    pub jit_name: String,
+    pub blob: Vec<u8>,
+    pub symtab: Option<Vec<u8>>,
+}
+
 /// Unified compiled-code backing for `cap_id::CODE` (`#3263` / `#1231`).
 #[derive(Clone)]
 pub enum CodeCap {
@@ -237,11 +247,7 @@ pub enum CodeCap {
     /// Compiled unit bound to a domain-local `Jit` table (`world.jit.tables[table_idx]`).
     JitUnit { table_idx: u32, unit_idx: u32 },
     /// Host-precompiled JIT unit staged before `DomainWorld` binds it to its named `Jit` grant.
-    StagedJit {
-        jit_name: String,
-        blob: Vec<u8>,
-        symtab: Option<Vec<u8>>,
-    },
+    StagedJit(Box<StagedJitUnit>),
 }
 
 /// One live entry in a domain's capability powerbox (`temen_ir::handles::Table<CapEntry>`).
@@ -252,20 +258,6 @@ pub struct CapEntry {
     pub kind: CapKind,
     /// Immutable trust provenance evaluated by `CAP_ATTEST` (`#3263`).
     pub trust: TrustLabel,
-}
-
-impl CapEntry {
-    /// Clone only the fields needed to dispatch a capability call (`type_id` + `kind`), omitting
-    /// `label` and `trust` so hot `call.cap` lookups allocate nothing (`#2486`).
-    #[inline]
-    pub(crate) fn clone_for_dispatch(&self) -> CapEntry {
-        CapEntry {
-            type_id: self.type_id,
-            label: None,
-            kind: self.kind.clone(),
-            trust: TrustLabel::Untrusted,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -1854,7 +1846,7 @@ impl Powerbox {
         for (old_h, entry) in self.caps.iter_live() {
             if matches!(
                 entry.kind,
-                CapKind::Code(CodeCap::JitUnit { .. } | CodeCap::StagedJit { .. })
+                CapKind::Code(CodeCap::JitUnit { .. } | CodeCap::StagedJit(_))
             ) {
                 continue;
             }
@@ -2294,11 +2286,11 @@ fn materialize_grant_kind(
         } => Ok(CapEntry {
             type_id: cap_id::CODE,
             label,
-            kind: CapKind::Code(CodeCap::StagedJit {
+            kind: CapKind::Code(CodeCap::StagedJit(Box::new(StagedJitUnit {
                 jit_name: jit_name.clone(),
                 blob: blob.clone(),
                 symtab: symtab.clone(),
-            }),
+            }))),
             trust,
         }),
         GrantKind::RestoredJit { table_idx, config } => Ok(CapEntry {
@@ -2636,10 +2628,10 @@ pub(crate) fn dispatch_cap_call(
                 .and_then(|(h, remap)| {
                     let &mapped = remap.get(op_idx)?;
                     let (_, entry) = pb.caps.get_live(*h)?;
-                    Some((*h, entry.clone(), mapped))
+                    Some((*h, entry.kind.clone(), mapped))
                 })
         };
-        let Some((bound_handle, entry, mapped_op)) = binding else {
+        let Some((bound_handle, cap_kind, mapped_op)) = binding else {
             return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
         };
         return dispatch_powerbox_entry(
@@ -2648,7 +2640,7 @@ pub(crate) fn dispatch_cap_call(
             ctx,
             kind,
             bound_handle,
-            &entry,
+            &cap_kind,
             mapped_op,
             args,
             nresults,
@@ -2670,53 +2662,65 @@ pub(crate) fn dispatch_cap_call(
             let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
             match pb.caps.name(handle) {
                 Named::Live(slot) => {
-                    let entry = pb.caps.get(slot).unwrap().clone_for_dispatch();
-                    entry_covers_ops(&entry, &req_ops)
-                        .and_then(|remap| remap.get(op_idx).copied().map(|m| (entry, m)))
+                    let entry = pb.caps.get(slot).unwrap();
+                    entry_covers_ops(entry, &req_ops).and_then(|remap| {
+                        remap.get(op_idx).copied().map(|m| (entry.kind.clone(), m))
+                    })
                 }
                 Named::Spent | Named::Forged => None,
             }
         };
-        let Some((entry, mapped_op)) = resolved else {
+        let Some((cap_kind, mapped_op)) = resolved else {
             return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
         };
         return dispatch_powerbox_entry(
-            world, carrier_id, ctx, kind, handle, &entry, mapped_op, args, nresults, fuel, tls,
+            world, carrier_id, ctx, kind, handle, &cap_kind, mapped_op, args, nresults, fuel, tls,
             parallel,
         );
     }
 
     // 5. Powerbox lookup for explicit `call.cap` handles.
+    enum CapLookup {
+        Live(CapKind),
+        TypeMismatch,
+        Spent,
+        Forged { active: bool, strict: bool },
+    }
     let lookup = {
         let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-        let active = pb.active;
-        let strict = pb.strict;
-        let named = pb.caps.name(handle);
-        let entry = match named {
-            Named::Live(slot) => pb.caps.get(slot).map(CapEntry::clone_for_dispatch),
-            _ => None,
-        };
-        (active, strict, named, entry)
+        match pb.caps.name(handle) {
+            Named::Live(slot) => match pb.caps.get(slot) {
+                Some(entry) => {
+                    let live_offer_generic = matches!(entry.kind, CapKind::LiveOffer(_))
+                        && type_id == cap_id::GUEST_IMPL_BASE;
+                    if entry.type_id == type_id || live_offer_generic {
+                        CapLookup::Live(entry.kind.clone())
+                    } else {
+                        CapLookup::TypeMismatch
+                    }
+                }
+                None => CapLookup::TypeMismatch,
+            },
+            Named::Spent => CapLookup::Spent,
+            Named::Forged => CapLookup::Forged {
+                active: pb.active,
+                strict: pb.strict,
+            },
+        }
     };
 
     match lookup {
-        (_, _, Named::Live(_), Some(entry)) => {
-            let live_offer_generic =
-                matches!(entry.kind, CapKind::LiveOffer(_)) && type_id == cap_id::GUEST_IMPL_BASE;
-            if entry.type_id != type_id && !live_offer_generic {
-                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
-                    Trap::CapFault,
-                )));
-            }
-            dispatch_powerbox_entry(
-                world, carrier_id, ctx, kind, handle, &entry, op, args, nresults, fuel, tls,
-                parallel,
-            )
+        CapLookup::Live(cap_kind) => dispatch_powerbox_entry(
+            world, carrier_id, ctx, kind, handle, &cap_kind, op, args, nresults, fuel, tls,
+            parallel,
+        ),
+        CapLookup::TypeMismatch => {
+            DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)))
         }
-        (_, _, Named::Spent, _) => {
+        CapLookup::Spent => {
             DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![errno::EBADF])))
         }
-        (active, strict, Named::Forged, _) => {
+        CapLookup::Forged { active, strict } => {
             if strict {
                 return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
                     Trap::CapFault,
@@ -2753,7 +2757,6 @@ pub(crate) fn dispatch_cap_call(
             );
             DispatchOutcome::Result(finish_host_cap_result(world, res))
         }
-        _ => DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault))),
     }
 }
 
@@ -3814,7 +3817,7 @@ fn dispatch_powerbox_entry(
     ctx: ContextId,
     kind: ContextKind,
     handle: i32,
-    entry: &CapEntry,
+    cap_kind: &CapKind,
     op: u32,
     args: &[i64],
     nresults: u8,
@@ -3822,7 +3825,7 @@ fn dispatch_powerbox_entry(
     tls: &mut i64,
     parallel: bool,
 ) -> DispatchOutcome {
-    match &entry.kind {
+    match cap_kind {
         CapKind::Instantiator => {
             DispatchOutcome::Result(CapResult::Kernel(dispatch_instantiator(world, op, args)))
         }
@@ -3898,7 +3901,7 @@ fn dispatch_powerbox_entry(
         }
         CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
             invoke_offer_entry(
-                world, carrier_id, ctx, kind, entry, op, args, nresults, fuel, tls, parallel,
+                world, carrier_id, ctx, kind, cap_kind, op, args, nresults, fuel, tls, parallel,
             )
         }
     }
@@ -5035,7 +5038,7 @@ fn parse_spawn_grants(
                 Named::Live(slot) => {
                     let mut cloned = pb.caps.get(slot).unwrap().clone();
                     match cloned.kind {
-                        CapKind::Code(CodeCap::JitUnit { .. } | CodeCap::StagedJit { .. }) => {
+                        CapKind::Code(CodeCap::JitUnit { .. } | CodeCap::StagedJit(_)) => {
                             return Err(CapOutcome::Ready(vec![errno::EINVAL]));
                         }
                         CapKind::Jit {
@@ -5085,7 +5088,7 @@ fn dispatch_code_cap(
                     .map_or(errno::EINVAL, i64::from);
                 CapOutcome::Ready(vec![log2])
             }
-            CodeCap::StagedJit { .. } => CapOutcome::Ready(vec![errno::EINVAL]),
+            CodeCap::StagedJit(_) => CapOutcome::Ready(vec![errno::EINVAL]),
         },
         // op 1: `unbound(grants_ptr, grants_n, buf_ptr, buf_cap) -> name_len | 0 | -errno` (#2864)
         1 => {
@@ -5469,7 +5472,7 @@ fn can_regrant_kind(kind: &CapKind) -> bool {
             | CapKind::ModuleLoader
             | CapKind::Budget(_)
             | CapKind::AddressSpace { .. }
-            | CapKind::Code(CodeCap::JitUnit { .. } | CodeCap::StagedJit { .. })
+            | CapKind::Code(CodeCap::JitUnit { .. } | CodeCap::StagedJit(_))
     )
 }
 
@@ -5885,7 +5888,7 @@ fn invoke_offer_entry(
     carrier_id: CarrierId,
     ctx: ContextId,
     kind: ContextKind,
-    entry: &CapEntry,
+    cap_kind: &CapKind,
     mapped_op: u32,
     args: &[i64],
     nresults: u8,
@@ -5893,7 +5896,7 @@ fn invoke_offer_entry(
     tls: &mut i64,
     parallel: bool,
 ) -> DispatchOutcome {
-    match &entry.kind {
+    match cap_kind {
         CapKind::Host {
             type_id,
             inner_handle,
@@ -6194,7 +6197,7 @@ fn translate_cap_slots(
                     let mut cloned = src_pb.caps.get(idx).unwrap().clone();
                     if matches!(
                         cloned.kind,
-                        CapKind::Code(CodeCap::JitUnit { .. } | CodeCap::StagedJit { .. })
+                        CapKind::Code(CodeCap::JitUnit { .. } | CodeCap::StagedJit(_))
                     ) {
                         return Err(Trap::CapFault);
                     }

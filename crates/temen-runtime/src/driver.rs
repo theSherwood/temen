@@ -5261,15 +5261,11 @@ fn bind_staged_jit_grants(
         .caps
         .live()
         .filter_map(|(slot, entry)| match &entry.kind {
-            CapKind::Code(crate::powerbox::CodeCap::StagedJit {
-                jit_name,
-                blob,
-                symtab,
-            }) => Some(StagedCode {
+            CapKind::Code(crate::powerbox::CodeCap::StagedJit(staged)) => Some(StagedCode {
                 slot,
-                jit_name: jit_name.clone(),
-                blob: blob.clone(),
-                symtab: symtab.clone(),
+                jit_name: staged.jit_name.clone(),
+                blob: staged.blob.clone(),
+                symtab: staged.symtab.clone(),
             }),
             _ => None,
         })
