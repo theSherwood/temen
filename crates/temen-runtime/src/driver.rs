@@ -1688,7 +1688,7 @@ impl DomainWorld {
     pub(crate) fn try_reap_serve_twin(&self, pid: i32) -> Option<i64> {
         let mut map = self.serve_twins.lock().unwrap_or_else(|e| e.into_inner());
         let exit = match map.get(&pid) {
-            Some(crate::powerbox::ServeTwin::Live { world, .. }) => world.domain.terminal_exit()?,
+            Some(crate::powerbox::ServeTwin::Live { world, .. }) => world.child_join_exit()?,
             _ => return None,
         };
         map.remove(&pid);
@@ -12756,5 +12756,42 @@ block 0 (v0: i64) {
             !world.can_detect_parallel_deadlock(),
             "parallel deadlock detection must not fire while a durable freeze is in progress"
         );
+    }
+
+    #[test]
+    fn serve_twin_reap_waits_for_finish_domain_refunds() {
+        let m = temen_text::parse_module(
+            "memory 16\nfunc () -> (i64) {\nblock 0 () {\n  v0 = i64.const 0\n  return v0\n}\n}\n",
+        )
+        .unwrap();
+        let eng = compile_bytecode(&m).unwrap();
+        let server = DomainWorld::new(eng.clone(), RunConfig::default()).unwrap();
+        let twin = DomainWorld::new(
+            eng,
+            RunConfig {
+                limits: temen_kernel::Limits {
+                    mem: 1 << 18,
+                    tasks: 4,
+                    ..temen_kernel::Limits::default()
+                },
+                ..RunConfig::default()
+            },
+        )
+        .unwrap();
+        let waitable = server.runtime.alloc_waitable();
+        twin.set_join_waitable(waitable);
+        server.register_serve_twin(7, Arc::clone(&twin), waitable);
+
+        // `ctl.end()` sets `domain.terminal_exit()` BEFORE `finish_domain` refunds memory/tasks.
+        // `try_reap_serve_twin` must still return `None` so callers cannot reap and observe the
+        // twin's window still charged (`#3258`).
+        let exit = ContextExit::Returned(vec![0]);
+        twin.ctl.end(exit.clone());
+        assert_eq!(twin.domain.terminal_exit(), Some(exit.clone()));
+        assert_eq!(server.try_reap_serve_twin(7), None);
+
+        twin.finish_domain(exit);
+        assert_eq!(twin.budgets.snapshot()[0].used_mem, 0);
+        assert_eq!(server.try_reap_serve_twin(7), Some(0));
     }
 }
