@@ -402,7 +402,8 @@ pub struct AsyncPlus100Cap {
 
 #[derive(Default)]
 struct AsyncState {
-    in_flight: Option<(DomainId, ContextId)>,
+    pending_ctx: Option<(DomainId, ContextId)>,
+    active_notifiers: Vec<DomainId>,
     ready: Option<(DomainId, ContextId, i64)>,
 }
 
@@ -440,8 +441,9 @@ impl CapHandler for AsyncPlus100Cap {
                 return CapOutcome::Ready(vec![val]);
             }
         }
-        if st.in_flight.is_none() {
-            st.in_flight = Some((domain, ctx));
+        if st.pending_ctx.is_none() {
+            st.pending_ctx = Some((domain, ctx));
+            st.active_notifiers.push(domain);
             let val = args.first().copied().unwrap_or(0) + 100;
             let state = Arc::clone(&self.state);
             let ctl = Arc::clone(&self.ctl);
@@ -453,11 +455,18 @@ impl CapHandler for AsyncPlus100Cap {
                 }
                 {
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.in_flight = None;
+                    st.pending_ctx = None;
                     st.ready = Some((domain, ctx, val));
                 }
                 if let Some(c) = ctl.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                     c.notify_object_all(waitable, temen_kernel::WakeReason::Ready);
+                }
+                // Release in-flight status strictly AFTER `notify_object_all` has woken any parked
+                // carrier; clearing it before notifying opens a window where parallel deadlock
+                // detection sees zero in-flight offloads before the wake lands.
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = st.active_notifiers.iter().position(|&d| d == domain) {
+                    st.active_notifiers.swap_remove(pos);
                 }
             });
         }
@@ -480,8 +489,8 @@ impl CapHandler for AsyncPlus100Cap {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .in_flight
-            .is_some_and(|(d, _)| d == domain)
+            .active_notifiers
+            .contains(&domain)
     }
 
     fn handler_parks(&self, _handle: i32, _type_id: u32) -> temen_runtime::OpParks {
