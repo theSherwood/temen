@@ -10,12 +10,12 @@ use temen_ir::{FuncType, LinkUnit, Module, ValType, CAP_ATTEST_TYPE_ID, POWERBOX
 use temen_kernel::TypeId;
 use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem, Limits, Trap};
 use temen_runtime::{
-    compile_library_bytecode, exit_values, link_libraries, run_linked, CapHandler, CompiledLibrary,
-    GrantKind, InitialGrant, RunConfig, RunMode,
+    compile_library_bytecode, exit_values, link_libraries, run_linked, CapHandler, CodeCache,
+    CompiledLibrary, GrantKind, InitialGrant, RunConfig, RunMode,
 };
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 use temen_runtime::{
-    compile_library_cranelift, link_libraries_closed, run_linked_entry, CodeCache, LibraryLinkError,
+    compile_library_cranelift, link_libraries_closed, run_linked_entry, LibraryLinkError,
 };
 use temen_text::parse_module;
 
@@ -1309,4 +1309,672 @@ block 3 in 1 (v6: i64) {
         static_dt,
         pic_ns - static_ns
     );
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4 PR 2 (#3192): Compile-once PIC caching for guest `Jit.compile_linked` (`dlopen`)
+// ---------------------------------------------------------------------------
+
+fn encode_dlopen_symtab(
+    place: Option<u64>,
+    funcs: &[(&str, temen_ir::Resolved)],
+    data: &[(&str, u64)],
+) -> Vec<u8> {
+    let mut tbl = temen_ir::SymbolTable {
+        place,
+        ..Default::default()
+    };
+    for &(name, res) in funcs {
+        tbl.funcs.insert(name.to_string(), res);
+    }
+    for &(name, addr) in data {
+        tbl.data.insert(name.to_string(), addr);
+    }
+    temen_encode::encode_symbol_table(&tbl)
+}
+
+fn compile_host_engines(src: &str) -> Vec<(&'static str, temen_runtime::Engine, RunMode)> {
+    let m = temen_text::parse_module(src).expect("parse host");
+    temen_verify::verify_module(&m).expect("verify host");
+    #[cfg_attr(
+        not(all(feature = "cranelift", not(target_family = "wasm"))),
+        allow(unused_mut)
+    )]
+    let mut out = vec![(
+        "bytecode",
+        temen_runtime::compile_bytecode(&m).expect("compile bytecode"),
+        RunMode::Cooperative,
+    )];
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        out.push((
+            "cranelift",
+            temen_runtime::compile_cranelift(&m).expect("compile cranelift"),
+            RunMode::Parallel,
+        ));
+    }
+    out
+}
+
+/// Guest `Jit.compile_linked` (`dlopen`) compiles a `.temeno` PIC plugin **once** into the
+/// shared [`CodeCache`] and reuses the exact same compiled code across:
+/// - 3 independent domains at different `dbase`s and `data.sym` bindings (`compiled_libraries == 1`),
+/// - 2 coexisting instances at two different `dbase`s inside a **single** domain (`Jit.invoke` AND
+///   `Jit.install` + `call.dyn`), each preserving its own `DataSelf` counter, `DataSym`, `CallSym`,
+///   and `RefFunc` callback!
+#[test]
+fn pic_dlopen_multi_domain_zero_recompile_and_dual_instance() {
+    // Plugin `.temeno`:
+    //   data 0: u64 counter initialized to 10
+    //   imports: `add_base(i64) -> i64`
+    //   func 0(x: i64) -> i64:
+    //     c = *data.self(0); *data.self(0) = c + 1;
+    //     k = *data.sym("ext_k");
+    //     cb = ref.func 1;
+    //     d = call.dyn cb(x);           // 2 * x
+    //     b = call.sym "add_base"(d);   // 2 * x + 1000
+    //     return b + c * 10 + k
+    //   func 1(v: i64) -> i64: return v * 2
+    let plugin = unit(
+        r#"
+memory 18
+type 0 func (i64) -> (i64)
+import 0 func "add_base" 0
+data 0 "\x0a\x00\x00\x00\x00\x00\x00\x00"
+
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vp = data.self 0
+  vc = i64.load vp
+  v1 = i64.const 1
+  vc1 = i64.add vc v1
+  i64.store vp vc1
+  vkp = data.sym "ext_k" 0
+  vk = i64.load vkp
+  vcb = ref.func 1
+  vd = call.dyn (i64) -> (i64) vcb (vx)
+  vi0 = i32.const 0
+  vb = call.sym 0 vi0 (vd)
+  v10 = i64.const 10
+  vc10 = i64.mul vc v10
+  vs1 = i64.add vb vc10
+  vs2 = i64.add vs1 vk
+  return vs2
+}
+}
+
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v2 = i64.const 2
+  vr = i64.mul v0 v2
+  return vr
+}
+}
+"#,
+    );
+    let plugin_bytes = temen_encode::encode_unit(&plugin.module);
+
+    // Host module:
+    //   func 0(jit_h, ir_len, sym1_len, sym2_len):
+    //     - compile_linked(ir @ 0x10000, sym1 @ 0x14000) -> h1
+    //     - compile_linked(ir @ 0x10000, sym2 @ 0x16000) -> h2 (if sym2_len > 0)
+    //     - install h1 -> s1; call via invoke(h1, 3) and call.dyn(s1, 4)
+    //     - if sym2_len > 0: install h2 -> s2; call.dyn(s2, 5) then call.dyn(s1, 6)
+    //       returns r1 * 1_000_000_000 + r2 * 1_000_000 + r3 * 1_000 + r4 (packed)
+    //   func 1(x: i64) -> i64: return x + 1000  (immutable base slot 1!)
+    let host_src = r#"
+memory 18
+
+func (i32, i64, i64, i64) -> (i64) {
+block 0 (vjit: i32, vir_len: i64, vs1_len: i64, vs2_len: i64) {
+  vir = i64.const 65536
+  vs1p = i64.const 81920
+  vh1 = call.cap 9 5 (i64, i64, i64, i64) -> (i64) vjit (vir, vir_len, vs1p, vs1_len)
+  vsl1 = call.cap 9 3 (i64) -> (i64) vjit (vh1)
+  vsl1_32 = i32.wrap_i64 vsl1
+  va3 = i64.const 3
+  vr1 = call.cap 9 1 (i64, i64) -> (i64) vjit (vh1, va3)
+  va4 = i64.const 4
+  vr2 = call.dyn (i64) -> (i64) vsl1_32 (va4)
+  vz = i64.const 0
+  vhas2 = i64.gt_u vs2_len vz
+  br_if vhas2 1 (vjit, vir, vir_len, vs2_len, vsl1_32, vr1, vr2) 2 (vr1, vr2)
+}
+block 1 in 0 (vjit1: i32, vir1: i64, vir_len1: i64, vs2_len1: i64, vsl1_b: i32, vr1_b: i64, vr2_b: i64) {
+  vs2p = i64.const 90112
+  vh2 = call.cap 9 5 (i64, i64, i64, i64) -> (i64) vjit1 (vir1, vir_len1, vs2p, vs2_len1)
+  vsl2 = call.cap 9 3 (i64) -> (i64) vjit1 (vh2)
+  vsl2_32 = i32.wrap_i64 vsl2
+  va5 = i64.const 5
+  vr3 = call.dyn (i64) -> (i64) vsl2_32 (va5)
+  va6 = i64.const 6
+  vr4 = call.dyn (i64) -> (i64) vsl1_b (va6)
+  vm = i64.const 10000
+  vt1 = i64.mul vr1_b vm
+  vt2 = i64.add vt1 vr2_b
+  vt3 = i64.mul vt2 vm
+  vt4 = i64.add vt3 vr3
+  vt5 = i64.mul vt4 vm
+  vt6 = i64.add vt5 vr4
+  return vt6
+}
+block 2 in 0 (vr1_c: i64, vr2_c: i64) {
+  vm = i64.const 10000
+  vt1 = i64.mul vr1_c vm
+  vt2 = i64.add vt1 vr2_c
+  return vt2
+}
+}
+
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  vk = i64.const 1000
+  vr = i64.add v0 vk
+  return vr
+}
+}
+"#;
+
+    let jit_h = i64::from(temen_ir::handles::pack(0, 1));
+    for (eng_name, eng, mode) in compile_host_engines(host_src) {
+        let cache = Arc::new(CodeCache::new());
+        assert_eq!(cache.compiled_libraries(), 0);
+
+        // 1a: 3 independent domains sharing `cache` at distinct `dbase`s & `ext_k` values.
+        for (dbase, ext_k) in [(0x20000u64, 5u64), (0x24000u64, 7u64), (0x28000u64, 9u64)] {
+            let ext_addr = 0x1c000u64;
+            let sym1 = encode_dlopen_symtab(
+                Some(dbase),
+                &[("add_base", temen_ir::Resolved::Slot(1))],
+                &[("ext_k", ext_addr)],
+            );
+            let mut init = vec![0u8; 0x30000];
+            init[0x10000..0x10000 + plugin_bytes.len()].copy_from_slice(&plugin_bytes);
+            init[0x14000..0x14000 + sym1.len()].copy_from_slice(&sym1);
+            init[ext_addr as usize..ext_addr as usize + 8].copy_from_slice(&ext_k.to_le_bytes());
+
+            let out = temen_runtime::run(
+                eng.clone(),
+                0,
+                &[jit_h, plugin_bytes.len() as i64, sym1.len() as i64, 0],
+                RunConfig {
+                    mode,
+                    code_cache: Some(Arc::clone(&cache)),
+                    init_mem: Some(init),
+                    initial_grants: vec![temen_runtime::InitialGrant {
+                        name: "jit".into(),
+                        kind: temen_runtime::GrantKind::Jit(temen_runtime::JitGrantConfig::new(5)),
+                    }],
+                    ..RunConfig::default()
+                },
+            );
+            // r1(x=3, c=10) = (6 + 1000) + 100 + ext_k = 1106 + ext_k
+            // r2(x=4, c=11) = (8 + 1000) + 110 + ext_k = 1118 + ext_k
+            let r1 = 1106 + ext_k as i64;
+            let r2 = 1118 + ext_k as i64;
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![r1 * 10000 + r2]),
+                "{eng_name} dbase={dbase:#x} ext_k={ext_k}"
+            );
+            assert_eq!(
+                cache.compiled_libraries(),
+                1,
+                "{eng_name}: CodeCache must compile the PIC plugin exactly once across domains"
+            );
+        }
+
+        // 1b: TWO coexisting instances of the same `.temeno` in ONE domain at different `dbase`s!
+        let ext1_addr = 0x1c000u64;
+        let ext2_addr = 0x1c008u64;
+        let sym1 = encode_dlopen_symtab(
+            Some(0x20000),
+            &[("add_base", temen_ir::Resolved::Slot(1))],
+            &[("ext_k", ext1_addr)],
+        );
+        let sym2 = encode_dlopen_symtab(
+            Some(0x24000),
+            &[("add_base", temen_ir::Resolved::Slot(1))],
+            &[("ext_k", ext2_addr)],
+        );
+        let mut init = vec![0u8; 0x30000];
+        init[0x10000..0x10000 + plugin_bytes.len()].copy_from_slice(&plugin_bytes);
+        init[0x14000..0x14000 + sym1.len()].copy_from_slice(&sym1);
+        init[0x16000..0x16000 + sym2.len()].copy_from_slice(&sym2);
+        init[ext1_addr as usize..ext1_addr as usize + 8].copy_from_slice(&3u64.to_le_bytes());
+        init[ext2_addr as usize..ext2_addr as usize + 8].copy_from_slice(&200u64.to_le_bytes());
+
+        let out = temen_runtime::run(
+            eng.clone(),
+            0,
+            &[
+                jit_h,
+                plugin_bytes.len() as i64,
+                sym1.len() as i64,
+                sym2.len() as i64,
+            ],
+            RunConfig {
+                mode,
+                code_cache: Some(Arc::clone(&cache)),
+                init_mem: Some(init),
+                initial_grants: vec![temen_runtime::InitialGrant {
+                    name: "jit".into(),
+                    kind: temen_runtime::GrantKind::Jit(temen_runtime::JitGrantConfig::new(5)),
+                }],
+                ..RunConfig::default()
+            },
+        );
+        // inst1: r1(x=3, c=10, ext=3) = 1109; r2(x=4, c=11, ext=3) = 1121
+        // inst2: r3(x=5, c=10, ext=200) = 10 + 1000 + 100 + 200 = 1310 (independent c=10!)
+        // inst1: r4(x=6, c=12, ext=3) = 12 + 1000 + 120 + 3 = 1135 (c continued at 12!)
+        let want = ((1109i64 * 10000 + 1121) * 10000 + 1310) * 10000 + 1135;
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![want]),
+            "{eng_name} dual-instance in one domain"
+        );
+        assert_eq!(
+            cache.compiled_libraries(),
+            1,
+            "{eng_name}: dual-instance in one domain must still reuse the single cached PIC unit"
+        );
+    }
+}
+
+/// Dynamic PIC `Jit.compile_linked` works with `table_log2 == 0` (`Jit.invoke` succeeds via
+/// `CodeCache` while `Jit.install` still returns `-ENOSPC`), and propagates per-instance GOTs into
+/// BOTH guest fibers (`cont.new`/`suspend`) AND spawned OS threads (`thread.spawn`/`thread.join`)!
+#[test]
+fn pic_dlopen_zero_table_log2_and_threads_and_fibers() {
+    // 12a: `table_log2 == 0` plugin using DataSelf + DataSym + CallSym (no RefFunc/ThreadSpawn).
+    let simple_plugin = unit(
+        r#"
+memory 18
+type 0 func (i64) -> (i64)
+import 0 func "inc" 0
+data 0 "\x2a\x00\x00\x00\x00\x00\x00\x00"
+
+func () -> (i64) {
+block 0 () {
+  vp = data.self 0
+  va = i64.load vp
+  vkp = data.sym "k" 0
+  vk = i64.load vkp
+  vi0 = i32.const 0
+  vb = call.sym 0 vi0 (va)
+  vr = i64.add vb vk
+  return vr
+}
+}
+"#,
+    );
+    let simple_bytes = temen_encode::encode_unit(&simple_plugin.module);
+    let host_zero_src = r#"
+memory 18
+func (i32, i64, i64) -> (i64) {
+block 0 (vjit: i32, vir_len: i64, vs_len: i64) {
+  vir = i64.const 65536
+  vsp = i64.const 81920
+  vh = call.cap 9 5 (i64, i64, i64, i64) -> (i64) vjit (vir, vir_len, vsp, vs_len)
+  vr = call.cap 9 1 (i64) -> (i64) vjit (vh)
+  vinst = call.cap 9 3 (i64) -> (i64) vjit (vh)
+  v1000 = i64.const 1000
+  vt = i64.mul vr v1000
+  vout = i64.add vt vinst
+  return vout
+}
+}
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = i64.const 1
+  vr = i64.add v0 v1
+  return vr
+}
+}
+"#;
+    let jit_h = i64::from(temen_ir::handles::pack(0, 1));
+    for (eng_name, eng, mode) in compile_host_engines(host_zero_src) {
+        let cache = Arc::new(CodeCache::new());
+        let sym = encode_dlopen_symtab(
+            Some(0x20000),
+            &[("inc", temen_ir::Resolved::Slot(1))],
+            &[("k", 0x1c000)],
+        );
+        let mut init = vec![0u8; 0x30000];
+        init[0x10000..0x10000 + simple_bytes.len()].copy_from_slice(&simple_bytes);
+        init[0x14000..0x14000 + sym.len()].copy_from_slice(&sym);
+        init[0x1c000..0x1c008].copy_from_slice(&7u64.to_le_bytes());
+
+        let out = temen_runtime::run(
+            eng,
+            0,
+            &[jit_h, simple_bytes.len() as i64, sym.len() as i64],
+            RunConfig {
+                mode,
+                code_cache: Some(Arc::clone(&cache)),
+                init_mem: Some(init),
+                initial_grants: vec![temen_runtime::InitialGrant {
+                    name: "jit".into(),
+                    kind: temen_runtime::GrantKind::Jit(temen_runtime::JitGrantConfig::new(0)),
+                }],
+                ..RunConfig::default()
+            },
+        );
+        // vr = (42 + 1) + 7 = 50; vinst = -ENOSPC (-28)
+        let want = 50 * 1000 + temen_ir::errno::ENOSPC;
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![want]),
+            "{eng_name} table_log2 == 0"
+        );
+        assert_eq!(cache.compiled_libraries(), 1);
+    }
+
+    // 12b: PIC plugin that uses BOTH a guest fiber (`ref.func 1` -> `cont.new` -> `suspend`) AND a
+    // spawned thread (`thread.spawn 2`) — BOTH reading & updating `data.self 0` via the unit's GOT!
+    let conc_plugin = unit(
+        r#"
+memory 18
+data 0 "\x64\x00\x00\x00\x00\x00\x00\x00"
+
+func () -> (i64) {
+block 0 () {
+  vf = ref.func 1
+  vz = i64.const 0
+  vk = cont.new vf vz
+  va1 = i64.const 5
+  vs1, vv1 = cont.resume vk va1
+  va2 = i64.const 11
+  vs2, vv2 = cont.resume vk va2
+  vt = thread.spawn 2 vz vz
+  vj_st, vj = thread.join vt
+  vsum = i64.add vv1 vv2
+  vtot = i64.add vsum vj
+  return vtot
+}
+}
+
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  vp = data.self 0
+  vc = i64.load vp
+  v1 = i64.add vc varg
+  i64.store vp v1
+  vr = suspend v1
+  vc2 = i64.load vp
+  v2 = i64.add vc2 vr
+  i64.store vp v2
+  return v2
+}
+}
+
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  vp = data.self 0
+  vc = i64.load vp
+  v3 = i64.const 1000
+  vr = i64.add vc v3
+  return vr
+}
+}
+"#,
+    );
+    let conc_bytes = temen_encode::encode_unit(&conc_plugin.module);
+    let host_conc_src = r#"
+memory 18
+func (i32, i64, i64) -> (i64) {
+block 0 (vjit: i32, vir_len: i64, vs_len: i64) {
+  vir = i64.const 65536
+  vsp = i64.const 81920
+  vh = call.cap 9 5 (i64, i64, i64, i64) -> (i64) vjit (vir, vir_len, vsp, vs_len)
+  vr = call.cap 9 1 (i64) -> (i64) vjit (vh)
+  return vr
+}
+}
+"#;
+    for (eng_name, eng, mode) in compile_host_engines(host_conc_src) {
+        let cache = Arc::new(CodeCache::new());
+        for dbase in [0x20000u64, 0x28000u64] {
+            let sym = encode_dlopen_symtab(Some(dbase), &[], &[]);
+            let mut init = vec![0u8; 0x30000];
+            init[0x10000..0x10000 + conc_bytes.len()].copy_from_slice(&conc_bytes);
+            init[0x14000..0x14000 + sym.len()].copy_from_slice(&sym);
+
+            let out = temen_runtime::run(
+                eng.clone(),
+                0,
+                &[jit_h, conc_bytes.len() as i64, sym.len() as i64],
+                RunConfig {
+                    mode,
+                    code_cache: Some(Arc::clone(&cache)),
+                    init_mem: Some(init),
+                    initial_grants: vec![temen_runtime::InitialGrant {
+                        name: "jit".into(),
+                        kind: temen_runtime::GrantKind::Jit(temen_runtime::JitGrantConfig::new(5)),
+                    }],
+                    ..RunConfig::default()
+                },
+            );
+            // Initial *data.self(0) = 100.
+            // Fiber resume 1 (arg=5): stores 105, suspends vv1 = 105.
+            // Fiber resume 2 (arg=11): stores 116, returns vv2 = 116.
+            // Thread spawn 2: reads 116, returns vj = 1116.
+            // Total = 105 + 116 + 1116 = 1337.
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![1337]),
+                "{eng_name} concurrent PIC dlopen fiber+thread at dbase={dbase:#x}"
+            );
+            assert_eq!(cache.compiled_libraries(), 1);
+        }
+    }
+}
+
+/// Composing PR 1 static-linked [`temen_runtime::LinkedProgram`] base domains with PR 2 dynamic
+/// `dlopen` (`Jit.compile_linked`): a 2-library static-linked domain (`base_unit_count == 2`)
+/// dynamically loads a 3rd `.temeno` PIC plugin that imports a function from static library 0 via
+/// `call.sym`!
+#[test]
+fn pic_dlopen_on_top_of_linked_program_base() {
+    // Static lib 0 (`math_lib`): slot 0 = `triple(x) -> x * 3`
+    let math_u = unit(
+        r#"
+memory 18
+export 0 func "triple" 0
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v3 = i64.const 3
+  vr = i64.mul v0 v3
+  return vr
+}
+}
+"#,
+    );
+    // Dynamic plugin `.temeno`: imports `triple` (slot 0!), has own global 20, returns `triple(x) + 20`.
+    let dyn_u = unit(
+        r#"
+memory 18
+type 0 func (i64) -> (i64)
+import 0 func "triple" 0
+data 0 "\x14\x00\x00\x00\x00\x00\x00\x00"
+
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vp = data.self 0
+  vc = i64.load vp
+  vi0 = i32.const 0
+  vt = call.sym 0 vi0 (vx)
+  vr = i64.add vt vc
+  return vr
+}
+}
+"#,
+    );
+    let dyn_bytes = temen_encode::encode_unit(&dyn_u.module);
+    let sym = encode_dlopen_symtab(
+        Some(0x28000),
+        &[("triple", temen_ir::Resolved::Slot(0))],
+        &[],
+    );
+
+    // Static lib 1 (`app_lib`): slot 1 = `main(jit_h, ir_len, sym_len)` dlopens `dyn_u` and calls
+    // it via BOTH `Jit.invoke` and `Jit.install` + `call.dyn`.
+    let app_u = unit(
+        r#"
+memory 18
+export 0 func "main" 0
+func (i32, i64, i64) -> (i64) {
+block 0 (vjit: i32, vir_len: i64, vs_len: i64) {
+  vir = i64.const 131072
+  vsp = i64.const 147456
+  vh = call.cap 9 5 (i64, i64, i64, i64) -> (i64) vjit (vir, vir_len, vsp, vs_len)
+  vsl = call.cap 9 3 (i64) -> (i64) vjit (vh)
+  vsl32 = i32.wrap_i64 vsl
+  va7 = i64.const 7
+  vr1 = call.cap 9 1 (i64, i64) -> (i64) vjit (vh, va7)
+  va10 = i64.const 10
+  vr2 = call.dyn (i64) -> (i64) vsl32 (va10)
+  v1000 = i64.const 1000
+  vt = i64.mul vr1 v1000
+  vout = i64.add vt vr2
+  return vout
+}
+}
+"#,
+    );
+
+    let jit_h = i64::from(temen_ir::handles::pack(0, 1));
+    let run_engine =
+        |name: &str, prog: &temen_runtime::LinkedProgram, cache: Arc<CodeCache>, mode: RunMode| {
+            let mut init = vec![0u8; 0x30000];
+            init[0x20000..0x20000 + dyn_bytes.len()].copy_from_slice(&dyn_bytes);
+            init[0x24000..0x24000 + sym.len()].copy_from_slice(&sym);
+            let out = run_linked(
+                prog,
+                &[jit_h, dyn_bytes.len() as i64, sym.len() as i64],
+                RunConfig {
+                    mode,
+                    code_cache: Some(Arc::clone(&cache)),
+                    init_mem: Some(init),
+                    initial_grants: vec![temen_runtime::InitialGrant {
+                        name: "jit".into(),
+                        kind: temen_runtime::GrantKind::Jit(temen_runtime::JitGrantConfig::new(5)),
+                    }],
+                    ..RunConfig::default()
+                },
+            );
+            // vr1(7) = 21 + 20 = 41; vr2(10) = 30 + 20 = 50 -> 41050
+            assert_eq!(out.exit, ContextExit::Returned(vec![41050]), "{name}");
+            assert_eq!(cache.compiled_libraries(), 3, "{name}: 2 static + 1 dlopen");
+        };
+
+    let bc_cache = Arc::new(CodeCache::new());
+    let bc_m = bc_cache.get_or_compile_library_bytecode(&math_u).unwrap();
+    let bc_a = bc_cache.get_or_compile_library_bytecode(&app_u).unwrap();
+    let bc_prog = link_libraries(&[bc_m, bc_a], Some("main")).unwrap();
+    run_engine("bytecode", &bc_prog, bc_cache, RunMode::Cooperative);
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let cr_cache = Arc::new(CodeCache::new());
+        let cr_m = cr_cache.get_or_compile_library_cranelift(&math_u).unwrap();
+        let cr_a = cr_cache.get_or_compile_library_cranelift(&app_u).unwrap();
+        let cr_prog = link_libraries(&[cr_m, cr_a], Some("main")).unwrap();
+        run_engine("cranelift", &cr_prog, cr_cache, RunMode::Parallel);
+    }
+}
+
+/// Fail-closed fallback: when a `KIND_OBJECT` unit imports a **mutable / unfilled** slot
+/// (`slot >= n_own`), `Jit.compile_linked` falls back cleanly to eager linking (never caching a
+/// stale raw pointer into `LibraryGot`), so late-filling that slot works identically on both
+/// engines and leaves `CodeCache::compiled_libraries() == 0`.
+#[test]
+fn pic_dlopen_mutable_slot_fallback_preserves_late_fill() {
+    // Caller plugin imports `late_fn` bound to mutable slot 1 (`>= n_own == 1`) which is EMPTY at
+    // `compile_linked` time and filled later via `Jit.install`!
+    let caller_u = unit(
+        r#"
+memory 18
+type 0 func (i64) -> (i64)
+import 0 func "late_fn" 0
+
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vi0 = i32.const 0
+  vr = call.sym 0 vi0 (vx)
+  return vr
+}
+}
+"#,
+    );
+    let callee_m = temen_text::parse_module(
+        r#"
+memory 18
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  v99 = i64.const 99
+  vr = i64.add vx v99
+  return vr
+}
+}
+"#,
+    )
+    .unwrap();
+    temen_verify::verify_module(&callee_m).unwrap();
+    let caller_bytes = temen_encode::encode_unit(&caller_u.module);
+    let callee_bytes = temen_encode::encode_module(&callee_m);
+    let sym = encode_dlopen_symtab(None, &[("late_fn", temen_ir::Resolved::Slot(1))], &[]);
+
+    // Host has 1 function (`n_own == 1`), so first `Jit.install` gets slot 1!
+    let host_src = r#"
+memory 18
+func (i32, i64, i64, i64) -> (i64) {
+block 0 (vjit: i32, vc_len: i64, vs_len: i64, vcal_len: i64) {
+  vcp = i64.const 65536
+  vsp = i64.const 81920
+  vcalp = i64.const 98304
+  vh_caller = call.cap 9 5 (i64, i64, i64, i64) -> (i64) vjit (vcp, vc_len, vsp, vs_len)
+  vh_callee = call.cap 9 0 (i64, i64) -> (i64) vjit (vcalp, vcal_len)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vh_callee)
+  va = i64.const 1
+  vr = call.cap 9 1 (i64, i64) -> (i64) vjit (vh_caller, va)
+  return vr
+}
+}
+"#;
+    let jit_h = i64::from(temen_ir::handles::pack(0, 1));
+    for (eng_name, eng, mode) in compile_host_engines(host_src) {
+        let cache = Arc::new(CodeCache::new());
+        let mut init = vec![0u8; 0x30000];
+        init[0x10000..0x10000 + caller_bytes.len()].copy_from_slice(&caller_bytes);
+        init[0x14000..0x14000 + sym.len()].copy_from_slice(&sym);
+        init[0x18000..0x18000 + callee_bytes.len()].copy_from_slice(&callee_bytes);
+
+        let out = temen_runtime::run(
+            eng,
+            0,
+            &[
+                jit_h,
+                caller_bytes.len() as i64,
+                sym.len() as i64,
+                callee_bytes.len() as i64,
+            ],
+            RunConfig {
+                mode,
+                code_cache: Some(Arc::clone(&cache)),
+                init_mem: Some(init),
+                initial_grants: vec![temen_runtime::InitialGrant {
+                    name: "jit".into(),
+                    kind: temen_runtime::GrantKind::Jit(temen_runtime::JitGrantConfig::new(4)),
+                }],
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(out.exit, ContextExit::Returned(vec![100]), "{eng_name}");
+        assert_eq!(
+            cache.compiled_libraries(),
+            0,
+            "{eng_name}: mutable/unfilled slot import must fall back instead of caching PIC code"
+        );
+    }
 }

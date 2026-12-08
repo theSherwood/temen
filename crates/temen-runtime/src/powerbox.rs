@@ -64,11 +64,6 @@ pub(crate) enum DispatchOutcome {
     Result(CapResult),
     InvokeJitUnit {
         unit: Arc<RuntimeJitUnit>,
-        #[cfg_attr(
-            not(all(feature = "cranelift", not(target_family = "wasm"))),
-            allow(dead_code)
-        )]
-        invoke_barrier: bool,
     },
     CloneCaller {
         server: DomainId,
@@ -3878,14 +3873,9 @@ fn dispatch_powerbox_entry(
         CapKind::Attester(set) => {
             DispatchOutcome::Result(CapResult::Kernel(dispatch_attester(world, set, op, args)))
         }
-        CapKind::Jit { table_idx, config } => dispatch_jit_cap(
-            world,
-            *table_idx as usize,
-            config.strict_invoke_barrier,
-            op,
-            args,
-            nresults,
-        ),
+        CapKind::Jit { table_idx, .. } => {
+            dispatch_jit_cap(world, *table_idx as usize, op, args, nresults)
+        }
         CapKind::PipeEnd(end) => DispatchOutcome::Result(CapResult::Kernel(dispatch_pipe_end(
             world,
             handle,
@@ -4006,7 +3996,6 @@ fn resolve_code_for_jit(
 fn dispatch_jit_cap(
     world: &Arc<DomainWorld>,
     table_idx: usize,
-    cap_strict_invoke_barrier: bool,
     op: u32,
     args: &[i64],
     nresults: u8,
@@ -4030,39 +4019,26 @@ fn dispatch_jit_cap(
                 Ok(u) => u,
                 Err(t) => return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(t))),
             };
-            let (unit, strict_invoke_barrier) = {
+            let unit = {
                 let jit = world.jit.lock().unwrap_or_else(|e| e.into_inner());
-                match jit.tables.get(table_idx) {
-                    Some(t) => (
-                        t.units
-                            .get(unit_idx as usize)
-                            .and_then(|u| u.as_ref())
-                            .cloned(),
-                        t.strict_invoke_barrier || cap_strict_invoke_barrier,
-                    ),
-                    None => (None, cap_strict_invoke_barrier),
-                }
+                jit.tables
+                    .get(table_idx)
+                    .and_then(|t| t.units.get(unit_idx as usize))
+                    .and_then(|u| u.as_ref())
+                    .cloned()
             };
             let Some(unit) = unit else {
                 return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
                     Trap::CapFault,
                 )));
             };
-            if strict_invoke_barrier && unit.uses_threads {
-                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
-                    Trap::CapFault,
-                )));
-            }
             let (nparams, unit_nresults) = unit.code.entry_arity();
             if args.len() != 1 + (nparams as usize) || nresults != unit_nresults {
                 return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(
                     Trap::CapFault,
                 )));
             }
-            DispatchOutcome::InvokeJitUnit {
-                unit,
-                invoke_barrier: strict_invoke_barrier,
-            }
+            DispatchOutcome::InvokeJitUnit { unit }
         }
 
         // op 2: `release(code_h) -> 0 | -EINVAL` (revokes handle; live frames keep code alive)
@@ -4202,6 +4178,22 @@ fn jit_compile_bytes(
     };
 
     let engine = world.engine();
+    if linked && !domain_is_durable && world.runtime.jit_wasm_emitter().is_none() {
+        match crate::jit::try_compile_linked_pic(
+            &world.jit,
+            table_idx,
+            &engine,
+            world.runtime.code_cache(),
+            mem_arc.as_deref(),
+            ir,
+            sym,
+            mem_log2,
+            hosts_threads,
+        )? {
+            crate::jit::PicCompileAttempt::Compiled(unit_idx) => return Ok(unit_idx),
+            crate::jit::PicCompileAttempt::Fallback => {}
+        }
+    }
     let (module, data) = validate_and_link_unit(
         ir,
         mem_log2,
@@ -5556,7 +5548,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
                     .get(table_idx as usize)
                     .and_then(|t| t.units.get(unit_idx as usize))
                     .and_then(|u| u.as_ref())
-                    .map(|u| u.unit_ir.clone())
+                    .map(|u| u.snapshot_ir())
             };
             let Some(ir) = unit_ir else {
                 return CapOutcome::Trap(Trap::CapFault);

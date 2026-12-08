@@ -457,10 +457,7 @@ pub fn capability_axes(c: Capability) -> [Cell; 7] {
             F,
             U,
             F,
-            declines(
-                "an installed unit answers as the base module does (#1726); an invoked unit is a \
-                 seam-free leaf with no Instantiator, so every op CapFaults there (§22, #1578)",
-            ),
+            F,
             F,
         ],
 

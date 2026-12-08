@@ -304,6 +304,7 @@ fn concurrent_finalize_does_not_disturb_running_code() {
                     &mut tls,
                     0,
                     Some(&table),
+                    temen_jit::kernel_engine::KernelGotHandle::NULL,
                     Arc::clone(&bridge),
                 );
                 assert_eq!(

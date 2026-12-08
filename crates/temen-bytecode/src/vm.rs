@@ -4,7 +4,7 @@
 //! kernel boundary and returns [`temen_kernel::Step`]; never blocks OS threads or locks domain
 //! tables.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 use temen_ir::{IntTy, LoadOp, Ordering as IrOrdering, StoreOp, ValType};
@@ -488,6 +488,10 @@ pub struct BytecodeFnTable {
     linked_codes: Box<[Arc<Code>]>,
     /// Stage 4 per-library immutable GOTs aligned 1:1 with `linked_codes`.
     linked_gots: Box<[BytecodeGot]>,
+    /// Fast gate so non-PIC and static-linked domains never touch `dynamic_gots`.
+    has_dynamic_gots: AtomicBool,
+    /// Append-only per-unit GOTs for dynamic §22 `Jit.compile_linked` PIC units (`#3192`).
+    dynamic_gots: RwLock<Vec<Option<BytecodeGot>>>,
     units: RwLock<Vec<Arc<Code>>>,
     alloc: Mutex<Vec<BcSlotAlloc>>,
 }
@@ -527,6 +531,8 @@ impl BytecodeFnTable {
             base: Arc::clone(&base),
             linked_codes: Box::new([]),
             linked_gots: Box::new([]),
+            has_dynamic_gots: AtomicBool::new(false),
+            dynamic_gots: RwLock::new(Vec::new()),
             units: RwLock::new(vec![base]),
             alloc: Mutex::new(alloc),
         })
@@ -579,6 +585,8 @@ impl BytecodeFnTable {
             base,
             linked_codes: libs.into_boxed_slice(),
             linked_gots: gots.into_boxed_slice(),
+            has_dynamic_gots: AtomicBool::new(false),
+            dynamic_gots: RwLock::new(Vec::new()),
             units: RwLock::new(units),
             alloc: Mutex::new(alloc),
         });
@@ -591,8 +599,103 @@ impl BytecodeFnTable {
     }
 
     #[inline]
+    pub fn linked_count(&self) -> usize {
+        self.linked_codes.len()
+    }
+
+    #[inline]
     pub fn linked_got(&self, unit_id: u32) -> Option<&BytecodeGot> {
         self.linked_gots.get(unit_id as usize)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pic_data_base(&self, unit_id: u32, tls: bool) -> Option<u64> {
+        if let Some(g) = self.linked_gots.get(unit_id as usize) {
+            return Some(if tls { g.tls_base } else { g.data_base });
+        }
+        if self.has_dynamic_gots.load(Ordering::Acquire) {
+            let gots = self.dynamic_gots.read().unwrap_or_else(|p| p.into_inner());
+            let g = gots.get(unit_id as usize)?.as_ref()?;
+            return Some(if tls { g.tls_base } else { g.data_base });
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pic_data_sym(&self, unit_id: u32, sym_idx: u32) -> Option<u64> {
+        if let Some(g) = self.linked_gots.get(unit_id as usize) {
+            return g.data_syms.get(sym_idx as usize).copied();
+        }
+        if self.has_dynamic_gots.load(Ordering::Acquire) {
+            let gots = self.dynamic_gots.read().unwrap_or_else(|p| p.into_inner());
+            let g = gots.get(unit_id as usize)?.as_ref()?;
+            return g.data_syms.get(sym_idx as usize).copied();
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pic_data_top(&self, unit_id: u32) -> Option<u64> {
+        if let Some(g) = self.linked_gots.get(unit_id as usize) {
+            return Some(g.data_top);
+        }
+        if self.has_dynamic_gots.load(Ordering::Acquire) {
+            let gots = self.dynamic_gots.read().unwrap_or_else(|p| p.into_inner());
+            let g = gots.get(unit_id as usize)?.as_ref()?;
+            return Some(g.data_top);
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pic_ref_func_base(&self, unit_id: u32) -> Option<u32> {
+        if let Some(g) = self.linked_gots.get(unit_id as usize) {
+            return Some(g.ref_func_base);
+        }
+        if self.has_dynamic_gots.load(Ordering::Acquire) {
+            let gots = self.dynamic_gots.read().unwrap_or_else(|p| p.into_inner());
+            let g = gots.get(unit_id as usize)?.as_ref()?;
+            return Some(g.ref_func_base);
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pic_ref_sym(&self, unit_id: u32, sym_idx: u32) -> Option<u32> {
+        if let Some(g) = self.linked_gots.get(unit_id as usize) {
+            return g.ref_syms.get(sym_idx as usize).copied();
+        }
+        if self.has_dynamic_gots.load(Ordering::Acquire) {
+            let gots = self.dynamic_gots.read().unwrap_or_else(|p| p.into_inner());
+            let g = gots.get(unit_id as usize)?.as_ref()?;
+            return g.ref_syms.get(sym_idx as usize).copied();
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pic_call_sym(&self, unit_id: u32, sym_idx: u32) -> Option<BytecodeGotCall> {
+        if let Some(g) = self.linked_gots.get(unit_id as usize) {
+            return g.call_syms.get(sym_idx as usize).copied();
+        }
+        if self.has_dynamic_gots.load(Ordering::Acquire) {
+            let gots = self.dynamic_gots.read().unwrap_or_else(|p| p.into_inner());
+            let g = gots.get(unit_id as usize)?.as_ref()?;
+            return g.call_syms.get(sym_idx as usize).copied();
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pic_call_target_code(&self, lib_idx: u32) -> Option<Arc<Code>> {
+        self.get_unit(lib_idx)
     }
 
     #[inline]
@@ -621,6 +724,21 @@ impl BytecodeFnTable {
         let mut units = self.units.write().unwrap_or_else(|p| p.into_inner());
         let id = units.len() as u32;
         units.push(code);
+        id
+    }
+
+    /// Append a dynamic §22 `Jit.compile_linked` PIC unit and its per-instance [`BytecodeGot`]
+    /// (`#3192`), returning its assigned `unit_id`.
+    pub fn register_pic_unit(&self, code: Arc<Code>, got: BytecodeGot) -> u32 {
+        let mut units = self.units.write().unwrap_or_else(|p| p.into_inner());
+        let id = units.len() as u32;
+        units.push(code);
+        let mut gots = self.dynamic_gots.write().unwrap_or_else(|p| p.into_inner());
+        if gots.len() <= id as usize {
+            gots.resize(id as usize + 1, None);
+        }
+        gots[id as usize] = Some(got);
+        self.has_dynamic_gots.store(true, Ordering::Release);
         id
     }
 
@@ -672,6 +790,12 @@ impl BytecodeFnTable {
         Some((code, unit_id, func_idx))
     }
 
+    /// Structural [`TypeId`] currently installed at `slot`, or `None` if OOB / empty.
+    pub fn slot_type_id(&self, slot: u32) -> Option<TypeId> {
+        let (code, _, func_idx) = self.resolve_slot(slot)?;
+        code.func_type_ids.get(func_idx as usize).copied()
+    }
+
     /// Install `(unit_id, func_idx)` into the first free padding slot `>= n_own`.
     pub fn install(&self, unit_id: u32, func_idx: u32) -> Option<u32> {
         let mut alloc = self.alloc.lock().unwrap_or_else(|p| p.into_inner());
@@ -710,6 +834,36 @@ impl BytecodeFnTable {
             alloc[s] = BcSlotAlloc::Reserved;
         }
         Some(free.into_iter().map(|s| s as u32).collect())
+    }
+
+    /// Atomically reserve a **contiguous** run `[base .. base + count)` of free padding slots
+    /// `>= n_own` for a dynamic PIC unit (`got.ref_func_base = base`, `#3192`).
+    pub fn reserve_contiguous_slots(&self, count: usize) -> Option<Vec<u32>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let mut alloc = self.alloc.lock().unwrap_or_else(|p| p.into_inner());
+        let len = alloc.len();
+        let mut run_start = self.n_own;
+        let mut run_len = 0usize;
+        for i in self.n_own..len {
+            if alloc[i] == BcSlotAlloc::Free {
+                if run_len == 0 {
+                    run_start = i;
+                }
+                run_len += 1;
+                if run_len == count {
+                    let end = run_start + count;
+                    for s in run_start..end {
+                        alloc[s] = BcSlotAlloc::Reserved;
+                    }
+                    return Some((run_start as u32..end as u32).collect());
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+        None
     }
 
     /// Reserve explicit slot indices (thaw reconstruction for units with persisted `ref_slots`).
@@ -772,7 +926,6 @@ impl BytecodeFnTable {
 }
 
 const FRAME_JIT_INVOKE: u8 = 1;
-const FRAME_INVOKE_BARRIER: u8 = 2;
 
 #[derive(Clone, Debug)]
 struct Frame {
@@ -984,7 +1137,6 @@ impl ExecState {
         unit_id: u32,
         args: &[i64],
         max_call_depth: usize,
-        invoke_barrier: bool,
     ) -> Result<(), Trap> {
         let Some(callee) = unit_code.funcs.first() else {
             return Err(Trap::CapFault);
@@ -1004,11 +1156,6 @@ impl ExecState {
         for (i, &a) in args.iter().enumerate() {
             self.regs[new_base + i] = Reg::from_i64(a);
         }
-        let invoke_flags = if invoke_barrier {
-            FRAME_JIT_INVOKE | FRAME_INVOKE_BARRIER
-        } else {
-            FRAME_JIT_INVOKE
-        };
         self.frames.push(Frame {
             unit_code: Some(unit_code),
             unit_id,
@@ -1016,19 +1163,10 @@ impl ExecState {
             pc: 0,
             base_reg: new_base,
             ret_dst: p.base_reg + p.dst_reg as usize,
-            invoke_flags,
+            invoke_flags: FRAME_JIT_INVOKE,
         });
         self.entry_pending_safepoint = true;
         Ok(())
-    }
-
-    /// Whether any active frame on this context's call stack entered through a strict `Jit.invoke`
-    /// barrier (`#1578`: forbids `Instantiator` calls and top-level `suspend` inside a seam-free leaf).
-    #[inline]
-    pub fn in_invoke_barrier(&self) -> bool {
-        self.frames
-            .iter()
-            .any(|f| (f.invoke_flags & FRAME_INVOKE_BARRIER) != 0)
     }
 
     #[cold]
@@ -2602,10 +2740,9 @@ fn step_inner<const SINGLE_STEP: bool>(
                 }
             }
             BcOp::PicDataSelf { dst, offset, tls } => {
-                let Some(got) = fn_table.and_then(|t| t.linked_got(cur_unit_id)) else {
+                let Some(b_addr) = fn_table.and_then(|t| t.pic_data_base(cur_unit_id, tls)) else {
                     return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 };
-                let b_addr = if tls { got.tls_base } else { got.data_base };
                 w!(dst, Reg::from_i64(b_addr.wrapping_add(offset) as i64));
             }
             BcOp::PicDataSym {
@@ -2613,10 +2750,8 @@ fn step_inner<const SINGLE_STEP: bool>(
                 sym_idx,
                 addend,
             } => {
-                let Some(got) = fn_table.and_then(|t| t.linked_got(cur_unit_id)) else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                let Some(&sym_addr) = got.data_syms.get(sym_idx as usize) else {
+                let Some(sym_addr) = fn_table.and_then(|t| t.pic_data_sym(cur_unit_id, sym_idx))
+                else {
                     return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 };
                 w!(
@@ -2625,25 +2760,19 @@ fn step_inner<const SINGLE_STEP: bool>(
                 );
             }
             BcOp::PicDataTop { dst } => {
-                let Some(got) = fn_table.and_then(|t| t.linked_got(cur_unit_id)) else {
+                let Some(data_top) = fn_table.and_then(|t| t.pic_data_top(cur_unit_id)) else {
                     return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 };
-                w!(dst, Reg::from_i64(got.data_top as i64));
+                w!(dst, Reg::from_i64(data_top as i64));
             }
             BcOp::PicRefFunc { dst, func } => {
-                let Some(got) = fn_table.and_then(|t| t.linked_got(cur_unit_id)) else {
+                let Some(ref_base) = fn_table.and_then(|t| t.pic_ref_func_base(cur_unit_id)) else {
                     return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 };
-                w!(
-                    dst,
-                    Reg::from_i32(got.ref_func_base.wrapping_add(func) as i32)
-                );
+                w!(dst, Reg::from_i32(ref_base.wrapping_add(func) as i32));
             }
             BcOp::PicRefSym { dst, sym_idx } => {
-                let Some(got) = fn_table.and_then(|t| t.linked_got(cur_unit_id)) else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                let Some(&slot) = got.ref_syms.get(sym_idx as usize) else {
+                let Some(slot) = fn_table.and_then(|t| t.pic_ref_sym(cur_unit_id, sym_idx)) else {
                     return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 };
                 w!(dst, Reg::from_i32(slot as i32));
@@ -2658,10 +2787,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                 let Some(tbl) = fn_table else {
                     return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 };
-                let Some(got) = tbl.linked_got(cur_unit_id) else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                let Some(&target) = got.call_syms.get(sym_idx as usize) else {
+                let Some(target) = tbl.pic_call_sym(cur_unit_id, sym_idx) else {
                     return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 };
                 let a_start = args_start as usize;
@@ -2672,7 +2798,7 @@ fn step_inner<const SINGLE_STEP: bool>(
                         if state.frames.len() >= cfg.max_call_depth {
                             return Step::Finished(ContextExit::Trapped(Trap::StackOverflow));
                         }
-                        let Some(target_code) = tbl.linked_code(lib_idx).cloned() else {
+                        let Some(target_code) = tbl.pic_call_target_code(lib_idx) else {
                             return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                         };
                         let callee = &target_code.funcs[func_idx as usize];
@@ -2684,8 +2810,13 @@ fn step_inner<const SINGLE_STEP: bool>(
                             let src_reg = f.arg_regs[a_start + i] as usize;
                             state.regs[new_base + i] = state.regs[base + src_reg];
                         }
+                        let frame_code = if !tbl.is_linked() && lib_idx == 0 {
+                            None
+                        } else {
+                            Some(target_code)
+                        };
                         state.frames.push(Frame {
-                            unit_code: Some(target_code),
+                            unit_code: frame_code,
                             unit_id: lib_idx,
                             func: func_idx,
                             pc: 0,
@@ -2724,10 +2855,10 @@ fn step_inner<const SINGLE_STEP: bool>(
                 arg0,
                 arg1,
             } => {
-                let Some(got) = fn_table.and_then(|t| t.linked_got(cur_unit_id)) else {
+                let Some(ref_base) = fn_table.and_then(|t| t.pic_ref_func_base(cur_unit_id)) else {
                     return Step::Finished(ContextExit::Trapped(Trap::Malformed));
                 };
-                let slot = got.ref_func_base.wrapping_add(func);
+                let slot = ref_base.wrapping_add(func);
                 let a0 = r!(arg0).i64();
                 let a1 = r!(arg1).i64();
                 state.pending = Some(PendingResult {

@@ -3006,13 +3006,6 @@ impl RuntimeDebugSession {
                         return DebugStop::Step;
                     }
                 }
-                if type_id == temen_ir::cap_id::INSTANTIATOR && task.exec.in_invoke_barrier() {
-                    return self.handle_task_finished(
-                        task,
-                        ContextExit::Trapped(Trap::CapFault),
-                        root_id,
-                    );
-                }
                 let cap_res = match dispatch_cap_call(
                     &task.world,
                     carrier_id,
@@ -3027,10 +3020,7 @@ impl RuntimeDebugSession {
                     &mut task.tls,
                     false,
                 ) {
-                    DispatchOutcome::InvokeJitUnit {
-                        unit,
-                        invoke_barrier,
-                    } => {
+                    DispatchOutcome::InvokeJitUnit { unit } => {
                         let Some(unit_code) = unit.code.as_bytecode().cloned() else {
                             return self.handle_task_finished(
                                 task,
@@ -3043,7 +3033,6 @@ impl RuntimeDebugSession {
                             unit.unit_id,
                             &args[1..nargs as usize],
                             DEFAULT_MAX_CALL_DEPTH,
-                            invoke_barrier,
                         ) {
                             return self.handle_task_finished(
                                 task,
