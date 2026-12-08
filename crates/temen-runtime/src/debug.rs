@@ -2606,7 +2606,7 @@ impl RuntimeDebugSession {
                     let mask = (tbl.len() - 1) as u32;
                     let slot_idx = func_idx & mask;
                     let fe = tbl.resolve_slot(slot_idx).and_then(|(uc, uid, fidx)| {
-                        if uid == 0 {
+                        if uid == 0 && !tbl.is_linked() {
                             ExecState::new_fiber_entry(code, fidx, arg0).ok()
                         } else {
                             ExecState::new_unit_fiber_entry(uc, uid, fidx, arg0).ok()

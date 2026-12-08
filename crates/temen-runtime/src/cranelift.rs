@@ -769,14 +769,23 @@ impl KernelBridge for CraneliftBridge {
         arg1: i64,
         fuel: &mut FuelCell,
     ) -> Result<i32, Trap> {
-        let entry_compiled = if unit_id == 0 {
-            self.compiled()
-        } else {
-            self.world
-                .cranelift_jit_unit(unit_id)
-                .ok_or(Trap::ThreadFault)?
-        };
-        let Some(tid) = entry_compiled.func_type_id(func_idx) else {
+        let (entry_compiled, resolved_func) =
+            if unit_id == temen_jit::kernel_engine::PIC_SLOT_UNIT_ID {
+                self.world
+                    .kernel_fn_table()
+                    .and_then(|tbl| tbl.resolve_slot(func_idx))
+                    .ok_or(Trap::ThreadFault)?
+            } else if unit_id == 0 {
+                (self.compiled(), func_idx)
+            } else {
+                (
+                    self.world
+                        .cranelift_jit_unit(unit_id)
+                        .ok_or(Trap::ThreadFault)?,
+                    func_idx,
+                )
+            };
+        let Some(tid) = entry_compiled.func_type_id(resolved_func) else {
             return Err(Trap::ThreadFault);
         };
         if tid != TypeId::fiber_entry() {
@@ -2806,11 +2815,23 @@ pub(crate) fn run_cranelift_thread_ex(
             .expect("Engine::Cranelift initializes KernelMemory"),
     );
     drop(img);
-    let compiled = if unit_id == 0 {
-        base_compiled
+    let (compiled, resolved_func) = if unit_id == temen_jit::kernel_engine::PIC_SLOT_UNIT_ID {
+        match world
+            .kernel_fn_table()
+            .and_then(|tbl| tbl.resolve_slot(func_idx))
+        {
+            Some(pair) => pair,
+            None => {
+                drop(lane_guard);
+                world.finish_thread(ctx, slot, ContextExit::Trapped(Trap::ThreadFault));
+                return;
+            }
+        }
+    } else if unit_id == 0 {
+        (base_compiled, func_idx)
     } else {
         match world.cranelift_jit_unit(unit_id) {
-            Some(u) => u,
+            Some(u) => (u, func_idx),
             None => {
                 drop(lane_guard);
                 world.finish_thread(ctx, slot, ContextExit::Trapped(Trap::ThreadFault));
@@ -2854,7 +2875,7 @@ pub(crate) fn run_cranelift_thread_ex(
     let fn_table = world.kernel_fn_table();
 
     let res = compiled.run_entry_with_table(
-        func_idx,
+        resolved_func,
         &[arg0, arg1],
         &kmem,
         world.domain.poll_word(),

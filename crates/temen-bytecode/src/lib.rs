@@ -18,7 +18,8 @@ pub mod tierup;
 pub mod vm;
 
 pub use compile::{
-    compile_module, compile_module_with_ref_slots, Code, CompileError, CompiledFunc,
+    compile_library, compile_module, compile_module_with_ref_slots, BcPicMeta, Code, CompileError,
+    CompiledFunc,
 };
 pub use debug::{
     bind_line, bind_line_with_line, func_name, inspect_mem_access, inspect_mem_event,
@@ -28,8 +29,8 @@ pub use debug::{
 pub use ops::Reg;
 pub use tierup::{Hotness, ProgramEmit, TierUpTracker};
 pub use vm::{
-    step, step_one, step_one_with_table, step_with_table, BackedPage, BytecodeFnTable, ExecState,
-    MemView, StepConfig,
+    step, step_one, step_one_with_table, step_with_table, BackedPage, BytecodeFnTable, BytecodeGot,
+    BytecodeGotCall, ExecState, MemView, StepConfig, PIC_SLOT_UNIT_ID,
 };
 
 #[cfg(feature = "callprof")]

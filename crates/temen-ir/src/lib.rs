@@ -6788,25 +6788,40 @@ enum ImportDisp {
 /// An [`ImportShape`] with its type reference **resolved** — what the shape *means*, so cross-unit
 /// dedup compares structure (D59 identity), never unit-local type indices. `None`-producing
 /// references (out of range, wrong entry kind) fail the link closed before any merge.
-#[derive(PartialEq)]
-enum ResolvedShape {
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ResolvedShape {
     Func(FuncType),
     Interface(Vec<(String, FuncType)>),
 }
 
-fn resolved_import_shape(m: &Module, shape: ImportShape) -> Option<ResolvedShape> {
+/// Resolve an [`ImportShape`] against a module's `types` table into structural meaning (D59).
+pub fn resolve_import_shape_from_types(
+    types: &[TypeEntry],
+    shape: ImportShape,
+) -> Option<ResolvedShape> {
     match shape {
-        ImportShape::Func(t) => match m.types.get(t as usize)? {
+        ImportShape::Func(t) => match types.get(t as usize)? {
             TypeEntry::Func(ft) => Some(ResolvedShape::Func(ft.clone())),
             TypeEntry::Interface(_) => None,
         },
-        ImportShape::Interface(t) => Some(ResolvedShape::Interface(
-            m.interface_named_ops(t)?
-                .into_iter()
-                .map(|(n, ft)| (n.to_string(), ft.clone()))
-                .collect(),
-        )),
+        ImportShape::Interface(t) => {
+            let TypeEntry::Interface(ops) = types.get(t as usize)? else {
+                return None;
+            };
+            let mut out = Vec::with_capacity(ops.len());
+            for op in ops {
+                let TypeEntry::Func(ft) = types.get(op.ty as usize)? else {
+                    return None;
+                };
+                out.push((op.name.clone(), ft.clone()));
+            }
+            Some(ResolvedShape::Interface(out))
+        }
     }
+}
+
+fn resolved_import_shape(m: &Module, shape: ImportShape) -> Option<ResolvedShape> {
+    resolve_import_shape_from_types(&m.types, shape)
 }
 
 /// Rewrite one unit's import references per its dispositions — the [`link_impl`] counterpart of
@@ -7196,7 +7211,7 @@ fn apply_unit_data_ptrs(
 /// for a thread-local reference (`tls`) a per-thread block offset from `tls_tab` (#1715). A name
 /// exported only in the other table is [`LinkError::TlsMismatch`]; one in neither is
 /// [`LinkError::Unresolved`].
-fn lookup_data_sym(
+pub fn lookup_data_sym(
     name: &str,
     tls: bool,
     data_tab: &alloc::collections::BTreeMap<String, u64>,
@@ -7215,12 +7230,197 @@ fn lookup_data_sym(
 }
 
 /// The byte span of a unit's thread-local template ([`Module::tls`]): the end of its last segment.
-fn tls_span(m: &Module) -> u64 {
+pub fn tls_span(m: &Module) -> u64 {
     m.tls
         .iter()
         .map(|d| d.offset.saturating_add(d.bytes.len() as u64))
         .max()
         .unwrap_or(0)
+}
+
+/// Deterministic per-library Global Offset Table (GOT) layout for Stage 4 compile-once PIC shared
+/// libraries (`#3192`).
+///
+/// Computed once from a `LinkUnit`'s `Module` so `Engine::Cranelift`, `Engine::Bytecode`, and
+/// `temen-jit`'s x86-64 machine-code validator agree on every GOT offset and slot index.
+///
+/// Flat 8-byte-aligned `[u64]` layout:
+/// - `+0`  (word 0): `data_base` (`Inst::DataSelf { tls: false }`)
+/// - `+8`  (word 1): `tls_base` (`Inst::DataSelf { tls: true }`)
+/// - `+16` (word 2): `data_top` (`Inst::DataTop`)
+/// - `+24` (word 3): `ref_func_base` (`Inst::RefFunc`, `Inst::ThreadSpawn`)
+/// - `+32` (word 4): `type_base` (`CapSelfTypeId`, `CapSelfCovers`, `CallImportDyn`)
+/// - `data_syms`: `[u64; data_syms.len()]` (window/TLS address per `Inst::DataSym`)
+/// - `ref_syms`: `[u64; ref_syms.len()]` (`fn_table` slot per `Inst::RefSym`)
+/// - `call_syms`: `[(u64, u64); call_syms.len()]` (`(code_ptr, callee_got)` per `Inst::CallSym`)
+/// - `import_slots`: `[u64; num_imports]` (domain merged manifest slot per `Module::imports` entry)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PicLayout {
+    pub data_syms: Vec<(String, bool)>,
+    pub ref_syms: Vec<String>,
+    /// Distinct `Module::imports` indices referenced by `Inst::CallSym`, in encounter order.
+    pub call_syms: Vec<u32>,
+    /// Total `Module::imports.len()`.
+    pub num_imports: u32,
+    /// True if any function executes `Inst::DataTop`.
+    pub uses_data_top: bool,
+}
+
+impl PicLayout {
+    pub const OFF_DATA_BASE: i32 = 0;
+    pub const OFF_TLS_BASE: i32 = 8;
+    pub const OFF_DATA_TOP: i32 = 16;
+    pub const OFF_REF_FUNC_BASE: i32 = 24;
+    pub const OFF_TYPE_BASE: i32 = 32;
+    pub const HEADER_WORDS: usize = 5;
+    pub const HEADER_BYTES: usize = Self::HEADER_WORDS * 8;
+
+    /// Build the canonical deterministic GOT layout for `m`.
+    pub fn from_module(m: &Module) -> Self {
+        let mut data_syms: Vec<(String, bool)> = Vec::new();
+        let mut data_seen: alloc::collections::BTreeSet<(String, bool)> =
+            alloc::collections::BTreeSet::new();
+        let mut ref_syms: Vec<String> = Vec::new();
+        let mut ref_seen: alloc::collections::BTreeSet<String> =
+            alloc::collections::BTreeSet::new();
+        let mut call_syms: Vec<u32> = Vec::new();
+        let mut call_seen: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+        let mut uses_data_top = false;
+
+        for f in &m.funcs {
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    match inst {
+                        Inst::DataSym(d) => {
+                            let name = core::str::from_utf8(&d.name)
+                                .unwrap_or_default()
+                                .to_string();
+                            let key = (name.clone(), d.tls);
+                            if data_seen.insert(key) {
+                                data_syms.push((name, d.tls));
+                            }
+                        }
+                        Inst::RefSym { name } => {
+                            let name = core::str::from_utf8(name).unwrap_or_default().to_string();
+                            if ref_seen.insert(name.clone()) {
+                                ref_syms.push(name);
+                            }
+                        }
+                        Inst::CallSym(c) => {
+                            if call_seen.insert(c.import) {
+                                call_syms.push(c.import);
+                            }
+                        }
+                        Inst::DataTop => uses_data_top = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        Self {
+            data_syms,
+            ref_syms,
+            call_syms,
+            num_imports: m.imports.len() as u32,
+            uses_data_top,
+        }
+    }
+
+    #[inline]
+    pub fn data_sym_word(&self, idx: usize) -> usize {
+        Self::HEADER_WORDS + idx
+    }
+
+    #[inline]
+    pub fn ref_sym_word(&self, idx: usize) -> usize {
+        Self::HEADER_WORDS + self.data_syms.len() + idx
+    }
+
+    #[inline]
+    pub fn call_sym_word(&self, idx: usize) -> usize {
+        Self::HEADER_WORDS + self.data_syms.len() + self.ref_syms.len() + idx * 2
+    }
+
+    #[inline]
+    pub fn import_slot_word(&self, import_idx: u32) -> usize {
+        Self::HEADER_WORDS
+            + self.data_syms.len()
+            + self.ref_syms.len()
+            + self.call_syms.len() * 2
+            + import_idx as usize
+    }
+
+    #[inline]
+    pub fn total_words(&self) -> usize {
+        Self::HEADER_WORDS
+            + self.data_syms.len()
+            + self.ref_syms.len()
+            + self.call_syms.len() * 2
+            + self.num_imports as usize
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> u64 {
+        (self.total_words() as u64) * 8
+    }
+
+    #[inline]
+    pub fn data_sym_off(&self, idx: usize) -> i32 {
+        (self.data_sym_word(idx) * 8) as i32
+    }
+
+    #[inline]
+    pub fn ref_sym_off(&self, idx: usize) -> i32 {
+        (self.ref_sym_word(idx) * 8) as i32
+    }
+
+    #[inline]
+    pub fn call_sym_off(&self, idx: usize) -> i32 {
+        (self.call_sym_word(idx) * 8) as i32
+    }
+
+    #[inline]
+    pub fn import_slot_off(&self, import_idx: u32) -> i32 {
+        (self.import_slot_word(import_idx) * 8) as i32
+    }
+
+    #[inline]
+    pub fn call_syms_byte_start(&self) -> u64 {
+        ((Self::HEADER_WORDS + self.data_syms.len() + self.ref_syms.len()) as u64) * 8
+    }
+}
+
+/// Relocate one compiled PIC library's initial `data` and `tls` segments for a domain link without
+/// touching any code (the code reads `LibraryGot` instead of baked constants). Reuses the exact
+/// `apply_unit_data_ptrs` and `apply_unit_data_funcrefs` rules as [`link`] (Invariant 15).
+#[allow(clippy::too_many_arguments)]
+pub fn relocate_pic_data(
+    data: &[Data],
+    tls: &[Data],
+    data_ptrs: &[DataPtr],
+    data_funcrefs: &[DataFuncref],
+    data_funcref_slots: &[u64],
+    dbase: u64,
+    fbase: FuncIdx,
+    data_tab: &alloc::collections::BTreeMap<String, u64>,
+    tls_tab: &alloc::collections::BTreeMap<String, u64>,
+    funcs_tab: &alloc::collections::BTreeMap<String, FuncIdx>,
+) -> Result<(Vec<Data>, Vec<Data>), LinkError> {
+    let mut scratch = Module {
+        data: data.to_vec(),
+        tls: tls.to_vec(),
+        data_ptrs: data_ptrs.to_vec(),
+        data_funcrefs: data_funcrefs.to_vec(),
+        data_funcref_slots: data_funcref_slots.to_vec(),
+        ..Module::default()
+    };
+    apply_unit_data_ptrs(&mut scratch, dbase, data_tab, tls_tab)?;
+    let _ = apply_unit_data_funcrefs(&mut scratch, funcs_tab, fbase)?;
+    for d in &mut scratch.data {
+        d.offset += dbase;
+    }
+    Ok((scratch.data, scratch.tls))
 }
 
 /// Apply a unit's **data-image funcref relocations** ([`Module::data_funcrefs`], the data→code

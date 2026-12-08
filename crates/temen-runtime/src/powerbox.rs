@@ -1776,8 +1776,17 @@ impl Powerbox {
         engine: &Engine,
         rules: &[Option<ImportSlotRule>],
     ) -> Result<(), String> {
-        let imports = engine.imports();
-        let types = engine.types();
+        self.bind_imports_with_rules_from(engine.imports(), engine.types(), rules)
+    }
+
+    /// Single import binder shared by standalone engines and Stage 4 linked PIC domains
+    /// (Invariant 15).
+    pub fn bind_imports_with_rules_from(
+        &mut self,
+        imports: &[temen_ir::Import],
+        types: &[temen_ir::TypeEntry],
+        rules: &[Option<ImportSlotRule>],
+    ) -> Result<(), String> {
         self.import_bindings = vec![None; imports.len()];
         self.import_templates = vec![None; imports.len()];
         for (i, im) in imports.iter().enumerate() {
@@ -1930,7 +1939,7 @@ fn canonical_op_arity(type_id: u32, op: u32) -> Option<(usize, usize)> {
     }
 }
 
-fn interface_named_ops_from_types(
+pub(crate) fn interface_named_ops_from_types(
     types: &[TypeEntry],
     ty_idx: u32,
 ) -> Option<Vec<(String, FuncType)>> {
@@ -1949,7 +1958,7 @@ fn interface_named_ops_from_types(
     }
 }
 
-fn import_named_ops_from_types(
+pub(crate) fn import_named_ops_from_types(
     im: &Import,
     types: &[TypeEntry],
 ) -> Option<Vec<(String, FuncType)>> {
@@ -2670,8 +2679,8 @@ pub(crate) fn dispatch_cap_call(
     if type_id == CAP_DYN_TYPE_ID {
         let ty_idx = op & 0xFFFF;
         let op_idx = (op >> 16) as usize;
-        let eng = world.engine();
-        let Some(req_ops) = eng.interface_named_ops(ty_idx) else {
+        let img = world.image();
+        let Some(req_ops) = img.interface_named_ops(ty_idx) else {
             return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
         };
         let resolved = {
@@ -3397,8 +3406,8 @@ fn dispatch_self(
         packed => match packed & 0xFF {
             self_op::TYPE_ID => {
                 let ty = packed >> 8;
-                let eng = world.engine();
-                let Some(ops) = eng.interface_named_ops(ty) else {
+                let img = world.image();
+                let Some(ops) = img.interface_named_ops(ty) else {
                     return CapOutcome::Trap(Trap::CapFault);
                 };
                 let id = world.runtime.intern_iface(&ops);
@@ -3407,8 +3416,8 @@ fn dispatch_self(
             self_op::COVERS => {
                 let ty = packed >> 8;
                 let h = *args.first().unwrap_or(&0) as i32;
-                let eng = world.engine();
-                let Some(req_ops) = eng.interface_named_ops(ty) else {
+                let img = world.image();
+                let Some(req_ops) = img.interface_named_ops(ty) else {
                     return CapOutcome::Trap(Trap::CapFault);
                 };
                 let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -3510,8 +3519,8 @@ fn dispatch_attest(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> CapOutcom
             if idx < 0 {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
-            let eng = world.engine();
-            let Some(im) = eng.imports().get(idx as usize) else {
+            let img = world.image();
+            let Some(im) = img.imports().get(idx as usize) else {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             };
             if !is_valid_trust_path(&im.name) {
@@ -3791,14 +3800,14 @@ pub(crate) fn enqueue_page_fault(
 
 fn dispatch_import_attach(world: &Arc<DomainWorld>, import_idx: u32, args: &[i64]) -> CapOutcome {
     let slot = import_idx as usize;
-    let eng = world.engine();
-    let Some(im) = eng.imports().get(slot) else {
+    let img = world.image();
+    let Some(im) = img.imports().get(slot) else {
         return CapOutcome::Trap(Trap::CapFault);
     };
     if im.mode != ImportMode::Rebindable {
         return CapOutcome::Trap(Trap::CapFault);
     }
-    let Some(req_ops) = eng.import_named_ops(import_idx) else {
+    let Some(req_ops) = img.import_named_ops(import_idx) else {
         return CapOutcome::Trap(Trap::CapFault);
     };
     let new_handle = *args.first().unwrap_or(&0) as i32;
@@ -6837,6 +6846,8 @@ pub(crate) fn prepare_exec_image(
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             kernel_mem,
             initial_mem_bytes: mem_bytes,
+            override_imports: None,
+            override_types: None,
         },
         powerbox: new_pb,
         remap_pairs,
@@ -7127,6 +7138,8 @@ fn clone_bytecode_domain_inner(
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         kernel_mem: None,
         initial_mem_bytes: mem_bytes,
+        override_imports: None,
+        override_types: None,
     };
     let child_world = DomainWorld::from_prepared(
         Arc::clone(&parent.runtime),
@@ -7339,6 +7352,8 @@ pub(crate) fn execute_fork_cranelift(
         bytecode_mem: None,
         kernel_mem: Some(child_kmem),
         initial_mem_bytes: mem_bytes,
+        override_imports: None,
+        override_types: None,
     };
     let child_world = DomainWorld::from_prepared(
         Arc::clone(&parent.runtime),

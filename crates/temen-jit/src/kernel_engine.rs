@@ -61,22 +61,29 @@ pub enum BoundMode {
     DynamicVmCtx,
 }
 
-/// Immutable indirect dispatch record (`#2680`): `type_id` at `+0` (canonical 64-bit structural
-/// [`TypeId`], Invariant 10) and `code_ptr` at `+8`.
+/// Sentinel `unit_id` passed to `krt_thread_spawn` by Stage 4 PIC libraries (`#3192`): the low
+/// 32 bits carry a domain `fn_table` slot index rather than a module-local function index.
+pub const PIC_SLOT_UNIT_ID: u32 = u32::MAX;
+
+/// Immutable indirect dispatch record (`#2680`, Stage 4 `#3192`): `type_id` at `+0` (canonical
+/// 64-bit structural [`TypeId`], Invariant 10), `code_ptr` at `+8`, and `got` at `+16` (the
+/// callee library's immutable `LibraryGot` pointer, or null for non-PIC modules).
 ///
 /// Each dispatch table slot holds an `AtomicPtr<KernelFnRecord>`. `call.dyn` performs **one** load
-/// of the slot pointer, checks `record.type_id` at `+0`, and calls `record.code_ptr` at `+8`.
-/// Because records are immutable and live for the table's lifetime, concurrent `Jit.install` /
-/// `Jit.uninstall` on another thread can never pair one install's `type_id` with another's
-/// `code_ptr`.
+/// of the slot pointer, checks `record.type_id` at `+0`, loads `record.code_ptr` at `+8` and
+/// `record.got` at `+16`, and swaps `KernelVmCtx.got` across the indirect call. Because records are
+/// immutable and live for the table's lifetime, concurrent `Jit.install` / `Jit.uninstall` on
+/// another thread can never pair one install's `type_id`, `code_ptr`, and `got`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct KernelFnRecord {
     pub type_id: u64,
     pub code_ptr: *const u8,
+    pub got: *const c_void,
 }
 
-// SAFETY: `code_ptr` points into immutable finalized JIT memory; `type_id` is plain data.
+// SAFETY: `code_ptr` points into immutable finalized JIT memory; `got` points into immutable
+// `KernelGot` storage owned by `KernelFnTable`; `type_id` is plain data.
 unsafe impl Send for KernelFnRecord {}
 unsafe impl Sync for KernelFnRecord {}
 
@@ -86,7 +93,30 @@ unsafe impl Sync for KernelFnRecord {}
 static KERNEL_PADDING_RECORD: KernelFnRecord = KernelFnRecord {
     type_id: TypeId::PADDING.0,
     code_ptr: core::ptr::null(),
+    got: core::ptr::null(),
 };
+
+/// How one `PicLayout::call_syms[i]` entry resolves during [`KernelFnTable::new_linked`].
+#[derive(Clone, Copy, Debug)]
+pub enum LinkedCallTarget {
+    /// Direct cross-library call to `libs[lib_idx].own_records[func_idx]` with `libs[lib_idx]`'s GOT.
+    LibFunc { lib_idx: usize, func_idx: u32 },
+    /// Retained capability-import fallback: call this library's own `call_sym_cap_thunks[call_sym_idx]`
+    /// with this library's own GOT (which holds the remapped domain import slot).
+    CapThunk { call_sym_idx: usize },
+}
+
+/// Immutable per-domain-instance Global Offset Table (`Box<[u64]>`) owned by [`KernelFnTable`] for
+/// the domain's lifetime (`#3192`).
+struct OwnedLibraryGot {
+    module: Arc<CompiledKernelModule>,
+    words: Box<[u64]>,
+}
+
+// SAFETY: `words` is immutable once constructed in `KernelFnTable::new_linked` and its heap address
+// never moves for the lifetime of `KernelFnTable`.
+unsafe impl Send for OwnedLibraryGot {}
+unsafe impl Sync for OwnedLibraryGot {}
 
 enum KernelSlotMeta {
     Occupied {
@@ -97,9 +127,9 @@ enum KernelSlotMeta {
 }
 
 struct KernelFnTableState {
-    /// Append-only heap-allocated records for installed §22 units; each `Box` gives a stable
-    /// address across `Vec` growth and is never freed while this table lives so racing
-    /// `call.dyn` readers never dereference moved or freed memory (`#2680`).
+    /// Append-only heap-allocated records for installed §22 units and linked PIC libraries; each
+    /// `Box` gives a stable address across `Vec` growth and is never freed while this table lives
+    /// so racing `call.dyn` readers never dereference moved or freed memory (`#2680`).
     #[allow(clippy::vec_box)]
     installed_records: Vec<Box<KernelFnRecord>>,
     /// Per-slot ownership metadata for `cont.new`, `invoke_upcall`, `uninstall`, and slot reuse.
@@ -109,12 +139,15 @@ struct KernelFnTableState {
 /// Per-domain mutable indirect dispatch table (`#2680`) for `Engine::Cranelift`.
 ///
 /// Holds a boxed slice of `AtomicPtr<KernelFnRecord>` whose address never moves while running code
-/// dispatches through it. Slots `0..n_own` hold the base module's immutable own functions; slots
-/// `n_own..len` are available for §22 `Jit.install` / `ref.func` placement and `Jit.uninstall`.
+/// dispatches through it. Slots `0..n_own` hold the base module's (or linked PIC libraries')
+/// immutable functions; slots `n_own..len` are available for §22 `Jit.install` / `ref.func`
+/// placement and `Jit.uninstall`.
 pub struct KernelFnTable {
     slots: Box<[AtomicPtr<KernelFnRecord>]>,
     n_own: usize,
     base: Arc<CompiledKernelModule>,
+    /// Stage 4 linked PIC libraries and their immutable GOT allocations (pinned for table life).
+    linked_gots: Vec<OwnedLibraryGot>,
     state: Mutex<KernelFnTableState>,
 }
 
@@ -157,11 +190,129 @@ impl KernelFnTable {
             slots,
             n_own,
             base,
+            linked_gots: Vec::new(),
             state: Mutex::new(KernelFnTableState {
                 installed_records: Vec::new(),
                 slot_meta,
             }),
         })
+    }
+
+    /// Build a per-domain [`KernelFnTable`] for a set of compile-once PIC shared libraries
+    /// (`#3192`), populating each library's immutable `LibraryGot` (including mutual cross-library
+    /// `call_syms` pointers) and assigning contiguous dispatch slots `[fbases[i] .. fbases[i] + n)`
+    /// for each library's functions. Safe for `#![forbid(unsafe_code)]` callers (`temen-runtime`).
+    pub fn new_linked(
+        libs: Vec<Arc<CompiledKernelModule>>,
+        mut got_words: Vec<Vec<u64>>,
+        call_sym_targets: Vec<Vec<LinkedCallTarget>>,
+        entry_lib: usize,
+        table_log2: u8,
+    ) -> (Arc<KernelFnTable>, Vec<u32>) {
+        assert!(!libs.is_empty());
+        assert_eq!(libs.len(), got_words.len());
+        assert_eq!(libs.len(), call_sym_targets.len());
+
+        // 1. Assign contiguous dispatch slots for every library's functions.
+        let mut fbases: Vec<u32> = Vec::with_capacity(libs.len());
+        let mut total_funcs: usize = 0;
+        for lib in &libs {
+            fbases.push(total_funcs as u32);
+            total_funcs += lib.own_records.len();
+        }
+
+        // 2. Pin each library's GOT allocation on the heap first so its address is fixed before
+        //    writing mutual cross-library `callee_got` pointers.
+        let mut pinned_gots: Vec<Box<[u64]>> =
+            got_words.drain(..).map(Vec::into_boxed_slice).collect();
+        let got_ptrs: Vec<*const c_void> = pinned_gots
+            .iter()
+            .map(|b| b.as_ptr() as *const c_void)
+            .collect();
+
+        // 3. Patch each library's `call_syms` `(code_ptr, callee_got)` entries in-place before
+        //    publishing the immutable allocations.
+        for (lib_idx, (lib, targets)) in libs.iter().zip(call_sym_targets.iter()).enumerate() {
+            let Some(pic) = lib.pic_meta.as_deref() else {
+                continue;
+            };
+            let words = &mut pinned_gots[lib_idx];
+            for (ci, target) in targets.iter().enumerate() {
+                let w = pic.layout.call_sym_word(ci);
+                let (code_ptr, callee_got) = match *target {
+                    LinkedCallTarget::LibFunc {
+                        lib_idx: dst_lib,
+                        func_idx,
+                    } => (
+                        libs[dst_lib].own_records[func_idx as usize].code_ptr,
+                        got_ptrs[dst_lib],
+                    ),
+                    LinkedCallTarget::CapThunk { call_sym_idx } => {
+                        (pic.call_sym_cap_thunks[call_sym_idx], got_ptrs[lib_idx])
+                    }
+                };
+                words[w] = code_ptr as usize as u64;
+                words[w + 1] = callee_got as usize as u64;
+            }
+        }
+
+        let linked_gots: Vec<OwnedLibraryGot> = libs
+            .iter()
+            .zip(pinned_gots)
+            .map(|(m, words)| OwnedLibraryGot {
+                module: Arc::clone(m),
+                words,
+            })
+            .collect();
+
+        // 4. Populate `slots`, `installed_records`, and `slot_meta` with per-library `got`.
+        let clamped_log2 = table_log2.min(temen_ir::MAX_TABLE_LOG2);
+        let min_len = 1usize << clamped_log2;
+        let len = total_funcs.max(1).next_power_of_two().max(min_len);
+        let pad_ptr = &KERNEL_PADDING_RECORD as *const KernelFnRecord as *mut KernelFnRecord;
+        let mut slots_vec: Vec<AtomicPtr<KernelFnRecord>> =
+            (0..len).map(|_| AtomicPtr::new(pad_ptr)).collect();
+        let mut installed_records: Vec<Box<KernelFnRecord>> = Vec::with_capacity(total_funcs);
+        let mut slot_meta: Vec<Option<KernelSlotMeta>> = Vec::with_capacity(len);
+
+        for (lib_idx, lib) in libs.iter().enumerate() {
+            let lib_got = linked_gots[lib_idx].words.as_ptr() as *const c_void;
+            let fbase = fbases[lib_idx] as usize;
+            for (fi, &orig) in lib.own_records.iter().enumerate() {
+                let boxed = Box::new(KernelFnRecord {
+                    type_id: orig.type_id,
+                    code_ptr: orig.code_ptr,
+                    got: lib_got,
+                });
+                let ptr = (&*boxed as *const KernelFnRecord) as *mut KernelFnRecord;
+                installed_records.push(boxed);
+                slots_vec[fbase + fi] = AtomicPtr::new(ptr);
+                slot_meta.push(Some(KernelSlotMeta::Occupied {
+                    module: Arc::clone(lib),
+                    func_idx: fi as u32,
+                }));
+            }
+        }
+        for _ in total_funcs..len {
+            if table_log2 == 0 {
+                slot_meta.push(Some(KernelSlotMeta::Reserved));
+            } else {
+                slot_meta.push(None);
+            }
+        }
+
+        let base = Arc::clone(&libs[entry_lib]);
+        let table = Arc::new(KernelFnTable {
+            slots: slots_vec.into_boxed_slice(),
+            n_own: total_funcs,
+            base,
+            linked_gots,
+            state: Mutex::new(KernelFnTableState {
+                installed_records,
+                slot_meta,
+            }),
+        });
+        (table, fbases)
     }
 
     #[inline]
@@ -192,6 +343,19 @@ impl KernelFnTable {
     #[inline]
     pub fn base_module(&self) -> &Arc<CompiledKernelModule> {
         &self.base
+    }
+
+    /// Look up the pinned GOT pointer bound to `module` in this domain's linked library table
+    /// (`null` for non-PIC modules).
+    #[inline]
+    pub(crate) fn got_for_module(&self, module: &CompiledKernelModule) -> *const c_void {
+        let target = module as *const CompiledKernelModule;
+        for entry in &self.linked_gots {
+            if Arc::as_ptr(&entry.module) == target {
+                return entry.words.as_ptr() as *const c_void;
+            }
+        }
+        core::ptr::null()
     }
 
     /// Install `module.own_records[func_idx]` into the first free padding slot `>= n_own`,
@@ -319,7 +483,8 @@ impl KernelFnTable {
     }
 
     /// Resolve a live dispatch slot to its owning `(CompiledKernelModule, func_idx)` (for
-    /// `cont.new(funcref)` over both base functions and installed §22 units).
+    /// `cont.new(funcref)` and PIC `thread.spawn` over base functions, linked libraries, and
+    /// installed §22 units).
     pub fn resolve_slot(&self, slot: u32) -> Option<(Arc<CompiledKernelModule>, u32)> {
         let idx = slot as usize;
         if idx >= self.slots.len() {
@@ -327,9 +492,9 @@ impl KernelFnTable {
         }
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match st.slot_meta.get(idx)? {
-            Some(KernelSlotMeta::Occupied { module, func_idx }) => {
-                Some((Arc::clone(module), *func_idx))
-            }
+            Some(KernelSlotMeta::Occupied {
+                module, func_idx, ..
+            }) => Some((Arc::clone(module), *func_idx)),
             _ => None,
         }
     }
@@ -395,6 +560,7 @@ pub(crate) const OFF_MEM_RESERVED: i32 = 32;
 pub(crate) const OFF_FN_TABLE: i32 = 48;
 pub(crate) const OFF_FN_TABLE_MASK: i32 = 56;
 pub(crate) const OFF_PAGES: i32 = 64;
+pub(crate) const OFF_GOT: i32 = 72;
 pub(crate) const OFF_TRAP_CODE: i32 = 80;
 pub(crate) const OFF_CARRIER_TLS: i32 = 88;
 pub(crate) const OFF_STACK_LIMIT: i32 = 96;
@@ -408,15 +574,17 @@ const _: () = {
     assert!(core::mem::offset_of!(KernelVmCtx, fn_table) == OFF_FN_TABLE as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, fn_table_mask) == OFF_FN_TABLE_MASK as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, pages) == OFF_PAGES as usize);
+    assert!(core::mem::offset_of!(KernelVmCtx, got) == OFF_GOT as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, trap_code) == OFF_TRAP_CODE as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, carrier_tls) == OFF_CARRIER_TLS as usize);
     assert!(core::mem::offset_of!(KernelVmCtx, stack_limit) == OFF_STACK_LIMIT as usize);
     assert!(
         core::mem::offset_of!(KernelVmCtx, durable_shadow_base) == OFF_DURABLE_SHADOW_BASE as usize
     );
-    assert!(core::mem::size_of::<KernelFnRecord>() == 16);
+    assert!(core::mem::size_of::<KernelFnRecord>() == 24);
     assert!(core::mem::offset_of!(KernelFnRecord, type_id) == 0);
     assert!(core::mem::offset_of!(KernelFnRecord, code_ptr) == 8);
+    assert!(core::mem::offset_of!(KernelFnRecord, got) == 16);
 };
 
 impl KernelVmCtx {
@@ -1628,6 +1796,38 @@ impl std::fmt::Display for KernelCompileError {
 
 impl std::error::Error for KernelCompileError {}
 
+/// Stage 4 compile-once PIC shared-library metadata attached to [`CompiledKernelModule`] (`#3192`).
+pub struct KernelPicMeta {
+    /// Deterministic GOT layout matching the compiled machine code.
+    pub layout: temen_ir::PicLayout,
+    /// Per-`layout.call_syms[i]` `CallConv::Tail` fallback thunks invoking `krt_cap_call` when a
+    /// `CallSym` binds to a retained capability import rather than another library's function.
+    pub call_sym_cap_thunks: Vec<*const u8>,
+    /// LinkUnit function exports (`name -> local func_idx`).
+    pub unit_exports: Vec<(String, u32)>,
+    /// LinkUnit data exports (`name`, `offset`, `tls`).
+    pub data_exports: Vec<temen_ir::DataExport>,
+    /// Un-relocated initial data segments (copied & relocated per domain).
+    pub raw_data: Vec<temen_ir::Data>,
+    /// Un-relocated initial thread-local template segments.
+    pub raw_tls: Vec<temen_ir::Data>,
+    /// Data-pointer relocations applied per domain.
+    pub data_ptrs: Vec<temen_ir::DataPtr>,
+    /// Named data-funcref relocations applied per domain.
+    pub data_funcrefs: Vec<temen_ir::DataFuncref>,
+    /// Pre-baked unit-local funcref slots shifted by `fbase` per domain.
+    pub data_funcref_slots: Vec<u64>,
+    /// Byte span of `raw_data` (`temen_ir::unit_data_span`).
+    pub data_span: u64,
+    /// Byte span of `raw_tls` (`temen_ir::tls_span`).
+    pub tls_span: u64,
+}
+
+// SAFETY: `call_sym_cap_thunks` point into immutable finalized JIT memory owned by the enclosing
+// `CompiledKernelModule::_jit`.
+unsafe impl Send for KernelPicMeta {}
+unsafe impl Sync for KernelPicMeta {}
+
 /// Immutable finalized Cranelift native code artifact for `Engine::Cranelift`.
 pub struct CompiledKernelModule {
     _jit: crate::code_ranges::NewModule,
@@ -1672,6 +1872,8 @@ pub struct CompiledKernelModule {
     pub replayed_from_disk: bool,
     /// Total emitted machine-code bytes (guest functions + trampolines) owned by this module.
     pub code_bytes: usize,
+    /// Stage 4 PIC shared-library metadata (`Some` iff compiled via [`compile_kernel_library`]).
+    pub pic_meta: Option<Box<KernelPicMeta>>,
 }
 
 // SAFETY: `JITModule`'s finalized code pages are immutable and executable from any OS thread;
@@ -1928,18 +2130,20 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return KernelRunOutcome::Trapped(Trap::IndirectCallType);
         }
-        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len) = match fn_table {
+        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, initial_got) = match fn_table {
             Some(ft) => (
                 ft.base_ptr(),
                 ft.mask(),
                 ft.base_module().trampolines.as_ptr(),
                 ft.base_module().trampolines.len(),
+                ft.got_for_module(self),
             ),
             None => (
                 self.default_slots.as_ptr(),
                 self.fn_table_mask,
                 self.trampolines.as_ptr(),
                 self.trampolines.len(),
+                core::ptr::null(),
             ),
         };
         let holder = KernelBridgeHolder { bridge };
@@ -1955,7 +2159,7 @@ impl CompiledKernelModule {
             fn_table: tbl_ptr,
             fn_table_mask: tbl_mask,
             pages: memory.access_table_ptr(),
-            got: core::ptr::null(),
+            got: initial_got,
             trap_code: AtomicI64::new(0),
             carrier_tls: carrier_tls as *mut i64,
             stack_limit: current_stack_limit(),
@@ -2076,18 +2280,20 @@ impl CompiledKernelModule {
         if tramp.is_null() {
             return Err(Trap::IndirectCallType);
         }
-        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len) = match fn_table {
+        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, initial_got) = match fn_table {
             Some(ft) => (
                 ft.base_ptr(),
                 ft.mask(),
                 ft.base_module().trampolines.as_ptr(),
                 ft.base_module().trampolines.len(),
+                ft.got_for_module(self),
             ),
             None => (
                 self.default_slots.as_ptr(),
                 self.fn_table_mask,
                 self.trampolines.as_ptr(),
                 self.trampolines.len(),
+                core::ptr::null(),
             ),
         };
         let holder = KernelBridgeHolder { bridge };
@@ -2103,7 +2309,7 @@ impl CompiledKernelModule {
             fn_table: tbl_ptr,
             fn_table_mask: tbl_mask,
             pages: memory.access_table_ptr(),
-            got: core::ptr::null(),
+            got: initial_got,
             trap_code: AtomicI64::new(0),
             carrier_tls: carrier_tls as *mut i64,
             stack_limit: current_stack_limit(),
@@ -2603,18 +2809,20 @@ impl KernelFiber {
         {
             return Err(Trap::IndirectCallType);
         }
-        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len) = match fn_table.as_deref() {
+        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, initial_got) = match fn_table.as_deref() {
             Some(ft) => (
                 ft.base_ptr(),
                 ft.mask(),
                 ft.base_module().trampolines.as_ptr(),
                 ft.base_module().trampolines.len(),
+                ft.got_for_module(&module),
             ),
             None => (
                 module.default_slots.as_ptr(),
                 module.fn_table_mask,
                 module.trampolines.as_ptr(),
                 module.trampolines.len(),
+                core::ptr::null(),
             ),
         };
         let raw = alloc_fiber_inner();
@@ -2634,7 +2842,7 @@ impl KernelFiber {
                 fn_table: tbl_ptr,
                 fn_table_mask: tbl_mask,
                 pages: memory.access_table_ptr(),
-                got: core::ptr::null(),
+                got: initial_got,
                 trap_code: AtomicI64::new(0),
                 carrier_tls: core::ptr::null_mut(),
                 stack_limit: 0,
@@ -2718,18 +2926,20 @@ impl KernelFiber {
         if tramp.is_null() {
             return Err(Trap::IndirectCallType);
         }
-        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len) = match fn_table.as_deref() {
+        let (tbl_ptr, tbl_mask, tramp_ptr, tramp_len, initial_got) = match fn_table.as_deref() {
             Some(ft) => (
                 ft.base_ptr(),
                 ft.mask(),
                 ft.base_module().trampolines.as_ptr(),
                 ft.base_module().trampolines.len(),
+                ft.got_for_module(&module),
             ),
             None => (
                 module.default_slots.as_ptr(),
                 module.fn_table_mask,
                 module.trampolines.as_ptr(),
                 module.trampolines.len(),
+                core::ptr::null(),
             ),
         };
         let raw = alloc_fiber_inner();
@@ -2752,7 +2962,7 @@ impl KernelFiber {
                 fn_table: tbl_ptr,
                 fn_table_mask: tbl_mask,
                 pages: memory.access_table_ptr(),
-                got: core::ptr::null(),
+                got: initial_got,
                 trap_code: AtomicI64::new(0),
                 carrier_tls: core::ptr::null_mut(),
                 stack_limit: 0,
@@ -3096,6 +3306,8 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
         bridge_of(ctx).on_upcall_finished();
         return;
     }
+    let saved_got = (*vmctx).got;
+    (*vmctx).got = entry.got;
     ctx.upcall_depth.fetch_add(1, Ordering::Relaxed);
     // Cross from Rust `extern "C"` into the guest function's `CallConv::Tail` ABI via the
     // Cranelift-compiled entry trampoline (`ktramp_{idx}`): calling `entry.code_ptr` directly as
@@ -3112,7 +3324,8 @@ unsafe fn invoke_upcall(vmctx: *mut KernelVmCtx, func_idx: u32, arg: i64, alt_da
         ctx.fn_table as *const c_void,
         vmctx as *mut i64,
     );
-    // Normal return (did not longjmp): pop upcall depth and notify personality to restore mask.
+    // Normal return (did not longjmp): restore GOT, pop upcall depth, notify personality.
+    (*vmctx).got = saved_got;
     (*vmctx).upcall_depth.fetch_sub(1, Ordering::Relaxed);
     bridge_of(&*vmctx).on_upcall_finished();
 }
@@ -3308,12 +3521,14 @@ unsafe extern "C" fn krt_cap_call(
                     bridge: &'a dyn KernelBridge,
                     vmctx: *mut KernelVmCtx,
                     saved_setjmp: *mut c_void,
+                    saved_got: *const c_void,
                     invoke_barrier: bool,
                 }
                 impl Drop for InvokeUnitGuard<'_> {
                     fn drop(&mut self) {
                         unsafe {
                             (*self.vmctx).setjmp_table = self.saved_setjmp;
+                            (*self.vmctx).got = self.saved_got;
                         }
                         if self.invoke_barrier {
                             self.bridge.leave_invoke_barrier();
@@ -3326,11 +3541,14 @@ unsafe extern "C" fn krt_cap_call(
                 }
                 let mut unit_setjmp = KernelSetJmpTable::new();
                 let saved_setjmp = (*vmctx).setjmp_table;
+                let saved_got = (*vmctx).got;
                 (*vmctx).setjmp_table = (&mut unit_setjmp as *mut KernelSetJmpTable) as *mut c_void;
+                (*vmctx).got = core::ptr::null();
                 let _guard = InvokeUnitGuard {
                     bridge,
                     vmctx,
                     saved_setjmp,
+                    saved_got,
                     invoke_barrier,
                 };
                 let unit_args = &args[args_offset..];
@@ -3497,6 +3715,7 @@ mod ksetjmp {
         token: u64,
         fp: usize,
         upcall_depth: u32,
+        got: *const c_void,
         env: Box<JmpBufCell>,
     }
 
@@ -3518,12 +3737,19 @@ mod ksetjmp {
             self.live = 0;
         }
 
-        fn push(&mut self, token: u64, fp: usize, upcall_depth: u32) -> *mut c_void {
+        fn push(
+            &mut self,
+            token: u64,
+            fp: usize,
+            upcall_depth: u32,
+            got: *const c_void,
+        ) -> *mut c_void {
             if self.live == self.slots.len() {
                 self.slots.push(Checkpoint {
                     token,
                     fp,
                     upcall_depth,
+                    got,
                     env: JmpBufCell::boxed(),
                 });
             } else {
@@ -3531,6 +3757,7 @@ mod ksetjmp {
                 c.token = token;
                 c.fp = fp;
                 c.upcall_depth = upcall_depth;
+                c.got = got;
             }
             self.live += 1;
             self.slots[self.live - 1].env.as_ptr()
@@ -3618,7 +3845,12 @@ mod ksetjmp {
         }
         let tbl = &mut *(ctx.setjmp_table as *mut KernelSetJmpTable);
         tbl.leave((fp as usize).saturating_sub(1));
-        tbl.push(token, fp as usize, ctx.upcall_depth.load(Ordering::Relaxed))
+        tbl.push(
+            token,
+            fp as usize,
+            ctx.upcall_depth.load(Ordering::Relaxed),
+            ctx.got,
+        )
     }
 
     pub(super) unsafe extern "C" fn krt_setjmp_leave(vmctx: *mut KernelVmCtx, fp: u64) {
@@ -3654,8 +3886,10 @@ mod ksetjmp {
             return;
         }
         let target_upcall_depth = tbl.slots[idx].upcall_depth;
+        let target_got = tbl.slots[idx].got;
         let env = tbl.slots[idx].env.as_ptr();
         tbl.leave(target_fp.saturating_sub(1));
+        (*vmctx).got = target_got;
         let cur_upcall_depth = ctx.upcall_depth.load(Ordering::Relaxed);
         if cur_upcall_depth > target_upcall_depth {
             ctx.upcall_depth
@@ -3799,11 +4033,41 @@ pub fn compile_kernel_module_cached(
     fork_entry: Option<u32>,
     code_dir: Option<&crate::CodeDir>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    let (compiled, replayed) =
-        compile_kernel_unit_inner(m, bound_mode, 0, None, demand_paged, fork_entry, code_dir)?;
+    let (compiled, replayed) = compile_kernel_unit_inner(
+        m,
+        bound_mode,
+        0,
+        None,
+        demand_paged,
+        fork_entry,
+        code_dir,
+        None,
+    )?;
     if !replayed {
         crate::record_module_compile();
     }
+    Ok(compiled)
+}
+
+/// Compile a verified object-dialect [`temen_ir::LinkUnit`] **once** into a position-independent
+/// [`CompiledKernelModule`] (`BoundMode::DynamicVmCtx` + `KernelVmCtx.got` PIC lowering, `#3192`).
+///
+/// The returned artifact carries zero per-domain state and can be linked into arbitrarily many
+/// domains via [`KernelFnTable::new_linked`] with zero recompilation.
+pub fn compile_kernel_library(
+    unit: &temen_ir::LinkUnit,
+) -> Result<CompiledKernelModule, KernelCompileError> {
+    let (compiled, _) = compile_kernel_unit_inner(
+        &unit.module,
+        BoundMode::DynamicVmCtx,
+        0,
+        None,
+        false,
+        None,
+        None,
+        Some(unit),
+    )?;
+    crate::record_module_compile();
     Ok(compiled)
 }
 
@@ -3818,8 +4082,16 @@ pub fn compile_kernel_unit(
     unit_id: u32,
     ref_func_slots: Option<&[u32]>,
 ) -> Result<CompiledKernelModule, KernelCompileError> {
-    let (compiled, _) =
-        compile_kernel_unit_inner(m, bound_mode, unit_id, ref_func_slots, false, None, None)?;
+    let (compiled, _) = compile_kernel_unit_inner(
+        m,
+        bound_mode,
+        unit_id,
+        ref_func_slots,
+        false,
+        None,
+        None,
+        None,
+    )?;
     Ok(compiled)
 }
 
@@ -3861,6 +4133,43 @@ fn kernel_thunk_sig(name: &str, c_cc: CallConv) -> Option<Signature> {
     Some(sig)
 }
 
+struct PicLowerInfo {
+    layout: temen_ir::PicLayout,
+    data_sym_idx: std::collections::HashMap<(String, bool), usize>,
+    ref_sym_idx: std::collections::HashMap<String, usize>,
+    call_sym_idx: std::collections::HashMap<u32, usize>,
+}
+
+impl PicLowerInfo {
+    fn from_layout(layout: temen_ir::PicLayout) -> Self {
+        let data_sym_idx = layout
+            .data_syms
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i))
+            .collect();
+        let ref_sym_idx = layout
+            .ref_syms
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i))
+            .collect();
+        let call_sym_idx = layout
+            .call_syms
+            .iter()
+            .enumerate()
+            .map(|(i, &imp)| (imp, i))
+            .collect();
+        Self {
+            layout,
+            data_sym_idx,
+            ref_sym_idx,
+            call_sym_idx,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_kernel_unit_inner(
     m: &IrModule,
     bound_mode: BoundMode,
@@ -3869,6 +4178,7 @@ fn compile_kernel_unit_inner(
     demand_paged: bool,
     fork_entry: Option<u32>,
     code_dir: Option<&crate::CodeDir>,
+    pic_unit: Option<&temen_ir::LinkUnit>,
 ) -> Result<(CompiledKernelModule, bool), KernelCompileError> {
     let mut flag_builder = settings::builder();
     flag_builder
@@ -3977,6 +4287,22 @@ fn compile_kernel_unit_inner(
         func_arities.push((f.params.len() as u16, f.results.len() as u8));
     }
 
+    let pic_info: Option<PicLowerInfo> =
+        pic_unit.map(|_| PicLowerInfo::from_layout(temen_ir::PicLayout::from_module(m)));
+    let mut pic_cap_thunk_ids: Vec<FuncId> = Vec::new();
+    if let Some(ref pi) = pic_info {
+        for (ci, &imp_idx) in pi.layout.call_syms.iter().enumerate() {
+            let ft = m
+                .import_op_sig(imp_idx, 0)
+                .ok_or(KernelCompileError::InvalidTypeRef(imp_idx))?;
+            let sig = kernel_sig(&ft.params, &ft.results)?;
+            let id = jit
+                .declare_function(&format!("kpic_cap_{ci}"), Linkage::Local, &sig)
+                .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
+            pic_cap_thunk_ids.push(id);
+        }
+    }
+
     let baked_reserved: u64 = m
         .memory
         .as_ref()
@@ -3999,6 +4325,28 @@ fn compile_kernel_unit_inner(
     let contracts = kernel_callee_contracts(&jit);
     let callee = |id: u32| contracts.get(id as usize).copied().flatten();
     let type_contracts = kernel_type_contracts(m, &type_ids)?;
+    let pic_call_sigs: Vec<u32> = if let Some(ref pi) = pic_info {
+        if crate::validate::gathers_facts() {
+            let mut sigs = Vec::with_capacity(pi.layout.call_syms.len());
+            for &imp_idx in &pi.layout.call_syms {
+                let ft = m
+                    .import_op_sig(imp_idx, 0)
+                    .ok_or(KernelCompileError::InvalidTypeRef(imp_idx))?;
+                let hash = TypeId::of_func_type(ft).0;
+                let idx = type_contracts
+                    .hashes
+                    .iter()
+                    .position(|&h| h == hash)
+                    .ok_or(KernelCompileError::InvalidTypeRef(imp_idx))?;
+                sigs.push(idx as u32);
+            }
+            sigs
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let window = m.memory.as_ref().map(|_| crate::validate::WindowLayout {
         mask: baked_reserved.saturating_sub(1),
         guard_offset: baked_reserved.max(mem::page_size() as u64),
@@ -4013,6 +4361,11 @@ fn compile_kernel_unit_inner(
         types: &type_contracts.contracts,
         own: &type_contracts.own,
         type_hashes: &type_contracts.hashes,
+        got: pic_info.as_ref().map(|pi| crate::validate::GotLayout {
+            total_bytes: pi.layout.total_bytes(),
+            call_start: pi.layout.call_syms_byte_start(),
+            call_sigs: &pic_call_sigs,
+        }),
     };
     let map_jit_err = |e: crate::JitError| match e {
         crate::JitError::Rejected(msg) => KernelCompileError::Rejected(msg),
@@ -4164,6 +4517,7 @@ fn compile_kernel_unit_inner(
                 demand_pages,
                 unit_id,
                 ref_func_slots,
+                pic_info.as_ref(),
                 srcloc_map.as_ref(),
                 var_labels,
                 &mut ctx.func,
@@ -4333,6 +4687,40 @@ fn compile_kernel_unit_inner(
         tramp_ids.push(Some(tid));
     }
 
+    // Stage 4 (`#3192`): compile per-`call_sym` capability fallback thunks (`kpic_cap_{ci}`),
+    // validated through the exact same `Entry::Guest(&guest)` fail-closed validator gate.
+    if let Some(ref pi) = pic_info {
+        for (ci, &imp_idx) in pi.layout.call_syms.iter().enumerate() {
+            let ft = m
+                .import_op_sig(imp_idx, 0)
+                .ok_or(KernelCompileError::InvalidTypeRef(imp_idx))?;
+            let thunk_id = pic_cap_thunk_ids[ci];
+            let mut ctx = jit.make_context();
+            ctx.func.signature = kernel_sig(&ft.params, &ft.results)?;
+            let cap_call_ref = jit.declare_func_in_func(host.cap_call, &mut ctx.func);
+            lower_pic_cap_thunk(
+                &ft.params,
+                &ft.results,
+                pi.layout.import_slot_off(imp_idx),
+                cap_call_ref,
+                &mut ctx.func,
+                &mut fb_ctx,
+            )?;
+            let sret_n = uses_sret(&ft.results).then_some(ft.results.len() as u32);
+            let checked = crate::validate::compile_verified(
+                jit.isa(),
+                &mut ctx,
+                thunk_id,
+                crate::validate::Entry::Guest(&guest),
+                &callee,
+                sret_n,
+            )
+            .map_err(map_jit_err)?;
+            code_bytes = code_bytes.saturating_add(checked.bytes().len());
+            crate::validate::define_checked(&mut jit, thunk_id, &checked).map_err(map_jit_err)?;
+        }
+    }
+
     jit.finalize_definitions()
         .map_err(|e| KernelCompileError::Backend(e.to_string()))?;
 
@@ -4409,6 +4797,7 @@ fn compile_kernel_unit_inner(
         .map(|idx| KernelFnRecord {
             type_id: type_ids[idx].0,
             code_ptr: jit.get_finalized_function(func_ids[idx]),
+            got: core::ptr::null(),
         })
         .collect();
     let pad_ptr = &KERNEL_PADDING_RECORD as *const KernelFnRecord as *mut KernelFnRecord;
@@ -4423,6 +4812,10 @@ fn compile_kernel_unit_inner(
     let trampolines: Vec<*const u8> = tramp_ids
         .iter()
         .map(|id| id.map_or(core::ptr::null(), |tid| jit.get_finalized_function(tid)))
+        .collect();
+    let call_sym_cap_thunks: Vec<*const u8> = pic_cap_thunk_ids
+        .iter()
+        .map(|&id| jit.get_finalized_function(id))
         .collect();
     let initial_data = m
         .data
@@ -4442,6 +4835,22 @@ fn compile_kernel_unit_inner(
         .is_some_and(|f| temen_ir::child_entry_ok(&f.params, &f.results));
 
     let durable_instrumented = temen_ir::module_is_durable(m);
+    let pic_meta = match (pic_unit, pic_info) {
+        (Some(u), Some(pi)) => Some(Box::new(KernelPicMeta {
+            layout: pi.layout,
+            call_sym_cap_thunks,
+            unit_exports: u.exports.clone(),
+            data_exports: u.data_exports.clone(),
+            raw_data: m.data.clone(),
+            raw_tls: m.tls.clone(),
+            data_ptrs: m.data_ptrs.clone(),
+            data_funcrefs: m.data_funcrefs.clone(),
+            data_funcref_slots: m.data_funcref_slots.clone(),
+            data_span: temen_ir::unit_data_span(m),
+            tls_span: temen_ir::tls_span(m),
+        })),
+        _ => None,
+    };
 
     Ok((
         CompiledKernelModule {
@@ -4469,9 +4878,11 @@ fn compile_kernel_unit_inner(
             child_entry_ok,
             demand_paged,
             fork_entry,
-            source_module: (unit_id == 0 && !demand_paged).then(|| Arc::new(m.clone())),
+            source_module: (unit_id == 0 && !demand_paged && pic_unit.is_none())
+                .then(|| Arc::new(m.clone())),
             replayed_from_disk: replayed,
             code_bytes,
+            pic_meta,
         },
         replayed,
     ))
@@ -4498,7 +4909,7 @@ fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Co
             let mut c = crate::validate::contract(&decl.signature);
             if let (Some(c), Some(name)) = (c.as_mut(), decl.name.as_deref()) {
                 c.args = match name {
-                    n if n.starts_with("kf_") => &[ArgTag::Vmctx],
+                    n if n.starts_with("kf_") || n.starts_with("kpic_cap_") => &[ArgTag::Vmctx],
                     "krt_on_poll" | "krt_fuel_refill" | "krt_futex_wait" | "krt_futex_notify"
                     | "krt_thread_spawn" | "krt_fiber_new" | "krt_fiber_suspend"
                     | "krt_mem_copy" | "krt_mem_fill" | "krt_page_miss" => &[ArgTag::Vmctx],
@@ -4665,6 +5076,10 @@ struct LowerCtx<'a> {
     /// read once at entry and laundered across each `setjmp` so every use stays validator-provable.
     #[cfg_attr(not(setjmp_rt), allow(dead_code))]
     fp_var: Option<Variable>,
+    /// Stage 4 (`#3192`): PIC GOT layout/index maps when compiling a shared library.
+    pic: Option<&'a PicLowerInfo>,
+    /// Stage 4 (`#3192`): entry-hoisted `vmctx.got` (`Fact::Got`) when `pic.is_some()`.
+    got_var: Option<Variable>,
     trap_blk: ClifBlock,
     unwind_blk: ClifBlock,
 }
@@ -4726,6 +5141,7 @@ fn lower_func(
     demand_pages: u64,
     unit_id: u32,
     ref_func_slots: Option<&[u32]>,
+    pic: Option<&PicLowerInfo>,
     srclocs: Option<&SrcLocsMap>,
     var_labels: Option<&VarLabelsMap>,
     clif_func: &mut cranelift_codegen::ir::Function,
@@ -4767,6 +5183,7 @@ fn lower_func(
     let poll_ptr_var = b.declare_var(I64);
     let demand_page_var = (demand_pages > 0).then(|| b.declare_var(I64));
     let fp_var = uses_setjmp.then(|| b.declare_var(I64));
+    let got_var = pic.is_some().then(|| b.declare_var(I64));
 
     // Pre-create one CLIF block per IR block, plus dedicated trap/unwind blocks.
     let entry_setup = b.create_block();
@@ -4826,6 +5243,10 @@ fn lower_func(
         .ins()
         .load(I64, MemFlags::trusted(), vmctx_val, OFF_MEM_BASE);
     b.def_var(mem_base_var, mem_base);
+    if let Some(gv) = got_var {
+        let got_ptr = b.ins().load(I64, MemFlags::trusted(), vmctx_val, OFF_GOT);
+        b.def_var(gv, got_ptr);
+    }
     if let Some(fv) = fp_var {
         let fp = b.ins().get_frame_pointer(I64);
         b.def_var(fv, fp);
@@ -4889,6 +5310,8 @@ fn lower_func(
         demand_page,
         setjmp_leave: has_setjmp,
         fp_var,
+        pic,
+        got_var,
         trap_blk,
         unwind_blk,
     };
@@ -5107,6 +5530,9 @@ fn emit_setjmp(
         }
         if let Some((_, _, pv)) = lctx.demand_page {
             ctx_vars.push(pv);
+        }
+        if let Some(gv) = lctx.got_var {
+            ctx_vars.push(gv);
         }
         let mut lim_keys: Vec<u64> = lctx.dyn_limits.keys().copied().collect();
         lim_keys.sort_unstable();
@@ -5536,11 +5962,105 @@ fn lower_inst(
         Inst::ConstF32(bits) => vec![b.ins().f32const(f32::from_bits(*bits))],
         Inst::ConstF64(bits) => vec![b.ins().f64const(f64::from_bits(*bits))],
         Inst::RefFunc { func } => {
-            let slot = lctx
-                .ref_func_slots
-                .and_then(|slots| slots.get(*func as usize).copied())
-                .unwrap_or(*func);
-            vec![b.ins().iconst(I32, i64::from(slot))]
+            if let Some(gv) = lctx.got_var {
+                let got = b.use_var(gv);
+                let base = b.ins().load(
+                    I64,
+                    MemFlags::trusted().with_readonly(),
+                    got,
+                    temen_ir::PicLayout::OFF_REF_FUNC_BASE,
+                );
+                let base32 = b.ins().ireduce(I32, base);
+                let slot = if *func == 0 {
+                    base32
+                } else {
+                    b.ins().iadd_imm(base32, i64::from(*func))
+                };
+                vec![slot]
+            } else {
+                let slot = lctx
+                    .ref_func_slots
+                    .and_then(|slots| slots.get(*func as usize).copied())
+                    .unwrap_or(*func);
+                vec![b.ins().iconst(I32, i64::from(slot))]
+            }
+        }
+        Inst::DataSelf { offset, tls } => {
+            let Some(gv) = lctx.got_var else {
+                return Err(KernelCompileError::Unsupported("data.self"));
+            };
+            let got = b.use_var(gv);
+            let field_off = if *tls {
+                temen_ir::PicLayout::OFF_TLS_BASE
+            } else {
+                temen_ir::PicLayout::OFF_DATA_BASE
+            };
+            let base = b
+                .ins()
+                .load(I64, MemFlags::trusted().with_readonly(), got, field_off);
+            let addr = if *offset == 0 {
+                base
+            } else {
+                let off_v = b.ins().iconst(I64, *offset as i64);
+                b.ins().iadd(base, off_v)
+            };
+            vec![addr]
+        }
+        Inst::DataSym(d) => {
+            let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) else {
+                return Err(KernelCompileError::Unsupported("data.sym"));
+            };
+            let name = core::str::from_utf8(&d.name)
+                .unwrap_or_default()
+                .to_string();
+            let &idx = pi
+                .data_sym_idx
+                .get(&(name, d.tls))
+                .ok_or(KernelCompileError::Unsupported("data.sym"))?;
+            let got = b.use_var(gv);
+            let base = b.ins().load(
+                I64,
+                MemFlags::trusted().with_readonly(),
+                got,
+                pi.layout.data_sym_off(idx),
+            );
+            let addr = if d.addend == 0 {
+                base
+            } else {
+                let add_v = b.ins().iconst(I64, d.addend);
+                b.ins().iadd(base, add_v)
+            };
+            vec![addr]
+        }
+        Inst::DataTop => {
+            let Some(gv) = lctx.got_var else {
+                return Err(KernelCompileError::Unsupported("data.top"));
+            };
+            let got = b.use_var(gv);
+            vec![b.ins().load(
+                I64,
+                MemFlags::trusted().with_readonly(),
+                got,
+                temen_ir::PicLayout::OFF_DATA_TOP,
+            )]
+        }
+        Inst::RefSym { name } => {
+            let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) else {
+                return Err(KernelCompileError::Unsupported("ref.sym"));
+            };
+            let key = core::str::from_utf8(name).unwrap_or_default();
+            let &idx = pi
+                .ref_sym_idx
+                .get(key)
+                .ok_or(KernelCompileError::Unsupported("ref.sym"))?;
+            let got = b.use_var(gv);
+            let slot64 = b.ins().load(
+                I64,
+                MemFlags::trusted().with_readonly(),
+                got,
+                pi.layout.ref_sym_off(idx),
+            );
+            vec![b.ins().ireduce(I32, slot64)]
         }
 
         Inst::IntBin { ty, op, a, b: rhs } => {
@@ -5876,8 +6396,29 @@ fn lower_inst(
         // ---- Threads & fibers ----
         Inst::ThreadSpawn { func, arg0, arg1 } => {
             let vm = b.use_var(lctx.vmctx);
-            let target = (u64::from(lctx.unit_id) << 32) | u64::from(*func);
-            let target_v = b.ins().iconst(I64, target as i64);
+            let target_v = if let Some(gv) = lctx.got_var {
+                let got = b.use_var(gv);
+                let base = b.ins().load(
+                    I64,
+                    MemFlags::trusted().with_readonly(),
+                    got,
+                    temen_ir::PicLayout::OFF_REF_FUNC_BASE,
+                );
+                let slot = if *func == 0 {
+                    base
+                } else {
+                    b.ins().iadd_imm(base, i64::from(*func))
+                };
+                let lo_mask = b.ins().iconst(I64, 0xffff_ffff_u64 as i64);
+                let lo = b.ins().band(slot, lo_mask);
+                let hi = b
+                    .ins()
+                    .iconst(I64, (u64::from(PIC_SLOT_UNIT_ID) << 32) as i64);
+                b.ins().bor(hi, lo)
+            } else {
+                let target = (u64::from(lctx.unit_id) << 32) | u64::from(*func);
+                b.ins().iconst(I64, target as i64)
+            };
             let call = b.ins().call(
                 lctx.thunks.thread_spawn,
                 &[vm, target_v, v(*arg0), v(*arg1)],
@@ -5971,9 +6512,13 @@ fn lower_inst(
         }
         Inst::CallIndirect(c) => {
             let ft = func_sig(lctx.m, c.ty)?;
-            let (code_ptr, sig_ref) = emit_indirect_resolve(b, lctx, v(c.idx), ft)?;
+            let (code_ptr, rec_got, sig_ref) = emit_indirect_resolve(b, lctx, v(c.idx), ft)?;
             let sret = uses_sret(&ft.results);
             let vm = b.use_var(lctx.vmctx);
+            let saved_got = match lctx.got_var {
+                Some(gv) => b.use_var(gv),
+                None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
+            };
             let mut call_args = Vec::with_capacity(1 + usize::from(sret) + c.args.len());
             call_args.push(vm);
             let sret_slot = if sret {
@@ -5990,7 +6535,9 @@ fn lower_inst(
             for &a in c.args.iter() {
                 call_args.push(v(a));
             }
+            b.ins().store(MemFlags::trusted(), rec_got, vm, OFF_GOT);
             let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
+            b.ins().store(MemFlags::trusted(), saved_got, vm, OFF_GOT);
             let results: Vec<Value> = if let Some(slot) = sret_slot {
                 ft.results
                     .iter()
@@ -6030,34 +6577,113 @@ fn lower_inst(
                 .ok_or(KernelCompileError::InvalidTypeRef(c.import))?;
             let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
             let zero = b.ins().iconst(I32, 0);
-            emit_cap_call(
-                b,
-                lctx,
-                zero,
-                CAP_IMPORT_TYPE_ID,
-                c.import | (c.op << 16),
-                &args,
-                &ft.params,
-                &ft.results,
-            )?
+            if let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) {
+                let got = b.use_var(gv);
+                let slot64 = b.ins().load(
+                    I64,
+                    MemFlags::trusted().with_readonly(),
+                    got,
+                    pi.layout.import_slot_off(c.import),
+                );
+                let slot32 = b.ins().ireduce(I32, slot64);
+                let op_v = if c.op == 0 {
+                    slot32
+                } else {
+                    let hi = b.ins().iconst(I32, i64::from(c.op << 16));
+                    b.ins().bor(slot32, hi)
+                };
+                emit_cap_call_val(
+                    b,
+                    lctx,
+                    zero,
+                    CAP_IMPORT_TYPE_ID,
+                    op_v,
+                    &args,
+                    &ft.params,
+                    &ft.results,
+                )?
+            } else {
+                emit_cap_call(
+                    b,
+                    lctx,
+                    zero,
+                    CAP_IMPORT_TYPE_ID,
+                    c.import | (c.op << 16),
+                    &args,
+                    &ft.params,
+                    &ft.results,
+                )?
+            }
         }
         Inst::CallSym(c) => {
             let ft = lctx
                 .m
                 .import_op_sig(c.import, 0)
                 .ok_or(KernelCompileError::InvalidTypeRef(c.import))?;
-            let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
-            let zero = b.ins().iconst(I32, 0);
-            emit_cap_call(
-                b,
-                lctx,
-                zero,
-                CAP_IMPORT_TYPE_ID,
-                c.import,
-                &args,
-                &ft.params,
-                &ft.results,
-            )?
+            if let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) {
+                let &ci = pi
+                    .call_sym_idx
+                    .get(&c.import)
+                    .ok_or(KernelCompileError::InvalidTypeRef(c.import))?;
+                let off = pi.layout.call_sym_off(ci);
+                let my_got = b.use_var(gv);
+                let code_ptr = b
+                    .ins()
+                    .load(I64, MemFlags::trusted().with_readonly(), my_got, off);
+                let callee_got =
+                    b.ins()
+                        .load(I64, MemFlags::trusted().with_readonly(), my_got, off + 8);
+                let sig = kernel_sig(&ft.params, &ft.results)?;
+                let sig_ref = b.import_signature(sig);
+                let sret = uses_sret(&ft.results);
+                let vm = b.use_var(lctx.vmctx);
+                let mut call_args = Vec::with_capacity(1 + usize::from(sret) + c.args.len());
+                call_args.push(vm);
+                let sret_slot = if sret {
+                    let slot = b.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        (ft.results.len() * 8) as u32,
+                        3,
+                    ));
+                    call_args.push(b.ins().stack_addr(I64, slot, 0));
+                    Some(slot)
+                } else {
+                    None
+                };
+                for &a in c.args.iter() {
+                    call_args.push(v(a));
+                }
+                b.ins().store(MemFlags::trusted(), callee_got, vm, OFF_GOT);
+                let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
+                b.ins().store(MemFlags::trusted(), my_got, vm, OFF_GOT);
+                let results: Vec<Value> = if let Some(slot) = sret_slot {
+                    ft.results
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &rt)| {
+                            let raw = b.ins().stack_load(I64, slot, (i * 8) as i32);
+                            decode_slot_val(b, rt, raw)
+                        })
+                        .collect()
+                } else {
+                    b.inst_results(call).to_vec()
+                };
+                emit_check_trap(b, lctx);
+                results
+            } else {
+                let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
+                let zero = b.ins().iconst(I32, 0);
+                emit_cap_call(
+                    b,
+                    lctx,
+                    zero,
+                    CAP_IMPORT_TYPE_ID,
+                    c.import,
+                    &args,
+                    &ft.params,
+                    &ft.results,
+                )?
+            }
         }
         Inst::CallImportDyn(c) => {
             let ft = lctx
@@ -6066,16 +6692,40 @@ fn lower_inst(
                 .and_then(|ops| ops.get(c.op as usize).copied())
                 .ok_or(KernelCompileError::InvalidTypeRef(c.ty))?;
             let args: Vec<Value> = c.args.iter().map(|&a| v(a)).collect();
-            emit_cap_call(
-                b,
-                lctx,
-                v(c.handle),
-                CAP_DYN_TYPE_ID,
-                c.ty | (c.op << 16),
-                &args,
-                &ft.params,
-                &ft.results,
-            )?
+            if let Some(gv) = lctx.got_var {
+                let got = b.use_var(gv);
+                let tbase64 = b.ins().load(
+                    I64,
+                    MemFlags::trusted().with_readonly(),
+                    got,
+                    temen_ir::PicLayout::OFF_TYPE_BASE,
+                );
+                let tbase = b.ins().ireduce(I32, tbase64);
+                let ty_v = b.ins().iadd_imm(tbase, i64::from(c.ty));
+                let hi = b.ins().iconst(I32, i64::from(c.op << 16));
+                let op_v = b.ins().bor(ty_v, hi);
+                emit_cap_call_val(
+                    b,
+                    lctx,
+                    v(c.handle),
+                    CAP_DYN_TYPE_ID,
+                    op_v,
+                    &args,
+                    &ft.params,
+                    &ft.results,
+                )?
+            } else {
+                emit_cap_call(
+                    b,
+                    lctx,
+                    v(c.handle),
+                    CAP_DYN_TYPE_ID,
+                    c.ty | (c.op << 16),
+                    &args,
+                    &ft.params,
+                    &ft.results,
+                )?
+            }
         }
         Inst::ExportHandle { export } => {
             let zero = b.ins().iconst(I32, 0);
@@ -6092,42 +6742,111 @@ fn lower_inst(
         }
         Inst::ImportAttach { import, handle } => {
             let zero = b.ins().iconst(I32, 0);
-            emit_cap_call(
-                b,
-                lctx,
-                zero,
-                CAP_IMPORT_ATTACH_TYPE_ID,
-                *import,
-                &[v(*handle)],
-                &[ValType::I32],
-                &[ValType::I32],
-            )?
+            if let (Some(gv), Some(pi)) = (lctx.got_var, lctx.pic) {
+                let got = b.use_var(gv);
+                let slot64 = b.ins().load(
+                    I64,
+                    MemFlags::trusted().with_readonly(),
+                    got,
+                    pi.layout.import_slot_off(*import),
+                );
+                let slot32 = b.ins().ireduce(I32, slot64);
+                emit_cap_call_val(
+                    b,
+                    lctx,
+                    zero,
+                    CAP_IMPORT_ATTACH_TYPE_ID,
+                    slot32,
+                    &[v(*handle)],
+                    &[ValType::I32],
+                    &[ValType::I32],
+                )?
+            } else {
+                emit_cap_call(
+                    b,
+                    lctx,
+                    zero,
+                    CAP_IMPORT_ATTACH_TYPE_ID,
+                    *import,
+                    &[v(*handle)],
+                    &[ValType::I32],
+                    &[ValType::I32],
+                )?
+            }
         }
         Inst::CapSelfTypeId { ty } => {
             let zero = b.ins().iconst(I32, 0);
-            emit_cap_call(
-                b,
-                lctx,
-                zero,
-                CAP_SELF_TYPE_ID,
-                6 | (*ty << 8),
-                &[],
-                &[],
-                &[ValType::I32],
-            )?
+            if let Some(gv) = lctx.got_var {
+                let got = b.use_var(gv);
+                let tbase64 = b.ins().load(
+                    I64,
+                    MemFlags::trusted().with_readonly(),
+                    got,
+                    temen_ir::PicLayout::OFF_TYPE_BASE,
+                );
+                let tbase = b.ins().ireduce(I32, tbase64);
+                let ty_v = b.ins().iadd_imm(tbase, i64::from(*ty));
+                let sh = b.ins().ishl_imm(ty_v, 8);
+                let op_v = b.ins().bor_imm(sh, 6);
+                emit_cap_call_val(
+                    b,
+                    lctx,
+                    zero,
+                    CAP_SELF_TYPE_ID,
+                    op_v,
+                    &[],
+                    &[],
+                    &[ValType::I32],
+                )?
+            } else {
+                emit_cap_call(
+                    b,
+                    lctx,
+                    zero,
+                    CAP_SELF_TYPE_ID,
+                    6 | (*ty << 8),
+                    &[],
+                    &[],
+                    &[ValType::I32],
+                )?
+            }
         }
         Inst::CapSelfCovers { handle, ty } => {
             let zero = b.ins().iconst(I32, 0);
-            emit_cap_call(
-                b,
-                lctx,
-                zero,
-                CAP_SELF_TYPE_ID,
-                7 | (*ty << 8),
-                &[v(*handle)],
-                &[ValType::I32],
-                &[ValType::I32],
-            )?
+            if let Some(gv) = lctx.got_var {
+                let got = b.use_var(gv);
+                let tbase64 = b.ins().load(
+                    I64,
+                    MemFlags::trusted().with_readonly(),
+                    got,
+                    temen_ir::PicLayout::OFF_TYPE_BASE,
+                );
+                let tbase = b.ins().ireduce(I32, tbase64);
+                let ty_v = b.ins().iadd_imm(tbase, i64::from(*ty));
+                let sh = b.ins().ishl_imm(ty_v, 8);
+                let op_v = b.ins().bor_imm(sh, 7);
+                emit_cap_call_val(
+                    b,
+                    lctx,
+                    zero,
+                    CAP_SELF_TYPE_ID,
+                    op_v,
+                    &[v(*handle)],
+                    &[ValType::I32],
+                    &[ValType::I32],
+                )?
+            } else {
+                emit_cap_call(
+                    b,
+                    lctx,
+                    zero,
+                    CAP_SELF_TYPE_ID,
+                    7 | (*ty << 8),
+                    &[v(*handle)],
+                    &[ValType::I32],
+                    &[ValType::I32],
+                )?
+            }
         }
 
         // ---- `longjmp` (`setjmp` is handled directly in `lower_func` for stack-slot laundering) --
@@ -6623,6 +7342,21 @@ fn emit_cap_call(
     param_tys: &[ValType],
     result_tys: &[ValType],
 ) -> Result<Vec<Value>, KernelCompileError> {
+    let op = b.ins().iconst(I32, i64::from(cap_op));
+    emit_cap_call_val(b, lctx, handle, type_id, op, args, param_tys, result_tys)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cap_call_val(
+    b: &mut FunctionBuilder,
+    lctx: &LowerCtx,
+    handle: Value,
+    type_id: u32,
+    op: Value,
+    args: &[Value],
+    param_tys: &[ValType],
+    result_tys: &[ValType],
+) -> Result<Vec<Value>, KernelCompileError> {
     let nargs = args.len();
     let nresults = result_tys.len();
     let slot = match lctx.cap_buf.get() {
@@ -6644,7 +7378,6 @@ fn emit_cap_call(
     let buf_ptr = b.ins().stack_addr(I64, slot, 0);
     let vm = b.use_var(lctx.vmctx);
     let tid = b.ins().iconst(I32, i64::from(type_id));
-    let op = b.ins().iconst(I32, i64::from(cap_op));
     let counts_imm = (nargs as u64) | ((nresults as u64) << 32);
     let counts = b.ins().iconst(I64, counts_imm as i64);
     b.ins().call(
@@ -6658,6 +7391,107 @@ fn emit_cap_call(
         res.push(narrow_from_i64(b, rt, wide)?);
     }
     Ok(res)
+}
+
+/// Emit a tiny `CallConv::Tail` fallback thunk for a PIC library `CallSym` import bound at domain
+/// link time to a retained host capability (`CAP_IMPORT_TYPE_ID`). Runs under the caller's own
+/// `LibraryGot` (`vmctx.got`) to read the remapped domain import slot and passes the full
+/// fail-closed `Entry::Guest(&guest)` validator check.
+fn lower_pic_cap_thunk(
+    param_tys: &[ValType],
+    result_tys: &[ValType],
+    import_slot_got_off: i32,
+    cap_call_ref: FuncRef,
+    clif_func: &mut cranelift_codegen::ir::Function,
+    fb_ctx: &mut FunctionBuilderContext,
+) -> Result<(), KernelCompileError> {
+    let sret = uses_sret(result_tys);
+    let ret_tys: Vec<Type> = if sret {
+        Vec::new()
+    } else {
+        result_tys
+            .iter()
+            .map(|&t| clif_ty(t))
+            .collect::<Result<_, _>>()?
+    };
+
+    let mut b = FunctionBuilder::new(clif_func, fb_ctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let entry_params: Vec<Value> = b.block_params(entry).to_vec();
+    let vmctx = entry_params[0];
+    let sret_ptr = sret.then(|| entry_params[1]);
+    let arg_start = if sret { 2 } else { 1 };
+    let args = &entry_params[arg_start..];
+
+    // Software stack-overflow check (required before any `call`).
+    {
+        let limit = b
+            .ins()
+            .load(I64, MemFlags::trusted(), vmctx, OFF_STACK_LIMIT);
+        let sp = b.ins().get_stack_pointer(I64);
+        let guard = b.ins().iadd_imm(sp, -(crate::stack_check::RED_ZONE as i64));
+        let ov = b.ins().icmp(IntCC::UnsignedLessThan, guard, limit);
+        let stack_ov = b.create_block();
+        let stack_ok = b.create_block();
+        b.ins().brif(ov, stack_ov, &[], stack_ok, &[]);
+        b.switch_to_block(stack_ov);
+        b.set_cold_block(stack_ov);
+        let tc = b.ins().iconst(I64, Trap::StackOverflow.code());
+        b.ins().store(MemFlags::trusted(), tc, vmctx, OFF_TRAP_CODE);
+        let zeros: Vec<Value> = ret_tys.iter().map(|&t| zero_val(&mut b, t)).collect();
+        b.ins().return_(&zeros);
+        b.switch_to_block(stack_ok);
+        b.seal_block(stack_ov);
+        b.seal_block(stack_ok);
+    }
+
+    let my_got = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_GOT);
+    let slot64 = b.ins().load(
+        I64,
+        MemFlags::trusted().with_readonly(),
+        my_got,
+        import_slot_got_off,
+    );
+    let op = b.ins().ireduce(I32, slot64);
+
+    let slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        (MAX_CAP_ARGS * 8) as u32,
+        3,
+    ));
+    for (i, (&pt, &arg)) in param_tys.iter().zip(args.iter()).enumerate() {
+        let wide = widen_to_i64(&mut b, pt, arg);
+        b.ins().stack_store(wide, slot, (i * 8) as i32);
+    }
+    let buf_ptr = b.ins().stack_addr(I64, slot, 0);
+    let zero = b.ins().iconst(I32, 0);
+    let tid = b.ins().iconst(I32, i64::from(CAP_IMPORT_TYPE_ID));
+    let counts_imm = (param_tys.len() as u64) | ((result_tys.len() as u64) << 32);
+    let counts = b.ins().iconst(I64, counts_imm as i64);
+    b.ins()
+        .call(cap_call_ref, &[vmctx, buf_ptr, zero, tid, op, counts]);
+
+    if let Some(ptr) = sret_ptr {
+        for (i, &rt) in result_tys.iter().enumerate() {
+            let wide = b.ins().stack_load(I64, slot, (i * 8) as i32);
+            let val = narrow_from_i64(&mut b, rt, wide)?;
+            let enc = encode_slot_val(&mut b, rt, val);
+            b.ins().store(MemFlags::trusted(), enc, ptr, (i * 8) as i32);
+        }
+        b.ins().return_(&[]);
+    } else {
+        let mut res = Vec::with_capacity(result_tys.len());
+        for (i, &rt) in result_tys.iter().enumerate() {
+            let wide = b.ins().stack_load(I64, slot, (i * 8) as i32);
+            res.push(narrow_from_i64(&mut b, rt, wide)?);
+        }
+        b.ins().return_(&res);
+    }
+    b.finalize();
+    Ok(())
 }
 
 fn widen_to_i64(b: &mut FunctionBuilder, ty: ValType, val: Value) -> Value {
@@ -6695,7 +7529,7 @@ fn emit_indirect_resolve(
     lctx: &LowerCtx,
     idx: Value,
     ft: &FuncType,
-) -> Result<(Value, SigRef), KernelCompileError> {
+) -> Result<(Value, Value, SigRef), KernelCompileError> {
     let vm = b.use_var(lctx.vmctx);
     let tbl = b.ins().load(I64, MemFlags::trusted(), vm, OFF_FN_TABLE);
     let mask = b
@@ -6703,9 +7537,9 @@ fn emit_indirect_resolve(
         .load(I64, MemFlags::trusted(), vm, OFF_FN_TABLE_MASK);
     let idx64 = b.ins().uextend(I64, idx);
     let slot = b.ins().band(idx64, mask);
-    // `#2680`: each slot holds an `AtomicPtr<KernelFnRecord>` (8 bytes). One load gives an
-    // immutable record pointer so `type_id` (+0) and `code_ptr` (+8) always agree under concurrent
-    // `Jit.install` / `Jit.uninstall`.
+    // `#2680` + Stage 4 `#3192`: each slot holds an `AtomicPtr<KernelFnRecord>` (8 bytes). One
+    // load gives an immutable record pointer so `type_id` (+0), `code_ptr` (+8), and `got` (+16)
+    // always agree under concurrent `Jit.install` / `Jit.uninstall`.
     let byte_off = b.ins().imul_imm(slot, 8);
     let slot_ptr = b.ins().iadd(tbl, byte_off);
     let rec_ptr = b.ins().load(I64, MemFlags::trusted(), slot_ptr, 0);
@@ -6723,9 +7557,10 @@ fn emit_indirect_resolve(
 
     b.switch_to_block(good_blk);
     let code_ptr = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 8);
+    let rec_got = b.ins().load(I64, MemFlags::trusted(), rec_ptr, 16);
     let sig = kernel_sig(&ft.params, &ft.results)?;
     let sig_ref = b.import_signature(sig);
-    Ok((code_ptr, sig_ref))
+    Ok((code_ptr, rec_got, sig_ref))
 }
 
 fn lower_term(
@@ -6853,8 +7688,12 @@ fn lower_term(
         Terminator::ReturnCallIndirect { ty, idx, args } => {
             emit_setjmp_leave(b, lctx);
             let ft = func_sig(lctx.m, *ty)?;
-            let (code_ptr, sig_ref) = emit_indirect_resolve(b, lctx, v(*idx), ft)?;
+            let (code_ptr, rec_got, sig_ref) = emit_indirect_resolve(b, lctx, v(*idx), ft)?;
             let vm = b.use_var(lctx.vmctx);
+            let saved_got = match lctx.got_var {
+                Some(gv) => b.use_var(gv),
+                None => b.ins().load(I64, MemFlags::trusted(), vm, OFF_GOT),
+            };
             let mut call_args =
                 Vec::with_capacity(1 + usize::from(lctx.sret.is_some()) + args.len());
             call_args.push(vm);
@@ -6864,7 +7703,21 @@ fn lower_term(
             for &a in args {
                 call_args.push(v(a));
             }
+            // Same-library tail calls keep O(1) stack via hardware `return_call_indirect`;
+            // cross-library tail calls swap & restore `vmctx.got` so intra-library callers never
+            // observe a clobbered `vmctx.got`.
+            let same_got = b.ins().icmp(IntCC::Equal, rec_got, saved_got);
+            let tail_blk = b.create_block();
+            let cross_blk = b.create_block();
+            b.ins().brif(same_got, tail_blk, &[], cross_blk, &[]);
+            b.switch_to_block(tail_blk);
             b.ins().return_call_indirect(sig_ref, code_ptr, &call_args);
+            b.switch_to_block(cross_blk);
+            b.ins().store(MemFlags::trusted(), rec_got, vm, OFF_GOT);
+            let call = b.ins().call_indirect(sig_ref, code_ptr, &call_args);
+            b.ins().store(MemFlags::trusted(), saved_got, vm, OFF_GOT);
+            let rv: Vec<Value> = b.inst_results(call).to_vec();
+            b.ins().return_(&rv);
         }
         Terminator::Unreachable => {
             let tc = b.ins().iconst(I64, Trap::Unreachable.code());
@@ -7300,6 +8153,7 @@ block 0 (va: i64) {
             false,
             None,
             Some(&dir),
+            None,
         )
         .expect("first compile");
         assert!(!replayed1, "first compile must populate CodeDir");
@@ -7312,6 +8166,7 @@ block 0 (va: i64) {
             false,
             None,
             Some(&dir),
+            None,
         )
         .expect("second compile (replay)");
         assert!(
