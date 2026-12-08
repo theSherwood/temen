@@ -177,7 +177,7 @@ fn tick_loop(entry: &str, paced: bool) -> String {
 }}
 block 1 (vh1: i32, vleft: i64) {{
 {pace}  vz = i64.const 0
-  vt = call.cap 13 0 (i64) -> (i64) vh1 (vz)
+  vt = call.cap 268435456 0 (i64) -> (i64) vh1 (vz)
   vone = i64.const 1
   vleft2 = i64.sub vleft vone
   vmore = i64.ne vleft2 vz
@@ -235,7 +235,7 @@ data 17700 \"tick\"
 func (i32, i32, i32, i32, i32) -> (i64) {{
 block 0 (vinst: i32, vtick: i32, vwait: i32, vbud: i32, vmod: i32) {{
 {start}  vwant = i64.const {TICKS}
-  vw = call.cap 13 0 (i64) -> (i64) vwait (vwant)
+  vw = call.cap 268435456 0 (i64) -> (i64) vwait (vwant)
 {end}  return vw
 }}
 }}
@@ -286,7 +286,7 @@ block 2 (vw: i64) {{
         (
             format!(
                 "{wait}  vwant = i64.const {TICKS}
-  vw = call.cap 13 0 (i64) -> (i64) vh (vwant)
+  vw = call.cap 268435456 0 (i64) -> (i64) vh (vwant)
 "
             ),
             1,
@@ -297,7 +297,7 @@ block 2 (vw: i64) {{
         "func (i64) -> (i64) {{
 block 0 (v0: i64) {{
 {wait}  vwant = i64.const {double}
-  vw = call.cap 13 0 (i64) -> (i64) vh (vwant)
+  vw = call.cap 268435456 0 (i64) -> (i64) vh (vwant)
   return vw
 }}
 }}
@@ -308,7 +308,7 @@ block 0 (v0: i64) {{
 }}
 block {ticks_at} (vt1: i32, vw1: i64, vleft: i64) {{
   vz = i64.const 0
-  vtk = call.cap 13 0 (i64) -> (i64) vt1 (vz)
+  vtk = call.cap 268435456 0 (i64) -> (i64) vt1 (vz)
   vdec = i64.const 1
   vleft2 = i64.sub vleft vdec
   vmore = i64.ne vleft2 vz
@@ -322,7 +322,7 @@ func (i64, i64) -> (i64) {{
 block 0 (vsp: i64, varg: i64) {{
   vh = i32.wrap_i64 varg
   vwant = i64.const {TICKS}
-  vw = call.cap 13 0 (i64) -> (i64) vh (vwant)
+  vw = call.cap 268435456 0 (i64) -> (i64) vh (vwant)
   return vw
 }}
 }}
@@ -342,7 +342,7 @@ fn child_waits_src(children: u64, paced: bool, in_fiber: bool) -> String {
         format!(
             "{prelude}  vch{k} = call.cap 6 0 (i64) -> (i32) vinst (vrp{k})
   vwk{k} = i64.const {k}
-  vs{k} = call.cap 13 1 (i64) -> (i64) vwait (vwk{k})
+  vs{k} = call.cap 268435456 1 (i64) -> (i64) vwait (vwk{k})
 ",
             prelude = spawn_prelude(at, vmod, &k.to_string()),
         )
@@ -361,7 +361,7 @@ fn child_waits_src(children: u64, paced: bool, in_fiber: bool) -> String {
 }}
 block 1 (vi: i32, vh: i32, vc: i32, vm: i64, vleft: i64) {{
 {pace}  vz = i64.const 0
-  vt = call.cap 13 0 (i64) -> (i64) vh (vz)
+  vt = call.cap 268435456 0 (i64) -> (i64) vh (vz)
   vdec = i64.const 1
   vleft2 = i64.sub vleft vdec
   vmore = i64.ne vleft2 vz
@@ -386,7 +386,7 @@ block 2 (vi2: i32, vc2: i32, vm2: i64) {{
 }}
 block 1 (vi: i32, vh: i32, vca: i32, vcb: i32, vm: i64, vleft: i64) {{
 {pace}  vz = i64.const 0
-  vt = call.cap 13 0 (i64) -> (i64) vh (vz)
+  vt = call.cap 268435456 0 (i64) -> (i64) vh (vz)
   vdec = i64.const 1
   vleft2 = i64.sub vleft vdec
   vmore = i64.ne vleft2 vz
@@ -618,8 +618,8 @@ fn run_with_wait(
         WaitCap::new(Arc::clone(&ticks), answer, Arc::clone(&waits));
 
     let mut router = CapRouter::new();
-    router.route_handle(cap_id::HOST_PROC, 1, tick_cap);
-    router.route_handle(cap_id::HOST_PROC, 2, wait_cap);
+    router.route_handle(cap_id::GUEST_IMPL_BASE, 1, tick_cap);
+    router.route_handle(cap_id::GUEST_IMPL_BASE, 2, wait_cap);
 
     let waits_cb = Arc::clone(&waits);
     let mut cfg = RunConfig {
@@ -645,14 +645,14 @@ fn run_with_wait(
     cfg.initial_grants.push(InitialGrant {
         name: "tick".to_string(),
         kind: GrantKind::Host {
-            type_id: cap_id::HOST_PROC,
+            type_id: cap_id::GUEST_IMPL_BASE,
             inner_handle: 1,
         },
     });
     cfg.initial_grants.push(InitialGrant {
         name: "wait".to_string(),
         kind: GrantKind::Host {
-            type_id: cap_id::HOST_PROC,
+            type_id: cap_id::GUEST_IMPL_BASE,
             inner_handle: 2,
         },
     });
@@ -845,16 +845,16 @@ block 0 (vinst: i32, vtick: i32, vwait: i32, vbud: i32) {{
   vwa = i64.extend_i32_u vwait
   vth = thread.spawn 1 vsp vwa
   vone = i64.const 1
-  vs = call.cap 13 1 (i64) -> (i64) vwait (vone)
+  vs = call.cap 268435456 1 (i64) -> (i64) vwait (vone)
   vzero = i64.const 0
-  vq = call.cap 13 2 (i64) -> (i64) vwait (vzero)
+  vq = call.cap 268435456 2 (i64) -> (i64) vwait (vzero)
   vsq = i64.add vs vq
   vn = i64.const {TICKS}
   br 1(vtick, vth, vsq, vn)
 }}
 block 1 (vh: i32, vt: i32, vs1: i64, vleft: i64) {{
   vz = i64.const 0
-  vtk = call.cap 13 0 (i64) -> (i64) vh (vz)
+  vtk = call.cap 268435456 0 (i64) -> (i64) vh (vz)
   vdec = i64.const 1
   vleft2 = i64.sub vleft vdec
   vmore = i64.ne vleft2 vz
@@ -874,7 +874,7 @@ func (i64, i64) -> (i64) {{
 block 0 (vsp: i64, varg: i64) {{
   vh = i32.wrap_i64 varg
   vwant = i64.const {TICKS}
-  vw = call.cap 13 0 (i64) -> (i64) vh (vwant)
+  vw = call.cap 268435456 0 (i64) -> (i64) vh (vwant)
   return vw
 }}
 }}"
@@ -910,7 +910,7 @@ func (i64, i64) -> (i64) {
 block 0 (vsp: i64, varg: i64) {
   vh = i32.wrap_i64 varg
   vn = i64.const 7
-  vr = call.cap 13 2 (i64) -> (i64) vh (vn)
+  vr = call.cap 268435456 2 (i64) -> (i64) vh (vn)
   return vr
 }
 }",
@@ -940,7 +940,7 @@ func (i32, i32, i32, i32, i32) -> (i64) {{
 block 0 (vinst: i32, vtick: i32, vwait: i32, vbud: i32, vmod: i32) {{
 {grant}{prelude}  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vone = i64.const 1
-  vs = call.cap 13 1 (i64) -> (i64) vwait (vone)
+  vs = call.cap 268435456 1 (i64) -> (i64) vwait (vone)
   vk = call.cap 6 4 (i32) -> (i32) vinst (vch)
   vst, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   return vs
@@ -952,7 +952,7 @@ block 0 (v0: i64) {{
   vl = i64.const 4
   vh = self.resolve vp vl
   vwant = i64.const {TICKS}
-  vw = call.cap 13 0 (i64) -> (i64) vh (vwant)
+  vw = call.cap 268435456 0 (i64) -> (i64) vh (vwant)
   return vw
 }}
 }}
@@ -985,7 +985,7 @@ func (i64, i64) -> (i64) {{
 block 0 (vsp: i64, varg: i64) {{
   vh = i32.wrap_i64 varg
   vn = i64.const {TICKS}
-  vr = call.cap 13 0 (i64) -> (i64) vh (vn)
+  vr = call.cap 268435456 0 (i64) -> (i64) vh (vn)
   return vr
 }}
 }}"
@@ -1035,7 +1035,7 @@ func (i64, i64) -> (i64) {{
 block 0 (vsp: i64, varg: i64) {{
   vh = i32.wrap_i64 varg
   vn = i64.const {TICKS}
-  vr = call.cap 13 0 (i64) -> (i64) vh (vn)
+  vr = call.cap 268435456 0 (i64) -> (i64) vh (vn)
   return vr
 }}
 }}
@@ -1062,7 +1062,7 @@ fn a_jit_root_killed_while_it_waits_on_the_host_stops() {
         "func (i32) -> (i64) {
 block 0 (vh: i32) {
   vz = i64.const 0
-  vr = call.cap 13 0 (i64) -> (i64) vh (vz)
+  vr = call.cap 268435456 0 (i64) -> (i64) vh (vz)
   return vr
 }
 }",
@@ -1108,7 +1108,7 @@ block 0 (vh: i32) {
         });
         let mut router = CapRouter::new();
         router.route_handle(
-            cap_id::HOST_PROC,
+            cap_id::GUEST_IMPL_BASE,
             1,
             Arc::new(NeverAnswerCap {
                 wid: alloc_waitable(),
@@ -1126,7 +1126,7 @@ block 0 (vh: i32) {
         cfg.initial_grants.push(InitialGrant {
             name: "wait".to_string(),
             kind: GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: 1,
             },
         });
@@ -1196,7 +1196,7 @@ func (i64, i64) -> (i64) {
 block 0 (vsp: i64, varg: i64) {
   vh = i32.wrap_i64 varg
   vseven = i64.const 7
-  vr = call.cap 13 0 (i64) -> (i64) vh (vseven)
+  vr = call.cap 268435456 0 (i64) -> (i64) vh (vseven)
   return vr
 }
 }
@@ -1207,7 +1207,7 @@ block 0 (vsp: i64, varg: i64) {
 }
 block 1 (vh: i32) {
   vz = i64.const 0
-  vr = call.cap 13 0 (i64) -> (i64) vh (vz)
+  vr = call.cap 268435456 0 (i64) -> (i64) vh (vz)
   vnone = i64.eq vr vz
   br_if vnone 1(vh) 2(vr)
 }
@@ -1328,14 +1328,14 @@ block 2 (vr: i64) {
             let waits: Arc<Mutex<Option<Arc<WaitIndex>>>> = Arc::new(Mutex::new(None));
             let mut router = CapRouter::new();
             router.route_handle(
-                cap_id::HOST_PROC,
+                cap_id::GUEST_IMPL_BASE,
                 1,
                 Arc::new(CallCap {
                     shared: Arc::clone(&shared),
                 }),
             );
             router.route_handle(
-                cap_id::HOST_PROC,
+                cap_id::GUEST_IMPL_BASE,
                 2,
                 Arc::new(AnswerCap {
                     shared: Arc::clone(&shared),
@@ -1358,14 +1358,14 @@ block 2 (vr: i64) {
             cfg.initial_grants.push(InitialGrant {
                 name: "call".to_string(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: 1,
                 },
             });
             cfg.initial_grants.push(InitialGrant {
                 name: "answer".to_string(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: 2,
                 },
             });
@@ -1416,7 +1416,7 @@ func (i64, i64) -> (i64) {{
 block 0 (vsp: i64, varg: i64) {{
   vh = i32.wrap_i64 varg
   vn = i64.const 7
-  vr = call.cap 13 2 (i64) -> (i64) vh (vn)
+  vr = call.cap 268435456 2 (i64) -> (i64) vh (vn)
   vfa = i64.const 16388
   vone = i32.const 1
   i32.atomic.store vfa vone
@@ -1466,7 +1466,7 @@ block 0 (v0: i64) {{
   vl = i64.const 4
   vh = self.resolve vp vl
   va = i64.const 35
-  vr = call.cap 13 3 (i64) -> (i64) vh (va)
+  vr = call.cap 268435456 3 (i64) -> (i64) vh (va)
   return vr
 }}
 }}
@@ -1508,7 +1508,7 @@ fn a_child_granted_a_declared_cap_files_its_call_with_its_op() {
             });
 
             let mut router = CapRouter::new();
-            router.route_handle(cap_id::HOST_PROC, 1, hub.handler("ping"));
+            router.route_handle(cap_id::GUEST_IMPL_BASE, 1, hub.handler("ping"));
             let waits_cb = Arc::clone(&waits);
             let mut cfg = RunConfig {
                 mode: mode_for(backend),
@@ -1530,7 +1530,7 @@ fn a_child_granted_a_declared_cap_files_its_call_with_its_op() {
             cfg.initial_grants.push(InitialGrant {
                 name: "ping".to_string(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: 1,
                 },
             });
@@ -1594,7 +1594,7 @@ func (i64, i64) -> (i64) {
 block 0 (vsp: i64, varg: i64) {
   vh = i32.wrap_i64 varg
   vone = i64.const 1
-  vr = call.cap 13 0 (i64) -> (i64) vh (vone)
+  vr = call.cap 268435456 0 (i64) -> (i64) vh (vone)
   return vr
 }
 }
@@ -1605,13 +1605,13 @@ block 0 (vsp: i64, varg: i64) {
 }
 block 1 (vh1: i32) {
   vz = i64.const 0
-  vb = call.cap 13 0 (i64) -> (i64) vh1 (vz)
+  vb = call.cap 268435456 0 (i64) -> (i64) vh1 (vz)
   vnone = i64.eq vb vz
   br_if vnone 1(vh1) 2(vh1)
 }
 block 2 (vh2: i32) {
   vz2 = i64.const 0
-  vt = call.cap 13 1 (i64) -> (i64) vh2 (vz2)
+  vt = call.cap 268435456 1 (i64) -> (i64) vh2 (vz2)
   return vt
 }
 }";
@@ -1664,11 +1664,11 @@ fn a_thread_waiting_in_an_unlocked_call_holds_no_other_threads_host_call() {
             let ticks = Arc::new(Ticks::default());
             let mut router = CapRouter::new();
             router.route_handle(
-                cap_id::HOST_PROC,
+                cap_id::GUEST_IMPL_BASE,
                 1,
                 Arc::new(BlockingWait(Arc::clone(&ticks))),
             );
-            router.route_handle(cap_id::HOST_PROC, 2, Arc::new(Probe(ticks)));
+            router.route_handle(cap_id::GUEST_IMPL_BASE, 2, Arc::new(Probe(ticks)));
             let mut cfg = RunConfig {
                 mode: mode_for(backend),
                 caps: Arc::new(router),
@@ -1677,14 +1677,14 @@ fn a_thread_waiting_in_an_unlocked_call_holds_no_other_threads_host_call() {
             cfg.initial_grants.push(InitialGrant {
                 name: "wait".to_string(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: 1,
                 },
             });
             cfg.initial_grants.push(InitialGrant {
                 name: "probe".to_string(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: 2,
                 },
             });
@@ -1723,7 +1723,7 @@ block 0 (vsp: i64, varg: i64) {
   vh = i32.wrap_i64 varg
   vp = i64.const 17408
   vl = i64.const 6
-  vn = call.cap 13 0 (i64, i64) -> (i64) vh (vp, vl)
+  vn = call.cap 268435456 0 (i64, i64) -> (i64) vh (vp, vl)
   vb = i64.load8_u vp
   vk = i64.const 1000
   vm = i64.mul vb vk
@@ -1772,7 +1772,7 @@ fn an_unlocked_call_reads_and_writes_its_window_on_every_engine() {
         let m = m.clone();
         let got = bounded(move || {
             let mut router = CapRouter::new();
-            router.route_handle(cap_id::HOST_PROC, 1, Arc::new(Upper));
+            router.route_handle(cap_id::GUEST_IMPL_BASE, 1, Arc::new(Upper));
             let mut cfg = RunConfig {
                 mode: mode_for(backend),
                 caps: Arc::new(router),
@@ -1781,7 +1781,7 @@ fn an_unlocked_call_reads_and_writes_its_window_on_every_engine() {
             cfg.initial_grants.push(InitialGrant {
                 name: "upper".to_string(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: 1,
                 },
             });

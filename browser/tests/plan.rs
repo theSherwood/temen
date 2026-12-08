@@ -75,7 +75,7 @@ block 1 () {{
 }}
 block 2 (vh2: i32) {{
   vid = i64.const {id}
-  vr = call.cap 13 0 (i64) -> (i64) vh2 (vid)
+  vr = call.cap 268435456 0 (i64) -> (i64) vh2 (vid)
   return vid
   }}
 }}
@@ -124,7 +124,7 @@ fn run_two(grants_a: &[&str], grants_b: &[&str]) -> (i64, Vec<i64>) {
         initial_grants: vec![InitialGrant {
             name: "tally".into(),
             kind: GrantKind::Host {
-                type_id: temen_ir::cap_id::HOST_PROC,
+                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle: 0,
             },
         }],

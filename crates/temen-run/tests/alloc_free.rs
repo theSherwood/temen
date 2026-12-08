@@ -122,7 +122,7 @@ fn clock_calls() -> temen_ir::Module {
 
 /// A host procedure's op 0, on the handle the loop takes.
 fn proc_calls() -> temen_ir::Module {
-    each("  v13 = call.cap 13 0 (i64) -> (i64) v9(v12)", "")
+    each("  v13 = call.cap 268435456 0 (i64) -> (i64) v9(v12)", "")
 }
 
 /// A call to a guest leaf.
@@ -258,7 +258,7 @@ impl Engine {
                     InitialGrant {
                         name: "proc".into(),
                         kind: GrantKind::Host {
-                            type_id: cap_id::HOST_PROC,
+                            type_id: cap_id::GUEST_IMPL_BASE,
                             inner_handle: 0,
                         },
                     },

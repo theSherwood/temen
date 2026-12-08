@@ -115,7 +115,7 @@ block 2 (vlibc: i32, vr: i64) {
   i64.store vp16 vr
   vfd1 = i64.const 1
   veight = i64.const 8
-  vw = call.cap 13 0 (i64, i64, i64) -> (i64) vlibc (vfd1, vp16, veight)
+  vw = call.cap 268435456 0 (i64, i64, i64) -> (i64) vlibc (vfd1, vp16, veight)
   return vr
   }
 }
@@ -334,7 +334,7 @@ block 4 (vlibc4: i32, vbud4: i32) {
   i64.store vp4 vroom4
   vfd4 = i64.const 1
   veight4 = i64.const 8
-  vw4 = call.cap 13 0 (i64, i64, i64) -> (i64) vlibc4 (vfd4, vp4, veight4)
+  vw4 = call.cap 268435456 0 (i64, i64, i64) -> (i64) vlibc4 (vfd4, vp4, veight4)
   vz4 = i64.const 0
   return vz4
 }
@@ -351,7 +351,7 @@ block 6 (vlibc6: i32, vbud6: i32) {
   i64.store vp6 vroom6
   vfd6 = i64.const 1
   veight6 = i64.const 8
-  vw6 = call.cap 13 0 (i64, i64, i64) -> (i64) vlibc6 (vfd6, vp6, veight6)
+  vw6 = call.cap 268435456 0 (i64, i64, i64) -> (i64) vlibc6 (vfd6, vp6, veight6)
   return vroom6
 }
 block 7 (vlast: i64, vlibc7: i32, vbud7: i32) {
@@ -361,7 +361,7 @@ block 7 (vlast: i64, vlibc7: i32, vbud7: i32) {
   i64.store vp7 vroom7
   vfd7 = i64.const 1
   veight7 = i64.const 8
-  vw7 = call.cap 13 0 (i64, i64, i64) -> (i64) vlibc7 (vfd7, vp7, veight7)
+  vw7 = call.cap 268435456 0 (i64, i64, i64) -> (i64) vlibc7 (vfd7, vp7, veight7)
   return vlast
 }
 }

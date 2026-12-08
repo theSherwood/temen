@@ -390,8 +390,8 @@ pub trait CapHandler: Send + Sync {
         None
     }
 
-    /// Conservative parking classification across all `HOST_PROC` handlers reachable via dynamic
-    /// inline `call.cap HOST_PROC` handles.
+    /// Conservative parking classification across all non-builtin host capability handlers
+    /// reachable via dynamic inline `call.cap` handles (`>= cap_id::GUEST_IMPL_BASE`).
     fn host_procs_park(&self) -> OpParks {
         OpParks::Never
     }

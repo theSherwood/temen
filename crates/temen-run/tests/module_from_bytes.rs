@@ -83,11 +83,11 @@ block 0 (vstarter: i64) {
   vplen = i64.const 7
   vflags = i64.const 26
   vzero = i64.const 0
-  vfd = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags, vzero)
+  vfd = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vfs (vpath, vplen, vflags, vzero)
   vbuf = i64.const 16416
   vblen = i64.const 9
-  vn = call.cap 13 2 (i64, i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen, vzero)
-  vc = call.cap 13 4 (i64, i64, i64, i64) -> (i64) vfs (vfd, vzero, vzero, vzero)
+  vn = call.cap 268435456 2 (i64, i64, i64, i64) -> (i64) vfs (vfd, vbuf, vblen, vzero)
+  vc = call.cap 268435456 4 (i64, i64, i64, i64) -> (i64) vfs (vfd, vzero, vzero, vzero)
   return vn
   }
 }
@@ -117,7 +117,7 @@ fn run_parent(child_bytes: &[u8], jit: bool) -> (i64, MemFsHandle) {
     let parent = parent_with_child_bytes(child_bytes);
     let handle = MemFsHandle::seeded(&[], &[]);
     let mut router = CapRouter::new();
-    router.route_handle(cap_id::HOST_PROC, 1, handle.cap_handler());
+    router.route_handle(cap_id::GUEST_IMPL_BASE, 1, handle.cap_handler());
     let eng = if jit {
         compile_cranelift(&parent).expect("compile jit")
     } else {
@@ -138,7 +138,7 @@ fn run_parent(child_bytes: &[u8], jit: bool) -> (i64, MemFsHandle) {
             InitialGrant {
                 name: "fs".into(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: 1,
                 },
             },

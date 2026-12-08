@@ -1183,3 +1183,267 @@ block 0 () {{
         },
     );
 }
+
+/// 7. `#3263` PR 2 (`HOST_PROC` retirement): a host-provided `GrantKind::HostVtable` and a
+///    guest-provided `PureOffer` with the exact same interface shape intern to the **exact same**
+///    structural `type_id` (`>= GUEST_IMPL_BASE + 1`), pass `self.covers`, bind via `call.import`,
+///    and dispatch identically through generic `call.cap GUEST_IMPL_BASE` (`__vm_host_call`) —
+///    while `call.cap GUEST_IMPL_BASE` on a built-in handle (`Stream`) and retired `call.cap 13`
+///    both trap `CapFault` fail-closed.
+#[test]
+fn host_vtable_interns_identically_to_guest_offer_and_isolates_builtins() {
+    use temen_ir::{FuncType, ValType};
+
+    struct HostMathCap;
+    impl CapHandler for HostMathCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            type_id: u32,
+            op: u32,
+            args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            assert_eq!(type_id, cap_id::GUEST_IMPL_BASE);
+            match op {
+                0 => CapOutcome::Ready(vec![args[0] + 10]),
+                1 => CapOutcome::Ready(vec![args[0] * 3]),
+                _ => CapOutcome::Trap(Trap::CapFault),
+            }
+        }
+    }
+
+    let guest_offer = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { add10: 0, mul3: 0 }
+export 0 interface "math" 1 { 0, 1 }
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  v10 = i64.const 10
+  vr = i64.add x v10
+  return vr
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  v3 = i64.const 3
+  vr = i64.mul x v3
+  return vr
+}
+}
+"#,
+    );
+
+    // Consumer imports both "host_math" (HostVtable) and "guest_math" (PureOffer) under the same
+    // structural interface type 1, inspects their `self.get` type_ids, `self.covers`, `call.import`,
+    // and generic `call.cap GUEST_IMPL_BASE` (`268435456`) results.
+    let consumer = parse(
+        r#"
+memory 16
+type 0 (i64) -> (i64)
+type 1 interface { add10: 0, mul3: 0 }
+import 0 interface "host_math" 1
+import 1 interface "guest_math" 1
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vi0 = i64.const 0
+  vi1 = i64.const 1
+  vh_host, vt_host = call.cap 4294967295 1 (i64) -> (i32, i64) vh0 (vi0)
+  vh_guest, vt_guest = call.cap 4294967295 1 (i64) -> (i32, i64) vh0 (vi1)
+
+  vcov_host32 = self.covers vh_host 1
+  vcov_guest32 = self.covers vh_guest 1
+  vcov_host = i64.extend_i32_u vcov_host32
+  vcov_guest = i64.extend_i32_u vcov_guest32
+
+  v5 = i64.const 5
+  vimp_h0 = call.import 0.add10 (v5)
+  vimp_h1 = call.import 0.mul3 (v5)
+  vimp_g0 = call.import 1.add10 (v5)
+  vimp_g1 = call.import 1.mul3 (v5)
+
+  ; Generic `__vm_host_call` dispatch (`call.cap GUEST_IMPL_BASE`) works identically on both!
+  vgen_h = call.cap 268435456 0 (i64) -> (i64) vh_host (v5)
+  vgen_g = call.cap 268435456 0 (i64) -> (i64) vh_guest (v5)
+
+  vo = i64.const 16384
+  i64.store vo vt_host offset=0
+  i64.store vo vt_guest offset=8
+  i64.store vo vcov_host offset=16
+  i64.store vo vcov_guest offset=24
+  i64.store vo vimp_h0 offset=32
+  i64.store vo vimp_h1 offset=40
+  i64.store vo vimp_g0 offset=48
+  i64.store vo vimp_g1 offset=56
+  i64.store vo vgen_h offset=64
+  i64.store vo vgen_g offset=72
+  vok = i64.const 1
+  return vok
+}
+}
+"#,
+    );
+
+    let sig = FuncType {
+        params: vec![ValType::I64],
+        results: vec![ValType::I64],
+    };
+    let vtable = Arc::new((
+        vec!["add10".to_string(), "mul3".to_string()],
+        vec![sig.clone(), sig],
+    ));
+    let offer_eng = compile_bytecode(&guest_offer).expect("compile guest_offer");
+
+    run_all_engines(
+        &consumer,
+        &[],
+        |mode, _| {
+            let mut router = CapRouter::new();
+            router.route_handle(cap_id::GUEST_IMPL_BASE, 7, Arc::new(HostMathCap));
+            RunConfig {
+                mode,
+                caps: Arc::new(router),
+                initial_grants: vec![
+                    InitialGrant {
+                        name: "host_math".into(),
+                        kind: GrantKind::HostVtable {
+                            type_id: cap_id::GUEST_IMPL_BASE,
+                            inner_handle: 7,
+                            vtable: Arc::clone(&vtable),
+                        },
+                    },
+                    InitialGrant {
+                        name: "guest_math".into(),
+                        kind: GrantKind::PureOffer {
+                            engine: offer_eng.clone(),
+                            export_idx: 0,
+                        },
+                    },
+                ],
+                ..RunConfig::default()
+            }
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Returned(vec![1]), "{label}");
+            let t_host = read_i64(out, 16384);
+            let t_guest = read_i64(out, 16392);
+            assert!(
+                t_host > i64::from(cap_id::GUEST_IMPL_BASE),
+                "{label}: interned HostVtable type_id must be > GUEST_IMPL_BASE, got {t_host}"
+            );
+            assert_eq!(
+                t_host, t_guest,
+                "{label}: HostVtable and guest PureOffer with identical shape must intern to the exact same type_id"
+            );
+            assert_eq!(read_i64(out, 16400), 1, "{label}: host_math covers iface 0");
+            assert_eq!(
+                read_i64(out, 16408),
+                1,
+                "{label}: guest_math covers iface 0"
+            );
+            assert_eq!(read_i64(out, 16416), 15, "{label}: host add10(5)");
+            assert_eq!(read_i64(out, 16424), 15, "{label}: host mul3(5)");
+            assert_eq!(read_i64(out, 16432), 15, "{label}: guest add10(5)");
+            assert_eq!(read_i64(out, 16440), 15, "{label}: guest mul3(5)");
+            assert_eq!(
+                read_i64(out, 16448),
+                15,
+                "{label}: generic call.cap on HostVtable"
+            );
+            assert_eq!(
+                read_i64(out, 16456),
+                15,
+                "{label}: generic call.cap on PureOffer"
+            );
+        },
+    );
+
+    // Fail-closed: `call.cap GUEST_IMPL_BASE` on a built-in `Stream` handle MUST trap `CapFault`.
+    let builtin_probe = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vi0 = i64.const 0
+  vh_stream, vt = call.cap 4294967295 1 (i64) -> (i32, i64) vh0 (vi0)
+  vr = call.cap 268435456 0 (i64) -> (i64) vh_stream (vi0)
+  return vr
+}
+}
+"#,
+    );
+    run_all_engines(
+        &builtin_probe,
+        &[],
+        |mode, _| RunConfig {
+            mode,
+            caps: StdPowerbox::new(Vec::new()),
+            initial_grants: vec![InitialGrant {
+                name: "stdout".into(),
+                kind: GrantKind::Host {
+                    type_id: cap_id::STREAM,
+                    inner_handle: STD_HANDLE_STDOUT,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(Trap::CapFault),
+                "{label}: call.cap GUEST_IMPL_BASE on built-in Stream must trap CapFault"
+            );
+        },
+    );
+
+    // Fail-closed: retired `call.cap 13` (former `HOST_PROC`) MUST trap `CapFault` on a
+    // `HostVtable` handle.
+    let retired13_probe = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vi0 = i64.const 0
+  vh_host, vt = call.cap 4294967295 1 (i64) -> (i32, i64) vh0 (vi0)
+  vr = call.cap 13 0 (i64) -> (i64) vh_host (vi0)
+  return vr
+}
+}
+"#,
+    );
+    run_all_engines(
+        &retired13_probe,
+        &[],
+        |mode, _| {
+            let mut router = CapRouter::new();
+            router.route_handle(cap_id::GUEST_IMPL_BASE, 7, Arc::new(HostMathCap));
+            RunConfig {
+                mode,
+                caps: Arc::new(router),
+                initial_grants: vec![InitialGrant {
+                    name: "host_math".into(),
+                    kind: GrantKind::HostVtable {
+                        type_id: cap_id::GUEST_IMPL_BASE,
+                        inner_handle: 7,
+                        vtable: Arc::clone(&vtable),
+                    },
+                }],
+                ..RunConfig::default()
+            }
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(Trap::CapFault),
+                "{label}: retired call.cap 13 must trap CapFault"
+            );
+        },
+    );
+}

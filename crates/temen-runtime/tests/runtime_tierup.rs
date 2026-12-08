@@ -302,13 +302,13 @@ block 0 (v0: i64) {
     );
     let hub = DeclaredCapHub::new();
     let mut router = CapRouter::new();
-    router.route_handle(cap_id::HOST_PROC, 10, hub.handler("ask"));
+    router.route_handle(cap_id::GUEST_IMPL_BASE, 10, hub.handler("ask"));
     let cfg = RunConfig {
         caps: Arc::new(router),
         initial_grants: vec![InitialGrant {
             name: "ask".into(),
             kind: GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: 10,
             },
         }],
@@ -887,7 +887,7 @@ block 0 (va: i64, vb: i64) {{
 fn parallel_run_pump_cap_park_stdin_and_idle() {
     let h_cap = temen_ir::handles::pack(0, 1);
     let h_in = temen_ir::handles::pack(1, 1);
-    let hp_tid = temen_ir::cap_id::HOST_PROC;
+    let hp_tid = temen_ir::cap_id::GUEST_IMPL_BASE;
     let m = parse(&format!(
         r#"
 memory 16
@@ -915,7 +915,7 @@ block 0 () {{
     let hub = temen_runtime::DeclaredCapHub::new();
     let door = Arc::new(temen_runtime::RunDoor::new());
     let mut router = temen_runtime::CapRouter::new();
-    router.route_handle(temen_ir::cap_id::HOST_PROC, 100, hub.handler("ask"));
+    router.route_handle(temen_ir::cap_id::GUEST_IMPL_BASE, 100, hub.handler("ask"));
     router.route_type(
         temen_ir::cap_id::STREAM,
         Arc::clone(&pb) as Arc<dyn temen_runtime::CapHandler>,
@@ -926,7 +926,7 @@ block 0 () {{
             InitialGrant {
                 name: "ask".to_string(),
                 kind: GrantKind::Host {
-                    type_id: temen_ir::cap_id::HOST_PROC,
+                    type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                     inner_handle: 100,
                 },
             },

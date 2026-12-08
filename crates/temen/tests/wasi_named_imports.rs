@@ -41,7 +41,7 @@ fn resolve(name: &str) -> Option<ResolvedCap> {
         _ => return None,
     };
     Some(ResolvedCap {
-        type_id: cap_id::HOST_PROC,
+        type_id: cap_id::GUEST_IMPL_BASE,
         op,
     })
 }
@@ -139,7 +139,7 @@ fn run_wasi(m: &temen_ir::Module, entry: u32, cranelift: bool) -> (ContextExit, 
         initial_grants: vec![InitialGrant {
             name: "wasi".into(),
             kind: GrantKind::HostVtable {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: 0,
                 vtable: wasi_vtable(),
             },

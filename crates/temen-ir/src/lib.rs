@@ -176,12 +176,23 @@ pub mod cap_id {
     /// op 2 `patterns(buf_ptr, buf_cap) -> len | -EFAULT`,
     /// op 3 `covers(path_ptr, path_len) -> 0 | 1 | -errno`.
     pub const ATTESTER: u32 = 12;
-    /// `HostProc` — temporary embedder-registered capability escape hatch (removed in PR 2 of
-    /// `#3263` once host caps migrate to `intern_iface`).
-    pub const HOST_PROC: u32 = 13;
-    /// Base of the **guest-interface id space** (IMPORTS.md §3.2): ids for structurally interned
-    /// interfaces start here (`intern_iface` — D59 / Invariant #10).
+    /// Base of the unified **non-builtin / structural interface id space** (IMPORTS.md §3.2,
+    /// D59, `#3263`). Both host-provided and parent-provided non-builtin interfaces live here so
+    /// a domain cannot distinguish host vs parent origin by `type_id`:
+    /// - `GUEST_IMPL_BASE` (`0x1000_0000`) is the generic dynamic-dispatch id used by
+    ///   `__vm_host_call` and un-vtabled host capabilities;
+    /// - structurally interned interfaces (`IfaceInterner`, both host `HostVtable` and guest
+    ///   `PureOffer`/`AnimatedOffer`/`LiveOffer`) are assigned ids starting at
+    ///   `GUEST_IMPL_BASE + 1`.
     pub const GUEST_IMPL_BASE: u32 = 0x1000_0000;
+}
+
+/// True when `type_id` belongs to the unified non-builtin / structural interface id space
+/// (`[cap_id::GUEST_IMPL_BASE, CAP_DYN_TYPE_ID)`), shared identically by host-provided and
+/// parent-provided interfaces (`#3263`).
+#[inline]
+pub const fn is_non_builtin_iface(type_id: u32) -> bool {
+    type_id >= cap_id::GUEST_IMPL_BASE && type_id < CAP_DYN_TYPE_ID
 }
 
 /// The shape of each op an engine serves in its own arm rather than through the host's dispatch:

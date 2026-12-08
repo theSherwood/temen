@@ -4,7 +4,7 @@
 //! same shape as the WASI named-import shim (the `wasi_named_imports` test), generalized from a WASI
 //! subset to the POSIX/libc surface a
 //! fork-less shell (BusyBox `ash` → Bash) links against. [`resolve`] binds libc symbol names to a
-//! single [`temen_interp::cap_id::HOST_PROC`] capability; [`handler`] implements the ops over the guest
+//! single [`temen_interp::cap_id::GUEST_IMPL_BASE`] capability; [`handler`] implements the ops over the guest
 //! window. All libc *semantics* live **here** — outside the interp escape-TCB — reached only through a
 //! granted, masked, type-checked handle (DESIGN.md §7).
 //!
@@ -2419,7 +2419,7 @@ pub fn resolve_import(name: &str) -> Option<ResolvedCap> {
 }
 
 /// The §7 import-name policy for the POSIX subset: maps libc symbol names to the
-/// [`cap_id::HOST_PROC`] capability + op — the name vocabulary [`bind`] installs as slot bindings.
+/// [`cap_id::GUEST_IMPL_BASE`] capability + op — the name vocabulary [`bind`] installs as slot bindings.
 /// Unknown names return `None`, so binding fails closed. Both bare (`"write"`) and `"posix."`-
 /// prefixed names resolve, so it works whether the frontend emits raw libc symbols or namespaced ones.
 pub fn resolve(name: &str) -> Option<ResolvedCap> {
@@ -2497,7 +2497,7 @@ pub fn resolve(name: &str) -> Option<ResolvedCap> {
         _ => return None,
     };
     Some(ResolvedCap {
-        type_id: cap_id::HOST_PROC,
+        type_id: cap_id::GUEST_IMPL_BASE,
         op,
     })
 }
@@ -5831,7 +5831,7 @@ mod tests {
 func (i32) -> (i64) {\n\
 block 0 (vph: i32) {\n\
   vsz = i64.const 2\n\
-  vptr = call.cap 13 2 (i64) -> (i64) vph (vsz)\n\
+  vptr = call.cap 268435456 2 (i64) -> (i64) vph (vsz)\n\
   vh = i32.const 104\n\
   i32.store8 vptr vh\n\
   vone = i64.const 1\n\
@@ -5839,7 +5839,7 @@ block 0 (vph: i32) {\n\
   vi = i32.const 105\n\
   i32.store8 vp1 vi\n\
   vfd = i64.const 1\n\
-  vn = call.cap 13 0 (i64, i64, i64) -> (i64) vph (vfd, vptr, vsz)\n\
+  vn = call.cap 268435456 0 (i64, i64, i64) -> (i64) vph (vfd, vptr, vsz)\n\
   vk = i64.const 1000000\n\
   vt = i64.mul vn vk\n\
   vr = i64.add vt vptr\n\
@@ -5894,11 +5894,11 @@ block 0 (vph: i32) {\n\
 func (i32) -> (i64) {\n\
 block 0 (vph: i32) {\n\
   veight = i64.const 8\n\
-  vbuf = call.cap 13 2 (i64) -> (i64) vph (veight)\n\
+  vbuf = call.cap 268435456 2 (i64) -> (i64) vph (veight)\n\
   vfd0 = i64.const 0\n\
-  vn = call.cap 13 1 (i64, i64, i64) -> (i64) vph (vfd0, vbuf, veight)\n\
+  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vph (vfd0, vbuf, veight)\n\
   vfd1 = i64.const 1\n\
-  vw = call.cap 13 0 (i64, i64, i64) -> (i64) vph (vfd1, vbuf, vn)\n\
+  vw = call.cap 268435456 0 (i64, i64, i64) -> (i64) vph (vfd1, vbuf, vn)\n\
   return vn\n\
   }\n\
 }\n";
@@ -5908,7 +5908,7 @@ block 0 (vph: i32) {\n\
 func (i32) -> (i64) {\n\
 block 0 (vph: i32) {\n\
   vc = i64.const 42\n\
-  vx = call.cap 13 4 (i64) -> (i64) vph (vc)\n\
+  vx = call.cap 268435456 4 (i64) -> (i64) vph (vc)\n\
   vz = i64.const 0\n\
   return vz\n\
   }\n\
@@ -5940,10 +5940,10 @@ block 0 (vph: i32) {\n\
 func (i32) -> (i64) {\n\
 block 0 (vph: i32) {\n\
   vsz = i64.const 32\n\
-  va = call.cap 13 2 (i64) -> (i64) vph (vsz)\n\
-  vb = call.cap 13 2 (i64) -> (i64) vph (vsz)\n\
-  vf = call.cap 13 3 (i64) -> (i64) vph (va)\n\
-  vc = call.cap 13 2 (i64) -> (i64) vph (vsz)\n\
+  va = call.cap 268435456 2 (i64) -> (i64) vph (vsz)\n\
+  vb = call.cap 268435456 2 (i64) -> (i64) vph (vsz)\n\
+  vf = call.cap 268435456 3 (i64) -> (i64) vph (va)\n\
+  vc = call.cap 268435456 2 (i64) -> (i64) vph (vsz)\n\
   vcva = i64.sub vc va\n\
   vbva = i64.sub vb va\n\
   vk = i64.const 1000000\n\
@@ -6047,7 +6047,7 @@ block 0 (vph: i32) {\n\
   i32.store8 vpath vfch\n\
   vplen = i64.const 1\n\
   vflags = i64.const 66\n\
-  vfd = call.cap 13 5 (i64, i64, i64) -> (i64) vph (vpath, vplen, vflags)\n\
+  vfd = call.cap 268435456 5 (i64, i64, i64) -> (i64) vph (vpath, vplen, vflags)\n\
   a16 = i64.const 16400\n\
   cH = i32.const 72\n\
   i32.store8 a16 cH\n\
@@ -6058,14 +6058,14 @@ block 0 (vph: i32) {\n\
   cbang = i32.const 33\n\
   i32.store8 a18 cbang\n\
   vwlen = i64.const 3\n\
-  vw = call.cap 13 0 (i64, i64, i64) -> (i64) vph (vfd, a16, vwlen)\n\
+  vw = call.cap 268435456 0 (i64, i64, i64) -> (i64) vph (vfd, a16, vwlen)\n\
   vzero = i64.const 0\n\
-  vsk = call.cap 13 7 (i64, i64, i64) -> (i64) vph (vfd, vzero, vzero)\n\
+  vsk = call.cap 268435456 7 (i64, i64, i64) -> (i64) vph (vfd, vzero, vzero)\n\
   a32 = i64.const 16416\n\
   veight = i64.const 8\n\
-  vr = call.cap 13 1 (i64, i64, i64) -> (i64) vph (vfd, a32, veight)\n\
+  vr = call.cap 268435456 1 (i64, i64, i64) -> (i64) vph (vfd, a32, veight)\n\
   vfd1 = i64.const 1\n\
-  vso = call.cap 13 0 (i64, i64, i64) -> (i64) vph (vfd1, a32, vr)\n\
+  vso = call.cap 268435456 0 (i64, i64, i64) -> (i64) vph (vfd1, a32, vr)\n\
   vk = i64.const 1000000\n\
   vt = i64.mul vfd vk\n\
   vres = i64.add vt vr\n\
@@ -6116,9 +6116,9 @@ block 0 (vph: i32) {\n\
   vg = i32.const 103\n\
   i32.store8 vpath vg\n\
   vplen = i64.const 1\n\
-  vu = call.cap 13 8 (i64, i64) -> (i64) vph (vpath, vplen)\n\
+  vu = call.cap 268435456 8 (i64, i64) -> (i64) vph (vpath, vplen)\n\
   vflags = i64.const 0\n\
-  vo = call.cap 13 5 (i64, i64, i64) -> (i64) vph (vpath, vplen, vflags)\n\
+  vo = call.cap 268435456 5 (i64, i64, i64) -> (i64) vph (vpath, vplen, vflags)\n\
   vzero = i64.const 0\n\
   vneg = i64.sub vzero vo\n\
   vk = i64.const 1000\n\
@@ -6162,17 +6162,17 @@ block 0 (vph: i32) {\n\
   i32.store8 vp vf\n\
   vlen = i64.const 1\n\
   vflags = i64.const 577\n\
-  vfd = call.cap 13 5 (i64, i64, i64) -> (i64) vph (vp, vlen, vflags)\n\
+  vfd = call.cap 268435456 5 (i64, i64, i64) -> (i64) vph (vp, vlen, vflags)\n\
   vone = i64.const 1\n\
-  vd = call.cap 13 24 (i64, i64) -> (i64) vph (vfd, vone)\n\
+  vd = call.cap 268435456 24 (i64, i64) -> (i64) vph (vfd, vone)\n\
   vsz = i64.const 2\n\
-  vbuf = call.cap 13 2 (i64) -> (i64) vph (vsz)\n\
+  vbuf = call.cap 268435456 2 (i64) -> (i64) vph (vsz)\n\
   vY = i32.const 89\n\
   i32.store8 vbuf vY\n\
   vbuf1 = i64.add vbuf vone\n\
   voo = i32.const 111\n\
   i32.store8 vbuf1 voo\n\
-  vn = call.cap 13 0 (i64, i64, i64) -> (i64) vph (vone, vbuf, vsz)\n\
+  vn = call.cap 268435456 0 (i64, i64, i64) -> (i64) vph (vone, vbuf, vsz)\n\
   return vn\n\
   }\n\
 }\n";
@@ -6449,10 +6449,10 @@ func (i32) -> (i64) {\n\
 block 0 (vph: i32) {\n\
   vsig = i64.const 2\n\
   vh = i64.const 999\n\
-  vprev = call.cap 13 30 (i64, i64) -> (i64) vph (vsig, vh)\n\
+  vprev = call.cap 268435456 30 (i64, i64) -> (i64) vph (vsig, vh)\n\
   vz = i64.const 0\n\
-  vk = call.cap 13 31 (i64, i64) -> (i64) vph (vz, vsig)\n\
-  vc = call.cap 13 32 (i64) -> (i64) vph (vz)\n\
+  vk = call.cap 268435456 31 (i64, i64) -> (i64) vph (vz, vsig)\n\
+  vc = call.cap 268435456 32 (i64) -> (i64) vph (vz)\n\
   return vc\n\
   }\n\
 }\n";
@@ -6493,10 +6493,10 @@ block 0 (vph: i32) {\n\
   vH = i32.const 72\n\
   i32.store8 vp3 vH\n\
   vnlen = i64.const 4\n\
-  vptr = call.cap 13 11 (i64, i64) -> (i64) vph (vp, vnlen)\n\
+  vptr = call.cap 268435456 11 (i64, i64) -> (i64) vph (vp, vnlen)\n\
   vfd1 = i64.const 1\n\
   vfour = i64.const 4\n\
-  vw = call.cap 13 0 (i64, i64, i64) -> (i64) vph (vfd1, vptr, vfour)\n\
+  vw = call.cap 268435456 0 (i64, i64, i64) -> (i64) vph (vfd1, vptr, vfour)\n\
   return vptr\n\
   }\n\
 }\n";
@@ -6549,13 +6549,13 @@ block 0 (vph: i32) {\n\
   vpc = i32.const 112\n\
   i32.store8 vp3 vpc\n\
   vplen = i64.const 4\n\
-  vcd = call.cap 13 10 (i64, i64) -> (i64) vph (vp, vplen)\n\
+  vcd = call.cap 268435456 10 (i64, i64) -> (i64) vph (vp, vplen)\n\
   vbuf = i64.const 16416\n\
   veight = i64.const 8\n\
-  vgc = call.cap 13 9 (i64, i64) -> (i64) vph (vbuf, veight)\n\
+  vgc = call.cap 268435456 9 (i64, i64) -> (i64) vph (vbuf, veight)\n\
   vfd1 = i64.const 1\n\
   vfour = i64.const 4\n\
-  vw = call.cap 13 0 (i64, i64, i64) -> (i64) vph (vfd1, vbuf, vfour)\n\
+  vw = call.cap 268435456 0 (i64, i64, i64) -> (i64) vph (vfd1, vbuf, vfour)\n\
   vk = i64.const 1000000\n\
   vtt = i64.mul vcd vk\n\
   vr = i64.add vtt vgc\n\

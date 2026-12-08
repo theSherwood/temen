@@ -186,12 +186,14 @@ impl CapHandler for CapRouter {
     fn host_procs_park(&self) -> crate::OpParks {
         let mut acc = crate::OpParks::Never;
         for (&(tid, _), h) in &self.by_type_handle {
-            if tid == temen_ir::cap_id::HOST_PROC {
+            if temen_ir::is_non_builtin_iface(tid) {
                 acc = acc.join(h.host_procs_park());
             }
         }
-        if let Some(h) = self.by_type.get(&temen_ir::cap_id::HOST_PROC) {
-            acc = acc.join(h.host_procs_park());
+        for (&tid, h) in &self.by_type {
+            if temen_ir::is_non_builtin_iface(tid) {
+                acc = acc.join(h.host_procs_park());
+            }
         }
         if let Some(ref fb) = self.fallback {
             acc = acc.join(fb.host_procs_park());

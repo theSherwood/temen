@@ -12851,7 +12851,7 @@ block 0 (v0: i64) {
              func (i32) -> (i64) {\n\
              block 0 (vh: i32) {\n\
                v0 = i64.const 0\n\
-               vr = call.cap 13 0 (i64) -> (i64) vh (v0)\n\
+               vr = call.cap 268435456 0 (i64) -> (i64) vh (v0)\n\
                return vr\n\
              }\n\
              }\n",
@@ -12870,7 +12870,7 @@ block 0 (v0: i64) {
             initial_grants: vec![crate::InitialGrant {
                 name: "race".into(),
                 kind: crate::GrantKind::Host {
-                    type_id: temen_ir::cap_id::HOST_PROC,
+                    type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                     inner_handle: 1,
                 },
             }],

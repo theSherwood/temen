@@ -403,7 +403,7 @@ block 0 () {{
   vkid = self.resolve vkp vkl
   vtp = i64.const 16448
   vtl = i64.const 5
-  vroot = call.cap 13 7 (i64, i64) -> (i64) vcap (vtp, vtl)
+  vroot = call.cap 268435456 7 (i64, i64) -> (i64) vcap (vtp, vtl)
 {grant}  vr0 = i64.const {REC}
   i32.store vr0 vkid offset=8
   i32.store vr0 vbud offset=12
@@ -445,7 +445,7 @@ block 0 (v0: i64) {
   vcap = self.resolve vcp vcl
   vp = i64.const 16448
   vl = i64.const 5
-  vr = call.cap 13 7 (i64, i64) -> (i64) vcap (vp, vl)
+  vr = call.cap 268435456 7 (i64, i64) -> (i64) vcap (vp, vl)
   return vr
   }
 }

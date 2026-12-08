@@ -39,7 +39,7 @@ block 0 (v0: i64) {
   vp0 = i64.const 16384
   vl2 = i64.const 2
   vh = self.resolve vp0 vl2
-  vr = call.cap 13 0 (i64) -> (i64) vh (vp0)
+  vr = call.cap 268435456 0 (i64) -> (i64) vh (vp0)
   return vr
   }
 }
@@ -132,7 +132,7 @@ impl CapHandler for CounterCap {
         _args: &[i64],
         _mem: Option<&dyn GuestMem>,
     ) -> CapOutcome {
-        if type_id != cap_id::HOST_PROC {
+        if type_id != cap_id::GUEST_IMPL_BASE {
             return CapOutcome::Ready(vec![temen_ir::errno::ENOSYS]);
         }
         let mut c = self.counter.lock().unwrap();
@@ -205,7 +205,7 @@ fn run_engine(m: &temen_ir::Module, entry: u32, sp: i64, cranelift: bool) -> (i6
             InitialGrant {
                 name: "fs".into(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: 0,
                 },
             },

@@ -498,7 +498,7 @@ block 0 (vstop: i32, vout: i32) {
   vk = cont.new vf vsp
   vz = i64.const 0
   vs, vx = cont.resume vk vz
-  vq = call.cap 13 0 (i64) -> (i64) vstop (vz)
+  vq = call.cap 268435456 0 (i64) -> (i64) vstop (vz)
   vbuf = i64.const 66100
   vc = i32.const 120
   i32.store8 vbuf vc

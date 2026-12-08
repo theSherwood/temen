@@ -591,11 +591,13 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
                         "live Offer/LiveImpl handle",
                     ));
                 }
-                CapKind::Host {
-                    type_id: temen_ir::cap_id::HOST_PROC,
-                    ..
-                } if entry.label.as_deref().is_none_or(str::is_empty) => {
-                    return Err(RuntimeSnapshotError::NonDurable("unnamed HostProc handle"));
+                CapKind::Host { type_id, .. }
+                    if temen_ir::is_non_builtin_iface(*type_id)
+                        && entry.label.as_deref().is_none_or(str::is_empty) =>
+                {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "unnamed host capability handle",
+                    ));
                 }
                 CapKind::PipeEnd(end) => {
                     let p = end.pipe();

@@ -1527,6 +1527,11 @@ pub struct BounceHost {
     /// inside the bounce, as the op stops it interpreted. Executor 2's bounces can, each task
     /// owning a thread; the pump's region bounces cannot, its other tasks waiting behind them.
     pub parks: bool,
+    /// `#3263` — true when the domain holds no `LiveOffer` / `AnimatedOffer` and no parking host
+    /// capability, so calls through non-builtin interfaces (`>= cap_id::GUEST_IMPL_BASE`) complete
+    /// synchronously inside a bounce without parking on a server domain. Defaults to `false`
+    /// (fail-closed: assumes a `GUEST_IMPL_BASE..` call may reach a live server).
+    pub sync_only_ifaces: bool,
 }
 
 /// Per function: can a cross-tier bounce *into* it be completed by the nested drive that services
@@ -1592,7 +1597,7 @@ fn bounce_serviceable(m: &Module, host: BounceHost) -> Vec<bool> {
     // #1627: in spill mode every emitted frame beneath a bounce has pushed its live words, so a
     // bounce into `gc.roots` scans them (`CoopRun::bounce`'s `spill`) and that seed drops.
     let _ = host.spill;
-    let refused = |f: &Func| serves_or_calls_a_server(f);
+    let refused = |f: &Func| serves_or_calls_a_server(f, !host.sync_only_ifaces);
     let schedules = |f: &Func| f.uses_threads() || f.uses_futex() || starts_or_joins(f);
     let a_fiber_may_stop = m.funcs.iter().any(|f| refused(f) || schedules(f));
     reaches(m, |f| {
@@ -1624,17 +1629,13 @@ fn starts_or_joins(f: &Func) -> bool {
 }
 
 /// #744 — whether `f` serves calls or makes one to a server: `svc.wait` parks its task until a
-/// client calls, and a call through a guest-declared interface may reach a live offer, then parks
-/// its task until the serving domain replies. `drive_nested` hands back neither, whatever its host.
-/// `svc.poll` does complete in a bounce, but it must refuse beneath a running handler (#2160), and
-/// a bounce cannot see a handler beneath it. A guest interface is one interned at or above
-/// [`cap_id::GUEST_IMPL_BASE`]; a guest that serves a built-in shape still falls to the bounce's
-/// refusal, as before.
-fn serves_or_calls_a_server(f: &Func) -> bool {
+/// client calls, and a call through a non-builtin interface (`>= cap_id::GUEST_IMPL_BASE`) may
+/// reach a live offer and park its task unless `include_ifaces` is false (`sync_only_ifaces`).
+fn serves_or_calls_a_server(f: &Func, include_ifaces: bool) -> bool {
     f.blocks.iter().flat_map(|b| &b.insts).any(|i| match i {
         Inst::CapCall(c) => {
             temen_ir::durable_abi::is_serve_op(c.type_id, c.op)
-                || (cap_id::GUEST_IMPL_BASE..temen_ir::CAP_DYN_TYPE_ID).contains(&c.type_id)
+                || (include_ifaces && temen_ir::is_non_builtin_iface(c.type_id))
         }
         _ => false,
     })
@@ -2871,6 +2872,7 @@ pub fn compile_module_tierup_live(
     let host = BounceHost {
         spill: false,
         parks,
+        sync_only_ifaces: false,
     };
     compile_module_tierup_inner(
         m,

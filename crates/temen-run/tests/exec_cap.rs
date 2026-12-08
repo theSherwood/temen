@@ -31,11 +31,11 @@ block 0 () {
   vap = i64.const 16392
   val = i64.const 7
   vz = i64.const 0
-  vjob = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)
+  vjob = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)
   vbuf = i64.const 16416
   vcap = i64.const 16
-  vn = call.cap 13 1 (i64, i64, i64) -> (i64) vh (vjob, vbuf, vcap)
-  vs = call.cap 13 3 (i64) -> (i64) vh (vjob)
+  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh (vjob, vbuf, vcap)
+  vs = call.cap 268435456 3 (i64) -> (i64) vh (vjob)
   vw = call.import 0 (vbuf, vn)
   vhund = i64.const 100
   vmul = i64.mul vs vhund
@@ -199,11 +199,11 @@ block 0 () {
   val = i64.const 3
   vsp = i64.const 16400
   vsl = i64.const 2
-  vjob = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vsp, vsl)
+  vjob = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vsp, vsl)
   vbuf = i64.const 16416
   vcap = i64.const 16
-  vn = call.cap 13 1 (i64, i64, i64) -> (i64) vh (vjob, vbuf, vcap)
-  vs = call.cap 13 3 (i64) -> (i64) vh (vjob)
+  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh (vjob, vbuf, vcap)
+  vs = call.cap 268435456 3 (i64) -> (i64) vh (vjob)
   vw = call.import 0 (vbuf, vn)
   vhund = i64.const 100
   vmul = i64.mul vs vhund
@@ -281,7 +281,7 @@ fn a_trapping_domain_program_is_a_failed_run_not_a_trap() {
            vap = i64.const 16392\n\
            val = i64.const 4\n\
            vz = i64.const 0\n\
-           vjob = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)\n\
+           vjob = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)\n\
            vzero = i64.const 0\n\
            vfailed = i64.lt_s vjob vzero\n\
            call.import 0 (vfailed)\n\
@@ -369,7 +369,7 @@ fn a_program_outside_the_allowlist_is_refused_not_trapped() {
            vap = i64.const 16392\n\
            val = i64.const 6\n\
            vz = i64.const 0\n\
-           vjob = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)\n\
+           vjob = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (vap, val, vz, vz)\n\
            vzero = i64.const 0\n\
            vrefused = i64.lt_s vjob vzero\n\
            call.import 0 (vrefused)\n\

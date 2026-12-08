@@ -43,7 +43,7 @@ block 0 (v0: i64) {
   vp0 = i64.const 16384
   vl2 = i64.const 2
   vh = self.resolve vp0 vl2
-  vr = call.cap 13 0 (i64) -> (i64) vh (vp0)
+  vr = call.cap 268435456 0 (i64) -> (i64) vh (vp0)
   return vr
   }
 }
@@ -79,7 +79,7 @@ fn granted_cfg(counter: Arc<Mutex<i64>>, back: Arc<Region>, seed: bool) -> RunCo
         initial_grants: vec![InitialGrant {
             name: "fs".into(),
             kind: GrantKind::Host {
-                type_id: 13,
+                type_id: 268435456,
                 inner_handle: 0,
             },
         }],

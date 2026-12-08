@@ -546,6 +546,7 @@ fn a_host_whose_bounce_parks_serves_the_futex_callee() {
     let parks = BounceHost {
         spill: false,
         parks: true,
+        ..BounceHost::default()
     };
     let (_, served) = compile_module_tierup_b2(&m, false, 10, parks).expect("B2 emit");
     assert_eq!(
@@ -606,6 +607,7 @@ fn outlined_scheduler_ops_keep_a_spawning_loop_emitted_where_bounces_park() {
     let parks = BounceHost {
         spill: false,
         parks: true,
+        ..BounceHost::default()
     };
     // Unoutlined, the spawner is outside the emitter's subset whatever the host.
     let (_, unoutlined) = compile_module_tierup_b2(&m, false, 10, parks).expect("B2 emit");
@@ -690,6 +692,7 @@ fn a_resume_is_a_seed_where_a_fiber_may_stop() {
         BounceHost {
             spill: false,
             parks: true,
+            ..BounceHost::default()
         },
     ] {
         let (_, stops) = compile_module_tierup_b2(&notify, false, 10, host).expect("B2 emit");

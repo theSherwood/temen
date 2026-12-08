@@ -233,11 +233,11 @@ impl ProbeBox {
         let inner = self.next_inner;
         self.next_inner += 1;
         self.router_entries
-            .push((cap_id::HOST_PROC, inner, handler));
+            .push((cap_id::GUEST_IMPL_BASE, inner, handler));
         self.push_grant(
             name,
             GrantKind::Host {
-                type_id: cap_id::HOST_PROC,
+                type_id: cap_id::GUEST_IMPL_BASE,
                 inner_handle: inner,
             },
         )
@@ -646,8 +646,8 @@ pub fn rows() -> Vec<Row> {
             }],
         ),
         row(
-            Capability::HostProc,
-            c::HOST_PROC,
+            Capability::HostIface,
+            c::GUEST_IMPL_BASE,
             &[0],
             &[
                 || {

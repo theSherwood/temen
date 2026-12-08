@@ -89,7 +89,7 @@ fn import_runs_when_bound() {
         cfg.initial_grants.push(InitialGrant {
             name: "ext_double.0.m".into(),
             kind: GrantKind::Host {
-                type_id: temen_ir::cap_id::HOST_PROC,
+                type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle: 0,
             },
         });

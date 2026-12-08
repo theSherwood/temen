@@ -19,7 +19,7 @@ block 0 () {
   vl = i64.const 3
   vh = self.resolve vp vl
   vfive = i64.const 5
-  vr = call.cap 13 1 (i64) -> (i64) vh (vfive)
+  vr = call.cap 268435456 1 (i64) -> (i64) vh (vfive)
   vc = i32.wrap_i64 vr
   return vc
   }

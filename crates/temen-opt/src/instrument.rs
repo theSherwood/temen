@@ -329,7 +329,7 @@ mod tests {
     // Embedders discover it with a scratch grant rather than hard-coding; this pins the test's host
     // setup below.
     const SPEC: MemHookSpec = MemHookSpec {
-        type_id: 13,
+        type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
         handle: 1 << 10,
     };
 
@@ -463,7 +463,7 @@ mod tests {
         );
         let mut router = CapRouter::new();
         router.route_handle(
-            temen_ir::cap_id::HOST_PROC,
+            temen_ir::cap_id::GUEST_IMPL_BASE,
             1,
             Arc::new(HookRecorder(Arc::clone(&events))),
         );
@@ -481,7 +481,7 @@ mod tests {
                 initial_grants: vec![InitialGrant {
                     name: "hook".into(),
                     kind: GrantKind::Host {
-                        type_id: temen_ir::cap_id::HOST_PROC,
+                        type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                         inner_handle: 1,
                     },
                 }],

@@ -138,7 +138,7 @@ block 0 () {
   vh32 = i32.wrap_i64 vh
   va = i64.const 100
   vb = i64.const 23
-  vres = call.cap 13 0 (i64, i64) -> (i64) vh32 (va, vb)
+  vres = call.cap 268435456 0 (i64, i64) -> (i64) vh32 (va, vb)
   return vres
 }
 }
@@ -608,7 +608,7 @@ block 0 () {
   vh_o = i32.wrap_i64 vh_o64
   vp = i64.const 32800
   vlen = i64.const 3
-  vn = call.cap 13 0 (i64, i64) -> (i64) vh_u (vp, vlen)
+  vn = call.cap 268435456 0 (i64, i64) -> (i64) vh_u (vp, vlen)
   vw = call.cap 0 1 (i64, i64) -> (i64) vh_o (vp, vn)
   return vw
 }
@@ -661,15 +661,15 @@ block 0 () {
   vp_path = i64.const 32800
   vn_path = i64.const 8
   vflags = i64.const 19
-  vfd = call.cap 13 0 (i64, i64, i64) -> (i64) vh_fs (vp_path, vn_path, vflags)
+  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vh_fs (vp_path, vn_path, vflags)
   vp_data = i64.const 32816
   vn_data = i64.const 5
-  vw = call.cap 13 2 (i64, i64, i64) -> (i64) vh_fs (vfd, vp_data, vn_data)
+  vw = call.cap 268435456 2 (i64, i64, i64) -> (i64) vh_fs (vfd, vp_data, vn_data)
   vz = i64.const 0
-  vs = call.cap 13 3 (i64, i64, i64) -> (i64) vh_fs (vfd, vz, vz)
+  vs = call.cap 268435456 3 (i64, i64, i64) -> (i64) vh_fs (vfd, vz, vz)
   vp_buf = i64.const 33000
-  vr = call.cap 13 1 (i64, i64, i64) -> (i64) vh_fs (vfd, vp_buf, vn_data)
-  vc = call.cap 13 4 (i64) -> (i64) vh_fs (vfd)
+  vr = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh_fs (vfd, vp_buf, vn_data)
+  vc = call.cap 268435456 4 (i64) -> (i64) vh_fs (vfd)
   vo = call.cap 0 1 (i64, i64) -> (i64) vh_out (vp_buf, vr)
   return vo
 }
@@ -738,13 +738,13 @@ block 0 () {
   vp_cmd = i64.const 32800
   vn_cmd = i64.const 5
   vz = i64.const 0
-  vjob = call.cap 13 0 (i64, i64, i64, i64) -> (i64) vh_ex (vp_cmd, vn_cmd, vz, vz)
+  vjob = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh_ex (vp_cmd, vn_cmd, vz, vz)
   vp_buf = i64.const 33000
   vcap = i64.const 64
-  vn = call.cap 13 1 (i64, i64, i64) -> (i64) vh_ex (vjob, vp_buf, vcap)
+  vn = call.cap 268435456 1 (i64, i64, i64) -> (i64) vh_ex (vjob, vp_buf, vcap)
   vw = call.cap 0 1 (i64, i64) -> (i64) vh_out (vp_buf, vn)
-  vst = call.cap 13 3 (i64) -> (i64) vh_ex (vjob)
-  vc = call.cap 13 4 (i64) -> (i64) vh_ex (vjob)
+  vst = call.cap 268435456 3 (i64) -> (i64) vh_ex (vjob)
+  vc = call.cap 268435456 4 (i64) -> (i64) vh_ex (vjob)
   return vst
 }
 }
@@ -820,7 +820,7 @@ block 0 () {
   vh = i32.wrap_i64 vh64
   vbadfd = i64.const 999
   vhow = i64.const 2
-  vrc = call.cap 13 3 (i64, i64) -> (i64) vh (vbadfd, vhow)
+  vrc = call.cap 268435456 3 (i64, i64) -> (i64) vh (vbadfd, vhow)
   return vrc
 }
 }
@@ -1421,10 +1421,10 @@ block 0 () {
   vp_p = i64.const 16400
   vl_p = i64.const 8
   vflags = i64.const 3
-  vfd = call.cap 13 0 (i64, i64, i64) -> (i64) vh_fs (vp_p, vl_p, vflags)
+  vfd = call.cap 268435456 0 (i64, i64, i64) -> (i64) vh_fs (vp_p, vl_p, vflags)
   vz = i64.const 0
   vlen = i64.const 65536
-  vrh64 = call.cap 13 13 (i64, i64, i64) -> (i64) vh_fs (vfd, vz, vlen)
+  vrh64 = call.cap 268435456 13 (i64, i64, i64) -> (i64) vh_fs (vfd, vz, vlen)
   vrh = i32.wrap_i64 vrh64
   vaddr = i64.const 65536
   vprot = i32.const 3
@@ -1488,7 +1488,7 @@ block 0 () {
   vl = i64.const 3
   vh = self.resolve vp vl
   varg = i64.const 7
-  vr = call.cap 13 1 (i64) -> (i64) vh (varg)
+  vr = call.cap 268435456 1 (i64) -> (i64) vh (varg)
   vc = i32.wrap_i64 vr
   return vc
 }

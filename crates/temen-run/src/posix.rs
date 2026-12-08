@@ -36,7 +36,7 @@ fn posix_cap_inner(
 ) -> (HostCap, Posix) {
     let posix = Posix::new_runtime(heap_base, heap_end, stdin);
     let cap = HostCap::from_runtime(
-        temen_ir::cap_id::HOST_PROC,
+        temen_ir::cap_id::GUEST_IMPL_BASE,
         0,
         crate::runtime_bridge::RuntimeGrant::Posix {
             posix: posix.clone(),

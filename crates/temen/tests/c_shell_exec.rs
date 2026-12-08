@@ -93,7 +93,7 @@ static long slen(char *s){ long n=0; while(s[n]) n++; return n; }
 static long scratch[32];   /* the spawn record + one grant record */
 static long argsbuf[64];   /* the command's §3e args: {argc, envc} then packed argv[1..] */
 int main(int argc, char **argv){
-  int hf = vm_cap_of(13);   /* HOST_PROC = 13: the embedder's exec host fn */
+  int hf = vm_cap_of(0x10000000);   /* GUEST_IMPL_BASE: the embedder's exec host fn */
   long out = exec_stdout(hf);
   if (argc < 2) return 1;
   long mod = exec_lookup(hf, argv[1], slen(argv[1]));
@@ -137,7 +137,7 @@ long exec_stdout(int h);
 long exec_lookup(int h, char *name, long len);
 static long scratch[32];
 int main(int argc, char **argv){
-  int hf = vm_cap_of(13);
+  int hf = vm_cap_of(0x10000000);
   long out = exec_stdout(hf);
   long mod = exec_lookup(hf, "echo", 4);
   vm_grant g[1];
@@ -197,8 +197,14 @@ impl CapHandler for ExecHost {
 fn link_shim(name: &str) -> Option<Resolved> {
     let cap = match name {
         "stream_write" => ResolvedCap { type_id: 0, op: 1 },
-        "exec_stdout" => ResolvedCap { type_id: 13, op: 0 },
-        "exec_lookup" => ResolvedCap { type_id: 13, op: 1 },
+        "exec_stdout" => ResolvedCap {
+            type_id: 268435456,
+            op: 0,
+        },
+        "exec_lookup" => ResolvedCap {
+            type_id: 268435456,
+            op: 1,
+        },
         _ => return None,
     };
     Some(Resolved::Cap(cap))
@@ -244,7 +250,7 @@ fn run(
     let std_pb = StdPowerbox::new(Vec::new());
     let exec_cap: Arc<dyn CapHandler> = Arc::new(ExecHost { out_h, echo_h });
     let mut router = CapRouter::new();
-    router.route_type(cap_id::HOST_PROC, exec_cap);
+    router.route_type(cap_id::GUEST_IMPL_BASE, exec_cap);
     router.with_fallback(std_pb.clone());
 
     let cfg = RunConfig {
@@ -281,7 +287,7 @@ fn run(
             InitialGrant {
                 name: "exec".into(),
                 kind: GrantKind::Host {
-                    type_id: cap_id::HOST_PROC,
+                    type_id: cap_id::GUEST_IMPL_BASE,
                     inner_handle: 0,
                 },
             },

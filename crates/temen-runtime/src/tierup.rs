@@ -132,7 +132,7 @@ impl ImageCensus {
             c.parks |= Self::may_park(i);
             if let Inst::CapCall(call) = i {
                 let (type_id, op) = (call.type_id, call.op);
-                c.host_call |= type_id == cap_id::HOST_PROC;
+                c.host_call |= temen_ir::is_non_builtin_iface(type_id);
                 c.stream_read |= type_id == cap_id::STREAM && op == 0;
                 c.stream_write |= type_id == cap_id::STREAM && op == 1;
                 c.page_op |= type_id == cap_id::ADDRESS_SPACE && op <= 2;
@@ -151,8 +151,8 @@ impl ImageCensus {
                 | cap_id::POST
                 | cap_id::CODE
                 | cap_id::ATTESTER
-                | cap_id::HOST_PROC
                 | temen_ir::CAP_ATTEST_TYPE_ID => false,
+                t if temen_ir::is_non_builtin_iface(t) => false,
                 temen_ir::CAP_SELF_TYPE_ID => matches!(
                     c.op & 0xFF,
                     temen_ir::self_op::SVC_WAIT
@@ -250,6 +250,13 @@ fn image_parks(pb: &Powerbox, caps: &dyn CapHandler, m: &Module, census: &ImageC
     }
 
     if census.host_call {
+        if pb
+            .caps
+            .live()
+            .any(|(_, e)| matches!(e.kind, CapKind::LiveOffer(_) | CapKind::AnimatedOffer(_)))
+        {
+            return Parks::Otherwise;
+        }
         match caps.host_procs_park() {
             OpParks::Never => {}
             OpParks::OnChildren | OpParks::OnHost => has_suspendable = true,

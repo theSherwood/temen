@@ -47,7 +47,7 @@ block 0 () {{
   vpl = i64.const 4
   vflags = i64.const {flags}
   vz = i64.const 0
-  vfd = call.cap 13 {open} (i64, i64, i64, i64) -> (i64) vfs (vp, vpl, vflags, vz)
+  vfd = call.cap 268435456 {open} (i64, i64, i64, i64) -> (i64) vfs (vp, vpl, vflags, vz)
   vneg = i64.lt_s vfd vz
   br_if vneg 1(vfd) 2(vfs, vfd)
 }}
@@ -57,7 +57,7 @@ block 1 (verr: i64) {{
 block 2 (vfs2: i32, vfd2: i64) {{
   voff = i64.const 0
   vlen = i64.const 4096
-  vm = call.cap 13 {map} (i64, i64, i64) -> (i64) vfs2 (vfd2, voff, vlen)
+  vm = call.cap 268435456 {map} (i64, i64, i64) -> (i64) vfs2 (vfd2, voff, vlen)
   return vm
   }}
 }}
