@@ -206,12 +206,14 @@ and the smallest. The true statement:
 > **Verified(module) ∧ Correct(JIT) ∧ Correct(runtime/memory-model) ∧
 > Correct(host OS + MMU + CPU) ⟹ escape-free.**
 
-The dominant escape-TCB component is the **JIT** (Cranelift + our trap-confinement lowering +
-our CLIF generation), not the verifier. Stating this is the point: it puts the risk
-where it actually lives (§18). Cranelift's verifier checks our CLIF, and the CLIF Cranelift's
-passes hand its backend, on every compile (D68). A machine-code validator checks what the backend
-emits (#2481, below), but until it fails closed (#2603) it only logs, so the backend is still
-escape-TCB.
+The dominant escape-TCB component is the **JIT** (Cranelift + our single `emit_confine`
+trap-confinement gate + our CLIF generation), not the verifier. Stating this is the point: it puts
+the risk where it actually lives (§18). Cranelift's verifier checks our CLIF, and the CLIF
+Cranelift's passes hand its backend, on every compile (D68). Every `JITModule::define_function_bytes`
+call passes through `validate::define_checked(&CheckedCode)` — **fail-closed on x86-64 SysV**
+(`#2536`/`#2603`/`#3213`, with Windows x86-64 `#2820` and aarch64 `#2642` tracked through the same
+gate). On the browser target, wasm32 foreign-window minting and indirect function-table dispatch
+are encapsulated inside `temen-mem::wasm_foreign` (`#3211`).
 
 ### What "escape-free" buys — the load-bearing theorem
 Even a guest with **arbitrary write access to its entire window** (conceded — §1
@@ -539,68 +541,73 @@ review, fuzzing infra, audit), tracked as open-ended in §18.
   structured-control-flow straitjacket. This is a direct target for LLVM-style
   producers and feeds register allocation directly in the JIT.
 
-### Four backends, one observable behavior (the parity invariant)  [SETTLED]
-The same verified IR is executed by **four backends** — each a distinct *execution
-strategy* (how IR becomes execution), each with a distinct job. This is the canonical
-naming; use these names (see "Naming standard" below).
+### Four backends, one runtime kernel, one observable behavior (the parity invariant)  [SETTLED]
+The same verified IR is executed by **four backends** — each a distinct *execution strategy* (how
+IR becomes execution), each with a distinct job. Production execution rides **one shared runtime
+kernel** (`temen-kernel` + `temen-runtime`, `#3187` / `#3191`) across `RunMode::{Cooperative,
+Parallel}`, eliminating the deleted legacy per-engine runtimes (`temen-interp`'s 45k-line tree-walk
+runtime and `temen-jit`'s 16k-line `os_thread_rt`/`child_exec`/`instantiator_rt`/`fiber_rt`/
+`jit_proc`/`native_scope` stack). This is the canonical naming; use these names (see "Naming
+standard" below).
 
-1. **tree-walk interpreter** (`temen_interp::run`/`run_with_host`; crate `temen-interp`) —
-   walks the SSA IR data structure directly. This is the reference **oracle**:
-   escape-TCB, `#![forbid(unsafe_code)]`, total and panic-free *even on unverified
-   input* (so it is safe to drive from a fuzzer, §18). Correctness is defined *here*.
-2. **bytecode interpreter** (`temen_interp::bytecode`; crate `temen-interp`) — the IR
-   lowered to a flat, operand-resolved bytecode with threaded dispatch and its own
-   single-OS-thread cooperative scheduler; also `#![forbid(unsafe_code)]`. It is
-   faster than the tree-walker and is the **portable** execution path for targets
-   where a JIT is unavailable, and the JIT-not-viable fallback generally.
-3. **Cranelift JIT** (crate `temen-jit`) — the production native **speed** path (§9).
-4. **wasm-JIT** (crate `temen-wasm-jit`) — emits WebAssembly
-   from the IR so hot guest compute runs on a wasm engine's optimizing tiers (§21,
-   `BROWSER.md`). Fail-closed like the Cranelift JIT: anything outside its subset
-   (`Error::Unsupported`) stays on the bytecode interpreter, which drives. It is a
-   **leaf accelerator, not a peer driver** — it never runs concurrency/cap-call/fiber
-   ops itself; those fold to the bytecode interpreter underneath it.
+1. **`OpOracle`** (`temen_interp::run`; crate `temen-interp`, ~2.8k lines) — walks the SSA IR
+   directly. This is the stateless pure-IR reference **oracle**: `#![forbid(unsafe_code)]`, total
+   and panic-free *even on unverified input* (safe to drive from a fuzzer, §18). Together with
+   `temen-spec`, it defines pure-IR op, trap, linear-memory, `setjmp`/`longjmp`, and IR-anchored
+   fuel semantics. It carries no `Host`, no capabilities, no concurrency runtime, and no durability
+   (host/concurrency ops fail closed with `CapFault`/`FiberFault`/`ThreadFault`).
+2. **bytecode interpreter** (`Engine::Bytecode`; crate `temen-bytecode`) — the IR lowered to a
+   flat, operand-resolved bytecode with threaded dispatch (`#![forbid(unsafe_code)]`), driven by
+   `temen-runtime`. It is the **portable** production path (native + browser/wasm64) and backs
+   `RuntimeDebugSession` (`temen-dap`).
+3. **Cranelift JIT** (`Engine::Cranelift`; crate `temen-jit`) — the production native **speed**
+   path (§9), driven by the same `temen-runtime` kernel.
+4. **wasm-JIT** (`Engine::WasmJit`; crate `temen-wasm-jit`) — emits WebAssembly from the IR so hot
+   guest compute runs on a wasm engine's optimizing tiers (§21, `BROWSER.md`). Fail-closed like the
+   Cranelift JIT: anything outside its subset (`Error::Unsupported`) stays on `Engine::Bytecode`,
+   which drives it. It is a **leaf accelerator, not a peer driver** — it never runs
+   concurrency/cap-call/fiber ops itself; those fold to `Engine::Bytecode` underneath it.
 
-> **Invariant:** on every verified module, all four backends produce **identical
-> observable behavior** — same results, same trap kind, same final memory window.
+> **Invariant:** on every verified pure-IR module, all four backends produce **identical observable
+> behavior** — same results, same trap kind, same final memory window, same IR-anchored fuel
+> safepoints; and on every runtime protocol (threads, fibers, futexes, §14 children, offers/serve,
+> signals, durability), `Engine::Bytecode` and `Engine::Cranelift` share **one** `temen-runtime`
+> implementation (INVARIANTS #9/#15).
 
-**Backend ≠ platform.** *Execution strategy* (the four backends above) is orthogonal
-to *platform* — where the engine runs: **native** vs **browser** (a wasm host). Each
-platform runs a subset of the backends: native runs {tree-walk, bytecode, Cranelift
-JIT}; browser runs {bytecode, wasm-JIT}. In particular the **bytecode interpreter
-compiled to wasm64** and shipped in the browser (§21, `browser/`) is *not* a fifth
-backend — it is backend 2 on the browser platform. Do not confuse this *outbound*
-direction (the VM compiled *to* wasm) with the inbound `temen-wasm` frontend (wasm bytes
-→ IR, §20), nor with the wasm-JIT (IR → wasm bytes).
+**Backend ≠ platform.** *Execution strategy* (the four backends above) is orthogonal to
+*platform* — where the engine runs: **native** vs **browser** (a wasm host). Each platform runs a
+subset of the backends: native runs {`OpOracle`, `bytecode`, `cranelift`}; browser runs
+{`bytecode`, `wasm-jit`}. In particular `temen-runtime` + `temen-bytecode` compiled to wasm32/wasm64
+and shipped in the browser (§21, `browser/`) is *not* a fifth backend — it is backend 2 on the
+browser platform. Do not confuse this *outbound* direction (the VM compiled *to* wasm) with the
+inbound `temen-wasm` frontend (wasm bytes → IR, §20), nor with the wasm-JIT (IR → wasm bytes).
 
-**Naming standard.** Because there are now two JITs, **never write bare "JIT"** — it is
-ambiguous. Say **"Cranelift JIT"** (backend 3, `temen-jit`; "native JIT" acceptable) or
-**"wasm-JIT"** (backend 4, `temen-wasm-jit`). "oracle" names a *role* (whichever engine
-is authoritative — almost always the tree-walk interpreter), never a specific backend.
-"bytecode in wasm" / "interpreter-in-wasm" names backend 2 on the browser *platform*,
-never backend 4. Short ids: `tree-walk`, `bytecode`, `cranelift`, `wasm-jit`; platforms
-`native`, `browser`.
+**Naming standard.** Because there are now two JITs, **never write bare "JIT"** — it is ambiguous.
+Say **"Cranelift JIT"** (backend 3, `temen-jit`; "native JIT" acceptable) or **"wasm-JIT"**
+(backend 4, `temen-wasm-jit`). "oracle" names a *role* (`OpOracle` + `temen-spec` for pure IR),
+never a specific production runtime. "bytecode in wasm" / "interpreter-in-wasm" names backend 2 on
+the browser *platform*, never backend 4. Short ids: `op-oracle` (historical `tree-walk`),
+`bytecode`, `cranelift`, `wasm-jit`; platforms `native`, `browser`.
 
-The **tree-walk interpreter is the root oracle** against which every fast backend is
-continuously differential-tested:
-- the **bytecode interpreter is held bit-exact** against it (shared semantic helpers →
-  results, trap kind, *and* float/NaN bits all identical; `crates/temen/tests/bytecode_diff.rs`
-  — "the gate that must stay green before the bytecode path is made a default");
-- the **Cranelift JIT is held exact** against it *modulo* cross-backend float-NaN bit
-  patterns, which are host-defined and deliberately unpinned (§3b;
-  `crates/temen/tests/jit_diff.rs`);
-- the **wasm-JIT is held against the tree-walk oracle** the same way — NaN-insensitive,
-  since the wasm engine's NaN propagation is likewise host-defined — on its supported
-  subset (`crates/temen-wasm-jit/tests/differential.rs` and the sibling `mixed`/`cross_tier`/
-  `entry_data`/`simd` gates, whose `oracle()` helpers run `temen_interp::run`; the cross-tier
-  interp-leaf drivers still run on the bytecode engine, since that is the production
-  behavior under test, not the oracle).
+**`OpOracle` is the root pure-IR oracle** against which every fast backend is continuously
+differential-tested:
+- the **bytecode interpreter is held bit-exact** against it (results, trap kind, remaining fuel,
+  *and* float/NaN bits all identical; `crates/temen/tests/bytecode_diff.rs`);
+- the **Cranelift JIT is held exact** against it *modulo* cross-backend float-NaN bit patterns,
+  which are host-defined and deliberately unpinned (§3b; `crates/temen/tests/jit_diff.rs`);
+- the **wasm-JIT is held against `OpOracle`** the same way — NaN-insensitive, since the wasm
+  engine's NaN propagation is likewise host-defined — on its supported subset
+  (`crates/temen-wasm-jit/tests/differential.rs` and sibling `mixed`/`cross_tier`/`entry_data`/
+  `simd` gates, whose `oracle()` helpers run `temen_interp::run`).
 
-Where a fast backend does not implement an op, that module is excluded from its
-differential corpus; every op it *does* support must match exactly. This four-way
-agreement is what lets the JITs (the dominant escape-TCB, §2a) and the bytecode path
-be trusted: all are checked, continuously and generatively, against a small, auditable,
-`unsafe`-free oracle.
+Runtime protocols (concurrency, capabilities, offers/serve, signals, durability) are single-path
+inside `temen-kernel` + `temen-runtime` and verified by **Loom**
+(`crates/temen-kernel/src/loom_tests.rs`), deterministic `RunMode::Cooperative` replay,
+cross-engine runtime differential tests (`crates/temen-runtime/tests/runtime_diff.rs`), and
+fuzzing. Where a fast backend does not implement an op, that module is excluded from its
+differential corpus; every op it *does* support must match exactly. This agreement is what lets the
+JITs (the dominant escape-TCB, §2a) and the bytecode path be trusted: all are checked, continuously
+and generatively, against a small, auditable, `unsafe`-free oracle.
 
 ---
 
@@ -2093,17 +2100,16 @@ its own threading model (1:1, M:N, async/await, goroutines, actors) on top.
   ships none. *(We briefly built one anyway — a green-thread M:N executor in the
   JIT — then removed it to honour this line; see **D56**. The lesson is logged so
   it isn't re-attempted.)*
-- **Implemented (the concrete primitives):** `cont.new`/`cont.resume`/`suspend`
-  (fibers), `thread.spawn`/`thread.join` (a vCPU = **one OS thread**, 1:1), and
-  the `wait`/`notify` futex + C11 atomics — in the IR, interpreter, and JIT
-  (x86-64 unix). A spawned vCPU runs the guest entry under the §5 detect-and-kill
-  guard on its own OS thread; the guest builds any M:N model over these. **No
-  scheduler in the VM** (D56). Deterministic verification of all interleavings is
-  the interpreter oracle (`run_scheduled` seed-sweep + `explore_all`, a stateless
-  **DPOR** model checker with **sleep sets** + **spin-loop parking** — pruning
-  independent-op reorderings and busy-wait retries, sound vs an unreduced
-  enumerator, §18), against which the real-thread JIT is differential-tested; the
-  futex glue is loom-checked.
+- **Implemented (the concrete primitives):** `cont.new`/`cont.resume`/`cont.resume.block`/`suspend`
+  (fibers), `thread.spawn`/`thread.join` (Carrier-backed threads), and the `wait`/`notify` futex +
+  C11 atomics — executed through **one** shared runtime kernel (`temen-kernel` + `temen-runtime`,
+  `#3187` / `#3191`) across `Engine::Bytecode` and `Engine::Cranelift` (x86-64/aarch64 unix,
+  x86-64 Windows) in both `RunMode::Cooperative` and `RunMode::Parallel`. **No scheduling policy in
+  the VM** (D56; INVARIANTS #4): the guest builds any M:N model over these primitives. Concurrency
+  protocols (`WaitIndex`, `Domain`, `ServeQueue`, pause/upcall/interrupt ordering, fiber migration)
+  are exhaustively Loom-checked (`crates/temen-kernel/src/loom_tests.rs`), deterministically
+  replayed under `RunMode::Cooperative`, and differential-tested across engines
+  (`crates/temen-runtime/tests/runtime_diff.rs`).
 - **A spent handle is a value (#2667, INVARIANTS #5).** `thread.join` yields
   `(status, value)`, the shape of `Instantiator.join`: `(0, its result)`, or `(-EBADF, 0)`
   for a handle already joined. A `cont.resume` of a fiber that already returned yields
@@ -3395,30 +3401,30 @@ Good debugging is a **first-class ergonomics goal**, not an afterthought. The ar
 yields three debugging pillars cheaply, plus one that is real work — pursue all three cheap
 ones as pillars and stage the expensive one.
 
-**Status (2026-06).** The *architectural premises* these pillars rest on are built and
-cross-platform-validated — the out-of-band control stack + per-fiber two-stack split (§5/§3d,
-`temen-fiber`), the deterministic interpreter oracle (§12, `run_scheduled`/`explore_all`),
-capabilities (§3c/§7), and SSA promotion (§3d). **Two of the four debug surfaces have now
-shipped:** the **interpreter stepping engine** (the `temen-interp` `Inspector` — breakpoints,
-single-step, backtrace, watchpoints over the masked window) and an **IR debug-info side-table**
-(W4) that carries source locations + named locals, consumed by an **interpreter-backed Debug
-Adapter Protocol server** (`temen-dap`, W5 slice 1; `DEBUGGING.md`) — so a client (VS Code) sets a
-source-line breakpoint, it binds, and hitting it shows the source frame with inspectable locals,
-with no DWARF and no JIT in the loop. **Still staged:** the `call.cap` record/replay log (pillar 1)
-and source-level **DWARF for JIT-compiled code** (pillar 4's full form). So pillars 2–4 are
-realized in their interpreter-tier form; the DWARF/record-replay work remains.
+**Status (updated 2026-12, `#3187` / `#3191`).** The *architectural premises* these pillars rest on
+are built and cross-platform-validated — the out-of-band control stack + per-fiber two-stack split
+(§5/§3d, `temen-fiber`), deterministic `RunMode::Cooperative` execution (`temen-runtime`),
+capabilities (§3c/§7), and SSA promotion (§3d). **Two of the four debug surfaces have shipped:**
+the **bytecode stepping engine** (`temen-runtime::RuntimeDebugSession` over `Engine::Bytecode`,
+replacing the deleted legacy `temen-interp::Inspector` — breakpoints, single-step, backtrace,
+watchpoints, and `fork`/pipe debug sessions over the confined window) and an **IR debug-info
+side-table** (W4) that carries source locations + named locals, consumed by the **Debug Adapter
+Protocol server** (`temen-dap`, W5; `DEBUGGING.md`) — so a client (VS Code) sets a source-line
+breakpoint, it binds, and hitting it shows the source frame with inspectable locals, with no DWARF
+and no JIT in the loop. **Still staged:** the `call.cap` record/replay log (pillar 1) and
+source-level **DWARF for JIT-compiled code** (pillar 4's full form). So pillars 2–4 are realized in
+their interpreter-tier form; the DWARF/record-replay work remains.
 
 1. **Record/replay & time-travel — nearly free *in deterministic mode*, a genuine
    differentiator.** With no ambient authority (§7), guest nondeterminism enters through
-   capabilities; logging `call.cap` inputs/outputs and seeding the deterministic mode (§12)
+   capabilities; logging `call.cap` inputs/outputs and running under `RunMode::Cooperative` (§12)
    yields a fully **replayable** trace — the capability boundary *is* the recording boundary.
    Time-travel (step backward) follows from deterministic replay to any prior point.
    **Caveat (inherited from §12):** "all nondeterminism via capabilities" holds *only in
-   single-vCPU/deterministic mode*. Under the now-built concurrency (threads, relaxed atomics,
+   single-vCPU/deterministic mode*. Under parallel concurrency (threads, relaxed atomics,
    work-stealing fibers — §12/§23) shared-memory **race outcomes** are a nondeterminism source
    that bypasses the capability boundary, so faithful replay there must also record schedule +
-   memory-order choices — exactly what the interpreter's DPOR `explore_all` already reifies (a
-   stronger substrate than plain seed-replay). The `call.cap` I/O log itself is not yet built.
+   memory-order choices. The `call.cap` I/O log itself is not yet built.
 2. **Trustworthy backtraces even after corruption — integrity free, materialization cheap.**
    The out-of-band control stack (D5/§5, now built) holds return addresses the guest cannot
    forge or smash, so a corrupted in-window data stack cannot destroy the trace — the inverse
@@ -3426,27 +3432,23 @@ realized in their interpreter-tier form; the DWARF/record-replay work remains.
    *materializing* a backtrace still needs frame/unwind metadata from Cranelift to walk the
    machine stack, and with migratable fibers (D57/§23) the walk is **per-fiber**, not
    per-thread (each fiber owns its control+data pair).
-3. **Reference interpreter as a debug engine — cheap; vehicle mature, surface unbuilt.**
-   Single-step / breakpoint / watchpoint over a masked, contiguous window is straightforward
+3. **Bytecode interpreter as a debug engine — cheap and shipped.**
+   Single-step / breakpoint / watchpoint over a confined, contiguous window is straightforward
    and deterministic with no JIT plumbing; address watchpoints are trivial (the window is one
-   buffer). The interpreter (`temen-interp`) is mature and is already the deterministic oracle,
-   it now also exposes the `Inspector` stepping API (breakpoints/step/backtrace/watchpoints) that `temen-dap` drives.
+   buffer). `temen-runtime::RuntimeDebugSession` exposes breakpoints, stepping, backtraces, and
+   watchpoints over `Engine::Bytecode` for `temen-dap` and programmatic embedders.
 4. **Source-level debugging (the real work, staged).** Preserve source-location +
    variable-location info **frontend → an IR debug-info side-table (§3a) → Cranelift →
    DWARF**, so gdb/lldb and VS Code (via **DAP**) set breakpoints and inspect variables in
    the *source* language. Cranelift already emits DWARF for JIT code (Wasmtime precedent);
-   the new piece is threading debug info through *our* IR. **The dependency is still step
-   zero:** the IR (`temen-ir`) carries no source-location fields and chibicc's `codegen_ir.c`
-   discards them, so the §3a side-table comes first. A cheap intermediate before full
-   DWARF/DAP: a source↔IR-position side-table consumed by the interpreter (pillar 3), which
-   needs no Cranelift work.
+   the new piece is threading debug info through *our* IR. The source↔IR-position side-table
+   consumed by `RuntimeDebugSession` / `temen-dap` (pillar 3) is already shipped; full Cranelift
+   DWARF emission remains staged.
 
-**Debugger = a host-side capability** (an `Inspector`/`Debugger`, shaped like the §15
-`Monitor`): it *observes* a guest from outside, so it never widens the guest's authority and
-fits the ocap model. (§15's metering *properties* — fuel/quota — exist on `Host` today, but
-`Monitor` is still a **pattern**, not a built type — though the `Inspector` half is now real
-(`temen-interp`'s `Inspector`, driven by the `temen-dap` DAP server).) Debug info is **tooling,
-untrusted for escape** (§2a) — strippable, and the verifier never trusts it.
+**Debugger = a host-side capability** (`RuntimeDebugSession`, shaped like the §15 `Monitor`): it
+*observes* a guest from outside, so it never widens the guest's authority and fits the ocap model.
+Debug info is **tooling, untrusted for escape** (§2a) — strippable, and the verifier never trusts
+it.
 
 **Memory-access instrumentation hooks (built, all backends — see `HOOKS.md`).** A distinct
 observability seam from the four pillars above, for embedders rather than interactive debuggers:
@@ -3717,43 +3719,40 @@ embedder running pre-instrumented modules links neither into the escape-TCB):
   **canonical** encoding (so "re-serialize a freshly-restored domain at the same safepoint is
   byte-identical" is a plain `==`), with sparse window pages + zero-page elision + per-page
   protection, and parked **fibers** flattened into the image. **Status:** single- and multi-vCPU
-  freeze + thaw land on **both backends** (nested spawns + child-owned fibers, snapshot v4),
-  validated by the interp↔JIT differential; a `Backed` §13 shared-region page is out of scope (freeze
-  refuses a domain holding shared regions).
+  freeze + thaw (detached children, fibers, `SharedRegion` consistent-cut co-snapshotting) run
+  through **one** shared freeze/thaw path in `temen-runtime` across `Engine::Bytecode` and
+  `Engine::Cranelift` (`#3187` / `#3191`).
 
-### Browser embedding (the interpreter as a wasm guest)  [built]
-The bytecode **interpreter** (`temen-interp`'s `bytecode.rs`, `#![forbid(unsafe_code)]`, with its own
-single-OS-thread cooperative scheduler) compiles **to wasm** so an Temen guest runs **client-side** —
+### Browser embedding (the bytecode runtime as a wasm guest)  [built]
+`temen-runtime` + **`temen-bytecode`** (`Engine::Bytecode`, `#![forbid(unsafe_code)]`, driving
+`CoopPump` and parallel Web Workers) compiles **to wasm** so a Temen guest runs **client-side** —
 ship one `.wasm`, no native dependency. The payoff is portability/embeddability, **not** added
-isolation (inside wasm you are double-sandboxing: the host's wasm sandbox over Temen's own masking +
-guard pages). The production target is **wasm64** (memory64), because Temen addresses are `u64`
-end-to-end (`temen-mask` confines into `[0, 1<<reserved_log2)`); `wasm32` is kept only as a flag-free
-Node smoke target for compute-only guests. Don't confuse this *outbound* direction (the VM compiled
-*to* wasm) with the *inbound* `temen-wasm` frontend (wasm bytes → IR, §20) — a guest could even be
-`temen-wasm`-transpiled and then run by this interpreter-in-wasm. See `BROWSER.md`.
+isolation (inside wasm you are double-sandboxing: the host's wasm sandbox over Temen's own bounds
+checks). `browser/` compiles both wasm32 (with `temen-mem::wasm_foreign` encapsulating foreign
+`WebAssembly.Memory` window minting/dispatch, `#3211`) and wasm64 targets, hosting `Engine::WasmJit`
+for hot compute. Don't confuse this *outbound* direction (the VM compiled *to* wasm) with the
+*inbound* `temen-wasm` frontend (wasm bytes → IR, §20) — a guest could even be `temen-wasm`-transpiled
+and then run by this interpreter-in-wasm. See `BROWSER.md`.
 
-### Conservative GC support (`gc.roots`)  [primitive built; collector is guest policy]
-Temen implements **no GC and no object model**. It contributes exactly one thing a guest's own
-collector cannot do itself: enumerate the roots living on the **out-of-band control stack +
-saved-register blocks** (§3d/§5) — the one place the guest cannot reach by masking. `gc.roots` does
-that conservatively (reporting candidate root words, with an optional top-byte-only payload mask for
-guests that tag pointers in the high byte). Everything else — heap, allocator, mark/sweep,
-object/line maps, world-stop coordination, scanning the in-window data stack + heap — is guest policy
-over primitives that already exist (the `Memory` cap, the futex, atomics). World-stop is cooperative
-and guest-coordinated; Temen provides no preemptive any-PC register-capturing stop (it would add
-escape-TCB). See `GC.md` (a draft RFC, converged with the JACL guest side).
+### Conservative GC support (`gc.roots`)  [RETIRED — `#3170`, Stage 0 of `#3187`]
+`gc.roots` (conservative out-of-band control-stack root enumeration) was **retired in `#3170`**
+(removing the stack-scanner ASan debt `#3142` and the `wasm-JIT` veto). Temen implements **no GC
+and no object model**; guest collectors use explicit shadow-stack / in-window root lists over
+ordinary linear memory and existing concurrency primitives. See `GC.md` for historical context.
 
 ---
 
-## 22. Guest-driven JIT (the `Jit` capability)  [SETTLED — built, differentially tested]
+## 22. Guest-driven JIT (the `Jit` capability)  [SETTLED — built on `temen-runtime`, `#3155`]
 
 **The problem.** Can *guest* code (an interpreter running inside the sandbox) generate Temen IR at
 runtime, hand it to the VM to verify and Cranelift-compile, and call into the resulting native code?
 This is the "JIT-inside-the-sandbox" problem wasm handles poorly (W^X + immutable modules force a
 guest to ship its own interpreter forever, or round-trip to the host for a fresh module). Temen does it
 cleanly, because the submit-a-blob boundary already exists and **the verifier is designed to be the
-trust hinge for exactly this**. **Built and merged on both backends, differentially identical**
-(`crates/temen/tests/jit_cap.rs`, `jit_incremental.rs`, `jit_reentry.rs`, `jit_compaction.rs`).
+trust hinge for exactly this**. **Built and merged on `temen-runtime` across `Engine::Bytecode` and
+`Engine::Cranelift`** (Stage 0 `#3155` / Stage 3b-0: `Jit.invoke` unified into the domain's
+dispatch table, `#2680` atomic dispatch records, `TAG_JIT` durability;
+`crates/temen/tests/jit_cap.rs`, `jit_incremental.rs`, `jit_reentry.rs`, `jit_compaction.rs`).
 
 **Shape (everything crosses `call.cap`, D55).** The guest builds a serialized IR blob (the binary
 `temen-encode` format) in its own window, `call.cap`s a granted **`Jit`** capability with a `(ptr, len)`,
@@ -4094,11 +4093,20 @@ caller.
 
 ---
 
-## 23. Scheduling & migratable fibers (D56/D57)  [SETTLED — built, all slices landed; D66 child-domain scheduling ADOPTED, staged]
+## 23. Scheduling & migratable fibers (D56/D57)  [SETTLED — unified in `temen-kernel` + `temen-runtime`, `#3187` / `#3191`]
 
 How the VM exposes concurrency, why, and how **stackful work-stealing over migratable
 fibers** was designed, staged, and verified. (Absorbed from the former `SCHEDULING.md`
 when the track completed; the build history lives in the git log.)
+
+> **Single-runtime convergence (2026-12, `#3187` / `#3191`):** the separate legacy per-engine
+> concurrency runtimes described in the historical sections below — `temen-jit`'s `os_thread_rt.rs`,
+> `child_exec.rs`, `instantiator_rt.rs`, `fiber_rt.rs`, `jit_proc.rs`, `native_scope`, and
+> `temen-interp`'s 45k-line tree-walk runtime — are **deleted**. All guest fibers, threads, §14
+> child domains, D66 lane caps, and cross-domain parks now execute through **one** kernel
+> (`temen-kernel` `Domain`/`Context`/`Carrier`/`WaitIndex`/`BudgetTree` + `temen-runtime`) shared
+> across `Engine::Bytecode` and `Engine::Cranelift` in both `RunMode::Cooperative` and
+> `RunMode::Parallel`. Historical implementation notes below are retained for design rationale.
 
 ### The model: two primitives, nothing more
 
@@ -4598,12 +4606,14 @@ review, serious fuzzing/differential-testing infra, eventually an audit. Treat i
 as open-ended, not a byproduct of the build.
 
 **De-risking moves that fit this setup:**
-- **Interpreter-as-oracle:** the tree-walk interpreter is the reference; differential-test
-  the Cranelift JIT (`jit_diff`) and the bytecode interpreter (`bytecode_diff`, bit-exact)
-  against it on a large random corpus — catches codegen/compile bugs without expert eyes.
-  The wasm-JIT is held against the same oracle by its own harness
-  (`temen-wasm-jit/tests/differential.rs`). This is the §3 parity invariant (four backends, one
-  observable behavior).
+- **Oracle-backed differential + single-path runtime verification:** stateless `OpOracle`
+  (`temen-interp`, ~2.8k lines, `#![forbid(unsafe_code)]`) together with `temen-spec` is the
+  pure-IR reference; differential-test the Cranelift JIT (`jit_diff`), bytecode interpreter
+  (`bytecode_diff`, bit-exact), and wasm-JIT (`temen-wasm-jit/tests/differential.rs`) against it
+  on a large random corpus — catches codegen/compile bugs without expert eyes (§3 parity
+  invariant). Runtime protocols live on **one** path in `temen-kernel` + `temen-runtime` and are
+  verified by Loom (`temen-kernel/src/loom_tests.rs`), deterministic cooperative replay, and
+  cross-engine `runtime_diff` tests (INVARIANTS #9/#15).
 - **Fuzz the verifier from day one** (invariant: verified ⇒ cannot escape) — the
   one security validation that doesn't need a continuous expert in the loop.
 - **Fuzz the trap-confinement lowering as its own unit** (D38) — it is the part
