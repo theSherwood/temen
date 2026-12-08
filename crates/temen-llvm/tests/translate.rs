@@ -7867,16 +7867,48 @@ fn translate_verified(name: &str, src: &str) -> Option<(temen_ir::Module, u64)> 
     Some((t.module, t.entry_sp))
 }
 
-/// Run the **first defined function** (index 0 — the unit under test, since no powerbox is
-/// synthesized for a pure-compute program) on the reference interpreter, the universal oracle for
-/// fibers/threads/atomics/GC (the JIT bails `Unsupported` on fibers/`cap.self`, like the chibicc
-/// tests). Returns the result values, or `None` if clang is unavailable.
+/// Run the **first defined function** (index 0 — the unit under test) on `temen-runtime`
+/// (`Engine::Bytecode`, `RunMode::Parallel`), supporting fibers, threads, futexes, and vCPU TLS.
+/// Returns the typed result values, or `None` if clang is unavailable.
 fn run_interp(name: &str, src: &str, args: &[Value]) -> Option<Vec<Value>> {
     let (m, entry_sp) = translate_verified(name, src)?;
-    let mut full = vec![Value::I64(entry_sp as i64)];
-    full.extend_from_slice(args);
-    let mut fuel = 200_000_000u64;
-    Some(temen_interp::run(&m, 0, &full, &mut fuel).expect("interp run"))
+    let mut raw_args = vec![entry_sp as i64];
+    for a in args {
+        let slot = match *a {
+            Value::I32(x) => i64::from(x),
+            Value::I64(x) => x,
+            Value::F32(x) => i64::from(x.to_bits() as i32),
+            Value::F64(x) => x.to_bits() as i64,
+            Value::Ref(x) => x as i64,
+            Value::V128(_) => panic!("v128 arg unsupported in run_interp"),
+        };
+        raw_args.push(slot);
+    }
+    let eng = temen_runtime::compile_bytecode(&m).expect("compile bytecode");
+    let mut cfg = temen_runtime::RunConfig {
+        mode: temen_runtime::RunMode::Parallel,
+        ..temen_runtime::RunConfig::default()
+    };
+    cfg.limits.fuel = 200_000_000;
+    let out = temen_runtime::run(eng, 0, &raw_args, cfg);
+    let raw = match out.exit {
+        temen_kernel::ContextExit::Returned(v) => v,
+        other => panic!("runtime run failed: {other:?}"),
+    };
+    let typed = m.funcs[0]
+        .results
+        .iter()
+        .zip(raw)
+        .map(|(ty, slot)| match ty {
+            temen_ir::ValType::I32 | temen_ir::ValType::Cap => Value::I32(slot as i32),
+            temen_ir::ValType::I64 => Value::I64(slot),
+            temen_ir::ValType::F32 => Value::F32(f32::from_bits(slot as u32)),
+            temen_ir::ValType::F64 => Value::F64(f64::from_bits(slot as u64)),
+            temen_ir::ValType::Ref => Value::Ref(slot as u64),
+            temen_ir::ValType::V128 => panic!("v128 result unsupported in run_interp"),
+        })
+        .collect();
+    Some(typed)
 }
 
 /// Does any function's body contain an instruction matching `pred`? (Structural lowering check.)

@@ -386,7 +386,18 @@ block 0 (va0: i64, va1: i64) {
 }
 "#;
     // vr1 = 13 (s=0), vr2 = 14 (s=0), vr3 = 25 (s=1), vr4 = 0 (s=-9) => 13+14+25+0+0+0+1-9 = 44.
-    diff_against_interp(src, &[], true);
+    let m = parse(src);
+    run_all_engines(
+        &m,
+        &[],
+        |mode| RunConfig {
+            mode,
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(out.exit, ContextExit::Returned(vec![44]), "{label}");
+        },
+    );
 }
 
 #[test]
