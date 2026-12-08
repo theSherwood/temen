@@ -860,12 +860,38 @@ block 2 in 0 (v7: i32) {
     );
 
     let units_sj = [lib_throw, lib_catch];
-    let (bc_sj, cr_sj) = run_both(&units_sj, Some("catch_main"), &[], |mode| RunConfig {
-        mode,
-        ..RunConfig::default()
-    });
+    let bc_sj_libs: Vec<_> = units_sj
+        .iter()
+        .map(|u| compile_library_bytecode(u).expect("compile_library_bytecode setjmp"))
+        .collect();
+    let bc_sj_prog = link_libraries(&bc_sj_libs, Some("catch_main")).expect("link bc setjmp");
+    let bc_sj = run_linked(&bc_sj_prog, &[], RunConfig::default());
     assert_eq!(exit_values(&bc_sj.exit), Some(&[377][..]));
-    assert_eq!(exit_values(&cr_sj.exit), Some(&[377][..]));
+
+    #[cfg(all(feature = "cranelift", unix))]
+    {
+        let cr_sj_libs: Vec<_> = units_sj
+            .iter()
+            .map(|u| compile_library_cranelift(u).expect("compile_library_cranelift setjmp"))
+            .collect();
+        let cr_sj_prog = link_libraries(&cr_sj_libs, Some("catch_main")).expect("link cr setjmp");
+        let cr_sj = run_linked(
+            &cr_sj_prog,
+            &[],
+            RunConfig {
+                mode: RunMode::Parallel,
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(exit_values(&cr_sj.exit), Some(&[377][..]));
+    }
+    #[cfg(all(feature = "cranelift", not(unix), not(target_family = "wasm")))]
+    {
+        assert!(
+            compile_library_cranelift(&units_sj[0]).is_err(),
+            "non-unix Cranelift should fail closed on setjmp/longjmp"
+        );
+    }
 
     // --- Part D: Exact trap & OutOfFuel parity ---
     let trap_unit = unit(
