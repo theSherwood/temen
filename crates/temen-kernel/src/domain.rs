@@ -951,11 +951,19 @@ impl DomainControl {
             .fetch_and(!PollFlags::FREEZE, Ordering::Release);
     }
 
-    /// Verb 2: interrupt all interruptible parks in this domain (`^C` / `-EINTR`).
-    /// Strictly scoped to `self.domain.id` (Invariant 12).
+    /// Verb 2: interrupt all interruptible parks in this domain (`^C` / `-EINTR`) while an
+    /// interrupt is still pending (`Domain::is_interrupt_pending`). Strictly scoped to
+    /// `self.domain.id` (Invariant 12).
+    ///
+    /// Checking `is_interrupt_pending()` under `WaitIndex`'s lock ensures a delayed
+    /// `interrupt_parks()` cannot spuriously interrupt a *new* park registered after the
+    /// triggering upcall was already consumed and disarmed (e.g., a `SIGINT` handler that
+    /// `longjmp`s into a subsequent blocking `read(0)`).
     pub fn interrupt_parks(&self) -> u32 {
         self.waits
-            .wake_domain(self.domain.id, WakeReason::Interrupted, true)
+            .wake_domain_if(self.domain.id, WakeReason::Interrupted, true, || {
+                self.domain.is_interrupt_pending()
+            })
     }
 
     /// Verb 3: arm an async upcall at the next safepoint (e.g., Bash `SIGINT` trap).

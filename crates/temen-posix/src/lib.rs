@@ -2859,8 +2859,11 @@ impl Proc {
 
     fn upcall_wake_fire(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         if let Some(ctl) = self.rt_ctl.clone() {
+            // `arm_signals()` already armed `PollFlags::UPCALL` under the `Proc` lock (serialized
+            // with `take_upcall()`'s `disarm_upcall()`). Re-arming `UPCALL` here after dropping
+            // the lock would resurrect a stale interrupt if the guest already consumed the signal,
+            // longjmp'd, and parked in a subsequent blocking syscall.
             return Some(Arc::new(move || {
-                ctl.arm_upcall();
                 ctl.interrupt_parks();
             }));
         }

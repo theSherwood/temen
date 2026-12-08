@@ -466,3 +466,73 @@ fn loom_pause_gate_and_unpause_never_deadlocks() {
         assert_eq!(waits.total_parked(), 0);
     });
 }
+
+/// Model 8: delayed `interrupt_parks()` after `arm_upcall()` + consumer `disarm_upcall()` +
+/// fresh `register_object_checked()` must NEVER spuriously wake the fresh park with
+/// `WakeReason::Interrupted` (reproduces the `runtime_posix` `^C` → `longjmp` → second `read(0)`
+/// `-EINTR` race). Model 6 already covers the initial `arm_upcall` + `interrupt_parks` vs park
+/// race; this model starts with `UPCALL` already armed and exhaustively interleaves the consumer's
+/// `disarm_upcall()` + fresh park against the signaler's delayed `interrupt_parks()` + `Ready`
+/// delivery.
+#[test]
+fn loom_delayed_interrupt_parks_never_interrupts_subsequent_park() {
+    loom::model(|| {
+        let waits = Arc::new(WaitIndex::default());
+        let domain = Domain::new(
+            DomainId(0),
+            BudgetId::ROOT,
+            std::sync::Arc::new(NoopLifecycleHooks),
+        );
+        let ctl = DomainControl::new(Arc::clone(&domain), Arc::clone(&waits));
+        let ready = Arc::new(AtomicU64::new(0));
+        let key = WaitKey::Object(crate::types::WaitableId(78));
+
+        // Signal was armed (e.g. under `Proc` lock) and observed by the guest before parking.
+        ctl.arm_upcall();
+
+        let w_waits = Arc::clone(&waits);
+        let w_dom = Arc::clone(&domain);
+        let w_ctl = ctl.clone();
+        let w_ready = Arc::clone(&ready);
+        let waiter = thread::spawn(move || {
+            let spec = WaiterSpec {
+                domain: DomainId(0),
+                ctx: ContextId(0),
+                kind: ContextKind::Root,
+                interruptible: true,
+            };
+            // Consumer takes the signal upcall and disarms UPCALL (e.g. `take_upcall` + `longjmp`).
+            w_ctl.disarm_upcall();
+
+            // Fresh blocking read(0) after longjmp — MUST wake with Ready, NEVER Interrupted.
+            match w_waits.register_object_checked(
+                key,
+                spec,
+                || w_ready.load(Ordering::Acquire) == 0,
+                || w_dom.is_interrupt_pending(),
+            ) {
+                RegisteredPark::Immediate(_) => {}
+                RegisteredPark::Parked { slot, .. } => {
+                    assert_eq!(slot.wait_blocking(), WakeReason::Ready);
+                }
+                RegisteredPark::Interrupted => {
+                    panic!("subsequent park spuriously interrupted by stale interrupt_parks()");
+                }
+                RegisteredPark::Paused | RegisteredPark::Revoked => {
+                    unreachable!("unexpected park outcome")
+                }
+            }
+            assert_eq!(w_ready.load(Ordering::Acquire), 1);
+        });
+
+        let signaler = thread::spawn(move || {
+            ctl.interrupt_parks();
+            ready.store(1, Ordering::Release);
+            ctl.notify_object_all(crate::types::WaitableId(78), WakeReason::Ready);
+        });
+
+        waiter.join().unwrap();
+        signaler.join().unwrap();
+        assert_eq!(waits.total_parked(), 0);
+    });
+}

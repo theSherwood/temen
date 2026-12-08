@@ -749,9 +749,27 @@ impl WaitIndex {
         reason: WakeReason,
         only_interruptible: bool,
     ) -> u32 {
+        self.wake_domain_if(domain, reason, only_interruptible, || true)
+    }
+
+    /// Domain-scoped wake sweep gated by `should_wake`, evaluated **under `WaitIndex`'s lock**.
+    ///
+    /// Returning `false` from `should_wake` aborts the sweep with `0` wakes before touching any
+    /// queue — preventing a delayed `interrupt_parks()` from waking a *new* park registered after
+    /// the triggering upcall was already consumed and disarmed.
+    pub fn wake_domain_if(
+        &self,
+        domain: DomainId,
+        reason: WakeReason,
+        only_interruptible: bool,
+        should_wake: impl FnOnce() -> bool,
+    ) -> u32 {
         let mut woken: Vec<WaiterEntry> = Vec::new();
         {
             let mut st = lock_unpoisoned(&self.state);
+            if !should_wake() {
+                return 0;
+            }
             let mut empty_keys = Vec::new();
             for (&key, q) in st.queues.iter_mut() {
                 let mut i = 0;
