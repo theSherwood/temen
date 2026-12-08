@@ -1,44 +1,37 @@
 //! The run-mode matrix's **probes** (#2545): one small program per guest feature, the powerbox it
-//! runs with, and the answer the oracle gives. `run_mode_conformance.rs` runs each on every runner
-//! the manifest lists. Included there with `#[path = "support/run_probes.rs"] mod probes;`.
-//!
-//! The programs are the smallest each feature's own tests run on several engines, so a probe's
-//! answer is one those tests already pin on the oracle.
+//! runs with, and the expected answer. `run_mode_conformance.rs` runs each on every runner the
+//! manifest lists.
 //!
 //! The embedder a runner plays ([`Embedder`], [`Stopper`], [`Outside`]) is here too, so
 //! `axis_conformance.rs`, which runs the frontier's capability probes on the same runners, includes
 //! this module for it.
 
-// Each including binary uses a subset: the frontier's runs use only the embedder and its registrar.
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
-use temen_interp::put_results;
 
 use temen_durable::transform_module_assume_confined;
-use temen_interp::{
-    CapState, Host, HostProc, HostProcGrant, NamedCapGrant, OffloadOutcome, ProcHandler,
-    SignalSource, StreamRole, Value,
-};
 use temen_ir::durable_abi::ShadowArena;
 use temen_ir::{Module, SpawnRec};
+use temen_kernel::{CapOutcome, ContextId, DomainControl, DomainId, GuestMem, Limits, WaitableId};
 use temen_parity::run_modes::Feature;
+use temen_runtime::{compile_bytecode, CapHandler, InitialSvcRequest, RuntimeSharedRegion};
 
-use crate::support::capability_probe;
+use crate::support::capability_probe::{durable_jit_config, AsyncPlus100Cap, ProbeBox};
 
 /// One feature's probe.
 #[derive(Clone, Copy)]
 pub struct Probe {
     pub feature: Feature,
     pub src: fn() -> String,
-    /// The powerbox and arguments, built fresh for each run from the run's module and the embedder
-    /// that runs it.
-    pub setup: fn(&Module, &Embedder) -> (Host, Vec<Value>),
+    /// The powerbox and entry arguments, built fresh for each run from the run's module and the
+    /// embedder that runs it.
+    pub setup: fn(&Module, &Embedder) -> (ProbeBox, Vec<i64>),
     /// What the embedder does from outside the run, beside answering its calls.
     pub outside: Outside,
-    /// The oracle's answer: what the entry returns.
+    /// The reference answer: what the entry returns.
     pub want: i64,
 }
 
@@ -62,14 +55,11 @@ pub enum Outside {
 pub struct Embedder {
     /// The job control it holds over the run's process.
     pub stopper: Arc<Stopper>,
-    /// Whether it freezes and thaws the run. It then grants each capability in the form a thaw
-    /// can grant again: a module instrumented and attested freezable ([`Self::image`],
-    /// [`Self::grant_module`]), a host procedure under its name ([`named_proc`]).
+    /// Whether it freezes and thaws the run.
     pub durable: bool,
 }
 
 impl Embedder {
-    /// An embedder that freezes and thaws its run.
     pub fn durable() -> Embedder {
         Embedder {
             durable: true,
@@ -77,7 +67,6 @@ impl Embedder {
         }
     }
 
-    /// `m` as this embedder runs it: [`instrumented`] when it freezes and thaws the run.
     pub fn image(&self, m: Module) -> Module {
         if self.durable {
             instrumented(&m).expect("every probe's module instruments")
@@ -86,15 +75,9 @@ impl Embedder {
         }
     }
 
-    /// Grant `m`, an [`image`](Self::image), for a child to run: attested freezable when this
-    /// embedder freezes and thaws the run, since a durable domain spawns only that (DURABILITY.md
-    /// §4).
-    pub fn grant_module(&self, host: &mut Host, m: &Module) -> i32 {
-        if self.durable {
-            host.grant_durable_module(m)
-        } else {
-            host.grant_module(m)
-        }
+    pub fn grant_module(&self, pb: &mut ProbeBox, m: &Module) -> i32 {
+        let eng = compile_bytecode(m).expect("compile child image");
+        pb.grant_module(eng, self.durable)
     }
 }
 
@@ -118,91 +101,36 @@ pub fn instrumented(m: &Module) -> Result<Module, String> {
     Ok(inst)
 }
 
-/// The host procedures the probes' embedder serves, by the name it grants each under: what a
-/// setup grants ([`grant_named`]), and what its registrar grants again when it thaws the run
-/// (#1455). A registrar re-grants a synchronous procedure, so `"plus100"`, which two setups grant
-/// as an offloadable one, comes back synchronous: a durable run waits on a pool call inline anyway
-/// (#2504). The frontier matrix's capability probes run on this embedder too, so it also serves
-/// their `HostProc` row's procedure.
-pub fn named_proc(name: &str, e: &Embedder) -> Option<HostProc> {
-    let s = Arc::clone(&e.stopper);
-    Some(match name {
-        capability_probe::ZERO => capability_probe::zero(),
-        "plus100" => Box::new(|_op, args, out, _mem, _minter| put_results(out, &[plus_100(args)])),
-        "stop" => Box::new(move |_op, _args, out, _mem, _minter| {
-            s.set(true);
-            put_results(out, &[0])
-        }),
-        "continued" => Box::new(move |_op, _args, out, _mem, _minter| {
-            put_results(out, &[i64::from(s.continued.load(Ordering::SeqCst))])
-        }),
-        _ => return None,
-    })
-}
-
-/// [`named_proc`] as a thaw's registrar re-grants it: stateless, with no fork factory.
-pub fn regrant(name: &str, e: &Embedder) -> Option<NamedCapGrant> {
-    named_proc(name, e).map(|handler| NamedCapGrant {
-        grant: HostProcGrant::new(ProcHandler::Sync(handler), CapState::Stateless),
-        process: None,
-    })
-}
-
-/// Grant [`named_proc`] `name` under its name.
-fn grant_named(host: &mut Host, e: &Embedder, name: &str) -> i32 {
-    let proc = named_proc(name, e).expect("a probe grants only what its embedder serves");
-    let h = host.grant_host_proc(HostProcGrant::new(
-        ProcHandler::Sync(proc),
-        CapState::Stateless,
-    ));
-    host.register_cap_name(name, h);
-    h
-}
-
-/// `"plus100"`'s answer: its argument plus 100.
-fn plus_100(args: &[i64]) -> i64 {
-    args.first().copied().unwrap_or(0) + 100
-}
-
-/// An embedder's job control with no personality behind it: the guest stops its own process
-/// through a host call ([`stop_self`]), and the embedder continues it. Each change reaches the
-/// engines through the doors they install, in the order the POSIX personality fires them: the
-/// inline mirror (`set_stop_apply`), then the wake (`set_stop`). A mirror installed while the
-/// process is stopped hears the stop at once, as the personality publishes it to a thawed run
-/// (#1900); the state and the mirror change under one lock, as under the personality's. The
-/// bytecode executors read [`SignalSource::stopped`].
+/// An embedder's job control over `temen_kernel::DomainControl::set_paused`: the guest stops its
+/// own domain via a host call (`StopCap`), and the embedder continues it.
 #[derive(Default)]
 pub struct Stopper {
-    /// The inline mirror door. Its lock also orders the changes to `stopped`.
-    apply: Mutex<Option<Door>>,
-    wake: Mutex<Option<Door>>,
+    ctl: Mutex<Option<DomainControl>>,
     stopped: AtomicBool,
-    /// Whether the embedder has continued the process: what the probe's second call reports.
     continued: AtomicBool,
-    /// Whether the process has asked to stop, or the run is over, since
-    /// [`Self::continue_each_stop`] last looked.
     asked: (Mutex<bool>, Condvar),
-    /// Whether the run is over.
     closed: AtomicBool,
 }
 
-type Door = Arc<dyn Fn(bool) + Send + Sync>;
-
 impl Stopper {
-    /// Stop the process (`true`) or continue it (`false`).
+    pub fn attach(&self, ctl: DomainControl) {
+        let mut slot = self.ctl.lock().unwrap();
+        if self.is_stopped() {
+            ctl.set_paused(true);
+        }
+        *slot = Some(ctl);
+    }
+
     pub fn set(&self, stopped: bool) {
         if !stopped {
             self.continued.store(true, Ordering::SeqCst);
         }
         {
-            let apply = self.apply.lock().unwrap();
+            let slot = self.ctl.lock().unwrap();
             self.stopped.store(stopped, Ordering::SeqCst);
-            if let Some(apply) = apply.as_ref() {
-                apply(stopped);
+            if let Some(ref ctl) = *slot {
+                ctl.set_paused(stopped);
             }
-        }
-        if let Some(wake) = self.wake.lock().unwrap().clone() {
-            wake(stopped);
         }
         if stopped {
             self.wake_waiter();
@@ -213,9 +141,6 @@ impl Stopper {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    /// Continue the process each time it is stopped, until [`Self::close`] says the run is over:
-    /// what an embedder that may act from outside does for a run that stops itself, however often
-    /// (a reactor's every frame), and for one that thaws stopped.
     pub fn continue_each_stop(&self) {
         let (asked, cv) = &self.asked;
         loop {
@@ -234,7 +159,6 @@ impl Stopper {
         }
     }
 
-    /// The run is over: nothing continues it any more.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.wake_waiter();
@@ -246,22 +170,36 @@ impl Stopper {
     }
 }
 
-impl SignalSource for Stopper {
-    fn take_deliverable(&self) -> Option<(i32, i32, u64)> {
-        None
+struct StopCap(Arc<Stopper>);
+impl CapHandler for StopCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        _args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        self.0.set(true);
+        CapOutcome::Ready(vec![0])
     }
-    fn set_stop_apply(&self, apply: Door) {
-        let mut door = self.apply.lock().unwrap();
-        if self.is_stopped() {
-            apply(true);
-        }
-        *door = Some(apply);
-    }
-    fn set_stop(&self, wake: Door) {
-        *self.wake.lock().unwrap() = Some(wake);
-    }
-    fn stopped(&self) -> bool {
-        self.is_stopped()
+}
+
+struct ContinuedCap(Arc<Stopper>);
+impl CapHandler for ContinuedCap {
+    fn call(
+        &self,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
+        _op: u32,
+        _args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        CapOutcome::Ready(vec![i64::from(self.0.continued.load(Ordering::SeqCst))])
     }
 }
 
@@ -304,7 +242,7 @@ pub fn probes() -> Vec<Probe> {
         Probe {
             feature: Feature::Exec,
             src: || EXEC.into(),
-            setup: |m, e| exec_powerbox(m, e),
+            setup: |_, e| exec_powerbox(e),
             outside: Outside::Nothing,
             want: 42,
         },
@@ -353,14 +291,14 @@ pub fn probes() -> Vec<Probe> {
         Probe {
             feature: Feature::GuestJit,
             src: guest_jit,
-            setup: |m, e| jit_powerbox(m, e),
+            setup: |_, e| jit_powerbox(e),
             outside: Outside::Nothing,
             want: 105_107,
         },
         Probe {
             feature: Feature::Serving,
             src: || SERVER.into(),
-            setup: |m, _| serve_powerbox(m),
+            setup: |_, _| serve_powerbox(),
             outside: Outside::Nothing,
             want: 2042,
         },
@@ -369,12 +307,10 @@ pub fn probes() -> Vec<Probe> {
 
 // ---- threads and fibers ---------------------------------------------------------------------------
 
-/// A powerbox with nothing granted.
-fn bare() -> (Host, Vec<Value>) {
-    (Host::new(), Vec::new())
+fn bare() -> (ProbeBox, Vec<i64>) {
+    (ProbeBox::new(), Vec::new())
 }
 
-/// The root spawns two threads, on 5 and 7, each returning `argument + 100`, and joins both.
 const THREADS: &str = r#"memory 16
 func () -> (i64) {
 block 0 () {
@@ -398,7 +334,6 @@ block 0 (vsp: i64, varg: i64) {
 }
 "#;
 
-/// A generator fiber yields 1, 2 and 3, then returns 4, and the root sums what it delivers.
 const FIBERS: &str = r#"memory 16
 func () -> (i64) {
 block 0 () {
@@ -434,7 +369,6 @@ block 0 (v0: i64, v1: i64) {
 
 // ---- processes ------------------------------------------------------------------------------------
 
-/// A separate child module whose entry returns 42.
 const CHILD_42: &str = "memory 12
 func (i64) -> (i64) {
 block 0 (v0: i64) {
@@ -444,11 +378,8 @@ block 0 (v0: i64) {
 }
 ";
 
-/// Where the §14 probe lays its spawn record.
 const REC_AT: u64 = 17536;
 
-/// The root `(i32 inst, i32 module, i32 budget) -> i64` spawns `module` detached from the spawn
-/// record at [`REC_AT`], paid from `budget`, and returns what the child's join gives: 42.
 fn children() -> String {
     format!(
         "memory 17
@@ -471,19 +402,17 @@ block 0 (vinst: i32, vmod: i32, vbud: i32) {{
     )
 }
 
-/// The §14 probe's powerbox: the Instantiator, the child's module and a budget to pay for it.
-fn child_powerbox(e: &Embedder) -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    let i = host.grant_instantiator();
-    let c = e.grant_module(&mut host, &e.image(module(CHILD_42)));
-    let b = host.grant_budget(5_000_000, -1, -1);
-    (host, [i, c, b].map(Value::I32).to_vec())
+fn child_powerbox(e: &Embedder) -> (ProbeBox, Vec<i64>) {
+    let mut pb = ProbeBox::new();
+    let i = pb.grant_instantiator();
+    let c = e.grant_module(&mut pb, &e.image(module(CHILD_42)));
+    let b = pb.grant_budget(Limits {
+        fuel: 5_000_000,
+        ..Limits::default()
+    });
+    (pb, [i, c, b].into_iter().map(i64::from).collect())
 }
 
-/// Fork (`clone_caller.rs`'s `SRC_TWIN`): the root spawns a server S (func 1) and offers it to a
-/// caller C (func 4). C's live call reaches S's handler (func 2), which forks its caller: `clone_caller`
-/// answers the original 100 and the twin 200. Each writes its reply to `"o"`; the twin's ends, C
-/// reaps it (re-forking on a lost twin) and returns 100, which the root's join of C returns.
 fn fork() -> String {
     let caller = SpawnRec {
         grants_ptr: 16640,
@@ -605,25 +534,25 @@ block 4 (vr: i64, vho: i32) {
 }
 "#;
 
-/// The fork probe's powerbox: the Instantiator, `stdout`, a budget, and the server's and caller's
-/// child images (funcs 1 and 4).
-fn fork_powerbox(m: &Module, e: &Embedder) -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let budget = host.grant_budget(-1, 8 << 20, -1);
-    let _ = host.shared_stdout();
-    let out = host.grant_stream(StreamRole::Out);
-    let image = |host: &mut Host, f| {
-        e.grant_module(host, &temen_ir::child_image_at(m, f).expect("child image"))
-    };
-    let (s, c) = (image(&mut host, 1), image(&mut host, 4));
-    (host, [inst, out, budget, s, c].map(Value::I32).to_vec())
+fn fork_powerbox(m: &Module, e: &Embedder) -> (ProbeBox, Vec<i64>) {
+    let mut pb = ProbeBox::new();
+    let inst = pb.grant_instantiator();
+    let out = pb.grant_stdout();
+    let budget = pb.grant_budget(Limits {
+        mem: 8 << 20,
+        ..Limits::default()
+    });
+    let s = e.grant_module(&mut pb, &temen_ir::child_image_at(m, 1).expect("child 1"));
+    let c = e.grant_module(&mut pb, &temen_ir::child_image_at(m, 4).expect("child 4"));
+    (
+        pb,
+        [inst, out, budget, s, c]
+            .into_iter()
+            .map(i64::from)
+            .collect(),
+    )
 }
 
-/// Exec (`execve.rs`'s `GUEST`): `main(inst, cmd, stream)` grants `"stdout"` and calls
-/// `exec_module`, which replaces its image with `cmd`; the command writes and returns 42. The
-/// trailing `return 99` runs only if the exec failed. Both programs keep their data above the NULL
-/// guard, in a 64 KiB window a durable run's arena fits in.
 const EXEC: &str = r#"
 memory 16
 data 16684 "stdout"
@@ -649,7 +578,6 @@ block 0 (vinst: i32, vcmd: i64, vstream: i32) {
 }
 "#;
 
-/// The command `exec_module` runs: resolves `"stdout"`, writes `"EXEC"` to it and returns 42.
 const EXEC_CMD: &str = r#"
 memory 16
 data 16484 "EXEC"
@@ -668,26 +596,16 @@ block 0 (vinst: i64) {
 }
 "#;
 
-/// The exec probe's powerbox: the running module, the Instantiator, `stdout` and the command.
-fn exec_powerbox(m: &Module, e: &Embedder) -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    host.set_self_module(&Arc::new(m.clone()));
-    let inst = host.grant_instantiator();
-    let stream = host.grant_stream(StreamRole::Out);
-    let cmd = e.grant_module(&mut host, &e.image(module(EXEC_CMD)));
-    (
-        host,
-        vec![
-            Value::I32(inst),
-            Value::I64(i64::from(cmd)),
-            Value::I32(stream),
-        ],
-    )
+fn exec_powerbox(e: &Embedder) -> (ProbeBox, Vec<i64>) {
+    let mut pb = ProbeBox::new();
+    let inst = pb.grant_instantiator();
+    let stream = pb.grant_stdout();
+    let cmd = e.grant_module(&mut pb, &e.image(module(EXEC_CMD)));
+    (pb, vec![i64::from(inst), i64::from(cmd), i64::from(stream)])
 }
 
 // ---- host calls and input -------------------------------------------------------------------------
 
-/// The root makes two calls to op 1 of the capability it is handed, on 5 and 7: `105 * 1000 + 107`.
 const TWO_CALLS: &str = r#"memory 16
 func (i32) -> (i64) {
 block 0 (vh: i32) {
@@ -703,42 +621,27 @@ block 0 (vh: i32) {
 }
 "#;
 
-/// A powerbox whose op 1 the embedder answers, from a thread of its own, `argument + 100` after a
-/// millisecond: the call waits on the world while the run goes on.
-fn host_answered() -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    let h = host.grant_host_proc(HostProcGrant::new(
-        ProcHandler::Offloadable(Box::new(|_op, args, _out| {
-            let a = plus_100(args);
-            OffloadOutcome::Host(Box::new(move |c| {
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(1));
-                    c.complete(a);
-                });
-            }))
-        })),
-        CapState::Stateless,
-    ));
-    host.register_cap_name("plus100", h);
-    (host, vec![Value::I32(h)])
+fn host_answered() -> (ProbeBox, Vec<i64>) {
+    let mut pb = ProbeBox::new();
+    let (cap, ctl_slot) =
+        AsyncPlus100Cap::new(Some(Duration::from_millis(1)), WaitableId(0x6100_0001));
+    pb.on_domain_created(move |_id, ctl| {
+        *ctl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctl);
+    });
+    let h = pb.grant_host_proc("plus100", cap);
+    (pb, vec![i64::from(h)])
 }
 
-/// A powerbox whose op 1 a pool thread answers, `argument + 100`.
-fn offloaded() -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    let h = host.grant_host_proc(HostProcGrant::new(
-        ProcHandler::Offloadable(Box::new(|_op, args, _out| {
-            let a = plus_100(args);
-            OffloadOutcome::Offload(Box::new(move || a))
-        })),
-        CapState::Stateless,
-    ));
-    host.register_cap_name("plus100", h);
-    (host, vec![Value::I32(h)])
+fn offloaded() -> (ProbeBox, Vec<i64>) {
+    let mut pb = ProbeBox::new();
+    let (cap, ctl_slot) = AsyncPlus100Cap::new(None, WaitableId(0x6100_0002));
+    pb.on_domain_created(move |_id, ctl| {
+        *ctl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctl);
+    });
+    let h = pb.grant_host_proc("plus100", cap);
+    (pb, vec![i64::from(h)])
 }
 
-/// The root reads stdin once into a 64-byte buffer and returns how many bytes it got: 3, once the
-/// embedder feeds `"abc"`.
 const READ_ONCE: &str = r#"memory 16
 func (i32) -> (i64) {
 block 0 (vin: i32) {
@@ -750,18 +653,14 @@ block 0 (vin: i32) {
 }
 "#;
 
-/// A powerbox holding stdin with nothing on it yet: the read waits until the runner supplies the
-/// probe's `feed`.
-fn stdin() -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    let vin = host.grant_stream(StreamRole::In);
-    (host, vec![Value::I32(vin)])
+fn stdin() -> (ProbeBox, Vec<i64>) {
+    let mut pb = ProbeBox::new();
+    let vin = pb.grant_stdin();
+    (pb, vec![i64::from(vin)])
 }
 
 // ---- job control ----------------------------------------------------------------------------------
 
-/// The root stops its own process (`stop`), then asks whether its embedder has continued it
-/// (`continued`): `1000 + 1` when nothing ran while it was stopped.
 const STOP_SELF: &str = r#"memory 16
 func (i32, i32) -> (i64) {
 block 0 (vstop: i32, vcont: i32) {
@@ -775,21 +674,19 @@ block 0 (vstop: i32, vcont: i32) {
 }
 "#;
 
-/// The job-control probe's powerbox: the embedder's `stopper` as the process's signal source, a
-/// host call that stops the process through it, and one that says whether the embedder has
-/// continued it.
-fn stop_self(e: &Embedder) -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    host.set_signal_source(e.stopper.clone(), Default::default());
-    let stop = grant_named(&mut host, e, "stop");
-    let cont = grant_named(&mut host, e, "continued");
-    (host, vec![Value::I32(stop), Value::I32(cont)])
+fn stop_self(e: &Embedder) -> (ProbeBox, Vec<i64>) {
+    let mut pb = ProbeBox::new();
+    let stopper = Arc::clone(&e.stopper);
+    pb.on_domain_created(move |_id, ctl| {
+        stopper.attach(ctl);
+    });
+    let stop = pb.grant_host_proc("stop", Arc::new(StopCap(Arc::clone(&e.stopper))));
+    let cont = pb.grant_host_proc("continued", Arc::new(ContinuedCap(Arc::clone(&e.stopper))));
+    (pb, vec![i64::from(stop), i64::from(cont)])
 }
 
 // ---- memory ---------------------------------------------------------------------------------------
 
-/// The root maps the 64 KiB past its declared window through its `AddressSpace`, stores a marker in
-/// the new page and loads it back: `0 * 10 + 424242` when the map succeeds.
 const GROW: &str = r#"memory 16
 func (i32) -> (i64) {
 block 0 (vas: i32) {
@@ -809,17 +706,12 @@ block 0 (vas: i32) {
 }
 "#;
 
-/// A powerbox holding the whole window's `AddressSpace`.
-fn memory() -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    let a = host.grant_memory();
-    (host, vec![Value::I32(a)])
+fn memory() -> (ProbeBox, Vec<i64>) {
+    let mut pb = ProbeBox::new();
+    let a = pb.grant_address_space(0, u64::MAX);
+    (pb, vec![i64::from(a)])
 }
 
-/// The root maps a shared region one map page long at two window offsets, stores 41 through the
-/// first and loads it through the second: `0 * 1000 + 0 * 100 + 41` when both maps succeed. The map
-/// page is the region's `page_size` (op 3), which a portable guest aligns its maps to (#1241): the
-/// host page on unix, the 64 KiB allocation granularity on Windows, which the JIT maps by (#2565).
 const REGION: &str = r#"memory 18
 func (i32) -> (i64) {
 block 0 (vrh: i32) {
@@ -844,22 +736,17 @@ block 0 (vrh: i32) {
 }
 "#;
 
-/// A powerbox holding one shared region, a map page long, over an OS shared-memory object
-/// (`temen_run::new_shared_region`), which every engine can alias: the JIT maps its descriptor. A
-/// region the host rebuilds, as a thaw does, is one too.
-fn region() -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    host.set_region_factory(temen_run::new_shared_region);
-    let page = temen_interp::host_region_granularity() as usize;
-    let backing = temen_run::new_shared_region(page).expect("an OS shared-memory object");
-    let r = host.grant_shared_region_backed(backing);
-    (host, vec![Value::I32(r)])
+fn region() -> (ProbeBox, Vec<i64>) {
+    let mut pb = ProbeBox::new();
+    let page = temen_runtime::host_region_granularity() as usize;
+    let backing = temen_run::new_runtime_shared_region(page).expect("an OS shared-memory object");
+    let reg = RuntimeSharedRegion::from_backing(backing);
+    let r = pb.grant_shared_region(reg);
+    (pb, vec![i64::from(r)])
 }
 
 // ---- code -----------------------------------------------------------------------------------------
 
-/// The unit: `(x) -> x + 100`, over the probe's window (a unit declares the memory of the domain
-/// that compiles it).
 const UNIT: &str = r#"memory 16
 func (i64) -> (i64) {
 block 0 (v0: i64) {
@@ -870,11 +757,8 @@ block 0 (v0: i64) {
 }
 "#;
 
-/// Where the guest-JIT probe keeps its unit's wire bytes.
 const BLOB_AT: u64 = 20480;
 
-/// The root compiles [`UNIT`] from the wire bytes at [`BLOB_AT`], installs it and calls it through
-/// `call.dyn` on 5, then invokes it on 7: `105 * 1000 + 107`.
 fn guest_jit() -> String {
     let blob = temen_encode::encode_module(&module(UNIT));
     let bytes: String = blob.iter().map(|b| format!("\\x{b:02x}")).collect();
@@ -903,22 +787,12 @@ block 0 (vjit: i32) {{
     )
 }
 
-/// The guest-JIT probe's powerbox: a `Jit` with an install table, as `temen_run::grant_jit` grants
-/// one to every engine. An embedder that freezes and thaws the run grants the `Jit` that
-/// instruments each unit as its program was (DURABILITY.md §12.5).
-fn jit_powerbox(m: &Module, e: &Embedder) -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    let jit = if e.durable {
-        temen_run::grant_jit_durable_confined(&mut host, m, 4)
-    } else {
-        temen_run::grant_jit(&mut host, m, 4)
-    };
-    (host, vec![Value::I32(jit)])
+fn jit_powerbox(e: &Embedder) -> (ProbeBox, Vec<i64>) {
+    let mut pb = ProbeBox::new();
+    let jit = pb.grant_jit(durable_jit_config(e.durable, 4));
+    (pb, vec![i64::from(jit)])
 }
 
-/// Serving (`jit_cap.rs`'s `SERVER`): offer `"counter"` op 0 is `bump(x) -> old`, adding `x` to the
-/// live value at 16384. `main` seeds it with 7, serves what the embedder queued with `svc.poll`, and
-/// returns `served * 1000 + value`.
 const SERVER: &str = r#"
 memory 16
 type 0 func (i64) -> (i64)
@@ -951,14 +825,15 @@ block 0 (vx: i64) {
 }
 "#;
 
-/// The serving probe's powerbox: the running module, with two bumps (5 and 30) queued on its
-/// offer, so `main` serves two and returns `2 * 1000 + 42`.
-fn serve_powerbox(m: &Module) -> (Host, Vec<Value>) {
-    let mut host = Host::new();
-    host.set_self_module(&Arc::new(m.clone()));
+fn serve_powerbox() -> (ProbeBox, Vec<i64>) {
+    let mut pb = ProbeBox::new();
     for x in [5, 30] {
-        host.svc_enqueue(0, 0, vec![x])
-            .expect("the offer's queue has room");
+        pb.initial_svc_requests.push(InitialSvcRequest {
+            export_idx: 0,
+            op: 0,
+            args: vec![x],
+            reply_slot: Arc::new(Mutex::new(None)),
+        });
     }
-    (host, Vec::new())
+    (pb, Vec::new())
 }

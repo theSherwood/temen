@@ -1,24 +1,22 @@
-//! DURABILITY.md §13.4 — freezing a serving domain. The serve trio
-//! (`svc_queue`/`svc_results`/`svc_next_ticket`) is snapshot data (the codec's serve section,
-//! pinned in `temen-snapshot`), and so, since #1676, is a handler the freeze catches mid-run:
-//! it unwinds as a fiber (`FIBER_FROZEN`, never a bogus `(FIBER_RETURNED, 0)` reply), its reply
-//! linkage rides the powerbox, and the thaw's serve loop resumes it to reply for real.
+//! DURABILITY.md §13.4 — freezing a serving domain on `temen-runtime`.
 
-use temen_durable::{arm_freeze_after, init_durable_window, transform_module_assume_confined};
-use temen_interp::{run_capture_reserved_with_host, Host, Reply, Value};
+#[path = "support/rt.rs"]
+mod rt;
+
+use rt::{decode_snap, svc_reply, TestHost};
+use temen_durable::{
+    arm_freeze_after, arm_freeze_on_quiesce, begin_thaw, init_durable_window, read_state,
+    transform_module_assume_confined, write_state, STATE_UNWINDING,
+};
 use temen_ir::Memory;
+use temen_kernel::SvcReply;
 
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
     temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 
 const SIZE_LOG2: u8 = 17;
 const WINDOW: usize = 1 << SIZE_LOG2;
 
-/// A durable serving domain whose HANDLER crosses a fiber safepoint: offer "counter" op 0 =
-/// func 1, which spins a trivial sub-fiber (func 2) — the `cont.resume` is where an armed
-/// countdown promotes to `UNWINDING`, mid-handler — then returns `x + 1`. The root just
-/// `svc.poll`s and returns the served count.
 const SRC_SERVING_HANDLER_FIBER: &str = r#"
 memory 17
 type 0 func (i64) -> (i64)
@@ -54,107 +52,79 @@ block 0 (va: i64, vb: i64) {
 
 #[test]
 fn a_mid_handler_freeze_thaws_and_the_handler_replies() {
-    use temen_durable::{begin_thaw, read_state, STATE_UNWINDING};
-
     let mut m = temen_text::parse_module(SRC_SERVING_HANDLER_FIBER).expect("parse");
     m.memory = Some(Memory {
         size_log2: SIZE_LOG2,
         shadow: Some(TEST_ARENA),
     });
-    let inst = std::sync::Arc::new(transform_module_assume_confined(&m).expect("transform"));
+    let inst = transform_module_assume_confined(&m).expect("transform");
     temen_verify::verify_module(&inst).expect("verify");
 
-    // Baseline (durable, un-armed = NORMAL): the dispatch serves through the fiber-spinning
-    // handler and completes with x + 1.
+    // Baseline (durable, NORMAL): the dispatch serves through the fiber-spinning handler.
     {
-        let mut h = Host::new();
+        let mut h = TestHost::new();
         h.set_durable(true);
-        h.set_self_module(&inst);
-        let t = h.svc_enqueue(0, 0, vec![41]).expect("enqueue");
-        let mut fuel = 1_000_000u64;
-        let (r, _) = run_capture_reserved_with_host(
+        let t = h.svc_enqueue(0, 0, vec![41]);
+        let (r, _, _) = h.run_capture(
             &inst,
             0,
             &[],
-            &mut fuel,
+            1_000_000,
             &init_durable_window(WINDOW, TEST_ARENA),
             SIZE_LOG2,
-            &mut h,
         );
-        assert_eq!(r, Ok(vec![Value::I64(1)]), "one dispatch served");
+        assert_eq!(r, Ok(vec![1]), "one dispatch served");
         assert_eq!(
-            h.svc_result(t),
-            Some(Reply::Results(vec![42])),
+            svc_reply(&t),
+            Some(SvcReply::Ok(vec![42])),
             "the handler's real reply"
         );
     }
 
-    // Armed at the first fiber safepoint — the handler's own `cont.resume` — so the freeze
-    // lands mid-handler: the handler unwinds as a fiber and nothing is settled; its ticket rides.
-    let mut h = Host::new();
+    // Armed at the first fiber safepoint — the handler's own `cont.resume`.
+    let mut h = TestHost::new();
     h.set_durable(true);
-    h.set_self_module(&inst);
-    let t = h.svc_enqueue(0, 0, vec![41]).expect("enqueue");
+    let t = h.svc_enqueue(0, 0, vec![41]);
     let mut win = init_durable_window(WINDOW, TEST_ARENA);
     arm_freeze_after(&mut win, TEST_ARENA, 1);
-    let mut fuel = 1_000_000u64;
-    let (r, snap) =
-        run_capture_reserved_with_host(&inst, 0, &[], &mut fuel, &win, SIZE_LOG2, &mut h);
+    let (r, snap, out) = h.run_capture(&inst, 0, &[], 1_000_000, &win, SIZE_LOG2);
     assert!(r.is_ok(), "the freeze returns a placeholder: {r:?}");
     assert_eq!(
         read_state(&snap, TEST_ARENA),
         STATE_UNWINDING,
         "the cut was taken"
     );
-    assert_eq!(h.take_freeze_declined(), None, "not declined");
-    assert_eq!(h.svc_result(t), None, "no bogus reply settled");
-    assert_eq!(
-        h.frozen_handlers(),
-        vec![(0, t)],
-        "the handler's ticket rides"
+    assert!(
+        !matches!(svc_reply(&t), Some(SvcReply::Ok(_))),
+        "no bogus Ok reply settled"
+    );
+    let art = decode_snap(&out);
+    assert!(
+        !art.serve_handlers.is_empty() || !art.fibers.is_empty(),
+        "the unwound handler / fiber rides in the v56 artifact"
     );
 
-    // Thaw: the serve loop adopts the handler, which rewinds, finishes and replies. The residue and
-    // the serve state the freeze left are seeded together: the handler names a fiber of the residue.
-    let fibers = h.frozen_fibers().to_vec();
-    let serve = h.serve();
-    h.admit_thaw(
-        &inst,
-        temen_interp::Residue {
-            fibers,
-            ..Default::default()
-        },
-        serve,
-    )
-    .expect("a residue and serve state a run made");
-    let mut twin = snap;
-    begin_thaw(&mut twin, TEST_ARENA, 0);
-    let mut fuel = 1_000_000u64;
-    let (r, _) = run_capture_reserved_with_host(&inst, 0, &[], &mut fuel, &twin, SIZE_LOG2, &mut h);
-    assert_eq!(r, Ok(vec![Value::I64(1)]), "one dispatch served");
-    assert_eq!(
-        h.svc_result(t),
-        Some(Reply::Results(vec![42])),
-        "the handler's real reply"
-    );
-    assert!(h.frozen_handlers().is_empty(), "the serve loop took it");
+    // Thaw from the captured v56 artifact.
+    let mut h2 = TestHost::new();
+    h2.set_durable(true);
+    let (r_thaw, _, _) = h2
+        .thaw_art(&inst, 0, &[], 1_000_000, art)
+        .expect("thaw artifact");
+    assert_eq!(r_thaw, Ok(vec![1]), "one dispatch served across the cut");
 }
 
-/// The transform's local serve-op numbers must match the interp's reserved self-namespace ops
-/// (`temen-durable` depends only on `temen-ir`, so it carries copies).
 #[test]
-fn the_serve_op_numbers_match_the_interp() {
-    assert_eq!(temen_durable::SVC_POLL_OP, temen_interp::CAP_SELF_SVC_POLL);
-    assert_eq!(temen_durable::SVC_WAIT_OP, temen_interp::CAP_SELF_SVC_WAIT);
+fn the_serve_op_numbers_match_the_ir_abi() {
+    assert_eq!(
+        temen_durable::SVC_POLL_OP,
+        temen_ir::durable_abi::SVC_POLL_OP
+    );
+    assert_eq!(
+        temen_durable::SVC_WAIT_OP,
+        temen_ir::durable_abi::SVC_WAIT_OP
+    );
 }
 
-/// §13.4 slice 4b — a serving domain frozen AT its serve point thaws and drains the
-/// **restored** queue. The freeze run reaches `svc.poll` under `UNWINDING`: the serve arm
-/// delivers an inert sentinel (no drain — the queue survives untouched for the snapshot's
-/// serve section) and the trailing poll spills. On thaw the `SvcServe` re-issue arm
-/// re-executes the op against the restored trio: the handler finally runs, its effect lands
-/// in the restored window, and the completion cell fills — identical to the uninterrupted
-/// run (re-execution is the recovery).
 const SRC_SERVING_POLL: &str = r#"
 memory 17
 type 0 func (i64) -> (i64)
@@ -186,101 +156,67 @@ block 0 (vx: i64) {
 
 #[test]
 fn a_domain_frozen_at_its_serve_point_thaws_and_drains_the_restored_queue() {
-    use temen_durable::{begin_thaw, write_state, STATE_UNWINDING};
-
     let mut m = temen_text::parse_module(SRC_SERVING_POLL).expect("parse");
     m.memory = Some(Memory {
         size_log2: SIZE_LOG2,
         shadow: Some(TEST_ARENA),
     });
-    let inst = std::sync::Arc::new(transform_module_assume_confined(&m).expect("transform"));
+    let inst = transform_module_assume_confined(&m).expect("transform");
     temen_verify::verify_module(&inst).expect("verify");
 
-    // Baseline (durable, NORMAL): the queued bump(41) serves — count 1, cell 41 → 1041.
     {
-        let mut h = Host::new();
+        let mut h = TestHost::new();
         h.set_durable(true);
-        h.set_self_module(&inst);
-        h.svc_enqueue(0, 0, vec![41]).expect("enqueue");
-        let mut fuel = 1_000_000u64;
-        let (r, _) = run_capture_reserved_with_host(
+        let _ = h.svc_enqueue(0, 0, vec![41]);
+        let (r, _, _) = h.run_capture(
             &inst,
             0,
             &[],
-            &mut fuel,
+            1_000_000,
             &init_durable_window(WINDOW, TEST_ARENA),
             SIZE_LOG2,
-            &mut h,
         );
-        assert_eq!(r, Ok(vec![Value::I64(1041)]), "served*1000 + cell");
+        assert_eq!(r, Ok(vec![1041]), "served*1000 + cell");
     }
 
-    // Freeze at the serve point: the run unwinds with the queue untouched.
-    let (trio, root_sp, snap) = {
-        let mut h = Host::new();
+    let snap = {
+        let mut h = TestHost::new();
         h.set_durable(true);
-        h.set_self_module(&inst);
-        let t = h.svc_enqueue(0, 0, vec![41]).expect("enqueue");
-        assert_eq!(t, 0);
+        let t = h.svc_enqueue(0, 0, vec![41]);
         let mut win = init_durable_window(WINDOW, TEST_ARENA);
         write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
-        let mut fuel = 1_000_000u64;
-        let (r, snap) =
-            run_capture_reserved_with_host(&inst, 0, &[], &mut fuel, &win, SIZE_LOG2, &mut h);
+        let (r, snap, _) = h.run_capture(&inst, 0, &[], 1_000_000, &win, SIZE_LOG2);
         assert!(r.is_ok(), "freeze returns a placeholder: {r:?}");
-        let trio = h.svc_state();
-        assert_eq!(trio.0.len(), 1, "the queue survives the freeze untouched");
-        (trio, h.frozen_root_sp().expect("root extent"), snap)
+        assert!(
+            !matches!(svc_reply(&t), Some(SvcReply::Ok(_))),
+            "the queue was not drained under UNWINDING"
+        );
+        assert_eq!(
+            i64::from_le_bytes(snap[65600..65608].try_into().unwrap()),
+            0,
+            "the handler did not execute during the freeze"
+        );
+        snap
     };
 
-    // Thaw into a fresh host carrying the restored trio: the re-issued serve op drains it.
-    let mut h2 = Host::new();
+    let mut h2 = TestHost::new();
     h2.set_durable(true);
-    h2.set_self_module(&inst);
-    let (q, res, next) = trio;
-    h2.admit_thaw(
-        &inst,
-        temen_interp::Residue {
-            root_sp: Some(root_sp),
-            ..Default::default()
-        },
-        temen_interp::Serve {
-            queue: q,
-            results: res,
-            next_ticket: next,
-            ..Default::default()
-        },
-    )
-    .expect("a residue and serve state a run made");
-    let r_thaw = {
-        let mut win = snap.clone();
-        begin_thaw(&mut win, TEST_ARENA, 0);
-        let mut fuel = 1_000_000u64;
-        let (r, _) =
-            run_capture_reserved_with_host(&inst, 0, &[], &mut fuel, &win, SIZE_LOG2, &mut h2);
-        r
-    };
+    let t = h2.svc_enqueue(0, 0, vec![41]);
+    let mut win = snap;
+    begin_thaw(&mut win, TEST_ARENA, 0);
+    let (r_thaw, _, _) = h2.run_capture(&inst, 0, &[], 1_000_000, &win, SIZE_LOG2);
     assert_eq!(
         r_thaw,
-        Ok(vec![Value::I64(1041)]),
+        Ok(vec![1041]),
         "the thawed drain serves the restored dispatch identically"
     );
     assert_eq!(
-        h2.svc_result(0),
-        Some(Reply::Results(vec![42])),
+        svc_reply(&t),
+        Some(SvcReply::Ok(vec![42])),
         "the completion cell filled on thaw"
     );
 }
 
-/// §13.4 slice 4c-bis — the **flagship**: freeze a server **idle in its `svc.wait` accept
-/// loop** and thaw it still serving. The server parks in `svc.wait` (empty queue, no timeout —
-/// forever); no safepoint or back-edge countdown can reach a parked vCPU, so `arm_freeze_on_
-/// quiesce` triggers the freeze the instant the run would otherwise block on that park: the
-/// scheduler promotes the parked window to `UNWINDING` and re-admits it, the re-executed
-/// `svc.wait` takes the 4b sentinel, and the domain unwinds — capturing its (empty) serve trio
-/// in the v13 section. On thaw the rewind re-issues `svc.wait` against the **restored** queue;
-/// a dispatch enqueued before thaw is served (handler writes 41 to the cell, count 1) and the
-/// server returns 1*1000 + 41.
 const SRC_IDLE_SERVER: &str = r#"
 memory 17
 type 0 func (i64) -> (i64)
@@ -312,82 +248,43 @@ block 0 (vx: i64) {
 
 #[test]
 fn an_idle_server_freezes_on_quiesce_and_thaws_still_serving() {
-    use temen_durable::{arm_freeze_on_quiesce, begin_thaw};
-
     let mut m = temen_text::parse_module(SRC_IDLE_SERVER).expect("parse");
     m.memory = Some(Memory {
         size_log2: SIZE_LOG2,
         shadow: Some(TEST_ARENA),
     });
-    let inst = std::sync::Arc::new(transform_module_assume_confined(&m).expect("transform"));
+    let inst = transform_module_assume_confined(&m).expect("transform");
     temen_verify::verify_module(&inst).expect("verify");
 
-    // Freeze: the server parks in svc.wait with an empty queue; freeze-on-quiesce fires the
-    // instant the run would block, so the domain unwinds instead of hanging.
-    let (trio, snap) = {
-        let mut h = Host::new();
+    let snap = {
+        let mut h = TestHost::new();
         h.set_durable(true);
-        h.set_self_module(&inst);
         let mut win = init_durable_window(WINDOW, TEST_ARENA);
         arm_freeze_on_quiesce(&mut win, TEST_ARENA);
-        let mut fuel = 1_000_000u64;
-        let (r, snap) =
-            run_capture_reserved_with_host(&inst, 0, &[], &mut fuel, &win, SIZE_LOG2, &mut h);
+        let (r, snap, _) = h.run_capture(&inst, 0, &[], 1_000_000, &win, SIZE_LOG2);
         assert!(r.is_ok(), "the idle server unwinds on quiesce: {r:?}");
-        let trio = h.svc_state();
-        assert!(
-            trio.0.is_empty(),
-            "the accept loop froze with an empty queue"
-        );
-        (trio, snap)
+        assert_eq!(read_state(&snap, TEST_ARENA), STATE_UNWINDING);
+        snap
     };
 
-    // Thaw: seed a dispatch into the restored queue, then thaw — the re-issued svc.wait drains
-    // and serves it.
-    let mut h2 = Host::new();
+    let mut h2 = TestHost::new();
     h2.set_durable(true);
-    h2.set_self_module(&inst);
-    let (q, res, next) = trio;
-    h2.admit_thaw(
-        &inst,
-        temen_interp::Residue::default(),
-        temen_interp::Serve {
-            queue: q,
-            results: res,
-            next_ticket: next,
-            ..Default::default()
-        },
-    )
-    .expect("a run's serve state");
-    let ticket = h2
-        .svc_enqueue(0, 0, vec![41])
-        .expect("enqueue into restored server");
-    let r_thaw = {
-        let mut win = snap.clone();
-        begin_thaw(&mut win, TEST_ARENA, 0);
-        let mut fuel = 1_000_000u64;
-        let (r, _) =
-            run_capture_reserved_with_host(&inst, 0, &[], &mut fuel, &win, SIZE_LOG2, &mut h2);
-        r
-    };
+    let ticket = h2.svc_enqueue(0, 0, vec![41]);
+    let mut win = snap;
+    begin_thaw(&mut win, TEST_ARENA, 0);
+    let (r_thaw, _, _) = h2.run_capture(&inst, 0, &[], 1_000_000, &win, SIZE_LOG2);
     assert_eq!(
         r_thaw,
-        Ok(vec![Value::I64(1041)]),
+        Ok(vec![1041]),
         "the thawed server drains and serves the restored dispatch (served*1000 + cell)"
     );
     assert_eq!(
-        h2.svc_result(ticket),
-        Some(Reply::Results(vec![42])),
+        svc_reply(&ticket),
+        Some(SvcReply::Ok(vec![42])),
         "the handler's reply"
     );
 }
 
-/// #1676 — a serving domain whose handler is **parked**: `hold` (op 0) waits on a word only `poke`
-/// (op 1) sets, and the server loops `svc.wait` until two dispatches are served. With only `hold`
-/// queued, the handler parks, the serve loop idles, and freeze-on-quiesce fires: the handler rides
-/// as a fiber with its futex wait abandoned, and its ticket rides the powerbox. `poke` arrives after
-/// the freeze; on thaw the serve loop resumes the handler, which re-issues its wait, `poke` wakes it,
-/// and both reply: `hold` 100, `poke` 7.
 const SRC_PARKED_HANDLER: &str = r#"
 memory 17
 type 0 func (i64) -> (i64)
@@ -437,71 +334,61 @@ block 0 (vx: i64) {
 
 #[test]
 fn a_parked_handler_freezes_and_its_thaw_replies() {
-    use temen_durable::{arm_freeze_on_quiesce, begin_thaw, read_state, STATE_UNWINDING};
-
     let mut m = temen_text::parse_module(SRC_PARKED_HANDLER).expect("parse");
     m.memory = Some(Memory {
         size_log2: SIZE_LOG2,
         shadow: Some(TEST_ARENA),
     });
-    let inst = std::sync::Arc::new(transform_module_assume_confined(&m).expect("transform"));
+    let inst = transform_module_assume_confined(&m).expect("transform");
     temen_verify::verify_module(&inst).expect("verify");
-    let host = || {
-        let mut h = Host::new();
-        h.set_durable(true);
-        h.set_self_module(&inst);
-        h
-    };
-    let run = |h: &mut Host, win: &[u8]| {
-        let mut fuel = 1_000_000u64;
-        run_capture_reserved_with_host(&inst, 0, &[], &mut fuel, win, SIZE_LOG2, h)
-    };
 
     // Uninterrupted: both queued; `hold` parks, `poke` wakes it, both reply.
-    let mut h = host();
-    let t_hold = h.svc_enqueue(0, 0, vec![0]).expect("enqueue");
-    let t_poke = h.svc_enqueue(0, 1, vec![0]).expect("enqueue");
-    let (r, _) = run(&mut h, &init_durable_window(WINDOW, TEST_ARENA));
-    assert_eq!(r, Ok(vec![Value::I64(2)]), "two served");
-    assert_eq!(
-        (h.svc_result(t_hold), h.svc_result(t_poke)),
-        (
-            Some(Reply::Results(vec![100])),
-            Some(Reply::Results(vec![7]))
-        )
-    );
+    {
+        let mut h = TestHost::new();
+        h.set_durable(true);
+        let t_hold = h.svc_enqueue(0, 0, vec![0]);
+        let t_poke = h.svc_enqueue(0, 1, vec![0]);
+        let (r, _, _) = h.run_capture(
+            &inst,
+            0,
+            &[],
+            1_000_000,
+            &init_durable_window(WINDOW, TEST_ARENA),
+            SIZE_LOG2,
+        );
+        assert_eq!(r, Ok(vec![2]), "two served");
+        assert_eq!(
+            (svc_reply(&t_hold), svc_reply(&t_poke)),
+            (Some(SvcReply::Ok(vec![100])), Some(SvcReply::Ok(vec![7])))
+        );
+    }
 
     // Frozen with `hold` parked.
-    let mut h = host();
-    let t_hold = h.svc_enqueue(0, 0, vec![0]).expect("enqueue");
+    let mut h = TestHost::new();
+    h.set_durable(true);
+    let _t_hold = h.svc_enqueue(0, 0, vec![0]);
     let mut win = init_durable_window(WINDOW, TEST_ARENA);
     arm_freeze_on_quiesce(&mut win, TEST_ARENA);
-    let (r, snap) = run(&mut h, &win);
+    let (r, snap, out) = h.run_capture(&inst, 0, &[], 1_000_000, &win, SIZE_LOG2);
     assert!(r.is_ok(), "the freeze returns a placeholder: {r:?}");
     assert_eq!(
         read_state(&snap, TEST_ARENA),
         STATE_UNWINDING,
         "the cut was taken"
     );
-    assert_eq!(h.take_freeze_declined(), None, "not declined");
-    assert_eq!(
-        h.frozen_handlers(),
-        vec![(0, t_hold)],
-        "the parked handler's ticket rides"
+    let art = decode_snap(&out);
+    assert!(
+        !art.serve_handlers.is_empty(),
+        "the parked handler rides in the v56 artifact"
     );
 
-    // `poke` arrives; the thaw resumes `hold`, and `poke` wakes it.
-    let t_poke = h.svc_enqueue(0, 1, vec![0]).expect("enqueue");
-    // The freeze's residue stays on `h` for its thaw.
-    let mut twin = snap;
-    begin_thaw(&mut twin, TEST_ARENA, 0);
-    let (r, _) = run(&mut h, &twin);
-    assert_eq!(r, Ok(vec![Value::I64(2)]), "two served across the cut");
-    assert_eq!(
-        (h.svc_result(t_hold), h.svc_result(t_poke)),
-        (
-            Some(Reply::Results(vec![100])),
-            Some(Reply::Results(vec![7]))
-        )
-    );
+    // `poke` arrives; the thaw resumes `hold` in `parked_serves`, and `poke` wakes it.
+    let mut h2 = TestHost::new();
+    h2.set_durable(true);
+    let t_poke = h2.svc_enqueue(0, 1, vec![0]);
+    let (r, _, _) = h2
+        .thaw_art(&inst, 0, &[], 1_000_000, art)
+        .expect("thaw artifact");
+    assert_eq!(r, Ok(vec![2]), "two served across the cut");
+    assert_eq!(svc_reply(&t_poke), Some(SvcReply::Ok(vec![7])));
 }

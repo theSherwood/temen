@@ -177,6 +177,9 @@ pub enum GrantKind {
         is_write: bool,
         cap: usize,
     },
+    /// Pre-constructed [`PipeEndHandle`] (e.g. an embedder-fed pipe whose other end lives outside
+    /// the domain, marking the snapshot cut boundary).
+    SharedPipeEnd(PipeEndHandle),
 }
 
 /// Pure stateless guest offer (`OfferEntry.state = None` in `OFFER_TRANSPORT.md`).
@@ -2330,6 +2333,11 @@ pub(crate) fn materialize_grant(
                 kind: CapKind::PipeEnd(PipeEndHandle::new(pipe, *is_write)),
             })
         }
+        GrantKind::SharedPipeEnd(end) => Ok(CapEntry {
+            type_id: cap_id::STREAM,
+            label,
+            kind: CapKind::PipeEnd(end.clone()),
+        }),
     }
 }
 
@@ -6356,8 +6364,9 @@ pub(crate) fn prepare_exec_image(
     charge_budget: bool,
 ) -> Result<PreparedExecImage, i64> {
     let caller_eng = caller_world.engine();
-    // 1. Resolve & compile target `Engine`.
-    let target_engine = match source {
+    // 1. Resolve & compile target `Engine`, ensuring its backend flavor matches `caller_eng`
+    //    because `exec` replaces the image in-place inside the caller's active runner loop.
+    let raw_target = match source {
         ExecImageSource::GrantedHandle(h) => {
             let pb = caller_world
                 .powerbox
@@ -6396,6 +6405,17 @@ pub(crate) fn prepare_exec_image(
             .compile_same_for_runtime(module, &caller_world.runtime)
             .map_err(|_| errno::ENOEXEC)?,
     };
+    let target_engine =
+        if std::mem::discriminant(&caller_eng) == std::mem::discriminant(&raw_target) {
+            raw_target
+        } else {
+            let Some(src) = raw_target.source_module() else {
+                return Err(errno::ENOEXEC);
+            };
+            caller_eng
+                .compile_same_for_runtime(src, &caller_world.runtime)
+                .map_err(|_| errno::ENOEXEC)?
+        };
 
     // 2. Validate window fit against caller's reservation / current window size (`-E2BIG`).
     let caller_cap_bytes = caller_world

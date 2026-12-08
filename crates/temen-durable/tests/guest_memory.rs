@@ -1,25 +1,19 @@
 //! A memory-using durable guest round-trips through the **confined** path (R9 / §12.7).
-//!
-//! The durable region is a reserved low slice `[0, `TEST_ARENA.end`)` of the guest's own
-//! window; guest memory lives in `[`TEST_ARENA.end`, window)` (the wasm shadow-stack
-//! convention — runtime state below `__heap_base`, the program's data above). A cooperating
-//! toolchain bases the guest's data there, so the two never overlap. This test instruments
-//! such a guest via [`transform_module_assume_confined`] and shows guest memory survives
-//! freeze→serialize→restore→thaw (it rides the window image), while the strict
-//! [`transform_module`] still rejects the same guest (it can't prove the confinement).
 
+#[path = "support/rt.rs"]
+mod rt;
+
+use rt::TestHost;
 use temen_durable::{
     begin_thaw, init_durable_window, read_state, read_thaw_state, transform_module,
     transform_module_assume_confined, write_state, TransformError, STATE_NORMAL, STATE_UNWINDING,
 };
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
 use temen_ir::{Memory, Module};
 
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
     temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 
-const SIZE_LOG2: u8 = 18; // 256 KiB window: 64 KiB reserve + ~192 KiB guest-usable
+const SIZE_LOG2: u8 = 18;
 const WINDOW: usize = 1 << SIZE_LOG2;
 
 fn module(src: &str) -> Module {
@@ -31,27 +25,14 @@ fn module(src: &str) -> Module {
     m
 }
 
-fn run(inst: &Module, clock_ns: i64, window: &[u8]) -> (Vec<Value>, Vec<u8>) {
-    let mut host = Host::new();
-    host.clock_ns = clock_ns;
+fn run(inst: &Module, clock_ns: i64, window: &[u8]) -> (Vec<i64>, Vec<u8>) {
+    let mut host = TestHost::new();
+    host.set_clock_ns(clock_ns);
     let clk = host.grant_clock();
-    let mut fuel = 1_000_000u64;
-    let (r, win) = run_capture_reserved_with_host(
-        inst,
-        0,
-        &[Value::I32(clk)],
-        &mut fuel,
-        window,
-        SIZE_LOG2,
-        &mut host,
-    );
+    let (r, win, _) = host.run_capture(inst, 0, &[i64::from(clk)], 1_000_000, window, SIZE_LOG2);
     (r.expect("runs to completion"), win)
 }
 
-// Store 77 into guest memory at `TEST_ARENA.end` (the first usable byte), call the clock,
-// then load it back *after* the call. The stored value must survive the freeze (it lives in
-// the window image), and the address `v1` is live across the call (used by the reload).
-// Baseline (clock 42): 42 + 77 = 119.
 fn guest_src() -> String {
     format!(
         "func (i32) -> (i64) {{\n\
@@ -76,11 +57,9 @@ fn guest_memory_survives_freeze_thaw_via_confined_path() {
     let inst = transform_module_assume_confined(&m).expect("confined transform");
     temen_verify::verify_module(&inst).expect("instrumented IR must verify");
 
-    // Baseline: the uninterrupted run.
     let (baseline, _) = run(&inst, 42, &init_durable_window(WINDOW, TEST_ARENA));
-    assert_eq!(baseline, vec![Value::I64(119)], "42 + stored 77");
+    assert_eq!(baseline, vec![119], "42 + stored 77");
 
-    // Freeze: the store happens, then the poll after the call unwinds.
     let mut win = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
     let (_, snapshot) = run(&inst, 42, &win);
@@ -90,8 +69,6 @@ fn guest_memory_survives_freeze_thaw_via_confined_path() {
         "froze, did not complete"
     );
 
-    // Thaw on a fresh host: the guest's stored 77 rides the restored window image, the cap
-    // result (42) is reloaded, and the post-call reload reads 77 back.
     let mut win = snapshot.clone();
     begin_thaw(&mut win, TEST_ARENA, 0);
     let (thawed, final_win) = run(&inst, 0, &win);
@@ -114,9 +91,6 @@ fn strict_path_rejects_the_same_memory_using_guest() {
 
 #[test]
 fn a_module_that_declares_no_arena_is_refused() {
-    // A module that declares no arena is not freezable, whatever its window: the transform fails
-    // closed rather than inventing a placement (INVARIANTS.md #16). Even this 4 KiB window could
-    // declare one, a single region over the whole window, as it has no NULL guard (#2518).
     let mut m = temen_text::parse_module(
         "func (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i32.const 0\n  v2 = call.cap 2 0 (i32) -> (i64) v0 (v1)\n  return v2\n  }\n}\n",
     )

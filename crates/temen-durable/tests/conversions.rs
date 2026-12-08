@@ -1,18 +1,17 @@
-//! #1300 Phase 2 (item 3) — **scalar conversions in a may-suspend prefix** freeze/thaw on the real
-//! interpreter. A value that goes through every conversion family before the suspend point (width
-//! extend / wrap, int→float, float cast, saturating and trapping float→int) and is used after it
-//! must spill as its converted scalar and reload on thaw; the thawed run on a fresh host equals the
-//! uninterrupted run. Before Phase 2 the transform refused the whole module (`UnsupportedInst`) — a
-//! durable domain narrowed what its guest (and its guest-JIT units, #1296) could compile.
+//! #1300 Phase 2 (item 3) — **scalar conversions in a may-suspend prefix** freeze/thaw on
+//! `temen-runtime`.
 
+#[path = "support/rt.rs"]
+mod rt;
+
+use rt::TestHost;
 use temen_durable::{
     begin_thaw, init_durable_window, read_state, read_thaw_state, transform_module, write_state,
     STATE_NORMAL, STATE_UNWINDING,
 };
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
 use temen_ir::{Memory, Module};
+use temen_kernel::Trap;
 
-/// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
     temen_ir::durable_abi::ShadowArena::new(16448, 65536);
 
@@ -30,29 +29,14 @@ fn instrument(src: &str) -> Module {
     inst
 }
 
-fn run(
-    inst: &Module,
-    clock_ns: i64,
-    window: &[u8],
-) -> (Result<Vec<Value>, temen_interp::Trap>, Vec<u8>) {
-    let mut host = Host::new();
-    host.clock_ns = clock_ns;
+fn run(inst: &Module, clock_ns: i64, window: &[u8]) -> (Result<Vec<i64>, Trap>, Vec<u8>) {
+    let mut host = TestHost::new();
+    host.set_clock_ns(clock_ns);
     let clk = host.grant_clock();
-    let mut fuel = 1_000_000u64;
-    run_capture_reserved_with_host(
-        inst,
-        0,
-        &[Value::I32(clk)],
-        &mut fuel,
-        window,
-        SIZE_LOG2,
-        &mut host,
-    )
+    let (r, win, _) = host.run_capture(inst, 0, &[i64::from(clk)], 1_000_000, window, SIZE_LOG2);
+    (r, win)
 }
 
-/// `7` travels `i32 → i64 → i32 → f64 → f32 → i32 (sat) → i64 → f64 → i64 (trap) → i64` before the
-/// clock read and is added to it after: baseline = 42 + 7 = 49. Every intermediate but the last is
-/// dead across the call; the last (`i64`) is the one the shadow frame must carry.
 const CONVERTING_PREFIX: &str = r#"
 func (i32) -> (i64) {
 block 0 (v0: i32)
@@ -83,11 +67,7 @@ fn a_converting_prefix_survives_freeze_and_thaw() {
     let inst = instrument(CONVERTING_PREFIX);
     let (baseline, _) = run(&inst, 42, &init_durable_window(WINDOW, TEST_ARENA));
     let baseline = baseline.expect("baseline runs to completion");
-    assert_eq!(
-        baseline,
-        vec![Value::I64(42 + 7 + 7)],
-        "baseline: clock + 7 + 7"
-    );
+    assert_eq!(baseline, vec![42 + 7 + 7], "baseline: clock + 7 + 7");
 
     let mut win = init_durable_window(WINDOW, TEST_ARENA);
     write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
@@ -95,8 +75,6 @@ fn a_converting_prefix_survives_freeze_and_thaw() {
     assert!(frozen.is_ok(), "freeze returns a placeholder, not a trap");
     assert_eq!(read_state(&snapshot, TEST_ARENA), STATE_UNWINDING);
 
-    // Thaw on a fresh host with the clock at 0: the reloaded frame carries the converted i64s, and
-    // the saved clock result (42) is reloaded rather than re-read.
     let mut win = snapshot.clone();
     begin_thaw(&mut win, TEST_ARENA, 0);
     let (thawed, final_win) = run(&inst, 0, &win);

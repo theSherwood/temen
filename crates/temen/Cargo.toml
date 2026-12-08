@@ -56,19 +56,17 @@ temen-wasm = { path = "../temen-wasm" }
 # The WAT assembler, for the folded WASI-bytes named-import test (`wasi_named_imports.rs`, ex-`temen-wasi`):
 # hand-written preview1 modules assembled to wasm, then transpiled by temen-wasm.
 wat = "1"
-# The embedding runtime — its `cap_thunk` (JIT CapThunk → reference-Host bridge) is shared by
-# the C-frontend differential tests instead of a copy-pasted local one.
-temen-run = { path = "../temen-run", features = ["legacy-host"] }
+# The embedding runtime — descriptors, fs, exec, and posix runtime helpers for integration tests.
+temen-run = { path = "../temen-run" }
 # The optimizer, for `setjmp_repro.rs`: a checkpoint's liveness must survive optimization (#2877).
 temen-opt.workspace = true
 # The freeze/thaw transform, for the cross-backend durable differential (`durable_jit.rs`).
 temen-durable = { path = "../temen-durable" }
-# The §12 snapshot artifact codec, exercised across backends by `durable_jit.rs`.
-temen-snapshot = { path = "../temen-snapshot", features = ["interp"] }
-# The POSIX personality (libc as host caps): its `resolve`/`grant`/`Posix` drive the C-frontend
-# ↔ personality integration test (`c_posix.rs`) — real compiled C linking libc calls to the
-# HostFn personality through §7 named imports.
-temen-posix = { path = "../temen-posix", features = ["legacy-host"] }
+# The §12 v56 runtime snapshot codec, exercised across backends by `durable_jit.rs`.
+temen-snapshot = { path = "../temen-snapshot" }
+# The POSIX personality (libc as host caps): its `Posix::new_runtime` drives `cap_abi.rs` and
+# C-frontend ↔ personality integration tests on `temen-runtime`.
+temen-posix = { path = "../temen-posix" }
 # For the JIT-side `mprotect`-backed Memory-capability test harness (real page protection on
 # the guest window, mirroring the interpreter's page-protection model). Unix-only test.
 libc = "0.2"

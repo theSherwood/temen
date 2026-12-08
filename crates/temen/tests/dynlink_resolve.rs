@@ -10,9 +10,21 @@ use support::kernel_unit::KernelDomain;
 use temen_encode::{decode_module, encode_module, encode_symbol_table};
 use temen_ir::{Inst, Module, Resolved, ResolvedCap, SymbolTable, DEFAULT_RESERVED_LOG2};
 use temen_jit::JitOutcome;
-use temen_run::jit_blob_validator;
+use temen_runtime::{jit::validate_and_link_unit, JitDurableMode};
 use temen_text::parse_module;
 use temen_verify::verify_module;
+
+fn link_unit(bytes: &[u8], mem_log2: Option<u8>, symtab: &[u8]) -> Result<Module, i64> {
+    validate_and_link_unit(
+        bytes,
+        mem_log2,
+        symtab,
+        false,
+        JitDurableMode::Disabled,
+        &[],
+    )
+    .map(|(m, _)| m)
+}
 
 fn compile_host(src: &str) -> KernelDomain {
     let m = parse_module(src).expect("parse host");
@@ -62,14 +74,9 @@ fn host_assisted_resolve_links_a_serialized_plugin_by_name() {
     );
 
     let blob = encode_module(&parse_module(PLUGIN_SRC).expect("parse plugin"));
-    let unit = jit_blob_validator(&blob, None, &symtab(&[("F", Resolved::Slot(0))]))
+    let unit_mod = link_unit(&blob, None, &symtab(&[("F", Resolved::Slot(0))]))
         .expect("host resolves the plugin's import by name");
 
-    let unit_mod = Module {
-        funcs: unit.funcs.to_vec(),
-        types: unit.types.to_vec(),
-        ..Module::default()
-    };
     let compiled = dom.compile_unit(&unit_mod);
     let out = dom.run_in(&compiled, 0, &[10, 3]);
     assert!(
@@ -81,14 +88,14 @@ fn host_assisted_resolve_links_a_serialized_plugin_by_name() {
 #[test]
 fn unresolved_symbol_fails_closed() {
     let blob = encode_module(&parse_module(PLUGIN_SRC).expect("parse plugin"));
-    let r = jit_blob_validator(&blob, None, &symtab(&[]));
+    let r = link_unit(&blob, None, &symtab(&[]));
     assert_eq!(r.err(), Some(-22), "an unresolved import must fail closed");
 }
 
 #[test]
 fn malformed_blob_fails_closed() {
     let table = symtab(&[("F", Resolved::Slot(0))]);
-    let r = jit_blob_validator(&[0xde, 0xad, 0xbe, 0xef], None, &table);
+    let r = link_unit(&[0xde, 0xad, 0xbe, 0xef], None, &table);
     assert_eq!(r.err(), Some(-22), "a malformed blob must fail closed");
 }
 
@@ -103,7 +110,7 @@ fn symbol_table_resolves_a_capability_import_by_name() {
     let blob = encode_module(&parse_module(unit).expect("parse cap-importing unit"));
 
     let write = Resolved::Cap(ResolvedCap { type_id: 5, op: 1 });
-    let unit = jit_blob_validator(&blob, None, &symtab(&[("write", write)]))
+    let unit = link_unit(&blob, None, &symtab(&[("write", write)]))
         .expect("the capability import resolves by name and re-verifies");
 
     let lowered_to_cap_call = unit.funcs[0].blocks.iter().flat_map(|b| &b.insts).any(|i| {

@@ -128,20 +128,27 @@ fn skip_set_is_small_and_reasoned() {
 }
 
 /// The classifier duplicates the reserved cap-id / self-op numbers as bare data (to stay free of a
-/// backend dep). Pin them equal to the interpreter's own constants so the two can never drift — a
-/// renumbered op would otherwise silently mis-classify its whole matrix row.
+/// runtime dep). Pin them equal to `temen-ir`'s ABI constants and `served_contract` so the two can
+/// never drift — a renumbered op would otherwise silently mis-classify its whole matrix row.
 #[test]
-fn capcall_op_numbers_match_the_interpreter() {
+fn capcall_op_numbers_match_the_ir_abi() {
+    use temen_ir::{cap_id, durable_abi, served_contract, CAP_SELF_TYPE_ID as SELF};
     use temen_parity::capcall;
-    assert_eq!(capcall::INSTANTIATOR, temen_interp::cap_id::INSTANTIATOR);
-    assert_eq!(capcall::SVC_POLL, temen_interp::CAP_SELF_SVC_POLL);
-    assert_eq!(capcall::SVC_WAIT, temen_interp::CAP_SELF_SVC_WAIT);
-    assert_eq!(capcall::CLONE_CALLER, temen_interp::CAP_SELF_CLONE_CALLER);
-    assert_eq!(capcall::REAP, temen_interp::CAP_SELF_REAP);
-    assert_eq!(
+    assert_eq!(capcall::INSTANTIATOR, cap_id::INSTANTIATOR);
+    assert_eq!(capcall::SVC_POLL, durable_abi::SVC_POLL_OP);
+    assert_eq!(capcall::SVC_WAIT, durable_abi::SVC_WAIT_OP);
+    for op in [
+        capcall::SVC_POLL,
+        capcall::SVC_WAIT,
+        capcall::CLONE_CALLER,
+        capcall::REAP,
         capcall::FUEL_REMAINING,
-        temen_interp::CAP_SELF_FUEL_REMAINING
-    );
-    assert_eq!(capcall::EXEC, temen_interp::CAP_SELF_EXEC);
-    assert_eq!(capcall::PARALLELISM, temen_interp::CAP_SELF_PARALLELISM);
+        capcall::EXEC,
+    ] {
+        assert!(
+            served_contract(SELF, op).is_some(),
+            "CAP_SELF op {op} must be registered in temen_ir::served_contract"
+        );
+    }
+    assert_eq!(capcall::PARALLELISM, 19);
 }

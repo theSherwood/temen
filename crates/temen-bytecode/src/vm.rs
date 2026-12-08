@@ -2474,12 +2474,53 @@ fn step_inner<const SINGLE_STEP: bool>(
             BcOp::VBitmask { dst, shape, a } => w!(dst, vbitmask(shape, r!(a))),
             BcOp::VFloatUn { dst, shape, op, a } => w!(dst, vfloat_un(shape, op, r!(a))),
             BcOp::DurableShadowBase { dst } => {
-                w!(dst, Reg::from_i64(state.durable_shadow_base as i64))
+                if dst == u32::MAX {
+                    tick_durable_backedge(code, mem);
+                } else {
+                    w!(dst, Reg::from_i64(state.durable_shadow_base as i64));
+                }
             }
         }
         if SINGLE_STEP {
             return Step::Yield(YieldReason::Quantum);
         }
+    }
+}
+
+/// Tick the durable back-edge freeze countdown (`arm_freeze_after_backedges`, DURABILITY.md Phase-4
+/// Slice A) when `freeze_word == STATE_ARMED`, promoting to `STATE_UNWINDING` at 0.
+#[cold]
+#[inline(never)]
+fn tick_durable_backedge(code: &Code, mem: &MemView<'_>) {
+    let Some(sh) = code.shadow else {
+        return;
+    };
+    let (Some(state_off), Some(cd_off)) = (sh.freeze_word(), sh.backedge_countdown()) else {
+        return;
+    };
+    let Some(region) = mem.region else {
+        return;
+    };
+    if state_off.saturating_add(4) > region.len() || cd_off.saturating_add(8) > region.len() {
+        return;
+    }
+    let state = mem.read_word_raw(region, state_off, 4) as i32;
+    if state != temen_ir::durable_abi::STATE_ARMED {
+        return;
+    }
+    let cur = mem.read_word_raw(region, cd_off, 8) as i64;
+    if cur <= 0 {
+        return;
+    }
+    let next = cur - 1;
+    mem.write_word_raw(region, cd_off, 8, next as u64);
+    if next == 0 {
+        mem.write_word_raw(
+            region,
+            state_off,
+            4,
+            temen_ir::durable_abi::STATE_UNWINDING as u32 as u64,
+        );
     }
 }
 

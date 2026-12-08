@@ -21,15 +21,14 @@ temen-text.workspace = true
 # #1413 slice 4: the code-origin probe installs a §22 unit, and a unit blob must be a real
 # wire-encoded module — the host re-decodes it for the unit's type section (#922 interning).
 temen-encode.workspace = true
-temen-interp.workspace = true
 temen-kernel.workspace = true
 temen-runtime.workspace = true
 temen-jit.workspace = true
 temen-wasm-jit.workspace = true
-temen-run = { path = "../temen-run", features = ["legacy-host"] }
-# #2545: the `frozen and thawed` runners instrument a probe and round-trip it through the §12 codec.
+temen-run = { path = "../temen-run" }
+# #2545: the `frozen and thawed` runners instrument a probe and round-trip it through the v56 codec.
 temen-durable.workspace = true
-temen-snapshot = { workspace = true, features = ["interp"] }
+temen-snapshot.workspace = true
 
 [[bin]]
 # Regenerate the checked-in human-readable matrix (`OPS_PARITY.md`): `cargo run -p temen-parity`.

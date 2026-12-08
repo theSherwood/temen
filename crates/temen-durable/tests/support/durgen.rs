@@ -18,11 +18,111 @@
 
 #![allow(dead_code)] // not every helper is used by both includers
 
+use std::sync::Arc;
 use temen_durable::{
     arm_freeze_after, begin_thaw, init_durable_window, read_state, read_thaw_state,
     transform_module, write_state, STATE_NORMAL, STATE_UNWINDING,
 };
-use temen_interp::{run_capture_reserved_with_host, run_with_host, Host, Value};
+use temen_kernel::{ContextExit, Limits, Trap};
+use temen_runtime::{
+    compile_bytecode, run, DurableFreezeHarvest, GrantKind, InitialGrant, RunConfig, RunMode,
+    RunOutput, StdPowerbox, ThawFiberSeed, ThawSeed, STD_HANDLE_CLOCK,
+};
+
+fn dg_exit(exit: &ContextExit) -> Result<Vec<i64>, Trap> {
+    match exit {
+        ContextExit::Returned(v) => Ok(v.clone()),
+        ContextExit::Trapped(t) => Err(*t),
+        ContextExit::Exited(c) => Err(Trap::Exit(*c)),
+    }
+}
+
+fn dg_capture(out: &RunOutput, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    if let Some(ref mem) = out.memory {
+        let page = mem.page_size().max(4096) as usize;
+        let total = len.min(mem.window_size() as usize);
+        let mut off = 0usize;
+        while off < total {
+            let chunk = (total - off).min(page);
+            let _ = mem.read_bytes(off as u64, &mut buf[off..off + chunk]);
+            off += chunk;
+        }
+    }
+    buf
+}
+
+fn dg_run(
+    m: &Module,
+    clock_ns: Option<i64>,
+    win: Option<&[u8]>,
+    durable: bool,
+    thaw: Option<ThawSeed>,
+) -> (Result<Vec<i64>, Trap>, Vec<u8>, i64, RunOutput) {
+    let std_pb = StdPowerbox::new(Vec::new());
+    let mut args = Vec::new();
+    let mut grants = Vec::new();
+    if let Some(ns) = clock_ns {
+        std_pb.set_stepping_clock_ns(ns, 1);
+        grants.push(InitialGrant {
+            name: "clock".to_string(),
+            kind: GrantKind::Host {
+                type_id: temen_ir::cap_id::CLOCK,
+                inner_handle: STD_HANDLE_CLOCK,
+            },
+        });
+        args.push(i64::from(temen_ir::handles::pack(0, 1)));
+    }
+    let cfg = RunConfig {
+        mode: RunMode::Cooperative,
+        limits: Limits {
+            fuel: 1_000_000,
+            ..Limits::default()
+        },
+        caps: Arc::clone(&std_pb) as Arc<dyn temen_runtime::CapHandler>,
+        initial_grants: grants,
+        reserved_size_log2: win.map(|_| SIZE_LOG2),
+        init_mem: win.map(|w| w.to_vec()),
+        durable_run: Some(durable),
+        initial_thaw: thaw,
+        ..RunConfig::default()
+    };
+    let engine = compile_bytecode(m).expect("compile_bytecode");
+    let out = run(engine, 0, &args, cfg);
+    let res = dg_exit(&out.exit);
+    let snap = dg_capture(&out, win.map_or(0, |w| w.len()));
+    let clock_after = std_pb.current_clock_ns();
+    (res, snap, clock_after, out)
+}
+
+fn dg_thaw_fibers(harvest: &DurableFreezeHarvest) -> ThawSeed {
+    ThawSeed {
+        rewind_root: false,
+        child_generations: harvest.child_generations.clone(),
+        fibers: harvest
+            .fibers
+            .iter()
+            .map(|f| {
+                let dslot = if f.shadow_sp >= TEST_ARENA.base && f.shadow_sp < TEST_ARENA.end {
+                    ((f.shadow_sp - TEST_ARENA.base) / TEST_ARENA.stride) as u32
+                } else {
+                    0
+                };
+                ThawFiberSeed {
+                    slot: f.slot as u32,
+                    gen: f.generation as u32,
+                    entry_func: f.func,
+                    arg0: f.arg0,
+                    durable_slot: dslot,
+                    sp: f.shadow_sp,
+                    consumed: f.consumed,
+                }
+            })
+            .collect(),
+        threads: Vec::new(),
+        detached: Vec::new(),
+    }
+}
 
 /// The arena every durable test module declares: the pre-#1503 fixed placement `[guard+64, 1<<16)`.
 const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
@@ -750,66 +850,30 @@ pub fn fuzz_fiber_one(g: &mut Gen) {
     temen_verify::verify_module(&inst).expect("instrumented fiber IR must verify");
 
     // (1) inert in NORMAL: un-instrumented == instrumented (NORMAL).
-    let r_orig = {
-        let mut h = Host::new();
-        let mut fuel = 1_000_000u64;
-        run_with_host(&m, 0, &[], &mut fuel, &mut h)
-    };
-    let r_base = {
-        let mut h = Host::new();
-        h.set_durable(true);
-        let mut fuel = 1_000_000u64;
-        let (r, _) = run_capture_reserved_with_host(
-            &inst,
-            0,
-            &[],
-            &mut fuel,
-            &init_durable_window(WINDOW, TEST_ARENA),
-            SIZE_LOG2,
-            &mut h,
-        );
-        r
-    };
+    let (r_orig, _, _, _) = dg_run(&m, None, None, false, None);
+    let init = init_durable_window(WINDOW, TEST_ARENA);
+    let (r_base, _, _, _) = dg_run(&inst, None, Some(&init), true, None);
     assert_eq!(r_orig, r_base, "instrumentation must be inert in NORMAL");
     let base = r_base.expect("generated fiber programs are trap-free");
 
     // (2) freeze: UNWINDING from the start unwinds the root at resume #1 (fiber parked), then the
     // driver flattens the fiber. Capture the window + the exported fiber residue.
-    let (r_freeze, snap, frozen) = {
-        let mut h = Host::new();
-        h.set_durable(true);
-        let mut win = init_durable_window(WINDOW, TEST_ARENA);
-        write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
-        let mut fuel = 1_000_000u64;
-        let (r, snap) =
-            run_capture_reserved_with_host(&inst, 0, &[], &mut fuel, &win, SIZE_LOG2, &mut h);
-        (r, snap, h.frozen_fibers().to_vec())
-    };
+    let mut win = init_durable_window(WINDOW, TEST_ARENA);
+    write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
+    let (r_freeze, snap, _, out) = dg_run(&inst, None, Some(&win), true, None);
+    let harvest = out.freeze_harvest.as_ref().expect("freeze harvest");
     assert!(r_freeze.is_ok(), "freeze returns a placeholder, not a trap");
-    assert_eq!(frozen.len(), 1, "the single fiber was flattened");
+    assert_eq!(harvest.fibers.len(), 1, "the single fiber was flattened");
     assert!(
         read_sp(&snap) >= ROOT_EMPTY_SP,
         "the root's shadow-SP is in-reserve"
     );
 
     // (3) thaw: re-seed the fiber residue, flip to REWINDING, re-enter; must equal the baseline.
-    let (r_thaw, final_win) = {
-        let mut win = snap.clone();
-        begin_thaw(&mut win, TEST_ARENA, 0);
-        let mut h = Host::new();
-        h.set_durable(true);
-        h.admit_thaw(
-            &inst,
-            temen_interp::Residue {
-                fibers: frozen,
-                ..Default::default()
-            },
-            temen_interp::Serve::default(),
-        )
-        .expect("a residue a run made");
-        let mut fuel = 1_000_000u64;
-        run_capture_reserved_with_host(&inst, 0, &[], &mut fuel, &win, SIZE_LOG2, &mut h)
-    };
+    let mut win = snap.clone();
+    begin_thaw(&mut win, TEST_ARENA, 0);
+    let (r_thaw, final_win, _, _) =
+        dg_run(&inst, None, Some(&win), true, Some(dg_thaw_fibers(harvest)));
     assert_eq!(
         r_thaw,
         Ok(base),
@@ -975,71 +1039,36 @@ pub fn fuzz_recycle_fiber_one(g: &mut Gen) {
     temen_verify::verify_module(&inst).expect("instrumented recycling IR must verify");
 
     // (1) inert in NORMAL: un-instrumented == instrumented (NORMAL).
-    let r_orig = {
-        let mut h = Host::new();
-        let mut fuel = 1_000_000u64;
-        run_with_host(&m, 0, &[], &mut fuel, &mut h)
-    };
-    let r_base = {
-        let mut h = Host::new();
-        h.set_durable(true);
-        let mut fuel = 1_000_000u64;
-        let (r, _) = run_capture_reserved_with_host(
-            &inst,
-            0,
-            &[],
-            &mut fuel,
-            &init_durable_window(WINDOW, TEST_ARENA),
-            SIZE_LOG2,
-            &mut h,
-        );
-        r
-    };
+    let (r_orig, _, _, _) = dg_run(&m, None, None, false, None);
+    let init = init_durable_window(WINDOW, TEST_ARENA);
+    let (r_base, _, _, _) = dg_run(&inst, None, Some(&init), true, None);
     assert_eq!(r_orig, r_base, "instrumentation must be inert in NORMAL");
     let base = r_base.expect("generated recycling programs are trap-free");
 
     // (2) freeze, armed mid-run so the recycled fiber B is parked when the root unwinds.
-    let (r_freeze, snap, frozen) = {
-        let mut h = Host::new();
-        h.set_durable(true);
-        let mut win = init_durable_window(WINDOW, TEST_ARENA);
-        arm_freeze_after(&mut win, TEST_ARENA, arm);
-        let mut fuel = 1_000_000u64;
-        let (r, snap) =
-            run_capture_reserved_with_host(&inst, 0, &[], &mut fuel, &win, SIZE_LOG2, &mut h);
-        (r, snap, h.frozen_fibers().to_vec())
-    };
+    let mut win = init_durable_window(WINDOW, TEST_ARENA);
+    arm_freeze_after(&mut win, TEST_ARENA, arm);
+    let (r_freeze, snap, _, out) = dg_run(&inst, None, Some(&win), true, None);
+    let harvest = out.freeze_harvest.as_ref().expect("freeze harvest");
     assert!(r_freeze.is_ok(), "freeze returns a placeholder, not a trap");
     assert_eq!(
         read_state(&snap, TEST_ARENA),
         STATE_UNWINDING,
         "the armed run promoted itself to UNWINDING at the recycled fiber's suspend"
     );
-    assert_eq!(frozen.len(), 1, "the recycled fiber B was flattened");
+    let live_fibers: Vec<_> = harvest.fibers.iter().filter(|f| f.func >= 0).collect();
+    assert_eq!(live_fibers.len(), 1, "the recycled fiber B was flattened");
     assert_eq!(
-        (frozen[0].slot, frozen[0].generation),
+        (live_fibers[0].slot, live_fibers[0].generation),
         (0, generation),
         "B = recycled slot 0 at the bumped generation"
     );
 
     // (3) thaw: re-seed the residue (at its generation), re-enter under REWINDING; equals baseline.
-    let (r_thaw, final_win) = {
-        let mut win = snap.clone();
-        begin_thaw(&mut win, TEST_ARENA, 0);
-        let mut h = Host::new();
-        h.set_durable(true);
-        h.admit_thaw(
-            &inst,
-            temen_interp::Residue {
-                fibers: frozen,
-                ..Default::default()
-            },
-            temen_interp::Serve::default(),
-        )
-        .expect("a residue a run made");
-        let mut fuel = 1_000_000u64;
-        run_capture_reserved_with_host(&inst, 0, &[], &mut fuel, &win, SIZE_LOG2, &mut h)
-    };
+    let mut win = snap.clone();
+    begin_thaw(&mut win, TEST_ARENA, 0);
+    let (r_thaw, final_win, _, _) =
+        dg_run(&inst, None, Some(&win), true, Some(dg_thaw_fibers(harvest)));
     assert_eq!(
         r_thaw,
         Ok(base),
@@ -1076,55 +1105,19 @@ fn check_roundtrip(m: &Module, clock_v: i64) {
     temen_verify::verify_module(&inst).expect("instrumented IR must verify");
 
     // --- (1) inert in NORMAL: instrumented (NORMAL) == un-instrumented ---
-    let r_orig = {
-        let mut h = Host::new();
-        h.clock_ns = clock_v;
-        let clk = h.grant_clock();
-        let mut fuel = 1_000_000u64;
-        run_with_host(m, 0, &[Value::I32(clk)], &mut fuel, &mut h)
-    };
-    let (r_base, _) = {
-        let mut h = Host::new();
-        h.clock_ns = clock_v;
-        let clk = h.grant_clock();
-        let mut fuel = 1_000_000u64;
-        run_capture_reserved_with_host(
-            &inst,
-            0,
-            &[Value::I32(clk)],
-            &mut fuel,
-            &init_durable_window(WINDOW, TEST_ARENA),
-            SIZE_LOG2,
-            &mut h,
-        )
-    };
+    let (r_orig, _, _, _) = dg_run(m, Some(clock_v), None, false, None);
+    let init = init_durable_window(WINDOW, TEST_ARENA);
+    let (r_base, _, _, _) = dg_run(&inst, Some(clock_v), Some(&init), true, None);
     assert_eq!(
         r_orig, r_base,
         "instrumentation must be inert in NORMAL state"
     );
     let base = r_base.expect("generated programs are trap-free");
 
-    // --- (2) freeze: unwinding from the start, the poll after the first suspend point
-    // unwinds out to the host. Record how far the clock advanced (the suspend points
-    // reached during freeze each consumed a tick). ---
-    let (r_freeze, snap, clock_after) = {
-        let mut h = Host::new();
-        h.clock_ns = clock_v; // same initial conditions as the baseline
-        let clk = h.grant_clock();
-        let mut win = init_durable_window(WINDOW, TEST_ARENA);
-        write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
-        let mut fuel = 1_000_000u64;
-        let (r, snap) = run_capture_reserved_with_host(
-            &inst,
-            0,
-            &[Value::I32(clk)],
-            &mut fuel,
-            &win,
-            SIZE_LOG2,
-            &mut h,
-        );
-        (r, snap, h.clock_ns)
-    };
+    // --- (2) freeze ---
+    let mut win = init_durable_window(WINDOW, TEST_ARENA);
+    write_state(&mut win, TEST_ARENA, STATE_UNWINDING);
+    let (r_freeze, snap, clock_after, _) = dg_run(&inst, Some(clock_v), Some(&win), true, None);
     assert!(r_freeze.is_ok(), "freeze returns a placeholder, not a trap");
     assert_eq!(
         read_state(&snap, TEST_ARENA),
@@ -1133,27 +1126,10 @@ fn check_roundtrip(m: &Module, clock_v: i64) {
     );
     assert!(read_sp(&snap) > ROOT_EMPTY_SP, "a shadow frame was pushed");
 
-    // --- (3) thaw on a fresh host whose clock *continues* from the freeze (D-scope: the
-    // host clock is not in the artifact). The frozen suspend point's result must be
-    // reloaded — a re-issue would consume the next tick and diverge — while any later
-    // suspend points re-perform against the continued clock, matching the baseline. ---
-    let (r_thaw, final_win) = {
-        let mut win = snap.clone();
-        begin_thaw(&mut win, TEST_ARENA, 0);
-        let mut h = Host::new();
-        h.clock_ns = clock_after;
-        let clk = h.grant_clock();
-        let mut fuel = 1_000_000u64;
-        run_capture_reserved_with_host(
-            &inst,
-            0,
-            &[Value::I32(clk)],
-            &mut fuel,
-            &win,
-            SIZE_LOG2,
-            &mut h,
-        )
-    };
+    // --- (3) thaw on a fresh host whose clock *continues* from the freeze ---
+    let mut win = snap.clone();
+    begin_thaw(&mut win, TEST_ARENA, 0);
+    let (r_thaw, final_win, _, _) = dg_run(&inst, Some(clock_after), Some(&win), true, None);
     assert_eq!(
         r_thaw,
         Ok(base),

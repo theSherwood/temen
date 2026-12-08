@@ -58,8 +58,6 @@
 //! Both sides run on the pump's one-shot runner, the one every parity matrix runs on
 //! (`support/runners.rs`, #2545 D3a).
 
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
 #[path = "support/run_probes.rs"]
 mod probes;
 #[path = "../../temen-interp/tests/support/rec.rs"]
@@ -71,18 +69,16 @@ mod support;
 use probes::{Embedder, Outside};
 use runners::{once, End, Guest, Way};
 use support::capability_probe::{
-    probe_module_with, rows, unit_module_with, Mint, Row, MAX_ARGC, PROBE_BEYOND,
+    probe_module_with, rows, unit_module_with, Mint, ProbeBox, Row, MAX_ARGC, PROBE_BEYOND,
 };
-use support::validate_unit;
-use temen_interp::{Host, Value};
 use temen_ir::Module;
 use temen_parity::frontier::{capability_axes, Axis, Capability};
 use temen_parity::run_modes::Executor;
 use temen_parity::Status;
+use temen_runtime::JitGrantConfig;
 
 /// The trampoline the unit side runs: `f0(jit, code, cap)` invokes the installed unit, handing it
-/// the capability handle. It is deliberately the *whole* base program on that side — the unit makes
-/// the cap call, so anything the trampoline itself did would be noise in the comparison.
+/// the capability handle.
 const INVOKE_TRAMPOLINE: &str = r#"memory 16
 func (i32, i32, i32) -> (i64) {
 block 0 (vjit: i32, vcode: i32, vcap: i32) {
@@ -119,16 +115,9 @@ enum Route {
 /// What one side did with one call shape.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Verdict {
-    /// The bytecode engine has no arm for this call shape — refused at compile on the base side,
-    /// reported as `Trap::Malformed` out of the invoke on the unit side. One decision, two places
-    /// (see the module docs), so both fold here.
     Unsupported,
-    /// The call reached no dispatch arm at all: the harness miscalled it. Skipped when it happens on
-    /// both sides, kept when it happens on one.
     CapFault,
-    /// The op ran and trapped, killing the domain.
     Trapped(String),
-    /// The op ran and returned. A `-errno` counts: that is an answer.
     Answered(i64),
 }
 
@@ -144,7 +133,7 @@ fn verdict(end: End) -> Verdict {
 }
 
 /// Run `m` on the pump's one-shot runner over the powerbox and arguments `setup` builds.
-fn on_pump(m: &Module, setup: &dyn Fn() -> (Host, Vec<Value>)) -> Verdict {
+fn on_pump(m: &Module, setup: &dyn Fn() -> (ProbeBox, Vec<i64>)) -> Verdict {
     let setup = |_: &Module, _: &Embedder| setup();
     let g = Guest {
         module: m,
@@ -154,32 +143,25 @@ fn on_pump(m: &Module, setup: &dyn Fn() -> (Host, Vec<Value>)) -> Verdict {
     verdict(once(Way::OneShot(Executor::Pump), &g, false, None))
 }
 
-/// Grant the `Jit` and compile the probe's unit, returning `(jit handle, code handle)`. Run on
-/// **both** sides so the two grant tables match byte for byte (see the module docs).
+/// Grant the `Jit` (with strict invoke barrier per §22 #1578) and pre-compiled `JitCode` unit on
+/// **both** sides so the two grant tables match slot for slot.
 fn install_unit(
-    host: &mut Host,
+    pb: &mut ProbeBox,
     iface: u32,
     op: u32,
     argc: usize,
     res: &str,
     real: &[(usize, i64)],
-) -> Option<(i32, i32)> {
+) -> (i32, i32) {
     let unit = unit_module_with(iface, op, argc, res, real);
     let blob = temen_encode::encode_module(&unit);
-    // Reserve install slots (a `2^4` table) so the install route has somewhere to put the unit;
-    // granted identically on both sides, so it moves no handle number.
-    let jit = host.grant_jit_with_table(Some(16), 4);
-    host.set_jit_validator(validate_unit);
-    match host.jit_compile(jit, &blob) {
-        Ok(Ok(code)) => Some((jit, code.handle)),
-        // A unit the host itself refuses is not a code-origin answer; the sweep's shapes all
-        // verify, so this is a harness bug rather than a finding.
-        _ => None,
-    }
+    let jit = pb.grant_jit(JitGrantConfig::new(4).with_strict_invoke_barrier(true));
+    let code = pb.grant_jit_code("jit", blob);
+    (jit, code)
 }
 
 /// The base module makes the cap call itself, over the powerbox `mint` grants. The unit is still
-/// compiled (and never invoked) so the handle numbering matches the other side.
+/// granted (and never invoked) so the handle numbering matches the other side.
 fn from_base(
     iface: u32,
     mint: &Mint,
@@ -190,9 +172,9 @@ fn from_base(
 ) -> Verdict {
     let m = probe_module_with(iface, op, argc, res, real);
     on_pump(&m, &|| {
-        let (mut host, handle, _) = mint();
-        install_unit(&mut host, iface, op, argc, res, real).expect("the probe unit compiles");
-        (host, vec![Value::I32(handle)])
+        let (mut pb, handle, _) = mint();
+        install_unit(&mut pb, iface, op, argc, res, real);
+        (pb, vec![i64::from(handle)])
     })
 }
 
@@ -213,13 +195,9 @@ fn from_unit(
     let base = temen_text::parse_module(tramp).expect("the trampoline parses");
     temen_verify::verify_module(&base).expect("the trampoline verifies");
     on_pump(&base, &|| {
-        let (mut host, handle, _) = mint();
-        let (jit, code) =
-            install_unit(&mut host, iface, op, argc, res, real).expect("the unit compiles");
-        (
-            host,
-            vec![Value::I32(jit), Value::I32(code), Value::I32(handle)],
-        )
+        let (mut pb, handle, _) = mint();
+        let (jit, code) = install_unit(&mut pb, iface, op, argc, res, real);
+        (pb, vec![i64::from(jit), i64::from(code), i64::from(handle)])
     })
 }
 

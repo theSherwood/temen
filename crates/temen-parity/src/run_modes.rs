@@ -56,31 +56,23 @@ use crate::{Cell, Status};
 /// What steps a run's instructions and schedules its tasks: exactly one per run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Executor {
-    /// The tree-walk interpreter (`temen_interp::run_with_host`): the oracle, whose answer every
-    /// other mode is held to (INVARIANTS #9).
-    TreeWalk,
     /// The bytecode tier's cooperative executor, the pump: every task takes turns on one thread
-    /// (`bytecode::compile_and_run_with_host`).
+    /// (`temen_runtime::run` with `RunMode::Cooperative`). The reference executor every other
+    /// run mode is held to (INVARIANTS #9).
     Pump,
     /// Executor 2: every task on a thread of its own, under the pump's rules
-    /// (`bytecode::compile_and_run_capture_over_parallel_with_host`).
+    /// (`temen_runtime::run` with `RunMode::Parallel`).
     Parallel,
-    /// The Cranelift JIT (`temen-jit`, run through `temen_run`).
+    /// The Cranelift JIT (`temen-jit`, run through `temen_runtime::compile_cranelift`).
     Cranelift,
 }
 
 impl Executor {
-    pub const ALL: [Executor; 4] = [
-        Executor::TreeWalk,
-        Executor::Pump,
-        Executor::Parallel,
-        Executor::Cranelift,
-    ];
+    pub const ALL: [Executor; 3] = [Executor::Pump, Executor::Parallel, Executor::Cranelift];
 
     /// The column header.
     pub fn label(self) -> &'static str {
         match self {
-            Executor::TreeWalk => "tree-walk interpreter",
             Executor::Pump => "bytecode, one thread",
             Executor::Parallel => "bytecode, thread per task",
             Executor::Cranelift => "Cranelift JIT",
@@ -90,16 +82,15 @@ impl Executor {
     /// What the column is, for the legend.
     pub fn question(self) -> &'static str {
         match self {
-            Executor::TreeWalk => "the tree-walk interpreter, the oracle every other mode is held to",
             Executor::Pump => {
                 "the bytecode tier's cooperative executor (the pump): every task takes turns on one \
-                 thread"
+                 thread — the reference executor every other mode is held to"
             }
             Executor::Parallel => {
                 "the bytecode tier's parallel executor (executor 2): every task on a thread of its \
                  own, under the pump's rules"
             }
-            Executor::Cranelift => "native code from the Cranelift JIT, run through temen-run",
+            Executor::Cranelift => "native code from the Cranelift JIT, run through temen-runtime",
         }
     }
 }
@@ -374,68 +365,52 @@ pub struct Runner {
 /// **The runners**, the matrix's evidence: every configuration the conformance test runs each probe
 /// on. The test holds its own runners to this list exactly. A configuration missing here is ❔
 /// wherever a cell needs it, unless [`config_exception`] says why it does not exist.
-pub const RUNNERS: [Runner; 13] = {
+pub const RUNNERS: [Runner; 10] = {
     use Executor::*;
     use Property::*;
     [
         Runner {
-            config: Config::new(TreeWalk, &[]),
-            what: "temen_interp::run_with_host",
-        },
-        Runner {
             config: Config::new(Pump, &[]),
-            what: "bytecode::compile_and_run_with_host",
+            what: "temen_runtime::run on Engine::Bytecode (RunMode::Cooperative)",
         },
         Runner {
             config: Config::new(Parallel, &[]),
-            what: "bytecode::compile_and_run_capture_over_parallel_with_host",
+            what: "temen_runtime::run on Engine::Bytecode (RunMode::Parallel)",
         },
         Runner {
             config: Config::new(Cranelift, &[]),
-            what: "temen_run::jit_cap_run",
-        },
-        Runner {
-            config: Config::new(TreeWalk, &[Debugger]),
-            what: "the tree-walk Inspector, the DAP's default engine",
+            what: "temen_runtime::run on Engine::Cranelift (RunMode::Parallel)",
         },
         Runner {
             config: Config::new(Pump, &[Debugger, Held]),
-            what: "the bytecode debug scheduler (ScheduledDebugRun), the DAP's bytecode engine",
+            what: "RuntimeDebugSession on Engine::Bytecode, the DAP's debug engine",
         },
         Runner {
             config: Config::new(Pump, &[Held]),
-            what: "CoopRun on the pump",
+            what: "CoopPump on RunMode::Cooperative",
         },
         Runner {
             config: Config::new(Parallel, &[Held]),
-            what: "CoopRun on executor 2",
-        },
-        Runner {
-            config: Config::new(TreeWalk, &[Durable]),
-            what: "run_capture_reserved_with_host_layout over an instrumented module: frozen at \
-                   its first safepoint, serialized by the §12 codec, restored into a fresh \
-                   powerbox and thawed",
+            what: "CoopPump on RunMode::Parallel",
         },
         Runner {
             config: Config::new(Pump, &[Durable]),
-            what:
-                "bytecode::compile_and_run_capture_reserved_with_host, frozen and thawed the same \
-                   way",
+            what: "temen_runtime::run + v56 temen_runtime::thaw_with_args on Engine::Bytecode: \
+                   frozen at its first safepoint, serialized by the v56 codec, and thawed",
         },
         Runner {
             config: Config::new(Cranelift, &[Durable]),
-            what: "temen_run::jit_cap_run over a durable host, frozen and thawed the same way",
+            what: "temen_runtime::run + v56 temen_runtime::thaw_with_args on Engine::Cranelift, \
+                   frozen and thawed the same way",
         },
         Runner {
             config: Config::new(Pump, &[Reactor]),
-            what:
-                "bytecode::Reactor, the engine under the browser's reactors: the entry called as \
-                   two frames over one window and one powerbox, each run to its end, and held to \
-                   the tree-walker's capture entry called the same way",
+            what: "DomainSession::call_func, the engine under the browser's reactors: the entry \
+                   called as two frames over one window and one powerbox, each run to its end",
         },
         Runner {
             config: Config::new(Pump, &[Reactor, Held]),
-            what: "bytecode::Reactor::coop_call, each frame a CoopRun the embedder holds",
+            what: "DomainSession::begin_pump, each frame a CoopPump the embedder holds",
         },
     ]
 };
@@ -489,7 +464,6 @@ const FIBER_RT: &str = "on the fiber_rt targets (unix x86-64, unix aarch64, Wind
 pub fn exception(f: Feature, c: Config) -> Option<Cell> {
     use Executor::*;
     use Feature::*;
-    let debugged = c.props.has(Property::Debugger);
     let durable = c.props.has(Property::Durable);
     let reactor = c.props.has(Property::Reactor);
     Some(match (f, c.executor) {
@@ -501,34 +475,11 @@ pub fn exception(f: Feature, c: Config) -> Option<Cell> {
              fork runs there (§9.5)",
         ),
         (SharedRegion, Cranelift) => conditional(
-            "for a region over an OS shared-memory object (temen_run::new_shared_region), which \
-             the JIT maps by its descriptor; a software-only one (Host::grant_shared_region) has \
-             none, so its map answers -EINVAL there",
+            "for a region over an OS shared-memory object (temen_run::new_runtime_shared_region), \
+             which the JIT maps by its descriptor; a software-only one has none, so its map \
+             answers -EINVAL there",
         ),
-        // The tree-walk Inspector runs less than the tree-walker it debugs (#2560).
-        (Children, TreeWalk) if debugged => not_yet(
-            "the tree-walk Inspector runs one vCPU over the powerbox, or every vCPU over none, so \
-             a child's join blocks (#2560)",
-        ),
-        (Fork, TreeWalk) if debugged => not_yet("the tree-walk Inspector blocks on a fork (#2560)"),
-        (Exec, TreeWalk) if debugged => {
-            not_yet("the tree-walk Inspector traps FiberFault on an exec (#2560)")
-        }
-        (HostAnswered, TreeWalk) if debugged => {
-            not_yet("the tree-walk Inspector traps CapFault on a host-answered call (#2560)")
-        }
-        (GuestJit, TreeWalk) if debugged => not_yet(
-            "the tree-walk Inspector traps IndirectCallType at the installed unit's call.dyn \
-             (#2560)",
-        ),
-        (Signals, TreeWalk) if debugged => {
-            not_yet("the tree-walk Inspector runs a stopped process on (#2560)")
-        }
         // A durable run, frozen and thawed.
-        (HostAnswered, _) if durable => not_yet(
-            "a durable run declines a host-answered call with CapFault before its embedder sees \
-             it: no caller in a durable run parks on a call (#2504)",
-        ),
         (Exec, _) if durable => {
             not_yet("a durable domain refuses exec_module with -EINVAL (#1696)")
         }
@@ -567,34 +518,28 @@ pub fn config_exception(e: Executor, props: Props) -> Option<Cell> {
             }
             Cranelift => {
                 return Some(declines(
-                    "the interpreter is the debug engine and the JIT the production engine, \
+                    "the bytecode tier is the debug engine and Cranelift the native tier, \
                      differential-checked against it (DEBUGGING.md)",
                 ))
             }
-            TreeWalk | Pump if props.has(Durable) => {
+            Pump if props.has(Durable) => {
                 return Some(not_yet(
                     "a debugger runs no durable run: its checkpoints refuse a durable host, and \
                      nothing freezes a run under it (#2658)",
                 ))
             }
-            TreeWalk | Pump => {}
+            Pump => {}
         }
     }
     if props.has(Reactor) && e != Pump {
         return Some(not_yet(
-            "only the pump's reactor runs an embedder's powerbox: the tree-walker's and the JIT's \
-             are temen_run::Session, which runs a single-threaded on-ramp module, and executor 2 \
+            "only the pump's reactor runs an embedder's powerbox: Cranelift's is \
+             temen_run::Session, which runs a single-threaded on-ramp module, and executor 2 \
              has none (#2662)",
         ));
     }
     if props.has(Held) {
         match e {
-            TreeWalk => {
-                return Some(declines(
-                    "the tree-walker runs every run to its end: the oracle's only run an embedder \
-                     holds is its debugger's, the Inspector",
-                ))
-            }
             Cranelift => {
                 return Some(not_yet(
                     "an embedder holds and resumes a run only on the bytecode tier; whether a \
@@ -603,7 +548,7 @@ pub fn config_exception(e: Executor, props: Props) -> Option<Cell> {
             }
             Pump if props.has(Durable) => {
                 return Some(not_yet(
-                    "a held run cannot be frozen: CoopRun takes no freeze (#2659)",
+                    "a held run cannot be frozen: CoopPump takes no freeze (#2659)",
                 ))
             }
             Pump | Parallel => {}
@@ -621,8 +566,7 @@ pub enum Mode {
 
 impl Mode {
     /// Every column, in matrix order: the executors, then the properties.
-    pub const ALL: [Mode; 11] = [
-        Mode::Executor(Executor::TreeWalk),
+    pub const ALL: [Mode; 10] = [
         Mode::Executor(Executor::Pump),
         Mode::Executor(Executor::Parallel),
         Mode::Executor(Executor::Cranelift),

@@ -61,25 +61,39 @@ fn a_powerbox_program_meters_the_default_fuel_on_every_run() {
     }
 }
 
-/// Each [`JitSession`] prompt is an activation with the default grant, and a recompacted module
-/// charges the same cell, so a prompt after [`JitSession::compact`] reads what one before it did.
-#[cfg(feature = "legacy-host")]
+/// Each [`DomainSession`] prompt is an activation with the default grant, and a compacted module
+/// charges the same cell, so a prompt after `compact_jit()` reads what one before it did.
 #[test]
 fn a_jit_session_meters_the_default_fuel_across_prompts_and_compaction() {
-    use temen_interp::Host;
     use temen_ir::DEFAULT_RESERVED_LOG2;
-    use temen_jit::JitOutcome;
-    use temen_run::{grant_jit, JitSession};
+    use temen_kernel::{ContextExit, Limits};
+    use temen_runtime::{
+        compile_cranelift, DomainSession, GrantKind, InitialGrant, JitGrantConfig, RunConfig,
+        RunMode,
+    };
 
     let base = load(FUEL_READBACK);
-    let mut host = Host::new();
-    let jit = grant_jit(&mut host, &base, 0);
-    let domain = host.resolve_jit_domain(jit).expect("domain");
-    let mut session =
-        JitSession::new(&base, 0, DEFAULT_RESERVED_LOG2, 0, domain, 0, host).expect("session");
-    let prompt = |s: &mut JitSession| match s.run_prompt(&[]).expect("prompt") {
-        JitOutcome::Returned(v) => v[0],
-        other => panic!("a return, not {other:?}"),
+    let eng = compile_cranelift(&base).expect("compile");
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+        limits: Limits {
+            fuel: DEFAULT_FUEL,
+            ..Limits::default()
+        },
+        initial_grants: vec![InitialGrant {
+            name: "jit".into(),
+            kind: GrantKind::Jit(JitGrantConfig::new(0)),
+        }],
+        ..RunConfig::default()
+    };
+    let mut session = DomainSession::new(eng, cfg).expect("session");
+    let prompt = |s: &mut DomainSession| {
+        s.reset_prompt_activation(DEFAULT_FUEL, false);
+        match s.call_func(0, &[]).exit {
+            ContextExit::Returned(v) => v[0],
+            other => panic!("a return, not {other:?}"),
+        }
     };
     let first = prompt(&mut session);
     assert!(
@@ -87,17 +101,16 @@ fn a_jit_session_meters_the_default_fuel_across_prompts_and_compaction() {
         "a prompt meters the default fuel: {first}"
     );
     assert_eq!(prompt(&mut session), first, "the next prompt starts afresh");
-    session.compact().expect("compact");
+    let _ = session.compact_jit();
     assert_eq!(
         prompt(&mut session),
         first,
-        "the recompacted code charges the same cell"
+        "the compacted code charges the same cell"
     );
 }
 
 /// `func 0 (mode, h)`: mode 0 makes a fiber, resumes it once (it suspends) and answers its handle;
 /// mode 1 resumes `h`, making nothing, and answers what the resume did.
-#[cfg(feature = "legacy-host")]
 const LEAVES_A_FIBER: &str = "\
 memory 16
 func (i64, i64) -> (i64) {
@@ -130,38 +143,46 @@ block 0 (a: i64, b: i64) {
 }
 ";
 
-/// #3020 — a [`JitSession`]'s prompts are runs of one compile: a prompt cannot resume a fiber an
-/// earlier prompt left suspended. It traps `FiberFault`, as a fresh session's would.
-#[cfg(feature = "legacy-host")]
+/// #3020 — a session prompt reset with `clear_fibers = true` discards fibers left suspended by an
+/// earlier prompt: trying to resume that handle traps `FiberFault`, as a fresh run does.
 #[test]
 fn a_jit_session_prompt_cannot_resume_an_earlier_prompts_fiber() {
-    use temen_interp::Host;
     use temen_ir::DEFAULT_RESERVED_LOG2;
-    use temen_jit::JitOutcome;
-    use temen_run::{grant_jit, JitSession};
+    use temen_kernel::{ContextExit, Trap};
+    use temen_runtime::{
+        compile_cranelift, DomainSession, GrantKind, InitialGrant, JitGrantConfig, RunConfig,
+        RunMode,
+    };
 
     let base = load(LEAVES_A_FIBER);
-    let mut host = Host::new();
-    let jit = grant_jit(&mut host, &base, 0);
-    let domain = host.resolve_jit_domain(jit).expect("domain");
-    let mut session =
-        JitSession::new(&base, 0, DEFAULT_RESERVED_LOG2, 0, domain, 0, host).expect("session");
-    let JitOutcome::Returned(v) = session.run_prompt(&[0, 0]).expect("prompt 1") else {
+    let eng = compile_cranelift(&base).expect("compile");
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        reserved_size_log2: Some(DEFAULT_RESERVED_LOG2),
+        initial_grants: vec![InitialGrant {
+            name: "jit".into(),
+            kind: GrantKind::Jit(JitGrantConfig::new(0)),
+        }],
+        ..RunConfig::default()
+    };
+    let mut session = DomainSession::new(eng, cfg).expect("session");
+    session.reset_prompt_activation(DEFAULT_FUEL, true);
+    let ContextExit::Returned(v) = session.call_func(0, &[0, 0]).exit else {
         panic!("prompt 1 returns its fiber's handle")
     };
-    let out = session.run_prompt(&[1, v[0]]).expect("prompt 2");
-    assert!(
-        matches!(out, JitOutcome::Trapped(temen_jit::TrapKind::FiberFault)),
+    session.reset_prompt_activation(DEFAULT_FUEL, true);
+    let out = session.call_func(0, &[1, v[0]]).exit;
+    assert_eq!(
+        out,
+        ContextExit::Trapped(Trap::FiberFault),
         "prompt 2 resumed prompt 1's fiber: {out:?}"
     );
     let bc_out =
         temen_runtime::run_module(&base, 0, &[1, v[0]], temen_runtime::RunConfig::default())
             .expect("bytecode compiles a fiber module");
-    assert!(
-        matches!(
-            bc_out.exit,
-            temen_kernel::ContextExit::Trapped(temen_kernel::Trap::FiberFault)
-        ),
+    assert_eq!(
+        bc_out.exit,
+        ContextExit::Trapped(Trap::FiberFault),
         "the bytecode engine: {:?}",
         bc_out.exit
     );

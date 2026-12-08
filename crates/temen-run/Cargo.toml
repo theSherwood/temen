@@ -75,20 +75,6 @@ temen-leng = { path = "../temen-leng" }
 # #3020: `child_fiber_stacks.rs` reads the live control-stack count. Test-only.
 temen-fiber.workspace = true
 
-# Strictly-legacy-bridge tests (`JitSession`, `MprotectWindow`, `FutexWindow`) — gated behind
-# `legacy-host` until Stage 3c-B4b-3 retires those shims alongside `legacy-host`.
-[[test]]
-name = "forth_session"
-required-features = ["legacy-host"]
-
-[[test]]
-name = "mprotect_window"
-required-features = ["legacy-host"]
-
-[[test]]
-name = "futex_window"
-required-features = ["legacy-host"]
-
 [target.'cfg(unix)'.dependencies]
 # Real `map`/`unmap`/`protect` for the Memory capability (§3e): `mprotect` on the JIT window
 # pages, mirrored by a software page-state map (so cap-buffer borrows fail closed rather than

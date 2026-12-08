@@ -196,7 +196,6 @@ pub fn arm_freeze_after_mem(
 
 /// Tick the mid-run fiber-safepoint freeze countdown (`cont.resume` / `suspend`), mirroring
 /// `temen_interp::Mem::durable_tick_arm`. No-op unless the durable state word is `STATE_ARMED`.
-#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub(crate) fn tick_fiber_countdown(world: &DomainWorld) {
     let Some(shadow) = world.domain.shadow_arena() else {
         return;
@@ -561,10 +560,13 @@ pub fn restore_budget_tree(
 ///   (`HolderOutsideCut`, Invariant 14 R4).
 pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotError> {
     let mut regions: BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)> = BTreeMap::new();
+    let mut pipes: BTreeMap<u64, (Arc<crate::region::PipeState>, usize)> = BTreeMap::new();
     let mut stack: Vec<Arc<DomainWorld>> = Vec::new();
 
+    #[allow(clippy::type_complexity)]
     let inspect_one = |w: &DomainWorld,
                        regs: &mut BTreeMap<u64, (Arc<RuntimeSharedRegion>, usize)>,
+                       pipe_map: &mut BTreeMap<u64, (Arc<crate::region::PipeState>, usize)>,
                        children_out: &mut Vec<Arc<DomainWorld>>|
      -> Result<(), RuntimeSnapshotError> {
         let pb = w.powerbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -573,6 +575,30 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
         }
         for (_, entry) in pb.caps.live() {
             match &entry.kind {
+                CapKind::ModuleLoader => {
+                    return Err(RuntimeSnapshotError::NonDurable("live ModuleLoader handle"));
+                }
+                CapKind::NonDurableModule(_) => {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "live un-attested Module handle",
+                    ));
+                }
+                CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "live Offer/LiveImpl handle",
+                    ));
+                }
+                CapKind::Host {
+                    type_id: temen_ir::cap_id::HOST_PROC,
+                    ..
+                } if entry.label.as_deref().is_none_or(str::is_empty) => {
+                    return Err(RuntimeSnapshotError::NonDurable("unnamed HostProc handle"));
+                }
+                CapKind::PipeEnd(end) => {
+                    let p = end.pipe();
+                    let e = pipe_map.entry(p.id).or_insert_with(|| (Arc::clone(p), 0));
+                    e.1 += 1;
+                }
                 CapKind::SharedRegion(r) | CapKind::RegionPost { region: r, .. } => {
                     if r.outside_writers() {
                         return Err(RuntimeSnapshotError::NonDurable(
@@ -603,9 +629,9 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
         Ok(())
     };
 
-    inspect_one(world, &mut regions, &mut stack)?;
+    inspect_one(world, &mut regions, &mut pipes, &mut stack)?;
     while let Some(child) = stack.pop() {
-        inspect_one(&child, &mut regions, &mut stack)?;
+        inspect_one(&child, &mut regions, &mut pipes, &mut stack)?;
     }
 
     for (reg, cut_refs) in regions.values() {
@@ -613,6 +639,14 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
         if Arc::strong_count(reg) > cut_refs + 1 {
             return Err(RuntimeSnapshotError::NonDurable(
                 "SharedRegion held outside snapshot cut",
+            ));
+        }
+    }
+    for (pipe, cut_refs) in pipes.values() {
+        // `+ 1` accounts for our own temporary `Arc` stored inside `pipes`.
+        if Arc::strong_count(pipe) > cut_refs + 1 {
+            return Err(RuntimeSnapshotError::NonDurable(
+                "Pipe held outside snapshot cut",
             ));
         }
     }

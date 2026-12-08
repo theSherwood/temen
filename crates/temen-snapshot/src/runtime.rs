@@ -111,15 +111,25 @@ pub struct PageSnap {
     pub state: PageSnapState,
 }
 
-/// Captured live spawned thread context (`#2533`).
+/// Outcome of a completed-but-unjoined thread or §14 detached child captured across freeze/thaw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompletedExitSnap {
+    Returned(i64),
+    Trapped(i64),
+    Exited(i32),
+}
+
+/// Captured live or completed-unjoined spawned thread context (`#2533`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadSnap {
     pub ctx_id: u32,
     pub entry_func: u32,
     pub arg: i64,
+    pub arg1: i64,
     pub durable_slot: u32,
     pub sp: u64,
     pub tls: i64,
+    pub completed: Option<CompletedExitSnap>,
 }
 
 /// Captured live `GuestFiber` context preserving its exact generational handle `(slot, gen)`.
@@ -132,6 +142,10 @@ pub struct FiberSnap {
     pub durable_slot: u32,
     pub sp: u64,
     pub tls: i64,
+    /// `#1538`: whether the fiber's park was already consumed by its resumer before the freeze
+    /// (`true` ⇒ pre-rewind to `suspend` on thaw so the next `cont.resume` delivers the next arg;
+    /// `false` ⇒ leave unstarted so the resumer's re-issued `cont.resume` rewinds and gets the yield).
+    pub consumed: bool,
 }
 
 /// Captured live `ServeHandler` context with its uniform durable shadow slot (`#2804`).
@@ -243,13 +257,14 @@ pub struct JitTableSnap {
     pub installed: Vec<(u32, u32)>,
 }
 
-/// Captured live §14 detached child domain (`#2533`).
+/// Captured live or completed-unjoined §14 detached child domain (`#2533`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetachedChildSnap {
     pub child_handle: i32,
     pub budget_id: u32,
     pub entry_func: u32,
-    pub artifact: Box<RuntimeArtifact>,
+    pub completed: Option<CompletedExitSnap>,
+    pub artifact: Option<Box<RuntimeArtifact>>,
 }
 
 /// Captured live fork twin process domain (`#2533`).
@@ -321,6 +336,24 @@ fn put_section(out: &mut Vec<u8>, tag: u64, body_fn: impl FnOnce(&mut Vec<u8>)) 
     put_uleb(out, tag);
     put_uleb(out, body.len() as u64);
     out.extend_from_slice(&body);
+}
+
+fn put_completed_exit(out: &mut Vec<u8>, exit: Option<&CompletedExitSnap>) {
+    match exit {
+        None => out.push(0),
+        Some(CompletedExitSnap::Returned(v)) => {
+            out.push(1);
+            put_i64(out, *v);
+        }
+        Some(CompletedExitSnap::Trapped(code)) => {
+            out.push(2);
+            put_i64(out, *code);
+        }
+        Some(CompletedExitSnap::Exited(code)) => {
+            out.push(3);
+            put_i64(out, i64::from(*code));
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -396,6 +429,22 @@ impl<'a> Reader<'a> {
     fn bytes(&mut self) -> Result<&'a [u8], RuntimeSnapshotError> {
         let len = self.uleb()? as usize;
         self.take(len)
+    }
+
+    fn completed_exit(&mut self) -> Result<Option<CompletedExitSnap>, RuntimeSnapshotError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(CompletedExitSnap::Returned(self.i64_le()?))),
+            2 => Ok(Some(CompletedExitSnap::Trapped(self.i64_le()?))),
+            3 => {
+                let code = i32::try_from(self.i64_le()?)
+                    .map_err(|_| RuntimeSnapshotError::Malformed("exit code overflow"))?;
+                Ok(Some(CompletedExitSnap::Exited(code)))
+            }
+            _ => Err(RuntimeSnapshotError::Malformed(
+                "unknown completed_exit tag",
+            )),
+        }
     }
 
     fn expect_end(&self) -> Result<(), RuntimeSnapshotError> {
@@ -491,9 +540,11 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                 put_uleb(b, u64::from(t.ctx_id));
                 put_uleb(b, u64::from(t.entry_func));
                 put_i64(b, t.arg);
+                put_i64(b, t.arg1);
                 put_uleb(b, u64::from(t.durable_slot));
                 put_u64(b, t.sp);
                 put_i64(b, t.tls);
+                put_completed_exit(b, t.completed.as_ref());
             }
             put_uleb(b, art.fibers.len() as u64);
             for f in &art.fibers {
@@ -504,6 +555,7 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                 put_uleb(b, u64::from(f.durable_slot));
                 put_u64(b, f.sp);
                 put_i64(b, f.tls);
+                b.push(u8::from(f.consumed));
             }
             put_uleb(b, art.serve_handlers.len() as u64);
             for h in &art.serve_handlers {
@@ -574,8 +626,15 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                 put_i64(b, i64::from(c.child_handle));
                 put_uleb(b, u64::from(c.budget_id));
                 put_uleb(b, u64::from(c.entry_func));
-                let child_bytes = encode_at(&c.artifact, depth + 1);
-                put_bytes(b, &child_bytes);
+                put_completed_exit(b, c.completed.as_ref());
+                match &c.artifact {
+                    Some(child_art) => {
+                        b.push(1);
+                        let child_bytes = encode_at(child_art, depth + 1);
+                        put_bytes(b, &child_bytes);
+                    }
+                    None => b.push(0),
+                }
             }
         });
     }
@@ -868,9 +927,11 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         ctx_id: sr.u32_uleb()?,
                         entry_func: sr.u32_uleb()?,
                         arg: sr.i64_le()?,
+                        arg1: sr.i64_le()?,
                         durable_slot: sr.u32_uleb()?,
                         sp: sr.u64_le()?,
                         tls: sr.i64_le()?,
+                        completed: sr.completed_exit()?,
                     });
                 }
                 let nfibers = sr.uleb()? as usize;
@@ -883,6 +944,15 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         durable_slot: sr.u32_uleb()?,
                         sp: sr.u64_le()?,
                         tls: sr.i64_le()?,
+                        consumed: {
+                            let c = sr.u8()?;
+                            if c > 1 {
+                                return Err(RuntimeSnapshotError::Malformed(
+                                    "bad fiber consumed bit",
+                                ));
+                            }
+                            c != 0
+                        },
                     });
                 }
                 let nhandlers = sr.uleb()? as usize;
@@ -964,12 +1034,24 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         .map_err(|_| RuntimeSnapshotError::Malformed("child_handle overflow"))?;
                     let budget_id = sr.u32_uleb()?;
                     let entry_func = sr.u32_uleb()?;
-                    let sub = sr.bytes()?;
-                    let artifact = Box::new(decode_at(sub, depth + 1)?);
+                    let completed = sr.completed_exit()?;
+                    let artifact = match sr.u8()? {
+                        0 => None,
+                        1 => {
+                            let sub = sr.bytes()?;
+                            Some(Box::new(decode_at(sub, depth + 1)?))
+                        }
+                        _ => {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "bad detached artifact flag",
+                            ))
+                        }
+                    };
                     detached_children.push(DetachedChildSnap {
                         child_handle,
                         budget_id,
                         entry_func,
+                        completed,
                         artifact,
                     });
                 }
@@ -1256,9 +1338,11 @@ mod tests {
                 ctx_id: 1,
                 entry_func: 2,
                 arg: 99,
+                arg1: 7,
                 durable_slot: 1,
                 sp: 20528,
                 tls: 123,
+                completed: None,
             }],
             fibers: vec![FiberSnap {
                 slot: 0,
@@ -1268,6 +1352,7 @@ mod tests {
                 durable_slot: 2,
                 sp: 24624,
                 tls: 0,
+                consumed: true,
             }],
             serve_handlers: vec![ServeHandlerSnap {
                 ticket: 7,

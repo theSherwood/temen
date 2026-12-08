@@ -822,8 +822,10 @@ dependencies = [
 name = "temen-durable"
 version = "0.0.0"
 dependencies = [
- "temen-interp",
  "temen-ir",
+ "temen-kernel",
+ "temen-runtime",
+ "temen-snapshot",
  "temen-text",
  "temen-verify",
 ]
@@ -968,7 +970,6 @@ version = "0.0.0"
 dependencies = [
  "temen-durable",
  "temen-encode",
- "temen-interp",
  "temen-ir",
  "temen-jit",
  "temen-kernel",
@@ -1066,14 +1067,10 @@ dependencies = [
 name = "temen-snapshot"
 version = "0.0.0"
 dependencies = [
- "temen-durable",
  "temen-encode",
- "temen-fs",
  "temen-interp",
  "temen-ir",
  "temen-kernel",
- "temen-text",
- "temen-verify",
 ]
 
 [[package]]

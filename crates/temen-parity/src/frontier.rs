@@ -255,24 +255,23 @@ impl Axis {
     /// The question the column answers, for the rendered legend.
     pub fn question(self) -> &'static str {
         match self {
-            Axis::Nesting => "can a §14 child hold it? (`Host::can_regrant`)",
+            Axis::Nesting => "can a §14 child hold it? (`temen_runtime::powerbox::can_regrant`)",
             Axis::Durability => {
-                "the oracle's answer when frozen and thawed (the tree-walker, the pump, the \
-                 Cranelift JIT)? Rows no probe mints: `capture_durable_handles`"
+                "the reference answer when frozen and thawed (the pump, the Cranelift JIT)? \
+                 Rows no probe mints: `validate_durable_cut`"
             }
             Axis::RuntimeBackend => {
-                "the oracle's answer on the bytecode pump, the Cranelift JIT and the wasm-JIT? (see \
-                 OPS_PARITY.md for op-level detail)"
+                "the reference answer on the bytecode pump, the Cranelift JIT and the wasm-JIT? \
+                 (see OPS_PARITY.md for op-level detail)"
             }
             Axis::HostTarget => "same on native / wasm32 / Windows?",
             Axis::ConcurrencyModel => {
-                "the oracle's answer on the pump (every task on one thread) and on executor 2 (a \
+                "the reference answer on the pump (every task on one thread) and on executor 2 (a \
                  thread per task)?"
             }
             Axis::CodeOrigin => "usable from a §22 guest-JIT unit as from the base module?",
             Axis::Debugger => {
-                "the oracle's answer under a debugger (the tree-walk Inspector, the bytecode debug \
-                 scheduler)?"
+                "the reference answer under a debugger (the bytecode debug scheduler)?"
             }
         }
     }

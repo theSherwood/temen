@@ -13,4 +13,6 @@ temen-verify.workspace = true
 
 [dev-dependencies]
 temen-text.workspace = true
-temen-interp.workspace = true
+temen-kernel.workspace = true
+temen-runtime.workspace = true
+temen-snapshot.workspace = true

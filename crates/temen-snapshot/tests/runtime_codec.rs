@@ -92,9 +92,21 @@ fn full_runtime_artifact_roundtrips_canonically() {
         ctx_id: 2,
         entry_func: 1,
         arg: 77,
+        arg1: 11,
         durable_slot: 1,
         sp: 40960,
         tls: 0x3000,
+        completed: None,
+    });
+    art.threads.push(ThreadSnap {
+        ctx_id: 3,
+        entry_func: 0,
+        arg: 0,
+        arg1: 0,
+        durable_slot: 0,
+        sp: 0,
+        tls: 0,
+        completed: Some(temen_snapshot::runtime::CompletedExitSnap::Returned(105)),
     });
     art.fibers.push(FiberSnap {
         slot: 3,
@@ -104,6 +116,7 @@ fn full_runtime_artifact_roundtrips_canonically() {
         durable_slot: 2,
         sp: 45056,
         tls: 0,
+        consumed: true,
     });
     art.serve_handlers.push(ServeHandlerSnap {
         ticket: 99,
@@ -140,7 +153,15 @@ fn full_runtime_artifact_roundtrips_canonically() {
         child_handle: 12,
         budget_id: 1,
         entry_func: 0,
-        artifact: Box::new(minimal_child_artifact()),
+        completed: None,
+        artifact: Some(Box::new(minimal_child_artifact())),
+    });
+    art.detached_children.push(DetachedChildSnap {
+        child_handle: 13,
+        budget_id: 0,
+        entry_func: 0,
+        completed: Some(temen_snapshot::runtime::CompletedExitSnap::Returned(42)),
+        artifact: None,
     });
     art.twins.push(TwinSnap {
         pid: 7,
@@ -338,7 +359,8 @@ fn decode_enforces_max_detached_nesting_depth() {
             child_handle: i as i32,
             budget_id: 0,
             entry_func: 0,
-            artifact: Box::new(nested),
+            completed: None,
+            artifact: Some(Box::new(nested)),
         });
         nested = parent;
     }
