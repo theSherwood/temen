@@ -8471,6 +8471,13 @@ fn drive_cooperative_ex(
                 runtime.wait_doorbell(epoch);
                 continue;
             }
+            // #3259: an offload that completed between `any_ready` above and
+            // `has_in_flight_offloads()` already notified `WaitIndex` (waking `p.slot` and
+            // advancing `doorbell_epoch`) before releasing its in-flight mark; re-check before
+            // settling deadlock.
+            if runtime.doorbell_epoch() != epoch || parked.iter().any(|p| p.slot.poll().is_some()) {
+                continue;
+            }
             // DURABILITY.md §13.4 slice 4c-bis: freeze-on-quiesce — if any parked domain has
             // `quiesce_flag` armed (or is already unwinding), promote its freeze word to
             // `STATE_UNWINDING` and wake its parked tasks to unwind cleanly instead of settling
@@ -12793,5 +12800,87 @@ block 0 (v0: i64) {
         twin.finish_domain(exit);
         assert_eq!(twin.budgets.snapshot()[0].used_mem, 0);
         assert_eq!(server.try_reap_serve_twin(7), Some(0));
+    }
+
+    #[test]
+    fn drive_cooperative_rechecks_doorbell_after_offload_completes() {
+        struct RacingOffloadCap {
+            waitable: WaitableId,
+            ctl: Mutex<Option<DomainControl>>,
+            ready: AtomicBool,
+        }
+        impl crate::CapHandler for RacingOffloadCap {
+            fn call(
+                &self,
+                _domain: temen_kernel::DomainId,
+                _ctx: ContextId,
+                _handle: i32,
+                _type_id: u32,
+                _op: u32,
+                _args: &[i64],
+                _mem: Option<&dyn GuestMem>,
+            ) -> CapOutcome {
+                if self.ready.load(Ordering::Acquire) {
+                    CapOutcome::Ready(vec![42])
+                } else {
+                    CapOutcome::Park {
+                        key: WaitKey::Object(self.waitable),
+                        deadline: None,
+                        interruptible: true,
+                    }
+                }
+            }
+            fn still_waiting(&self, _key: WaitKey) -> bool {
+                !self.ready.load(Ordering::Acquire)
+            }
+            fn has_in_flight_for_domain(&self, _domain: temen_kernel::DomainId) -> bool {
+                // Force the exact #3259 interleaving: the offload completes and notifies
+                // `WaitIndex` right between `any_ready` and `has_in_flight_offloads()`, then
+                // releases its in-flight mark so `has_in_flight_offloads()` returns `false`.
+                if !self.ready.swap(true, Ordering::AcqRel) {
+                    if let Some(ctl) = self.ctl.lock().unwrap().clone() {
+                        ctl.notify_object_all(self.waitable, WakeReason::Ready);
+                    }
+                }
+                false
+            }
+        }
+
+        let m = temen_text::parse_module(
+            "memory 16\n\
+             func (i32) -> (i64) {\n\
+             block 0 (vh: i32) {\n\
+               v0 = i64.const 0\n\
+               vr = call.cap 13 0 (i64) -> (i64) vh (v0)\n\
+               return vr\n\
+             }\n\
+             }\n",
+        )
+        .unwrap();
+        let eng = compile_bytecode(&m).unwrap();
+        let cap = Arc::new(RacingOffloadCap {
+            waitable: WaitableId(0x6100_9999),
+            ctl: Mutex::new(None),
+            ready: AtomicBool::new(false),
+        });
+        let cap_cb = Arc::clone(&cap);
+        let cfg = RunConfig {
+            mode: RunMode::Cooperative,
+            caps: Arc::clone(&cap) as Arc<dyn crate::CapHandler>,
+            initial_grants: vec![crate::InitialGrant {
+                name: "race".into(),
+                kind: crate::GrantKind::Host {
+                    type_id: temen_ir::cap_id::HOST_PROC,
+                    inner_handle: 1,
+                },
+            }],
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap_cb.ctl.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        };
+        let handle = temen_ir::handles::pack(0, 1);
+        let out = crate::run(eng, 0, &[i64::from(handle)], cfg);
+        assert_eq!(out.exit, ContextExit::Returned(vec![42]));
     }
 }
