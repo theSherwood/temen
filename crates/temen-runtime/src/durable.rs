@@ -570,17 +570,20 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
                        children_out: &mut Vec<Arc<DomainWorld>>|
      -> Result<(), RuntimeSnapshotError> {
         let pb = w.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-        if pb.has_blocking_handle() {
-            return Err(RuntimeSnapshotError::NonDurable("live Blocking handle"));
-        }
         for (_, entry) in pb.caps.live() {
             match &entry.kind {
                 CapKind::ModuleLoader => {
                     return Err(RuntimeSnapshotError::NonDurable("live ModuleLoader handle"));
                 }
-                CapKind::NonDurableModule(_) => {
+                CapKind::Attester(_) => {
+                    return Err(RuntimeSnapshotError::NonDurable("live Attester handle"));
+                }
+                CapKind::Code(crate::powerbox::CodeCap::Module {
+                    durable_attested: false,
+                    ..
+                }) => {
                     return Err(RuntimeSnapshotError::NonDurable(
-                        "live un-attested Module handle",
+                        "live un-attested Code handle",
                     ));
                 }
                 CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
@@ -731,10 +734,10 @@ pub(crate) fn capture_domain_artifact(
                 CapKind::Jit { table_idx, .. } => DurableHandleKind::Jit {
                     table_idx: *table_idx,
                 },
-                CapKind::JitCode {
+                CapKind::Code(crate::powerbox::CodeCap::JitUnit {
                     table_idx,
                     unit_idx,
-                } => DurableHandleKind::JitCode {
+                }) => DurableHandleKind::JitCode {
                     table_idx: *table_idx,
                     unit_idx: *unit_idx,
                 },

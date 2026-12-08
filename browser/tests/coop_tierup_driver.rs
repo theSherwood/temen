@@ -389,7 +389,7 @@ block 0 () {{
   voff = i64.const 65536
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
 {stores}  vbp = i64.const {BLOB_BASE}
   vbl = i64.const {blob_len}
   vcode = call.import 0 (vbp, vbl)
@@ -1537,7 +1537,7 @@ block 0 (v0: i64) {{
   voff = i64.const {off}
   vlen = i64.const {len}
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   return voff
   }}
 }}
@@ -1656,7 +1656,7 @@ block 0 () {{
   voff = i64.const {off}
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   return vr
   }}
 }}
@@ -1771,7 +1771,7 @@ fn coop_rodata_and_midinvoke_grow_match_the_oracle() {
     // A page grown mid-invoke through a bounce round-trips (the pagestate is refreshed in the bounce).
     const X: i64 = 4321;
     let src = format!(
-        "memory 16\ndata ro 32768 \"temen-coop-rodata-flip!!\"\nfunc () -> (i64) {{\nblock 0 () {{\n  vx = i64.const {X}\n  vr = call 1 (vx)\n  return vr\n  }}\n}}\nfunc (i64) -> (i64) {{\nblock 0 (v0: i64) {{\n  vg = call 2 (v0)\n  va = i64.const 65552\n  i64.store va v0\n  vl = i64.load va\n  return vl\n  }}\n}}\nfunc (i64) -> (i64) {{\nblock 0 (v0: i64) {{\n  vas = i32.const {mem_h}\n  voff = i64.const 65536\n  vlen = i64.const 16384\n  vprot = i32.const 3\n  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)\n  return v0\n  }}\n}}\nexport 0 func \"_start\" 0\n"
+        "memory 16\ndata ro 32768 \"temen-coop-rodata-flip!!\"\nfunc () -> (i64) {{\nblock 0 () {{\n  vx = i64.const {X}\n  vr = call 1 (vx)\n  return vr\n  }}\n}}\nfunc (i64) -> (i64) {{\nblock 0 (v0: i64) {{\n  vg = call 2 (v0)\n  va = i64.const 65552\n  i64.store va v0\n  vl = i64.load va\n  return vl\n  }}\n}}\nfunc (i64) -> (i64) {{\nblock 0 (v0: i64) {{\n  vas = i32.const {mem_h}\n  voff = i64.const 65536\n  vlen = i64.const 16384\n  vprot = i32.const 3\n  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)\n  return v0\n  }}\n}}\nexport 0 func \"_start\" 0\n"
     );
     let m = temen_text::parse_module(&src).expect("parse");
     temen_verify::verify_module(&m).expect("verify");
@@ -1811,7 +1811,7 @@ fn coop_rodata_and_midinvoke_grow_match_the_oracle() {
     temen_coop_close();
 }
 
-/// The paged-flip gap: a guest that `protect`s its own pages (`call.cap 5 2`) but carries **no**
+/// The paged-flip gap: a guest that `protect`s its own pages (`call.cap 3 2`) but carries **no**
 /// `readonly` data segment. Keyed on rodata alone, `temen_coop_open` emitted it non-paged, the
 /// emitter's window-remapping gate module-gated it to emit-nothing, and the open **declined** —
 /// interpreter-only for a guest paged mode carries fine. Now the flip also keys on
@@ -1823,8 +1823,8 @@ fn coop_unmap_protect_guest_without_rodata_opens_paged() {
     let _g = ffi_guard();
     let (_out_h, mem_h) = onramp_out_mem_handles();
 
-    let protect = "  vprot = i32.const 1\n  vr = call.cap 5 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)\n";
-    let unmap = "  vr = call.cap 5 1 (i64, i64) -> (i64) vas (voff, vlen)\n";
+    let protect = "  vprot = i32.const 1\n  vr = call.cap 3 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)\n";
+    let unmap = "  vr = call.cap 3 1 (i64, i64) -> (i64) vas (voff, vlen)\n";
     let load = "  vl = i64.load v0\n  return vl\n";
     let store_load = "  i64.store v0 v0\n  vl = i64.load v0\n  return vl\n";
     for (case, page_op, body, want_trap) in [
@@ -1897,7 +1897,7 @@ block 0 () {{
   voff = i64.const 65536
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   vprobe = i64.const {PROBE}
   vres = call 1 (vprobe)
   vj_st, vj = thread.join vt
@@ -2049,7 +2049,7 @@ block 0 () {{
   vbl = i64.const {blob_len}
   vcode = call.import 0 (vbp, vbl)
   vjit = i32.const {jit_h}
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vcode)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vcode)
   vx = i64.const {X}
   vres = call 1 (vslot, vx)
   vj_st, vj = thread.join vt
@@ -2201,7 +2201,7 @@ block 0 () {{
   voff = i64.const 65536
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
 {stores}  vbp = i64.const {BLOB_BASE}
   vbl = i64.const {blob_len}
   vcode = call.import 0 (vbp, vbl)
@@ -2223,7 +2223,7 @@ block 0 (v0: i64) {{
   voff = i64.const 81920
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   vout = i32.const {out_h}
   vzero = i64.const 0
   vlen8 = i64.const 8
@@ -2378,7 +2378,7 @@ block 0 () {{
   voff = i64.const 65536
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
 {stores}  vbp = i64.const {BLOB_BASE}
   vbl = i64.const {blob_len}
   vcode = call.import 0 (vbp, vbl)
@@ -2695,7 +2695,7 @@ block 0 () {{
   val = i64.const {la}
   vca = call.import 0 (vap, val)
   vjit = i32.const {jit_h}
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vca)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vca)
   vbp = i64.const {B_BASE}
   vbl = i64.const {lb}
   vcb = call.import 0 (vbp, vbl)
@@ -2888,7 +2888,7 @@ block 0 (v0: i64) {{
   voff = i64.const 65536
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   vout = i32.const {out_h}
   vzero = i64.const 0
   vlen8 = i64.const 8
@@ -3177,7 +3177,7 @@ block 0 (v0: i64) {{
   voff = i64.const 65536
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   vout = i32.const {out_h}
   vzero = i64.const 0
   vlen8 = i64.const 8
@@ -3252,7 +3252,7 @@ block 0 () {{
   voff = i64.const 65536
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   vprobe = i64.const {PROBE}
   vres = call 1 (vprobe)
   vsl = i64.const {SLOT}
@@ -3792,7 +3792,7 @@ block 0 () {{
   i64.store va1 vw1
   vnl = i64.const 12
   vh = self.resolve va0 vnl
-{record}  vch = call.cap 6 17 (i64) -> (i32) vh (vrec)
+{record}  vch = call.cap 6 0 (i64) -> (i32) vh (vrec)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)
   vma = i64.const 16384
   vpre = i32.load8_u vma
@@ -3986,7 +3986,7 @@ block 0 () {{
 {install}  vblp = i64.const {BLOB_BASE}
   vbll = i64.const {blob_len}
   vcode = call.import 0 (vblp, vbll)
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vcode)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vcode)
   vx = i64.const 5
   vown = call 1 (vslot, vx)
   vsa = i64.const 35840
@@ -4010,7 +4010,7 @@ block 0 () {{
   i64.store vrec vpl offset=40
   vw6 = i64.const 4294967295
   i64.store vrec vw6 offset=48
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   vz = i64.const 0
   vtr = i64.ne vj_st vz
@@ -4163,7 +4163,7 @@ block 0 () {{
   i32.store vrec vb offset=12
   vw6 = i64.const 4294967295
   i64.store vrec vw6 offset=48
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   v3 = i64.const 3
   vlocal = call 1 (v3)
@@ -4319,7 +4319,7 @@ block 0 () {{
   vgh = i32.const {tag}
   i32.store vg vgh offset=8
   vrp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)
   vz = i32.const 0
   vneg = i32.lt_s vch vz
   br_if vneg 2(vch) 1(vh, vch)
@@ -4501,12 +4501,12 @@ fn coop_tierup_serves_a_parents_children() {
 fn coop_child_paged_guest_text(protect: bool) -> String {
     let (page_op, access) = if protect {
         (
-            "  vro = i32.const 1\n  vu = call.cap 5 2 (i64, i64, i32) -> (i64) vasi (voff, vlen, vro)\n",
+            "  vro = i32.const 1\n  vu = call.cap 3 2 (i64, i64, i32) -> (i64) vasi (voff, vlen, vro)\n",
             "  i64.store vaddr vx\n  vld = i64.load vaddr\n",
         )
     } else {
         (
-            "  vu = call.cap 5 1 (i64, i64) -> (i64) vasi (voff, vlen)\n",
+            "  vu = call.cap 3 1 (i64, i64) -> (i64) vasi (voff, vlen)\n",
             "  vld = i64.load vaddr\n",
         )
     };
@@ -4528,7 +4528,7 @@ block 0 () {{
   i64.store va1 vw1
   vnl = i64.const 12
   vh = self.resolve va0 vnl
-{record}  vch = call.cap 6 17 (i64) -> (i32) vh (vrec)
+{record}  vch = call.cap 6 0 (i64) -> (i32) vh (vrec)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)
   return vj_st
   }}
@@ -4669,7 +4669,7 @@ block 0 () {
   i32.store vrec vb offset=12
   vw6 = i64.const 4294967295
   i64.store vrec vw6 offset=48
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   vsum = i64.add vj_st vj
   vr = call 1 (vsum)
@@ -4695,7 +4695,7 @@ block 0 (vinst: i64, vas: i64) {
   voff = i64.const 131072
   vlen = i64.const 16384
   vrw = i32.const 3
-  vu = call.cap 5 0 (i64, i64, i32) -> (i64) vasi (voff, vlen, vrw)
+  vu = call.cap 3 0 (i64, i64, i32) -> (i64) vasi (voff, vlen, vrw)
   v5 = i64.const 5
   vr = call 1 (v5)
   return vr
@@ -4797,7 +4797,7 @@ block 0 () {{
   vw = self.resolve vwp vwl
   vas = i32.const {mem_h}
   vrlen = i64.const 65536
-  vrh64 = call.cap 5 5 (i64) -> (i64) vas (vrlen)
+  vrh64 = call.cap 3 4 (i64) -> (i64) vas (vrlen)
   vrh = i32.wrap_i64 vrh64
   vrec = i64.const 34816
   vw0 = i64.const -4294967296
@@ -4807,7 +4807,7 @@ block 0 () {{
   i32.store vrec vrh offset=48
   vco = i64.const 65536
   i64.store vrec vco offset=56
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   vk = i64.const 1000
   vstk = i64.mul vj_st vk
@@ -4835,7 +4835,7 @@ block 0 (vinst: i64, vas: i64) {
   voff = i64.const 16384
   vlen = i64.const 16384
   vrw = i32.const 3
-  vu = call.cap 5 2 (i64, i64, i32) -> (i64) vasi (voff, vlen, vrw)
+  vu = call.cap 3 2 (i64, i64, i32) -> (i64) vasi (voff, vlen, vrw)
   v5 = i64.const 5
   vr = call 1 (v5)
   return vr
@@ -4941,11 +4941,11 @@ block 0 (vsp: i64) {{
   vrooff = i64.const 24576
   vrolen = i64.const 4096
   vro = i32.const 1
-  vp = call.cap 5 2 (i64, i64, i32) -> (i64) vas (vrooff, vrolen, vro)
+  vp = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vrooff, vrolen, vro)
   voff = i64.const 65536
   vlen = i64.const 16384
   vrw = i32.const 3
-  vm = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vrw)
+  vm = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vrw)
   vmaddr = i64.const 65552
   vmark = i64.const 424242
   i64.store vmaddr vmark
@@ -5037,7 +5037,7 @@ block 0 (vsp: i64) {{
   voff = i64.const {WARM_WIN}
   vlen = i64.const 16384
   vrw = i32.const 3
-  vm = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vrw)
+  vm = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vrw)
   vprobe = i64.const {PROBE}
   vmark = i64.const 424242
   i64.store vprobe vmark
@@ -5312,7 +5312,7 @@ block 0 (vsp: i64) {{
   voff = i64.const 24576
   vlen = i64.const 4096
   vro = i32.const 1
-  vp = call.cap 5 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vro)
+  vp = call.cap 3 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vro)
   return vp
   }}
 }}
@@ -5895,14 +5895,14 @@ block 0 (vcode: i64, vprobe: i64) {{
 func (i64) -> (i64) {{
 block 0 (vcode: i64) {{
   vjit = i32.const {jit_h}
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vcode)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vcode)
   return vslot
   }}
 }}
 func (i64) -> (i64) {{
 block 0 (vslot: i64) {{
   vjit = i32.const {jit_h}
-  vrc = call.cap 11 4 (i64) -> (i64) vjit (vslot)
+  vrc = call.cap 9 4 (i64) -> (i64) vjit (vslot)
   return vrc
   }}
 }}

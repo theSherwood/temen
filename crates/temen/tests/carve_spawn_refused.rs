@@ -73,16 +73,9 @@ fn spawn(call: &str, data: &str) -> Module {
 fn forms() -> Vec<(&'static str, Module)> {
     vec![
         (
-            "op 0",
+            "op 7",
             spawn(
-                "call.cap 6 0 (i64, i64, i64, i64) -> (i32) vi (ve, vo, vs, vz)",
-                "",
-            ),
-        ),
-        (
-            "op 5",
-            spawn(
-                "call.cap 6 5 (i64, i64, i64, i64, i64) -> (i32) vi (vm, vz, vo, vs, vz)",
+                "call.cap 6 7 (i64, i64, i64, i64) -> (i32) vi (ve, vo, vs, vz)",
                 "",
             ),
         ),
@@ -94,9 +87,13 @@ fn forms() -> Vec<(&'static str, Module)> {
             ),
         ),
         (
-            "op 2",
+            "op 17 (retired)",
+            spawn("call.cap 6 17 (i64) -> (i32) vi (vp)", ""),
+        ),
+        (
+            "op 99",
             spawn(
-                "call.cap 6 2 (i64, i64, i64, i64) -> (i32) vi (ve, vo, vs, vz)",
+                "call.cap 6 99 (i64, i64, i64, i64) -> (i32) vi (ve, vo, vs, vz)",
                 "",
             ),
         ),
@@ -175,7 +172,7 @@ fn the_same_harness_runs_a_record_spawn() {
   i32.store vma vmod
   vba = i64.const {}
   i32.store vba vb
-  vh = call.cap 6 17 (i64) -> (i32) vi (vp)
+  vh = call.cap 6 0 (i64) -> (i32) vi (vp)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) vi (vh)",
             REC + SpawnRec::MODULE_AT,
             REC + SpawnRec::BUDGET_AT,

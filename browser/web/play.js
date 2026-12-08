@@ -308,7 +308,7 @@ block 0 (vsp: i64, vp: i64) {
   vjit = i32.wrap_i64 vjit64
   vsh = i64.const 32
   vcode = i64.shr_u vp vsh
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vcode)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vcode)
   vslot32 = i32.wrap_i64 vslot
   va = i32.const 6
   vb = i32.const 7
@@ -360,7 +360,7 @@ block 1 (vi: i64, vinst: i32) {
 }
 block 2 (vi2: i64, vinst2: i32) {
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) vinst2 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) vinst2 (vrp)
   v4 = i64.const 4
   vholo = i64.mul vi2 v4
   v16 = i64.const 16400
@@ -474,12 +474,12 @@ block 0 () {
   vr3 = i64.const 17432
   vn1 = i64.const 1
   i64.store vr3 vn1
-  vha = call.cap 6 17 (i64) -> (i32) vinst (vr0)
+  vha = call.cap 6 0 (i64) -> (i32) vinst (vr0)
   vra_st, vra = call.cap 6 1 (i32) -> (i64, i64) vinst (vha)
   ; child B: no grants — A's window went back to the budget when A ended, so B fits
   vn0 = i64.const 0
   i64.store vr3 vn0
-  vhb = call.cap 6 17 (i64) -> (i32) vinst (vr0)
+  vhb = call.cap 6 0 (i64) -> (i32) vinst (vr0)
   vrb_st, vrb = call.cap 6 1 (i32) -> (i64, i64) vinst (vhb)
   vten = i64.const 10
   vm = i64.mul vra vten
@@ -552,7 +552,7 @@ block 0 () {
   vl3 = i64.const 5
   vchild = self.resolve vp3 vl3
   vlen = i64.const 65536
-  vrh64 = call.cap 5 5 (i64) -> (i64) vas (vlen)
+  vrh64 = call.cap 3 4 (i64) -> (i64) vas (vlen)
   vrh = i32.wrap_i64 vrh64
   vwo = i64.const 65536
   vro = i64.const 0
@@ -570,7 +570,7 @@ block 0 () {
   i32.store vrec vbud offset=12 ; @12 the Budget its window spends
   i32.store vrec vrh offset=48 ; @48 the region, pre-mapped ...
   i64.store vrec vwo offset=56 ; @56 ... at 65536 of the child's window
-  vc = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vc = call.cap 6 0 (i64) -> (i32) vinst (vrec)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vc)
   vk = i64.const 1000
   vm = i64.mul vj vk

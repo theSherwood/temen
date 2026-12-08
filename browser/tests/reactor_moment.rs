@@ -497,7 +497,7 @@ block 0 (vsp: i64) {{
   i64.store vr0 vn offset=24
   vf6 = i64.const 4294967295
   i64.store vr0 vf6 offset=48
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vr0)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vr0)
   vgot_st, vgot = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   vbp = i64.const 16432
   i64.store vbp vgot

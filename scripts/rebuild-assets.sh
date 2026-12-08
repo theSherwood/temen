@@ -151,7 +151,7 @@ fi
 # --- 3) on-ramp C guests + qjs (build-onramp-assets.mjs; also copies temen-leng into web/assets) -----
 if want onramp; then
   echo "=== [onramp] browser/build-onramp-assets.mjs (clang C guests; QuickJS/SQLite/Lua fetched) ==="
-  ( cd "$REPO/browser" && node build-onramp-assets.mjs ) \
+  ( cd "$REPO/browser" && env -u ONLY node build-onramp-assets.mjs ) \
     && note "onramp ✓ (hello_c/gradient/bounce/life/mandelzoom + qjs where sources fetched)" \
     || note "onramp partial/✗ (needs clang; network fetches skip offline)"
 fi

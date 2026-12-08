@@ -160,7 +160,7 @@ data 16584 "ring"
 func (i32, i32, i32, i32, i32) -> (i64) {{
 block 0 (v0: i32, v1: i32, v2: i32, v3: i32, v4: i32) {{
   vlen = i64.const 65536
-  vrh64 = call.cap 5 5 (i64) -> (i64) v1 (vlen)
+  vrh64 = call.cap 3 4 (i64) -> (i64) v1 (vlen)
   vrh = i32.wrap_i64 vrh64
   va1 = i64.const 16640
   vv1 = i32.const 16584
@@ -175,13 +175,13 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32, v4: i32) {{
   vpba = i64.const 17420
   i32.store vpba v3
   vprp = i64.const 17408
-  vp = call.cap 6 17 (i64) -> (i32) v0 (vprp)
+  vp = call.cap 6 0 (i64) -> (i32) v0 (vprp)
   vcma = i64.const 17544
   i32.store vcma v4
   vcba = i64.const 17548
   i32.store vcba v3
   vcrp = i64.const 17536
-  vc = call.cap 6 17 (i64) -> (i32) v0 (vcrp)
+  vc = call.cap 6 0 (i64) -> (i32) v0 (vcrp)
   vjp_st, vjp = call.cap 6 1 (i32) -> (i64, i64) v0 (vp)
   vjc_st, vjc = call.cap 6 1 (i32) -> (i64, i64) v0 (vc)
   vk = i64.const 100

@@ -125,7 +125,7 @@ fn compile(i: usize, dst: &str, units: &[Vec<u8>]) -> String {
     let len = units[i].len();
     format!(
         "  {dst}p = i64.const {at}\n  {dst}l = i64.const {len}\n  \
-         {dst} = call.cap 11 0 (i64, i64) -> (i64) vjit ({dst}p, {dst}l)\n"
+         {dst} = call.cap 9 0 (i64, i64) -> (i64) vjit ({dst}p, {dst}l)\n"
     )
 }
 
@@ -266,7 +266,7 @@ fn an_installed_unit_calls_its_own_function() {
     let m = guest(
         |compile| {
             format!(
-                "{}  vs = call.cap 11 3 (i64) -> (i64) vjit (vc)\n  vs32 = i32.wrap_i64 vs\n  \
+                "{}  vs = call.cap 9 3 (i64) -> (i64) vjit (vc)\n  vs32 = i32.wrap_i64 vs\n  \
                  vx = i64.const 5\n  vr = call.dyn (i64) -> (i64) vs32 (vx)\n  return vr\n",
                 compile(0, "vc")
             )
@@ -287,10 +287,10 @@ fn an_installed_units_closure_calls_its_own_function() {
     let m = guest(
         |compile| {
             format!(
-                "{}  vs1 = call.cap 11 3 (i64) -> (i64) vjit (vc1)\n  vs1w = i32.wrap_i64 vs1\n  \
+                "{}  vs1 = call.cap 9 3 (i64) -> (i64) vjit (vc1)\n  vs1w = i32.wrap_i64 vs1\n  \
                  vf = call.dyn () -> (i32) vs1w ()\n  vx = i64.const 5\n  \
                  vr0 = call.dyn (i64) -> (i64) vf (vx)\n\
-                 {}  vs2 = call.cap 11 3 (i64) -> (i64) vjit (vc2)\n  vs2w = i32.wrap_i64 vs2\n  \
+                 {}  vs2 = call.cap 9 3 (i64) -> (i64) vjit (vc2)\n  vs2w = i32.wrap_i64 vs2\n  \
                  vr1 = call.dyn (i64) -> (i64) vs2w (vr0)\n{}",
                 compile(0, "vc1"),
                 compile(1, "vc2"),
@@ -313,9 +313,9 @@ fn a_units_functions_are_installed_once_across_invoke_and_installs() {
     let m = guest(
         |compile| {
             format!(
-                "{}  vfi = call.cap 11 1 (i64) -> (i32) vjit (vc)\n  \
-                 vs1 = call.cap 11 3 (i64) -> (i64) vjit (vc)\n  \
-                 vs2 = call.cap 11 3 (i64) -> (i64) vjit (vc)\n  \
+                "{}  vfi = call.cap 9 1 (i64) -> (i32) vjit (vc)\n  \
+                 vs1 = call.cap 9 3 (i64) -> (i64) vjit (vc)\n  \
+                 vs2 = call.cap 9 3 (i64) -> (i64) vjit (vc)\n  \
                  vs1w = i32.wrap_i64 vs1\n  vf1 = call.dyn () -> (i32) vs1w ()\n  \
                  vs2w = i32.wrap_i64 vs2\n  vf2 = call.dyn () -> (i32) vs2w ()\n  \
                  vx = i64.const 5\n  vr = call.dyn (i64) -> (i64) vf2 (vx)\n{}",
@@ -348,7 +348,7 @@ fn an_invoked_unit_calls_its_own_function() {
     let m = guest(
         |compile| {
             format!(
-                "{}  vx = i64.const 5\n  vr = call.cap 11 1 (i64, i64) -> (i64) vjit (vc, vx)\n  return vr\n",
+                "{}  vx = i64.const 5\n  vr = call.cap 9 1 (i64, i64) -> (i64) vjit (vc, vx)\n  return vr\n",
                 compile(0, "vc")
             )
         },
@@ -365,7 +365,7 @@ fn a_unit_spawning_its_own_function_takes_its_slots() {
     let m = guest(
         |compile| {
             format!(
-                "{}  vs = call.cap 11 3 (i64) -> (i64) vjit (vc)\n  vsw = i32.wrap_i64 vs\n  \
+                "{}  vs = call.cap 9 3 (i64) -> (i64) vjit (vc)\n  vsw = i32.wrap_i64 vs\n  \
                  vr = call.dyn () -> (i64) vsw ()\n{}",
                 compile(0, "vc"),
                 pack("vr", &[("vs", false)]),
@@ -387,7 +387,7 @@ fn an_install_with_no_slot_left_for_the_entry_is_enospc() {
     let m = guest(
         |compile| {
             format!(
-                "{}  vs = call.cap 11 3 (i64) -> (i64) vjit (vc)\n  return vs\n",
+                "{}  vs = call.cap 9 3 (i64) -> (i64) vjit (vc)\n  return vs\n",
                 compile(0, "vc")
             )
         },
@@ -409,7 +409,7 @@ fn an_invoke_with_too_few_slots_for_the_units_functions_capfaults() {
     let m = guest(
         |compile| {
             format!(
-                "{}  vx = i64.const 5\n  vr = call.cap 11 1 (i64, i64) -> (i64) vjit (vc, vx)\n  return vr\n",
+                "{}  vx = i64.const 5\n  vr = call.cap 9 1 (i64, i64) -> (i64) vjit (vc, vx)\n  return vr\n",
                 compile(0, "vc")
             )
         },

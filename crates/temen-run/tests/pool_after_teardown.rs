@@ -96,7 +96,7 @@ block 2 (xn: i64) {{
   vsi = i64.const 16444
   vinst = i32.load vsi
   vrp = i64.const 17408
-  ch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  ch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (ch)
   vone = i64.const 1
   xm = i64.add xn vone

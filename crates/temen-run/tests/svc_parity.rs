@@ -52,9 +52,9 @@ block 0 () {
   i32.store q0a0 vbud offset=12
   q0v6 = i64.const 4294967295
   i64.store q0a0 q0v6 offset=48
-  v5 = call.cap 6 17 (i64) -> (i32) vh (q0a0)
+  v5 = call.cap 6 0 (i64) -> (i32) vh (q0a0)
   v6 = i64.const 0
-  v7 = call.cap 6 14 (i32, i64) -> (i32) vh (v5, v6)
+  v7 = call.cap 6 5 (i32, i64) -> (i32) vh (v5, v6)
   va = i64.const 40
   vb = i64.const 2
   vr = call.cap 268435456 0 (i64, i64) -> (i64) v7 (va, vb)
@@ -148,9 +148,9 @@ block 0 () {
   q1b = i64.const 17548
   i32.store q1b vbud
   q1p = i64.const 17536
-  vs = call.cap 6 17 (i64) -> (i32) v0 (q1p)
+  vs = call.cap 6 0 (i64) -> (i32) v0 (q1p)
   vz0 = i64.const 0
-  vcap = call.cap 6 14 (i32, i64) -> (i32) v0 (vs, vz0)
+  vcap = call.cap 6 5 (i32, i64) -> (i32) v0 (vs, vz0)
   va0 = i64.const 16640
   vnp = i32.const 16684
   i32.store va0 vnp
@@ -172,7 +172,7 @@ block 0 () {
   q2b = i64.const 17676
   i32.store q2b vbud
   q2p = i64.const 17664
-  vc = call.cap 6 17 (i64) -> (i32) v0 (q2p)
+  vc = call.cap 6 0 (i64) -> (i32) v0 (q2p)
   vjc_st, vjc = call.cap 6 1 (i32) -> (i64, i64) v0 (vc)
   return vjc
   }
@@ -183,7 +183,7 @@ block 0 (v0: i64) {
   }
 block 1 () {
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   br 1()
   }
 }
@@ -191,14 +191,14 @@ func (i64) -> (i64) {
 block 0 (vx: i64) {
   vz = i32.const 0
   vrt = i64.const 0
-  vt = call.cap 4294967295 11 (i64) -> (i64) vz (vrt)
+  vt = call.cap 4294967295 10 (i64) -> (i64) vz (vrt)
   return vt
   }
 }
 func (i64) -> (i64) {
 block 0 (vpid: i64) {
   vz = i32.const 0
-  vt = call.cap 4294967295 12 (i64) -> (i64) vz (vpid)
+  vt = call.cap 4294967295 11 (i64) -> (i64) vz (vpid)
   return vt
   }
 }
@@ -316,7 +316,8 @@ import 0 \"exit\" (i32) -> ()
 func 0 () -> () {
 block 0 () {
   vz = i32.const 0
-  vn = call.cap 4294967295 9 () -> (i64) vz ()
+  vzero = i64.const 0
+  vn = call.cap 4294967295 9 (i64) -> (i64) vz (vzero)
   vc = i32.wrap_i64 vn
   call.import 0 (vc)
   unreachable
@@ -402,9 +403,9 @@ block 0 () {
   i32.store q0a0 vbud offset=12
   q0v6 = i64.const 4294967295
   i64.store q0a0 q0v6 offset=48
-  v5 = call.cap 6 17 (i64) -> (i32) vh (q0a0)
+  v5 = call.cap 6 0 (i64) -> (i32) vh (q0a0)
   v6 = i64.const 0
-  v7 = call.cap 6 14 (i32, i64) -> (i32) vh (v5, v6)
+  v7 = call.cap 6 5 (i32, i64) -> (i32) vh (v5, v6)
   va = i64.const 40
   vb = i64.const 2
   vr = call.cap 268435456 0 (i64, i64) -> (i64) v7 (va, vb)

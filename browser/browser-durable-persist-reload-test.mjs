@@ -46,7 +46,7 @@ block 0 (v0: i32, v1: i32) {
   voff = i64.const 131072
   vlen = i64.const 65536
   vprot = i32.const 3
-  vg = call.cap 5 0 (i64, i64, i32) -> (i64) v0 (voff, vlen, vprot)
+  vg = call.cap 3 0 (i64, i64, i32) -> (i64) v0 (voff, vlen, vprot)
   vaddr = i64.const 143367
   vmark = i64.const 77
   i64.store vaddr vmark

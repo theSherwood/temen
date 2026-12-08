@@ -107,7 +107,7 @@ block 0 (vas: i32) {
 }
 block 1 (va: i32, vn: i64, vs: i64) {
   vlen = i64.const 65536
-  vh = call.cap 5 5 (i64) -> (i64) va (vlen)
+  vh = call.cap 3 4 (i64) -> (i64) va (vlen)
   vz = i64.const 0
   vneg = i64.lt_s vh vz
   br_if vneg 3(vh, vn) 2(va, vh, vn, vs)
@@ -122,7 +122,7 @@ block 2 (va2: i32, vh2: i64, vn2: i64, vs2: i64) {
   i64.store vat vn2
   vld = i64.load vat
   vu = call.cap 4 1 (i64, i64) -> (i64) vr (vat, vlen2)
-  vc = call.cap 4 5 () -> (i64) vr ()
+  vc = call.cap 4 4 () -> (i64) vr ()
   vs3 = i64.add vs2 vld
   vs4 = i64.add vs3 vm
   vs5 = i64.add vs4 vu
@@ -166,16 +166,16 @@ fn a_mapped_region_refuses_to_close_and_a_closed_one_answers_ebadf() {
 func (i32) -> (i64) {{
 block 0 (va: i32) {{
   vlen = i64.const 65536
-  vh = call.cap 5 5 (i64) -> (i64) va (vlen)
+  vh = call.cap 3 4 (i64) -> (i64) va (vlen)
   vr = i32.wrap_i64 vh
   vat = i64.const 65536
   vroff = i64.const 0
   vprot = i32.const 3
   vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vr (vat, vroff, vlen, vprot)
-  vbusy = call.cap 4 5 () -> (i64) vr ()
+  vbusy = call.cap 4 4 () -> (i64) vr ()
   vu = call.cap 4 1 (i64, i64) -> (i64) vr (vat, vlen)
-  vc = call.cap 4 5 () -> (i64) vr ()
-  vagain = call.cap 4 5 () -> (i64) vr ()
+  vc = call.cap 4 4 () -> (i64) vr ()
+  vagain = call.cap 4 4 () -> (i64) vr ()
   vm2 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vr (vat, vroff, vlen, vprot)
 {}  return vp
 }}

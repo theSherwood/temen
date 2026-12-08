@@ -24,7 +24,7 @@ const FORGED: i32 = 9999;
 fn guest(op: u32) -> temen_ir::Module {
     let call = match op {
         1 => "  vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) vf (vh)".to_string(),
-        14 => "  vx = i64.const 0\n  vo = call.cap 6 14 (i32, i64) -> (i32) vf (vh, vx)\n  vr = i64.extend_i32_s vo".to_string(),
+        14 => "  vx = i64.const 0\n  vo = call.cap 6 5 (i32, i64) -> (i32) vf (vh, vx)\n  vr = i64.extend_i32_s vo".to_string(),
         _ => format!("  vs = call.cap 6 {op} (i32) -> (i32) vf (vh)\n  vr = i64.extend_i32_s vs"),
     };
     let src = format!(
@@ -36,7 +36,7 @@ block 0 (vi: i32, vb: i32, vm: i32) {{
   vab = i64.const 17420
   i32.store vab vb
   vp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) vi (vp)
+  vh = call.cap 6 0 (i64) -> (i32) vi (vp)
   vf = i32.const {FORGED}
 {call}
   return vr

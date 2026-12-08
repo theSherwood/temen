@@ -315,17 +315,15 @@ fn coop_run(src: &str, mode: i32) -> Result<i64, String> {
     let null = core::ptr::null();
     let opened = temen_coop_open(bytes.as_ptr(), bytes.len(), null, 0, 0, null, 0, mode);
     assert_eq!(opened, 0, "open (status {})", temen_status());
-    let end = loop {
-        match temen_coop_run() {
-            COOP_RUN_DONE => break Ok(temen_run_value()),
-            COOP_RUN_TRAP => {
-                let (p, n) = (temen_trap_ptr(), temen_trap_len());
-                // SAFETY: the cdylib-managed trap name is live until the next run.
-                let name = unsafe { core::slice::from_raw_parts(p, n) };
-                break Err(String::from_utf8_lossy(name).into_owned());
-            }
-            ev => panic!("an interpreted run surfaced event {ev}"),
+    let end = match temen_coop_run() {
+        COOP_RUN_DONE => Ok(temen_run_value()),
+        COOP_RUN_TRAP => {
+            let (p, n) = (temen_trap_ptr(), temen_trap_len());
+            // SAFETY: the cdylib-managed trap name is live until the next run.
+            let name = unsafe { core::slice::from_raw_parts(p, n) };
+            Err(String::from_utf8_lossy(name).into_owned())
         }
+        ev => panic!("an interpreted run surfaced event {ev}"),
     };
     temen_coop_close();
     end
@@ -409,7 +407,7 @@ block 0 () {{
 {grant}  vr0 = i64.const {REC}
   i32.store vr0 vkid offset=8
   i32.store vr0 vbud offset=12
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vr0)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vr0)
   vz = i32.const 0
   vbad = i32.lt_s vh vz
   br_if vbad 1() 2(vinst, vh, vroot)

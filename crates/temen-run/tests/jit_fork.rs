@@ -653,7 +653,7 @@ const FORK_FUEL: &str = "\
 func () -> () {
 block 0 () {
   fz = i32.const 0
-  f0 = call.cap 4294967295 13 () -> (i64) fz ()
+  f0 = call.cap 4294967295 12 () -> (i64) fz ()
   fa = i64.const 40000
   i64.store fa f0
   p = call.import 0 ()
@@ -678,7 +678,7 @@ block 3 (pp: i64) {
   pz = i64.const 0
   pw = call.import 1 (pp, pst, pz, pz)
   qz = i32.const 0
-  q1 = call.cap 4294967295 13 () -> (i64) qz ()
+  q1 = call.cap 4294967295 12 () -> (i64) qz ()
   qa = i64.const 40000
   q0 = i64.load qa
   qd = i64.sub q0 q1

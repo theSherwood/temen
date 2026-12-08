@@ -60,8 +60,8 @@ pub use parallel::{
     EmittedCall, EmittedTarget, ParallelPlatform, ParallelRun, ParallelStep, ParallelTier,
     ParallelTierRun, RunDoor, ThreadStart,
 };
-pub use powerbox::{GrantKind, ImportSlotRule, InitialGrant, OfferPolicy, Runtime};
-pub use region::{BlockingState, PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
+pub use powerbox::{CodeCap, GrantKind, ImportSlotRule, InitialGrant, OfferPolicy, Runtime};
+pub use region::{PipeState, RuntimeSharedRegion, MAX_MINTED_REGION};
 pub use std_caps::{
     CapRouter, DeclaredCapHub, DeclaredCapRequest, StdPowerbox, StdStreamSnapshot,
     STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_MEMORY, STD_HANDLE_STDERR, STD_HANDLE_STDIN,
@@ -70,6 +70,7 @@ pub use std_caps::{
 #[cfg(feature = "callprof")]
 pub use temen_bytecode::{callprof_reset, callprof_snapshot};
 pub use temen_kernel;
+pub use temen_kernel::trust::{TrustLabel, TrustPattern, TrustSet};
 pub use temen_kernel::{Attestation, BackedRun, GuestMem, PageProt, PageRun, SharedBacking};
 pub use temen_mem::Region;
 pub use temen_snapshot::runtime::{

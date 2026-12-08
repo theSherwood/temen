@@ -40,7 +40,7 @@ block 0 (v0: i64) {
 }
 func (i32, i64, i64) -> (i64) {
 block 0 (vas: i32, voff: i64, vlen: i64) {
-  vr = call.cap 5 1 (i64, i64) -> (i64) vas (voff, vlen)
+  vr = call.cap 3 1 (i64, i64) -> (i64) vas (voff, vlen)
   return vr
   }
 }

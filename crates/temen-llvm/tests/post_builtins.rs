@@ -1,6 +1,6 @@
-//! #1936 — the notification builtins, as chibicc's of those names: `__vm_post(region, off, badge)`
-//! is `call.cap SHARED_REGION 6` on the region handle in its first argument, with the offset and the
-//! badge, and `__vm_signal(post)` is `call.cap SHARED_REGION 7` on the post in its one argument.
+//! #1936 / #3263 — the notification builtins, as chibicc's of those names: `__vm_post(region, off,
+//! badge)` is `call.cap SHARED_REGION 5` on the region handle in its first argument, with the offset
+//! and the badge, and `__vm_signal(post)` is `call.cap POST 0` on the post in its one argument.
 
 use temen_ir::{cap_id, Inst};
 
@@ -25,15 +25,15 @@ fn lowered(ll: &str) -> Vec<(u32, u32, usize)> {
 }
 
 #[test]
-fn post_lowers_to_shared_region_op_6_with_its_offset_and_badge() {
+fn post_lowers_to_shared_region_op_5_with_its_offset_and_badge() {
     let ll = "declare i64 @__vm_post(i32, i64, i64)\n\n\
               define i64 @mint(i32 %r) {\n  %p = call i64 @__vm_post(i32 %r, i64 8, i64 4)\n  ret i64 %p\n}\n";
-    assert_eq!(lowered(ll), vec![(cap_id::SHARED_REGION, 6, 2)]);
+    assert_eq!(lowered(ll), vec![(cap_id::SHARED_REGION, 5, 2)]);
 }
 
 #[test]
-fn signal_lowers_to_shared_region_op_7_on_its_argument() {
+fn signal_lowers_to_post_op_0_on_its_argument() {
     let ll = "declare i64 @__vm_signal(i32)\n\n\
               define i64 @ring(i32 %p) {\n  %r = call i64 @__vm_signal(i32 %p)\n  ret i64 %r\n}\n";
-    assert_eq!(lowered(ll), vec![(cap_id::SHARED_REGION, 7, 0)]);
+    assert_eq!(lowered(ll), vec![(cap_id::POST, 0, 0)]);
 }

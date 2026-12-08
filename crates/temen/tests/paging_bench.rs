@@ -88,7 +88,7 @@ block 0 () {{
 }}
 block 1 (vh1: i32, vs: i64, vacc: i64) {{
   rra0 = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vh1 (rra0)
+  vch = call.cap 6 0 (i64) -> (i32) vh1 (rra0)
   vsrv0 = i64.const 0
   br 2(vh1, vs, vacc, vch, vsrv0)
 }}
@@ -325,7 +325,7 @@ block 0 () {{
   vrm = i64.const 17544
   i32.store vrm vcm
   vra = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vh (vra)
+  vch = call.cap 6 0 (i64) -> (i32) vh (vra)
   br 1(vh, vch)
 }}
 block 1 (vh1: i32, vch1: i32) {{

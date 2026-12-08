@@ -40,6 +40,14 @@ pub type FuncIdx = u32;
 /// intrinsic, since reflection is ambient/authority-neutral; `u32::MAX` collides with no interface.)
 pub const CAP_SELF_TYPE_ID: u32 = u32::MAX;
 
+/// Reserved non-interposable pseudo-`type_id` for **platform attestation & trust queries**
+/// (`#3263`, Invariants #3 & #10). Never a handle-table entry — always platform-terminated so a
+/// hostile parent domain cannot interpose or spoof it, while preserving root-indistinguishability:
+/// - op 0 [`attest_op::SELF_EXPOSURE`]: `() -> i32` (`tier | window_exposed<<8 | freeze_exposed<<9`)
+/// - op 1 [`attest_op::IS_TRUSTED`]: `(handle, path_ptr, path_len) -> 0 | 1 | -errno`
+/// - op 2 [`attest_op::IMPORT_TRUSTED`]: `(import_idx) -> 0 | 1 | -errno`
+pub const CAP_ATTEST_TYPE_ID: u32 = u32::MAX - 1;
+
 /// Reserved pseudo-`type_id` for **executable named imports** (IMPORTS.md phase 1). A verified
 /// [`Inst::CallImport`] dispatches as a host `call.cap` with this `type_id` and the **import index**
 /// as the `op`; the host translates it through the domain's instantiation-time import-binding table
@@ -74,11 +82,44 @@ pub const CAP_IMPORT_ATTACH_TYPE_ID: u32 = u32::MAX - 3;
 /// shared entry keeps the three backends in lockstep, like [`CAP_IMPORT_TYPE_ID`].
 pub const CAP_DYN_TYPE_ID: u32 = u32::MAX - 4;
 
-/// Built-in capability **interface ids** — the `type_id` a `call.cap` names (§3c/§3e). One
-/// definition, in the wire-IR crate, so every backend (the interpreter's dispatch, both JITs'
-/// gate predicates) agrees without copying raw integers; `temen_interp::cap_id` re-exports this
-/// (moved here from temen-interp, 2026-08-18, #902). Doc links to host-crate types are rendered as
-/// plain code spans since this crate has no `Host`.
+/// Canonical op indices on [`CAP_SELF_TYPE_ID`] (`u32::MAX`, `#3263`).
+///
+/// Compact contiguous numbering: `0..=5` reflection, `6..=8` packed `(idx << 8) | tag` reflection
+/// & export handles, `9..=15` serving / fork / exec / pipe / runtime readouts.
+pub mod self_op {
+    pub const COUNT: u32 = 0;
+    pub const GET: u32 = 1;
+    pub const RESOLVE: u32 = 2;
+    pub const LABEL: u32 = 3;
+    pub const LIST: u32 = 4;
+    pub const SCHEMA: u32 = 5;
+    /// Packed low-byte op tags (`(type_or_export_idx << 8) | tag`).
+    pub const TYPE_ID: u32 = 6;
+    pub const COVERS: u32 = 7;
+    pub const EXPORT_HANDLE: u32 = 8;
+    /// `svc.wait([timeout_ns])` — `0` = non-blocking poll (subsumes retired `svc.poll`).
+    pub const SVC_WAIT: u32 = 9;
+    pub const CLONE_CALLER: u32 = 10;
+    pub const REAP: u32 = 11;
+    pub const FUEL_REMAINING: u32 = 12;
+    pub const EXEC_MODULE: u32 = 13;
+    pub const PIPE: u32 = 14;
+    pub const PARALLELISM: u32 = 15;
+}
+
+/// Canonical op indices on [`CAP_ATTEST_TYPE_ID`] (`u32::MAX - 1`, `#3263`).
+pub mod attest_op {
+    /// `() -> i32` (`tier | window_exposed<<8 | freeze_exposed<<9`).
+    pub const SELF_EXPOSURE: u32 = 0;
+    /// `(handle, path_ptr, path_len) -> 0 | 1 | -errno`.
+    pub const IS_TRUSTED: u32 = 1;
+    /// `(import_idx) -> 0 | 1 | -errno`.
+    pub const IMPORT_TRUSTED: u32 = 2;
+}
+
+/// Built-in capability **interface ids** — the `type_id` a `call.cap` names (`#3263`, compact
+/// contiguous `0..=12`, zero holes). `STREAM`, `EXIT`, and `CLOCK` are pre-seeded in `intern_iface`
+/// so a parent's guest `impl` of those canonical shapes receives the identical `type_id` (`0/1/2`).
 pub mod cap_id {
     /// `Stream` — byte stream: op 0 `read`, op 1 `write`, op 2 `close` (§3e D43).
     pub const STREAM: u32 = 0;
@@ -86,193 +127,97 @@ pub mod cap_id {
     pub const EXIT: u32 = 1;
     /// `Clock` — op 0 `now(clock_id) -> i64` nanoseconds.
     pub const CLOCK: u32 = 2;
-    // 3: retired `Memory` (CONSOLIDATION §4, 2026-08-06). It was `AddressSpace` over the whole
-    // window minus `sub` — the degenerate form. Whole-window memory authority is now an
-    // `ADDRESS_SPACE` grant with the whole-window range (`Host::grant_memory`); the id stays
-    // reserved so an old artifact or guest naming it fails closed rather than aliasing a new kind.
-    /// `SharedRegion` — a host-backed memory object aliased into the window (§13). op 0
-    /// `map(window_offset, region_offset, len, prot)` aliases the region's pages into the window
-    /// (the same backing may be mapped at *multiple* window offsets → zero-overhead aliasing, the
-    /// magic-ring-buffer primitive); op 1 `unmap(window_offset, len)` drops the alias; op 2
-    /// `len() -> i64` reports the region size; op 3 `page_size() -> i64`; op 5 `close() -> 0 |
-    /// -errno` gives the handle up, and with it the domain's hold on the region, which goes when no
-    /// domain holds it (`-EBUSY`, changing nothing, while the window still maps it; #2358). Op 4 is
-    /// #1511's. Op 6 `post(off, badge) -> handle | -errno` mints a **post** to the notification at
-    /// `off` (#1936): a `u64` of bits there and a `u32` sequence word at `off + 8`. On a post, op 7
-    /// `signal() -> 0` ORs `badge` into the bits, bumps the sequence and wakes the word's waiters, and
-    /// op 5 closes it; every other op is `-EINVAL`. Granting the handle is how two domains come to
-    /// share memory; an `AddressSpace` mints one (its op 5). A backing may be a fresh OS
-    /// shared object (`memfd`) **or a real host file** (`temen-run`'s `FileBacking`, minted by an
-    /// mmap-capable fs cap): mapping the latter aliases the file into the window zero-copy — the
-    /// file-backed-mmap bridge (MMAP_CAPABILITY.md §4b).
+    /// `AddressSpace` — window memory management (§3e/§4/§13):
+    /// op 0 `map(off, len, prot)`, op 1 `unmap(off, len)`, op 2 `protect(off, len, prot)`,
+    /// op 3 `page_size() -> i64`, op 4 `create_region(len) -> shared_region | -errno`.
+    pub const ADDRESS_SPACE: u32 = 3;
+    /// `SharedRegion` — host-backed memory object aliased into the window (§13):
+    /// op 0 `map(win_off, region_off, len, prot)`, op 1 `unmap(win_off, len)`, op 2 `len() -> i64`,
+    /// op 3 `page_size() -> i64`, op 4 `close() -> 0 | -EBUSY`,
+    /// op 5 `post(off, badge) -> post_handle | -errno` (mints a [`POST`] doorbell).
     pub const SHARED_REGION: u32 = 4;
-    /// `AddressSpace` — the §14 memory-management capability, **attenuable to a power-of-two
-    /// window sub-range** `[base, base+size)`. Every op is confined to the
-    /// holder's sub-range (offsets are sub-range-relative, shifted by `base`): op 0 `map(off,len,prot)`,
-    /// 1 `unmap(off,len)`, 2 `protect(off,len,prot)`, 3 `page_size() -> i64`, and 4
-    /// **`sub(off, size_log2) -> handle`** — the **attenuation** primitive: mint a child `AddressSpace`
-    /// over the power-of-two-aligned sub-range `[base+off, base+off + 2^size_log2)`, which must lie
-    /// within the holder's range (a parent can only sub-allocate what it holds, §14).
-    pub const ADDRESS_SPACE: u32 = 5;
-    /// `Instantiator` — the §14 nesting primitive: spawn a **child domain**, a module running in a
-    /// window of its own (VM-in-VM), and manage it. The live ops ([`super::served_contract`]
-    /// gives their shapes): 17 `instantiate_rec(record) -> child` spawns from a [`super::SpawnRec`];
-    /// 1 `join(child) -> (status, value)` parks only
-    /// the calling fiber until the child ends, then answers how it ended, never as a trap of the
-    /// joiner's (#2066); 9 `poll`, 10 `detach` and 12 `kill` supervise it (PROCESS.md S3); 14
-    /// `child_offer` and 19 `grant` reach into it while it runs. Every other op is retired and traps
-    /// `CapFault`. Holding the handle is the authority to nest.
+    /// `Post` — write-only notification doorbell backed by a `(u64 bits, u32 seq)` slot in a
+    /// [`SHARED_REGION`] (`#1936`, split into its own interface in `#3263`):
+    /// op 0 `signal() -> 0`, op 1 `close() -> 0`.
+    pub const POST: u32 = 5;
+    /// `Instantiator` — the §14 nesting primitive (`0..=6`, zero holes, `#3263`):
+    /// op 0 `spawn(rec_ptr) -> child`, op 1 `join(child) -> (status, value)`,
+    /// op 2 `poll(child) -> 0|1|2|-EBADF`, op 3 `detach(child) -> 0|-EBADF`,
+    /// op 4 `kill(child) -> 0|-EBADF`, op 5 `child_offer(child, export_idx) -> handle|-errno`,
+    /// op 6 `grant(child, handle) -> child_handle|-errno`.
     pub const INSTANTIATOR: u32 = 6;
-    /// `ModuleLoader` — the authority to **promote guest bytes to a spawnable `Module`** (§14 slice:
-    /// run-in-guest). op 0 `from_bytes(ptr, len) -> module_handle | -errno` reads a wire-encoded module
-    /// from `[ptr, ptr+len)` in the holder's window, has the host **decode + verify** it (the same
-    /// trusted floor as a host-granted module — the verification *is* the boundary, §2a; the decode is
-    /// the copy, so no wire byte is ever executed and the result never aliases the guest's mutable
-    /// buffer), and mints a `MODULE` handle (id 8) the holder can then spawn via the `Instantiator`'s
-    /// module ops. Fail-closed: a malformed or unverifiable module is `-EINVAL`, nothing is minted. It
-    /// is the missing input side of the nesting primitive — a guest that *produces* a module (a linker,
-    /// a JIT-driver) can now run it, without the host pre-granting every module it might build. Emitting
-    /// bytes confers no new authority over the host: the minted module can only be *spawned* into a window
-    /// of its own, paid from the holder's budget, and the verifier gates it unconditionally.
-    /// Host-granted (non-ambient), like `exec`/`fs`.
+    /// `ModuleLoader` — promote guest bytes to a verified [`CODE`] handle:
+    /// op 0 `from_bytes(ptr, len) -> code_handle | -errno`.
     pub const MODULE_LOADER: u32 = 7;
-    /// `Module` — a host-granted, host-**verified** module a guest may instantiate (§14). The handle
-    /// confers the authority to name it in an `Instantiator` spawn (op 17's record), which runs
-    /// *that* module's code as a child domain in a window of its own — the "plugin-in-plugin" story:
-    /// a guest can only instantiate modules it was given (no ambient authority). Its two ops answer
-    /// what a spawner needs to know before or after a spawn, and confer nothing:
-    ///
-    /// - op 1 `window() -> size_log2 | -EINVAL` — the module's declared window, which a spawn of
-    ///   it gets and its budget pays `1 << size_log2` bytes of `mem` for (#1908). `-EINVAL` when it
-    ///   declares no memory, which no spawn admits.
-    /// - op 2 `unbound(grants_ptr, grants_n, buf, cap) -> len` — the name of the first import a
-    ///   child granted that list would leave unbound, which a spawn refuses with `-ENOENT`
-    ///   ([`super::SpawnRefusal::Unbound`]). It is copied into `[buf, buf + min(len, cap))`, and
-    ///   `0` means every import binds. The child's powerbox is built and bound as a spawn's is,
-    ///   then discarded, so the answer is the spawn's own. A grant the spawn would trap on traps
-    ///   here too; a buffer outside the window is `-EFAULT`.
-    ///
-    /// Any other op is `CapFault`. Op 0, which looked an export up by name, is retired (#2219), so
-    /// no stale call of it reaches another op.
-    pub const MODULE: u32 = 8;
-    // id 9 was `IoRing` (the submit/complete ring), retired 2026-08-07 by the §12
-    // parking-on-blocking re-measure: batching measured 13× negative, overlap subsumed by
-    // parked blocking dispatches (DESIGN.md §12). The id stays reserved — never reuse it.
-    /// §12 `Blocking` — a *mock* synchronous-only / blocking host capability (DNS-/FS-blocking-shaped)
-    /// whose op 0 `work(arg) -> mix(arg)` is **window-independent and `&mut Host`-free**, so a
-    /// punting dispatch hands it to the offload pool instead of the guest's vCPU thread. Op 0 is
-    /// also a perfectly ordinary synchronous `call.cap` (it then blocks the caller — the degenerate path).
-    ///
-    /// **Test-only since CONSOLIDATION §5a:** no product powerbox grants it — it is the
-    /// offload-pool / §12 parking exerciser (an offloadable dispatch that always punts when it
-    /// would genuinely block). A harness that needs it calls `Host::grant_blocking`
-    /// (and registers the `"blocking"` name if its guest resolves by name).
-    pub const BLOCKING: u32 = 10;
-    /// `Jit` — the guest-driven JIT capability (DESIGN.md §22): submit serialized IR at runtime to
-    /// be validated (decode + verify + the memory-match precondition, via the host-injected
-    /// `JitValidator`) and compiled into the **same domain** (same window, same powerbox —
-    /// a module is not an isolation unit, DESIGN §8). op 0 `compile(ptr, len) -> code_handle | -errno`
-    /// (fail-closed: nothing is installed on any validation failure); op 1
-    /// `invoke(code_handle, args…) -> results` runs the compiled unit's entry (`funcs[0]`) over the
-    /// caller's **live window** — serviced by the eval loop on the interpreter (it must run guest
-    /// code, which the generic dispatch can't) and by the embedder's cap thunk on the JIT (it calls
-    /// the unit's native trampoline); traps in invoked code are **terminal for the domain**; op 2
-    /// `release(code_handle) -> 0 | -errno` revokes the handle (no code reclaim yet — DESIGN.md §22
-    /// "Code reclaim"); op 3 `install(code_handle) -> slot_index | -errno` (Model B2) installs the
-    /// unit into the `call.dyn` table's next reserved slot so old code (or another unit) can
-    /// dispatch it at native speed (old→new), `-ENOSPC` if the table is full; op 4
-    /// `uninstall(slot) -> 0 | -errno` clears an installed slot so the index is reusable and a
-    /// stale `call.dyn` of it traps (slot reclaim — the code memory itself is not freed).
-    pub const JIT: u32 = 11;
-    /// `CompiledCode` — a unit minted by `Jit.compile`. Like `Module`, it has no directly callable
-    /// ops (`call.cap` on it is an inert `CapFault`); it confers only the authority to be named in
-    /// `Jit.invoke`/`release` on the domain handle that compiled it.
-    pub const JIT_CODE: u32 = 12;
-    /// `HostProc` — an **embedder-registered** capability (§7 "host-defined capabilities"): the host
-    /// installs a handler closure with `grant_host_proc` and the guest reaches it like
-    /// any capability (`call.cap HOST_PROC op …`). The interface's *semantics* live entirely in the
-    /// embedder's closure (e.g. a WASI shim), **outside** this crate's TCB match — so a host
-    /// can add capabilities without touching the VM. The handler reads/writes the guest window
-    /// through the same masked `GuestMem` the built-in ops use (authority-TCB, not escape-TCB).
+    /// `Code` — unified inert verified code handle (`#1231`, `#3263`, merging `Module` + `JitCode`,
+    /// ready for Stage 4 `CompiledLibrary`):
+    /// op 0 `window() -> size_log2 | -EINVAL`,
+    /// op 1 `unbound(grants_ptr, grants_n, buf, cap) -> len | 0 | -errno`.
+    pub const CODE: u32 = 8;
+    /// `Jit` — guest-driven JIT capability (§22):
+    /// op 0 `compile(ptr, len) -> code_handle`, op 1 `invoke(code_handle, args...) -> results...`,
+    /// op 2 `release(code_handle) -> 0`, op 3 `install(code_handle) -> slot`,
+    /// op 4 `uninstall(slot) -> 0`, op 5 `compile_linked(ir, ir_len, sym, sym_len) -> code_handle`,
+    /// op 6 `unit_info(ir, ir_len, buf, cap) -> len`.
+    pub const JIT: u32 = 9;
+    /// `Budget` — 3-dimension durable budget tree node + D66 lanes (`0`=fuel, `1`=mem, `2`=tasks,
+    /// `3`=lanes; `#3187` decision 7, `#3263`):
+    /// op 0 `split(fuel, mem, tasks[, lanes]) -> handle`,
+    /// op 1 `read(field) -> room`,
+    /// op 2 `transfer(dst, fuel, mem, tasks[, lanes]) -> 0`,
+    /// op 3 `close() -> 0`.
+    pub const BUDGET: u32 = 10;
+    /// `FreezeAuthority` — inert capability authorizing snapshot/freeze over detached children
+    /// (INVARIANTS #14 R1).
+    pub const FREEZE_AUTHORITY: u32 = 11;
+    /// `Attester` — delegated path-scoped interface trust authority (`#3263`, Invariants #3 & #10):
+    /// op 0 `attest(handle, path_ptr, path_len) -> attested_handle | -errno`,
+    /// op 1 `narrow(patterns_ptr, patterns_len) -> sub_attester | -errno`,
+    /// op 2 `patterns(buf_ptr, buf_cap) -> len | -EFAULT`,
+    /// op 3 `covers(path_ptr, path_len) -> 0 | 1 | -errno`.
+    pub const ATTESTER: u32 = 12;
+    /// `HostProc` — temporary embedder-registered capability escape hatch (removed in PR 2 of
+    /// `#3263` once host caps migrate to `intern_iface`).
     pub const HOST_PROC: u32 = 13;
-    /// §15 / PROCESS.md §5 `Budget` — a node of the run's budget tree (#1944): per dimension (`0`
-    /// fuel, `1` mem, `2` spawn, `3` channel, `4` lane, `5` maps — the host's OS memory mappings,
-    /// #2268) a **ceiling** on the node's whole subtree, §15's "every meterable resource is a
-    /// capability with a quota" promoted to an object. A use charges the paying node and every
-    /// ancestor, all or nothing. op 0 `split(fuel, mem, spawn[, channel[, lane[, maps]]]) ->
-    /// sub_handle | -errno`: mint a child node, each ceiling clamped to the holder's (`-1` =
-    /// unbounded on its own), deducting nothing. op 1 `read(field) -> room | -EINVAL`: the room left
-    /// along the chain — the §15 monitoring readout. op 2 `transfer(dst, fuel, mem, spawn) -> 0 |
-    /// -errno`: raise the ceilings of a node under the holder, clamped to the holder's. op 3
-    /// `close() -> 0` (#2384): give the handle up; the node stays in the tree, so a child spawned
-    /// from it is still capped and charged.
-    pub const BUDGET: u32 = 14;
-    /// PROCESS.md §5 **window minter** — the authority to mint **detached** windows: a child
-    /// spawned through it (a detached spawn) gets a fresh platform
-    /// window *outside* the parent's — no ancestor below the minter holds read authority, and
-    /// the child attests `window_exposed = false` (the jacl distrust-spawner trust anchor).
-    /// The capability carries a **byte quota**, deducted at each mint (host-enforced); an
-    /// `15` (`WINDOW_MINTER`) is **retired** (#1289 R2): minting a detached window is not a
-    /// separate authority — it spends `Budget.mem` (iface 14). The id stays reserved (not reused)
-    /// so old wire never collides.
-    /// **Freeze authority** (INVARIANTS #14 R1, PROCESS.md O14, #1440) — the authority to snapshot a
-    /// domain, carried as a capability rather than inferred from placement.
-    ///
-    /// A snapshot is a complete read of a window, so "may an ancestor freeze me?" is an exposure
-    /// question, and `self.attest`'s `freeze_exposed` bit is meant to answer it truthfully. It could
-    /// not: authority was implicit in nesting, so the bit reported a *placement* and the report was
-    /// conservative rather than true. Holding it as a `(base, size)` sub-range grant makes it
-    /// attenuate down the grant graph like every other authority (#3), survive freeze/thaw through the
-    /// value-typed re-grant path, and be *askable* — which is what the detached-spawn gate needs before it can
-    /// become "refuse unless a freeze-authority holder is registered" instead of refusing outright.
-    ///
-    /// Confers no operations: like `Module`, it is pure authority that other paths consult, so a
-    /// `call.cap` on it is an inert `CapFault`.
-    ///
-    /// `15` is retired (#1289 R2), so this takes `16`.
-    pub const FREEZE_AUTHORITY: u32 = 16;
-    /// Base of the **guest-interface id space** (IMPORTS.md §3.2): ids for wired interface offers
-    /// are interned per-`Host` from this base upward (`intern_interface` — the id ≡
-    /// the structural op-signature list, the D59 rule applied to capability interfaces). Far above
-    /// the fixed built-ins and far below the reserved `u32::MAX`-family dispatch sentinels.
+    /// Base of the **guest-interface id space** (IMPORTS.md §3.2): ids for structurally interned
+    /// interfaces start here (`intern_iface` — D59 / Invariant #10).
     pub const GUEST_IMPL_BASE: u32 = 0x1000_0000;
 }
 
 /// The shape of each op an engine serves in its own arm rather than through the host's dispatch:
-/// the scalar-int argument prefix it reads and the results it answers. The verifier checks a
-/// `call.cap` against its *declared* signature only, so a verified module can call these ops with
-/// any shape. Every engine checks the declared one against this table before running the op
-/// ([`served_shape_ok`]), and a call that doesn't match traps `CapFault`, as a call on an
-/// Instantiator op that isn't live does. One table, so no engine numbers a result that another
-/// doesn't deliver (#2066, #2361).
+/// the scalar-int argument prefix it reads and the results it answers. Every engine checks the
+/// declared signature against this table before running the op ([`served_shape_ok`]), and a call
+/// that doesn't match traps `CapFault`, as a call on an unknown `Instantiator` op does (#2066,
+/// #2361, `#3263`).
 ///
 /// | type | op | | args | results |
 /// |---|---|---|---|---|
-/// | Instantiator | 1 | `join` | child | status, value: `(0, its first result)` if it returned, `(its trap's [`trap_code`], 0)` if not, `(-EBADF, 0)` for a spent child |
-/// | Instantiator | 9, 10, 12 | `poll`, `detach`, `kill` | child | i32, or `-EBADF` for a spent child |
-/// | Instantiator | 14, 19 | `child_offer`, `grant` | child, export or handle | the child's handle or `-errno` |
-/// | Instantiator | 17 | `instantiate_rec` | record pointer ([`SpawnRec`]) | child or `-errno` |
+/// | Instantiator | 0 | `spawn` | record pointer ([`SpawnRec`]) | child or `-errno` |
+/// | Instantiator | 1 | `join` | child | status, value: `(0, first result)`, `(trap_code, 0)`, or `(-EBADF, 0)` |
+/// | Instantiator | 2, 3, 4 | `poll`, `detach`, `kill` | child | i32, or `-EBADF` for a spent child |
+/// | Instantiator | 5, 6 | `child_offer`, `grant` | child, export or handle | handle or `-errno` |
 /// | Jit | 3, 4 | `install`, `uninstall` | code handle, or slot | slot or `-errno`, or `0` or `-EINVAL` |
-/// | Module | 2 | `unbound` | grants ptr and count, buf, cap | the name's length, `0`, or `-EFAULT` |
-/// | self | 9, 10 | `svc.poll`, `svc.wait` | | dispatches served |
-/// | self | 11, 12 | `clone_caller`, `reap` | | the served caller or `-errno`, or the twin's exit status |
-/// | self | 13 | `fuel.remaining` | | fuel |
-/// | self | 14 | `exec_module` | module, grants ptr and count, entry, size_log2 | `-errno` of a refused exec |
-/// | self | 16 | `pipe` | | `0` or `-errno` |
-///
-/// Args an op reads only when present (`svc.wait`'s timeout, `clone_caller`'s replies, `reap`'s
-/// pid, `pipe`'s fds pointer) are past the prefix.
+/// | Code | 1 | `unbound` | grants ptr and count, buf, cap | name length, `0`, or `-EFAULT` |
+/// | self | 9..=12, 14 | `svc.wait`, `clone_caller`, `reap`, `fuel.remaining`, `pipe` | | i64 |
+/// | self | 13 | `exec_module` | code, grants ptr and count, entry, size_log2 | `-errno` |
 pub fn served_contract(type_id: u32, op: u32) -> Option<(&'static [ValType], &'static [ValType])> {
     use ValType::{I32, I64};
     match (type_id, op) {
+        (cap_id::INSTANTIATOR, 0) => Some((&[I64], &[I32])),
         (cap_id::INSTANTIATOR, 1) => Some((&[I32], &[I64, I64])),
-        (cap_id::INSTANTIATOR, 9 | 10 | 12) => Some((&[I32], &[I32])),
-        (cap_id::INSTANTIATOR, 14 | 19) => Some((&[I32, I64], &[I32])),
-        (cap_id::INSTANTIATOR, 17) => Some((&[I64], &[I32])),
+        (cap_id::INSTANTIATOR, 2..=4) => Some((&[I32], &[I32])),
+        (cap_id::INSTANTIATOR, 5 | 6) => Some((&[I32, I64], &[I32])),
         (cap_id::JIT, 3 | 4) => Some((&[I64], &[I64])),
-        (cap_id::MODULE, 2) => Some((&[I64; 4], &[I64])),
-        (CAP_SELF_TYPE_ID, 9..=13 | 16) => Some((&[], &[I64])),
-        (CAP_SELF_TYPE_ID, 14) => Some((&[I64; 5], &[I64])),
+        (cap_id::CODE, 1) => Some((&[I64; 4], &[I64])),
+        (
+            CAP_SELF_TYPE_ID,
+            self_op::SVC_WAIT
+            | self_op::CLONE_CALLER
+            | self_op::REAP
+            | self_op::FUEL_REMAINING
+            | self_op::PIPE,
+        ) => Some((&[], &[I64])),
+        (CAP_SELF_TYPE_ID, self_op::EXEC_MODULE) => Some((&[I64; 5], &[I64])),
         _ => None,
     }
 }
@@ -536,17 +481,16 @@ pub mod durable_abi {
     /// otherwise, so a suspended or frozen fiber rewinds.
     pub const FIBER_FROZEN: i32 = -1;
 
-    /// `svc.poll` / `svc.wait` op indices on the durable service interface (§13.4) — the two the
-    /// quiesce-freeze arming ([`ShadowArena::quiesce_flag`]) keys on.
-    pub const SVC_POLL_OP: u32 = 9;
-    pub const SVC_WAIT_OP: u32 = 10;
+    /// `svc.wait([timeout_ns])` op index on [`CAP_SELF_TYPE_ID`] (§13.4, `#3263`) — the service
+    /// op that quiesce-freeze arming ([`ShadowArena::quiesce_flag`]) keys on (`timeout_ns = 0` is
+    /// the non-blocking poll form).
+    pub const SVC_WAIT_OP: u32 = crate::self_op::SVC_WAIT;
 
-    /// Whether a host call `(type_id, op)` is a **serve op** (`svc.poll` / `svc.wait`): the one host
-    /// call the durable transform re-issues unconditionally on thaw (§13.4 slice 4b) rather than
-    /// modelling as a leaf whose result reloads. The one definition the transform, the import
-    /// binding and a landing freeze's abandon all ask.
+    /// Whether a host call `(type_id, op)` is a **serve op** (`svc.wait`): the one host call the
+    /// durable transform re-issues unconditionally on thaw (§13.4 slice 4b) rather than modelling
+    /// as a leaf whose result reloads.
     pub const fn is_serve_op(type_id: u32, op: u32) -> bool {
-        type_id == crate::CAP_SELF_TYPE_ID && matches!(op, SVC_POLL_OP | SVC_WAIT_OP)
+        type_id == crate::CAP_SELF_TYPE_ID && op == SVC_WAIT_OP
     }
 
     /// The **shadow arena**: the window byte range `[base, end)` holding every word a durable domain's
@@ -4053,7 +3997,7 @@ impl Func {
     /// Whether this function issues a static `Instantiator.instantiate_rec` (`call.cap 6 17` — the
     /// one spawn form, placed detached, #1863). See [`Module::spawns_detached`].
     pub fn spawns_detached(&self) -> bool {
-        self.issues_instantiator(&[17])
+        self.issues_instantiator(&[0])
     }
 
     /// Whether this function issues a static `Instantiator` op among `ops`.
@@ -5910,11 +5854,11 @@ pub fn default_cap_resolver(name: &str) -> Option<ResolvedCap> {
         "vm_protect" => (cap_id::ADDRESS_SPACE, 2),
         "vm_page_size" => (cap_id::ADDRESS_SPACE, 3),
         // AddressSpace / SharedRegion aliasing (§13/§14).
-        "vm_region_create" => (cap_id::ADDRESS_SPACE, 5),
+        "vm_region_create" => (cap_id::ADDRESS_SPACE, 4),
         "vm_region_map" => (cap_id::SHARED_REGION, 0),
         "vm_region_unmap" => (cap_id::SHARED_REGION, 1),
         "vm_region_page_size" => (cap_id::SHARED_REGION, 3),
-        "vm_region_close" => (cap_id::SHARED_REGION, 5),
+        "vm_region_close" => (cap_id::SHARED_REGION, 4),
         // Guest-driven JIT (§22).
         "vm_jit_compile" => (cap_id::JIT, 0),
         "vm_jit_compile_linked" => (cap_id::JIT, 5),

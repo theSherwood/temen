@@ -61,7 +61,7 @@ fn jit_child_offer_refuses_probeably_and_matches_interp() {
          block 0 (v0: i32) {\n\
          \x20 vbad = i32.const 99\n\
          \x20 vz = i64.const 0\n\
-         \x20 vc = call.cap 6 14 (i32, i64) -> (i32) v0 (vbad, vz)\n\
+         \x20 vc = call.cap 6 5 (i32, i64) -> (i32) v0 (vbad, vz)\n\
          \x20 vr = i64.extend_i32_s vc\n\
          \x20 return vr\n\
            }\n\

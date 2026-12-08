@@ -293,7 +293,7 @@ block 0 () {
   vl = i64.const 9
   vas = self.resolve vp vl
   vlen = i64.const 65536
-  vrh64 = call.cap 5 5 (i64) -> (i64) vas (vlen)
+  vrh64 = call.cap 3 4 (i64) -> (i64) vas (vlen)
   vrh = i32.wrap_i64 vrh64
   va = i64.const 65536
   vb = i64.const 131072
@@ -1002,7 +1002,7 @@ block 0 () {
   vl2 = i64.const 2
   h2 = call.cap 4294967295 2 (i64, i64) -> (i64) vh_self (vp2, vl2)
   h1_32 = i32.wrap_i64 h1
-  wlog2 = call.cap 8 1 () -> (i64) h1_32 ()
+  wlog2 = call.cap 8 0 () -> (i64) h1_32 ()
   vsum = i64.add h0 h2
   vgt = i64.gt_s vsum wlog2
   vgt64 = i64.extend_i32_u vgt
@@ -1187,7 +1187,7 @@ block 0 () {
   vr48 = i64.const 17456
   vr48_v = i64.const 4294967295
   i64.store vr48 vr48_v
-  vch = call.cap 6 17 (i64) -> (i32) vh (vr0_p)
+  vch = call.cap 6 0 (i64) -> (i32) vh (vr0_p)
   vz = i32.const 0
   vs = svc.wait vz
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)
@@ -1350,7 +1350,7 @@ block 0 () {
   vl = i64.const 6
   vb = self.resolve vp vl
   vdim = i64.const 1
-  vmem = call.cap 14 1 (i64) -> (i64) vb (vdim)
+  vmem = call.cap 10 1 (i64) -> (i64) vb (vdim)
   vjp = i64.const 32784
   vjl = i64.const 3
   vj = self.resolve vjp vjl

@@ -1225,7 +1225,7 @@ fn jit_cap_memory_escape_oracle_grown_tail() {
          \x20 v1 = i64.const {OFF}\n\
          \x20 v2 = i64.const 4096\n\
          \x20 v3 = i32.const 3\n\
-         \x20 v4 = call.cap 5 0 (i64, i64, i32) -> (i64) v0 (v1, v2, v3)\n\
+         \x20 v4 = call.cap 3 0 (i64, i64, i32) -> (i64) v0 (v1, v2, v3)\n\
          \x20 v5 = i64.const {OFF}\n\
          \x20 v6 = i64.const {MARKER}\n\
          \x20 i64.store v5 v6\n\
@@ -1346,20 +1346,20 @@ fn jit_cap_ending_an_alias_leaves_the_region_alone_differential() {
          \x20 m2 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vr (vb, v0, vg, vrw)\n\
          \x20 vk = i64.const {MARKER}\n\
          \x20 i64.store va vk\n\
-         \x20 m3 = call.cap 5 0 (i64, i64, i32) -> (i64) vm (va, vg, vrw)\n\
+         \x20 m3 = call.cap 3 0 (i64, i64, i32) -> (i64) vm (va, vg, vrw)\n\
          \x20 r1 = i64.load va\n\
          \x20 vx = i64.const 17\n\
          \x20 i64.store va vx\n\
          \x20 r2 = i64.load vb\n\
-         \x20 m5 = call.cap 5 2 (i64, i64, i32) -> (i64) vm (va, vg, vnone)\n\
-         \x20 m6 = call.cap 5 0 (i64, i64, i32) -> (i64) vm (va, vg, vrw)\n\
+         \x20 m5 = call.cap 3 2 (i64, i64, i32) -> (i64) vm (va, vg, vnone)\n\
+         \x20 m6 = call.cap 3 0 (i64, i64, i32) -> (i64) vm (va, vg, vrw)\n\
          \x20 vy = i64.const 34\n\
          \x20 i64.store va vy\n\
          \x20 r3 = i64.load vb\n\
          \x20 m7 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vr (va, v0, vg, vrw)\n\
          \x20 vk2 = i64.const 51\n\
          \x20 i64.store va vk2\n\
-         \x20 m8 = call.cap 5 1 (i64, i64) -> (i64) vm (va, vg)\n\
+         \x20 m8 = call.cap 3 1 (i64, i64) -> (i64) vm (va, vg)\n\
          \x20 r4 = i64.load vb\n\
          \x20 m9 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vr (va, v0, vg, vrw)\n\
          \x20 vk3 = i64.const 68\n\
@@ -1458,19 +1458,19 @@ fn jit_cap_maps_refuses_the_same_page_op_differential() {
          memory 20\n\
          func (i32) -> (i64, i64, i64, i64, i64, i64) {\n\
          block 0 (vm: i32) {\n\
-         \x20 vp = call.cap 5 3 () -> (i64) vm ()\n\
+         \x20 vp = call.cap 3 3 () -> (i64) vm ()\n\
          \x20 vr = i32.const 1\n\
          \x20 vrw = i32.const 3\n\
          \x20 a1 = i64.const 65536\n\
          \x20 a2 = i64.const 131072\n\
          \x20 a3 = i64.const 196608\n\
          \x20 a4 = i64.const 262144\n\
-         \x20 r1 = call.cap 5 2 (i64, i64, i32) -> (i64) vm (a1, vp, vr)\n\
-         \x20 r2 = call.cap 5 2 (i64, i64, i32) -> (i64) vm (a2, vp, vr)\n\
-         \x20 r3 = call.cap 5 2 (i64, i64, i32) -> (i64) vm (a3, vp, vr)\n\
-         \x20 r4 = call.cap 5 2 (i64, i64, i32) -> (i64) vm (a4, vp, vr)\n\
-         \x20 r5 = call.cap 5 2 (i64, i64, i32) -> (i64) vm (a1, vp, vrw)\n\
-         \x20 r6 = call.cap 5 2 (i64, i64, i32) -> (i64) vm (a4, vp, vr)\n\
+         \x20 r1 = call.cap 3 2 (i64, i64, i32) -> (i64) vm (a1, vp, vr)\n\
+         \x20 r2 = call.cap 3 2 (i64, i64, i32) -> (i64) vm (a2, vp, vr)\n\
+         \x20 r3 = call.cap 3 2 (i64, i64, i32) -> (i64) vm (a3, vp, vr)\n\
+         \x20 r4 = call.cap 3 2 (i64, i64, i32) -> (i64) vm (a4, vp, vr)\n\
+         \x20 r5 = call.cap 3 2 (i64, i64, i32) -> (i64) vm (a1, vp, vrw)\n\
+         \x20 r6 = call.cap 3 2 (i64, i64, i32) -> (i64) vm (a4, vp, vr)\n\
          \x20 return r1 r2 r3 r4 r5 r6\n\
            }\n\
          }\n";
@@ -1697,7 +1697,7 @@ block 0 (v0: i32) {
   v1 = i64.const 16384
   v2 = i64.const 4096
   v3 = i32.const 1
-  v4 = call.cap 5 2 (i64, i64, i32) -> (i64) v0 (v1, v2, v3)
+  v4 = call.cap 3 2 (i64, i64, i32) -> (i64) v0 (v1, v2, v3)
   v5 = i64.const 16384
   v6 = i32.const 123
   i32.store8 v5 v6
@@ -1722,7 +1722,7 @@ memory 16
 func (i32) -> (i32) {
 block 0 (v0: i32) {
   v1 = call 1(v0)
-  v2 = call.cap 5 3 () -> (i64) v0 ()
+  v2 = call.cap 3 3 () -> (i64) v0 ()
   return v1
   }
 }
@@ -1777,7 +1777,7 @@ block 0 (v0: i32) {
                     let pr = fresh(&mut body, format!("i32.const {prot}"));
                     fresh(
                         &mut body,
-                        format!("call.cap 5 2 (i64, i64, i32) -> (i64) v0 (v{off}, v{len}, v{pr})"),
+                        format!("call.cap 3 2 (i64, i64, i32) -> (i64) v0 (v{off}, v{len}, v{pr})"),
                     );
                 }
                 2 => {
@@ -1786,7 +1786,7 @@ block 0 (v0: i32) {
                     let len = fresh(&mut body, "i64.const 4096".into());
                     fresh(
                         &mut body,
-                        format!("call.cap 5 1 (i64, i64) -> (i64) v0 (v{off}, v{len})"),
+                        format!("call.cap 3 1 (i64, i64) -> (i64) v0 (v{off}, v{len})"),
                     );
                 }
                 3 => {
@@ -1797,7 +1797,7 @@ block 0 (v0: i32) {
                     let pr = fresh(&mut body, format!("i32.const {prot}"));
                     fresh(
                         &mut body,
-                        format!("call.cap 5 0 (i64, i64, i32) -> (i64) v0 (v{off}, v{len}, v{pr})"),
+                        format!("call.cap 3 0 (i64, i64, i32) -> (i64) v0 (v{off}, v{len}, v{pr})"),
                     );
                 }
                 4 => {
@@ -1840,7 +1840,7 @@ block 0 (v0: i32) {
   v1 = i64.const 1048576
   v2 = i64.const 4096
   v3 = i32.const 3
-  v4 = call.cap 5 0 (i64, i64, i32) -> (i64) v0 (v1, v2, v3)
+  v4 = call.cap 3 0 (i64, i64, i32) -> (i64) v0 (v1, v2, v3)
   v5 = i64.const 1048576
   v6 = i64.const 43981
   i64.store v5 v6
@@ -1862,8 +1862,8 @@ block 0 (v0: i32) {
   v1 = i64.const 1048576
   v2 = i64.const 4096
   v3 = i32.const 3
-  v4 = call.cap 5 0 (i64, i64, i32) -> (i64) v0 (v1, v2, v3)
-  v5 = call.cap 5 1 (i64, i64) -> (i64) v0 (v1, v2)
+  v4 = call.cap 3 0 (i64, i64, i32) -> (i64) v0 (v1, v2, v3)
+  v5 = call.cap 3 1 (i64, i64) -> (i64) v0 (v1, v2)
   v6 = i64.load v1
   return v6
   }
@@ -1957,12 +1957,11 @@ block 0 (v0: i32) {
 mod fast_cap_prod {
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Arc;
-    use std::time::Duration;
     use temen_ir::{cap_id, handles};
     use temen_kernel::{ContextExit, Trap as KernelTrap};
     use temen_runtime::{
-        compile_bytecode, compile_cranelift, run as rt_run, BlockingState, GrantKind, InitialGrant,
-        RunConfig, RunMode, STD_HANDLE_CLOCK,
+        compile_bytecode, compile_cranelift, run as rt_run, GrantKind, InitialGrant, RunConfig,
+        RunMode, STD_HANDLE_CLOCK,
     };
     use temen_text::parse_module;
     use temen_verify::verify_module;
@@ -1981,6 +1980,30 @@ mod fast_cap_prod {
         ) -> temen_kernel::CapOutcome {
             if type_id == cap_id::CLOCK && op == 0 {
                 temen_kernel::CapOutcome::Ready(vec![self.0.fetch_add(1, Ordering::Relaxed)])
+            } else {
+                temen_kernel::CapOutcome::Trap(KernelTrap::CapFault)
+            }
+        }
+    }
+
+    struct MixCap;
+    impl temen_runtime::CapHandler for MixCap {
+        fn call(
+            &self,
+            _d: temen_kernel::DomainId,
+            _c: temen_kernel::ContextId,
+            _h: i32,
+            type_id: u32,
+            op: u32,
+            args: &[i64],
+            _mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> temen_kernel::CapOutcome {
+            if type_id == 100 && op == 0 {
+                let a = args.first().copied().unwrap_or(0);
+                let out = a
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                temen_kernel::CapOutcome::Ready(vec![out])
             } else {
                 temen_kernel::CapOutcome::Trap(KernelTrap::CapFault)
             }
@@ -2053,7 +2076,7 @@ block 3 (v15: i64) {
     }
 
     #[test]
-    fn blocking_work_fast_matches_generic_and_interp() {
+    fn host_mix_cap_matches_generic_and_interp() {
         let ir = "\
 func (i32) -> (i64) {
 block 0 (v0: i32) {
@@ -2067,7 +2090,7 @@ block 1 (v3: i32, v4: i64, v5: i64) {
   br_if v7 2(v3, v4, v5) 3(v4)
 }
 block 2 (v8: i32, v9: i64, v10: i64) {
-  v11 = call.cap 10 0 (i64) -> (i64) v8(v10)
+  v11 = call.cap 100 0 (i64) -> (i64) v8(v10)
   v12 = i64.add v9 v11
   v13 = i64.const 1
   v14 = i64.add v10 v13
@@ -2087,9 +2110,13 @@ block 3 (v15: i64) {
         let got = assert_all_agree(ir, |mode| RunConfig {
             mode,
             strict_powerbox: true,
+            caps: Arc::new(MixCap),
             initial_grants: vec![InitialGrant {
-                name: "blocking".into(),
-                kind: GrantKind::Blocking(BlockingState::new(Duration::ZERO)),
+                name: "mix".into(),
+                kind: GrantKind::Host {
+                    type_id: 100,
+                    inner_handle: 0,
+                },
             }],
             ..RunConfig::default()
         });
@@ -2282,12 +2309,12 @@ fn jit_instantiate_rec_reads_the_record_from_a_grown_tail_page() {
          \x20 vg0 = i64.const {REC}\n\
          \x20 vg1 = i64.const 4096\n\
          \x20 vg2 = i32.const 3\n\
-         \x20 vg3 = call.cap 5 0 (i64, i64, i32) -> (i64) v0 (vg0, vg1, vg2)\n\
+         \x20 vg3 = call.cap 3 0 (i64, i64, i32) -> (i64) v0 (vg0, vg1, vg2)\n\
          {words}\
          \x20 vra = i64.const {REC}\n\
          \x20 i32.store vra v2 offset={module_at}\n\
          \x20 i32.store vra v3 offset={budget_at}\n\
-         \x20 vch = call.cap 6 17 (i64) -> (i32) v1 (vra)\n\
+         \x20 vch = call.cap 6 0 (i64) -> (i32) v1 (vra)\n\
          \x20 vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) v1 (vch)\n\
          \x20 return vj\n\
            }}\n\

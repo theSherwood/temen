@@ -36,7 +36,7 @@ block 0 (vi: i32, vm: i32, vs: i32, vb: i32) {{
   ab = i64.const 17420
   i32.store ab vb
   rp = i64.const 17408
-  ch = call.cap 6 17 (i64) -> (i32) vi (rp)
+  ch = call.cap 6 0 (i64) -> (i32) vi (rp)
   r = i64.extend_i32_s ch
   return r
   }}

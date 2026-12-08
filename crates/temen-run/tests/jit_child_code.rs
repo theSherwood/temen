@@ -90,7 +90,7 @@ block 6 (vs6: i64, vi6: i64, vbud: i32) {{
   vba = i64.const {budget_at}
   i32.store vba vbud
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   vs7 = i64.add vs6 vj
   vone = i64.const 1
@@ -287,8 +287,8 @@ fn jit_root() -> String {
     let call = |p: &str, jit: &str| {
         format!(
             "  {p}u = i64.const {UNIT_AT}\n  {p}n = i64.const {len}\n  \
-             {p}c = call.cap 11 0 (i64, i64) -> (i64) {jit} ({p}u, {p}n)\n  {p}a = i32.const 3\n  \
-             {p}b = i32.const 4\n  {p}r = call.cap 11 1 (i64, i32, i32) -> (i32) {jit} ({p}c, {p}a, {p}b)\n  \
+             {p}c = call.cap 9 0 (i64, i64) -> (i64) {jit} ({p}u, {p}n)\n  {p}a = i32.const 3\n  \
+             {p}b = i32.const 4\n  {p}r = call.cap 9 1 (i64, i32, i32) -> (i32) {jit} ({p}c, {p}a, {p}b)\n  \
              {p}r64 = i64.extend_i32_s {p}r\n",
             len = unit.len(),
         )
@@ -319,7 +319,7 @@ block 0 () {{
   vba = i64.const {budget_at}
   i32.store vba vpool
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   vk1000 = i64.const 1000
   vt1 = i64.mul rr64 vk1000

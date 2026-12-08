@@ -6007,7 +6007,7 @@ fn lower_inst(
             results
         }
         Inst::CapCall(c) => {
-            if c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == 11 {
+            if c.type_id == temen_ir::CAP_SELF_TYPE_ID && c.op == temen_ir::self_op::CLONE_CALLER {
                 return Err(KernelCompileError::Unsupported("self.clone_caller"));
             }
             let ft = func_sig(lctx.m, c.sig)?;

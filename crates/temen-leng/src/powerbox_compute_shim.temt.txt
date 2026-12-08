@@ -418,7 +418,7 @@ block 0 (v0: i32) {
   }
 block 1 () {
   v0 = i32.const 0
-  v1 = call.cap 4294967295 19 () -> (i64) v0 ()
+  v1 = call.cap 4294967295 15 () -> (i64) v0 ()
   return v1
   }
 block 2 () {

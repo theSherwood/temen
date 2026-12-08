@@ -33,14 +33,14 @@ INVARIANTS.md #14 says an accepted capability must hold across **seven axes**. `
 | `Clock` | ✅ | ✅ | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `PipeEnd` | ✅ | 🔶 | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `SharedRegion` | ✅ | 🔶 | ✅ | ❔ | ✅ | ✅ | ✅ |
+| `Post` | ✅ | 🔶 | ❔ | ❔ | ❔ | ❔ | ❔ |
 | `AddressSpace` | ⛔ | ✅ | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `Instantiator` | ⛔ | 🚧 | ✅ | ❔ | ✅ | ⛔ | ✅ |
 | `Budget` | ⛔ | ✅ | ✅ | ❔ | ✅ | ✅ | ✅ |
-| `Module` | ✅ | 🔶 | ✅ | ❔ | ✅ | ✅ | ✅ |
+| `Code` | 🔶 | 🔶 | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `ModuleLoader` | ⛔ | ⛔ | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `Jit` | ✅ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| `JitCode` | ⛔ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| `Blocking` | ⛔ | 🚧 | ✅ | ❔ | ✅ | ✅ | ✅ |
+| `Attester` | ✅ | ⛔ | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `HostProc` | 🔶 | 🔶 | ✅ | ❔ | ✅ | ✅ | ✅ |
 | `Offer` | ✅ | ⛔ | ❔ | ❔ | ❔ | ❔ | ❔ |
 | `LiveImpl` | ✅ | ⛔ | ❔ | ❔ | ❔ | ❔ | ❔ |
@@ -53,30 +53,30 @@ INVARIANTS.md #14 says an accepted capability must hold across **seven axes**. `
 **`SharedRegion`**
 - *durability* 🔶 — a region the cut wholly holds rides with its aliases, across detached children, on the native JIT and in a bytecode reactor's save-state too (#2025, #2051); one held outside the cut or host-file-backed is the boundary
 
+**`Post`**
+- *durability* 🔶 — a post minted from a cut-local region rides with its region across detached children; one targeting an external region is the boundary
+
 **`AddressSpace`**
 - *nesting* ⛔ — the child is minted its own over its own window; the parent's names coordinates the child cannot use
 
 **`Instantiator`**
 - *nesting* ⛔ — the child is minted its own over its own window; the parent's names coordinates the child cannot use
-- *durability* 🚧 — op 17 (durable spawn/exec) diverges across freeze+thaw on bytecode and Cranelift JIT (#2533)
+- *durability* 🚧 — op 0 (durable spawn/exec) diverges across freeze+thaw on bytecode and Cranelift JIT (#2533)
 - *code origin* ⛔ — an installed unit answers as the base module does (#1726); an invoked unit is a seam-free leaf with no Instantiator, so every op CapFaults there (§22, #1578)
 
 **`Budget`**
 - *nesting* ⛔ — not re-grantable by name: a child's own budget is the node its spawn charged (#1944)
 
-**`Module`**
-- *durability* 🔶 — durable iff the restoring host grants it again: an attested-freezable grant (#1361) or the running program's child image (#2245). The artifact carries the §4 content digest. Any other grant is still NonDurableKind::Module
+**`Code`**
+- *nesting* 🔶 — standalone Code (Module) re-grants into children; domain-local JitUnit handles remain bound to their owning Jit table
+- *durability* 🔶 — durable for attested-freezable host Code grants (#1361/#2245) and JitUnit handles riding TAG_JIT; un-attested guest-loaded Code refuses snapshot
 
 **`ModuleLoader`**
 - *nesting* ⛔ — not in `can_regrant`: a child that may mint modules must be granted one explicitly
 - *durability* ⛔ — NonDurableKind::ModuleLoader — a live loader makes the domain non-snapshottable
 
-**`JitCode`**
-- *nesting* ⛔ — not in `can_regrant`: names a unit in its own table, meaningless in the child's
-
-**`Blocking`**
-- *nesting* ⛔ — not in `can_regrant`: index-carrying into the parent's blocking table
-- *durability* 🚧 — the codec refuses a live handle (NonDurableKind::Blocking), and a Blocking.work entered after a freeze landed faults ThreadFault: both wait on #1678
+**`Attester`**
+- *durability* ⛔ — NonDurable — Attester authority is never serialized into untrusted snapshot bytes (#3263)
 
 **`HostProc`**
 - *nesting* 🔶 — only a forkable host proc (one carrying a fork factory) crosses; a factory-less one cannot

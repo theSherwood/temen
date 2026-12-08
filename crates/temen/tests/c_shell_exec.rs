@@ -10,7 +10,7 @@
 //! `Stream` (shared sink, so the command's output and any shell output unify); `exec_stdout`/
 //! `exec_lookup` are a tiny host fn (the embedder's PATH → `Module` map, `Resolved::Cap`, link-time
 //! symbol resolution); the helper's `__vm_instantiate_rec`/`__vm_instantiate_join` are frontend
-//! builtins (static `call.cap 6 17`/`6 1`) that dispatch on the `Instantiator`/host-fn handles the
+//! builtins (static `call.cap 6 0`/`6 1`) that dispatch on the `Instantiator`/host-fn handles the
 //! guest discovers itself via `cap.self` reflection.
 //! Differential interp==JIT — the JIT is given the module resolver *and* the named-grant hooks the
 //! record spawn needs.
@@ -80,7 +80,7 @@ const SPAWN_C: &str = include_str!("../../temen-run/demos/posix_libc/spawn.c");
 /// Names link via imports (see [`link_shim`]); handles come from the guest's own cap.self reflection
 /// (`vm_cap_of`).
 ///
-/// chibicc widens every scalar to an i64 slot, so the helper's `call.cap 6 17`/`6 1` are declared
+/// chibicc widens every scalar to an i64 slot, so the helper's `call.cap 6 0`/`6 1` are declared
 /// `(i64…) -> (i64)` even though the Instantiator contract's canonical child handle is i32. Both
 /// backends reconcile that width: the interp reads args as i64 slots and coerces the result to the
 /// declared type; the JIT's `lower_instantiator` does the matching `slot_i64`/`slot_i32`/`result_as`

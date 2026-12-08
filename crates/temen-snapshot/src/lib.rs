@@ -12,10 +12,10 @@
 
 /// Canonical snapshot container format version (`WIRE.md` `KIND_SNAPSHOT`).
 ///
-/// v56 (`#3203`): Stage 2d uniform `temen-runtime` snapshot codec supporting sparse `PageMap`
-/// (`#2628`), uniform `ServeHandler` durable shadow slots (`#2804`), and 3-dim `BudgetTree` +
-/// threads/fibers/detached children/twins/pipes/regions (`#2533`).
-pub const FORMAT_VERSION: u16 = 56;
+/// v57 (`#3263`): compacted built-in `cap_id` & `CAP_SELF` ABI (`CAP_ATTEST`, `CODE`, `POST`,
+/// `ATTESTER`, uniform `Budget`, `svc.wait` unifying `svc.poll`); thaw recomputes attestation and
+/// trust labels from the restoring host rather than trusting snapshot bytes (Invariant #3).
+pub const FORMAT_VERSION: u16 = 57;
 
 /// Canonical snapshot page granularity (4 KiB).
 pub const PAGE: usize = 4096;

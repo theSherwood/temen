@@ -36,7 +36,7 @@ const SRC: &str = "memory 18\n\
 func (i32) -> (i64) {\n\
 block 0 (v0: i32) {\n\
   vlen = i64.const 65536\n\
-  vrh = call.cap 5 5 (i64) -> (i64) v0 (vlen)\n\
+  vrh = call.cap 3 4 (i64) -> (i64) v0 (vlen)\n\
   vr = i32.wrap_i64 vrh\n\
   vps = call.cap 4 3 () -> (i64) vr ()\n\
   vz = i64.const 0\n\

@@ -104,7 +104,7 @@ const ROOM_AFTER_REFUSAL: &str = "  vz = i32.const 0
 }
 block 1 (vb1: i32) {
   vf = i64.const 1
-  vroom = call.cap 14 1 (i64) -> (i64) vb1 (vf)
+  vroom = call.cap 10 1 (i64) -> (i64) vb1 (vf)
   return vroom
 }
 block 2 () {
@@ -140,7 +140,7 @@ fn spawning(rec: SpawnRec, forged: bool, budget: &str, tail: &str) -> Module {
   i32.store vma {modh}
   vba = i64.const {}
   i32.store vba {budget}
-  vh = call.cap 6 17 (i64) -> (i32) vi (vp)",
+  vh = call.cap 6 0 (i64) -> (i32) vi (vp)",
             REC + SpawnRec::MODULE_AT,
             REC + SpawnRec::BUDGET_AT,
         ),
@@ -460,7 +460,7 @@ const TAIL: u64 = 1 << 20;
 #[test]
 fn a_record_payload_or_grant_list_on_an_absent_page_faults_on_the_jit() {
     let record = parent(
-        &format!("  vq = i64.const {TAIL}\n  vh = call.cap 6 17 (i64) -> (i32) vi (vq)"),
+        &format!("  vq = i64.const {TAIL}\n  vh = call.cap 6 0 (i64) -> (i32) vi (vq)"),
         JOIN_OR_ERRNO,
         "",
     );
@@ -516,7 +516,7 @@ fn forged_grant() -> Module {
   i32.store vma vmod
   vba = i64.const {}
   i32.store vba vb
-  vh = call.cap 6 17 (i64) -> (i32) vi (vp)",
+  vh = call.cap 6 0 (i64) -> (i32) vi (vp)",
             REC + SpawnRec::MODULE_AT,
             REC + SpawnRec::BUDGET_AT,
         ),
@@ -556,7 +556,7 @@ fn spawn_call() -> String {
   i32.store vma vmod
   vba = i64.const {}
   i32.store vba vb
-  vh = call.cap 6 17 (i64) -> (i32) vi (vp)
+  vh = call.cap 6 0 (i64) -> (i32) vi (vp)
   vh64 = i64.extend_i32_s vh",
         REC + SpawnRec::MODULE_AT,
         REC + SpawnRec::BUDGET_AT,
@@ -571,7 +571,7 @@ fn unbound_call(grants_n: u64, buf: u64, cap: u64) -> String {
   vgn = i64.const {grants_n}
   vqb = i64.const {buf}
   vqc = i64.const {cap}
-  vh64 = call.cap 8 2 (i64, i64, i64, i64) -> (i64) vmod (vgp, vgn, vqb, vqc)"
+  vh64 = call.cap 8 1 (i64, i64, i64, i64) -> (i64) vmod (vgp, vgn, vqb, vqc)"
     )
 }
 
@@ -788,10 +788,10 @@ fn asking_module(op: u32) -> Module {
 /// #1908 — `Module.window` answers the window a spawn of the module gets: its declared memory.
 #[test]
 fn window_answers_the_declared_window_on_every_engine() {
-    each_engine("a module declaring 2^16 bytes", &asking_module(1), Ok(16));
+    each_engine("a module declaring 2^16 bytes", &asking_module(0), Ok(16));
     each_engine_over(
         "a module declaring no memory",
-        &asking_module(1),
+        &asking_module(0),
         Powerbox {
             child: CHILD_NO_MEMORY,
             ..PLAIN
@@ -800,11 +800,11 @@ fn window_answers_the_declared_window_on_every_engine() {
     );
 }
 
-/// `Module` has two ops, 1 and 2; any other is a `CapFault`, as an op an interface lacks is. Op 0
-/// is retired (`self_spawn_refused.rs`).
+/// `Code` has two ops, 0 (`window`) and 1 (`unbound`); any other is a `CapFault`, as an op an
+/// interface lacks is.
 #[test]
 fn a_module_op_past_its_two_is_a_cap_fault_on_every_engine() {
-    each_engine("Module op 3", &asking_module(3), Err(Trap::CapFault));
+    each_engine("Code op 2", &asking_module(2), Err(Trap::CapFault));
 }
 
 /// A child importing `exec`, an interface of one op, `run: (i64, i64) -> (i64)`.

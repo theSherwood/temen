@@ -164,16 +164,15 @@ const EXEC_GAP: &str =
 /// (pinned equal by the conformance test `capcall_op_numbers_match_the_interpreter`) — duplicated
 /// here as bare data so the classifier keeps its "no backend dep" property (see `Cargo.toml`).
 pub mod capcall {
-    /// `temen_interp::cap_id::INSTANTIATOR` — the §14 VM-in-VM interface.
-    pub const INSTANTIATOR: u32 = 6;
+    /// `temen_ir::cap_id::INSTANTIATOR` — the §14 VM-in-VM interface.
+    pub const INSTANTIATOR: u32 = temen_ir::cap_id::INSTANTIATOR;
     // The self-namespace ops ride `call.cap CAP_SELF_TYPE_ID <op>` (`temen_ir::CAP_SELF_TYPE_ID`).
-    pub const SVC_POLL: u32 = 9;
-    pub const SVC_WAIT: u32 = 10;
-    pub const CLONE_CALLER: u32 = 11;
-    pub const REAP: u32 = 12;
-    pub const FUEL_REMAINING: u32 = 13;
-    pub const EXEC: u32 = 14;
-    pub const PARALLELISM: u32 = 19;
+    pub const SVC_WAIT: u32 = temen_ir::self_op::SVC_WAIT;
+    pub const CLONE_CALLER: u32 = temen_ir::self_op::CLONE_CALLER;
+    pub const REAP: u32 = temen_ir::self_op::REAP;
+    pub const FUEL_REMAINING: u32 = temen_ir::self_op::FUEL_REMAINING;
+    pub const EXEC: u32 = temen_ir::self_op::EXEC_MODULE;
+    pub const PARALLELISM: u32 = temen_ir::self_op::PARALLELISM;
 }
 
 /// Classify a `call.cap` sub-op `(type_id, op)` across the four backends. The generic host-cap case
@@ -184,50 +183,33 @@ fn parity_capcall(type_id: u32, op: u32) -> [Cell; 4] {
     let self_ty = temen_ir::CAP_SELF_TYPE_ID;
     let leaf = cell(Status::Declines, LEAF);
     match (type_id, op) {
-        // §14 executor children — every live op (`temen_ir::served_contract`): join (1) /
-        // poll (9) / detach (10) / kill (12) / child_offer (14) / instantiate_rec (17) / grant
-        // (19): native on both interpreters (`Op::InstantiateRec`/`InstJoin`/`ChildCtl`/
-        // `ChildOffer`) and on Cranelift
-        // (`instantiator_rt`). The wasm-JIT leaf-folds the call.cap to the interp.
+        // §14 executor children — every live op (`temen_ir::served_contract`): spawn (0) /
+        // join (1) / poll (2) / detach (3) / kill (4) / child_offer (5) / grant (6).
         (capcall::INSTANTIATOR, o)
             if temen_ir::served_contract(capcall::INSTANTIATOR, o).is_some() =>
         {
             [F, F, F, leaf]
         }
 
-        // §3.6 service points — `svc.poll` (9) / `svc.wait` (10): both fast backends compile them to
-        // the native serve-loop core *when the module is serve-qualified* (no seam that could park a
-        // handler mid-dispatch, `bytecode::serve_qualifies`); an unqualified module folds whole to
-        // the oracle. (The **timed** `svc.wait` form — op 10 with a timeout arg — is oracle-only and
-        // folds; parity keys on `(type_id, op)`, so this row reflects the common untimed form.)
-        (t, o) if t == self_ty && matches!(o, capcall::SVC_POLL | capcall::SVC_WAIT) => [
+        // §3.6 service point — unified `svc.wait([timeout_ns])` (9; `timeout_ns = 0` is poll).
+        (t, o) if t == self_ty && o == capcall::SVC_WAIT => [
             F,
             cell(Status::Full, SERVE),
             cell(Status::Full, SERVE),
             leaf,
         ],
 
-        // FORK.md §9 — `clone_caller` (11) / `reap` (12): fork-returns-twice + wait. **Native on the
-        // bytecode engine** (the cooperative serve driver builds the twin over `Mem::fork_private` +
-        // `Host::fork_powerbox` and reaps it; pinned bit-for-bit against the oracle by
-        // `clone_caller.rs::bytecode_forks_the_twin_identically_to_the_oracle`). Cranelift declines
-        // a module that uses either (`temen_jit::admits`, #2553), and an `Instance` run folds it to
-        // the bytecode engine; native fork there is #2855. wasm-JIT leaf-folds like every cap op.
+        // FORK.md §9 — `clone_caller` (10) / `reap` (11): fork-returns-twice + wait.
         (t, o) if t == self_ty && matches!(o, capcall::CLONE_CALLER | capcall::REAP) => {
             [F, F, cell(Status::NotYet, FORK_GAP), leaf]
         }
 
-        // `fuel.remaining` (13): Cranelift lowers it inline (it owns the fuel cell's address); the
-        // bytecode engine declines the module rather than add a native op (folds to the oracle).
+        // `fuel.remaining` (12): Cranelift lowers it inline (it owns the fuel cell's address).
         (t, o) if t == self_ty && o == capcall::FUEL_REMAINING => {
             [F, cell(Status::NotYet, FUEL_BC), F, leaf]
         }
 
-        // `exec_module` (14): `execve` image-replace. The tree-walker folds it to `Step::Exec`; the
-        // bytecode engine replaces the image natively (`Op::ExecModule`, #1080 — bash runs on it in
-        // the browser). The JIT bails `Unsupported` (#2555), never a `-EINVAL`-vs-image-replace
-        // divergence, and an `Instance` run folds the module to the bytecode engine. wasm-JIT
-        // leaf-folds every cap op.
+        // `exec_module` (13): `execve` image-replace.
         (t, o) if t == self_ty && o == capcall::EXEC => {
             [F, F, cell(Status::NotYet, EXEC_GAP), leaf]
         }

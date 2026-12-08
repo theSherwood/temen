@@ -494,7 +494,7 @@ block 1 () {
   vzero32 = i32.const 0
   vz64 = i64.const 0
   v17 = i64.const 17
-  verr = call.cap 4294967295 14 (i64, i64, i64, i64, i64) -> (i64) vzero32 (vm, vz64, vz64, vz64, v17)
+  verr = call.cap 4294967295 13 (i64, i64, i64, i64, i64) -> (i64) vzero32 (vm, vz64, vz64, vz64, v17)
   call.import 3 (verr)
   return verr
 }
@@ -565,13 +565,13 @@ block 0 () {{
   vpbuf = i64.const 32768
   vfbuf = i64.const 32784
   ; Pipe 1: mint and immediately close both core ends so those slots advance to generation 2.
-  vpr1 = call.cap 4294967295 16 (i64) -> (i64) vzero32 (vpbuf)
+  vpr1 = call.cap 4294967295 14 (i64) -> (i64) vzero32 (vpbuf)
   vr1 = i32.load vpbuf
   vw1 = i32.load vpbuf offset=4
   vc1 = call.cap 0 2 () -> (i64) vr1 ()
   vc2 = call.cap 0 2 () -> (i64) vw1 ()
   ; Pipe 2: reuses the same slots at generation 2, adopted into POSIX fds.
-  vpr2 = call.cap 4294967295 16 (i64) -> (i64) vzero32 (vpbuf)
+  vpr2 = call.cap 4294967295 14 (i64) -> (i64) vzero32 (vpbuf)
   vr2 = i32.load vpbuf
   vw2 = i32.load vpbuf offset=4
   vr2_64 = i64.extend_i32_s vr2
@@ -600,7 +600,7 @@ block 1 (cr2: i32, cw2: i32, crfd: i64, cwfd: i64) {{
 {seq_stores}  vzero32 = i32.const 0
   vz64 = i64.const 0
   v17 = i64.const 17
-  verr = call.cap 4294967295 14 (i64, i64, i64, i64, i64) -> (i64) vzero32 (vm, vz64, vz64, vz64, v17)
+  verr = call.cap 4294967295 13 (i64, i64, i64, i64, i64) -> (i64) vzero32 (vm, vz64, vz64, vz64, v17)
   call.import 3 (verr)
   return verr
 }}
@@ -624,7 +624,7 @@ block 3 (cr2: i32, cw2: i32, crfd: i64, cwfd: i64) {{
 {head_stores}  vzero32 = i32.const 0
   vz64 = i64.const 0
   v17 = i64.const 17
-  verr = call.cap 4294967295 14 (i64, i64, i64, i64, i64) -> (i64) vzero32 (vm, vz64, vz64, vz64, v17)
+  verr = call.cap 4294967295 13 (i64, i64, i64, i64, i64) -> (i64) vzero32 (vm, vz64, vz64, vz64, v17)
   call.import 3 (verr)
   return verr
 }}

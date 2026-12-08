@@ -217,26 +217,26 @@ fn one_call(
 /// a call declared, which shifted every later value of its frame.
 #[test]
 fn every_engine_defines_the_results_a_call_declares() {
-    use temen_ir::{cap_id, trap_code::CAP_FAULT, CAP_SELF_TYPE_ID as SELF};
+    use temen_ir::{cap_id, self_op, trap_code::CAP_FAULT, CAP_SELF_TYPE_ID as SELF};
     // Each op with the args its contract reads.
     let served: [Call; 12] = [
         (cap_id::JIT, 3, 14, &[("i64", 5)]),
         (cap_id::JIT, 4, 14, &[("i64", 999)]),
         (
-            cap_id::MODULE,
-            2,
+            cap_id::CODE,
+            1,
             6,
             &[("i64", 0), ("i64", 0), ("i64", 4096), ("i64", 64)],
         ),
+        (cap_id::INSTANTIATOR, 0, 3, &[("i64", 0)]),
         (cap_id::INSTANTIATOR, 1, 3, &[("i32", 7)]),
-        (cap_id::INSTANTIATOR, 9, 3, &[("i32", 7)]),
-        (cap_id::INSTANTIATOR, 14, 3, &[("i32", 7), ("i64", 0)]),
-        (cap_id::INSTANTIATOR, 17, 3, &[("i64", 0)]),
-        (SELF, 9, 0, &[]),
-        (SELF, 12, 0, &[("i64", 99)]),
-        (SELF, 13, 0, &[]),
-        (SELF, 14, 0, &[("i64", 0); 5]),
-        (SELF, 16, 0, &[("i64", 4096)]),
+        (cap_id::INSTANTIATOR, 2, 3, &[("i32", 7)]),
+        (cap_id::INSTANTIATOR, 5, 3, &[("i32", 7), ("i64", 0)]),
+        (SELF, self_op::SVC_WAIT, 0, &[("i64", 0)]),
+        (SELF, self_op::REAP, 0, &[("i64", 99)]),
+        (SELF, self_op::FUEL_REMAINING, 0, &[]),
+        (SELF, self_op::EXEC_MODULE, 0, &[("i64", 0); 5]),
+        (SELF, self_op::PIPE, 0, &[("i64", 4096)]),
     ];
     for (type_id, op, cap, args) in served {
         let (_, contract) = temen_ir::served_contract(type_id, op).expect("a served op");

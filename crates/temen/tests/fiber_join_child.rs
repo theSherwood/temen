@@ -89,7 +89,7 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {{
   vrb = i64.const {rec_budget}
   i32.store vrb vbud
 {grants}  vrp = i64.const {CHILD_REC}
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   return vj
   }}
@@ -324,9 +324,9 @@ fn on_every_engine(what: &str, fiber: &str, lanes: i64, want: i64) {
 #[test]
 fn a_childs_fiber_joins_running_children_on_every_engine() {
     let fiber = format!(
-        "{}  vg1 = call.cap 6 17 (i64) -> (i32) vi (vrp)
+        "{}  vg1 = call.cap 6 0 (i64) -> (i32) vi (vrp)
   vj1_st, vj1 = call.cap 6 1 (i32) -> (i64, i64) vi (vg1)
-{}  vg2 = call.cap 6 17 (i64) -> (i32) vi (vrp)
+{}  vg2 = call.cap 6 0 (i64) -> (i32) vi (vrp)
   vj2_st, vj2 = call.cap 6 1 (i32) -> (i64, i64) vi (vg2)
   vk = i64.const 1000
   va = i64.mul vj1 vk
@@ -353,11 +353,11 @@ fn a_childs_fiber_joins_running_children_on_every_engine() {
 fn poll_then(func: u32, tail: &str) -> String {
     let module = pick(func);
     format!(
-        "{module}  vg = call.cap 6 17 (i64) -> (i32) vi (vrp)
+        "{module}  vg = call.cap 6 0 (i64) -> (i32) vi (vrp)
   br 1(vi, vg)
 }}
 block 1 (i1: i32, g1: i32) {{
-  vpoll = call.cap 6 9 (i32) -> (i32) i1 (g1)
+  vpoll = call.cap 6 2 (i32) -> (i32) i1 (g1)
   vzero = i32.const 0
   vrunning = i32.eq vpoll vzero
   br_if vrunning 2(i1, g1) 3(i1, g1, vpoll)

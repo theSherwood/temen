@@ -76,13 +76,13 @@ block 0 (vinst: i32, vwait: i32, vnote: i32, vbud: i32) {
   rwb = i64.const 17420
   i32.store rwb vbud
   rw = i64.const 17408
-  hw = call.cap 6 17 (i64) -> (i32) vinst (rw)
+  hw = call.cap 6 0 (i64) -> (i32) vinst (rw)
   rnm = i64.const 17544
   i32.store rnm vnote
   rnb = i64.const 17548
   i32.store rnb vbud
   rn = i64.const 17536
-  hn = call.cap 6 17 (i64) -> (i32) vinst (rn)
+  hn = call.cap 6 0 (i64) -> (i32) vinst (rn)
   jw_st, jw = call.cap 6 1 (i32) -> (i64, i64) vinst (hw)
   jn_st, jn = call.cap 6 1 (i32) -> (i64, i64) vinst (hn)
   vk = i64.const 10000
@@ -106,7 +106,7 @@ block 0 (vinst: i32, vwait: i32, vnote: i32, vbud: i32) {
   rwb = i64.const 17420
   i32.store rwb vbud
   rw = i64.const 17408
-  hw = call.cap 6 17 (i64) -> (i32) vinst (rw)
+  hw = call.cap 6 0 (i64) -> (i32) vinst (rw)
   jw_st, jw = call.cap 6 1 (i32) -> (i64, i64) vinst (hw)
   return jw
   }

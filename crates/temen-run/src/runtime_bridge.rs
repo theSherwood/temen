@@ -1426,21 +1426,19 @@ pub(crate) fn run_nim_noc_native(
         }
     }
     let _pool = PoolGuard::acquire(module)?;
-    let lanes = cpus.map_or(KernelLimits::default().lanes, |n| {
-        u32::try_from(n).unwrap_or(u32::MAX).max(1)
-    });
     let mut cfg = RuntimeConfig {
         limits: KernelLimits {
             fuel: u64::MAX,
             mem: u64::MAX,
             tasks: u64::MAX,
-            lanes,
+            ..KernelLimits::default()
         },
         mode: if matches!(effective_backend, Backend::Jit) {
             RunMode::Parallel
         } else {
             RunMode::Cooperative
         },
+        workers: cpus,
         reserved_size_log2: Some(temen_ir::default_reserved_log2()),
         args_blob,
         code_cache: code_cache.cloned(),

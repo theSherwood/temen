@@ -389,13 +389,20 @@ fn ensure_supported(f: &Func, type_section: &[TypeEntry]) -> Result<(), JitError
             }
             if let Inst::CapCall(c) = inst {
                 if c.type_id == temen_ir::CAP_SELF_TYPE_ID
-                    && matches!(c.op, 11 | 12 | 14)
+                    && matches!(
+                        c.op,
+                        temen_ir::self_op::CLONE_CALLER
+                            | temen_ir::self_op::REAP
+                            | temen_ir::self_op::EXEC_MODULE
+                    )
                     && temen_ir::served_shape_ok(c.type_id, c.op, sig_of(type_section, c.sig))
                 {
                     return Err(JitError::Unsupported(match c.op {
-                        11 => "clone_caller: the JIT does not fork (op 11)",
-                        12 => "reap: the JIT does not fork (op 12)",
-                        _ => "exec_module: eval-loop-only image-replace (op 14)",
+                        temen_ir::self_op::CLONE_CALLER => {
+                            "clone_caller: the JIT does not fork (op 10)"
+                        }
+                        temen_ir::self_op::REAP => "reap: the JIT does not fork (op 11)",
+                        _ => "exec_module: eval-loop-only image-replace (op 13)",
                     }));
                 }
             }

@@ -19,16 +19,15 @@ use std::time::Duration;
 
 use temen_ir::{cap_id, handles};
 use temen_kernel::{
-    CapOutcome, ContextId, DomainControl, DomainId, GuestMem, Limits, SharedBacking, WaitIndex,
-    WaitableId,
+    CapOutcome, ContextId, DomainControl, DomainId, GuestMem, Limits, SharedBacking, TrustSet,
+    WaitIndex, WaitableId,
 };
 use temen_parity::frontier::Capability;
 use temen_runtime::region::{PipeEndHandle, PipeState};
 use temen_runtime::{
-    compile_bytecode, BlockingState, CapHandler, CapRouter, Engine, GrantKind, InitialGrant,
-    InitialSvcRequest, JitDurableMode, JitGrantConfig, RegionFactory, RunConfig, RunMode,
-    RuntimeSharedRegion, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDIN,
-    STD_HANDLE_STDOUT,
+    compile_bytecode, CapHandler, CapRouter, Engine, GrantKind, InitialGrant, InitialSvcRequest,
+    JitDurableMode, JitGrantConfig, RegionFactory, RunConfig, RunMode, RuntimeSharedRegion,
+    StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
 };
 
 pub fn a_module() -> temen_ir::Module {
@@ -200,8 +199,11 @@ impl ProbeBox {
         self.push_grant("loader", GrantKind::ModuleLoader)
     }
 
-    pub fn grant_blocking(&mut self, dur: Duration) -> i32 {
-        self.push_grant("blocking", GrantKind::Blocking(BlockingState::new(dur)))
+    pub fn grant_attester(&mut self) -> i32 {
+        self.push_grant(
+            "attester",
+            GrantKind::Attester(TrustSet::parse_lines(b"*").expect("wildcard trust set")),
+        )
     }
 
     pub fn grant_shared_region(&mut self, region: Arc<RuntimeSharedRegion>) -> i32 {
@@ -595,13 +597,13 @@ pub fn rows() -> Vec<Row> {
         Row {
             cap: Capability::Instantiator,
             iface: c::INSTANTIATOR,
-            ops: &[1, 14, 17],
+            ops: &[1, 5, 0],
             mints: vec![Box::new(|| {
                 let mut pb = ProbeBox::new();
                 let x = pb.grant_instantiator();
                 let eng = compile_bytecode(&a_module()).expect("compile child");
                 let modh = pb.grant_module(eng, true);
-                (pb, x, vec![(17, 0, i64::from(modh))])
+                (pb, x, vec![(0, 0, i64::from(modh))])
             })],
         },
         row(
@@ -615,9 +617,9 @@ pub fn rows() -> Vec<Row> {
             }],
         ),
         row(
-            Capability::Module,
-            c::MODULE,
-            &[],
+            Capability::Code,
+            c::CODE,
+            &[0, 1],
             &[
                 || {
                     let mut pb = ProbeBox::new();
@@ -634,12 +636,12 @@ pub fn rows() -> Vec<Row> {
             ],
         ),
         row(
-            Capability::Blocking,
-            c::BLOCKING,
-            &[0],
+            Capability::Attester,
+            c::ATTESTER,
+            &[0, 1, 2, 3],
             &[|| {
                 let mut pb = ProbeBox::new();
-                let x = pb.grant_blocking(Duration::ZERO);
+                let x = pb.grant_attester();
                 (pb, x)
             }],
         ),
@@ -729,7 +731,7 @@ fn build_probe(
     let mut body = String::new();
     let mut args = String::new();
     let mut params = String::new();
-    let record = iface == temen_ir::cap_id::INSTANTIATOR && op == 17;
+    let record = iface == temen_ir::cap_id::INSTANTIATOR && op == 0;
     for i in 0..argc {
         let mut v = overrides
             .iter()

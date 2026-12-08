@@ -68,9 +68,9 @@ block 0 () {{
   q0b = i64.const 17548
   i32.store q0b vb
   q0a0 = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vh (q0a0)
+  vch = call.cap 6 0 (i64) -> (i32) vh (q0a0)
   vexp = i64.const 0
-  voffer = call.cap 6 14 (i32, i64) -> (i32) vh (vch, vexp)
+  voffer = call.cap 6 5 (i32, i64) -> (i32) vh (vch, vexp)
   vi0 = i64.const 0
   vacc0 = i64.const 0
   br 1(vh, vch, voffer, vi0, vacc0)

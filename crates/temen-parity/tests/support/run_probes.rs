@@ -390,7 +390,7 @@ block 0 (vinst: i32, vmod: i32, vbud: i32) {{
   vba = i64.const {b}
   i32.store vba vbud
   vrp = i64.const {REC_AT}
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vst, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   return vr
   }}
@@ -440,9 +440,9 @@ block 0 (v0: i32, vout: i32, vbud: i32, vsm: i32, vcm: i32) {
   q1b = i64.const 17548
   i32.store q1b vbud
   q1p = i64.const 17536
-  vs = call.cap 6 17 (i64) -> (i32) v0 (q1p)
+  vs = call.cap 6 0 (i64) -> (i32) v0 (q1p)
   vz0 = i64.const 0
-  vcap = call.cap 6 14 (i32, i64) -> (i32) v0 (vs, vz0)
+  vcap = call.cap 6 5 (i32, i64) -> (i32) v0 (vs, vz0)
   va0 = i64.const 16640
   vnp = i32.const 16684
   i32.store va0 vnp
@@ -464,7 +464,7 @@ block 0 (v0: i32, vout: i32, vbud: i32, vsm: i32, vcm: i32) {
   q2b = i64.const 17676
   i32.store q2b vbud
   q2p = i64.const 17664
-  vc = call.cap 6 17 (i64) -> (i32) v0 (q2p)
+  vc = call.cap 6 0 (i64) -> (i32) v0 (q2p)
   vjc_st, vjc = call.cap 6 1 (i32) -> (i64, i64) v0 (vc)
   return vjc
   }
@@ -475,7 +475,7 @@ block 0 (v0: i64) {
   }
 block 1 () {
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   br 1()
   }
 }
@@ -484,14 +484,14 @@ block 0 (vx: i64) {
   vz = i32.const 0
   vro = i64.const 100
   vrt = i64.const 200
-  vt = call.cap 4294967295 11 (i64, i64) -> (i64) vz (vro, vrt)
+  vt = call.cap 4294967295 10 (i64, i64) -> (i64) vz (vro, vrt)
   return vt
   }
 }
 func (i64) -> (i64) {
 block 0 (vpid: i64) {
   vz = i32.const 0
-  vt = call.cap 4294967295 12 (i64) -> (i64) vz (vpid)
+  vt = call.cap 4294967295 11 (i64) -> (i64) vz (vpid)
   return vt
   }
 }
@@ -571,7 +571,7 @@ block 0 (vinst: i32, vcmd: i64, vstream: i32) {
   vgn = i64.const 1
   ventry = i64.const 0
   vsl = i64.const 16
-  vr = call.cap 4294967295 14 (i64, i64, i64, i64, i64) -> (i64) vz (vcmd, vgp, vgn, ventry, vsl)
+  vr = call.cap 4294967295 13 (i64, i64, i64, i64, i64) -> (i64) vz (vcmd, vgp, vgn, ventry, vsl)
   v99 = i64.const 99
   return v99
   }
@@ -693,7 +693,7 @@ block 0 (vas: i32) {
   voff = i64.const 65536
   vlen = i64.const 65536
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   vaddr = i64.const 65552
   vmark = i64.const 424242
   i64.store vaddr vmark
@@ -769,13 +769,13 @@ func (i32) -> (i64) {{
 block 0 (vjit: i32) {{
   vat = i64.const {BLOB_AT}
   vlen = i64.const {len}
-  vc = call.cap 11 0 (i64, i64) -> (i64) vjit (vat, vlen)
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vc)
+  vc = call.cap 9 0 (i64, i64) -> (i64) vjit (vat, vlen)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vc)
   vs32 = i32.wrap_i64 vslot
   vfive = i64.const 5
   vr0 = call.dyn (i64) -> (i64) vs32 (vfive)
   vseven = i64.const 7
-  vr1 = call.cap 11 1 (i64, i64) -> (i64) vjit (vc, vseven)
+  vr1 = call.cap 9 1 (i64, i64) -> (i64) vjit (vc, vseven)
   vk = i64.const 1000
   vm = i64.mul vr0 vk
   vs = i64.add vm vr1
@@ -805,7 +805,8 @@ block 0 () {
   vseed = i64.const 7
   i64.store va vseed
   vz = i32.const 0
-  vn = call.cap 4294967295 9 () -> (i64) vz ()
+  vzero = i64.const 0
+  vn = call.cap 4294967295 9 (i64) -> (i64) vz (vzero)
   vafter = i64.load va
   vk = i64.const 1000
   vm = i64.mul vn vk

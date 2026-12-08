@@ -88,7 +88,7 @@ static void emit_header(char *buf) {
   eb(buf, 'T'); eb(buf, 'E'); eb(buf, 'M'); eb(buf, 'E'); eb(buf, 'N');
   eb(buf, 0); eb(buf, 0); eb(buf, 0);
   eb(buf, 0); eb(buf, 0);                 // kind = module
-  eb(buf, (17) & 0xff); eb(buf, (17) >> 8); // version (u16)
+  eb(buf, (18) & 0xff); eb(buf, (18) >> 8); // version (u16)
   eb(buf, 0); eb(buf, 0); eb(buf, 0); eb(buf, 0); // flags
   eb(buf, 1);  // memory present
   eb(buf, 17); // size_log2 = 17 (must match this module's 128 KiB window, #1059 NULL guard)

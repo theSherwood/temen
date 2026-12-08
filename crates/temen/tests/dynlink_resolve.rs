@@ -121,6 +121,6 @@ fn symbol_table_resolves_a_capability_import_by_name() {
     });
     assert!(
         lowered_to_cap_call,
-        "the named capability import must lower to `call.cap 5 1`"
+        "the named capability import must lower to `call.cap 3 1`"
     );
 }

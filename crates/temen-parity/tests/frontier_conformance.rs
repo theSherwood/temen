@@ -54,13 +54,14 @@ fn mintable(pb: &mut ProbeBox, m: &temen_ir::Module) -> Vec<(Capability, i32)> {
                 ..Limits::default()
             }),
         ),
-        (Capability::Module, pb.grant_module(eng, false)),
+        (Capability::Code, pb.grant_module(eng, false)),
         (Capability::ModuleLoader, pb.grant_module_loader()),
         (Capability::Jit, pb.grant_jit(JitGrantConfig::new(0))),
+        (Capability::Attester, pb.grant_attester()),
     ]
 }
 
-/// Spawn a §14 child via `Instantiator` op 17 (`instantiate_rec`) passing a 1-entry grant list
+/// Spawn a §14 child via `Instantiator` op 0 (`spawn`) passing a 1-entry grant list
 /// naming `handle` (`"g" -> handle`). Returns `true` iff `temen-runtime` admitted the child.
 fn child_accepts_grant(
     pb_builder: impl FnOnce(&mut ProbeBox) -> i32,
@@ -92,7 +93,7 @@ block 0 (vinst: i32, vmod: i32, vbud: i32, vgrant: i32) {{
   vba = i64.const {b}
   i32.store vba vbud
   vrp = i64.const {REC_AT}
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vr = i64.extend_i32_s vch
   return vr
   }}
@@ -218,7 +219,7 @@ fn the_nesting_column_matches_what_a_child_can_actually_be_granted() {
             }),
         ),
         (
-            Capability::Module,
+            Capability::Code,
             Box::new({
                 let m = m.clone();
                 move |pb| pb.grant_module(compile_bytecode(&m).expect("compile"), false)
@@ -232,6 +233,7 @@ fn the_nesting_column_matches_what_a_child_can_actually_be_granted() {
             Capability::Jit,
             Box::new(|pb| pb.grant_jit(JitGrantConfig::new(0))),
         ),
+        (Capability::Attester, Box::new(|pb| pb.grant_attester())),
     ];
 
     for (cap, grant_fn) in cases {
@@ -239,6 +241,7 @@ fn the_nesting_column_matches_what_a_child_can_actually_be_granted() {
         let claimed = capability_axes(cap)[n].status;
         let expected = match claimed {
             Status::Full => true,
+            Status::Conditional if cap == Capability::Code => true,
             Status::Declines => false,
             other => panic!(
                 "{}: nesting cell is {other:?}, which this test cannot check",
@@ -256,7 +259,7 @@ fn the_nesting_column_matches_what_a_child_can_actually_be_granted() {
 }
 
 /// **Durability, where no capability probe reaches.** For a mintable row not in `rows()` (`Jit`),
-/// the manifest's `durability` cell must match `temen-runtime`'s real v56 snapshot cut validator.
+/// the manifest's `durability` cell must match `temen-runtime`'s real v57 snapshot cut validator.
 #[test]
 fn the_durability_column_matches_the_durable_capture_classifier() {
     let d = col(Axis::Durability);
@@ -288,7 +291,7 @@ fn the_uncheckable_rows_are_exactly_the_ones_that_need_a_live_peer_or_a_host_clo
         .collect();
     assert_eq!(
         uncovered,
-        vec!["PipeEnd", "JitCode", "Blocking", "HostProc", "Offer", "LiveImpl"],
+        vec!["PipeEnd", "Post", "HostProc", "Offer", "LiveImpl"],
         "the set of rows this test cannot mint changed."
     );
 }

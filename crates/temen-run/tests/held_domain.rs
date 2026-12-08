@@ -116,7 +116,7 @@ block 0 (vi: i32, vm: i32, vb: i32) {{
   i32.store vba vb
   vgh = i32.const {tag}
 {grant}  vrp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vi (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vi (vrp)
   vsc = i64.const 16440
   i32.store vsc vch
   vr = i64.const 1
@@ -999,9 +999,9 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
   vrb = i64.const 17420
   i32.store vrb v2
   vrp = i64.const 17408
-  v5 = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  v5 = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   v6 = i64.const 0
-  v7 = call.cap 6 14 (i32, i64) -> (i32) v0 (v5, v6)
+  v7 = call.cap 6 5 (i32, i64) -> (i32) v0 (v5, v6)
   va = i64.const 40
   vb = i64.const 2
   vsum, vprod = call.cap 268435456 0 (i64, i64) -> (i64, i64) v7 (va, vb)
@@ -1148,7 +1148,7 @@ block 0 (vi: i32, vm: i32, vb: i32) {{
   i32.store vba vb
   vgh = i32.const {tag}
 {grant}  vrp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vi (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vi (vrp)
   vsc = i64.const 16440
   i32.store vsc vch
   vr = i64.const 1
@@ -1349,10 +1349,10 @@ fn a_nested_self_call_parked_when_the_guest_ends_its_domain() {
 /// #2993 — a held domain whose module names no `Instantiator`, thread or fiber op, and whose child
 /// comes from a §22 unit it installs.
 fn unit_spawner() -> String {
-    const SPAWN: &str = "memory 17\nfunc (i64, i64) -> (i64) {\nblock 0 (vi: i64, vr: i64) {\n  vi32 = i32.wrap_i64 vi\n  vch = call.cap 6 17 (i64) -> (i32) vi32 (vr)\n  vc64 = i64.extend_i32_u vch\n  return vc64\n  }\n}\n";
+    const SPAWN: &str = "memory 17\nfunc (i64, i64) -> (i64) {\nblock 0 (vi: i64, vr: i64) {\n  vi32 = i32.wrap_i64 vi\n  vch = call.cap 6 0 (i64) -> (i32) vi32 (vr)\n  vc64 = i64.extend_i32_u vch\n  return vc64\n  }\n}\n";
     const JOIN: &str = "memory 17\nfunc (i64, i64) -> (i64) {\nblock 0 (vi: i64, vc: i64) {\n  vi32 = i32.wrap_i64 vi\n  vc32 = i32.wrap_i64 vc\n  vst, vv = call.cap 6 1 (i32) -> (i64, i64) vi32 (vc32)\n  vk = i64.const 1000\n  vs = i64.mul vst vk\n  vr = i64.add vs vv\n  return vr\n  }\n}\n";
     const WAIT: &str = "memory 17\nfunc (i64, i64) -> (i64) {\nblock 0 (va: i64, vb: i64) {\n  vexp = i32.const 0\n  vto = i64.const -1\n  vst = i32.atomic.wait va vexp vto\n  vr = i64.extend_i32_s vst\n  return vr\n  }\n}\n";
-    const KILL: &str = "memory 17\nfunc (i64, i64) -> (i64) {\nblock 0 (vi: i64, vc: i64) {\n  vi32 = i32.wrap_i64 vi\n  vc32 = i32.wrap_i64 vc\n  vr = call.cap 6 12 (i32) -> (i32) vi32 (vc32)\n  vr64 = i64.extend_i32_s vr\n  return vr64\n  }\n}\n";
+    const KILL: &str = "memory 17\nfunc (i64, i64) -> (i64) {\nblock 0 (vi: i64, vc: i64) {\n  vi32 = i32.wrap_i64 vi\n  vc32 = i32.wrap_i64 vc\n  vr = call.cap 6 4 (i32) -> (i32) vi32 (vc32)\n  vr64 = i64.extend_i32_s vr\n  return vr64\n  }\n}\n";
     let units: Vec<Vec<u8>> = [SPAWN, JOIN, WAIT, KILL]
         .iter()
         .map(|u| temen_encode::encode_module(&module(u)))
@@ -1372,8 +1372,8 @@ fn unit_spawner() -> String {
         .map(|(i, u)| {
             format!(
                 "  vu{i} = i64.const {at}\n  vn{i} = i64.const {len}\n  \
-                 vk{i} = call.cap 11 0 (i64, i64) -> (i64) vjit (vu{i}, vn{i})\n  \
-                 vc{i} = call.cap 11 3 (i64) -> (i64) vjit (vk{i})\n  \
+                 vk{i} = call.cap 9 0 (i64, i64) -> (i64) vjit (vu{i}, vn{i})\n  \
+                 vc{i} = call.cap 9 3 (i64) -> (i64) vjit (vk{i})\n  \
                  vs{i} = i64.const {slot}\n  i64.store vs{i} vc{i}\n",
                 at = 20480 + 1024 * i,
                 len = u.len(),
@@ -1655,20 +1655,20 @@ block 0 (vi: i32, vmc: i32, vmd: i32, vb: i32) {{
   vd1b = i64.const {d1_budget}
   i32.store vd1b vb
   vd1r = i64.const 17536
-  vd1 = call.cap 6 17 (i64) -> (i32) vi (vd1r)
+  vd1 = call.cap 6 0 (i64) -> (i32) vi (vd1r)
   vd2m = i64.const {d2_module}
   i32.store vd2m vmd
   vd2b = i64.const {d2_budget}
   i32.store vd2b vb
   vd2r = i64.const 17664
-  vd2 = call.cap 6 17 (i64) -> (i32) vi (vd2r)
+  vd2 = call.cap 6 0 (i64) -> (i32) vi (vd2r)
   vcm = i64.const {c_module}
   i32.store vcm vmc
   vcb = i64.const {c_budget}
   i32.store vcb vb
   vgh = i32.const {tag}
 {grant}  vcr = i64.const 17408
-  vc = call.cap 6 17 (i64) -> (i32) vi (vcr)
+  vc = call.cap 6 0 (i64) -> (i32) vi (vcr)
   vsc = i64.const 16440
   i32.store vsc vc
   vr = i64.const 1

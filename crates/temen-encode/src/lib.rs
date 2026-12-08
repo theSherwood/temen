@@ -408,7 +408,7 @@ pub mod wire {
 // v17 (#2596) prefixes each function body with its length in bytes, so a decoder finds every body
 // without decoding the ones before it, and decodes them on threads. An emitter that writes a body
 // before it knows the length may pad the length's LEB128 (a placeholder it patches).
-const VERSION: u16 = 17;
+const VERSION: u16 = 18;
 
 // The object dialect is its own header `kind` (`wire::KIND_OBJECT`), not a flag bit.
 

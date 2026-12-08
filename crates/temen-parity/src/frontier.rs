@@ -118,16 +118,16 @@ pub enum Capability {
     Stream,
     Exit,
     Clock,
-    SharedRegion,
     AddressSpace,
+    SharedRegion,
+    Post,
     Instantiator,
     ModuleLoader,
-    Module,
-    Blocking,
+    Code,
     Jit,
-    JitCode,
-    HostProc,
     Budget,
+    Attester,
+    HostProc,
     /// A pipe end — a `Stream`-typed handle carrying a shared FIFO backing, classified separately
     /// because its index-carrying shape makes it behave unlike a plain `Stream` on both axes.
     PipeEnd,
@@ -139,7 +139,7 @@ pub enum Capability {
 
 impl Capability {
     /// Every row, in matrix order. Grouped so the rendered table reads as the powerbox does:
-    /// coordinate-free caps, then window-coordinate caps, then code//authority, then the guest-side
+    /// coordinate-free caps, then window-coordinate caps, then code/authority, then the guest-side
     /// shapes.
     pub const ALL: [Capability; 16] = [
         Capability::Stream,
@@ -147,14 +147,14 @@ impl Capability {
         Capability::Clock,
         Capability::PipeEnd,
         Capability::SharedRegion,
+        Capability::Post,
         Capability::AddressSpace,
         Capability::Instantiator,
         Capability::Budget,
-        Capability::Module,
+        Capability::Code,
         Capability::ModuleLoader,
         Capability::Jit,
-        Capability::JitCode,
-        Capability::Blocking,
+        Capability::Attester,
         Capability::HostProc,
         Capability::Offer,
         Capability::LiveImpl,
@@ -168,14 +168,14 @@ impl Capability {
             Capability::Clock => "Clock",
             Capability::PipeEnd => "PipeEnd",
             Capability::SharedRegion => "SharedRegion",
+            Capability::Post => "Post",
             Capability::AddressSpace => "AddressSpace",
             Capability::Instantiator => "Instantiator",
             Capability::Budget => "Budget",
-            Capability::Module => "Module",
+            Capability::Code => "Code",
             Capability::ModuleLoader => "ModuleLoader",
             Capability::Jit => "Jit",
-            Capability::JitCode => "JitCode",
-            Capability::Blocking => "Blocking",
+            Capability::Attester => "Attester",
             Capability::HostProc => "HostProc",
             Capability::Offer => "Offer",
             Capability::LiveImpl => "LiveImpl",
@@ -190,16 +190,16 @@ impl Capability {
             Capability::Stream | Capability::PipeEnd => c::STREAM,
             Capability::Exit => c::EXIT,
             Capability::Clock => c::CLOCK,
-            Capability::SharedRegion => c::SHARED_REGION,
             Capability::AddressSpace => c::ADDRESS_SPACE,
+            Capability::SharedRegion => c::SHARED_REGION,
+            Capability::Post => c::POST,
             Capability::Instantiator => c::INSTANTIATOR,
             Capability::ModuleLoader => c::MODULE_LOADER,
-            Capability::Module => c::MODULE,
-            Capability::Blocking => c::BLOCKING,
+            Capability::Code => c::CODE,
             Capability::Jit => c::JIT,
-            Capability::JitCode => c::JIT_CODE,
-            Capability::HostProc => c::HOST_PROC,
             Capability::Budget => c::BUDGET,
+            Capability::Attester => c::ATTESTER,
+            Capability::HostProc => c::HOST_PROC,
             Capability::Offer | Capability::LiveImpl => return None,
         })
     }
@@ -418,6 +418,18 @@ pub fn capability_axes(c: Capability) -> [Cell; 7] {
             F,
             F,
         ],
+        Capability::Post => [
+            F,
+            conditional(
+                "a post minted from a cut-local region rides with its region across detached \
+                 children; one targeting an external region is the boundary",
+            ),
+            U,
+            U,
+            U,
+            U,
+            U,
+        ],
 
         // Window-coordinate authority: a child is minted its OWN `AddressSpace`/`Instantiator` over
         // its own window, never handed the parent's — the parent's names coordinates meaningless in
@@ -438,7 +450,7 @@ pub fn capability_axes(c: Capability) -> [Cell; 7] {
         Capability::Instantiator => [
             declines("the child is minted its own over its own window; the parent's names coordinates the child cannot use"),
             not_yet(
-                "op 17 (durable spawn/exec) diverges across freeze+thaw on bytecode and Cranelift JIT (#2533)",
+                "op 0 (durable spawn/exec) diverges across freeze+thaw on bytecode and Cranelift JIT (#2533)",
             ),
             F,
             U,
@@ -465,17 +477,17 @@ pub fn capability_axes(c: Capability) -> [Cell; 7] {
             F,
         ],
 
-        // An immutable instantiable artifact: shared into the child (FORK.md §8.6). Durable only when
-        // the restoring host grants it again — an embedder's grant it attested **freezable** (§4,
-        // #1361), or the running program's child image (#2245) — and the artifact names it by
-        // content digest.
-        Capability::Module => [
-            F,
+        // Unified compiled-code capability (`cap_id::CODE`, `#3263` / `#1231`): standalone modules
+        // re-grant into children; domain-local JIT units remain domain-bound.
+        Capability::Code => [
+            conditional(
+                "standalone Code (Module) re-grants into children; domain-local JitUnit handles \
+                 remain bound to their owning Jit table",
+            ),
             Cell {
                 status: Status::Conditional,
-                note: "durable iff the restoring host grants it again: an attested-freezable grant \
-                       (#1361) or the running program's child image (#2245). The artifact carries \
-                       the §4 content digest. Any other grant is still NonDurableKind::Module",
+                note: "durable for attested-freezable host Code grants (#1361/#2245) and JitUnit \
+                       handles riding TAG_JIT; un-attested guest-loaded Code refuses snapshot",
             },
             F,
             U,
@@ -498,22 +510,13 @@ pub fn capability_axes(c: Capability) -> [Cell; 7] {
         // `call.dyn`), quota-attenuated to the parent's remaining. Durable since slice 2: the unit
         // state rides the artifact via `capture_durable_jit`.
         Capability::Jit => [F, F, U, U, U, U, U],
-        // Not in `can_regrant` — a compiled-code handle names a unit in ITS table.
-        Capability::JitCode => [
-            declines("not in `can_regrant`: names a unit in its own table, meaningless in the child's"),
-            F,
-            U,
-            U,
-            U,
-            U,
-            U],
 
-        Capability::Blocking => [
-            declines("not in `can_regrant`: index-carrying into the parent's blocking table"),
-            not_yet(
-                "the codec refuses a live handle (NonDurableKind::Blocking), and a Blocking.work \
-                 entered after a freeze landed faults ThreadFault: both wait on #1678",
-            ),
+        // Trust-delegation capability (`cap_id::ATTESTER`, `#3263`): re-grantable into children
+        // (typically after monotonic `narrow`), and strictly non-durable (restoring host must
+        // explicitly re-grant rather than trusting snapshot bytes, Invariant #3).
+        Capability::Attester => [
+            F,
+            declines("NonDurable — Attester authority is never serialized into untrusted snapshot bytes (#3263)"),
             F,
             U,
             F,

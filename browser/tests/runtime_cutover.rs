@@ -172,7 +172,7 @@ memory 16
 func (i32, i32, i32) -> (i64) {
 block 0 (v0: i32, v1: i32, v2: i32) {
   v3 = i64.extend_i32_u v1
-  v4 = call.cap 11 3 (i64) -> (i64) v0 (v3)
+  v4 = call.cap 9 3 (i64) -> (i64) v0 (v3)
   v5 = i32.wrap_i64 v4
   v6 = call.dyn (i32) -> (i64) v5 (v2)
   return v6
@@ -208,7 +208,7 @@ block 0 (vinst: i32) {
   i32.store vrec vbud offset=12
   vn1 = i64.const -1
   i64.store32 vrec vn1 offset=48
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrec)
   vst, vres = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   return vres
 }

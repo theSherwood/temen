@@ -76,13 +76,13 @@ block 0 () {{
   vgstm = i64.const 17512
   i32.store vgstm vguest
   vsp = i64.const 17408
-  vs = call.cap 6 17 (i64) -> (i32) v0 (vsp)
+  vs = call.cap 6 0 (i64) -> (i32) v0 (vsp)
   vz0 = i64.const 0
-  voff = call.cap 6 14 (i32, i64) -> (i32) v0 (vs, vz0)
+  voff = call.cap 6 5 (i32, i64) -> (i32) v0 (vs, vz0)
 {fork_grant}  vgb = i64.const 17516
   i32.store vgb vb
   vgp = i64.const 17504
-  vg = call.cap 6 17 (i64) -> (i32) v0 (vgp)
+  vg = call.cap 6 0 (i64) -> (i32) v0 (vgp)
   vjs_st, vjs = call.cap 6 1 (i32) -> (i64, i64) v0 (vs)
   vc = i32.wrap_i64 vjs
   return vc
@@ -289,7 +289,7 @@ block 0 () {{
   ; the one grant record at 16640, its handle `TAG | export`
   vgh = i32.const {handle}
 {exec_grant}  vrp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)
   vz = i32.const 0
   vneg = i32.lt_s vch vz
   br_if vneg 2(vch) 1(vh, vch)
@@ -464,7 +464,7 @@ fn client_death_releases_the_server_while_a_resumer_is_parked_under_its_key() {
   val = i64.const 2
   vas = self.resolve vap val
   vlen = i64.const 65536
-  vrh64 = call.cap 5 5 (i64) -> (i64) vas (vlen)
+  vrh64 = call.cap 3 4 (i64) -> (i64) vas (vlen)
   vrh = i32.wrap_i64 vrh64
   vwo = i64.const 65536
   vro = i64.const 0
@@ -478,8 +478,8 @@ fn client_death_releases_the_server_while_a_resumer_is_parked_under_its_key() {
 ",
         )
         .replace(
-            "  vs = call.cap 6 17 (i64) -> (i32) v0 (vsp)\n",
-            "  vs = call.cap 6 17 (i64) -> (i32) v0 (vsp)
+            "  vs = call.cap 6 0 (i64) -> (i32) v0 (vsp)\n",
+            "  vs = call.cap 6 0 (i64) -> (i32) v0 (vsp)
   vfl = i64.const 65536
   vfe = i32.const 0
   vinf = i64.const -1
@@ -490,8 +490,8 @@ fn client_death_releases_the_server_while_a_resumer_is_parked_under_its_key() {
 ",
         )
         .replace(
-            "  vg = call.cap 6 17 (i64) -> (i32) v0 (vgp)\n",
-            "  vg = call.cap 6 17 (i64) -> (i32) v0 (vgp)
+            "  vg = call.cap 6 0 (i64) -> (i32) v0 (vgp)\n",
+            "  vg = call.cap 6 0 (i64) -> (i32) v0 (vgp)
   vjg_st, vjg = call.cap 6 1 (i32) -> (i64, i64) v0 (vg)
   vgo = i64.const 65544
   vgone = i32.const 1
@@ -593,7 +593,7 @@ block 0 () {{
   vr56 = i64.const 0
 {stores}
   vrp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)
   vc = i32.wrap_i64 vj
   return vc
@@ -801,7 +801,7 @@ fn a_detached_demand_child_is_served_by_a_pager_that_cannot_address_it() {
 fn a_paged_child_attests_its_window_exposed() {
     let src = detached_pager_program_at(20000).replace(
         "  return vbw\n",
-        "  vz = i32.const 0\n  vat = call.cap 4294967295 4 () -> (i64) vz ()\n  return vat\n",
+        "  vz = i32.const 0\n  vat = call.cap 4294967294 0 () -> (i64) vz ()\n  return vat\n",
     );
     assert!(src.contains("return vat\n"), "the rewrite must apply");
     for b in DRIVERS {
@@ -1044,7 +1044,7 @@ fn a_paged_childs_store_to_a_read_only_alias_is_fatal() {
         .replace(
             "  vb = i32.load8_u va\n",
             "  vas = i32.wrap_i64 vas64\n  vlen = i64.const 65536\n  \
-             vrh = call.cap 5 5 (i64) -> (i64) vas (vlen)\n  vr = i32.wrap_i64 vrh\n  \
+             vrh = call.cap 3 4 (i64) -> (i64) vas (vlen)\n  vr = i32.wrap_i64 vrh\n  \
              vz = i64.const 0\n  vro = i64.const 1\n  \
              vm = call.cap 4 0 (i64, i64, i64, i64) -> (i64) vr (va, vz, vlen, vro)\n  \
              vnine = i32.const 9\n  i32.store8 va vnine\n  vb = i32.load8_u va\n",
@@ -1085,7 +1085,7 @@ fn a_paged_childs_copy_pages_its_source_before_it_checks_its_destination() {
                 "  vb = i32.load8_u va\n",
                 &format!(
                     "  vas = i32.wrap_i64 vas64\n  vlen = i64.const 65536\n  \
-                     vrh = call.cap 5 5 (i64) -> (i64) vas (vlen)\n  vr = i32.wrap_i64 vrh\n  \
+                     vrh = call.cap 3 4 (i64) -> (i64) vas (vlen)\n  vr = i32.wrap_i64 vrh\n  \
                      vz = i64.const 0\n  vro = i64.const 1\n  vdst = i64.const 65536\n  \
                      vm = call.cap 4 0 (i64, i64, i64, i64) -> (i64) vr (vdst, vz, vlen, vro)\n\
                      {len}  mem.copy vdst va vn\n  vb = i32.load8_u va\n"
@@ -1135,7 +1135,7 @@ fn a_paged_childs_vcpu_is_served_after_its_root_returns() {
         "  vz = i64.const 0\n  vt = thread.spawn 3 vz vz\n  vbw = i64.const 42\n  return vbw\n",
         "  vj_st0, vj0 = call.cap 6 1 (i32) -> (i64, i64) vh (vch)\n  vn0 = i64.const 0\n  \
          br 1(vj_st0, vj0, vn0)\n}\nblock 1 (vst1: i64, vj1: i64, vn1: i64) {\n  \
-         vzp = i32.const 0\n  vp = svc.poll vzp\n  vn2 = i64.add vn1 vp\n  vtwo = i64.const 2\n  \
+         vzp = i32.const 0\n  vzt = i64.const 0\n  vp = svc.wait vzp (vzt)\n  vn2 = i64.add vn1 vp\n  vtwo = i64.const 2\n  \
          vmore = i64.lt_u vn2 vtwo\n  br_if vmore 1(vst1, vj1, vn2) 2(vst1, vj1, vn2)\n}\n\
          block 2 (vj_st: i64, vj: i64, vs: i64) {\n",
         "
@@ -1313,7 +1313,7 @@ fn a_paged_childs_own_unmapped_page_is_paged_in_again() {
         .replace(
             "  vb = i32.load8_u va\n",
             "  vb1 = i32.load8_u va\n  vas = i32.wrap_i64 vas64\n  vpg = i64.const 16384\n  \
-             vu = call.cap 5 1 (i64, i64) -> (i64) vas (vpg, vpg)\n  vb2 = i32.load8_u va\n  \
+             vu = call.cap 3 1 (i64, i64) -> (i64) vas (vpg, vpg)\n  vb2 = i32.load8_u va\n  \
              vb = i32.add vb1 vb2\n",
         );
     assert!(
@@ -1433,7 +1433,7 @@ fn a_child_spawned_paged_then_unpaged_runs_each_compile() {
     let src = detached_pager_program_at(20000).replace(
         "  vc = i32.wrap_i64 vt2\n",
         "  vr0u = i64.const -4294967279\n  i64.store vra0 vr0u\n  \
-         vch2 = call.cap 6 17 (i64) -> (i32) vh (vrp)\n  \
+         vch2 = call.cap 6 0 (i64) -> (i32) vh (vrp)\n  \
          vj2_st, vj2 = call.cap 6 1 (i32) -> (i64, i64) vh (vch2)\n  \
          vst2 = i64.mul vj2_st vk2\n  vt3 = i64.add vt2 vj2\n  vt4 = i64.add vt3 vst2\n  \
          vc = i32.wrap_i64 vt4\n",
@@ -1484,7 +1484,7 @@ block 0 () {{
   vrb = i64.const 17420
   i32.store vrb vb
 {grant}  vrp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)
   vk = i64.const 1000000
   vst = i64.mul vj_st vk
@@ -1508,7 +1508,7 @@ block 0 (v0: i64) {{
   vrb = i64.const 17516
   i32.store vrb vb
   vrp = i64.const 17504
-  vgh = call.cap 6 17 (i64) -> (i32) vi (vrp)
+  vgh = call.cap 6 0 (i64) -> (i32) vi (vrp)
   vz = i32.const 0
   vs = svc.wait vz
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vi (vgh)
@@ -1576,7 +1576,7 @@ block 0 (v0: i64) {{
 fn a_joined_detached_childs_window_returns_to_its_budget() {
     let src = detached_record_program().replace(
         "  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)\n  vc = i32.wrap_i64 vj\n",
-        "  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)\n  vch2 = call.cap 6 17 (i64) -> (i32) vh (vrp)\n  vj2_st, vj2 = call.cap 6 1 (i32) -> (i64, i64) vh (vch2)\n  vjs = i64.add vj vj2\n  vc = i32.wrap_i64 vjs\n",
+        "  vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)\n  vch2 = call.cap 6 0 (i64) -> (i32) vh (vrp)\n  vj2_st, vj2 = call.cap 6 1 (i32) -> (i64, i64) vh (vch2)\n  vjs = i64.add vj vj2\n  vc = i32.wrap_i64 vjs\n",
     );
     assert!(src.contains("vch2"), "the rewrite must apply");
     for b in BACKENDS {
@@ -1618,7 +1618,7 @@ block 0 () {{
   vroot = self.resolve np nl
   all = i64.const -1
   cap = i64.const {child_ceiling}
-  vsub = call.cap 14 0 (i64, i64, i64) -> (i32) vroot (all, cap, all)
+  vsub = call.cap 10 0 (i64, i64, i64) -> (i32) vroot (all, cap, all)
   bf = i64.const 17420
   i32.store bf vsub
   cp = i64.const 16448
@@ -1630,7 +1630,7 @@ block 0 () {{
   gl = i64.const 10
   vc2 = self.resolve gp gl
 {grandchild_grant}  rp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vh (rp)
+  vch = call.cap 6 0 (i64) -> (i32) vh (rp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)
   k = i64.const 100
   vr = i64.add vj k
@@ -1652,7 +1652,7 @@ block 0 (va: i64) {{
   mf = i64.const 17512
   i32.store mf vg
   rp = i64.const 17504
-  vch = call.cap 6 17 (i64) -> (i32) vinst (rp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (rp)
   vz = i32.const 0
   vneg = i32.lt_s vch vz
   br_if vneg 1(vch) 2(vinst, vch)
@@ -1715,7 +1715,7 @@ block 0 () {{
   vbud = self.resolve bp bl
   f = i64.const -1
   m = i64.const 131072
-  vsub = call.cap 14 0 (i64, i64, i64) -> (i32) vbud (f, m, f)
+  vsub = call.cap 10 0 (i64, i64, i64) -> (i32) vbud (f, m, f)
   rb = i64.const 17420
   i32.store rb vsub
   mp = i64.const 16448
@@ -1724,10 +1724,10 @@ block 0 () {{
   mf = i64.const 17416
   i32.store mf vmod
   rp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vinst (rp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (rp)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   one = i64.const 1
-  vroom = call.cap 14 1 (i64) -> (i64) vsub (one)
+  vroom = call.cap 10 1 (i64) -> (i64) vsub (one)
   vfull = i64.eq vroom m
   vfw = i64.extend_i32_u vfull
   ten = i64.const 10
@@ -1746,10 +1746,10 @@ block 0 (vinst: i64, vas64: i64) {{
   rw = i64.const 3
   z = i64.const 0
   enomem = i64.const -12
-  r1 = call.cap 5 0 (i64, i64, i64) -> (i64) vas (a1, n, rw)
-  r2 = call.cap 5 0 (i64, i64, i64) -> (i64) vas (a2, n, rw)
-  r3 = call.cap 5 1 (i64, i64) -> (i64) vas (a1, n)
-  r4 = call.cap 5 0 (i64, i64, i64) -> (i64) vas (a2, n, rw)
+  r1 = call.cap 3 0 (i64, i64, i64) -> (i64) vas (a1, n, rw)
+  r2 = call.cap 3 0 (i64, i64, i64) -> (i64) vas (a2, n, rw)
+  r3 = call.cap 3 1 (i64, i64) -> (i64) vas (a1, n)
+  r4 = call.cap 3 0 (i64, i64, i64) -> (i64) vas (a2, n, rw)
   b1 = i64.eq r1 z
   b2 = i64.eq r2 enomem
   b3 = i64.eq r3 z
@@ -1812,7 +1812,7 @@ block 0 () {{
   vbud = self.resolve bp bl
   f = i64.const -1
   c = i64.const {ceiling}
-  vsub = call.cap 14 0 (i64, i64, i64, i64) -> (i32) vbud {split_args}
+  vsub = call.cap 10 0 (i64, i64, i64, i64) -> (i32) vbud {split_args}
   rb = i64.const 17420
   i32.store rb vsub
   mp = i64.const 16448
@@ -1821,10 +1821,10 @@ block 0 () {{
   mf = i64.const 17416
   i32.store mf vmod
   rp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vinst (rp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (rp)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   vdim = i64.const {budget_dim}
-  vroom = call.cap 14 1 (i64) -> (i64) vsub (vdim)
+  vroom = call.cap 10 1 (i64) -> (i64) vsub (vdim)
   vfull = i64.eq vroom c
   vfw = i64.extend_i32_u vfull
   ten = i64.const 10
@@ -1840,8 +1840,8 @@ block 0 (vinst: i64, vas64: i64) {{
   n = i64.const 65536
   z = i64.const 0
   enomem = i64.const -12
-  r1 = call.cap 5 5 (i64) -> (i64) vas (n)
-  r2 = call.cap 5 5 (i64) -> (i64) vas (n)
+  r1 = call.cap 3 4 (i64) -> (i64) vas (n)
+  r2 = call.cap 3 4 (i64) -> (i64) vas (n)
   b1 = i64.ge_s r1 z
   b2 = i64.eq r2 enomem
   w1 = i64.extend_i32_u b1
@@ -1889,7 +1889,7 @@ fn a_childs_ceiling_caps_its_subtree_while_its_parent_has_room() {
 /// thread worker, func 2, that returns its argument.
 fn with_tail(tail: &str) -> String {
     let base = detached_record_program();
-    let old = "  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)
+    let old = "  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)
   vc = i32.wrap_i64 vj
   return vc
@@ -1913,7 +1913,7 @@ block 0 (vsp: i64, va: i64) {
 #[test]
 fn either_join_joins_either_kind_of_child() {
     let src = with_tail(
-        "  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)
+        "  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)
   vsp = i64.const 0
   vfive = i64.const 5
   vt = thread.spawn 2 vsp vfive
@@ -1943,7 +1943,7 @@ fn either_join_joins_either_kind_of_child() {
 #[test]
 fn a_thread_join_of_a_trapped_child_gets_its_trap_as_a_value() {
     let src = with_tail(
-        "  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)
+        "  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)
   vcs, vcv = thread.join vch
   vc = i32.wrap_i64 vcs
   return vc
@@ -1994,10 +1994,10 @@ fn a_child_spawn_into_a_table_full_of_threads_answers_emfile() {
     let src = fill_the_table(
         "",
         "  vrp3 = i64.const 17408
-  vrefused = call.cap 6 17 (i64) -> (i32) vh3 (vrp3)
+  vrefused = call.cap 6 0 (i64) -> (i32) vh3 (vrp3)
   vt0 = i32.const 1024
   vs0, vv0 = thread.join vt0
-  vch = call.cap 6 17 (i64) -> (i32) vh3 (vrp3)
+  vch = call.cap 6 0 (i64) -> (i32) vh3 (vrp3)
   vcs, vcv = call.cap 6 1 (i32) -> (i64, i64) vh3 (vch)
   vone3 = i32.const 1
   br 4(vrefused, vcv, vone3)
@@ -2041,7 +2041,7 @@ block 6 (vr6: i32, vc6: i64) {
 #[test]
 fn a_thread_spawn_into_a_full_table_traps() {
     let src = fill_the_table(
-        "  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)\n",
+        "  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)\n",
         "  vc = i32.const 0
   return vc
   }

@@ -155,28 +155,28 @@ block 0 () {{
   ; Compile valid unit.
   vup = i64.const {unit_off}
   vul = i64.const {unit_len}
-  vcode = call.cap 11 0 (i64, i64) -> (i64) vjit (vup, vul)
+  vcode = call.cap 9 0 (i64, i64) -> (i64) vjit (vup, vul)
 
   ; Invoke multi-arg / multi-result: (7, 6) -> (13, 43).
   v7 = i64.const 7
   v6 = i64.const 6
-  vsum, vprod = call.cap 11 1 (i64, i64, i64) -> (i64, i64) vjit (vcode, v7, v6)
+  vsum, vprod = call.cap 9 1 (i64, i64, i64) -> (i64, i64) vjit (vcode, v7, v6)
 
   ; Bad IR bytes -> -EINVAL (non-fatal).
   vbp = i64.const {bad_off}
   vbl = i64.const 8
-  vbad = call.cap 11 0 (i64, i64) -> (i64) vjit (vbp, vbl)
+  vbad = call.cap 9 0 (i64, i64) -> (i64) vjit (vbp, vbl)
 
   ; Wrong memory size -> -EINVAL (non-fatal).
   vwp = i64.const {wrong_off}
   vwl = i64.const {wrong_len}
-  vwm = call.cap 11 0 (i64, i64) -> (i64) vjit (vwp, vwl)
+  vwm = call.cap 9 0 (i64, i64) -> (i64) vjit (vwp, vwl)
 
   ; Release code handle: first -> 0, repeat -> -EINVAL, forged -> -EINVAL.
-  vr1 = call.cap 11 2 (i64) -> (i64) vjit (vcode)
-  vr2 = call.cap 11 2 (i64) -> (i64) vjit (vcode)
+  vr1 = call.cap 9 2 (i64) -> (i64) vjit (vcode)
+  vr2 = call.cap 9 2 (i64) -> (i64) vjit (vcode)
   vforg = i64.const 9999
-  vr3 = call.cap 11 2 (i64) -> (i64) vjit (vforg)
+  vr3 = call.cap 9 2 (i64) -> (i64) vjit (vforg)
 
   veinval = i64.const {einval}
   vzero = i64.const 0
@@ -260,11 +260,11 @@ block 0 () {{
   vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vnp, vnl)
   vup = i64.const {unit_off}
   vul = i64.const {unit_len}
-  vcode = call.cap 11 0 (i64, i64) -> (i64) vjit (vup, vul)
-  vrel = call.cap 11 2 (i64) -> (i64) vjit (vcode)
+  vcode = call.cap 9 0 (i64, i64) -> (i64) vjit (vup, vul)
+  vrel = call.cap 9 2 (i64) -> (i64) vjit (vcode)
   v1 = i64.const 1
   v2 = i64.const 2
-  va, vb = call.cap 11 1 (i64, i64, i64) -> (i64, i64) vjit (vcode, v1, v2)
+  va, vb = call.cap 9 1 (i64, i64, i64) -> (i64, i64) vjit (vcode, v1, v2)
   return va
 }}
 }}
@@ -285,9 +285,9 @@ block 0 () {{
   vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vnp, vnl)
   vup = i64.const {unit_off}
   vul = i64.const {unit_len}
-  vcode = call.cap 11 0 (i64, i64) -> (i64) vjit (vup, vul)
+  vcode = call.cap 9 0 (i64, i64) -> (i64) vjit (vup, vul)
   v1 = i64.const 1
-  va, vb = call.cap 11 1 (i64, i64) -> (i64, i64) vjit (vcode, v1)
+  va, vb = call.cap 9 1 (i64, i64) -> (i64, i64) vjit (vcode, v1)
   return va
 }}
 }}
@@ -308,10 +308,10 @@ block 0 () {{
   vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vnp, vnl)
   vup = i64.const {unit_off}
   vul = i64.const {unit_len}
-  vcode = call.cap 11 0 (i64, i64) -> (i64) vjit (vup, vul)
+  vcode = call.cap 9 0 (i64, i64) -> (i64) vjit (vup, vul)
   v1 = i64.const 1
   v2 = i64.const 2
-  va = call.cap 11 1 (i64, i64, i64) -> (i64) vjit (vcode, v1, v2)
+  va = call.cap 9 1 (i64, i64, i64) -> (i64) vjit (vcode, v1, v2)
   return va
 }}
 }}
@@ -330,7 +330,7 @@ block 0 () {{
   vnp = i64.const {name_off}
   vnl = i64.const 3
   vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vnp, vnl)
-  vr = call.cap 11 99 () -> (i64) vjit ()
+  vr = call.cap 9 99 () -> (i64) vjit ()
   return vr
 }}
 }}
@@ -338,7 +338,7 @@ block 0 () {{
             ),
         ),
         (
-            "direct_call_on_jit_code_cap",
+            "unknown_op_on_code_cap",
             format!(
                 r#"
 memory 17
@@ -350,9 +350,9 @@ block 0 () {{
   vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vnp, vnl)
   vup = i64.const {unit_off}
   vul = i64.const {unit_len}
-  vcode = call.cap 11 0 (i64, i64) -> (i64) vjit (vup, vul)
+  vcode = call.cap 9 0 (i64, i64) -> (i64) vjit (vup, vul)
   vch = i32.wrap_i64 vcode
-  vr = call.cap 12 0 () -> (i64) vch ()
+  vr = call.cap 8 99 () -> (i64) vch ()
   return vr
 }}
 }}
@@ -392,8 +392,8 @@ block 0 () {{
   vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vnp, vnl)
   vup = i64.const {unit_off}
   vul = i64.const {unit_len}
-  vc1 = call.cap 11 0 (i64, i64) -> (i64) vjit (vup, vul)
-  vc2 = call.cap 11 0 (i64, i64) -> (i64) vjit (vup, vul)
+  vc1 = call.cap 9 0 (i64, i64) -> (i64) vjit (vup, vul)
+  vc2 = call.cap 9 0 (i64, i64) -> (i64) vjit (vup, vul)
   return vc2
 }}
 }}
@@ -1111,7 +1111,7 @@ block 0 () {{
   ; Compile unit17 in parent to get a JitCode handle.
   pu17 = i64.const {u17_off}
   lu17 = i64.const {u17_len}
-  vcode64 = call.cap 11 0 (i64, i64) -> (i64) vjit (pu17, lu17)
+  vcode64 = call.cap 9 0 (i64, i64) -> (i64) vjit (pu17, lu17)
   vcode = i32.wrap_i64 vcode64
 
   ; Patch `modh` (SpawnRec::MODULE_AT) and `budget` (SpawnRec::BUDGET_AT) in both SpawnRecs,
@@ -1123,7 +1123,7 @@ block 0 () {{
   i32.store bgr vcode offset=8
 
   ; Spawn with JitCode grant -> refused (-EINVAL).
-  bad_sp = call.cap 6 17 (i64) -> (i64) vinst (brec)
+  bad_sp = call.cap 6 0 (i64) -> (i64) vinst (brec)
 
   grec = i64.const {good_rec_off}
   i32.store grec vmod offset={mod_at}
@@ -1132,7 +1132,7 @@ block 0 () {{
   i32.store ggr vjit offset=8
 
   ; Spawn with Jit grant -> child runs and returns 142.
-  ch = call.cap 6 17 (i64) -> (i64) vinst (grec)
+  ch = call.cap 6 0 (i64) -> (i64) vinst (grec)
   st, cres = call.cap 6 1 (i64) -> (i64, i64) vinst (ch)
 
   veinval = i64.const {einval}
@@ -1327,15 +1327,15 @@ block 0 () {{
 
   pu = i64.const {pure_off}
   pul = i64.const {pure_len}
-  c1 = call.cap 11 0 (i64, i64) -> (i64) vjit (pu, pul)
-  c2 = call.cap 11 0 (i64, i64) -> (i64) vjit (pu, pul)
-  rel = call.cap 11 2 (i64) -> (i64) vjit (c1)
-  slot = call.cap 11 3 (i64) -> (i64) vjit (c2)
+  c1 = call.cap 9 0 (i64, i64) -> (i64) vjit (pu, pul)
+  c2 = call.cap 9 0 (i64, i64) -> (i64) vjit (pu, pul)
+  rel = call.cap 9 2 (i64) -> (i64) vjit (c1)
+  slot = call.cap 9 3 (i64) -> (i64) vjit (c2)
 
   ; Untainted suspending unit must be rejected (-EINVAL) by the durable install fence.
   uu = i64.const {untainted_off}
   uul = i64.const {untainted_len}
-  fence = call.cap 11 0 (i64, i64) -> (i64) vjit (uu, uul)
+  fence = call.cap 9 0 (i64, i64) -> (i64) vjit (uu, uul)
 
   ; Freeze checkpoint!
   v10 = i64.const 10
@@ -1344,15 +1344,15 @@ block 0 () {{
   ; AFTER THAW:
   ; - Invoke `c2` (sparse handle survived!) with 7 -> 7*3 + 1 = 22.
   v7 = i64.const 7
-  vinv = call.cap 11 1 (i64, i64) -> (i64) vjit (c2, v7)
+  vinv = call.cap 9 1 (i64, i64) -> (i64) vjit (c2, v7)
   ; - Call installed `slot` (with ref.func slots!) via `call.dyn` with 9 -> 9*3 + 1 = 28.
   s32 = i32.wrap_i64 slot
   v9 = i64.const 9
   vdyn = call.dyn (i64) -> (i64) s32 (v9)
 
   ; - Quota was 3 units total; 2 used before freeze -> 1 compiles after thaw, 2nd returns -ENOMEM!
-  c3 = call.cap 11 0 (i64, i64) -> (i64) vjit (pu, pul)
-  c4 = call.cap 11 0 (i64, i64) -> (i64) vjit (pu, pul)
+  c3 = call.cap 9 0 (i64, i64) -> (i64) vjit (pu, pul)
+  c4 = call.cap 9 0 (i64, i64) -> (i64) vjit (pu, pul)
 
   veinval = i64.const {einval}
   venomem = i64.const {enomem}
@@ -1400,7 +1400,7 @@ block 0 () {{
   vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (jn, jl)
   pu = i64.const {pure_off}
   pul = i64.const {pure_len}
-  r = call.cap 11 0 (i64, i64) -> (i64) vjit (pu, pul)
+  r = call.cap 9 0 (i64, i64) -> (i64) vjit (pu, pul)
   return r
 }}
 }}

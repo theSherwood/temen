@@ -181,7 +181,7 @@ block 0 (v0: i64) {
   voff = i64.const ${WIN}
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   vprobe = i64.const ${WIN + 16}
   return vprobe
   }
@@ -274,7 +274,7 @@ block 0 () {
   i32.store vrec vb offset=12
   vw6 = i64.const 4294967295
   i64.store vrec vw6 offset=48
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   vsl = i64.const 35840
   i64.store vsl vj
@@ -500,7 +500,7 @@ block 0 () {
   voff = i64.const ${at}
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   return vr
   }
 }

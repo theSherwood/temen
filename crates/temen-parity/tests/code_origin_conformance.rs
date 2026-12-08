@@ -84,7 +84,7 @@ func (i32, i32, i32) -> (i64) {
 block 0 (vjit: i32, vcode: i32, vcap: i32) {
   vc = i64.extend_i32_u vcode
   vh = i64.extend_i32_u vcap
-  vr = call.cap 11 1 (i64, i64) -> (i64) vjit (vc, vh)
+  vr = call.cap 9 1 (i64, i64) -> (i64) vjit (vc, vh)
   return vr
   }
 }
@@ -96,7 +96,7 @@ const INSTALL_TRAMPOLINE: &str = r#"memory 16
 func (i32, i32, i32) -> (i64) {
 block 0 (vjit: i32, vcode: i32, vcap: i32) {
   vc = i64.extend_i32_u vcode
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vc)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vc)
   vs32 = i32.wrap_i64 vslot
   vh = i64.extend_i32_u vcap
   vr = call.dyn (i64) -> (i64) vs32 (vh)
@@ -337,11 +337,11 @@ fn the_instantiator_row_by_route() {
     for (op, argc, base_says) in [
         // A record naming no `Budget` (#2864).
         (
-            17u32,
+            0u32,
             1usize,
             Verdict::Answered(temen_ir::SpawnRefusal::Budget.errno()),
         ),
-        (14, 2, Verdict::Answered(-22)),
+        (5, 2, Verdict::Answered(-22)),
         (1, 1, Verdict::Trapped("ThreadFault".into())),
     ] {
         let args = real(op);

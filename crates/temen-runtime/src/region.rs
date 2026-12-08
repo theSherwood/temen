@@ -1,24 +1,21 @@
-//! Runtime §13 `SharedRegion`, intra-domain `Pipe`, and test `Blocking` capability states
-//! (`#3191` / `#3187`).
+//! Runtime §13 `SharedRegion` and intra-domain `Pipe` states (`#3191` / `#3187`).
 //!
 //! Pure `#![forbid(unsafe_code)]`, wasm32/wasm64-clean. Wraps `temen_mem::SharedMem` with
 //! `BudgetTree` + `HostMemCaps` RAII refund-on-drop accounting (Invariant 3).
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 
 use temen_kernel::{
-    BudgetId, BudgetTree, ContextId, DomainId, HostMemCaps, MemSpaceId, SharedBacking, WaitIndex,
-    WaitKey, WaitableId, WakeReason,
+    BudgetId, BudgetTree, HostMemCaps, MemSpaceId, SharedBacking, WaitIndex, WaitKey, WaitableId,
+    WakeReason,
 };
 use temen_mem::{RmwOp, SharedMem};
 
 /// Maximum guest-mintable `SharedRegion` length (256 MiB, matching `temen-interp` `#21056`).
 pub const MAX_MINTED_REGION: u64 = 256 << 20;
 
-/// Default bounded FIFO capacity for intra-domain `CAP_SELF` op 16 pipes (64 KiB).
+/// Default bounded FIFO capacity for intra-domain `self.pipe` pipes (64 KiB).
 pub const DEFAULT_PIPE_CAP: usize = 64 * 1024;
 
 struct BudgetRefund {
@@ -291,125 +288,7 @@ impl SharedBacking for RuntimeSharedRegion {
     }
 }
 
-// ---- `cap_id::BLOCKING` (test offload / parking capability) ------------------------------------
-
-/// Pending offloaded `Blocking.work` call for a `(DomainId, ContextId, handle)` key so rewound
-/// parks (Invariant 7) deliver the completed result without re-running the offloaded work.
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
-pub(crate) struct BlockingJob {
-    pub(crate) waitable: WaitableId,
-    pub(crate) result: Mutex<Option<i64>>,
-}
-
-/// Shared state for a `cap_id::BLOCKING` capability (`op 0: work(arg) -> i64`).
-///
-/// Explicitly non-durable: freezing a domain that holds a live `Blocking` handle is refused.
-pub struct BlockingState {
-    pub block_for: Duration,
-    #[cfg(not(target_family = "wasm"))]
-    pub rendezvous: Option<Arc<std::sync::Barrier>>,
-    active: AtomicUsize,
-    max_active: AtomicUsize,
-    punts: AtomicU64,
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    pub(crate) pending: Mutex<HashMap<(DomainId, ContextId, i32), Arc<BlockingJob>>>,
-}
-
-impl BlockingState {
-    /// Construct a `BlockingState` sleeping `block_for` per offloaded call.
-    pub fn new(block_for: Duration) -> Arc<BlockingState> {
-        Arc::new(BlockingState {
-            block_for,
-            #[cfg(not(target_family = "wasm"))]
-            rendezvous: None,
-            active: AtomicUsize::new(0),
-            max_active: AtomicUsize::new(0),
-            punts: AtomicU64::new(0),
-            pending: Mutex::new(HashMap::new()),
-        })
-    }
-
-    /// Construct a `BlockingState` synchronizing `n` concurrent callers on a barrier before
-    /// sleeping `block_for` (used by overlap/concurrency tests).
-    #[cfg(not(target_family = "wasm"))]
-    pub fn with_rendezvous(block_for: Duration, parties: usize) -> Arc<BlockingState> {
-        Self::with_barrier(block_for, Arc::new(std::sync::Barrier::new(parties.max(1))))
-    }
-
-    /// Construct a `BlockingState` synchronizing concurrent callers on an existing `barrier`.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn with_barrier(
-        block_for: Duration,
-        barrier: Arc<std::sync::Barrier>,
-    ) -> Arc<BlockingState> {
-        Arc::new(BlockingState {
-            block_for,
-            rendezvous: Some(barrier),
-            active: AtomicUsize::new(0),
-            max_active: AtomicUsize::new(0),
-            punts: AtomicU64::new(0),
-            pending: Mutex::new(HashMap::new()),
-        })
-    }
-
-    /// Peak concurrent active workers observed on this capability.
-    pub fn max_active(&self) -> usize {
-        self.max_active.load(Ordering::Acquire)
-    }
-
-    /// Total offloaded blocking calls punted onto background workers.
-    pub fn punts(&self) -> u64 {
-        self.punts.load(Ordering::Acquire)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn note_punt(&self) {
-        self.punts.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// True when this capability can execute inline without offloading to a worker thread.
-    pub fn is_inline(&self) -> bool {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.block_for.is_zero() && self.rendezvous.is_none()
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            true
-        }
-    }
-
-    /// Execute one unit of `Blocking.work(arg)` and return the Knuth LCG result.
-    pub fn run_work(&self, arg: i64) -> i64 {
-        let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut prev = self.max_active.load(Ordering::Acquire);
-        while cur > prev {
-            match self.max_active.compare_exchange_weak(
-                prev,
-                cur,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => prev = actual,
-            }
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            if let Some(ref bar) = self.rendezvous {
-                bar.wait();
-            }
-            if !self.block_for.is_zero() {
-                std::thread::sleep(self.block_for);
-            }
-        }
-        self.active.fetch_sub(1, Ordering::AcqRel);
-        arg.wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407)
-    }
-}
-
-// ---- Intra-domain `CAP_SELF` op 16 `pipe` FIFO -------------------------------------------------
+// ---- Intra-domain `self.pipe` FIFO -------------------------------------------------------------
 
 struct PipeInner {
     buf: VecDeque<u8>,

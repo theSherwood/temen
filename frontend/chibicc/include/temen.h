@@ -24,9 +24,7 @@
 #define VM_CAP_EXIT 2
 #define VM_CAP_MEMORY 3
 #define VM_CAP_ADDRSPACE 4
-#define VM_CAP_IORING 5
-#define VM_CAP_BLOCKING 6
-#define VM_CAP_JIT 7
+#define VM_CAP_JIT 5
 int __vm_cap(int i);
 // `__vm_resolve(name, len)` returns the handle registered under `name` in this domain's §7 name
 // directory (`self.resolve`) — the by-name twin of `__vm_cap`, for capabilities outside the fixed
@@ -34,7 +32,7 @@ int __vm_cap(int i);
 // re-grant …
 long __vm_resolve(const char *name, long len);
 //
-// **Spawning a §5 detached child** (`Instantiator` op 17): lay a `struct vm_spawn_rec` in your own
+// **Spawning a §5 detached child** (`Instantiator` op 0): lay a `struct vm_spawn_rec` in your own
 // memory and pass its address to `__vm_instantiate_rec`, which returns the child handle (join it with
 // `__vm_instantiate_join`) or -errno, a code for each refusal (#2864, `temen_ir::SpawnRefusal`):
 // -EINVAL a window the module does not declare, a payload past the args region, or a `region` the
@@ -42,20 +40,21 @@ long __vm_resolve(const char *name, long len);
 // without freeze authority; -EBADF a `budget` that is not a Budget; -EAGAIN lanes the spawner cannot
 // grant; -ENOMEM no room for the window; -ENOENT an import of the child's that no grant binds.
 // A refused spawn charges nothing. Start from `VM_SPAWN_REC_INIT`, every field at its "none" value,
-// and set what you use. `module`, a `Module` the host granted you — another program, built to run as
-// a child — runs from its function 0 in a fresh window of `1 << size_log2` bytes (0: its declared
-// memory) minted from `budget`, which also bounds the child's fuel. `region`, a SharedRegion of
-// yours, is aliased whole into the child's window at `child_off` before it starts: the bulk data plane
-// with a child whose memory you cannot address. `grants_ptr`/`grants_n` is the grant-record list
-// below, `args_ptr`/`args_len` a spawn-time payload. The powerbox names `"instantiator"` and
-// `"budget"` for a program that spawns detached: `int inst = (int)__vm_resolve("instantiator", 12);`
-// etc. The playground grants a card's `//// child: NAME.c` program, compiled and linked to run as a
-// child, as `"NAME"`. A program that exports a `_child` entry is also granted `"child"`, its child
-// image: this program with a bootstrap at function 0 that runs `_child` (#2219).
+// and set what you use. `module`, a `Code` handle the host granted you — another program, built to
+// run as a child — runs from its function 0 in a fresh window of `1 << size_log2` bytes (0: its
+// declared memory) minted from `budget`, which also bounds the child's fuel. `region`, a
+// SharedRegion of yours, is aliased whole into the child's window at `child_off` before it starts:
+// the bulk data plane with a child whose memory you cannot address. `grants_ptr`/`grants_n` is the
+// grant-record list below, `args_ptr`/`args_len` a spawn-time payload. The powerbox names
+// `"instantiator"` and `"budget"` for a program that spawns detached:
+// `int inst = (int)__vm_resolve("instantiator", 12);` etc. The playground grants a card's
+// `//// child: NAME.c` program, compiled and linked to run as a child, as `"NAME"`. A program that
+// exports a `_child` entry is also granted `"child"`, its child image: this program with a
+// bootstrap at function 0 that runs `_child` (#2219).
 struct vm_spawn_rec {     // `temen_ir::SpawnRec`: little-endian, pointers into your window
   unsigned int size_log2; // @0: the child's window, `1 << size_log2` bytes; 0: its declared memory
   unsigned int pager;     // @4: an impl export that pages the child's window, or -1 (none)
-  int module;             // @8: the `Module` the child runs
+  int module;             // @8: the `Code` handle the child runs
   int budget;             // @12: the `Budget` its window and fuel are paid from
   long grants_ptr;        // @16: the grant records, and how many (0: none)
   long grants_n;          // @24
@@ -81,9 +80,8 @@ long __vm_instantiate_join(int inst, long child, long *status);
 // (`vm_jit_*`), and only an empty grant may use one (#2219).
 #define VM_EMPTY (-0x40000000) /* 0xC000_0000, temen_interp::GRANT_EMPTY */
 // `__vm_budget_read(budget, field)` — what remains of a `Budget` field: 0 fuel, 1 memory (bytes of
-// detached window you may still mint), 2 spawns, 5 the host's memory mappings you may still cause
-// (a run of pages of one protection in a window, a thread, a region). The powerbox's `"budget"` holds
-// one window's worth.
+// detached window / region you may still mint), 2 tasks (live vCPUs), 3 lanes (D66 parallelism).
+// The powerbox's `"budget"` holds one window's worth.
 long __vm_budget_read(int budget, long field);
 // `__vm_budget_close(budget)` — give a `Budget` handle up (0; the handle answers -EBADF after). The
 // node stays, so a child you spawned from it is still capped by it: close a node you split for a

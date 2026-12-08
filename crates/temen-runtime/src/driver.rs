@@ -2220,7 +2220,7 @@ impl DomainWorld {
                         slots.push((slot_u32, gen, PowerboxSlotKind::Clock));
                     }
                 }
-                CapKind::Module(eng) => {
+                CapKind::Code(crate::powerbox::CodeCap::Module { engine: eng, .. }) => {
                     if let Some(m) = eng.source_module() {
                         slots.push((
                             slot_u32,
@@ -2270,10 +2270,10 @@ impl DomainWorld {
                         },
                     ));
                 }
-                CapKind::JitCode {
+                CapKind::Code(crate::powerbox::CodeCap::JitUnit {
                     table_idx,
                     unit_idx,
-                } => {
+                }) => {
                     jit_codes.push((slot_u32, gen, *table_idx, *unit_idx));
                     slots.push((
                         slot_u32,
@@ -5261,11 +5261,11 @@ fn bind_staged_jit_grants(
         .caps
         .live()
         .filter_map(|(slot, entry)| match &entry.kind {
-            CapKind::StagedJitCode {
+            CapKind::Code(crate::powerbox::CodeCap::StagedJit {
                 jit_name,
                 blob,
                 symtab,
-            } => Some(StagedCode {
+            }) => Some(StagedCode {
                 slot,
                 jit_name: jit_name.clone(),
                 blob: blob.clone(),
@@ -5344,10 +5344,10 @@ fn bind_staged_jit_grants(
             ));
             let unit_idx = jit.commit_unit(table_idx, unit);
             if let Some(entry) = powerbox.caps.get_mut(slot) {
-                entry.kind = CapKind::JitCode {
+                entry.kind = CapKind::Code(crate::powerbox::CodeCap::JitUnit {
                     table_idx: table_idx as u32,
                     unit_idx,
-                };
+                });
             }
         }
     }
@@ -6573,7 +6573,7 @@ fn step_carrier_once(
                 // serving carrier.
                 let mut serve_empty_park: Option<CapResult> = None;
                 if type_id == temen_ir::CAP_SELF_TYPE_ID
-                    && (op == 9 || op == 10)
+                    && op == temen_ir::self_op::SVC_WAIT
                     && !world.caps.handles_external_powerbox()
                 {
                     if let Some((req_args, req_results)) = temen_ir::served_contract(type_id, op) {
@@ -6589,12 +6589,8 @@ fn step_carrier_once(
                         task.exec.deliver_results(&[temen_ir::errno::EINVAL]);
                         continue;
                     }
-                    let wait = op == 10;
-                    let timeout_ns = if wait && nargs >= 1 {
-                        Some(args[0])
-                    } else {
-                        None
-                    };
+                    let timeout_ns = if nargs >= 1 { Some(args[0]) } else { None };
+                    let wait = timeout_ns != Some(0);
                     if wait && task.serve_wait_deadline.is_none() {
                         if let Some(ns) = timeout_ns {
                             if ns > 0 {
@@ -9919,7 +9915,7 @@ pub(crate) fn run_thawed_entry(
                     return Err(RuntimeSnapshotError::Malformed("post out of region bounds"));
                 }
                 (
-                    temen_ir::cap_id::SHARED_REGION,
+                    temen_ir::cap_id::POST,
                     crate::powerbox::CapKind::RegionPost {
                         region: Arc::clone(reg),
                         off: *off,
@@ -9978,11 +9974,11 @@ pub(crate) fn run_thawed_entry(
                     ));
                 }
                 (
-                    temen_ir::cap_id::JIT_CODE,
-                    crate::powerbox::CapKind::JitCode {
+                    temen_ir::cap_id::CODE,
+                    crate::powerbox::CapKind::Code(crate::powerbox::CodeCap::JitUnit {
                         table_idx: *table_idx,
                         unit_idx: *unit_idx,
-                    },
+                    }),
                 )
             }
         };
@@ -10004,6 +10000,9 @@ pub(crate) fn run_thawed_entry(
             type_id,
             label: dh.name.clone(),
             kind,
+            // Handles restored from untrusted snapshot bytes are never implicitly trusted;
+            // only handles explicitly re-granted by the restoring host carry host trust.
+            trust: temen_kernel::trust::TrustLabel::Untrusted,
         };
         let slot = temen_ir::handles::slot_of(dh.handle);
         let gen = temen_ir::handles::generation_of(dh.handle).max(1);
@@ -10099,11 +10098,23 @@ pub(crate) fn run_thawed_entry(
     }
 
     // 4. Construct thawed root `DomainWorld` with `STATE_NORMAL` freeze word, `STATE_REWINDING`
-    //    on slot 0, and restored `Attestation`.
+    //    on slot 0, and host-recomputed `Attestation` (never trusting `art.attestation` — `#3263`,
+    //    Invariant #3).
     let domain_id = runtime.alloc_domain_id();
     let domain = Domain::new(domain_id, BudgetId::ROOT, cfg.hooks);
     domain.configure_shadow(Some(shadow));
-    domain.set_attestation(temen_kernel::Attestation::from_packed(art.attestation));
+    let thaw_attestation = cfg
+        .attestation
+        .unwrap_or_else(|| temen_kernel::Attestation {
+            tier: match &engine {
+                Engine::Bytecode(_) => 1,
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                Engine::Cranelift(_) => 2,
+            },
+            window_exposed: false,
+            freeze_exposed: powerbox.holds_freeze_authority(),
+        });
+    domain.set_attestation(thaw_attestation);
     runtime.register_domain(&domain);
     let ctl = DomainControl::new(Arc::clone(&domain), Arc::clone(&runtime.waits));
     let image = DomainImage {
@@ -10888,10 +10899,10 @@ impl DomainSession {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for (_slot, entry) in pb.caps.live() {
-                if let CapKind::JitCode {
+                if let CapKind::Code(crate::powerbox::CodeCap::JitUnit {
                     table_idx,
                     unit_idx,
-                } = entry.kind
+                }) = entry.kind
                 {
                     live_handles.insert((table_idx as usize, unit_idx));
                 }
@@ -11551,10 +11562,10 @@ impl CoopPump {
                 _ => return None,
             };
             match pb.caps.get(slot).map(|e| &e.kind) {
-                Some(CapKind::JitCode {
+                Some(CapKind::Code(crate::powerbox::CodeCap::JitUnit {
                     table_idx,
                     unit_idx,
-                }) => (*table_idx, *unit_idx),
+                })) => (*table_idx, *unit_idx),
                 _ => return None,
             }
         };
@@ -12548,7 +12559,7 @@ mod tests {
                    voff = i64.const {at}\n\
                    vlen = i64.const 16384\n\
                    vprot = i32.const 3\n\
-                   vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)\n\
+                   vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)\n\
                    return vr\n\
                  }}\n\
                  }}\n"
@@ -12613,7 +12624,7 @@ block 0 (vinst: i32) {
 }
 block 1 (vin: i32, vi1: i64, vacc1: i64) {
   vrec1 = i64.const 34816
-  vh = call.cap 6 17 (i64) -> (i32) vin (vrec1)
+  vh = call.cap 6 0 (i64) -> (i32) vin (vrec1)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vin (vh)
   vacc2 = i64.add vacc1 vj
   vone = i64.const 1

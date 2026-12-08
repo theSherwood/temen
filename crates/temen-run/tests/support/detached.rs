@@ -147,14 +147,14 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   vba = i64.const {budget_at}
   i32.store vba v2
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vz32 = i32.const 0
   vneg = i32.lt_s vh vz32
   br_if vneg 1(v2) 2()
 }}
 block 1 (vb: i32) {{
   vf = i64.const 1
-  vr = call.cap 14 1 (i64) -> (i64) vb (vf)
+  vr = call.cap 10 1 (i64) -> (i64) vb (vf)
   return vr
 }}
 block 2 () {{
@@ -222,7 +222,7 @@ block 1 (vi: i64, vd1: i64) {{
   i32.store vba vb
   vrp = i64.const 17408
   vinst = i32.wrap_i64 vi
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   {join}
 }}
 block 2 () {{

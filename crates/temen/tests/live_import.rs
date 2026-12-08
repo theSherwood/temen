@@ -59,7 +59,7 @@ block 0 () {{
   i32.store vma vchild
   vgh = i32.const {tag}
 {g0}{g1}  vrp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)
   vn0 = i64.const 0
   vz = i32.const 0
   vneg = i32.lt_s vch vz

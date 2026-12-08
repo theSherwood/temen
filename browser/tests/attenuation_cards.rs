@@ -92,7 +92,7 @@ fn c_card_grants_stdout_to_one_child_only() {
     let (ir, m) = compile(parent);
     // The helper's spawn/join are static `call.cap`s on the Instantiator (interface 6).
     assert!(
-        ir.contains("call.cap 6 17") && ir.contains("call.cap 6 1 "),
+        ir.contains("call.cap 6 0") && ir.contains("call.cap 6 1 "),
         "{ir:.300}"
     );
     assert_eq!(children.len(), 1, "the card's worker.c");

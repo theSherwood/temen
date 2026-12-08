@@ -293,7 +293,7 @@ block 0 () {
   i64.store a6 vnone
   a7 = i64.const 17592
   i64.store a7 vz
-  vh = call.cap 6 17 (i64) -> (i32) vi (a0)
+  vh = call.cap 6 0 (i64) -> (i32) vi (a0)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vi (vh)
   return vj
   }
@@ -527,7 +527,7 @@ block 0 () {
   vl3 = i64.const 5
   vchild = self.resolve vp3 vl3
   vlen = i64.const 65536
-  vrh64 = call.cap 5 5 (i64) -> (i64) vas (vlen)
+  vrh64 = call.cap 3 4 (i64) -> (i64) vas (vlen)
   vrh = i32.wrap_i64 vrh64
   vwo = i64.const 65536
   vro = i64.const 0
@@ -545,7 +545,7 @@ block 0 () {
   i32.store vrec vbud offset=12 ; @12 the Budget its window spends
   i32.store vrec vrh offset=48 ; @48 the region, pre-mapped ...
   i64.store vrec vwo offset=56 ; @56 ... at 65536 of the child's window
-  vc = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vc = call.cap 6 0 (i64) -> (i32) vinst (vrec)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vc)
   vk = i64.const 1000
   vm = i64.mul vj vk

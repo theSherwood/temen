@@ -281,7 +281,7 @@ const INSTALLS_SPINNERS: &str = r#"memory 16
 func (i32, i32) -> (i64) {
 block 0 (vjit: i32, vcode: i32) {
   vc = i64.extend_i32_u vcode
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vc)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vc)
   vs32 = i32.wrap_i64 vslot
   vz = i64.const 0
   vr = call.dyn (i64) -> (i64) vs32 (vz)

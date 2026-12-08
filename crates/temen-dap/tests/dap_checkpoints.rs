@@ -611,7 +611,7 @@ block 2 (va2: i32, vn2: i64, vi2: i64) {
 }
 block 3 (va3: i32, vn3: i64) {
   vlen3 = i64.const 65536
-  vrh3 = call.cap 5 5 (i64) -> (i64) va3 (vlen3)
+  vrh3 = call.cap 3 4 (i64) -> (i64) va3 (vlen3)
   vh3 = i64.const 16392
   i64.store vh3 vrh3
   vr3 = i32.wrap_i64 vrh3
@@ -637,7 +637,7 @@ block 5 (va5: i32, vi5: i64) {
 }
 block 6 (va6: i32) {
   vlen6 = i64.const 65536
-  vrh6 = call.cap 5 5 (i64) -> (i64) va6 (vlen6)
+  vrh6 = call.cap 3 4 (i64) -> (i64) va6 (vlen6)
   vh6 = i64.const 16400
   i64.store vh6 vrh6
   vaddr6 = i64.const 131080

@@ -1106,13 +1106,45 @@ pub(crate) mod x86 {
                         })
                     }),
             });
-            // A slot-to-slot tie survives only if both paths carry the identical tie.
-            let slot_copies = self
-                .slot_copies
-                .iter()
-                .copied()
-                .filter(|t| other.slot_copies.contains(t))
-                .collect();
+            // Exact meet of affine slot-to-slot equivalence classes: two slots `u, v` have the
+            // same constant offset `slot[u] - slot[v]` on both paths iff they share roots in both
+            // `self` and `other` with matching displacement difference (`d_self(u) - d_other(u)`).
+            // Preserves common ties even when the two paths canonicalized them under different
+            // root slots (e.g. `(-280, -360, 16)` vs `(-360, -392, -136), (-280, -392, -120)`).
+            let mut slot_copies: Vec<(i16, i16, i32)> = Vec::new();
+            if !self.slot_copies.is_empty() && !other.slot_copies.is_empty() {
+                let mut touched: Vec<i16> = self
+                    .slot_copies
+                    .iter()
+                    .flat_map(|&(d, s, _)| [d, s])
+                    .collect();
+                touched.sort_unstable();
+                touched.dedup();
+                let mut keyed: Vec<((i16, i16, i64), i16, i32)> = touched
+                    .into_iter()
+                    .map(|o| {
+                        let (rs, ds) = self.slot_root(o);
+                        let (ro, do_) = other.slot_root(o);
+                        ((rs, ro, i64::from(ds) - i64::from(do_)), o, ds)
+                    })
+                    .collect();
+                keyed.sort_unstable();
+                let mut i = 0;
+                while i < keyed.len() {
+                    let key = keyed[i].0;
+                    let (_, root_o, root_d) = keyed[i];
+                    let mut j = i + 1;
+                    while j < keyed.len() && keyed[j].0 == key {
+                        let (_, o, d) = keyed[j];
+                        if let Some(disp) = d.checked_sub(root_d) {
+                            slot_copies.push((o, root_o, disp));
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                }
+                slot_copies.sort_unstable_by_key(|&(dst, _, _)| dst);
+            }
             let mut slot_lin: Vec<(i16, CopyOf)> = self
                 .slot_lin
                 .iter()
@@ -1189,6 +1221,15 @@ pub(crate) mod x86 {
                 Some(&(_, src, disp)) if src < o => (src, disp),
                 _ => (o, 0),
             }
+        }
+        /// If `self` proves `slot[dst] == slot[src] + disp`, return `Some(disp)`.
+        fn slot_slot_disp(&self, dst: i16, src: i16) -> Option<i32> {
+            if dst == src {
+                return Some(0);
+            }
+            let (r1, d1) = self.slot_root(dst);
+            let (r2, d2) = self.slot_root(src);
+            (r1 == r2).then(|| d1.checked_sub(d2)).flatten()
         }
         /// If `self` proves `reg[r] == slot[target] + disp`, return `Some(disp)`.
         fn reg_slot_disp(&self, r: usize, target: i16) -> Option<i32> {
@@ -1487,7 +1528,7 @@ pub(crate) mod x86 {
             && inn
                 .slot_copies
                 .iter()
-                .all(|t| out.slot_copies.contains(t))
+                .all(|&(dst, src, disp)| out.slot_slot_disp(dst, src) == Some(disp))
             && inn
                 .slot_lin
                 .iter()
@@ -9932,6 +9973,42 @@ pub(crate) mod x86 {
                 has(&f, "unconfined index"),
                 "unrelated slot pair was erroneously accepted: {f:?}"
             );
+        }
+
+        /// Exact `State::meet` and `implies` on `slot_copies` across different root slots:
+        /// path A has `slot[-280] == slot[-360] + 16`, path B roots both at `-392`
+        /// (`slot[-360] == slot[-392] - 136`, `slot[-280] == slot[-392] - 120`), and path C ties
+        /// `rdx == slot[-280]` alone. The three-way meet keeps `rdx == slot[-280]`, and `implies`
+        /// holds for every path in both orders; a path with a mismatched displacement drops the tie.
+        #[test]
+        fn slot_copies_meet_preserves_common_affine_ties_across_different_roots() {
+            let mut a = State::entry(Frame::UNKNOWN);
+            a.copies[2] = Some(CopyOf::Slot(-360, 16));
+            a.slot_copies = vec![(-280, -360, 16), (8, -320, 0)];
+
+            let mut b = State::entry(Frame::UNKNOWN);
+            b.copies[2] = Some(CopyOf::Slot(-392, -120));
+            b.slot_copies = vec![(-360, -392, -136), (-280, -392, -120), (8, -320, 0)];
+
+            let mut c = State::entry(Frame::UNKNOWN);
+            c.copies[2] = Some(CopyOf::Slot(-280, 0));
+
+            let ab = a.meet(&b);
+            let ba = b.meet(&a);
+            assert_eq!(ab.slot_copies, vec![(-280, -360, 16), (8, -320, 0)]);
+            assert_eq!(ba.slot_copies, ab.slot_copies);
+            assert!(implies(&a, &ab) && implies(&b, &ab));
+
+            let abc = ab.meet(&c);
+            assert_eq!(abc.copies[2], Some(CopyOf::Slot(-280, 0)));
+            assert!(implies(&a, &abc) && implies(&b, &abc) && implies(&c, &abc));
+
+            // Negative: mismatched offset on B (`-112` vs `-120`) must drop `(-280, -360, 16)`.
+            let mut bad = b;
+            bad.slot_copies[1] = (-280, -392, -112);
+            let a_bad = a.meet(&bad);
+            assert_eq!(a_bad.slot_copies, vec![(8, -320, 0)]);
+            assert!(!implies(&bad, &ab));
         }
 
         /// Cross-block scaled linear tie (`CopyOf::Lin`) + `implies_lin` across a loop:

@@ -150,11 +150,11 @@ block 0 (v0: i32, vb: i32, vmod: i32) {{
   vrm = i64.const 20488
   i32.store vrm vmod
   vrp = i64.const 20480
-  vch = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   br 1(v0, vch)
 }}
 block 1 (v0a: i32, vcha: i32) {{
-  vp = call.cap 6 9 (i32) -> (i32) v0a (vcha)
+  vp = call.cap 6 2 (i32) -> (i32) v0a (vcha)
   vz32 = i32.const 0
   vne = i32.ne vp vz32
   br_if vne 3(v0a, vcha, vp) 2(v0a, vcha)
@@ -198,7 +198,7 @@ fn poll_terminal_status_converges_returning_child() {
 #[test]
 fn poll_terminal_status_converges_trapping_child() {
     let src = poll_loop(
-        "vd = call.cap 6 10 (i32) -> (i32) v0c (vchc)",
+        "vd = call.cap 6 3 (i32) -> (i32) v0c (vchc)",
         "  va = i64.const 1\n  vb = i64.const 0\n  vd = i64.div_s va vb\n  return vd",
     );
     pin_all(&src, Ok(vec![2]), "trapped");
@@ -214,9 +214,9 @@ block 0 (v0: i32, vb: i32, vmod: i32) {
   vrm = i64.const 20488
   i32.store vrm vmod
   vrp = i64.const 20480
-  vch = call.cap 6 17 (i64) -> (i32) v0 (vrp)
-  vp = call.cap 6 9 (i32) -> (i32) v0 (vch)
-  vd = call.cap 6 10 (i32) -> (i32) v0 (vch)
+  vch = call.cap 6 0 (i64) -> (i32) v0 (vrp)
+  vp = call.cap 6 2 (i32) -> (i32) v0 (vch)
+  vd = call.cap 6 3 (i32) -> (i32) v0 (vch)
   vp64 = i64.extend_i32_u vp
   return vp64
   }
@@ -262,14 +262,14 @@ block 0 (v0: i32, vb: i32, vmod: i32) {
   vrm = i64.const 20488
   i32.store vrm vmod
   vrp = i64.const 20480
-  vch = call.cap 6 17 (i64) -> (i32) v0 (vrp)
-  vk = call.cap 6 12 (i32) -> (i32) v0 (vch)
+  vch = call.cap 6 0 (i64) -> (i32) v0 (vrp)
+  vk = call.cap 6 4 (i32) -> (i32) v0 (vch)
   vone = i32.const 1
   i32.store8 vgo vone
   br 1(v0, vch)
 }
 block 1 (v0a: i32, vcha: i32) {
-  vp = call.cap 6 9 (i32) -> (i32) v0a (vcha)
+  vp = call.cap 6 2 (i32) -> (i32) v0a (vcha)
   vz32 = i32.const 0
   vne = i32.ne vp vz32
   br_if vne 3(v0a, vcha, vp) 2(v0a, vcha)
@@ -282,7 +282,7 @@ block 2 (v0b: i32, vchb: i32) {
   br 1(v0b, vchb)
 }
 block 3 (v0c: i32, vchc: i32, vpf: i32) {
-  vd = call.cap 6 10 (i32) -> (i32) v0c (vchc)
+  vd = call.cap 6 3 (i32) -> (i32) v0c (vchc)
   vpf64 = i64.extend_i32_u vpf
   return vpf64
   }
@@ -320,9 +320,9 @@ block 0 (v0: i32, vb: i32, vmod: i32) {
   vrm = i64.const 20488
   i32.store vrm vmod
   vrp = i64.const 20480
-  vch = call.cap 6 17 (i64) -> (i32) v0 (vrp)
-  vk = call.cap 6 12 (i32) -> (i32) v0 (vch)
-  vd = call.cap 6 10 (i32) -> (i32) v0 (vch)
+  vch = call.cap 6 0 (i64) -> (i32) v0 (vrp)
+  vk = call.cap 6 4 (i32) -> (i32) v0 (vch)
+  vd = call.cap 6 3 (i32) -> (i32) v0 (vch)
   vten = i32.const 10
   vkm = i32.mul vk vten
   vsum = i32.add vkm vd
@@ -355,12 +355,12 @@ block 0 (v0: i32, vb: i32, vmod: i32) {
   vrm = i64.const 20488
   i32.store vrm vmod
   vrp = i64.const 20480
-  vch = call.cap 6 17 (i64) -> (i32) v0 (vrp)
-  vfirst = call.cap 6 9 (i32) -> (i32) v0 (vch)
+  vch = call.cap 6 0 (i64) -> (i32) v0 (vrp)
+  vfirst = call.cap 6 2 (i32) -> (i32) v0 (vch)
   br 1(v0, vch, vfirst)
 }
 block 1 (bv0: i32, bvch: i32, bfirst: i32) {
-  vp = call.cap 6 9 (i32) -> (i32) bv0 (bvch)
+  vp = call.cap 6 2 (i32) -> (i32) bv0 (bvch)
   vzero = i32.const 0
   vrun = i32.eq vp vzero
   br_if vrun 1(bv0, bvch, bfirst) 2(bfirst, vp)
@@ -423,9 +423,9 @@ block 0 (vinst: i32, vb: i32, vmod: i32) {{
   vrm = i64.const 20488
   i32.store vrm vmod
   vrp = i64.const 20480
-  vh0 = call.cap 6 17 (i64) -> (i32) vinst (vrp)
-  vh1 = call.cap 6 17 (i64) -> (i32) vinst (vrp)
-  vh2 = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vh0 = call.cap 6 0 (i64) -> (i32) vinst (vrp)
+  vh1 = call.cap 6 0 (i64) -> (i32) vinst (vrp)
+  vh2 = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vop = i64.const 24000
   vol = i64.const 3
   vout = self.resolve vop vol
@@ -458,7 +458,7 @@ fn a_spent_or_forged_handle_gets_the_oracles_answer_on_the_jit() {
         ),
         (
             "detached",
-            "  vd0 = call.cap 6 10 (i32) -> (i32) vinst (vh0)\n".to_string() + &child0,
+            "  vd0 = call.cap 6 3 (i32) -> (i32) vinst (vh0)\n".to_string() + &child0,
         ),
         ("negative", "  vbad = i32.const -1\n".to_string()),
         ("past the table", past),
@@ -468,17 +468,17 @@ fn a_spent_or_forged_handle_gets_the_oracles_answer_on_the_jit() {
     let einval = Ok(vec![temen_ir::errno::EINVAL]);
     let ops = [
         ("join", "  vr, vv = call.cap 6 1 (i32) -> (i64, i64) vinst (vbad)\n", true),
-        ("poll", "  vo = call.cap 6 9 (i32) -> (i32) vinst (vbad)\n  vr = i64.extend_i32_s vo\n", true),
-        ("detach", "  vo = call.cap 6 10 (i32) -> (i32) vinst (vbad)\n  vr = i64.extend_i32_s vo\n", true),
-        ("kill", "  vo = call.cap 6 12 (i32) -> (i32) vinst (vbad)\n  vr = i64.extend_i32_s vo\n", true),
+        ("poll", "  vo = call.cap 6 2 (i32) -> (i32) vinst (vbad)\n  vr = i64.extend_i32_s vo\n", true),
+        ("detach", "  vo = call.cap 6 3 (i32) -> (i32) vinst (vbad)\n  vr = i64.extend_i32_s vo\n", true),
+        ("kill", "  vo = call.cap 6 4 (i32) -> (i32) vinst (vbad)\n  vr = i64.extend_i32_s vo\n", true),
         (
             "child_offer",
-            "  vx = i64.const 0\n  vo = call.cap 6 14 (i32, i64) -> (i32) vinst (vbad, vx)\n  vr = i64.extend_i32_s vo\n",
+            "  vx = i64.const 0\n  vo = call.cap 6 5 (i32, i64) -> (i32) vinst (vbad, vx)\n  vr = i64.extend_i32_s vo\n",
             false,
         ),
         (
             "grant",
-            "  vgh = i64.extend_i32_s vout\n  vo = call.cap 6 19 (i32, i64) -> (i32) vinst (vbad, vgh)\n  vr = i64.extend_i32_s vo\n",
+            "  vgh = i64.extend_i32_s vout\n  vo = call.cap 6 6 (i32, i64) -> (i32) vinst (vbad, vgh)\n  vr = i64.extend_i32_s vo\n",
             false,
         ),
     ];
@@ -522,7 +522,7 @@ fn a_handle_names_its_slot_at_a_generation_on_the_jit() {
         Ok(vec![7]),
         "slot 1, generation 1 joins child 1",
     );
-    let detach_then_spawn = "  vd = call.cap 6 10 (i32) -> (i32) vinst (vh1)\n  vh3 = call.cap 6 17 (i64) -> (i32) vinst (vrp)\n";
+    let detach_then_spawn = "  vd = call.cap 6 3 (i32) -> (i32) vinst (vh1)\n  vh3 = call.cap 6 0 (i64) -> (i32) vinst (vrp)\n";
     pin_all(
         &three_children(&format!("{detach_then_spawn}  vr = i64.extend_i32_s vh3\n")),
         Ok(vec![i64::from(handles::pack(1, 2))]),

@@ -835,12 +835,12 @@ fn a_callee_that_needs_its_task_is_not_a_widened_cross_tier_leaf() {
         ),
         (
             "svc.wait",
-            "vw = call.cap 4294967295 10 () -> (i64) vh ()",
+            "vw = call.cap 4294967295 9 () -> (i64) vh ()",
             false,
         ),
         (
-            "svc.poll",
-            "vw = call.cap 4294967295 9 () -> (i64) vh ()",
+            "svc.wait(0)",
+            "vw = call.cap 4294967295 9 (i64) -> (i64) vh (v0)",
             false,
         ),
         (

@@ -4,7 +4,7 @@
 //! The dynamic loop: a guest builds an IR blob **at runtime**, `Jit.compile`s it, and a later
 //! `Jit.invoke` runs that guest's own unit on emitted wasm. This test proves that loop end-to-end
 //! **without a browser**: a guest on the pump ([`CoopRun`], the browser's cooperative driver) issues
-//! `call.cap 11 0` (compile) then `call.cap 11 1` (invoke); compile runs the real
+//! `call.cap 9 0` (compile) then `call.cap 9 1` (invoke); compile runs the real
 //! [`Host::jit_compile`] gate (decode → verify → memory-match precondition) and the host-injected wasm
 //! emitter ([`Host::set_jit_wasm_emitter`]) stashes the unit's wasm; the pump surfaces the invoke
 //! ([`CoopEvent::JitInvoke`]), which this host serves by running that emitted `f0(win, env, args…)`
@@ -103,9 +103,9 @@ func (i32) -> ({ret}) {{
 block 0 (vjit: i32) {{
   vptr = i64.const {off}
   vlen = i64.const {len}
-  vcode = call.cap 11 0 (i64, i64) -> (i64) vjit (vptr, vlen)
+  vcode = call.cap 9 0 (i64, i64) -> (i64) vjit (vptr, vlen)
 {arg_setup}
-  vr = call.cap 11 1 ({sig}) -> ({ret}) vjit (vcode, {arg_ops})
+  vr = call.cap 9 1 ({sig}) -> ({ret}) vjit (vcode, {arg_ops})
   return vr
   }}
 }}

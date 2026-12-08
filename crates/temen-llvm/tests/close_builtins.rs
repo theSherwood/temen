@@ -1,7 +1,7 @@
 //! The close builtins: each lowers to its interface's `close` op on the handle in its one argument,
-//! as chibicc's builtin of that name does. `__vm_region_close(region)` is `call.cap SHARED_REGION 5`
-//! (#2358), beside the region's `map`/`unmap`/`page_size` (ops 0, 1 and 3); `__vm_budget_close(budget)`
-//! is `call.cap BUDGET 3` (#2384), beside `split`/`read` (ops 0 and 1).
+//! as chibicc's builtin of that name does. `__vm_region_close(region)` is `call.cap SHARED_REGION 4`
+//! (#2358 / #3263), beside the region's `map`/`unmap`/`len`/`page_size` (ops 0..=3);
+//! `__vm_budget_close(budget)` is `call.cap BUDGET 3` (#2384), beside `split`/`read`/`transfer` (ops 0..=2).
 
 use temen_ir::{cap_id, Inst};
 
@@ -29,10 +29,10 @@ fn lowered(name: &str) -> Vec<(u32, u32, usize)> {
 }
 
 #[test]
-fn region_close_lowers_to_shared_region_op_5_on_its_argument() {
+fn region_close_lowers_to_shared_region_op_4_on_its_argument() {
     assert_eq!(
         lowered("__vm_region_close"),
-        vec![(cap_id::SHARED_REGION, 5, 0)],
+        vec![(cap_id::SHARED_REGION, 4, 0)],
         "one close, no arguments"
     );
 }

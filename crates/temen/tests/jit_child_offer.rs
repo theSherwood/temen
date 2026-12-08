@@ -36,9 +36,9 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {
   vrb = i64.const 17548
   i32.store vrb vbud
   vrp = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vexp = i64.const 0
-  vh = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vexp)
+  vh = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vexp)
   r = i64.extend_i32_s vh
   return r
   }
@@ -71,9 +71,9 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {
   vrb = i64.const 17548
   i32.store vrb vbud
   vrp = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vexp = i64.const 0
-  vh = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vexp)
+  vh = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vexp)
   va = i64.const 40
   vb = i64.const 2
   vr = call.cap 268435456 0 (i64, i64) -> (i64) vh (va, vb)
@@ -83,7 +83,7 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   return vn
   }
 }
@@ -108,9 +108,9 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {
   vrb = i64.const 17548
   i32.store vrb vbud
   vrp = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vexp = i64.const 0
-  vh = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vexp)
+  vh = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vexp)
   r = i64.extend_i32_s vh
   return r
   }
@@ -262,9 +262,9 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {
   vrb = i64.const 17548
   i32.store vrb vbud
   vrp = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vexp = i64.const 0
-  vh = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vexp)
+  vh = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vexp)
   vspin = i32.const 2000000
   br 1(vspin, vh, vch, vinst)
 }
@@ -287,7 +287,7 @@ block 2 (vh2: i32, vch2: i32, vin2: i32) {
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   return vn
   }
 }
@@ -314,9 +314,9 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {
   vrb = i64.const 17548
   i32.store vrb vbud
   vrp = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vexp = i64.const 0
-  vh = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vexp)
+  vh = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vexp)
   vspin = i32.const 2000000
   br 1(vspin, vh, vch, vinst)
 }
@@ -339,14 +339,15 @@ block 2 (vh2: i32, vch2: i32, vin2: i32) {
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   return vn
   }
 }
 func (i64, i64) -> (i64) {
 block 0 (va: i64, vb: i64) {
   vz = i32.const 0
-  vinner = call.cap 4294967295 9 () -> (i64) vz ()
+  vzero = i64.const 0
+  vinner = call.cap 4294967295 9 (i64) -> (i64) vz (vzero)
   return vinner
   }
 }
@@ -369,9 +370,9 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {
   vrb = i64.const 17548
   i32.store vrb vbud
   vrp = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vexp = i64.const 0
-  vh = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vexp)
+  vh = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vexp)
   vspin = i32.const 2000000
   br 1(vspin, vh, vch, vinst)
 }
@@ -394,7 +395,7 @@ block 2 (vh2: i32, vch2: i32, vin2: i32) {
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   return vn
   }
 }
@@ -481,9 +482,9 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {
   vrb = i64.const 17548
   i32.store vrb vbud
   vrp = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vexp = i64.const 0
-  vh = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vexp)
+  vh = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vexp)
   vha = i64.const 16392
   i32.store vha vh
   vz = i64.const 0
@@ -512,7 +513,7 @@ block 3 () {
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   return vn
   }
 }

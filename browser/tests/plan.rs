@@ -45,7 +45,7 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32, v4: i32) {
   rb20480 = i64.const 20492
   i32.store rb20480 v2
   vrp = i64.const 20480
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vs, vr = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
   return vs, vr
   }

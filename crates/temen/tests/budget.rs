@@ -82,14 +82,14 @@ block 0 (vb: i32) {\n\
   f300 = i64.const 300\n\
   m200 = i64.const 200\n\
   s3 = i64.const 3\n\
-  vsub = call.cap 14 0 (i64, i64, i64) -> (i32) vb (f300, m200, s3)\n\
+  vsub = call.cap 10 0 (i64, i64, i64) -> (i32) vb (f300, m200, s3)\n\
   fld0 = i64.const 0\n\
   fld1 = i64.const 1\n\
   fld2 = i64.const 2\n\
-  vpf = call.cap 14 1 (i64) -> (i64) vb (fld0)\n\
-  vcf = call.cap 14 1 (i64) -> (i64) vsub (fld0)\n\
-  vcm = call.cap 14 1 (i64) -> (i64) vsub (fld1)\n\
-  vcs = call.cap 14 1 (i64) -> (i64) vsub (fld2)\n\
+  vpf = call.cap 10 1 (i64) -> (i64) vb (fld0)\n\
+  vcf = call.cap 10 1 (i64) -> (i64) vsub (fld0)\n\
+  vcm = call.cap 10 1 (i64) -> (i64) vsub (fld1)\n\
+  vcs = call.cap 10 1 (i64) -> (i64) vsub (fld2)\n\
   k1000 = i64.const 1000\n\
   t0 = i64.mul vpf k1000\n\
   t1 = i64.add t0 vcf\n\
@@ -108,8 +108,8 @@ func (i32) -> (i64) {\n\
 block 0 (vb: i32) {\n\
   big = i64.const 2000\n\
   z = i64.const 0\n\
-  vsub = call.cap 14 0 (i64, i64, i64) -> (i32) vb (big, z, z)\n\
-  vcf = call.cap 14 1 (i64) -> (i64) vsub (z)\n\
+  vsub = call.cap 10 0 (i64, i64, i64) -> (i32) vb (big, z, z)\n\
+  vcf = call.cap 10 1 (i64) -> (i64) vsub (z)\n\
   return vcf\n\
   }\n\
 }\n";
@@ -121,12 +121,12 @@ const SPLIT_ALL: &str = "memory 17\n\
 func (i32) -> (i64) {\n\
 block 0 (vb: i32) {\n\
   all = i64.const -1\n\
-  vsub = call.cap 14 0 (i64, i64, i64) -> (i32) vb (all, all, all)\n\
+  vsub = call.cap 10 0 (i64, i64, i64) -> (i32) vb (all, all, all)\n\
   fld0 = i64.const 0\n\
   fld2 = i64.const 2\n\
-  vcf = call.cap 14 1 (i64) -> (i64) vsub (fld0)\n\
-  vpf = call.cap 14 1 (i64) -> (i64) vb (fld0)\n\
-  vps = call.cap 14 1 (i64) -> (i64) vb (fld2)\n\
+  vcf = call.cap 10 1 (i64) -> (i64) vsub (fld0)\n\
+  vpf = call.cap 10 1 (i64) -> (i64) vb (fld0)\n\
+  vps = call.cap 10 1 (i64) -> (i64) vb (fld2)\n\
   k1000 = i64.const 1000\n\
   t0 = i64.mul vcf k1000\n\
   t1 = i64.add t0 vpf\n\
@@ -172,12 +172,12 @@ func (i32) -> (i64) {\n\
 block 0 (vb: i32) {\n\
   z = i64.const 0\n\
   m200 = i64.const 200\n\
-  vsub = call.cap 14 0 (i64, i64, i64) -> (i32) vb (z, m200, z)\n\
+  vsub = call.cap 10 0 (i64, i64, i64) -> (i32) vb (z, m200, z)\n\
   m100 = i64.const 100\n\
-  vt = call.cap 14 2 (i32, i64, i64, i64) -> (i32) vb (vsub, z, m100, z)\n\
+  vt = call.cap 10 2 (i32, i64, i64, i64) -> (i32) vb (vsub, z, m100, z)\n\
   fld1 = i64.const 1\n\
-  vpm = call.cap 14 1 (i64) -> (i64) vb (fld1)\n\
-  vcm = call.cap 14 1 (i64) -> (i64) vsub (fld1)\n\
+  vpm = call.cap 10 1 (i64) -> (i64) vb (fld1)\n\
+  vcm = call.cap 10 1 (i64) -> (i64) vsub (fld1)\n\
   k1000 = i64.const 1000\n\
   t0 = i64.mul vpm k1000\n\
   t1 = i64.add t0 vcm\n\
@@ -192,11 +192,11 @@ func (i32) -> (i64) {\n\
 block 0 (vb: i32) {\n\
   z = i64.const 0\n\
   m200 = i64.const 200\n\
-  vsub = call.cap 14 0 (i64, i64, i64) -> (i32) vb (z, m200, z)\n\
+  vsub = call.cap 10 0 (i64, i64, i64) -> (i32) vb (z, m200, z)\n\
   m1000 = i64.const 1000\n\
-  vt = call.cap 14 2 (i32, i64, i64, i64) -> (i32) vb (vsub, z, m1000, z)\n\
+  vt = call.cap 10 2 (i32, i64, i64, i64) -> (i32) vb (vsub, z, m1000, z)\n\
   fld1 = i64.const 1\n\
-  vcm = call.cap 14 1 (i64) -> (i64) vsub (fld1)\n\
+  vcm = call.cap 10 1 (i64) -> (i64) vsub (fld1)\n\
   return vcm\n\
   }\n\
 }\n";
@@ -207,11 +207,11 @@ const TRANSFER_FROM_UNBOUNDED: &str = "memory 17\n\
 func (i32) -> (i64) {\n\
 block 0 (vb: i32) {\n\
   z = i64.const 0\n\
-  vsub = call.cap 14 0 (i64, i64, i64) -> (i32) vb (z, z, z)\n\
+  vsub = call.cap 10 0 (i64, i64, i64) -> (i32) vb (z, z, z)\n\
   m100 = i64.const 100\n\
-  vt = call.cap 14 2 (i32, i64, i64, i64) -> (i32) vb (vsub, z, m100, z)\n\
+  vt = call.cap 10 2 (i32, i64, i64, i64) -> (i32) vb (vsub, z, m100, z)\n\
   fld1 = i64.const 1\n\
-  vcm = call.cap 14 1 (i64) -> (i64) vsub (fld1)\n\
+  vcm = call.cap 10 1 (i64) -> (i64) vsub (fld1)\n\
   return vcm\n\
   }\n\
 }\n";
@@ -243,77 +243,78 @@ fn transfer_from_an_unbounded_holder_on_both() {
     );
 }
 
-// ---- #3187 Decision 7: retired dims 3 (`channel`) and 5 (`maps`) return `-EINVAL` (`-22`) ------
+// ---- #3263: uniform 4-field Budget layout (`0`=fuel, `1`=mem, `2`=tasks, `3`=lanes; `>=4` -> `-EINVAL`) ----
 
-const SPLIT_CHANNEL: &str = "memory 17\n\
+const SPLIT_LANES: &str = "memory 17\n\
 func (i32) -> (i64) {\n\
 block 0 (vb: i32) {\n\
   f300 = i64.const 300\n\
   m200 = i64.const 200\n\
   s3 = i64.const 3\n\
-  c500 = i64.const 500\n\
-  vsub = call.cap 14 0 (i64, i64, i64, i64) -> (i32) vb (f300, m200, s3, c500)\n\
+  l2 = i64.const 2\n\
+  vsub = call.cap 10 0 (i64, i64, i64, i64) -> (i32) vb (f300, m200, s3, l2)\n\
   fld3 = i64.const 3\n\
-  vcc = call.cap 14 1 (i64) -> (i64) vsub (fld3)\n\
-  vpc = call.cap 14 1 (i64) -> (i64) vb (fld3)\n\
+  vcl = call.cap 10 1 (i64) -> (i64) vsub (fld3)\n\
+  vpl = call.cap 10 1 (i64) -> (i64) vb (fld3)\n\
   k1000 = i64.const 1000\n\
-  t0 = i64.mul vcc k1000\n\
-  t1 = i64.add t0 vpc\n\
+  t0 = i64.mul vcl k1000\n\
+  t1 = i64.add t0 vpl\n\
   return t1\n\
   }\n\
 }\n";
 
-const SPLIT_CHANNEL_LEGACY_3ARG: &str = "memory 17\n\
+const SPLIT_LANES_OMITTED_3ARG: &str = "memory 17\n\
 func (i32) -> (i64) {\n\
 block 0 (vb: i32) {\n\
   f300 = i64.const 300\n\
   m200 = i64.const 200\n\
   s3 = i64.const 3\n\
-  vsub = call.cap 14 0 (i64, i64, i64) -> (i32) vb (f300, m200, s3)\n\
+  vsub = call.cap 10 0 (i64, i64, i64) -> (i32) vb (f300, m200, s3)\n\
   fld3 = i64.const 3\n\
-  vcc = call.cap 14 1 (i64) -> (i64) vsub (fld3)\n\
-  vpc = call.cap 14 1 (i64) -> (i64) vb (fld3)\n\
+  vcl = call.cap 10 1 (i64) -> (i64) vsub (fld3)\n\
+  vpl = call.cap 10 1 (i64) -> (i64) vb (fld3)\n\
   k1000 = i64.const 1000\n\
-  t0 = i64.mul vcc k1000\n\
-  t1 = i64.add t0 vpc\n\
+  t0 = i64.mul vcl k1000\n\
+  t1 = i64.add t0 vpl\n\
   return t1\n\
   }\n\
 }\n";
 
 #[test]
-fn channel_split_and_read_matches_across_backends() {
-    // #3187 Decision 7: `temen-runtime` retired guest-visible dim 3 (`channel` folds into `mem`);
-    // `read(3)` returns `-EINVAL` (`-22`) cleanly without trapping (`-22 * 1000 + -22 = -22022`).
-    assert_eq!(run_all(SPLIT_CHANNEL, (1000, 500, 10)), vec![-22_022]);
+fn lanes_split_and_read_matches_across_backends() {
+    // Default parent lanes is `Limits::default().lanes` (63): splitting `lanes = 2` caps child
+    // at `2` while parent stays at `63`, giving `2 * 1000 + 63 = 2063`.
+    assert_eq!(run_all(SPLIT_LANES, (1000, 500, 10)), vec![2063]);
 }
 
 #[test]
-fn channel_omitted_arg_inherits_the_parent_ceiling() {
+fn lanes_omitted_arg_inherits_the_parent_ceiling() {
+    // Omitting the 4th arg inherits parent's lanes (63): `63 * 1000 + 63 = 63063`.
     assert_eq!(
-        run_all(SPLIT_CHANNEL_LEGACY_3ARG, (1000, 500, 10)),
-        vec![-22_022]
+        run_all(SPLIT_LANES_OMITTED_3ARG, (1000, 500, 10)),
+        vec![63_063]
     );
 }
 
-const SPLIT_MAPS: &str = "memory 17\n\
+const READ_OUT_OF_RANGE_DIM: &str = "memory 17\n\
 func (i32) -> (i64, i64, i64) {\n\
 block 0 (vb: i32) {\n\
   all = i64.const -1\n\
-  m50 = i64.const 50\n\
-  m80 = i64.const 80\n\
-  vsub = call.cap 14 0 (i64, i64, i64, i64, i64, i64) -> (i32) vb (all, all, all, all, all, m50)\n\
-  vsub2 = call.cap 14 0 (i64, i64, i64, i64, i64, i64) -> (i32) vsub (all, all, all, all, all, m80)\n\
+  vsub = call.cap 10 0 (i64, i64, i64, i64) -> (i32) vb (all, all, all, all)\n\
+  fld4 = i64.const 4\n\
   fld5 = i64.const 5\n\
-  vc = call.cap 14 1 (i64) -> (i64) vsub (fld5)\n\
-  vg = call.cap 14 1 (i64) -> (i64) vsub2 (fld5)\n\
-  vp = call.cap 14 1 (i64) -> (i64) vb (fld5)\n\
+  vc = call.cap 10 1 (i64) -> (i64) vsub (fld4)\n\
+  vg = call.cap 10 1 (i64) -> (i64) vsub (fld5)\n\
+  vp = call.cap 10 1 (i64) -> (i64) vb (fld5)\n\
   return vc vg vp\n\
   }\n\
 }\n";
 
 #[test]
-fn maps_split_and_read_matches_across_backends() {
-    // #3187 Decision 7: `temen-runtime` retired guest-visible dim 5 (`maps` is an internal
-    // process cap in `HostMemCaps`); `read(5)` returns `-EINVAL` (`-22`) cleanly.
-    assert_eq!(run_all(SPLIT_MAPS, (-1, -1, -1)), vec![-22, -22, -22]);
+fn out_of_range_budget_field_returns_einval_across_backends() {
+    // `#3263`: fields `0..=3` are `(fuel, mem, tasks, lanes)`; any field `>= 4` returns `-EINVAL`.
+    assert_eq!(
+        run_all(READ_OUT_OF_RANGE_DIM, (-1, -1, -1)),
+        vec![-22, -22, -22]
+    );
 }

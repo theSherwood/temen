@@ -10,9 +10,9 @@ block 0 (v0: i32, v1: i32, v2: i32) {
   vrb = i64.const 17612
   i32.store vrb v2
   vrp = i64.const 17600
-  v5 = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  v5 = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   v6 = i64.const 0
-  v7 = call.cap 6 14 (i32, i64) -> (i32) v0 (v5, v6)
+  v7 = call.cap 6 5 (i32, i64) -> (i32) v0 (v5, v6)
   va = i64.const 40
   vb = i64.const 2
   vr = call.cap 268435456 0 (i64, i64) -> (i64) v7 (va, vb)

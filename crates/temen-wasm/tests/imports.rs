@@ -11,20 +11,50 @@
 //! `run_with_host`, the JIT via the embedder's `temen_run::jit_cap_run` (which gives a concurrent
 //! module the serialized thunk, #1166).
 
-use std::time::Duration;
+use std::sync::Arc;
 use temen_ir::Value;
 use temen_runtime::{
-    compile_bytecode, compile_cranelift, exit_values, run as runtime_run, BlockingState, GrantKind,
-    ImportSlotRule, InitialGrant, RunConfig, RunMode, StdPowerbox,
+    compile_bytecode, compile_cranelift, exit_values, run as runtime_run, CapHandler, CapRouter,
+    GrantKind, ImportSlotRule, InitialGrant, RunConfig, RunMode, StdPowerbox,
 };
+
+struct MixCap;
+impl CapHandler for MixCap {
+    fn call(
+        &self,
+        _d: temen_runtime::temen_kernel::DomainId,
+        _c: temen_runtime::temen_kernel::ContextId,
+        _h: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        _mem: Option<&dyn temen_runtime::temen_kernel::GuestMem>,
+    ) -> temen_runtime::temen_kernel::CapOutcome {
+        if type_id == 100 && op == 0 {
+            let arg = args.first().copied().unwrap_or(0);
+            temen_runtime::temen_kernel::CapOutcome::Ready(vec![mix(arg)])
+        } else {
+            temen_runtime::temen_kernel::CapOutcome::Trap(
+                temen_runtime::temen_kernel::Trap::CapFault,
+            )
+        }
+    }
+}
 
 fn configure_imports(cfg: &mut RunConfig, slots: &[(&str, u32)]) {
     let std_pb = StdPowerbox::new(Vec::new());
     std_pb.set_stepping_clock_ns(0, 1);
     std_pb.configure_run(cfg);
+    let mut router = CapRouter::new();
+    router.with_fallback(std_pb);
+    router.route_type(100, Arc::new(MixCap));
+    cfg.caps = Arc::new(router);
     cfg.initial_grants.push(InitialGrant {
         name: "blocking".into(),
-        kind: GrantKind::Blocking(BlockingState::new(Duration::ZERO)),
+        kind: GrantKind::Host {
+            type_id: 100,
+            inner_handle: 0,
+        },
     });
     cfg.import_slot_rules = slots
         .iter()

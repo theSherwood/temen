@@ -63,7 +63,7 @@ static inline int vm_instantiator_(void) {
 
 static int vm_budget_ = -1;
 static inline int vm_budget_of_(void) {
-  if (vm_budget_ < 0) vm_budget_ = vm_cap_of(14); /* Budget = interface 14 */
+  if (vm_budget_ < 0) vm_budget_ = vm_cap_of(10); /* Budget = interface 10 */
   return vm_budget_;
 }
 

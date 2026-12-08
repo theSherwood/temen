@@ -1167,7 +1167,7 @@ block 0 (ni: i64, no: i64) {
   blp = i64.const 65736
   z = i64.const 0
   i64.store blp z
-  ; "TEMEN\0\0\0" kind=0 version=17 flags=0
+  ; "TEMEN\0\0\0" kind=0 version=18 flags=0
   c84 = i64.const 84
   call 30 (c84)
   c69 = i64.const 69
@@ -1182,8 +1182,8 @@ block 0 (ni: i64, no: i64) {
   call 30 (z)
   call 30 (z)
   call 30 (z)
-  seventeen = i64.const 17
-  call 30 (seventeen)
+  eighteen = i64.const 18
+  call 30 (eighteen)
   call 30 (z)
   call 30 (z)
   call 30 (z)
@@ -4425,7 +4425,7 @@ block 4 (addr: i64, len: i64, hinst: i32, hout: i32, hjit: i32, hbud: i32, hmod:
   i64.store32 r neg1 offset=48
   i64.store32 r zero offset=52
   i64.store r zero offset=56
-  ch = call.cap 6 17 (i64) -> (i32) hinst (r)
+  ch = call.cap 6 0 (i64) -> (i32) hinst (r)
   z32b = i32.const 0
   refused = i32.lt_s ch z32b
   br_if refused 5(ch) 6(hinst, ch)
