@@ -11,7 +11,7 @@
 //! trap-parity divergence, never an escape — the same INVARIANTS #2 argument as the #750 page
 //! check this mode's lowering is weighed against.
 
-use temen_interp::{run_capture_reserved_with_host_layout, CapturedProt, Host, MemLayout, Value};
+use temen_interp::{run_capture_reserved, Value};
 use temen_wasm_jit::{compile_module_tierup_nullguard, ENV_FAULT_OFF, TRAP_MEMORY_FAULT};
 use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module as WModule, Store, Val};
 
@@ -153,22 +153,13 @@ fn run_emitted(wasm: &[u8], func: u32, argv: &[i64]) -> Result<i64, (i32, i64)> 
     }
 }
 
-/// The oracle: the same probe on the interpreter over a page map seeding `[0, GUARD)` `Unmapped`
-/// (everything else `Rw`) — the interp half of the trap-on-NULL design, available today through the
-/// durable prot-seeding seam. `Ok(v)` / `Err(fault address)` on a trap.
+/// The oracle: the same probe on the stateless `temen-interp` oracle, which unconditionally guards
+/// `[0, POWERBOX_NULL_GUARD)` (`16384`) as unmapped (#1094). `Ok(v)` / `Err(fault address)` on a trap.
 fn run_oracle(m: &temen_ir::Module, func: u32, argv: &[i64]) -> Result<i64, Option<u64>> {
-    let npages = (WIN_SIZE / 4096) as usize; // CapturedProt granularity (DURABLE_SNAPSHOT_PAGE)
-    let mut prots = vec![CapturedProt::Rw; npages];
-    for slot in prots.iter_mut().take((GUARD / 4096) as usize) {
-        *slot = CapturedProt::Unmapped;
-    }
     let args: Vec<Value> = argv.iter().map(|&a| Value::I64(a)).collect();
     let mut fuel = FUEL;
-    let mut host = Host::new();
-    let init = MemLayout::from_dense(vec![0u8; WIN_SIZE as usize], &prots, WIN_SIZE);
-    let (res, _) = run_capture_reserved_with_host_layout(
-        m, func, &args, &mut fuel, &init, WIN_LOG2, &mut host,
-    );
+    let init = vec![0u8; WIN_SIZE as usize];
+    let (res, _) = run_capture_reserved(m, func, &args, &mut fuel, &init, WIN_LOG2);
     match res {
         Ok(vals) => match vals.first() {
             Some(Value::I64(x)) => Ok(*x),

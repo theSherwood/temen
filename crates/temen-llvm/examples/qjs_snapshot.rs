@@ -28,9 +28,9 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use temen_interp::Region;
 use temen_ir::{cap_id, Module, POWERBOX_HEAP_BRK, POWERBOX_HEAP_TOP};
 use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem, Trap};
+use temen_mem::Region;
 use temen_runtime::{
     compile_bytecode,
     powerbox::{GrantKind, ImportSlotRule, InitialGrant},

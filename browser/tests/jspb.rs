@@ -18,7 +18,7 @@ use temen_browser::{
     STATUS_UNSUPPORTED,
 };
 
-#[path = "../../crates/temen-interp/tests/support/rec.rs"]
+#[path = "../../crates/temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 /// What is staged for an open is per thread, and the test hook process-global, so the tests

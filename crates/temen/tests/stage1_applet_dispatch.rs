@@ -11,7 +11,7 @@
 //! Cooperative Bytecode, Parallel Bytecode, and Cranelift.
 #![cfg(unix)]
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{cap_id, child_image_at, handles, module_args_base, SpawnRec};

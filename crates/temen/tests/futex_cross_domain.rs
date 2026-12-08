@@ -9,7 +9,7 @@
 //!
 //! Pinned across Cooperative Bytecode, Parallel Bytecode, and Cranelift.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, Module, SpawnRec};

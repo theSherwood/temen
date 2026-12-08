@@ -14,7 +14,7 @@
 //! module and installs into the child's own dispatch table; the four outcomes must match the
 //! interpreter's byte-for-byte.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_encode::encode_module;

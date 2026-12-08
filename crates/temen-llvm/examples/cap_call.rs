@@ -18,7 +18,6 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use temen_interp::{Host, Value};
 use temen_ir::{cap_id, handles, Module};
 use temen_runtime::{
     compile_bytecode, compile_cranelift, run, GrantKind, InitialGrant, RunConfig, RunMode,
@@ -95,16 +94,9 @@ fn per_iter(mut run_n: impl FnMut(i32)) -> f64 {
     (m(LARGE) - m(SMALL)) / (LARGE - SMALL) as f64
 }
 
-/// Time a module that takes `(clk, n)` (cap version) or `(n)` (baseline) on all engines.
-fn time_engines(m: &Module, has_cap: bool) -> (f64, f64, f64) {
-    let args_iv = |clk: i32, n: i32| -> Vec<Value> {
-        if has_cap {
-            vec![Value::I32(clk), Value::I32(n)]
-        } else {
-            vec![Value::I32(n)]
-        }
-    };
-    let rt_clk = handles::pack(0, 1) as i32;
+/// Time a module that takes `(clk, n)` (cap version) or `(n)` (baseline) on bytecode + Cranelift.
+fn time_engines(m: &Module, has_cap: bool) -> (f64, f64) {
+    let rt_clk = handles::pack(0, 1);
     let args_i64 = |n: i32| -> Vec<i64> {
         if has_cap {
             vec![rt_clk as i64, n as i64]
@@ -129,13 +121,6 @@ fn time_engines(m: &Module, has_cap: bool) -> (f64, f64, f64) {
         cfg
     };
 
-    let tw = per_iter(|n| {
-        let mut host = Host::new();
-        let clk = host.grant_clock();
-        let mut fuel = u64::MAX;
-        let r = temen_interp::run_with_host(m, 0, &args_iv(clk, n), &mut fuel, &mut host);
-        black_box(&r);
-    });
     let bc_eng = compile_bytecode(m).expect("compile bytecode");
     let bc = per_iter(|n| {
         let r = run(
@@ -156,15 +141,15 @@ fn time_engines(m: &Module, has_cap: bool) -> (f64, f64, f64) {
         );
         black_box(&r.exit);
     });
-    (tw, bc, jit)
+    (bc, jit)
 }
 
 fn main() {
     let cap = parse(CAPCALL_SRC);
     let base = parse(BASELINE_SRC);
 
-    let (tw_c, bc_c, jit_c) = time_engines(&cap, true);
-    let (tw_b, bc_b, jit_b) = time_engines(&base, false);
+    let (bc_c, jit_c) = time_engines(&cap, true);
+    let (bc_b, jit_b) = time_engines(&base, false);
 
     println!(
         "{:<14} {:>12} {:>12} {:>14} {:>14}",
@@ -174,11 +159,7 @@ fn main() {
         "{:<14} {:>12} {:>12} {:>14} {:>14}",
         "", "(ns/iter)", "(ns/iter)", "(ns/call)", ""
     );
-    for (name, c, b) in [
-        ("tree-walk", tw_c, tw_b),
-        ("bytecode", bc_c, bc_b),
-        ("jit", jit_c, jit_b),
-    ] {
+    for (name, c, b) in [("bytecode", bc_c, bc_b), ("jit", jit_c, jit_b)] {
         let cost = c - b;
         println!(
             "{name:<14} {c:>12.2} {b:>12.2} {cost:>14.2} {:>13.1}x",

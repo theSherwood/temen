@@ -26,7 +26,7 @@
 //! sees 0; both writes land in the ONE shared libc memfs. Interp only (the serve substrate is
 //! eval-loop-only).
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, SpawnRec};

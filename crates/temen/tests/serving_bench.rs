@@ -24,7 +24,7 @@
 //! so this file doubles as an N-round serial-serve correctness pin — the existing svc parity tests
 //! only serve a single request.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use std::time::Instant;

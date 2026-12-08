@@ -5,7 +5,8 @@
 //! `TranslateOptions::powerbox_layout`, and these were its tests. The translator cannot know a unit
 //! will be wrapped, so the opt-in's off state was only ever the bug.
 
-use temen_interp::{run_capture_reserved_with_host, Host, Value};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{compile_bytecode, run as runtime_run, GrantKind, InitialGrant, RunConfig};
 
 /// The child: an initialized global array and an entry returning the payload's first word plus
 /// `g[15]` (7 unless something overwrote it).
@@ -78,7 +79,7 @@ fn g_addr(t: &temen_llvm::Translated) -> u64 {
         .addr
 }
 
-/// Spawns `t` (as a synthesized child `_start`) from a translated parent on the tree-walk oracle.
+/// Spawns `t` (as a synthesized child `_start`) from a translated parent on `temen-runtime`.
 fn spawn(t: temen_llvm::Translated) -> i64 {
     let entry = t
         .exports
@@ -97,28 +98,41 @@ fn spawn(t: temen_llvm::Translated) -> i64 {
         .find(|(n, _)| n == "spawn")
         .expect("spawn")
         .1;
-    let plog2 = p.module.memory.expect("a window").size_log2;
     let sp = temen_ir::powerbox_entry_sp(&p.module);
-    let mut host = Host::new();
-    let inst = host.grant_instantiator();
-    let module = host.grant_module(&image);
+    let child_eng = compile_bytecode(&image).expect("compile child");
+    let parent_eng = compile_bytecode(&p.module).expect("compile parent");
+
+    let mut cfg = RunConfig::default();
+    cfg.limits.fuel = 10_000_000;
+    cfg.initial_grants.push(InitialGrant {
+        name: "instantiator".to_string(),
+        kind: GrantKind::Instantiator,
+    });
+    cfg.initial_grants.push(InitialGrant {
+        name: "child".to_string(),
+        kind: GrantKind::Module(child_eng),
+    });
     // The child's fuel is capped by the budget it is spawned with (#1944 slice 3).
-    let budget = host.grant_budget(1_000_000, -1, -1);
-    let mut fuel = 10_000_000u64;
-    let init = vec![0u8; 1 << plog2];
-    let args = [
-        Value::I64(sp as i64),
-        Value::I32(inst),
-        Value::I64(budget as i64),
-        Value::I64(module as i64),
-    ];
-    let out =
-        run_capture_reserved_with_host(&p.module, func, &args, &mut fuel, &init, 0, &mut host)
-            .0
-            .expect("run the parent");
-    match out.as_slice() {
-        [Value::I64(v)] => *v,
-        other => panic!("unexpected result {other:?}"),
+    cfg.initial_grants.push(InitialGrant {
+        name: "budget".to_string(),
+        kind: GrantKind::BudgetLimits(Limits {
+            fuel: 1_000_000,
+            mem: u64::MAX,
+            tasks: u64::MAX,
+            lanes: u32::MAX,
+        }),
+    });
+    let inst = temen_ir::handles::pack(0, 1);
+    let module = temen_ir::handles::pack(1, 1);
+    let budget = temen_ir::handles::pack(2, 1);
+    let args = [sp as i64, inst as i64, budget as i64, module as i64];
+    let out = runtime_run(parent_eng, func, &args, cfg);
+    match out.exit {
+        ContextExit::Returned(vals) => match vals.as_slice() {
+            [v] => *v,
+            other => panic!("unexpected result {other:?}"),
+        },
+        other => panic!("unexpected exit {other:?}"),
     }
 }
 

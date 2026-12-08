@@ -37,3 +37,5 @@ libm = { version = "0.2", optional = true }
 # results/traps.
 temen-verify.workspace = true
 temen-interp.workspace = true
+temen-kernel.workspace = true
+temen-runtime.workspace = true

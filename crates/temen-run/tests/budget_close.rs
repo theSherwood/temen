@@ -17,7 +17,7 @@ use temen_runtime::{
     RunMode,
 };
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 /// Splits and closes past the table's 1,024 slots (#2365).

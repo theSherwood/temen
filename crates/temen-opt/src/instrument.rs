@@ -409,33 +409,88 @@ mod tests {
 
     #[test]
     fn instrumented_module_computes_the_same_result_and_reports_the_accesses() {
+        use std::sync::{Arc, Mutex};
+        use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem, Limits};
+        use temen_runtime::{
+            compile_bytecode, run, CapHandler, CapRouter, GrantKind, InitialGrant, RunConfig,
+            RunMode,
+        };
+
+        type HookEvents = Arc<Mutex<Vec<(u32, Vec<i64>)>>>;
+        struct HookRecorder(HookEvents);
+        impl CapHandler for HookRecorder {
+            fn call(
+                &self,
+                _domain: DomainId,
+                _ctx: ContextId,
+                _handle: i32,
+                _type_id: u32,
+                op: u32,
+                args: &[i64],
+                _mem: Option<&dyn GuestMem>,
+            ) -> CapOutcome {
+                self.0.lock().unwrap().push((op, args.to_vec()));
+                CapOutcome::Ready(Vec::new())
+            }
+        }
+
         let m = sample();
         let (out, _) = instrument_mem_hooks(&m, SPEC);
         temen_verify::verify_module(&out).expect("re-verify");
 
         // Reference run of the pristine module.
-        let mut h0 = temen_interp::Host::new();
-        let mut fuel0 = 1_000_000u64;
-        let r0 = temen_interp::run_with_host(&m, 0, &[], &mut fuel0, &mut h0);
+        let r0 = run(
+            compile_bytecode(&m).expect("compile pristine"),
+            0,
+            &[],
+            RunConfig {
+                mode: RunMode::Cooperative,
+                limits: Limits {
+                    fuel: 1_000_000,
+                    ..Limits::default()
+                },
+                ..RunConfig::default()
+            },
+        )
+        .exit;
 
-        // Instrumented run: grant the recording hook FIRST so its handle matches `SPEC.handle`.
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u32, Vec<i64>)>::new()));
-        let sink = events.clone();
-        let mut h = temen_interp::Host::new();
-        let handle = h.grant_host_proc(temen_interp::HostProcGrant::new(
-            temen_interp::ProcHandler::Sync(Box::new(move |op, args, _out, _mem, _| {
-                sink.lock().unwrap().push((op, args.to_vec()));
-                Ok(())
-            })),
-            temen_interp::CapState::Stateless,
-        ));
+        // Instrumented run: grant the recording hook at slot 0 so its handle matches `SPEC.handle`.
+        let events = Arc::new(Mutex::new(Vec::<(u32, Vec<i64>)>::new()));
+        let handle = temen_ir::handles::pack(0, 1);
         assert_eq!(
             handle, SPEC.handle,
-            "first grant on a fresh Host mints the baked handle"
+            "first grant on a fresh powerbox mints the baked handle"
         );
-        let mut fuel = 1_000_000u64;
-        let r = temen_interp::run_with_host(&out, 0, &[], &mut fuel, &mut h);
+        let mut router = CapRouter::new();
+        router.route_handle(
+            temen_ir::cap_id::HOST_PROC,
+            1,
+            Arc::new(HookRecorder(Arc::clone(&events))),
+        );
+        let r = run(
+            compile_bytecode(&out).expect("compile instrumented"),
+            0,
+            &[],
+            RunConfig {
+                mode: RunMode::Cooperative,
+                limits: Limits {
+                    fuel: 1_000_000,
+                    ..Limits::default()
+                },
+                caps: Arc::new(router),
+                initial_grants: vec![InitialGrant {
+                    name: "hook".into(),
+                    kind: GrantKind::Host {
+                        type_id: temen_ir::cap_id::HOST_PROC,
+                        inner_handle: 1,
+                    },
+                }],
+                ..RunConfig::default()
+            },
+        )
+        .exit;
 
+        assert!(matches!(r0, ContextExit::Returned(_)));
         assert_eq!(
             r0, r,
             "instrumentation must not perturb the guest-visible result"

@@ -11,10 +11,9 @@
 //! that times out more than 6 times bails.
 #![allow(dead_code)] // each test binary uses a different subset
 
-#[path = "rec.rs"]
+#[path = "../../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
-use temen_interp::Host;
 use temen_ir::{Module, SpawnRec};
 
 /// The **detached** variant — the §5 model sentence as a test ("a shell would plausibly run
@@ -205,18 +204,4 @@ pub fn modules() -> (Module, Module) {
         m
     };
     (load(&parent()), load(STAGES))
-}
-
-/// The parent's five arguments in a fresh host: an `Instantiator` and an `AddressSpace` over its
-/// window, the stages' `Module`, a `Budget` of exactly the two stages' windows, and the stages' child
-/// image of func 1, the consumer.
-pub fn host(stages: &Module) -> (Host, [i32; 5]) {
-    let mut host = Host::new();
-    let hi = host.grant_instantiator();
-    let ha = host.grant_address_space(0, 1u64 << 17);
-    let hm = host.grant_module(stages);
-    let hw = host.grant_budget(-1, (2 << 17) as i64, -1);
-    let consumer = temen_ir::child_image_at(stages, 1).expect("the consumer's image");
-    let hc = host.grant_module(&consumer);
-    (host, [hi, ha, hm, hw, hc])
 }

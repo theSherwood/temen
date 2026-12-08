@@ -2398,39 +2398,39 @@ fn main() {
     for (name, src) in [
         (
             "fiber_park_futex",
-            include_str!("../../crates/temen-interp/tests/fixtures/fiber_park_futex.temt"),
+            include_str!("fixtures/fiber_park_futex.temt"),
         ),
         (
             "fiber_park_then_migrate",
-            include_str!("../../crates/temen-interp/tests/fixtures/fiber_park_then_migrate.temt"),
+            include_str!("fixtures/fiber_park_then_migrate.temt"),
         ),
         (
             "fiber_park_not_equal",
-            include_str!("../../crates/temen-interp/tests/fixtures/fiber_park_not_equal.temt"),
+            include_str!("fixtures/fiber_park_not_equal.temt"),
         ),
         (
             "fiber_park_timed_wait",
-            include_str!("../../crates/temen-interp/tests/fixtures/fiber_park_timed_wait.temt"),
+            include_str!("fixtures/fiber_park_timed_wait.temt"),
         ),
         (
             "fiber_park_poll_loop",
-            include_str!("../../crates/temen-interp/tests/fixtures/fiber_park_poll_loop.temt"),
+            include_str!("fixtures/fiber_park_poll_loop.temt"),
         ),
         (
             "join_a_forever_waiter",
-            include_str!("../../crates/temen-interp/tests/fixtures/join_a_forever_waiter.temt"),
+            include_str!("fixtures/join_a_forever_waiter.temt"),
         ),
         (
             "live_caller",
-            include_str!("../../crates/temen-interp/tests/fixtures/live_caller.temt"),
+            include_str!("fixtures/live_caller.temt"),
         ),
         (
             "root_leaves_a_spinner",
-            include_str!("../../crates/temen-interp/tests/fixtures/root_leaves_a_spinner.temt"),
+            include_str!("fixtures/root_leaves_a_spinner.temt"),
         ),
         (
             "fork_join_in_a_call",
-            include_str!("../../crates/temen-interp/tests/fixtures/fork_join_in_a_call.temt"),
+            include_str!("fixtures/fork_join_in_a_call.temt"),
         ),
     ] {
         let (m, _) = emit(name, src);

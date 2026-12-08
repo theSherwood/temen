@@ -9,10 +9,12 @@
 
 #![cfg(target_os = "linux")]
 
-use temen_interp::{Host, StreamRole, Value};
-
-#[path = "../../temen-interp/tests/support/drivers.rs"]
-mod drivers;
+use temen_ir::{cap_id, handles};
+use temen_kernel::{ContextExit, Limits};
+use temen_runtime::{
+    compile_bytecode, run, GrantKind, InitialGrant, RunConfig, RunMode, StdPowerbox,
+    STD_HANDLE_STDOUT,
+};
 
 // A Rust guest that writes "hi" to fd 1. `write` lowers to a `Stream` manifest import, which (a) forces
 // a synthesized powerbox `_start` and (b) must bind to the re-granted `stdout` at spawn. Compiled
@@ -76,26 +78,52 @@ fn child_entry_writes_through_a_regranted_stdout() {
 
     // The parent spawns the child re-granting the `stdout` handle under that name.
     let parent = temen_run::conductor(&["stdout"], &[]);
-    let powerbox = || {
-        let mut host = Host::new();
-        let out_h = host.grant_stream(StreamRole::Out);
-        let inst = host.grant_instantiator();
-        let modh = host.grant_module(&child);
-        let budget = host.grant_budget(-1, -1, -1);
-        (host, [inst, modh, budget, out_h].map(Value::I32).to_vec())
-    };
-    for driver in drivers::ALL {
-        let ran = drivers::run_on(driver, &parent, &powerbox)
-            .unwrap_or_else(|| panic!("{driver:?} declined the conductor"));
-        // The child's `main` returned 0, joined back as `(status 0, value 0)`.
+    let parent_eng = compile_bytecode(&parent).expect("compile conductor");
+    let child_eng = compile_bytecode(&child).expect("compile child");
+    let args = [
+        i64::from(handles::pack(1, 1)),
+        i64::from(handles::pack(2, 1)),
+        i64::from(handles::pack(3, 1)),
+        i64::from(handles::pack(0, 1)),
+    ];
+    for mode in [RunMode::Cooperative, RunMode::Parallel] {
+        let std_pb = StdPowerbox::new(Vec::new());
+        let mut cfg = RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "stdout".into(),
+                    kind: GrantKind::Host {
+                        type_id: cap_id::STREAM,
+                        inner_handle: STD_HANDLE_STDOUT,
+                    },
+                },
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(child_eng.clone()),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::BudgetLimits(Limits::default()),
+                },
+            ],
+            ..RunConfig::default()
+        };
+        std_pb.configure_run(&mut cfg);
+        let out = run(parent_eng.clone(), 0, &args, cfg);
         assert_eq!(
-            ran.result,
-            Ok(vec![Value::I64(0), Value::I64(0)]),
-            "{driver:?}: child status 0 joined back"
+            out.exit,
+            ContextExit::Returned(vec![0, 0]),
+            "{mode:?}: child status 0 joined back"
         );
         assert_eq!(
-            ran.stdout, b"hi",
-            "{driver:?}: the child-entry guest's write bound to the re-granted stdout and reached the \
+            std_pb.stdout(),
+            b"hi",
+            "{mode:?}: the child-entry guest's write bound to the re-granted stdout and reached the \
              parent's stdout"
         );
     }

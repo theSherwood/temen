@@ -469,8 +469,11 @@ impl CraneliftBridge {
         ctx: ContextId,
         slot: &Arc<WaitSlot>,
         deadline: Option<Deadline>,
-        _fuel: &mut FuelCell,
+        fuel: &mut FuelCell,
     ) -> Result<WakeReason, Trap> {
+        if !is_external_fuel_loan() {
+            self.fuel_world.refund_fuel(fuel);
+        }
         self.release_carrier_gate_for_park();
         self.world.launch_deferred_freeze_threads();
         let reason = match deadline {
@@ -495,6 +498,9 @@ impl CraneliftBridge {
             } else {
                 self.terminal_fallback()
             });
+        }
+        if !is_external_fuel_loan() {
+            let _ = self.fuel_world.draw_fuel(fuel);
         }
         Ok(reason)
     }
@@ -779,20 +785,24 @@ impl KernelBridge for CraneliftBridge {
         if self.world.budgets.lanes_cap(self.world.domain.budget) == 0 {
             return Err(Trap::ThreadFault);
         }
-        // #3081: pay the spawned thread's 1-unit entry charge directly from the shared budget
-        // tree (never touching the spawner's held chunk), matching `temen-interp::Fuel::pay_entry`.
+        // #3081: refund the spawner's unspent chunk so a freshly-spawned thread can immediately
+        // draw the remaining domain budget, then pay the child's 1-unit entry directly from the
+        // shared budget tree.
         let child_fuel = if self.fuel_world.metered {
             if is_external_fuel_loan() {
                 if fuel.remaining == 0 {
                     return Err(Trap::OutOfFuel);
                 }
                 fuel.remaining -= 1;
-            } else if !self
-                .fuel_world
-                .budgets
-                .take_fuel_exact(self.fuel_world.domain.budget, 1)
-            {
-                return Err(Trap::OutOfFuel);
+            } else {
+                self.fuel_world.refund_fuel(fuel);
+                if !self
+                    .fuel_world
+                    .budgets
+                    .take_fuel_exact(self.fuel_world.domain.budget, 1)
+                {
+                    return Err(Trap::OutOfFuel);
+                }
             }
             FuelCell::metered(1)
         } else {

@@ -22,7 +22,7 @@ use temen_runtime::{
     compile_bytecode, compile_cranelift, run, Engine, GrantKind, InitialGrant, RunConfig, RunMode,
 };
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 /// Where the parent maps its region: the notification's bits are at `MAP`, its sequence at `MAP + 8`.

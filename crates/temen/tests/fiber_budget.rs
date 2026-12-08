@@ -9,7 +9,7 @@
 //! The child reads the budget's `mem` room around its fibers: one it runs to its return, then one it
 //! leaves unfinished. The parent reads the room again once the child has ended.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, Module, SpawnRec, FIBER_STACK};

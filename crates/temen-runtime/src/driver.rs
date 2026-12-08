@@ -1752,18 +1752,26 @@ impl DomainWorld {
         let pcs = exec.frames_ir(code);
         let mut frames = Vec::with_capacity(pcs.len());
         for pc in pcs {
+            let func_name = di
+                .func_names
+                .iter()
+                .find(|fn_info| fn_info.func == pc.func)
+                .map(|fn_info| fn_info.name.clone());
             if let Some((file, line, col)) = temen_bytecode::debug::source_loc(di, pc) {
-                let func_name = di
-                    .func_names
-                    .iter()
-                    .find(|fn_info| fn_info.func == pc.func)
-                    .map(|fn_info| fn_info.name.clone());
                 frames.push(TrapFrameLoc {
                     func: pc.func,
                     func_name,
                     file: file.to_string(),
                     line,
                     col,
+                });
+            } else if func_name.is_some() {
+                frames.push(TrapFrameLoc {
+                    func: pc.func,
+                    func_name,
+                    file: String::new(),
+                    line: 0,
+                    col: 0,
                 });
             }
         }
@@ -6263,11 +6271,14 @@ fn step_carrier_once(
                     world.ctl.end(exit.clone());
                     return CarrierPause::Finished(exit);
                 }
-                if !fuel.charge_one() && (!world.draw_fuel(fuel) || !fuel.charge_one()) {
-                    world.budgets.refund_tasks(world.domain.budget, 1);
-                    let exit = ContextExit::Trapped(Trap::OutOfFuel);
-                    world.ctl.end(exit.clone());
-                    return CarrierPause::Finished(exit);
+                if world.metered {
+                    world.refund_fuel(fuel);
+                    if !world.budgets.take_fuel_exact(world.domain.budget, 1) {
+                        world.budgets.refund_tasks(world.domain.budget, 1);
+                        let exit = ContextExit::Trapped(Trap::OutOfFuel);
+                        world.ctl.end(exit.clone());
+                        return CarrierPause::Finished(exit);
+                    }
                 }
                 let durable_slot = match world.alloc_and_init_shadow_slot() {
                     Ok(s) => s,
@@ -7586,7 +7597,11 @@ fn drive_parallel_task_keep_lane(
             return (exit, task.tls, None);
         }
     }
-    let mut fuel = world.make_fuel_cell();
+    let mut fuel = if task.thread_slot.is_some() && world.metered {
+        FuelCell::metered(0)
+    } else {
+        world.make_fuel_cell()
+    };
     let spill_words = world.runtime.parallel_tier().map_or(0, |t| t.spill_words);
     let mut spill = if spill_words > 0 {
         vec![0u64; spill_words]
@@ -7716,11 +7731,7 @@ fn drive_parallel_loop(
                 if world.domain.poll_flags().contains(PollFlags::FREEZE) {
                     let _ = world.trigger_window_freeze();
                 }
-                if !world.draw_fuel(fuel) && world.metered {
-                    let exit = ContextExit::Trapped(Trap::OutOfFuel);
-                    world.ctl.end(exit.clone());
-                    break exit;
-                }
+                let _ = world.draw_fuel(fuel);
             }
             CarrierPause::BlockOn {
                 key,
@@ -7822,11 +7833,7 @@ fn drive_parallel_loop(
                         };
                         **lg = Some(g);
                     }
-                    if !world.draw_fuel(fuel) && world.metered {
-                        let exit = ContextExit::Trapped(Trap::OutOfFuel);
-                        world.ctl.end(exit.clone());
-                        break exit;
-                    }
+                    let _ = world.draw_fuel(fuel);
                     continue;
                 }
                 if let Some(ref mut lg) = lane_guard {
@@ -7842,11 +7849,7 @@ fn drive_parallel_loop(
                     };
                     **lg = Some(g);
                 }
-                if !world.draw_fuel(fuel) && world.metered {
-                    let exit = ContextExit::Trapped(Trap::OutOfFuel);
-                    world.ctl.end(exit.clone());
-                    break exit;
-                }
+                let _ = world.draw_fuel(fuel);
                 match kind {
                     ParkKind::Futex => {
                         if matches!(reason, WakeReason::Freeze) {
@@ -7913,11 +7916,7 @@ fn drive_parallel_loop(
                                                 .terminal_exit()
                                                 .unwrap_or(ContextExit::Trapped(fallback));
                                         }
-                                        if !world.draw_fuel(fuel) && world.metered {
-                                            let exit = ContextExit::Trapped(Trap::OutOfFuel);
-                                            world.ctl.end(exit.clone());
-                                            break exit;
-                                        }
+                                        let _ = world.draw_fuel(fuel);
                                     }
                                     CarrierPause::Yielded
                                     | CarrierPause::BlockOn { .. }
@@ -9029,9 +9028,7 @@ pub(crate) fn resume_inline_bytecode(
                                 std::thread::yield_now();
                             }
                         }
-                        if !fuel_world.draw_fuel(fuel) && fuel_world.metered {
-                            return InlineOutcome::Trapped(Trap::OutOfFuel);
-                        }
+                        let _ = fuel_world.draw_fuel(fuel);
                         match wake_to_futex_status(reason) {
                             Ok(st) => exec.deliver_i32(st),
                             Err(t) => return InlineOutcome::Trapped(t),
@@ -9176,9 +9173,7 @@ pub(crate) fn resume_inline_bytecode(
                                         std::thread::yield_now();
                                     }
                                 }
-                                if !fuel_world.draw_fuel(fuel) && fuel_world.metered {
-                                    return InlineOutcome::Trapped(Trap::OutOfFuel);
-                                }
+                                let _ = fuel_world.draw_fuel(fuel);
                                 exec.rewind_for_reexec();
                             }
                         }
@@ -9220,9 +9215,7 @@ pub(crate) fn resume_inline_bytecode(
                                         if let Err(t) = target_world.wait_slot_untimed(&slot) {
                                             return InlineOutcome::Trapped(t);
                                         }
-                                        if !fuel_world.draw_fuel(fuel) && fuel_world.metered {
-                                            return InlineOutcome::Trapped(Trap::OutOfFuel);
-                                        }
+                                        let _ = fuel_world.draw_fuel(fuel);
                                     }
                                     RegisteredPark::Revoked => {
                                         return InlineOutcome::Trapped(Trap::Killed);

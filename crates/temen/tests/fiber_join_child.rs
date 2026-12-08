@@ -13,7 +13,7 @@
 //! Before #2322 Cranelift trapped `ThreadFault` at every one of these joins: a task's join was refused
 //! from any stack but the task's own, before the outcome was even read.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, trap_code, Module, SpawnRec};

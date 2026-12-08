@@ -26,12 +26,6 @@ pub use temen_verify::verify_module;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-#[cfg(feature = "legacy-host")]
-use std::sync::Mutex;
-#[cfg(feature = "legacy-host")]
-use temen_interp::{Host, HostProc, HostProcGrant, NodeRef, ProcHandler, StreamRole, Trap};
-#[cfg(feature = "legacy-host")]
-use temen_ir::FuncType;
 use temen_ir::{cap_id, FuncIdx, Module, ValType};
 
 // Re-export the canonical value & memory-event types so embedders need not depend on `temen-ir`.
@@ -44,12 +38,6 @@ use descriptors::Descriptor;
 pub use descriptors::{new_runtime_shared_region, raise_descriptor_limit};
 pub mod exec;
 pub mod fs;
-#[cfg(feature = "legacy-host")]
-mod held;
-#[cfg(feature = "legacy-host")]
-mod legacy_host;
-#[cfg(feature = "legacy-host")]
-pub use legacy_host::*;
 pub mod posix;
 mod runtime_bridge;
 
@@ -62,8 +50,6 @@ pub mod debug {
         InspectorStop as Stop, ModulePc as IrPc, SourceLoc, StopReason, WatchId, WatchKind,
     };
 }
-#[cfg(feature = "legacy-host")]
-pub use held::hold;
 #[doc(hidden)]
 pub use runtime_bridge::{external_proc_adapter_calls, runtime_cutover_count};
 pub use runtime_bridge::{last_twin_traps, JitCodeCache};
@@ -337,49 +323,6 @@ pub fn run_powerbox_cfg(
     inst.run_with_caps(Backend::Jit, &config, &[])
 }
 
-/// [`run_powerbox_cfg`] plus a **host setup hook** ([`Instance::run_with_caps_and_host`]).
-#[cfg(feature = "legacy-host")]
-pub fn run_powerbox_with_host(
-    module: &Module,
-    stdin: &[u8],
-    args: &[&[u8]],
-    env: &[&[u8]],
-    limits: Limits,
-    host_setup: Option<&mut dyn FnMut(&mut Host)>,
-) -> Result<Run, String> {
-    // Escape gate (fail-closed, §2a): the single chokepoint both public powerbox entry points funnel
-    // through (`run_powerbox`, `run_powerbox_cfg`). Verify here so a library embedder
-    // calling any of them directly cannot bypass the verifier the CLI (`main.rs`) and guest-driven JIT
-    // (`jit_blob_validator`) paths enforce — a verified module is the precondition for escape-freedom.
-    // Verification is a single linear pass, negligible beside the JIT compile, so re-checking
-    // already-validated frontend output (chibicc / temen-llvm) is free insurance, not a hot-path cost.
-    temen_verify::verify_module(module)
-        .map_err(|e| format!("verification failed (fail-closed): {e:?}"))?;
-    // §2.1 fail-closed: a manifest module's required imports must all be bindable (same gate as
-    // `instantiate` — an unknown name refuses to start, not CapFaults mid-run).
-    validate_powerbox_manifest(module)?;
-    // The fixed §3e powerbox preset, expressed over the converged [`Instance`] core (F1): the
-    // arity-based grant ([`grant_powerbox_prefix`]) and the JIT compile→run + §5 watchdog
-    // ([`run_jit`]) now live in exactly one place, shared with the frontend-independent embedding
-    // API. The `Instance` is built directly (not via [`instantiate`]) so this path does **not**
-    // re-resolve named imports — preserving its behaviour for already-validated frontend output
-    // (chibicc / temen-llvm), which emits inline `call.cap`s and a func-0 `_start` and runs JIT-only.
-    let inst = Instance {
-        module: Arc::new(module.clone()),
-        binding: None,
-        hooks: None,
-    };
-    let config = RunConfig {
-        limits,
-        stdin: stdin.to_vec(),
-        memory_size_log2: None,
-        args: args.iter().map(|s| s.to_vec()).collect(),
-        env: env.iter().map(|s| s.to_vec()).collect(),
-        ..RunConfig::default()
-    };
-    inst.run_with_caps_and_host(Backend::Jit, &config, &[], host_setup)
-}
-
 /// Interactive variant of [`run_powerbox_cfg`] for `temen-run --interactive`: wires host stdin
 /// (one line at a time) and a flushing stdout tee directly onto `temen-runtime`'s [`StdPowerbox`].
 pub fn run_powerbox_interactive(
@@ -644,67 +587,6 @@ fn canonical_cap_name(import: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
-
-#[cfg(feature = "legacy-host")]
-fn grant_powerbox_prefix(h: &mut Host, win: u64) -> [i32; 7] {
-    // Guest-minted §13/§14 regions need an OS-shared-memory backing so the JIT can `map` them; the
-    // `Jit` cap needs the canonical blob validator. Both are inert if never used.
-    h.set_region_factory(new_shared_region);
-    h.set_jit_validator(jit_blob_validator);
-    // The powerbox `Jit` grant hosts §12 **fibers** (`cont.*`) in submitted units (DESIGN.md §22
-    // "Concurrency"): the maximal CLI grant admits a unit running its own cooperative scheduler —
-    // e.g. `[interpret …]` of concurrent JACL source (spawn/await), whose in-guest entry runs the
-    // program body on a scheduler root fiber. `jit_proc::compile_image` reads this to compile a top-level module
-    // that drives `Jit` with `hosts_fibers` so a submitted unit's `cont.*` resolve even when the top-level program
-    // uses no fibers of its own. Threads/futex in a submitted unit stay rejected (they would outlive
-    // the synchronous `call.cap`). In-domain stack switches, not an escape vector.
-    h.set_jit_hosts_fibers(true);
-    let mem_log2 = (win != 0).then(|| win.trailing_zeros() as u8);
-    // The §3e prefix + its canonical-name registration is the shared sequence every powerbox host
-    // performs (#912); the CLI appends the two capabilities only it grants, keeping the prefix
-    // indices — guest-visible through `self.count`/`self.get` — unchanged.
-    let [stdout, stdin, exit, memory, addrspace] = h.grant_powerbox_prefix(win);
-    let v = [
-        stdout,
-        stdin,
-        exit,
-        memory,
-        addrspace,
-        // Reserve the `call.dyn` install table at `CLI_JIT_TABLE_LOG2` — the **same** value the
-        // JIT compile uses (see [`jit_proc::compile_image`]) — so a `Jit.install` guest has room.
-        h.grant_jit_with_table(mem_log2, CLI_JIT_TABLE_LOG2),
-        // stderr — a second write-only `Stream` (`StreamRole::Err` → `host.stderr`), appended last so
-        // the earlier handle indices are unchanged. Reached by the `"stderr"` manifest import.
-        h.grant_stream(StreamRole::Err),
-    ];
-    // §7 register the two appended grants under their canonical names (F7; the prefix registered its
-    // own) so a powerbox guest can `cap.self`-resolve them by name too.
-    for (name, handle) in POWERBOX_CAP_NAMES[5..].iter().zip(&v[5..]) {
-        h.register_cap_name(name, *handle);
-    }
-    // #1234: a §14 `Instantiator`, resolvable by name only — it is *not* part of the fixed §3e
-    // positional prefix (that arity is an ABI: `_start` reads its caps by index), so a translated
-    // guest is unperturbed and only a guest that asks for `"instantiator"` by name finds one. Spawn
-    // authority is a strict subset of the guest's own reach: a child runs in a window of its own
-    // that the guest's `"budget"` pays for, with a powerbox attenuated to what the parent re-grants
-    // by name. The browser on-ramp grants the same cap under the same
-    // name (`grant_onramp_caps`) so both reference hosts present one frontier (INVARIANTS #14).
-    let inst = h.grant_instantiator();
-    h.register_cap_name("instantiator", inst);
-    // The by-name spawn set (`"budget"`, and `"child"` for a program exporting `_child`), only for
-    // a guest that spawns detached (`temen_ir::spawns_detached`): least authority.
-    if h.self_module_spawns_detached() {
-        h.grant_detached_spawn_caps(win);
-    }
-    v
-}
-
-/// The canonical names of the seven fixed §3e powerbox capabilities, in grant order — the vocabulary a
-/// powerbox guest resolves against via `cap.self` (F7). A name-bound guest
-/// ([`instantiate_with_imports`]) instead resolves its own import names. One list, shared with the
-/// frontends: re-exported from `temen_ir` so the grant order and the emitters' vocabulary cannot drift.
-#[cfg(feature = "legacy-host")]
-const POWERBOX_CAP_NAMES: [&str; 7] = temen_ir::POWERBOX_CAP_NAMES;
 
 /// CALLS.md 5c.1c — does the module spawn §14 children (any `Instantiator` `call.cap`)? A
 /// serving module that also **nests** is the child-serving shape the JIT now runs natively (the
@@ -984,17 +866,6 @@ pub fn conductor(caps: &[&str], argv: &[&str]) -> temen_ir::Module {
         temen_text::parse_module(&conductor_src(caps, argv)).expect("the conductor's text parses");
     temen_verify::verify_module(&m).expect("the conductor verifies");
     m
-}
-
-/// Grant [`conductor`]'s first three args on `host`: an `Instantiator`, `child` as a `Module`, and a
-/// `Budget` unbounded on its own level, which pays for `child`'s window and for what `child` grows
-/// past it (#1909): a phase grows as freely as it would at the root.
-#[cfg(feature = "legacy-host")]
-pub fn grant_conductor(host: &mut Host, child: &temen_ir::Module) -> (i32, i32, i32) {
-    let inst = host.grant_instantiator();
-    let modh = host.grant_module(child);
-    let budget = host.grant_budget(-1, -1, -1);
-    (inst, modh, budget)
 }
 
 /// The [`conductor`]'s own declared window.
@@ -1278,61 +1149,6 @@ fn nif_source(nif: &[u8]) -> Option<&str> {
     core::str::from_utf8(file).ok()
 }
 
-/// Append a trap-time backtrace, and the address the guest faulted on, to a trap message — innermost
-/// frame first. An empty trace leaves the message untouched, so an engine that records none says
-/// nothing rather than printing a bare header.
-///
-/// `bt` and `fault` are **passed in**, not read from
-/// [`temen_interp::last_capture_backtrace`]/[`temen_interp::last_capture_fault_addr`] here: those
-/// thread-locals describe the last *interpreter* run, and a formatter that reaches for them itself
-/// would decorate a JIT trap with a stale trace from some earlier run. The caller knows which run it
-/// is reporting; this only formats.
-///
-/// Public so an op-13 child driver can report its child's trap the same way a top-level run does
-/// (#1591) — the child's frames and its own window-relative address, named from the child's module.
-#[cfg(feature = "legacy-host")]
-pub fn with_backtrace(
-    msg: String,
-    bt: &[temen_interp::IrPc],
-    fault: Option<u64>,
-    m: &Module,
-) -> String {
-    if bt.is_empty() {
-        return msg;
-    }
-    const FRAMES: usize = 12; // the innermost frames are the useful ones; a deep stack is noise
-                              // Name each frame from the module's export table where it can. A linked nim program exports its
-                              // procs under their global names, so most frames resolve to a real symbol — "func 10309" alone
-                              // is a number, `sysFatal.0.sysvq0asl` is a lead.
-    let name_of = |f: u32| -> String {
-        m.exports
-            .iter()
-            .find(|e| e.func == f)
-            .map(|e| format!(" `{}`", e.name))
-            .unwrap_or_default()
-    };
-    let mut out = msg;
-    if let Some(addr) = fault {
-        out.push_str(&format!(
-            "\n--- faulting address: {addr:#x} (window-relative) ---"
-        ));
-    }
-    out.push_str("\n--- guest backtrace (innermost first) ---");
-    for pc in bt.iter().take(FRAMES) {
-        out.push_str(&format!(
-            "\n  func {}{} block {} inst {}",
-            pc.func,
-            name_of(pc.func),
-            pc.block,
-            pc.inst
-        ));
-    }
-    if bt.len() > FRAMES {
-        out.push_str(&format!("\n  … {} more frames", bt.len() - FRAMES));
-    }
-    out
-}
-
 fn trap_err_with_output(msg: String, stdout: &[u8], stderr: &[u8]) -> String {
     const TAIL: usize = 8192; // last N bytes — a runaway guest can produce a lot; the tail is the useful part
     let tail = |b: &[u8]| -> String {
@@ -1393,20 +1209,6 @@ impl Limits {
     /// The fuel these limits grant an activation.
     fn fuel(&self) -> u64 {
         self.fuel.unwrap_or(temen_kernel::DEFAULT_FUEL)
-    }
-
-    /// #2113 — set the root's grant on `host`: its own node's `mem`, `channel`, `spawn` and `maps`
-    /// ceilings.
-    #[cfg(feature = "legacy-host")]
-    fn grant(&self, host: &mut Host) {
-        let ceiling =
-            |v: Option<u64>, default: u64| i64::try_from(v.unwrap_or(default)).unwrap_or(-1);
-        host.set_grant(
-            ceiling(self.mem, temen_interp::DEFAULT_MEM),
-            ceiling(self.channel, temen_interp::DEFAULT_CHANNEL),
-            ceiling(self.spawn, temen_interp::DEFAULT_SPAWN),
-            ceiling(self.maps, temen_interp::DEFAULT_MAPS),
-        );
     }
 }
 
@@ -1473,19 +1275,6 @@ impl RunConfig {
         let env: Vec<&[u8]> = self.env.iter().map(|v| v.as_slice()).collect();
         build_args_blob(&args, &env).map(Some)
     }
-
-    #[cfg(feature = "legacy-host")]
-    fn init_mem(&self) -> Result<Option<Vec<u8>>, String> {
-        let Some(blob) = self.args_blob()? else {
-            return Ok(None);
-        };
-        // #964/#1094: every module reads its args at the guarded base — place the blob where the
-        // module's own `_start` looks (`module_args_base`).
-        let base = temen_ir::module_args_base() as usize;
-        let mut buf = vec![0u8; base + blob.len()];
-        buf[base..].copy_from_slice(&blob);
-        Ok(Some(buf))
-    }
 }
 
 /// #2268 — a run whose activation the process's pool of mappings cannot hold
@@ -1496,22 +1285,6 @@ fn no_room_for_run() -> String {
         TrapKind::ThreadFault
     )
 }
-
-/// A host capability offered to a module's named import (wasm-style import matching, §7). It carries
-/// the `(type_id, op)` the guest's `call.sym "<name>"` lowers to *and* a re-grantable action that
-/// mints the backing handle on a [`Host`]. Re-grantable (a plain `Fn`, not `FnOnce`) because the
-/// differential wrapper grants it on **two** hosts (interpreter + JIT) which must agree; grants are
-/// deterministic, so granting in the same order on both yields the same handle value.
-/// The re-grantable grant action a [`HostCap`] carries: `(host, window_size) -> handle`. The window
-/// size serves window-scoped caps (e.g. `AddressSpace`); most ignore it. `Arc` + `Send`/`Sync` so a
-/// `HostCap` is cheap to clone and the differential wrapper can grant it on either backend's host.
-#[cfg(feature = "legacy-host")]
-type GrantFn = Arc<dyn Fn(&mut Host, u64) -> i32 + Send + Sync>;
-
-/// One grouped host-cap slot's post-binding fixups (`grant_caps`): its import index, the frozen
-/// consumer→native op remap, and the requirement set (names + sigs) retained for `import.attach`.
-#[cfg(feature = "legacy-host")]
-type GroupedSlot = (usize, Arc<[u32]>, Vec<String>, Vec<FuncType>);
 
 /// #2428 — what a [`HostCap::host_proc`]'s `make` mints a handler for, which decides how the state it
 /// makes is charged.
@@ -1525,242 +1298,21 @@ pub enum Mint {
     Inherit,
 }
 
-/// Thin `temen_interp::GuestMem` -> `temen_kernel::GuestMem` adapter used ONLY by the temporary
-/// Stage-3c-B2 `Host` compatibility bridges (`run_with_caps_and_host`, `fs::mem_fs_shared_factory`,
-/// `fs::grant_vm_fs`). Never constructed on native `temen-runtime` (`Bytecode` / `Jit`) runs.
-#[cfg(feature = "legacy-host")]
-struct InterpMemAsKernelMem<'a>(std::sync::Mutex<&'a mut dyn temen_interp::GuestMem>);
-
 // SAFETY: `InterpMemAsKernelMem` is constructed on the stack strictly for the duration of one
 // synchronous `CapHandler::call` invocation on a legacy `Host` thread, and the inner `Mutex`
 // serializes all accesses to the borrowed `GuestMem`. Every `temen_interp::GuestMem`
 // (`Mem`, `SoleMem`, `WindowMem`, `RecordingMem`) holds only owned memory/buffers with no `!Send`
 // thread-local state.
-#[cfg(feature = "legacy-host")]
-unsafe impl Send for InterpMemAsKernelMem<'_> {}
-#[cfg(feature = "legacy-host")]
-unsafe impl Sync for InterpMemAsKernelMem<'_> {}
-
-#[cfg(feature = "legacy-host")]
-impl temen_kernel::GuestMem for InterpMemAsKernelMem<'_> {
-    fn window_size(&self) -> u64 {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .window_size()
-    }
-
-    fn reserved_size(&self) -> u64 {
-        self.window_size()
-    }
-
-    fn page_size(&self) -> u64 {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .page_size()
-            .max(1) as u64
-    }
-
-    fn read_bytes(&self, offset: u64, out: &mut [u8]) -> Result<(), temen_kernel::Trap> {
-        let bytes = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .read_bytes(offset, out.len() as u64)
-            .ok_or(temen_kernel::Trap::MemoryFault)?;
-        out.copy_from_slice(&bytes);
-        Ok(())
-    }
-
-    fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>, temen_kernel::Trap> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .read_bytes(offset, len)
-            .ok_or(temen_kernel::Trap::MemoryFault)
-    }
-
-    fn write_bytes(&self, offset: u64, src: &[u8]) -> Result<(), temen_kernel::Trap> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write_bytes(offset, src)
-            .ok_or(temen_kernel::Trap::MemoryFault)
-    }
-
-    fn protect(
-        &self,
-        offset: u64,
-        len: u64,
-        prot: temen_kernel::PageProt,
-    ) -> Result<(), temen_kernel::Trap> {
-        let bits = match prot {
-            temen_kernel::PageProt::None => 0,
-            temen_kernel::PageProt::Ro => 1,
-            temen_kernel::PageProt::Rw => 3,
-        };
-        let rc = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .protect(offset, len, bits);
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(temen_kernel::Trap::MemoryFault)
-        }
-    }
-
-    fn grow(&self, new_size: u64) -> Result<u64, temen_kernel::Trap> {
-        let prev = self.window_size();
-        if new_size <= prev {
-            Ok(prev)
-        } else {
-            Err(temen_kernel::Trap::MemoryFault)
-        }
-    }
-
-    fn page_runs(&self) -> Vec<temen_kernel::PageRun> {
-        Vec::new()
-    }
-}
-
-#[cfg(feature = "legacy-host")]
-fn map_kernel_trap_to_interp(t: temen_kernel::Trap) -> temen_interp::Trap {
-    match t {
-        temen_kernel::Trap::OutOfFuel | temen_kernel::Trap::Killed => temen_interp::Trap::OutOfFuel,
-        temen_kernel::Trap::DivByZero => temen_interp::Trap::DivByZero,
-        temen_kernel::Trap::IntOverflow => temen_interp::Trap::IntOverflow,
-        temen_kernel::Trap::MemoryFault => temen_interp::Trap::MemoryFault,
-        temen_kernel::Trap::StackOverflow => temen_interp::Trap::StackOverflow,
-        temen_kernel::Trap::IndirectCallType => temen_interp::Trap::IndirectCallType,
-        temen_kernel::Trap::Unreachable => temen_interp::Trap::Unreachable,
-        temen_kernel::Trap::BadConversion => temen_interp::Trap::BadConversion,
-        temen_kernel::Trap::CapFault => temen_interp::Trap::CapFault,
-        temen_kernel::Trap::Exit(code) => temen_interp::Trap::Exit(code),
-        temen_kernel::Trap::FiberFault => temen_interp::Trap::FiberFault,
-        temen_kernel::Trap::ThreadFault => temen_interp::Trap::ThreadFault,
-        temen_kernel::Trap::Malformed => temen_interp::Trap::Malformed,
-    }
-}
-
-#[cfg(feature = "legacy-host")]
-struct SharedMemAsInterpBacking {
-    mem: temen_runtime::SharedMem,
-    outside_writers: bool,
-}
-
-#[cfg(feature = "legacy-host")]
-impl temen_interp::SharedBacking for SharedMemAsInterpBacking {
-    fn size(&self) -> u64 {
-        self.mem.len()
-    }
-    fn read_byte(&self, off: u64) -> u8 {
-        let mut b = [0u8; 1];
-        self.mem.read_into(off, &mut b);
-        b[0]
-    }
-    fn write_byte(&self, off: u64, b: u8) {
-        self.mem.write_from(off, &[b]);
-    }
-    fn atomic(&self, off: u64, width: u32, f: &mut dyn FnMut(u64) -> Option<u64>) -> u64 {
-        loop {
-            let old = self.mem.atomic_load(off, width);
-            match f(old) {
-                None => return old,
-                Some(new) => {
-                    if self.mem.atomic_cmpxchg(off, width, old, new) == old {
-                        return old;
-                    }
-                }
-            }
-        }
-    }
-    fn os_fd(&self) -> Option<i32> {
-        self.mem.os_fd()
-    }
-    fn os_section(&self) -> Option<isize> {
-        self.mem.os_section()
-    }
-    fn outside_writers(&self) -> bool {
-        self.outside_writers
-    }
-}
-
-#[cfg(feature = "legacy-host")]
-pub(crate) fn cap_handler_as_host_proc(handler: Arc<dyn temen_runtime::CapHandler>) -> HostProc {
-    Box::new(
-        move |op: u32,
-              args: &[i64],
-              out: &mut [i64],
-              mem: Option<&mut dyn temen_interp::GuestMem>,
-              minter: Option<&mut dyn temen_interp::RegionMinter>| {
-            let adapter = mem.map(|m| InterpMemAsKernelMem(std::sync::Mutex::new(m)));
-            let mem_arg: Option<&dyn temen_kernel::GuestMem> =
-                adapter.as_ref().map(|a| a as &dyn temen_kernel::GuestMem);
-            match handler.call_ex(
-                temen_kernel::DomainId(0),
-                temen_kernel::ContextId(0),
-                0,
-                cap_id::HOST_PROC,
-                op,
-                args,
-                mem_arg,
-            ) {
-                temen_runtime::CapResult::Kernel(temen_kernel::CapOutcome::Ready(vals)) => {
-                    temen_interp::put_results(out, &vals)
-                }
-                temen_runtime::CapResult::ReadyInline(vals, len) => {
-                    let n = usize::from(len).min(vals.len());
-                    temen_interp::put_results(out, &vals[..n])
-                }
-                temen_runtime::CapResult::MintSharedRegion {
-                    mem,
-                    outside_writers,
-                } => {
-                    let val = match minter {
-                        Some(m) => m.grant_region(Arc::new(SharedMemAsInterpBacking {
-                            mem,
-                            outside_writers,
-                        })) as i64,
-                        None => temen_ir::errno::EINVAL,
-                    };
-                    temen_interp::put_results(out, &[val])
-                }
-                temen_runtime::CapResult::Kernel(temen_kernel::CapOutcome::Trap(t)) => {
-                    Err(map_kernel_trap_to_interp(t))
-                }
-                _ => Err(temen_interp::Trap::CapFault),
-            }
-        },
-    )
-}
 
 #[derive(Clone)]
 pub struct HostCap {
     type_id: u32,
-    #[cfg_attr(not(feature = "legacy-host"), allow(dead_code))]
+    #[allow(dead_code)]
     op: u32,
-    #[cfg(feature = "legacy-host")]
-    grant: GrantFn,
     /// Phase-2 (IMPORTS.md): a **template-only** capability for a `rebindable` import — declares
     /// the slot's `(type_id, op)` interface but grants nothing at instantiation (the slot starts
     /// empty; the guest fills it with `import.attach`). Built by [`HostCap::template`].
     unbound: bool,
-    /// §3.2 (IMPORTS.md): a **wired interface offer** — the slot binds to op `op` of a guest
-    /// `impl` export instead of a host-native capability. When set, `type_id` is unused (the
-    /// interface id is interned per-host at wiring) and `grant` is never called. Built by
-    /// [`HostCap::offer_func`]; signature-checked structurally, fail-closed, at
-    /// [`instantiate_with_imports`].
-    #[cfg(feature = "legacy-host")]
-    offer: Option<OfferBinding>,
-    /// §3.5 (IMPORTS.md): a **grouped host-native provider** — the slot binds a *whole
-    /// interface* served by one host handle, its ops in the handle's native op order. When set,
-    /// `grant` mints the handle and this shape (op names + signatures) is coverage-matched
-    /// against the consumer's grouped requirement at instantiation. Built by [`HostCap::iface`].
-    #[cfg(feature = "legacy-host")]
-    iface: Option<Arc<Vec<(String, temen_ir::FuncType)>>>,
     /// Stage 3b-1 native `temen-runtime` grant descriptor (populated for all built-in constructors
     /// and `temen-posix`, `None` only for opaque `HostCap::custom` / `host_proc_region`).
     pub(crate) runtime_grant: Option<runtime_bridge::RuntimeGrant>,
@@ -1821,138 +1373,6 @@ impl IfaceShape {
     }
 }
 
-/// The state a [`HostCap::offer_func`] carries: the offering module's function table and the
-/// offer's per-op funcidx list (both shared, cheap to clone per host), plus which op this
-/// import name selects.
-#[cfg(feature = "legacy-host")]
-#[derive(Clone)]
-struct OfferBinding {
-    funcs: Arc<[temen_ir::Func]>,
-    /// #922 — the offering module's type section, so `wire_offer_func` can carry it into the
-    /// minted offer entry (the offer's residual funcs reference interned call type indices).
-    types: Arc<[temen_ir::TypeEntry]>,
-    ops: Arc<[u32]>,
-    op: u32,
-    /// §3.2 v2: `Some` = an **instanced** offer ([`HostCap::offer_proc`]) — the provider
-    /// module whose memory declaration + data segments seed a persistent provider domain,
-    /// wired per host with `Host::wire_offer_proc` (each run's fresh host gets a fresh
-    /// provider instance, so backends stay in differential lockstep). `None` = a v1 pure
-    /// offer ([`HostCap::offer_func`]).
-    provider: Option<Arc<Module>>,
-    /// CALLS.md increment 7 — the instanced offer's concurrency policy (`Single` unless wired via
-    /// [`HostCap::offer_proc_threaded`]); inert for a pure offer.
-    policy: temen_interp::OfferPolicy,
-}
-
-/// What makes a host capability's handler and its [`CapState`](temen_interp::CapState) (#1699) at
-/// a grant, handed the node of the domain it is granted to, which pays for what the guest grows its
-/// state by (#2306).
-#[cfg(feature = "legacy-host")]
-type MakeHostProc = dyn Fn(&NodeRef) -> (HostProc, temen_interp::CapState) + Send + Sync;
-
-/// #1645 — a **shared** `host_proc` slot: ONE powerbox entry serving many import slots.
-///
-/// [`HostCap::host_proc`] and its forkable sibling grant a fresh entry per slot, which is right for
-/// an independent capability and wrong for a **personality**. A provider with real per-process
-/// state must occupy exactly one entry, because two core mechanisms are *entry*-scoped while the
-/// thing they configure is *domain*-scoped:
-///
-/// - `Host::fork_powerbox` runs the fork factory once per entry, so N entries mint N processes for
-///   one twin — N fd tables, N cwds, all behind one pid;
-/// - `Scheduler::wire_signal_doors` installs the domain's wake/stop/kill/**park-request** closures
-///   on the *single* signal source one of those N happened to supply, so the handlers of the other
-///   N-1 fire a door that writes into nobody's cell.
-///
-/// That is #1635: nimsem's twin got sixteen `Proc`s, its `execve` fired the **parent's** door, and
-/// the parent later image-replaced itself with the command. temen-posix now dedupes by pid
-/// defensively (#1644), but the premise is what this type removes.
-///
-/// An entry is not a capability — `(entry, op)` is. So one entry serves `read`, `write`, `fork`,
-/// `execve` … through as many [`HostCap::host_proc_shared`] slots as the module declares, each
-/// keeping its own op, exactly as the manifest path's published vtable does over one handle.
-///
-/// The slot grants on first use **per `Host`** (keyed by `Host::domain_id`, so a run's interp and
-/// JIT hosts each get their own entry) and returns that handle for every later slot. Cloning is a
-/// cheap `Arc` bump and shares the memo — clones of one slot are one slot.
-#[cfg(feature = "legacy-host")]
-#[derive(Clone)]
-pub struct SharedHostProc {
-    make: Arc<MakeHostProc>,
-    fork: temen_interp::HostProcFork,
-    /// `(domain_id, handle)` per `Host` this slot has been granted on. A `Vec` because the count is
-    /// one or two (interp, JIT) for the life of an `Imports`, and a linear scan says so.
-    granted: Arc<Mutex<Vec<(u64, i32)>>>,
-    /// When constructed via [`SharedHostProc::posix`], carries the shared [`temen_posix::Posix`]
-    /// so `HostCap::host_proc_shared` routes natively onto `temen-runtime`'s `PosixCapHandler` and
-    /// Cranelift `TransformOpts::fork` auto-instrumentation.
-    posix: Option<temen_posix::Posix>,
-}
-
-#[cfg(feature = "legacy-host")]
-impl SharedHostProc {
-    /// A slot over `make` (the provider's handler factory, each mint with its [`CapState`], #1699,
-    /// and paid for by the node it is handed, #2306) and `fork` (its own fork factory — the
-    /// per-process split a personality needs; see [`HostCap::host_proc_forkable`]).
-    ///
-    /// [`CapState`]: temen_interp::CapState
-    pub fn new(
-        make: impl Fn(&NodeRef) -> (temen_interp::HostProc, temen_interp::CapState)
-            + Send
-            + Sync
-            + 'static,
-        fork: temen_interp::HostProcFork,
-    ) -> Self {
-        Self {
-            make: Arc::new(make),
-            fork,
-            granted: Arc::new(Mutex::new(Vec::new())),
-            posix: None,
-        }
-    }
-
-    /// A [`SharedHostProc`] backed by a [`temen_posix::Posix`] personality: routes natively onto
-    /// `temen-runtime`'s `PosixCapHandler` (including Cranelift `fork()` auto-instrumentation) on
-    /// `Backend::Bytecode` and `Backend::Jit`.
-    pub fn posix(
-        posix: &temen_posix::Posix,
-        make: impl Fn() -> (temen_interp::HostProc, temen_interp::CapState) + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            make: Arc::new(move |_| make()),
-            fork: temen_posix::cap_fork_factory(posix),
-            granted: Arc::new(Mutex::new(Vec::new())),
-            posix: Some(posix.clone()),
-        }
-    }
-
-    /// This slot's entry on `host`, granting it if this is the first slot to ask. Idempotent per
-    /// host — every later caller gets the same handle. Embedders call it directly to reach the
-    /// entry for something handle-shaped that is not an import binding (temen-run's nim lane
-    /// publishes the personality's op vtable on it, so an exec'd image's `__px_`-linked manifest
-    /// binds against this same entry).
-    pub fn install(&self, host: &mut Host) -> i32 {
-        let dom = host.domain_id();
-        let mut g = self.granted.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, h)) = g.iter().find(|(d, _)| *d == dom) {
-            return *h;
-        }
-        let (f, state) = (self.make)(&host.own_node());
-        let handle = host.grant_host_proc(
-            HostProcGrant::new(ProcHandler::Sync(f), state).forkable(Arc::clone(&self.fork)),
-        );
-        if let Some(ref p) = self.posix {
-            let (door, armed) = temen_posix::cap_signal_source(p);
-            host.set_signal_source(door, armed);
-            host.push_exec_remap_hook(temen_posix::cap_exec_remap_hook(p));
-            let (names, sigs) = temen_posix::cap_vtable();
-            host.set_host_proc_vtable(handle, names, sigs);
-            p.grant_registered_modules(host);
-        }
-        g.push((dom, handle));
-        handle
-    }
-}
-
 impl HostCap {
     /// **Install this host-native capability into `host`** and return its handle — the same grant
     /// [`Instance::run_with_caps`] applies for an `extra_caps` entry, exposed so a caller wiring a §14
@@ -1971,13 +1391,7 @@ impl HostCap {
         HostCap {
             type_id,
             op,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|_, _| -1),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_grant),
         }
     }
@@ -1994,23 +1408,12 @@ impl HostCap {
         )
     }
 
-    #[cfg(feature = "legacy-host")]
-    pub fn install(&self, host: &mut Host, win: u64) -> i32 {
-        (self.grant)(host, win)
-    }
-
     /// A `Stream` write endpoint (stdout): `write(buf, len)` is op 1.
     pub fn stdout() -> HostCap {
         HostCap {
             type_id: cap_id::STREAM,
             op: 1,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|h, _| h.grant_stream(StreamRole::Out)),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::Std {
                 type_id: cap_id::STREAM,
                 inner_handle: temen_runtime::std_caps::STD_HANDLE_STDOUT,
@@ -2023,13 +1426,7 @@ impl HostCap {
         HostCap {
             type_id: cap_id::STREAM,
             op: 0,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|h, _| h.grant_stream(StreamRole::In)),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::Std {
                 type_id: cap_id::STREAM,
                 inner_handle: temen_runtime::std_caps::STD_HANDLE_STDIN,
@@ -2042,13 +1439,7 @@ impl HostCap {
         HostCap {
             type_id: cap_id::EXIT,
             op: 0,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|h, _| h.grant_exit()),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::Std {
                 type_id: cap_id::EXIT,
                 inner_handle: temen_runtime::std_caps::STD_HANDLE_EXIT,
@@ -2061,13 +1452,7 @@ impl HostCap {
         HostCap {
             type_id: cap_id::CLOCK,
             op: 0,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|h, _| h.grant_clock()),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::Std {
                 type_id: cap_id::CLOCK,
                 inner_handle: temen_runtime::std_caps::STD_HANDLE_CLOCK,
@@ -2080,13 +1465,7 @@ impl HostCap {
         HostCap {
             type_id: cap_id::ADDRESS_SPACE,
             op,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|h, _| h.grant_memory()),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::AddressSpace { op }),
         }
     }
@@ -2096,13 +1475,7 @@ impl HostCap {
         HostCap {
             type_id: cap_id::ADDRESS_SPACE,
             op,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|h, win| h.grant_address_space(0, win)),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::AddressSpaceWindow { op }),
         }
     }
@@ -2112,13 +1485,7 @@ impl HostCap {
         HostCap {
             type_id: cap_id::INSTANTIATOR,
             op: 0,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|h, _| h.grant_instantiator()),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::Instantiator),
         }
     }
@@ -2128,13 +1495,7 @@ impl HostCap {
         HostCap {
             type_id: cap_id::MODULE_LOADER,
             op: 0,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|h, _| grant_module_loader(h)),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::ModuleLoader),
         }
     }
@@ -2142,18 +1503,10 @@ impl HostCap {
     /// A pre-verified `Module` capability (`cap_id::MODULE`) usable as a §14 child image or
     /// `exec_module` target.
     pub fn module(module: Arc<Module>) -> HostCap {
-        #[cfg(feature = "legacy-host")]
-        let m_legacy = Arc::clone(&module);
         HostCap {
             type_id: cap_id::MODULE,
             op: 0,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(move |h, _| h.grant_module(&m_legacy)),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::Module(module)),
         }
     }
@@ -2170,161 +1523,13 @@ impl HostCap {
         HostCap {
             type_id: cap_id::HOST_PROC,
             op,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(move |h, _| {
-                let fork: temen_interp::HostProcFork = Arc::new({
-                    let make = Arc::clone(&make);
-                    move |_pid| {
-                        let proc_fn = cap_handler_as_host_proc(make());
-                        Some(temen_interp::ForkedProc::shared(
-                            ProcHandler::Minting(proc_fn),
-                            temen_interp::CapState::Uncaptured,
-                        ))
-                    }
-                });
-                let proc_fn = cap_handler_as_host_proc(make());
-                h.grant_host_proc(
-                    HostProcGrant::new(
-                        ProcHandler::Minting(proc_fn),
-                        temen_interp::CapState::Uncaptured,
-                    )
-                    .forkable(fork),
-                )
-            }),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::CapHandler {
                 op,
                 make: rt_make,
                 shared_key: None,
             }),
         }
-    }
-
-    /// Legacy `HostProc` capability (retired in Stage 3c-B4).
-    #[cfg(feature = "legacy-host")]
-    pub fn host_proc(
-        op: u32,
-        make: impl Fn(&NodeRef, Mint) -> Option<(HostProc, temen_interp::CapState)>
-            + Send
-            + Sync
-            + 'static,
-    ) -> HostCap {
-        let make = Arc::new(make);
-        let rt_make = Arc::clone(&make);
-        HostCap {
-            type_id: cap_id::HOST_PROC,
-            op,
-            grant: Arc::new(move |h, _| {
-                let payer = h.own_node();
-                let fork: temen_interp::HostProcFork = Arc::new({
-                    let (make, payer) = (Arc::clone(&make), payer.clone());
-                    move |_pid| {
-                        let (h, state) = make(&payer, Mint::Inherit)?;
-                        Some(temen_interp::ForkedProc::shared(
-                            ProcHandler::Sync(h),
-                            state,
-                        ))
-                    }
-                });
-                let (f, state) = make(&payer, Mint::Grant).expect("a grant always mints");
-                h.grant_host_proc(HostProcGrant::new(ProcHandler::Sync(f), state).forkable(fork))
-            }),
-            unbound: false,
-            offer: None,
-            iface: None,
-            runtime_grant: Some(runtime_bridge::RuntimeGrant::ExternalProc {
-                op,
-                make: Arc::new(move || {
-                    let node = Host::new().own_node();
-                    rt_make(&node, Mint::Grant).expect("a grant always mints").0
-                }),
-                shared_key: None,
-            }),
-        }
-    }
-
-    /// Legacy forkable `HostProc` capability (retired in Stage 3c-B4).
-    #[cfg(feature = "legacy-host")]
-    pub fn host_proc_forkable(
-        op: u32,
-        make: impl Fn(&NodeRef) -> (HostProc, temen_interp::CapState) + Send + Sync + 'static,
-        fork: temen_interp::HostProcFork,
-    ) -> HostCap {
-        let make = Arc::new(make);
-        let rt_make = Arc::clone(&make);
-        HostCap {
-            type_id: cap_id::HOST_PROC,
-            op,
-            grant: Arc::new(move |h, _| {
-                let (f, state) = make(&h.own_node());
-                h.grant_host_proc(
-                    HostProcGrant::new(ProcHandler::Sync(f), state).forkable(Arc::clone(&fork)),
-                )
-            }),
-            unbound: false,
-            offer: None,
-            iface: None,
-            runtime_grant: Some(runtime_bridge::RuntimeGrant::ExternalProc {
-                op,
-                make: Arc::new(move || {
-                    let node = Host::new().own_node();
-                    rt_make(&node).0
-                }),
-                shared_key: None,
-            }),
-        }
-    }
-
-    /// Legacy shared `HostProc` slot (retired in Stage 3c-B4).
-    #[cfg(feature = "legacy-host")]
-    pub fn host_proc_shared(op: u32, slot: &SharedHostProc) -> HostCap {
-        let slot = slot.clone();
-        let shared_key = Arc::as_ptr(&slot.granted) as usize;
-        let rt_make = Arc::clone(&slot.make);
-        let runtime_grant = if let Some(ref posix) = slot.posix {
-            Some(runtime_bridge::RuntimeGrant::PosixOp {
-                posix: posix.clone(),
-                op,
-            })
-        } else {
-            Some(runtime_bridge::RuntimeGrant::ExternalProc {
-                op,
-                make: Arc::new(move || {
-                    let node = Host::new().own_node();
-                    rt_make(&node).0
-                }),
-                shared_key: Some(shared_key),
-            })
-        };
-        HostCap {
-            type_id: cap_id::HOST_PROC,
-            op,
-            grant: Arc::new(move |h, _| slot.install(h)),
-            unbound: false,
-            offer: None,
-            iface: None,
-            runtime_grant,
-        }
-    }
-
-    /// Legacy per-op forkable POSIX `HostCap` (use [`HostCap::posix_op`] instead).
-    #[cfg(feature = "legacy-host")]
-    pub fn posix_op_forkable(
-        posix: &temen_posix::Posix,
-        op: u32,
-        make: impl Fn() -> (HostProc, temen_interp::CapState) + Send + Sync + 'static,
-    ) -> HostCap {
-        let mut cap =
-            Self::host_proc_forkable(op, move |_| make(), temen_posix::cap_fork_factory(posix));
-        cap.runtime_grant = Some(runtime_bridge::RuntimeGrant::PosixOp {
-            posix: posix.clone(),
-            op,
-        });
-        cap
     }
 
     /// One end of a pre-granted core pipe (`cap_id::STREAM`) backed by a shared `pipe_group`
@@ -2341,47 +1546,6 @@ impl HostCap {
                 op,
             },
         )
-    }
-
-    /// Legacy mmap-capable `HostProc` (retired in Stage 3c-B4).
-    #[cfg(feature = "legacy-host")]
-    pub fn host_proc_region(
-        op: u32,
-        make: impl Fn(&NodeRef) -> (temen_interp::HostProc, temen_interp::CapState)
-            + Send
-            + Sync
-            + 'static,
-    ) -> HostCap {
-        HostCap {
-            type_id: cap_id::HOST_PROC,
-            op,
-            grant: Arc::new(move |h, _| {
-                let (f, state) = make(&h.own_node());
-                h.grant_host_proc(HostProcGrant::new(ProcHandler::Minting(f), state))
-            }),
-            unbound: false,
-            offer: None,
-            iface: None,
-            runtime_grant: None,
-        }
-    }
-
-    /// Legacy custom `Host` grant escape hatch (retired in Stage 3c-B4).
-    #[cfg(feature = "legacy-host")]
-    pub fn custom(
-        type_id: u32,
-        op: u32,
-        grant: impl Fn(&mut Host, u64) -> i32 + Send + Sync + 'static,
-    ) -> HostCap {
-        HostCap {
-            type_id,
-            op,
-            grant: Arc::new(grant),
-            unbound: false,
-            offer: None,
-            iface: None,
-            runtime_grant: None,
-        }
     }
 
     /// A host-answered capability backed by `temen-runtime`'s [`temen_runtime::DeclaredCapHub`].
@@ -2406,19 +1570,7 @@ impl HostCap {
         HostCap {
             type_id: cap_id::BUDGET,
             op: 0,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(move |h, _| {
-                h.grant_budget(
-                    fuel.map_or(-1, |v| v as i64),
-                    mem.map_or(-1, |v| v as i64),
-                    tasks.map_or(-1, |v| v as i64),
-                )
-            }),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::Budget { fuel, mem, tasks }),
         }
     }
@@ -2431,22 +1583,11 @@ impl HostCap {
     /// DESIGN.md §22 — native `Jit` capability grant (`table_log2` dispatch-table reservation and
     /// `(max_units, max_bytes)` quota).
     pub fn jit(module: Arc<Module>, table_log2: u8, max_units: u32, max_bytes: u64) -> HostCap {
-        #[cfg(not(feature = "legacy-host"))]
         let _ = &module;
         HostCap {
             type_id: cap_id::JIT,
             op: 0,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(move |h, _| {
-                let handle = grant_jit(h, &module, table_log2);
-                h.set_jit_quota(max_units, max_bytes);
-                handle
-            }),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::Jit {
                 table_log2,
                 max_units,
@@ -2465,20 +1606,7 @@ impl HostCap {
         Some(HostCap {
             type_id: 0,
             op,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|_, _| -1),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: Some(OfferBinding {
-                funcs: provider.funcs.clone().into(),
-                types: provider.types.clone().into(),
-                ops: e.ops.clone().into(),
-                op,
-                provider: None,
-                policy: temen_interp::OfferPolicy::Single,
-            }),
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::PureOffer {
                 provider: Arc::new(provider.clone()),
                 export_idx,
@@ -2513,31 +1641,11 @@ impl HostCap {
         if op as usize >= e.ops.len() {
             return None;
         }
-        #[cfg(feature = "legacy-host")]
-        let policy = match force {
-            Some(temen_runtime::OfferPolicy::Threaded) => temen_interp::OfferPolicy::Threaded,
-            Some(temen_runtime::OfferPolicy::Single) => temen_interp::OfferPolicy::Single,
-            None if e.threaded => temen_interp::OfferPolicy::Threaded,
-            None => temen_interp::OfferPolicy::Single,
-        };
         let prov_arc = Arc::new(provider.clone());
         Some(HostCap {
             type_id: 0,
             op,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|_, _| -1),
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: Some(OfferBinding {
-                funcs: provider.funcs.clone().into(),
-                types: provider.types.clone().into(),
-                ops: e.ops.clone().into(),
-                op,
-                provider: Some(Arc::clone(&prov_arc)),
-                policy,
-            }),
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::AnimatedOffer {
                 provider: prov_arc,
                 export_idx,
@@ -2545,25 +1653,6 @@ impl HostCap {
                 policy: force,
             }),
         })
-    }
-
-    /// §3.5 (IMPORTS.md): grouped host-native provider (`legacy-host`).
-    #[cfg(feature = "legacy-host")]
-    pub fn iface(
-        shape: &IfaceShape,
-        grant: impl Fn(&mut Host, u64) -> i32 + Send + Sync + 'static,
-    ) -> HostCap {
-        let grant: GrantFn = Arc::new(grant);
-        let ops = Arc::new(shape.ops.clone());
-        HostCap {
-            type_id: 0,
-            op: 0,
-            grant: Arc::clone(&grant),
-            unbound: false,
-            offer: None,
-            iface: Some(Arc::clone(&ops)),
-            runtime_grant: Some(runtime_bridge::RuntimeGrant::Iface { shape: ops, grant }),
-        }
     }
 
     /// §3.5 (IMPORTS.md): native grouped host-native interface provider wrapping an existing
@@ -2594,13 +1683,7 @@ impl HostCap {
         HostCap {
             type_id: 0,
             op: 0,
-            #[cfg(feature = "legacy-host")]
-            grant: inner.grant,
             unbound: false,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: Some(ops),
             runtime_grant: Some(runtime_grant),
         }
     }
@@ -2609,8 +1692,6 @@ impl HostCap {
     fn iface_shape(&self) -> Option<&[(String, temen_ir::FuncType)]> {
         match &self.runtime_grant {
             Some(runtime_bridge::RuntimeGrant::IfaceNative { shape, .. }) => Some(shape),
-            #[cfg(feature = "legacy-host")]
-            Some(runtime_bridge::RuntimeGrant::Iface { shape, .. }) => Some(shape),
             _ => None,
         }
     }
@@ -2620,13 +1701,7 @@ impl HostCap {
         HostCap {
             type_id,
             op,
-            #[cfg(feature = "legacy-host")]
-            grant: Arc::new(|_, _| -1),
             unbound: true,
-            #[cfg(feature = "legacy-host")]
-            offer: None,
-            #[cfg(feature = "legacy-host")]
-            iface: None,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::Template { type_id, op }),
         }
     }
@@ -2666,27 +1741,11 @@ impl Imports {
         let shared_token = Arc::new(());
         let shared_key = Arc::as_ptr(&shared_token) as usize;
         for &(field, op) in fields {
-            #[cfg(feature = "legacy-host")]
-            let provider = cap.clone();
-            #[cfg(feature = "legacy-host")]
-            let module_name = module.to_string();
             let keep_token = Arc::clone(&shared_token);
             let runtime_grant = match &cap.runtime_grant {
                 Some(runtime_bridge::RuntimeGrant::CapHandler { make, .. }) => {
                     let make = Arc::clone(make);
                     Some(runtime_bridge::RuntimeGrant::CapHandler {
-                        op,
-                        make: Arc::new(move || {
-                            let _ = &keep_token;
-                            (make)()
-                        }),
-                        shared_key: Some(shared_key),
-                    })
-                }
-                #[cfg(feature = "legacy-host")]
-                Some(runtime_bridge::RuntimeGrant::ExternalProc { make, .. }) => {
-                    let make = Arc::clone(make);
-                    Some(runtime_bridge::RuntimeGrant::ExternalProc {
                         op,
                         make: Arc::new(move || {
                             let _ = &keep_token;
@@ -2703,19 +1762,6 @@ impl Imports {
                     type_id: cap.type_id,
                     op,
                     unbound: false,
-                    #[cfg(feature = "legacy-host")]
-                    offer: None,
-                    #[cfg(feature = "legacy-host")]
-                    iface: None,
-                    #[cfg(feature = "legacy-host")]
-                    grant: Arc::new(move |h, win| match h.resolve_cap_name(&module_name) {
-                        Some(handle) => handle,
-                        None => {
-                            let handle = (provider.grant)(h, win);
-                            h.register_cap_name(&module_name, handle);
-                            handle
-                        }
-                    }),
                     runtime_grant,
                 },
             );
@@ -3085,33 +2131,6 @@ impl Instance {
         self.hooks.as_ref().map(|h| h.stats)
     }
 
-    /// Grant the mem-hook capability, when this instance carries one. **Must be the first grant on
-    /// `h`** — the instrumented module baked the handle a fresh host's first grant mints; asserted
-    /// fail-closed (a mismatch would make every hook `call.cap` an inert `CapFault`).
-    #[cfg(feature = "legacy-host")]
-    fn grant_mem_hooks(&self, h: &mut Host) {
-        let Some(hooks) = &self.hooks else { return };
-        let mut hook = (hooks.make)();
-        let handle = h.grant_host_proc(HostProcGrant::new(
-            ProcHandler::Sync(Box::new(
-                move |op,
-                      args,
-                      _out,
-                      _mem,
-                      _minter: Option<&mut dyn temen_interp::RegionMinter>| {
-                    let ev = decode_mem_event(op, args).ok_or(Trap::Malformed)?;
-                    hook(ev).map_err(map_kernel_trap_to_interp)?;
-                    Ok(())
-                },
-            )), // The hook observes; the guest reads nothing back from it.
-            temen_interp::CapState::Stateless,
-        ));
-        assert_eq!(
-            handle, hooks.handle,
-            "mem-hook grant must be the first grant on a fresh Host (deterministic handles)"
-        );
-    }
-
     /// Run the named export and return its outcome plus captured stdout/stderr.
     ///
     /// For the powerbox entry (`"_start"`, function 0), the capabilities are auto-granted — the
@@ -3207,72 +2226,6 @@ impl Instance {
         .ok_or_else(|| {
             format!("run_with_caps on {backend:?} requires an unmigrated HostCap::custom")
         })?
-    }
-
-    /// [`run_with_caps`](Instance::run_with_caps), plus a legacy `&mut Host` setup hook.
-    #[cfg(feature = "legacy-host")]
-    pub fn run_with_caps_and_host(
-        &self,
-        backend: Backend,
-        config: &RunConfig,
-        extra_caps: &[(&str, HostCap)],
-        host_setup: Option<&mut dyn FnMut(&mut Host)>,
-    ) -> Result<Run, String> {
-        let owned = self.window_override(config);
-        let m = owned.as_ref().unwrap_or(&self.module);
-        let win = m.memory.map_or(0, |mc| 1u64 << mc.size_log2);
-        let args_blob = config.args_blob()?;
-
-        // Stage 3b-6: route `Bytecode` and `Jit` unconditionally onto `temen-runtime` when no
-        // legacy `&mut Host` setup hook is provided — zero silent fallback to `temen_interp::Host`.
-        if host_setup.is_none() {
-            return runtime_bridge::try_run_instance_native(
-                backend, self, m, config, args_blob, extra_caps, false,
-            )
-            .ok_or_else(|| {
-                format!("run_with_caps on {backend:?} requires an unmigrated HostCap::custom")
-            })?;
-        }
-
-        let init_mem = config.init_mem()?;
-        let backend = if matches!(backend, Backend::Jit) && folds_to_oracle(m) {
-            Backend::Bytecode
-        } else {
-            backend
-        };
-        let mut host = self.powerbox_host(config, win, extra_caps);
-        if matches!(backend, Backend::Bytecode) {
-            host.set_workers(1);
-        }
-        if let Some(setup) = host_setup {
-            setup(&mut host);
-        }
-        let (outcome, rt_notes) = match runtime_bridge::run_host_on_runtime(
-            backend,
-            m,
-            &[],
-            &mut host,
-            &config.limits,
-            init_mem.as_deref(),
-            config.jit_code.as_ref(),
-        ) {
-            Ok(res) => res,
-            Err(e) => {
-                return Err(trap_err_with_output(
-                    e,
-                    &host.stdout_bytes(),
-                    &host.stderr_bytes(),
-                ))
-            }
-        };
-        let mut notes = host.take_notes();
-        notes.extend(rt_notes);
-        Ok(Run {
-            outcome,
-            stdout: host.take_stdout(),
-            stderr: host.take_stderr(),
-            notes,
-        })
     }
 
     /// Run the powerbox entry under the **parallel** driver (THREADS.md 4c): one OS thread per task
@@ -3382,190 +2335,6 @@ impl Instance {
     /// over `temen-runtime::RuntimeDebugSession`.
     pub fn debug_attach(&self, stdin: Vec<u8>, fuel: u64) -> debug::Inspector {
         runtime_bridge::build_debug_inspector(self, stdin, fuel)
-    }
-
-    /// The powerbox host every run of this instance starts from: stdin, the limits, the handoff,
-    /// the module's grants, and each of `extra_caps` under its name. One build for every driver, so
-    /// no driver answers differently what a guest may do (INVARIANTS #15). A caller whose driver
-    /// runs every vCPU on one thread sets its worker count to 1 ([`Host::set_workers`], #2254).
-    #[cfg(feature = "legacy-host")]
-    fn powerbox_host(&self, config: &RunConfig, win: u64, extra_caps: &[(&str, HostCap)]) -> Host {
-        let mut host = Host::new();
-        host.stdin = config.stdin.clone();
-        config.limits.grant(&mut host);
-        host.set_handoff(config.handoff);
-        if let Some(att) = config.attestation {
-            host.set_attestation(temen_interp::Attestation {
-                tier: att.tier,
-                window_exposed: att.window_exposed,
-                freeze_exposed: att.freeze_exposed,
-            });
-        }
-        self.grant_caps(&mut host, win);
-        for (name, cap) in extra_caps {
-            let handle = (cap.grant)(&mut host, win);
-            host.register_cap_name(name, handle);
-        }
-        host
-    }
-
-    #[cfg(feature = "legacy-host")]
-    fn grant_caps(&self, h: &mut Host, win: u64) {
-        // §3.5: register the module's self-referential surface so `call.import.dyn`,
-        // `self.type_id`/`covers`, and `export.handle` resolve host-side.
-        h.set_self_module(&self.module);
-        // Hooks first: the instrumented module bakes the handle of a fresh host's first grant.
-        self.grant_mem_hooks(h);
-        match &self.binding {
-            Some(b) => {
-                // Inert unless a granted cap needs them (region-backed / Jit caps).
-                h.set_region_factory(new_shared_region);
-                h.set_jit_validator(jit_blob_validator);
-                // Grant in import order, and register each grant under the guest's own import name
-                // in the §7 capability-name directory (F7).
-                let mut bindings = Vec::with_capacity(b.order.len());
-                // §3.5 grouped-slot remaps + requirement sets to freeze *after* the bindings are
-                // installed (`set_import_bindings` sizes the remap/req tables): per slot, its
-                // `(index, op remap, requirement names, requirement sigs)`.
-                let mut grouped: Vec<GroupedSlot> = Vec::new();
-                for (i, name) in b.order.iter().enumerate() {
-                    let cap = &b.imports.map[name];
-                    // The declared mode of import `i` (order was captured from `module.imports`,
-                    // same indices).
-                    let rebindable = self
-                        .module
-                        .imports
-                        .get(i)
-                        .is_some_and(|im| im.mode == temen_ir::ImportMode::Rebindable);
-                    // Phase-2 template-only cap: declare the interface, grant nothing — the slot
-                    // starts empty and the guest fills it with `import.attach`. No name
-                    // registration (there is no handle yet).
-                    if cap.unbound {
-                        bindings.push(temen_interp::BoundImport::rebindable(
-                            cap.type_id,
-                            cap.op,
-                            None,
-                        ));
-                        continue;
-                    }
-                    // §3.5 grouped host-native provider: grant the handle, coverage-match the
-                    // consumer's grouped requirement against the provided shape (validated at
-                    // instantiation, so it cannot fail here), and bind the slot to the handle's
-                    // real interned/native `type_id` with the op remap frozen below.
-                    if let Some(shape) = &cap.iface {
-                        let handle = (cap.grant)(h, win);
-                        h.register_cap_name(name, handle);
-                        let tid = h
-                            .type_id_of(handle)
-                            .expect("granted grouped host cap is live");
-                        let req = self
-                            .module
-                            .import_named_ops(i as u32)
-                            .expect("grouped import shape validated at instantiation");
-                        let (rn, rs): (Vec<String>, Vec<FuncType>) = req
-                            .into_iter()
-                            .map(|(n, s)| (n.to_string(), s.clone()))
-                            .unzip();
-                        let sn: Vec<String> = shape.iter().map(|(n, _)| n.clone()).collect();
-                        let ss: Vec<FuncType> = shape.iter().map(|(_, s)| s.clone()).collect();
-                        let remap = temen_interp::coverage_remap(&rn, &rs, &sn, &ss)
-                            .expect("iface coverage validated at instantiation");
-                        let base = remap[0];
-                        bindings.push(if rebindable {
-                            temen_interp::BoundImport::rebindable(tid, base, Some(handle))
-                        } else {
-                            temen_interp::BoundImport::required(tid, base, handle)
-                        });
-                        grouped.push((i, remap, rn, rs));
-                        continue;
-                    }
-                    // §3.2 offer binding: wire the offer into this host's table (interning its
-                    // interface id) and bind the slot to the selected op. The signature check
-                    // already passed at `instantiate_with_imports` (structural, fail-closed), so
-                    // failure here is unreachable for a validated instance.
-                    if let Some(off) = &cap.offer {
-                        let handle = match &off.provider {
-                            // §3.2 v2 instanced offer: a fresh provider instance from the
-                            // module's initial image, per host — backends stay in lockstep.
-                            Some(m) => h.wire_offer_proc_with_policy(m, &off.ops, off.policy),
-                            None => h.wire_offer_func(&off.funcs, &off.types, &off.ops),
-                        }
-                        .expect("offer validated at instantiation");
-                        h.register_cap_name(name, handle);
-                        let declared = self
-                            .module
-                            .import_op_sig(i as u32, 0)
-                            .expect("import shape validated at instantiation");
-                        bindings.push(
-                            h.bound_import_for_impl(handle, off.op, declared, rebindable)
-                                .expect("offer signature validated at instantiation"),
-                        );
-                        continue;
-                    }
-                    let handle = (cap.grant)(h, win);
-                    h.register_cap_name(name, handle);
-                    // §7 F7: also register the **canonical** name for this interface, so a guest can
-                    // name its own capabilities without knowing what it happened to call its imports.
-                    // A guest delegating a cap into a §14 child (#1234) needs exactly this: grant
-                    // lists name caps canonically (`"stdout"`), while a manifest guest's own grants
-                    // are otherwise only reachable as `"write"`. First registration wins, so an
-                    // explicit `"stderr"` import never displaces `"stdout"`.
-                    if let Some(canon) = canonical_cap_name(name) {
-                        if h.resolve_cap_name(canon).is_none() {
-                            h.register_cap_name(canon, handle);
-                        }
-                    }
-                    bindings.push(if rebindable {
-                        temen_interp::BoundImport::rebindable(cap.type_id, cap.op, Some(handle))
-                    } else {
-                        temen_interp::BoundImport::required(cap.type_id, cap.op, handle)
-                    });
-                }
-                // A manifest-carrying instance executes its `call.import`s through this
-                // instantiation-time binding table — entry `i` is import `i`'s resolved
-                // `(type_id, op)` + granted handle.
-                if !self.module.imports.is_empty() {
-                    h.set_import_bindings(bindings);
-                    // Freeze each grouped host-cap slot's op remap + requirement set now that the
-                    // remap/req tables are sized (`call.import slot.op` → remap → native op; a
-                    // later `import.attach` coverage-checks against the requirement).
-                    for (slot, remap, rn, rs) in grouped {
-                        h.set_import_remap(slot, remap);
-                        h.set_import_req(slot, rn, rs);
-                    }
-                }
-            }
-            None => {
-                // Grant + register the full fixed powerbox, then bind the module's manifest slots —
-                // import `i`'s name maps to its `(type_id, op)` via [`default_cap_resolver`] and to
-                // the granted handle by interface (`Stream` disambiguated by op: write→stdout,
-                // read→stdin). The frontend `_start` has no resolve prologue and call sites carry a
-                // vestigial handle: the slot binding IS the dispatch. A name outside the fixed
-                // policy leaves its slot unbound (a dispatch through it is a fail-closed
-                // `CapFault`).
-                let [stdout, stdin, exit, memory, addrspace, jit, stderr] =
-                    grant_powerbox_prefix(h, win);
-                if !self.module.imports.is_empty() {
-                    let granted = temen_ir::PowerboxHandles {
-                        stdout,
-                        stdin,
-                        exit,
-                        memory,
-                        addrspace,
-                        jit: Some(jit),
-                        stderr: Some(stderr),
-                    };
-                    // The one shared powerbox binder (#1524), which refused at
-                    // instantiation every module whose imports this powerbox cannot bind.
-                    h.bind_powerbox_manifest(
-                        &self.module.imports,
-                        &self.module.types,
-                        &temen_interp::powerbox_grant(&granted, &[]),
-                    )
-                    .expect("instantiate refused a manifest the fixed powerbox cannot bind");
-                }
-            }
-        }
     }
 
     /// Run a bare (non-powerbox) export with `args` on both backends, assert they agree, and return
@@ -3766,117 +2535,6 @@ impl Instance {
             }
         }
         Ok(DiffSession { sessions, entry_sp })
-    }
-}
-
-#[cfg(all(test, unix, feature = "legacy-host"))]
-mod file_region_tests {
-    //! The file-backed `SharedRegion` backing (the §4b zero-copy mmap bridge). These pin the
-    //! `SharedBacking` contract on a real file: the host mapping and the file are the same page cache
-    //! (writes through the alias land in the file's bytes and vice versa), and `sync` is a real
-    //! durability barrier. The interpreter's software aliasing and the JIT's `os_fd` mapping are both
-    //! backing-agnostic (they only call `size`/`read_byte`/`write_byte`/`os_fd`), so satisfying the
-    //! contract here is what makes a granted file alias correctly into a window on both backends.
-    use super::*;
-    use std::io::{Read, Seek, SeekFrom, Write};
-
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("temen_file_region_{}_{tag}", std::process::id()))
-    }
-
-    #[test]
-    fn alias_writes_reach_the_file_and_file_writes_are_seen_through_the_alias() {
-        let path = temp_path("rt");
-        let _ = std::fs::remove_file(&path);
-        // A fresh 8 KiB file with a recognizable prefix.
-        {
-            let mut f = std::fs::File::create(&path).unwrap();
-            f.write_all(b"ORIGINAL").unwrap();
-            f.set_len(8192).unwrap();
-        }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let backing = new_file_region(&file, 8192).expect("map file region");
-
-        // 1. The file's existing bytes are visible through the alias (no copy-in, no staleness).
-        let seen: Vec<u8> = (0..8).map(|i| backing.read_byte(i)).collect();
-        assert_eq!(
-            &seen, b"ORIGINAL",
-            "the alias must see the file's current bytes"
-        );
-
-        // 2. A write through the alias lands in the real file's page cache — read it back with a
-        //    fresh fd (pread-style), the path the fs capability uses.
-        for (i, b) in b"REPLACED".iter().enumerate() {
-            backing.write_byte(i as u64, *b);
-        }
-        // Downcast to reach `sync` (the durability barrier); in the bridge the guest drives this via
-        // the fs cap's fsync on the same fd.
-        {
-            let mut probe = std::fs::File::open(&path).unwrap();
-            let mut buf = [0u8; 8];
-            probe.read_exact(&mut buf).unwrap();
-            assert_eq!(
-                &buf, b"REPLACED",
-                "alias writes must be visible on the same OS file"
-            );
-        }
-
-        // 3. A write to the file through a *different* fd is seen through the alias (coherent page
-        //    cache — the property that lets fs-cap pread/pwrite and the map share one file).
-        {
-            let mut w = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            w.seek(SeekFrom::Start(0)).unwrap();
-            w.write_all(b"FROMFILE").unwrap();
-            w.flush().unwrap();
-        }
-        let seen2: Vec<u8> = (0..8).map(|i| backing.read_byte(i)).collect();
-        assert_eq!(
-            &seen2, b"FROMFILE",
-            "a file write must be visible through the alias"
-        );
-
-        // 4. `size` is the logical region length; out-of-range reads are 0 (never a host OOB).
-        assert_eq!(backing.size(), 8192);
-        assert_eq!(backing.read_byte(8192), 0);
-        assert_eq!(backing.read_byte(u64::MAX), 0);
-
-        // 5. `os_fd` is the file's fd (what a flat-window backend mmaps for real aliasing).
-        assert!(
-            backing.os_fd().is_some(),
-            "a file backing exposes its fd for MAP_SHARED aliasing"
-        );
-
-        drop(backing);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn new_file_region_grows_a_short_file_to_avoid_faulting_past_eof() {
-        // A file shorter than the requested region is grown so a whole-page MAP_SHARED never faults.
-        let path = temp_path("grow");
-        let _ = std::fs::remove_file(&path);
-        std::fs::File::create(&path).unwrap(); // zero-length
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let backing = new_file_region(&file, 4096).expect("map file region");
-        // The whole region is addressable (reads return the zero-fill, not a fault).
-        assert_eq!(backing.read_byte(0), 0);
-        assert_eq!(backing.read_byte(4095), 0);
-        backing.write_byte(4095, 0xAB);
-        assert_eq!(backing.read_byte(4095), 0xAB);
-        assert!(
-            std::fs::metadata(&path).unwrap().len() >= 4096,
-            "file grown to cover the mapping"
-        );
-        drop(backing);
-        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -4138,5 +2796,49 @@ mod nim_module_suffix_tests {
             nim_module_suffix("lib/system/basic_types.nim", &["other"]),
             nim_module_suffix("lib/system/basic_types.nim", &[])
         );
+    }
+}
+
+#[cfg(test)]
+mod held {
+    mod tests {
+        /// #2990 — calling into a held domain after it ended is refused with `CAP_REVOKED`
+        /// (`-EBADF`), touching nothing of the closed run. (Filtered by CI's `asan-held` lane.)
+        #[test]
+        fn a_call_through_the_site_after_the_run_returned_reads_nothing_of_the_run() {
+            let m = temen_text::parse_module(
+                "memory 16
+type 0 func () -> (i64)
+type 1 interface { one: 0 }
+export 0 interface \"svc\" 1 { one: 0 }
+func () -> (i64) {
+block 0 () {
+  vr = i64.const 1
+  return vr
+  }
+}
+",
+            )
+            .expect("parse");
+            temen_verify::verify_module(&m).expect("verify");
+            let engine = temen_runtime::compile_cranelift(&m).expect("compile");
+            let cfg = temen_runtime::RunConfig {
+                mode: temen_runtime::RunMode::Parallel,
+                held: true,
+                ..temen_runtime::RunConfig::default()
+            };
+            let mut session = temen_runtime::DomainSession::new(engine, cfg).expect("session");
+            assert_eq!(session.start_held(0, &[]), Ok(vec![1]));
+            assert_eq!(session.finish_held(), None);
+            assert!(session.is_held_closed());
+            let mut fuel = u64::MAX;
+            for _ in 0..8 {
+                assert_eq!(
+                    session.call_held(0, 0, &[], &mut fuel),
+                    temen_runtime::HeldCallOutcome::Failed(temen_ir::errno::EBADF),
+                    "a call into a dead domain is refused"
+                );
+            }
+        }
     }
 }

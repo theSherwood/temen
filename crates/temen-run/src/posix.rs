@@ -8,8 +8,6 @@
 //! `__vm_host_call(__vm_cap_resolve("posix"), OP_*, a, b, c, d)`.
 
 use crate::HostCap;
-#[cfg(feature = "legacy-host")]
-pub use temen_posix::grant;
 use temen_posix::Posix;
 
 /// Build the POSIX personality as a named powerbox capability. Returns the [`HostCap`] to grant (e.g.

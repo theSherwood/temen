@@ -25,7 +25,7 @@
 //! Interp only: the serve-loop / caller-parking substrate `fork()` rides is eval-loop-only (as for
 //! every `clone_caller` test).
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, SpawnRec};

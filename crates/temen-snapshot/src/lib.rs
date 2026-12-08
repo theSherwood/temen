@@ -7,8 +7,6 @@
 //!   wasm32-clean, covers sparse `PageMap` `#2628`, uniform `ServeHandler` durable slots `#2804`,
 //!   multi-context threads/fibers/§14 detached children/twins/pipes/regions/3-dim `BudgetTree`
 //!   `#2533`).
-//! - Legacy `temen-interp` codec (re-exported under default feature `interp`, retired in Stage 3
-//!   `#3191`).
 
 #![forbid(unsafe_code)]
 
@@ -23,8 +21,3 @@ pub const FORMAT_VERSION: u16 = 56;
 pub const PAGE: usize = 4096;
 
 pub mod runtime;
-
-#[cfg(feature = "interp")]
-mod interp_codec;
-#[cfg(feature = "interp")]
-pub use interp_codec::*;

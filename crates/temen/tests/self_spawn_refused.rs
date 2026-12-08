@@ -6,7 +6,7 @@
 //! #2067 — so is op 15, the positional spawn: the op-17 record is the one spawn form. Each traps
 //! `CapFault` on Cooperative Bytecode, Parallel Bytecode, and the Cranelift JIT alike (INVARIANTS #9).
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, Module, SpawnRec, DEFAULT_RESERVED_LOG2};

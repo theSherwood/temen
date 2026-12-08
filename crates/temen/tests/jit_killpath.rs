@@ -5,7 +5,7 @@
 //! agree on the outcome for a non-terminating program: it terminates as `Trap::OutOfFuel` rather
 //! than hanging the host thread.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use std::sync::Arc;

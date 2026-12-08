@@ -6,69 +6,20 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
-[features]
-# Opt-in per-function call profiler (tier-up break-even measurement). Off by default → the hot
-# interpreter path compiles byte-identical; on → `Op::Call` increments a thread-local counter the
-# host reads back (see `callprof_*`). Never enabled in a shipped build.
-callprof = []
-# #3034 — test infrastructure only: a hook that bends a thaw's residue after the pass admitted it, for
-# the backstop rows behind the pass (`tests/thaw_backstops.rs`). This crate's own tests turn it on
-# (the self dev-dependency below), so those rows run in every `cargo test`; no product build does.
-thaw-backstop-tests = []
-
 [dependencies]
 temen-ir.workspace = true
-temen-kernel.workspace = true
-temen-encode.workspace = true
 temen-mask.workspace = true
-# The shared guest-memory substrate (§12/§13): a demand-zeroed, raw-addressable region with real
-# hardware atomics. All the `unsafe` lives there, so this crate stays `#![forbid(unsafe_code)]` while
-# gaining the shareable backing parallel vCPUs will run over.
-temen-mem.workspace = true
-# The verifier's type assignment, reused (single source of truth) so the debugger can give an
-# interpreter value slot its source-level type — slots are untyped on the hot path (§ the `Reg`
-# value model), so typed reads (`backtrace`/`read_ir_value`/`read_var`) reconstruct via this.
-temen-verify.workspace = true
-# The fused multiply-add the interpreters compute (#2519): the same correctly-rounded `fma` temen-opt
-# folds with, so the oracle, the bytecode engine and the folder answer alike on every host. `mul_add`
-# would call the C library's, whose NaN for `fma(±0, ∞, NaN)` differs on Bionic.
+# Correctly-rounded fused multiply-add (#2519), matching `temen-opt` and `temen-bytecode` on every host.
 libm = "0.2"
-# Host page size for the protection model — a tiny *safe* wrapper (keeps `#![forbid(unsafe_code)]`),
-# so the interpreter's RO/unmap granularity matches the JIT's real `mprotect` on the same host
-# (§4 "pin page size" → host-page default; both backends query the same value, so they agree
-# page-for-page on any platform: 4 KiB / 16 KiB / …). Native-only: wasm has no host MMU (its
-# linear-memory pages are a fixed 64 KiB), so the wasm build hard-codes that and drops this crate
-# from its dependency graph — see `host_page_size`.
+
+# Host page size for RO / NULL-guard granularity parity with the Cranelift JIT's `mprotect`.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 page_size = "0.6"
-# #3078 slice 3 — the wall clock a fiber's real deadline is on, shared with the Cranelift JIT's poll
-# of a kernel-parked fiber (`temen_ir::seams::wall_now`). Wasm keeps its poll-tick clock.
-temen-ir = { workspace = true, features = ["clock"] }
 
-# Test-only: parse Temen text kernels for the parallel-driver Miri check (THREADS.md step 4c). Pure
-# parser (only depends on `temen-ir`), so it keeps the test crate Miri-buildable — unlike the `temen`
-# integration-test crate, which pulls in the Cranelift JIT that Miri can't compile.
 [dev-dependencies]
-# #3034 — this crate with its backstop test hook, for `tests/thaw_backstops.rs` (see the feature).
-temen-interp = { path = ".", features = ["thaw-backstop-tests"] }
 temen-text.workspace = true
-# Test-only: instrument durable modules for the #1361 detached-child freeze/thaw tests
-# (`src/detached_freeze_tests.rs`), which need this crate's own test build — the only one where a
-# durable parent may spawn detached before slice 4. Depends on `temen-ir` alone, so no cycle.
-temen-durable.workspace = true
-# Test-only: name `temen_ir::Func` in the JIT Miri check's blob validator (THREADS.md 4c-domain). Pure
-# IR types (no platform surface), so it keeps the test crate Miri-buildable.
-temen-ir.workspace = true
-temen-encode.workspace = true
-
-# #2958 slice 2 — the futex count's model (`src/futex_count.rs`, `loom_tests`), run as
-# `RUSTFLAGS="--cfg loom" cargo test -p temen-interp --lib loom`. Its atomics are loom's only in this
-# crate's own test build. Not so `temen-ir`'s: #3078 slice 3's parked word (`seams::ParkWord`, for
-# `bytecode::native_park_loom`) takes loom's atomics in every `--cfg loom` build, temen-jit's loom
-# lane's `FiberSlot`s included.
-[target.'cfg(loom)'.dev-dependencies]
-loom = "0.7"
+temen-verify.workspace = true
 
 [lints.rust]
-# `--cfg loom` is set manually for loom model-checking runs; tell rustc it's expected.
+# `--cfg loom` is passed by the CI loom lane across `-p temen-kernel -p temen-jit -p temen-interp`.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

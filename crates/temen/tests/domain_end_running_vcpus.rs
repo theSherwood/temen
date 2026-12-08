@@ -7,7 +7,7 @@
 //! — and checks Cooperative Bytecode, Parallel Bytecode, and Cranelift all finish cleanly before
 //! `DEADLINE`.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use std::sync::mpsc;

@@ -6,7 +6,7 @@
 //! arguments, on the caller's thread, which funds it. The domain's calls run one at a time, each
 //! until it parks (`Single`, DESIGN.md §12a).
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use std::sync::{mpsc, Arc};

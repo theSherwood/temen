@@ -4,7 +4,7 @@
 //! them from its read end. The FIFO is `Arc`-shared, so the two domains see the same queue — the
 //! substrate half of `cmd1 | cmd2`.
 
-#[path = "../../temen-interp/tests/support/rec.rs"]
+#[path = "../../temen-runtime/tests/support/rec.rs"]
 mod rec;
 
 use temen_ir::{handles, Module, SpawnRec};

@@ -23,11 +23,11 @@ use temen::kernel::{ContextExit, Trap};
 use temen::runtime::{
     compile_bytecode,
     driver::{CoopPump, PumpStep},
+    host_page_size,
     powerbox::{GrantKind, InitialGrant},
     tierup::{build_pagestate_table, LeafOffer, ProgramEmit, TierUpConfig},
-    RunConfig,
+    Region, RunConfig,
 };
-use temen_interp::{host_page_size, Region};
 use temen_wasm_jit::{
     compile_jit_page_checked, compile_module_tierup_paged, outline_cap_calls, DriveMode, Shape,
     TRAP_MEMORY_FAULT, TRAP_OUT_OF_FUEL,
