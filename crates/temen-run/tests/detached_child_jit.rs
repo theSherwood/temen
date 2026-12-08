@@ -33,7 +33,7 @@ block 0 (v0: i64) {
   vab = i64.const 16520
   va = i64.load vab
   vz = i32.const 0
-  vat = call.cap 4294967295 4 () -> (i64) vz ()
+  vat = call.cap 4294967294 0 () -> (i64) vz ()
   voff = i64.const 65536
   vlen = i64.const 16384
   vprot = i32.const 3
@@ -92,7 +92,7 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   vba = i64.const {budget_at}
   i32.store vba v2
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   {tail}
   }}
 }}
@@ -181,7 +181,7 @@ block 0 (v0: i64) {
   vl = i64.const 6
   vb = self.resolve vp vl
   vf = i64.const 1
-  vr = call.cap 14 1 (i64) -> (i64) vb (vf)
+  vr = call.cap 10 1 (i64) -> (i64) vb (vf)
   return vr
   }
 }
@@ -278,9 +278,9 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   vba = i64.const {budget_at}
   i32.store vba v2
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
-  vh2 = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh2 = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vj2_st, vj2 = call.cap 6 1 (i32) -> (i64, i64) v0 (vh2)
   vr = i64.add vj vj2
   return vr
@@ -351,7 +351,7 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   vba = i64.const {budget_at}
   i32.store vba v2
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
   vk = i64.const 1000
   vsk = i64.mul vj_st vk
@@ -387,7 +387,7 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   vba = i64.const {budget_at}
   i32.store vba v2
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
   return vj
   }}
@@ -528,13 +528,13 @@ func (i32, i32, i32) -> (i64) {{
 block 0 (v0: i32, v1: i32, v2: i32) {{
   vall = i64.const -1
   vmaps = i64.const {lease}
-  vsub = call.cap 14 0 (i64, i64, i64, i64, i64, i64) -> (i32) v2 (vall, vall, vall, vall, vall, vmaps)
+  vsub = call.cap 10 0 (i64, i64, i64, i64, i64, i64) -> (i32) v2 (vall, vall, vall, vall, vall, vmaps)
   vma = i64.const {module_at}
   i32.store vma v1
   vba = i64.const {budget_at}
   i32.store vba vsub
   vrp = i64.const 17408
-  vs = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vs = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vr = i64.extend_i32_s vs
   return vr
   }}
@@ -568,12 +568,12 @@ memory 18
 func (i64, i64) -> (i64) {
 block 0 (vi: i64, vs: i64) {
   vh = i32.wrap_i64 vs
-  vp = call.cap 5 3 () -> (i64) vh ()
+  vp = call.cap 3 3 () -> (i64) vh ()
   vr = i32.const 1
   va = i64.const 65536
-  vq1 = call.cap 5 2 (i64, i64, i32) -> (i64) vh (va, vp, vr)
+  vq1 = call.cap 3 2 (i64, i64, i32) -> (i64) vh (va, vp, vr)
   vb = i64.const 131072
-  vq2 = call.cap 5 2 (i64, i64, i32) -> (i64) vh (vb, vp, vr)
+  vq2 = call.cap 3 2 (i64, i64, i32) -> (i64) vh (vb, vp, vr)
   vk = i64.const 1000
   vt = i64.mul vq1 vk
   vout = i64.add vt vq2
@@ -591,7 +591,7 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   vba = i64.const {budget_at}
   i32.store vba v2
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
   return vr
   }}
@@ -661,7 +661,7 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   vba = i64.const {budget_at}
   i32.store vba v2
   vrp = i64.const 17408
-  vs = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vs = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vr = i64.extend_i32_s vs
   return vr
   }}
@@ -744,7 +744,7 @@ fn premap_parent(off: u64, join: bool, hand_off: bool) -> String {
 func (i32, i32, i32, i32) -> (i64) {{
 block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
   vlen = i64.const 65536
-  vrh64 = call.cap 5 5 (i64) -> (i64) v1 (vlen)
+  vrh64 = call.cap 3 4 (i64) -> (i64) v1 (vlen)
   vrh = i32.wrap_i64 vrh64
   vwo = i64.const 65536
   vro = i64.const 0
@@ -760,7 +760,7 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
   vra = i64.const {region_at}
   i32.store vra vrh
   vrp = i64.const 17408
-  vc = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vc = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   {tail}
   }}
 }}
@@ -856,7 +856,7 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   vba = i64.const {budget_at}
   i32.store vba v2
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
   return vj
   }}
@@ -930,10 +930,10 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
   vba = i64.const {budget_at}
   i32.store vba v2
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
   vf = i64.const 1
-  vroom = call.cap 14 1 (i64) -> (i64) v2 (vf)
+  vroom = call.cap 10 1 (i64) -> (i64) v2 (vf)
   return vroom
   }}
 }}
@@ -964,7 +964,7 @@ block 0 (v0: i64) {
             ..SpawnRec::default()
         };
         let detach_line = if detach {
-            "  vd = call.cap 6 10 (i32) -> (i32) vinst (vg)\n"
+            "  vd = call.cap 6 3 (i32) -> (i32) vinst (vg)\n"
         } else {
             ""
         };
@@ -991,7 +991,7 @@ block 0 (v0: i64) {{
   i32.store vba vb
   vrec = i64.const 17408
   vinst = i32.wrap_i64 v0
-  vg = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vg = call.cap 6 0 (i64) -> (i32) vinst (vrec)
 {detach_line}{end_lines}  }}
 }}
 {rec}"#,
@@ -1119,7 +1119,7 @@ block 0 (vsp: i64, vi: i64) {{
   i32.store vba vb
   vrp = i64.const 17408
   vinst = i32.wrap_i64 vi
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   vk = i64.const 100
   vr = i64.add vj vk
@@ -1246,7 +1246,7 @@ fn kill_ends_a_detached_child_spinning_or_parked() {
          vse = i32.const 0\n  \
          vst = i64.const 50000000\n  \
          vsl = i32.atomic.wait vsa vse vst\n  \
-         vk = call.cap 6 12 (i32) -> (i32) v0 (vh)\n  \
+         vk = call.cap 6 4 (i32) -> (i32) v0 (vh)\n  \
          vs, vv = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)\n  \
          return vs",
     ));
@@ -1278,7 +1278,7 @@ const CHILD_CALLS_THEN_SPINS: &str = r#"memory 16
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   vz = i32.const 0
-  vat = call.cap 4294967295 4 () -> (i64) vz ()
+  vat = call.cap 4294967294 0 () -> (i64) vz ()
   br 1()
 }
 block 1 () {
@@ -1295,7 +1295,7 @@ block 0 (v0: i64) {
 }
 block 1 () {
   vz = i32.const 0
-  vat = call.cap 4294967295 4 () -> (i64) vz ()
+  vat = call.cap 4294967294 0 () -> (i64) vz ()
   br 1()
   }
 }
@@ -1305,7 +1305,7 @@ block 1 () {
 #[test]
 fn a_kill_survives_the_childs_host_calls_on_the_jit() {
     let p = module(&parent_then(
-        "vk = call.cap 6 12 (i32) -> (i32) v0 (vh)\n  \
+        "vk = call.cap 6 4 (i32) -> (i32) v0 (vh)\n  \
          vs, vv = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)\n  \
          return vs",
     ));
@@ -1351,7 +1351,7 @@ block 0 (v0: i64) {
   vnl = i64.const 9
   vas = self.resolve vnp vnl
   vlen = i64.const 65536
-  vrh64 = call.cap 5 5 (i64) -> (i64) vas (vlen)
+  vrh64 = call.cap 3 4 (i64) -> (i64) vas (vlen)
   vrh = i32.wrap_i64 vrh64
   vwo = i64.const 65536
   vro = i64.const 0
@@ -1389,7 +1389,7 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   vba = i64.const {budget_at}
   i32.store vba v2
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
   return vj
   }}
@@ -1450,7 +1450,7 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   vba = i64.const {ba}
   i32.store vba v2
   vrp = i64.const {REC}
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   vz32 = i32.const 0
   vneg = i32.lt_s vh vz32
   br_if vneg 1(vh) 2(v0, vh)

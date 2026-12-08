@@ -3780,7 +3780,7 @@ fn ring_parent() -> temen_ir::Module {
 func (i32, i32, i32, i32, i32) -> (i64, i64) {{
 block 0 (inst: i32, aspace: i32, nim: i32, c: i32, budget: i32) {{
   len = i64.const 65536
-  region = call.cap 5 5 (i64) -> (i64) aspace (len)
+  region = call.cap 3 4 (i64) -> (i64) aspace (len)
   rh = i32.wrap_i64 region
   nma = i64.const {nim_module}
   i32.store nma nim
@@ -3789,7 +3789,7 @@ block 0 (inst: i32, aspace: i32, nim: i32, c: i32, budget: i32) {{
   nra = i64.const {nim_region}
   i32.store nra rh
   nrec = i64.const 17408
-  pn = call.cap 6 17 (i64) -> (i32) inst (nrec)
+  pn = call.cap 6 0 (i64) -> (i32) inst (nrec)
   cma = i64.const {c_module}
   i32.store cma c
   cba = i64.const {c_budget}
@@ -3797,7 +3797,7 @@ block 0 (inst: i32, aspace: i32, nim: i32, c: i32, budget: i32) {{
   cra = i64.const {c_region}
   i32.store cra rh
   crec = i64.const 17536
-  pc = call.cap 6 17 (i64) -> (i32) inst (crec)
+  pc = call.cap 6 0 (i64) -> (i32) inst (crec)
   jn_st, jn = call.cap 6 1 (i32) -> (i64, i64) inst (pn)
   jc_st, jc = call.cap 6 1 (i32) -> (i64, i64) inst (pc)
   return jn, jc

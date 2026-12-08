@@ -26,7 +26,8 @@ export 0 interface "counter" 1 { bump: 1 }
 func () -> (i64) {
 block 0 () {
   vz = i32.const 0
-  vn = call.cap 4294967295 9 () -> (i64) vz ()
+  vt = i64.const 0
+  vn = call.cap 4294967295 9 (i64) -> (i64) vz (vt)
   return vn
   }
 }
@@ -116,10 +117,6 @@ fn a_mid_handler_freeze_thaws_and_the_handler_replies() {
 #[test]
 fn the_serve_op_numbers_match_the_ir_abi() {
     assert_eq!(
-        temen_durable::SVC_POLL_OP,
-        temen_ir::durable_abi::SVC_POLL_OP
-    );
-    assert_eq!(
         temen_durable::SVC_WAIT_OP,
         temen_ir::durable_abi::SVC_WAIT_OP
     );
@@ -134,7 +131,8 @@ export 0 interface "counter" 1 { bump: 1 }
 func () -> (i64) {
 block 0 () {
   vz = i32.const 0
-  vn = call.cap 4294967295 9 () -> (i64) vz ()
+  vt = i64.const 0
+  vn = call.cap 4294967295 9 (i64) -> (i64) vz (vt)
   vc = i64.const 65600
   vafter = i64.load vc
   vk = i64.const 1000
@@ -226,7 +224,7 @@ export 0 interface "counter" 1 { bump: 1 }
 func () -> (i64) {
 block 0 () {
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   vc = i64.const 65600
   vafter = i64.load vc
   vk = i64.const 1000
@@ -298,7 +296,7 @@ block 0 () {
 }
 block 1 (vacc: i64) {
   vs = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vs ()
+  vn = call.cap 4294967295 9 () -> (i64) vs ()
   vacc2 = i64.add vacc vn
   vtwo = i64.const 2
   vmore = i64.lt_s vacc2 vtwo

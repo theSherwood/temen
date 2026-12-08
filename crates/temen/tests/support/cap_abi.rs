@@ -90,7 +90,7 @@ const CAPS: [u32; 15] = [
     cap_id::INSTANTIATOR,  // 3
     cap_id::ADDRESS_SPACE, // 4
     cap_id::BUDGET,        // 5
-    cap_id::MODULE,        // 6 the program's child image
+    cap_id::CODE,          // 6 the program's child image
     cap_id::MODULE_LOADER, // 7
     cap_id::CLOCK,         // 8
     cap_id::SHARED_REGION, // 9
@@ -101,27 +101,26 @@ const CAPS: [u32; 15] = [
     cap_id::JIT,           // 14
 ];
 
-/// Types a call may name other than its handle's own: every built-in one, the self namespace, and
-/// the dynamic forms.
-const TYPES: [u32; 20] = [
+/// Types a call may name other than its handle's own: every built-in one, the self/attest
+/// namespaces, and the dynamic forms.
+const TYPES: [u32; 19] = [
     cap_id::STREAM,
     cap_id::EXIT,
     cap_id::CLOCK,
-    3,
-    cap_id::SHARED_REGION,
     cap_id::ADDRESS_SPACE,
+    cap_id::SHARED_REGION,
+    cap_id::POST,
     cap_id::INSTANTIATOR,
     cap_id::MODULE_LOADER,
-    cap_id::MODULE,
-    9,
-    cap_id::BLOCKING,
+    cap_id::CODE,
     cap_id::JIT,
-    cap_id::JIT_CODE,
-    cap_id::HOST_PROC,
     cap_id::BUDGET,
     cap_id::FREEZE_AUTHORITY,
+    cap_id::ATTESTER,
+    cap_id::HOST_PROC,
     cap_id::GUEST_IMPL_BASE,
     temen_ir::CAP_SELF_TYPE_ID,
+    temen_ir::CAP_ATTEST_TYPE_ID,
     temen_ir::CAP_DYN_TYPE_ID,
     temen_ir::CAP_IMPORT_TYPE_ID,
 ];
@@ -335,10 +334,9 @@ impl Prog {
                     .collect(),
             ),
         };
-        // `svc.poll` and `svc.wait` sleep as long as the guest asks: their arguments stay short,
-        // so a run ends promptly.
-        let svc = type_id == temen_ir::CAP_SELF_TYPE_ID
-            && matches!(op, durable_abi::SVC_POLL_OP | durable_abi::SVC_WAIT_OP);
+        // `svc.wait` sleeps as long as the guest asks: its arguments stay short, so a run ends
+        // promptly.
+        let svc = type_id == temen_ir::CAP_SELF_TYPE_ID && op == durable_abi::SVC_WAIT_OP;
         let args: Vec<String> = params
             .iter()
             .map(|&wide| match svc {

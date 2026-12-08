@@ -211,7 +211,7 @@ fn src(ticker: Ticker, paced: bool) -> String {
     let (start, end) = match ticker {
         Ticker::Child => (
             format!(
-                "{grant}{prelude}  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+                "{grant}{prelude}  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
 ",
                 grant = rec::grant("g", 17600, 17700, 4, "vtick"),
                 prelude = spawn_prelude(17408, "vmod", ""),
@@ -340,7 +340,7 @@ fn child_waits_src(children: u64, paced: bool, in_fiber: bool) -> String {
     );
     let spawn = |k: u64, at: u64, vmod: &str| {
         format!(
-            "{prelude}  vch{k} = call.cap 6 17 (i64) -> (i32) vinst (vrp{k})
+            "{prelude}  vch{k} = call.cap 6 0 (i64) -> (i32) vinst (vrp{k})
   vwk{k} = i64.const {k}
   vs{k} = call.cap 13 1 (i64) -> (i64) vwait (vwk{k})
 ",
@@ -938,10 +938,10 @@ fn a_killed_child_joins_while_its_call_still_waits() {
 data 17710 \"wait\"
 func (i32, i32, i32, i32, i32) -> (i64) {{
 block 0 (vinst: i32, vtick: i32, vwait: i32, vbud: i32, vmod: i32) {{
-{grant}{prelude}  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+{grant}{prelude}  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vone = i64.const 1
   vs = call.cap 13 1 (i64) -> (i64) vwait (vone)
-  vk = call.cap 6 12 (i32) -> (i32) vinst (vch)
+  vk = call.cap 6 4 (i32) -> (i32) vinst (vch)
   vst, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   return vs
 }}
@@ -1007,7 +1007,7 @@ fn a_run_deadlocks_at_once_over_an_ended_childs_waiting_fiber() {
 data 17710 \"wait\"
 func (i32, i32, i32, i32, i32) -> (i64) {{
 block 0 (vinst: i32, vtick: i32, vwait: i32, vbud: i32, vmod: i32) {{
-{grant}{prelude}  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+{grant}{prelude}  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vst, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   va = i64.const 17800
   ve = i32.const 0
@@ -1455,7 +1455,7 @@ fn declared_child_src() -> String {
 data 17700 \"ping\"
 func (i32, i32, i32, i32) -> (i64) {{
 block 0 (vinst: i32, vping: i32, vbud: i32, vmod: i32) {{
-{grant}{prelude}  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+{grant}{prelude}  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vst, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   return vj
 }}

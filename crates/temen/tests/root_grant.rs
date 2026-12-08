@@ -126,8 +126,8 @@ block 0 (vas: i32) {
   a2 = i64.const 131072
   n = i64.const 65536
   rw = i64.const 3
-  r1 = call.cap 5 0 (i64, i64, i64) -> (i64) vas (a1, n, rw)
-  r2 = call.cap 5 0 (i64, i64, i64) -> (i64) vas (a2, n, rw)
+  r1 = call.cap 3 0 (i64, i64, i64) -> (i64) vas (a1, n, rw)
+  r2 = call.cap 3 0 (i64, i64, i64) -> (i64) vas (a2, n, rw)
   k = i64.const 1000
   h = i64.mul r1 k
   sum = i64.add h r2

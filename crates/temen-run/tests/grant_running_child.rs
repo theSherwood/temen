@@ -145,7 +145,7 @@ fn agree_everywhere(what: &str, m: &Module, want: &Want) {
 /// Mint a 64 KiB region through `vas` into register `r`, and map it at `at` of the window.
 fn mint_and_map(p: &str, r: &str, at: u64) -> String {
     format!(
-        "  {p}len = i64.const 65536\n  {p}h = call.cap 5 5 (i64) -> (i64) vas ({p}len)\n\
+        "  {p}len = i64.const 65536\n  {p}h = call.cap 3 4 (i64) -> (i64) vas ({p}len)\n\
          \x20 {r} = i32.wrap_i64 {p}h\n  {p}at = i64.const {at}\n  {p}z = i64.const 0\n\
          \x20 {p}prot = i32.const 3\n\
          \x20 {p}m = call.cap 4 0 (i64, i64, i64, i32) -> (i64) {r} ({p}at, {p}z, {p}len, {p}prot)\n"
@@ -173,7 +173,7 @@ fn spawn(p: &str, rec_at: u64, module: &str, mailbox: Option<&str>, dst: &str) -
     format!(
         "  {p}ma = i64.const {}\n  i32.store {p}ma {module}\n\
          \x20 {p}ba = i64.const {}\n  i32.store {p}ba vbud\n{region}  {p}rp = i64.const {rec_at}\n\
-         \x20 {dst} = call.cap 6 17 (i64) -> (i32) vinst ({p}rp)\n",
+         \x20 {dst} = call.cap 6 0 (i64) -> (i32) vinst ({p}rp)\n",
         rec_at + SpawnRec::MODULE_AT,
         rec_at + SpawnRec::BUDGET_AT
     )
@@ -183,7 +183,7 @@ fn spawn(p: &str, rec_at: u64, module: &str, mailbox: Option<&str>, dst: &str) -
 fn grant(p: &str, child: &str, handle: &str, dst: &str) -> String {
     format!(
         "  {p}h = i64.extend_i32_s {handle}\n\
-         \x20 {dst} = call.cap 6 19 (i32, i64) -> (i32) vinst ({child}, {p}h)\n"
+         \x20 {dst} = call.cap 6 6 (i32, i64) -> (i32) vinst ({child}, {p}h)\n"
     )
 }
 
@@ -522,7 +522,7 @@ fn grant_between(before: &str, after: &str) -> String {
 const POLL_UNTIL_IT_ENDS: &str = "  br 1(vinst, vch, vreg)
 }
 block 1 (vinst: i32, vch: i32, vreg: i32) {
-  vp = call.cap 6 9 (i32) -> (i32) vinst (vch)
+  vp = call.cap 6 2 (i32) -> (i32) vinst (vch)
   vz = i32.const 0
   vrun = i32.eq vp vz
   br_if vrun 1(vinst, vch, vreg) 2(vinst, vch, vreg)
@@ -551,7 +551,7 @@ fn a_grant_to_an_ended_child_fails() {
     let killed = module(&parent(
         &[(REC_A, SpawnRec::default())],
         &grant_between(
-            "  vk1 = call.cap 6 12 (i32) -> (i32) vinst (vch)\n\
+            "  vk1 = call.cap 6 4 (i32) -> (i32) vinst (vch)\n\
              \x20 vj, vj_v = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)\n",
             "",
         ),
@@ -602,7 +602,7 @@ fn a_grant_into_a_full_table_fails_emfile() {
         "{}{}{}{}  vn0 = i64.const 0\n  br 1(vinst, vch, vreg, vn0)\n}}
 block 1 (vi: i32, vc: i32, vh: i32, vn: i64) {{
   vh64 = i64.extend_i32_s vh
-  vg = call.cap 6 19 (i32, i64) -> (i32) vi (vc, vh64)
+  vg = call.cap 6 6 (i32, i64) -> (i32) vi (vc, vh64)
   vz = i32.const 0
   vneg = i32.lt_s vg vz
   br_if vneg 3(vi, vc, vg, vn) 2(vi, vc, vh, vn)

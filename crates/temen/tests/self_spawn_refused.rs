@@ -1,9 +1,8 @@
 //! #2219 — **a child runs a module the spawner holds, from its function 0, on every engine.** A spawn
-//! that names `-1`, which once named the spawner's own program, faults: `-1` is a forged `Module`
+//! that names `-1`, which once named the spawner's own program, faults: `-1` is a forged `Code`
 //! handle like any other. A child starts at its module's child bootstrap, so the record names no
-//! entry (#2091). And `Module` op 0, which looked an export up by name to pick an entry, is gone; its
-//! number stays retired, so no stale call of it reaches the ops a `Module` has now (#1908, #2874).
-//! #2067 — so is op 15, the positional spawn: the op-17 record is the one spawn form. Each traps
+//! entry (#2091). Under #3263's compacted op numbering (`Code`: `0 = window`, `1 = unbound`;
+//! `Instantiator`: `0..=6`), retired positional spawn (op 15) and unknown `Code` op 2 trap
 //! `CapFault` on Cooperative Bytecode, Parallel Bytecode, and the Cranelift JIT alike (INVARIANTS #9).
 
 #[path = "../../temen-runtime/tests/support/rec.rs"]
@@ -85,7 +84,7 @@ fn module_is(handle: &str) -> String {
 }
 
 /// Spawn through the record, join the child, and return its result.
-const SPAWN_REC: &str = "  vh = call.cap 6 17 (i64) -> (i32) vi (vp)
+const SPAWN_REC: &str = "  vh = call.cap 6 0 (i64) -> (i32) vi (vp)
   vst, vr = call.cap 6 1 (i32) -> (i64, i64) vi (vh)";
 
 /// The retired op 15's 7-arg form `(budget, module, grants_ptr, grants_n, entry, size_log2, quota)`,
@@ -105,10 +104,10 @@ fn forms() -> Vec<(&'static str, Module)> {
         ),
         ("op 15, the retired positional spawn", parent(OP15, &record())),
         (
-            "Module op 0",
+            "Code op 2 (past compacted window/unbound)",
             parent(
                 &format!(
-                    "  vn = i64.const {NAME}\n  vl = i64.const 2\n  vr = call.cap 8 0 (i64, i64) -> (i64) vmod (vn, vl)"
+                    "  vn = i64.const {NAME}\n  vl = i64.const 2\n  vr = call.cap 8 2 (i64, i64) -> (i64) vmod (vn, vl)"
                 ),
                 &record(),
             ),

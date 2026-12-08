@@ -99,7 +99,7 @@ block 0 (v0: i64) {{
   voff = i64.const {WIN}
   vlen = i64.const 16384
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   vprobe = i64.const {PROBE}
   return vprobe
   }}

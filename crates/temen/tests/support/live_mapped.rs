@@ -89,8 +89,8 @@ func (i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) {
 block 0 (vh: i64, vgoff: i64, vglen: i64, vgoff2: i64, vglen2: i64, va0: i64, va1: i64, va2: i64) {
   vas = i32.wrap_i64 vh
   vprot = i32.const 3
-  vr0 = call.cap 5 0 (i64, i64, i32) -> (i64) vas (vgoff, vglen, vprot)
-  vr1 = call.cap 5 0 (i64, i64, i32) -> (i64) vas (vgoff2, vglen2, vprot)
+  vr0 = call.cap 3 0 (i64, i64, i32) -> (i64) vas (vgoff, vglen, vprot)
+  vr1 = call.cap 3 0 (i64, i64, i32) -> (i64) vas (vgoff2, vglen2, vprot)
   v2 = call 1 (va0, va1, va2)
   return v2
   }

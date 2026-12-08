@@ -284,6 +284,9 @@ pub struct RuntimeArtifact {
     pub shadow: Option<ShadowArena>,
     pub root_sp: u64,
     pub root_tls: i64,
+    /// Informational self-exposure snapshot at freeze time. **Never trusted on thaw** (`#3263`,
+    /// Invariant #3): the restoring host always recomputes the domain's attestation from its own
+    /// execution tier, window exposure, and freeze authority.
     pub attestation: i32,
     pub pages: Vec<PageSnap>,
     pub threads: Vec<ThreadSnap>,

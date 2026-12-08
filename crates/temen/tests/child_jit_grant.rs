@@ -68,20 +68,20 @@ fn src(grants_n: u32, blob: &[u8], mode: u32) -> String {
         ..SpawnRec::default()
     };
     let child_pre = format!(
-        "  n0 = i64.const 16484\n  len3 = i64.const 3\n  hj = self.resolve n0 len3\n  vb = i64.const {}\n  vl = i64.const {}\n  vc = call.cap 11 0 (i64, i64) -> (i64) hj (vb, vl)\n",
+        "  n0 = i64.const 16484\n  len3 = i64.const 3\n  hj = self.resolve n0 len3\n  vb = i64.const {}\n  vl = i64.const {}\n  vc = call.cap 9 0 (i64, i64) -> (i64) hj (vb, vl)\n",
         BLOB_OFF, blob_len
     );
     let child_tail = match mode {
-        2 => "  vc2 = call.cap 11 0 (i64, i64) -> (i64) hj (vb, vl)\n  return vc2\n".to_string(),
-        5 | 6 => "  vslot = call.cap 11 3 (i64) -> (i64) hj (vc)\n  return vslot\n".to_string(),
-        7 => "  vslot = call.cap 11 3 (i64) -> (i64) hj (vc)\n  vu = call.cap 11 4 (i64) -> (i64) hj (vslot)\n  return vu\n".to_string(),
-        _ => "  va = i32.const 3\n  vb4 = i32.const 4\n  vr = call.cap 11 1 (i64, i32, i32) -> (i32) hj (vc, va, vb4)\n  vr64 = i64.extend_i32_s vr\n  return vr64\n".to_string(),
+        2 => "  vc2 = call.cap 9 0 (i64, i64) -> (i64) hj (vb, vl)\n  return vc2\n".to_string(),
+        5 | 6 => "  vslot = call.cap 9 3 (i64) -> (i64) hj (vc)\n  return vslot\n".to_string(),
+        7 => "  vslot = call.cap 9 3 (i64) -> (i64) hj (vc)\n  vu = call.cap 9 4 (i64) -> (i64) hj (vslot)\n  return vu\n".to_string(),
+        _ => "  va = i32.const 3\n  vb4 = i32.const 4\n  vr = call.cap 9 1 (i64, i32, i32) -> (i32) hj (vc, va, vb4)\n  vr64 = i64.extend_i32_s vr\n  return vr64\n".to_string(),
     };
     // Mode 5: the parent `call.dyn`s the slot the child installed — in the PARENT's table, which the
     // child's install never touched, so it must trap (the child's units are its own).
     let parent_pre = if mode == 7 {
         format!(
-            "  pb = i64.const {BLOB_OFF}\n  pl = i64.const {blob_len}\n  pc = call.cap 11 0 (i64, i64) -> (i64) vjit (pb, pl)\n  pslot = call.cap 11 3 (i64) -> (i64) vjit (pc)\n"
+            "  pb = i64.const {BLOB_OFF}\n  pl = i64.const {blob_len}\n  pc = call.cap 9 0 (i64, i64) -> (i64) vjit (pb, pl)\n  pslot = call.cap 9 3 (i64) -> (i64) vjit (pc)\n"
         )
     } else {
         String::new()
@@ -111,7 +111,7 @@ block 0 (vinst: i32, vjit: i32, vbud: i32, vmod: i32) {{
   qb = i64.const 17548
   i32.store qb vbud
   q0a0 = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vinst (q0a0)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (q0a0)
   r_st, r = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
 {parent_tail}  }}
 }}
@@ -360,7 +360,7 @@ block 0 (vinst: i32, vjit: i32, vbud: i32, vmod: i32, vgmod: i32) {{
   qb = i64.const 17548
   i32.store qb vbud
   q0a0 = i64.const 17536
-  vch = call.cap 6 17 (i64) -> (i32) vinst (q0a0)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (q0a0)
   r_st, r = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   k1000 = i64.const 1000
   rs1000 = i64.mul r_st k1000
@@ -384,15 +384,15 @@ block 0 (vci: i64) {{
   i32.store gb hb
   vinst = i32.wrap_i64 vci
   gr = i64.const 17664
-  vg = call.cap 6 17 (i64) -> (i32) vinst (gr)
+  vg = call.cap 6 0 (i64) -> (i32) vinst (gr)
   vga = i64.const 70008
   i32.store vga vg
   vgi = i64.const 70012
   i32.store vgi vinst
   vb = i64.const {BLOB_OFF}
   vl = i64.const {len}
-  vc = call.cap 11 0 (i64, i64) -> (i64) hj (vb, vl)
-  vh = call.cap 11 1 (i64) -> (i64) hj (vc)
+  vc = call.cap 9 0 (i64, i64) -> (i64) hj (vb, vl)
+  vh = call.cap 9 1 (i64) -> (i64) hj (vc)
   v100 = i64.const 100
   vr = i64.add vh v100
   return vr

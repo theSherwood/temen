@@ -599,41 +599,58 @@ fn print_inst(inst: &Inst, m: &Module, prev_const0: Option<u32>) -> String {
                 arglist(args)
             )
         }
-        // §3.6 sugar: the service points print as `svc.poll`/`svc.wait` (greppable, per the
-        // design) — pure spelling over `call.cap CAP_SELF_TYPE_ID 9|10`; the ignored handle
-        // operand rides along so the round-trip is exact.
+        // §3.6 sugar: `svc.wait v<h>` (0 args = blocking) or `svc.wait v<h> (v<timeout>)`
+        // (1 i64 arg; 0 = non-blocking poll) over `call.cap CAP_SELF_TYPE_ID self_op::SVC_WAIT`.
         Inst::CapCall(c)
             if c.type_id == temen_ir::CAP_SELF_TYPE_ID
-                && matches!(c.op, 9 | 10)
+                && c.op == temen_ir::self_op::SVC_WAIT
                 && {
                     let s = sig_of(m, c.sig);
-                    s.params.is_empty() && s.results == [ValType::I64]
-                }
-                && c.args.is_empty() =>
+                    s.results == [ValType::I64]
+                        && ((s.params.is_empty() && c.args.is_empty())
+                            || (*s.params == [ValType::I64] && c.args.len() == 1))
+                } =>
         {
-            let name = if c.op == 9 { "svc.poll" } else { "svc.wait" };
-            format!("{name} v{}", c.handle)
+            if c.args.is_empty() {
+                format!("svc.wait v{}", c.handle)
+            } else {
+                format!("svc.wait v{} (v{})", c.handle, c.args[0])
+            }
         }
-        // Wire-rev sugar: the `self.*` reflection ops (their typed `Inst::CapSelf*` fronts were
-        // retired to the generic `call.cap CAP_SELF op N`) print as their mnemonics. The ignored
-        // const-0 dispatch handle is not spelled — but only when it is the immediately-preceding
-        // `i32.const 0`, so the parser re-pairs the two exactly; any other handle (a shared or
-        // non-adjacent value) prints as the raw `call.cap` below, which round-trips unaided.
+        // Platform attestation sugar over `call.cap CAP_ATTEST_TYPE_ID op N` (`#3263`).
+        Inst::CapCall(c)
+            if c.type_id == temen_ir::CAP_ATTEST_TYPE_ID
+                && cap_attest_sig_matches(c.op, &sig_of(m, c.sig), c.args.len())
+                && Some(c.handle) == prev_const0 =>
+        {
+            use temen_ir::attest_op;
+            let args = &c.args;
+            match c.op {
+                attest_op::SELF_EXPOSURE => "self.attest".to_string(),
+                attest_op::IS_TRUSTED => {
+                    format!("attest.is_trusted v{} v{} v{}", args[0], args[1], args[2])
+                }
+                attest_op::IMPORT_TRUSTED => format!("attest.import_trusted v{}", args[0]),
+                _ => unreachable!(),
+            }
+        }
+        // Wire-rev sugar: the `self.*` reflection ops (`self_op` 0..=5) print as their mnemonics
+        // when preceded by the adjacent ignored `i32.const 0` dispatch handle.
         Inst::CapCall(c)
             if c.type_id == temen_ir::CAP_SELF_TYPE_ID
-                && matches!(c.op, 0..=4 | 17 | 18)
                 && cap_self_sig_matches(c.op, &sig_of(m, c.sig), c.args.len())
                 && Some(c.handle) == prev_const0 =>
         {
+            use temen_ir::self_op;
             let args = &c.args;
             match c.op {
-                0 => "self.count".to_string(),
-                4 => "self.attest".to_string(),
-                1 => format!("self.get v{}", args[0]),
-                2 => format!("self.resolve v{} v{}", args[0], args[1]),
-                17 => format!("self.list v{} v{}", args[0], args[1]),
-                18 => format!("self.schema v{} v{} v{}", args[0], args[1], args[2]),
-                _ => format!("self.label v{} v{} v{}", args[0], args[1], args[2]),
+                self_op::COUNT => "self.count".to_string(),
+                self_op::GET => format!("self.get v{}", args[0]),
+                self_op::RESOLVE => format!("self.resolve v{} v{}", args[0], args[1]),
+                self_op::LABEL => format!("self.label v{} v{} v{}", args[0], args[1], args[2]),
+                self_op::LIST => format!("self.list v{} v{}", args[0], args[1]),
+                self_op::SCHEMA => format!("self.schema v{} v{} v{}", args[0], args[1], args[2]),
+                _ => unreachable!(),
             }
         }
         Inst::CapCall(c) => {
@@ -951,19 +968,33 @@ fn types(ts: &[ValType]) -> String {
 }
 
 /// Does a `call.cap CAP_SELF_TYPE_ID op` carry the exact signature/arity of a `self.*` reflection
-/// mnemonic (op 0 count, 1 get, 2 resolve, 3 label, 4 attest)? Guards the sugar print so only a
-/// canonical reflection call spells as `self.*`; any other CapCall prints as raw `call.cap`.
+/// mnemonic (`self_op` 0..=5)? Guards the sugar print so only a canonical reflection call spells
+/// as `self.*`; any other CapCall prints as raw `call.cap`.
 fn cap_self_sig_matches(op: u32, sig: &FuncType, argc: usize) -> bool {
+    use temen_ir::self_op;
     use temen_ir::ValType::{I32, I64};
     match op {
-        0 | 4 => sig.params.is_empty() && *sig.results == [I32] && argc == 0,
-        1 => *sig.params == [I32] && *sig.results == [I32, I32] && argc == 1,
-        2 => *sig.params == [I64, I64] && *sig.results == [I32] && argc == 2,
-        3 => *sig.params == [I32, I64, I64] && *sig.results == [I32] && argc == 3,
-        // #1109 discoverability: list/schema return an i64 byte length (vs resolve/label's i32),
-        // which is also what keeps them distinct from ops 2/3 here.
-        17 => *sig.params == [I64, I64] && *sig.results == [I64] && argc == 2,
-        18 => *sig.params == [I32, I64, I64] && *sig.results == [I64] && argc == 3,
+        self_op::COUNT => sig.params.is_empty() && *sig.results == [I32] && argc == 0,
+        self_op::GET => *sig.params == [I32] && *sig.results == [I32, I32] && argc == 1,
+        self_op::RESOLVE => *sig.params == [I64, I64] && *sig.results == [I32] && argc == 2,
+        self_op::LABEL => *sig.params == [I32, I64, I64] && *sig.results == [I32] && argc == 3,
+        self_op::LIST => *sig.params == [I64, I64] && *sig.results == [I64] && argc == 2,
+        self_op::SCHEMA => *sig.params == [I32, I64, I64] && *sig.results == [I64] && argc == 3,
+        _ => false,
+    }
+}
+
+/// Does a `call.cap CAP_ATTEST_TYPE_ID op` carry the exact signature/arity of an attestation
+/// mnemonic (`self.attest`, `attest.is_trusted`, `attest.import_trusted`)?
+fn cap_attest_sig_matches(op: u32, sig: &FuncType, argc: usize) -> bool {
+    use temen_ir::attest_op;
+    use temen_ir::ValType::{I32, I64};
+    match op {
+        attest_op::SELF_EXPOSURE => sig.params.is_empty() && *sig.results == [I32] && argc == 0,
+        attest_op::IS_TRUSTED => {
+            *sig.params == [I32, I64, I64] && *sig.results == [I32] && argc == 3
+        }
+        attest_op::IMPORT_TRUSTED => *sig.params == [I32] && *sig.results == [I32] && argc == 1,
         _ => false,
     }
 }
@@ -2749,18 +2780,26 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Build a `self.*` reflection op as its `call.cap CAP_SELF op N` form. Flags
-    /// [`Self::pending_self_handle`] so [`Self::parse_block`] materializes the ignored const-0
-    /// dispatch handle (the sugar text carries none); the placeholder handle here is overwritten there.
-    fn cap_self_capcall(&mut self, op: u32, sig: FuncType, args: Vec<u32>) -> Inst {
+    /// Build a pseudo-capability op (`CAP_SELF_TYPE_ID` or `CAP_ATTEST_TYPE_ID`) as its
+    /// `call.cap <type_id> <op>` form. Flags [`Self::pending_self_handle`] so [`Self::parse_block`]
+    /// materializes the ignored const-0 dispatch handle.
+    fn pseudo_capcall(&mut self, type_id: u32, op: u32, sig: FuncType, args: Vec<u32>) -> Inst {
         self.pending_self_handle = true;
         Inst::CapCall(Box::new(temen_ir::CapCall {
-            type_id: temen_ir::CAP_SELF_TYPE_ID,
+            type_id,
             op,
             sig: self.intern_func_type(sig), // FuncType interning (#922)
             handle: u32::MAX, // placeholder; parse_block points it at the injected i32.const 0
             args: args.into(),
         }))
+    }
+
+    fn cap_self_capcall(&mut self, op: u32, sig: FuncType, args: Vec<u32>) -> Inst {
+        self.pseudo_capcall(temen_ir::CAP_SELF_TYPE_ID, op, sig, args)
+    }
+
+    fn cap_attest_capcall(&mut self, op: u32, sig: FuncType, args: Vec<u32>) -> Inst {
+        self.pseudo_capcall(temen_ir::CAP_ATTEST_TYPE_ID, op, sig, args)
     }
 
     fn parse_inst(&mut self, names: &HashMap<String, u32>) -> Result<Inst, ParseError> {
@@ -2946,13 +2985,10 @@ impl<'a> Parser<'a> {
             let handle = self.value(names)?;
             return Ok(Inst::ImportAttach { import, handle });
         }
-        // §7 capability reflection intrinsics — sugar over `call.cap CAP_SELF op N`. The sugar text
-        // carries no dispatch handle; `cap_self_capcall` flags `parse_block` to materialize the
-        // ignored const-0 handle. (`self.type_id`/`covers` carry a type-section index and stay
-        // typed ops — handled above.)
+        // §7 capability reflection & platform attestation sugar (`#3263`).
         if op == "self.count" {
             return Ok(self.cap_self_capcall(
-                0,
+                temen_ir::self_op::COUNT,
                 FuncType {
                     params: vec![],
                     results: vec![ValType::I32],
@@ -2961,8 +2997,8 @@ impl<'a> Parser<'a> {
             ));
         }
         if op == "self.attest" {
-            return Ok(self.cap_self_capcall(
-                4,
+            return Ok(self.cap_attest_capcall(
+                temen_ir::attest_op::SELF_EXPOSURE,
                 FuncType {
                     params: vec![],
                     results: vec![ValType::I32],
@@ -2970,10 +3006,34 @@ impl<'a> Parser<'a> {
                 vec![],
             ));
         }
+        if op == "attest.is_trusted" {
+            let handle = self.value(names)?;
+            let path_ptr = self.value(names)?;
+            let path_len = self.value(names)?;
+            return Ok(self.cap_attest_capcall(
+                temen_ir::attest_op::IS_TRUSTED,
+                FuncType {
+                    params: vec![ValType::I32, ValType::I64, ValType::I64],
+                    results: vec![ValType::I32],
+                },
+                vec![handle, path_ptr, path_len],
+            ));
+        }
+        if op == "attest.import_trusted" {
+            let import_idx = self.value(names)?;
+            return Ok(self.cap_attest_capcall(
+                temen_ir::attest_op::IMPORT_TRUSTED,
+                FuncType {
+                    params: vec![ValType::I32],
+                    results: vec![ValType::I32],
+                },
+                vec![import_idx],
+            ));
+        }
         if op == "self.get" {
             let idx = self.value(names)?;
             return Ok(self.cap_self_capcall(
-                1,
+                temen_ir::self_op::GET,
                 FuncType {
                     params: vec![ValType::I32],
                     results: vec![ValType::I32, ValType::I32],
@@ -2985,7 +3045,7 @@ impl<'a> Parser<'a> {
             let name_ptr = self.value(names)?;
             let name_len = self.value(names)?;
             return Ok(self.cap_self_capcall(
-                2,
+                temen_ir::self_op::RESOLVE,
                 FuncType {
                     params: vec![ValType::I64, ValType::I64],
                     results: vec![ValType::I32],
@@ -2998,7 +3058,7 @@ impl<'a> Parser<'a> {
             let buf_ptr = self.value(names)?;
             let buf_cap = self.value(names)?;
             return Ok(self.cap_self_capcall(
-                3,
+                temen_ir::self_op::LABEL,
                 FuncType {
                     params: vec![ValType::I32, ValType::I64, ValType::I64],
                     results: vec![ValType::I32],
@@ -3006,15 +3066,12 @@ impl<'a> Parser<'a> {
                 vec![handle, buf_ptr, buf_cap],
             ));
         }
-        // #1109 runtime discoverability: `self.list v<ptr> v<cap>` (rows of
-        // `{handle, type_id, name}`) and `self.schema v<type_id> v<ptr> v<cap>` (rows of
-        // `{op name, signature}`); both use `self.label`'s buffer contract (full length returned,
-        // written only if it fits).
+        // #1109 runtime discoverability (`self_op::LIST = 4`, `self_op::SCHEMA = 5`).
         if op == "self.list" {
             let buf_ptr = self.value(names)?;
             let buf_cap = self.value(names)?;
             return Ok(self.cap_self_capcall(
-                17,
+                temen_ir::self_op::LIST,
                 FuncType {
                     params: vec![ValType::I64, ValType::I64],
                     results: vec![ValType::I64],
@@ -3027,7 +3084,7 @@ impl<'a> Parser<'a> {
             let buf_ptr = self.value(names)?;
             let buf_cap = self.value(names)?;
             return Ok(self.cap_self_capcall(
-                18,
+                temen_ir::self_op::SCHEMA,
                 FuncType {
                     params: vec![ValType::I32, ValType::I64, ValType::I64],
                     results: vec![ValType::I64],
@@ -3059,20 +3116,29 @@ impl<'a> Parser<'a> {
                 args: args.into(),
             })));
         }
-        if op == "svc.poll" || op == "svc.wait" {
-            // §3.6 sugar over `call.cap CAP_SELF_TYPE_ID 9|10 () -> (i64) v<h> ()` — the
-            // service points, spelled greppably. The handle operand is carried but ignored.
+        if op == "svc.wait" {
+            // §3.6 sugar over `call.cap CAP_SELF_TYPE_ID self_op::SVC_WAIT` — `svc.wait v<h>`
+            // (blocking) or `svc.wait v<h> (v<timeout>)` (0 = non-blocking poll).
             let handle = self.value(names)?;
+            let (params, args) = if self.peek() == Some(&Tok::LParen) {
+                let a = self.parse_value_list(names)?;
+                if a.len() != 1 {
+                    return Err(ParseError("svc.wait timeout expects 1 i64 arg".into()));
+                }
+                (vec![ValType::I64], a)
+            } else {
+                (vec![], vec![])
+            };
             let sig = self.intern_func_type(temen_ir::FuncType {
-                params: vec![],
+                params,
                 results: vec![ValType::I64],
-            }); // FuncType interning (#922)
+            });
             return Ok(Inst::CapCall(Box::new(temen_ir::CapCall {
                 type_id: temen_ir::CAP_SELF_TYPE_ID,
-                op: if op == "svc.poll" { 9 } else { 10 },
+                op: temen_ir::self_op::SVC_WAIT,
                 sig,
                 handle,
-                args: vec![].into(),
+                args: args.into(),
             })));
         }
         if op == "call.cap" {
@@ -4520,7 +4586,11 @@ block 0 () {
                 _ => None,
             })
             .collect();
-        assert_eq!(ops, vec![17, 18], "list is CAP_SELF op 17, schema op 18");
+        assert_eq!(
+            ops,
+            vec![temen_ir::self_op::LIST, temen_ir::self_op::SCHEMA],
+            "list is CAP_SELF op 4, schema op 5"
+        );
         let printed = print_module(&m);
         assert!(
             printed.contains("self.list"),
@@ -4530,6 +4600,48 @@ block 0 () {
             printed.contains("self.schema"),
             "prints as the sugar: {printed}"
         );
+        assert_eq!(parse_module(&printed).expect("re-parse"), m);
+    }
+
+    #[test]
+    fn attest_sugar_round_trip() {
+        let src = "\
+func () -> (i32) {
+block 0 () {
+  v0 = self.attest
+  v1 = i32.const 1024
+  v2 = i64.const 4096
+  v3 = i64.const 7
+  v4 = attest.is_trusted v1 v2 v3
+  v5 = i32.const 0
+  v6 = attest.import_trusted v5
+  v7 = i32.add v0 v4
+  v8 = i32.add v7 v6
+  return v8
+  }
+}
+";
+        let m = parse_module(src).expect("parse attest sugar");
+        let ops: Vec<u32> = m.funcs[0].blocks[0]
+            .insts
+            .iter()
+            .filter_map(|i| match i {
+                Inst::CapCall(c) if c.type_id == temen_ir::CAP_ATTEST_TYPE_ID => Some(c.op),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                temen_ir::attest_op::SELF_EXPOSURE,
+                temen_ir::attest_op::IS_TRUSTED,
+                temen_ir::attest_op::IMPORT_TRUSTED,
+            ]
+        );
+        let printed = print_module(&m);
+        assert!(printed.contains("self.attest"));
+        assert!(printed.contains("attest.is_trusted"));
+        assert!(printed.contains("attest.import_trusted"));
         assert_eq!(parse_module(&printed).expect("re-parse"), m);
     }
 }

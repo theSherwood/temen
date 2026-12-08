@@ -311,7 +311,7 @@ block 0 () {
   i64.store a6 vnone
   a7 = i64.const 17592
   i64.store a7 vz
-  vh = call.cap 6 17 (i64) -> (i32) vi (a0)
+  vh = call.cap 6 0 (i64) -> (i32) vi (a0)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vi (vh)
   return vj
   }

@@ -1271,11 +1271,11 @@ const AN_INSTALLED_UNITS_FIBER_OUTLIVES_ITS_THREAD: &str = "memory 16
 func (i32) -> (i64) {
 block 0 (vj: i32) {
   vself = i32.const 0
-  vbefore = call.cap 4294967295 13 () -> (i64) vself ()
+  vbefore = call.cap 4294967295 12 () -> (i64) vself ()
   vb = i64.const 20480
   vl = i64.const LEN
-  vu = call.cap 11 0 (i64, i64) -> (i64) vj (vb, vl)
-  vs = call.cap 11 3 (i64) -> (i64) vj (vu)
+  vu = call.cap 9 0 (i64, i64) -> (i64) vj (vb, vl)
+  vs = call.cap 9 3 (i64) -> (i64) vj (vu)
   vz = i64.const 0
   vt = thread.spawn 1 vs vz
   vst, vk = thread.join vt
@@ -1283,7 +1283,7 @@ block 0 (vj: i32) {
   vone = i64.const 1
   vr = call.dyn (i64, i64) -> (i64) vs32 (vone, vk)
   vself2 = i32.const 0
-  vafter = call.cap 4294967295 13 () -> (i64) vself2 ()
+  vafter = call.cap 4294967295 12 () -> (i64) vself2 ()
   vspent = i64.sub vbefore vafter
   vk1000 = i64.const 1000
   vspentk = i64.mul vspent vk1000

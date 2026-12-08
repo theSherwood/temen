@@ -82,11 +82,7 @@ fn sig_of(types: &[TypeEntry], t: u32) -> &FuncType {
 
 // `FuncIdx` is used by `SuspendKind::Propagated` below.
 
-/// The reserved self-namespace op for `svc.poll` (IMPORTS.md §3.6). A local copy — this crate
-/// depends only on `temen-ir` — pinned equal to `temen_interp::CAP_SELF_SVC_POLL` by a dev-test
-/// (`tests/serve.rs`).
-pub use temen_ir::durable_abi::SVC_POLL_OP;
-/// The reserved self-namespace op for `svc.wait`; pinned equal to `temen_interp::CAP_SELF_SVC_WAIT`.
+/// The reserved self-namespace op for `svc.wait` (`timeout_ns = 0` is non-blocking poll; `#3263`).
 pub use temen_ir::durable_abi::SVC_WAIT_OP;
 
 // ---- State word values (the §2 state machine) ----

@@ -35,7 +35,7 @@ block 0 (v0: i64) {
   voff = i64.const 0
   vlen = i64.const 4096
   vprot = i32.const 1
-  vr = call.cap 5 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   return vr
   }
 }
@@ -109,7 +109,7 @@ block 0 (v0: i64) {
   voff = i64.const 0
   vlen = i64.const 4096
   vprot = i32.const 1
-  vr = call.cap 5 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   v1 = call 1 (vr)
   return v1
   }
@@ -168,7 +168,7 @@ block 0 (v0: i64) {
   voff = i64.const 0
   vlen = i64.const 4096
   vprot = i32.const 3
-  vr = call.cap 5 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
+  vr = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vprot)
   v1 = call 1 (vr)
   return v1
   }

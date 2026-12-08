@@ -5,8 +5,8 @@
 //! ([`handler_never_parks`]), which decides where the JIT runs a direct handoff's handler. So the
 //! engines cannot drift over what counts as a seam (INVARIANTS #9 and #15: one definition).
 
-use crate::{cap_id, Func, FuncIdx, Inst, Terminator};
-use crate::{CAP_IMPORT_ATTACH_TYPE_ID, CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID};
+use crate::{cap_id, self_op, Func, FuncIdx, Inst, Terminator};
+use crate::{CAP_ATTEST_TYPE_ID, CAP_IMPORT_ATTACH_TYPE_ID, CAP_IMPORT_TYPE_ID, CAP_SELF_TYPE_ID};
 
 /// What [`scan_seams`] finds in some functions.
 #[derive(Default)]
@@ -16,36 +16,19 @@ pub struct Seams {
     pub has_instantiate: bool,
     pub has_svc: bool,
     pub has_park_seam: bool,
-    /// I38's **timed** `svc.wait`: the scheduler's deadline machinery, oracle-only (it is a
-    /// `has_park_seam` too).
+    /// I38's **timed** `svc.wait`: carries a timeout arg (`has_park_seam` too).
     pub has_timed_wait: bool,
-    /// FORK.md §9 — `clone_caller` / `reap` (self-ops 11, 12): the fork servicer primitives. A
-    /// distinct seam because the **bytecode** engine services them natively (its fork-serving
-    /// escape) while the serve qualification vetoes them ([`Seams::svc_park_veto`] keeps it). The
-    /// tree-walker never serves a call inline into a domain that has them (#2854): both need the
-    /// caller parked on the dispatch.
+    /// FORK.md §9 — `clone_caller` / `reap` (`self_op::{CLONE_CALLER, REAP}`).
     pub has_fork: bool,
     /// #744 — a call whose callee is unknown until it runs: an indirect call, a dynamic-mode import,
     /// or a `call.cap` on an interface outside the built-ins that never park (a live offer parks
-    /// its caller on a ticket, an embedder's `HostProc` or the `Blocking` cap can punt, a `Jit`
-    /// invoke runs any unit). Read over a serve handler's closure only.
+    /// its caller on a ticket, an embedder's `HostProc` can punt, a `Jit` invoke runs any unit).
     pub has_opaque_call: bool,
 }
 
 impl Seams {
-    /// The **serve-qualification veto**: a service point (`svc.poll` / `svc.wait`) coexisting with
-    /// any seam that could park or unwind a handler mid-dispatch. This is the single definition of
-    /// that disjunction — consulted by both the bytecode compile gate and the serve qualification
-    /// temen-run's JIT routing folds on — so the two backends can never drift over which modules
-    /// serve natively vs. decline to the tree-walk oracle. Adding a new park-capable seam means
-    /// extending this one list. (INVARIANTS.md §9: one veto predicate, one definition.)
-    ///
-    /// `has_fork` is in the disjunction, so a forking server is not serve-qualified. That is not
-    /// what keeps fork off the Cranelift JIT: a forking topology nests, and temen-run's serve fold
-    /// leaves a nesting module on the JIT. The JIT declines fork itself (`temen_jit::admits`,
-    /// #2553). The **bytecode** engine services `clone_caller`/`reap` natively; its compile gate
-    /// takes its fork-serving escape past this veto (a per-backend split, the one the two-predicate
-    /// structure exists to allow).
+    /// The **serve-qualification veto**: a service point (`svc.wait`) coexisting with any seam
+    /// that could park or unwind a handler mid-dispatch.
     pub fn svc_park_veto(&self) -> bool {
         self.has_svc
             && (self.has_park_seam
@@ -67,14 +50,16 @@ pub fn iface_never_parks(type_id: u32) -> bool {
         STREAM
             | EXIT
             | CLOCK
-            | SHARED_REGION
             | ADDRESS_SPACE
+            | SHARED_REGION
+            | POST
             | MODULE_LOADER
-            | MODULE
-            | JIT_CODE
+            | CODE
             | BUDGET
             | FREEZE_AUTHORITY
+            | ATTESTER
             | CAP_SELF_TYPE_ID
+            | CAP_ATTEST_TYPE_ID
             | CAP_IMPORT_ATTACH_TYPE_ID
     )
 }
@@ -89,9 +74,6 @@ pub fn scan_seams<'a>(funcs: impl IntoIterator<Item = &'a Func>) -> Seams {
             }
             for inst in &b.insts {
                 match inst {
-                    // Every live op (`crate::served_contract`) drives executor children,
-                    // scheduler-driven. Every other INSTANTIATOR op traps `CapFault`, so it is no
-                    // seam.
                     Inst::CapCall(c)
                         if c.type_id == cap_id::INSTANTIATOR
                             && crate::served_contract(cap_id::INSTANTIATOR, c.op).is_some() =>
@@ -99,33 +81,31 @@ pub fn scan_seams<'a>(funcs: impl IntoIterator<Item = &'a Func>) -> Seams {
                         s.has_instantiate = true
                     }
                     Inst::CapCall(c) if c.type_id == cap_id::INSTANTIATOR => {}
-                    // I38's **timed** `svc.wait` (op 10 with the optional timeout arg) needs
-                    // the scheduler's deadline machinery — oracle-only; veto like a park seam
-                    // so both fast backends decline the module.
+                    // Timed `svc.wait(timeout_ns)` (`self_op::SVC_WAIT` with an arg).
                     Inst::CapCall(c)
-                        if c.type_id == CAP_SELF_TYPE_ID && c.op == 10 && !c.args.is_empty() =>
+                        if c.type_id == CAP_SELF_TYPE_ID
+                            && c.op == self_op::SVC_WAIT
+                            && !c.args.is_empty() =>
                     {
                         s.has_svc = true;
                         s.has_park_seam = true;
                         s.has_timed_wait = true;
                     }
-                    // §3.6 service points (I36 slice 1): svc.poll/svc.wait sites — natively
-                    // servable only when nothing in the module could park a handler (below).
-                    Inst::CapCall(c) if c.type_id == CAP_SELF_TYPE_ID && matches!(c.op, 9 | 10) => {
+                    // Service points (`svc.wait`).
+                    Inst::CapCall(c)
+                        if c.type_id == CAP_SELF_TYPE_ID && c.op == self_op::SVC_WAIT =>
+                    {
                         s.has_svc = true
                     }
-                    // FORK.md §9 — `clone_caller` (11) / `reap` (12): the fork servicer
-                    // primitives, the `has_fork` seam. The bytecode engine services both natively,
-                    // the Cranelift JIT declines them, and the tree-walker serves no call inline
-                    // into a domain that has them.
+                    // FORK.md §9 — `clone_caller` / `reap`.
                     Inst::CapCall(c)
-                        if c.type_id == CAP_SELF_TYPE_ID && matches!(c.op, 11 | 12) =>
+                        if c.type_id == CAP_SELF_TYPE_ID
+                            && matches!(c.op, self_op::CLONE_CALLER | self_op::REAP) =>
                     {
                         s.has_fork = true
                     }
                     // A blocking stream `read` (type 0 op 0) can stdin-park, and an import call
-                    // can be *bound* to one at spawn — either inside a handler would need the
-                    // tree-walker's FIBER_PARKED (completed-but-not-replied) machinery.
+                    // can be *bound* to one at spawn.
                     Inst::CapCall(c)
                         if (c.type_id, c.op) == (cap_id::STREAM, 0)
                             || c.type_id == CAP_IMPORT_TYPE_ID =>
@@ -133,7 +113,7 @@ pub fn scan_seams<'a>(funcs: impl IntoIterator<Item = &'a Func>) -> Seams {
                         s.has_park_seam = true
                     }
                     Inst::CallImport(_) | Inst::SetJmp { .. } | Inst::LongJmp { .. } => {
-                        s.has_park_seam = true
+                        s.has_park_seam = true;
                     }
                     Inst::ContNew { .. }
                     | Inst::ContResume { .. } // I48: `block` flag is advisory here
@@ -142,9 +122,8 @@ pub fn scan_seams<'a>(funcs: impl IntoIterator<Item = &'a Func>) -> Seams {
                     | Inst::ThreadJoin { .. }
                     | Inst::MemoryWait { .. }
                     | Inst::MemoryNotify { .. } => s.has_thread = true,
-                    // #1936 — a post's `signal` is a notify: it stops for its driver, which wakes
-                    // the word's waiters.
-                    Inst::CapCall(c) if (c.type_id, c.op) == (cap_id::SHARED_REGION, 7) => {
+                    // #1936 — a post's `signal` (`cap_id::POST`, op 0) wakes futex waiters.
+                    Inst::CapCall(c) if (c.type_id, c.op) == (cap_id::POST, 0) => {
                         s.has_thread = true
                     }
                     Inst::CallIndirect(_) | Inst::CallImportDyn(_) => s.has_opaque_call = true,

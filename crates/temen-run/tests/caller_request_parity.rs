@@ -371,7 +371,7 @@ import 4 \"argc\" () -> (i64)\n";
 /// the child's exit released its end. It then reaps the child and exits
 /// `10 * n1 + n2 + (b0 - 'G') + (WEXITSTATUS - 7)`: `30` when every step held.
 ///
-/// `minted`: the guest mints the pipe (`call.cap 4294967295 16`, which writes the read end's handle
+/// `minted`: the guest mints the pipe (`call.cap 4294967295 14`, which writes the read end's handle
 /// at `44000` and the write end's at `44004`) and drives it with direct `call.cap`s. Otherwise the
 /// pipe is the embedder's, its read, write and close bound as imports 5–7 and reached through the
 /// form. Either way `fork`, `wait4` and `exit` go through the form.
@@ -400,7 +400,7 @@ fn pipe_guest(form: Form, minted: bool) -> String {
         )
     };
     let mint = if minted {
-        "call.cap 4294967295 16 (i64) -> (i64) vdummy (vfds)"
+        "call.cap 4294967295 14 (i64) -> (i64) vdummy (vfds)"
     } else {
         "i64.const 0"
     };
@@ -498,7 +498,7 @@ fn backpressure_guest(form: Form) -> String {
          block 0 () {{\n\
          \x20 vdummy = i32.const 0\n\
          \x20 vfds = i64.const 44000\n\
-         \x20 vm = call.cap 4294967295 16 (i64) -> (i64) vdummy (vfds)\n\
+         \x20 vm = call.cap 4294967295 14 (i64) -> (i64) vdummy (vfds)\n\
          \x20 vz = i64.const 0\n\
          \x20 vok = i64.eq vm vz\n\
          \x20 br_if vok 1() 7()\n\
@@ -887,7 +887,7 @@ fn spawn_stdin_guest(form: Form) -> String {
          block 0 () {{\n\
          \x20 vdummy = i32.const 0\n\
          \x20 vfds = i64.const 44000\n\
-         \x20 vm = call.cap 4294967295 16 (i64) -> (i64) vdummy (vfds)\n\
+         \x20 vm = call.cap 4294967295 14 (i64) -> (i64) vdummy (vfds)\n\
          \x20 vrp = i64.const 44000\n\
          \x20 vrh32 = i32.load vrp\n\
          \x20 vrh = i64.extend_i32_s vrh32\n\
@@ -961,7 +961,7 @@ fn spawn_output_guest(form: Form, threaded: bool) -> String {
          block 0 (vsp: i64, varg: i64) {{\n\
          \x20 vdummy = i32.const 0\n\
          \x20 vfds = i64.const 44000\n\
-         \x20 vm = call.cap 4294967295 16 (i64) -> (i64) vdummy (vfds)\n\
+         \x20 vm = call.cap 4294967295 14 (i64) -> (i64) vdummy (vfds)\n\
          \x20 vrp = i64.const 44000\n\
          \x20 vrh32 = i32.load vrp\n\
          \x20 vrh = i64.extend_i32_s vrh32\n\

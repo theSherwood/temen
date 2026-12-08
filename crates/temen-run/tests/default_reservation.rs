@@ -33,7 +33,7 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {{
   rb = i64.const 17420
   i32.store rb vbud
   rp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vinst (rp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (rp)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   return vr
   }}
@@ -46,8 +46,8 @@ block 0 (vinst: i64, vas64: i64) {{
   n = i64.const {LEN}
   rw = i64.const 3
   z = i64.const 0
-  r1 = call.cap 5 0 (i64, i64, i64) -> (i64) vas (under, n, rw)
-  r2 = call.cap 5 0 (i64, i64, i64) -> (i64) vas (past, n, rw)
+  r1 = call.cap 3 0 (i64, i64, i64) -> (i64) vas (under, n, rw)
+  r2 = call.cap 3 0 (i64, i64, i64) -> (i64) vas (past, n, rw)
   b1 = i64.eq r1 z
   b2 = i64.lt_s r2 z
   w1 = i64.extend_i32_u b1

@@ -16,7 +16,6 @@ const SHARED_PAGE: usize = temen_snapshot::PAGE;
 /// fiction).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    Blocking,
     HostProc,
     JitUnit,
     Region,

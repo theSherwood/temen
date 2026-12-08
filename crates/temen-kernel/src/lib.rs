@@ -27,6 +27,7 @@ pub mod domain;
 pub mod mem;
 pub mod serve;
 pub mod sync;
+pub mod trust;
 pub mod types;
 pub mod wait;
 
@@ -46,6 +47,10 @@ pub use domain::{
 pub use mem::{BackedRun, GuestMem, HostMemCaps, PageProt, PageRun, SharedBacking, SliceGuestMem};
 pub use serve::{ServeQueue, SvcReply, SvcReplySlot, SvcRequest, SVC_QUEUE_CAP};
 pub use temen_ir::Value;
+pub use trust::{
+    is_valid_trust_path, TrustLabel, TrustPattern, TrustSet, MAX_TRUST_LIST_BYTES,
+    MAX_TRUST_PATH_LEN, MAX_TRUST_PATTERNS,
+};
 pub use types::{
     Attestation, CallId, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, ContextState,
     DomainId, FuelCell, KernelOps, LifecycleHooks, MemSpaceId, ParkDecision, PollAction, PollFlags,

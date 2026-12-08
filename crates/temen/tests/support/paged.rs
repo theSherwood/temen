@@ -506,7 +506,7 @@ fn run_guest_argv(guest_src: &str, tail: &[i64], mode: Mode) -> Outcome {
 const FILL_UNMAP: &str = r#"memory 17
 func (i32, i64, i64, i64, i64) -> (i64) {
 block 0 (vas: i32, voff: i64, vlen: i64, vbase: i64, vspan: i64) {
-  vr = call.cap 5 1 (i64, i64) -> (i64) vas (voff, vlen)
+  vr = call.cap 3 1 (i64, i64) -> (i64) vas (voff, vlen)
   v1 = call 1 (vbase, vspan)
   return v1
   }
@@ -525,7 +525,7 @@ const FILL_PROTECT: &str = r#"memory 17
 func (i32, i64, i64, i64, i64) -> (i64) {
 block 0 (vas: i32, voff: i64, vlen: i64, vbase: i64, vspan: i64) {
   vp = i32.const 1
-  vr = call.cap 5 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vp)
+  vr = call.cap 3 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vp)
   v1 = call 1 (vbase, vspan)
   return v1
   }
@@ -543,7 +543,7 @@ block 0 (v0: i64, vn: i64) {
 const COPY_UNMAP: &str = r#"memory 17
 func (i32, i64, i64, i64, i64) -> (i64) {
 block 0 (vas: i32, voff: i64, vlen: i64, vbase: i64, vspan: i64) {
-  vr = call.cap 5 1 (i64, i64) -> (i64) vas (voff, vlen)
+  vr = call.cap 3 1 (i64, i64) -> (i64) vas (voff, vlen)
   v1 = call 1 (vbase, vspan)
   return v1
   }
@@ -563,7 +563,7 @@ const COPY_PROTECT: &str = r#"memory 17
 func (i32, i64, i64, i64, i64) -> (i64) {
 block 0 (vas: i32, voff: i64, vlen: i64, vbase: i64, vspan: i64) {
   vp = i32.const 1
-  vr = call.cap 5 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vp)
+  vr = call.cap 3 2 (i64, i64, i32) -> (i64) vas (voff, vlen, vp)
   v1 = call 1 (vbase, vspan)
   return v1
   }
@@ -707,15 +707,15 @@ const PS_LEAVES: [&str; 17] = [
 /// read-write (re-admits an `Ro` page), 3 `map` read-write (re-commits an `Unmapped` page).
 fn ps_op(k: u8, i: usize) -> String {
     match k % 4 {
-        0 => format!("  vr{i} = call.cap 5 1 (i64, i64) -> (i64) vas (vo{i}, vl{i})"),
+        0 => format!("  vr{i} = call.cap 3 1 (i64, i64) -> (i64) vas (vo{i}, vl{i})"),
         1 => format!(
-            "  vp{i} = i32.const 1\n  vr{i} = call.cap 5 2 (i64, i64, i32) -> (i64) vas (vo{i}, vl{i}, vp{i})"
+            "  vp{i} = i32.const 1\n  vr{i} = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vo{i}, vl{i}, vp{i})"
         ),
         2 => format!(
-            "  vp{i} = i32.const 3\n  vr{i} = call.cap 5 2 (i64, i64, i32) -> (i64) vas (vo{i}, vl{i}, vp{i})"
+            "  vp{i} = i32.const 3\n  vr{i} = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vo{i}, vl{i}, vp{i})"
         ),
         _ => format!(
-            "  vp{i} = i32.const 3\n  vr{i} = call.cap 5 0 (i64, i64, i32) -> (i64) vas (vo{i}, vl{i}, vp{i})"
+            "  vp{i} = i32.const 3\n  vr{i} = call.cap 3 0 (i64, i64, i32) -> (i64) vas (vo{i}, vl{i}, vp{i})"
         ),
     }
 }

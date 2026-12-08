@@ -15,7 +15,6 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use temen_durable::transform_module_assume_confined;
 use temen_ir::{errno, Data, Module, SpawnRec};
@@ -23,8 +22,8 @@ use temen_kernel::{
     CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, Limits, Trap,
 };
 use temen_runtime::{
-    compile_bytecode, module_digest, run, run_module, thaw, BlockingState, CapHandler, CapRouter,
-    Engine, GrantKind, InitialGrant, RunConfig, RunMode, Runtime, RuntimeSnapshotError,
+    compile_bytecode, module_digest, run, run_module, thaw, CapHandler, CapRouter, Engine,
+    GrantKind, InitialGrant, RunConfig, RunMode, Runtime, RuntimeSnapshotError,
 };
 
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -159,7 +158,7 @@ block 0 () {
   vmh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_mem, vl_mem)
 
   ; 1) page_size via cap op 3 and vm_page_size import must agree and be >= 4096
-  vps_cap = call.cap 5 3 () -> (i64) vmh ()
+  vps_cap = call.cap 3 3 () -> (i64) vmh ()
   vps_imp = call.import 3 ()
 
   ; 2) vm_map(262144, 65536, RW) -> write 0x12345678 -> vm_unmap -> vm_map -> read 0 (zero-filled)
@@ -180,27 +179,20 @@ block 0 () {
   ; 3) ShadowArena fencing: shadow is [32768, 65536), so protect/unmap over 32768 (16 KiB, aligned on 4K & 16K hosts) -> -EINVAL (-22)
   vshad = i64.const 32768
   v16k = i64.const 16384
-  vr_shad_prot = call.cap 5 2 (i64, i64, i32) -> (i64) vmh (vshad, v16k, vro)
-  vr_shad_unmap = call.cap 5 1 (i64, i64) -> (i64) vmh (vshad, v16k)
+  vr_shad_prot = call.cap 3 2 (i64, i64, i32) -> (i64) vmh (vshad, v16k, vro)
+  vr_shad_unmap = call.cap 3 1 (i64, i64) -> (i64) vmh (vshad, v16k)
 
-  ; 4) sub(393216, 16) attenuation (64 KiB sub-space): mapping at relative off=0 succeeds, off=65536 -> -EINVAL (-22)
-  vsub_base = i64.const 393216
-  v16_log2 = i64.const 16
-  vsub = call.cap 5 4 (i64, i64) -> (i32) vmh (vsub_base, v16_log2)
+  ; 4) create_region(65536) -> map SharedRegion at 524288 -> AddressSpace.map over it returns -EEXIST (-17)
   vz = i64.const 0
-  vr_sub_ok = call.cap 5 0 (i64, i64, i32) -> (i64) vsub (vz, v64k, vrw)
-  vr_sub_deny = call.cap 5 0 (i64, i64, i32) -> (i64) vsub (v64k, v64k, vrw)
-
-  ; 5) create_region(65536) -> map SharedRegion at 524288 -> AddressSpace.map over it returns -EEXIST (-17)
-  vreg = call.cap 5 5 (i64) -> (i32) vmh (v64k)
+  vreg = call.cap 3 4 (i64) -> (i32) vmh (v64k)
   vsr_off = i64.const 524288
   vr_srmap = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (vsr_off, vz, v64k, vrw)
-  vr_eexist = call.cap 5 0 (i64, i64, i32) -> (i64) vmh (vsr_off, v64k, vrw)
-  ; Unmap and close region (op 5) -> refund budget so a second create_region(65536) succeeds
+  vr_eexist = call.cap 3 0 (i64, i64, i32) -> (i64) vmh (vsr_off, v64k, vrw)
+  ; Unmap and close region (op 4) -> refund budget so a second create_region(65536) succeeds
   vr_srunmap = call.cap 4 1 (i64, i64) -> (i64) vreg (vsr_off, v64k)
-  vr_srclose = call.cap 4 5 () -> (i64) vreg ()
-  vreg2 = call.cap 5 5 (i64) -> (i32) vmh (v64k)
-  vr_srclose2 = call.cap 4 5 () -> (i64) vreg2 ()
+  vr_srclose = call.cap 4 4 () -> (i64) vreg ()
+  vreg2 = call.cap 3 4 (i64) -> (i32) vmh (v64k)
+  vr_srclose2 = call.cap 4 4 () -> (i64) vreg2 ()
 
   ; Write results at 16384 for inspection
   vo = i64.const 16384
@@ -215,8 +207,6 @@ block 0 () {
   i64.store vo vread_ro offset=64
   i64.store vo vr_shad_prot offset=72
   i64.store vo vr_shad_unmap offset=80
-  i64.store vo vr_sub_ok offset=88
-  i64.store vo vr_sub_deny offset=96
   i64.store vo vr_srmap offset=104
   i64.store vo vr_eexist offset=112
   i64.store vo vr_srunmap offset=120
@@ -279,12 +269,6 @@ block 0 () {
                 errno::EINVAL,
                 "{label}: unmap over ShadowArena -> -EINVAL"
             );
-            assert_eq!(read(88), 0, "{label}: sub map in range");
-            assert_eq!(
-                read(96),
-                errno::EINVAL,
-                "{label}: sub map outside range -> -EINVAL"
-            );
             assert_eq!(read(104), 0, "{label}: SharedRegion.map");
             assert_eq!(
                 read(112),
@@ -309,7 +293,7 @@ block 0 () {
   vl = i64.const 6
   vmh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
   vbig = i64.const 262144
-  vr = call.cap 5 5 (i64) -> (i32) vmh (vbig)
+  vr = call.cap 3 4 (i64) -> (i32) vmh (vbig)
   vr64 = i64.extend_i32_s vr
   return vr64
 }
@@ -366,7 +350,7 @@ block 0 () {
 
   v128k = i64.const 131072
   v64k = i64.const 65536
-  vreg = call.cap 5 5 (i64) -> (i32) vmh (v128k)
+  vreg = call.cap 3 4 (i64) -> (i32) vmh (v128k)
   vsz = call.cap 4 2 () -> (i64) vreg ()
 
   vwa = i64.const 65536
@@ -386,16 +370,16 @@ block 0 () {
   ; RegionPost: create post(off=64, badge=0x55), signal() -> ORs badge at [win_a+64], increments seq at [win_a+72], then close (op 5)
   vpoff = i64.const 64
   vbadge = i64.const 85
-  vpost = call.cap 4 6 (i64, i64) -> (i32) vreg (vpoff, vbadge)
-  vpsig = call.cap 4 7 () -> (i64) vpost ()
-  vpcls = call.cap 4 5 () -> (i64) vpost ()
+  vpost = call.cap 4 5 (i64, i64) -> (i32) vreg (vpoff, vbadge)
+  vpsig = call.cap 5 0 () -> (i64) vpost ()
+  vpcls = call.cap 5 1 () -> (i64) vpost ()
   vseen_badge = i64.load vwa offset=64
   vseen_seq = i32.load vwa offset=72
   vseen_seq64 = i64.extend_i32_s vseen_seq
 
   ; SharedRegion.page_size (op 3) >= 4096, and close while still mapped returns -EBUSY (-16)
   vgran = call.cap 4 3 () -> (i64) vreg ()
-  vbusy = call.cap 4 5 () -> (i64) vreg ()
+  vbusy = call.cap 4 4 () -> (i64) vreg ()
 
   ; Canonical futex across two aliased virtual addresses (win_a vs win_b):
   ; Worker sets [win_b] = 1 and notifies win_b; main waits on [win_a] == 0.
@@ -489,7 +473,7 @@ memory 18
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
-  vatt = call.cap 4294967295 4 () -> (i32) vh0 ()
+  vatt = call.cap 4294967294 0 () -> (i32) vh0 ()
   vp = i64.const 65536
   vv = i64.load vp
   v1000 = i64.const 1000
@@ -508,7 +492,7 @@ memory 18 shadow 16384 32768
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
-  vatt = call.cap 4294967295 4 () -> (i32) vh0 ()
+  vatt = call.cap 4294967294 0 () -> (i32) vh0 ()
   vp = i64.const 65536
   vv = i64.load vp
   v1000 = i64.const 1000
@@ -544,7 +528,7 @@ block 0 () {
 
   ; Create 64 KiB SharedRegion, map at 65536 in parent, write 42
   v64k = i64.const 65536
-  vreg = call.cap 5 5 (i64) -> (i32) vmh (v64k)
+  vreg = call.cap 3 4 (i64) -> (i32) vmh (v64k)
   vz = i64.const 0
   vrw = i32.const 3
   vrm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz, v64k, vrw)
@@ -560,13 +544,13 @@ block 0 () {
   i32.store vrec vreg offset=48
   i64.store vrec v64k offset=56
 
-  vcid = call.cap 6 17 (i64) -> (i32) vih (vrec)
+  vcid = call.cap 6 0 (i64) -> (i32) vih (vrec)
   vst, vrv = call.cap 6 1 (i32) -> (i64, i64) vih (vcid)
 
   ; Read back parent's mapped SharedRegion — child mutated [65536] to 1042!
   vseen = i64.load v64k
   vchild_att = i64.load v64k offset=8
-  vparent_att = call.cap 4294967295 4 () -> (i32) vh0 ()
+  vparent_att = call.cap 4294967294 0 () -> (i32) vh0 ()
   vparent_att64 = i64.extend_i32_s vparent_att
 
   vo = i64.const 24576
@@ -662,10 +646,10 @@ block 0 () {
   i32.store vrec vph offset=8
   i32.store vrec vbh offset=12
   i32.store vrec vm1 offset=48
-  vr_plain = call.cap 6 17 (i64) -> (i32) vih (vrec)
+  vr_plain = call.cap 6 0 (i64) -> (i32) vih (vrec)
 
   i32.store vrec vdh offset=8
-  vr_dur = call.cap 6 17 (i64) -> (i32) vih (vrec)
+  vr_dur = call.cap 6 0 (i64) -> (i32) vih (vrec)
 
   vo = i64.const 24576
   vp64 = i64.extend_i32_s vr_plain
@@ -799,12 +783,12 @@ block 0 () {
   vl_m = i64.const 6
   vmh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_m, vl_m)
 
-  ; 1) provenance (op 5): host-granted handle -> 0
-  vprov = call.cap 4294967295 5 (i32) -> (i32) vh0 (vmh)
+  ; 1) attest.is_trusted (CAP_ATTEST op 1): host-granted "memory" handle -> 1
+  vprov = call.cap 4294967294 1 (i32, i64, i64) -> (i32) vh0 (vmh, vp_m, vl_m)
 
-  ; 2) pipe (op 16): self.pipe(fds_ptr) -> 0, writes (r_end:i32, w_end:i32) at [16448..16456]
+  ; 2) pipe (op 14): self.pipe(fds_ptr) -> 0, writes (r_end:i32, w_end:i32) at [16448..16456]
   vfds = i64.const 16448
-  vpr = call.cap 4294967295 16 (i64) -> (i32) vh0 (vfds)
+  vpr = call.cap 4294967295 14 (i64) -> (i32) vh0 (vfds)
   vr_end = i32.load vfds offset=0
   vw_end = i32.load vfds offset=4
   vp_msg = i64.const 28688
@@ -820,11 +804,11 @@ block 0 () {
   vbad = i32.const 9999
   vebadf = self.covers vbad 1
 
-  ; 4) op 18 (schema) for interned type_id of type 1 into [20480..20480+256]
+  ; 4) op 5 (schema) for interned type_id of type 1 into [20480..20480+256]
   vtid = self.type_id 1
   vsc_buf = i64.const 20480
   v256 = i64.const 256
-  vsc_len = call.cap 4294967295 18 (i32, i64, i64) -> (i32) vh0 (vtid, vsc_buf, v256)
+  vsc_len = call.cap 4294967295 5 (i32, i64, i64) -> (i32) vh0 (vtid, vsc_buf, v256)
 
   vo = i64.const 24576
   vprov64 = i64.extend_i32_s vprov
@@ -863,7 +847,11 @@ block 0 () {
             assert_eq!(out.exit, ContextExit::Returned(vec![5]), "{label}");
             assert_eq!(read_bytes(out, 16384, 5), b"temen", "{label}: pipe payload");
             let read = |off: u64| read_i64(out, 24576 + off);
-            assert_eq!(read(0), 0, "{label}: host grant provenance == 0");
+            assert_eq!(
+                read(0),
+                1,
+                "{label}: host grant is_trusted(\"memory\") == 1"
+            );
             assert_eq!(read(8), 5, "{label}: pipe write len");
             assert_eq!(read(16), 5, "{label}: pipe read len");
             assert_eq!(read(24), 0, "{label}: pipe close");
@@ -909,217 +897,8 @@ block 0 () {
     );
 }
 
-// -----------------------------------------------------------------------------
-// 5. Blocking cap: offload thread, GuestFiber FIBER_PARKED, freeze-landed
-//    STATE_UNWINDING -> Trap::ThreadFault, and non-durable snapshot refusal.
-// -----------------------------------------------------------------------------
-
-#[test]
-fn blocking_cap_offload_fiber_park_and_freeze_refusal() {
-    // 1) Normal blocking call + GuestFiber calling Blocking.work (yields FIBER_PARKED=3 on
-    //    `cont.resume`, then finishes on `cont.resume.block`).
-    // Knuth LCG(seed=1, iters=1): 1 * 6364136223846793005 + 1442695040888963407
-    let expected_lcg: i64 = 1u64
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407) as i64;
-
-    let mut m = parse(
-        r#"
-memory 16
-func () -> (i64) {
-block 0 () {
-  vh0 = i32.const 0
-  vp = i64.const 28672
-  vl = i64.const 3
-  vbh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
-
-  ; Direct Blocking.work(seed=1, iters=1)
-  v1 = i64.const 1
-  vr1 = call.cap 10 0 (i64, i64) -> (i64) vbh (v1, v1)
-
-  ; Inside GuestFiber: resume non-blocking -> FIBER_PARKED (3), then cont.resume.block -> FIBER_DONE (1)
-  vf = ref.func 1
-  vbh64 = i64.extend_i32_s vbh
-  vk = cont.new vf vbh64
-  vz = i64.const 0
-  vs1, vv1 = cont.resume vk vz
-  vs2, vv2 = cont.resume.block vk vz
-
-  vo = i64.const 16384
-  vs1_64 = i64.extend_i32_s vs1
-  vs2_64 = i64.extend_i32_s vs2
-  i64.store vo vr1 offset=0
-  i64.store vo vs1_64 offset=8
-  i64.store vo vs2_64 offset=16
-  i64.store vo vv2 offset=24
-  return vv2
-}
-}
-func (i64, i64) -> (i64) {
-block 0 (vbh64: i64, vunused: i64) {
-  vbh = i32.wrap_i64 vbh64
-  v1 = i64.const 1
-  vr = call.cap 10 0 (i64, i64) -> (i64) vbh (v1, v1)
-  return vr
-}
-}
-"#,
-    );
-    push_str(&mut m, 28672, b"blk");
-
-    run_all_engines(
-        &m,
-        &[],
-        |mode, _clif| RunConfig {
-            mode,
-            initial_grants: vec![InitialGrant {
-                name: "blk".into(),
-                kind: GrantKind::Blocking(BlockingState::new(Duration::from_millis(25))),
-            }],
-            ..RunConfig::default()
-        },
-        |label, out| {
-            assert_eq!(
-                out.exit,
-                ContextExit::Returned(vec![expected_lcg]),
-                "{label}: Blocking.work LCG result mismatch"
-            );
-            let read = |off: u64| read_i64(out, 16384 + off);
-            assert_eq!(read(0), expected_lcg, "{label}: direct call result");
-            assert_eq!(read(8), 3, "{label}: fiber must yield FIBER_PARKED (3)");
-            assert_eq!(read(16), 1, "{label}: fiber resume.block -> FIBER_DONE (1)");
-            assert_eq!(read(24), expected_lcg, "{label}: fiber LCG result");
-        },
-    );
-
-    // 2) Durable module holding a live `Blocking` handle: triggering freeze must refuse snapshot
-    //    fail-closed (`out.snapshot.is_none()`), and triggering freeze while a Blocking call is
-    //    active must end with `Trap::ThreadFault` (STATE_UNWINDING).
-    let (dur_blk, _) = parse_durable(
-        r#"
-memory 17 shadow 32768 65536
-func () -> (i64) {
-block 0 () {
-  vh1 = i32.const 1
-  v0 = call.cap 100 0 () -> (i64) vh1 ()
-  v1 = i64.const 1
-  vsum = i64.add v0 v1
-  return vsum
-}
-}
-"#,
-    );
-    for (label, mode) in [
-        ("Bytecode(Coop)", RunMode::Cooperative),
-        ("Bytecode(Parallel)", RunMode::Parallel),
-    ] {
-        let cap = FreezeOnCallCap::new(true);
-        let cap_ctl = Arc::clone(&cap);
-        let mut router = CapRouter::new();
-        router.route_type(100, cap);
-        let out = run_module(
-            &dur_blk,
-            0,
-            &[],
-            RunConfig {
-                mode,
-                caps: Arc::new(router),
-                on_domain_created: Some(Arc::new(move |_id, ctl| {
-                    *cap_ctl.ctl.lock().unwrap() = Some(ctl);
-                })),
-                initial_grants: vec![
-                    InitialGrant {
-                        name: "trig".into(),
-                        kind: GrantKind::Host {
-                            type_id: 100,
-                            inner_handle: 1,
-                        },
-                    },
-                    InitialGrant {
-                        name: "blk".into(),
-                        kind: GrantKind::Blocking(BlockingState::new(Duration::ZERO)),
-                    },
-                ],
-                ..RunConfig::default()
-            },
-        )
-        .expect("run durable with Blocking handle");
-        assert!(
-            out.snapshot.is_none(),
-            "{label}: live Blocking handle must refuse durable snapshot capture"
-        );
-    }
-
-    // 3) Deterministic §12.8 4A.7 freeze-landed gate: `FreezeOnCallCap` sets `STATE_UNWINDING`
-    //    and the immediately following `Blocking.work` call (before any freeze-poll safepoint)
-    //    must fail closed with `Trap::ThreadFault` across all 3 engines (zero timing sensitivity).
-    let mut unwind_mod = parse(
-        r#"
-memory 17 shadow 32768 65536
-func () -> (i64) {
-block 0 () {
-  vh0 = i32.const 0
-  vp_t = i64.const 28672
-  vl_t = i64.const 4
-  vth = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_t, vl_t)
-  vp_b = i64.const 28688
-  vl_b = i64.const 3
-  vbh = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_b, vl_b)
-  ; Arm STATE_UNWINDING synchronously in the shadow header
-  vtrig = call.cap 100 0 () -> (i64) vth ()
-  ; Immediately enter Blocking.work in the same block -> must trap ThreadFault
-  v1 = i64.const 1
-  vr = call.cap 10 0 (i64, i64) -> (i64) vbh (v1, v1)
-  return vr
-}
-}
-"#,
-    );
-    push_str(&mut unwind_mod, 28672, b"trig");
-    push_str(&mut unwind_mod, 28688, b"blk");
-    run_all_engines(
-        &unwind_mod,
-        &[],
-        |mode, _clif| {
-            let cap = FreezeOnCallCap::new(true);
-            let cap_ctl = Arc::clone(&cap);
-            let mut router = CapRouter::new();
-            router.route_type(100, cap);
-            RunConfig {
-                mode,
-                caps: Arc::new(router),
-                on_domain_created: Some(Arc::new(move |_id, ctl| {
-                    *cap_ctl.ctl.lock().unwrap() = Some(ctl);
-                })),
-                initial_grants: vec![
-                    InitialGrant {
-                        name: "trig".into(),
-                        kind: GrantKind::Host {
-                            type_id: 100,
-                            inner_handle: 1,
-                        },
-                    },
-                    InitialGrant {
-                        name: "blk".into(),
-                        kind: GrantKind::Blocking(BlockingState::new(Duration::from_millis(1))),
-                    },
-                ],
-                ..RunConfig::default()
-            }
-        },
-        |label, out| {
-            assert_eq!(
-                out.exit,
-                ContextExit::Trapped(Trap::ThreadFault),
-                "{label}: Blocking.work landing in STATE_UNWINDING must trap ThreadFault"
-            );
-            assert!(
-                out.snapshot.is_none(),
-                "{label}: trapped STATE_UNWINDING run must emit no snapshot"
-            );
-        },
-    );
-}
+// (Section 5: `Blocking` capability retired in #3263; attestation & trust-delegation tests live
+// in `crates/temen-runtime/tests/attestation.rs`.)
 
 // -----------------------------------------------------------------------------
 // 6. Durable SharedRegion live re-alias across engines, handle persistence,
@@ -1149,7 +928,7 @@ block 0 () {
   vth = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_t, vl_t)
 
   v64k = i64.const 65536
-  vreg = call.cap 5 5 (i64) -> (i32) vmh (v64k)
+  vreg = call.cap 3 4 (i64) -> (i32) vmh (v64k)
   vwa = i64.const 131072
   vwb = i64.const 196608
   vz = i64.const 0
@@ -1512,7 +1291,7 @@ block 0 (vsz: i64) {
   vp = i64.const 32768
   vl = i64.const 9
   vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
-  vreg = call.cap 5 5 (i64) -> (i32) vas (vsz)
+  vreg = call.cap 3 4 (i64) -> (i32) vas (vsz)
   vz = i64.const 0
   return vz vreg
 }
@@ -1565,11 +1344,11 @@ block 0 () {
   i32.store vr vsrv offset=8
   i32.store vr vbud offset=12
   i32.store vr vmx offset=48
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vr)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vr)
 
   ; Acquire LiveOffer for export 0 of server_child
   vz64 = i64.const 0
-  voff = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vz64)
+  voff = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vz64)
 
   ; Call take(65536) -> (status, cap)
   v64k = i64.const 65536
@@ -1622,10 +1401,10 @@ block 0 () {
   i32.store vr vsrv offset=8
   i32.store vr vbud offset=12
   i32.store vr vmx offset=48
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vr)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vr)
 
   vz64 = i64.const 0
-  voff = call.cap 6 14 (i32, i64) -> (i32) vinst (vch, vz64)
+  voff = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vz64)
   vbad = i32.const 999999
   vread = call.import.dyn 2.give voff (vbad)
   return vread

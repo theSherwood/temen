@@ -1457,7 +1457,7 @@ block 0 () {
   vth = thread.spawn 1 vz vz
   vh = i32.const 1
   v23 = i64.const 23
-  vr = call.cap 11 0 (i64) -> (i64) vh (v23)
+  vr = call.cap 9 0 (i64) -> (i64) vh (v23)
   vjst, vjval = thread.join vth
   return vr
 }
@@ -1465,7 +1465,7 @@ block 0 () {
 func (i64, i64) -> (i64) {
 block 0 (va: i64, vb: i64) {
   vh = i32.const 1
-  vr = call.cap 11 1 () -> (i64) vh ()
+  vr = call.cap 9 1 () -> (i64) vh ()
   vp = i64.const 20480
   vone = i32.const 1
   vn = atomic.notify vp vone
@@ -1503,7 +1503,7 @@ block 0 () {
   vz = i64.const 0
   vs1, vr1 = cont.resume vk vz
   vh = i32.const 1
-  vok = call.cap 11 1 () -> (i64) vh ()
+  vok = call.cap 9 1 () -> (i64) vh ()
   vp = i64.const 20480
   vone = i32.const 1
   vn = atomic.notify vp vone
@@ -1522,7 +1522,7 @@ block 0 () {
 func (i64, i64) -> (i64) {
 block 0 (va0: i64, va1: i64) {
   vh = i32.const 1
-  vr = call.cap 11 0 (i64) -> (i64) vh (va0)
+  vr = call.cap 9 0 (i64) -> (i64) vh (va0)
   return vr
 }
 }
@@ -1706,7 +1706,7 @@ block 0 (vlen: i64) {
 
   vbytes_ptr = i64.const 20480
   vh_good_mod = call.cap 7 0 (i64, i64) -> (i32) vh_ld (vbytes_ptr, vlen)
-  vwin = call.cap 8 1 () -> (i64) vh_good_mod ()
+  vwin = call.cap 8 0 () -> (i64) vh_good_mod ()
 
   vrec = i64.const 32768
   vpager = i32.const -1
@@ -1715,26 +1715,26 @@ block 0 (vlen: i64) {
   i32.store vrec vh_bud offset=12
   i32.store vrec vpager offset=48
 
-  vc1 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vc1 = call.cap 6 0 (i64) -> (i32) vh_inst (vrec)
   vs1, vv1 = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc1)
   vspent, vzero = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc1)
 
   i32.store vrec vh_trap_mod offset=8
-  vc2 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vc2 = call.cap 6 0 (i64) -> (i32) vh_inst (vrec)
   vs2, vv2 = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc2)
 
   i32.store vrec vh_loop_mod offset=8
-  vc3 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vc3 = call.cap 6 0 (i64) -> (i32) vh_inst (vrec)
   vh_good_64 = i64.extend_i32_s vh_good_mod
-  vgranted = call.cap 6 19 (i32, i64) -> (i32) vh_inst (vc3, vh_good_64)
-  vkill = call.cap 6 12 (i32) -> (i32) vh_inst (vc3)
-  vpoll3 = call.cap 6 9 (i32) -> (i32) vh_inst (vc3)
+  vgranted = call.cap 6 6 (i32, i64) -> (i32) vh_inst (vc3, vh_good_64)
+  vkill = call.cap 6 4 (i32) -> (i32) vh_inst (vc3)
+  vpoll3 = call.cap 6 2 (i32) -> (i32) vh_inst (vc3)
   vs3, vv3 = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc3)
 
   i32.store vrec vh_good_mod offset=8
-  vc4 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
-  vdet = call.cap 6 10 (i32) -> (i32) vh_inst (vc4)
-  vdet_poll = call.cap 6 9 (i32) -> (i32) vh_inst (vc4)
+  vc4 = call.cap 6 0 (i64) -> (i32) vh_inst (vrec)
+  vdet = call.cap 6 3 (i32) -> (i32) vh_inst (vc4)
+  vdet_poll = call.cap 6 2 (i32) -> (i32) vh_inst (vc4)
 
   vout = i64.const 40960
   i64.store vout vwin offset=0
@@ -1917,7 +1917,7 @@ memory 16
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
-  vpar = call.cap 4294967295 19 () -> (i64) vh0 ()
+  vpar = call.cap 4294967295 15 () -> (i64) vh0 ()
   vp_inst = i64.const 16384
   vl_inst = i64.const 4
   vh_inst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_inst, vl_inst)
@@ -1936,11 +1936,11 @@ block 0 () {
   i32.store vrec vm1 offset=48
 
   ; tasks = 2: root holds task 1; child 1 takes task 2 -> succeeds!
-  vc1 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vc1 = call.cap 6 0 (i64) -> (i32) vh_inst (vrec)
   ; While child 1 is live, spawning child 2 must refuse with SpawnRefusal::Room (-ENOMEM = -12)!
-  vc2 = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vc2 = call.cap 6 0 (i64) -> (i32) vh_inst (vrec)
   ; Kill & join child 1 -> releases task 2
-  vk = call.cap 6 12 (i32) -> (i32) vh_inst (vc1)
+  vk = call.cap 6 4 (i32) -> (i32) vh_inst (vc1)
   vs1, vv1 = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc1)
 
   vout = i64.const 40960
@@ -2074,7 +2074,7 @@ memory 16
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
-  vpar = call.cap 4294967295 19 () -> (i64) vh0 ()
+  vpar = call.cap 4294967295 15 () -> (i64) vh0 ()
   vp_inst = i64.const 16384
   vl_inst = i64.const 4
   vh_inst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp_inst, vl_inst)
@@ -2092,7 +2092,7 @@ block 0 () {
   i32.store vrec vh_bud offset=12
   i32.store vrec vm1 offset=48
 
-  vc = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vc = call.cap 6 0 (i64) -> (i32) vh_inst (vrec)
   vs, vv = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc)
   v100 = i64.const 100
   vm = i64.mul vpar v100
@@ -2241,8 +2241,8 @@ block 0 () {
   vcap = i64.const 128
   vlab_len = call.cap 4294967295 3 (i32, i64, i64) -> (i32) vh0 (vh_alt, vbuf, vcap)
   vlist_buf = i64.const 33024
-  vlist_len = call.cap 4294967295 17 (i64, i64) -> (i32) vh0 (vlist_buf, vcap)
-  vfuel = call.cap 4294967295 13 () -> (i64) vh0 ()
+  vlist_len = call.cap 4294967295 4 (i64, i64) -> (i32) vh0 (vlist_buf, vcap)
+  vfuel = call.cap 4294967295 12 () -> (i64) vh0 ()
 
   vout = i64.const 40960
   vcov_yes_64 = i64.extend_i32_s vcov_yes
@@ -2702,11 +2702,11 @@ block 0 () {
   i32.store vrec vh_srv_mod offset=8
   i32.store vrec vh_bud offset=12
   i32.store vrec vm1 offset=48
-  vc = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vc = call.cap 6 0 (i64) -> (i32) vh_inst (vrec)
 
   ; Mint live-callee offer via `Instantiator.child_offer(vc, 0)` (op 14)
   vz = i64.const 0
-  vh_live = call.cap 6 14 (i32, i64) -> (i32) vh_inst (vc, vz)
+  vh_live = call.cap 6 5 (i32, i64) -> (i32) vh_inst (vc, vz)
 
   ; Call live child twice: add(10) -> 10, add(32) -> 42
   v10 = i64.const 10
@@ -2838,7 +2838,7 @@ block 0 () {
   i32.store vrec vm1 offset=48
 
   ; Spawn client child
-  vc = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
+  vc = call.cap 6 0 (i64) -> (i32) vh_inst (vrec)
 
   ; Serve the child's request inside a GuestFiber (`cont.resume.block` drives `svc.wait`)!
   vf = ref.func 1
@@ -3111,8 +3111,9 @@ type 1 interface { boom: 0 }
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
-  ; svc.poll when inbox empty -> 0
-  vpoll_empty = svc.poll vh0
+  ; svc.wait(0) when inbox empty -> 0
+  vzero_t = i64.const 0
+  vpoll_empty = svc.wait vh0 (vzero_t)
 
   vp_inst = i64.const 16384
   vl_inst = i64.const 4
@@ -3128,18 +3129,18 @@ block 0 () {
   vf1000 = i64.const 1000
   vm1m = i64.const 1048576
   vt4 = i64.const 4
-  vh_sub = call.cap 14 0 (i64, i64, i64) -> (i32) vh_bud (vf1000, vm1m, vt4)
+  vh_sub = call.cap 10 0 (i64, i64, i64) -> (i32) vh_bud (vf1000, vm1m, vt4)
   ; Budget.read(field=0 fuel) -> 1000
   v0 = i64.const 0
-  vr_fuel1 = call.cap 14 1 (i64) -> (i64) vh_sub (v0)
+  vr_fuel1 = call.cap 10 1 (i64) -> (i64) vh_sub (v0)
   ; Budget.transfer(sub, fuel=2500, mem=1048576, tasks=4) -> 0
   vsub64 = i64.extend_i32_s vh_sub
   vf2500 = i64.const 2500
-  vtr = call.cap 14 2 (i64, i64, i64, i64) -> (i64) vh_bud (vsub64, vf2500, vm1m, vt4)
-  vr_fuel2 = call.cap 14 1 (i64) -> (i64) vh_sub (v0)
+  vtr = call.cap 10 2 (i64, i64, i64, i64) -> (i64) vh_bud (vsub64, vf2500, vm1m, vt4)
+  vr_fuel2 = call.cap 10 1 (i64) -> (i64) vh_sub (v0)
   ; Budget.close(sub) -> 0, then read(sub) -> -EBADF (-9)
-  vcls = call.cap 14 3 () -> (i64) vh_sub ()
-  vr_spent = call.cap 14 1 (i64) -> (i64) vh_sub (v0)
+  vcls = call.cap 10 3 () -> (i64) vh_sub ()
+  vr_spent = call.cap 10 1 (i64) -> (i64) vh_sub (v0)
 
   ; Spawn trapping_server, call boom(1) -> server traps DivByZero inside ServeHandler,
   ; caller cleanly receives -EPIPE (-32) without dying!
@@ -3149,8 +3150,8 @@ block 0 () {
   i32.store vrec vh_srv offset=8
   i32.store vrec vh_bud offset=12
   i32.store vrec vm1 offset=48
-  vc = call.cap 6 17 (i64) -> (i32) vh_inst (vrec)
-  vh_live = call.cap 6 14 (i32, i64) -> (i32) vh_inst (vc, v0)
+  vc = call.cap 6 0 (i64) -> (i32) vh_inst (vrec)
+  vh_live = call.cap 6 5 (i32, i64) -> (i32) vh_inst (vc, v0)
   v1 = i64.const 1
   vboom = call.import.dyn 1.boom vh_live (v1)
   vst, vjv = call.cap 6 1 (i32) -> (i64, i64) vh_inst (vc)
@@ -3270,7 +3271,7 @@ memory 16
 func () -> (i64) {
 block 0 () {
   vh = i32.const 1048576
-  v0 = call.cap 9 0 () -> (i64) vh ()
+  v0 = call.cap 100 0 () -> (i64) vh ()
   vi0 = i64.const 0
   br 1 (vi0)
 }
@@ -3283,7 +3284,7 @@ block 1 (vi: i64) {
 }
 block 2 () {
   vh = i32.const 1048576
-  vt = call.cap 9 1 () -> (i64) vh ()
+  vt = call.cap 100 1 () -> (i64) vh ()
   v77 = i64.const 77
   vr = i64.add v77 vt
   return vr
@@ -3312,7 +3313,7 @@ block 2 () {
                 initial_grants: vec![InitialGrant {
                     name: "ctrl".into(),
                     kind: GrantKind::Host {
-                        type_id: 9,
+                        type_id: 100,
                         inner_handle: 0,
                     },
                 }],
@@ -3363,7 +3364,7 @@ block 2 () {
             initial_grants: vec![InitialGrant {
                 name: "ctrl".into(),
                 kind: GrantKind::Host {
-                    type_id: 9,
+                    type_id: 100,
                     inner_handle: 0,
                 },
             }],
@@ -3479,7 +3480,7 @@ block 0 () {
   vf1 = i64.const 1
   va10 = i64.const 10
   vsp = i64.const 49152
-  vr0 = call.cap 9 0 (i64, i64, i64) -> (i64) vh (vf1, va10, vsp)
+  vr0 = call.cap 100 0 (i64, i64, i64) -> (i64) vh (vf1, va10, vsp)
   v0 = i64.const 0
   br 1 (v0)
 }
@@ -3502,7 +3503,7 @@ block 3 () {
   vf1 = i64.const 1
   va2 = i64.const 2
   vsp = i64.const 49152
-  vr1 = call.cap 9 0 (i64, i64, i64) -> (i64) vh (vf1, va2, vsp)
+  vr1 = call.cap 100 0 (i64, i64, i64) -> (i64) vh (vf1, va2, vsp)
   v0b = i64.const 0
   br 4 (v0b)
 }
@@ -3519,7 +3520,7 @@ block 5 (vland: i32) {
   vf2 = i64.const 2
   v18 = i64.const 18
   vsp = i64.const 49152
-  vrk = call.cap 9 1 (i64, i64, i64) -> (i64) vh (vf2, v18, vsp)
+  vrk = call.cap 100 1 (i64, i64, i64) -> (i64) vh (vf2, v18, vsp)
   v0d = i64.const 0
   br 6 (v0d, vland)
 }
@@ -3621,7 +3622,7 @@ block 2 () {
             initial_grants: vec![InitialGrant {
                 name: "sig".into(),
                 kind: GrantKind::Host {
-                    type_id: 9,
+                    type_id: 100,
                     inner_handle: 0,
                 },
             }],
@@ -3757,10 +3758,10 @@ block 0 () {
   vsig2 = i64.const 2
   v0 = i64.const 0
   v1 = i64.const 1
-  vr_eintr = call.cap 9 0 (i64, i64, i64) -> (i64) vh (vf1, vsig2, v0)
-  vrst = call.cap 9 1 () -> (i64) vh ()
-  vr_restart = call.cap 9 0 (i64, i64, i64) -> (i64) vh (vf1, vsig2, v1)
-  vrst2 = call.cap 9 1 () -> (i64) vh ()
+  vr_eintr = call.cap 100 0 (i64, i64, i64) -> (i64) vh (vf1, vsig2, v0)
+  vrst = call.cap 100 1 () -> (i64) vh ()
+  vr_restart = call.cap 100 0 (i64, i64, i64) -> (i64) vh (vf1, vsig2, v1)
+  vrst2 = call.cap 100 1 () -> (i64) vh ()
   ; Save vr_eintr and vr_restart in memory across setjmp/longjmp!
   vp_e = i64.const 32784
   vp_r = i64.const 32792
@@ -3777,7 +3778,7 @@ block 1 () {
   vf1 = i64.const 1
   vsig3 = i64.const 3
   v0 = i64.const 0
-  vdead = call.cap 9 0 (i64, i64, i64) -> (i64) vh (vf1, vsig3, v0)
+  vdead = call.cap 100 0 (i64, i64, i64) -> (i64) vh (vf1, vsig3, v0)
   vneg = i32.const -1
   br 2 (vneg)
 }
@@ -3855,7 +3856,7 @@ block 2 (vsig: i32) {
             initial_grants: vec![InitialGrant {
                 name: "park".into(),
                 kind: GrantKind::Host {
-                    type_id: 9,
+                    type_id: 100,
                     inner_handle: 0,
                 },
             }],
@@ -4071,9 +4072,9 @@ block 0 () {
   vp = i64.const 32768
   v99 = i64.const 99
   i64.store vp v99
-  vfail = call.cap 9 0 () -> (i64) vh ()
-  vpid = call.cap 9 1 () -> (i64) vh ()
-  vcval = call.cap 9 2 () -> (i64) vh ()
+  vfail = call.cap 100 0 () -> (i64) vh ()
+  vpid = call.cap 100 1 () -> (i64) vh ()
+  vcval = call.cap 100 2 () -> (i64) vh ()
   vstill = i64.load vp
   vsum1 = i64.add vfail vcval
   vsum2 = i64.add vsum1 vstill
@@ -4083,7 +4084,7 @@ block 0 () {
 }
 block 1 () {
   vh = i32.const 1048576
-  vr = call.cap 9 3 () -> (i64) vh ()
+  vr = call.cap 100 3 () -> (i64) vh ()
   return vr
 }
 block 2 (vsum2: i64) {
@@ -4122,7 +4123,7 @@ block 2 (vsum2: i64) {
             initial_grants: vec![InitialGrant {
                 name: "proc".into(),
                 kind: GrantKind::Host {
-                    type_id: 9,
+                    type_id: 100,
                     inner_handle: 0,
                 },
             }],
@@ -4153,7 +4154,7 @@ block 0 () {
   vp = i64.const 32768
   v10 = i64.const 10
   i64.store vp v10
-  vpid = call.cap 9 4 () -> (i64) vh ()
+  vpid = call.cap 100 4 () -> (i64) vh ()
   v0 = i64.const 0
   vis_child = i64.eq vpid v0
   br_if vis_child 1 () 2 (vpid)
@@ -4176,7 +4177,7 @@ block 3 (vpid: i64) {
 block 4 () {
   vh = i32.const 1048576
   vp = i64.const 32768
-  vcres = call.cap 9 2 () -> (i64) vh ()
+  vcres = call.cap 100 2 () -> (i64) vh ()
   vpv = i64.load vp
   vsum = i64.add vcres vpv
   return vsum
@@ -4202,7 +4203,7 @@ block 4 () {
             initial_grants: vec![InitialGrant {
                 name: "proc".into(),
                 kind: GrantKind::Host {
-                    type_id: 9,
+                    type_id: 100,
                     inner_handle: 0,
                 },
             }],

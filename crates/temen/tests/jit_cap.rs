@@ -88,14 +88,14 @@ fn diff_run_t(
 
 /// A guest that compiles the blob then invokes it with `(a, b)`, returning the result:
 /// `(jit_handle, a, b) -> invoke(compile(blob), a, b)`.
-const COMPILE_INVOKE: &str = "memory 16\nfunc (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 20480\n  v4 = i64.const BLOBLEN\n  v5 = call.cap 11 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v5, v1, v2)\n  return v6\n  }\n}\n";
+const COMPILE_INVOKE: &str = "memory 16\nfunc (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 20480\n  v4 = i64.const BLOBLEN\n  v5 = call.cap 9 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = call.cap 9 1 (i64, i32, i32) -> (i32) v0 (v5, v1, v2)\n  return v6\n  }\n}\n";
 
 /// A guest that compiles the blob then invokes its **0-argument** `() -> i64` entry, returning the
 /// result — and carries the **fiber body at func 1** (table slot 1) so a submitted unit can create a
 /// fiber over it by slot (new→old for fibers: a unit `ref.func`s only its own indices, so it names a
 /// parent function by a raw `i32.const <slot>`, exactly like new→old `call.dyn`). Slot 1's body
 /// `(i64,i64)->(i64)` suspends its arg, then on the next resume adds 100 and returns.
-const COMPILE_INVOKE_0ARG: &str = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 1 (i64) -> (i64) v0 (v3)\n  return v4\n  }\n}\nfunc (i64, i64) -> (i64) {\nblock 0 (v0: i64, v1: i64) {\n  v2 = suspend v1\n  v3 = i64.const 100\n  v4 = i64.add v2 v3\n  return v4\n  }\n}\n";
+const COMPILE_INVOKE_0ARG: &str = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 9 1 (i64) -> (i64) v0 (v3)\n  return v4\n  }\n}\nfunc (i64, i64) -> (i64) {\nblock 0 (v0: i64, v1: i64) {\n  v2 = suspend v1\n  v3 = i64.const 100\n  v4 = i64.add v2 v3\n  return v4\n  }\n}\n";
 
 /// `guest_src` parsed and verified, and its window image with `blob_bytes` at `BLOB_OFF`.
 fn guest(guest_src: &str, blob_bytes: &[u8]) -> (temen_ir::Module, Vec<u8>) {
@@ -221,7 +221,7 @@ fn installed_unit_spawns_its_own_func_native_agrees() {
     let unit = "memory 16\nfunc () -> (i32) {\nblock 0 () {\n  vsp = i64.const 0\n  varg = i64.const 0\n  vt = thread.spawn 1 vsp varg\n  vr_st, vr = thread.join vt\n  vr32 = i32.wrap_i64 vr\n  return vr32\n  }\n}\nfunc (i64, i64) -> (i64) {\nblock 0 (vsp: i64, varg: i64) {\n  v7 = i64.const 7\n  return v7\n  }\n}\n";
     let b = blob(unit);
     // (jit) -> i32:  slot = install(compile(blob));  return call.dyn[slot]().
-    let guest_src = "memory 16\nfunc (i32) -> (i32) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 3 (i64) -> (i64) v0 (v3)\n  v5 = i32.wrap_i64 v4\n  v6 = call.dyn () -> (i32) v5 ()\n  return v6\n  }\n}\n";
+    let guest_src = "memory 16\nfunc (i32) -> (i32) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 9 3 (i64) -> (i64) v0 (v3)\n  v5 = i32.wrap_i64 v4\n  v6 = call.dyn () -> (i32) v5 ()\n  return v6\n  }\n}\n";
     let guest = with_len(guest_src, b.len());
     // Reserve a 16-slot table: parent f0 at slot 0, the unit's two funcs auto-install into padding
     // (on every engine, #2314), and the explicit `install` takes a further padding slot.
@@ -245,7 +245,7 @@ fn installed_unit_futex_wait_native_agrees() {
     let unit = "memory 16\nfunc () -> (i32) {\nblock 0 () {\n  vaddr = i64.const 16448\n  vexp = i32.const 99\n  vto = i64.const 0\n  vs = i32.atomic.wait vaddr vexp vto\n  return vs\n  }\n}\n";
     let b = blob(unit);
     // (jit) -> i32:  slot = install(compile(blob));  return call.dyn[slot]().
-    let guest_src = "memory 16\nfunc (i32) -> (i32) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 3 (i64) -> (i64) v0 (v3)\n  v5 = i32.wrap_i64 v4\n  v6 = call.dyn () -> (i32) v5 ()\n  return v6\n  }\n}\n";
+    let guest_src = "memory 16\nfunc (i32) -> (i32) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 9 3 (i64) -> (i64) v0 (v3)\n  v5 = i32.wrap_i64 v4\n  v6 = call.dyn () -> (i32) v5 ()\n  return v6\n  }\n}\n";
     let guest = with_len(guest_src, b.len());
     let (out, _) = diff_run_threads(&guest, &b, &[], 4);
     assert!(
@@ -266,7 +266,7 @@ fn invoked_threaded_unit_capfaults_native_agrees() {
     let unit = "memory 16\nfunc () -> (i32) {\nblock 0 () {\n  vsp = i64.const 0\n  varg = i64.const 0\n  vt = thread.spawn 1 vsp varg\n  vr_st, vr = thread.join vt\n  vr32 = i32.wrap_i64 vr\n  return vr32\n  }\n}\nfunc (i64, i64) -> (i64) {\nblock 0 (vsp: i64, varg: i64) {\n  v7 = i64.const 7\n  return v7\n  }\n}\n";
     let b = blob(unit);
     // (jit) -> i32:  return invoke(compile(blob))  — invoke of a threaded unit is a CapFault.
-    let guest_src = "memory 16\nfunc (i32) -> (i32) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 1 (i64) -> (i32) v0 (v3)\n  return v4\n  }\n}\n";
+    let guest_src = "memory 16\nfunc (i32) -> (i32) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 9 1 (i64) -> (i32) v0 (v3)\n  return v4\n  }\n}\n";
     let guest = with_len(guest_src, b.len());
     // Reserve a table so the grant permits install room (the invoke is refused regardless).
     let (out, _) = diff_run_threads(&guest, &b, &[], 4);
@@ -326,7 +326,7 @@ func (i64, i64) -> (i64) {\nblock 0 (v0: i64, v1: i64) {\n  v2 = suspend v1\n  v
     );
     // Parent: compile the blob, then invoke its 0-arg entry. Reserve a Jit table (log2=3) so the
     // unit's two functions have padding slots to auto-install into.
-    let parent = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 1 (i64) -> (i64) v0 (v3)\n  return v4\n  }\n}\n";
+    let parent = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 9 1 (i64) -> (i64) v0 (v3)\n  return v4\n  }\n}\n";
     let guest = with_len(parent, b.len());
     let (out, _) = diff_run_cfg(&guest, &b, &[], jit_cfg_fibers(3));
     assert!(
@@ -357,7 +357,7 @@ fn compile_and_invoke_agree_across_backends() {
 
 /// A guest that only compiles and returns the raw compile result (handle or -errno):
 /// `(jit_handle) -> compile(blob)`.
-const COMPILE_ONLY: &str = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  return v3\n  }\n}\n";
+const COMPILE_ONLY: &str = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  return v3\n  }\n}\n";
 
 /// Garbage bytes are rejected fail-closed (-EINVAL) identically on both backends — the
 /// decode/verify gate never lets them near Cranelift.
@@ -397,7 +397,7 @@ fn memory_mismatch_rejected_identically() {
 fn new_calls_old_via_call_indirect_agrees() {
     // Parent: func 0 = entry (compiles + invokes the blob), func 1 = the indirect target.
     let parent = "memory 16\n\
-func (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 20480\n  v4 = i64.const BLOBLEN\n  v5 = call.cap 11 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v5, v1, v2)\n  return v6\n  }\n}\n\
+func (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 20480\n  v4 = i64.const BLOBLEN\n  v5 = call.cap 9 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = call.cap 9 1 (i64, i32, i32) -> (i32) v0 (v5, v1, v2)\n  return v6\n  }\n}\n\
 func (i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32) {\n  v2 = i32.add v0 v1\n  v3 = i32.const 5000\n  v4 = i32.add v2 v3\n  return v4\n  }\n}\n";
     // Unit entry (i32,i32)->(i32): call.dyn slot 1 with the target's signature → new→old.
     let b = blob("memory 16\nfunc (i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32) {\n  v2 = i32.const 1\n  v3 = call.dyn (i32, i32) -> (i32) v2 (v0, v1)\n  return v3\n  }\n}\n");
@@ -415,7 +415,7 @@ func (i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32) {\n  v2 = i32.add v0 v1\n
 fn new_to_old_signature_mismatch_traps_identically() {
     // Parent func 1 is (i32,i32)->(i32); the unit calls slot 1 with a wrong (i32)->(i32) sig.
     let parent = "memory 16\n\
-func (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 20480\n  v4 = i64.const BLOBLEN\n  v5 = call.cap 11 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v5, v1, v2)\n  return v6\n  }\n}\n\
+func (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 20480\n  v4 = i64.const BLOBLEN\n  v5 = call.cap 9 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = call.cap 9 1 (i64, i32, i32) -> (i32) v0 (v5, v1, v2)\n  return v6\n  }\n}\n\
 func (i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32) {\n  v2 = i32.add v0 v1\n  return v2\n  }\n}\n";
     let b = blob("memory 16\nfunc (i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32) {\n  v2 = i32.const 1\n  v3 = call.dyn (i32) -> (i32) v2 (v0)\n  return v3\n  }\n}\n");
     let guest = with_len(parent, b.len());
@@ -473,7 +473,7 @@ fn memory_fault_in_invoked_code_terminal_identically() {
 #[test]
 fn forged_code_handle_capfaults_identically() {
     // (jit_handle, a, b) -> invoke(9999, a, b) — never compiled anything.
-    let guest = "memory 16\nfunc (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 9999\n  v4 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v3, v1, v2)\n  return v4\n  }\n}\n";
+    let guest = "memory 16\nfunc (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 9999\n  v4 = call.cap 9 1 (i64, i32, i32) -> (i32) v0 (v3, v1, v2)\n  return v4\n  }\n}\n";
     let (out, _) = diff_run(guest, &[], &[1, 2]);
     assert!(
         matches!(out, JitOutcome::Trapped(TrapKind::CapFault)),
@@ -486,7 +486,7 @@ fn forged_code_handle_capfaults_identically() {
 #[test]
 fn release_then_invoke_capfaults_identically() {
     let b = blob("memory 16\nfunc (i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32) {\n  v2 = i32.add v0 v1\n  return v2\n  }\n}\n");
-    let guest_src = "memory 16\nfunc (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 20480\n  v4 = i64.const BLOBLEN\n  v5 = call.cap 11 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = call.cap 11 2 (i64) -> (i64) v0 (v5)\n  v7 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v5, v1, v2)\n  return v7\n  }\n}\n";
+    let guest_src = "memory 16\nfunc (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 20480\n  v4 = i64.const BLOBLEN\n  v5 = call.cap 9 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = call.cap 9 2 (i64) -> (i64) v0 (v5)\n  v7 = call.cap 9 1 (i64, i32, i32) -> (i32) v0 (v5, v1, v2)\n  return v7\n  }\n}\n";
     let guest = with_len(guest_src, b.len());
     let (out, _) = diff_run(&guest, &b, &[1, 2]);
     assert!(
@@ -543,7 +543,7 @@ fn fuzzed_blobs_fail_closed_identically() {
 fn compile_quota_enforced_identically() {
     let b = blob("memory 16\nfunc (i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32) {\n  v2 = i32.add v0 v1\n  return v2\n  }\n}\n");
     // Three sequential compiles of the same blob; return the third's result.
-    let guest_src = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v5 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  return v5\n  }\n}\n";
+    let guest_src = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v5 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  return v5\n  }\n}\n";
     let guest = with_len(guest_src, b.len());
 
     let mut cfg = jit_cfg_plain(0);
@@ -564,7 +564,7 @@ fn compile_quota_enforced_identically() {
 #[test]
 fn install_then_old_calls_new_agrees() {
     // (jit, a, b) -> slot = install(compile(blob)); call.dyn[slot](a, b).
-    let guest_src = "memory 16\nfunc (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 20480\n  v4 = i64.const BLOBLEN\n  v5 = call.cap 11 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = call.cap 11 3 (i64) -> (i64) v0 (v5)\n  v7 = i32.wrap_i64 v6\n  v8 = call.dyn (i32, i32) -> (i32) v7 (v1, v2)\n  return v8\n  }\n}\n";
+    let guest_src = "memory 16\nfunc (i32, i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32, v2: i32) {\n  v3 = i64.const 20480\n  v4 = i64.const BLOBLEN\n  v5 = call.cap 9 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = call.cap 9 3 (i64) -> (i64) v0 (v5)\n  v7 = i32.wrap_i64 v6\n  v8 = call.dyn (i32, i32) -> (i32) v7 (v1, v2)\n  return v8\n  }\n}\n";
     let b = blob("memory 16\nfunc (i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32) {\n  v2 = i32.mul v0 v1\n  v3 = i32.const 100\n  v4 = i32.add v2 v3\n  return v4\n  }\n}\n");
     let guest = with_len(guest_src, b.len());
     // Reserve a 16-slot table on both backends; the parent has 1 func, so install lands at slot 1.
@@ -594,10 +594,10 @@ fn invoked_unit_calls_installed_unit_agrees() {
     both.extend_from_slice(&b_blob);
     let guest_src = format!(
         "memory 16\nfunc (i32, i32, i32) -> (i32) {{\nblock 0 (v0: i32, v1: i32, v2: i32) {{\n  \
-         v3 = i64.const 20480\n  v4 = i64.const {}\n  v5 = call.cap 11 0 (i64, i64) -> (i64) v0 (v3, v4)\n  \
-         v6 = call.cap 11 3 (i64) -> (i64) v0 (v5)\n  \
-         v7 = i64.const {}\n  v8 = i64.const {}\n  v9 = call.cap 11 0 (i64, i64) -> (i64) v0 (v7, v8)\n  \
-         v10 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v9, v1, v2)\n  return v10\n  }}\n}}\n",
+         v3 = i64.const 20480\n  v4 = i64.const {}\n  v5 = call.cap 9 0 (i64, i64) -> (i64) v0 (v3, v4)\n  \
+         v6 = call.cap 9 3 (i64) -> (i64) v0 (v5)\n  \
+         v7 = i64.const {}\n  v8 = i64.const {}\n  v9 = call.cap 9 0 (i64, i64) -> (i64) v0 (v7, v8)\n  \
+         v10 = call.cap 9 1 (i64, i32, i32) -> (i32) v0 (v9, v1, v2)\n  return v10\n  }}\n}}\n",
         a_blob.len(),
         20480 + a_blob.len(),
         b_blob.len(),
@@ -626,11 +626,11 @@ fn uninstall_frees_slot_then_reinstall_reuses_it_agrees() {
     both.extend_from_slice(&b_blob);
     let guest_src = format!(
         "memory 16\nfunc (i32, i32, i32) -> (i32) {{\nblock 0 (v0: i32, v1: i32, v2: i32) {{\n  \
-         v3 = i64.const 20480\n  v4 = i64.const {}\n  v5 = call.cap 11 0 (i64, i64) -> (i64) v0 (v3, v4)\n  \
-         v6 = call.cap 11 3 (i64) -> (i64) v0 (v5)\n  \
-         v7 = call.cap 11 4 (i64) -> (i64) v0 (v6)\n  \
-         v8 = i64.const {}\n  v9 = i64.const {}\n  v10 = call.cap 11 0 (i64, i64) -> (i64) v0 (v8, v9)\n  \
-         v11 = call.cap 11 3 (i64) -> (i64) v0 (v10)\n  \
+         v3 = i64.const 20480\n  v4 = i64.const {}\n  v5 = call.cap 9 0 (i64, i64) -> (i64) v0 (v3, v4)\n  \
+         v6 = call.cap 9 3 (i64) -> (i64) v0 (v5)\n  \
+         v7 = call.cap 9 4 (i64) -> (i64) v0 (v6)\n  \
+         v8 = i64.const {}\n  v9 = i64.const {}\n  v10 = call.cap 9 0 (i64, i64) -> (i64) v0 (v8, v9)\n  \
+         v11 = call.cap 9 3 (i64) -> (i64) v0 (v10)\n  \
          v12 = i32.wrap_i64 v11\n  v13 = call.dyn (i32, i32) -> (i32) v12 (v1, v2)\n  \
          v14 = i32.const 1000\n  v15 = i32.mul v12 v14\n  v16 = i32.add v15 v13\n  return v16\n  }}\n}}\n",
         a_blob.len(),
@@ -650,7 +650,7 @@ fn uninstall_frees_slot_then_reinstall_reuses_it_agrees() {
 #[test]
 fn uninstall_protects_real_functions_identically() {
     // (jit) -> uninstall(0)  (slot 0 is a real module function — must be rejected).
-    let guest_src = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 0\n  v2 = call.cap 11 4 (i64) -> (i64) v0 (v1)\n  return v2\n  }\n}\n";
+    let guest_src = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 0\n  v2 = call.cap 9 4 (i64) -> (i64) v0 (v1)\n  return v2\n  }\n}\n";
     let (out, _) = diff_run_t(guest_src, &[], &[], 4);
     assert!(
         matches!(out, JitOutcome::Returned(ref s) if s == &[-22]),
@@ -663,7 +663,7 @@ fn uninstall_protects_real_functions_identically() {
 #[test]
 fn install_full_table_enospc_identically() {
     // (jit) -> install(compile(blob)); return the raw result. Natural table (reserve 0) → full.
-    let guest_src = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 3 (i64) -> (i64) v0 (v3)\n  return v4\n  }\n}\n";
+    let guest_src = "memory 16\nfunc (i32) -> (i64) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 9 3 (i64) -> (i64) v0 (v3)\n  return v4\n  }\n}\n";
     let b = blob("memory 16\nfunc (i32, i32) -> (i32) {\nblock 0 (v0: i32, v1: i32) {\n  v2 = i32.add v0 v1\n  return v2\n  }\n}\n");
     let guest = with_len(guest_src, b.len());
     let (out, _) = diff_run_t(&guest, &b, &[], 0);
@@ -683,7 +683,7 @@ fn two_units_interleaved_agree_across_backends() {
     let mut both = add.clone();
     both.extend_from_slice(&mul);
     let guest_src = format!(
-        "memory 16\nfunc (i32, i32, i32) -> (i32) {{\nblock 0 (v0: i32, v1: i32, v2: i32) {{\n  v3 = i64.const 20480\n  v4 = i64.const {}\n  v5 = call.cap 11 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = i64.const {}\n  v7 = i64.const {}\n  v8 = call.cap 11 0 (i64, i64) -> (i64) v0 (v6, v7)\n  v9 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v5, v1, v2)\n  v10 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v8, v1, v2)\n  v11 = i32.add v9 v10\n  return v11\n  }}\n}}\n",
+        "memory 16\nfunc (i32, i32, i32) -> (i32) {{\nblock 0 (v0: i32, v1: i32, v2: i32) {{\n  v3 = i64.const 20480\n  v4 = i64.const {}\n  v5 = call.cap 9 0 (i64, i64) -> (i64) v0 (v3, v4)\n  v6 = i64.const {}\n  v7 = i64.const {}\n  v8 = call.cap 9 0 (i64, i64) -> (i64) v0 (v6, v7)\n  v9 = call.cap 9 1 (i64, i32, i32) -> (i32) v0 (v5, v1, v2)\n  v10 = call.cap 9 1 (i64, i32, i32) -> (i32) v0 (v8, v1, v2)\n  v11 = i32.add v9 v10\n  return v11\n  }}\n}}\n",
         add.len(),
         20480 + add.len(),
         mul.len(),
@@ -731,11 +731,11 @@ fn threaded_install_agrees_across_backends() {
         "block 0 (v0: i32) {\n",
         "  v1 = i64.const 20480\n",
         "  v2 = i64.const BLOBLEN\n",
-        "  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n", // code handle
-        "  v4 = i64.const 2048\n",                                // worker data-stack base (unused)
+        "  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n", // code handle
+        "  v4 = i64.const 2048\n",                               // worker data-stack base (unused)
         "  v5 = i64.const 0\n",
         "  v6 = thread.spawn 1 v4 v5\n", // spawn worker BEFORE install
-        "  v7 = call.cap 11 3 (i64) -> (i64) v0 (v3)\n", // install -> slot (i64)
+        "  v7 = call.cap 9 3 (i64) -> (i64) v0 (v3)\n", // install -> slot (i64)
         "  v8 = i32.wrap_i64 v7\n",
         "  v9 = i64.const 16388\n",
         "  i32.store v9 v8\n", // window[16388] = slot (#1094: guard-shifted from 4)
@@ -808,11 +808,11 @@ fn threaded_compile_agrees_across_backends() {
         "  v3 = thread.spawn 1 v2 v1\n", // worker handle
         "  v4 = i64.const 20480\n",
         "  v5 = i64.const BLOBLEN\n",
-        "  v6 = call.cap 11 0 (i64, i64) -> (i64) v0 (v4, v5)\n", // main compiles
+        "  v6 = call.cap 9 0 (i64, i64) -> (i64) v0 (v4, v5)\n", // main compiles
         "  v7 = i32.const 6\n",
         "  v8 = i32.const 7\n",
-        "  v9 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v6, v7, v8)\n", // 6*7+10 = 52
-        "  v10_st, v10 = thread.join v3\n",                                // worker result (i64)
+        "  v9 = call.cap 9 1 (i64, i32, i32) -> (i32) v0 (v6, v7, v8)\n", // 6*7+10 = 52
+        "  v10_st, v10 = thread.join v3\n",                               // worker result (i64)
         "  v11 = i32.wrap_i64 v10\n",
         "  v12 = i32.add v9 v11\n", // 52 + 82 = 134
         "  return v12\n",
@@ -824,10 +824,10 @@ fn threaded_compile_agrees_across_backends() {
         "  v2 = i32.wrap_i64 v1\n", // jit handle
         "  v3 = i64.const 20480\n",
         "  v4 = i64.const BLOBLEN\n",
-        "  v5 = call.cap 11 0 (i64, i64) -> (i64) v2 (v3, v4)\n", // worker compiles
+        "  v5 = call.cap 9 0 (i64, i64) -> (i64) v2 (v3, v4)\n", // worker compiles
         "  v6 = i32.const 8\n",
         "  v7 = i32.const 9\n",
-        "  v8 = call.cap 11 1 (i64, i32, i32) -> (i32) v2 (v5, v6, v7)\n", // 8*9+10 = 82
+        "  v8 = call.cap 9 1 (i64, i32, i32) -> (i32) v2 (v5, v6, v7)\n", // 8*9+10 = 82
         "  v9 = i64.extend_i32_u v8\n",
         "  return v9\n",
         "  }\n",
@@ -873,9 +873,9 @@ fn threaded_compile_loop_stress_agrees() {
         "block 2 (v11: i32, v12: i32, v13: i32, v14: i32) {\n", // jit, wh, i, acc
         "  v15 = i64.const 20480\n",
         "  v16 = i64.const BLOBLEN\n",
-        "  v17 = call.cap 11 0 (i64, i64) -> (i64) v11 (v15, v16)\n",
+        "  v17 = call.cap 9 0 (i64, i64) -> (i64) v11 (v15, v16)\n",
         "  v18 = i32.const 3\n",
-        "  v19 = call.cap 11 1 (i64, i32, i32) -> (i32) v11 (v17, v13, v18)\n", // i*3+10
+        "  v19 = call.cap 9 1 (i64, i32, i32) -> (i32) v11 (v17, v13, v18)\n", // i*3+10
         "  v20 = i32.add v14 v19\n",
         "  v21 = i32.const 1\n",
         "  v22 = i32.add v13 v21\n",
@@ -903,9 +903,9 @@ fn threaded_compile_loop_stress_agrees() {
         "block 2 (v9: i32, v10: i32, v11: i32) {\n", // jit, i, acc
         "  v12 = i64.const 20480\n",
         "  v13 = i64.const BLOBLEN\n",
-        "  v14 = call.cap 11 0 (i64, i64) -> (i64) v9 (v12, v13)\n",
+        "  v14 = call.cap 9 0 (i64, i64) -> (i64) v9 (v12, v13)\n",
         "  v15 = i32.const 4\n",
-        "  v16 = call.cap 11 1 (i64, i32, i32) -> (i32) v9 (v14, v10, v15)\n", // i*4+10
+        "  v16 = call.cap 9 1 (i64, i32, i32) -> (i32) v9 (v14, v10, v15)\n", // i*4+10
         "  v17 = i32.add v11 v16\n",
         "  v18 = i32.const 1\n",
         "  v19 = i32.add v10 v18\n",
@@ -952,8 +952,8 @@ fn cross_thread_execute_fresh_code_agrees() {
         "  v3 = thread.spawn 1 v1 v2\n", // worker runs before any compile
         "  v4 = i64.const 20480\n",
         "  v5 = i64.const BLOBLEN\n",
-        "  v6 = call.cap 11 0 (i64, i64) -> (i64) v0 (v4, v5)\n", // compile while the worker runs
-        "  v7 = call.cap 11 3 (i64) -> (i64) v0 (v6)\n",          // install -> slot
+        "  v6 = call.cap 9 0 (i64, i64) -> (i64) v0 (v4, v5)\n", // compile while the worker runs
+        "  v7 = call.cap 9 3 (i64) -> (i64) v0 (v6)\n",          // install -> slot
         "  v8 = i32.wrap_i64 v7\n",
         "  v9 = i64.const 16388\n",
         "  i32.store v9 v8\n",
@@ -1023,7 +1023,8 @@ block 0 () {
   vseed = i64.const 7
   i64.store va vseed
   vz = i32.const 0
-  vn = call.cap 4294967295 9 () -> (i64) vz ()
+  vzero = i64.const 0
+  vn = call.cap 4294967295 9 (i64) -> (i64) vz (vzero)
   vafter = i64.load va
   vk = i64.const 1000
   vm = i64.mul vn vk
@@ -1149,13 +1150,13 @@ fn jit_serve_loop_matches_the_tree_walker() {
     );
 }
 
-/// `svc.wait` with work already queued behaves like `svc.poll` (progress ⇒ deliver the count,
+/// `svc.wait` with work already queued behaves like `svc.wait(0)` (progress ⇒ deliver the count,
 /// no park) — natively on both Bytecode and Cranelift.
 #[test]
 fn a_jit_svc_wait_with_queued_work_serves_and_returns() {
     let src = SERVER.replace(
+        "vn = call.cap 4294967295 9 (i64) -> (i64) vz (vzero)",
         "vn = call.cap 4294967295 9 () -> (i64) vz ()",
-        "vn = call.cap 4294967295 10 () -> (i64) vz ()",
     );
     let m = svc_module(&src);
     let (vals, cells) = diff_serve(&m, &[(0, 0, vec![5]), (0, 0, vec![30])]);
@@ -1166,12 +1167,12 @@ fn a_jit_svc_wait_with_queued_work_serves_and_returns() {
     );
 }
 
-/// #2160 — a `svc.poll` under a running handler is refused with `-EINVAL` and serves nothing.
+/// #2160 — a `svc.wait(0)` under a running handler is refused with `-EINVAL` and serves nothing.
 #[test]
 fn a_jit_serve_nested_under_a_handler_is_refused() {
     let src = SERVER.replace(
         "block 0 (vx: i64) {\n  va = i64.const 16384",
-        "block 0 (vx: i64) {\n  vz = i32.const 0\n  vinner = call.cap 4294967295 9 () -> (i64) vz ()\n  va = i64.const 16384",
+        "block 0 (vx: i64) {\n  vz = i32.const 0\n  vzero = i64.const 0\n  vinner = call.cap 4294967295 9 (i64) -> (i64) vz (vzero)\n  va = i64.const 16384",
     )
     .replace("  return vold\n", "  return vinner\n");
     assert_ne!(src, SERVER, "the handler now polls");
@@ -1190,8 +1191,8 @@ fn a_jit_serve_nested_under_a_handler_is_refused() {
 #[test]
 fn a_jit_svc_wait_with_an_empty_queue_fails_closed() {
     let src = SERVER.replace(
+        "vn = call.cap 4294967295 9 (i64) -> (i64) vz (vzero)",
         "vn = call.cap 4294967295 9 () -> (i64) vz ()",
-        "vn = call.cap 4294967295 10 () -> (i64) vz ()",
     );
     let m = svc_module(&src);
     for cranelift in [false, true] {
@@ -1312,7 +1313,7 @@ block 0 (vsp: i64, varg: i64) {
 ";
     let b = blob(unit);
     // The base takes the thread-hosting grant and has a `setjmp` table (its func 1, never called).
-    let guest_src = "memory 16\nfunc (i32) -> (i32) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 11 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 11 3 (i64) -> (i64) v0 (v3)\n  v5 = i32.wrap_i64 v4\n  v6 = call.dyn () -> (i32) v5 ()\n  return v6\n  }\n}\nfunc (i64) -> (i64) {\nblock 0 (v0: i64) {\n  v1 = setjmp v0\n  v2 = i64.extend_i32_u v1\n  return v2\n  }\n}\n";
+    let guest_src = "memory 16\nfunc (i32) -> (i32) {\nblock 0 (v0: i32) {\n  v1 = i64.const 20480\n  v2 = i64.const BLOBLEN\n  v3 = call.cap 9 0 (i64, i64) -> (i64) v0 (v1, v2)\n  v4 = call.cap 9 3 (i64) -> (i64) v0 (v3)\n  v5 = i32.wrap_i64 v4\n  v6 = call.dyn () -> (i32) v5 ()\n  return v6\n  }\n}\nfunc (i64) -> (i64) {\nblock 0 (v0: i64) {\n  v1 = setjmp v0\n  v2 = i64.extend_i32_u v1\n  return v2\n  }\n}\n";
     let guest = with_len(guest_src, b.len());
     let (bout, _) = run_bc(&guest, &b, &[], jit_cfg_threads(4));
     assert_eq!(
@@ -1357,8 +1358,8 @@ block 0 (vh: i32) {
 block 1 (vh1: i32) {
   v1 = i64.const 20480
   v2 = i64.const BLOBLEN
-  v3 = call.cap 11 0 (i64, i64) -> (i64) vh1 (v1, v2)
-  v4 = call.cap 11 1 (i64) -> (i64) vh1 (v3)
+  v3 = call.cap 9 0 (i64, i64) -> (i64) vh1 (v1, v2)
+  v4 = call.cap 9 1 (i64) -> (i64) vh1 (v3)
   return v4
   }
 block 2 (vr: i32) {
@@ -1441,11 +1442,11 @@ block 0 (vh: i32) {{
   vs = setjmp vb
   v1 = i64.const 20480
   v2 = i64.const {l1}
-  vf = call.cap 11 0 (i64, i64) -> (i64) vh (v1, v2)
+  vf = call.cap 9 0 (i64, i64) -> (i64) vh (v1, v2)
   v3 = i64.const {o2}
   v4 = i64.const {l2}
-  vp = call.cap 11 0 (i64, i64) -> (i64) vh (v3, v4)
-  vr = call.cap 11 1 (i64) -> (i64) vh (vp)
+  vp = call.cap 9 0 (i64, i64) -> (i64) vh (v3, v4)
+  vr = call.cap 9 1 (i64) -> (i64) vh (vp)
   vz = i64.const 0
   vneg = i64.lt_s vf vz
   vn = i64.extend_i32_u vneg
@@ -1488,7 +1489,7 @@ const SUSPENDS_AT_ITS_TOP: &str = "memory 16\nfunc () -> (i64) {\nblock 0 () {\n
 /// invokes it, answering what it returned plus 100; the root resumes F once, then runs `tail` (which
 /// sees `vk`, F's handle, and `vs1`/`vv1`, the first resume's status and value).
 fn invoking_fiber(tail: &str, len: usize) -> String {
-    with_len(&format!("memory 16\nfunc (i32) -> (i64) {{\nblock 0 (vj: i32) {{\n  vf = i32.const 1\n  vsp = i64.const 40960\n  vk = cont.new vf vsp\n  vj64 = i64.extend_i32_u vj\n  vs1, vv1 = cont.resume vk vj64\n{tail}  }}\n}}\nfunc (i64, i64) -> (i64) {{\nblock 0 (vsp: i64, varg: i64) {{\n  vj = i32.wrap_i64 varg\n  vb = i64.const 20480\n  vl = i64.const BLOBLEN\n  vu = call.cap 11 0 (i64, i64) -> (i64) vj (vb, vl)\n  vh = call.cap 11 1 (i64) -> (i64) vj (vu)\n  vc = i64.const 100\n  vr = i64.add vh vc\n  return vr\n  }}\n}}\n"), len)
+    with_len(&format!("memory 16\nfunc (i32) -> (i64) {{\nblock 0 (vj: i32) {{\n  vf = i32.const 1\n  vsp = i64.const 40960\n  vk = cont.new vf vsp\n  vj64 = i64.extend_i32_u vj\n  vs1, vv1 = cont.resume vk vj64\n{tail}  }}\n}}\nfunc (i64, i64) -> (i64) {{\nblock 0 (vsp: i64, varg: i64) {{\n  vj = i32.wrap_i64 varg\n  vb = i64.const 20480\n  vl = i64.const BLOBLEN\n  vu = call.cap 9 0 (i64, i64) -> (i64) vj (vb, vl)\n  vh = call.cap 9 1 (i64) -> (i64) vj (vu)\n  vc = i64.const 100\n  vr = i64.add vh vc\n  return vr\n  }}\n}}\n"), len)
 }
 
 /// #3158 — the unit's `suspend` faults on both engines, whatever the root's code after it.
@@ -1535,7 +1536,7 @@ fn invoke_barrier_holds_for_nested_invokes() {
     // F (function 1) invokes the outer unit with the jit handle; G (function 2) compiles the inner
     // blob and invokes it.
     let guest = format!(
-        "memory 16\nfunc (i32) -> (i64) {{\nblock 0 (vj: i32) {{\n  vf = i32.const 1\n  vsp = i64.const 40960\n  vk = cont.new vf vsp\n  vj64 = i64.extend_i32_u vj\n  vs1, vv1 = cont.resume vk vj64\n  return vv1\n  }}\n}}\nfunc (i64, i64) -> (i64) {{\nblock 0 (vsp: i64, varg: i64) {{\n  vj = i32.wrap_i64 varg\n  vb = i64.const 20480\n  vl = i64.const {}\n  vu = call.cap 11 0 (i64, i64) -> (i64) vj (vb, vl)\n  vh = call.cap 11 1 (i64, i64) -> (i64) vj (vu, varg)\n  return vh\n  }}\n}}\nfunc (i64, i64) -> (i64) {{\nblock 0 (vsp: i64, varg: i64) {{\n  vj = i32.wrap_i64 varg\n  vb = i64.const {INNER_AT}\n  vl = i64.const {}\n  vu = call.cap 11 0 (i64, i64) -> (i64) vj (vb, vl)\n  vh = call.cap 11 1 (i64) -> (i64) vj (vu)\n  return vh\n  }}\n}}\n",
+        "memory 16\nfunc (i32) -> (i64) {{\nblock 0 (vj: i32) {{\n  vf = i32.const 1\n  vsp = i64.const 40960\n  vk = cont.new vf vsp\n  vj64 = i64.extend_i32_u vj\n  vs1, vv1 = cont.resume vk vj64\n  return vv1\n  }}\n}}\nfunc (i64, i64) -> (i64) {{\nblock 0 (vsp: i64, varg: i64) {{\n  vj = i32.wrap_i64 varg\n  vb = i64.const 20480\n  vl = i64.const {}\n  vu = call.cap 9 0 (i64, i64) -> (i64) vj (vb, vl)\n  vh = call.cap 9 1 (i64, i64) -> (i64) vj (vu, varg)\n  return vh\n  }}\n}}\nfunc (i64, i64) -> (i64) {{\nblock 0 (vsp: i64, varg: i64) {{\n  vj = i32.wrap_i64 varg\n  vb = i64.const {INNER_AT}\n  vl = i64.const {}\n  vu = call.cap 9 0 (i64, i64) -> (i64) vj (vb, vl)\n  vh = call.cap 9 1 (i64) -> (i64) vj (vu)\n  return vh\n  }}\n}}\n",
         outer.len(),
         inner.len()
     );

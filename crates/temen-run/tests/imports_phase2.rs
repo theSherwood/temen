@@ -245,21 +245,27 @@ block 0 (v0: i32) {\n\
         !temen_verify::manifest_complete(&dynamic),
         "a call.cap makes the module open-world"
     );
-    // The reserved self namespace is exempt (§3.1): its dispatch-form ops (e.g. provenance)
+    // The reserved self and attest namespaces are exempt (§3.1, #3263): their dispatch-form ops
     // are authority-neutral reflection, statically identifiable from the type_id immediate —
     // querying them must not cost the completeness bit.
-    let self_query = parse_module(
+    for src in [
         "func (i32) -> (i32) {\n\
 block 0 (v0: i32) {\n\
-  v1 = i64.const 0\n\
-  v2 = call.cap 4294967295 5 (i64) -> (i32) v0 (v1)\n\
+  v2 = call.cap 4294967295 0 () -> (i32) v0 ()\n\
   return v2\n\
   }\n\
 }\n",
-    )
-    .expect("parse");
-    assert!(
-        temen_verify::manifest_complete(&self_query),
-        "a cap.self dispatch (reserved immediate) keeps the completeness bit"
-    );
+        "func (i32) -> (i64) {\n\
+block 0 (v0: i32) {\n\
+  v2 = call.cap 4294967294 0 () -> (i64) v0 ()\n\
+  return v2\n\
+  }\n\
+}\n",
+    ] {
+        let query = parse_module(src).expect("parse");
+        assert!(
+            temen_verify::manifest_complete(&query),
+            "reserved self/attest dispatch must keep the completeness bit:\n{src}"
+        );
+    }
 }

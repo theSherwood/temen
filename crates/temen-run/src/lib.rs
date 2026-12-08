@@ -608,21 +608,21 @@ fn module_nests(m: &temen_ir::Module) -> bool {
 /// 17, the record), or asks `Module.unbound` (op 2, #2874), which builds the child a spawn with that
 /// list would get and so admits the grants that spawn would.
 fn builds_detached_children(m: &Module) -> bool {
-    use temen_ir::cap_id::{INSTANTIATOR, MODULE};
+    use temen_ir::cap_id::{CODE, INSTANTIATOR};
     m.funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
             b.insts.iter().any(|i| {
                 matches!(
                     i,
                     temen_ir::Inst::CapCall(c)
-                        if (c.type_id, c.op) == (INSTANTIATOR, 17) || (c.type_id, c.op) == (MODULE, 2)
+                        if (c.type_id, c.op) == (INSTANTIATOR, 0) || (c.type_id, c.op) == (CODE, 1)
                 )
             })
         })
     })
 }
 
-/// Whether `m` has a service point (`svc.poll` / `svc.wait`, the CAP_SELF ops 9/10): it serves its
+/// Whether `m` has a service point (`svc.wait`, `self_op::SVC_WAIT = 9`): it serves its
 /// own queue, which the JIT does over the locked powerbox ([`jit_proc::locked`], #2166).
 fn has_service_point(m: &Module) -> bool {
     m.funcs.iter().any(|f| {
@@ -630,7 +630,9 @@ fn has_service_point(m: &Module) -> bool {
             b.insts.iter().any(|i| {
                 matches!(
                     i,
-                    temen_ir::Inst::CapCall(c) if c.type_id == temen_ir::CAP_SELF_TYPE_ID && matches!(c.op, 9 | 10)
+                    temen_ir::Inst::CapCall(c)
+                        if c.type_id == temen_ir::CAP_SELF_TYPE_ID
+                            && c.op == temen_ir::self_op::SVC_WAIT
                 )
             })
         })
@@ -834,11 +836,17 @@ pub fn shell_demo_resolver(name: &str) -> Option<temen_ir::Resolved> {
     let cap = match name {
         // The shell's own `Instantiator` spawn (STAGE1.md §5). Its join is chibicc's
         // `__vm_instantiate_join` builtin: op 1 answers two results, which a linked import can't (#2066).
-        "__spawn_rec" => temen_ir::ResolvedCap { type_id: 6, op: 17 },
-        // The ring-pipeline surface (STAGE1.md item 6): mint a region (`AddressSpace` op 5) and
+        "__spawn_rec" => temen_ir::ResolvedCap {
+            type_id: temen_ir::cap_id::INSTANTIATOR,
+            op: 0,
+        },
+        // The ring-pipeline surface (STAGE1.md item 6): mint a region (`AddressSpace` op 4) and
         // alias/query it (`SharedRegion` ops 0/1/3) — the shell pumps stage-0 output into a mapped
         // ring; the `__stage` filter runner maps its granted rings the same way.
-        "__as_region" => temen_ir::ResolvedCap { type_id: 5, op: 5 },
+        "__as_region" => temen_ir::ResolvedCap {
+            type_id: temen_ir::cap_id::ADDRESS_SPACE,
+            op: 4,
+        },
         "__rg_map" => temen_ir::ResolvedCap { type_id: 4, op: 0 },
         "__rg_unmap" => temen_ir::ResolvedCap { type_id: 4, op: 1 },
         "__rg_granule" => temen_ir::ResolvedCap { type_id: 4, op: 3 },
@@ -917,7 +925,7 @@ block 0 ({params}) {{
 {body}  r = i64.const {rec}
   i32.store r v1 offset={module_at}
   i32.store r v2 offset={budget_at}
-  h = call.cap 6 17 (i64) -> (i32) v0 (r)
+  h = call.cap 6 0 (i64) -> (i32) v0 (r)
   z = i32.const 0
   refused = i32.lt_s h z
   br_if refused 1(h) 2(v0, h)
@@ -1500,11 +1508,11 @@ impl HostCap {
         }
     }
 
-    /// A pre-verified `Module` capability (`cap_id::MODULE`) usable as a §14 child image or
-    /// `exec_module` target.
+    /// A pre-verified `Code` capability (`cap_id::CODE`) usable as a §14 child image,
+    /// `exec_module` target, or `Jit` code unit.
     pub fn module(module: Arc<Module>) -> HostCap {
         HostCap {
-            type_id: cap_id::MODULE,
+            type_id: cap_id::CODE,
             op: 0,
             unbound: false,
             runtime_grant: Some(runtime_bridge::RuntimeGrant::Module(module)),
@@ -2560,7 +2568,7 @@ export 0 interface "pager" 1 { page: 1 }
 func 0 (i32) -> (i32) {
 block 0 (vh: i32) {
   vrp = i64.const 1024
-  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)
   return vch
   }
 }
@@ -2603,9 +2611,9 @@ export 0 interface "exec" 1 { run: 1 }
 func 0 (i32) -> (i64) {
 block 0 (vh: i32) {
   vrp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vh (vch)
   vs = i64.add vn vj
   return vs
@@ -2638,9 +2646,9 @@ export 0 interface "adder" 1 { add: 2 }
 func 0 (i32) -> (i64) {
 block 0 (vh: i32) {
   vrp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)
   vz = i64.const 0
-  voff = call.cap 6 14 (i32, i64) -> (i32) vh (vch, vz)
+  voff = call.cap 6 5 (i32, i64) -> (i32) vh (vch, vz)
   va = i64.const 40
   vb = i64.const 2
   vr = call.cap 268435456 0 (i64, i64) -> (i64) voff (va, vb)
@@ -2653,7 +2661,7 @@ block 0 (vh: i32) {
 func 1 (i64) -> (i64) {
 block 0 (v0: i64) {
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   return vn
   }
 }
@@ -2677,9 +2685,9 @@ block 0 (va: i64, vb: i64) {
     #[test]
     fn a_module_the_jit_declines_folds() {
         for (op, sig, args) in [
-            (11, "(i64, i64) -> (i64)", "100, 200"),
-            (12, "(i64) -> (i64)", "3"),
-            (14, "(i64, i64, i64, i64, i64) -> (i64)", "0, 0, 0, 0, 16"),
+            (10, "(i64, i64) -> (i64)", "100, 200"),
+            (11, "(i64) -> (i64)", "3"),
+            (13, "(i64, i64, i64, i64, i64) -> (i64)", "0, 0, 0, 0, 16"),
         ] {
             let (consts, regs): (String, Vec<String>) = args
                 .split(", ")
@@ -2688,7 +2696,7 @@ block 0 (va: i64, vb: i64) {
                 .unzip();
             let src = format!(
                 "memory 16\nfunc 0 (i32) -> (i64) {{\nblock 0 (vh: i32) {{\n  \
-                 vrp = i64.const 17408\n  vch = call.cap 6 17 (i64) -> (i32) vh (vrp)\n  \
+                 vrp = i64.const 17408\n  vch = call.cap 6 0 (i64) -> (i32) vh (vrp)\n  \
                  vz = i32.const 0\n{consts}  vt = call.cap 4294967295 {op} {sig} vz ({})\n  \
                  return vt\n  }}\n}}\n",
                 regs.join(", ")

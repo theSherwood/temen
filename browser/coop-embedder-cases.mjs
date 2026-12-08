@@ -306,7 +306,7 @@ block 0 () {
   vrp = i64.const 35328
   i32.store vrp vkid offset=8
   i32.store vrp vbud offset=12
-  vch = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vst, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   return vj
   }
@@ -337,7 +337,7 @@ block 0 (vinst: i32) {
   i32.store vrec vb offset=12
   vw6 = i64.const 4294967295
   i64.store vrec vw6 offset=48
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   return vj
   }

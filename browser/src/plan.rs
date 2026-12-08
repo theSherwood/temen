@@ -158,7 +158,7 @@ impl Plan {
         for p in 0..self.pipes.len() {
             records.push_str(&format!(
                 "  pf{p} = i64.const {fds}\n  pz{p} = i32.const 0\n  \
-                 pm{p} = call.cap 4294967295 16 (i64) -> (i32) pz{p} (pf{p})\n",
+                 pm{p} = call.cap 4294967295 14 (i64) -> (i32) pz{p} (pf{p})\n",
                 fds = PIPE_BASE + p as u64 * 8,
             ));
         }
@@ -217,7 +217,7 @@ impl Plan {
         if REC_BASE + r * SLOT > NAME_BASE {
             return Err(format!("{r} grant records do not fit"));
         }
-        // Spawn every node (op 17: its own window, paid from the budget), then join every node.
+        // Spawn every node (op 0: its own window, paid from the budget), then join every node.
         let sfx = |k: usize| {
             if k == 0 {
                 String::new()
@@ -240,7 +240,7 @@ impl Plan {
                 spawn_rec_ir(at, &rec, &format!("v{}", 1 + k), &format!("v{}", 1 + n));
             data.push_str(&seg);
             body.push_str(&format!(
-                "{stores}  vrp{s} = i64.const {at}\n  vh{s} = call.cap 6 17 (i64) -> (i32) v0 (vrp{s})\n"
+                "{stores}  vrp{s} = i64.const {at}\n  vh{s} = call.cap 6 0 (i64) -> (i32) v0 (vrp{s})\n"
             ));
         }
         // Every node holds its own ends now; drop the root's, so a reader sees EOF when its writer exits.

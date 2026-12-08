@@ -110,8 +110,8 @@ fn install_link_invoke_guest(svc_len: usize, unit_len: usize) -> String {
     format!(
         "memory 16\nfunc (i32, i32, i32) -> (i32) {{\nblock 0 (v0: i32, v1: i32, v2: i32) {{\n\
          \x20 v3 = i64.const {svc_off}\n  v4 = i64.const {svc_len}\n\
-         \x20 v5 = call.cap 11 0 (i64, i64) -> (i64) v0 (v3, v4)\n\
-         \x20 v6 = call.cap 11 3 (i64) -> (i64) v0 (v5)\n\
+         \x20 v5 = call.cap 9 0 (i64, i64) -> (i64) v0 (v3, v4)\n\
+         \x20 v6 = call.cap 9 3 (i64) -> (i64) v0 (v5)\n\
          \x20 v7 = i64.const {st}\n  v8 = i32.const 1\n  i32.store8 v7 v8\n\
          \x20 v9 = i64.const {st1}\n  i32.store8 v9 v8\n\
          \x20 v10 = i64.const {st2}\n  v11 = i32.const 70\n  i32.store8 v10 v11\n\
@@ -119,8 +119,8 @@ fn install_link_invoke_guest(svc_len: usize, unit_len: usize) -> String {
          \x20 v14 = i64.const {st4}\n  v15 = i32.wrap_i64 v6\n  i32.store8 v14 v15\n\
          \x20 v16 = i64.const {unit_off}\n  v17 = i64.const {unit_len}\n\
          \x20 v18 = i64.const {st}\n  v19 = i64.const 5\n\
-         \x20 v20 = call.cap 11 5 (i64, i64, i64, i64) -> (i64) v0 (v16, v17, v18, v19)\n\
-         \x20 v21 = call.cap 11 1 (i64, i32, i32) -> (i32) v0 (v20, v1, v2)\n\
+         \x20 v20 = call.cap 9 5 (i64, i64, i64, i64) -> (i64) v0 (v16, v17, v18, v19)\n\
+         \x20 v21 = call.cap 9 1 (i64, i32, i32) -> (i32) v0 (v20, v1, v2)\n\
          \x20 return v21\n  }}\n}}\n",
         svc_off = SVC_OFF,
         unit_off = UNIT_OFF,
@@ -184,7 +184,7 @@ fn compile_linked_only(unit_len: usize, symtab_len: usize) -> String {
         "memory 16\nfunc (i32) -> (i64) {{\nblock 0 (v0: i32) {{\n\
          \x20 v1 = i64.const {unit_off}\n  v2 = i64.const {unit_len}\n\
          \x20 v3 = i64.const {st}\n  v4 = i64.const {symtab_len}\n\
-         \x20 v5 = call.cap 11 5 (i64, i64, i64, i64) -> (i64) v0 (v1, v2, v3, v4)\n\
+         \x20 v5 = call.cap 9 5 (i64, i64, i64, i64) -> (i64) v0 (v1, v2, v3, v4)\n\
          \x20 return v5\n  }}\n}}\n",
         unit_off = UNIT_OFF,
         st = SYMTAB_OFF,
@@ -308,9 +308,9 @@ fn seed_data_unit(unit: &[u8], symtab: &[u8]) -> Vec<u8> {
 fn data_guest(unit_len: usize, symtab_len: usize, invoke: bool) -> String {
     let tail = if invoke {
         "  v6 = i64.const 0\n  v7 = i64.const 1\n\
-         \x20 v8 = call.cap 11 1 (i64, i64, i64) -> (i64) v0 (v5, v6, v7)\n\
+         \x20 v8 = call.cap 9 1 (i64, i64, i64) -> (i64) v0 (v5, v6, v7)\n\
          \x20 v9 = i64.const 2\n\
-         \x20 v10 = call.cap 11 1 (i64, i64, i64) -> (i64) v0 (v5, v6, v9)\n\
+         \x20 v10 = call.cap 9 1 (i64, i64, i64) -> (i64) v0 (v5, v6, v9)\n\
          \x20 v11 = i64.const 10000\n  v12 = i64.mul v8 v11\n  v13 = i64.add v12 v10\n\
          \x20 return v13\n"
     } else {
@@ -320,7 +320,7 @@ fn data_guest(unit_len: usize, symtab_len: usize, invoke: bool) -> String {
         "memory 17\nfunc (i32) -> (i64) {{\nblock 0 (v0: i32) {{\n\
          \x20 v1 = i64.const {UNIT_OFF}\n  v2 = i64.const {unit_len}\n\
          \x20 v3 = i64.const {SYMTAB_OFF}\n  v4 = i64.const {symtab_len}\n\
-         \x20 v5 = call.cap 11 5 (i64, i64, i64, i64) -> (i64) v0 (v1, v2, v3, v4)\n\
+         \x20 v5 = call.cap 9 5 (i64, i64, i64, i64) -> (i64) v0 (v1, v2, v3, v4)\n\
          {tail}  }}\n}}\n"
     )
 }
@@ -414,7 +414,7 @@ fn unit_info_describes_a_link_units_data() {
             "memory 17\nfunc (i32) -> (i64) {{\nblock 0 (v0: i32) {{\n\
              \x20 v1 = i64.const {UNIT_OFF}\n  v2 = i64.const {ir_len}\n\
              \x20 v3 = i64.const {buf}\n  v4 = i64.const {cap}\n\
-             \x20 v5 = call.cap 11 6 (i64, i64, i64, i64) -> (i64) v0 (v1, v2, v3, v4)\n\
+             \x20 v5 = call.cap 9 6 (i64, i64, i64, i64) -> (i64) v0 (v1, v2, v3, v4)\n\
              \x20 return v5\n  }}\n}}\n"
         );
         let (out, mem) = diff(&guest, &init, &[], 0);
@@ -449,15 +449,15 @@ fn freeze_thaw_guest(unit_len: usize, symtab_len: usize) -> String {
         "memory 17\nfunc (i32) -> (i64) {{\nblock 0 (v0: i32) {{\n\
          \x20 v1 = i64.const {UNIT_OFF}\n  v2 = i64.const {unit_len}\n\
          \x20 v3 = i64.const {SYMTAB_OFF}\n  v4 = i64.const {symtab_len}\n\
-         \x20 v5 = call.cap 11 5 (i64, i64, i64, i64) -> (i64) v0 (v1, v2, v3, v4)\n\
+         \x20 v5 = call.cap 9 5 (i64, i64, i64, i64) -> (i64) v0 (v1, v2, v3, v4)\n\
          \x20 v6 = i64.const {CODE_SLOT}\n  i64.store v6 v5\n\
          \x20 v7 = i64.const 0\n  v8 = i64.const 1\n\
-         \x20 v9 = call.cap 11 1 (i64, i64, i64) -> (i64) v0 (v5, v7, v8)\n\
+         \x20 v9 = call.cap 9 1 (i64, i64, i64) -> (i64) v0 (v5, v7, v8)\n\
          \x20 return v9\n  }}\n}}\n\
          func (i32) -> (i64) {{\nblock 0 (v0: i32) {{\n\
          \x20 v1 = i64.const {CODE_SLOT}\n  v2 = i64.load v1\n\
          \x20 v3 = i64.const 0\n  v4 = i64.const 2\n\
-         \x20 v5 = call.cap 11 1 (i64, i64, i64) -> (i64) v0 (v2, v3, v4)\n\
+         \x20 v5 = call.cap 9 1 (i64, i64, i64) -> (i64) v0 (v2, v3, v4)\n\
          \x20 return v5\n  }}\n}}\n"
     )
 }

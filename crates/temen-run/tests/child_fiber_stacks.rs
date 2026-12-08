@@ -28,7 +28,7 @@ block 0 (v0: i32, v1: i32, v2: i32) {{
   vbud = i64.const {budget_at}
   i32.store vbud v2
   vrec = i64.const 17408
-  vc = call.cap 6 17 (i64) -> (i32) v0 (vrec)
+  vc = call.cap 6 0 (i64) -> (i32) v0 (vrec)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) v0 (vc)
   return vj
   }}

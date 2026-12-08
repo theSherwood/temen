@@ -77,7 +77,7 @@ block 0 (vi: i32, vm: i32, vb: i32) {{
   i32.store vr vm offset=8
   i32.store vr vb offset=12
   vd0 = call 1 ()
-  vc = call.cap 6 17 (i64) -> (i32) vi (vr)
+  vc = call.cap 6 0 (i64) -> (i32) vi (vr)
   vs, vv = call.cap 6 1 (i32) -> (i64, i64) vi (vc)
   vd1 = call 1 ()
   vcan = i64.xor vd0 vd1

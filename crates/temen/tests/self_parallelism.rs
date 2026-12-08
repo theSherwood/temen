@@ -17,7 +17,7 @@ const ASK: &str = "memory 16
 func () -> (i64) {
 block 0 () {
   v0 = i32.const 0
-  v1 = call.cap 4294967295 19 () -> (i64) v0 ()
+  v1 = call.cap 4294967295 15 () -> (i64) v0 ()
   return v1
   }
 }
@@ -28,7 +28,7 @@ const CHILD: &str = "memory 12
 func (i64) -> (i64) {
 block 0 (v0: i64) {
   v1 = i32.const 0
-  v2 = call.cap 4294967295 19 () -> (i64) v1 ()
+  v2 = call.cap 4294967295 15 () -> (i64) v1 ()
   return v2
   }
 }
@@ -43,15 +43,14 @@ block 0 (vinst: i32, vmod: i32, vbud: i32) {
   vf = i64.const -1
   vm = i64.const 4096
   vs = i64.const -1
-  vc = i64.const -1
   vl = i64.const 2
-  vb = call.cap 14 0 (i64, i64, i64, i64, i64) -> (i32) vbud (vf, vm, vs, vc, vl)
+  vb = call.cap 10 0 (i64, i64, i64, i64) -> (i32) vbud (vf, vm, vs, vl)
   vrm = i64.const 17416
   i32.store vrm vmod
   vrb = i64.const 17420
   i32.store vrb vb
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   return vr
   }

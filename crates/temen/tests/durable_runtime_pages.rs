@@ -65,7 +65,7 @@ fn page_ops(arena: bool) -> temen_ir::Module {
         let bit = 1i64 << i;
         src += &format!(
             "  vo{i} = i64.const {off}\n  vl{i} = i64.const {len}\n  vp{i} = i64.const {prot}\n  \
-             vr{i} = call.cap 5 {op} {sig}\n  ve{i} = i64.const {EINVAL}\n  \
+             vr{i} = call.cap 3 {op} {sig}\n  ve{i} = i64.const {EINVAL}\n  \
              vq{i} = i64.eq vr{i} ve{i}\n  vz{i} = i64.eqz vr{i}\n  vok{i} = i32.or vq{i} vz{i}\n  \
              vb{i} = i64.const {bit}\n  vn{i} = i64.const 0\n  vbe{i} = i64.const 256\n  \
              vs{i} = select vq{i} vb{i} vn{i}\n  vbad{i} = select vok{i} vn{i} vbe{i}\n  \
@@ -144,7 +144,7 @@ block 0 (v0: i32) {{
   va = i64.const {at}
   vl = i64.const {page}
   vp = i64.const {prot}
-  vr = call.cap 5 2 (i64, i64, i64) -> (i64) v0 (va, vl, vp)
+  vr = call.cap 3 2 (i64, i64, i64) -> (i64) v0 (va, vl, vp)
   br 1(vz, vr)
 }}
 block 1 (vi: i64, vr1: i64) {{

@@ -145,8 +145,20 @@ impl ImageCensus {
         match i {
             Inst::CapCall(c) => match c.type_id {
                 cap_id::STREAM => c.op > 2,
-                cap_id::ADDRESS_SPACE | cap_id::EXIT | cap_id::HOST_PROC => false,
-                temen_ir::CAP_SELF_TYPE_ID => !matches!(c.op & 0xFF, 0..=8 | 13 | 16..=19),
+                cap_id::ADDRESS_SPACE
+                | cap_id::EXIT
+                | cap_id::CLOCK
+                | cap_id::POST
+                | cap_id::CODE
+                | cap_id::ATTESTER
+                | cap_id::HOST_PROC
+                | temen_ir::CAP_ATTEST_TYPE_ID => false,
+                temen_ir::CAP_SELF_TYPE_ID => matches!(
+                    c.op & 0xFF,
+                    temen_ir::self_op::SVC_WAIT
+                        | temen_ir::self_op::CLONE_CALLER
+                        | temen_ir::self_op::REAP
+                ),
                 _ => true,
             },
             Inst::CallImportDyn(_) => true,

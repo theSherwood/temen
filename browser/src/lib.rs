@@ -228,9 +228,9 @@ block 0 (v0: i32, vout: i32, vbud: i32, vsrv: i32, vgst: i32) {
   q1a6 = i64.const 17648
   vnone = i32.const -1
   i32.store q1a6 vnone
-  vs = call.cap 6 17 (i64) -> (i32) v0 (q1a0)
+  vs = call.cap 6 0 (i64) -> (i32) v0 (q1a0)
   vz0 = i64.const 0
-  vcap = call.cap 6 14 (i32, i64) -> (i32) v0 (vs, vz0)
+  vcap = call.cap 6 5 (i32, i64) -> (i32) v0 (vs, vz0)
   va0 = i64.const 16640
   vnp = i32.const 16684
   i32.store va0 vnp
@@ -262,7 +262,7 @@ block 0 (v0: i32, vout: i32, vbud: i32, vsrv: i32, vgst: i32) {
   i64.store q2a3 q2v3
   q2a6 = i64.const 17744
   i32.store q2a6 vnone
-  vc = call.cap 6 17 (i64) -> (i32) v0 (q2a0)
+  vc = call.cap 6 0 (i64) -> (i32) v0 (q2a0)
   vjc_st, vjc = call.cap 6 1 (i32) -> (i64, i64) v0 (vc)
   return vjc
   }
@@ -281,7 +281,7 @@ block 0 (v0: i64) {
   }
 block 1 () {
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   br 1()
   }
 }
@@ -290,14 +290,14 @@ block 0 (vx: i64) {
   vz = i32.const 0
   vro = i64.const 100
   vrt = i64.const 200
-  vt = call.cap 4294967295 11 (i64, i64) -> (i64) vz (vro, vrt)
+  vt = call.cap 4294967295 10 (i64, i64) -> (i64) vz (vro, vrt)
   return vt
   }
 }
 func (i64) -> (i64) {
 block 0 (vpid: i64) {
   vz = i32.const 0
-  vt = call.cap 4294967295 12 (i64) -> (i64) vz (vpid)
+  vt = call.cap 4294967295 11 (i64) -> (i64) vz (vpid)
   return vt
   }
 }
@@ -9935,7 +9935,7 @@ pub extern "C" fn run_dynlink() -> i64 {
 func (i32, i32, i32) -> (i64) {
 block 0 (v0: i32, v1: i32, v2: i32) {
   v3 = i64.extend_i32_u v1
-  v4 = call.cap 11 3 (i64) -> (i64) v0 (v3)
+  v4 = call.cap 9 3 (i64) -> (i64) v0 (v3)
   v5 = i32.wrap_i64 v4
   v6 = call.dyn (i32) -> (i64) v5 (v2)
   return v6
@@ -9960,7 +9960,7 @@ pub extern "C" fn run_jit() -> i64 {
 func (i32, i32, i32, i32) -> (i32) {
 block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {
   v4 = i64.extend_i32_u v1
-  v5 = call.cap 11 3 (i64) -> (i64) v0 (v4)
+  v5 = call.cap 9 3 (i64) -> (i64) v0 (v4)
   v6 = i32.wrap_i64 v5
   v7 = call.dyn (i32, i32) -> (i32) v6 (v2, v3)
   return v7

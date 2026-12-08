@@ -134,7 +134,7 @@ fn agree_everywhere(what: &str, m: &Module, want: &Want) {
 /// Mint a 64 KiB region through `vas` into register `vr`, and map it at [`MAP`].
 fn mint_and_map() -> String {
     format!(
-        "  mlen = i64.const 65536\n  mh = call.cap 5 5 (i64) -> (i64) vas (mlen)\n\
+        "  mlen = i64.const 65536\n  mh = call.cap 3 4 (i64) -> (i64) vas (mlen)\n\
          \x20 vr = i32.wrap_i64 mh\n  mat = i64.const {MAP}\n  mz = i64.const 0\n\
          \x20 mprot = i32.const 3\n\
          \x20 mm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vr (mat, mz, mlen, mprot)\n"
@@ -145,7 +145,7 @@ fn mint_and_map() -> String {
 fn post(p: &str, off: u64, badge: u64, dst: &str) -> String {
     format!(
         "  {p}o = i64.const {off}\n  {p}b = i64.const {badge}\n\
-         \x20 {p}h = call.cap 4 6 (i64, i64) -> (i64) vr ({p}o, {p}b)\n  {dst} = i32.wrap_i64 {p}h\n"
+         \x20 {p}h = call.cap 4 5 (i64, i64) -> (i64) vr ({p}o, {p}b)\n  {dst} = i32.wrap_i64 {p}h\n"
     )
 }
 
@@ -158,7 +158,7 @@ fn spawn(p: &str, i: u64, name: &str, grant_name: (u64, usize), handle: &str, ds
         "  {p}np = i64.const {}\n  {p}nl = i64.const {}\n  {p}mod = self.resolve {p}np {p}nl\n\
          {}  {p}ma = i64.const {}\n  i32.store {p}ma {p}mod\n\
          \x20 {p}ba = i64.const {}\n  i32.store {p}ba vbud\n  {p}rp = i64.const {rec_at}\n\
-         \x20 {dst} = call.cap 6 17 (i64) -> (i32) vinst ({p}rp)\n",
+         \x20 {dst} = call.cap 6 0 (i64) -> (i32) vinst ({p}rp)\n",
         NAMES + 16 * i,
         name.len(),
         rec::grant(
@@ -244,7 +244,7 @@ block 0 (v0: i64) {
   vnp = i64.const 18176
   vnl = i64.const 4
   vp = self.resolve vnp vnl
-  vs = call.cap 4 7 () -> (i64) vp ()
+  vs = call.cap 5 0 () -> (i64) vp ()
   return vs
   }
 }
@@ -292,38 +292,29 @@ fn a_post_signals_and_nothing_else() {
     };
     let mut body = mint_and_map();
     body.push_str(&post("p", 0, 5, "vp"));
-    body.push_str("  vz = i64.const 0\n  vlen = i64.const 4096\n  vprot = i32.const 3\n  vat = i64.const 131072\n");
-    body.push_str(&einval(
-        "qa",
-        "call.cap 4 0 (i64, i64, i64, i32) -> (i64) vp (vat, vz, vlen, vprot)",
-    ));
-    body.push_str(&einval("qb", "call.cap 4 2 () -> (i64) vp ()"));
-    body.push_str(&einval("qc", "call.cap 4 3 () -> (i64) vp ()"));
-    body.push_str("  vone = i64.const 1\n");
-    body.push_str(&einval(
-        "qd",
-        "call.cap 4 6 (i64, i64) -> (i64) vp (vz, vone)",
-    ));
-    body.push_str(&einval("qe", "call.cap 4 7 () -> (i64) vr ()"));
+    // `#3263`: `Post` is its own interface (`cap_id::POST = 5`), so calling `SharedRegion` ops on a
+    // `Post` or `Post.signal` on a `SharedRegion` traps `CapFault` instead of returning `-EINVAL`.
+    // First test the value-returning validation errors (`-EINVAL`) + happy path in one run:
+    body.push_str("  vz = i64.const 0\n  vone = i64.const 1\n");
     body.push_str(&einval(
         "qf",
-        "call.cap 4 6 (i64, i64) -> (i64) vr (vz, vz)",
+        "call.cap 4 5 (i64, i64) -> (i64) vr (vz, vz)",
     ));
     body.push_str("  vfour = i64.const 4\n  vlast = i64.const 65528\n  vfits = i64.const 65520\n");
     body.push_str(&einval(
         "qg",
-        "call.cap 4 6 (i64, i64) -> (i64) vr (vfour, vone)",
+        "call.cap 4 5 (i64, i64) -> (i64) vr (vfour, vone)",
     ));
     body.push_str(&einval(
         "qh",
-        "call.cap 4 6 (i64, i64) -> (i64) vr (vlast, vone)",
+        "call.cap 4 5 (i64, i64) -> (i64) vr (vlast, vone)",
     ));
     // The last notification that fits, and a signal through the first post: its badge in the bits,
     // the sequence bumped.
     body.push_str(&format!(
-        "  vok = call.cap 4 6 (i64, i64) -> (i64) vr (vfits, vone)\n  vokz = i64.const 0\n\
+        "  vok = call.cap 4 5 (i64, i64) -> (i64) vr (vfits, vone)\n  vokz = i64.const 0\n\
          \x20 viok = i64.lt_s vok vokz\n  vjok = i32.eqz viok\n  ix = i64.extend_i32_u vjok\n\
-         \x20 vs = call.cap 4 7 () -> (i64) vp ()\n  vsz = i64.eqz vs\n  jx = i64.extend_i32_u vsz\n\
+         \x20 vs = call.cap 5 0 () -> (i64) vp ()\n  vsz = i64.eqz vs\n  jx = i64.extend_i32_u vsz\n\
          \x20 vba = i64.const {MAP}\n  vbits = i64.load vba\n  vfive = i64.const 5\n\
          \x20 vbe = i64.eq vbits vfive\n  kx = i64.extend_i32_u vbe\n\
          \x20 vsa = i64.const {}\n  vseq = i32.load vsa\n  vsone = i32.const 1\n\
@@ -331,11 +322,9 @@ fn a_post_signals_and_nothing_else() {
         MAP + 8
     ));
     let mut acc = String::from("  r0 = i64.const 0\n");
-    for (i, x) in [
-        "qax", "qbx", "qcx", "qdx", "qex", "qfx", "qgx", "qhx", "ix", "jx", "kx", "lx",
-    ]
-    .iter()
-    .enumerate()
+    for (i, x) in ["qfx", "qgx", "qhx", "ix", "jx", "kx", "lx"]
+        .iter()
+        .enumerate()
     {
         acc.push_str(&format!(
             "  sh{i} = i64.const {i}\n  b{i} = i64.shl {x} sh{i}\n  r{} = i64.or r{i} b{i}\n",
@@ -343,9 +332,31 @@ fn a_post_signals_and_nothing_else() {
         ));
     }
     body.push_str(&acc);
-    body.push_str("  return r12\n");
+    body.push_str("  return r7\n");
     let m = module(&parent(&body, "", &[]));
-    agree_everywhere("a post's ops", &m, &ok(0xFFF));
+    agree_everywhere("a post's ops", &m, &ok(0x7F));
+
+    // And verify cross-type calls trap `CapFault` everywhere:
+    for (what, call_line) in [
+        (
+            "SharedRegion.map on Post",
+            "  vz = i64.const 0\n  vlen = i64.const 4096\n  vprot = i32.const 3\n  vat = i64.const 131072\n  vq = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vp (vat, vz, vlen, vprot)\n  return vq\n",
+        ),
+        (
+            "SharedRegion.post on Post",
+            "  vz = i64.const 0\n  vone = i64.const 1\n  vq = call.cap 4 5 (i64, i64) -> (i64) vp (vz, vone)\n  return vq\n",
+        ),
+        (
+            "Post.signal on SharedRegion",
+            "  vq = call.cap 5 0 () -> (i64) vr ()\n  return vq\n",
+        ),
+    ] {
+        let mut t = mint_and_map();
+        t.push_str(&post("p", 0, 5, "vp"));
+        t.push_str(call_line);
+        let tm = module(&parent(&t, "", &[]));
+        agree_everywhere(what, &tm, &Err(Trap::CapFault));
+    }
 }
 
 /// A child that returns 7.
@@ -396,7 +407,7 @@ fn ends(child: &str, then: &str) -> Module {
 fn a_childs_end_signals_its_end_post() {
     agree_everywhere("a child that returns", &ends(CHILD_RETURNS, ""), &ok(1));
     agree_everywhere("a child that traps", &ends(CHILD_TRAPS, ""), &ok(1));
-    let kill = "  vk = call.cap 6 12 (i32) -> (i32) vinst (vc)\n";
+    let kill = "  vk = call.cap 6 4 (i32) -> (i32) vinst (vc)\n";
     agree_everywhere("a child its parent kills", &ends(CHILD_SPINS, kill), &ok(1));
 }
 
@@ -409,7 +420,7 @@ fn a_child_out_of_fuel_signals_its_end_post() {
     // A sub-budget with a little fuel, for the child's window to spend.
     body.push_str(
         "  ffuel = i64.const 100000\n  fmem = i64.const -1\n  fspawn = i64.const -1\n\
-         \x20 fbh = call.cap 14 0 (i64, i64, i64) -> (i64) vbud (ffuel, fmem, fspawn)\n\
+         \x20 fbh = call.cap 10 0 (i64, i64, i64) -> (i64) vbud (ffuel, fmem, fspawn)\n\
          \x20 vbud2 = i32.wrap_i64 fbh\n",
     );
     body.push_str(
@@ -472,7 +483,7 @@ fn polled_at_its_end(child: &str, then: &str, spin: bool) -> Module {
   yc = i32.load ya
   yb = i64.const {}
   yi = i32.load yb
-  ys = call.cap 6 9 (i32) -> (i32) yi (yc)
+  ys = call.cap 6 2 (i32) -> (i32) yi (yc)
   yr = i64.extend_i32_s ys
   return yr
 }}
@@ -488,7 +499,7 @@ fn polled_at_its_end(child: &str, then: &str, spin: bool) -> Module {
 /// running, so it never waits again for an end that has come.
 #[test]
 fn a_child_has_ended_once_its_end_post_is_signalled() {
-    let kill = "  vk = call.cap 6 12 (i32) -> (i32) vinst (vc)\n";
+    let kill = "  vk = call.cap 6 4 (i32) -> (i32) vinst (vc)\n";
     for spin in [false, true] {
         let returns = polled_at_its_end(CHILD_RETURNS, "", spin);
         agree_everywhere(

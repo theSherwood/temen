@@ -26,7 +26,7 @@ block 0 (vinst: i32, vmod: i32, vbud: i32) {
   rb = i64.const 17420
   i32.store rb vbud
   rp = i64.const 17408
-  hc = call.cap 6 17 (i64) -> (i32) vinst (rp)
+  hc = call.cap 6 0 (i64) -> (i32) vinst (rp)
   rc_st, rc = call.cap 6 1 (i32) -> (i64, i64) vinst (hc)
   hb = thread.spawn 1 z z
   tb_st, tb = thread.join hb

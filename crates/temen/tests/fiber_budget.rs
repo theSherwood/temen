@@ -37,13 +37,13 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {{
   rb = i64.const 17420
   i32.store rb vbud
   rp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vinst (rp)
+  vch = call.cap 6 0 (i64) -> (i32) vinst (rp)
   vst, vval = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
   thousand = i64.const 1000
   vst1000 = i64.mul vst thousand
   vr = i64.add vst1000 vval
   one = i64.const 1
-  vroom = call.cap 14 1 (i64) -> (i64) vbud (one)
+  vroom = call.cap 10 1 (i64) -> (i64) vbud (one)
   k = i64.const 10000000
   vhi = i64.mul vr k
   vsum = i64.add vhi vroom
@@ -56,15 +56,15 @@ block 0 (vinst: i64, vas: i64) {{
   np = i64.const 20000
   vb = self.resolve np l6
   one = i64.const 1
-  r0 = call.cap 14 1 (i64) -> (i64) vb (one)
+  r0 = call.cap 10 1 (i64) -> (i64) vb (one)
   vf = ref.func 2
   vz = i64.const 0
   k1 = cont.new vf vz
-  r1 = call.cap 14 1 (i64) -> (i64) vb (one)
+  r1 = call.cap 10 1 (i64) -> (i64) vb (one)
   vs, vv = cont.resume k1 vz
-  r2 = call.cap 14 1 (i64) -> (i64) vb (one)
+  r2 = call.cap 10 1 (i64) -> (i64) vb (one)
   k2 = cont.new vf vz
-  r3 = call.cap 14 1 (i64) -> (i64) vb (one)
+  r3 = call.cap 10 1 (i64) -> (i64) vb (one)
   fs = i64.const {FIBER_STACK}
   d1 = i64.sub r0 r1
   e1 = i64.eq d1 fs

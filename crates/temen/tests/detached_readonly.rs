@@ -29,7 +29,7 @@ block 0 (vinst: i32, vmod: i32, vbud: i32) {
   rb = i64.const 17420
   i32.store rb vbud
   rp = i64.const 17408
-  ch = call.cap 6 17 (i64) -> (i32) vinst (rp)
+  ch = call.cap 6 0 (i64) -> (i32) vinst (rp)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) vinst (ch)
   vk = i64.const 1000
   vs = i64.mul vr_st vk

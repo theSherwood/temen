@@ -15,10 +15,10 @@ define i64 @spawn(i32 %inst, i64 %rec) {
 }
 "#;
 
-/// `__vm_instantiate_rec` — the one spawn form (the op-17 record) — lowers to `call.cap
-/// INSTANTIATOR 17` with the record pointer as its one argument, as chibicc's builtin of that name.
+/// `__vm_instantiate_rec` — the one spawn form — lowers to `call.cap INSTANTIATOR 0` with the
+/// record pointer as its one argument, as chibicc's builtin of that name.
 #[test]
-fn the_record_spawn_lowers_to_instantiator_op_17() {
+fn the_record_spawn_lowers_to_instantiator_op_0() {
     let t = temen_llvm::translate_ll_str(LL_REC).expect("translate");
     temen_verify::verify_module(&t.module).expect("verify");
     let caps: Vec<(u32, u32, usize)> = t
@@ -36,7 +36,7 @@ fn the_record_spawn_lowers_to_instantiator_op_17() {
             _ => None,
         })
         .collect();
-    assert_eq!(caps, vec![(6, 17, 1), (6, 1, 1)], "spawn, then join");
+    assert_eq!(caps, vec![(6, 0, 1), (6, 1, 1)], "spawn, then join");
 }
 
 const LL_JOIN_BUDGET: &str = r#"
@@ -62,11 +62,10 @@ define i64 @spawn(i32 %inst, i32 %budget, ptr %rec) {
 }
 "#;
 
-/// #2053, #2066 — a spawner bounds a child's fuel and outlives its running out: `__vm_budget_split`
-/// lowers to `call.cap BUDGET 0` (three ceilings), `__vm_budget_read` to `call.cap BUDGET 1` (the
-/// field), the record naming the split node as its budget spawns through `call.cap INSTANTIATOR 17`,
-/// and `__vm_join` lowers to `call.cap INSTANTIATOR 1` answering two results, `(status, value)`: the
-/// value is the builtin's return and the status is stored through its third argument.
+/// #2053, #2066, #3263 — a spawner bounds a child's fuel and outlives its running out:
+/// `__vm_budget_split` lowers to `call.cap BUDGET 0`, `__vm_budget_read` to `call.cap BUDGET 1`,
+/// the record naming the split node spawns through `call.cap INSTANTIATOR 0`, and `__vm_join`
+/// lowers to `call.cap INSTANTIATOR 1` answering two results, `(status, value)`.
 #[test]
 fn budget_split_read_and_join_lower_to_their_ops() {
     let t = temen_llvm::translate_ll_str(LL_JOIN_BUDGET).expect("translate");
@@ -95,7 +94,12 @@ fn budget_split_read_and_join_lower_to_their_ops() {
         .collect();
     assert_eq!(
         caps,
-        vec![(14, 0, 3, 1), (14, 1, 1, 1), (6, 17, 1, 1), (6, 1, 1, 2)],
+        vec![
+            (temen_ir::cap_id::BUDGET, 0, 3, 1),
+            (temen_ir::cap_id::BUDGET, 1, 1, 1),
+            (temen_ir::cap_id::INSTANTIATOR, 0, 1, 1),
+            (temen_ir::cap_id::INSTANTIATOR, 1, 1, 2),
+        ],
         "split, read, spawn, join (two results)"
     );
 }
@@ -115,8 +119,8 @@ define i64 @supervise(i32 %inst, i64 %h) {
 }
 "#;
 
-/// #1706 — a spawner supervises its children: `__vm_poll`, `__vm_kill` and `__vm_detach` lower to
-/// `call.cap INSTANTIATOR` ops 9, 12 and 10 with the child handle, as `__vm_join` is op 1.
+/// #1706 / #3263 — a spawner supervises its children: `__vm_poll`, `__vm_kill` and `__vm_detach`
+/// lower to `call.cap INSTANTIATOR` ops 2, 4 and 3 with the child handle, as `__vm_join` is op 1.
 #[test]
 fn poll_kill_and_detach_lower_to_their_ops() {
     let t = temen_llvm::translate_ll_str(LL_SUPERVISE).expect("translate");
@@ -138,7 +142,7 @@ fn poll_kill_and_detach_lower_to_their_ops() {
         .collect();
     assert_eq!(
         caps,
-        vec![(6, 9, 1), (6, 12, 1), (6, 10, 1)],
+        vec![(6, 2, 1), (6, 4, 1), (6, 3, 1)],
         "poll, kill, detach"
     );
 }
@@ -152,11 +156,11 @@ define i64 @hand_down(i32 %inst, i64 %child, i64 %region) {
 }
 "#;
 
-/// #2220 — a spawner grants a capability into its running child: `__vm_grant` lowers to
-/// `call.cap INSTANTIATOR` op 19 on the `Instantiator` in its first argument, with the child handle
+/// #2220 / #3263 — a spawner grants a capability into its running child: `__vm_grant` lowers to
+/// `call.cap INSTANTIATOR` op 6 on the `Instantiator` in its first argument, with the child handle
 /// and then the handle it grants — `@hand_down`'s last three parameters, in order.
 #[test]
-fn grant_lowers_to_op_19_with_the_child_then_the_handle() {
+fn grant_lowers_to_op_6_with_the_child_then_the_handle() {
     let t = temen_llvm::translate_ll_str(LL_GRANT).expect("translate");
     temen_verify::verify_module(&t.module).expect("verify");
     let caps: Vec<(u32, u32, u32, Vec<u32>, u32)> = t
@@ -178,7 +182,7 @@ fn grant_lowers_to_op_19_with_the_child_then_the_handle() {
     let [(ty, op, inst, args, n)] = caps.as_slice() else {
         panic!("one call.cap, not {caps:?}");
     };
-    assert_eq!((*ty, *op), (6, 19), "Instantiator op 19");
+    assert_eq!((*ty, *op), (6, 6), "Instantiator op 6");
     assert_eq!(
         (*inst, args.as_slice()),
         (n - 3, &[n - 2, n - 1][..]),
@@ -198,9 +202,9 @@ define i64 @ask(i32 %module, ptr %grants, ptr %buf) {
 }
 "#;
 
-/// #1908, #2874 — what a spawner asks of a `Module`: `__vm_module_window` lowers to `call.cap
-/// MODULE 1` with no arguments, and `__vm_module_unbound` to `call.cap MODULE 2` with the grant
-/// list, its length, the buffer and its size, as chibicc's builtins of those names.
+/// #1908, #2874, #3263 — what a spawner asks of a `Code` handle: `__vm_module_window` lowers to
+/// `call.cap CODE 0` with no arguments, and `__vm_module_unbound` to `call.cap CODE 1` with the
+/// grant list, its length, the buffer and its size, as chibicc's builtins of those names.
 #[test]
 fn module_window_and_unbound_lower_to_their_ops() {
     let t = temen_llvm::translate_ll_str(LL_MODULE).expect("translate");
@@ -220,10 +224,10 @@ fn module_window_and_unbound_lower_to_their_ops() {
             _ => None,
         })
         .collect();
-    let module = temen_ir::cap_id::MODULE;
+    let code = temen_ir::cap_id::CODE;
     assert_eq!(
         caps,
-        vec![(module, 1, 0), (module, 2, 4)],
+        vec![(code, 0, 0), (code, 1, 4)],
         "window, then unbound"
     );
 }

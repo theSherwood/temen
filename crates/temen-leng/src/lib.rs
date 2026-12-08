@@ -2792,7 +2792,7 @@ fn pipe_body(adopt: usize, results: &[ValType]) -> String {
     format!(
         "func (i64) -> ({}) {{\n\
          block 0 (v0: i64) {{\n  v1 = i32.const 0\n  \
-         v2 = call.cap 4294967295 16 (i64) -> (i64) v1 (v0)\n  v3 = i64.eqz v2\n  \
+         v2 = call.cap 4294967295 14 (i64) -> (i64) v1 (v0)\n  v3 = i64.eqz v2\n  \
          br_if v3 1(v0) 2(v2)\n  }}\n\
          block 1 (v0: i64) {{\n  v1 = i32.load v0\n  v2 = i64.const 4\n  v3 = i64.add v0 v2\n  \
          v4 = i32.load v3\n  v5 = i64.extend_i32_s v1\n  v6 = i64.extend_i32_s v4\n  \

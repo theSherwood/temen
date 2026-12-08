@@ -19,7 +19,7 @@ export 0 func \"_start\" 0
 func () -> (i64) {
 block 0 () {
   vz = i32.const 0
-  vr = call.cap 4294967295 13 () -> (i64) vz ()
+  vr = call.cap 4294967295 12 () -> (i64) vz ()
   return vr
   }
 }

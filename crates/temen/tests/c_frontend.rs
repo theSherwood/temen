@@ -30,8 +30,8 @@ use temen_kernel::{ContextExit, Trap as KernelTrap};
 use temen_runtime::debug::{DebugStop, IrPc, RuntimeDebugSession, VarValue};
 use temen_runtime::jit::JitGrantConfig;
 use temen_runtime::{
-    compile_bytecode, compile_cranelift, run as rt_run, BlockingState, GrantKind, InitialGrant,
-    RunConfig, RunMode, StdPowerbox, STD_HANDLE_EXIT, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
+    compile_bytecode, compile_cranelift, run as rt_run, GrantKind, InitialGrant, RunConfig,
+    RunMode, StdPowerbox, STD_HANDLE_EXIT, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
 };
 use temen_text::parse_module as parse_module_raw;
 use temen_verify::verify_module;
@@ -41,8 +41,8 @@ fn parse_module(ir: &str) -> Result<temen_ir::Module, temen_text::ParseError> {
     parse_module_raw(ir)
 }
 
-/// Build the 7-handle native `temen-runtime` powerbox matching `c_frontend`'s canonical set:
-/// `stdout`, `stdin`, `exit`, `memory`, `addrspace`, `blocking`, and `jit`.
+/// Build the 6-handle native `temen-runtime` powerbox matching `c_frontend`'s canonical set:
+/// `stdout`, `stdin`, `exit`, `memory`, `addrspace`, and `jit`.
 fn rt_c_cfg(win: u64, table_log2: u8, mode: RunMode) -> (RunConfig, Arc<StdPowerbox>) {
     let pb = StdPowerbox::new(Vec::new());
     let mut cfg = RunConfig {
@@ -84,10 +84,6 @@ fn rt_c_cfg(win: u64, table_log2: u8, mode: RunMode) -> (RunConfig, Arc<StdPower
                     base: 0,
                     size: if win == 0 { u64::MAX } else { win },
                 },
-            },
-            InitialGrant {
-                name: "blocking".into(),
-                kind: GrantKind::Blocking(BlockingState::new(std::time::Duration::ZERO)),
             },
             InitialGrant {
                 name: "jit".into(),
@@ -171,17 +167,17 @@ int main(void) {
 "#,
     );
     let m = parse_module(&ir).expect("parse");
-    let module = temen_ir::cap_id::MODULE;
+    let code = temen_ir::cap_id::CODE;
     let caps: Vec<(u32, usize)> = m
         .funcs
         .iter()
         .flat_map(|f| f.blocks.iter().flat_map(|b| b.insts.iter()))
         .filter_map(|i| match i {
-            temen_ir::Inst::CapCall(c) if c.type_id == module => Some((c.op, c.args.len())),
+            temen_ir::Inst::CapCall(c) if c.type_id == code => Some((c.op, c.args.len())),
             _ => None,
         })
         .collect();
-    assert_eq!(caps, vec![(1, 0), (2, 4)], "window, then unbound:\n{ir}");
+    assert_eq!(caps, vec![(0, 0), (1, 4)], "window, then unbound:\n{ir}");
 }
 
 /// Regression for #868: arithmetic with a non-numeric, non-pointer operand (e.g. `int + struct`)
@@ -2938,7 +2934,7 @@ fn c_region_unmap_builtin() {
 }
 
 // #1936 — the notification builtins (`<temen.h>`): `__vm_post` mints a post to the notification at
-// region byte 64 (`call.cap 4 6`), and `__vm_signal` signals it (`call.cap 4 7`), which ORs the badge
+// region byte 64 (`call.cap 4 5`), and `__vm_signal` signals it (`call.cap 5 0`), which ORs the badge
 // into the bits and bumps the sequence. The guest reads both back through its mapping; a zero badge
 // mints nothing.
 const C_POST: &str = "#include <temen.h>\n\
@@ -3486,7 +3482,7 @@ fn generic_extern_capability_import_equals_builtin() {
 /// §7 reflection from C: a guest enumerates the capabilities its host granted and introspects each
 /// one's interface type_id — `__vm_cap_count` / `__vm_cap_at` (`self.count`/`self.get`).
 /// Interp-only (the JIT bails `Unsupported` on `self.*`, like fibers). The c_frontend powerbox
-/// grants 7 capabilities with exactly one Exit (type_id 1), so `n*100 + exits == 701`.
+/// grants 6 capabilities with exactly one Exit (type_id 1), so `n*100 + exits == 601`.
 #[test]
 fn reflection_enumerates_granted_capabilities() {
     let src = r#"
@@ -3500,15 +3496,15 @@ fn reflection_enumerates_granted_capabilities() {
             __vm_cap_at(i, &t);
             if (t == 1) exits++;   /* cap_id::EXIT == 1 */
           }
-          return n * 100 + exits;  /* 7 capabilities, exactly one Exit -> 701 */
+          return n * 100 + exits;  /* 6 capabilities, exactly one Exit -> 601 */
         }
     "#;
     match run_c_interp(src).outcome {
         Outcome::Returned(v) => {
             assert_eq!(
                 v,
-                vec![Value::I32(701)],
-                "7 capabilities granted, exactly one Exit"
+                vec![Value::I32(601)],
+                "6 capabilities granted, exactly one Exit"
             )
         }
         other => panic!("unexpected outcome: {other:?}"),

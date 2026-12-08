@@ -8341,9 +8341,8 @@ fn vm_cap_reflection() {
     use temen_ir::cap_id;
     use temen_kernel::{ContextExit, Limits};
     use temen_runtime::{
-        compile_bytecode, run, BlockingState, GrantKind, InitialGrant, JitGrantConfig, RunConfig,
-        RunMode, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDIN,
-        STD_HANDLE_STDOUT,
+        compile_bytecode, run, GrantKind, InitialGrant, JitGrantConfig, RunConfig, RunMode,
+        StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
     };
     let src = r#"
 int __vm_cap_count(void);
@@ -8413,7 +8412,10 @@ int f(void) {
             },
             InitialGrant {
                 name: "blocking".into(),
-                kind: GrantKind::Blocking(BlockingState::new(std::time::Duration::ZERO)),
+                kind: GrantKind::Host {
+                    type_id: 100,
+                    inner_handle: 0,
+                },
             },
             InitialGrant {
                 name: "jit".into(),
@@ -8433,17 +8435,16 @@ int f(void) {
 }
 
 /// `__vm_cap(i)` reaches the **tail** powerbox handles (`i ≥ 4`): `__vm_cap(5)` (the test
-/// powerbox's Blocking slot) must equal `__vm_blocking_handle()` — the generic index reader and the
-/// named builtin agree.
+/// powerbox's slot 5, named `"blocking"`) must equal `__vm_blocking_handle()` — the generic index
+/// reader and the named builtin agree.
 #[test]
 #[cfg(unix)]
 fn vm_cap_index_reaches_tail_handles() {
     use temen_ir::cap_id;
     use temen_kernel::{ContextExit, Limits};
     use temen_runtime::{
-        compile_bytecode, run, BlockingState, GrantKind, InitialGrant, JitGrantConfig, RunConfig,
-        RunMode, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDIN,
-        STD_HANDLE_STDOUT,
+        compile_bytecode, run, GrantKind, InitialGrant, JitGrantConfig, RunConfig, RunMode,
+        StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_EXIT, STD_HANDLE_STDIN, STD_HANDLE_STDOUT,
     };
     let src = r#"
 int __vm_blocking_handle(void);
@@ -8510,7 +8511,10 @@ int main(void) { return (__vm_cap(5) == __vm_blocking_handle()) ? 7 : 0; }
             },
             InitialGrant {
                 name: "blocking".into(),
-                kind: GrantKind::Blocking(BlockingState::new(std::time::Duration::ZERO)),
+                kind: GrantKind::Host {
+                    type_id: 100,
+                    inner_handle: 0,
+                },
             },
             InitialGrant {
                 name: "jit".into(),

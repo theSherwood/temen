@@ -31,7 +31,7 @@ const INSTALL: &str = r#"memory 17
 func (i32, i32, i32) -> (i64) {
 block 0 (vjit: i32, vcode: i32, vinst: i32) {
   vc = i64.extend_i32_u vcode
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vc)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vc)
   vs32 = i32.wrap_i64 vslot
   vh = i64.extend_i32_u vinst
   vr = call.dyn (i64) -> (i64) vs32 (vh)
@@ -46,7 +46,7 @@ func (i32, i32, i32) -> (i64) {
 block 0 (vjit: i32, vcode: i32, vinst: i32) {
   vc = i64.extend_i32_u vcode
   vh = i64.extend_i32_u vinst
-  vr = call.cap 11 1 (i64, i64) -> (i64) vjit (vc, vh)
+  vr = call.cap 9 1 (i64, i64) -> (i64) vjit (vc, vh)
   return vr
   }
 }
@@ -85,7 +85,7 @@ block 0 (vi64: i64) {{
 {module}  vmp = i64.const 17416
   i32.store vmp vm
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) vi (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) vi (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vi (vh)
   return vj
   }}

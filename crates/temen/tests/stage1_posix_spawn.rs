@@ -137,7 +137,7 @@ static int __px(void) { if (__h_px < 0) __h_px = __capof(13); return __h_px; }  
 static int __h_inst = -1;
 static int __inst(void) { if (__h_inst < 0) __h_inst = __capof(6); return __h_inst; } /* Instantiator = 6 */
 static int __h_budget = -1;
-static int __budget(void) { if (__h_budget < 0) __h_budget = __capof(14); return __h_budget; } /* Budget = 14 */
+static int __budget(void) { if (__h_budget < 0) __h_budget = __capof(10); return __h_budget; } /* Budget = 10 */
 static int  seq(char *a, char *b){ long i=0; for(;;){ if(a[i]!=b[i]) return 0; if(!a[i]) return 1; i++; } }
 static int rec[4];
 static char nm[8];

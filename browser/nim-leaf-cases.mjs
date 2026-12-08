@@ -145,13 +145,13 @@ block 0 () {
   vh0 = i32.const 0
   vhs = i64.const 42000
   vfds = i64.const 42100
-  vpd = call.cap 4294967295 16 (i64) -> (i64) vh0 (vhs)
+  vpd = call.cap 4294967295 14 (i64) -> (i64) vh0 (vhs)
   vrh32 = i32.load vhs
   vrh = i64.extend_i32_u vrh32
   vwh32 = i32.load vhs offset=4
   vwh = i64.extend_i32_u vwh32
   vad = call.import 4 (vrh, vwh, vfds)
-  vpu = call.cap 4294967295 16 (i64) -> (i64) vh0 (vhs)
+  vpu = call.cap 4294967295 14 (i64) -> (i64) vh0 (vhs)
   vrh32u = i32.load vhs
   vrhu = i64.extend_i32_u vrh32u
   vwh32u = i32.load vhs offset=4

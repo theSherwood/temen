@@ -19,7 +19,7 @@
 //
 // Two more #1865 pins. A root's child that runs the root's own child image (granted as `"child"`)
 // runs that image's emit under `tierup` and answers its func 1 (7), though the granted unit's func 1
-// answers 9: a child runs the emit of its own program only. And a carve spawn (op 0) fails closed.
+// answers 9: a child runs the emit of its own program only. And a retired Instantiator op (op 7) fails closed.
 //
 // #2251: a plain root that returns its `self.parallelism` answers the page's core count
 // (`navigator.hardwareConcurrency`): each of the run's threads gets a Worker of its own.
@@ -70,7 +70,7 @@ ${payload === undefined ? '' : `  ${dst}p = i64.const ${payload}
   i64.store ${dst}a ${dst}p offset=32
   ${dst}s = i64.const 8
   i64.store ${dst}a ${dst}s offset=40
-`}  ${dst} = call.cap 6 17 (i64) -> (i32) v0 (${dst}a)
+`}  ${dst} = call.cap 6 0 (i64) -> (i32) v0 (${dst}a)
 `;
 const ROOT_SRC = `memory 16
 func (i32, i32, i32) -> (i64) {
@@ -150,7 +150,7 @@ block 0 (v0: i32, vm: i32, vbud: i32) {
   vr6 = i64.const 17456
   vnone = i32.const -1
   i32.store vr6 vnone
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vr0)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vr0)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
   return vr
   }
@@ -176,8 +176,8 @@ block 0 (v0: i64) {
   }
 }
 `;
-// A §14 carve spawn (op 0) fails closed on the parallel driver as on every engine, a `CapFault` trap
-// (#1867).
+// A retired Instantiator op (op 7, past the compacted 0..=6 table) fails closed on the parallel
+// driver as on every engine, a `CapFault` trap (#1867, #3263).
 const CARVE_ROOT_SRC = `memory 20
 func (i32) -> (i64) {
 block 0 (v0: i32) {
@@ -185,7 +185,7 @@ block 0 (v0: i32) {
   voff = i64.const 65536
   vslog = i64.const 16
   vq = i64.const 0
-  vh = call.cap 6 0 (i64, i64, i64, i64) -> (i32) v0 (ve, voff, vslog, vq)
+  vh = call.cap 6 7 (i64, i64, i64, i64) -> (i32) v0 (ve, voff, vslog, vq)
   vr_st, vr = call.cap 6 1 (i32) -> (i64, i64) v0 (vh)
   return vr
   }
@@ -229,7 +229,7 @@ block 0 (vinst: i32) {
 }
 block 1 (vin: i32, vi1: i64, vacc1: i64) {
   vrec1 = i64.const 34816
-  vh = call.cap 6 17 (i64) -> (i32) vin (vrec1)
+  vh = call.cap 6 0 (i64) -> (i32) vin (vrec1)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vin (vh)
   vacc2 = i64.add vacc1 vj
   vone = i64.const 1
@@ -260,7 +260,7 @@ const CPUS_SRC = `memory 16
 func () -> (i64) {
 block 0 () {
   v0 = i32.const 0
-  v1 = call.cap 4294967295 19 () -> (i64) v0 ()
+  v1 = call.cap 4294967295 15 () -> (i64) v0 ()
   return v1
   }
 }

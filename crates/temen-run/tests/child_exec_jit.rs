@@ -44,7 +44,7 @@ fn parent(between: &str, tail: &str) -> String {
 func (i32, i32, i32, i32, i32) -> (i64) {{
 block 0 (v0: i32, v1: i32, v2: i32, v3: i32, v4: i32) {{
   vlen = i64.const 65536
-  vrh64 = call.cap 5 5 (i64) -> (i64) v1 (vlen)
+  vrh64 = call.cap 3 4 (i64) -> (i64) v1 (vlen)
   vrh = i32.wrap_i64 vrh64
   vwo = i64.const 65536
   vro = i64.const 0
@@ -63,10 +63,10 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32, v4: i32) {{
   vbreg = i64.const {b_region}
   i32.store vbreg vrh
   varec = i64.const 17408
-  vca = call.cap 6 17 (i64) -> (i32) v0 (varec)
+  vca = call.cap 6 0 (i64) -> (i32) v0 (varec)
   {between}
   vbrec = i64.const 17536
-  vcb = call.cap 6 17 (i64) -> (i32) v0 (vbrec)
+  vcb = call.cap 6 0 (i64) -> (i32) v0 (vbrec)
   {tail}
   }}
 }}
@@ -854,7 +854,7 @@ data 18480 "grandchild"
 func (i32, i32, i32, i32, i32) -> (i64) {{
 block 0 (v0: i32, v1: i32, v2: i32, v3: i32, v4: i32) {{
   vlen = i64.const 65536
-  vrh64 = call.cap 5 5 (i64) -> (i64) v1 (vlen)
+  vrh64 = call.cap 3 4 (i64) -> (i64) v1 (vlen)
   vrh = i32.wrap_i64 vrh64
   vwo = i64.const 65536
   vro = i64.const 0
@@ -877,7 +877,7 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32, v4: i32) {{
   vba = i64.const {budget_at}
   i32.store vba v4
   vrp = i64.const 17408
-  vc = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vc = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   br 1(v0, vc)
 }}
 block 1 (vi1: i32, vc1: i32) {{
@@ -980,7 +980,7 @@ block 0 (v0: i64) {{
   i32.store vra vr
   vrec = i64.const 17408
   vinst = i32.wrap_i64 v0
-  vg = call.cap 6 17 (i64) -> (i32) vinst (vrec)
+  vg = call.cap 6 0 (i64) -> (i32) vinst (vrec)
   vrdy = i64.const 65552
   vone32 = i32.const 1
   i32.atomic.store vrdy vone32
@@ -1155,8 +1155,8 @@ fn a_reused_compile_lets_go_of_each_run_s_child_nurseries() {
 }
 
 /// Detach both, while they spin, and return 7.
-const TAIL_DETACH: &str = "vda = call.cap 6 10 (i32) -> (i32) v0 (vca)
-  vdb = call.cap 6 10 (i32) -> (i32) v0 (vcb)
+const TAIL_DETACH: &str = "vda = call.cap 6 3 (i32) -> (i32) v0 (vca)
+  vdb = call.cap 6 3 (i32) -> (i32) v0 (vcb)
   vr = i64.const 7
   return vr";
 

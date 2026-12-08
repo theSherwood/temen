@@ -132,13 +132,11 @@ fn skip_set_is_small_and_reasoned() {
 /// never drift — a renumbered op would otherwise silently mis-classify its whole matrix row.
 #[test]
 fn capcall_op_numbers_match_the_ir_abi() {
-    use temen_ir::{cap_id, durable_abi, served_contract, CAP_SELF_TYPE_ID as SELF};
+    use temen_ir::{cap_id, durable_abi, self_op, served_contract, CAP_SELF_TYPE_ID as SELF};
     use temen_parity::capcall;
     assert_eq!(capcall::INSTANTIATOR, cap_id::INSTANTIATOR);
-    assert_eq!(capcall::SVC_POLL, durable_abi::SVC_POLL_OP);
     assert_eq!(capcall::SVC_WAIT, durable_abi::SVC_WAIT_OP);
     for op in [
-        capcall::SVC_POLL,
         capcall::SVC_WAIT,
         capcall::CLONE_CALLER,
         capcall::REAP,
@@ -150,5 +148,5 @@ fn capcall_op_numbers_match_the_ir_abi() {
             "CAP_SELF op {op} must be registered in temen_ir::served_contract"
         );
     }
-    assert_eq!(capcall::PARALLELISM, 19);
+    assert_eq!(capcall::PARALLELISM, self_op::PARALLELISM);
 }

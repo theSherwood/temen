@@ -39,7 +39,7 @@ fn parent(body: &str) -> Module {
 func (i32, i32, i32, i32) -> (i64) {{
 block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
   vlen = i64.const 65536
-  vrh64 = call.cap 5 5 (i64) -> (i64) v1 (vlen)
+  vrh64 = call.cap 3 4 (i64) -> (i64) v1 (vlen)
   vrh = i32.wrap_i64 vrh64
   vwo = i64.const 131072
   vro = i64.const 0
@@ -52,7 +52,7 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {{
   vpr = i64.const 17456
   i32.store vpr vrh
   vp = i64.const 17408
-  vc = call.cap 6 17 (i64) -> (i32) v0 (vp)
+  vc = call.cap 6 0 (i64) -> (i32) v0 (vp)
   va = i64.const 151552
 {body}
   return vr

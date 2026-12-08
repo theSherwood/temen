@@ -25,7 +25,7 @@ const MINT: &str = r#"memory 16
 func (i32) -> (i64) {
 block 0 (vas: i32) {
   len = i64.const 65536
-  h = call.cap 5 5 (i64) -> (i64) vas (len)
+  h = call.cap 3 4 (i64) -> (i64) vas (len)
   return h
   }
 }

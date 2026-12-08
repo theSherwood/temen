@@ -853,7 +853,7 @@ block 0 () {{
   s1, r1 = thread.join t1
   s2, r2 = thread.join t2
   vh = i32.const 0
-  vw = call.cap {self_tid} 19 () -> (i64) vh ()
+  vw = call.cap {self_tid} 15 () -> (i64) vh ()
   vsum1 = i64.add r1 r2
   vsum = i64.add vsum1 vw
   return vsum

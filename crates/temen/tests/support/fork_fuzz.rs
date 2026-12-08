@@ -40,9 +40,9 @@ block 0 (v0: i32, vout: i32, vbud: i32, vsm: i32, vcm: i32) {
   q1b = i64.const 17548
   i32.store q1b vbud
   q1p = i64.const 17536
-  vs = call.cap 6 17 (i64) -> (i32) v0 (q1p)
+  vs = call.cap 6 0 (i64) -> (i32) v0 (q1p)
   vz0 = i64.const 0
-  vcap = call.cap 6 14 (i32, i64) -> (i32) v0 (vs, vz0)
+  vcap = call.cap 6 5 (i32, i64) -> (i32) v0 (vs, vz0)
   va0 = i64.const 16640
   vnp = i32.const 16684
   i32.store va0 vnp
@@ -64,7 +64,7 @@ block 0 (v0: i32, vout: i32, vbud: i32, vsm: i32, vcm: i32) {
   q2b = i64.const 17676
   i32.store q2b vbud
   q2p = i64.const 17664
-  vc = call.cap 6 17 (i64) -> (i32) v0 (q2p)
+  vc = call.cap 6 0 (i64) -> (i32) v0 (q2p)
   vjc_st, vjc = call.cap 6 1 (i32) -> (i64, i64) v0 (vc)
   return vjc
   }
@@ -75,7 +75,7 @@ block 0 (v0: i64) {
   }
 block 1 () {
   vz = i32.const 0
-  vn = call.cap 4294967295 10 () -> (i64) vz ()
+  vn = call.cap 4294967295 9 () -> (i64) vz ()
   br 1()
   }
 }
@@ -84,14 +84,14 @@ block 0 (vx: i64) {
   vz = i32.const 0
   vro = i64.const __RO__
   vrt = i64.const __RT__
-  vt = call.cap 4294967295 11 (i64, i64) -> (i64) vz (vro, vrt)
+  vt = call.cap 4294967295 10 (i64, i64) -> (i64) vz (vro, vrt)
   return vt
   }
 }
 func (i64) -> (i64) {
 block 0 (vpid: i64) {
   vz = i32.const 0
-  vt = call.cap 4294967295 12 (i64) -> (i64) vz (vpid)
+  vt = call.cap 4294967295 11 (i64) -> (i64) vz (vpid)
   return vt
   }
 }

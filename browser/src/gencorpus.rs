@@ -721,7 +721,7 @@ fn nested_guest(
          func (i32) -> (i64) {{\nblock 0 (v0: i32) {{\n  \
          vbp = i64.const 16384\n  vbl = i64.const 6\n  vbud = self.resolve vbp vbl\n  \
          vcp = i64.const 16400\n  vcl = i64.const 5\n  vchild = self.resolve vcp vcl\n{pass}{stores}  \
-         vrp = i64.const 17408\n  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)\n{join}{tail}  }}\n}}\n{child}"
+         vrp = i64.const 17408\n  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)\n{join}{tail}  }}\n}}\n{child}"
     )
 }
 
@@ -757,7 +757,7 @@ fn child_depth2() -> String {
             "func (i64) -> (i64) {{\nblock 0 (va: i64) {{\n  vi = i32.wrap_i64 va\n  \
              vbp = i64.const 16384\n  vbl = i64.const 6\n  vb = self.resolve vbp vbl\n  \
              vgp = i64.const 16416\n  vgl = i64.const 10\n  vgc = self.resolve vgp vgl\n{stores}  \
-             vrp = i64.const 17504\n  vh = call.cap 6 17 (i64) -> (i32) vi (vrp)\n  \
+             vrp = i64.const 17504\n  vh = call.cap 6 0 (i64) -> (i32) vi (vrp)\n  \
              vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vi (vh)\n  return vj\n  }}\n}}\n\
              func (i64) -> (i64) {{\nblock 0 (va: i64) {{\n  v = i64.const 77\n  return v\n  }}\n}}\n"
         ),
@@ -776,7 +776,7 @@ fn child_addrspace() -> String {
         "",
         "  return vj\n",
         "func (i64, i64) -> (i64) {\nblock 0 (v0: i64, v1: i64) {\n  v2 = i32.wrap_i64 v1\n  \
-         v3 = i64.const 65536\n  v4 = i64.const 16384\n  v5 = call.cap 5 1 (i64, i64) -> (i64) v2 (v3, v4)\n  \
+         v3 = i64.const 65536\n  v4 = i64.const 16384\n  v5 = call.cap 3 1 (i64, i64) -> (i64) v2 (v3, v4)\n  \
          return v5\n  }\n}\n",
         false,
     )
@@ -921,6 +921,7 @@ block 0 () {
 // Instantiator op the oracle has no arm for always did. The entries and modules they name don't
 // matter; the spawn traps before it reads them.
 
+// Retired / unknown Instantiator ops past compacted `0..=6` (#1867 / #3263) trap CapFault.
 const CARVE_OP0: &str = r#"memory 17
 func (i32) -> (i64) {
 block 0 (v0: i32) {
@@ -928,7 +929,7 @@ block 0 (v0: i32) {
   v2 = i64.const 65536
   v3 = i64.const 12
   v4 = i64.const 0
-  v5 = call.cap 6 0 (i64, i64, i64, i64) -> (i32) v0 (v1, v2, v3, v4)
+  v5 = call.cap 6 7 (i64, i64, i64, i64) -> (i32) v0 (v1, v2, v3, v4)
   v6 = i64.extend_i32_s v5
   return v6
   }
@@ -943,7 +944,7 @@ block 0 (v0: i32) {
   v3 = i64.const 65536
   v4 = i64.const 12
   v5 = i64.const 0
-  v6 = call.cap 6 5 (i64, i64, i64, i64, i64) -> (i32) v0 (v1, v2, v3, v4, v5)
+  v6 = call.cap 6 17 (i64, i64, i64, i64, i64) -> (i32) v0 (v1, v2, v3, v4, v5)
   v7 = i64.extend_i32_s v6
   return v7
   }
@@ -976,7 +977,7 @@ const JIT_INSTALL: &str = r#"memory 16
 func (i32, i32, i32, i32) -> (i32) {
 block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {
   v4 = i64.extend_i32_u v1
-  v5 = call.cap 11 3 (i64) -> (i64) v0 (v4)
+  v5 = call.cap 9 3 (i64) -> (i64) v0 (v4)
   v6 = i32.wrap_i64 v5
   v7 = call.dyn (i32, i32) -> (i32) v6 (v2, v3)
   return v7
@@ -989,8 +990,8 @@ const JIT_UNINSTALL: &str = r#"memory 16
 func (i32, i32, i32, i32) -> (i32) {
 block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {
   v4 = i64.extend_i32_u v1
-  v5 = call.cap 11 3 (i64) -> (i64) v0 (v4)
-  v6 = call.cap 11 4 (i64) -> (i64) v0 (v5)
+  v5 = call.cap 9 3 (i64) -> (i64) v0 (v4)
+  v6 = call.cap 9 4 (i64) -> (i64) v0 (v5)
   v7 = i32.wrap_i64 v5
   v8 = call.dyn (i32, i32) -> (i32) v7 (v2, v3)
   return v8
@@ -1006,7 +1007,7 @@ block 0 (v0: i32, v1: i32, v2: i32, v3: i32) {
 // so the counter matches the cooperative oracle regardless of how the Workers interleave. `THREADS_JIT`
 // macro-expands to the shared root + a worker body; the two kernels differ only in the worker.
 
-// Worker `invoke`s the unit: `call.cap 11 1` (op 1) runs `service(6,7)` over the shared window → 142.
+// Worker `invoke`s the unit: `call.cap 9 1` (op 1) runs `service(6,7)` over the shared window → 142.
 const THREADS_JIT_INVOKE: &str = r#"memory 16
 func (i32, i32) -> (i64) {
 block 0 (v0: i32, v1: i32) {
@@ -1070,7 +1071,7 @@ block 0 (vsp: i64, vp: i64) {
   vcode = i64.shr_u vp vsh
   va = i32.const 6
   vb = i32.const 7
-  vr = call.cap 11 1 (i64, i32, i32) -> (i32) vjit (vcode, va, vb)
+  vr = call.cap 9 1 (i64, i32, i32) -> (i32) vjit (vcode, va, vb)
   vr64 = i64.extend_i32_u vr
   vc8 = i64.const 16392
   vold = i64.atomic.rmw.add vc8 vr64
@@ -1148,7 +1149,7 @@ block 0 (vsp: i64, vp: i64) {
   vcode = i64.shr_u vp vsh
   va = f64.const 6.0
   vb = f64.const 7.0
-  vr = call.cap 11 1 (i64, f64, f64) -> (f64) vjit (vcode, va, vb)
+  vr = call.cap 9 1 (i64, f64, f64) -> (f64) vjit (vcode, va, vb)
   vr64 = i64.trunc_f64_s vr
   vc8 = i64.const 16392
   vold = i64.atomic.rmw.add vc8 vr64
@@ -1222,7 +1223,7 @@ block 0 (vsp: i64, vp: i64) {
   vjit = i32.wrap_i64 vjit64
   vsh = i64.const 32
   vcode = i64.shr_u vp vsh
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vcode)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vcode)
   vslot32 = i32.wrap_i64 vslot
   va = i32.const 6
   vb = i32.const 7
@@ -1281,7 +1282,7 @@ block 0 () {{
   vas = i32.const {mem}
   vlen = i64.const 16384
   vro = i32.const 1
-  vr = call.cap 5 2 (i64, i64, i32) -> (i64) vas (vp, vlen, vro)
+  vr = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vp, vlen, vro)
   vz = i64.const 0
   t0 = thread.spawn 1 vz vz
   t1 = thread.spawn 1 vz vz
@@ -1341,10 +1342,10 @@ block 0 (vas: i64) {{
   vas32 = i32.wrap_i64 vas
   vlen = i64.const 16384
   vp = i64.const 32768
-  vr1 = call.cap 5 1 (i64, i64) -> (i64) vas32 (vp, vlen)
+  vr1 = call.cap 3 1 (i64, i64) -> (i64) vas32 (vp, vlen)
   vq = i64.const 49152
   vro = i32.const 1
-  vr2 = call.cap 5 2 (i64, i64, i32) -> (i64) vas32 (vq, vlen, vro)
+  vr2 = call.cap 3 2 (i64, i64, i32) -> (i64) vas32 (vq, vlen, vro)
   vsum = i64.add vr1 vr2
   return vsum
   }}
@@ -1354,7 +1355,7 @@ block 0 (vas: i64) {{
 }
 
 // §22 runtime-compile unit for the multi-Worker twins: `() -> (i32)` returning 7 — each worker vCPU
-// compiles it AT RUNTIME (`call.cap 11 0`) from the blob the harness stages in the window.
+// compiles it AT RUNTIME (`call.cap 9 0`) from the blob the harness stages in the window.
 const JIT_RT_UNIT: &str = r#"memory 16
 func () -> (i32) {
 block 0 () {
@@ -1387,8 +1388,8 @@ block 0 (vsp: i64, vp: i64) {{
   vjit = i32.wrap_i64 vp
   vptr = i64.const {off}
   vlen = i64.const {blob_len}
-  vcode = call.cap 11 0 (i64, i64) -> (i64) vjit (vptr, vlen)
-  vw = call.cap 11 1 (i64) -> (i32) vjit (vcode)
+  vcode = call.cap 9 0 (i64, i64) -> (i64) vjit (vptr, vlen)
+  vw = call.cap 9 1 (i64) -> (i32) vjit (vcode)
   vw64 = i64.extend_i32_u vw
   vc8 = i64.const 16392
   vold = i64.atomic.rmw.add vc8 vw64
@@ -1412,12 +1413,12 @@ block 0 (vsp: i64, vp: i64) {{
   vjit = i32.wrap_i64 vp
   vpa = i64.const {offa}
   vla = i64.const {len_a}
-  vca = call.cap 11 0 (i64, i64) -> (i64) vjit (vpa, vla)
-  vslot = call.cap 11 3 (i64) -> (i64) vjit (vca)
+  vca = call.cap 9 0 (i64, i64) -> (i64) vjit (vpa, vla)
+  vslot = call.cap 9 3 (i64) -> (i64) vjit (vca)
   vpb = i64.const {offb}
   vlb = i64.const {len_b}
-  vcb = call.cap 11 0 (i64, i64) -> (i64) vjit (vpb, vlb)
-  vr = call.cap 11 1 (i64, i64) -> (i32) vjit (vcb, vslot)
+  vcb = call.cap 9 0 (i64, i64) -> (i64) vjit (vpb, vlb)
+  vr = call.cap 9 1 (i64, i64) -> (i32) vjit (vcb, vslot)
   vr64 = i64.extend_i32_u vr
   vc8 = i64.const 16392
   vold = i64.atomic.rmw.add vc8 vr64
@@ -1549,7 +1550,7 @@ block 1 (vi: i64, vinst: i32) {{
 }}
 block 2 (vi2: i64, vinst2: i32) {{
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) vinst2 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) vinst2 (vrp)
   v4 = i64.const 4
   vholo = i64.mul vi2 v4
   v16 = i64.const 16400
@@ -1634,7 +1635,7 @@ block 1 (va1: i64) {{
   vone = i64.const 1
   i64.store vpay vone
 {stores}  vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) vinst (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrp)
   vj_st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
   vr = i64.add vk vj
   return vr
@@ -1807,7 +1808,7 @@ const DL_GUEST: &str = r#"memory 16
 func (i32, i32, i32) -> (i64) {
 block 0 (v0: i32, v1: i32, v2: i32) {
   v3 = i64.extend_i32_u v1
-  v4 = call.cap 11 3 (i64) -> (i64) v0 (v3)
+  v4 = call.cap 9 3 (i64) -> (i64) v0 (v3)
   v5 = i32.wrap_i64 v4
   v6 = call.dyn (i32) -> (i64) v5 (v2)
   return v6
@@ -2420,10 +2421,7 @@ fn main() {
             "join_a_forever_waiter",
             include_str!("fixtures/join_a_forever_waiter.temt"),
         ),
-        (
-            "live_caller",
-            include_str!("fixtures/live_caller.temt"),
-        ),
+        ("live_caller", include_str!("fixtures/live_caller.temt")),
         (
             "root_leaves_a_spinner",
             include_str!("fixtures/root_leaves_a_spinner.temt"),

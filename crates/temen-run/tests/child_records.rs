@@ -93,7 +93,7 @@ fn src(n: u64, end: End) -> String {
         End::Join => "vst, vr = call.cap 6 1 (i32) -> (i64, i64) vi (vch)",
         End::Detach => {
             "vw = call 2 (vi, vch)
-  vd = call.cap 6 10 (i32) -> (i32) vi (vch)
+  vd = call.cap 6 3 (i32) -> (i32) vi (vch)
   vreturned = i32.const 1
   vret = i32.eq vw vreturned
   vr = i64.extend_i32_u vret"
@@ -113,7 +113,7 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {{
 }}
 block 1 (vleft: i64, vsum: i64, vi: i32) {{
   vrp = i64.const 17408
-  vch = call.cap 6 17 (i64) -> (i32) vi (vrp)
+  vch = call.cap 6 0 (i64) -> (i32) vi (vrp)
   {take}
   vsum2 = i64.add vsum vr
   vone = i64.const 1
@@ -137,7 +137,7 @@ block 0 (vpi: i32, vpc: i32) {{
   br 1(vpi, vpc)
 }}
 block 1 (vqi: i32, vqc: i32) {{
-  vp = call.cap 6 9 (i32) -> (i32) vqi (vqc)
+  vp = call.cap 6 2 (i32) -> (i32) vqi (vqc)
   vrunning = i32.const 0
   vstill = i32.eq vp vrunning
   br_if vstill 1(vqi, vqc) 2(vp)

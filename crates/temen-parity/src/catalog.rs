@@ -1160,16 +1160,15 @@ fn process(ops: &mut Vec<Op>) {
         }))
     };
     for (name, type_id, op) in [
-        // §14 executor children — the process-spawn nouns.
-        ("instantiate_rec", inst, 17u32),
+        // §14 executor children — the process-spawn nouns (`0..=6`, `#3263`).
+        ("spawn", inst, 0u32),
         ("join", inst, 1),
-        ("poll", inst, 9),
-        ("detach", inst, 10),
-        ("kill", inst, 12),
-        ("child_offer", inst, 14),
-        ("grant", inst, 19),
-        // §3.6 service points + the FORK.md self-namespace ops.
-        ("svc.poll", self_ty, crate::capcall::SVC_POLL),
+        ("poll", inst, 2),
+        ("detach", inst, 3),
+        ("kill", inst, 4),
+        ("child_offer", inst, 5),
+        ("grant", inst, 6),
+        // §3.6 service point + the FORK.md self-namespace ops.
         ("svc.wait", self_ty, crate::capcall::SVC_WAIT),
         ("clone_caller", self_ty, crate::capcall::CLONE_CALLER),
         ("reap", self_ty, crate::capcall::REAP),

@@ -126,7 +126,7 @@ fn parent(n: usize) -> Module {
     let mut body = String::new();
     for i in 0..n {
         body += &format!(
-            "  c{i} = call.cap 6 17 (i64) -> (i32) vinst (rp)\n  \
+            "  c{i} = call.cap 6 0 (i64) -> (i32) vinst (rp)\n  \
              r{i}_st, r{i} = call.cap 6 1 (i32) -> (i64, i64) vinst (c{i})\n  \
              s{} = i64.add s{i} r{i}\n",
             i + 1

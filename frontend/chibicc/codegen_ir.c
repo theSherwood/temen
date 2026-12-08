@@ -1527,14 +1527,14 @@ static int gen_builtin_region_close(Node *node) {
     error_tok(node->tok, "codegen_ir: __vm_region_close(r) expects 1 argument");
   int rh = gen_expr(a);
   int r = nv++;
-  cg("  v%d = call.cap 4 5 () -> (i64) v%d ()\n", r, rh);
+  cg("  v%d = call.cap 4 4 () -> (i64) v%d ()\n", r, rh);
   return r;
 }
 
-// #1936 — a notification's post, on the region handle as the region builtins are:
+// #1936 / #3263 — a notification's post (`SharedRegion` op 5 mints `POST` iface 5; `POST` op 0 = signal):
 //
-//   long __vm_post(int r, long off, long badge);   // a post to the notification at `off` (op 6)
-//   long __vm_signal(int post);                    // OR its badge in, bump, wake (op 7)
+//   long __vm_post(int r, long off, long badge);   // a post to the notification at `off` (iface 4 op 5)
+//   long __vm_signal(int post);                    // OR its badge in, bump, wake (iface 5 op 0)
 static int gen_builtin_post(Node *node) {
   int argc = 0;
   for (Node *a = node->args; a; a = a->next)
@@ -1546,7 +1546,7 @@ static int gen_builtin_post(Node *node) {
   int off = widen_i64(gen_expr(a->next), a->next->ty);
   int badge = widen_i64(gen_expr(a->next->next), a->next->next->ty);
   int r = nv++;
-  cg("  v%d = call.cap 4 6 (i64, i64) -> (i64) v%d (v%d, v%d)\n", r, rh, off, badge);
+  cg("  v%d = call.cap 4 5 (i64, i64) -> (i64) v%d (v%d, v%d)\n", r, rh, off, badge);
   return r;
 }
 
@@ -1556,7 +1556,7 @@ static int gen_builtin_signal(Node *node) {
     error_tok(node->tok, "codegen_ir: __vm_signal(post) expects 1 argument");
   int ph = gen_expr(a);
   int r = nv++;
-  cg("  v%d = call.cap 4 7 () -> (i64) v%d ()\n", r, ph);
+  cg("  v%d = call.cap 5 0 () -> (i64) v%d ()\n", r, ph);
   return r;
 }
 
@@ -1580,7 +1580,7 @@ static int gen_builtin_resolve(Node *node) {
 }
 
 // FORK.md §8.6 — `__vm_exec_module(mod, grants_ptr, grants_n, entry, size_log2)`: **true cross-module
-// `execve`** (image-replace). Lowers to the self-namespace op `call.cap 4294967295 14` — the calling
+// `execve`** (image-replace). Lowers to the self-namespace op `call.cap 4294967295 13` — the calling
 // vCPU *becomes* the granted command module in place, keeping its task, so a parent's `wait` reaps the
 // command's exit. Never returns on success (the caller's image is gone); returns `-errno` on failure
 // (POSIX `execve` returns only on failure). All five args are i64. Like the region builtins, the args
@@ -1600,13 +1600,13 @@ static int gen_builtin_exec_module(Node *node) {
   int sl = widen_i64(gen_expr(a->next->next->next->next), a->next->next->next->next->ty);
   int h = dummy_handle();
   int r = nv++;
-  cg("  v%d = call.cap 4294967295 14 (i64, i64, i64, i64, i64) -> (i64) v%d (v%d, v%d, v%d, v%d, "
+  cg("  v%d = call.cap 4294967295 13 (i64, i64, i64, i64, i64) -> (i64) v%d (v%d, v%d, v%d, v%d, "
      "v%d)\n",
      r, h, mod, gp, gn, en, sl);
   return r;
 }
 
-// #1509 — `__vm_instantiate_rec(inst, rec_ptr)`: the §14 config-record spawn (`Instantiator` op 17),
+// #1509 / #3263 — `__vm_instantiate_rec(inst, rec_ptr)`: the §14 config-record spawn (`Instantiator` op 0),
 // lowered as a *static* `call.cap` on the caller's `Instantiator` handle — the same shape as
 // `__vm_exec_module` above, and for the same reason: an executor op reaches its seam only through a
 // static `call.cap` (a manifest-bound `call.sym` dispatches generically and cannot spawn).
@@ -1627,10 +1627,10 @@ static int gen_builtin_instantiator(Node *node, int op, const char *who) {
 
 // A static `call.cap <iface> <op>` on the caller's handle with `n` i64 operation args — the general
 // form `gen_builtin_instantiator` is the 1-arg case of. `__vm_budget_read(budget, field)` is
-// `Budget` op 1 (iface 14): how much of a quota field remains (0 fuel, 1 mem, 2 spawn);
+// `Budget` op 1 (iface 10): how much of a quota field remains (0 fuel, 1 mem, 2 tasks, 3 lanes);
 // `__vm_budget_close(budget)` is its op 3, which gives the handle up (#2384).
-// `__vm_module_window(module)` is `Module` op 1 (iface 8): the window a spawn of it gets (#1908);
-// `__vm_module_unbound(module, grants, n, buf, cap)` is its op 2: the import a spawn with those
+// `__vm_module_window(code)` is `Code` op 0 (iface 8): the window a spawn of it gets (#1908);
+// `__vm_module_unbound(code, grants, n, buf, cap)` is its op 1: the import a spawn with those
 // grants would refuse as unbound (#2874).
 // Every operation arg widens to the host-ABI i64; the result is the `long` the prototype declares.
 static int gen_builtin_cap_call(Node *node, int iface, int op, int n, const char *who) {
@@ -1659,7 +1659,7 @@ static int gen_builtin_cap_call(Node *node, int iface, int op, int n, const char
 }
 
 // FORK.md §8.6 — `__vm_pipe(int *fds)`: POSIX `pipe`. Lowers to the self-namespace op
-// `call.cap 4294967295 16`, which mints a pipe into this domain's powerbox and writes `fds[0]` = read
+// `call.cap 4294967295 14`, which mints a pipe into this domain's powerbox and writes `fds[0]` = read
 // end, `fds[1]` = write end. `fds` is an `int[2]` pointer; returns 0 / -errno (int).
 static int gen_builtin_pipe(Node *node) {
   int argc = 0;
@@ -1670,7 +1670,7 @@ static int gen_builtin_pipe(Node *node) {
   int fds = widen_i64(gen_expr(node->args), node->args->ty);
   int h = dummy_handle();
   int r = nv++;
-  cg("  v%d = call.cap 4294967295 16 (i64) -> (i64) v%d (v%d)\n", r, h, fds);
+  cg("  v%d = call.cap 4294967295 14 (i64) -> (i64) v%d (v%d)\n", r, h, fds);
   return r; // i64 result (0 / -errno); the C `long __vm_pipe` return narrows at the use site
 }
 
@@ -2267,17 +2267,17 @@ static int gen_expr(Node *node) {
         if (!strcmp(fname, "__vm_exec_module"))
           return gen_builtin_exec_module(node);
         if (!strcmp(fname, "__vm_instantiate_rec"))
-          return gen_builtin_instantiator(node, 17, "__vm_instantiate_rec");
+          return gen_builtin_instantiator(node, 0, "__vm_instantiate_rec");
         if (!strcmp(fname, "__vm_instantiate_join"))
           return gen_builtin_join(node);
         if (!strcmp(fname, "__vm_budget_read"))
-          return gen_builtin_cap_call(node, 14, 1, 1, "__vm_budget_read");
+          return gen_builtin_cap_call(node, 10, 1, 1, "__vm_budget_read");
         if (!strcmp(fname, "__vm_budget_close"))
-          return gen_builtin_cap_call(node, 14, 3, 0, "__vm_budget_close");
+          return gen_builtin_cap_call(node, 10, 3, 0, "__vm_budget_close");
         if (!strcmp(fname, "__vm_module_window"))
-          return gen_builtin_cap_call(node, 8, 1, 0, "__vm_module_window");
+          return gen_builtin_cap_call(node, 8, 0, 0, "__vm_module_window");
         if (!strcmp(fname, "__vm_module_unbound"))
-          return gen_builtin_cap_call(node, 8, 2, 4, "__vm_module_unbound");
+          return gen_builtin_cap_call(node, 8, 1, 4, "__vm_module_unbound");
         if (!strcmp(fname, "__vm_pipe"))
           return gen_builtin_pipe(node);
         if (!strcmp(fname, "__vm_close"))

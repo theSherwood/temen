@@ -26,7 +26,7 @@ block 0 (v0: i32, vc: i32, vb: i32) {
   vrb = i64.const 17420
   i32.store vrb vb
   vrp = i64.const 17408
-  vh = call.cap 6 17 (i64) -> (i32) v0 (vrp)
+  vh = call.cap 6 0 (i64) -> (i32) v0 (vrp)
   va = i64.const 16384
   vz = i32.const 0
   vw = i64.const 100000000

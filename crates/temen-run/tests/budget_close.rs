@@ -51,13 +51,13 @@ block 0 (vinst: i32, vbud: i32, vmod: i32) {{
 }}
 block 1 (vleft: i64, vfailed: i64, vcloses: i64, vi: i32, vb: i32) {{
   vm1 = i64.const -1
-  vnode = call.cap 14 0 (i64, i64, i64) -> (i64) vb (vm1, vm1, vm1)
+  vnode = call.cap 10 0 (i64, i64, i64) -> (i64) vb (vm1, vm1, vm1)
   vzero = i64.const 0
   vneg = i64.lt_s vnode vzero
   vneg64 = i64.extend_i32_u vneg
   vfailed2 = i64.add vfailed vneg64
   vh = i32.wrap_i64 vnode
-  vc = call.cap 14 3 () -> (i64) vh ()
+  vc = call.cap 10 3 () -> (i64) vh ()
   vcloses2 = i64.add vcloses vc
   vone = i64.const 1
   vleft2 = i64.sub vleft vone
@@ -67,16 +67,16 @@ block 1 (vleft: i64, vfailed: i64, vcloses: i64, vi: i32, vb: i32) {{
 block 2 (vf: i64, vcs: i64, vi2: i32, vb2: i32) {{
   vfuel = i64.const {CHILD_FUEL}
   vu = i64.const -1
-  vcn = call.cap 14 0 (i64, i64, i64) -> (i64) vb2 (vfuel, vu, vu)
+  vcn = call.cap 10 0 (i64, i64, i64) -> (i64) vb2 (vfuel, vu, vu)
   vch32 = i32.wrap_i64 vcn
   vba = i64.const {budget_at}
   i32.store vba vch32
   vrp = i64.const 17408
-  vkid = call.cap 6 17 (i64) -> (i32) vi2 (vrp)
-  vcl = call.cap 14 3 () -> (i64) vch32 ()
+  vkid = call.cap 6 0 (i64) -> (i32) vi2 (vrp)
+  vcl = call.cap 10 3 () -> (i64) vch32 ()
   vcs2 = i64.add vcs vcl
   vfield = i64.const 0
-  vread = call.cap 14 1 (i64) -> (i64) vch32 (vfield)
+  vread = call.cap 10 1 (i64) -> (i64) vch32 (vfield)
   vwait, vjv = call.cap 6 1 (i32) -> (i64, i64) vi2 (vkid)
   vg = i64.const 1000000000
   vm = i64.const 1000000

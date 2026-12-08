@@ -340,7 +340,7 @@ fn the_undrivable_rows_are_exactly_the_ones_needing_a_running_guest_or_a_live_pe
         .collect();
     assert_eq!(
         undriven,
-        vec!["Jit", "JitCode", "Offer", "LiveImpl"],
+        vec!["Post", "Jit", "Offer", "LiveImpl"],
         "the set of rows this file cannot drive changed. If a row became drivable, add it to \
          `rows()` rather than leaving the axes claiming coverage they do not have."
     );
@@ -359,8 +359,8 @@ fn the_undrivable_rows_are_exactly_the_ones_needing_a_running_guest_or_a_live_pe
     }
 }
 
-/// Non-vacuity for the spawn family: op 17's sweep reads its record and reaches the spawn's
-/// admission, rather than agreeing with every runner by faulting early. `-EINVAL` is the answer for
+/// Non-vacuity for the spawn family: op 0's sweep reads its record and reaches the spawn's
+/// admission, rather than agreeing with every runner by faulting early. `-EBADF` is the answer for
 /// a spawn no `Budget` pays for. A zero record pointer would fault in the NULL guard on every
 /// runner, which is how the retired op 13's drivers once agreed on a forged module while disagreeing
 /// about a real one (#1570).
@@ -376,10 +376,10 @@ fn the_spawn_sweep_reaches_admission() {
     let (_, _, real) = mint();
     let real: Vec<(usize, i64)> = real
         .iter()
-        .filter(|(o, _, _)| *o == 17)
+        .filter(|(o, _, _)| *o == 0)
         .map(|(_, i, v)| (*i, *v))
         .collect();
-    let m = probe_module_with(row.iface, 17, 1, "i32", &real);
+    let m = probe_module_with(row.iface, 0, 1, "i32", &real);
     let setup = |_: &Module, _: &Embedder| -> (ProbeBox, Vec<i64>) {
         let (pb, handle, _) = mint();
         (pb, vec![i64::from(handle)])
@@ -392,7 +392,7 @@ fn the_spawn_sweep_reaches_admission() {
     assert_eq!(
         once(Way::OneShot(Executor::Pump), &g, false, None),
         End::Value(temen_ir::SpawnRefusal::Budget.errno()),
-        "the op-17 sweep must get past reading its record into admission, where a record naming no \
+        "the op-0 sweep must get past reading its record into admission, where a record naming no \
          Budget is refused (#2864)"
     );
 }

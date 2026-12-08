@@ -13396,7 +13396,7 @@ fn lower_vm_builtin(
             let op = match import {
                 "vm_region_map" => 0,
                 "vm_region_unmap" => 1,
-                "vm_region_close" => 5, // #2358
+                "vm_region_close" => 4, // #2358 / #3263
                 _ => 3,                 // vm_region_page_size
             };
             let sig = ctx.intern_sig(import_sig(import)); // #922
@@ -13410,29 +13410,29 @@ fn lower_vm_builtin(
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
-        // #1936 — a notification's post: `long __vm_post(int region, long off, long badge)` mints a
-        // post to the notification at `off` of the region (SharedRegion op 6), and
-        // `long __vm_signal(int post)` signals it (op 7). Both are `call.cap`s on the live handle, the
-        // dynamic mode the region ops use, so they declare no manifest import.
+        // #1936 / #3263 — a notification's post: `long __vm_post(int region, long off, long badge)`
+        // mints a `POST` handle (`SharedRegion` op 5), and `long __vm_signal(int post)` signals it
+        // (`POST` iface 5, op 0).
         "__vm_post" | "__vm_signal" => {
             use ValType::I64;
             let handle = ctx.operand_i32(vm_arg(c, 0)?)?;
-            let (op, args) = match name {
+            let (type_id, op, args) = match name {
                 "__vm_post" => (
-                    6,
+                    SHARED_REGION_TYPE_ID,
+                    5,
                     vec![
                         ctx.operand_i64(vm_arg(c, 1)?)?, // off
                         ctx.operand_i64(vm_arg(c, 2)?)?, // badge
                     ],
                 ),
-                _ => (7, vec![]),
+                _ => (temen_ir::cap_id::POST, 0, vec![]),
             };
             let sig = ctx.intern_sig(temen_ir::FuncType {
                 params: vec![I64; args.len()],
                 results: vec![I64],
             });
             let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
-                type_id: SHARED_REGION_TYPE_ID,
+                type_id,
                 op,
                 sig,
                 handle,
@@ -13672,16 +13672,22 @@ fn lower_vm_builtin(
         // parking.
         "__vm_svc_wait" | "__vm_svc_poll" => {
             let handle = ctx.push(Inst::ConstI32(0)); // self-namespace: the handle is unused
+            let (params, args) = if name == "__vm_svc_poll" {
+                let zero = ctx.push(Inst::ConstI64(0));
+                (vec![ValType::I64], vec![zero])
+            } else {
+                (vec![], vec![])
+            };
             let sig = ctx.intern_sig(temen_ir::FuncType {
-                params: vec![],
+                params,
                 results: vec![ValType::I64],
             });
             let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
                 type_id: temen_ir::CAP_SELF_TYPE_ID,
-                op: if name == "__vm_svc_wait" { 10 } else { 9 },
+                op: temen_ir::self_op::SVC_WAIT,
                 sig,
                 handle,
-                args: vec![].into(),
+                args: args.into(),
             })));
             ctx.bind_dest(&c.dest, r);
             Ok(true)
@@ -13760,7 +13766,7 @@ fn lower_vm_builtin(
             let sig = ctx.intern_sig(sig); // #922
             let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
                 type_id: temen_ir::CAP_SELF_TYPE_ID,
-                op: 16, // CAP_SELF_PIPE
+                op: temen_ir::self_op::PIPE,
                 sig,
                 handle,
                 args: vec![fds].into(),
@@ -13769,7 +13775,7 @@ fn lower_vm_builtin(
             Ok(true)
         }
         //   `long __vm_exec_module(mod, grants_ptr, grants_n, entry, size_log2)` — **true
-        //   cross-module `execve`** (self-namespace op 14, `CAP_SELF_EXEC`): the calling vCPU
+        //   cross-module `execve`** (`self_op::EXEC_MODULE`): the calling vCPU
         //   becomes the granted command module in place, keeping its task so a parent's `wait`
         //   reaps the command's exit. Never returns on success; `-errno` on failure (POSIX).
         "__vm_exec_module" => {
@@ -13784,7 +13790,7 @@ fn lower_vm_builtin(
             let sig = ctx.intern_sig(sig); // #922
             let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
                 type_id: temen_ir::CAP_SELF_TYPE_ID,
-                op: 14, // CAP_SELF_EXEC
+                op: temen_ir::self_op::EXEC_MODULE,
                 sig,
                 handle,
                 args: args.into(),
@@ -13885,7 +13891,7 @@ fn lower_vm_builtin(
             let sig = ctx.intern_sig(sig); // #922
             let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
                 type_id: INSTANTIATOR_TYPE_ID,
-                op: 17,
+                op: 0,
                 sig,
                 handle,
                 args: vec![rec].into(),
@@ -13896,7 +13902,7 @@ fn lower_vm_builtin(
         // §14 run-in-guest: `long __vm_module_from_bytes(int loader, long ptr, long len)` →
         // `call.cap MODULE_LOADER 0 loader (ptr, len)` — the `from_bytes` primitive that has the host
         // decode+verify a wire-encoded module from `[ptr, ptr+len)` in the guest window and mints a
-        // `Module` handle for it (returned; `-EINVAL` on a malformed/unverifiable blob). `loader` is the
+        // `Code` handle for it (returned; `-EINVAL` on a malformed/unverifiable blob). `loader` is the
         // reflection-discovered `ModuleLoader` handle (`__vm_cap_at`, interface id 7); the returned
         // handle is then named as the `module` of a spawn (`__vm_instantiate_rec`) to run the built
         // program as a confined child. The input side of nesting: a guest that *produces* a module can now run it.
@@ -13955,13 +13961,10 @@ fn lower_vm_builtin(
             ctx.bind_dest(&c.dest, rs[1]);
             Ok(true)
         }
-        // PROCESS.md S3 (#1706): `long __vm_poll(int inst, long child)` → `call.cap INSTANTIATOR 9`
-        // (0 running, 1 returned, 2 trapped; never parks), `__vm_detach` → op 10 (drop the join
-        // claim), `__vm_kill` → op 12 (end the child and its subtree, running or parked: #2074). A
-        // spawner's way to supervise children without inheriting their traps.
-        // #2220: `long __vm_grant(int inst, long child, long handle)` → op 19 (grant `handle` into
-        // the running child, answering the child's handle of it, which the spawner hands the child
-        // itself, or `-errno`).
+        // PROCESS.md S3 (#1706 / #3263): `long __vm_poll(int inst, long child)` → `call.cap INSTANTIATOR 2`
+        // (0 running, 1 returned, 2 trapped; never parks), `__vm_detach` → op 3 (drop the join
+        // claim), `__vm_kill` → op 4 (end the child and its subtree, running or parked: #2074).
+        // #2220: `long __vm_grant(int inst, long child, long handle)` → op 6.
         "__vm_poll" | "__vm_detach" | "__vm_kill" | "__vm_grant" => {
             let handle = ctx.operand_i32(vm_arg(c, 0)?)?; // the Instantiator handle
             let n = if name == "__vm_grant" { 2 } else { 1 }; // the child, then what is granted
@@ -13976,10 +13979,10 @@ fn lower_vm_builtin(
             let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
                 type_id: INSTANTIATOR_TYPE_ID,
                 op: match name {
-                    "__vm_poll" => 9,
-                    "__vm_detach" => 10,
-                    "__vm_kill" => 12,
-                    _ => 19, // `__vm_grant`
+                    "__vm_poll" => 2,
+                    "__vm_detach" => 3,
+                    "__vm_kill" => 4,
+                    _ => 6, // `__vm_grant`
                 },
                 sig,
                 handle,
@@ -13988,28 +13991,19 @@ fn lower_vm_builtin(
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
-        // `Budget` (PROCESS.md S5): `long __vm_budget_split(int budget, long fuel, long mem, long
-        // spawn)` → `call.cap BUDGET 0` mints a node under `budget` with those ceilings (`-1`:
-        // only its ancestors cap it), returning its handle or `-errno`; `long __vm_budget_read(int
-        // budget, long field)` → `call.cap BUDGET 1` answers the room left along its chain;
-        // `long __vm_budget_close(int budget)` → `call.cap BUDGET 3` gives the handle up (#2384).
-        // The split is how a spawner bounds what one child may spend, by handing it the node.
-        // `Module` (`temen_ir::cap_id::MODULE`): `long __vm_module_window(int module)` → op 1, the
-        // window a spawn of it gets (#1908); `long __vm_module_unbound(int module, const void
-        // *grants, long n, char *buf, long cap)` → op 2, the first import a child granted that list
-        // leaves unbound, which a spawn refuses with `-ENOENT` (#2874).
+        // `Budget` (PROCESS.md S5, `cap_id::BUDGET = 10`) & `Code` (`cap_id::CODE = 8`, `#3263`).
         "__vm_budget_split"
         | "__vm_budget_read"
         | "__vm_budget_close"
         | "__vm_module_window"
         | "__vm_module_unbound" => {
-            use temen_ir::cap_id::{BUDGET, MODULE};
+            use temen_ir::cap_id::{BUDGET, CODE};
             let (type_id, op, n) = match name {
                 "__vm_budget_split" => (BUDGET, 0, 3),
                 "__vm_budget_read" => (BUDGET, 1, 1),
                 "__vm_budget_close" => (BUDGET, 3, 0),
-                "__vm_module_window" => (MODULE, 1, 0),
-                _ => (MODULE, 2, 4),
+                "__vm_module_window" => (CODE, 0, 0),
+                _ => (CODE, 1, 4),
             };
             let handle = ctx.operand_i32(vm_arg(c, 0)?)?; // the Budget or Module handle
             let args = (1..=n)

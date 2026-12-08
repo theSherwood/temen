@@ -53,7 +53,7 @@ block 0 (v0: i32, v1: i32) {{\n\
   voff = i64.const {grow_off}\n\
   vlen = i64.const {grow_len}\n\
   vprot = i32.const 3\n\
-  vg = call.cap 5 0 (i64, i64, i32) -> (i64) v0 (voff, vlen, vprot)\n\
+  vg = call.cap 3 0 (i64, i64, i32) -> (i64) v0 (voff, vlen, vprot)\n\
   vaddr = i64.const {mark_addr}\n\
   vmark = i64.const {mark_val}\n\
   i64.store vaddr vmark\n\

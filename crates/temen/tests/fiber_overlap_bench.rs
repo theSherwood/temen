@@ -19,27 +19,119 @@
     all(windows, target_arch = "x86_64")
 ))]
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use temen_ir::handles;
-use temen_kernel::ContextExit;
+use temen_kernel::{
+    CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem, Trap, WaitKey,
+    WaitableId, WakeReason,
+};
 use temen_runtime::{
-    compile_bytecode, compile_cranelift, run, BlockingState, Engine, GrantKind, InitialGrant,
+    compile_bytecode, compile_cranelift, run, CapHandler, Engine, GrantKind, InitialGrant,
     RunConfig, RunMode,
 };
 use temen_text::parse_module;
 use temen_verify::verify_module;
 
-/// The `Blocking` cap's deterministic transform (mirrors `BlockingState::mix`).
+/// Deterministic transform for the async offload probe.
 fn mix(arg: i64) -> i64 {
     arg.wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407)
 }
 
+type InFlightMap = HashMap<ContextId, (WaitableId, Option<i64>)>;
+
+/// Minimal test-only async `CapHandler` that offloads `op 0` onto a thread sleeping `delay`,
+/// then wakes the parked context via `WaitIndex::notify_all` (replaces retired `Blocking`).
+struct SleepMixCap {
+    delay: Duration,
+    punts: AtomicU64,
+    next_waitable: AtomicU64,
+    ctl: Mutex<Option<DomainControl>>,
+    in_flight: Arc<Mutex<InFlightMap>>,
+}
+
+impl SleepMixCap {
+    fn new(delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            delay,
+            punts: AtomicU64::new(0),
+            next_waitable: AtomicU64::new(0x5000_0001),
+            ctl: Mutex::new(None),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn punts(&self) -> u64 {
+        self.punts.load(Ordering::Relaxed)
+    }
+}
+
+impl CapHandler for SleepMixCap {
+    fn call(
+        &self,
+        _d: DomainId,
+        ctx: ContextId,
+        _h: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        _mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        if type_id != 100 || op != 0 {
+            return CapOutcome::Trap(Trap::CapFault);
+        }
+        let arg = args.first().copied().unwrap_or(0);
+        let mut map = self.in_flight.lock().unwrap();
+        if let Some(&(wid, res)) = map.get(&ctx) {
+            if let Some(val) = res {
+                map.remove(&ctx);
+                return CapOutcome::Ready(vec![val]);
+            }
+            return CapOutcome::Park {
+                key: WaitKey::Object(wid),
+                deadline: None,
+                interruptible: false,
+            };
+        }
+        let wid = WaitableId(self.next_waitable.fetch_add(1, Ordering::Relaxed));
+        map.insert(ctx, (wid, None));
+        drop(map);
+        self.punts.fetch_add(1, Ordering::Relaxed);
+
+        let delay = self.delay;
+        let ctl = self.ctl.lock().unwrap().clone();
+        let in_flight = Arc::clone(&self.in_flight);
+        std::thread::spawn(move || {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let val = mix(arg);
+            {
+                let mut m = in_flight.lock().unwrap();
+                if let Some(entry) = m.get_mut(&ctx) {
+                    entry.1 = Some(val);
+                }
+            }
+            if let Some(ctl) = ctl {
+                ctl.waits()
+                    .notify_all(WaitKey::Object(wid), WakeReason::Ready);
+            }
+        });
+        CapOutcome::Park {
+            key: WaitKey::Object(wid),
+            deadline: None,
+            interruptible: false,
+        }
+    }
+}
+
 /// Fiber lane `(i32 h) -> (i64)`: create `n` fibers (handles stored at window 16400+8i, above the
-/// #1094 NULL guard), resume each once (each punts `Blocking.work(i)` and parks — its pool job is
-/// now in flight), then poll each to completion in order, summing `mix(i)`. The resume arg packs
-/// `h | (i << 16)`.
+/// #1094 NULL guard), resume each once (each punts `SleepMixCap(i)` and parks), then poll each to
+/// completion in order, summing `mix(i)`. The resume arg packs `h | (i << 16)`.
 fn fiber_lane(n: u64) -> String {
     format!(
         "memory 16
@@ -115,7 +207,7 @@ block 0 (vsp: i64, varg: i64) {{
   vhi = i32.wrap_i64 vh
   vsh = i64.const 16
   vi = i64.shr_u varg vsh
-  vr = call.cap 10 0 (i64) -> (i64) vhi (vi)
+  vr = call.cap 100 0 (i64) -> (i64) vhi (vi)
   return vr
   }}
 }}
@@ -139,7 +231,7 @@ block 1 (vh: i32, vi: i64, vsum: i64) {{
   br_if vlt 2(vh, vi, vsum) 3(vsum)
 }}
 block 2 (vh2: i32, vi2: i64, vsum2: i64) {{
-  vr = call.cap 10 0 (i64) -> (i64) vh2 (vi2)
+  vr = call.cap 100 0 (i64) -> (i64) vh2 (vi2)
   vsum3 = i64.add vsum2 vr
   vone = i64.const 1
   vnext = i64.add vi2 vone
@@ -169,13 +261,22 @@ fn want(n: u64) -> i64 {
 }
 
 fn run_blocking(eng: Engine, mode: RunMode) -> (i64, u64) {
-    let bs = BlockingState::new(BLOCK);
+    let cap = SleepMixCap::new(BLOCK);
+    let cap_ctl = Arc::clone(&cap);
     let h = handles::pack(0, 1) as i32 as i64;
     let cfg = RunConfig {
         mode,
+        external_wake: true,
+        caps: Arc::clone(&cap) as Arc<dyn CapHandler>,
+        on_domain_created: Some(Arc::new(move |_id, ctl| {
+            *cap_ctl.ctl.lock().unwrap() = Some(ctl);
+        })),
         initial_grants: vec![InitialGrant {
-            name: "blocking".into(),
-            kind: GrantKind::Blocking(bs.clone()),
+            name: "sleep_mix".into(),
+            kind: GrantKind::Host {
+                type_id: 100,
+                inner_handle: 0,
+            },
         }],
         ..RunConfig::default()
     };
@@ -184,7 +285,7 @@ fn run_blocking(eng: Engine, mode: RunMode) -> (i64, u64) {
         ContextExit::Returned(vals) => vals[0],
         other => panic!("unexpected outcome {other:?}"),
     };
-    (val, bs.punts())
+    (val, cap.punts())
 }
 
 fn time_lane(label: &str, w: i64, mut run_once: impl FnMut() -> i64) {

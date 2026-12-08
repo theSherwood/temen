@@ -409,8 +409,8 @@ pub fn verify_module_on(m: &Module, threads: usize) -> Result<(), VerifyError> {
 /// high-assurance slots. Reflection (`self.*`) is authority-neutral and does not affect the
 /// bit: discovering a handle confers nothing without a `call.cap` to drive it, which the bit
 /// catches. That exemption extends to a `call.cap` whose `type_id` **immediate** is the reserved
-/// [`temen_ir::CAP_SELF_TYPE_ID`] — the self namespace's dispatch-form ops (e.g. §3.1
-/// `provenance`) are the same authority-neutral reflection, statically identifiable from the
+/// [`temen_ir::CAP_SELF_TYPE_ID`] and [`temen_ir::CAP_ATTEST_TYPE_ID`] — the self and attestation
+/// namespaces' dispatch-form ops are authority-neutral reflection, statically identifiable from the
 /// immediate, so querying them does not cost the completeness bit. Modules needing open-world
 /// discovery (shells, plugin hosts) legitimately report `false` — their egress is bounded by
 /// grants instead (the ocap bound).
@@ -418,7 +418,12 @@ pub fn manifest_complete(m: &Module) -> bool {
     m.funcs.iter().all(|f| {
         f.blocks.iter().all(|b| {
             !b.insts.iter().any(|i| {
-                matches!(i, Inst::CapCall(c) if c.type_id != temen_ir::CAP_SELF_TYPE_ID)
+                matches!(
+                    i,
+                    Inst::CapCall(c)
+                        if c.type_id != temen_ir::CAP_SELF_TYPE_ID
+                            && c.type_id != temen_ir::CAP_ATTEST_TYPE_ID
+                )
                     // §3.5: dynamic-mode dispatch by type-section reference is dispatch on a
                     // runtime handle value — it costs the bit exactly like `call.cap`.
                     || matches!(i, Inst::CallImportDyn(_))
