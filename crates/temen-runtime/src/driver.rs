@@ -1169,7 +1169,7 @@ impl DomainWorld {
             cfg.external_wake || cfg.held,
             cfg.max_mappings,
         );
-        runtime.set_handoff(cfg.handoff);
+        runtime.set_handoff(cfg.handoff && cfg.parallel_tier.is_none());
         if let Some(f) = cfg.child_window.clone() {
             runtime.set_child_window(f);
         }
@@ -12450,6 +12450,11 @@ impl CoopPump {
         tierup: crate::tierup::TierUpConfig,
         persistent_root: bool,
     ) -> Result<CoopPump, Trap> {
+        if !tierup.root.is_empty() || tierup.leaf.is_some() || tierup.modules.is_some() {
+            // Serve handlers must run through `advance_serve_loop` so hot regions inside a
+            // parent's handler surface `PumpStep::TierUp` on the parent's window (#744).
+            world.runtime.set_handoff(false);
+        }
         let img = world.image();
         let root_exec = match &img.engine {
             Engine::Bytecode(code) => ExecState::new_entry(code, entry_func, args)?,

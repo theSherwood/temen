@@ -502,10 +502,12 @@ block 0 (va: i64, vb: i64) {{
 /// and match queued transport identically across all lanes.
 #[test]
 fn child_demand_paging_handoff_matches_queued() {
-    let pages = 16u64;
+    // Stride by 16 KiB so each iteration faults a distinct OS page on both 4 KiB (Linux/Windows)
+    // and 16 KiB (Apple Silicon macOS) hosts.
+    let pages = 8u64;
     let src = format!(
         "\
-memory 18
+memory 19
 data 16384 \"vm\"
 data 16400 \"budget\"
 data 16416 \"child\"
@@ -558,7 +560,7 @@ block 0 (v0: i64) {{
 }}
 block 1 (vi: i64, vacc: i64) {{
   vbase = i64.const 16384
-  vpg = i64.const 4096
+  vpg = i64.const 16384
   voff = i64.mul vi vpg
   vaddr = i64.add vbase voff
   vval = i64.load vaddr
@@ -576,8 +578,8 @@ block 2 (vaccf: i64) {{
 
 func 2 (i64) -> (i64) {{
 block 0 (vaddr: i64) {{
-  vbuf = i64.const 65536
-  vpg = i64.const 4096
+  vbuf = i64.const 262144
+  vpg = i64.const 16384
   vpnum = i64.div_u vaddr vpg
   i64.store vbuf vpnum
   return vbuf
@@ -595,12 +597,12 @@ block 0 (vaddr: i64) {{
     let m = parse(&src);
     let child = temen_ir::child_image_at(&m, 1).expect("child image");
     let limits = Limits {
-        mem: 1 << 21,
+        mem: 1 << 22,
         tasks: 8,
         ..Limits::default()
     };
-    // Child reads pages 4..20 (16384/4096 = 4 .. 19): sum = 16 * (4 + 19) / 2 = 184.
-    let expected_sum: i64 = (4..(4 + pages as i64)).sum();
+    // Child reads 16 KiB-aligned slots 1..=8 (16384..=131072): sum = 36.
+    let expected_sum: i64 = (1..=(pages as i64)).sum();
     let want = expected_sum * 1000 + (pages as i64);
     for lane in LANES {
         let root_eng = compile_for(lane, &m);
