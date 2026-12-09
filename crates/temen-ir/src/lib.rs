@@ -5721,6 +5721,12 @@ pub const TLS_END_SYM: &str = "__tls_end";
 /// thread-local block (#1715), initialized like the pristine image. The root vCPU's `vcpu.tls` word
 /// is seeded to 0, so thread-local access uses this block when the word is 0.
 pub const TLS_ROOT_SYM: &str = "__tls_root";
+/// The data symbol [`link`] (and Stage 4 PIC `link_libraries`) defines as the initial mapped window
+/// boundary (`1 << memory.size_log2`, or `entry_sp` when no memory is declared) above all linked
+/// static data, TLS, and stack reserve (#3271). Compile-once PIC guest allocators (`libtemen_alloc`)
+/// start mapping anonymous pages at this address so heap growth lands in the reserved tail where
+/// `AddressSpace.map`/`unmap` charges and refunds `Budget.mem`.
+pub const HEAP_BASE_SYM: &str = "__heap_base";
 
 /// A **data-image pointer relocation** ([`Module::data_ptrs`], D-LINK): write the 8-byte
 /// little-endian window address of `target` into this unit's data image at byte offset `at`. Models
@@ -6266,8 +6272,8 @@ pub fn link_ref(units: &[LinkUnitRef<'_>]) -> Result<Module, LinkError> {
 /// thread-local symbols (placed with the block), or a reference only a later unit can satisfy (the
 /// link fails). Such libraries link with each program instead.
 pub fn link_base(units: &[LinkUnitRef<'_>]) -> Option<Module> {
-    let tls_sym = |name: &[u8]| {
-        [TLS_IMAGE_SYM, TLS_END_SYM, TLS_ROOT_SYM]
+    let synthetic_sym = |name: &[u8]| {
+        [TLS_IMAGE_SYM, TLS_END_SYM, TLS_ROOT_SYM, HEAP_BASE_SYM]
             .iter()
             .any(|s| s.as_bytes() == name)
     };
@@ -6277,7 +6283,7 @@ pub fn link_base(units: &[LinkUnitRef<'_>]) -> Option<Module> {
             && u.data_exports.iter().all(|e| !e.tls)
             && m.data_ptrs.iter().all(|p| match &p.target {
                 DataPtrTarget::SelfOff(_) => !p.tls,
-                DataPtrTarget::Sym { name, .. } => !p.tls && !tls_sym(name.as_bytes()),
+                DataPtrTarget::Sym { name, .. } => !p.tls && !synthetic_sym(name.as_bytes()),
             })
             && !m
                 .funcs
@@ -6286,7 +6292,7 @@ pub fn link_base(units: &[LinkUnitRef<'_>]) -> Option<Module> {
                 .flat_map(|b| &b.insts)
                 .any(|i| match i {
                     Inst::DataTop => true,
-                    Inst::DataSym(d) => d.tls || tls_sym(&d.name),
+                    Inst::DataSym(d) => d.tls || synthetic_sym(&d.name),
                     Inst::DataSelf { tls, .. } => *tls,
                     _ => false,
                 })
@@ -6403,10 +6409,46 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkErro
             }
         }
     }
+    let entry_sp = dtotal
+        .max(POWERBOX_STACK_ALIGN)
+        .div_ceil(POWERBOX_STACK_ALIGN)
+        * POWERBOX_STACK_ALIGN;
+    let has_data_top = units.iter().any(|u| {
+        u.module.funcs.iter().enumerate().any(|(i, f)| {
+            u.live.is_none_or(|l| l.get(i).copied().unwrap_or(true))
+                && f.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .any(|inst| matches!(inst, Inst::DataTop))
+        })
+    });
+    let merged_memory = units
+        .iter()
+        .filter_map(|u| u.module.memory)
+        .map(|m| m.size_log2)
+        .max()
+        .map(|declared| {
+            let cover = if has_data_top {
+                entry_sp + POWERBOX_STACK_RESERVE
+            } else {
+                dtotal
+            };
+            let need = if cover <= 1 {
+                0
+            } else {
+                (64 - (cover - 1).leading_zeros()) as u8
+            };
+            Memory {
+                size_log2: declared.max(need),
+                shadow: None,
+            }
+        });
+    let heap_base = merged_memory.map_or(entry_sp, |m| 1u64 << m.size_log2);
     for (name, addr) in [
         (TLS_IMAGE_SYM, tls_image),
         (TLS_END_SYM, tls_image + tls_size),
         (TLS_ROOT_SYM, tls_root),
+        (HEAP_BASE_SYM, heap_base),
     ] {
         if data_tab.insert(name.into(), addr).is_some() {
             return Err(LinkError::DuplicateSymbol(name.into()));
@@ -6487,15 +6529,6 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkErro
         disps.push(d);
     }
     // Per unit: place its data, apply its relocations, reindex its functions, resolve its imports.
-    // The data-stack base for a `data.top` (the `_start` data-SP of a linked powerbox program): the
-    // window address just above *all* placed data, aligned exactly as [`powerbox_entry_sp`] does for
-    // the on-ramp entry. It is the whole program's, not any one unit's, so every unit resolves the
-    // same value regardless of link order — the entry unit's `_start` can still be function 0.
-    let entry_sp = dtotal
-        .max(POWERBOX_STACK_ALIGN)
-        .div_ceil(POWERBOX_STACK_ALIGN)
-        * POWERBOX_STACK_ALIGN;
-    let mut has_data_top = false;
     let mut funcs: Vec<Func> = Vec::with_capacity(ftotal as usize);
     let mut data: Vec<Data> = Vec::new();
     let mut data_funcref_slots: Vec<u64> = Vec::new();
@@ -6548,8 +6581,7 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkErro
             tls_base,
             entry_sp,
         };
-        let (data_top, slots) = place_unit_data(&mut m, dbase, &env)?;
-        has_data_top |= data_top;
+        let (_data_top, slots) = place_unit_data(&mut m, dbase, &env)?;
         data_funcref_slots.extend(slots);
         // …and its thread-local template into both copies of the merged block (#1715).
         for t in core::mem::take(&mut m.tls) {
@@ -6623,27 +6655,7 @@ fn link_impl(units: &[LinkUnitRef<'_>], retain: bool) -> Result<Module, LinkErro
         // rounding leaves above the stack and commits the window's reserved tail with `vm_map` as it
         // grows, so a heap floor here would only be window an exec'd process zeroes and never touches
         // (#2346). No unit declaring memory ⇒ no data segments, so `None` stays `None`.
-        memory: units
-            .iter()
-            .filter_map(|u| u.module.memory)
-            .map(|m| m.size_log2)
-            .max()
-            .map(|declared| {
-                let cover = if has_data_top {
-                    entry_sp + POWERBOX_STACK_RESERVE
-                } else {
-                    dtotal
-                };
-                let need = if cover <= 1 {
-                    0
-                } else {
-                    (64 - (cover - 1).leading_zeros()) as u8
-                };
-                Memory {
-                    size_log2: declared.max(need),
-                    shadow: None,
-                }
-            }),
+        memory: merged_memory,
         data,
         // Empty for [`link`]; the deduped host-bound slots for [`link_with_manifest`].
         imports: merged_imports,
