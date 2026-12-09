@@ -3152,8 +3152,8 @@ impl RuntimeDebugSession {
                         task.exec.deliver_results(&[pid_or_err]);
                         self.runnable.push_back(task);
                     }
-                    CapResult::MintSharedRegion { .. } => {
-                        unreachable!("MintSharedRegion resolved in powerbox dispatch")
+                    CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
+                        unreachable!("powerbox-resolved CapResult escaped dispatch")
                     }
                     CapResult::ReadyInline(vals, len) => {
                         let slice = &vals[..usize::from(len).min(vals.len())];

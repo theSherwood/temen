@@ -317,6 +317,10 @@ pub enum CapResult {
         mem: Box<temen_mem::SharedMem>,
         outside_writers: bool,
     },
+    /// Retire a powerbox handle owned by the calling domain (dropping its [`CapEntry`] so e.g.
+    /// `PipeEndHandle` refcounts decrement and wake EOF/EPIPE peers immediately) and deliver
+    /// `result` as the capability return value (`#2885`).
+    CloseHandleAndReturn { handle: i32, result: i64 },
 }
 
 const _: () = assert!(std::mem::size_of::<CapResult>() <= 80);

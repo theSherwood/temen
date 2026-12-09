@@ -1562,3 +1562,67 @@ block 0 () {
         );
     }
 }
+
+/// Regression for `#1868`: `Instance::start` and `Instance::start_diff` must seed `RunConfig::args`
+/// and `RunConfig::env` into the powerbox args region before running `_start` (matching `run()`).
+#[test]
+fn instance_start_and_start_diff_forward_args_and_env() {
+    let args_base = temen_ir::module_args_base();
+    // `_start` reads `(argc, envc)` from `[args_base, args_base+4)` and stashes `argc*100 + envc`
+    // at offset 32768 so an exported `read_seen` function can return it after session startup.
+    let src = format!(
+        r#"
+memory 16
+export 0 func "_start" 0
+export 1 func "read_seen" 1
+func () -> (i32) {{
+block 0 () {{
+  vbase = i64.const {args_base}
+  vfour = i64.const 4
+  venvc_ptr = i64.add vbase vfour
+  vargc = i32.load vbase
+  venvc = i32.load venvc_ptr
+  vhund = i32.const 100
+  vhi = i32.mul vargc vhund
+  vpacked = i32.add vhi venvc
+  vdst = i64.const 32768
+  i32.store vdst vpacked
+  vz = i32.const 0
+  return vz
+}}
+}}
+func (i64) -> (i32) {{
+block 0 (_sp: i64) {{
+  vdst = i64.const 32768
+  v = i32.load vdst
+  return v
+}}
+}}
+"#
+    );
+    let m = parse_module(&src).expect("parse args-forwarding reactor");
+    let inst = instantiate(m).expect("instantiate");
+    let cfg = RunConfig {
+        args: vec![b"prog".to_vec(), b"--flag".to_vec(), b"val".to_vec()],
+        env: vec![b"A=1".to_vec(), b"B=2".to_vec()],
+        ..RunConfig::default()
+    };
+    let expected = vec![Value::I32(3 * 100 + 2)];
+
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let mut sess = inst
+            .start(backend, &cfg)
+            .unwrap_or_else(|e| panic!("start on {backend:?}: {e}"));
+        let got = sess.call_export("read_seen", &[]).expect("call_export");
+        assert_eq!(
+            got, expected,
+            "Instance::start({backend:?}) must seed args/env"
+        );
+    }
+
+    let mut diff = inst.start_diff(&cfg).expect("start_diff");
+    let got = diff
+        .call_export("read_seen", &[])
+        .expect("diff call_export");
+    assert_eq!(got, expected, "Instance::start_diff must seed args/env");
+}

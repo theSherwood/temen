@@ -823,9 +823,24 @@ pub unsafe extern "C" fn temen_run_free(r: *mut TemenRun) {
 // persistent window state.
 // ----------------------------------------------------------------------------
 
+struct SessionInner {
+    session: temen_run::Session,
+    /// Owning buffer backing the slice returned by [`temen_session_stdout`] (`#2920`),
+    /// kept alive until the next `temen_session_stdout`, `temen_session_call_export`, or
+    /// `temen_session_free`.
+    stdout_buf: Vec<u8>,
+}
+
 /// A live, stateful reactor session (opaque) — the C view of [`temen_run::Session`]. Built by
 /// `temen_instance_start`, freed by `temen_session_free`.
-pub struct TemenSession(temen_run::Session);
+///
+/// Uses interior mutability (`Mutex`) rather than creating `&mut Session` across C callbacks so a
+/// re-entrant host-proc or memory-hook callback calling `temen_session_call_export` /
+/// `temen_session_stdout` / `temen_session_free` fails closed without aliasing UB or UAF (`#2922`).
+pub struct TemenSession {
+    inner: std::sync::Mutex<SessionInner>,
+    free_deferred: std::sync::atomic::AtomicBool,
+}
 
 /// Start a reactor session on `backend` under `config` (null ⇒ defaults): grant the powerbox once,
 /// run the bootstrap, and keep the window + host live for repeated `temen_session_call_export` calls.
@@ -844,7 +859,13 @@ pub unsafe extern "C" fn temen_instance_start(
         let backend = backend_of(backend)?;
         let cfg = run_config(config);
         let session = inst.0.start(backend, &cfg)?;
-        Ok(Box::into_raw(Box::new(TemenSession(session))))
+        Ok(Box::into_raw(Box::new(TemenSession {
+            inner: std::sync::Mutex::new(SessionInner {
+                session,
+                stdout_buf: Vec::new(),
+            }),
+            free_deferred: std::sync::atomic::AtomicBool::new(false),
+        })))
     })
 }
 
@@ -853,6 +874,9 @@ pub unsafe extern "C" fn temen_instance_start(
 /// capability handles persist from prior calls. Returns `TEMEN_OK`, or an error status (message in
 /// `temen_last_error`). Arguments are passed as raw `i64` slots (interpreted as `i64` values — the
 /// common case; floats can be passed by bit pattern).
+///
+/// Re-entering `temen_session_call_export` on the same session from a host-proc or memory-hook
+/// callback fails closed with `TEMEN_ERR_FAILED` instead of aliasing `&mut Session` (`#2922`).
 ///
 /// # Safety
 /// `s` is a live session; `name` a valid C string; `args`/`results` describe readable/writable
@@ -867,10 +891,14 @@ pub unsafe extern "C" fn temen_session_call_export(
     results_cap: usize,
     n_results: *mut usize,
 ) -> i32 {
-    guard_status(|| {
-        let s = s
-            .as_mut()
+    let mut should_free = false;
+    let status = guard_status(|| {
+        let sess = s
+            .as_ref()
             .ok_or("temen_session_call_export: null session")?;
+        let mut guard = sess.inner.try_lock().map_err(|_| {
+            "temen_session_call_export: re-entrant or concurrent call on the same session"
+        })?;
         if name.is_null() {
             return Err("null export name".into());
         }
@@ -883,7 +911,12 @@ pub unsafe extern "C" fn temen_session_call_export(
             std::slice::from_raw_parts(args, n_args)
         };
         let vals: Vec<Value> = arg_slots.iter().map(|&x| Value::I64(x)).collect();
-        let out = s.0.call_export(name, &vals)?;
+        let res = guard.session.call_export(name, &vals);
+        drop(guard);
+        should_free = sess
+            .free_deferred
+            .load(std::sync::atomic::Ordering::Acquire);
+        let out = res?;
         if !n_results.is_null() {
             *n_results = out.len();
         }
@@ -894,10 +927,17 @@ pub unsafe extern "C" fn temen_session_call_export(
             }
         }
         Ok(())
-    })
+    });
+    if should_free && !s.is_null() {
+        drop(Box::from_raw(s));
+    }
+    status
 }
 
-/// The session's captured stdout so far (valid until the next call / `temen_session_free`); writes `*len`.
+/// The session's captured stdout so far (valid until the next `temen_session_stdout`,
+/// `temen_session_call_export`, or `temen_session_free`); writes `*len`. Returns `NULL` (and
+/// `*len = 0`) for a null handle or if called re-entrantly while `temen_session_call_export` is
+/// active on the same session (`#2920`, `#2922`).
 ///
 /// # Safety
 /// `s` is a live session (or null); `len` a valid `size_t*` (or null).
@@ -907,13 +947,23 @@ pub unsafe extern "C" fn temen_session_stdout(
     len: *mut usize,
 ) -> *const u8 {
     match s.as_ref() {
-        Some(sess) => {
-            let out = sess.0.stdout();
-            if !len.is_null() {
-                *len = out.len();
+        Some(sess) => match sess.inner.try_lock() {
+            Ok(mut guard) => {
+                guard.stdout_buf = guard.session.stdout();
+                let n = guard.stdout_buf.len();
+                let ptr = guard.stdout_buf.as_ptr();
+                if !len.is_null() {
+                    *len = n;
+                }
+                ptr
             }
-            out.as_ptr()
-        }
+            Err(_) => {
+                if !len.is_null() {
+                    *len = 0;
+                }
+                ptr::null()
+            }
+        },
         None => {
             if !len.is_null() {
                 *len = 0;
@@ -923,13 +973,29 @@ pub unsafe extern "C" fn temen_session_stdout(
     }
 }
 
-/// Free a session handle.
+/// Free a session handle. If called re-entrantly from a callback while
+/// `temen_session_call_export` is active on `s`, destruction is deferred until that call returns
+/// (`#2922`).
 ///
 /// # Safety
 /// `s` is a live session handle from this library, or null.
 #[no_mangle]
 pub unsafe extern "C" fn temen_session_free(s: *mut TemenSession) {
-    if !s.is_null() {
+    if s.is_null() {
+        return;
+    }
+    let free_now = {
+        let sess = &*s;
+        match sess.inner.try_lock() {
+            Ok(_guard) => true,
+            Err(_) => {
+                sess.free_deferred
+                    .store(true, std::sync::atomic::Ordering::Release);
+                false
+            }
+        }
+    };
+    if free_now {
         drop(Box::from_raw(s));
     }
 }

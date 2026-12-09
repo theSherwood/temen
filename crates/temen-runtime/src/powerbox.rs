@@ -3017,8 +3017,8 @@ fn call_host_cap_durable(
     finish_host_cap_result(world, res)
 }
 
-/// Convert host-side capability results that mint a powerbox entry (`MintSharedRegion`) into the
-/// minted handle value before returning to the engine driver.
+/// Convert host-side capability results that mint or retire a powerbox entry
+/// (`MintSharedRegion`, `CloseHandleAndReturn`) into the return value before reaching the driver.
 #[inline]
 fn finish_host_cap_result(world: &Arc<DomainWorld>, res: CapResult) -> CapResult {
     match res {
@@ -3026,8 +3026,26 @@ fn finish_host_cap_result(world: &Arc<DomainWorld>, res: CapResult) -> CapResult
             mem,
             outside_writers,
         } => mint_shared_region_cap(world, *mem, outside_writers),
+        CapResult::CloseHandleAndReturn { handle, result } => {
+            close_handle_and_return(world, handle, result)
+        }
         other => other,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn close_handle_and_return(world: &Arc<DomainWorld>, handle: i32, result: i64) -> CapResult {
+    let retired = {
+        let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+        if let Named::Live(slot) = pb.caps.name(handle) {
+            pb.caps.retire(slot)
+        } else {
+            None
+        }
+    };
+    drop(retired);
+    CapResult::Kernel(CapOutcome::Ready(vec![result]))
 }
 
 #[cold]

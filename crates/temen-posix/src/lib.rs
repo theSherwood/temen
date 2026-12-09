@@ -26,7 +26,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use temen_ir::{cap_id, ResolvedCap};
 use temen_kernel::{CapPool, HostBuffer, HostCharge, Trap, TABLE_ENTRY};
@@ -1258,10 +1258,11 @@ struct World {
     /// prefixes of file keys, which can't represent a dir with no files under it; this set carries those.
     /// A path is a directory if it is the root, appears here, or is a proper prefix of some file key.
     explicit_dirs: HashSet<String>,
-    /// Loopback memnet listeners: bound port → the pending-connection queue its `accept` pops and a
-    /// loopback `connect` pushes into. (The queue is shared with the listener's `FdEntry`; this index
-    /// exists so `connect` can find it by port and `bind` can detect `-EADDRINUSE`.)
-    net_listeners: HashMap<u16, Arc<Mutex<VecDeque<MemSock>>>>,
+    /// Loopback memnet listeners: bound port → weak reference to the pending-connection queue held
+    /// by open [`FdEntry::NetListener`] descriptors (`#2885`). Keeping `Weak` here means port
+    /// ownership automatically tracks open fds across `dup`/`dup2`/`fcntl`/`fork`/`exec`/exit
+    /// without locks in `Drop`.
+    net_listeners: HashMap<u16, Weak<Mutex<VecDeque<MemSock>>>>,
     /// The next ephemeral port a `bind :0` (or a connect's synthesized source) is assigned from.
     net_next_port: u16,
     /// The embedder's network delegate ([`Posix::set_net`]) — authority beyond loopback. `None` ⇒
@@ -1314,27 +1315,6 @@ struct World {
     /// skips occupied pids (fork twins occupy their `TaskId`s in the same table — one space, no
     /// collisions).
     next_pid: i32,
-    /// #1644 — the **most recent fork twin this personality minted**, `(pid, its Proc)`.
-    ///
-    /// `Host::fork_powerbox` runs a fork factory once per `host_procs` entry, so a personality
-    /// spread over several entries is asked for the same twin once per entry (see
-    /// [`fork_factory`]). Every ask must land on ONE process, or the twin gets an fd table per
-    /// entry and a park door on only one of them (#1635). This is that memo — personality-wide, so
-    /// it works across every factory built from this `World`, since those are all one personality.
-    ///
-    /// Deliberately **not** a `procs` lookup by pid: that table is shared, pids are minted in
-    /// another crate, and `crates/temen-interp/src/lib.rs` documents a latent overlap with the
-    /// 1000+ spawn-clone band — so a lookup would answer a colliding pid with an *unrelated live
-    /// process's* state, turning a bookkeeping bug into a cross-process leak. One slot, matched by
-    /// exact pid, can only ever re-offer the twin this personality just made.
-    ///
-    /// This and #1648 cover different halves, and together they are exhaustive. **One** personality
-    /// over several entries lands here: every ask after the first re-offers the same `Proc` and
-    /// declines the per-process extras, so exactly one door is claimed and the fork proceeds.
-    /// **Two** personalities each mint their own, so two doors reach `Host::fork_powerbox` and it
-    /// refuses the fork closed — a domain cannot have two signal sources. #1645 (one entry per
-    /// personality) is what keeps the first case rare; this is what keeps it correct.
-    last_fork_mint: Option<(i32, Arc<Mutex<Proc>>)>,
     /// #798 — the proto-terminal's **foreground process group** (`tcsetpgrp`/`tcgetpgrp`; the
     /// captured stdio stands in for the pty until #797). Init `1` — the root's group — so every
     /// pre-job-control guest is foreground and nothing rings. A background process's terminal
@@ -1482,12 +1462,47 @@ impl World {
     fn file_len(&self, path: &str) -> usize {
         self.files.get(path).map_or(0, |f| f.bytes.len())
     }
+
+    /// Look up the live loopback listener queue on `port`, pruning any stale `Weak` entry whose
+    /// last `MemListener` fd has already been dropped (`#2885`).
+    fn live_net_listener(&mut self, port: u16) -> Option<Arc<Mutex<VecDeque<MemSock>>>> {
+        let live = self.net_listeners.get(&port).and_then(Weak::upgrade);
+        if live.is_none() {
+            self.net_listeners.remove(&port);
+        }
+        live
+    }
 }
 
 /// The process group a negative pid names: `-pid` in `kill(-pgid)` and `waitpid(-pgid)` (#2353).
 /// A group is named by a pid, an `i32`, so a pid whose negation is past that names none.
 fn named_group(pid: i64) -> Option<i32> {
     i32::try_from(pid.checked_neg()?).ok()
+}
+
+/// Shared POSIX `waitpid` child-selection predicate (`#2880`, Invariant 15): enforces parent-child
+/// ownership (`tppid == self_pid`) across every `pid_filter` mode (`-1`, `0`, `-pgid`, and
+/// specific `pid > 0`), used by both `Ctx::waitpid` and `runtime.rs` park checks.
+pub(crate) fn waitpid_matches_child(
+    self_pid: i32,
+    self_pgid: i32,
+    pid_filter: i64,
+    tpid: i32,
+    tppid: i32,
+    tpgid: i32,
+) -> bool {
+    if tpid == self_pid || tppid != self_pid {
+        return false;
+    }
+    if pid_filter == -1 {
+        true
+    } else if pid_filter == 0 {
+        tpgid == self_pgid
+    } else if pid_filter < -1 {
+        named_group(pid_filter) == Some(tpgid)
+    } else {
+        i64::from(tpid) == pid_filter
+    }
 }
 
 /// #863 slice 2 — a [`World::procs`] process-table entry.
@@ -1644,12 +1659,6 @@ struct Proc {
     /// bytecode driver, a bare unit test) degrades to bookkeeping-only stops: the table records
     /// the stop, `WUNTRACED` reports it, but the process keeps running (the L0 posture).
     stop: Option<Arc<dyn Fn(bool) + Send + Sync>>,
-    /// #1259 — the **inline** half of `stop`: the reorder-critical scheduler-flag write
-    /// (`stop_depth ± 1`), fired synchronously in program order under this `Proc`'s lock the instant a
-    /// stop/continue is decided, so a program-order stop→continue cannot latch as continue→stop (the
-    /// #1213 reorder). `None` on engines that keep no mirror (the cooperative driver reads `stopped_sig`
-    /// directly) or degrade to bookkeeping-only. See [`SignalSource::set_stop_apply`].
-    stop_apply: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     /// #798 slice 2 — the signal this process is currently **stopped** by (`None` = running).
     /// Set by the delivery gate on a default-action stop signal; cleared by `SIGCONT`.
     stopped_sig: Option<i32>,
@@ -2672,7 +2681,6 @@ fn new_world(stdin: Vec<u8>) -> World {
         exec_stdin_fifo: None,
         procs: HashMap::new(),
         next_pid: 1000,
-        last_fork_mint: None,
         fg_pgid: 1,
         tables: HostCharge::default(),
     }
@@ -2713,7 +2721,6 @@ fn new_proc(heap_base: u64, heap_end: u64) -> Proc {
         chld_wake: None,
         pipe_wake: None,
         stop: None,
-        stop_apply: None,
         stopped_sig: None,
         stop_fresh: false,
         cont_fresh: false,
@@ -2878,9 +2885,6 @@ impl Proc {
                 if was_stopped {
                     self.cont_fresh = true;
                     self.stop_fresh = false; // an unreported stop superseded by the continue
-                                             // #1259 — publish the continue to the scheduler mirror SYNCHRONOUSLY (in program
-                                             // order with the matching stop's inline apply), before the deferred wake below.
-                    self.fire_stop_apply(false);
                 }
                 if disposition(self, SIGCONT) > SIG_IGN {
                     self.sig_pending |= 1 << SIGCONT;
@@ -2937,6 +2941,12 @@ impl Proc {
                         return None;
                     }
                     self.term_sig = Some(sig);
+                    // #2889 — death supersedes any prior stop/continue state (including `SIGKILL`
+                    // delivered to a stopped process) so `waitpid(WUNTRACED|WCONTINUED)` never
+                    // reports stale job-control transitions for a dying process.
+                    self.stopped_sig = None;
+                    self.stop_fresh = false;
+                    self.cont_fresh = false;
                     // #1259 — publish the terminate to the scheduler mirror SYNCHRONOUSLY (term_flag),
                     // so it is set before the deferred `kill` wake runs; the wake only pokes vCPUs to
                     // observe the already-set flag.
@@ -2987,6 +2997,9 @@ impl Proc {
             if self.sig_handler.get(&s).copied().unwrap_or(SIG_DFL) == SIG_DFL {
                 self.sig_pending &= !(1u64 << s);
                 self.term_sig = Some(s);
+                self.stopped_sig = None;
+                self.stop_fresh = false;
+                self.cont_fresh = false;
                 self.fire_kill_apply(); // #1259 — publish term_flag synchronously before the deferred wake
                 return self.kill_fire();
             }
@@ -2995,28 +3008,16 @@ impl Proc {
     }
 
     /// The stop half of the gate: record the stopping signal (report-once for `WUNTRACED`) and
-    /// return the domain-stop fire. Already-stopped ⇒ nothing new to do or report.
+    /// return the domain-stop fire. Already-stopped or fatally signaled ⇒ nothing new to do or
+    /// report (`#2889`).
     fn enter_stop(&mut self, sig: i32) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        if self.stopped_sig.is_some() {
+        if self.stopped_sig.is_some() || self.term_sig.is_some() {
             return None;
         }
         self.stopped_sig = Some(sig);
         self.stop_fresh = true;
         self.cont_fresh = false;
-        // #1259 — publish the stop to the engine's scheduler mirror SYNCHRONOUSLY, in program order,
-        // before returning the deferred wake. The apply is a lock-free atomic store, so it is safe
-        // under this `Proc` lock even while the engine holds the domain's `Host` lock; the reorder that
-        // wedged #1213 came from deferring this store onto a per-call thread.
-        self.fire_stop_apply(true);
         self.stop_fire(true)
-    }
-
-    /// #1259 — fire the inline stop/continue mirror-apply (`stop_depth ± 1`) synchronously, if the
-    /// engine installed one. No-op on engines that keep no mirror (the cooperative driver).
-    fn fire_stop_apply(&self, stopped: bool) {
-        if let Some(a) = self.stop_apply.clone() {
-            a(stopped);
-        }
     }
 
     /// #1259 — fire the inline terminate mirror-apply (`term_flag ← true`) synchronously, if installed.
@@ -3128,7 +3129,6 @@ impl Proc {
             chld_wake: None,
             pipe_wake: None,
             stop: None, // the twin's own domain gets its closure at mint (like the wake)
-            stop_apply: None, // ditto — the twin's own inline mirror-apply lands at mint (#1259)
             stopped_sig: None,
             stop_fresh: false,
             cont_fresh: false,
@@ -3491,28 +3491,28 @@ impl Ctx<'_> {
         if fd >= 0 {
             if let Some(slot) = self.p.fds.get_mut(fd as usize) {
                 if let Some(entry) = slot.take() {
-                    // Closing a memnet listener releases its port — but only if the registry still
-                    // points at *this* listener's queue (a stale dup must not evict a later binder).
-                    if let FdEntry::NetListener(l) = &entry {
-                        if self
-                            .w
-                            .net_listeners
-                            .get(&l.addr.port)
-                            .is_some_and(|q| Arc::ptr_eq(q, &l.pending))
-                        {
-                            self.w.net_listeners.remove(&l.addr.port);
-                        }
-                    }
+                    // #2885 — `net_listeners` holds a `Weak` to the listener queue, so dropping
+                    // `entry` releases the port iff no dup or inherited fd still holds it; prune
+                    // the dead entry eagerly here once `entry` is dropped.
+                    let listener_port = match &entry {
+                        FdEntry::NetListener(l) => Some(l.addr.port),
+                        _ => None,
+                    };
                     // #972 — the LAST close of an adopted core pipe end (no other dup holds the
                     // token) tags "release the handle": the shim's `__vm_close` then decrements
                     // the powerbox end-count, firing the EOF/EPIPE wakes. A non-last close is a
                     // plain 0 — the description stays open through its dups (POSIX).
-                    if let FdEntry::CorePipe(t) = &entry {
-                        if Arc::strong_count(t) == 1 {
-                            return PX_TAG_BASE - t.get() as i64;
+                    let pipe_tag = match &entry {
+                        FdEntry::CorePipe(t) if Arc::strong_count(t) == 1 => {
+                            Some(PX_TAG_BASE - t.get() as i64)
                         }
+                        _ => None,
+                    };
+                    drop(entry);
+                    if let Some(port) = listener_port {
+                        let _ = self.w.live_net_listener(port);
                     }
-                    return 0;
+                    return pipe_tag.unwrap_or(0);
                 }
             }
         }
@@ -3700,24 +3700,42 @@ impl Ctx<'_> {
     /// `newfd` referred to. `dup2(fd, fd)` is a no-op returning `fd` (POSIX). `oldfd` must be open;
     /// `newfd` must be non-negative. This is the redirect primitive (`dup2(pipe_w, 1)` before a spawn).
     fn dup2(&mut self, args: &[i64]) -> i64 {
+        self.dup2_with_displaced(args).0
+    }
+
+    /// Like [`Ctx::dup2`], also returning the powerbox pipe handle to retire when `newfd` held
+    /// this process's last reference to a [`FdEntry::CorePipe`] (`#2885`).
+    pub(crate) fn dup2_with_displaced(&mut self, args: &[i64]) -> (i64, Option<i32>) {
         let oldfd = *args.first().unwrap_or(&-1);
         let newfd = *args.get(1).unwrap_or(&-1);
         let Some(entry) = self.fd(oldfd) else {
-            return EBADF;
+            return (EBADF, None);
         };
         if !(0..FD_MAX as i64).contains(&newfd) {
-            return EBADF;
+            return (EBADF, None);
         }
         if oldfd == newfd {
-            return newfd;
+            return (newfd, None);
         }
         let dup = entry.dup_clone();
         let n = newfd as usize;
         if !self.fd_slots(n) {
-            return EMFILE;
+            return (EMFILE, None);
         }
-        self.p.fds[n] = Some(dup);
-        newfd
+        let displaced = self.p.fds[n].replace(dup);
+        let closed_pipe = match &displaced {
+            Some(FdEntry::CorePipe(t)) if Arc::strong_count(t) == 1 => Some(t.get()),
+            _ => None,
+        };
+        let listener_port = match &displaced {
+            Some(FdEntry::NetListener(l)) => Some(l.addr.port),
+            _ => None,
+        };
+        drop(displaced);
+        if let Some(port) = listener_port {
+            let _ = self.w.live_net_listener(port);
+        }
+        (newfd, closed_pipe)
     }
 
     /// `dup(oldfd) -> fd | -errno`: clone `oldfd` onto the lowest free fd. `oldfd` must be open.
@@ -3753,73 +3771,53 @@ impl Ctx<'_> {
         }
     }
 
-    /// `waitpid(pid, status_ptr, options) -> pid | 0 | -errno`: reap `pid` (or any pending child
-    /// when `pid == -1`), writing its wait-encoded status to `status_ptr` when non-null. With
-    /// `WNOHANG`, a matching own child that has not exited yet is `0`, as POSIX specifies: pollers
-    /// (`osproc.running`, nifmake's job loop) read `-ECHILD` as "no such child" and give up on it.
-    /// `-ECHILD` when there is no such child.
+    /// `waitpid(pid, status_ptr, options) -> pid | 0 | -errno`: reap `pid` (any own child when
+    /// `pid == -1`, any own child in the caller's process group when `pid == 0`, any own child in
+    /// process group `-pid` when `pid < -1`, or the specific own child when `pid > 0`), writing
+    /// its wait-encoded status to `status_ptr` when non-null. With `WNOHANG`, a matching own child
+    /// that has not exited yet is `0`, as POSIX specifies: pollers (`osproc.running`, nifmake's
+    /// job loop) read `-ECHILD` as "no such child" and give up on it. `-ECHILD` when there is no
+    /// such child.
     fn waitpid(&mut self, args: &[i64], mem: Option<&mut dyn PosixMem>) -> Result<i64, Trap> {
         let mem = mem.ok_or(Trap::MemoryFault)?;
         let pid = *args.first().ok_or(Trap::MemoryFault)?;
         let status_ptr = *args.get(1).unwrap_or(&0) as u64;
-        // #863 — reap from the process table: [`ProcEntry::Zombie`] entries are reapable here —
-        // **exited fork twins and spawned processes**, whose exit hook flipped them Live → Zombie, and
-        // a spawn of a host command, which is born one. A still-running twin is `0` under `WNOHANG` and otherwise
-        // benches the caller (below) — or parks it in the core's servicer reap, the wait offer, which
-        // serves the same twin independently; use one channel per child.
-        let is_zombie = |e: Option<&ProcEntry>| matches!(e, Some(ProcEntry::Zombie { .. }));
-        // #1080 pipeline rung — reap ownership: `waitpid` reaps only the caller's OWN children (POSIX).
-        // The zombie carries the `ppid` it exited with; a wildcard/`-pgid` reap that ignored it would let
-        // a bash pipeline stage steal the reap the shell is blocked waiting for (the `echo | cat` wedge).
+        // #863 / #1080 / #2880 — reap from the process table using ONE parent-child filter across
+        // all `pid` modes (`-1`, `0`, `-pgid`, and specific `pid > 0`): `waitpid` may only reap,
+        // inspect, or block on the caller's OWN children (`ppid == self_pid`).
         let self_pid = self.p.pid;
-        let group = named_group(pid);
-        let reaped = if pid == -1 {
-            self.w
-                .procs
-                .iter()
-                .filter_map(|(p, e)| {
-                    matches!(e, ProcEntry::Zombie { ppid, .. } if *ppid == self_pid).then_some(*p)
-                })
-                .min()
-        } else if pid < -1 {
-            // #799 — `waitpid(-pgid)`: group-reap the lowest OWN zombie whose pgid (retained on the
-            // zombie entry) matches. Non-blocking like `-1` — the park door benches only
-            // specific-pid waits this rung.
-            self.w
-                .procs
-                .iter()
-                .filter_map(|(p, e)| {
-                    matches!(e, ProcEntry::Zombie { pgid, ppid, .. } if group == Some(*pgid) && *ppid == self_pid)
-                        .then_some(*p)
-                })
-                .min()
-        } else if is_zombie(self.w.proc_at(pid)) {
-            Some(pid as i32)
-        } else {
-            None
-        };
+        let self_pgid = self.p.pgid;
+        let reaped = self
+            .w
+            .procs
+            .iter()
+            .filter_map(|(&tpid, e)| match e {
+                ProcEntry::Zombie { pgid, ppid, .. }
+                    if waitpid_matches_child(self_pid, self_pgid, pid, tpid, *ppid, *pgid) =>
+                {
+                    Some(tpid)
+                }
+                _ => None,
+            })
+            .min();
         // #798 slice 2 — `WUNTRACED`/`WCONTINUED`: with no zombie to reap, a freshly-stopped
-        // (or freshly-continued) live process matching the pid filter is reportable — once. The
+        // (or freshly-continued) live own child matching the pid filter is reportable — once. The
         // entry stays in the table (the process is alive); only the fresh mark clears. Status
         // encodes the Linux wait word: stopped = `sig<<8 | 0x7f`, continued = `0xffff`.
         let opts = *args.get(2).unwrap_or(&0);
         if reaped.is_none() && (opts & (WUNTRACED | WCONTINUED)) != 0 {
-            let self_pid = self.p.pid;
             let mut hit: Option<(i32, i32)> = None;
             for (&tpid, e) in self.w.procs.iter() {
                 if tpid == self_pid {
-                    continue; // never report ourselves
+                    continue; // never lock ourselves
                 }
                 let ProcEntry::Live(t) = e else { continue };
-                // Respect the pid filter: a named pid, `-pgid` (#799 — the live proc's own
-                // pgid), or `-1` (any).
-                if pid > 0 && pid != tpid as i64 {
-                    continue;
-                }
-                if pid < -1 && group != Some(t.lock().unwrap_or_else(|e| e.into_inner()).pgid) {
-                    continue;
-                }
                 let mut tp = t.lock().unwrap_or_else(|e| e.into_inner());
+                if tp.term_sig.is_some()
+                    || !waitpid_matches_child(self_pid, self_pgid, pid, tpid, tp.ppid, tp.pgid)
+                {
+                    continue;
+                }
                 if (opts & WUNTRACED) != 0 && tp.stop_fresh {
                     tp.stop_fresh = false;
                     let sig = tp.stopped_sig.unwrap_or(SIGSTOP);
@@ -3850,53 +3848,30 @@ impl Ctx<'_> {
                         return false;
                     }
                     let tp = t.lock().unwrap_or_else(|e| e.into_inner());
-                    tp.ppid == self_pid
-                        && (pid == -1
-                            || (pid > 0 && tpid as i64 == pid)
-                            || (pid < -1 && group == Some(tp.pgid)))
+                    waitpid_matches_child(self_pid, self_pgid, pid, tpid, tp.ppid, tp.pgid)
                 });
                 if running {
                     return Ok(0);
                 }
             }
-            // #799 — blocking `waitpid`: nothing to reap and the caller did not opt out
-            // (`WNOHANG`) or ask for stop/continue reports (those keep polling this rung).
-            // If the target is a specific, Live, core-task twin — exactly the processes the
-            // core's twin-completion wake covers — request the bench: the core rewinds this
-            // very op and re-runs it against the retired entry when the child exits. The
-            // `-ECHILD` below then doubles as the placeholder (parking routes discard it)
-            // AND the degraded poll answer (non-parking routes/tiers keep the historical
-            // spin — same results, decline-never-diverge).
-            // #802 interactive — `WUNTRACED`/`WCONTINUED` no longer disqualify the bench:
-            // interactive bash's foreground wait is `waitpid(-1, …, WUNTRACED)` (blocking, to
-            // catch ^Z stops). A fresh stop/continue already reported above without reaching
-            // here; the bench wakes on the child's EXIT (the twin-completion drain) or its
-            // STOP (the `Blocked::Stopped` insert drain), and the re-executed op reports.
+            // #799 / #802 / #2880 — blocking `waitpid`: bench only on matching own `core_task`
+            // children (specific `pid > 0` benches on `TaskExit(pid)`, wildcard / `0` / `-pgid`
+            // benches on `TaskExitAny`).
             if (opts & WNOHANG) == 0 {
                 if let Some(req) = self.p.park_req.clone() {
-                    // A process is never its own child, and its `Proc` is the one this op holds.
                     let target: Option<PosixPark> = if pid > 0 {
-                        match self.w.proc_at(pid).filter(|_| pid != self.p.pid as i64) {
-                            Some(ProcEntry::Live(t)) => t
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .core_task
-                                .then_some(PosixPark::TaskExit(pid as u64)),
+                        match self.w.proc_at(pid).filter(|_| pid != self_pid as i64) {
+                            Some(ProcEntry::Live(t)) => {
+                                let tp = t.lock().unwrap_or_else(|e| e.into_inner());
+                                (tp.core_task
+                                    && waitpid_matches_child(
+                                        self_pid, self_pgid, pid, pid as i32, tp.ppid, tp.pgid,
+                                    ))
+                                .then_some(PosixPark::TaskExit(pid as u64))
+                            }
                             _ => None,
                         }
-                    } else if pid == -1 {
-                        // #802 slice 4 / rung 3 — the **any-child** blocking wait
-                        // (`waitpid(-1, …)`, bash's `waitchld`: subshell, command-substitution,
-                        // foreground-pipeline, and — with job control — the `WUNTRACED`
-                        // foreground wait all ride this): with ≥1 live core-twin child, bench
-                        // on the WILDCARD key (`ParkEvent::TaskExitAny`) — every child
-                        // transition (exit, stop, continue) wakes it, so a never-exiting
-                        // background child cannot absorb the bench while a foreground
-                        // sibling's exit goes unnoticed (the failure the old lowest-live-child
-                        // approximation had: `cat &` then a foreground command hung the shell
-                        // on the stopped cat). Before slice 4, `-ECHILD` came back immediately
-                        // and bash raced past its unfinished subshell.
-                        let self_pid = self.p.pid;
+                    } else {
                         self.w
                             .procs
                             .iter()
@@ -3906,11 +3881,12 @@ impl Ctx<'_> {
                                     return false;
                                 }
                                 let tp = t.lock().unwrap_or_else(|e| e.into_inner());
-                                tp.core_task && tp.ppid == self_pid
+                                tp.core_task
+                                    && waitpid_matches_child(
+                                        self_pid, self_pgid, pid, tpid, tp.ppid, tp.pgid,
+                                    )
                             })
                             .then_some(PosixPark::TaskExitAny)
-                    } else {
-                        None
                     };
                     if let Some(ev) = target {
                         req(ev);
@@ -4591,7 +4567,7 @@ impl Ctx<'_> {
         (49152..=u16::MAX).find_map(|_| {
             let p = self.w.net_next_port;
             self.w.net_next_port = if p == u16::MAX { 49152 } else { p + 1 };
-            (!self.w.net_listeners.contains_key(&p)).then_some(p)
+            self.w.live_net_listener(p).is_none().then_some(p)
         })
     }
 
@@ -4629,7 +4605,7 @@ impl Ctx<'_> {
             return Ok(EINVAL);
         };
         if dst.is_loopback() {
-            let Some(q) = self.w.net_listeners.get(&dst.port).map(Arc::clone) else {
+            let Some(q) = self.w.live_net_listener(dst.port) else {
                 return Ok(ECONNREFUSED);
             };
             // #2306 — a listener's backlog is bounded, as Linux's is.
@@ -4693,7 +4669,7 @@ impl Ctx<'_> {
                 Some(port) => port,
                 None => return Ok(EADDRINUSE),
             }
-        } else if self.w.net_listeners.contains_key(&req.port) {
+        } else if self.w.live_net_listener(req.port).is_some() {
             return Ok(EADDRINUSE);
         } else {
             req.port
@@ -4708,7 +4684,7 @@ impl Ctx<'_> {
             pending: Arc::clone(&pending),
         }));
         if fd >= 0 {
-            self.w.net_listeners.insert(port, pending);
+            self.w.net_listeners.insert(port, Arc::downgrade(&pending));
         }
         Ok(fd)
     }
@@ -7683,5 +7659,371 @@ mod budget_tests {
         drop(handler);
         drop(posix);
         assert_eq!(tree.used_mem(BudgetId::ROOT), 0);
+    }
+
+    /// Regression for `#2880`: `waitpid` must enforce parent-child ownership (`ppid == self_pid`)
+    /// for specific-pid reaps, `WUNTRACED`/`WCONTINUED` reports, and blocking checks, and must
+    /// support POSIX `pid == 0` (own children in the caller's process group).
+    #[test]
+    fn waitpid_enforces_parent_child_ownership_and_zero_pgid() {
+        let posix = Posix::new_runtime(HEAP_BASE, HEAP_END, Vec::new());
+        let mut mem = SliceGuestMem::new(4096);
+
+        let child_a = {
+            let p = posix.root.lock().unwrap();
+            let mut a = p.fork().unwrap();
+            a.pid = 10;
+            a.ppid = 1;
+            a.pgid = 1;
+            Arc::new(Mutex::new(a))
+        };
+        let child_b = {
+            let p = posix.root.lock().unwrap();
+            let mut b = p.fork().unwrap();
+            b.pid = 20;
+            b.ppid = 1;
+            b.pgid = 20;
+            Arc::new(Mutex::new(b))
+        };
+        let grandchild = {
+            let a = child_a.lock().unwrap();
+            let mut g = a.fork().unwrap();
+            g.pid = 30;
+            g.ppid = 10;
+            g.pgid = 1;
+            Arc::new(Mutex::new(g))
+        };
+        {
+            let mut w = posix.world.lock().unwrap();
+            w.procs.insert(10, ProcEntry::Live(Arc::clone(&child_a)));
+            w.procs.insert(20, ProcEntry::Live(Arc::clone(&child_b)));
+            // Grandchild (pid 30, ppid 10) already exited as a zombie.
+            w.procs.insert(
+                30,
+                ProcEntry::Zombie {
+                    status: 7 << 8,
+                    pgid: 1,
+                    ppid: 10,
+                },
+            );
+            // Stop child_b (pid 20, ppid 1).
+            child_b.lock().unwrap().deliver_signal(SIGSTOP);
+        }
+
+        // 1. Root (pid 1) must NOT reap grandchild (pid 30, ppid 10) by specific pid.
+        {
+            ctx!(posix, w_g, p_g, st);
+            assert_eq!(
+                st.waitpid(&[30, 0, WNOHANG], Some(&mut mem)).unwrap(),
+                ECHILD
+            );
+        }
+        // 2. Non-parent (child_a, pid 10) must NOT steal child_b's (ppid 1) WUNTRACED stop event.
+        {
+            let mut w = posix.world.lock().unwrap();
+            let mut a = child_a.lock().unwrap();
+            let mut st = Ctx {
+                w: &mut w,
+                p: &mut a,
+                wake_after: Vec::new(),
+            };
+            assert_eq!(
+                st.waitpid(&[20, 0, WUNTRACED | WNOHANG], Some(&mut mem))
+                    .unwrap(),
+                ECHILD
+            );
+            assert_eq!(
+                st.waitpid(&[-1, 0, WUNTRACED | WNOHANG], Some(&mut mem))
+                    .unwrap(),
+                30,
+                "child_a reaps its own grandchild 30"
+            );
+        }
+        // 3. Root reaps child_b's WUNTRACED stop event cleanly.
+        {
+            ctx!(posix, w_g, p_g, st);
+            assert_eq!(
+                st.waitpid(&[20, 64, WUNTRACED | WNOHANG], Some(&mut mem))
+                    .unwrap(),
+                20
+            );
+            let status = i32::from_le_bytes(mem.to_vec()[64..68].try_into().unwrap());
+            assert_eq!(status, (SIGSTOP << 8) | 0x7f);
+        }
+        // 4. `waitpid(0, ...)` reaps own children in caller's pgid (1) and skips pgid 20.
+        {
+            let mut w = posix.world.lock().unwrap();
+            w.procs.insert(
+                10,
+                ProcEntry::Zombie {
+                    status: 3 << 8,
+                    pgid: 1,
+                    ppid: 1,
+                },
+            );
+            w.procs.insert(
+                20,
+                ProcEntry::Zombie {
+                    status: 4 << 8,
+                    pgid: 20,
+                    ppid: 1,
+                },
+            );
+        }
+        {
+            ctx!(posix, w_g, p_g, st);
+            assert_eq!(st.waitpid(&[0, 64, WNOHANG], Some(&mut mem)).unwrap(), 10);
+            assert_eq!(
+                st.waitpid(&[0, 64, WNOHANG], Some(&mut mem)).unwrap(),
+                ECHILD,
+                "pid 20 is in pgid 20 != root pgid 1"
+            );
+            assert_eq!(st.waitpid(&[-20, 64, WNOHANG], Some(&mut mem)).unwrap(), 20);
+        }
+        drop(grandchild);
+    }
+
+    /// Regression for `#2885` (MemListener port lifetime): `dup` + `close` keeps a bound port
+    /// reachable while any copy remains open, while `dup2` overwriting the last copy and process
+    /// exit immediately release the port (`ECONNREFUSED` and re-bindable).
+    #[test]
+    fn memlistener_port_tracks_dup_dup2_and_exit() {
+        let posix = Posix::new_runtime(HEAP_BASE, HEAP_END, Vec::new());
+        let addr_bytes = NetAddr::loopback(4242).encode();
+        let mut mem = SliceGuestMem::new(4096);
+        mem.with_bytes_mut(|w| w[..addr_bytes.len()].copy_from_slice(&addr_bytes));
+        let alen = addr_bytes.len() as i64;
+
+        {
+            ctx!(posix, w_g, p_g, st);
+            let fd1 = st.net_bind(&[0, alen, 0, 0], Some(&mut mem)).unwrap();
+            assert!(fd1 >= 0);
+            let fd2 = st.dup(&[fd1]);
+            assert!(fd2 >= 0);
+
+            // Close original fd1 while dup fd2 stays open: port MUST remain live!
+            assert_eq!(st.close(&[fd1]), 0);
+            let c1 = st.net_connect(&[0, alen, 0, 0], Some(&mut mem)).unwrap();
+            assert!(c1 >= 0, "port must stay live while dup fd2 is open: {c1}");
+            assert_eq!(st.close(&[c1]), 0);
+
+            // Overwrite last listener copy fd2 via dup2(1, fd2): port MUST release immediately!
+            assert_eq!(st.dup2(&[1, fd2]), fd2);
+            assert_eq!(
+                st.net_connect(&[0, alen, 0, 0], Some(&mut mem)).unwrap(),
+                ECONNREFUSED,
+                "dup2 overwriting last listener fd must release the port"
+            );
+
+            // Re-bind same port, inherit across fork, close parent copy, then drop child.
+            let fd3 = st.net_bind(&[0, alen, 0, 0], Some(&mut mem)).unwrap();
+            assert!(fd3 >= 0, "re-bind after dup2 release must succeed: {fd3}");
+            let child = st.p.fork().unwrap();
+            assert_eq!(st.close(&[fd3]), 0);
+            let c2 = st.net_connect(&[0, alen, 0, 0], Some(&mut mem)).unwrap();
+            assert!(c2 >= 0, "port must stay live while forked child holds it");
+            assert_eq!(st.close(&[c2]), 0);
+            drop(child);
+            assert_eq!(
+                st.net_connect(&[0, alen, 0, 0], Some(&mut mem)).unwrap(),
+                ECONNREFUSED,
+                "child exit dropping last listener fd must release the port"
+            );
+            let fd4 = st.net_bind(&[0, alen, 0, 0], Some(&mut mem)).unwrap();
+            assert!(fd4 >= 0, "re-bind after child exit must succeed: {fd4}");
+        }
+    }
+
+    /// Regression for `#2885` (`dup2` over last `CorePipe` fd): overwriting the last POSIX fd
+    /// holding a core pipe write end with `dup2` must immediately retire the underlying powerbox
+    /// `PipeEndHandle` so reading the pipe's read end sees EOF (`0`) instead of hanging.
+    #[test]
+    fn dup2_overwriting_last_core_pipe_retires_powerbox_handle() {
+        let posix = Posix::new_runtime(HEAP_BASE, HEAP_END, Vec::new());
+        // Guest calls `self.pipe(16384)` -> `[r_h, w_h]`, adopts them via `__px_pipe_adopt`,
+        // overwrites `wfd` via `dup2(1, wfd)`, then calls `Stream.read(r_h, 16500, 16)`.
+        // Without `CloseHandleAndReturn`, `w_h` stays open and `Stream.read` parks forever.
+        let src = format!(
+            r#"
+memory 16
+data 16400 "posix"
+func () -> (i64) {{
+block 0 () {{
+  vself = i32.const 0
+  vp_pair = i64.const 16384
+  _rp = call.cap {self_id} 14 (i64) -> (i64) vself (vp_pair)
+  vfour = i64.const 4
+  vp_wh = i64.add vp_pair vfour
+  vrh32 = i32.load vp_pair
+  vwh32 = i32.load vp_wh
+  vrh = i64.extend_i32_s vrh32
+  vwh = i64.extend_i32_s vwh32
+
+  vnm = i64.const 16400
+  vlen = i64.const 5
+  vpx = self.resolve vnm vlen
+  vfds = i64.const 16416
+  _ad = call.cap {gid} {op_adopt} (i64, i64, i64) -> (i64) vpx (vrh, vwh, vfds)
+  vp_wfd = i64.add vfds vfour
+  vwfd32 = i32.load vp_wfd
+  vwfd = i64.extend_i32_s vwfd32
+
+  vone = i64.const 1
+  _d2 = call.cap {gid} {op_dup2} (i64, i64) -> (i64) vpx (vone, vwfd)
+
+  vbuf = i64.const 16500
+  vcap = i64.const 16
+  vn = call.cap {stream_id} 0 (i64, i64) -> (i64) vrh32 (vbuf, vcap)
+  return vn
+}}
+}}
+"#,
+            self_id = temen_ir::CAP_SELF_TYPE_ID,
+            gid = cap_id::GUEST_IMPL_BASE,
+            op_adopt = OP_PIPE_ADOPT,
+            op_dup2 = OP_DUP2,
+            stream_id = cap_id::STREAM,
+        );
+        let m = temen_text::parse_module(&src).expect("parse");
+        let eng = temen_runtime::compile_bytecode(&m).expect("compile");
+        let mut cfg = temen_runtime::RunConfig {
+            mode: temen_runtime::RunMode::Cooperative,
+            ..temen_runtime::RunConfig::default()
+        };
+        posix.configure_run(&mut cfg);
+        let out = temen_runtime::run(eng, 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            temen_kernel::ContextExit::Returned(vec![0]),
+            "Stream.read must observe EOF (0) immediately after dup2 overwrites the last write fd"
+        );
+    }
+
+    /// Regression for `#2889`: `SIGKILL` delivered to a stopped process must clear its stop state
+    /// (`stopped_sig`, `stop_fresh`, `cont_fresh`) so `waitpid(WUNTRACED)` no longer reports it
+    /// as stopped, and subsequent stop signals must be ignored once `term_sig` is set.
+    #[test]
+    fn sigkill_to_stopped_process_clears_stop_state() {
+        let posix = Posix::new_runtime(HEAP_BASE, HEAP_END, Vec::new());
+        let mut mem = SliceGuestMem::new(4096);
+        let child = {
+            let p = posix.root.lock().unwrap();
+            let mut c = p.fork().unwrap();
+            c.pid = 42;
+            c.ppid = 1;
+            Arc::new(Mutex::new(c))
+        };
+        posix
+            .world
+            .lock()
+            .unwrap()
+            .procs
+            .insert(42, ProcEntry::Live(Arc::clone(&child)));
+
+        {
+            let mut c = child.lock().unwrap();
+            c.deliver_signal(SIGSTOP);
+            assert_eq!(c.stopped_sig, Some(SIGSTOP));
+            assert!(c.stop_fresh);
+
+            c.deliver_signal(SIGKILL);
+            assert_eq!(c.term_sig, Some(SIGKILL));
+            assert_eq!(c.stopped_sig, None);
+            assert!(!c.stop_fresh);
+            assert!(!c.cont_fresh);
+
+            // Re-sending SIGSTOP after fatal signal must be a no-op.
+            c.deliver_signal(SIGSTOP);
+            assert_eq!(c.stopped_sig, None);
+            assert!(!c.stop_fresh);
+        }
+        {
+            ctx!(posix, w_g, p_g, st);
+            assert_eq!(
+                st.waitpid(&[42, 0, WUNTRACED | WNOHANG], Some(&mut mem))
+                    .unwrap(),
+                0,
+                "killed-while-stopped child must not report a stale WUNTRACED stop"
+            );
+        }
+    }
+
+    /// Regression for `#2894`: when a forked child exits (even as the most recently forked twin),
+    /// its open descriptors (such as a `MemSock` write end) must be dropped immediately so the
+    /// peer observes EOF instead of hanging on a stale `Arc<Mutex<Proc>>` pin.
+    #[test]
+    fn forked_child_exit_releases_memsock_write_token_immediately() {
+        let posix = Posix::new_runtime(HEAP_BASE, HEAP_END, Vec::new());
+        let (client, server) = mem_pair(NetAddr::loopback(50001), NetAddr::loopback(50002), None);
+        let (cfd, sfd) = {
+            ctx!(posix, w_g, p_g, st);
+            let cfd = st.alloc_fd(FdEntry::NetSock(client));
+            let sfd = st.alloc_fd(FdEntry::NetSock(server));
+            (cfd, sfd)
+        };
+        // Guest forks: child writes 2 bytes to `sfd` and exits WITHOUT closing `sfd`; parent
+        // closes its copy of `sfd`, waits for child, then reads `cfd` until EOF (2 then 0).
+        let src = format!(
+            r#"
+memory 16
+data 16400 "posix"
+data 16416 "ok"
+func () -> (i64) {{
+block 0 () {{
+  vnm = i64.const 16400
+  vlen = i64.const 5
+  vpx = self.resolve vnm vlen
+  vpid = call.cap {gid} {op_fork} () -> (i64) vpx ()
+  vz = i64.const 0
+  vis_child = i64.eq vpid vz
+  br_if vis_child 1 (vpx) 2 (vpx, vpid)
+}}
+block 1 (vpx1: i32) {{
+  vsfd = i64.const {sfd}
+  vmsg = i64.const 16416
+  vtwo = i64.const 2
+  _w = call.cap {gid} {op_write} (i64, i64, i64) -> (i64) vpx1 (vsfd, vmsg, vtwo)
+  vzero = i64.const 0
+  return vzero
+}}
+block 2 (vpx2: i32, vpid2: i64) {{
+  vsfd2 = i64.const {sfd}
+  _cs = call.cap {gid} {op_close} (i64) -> (i64) vpx2 (vsfd2)
+  vzero2 = i64.const 0
+  _wp = call.cap {gid} {op_waitpid} (i64, i64, i64) -> (i64) vpx2 (vpid2, vzero2, vzero2)
+  vcfd = i64.const {cfd}
+  vbuf = i64.const 16500
+  vcap = i64.const 16
+  vn1 = call.cap {gid} {op_read} (i64, i64, i64) -> (i64) vpx2 (vcfd, vbuf, vcap)
+  vn2 = call.cap {gid} {op_read} (i64, i64, i64) -> (i64) vpx2 (vcfd, vbuf, vcap)
+  vten = i64.const 10
+  vhi = i64.mul vn1 vten
+  vres = i64.add vhi vn2
+  return vres
+}}
+}}
+"#,
+            gid = cap_id::GUEST_IMPL_BASE,
+            op_fork = OP_FORK,
+            op_write = OP_WRITE,
+            op_close = OP_CLOSE,
+            op_waitpid = OP_WAITPID,
+            op_read = OP_READ,
+            sfd = sfd,
+            cfd = cfd,
+        );
+        let m = temen_text::parse_module(&src).expect("parse");
+        let eng = temen_runtime::compile_bytecode(&m).expect("compile");
+        let mut cfg = temen_runtime::RunConfig {
+            mode: temen_runtime::RunMode::Cooperative,
+            ..temen_runtime::RunConfig::default()
+        };
+        posix.configure_run(&mut cfg);
+        let out = temen_runtime::run(eng, 0, &[], cfg);
+        assert_eq!(
+            out.exit,
+            temen_kernel::ContextExit::Returned(vec![20]),
+            "parent must read 2 bytes then immediate EOF (0) after forked child exits"
+        );
     }
 }

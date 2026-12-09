@@ -322,7 +322,6 @@ pub(crate) fn restore(w: &mut World, p: &mut Proc, bytes: &[u8]) -> Result<(), S
     w.procs.extend(zombies);
     w.next_pid = next_pid;
     w.fg_pgid = fg_pgid;
-    w.last_fork_mint = None;
 
     root.apply(p, w.payer());
     for (pid, st) in twins {
@@ -526,9 +525,6 @@ impl ProcState {
             core_task,
             term_in,
         } = self;
-        // A stop the restore adds or ends reaches the engine's mirror when one is installed (an
-        // in-session rewind); a thaw's run publishes a carried stop when it installs one.
-        let was_stopped = p.stopped_sig.is_some();
         p.pid = pid;
         p.ppid = ppid;
         p.pgid = pgid;
@@ -563,8 +559,8 @@ impl ProcState {
         p.recharge_tables(); // #2373 — what the restored tables cost, past any ceiling
                              // A pending caught signal is deliverable again at the next poll.
         p.arm_signals();
-        if p.stopped_sig.is_some() != was_stopped {
-            p.fire_stop_apply(!was_stopped);
+        if let Some(ref ctl) = p.rt_ctl {
+            ctl.set_paused(p.stopped_sig.is_some());
         }
     }
 }

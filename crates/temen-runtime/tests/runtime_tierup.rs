@@ -640,6 +640,51 @@ block 0 () {
     }
 }
 
+/// Regression for `#2901`: calling `pump()` or `pump_for()` while a `TierUp` handoff has not been
+/// answered via `deliver_tierup*` must fail closed with `Trap::Malformed` instead of continuing
+/// without the parked task or returning a spurious `Idle`/`ThreadFault`.
+#[test]
+fn pump_while_tierup_pending_fails_closed() {
+    let m = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 7
+  v1 = call 1 (v0)
+  return v1
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  return x
+}
+}
+"#,
+    );
+    let mut pump = CoopPump::new_with_tierup(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[],
+        RunConfig::default(),
+        TierUpConfig {
+            root: ProgramEmit {
+                eligible: Arc::from([false, true]),
+                page_checked: false,
+                hot: Hotness::default(),
+            },
+            leaf: None,
+            modules: None,
+        },
+    )
+    .expect("pump");
+    assert!(matches!(pump.pump(), PumpStep::TierUp { func: 1, .. }));
+    match pump.pump() {
+        PumpStep::Done(out) => assert_eq!(out.exit, ContextExit::Trapped(Trap::Malformed)),
+        _ => panic!("expected Done(Trapped(Malformed))"),
+    }
+}
+
 /// Regression for the `Parallel for` nim-card hang (`#3191`): a spawned POSIX process
 /// (`CapResult::SpawnProcess`, as opposed to a §14 detached child domain) whose root entry returns
 /// while a background daemon thread is still parked (e.g. `std/parfor`'s worker pool) must tear

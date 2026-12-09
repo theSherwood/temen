@@ -7330,8 +7330,8 @@ fn step_carrier_once(
                         let pid_or_err = execute_spawn_process(world, *plan);
                         task.exec.deliver_results(&[pid_or_err]);
                     }
-                    CapResult::MintSharedRegion { .. } => {
-                        unreachable!("MintSharedRegion resolved in powerbox dispatch")
+                    CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
+                        unreachable!("powerbox-resolved CapResult escaped dispatch")
                     }
                     CapResult::ReadyInline(vals, len) => {
                         task.exec
@@ -9690,7 +9690,8 @@ pub(crate) fn resume_inline_bytecode(
                     CapResult::ReplaceImage(_)
                     | CapResult::CloneDomain(_)
                     | CapResult::SpawnProcess(_)
-                    | CapResult::MintSharedRegion { .. } => {
+                    | CapResult::MintSharedRegion { .. }
+                    | CapResult::CloseHandleAndReturn { .. } => {
                         // Process ops cannot replace/fork an inline offer provider frame.
                         exec.deliver_results(&[temen_ir::errno::ENOSYS]);
                     }
@@ -12921,6 +12922,9 @@ impl CoopPump {
     fn pump_inner(&mut self, mut slice_left: Option<u64>) -> PumpStep {
         if let Some(ref exit) = self.done {
             return PumpStep::Done(self.build_output(exit.clone()));
+        }
+        if self.pending_tierup.is_some() || self.pending_jit.is_some() {
+            return self.finish(ContextExit::Trapped(Trap::Malformed));
         }
         let runtime = Arc::clone(&self.root_world.runtime);
         let carrier_id = CarrierId(0);

@@ -137,11 +137,15 @@ TemenRun *temen_instance_run(TemenInstance *i, int32_t backend, const TemenRunCo
 TemenRun *temen_instance_run_diff(TemenInstance *i, const TemenRunConfig *config);
 
 /* ---- Reactor sessions (Phase 6): instantiate once, call exports repeatedly, state persists ---- */
+/* Sessions are non-reentrant: calling temen_session_call_export on the same session from inside a
+ * host-proc or memory-hook callback fails closed with TEMEN_ERR_FAILED, temen_session_stdout
+ * returns NULL, and temen_session_free defers destruction until the active call returns. */
 typedef struct TemenSession TemenSession;
 TemenSession *temen_instance_start(const TemenInstance *i, int32_t backend, const TemenRunConfig *config);
 /* Call `name` with n_args i64 args; write up to results_cap i64 results + *n_results. 0 = TEMEN_OK. */
 int32_t temen_session_call_export(TemenSession *s, const char *name, const int64_t *args, size_t n_args,
                                 int64_t *results, size_t results_cap, size_t *n_results);
+/* Pointer valid until the next temen_session_stdout, temen_session_call_export, or temen_session_free. */
 const uint8_t *temen_session_stdout(const TemenSession *s, size_t *len);
 void temen_session_free(TemenSession *s);
 
