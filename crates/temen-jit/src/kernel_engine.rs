@@ -958,6 +958,15 @@ struct KernelBackedPage {
     backing: Arc<dyn SharedBacking>,
     region_off: u64,
     writable: bool,
+    max_writable: bool,
+}
+
+impl Drop for KernelBackedPage {
+    fn drop(&mut self) {
+        if self.max_writable {
+            self.backing.release_write_mapping_pages(1);
+        }
+    }
 }
 
 struct KernelMemState {
@@ -1502,6 +1511,19 @@ impl GuestMem for KernelMemory {
         if end > mapped {
             return Err(Trap::MemoryFault);
         }
+        let first = (offset / page) as usize;
+        let last = (end / page) as usize;
+        if prot == PageProt::Rw {
+            for pg in first..last {
+                if st
+                    .backed
+                    .get(&(pg as u64))
+                    .is_some_and(|bp| !bp.max_writable)
+                {
+                    return Err(Trap::MemoryFault);
+                }
+            }
+        }
         let hw = match prot {
             PageProt::None => Prot::None,
             PageProt::Ro => Prot::Ro,
@@ -1514,8 +1536,6 @@ impl GuestMem for KernelMemory {
         } else if !self.window.protect(offset, len, hw) {
             return Err(Trap::MemoryFault);
         }
-        let first = (offset / page) as usize;
-        let last = (end / page) as usize;
         for pg in first..last {
             if let Some(p) = st.prots.get_mut(pg) {
                 *p = prot;
@@ -1739,6 +1759,13 @@ impl GuestMem for KernelMemory {
             st.shadow,
         )?;
         let span_len = (last - first + 1) * page;
+        if prot == PageProt::Rw {
+            for pg in first..=last {
+                if st.backed.get(&pg).is_some_and(|bp| !bp.max_writable) {
+                    return Err(errno::EACCES);
+                }
+            }
+        }
         if prot == PageProt::None {
             let cur_mapped = self.mapped();
             for pg in first..=last {
@@ -1826,15 +1853,24 @@ impl GuestMem for KernelMemory {
             Some(end) if end <= backing.len() => {}
             _ => return Err(errno::EINVAL),
         }
-        let span_len = (last - first + 1) * page;
-        self.window.map_shared(
+        let npages = last - first + 1;
+        let span_len = npages * page;
+        if writable {
+            backing.retain_write_mapping_pages(npages)?;
+        }
+        if let Err(e) = self.window.map_shared(
             win_off,
             span_len,
             region_off,
             writable,
             backing.os_fd(),
             backing.os_section(),
-        )?;
+        ) {
+            if writable {
+                backing.release_write_mapping_pages(npages);
+            }
+            return Err(e);
+        }
         let target_pages = (rounded_end / page) as usize;
         if target_pages > st.prots.len() {
             st.prots.resize(target_pages, PageProt::None);
@@ -1848,6 +1884,7 @@ impl GuestMem for KernelMemory {
                     backing: Arc::clone(&backing),
                     region_off: region_off + rel,
                     writable,
+                    max_writable: writable,
                 },
             );
             st.prots[pg as usize] = prot;

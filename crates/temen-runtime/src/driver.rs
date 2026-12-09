@@ -735,6 +735,14 @@ impl HeldGate {
     }
 }
 
+/// Child end-post doorbell plus optional write lease held until the child finishes (`#1936`, `#3272`).
+pub(crate) type EndPost = (
+    Arc<crate::region::RuntimeSharedRegion>,
+    u32,
+    u64,
+    Option<crate::region::RegionPostLease>,
+);
+
 /// Live runtime state of one domain (shared across all Carriers executing contexts in it).
 pub struct DomainWorld {
     pub runtime: Arc<Runtime>,
@@ -767,7 +775,7 @@ pub struct DomainWorld {
     join_waitable: Mutex<Option<WaitableId>>,
     /// #1936 — optional child end post (`grant name == "end"`), held outside the child's powerbox
     /// and signalled once when the child domain finishes.
-    end_post: Mutex<Option<(Arc<crate::region::RuntimeSharedRegion>, u32, u64)>>,
+    end_post: Mutex<Option<EndPost>>,
     /// Root exit published when a §14 child's root returns while child threads are still live
     /// (`#3166`): parent's `join` observes this exit while the child domain stays alive for its
     /// remaining threads until the last thread exits or the root tears down.
@@ -1123,8 +1131,9 @@ impl DomainWorld {
                 let _ = world.runtime.host_caps.try_charge_maps(initial_runs);
             }
         }
-        if initial_end_post.is_some() {
-            world.set_end_post(initial_end_post);
+        if let Some((reg, off, badge)) = initial_end_post {
+            let lease = reg.acquire_post_lease().ok();
+            world.set_end_post(Some((reg, off, badge, lease)));
         }
         if let Some(seed) = initial_thaw {
             apply_thaw_seed(&world, seed)?;
@@ -2411,7 +2420,7 @@ impl DomainWorld {
                         },
                     ));
                 }
-                CapKind::SharedRegion(reg) => {
+                CapKind::SharedRegion { region: reg, .. } => {
                     shared_regions.push((slot_u32, gen, Arc::clone(reg)));
                     slots.push((
                         slot_u32,
@@ -2419,7 +2428,9 @@ impl DomainWorld {
                         PowerboxSlotKind::SharedRegion(Arc::clone(reg)),
                     ));
                 }
-                CapKind::RegionPost { region, off, badge } => {
+                CapKind::RegionPost {
+                    region, off, badge, ..
+                } => {
                     region_posts.push((slot_u32, gen, Arc::clone(region), *off, *badge));
                     slots.push((
                         slot_u32,
@@ -2473,7 +2484,7 @@ impl DomainWorld {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|(r, off, badge)| (Arc::clone(r), *off, *badge));
+            .map(|(r, off, badge, _)| (Arc::clone(r), *off, *badge));
         PowerboxSummary {
             slot_generations,
             live_slots,
@@ -3529,10 +3540,7 @@ impl DomainWorld {
         *self.join_waitable.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
     }
 
-    pub(crate) fn set_end_post(
-        &self,
-        post: Option<(Arc<crate::region::RuntimeSharedRegion>, u32, u64)>,
-    ) {
+    pub(crate) fn set_end_post(&self, post: Option<EndPost>) {
         *self.end_post.lock().unwrap_or_else(|e| e.into_inner()) = post;
     }
 
@@ -3823,7 +3831,7 @@ impl DomainWorld {
                     ) || (is_non_root
                         && matches!(
                             e.kind,
-                            crate::powerbox::CapKind::SharedRegion(_)
+                            crate::powerbox::CapKind::SharedRegion { .. }
                                 | crate::powerbox::CapKind::RegionPost { .. }
                         ));
                     retire.then_some(slot)
@@ -3934,7 +3942,7 @@ impl DomainWorld {
         }
         // #1936, #2800: signal the child's end post once, strictly *after* `self.ctl.end(exit)`
         // has recorded the child's end so a woken parent's `poll` never reads it as running.
-        if let Some((region, off, badge)) = self
+        if let Some((region, off, badge, _lease)) = self
             .end_post
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -10262,6 +10270,9 @@ pub(crate) fn run_thawed_entry(
         let space = runtime.alloc_shared_mem_space();
         let reg = crate::region::RuntimeSharedRegion::from_bytes(&r.bytes, rid, space, false)
             .map_err(|_| RuntimeSnapshotError::Malformed("failed to allocate thawed region"))?;
+        if r.sealed_write {
+            reg.seal_write_for_restore();
+        }
         live_regions.push(reg);
     }
     let mut live_pipes: Vec<Arc<crate::region::PipeState>> = Vec::with_capacity(art.pipes.len());
@@ -10319,13 +10330,19 @@ pub(crate) fn run_thawed_entry(
                     size: *size,
                 },
             ),
-            temen_snapshot::runtime::DurableHandleKind::SharedRegion { region_idx } => {
+            temen_snapshot::runtime::DurableHandleKind::SharedRegion {
+                region_idx,
+                writable,
+            } => {
                 let reg = live_regions
                     .get(*region_idx as usize)
                     .ok_or(RuntimeSnapshotError::Malformed("handle region_idx OOB"))?;
                 (
                     temen_ir::cap_id::SHARED_REGION,
-                    crate::powerbox::CapKind::SharedRegion(Arc::clone(reg)),
+                    crate::powerbox::CapKind::SharedRegion {
+                        region: Arc::clone(reg),
+                        writable: *writable,
+                    },
                 )
             }
             temen_snapshot::runtime::DurableHandleKind::RegionPost {
@@ -10339,12 +10356,16 @@ pub(crate) fn run_thawed_entry(
                 if !reg.post_fits(u64::from(*off)) {
                     return Err(RuntimeSnapshotError::Malformed("post out of region bounds"));
                 }
+                let lease = reg
+                    .acquire_post_lease()
+                    .map_err(|_| RuntimeSnapshotError::Malformed("region post on sealed region"))?;
                 (
                     temen_ir::cap_id::POST,
                     crate::powerbox::CapKind::RegionPost {
                         region: Arc::clone(reg),
                         off: *off,
                         badge: *badge,
+                        lease,
                     },
                 )
             }

@@ -15,7 +15,9 @@
 /// v57 (`#3263`): compacted built-in `cap_id` & `CAP_SELF` ABI (`CAP_ATTEST`, `CODE`, `POST`,
 /// `ATTESTER`, uniform `Budget`, `svc.wait` unifying `svc.poll`); thaw recomputes attestation and
 /// trust labels from the restoring host rather than trusting snapshot bytes (Invariant #3).
-pub const FORMAT_VERSION: u16 = 57;
+/// v58 (`#3272`): carry `RegionSnap::sealed_write` (`F_SEAL_WRITE`) and
+/// `DurableHandleKind::SharedRegion::writable` (read-only attenuation) in `TAG_REGIONS`/`TAG_HANDLES`.
+pub const FORMAT_VERSION: u16 = 58;
 
 /// Canonical snapshot page granularity (4 KiB).
 pub const PAGE: usize = 4096;

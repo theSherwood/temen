@@ -34,7 +34,9 @@ use crate::jit::{
 };
 use crate::mem::BytecodeMem;
 use crate::pic_link::CompiledLibrary;
-use crate::region::{PipeEndHandle, PipeState, RuntimeSharedRegion, DEFAULT_PIPE_CAP};
+use crate::region::{
+    PipeEndHandle, PipeState, RegionPostLease, RuntimeSharedRegion, DEFAULT_PIPE_CAP,
+};
 use crate::{
     compile_bytecode, BuildError, CapResult, CloneDomainPlan, Engine, ExecImageSource,
     ReplaceImagePlan, RunConfig, RunMode, SpawnProcessPlan,
@@ -117,8 +119,10 @@ pub enum GrantKind {
     /// Linear-memory address-space authority (`cap_id::ADDRESS_SPACE`), optionally attenuated to
     /// `[base, base + size)`. Whole-window grant is `{ base: 0, size: u64::MAX }`.
     AddressSpace { base: u64, size: u64 },
-    /// §13 shared-memory region (`cap_id::SHARED_REGION`).
+    /// §13 shared-memory region (`cap_id::SHARED_REGION`, read-write handle).
     SharedRegion(Arc<RuntimeSharedRegion>),
+    /// §13 shared-memory region attenuated to read-only (`cap_id::SHARED_REGION`, `#3272`).
+    SharedRegionReadOnly(Arc<RuntimeSharedRegion>),
     /// §13 region-post doorbell (`cap_id::POST`, op 0 `signal` / op 1 `close`).
     RegionPost {
         region: Arc<RuntimeSharedRegion>,
@@ -276,11 +280,15 @@ pub enum CapKind {
         base: u64,
         size: u64,
     },
-    SharedRegion(Arc<RuntimeSharedRegion>),
+    SharedRegion {
+        region: Arc<RuntimeSharedRegion>,
+        writable: bool,
+    },
     RegionPost {
         region: Arc<RuntimeSharedRegion>,
         off: u32,
         badge: u64,
+        lease: RegionPostLease,
     },
     FreezeAuthority,
     Attester(TrustSet),
@@ -2266,19 +2274,35 @@ fn materialize_grant_kind(
         GrantKind::SharedRegion(reg) => Ok(CapEntry {
             type_id: cap_id::SHARED_REGION,
             label,
-            kind: CapKind::SharedRegion(Arc::clone(reg)),
-            trust,
-        }),
-        GrantKind::RegionPost { region, off, badge } => Ok(CapEntry {
-            type_id: cap_id::POST,
-            label,
-            kind: CapKind::RegionPost {
-                region: Arc::clone(region),
-                off: *off,
-                badge: *badge,
+            kind: CapKind::SharedRegion {
+                region: Arc::clone(reg),
+                writable: true,
             },
             trust,
         }),
+        GrantKind::SharedRegionReadOnly(reg) => Ok(CapEntry {
+            type_id: cap_id::SHARED_REGION,
+            label,
+            kind: CapKind::SharedRegion {
+                region: Arc::clone(reg),
+                writable: false,
+            },
+            trust,
+        }),
+        GrantKind::RegionPost { region, off, badge } => {
+            let lease = region.acquire_post_lease().map_err(|_| Trap::CapFault)?;
+            Ok(CapEntry {
+                type_id: cap_id::POST,
+                label,
+                kind: CapKind::RegionPost {
+                    region: Arc::clone(region),
+                    off: *off,
+                    badge: *badge,
+                    lease,
+                },
+                trust,
+            })
+        }
         GrantKind::FreezeAuthority => Ok(CapEntry {
             type_id: cap_id::FREEZE_AUTHORITY,
             label,
@@ -2569,7 +2593,7 @@ pub(crate) fn classify_cap_for_replay(
         Some((
             CapKind::AddressSpace { .. }
             | CapKind::Instantiator
-            | CapKind::SharedRegion(_)
+            | CapKind::SharedRegion { .. }
             | CapKind::RegionPost { .. }
             | CapKind::Jit { .. }
             | CapKind::ModuleLoader
@@ -2809,7 +2833,10 @@ fn finish_host_cap_result(world: &Arc<DomainWorld>, res: CapResult) -> CapResult
             let entry = CapEntry {
                 type_id: cap_id::SHARED_REGION,
                 label: None,
-                kind: CapKind::SharedRegion(reg),
+                kind: CapKind::SharedRegion {
+                    region: reg,
+                    writable: true,
+                },
                 trust: TrustLabel::Untrusted,
             };
             let ret = match pb.insert(entry, None) {
@@ -3427,13 +3454,17 @@ fn dispatch_self(
                     Named::Forged => return CapOutcome::Trap(Trap::CapFault),
                     Named::Spent => return CapOutcome::Ready(vec![errno::EBADF]),
                     Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
-                        CapKind::RegionPost { region, off, badge } => {
-                            Arc::new(RegionPostNotifier {
-                                region: Arc::clone(region),
-                                off: *off,
-                                badge: *badge,
-                            })
-                        }
+                        CapKind::RegionPost {
+                            region,
+                            off,
+                            badge,
+                            lease,
+                        } => Arc::new(RegionPostNotifier {
+                            region: Arc::clone(region),
+                            off: *off,
+                            badge: *badge,
+                            _lease: lease.clone(),
+                        }),
                         _ => return CapOutcome::Trap(Trap::CapFault),
                     },
                 }
@@ -3905,12 +3936,14 @@ fn dispatch_powerbox_entry(
         CapKind::AddressSpace { base, size } => DispatchOutcome::Result(CapResult::Kernel(
             dispatch_address_space(world, *base, *size, op, args),
         )),
-        CapKind::SharedRegion(reg) => DispatchOutcome::Result(CapResult::Kernel(
-            dispatch_shared_region(world, handle, reg, op, args),
+        CapKind::SharedRegion { region, writable } => DispatchOutcome::Result(CapResult::Kernel(
+            dispatch_shared_region(world, handle, region, *writable, op, args),
         )),
-        CapKind::RegionPost { region, off, badge } => DispatchOutcome::Result(CapResult::Kernel(
-            dispatch_region_post(world, handle, region, *off, *badge, op),
-        )),
+        CapKind::RegionPost {
+            region, off, badge, ..
+        } => DispatchOutcome::Result(CapResult::Kernel(dispatch_region_post(
+            world, handle, region, *off, *badge, op,
+        ))),
         CapKind::FreezeAuthority => {
             DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Ready(vec![errno::EINVAL])))
         }
@@ -4763,7 +4796,10 @@ fn dispatch_address_space(
             let entry = CapEntry {
                 type_id: cap_id::SHARED_REGION,
                 label: None,
-                kind: CapKind::SharedRegion(reg),
+                kind: CapKind::SharedRegion {
+                    region: reg,
+                    writable: true,
+                },
                 trust: TrustLabel::Untrusted,
             };
             match pb.insert(entry, None) {
@@ -4779,6 +4815,7 @@ fn dispatch_shared_region(
     world: &Arc<DomainWorld>,
     handle: i32,
     region: &Arc<RuntimeSharedRegion>,
+    cap_writable: bool,
     op: u32,
     args: &[i64],
 ) -> CapOutcome {
@@ -4798,6 +4835,9 @@ fn dispatch_shared_region(
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
             let writable = (prot & PROT_WRITE) != 0;
+            if writable && !cap_writable {
+                return CapOutcome::Ready(vec![errno::EACCES]);
+            }
             let backing: Arc<dyn SharedBacking> = Arc::clone(region) as Arc<dyn SharedBacking>;
             match mem.map_region(win_off, region_off, len, writable, backing) {
                 Ok(()) => CapOutcome::Ready(vec![0]),
@@ -4839,13 +4879,20 @@ fn dispatch_shared_region(
             }
             CapOutcome::Ready(vec![0])
         }
-        // op 5: `post(off, badge) -> post_handle | -EINVAL | -EMFILE` (mints `cap_id::POST`)
+        // op 5: `post(off, badge) -> post_handle | -EACCES | -EINVAL | -EMFILE` (mints `cap_id::POST`)
         5 => {
+            if !cap_writable {
+                return CapOutcome::Ready(vec![errno::EACCES]);
+            }
             let off = *args.first().unwrap_or(&0) as u64;
             let badge = *args.get(1).unwrap_or(&0) as u64;
             if badge == 0 || !region.post_fits(off) {
                 return CapOutcome::Ready(vec![errno::EINVAL]);
             }
+            let lease = match region.acquire_post_lease() {
+                Ok(l) => l,
+                Err(e) => return CapOutcome::Ready(vec![e]),
+            };
             let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
             let entry = CapEntry {
                 type_id: cap_id::POST,
@@ -4854,11 +4901,39 @@ fn dispatch_shared_region(
                     region: Arc::clone(region),
                     off: off as u32,
                     badge,
+                    lease,
                 },
                 trust: TrustLabel::Untrusted,
             };
             match pb.insert(entry, None) {
                 Ok(h) => CapOutcome::Ready(vec![i64::from(h)]),
+                Err(e) => CapOutcome::Ready(vec![e]),
+            }
+        }
+        // op 6: `readonly() -> ro_region_handle | -EMFILE` (monotonic read-only attenuation, `#3272`)
+        6 => {
+            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = CapEntry {
+                type_id: cap_id::SHARED_REGION,
+                label: None,
+                kind: CapKind::SharedRegion {
+                    region: Arc::clone(region),
+                    writable: false,
+                },
+                trust: TrustLabel::Untrusted,
+            };
+            match pb.insert(entry, None) {
+                Ok(h) => CapOutcome::Ready(vec![i64::from(h)]),
+                Err(e) => CapOutcome::Ready(vec![e]),
+            }
+        }
+        // op 7: `seal_write() -> 0 | -EACCES | -EBUSY` (`F_SEAL_WRITE` semantics, `#3272`)
+        7 => {
+            if !cap_writable {
+                return CapOutcome::Ready(vec![errno::EACCES]);
+            }
+            match region.try_seal_write() {
+                Ok(()) => CapOutcome::Ready(vec![0]),
                 Err(e) => CapOutcome::Ready(vec![e]),
             }
         }
@@ -4884,6 +4959,7 @@ struct RegionPostNotifier {
     region: Arc<RuntimeSharedRegion>,
     off: u32,
     badge: u64,
+    _lease: RegionPostLease,
 }
 
 impl SvcNotifier for RegionPostNotifier {
@@ -5170,7 +5246,7 @@ fn dispatch_module_loader(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Ca
 struct ParsedSpawnGrants {
     grants: Vec<(String, CapEntry)>,
     empty_grants: Vec<String>,
-    end_post: Option<(Arc<RuntimeSharedRegion>, u32, u64)>,
+    end_post: Option<(Arc<RuntimeSharedRegion>, u32, u64, Option<RegionPostLease>)>,
 }
 
 /// Parse `grants_n` 16-byte grant records at `grants_ptr` from `mem` against `world`'s powerbox.
@@ -5187,7 +5263,7 @@ fn parse_spawn_grants(
     }
     let mut grants: Vec<(String, CapEntry)> = Vec::with_capacity(grants_n as usize);
     let mut empty_grants: Vec<String> = Vec::new();
-    let mut end_post: Option<(Arc<RuntimeSharedRegion>, u32, u64)> = None;
+    let mut end_post: Option<(Arc<RuntimeSharedRegion>, u32, u64, Option<RegionPostLease>)> = None;
     for i in 0..grants_n {
         let Some(off) = i.checked_mul(16).and_then(|d| grants_ptr.checked_add(d)) else {
             return Err(CapOutcome::Trap(Trap::MemoryFault));
@@ -5221,8 +5297,13 @@ fn parse_spawn_grants(
             let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
             match pb.caps.name(g_handle) {
                 Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
-                    CapKind::RegionPost { region, off, badge } => {
-                        end_post = Some((Arc::clone(region), *off, *badge));
+                    CapKind::RegionPost {
+                        region,
+                        off,
+                        badge,
+                        lease,
+                    } => {
+                        end_post = Some((Arc::clone(region), *off, *badge, Some(lease.clone())));
                     }
                     _ => return Err(CapOutcome::Trap(Trap::CapFault)),
                 },
@@ -5835,7 +5916,9 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         } else {
             match pb.caps.name(rec.region) {
                 Named::Live(slot) => match &pb.caps.get(slot).unwrap().kind {
-                    CapKind::SharedRegion(r) => Some(Arc::clone(r)),
+                    CapKind::SharedRegion { region, writable } => {
+                        Some((Arc::clone(region), *writable))
+                    }
                     _ => return CapOutcome::Trap(Trap::CapFault),
                 },
                 Named::Forged | Named::Spent => return CapOutcome::Trap(Trap::CapFault),
@@ -5844,7 +5927,7 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         (bid, premap)
     };
 
-    if let Some(ref reg) = premap_region {
+    if let Some((ref reg, _)) = premap_region {
         let Some(child_log2) = size_override.or_else(|| child_engine.memory_size_log2()) else {
             return CapOutcome::Ready(vec![temen_ir::SpawnRefusal::Record.errno()]);
         };
@@ -6002,13 +6085,14 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
         child_world.attach_pager(PagerBinding::new(Arc::clone(world), export_idx));
     }
     // 6b. Stage & map pre-mapped `SharedRegion` into child window before launch.
-    if let Some(reg) = premap_region {
+    if let Some((reg, cap_writable)) = premap_region {
+        let map_writable = cap_writable && !reg.is_write_sealed();
         let map_res = child_world
             .guest_mem_arc()
             .ok_or(errno::EINVAL)
             .and_then(|cm| {
                 let backing: Arc<dyn SharedBacking> = Arc::clone(&reg) as Arc<dyn SharedBacking>;
-                cm.map_region(rec.child_off, 0, reg.len(), true, backing)
+                cm.map_region(rec.child_off, 0, reg.len(), map_writable, backing)
             });
         if let Err(e) = map_res {
             child_world.finish_domain(ContextExit::Trapped(Trap::ThreadFault));
@@ -6022,7 +6106,10 @@ fn dispatch_instantiate_rec(world: &Arc<DomainWorld>, rec_ptr: u64) -> CapOutcom
             CapEntry {
                 type_id: cap_id::SHARED_REGION,
                 label: None,
-                kind: CapKind::SharedRegion(reg),
+                kind: CapKind::SharedRegion {
+                    region: reg,
+                    writable: cap_writable,
+                },
                 trust: TrustLabel::Untrusted,
             },
             None,

@@ -13407,10 +13407,12 @@ fn lower_vm_builtin(
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
-        // #1936 / #3263 — a notification's post: `long __vm_post(int region, long off, long badge)`
-        // mints a `POST` handle (`SharedRegion` op 5), and `long __vm_signal(int post)` signals it
-        // (`POST` iface 5, op 0).
-        "__vm_post" | "__vm_signal" => {
+        // #1936 / #3263 / #3272 — `SharedRegion` post, read-only attenuation, write-seal, and `POST` signal:
+        // `long __vm_post(int region, long off, long badge)` (op 5),
+        // `long __vm_region_readonly(int region)` (op 6),
+        // `long __vm_region_seal_write(int region)` (op 7),
+        // `long __vm_signal(int post)` (`POST` iface 5, op 0).
+        "__vm_post" | "__vm_signal" | "__vm_region_readonly" | "__vm_region_seal_write" => {
             use ValType::I64;
             let handle = ctx.operand_i32(vm_arg(c, 0)?)?;
             let (type_id, op, args) = match name {
@@ -13422,6 +13424,8 @@ fn lower_vm_builtin(
                         ctx.operand_i64(vm_arg(c, 2)?)?, // badge
                     ],
                 ),
+                "__vm_region_readonly" => (SHARED_REGION_TYPE_ID, 6, vec![]),
+                "__vm_region_seal_write" => (SHARED_REGION_TYPE_ID, 7, vec![]),
                 _ => (temen_ir::cap_id::POST, 0, vec![]),
             };
             let sig = ctx.intern_sig(temen_ir::FuncType {

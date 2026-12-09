@@ -141,6 +141,12 @@ fn full_runtime_artifact_roundtrips_canonically() {
     art.regions.push(RegionSnap {
         id: 10,
         bytes: vec![0x55; PAGE],
+        sealed_write: false,
+    });
+    art.regions.push(RegionSnap {
+        id: 11,
+        bytes: vec![0x77; PAGE],
+        sealed_write: true,
     });
     art.pipes.push(PipeSnap {
         id: 20,
@@ -180,7 +186,18 @@ fn full_runtime_artifact_roundtrips_canonically() {
         DurableHandleSnap {
             handle: 1,
             name: Some("reg".into()),
-            kind: DurableHandleKind::SharedRegion { region_idx: 0 },
+            kind: DurableHandleKind::SharedRegion {
+                region_idx: 0,
+                writable: true,
+            },
+        },
+        DurableHandleSnap {
+            handle: 10,
+            name: Some("reg_ro".into()),
+            kind: DurableHandleKind::SharedRegion {
+                region_idx: 1,
+                writable: false,
+            },
         },
         DurableHandleSnap {
             handle: 2,
@@ -369,4 +386,55 @@ fn decode_enforces_max_detached_nesting_depth() {
         decode_runtime_artifact(&bytes),
         Err(RuntimeSnapshotError::DepthExceeded)
     );
+}
+
+#[test]
+fn decode_rejects_writable_page_or_post_on_sealed_region() {
+    let mut bad_page = minimal_artifact();
+    bad_page.regions.push(RegionSnap {
+        id: 1,
+        bytes: vec![0xAA; PAGE],
+        sealed_write: true,
+    });
+    bad_page.pages.push(PageSnap {
+        page_idx: 4,
+        state: PageSnapState::Backed {
+            region_idx: 0,
+            offset: 0,
+            writable: true,
+        },
+    });
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_page)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
+
+    // Read-only backed page on a sealed region is valid.
+    bad_page.pages[0].state = PageSnapState::Backed {
+        region_idx: 0,
+        offset: 0,
+        writable: false,
+    };
+    assert!(decode_runtime_artifact(&encode_runtime_artifact(&bad_page)).is_ok());
+
+    // RegionPost targeting a sealed region must fail closed.
+    let mut bad_post = minimal_artifact();
+    bad_post.regions.push(RegionSnap {
+        id: 1,
+        bytes: vec![0xAA; PAGE],
+        sealed_write: true,
+    });
+    bad_post.handles.push(DurableHandleSnap {
+        handle: 1,
+        name: None,
+        kind: DurableHandleKind::RegionPost {
+            region_idx: 0,
+            off: 0,
+            badge: 1,
+        },
+    });
+    assert!(matches!(
+        decode_runtime_artifact(&encode_runtime_artifact(&bad_post)),
+        Err(RuntimeSnapshotError::Malformed(_))
+    ));
 }

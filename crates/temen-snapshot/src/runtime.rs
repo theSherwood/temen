@@ -177,11 +177,13 @@ pub struct BudgetNodeSnap {
     pub lane_cap: u32,
 }
 
-/// Captured cut-internal `SharedRegion` (`#2533`).
+/// Captured cut-internal `SharedRegion` (`#2533`, `#3272`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegionSnap {
     pub id: u64,
     pub bytes: Vec<u8>,
+    /// True once `SharedRegion.seal_write()` (`F_SEAL_WRITE`) has permanently sealed writes.
+    pub sealed_write: bool,
 }
 
 /// Captured cut-internal `Pipe` (`#2533`).
@@ -203,6 +205,8 @@ pub enum DurableHandleKind {
     },
     SharedRegion {
         region_idx: u32,
+        /// `false` for read-only attenuated handles minted via `SharedRegion.readonly()` (`#3272`).
+        writable: bool,
     },
     RegionPost {
         region_idx: u32,
@@ -628,6 +632,7 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
             for r in &art.regions {
                 put_uleb(b, r.id);
                 put_bytes(b, &r.bytes);
+                b.push(u8::from(r.sealed_write));
             }
         });
     }
@@ -698,9 +703,13 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
                         put_uleb(b, *base);
                         put_uleb(b, *size);
                     }
-                    DurableHandleKind::SharedRegion { region_idx } => {
+                    DurableHandleKind::SharedRegion {
+                        region_idx,
+                        writable,
+                    } => {
                         b.push(HANDLE_SHARED_REGION);
                         put_uleb(b, u64::from(*region_idx));
+                        b.push(u8::from(*writable));
                     }
                     DurableHandleKind::RegionPost {
                         region_idx,
@@ -1133,14 +1142,27 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 if depth != 0 {
                     return Err(RuntimeSnapshotError::Malformed("regions at depth > 0"));
                 }
-                let n = sr.count(2)?;
+                let n = sr.count(3)?;
                 if n == 0 {
                     return Err(RuntimeSnapshotError::Malformed("empty regions section"));
                 }
                 for _ in 0..n {
                     let id = sr.uleb()?;
                     let bytes = sr.bytes()?.to_vec();
-                    regions.push(RegionSnap { id, bytes });
+                    let sealed_write = match sr.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "bad region sealed_write flag",
+                            ))
+                        }
+                    };
+                    regions.push(RegionSnap {
+                        id,
+                        bytes,
+                        sealed_write,
+                    });
                 }
                 sr.expect_end()?;
             }
@@ -1261,9 +1283,22 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                             base: sr.uleb()?,
                             size: sr.uleb()?,
                         },
-                        HANDLE_SHARED_REGION => DurableHandleKind::SharedRegion {
-                            region_idx: sr.u32_uleb()?,
-                        },
+                        HANDLE_SHARED_REGION => {
+                            let region_idx = sr.u32_uleb()?;
+                            let writable = match sr.u8()? {
+                                0 => false,
+                                1 => true,
+                                _ => {
+                                    return Err(RuntimeSnapshotError::Malformed(
+                                        "bad shared region writable flag",
+                                    ))
+                                }
+                            };
+                            DurableHandleKind::SharedRegion {
+                                region_idx,
+                                writable,
+                            }
+                        }
                         HANDLE_REGION_POST => {
                             let region_idx = sr.u32_uleb()?;
                             let off = sr.u32_uleb()?;
@@ -1481,12 +1516,19 @@ fn validate_cut_refs(
 ) -> Result<(), RuntimeSnapshotError> {
     for p in &art.pages {
         if let PageSnapState::Backed {
-            region_idx, offset, ..
+            region_idx,
+            offset,
+            writable,
         } = p.state
         {
             let Some(reg) = root_regions.get(region_idx as usize) else {
                 return Err(RuntimeSnapshotError::Malformed("backed region_idx OOB"));
             };
+            if writable && reg.sealed_write {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "writable backed page on sealed region",
+                ));
+            }
             let end = offset
                 .checked_add(PAGE as u64)
                 .ok_or(RuntimeSnapshotError::Malformed("backed offset overflow"))?;
@@ -1499,7 +1541,7 @@ fn validate_cut_refs(
     }
     for h in &art.handles {
         match h.kind {
-            DurableHandleKind::SharedRegion { region_idx } => {
+            DurableHandleKind::SharedRegion { region_idx, .. } => {
                 if (region_idx as usize) >= root_regions.len() {
                     return Err(RuntimeSnapshotError::Malformed("handle region_idx OOB"));
                 }
@@ -1510,6 +1552,11 @@ fn validate_cut_refs(
                 let Some(reg) = root_regions.get(region_idx as usize) else {
                     return Err(RuntimeSnapshotError::Malformed("post region_idx OOB"));
                 };
+                if reg.sealed_write {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "region post on sealed region",
+                    ));
+                }
                 let end = u64::from(off)
                     .checked_add(8)
                     .ok_or(RuntimeSnapshotError::Malformed("post offset overflow"))?;
@@ -1630,6 +1677,7 @@ mod tests {
             regions: vec![RegionSnap {
                 id: 1,
                 bytes: vec![0xEE; 2 * PAGE],
+                sealed_write: false,
             }],
             pipes: vec![PipeSnap {
                 id: 1,
@@ -1657,7 +1705,10 @@ mod tests {
                 DurableHandleSnap {
                     handle: 2,
                     name: Some("ring".into()),
-                    kind: DurableHandleKind::SharedRegion { region_idx: 0 },
+                    kind: DurableHandleKind::SharedRegion {
+                        region_idx: 0,
+                        writable: true,
+                    },
                 },
                 DurableHandleSnap {
                     handle: 3,
