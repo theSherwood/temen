@@ -1505,3 +1505,112 @@ block 0 () {{
         "tampered TAG_JIT unit_ir must fail closed on thaw, got {thaw_err:?}"
     );
 }
+
+#[test]
+fn jit_uninstall_reclaims_ref_func_slots_past_table_capacity() {
+    // A 2-function unit using `ref.func` reserves 2 dispatch slots on `compile_linked` plus 1 on
+    // `install`. In a 16-slot dispatch table (`table_log2 = 4`), looping 20 times must succeed
+    // once the guest uninstalls both `ref.func` slots and the entry slot each iteration.
+    let unit = parse(
+        r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (out_ptr: i64) {
+  s0 = ref.func 0
+  s1 = ref.func 1
+  s0_64 = i64.extend_i32_u s0
+  s1_64 = i64.extend_i32_u s1
+  i64.store out_ptr s0_64 offset=0
+  i64.store out_ptr s1_64 offset=8
+  v = i64.const 21
+  r = call.dyn (i64) -> (i64) s1 (v)
+  return r
+}
+}
+func (i64) -> (i64) {
+block 0 (x: i64) {
+  two = i64.const 2
+  r = i64.mul x two
+  return r
+}
+}
+"#,
+    );
+    let unit_bytes = encode_module(&unit);
+    let u_off = 16384u64;
+    let sym_off = 24576u64;
+    let out_off = 32768u64;
+    let mut host_m = parse(&format!(
+        r#"
+memory 16
+import 0 "vm_jit_compile_linked" (i64, i64, i64, i64) -> (i64)
+import 1 "vm_jit_install" (i64) -> (i64)
+import 2 "vm_jit_uninstall" (i64) -> (i64)
+import 3 "vm_jit_release" (i64) -> (i64)
+
+func () -> (i64) {{
+block 0 () {{
+  i0 = i64.const 0
+  acc0 = i64.const 0
+  br 1 (i0, acc0)
+}}
+block 1 (i: i64, acc: i64) {{
+  lim = i64.const 20
+  done = i64.ge_s i lim
+  br_if done 3 (acc) 2 (i, acc)
+}}
+block 2 (i: i64, acc: i64) {{
+  uptr = i64.const {u_off}
+  ulen = i64.const {u_len}
+  sptr = i64.const {sym_off}
+  slen = i64.const 1
+  code = call.import 0 (uptr, ulen, sptr, slen)
+  slot = call.import 1 (code)
+  _rel = call.import 3 (code)
+  slot32 = i32.wrap_i64 slot
+  outp = i64.const {out_off}
+  res = call.dyn (i64) -> (i64) slot32 (outp)
+  rf0 = i64.load outp offset=0
+  rf1 = i64.load outp offset=8
+  u0 = call.import 2 (rf0)
+  u1 = call.import 2 (rf1)
+  u2 = call.import 2 (slot)
+  sum_u = i64.add u0 u1
+  sum_u2 = i64.add sum_u u2
+  acc1 = i64.add acc res
+  acc2 = i64.add acc1 sum_u2
+  one = i64.const 1
+  i1 = i64.add i one
+  br 1 (i1, acc2)
+}}
+block 3 (acc: i64) {{
+  return acc
+}}
+}}
+"#,
+        u_len = unit_bytes.len(),
+    ));
+    push_bytes(&mut host_m, u_off, &unit_bytes);
+    push_bytes(&mut host_m, sym_off, &[0u8]); // empty symtab (count = 0)
+
+    run_all_engines(
+        &host_m,
+        &[],
+        |mode, _| {
+            let mut cfg = RunConfig {
+                mode,
+                ..RunConfig::default()
+            }
+            .with_jit_config(JitGrantConfig::new(4).with_quota(64, 1 << 20));
+            cfg.limits = Limits::default();
+            cfg
+        },
+        |tag, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![20 * 42]),
+                "{tag}: Jit.uninstall must reclaim ref.func slots past 16-slot table capacity"
+            );
+        },
+    );
+}

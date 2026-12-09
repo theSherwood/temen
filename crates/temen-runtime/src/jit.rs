@@ -321,6 +321,9 @@ pub struct RuntimeJitTable {
     pub units: Vec<Option<Arc<RuntimeJitUnit>>>,
     /// Live `Jit.install` occupancy (`slot -> unit_idx` within `self.units`).
     pub installed: BTreeMap<u32, u32>,
+    /// Live unit-own `ref.func` dispatch slots (`slot -> unit_idx` within `self.units`) that can
+    /// be reclaimed individually via `Jit.uninstall(slot)` once unreachable.
+    pub ref_slots: BTreeMap<u32, u32>,
 }
 
 impl RuntimeJitTable {
@@ -333,6 +336,7 @@ impl RuntimeJitTable {
             hosts_threads: cfg.hosts_threads,
             units: Vec::new(),
             installed: BTreeMap::new(),
+            ref_slots: BTreeMap::new(),
         }
     }
 }
@@ -459,19 +463,20 @@ impl DomainJitState {
     /// invalidating suspended fibers. Returns the number of reclaimed units.
     pub fn compact(&mut self, live_handles: &std::collections::BTreeSet<(usize, u32)>) -> usize {
         let mut freed = 0usize;
-        let mut cancel_slots: Vec<u32> = Vec::new();
         for (ti, tbl) in self.tables.iter_mut().enumerate() {
             let installed: std::collections::BTreeSet<u32> =
                 tbl.installed.values().copied().collect();
+            let live_ref_units: std::collections::BTreeSet<u32> =
+                tbl.ref_slots.values().copied().collect();
             for (ui, slot) in tbl.units.iter_mut().enumerate() {
                 let ui32 = ui as u32;
-                if live_handles.contains(&(ti, ui32)) || installed.contains(&ui32) {
+                if live_handles.contains(&(ti, ui32))
+                    || installed.contains(&ui32)
+                    || live_ref_units.contains(&ui32)
+                {
                     continue;
                 }
                 if let Some(unit) = slot.take() {
-                    if let Some(ref ref_slots) = unit.ref_slots {
-                        cancel_slots.extend_from_slice(ref_slots);
-                    }
                     if let Some(reg_idx) = unit.unit_id.checked_sub(self.base_unit_count) {
                         if let Some(reg_slot) = self.unit_registry.get_mut(reg_idx as usize) {
                             *reg_slot = None;
@@ -480,10 +485,6 @@ impl DomainJitState {
                     freed += 1;
                 }
             }
-        }
-        if !cancel_slots.is_empty() {
-            self.cancel_ref_slots(&cancel_slots);
-            self.table_gen = self.table_gen.wrapping_add(1);
         }
         freed
     }
@@ -610,6 +611,11 @@ impl DomainJitState {
         self.unit_registry.push(Some(Arc::clone(&unit)));
         let tbl = &mut self.tables[table_idx];
         let unit_idx = tbl.units.len() as u32;
+        if let Some(ref slots) = unit.ref_slots {
+            for &s in slots {
+                tbl.ref_slots.insert(s, unit_idx);
+            }
+        }
         tbl.units.push(Some(unit));
         unit_idx
     }
@@ -669,12 +675,13 @@ impl DomainJitState {
         ok
     }
 
-    /// Uninstall `slot` owned by `table_idx`. Returns `true` if `slot` was occupied by this table.
+    /// Uninstall `slot` owned by `table_idx` (either a `Jit.install` entry slot or a unit-own
+    /// `ref.func` slot). Returns `true` if `slot` was occupied by this table.
     pub fn uninstall_slot(&mut self, table_idx: usize, slot: u32) -> bool {
         let Some(tbl) = self.tables.get_mut(table_idx) else {
             return false;
         };
-        if tbl.installed.remove(&slot).is_none() {
+        if tbl.installed.remove(&slot).is_none() && tbl.ref_slots.remove(&slot).is_none() {
             return false;
         }
         let removed = if let Some(ref btbl) = self.bytecode_fn_table {
@@ -730,22 +737,35 @@ impl DomainJitState {
                 hosts_threads: t.hosts_threads,
                 units: Vec::new(),
                 installed: BTreeMap::new(),
+                ref_slots: BTreeMap::new(),
             });
         }
         // Replay units in `unit_id` order so `unit_registry` and `BytecodeFnTable`/`KernelFnTable`
         // assign identical `unit_id`s, re-register fresh per-domain PIC GOTs, and reserve identical
-        // `ref_slots`.
+        // still-live `ref_slots`.
         for u in self.unit_registry.iter().flatten() {
+            // Locate which table and local unit index own `u`.
+            let (owner, owner_u_idx) = self
+                .tables
+                .iter()
+                .enumerate()
+                .find_map(|(ti, t)| {
+                    t.units.iter().enumerate().find_map(|(ui, tu)| {
+                        (tu.as_ref()?.unit_id == u.unit_id).then_some((ti, ui as u32))
+                    })
+                })
+                .unwrap_or((0, 0));
             if let Some(ref slots) = u.ref_slots {
                 let _ = next.reserve_exact_ref_slots(slots);
             }
-            // Locate which table owns `u`.
-            let owner = self
-                .tables
-                .iter()
-                .position(|t| t.units.iter().flatten().any(|tu| tu.unit_id == u.unit_id))
-                .unwrap_or(0);
             next.commit_unit(owner, Arc::clone(u));
+            if let Some(ref slots) = u.ref_slots {
+                for &s in slots {
+                    if self.tables[owner].ref_slots.get(&s) != Some(&owner_u_idx) {
+                        let _ = next.uninstall_slot(owner, s);
+                    }
+                }
+            }
         }
         for (ti, t) in self.tables.iter().enumerate() {
             for (&slot, &unit_idx) in &t.installed {
@@ -846,6 +866,7 @@ impl DomainJitState {
                 hosts_threads,
                 units: Vec::with_capacity(tsnap.units.len()),
                 installed: BTreeMap::new(),
+                ref_slots: BTreeMap::new(),
             });
             for usnap in &tsnap.units {
                 let m = temen_encode::decode_module(&usnap.unit_ir).map_err(|_| {
