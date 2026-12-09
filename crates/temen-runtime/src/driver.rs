@@ -18,8 +18,8 @@ use crate::jit::{DomainJitState, JitGrantConfig, RuntimeJitTable};
 use crate::mem::BytecodeMem;
 use crate::powerbox::{
     dispatch_cap_call, execute_fork_bytecode, execute_replace_image, execute_spawn_process,
-    materialize_grant, try_fast_cap_call, CapEntry, CapKind, CoopSpawn, DispatchOutcome,
-    FastCapOutcome, PendingAnimatedCall, PendingLiveCall, Powerbox, Runtime, WaitCheck,
+    materialize_grant, CapEntry, CapKind, CoopSpawn, DispatchOutcome, PendingAnimatedCall,
+    PendingLiveCall, Powerbox, Runtime, SlowDispatchOutcome, WaitCheck,
 };
 use crate::{CapHandler, CapResult, Engine, RunConfig, RunMode};
 use temen_bytecode::{
@@ -804,10 +804,6 @@ pub struct DomainWorld {
     pub(crate) has_external_powerbox: bool,
     pub(crate) powerbox: EpochLock<Powerbox>,
     pub(crate) jit: RwLock<DomainJitState>,
-    /// Monotonic counter bumped whenever compiled JIT units may be dropped (`replace_jit_state` or
-    /// quiescent `compact_jit`), allowing Cranelift `Jit.invoke` to validate cached `(tramp, got)`
-    /// without locking `self.jit` or cloning `Arc<RuntimeJitUnit>` (`#2954`).
-    pub(crate) jit_epoch: AtomicU64,
     /// Lock-free mirror of `jit.bytecode_fn_table.is_some()` so non-JIT/non-PIC bytecode steps
     /// skip locking `self.jit` on every host boundary.
     pub(crate) has_bytecode_fn_table: AtomicBool,
@@ -1807,7 +1803,6 @@ impl DomainWorld {
             has_external_powerbox,
             powerbox: EpochLock::new(powerbox),
             jit: RwLock::new(jit_state),
-            jit_epoch: AtomicU64::new(0),
             has_bytecode_fn_table: AtomicBool::new(has_bytecode_fn_table),
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
@@ -1923,7 +1918,6 @@ impl DomainWorld {
             has_external_powerbox,
             powerbox: EpochLock::new(powerbox),
             jit: RwLock::new(jit_state),
-            jit_epoch: AtomicU64::new(0),
             has_bytecode_fn_table: AtomicBool::new(has_bytecode_fn_table),
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
@@ -2203,7 +2197,7 @@ impl DomainWorld {
     pub(crate) fn replace_jit_state(&self, new_jit: DomainJitState) {
         let has_tbl = new_jit.bytecode_fn_table.is_some();
         *self.jit.write().unwrap_or_else(|e| e.into_inner()) = new_jit;
-        self.jit_epoch.fetch_add(1, Ordering::Release);
+        let _ = self.powerbox.lock_mut();
         self.has_bytecode_fn_table.store(has_tbl, Ordering::Release);
     }
 
@@ -4231,13 +4225,6 @@ impl DomainWorld {
         self.image_epoch.load(Ordering::Acquire)
     }
 
-    /// Current JIT-table invalidation epoch (bumped on `replace_jit_state` / `compact_jit`).
-    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-    #[inline]
-    pub(crate) fn jit_epoch(&self) -> u64 {
-        self.jit_epoch.load(Ordering::Acquire)
-    }
-
     /// Snapshot `(image_epoch, kernel_mem)` atomically under `image.read()` so `CraneliftBridge`
     /// can resolve `GuestMem` on every `call.cap` without locking `image` or cloning `Arc` (`#2954`).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -4246,7 +4233,13 @@ impl DomainWorld {
     ) -> (u64, Option<Arc<temen_jit::kernel_engine::KernelMemory>>) {
         let guard = self.image.read().unwrap_or_else(|e| e.into_inner());
         let epoch = self.image_epoch.load(Ordering::Acquire);
-        (epoch, guard.kernel_mem.clone())
+        (
+            epoch,
+            guard
+                .has_guest_mem()
+                .then(|| guard.kernel_mem.clone())
+                .flatten(),
+        )
     }
 
     /// Clone an owned `Arc<dyn GuestMem>` handle for the domain's memory (`None` if memoryless).
@@ -7244,22 +7237,28 @@ fn step_carrier_once(
                         .map(|m| m.as_ref() as &dyn GuestMem);
                     let mut fast_out = [0i64; 8];
                     let nres_usize = usize::from(nresults);
-                    let fast_hit = if nres_usize <= fast_out.len() {
-                        try_fast_cap_call(
-                            world,
-                            task.ctx,
-                            handle,
-                            type_id,
-                            op,
-                            task.exec.cap_args(nargs),
-                            &mut fast_out[..nres_usize],
-                            mem,
-                        )
+                    let out_slice = if nres_usize <= fast_out.len() {
+                        &mut fast_out[..nres_usize]
                     } else {
-                        None
+                        &mut []
                     };
-                    match fast_hit {
-                        Some(FastCapOutcome::Ready) => {
+                    match dispatch_cap_call(
+                        world,
+                        carrier_id,
+                        task.ctx,
+                        task.kind,
+                        handle,
+                        type_id,
+                        op,
+                        task.exec.cap_args(nargs),
+                        nresults,
+                        out_slice,
+                        fuel,
+                        &mut task.tls,
+                        parallel,
+                        mem,
+                    ) {
+                        DispatchOutcome::Ready => {
                             let pf = world.domain.poll_flags();
                             if pf.0 == 0 {
                                 task.exec.deliver_results(&fast_out[..nres_usize]);
@@ -7267,28 +7266,13 @@ fn step_carrier_once(
                             }
                             CapResult::ReadyInline(fast_out, nresults)
                         }
-                        Some(FastCapOutcome::Trap(t)) => CapResult::Kernel(CapOutcome::Trap(t)),
-                        Some(FastCapOutcome::Deferred(res)) => *res,
+                        DispatchOutcome::Trap(t) => CapResult::Kernel(CapOutcome::Trap(t)),
                         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-                        Some(FastCapOutcome::InvokeUnit { .. }) => {
+                        DispatchOutcome::InvokeJitFast { .. } => {
                             unreachable!("Engine::Bytecode never caches Cranelift trampolines")
                         }
-                        None => match dispatch_cap_call(
-                            world,
-                            carrier_id,
-                            task.ctx,
-                            task.kind,
-                            handle,
-                            type_id,
-                            op,
-                            task.exec.cap_args(nargs),
-                            nresults,
-                            fuel,
-                            &mut task.tls,
-                            parallel,
-                            mem,
-                        ) {
-                            DispatchOutcome::InvokeJitUnit { unit, .. } => {
+                        DispatchOutcome::Slow(slow) => match *slow {
+                            SlowDispatchOutcome::InvokeJitUnit { unit, .. } => {
                                 let args_copy = task.exec.cap_args_copy();
                                 let invoke_args = &args_copy[1..nargs as usize];
                                 if allow_coop_yields {
@@ -7336,7 +7320,7 @@ fn step_carrier_once(
                                 }
                                 continue;
                             }
-                            DispatchOutcome::CloneCaller {
+                            SlowDispatchOutcome::CloneCaller {
                                 server,
                                 twin_domain,
                                 reply_orig,
@@ -7353,7 +7337,7 @@ fn step_carrier_once(
                                 );
                                 CapResult::Kernel(CapOutcome::Ready(vec![reply]))
                             }
-                            DispatchOutcome::Result(res) => res,
+                            SlowDispatchOutcome::Result(res) => res,
                         },
                     }
                 };
@@ -9701,6 +9685,13 @@ pub(crate) fn resume_inline_bytecode(
                     .bytecode_mem
                     .as_ref()
                     .map(|m| m.as_ref() as &dyn GuestMem);
+                let mut fast_out = [0i64; 8];
+                let nres_usize = usize::from(nresults);
+                let out_slice = if nres_usize <= fast_out.len() {
+                    &mut fast_out[..nres_usize]
+                } else {
+                    &mut []
+                };
                 let cap_res = match dispatch_cap_call(
                     target_world,
                     carrier_id,
@@ -9711,40 +9702,53 @@ pub(crate) fn resume_inline_bytecode(
                     op,
                     exec.cap_args(nargs),
                     nresults,
+                    out_slice,
                     fuel,
                     tls,
                     parallel,
                     mem,
                 ) {
-                    DispatchOutcome::InvokeJitUnit { unit, .. } => {
-                        let Some(unit_code) = unit.code.as_bytecode().cloned() else {
-                            return InlineOutcome::Trapped(Trap::CapFault);
-                        };
-                        let args_copy = exec.cap_args_copy();
-                        if let Err(t) = exec.push_invoke_frame(
-                            unit_code,
-                            unit.unit_id,
-                            &args_copy[1..nargs as usize],
-                            cfg.max_call_depth,
-                        ) {
-                            return InlineOutcome::Trapped(t);
-                        }
+                    DispatchOutcome::Ready => {
+                        target_world.maybe_activate_pending_freeze();
+                        exec.deliver_results(&fast_out[..nres_usize]);
                         continue;
                     }
-                    DispatchOutcome::CloneCaller {
-                        server,
-                        twin_domain,
-                        reply_orig,
-                        ..
-                    } => {
-                        if let Some(srv) = target_world.runtime.world_of(server) {
-                            srv.abandon_serve_twin(twin_domain.0 as i32);
-                        }
-                        CapResult::Kernel(CapOutcome::Ready(vec![
-                            reply_orig.unwrap_or(temen_ir::errno::EAGAIN)
-                        ]))
+                    DispatchOutcome::Trap(t) => return InlineOutcome::Trapped(t),
+                    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                    DispatchOutcome::InvokeJitFast { .. } => {
+                        unreachable!("Engine::Bytecode never caches Cranelift trampolines")
                     }
-                    DispatchOutcome::Result(res) => res,
+                    DispatchOutcome::Slow(slow) => match *slow {
+                        SlowDispatchOutcome::InvokeJitUnit { unit, .. } => {
+                            let Some(unit_code) = unit.code.as_bytecode().cloned() else {
+                                return InlineOutcome::Trapped(Trap::CapFault);
+                            };
+                            let args_copy = exec.cap_args_copy();
+                            if let Err(t) = exec.push_invoke_frame(
+                                unit_code,
+                                unit.unit_id,
+                                &args_copy[1..nargs as usize],
+                                cfg.max_call_depth,
+                            ) {
+                                return InlineOutcome::Trapped(t);
+                            }
+                            continue;
+                        }
+                        SlowDispatchOutcome::CloneCaller {
+                            server,
+                            twin_domain,
+                            reply_orig,
+                            ..
+                        } => {
+                            if let Some(srv) = target_world.runtime.world_of(server) {
+                                srv.abandon_serve_twin(twin_domain.0 as i32);
+                            }
+                            CapResult::Kernel(CapOutcome::Ready(vec![
+                                reply_orig.unwrap_or(temen_ir::errno::EAGAIN)
+                            ]))
+                        }
+                        SlowDispatchOutcome::Result(res) => res,
+                    },
                 };
                 match cap_res {
                     CapResult::ReadyInline(vals, len) => {
@@ -11922,7 +11926,7 @@ impl DomainSession {
             .unwrap_or_else(|e| e.into_inner())
             .compact(&live_handles);
         if reclaimed > 0 {
-            self.world.jit_epoch.fetch_add(1, Ordering::Release);
+            let _ = self.world.powerbox.lock_mut();
         }
         reclaimed
     }

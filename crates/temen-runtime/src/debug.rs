@@ -37,7 +37,7 @@ use crate::driver::{
 use crate::mem::BytecodeMem;
 use crate::powerbox::{
     classify_cap_for_replay, dispatch_cap_call, execute_fork_bytecode, execute_replace_image,
-    execute_spawn_process, DispatchOutcome, Powerbox,
+    execute_spawn_process, DispatchOutcome, Powerbox, SlowDispatchOutcome,
 };
 use crate::{CapResult, Engine, RunConfig, RunMode};
 
@@ -3022,6 +3022,13 @@ impl RuntimeDebugSession {
                     }
                 }
                 let mem_arc = task.world.guest_mem_arc();
+                let mut fast_out = [0i64; 8];
+                let nres_usize = usize::from(nresults);
+                let out_slice = if nres_usize <= fast_out.len() {
+                    &mut fast_out[..nres_usize]
+                } else {
+                    &mut []
+                };
                 let cap_res = match dispatch_cap_call(
                     &task.world,
                     carrier_id,
@@ -3032,54 +3039,63 @@ impl RuntimeDebugSession {
                     op,
                     task.exec.cap_args(nargs),
                     nresults,
+                    out_slice,
                     &mut task.fuel,
                     &mut task.tls,
                     false,
                     mem_arc.as_deref(),
                 ) {
-                    DispatchOutcome::InvokeJitUnit { unit, .. } => {
-                        let Some(unit_code) = unit.code.as_bytecode().cloned() else {
-                            return self.handle_task_finished(
-                                task,
-                                ContextExit::Trapped(Trap::CapFault),
-                                root_id,
-                            );
-                        };
-                        let args_copy = task.exec.cap_args_copy();
-                        if let Err(t) = task.exec.push_invoke_frame(
-                            unit_code,
-                            unit.unit_id,
-                            &args_copy[1..nargs as usize],
-                            DEFAULT_MAX_CALL_DEPTH,
-                        ) {
-                            return self.handle_task_finished(
-                                task,
-                                ContextExit::Trapped(t),
-                                root_id,
-                            );
-                        }
-                        self.runnable.push_back(task);
-                        self.maybe_checkpoint();
-                        return DebugStop::Step;
+                    DispatchOutcome::Ready => CapResult::ReadyInline(fast_out, nresults),
+                    DispatchOutcome::Trap(t) => CapResult::Kernel(CapOutcome::Trap(t)),
+                    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                    DispatchOutcome::InvokeJitFast { .. } => {
+                        unreachable!("Engine::Bytecode never caches Cranelift trampolines")
                     }
-                    DispatchOutcome::CloneCaller {
-                        server,
-                        twin_domain,
-                        reply_orig,
-                        reply_twin,
-                    } => {
-                        let reply = crate::powerbox::execute_clone_caller_bytecode(
-                            &task.world,
-                            &task.exec,
-                            task.tls,
+                    DispatchOutcome::Slow(slow) => match *slow {
+                        SlowDispatchOutcome::InvokeJitUnit { unit, .. } => {
+                            let Some(unit_code) = unit.code.as_bytecode().cloned() else {
+                                return self.handle_task_finished(
+                                    task,
+                                    ContextExit::Trapped(Trap::CapFault),
+                                    root_id,
+                                );
+                            };
+                            let args_copy = task.exec.cap_args_copy();
+                            if let Err(t) = task.exec.push_invoke_frame(
+                                unit_code,
+                                unit.unit_id,
+                                &args_copy[1..nargs as usize],
+                                DEFAULT_MAX_CALL_DEPTH,
+                            ) {
+                                return self.handle_task_finished(
+                                    task,
+                                    ContextExit::Trapped(t),
+                                    root_id,
+                                );
+                            }
+                            self.runnable.push_back(task);
+                            self.maybe_checkpoint();
+                            return DebugStop::Step;
+                        }
+                        SlowDispatchOutcome::CloneCaller {
                             server,
                             twin_domain,
                             reply_orig,
                             reply_twin,
-                        );
-                        CapResult::Kernel(CapOutcome::Ready(vec![reply]))
-                    }
-                    DispatchOutcome::Result(res) => res,
+                        } => {
+                            let reply = crate::powerbox::execute_clone_caller_bytecode(
+                                &task.world,
+                                &task.exec,
+                                task.tls,
+                                server,
+                                twin_domain,
+                                reply_orig,
+                                reply_twin,
+                            );
+                            CapResult::Kernel(CapOutcome::Ready(vec![reply]))
+                        }
+                        SlowDispatchOutcome::Result(res) => res,
+                    },
                 };
                 match cap_res {
                     CapResult::ReplaceImage(plan) => {

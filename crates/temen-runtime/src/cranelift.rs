@@ -27,7 +27,7 @@ use crate::driver::{
 };
 use crate::powerbox::{
     dispatch_cap_call, execute_fork_cranelift, execute_replace_image, execute_spawn_process,
-    try_fast_cap_call, DispatchOutcome, FastCapOutcome,
+    DispatchOutcome, SlowDispatchOutcome,
 };
 use crate::{CapResult, Engine};
 
@@ -1490,60 +1490,13 @@ impl KernelBridge for CraneliftBridge {
         let slow_mem;
         let mem_ref: Option<&dyn GuestMem> = if self.world.image_epoch() == self.cached_image_epoch
         {
-            self.cached_kmem
-                .as_deref()
-                .filter(|km| km.window_size() > 0)
-                .map(|km| km as &dyn GuestMem)
+            self.cached_kmem.as_deref().map(|km| km as &dyn GuestMem)
         } else {
             slow_mem = self.world.guest_mem_arc();
             slow_mem.as_deref()
         };
-        if let Some(fast) = try_fast_cap_call(
+        match dispatch_cap_call(
             &self.world,
-            ctx,
-            handle,
-            type_id,
-            op,
-            args,
-            results,
-            mem_ref,
-        ) {
-            match fast {
-                FastCapOutcome::Ready => {
-                    let pf = self.world.domain.poll_flags();
-                    if pf.0 != 0 {
-                        self.cap_call_post_poll(pf, fuel)?;
-                    }
-                    return Ok(BridgeCapOutcome::Ready);
-                }
-                FastCapOutcome::InvokeUnit { tramp, got } => {
-                    return Ok(BridgeCapOutcome::InvokeUnit {
-                        tramp,
-                        args_offset: 1,
-                        got,
-                    });
-                }
-                FastCapOutcome::Trap(t) => return Err(t),
-                FastCapOutcome::Deferred(res) => {
-                    return self.cap_call_slow(
-                        Some(*res),
-                        carrier_id,
-                        ctx,
-                        kind,
-                        handle,
-                        type_id,
-                        op,
-                        args,
-                        results,
-                        upcall_depth,
-                        fuel,
-                        carrier_tls,
-                    );
-                }
-            }
-        }
-        self.cap_call_slow(
-            None,
             carrier_id,
             ctx,
             kind,
@@ -1551,11 +1504,41 @@ impl KernelBridge for CraneliftBridge {
             type_id,
             op,
             args,
+            results.len() as u8,
             results,
-            upcall_depth,
             fuel,
             carrier_tls,
-        )
+            true,
+            mem_ref,
+        ) {
+            DispatchOutcome::Ready => {
+                let pf = self.world.domain.poll_flags();
+                if pf.0 != 0 {
+                    self.cap_call_post_poll(pf, fuel)?;
+                }
+                Ok(BridgeCapOutcome::Ready)
+            }
+            DispatchOutcome::InvokeJitFast { tramp, got } => Ok(BridgeCapOutcome::InvokeUnit {
+                tramp,
+                args_offset: 1,
+                got,
+            }),
+            DispatchOutcome::Trap(t) => Err(t),
+            DispatchOutcome::Slow(slow) => self.cap_call_slow(
+                Some(*slow),
+                carrier_id,
+                ctx,
+                kind,
+                handle,
+                type_id,
+                op,
+                args,
+                results,
+                upcall_depth,
+                fuel,
+                carrier_tls,
+            ),
+        }
     }
 
     fn demand_page_miss(&self, off: u64, len: u64, flags: u64) -> Result<(), Trap> {
@@ -1581,7 +1564,7 @@ impl CraneliftBridge {
     #[allow(clippy::too_many_arguments)]
     fn cap_call_slow(
         &self,
-        mut pending_res: Option<CapResult>,
+        mut pending_slow: Option<SlowDispatchOutcome>,
         carrier_id: CarrierId,
         ctx: ContextId,
         kind: ContextKind,
@@ -1595,16 +1578,13 @@ impl CraneliftBridge {
         carrier_tls: &mut i64,
     ) -> Result<BridgeCapOutcome, Trap> {
         loop {
-            let cap_res = if let Some(res) = pending_res.take() {
-                res
+            let slow = if let Some(s) = pending_slow.take() {
+                s
             } else {
                 let slow_mem;
                 let mem_ref: Option<&dyn GuestMem> =
                     if self.world.image_epoch() == self.cached_image_epoch {
-                        self.cached_kmem
-                            .as_deref()
-                            .filter(|km| km.window_size() > 0)
-                            .map(|km| km as &dyn GuestMem)
+                        self.cached_kmem.as_deref().map(|km| km as &dyn GuestMem)
                     } else {
                         slow_mem = self.world.guest_mem_arc();
                         slow_mem.as_deref()
@@ -1619,38 +1599,57 @@ impl CraneliftBridge {
                     op,
                     args,
                     results.len() as u8,
+                    results,
                     fuel,
                     carrier_tls,
                     true,
                     mem_ref,
                 ) {
-                    DispatchOutcome::InvokeJitUnit { unit, got } => {
-                        let tramp = unit
-                            .code
-                            .as_cranelift()
-                            .map(|c| c.entry_trampoline_addr())
-                            .ok_or(Trap::CapFault)?;
+                    DispatchOutcome::Ready => {
+                        let pf = self.world.domain.poll_flags();
+                        if pf.0 != 0 {
+                            self.cap_call_post_poll(pf, fuel)?;
+                        }
+                        return Ok(BridgeCapOutcome::Ready);
+                    }
+                    DispatchOutcome::InvokeJitFast { tramp, got } => {
                         return Ok(BridgeCapOutcome::InvokeUnit {
                             tramp,
                             args_offset: 1,
                             got,
                         });
                     }
-                    DispatchOutcome::CloneCaller {
-                        server,
-                        twin_domain,
-                        reply_orig,
-                        ..
-                    } => {
-                        if let Some(srv) = self.world.runtime.world_of(server) {
-                            srv.abandon_serve_twin(twin_domain.0 as i32);
-                        }
-                        CapResult::Kernel(CapOutcome::Ready(vec![
-                            reply_orig.unwrap_or(temen_ir::errno::ENOSYS)
-                        ]))
-                    }
-                    DispatchOutcome::Result(res) => res,
+                    DispatchOutcome::Trap(t) => return Err(t),
+                    DispatchOutcome::Slow(s) => *s,
                 }
+            };
+            let cap_res = match slow {
+                SlowDispatchOutcome::InvokeJitUnit { unit, got } => {
+                    let tramp = unit
+                        .code
+                        .as_cranelift()
+                        .map(|c| c.entry_trampoline_addr())
+                        .ok_or(Trap::CapFault)?;
+                    return Ok(BridgeCapOutcome::InvokeUnit {
+                        tramp,
+                        args_offset: 1,
+                        got,
+                    });
+                }
+                SlowDispatchOutcome::CloneCaller {
+                    server,
+                    twin_domain,
+                    reply_orig,
+                    ..
+                } => {
+                    if let Some(srv) = self.world.runtime.world_of(server) {
+                        srv.abandon_serve_twin(twin_domain.0 as i32);
+                    }
+                    CapResult::Kernel(CapOutcome::Ready(vec![
+                        reply_orig.unwrap_or(temen_ir::errno::ENOSYS)
+                    ]))
+                }
+                SlowDispatchOutcome::Result(res) => res,
             };
             match cap_res {
                 CapResult::ReplaceImage(plan) => match execute_replace_image(&self.world, *plan) {
@@ -1723,12 +1722,7 @@ impl CraneliftBridge {
                     }
                     let pf = self.world.domain.poll_flags();
                     if pf.0 != 0 {
-                        if pf.contains(PollFlags::FREEZE) {
-                            self.world.trigger_window_freeze();
-                        }
-                        if pf.contains(PollFlags::PAUSED) {
-                            self.wait_pause_gate(fuel)?;
-                        }
+                        self.cap_call_post_poll(pf, fuel)?;
                     }
                     return Ok(BridgeCapOutcome::Ready);
                 }
@@ -1740,12 +1734,7 @@ impl CraneliftBridge {
                     }
                     let pf = self.world.domain.poll_flags();
                     if pf.0 != 0 {
-                        if pf.contains(PollFlags::FREEZE) {
-                            self.world.trigger_window_freeze();
-                        }
-                        if pf.contains(PollFlags::PAUSED) {
-                            self.wait_pause_gate(fuel)?;
-                        }
+                        self.cap_call_post_poll(pf, fuel)?;
                     }
                     return Ok(BridgeCapOutcome::Ready);
                 }
