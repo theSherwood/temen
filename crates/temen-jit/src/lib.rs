@@ -583,7 +583,7 @@ pub(crate) fn libcalls() -> [(&'static str, *const u8); 14] {
     ]
 }
 
-#[cfg(any(unix, all(test, not(loom))))]
+#[cfg_attr(loom, allow(dead_code))]
 pub(crate) fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, JitError> {
     use cranelift_codegen::settings::{self, Configurable};
     let mut flags = settings::builder();
@@ -597,6 +597,79 @@ pub(crate) fn jit_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, JitErr
         .map_err(|e| JitError::Backend(e.to_string()))?
         .finish(settings::Flags::new(flags))
         .map_err(|e| JitError::Backend(e.to_string()))
+}
+
+/// Evaluate `work(i, &mut worker_state)` for `i in 0..n` across available CPU cores when
+/// `n >= 16`, returning results in deterministic `0..n` order. Stops workers promptly on the
+/// first `Err` and resumes panics cleanly on the calling thread.
+#[cfg_attr(loom, allow(dead_code))]
+pub(crate) fn par_try_map<S, T: Send, E: Send>(
+    n: usize,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(usize, &mut S) -> Result<T, E> + Sync,
+) -> Result<Vec<T>, E> {
+    let workers = if n >= 16 {
+        std::thread::available_parallelism()
+            .map_or(1, |p| p.get())
+            .clamp(1, n)
+    } else {
+        1
+    };
+    if workers == 1 {
+        let mut state = init();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(work(i, &mut state)?);
+        }
+        return Ok(out);
+    }
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let shards: Vec<Result<Vec<(usize, T)>, E>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut state = init();
+                    let mut local = Vec::new();
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        match work(i, &mut state) {
+                            Ok(val) => local.push((i, val)),
+                            Err(e) => {
+                                failed.store(true, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(local)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(res) => res,
+                Err(p) => std::panic::resume_unwind(p),
+            })
+            .collect()
+    });
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for shard in shards {
+        for (i, val) in shard? {
+            slots[i] = Some(val);
+        }
+    }
+    Ok(slots
+        .into_iter()
+        .map(|s| s.expect("par_try_map populated all indices"))
+        .collect())
 }
 
 #[cfg(any(unix, windows))]
