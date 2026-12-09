@@ -602,6 +602,12 @@ pub struct RunConfig {
     /// any handle absent from the powerbox (`Named::Forged`) traps `CapFault` instead of falling
     /// through to `caps` (enforces I2 for `Host`-translated runs).
     pub strict_powerbox: bool,
+    /// §10.2 direct handoff (`#2490` / `#2852`): when `true` (default), a live-offer call or
+    /// demand-page fault targeting a server parked in an empty untimed `svc.wait` runs a
+    /// statically proven never-parking handler inline on the caller's carrier instead of waking
+    /// the server thread, deferring the `svc.wait` wake until `HANDOFF_WAKE_BOUND` or caller
+    /// park/exit. Set `false` to force the queued transport for differential testing.
+    pub handoff: bool,
 }
 
 /// Optional factory for guest-minted §13 `SharedRegion` backings (`AddressSpace.create_region`).
@@ -693,6 +699,7 @@ impl Default for RunConfig {
             durable_run: None,
             region_factory: None,
             strict_powerbox: false,
+            handoff: true,
         }
     }
 }

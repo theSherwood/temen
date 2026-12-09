@@ -257,7 +257,7 @@ fn reacquire_carrier_lane(is_aborted: impl FnMut() -> bool) -> bool {
 }
 
 /// Bridge from `temen_jit::kernel_engine` thunks into the shared [`DomainWorld`].
-struct CraneliftBridge {
+pub(crate) struct CraneliftBridge {
     world: Arc<DomainWorld>,
     /// Domain whose budget pays for fuel refills (caller domain for animated/pure offers).
     fuel_world: Arc<DomainWorld>,
@@ -275,8 +275,16 @@ struct CraneliftBridge {
     cached_kmem: Option<Arc<KernelMemory>>,
 }
 
+struct DeferredHandoffFlushGuard<'a>(&'a temen_kernel::WaitIndex);
+
+impl Drop for DeferredHandoffFlushGuard<'_> {
+    fn drop(&mut self) {
+        crate::powerbox::flush_carrier_deferred_handoffs(self.0);
+    }
+}
+
 impl CraneliftBridge {
-    fn new(world: Arc<DomainWorld>) -> CraneliftBridge {
+    pub(crate) fn new(world: Arc<DomainWorld>) -> CraneliftBridge {
         let fuel_world = Arc::clone(&world);
         Self::new_with(
             world,
@@ -658,6 +666,7 @@ impl KernelBridge for CraneliftBridge {
             if self.caller_ended() {
                 return Err(Trap::Killed);
             }
+            crate::powerbox::flush_carrier_deferred_handoffs(&self.world.waits);
             match self.world.waits.register_futex_checked(
                 key,
                 spec,
@@ -1161,16 +1170,7 @@ impl KernelBridge for CraneliftBridge {
             Err(_) => return Err(Trap::FiberFault),
         };
         let shadow_base = self.world.durable_shadow_base(durable_slot);
-        let bridge: Arc<dyn KernelBridge> = {
-            let mut slot = self
-                .world
-                .cached_kernel_bridge
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            Arc::clone(
-                slot.get_or_insert_with(|| Arc::new(CraneliftBridge::new(Arc::clone(&self.world)))),
-            )
-        };
+        let bridge = self.world.cached_kernel_bridge();
         let kfiber = KernelFiber::try_new_with_table(
             entry_compiled,
             entry_func,
@@ -1772,6 +1772,13 @@ impl CraneliftBridge {
                         kind,
                         interruptible,
                     };
+                    crate::powerbox::flush_carrier_deferred_handoffs(&self.world.waits);
+                    let is_handoff_wait = key == WaitKey::Object(self.world.serve.inbox_waitable())
+                        && dl_ns.is_none()
+                        && !self.world.domain.has_shadow_arena()
+                        && !matches!(kind, ContextKind::GuestFiber | ContextKind::ServeHandler(_));
+                    let handoff_guard = is_handoff_wait
+                        .then(|| self.world.serve.enter_handoff_wait_guard(carrier_tls));
                     match self.world.waits.register_object_checked(
                         key,
                         spec,
@@ -1786,6 +1793,7 @@ impl CraneliftBridge {
                         || owner_world.domain.is_interrupt_pending(),
                     ) {
                         RegisteredPark::Immediate(_) => {
+                            drop(handoff_guard);
                             let pf = self.world.domain.poll_flags();
                             if pf.contains(PollFlags::ENDED) || pf.contains(PollFlags::KILL) {
                                 return Err(self.terminal_fallback());
@@ -1839,18 +1847,22 @@ impl CraneliftBridge {
                             }
                         }
                         RegisteredPark::Paused => {
+                            drop(handoff_guard);
                             self.wait_pause_gate(fuel)?;
                         }
                         RegisteredPark::Revoked => {
+                            drop(handoff_guard);
                             return Err(self.terminal_fallback());
                         }
                         RegisteredPark::Interrupted => {
+                            drop(handoff_guard);
                             if let Some(outcome) = self.resolve_cap_interrupt(upcall_depth, fuel)? {
                                 return Ok(outcome);
                             }
                         }
                         RegisteredPark::Parked { slot, decision } => {
                             if matches!(kind, ContextKind::ServeHandler(_)) {
+                                drop(handoff_guard);
                                 PENDING_SERVE_PARK.with(|c| {
                                     *c.borrow_mut() = Some((key, slot, deadline, true));
                                 });
@@ -1864,6 +1876,7 @@ impl CraneliftBridge {
                             } else if decision == ParkDecision::YieldFiber
                                 && !(type_id == temen_ir::cap_id::INSTANTIATOR && op == 1)
                             {
+                                drop(handoff_guard);
                                 {
                                     let mut fibers = owner_world
                                         .fibers
@@ -1892,6 +1905,7 @@ impl CraneliftBridge {
                             } else {
                                 let reason =
                                     self.block_carrier_on_slot(key, ctx, &slot, deadline, fuel)?;
+                                drop(handoff_guard);
                                 match reason {
                                     WakeReason::Paused => {
                                         self.wait_pause_gate(fuel)?;
@@ -1971,18 +1985,26 @@ impl CraneliftBridge {
                     }
                 }
             }
-            let (ctx, _) = current_ctx_and_kind();
+            let (carrier_id, ctx, _) = current_carrier_ctx_and_kind();
             loop {
-                match crate::powerbox::enqueue_page_fault(&self.world, fault_addr) {
+                match crate::powerbox::enqueue_page_fault(
+                    &self.world,
+                    fault_addr,
+                    Some((carrier_id, true)),
+                ) {
                     Err(t) => {
                         self.world.record_fault_addr(fault_addr);
                         return Err(t);
+                    }
+                    Ok(crate::powerbox::PageFaultEnqueue::Supplied) => {
+                        break;
                     }
                     Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
                         std::thread::yield_now();
                         continue;
                     }
                     Ok(crate::powerbox::PageFaultEnqueue::Parked(key, reply)) => {
+                        crate::powerbox::flush_carrier_deferred_handoffs(&self.world.waits);
                         // §2.2 / #3166: always block the whole vCPU carrier (never yield
                         // `FIBER_PARKED` even when a `KernelFiber` is executing on this thread).
                         let spec = WaiterSpec {
@@ -2204,21 +2226,25 @@ pub(crate) fn run_cranelift_inline(
 ) -> Result<Vec<i64>, Trap> {
     let img = target_world.image();
     let compiled = match img.engine {
-        Engine::Cranelift(ref c) => Arc::clone(c),
+        Engine::Cranelift(ref c) => c,
         Engine::Bytecode(_) => unreachable!(),
     };
-    let kmem = Arc::clone(
-        img.kernel_mem
-            .as_ref()
-            .expect("Engine::Cranelift initializes KernelMemory"),
-    );
-    let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge::new_with(
-        Arc::clone(target_world),
-        Arc::clone(fuel_world),
-        single_busy.cloned(),
-        None,
-        Arc::new(AtomicBool::new(false)),
-    ));
+    let kmem = img
+        .kernel_mem
+        .as_ref()
+        .expect("Engine::Cranelift initializes KernelMemory");
+    let bridge: Arc<dyn KernelBridge> =
+        if Arc::ptr_eq(target_world, fuel_world) && single_busy.is_none() {
+            target_world.cached_kernel_bridge()
+        } else {
+            Arc::new(CraneliftBridge::new_with(
+                Arc::clone(target_world),
+                Arc::clone(fuel_world),
+                single_busy.cloned(),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            ))
+        };
     let pushed_serve = matches!(ctx_kind, ContextKind::ServeHandler(_));
     if pushed_serve {
         let (ctx, _) = current_ctx_and_kind();
@@ -2230,7 +2256,7 @@ pub(crate) fn run_cranelift_inline(
     compiled.run_animated_entry_with_table(
         func_idx,
         args,
-        &kmem,
+        kmem,
         target_world.domain.poll_word(),
         fuel,
         tls,
@@ -2304,6 +2330,7 @@ pub(crate) fn run_cranelift_held_activation(
     args: &[i64],
     fuel_loan: &mut u64,
 ) -> crate::HeldCallOutcome {
+    let _flush_guard = DeferredHandoffFlushGuard(&world.waits);
     let Some(gate) = world.held.clone() else {
         return crate::HeldCallOutcome::Failed(temen_ir::errno::EINVAL);
     };
@@ -2582,6 +2609,10 @@ pub(crate) fn run_cranelift_serve(
     let mut served = 0i64;
 
     loop {
+        let handoff_n = world.serve.take_handoff_served();
+        if handoff_n > 0 {
+            served = served.saturating_add(handoff_n.min(i64::MAX as u64) as i64);
+        }
         // 1. Resume any ready parked `ServeHandler` owned by this carrier.
         let ready_handler = {
             let mut map = world
@@ -2751,8 +2782,7 @@ pub(crate) fn run_cranelift_serve(
                 drop(img);
                 let fn_table = world.kernel_fn_table();
                 let shadow_base = world.durable_shadow_base(durable_slot);
-                let bridge: Arc<dyn KernelBridge> =
-                    Arc::new(CraneliftBridge::new(Arc::clone(world)));
+                let bridge = world.cached_kernel_bridge();
                 let kfiber = match KernelFiber::try_new_serve(
                     compiled,
                     func_idx,
@@ -2912,6 +2942,7 @@ pub(crate) fn run_cranelift_serve(
                     }
                     continue;
                 }
+                crate::powerbox::flush_carrier_deferred_handoffs(&world.waits);
                 let epoch = world.runtime.doorbell_epoch();
                 let inbox_key = WaitKey::Object(world.serve.inbox_waitable());
                 let spec = WaiterSpec {
@@ -3220,6 +3251,7 @@ fn run_cranelift_entry_inner(
     completion: EntryCompletion,
     initial_lane: Option<LaneGuard>,
 ) -> ContextExit {
+    let _flush_guard = DeferredHandoffFlushGuard(&world.waits);
     let lane_guard = match initial_lane {
         Some(g) => g,
         None => match LaneGuard::acquire_blocking(&world.budgets, world.domain.budget, || {

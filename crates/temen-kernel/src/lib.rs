@@ -45,7 +45,10 @@ pub use domain::{
     NoopLifecycleHooks,
 };
 pub use mem::{BackedRun, GuestMem, HostMemCaps, PageProt, PageRun, SharedBacking, SliceGuestMem};
-pub use serve::{ServeQueue, SvcNotifier, SvcReply, SvcReplySlot, SvcRequest, SVC_QUEUE_CAP};
+pub use serve::{
+    HandoffWaitGuard, HandoffWaitToken, ServeQueue, SvcNotifier, SvcReply, SvcReplySlot,
+    SvcRequest, HANDOFF_WAKE_BOUND, SVC_QUEUE_CAP,
+};
 pub use sync::{EpochLock, EpochMutGuard, EpochReadGuard};
 pub use temen_ir::Value;
 pub use trust::{

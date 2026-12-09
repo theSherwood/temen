@@ -18,12 +18,16 @@
 
 use std::collections::VecDeque;
 
-use crate::sync::{lock_unpoisoned, Arc, Mutex};
+use crate::sync::{lock_unpoisoned, wait_unpoisoned, Arc, Condvar, Mutex};
 use crate::types::{CallId, DomainId, Trap, WaitKey, WaitableId, WakeReason};
 use crate::wait::WaitIndex;
 
 /// Bounded per-domain live-serve inbox capacity (matches `OFFER_TRANSPORT.md` and `temen-interp`).
 pub const SVC_QUEUE_CAP: usize = 64;
+
+/// Maximum number of direct-handoff dispatches deferred before waking the parked `svc.wait`
+/// waiter (`#2852` liveness bound: a caller that never parks cannot starve the server's own loop).
+pub const HANDOFF_WAKE_BOUND: u64 = 1024;
 
 /// Reply delivered from a server domain's `ServeHandler` back to a parked live-offer caller.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -129,12 +133,76 @@ struct ServeQueueInner {
     client_gone: bool,
     /// Optional doorbell registered via `self.svc_notify(post_handle)` (`#3270`).
     notifier: Option<std::sync::Arc<dyn SvcNotifier>>,
+    /// Carriers parked in an empty untimed `svc.wait` eligible for §10.2 direct handoff (`#2490`).
+    handoff_waiters: usize,
+    /// True when the single primary waiter (`handoff_tls` owner) is still parked.
+    handoff_primary: bool,
+    /// Serving vCPU's `vcpu.tls` word shared with direct-handoff handlers (`#2742`).
+    handoff_tls: i64,
+    /// Exclusive lock on this domain's world while a caller runs a never-parking handler inline
+    /// via §10.2 direct handoff (Invariant 6: one world per domain).
+    handoff_active: bool,
+    /// Number of direct-handoff dispatches not yet reported by `svc.wait` (`#2852`).
+    handoff_served: u64,
+    /// Count of `leave_handoff_wait` callers blocked on `handoff_done` awaiting `handoff_active == false`.
+    handoff_wait_clear: usize,
+}
+
+/// RAII guard registering a carrier parked in an empty untimed `svc.wait` as eligible for §10.2
+/// direct handoff (`#2490` / `#2852`), synchronizing on drop if a handoff is active (Invariant 6),
+/// and propagating any `vcpu.tls` update back to the serving carrier (`#2742`).
+pub struct HandoffWaitGuard<'a> {
+    queue: &'a ServeQueue,
+    tls: &'a mut i64,
+    primary: bool,
+}
+
+impl Drop for HandoffWaitGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(updated) = self.queue.leave_handoff_wait(self.primary) {
+            *self.tls = updated;
+        }
+    }
+}
+
+/// Owned counterpart of [`HandoffWaitGuard`] for parked bytecode tasks (`CarrierTask`).
+pub struct HandoffWaitToken {
+    queue: Arc<ServeQueue>,
+    primary: bool,
+    left: bool,
+}
+
+impl HandoffWaitToken {
+    pub fn enter(queue: &Arc<ServeQueue>, tls: i64) -> Self {
+        let primary = queue.enter_handoff_wait(tls);
+        Self {
+            queue: Arc::clone(queue),
+            primary,
+            left: false,
+        }
+    }
+
+    pub fn leave(mut self, tls: &mut i64) {
+        self.left = true;
+        if let Some(updated) = self.queue.leave_handoff_wait(self.primary) {
+            *tls = updated;
+        }
+    }
+}
+
+impl Drop for HandoffWaitToken {
+    fn drop(&mut self) {
+        if !self.left {
+            let _ = self.queue.leave_handoff_wait(self.primary);
+        }
+    }
 }
 
 /// Per-domain live-callee serve inbox (`svc.poll` / `svc.wait`).
 pub struct ServeQueue {
     inbox_waitable: WaitableId,
     inner: Mutex<ServeQueueInner>,
+    handoff_done: Condvar,
 }
 
 impl ServeQueue {
@@ -150,7 +218,14 @@ impl ServeQueue {
                 had_clients: false,
                 client_gone: false,
                 notifier: None,
+                handoff_waiters: 0,
+                handoff_primary: false,
+                handoff_tls: 0,
+                handoff_active: false,
+                handoff_served: 0,
+                handoff_wait_clear: 0,
             }),
+            handoff_done: Condvar::new(),
         })
     }
 
@@ -164,7 +239,7 @@ impl ServeQueue {
     ) {
         let fire_now = {
             let mut g = lock_unpoisoned(&self.inner);
-            let pending = !g.queue.is_empty() || g.client_gone || g.closed;
+            let pending = !g.queue.is_empty() || g.client_gone || g.closed || g.handoff_served > 0;
             g.notifier = if g.closed { None } else { notifier.clone() };
             notifier.is_some() && pending
         };
@@ -258,11 +333,143 @@ impl ServeQueue {
         g.had_clients && g.live_clients == 0 && g.queue.is_empty()
     }
 
-    /// True if the queue is currently empty, open, and has no pending `#1217` client-gone token
+    /// Mark this carrier as parked in an empty untimed `svc.wait` eligible for §10.2 direct
+    /// handoff, returning an RAII guard that calls [`Self::leave_handoff_wait`] on drop and writes
+    /// back any `vcpu.tls` mutations performed by handed-off handlers.
+    pub fn enter_handoff_wait_guard<'a>(&'a self, tls: &'a mut i64) -> HandoffWaitGuard<'a> {
+        let primary = self.enter_handoff_wait(*tls);
+        HandoffWaitGuard {
+            queue: self,
+            tls,
+            primary,
+        }
+    }
+
+    /// Register an empty untimed `svc.wait` waiter eligible for §10.2 direct handoff.
+    /// Returns `true` if this waiter became the primary waiter owning `handoff_tls`.
+    pub fn enter_handoff_wait(&self, tls: i64) -> bool {
+        let mut g = lock_unpoisoned(&self.inner);
+        let primary = g.handoff_waiters == 0;
+        if primary {
+            g.handoff_primary = true;
+            g.handoff_tls = tls;
+        }
+        g.handoff_waiters = g.handoff_waiters.saturating_add(1);
+        primary
+    }
+
+    /// Unregister an empty untimed `svc.wait` waiter and wait if a direct handoff is currently
+    /// executing against this domain's world (Invariant 6: one world per domain).
+    /// Returns `Some(updated_tls)` when `primary` is `true`.
+    pub fn leave_handoff_wait(&self, primary: bool) -> Option<i64> {
+        let mut g = lock_unpoisoned(&self.inner);
+        g.handoff_waiters = g.handoff_waiters.saturating_sub(1);
+        while g.handoff_active {
+            g.handoff_wait_clear += 1;
+            g = wait_unpoisoned(&self.handoff_done, g);
+            g.handoff_wait_clear -= 1;
+        }
+        if primary {
+            g.handoff_primary = false;
+            Some(g.handoff_tls)
+        } else {
+            None
+        }
+    }
+
+    /// Attempt to claim exclusive §10.2 direct-handoff access to a server parked in an empty
+    /// untimed `svc.wait`. Returns `Some(server_tls)` if claimed, or `None` if the server is
+    /// closed, busy, has multiple waiters, has queued/in-flight work, has a `svc_notify` doorbell,
+    /// or has no handoff-eligible waiter.
+    pub fn try_claim_handoff(&self) -> Option<i64> {
+        let mut g = lock_unpoisoned(&self.inner);
+        if g.closed
+            || g.handoff_waiters != 1
+            || !g.handoff_primary
+            || g.handoff_active
+            || !g.queue.is_empty()
+            || !g.in_flight.is_empty()
+            || g.client_gone
+            || g.notifier.is_some()
+        {
+            return None;
+        }
+        g.handoff_active = true;
+        Some(g.handoff_tls)
+    }
+
+    /// Release exclusive §10.2 direct-handoff access, crediting `served_delta` to `svc.wait` and
+    /// writing back the serving vCPU's updated `tls` word.
+    ///
+    /// Implements `#2852` deferred wake: returns `true` if the `svc.wait` wake was deferred (the
+    /// caller MUST flush via [`Self::flush_handoff_wake`] before parking or exiting), or `false`
+    /// if the server was woken immediately (because `force_wake`, `HANDOFF_WAKE_BOUND`, queued
+    /// work, `client_gone`, or `closed` fired).
+    pub fn release_handoff(
+        &self,
+        waits: &WaitIndex,
+        served_delta: u64,
+        force_wake: bool,
+        tls: i64,
+    ) -> bool {
+        let (wake_inbox, deferred, notify_cv) = {
+            let mut g = lock_unpoisoned(&self.inner);
+            debug_assert!(g.handoff_active);
+            g.handoff_active = false;
+            g.handoff_tls = tls;
+            g.handoff_served = g.handoff_served.saturating_add(served_delta);
+            let notify_cv = g.handoff_wait_clear > 0;
+            let must_wake = force_wake
+                || g.closed
+                || g.client_gone
+                || !g.queue.is_empty()
+                || g.handoff_waiters == 0
+                || g.handoff_served >= HANDOFF_WAKE_BOUND;
+            let has_event =
+                g.handoff_served > 0 || !g.queue.is_empty() || g.client_gone || g.closed;
+            if must_wake && has_event {
+                (true, false, notify_cv)
+            } else {
+                (false, g.handoff_served > 0, notify_cv)
+            }
+        };
+        if notify_cv {
+            self.handoff_done.notify_all();
+        }
+        if wake_inbox {
+            waits.notify_all(WaitKey::Object(self.inbox_waitable), WakeReason::Ready);
+        }
+        deferred
+    }
+
+    /// Flush a previously deferred `#2852` direct-handoff wake before the caller parks or exits.
+    pub fn flush_handoff_wake(&self, waits: &WaitIndex) {
+        let wake = {
+            let g = lock_unpoisoned(&self.inner);
+            !g.handoff_active && g.handoff_served > 0
+        };
+        if wake {
+            waits.notify_all(WaitKey::Object(self.inbox_waitable), WakeReason::Ready);
+        }
+    }
+
+    /// Take and zero the accumulated direct-handoff served count for `svc.wait` / `svc.poll`.
+    pub fn take_handoff_served(&self) -> u64 {
+        let mut g = lock_unpoisoned(&self.inner);
+        let n = g.handoff_served;
+        g.handoff_served = 0;
+        n
+    }
+
+    /// True if the queue is currently empty, open, has no pending `#1217` client-gone token, and
+    /// has no unreported direct-handoff count — or while a direct handoff is actively running
     /// (safe to use inside `WaitIndex::register_object`).
     pub fn should_wait_inbox(&self) -> bool {
         let g = lock_unpoisoned(&self.inner);
-        !g.closed && g.queue.is_empty() && !g.client_gone
+        if g.handoff_active {
+            return true;
+        }
+        !g.closed && g.queue.is_empty() && !g.client_gone && g.handoff_served == 0
     }
 
     /// True if this serve queue has been closed (server domain ended).

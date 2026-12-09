@@ -5,7 +5,7 @@
 //! Cooperative & Parallel, and `Engine::Cranelift`) per Invariant 15. Reuses
 //! `temen_ir::handles::Table` for generational handle tracking on both capabilities and children.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -401,7 +401,19 @@ impl PageSink {
         let Some(pm) = pager_mem else {
             return errno::EFAULT;
         };
-        let mut buf = vec![0u8; self.page_len as usize];
+        let len = self.page_len as usize;
+        if len <= 4096 {
+            let mut stack_buf = [0u8; 4096];
+            let slice = &mut stack_buf[..len];
+            if pm.read_bytes(src, slice).is_err() {
+                return errno::EFAULT;
+            }
+            if child.supply_demand_page(self.page_base, slice) {
+                return value;
+            }
+            return errno::EFAULT;
+        }
+        let mut buf = vec![0u8; len];
         if pm.read_bytes(src, &mut buf).is_err() {
             return errno::EFAULT;
         }
@@ -409,6 +421,41 @@ impl PageSink {
             value
         } else {
             errno::EFAULT
+        }
+    }
+}
+
+thread_local! {
+    /// Per-carrier list of target [`ServeQueue`]s whose `#2852` direct-handoff wake was deferred
+    /// (deduplicated by `Weak::ptr_eq`). Flushed before this carrier blocks, polls child exit, or
+    /// exits so a server parked in `svc.wait` is never stranded.
+    static DEFERRED_HANDOFFS: RefCell<Vec<Weak<ServeQueue>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn record_deferred_handoff(queue: &Arc<ServeQueue>) {
+    let weak = Arc::downgrade(queue);
+    DEFERRED_HANDOFFS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if !list.iter().any(|w| Weak::ptr_eq(w, &weak)) {
+            list.push(weak);
+        }
+    });
+}
+
+/// Flush all `#2852` deferred direct-handoff wakes accumulated by the current carrier thread.
+///
+/// Must be called before blocking on any waitable/doorbell, polling child status, or exiting a
+/// carrier so servers whose `svc.wait` wake was deferred observe their served count promptly.
+#[inline]
+pub(crate) fn flush_carrier_deferred_handoffs(waits: &WaitIndex) {
+    let has_any = DEFERRED_HANDOFFS.with(|cell| !cell.borrow().is_empty());
+    if !has_any {
+        return;
+    }
+    let pending = DEFERRED_HANDOFFS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    for w in pending {
+        if let Some(q) = w.upgrade() {
+            q.flush_handoff_wake(waits);
         }
     }
 }
@@ -667,6 +714,8 @@ pub struct Runtime {
     /// `has_in_flight_offloads()` (including ABA on `carrier_state`).
     pub(crate) carrier_wake_seq: Arc<AtomicU64>,
     pub(crate) has_deadline: AtomicBool,
+    /// §10.2 direct handoff toggle shared across root and all §14 children (`#2490`).
+    handoff: AtomicBool,
     #[cfg(target_family = "wasm")]
     pub(crate) wasm_clock_ns: AtomicU64,
     process_threads: Mutex<Vec<(Option<DomainId>, crate::parallel::CarrierJoinHandle)>>,
@@ -790,10 +839,20 @@ impl Runtime {
             carrier_state,
             carrier_wake_seq,
             has_deadline: AtomicBool::new(false),
+            handoff: AtomicBool::new(true),
             #[cfg(target_family = "wasm")]
             wasm_clock_ns: AtomicU64::new(0),
             process_threads: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn set_handoff(&self, on: bool) {
+        self.handoff.store(on, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn handoff(&self) -> bool {
+        self.handoff.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set_parallel_platform(&self, p: crate::ParallelPlatform) {
@@ -1042,6 +1101,7 @@ impl Runtime {
     /// Block the cooperative Carrier until an external wake (`WaitIndex::notify`, `interrupt_parks`,
     /// `set_paused(false)`, `end`, `kill`) advances the doorbell past `seen_epoch`.
     pub(crate) fn wait_doorbell(&self, seen_epoch: u64) {
+        flush_carrier_deferred_handoffs(&self.waits);
         let (lock, cv) = &*self.coop_doorbell;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         while state.0 == seen_epoch {
@@ -1057,6 +1117,7 @@ impl Runtime {
         seen_epoch: u64,
         mut can_deadlock: impl FnMut() -> bool,
     ) -> Result<(), Trap> {
+        flush_carrier_deferred_handoffs(&self.waits);
         let (lock, cv) = &*self.coop_doorbell;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 != seen_epoch {
@@ -1107,6 +1168,7 @@ impl Runtime {
     /// Block the cooperative Carrier until either the doorbell advances past `seen_epoch` or
     /// `dur` elapses.
     pub(crate) fn wait_doorbell_timeout(&self, seen_epoch: u64, dur: std::time::Duration) {
+        flush_carrier_deferred_handoffs(&self.waits);
         #[cfg(not(target_family = "wasm"))]
         {
             let (lock, cv) = &*self.coop_doorbell;
@@ -1282,6 +1344,7 @@ impl Runtime {
         slot: &temen_kernel::WaitSlot,
         timeout: std::time::Duration,
     ) -> Option<WakeReason> {
+        flush_carrier_deferred_handoffs(&self.waits);
         if let Some(p) = self.parallel_platform.get() {
             return slot.wait_timeout_blocking_with_clock(timeout, p.now_ns);
         }
@@ -3753,6 +3816,10 @@ fn dispatch_self(
                 if crate::durable::is_window_unwinding(world) {
                     return CapOutcome::Ready(vec![0]);
                 }
+                let handoff_n = world.serve.take_handoff_served();
+                if handoff_n > 0 {
+                    served = served.saturating_add(handoff_n.min(i64::MAX as u64) as i64);
+                }
                 match world.serve.try_pop() {
                     Ok(Some(req)) => {
                         match run_serve_request(world, carrier_id, req, fuel, tls, parallel) {
@@ -4425,21 +4492,176 @@ fn run_serve_request(
     ))
 }
 
+/// RAII guard owning exclusive `ServeQueue::handoff_active` across a §10.2 direct-handoff
+/// dispatch (`#2490` / `#2852`). Defaults to `served_delta = 0, force_wake = true` so traps or
+/// unexpected unwinds always wake the server promptly; normal completion updates `served_delta = 1`
+/// and `force_wake = false` to permit `#2852` deferred wakes.
+struct ActiveHandoffGuard<'a> {
+    serve: &'a Arc<ServeQueue>,
+    waits: &'a WaitIndex,
+    served_delta: u64,
+    force_wake: bool,
+    tls: i64,
+    released: bool,
+}
+
+impl ActiveHandoffGuard<'_> {
+    #[inline]
+    fn finish(mut self, served_delta: u64, force_wake: bool, tls: i64) {
+        self.released = true;
+        let deferred = self
+            .serve
+            .release_handoff(self.waits, served_delta, force_wake, tls);
+        if deferred {
+            record_deferred_handoff(self.serve);
+        }
+    }
+}
+
+impl Drop for ActiveHandoffGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            let deferred = self.serve.release_handoff(
+                self.waits,
+                self.served_delta,
+                self.force_wake,
+                self.tls,
+            );
+            if deferred {
+                record_deferred_handoff(self.serve);
+            }
+        }
+    }
+}
+
+/// Unified §10.2 direct-handoff executor shared by live-offer calls (`invoke_live_offer`) and
+/// demand-page faults (`enqueue_page_fault`) across both `Engine::Cranelift` and `Engine::Bytecode`
+/// (`#2490` / `#2852`, Invariant 15).
+///
+/// Returns `None` when direct handoff is disabled or ineligible (caller falls back to the queued
+/// `ServeQueue` path). When claimed, runs `func_idx` inline on the caller's carrier burning
+/// `target_world`'s fuel, invokes `on_return` while `target_world` is still exclusively held
+/// (Invariant 6), and releases the handoff with `#2852` deferred-wake batching.
+#[allow(clippy::too_many_arguments)]
+fn try_direct_handoff_with<R, F>(
+    caller_world: &Arc<DomainWorld>,
+    target_world: &Arc<DomainWorld>,
+    func_idx: u32,
+    args: &[i64],
+    result_types: Option<&[ValType]>,
+    carrier_id: CarrierId,
+    parallel: bool,
+    on_return: F,
+) -> Option<Result<R, Trap>>
+where
+    F: FnOnce(&Arc<DomainWorld>, Vec<i64>) -> R,
+{
+    if !caller_world.runtime.handoff()
+        || target_world.domain.id == caller_world.domain.id
+        || target_world.domain.has_shadow_arena()
+        || target_world.has_external_powerbox
+        || target_world.has_pager()
+        || !target_world.handler_never_parks(func_idx)
+        || !target_world.domain.poll_flags().is_empty()
+    {
+        return None;
+    }
+    let server_tls = target_world.serve.try_claim_handoff()?;
+    let guard = ActiveHandoffGuard {
+        serve: &target_world.serve,
+        waits: &target_world.waits,
+        served_delta: 0,
+        force_wake: true,
+        tls: server_tls,
+        released: false,
+    };
+
+    let mut handler_fuel = if target_world.metered {
+        let mut fc = FuelCell::metered(0);
+        if !target_world.draw_fuel(&mut fc) {
+            target_world.finish_domain(ContextExit::Trapped(Trap::OutOfFuel));
+            guard.finish(0, true, server_tls);
+            return Some(Err(Trap::OutOfFuel));
+        }
+        fc
+    } else {
+        FuelCell::unlimited()
+    };
+
+    let mut handler_tls = server_tls;
+    let outcome = run_inline_func(
+        target_world,
+        target_world,
+        func_idx,
+        args,
+        &mut handler_fuel,
+        &mut handler_tls,
+        carrier_id,
+        parallel,
+        None,
+        ContextKind::ServeHandler(temen_kernel::CallId(0)),
+        None,
+        false,
+    );
+
+    if target_world.metered {
+        target_world.refund_fuel(&mut handler_fuel);
+    }
+
+    match outcome {
+        InlineOutcome::Returned(mut vals) => {
+            if !vals.is_empty() {
+                if let Some(tys) = result_types {
+                    for (v, &ty) in vals.iter_mut().zip(tys) {
+                        if ty == ValType::I32 {
+                            *v = i64::from(*v as i32);
+                        }
+                    }
+                } else {
+                    let img = target_world.image();
+                    for (v, ty) in vals.iter_mut().zip(img.engine.func_result_types(func_idx)) {
+                        if ty == ValType::I32 {
+                            *v = i64::from(*v as i32);
+                        }
+                    }
+                }
+            }
+            let out = on_return(target_world, vals);
+            guard.finish(1, false, handler_tls);
+            Some(Ok(out))
+        }
+        InlineOutcome::Trapped(t) => {
+            // Invariant 6: a trap inside a ServeHandler ends the server domain.
+            target_world.finish_domain(ContextExit::Trapped(t));
+            guard.finish(0, true, handler_tls);
+            Some(Err(t))
+        }
+        InlineOutcome::Parked { .. } => {
+            unreachable!("handler_never_parks handler parked during direct handoff")
+        }
+    }
+}
+
 /// Result of attempting to route a child's §2.2 recoverable page fault to its bound pager.
 pub(crate) enum PageFaultEnqueue {
+    /// Pager supplied the faulted page inline via §10.2 direct handoff (`#2490`).
+    Supplied,
     /// Request enqueued on the pager's `ServeQueue`; caller blocks until `reply_slot` settles.
     Parked(WaitKey, Arc<SvcReplySlot>),
     /// Pager's `ServeQueue` is momentarily full (`-EAGAIN` backpressure); yield and retry.
     Retry,
 }
 
-/// §2.2: enqueue a recoverable demand-page fault at child-relative `addr` onto `child_world`'s
-/// bound pager domain, registering its [`PageSink`] before enqueue so `run_serve_request` can
-/// never miss the sink. Returns `Err(Trap::MemoryFault)` if the child has no pager, `addr` is
-/// outside `[null_guard, demand_limit)`, or the pager domain has ended (`-EPIPE`).
+/// §2.2: route a recoverable demand-page fault at child-relative `addr` to `child_world`'s
+/// bound pager domain — taking §10.2 direct handoff (`#2490`) when `handoff_ctx` is provided and
+/// the pager is parked in an empty untimed `svc.wait`, otherwise registering its [`PageSink`]
+/// before enqueue so `run_serve_request` can never miss the sink. Returns `Err(Trap::MemoryFault)`
+/// if the child has no pager, `addr` is outside `[null_guard, demand_limit)`, or the pager domain
+/// has ended (`-EPIPE`) or refused the page.
 pub(crate) fn enqueue_page_fault(
     child_world: &Arc<DomainWorld>,
     addr: u64,
+    handoff_ctx: Option<(CarrierId, bool)>,
 ) -> Result<PageFaultEnqueue, Trap> {
     let Some((pager_world, export_idx)) = child_world.pager_target() else {
         return Err(Trap::MemoryFault);
@@ -4456,6 +4678,43 @@ pub(crate) fn enqueue_page_fault(
     let page_base = (addr / page) * page;
     let page_len = page.min(demand_limit - page_base);
     let page_off = addr - page_base;
+
+    if let Some((carrier_id, parallel)) = handoff_ctx {
+        let pager_func = pager_world
+            .image()
+            .engine
+            .impl_exports()
+            .get(export_idx as usize)
+            .and_then(|imp| imp.ops.first().copied());
+        if let Some(func_idx) = pager_func {
+            let fault_args = [addr as i64];
+            if let Some(res) = try_direct_handoff_with(
+                child_world,
+                &pager_world,
+                func_idx,
+                &fault_args,
+                Some(&[ValType::I64]),
+                carrier_id,
+                parallel,
+                |pw, vals| {
+                    let reply_val = vals.first().copied().unwrap_or(errno::EFAULT);
+                    let sink = PageSink {
+                        child_world: Arc::downgrade(child_world),
+                        page_base,
+                        page_len,
+                        page_off,
+                    };
+                    let pm = pw.guest_mem_arc();
+                    sink.supply(reply_val, pm.as_deref())
+                },
+            ) {
+                return match res {
+                    Ok(settled) if settled >= 0 => Ok(PageFaultEnqueue::Supplied),
+                    Ok(_) | Err(_) => Err(Trap::MemoryFault),
+                };
+            }
+        }
+    }
 
     let reply_waitable = child_world.runtime.alloc_waitable();
     let sink_id = reply_waitable.0;
@@ -6355,6 +6614,7 @@ fn dispatch_instantiator(world: &Arc<DomainWorld>, op: u32, args: &[i64]) -> Cap
 
         // op 2: `poll(child_or_thread) -> 0 (running) | 1 (returned) | 2 (trapped) | -EBADF`
         2 => {
+            flush_carrier_deferred_handoffs(&world.waits);
             let child_h = *args.first().unwrap_or(&0) as i32;
             world.poll_child_or_thread(child_h)
         }
@@ -7654,6 +7914,54 @@ fn invoke_live_offer(
             reply_slot,
         }) => (reply_waitable, reply_slot),
         _ => {
+            let has_cap_params = op_sig.is_some_and(|ft| ft.params.contains(&ValType::Cap));
+            let allow_handoff = !matches!(kind, ContextKind::GuestFiber);
+            let res_tys = op_sig.map(|ft| ft.results.as_slice());
+
+            let finish_handoff = |res: Result<Vec<i64>, Trap>| -> SlowDispatchOutcome {
+                SlowDispatchOutcome::Result(match res {
+                    Ok(mut vals) => {
+                        if let Some(ft) = op_sig {
+                            if ft.results.contains(&ValType::Cap) {
+                                if let Err(err) = translate_cap_slots(
+                                    &live.target,
+                                    caller_world,
+                                    &ft.results,
+                                    &mut vals,
+                                ) {
+                                    return SlowDispatchOutcome::Result(CapResult::Kernel(
+                                        translate_cap_err(op_sig, nresults, err),
+                                    ));
+                                }
+                            }
+                        }
+                        if vals.len() == 1 {
+                            CapResult::ready1(vals[0])
+                        } else {
+                            CapResult::Kernel(CapOutcome::Ready(vals))
+                        }
+                    }
+                    Err(_) => CapResult::Kernel(live_offer_err(op_sig, nresults, errno::EBADF)),
+                })
+            };
+
+            // Fast §10.2 direct handoff when no `ValType::Cap` parameters need translation
+            // (zero `Vec` clone and skips redundant `is_closed()` lock on the hot path, `#2490` / `#2852`).
+            if allow_handoff && !has_cap_params {
+                if let Some(res) = try_direct_handoff_with(
+                    caller_world,
+                    &live.target,
+                    func_idx,
+                    args,
+                    res_tys,
+                    carrier_id,
+                    parallel,
+                    |_, vals| vals,
+                ) {
+                    return finish_handoff(res);
+                }
+            }
+
             if live.target.serve.is_closed() {
                 return SlowDispatchOutcome::Result(CapResult::Kernel(live_offer_err(
                     op_sig,
@@ -7661,9 +7969,11 @@ fn invoke_live_offer(
                     errno::EBADF,
                 )));
             }
+
             // Translate `ValType::Cap` argument handles from caller into callee's table (Invariant 8).
             let mut call_args = args.to_vec();
-            let inserted = if let Some(ft) = op_sig {
+            let inserted = if has_cap_params {
+                let ft = op_sig.expect("has_cap_params implies op_sig");
                 match translate_cap_slots(caller_world, &live.target, &ft.params, &mut call_args) {
                     Ok(h) => h,
                     Err(err) => {
@@ -7675,6 +7985,22 @@ fn invoke_live_offer(
             } else {
                 Vec::new()
             };
+
+            if allow_handoff && has_cap_params {
+                if let Some(res) = try_direct_handoff_with(
+                    caller_world,
+                    &live.target,
+                    func_idx,
+                    &call_args,
+                    res_tys,
+                    carrier_id,
+                    parallel,
+                    |_, vals| vals,
+                ) {
+                    return finish_handoff(res);
+                }
+            }
+
             let reply_w = caller_world.runtime.alloc_waitable();
             match live.target.serve.enqueue_from_domain(
                 &caller_world.waits,
@@ -8081,15 +8407,15 @@ pub(crate) fn prepare_exec_image(
     }
 
     Ok(PreparedExecImage {
-        image: DomainImage {
-            engine: target_engine,
+        image: DomainImage::new(
+            target_engine,
             bytecode_mem,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             kernel_mem,
-            initial_mem_bytes: mem_bytes,
-            override_imports: None,
-            override_types: None,
-        },
+            mem_bytes,
+            None,
+            None,
+        ),
         powerbox: new_pb,
         remap_pairs,
         entry_func,
@@ -8369,15 +8695,15 @@ fn clone_bytecode_domain_inner(
     };
     late_hooks.set(twin.hooks);
 
-    let child_image = DomainImage {
-        engine: Engine::Bytecode(Arc::clone(code)),
-        bytecode_mem: child_bmem,
+    let child_image = DomainImage::new(
+        Engine::Bytecode(Arc::clone(code)),
+        child_bmem,
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        kernel_mem: None,
-        initial_mem_bytes: mem_bytes,
-        override_imports: None,
-        override_types: None,
-    };
+        None,
+        mem_bytes,
+        None,
+        None,
+    );
     let child_world = DomainWorld::from_prepared(
         Arc::clone(&parent.runtime),
         child_dom,
@@ -8580,14 +8906,14 @@ pub(crate) fn execute_fork_cranelift(
     };
     late_hooks.set(twin.hooks);
 
-    let child_image = DomainImage {
-        engine: Engine::Cranelift(compiled),
-        bytecode_mem: None,
-        kernel_mem: Some(child_kmem),
-        initial_mem_bytes: mem_bytes,
-        override_imports: None,
-        override_types: None,
-    };
+    let child_image = DomainImage::new(
+        Engine::Cranelift(compiled),
+        None,
+        Some(child_kmem),
+        mem_bytes,
+        None,
+        None,
+    );
     let child_world = DomainWorld::from_prepared(
         Arc::clone(&parent.runtime),
         child_dom,

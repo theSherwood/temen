@@ -755,3 +755,160 @@ fn loom_epoch_lock_rebind_never_caches_stale_under_new_epoch() {
         writer.join().unwrap();
     });
 }
+
+/// Model 11 (`#2852` / `#2490`): [`ServeQueue`] §10.2 direct handoff with deferred wake racing
+/// against server `enter_handoff_wait` + `register_object(..., || should_wait_inbox())` +
+/// `leave_handoff_wait`.
+///
+/// Proves:
+/// 1. Server NEVER loses a deferred handoff wake or hangs in `wait_blocking()`.
+/// 2. Server ALWAYS observes `served == 1` (either via `take_handoff_served()` or via the queued
+///    fallback if the caller missed `try_claim_handoff()`).
+#[test]
+fn loom_serve_queue_handoff_deferred_wake_never_strands_server() {
+    use crate::serve::ServeQueue;
+    use crate::types::WaitableId;
+
+    loom::model(|| {
+        let waits = Arc::new(WaitIndex::default());
+        let serve = ServeQueue::new(WaitableId(90));
+        let in_handler = Arc::new(AtomicU64::new(0));
+
+        let s_waits = Arc::clone(&waits);
+        let s_serve = Arc::clone(&serve);
+        let s_in = Arc::clone(&in_handler);
+        let server = thread::spawn(move || {
+            let mut server_tls = 5i64;
+            let guard = s_serve.enter_handoff_wait_guard(&mut server_tls);
+            let spec = WaiterSpec {
+                domain: DomainId(1),
+                ctx: ContextId(0),
+                kind: ContextKind::Root,
+                interruptible: true,
+            };
+            if let RegisteredPark::Parked { slot, .. } =
+                s_waits.register_object(WaitKey::Object(s_serve.inbox_waitable()), spec, || {
+                    s_serve.should_wait_inbox()
+                })
+            {
+                let _ = slot.wait_blocking();
+            }
+            drop(guard);
+            // After leaving handoff wait, no handoff handler may still be active (Invariant 6).
+            assert_eq!(s_in.load(Ordering::Acquire), 0);
+            let handoff_n = s_serve.take_handoff_served();
+            let mut total = handoff_n;
+            if handoff_n > 0 {
+                assert_eq!(server_tls, 77);
+            }
+            if let Ok(Some(_req)) = s_serve.try_pop() {
+                total += 1;
+            }
+            assert_eq!(total, 1);
+        });
+
+        let c_waits = Arc::clone(&waits);
+        let c_serve = Arc::clone(&serve);
+        let c_in = Arc::clone(&in_handler);
+        let caller = thread::spawn(move || {
+            if let Some(tls) = c_serve.try_claim_handoff() {
+                assert_eq!(tls, 5);
+                c_in.store(1, Ordering::Release);
+                c_in.store(0, Ordering::Release);
+                let deferred = c_serve.release_handoff(&c_waits, 1, false, 77);
+                if deferred {
+                    c_serve.flush_handoff_wake(&c_waits);
+                }
+            } else {
+                let _ = c_serve
+                    .enqueue(&c_waits, 0, 0, vec![], WaitableId(91))
+                    .expect("enqueue");
+            }
+        });
+
+        server.join().unwrap();
+        caller.join().unwrap();
+        assert_eq!(waits.total_parked(), 0);
+    });
+}
+
+/// Model 12 (`#2852` / Invariant 6): concurrent `enqueue` arriving while a caller holds
+/// `handoff_active == true` wakes the parked server, which MUST wait in `leave_handoff_wait` until
+/// the handoff caller finishes before resuming its world, and MUST observe both dispatches.
+#[test]
+fn loom_serve_queue_handoff_vs_concurrent_enqueue_mutual_exclusion() {
+    use crate::serve::ServeQueue;
+    use crate::types::WaitableId;
+
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(2);
+    b.check(|| {
+        let waits = Arc::new(WaitIndex::default());
+        let serve = ServeQueue::new(WaitableId(95));
+        let in_handler = Arc::new(AtomicU64::new(0));
+
+        // Server is already parked in `enter_handoff_wait` + registered on `inbox_waitable`.
+        let primary = serve.enter_handoff_wait(11);
+        assert!(primary);
+        let spec = WaiterSpec {
+            domain: DomainId(1),
+            ctx: ContextId(0),
+            kind: ContextKind::Root,
+            interruptible: true,
+        };
+        let srv_slot =
+            match waits.register_object(WaitKey::Object(serve.inbox_waitable()), spec, || {
+                serve.should_wait_inbox()
+            }) {
+                RegisteredPark::Parked { slot, .. } => slot,
+                _ => unreachable!("fresh empty queue must park"),
+            };
+
+        // Caller 1 claims handoff synchronously so all 3 threads race on release_handoff vs
+        // enqueue vs server wake + leave_handoff_wait.
+        assert_eq!(serve.try_claim_handoff(), Some(11));
+        in_handler.store(1, Ordering::Release);
+
+        let s_serve = Arc::clone(&serve);
+        let s_in = Arc::clone(&in_handler);
+        let server = thread::spawn(move || {
+            let _ = srv_slot.wait_blocking();
+            let updated_tls = s_serve.leave_handoff_wait(primary);
+            assert_eq!(updated_tls, Some(99));
+            assert_eq!(
+                s_in.load(Ordering::Acquire),
+                0,
+                "server resumed while direct handoff was still active (Invariant 6)"
+            );
+            let mut total = s_serve.take_handoff_served();
+            if let Ok(Some(_req)) = s_serve.try_pop() {
+                total += 1;
+            }
+            assert_eq!(
+                total, 2,
+                "server must observe both handoff and queued request"
+            );
+        });
+
+        let c1_waits = Arc::clone(&waits);
+        let c1_serve = Arc::clone(&serve);
+        let c1_in = Arc::clone(&in_handler);
+        let caller1 = thread::spawn(move || {
+            c1_in.store(0, Ordering::Release);
+            let _ = c1_serve.release_handoff(&c1_waits, 1, false, 99);
+        });
+
+        let c2_waits = Arc::clone(&waits);
+        let c2_serve = Arc::clone(&serve);
+        let caller2 = thread::spawn(move || {
+            let _ = c2_serve
+                .enqueue(&c2_waits, 0, 0, vec![], WaitableId(96))
+                .expect("enqueue");
+        });
+
+        caller1.join().unwrap();
+        caller2.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(waits.total_parked(), 0);
+    });
+}
