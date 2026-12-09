@@ -864,6 +864,14 @@ impl KernelBridge for CraneliftBridge {
         let cid = CarrierId(cid_raw);
         let tls = i64::from(cid_raw);
         if let Some(ds) = durable_slot {
+            let recorded_func =
+                if unit_id == temen_jit::kernel_engine::PIC_SLOT_UNIT_ID || unit_id == 0 {
+                    func_idx
+                } else {
+                    self.world
+                        .jit_unit_func_slot(unit_id, func_idx)
+                        .unwrap_or(func_idx)
+                };
             self.world.record_durable_thread(LiveDurableThread {
                 task: task_id,
                 parent_task,
@@ -871,7 +879,7 @@ impl KernelBridge for CraneliftBridge {
                 joinable: true,
                 ctx,
                 thread_slot: slot,
-                func_idx,
+                func_idx: recorded_func,
                 arg0,
                 arg1,
                 tls,

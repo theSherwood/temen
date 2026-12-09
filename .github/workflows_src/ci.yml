@@ -395,6 +395,7 @@ jobs:
             durable_recycle,
             durable_recycle_jit,
             cap_abi,
+            thaw_artifact,
           ]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4

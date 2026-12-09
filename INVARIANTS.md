@@ -132,7 +132,14 @@ does not fit is refused, not thawed past the ceiling. Still past any ceiling: th
 window, which the embedder chose to run (its growth is bounded), and what a thaw re-creates beside
 the windows and regions — rebuilt named-capability stores' `channel` (charged in the restore's grant
 step, before that check), pipes' `channel`, page-map runs' `maps`, re-created fibers' `mem`,
-threads' `spawn` (#3160).)* The run's own node holds
+threads' `spawn` (#3160). **Closed 2026-12-08 (#3034 / #3096 / #3149 / #3159 / #3160):** in the
+unified `temen-runtime` thaw trust boundary, restore now accounts cut-wide `mem` (root growth,
+nested windows, `SharedRegion`s, pipe worst-case `cap`, and `FIBER_STACK` per fiber) and `tasks`
+(root + live threads + nested domains) directly from the artifact's contents, reconciles
+`BudgetTree` root usage + bottom-up subtree monotonicity against `cfg.limits`, bounds window
+reservations (`reserved_log2`) against the restoring host's cap, and requires + attenuates
+`GrantKind::Jit` before allocating any memory or spawning any carrier. Only the root's declared
+window remains past any ceiling.)* The run's own node holds
 the embedder's grant (#2113): `Limits` sets its `mem`, `channel`, `spawn` and `maps` ceilings
 (`Host::set_grant`), and a run whose embedder names none holds modest defaults, since a default must
 not let a guest crash its host (owner, #2268): 4 GiB of `mem` and of `channel`, and no `maps` ceiling

@@ -55,6 +55,16 @@ impl JitDurableMode {
             _ => None,
         }
     }
+
+    /// Attenuate an untrusted artifact's durable JIT mode against the restoring host's grant:
+    /// never relaxes `Disabled -> Strict/AssumeConfined` or `Strict -> AssumeConfined` (`#3096`).
+    pub fn attenuate(self, ceiling: Self) -> Self {
+        match (self, ceiling) {
+            (Self::Disabled, _) | (_, Self::Disabled) => Self::Disabled,
+            (Self::Strict, _) | (_, Self::Strict) => Self::Strict,
+            (Self::AssumeConfined, Self::AssumeConfined) => Self::AssumeConfined,
+        }
+    }
 }
 
 /// Configuration for a §22 `GrantKind::Jit` capability grant.
@@ -377,6 +387,33 @@ impl DomainJitState {
     pub fn get_unit_by_id(&self, unit_id: u32) -> Option<Arc<RuntimeJitUnit>> {
         let idx = unit_id.checked_sub(self.base_unit_count)? as usize;
         self.unit_registry.get(idx)?.clone()
+    }
+
+    /// Resolve a compiled guest-JIT unit's `(unit_id, func_idx)` to its canonical dispatch-table
+    /// slot (from persisted `ref_slots` or an installed entry slot) so durable `thread.spawn`
+    /// records a cross-engine-thawable slot (`#3108`).
+    pub fn unit_func_slot(&self, unit_id: u32, func_idx: u32) -> Option<u32> {
+        let unit = self.get_unit_by_id(unit_id)?;
+        if let Some(ref slots) = unit.ref_slots {
+            if let Some(&slot) = slots.get(func_idx as usize) {
+                return Some(slot);
+            }
+        }
+        if func_idx == 0 {
+            for tbl in &self.tables {
+                for (&slot, &uidx) in &tbl.installed {
+                    if tbl
+                        .units
+                        .get(uidx as usize)
+                        .and_then(|u| u.as_ref())
+                        .is_some_and(|u| u.unit_id == unit_id)
+                    {
+                        return Some(slot);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Next domain-wide `unit_id` (`>= base_unit_count`) that will be assigned to a newly compiled
@@ -724,30 +761,54 @@ impl DomainJitState {
     }
 
     /// Reconstruct `DomainJitState` from an untrusted `TAG_JIT` snapshot section on thaw:
-    /// re-decodes and re-verifies every unit IR, enforces memory-match and durable install fence,
-    /// recompiles for `engine` (supporting Bytecode <-> Cranelift cross-engine thaw), reserves
-    /// persisted `ref_slots`, and re-applies `installed` slots.
+    /// attenuates table reservation, quotas, durable mode, and thread-hosting against `host_grant`
+    /// (`#3096` A1), re-decodes and re-verifies every unit IR, enforces memory-match and durable
+    /// install fence, recompiles for `engine` (supporting Bytecode <-> Cranelift cross-engine
+    /// thaw), reserves persisted `ref_slots`, and re-applies `installed` slots.
     pub fn restore_from_snapshot(
         engine: &Engine,
         domain_is_durable: bool,
         tainted_sigs: &[FuncType],
         jit_table_log2: u8,
         snaps: &[JitTableSnap],
+        host_grant: Option<JitGrantConfig>,
     ) -> Result<Self, RuntimeSnapshotError> {
         if jit_table_log2 > MAX_TABLE_LOG2 {
             return Err(RuntimeSnapshotError::Malformed(
                 "jit_table_log2 exceeds MAX_TABLE_LOG2",
             ));
         }
+        if let Some(grant) = host_grant {
+            if jit_table_log2 > grant.table_log2 {
+                return Err(RuntimeSnapshotError::BudgetRefused(
+                    "snapshot jit_table_log2 exceeds host Jit grant",
+                ));
+            }
+        }
+        let domain_mem_log2 = engine.memory_size_log2();
         let mut state = Self::empty();
         state.table_log2 = jit_table_log2;
         if jit_table_log2 > 0 || !snaps.is_empty() {
             state.ensure_fn_table(engine);
         }
         for tsnap in snaps {
-            let Some(durable_mode) = JitDurableMode::from_u8(tsnap.durable_mode) else {
+            let Some(mut durable_mode) = JitDurableMode::from_u8(tsnap.durable_mode) else {
                 return Err(RuntimeSnapshotError::Malformed("bad jit durable_mode"));
             };
+            let mut units_left = tsnap.units_left;
+            let mut bytes_left = tsnap.bytes_left;
+            let mut hosts_threads = true;
+            if let Some(grant) = host_grant {
+                durable_mode = durable_mode.attenuate(grant.durable_mode);
+                units_left = units_left.min(grant.max_units);
+                bytes_left = bytes_left.min(grant.max_blob_bytes);
+                hosts_threads = grant.hosts_threads;
+            }
+            if tsnap.mem_log2 != domain_mem_log2 && !tsnap.units.is_empty() {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "jit table mem_log2 mismatches restoring domain",
+                ));
+            }
             if domain_is_durable
                 && durable_mode == JitDurableMode::Disabled
                 && !tsnap.units.is_empty()
@@ -758,11 +819,11 @@ impl DomainJitState {
             }
             let table_idx = state.tables.len();
             state.tables.push(RuntimeJitTable {
-                mem_log2: tsnap.mem_log2,
-                units_left: tsnap.units_left,
-                bytes_left: tsnap.bytes_left,
+                mem_log2: domain_mem_log2,
+                units_left,
+                bytes_left,
                 durable_mode,
-                hosts_threads: true,
+                hosts_threads,
                 units: Vec::with_capacity(tsnap.units.len()),
                 installed: BTreeMap::new(),
             });
@@ -773,13 +834,18 @@ impl DomainJitState {
                 temen_verify::verify_module(&m).map_err(|_| {
                     RuntimeSnapshotError::Malformed("jit unit IR failed verify on thaw")
                 })?;
-                if m.memory.map(|mc| mc.size_log2) != tsnap.mem_log2 {
+                if m.memory.map(|mc| mc.size_log2) != domain_mem_log2 {
                     return Err(RuntimeSnapshotError::Malformed(
                         "jit unit memory size mismatch on thaw",
                     ));
                 }
                 if m.funcs.is_empty() {
                     return Err(RuntimeSnapshotError::Malformed("empty jit unit on thaw"));
+                }
+                if !hosts_threads && unit_uses_threads(&m.funcs) {
+                    return Err(RuntimeSnapshotError::BudgetRefused(
+                        "jit unit spawns threads without host threads grant",
+                    ));
                 }
                 if domain_is_durable
                     && temen_durable::unit_suspends_untainted(&m.funcs, &m.types, tainted_sigs)

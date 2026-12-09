@@ -244,12 +244,13 @@ pub fn snapshot_guest_mem(mem: &dyn GuestMem, backed: &[BackedMapping]) -> (u64,
     let mapped = mem.window_size();
     let runs = mem.page_runs();
     let page = PAGE as u64;
-    let npages = mapped / page;
+    let npages = mapped.div_ceil(page);
     let mut pages = Vec::new();
     let mut buf = vec![0u8; PAGE];
 
     for idx in 0..npages {
         let off = idx * page;
+        let span = (mapped - off).min(page) as usize;
         if let Some(bm) = backed
             .iter()
             .find(|b| idx >= b.start_page && idx < b.start_page + b.num_pages)
@@ -265,6 +266,7 @@ pub fn snapshot_guest_mem(mem: &dyn GuestMem, backed: &[BackedMapping]) -> (u64,
             });
             continue;
         }
+        buf[span..].fill(0);
         match prot_at(&runs, off) {
             PageProt::None => {
                 pages.push(PageSnap {
@@ -273,7 +275,7 @@ pub fn snapshot_guest_mem(mem: &dyn GuestMem, backed: &[BackedMapping]) -> (u64,
                 });
             }
             PageProt::Ro => {
-                if mem.read_bytes(off, &mut buf).is_ok() {
+                if mem.read_bytes(off, &mut buf[..span]).is_ok() {
                     let payload = if buf.iter().all(|&b| b == 0) {
                         None
                     } else {
@@ -291,7 +293,7 @@ pub fn snapshot_guest_mem(mem: &dyn GuestMem, backed: &[BackedMapping]) -> (u64,
                 }
             }
             PageProt::Rw => {
-                if mem.read_bytes(off, &mut buf).is_ok() && buf.iter().any(|&b| b != 0) {
+                if mem.read_bytes(off, &mut buf[..span]).is_ok() && buf.iter().any(|&b| b != 0) {
                     pages.push(PageSnap {
                         page_idx: idx,
                         state: PageSnapState::ReadWrite(Some(buf.clone())),
@@ -365,7 +367,7 @@ pub fn restore_guest_mem_with_regions(
         }
     }
 
-    let total_4k = (mapped_bytes / page) as usize;
+    let total_4k = mapped_bytes.div_ceil(page) as usize;
     let mut explicit_4k = vec![false; total_4k];
     // `(win_off, region_idx, region_off, writable)` for live re-aliasing.
     let mut live_backed_pages: Vec<(u64, u32, u64, bool)> = Vec::new();
@@ -375,19 +377,23 @@ pub fn restore_guest_mem_with_regions(
             .page_idx
             .checked_mul(page)
             .ok_or(RuntimeSnapshotError::Malformed("page_idx overflow"))?;
-        if off + page > mapped_bytes {
+        if off >= mapped_bytes || (p.page_idx as usize) >= total_4k {
             return Err(RuntimeSnapshotError::Malformed(
                 "page_idx past mapped_bytes",
             ));
         }
+        let write_len = (mapped_bytes - off).min(page) as usize;
         explicit_4k[p.page_idx as usize] = true;
         let hp = (off / host_page) as usize;
         match &p.state {
             PageSnapState::ReadWrite(opt_bytes) => {
                 saw_rw[hp] = true;
                 if let Some(bytes) = opt_bytes {
+                    if bytes.len() != PAGE {
+                        return Err(RuntimeSnapshotError::Malformed("bad RW page payload len"));
+                    }
                     if off >= null_guard {
-                        mem.write_bytes(off, bytes).map_err(|_| {
+                        mem.write_bytes(off, &bytes[..write_len]).map_err(|_| {
                             RuntimeSnapshotError::Malformed("write_bytes failed on RW page")
                         })?;
                     }
@@ -396,8 +402,11 @@ pub fn restore_guest_mem_with_regions(
             PageSnapState::ReadOnly(opt_bytes) => {
                 saw_ro[hp] = true;
                 if let Some(bytes) = opt_bytes {
+                    if bytes.len() != PAGE {
+                        return Err(RuntimeSnapshotError::Malformed("bad RO page payload len"));
+                    }
                     if off >= null_guard {
-                        mem.write_bytes(off, bytes).map_err(|_| {
+                        mem.write_bytes(off, &bytes[..write_len]).map_err(|_| {
                             RuntimeSnapshotError::Malformed("write_bytes failed on RO page")
                         })?;
                     }
@@ -411,6 +420,11 @@ pub fn restore_guest_mem_with_regions(
                 offset,
                 writable,
             } => {
+                if off.checked_add(page).is_none_or(|e| e > mapped_bytes) {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "backed page past mapped_bytes",
+                    ));
+                }
                 let reg = regions
                     .get(*region_idx as usize)
                     .ok_or(RuntimeSnapshotError::Malformed("backed region_idx OOB"))?;
@@ -840,6 +854,102 @@ pub(crate) fn is_window_unwinding_or_armed(world: &DomainWorld) -> bool {
     state == STATE_UNWINDING || state == temen_ir::durable_abi::STATE_ARMED
 }
 
+/// Cut-wide resource totals derived purely from an untrusted [`RuntimeArtifact`]'s contents,
+/// independent of any self-reported `used_*` counters in `TAG_BUDGETS` (`#3149`, `#3160`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CutAccount {
+    /// Minimum root `mem` usage: root window growth past declared size + live nested windows +
+    /// cut `SharedRegion` bytes + pipe capacities (`p.cap`) + live fibers (`FIBER_STACK` each).
+    pub min_root_mem: u64,
+    /// Minimum root `tasks` usage: root task (1) + live threads + live nested domains & threads.
+    pub min_root_tasks: u64,
+}
+
+/// Walk the entire snapshot cut (root + recursive detached children + fork twins) and sum every
+/// memory-bearing and task-bearing object that thaw will rebuild, without trusting `TAG_BUDGETS`
+/// `used_*` counters (`#3034`, `#3149`, `#3160`).
+pub(crate) fn account_snapshot_cut(
+    art: &RuntimeArtifact,
+    root_declared_bytes: u64,
+) -> Result<CutAccount, RuntimeSnapshotError> {
+    fn walk(
+        art: &RuntimeArtifact,
+        depth: usize,
+        root_declared_bytes: u64,
+        acc: &mut CutAccount,
+    ) -> Result<(), RuntimeSnapshotError> {
+        if depth > temen_snapshot::runtime::MAX_DETACHED_DEPTH {
+            return Err(RuntimeSnapshotError::DepthExceeded);
+        }
+        let add_mem = |acc: &mut CutAccount, n: u64| -> Result<(), RuntimeSnapshotError> {
+            acc.min_root_mem = acc
+                .min_root_mem
+                .checked_add(n)
+                .ok_or(RuntimeSnapshotError::BudgetRefused("cut mem size overflow"))?;
+            Ok(())
+        };
+        let add_tasks =
+            |acc: &mut CutAccount, n: u64| -> Result<(), RuntimeSnapshotError> {
+                acc.min_root_tasks = acc.min_root_tasks.checked_add(n).ok_or(
+                    RuntimeSnapshotError::BudgetRefused("cut task count overflow"),
+                )?;
+                Ok(())
+            };
+
+        // Root's declared window is what the embedder chose to run (Invariant 3 `#3100`); its
+        // growth past declared size and every nested domain's full window are charged to `mem`.
+        let win_charge = if depth == 0 {
+            art.mapped_bytes.saturating_sub(root_declared_bytes)
+        } else {
+            art.mapped_bytes
+        };
+        add_mem(acc, win_charge)?;
+
+        // Every domain in the cut carries 1 main task plus 1 per live (uncompleted) thread.
+        add_tasks(acc, 1)?;
+        let live_threads = art.threads.iter().filter(|t| t.completed.is_none()).count() as u64;
+        add_tasks(acc, live_threads)?;
+
+        // Every live fiber holds `FIBER_STACK` bytes of `mem` (`#2112`, `#3160`).
+        let fiber_mem = (art.fibers.len() as u64)
+            .checked_mul(temen_ir::FIBER_STACK)
+            .ok_or(RuntimeSnapshotError::BudgetRefused(
+                "cut fiber mem overflow",
+            ))?;
+        add_mem(acc, fiber_mem)?;
+
+        // Cut-internal SharedRegions (root depth only).
+        if depth == 0 {
+            for r in &art.regions {
+                add_mem(acc, r.bytes.len() as u64)?;
+            }
+        }
+
+        // Pipes are charged their worst-case FIFO capacity (`p.cap`), never just `buffered.len()`
+        // (`#3160` — prevents a 0-buffered `cap = 4 GiB` pipe from bypassing the memory ceiling).
+        for p in &art.pipes {
+            add_mem(acc, u64::from(p.cap))?;
+        }
+
+        for ch in &art.detached_children {
+            if let Some(ref child_art) = ch.artifact {
+                walk(child_art, depth + 1, root_declared_bytes, acc)?;
+            }
+        }
+        for tw in &art.twins {
+            walk(&tw.artifact, depth + 1, root_declared_bytes, acc)?;
+        }
+        Ok(())
+    }
+
+    let mut acc = CutAccount {
+        min_root_mem: 0,
+        min_root_tasks: 0,
+    };
+    walk(art, 0, root_declared_bytes, &mut acc)?;
+    Ok(acc)
+}
+
 /// Thaw a canonical `FORMAT_VERSION = 56` durable snapshot artifact onto `engine` (either
 /// `Engine::Bytecode` or `Engine::Cranelift` — cross-engine thaw is supported!) and resume
 /// execution from the captured safepoints.
@@ -888,20 +998,6 @@ pub fn thaw_with_args(
     if engine.shadow().is_none() {
         return Err(RuntimeSnapshotError::Malformed(
             "cannot thaw durable artifact onto non-durable engine",
-        ));
-    }
-    // Invariant 3 (`#3100`): the artifact is untrusted — refuse before rebuilding memory/regions
-    // if the cut's regions + pipes + window extent exceed the restoring host's `mem` ceiling.
-    let mut cut_bytes: u64 = art.mapped_bytes;
-    for reg in &art.regions {
-        cut_bytes = cut_bytes.saturating_add(reg.bytes.len() as u64);
-    }
-    for pipe in &art.pipes {
-        cut_bytes = cut_bytes.saturating_add(pipe.buffered.len() as u64);
-    }
-    if cut_bytes > cfg.limits.mem {
-        return Err(RuntimeSnapshotError::BudgetRefused(
-            "cut windows/regions exceed restoring host mem ceiling",
         ));
     }
     run_thawed_entry(engine, entry_func, entry_args, art, cfg)

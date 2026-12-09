@@ -230,3 +230,12 @@ path = "fuzz_targets/pagestate.rs"
 test = false
 doc = false
 bench = false
+
+# #3034 Slice 3: untrusted FORMAT_VERSION = 56 thaw trust boundary (raw bytes + mutated fibers,
+# pipes, regions, budgets, parked ServeHandlers, and guest-JIT tables across Bytecode & Cranelift).
+[[bin]]
+name = "thaw_artifact"
+path = "fuzz_targets/thaw_artifact.rs"
+test = false
+doc = false
+bench = false
