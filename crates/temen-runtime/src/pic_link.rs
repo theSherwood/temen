@@ -11,19 +11,52 @@
 //! machine code / bytecode pages with zero recompilation.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use temen_bytecode::{BytecodeFnTable, BytecodeGot, BytecodeGotCall, Code};
-use temen_encode::{digest256, encode_unit};
+use temen_encode::{decode_unit, digest256, encode_unit};
 use temen_ir::{
     lookup_data_sym, relocate_pic_data, resolve_import_shape_from_types, Data, DataExport,
     DataFuncref, DataPtr, IfaceOp, ImplExport, Import, ImportMode, ImportShape, LinkError,
-    LinkUnit, PicLayout, ResolvedShape, TypeEntry, POWERBOX_STACK_ALIGN, POWERBOX_STACK_RESERVE,
-    TLS_END_SYM, TLS_IMAGE_SYM, TLS_ROOT_SYM,
+    LinkUnit, PicLayout, ResolvedShape, TypeEntry, HEAP_BASE_SYM, POWERBOX_STACK_ALIGN,
+    POWERBOX_STACK_RESERVE, TLS_END_SYM, TLS_IMAGE_SYM, TLS_ROOT_SYM,
 };
 use temen_kernel::TypeId;
 
 use crate::{BuildError, Engine};
+
+/// Prebuilt encoded `.temeno` link unit for `libtemen_alloc` (`#3271`), the standard compile-once
+/// Stage 4 PIC guest allocator library over `AddressSpace` (`vm_map` / `vm_unmap` / `vm_page_size`).
+///
+/// Built from `crates/temen-llvm/dlmalloc/libtemen_alloc.c` (sharing `temen_alloc_core.h` with
+/// `browser/web/assets/pg_heap.temeno`) via `scripts/rebuild-assets.sh` (`ONLY=libtemen_alloc`).
+pub const LIBTEMEN_ALLOC_BYTES: &[u8] = include_bytes!("../assets/libtemen_alloc.temeno");
+
+/// Decoded [`LinkUnit`] for the standard Stage 4 PIC guest allocator (`libtemen_alloc`, `#3271`).
+///
+/// Exports strictly mechanism-level C allocation entry points (`malloc`, `free`, `calloc`,
+/// `realloc`, `aligned_alloc`, `malloc_trim`, `malloc_usable_size`, `temen_alloc_init`) and imports
+/// only `vm_map`, `vm_unmap`, and `vm_page_size`. Decoded once per process and cached for reuse
+/// across [`compile_library_bytecode`], [`compile_library_cranelift`], and [`crate::CodeCache`].
+pub fn alloc_library_unit() -> &'static LinkUnit {
+    static UNIT: OnceLock<LinkUnit> = OnceLock::new();
+    UNIT.get_or_init(|| {
+        let module = decode_unit(LIBTEMEN_ALLOC_BYTES).expect(
+            "decode embedded libtemen_alloc.temeno — stale asset? run scripts/rebuild-assets.sh",
+        );
+        let exports = module
+            .exports
+            .iter()
+            .map(|e| (e.name.clone(), e.func))
+            .collect();
+        let data_exports = module.data_exports.clone();
+        LinkUnit {
+            module,
+            exports,
+            data_exports,
+        }
+    })
+}
 
 /// Canonical 32-byte content digest of a [`LinkUnit`] (module + function/data export surfaces),
 /// used by [`crate::CodeCache`] to deduplicate PIC library compilations.
@@ -639,10 +672,30 @@ fn link_libraries_impl(
             }
         }
     }
+    let has_data_top = views.iter().any(|v| v.layout.uses_data_top);
+    let memory_size_log2 = views
+        .iter()
+        .filter_map(|v| v.memory_size_log2)
+        .max()
+        .map(|declared| {
+            let cover = if has_data_top {
+                entry_sp + POWERBOX_STACK_RESERVE
+            } else {
+                dtotal
+            };
+            let need = if cover <= 1 {
+                0
+            } else {
+                (64 - (cover - 1).leading_zeros()) as u8
+            };
+            declared.max(need)
+        });
+    let heap_base = memory_size_log2.map_or(entry_sp, |l| 1u64 << l);
     for (name, addr) in [
         (TLS_IMAGE_SYM, tls_image),
         (TLS_END_SYM, tls_image + tls_size),
         (TLS_ROOT_SYM, tls_root),
+        (HEAP_BASE_SYM, heap_base),
     ] {
         if data_tab.insert(name.into(), addr).is_some() {
             return Err(LibraryLinkError::DuplicateSymbol(name.into()));
@@ -805,25 +858,6 @@ fn link_libraries_impl(
             });
         }
     }
-
-    let has_data_top = views.iter().any(|v| v.layout.uses_data_top);
-    let memory_size_log2 = views
-        .iter()
-        .filter_map(|v| v.memory_size_log2)
-        .max()
-        .map(|declared| {
-            let cover = if has_data_top {
-                entry_sp + POWERBOX_STACK_RESERVE
-            } else {
-                dtotal
-            };
-            let need = if cover <= 1 {
-                0
-            } else {
-                (64 - (cover - 1).leading_zeros()) as u8
-            };
-            declared.max(need)
-        });
 
     // 6. Resolve entry `(entry_lib, entry_func)`.
     let (entry_lib, entry_func) = match entry_symbol {

@@ -197,7 +197,10 @@ fn the_committed_heap_unit_is_the_allocator_and_nothing_more() {
     let mut imports: Vec<&str> = heap.imports.iter().map(|i| i.name.as_str()).collect();
     imports.sort_unstable();
     imports.dedup();
-    assert_eq!(imports, ["exit", "stderr", "vm_map", "vm_page_size"]);
+    assert_eq!(
+        imports,
+        ["exit", "stderr", "vm_map", "vm_page_size", "vm_unmap"]
+    );
     assert_above_the_scratch_page(&heap, "pg_heap.temeno");
 }
 
