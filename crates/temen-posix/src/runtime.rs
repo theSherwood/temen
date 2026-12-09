@@ -6,7 +6,7 @@
 //! the `temen-runtime` path.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use temen_ir::cap_id;
@@ -21,12 +21,12 @@ use temen_runtime::{
 };
 
 use crate::{
-    named_group, new_posix, px_vtable, read_guest_path, read_guest_words, rooted, Command,
-    CorePipeToken, Ctx, ExecCmd, FdEntry, Posix, PosixMem, Proc, ProcEntry, ProcessFiles, Staged,
-    Terminal, World, EAGAIN, ECHILD, EFAULT, EINVAL, ENOMEM, OP_EXECVE, OP_FORK, OP_PSPAWN,
-    OP_READ, OP_WAIT, OP_WAIT4, OP_WAITPID, PID_MAX, PSPAWN_CHDIR, PSPAWN_CLOSE, PSPAWN_DUP2,
-    PSPAWN_MAX_ACTIONS, SIGCHLD, SIGKILL, SIGTTIN, SIG_DFL, SIG_IGN, UNMASKABLE, WCONTINUED,
-    WNOHANG, WUNTRACED,
+    new_posix, px_vtable, read_guest_path, read_guest_words, rooted, waitpid_matches_child,
+    Command, CorePipeToken, Ctx, ExecCmd, FdEntry, Posix, PosixMem, Proc, ProcEntry, ProcessFiles,
+    Staged, Terminal, World, EAGAIN, ECHILD, EFAULT, EINVAL, ENOMEM, OP_DUP2, OP_EXECVE, OP_FORK,
+    OP_PSPAWN, OP_READ, OP_WAIT, OP_WAIT4, OP_WAITPID, PID_MAX, PSPAWN_CHDIR, PSPAWN_CLOSE,
+    PSPAWN_DUP2, PSPAWN_MAX_ACTIONS, SIGCHLD, SIGKILL, SIGTTIN, SIG_DFL, SIG_IGN, UNMASKABLE,
+    WCONTINUED, WNOHANG, WUNTRACED,
 };
 
 /// Distinct namespace for `temen-posix`-owned `WaitableId`s (well below `temen-runtime`'s
@@ -88,11 +88,29 @@ pub struct PosixHooks {
     world: Arc<Mutex<World>>,
     proc_: Arc<Mutex<Proc>>,
     pid: i32,
+    /// The `DomainId` of the POSIX process that owns this [`PosixHooks`]. Detached §14 child
+    /// domains (`Instantiator.spawn`) inherit their parent's `hooks` Arc, so their exits arrive
+    /// here with a different `DomainId` and must be ignored.
+    owner_domain: AtomicU32,
 }
 
 impl PosixHooks {
     fn new(world: Arc<Mutex<World>>, proc_: Arc<Mutex<Proc>>, pid: i32) -> Arc<PosixHooks> {
-        Arc::new(PosixHooks { world, proc_, pid })
+        Self::for_domain(world, proc_, pid, DomainId(0))
+    }
+
+    fn for_domain(
+        world: Arc<Mutex<World>>,
+        proc_: Arc<Mutex<Proc>>,
+        pid: i32,
+        owner: DomainId,
+    ) -> Arc<PosixHooks> {
+        Arc::new(PosixHooks {
+            world,
+            proc_,
+            pid,
+            owner_domain: AtomicU32::new(owner.0),
+        })
     }
 }
 
@@ -154,11 +172,25 @@ impl LifecycleHooks for PosixHooks {
             .restart_ok
     }
 
-    fn on_domain_exit(&self, _domain: DomainId, exit: &ContextExit) {
-        let (term_sig, pgid, ppid) = {
-            let c = self.proc_.lock().unwrap_or_else(|e| e.into_inner());
-            (c.term_sig, c.pgid, c.ppid)
+    fn on_domain_exit(&self, domain: DomainId, exit: &ContextExit) {
+        if domain.0 != self.owner_domain.load(Ordering::Acquire) {
+            return;
+        }
+        let (term_sig, pgid, ppid, dropped_fds, dropped_dirs) = {
+            let mut c = self.proc_.lock().unwrap_or_else(|e| e.into_inner());
+            // Only non-root child processes transitioning `Live -> Zombie` drop their open
+            // descriptors here (`#2885`, `#2894`); the root process (`pid == 1`) keeps `fds`
+            // intact until the embedder drops `Posix` so durable freeze (`Posix::capture_state`)
+            // can snapshot open descriptors after `run()` returns.
+            let (fds, dirs) = if self.pid != 1 {
+                (std::mem::take(&mut c.fds), std::mem::take(&mut c.dirs))
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            (c.term_sig, c.pgid, c.ppid, fds, dirs)
         };
+        drop(dropped_fds);
+        drop(dropped_dirs);
         let encoded: i32 = match term_sig {
             Some(sig) => sig & 0x7f,
             None => match exit {
@@ -258,8 +290,7 @@ fn wrap_with_fallback(
     }
 }
 
-fn has_matching_live_child(w: &World, self_pid: i32, pid_filter: i64) -> bool {
-    let group = named_group(pid_filter);
+fn has_matching_live_child(w: &World, self_pid: i32, self_pgid: i32, pid_filter: i64) -> bool {
     w.procs.iter().any(|(&tpid, e)| {
         let ProcEntry::Live(t) = e else {
             return false;
@@ -268,35 +299,33 @@ fn has_matching_live_child(w: &World, self_pid: i32, pid_filter: i64) -> bool {
             return false;
         }
         let tp = t.lock().unwrap_or_else(|e| e.into_inner());
-        tp.ppid == self_pid
-            && (pid_filter == -1
-                || (pid_filter > 0 && i64::from(tpid) == pid_filter)
-                || (pid_filter < -1 && group == Some(tp.pgid)))
+        waitpid_matches_child(self_pid, self_pgid, pid_filter, tpid, tp.ppid, tp.pgid)
     })
 }
 
-fn has_matching_waitpid_event(w: &World, self_pid: i32, pid_filter: i64, opts: i64) -> bool {
-    let group = named_group(pid_filter);
+fn has_matching_waitpid_event(
+    w: &World,
+    self_pid: i32,
+    self_pgid: i32,
+    pid_filter: i64,
+    opts: i64,
+) -> bool {
     for (&tpid, e) in w.procs.iter() {
         if tpid == self_pid {
             continue;
         }
         match e {
             ProcEntry::Zombie { pgid, ppid, .. } => {
-                if *ppid == self_pid
-                    && (pid_filter == -1
-                        || (pid_filter > 0 && i64::from(tpid) == pid_filter)
-                        || (pid_filter < -1 && group == Some(*pgid)))
-                {
+                if waitpid_matches_child(self_pid, self_pgid, pid_filter, tpid, *ppid, *pgid) {
                     return true;
                 }
             }
             ProcEntry::Live(t) if (opts & (WUNTRACED | WCONTINUED)) != 0 => {
                 let tp = t.lock().unwrap_or_else(|e| e.into_inner());
-                let matches_filter = pid_filter == -1
-                    || (pid_filter > 0 && i64::from(tpid) == pid_filter)
-                    || (pid_filter < -1 && group == Some(tp.pgid));
-                if matches_filter
+                if tp.term_sig.is_some() {
+                    continue;
+                }
+                if waitpid_matches_child(self_pid, self_pgid, pid_filter, tpid, tp.ppid, tp.pgid)
                     && (((opts & WUNTRACED) != 0 && tp.stop_fresh)
                         || ((opts & WCONTINUED) != 0 && tp.cont_fresh))
                 {
@@ -315,7 +344,7 @@ fn make_rt_fork_factory(
     fallback: Option<Arc<dyn CapHandler>>,
 ) -> TwinFactory {
     Box::new(
-        move |pid: i32, _dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
+        move |pid: i32, dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
             let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
             if w.procs.len() >= PID_MAX {
                 return None;
@@ -328,7 +357,8 @@ fn make_rt_fork_factory(
             w.procs.insert(pid, ProcEntry::Live(Arc::clone(&child_arc)));
             drop(w);
 
-            let hooks = PosixHooks::new(Arc::clone(&world), Arc::clone(&child_arc), pid);
+            let hooks =
+                PosixHooks::for_domain(Arc::clone(&world), Arc::clone(&child_arc), pid, dom);
             let posix_caps =
                 PosixCapHandler::with_fallback(Arc::clone(&world), child_arc, fallback.clone());
             let caps = wrap_with_fallback(posix_caps, fallback.clone());
@@ -396,6 +426,7 @@ impl CapHandler for PosixCapHandler {
             CapResult::ReadyInline(vals, len) => {
                 CapOutcome::Ready(vals[..usize::from(len).min(vals.len())].to_vec())
             }
+            CapResult::CloseHandleAndReturn { result, .. } => CapOutcome::Ready(vec![result]),
             CapResult::ReplaceImage(_)
             | CapResult::CloneDomain(_)
             | CapResult::SpawnProcess(_)
@@ -533,7 +564,9 @@ impl CapHandler for PosixCapHandler {
                         Ok(val)
                             if val == ECHILD
                                 && (opts & WNOHANG) == 0
-                                && has_matching_live_child(st.w, st.p.pid, pid_filter) =>
+                                && has_matching_live_child(
+                                    st.w, st.p.pid, st.p.pgid, pid_filter,
+                                ) =>
                         {
                             st.p.waiting_waitpid = Some((pid_filter, opts));
                             CapResult::Kernel(CapOutcome::Park {
@@ -544,6 +577,17 @@ impl CapHandler for PosixCapHandler {
                         }
                         Ok(val) => CapResult::Kernel(CapOutcome::Ready(vec![val])),
                         Err(t) => CapResult::Kernel(CapOutcome::Trap(t)),
+                    }
+                }
+                OP_DUP2 => {
+                    st.p.rt_term_read_authorized = false;
+                    let (val, closed_pipe) = st.dup2_with_displaced(args);
+                    match closed_pipe {
+                        Some(handle) => CapResult::CloseHandleAndReturn {
+                            handle,
+                            result: val,
+                        },
+                        None => CapResult::Kernel(CapOutcome::Ready(vec![val])),
                     }
                 }
                 _ => {
@@ -575,10 +619,10 @@ impl CapHandler for PosixCapHandler {
             let Some((pid_filter, opts)) = p.waiting_waitpid else {
                 return false;
             };
-            if has_matching_waitpid_event(&w, p.pid, pid_filter, opts) {
+            if has_matching_waitpid_event(&w, p.pid, p.pgid, pid_filter, opts) {
                 return false;
             }
-            return has_matching_live_child(&w, p.pid, pid_filter);
+            return has_matching_live_child(&w, p.pid, p.pgid, pid_filter);
         }
         if let Some(ref term) = w.terminal {
             if term.rt_mode && key == WaitKey::Object(term.rt_waitable) {
@@ -786,7 +830,7 @@ impl PosixCapHandler {
         let minted_for_factory = Arc::clone(&minted_slot);
         let fallback_for_factory = self.fallback.clone();
         let fork_factory: TwinFactory = Box::new(
-            move |pid: i32, _dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
+            move |pid: i32, dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
                 let mut child = staged_child
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -804,8 +848,12 @@ impl PosixCapHandler {
                 }
                 *minted_for_factory.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Arc::clone(&child_arc));
-                let hooks =
-                    PosixHooks::new(Arc::clone(&world_for_factory), Arc::clone(&child_arc), pid);
+                let hooks = PosixHooks::for_domain(
+                    Arc::clone(&world_for_factory),
+                    Arc::clone(&child_arc),
+                    pid,
+                    dom,
+                );
                 let posix_caps = PosixCapHandler::with_fallback(
                     Arc::clone(&world_for_factory),
                     child_arc,
@@ -932,7 +980,8 @@ impl Posix {
     /// capability (binding `__px_*` imports automatically across root, `execve`, and `pspawn`),
     /// the root domain's [`DomainControl`] wiring, and `external_wake` when a terminal is active.
     pub fn configure_run(&self, cfg: &mut RunConfig) {
-        cfg.hooks = self.runtime_hooks();
+        let root_hooks = self.runtime_hooks();
+        cfg.hooks = Arc::clone(&root_hooks) as Arc<dyn LifecycleHooks>;
         let prev_caps = Arc::clone(&cfg.caps);
         let posix_caps = PosixCapHandler::with_fallback(
             Arc::clone(&self.world),
@@ -977,6 +1026,7 @@ impl Posix {
         let root = Arc::clone(&self.root);
         let prev_cb = cfg.on_domain_created.take();
         cfg.on_domain_created = Some(Arc::new(move |dom_id, ctl| {
+            root_hooks.owner_domain.store(dom_id.0, Ordering::Release);
             {
                 let mut p = root.lock().unwrap_or_else(|e| e.into_inner());
                 p.core_task = true;

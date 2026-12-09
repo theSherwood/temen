@@ -158,13 +158,15 @@ struct HostOpen {
     _held: Descriptor, // #2306 — `file`'s share of the process's descriptors
 }
 
-/// A live `mmap` over the real fs: the guest buffer `[base, base+len)` is bound to the open file at
-/// `open_idx`, starting at `file_off`. `msync` `pwrite`s a sub-range back through that file.
+/// A live `mmap` over the real fs: the guest buffer `[base, base+len)` is bound to its own
+/// duplicated open file handle (so `close(fd)` and subsequent fd reuse never corrupt or lose
+/// mapped writes, matching POSIX and `mem_fs`, `#2908`), starting at `file_off`.
 struct HostMapping {
     base: u64,
     len: u64,
-    open_idx: usize,
+    file: std::fs::File,
     file_off: u64,
+    _held: Descriptor,
 }
 
 struct HostFsState {
@@ -445,6 +447,14 @@ impl HostFsState {
                 if !copied {
                     return EFAULT;
                 }
+                let dup_held = match Descriptor::take() {
+                    Ok(d) => d,
+                    Err(e) => return e,
+                };
+                let dup_file = match o.file.try_clone() {
+                    Ok(f) => f,
+                    Err(e) => return io_errno(&e),
+                };
                 // #2306 — the mapping is an entry of the guest's tables.
                 if !self.grow_tables(TABLE_ENTRY) {
                     return ENOSPC;
@@ -452,8 +462,9 @@ impl HostFsState {
                 self.maps.push(HostMapping {
                     base: buf as u64,
                     len: len as u64,
-                    open_idx: fd as usize,
+                    file: dup_file,
                     file_off: foff as u64,
+                    _held: dup_held,
                 });
                 0
             }
@@ -462,16 +473,20 @@ impl HostFsState {
                 if buf < 0 || len < 0 {
                     return EINVAL;
                 }
-                let Some(map) = self
+                let Some(map_idx) = self
                     .maps
                     .iter()
-                    .find(|m| buf as u64 >= m.base && (buf as u64) < m.base + m.len)
+                    .position(|m| buf as u64 >= m.base && (buf as u64) < m.base + m.len)
                 else {
                     return EINVAL;
                 };
-                let n = (len as u64).min(map.base + map.len - buf as u64) as usize;
-                let file_pos = map.file_off + (buf as u64 - map.base);
-                let open_idx = map.open_idx;
+                let (n, file_pos) = {
+                    let map = &self.maps[map_idx];
+                    (
+                        (len as u64).min(map.base + map.len - buf as u64) as usize,
+                        map.file_off + (buf as u64 - map.base),
+                    )
+                };
                 let Some(m) = mem else {
                     return EFAULT;
                 };
@@ -481,13 +496,11 @@ impl HostFsState {
                 if self.crash_barrier() {
                     return 0; // power-loss: this msync's bytes never reach the file
                 }
-                let Some(Some(o)) = self.open.get_mut(open_idx) else {
-                    return EBADF; // the mapped fd was closed
-                };
-                if o.file.seek(SeekFrom::Start(file_pos)).is_err() {
+                let map = &mut self.maps[map_idx];
+                if map.file.seek(SeekFrom::Start(file_pos)).is_err() {
                     return io_errno(&std::io::Error::last_os_error());
                 }
-                match o.file.write_all(&bytes) {
+                match map.file.write_all(&bytes) {
                     Ok(()) => 0,
                     Err(e) => io_errno(&e),
                 }
@@ -497,15 +510,14 @@ impl HostFsState {
                 let Some(idx) = self.maps.iter().position(|m| m.base == buf as u64) else {
                     return EINVAL;
                 };
-                let map = self.maps.remove(idx);
+                let mut map = self.maps.remove(idx);
                 self.shrink_tables(TABLE_ENTRY);
                 // Final flush of the whole mapping (self-contained munmap) — unless a crash froze the
                 // store, in which case a real munmap on a dead process would flush nothing.
                 if !self.crash_frozen() {
-                    let bytes = mem.and_then(|m| read_slice(m, map.base, map.len));
-                    if let (Some(bytes), Some(Some(o))) = (bytes, self.open.get_mut(map.open_idx)) {
-                        let _ = o.file.seek(SeekFrom::Start(map.file_off));
-                        let _ = o.file.write_all(&bytes);
+                    if let Some(bytes) = mem.and_then(|m| read_slice(m, map.base, map.len)) {
+                        let _ = map.file.seek(SeekFrom::Start(map.file_off));
+                        let _ = map.file.write_all(&bytes);
                     }
                 }
                 0
@@ -2299,5 +2311,51 @@ mod tests {
         assert_eq!(temps(&root), Vec::<String>::new());
         assert_eq!(temps(&root.join("sub")), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Regression for `#2908`: closing an fd after `FS_MMAP` and opening a second file (reusing
+    /// the same fd slot) must NOT redirect `FS_MSYNC` or `FS_MUNMAP` writes onto the unrelated
+    /// newly opened file; the mapping retains its own duplicated file handle.
+    #[test]
+    fn mmap_msync_and_munmap_survive_fd_close_and_reuse() {
+        let dir =
+            std::env::temp_dir().join(format!("temen_fs_mmap_fd_reuse_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"AAAAAAAA").unwrap();
+        std::fs::write(dir.join("b.txt"), b"BBBBBBBB").unwrap();
+
+        let mut host = Host::new();
+        let h = host.grant_cap(&host_fs(dir.clone()));
+        let mut win = vec![0u8; 1 << 16];
+
+        let (pa, la) = put(&mut win, 0, b"a.txt");
+        let fd_a = call(&mut host, h, &mut win, FS_OPEN, &[pa, la, O_READ | O_WRITE]);
+        assert!(fd_a >= 0, "open a.txt: {fd_a}");
+
+        let dst = 4096i64;
+        assert_eq!(call(&mut host, h, &mut win, FS_MMAP, &[fd_a, 0, 8, dst]), 0);
+        assert_eq!(&win[dst as usize..dst as usize + 8], b"AAAAAAAA");
+
+        // Close fd_a and immediately open b.txt — the free-list reuses fd_a's slot.
+        assert_eq!(call(&mut host, h, &mut win, FS_CLOSE, &[fd_a]), 0);
+        let (pb, lb) = put(&mut win, 64, b"b.txt");
+        let fd_b = call(&mut host, h, &mut win, FS_OPEN, &[pb, lb, O_READ | O_WRITE]);
+        assert_eq!(fd_b, fd_a, "second open must reuse the closed fd slot");
+
+        // Mutate the mapped slice and msync — must flush to a.txt, leaving b.txt untouched.
+        win[dst as usize..dst as usize + 8].copy_from_slice(b"ZZZZZZZZ");
+        assert_eq!(call(&mut host, h, &mut win, FS_MSYNC, &[dst, 8]), 0);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"ZZZZZZZZ");
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"BBBBBBBB");
+
+        // Mutate again and munmap — final flush must also target a.txt, not b.txt.
+        win[dst as usize..dst as usize + 8].copy_from_slice(b"YYYYYYYY");
+        assert_eq!(call(&mut host, h, &mut win, FS_MUNMAP, &[dst]), 0);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"YYYYYYYY");
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"BBBBBBBB");
+
+        assert_eq!(call(&mut host, h, &mut win, FS_CLOSE, &[fd_b]), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

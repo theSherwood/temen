@@ -1561,8 +1561,8 @@ impl KernelBridge for CraneliftBridge {
                     }
                     return Ok(BridgeCapOutcome::Ready);
                 }
-                CapResult::MintSharedRegion { .. } => {
-                    unreachable!("MintSharedRegion resolved in powerbox dispatch")
+                CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
+                    unreachable!("powerbox-resolved CapResult escaped dispatch")
                 }
                 CapResult::ReadyInline(vals, len) => {
                     self.world.maybe_activate_pending_freeze();

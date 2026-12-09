@@ -543,3 +543,266 @@ fn retired_treewalk_backend_fails_closed_via_c_abi() {
         temen_instance_free(inst);
     }
 }
+
+const SESSION_STDOUT_IR: &str = "\
+memory 15
+export 0 func \"_start\" 0
+export 1 func \"say\" 1
+func () -> (i32) {
+block 0 () {
+  v0 = i32.const 0
+  return v0
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (_sp: i64, ch: i64) {
+  v0 = i64.const 18432
+  v1 = i32.wrap_i64 ch
+  i32.store8 v0 v1
+  v2 = i32.const 0
+  v3 = i64.const 18432
+  v4 = i64.const 1
+  v5 = call.sym \"write\" (i64, i64) -> (i64) v2 (v3, v4)
+  return v5
+}
+}
+";
+
+/// Regression for `#2920`: `temen_session_stdout` must return a pointer backed by session-owned
+/// storage that stays valid until the next session mutation or free (not a dangling pointer to a
+/// dropped temporary `Vec`).
+#[test]
+fn session_stdout_pointer_remains_valid_across_allocations() {
+    unsafe {
+        for backend in [TEMEN_BACKEND_BYTECODE, TEMEN_BACKEND_JIT] {
+            let ir = CString::new(SESSION_STDOUT_IR).unwrap();
+            let m = temen_module_parse_text(ir.as_ptr());
+            assert!(!m.is_null());
+            let imports = temen_imports_new();
+            let n_write = CString::new("write").unwrap();
+            assert_eq!(
+                temen_imports_provide_stdout(imports, n_write.as_ptr()),
+                TEMEN_OK
+            );
+            let inst = temen_instantiate_with_imports(m, imports);
+            assert!(!inst.is_null());
+            let sess = temen_instance_start(inst, backend, ptr::null());
+            assert!(!sess.is_null());
+
+            let say = CString::new("say").unwrap();
+            let mut results = [0i64; 2];
+            let mut n = 0usize;
+            for &b in b"hello-capi-stdout" {
+                let args = [i64::from(b)];
+                assert_eq!(
+                    temen_session_call_export(
+                        sess,
+                        say.as_ptr(),
+                        args.as_ptr(),
+                        1,
+                        results.as_mut_ptr(),
+                        2,
+                        &mut n
+                    ),
+                    TEMEN_OK
+                );
+            }
+
+            let mut len = 0usize;
+            let p = temen_session_stdout(sess, &mut len);
+            assert!(!p.is_null());
+            assert_eq!(len, b"hello-capi-stdout".len());
+            assert_eq!(std::slice::from_raw_parts(p, len), b"hello-capi-stdout");
+
+            // Churn the heap so any dangling pointer to a freed Vec would be clobbered.
+            let mut churn = Vec::new();
+            for i in 0u8..64 {
+                churn.push(vec![i ^ 0xaa; 32]);
+            }
+            drop(churn);
+            assert_eq!(
+                std::slice::from_raw_parts(p, len),
+                b"hello-capi-stdout",
+                "temen_session_stdout pointer must remain valid across heap allocations (backend {backend})"
+            );
+
+            // Next call_export extends stdout; re-fetching returns the updated buffer.
+            let bang = [i64::from(b'!')];
+            assert_eq!(
+                temen_session_call_export(
+                    sess,
+                    say.as_ptr(),
+                    bang.as_ptr(),
+                    1,
+                    results.as_mut_ptr(),
+                    2,
+                    &mut n
+                ),
+                TEMEN_OK
+            );
+            let p2 = temen_session_stdout(sess, &mut len);
+            assert_eq!(std::slice::from_raw_parts(p2, len), b"hello-capi-stdout!");
+
+            temen_session_free(sess);
+            temen_instance_free(inst);
+        }
+    }
+}
+
+struct ReenterState {
+    sess: std::sync::atomic::AtomicPtr<TemenSession>,
+    call_rc: std::sync::atomic::AtomicI32,
+    stdout_was_null: std::sync::atomic::AtomicBool,
+    free_in_callback: bool,
+}
+
+extern "C" fn reenter_host_proc(
+    ctx: *mut c_void,
+    _op: u32,
+    _args: *const i64,
+    _n_args: usize,
+    results: *mut i64,
+    _cap: usize,
+    _mem: *mut TemenGuestMem,
+) -> i32 {
+    unsafe {
+        let st = &*(ctx as *const ReenterState);
+        let sess = st.sess.load(std::sync::atomic::Ordering::Acquire);
+        let nop = CString::new("nop").unwrap();
+        let mut res = [0i64; 2];
+        let mut n = 0usize;
+        let rc = temen_session_call_export(
+            sess,
+            nop.as_ptr(),
+            ptr::null(),
+            0,
+            res.as_mut_ptr(),
+            2,
+            &mut n,
+        );
+        st.call_rc.store(rc, std::sync::atomic::Ordering::Release);
+        let mut slen = 0usize;
+        let sp = temen_session_stdout(sess, &mut slen);
+        st.stdout_was_null
+            .store(sp.is_null(), std::sync::atomic::Ordering::Release);
+        if st.free_in_callback {
+            temen_session_free(sess);
+        }
+        *results = 77;
+    }
+    1
+}
+
+const REENTER_IR: &str = "\
+memory 15
+export 0 func \"_start\" 0
+export 1 func \"poke\" 1
+export 2 func \"nop\" 2
+func () -> (i32) {
+block 0 () {
+  v0 = i32.const 0
+  return v0
+}
+}
+func (i64) -> (i64) {
+block 0 (_sp: i64) {
+  v0 = i32.const 0
+  v1 = call.sym \"reenter\" () -> (i64) v0 ()
+  return v1
+}
+}
+func (i64) -> (i64) {
+block 0 (_sp: i64) {
+  v0 = i64.const 1
+  return v0
+}
+}
+";
+
+/// Regression for `#2922`: re-entrant `temen_session_call_export` / `temen_session_stdout` from a
+/// host callback must fail closed without creating aliasing `&mut Session` references, and a
+/// re-entrant `temen_session_free` must defer deallocation until the outer call unwinds.
+#[test]
+fn session_reentrant_calls_and_free_fail_closed() {
+    unsafe {
+        for backend in [TEMEN_BACKEND_BYTECODE, TEMEN_BACKEND_JIT] {
+            for free_in_callback in [false, true] {
+                let state = Box::new(ReenterState {
+                    sess: std::sync::atomic::AtomicPtr::new(ptr::null_mut()),
+                    call_rc: std::sync::atomic::AtomicI32::new(99),
+                    stdout_was_null: std::sync::atomic::AtomicBool::new(false),
+                    free_in_callback,
+                });
+                let ir = CString::new(REENTER_IR).unwrap();
+                let m = temen_module_parse_text(ir.as_ptr());
+                assert!(!m.is_null());
+                let imports = temen_imports_new();
+                let n_re = CString::new("reenter").unwrap();
+                assert_eq!(
+                    temen_imports_provide_host_proc(
+                        imports,
+                        n_re.as_ptr(),
+                        0,
+                        reenter_host_proc,
+                        (&*state as *const ReenterState) as *mut c_void,
+                    ),
+                    TEMEN_OK
+                );
+                let inst = temen_instantiate_with_imports(m, imports);
+                assert!(!inst.is_null());
+                let sess = temen_instance_start(inst, backend, ptr::null());
+                assert!(!sess.is_null());
+                state.sess.store(sess, std::sync::atomic::Ordering::Release);
+
+                let poke = CString::new("poke").unwrap();
+                let mut results = [0i64; 2];
+                let mut n = 0usize;
+                assert_eq!(
+                    temen_session_call_export(
+                        sess,
+                        poke.as_ptr(),
+                        ptr::null(),
+                        0,
+                        results.as_mut_ptr(),
+                        2,
+                        &mut n,
+                    ),
+                    TEMEN_OK,
+                    "outer call must finish cleanly (backend {backend}, free={free_in_callback})"
+                );
+                assert_eq!(n, 1);
+                assert_eq!(results[0], 77);
+                assert_eq!(
+                    state.call_rc.load(std::sync::atomic::Ordering::Acquire),
+                    TEMEN_ERR_FAILED,
+                    "re-entrant call_export must fail closed with TEMEN_ERR_FAILED"
+                );
+                assert!(
+                    state
+                        .stdout_was_null
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    "re-entrant stdout must fail closed with NULL"
+                );
+                if !free_in_callback {
+                    // Session must still be usable after the rejected re-entrant attempt.
+                    let nop = CString::new("nop").unwrap();
+                    assert_eq!(
+                        temen_session_call_export(
+                            sess,
+                            nop.as_ptr(),
+                            ptr::null(),
+                            0,
+                            results.as_mut_ptr(),
+                            2,
+                            &mut n,
+                        ),
+                        TEMEN_OK
+                    );
+                    assert_eq!(results[0], 1);
+                    temen_session_free(sess);
+                }
+                temen_instance_free(inst);
+            }
+        }
+    }
+}

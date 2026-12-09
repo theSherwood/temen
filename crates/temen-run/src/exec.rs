@@ -280,17 +280,28 @@ fn spawn_blocking(argv: &[String], stdin: &[u8], jobs: &JobTable) -> Result<Job,
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| ENOENT)?;
-    if let Some(mut si) = child.stdin.take() {
-        let _ = si.write_all(stdin);
-    }
     let (mut stdout, mut stderr) = (jobs.output(), jobs.output());
-    let err = child.stderr.take();
-    let reading = std::thread::spawn(move || (drain(err, &mut stderr), stderr));
-    let out_fits = drain(child.stdout.take(), &mut stdout);
-    if !out_fits {
-        let _ = child.kill();
-    }
-    let (err_fits, stderr) = reading.join().map_err(|_| EINVAL)?;
+    let si = child.stdin.take();
+    let so = child.stdout.take();
+    let se = child.stderr.take();
+    let (out_fits, err_fits) = std::thread::scope(|s| {
+        let writer = s.spawn(move || {
+            if let Some(mut si) = si {
+                let _ = si.write_all(stdin);
+            }
+        });
+        let err_reader = s.spawn(|| drain(se, &mut stderr));
+        let out_fits = drain(so, &mut stdout);
+        if !out_fits {
+            let _ = child.kill();
+        }
+        let err_fits = err_reader.join().unwrap_or(false);
+        if !err_fits {
+            let _ = child.kill();
+        }
+        let _ = writer.join();
+        (out_fits, err_fits)
+    });
     let status = child.wait().map_err(|_| EINVAL)?;
     if !(out_fits && err_fits) {
         return Err(ENOMEM);
@@ -317,4 +328,24 @@ fn spawn_blocking(argv: &[String], stdin: &[u8], jobs: &JobTable) -> Result<Job,
         err_pos: 0,
         exit,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Regression for `#2902`: feeding stdin larger than the OS pipe buffer (64 KiB on Linux) to a
+    /// filter that echoes it back to stdout must drive stdin, stdout, and stderr concurrently
+    /// instead of deadlocking on a full pipe.
+    #[test]
+    fn spawn_blocking_large_stdin_and_stdout_does_not_deadlock() {
+        let jobs = JobTable::new(None);
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| b'a' + (i % 26) as u8).collect();
+        let job = spawn_blocking(&["cat".to_string()], &payload, &jobs)
+            .expect("cat with 256 KiB stdin/stdout must complete without deadlock");
+        assert_eq!(job.exit, 0);
+        assert_eq!(job.stdout.len(), payload.len());
+        assert_eq!(&job.stdout[..], payload.as_slice());
+        assert!(job.stderr.is_empty());
+    }
 }

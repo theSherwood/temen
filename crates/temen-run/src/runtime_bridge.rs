@@ -1194,6 +1194,10 @@ impl RuntimeSession {
             .jit_code
             .as_ref()
             .map(crate::JitCodeCache::runtime_cache);
+        let args_blob = match config.args_blob() {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
         let try_build = |b: Backend| {
             let setup = build_native_setup(
                 b,
@@ -1201,7 +1205,7 @@ impl RuntimeSession {
                 module,
                 &config.stdin,
                 &config.limits,
-                None,
+                args_blob.clone(),
                 &[],
                 matches!(b, Backend::Jit),
                 code_cache,

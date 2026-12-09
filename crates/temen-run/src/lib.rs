@@ -1322,7 +1322,7 @@ impl RunConfig {
     /// `None` when neither `args` nor `env` is set. Seeded *before* the module's data segments (which
     /// live at/above `POWERBOX_ARGS_END`), so the two never overlap. The single source for the
     /// powerbox args layout (shared by `Instance::run`/`run_diff` and the `run_powerbox*` wrappers).
-    fn args_blob(&self) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) fn args_blob(&self) -> Result<Option<Vec<u8>>, String> {
         if self.args.is_empty() && self.env.is_empty() {
             return Ok(None);
         }
