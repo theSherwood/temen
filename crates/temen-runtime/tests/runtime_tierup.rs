@@ -647,7 +647,6 @@ block 0 () {
 fn pump_while_tierup_pending_fails_closed() {
     let m = parse(
         r#"
-memory 16
 func () -> (i64) {
 block 0 () {
   v0 = i64.const 7
