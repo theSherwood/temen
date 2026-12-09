@@ -6,13 +6,16 @@
 //! durable freeze carries every slot's counter, so the thawed table tells the two apart as the
 //! frozen one did.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
 use temen_durable::{init_durable_window, transform_module_assume_confined};
 use temen_ir::{cap_id, handles, Module};
-use temen_kernel::ContextExit;
+use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainControl, DomainId, GuestMem};
 use temen_runtime::module_digest;
 use temen_runtime::{
-    compile_bytecode, compile_cranelift, run, thaw, Engine, GrantKind, InitialGrant, RunConfig,
-    RunMode, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_STDOUT,
+    compile_bytecode, compile_cranelift, run, thaw, CapHandler, CapResult, Engine, GrantKind,
+    InitialGrant, RunConfig, RunMode, StdPowerbox, STD_HANDLE_CLOCK, STD_HANDLE_STDOUT,
 };
 
 const SIZE_LOG2: u8 = 18;
@@ -22,15 +25,14 @@ const TEST_ARENA: temen_ir::durable_abi::ShadowArena =
 /// `-EBADF`, what a use of a closed handle answers.
 const EBADF: i64 = -9;
 
-/// func 0 `() -> (i64)`. With `FLIP` it stores `UNWINDING` into the freeze word just before the
-/// clock read, so the freeze lands there.
+/// func 0 `() -> (i64)`: closes stdout, reads clock (where the host triggers a freeze), then tries
+/// to write to the closed stdout handle.
 const SRC: &str = "memory 18 shadow 16448 65536
 func () -> (i64) {
 block 0 () {
   vout = i32.const OUT_H
   vclk = i32.const CLK_H
   vcl = call.cap 0 2 () -> (i64) vout ()
-FLIP
   vz = i32.const 0
   vt = call.cap 2 0 (i32) -> (i64) vclk (vz)
   vbuf = i64.const 70000
@@ -41,17 +43,55 @@ FLIP
 }
 ";
 
-fn instrumented(flip: bool) -> (Module, [u8; 32]) {
-    let flip = if flip {
-        let word = TEST_ARENA.freeze_word().expect("the arena holds the word");
-        format!("  vsa = i64.const {word}\n  vsu = i32.const 1\n  i32.store vsa vsu")
-    } else {
-        String::new()
-    };
+struct FreezeOnClock {
+    inner: Arc<StdPowerbox>,
+    ctl: Mutex<Option<DomainControl>>,
+    freeze: AtomicBool,
+}
+
+impl CapHandler for FreezeOnClock {
+    fn call(
+        &self,
+        domain: DomainId,
+        ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapOutcome {
+        if type_id == cap_id::CLOCK && self.freeze.swap(false, Ordering::AcqRel) {
+            if let Some(ref ctl) = *self.ctl.lock().unwrap() {
+                ctl.trigger_freeze();
+            }
+        }
+        self.inner.call(domain, ctx, handle, type_id, op, args, mem)
+    }
+
+    fn call_ex(
+        &self,
+        domain: DomainId,
+        ctx: ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn GuestMem>,
+    ) -> CapResult {
+        if type_id == cap_id::CLOCK && self.freeze.swap(false, Ordering::AcqRel) {
+            if let Some(ref ctl) = *self.ctl.lock().unwrap() {
+                ctl.trigger_freeze();
+            }
+        }
+        self.inner
+            .call_ex(domain, ctx, handle, type_id, op, args, mem)
+    }
+}
+
+fn instrumented() -> (Module, [u8; 32]) {
     let src = SRC
         .replace("OUT_H", &handles::pack(0, 1).to_string())
-        .replace("CLK_H", &handles::pack(1, 1).to_string())
-        .replace("FLIP", &flip);
+        .replace("CLK_H", &handles::pack(1, 1).to_string());
     let m = temen_text::parse_module(&src).expect("parse");
     let inst = transform_module_assume_confined(&m).expect("transform");
     temen_verify::verify_module(&inst).expect("verify");
@@ -67,14 +107,27 @@ fn compile_engine(m: &Module, cranelift: bool) -> Engine {
     }
 }
 
-fn make_cfg(mode: RunMode, digest: [u8; 32], init_mem: Option<Vec<u8>>) -> RunConfig {
-    let pb = StdPowerbox::new(Vec::new());
+fn make_cfg(
+    mode: RunMode,
+    digest: [u8; 32],
+    init_mem: Option<Vec<u8>>,
+    freeze_on_clock: bool,
+) -> RunConfig {
+    let pb = Arc::new(FreezeOnClock {
+        inner: StdPowerbox::new(Vec::new()),
+        ctl: Mutex::new(None),
+        freeze: AtomicBool::new(freeze_on_clock),
+    });
+    let pb_cb = Arc::clone(&pb);
     let mut cfg = RunConfig {
         mode,
         init_mem,
         module_digest: Some(digest),
         strict_powerbox: true,
         caps: pb,
+        on_domain_created: Some(Arc::new(move |_id, ctl| {
+            *pb_cb.ctl.lock().unwrap() = Some(ctl);
+        })),
         initial_grants: vec![
             InitialGrant {
                 name: "stdout".into(),
@@ -105,16 +158,15 @@ fn a_handle_closed_before_the_freeze_answers_ebadf_after_the_thaw() {
         ("bytecode-parallel", RunMode::Parallel, false),
         ("cranelift", RunMode::Parallel, true),
     ];
-    let (plain, plain_digest) = instrumented(false);
-    let (flip_m, flip_digest) = instrumented(true);
+    let (m, digest) = instrumented();
     let window = init_durable_window(WINDOW, TEST_ARENA);
 
     for (src_name, src_mode, src_cl) in lanes {
         let base = run(
-            compile_engine(&plain, src_cl),
+            compile_engine(&m, src_cl),
             0,
             &[],
-            make_cfg(src_mode, plain_digest, Some(window.clone())),
+            make_cfg(src_mode, digest, Some(window.clone()), false),
         );
         assert_eq!(
             base.exit,
@@ -123,10 +175,10 @@ fn a_handle_closed_before_the_freeze_answers_ebadf_after_the_thaw() {
         );
 
         let frozen = run(
-            compile_engine(&flip_m, src_cl),
+            compile_engine(&m, src_cl),
             0,
             &[],
-            make_cfg(src_mode, flip_digest, Some(window.clone())),
+            make_cfg(src_mode, digest, Some(window.clone()), true),
         );
         let snap = frozen
             .snapshot
@@ -145,7 +197,7 @@ fn a_handle_closed_before_the_freeze_answers_ebadf_after_the_thaw() {
         for (dst_name, dst_mode, dst_cl) in lanes {
             let mut thaw_cfg = RunConfig {
                 mode: dst_mode,
-                module_digest: Some(flip_digest),
+                module_digest: Some(digest),
                 strict_powerbox: true,
                 caps: StdPowerbox::new(Vec::new()),
                 initial_slot_generations: frozen.powerbox.slot_generations.clone(),
@@ -160,14 +212,8 @@ fn a_handle_closed_before_the_freeze_answers_ebadf_after_the_thaw() {
                 ..RunConfig::default()
             };
             thaw_cfg.limits.fuel = 50_000_000;
-            let thawed = thaw(
-                compile_engine(&flip_m, dst_cl),
-                flip_digest,
-                0,
-                &snap,
-                thaw_cfg,
-            )
-            .unwrap_or_else(|e| panic!("{src_name} -> {dst_name}: thaw failed: {e}"));
+            let thawed = thaw(compile_engine(&m, dst_cl), digest, 0, &snap, thaw_cfg)
+                .unwrap_or_else(|e| panic!("{src_name} -> {dst_name}: thaw failed: {e}"));
             assert_eq!(
                 thawed.exit,
                 ContextExit::Returned(vec![EBADF]),

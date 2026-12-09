@@ -9,7 +9,9 @@
 //! back. Uninterrupted and thawed alike it answers `20·1000 + 1`, and the thawed personality's cwd
 //! is `/d`.
 
-use temen_durable::{init_durable_window, transform_module_assume_confined};
+use temen_durable::{
+    arm_freeze_after_backedges, init_durable_window, transform_module_assume_confined,
+};
 use temen_ir::durable_abi::ShadowArena;
 use temen_ir::{handles, Memory, Module};
 use temen_kernel::ContextExit;
@@ -23,8 +25,7 @@ const WINDOW: usize = 1 << SIZE_LOG2;
 const HEAP: (u64, u64) = (100_000, 120_000);
 
 /// `op(args)` on the personality: `call.cap HOST_PROC op`, every argument and result an `i64`.
-/// At iteration 10, if `FREEZE_AT` is non-zero, flips the shadow freeze word so the freeze lands
-/// mid-loop with `/f` open and half-written.
+/// Host-armed back-edge freeze lands mid-loop with `/f` open and half-written.
 const SRC: &str = r#"
 memory 17
 data 66000 "/f"
@@ -49,22 +50,11 @@ block 1 (vl1: i32, vfd1: i64, vp11: i64, vi: i64) {
   vone = i64.const 1
   vw = call.cap 268435456 0 (i64, i64, i64) -> (i64) vl1 (vfd1, vx, vone)
   vi2 = i64.add vi vone
-  vten = i64.const FREEZE_AT
-  vflip = i64.eq vi2 vten
-  br_if vflip 2(vl1, vfd1, vp11, vi2) 3(vl1, vfd1, vp11, vi2)
-}
-block 2 (vl3: i32, vfd3: i64, vp13: i64, vi3: i64) {
-  vsa = i64.const FREEZE_WORD
-  vsu = i32.const 1
-  i32.store vsa vsu
-  br 3(vl3, vfd3, vp13, vi3)
-}
-block 3 (vl4: i32, vfd4: i64, vp14: i64, vi4: i64) {
   vlim = i64.const 20
-  vmore = i64.ne vi4 vlim
-  br_if vmore 1(vl4, vfd4, vp14, vi4) 4(vl4, vfd4, vp14)
+  vmore = i64.ne vi2 vlim
+  br_if vmore 1(vl1, vfd1, vp11, vi2) 2(vl1, vfd1, vp11)
 }
-block 4 (vl2: i32, vfd2: i64, vp12: i64) {
+block 2 (vl2: i32, vfd2: i64, vp12: i64) {
   v16b = i64.const 16
   vp2 = call.cap 268435456 2 (i64) -> (i64) vl2 (v16b)
   vcl = call.cap 268435456 6 (i64) -> (i64) vl2 (vfd2)
@@ -87,12 +77,8 @@ block 4 (vl2: i32, vfd2: i64, vp12: i64) {
 }
 "#;
 
-fn instrumented(freeze_at: i64) -> (Module, [u8; 32]) {
-    let word = ARENA.freeze_word().expect("the arena holds the word");
-    let src = SRC
-        .replace("POSIX_H", &handles::pack(0, 1).to_string())
-        .replace("FREEZE_AT", &freeze_at.to_string())
-        .replace("FREEZE_WORD", &word.to_string());
+fn instrumented() -> (Module, [u8; 32]) {
+    let src = SRC.replace("POSIX_H", &handles::pack(0, 1).to_string());
     let mut m = temen_text::parse_module(&src).expect("parse");
     m.memory = Some(Memory {
         size_log2: SIZE_LOG2,
@@ -135,17 +121,16 @@ fn posix_cfg(
 
 #[test]
 fn a_posix_guest_freezes_mid_loop_and_thaws_through_the_codec() {
-    let (plain, plain_digest) = instrumented(0);
-    let (inst, digest) = instrumented(10);
+    let (inst, digest) = instrumented();
 
     // Uninterrupted run on Cooperative Bytecode.
     let posix = Posix::new_runtime(HEAP.0, HEAP.1, Vec::new());
-    let win = seed_with_data(&plain, init_durable_window(WINDOW, ARENA));
+    let win = seed_with_data(&inst, init_durable_window(WINDOW, ARENA));
     let out = run(
-        compile_bytecode(&plain).expect("compile"),
+        compile_bytecode(&inst).expect("compile"),
         0,
         &[],
-        posix_cfg(&posix, RunMode::Cooperative, plain_digest, Some(win)),
+        posix_cfg(&posix, RunMode::Cooperative, digest, Some(win)),
     );
     assert_eq!(
         out.exit,
@@ -154,9 +139,11 @@ fn a_posix_guest_freezes_mid_loop_and_thaws_through_the_codec() {
     );
     assert_eq!(posix.read_file("/f"), Some(vec![b'x'; 20]));
 
-    // Freeze mid-loop on Cooperative Bytecode, with `/f` open and part-written.
+    // Freeze mid-loop on Cooperative Bytecode (host-armed after 10 back-edges), with `/f` open
+    // and part-written.
     let posix_f = Posix::new_runtime(HEAP.0, HEAP.1, Vec::new());
-    let fwin = seed_with_data(&inst, init_durable_window(WINDOW, ARENA));
+    let mut fwin = seed_with_data(&inst, init_durable_window(WINDOW, ARENA));
+    arm_freeze_after_backedges(&mut fwin, ARENA, 10);
     let frozen = run(
         compile_bytecode(&inst).expect("compile"),
         0,

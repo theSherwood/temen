@@ -2669,10 +2669,7 @@ pub(crate) fn dispatch_cap_call(
         && !(type_id == CAP_SELF_TYPE_ID && op == self_op::FUEL_REMAINING)
         && type_id != CAP_ATTEST_TYPE_ID
     {
-        let res = world
-            .caps
-            .call_ex(world.domain.id, ctx, handle, type_id, op, args, mem);
-        return DispatchOutcome::Result(finish_host_cap_result(world, res));
+        return DispatchOutcome::Result(call_host_cap(world, ctx, handle, type_id, op, args, mem));
     }
 
     // #2361: enforce exact result count and minimum arg count for every engine-served op before
@@ -2910,10 +2907,7 @@ pub(crate) fn dispatch_cap_call(
             }
             // Fall through to embedder-provided `RunConfig::caps` (preserves all direct-CapHandler
             // tests and custom host capabilities).
-            let res = world
-                .caps
-                .call_ex(world.domain.id, ctx, handle, type_id, op, args, mem);
-            DispatchOutcome::Result(finish_host_cap_result(world, res))
+            DispatchOutcome::Result(call_host_cap(world, ctx, handle, type_id, op, args, mem))
         }
     }
 }
@@ -2931,9 +2925,7 @@ fn dispatch_host_cap(
     args: &[i64],
     mem: Option<&dyn GuestMem>,
 ) -> CapResult {
-    let res = world
-        .caps
-        .call_ex(world.domain.id, ctx, inner_handle, type_id, op, args, mem);
+    let res = call_host_cap(world, ctx, inner_handle, type_id, op, args, mem);
     if type_id == cap_id::STREAM && op == 2 {
         if let CapResult::Kernel(CapOutcome::Ready(ref v)) = res {
             if v.first().copied().unwrap_or(0) == 0 {
@@ -2944,6 +2936,81 @@ fn dispatch_host_cap(
                     .unwrap_or_else(|e| e.into_inner())
                     .caps
                     .retire(slot);
+            }
+        }
+    }
+    res
+}
+
+/// Invoke `world.caps.call_ex` and detect host-initiated durable freeze transitions written via
+/// `GuestMem` during the host callback (`#2940`) without letting pre-existing guest writes spoof
+/// a freeze. Non-durable domains (`!has_shadow_arena()`) take a single predicted-not-taken branch.
+#[inline]
+fn call_host_cap(
+    world: &Arc<DomainWorld>,
+    ctx: ContextId,
+    handle: i32,
+    type_id: u32,
+    op: u32,
+    args: &[i64],
+    mem: Option<&dyn GuestMem>,
+) -> CapResult {
+    if world.domain.has_shadow_arena() {
+        return call_host_cap_durable(world, ctx, handle, type_id, op, args, mem);
+    }
+    let res = world
+        .caps
+        .call_ex(world.domain.id, ctx, handle, type_id, op, args, mem);
+    finish_host_cap_result(world, res)
+}
+
+#[cold]
+#[inline(never)]
+fn call_host_cap_durable(
+    world: &Arc<DomainWorld>,
+    ctx: ContextId,
+    handle: i32,
+    type_id: u32,
+    op: u32,
+    args: &[i64],
+    mem: Option<&dyn GuestMem>,
+) -> CapResult {
+    let pre = if let Some(shadow) = world.domain.shadow_arena() {
+        if !world.is_freeze_triggered() {
+            mem.map(|m| {
+                let state = crate::durable::read_freeze_state(m, shadow);
+                let quiesce = shadow
+                    .quiesce_flag()
+                    .and_then(|off| {
+                        let mut b = [0u8; 1];
+                        m.read_bytes(off, &mut b).ok().map(|()| b[0])
+                    })
+                    .unwrap_or(0);
+                (shadow, state, quiesce)
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let res = world
+        .caps
+        .call_ex(world.domain.id, ctx, handle, type_id, op, args, mem);
+    if let (Some((shadow, pre_state, pre_quiesce)), Some(m)) = (pre, mem) {
+        let post_state = crate::durable::read_freeze_state(m, shadow);
+        if post_state != pre_state {
+            if post_state == temen_ir::durable_abi::STATE_UNWINDING {
+                world.latch_freeze_triggered();
+            } else if post_state == temen_ir::durable_abi::STATE_ARMED {
+                world.authorize_freeze();
+            }
+        } else if pre_quiesce == 0 {
+            if let Some(off) = shadow.quiesce_flag() {
+                let mut b = [0u8; 1];
+                if m.read_bytes(off, &mut b).is_ok() && b[0] != 0 {
+                    world.authorize_freeze();
+                }
             }
         }
     }
@@ -6332,16 +6399,15 @@ fn invoke_offer_entry(
             ..
         } => {
             let mem_arc = caller_world.guest_mem_arc();
-            let res = caller_world.caps.call_ex(
-                caller_world.domain.id,
+            DispatchOutcome::Result(call_host_cap(
+                caller_world,
                 ctx,
                 *inner_handle,
                 *type_id,
                 mapped_op,
                 args,
                 mem_arc.as_deref(),
-            );
-            DispatchOutcome::Result(finish_host_cap_result(caller_world, res))
+            ))
         }
 
         CapKind::PureOffer(pure) => {
@@ -6794,10 +6860,163 @@ fn invoke_live_offer(
     // Held domain target (`RunConfig::held = true`, `#2695`): run the handler directly on the
     // caller's thread through the target's shared `HeldGate`, supporting both child-to-parent
     // calls (waiting for `rested` + `Single` gate) and nested re-entrant self-calls.
+    // Exception (`#3164`): a `GuestFiber` resumed inside an activation of `live.target` must NOT
+    // run inline under the enclosing activation's `HeldGate::busy` (nor drop it); instead it parks
+    // (`FIBER_PARKED`) while a tracked OS thread serializes through `HeldGate` once the enclosing
+    // activation releases the gate.
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     if live.target.held.is_some() && matches!(live.target.engine(), Engine::Cranelift(_)) {
-        let mut call_args = args.to_vec();
         let is_self = live.target.domain.id == caller_world.domain.id;
+        let existing_held = {
+            let pending = caller_world
+                .pending_live_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match pending.get(&ctx) {
+                Some(PendingLiveCall::AwaitingReply {
+                    reply_waitable,
+                    reply_slot,
+                }) => Some((*reply_waitable, Arc::clone(reply_slot))),
+                _ => None,
+            }
+        };
+        let defer_for_fiber = existing_held.is_some()
+            || (matches!(kind, ContextKind::GuestFiber)
+                && crate::cranelift::is_in_held_activation(live.target.domain.id));
+        if defer_for_fiber {
+            if let Some((reply_waitable, reply_slot)) = existing_held {
+                if let Some(reply) = reply_slot.take() {
+                    caller_world
+                        .pending_live_calls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&ctx);
+                    caller_world
+                        .runtime
+                        .unregister_wait_check(WaitKey::Object(reply_waitable));
+                    return DispatchOutcome::Result(CapResult::Kernel(match reply {
+                        SvcReply::Ok(mut vals) => {
+                            if !is_self {
+                                if let Some(ft) = op_sig {
+                                    if let Err(err) = translate_cap_slots(
+                                        &live.target,
+                                        caller_world,
+                                        &ft.results,
+                                        &mut vals,
+                                    ) {
+                                        return DispatchOutcome::Result(CapResult::Kernel(
+                                            translate_cap_err(op_sig, nresults, err),
+                                        ));
+                                    }
+                                }
+                            }
+                            CapOutcome::Ready(vals)
+                        }
+                        SvcReply::Err(e) => live_offer_err(op_sig, nresults, e),
+                        SvcReply::Trapped(t) => {
+                            if is_self {
+                                CapOutcome::Trap(t)
+                            } else {
+                                live_offer_err(op_sig, nresults, errno::EBADF)
+                            }
+                        }
+                        SvcReply::CloneCaller { .. } | SvcReply::WaitTwin { .. } => {
+                            live_offer_err(op_sig, nresults, errno::EBADF)
+                        }
+                    }));
+                }
+                let key = WaitKey::Object(reply_waitable);
+                caller_world
+                    .runtime
+                    .register_wait_check(key, WaitCheck::ServeReply(reply_slot));
+                return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Park {
+                    key,
+                    deadline: None,
+                    interruptible: true,
+                }));
+            }
+
+            let mut call_args = args.to_vec();
+            let inserted = if !is_self {
+                if let Some(ft) = op_sig {
+                    match translate_cap_slots(
+                        caller_world,
+                        &live.target,
+                        &ft.params,
+                        &mut call_args,
+                    ) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            return DispatchOutcome::Result(CapResult::Kernel(translate_cap_err(
+                                op_sig, nresults, err,
+                            )));
+                        }
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let Some(os_guard) = live.target.try_begin_os_spawn() else {
+                retire_translated_caps(&live.target, &inserted);
+                return DispatchOutcome::Result(CapResult::Kernel(if is_self {
+                    CapOutcome::Trap(Trap::Killed)
+                } else {
+                    live_offer_err(op_sig, nresults, errno::EBADF)
+                }));
+            };
+            let reply_w = caller_world.runtime.alloc_waitable();
+            let reply_slot = temen_kernel::SvcReplySlot::new();
+            caller_world
+                .pending_live_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    ctx,
+                    PendingLiveCall::AwaitingReply {
+                        reply_waitable: reply_w,
+                        reply_slot: Arc::clone(&reply_slot),
+                    },
+                );
+            let target = Arc::clone(&live.target);
+            let caller = Arc::clone(caller_world);
+            let slot_for_thread = Arc::clone(&reply_slot);
+            let jh = std::thread::spawn(move || {
+                let out = crate::cranelift::run_cranelift_held_deferred_from_fiber(
+                    &target, &caller, func_idx, &call_args,
+                );
+                let (reply, reason) = match out {
+                    crate::cranelift::HeldGuestOutcome::Returned(vals) => {
+                        (SvcReply::Ok(vals), WakeReason::Ready)
+                    }
+                    crate::cranelift::HeldGuestOutcome::TargetEnded => {
+                        if is_self {
+                            (SvcReply::Trapped(Trap::Killed), WakeReason::Revoked)
+                        } else {
+                            (SvcReply::Err(errno::EBADF), WakeReason::Revoked)
+                        }
+                    }
+                    crate::cranelift::HeldGuestOutcome::CallerUnwind => {
+                        (SvcReply::Trapped(Trap::Killed), WakeReason::Revoked)
+                    }
+                };
+                slot_for_thread.set(reply);
+                caller.waits.notify_all(WaitKey::Object(reply_w), reason);
+            });
+            os_guard.commit(crate::parallel::CarrierJoinHandle::Os(jh));
+            let key = WaitKey::Object(reply_w);
+            caller_world
+                .runtime
+                .register_wait_check(key, WaitCheck::ServeReply(reply_slot));
+            return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Park {
+                key,
+                deadline: None,
+                interruptible: true,
+            }));
+        }
+
+        let mut call_args = args.to_vec();
         if !is_self {
             if let Some(ft) = op_sig {
                 if let Err(err) =

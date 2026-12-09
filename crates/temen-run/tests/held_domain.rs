@@ -1797,3 +1797,254 @@ fn a_quantum_ending_inside_a_handler_run_inline_on_a_pool_task_does_not_park_it(
         "the caller joined, answering 42"
     );
 }
+
+/// #3164 — a guest fiber resumed inside a held activation that calls its own held domain's live
+/// offer must NOT run inline under the enclosing activation's `HeldGate::busy` (nor release it).
+/// Both resumes inside `outer()` observe `FIBER_PARKED (3)` (`3_003_000`) without burning `kept()`'s
+/// 99 back-edges on `outer()`'s fuel loan; once `outer()` finishes and releases the gate, the
+/// deferred call completes and a subsequent activation resuming the fiber observes `(1, 42)`.
+#[test]
+fn guest_fiber_self_call_parks_until_outer_gate_releases_3164() {
+    let mut s = nested_counter();
+    let old_outer = "func () -> (i64) {\nblock 0 () {\n  va = i64.const 16500\n  vme = i32.load va\n  vr = call.cap 268435456 6 () -> (i64) vme ()\n  return vr\n  }\n}\n";
+    let new_outer = r#"func () -> (i64) {
+block 0 () {
+  vf = ref.func 8
+  vsp = i64.const 32768
+  vk = cont.new vf vsp
+  vsave = i64.const 16700
+  i64.store vsave vk
+  vz = i64.const 0
+  vs1, vv1 = cont.resume vk vz
+  vs2, vv2 = cont.resume vk vz
+  vs1_64 = i64.extend_i32_u vs1
+  vs2_64 = i64.extend_i32_u vs2
+  vm = i64.const 1000000
+  vt = i64.const 1000
+  vp1 = i64.mul vs1_64 vm
+  vp2 = i64.mul vs2_64 vt
+  va = i64.add vp1 vp2
+  vr = i64.add va vv2
+  return vr
+  }
+}
+"#;
+    assert!(s.contains(old_outer), "nested_counter outer()");
+    s = s.replacen(old_outer, new_outer, 1);
+
+    let old_peek = "func () -> (i64) {\nblock 0 () {\n  vs = i64.const 16600\n  vv = i32.load vs\n  vr = i64.extend_i32_s vv\n  return vr\n  }\n}\n";
+    let new_peek = r#"func () -> (i64) {
+block 0 () {
+  vsave = i64.const 16700
+  vk = i64.load vsave
+  br 1(vk)
+}
+block 1 (wk: i64) {
+  vz = i64.const 0
+  ws, wv = cont.resume.block wk vz
+  vone = i32.const 1
+  vdone = i32.eq ws vone
+  br_if vdone 2(wv) 1(wk)
+}
+block 2 (vr: i64) {
+  return vr
+  }
+}
+"#;
+    assert!(s.contains(old_peek), "nested_counter peek()");
+    s = s.replacen(old_peek, new_peek, 1);
+
+    s.push_str(
+        r#"
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  va = i64.const 16500
+  vme = i32.load va
+  vr = call.cap 268435456 6 () -> (i64) vme ()
+  return vr
+  }
+}
+"#,
+    );
+
+    bounded(move || {
+        let m = module(&s);
+        let (cfg, args) = child_cfg(GIVER);
+        let (d, _) = hold_session(&m, 0, &args, cfg).expect("hold");
+        assert_eq!(
+            call(&d, 5, &[]),
+            HeldCallOutcome::Results(vec![1]),
+            "the child gave"
+        );
+        let loan = 1_000_000u64;
+        let mut fuel = loan;
+        let outer_res = d.call_held(0, 2, &[], &mut fuel);
+        let burned = loan - fuel;
+        assert_eq!(
+            outer_res,
+            HeldCallOutcome::Results(vec![3_003_000]),
+            "#3164: both resumes inside outer() must see FIBER_PARKED (3) while outer holds the gate"
+        );
+        assert!(
+            burned < 50,
+            "#3164: outer()'s loan must not be charged kept()'s 99 back-edges (burned {burned})"
+        );
+        let finish_res = call(&d, 3, &[]);
+        assert_eq!(
+            finish_res,
+            HeldCallOutcome::Results(vec![42]),
+            "#3164: once outer() released the gate, deferred kept() completes and fiber returns 42"
+        );
+    });
+}
+
+/// #3129 — a held activation making a timed `i32.atomic.wait` whose word equals `expected` must
+/// return `WAIT_TIMED_OUT (2)` for both zero and positive timeouts rather than hanging.
+#[test]
+fn held_activation_timed_atomic_wait_returns_timed_out_3129() {
+    let src = r#"memory 16
+type 0 func (i64) -> (i64)
+type 1 interface { poke: 0 }
+export 0 interface "svc" 1 { poke: 1 }
+func () -> (i64) {
+block 0 () {
+  vq = i64.const 16400
+  vfive = i32.const 5
+  i32.atomic.store vq vfive
+  vz = i64.const 0
+  vt = thread.spawn 2 vz vz
+  vts, vtv = thread.join vt
+  vr = i64.const 1
+  return vr
+  }
+}
+func (i64) -> (i64) {
+block 0 (vto: i64) {
+  vq = i64.const 16400
+  vfive = i32.const 5
+  vw = i32.atomic.wait vq vfive vto
+  vr = i64.extend_i32_u vw
+  return vr
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  return va
+  }
+}
+"#;
+    bounded(move || {
+        let m = module(src);
+        let cfg = RunConfig {
+            mode: RunMode::Parallel,
+            held: true,
+            limits: Limits {
+                fuel: u64::MAX,
+                ..Limits::default()
+            },
+            ..RunConfig::default()
+        };
+        let (d, _) = hold_session(&m, 0, &[], cfg).expect("hold");
+        let mut f0 = 1_000_000;
+        assert_eq!(
+            d.call_held(0, 0, &[0], &mut f0),
+            HeldCallOutcome::Results(vec![2]),
+            "#3129: timeout 0 returns WAIT_TIMED_OUT (2)"
+        );
+        let mut f1 = 1_000_000;
+        assert_eq!(
+            d.call_held(0, 0, &[100_000], &mut f1),
+            HeldCallOutcome::Results(vec![2]),
+            "#3129: positive 100us timeout returns WAIT_TIMED_OUT (2)"
+        );
+    });
+}
+
+/// #3051 — ending a held domain while an abandoned guest fiber has a parked call into its offer
+/// (either from the domain's own activation or from a child's guest fiber) must complete cleanly
+/// without hanging `HeldGate::wait_for_zero_active`.
+#[test]
+fn abandoned_guest_fiber_held_call_does_not_hang_end_3051() {
+    // Shape A: held domain's own activation resumes a fiber that calls parking `inner()` (op 1),
+    // then returns without ever resuming the fiber again; ending the domain must not hang.
+    let mut s = self_caller();
+    let old_outer = "func () -> (i64) {\nblock 0 () {\n  va = i64.const 16500\n  vme = i32.load va\n  vr = call.cap 268435456 1 () -> (i64) vme ()\n  return vr\n  }\n}\n";
+    let new_outer = r#"func () -> (i64) {
+block 0 () {
+  vf = ref.func 8
+  vsp = i64.const 32768
+  vk = cont.new vf vsp
+  vz = i64.const 0
+  vs, vv = cont.resume vk vz
+  vr = i64.extend_i32_u vs
+  return vr
+  }
+}
+"#;
+    assert!(s.contains(old_outer), "self_caller outer()");
+    s = s.replacen(old_outer, new_outer, 1);
+    s.push_str(
+        r#"
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  va = i64.const 16500
+  vme = i32.load va
+  vr = call.cap 268435456 1 () -> (i64) vme ()
+  return vr
+  }
+}
+"#,
+    );
+
+    bounded(move || {
+        let m = module(&s);
+        let (cfg, args) = child_cfg(GIVER);
+        let (d, _) = hold_session(&m, 0, &args, cfg).expect("hold");
+        assert_eq!(
+            call(&d, 5, &[]),
+            HeldCallOutcome::Results(vec![1]),
+            "the child gave"
+        );
+        assert_eq!(
+            call(&d, 2, &[]),
+            HeldCallOutcome::Results(vec![3]),
+            "abandoned fiber parked (FIBER_PARKED = 3)"
+        );
+        // Dropping `d` ends the held domain and waits for `active_calls == 0` + `join_all_os_threads`.
+        drop(d);
+    });
+
+    // Shape B: a child domain calls the held parent's parking `wait_signal()` (op 4) from inside a
+    // guest fiber, and the host ends the held parent without ever notifying `wait_signal()`.
+    let fiber_caller_child = r#"memory 16
+data 16384 "exec"
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  vnp = i64.const 16384
+  vl = i64.const 4
+  vexec = self.resolve vnp vl
+  vf = ref.func 1
+  vsp = i64.const 32768
+  vk = cont.new vf vsp
+  varg = i64.extend_i32_u vexec
+  vs, vv = cont.resume vk varg
+  vr = i64.extend_i32_u vs
+  return vr
+  }
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  vexec = i32.wrap_i64 varg
+  vr = call.cap 268435456 4 () -> (i64) vexec ()
+  return vr
+  }
+}
+"#;
+    bounded(move || {
+        let m = module(&parent());
+        let (cfg, args) = child_cfg(fiber_caller_child);
+        let (d, _) = hold_session(&m, ENTRY_WITH_CHILD, &args, cfg).expect("hold");
+        // Ending `d` while the child's guest fiber is parked in `wait_signal()` must not hang.
+        drop(d);
+    });
+}

@@ -840,6 +840,14 @@ pub struct DomainWorld {
     pub(crate) metered: bool,
     /// Explicit durable-run mode: `0` = infer from engine/shadow, `1` = false, `2` = true.
     durable_run: std::sync::atomic::AtomicU8,
+    /// Host-side authorization for durable freeze verdicts (`#2940`): `true` only when the host
+    /// requested/armed a freeze, initiated durable `fork()`, or wrote `STATE_UNWINDING` via a
+    /// host `CapHandler` / `RunConfig::init_mem`. Prevents guest memory writes from spoofing a
+    /// freeze or pinning parent budgets/joins.
+    freeze_authorized: AtomicBool,
+    /// Latched once a host-authorized freeze has transitioned to `STATE_UNWINDING` (`#2940`) so a
+    /// sibling thread's guest store cannot flip the teardown verdict back to `STATE_NORMAL`.
+    freeze_triggered: AtomicBool,
     pub(crate) next_carrier: AtomicU32,
     pub(crate) fibers: Mutex<FastIdMap<ContextId, FiberRecord>>,
     /// Count of fibers currently parked with a finite deadline (`rec.parked.deadline.is_some()`),
@@ -872,7 +880,9 @@ pub struct DomainWorld {
     /// Bytes of private anonymous pages currently charged to `Budget.mem` above `initial_mem_bytes`
     /// (serialized with `AddressSpace` `map`/`unmap`/`protect` ops).
     pub(crate) grown_mem_bytes: Mutex<u64>,
-    pub(crate) os_threads: Mutex<Vec<crate::parallel::CarrierJoinHandle>>,
+    /// Tracked OS carrier threads with an explicit `closed` phase (`#2881`): once teardown drains
+    /// and closes the pool, no concurrent `thread.spawn` can start an unjoined straggler thread.
+    pub(crate) os_threads: OsThreadPool,
     /// Present when this domain is **held** (`RunConfig::held = true`, `#2695`).
     pub(crate) held: Option<Arc<HeldGate>>,
     /// Held targets this domain currently has an in-flight call into, so killing this domain wakes
@@ -886,6 +896,110 @@ pub struct DomainWorld {
     /// FIFO order so freeze-from-start multi-vCPU runs match single-worker oracle ordering.
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     deferred_freeze_threads: Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>,
+}
+
+struct OsThreadPoolState {
+    handles: Vec<crate::parallel::CarrierJoinHandle>,
+    spawning: usize,
+    closed: bool,
+}
+
+/// Synchronized OS carrier thread pool with an explicit `closed` teardown phase (`#2881`).
+pub(crate) struct OsThreadPool {
+    state: Mutex<OsThreadPoolState>,
+    cv: Condvar,
+}
+
+impl OsThreadPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(OsThreadPoolState {
+                handles: Vec::new(),
+                spawning: 0,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Reserve a spawn slot if the pool has not been closed by teardown.
+    pub(crate) fn try_begin_spawn(&self) -> Option<OsSpawnGuard<'_>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return None;
+        }
+        st.spawning += 1;
+        Some(OsSpawnGuard {
+            pool: self,
+            committed: false,
+        })
+    }
+
+    /// Drain all currently queued and in-flight spawns; if `close` is `true`, marks the pool
+    /// `closed` under the same lock once empty so no further OS threads can start (`#2881`).
+    pub(crate) fn drain(&self, close: bool) -> bool {
+        let mut any = false;
+        loop {
+            let handles = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.handles.is_empty() {
+                    std::mem::take(&mut st.handles)
+                } else if st.spawning > 0 {
+                    while st.handles.is_empty() && st.spawning > 0 {
+                        st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if !st.handles.is_empty() {
+                        std::mem::take(&mut st.handles)
+                    } else {
+                        if close {
+                            st.closed = true;
+                        }
+                        return any;
+                    }
+                } else {
+                    if close {
+                        st.closed = true;
+                    }
+                    return any;
+                }
+            };
+            any = true;
+            for h in handles {
+                h.join();
+            }
+        }
+    }
+}
+
+/// RAII reservation ensuring a spawn that fails or panics before `commit` never stalls `drain`.
+pub(crate) struct OsSpawnGuard<'a> {
+    pool: &'a OsThreadPool,
+    committed: bool,
+}
+
+impl<'a> OsSpawnGuard<'a> {
+    pub(crate) fn commit(mut self, handle: crate::parallel::CarrierJoinHandle) {
+        self.committed = true;
+        let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.handles.retain(|h| !h.is_finished());
+        st.handles.push(handle);
+        st.spawning -= 1;
+        if st.spawning == 0 {
+            self.pool.cv.notify_all();
+        }
+    }
+}
+
+impl Drop for OsSpawnGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.spawning -= 1;
+            if st.spawning == 0 {
+                self.pool.cv.notify_all();
+            }
+        }
+    }
 }
 
 /// Pre-validate that `engine`'s manifest imports are satisfied by `cfg`'s `initial_grants`,
@@ -1116,6 +1230,7 @@ impl DomainWorld {
                             );
                         }
                     }
+                    world.sync_host_initial_freeze_auth(mem.as_ref());
                 }
             }
             if let Some(pages) = init_pages {
@@ -1701,6 +1816,8 @@ impl DomainWorld {
             reserved_size_log2,
             metered,
             durable_run: std::sync::atomic::AtomicU8::new(0),
+            freeze_authorized: AtomicBool::new(false),
+            freeze_triggered: AtomicBool::new(false),
             next_carrier: AtomicU32::new(1),
             fibers: Mutex::new(FastIdMap::default()),
             timed_parked_fibers: AtomicUsize::new(0),
@@ -1722,7 +1839,7 @@ impl DomainWorld {
             trap_backtrace: Mutex::new(Vec::new()),
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
-            os_threads: Mutex::new(Vec::new()),
+            os_threads: OsThreadPool::new(),
             held: held.then(|| Arc::new(HeldGate::new())),
             active_held_targets: Mutex::new(Vec::new()),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -1813,6 +1930,8 @@ impl DomainWorld {
             reserved_size_log2,
             metered,
             durable_run: std::sync::atomic::AtomicU8::new(0),
+            freeze_authorized: AtomicBool::new(false),
+            freeze_triggered: AtomicBool::new(false),
             next_carrier: AtomicU32::new(1),
             fibers: Mutex::new(FastIdMap::default()),
             timed_parked_fibers: AtomicUsize::new(0),
@@ -1834,7 +1953,7 @@ impl DomainWorld {
             trap_backtrace: Mutex::new(Vec::new()),
             fault_addr: Mutex::new(None),
             grown_mem_bytes: Mutex::new(0),
-            os_threads: Mutex::new(Vec::new()),
+            os_threads: OsThreadPool::new(),
             held: None,
             active_held_targets: Mutex::new(Vec::new()),
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -1847,6 +1966,74 @@ impl DomainWorld {
             mem.set_shadow_arena(Some(shadow));
         }
         world
+    }
+
+    #[inline]
+    pub(crate) fn is_freeze_authorized(&self) -> bool {
+        self.freeze_authorized.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_freeze_triggered(&self) -> bool {
+        self.freeze_triggered.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn authorize_freeze(&self) {
+        self.freeze_authorized.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn latch_freeze_triggered(&self) {
+        self.freeze_authorized.store(true, Ordering::Release);
+        self.freeze_triggered.store(true, Ordering::Release);
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    #[inline]
+    pub(crate) fn reset_freeze_auth(&self) {
+        self.freeze_triggered.store(false, Ordering::Release);
+        self.freeze_authorized.store(false, Ordering::Release);
+    }
+
+    /// Inspect host-seeded `RunConfig::init_mem` shadow control words and authorize durable freeze
+    /// detection if the host pre-armed `STATE_UNWINDING`, `STATE_ARMED`, `quiesce_flag`, or a
+    /// countdown before execution begins (`#2940`).
+    pub(crate) fn sync_host_initial_freeze_auth(&self, mem: &dyn GuestMem) {
+        let Some(shadow) = self.domain.shadow_arena() else {
+            return;
+        };
+        let state = crate::durable::read_freeze_state(mem, shadow);
+        if state == temen_ir::durable_abi::STATE_UNWINDING {
+            self.latch_freeze_triggered();
+            return;
+        }
+        if state == temen_ir::durable_abi::STATE_ARMED {
+            self.authorize_freeze();
+            return;
+        }
+        if let Some(off) = shadow.quiesce_flag() {
+            let mut b = [0u8; 1];
+            if mem.read_bytes(off, &mut b).is_ok() && b[0] != 0 {
+                self.authorize_freeze();
+                return;
+            }
+        }
+        for off in [shadow.backedge_countdown(), shadow.fiber_countdown()]
+            .into_iter()
+            .flatten()
+        {
+            let mut buf = [0u8; 8];
+            if mem.read_bytes(off, &mut buf).is_ok() && i64::from_le_bytes(buf) > 0 {
+                self.authorize_freeze();
+                return;
+            }
+        }
+    }
+
+    /// Reserve a tracked OS thread slot if domain teardown has not closed `os_threads` (`#2881`).
+    pub(crate) fn try_begin_os_spawn(&self) -> Option<OsSpawnGuard<'_>> {
+        self.os_threads.try_begin_spawn()
     }
 
     pub(crate) fn set_durable_run(&self, durable: Option<bool>) {
@@ -2197,6 +2384,7 @@ impl DomainWorld {
         let Some(mem) = self.guest_mem_arc() else {
             return false;
         };
+        self.latch_freeze_triggered();
         let _ = crate::durable::write_freeze_state(
             mem.as_ref(),
             shadow,
@@ -3126,9 +3314,10 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
                             thread_info: Some((tctx, tslot, Some(dslot))),
                         });
                 }
-                RunMode::Parallel => {
+                RunMode::Parallel =>
+                {
                     #[cfg(not(target_family = "wasm"))]
-                    {
+                    if let Some(os_guard) = world.try_begin_os_spawn() {
                         let w = Arc::clone(world);
                         let carrier_guard = world.enter_spawned_carrier();
                         let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
@@ -3139,11 +3328,7 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
                             let (exit, _) = drive_parallel_task(&w, cid, task, None);
                             w.finish_thread(tctx, tslot, exit);
                         });
-                        world
-                            .os_threads
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(crate::parallel::CarrierJoinHandle::Os(jh));
+                        os_guard.commit(crate::parallel::CarrierJoinHandle::Os(jh));
                     }
                 }
             }
@@ -3174,9 +3359,10 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
                         thread_info: None,
                     });
             }
-            RunMode::Parallel => {
+            RunMode::Parallel =>
+            {
                 #[cfg(not(target_family = "wasm"))]
-                {
+                if let Some(os_guard) = world.try_begin_os_spawn() {
                     let carrier_guard = world.enter_spawned_carrier();
                     let task = CarrierTask::new_root_with_tls(&child_world, child_exec, 0);
                     let jh = std::thread::spawn(move || {
@@ -3184,11 +3370,7 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
                         let (exit, _) = drive_parallel_task(&child_world, CarrierId(0), task, None);
                         child_world.complete_child_root(exit);
                     });
-                    world
-                        .os_threads
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(crate::parallel::CarrierJoinHandle::Os(jh));
+                    os_guard.commit(crate::parallel::CarrierJoinHandle::Os(jh));
                 }
             }
         }
@@ -3199,6 +3381,9 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     {
         for (tctx, tslot, entry_func, arg0, arg1, shadow_base) in pending_thread_launches {
+            let Some(os_guard) = world.try_begin_os_spawn() else {
+                continue;
+            };
             let w = Arc::clone(world);
             let carrier_guard = world.enter_spawned_carrier();
             let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
@@ -3219,11 +3404,7 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
                     None,
                 );
             });
-            world
-                .os_threads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(crate::parallel::CarrierJoinHandle::Os(jh));
+            os_guard.commit(crate::parallel::CarrierJoinHandle::Os(jh));
         }
         for (child_world, ch_entry, mut ch_args) in pending_detached_launches {
             let arity = child_world.engine().func_num_params(ch_entry);
@@ -4412,28 +4593,23 @@ impl DomainWorld {
     }
 
     pub(crate) fn join_all_os_threads(&self) {
-        let _ = self.join_all_os_threads_nonempty();
+        let _ = self.os_threads.drain(true);
     }
 
     pub(crate) fn join_all_os_threads_nonempty(&self) -> bool {
-        let handles: Vec<_> = {
-            let mut g = self.os_threads.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *g)
-        };
-        let any = !handles.is_empty();
-        for h in handles {
-            h.join();
-        }
-        any
+        self.os_threads.drain(false)
     }
 
     /// Recursively join all OS threads belonging to this domain and every live/orphan child
     /// domain so detached children's unwinds, traps, and budget refunds settle completely before
-    /// a durable freeze snapshot captures `budget_usage` and child memory (`#3034`).
+    /// a durable freeze snapshot captures `budget_usage` and child memory (`#3034`, `#3038`).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) fn join_all_subtree_os_threads(&self) {
         loop {
-            let mut progressed = self.join_all_os_threads_nonempty();
+            let mut progressed = self.drain_deferred_freeze_threads_nonempty();
+            if self.join_all_os_threads_nonempty() {
+                progressed = true;
+            }
             let mut children = self.live_child_domains();
             {
                 let orphans = self
@@ -4458,11 +4634,15 @@ impl DomainWorld {
                 break;
             }
         }
+        self.join_all_os_threads();
     }
 
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     fn join_all_subtree_os_threads_once(&self) -> bool {
-        let mut progressed = self.join_all_os_threads_nonempty();
+        let mut progressed = self.drain_deferred_freeze_threads_nonempty();
+        if self.join_all_os_threads_nonempty() {
+            progressed = true;
+        }
         let mut children = self.live_child_domains();
         {
             let orphans = self
@@ -4527,9 +4707,11 @@ impl DomainWorld {
 
     /// Run any threads deferred while `STATE_UNWINDING` was already active in strict FIFO order
     /// (one OS thread at a time, joined immediately) so freeze-from-start multi-vCPU runs execute
-    /// deterministically in single-worker oracle order.
+    /// deterministically in single-worker oracle order. Returns `true` if at least one deferred
+    /// thread ran (`#3038`).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-    pub(crate) fn drain_deferred_freeze_threads(&self) {
+    pub(crate) fn drain_deferred_freeze_threads_nonempty(&self) -> bool {
+        let mut ran = false;
         loop {
             let next = self
                 .deferred_freeze_threads
@@ -4539,10 +4721,17 @@ impl DomainWorld {
             let Some(job) = next else {
                 break;
             };
+            ran = true;
             if let Ok(jh) = std::thread::Builder::new().spawn(job) {
                 let _ = jh.join();
             }
         }
+        ran
+    }
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn drain_deferred_freeze_threads(&self) {
+        let _ = self.drain_deferred_freeze_threads_nonempty();
     }
 
     /// Launch any deferred freeze/armed threads concurrently onto `os_threads` right before a
@@ -4560,15 +4749,14 @@ impl DomainWorld {
         if jobs.is_empty() {
             return;
         }
-        let mut handles = Vec::with_capacity(jobs.len());
         for job in jobs {
+            let Some(os_guard) = self.try_begin_os_spawn() else {
+                break;
+            };
             if let Ok(jh) = std::thread::Builder::new().spawn(job) {
-                handles.push(crate::parallel::CarrierJoinHandle::Os(jh));
+                os_guard.commit(crate::parallel::CarrierJoinHandle::Os(jh));
             }
         }
-        let mut os_threads = self.os_threads.lock().unwrap_or_else(|e| e.into_inner());
-        os_threads.retain(|h| !h.is_finished());
-        os_threads.extend(handles);
     }
 
     pub(crate) fn can_detect_parallel_deadlock(&self) -> bool {
@@ -6300,15 +6488,14 @@ fn step_carrier_once(
             }
 
             Step::FiberResume { handle, val, block } => {
-                let shadow = world.domain.shadow_arena();
-                if shadow.is_some() {
+                let has_shadow = world.domain.has_shadow_arena();
+                if has_shadow {
                     crate::durable::tick_fiber_countdown(world);
                 }
                 world.expire_fiber_if_timed_out(handle);
                 match world.domain.claim_fiber_resume(handle, carrier_id) {
                     FiberResumeClaim::Claimed { ctx, wake } => {
-                        let unwinding =
-                            shadow.is_some() && crate::durable::is_window_unwinding(world);
+                        let unwinding = has_shadow && crate::durable::is_window_unwinding(world);
                         let (mut fiber_exec, fiber_slot, started, reexec_on_wake, consumed_thaw) = {
                             let mut fibers = world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                             let Some(rec) = fibers.get_mut(&ctx) else {
@@ -6371,24 +6558,28 @@ fn step_carrier_once(
                         } else {
                             fiber_exec.deliver_results(&[val]);
                         }
-                        if let Some(sh) = shadow {
-                            if let (Some(fslot), Some(mem)) = (fiber_slot, world.guest_mem_arc()) {
-                                let fiber_sp = crate::durable::read_shadow_sp(
-                                    mem.as_ref(),
-                                    sh,
-                                    fslot as usize,
-                                );
-                                let next_phase = if fiber_sp > sh.frame_base(fslot as usize) {
-                                    temen_ir::durable_abi::STATE_REWINDING
-                                } else {
-                                    temen_ir::durable_abi::STATE_NORMAL
-                                };
-                                let _ = crate::durable::write_thaw_state(
-                                    mem.as_ref(),
-                                    sh,
-                                    fslot as usize,
-                                    next_phase,
-                                );
+                        if has_shadow {
+                            if let Some(sh) = world.domain.shadow_arena() {
+                                if let (Some(fslot), Some(mem)) =
+                                    (fiber_slot, world.guest_mem_arc())
+                                {
+                                    let fiber_sp = crate::durable::read_shadow_sp(
+                                        mem.as_ref(),
+                                        sh,
+                                        fslot as usize,
+                                    );
+                                    let next_phase = if fiber_sp > sh.frame_base(fslot as usize) {
+                                        temen_ir::durable_abi::STATE_REWINDING
+                                    } else {
+                                        temen_ir::durable_abi::STATE_NORMAL
+                                    };
+                                    let _ = crate::durable::write_thaw_state(
+                                        mem.as_ref(),
+                                        sh,
+                                        fslot as usize,
+                                        next_phase,
+                                    );
+                                }
                             }
                         }
                         let resumer_exec = std::mem::replace(&mut task.exec, fiber_exec);
@@ -6406,7 +6597,7 @@ fn step_carrier_once(
                         task.durable_slot = fiber_slot;
                     }
                     FiberResumeClaim::StillParked => {
-                        if shadow.is_some() && crate::durable::is_window_unwinding(world) {
+                        if has_shadow && crate::durable::is_window_unwinding(world) {
                             task.exec
                                 .deliver_fiber_resume(temen_ir::durable_abi::FIBER_FROZEN, 0);
                             continue;
@@ -6467,8 +6658,7 @@ fn step_carrier_once(
                     world.ctl.end(exit.clone());
                     return CarrierPause::Finished(exit);
                 };
-                let shadow = world.domain.shadow_arena();
-                let unwinding = if shadow.is_some() {
+                let unwinding = if world.domain.has_shadow_arena() {
                     crate::durable::tick_fiber_countdown(world);
                     crate::durable::is_window_unwinding(world)
                 } else {
@@ -6538,20 +6728,22 @@ fn step_carrier_once(
                         resumer_durable_slot,
                     } => (handle, resumer_ctx, resumer_kind, resumer_durable_slot),
                 };
-                if let Some(sh) = shadow {
-                    if let (Some(fslot), Some(rslot), Some(mem)) = (
-                        task.durable_slot,
-                        resumer_durable_slot,
-                        world.guest_mem_arc(),
-                    ) {
-                        let phase =
-                            crate::durable::read_thaw_state(mem.as_ref(), sh, fslot as usize);
-                        let _ = crate::durable::write_thaw_state(
-                            mem.as_ref(),
-                            sh,
-                            rslot as usize,
-                            phase,
-                        );
+                if world.domain.has_shadow_arena() {
+                    if let Some(sh) = world.domain.shadow_arena() {
+                        if let (Some(fslot), Some(rslot), Some(mem)) = (
+                            task.durable_slot,
+                            resumer_durable_slot,
+                            world.guest_mem_arc(),
+                        ) {
+                            let phase =
+                                crate::durable::read_thaw_state(mem.as_ref(), sh, fslot as usize);
+                            let _ = crate::durable::write_thaw_state(
+                                mem.as_ref(),
+                                sh,
+                                rslot as usize,
+                                phase,
+                            );
+                        }
                     }
                 }
                 world.domain.suspend_fiber(handle);
@@ -6748,6 +6940,14 @@ fn step_carrier_once(
                             child_exec.set_tierup(module, emit);
                         }
                     }
+                    let Some(os_guard) = world.try_begin_os_spawn() else {
+                        let exit = world
+                            .domain
+                            .terminal_exit()
+                            .unwrap_or(ContextExit::Trapped(Trap::ThreadFault));
+                        world.finish_thread(ctx, slot, exit.clone());
+                        return CarrierPause::Finished(exit);
+                    };
                     match world.runtime.spawn_carrier(win_id, move || {
                         let _carrier = carrier_guard;
                         let child_task =
@@ -6761,12 +6961,10 @@ fn step_carrier_once(
                         );
                     }) {
                         Ok(jh) => {
-                            let mut os_threads =
-                                world.os_threads.lock().unwrap_or_else(|e| e.into_inner());
-                            os_threads.retain(|h| !h.is_finished());
-                            os_threads.push(jh);
+                            os_guard.commit(jh);
                         }
                         Err(()) => {
+                            drop(os_guard);
                             let exit = ContextExit::Trapped(Trap::ThreadFault);
                             world.finish_thread(ctx, slot, exit.clone());
                             return CarrierPause::Finished(exit);
@@ -11138,7 +11336,24 @@ pub(crate) fn run_thawed_entry(
     }
 
     // 7. Restore all captured `Thread`s (completed-unjoined and live) and completed §14 children (`#2533`).
+    //    Defer launching parallel/Cranelift OS carriers until AFTER every thread and detached-child
+    //    slot is populated in `world.threads` so a fast thawed parent thread cannot run
+    //    `thread.join` on a sibling/grandchild whose handle has not been registered yet.
     let mut coop_extra_tasks: Vec<CarrierTask> = Vec::new();
+    let mut pending_bc_parallel: Vec<CarrierTask> = Vec::new();
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    struct PendingClifThread {
+        tctx: ContextId,
+        tslot: u16,
+        unit_id: u32,
+        func_idx: u32,
+        arg0: i64,
+        arg1: i64,
+        tls: i64,
+        shadow_base: u64,
+    }
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    let mut pending_clif_threads: Vec<PendingClifThread> = Vec::new();
     for t in &art.threads {
         if let Some(ref completed) = t.completed {
             let thandle = t.ctx_id as i32;
@@ -11216,63 +11431,26 @@ pub(crate) fn run_thawed_entry(
                 let task = CarrierTask::new_thread(tctx, tslot, Some(t.durable_slot), texec, t.tls);
                 match mode {
                     RunMode::Cooperative => coop_extra_tasks.push(task),
-                    RunMode::Parallel => {
-                        let w = Arc::clone(&world);
-                        let carrier_guard = world.enter_spawned_carrier();
-                        let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
-                        let jh = world
-                            .runtime
-                            .spawn_carrier(world.foreign_window_id(), move || {
-                                let _carrier = carrier_guard;
-                                let _ = drive_parallel_task(&w, cid, task, None);
-                            })
-                            .map_err(|()| {
-                                RuntimeSnapshotError::Malformed("failed to spawn thawed carrier")
-                            })?;
-                        world
-                            .os_threads
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(jh);
-                    }
+                    RunMode::Parallel => pending_bc_parallel.push(task),
                 }
             }
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
             Engine::Cranelift(_) => {
-                let w = Arc::clone(&world);
-                let carrier_guard = world.enter_spawned_carrier();
-                let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
-                let thread_unit_id = if world.kernel_fn_table().is_some() {
+                let unit_id = if world.kernel_fn_table().is_some() {
                     temen_jit::kernel_engine::PIC_SLOT_UNIT_ID
                 } else {
                     0
                 };
-                let func_idx = t.entry_func;
-                let arg0 = t.arg;
-                let arg1 = t.arg1;
-                let tls = t.tls;
-                let jh = std::thread::spawn(move || {
-                    let _carrier = carrier_guard;
-                    crate::cranelift::run_cranelift_thread_ex(
-                        w,
-                        cid,
-                        tctx,
-                        tslot,
-                        thread_unit_id,
-                        func_idx,
-                        arg0,
-                        arg1,
-                        tls,
-                        shadow_base,
-                        None,
-                        None,
-                    );
+                pending_clif_threads.push(PendingClifThread {
+                    tctx,
+                    tslot,
+                    unit_id,
+                    func_idx: t.entry_func,
+                    arg0: t.arg,
+                    arg1: t.arg1,
+                    tls: t.tls,
+                    shadow_base,
                 });
-                world
-                    .os_threads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(crate::parallel::CarrierJoinHandle::Os(jh));
             }
         }
     }
@@ -11286,6 +11464,53 @@ pub(crate) fn run_thawed_entry(
                 .unwrap_or_else(|e| e.into_inner())
                 .restore_completed_child(slot, gen, completed_snap_to_ctx_exit(completed));
         }
+    }
+    for task in pending_bc_parallel {
+        let os_guard = world
+            .try_begin_os_spawn()
+            .ok_or(RuntimeSnapshotError::Malformed(
+                "os thread pool closed during thaw",
+            ))?;
+        let w = Arc::clone(&world);
+        let carrier_guard = world.enter_spawned_carrier();
+        let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
+        let jh = world
+            .runtime
+            .spawn_carrier(world.foreign_window_id(), move || {
+                let _carrier = carrier_guard;
+                let _ = drive_parallel_task(&w, cid, task, None);
+            })
+            .map_err(|()| RuntimeSnapshotError::Malformed("failed to spawn thawed carrier"))?;
+        os_guard.commit(jh);
+    }
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    for pt in pending_clif_threads {
+        let os_guard = world
+            .try_begin_os_spawn()
+            .ok_or(RuntimeSnapshotError::Malformed(
+                "os thread pool closed during thaw",
+            ))?;
+        let w = Arc::clone(&world);
+        let carrier_guard = world.enter_spawned_carrier();
+        let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
+        let jh = std::thread::spawn(move || {
+            let _carrier = carrier_guard;
+            crate::cranelift::run_cranelift_thread_ex(
+                w,
+                cid,
+                pt.tctx,
+                pt.tslot,
+                pt.unit_id,
+                pt.func_idx,
+                pt.arg0,
+                pt.arg1,
+                pt.tls,
+                pt.shadow_base,
+                None,
+                None,
+            );
+        });
+        os_guard.commit(crate::parallel::CarrierJoinHandle::Os(jh));
     }
 
     // 8. Reserve root D66 lane and resume root execution!
@@ -13610,5 +13835,72 @@ block 0 (v0: i64) {
         let handle = temen_ir::handles::pack(0, 1);
         let out = crate::run(eng, 0, &[i64::from(handle)], cfg);
         assert_eq!(out.exit, ContextExit::Returned(vec![42]));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn os_thread_pool_closes_atomically_with_drain_no_stragglers_2881() {
+        for _ in 0..32 {
+            let pool = Arc::new(OsThreadPool::new());
+            let in_flight_workers = Arc::new(AtomicUsize::new(0));
+            let completed_workers = Arc::new(AtomicUsize::new(0));
+            let committed = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+
+            let mut spawners = Vec::new();
+            for i in 0..4 {
+                let pool = Arc::clone(&pool);
+                let in_flight = Arc::clone(&in_flight_workers);
+                let done = Arc::clone(&completed_workers);
+                let committed = Arc::clone(&committed);
+                let b = Arc::clone(&barrier);
+                spawners.push(std::thread::spawn(move || {
+                    b.wait();
+                    for j in 0..16 {
+                        let Some(guard) = pool.try_begin_spawn() else {
+                            break;
+                        };
+                        // Exercise RAII drop without commit on every 5th slot.
+                        if (i + j) % 5 == 0 {
+                            drop(guard);
+                            continue;
+                        }
+                        in_flight.fetch_add(1, Ordering::AcqRel);
+                        let in_flight_c = Arc::clone(&in_flight);
+                        let done_c = Arc::clone(&done);
+                        let jh = std::thread::spawn(move || {
+                            std::thread::yield_now();
+                            done_c.fetch_add(1, Ordering::AcqRel);
+                            in_flight_c.fetch_sub(1, Ordering::AcqRel);
+                        });
+                        committed.fetch_add(1, Ordering::AcqRel);
+                        guard.commit(crate::parallel::CarrierJoinHandle::Os(jh));
+                    }
+                }));
+            }
+
+            barrier.wait();
+            std::thread::yield_now();
+            let _ = pool.drain(true);
+            // Once `drain(true)` returns, every committed worker must have finished and no new
+            // spawn may succeed.
+            assert!(
+                pool.try_begin_spawn().is_none(),
+                "pool must remain closed after drain(true)"
+            );
+            assert_eq!(
+                in_flight_workers.load(Ordering::Acquire),
+                0,
+                "zero straggler OS threads may outlive drain(true)"
+            );
+            for s in spawners {
+                s.join().unwrap();
+            }
+            assert_eq!(
+                completed_workers.load(Ordering::Acquire),
+                committed.load(Ordering::Acquire),
+                "every committed worker must have completed before drain(true) returned"
+            );
+        }
     }
 }

@@ -834,3 +834,404 @@ fn shadow_arena_geometry_sanity() {
     };
     assert_eq!(sh.contexts(), 4);
 }
+
+/// #2940 — guest linear memory writes to the shadow `freeze_word` cannot spoof a durable freeze
+/// (even when followed by an innocent host `CapHandler` call), and overwriting `freeze_word` back
+/// to `STATE_NORMAL` after a host-authorized freeze cannot undo the latched freeze verdict.
+#[test]
+fn durable_guest_cannot_spoof_freeze_or_clear_real_freeze_2940() {
+    let (m, digest) = parse_durable(
+        r#"
+memory 17 shadow 32768 65536
+func (i64, i64) -> (i64) {
+block 0 (vfw: i64, vmode: i64) {
+  vz = i64.eqz vmode
+  br_if vz 1(vfw) 2(vfw)
+}
+block 1 (vfw: i64) {
+  vone = i32.const 1
+  i32.store vfw vone
+  vh = i32.const 1
+  vx = i64.const 5
+  vc = call.cap 100 0 (i64) -> (i64) vh (vx)
+  return vc
+}
+block 2 (vfw: i64) {
+  vh = i32.const 1
+  vx = i64.const 5
+  vc = call.cap 100 0 (i64) -> (i64) vh (vx)
+  vzero = i32.const 0
+  i32.store vfw vzero
+  return vc
+}
+}
+"#,
+    );
+    let fw_off = m
+        .memory
+        .as_ref()
+        .and_then(|d| d.shadow)
+        .expect("durable shadow arena")
+        .freeze_word()
+        .expect("freeze word") as i64;
+
+    // Part A: rogue guest writes STATE_UNWINDING (1) with NO host freeze authorized.
+    for (label, mode, clif) in all_modes() {
+        let cap = FreezeOnFirstCallCap::new(false);
+        let cfg = RunConfig {
+            mode,
+            module_digest: Some(digest),
+            caps: cap,
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&m, clif), 0, &[fw_off, 0], cfg);
+        assert!(
+            out.snapshot.is_none(),
+            "{label}: guest write to freeze_word must not spoof a host freeze snapshot (#2940)"
+        );
+        assert!(
+            matches!(out.exit, ContextExit::Returned(_)),
+            "{label}: expected normal completion, got {:?}",
+            out.exit
+        );
+    }
+
+    // Part B: host triggers a genuine freeze, and a concurrent writer clears freeze_word back to
+    // STATE_NORMAL (0) before root finishes unwinding: the latched host verdict still captures.
+    for (label, mode, clif) in all_modes() {
+        let cap = FreezeOnFirstCallCap::new(true);
+        let cap_cb = Arc::clone(&cap);
+        let cfg = RunConfig {
+            mode,
+            module_digest: Some(digest),
+            caps: cap,
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap_cb.ctl.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        };
+        let out = run(compile_engine(&m, clif), 0, &[fw_off, 1], cfg);
+        assert!(
+            out.snapshot.is_some(),
+            "{label}: host-authorized freeze must remain latched even if freeze_word is cleared (#2940)"
+        );
+    }
+}
+
+/// #3038 — under Cranelift freeze teardown, a concurrent sibling thread that spawns a grandchild
+/// while `STATE_UNWINDING` is active pushes to `deferred_freeze_threads` and unwinds without
+/// draining it; the teardown fixpoint loop must drain and capture that grandchild so thaw joins
+/// both threads cleanly.
+#[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+#[test]
+fn durable_concurrent_grandchild_spawn_during_cranelift_freeze_3038() {
+    let fw_off = ShadowArena::new(32768, 98304)
+        .freeze_word()
+        .expect("freeze word");
+    let src = format!(
+        r#"
+memory 18 shadow 32768 98304
+func () -> (i64) {{
+block 0 () {{
+  vfw = i64.const {fw_off}
+  vz = i64.const 0
+  vth = thread.spawn 1 vfw vz
+  vready = i64.const 102400
+  v0_32 = i32.const 0
+  vm1 = i64.const -1
+  vw = i32.atomic.wait vready v0_32 vm1
+  vh = i32.const 1
+  vc = call.cap 100 0 (i64) -> (i64) vh (vz)
+  vst, vtr = thread.join vth
+  vsum = i64.add vtr vc
+  return vsum
+}}
+}}
+func (i64, i64) -> (i64) {{
+block 0 (vfw: i64, vunused: i64) {{
+  vready = i64.const 102400
+  v1 = i32.const 1
+  i32.atomic.store vready v1
+  vn = atomic.notify vready v1
+  call 3 (vfw)
+  v333 = i64.const 333
+  vz = i64.const 0
+  vg = thread.spawn 2 v333 vz
+  vh = i32.const 1
+  vc1 = call.cap 100 2 (i64) -> (i64) vh (vz)
+  vgst, vgv = thread.join vg
+  vout = i64.add vgv vc1
+  return vout
+}}
+}}
+func (i64, i64) -> (i64) {{
+block 0 (va: i64, vb: i64) {{
+  vh = i32.const 1
+  vc2 = call.cap 100 1 (i64) -> (i64) vh (va)
+  return vc2
+}}
+}}
+func (i64) -> () {{
+block 0 (vfw: i64) {{
+  br 1(vfw)
+}}
+block 1 (vfw: i64) {{
+  vs = i32.atomic.load vfw
+  vone = i32.const 1
+  vis = i32.eq vs vone
+  br_if vis 2() 1(vfw)
+}}
+block 2 () {{
+  return
+}}
+}}
+"#
+    );
+    let (m, digest) = parse_durable(&src);
+
+    let cap = FreezeOnFirstCallCap::new(true);
+    let cap_cb = Arc::clone(&cap);
+    let cfg = RunConfig {
+        mode: RunMode::Parallel,
+        module_digest: Some(digest),
+        caps: cap,
+        on_domain_created: Some(Arc::new(move |_id, ctl| {
+            *cap_cb.ctl.lock().unwrap() = Some(ctl);
+        })),
+        ..RunConfig::default()
+    };
+    let out = run(compile_engine(&m, true), 0, &[], cfg);
+    let snap = out.snapshot.expect("expected Cranelift freeze snapshot");
+    let art = decode_runtime_artifact(&snap).expect("decode artifact");
+    assert_eq!(
+        art.threads.len(),
+        2,
+        "#3038: both child thread and its concurrent unwinding grandchild must be captured"
+    );
+
+    // Thaw onto both Cranelift and Bytecode:
+    // - grandchild returns vc2 = 333 + 1 + 10 = 344
+    // - child returns vgv (344) + vc1 (0 + 2 + 10 = 12) = 356
+    // - root returns vtr (356) + vc (0 + 0 + 10 = 10) = 366.
+    for (dst_label, dst_mode, dst_clif) in all_modes() {
+        let cap = FreezeOnFirstCallCap::new(false);
+        let cfg = RunConfig {
+            mode: dst_mode,
+            caps: cap,
+            ..RunConfig::default()
+        };
+        let thawed = thaw(compile_engine(&m, dst_clif), digest, 0, &snap, cfg)
+            .unwrap_or_else(|e| panic!("thaw -> {dst_label}: {e}"));
+        assert_eq!(
+            thawed.exit,
+            ContextExit::Returned(vec![366]),
+            "#3038: thawed grandchild + child join mismatch on {dst_label}"
+        );
+    }
+}
+
+/// #3055 — a completed, unjoined child thread survives freeze -> thaw -> freeze -> thaw without
+/// losing its exit value to `-EBADF`.
+#[test]
+fn durable_completed_unjoined_thread_survives_double_freeze_3055() {
+    let (m, digest) = parse_durable(
+        r#"
+memory 17 shadow 32768 65536
+func () -> (i64) {
+block 0 () {
+  v77 = i64.const 77
+  vz = i64.const 0
+  vth = thread.spawn 1 v77 vz
+  vdone = i64.const 102400
+  v0_32 = i32.const 0
+  vm1 = i64.const -1
+  vw = i32.atomic.wait vdone v0_32 vm1
+  vh = i32.const 1
+  vc1 = call.cap 100 0 (i64) -> (i64) vh (vz)
+  vc2 = call.cap 100 1 (i64) -> (i64) vh (vz)
+  vst, vtr = thread.join vth
+  vsum1 = i64.add vtr vc1
+  vsum2 = i64.add vsum1 vc2
+  return vsum2
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vdone = i64.const 102400
+  v1 = i32.const 1
+  i32.atomic.store vdone v1
+  vn = atomic.notify vdone v1
+  return va
+}
+}
+"#,
+    );
+
+    for (label, mode, clif) in all_modes() {
+        // Freeze #1 at cap op 0.
+        let cap1 = FreezeOnFirstCallCap::new(true);
+        let cap1_cb = Arc::clone(&cap1);
+        let cfg1 = RunConfig {
+            mode,
+            module_digest: Some(digest),
+            caps: cap1,
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap1_cb.ctl.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        };
+        let out1 = run(compile_engine(&m, clif), 0, &[], cfg1);
+        let snap1 = out1
+            .snapshot
+            .unwrap_or_else(|| panic!("{label}: expected freeze #1 snapshot"));
+
+        // Thaw #1 and immediately freeze #2 at cap op 1 BEFORE `thread.join`.
+        let cap2 = FreezeOnFirstCallCap::new(true);
+        let cap2_cb = Arc::clone(&cap2);
+        let cfg2 = RunConfig {
+            mode,
+            module_digest: Some(digest),
+            caps: cap2,
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap2_cb.ctl.lock().unwrap() = Some(ctl);
+            })),
+            ..RunConfig::default()
+        };
+        let out2 = thaw(compile_engine(&m, clif), digest, 0, &snap1, cfg2)
+            .unwrap_or_else(|e| panic!("{label}: thaw #1 failed: {e}"));
+        let snap2 = out2
+            .snapshot
+            .unwrap_or_else(|| panic!("{label}: expected freeze #2 snapshot"));
+        let art2 = decode_runtime_artifact(&snap2).expect("decode artifact #2");
+        assert_eq!(
+            art2.threads.len(),
+            1,
+            "{label}: completed unjoined thread must still be recorded in freeze #2 (#3055)"
+        );
+        assert!(
+            art2.threads[0].completed.is_some(),
+            "{label}: thread should be completed before freeze #2 (#3055)"
+        );
+
+        // Thaw #2 and verify `thread.join` returns 77 (+ vc1=10 + vc2=11 = 98).
+        let cap3 = FreezeOnFirstCallCap::new(false);
+        let cfg3 = RunConfig {
+            mode,
+            caps: cap3,
+            ..RunConfig::default()
+        };
+        let out3 = thaw(compile_engine(&m, clif), digest, 0, &snap2, cfg3)
+            .unwrap_or_else(|e| panic!("{label}: thaw #2 failed: {e}"));
+        assert_eq!(
+            out3.exit,
+            ContextExit::Returned(vec![98]),
+            "{label}: completed unjoined thread must survive double freeze (#3055)"
+        );
+    }
+}
+
+/// #3101 — in a durable run with an 11-context shadow arena (1 root + 10 fiber slots), creating
+/// 10 live fibers succeeds, creating the 11th live fiber traps `Trap::FiberFault` on every engine,
+/// and finishing one fiber frees its slot for reuse.
+#[test]
+fn durable_eleventh_live_fiber_faults_and_reuse_matches_all_engines_3101() {
+    // 11 contexts * DEFAULT_SHADOW_STRIDE (4096) = 45056 bytes: [32768, 77824).
+    let (m, _digest) = parse_durable(
+        r#"
+memory 17 shadow 32768 77824
+func (i64, i64) -> (i64) {
+block 0 (vn: i64, vrecycle: i64) {
+  vz = i64.const 0
+  vlast = i64.const 0
+  br 1(vz, vn, vrecycle, vlast)
+}
+block 1 (vi: i64, vn: i64, vrecycle: i64, vlast: i64) {
+  vdone = i64.ge_u vi vn
+  br_if vdone 3(vi, vrecycle, vlast) 2(vi, vn, vrecycle)
+}
+block 2 (vi: i64, vn: i64, vrecycle: i64) {
+  vf = ref.func 1
+  vsp = i64.const 114688
+  vk = cont.new vf vsp
+  vone = i64.const 1
+  vj = i64.add vi vone
+  br 1(vj, vn, vrecycle, vk)
+}
+block 3 (vcount: i64, vrecycle: i64, vlast: i64) {
+  vno = i64.eqz vrecycle
+  br_if vno 5(vcount) 4(vcount, vlast)
+}
+block 4 (vcount: i64, vlast: i64) {
+  vz = i64.const 0
+  vs, vv = cont.resume vlast vz
+  vf = ref.func 1
+  vsp = i64.const 114688
+  vk2 = cont.new vf vsp
+  vone = i64.const 1
+  vtot = i64.add vcount vone
+  br 5(vtot)
+}
+block 5 (vr: i64) {
+  return vr
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  v42 = i64.const 42
+  return v42
+}
+}
+"#,
+    );
+    assert_eq!(
+        m.memory.as_ref().and_then(|d| d.shadow).unwrap().contexts(),
+        11
+    );
+
+    for (label, mode, clif) in all_modes() {
+        let out10 = run(
+            compile_engine(&m, clif),
+            0,
+            &[10, 0],
+            RunConfig {
+                mode,
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(
+            out10.exit,
+            ContextExit::Returned(vec![10]),
+            "{label}: 10 live fibers fit in 11-context arena"
+        );
+
+        let out11 = run(
+            compile_engine(&m, clif),
+            0,
+            &[11, 0],
+            RunConfig {
+                mode,
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(
+            out11.exit,
+            ContextExit::Trapped(temen_kernel::Trap::FiberFault),
+            "{label}: 11th live fiber must trap FiberFault (#3101)"
+        );
+
+        let out_reuse = run(
+            compile_engine(&m, clif),
+            0,
+            &[10, 1],
+            RunConfig {
+                mode,
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(
+            out_reuse.exit,
+            ContextExit::Returned(vec![11]),
+            "{label}: finishing 1 of 10 live fibers frees its durable slot for an 11th"
+        );
+    }
+}

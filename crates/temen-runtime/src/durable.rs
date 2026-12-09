@@ -104,8 +104,12 @@ pub fn read_freeze_state(mem: &dyn GuestMem, shadow: ShadowArena) -> i32 {
     }
 }
 
-/// True if `world`'s durable shadow arena has the one-shot `quiesce_flag` armed (`!= 0`).
+/// True if `world`'s durable shadow arena has the one-shot `quiesce_flag` armed (`!= 0`) under a
+/// host-authorized freeze (`#2940`).
 pub(crate) fn is_quiesce_armed(world: &DomainWorld) -> bool {
+    if !world.is_freeze_authorized() {
+        return false;
+    }
     let Some(shadow) = world.domain.shadow_arena() else {
         return false;
     };
@@ -196,7 +200,12 @@ pub fn arm_freeze_after_mem(
 
 /// Tick the mid-run fiber-safepoint freeze countdown (`cont.resume` / `suspend`), mirroring
 /// `temen_interp::Mem::durable_tick_arm`. No-op unless the durable state word is `STATE_ARMED`.
+#[cold]
+#[inline(never)]
 pub(crate) fn tick_fiber_countdown(world: &DomainWorld) {
+    if !world.is_freeze_authorized() {
+        return;
+    }
     let Some(shadow) = world.domain.shadow_arena() else {
         return;
     };
@@ -847,21 +856,41 @@ pub(crate) fn encode_captured(art: &RuntimeArtifact) -> Vec<u8> {
     encode_runtime_artifact(art)
 }
 
-/// True if `world` is durable AND its in-window freeze control word is `STATE_UNWINDING`.
+/// True if `world` is durable AND a host-authorized freeze has transitioned its freeze control
+/// word to `STATE_UNWINDING` (`#2940`). Once triggered, the host latches the verdict so a guest
+/// store cannot flip it back to `STATE_NORMAL` mid-teardown.
+#[inline]
 pub(crate) fn is_window_unwinding(world: &DomainWorld) -> bool {
+    if !world.is_freeze_authorized() {
+        return false;
+    }
+    if world.is_freeze_triggered() {
+        return true;
+    }
     let Some(shadow) = world.domain.shadow_arena() else {
         return false;
     };
     let Some(mem) = world.guest_mem_arc() else {
         return false;
     };
-    read_freeze_state(mem.as_ref(), shadow) == STATE_UNWINDING
+    if read_freeze_state(mem.as_ref(), shadow) == STATE_UNWINDING {
+        world.latch_freeze_triggered();
+        true
+    } else {
+        false
+    }
 }
 
-/// True if `world` is durable AND its in-window freeze control word is `STATE_UNWINDING` or
-/// `STATE_ARMED` (both defer `thread.spawn` until a join/freeze drain, matching the oracle `#1655`).
+/// True if `world` is durable AND a host-authorized freeze is active (`STATE_UNWINDING` or
+/// `STATE_ARMED`, both of which defer `thread.spawn` until a join/freeze drain, `#1655`, `#2940`).
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 pub(crate) fn is_window_unwinding_or_armed(world: &DomainWorld) -> bool {
+    if !world.is_freeze_authorized() {
+        return false;
+    }
+    if world.is_freeze_triggered() {
+        return true;
+    }
     let Some(shadow) = world.domain.shadow_arena() else {
         return false;
     };
@@ -869,7 +898,12 @@ pub(crate) fn is_window_unwinding_or_armed(world: &DomainWorld) -> bool {
         return false;
     };
     let state = read_freeze_state(mem.as_ref(), shadow);
-    state == STATE_UNWINDING || state == temen_ir::durable_abi::STATE_ARMED
+    if state == STATE_UNWINDING {
+        world.latch_freeze_triggered();
+        true
+    } else {
+        state == temen_ir::durable_abi::STATE_ARMED
+    }
 }
 
 /// Cut-wide resource totals derived purely from an untrusted [`RuntimeArtifact`]'s contents,
