@@ -1978,3 +1978,332 @@ block 0 (vjit: i32, vc_len: i64, vs_len: i64, vcal_len: i64) {
         );
     }
 }
+
+#[test]
+fn compiled_library_handle_regrants_across_spawn_and_links_without_recompiling() {
+    // #3273: compile two Stage 4 PIC libraries ONCE (`lib_imp` with a host function import + own
+    // static data, and `lib_pure` standalone), grant them to a parent domain via
+    // `GrantKind::CompiledLibrary`, and verify the parent can re-grant both to §14 children (via
+    // `SpawnRec` grants and `Instantiator.grant` op 6). Each child links `lib_imp` via
+    // `Jit.link_library` (op 7) at its own `dbase` and directly invokes `lib_pure` via `Jit.invoke`
+    // (op 1), sharing the compiled code with ZERO additional Cranelift compilations!
+    let lib_imp_u = unit(
+        r#"
+memory 18
+type 0 func (i64) -> (i64)
+import 0 func "helper" 0
+data 0 "01234567"
+export 0 func "run" 0
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  ; Read byte 0 from own relocated data (`data.self`), add to `helper(vx)`, increment byte 0.
+  vp = data.self 0
+  vb = i64.load8_u vp
+  vb1 = i64.const 1
+  vb_next = i64.add vb vb1
+  i64.store8 vp vb_next
+  vi0 = i32.const 0
+  vh = call.sym 0 vi0 (vx)
+  vr = i64.add vh vb
+  return vr
+}
+}
+"#,
+    );
+    let lib_pure_u = unit(
+        r#"
+memory 18
+export 0 func "double" 0
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  vr = i64.add vx vx
+  return vr
+}
+}
+"#,
+    );
+
+    // Child module: func 0 = entry `() -> (i64)`, func 1 = `helper(x) -> x * 10` (slot 1, immutable!).
+    // Receives `"jit"`, `"lib_imp"` (via SpawnRec grant), and receives `"lib_pure"` or calls it too.
+    // Links `lib_imp` at `dbase = 0x18000` (with `helper -> Slot(1)`), calls it twice (seeing its
+    // own data mutate from '0' (48) to '1' (49)), and directly calls `Jit.invoke(lib_pure, 5)` (= 10).
+    let sym = encode_dlopen_symtab(
+        Some(0x18000),
+        &[("helper", temen_ir::Resolved::Slot(1))],
+        &[],
+    );
+    let sym_len = sym.len();
+    let sym_hex: String = sym.iter().map(|b| format!("\\x{b:02x}")).collect();
+    let child_src = format!(
+        r#"
+memory 18
+data 32768 "jit"
+data 32784 "lib_imp"
+data 32800 "lib_pure"
+data 32816 "gate"
+data 36864 "{sym_hex}"
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  vpj = i64.const 32768
+  vlj = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpj, vlj)
+  vpi = i64.const 32784
+  vli = i64.const 7
+  vlib_imp = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vpp = i64.const 32800
+  vlp = i64.const 8
+  vlib_pure = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpp, vlp)
+  vpg = i64.const 32816
+  vlg = i64.const 4
+  vgate = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpg, vlg)
+
+  ; Link `lib_imp` via Jit op 7 (`link_library(code_h, sym_ptr, sym_len)`) with zero recompilation.
+  vsp = i64.const 36864
+  vsl = i64.const {sym_len}
+  vlib_imp64 = i64.extend_i32_s vlib_imp
+  vunit = call.cap 9 7 (i64, i64, i64) -> (i64) vjit (vlib_imp64, vsp, vsl)
+  v2 = i64.const 2
+  v3 = i64.const 3
+  vr1 = call.cap 9 1 (i64, i64) -> (i64) vjit (vunit, v2)
+  vr2 = call.cap 9 1 (i64, i64) -> (i64) vjit (vunit, v3)
+
+  ; Directly invoke standalone `lib_pure` via Jit op 1 (`invoke(lib_pure, 5)`) -> 10.
+  vlib_pure64 = i64.extend_i32_s vlib_pure
+  v5 = i64.const 5
+  vr3 = call.cap 9 1 (i64, i64) -> (i64) vjit (vlib_pure64, v5)
+
+  vs12 = i64.add vr1 vr2
+  vs123 = i64.add vs12 vr3
+
+  ; If `gate` pipe is granted (`vc1`), block reading the live-granted CompiledLibrary handle from
+  ; the parent (guaranteeing `vc1` is alive during `Instantiator.grant`), then query `Code.window()`
+  ; on that live-granted handle. Otherwise (`vc2`) query `Code.window()` on `lib_imp` directly.
+  vz = i32.const 0
+  vhas_gate = i32.ge_s vgate vz
+  br_if vhas_gate 1 (vgate, vs123) 2 (vlib_imp, vs123)
+}}
+block 1 (vgate1: i32, vsum1: i64) {{
+  vbuf = i64.const 40000
+  v4 = i64.const 4
+  vn = call.cap 0 0 (i64, i64) -> (i64) vgate1 (vbuf, v4)
+  vgranted = i32.load vbuf
+  vwin1 = call.cap 8 0 () -> (i64) vgranted ()
+  vout1 = i64.add vsum1 vwin1
+  return vout1
+}}
+block 2 (vlib2: i32, vsum2: i64) {{
+  vwin2 = call.cap 8 0 () -> (i64) vlib2 ()
+  vout2 = i64.add vsum2 vwin2
+  return vout2
+}}
+}}
+func (i64) -> (i64) {{
+block 0 (vx: i64) {{
+  v10 = i64.const 10
+  vr = i64.mul vx v10
+  return vr
+}}
+}}
+"#
+    );
+
+    // Parent spawns two children with identical `CompiledLibrary` grants and returns their sum (350).
+    let parent_src = r#"
+memory 18
+data 32768 "inst"
+data 32784 "child"
+data 32800 "budget"
+data 32816 "jit"
+data 32832 "lib_imp"
+data 32848 "lib_pure"
+data 32864 "gate"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vpc = i64.const 32784
+  vlc = i64.const 5
+  vchild_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpc, vlc)
+  vpb = i64.const 32800
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+  vpj = i64.const 32816
+  vlj = i64.const 3
+  vjit = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpj, vlj)
+  vpl1 = i64.const 32832
+  vll1 = i64.const 7
+  vlib1 = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpl1, vll1)
+  vpl2 = i64.const 32848
+  vll2 = i64.const 8
+  vlib2 = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpl2, vll2)
+
+  ; Create a synchronization pipe (`self_op::PIPE = 14`) so `vc1` waits for `Instantiator.grant`.
+  vp_fds = i64.const 35000
+  vp_rc = call.cap 4294967295 14 (i64) -> (i32) vh0 (vp_fds)
+  vr_end = i32.load vp_fds offset=0
+  vw_end = i32.load vp_fds offset=4
+
+  ; 4 grant records at 36000 (16 B each): "jit", "lib_imp", "lib_pure", "gate"
+  vg = i64.const 36000
+  vz32 = i32.const 0
+  vn0 = i32.const 32816
+  vl0 = i32.const 3
+  i32.store vg vn0 offset=0
+  i32.store vg vl0 offset=4
+  i32.store vg vjit offset=8
+  i32.store vg vz32 offset=12
+  vn1 = i32.const 32832
+  vl1 = i32.const 7
+  i32.store vg vn1 offset=16
+  i32.store vg vl1 offset=20
+  i32.store vg vlib1 offset=24
+  i32.store vg vz32 offset=28
+  vn2 = i32.const 32848
+  vl2 = i32.const 8
+  i32.store vg vn2 offset=32
+  i32.store vg vl2 offset=36
+  i32.store vg vlib2 offset=40
+  i32.store vg vz32 offset=44
+  vn3 = i32.const 32864
+  vl3 = i32.const 4
+  i32.store vg vn3 offset=48
+  i32.store vg vl3 offset=52
+  i32.store vg vr_end offset=56
+  i32.store vg vz32 offset=60
+
+  ; SpawnRec at 36864: modh=vchild_mod, budget=vbud, grants=(36000, 4), region=-1
+  vr = i64.const 36864
+  vm1 = i32.const -1
+  vg32 = i32.const 36000
+  vgn4 = i32.const 4
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vchild_mod offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vg32 offset=16
+  i32.store vr vz32 offset=20
+  i32.store vr vgn4 offset=24
+  i32.store vr vz32 offset=28
+  i32.store vr vm1 offset=48
+
+  vc1 = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  ; Verify live `Instantiator.grant` (op 6) accepts a `CompiledLibrary` handle while `vc1` waits.
+  vlib1_64 = i64.extend_i32_s vlib1
+  vg_live = call.cap 6 6 (i32, i64) -> (i32) vinst (vc1, vlib1_64)
+  vok_grant = i32.ge_s vg_live vz32
+  br_if vok_grant 1 (vinst, vr, vc1, vw_end, vg_live) 2 ()
+}
+block 1 (vinst1: i32, vr1: i64, vc1_1: i32, vw_end1: i32, vg_live1: i32) {
+  ; Send the live-granted handle to `vc1` over the gate pipe so `vc1` exercises it and exits.
+  vmsg = i64.const 35008
+  i32.store vmsg vg_live1 offset=0
+  v4 = i64.const 4
+  vw = call.cap 0 1 (i64, i64) -> (i64) vw_end1 (vmsg, v4)
+
+  ; Spawn `vc2` with the first 3 grants (no gate pipe).
+  vgn3 = i32.const 3
+  i32.store vr1 vgn3 offset=24
+  vc2 = call.cap 6 0 (i64) -> (i32) vinst1 (vr1)
+  vs1, vv1 = call.cap 6 1 (i32) -> (i64, i64) vinst1 (vc1_1)
+  vs2, vv2 = call.cap 6 1 (i32) -> (i64, i64) vinst1 (vc2)
+  vsum = i64.add vv1 vv2
+  return vsum
+}
+block 2 () {
+  vbad = i64.const -1
+  return vbad
+}
+}
+"#;
+
+    let child_m = temen_text::parse_module(&child_src).unwrap();
+    temen_verify::verify_module(&child_m).unwrap();
+    let parent_m = temen_text::parse_module(parent_src).unwrap();
+    temen_verify::verify_module(&parent_m).unwrap();
+
+    for (label, is_clif, mode) in [
+        ("Bytecode Coop", false, RunMode::Cooperative),
+        ("Bytecode Parallel", false, RunMode::Parallel),
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        ("Cranelift Coop", true, RunMode::Cooperative),
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        ("Cranelift Parallel", true, RunMode::Parallel),
+    ] {
+        let (parent_eng, child_eng, lib_imp, lib_pure) = if is_clif {
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            {
+                (
+                    temen_runtime::compile_cranelift(&parent_m).unwrap(),
+                    temen_runtime::compile_cranelift(&child_m).unwrap(),
+                    compile_library_cranelift(&lib_imp_u).unwrap(),
+                    compile_library_cranelift(&lib_pure_u).unwrap(),
+                )
+            }
+            #[cfg(not(all(feature = "cranelift", not(target_family = "wasm"))))]
+            unreachable!()
+        } else {
+            (
+                temen_runtime::compile_bytecode(&parent_m).unwrap(),
+                temen_runtime::compile_bytecode(&child_m).unwrap(),
+                compile_library_bytecode(&lib_imp_u).unwrap(),
+                compile_library_bytecode(&lib_pure_u).unwrap(),
+            )
+        };
+
+        let cache = Arc::new(CodeCache::new());
+        let out = temen_runtime::run(
+            parent_eng,
+            0,
+            &[],
+            RunConfig {
+                mode,
+                code_cache: Some(Arc::clone(&cache)),
+                initial_grants: vec![
+                    temen_runtime::InitialGrant {
+                        name: "inst".into(),
+                        kind: temen_runtime::GrantKind::Instantiator,
+                    },
+                    temen_runtime::InitialGrant {
+                        name: "child".into(),
+                        kind: temen_runtime::GrantKind::Module(child_eng),
+                    },
+                    temen_runtime::InitialGrant {
+                        name: "budget".into(),
+                        kind: temen_runtime::GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                    },
+                    temen_runtime::InitialGrant {
+                        name: "jit".into(),
+                        kind: temen_runtime::GrantKind::Jit(temen_runtime::JitGrantConfig::new(8)),
+                    },
+                    temen_runtime::InitialGrant {
+                        name: "lib_imp".into(),
+                        kind: temen_runtime::GrantKind::CompiledLibrary(lib_imp),
+                    },
+                    temen_runtime::InitialGrant {
+                        name: "lib_pure".into(),
+                        kind: temen_runtime::GrantKind::CompiledLibrary(lib_pure),
+                    },
+                ],
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![350]),
+            "{label}: two §14 children linking shared CompiledLibrary handles must each return 175"
+        );
+        assert_eq!(
+            cache.compiled(),
+            0,
+            "{label}: linking granted CompiledLibrary in children must not compile any new module"
+        );
+        assert_eq!(
+            cache.compiled_libraries(),
+            0,
+            "{label}: linking granted CompiledLibrary in children must not recompile any library"
+        );
+    }
+}

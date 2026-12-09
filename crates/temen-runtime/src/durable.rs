@@ -583,6 +583,9 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
                        pipe_map: &mut BTreeMap<u64, (Arc<crate::region::PipeState>, usize)>,
                        children_out: &mut Vec<Arc<DomainWorld>>|
      -> Result<(), RuntimeSnapshotError> {
+        if w.serve.has_notifier() {
+            return Err(RuntimeSnapshotError::NonDurable("live svc_notify hook"));
+        }
         let pb = w.powerbox.lock().unwrap_or_else(|e| e.into_inner());
         for (_, entry) in pb.caps.live() {
             match &entry.kind {
@@ -598,6 +601,11 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
                 }) => {
                     return Err(RuntimeSnapshotError::NonDurable(
                         "live un-attested Code handle",
+                    ));
+                }
+                CapKind::Code(crate::powerbox::CodeCap::CompiledLibrary(_)) => {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "live CompiledLibrary handle",
                     ));
                 }
                 CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {

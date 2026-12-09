@@ -1994,6 +1994,12 @@ pub struct KernelPicMeta {
     pub data_span: u64,
     /// Byte span of `raw_tls` (`temen_ir::tls_span`).
     pub tls_span: u64,
+    /// Entry function (`funcs[0]`) parameter types for `Jit.invoke` validation.
+    pub entry_params: Box<[temen_ir::ValType]>,
+    /// Entry function (`funcs[0]`) result types for `Jit.invoke` validation.
+    pub entry_results: Box<[temen_ir::ValType]>,
+    /// Pre-scanned [`temen_ir::pic_flag`] summary bits (`#3273`).
+    pub unit_flags: u8,
 }
 
 // SAFETY: `call_sym_cap_thunks` point into immutable finalized JIT memory owned by the enclosing
@@ -5028,6 +5034,17 @@ fn compile_kernel_unit_inner(
             data_funcref_slots: m.data_funcref_slots.clone(),
             data_span: temen_ir::unit_data_span(m),
             tls_span: temen_ir::tls_span(m),
+            entry_params: m
+                .funcs
+                .first()
+                .map(|f| f.params.clone().into_boxed_slice())
+                .unwrap_or_default(),
+            entry_results: m
+                .funcs
+                .first()
+                .map(|f| f.results.clone().into_boxed_slice())
+                .unwrap_or_default(),
+            unit_flags: temen_ir::pic_unit_flags(m),
         })),
         _ => None,
     };
