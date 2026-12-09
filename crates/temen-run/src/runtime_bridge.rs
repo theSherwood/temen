@@ -1060,6 +1060,7 @@ pub(crate) fn try_run_instance_native_with_stdio(
             code_cache,
         )?;
         setup.cfg.attestation = config.attestation;
+        setup.cfg.handoff = config.handoff;
         let engine = match setup.cfg.fork_transform.as_ref() {
             Some(tf) => compile_for_backend_with_fork(b, module, code_cache, tf)?,
             None => compile_for_backend(b, module, code_cache)?,
@@ -1199,7 +1200,7 @@ impl RuntimeSession {
             Err(e) => return Some(Err(e)),
         };
         let try_build = |b: Backend| {
-            let setup = build_native_setup(
+            let mut setup = build_native_setup(
                 b,
                 inst,
                 module,
@@ -1210,6 +1211,7 @@ impl RuntimeSession {
                 matches!(b, Backend::Jit),
                 code_cache,
             )?;
+            setup.cfg.handoff = config.handoff;
             let engine = match setup.cfg.fork_transform.as_ref() {
                 Some(tf) => compile_for_backend_with_fork(b, module, code_cache, tf)?,
                 None => compile_for_backend(b, module, code_cache)?,
@@ -1533,6 +1535,7 @@ impl RuntimeCoopSession {
         })?;
         apply_stdio_hooks(&setup.outputs.std_pb, config);
         setup.cfg.external_wake = true;
+        setup.cfg.handoff = config.handoff;
         let hub = setup.cfg.declared_caps.clone();
         let engine = compile_bytecode(module).map_err(|_| {
             "module outside the session's executor (an op outside the bytecode engine's subset)"

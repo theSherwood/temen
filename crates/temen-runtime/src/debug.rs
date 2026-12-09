@@ -3308,12 +3308,13 @@ impl RuntimeDebugSession {
             }
 
             Step::PageFault { addr } => {
-                match crate::powerbox::enqueue_page_fault(&task.world, addr) {
+                match crate::powerbox::enqueue_page_fault(&task.world, addr, None) {
                     Err(t) => {
                         task.world.record_fault_addr(addr);
                         return self.handle_task_finished(task, ContextExit::Trapped(t), root_id);
                     }
-                    Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
+                    Ok(crate::powerbox::PageFaultEnqueue::Supplied)
+                    | Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
                         self.runnable.push_back(task);
                     }
                     Ok(crate::powerbox::PageFaultEnqueue::Parked(key, reply)) => {

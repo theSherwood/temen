@@ -560,6 +560,54 @@ pub(crate) enum ThreadJoinLookup {
     Fault,
 }
 
+/// Precompute `(bitmask for func_idx < 64, sorted overflow vec for func_idx >= 64)` of export
+/// handlers statically proven never to park (for §10.2 direct handoff, `#2490` / `#2852`).
+fn compute_never_park_exports(engine: &Engine) -> (u64, Vec<u32>) {
+    let Some(m) = engine.source_module() else {
+        return (0, Vec::new());
+    };
+    let mut mask = 0u64;
+    let mut overflow = Vec::new();
+    for exp in &m.impl_exports {
+        for &fidx in &exp.ops {
+            if !temen_ir::seams::handler_never_parks(&m.funcs, fidx) {
+                continue;
+            }
+            // Guard against bounded-pipe `STREAM.write` (op 1), which can park on a full pipe.
+            let Ok(reach) = temen_ir::reachable_in(&m.funcs, [fidx]) else {
+                continue;
+            };
+            let has_stream_write = m
+                .funcs
+                .iter()
+                .zip(reach)
+                .filter_map(|(f, r)| r.then_some(f))
+                .any(|f| {
+                    f.blocks.iter().any(|b| {
+                        b.insts.iter().any(|i| {
+                            matches!(
+                                i,
+                                temen_ir::Inst::CapCall(c)
+                                    if (c.type_id, c.op) == (temen_ir::cap_id::STREAM, 1)
+                            )
+                        })
+                    })
+                });
+            if has_stream_write {
+                continue;
+            }
+            if fidx < 64 {
+                mask |= 1u64 << fidx;
+            } else {
+                overflow.push(fidx);
+            }
+        }
+    }
+    overflow.sort_unstable();
+    overflow.dedup();
+    (mask, overflow)
+}
+
 /// Swappable executable image + linear memory owned by a [`DomainWorld`] (replaced atomically
 /// on a committed `execve` while preserving the domain's `DomainId`, `DomainControl`, `ServeQueue`,
 /// and `LifecycleHooks`).
@@ -575,9 +623,37 @@ pub(crate) struct DomainImage {
     /// Merged type section for Stage 4 multi-library PIC domains (`None` for single modules,
     /// falling back to `engine.types()`).
     pub(crate) override_types: Option<Arc<[temen_ir::TypeEntry]>>,
+    /// Precomputed bitmask of export handlers (`func_idx < 64`) proven never to park.
+    pub(crate) never_park_mask: u64,
+    /// Sorted list of export handlers (`func_idx >= 64`) proven never to park.
+    pub(crate) never_park_overflow: Vec<u32>,
 }
 
 impl DomainImage {
+    pub(crate) fn new(
+        engine: Engine,
+        bytecode_mem: Option<Arc<BytecodeMem>>,
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))] kernel_mem: Option<
+            Arc<temen_jit::kernel_engine::KernelMemory>,
+        >,
+        initial_mem_bytes: u64,
+        override_imports: Option<Arc<[temen_ir::Import]>>,
+        override_types: Option<Arc<[temen_ir::TypeEntry]>>,
+    ) -> DomainImage {
+        let (never_park_mask, never_park_overflow) = compute_never_park_exports(&engine);
+        DomainImage {
+            engine,
+            bytecode_mem,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            kernel_mem,
+            initial_mem_bytes,
+            override_imports,
+            override_types,
+            never_park_mask,
+            never_park_overflow,
+        }
+    }
+
     #[inline]
     pub(crate) fn imports(&self) -> &[temen_ir::Import] {
         self.override_imports
@@ -784,6 +860,8 @@ pub struct DomainWorld {
     /// Monotonic counter bumped on `replace_image` (`execve`) so `CraneliftBridge` caches its
     /// `KernelMemory` handle without taking `image.read()` or cloning `Arc` on every `call.cap`.
     pub(crate) image_epoch: AtomicU64,
+    /// Lock-free mirror of `image.never_park_mask` (`func_idx < 64`) for §10.2 direct handoff.
+    pub(crate) never_park_mask: AtomicU64,
     pub(crate) active_entry_func: AtomicU32,
     pub(crate) module_digest: Option<[u8; 32]>,
     /// Staged `(entry_func, entry_args)` set when `execve` commits on `Engine::Cranelift` so
@@ -794,8 +872,9 @@ pub struct DomainWorld {
     /// stack out of `run_entry_ex` (`#3203`).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) pending_fork: Mutex<Option<crate::CloneDomainPlan>>,
-    /// Cached `Arc<dyn KernelBridge>` shared by all `KernelFiber`s in this domain (cleared in
-    /// `finish_domain` to break the `Arc` cycle), avoiding per-`cont.new` heap allocation (`#2486`).
+    /// Cached `Arc<dyn KernelBridge>` shared by all `KernelFiber`s and inline/handoff calls in
+    /// this domain (cleared in `finish_domain` to break the `Arc` cycle), avoiding per-call heap
+    /// allocation (`#2486`, `#2490`).
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     pub(crate) cached_kernel_bridge: Mutex<Option<Arc<dyn temen_jit::kernel_engine::KernelBridge>>>,
     pub(crate) mem_space: MemSpaceId,
@@ -807,6 +886,10 @@ pub struct DomainWorld {
     /// Lock-free mirror of `jit.bytecode_fn_table.is_some()` so non-JIT/non-PIC bytecode steps
     /// skip locking `self.jit` on every host boundary.
     pub(crate) has_bytecode_fn_table: AtomicBool,
+    /// Lock-free mirror of `jit.kernel_fn_table.is_some()` so non-JIT/non-PIC Cranelift calls
+    /// skip locking `self.jit` on every inline/handoff entry.
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) has_kernel_fn_table: AtomicBool,
     pub(crate) pending_live_calls: Mutex<HashMap<ContextId, PendingLiveCall>>,
     pub(crate) pending_animated: Mutex<HashMap<ContextId, PendingAnimatedCall>>,
     join_waitable: Mutex<Option<WaitableId>>,
@@ -829,6 +912,8 @@ pub struct DomainWorld {
     keep_alive_on_root_return: AtomicBool,
     /// §2.2 demand-pager binding when spawned with `SpawnRec.pager != u32::MAX`.
     pager: Mutex<Option<crate::powerbox::PagerBinding>>,
+    /// Lock-free mirror of `pager.is_some()` for §10.2 direct-handoff gating.
+    has_pager: AtomicBool,
     /// §2.2 pending page-supply sinks keyed by `reply_waitable.0` for faults served by this
     /// domain's pager export.
     page_sinks: Mutex<HashMap<u64, crate::powerbox::PageSink>>,
@@ -1084,6 +1169,7 @@ impl DomainWorld {
             cfg.external_wake || cfg.held,
             cfg.max_mappings,
         );
+        runtime.set_handoff(cfg.handoff);
         if let Some(f) = cfg.child_window.clone() {
             runtime.set_child_window(f);
         }
@@ -1769,7 +1855,7 @@ impl DomainWorld {
             Some(s) => (Some(s.merged_imports), Some(s.merged_types)),
             None => (None, None),
         };
-        let image = DomainImage {
+        let image = DomainImage::new(
             engine,
             bytecode_mem,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -1777,10 +1863,13 @@ impl DomainWorld {
             initial_mem_bytes,
             override_imports,
             override_types,
-        };
+        );
 
         let has_external_powerbox = caps.handles_external_powerbox();
         let has_bytecode_fn_table = jit_state.bytecode_fn_table.is_some();
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        let has_kernel_fn_table = jit_state.kernel_fn_table.is_some();
+        let never_park_mask = image.never_park_mask;
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
@@ -1790,6 +1879,7 @@ impl DomainWorld {
             serve,
             image: RwLock::new(Arc::new(image)),
             image_epoch: AtomicU64::new(0),
+            never_park_mask: AtomicU64::new(never_park_mask),
             active_entry_func: AtomicU32::new(0),
             module_digest,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -1804,6 +1894,8 @@ impl DomainWorld {
             powerbox: EpochLock::new(powerbox),
             jit: RwLock::new(jit_state),
             has_bytecode_fn_table: AtomicBool::new(has_bytecode_fn_table),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            has_kernel_fn_table: AtomicBool::new(has_kernel_fn_table),
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
@@ -1812,6 +1904,7 @@ impl DomainWorld {
             join_exit: Mutex::new(None),
             keep_alive_on_root_return: AtomicBool::new(false),
             pager: Mutex::new(None),
+            has_pager: AtomicBool::new(false),
             page_sinks: Mutex::new(HashMap::new()),
             cleaned: Mutex::new(false),
             va_pool_charge,
@@ -1896,6 +1989,9 @@ impl DomainWorld {
         let mem_space = runtime.alloc_mem_space();
         let has_external_powerbox = caps.handles_external_powerbox();
         let has_bytecode_fn_table = jit_state.bytecode_fn_table.is_some();
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        let has_kernel_fn_table = jit_state.kernel_fn_table.is_some();
+        let never_park_mask = image.never_park_mask;
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
@@ -1905,6 +2001,7 @@ impl DomainWorld {
             serve,
             image: RwLock::new(Arc::new(image)),
             image_epoch: AtomicU64::new(0),
+            never_park_mask: AtomicU64::new(never_park_mask),
             active_entry_func: AtomicU32::new(0),
             module_digest: None,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -1919,6 +2016,8 @@ impl DomainWorld {
             powerbox: EpochLock::new(powerbox),
             jit: RwLock::new(jit_state),
             has_bytecode_fn_table: AtomicBool::new(has_bytecode_fn_table),
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            has_kernel_fn_table: AtomicBool::new(has_kernel_fn_table),
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
@@ -1927,6 +2026,7 @@ impl DomainWorld {
             join_exit: Mutex::new(None),
             keep_alive_on_root_return: AtomicBool::new(false),
             pager: Mutex::new(None),
+            has_pager: AtomicBool::new(false),
             page_sinks: Mutex::new(HashMap::new()),
             cleaned: Mutex::new(false),
             va_pool_charge: 0,
@@ -2193,12 +2293,16 @@ impl DomainWorld {
             .clone()
     }
 
-    /// Replace `self.jit` and synchronize the lock-free `has_bytecode_fn_table` mirror.
+    /// Replace `self.jit` and synchronize lock-free fn-table mirrors.
     pub(crate) fn replace_jit_state(&self, new_jit: DomainJitState) {
         let has_tbl = new_jit.bytecode_fn_table.is_some();
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        let has_ktbl = new_jit.kernel_fn_table.is_some();
         *self.jit.write().unwrap_or_else(|e| e.into_inner()) = new_jit;
         let _ = self.powerbox.lock_mut();
         self.has_bytecode_fn_table.store(has_tbl, Ordering::Release);
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        self.has_kernel_fn_table.store(has_ktbl, Ordering::Release);
     }
 
     /// Look up a compiled bytecode §22 unit by `unit_id >= 1`.
@@ -2222,11 +2326,51 @@ impl DomainWorld {
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     #[inline]
     pub(crate) fn kernel_fn_table(&self) -> Option<Arc<temen_jit::kernel_engine::KernelFnTable>> {
+        if !self.has_kernel_fn_table.load(Ordering::Acquire) {
+            return None;
+        }
         self.jit
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .kernel_fn_table
             .clone()
+    }
+
+    /// Return this domain's cached default [`KernelBridge`] (allocating once per domain and
+    /// clearing on `finish_domain` to break the `Arc` cycle). Shared by `KernelFiber`, queued
+    /// `run_cranelift_serve`, and §10.2 direct-handoff inline calls (`#2486`, `#2490`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    #[inline]
+    pub(crate) fn cached_kernel_bridge(
+        self: &Arc<Self>,
+    ) -> Arc<dyn temen_jit::kernel_engine::KernelBridge> {
+        let mut slot = self
+            .cached_kernel_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(slot.get_or_insert_with(|| {
+            Arc::new(crate::cranelift::CraneliftBridge::new(Arc::clone(self)))
+        }))
+    }
+
+    /// True if export handler `func_idx` in this domain's current image is statically proven
+    /// never to park (for §10.2 direct handoff, `#2490` / `#2852`).
+    #[inline]
+    pub(crate) fn handler_never_parks(&self, func_idx: u32) -> bool {
+        if func_idx < 64 {
+            (self.never_park_mask.load(Ordering::Acquire) & (1u64 << func_idx)) != 0
+        } else {
+            self.image()
+                .never_park_overflow
+                .binary_search(&func_idx)
+                .is_ok()
+        }
+    }
+
+    /// True if this domain has a §2.2 demand pager attached.
+    #[inline]
+    pub(crate) fn has_pager(&self) -> bool {
+        self.has_pager.load(Ordering::Acquire)
     }
 
     /// Look up a compiled Cranelift §22 unit by `unit_id >= 1`.
@@ -3740,7 +3884,9 @@ impl DomainWorld {
         self.replace_jit_state(new_jit);
         {
             let mut img = self.image.write().unwrap_or_else(|e| e.into_inner());
+            let np_mask = new_image.never_park_mask;
             *img = Arc::new(new_image);
+            self.never_park_mask.store(np_mask, Ordering::Release);
             self.image_epoch.fetch_add(1, Ordering::Release);
         }
         self.active_entry_func.store(entry_func, Ordering::Release);
@@ -3815,6 +3961,7 @@ impl DomainWorld {
         exit: ContextExit,
         release_lane: impl FnOnce(),
     ) {
+        crate::powerbox::flush_carrier_deferred_handoffs(&self.waits);
         if self.keep_alive_on_root_return.load(Ordering::Acquire)
             && matches!(exit, ContextExit::Returned(_))
             && self.domain.has_live_threads()
@@ -3890,6 +4037,7 @@ impl DomainWorld {
 
     pub(crate) fn attach_pager(&self, binding: crate::powerbox::PagerBinding) {
         *self.pager.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+        self.has_pager.store(true, Ordering::Release);
     }
 
     pub(crate) fn pager_target(&self) -> Option<(Arc<DomainWorld>, u32)> {
@@ -4026,6 +4174,7 @@ impl DomainWorld {
         exit: ContextExit,
         before_notify: impl FnOnce(),
     ) {
+        crate::powerbox::flush_carrier_deferred_handoffs(&self.waits);
         self.ctl.end(exit);
         self.budgets.notify_lane_waiters();
         if let Some(ref held) = self.held {
@@ -4835,6 +4984,7 @@ impl DomainWorld {
     }
 
     fn leave_spawned_carrier(&self) {
+        crate::powerbox::flush_carrier_deferred_handoffs(&self.waits);
         self.runtime.carrier_wake_seq.fetch_add(1, Ordering::SeqCst);
         let prev = self
             .runtime
@@ -4852,6 +5002,7 @@ impl DomainWorld {
     /// blocked untimed with no external wake and no deadline watchdog (`#1639` / `#3204` / `#3214`
     /// / `#3223`), or notifying [`crate::ParallelRun`]'s pump signal when `external_wake` is armed.
     pub(crate) fn wait_slot_untimed(&self, slot: &Arc<WaitSlot>) -> Result<WakeReason, Trap> {
+        crate::powerbox::flush_carrier_deferred_handoffs(&self.waits);
         if let Some(packed) =
             slot.attach_untimed_carrier(&self.runtime.carrier_state, &self.runtime.carrier_wake_seq)
         {
@@ -5062,11 +5213,15 @@ fn advance_serve_loop(
     world: &Arc<DomainWorld>,
     code: &Code,
     task: &mut CarrierTask,
-    served: i64,
+    mut served: i64,
     wait: bool,
     timeout_ns: Option<i64>,
 ) -> NextServeAction {
     loop {
+        let handoff_n = world.serve.take_handoff_served();
+        if handoff_n > 0 {
+            served = served.saturating_add(handoff_n.min(i64::MAX as u64) as i64);
+        }
         // 1. Resume any ready parked `ServeHandler` owned by this carrier.
         let mut ready_idx: Option<(usize, WakeReason)> = None;
         for i in 0..task.parked_serves.len() {
@@ -5518,6 +5673,7 @@ struct CarrierTask {
     serve_stack: Vec<ActiveServe>,
     parked_serves: Vec<ParkedBytecodeServe>,
     serve_wait_deadline: Option<Deadline>,
+    handoff_wait: Option<temen_kernel::HandoffWaitToken>,
     tls: i64,
     thread_slot: Option<u16>,
     durable_slot: Option<u32>,
@@ -5535,6 +5691,7 @@ impl CarrierTask {
             serve_stack: Vec::new(),
             parked_serves: Vec::new(),
             serve_wait_deadline: None,
+            handoff_wait: None,
             tls: 0,
             thread_slot: None,
             durable_slot,
@@ -5562,6 +5719,7 @@ impl CarrierTask {
             serve_stack: Vec::new(),
             parked_serves: Vec::new(),
             serve_wait_deadline: None,
+            handoff_wait: None,
             tls,
             thread_slot: Some(slot),
             durable_slot,
@@ -5847,6 +6005,31 @@ fn bind_staged_jit_grants(
 /// Advance `task` on `carrier_id` using ONE shared state-transition loop for both Cooperative and
 /// Parallel modes.
 fn step_carrier_once(
+    world: &Arc<DomainWorld>,
+    carrier_id: CarrierId,
+    task: &mut CarrierTask,
+    fuel: &mut FuelCell,
+    parallel: bool,
+    allow_coop_yields: bool,
+    quantum_override: Option<u32>,
+) -> CarrierPause {
+    if let Some(tok) = task.handoff_wait.take() {
+        tok.leave(&mut task.tls);
+    }
+    let pause = step_carrier_once_inner(
+        world,
+        carrier_id,
+        task,
+        fuel,
+        parallel,
+        allow_coop_yields,
+        quantum_override,
+    );
+    crate::powerbox::flush_carrier_deferred_handoffs(&world.waits);
+    pause
+}
+
+fn step_carrier_once_inner(
     world: &Arc<DomainWorld>,
     carrier_id: CarrierId,
     task: &mut CarrierTask,
@@ -7516,6 +7699,17 @@ fn step_carrier_once(
                             interruptible,
                         };
                         let deadline = dl_ns.map(|ns| world.runtime.deadline_after(ns));
+                        crate::powerbox::flush_carrier_deferred_handoffs(&world.waits);
+                        let is_handoff_wait = key == WaitKey::Object(world.serve.inbox_waitable())
+                            && dl_ns.is_none()
+                            && !world.domain.has_shadow_arena()
+                            && task.parked_serves.is_empty()
+                            && !matches!(
+                                task.kind,
+                                ContextKind::GuestFiber | ContextKind::ServeHandler(_)
+                            );
+                        let mut handoff_tok = is_handoff_wait
+                            .then(|| temen_kernel::HandoffWaitToken::enter(&world.serve, task.tls));
 
                         match world.waits.register_object_checked(
                             key,
@@ -7531,6 +7725,9 @@ fn step_carrier_once(
                             || world.domain.is_interrupt_pending(),
                         ) {
                             RegisteredPark::Immediate(_) => {
+                                if let Some(tok) = handoff_tok.take() {
+                                    tok.leave(&mut task.tls);
+                                }
                                 world.maybe_activate_pending_freeze();
                                 if crate::durable::is_window_unwinding(world) {
                                     world.mark_reissue(task.durable_slot);
@@ -7590,10 +7787,16 @@ fn step_carrier_once(
                                 task.exec.rewind_for_reexec();
                             }
                             RegisteredPark::Paused => {
+                                if let Some(tok) = handoff_tok.take() {
+                                    tok.leave(&mut task.tls);
+                                }
                                 task.exec.rewind_for_reexec();
                                 return CarrierPause::Paused;
                             }
                             RegisteredPark::Revoked => {
+                                if let Some(tok) = handoff_tok.take() {
+                                    tok.leave(&mut task.tls);
+                                }
                                 let fallback =
                                     if world.domain.poll_flags().contains(PollFlags::KILL) {
                                         Trap::Killed
@@ -7608,6 +7811,9 @@ fn step_carrier_once(
                                 );
                             }
                             RegisteredPark::Interrupted => {
+                                if let Some(tok) = handoff_tok.take() {
+                                    tok.leave(&mut task.tls);
+                                }
                                 if let Some(pause) = handle_cap_interrupted(world, task) {
                                     return pause;
                                 }
@@ -7616,6 +7822,9 @@ fn step_carrier_once(
                                 if decision == ParkDecision::YieldFiber
                                     && !(type_id == temen_ir::cap_id::INSTANTIATOR && op == 1)
                                 {
+                                    if let Some(tok) = handoff_tok.take() {
+                                        tok.leave(&mut task.tls);
+                                    }
                                     let active =
                                         task.fiber_stack.pop().expect("GuestFiber has resumer");
                                     let mut fiber_exec =
@@ -7682,6 +7891,9 @@ fn step_carrier_once(
                                 if matches!(task.kind, ContextKind::ServeHandler(_))
                                     && !task.serve_stack.is_empty()
                                 {
+                                    if let Some(tok) = handoff_tok.take() {
+                                        tok.leave(&mut task.tls);
+                                    }
                                     if let Some(pause) = park_active_serve(
                                         world,
                                         code,
@@ -7698,6 +7910,7 @@ fn step_carrier_once(
                                 // Keep `task.exec.pending` set while parked so `WakeReason::Interrupted`
                                 // can either deliver `-EINTR` or `rewind_for_reexec` (`SA_RESTART`)
                                 // before injecting the signal upcall!
+                                task.handoff_wait = handoff_tok.take();
                                 return CarrierPause::BlockOn {
                                     key,
                                     slot,
@@ -7775,12 +7988,16 @@ fn step_carrier_once(
             Step::PageFault { addr } => {
                 // §2.2 / #3166: demand-page faults block the whole vCPU (never yielding
                 // `FIBER_PARKED` even when a GuestFiber is active on `task.fiber_stack`).
-                match crate::powerbox::enqueue_page_fault(world, addr) {
+                match crate::powerbox::enqueue_page_fault(world, addr, Some((carrier_id, parallel)))
+                {
                     Err(t) => {
                         world.record_fault_addr(addr);
                         let exit = ContextExit::Trapped(t);
                         world.ctl.end(exit.clone());
                         return CarrierPause::Finished(exit);
+                    }
+                    Ok(crate::powerbox::PageFaultEnqueue::Supplied) => {
+                        continue;
                     }
                     Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
                         return CarrierPause::Yielded;
@@ -8145,6 +8362,7 @@ pub(crate) fn run_parallel_bounce(
         serve_stack: Vec::new(),
         parked_serves: Vec::new(),
         serve_wait_deadline: None,
+        handoff_wait: None,
         tls,
         thread_slot: thread_slot.map(|s| s as u16),
         durable_slot,
@@ -8416,6 +8634,9 @@ fn drive_parallel_loop(
                         },
                     }
                 };
+                if let Some(tok) = task.handoff_wait.take() {
+                    tok.leave(&mut task.tls);
+                }
                 if matches!(reason, WakeReason::Paused) {
                     if matches!(kind, ParkKind::Futex | ParkKind::CapCall) {
                         task.exec.rewind_for_reexec();
@@ -9841,10 +10062,17 @@ pub(crate) fn resume_inline_bytecode(
                 #[cfg(not(target_family = "wasm"))]
                 if parallel {
                     loop {
-                        match crate::powerbox::enqueue_page_fault(target_world, addr) {
+                        match crate::powerbox::enqueue_page_fault(
+                            target_world,
+                            addr,
+                            Some((carrier_id, parallel)),
+                        ) {
                             Err(t) => {
                                 target_world.record_fault_addr(addr);
                                 return InlineOutcome::Trapped(t);
+                            }
+                            Ok(crate::powerbox::PageFaultEnqueue::Supplied) => {
+                                break;
                             }
                             Ok(crate::powerbox::PageFaultEnqueue::Retry) => {
                                 std::thread::yield_now();
@@ -10747,6 +10975,7 @@ pub(crate) fn run_thawed_entry(
 
     let mode = cfg.mode;
     let runtime = Runtime::new_with_budgets(budgets, mode, cfg.external_wake);
+    runtime.set_handoff(cfg.handoff);
     if let Some(f) = cfg.child_window.clone() {
         runtime.set_child_window(f);
     }
@@ -11042,15 +11271,15 @@ pub(crate) fn run_thawed_entry(
     domain.set_attestation(thaw_attestation);
     runtime.register_domain(&domain);
     let ctl = DomainControl::new(Arc::clone(&domain), Arc::clone(&runtime.waits));
-    let image = DomainImage {
-        engine: engine.clone(),
+    let image = DomainImage::new(
+        engine.clone(),
         bytecode_mem,
         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
         kernel_mem,
-        initial_mem_bytes: 0,
-        override_imports: None,
-        override_types: None,
-    };
+        0,
+        None,
+        None,
+    );
     let world = DomainWorld::from_prepared(
         Arc::clone(&runtime),
         Arc::clone(&domain),
@@ -12769,6 +12998,7 @@ impl CoopPump {
             serve_stack: Vec::new(),
             parked_serves: Vec::new(),
             serve_wait_deadline: None,
+            handoff_wait: None,
             tls,
             thread_slot,
             durable_slot,
