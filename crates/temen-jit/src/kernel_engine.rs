@@ -3737,7 +3737,25 @@ unsafe extern "C" fn krt_cap_call(
             bridge_of(ctx).cap_call(handle, type_id, op, args, res, depth, fuel, tls_ref)
         };
         match outcome {
-            Ok(BridgeCapOutcome::Ready) => break,
+            Ok(BridgeCapOutcome::Ready) => {
+                // #3121: deliver any synchronous self-raised signal armed by this host call before
+                // executing the next guest op (matching Engine::Bytecode and the oracle).
+                let flags = (*ctx.domain_poll).load(Ordering::Acquire);
+                if (flags & temen_kernel::PollFlags::UPCALL) != 0 {
+                    let depth = ctx.upcall_depth.load(Ordering::Relaxed);
+                    let fuel = &mut *ctx.fuel;
+                    match bridge_of(ctx).on_poll(temen_kernel::PollFlags::UPCALL, depth, fuel) {
+                        Ok(Some((fi, arg, sp))) => {
+                            invoke_upcall(vmctx, fi, arg, sp);
+                        }
+                        Ok(None) => {}
+                        Err(trap) => {
+                            ctx.raise_trap(trap);
+                        }
+                    }
+                }
+                break;
+            }
             Ok(BridgeCapOutcome::HostUnwind) => {
                 ctx.raise_host_unwind();
                 break;

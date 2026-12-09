@@ -64,8 +64,10 @@ std::thread_local! {
     /// and Carrier parks must preserve `fuel.remaining` untouched.
     static EXTERNAL_FUEL_LOAN: Cell<bool> = const { Cell::new(false) };
     /// Held domains whose `HeldGate::busy` is currently owned by an enclosing activation on this
-    /// OS thread, distinguishing re-entrant self-calls from background-thread self-calls.
-    static ACTIVE_HELD_DOMAINS: RefCell<Vec<temen_kernel::DomainId>> = const { RefCell::new(Vec::new()) };
+    /// OS thread, along with that activation's shared `owns_busy` flag so nested synchronous
+    /// self-calls can release/reacquire the outer gate across parks without double-releasing it.
+    static ACTIVE_HELD_DOMAINS: RefCell<Vec<(temen_kernel::DomainId, Arc<AtomicBool>)>> =
+        const { RefCell::new(Vec::new()) };
     /// Park metadata handed back by a `ServeHandler` fiber right before calling `park_current_fiber`.
     static PENDING_SERVE_PARK: RefCell<Option<PendingServePark>> =
         const { RefCell::new(None) };
@@ -77,15 +79,26 @@ fn is_external_fuel_loan() -> bool {
 }
 
 #[inline]
-fn is_in_held_activation(dom: temen_kernel::DomainId) -> bool {
-    ACTIVE_HELD_DOMAINS.with(|v| v.borrow().contains(&dom))
+pub(crate) fn is_in_held_activation(dom: temen_kernel::DomainId) -> bool {
+    ACTIVE_HELD_DOMAINS.with(|v| v.borrow().iter().any(|(d, _)| *d == dom))
+}
+
+#[inline]
+fn held_activation_owns_busy(dom: temen_kernel::DomainId) -> Option<Arc<AtomicBool>> {
+    ACTIVE_HELD_DOMAINS.with(|v| {
+        v.borrow()
+            .iter()
+            .rev()
+            .find(|(d, _)| *d == dom)
+            .map(|(_, owns)| Arc::clone(owns))
+    })
 }
 
 struct ActiveHeldDomainGuard;
 
 impl ActiveHeldDomainGuard {
-    fn enter(dom: temen_kernel::DomainId) -> Self {
-        ACTIVE_HELD_DOMAINS.with(|v| v.borrow_mut().push(dom));
+    fn enter(dom: temen_kernel::DomainId, owns_busy: Arc<AtomicBool>) -> Self {
+        ACTIVE_HELD_DOMAINS.with(|v| v.borrow_mut().push((dom, owns_busy)));
         Self
     }
 }
@@ -914,14 +927,18 @@ impl KernelBridge for CraneliftBridge {
         if crate::durable::is_window_unwinding_or_armed(&self.world) {
             self.world.enqueue_deferred_freeze_thread(Box::new(job));
         } else {
+            let Some(os_guard) = self.world.try_begin_os_spawn() else {
+                drop(job);
+                let exit = self
+                    .world
+                    .domain
+                    .terminal_exit()
+                    .unwrap_or(ContextExit::Trapped(Trap::ThreadFault));
+                self.world.finish_thread(ctx, slot, exit);
+                return Err(self.terminal_fallback());
+            };
             let jh = std::thread::spawn(job);
-            let mut os_threads = self
-                .world
-                .os_threads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            os_threads.retain(|h| !h.is_finished());
-            os_threads.push(crate::parallel::CarrierJoinHandle::Os(jh));
+            os_guard.commit(crate::parallel::CarrierJoinHandle::Os(jh));
         }
         Ok(handle)
     }
@@ -1519,6 +1536,7 @@ impl KernelBridge for CraneliftBridge {
                                     .pending_fork
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner()) = Some(*plan);
+                                self.world.latch_freeze_triggered();
                                 let _ = crate::durable::write_freeze_state(
                                     kmem.as_ref(),
                                     shadow,
@@ -2149,7 +2167,7 @@ pub(crate) fn run_cranelift_held_activation(
         gate: Arc::clone(&gate),
         owns_busy: Arc::clone(&owns_busy),
     };
-    let _held_dom_guard = ActiveHeldDomainGuard::enter(world.domain.id);
+    let _held_dom_guard = ActiveHeldDomainGuard::enter(world.domain.id, Arc::clone(&owns_busy));
 
     let ctx = world.domain.register_context(ContextKind::Thread, None);
     let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
@@ -2242,7 +2260,8 @@ pub(crate) fn run_cranelift_held_from_guest(
         return HeldGuestOutcome::TargetEnded;
     };
     let is_self = target_world.domain.id == caller_world.domain.id;
-    let in_gate = is_in_held_activation(target_world.domain.id);
+    let enclosing_owns_busy = held_activation_owns_busy(target_world.domain.id);
+    let in_gate = enclosing_owns_busy.is_some();
     let in_entry = is_self && !gate.rested.load(Ordering::Acquire);
     let need_acquire = !in_gate && !in_entry;
 
@@ -2252,7 +2271,10 @@ pub(crate) fn run_cranelift_held_from_guest(
     let _busy_guard;
     let _held_dom_guard;
     let target_ctx;
-    let owns_busy = Arc::new(AtomicBool::new(true));
+    // Share the enclosing activation's `owns_busy` flag on nested synchronous self-calls so
+    // parking inside a nested call temporarily releases/reacquires the outer gate without
+    // double-releasing it on unwind (`#3164`).
+    let owns_busy = enclosing_owns_busy.unwrap_or_else(|| Arc::new(AtomicBool::new(need_acquire)));
 
     if need_acquire {
         gate.active_calls.fetch_add(1, Ordering::AcqRel);
@@ -2290,7 +2312,10 @@ pub(crate) fn run_cranelift_held_from_guest(
             gate: Arc::clone(&gate),
             owns_busy: Arc::clone(&owns_busy),
         });
-        _held_dom_guard = Some(ActiveHeldDomainGuard::enter(target_world.domain.id));
+        _held_dom_guard = Some(ActiveHeldDomainGuard::enter(
+            target_world.domain.id,
+            Arc::clone(&owns_busy),
+        ));
         push_ctx(ctx, ContextKind::Thread, None);
         _ctx_guard = Some(FiberCtxGuard);
     } else {
@@ -2363,6 +2388,23 @@ pub(crate) fn run_cranelift_held_from_guest(
             HeldGuestOutcome::TargetEnded
         }
     }
+}
+
+/// Run a deferred `GuestFiber` call into a held domain on a fresh tracked OS thread so the fiber
+/// parks cleanly (`FIBER_PARKED`) until the enclosing held activation releases `HeldGate::busy`
+/// (`#3164`).
+pub(crate) fn run_cranelift_held_deferred_from_fiber(
+    target_world: &Arc<DomainWorld>,
+    caller_world: &Arc<DomainWorld>,
+    func_idx: u32,
+    args: &[i64],
+) -> HeldGuestOutcome {
+    let cid = CarrierId(target_world.next_carrier.fetch_add(1, Ordering::Relaxed));
+    let _carrier_guard = install_carrier(cid, ContextId(0), ContextKind::Thread, None, None, None);
+    let mut fuel = target_world.make_fuel_cell();
+    let out = run_cranelift_held_from_guest(target_world, caller_world, func_idx, args, &mut fuel);
+    target_world.refund_fuel(&mut fuel);
+    out
 }
 
 /// §12a Cranelift serve loop (`svc.poll` / `svc.wait`): runs each `ServeHandler` on its own
@@ -3105,6 +3147,7 @@ fn run_cranelift_entry_inner(
                     .take();
                 if let Some(plan) = pending_fork {
                     let pid_or_err = execute_fork_cranelift(world, cur_entry, &cur_args, tls, plan);
+                    world.reset_freeze_auth();
                     if let Some(shadow) = world.domain.shadow_arena() {
                         let _ = crate::durable::write_freeze_state(
                             kmem.as_ref(),
@@ -3140,10 +3183,12 @@ fn run_cranelift_entry_inner(
                         .waits
                         .wake_domain(world.domain.id, WakeReason::Freeze, false);
                     release_carrier_lane();
-                    world.drain_deferred_freeze_threads();
                     if world.domain.id == temen_kernel::DomainId(0) {
                         world.join_all_subtree_os_threads();
                     } else {
+                        while world.drain_deferred_freeze_threads_nonempty()
+                            || world.join_all_os_threads_nonempty()
+                        {}
                         world.join_all_os_threads();
                     }
                     unwind_live_cranelift_fibers_for_freeze(world);

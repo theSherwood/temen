@@ -30,23 +30,57 @@ const GROW_OFF: u64 = 1 << SIZE_LOG2; // grow starts exactly at the declared win
 const GROW_LEN: u64 = 64 * 1024; // [128 KiB, 192 KiB) — the grown tail, above the declared window
 const MARK_ADDR: u64 = GROW_OFF + 3 * PAGE as u64 + 7; // a byte inside a grown page
 const MARK_VAL: i64 = 77;
-/// The arena's freeze word, which this confined guest stores to itself to freeze its own run.
-const STATE_ADDR: u64 = match TEST_ARENA.freeze_word() {
-    Some(w) => w,
-    None => panic!("the arena holds the freeze word"),
-};
-const STATE_UNWINDING: i32 = 1;
 const FREEZE_CLOCK: i64 = 42; // captured at freeze; replayed (not re-issued) on thaw
 const THAW_CLOCK: i64 = 9999; // deliberately different — a re-issue instead of a replay would show it
 
-fn guest_src(flip: bool) -> String {
-    let flip_ir = if flip {
-        format!(
-            "  vsa = i64.const {STATE_ADDR}\n  vsu = i32.const {STATE_UNWINDING}\n  i32.store vsa vsu\n"
-        )
-    } else {
-        String::new()
-    };
+struct FreezeOnClock {
+    inner: std::sync::Arc<StdPowerbox>,
+    ctl: std::sync::Mutex<Option<temen_kernel::DomainControl>>,
+    freeze: std::sync::atomic::AtomicBool,
+}
+
+impl temen_runtime::CapHandler for FreezeOnClock {
+    fn call(
+        &self,
+        domain: temen_kernel::DomainId,
+        ctx: temen_kernel::ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn temen_kernel::GuestMem>,
+    ) -> temen_kernel::CapOutcome {
+        if type_id == cap_id::CLOCK && self.freeze.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Some(ref ctl) = *self.ctl.lock().unwrap() {
+                ctl.trigger_freeze();
+            }
+        }
+        self.inner.call(domain, ctx, handle, type_id, op, args, mem)
+    }
+
+    fn call_ex(
+        &self,
+        domain: temen_kernel::DomainId,
+        ctx: temen_kernel::ContextId,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        mem: Option<&dyn temen_kernel::GuestMem>,
+    ) -> temen_runtime::CapResult {
+        if type_id == cap_id::CLOCK && self.freeze.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Some(ref ctl) = *self.ctl.lock().unwrap() {
+                ctl.trigger_freeze();
+            }
+        }
+        self.inner
+            .call_ex(domain, ctx, handle, type_id, op, args, mem)
+    }
+}
+
+fn guest_src() -> String {
     format!(
         "func (i32, i32) -> (i64) {{\n\
 block 0 (v0: i32, v1: i32) {{\n\
@@ -57,7 +91,6 @@ block 0 (v0: i32, v1: i32) {{\n\
   vaddr = i64.const {mark_addr}\n\
   vmark = i64.const {mark_val}\n\
   i64.store vaddr vmark\n\
-{flip_ir}\
   vz = i32.const 0\n\
   vc = call.cap 2 0 (i32) -> (i64) v1 (vz)\n\
   vld = i64.load vaddr\n\
@@ -72,8 +105,8 @@ block 0 (v0: i32, v1: i32) {{\n\
     )
 }
 
-fn instrument(flip: bool) -> Module {
-    let mut m = temen_text::parse_module(&guest_src(flip)).expect("parse");
+fn instrument() -> Module {
+    let mut m = temen_text::parse_module(&guest_src()).expect("parse");
     m.memory = Some(Memory {
         size_log2: SIZE_LOG2,
         shadow: Some(TEST_ARENA),
@@ -85,8 +118,7 @@ fn instrument(flip: bool) -> Module {
 
 #[test]
 fn a_grown_durable_guest_survives_freeze_serialize_restore_resume() {
-    let oracle = instrument(false);
-    let freezable = instrument(true);
+    let freezable = instrument();
     let digest = module_digest(&freezable);
 
     // Grant Clock at slot 0 (re-provided by embedder on thaw) and AddressSpace at slot 1 (restored
@@ -95,15 +127,24 @@ fn a_grown_durable_guest_survives_freeze_serialize_restore_resume() {
     let space_h = handles::pack(1, 1) as i32 as i64;
     let args = [space_h, clk_h];
 
-    let make_fresh_cfg = |mode: RunMode, clock_v: i64, dig: Option<[u8; 32]>| {
-        let pb = StdPowerbox::new(Vec::new());
-        pb.set_stepping_clock_ns(clock_v, 1);
+    let make_fresh_cfg = |mode: RunMode, clock_v: i64, dig: Option<[u8; 32]>, freeze: bool| {
+        let inner = StdPowerbox::new(Vec::new());
+        inner.set_stepping_clock_ns(clock_v, 1);
+        let pb = std::sync::Arc::new(FreezeOnClock {
+            inner,
+            ctl: std::sync::Mutex::new(None),
+            freeze: std::sync::atomic::AtomicBool::new(freeze),
+        });
+        let pb_cb = std::sync::Arc::clone(&pb);
         RunConfig {
             mode,
             reserved_size_log2: Some(RESERVED_LOG2),
             init_mem: Some(init_durable_window(WINDOW, TEST_ARENA)),
             module_digest: dig,
             caps: pb,
+            on_domain_created: Some(std::sync::Arc::new(move |_id, ctl| {
+                *pb_cb.ctl.lock().unwrap() = Some(ctl);
+            })),
             initial_grants: vec![
                 InitialGrant {
                     name: "clock".into(),
@@ -124,20 +165,20 @@ fn a_grown_durable_guest_survives_freeze_serialize_restore_resume() {
         }
     };
 
-    // Baseline: the uninterrupted oracle run (no self-flip). 42 + grown-page marker 77 = 119.
+    let bc_freezable = compile_bytecode(&freezable).expect("bytecode freezable");
+    let jit_freezable = compile_cranelift(&freezable).expect("cranelift freezable");
+
+    // Baseline: the uninterrupted oracle run. 42 + grown-page marker 77 = 119.
     for (label, eng, mode) in [
-        (
-            "bytecode",
-            compile_bytecode(&oracle).expect("bytecode oracle"),
-            RunMode::Cooperative,
-        ),
-        (
-            "cranelift",
-            compile_cranelift(&oracle).expect("cranelift oracle"),
-            RunMode::Parallel,
-        ),
+        ("bytecode", bc_freezable.clone(), RunMode::Cooperative),
+        ("cranelift", jit_freezable.clone(), RunMode::Parallel),
     ] {
-        let out = run(eng, 0, &args, make_fresh_cfg(mode, FREEZE_CLOCK, None));
+        let out = run(
+            eng,
+            0,
+            &args,
+            make_fresh_cfg(mode, FREEZE_CLOCK, None, false),
+        );
         assert_eq!(
             out.exit,
             ContextExit::Returned(vec![119]),
@@ -145,8 +186,6 @@ fn a_grown_durable_guest_survives_freeze_serialize_restore_resume() {
         );
     }
 
-    let bc_freezable = compile_bytecode(&freezable).expect("bytecode freezable");
-    let jit_freezable = compile_cranelift(&freezable).expect("cranelift freezable");
     let mark_page_idx = MARK_ADDR / PAGE as u64;
     assert!(
         (mark_page_idx as usize) >= WINDOW / PAGE,
@@ -162,7 +201,7 @@ fn a_grown_durable_guest_survives_freeze_serialize_restore_resume() {
             from_eng,
             0,
             &args,
-            make_fresh_cfg(from_mode, FREEZE_CLOCK, Some(digest)),
+            make_fresh_cfg(from_mode, FREEZE_CLOCK, Some(digest), true),
         );
         assert!(
             matches!(out.exit, ContextExit::Returned(_)),

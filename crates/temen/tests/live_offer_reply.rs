@@ -1607,3 +1607,66 @@ block 0 (va: i64, vb: i64) {
     );
     assert_eq!(r, served(42_080));
 }
+
+/// #3092 — a serving domain blocked in `svc.wait` whose parked handler waits on a timed
+/// `i32.atomic.wait` (with no other runnable task) must honor the handler's deadline and return
+/// `WAIT_TIMED_OUT (2)` across cooperative bytecode, parallel bytecode ("executor 2"), and
+/// Cranelift, rather than tripping a false deadlock (`Trap::ThreadFault`).
+#[test]
+fn svc_wait_with_timed_memory_wait_handler_times_out_3092() {
+    let call = r#"
+  vcall = call.cap 268435456 0 () -> (i64) v7 ()"#;
+    let types = "type 0 func () -> (i64)
+type 1 interface { timed: 0 }
+export 0 interface \"timed\" 1 { timed: 1 }";
+    let handler = r#"func () -> (i64) {
+block 0 () {
+  vw = i64.const 2048
+  vexp = i32.const 0
+  vto = i64.const 10000000
+  vst = i32.atomic.wait vw vexp vto
+  vr = i64.extend_i32_u vst
+  return vr
+  }
+}
+"#;
+    let r = agree("", &caller(call, ""), &server(types, handler), &ENGINES);
+    assert_eq!(r, served(2));
+}
+
+/// #3144 — a spawned vCPU whose guest fiber makes a live call into a §14 server child while the
+/// root waits in `thread.join` must never trip a false deadlock (`Trap::ThreadFault`) on any
+/// engine (cooperative bytecode, parallel bytecode, or Cranelift).
+#[test]
+fn a_spawned_vcpus_fiber_makes_a_live_call_3144() {
+    let call = r#"
+  voff = i64.extend_i32_u v7
+  vz = i64.const 0
+  vt = thread.spawn 2 vz voff
+  vt_st, vcall = thread.join vt"#;
+    let resumer = r#"func (i64, i64) -> (i64) {
+block 0 (vk0: i64, voff: i64) {
+  vf = ref.func 1
+  vfsp = i64.const 24576
+  vk = cont.new vf vfsp
+  br 1(vk, voff)
+}
+block 1 (wk: i64, woff: i64) {
+  ws, wv = cont.resume.block wk woff
+  vone = i32.const 1
+  vdone = i32.eq ws vone
+  br_if vdone 2(wv) 1(wk, woff)
+}
+block 2 (vr: i64) {
+  return vr
+  }
+}
+"#;
+    let r = agree(
+        "",
+        &caller(call, &format!("{ADDMUL_FIBER}{resumer}")),
+        &server(ADDMUL_TYPES, ADDMUL),
+        &ENGINES,
+    );
+    assert_eq!(r, served(42_080));
+}

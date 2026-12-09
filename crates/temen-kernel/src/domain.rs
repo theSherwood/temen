@@ -310,6 +310,12 @@ impl Domain {
         }
     }
 
+    /// Fast-path check for whether this domain has a declared durable [`ShadowArena`].
+    #[inline]
+    pub fn has_shadow_arena(&self) -> bool {
+        self.has_shadow.load(Ordering::Relaxed)
+    }
+
     /// Return the domain's declared durable [`ShadowArena`], if any.
     #[inline]
     pub fn shadow_arena(&self) -> Option<temen_ir::durable_abi::ShadowArena> {
