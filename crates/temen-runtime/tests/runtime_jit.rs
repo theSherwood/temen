@@ -1463,7 +1463,12 @@ block 0 () {{
                 mode: *dst_mode,
                 caps: thaw_cap as Arc<dyn CapHandler>,
                 ..RunConfig::default()
-            };
+            }
+            .with_jit_config(
+                JitGrantConfig::new(6)
+                    .with_durable_mode(JitDurableMode::AssumeConfined)
+                    .with_quota(3, 1 << 20),
+            );
             thaw_cfg.limits = Limits::default();
             let dst_eng = compile_for(&dur_m, *dst_cl);
             let tout = thaw(dst_eng, digest, 0, &snap, thaw_cfg)
@@ -1488,7 +1493,11 @@ block 0 () {{
         digest,
         0,
         &bad_snap,
-        RunConfig::default(),
+        RunConfig::default().with_jit_config(
+            JitGrantConfig::new(6)
+                .with_durable_mode(JitDurableMode::AssumeConfined)
+                .with_quota(3, 1 << 20),
+        ),
     )
     .err();
     assert!(

@@ -742,10 +742,67 @@ impl BudgetTree {
                 closed: s.closed,
             });
         }
+        // Invariant 3 (#3149): every charge walks up to the root, so no parent's reported usage
+        // may be smaller than the sum of its direct children's usage (prevents forged `used = 0`
+        // hiding subtree allocations from ancestor ceilings).
+        let mut child_mem = vec![0u64; nodes.len()];
+        let mut child_tasks = vec![0u64; nodes.len()];
+        let mut child_fuel = vec![0u64; nodes.len()];
+        for idx in (0..nodes.len()).rev() {
+            if nodes[idx].used_mem < child_mem[idx] {
+                return Err("restored parent mem usage is below sum of child usage");
+            }
+            if nodes[idx].used_tasks < child_tasks[idx] {
+                return Err("restored parent task usage is below sum of child usage");
+            }
+            if nodes[idx].used_fuel < child_fuel[idx] {
+                return Err("restored parent fuel usage is below sum of child usage");
+            }
+            if let Some(p) = nodes[idx].parent {
+                let pi = p.0 as usize;
+                child_mem[pi] = child_mem[pi]
+                    .checked_add(nodes[idx].used_mem)
+                    .ok_or("restored subtree mem usage overflow")?;
+                child_tasks[pi] = child_tasks[pi]
+                    .checked_add(nodes[idx].used_tasks)
+                    .ok_or("restored subtree task usage overflow")?;
+                child_fuel[pi] = child_fuel[pi]
+                    .checked_add(nodes[idx].used_fuel)
+                    .ok_or("restored subtree fuel usage overflow")?;
+            }
+        }
         Ok(BudgetTree {
             nodes: Mutex::new(nodes),
             lane_cv: Condvar::new(),
         })
+    }
+
+    /// True if `id` names an existing node in this `BudgetTree`.
+    pub fn has_node(&self, id: BudgetId) -> bool {
+        let nodes = lock_unpoisoned(&self.nodes);
+        (id.0 as usize) < nodes.len()
+    }
+
+    /// Invariant 3 (`#3149` / `#3160`): reconcile the root node's usage against the actual
+    /// memory (`min_mem`) and live task count (`min_tasks`) rebuilt from an untrusted snapshot.
+    /// Never allows a forged `used_mem = 0` or `used_tasks = 0` to hide live cut resources or
+    /// exceed the restoring host's ceiling.
+    pub fn ensure_min_root_usage(&self, min_mem: u64, min_tasks: u64) -> Result<(), &'static str> {
+        let mut nodes = lock_unpoisoned(&self.nodes);
+        let Some(root) = nodes.first_mut() else {
+            return Err("budget tree missing root node");
+        };
+        let eff_mem = root.used_mem.max(min_mem);
+        if eff_mem > root.limits.mem {
+            return Err("snapshot cut memory exceeds root mem ceiling");
+        }
+        let eff_tasks = root.used_tasks.max(min_tasks);
+        if eff_tasks > root.limits.tasks {
+            return Err("snapshot cut tasks exceed root task ceiling");
+        }
+        root.used_mem = eff_mem;
+        root.used_tasks = eff_tasks;
+        Ok(())
     }
 }
 

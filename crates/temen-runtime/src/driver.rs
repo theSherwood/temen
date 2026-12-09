@@ -14,7 +14,7 @@ use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
 
-use crate::jit::{DomainJitState, JitDurableMode, JitGrantConfig, RuntimeJitTable};
+use crate::jit::{DomainJitState, JitGrantConfig, RuntimeJitTable};
 use crate::mem::BytecodeMem;
 use crate::powerbox::{
     dispatch_cap_call, execute_fork_bytecode, execute_replace_image, execute_spawn_process,
@@ -1556,6 +1556,7 @@ impl DomainWorld {
                 engine.tainted_sigs(),
                 jit_table_log2,
                 initial_jit_tables,
+                None,
             ) {
                 Ok(s) => s,
                 Err(_) => {
@@ -1945,6 +1946,15 @@ impl DomainWorld {
         let jit = self.jit.lock().unwrap_or_else(|e| e.into_inner());
         jit.get_unit_by_id(unit_id)
             .and_then(|u| u.code.as_bytecode().cloned())
+    }
+
+    /// Resolve a compiled guest-JIT unit's `(unit_id, func_idx)` to its canonical dispatch-table
+    /// slot for durable thread freeze/thaw (`#3108`).
+    pub(crate) fn jit_unit_func_slot(&self, unit_id: u32, func_idx: u32) -> Option<u32> {
+        self.jit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unit_func_slot(unit_id, func_idx)
     }
 
     /// Return this domain's mutable [`KernelFnTable`] if §22 Guest-JIT dispatch slots were
@@ -6497,6 +6507,15 @@ fn step_carrier_once(
                 };
                 let dense_tls = world.next_carrier.fetch_add(1, Ordering::Relaxed) as i64;
                 if let Some(ds) = durable_slot {
+                    let recorded_func = if unit_id == temen_bytecode::PIC_SLOT_UNIT_ID {
+                        func_idx
+                    } else if resolved_unit_id == 0 {
+                        resolved_func_idx
+                    } else {
+                        world
+                            .jit_unit_func_slot(resolved_unit_id, resolved_func_idx)
+                            .unwrap_or(resolved_func_idx)
+                    };
                     world.record_durable_thread(LiveDurableThread {
                         task: task_id,
                         parent_task,
@@ -6504,7 +6523,7 @@ fn step_carrier_once(
                         joinable: true,
                         ctx,
                         thread_slot: slot,
-                        func_idx,
+                        func_idx: recorded_func,
                         arg0,
                         arg1,
                         tls: dense_tls,
@@ -9977,20 +9996,251 @@ pub(crate) fn run_thawed_entry(
     let shadow = engine
         .shadow()
         .ok_or(RuntimeSnapshotError::Malformed("engine has no ShadowArena"))?;
-    if let Some(art_sh) = art.shadow {
-        if art_sh != shadow {
+    match art.shadow {
+        Some(art_sh) if art_sh == shadow => {}
+        _ => {
             return Err(RuntimeSnapshotError::Malformed(
                 "snapshot ShadowArena geometry mismatch",
             ));
         }
     }
+    if !temen_ir::thaw::extent_fits(shadow, 0, art.root_sp) {
+        return Err(RuntimeSnapshotError::Malformed(
+            "snapshot root_sp outside shadow slot 0",
+        ));
+    }
 
-    // 1. Restore 3-dim `BudgetTree` validating ceilings against host `cfg.limits` (Invariant 3 `#3100`).
+    // 0a. Validate root entry function and arity up front before any allocation.
+    let root_entry_ok = match &engine {
+        Engine::Bytecode(c) => c
+            .funcs
+            .get(entry_func as usize)
+            .is_some_and(|f| usize::from(f.num_params) == entry_args.len()),
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        Engine::Cranelift(c) => c
+            .func_num_params(entry_func)
+            .is_some_and(|n| n == entry_args.len()),
+    };
+    if !root_entry_ok {
+        return Err(RuntimeSnapshotError::Malformed("invalid thawed root entry"));
+    }
+
+    // 0b. Bound window reservation against the restoring host's policy (`#3159`, `#3034`):
+    //     never allow an untrusted artifact to widen `res_log2` past the host's reservation cap.
+    let declared_log2 = engine.memory_size_log2();
+    let declared_bytes = declared_log2.map_or(0, |l| 1u64 << l);
+    let init_log2 = declared_log2.unwrap_or_else(|| {
+        art.mapped_bytes
+            .max(4096)
+            .next_power_of_two()
+            .trailing_zeros() as u8
+    });
+    let host_res_cap = cfg
+        .reserved_size_log2
+        .unwrap_or_else(temen_ir::default_reserved_log2)
+        .max(init_log2);
+    let mapped_log2 = if art.mapped_bytes == 0 {
+        init_log2
+    } else {
+        art.mapped_bytes
+            .max(4096)
+            .next_power_of_two()
+            .trailing_zeros() as u8
+    };
+    if art.reserved_log2 > host_res_cap || mapped_log2 > host_res_cap {
+        return Err(RuntimeSnapshotError::BudgetRefused(
+            "snapshot reservation exceeds restoring host cap",
+        ));
+    }
+    if art.mapped_bytes > 0 && art.mapped_bytes > (1u64 << host_res_cap) {
+        return Err(RuntimeSnapshotError::BudgetRefused(
+            "snapshot mapped_bytes exceeds restoring host reservation",
+        ));
+    }
+    let res_log2 = art
+        .reserved_log2
+        .max(init_log2)
+        .max(mapped_log2)
+        .min(host_res_cap);
+
+    // 1. Cut-wide multi-dimension budget validation & reconciliation (`#3100`, `#3149`, `#3160`):
+    //    derive true cut `mem` (growth + nested windows + regions + pipe capacities + fibers) and
+    //    `tasks` (root + live threads + nested domains) without trusting `TAG_BUDGETS` `used_*`.
+    let cut_account = crate::durable::account_snapshot_cut(&art, declared_bytes)?;
     let budgets = if art.budgets.is_empty() {
         Arc::new(BudgetTree::new(cfg.limits))
     } else {
         crate::durable::restore_budget_tree(&art.budgets, cfg.limits)?
     };
+    budgets
+        .ensure_min_root_usage(cut_account.min_root_mem, cut_account.min_root_tasks)
+        .map_err(RuntimeSnapshotError::BudgetRefused)?;
+
+    // 1a. Validate §22 Guest-JIT authority against the restoring host's `GrantKind::Jit` (`#3096` A1).
+    let host_jit_grant: Option<JitGrantConfig> =
+        cfg.initial_grants.iter().find_map(|g| match g.kind {
+            crate::GrantKind::Jit(c) => Some(c),
+            _ => None,
+        });
+    let art_has_jit = art.jit_table_log2 > 0
+        || !art.jit_tables.is_empty()
+        || art.handles.iter().any(|h| {
+            matches!(
+                h.kind,
+                temen_snapshot::runtime::DurableHandleKind::Jit { .. }
+                    | temen_snapshot::runtime::DurableHandleKind::JitCode { .. }
+            )
+        });
+    let restored_jit = if art_has_jit {
+        let grant = host_jit_grant.ok_or(RuntimeSnapshotError::BudgetRefused(
+            "snapshot carries guest-JIT state without host Jit grant",
+        ))?;
+        Some(DomainJitState::restore_from_snapshot(
+            &engine,
+            true,
+            engine.tainted_sigs(),
+            art.jit_table_log2,
+            &art.jit_tables,
+            Some(grant),
+        )?)
+    } else {
+        None
+    };
+
+    // 1b. Pre-validate every context, shadow slot, `sp` extent, entry function signature, and
+    //     handle table slot BEFORE allocating memory/regions or spawning any carrier thread (`#3034`).
+    {
+        let max_ctx = shadow
+            .contexts()
+            .min(temen_ir::durable_abi::MAX_SHADOW_CONTEXTS) as u32;
+        let mut used_dslots: u64 = 1; // slot 0 is root
+        let mut check_dslot = |slot: u32, sp: u64| -> Result<(), RuntimeSnapshotError> {
+            if slot == 0 || slot >= max_ctx {
+                return Err(RuntimeSnapshotError::Malformed("context durable_slot OOB"));
+            }
+            let bit = 1u64 << slot;
+            if used_dslots & bit != 0 {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "duplicate context durable_slot",
+                ));
+            }
+            used_dslots |= bit;
+            if !temen_ir::thaw::extent_fits(shadow, slot as usize, sp) {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "context sp outside shadow slot",
+                ));
+            }
+            Ok(())
+        };
+        let fiber_entry_valid = |entry: u32| -> bool {
+            match &engine {
+                Engine::Bytecode(code) => {
+                    if let Some(tbl) = restored_jit
+                        .as_ref()
+                        .and_then(|j| j.bytecode_fn_table.as_ref())
+                    {
+                        tbl.resolve_slot(entry).is_some_and(|(uc, _, fidx)| {
+                            uc.funcs
+                                .get(fidx as usize)
+                                .is_some_and(|f| f.type_id == TypeId::fiber_entry())
+                        })
+                    } else {
+                        code.funcs
+                            .get(entry as usize)
+                            .is_some_and(|f| f.type_id == TypeId::fiber_entry())
+                    }
+                }
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                Engine::Cranelift(compiled) => {
+                    if let Some(tbl) = restored_jit
+                        .as_ref()
+                        .and_then(|j| j.kernel_fn_table.as_ref())
+                    {
+                        tbl.resolve_slot_with_got(entry)
+                            .and_then(|(c, fidx, _)| c.func_type_id(fidx))
+                            .is_some_and(|tid| tid == TypeId::fiber_entry())
+                    } else {
+                        compiled
+                            .func_type_id(entry)
+                            .is_some_and(|tid| tid == TypeId::fiber_entry())
+                    }
+                }
+            }
+        };
+        let mut seen_fiber_slots = std::collections::HashSet::new();
+        for f in &art.fibers {
+            if f.slot >= temen_snapshot::runtime::MAX_FIBER_SLOTS
+                || !seen_fiber_slots.insert(f.slot)
+            {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "invalid or duplicate fiber slot",
+                ));
+            }
+            check_dslot(f.durable_slot, f.sp)?;
+            if !fiber_entry_valid(f.entry_func) {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "invalid thawed fiber entry function",
+                ));
+            }
+        }
+        for h in &art.serve_handlers {
+            check_dslot(h.durable_slot, h.sp)?;
+            let handler_ok = match &engine {
+                Engine::Bytecode(c) => c.funcs.get(h.func_idx as usize).is_some(),
+                #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                Engine::Cranelift(c) => c.func_num_params(h.func_idx).is_some(),
+            };
+            if !handler_ok {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "invalid thawed serve handler function",
+                ));
+            }
+        }
+        let mut seen_thread_slots = std::collections::HashSet::new();
+        for t in &art.threads {
+            let thandle = t.ctx_id as i32;
+            if thandle < 0 {
+                return Err(RuntimeSnapshotError::Malformed("negative thread handle"));
+            }
+            let tslot = temen_ir::handles::slot_of(thandle);
+            if !seen_thread_slots.insert(tslot) {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "duplicate thread table slot",
+                ));
+            }
+            if t.completed.is_none() {
+                check_dslot(t.durable_slot, t.sp)?;
+                if !fiber_entry_valid(t.entry_func) {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "invalid thawed thread entry function",
+                    ));
+                }
+            }
+        }
+        for ch in &art.detached_children {
+            if ch.completed.is_some() {
+                if ch.child_handle < 0 {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "negative completed child handle",
+                    ));
+                }
+                let cslot = temen_ir::handles::slot_of(ch.child_handle);
+                if !seen_thread_slots.insert(cslot) {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "duplicate child/thread table slot",
+                    ));
+                }
+            }
+        }
+        for dh in &art.handles {
+            if let temen_snapshot::runtime::DurableHandleKind::Budget { budget_id } = dh.kind {
+                if !budgets.has_node(BudgetId(budget_id)) {
+                    return Err(RuntimeSnapshotError::Malformed("handle budget_id OOB"));
+                }
+            }
+        }
+    }
+
     let mode = cfg.mode;
     let runtime = Runtime::new_with_budgets(budgets, mode, cfg.external_wake);
     if let Some(f) = cfg.child_window.clone() {
@@ -10003,19 +10253,8 @@ pub(crate) fn run_thawed_entry(
         runtime.set_code_cache(c);
     }
 
-    // 1b. Reconstruct cut-internal `RuntimeSharedRegion`s and `PipeState`s once for the cut,
-    //     bounding total region bytes against restoring `cfg.limits.mem` (Invariant 3 `#3100`).
-    let mut total_region_bytes: u64 = 0;
-    for r in &art.regions {
-        total_region_bytes = total_region_bytes
-            .checked_add(r.bytes.len() as u64)
-            .ok_or(RuntimeSnapshotError::BudgetRefused("region size overflow"))?;
-    }
-    if total_region_bytes > cfg.limits.mem {
-        return Err(RuntimeSnapshotError::BudgetRefused(
-            "snapshot regions exceed host mem limit",
-        ));
-    }
+    // 1c. Reconstruct cut-internal `RuntimeSharedRegion`s and `PipeState`s once for the cut
+    //     (already bounded against `cfg.limits.mem` via `cut_account` above).
     let mut live_regions: Vec<Arc<crate::region::RuntimeSharedRegion>> =
         Vec::with_capacity(art.regions.len());
     for r in &art.regions {
@@ -10027,6 +10266,11 @@ pub(crate) fn run_thawed_entry(
     }
     let mut live_pipes: Vec<Arc<crate::region::PipeState>> = Vec::with_capacity(art.pipes.len());
     for p in &art.pipes {
+        if p.buffered.len() > p.cap as usize {
+            return Err(RuntimeSnapshotError::Malformed(
+                "pipe buffered bytes exceed capacity",
+            ));
+        }
         let pid = runtime.alloc_pipe_id();
         let pipe = crate::region::PipeState::new_for_restore(
             pid,
@@ -10038,19 +10282,6 @@ pub(crate) fn run_thawed_entry(
         );
         live_pipes.push(pipe);
     }
-
-    // 1b. Reconstruct and re-verify §22 Guest-JIT tables/units from `TAG_JIT` (`#3191`).
-    let restored_jit = if art.jit_table_log2 > 0 || !art.jit_tables.is_empty() {
-        Some(DomainJitState::restore_from_snapshot(
-            &engine,
-            true,
-            engine.tainted_sigs(),
-            art.jit_table_log2,
-            &art.jit_tables,
-        )?)
-    } else {
-        None
-    };
 
     // 2. Materialize initial grants, merge captured durable handles, and validate powerbox imports.
     let mut grants = Vec::with_capacity(cfg.initial_grants.len());
@@ -10138,15 +10369,15 @@ pub(crate) fn run_thawed_entry(
                 )
             }
             temen_snapshot::runtime::DurableHandleKind::Jit { table_idx } => {
-                let tsnap = art
-                    .jit_tables
-                    .get(*table_idx as usize)
+                let rtbl = restored_jit
+                    .as_ref()
+                    .and_then(|j| j.tables.get(*table_idx as usize))
                     .ok_or(RuntimeSnapshotError::Malformed("jit handle table_idx OOB"))?;
-                let durable_mode = JitDurableMode::from_u8(tsnap.durable_mode)
-                    .ok_or(RuntimeSnapshotError::Malformed("bad jit durable_mode"))?;
+                // Use the host-attenuated table config from `restored_jit`, never raw `art` (`#3096`).
                 let config = JitGrantConfig::new(art.jit_table_log2)
-                    .with_durable_mode(durable_mode)
-                    .with_quota(tsnap.units_left, tsnap.bytes_left);
+                    .with_durable_mode(rtbl.durable_mode)
+                    .with_quota(rtbl.units_left, rtbl.bytes_left)
+                    .with_hosts_threads(rtbl.hosts_threads);
                 (
                     temen_ir::cap_id::JIT,
                     crate::powerbox::CapKind::Jit {
@@ -10179,7 +10410,7 @@ pub(crate) fn run_thawed_entry(
         if let Some(ref name) = dh.name {
             if let Some(&existing_h) = powerbox.names.get(name) {
                 // If caller re-supplied `"jit"` in `cfg.initial_grants`, bind that existing slot
-                // to the restored `TAG_JIT` table instead of creating a fresh empty table.
+                // to the restored attenuated `TAG_JIT` table instead of creating a fresh empty table.
                 if let crate::powerbox::CapKind::Jit { table_idx, config } = kind {
                     if let Some((slot, _)) = powerbox.caps.get_live(existing_h) {
                         if let Some(entry) = powerbox.caps.get_mut(slot) {
@@ -10225,29 +10456,12 @@ pub(crate) fn run_thawed_entry(
     }
 
     // 3. Allocate a BLANK window (`&[]` — NO `initial_data` overlay, `#2511`/`#2628`) sized to
-    //    hold the snapshot's `mapped_bytes` and `reserved_log2`, then restore the full `PageMap`
-    //    (re-aliasing live `SharedRegion`s via `map_region`)!
+    //    hold the snapshot's `mapped_bytes` and host-bounded `res_log2`, then restore the full
+    //    `PageMap` (re-aliasing live `SharedRegion`s via `map_region`)!
     let mut bytecode_mem = None;
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
     let mut kernel_mem = None;
 
-    let init_log2 = engine.memory_size_log2().unwrap_or_else(|| {
-        art.mapped_bytes
-            .max(4096)
-            .next_power_of_two()
-            .trailing_zeros() as u8
-    });
-    let res_log2 = cfg
-        .reserved_size_log2
-        .unwrap_or(init_log2)
-        .max(art.reserved_log2)
-        .max(init_log2)
-        .max(
-            art.mapped_bytes
-                .max(4096)
-                .next_power_of_two()
-                .trailing_zeros() as u8,
-        );
     let live_opt = (!live_regions.is_empty()).then_some(live_regions.as_slice());
 
     match &engine {
@@ -10367,6 +10581,32 @@ pub(crate) fn run_thawed_entry(
         .ok_or(RuntimeSnapshotError::Malformed(
             "thawed domain has no memory",
         ))?;
+    // Verify in-window shadow stack pointers match `extent_fits` for root and every active context
+    // after PageMap restore (`#3034`): a tampered window page must not seed an OOB shadow `sp`.
+    let check_in_window_sp = |slot: usize| -> Result<(), RuntimeSnapshotError> {
+        let mut buf = [0u8; 8];
+        mem.read_bytes(shadow.region_base(slot), &mut buf)
+            .map_err(|_| RuntimeSnapshotError::Malformed("unreadable in-window shadow sp"))?;
+        let sp = u64::from_le_bytes(buf);
+        if !temen_ir::thaw::extent_fits(shadow, slot, sp) {
+            return Err(RuntimeSnapshotError::Malformed(
+                "in-window shadow sp outside shadow slot",
+            ));
+        }
+        Ok(())
+    };
+    check_in_window_sp(0)?;
+    for f in &art.fibers {
+        check_in_window_sp(f.durable_slot as usize)?;
+    }
+    for h in &art.serve_handlers {
+        check_in_window_sp(h.durable_slot as usize)?;
+    }
+    for t in &art.threads {
+        if t.completed.is_none() {
+            check_in_window_sp(t.durable_slot as usize)?;
+        }
+    }
     crate::durable::write_freeze_state(mem.as_ref(), shadow, STATE_NORMAL)
         .map_err(|_| RuntimeSnapshotError::Malformed("failed to clear freeze word on thaw"))?;
     crate::durable::write_thaw_state(mem.as_ref(), shadow, 0, STATE_REWINDING)
@@ -10397,73 +10637,87 @@ pub(crate) fn run_thawed_entry(
             ));
         };
         let shadow_base = world.durable_shadow_base(Some(f.durable_slot));
+        let preserved_consumed = has_unwound_frames && f.consumed;
+        // `budgets.ensure_min_root_usage` already accounted for every restored fiber's `FIBER_STACK`.
+        let mem_charge = Some(FiberMemCharge::from_existing(
+            Arc::clone(&world.budgets),
+            world.domain.budget,
+        ));
         match &engine {
             Engine::Bytecode(code) => {
-                let mut fexec = if let Some(ref tbl) = thaw_bc_table {
-                    tbl.resolve_slot(f.entry_func).and_then(|(uc, uid, fidx)| {
-                        if uid == 0 && !tbl.is_linked() {
-                            ExecState::new_fiber_entry(code, fidx, f.arg0).ok()
-                        } else {
-                            ExecState::new_unit_fiber_entry(uc, uid, fidx, f.arg0).ok()
-                        }
-                    })
+                let mut fe = if let Some(ref tbl) = thaw_bc_table {
+                    tbl.resolve_slot(f.entry_func)
+                        .and_then(|(uc, uid, fidx)| {
+                            if uid == 0 && !tbl.is_linked() {
+                                ExecState::new_fiber_entry(code, fidx, f.arg0).ok()
+                            } else {
+                                ExecState::new_unit_fiber_entry(uc, uid, fidx, f.arg0).ok()
+                            }
+                        })
+                        .ok_or(RuntimeSnapshotError::Malformed(
+                            "invalid thawed fiber entry",
+                        ))?
                 } else {
-                    ExecState::new_fiber_entry(code, f.entry_func, f.arg0).ok()
+                    ExecState::new_fiber_entry(code, f.entry_func, f.arg0).map_err(|_| {
+                        RuntimeSnapshotError::Malformed("invalid thawed fiber entry")
+                    })?
                 };
+                fe.set_durable_shadow_base(shadow_base);
                 let mut started = false;
-                if let Some(ref mut fe) = fexec {
-                    fe.set_durable_shadow_base(shadow_base);
-                    if has_unwound_frames && f.consumed {
-                        // Pre-rewind the fiber's shadow stack so it re-parks at its re-issued
-                        // `suspend` point (`temen-durable` `SuspendKind::Yield` protocol).
-                        fe.set_entry_arg1(0);
-                        let bmem_opt = world.image().bytecode_mem.clone();
-                        if let Some(bmem) = bmem_opt {
-                            let mut fuel = world.make_fuel_cell();
-                            let mut tls = 0i64;
-                            let step_cfg = StepConfig {
-                                quantum: u32::MAX,
-                                max_call_depth: temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
-                            };
-                            loop {
-                                let step = bmem.with_mem_view(|m| {
-                                    bc_step_with_table(
-                                        code,
-                                        thaw_bc_table.as_deref(),
-                                        fe,
-                                        m,
-                                        &mut fuel,
-                                        world.domain.poll_word(),
-                                        &mut tls,
-                                        step_cfg,
-                                    )
-                                });
-                                match step {
-                                    Step::FiberSuspend { .. } => {
-                                        started = true;
+                if preserved_consumed {
+                    // Pre-rewind the fiber's shadow stack so it re-parks at its re-issued
+                    // `suspend` point (`temen-durable` `SuspendKind::Yield` protocol).
+                    // Bounded against tampered shadow stacks spinning forever when fuel is unlimited.
+                    fe.set_entry_arg1(0);
+                    let bmem_opt = world.image().bytecode_mem.clone();
+                    if let Some(bmem) = bmem_opt {
+                        let mut fuel = world.make_fuel_cell();
+                        let mut tls = 0i64;
+                        let step_cfg = StepConfig {
+                            quantum: 100_000,
+                            max_call_depth: temen_bytecode::vm::DEFAULT_MAX_CALL_DEPTH,
+                        };
+                        let mut yields = 0u32;
+                        loop {
+                            let step = bmem.with_mem_view(|m| {
+                                bc_step_with_table(
+                                    code,
+                                    thaw_bc_table.as_deref(),
+                                    &mut fe,
+                                    m,
+                                    &mut fuel,
+                                    world.domain.poll_word(),
+                                    &mut tls,
+                                    step_cfg,
+                                )
+                            });
+                            match step {
+                                Step::FiberSuspend { .. } => {
+                                    started = true;
+                                    break;
+                                }
+                                Step::Yield(YieldReason::FuelRefill) => {
+                                    if !world.draw_fuel(&mut fuel) {
                                         break;
                                     }
-                                    Step::Yield(YieldReason::FuelRefill) => {
-                                        if !world.draw_fuel(&mut fuel) {
-                                            break;
-                                        }
-                                    }
-                                    Step::Yield(_) => continue,
-                                    _ => break,
                                 }
+                                Step::Yield(_) => {
+                                    yields += 1;
+                                    if yields >= 16 {
+                                        break;
+                                    }
+                                }
+                                _ => break,
                             }
-                            world.refund_fuel(&mut fuel);
                         }
+                        world.refund_fuel(&mut fuel);
+                    }
+                    if !started {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "thawed consumed fiber failed to rewind to suspend",
+                        ));
                     }
                 }
-                let mem_charge = if art.budgets.is_empty() {
-                    FiberMemCharge::charge(&world.budgets, world.domain.budget)
-                } else {
-                    Some(FiberMemCharge::from_existing(
-                        Arc::clone(&world.budgets),
-                        world.domain.budget,
-                    ))
-                };
                 world
                     .fibers
                     .lock()
@@ -10475,13 +10729,15 @@ pub(crate) fn run_thawed_entry(
                             func_idx: f.entry_func,
                             arg0: f.arg0,
                             durable_slot: Some(f.durable_slot),
-                            exec: fexec,
+                            exec: Some(fe),
                             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
                             kfiber: None,
                             started,
                             parked: None,
                             mem_charge,
-                            consumed: false,
+                            // `#3114`: preserve `consumed` so a second freeze before `cont.resume`
+                            // re-captures the fiber's suspended continuation rather than dropping it.
+                            consumed: preserved_consumed,
                             pending_resume_arg: None,
                         },
                     );
@@ -10493,26 +10749,24 @@ pub(crate) fn run_thawed_entry(
                     f.entry_func,
                     f.arg0,
                     shadow_base,
-                );
+                )
+                .ok_or(RuntimeSnapshotError::Malformed(
+                    "invalid thawed Cranelift fiber entry",
+                ))?;
                 let mut started = false;
-                if has_unwound_frames && f.consumed {
-                    if let Some(ref mut k) = kf {
-                        started = crate::cranelift::pre_rewind_thawed_cranelift_fiber(
-                            &world,
-                            fctx,
-                            f.durable_slot,
-                            k,
-                        );
+                if preserved_consumed {
+                    started = crate::cranelift::pre_rewind_thawed_cranelift_fiber(
+                        &world,
+                        fctx,
+                        f.durable_slot,
+                        &mut kf,
+                    );
+                    if !started {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "thawed consumed Cranelift fiber failed to rewind to suspend",
+                        ));
                     }
                 }
-                let mem_charge = if art.budgets.is_empty() {
-                    FiberMemCharge::charge(&world.budgets, world.domain.budget)
-                } else {
-                    Some(FiberMemCharge::from_existing(
-                        Arc::clone(&world.budgets),
-                        world.domain.budget,
-                    ))
-                };
                 world
                     .fibers
                     .lock()
@@ -10525,11 +10779,11 @@ pub(crate) fn run_thawed_entry(
                             arg0: f.arg0,
                             durable_slot: Some(f.durable_slot),
                             exec: None,
-                            kfiber: kf,
+                            kfiber: Some(kf),
                             started,
                             parked: None,
                             mem_charge,
-                            consumed: false,
+                            consumed: preserved_consumed,
                             pending_resume_arg: None,
                         },
                     );
@@ -10695,8 +10949,23 @@ pub(crate) fn run_thawed_entry(
         let shadow_base = world.durable_shadow_base(Some(t.durable_slot));
         match &engine {
             Engine::Bytecode(code) => {
-                let mut texec = ExecState::new_entry(code, t.entry_func, &[t.arg, t.arg1])
-                    .map_err(|_| RuntimeSnapshotError::Malformed("invalid thawed thread entry"))?;
+                let mut texec = if let Some(ref tbl) = thaw_bc_table {
+                    tbl.resolve_slot(t.entry_func)
+                        .and_then(|(uc, uid, fidx)| {
+                            if uid == 0 && !tbl.is_linked() {
+                                ExecState::new_entry(code, fidx, &[t.arg, t.arg1]).ok()
+                            } else {
+                                ExecState::new_unit_entry(uc, uid, fidx, &[t.arg, t.arg1]).ok()
+                            }
+                        })
+                        .ok_or(RuntimeSnapshotError::Malformed(
+                            "invalid thawed thread entry",
+                        ))?
+                } else {
+                    ExecState::new_entry(code, t.entry_func, &[t.arg, t.arg1]).map_err(|_| {
+                        RuntimeSnapshotError::Malformed("invalid thawed thread entry")
+                    })?
+                };
                 texec.set_durable_shadow_base(shadow_base);
                 let task = CarrierTask::new_thread(tctx, tslot, Some(t.durable_slot), texec, t.tls);
                 match mode {
@@ -10727,6 +10996,11 @@ pub(crate) fn run_thawed_entry(
                 let w = Arc::clone(&world);
                 let carrier_guard = world.enter_spawned_carrier();
                 let cid = CarrierId(world.next_carrier.fetch_add(1, Ordering::Relaxed));
+                let thread_unit_id = if world.kernel_fn_table().is_some() {
+                    temen_jit::kernel_engine::PIC_SLOT_UNIT_ID
+                } else {
+                    0
+                };
                 let func_idx = t.entry_func;
                 let arg0 = t.arg;
                 let arg1 = t.arg1;
@@ -10738,7 +11012,7 @@ pub(crate) fn run_thawed_entry(
                         cid,
                         tctx,
                         tslot,
-                        0,
+                        thread_unit_id,
                         func_idx,
                         arg0,
                         arg1,

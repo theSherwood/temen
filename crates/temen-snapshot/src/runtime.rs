@@ -25,6 +25,9 @@ const RUNTIME_HEADER_FLAGS: u32 = 0x0001;
 /// Maximum recursive detached-child / twin nesting depth (DoS guard).
 pub const MAX_DETACHED_DEPTH: usize = 64;
 
+/// Maximum fiber slot index accepted in an untrusted snapshot (DoS guard against OOM table resize).
+pub const MAX_FIBER_SLOTS: u32 = 65_536;
+
 const TAG_HEADER: u64 = 0;
 const TAG_PAGES: u64 = 1;
 const TAG_CONTEXTS: u64 = 2;
@@ -373,6 +376,10 @@ impl<'a> Reader<'a> {
         self.pos >= self.buf.len()
     }
 
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], RuntimeSnapshotError> {
         let end = self
             .pos
@@ -429,8 +436,25 @@ impl<'a> Reader<'a> {
         u32::try_from(self.uleb()?).map_err(|_| RuntimeSnapshotError::Malformed("u32 overflow"))
     }
 
+    fn usize_uleb(&mut self) -> Result<usize, RuntimeSnapshotError> {
+        usize::try_from(self.uleb()?)
+            .map_err(|_| RuntimeSnapshotError::Malformed("length overflow"))
+    }
+
+    /// Decode a section item count with 32-bit-clean overflow checking and remaining-byte DoS
+    /// bounding (`min_item_bytes` is the minimum encoded size of one item in bytes).
+    fn count(&mut self, min_item_bytes: usize) -> Result<usize, RuntimeSnapshotError> {
+        let n = self.usize_uleb()?;
+        if n.checked_mul(min_item_bytes)
+            .is_none_or(|need| need > self.remaining())
+        {
+            return Err(RuntimeSnapshotError::Truncated);
+        }
+        Ok(n)
+    }
+
     fn bytes(&mut self) -> Result<&'a [u8], RuntimeSnapshotError> {
-        let len = self.uleb()? as usize;
+        let len = self.usize_uleb()?;
         self.take(len)
     }
 
@@ -774,10 +798,14 @@ fn encode_at(art: &RuntimeArtifact, depth: usize) -> Vec<u8> {
 
 /// Strictly decode and validate an untrusted `FORMAT_VERSION = 56` [`RuntimeArtifact`].
 pub fn decode_runtime_artifact(bytes: &[u8]) -> Result<RuntimeArtifact, RuntimeSnapshotError> {
-    decode_at(bytes, 0)
+    let art = decode_at(bytes, 0)?;
+    validate_cut_refs(&art, &art.regions, &art.budgets)?;
+    Ok(art)
 }
 
 fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnapshotError> {
+    use std::collections::BTreeSet;
+
     if depth > MAX_DETACHED_DEPTH {
         return Err(RuntimeSnapshotError::DepthExceeded);
     }
@@ -839,6 +867,11 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                     return Err(RuntimeSnapshotError::Malformed("reserved_log2 > 56"));
                 }
                 mapped_bytes = sr.uleb()?;
+                if mapped_bytes > 0 && mapped_bytes > (1u64 << reserved_log2) {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "mapped_bytes exceeds 1 << reserved_log2",
+                    ));
+                }
                 let has_shadow = sr.u8()?;
                 shadow = match has_shadow {
                     0 => None,
@@ -865,12 +898,18 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 if !header_seen {
                     return Err(RuntimeSnapshotError::Malformed("pages before header"));
                 }
-                let count = sr.uleb()? as usize;
+                let count = sr.count(2)?;
+                let max_pages = mapped_bytes.div_ceil(PAGE as u64);
                 let mut prev_page: Option<u64> = None;
                 for _ in 0..count {
                     let page_idx = sr.uleb()?;
                     if prev_page.is_some_and(|p| page_idx <= p) {
                         return Err(RuntimeSnapshotError::Malformed("non-ascending page_idx"));
+                    }
+                    if page_idx >= max_pages || page_idx.checked_mul(PAGE as u64).is_none() {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "page_idx past mapped_bytes",
+                        ));
                     }
                     prev_page = Some(page_idx);
                     let tag_b = sr.u8()?;
@@ -879,14 +918,26 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                     let state = match kind {
                         PAGE_RW => {
                             if has_bytes {
-                                PageSnapState::ReadWrite(Some(sr.take(PAGE)?.to_vec()))
+                                let raw = sr.take(PAGE)?;
+                                if raw.iter().all(|&x| x == 0) {
+                                    return Err(RuntimeSnapshotError::Malformed(
+                                        "non-canonical all-zero inline page",
+                                    ));
+                                }
+                                PageSnapState::ReadWrite(Some(raw.to_vec()))
                             } else {
                                 PageSnapState::ReadWrite(None)
                             }
                         }
                         PAGE_RO => {
                             if has_bytes {
-                                PageSnapState::ReadOnly(Some(sr.take(PAGE)?.to_vec()))
+                                let raw = sr.take(PAGE)?;
+                                if raw.iter().all(|&x| x == 0) {
+                                    return Err(RuntimeSnapshotError::Malformed(
+                                        "non-canonical all-zero inline page",
+                                    ));
+                                }
+                                PageSnapState::ReadOnly(Some(raw.to_vec()))
                             } else {
                                 PageSnapState::ReadOnly(None)
                             }
@@ -924,49 +975,110 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 sr.expect_end()?;
             }
             TAG_CONTEXTS => {
-                let nthreads = sr.uleb()? as usize;
+                let mut seen_dslots: BTreeSet<u32> = BTreeSet::new();
+                let mut seen_thread_ids: BTreeSet<u32> = BTreeSet::new();
+                let mut seen_fiber_slots: BTreeSet<u32> = BTreeSet::new();
+                let mut seen_tickets: BTreeSet<u64> = BTreeSet::new();
+
+                let nthreads = sr.count(28)?;
                 for _ in 0..nthreads {
+                    let ctx_id = sr.u32_uleb()?;
+                    let entry_func = sr.u32_uleb()?;
+                    let arg = sr.i64_le()?;
+                    let arg1 = sr.i64_le()?;
+                    let durable_slot = sr.u32_uleb()?;
+                    let sp = sr.u64_le()?;
+                    let tls = sr.i64_le()?;
+                    let completed = sr.completed_exit()?;
+                    if !seen_thread_ids.insert(ctx_id) {
+                        return Err(RuntimeSnapshotError::Malformed("duplicate thread ctx_id"));
+                    }
+                    if completed.is_none() {
+                        if durable_slot == 0 || !seen_dslots.insert(durable_slot) {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "invalid or duplicate thread durable_slot",
+                            ));
+                        }
+                    } else if durable_slot != 0 {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "completed thread carries non-zero durable_slot",
+                        ));
+                    }
                     threads.push(ThreadSnap {
-                        ctx_id: sr.u32_uleb()?,
-                        entry_func: sr.u32_uleb()?,
-                        arg: sr.i64_le()?,
-                        arg1: sr.i64_le()?,
-                        durable_slot: sr.u32_uleb()?,
-                        sp: sr.u64_le()?,
-                        tls: sr.i64_le()?,
-                        completed: sr.completed_exit()?,
+                        ctx_id,
+                        entry_func,
+                        arg,
+                        arg1,
+                        durable_slot,
+                        sp,
+                        tls,
+                        completed,
                     });
                 }
-                let nfibers = sr.uleb()? as usize;
+                let nfibers = sr.count(21)?;
                 for _ in 0..nfibers {
+                    let slot = sr.u32_uleb()?;
+                    let gen = sr.u32_uleb()?;
+                    let entry_func = sr.u32_uleb()?;
+                    let arg0 = sr.i64_le()?;
+                    let durable_slot = sr.u32_uleb()?;
+                    let sp = sr.u64_le()?;
+                    let tls = sr.i64_le()?;
+                    let c = sr.u8()?;
+                    if c > 1 {
+                        return Err(RuntimeSnapshotError::Malformed("bad fiber consumed bit"));
+                    }
+                    if slot >= MAX_FIBER_SLOTS {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "fiber slot exceeds MAX_FIBER_SLOTS",
+                        ));
+                    }
+                    if !seen_fiber_slots.insert(slot) {
+                        return Err(RuntimeSnapshotError::Malformed("duplicate fiber slot"));
+                    }
+                    if durable_slot == 0 || !seen_dslots.insert(durable_slot) {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "invalid or duplicate fiber durable_slot",
+                        ));
+                    }
                     fibers.push(FiberSnap {
-                        slot: sr.u32_uleb()?,
-                        gen: sr.u32_uleb()?,
-                        entry_func: sr.u32_uleb()?,
-                        arg0: sr.i64_le()?,
-                        durable_slot: sr.u32_uleb()?,
-                        sp: sr.u64_le()?,
-                        tls: sr.i64_le()?,
-                        consumed: {
-                            let c = sr.u8()?;
-                            if c > 1 {
-                                return Err(RuntimeSnapshotError::Malformed(
-                                    "bad fiber consumed bit",
-                                ));
-                            }
-                            c != 0
-                        },
+                        slot,
+                        gen,
+                        entry_func,
+                        arg0,
+                        durable_slot,
+                        sp,
+                        tls,
+                        consumed: c != 0,
                     });
                 }
-                let nhandlers = sr.uleb()? as usize;
+                let nhandlers = sr.count(19)?;
                 for _ in 0..nhandlers {
+                    let ticket = sr.uleb()?;
+                    let func_idx = sr.u32_uleb()?;
+                    let durable_slot = sr.u32_uleb()?;
+                    let sp = sr.u64_le()?;
+                    let tls = sr.i64_le()?;
+                    if !seen_tickets.insert(ticket) {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "duplicate serve_handler ticket",
+                        ));
+                    }
+                    if durable_slot == 0 || !seen_dslots.insert(durable_slot) {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "invalid or duplicate serve_handler durable_slot",
+                        ));
+                    }
                     serve_handlers.push(ServeHandlerSnap {
-                        ticket: sr.uleb()?,
-                        func_idx: sr.u32_uleb()?,
-                        durable_slot: sr.u32_uleb()?,
-                        sp: sr.u64_le()?,
-                        tls: sr.i64_le()?,
+                        ticket,
+                        func_idx,
+                        durable_slot,
+                        sp,
+                        tls,
                     });
+                }
+                if nthreads == 0 && nfibers == 0 && nhandlers == 0 {
+                    return Err(RuntimeSnapshotError::Malformed("empty contexts section"));
                 }
                 sr.expect_end()?;
             }
@@ -974,14 +1086,33 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 if depth != 0 {
                     return Err(RuntimeSnapshotError::Malformed("budgets at depth > 0"));
                 }
-                let n = sr.uleb()? as usize;
-                for _ in 0..n {
+                let n = sr.count(10)?;
+                if n == 0 {
+                    return Err(RuntimeSnapshotError::Malformed("empty budgets section"));
+                }
+                for idx in 0..n {
                     let id = sr.u32_uleb()?;
                     let parent = match sr.u8()? {
                         0 => None,
                         1 => Some(sr.u32_uleb()?),
                         _ => return Err(RuntimeSnapshotError::Malformed("bad budget parent flag")),
                     };
+                    if id as usize != idx {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "non-contiguous budget node id",
+                        ));
+                    }
+                    if idx == 0 {
+                        if parent.is_some() {
+                            return Err(RuntimeSnapshotError::Malformed(
+                                "root budget node must have no parent",
+                            ));
+                        }
+                    } else if parent.is_none_or(|p| p >= id) {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "budget node parent out of order",
+                        ));
+                    }
                     budgets.push(BudgetNodeSnap {
                         id,
                         parent,
@@ -1002,7 +1133,10 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 if depth != 0 {
                     return Err(RuntimeSnapshotError::Malformed("regions at depth > 0"));
                 }
-                let n = sr.uleb()? as usize;
+                let n = sr.count(2)?;
+                if n == 0 {
+                    return Err(RuntimeSnapshotError::Malformed("empty regions section"));
+                }
                 for _ in 0..n {
                     let id = sr.uleb()?;
                     let bytes = sr.bytes()?.to_vec();
@@ -1011,11 +1145,19 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 sr.expect_end()?;
             }
             TAG_PIPES => {
-                let n = sr.uleb()? as usize;
+                let n = sr.count(4)?;
+                if n == 0 {
+                    return Err(RuntimeSnapshotError::Malformed("empty pipes section"));
+                }
                 for _ in 0..n {
                     let id = sr.uleb()?;
                     let cap = sr.u32_uleb()?;
                     let buffered = sr.bytes()?.to_vec();
+                    if buffered.len() > cap as usize {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "pipe buffered bytes exceed capacity",
+                        ));
+                    }
                     let flags = sr.u8()?;
                     if flags > 3 {
                         return Err(RuntimeSnapshotError::Malformed("bad pipe flags"));
@@ -1031,7 +1173,10 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 sr.expect_end()?;
             }
             TAG_DETACHED => {
-                let n = sr.uleb()? as usize;
+                let n = sr.count(12)?;
+                if n == 0 {
+                    return Err(RuntimeSnapshotError::Malformed("empty detached section"));
+                }
                 for _ in 0..n {
                     let child_handle = i32::try_from(sr.i64_le()?)
                         .map_err(|_| RuntimeSnapshotError::Malformed("child_handle overflow"))?;
@@ -1050,6 +1195,11 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                             ))
                         }
                     };
+                    if completed.is_some() == artifact.is_some() {
+                        return Err(RuntimeSnapshotError::Malformed(
+                            "detached child must be either completed or carry an artifact",
+                        ));
+                    }
                     detached_children.push(DetachedChildSnap {
                         child_handle,
                         budget_id,
@@ -1061,7 +1211,10 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 sr.expect_end()?;
             }
             TAG_TWINS => {
-                let n = sr.uleb()? as usize;
+                let n = sr.count(10)?;
+                if n == 0 {
+                    return Err(RuntimeSnapshotError::Malformed("empty twins section"));
+                }
                 for _ in 0..n {
                     let pid = i32::try_from(sr.i64_le()?)
                         .map_err(|_| RuntimeSnapshotError::Malformed("twin pid overflow"))?;
@@ -1077,12 +1230,19 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 sr.expect_end()?;
             }
             TAG_HANDLES => {
-                let n = sr.uleb()? as usize;
+                let n = sr.count(3)?;
+                if n == 0 {
+                    return Err(RuntimeSnapshotError::Malformed("empty handles section"));
+                }
+                let mut seen_handles: BTreeSet<i32> = BTreeSet::new();
                 for _ in 0..n {
                     let raw_handle = sr.u32_uleb()?;
                     let handle = i32::try_from(raw_handle).map_err(|_| {
                         RuntimeSnapshotError::Malformed("durable handle exceeds i32::MAX")
                     })?;
+                    if !seen_handles.insert(handle) {
+                        return Err(RuntimeSnapshotError::Malformed("duplicate durable handle"));
+                    }
                     let has_name = sr.u8()?;
                     let name = match has_name {
                         0 => None,
@@ -1154,7 +1314,10 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         "jit_table_log2 exceeds MAX_TABLE_LOG2",
                     ));
                 }
-                let ntables = sr.uleb()? as usize;
+                let ntables = sr.count(6)?;
+                if jit_table_log2 == 0 && ntables == 0 {
+                    return Err(RuntimeSnapshotError::Malformed("empty jit section"));
+                }
                 for _ in 0..ntables {
                     let mem_log2 = match sr.u8()? {
                         0 => None,
@@ -1173,14 +1336,14 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                     if durable_mode > 2 {
                         return Err(RuntimeSnapshotError::Malformed("bad jit durable_mode"));
                     }
-                    let nunits = sr.uleb()? as usize;
+                    let nunits = sr.count(2)?;
                     let mut units = Vec::with_capacity(nunits.min(1024));
                     for _ in 0..nunits {
                         let unit_ir = sr.bytes()?.to_vec();
                         let ref_slots = match sr.u8()? {
                             0 => None,
                             1 => {
-                                let nslots = sr.uleb()? as usize;
+                                let nslots = sr.count(1)?;
                                 let mut slots = Vec::with_capacity(nslots.min(1024));
                                 for _ in 0..nslots {
                                     slots.push(sr.u32_uleb()?);
@@ -1195,7 +1358,7 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                         };
                         units.push(JitUnitSnap { unit_ir, ref_slots });
                     }
-                    let ninstalled = sr.uleb()? as usize;
+                    let ninstalled = sr.count(2)?;
                     let mut installed = Vec::with_capacity(ninstalled.min(1024));
                     let mut prev_slot: Option<u32> = None;
                     for _ in 0..ninstalled {
@@ -1226,7 +1389,10 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
                 sr.expect_end()?;
             }
             TAG_HOST_CAPS => {
-                let n = sr.uleb()? as usize;
+                let n = sr.count(2)?;
+                if n == 0 {
+                    return Err(RuntimeSnapshotError::Malformed("empty host_caps section"));
+                }
                 for _ in 0..n {
                     let name_bytes = sr.bytes()?;
                     let name = core::str::from_utf8(name_bytes)
@@ -1245,9 +1411,16 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         return Err(RuntimeSnapshotError::Malformed("missing header section"));
     }
 
-    // Fail closed if any `Jit` / `JitCode` handle references a table or unit that does not exist.
+    // Fail closed if any domain-local handle references a missing pipe or JIT table/unit.
     for h in &handles {
         match h.kind {
+            DurableHandleKind::PipeEnd { pipe_idx, .. } => {
+                if (pipe_idx as usize) >= pipes.len() {
+                    return Err(RuntimeSnapshotError::Malformed(
+                        "pipe handle pipe_idx out of range",
+                    ));
+                }
+            }
             DurableHandleKind::Jit { table_idx } => {
                 if (table_idx as usize) >= jit_tables.len() {
                     return Err(RuntimeSnapshotError::Malformed(
@@ -1296,6 +1469,83 @@ fn decode_at(bytes: &[u8], depth: usize) -> Result<RuntimeArtifact, RuntimeSnaps
         jit_tables,
         host_caps,
     })
+}
+
+/// Cut-wide cross-reference validation run once at depth 0 after decoding (`#3034`, `#3145`):
+/// verifies every `Backed` page, `SharedRegion`/`RegionPost`/`Budget` handle, and live
+/// `DetachedChildSnap` budget reference points within the root cut's tables.
+fn validate_cut_refs(
+    art: &RuntimeArtifact,
+    root_regions: &[RegionSnap],
+    root_budgets: &[BudgetNodeSnap],
+) -> Result<(), RuntimeSnapshotError> {
+    for p in &art.pages {
+        if let PageSnapState::Backed {
+            region_idx, offset, ..
+        } = p.state
+        {
+            let Some(reg) = root_regions.get(region_idx as usize) else {
+                return Err(RuntimeSnapshotError::Malformed("backed region_idx OOB"));
+            };
+            let end = offset
+                .checked_add(PAGE as u64)
+                .ok_or(RuntimeSnapshotError::Malformed("backed offset overflow"))?;
+            if end > reg.bytes.len() as u64 {
+                return Err(RuntimeSnapshotError::Malformed(
+                    "backed span exceeds region bytes",
+                ));
+            }
+        }
+    }
+    for h in &art.handles {
+        match h.kind {
+            DurableHandleKind::SharedRegion { region_idx } => {
+                if (region_idx as usize) >= root_regions.len() {
+                    return Err(RuntimeSnapshotError::Malformed("handle region_idx OOB"));
+                }
+            }
+            DurableHandleKind::RegionPost {
+                region_idx, off, ..
+            } => {
+                let Some(reg) = root_regions.get(region_idx as usize) else {
+                    return Err(RuntimeSnapshotError::Malformed("post region_idx OOB"));
+                };
+                let end = u64::from(off)
+                    .checked_add(8)
+                    .ok_or(RuntimeSnapshotError::Malformed("post offset overflow"))?;
+                if end > reg.bytes.len() as u64 {
+                    return Err(RuntimeSnapshotError::Malformed("post out of region bounds"));
+                }
+            }
+            DurableHandleKind::Budget { budget_id } => {
+                if root_budgets.is_empty() {
+                    if budget_id != 0 {
+                        return Err(RuntimeSnapshotError::Malformed("handle budget_id OOB"));
+                    }
+                } else if (budget_id as usize) >= root_budgets.len() {
+                    return Err(RuntimeSnapshotError::Malformed("handle budget_id OOB"));
+                }
+            }
+            _ => {}
+        }
+    }
+    for ch in &art.detached_children {
+        if ch.completed.is_none()
+            && !root_budgets.is_empty()
+            && (ch.budget_id as usize) >= root_budgets.len()
+        {
+            return Err(RuntimeSnapshotError::Malformed(
+                "detached child budget_id OOB",
+            ));
+        }
+        if let Some(ref child_art) = ch.artifact {
+            validate_cut_refs(child_art, root_regions, root_budgets)?;
+        }
+    }
+    for tw in &art.twins {
+        validate_cut_refs(&tw.artifact, root_regions, root_budgets)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1379,7 +1629,7 @@ mod tests {
             }],
             regions: vec![RegionSnap {
                 id: 1,
-                bytes: vec![0xEE; 4096],
+                bytes: vec![0xEE; 2 * PAGE],
             }],
             pipes: vec![PipeSnap {
                 id: 1,

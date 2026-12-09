@@ -276,7 +276,10 @@ fn freeze_and_thaw(freeze_on: Backend, thaw_on: Backend) {
             ..Limits::default()
         },
         ..RunConfig::default()
-    };
+    }
+    .with_jit_config(
+        JitGrantConfig::new(JIT_TABLE_LOG2).with_durable_mode(JitDurableMode::AssumeConfined),
+    );
     thaw_pb.configure_run(&mut thaw_cfg);
 
     let tout = thaw(compile_for(thaw_on, &inst), digest, 0, &snap, thaw_cfg)

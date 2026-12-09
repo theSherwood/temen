@@ -603,6 +603,11 @@ impl Domain {
         gen: u32,
         durable_slot: Option<u32>,
     ) -> Option<(ContextId, i64)> {
+        /// Maximum fiber slot index accepted on thaw (DoS guard against OOM table resize).
+        const MAX_FIBER_SLOTS: u32 = 65_536;
+        if slot >= MAX_FIBER_SLOTS {
+            return None;
+        }
         let mut t = lock_unpoisoned(&self.table);
         let idx = slot as usize;
         if idx >= t.fibers.len() {
