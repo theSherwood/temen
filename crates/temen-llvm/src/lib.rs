@@ -13407,12 +13407,17 @@ fn lower_vm_builtin(
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
-        // #1936 / #3263 / #3272 — `SharedRegion` post, read-only attenuation, write-seal, and `POST` signal:
+        // #1936 / #3263 / #3272 — `SharedRegion` post, read-only attenuation, write-seal, and `POST` ops:
         // `long __vm_post(int region, long off, long badge)` (op 5),
         // `long __vm_region_readonly(int region)` (op 6),
         // `long __vm_region_seal_write(int region)` (op 7),
-        // `long __vm_signal(int post)` (`POST` iface 5, op 0).
-        "__vm_post" | "__vm_signal" | "__vm_region_readonly" | "__vm_region_seal_write" => {
+        // `long __vm_signal(int post)` (`POST` iface 5, op 0),
+        // `long __vm_post_close(int post)` (`POST` iface 5, op 1).
+        "__vm_post"
+        | "__vm_signal"
+        | "__vm_post_close"
+        | "__vm_region_readonly"
+        | "__vm_region_seal_write" => {
             use ValType::I64;
             let handle = ctx.operand_i32(vm_arg(c, 0)?)?;
             let (type_id, op, args) = match name {
@@ -13426,6 +13431,7 @@ fn lower_vm_builtin(
                 ),
                 "__vm_region_readonly" => (SHARED_REGION_TYPE_ID, 6, vec![]),
                 "__vm_region_seal_write" => (SHARED_REGION_TYPE_ID, 7, vec![]),
+                "__vm_post_close" => (temen_ir::cap_id::POST, 1, vec![]),
                 _ => (temen_ir::cap_id::POST, 0, vec![]),
             };
             let sig = ctx.intern_sig(temen_ir::FuncType {
@@ -13438,6 +13444,84 @@ fn lower_vm_builtin(
                 sig,
                 handle,
                 args: args.into(),
+            })));
+            ctx.bind_dest(&c.dest, r);
+            Ok(true)
+        }
+        // #3263 — non-interposable attestation queries (`CAP_ATTEST_TYPE_ID`) and trust-delegation
+        // capability (`cap_id::ATTESTER = 12`):
+        //   `int __vm_attest_self_exposure(void)` -> `attest_op::SELF_EXPOSURE` (0)
+        //   `int __vm_attest_is_trusted(int h, const char *path, long len)` -> `attest_op::IS_TRUSTED` (1)
+        //   `int __vm_attester_attest(int attester, int h, const char *path, long len)` -> op 0
+        //   `int __vm_attester_narrow(int attester, const char *patterns, long len)` -> op 1
+        "__vm_attest_self_exposure" => {
+            let handle = ctx.push(Inst::ConstI32(0));
+            let sig = ctx.intern_sig(temen_ir::FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            });
+            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
+                type_id: temen_ir::CAP_ATTEST_TYPE_ID,
+                op: temen_ir::attest_op::SELF_EXPOSURE,
+                sig,
+                handle,
+                args: vec![].into(),
+            })));
+            ctx.bind_dest(&c.dest, r);
+            Ok(true)
+        }
+        "__vm_attest_is_trusted" => {
+            let dummy = ctx.push(Inst::ConstI32(0));
+            let target = ctx.operand_i32(vm_arg(c, 0)?)?;
+            let path_ptr = ctx.operand_i64(vm_arg(c, 1)?)?;
+            let path_len = ctx.operand_i64(vm_arg(c, 2)?)?;
+            let sig = ctx.intern_sig(temen_ir::FuncType {
+                params: vec![ValType::I32, ValType::I64, ValType::I64],
+                results: vec![ValType::I32],
+            });
+            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
+                type_id: temen_ir::CAP_ATTEST_TYPE_ID,
+                op: temen_ir::attest_op::IS_TRUSTED,
+                sig,
+                handle: dummy,
+                args: vec![target, path_ptr, path_len].into(),
+            })));
+            ctx.bind_dest(&c.dest, r);
+            Ok(true)
+        }
+        "__vm_attester_attest" => {
+            let attester = ctx.operand_i32(vm_arg(c, 0)?)?;
+            let target = ctx.operand_i32(vm_arg(c, 1)?)?;
+            let path_ptr = ctx.operand_i64(vm_arg(c, 2)?)?;
+            let path_len = ctx.operand_i64(vm_arg(c, 3)?)?;
+            let sig = ctx.intern_sig(temen_ir::FuncType {
+                params: vec![ValType::I32, ValType::I64, ValType::I64],
+                results: vec![ValType::I32],
+            });
+            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
+                type_id: temen_ir::cap_id::ATTESTER,
+                op: 0,
+                sig,
+                handle: attester,
+                args: vec![target, path_ptr, path_len].into(),
+            })));
+            ctx.bind_dest(&c.dest, r);
+            Ok(true)
+        }
+        "__vm_attester_narrow" => {
+            let attester = ctx.operand_i32(vm_arg(c, 0)?)?;
+            let pats_ptr = ctx.operand_i64(vm_arg(c, 1)?)?;
+            let pats_len = ctx.operand_i64(vm_arg(c, 2)?)?;
+            let sig = ctx.intern_sig(temen_ir::FuncType {
+                params: vec![ValType::I64, ValType::I64],
+                results: vec![ValType::I32],
+            });
+            let r = ctx.push(Inst::CapCall(Box::new(temen_ir::CapCall {
+                type_id: temen_ir::cap_id::ATTESTER,
+                op: 1,
+                sig,
+                handle: attester,
+                args: vec![pats_ptr, pats_len].into(),
             })));
             ctx.bind_dest(&c.dest, r);
             Ok(true)

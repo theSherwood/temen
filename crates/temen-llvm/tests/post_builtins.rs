@@ -37,3 +37,45 @@ fn signal_lowers_to_post_op_0_on_its_argument() {
               define i64 @ring(i32 %p) {\n  %r = call i64 @__vm_signal(i32 %p)\n  ret i64 %r\n}\n";
     assert_eq!(lowered(ll), vec![(cap_id::POST, 0, 0)]);
 }
+
+#[test]
+fn post_close_lowers_to_post_op_1_on_its_argument() {
+    let ll = "declare i64 @__vm_post_close(i32)\n\n\
+              define i64 @drop_post(i32 %p) {\n  %r = call i64 @__vm_post_close(i32 %p)\n  ret i64 %r\n}\n";
+    assert_eq!(lowered(ll), vec![(cap_id::POST, 1, 0)]);
+}
+
+#[test]
+fn attest_and_attester_builtins_lower_to_expected_ops() {
+    let ll = "declare i32 @__vm_attest_self_exposure()\n\
+              declare i32 @__vm_attest_is_trusted(i32, i64, i64)\n\
+              declare i32 @__vm_attester_attest(i32, i32, i64, i64)\n\
+              declare i32 @__vm_attester_narrow(i32, i64, i64)\n\n\
+              define i32 @check(i32 %a, i32 %h, i64 %p, i64 %n) {\n\
+                %e = call i32 @__vm_attest_self_exposure()\n\
+                %t = call i32 @__vm_attest_is_trusted(i32 %h, i64 %p, i64 %n)\n\
+                %nh = call i32 @__vm_attester_attest(i32 %a, i32 %h, i64 %p, i64 %n)\n\
+                %na = call i32 @__vm_attester_narrow(i32 %a, i64 %p, i64 %n)\n\
+                %s1 = add i32 %e, %t\n\
+                %s2 = add i32 %nh, %na\n\
+                %s3 = add i32 %s1, %s2\n\
+                ret i32 %s3\n\
+              }\n";
+    assert_eq!(
+        lowered(ll),
+        vec![
+            (
+                temen_ir::CAP_ATTEST_TYPE_ID,
+                temen_ir::attest_op::SELF_EXPOSURE,
+                0
+            ),
+            (
+                temen_ir::CAP_ATTEST_TYPE_ID,
+                temen_ir::attest_op::IS_TRUSTED,
+                3
+            ),
+            (cap_id::ATTESTER, 0, 3),
+            (cap_id::ATTESTER, 1, 2),
+        ]
+    );
+}

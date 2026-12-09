@@ -1148,6 +1148,7 @@ impl DomainWorld {
                 *req.reply_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
             }
         }
+        world.caps.bind_control(world.domain.id, world.ctl.clone());
         if let Some(cb) = on_created {
             cb(world.domain.id, world.ctl.clone());
         }
@@ -10569,6 +10570,7 @@ pub(crate) fn run_thawed_entry(
     if let Some(jit_state) = restored_jit {
         *world.jit.lock().unwrap_or_else(|e| e.into_inner()) = jit_state;
     }
+    world.caps.bind_control(world.domain.id, world.ctl.clone());
     if let Some(cb) = cfg.on_domain_created {
         cb(world.domain.id, world.ctl.clone());
     }

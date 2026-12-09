@@ -173,6 +173,22 @@ impl CapHandler for CapRouter {
         Ok(())
     }
 
+    fn bind_control(&self, domain: DomainId, ctl: temen_kernel::DomainControl) {
+        let mut seen = Vec::new();
+        for h in self
+            .by_type_handle
+            .values()
+            .chain(self.by_type.values())
+            .chain(self.fallback.iter())
+        {
+            let key = Arc::as_ptr(h) as *const () as usize;
+            if !seen.contains(&key) {
+                seen.push(key);
+                h.bind_control(domain, ctl.clone());
+            }
+        }
+    }
+
     fn handler_parks(&self, handle: i32, type_id: u32) -> crate::OpParks {
         self.resolve(type_id, handle)
             .map_or(crate::OpParks::Never, |h| h.handler_parks(handle, type_id))
