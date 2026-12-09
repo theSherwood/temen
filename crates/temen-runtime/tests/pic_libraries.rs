@@ -2040,6 +2040,7 @@ memory 18
 data 32768 "jit"
 data 32784 "lib_imp"
 data 32800 "lib_pure"
+data 32816 "gate"
 data 36864 "{sym_hex}"
 func () -> (i64) {{
 block 0 () {{
@@ -2053,6 +2054,9 @@ block 0 () {{
   vpp = i64.const 32800
   vlp = i64.const 8
   vlib_pure = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpp, vlp)
+  vpg = i64.const 32816
+  vlg = i64.const 4
+  vgate = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpg, vlg)
 
   ; Link `lib_imp` via Jit op 7 (`link_library(code_h, sym_ptr, sym_len)`) with zero recompilation.
   vsp = i64.const 36864
@@ -2069,14 +2073,29 @@ block 0 () {{
   v5 = i64.const 5
   vr3 = call.cap 9 1 (i64, i64) -> (i64) vjit (vlib_pure64, v5)
 
-  ; Verify Code.window() (cap_id::CODE = 8, op 0) reports lib_imp's memory_size_log2 (18).
-  vwin = call.cap 8 0 () -> (i64) vlib_imp ()
-
-  ; Expected: (2*10 + 48) + (3*10 + 49) + 10 + 18 = 68 + 79 + 10 + 18 = 175
   vs12 = i64.add vr1 vr2
   vs123 = i64.add vs12 vr3
-  vs = i64.add vs123 vwin
-  return vs
+
+  ; If `gate` pipe is granted (`vc1`), block reading the live-granted CompiledLibrary handle from
+  ; the parent (guaranteeing `vc1` is alive during `Instantiator.grant`), then query `Code.window()`
+  ; on that live-granted handle. Otherwise (`vc2`) query `Code.window()` on `lib_imp` directly.
+  vz = i32.const 0
+  vhas_gate = i32.ge_s vgate vz
+  br_if vhas_gate 1 (vgate, vs123) 2 (vlib_imp, vs123)
+}}
+block 1 (vgate1: i32, vsum1: i64) {{
+  vbuf = i64.const 40000
+  v4 = i64.const 4
+  vn = call.cap 0 0 (i64, i64) -> (i64) vgate1 (vbuf, v4)
+  vgranted = i32.load vbuf
+  vwin1 = call.cap 8 0 () -> (i64) vgranted ()
+  vout1 = i64.add vsum1 vwin1
+  return vout1
+}}
+block 2 (vlib2: i32, vsum2: i64) {{
+  vwin2 = call.cap 8 0 () -> (i64) vlib2 ()
+  vout2 = i64.add vsum2 vwin2
+  return vout2
 }}
 }}
 func (i64) -> (i64) {{
@@ -2098,6 +2117,7 @@ data 32800 "budget"
 data 32816 "jit"
 data 32832 "lib_imp"
 data 32848 "lib_pure"
+data 32864 "gate"
 func () -> (i64) {
 block 0 () {
   vh0 = i32.const 0
@@ -2120,7 +2140,13 @@ block 0 () {
   vll2 = i64.const 8
   vlib2 = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpl2, vll2)
 
-  ; 3 grant records at 36000 (16 B each): "jit", "lib_imp", "lib_pure"
+  ; Create a synchronization pipe (`self_op::PIPE = 14`) so `vc1` waits for `Instantiator.grant`.
+  vp_fds = i64.const 35000
+  vp_rc = call.cap 4294967295 14 (i64) -> (i32) vh0 (vp_fds)
+  vr_end = i32.load vp_fds offset=0
+  vw_end = i32.load vp_fds offset=4
+
+  ; 4 grant records at 36000 (16 B each): "jit", "lib_imp", "lib_pure", "gate"
   vg = i64.const 36000
   vz32 = i32.const 0
   vn0 = i32.const 32816
@@ -2141,30 +2167,45 @@ block 0 () {
   i32.store vg vl2 offset=36
   i32.store vg vlib2 offset=40
   i32.store vg vz32 offset=44
+  vn3 = i32.const 32864
+  vl3 = i32.const 4
+  i32.store vg vn3 offset=48
+  i32.store vg vl3 offset=52
+  i32.store vg vr_end offset=56
+  i32.store vg vz32 offset=60
 
-  ; SpawnRec at 36864: modh=vchild_mod, budget=vbud, grants=(36000, 3), region=-1
+  ; SpawnRec at 36864: modh=vchild_mod, budget=vbud, grants=(36000, 4), region=-1
   vr = i64.const 36864
   vm1 = i32.const -1
   vg32 = i32.const 36000
-  vgn = i32.const 3
+  vgn4 = i32.const 4
   i32.store vr vz32 offset=0
   i32.store vr vm1 offset=4
   i32.store vr vchild_mod offset=8
   i32.store vr vbud offset=12
   i32.store vr vg32 offset=16
   i32.store vr vz32 offset=20
-  i32.store vr vgn offset=24
+  i32.store vr vgn4 offset=24
   i32.store vr vz32 offset=28
   i32.store vr vm1 offset=48
 
   vc1 = call.cap 6 0 (i64) -> (i32) vinst (vr)
-  ; Also verify live `Instantiator.grant` (op 6) accepts a `CompiledLibrary` handle!
+  ; Verify live `Instantiator.grant` (op 6) accepts a `CompiledLibrary` handle while `vc1` waits.
   vlib1_64 = i64.extend_i32_s vlib1
   vg_live = call.cap 6 6 (i32, i64) -> (i32) vinst (vc1, vlib1_64)
   vok_grant = i32.ge_s vg_live vz32
-  br_if vok_grant 1 (vinst, vr, vc1) 2 ()
+  br_if vok_grant 1 (vinst, vr, vc1, vw_end, vg_live) 2 ()
 }
-block 1 (vinst1: i32, vr1: i64, vc1_1: i32) {
+block 1 (vinst1: i32, vr1: i64, vc1_1: i32, vw_end1: i32, vg_live1: i32) {
+  ; Send the live-granted handle to `vc1` over the gate pipe so `vc1` exercises it and exits.
+  vmsg = i64.const 35008
+  i32.store vmsg vg_live1 offset=0
+  v4 = i64.const 4
+  vw = call.cap 0 1 (i64, i64) -> (i64) vw_end1 (vmsg, v4)
+
+  ; Spawn `vc2` with the first 3 grants (no gate pipe).
+  vgn3 = i32.const 3
+  i32.store vr1 vgn3 offset=24
   vc2 = call.cap 6 0 (i64) -> (i32) vinst1 (vr1)
   vs1, vv1 = call.cap 6 1 (i32) -> (i64, i64) vinst1 (vc1_1)
   vs2, vv2 = call.cap 6 1 (i32) -> (i64, i64) vinst1 (vc2)
