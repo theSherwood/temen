@@ -265,8 +265,6 @@ pub(crate) enum Deadline {
     #[cfg(not(target_family = "wasm"))]
     Instant(Instant),
     ClockNs(u64),
-    #[cfg(target_family = "wasm")]
-    RelativeNs(u64),
 }
 
 /// RAII budget charge for a live guest fiber's stack (`temen_ir::FIBER_STACK`, `#2112`).
@@ -4321,6 +4319,15 @@ impl DomainWorld {
         for (key, ctx) in info {
             self.waits.cancel(key, ctx, WakeReason::Timeout);
         }
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn earliest_fiber_deadline(&self) -> Option<Deadline> {
+        let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
+        fibers
+            .values()
+            .filter_map(|rec| rec.parked.as_ref().and_then(|p| p.deadline))
+            .min()
     }
 
     pub(crate) fn fiber_park_slot(
@@ -8830,6 +8837,33 @@ fn drive_cooperative_ex(
             if runtime.doorbell_epoch() != epoch || parked.iter().any(|p| p.slot.poll().is_some()) {
                 continue;
             }
+            // On synchronous clockless wasm32 (no host sleep / no `Instant::now()`), advance the
+            // virtual clock to the earliest finite deadline across parked tasks and parked fibers
+            // (preserving relative timer order) rather than settling deadlock (`Trap::ThreadFault`).
+            // (See #2576 for real-time sleeps in Workers.)
+            #[cfg(target_family = "wasm")]
+            if !runtime.has_parallel_clock() {
+                let mut earliest: Option<u64> = None;
+                for p in &parked {
+                    if let Some(Deadline::ClockNs(abs)) = p.deadline {
+                        earliest = Some(earliest.map_or(abs, |cur| cur.min(abs)));
+                    }
+                    if let Some(Deadline::ClockNs(abs)) = p.entry.world.earliest_fiber_deadline() {
+                        earliest = Some(earliest.map_or(abs, |cur| cur.min(abs)));
+                    }
+                }
+                if let Some(Deadline::ClockNs(abs)) = root_world.earliest_fiber_deadline() {
+                    earliest = Some(earliest.map_or(abs, |cur| cur.min(abs)));
+                }
+                if let Some(abs) = earliest {
+                    runtime.advance_wasm_clock_to(abs);
+                    root_world.expire_fiber_if_timed_out(0);
+                    for p in &parked {
+                        p.entry.world.expire_fiber_if_timed_out(0);
+                    }
+                    continue;
+                }
+            }
             // DURABILITY.md §13.4 slice 4c-bis: freeze-on-quiesce — if any parked domain has
             // `quiesce_flag` armed (or is already unwinding), promote its freeze word to
             // `STATE_UNWINDING` and wake its parked tasks to unwind cleanly instead of settling
@@ -12565,6 +12599,14 @@ impl CoopPump {
             return;
         }
         let runtime = Arc::clone(&self.root_world.runtime);
+        #[cfg(target_family = "wasm")]
+        if !runtime.has_parallel_clock() {
+            runtime.advance_wasm_clock_by(ns);
+            self.root_world.expire_fiber_if_timed_out(0);
+            for p in &self.parked {
+                p.entry.world.expire_fiber_if_timed_out(0);
+            }
+        }
         for p in &mut self.parked {
             if let Some(rem) = p.deadline_ns {
                 let left = rem.saturating_sub(ns);

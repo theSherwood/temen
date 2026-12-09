@@ -511,6 +511,22 @@ block 0 (vsp: i64, v0: i64) {
 }
 "#;
 
+// Timed futex wait with no notifier: must return 2 (`FUTEX_TIMED_OUT`) on both native and
+// synchronous single-threaded wasm32 (not deadlock-settle to `Trap::ThreadFault`).
+const FUTEX_TIMEOUT: &str = r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 16384
+  v1 = i32.const 0
+  v2 = i64.const 1000000
+  v3 = i32.atomic.wait v0 v1 v2
+  v4 = i64.extend_i32_s v3
+  return v4
+  }
+}
+"#;
+
 // ---- powerbox guests: exercise the real capability set (streams / clock / exit) ----------------
 // Granted by entry arity (see `powerbox_exec`): 1 Stream(Out) · 2 Stream(In) · 3 Exit ·
 // 4 Stream(Err) · 5 Clock. I/O is deterministic (stdout/stderr buffers, monotonic clock), so the
@@ -2126,6 +2142,7 @@ fn main() {
         ("divtrap", DIVTRAP, 1),
         ("threads", THREADS, 0),
         ("futex", FUTEX, 0),
+        ("futex_timeout", FUTEX_TIMEOUT, 0),
         ("unsup", UNSUP, 0), // fail-closed: bytecode engine rejects it → STATUS_UNSUPPORTED
     ];
     // Powerbox corpus — (name, source, stdin): each runs once under the real capability set.

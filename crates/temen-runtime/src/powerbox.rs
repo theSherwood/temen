@@ -644,6 +644,8 @@ pub struct Runtime {
     /// `has_in_flight_offloads()` (including ABA on `carrier_state`).
     pub(crate) carrier_wake_seq: Arc<AtomicU64>,
     pub(crate) has_deadline: AtomicBool,
+    #[cfg(target_family = "wasm")]
+    pub(crate) wasm_clock_ns: AtomicU64,
     process_threads: Mutex<Vec<(Option<DomainId>, crate::parallel::CarrierJoinHandle)>>,
 }
 
@@ -765,6 +767,8 @@ impl Runtime {
             carrier_state,
             carrier_wake_seq,
             has_deadline: AtomicBool::new(false),
+            #[cfg(target_family = "wasm")]
+            wasm_clock_ns: AtomicU64::new(0),
             process_threads: Mutex::new(Vec::new()),
         })
     }
@@ -1167,7 +1171,7 @@ impl Runtime {
 
     /// Compute a monotonic [`crate::driver::Deadline`] `ns` nanoseconds from now. Uses
     /// [`ParallelPlatform::now_ns`] whenever installed (same code path on native and `wasm32`),
-    /// falling back to `Instant::now()` on native and relative nanoseconds on clockless `wasm32`.
+    /// falling back to `Instant::now()` on native and the virtual `wasm_clock_ns` on clockless `wasm32`.
     pub(crate) fn deadline_after(&self, ns: u64) -> crate::driver::Deadline {
         if let Some(p) = self.parallel_platform.get() {
             return crate::driver::Deadline::ClockNs((p.now_ns)().saturating_add(ns));
@@ -1180,21 +1184,47 @@ impl Runtime {
         }
         #[cfg(target_family = "wasm")]
         {
-            crate::driver::Deadline::RelativeNs(ns)
+            crate::driver::Deadline::ClockNs(
+                self.wasm_clock_ns
+                    .load(Ordering::Relaxed)
+                    .saturating_add(ns),
+            )
         }
     }
 
-    /// True if `dl` has elapsed according to the active clock (`false` for clockless `RelativeNs`).
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn has_parallel_clock(&self) -> bool {
+        self.parallel_platform.get().is_some()
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn advance_wasm_clock_to(&self, abs_ns: u64) {
+        self.wasm_clock_ns.fetch_max(abs_ns, Ordering::Relaxed);
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn advance_wasm_clock_by(&self, delta_ns: u64) {
+        self.wasm_clock_ns.fetch_add(delta_ns, Ordering::Relaxed);
+    }
+
+    /// True if `dl` has elapsed according to the active clock.
     pub(crate) fn deadline_expired(&self, dl: crate::driver::Deadline) -> bool {
         match dl {
-            crate::driver::Deadline::ClockNs(abs) => self
-                .parallel_platform
-                .get()
-                .is_some_and(|p| (p.now_ns)() >= abs),
+            crate::driver::Deadline::ClockNs(abs) => {
+                if let Some(p) = self.parallel_platform.get() {
+                    return (p.now_ns)() >= abs;
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    self.wasm_clock_ns.load(Ordering::Relaxed) >= abs
+                }
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    false
+                }
+            }
             #[cfg(not(target_family = "wasm"))]
             crate::driver::Deadline::Instant(t) => std::time::Instant::now() >= t,
-            #[cfg(target_family = "wasm")]
-            crate::driver::Deadline::RelativeNs(_) => false,
         }
     }
 
@@ -1202,18 +1232,23 @@ impl Runtime {
     pub(crate) fn deadline_remaining(&self, dl: crate::driver::Deadline) -> std::time::Duration {
         match dl {
             crate::driver::Deadline::ClockNs(abs) => {
-                let rem = self
-                    .parallel_platform
-                    .get()
-                    .map_or(0, |p| abs.saturating_sub((p.now_ns)()));
-                std::time::Duration::from_nanos(rem)
+                if let Some(p) = self.parallel_platform.get() {
+                    return std::time::Duration::from_nanos(abs.saturating_sub((p.now_ns)()));
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    let now = self.wasm_clock_ns.load(Ordering::Relaxed);
+                    std::time::Duration::from_nanos(abs.saturating_sub(now))
+                }
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    std::time::Duration::ZERO
+                }
             }
             #[cfg(not(target_family = "wasm"))]
             crate::driver::Deadline::Instant(t) => {
                 t.saturating_duration_since(std::time::Instant::now())
             }
-            #[cfg(target_family = "wasm")]
-            crate::driver::Deadline::RelativeNs(ns) => std::time::Duration::from_nanos(ns),
         }
     }
 
