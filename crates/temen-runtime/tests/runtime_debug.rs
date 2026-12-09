@@ -533,7 +533,7 @@ block 2 (vfpid: i64) {
                     let target = self.target.clone();
                     let hits = Arc::clone(&self.hits);
                     let waits_slot = Arc::clone(&self.waits);
-                    CapResult::CloneDomain(CloneDomainPlan {
+                    CapResult::CloneDomain(Box::new(CloneDomainPlan {
                         child_pid: Some(10),
                         fork_factory: Box::new(move |_pid, _did, _ctl, w: Arc<WaitIndex>| {
                             *waits_slot.lock().unwrap() = Some(w);
@@ -547,21 +547,21 @@ block 2 (vfpid: i64) {
                                 abandon: None,
                             })
                         }),
-                    })
+                    }))
                 }
-                1 => CapResult::ReplaceImage(ReplaceImagePlan {
+                1 => CapResult::ReplaceImage(Box::new(ReplaceImagePlan {
                     source: ExecImageSource::Compiled(self.target.clone()),
                     args_blob: None,
                     keep_handles: None,
                     named_grants: None,
                     on_commit: Box::new(|_| {}),
                     on_rollback: None,
-                }),
+                })),
                 2 => {
                     let target = self.target.clone();
                     let hits = Arc::clone(&self.hits);
                     let waits_slot = Arc::clone(&self.waits);
-                    CapResult::SpawnProcess(SpawnProcessPlan {
+                    CapResult::SpawnProcess(Box::new(SpawnProcessPlan {
                         child_pid: Some(20),
                         fork_factory: Box::new(move |_pid, _did, _ctl, w: Arc<WaitIndex>| {
                             *waits_slot.lock().unwrap() = Some(w);
@@ -583,7 +583,7 @@ block 2 (vfpid: i64) {
                             on_commit: Box::new(|_| {}),
                             on_rollback: None,
                         },
-                    })
+                    }))
                 }
                 _ => CapResult::Kernel(self.call(domain, ctx, handle, type_id, op, args, mem)),
             }

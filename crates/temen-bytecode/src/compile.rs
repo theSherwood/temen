@@ -49,18 +49,35 @@ pub struct RegMove {
     pub src: u32,
 }
 
+/// Sentinel `BcOp::CapCall::handle` value meaning "no explicit handle register" (`handle = 0`).
+pub const CAP_NO_HANDLE: u32 = u32::MAX;
+
+/// Out-of-line payload for `BcOp::AtomicCmpxchg` so `BcOp` stays `<= 24` bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CmpxchgOp {
+    pub dst: u32,
+    pub ty: IntTy,
+    pub addr: u32,
+    pub expected: u32,
+    pub replacement: u32,
+    pub offset: u64,
+}
+
 /// One compiled branch edge (target PC, edge moves, and whether it is a taken back-edge for
 /// IR-anchored fuel/poll safepoints per Invariant 9).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BranchEdge {
     pub target_pc: u32,
     pub moves_start: u32,
     pub moves_len: u16,
     pub is_back_edge: bool,
+    /// True when executing `moves` sequentially would clobber a later move's `src` (parallel
+    /// scratch copy required); false on the overwhelming majority of SSA loop edges.
+    pub aliasing: bool,
 }
 
 /// Flat bytecode instruction in a [`CompiledFunc`].
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BcOp {
     // ---- Constants & refs ----
     ConstI32 {
@@ -81,14 +98,34 @@ pub enum BcOp {
     },
     ConstV128 {
         dst: u32,
-        bytes: [u8; 16],
+        idx: u32,
     },
     RefFunc {
         dst: u32,
         func: u32,
     },
 
-    // ---- Scalar integers ----
+    // ---- Scalar integers (hot non-trapping ops specialized to skip nested BinOp switch) ----
+    Add32 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    Sub32 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    Add64 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
+    Sub64 {
+        dst: u32,
+        a: u32,
+        b: u32,
+    },
     IntBin32 {
         dst: u32,
         op: BinOp,
@@ -235,7 +272,27 @@ pub enum BcOp {
         a: u32,
     },
 
-    // ---- Linear memory ----
+    // ---- Linear memory (hot i32/i64 load/store specialized to skip LoadOp/StoreOp match) ----
+    Load32 {
+        dst: u32,
+        addr: u32,
+        offset: u64,
+    },
+    Load64 {
+        dst: u32,
+        addr: u32,
+        offset: u64,
+    },
+    Store32 {
+        addr: u32,
+        val: u32,
+        offset: u64,
+    },
+    Store64 {
+        addr: u32,
+        val: u32,
+        offset: u64,
+    },
     Load {
         dst: u32,
         op: LoadOp,
@@ -286,12 +343,7 @@ pub enum BcOp {
         offset: u64,
     },
     AtomicCmpxchg {
-        dst: u32,
-        ty: IntTy,
-        addr: u32,
-        expected: u32,
-        replacement: u32,
-        offset: u64,
+        idx: u32,
     },
     AtomicFence {
         order: IrOrdering,
@@ -373,7 +425,7 @@ pub enum BcOp {
         nresults: u8,
         type_id: u32,
         op: u32,
-        handle: Option<u32>,
+        handle: u32,
         args_start: u32,
         args_len: u16,
     },
@@ -472,7 +524,7 @@ pub enum BcOp {
     },
     Shuffle {
         dst: u32,
-        lanes: [u8; 16],
+        lanes_idx: u32,
         a: u32,
         b: u32,
     },
@@ -648,6 +700,8 @@ pub enum BcOp {
     },
 }
 
+const _: () = assert!(core::mem::size_of::<BcOp>() <= 24);
+
 /// One compiled function in [`Code`].
 #[derive(Clone, Debug)]
 pub struct CompiledFunc {
@@ -660,6 +714,10 @@ pub struct CompiledFunc {
     pub edges: Vec<BranchEdge>,
     pub moves: Vec<RegMove>,
     pub arg_regs: Vec<u32>,
+    /// Out-of-line 16-byte constants/shuffle masks indexed by `BcOp::ConstV128` / `BcOp::Shuffle`.
+    pub v128_pool: Vec<[u8; 16]>,
+    /// Out-of-line `AtomicCmpxchg` payloads indexed by `BcOp::AtomicCmpxchg`.
+    pub cmpxchg_ops: Vec<CmpxchgOp>,
     /// 1:1 with `ops`: `(block, inst)` IR location for every bytecode PC (`inst == block.insts.len()`
     /// for terminators), used by the debugger and trap backtraces (`#3203`).
     pub pc_to_ir: Vec<(u32, u32)>,
@@ -1000,6 +1058,8 @@ fn compile_func(
     let mut edge_targets: Vec<u32> = Vec::new();
     let mut moves: Vec<RegMove> = Vec::new();
     let mut arg_regs: Vec<u32> = Vec::new();
+    let mut v128_pool: Vec<[u8; 16]> = Vec::new();
+    let mut cmpxchg_ops: Vec<CmpxchgOp> = Vec::new();
     let mut block_pcs: Vec<u32> = Vec::with_capacity(f.blocks.len());
 
     let push_args = |arg_regs: &mut Vec<u32>, map: &[u32], args: &[ValIdx]| -> (u32, u16) {
@@ -1021,17 +1081,36 @@ fn compile_func(
         let moves_start = moves.len() as u32;
         let dst_base = param_bases[target_blk as usize];
         for (i, &v) in args.iter().enumerate() {
-            moves.push(RegMove {
-                dst: dst_base + i as u32,
-                src: cur_map[v as usize],
-            });
+            let dst = dst_base + i as u32;
+            let src = cur_map[v as usize];
+            if dst != src {
+                moves.push(RegMove { dst, src });
+            }
         }
+        let edge_moves = &mut moves[moves_start as usize..];
+        // For a 2-move acyclic chain (r0 <- r1, r1 <- r2), swapping eliminates aliasing.
+        if edge_moves.len() == 2
+            && edge_moves[0].dst == edge_moves[1].src
+            && edge_moves[1].dst != edge_moves[0].src
+        {
+            edge_moves.swap(0, 1);
+        }
+        let mut aliasing = false;
+        for i in 0..edge_moves.len() {
+            let d = edge_moves[i].dst;
+            if edge_moves[i + 1..].iter().any(|later| later.src == d) {
+                aliasing = true;
+                break;
+            }
+        }
+        let moves_len = edge_moves.len() as u16;
         let edge_idx = edges.len() as u32;
         edges.push(BranchEdge {
             target_pc: 0, // patched in Pass 3
             moves_start,
-            moves_len: args.len() as u16,
+            moves_len,
             is_back_edge: target_blk <= cur_blk,
+            aliasing,
         });
         edge_targets.push(target_blk);
         edge_idx
@@ -1053,7 +1132,11 @@ fn compile_func(
                 Inst::ConstI64(val) => BcOp::ConstI64 { dst, val: *val },
                 Inst::ConstF32(bits) => BcOp::ConstF32 { dst, bits: *bits },
                 Inst::ConstF64(bits) => BcOp::ConstF64 { dst, bits: *bits },
-                Inst::ConstV128(bytes) => BcOp::ConstV128 { dst, bytes: *bytes },
+                Inst::ConstV128(bytes) => {
+                    let idx = v128_pool.len() as u32;
+                    v128_pool.push(*bytes);
+                    BcOp::ConstV128 { dst, idx }
+                }
                 Inst::RefFunc { func } => {
                     if pic_index.is_some() {
                         BcOp::PicRefFunc { dst, func: *func }
@@ -1067,12 +1150,52 @@ fn compile_func(
 
                 Inst::IntBin {
                     ty: IntTy::I32,
+                    op: BinOp::Add,
+                    a,
+                    b,
+                } => BcOp::Add32 {
+                    dst,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::IntBin {
+                    ty: IntTy::I32,
+                    op: BinOp::Sub,
+                    a,
+                    b,
+                } => BcOp::Sub32 {
+                    dst,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::IntBin {
+                    ty: IntTy::I32,
                     op,
                     a,
                     b,
                 } => BcOp::IntBin32 {
                     dst,
                     op: *op,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::IntBin {
+                    ty: IntTy::I64,
+                    op: BinOp::Add,
+                    a,
+                    b,
+                } => BcOp::Add64 {
+                    dst,
+                    a: r(*a),
+                    b: r(*b),
+                },
+                Inst::IntBin {
+                    ty: IntTy::I64,
+                    op: BinOp::Sub,
+                    a,
+                    b,
+                } => BcOp::Sub64 {
+                    dst,
                     a: r(*a),
                     b: r(*b),
                 },
@@ -1290,10 +1413,48 @@ fn compile_func(
                     a: r(*a),
                 },
 
+                Inst::Load {
+                    op: LoadOp::I32,
+                    addr,
+                    offset,
+                } => BcOp::Load32 {
+                    dst,
+                    addr: r(*addr),
+                    offset: *offset,
+                },
+                Inst::Load {
+                    op: LoadOp::I64,
+                    addr,
+                    offset,
+                } => BcOp::Load64 {
+                    dst,
+                    addr: r(*addr),
+                    offset: *offset,
+                },
                 Inst::Load { op, addr, offset } => BcOp::Load {
                     dst,
                     op: *op,
                     addr: r(*addr),
+                    offset: *offset,
+                },
+                Inst::Store {
+                    op: StoreOp::I32,
+                    addr,
+                    value,
+                    offset,
+                } => BcOp::Store32 {
+                    addr: r(*addr),
+                    val: r(*value),
+                    offset: *offset,
+                },
+                Inst::Store {
+                    op: StoreOp::I64,
+                    addr,
+                    value,
+                    offset,
+                } => BcOp::Store64 {
+                    addr: r(*addr),
+                    val: r(*value),
                     offset: *offset,
                 },
                 Inst::Store {
@@ -1360,14 +1521,18 @@ fn compile_func(
                     expected,
                     replacement,
                     offset,
-                } => BcOp::AtomicCmpxchg {
-                    dst,
-                    ty: *ty,
-                    addr: r(*addr),
-                    expected: r(*expected),
-                    replacement: r(*replacement),
-                    offset: *offset,
-                },
+                } => {
+                    let idx = cmpxchg_ops.len() as u32;
+                    cmpxchg_ops.push(CmpxchgOp {
+                        dst,
+                        ty: *ty,
+                        addr: r(*addr),
+                        expected: r(*expected),
+                        replacement: r(*replacement),
+                        offset: *offset,
+                    });
+                    BcOp::AtomicCmpxchg { idx }
+                }
                 Inst::AtomicFence { order } => BcOp::AtomicFence { order: *order },
                 Inst::MemoryWait {
                     ty,
@@ -1461,7 +1626,7 @@ fn compile_func(
                         nresults: ft.results.len() as u8,
                         type_id: c.type_id,
                         op: c.op,
-                        handle: Some(r(c.handle)),
+                        handle: r(c.handle),
                         args_start,
                         args_len,
                     }
@@ -1533,12 +1698,16 @@ fn compile_func(
                     b: r(*b),
                     mask: r(*mask),
                 },
-                Inst::Shuffle { lanes, a, b } => BcOp::Shuffle {
-                    dst,
-                    lanes: **lanes,
-                    a: r(*a),
-                    b: r(*b),
-                },
+                Inst::Shuffle { lanes, a, b } => {
+                    let lanes_idx = v128_pool.len() as u32;
+                    v128_pool.push(**lanes);
+                    BcOp::Shuffle {
+                        dst,
+                        lanes_idx,
+                        a: r(*a),
+                        b: r(*b),
+                    }
+                }
                 Inst::Swizzle { a, b } => BcOp::Swizzle {
                     dst,
                     a: r(*a),
@@ -1686,7 +1855,7 @@ fn compile_func(
                         nresults: ft.results.len() as u8,
                         type_id: CAP_IMPORT_TYPE_ID,
                         op: c.import | (c.op << 16),
-                        handle: None,
+                        handle: CAP_NO_HANDLE,
                         args_start,
                         args_len: c.args.len() as u16,
                     }
@@ -1717,7 +1886,7 @@ fn compile_func(
                             nresults: ft.results.len() as u8,
                             type_id: CAP_IMPORT_TYPE_ID,
                             op: c.import,
-                            handle: None,
+                            handle: CAP_NO_HANDLE,
                             args_start,
                             args_len: c.args.len() as u16,
                         }
@@ -1737,7 +1906,7 @@ fn compile_func(
                         nresults: ft.results.len() as u8,
                         type_id: CAP_DYN_TYPE_ID,
                         op: c.ty | (c.op << 16),
-                        handle: Some(r(c.handle)),
+                        handle: r(c.handle),
                         args_start,
                         args_len: c.args.len() as u16,
                     }
@@ -1747,7 +1916,7 @@ fn compile_func(
                     nresults: 1,
                     type_id: CAP_SELF_TYPE_ID,
                     op: 8 | (*export << 8),
-                    handle: None,
+                    handle: CAP_NO_HANDLE,
                     args_start: 0,
                     args_len: 0,
                 },
@@ -1759,7 +1928,7 @@ fn compile_func(
                         nresults: 1,
                         type_id: CAP_IMPORT_ATTACH_TYPE_ID,
                         op: *import,
-                        handle: None,
+                        handle: CAP_NO_HANDLE,
                         args_start,
                         args_len: 1,
                     }
@@ -1769,7 +1938,7 @@ fn compile_func(
                     nresults: 1,
                     type_id: CAP_SELF_TYPE_ID,
                     op: 6 | (*ty << 8),
-                    handle: None,
+                    handle: CAP_NO_HANDLE,
                     args_start: 0,
                     args_len: 0,
                 },
@@ -1781,7 +1950,7 @@ fn compile_func(
                         nresults: 1,
                         type_id: CAP_SELF_TYPE_ID,
                         op: 7 | (*ty << 8),
-                        handle: None,
+                        handle: CAP_NO_HANDLE,
                         args_start,
                         args_len: 1,
                     }
@@ -1973,6 +2142,8 @@ fn compile_func(
         edges,
         moves,
         arg_regs,
+        v128_pool,
+        cmpxchg_ops,
         pc_to_ir,
         val_regs,
         val_def_inst,

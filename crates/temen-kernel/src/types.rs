@@ -481,12 +481,12 @@ pub enum Step {
     },
     /// `memory.notify`: wake up to `count` waiters on `addr`.
     FutexNotify { addr: u64, count: u32 },
-    /// `call.cap`: invoke capability `handle` (`type_id`, `op`) with `args[..nargs]`.
+    /// `call.cap`: invoke capability `handle` (`type_id`, `op`) with `nargs` arguments staged in
+    /// the engine's execution state (`ExecState::cap_args(nargs)`).
     CallCap {
         handle: i32,
         type_id: u32,
         op: u32,
-        args: [i64; MAX_CAP_ARGS],
         nargs: u8,
         nresults: u8,
     },
@@ -531,6 +531,8 @@ pub enum Step {
         args: Box<[i64]>,
     },
 }
+
+const _: () = assert!(core::mem::size_of::<Step>() <= 48);
 
 /// Outcome of a synchronous or parking capability call invoked via [`KernelOps::call_cap`].
 #[derive(Clone, PartialEq, Eq, Debug)]

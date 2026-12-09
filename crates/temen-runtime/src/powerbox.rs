@@ -2627,22 +2627,16 @@ pub(crate) fn dispatch_cap_call(
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
+    mem: Option<&dyn GuestMem>,
 ) -> DispatchOutcome {
     // 0. Embedder-owned external powerbox bridge (`temen-run` Stage 2e cutover).
-    if world.caps.handles_external_powerbox()
+    if world.has_external_powerbox
         && !(type_id == CAP_SELF_TYPE_ID && op == self_op::FUEL_REMAINING)
         && type_id != CAP_ATTEST_TYPE_ID
     {
-        let mem_arc = world.guest_mem_arc();
-        let res = world.caps.call_ex(
-            world.domain.id,
-            ctx,
-            handle,
-            type_id,
-            op,
-            args,
-            mem_arc.as_deref(),
-        );
+        let res = world
+            .caps
+            .call_ex(world.domain.id, ctx, handle, type_id, op, args, mem);
         return DispatchOutcome::Result(finish_host_cap_result(world, res));
     }
 
@@ -2678,6 +2672,20 @@ pub(crate) fn dispatch_cap_call(
     if type_id == CAP_IMPORT_TYPE_ID {
         let import_idx = (op & 0xFFFF) as usize;
         let op_idx = (op >> 16) as usize;
+        enum BoundLookup {
+            Host {
+                bound_handle: i32,
+                type_id: u32,
+                inner_handle: i32,
+                mapped_op: u32,
+            },
+            Other {
+                bound_handle: i32,
+                cap_kind: CapKind,
+                mapped_op: u32,
+            },
+            Missing,
+        }
         let binding = {
             let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
             pb.import_bindings
@@ -2686,26 +2694,65 @@ pub(crate) fn dispatch_cap_call(
                 .and_then(|(h, remap)| {
                     let &mapped = remap.get(op_idx)?;
                     let (_, entry) = pb.caps.get_live(*h)?;
-                    Some((*h, entry.kind.clone(), mapped))
+                    Some(match &entry.kind {
+                        CapKind::Host {
+                            type_id,
+                            inner_handle,
+                            ..
+                        } => BoundLookup::Host {
+                            bound_handle: *h,
+                            type_id: *type_id,
+                            inner_handle: *inner_handle,
+                            mapped_op: mapped,
+                        },
+                        other => BoundLookup::Other {
+                            bound_handle: *h,
+                            cap_kind: other.clone(),
+                            mapped_op: mapped,
+                        },
+                    })
                 })
+                .unwrap_or(BoundLookup::Missing)
         };
-        let Some((bound_handle, cap_kind, mapped_op)) = binding else {
-            return DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)));
+        return match binding {
+            BoundLookup::Host {
+                bound_handle,
+                type_id: host_tid,
+                inner_handle,
+                mapped_op,
+            } => DispatchOutcome::Result(dispatch_host_cap(
+                world,
+                ctx,
+                bound_handle,
+                host_tid,
+                inner_handle,
+                mapped_op,
+                args,
+                mem,
+            )),
+            BoundLookup::Other {
+                bound_handle,
+                cap_kind,
+                mapped_op,
+            } => dispatch_powerbox_entry(
+                world,
+                carrier_id,
+                ctx,
+                kind,
+                bound_handle,
+                &cap_kind,
+                mapped_op,
+                args,
+                nresults,
+                fuel,
+                tls,
+                parallel,
+                mem,
+            ),
+            BoundLookup::Missing => {
+                DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)))
+            }
         };
-        return dispatch_powerbox_entry(
-            world,
-            carrier_id,
-            ctx,
-            kind,
-            bound_handle,
-            &cap_kind,
-            mapped_op,
-            args,
-            nresults,
-            fuel,
-            tls,
-            parallel,
-        );
     }
 
     // 4. Dynamic handle call (`Inst::CallImportDyn`).
@@ -2733,12 +2780,14 @@ pub(crate) fn dispatch_cap_call(
         };
         return dispatch_powerbox_entry(
             world, carrier_id, ctx, kind, handle, &cap_kind, mapped_op, args, nresults, fuel, tls,
-            parallel,
+            parallel, mem,
         );
     }
 
     // 5. Powerbox lookup for explicit `call.cap` handles.
+    // Fast-path `CapKind::Host` into copyable scalars so hostcalls never clone/drop `CapKind`.
     enum CapLookup {
+        Host { type_id: u32, inner_handle: i32 },
         Live(CapKind),
         TypeMismatch,
         Spent,
@@ -2752,7 +2801,17 @@ pub(crate) fn dispatch_cap_call(
                     let non_builtin_generic = type_id == cap_id::GUEST_IMPL_BASE
                         && temen_ir::is_non_builtin_iface(entry.type_id);
                     if entry.type_id == type_id || non_builtin_generic {
-                        CapLookup::Live(entry.kind.clone())
+                        match &entry.kind {
+                            CapKind::Host {
+                                type_id: host_tid,
+                                inner_handle,
+                                ..
+                            } => CapLookup::Host {
+                                type_id: *host_tid,
+                                inner_handle: *inner_handle,
+                            },
+                            other => CapLookup::Live(other.clone()),
+                        }
                     } else {
                         CapLookup::TypeMismatch
                     }
@@ -2768,9 +2827,22 @@ pub(crate) fn dispatch_cap_call(
     };
 
     match lookup {
+        CapLookup::Host {
+            type_id: host_tid,
+            inner_handle,
+        } => DispatchOutcome::Result(dispatch_host_cap(
+            world,
+            ctx,
+            handle,
+            host_tid,
+            inner_handle,
+            op,
+            args,
+            mem,
+        )),
         CapLookup::Live(cap_kind) => dispatch_powerbox_entry(
             world, carrier_id, ctx, kind, handle, &cap_kind, op, args, nresults, fuel, tls,
-            parallel,
+            parallel, mem,
         ),
         CapLookup::TypeMismatch => {
             DispatchOutcome::Result(CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)))
@@ -2803,50 +2875,84 @@ pub(crate) fn dispatch_cap_call(
             }
             // Fall through to embedder-provided `RunConfig::caps` (preserves all direct-CapHandler
             // tests and custom host capabilities).
-            let mem_arc = world.guest_mem_arc();
-            let res = world.caps.call_ex(
-                world.domain.id,
-                ctx,
-                handle,
-                type_id,
-                op,
-                args,
-                mem_arc.as_deref(),
-            );
+            let res = world
+                .caps
+                .call_ex(world.domain.id, ctx, handle, type_id, op, args, mem);
             DispatchOutcome::Result(finish_host_cap_result(world, res))
         }
     }
 }
 
+/// Shared host-capability invocation path (Invariant 15).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn dispatch_host_cap(
+    world: &Arc<DomainWorld>,
+    ctx: ContextId,
+    handle: i32,
+    type_id: u32,
+    inner_handle: i32,
+    op: u32,
+    args: &[i64],
+    mem: Option<&dyn GuestMem>,
+) -> CapResult {
+    let res = world
+        .caps
+        .call_ex(world.domain.id, ctx, inner_handle, type_id, op, args, mem);
+    if type_id == cap_id::STREAM && op == 2 {
+        if let CapResult::Kernel(CapOutcome::Ready(ref v)) = res {
+            if v.first().copied().unwrap_or(0) == 0 {
+                let slot = temen_ir::handles::slot_of(handle);
+                world
+                    .powerbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .caps
+                    .retire(slot);
+            }
+        }
+    }
+    finish_host_cap_result(world, res)
+}
+
 /// Convert host-side capability results that mint a powerbox entry (`MintSharedRegion`) into the
 /// minted handle value before returning to the engine driver.
+#[inline]
 fn finish_host_cap_result(world: &Arc<DomainWorld>, res: CapResult) -> CapResult {
     match res {
         CapResult::MintSharedRegion {
             mem,
             outside_writers,
-        } => {
-            let rid = world.runtime.alloc_region_id();
-            let space = world.runtime.alloc_shared_mem_space();
-            let reg = RuntimeSharedRegion::from_shared_mem(mem, rid, space, outside_writers);
-            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = CapEntry {
-                type_id: cap_id::SHARED_REGION,
-                label: None,
-                kind: CapKind::SharedRegion {
-                    region: reg,
-                    writable: true,
-                },
-                trust: TrustLabel::Untrusted,
-            };
-            let ret = match pb.insert(entry, None) {
-                Ok(h) => i64::from(h),
-                Err(e) => e,
-            };
-            CapResult::Kernel(CapOutcome::Ready(vec![ret]))
-        }
+        } => mint_shared_region_cap(world, *mem, outside_writers),
         other => other,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn mint_shared_region_cap(
+    world: &Arc<DomainWorld>,
+    mem: temen_mem::SharedMem,
+    outside_writers: bool,
+) -> CapResult {
+    let rid = world.runtime.alloc_region_id();
+    let space = world.runtime.alloc_shared_mem_space();
+    let reg = RuntimeSharedRegion::from_shared_mem(mem, rid, space, outside_writers);
+    let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = CapEntry {
+        type_id: cap_id::SHARED_REGION,
+        label: None,
+        kind: CapKind::SharedRegion {
+            region: reg,
+            writable: true,
+        },
+        trust: TrustLabel::Untrusted,
+    };
+    let ret = match pb.insert(entry, None) {
+        Ok(h) => i64::from(h),
+        Err(e) => e,
+    };
+    CapResult::Kernel(CapOutcome::Ready(vec![ret]))
 }
 
 // ---- `CAP_SELF_TYPE_ID` reflection & live-callee serving (`svc.poll` / `svc.wait`) -------------
@@ -2936,14 +3042,14 @@ fn dispatch_self_exec(world: &Arc<DomainWorld>, kind: ContextKind, args: &[i64])
     }
 
     let caps = Arc::clone(&world.caps);
-    CapResult::ReplaceImage(ReplaceImagePlan {
+    CapResult::ReplaceImage(Box::new(ReplaceImagePlan {
         source: ExecImageSource::GrantedHandle(module_h),
         args_blob: carried_args,
         keep_handles,
         named_grants,
         on_commit: Box::new(move |remap| caps.on_exec_commit(remap)),
         on_rollback: None,
-    })
+    }))
 }
 
 fn val_type_schema_code(t: temen_ir::ValType) -> u8 {
@@ -3919,6 +4025,7 @@ fn dispatch_powerbox_entry(
     fuel: &mut FuelCell,
     tls: &mut i64,
     parallel: bool,
+    mem: Option<&dyn GuestMem>,
 ) -> DispatchOutcome {
     match cap_kind {
         CapKind::Instantiator => {
@@ -3965,32 +4072,16 @@ fn dispatch_powerbox_entry(
             type_id,
             inner_handle,
             ..
-        } => {
-            let mem_arc = world.guest_mem_arc();
-            let res = world.caps.call_ex(
-                world.domain.id,
-                ctx,
-                *inner_handle,
-                *type_id,
-                op,
-                args,
-                mem_arc.as_deref(),
-            );
-            if *type_id == cap_id::STREAM && op == 2 {
-                if let CapResult::Kernel(CapOutcome::Ready(ref v)) = res {
-                    if v.first().copied().unwrap_or(0) == 0 {
-                        let slot = temen_ir::handles::slot_of(handle);
-                        world
-                            .powerbox
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .caps
-                            .retire(slot);
-                    }
-                }
-            }
-            DispatchOutcome::Result(finish_host_cap_result(world, res))
-        }
+        } => DispatchOutcome::Result(dispatch_host_cap(
+            world,
+            ctx,
+            handle,
+            *type_id,
+            *inner_handle,
+            op,
+            args,
+            mem,
+        )),
         CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
             invoke_offer_entry(
                 world, carrier_id, ctx, kind, cap_kind, op, args, nresults, fuel, tls, parallel,
@@ -7558,7 +7649,7 @@ fn clone_bytecode_domain_inner(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone_for_fork(&child_eng);
-        *child_world.jit.lock().unwrap_or_else(|e| e.into_inner()) = cloned_jit;
+        child_world.replace_jit_state(cloned_jit);
     }
     // Keep `abandon` unused on success path (only invoked if pre-launch failed).
     let _ = twin.abandon;
@@ -7772,7 +7863,7 @@ pub(crate) fn execute_fork_cranelift(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone_for_fork(&child_eng);
-        *child_world.jit.lock().unwrap_or_else(|e| e.into_inner()) = cloned_jit;
+        child_world.replace_jit_state(cloned_jit);
     }
     let _ = twin.abandon;
     parent.record_fork_twin(pid, Arc::clone(&child_world));

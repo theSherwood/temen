@@ -218,6 +218,7 @@ pub const fn is_non_builtin_iface(type_id: u32) -> bool {
 /// | self | 9..=12, 14 | `svc.wait`, `clone_caller`, `reap`, `fuel.remaining`, `pipe` | | i64 |
 /// | self | 13 | `exec_module` | code, grants ptr and count, entry, size_log2 | `-errno` |
 /// | self | 16 | `svc_notify` | post handle (or `-1` to clear) | `0` or `-errno` |
+#[inline]
 pub fn served_contract(type_id: u32, op: u32) -> Option<(&'static [ValType], &'static [ValType])> {
     use ValType::{I32, I64};
     match (type_id, op) {
