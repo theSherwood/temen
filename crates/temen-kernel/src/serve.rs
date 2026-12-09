@@ -104,6 +104,12 @@ pub struct SvcRequest {
     pub caller_domain: Option<DomainId>,
 }
 
+/// Optional doorbell signalled (strictly outside [`ServeQueue`]'s mutex) whenever a request is
+/// enqueued, a client-gone token is delivered, or the queue closes (`#3270`).
+pub trait SvcNotifier: Send + Sync {
+    fn notify(&self, waits: &WaitIndex);
+}
+
 struct InFlight {
     call_id: CallId,
     reply_waitable: WaitableId,
@@ -121,6 +127,8 @@ struct ServeQueueInner {
     /// `svc.wait` returns `0` instead of parking forever, while an unconditional `loop { svc.wait }`
     /// daemon (`#1228`) consumes the token once and re-parks on the next iteration.
     client_gone: bool,
+    /// Optional doorbell registered via `self.svc_notify(post_handle)` (`#3270`).
+    notifier: Option<std::sync::Arc<dyn SvcNotifier>>,
 }
 
 /// Per-domain live-callee serve inbox (`svc.poll` / `svc.wait`).
@@ -141,8 +149,35 @@ impl ServeQueue {
                 live_clients: 0,
                 had_clients: false,
                 client_gone: false,
+                notifier: None,
             }),
         })
+    }
+
+    /// Register (or clear with `None`) an external wake doorbell fired whenever the inbox becomes
+    /// ready (`#3270`). Fires immediately outside the lock if work, `client_gone`, or `closed` is
+    /// already observable, preventing lost wakeups between prior events and registration.
+    pub fn set_notifier(
+        &self,
+        waits: &WaitIndex,
+        notifier: Option<std::sync::Arc<dyn SvcNotifier>>,
+    ) {
+        let fire_now = {
+            let mut g = lock_unpoisoned(&self.inner);
+            let pending = !g.queue.is_empty() || g.client_gone || g.closed;
+            g.notifier = if g.closed { None } else { notifier.clone() };
+            notifier.is_some() && pending
+        };
+        if fire_now {
+            if let Some(n) = notifier {
+                n.notify(waits);
+            }
+        }
+    }
+
+    /// True if a `self.svc_notify` doorbell is currently registered.
+    pub fn has_notifier(&self) -> bool {
+        lock_unpoisoned(&self.inner).notifier.is_some()
     }
 
     /// Waitable key that `svc.wait` parks on while the inbox is empty and open.
@@ -162,17 +197,20 @@ impl ServeQueue {
     /// wait-once server returns `0` when a client child ends (even if an ancestor still holds a
     /// handle to the offer).
     pub fn notify_client_gone(&self, waits: &WaitIndex) {
-        let should_wake = {
+        let (should_wake, notifier) = {
             let mut g = lock_unpoisoned(&self.inner);
             if g.closed {
-                false
+                (false, None)
             } else {
                 g.client_gone = true;
-                true
+                (true, g.notifier.clone())
             }
         };
         if should_wake {
             waits.notify_all(WaitKey::Object(self.inbox_waitable), WakeReason::Ready);
+            if let Some(n) = notifier {
+                n.notify(waits);
+            }
         }
     }
 
@@ -191,18 +229,25 @@ impl ServeQueue {
     /// the last client is gone and the queue is drained so the server observes `0` instead of
     /// deadlocking.
     pub fn unregister_client(&self, waits: &WaitIndex) {
-        let drained = {
+        let (drained, notifier) = {
             let mut g = lock_unpoisoned(&self.inner);
             g.live_clients = g.live_clients.saturating_sub(1);
             if g.had_clients && g.live_clients == 0 && !g.closed {
                 g.client_gone = true;
-                g.queue.is_empty()
+                if g.queue.is_empty() {
+                    (true, g.notifier.clone())
+                } else {
+                    (false, None)
+                }
             } else {
-                false
+                (false, None)
             }
         };
         if drained {
             waits.notify_all(WaitKey::Object(self.inbox_waitable), WakeReason::Ready);
+            if let Some(n) = notifier {
+                n.notify(waits);
+            }
         }
     }
 
@@ -295,7 +340,7 @@ impl ServeQueue {
         reply_waitable: WaitableId,
         page_sink_id: Option<u64>,
     ) -> Result<(CallId, Arc<SvcReplySlot>), i64> {
-        let (call_id, reply) = {
+        let (call_id, reply, notifier) = {
             let mut g = lock_unpoisoned(&self.inner);
             if g.closed {
                 return Err(temen_ir::errno::EBADF);
@@ -316,9 +361,12 @@ impl ServeQueue {
                 page_sink_id,
                 caller_domain,
             });
-            (call_id, reply)
+            (call_id, reply, g.notifier.clone())
         };
         waits.notify(WaitKey::Object(self.inbox_waitable), 1, WakeReason::Ready);
+        if let Some(n) = notifier {
+            n.notify(waits);
+        }
         Ok((call_id, reply))
     }
 
@@ -365,7 +413,7 @@ impl ServeQueue {
     /// Fails every queued and in-flight request with `-EBADF` (`CAP_REVOKED`) and wakes every
     /// parked caller and `svc.wait` waiter. Idempotent.
     pub fn close(&self, waits: &WaitIndex) {
-        let (queued, in_flight) = {
+        let (queued, in_flight, notifier) = {
             let mut g = lock_unpoisoned(&self.inner);
             if g.closed {
                 return;
@@ -373,7 +421,8 @@ impl ServeQueue {
             g.closed = true;
             let queued: Vec<SvcRequest> = g.queue.drain(..).collect();
             let in_flight: Vec<InFlight> = std::mem::take(&mut g.in_flight);
-            (queued, in_flight)
+            let notifier = g.notifier.take();
+            (queued, in_flight, notifier)
         };
         for req in queued {
             req.reply.set(SvcReply::Err(temen_ir::errno::EBADF));
@@ -384,6 +433,9 @@ impl ServeQueue {
             waits.notify_all(WaitKey::Object(flight.reply_waitable), WakeReason::Revoked);
         }
         waits.notify_all(WaitKey::Object(self.inbox_waitable), WakeReason::Revoked);
+        if let Some(n) = notifier {
+            n.notify(waits);
+        }
     }
 }
 
@@ -511,5 +563,57 @@ mod tests {
         assert_eq!(slot.poll(), Some(WakeReason::Ready));
         assert!(q.all_clients_gone());
         assert!(!q.should_wait_inbox());
+    }
+
+    #[test]
+    fn svc_notifier_fires_on_enqueue_pending_client_gone_and_close() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingNotifier(AtomicUsize);
+        impl SvcNotifier for CountingNotifier {
+            fn notify(&self, _waits: &WaitIndex) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let waits = WaitIndex::default();
+        let q = ServeQueue::new(WaitableId(500));
+        let n = Arc::new(CountingNotifier(AtomicUsize::new(0)));
+
+        // Register on empty queue: does not fire yet.
+        q.set_notifier(&waits, Some(Arc::clone(&n) as Arc<dyn SvcNotifier>));
+        assert!(q.has_notifier());
+        assert_eq!(n.0.load(Ordering::SeqCst), 0);
+
+        // Enqueue fires notifier once.
+        let (_, _) = q.enqueue(&waits, 0, 1, vec![7], WaitableId(501)).unwrap();
+        assert_eq!(n.0.load(Ordering::SeqCst), 1);
+
+        // Re-registering while queue is non-empty fires immediately (no lost wake).
+        let n2 = Arc::new(CountingNotifier(AtomicUsize::new(0)));
+        q.set_notifier(&waits, Some(Arc::clone(&n2) as Arc<dyn SvcNotifier>));
+        assert_eq!(n2.0.load(Ordering::SeqCst), 1);
+
+        // Drain queue, then notify_client_gone fires n2.
+        let req = q.try_pop().unwrap().unwrap();
+        q.complete(&waits, &req, SvcReply::Ok(vec![0]));
+        q.notify_client_gone(&waits);
+        assert_eq!(n2.0.load(Ordering::SeqCst), 2);
+        assert!(q.take_client_gone());
+
+        // Clearing disables notifications.
+        q.set_notifier(&waits, None);
+        assert!(!q.has_notifier());
+        let (_, _) = q.enqueue(&waits, 0, 2, vec![], WaitableId(502)).unwrap();
+        assert_eq!(n2.0.load(Ordering::SeqCst), 2);
+
+        // Close fires and clears registered notifier.
+        let req2 = q.try_pop().unwrap().unwrap();
+        q.complete(&waits, &req2, SvcReply::Ok(vec![0]));
+        q.set_notifier(&waits, Some(Arc::clone(&n2) as Arc<dyn SvcNotifier>));
+        assert_eq!(n2.0.load(Ordering::SeqCst), 2);
+        q.close(&waits);
+        assert_eq!(n2.0.load(Ordering::SeqCst), 3);
+        assert!(!q.has_notifier());
     }
 }

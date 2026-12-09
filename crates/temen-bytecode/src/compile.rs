@@ -692,6 +692,9 @@ pub struct BcPicMeta {
     pub data_funcref_slots: Vec<u64>,
     pub data_span: u64,
     pub tls_span: u64,
+    pub entry_params: Box<[temen_ir::ValType]>,
+    pub entry_results: Box<[temen_ir::ValType]>,
+    pub unit_flags: u8,
 }
 
 /// Compiled, immutable module artifact for `Engine::Bytecode`.
@@ -866,6 +869,17 @@ fn compile_module_inner(
             data_funcref_slots: m.data_funcref_slots.clone(),
             data_span: temen_ir::unit_data_span(m),
             tls_span: temen_ir::tls_span(m),
+            entry_params: m
+                .funcs
+                .first()
+                .map(|f| f.params.clone().into_boxed_slice())
+                .unwrap_or_default(),
+            entry_results: m
+                .funcs
+                .first()
+                .map(|f| f.results.clone().into_boxed_slice())
+                .unwrap_or_default(),
+            unit_flags: temen_ir::pic_unit_flags(m),
         })),
         _ => None,
     };

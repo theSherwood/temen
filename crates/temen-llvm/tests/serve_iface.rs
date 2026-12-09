@@ -434,3 +434,113 @@ fn the_translator_refuses_what_it_cannot_serve_or_import() {
         "op `add` can park",
     );
 }
+
+/// #3270 + #3273: verify `__vm_cap_label`, `__vm_cap_list`, `__vm_svc_notify`, and
+/// `__vm_child_offer` lower cleanly from clang C and execute identically across all drivers.
+#[test]
+fn clang_svc_notify_child_offer_and_reflection_builtins() {
+    let dir = work_dir("notify_reflect");
+    let parent_c = format!(
+        r#"{C_HEADER}
+int __vm_cap_label(int handle, char *buf, long cap);
+int __vm_cap_list(void *buf, long cap);
+int __vm_svc_notify(int post_handle);
+long __vm_svc_poll(void);
+long __vm_child_offer(int inst, long child, long export_idx);
+long __vm_region_call(int handle, int op, long a, long b, long c, long d);
+long __vm_kill(int inst, long child);
+
+TEMEN_INTERFACE(exec, "{desc}");
+long TEMEN_OP(exec, run)(long a, long b) {{ return a + b; }}
+struct took TEMEN_OP(exec, take)(long x) {{ struct took t = {{ x, -1 }}; return t; }}
+long TEMEN_OP(exec, give)(int h) {{ (void)h; return 0; }}
+
+static unsigned rec[16] __attribute__((aligned(8)));
+static unsigned grant[4];
+static char label_buf[32];
+static char list_buf[256];
+
+int main(void) {{
+  int inst = __vm_cap_resolve("vm", 2);
+  int budget = __vm_cap_resolve("budget", 6);
+  int child = __vm_cap_resolve("child", 5);
+  if (inst < 0 || budget < 0 || child < 0) return -1;
+
+  /* 1. #3273: __vm_cap_label("vm") and __vm_cap_list() */
+  int lab_len = __vm_cap_label(inst, label_buf, sizeof(label_buf));
+  if (lab_len != 2 || label_buf[0] != 'v' || label_buf[1] != 'm') return -2;
+  int list_len = __vm_cap_list(list_buf, sizeof(list_buf));
+  if (list_len <= 0) return -3;
+
+  /* 2. #3270: SharedRegion + Post + __vm_svc_notify */
+  int reg = (int)__vm_region_create(1 << 16);
+  if (reg < 0) return -4;
+  long g = __vm_region_page_size(reg);
+  long at = page_of(0, g);
+  if (__vm_region_map(reg, at, 0, g, 3) < 0) return -5;
+  int post = (int)__vm_region_call(reg, 5, 0, 16, 0, 0);
+  if (post < 0) return -6;
+  if (__vm_svc_notify(post) != 0) return -7;
+
+  /* 3. Spawn child exporting `calc` and importing `exec`; obtain child's export via __vm_child_offer */
+  grant[0] = (unsigned)(long)"exec";
+  grant[1] = 4;
+  grant[2] = (unsigned)TEMEN_SERVE_GRANT(exec);
+  grant[3] = 0;
+  unsigned words[16] = {{0, ~0u, (unsigned)child, (unsigned)budget, (unsigned)(long)grant, 0, 1, 0,
+                        0, 0, 0, 0, ~0u, 0, 0, 0}};
+  for (int i = 0; i < 16; i++) rec[i] = words[i];
+  long ch = __vm_instantiate_rec(inst, (long)rec);
+  if (ch < 0) return -8;
+  long ch_off = __vm_child_offer(inst, ch, 0);
+  if (ch_off < 0) return -9;
+
+  /* Wait for child's call to stamp the Post badge (0x10) and serve it via __vm_svc_wait */
+  long served = 0, n;
+  while ((n = __vm_svc_wait()) > 0) served += n;
+  unsigned long long bits = *(volatile unsigned long long *)at;
+  if ((bits & 16ULL) == 0) return -10;
+  if (__vm_svc_notify(-1) != 0) return -11;
+
+  long st = 0;
+  long r = __vm_join(inst, ch, &st);
+  if (st != 0) return -12;
+  return (int)(r * 10 + served);
+}}
+"#,
+        desc = descriptor("exec"),
+    );
+
+    let child_c = format!(
+        r#"{C_HEADER}
+TEMEN_INTERFACE(exec, "{desc}");
+long TEMEN_OP(exec, run)(long a, long b);
+struct took TEMEN_OP(exec, take)(long x);
+long TEMEN_OP(exec, give)(int h);
+
+TEMEN_INTERFACE(calc, "calc {{ inc: (i64) -> (i64) }}");
+long TEMEN_OP(calc, inc)(long x) {{ return x + 1; }}
+
+int main(void) {{
+  long a = TEMEN_OP(exec, run)(20, 22);
+  struct took t = TEMEN_OP(exec, take)(9);
+  if (t.v != 9 || t.h != -1) return -20;
+  return (int)a;
+}}
+"#,
+        desc = descriptor("exec"),
+    );
+
+    let (Some(p), Some(c)) = (
+        clang_ll(&dir, "parent", &parent_c),
+        clang_ll(&dir, "child", &child_c),
+    ) else {
+        eprintln!("note: skipping (clang unavailable)");
+        return;
+    };
+    let parent = translate(&p, false);
+    let child = Arc::new(translate(&c, true));
+    for b in DRIVERS {
+        assert_eq!(run(&parent, &child, b), Ok(42 * 10 + 2), "{b:?}");
+    }
+}

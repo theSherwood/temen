@@ -13659,7 +13659,42 @@ fn lower_vm_builtin(
                 params: vec![ValType::I64, ValType::I64],
                 results: vec![ValType::I32],
             };
-            let r = ctx.cap_self_call(2, sig, vec![name_ptr, name_len], 1)[0];
+            let r =
+                ctx.cap_self_call(temen_ir::self_op::RESOLVE, sig, vec![name_ptr, name_len], 1)[0];
+            ctx.bind_dest(&c.dest, r);
+            Ok(true)
+        }
+        // #3273 — `int __vm_cap_label(int handle, char *buf, long cap)` writes the capability's
+        // registered label into `buf` (if `len <= cap`) and returns its byte length (0 if unnamed,
+        // negative `-errno` on spent/bad buffer).
+        "__vm_cap_label" => {
+            let handle = ctx.operand_i32(vm_arg(c, 0)?)?;
+            let buf_ptr = ctx.operand_i64(vm_arg(c, 1)?)?;
+            let buf_cap = ctx.operand_i64(vm_arg(c, 2)?)?;
+            let sig = temen_ir::FuncType {
+                params: vec![ValType::I32, ValType::I64, ValType::I64],
+                results: vec![ValType::I32],
+            };
+            let r = ctx.cap_self_call(
+                temen_ir::self_op::LABEL,
+                sig,
+                vec![handle, buf_ptr, buf_cap],
+                1,
+            )[0];
+            ctx.bind_dest(&c.dest, r);
+            Ok(true)
+        }
+        // #3273 — `int __vm_cap_list(void *buf, long cap)` enumerates every named live capability
+        // as packed `{i32 handle, u32 type_id, u32 name_len, u8 name[name_len]}` records in sorted
+        // name order, returning total byte length (writing to `buf` when `len <= cap`).
+        "__vm_cap_list" => {
+            let buf_ptr = ctx.operand_i64(vm_arg(c, 0)?)?;
+            let buf_cap = ctx.operand_i64(vm_arg(c, 1)?)?;
+            let sig = temen_ir::FuncType {
+                params: vec![ValType::I64, ValType::I64],
+                results: vec![ValType::I32],
+            };
+            let r = ctx.cap_self_call(temen_ir::self_op::LIST, sig, vec![buf_ptr, buf_cap], 1)[0];
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13686,6 +13721,19 @@ fn lower_vm_builtin(
                 handle,
                 args: args.into(),
             })));
+            ctx.bind_dest(&c.dest, r);
+            Ok(true)
+        }
+        // #3270 — `int __vm_svc_notify(int post_handle)` registers (or clears with `-1`) a
+        // `cap_id::POST` doorbell signalled whenever this domain's serve inbox becomes ready, so a
+        // single-threaded server can multiplex `svc.wait(0)` with `Post` waits.
+        "__vm_svc_notify" => {
+            let post_h = ctx.operand_i32(vm_arg(c, 0)?)?;
+            let sig = temen_ir::FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            };
+            let r = ctx.cap_self_call(temen_ir::self_op::SVC_NOTIFY, sig, vec![post_h], 1)[0];
             ctx.bind_dest(&c.dest, r);
             Ok(true)
         }
@@ -13961,10 +14009,15 @@ fn lower_vm_builtin(
         // PROCESS.md S3 (#1706 / #3263): `long __vm_poll(int inst, long child)` → `call.cap INSTANTIATOR 2`
         // (0 running, 1 returned, 2 trapped; never parks), `__vm_detach` → op 3 (drop the join
         // claim), `__vm_kill` → op 4 (end the child and its subtree, running or parked: #2074).
+        // #3270: `long __vm_child_offer(int inst, long child, long export_idx)` → op 5.
         // #2220: `long __vm_grant(int inst, long child, long handle)` → op 6.
-        "__vm_poll" | "__vm_detach" | "__vm_kill" | "__vm_grant" => {
+        "__vm_poll" | "__vm_detach" | "__vm_kill" | "__vm_child_offer" | "__vm_grant" => {
             let handle = ctx.operand_i32(vm_arg(c, 0)?)?; // the Instantiator handle
-            let n = if name == "__vm_grant" { 2 } else { 1 }; // the child, then what is granted
+            let n = if matches!(name, "__vm_child_offer" | "__vm_grant") {
+                2
+            } else {
+                1
+            };
             let args = (1..=n)
                 .map(|i| ctx.operand_i64(vm_arg(c, i)?))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -13979,6 +14032,7 @@ fn lower_vm_builtin(
                     "__vm_poll" => 2,
                     "__vm_detach" => 3,
                     "__vm_kill" => 4,
+                    "__vm_child_offer" => 5,
                     _ => 6, // `__vm_grant`
                 },
                 sig,
