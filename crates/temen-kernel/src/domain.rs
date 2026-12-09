@@ -212,6 +212,9 @@ pub struct Domain {
     /// Decision 21: `false` while only one Carrier runs this domain (lock-free fast path); flips
     /// `true` (`Release`) before a second Carrier begins executing in this domain.
     multi_carrier: AtomicBool,
+    /// Lock-free gate for [`Self::shadow_arena`]: `false` on all non-durable runs so fiber/cap
+    /// hot paths never lock `table` just to discover `shadow == None`.
+    has_shadow: AtomicBool,
     table: Mutex<DomainTable>,
     /// Real wakeable pause gate (`DomainControl::set_paused(false)` / `end()` / `kill()` notify).
     pause_cv: Condvar,
@@ -236,6 +239,7 @@ impl Domain {
             budget,
             poll: Arc::new(AtomicU64::new(0)),
             multi_carrier: AtomicBool::new(false),
+            has_shadow: AtomicBool::new(false),
             table: Mutex::new(DomainTable {
                 next_ctx: 1,
                 contexts: vec![root],
@@ -300,13 +304,18 @@ impl Domain {
         let active = shadow.filter(|a| a.contexts() > 0);
         t.shadow = active;
         t.durable_slots = if active.is_some() { 1 } else { 0 };
+        self.has_shadow.store(active.is_some(), Ordering::Release);
         if let Some(root) = t.contexts.first_mut() {
             root.durable_slot = active.map(|_| 0);
         }
     }
 
     /// Return the domain's declared durable [`ShadowArena`], if any.
+    #[inline]
     pub fn shadow_arena(&self) -> Option<temen_ir::durable_abi::ShadowArena> {
+        if !self.has_shadow.load(Ordering::Acquire) {
+            return None;
+        }
         lock_unpoisoned(&self.table).shadow
     }
 
@@ -799,6 +808,7 @@ impl Domain {
     pub fn restore_table_for_debug(&self, snap: &DomainTableSnapshot) {
         let mut t = lock_unpoisoned(&self.table);
         *t = snap.0.clone();
+        self.has_shadow.store(t.shadow.is_some(), Ordering::Release);
         self.poll
             .fetch_and(!(PollFlags::ENDED | PollFlags::KILL), Ordering::Release);
     }

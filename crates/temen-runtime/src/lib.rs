@@ -306,11 +306,11 @@ pub enum CapResult {
     /// (`Clock`, `HostProc`, etc.; `#2486`).
     ReadyInline([i64; 8], u8),
     /// Two-phase transactional image replacement (`execve`).
-    ReplaceImage(ReplaceImagePlan),
+    ReplaceImage(Box<ReplaceImagePlan>),
     /// Clone the calling domain (`fork`): returns `child_pid` in parent, `0` in child.
-    CloneDomain(CloneDomainPlan),
+    CloneDomain(Box<CloneDomainPlan>),
     /// Spawn a new process domain running a fresh image (`pspawn`): returns `child_pid`.
-    SpawnProcess(SpawnProcessPlan),
+    SpawnProcess(Box<SpawnProcessPlan>),
     /// Mint a host-supplied [`temen_mem::SharedMem`] (e.g. `host_fs_mmap`'s `FS_MAP_REGION`) into
     /// the calling domain's powerbox as a §13 `SharedRegion` and return its handle.
     MintSharedRegion {
@@ -318,6 +318,8 @@ pub enum CapResult {
         outside_writers: bool,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<CapResult>() <= 80);
 
 /// Host capability dispatch hook for `call.cap`.
 ///

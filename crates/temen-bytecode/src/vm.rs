@@ -16,7 +16,7 @@ use temen_kernel::{
 use temen_mask::Window;
 use temen_mem::Region;
 
-use crate::compile::{BcOp, BranchEdge, Code, CompiledFunc};
+use crate::compile::{BcOp, BranchEdge, Code, CompiledFunc, RegMove, CAP_NO_HANDLE};
 use crate::ops::{
     bin32, bin64, cast, cmp32, cmp64, convert, extract_lane, fbin32, fbin64, fcmp32, fcmp64,
     fto_i_sat, fto_i_trap, fun32, fun64, i_to_f, intun32, intun64, replace_lane, rmw_op, splat,
@@ -755,6 +755,31 @@ impl BytecodeFnTable {
         units.get(unit_id as usize).cloned()
     }
 
+    /// Fast zero-`Arc` indirect call check for same-unit calls inside `run_hot`.
+    #[inline]
+    fn resolve_indirect_same_unit(
+        &self,
+        cur_unit_id: u32,
+        cur_code: &Code,
+        idx: i32,
+        expected: TypeId,
+    ) -> IndirectFast {
+        let mask = (self.slots.len() - 1) as u32;
+        let slot = (idx as u32) & mask;
+        let Some((unit_id, func_idx)) =
+            unpack_bc_slot(self.slots[slot as usize].load(Ordering::Acquire))
+        else {
+            return IndirectFast::Trap;
+        };
+        if unit_id != cur_unit_id {
+            return IndirectFast::CrossUnit;
+        }
+        match cur_code.func_type_ids.get(func_idx as usize) {
+            Some(&got) if got == expected => IndirectFast::SameUnit(func_idx),
+            _ => IndirectFast::Trap,
+        }
+    }
+
     /// Resolve a `call.dyn` index with power-of-two masking and canonical 64-bit structural
     /// [`TypeId`] check. Returns `(unit_code_if_needed, unit_id, func_idx)`.
     pub fn resolve_indirect(
@@ -925,16 +950,39 @@ impl BytecodeFnTable {
     }
 }
 
+#[derive(Clone, Copy)]
+enum IndirectFast {
+    SameUnit(u32),
+    CrossUnit,
+    Trap,
+}
+
+#[cold]
+#[inline(never)]
+fn grow_regs(regs: &mut Vec<Reg>, need: usize) {
+    regs.resize(need, Reg::default());
+}
+
+#[cold]
+#[inline(never)]
+fn apply_aliasing_edge(regs: &mut [Reg], scratch: &mut Vec<Reg>, moves: &[RegMove], base: usize) {
+    scratch.clear();
+    for mv in moves {
+        scratch.push(regs[base + mv.src as usize]);
+    }
+    for (mv, &val) in moves.iter().zip(scratch.iter()) {
+        regs[base + mv.dst as usize] = val;
+    }
+}
+
 const FRAME_JIT_INVOKE: u8 = 1;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Frame {
-    /// `None` = base module (`code` passed to `step`); `Some(unit)` = §22 guest-JIT unit.
-    /// Keeps any suspended fiber's unit code alive even after `Jit.release`.
-    unit_code: Option<Arc<Code>>,
     unit_id: u32,
     func: u32,
     pc: u32,
+    num_regs: u32,
     base_reg: usize,
     /// Where to write results in the *caller's* register window (`usize::MAX` for root frame).
     ret_dst: usize,
@@ -965,10 +1013,22 @@ struct PendingResult {
 
 /// Mutable execution state of one `Engine::Bytecode` context (Root, Thread, GuestFiber, or
 /// ServeHandler). Owned exclusively by the Carrier while running; zero locks on the hot loop.
+///
+/// Boxed internally (`size_of::<ExecState>() == size_of::<usize>()`) so swapping contexts on
+/// `cont.resume` / `suspend` / `svc.wait` is an 8-byte pointer move instead of copying ~200 bytes.
 #[derive(Clone, Debug)]
-pub struct ExecState {
+pub struct ExecState(Box<ExecStateInner>);
+
+const _: () = assert!(core::mem::size_of::<ExecState>() == core::mem::size_of::<usize>());
+
+#[derive(Clone, Debug)]
+struct ExecStateInner {
     regs: Vec<Reg>,
     frames: Vec<Frame>,
+    /// LIFO stack of `(frame_index, Arc<Code>)` for non-base frames (§22 guest-JIT units and
+    /// Stage 4 PIC libraries). Empty on plain base-module runs so `Frame` stays `Copy` with zero
+    /// `Arc` refcounting or `Drop` glue in the hot call/return loop.
+    frame_units: Vec<(usize, Arc<Code>)>,
     /// Whether the very first function entry safepoint still needs to be charged.
     entry_pending_safepoint: bool,
     pending: Option<PendingResult>,
@@ -985,6 +1045,139 @@ pub struct ExecState {
     /// True when this `ExecState` drives a `GuestFiber` (`(i64, i64) -> i64`); top-level return
     /// emits `Step::FiberReturn { val }` with zero heap allocation.
     is_fiber: bool,
+    /// Staged arguments for the active `Step::CallCap` boundary (`[..nargs]`), keeping `Step`
+    /// <= 32 bytes and avoiding 128-byte zero-fill/memcpy per hostcall.
+    cap_args: [i64; MAX_CAP_ARGS],
+}
+
+impl ExecStateInner {
+    #[inline]
+    fn ensure_regs(&mut self, need: usize) {
+        if need > self.regs.len() {
+            grow_regs(&mut self.regs, need);
+        }
+    }
+
+    #[inline]
+    fn next_reg_base(&self) -> usize {
+        self.frames
+            .last()
+            .map_or(0, |fr| fr.base_reg + fr.num_regs as usize)
+    }
+
+    #[inline]
+    fn frame_code<'a>(&'a self, frame_idx: usize, base: &'a Code) -> &'a Code {
+        if self.frame_units.is_empty() {
+            return base;
+        }
+        self.frame_code_slow(frame_idx, base)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn frame_code_slow<'a>(&'a self, frame_idx: usize, base: &'a Code) -> &'a Code {
+        for &(idx, ref arc) in self.frame_units.iter().rev() {
+            if idx == frame_idx {
+                return arc.as_ref();
+            }
+            if idx < frame_idx {
+                break;
+            }
+        }
+        base
+    }
+
+    #[inline]
+    fn frame_unit_arc(&self, frame_idx: usize) -> Option<Arc<Code>> {
+        if self.frame_units.is_empty() {
+            return None;
+        }
+        for &(idx, ref arc) in self.frame_units.iter().rev() {
+            if idx == frame_idx {
+                return Some(Arc::clone(arc));
+            }
+            if idx < frame_idx {
+                break;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn push_frame_unit(&mut self, frame_idx: usize, unit: Option<Arc<Code>>) {
+        if let Some(arc) = unit {
+            self.frame_units.push((frame_idx, arc));
+        }
+    }
+
+    #[inline]
+    fn set_top_frame_unit(&mut self, unit: Option<Arc<Code>>) {
+        let Some(top_idx) = self.frames.len().checked_sub(1) else {
+            return;
+        };
+        if self
+            .frame_units
+            .last()
+            .is_some_and(|&(idx, _)| idx == top_idx)
+        {
+            self.frame_units.pop();
+        }
+        if let Some(arc) = unit {
+            self.frame_units.push((top_idx, arc));
+        }
+    }
+
+    #[inline]
+    fn truncate_frame_units(&mut self, new_frame_len: usize) {
+        if !self.frame_units.is_empty() {
+            while self
+                .frame_units
+                .last()
+                .is_some_and(|&(idx, _)| idx >= new_frame_len)
+            {
+                self.frame_units.pop();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn crosses_jit_invoke(&self, frame_depth: usize) -> bool {
+        self.frames[frame_depth..]
+            .iter()
+            .any(|f| (f.invoke_flags & FRAME_JIT_INVOKE) != 0)
+    }
+
+    #[inline(always)]
+    fn apply_edge(&mut self, moves: &[RegMove], base: usize, edge: &BranchEdge) {
+        let len = edge.moves_len as usize;
+        if len == 0 {
+            return;
+        }
+        let start = edge.moves_start as usize;
+        if !edge.aliasing {
+            if len == 1 {
+                let mv = moves[start];
+                self.regs[base + mv.dst as usize] = self.regs[base + mv.src as usize];
+            } else if len == 2 {
+                let m0 = moves[start];
+                let m1 = moves[start + 1];
+                self.regs[base + m0.dst as usize] = self.regs[base + m0.src as usize];
+                self.regs[base + m1.dst as usize] = self.regs[base + m1.src as usize];
+            } else {
+                for mv in &moves[start..start + len] {
+                    self.regs[base + mv.dst as usize] = self.regs[base + mv.src as usize];
+                }
+            }
+            return;
+        }
+        apply_aliasing_edge(
+            &mut self.regs,
+            &mut self.scratch_moves,
+            &moves[start..start + len],
+            base,
+        );
+    }
 }
 
 impl ExecState {
@@ -1003,7 +1196,7 @@ impl ExecState {
     ) -> Result<ExecState, Trap> {
         let f_ref: &Code = &unit_code;
         let mut s = Self::new_entry_inner(None, unit_id, f_ref, func_idx, args)?;
-        s.frames[0].unit_code = Some(unit_code);
+        s.0.push_frame_unit(0, Some(unit_code));
         Ok(s)
     }
 
@@ -1025,17 +1218,22 @@ impl ExecState {
         for (i, &a) in args.iter().enumerate() {
             regs[i] = Reg::from_i64(a);
         }
-        Ok(ExecState {
+        let mut frame_units = Vec::new();
+        if let Some(arc) = unit_code {
+            frame_units.push((0, arc));
+        }
+        Ok(ExecState(Box::new(ExecStateInner {
             regs,
             frames: vec![Frame {
-                unit_code,
                 unit_id,
                 func: func_idx,
                 pc: 0,
+                num_regs: f.num_regs,
                 base_reg: 0,
                 ret_dst: usize::MAX,
                 invoke_flags: 0,
             }],
+            frame_units,
             entry_pending_safepoint: true,
             pending: None,
             setjmps: Vec::new(),
@@ -1045,38 +1243,59 @@ impl ExecState {
             durable_shadow_base: 0,
             tierup: None,
             is_fiber: false,
-        })
+            cap_args: [0i64; MAX_CAP_ARGS],
+        })))
+    }
+
+    /// Borrow the `nargs` staged `Step::CallCap` arguments directly from this `ExecState`.
+    #[inline]
+    pub fn cap_args(&self, nargs: u8) -> &[i64] {
+        let len = (nargs as usize).min(MAX_CAP_ARGS);
+        &self.0.cap_args[..len]
+    }
+
+    /// Copy the staged `Step::CallCap` argument buffer (for cold paths like JIT unit invocation
+    /// that also need `&mut ExecState`).
+    #[inline]
+    pub fn cap_args_copy(&self) -> [i64; MAX_CAP_ARGS] {
+        self.0.cap_args
     }
 
     /// Attach wasm-JIT tier-up tracking for program `module` under `emit`.
     pub fn set_tierup(&mut self, module: u32, emit: crate::tierup::ProgramEmit) {
-        self.tierup = Some(Box::new(crate::tierup::TierUpTracker::new(module, emit)));
+        self.0.tierup = Some(Box::new(crate::tierup::TierUpTracker::new(module, emit)));
     }
 
     /// Return the attached tier-up `(module, emit)` configuration, if any.
     pub fn tierup_info(&self) -> Option<(u32, crate::tierup::ProgramEmit)> {
-        self.tierup.as_ref().map(|tu| (tu.module, tu.emit.clone()))
+        self.0
+            .tierup
+            .as_ref()
+            .map(|tu| (tu.module, tu.emit.clone()))
     }
 
     /// Temporarily detach the tier-up tracker (e.g. to lend it to a `ServeHandler` fiber).
     pub fn take_tierup(&mut self) -> Option<Box<crate::tierup::TierUpTracker>> {
-        self.tierup.take()
+        self.0.tierup.take()
     }
 
     /// Restore a previously detached tier-up tracker.
     pub fn restore_tierup(&mut self, tu: Option<Box<crate::tierup::TierUpTracker>>) {
-        self.tierup = tu;
+        self.0.tierup = tu;
     }
 
     /// True if this task's attached tier-up emit carries per-access page checks (`#750`).
     #[inline]
     pub fn tierup_page_checked(&self) -> bool {
-        self.tierup.as_ref().is_some_and(|tu| tu.emit.page_checked)
+        self.0
+            .tierup
+            .as_ref()
+            .is_some_and(|tu| tu.emit.page_checked)
     }
 
     /// Record an emitted tier-up call returning after burning `work` safepoints (`#2474`).
     pub fn emitted_returned(&mut self, module: u32, func: u32, work: u64) {
-        if let Some(ref mut tu) = self.tierup {
+        if let Some(ref mut tu) = self.0.tierup {
             tu.emitted_returned(module, func, work);
         }
     }
@@ -1090,36 +1309,36 @@ impl ExecState {
         args: &[i64],
         max_call_depth: usize,
     ) -> Result<(), Trap> {
+        let s = &mut *self.0;
         let Some(callee) = code.funcs.get(func as usize) else {
             return Err(Trap::IndirectCallType);
         };
-        let Some(p) = self.pending.take() else {
+        let Some(p) = s.pending.take() else {
             return Err(Trap::Malformed);
         };
         if args.len() != callee.num_params as usize || p.count != callee.num_results {
             return Err(Trap::Malformed);
         }
-        if self.frames.len() >= max_call_depth {
+        if s.frames.len() >= max_call_depth {
             return Err(Trap::StackOverflow);
         }
-        let new_base = self.regs.len();
-        self.regs
-            .resize(new_base + callee.num_regs as usize, Reg::default());
+        let new_base = s.next_reg_base();
+        s.ensure_regs(new_base + callee.num_regs as usize);
         for (i, &a) in args.iter().enumerate() {
-            self.regs[new_base + i] = Reg::from_i64(a);
+            s.regs[new_base + i] = Reg::from_i64(a);
         }
-        self.frames.push(Frame {
-            unit_code: None,
+        s.frames.push(Frame {
             unit_id: 0,
             func,
             pc: 0,
+            num_regs: callee.num_regs,
             base_reg: new_base,
             ret_dst: p.base_reg + p.dst_reg as usize,
             invoke_flags: 0,
         });
-        if let Some(ref mut tu) = self.tierup {
+        if let Some(ref mut tu) = s.tierup {
             if tu.samples_interp(func) {
-                tu.enter_interp(self.frames.len(), func);
+                tu.enter_interp(s.frames.len(), func);
             }
         }
         Ok(())
@@ -1138,73 +1357,70 @@ impl ExecState {
         args: &[i64],
         max_call_depth: usize,
     ) -> Result<(), Trap> {
+        let s = &mut *self.0;
         let Some(callee) = unit_code.funcs.first() else {
             return Err(Trap::CapFault);
         };
-        let Some(p) = self.pending.take() else {
+        let Some(p) = s.pending.take() else {
             return Err(Trap::CapFault);
         };
         if args.len() != callee.num_params as usize || p.count != callee.num_results {
             return Err(Trap::CapFault);
         }
-        if self.frames.len() >= max_call_depth {
+        if s.frames.len() >= max_call_depth {
             return Err(Trap::StackOverflow);
         }
-        let new_base = self.regs.len();
-        self.regs
-            .resize(new_base + callee.num_regs as usize, Reg::default());
+        let num_regs = callee.num_regs;
+        let new_base = s.next_reg_base();
+        s.ensure_regs(new_base + num_regs as usize);
         for (i, &a) in args.iter().enumerate() {
-            self.regs[new_base + i] = Reg::from_i64(a);
+            s.regs[new_base + i] = Reg::from_i64(a);
         }
-        self.frames.push(Frame {
-            unit_code: Some(unit_code),
+        let frame_idx = s.frames.len();
+        s.frames.push(Frame {
             unit_id,
             func: 0,
             pc: 0,
+            num_regs,
             base_reg: new_base,
             ret_dst: p.base_reg + p.dst_reg as usize,
             invoke_flags: FRAME_JIT_INVOKE,
         });
-        self.entry_pending_safepoint = true;
+        s.push_frame_unit(frame_idx, Some(unit_code));
+        s.entry_pending_safepoint = true;
         Ok(())
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn crosses_jit_invoke(&self, frame_depth: usize) -> bool {
-        self.frames[frame_depth..]
-            .iter()
-            .any(|f| (f.invoke_flags & FRAME_JIT_INVOKE) != 0)
     }
 
     /// Set the guest-memory durable shadow-region base returned by `Inst::DurableShadowBase`.
     #[inline]
     pub fn set_durable_shadow_base(&mut self, base: u64) {
-        self.durable_shadow_base = base;
+        self.0.durable_shadow_base = base;
     }
 
     /// Return the guest-memory durable shadow-region base for this context (`0` if non-durable).
     #[inline]
     pub fn durable_shadow_base(&self) -> u64 {
-        self.durable_shadow_base
+        self.0.durable_shadow_base
     }
 
     /// Current call-stack depth (`0` when finished).
     #[inline]
     pub fn frame_depth(&self) -> usize {
-        self.frames.len()
+        self.0.frames.len()
     }
 
     /// Current `(func, pc)` of the top frame, if any.
     #[inline]
     pub fn current_pc(&self) -> Option<(u32, u32)> {
-        self.frames.last().map(|f| (f.func, f.pc))
+        self.0.frames.last().map(|f| (f.func, f.pc))
     }
 
     /// Current `(func, block, inst)` IR PC of the top frame, if any.
     pub fn current_ir_pc(&self, code: &Code) -> Option<crate::debug::IrPc> {
-        let fr = self.frames.last()?;
-        let cur = fr.unit_code.as_deref().unwrap_or(code);
+        let s = &*self.0;
+        let idx = s.frames.len().checked_sub(1)?;
+        let fr = s.frames.get(idx)?;
+        let cur = s.frame_code(idx, code);
         let cf = cur.funcs.get(fr.func as usize)?;
         let &(block, inst) = cf.pc_to_ir.get(fr.pc as usize)?;
         Some(crate::debug::IrPc {
@@ -1216,11 +1432,13 @@ impl ExecState {
 
     /// Full call stack of `IrPc`s from top frame (`0`) down to root.
     pub fn frames_ir(&self, code: &Code) -> Vec<crate::debug::IrPc> {
-        self.frames
+        let s = &*self.0;
+        s.frames
             .iter()
+            .enumerate()
             .rev()
-            .filter_map(|fr| {
-                let cur = fr.unit_code.as_deref().unwrap_or(code);
+            .filter_map(|(idx, fr)| {
+                let cur = s.frame_code(idx, code);
                 let cf = cur.funcs.get(fr.func as usize)?;
                 let pc = (fr.pc as usize).min(cf.pc_to_ir.len().saturating_sub(1));
                 let &(block, inst) = cf.pc_to_ir.get(pc)?;
@@ -1235,21 +1453,23 @@ impl ExecState {
 
     /// Read register `reg` in frame `frame_from_top` (`0` = innermost/active frame).
     pub fn read_frame_reg(&self, frame_from_top: usize, reg: u32) -> Option<Reg> {
-        let idx = self.frames.len().checked_sub(1 + frame_from_top)?;
-        let fr = self.frames.get(idx)?;
-        self.regs.get(fr.base_reg + reg as usize).copied()
+        let s = &*self.0;
+        let idx = s.frames.len().checked_sub(1 + frame_from_top)?;
+        let fr = s.frames.get(idx)?;
+        s.regs.get(fr.base_reg + reg as usize).copied()
     }
 
     /// Write register `reg` in frame `frame_from_top` (`0` = innermost/active frame).
     pub fn write_frame_reg(&mut self, frame_from_top: usize, reg: u32, val: Reg) -> bool {
-        let Some(idx) = self.frames.len().checked_sub(1 + frame_from_top) else {
+        let s = &mut *self.0;
+        let Some(idx) = s.frames.len().checked_sub(1 + frame_from_top) else {
             return false;
         };
-        let Some(fr) = self.frames.get(idx) else {
+        let Some(fr) = s.frames.get(idx) else {
             return false;
         };
         let slot = fr.base_reg + reg as usize;
-        if let Some(r) = self.regs.get_mut(slot) {
+        if let Some(r) = s.regs.get_mut(slot) {
             *r = val;
             true
         } else {
@@ -1265,12 +1485,13 @@ impl ExecState {
         block: u32,
         val_idx: u32,
     ) -> Option<Reg> {
-        let idx = self.frames.len().checked_sub(1 + frame_from_top)?;
-        let fr = self.frames.get(idx)?;
-        let cur = fr.unit_code.as_deref().unwrap_or(code);
+        let s = &*self.0;
+        let idx = s.frames.len().checked_sub(1 + frame_from_top)?;
+        let fr = s.frames.get(idx)?;
+        let cur = s.frame_code(idx, code);
         let cf = cur.funcs.get(fr.func as usize)?;
         let &reg = cf.val_regs.get(block as usize)?.get(val_idx as usize)?;
-        self.regs.get(fr.base_reg + reg as usize).copied()
+        s.regs.get(fr.base_reg + reg as usize).copied()
     }
 
     /// Like [`Self::read_ssa`], returning `None` if `val_idx` is defined by an instruction at or
@@ -1283,9 +1504,10 @@ impl ExecState {
         inst: u32,
         val_idx: u32,
     ) -> Option<Reg> {
-        let idx = self.frames.len().checked_sub(1 + frame_from_top)?;
-        let fr = self.frames.get(idx)?;
-        let cur = fr.unit_code.as_deref().unwrap_or(code);
+        let s = &*self.0;
+        let idx = s.frames.len().checked_sub(1 + frame_from_top)?;
+        let fr = s.frames.get(idx)?;
+        let cur = s.frame_code(idx, code);
         let cf = cur.funcs.get(fr.func as usize)?;
         if let Some(&def_inst) = cf
             .val_def_inst
@@ -1297,7 +1519,7 @@ impl ExecState {
             }
         }
         let &reg = cf.val_regs.get(block as usize)?.get(val_idx as usize)?;
-        self.regs.get(fr.base_reg + reg as usize).copied()
+        s.regs.get(fr.base_reg + reg as usize).copied()
     }
 
     /// Write SSA value `(block, val_idx)` in frame `frame_from_top` using `CompiledFunc::val_regs`.
@@ -1309,13 +1531,14 @@ impl ExecState {
         val_idx: u32,
         val: Reg,
     ) -> bool {
-        let Some(idx) = self.frames.len().checked_sub(1 + frame_from_top) else {
+        let s = &mut *self.0;
+        let Some(idx) = s.frames.len().checked_sub(1 + frame_from_top) else {
             return false;
         };
-        let Some(fr) = self.frames.get(idx) else {
+        let Some(&fr) = s.frames.get(idx) else {
             return false;
         };
-        let cur = fr.unit_code.as_deref().unwrap_or(code);
+        let cur = s.frame_code(idx, code);
         let Some(cf) = cur.funcs.get(fr.func as usize) else {
             return false;
         };
@@ -1327,7 +1550,7 @@ impl ExecState {
             return false;
         };
         let slot = fr.base_reg + reg as usize;
-        if let Some(r) = self.regs.get_mut(slot) {
+        if let Some(r) = s.regs.get_mut(slot) {
             *r = val;
             true
         } else {
@@ -1338,13 +1561,13 @@ impl ExecState {
     /// Function index of the innermost active frame, if any.
     #[inline]
     pub fn top_func(&self) -> Option<u32> {
-        self.frames.last().map(|fr| fr.func)
+        self.0.frames.last().map(|fr| fr.func)
     }
 
     /// Current async upcall nesting depth on this context (capped at `MAX_SIG_HANDLER_NEST`).
     #[inline]
     pub fn upcall_depth(&self) -> usize {
-        self.upcall_frames.len()
+        self.0.upcall_frames.len()
     }
 
     /// Inject an async upcall frame (`void handler(int)` = `(i64 alt_data_sp, i32 arg) -> ()`)
@@ -1362,6 +1585,7 @@ impl ExecState {
         alt_data_sp: u64,
         max_call_depth: usize,
     ) -> Result<bool, Trap> {
+        let s = &mut *self.0;
         let Some(callee) = code.funcs.get(func_idx as usize) else {
             return Ok(false);
         };
@@ -1369,25 +1593,24 @@ impl ExecState {
         if callee.type_id != want_ty {
             return Ok(false);
         }
-        if self.frames.len() >= max_call_depth {
+        if s.frames.len() >= max_call_depth {
             return Err(Trap::StackOverflow);
         }
-        let new_base = self.regs.len();
-        self.regs
-            .resize(new_base + callee.num_regs as usize, Reg::default());
-        self.regs[new_base] = Reg::from_i64(alt_data_sp as i64);
-        self.regs[new_base + 1] = Reg::from_i32(arg as i32);
-        self.frames.push(Frame {
-            unit_code: None,
+        let new_base = s.next_reg_base();
+        s.ensure_regs(new_base + callee.num_regs as usize);
+        s.regs[new_base] = Reg::from_i64(alt_data_sp as i64);
+        s.regs[new_base + 1] = Reg::from_i32(arg as i32);
+        s.frames.push(Frame {
             unit_id: 0,
             func: func_idx,
             pc: 0,
+            num_regs: callee.num_regs,
             base_reg: new_base,
             ret_dst: usize::MAX,
             invoke_flags: 0,
         });
-        self.entry_pending_safepoint = false;
-        self.upcall_frames.push(self.frames.len());
+        s.entry_pending_safepoint = false;
+        s.upcall_frames.push(s.frames.len());
         Ok(true)
     }
 
@@ -1403,8 +1626,8 @@ impl ExecState {
         }
         let mut s = Self::new_entry(code, func_idx, &[arg0, 0])?;
         // `cont.resume` already charges the IR-anchored safepoint on entry to the fiber (Invariant 9).
-        s.entry_pending_safepoint = false;
-        s.is_fiber = true;
+        s.0.entry_pending_safepoint = false;
+        s.0.is_fiber = true;
         Ok(s)
     }
 
@@ -1423,8 +1646,8 @@ impl ExecState {
             return Err(Trap::IndirectCallType);
         }
         let mut s = Self::new_unit_entry(unit_code, unit_id, func_idx, &[arg0, 0])?;
-        s.entry_pending_safepoint = false;
-        s.is_fiber = true;
+        s.0.entry_pending_safepoint = false;
+        s.0.is_fiber = true;
         Ok(s)
     }
 
@@ -1444,7 +1667,7 @@ impl ExecState {
     ) -> Result<(), Trap> {
         let f_ref: &Code = &unit_code;
         self.reset_fiber_entry_inner(None, unit_id, f_ref, func_idx, arg0)?;
-        self.frames[0].unit_code = Some(unit_code);
+        self.0.push_frame_unit(0, Some(unit_code));
         Ok(())
     }
 
@@ -1456,6 +1679,7 @@ impl ExecState {
         func_idx: u32,
         arg0: i64,
     ) -> Result<(), Trap> {
+        let s = &mut *self.0;
         let f = code
             .funcs
             .get(func_idx as usize)
@@ -1463,85 +1687,98 @@ impl ExecState {
         if f.type_id != TypeId::fiber_entry() || f.num_params != 2 {
             return Err(Trap::IndirectCallType);
         }
-        self.frames.clear();
-        self.frames.push(Frame {
-            unit_code,
+        s.frames.clear();
+        s.frame_units.clear();
+        s.frames.push(Frame {
             unit_id,
             func: func_idx,
             pc: 0,
+            num_regs: f.num_regs,
             base_reg: 0,
             ret_dst: usize::MAX,
             invoke_flags: 0,
         });
-        self.regs.clear();
-        self.regs.resize(f.num_regs as usize, Reg::default());
-        self.regs[0] = Reg::from_i64(arg0);
-        self.regs[1] = Reg::from_i64(0);
-        self.entry_pending_safepoint = false;
-        self.pending = None;
-        self.setjmps.clear();
-        self.next_setjmp_token = 0x5E71_0001;
-        self.scratch_moves.clear();
-        self.upcall_frames.clear();
-        self.durable_shadow_base = 0;
-        self.tierup = None;
-        self.is_fiber = true;
+        s.push_frame_unit(0, unit_code);
+        s.ensure_regs(f.num_regs as usize);
+        s.regs[0] = Reg::from_i64(arg0);
+        s.regs[1] = Reg::from_i64(0);
+        s.entry_pending_safepoint = false;
+        s.pending = None;
+        s.setjmps.clear();
+        s.next_setjmp_token = 0x5E71_0001;
+        s.scratch_moves.clear();
+        s.upcall_frames.clear();
+        s.durable_shadow_base = 0;
+        s.tierup = None;
+        s.is_fiber = true;
         Ok(())
     }
 
     /// Drop any held `Arc<Code>` / transient state while preserving `frames`/`regs` Vec capacity
     /// before placing this `ExecState` in a domain's fiber pool.
     pub fn clear_for_pool(&mut self) {
-        self.frames.clear();
-        self.regs.clear();
-        self.pending = None;
-        self.setjmps.clear();
-        self.scratch_moves.clear();
-        self.upcall_frames.clear();
-        self.tierup = None;
-        self.durable_shadow_base = 0;
+        let s = &mut *self.0;
+        s.frames.clear();
+        s.frame_units.clear();
+        s.pending = None;
+        s.setjmps.clear();
+        s.scratch_moves.clear();
+        s.upcall_frames.clear();
+        s.tierup = None;
+        s.durable_shadow_base = 0;
     }
 
     /// Clear `entry_pending_safepoint` when the caller already charged the entry safepoint
     /// (e.g. `thread.spawn` charges the spawned thread's entry safepoint at spawn time per #1642).
     pub fn clear_entry_pending_safepoint(&mut self) {
-        self.entry_pending_safepoint = false;
+        self.0.entry_pending_safepoint = false;
     }
 
     /// Deliver `arg1` on a `GuestFiber`'s very first resume before stepping it.
     pub fn set_entry_arg1(&mut self, arg1: i64) {
-        if self.regs.len() > 1 {
-            self.regs[1] = Reg::from_i64(arg1);
+        if self.0.regs.len() > 1 {
+            self.0.regs[1] = Reg::from_i64(arg1);
         }
     }
 
     /// Write result words from a completed kernel step (`FutexWait`, `FutexNotify`, `CallCap`,
     /// `FiberNew`, `FiberResume`, `FiberSuspend`, `ThreadSpawn`, `ThreadJoin`) into the waiting
     /// register(s).
+    #[inline]
     pub fn deliver_results(&mut self, vals: &[i64]) {
-        if let Some(p) = self.pending.take() {
-            let n = (p.count as usize).min(vals.len());
+        let s = &mut *self.0;
+        if let Some(p) = s.pending.take() {
+            let count = p.count as usize;
+            let n = count.min(vals.len());
+            let dst = p.base_reg + p.dst_reg as usize;
             for (i, &v) in vals.iter().take(n).enumerate() {
-                self.regs[p.base_reg + p.dst_reg as usize + i] = Reg::from_i64(v);
+                s.regs[dst + i] = Reg::from_i64(v);
+            }
+            for i in n..count {
+                s.regs[dst + i] = Reg::default();
             }
         }
     }
 
     /// Convenience helper for delivering a single `i32` result (e.g. `memory.wait` status).
+    #[inline]
     pub fn deliver_i32(&mut self, val: i32) {
-        if let Some(p) = self.pending.take() {
+        let s = &mut *self.0;
+        if let Some(p) = s.pending.take() {
             if p.count >= 1 {
-                self.regs[p.base_reg + p.dst_reg as usize] = Reg::from_i32(val);
+                s.regs[p.base_reg + p.dst_reg as usize] = Reg::from_i32(val);
             }
         }
     }
 
     /// Convenience helper for delivering a `(status: i32, value: i64)` fiber resume pair.
+    #[inline]
     pub fn deliver_fiber_resume(&mut self, status: i32, value: i64) {
-        if let Some(p) = self.pending.take() {
+        let s = &mut *self.0;
+        if let Some(p) = s.pending.take() {
             if p.count >= 2 {
-                self.regs[p.base_reg + p.dst_reg as usize] = Reg::from_i32(status);
-                self.regs[p.base_reg + p.dst_reg as usize + 1] = Reg::from_i64(value);
+                s.regs[p.base_reg + p.dst_reg as usize] = Reg::from_i32(status);
+                s.regs[p.base_reg + p.dst_reg as usize + 1] = Reg::from_i64(value);
             }
         }
     }
@@ -1549,8 +1786,9 @@ impl ExecState {
     /// Rewind the current frame's `pc` back to the op that yielded, so a parked op re-executes
     /// cleanly on wake (Invariant 7).
     pub fn rewind_for_reexec(&mut self) {
-        if let Some(p) = self.pending.take() {
-            if let Some(frame) = self.frames.last_mut() {
+        let s = &mut *self.0;
+        if let Some(p) = s.pending.take() {
+            if let Some(frame) = s.frames.last_mut() {
                 frame.pc = p.op_pc;
             }
         }
@@ -1558,32 +1796,7 @@ impl ExecState {
 
     /// Whether this context still has active frames (not finished).
     pub fn has_frames(&self) -> bool {
-        !self.frames.is_empty()
-    }
-
-    #[inline]
-    fn apply_edge(&mut self, f: &CompiledFunc, base: usize, edge: &BranchEdge) {
-        let start = edge.moves_start as usize;
-        let len = edge.moves_len as usize;
-        if len == 0 {
-            return;
-        }
-        if len == 1 {
-            let mv = f.moves[start];
-            self.regs[base + mv.dst as usize] = self.regs[base + mv.src as usize];
-            return;
-        }
-        // Parallel copy via reusable scratch buffer so cyclic swaps `(a, b) -> (b, a)` are exact.
-        self.scratch_moves.clear();
-        for mv in &f.moves[start..start + len] {
-            self.scratch_moves.push(self.regs[base + mv.src as usize]);
-        }
-        for (mv, &val) in f.moves[start..start + len]
-            .iter()
-            .zip(self.scratch_moves.iter())
-        {
-            self.regs[base + mv.dst as usize] = val;
-        }
+        !self.0.frames.is_empty()
     }
 }
 
@@ -1641,7 +1854,16 @@ pub fn step(
     carrier_tls: &mut i64,
     cfg: StepConfig,
 ) -> Step {
-    step_inner::<false>(code, None, state, mem, fuel, poll_word, carrier_tls, cfg)
+    step_inner::<false>(
+        code,
+        None,
+        &mut state.0,
+        mem,
+        fuel,
+        poll_word,
+        carrier_tls,
+        cfg,
+    )
 }
 
 /// Like [`step`], resolving `call.dyn` / `return_call.dyn` through a per-domain mutable
@@ -1660,7 +1882,7 @@ pub fn step_with_table(
     step_inner::<false>(
         code,
         fn_table,
-        state,
+        &mut state.0,
         mem,
         fuel,
         poll_word,
@@ -1680,7 +1902,16 @@ pub fn step_one(
     carrier_tls: &mut i64,
     cfg: StepConfig,
 ) -> Step {
-    step_inner::<true>(code, None, state, mem, fuel, poll_word, carrier_tls, cfg)
+    step_inner::<true>(
+        code,
+        None,
+        &mut state.0,
+        mem,
+        fuel,
+        poll_word,
+        carrier_tls,
+        cfg,
+    )
 }
 
 /// Like [`step_one`], with an optional per-domain [`BytecodeFnTable`].
@@ -1698,7 +1929,7 @@ pub fn step_one_with_table(
     step_inner::<true>(
         code,
         fn_table,
-        state,
+        &mut state.0,
         mem,
         fuel,
         poll_word,
@@ -1707,11 +1938,720 @@ pub fn step_one_with_table(
     )
 }
 
+#[derive(Clone, Copy)]
+enum HotExit {
+    ColdOp,
+    Yield(YieldReason),
+    Trap(Trap),
+    PageFault(u64),
+    SingleStep,
+}
+
+#[derive(Clone, Copy)]
+struct FastMem<'a> {
+    region: &'a Region,
+    window: Window,
+    null_guard: u64,
+    write_fast: bool,
+}
+
+#[cold]
+#[inline(never)]
+fn slow_load32(mem: &MemView<'_>, addr: u64, offset: u64) -> Result<Reg, MemErr> {
+    let (region, eff) = mem.check_read(addr, offset, 4)?;
+    Ok(Reg::from_i32(
+        mem.read_word_raw(region, eff, 4) as u32 as i32
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn slow_load64(mem: &MemView<'_>, addr: u64, offset: u64) -> Result<Reg, MemErr> {
+    let (region, eff) = mem.check_read(addr, offset, 8)?;
+    Ok(Reg::from_i64(mem.read_word_raw(region, eff, 8) as i64))
+}
+
+#[cold]
+#[inline(never)]
+fn slow_store32(mem: &MemView<'_>, addr: u64, offset: u64, val: u64) -> Result<(), MemErr> {
+    let (region, eff) = mem.check_write(addr, offset, 4)?;
+    mem.write_word_raw(region, eff, 4, val);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn slow_store64(mem: &MemView<'_>, addr: u64, offset: u64, val: u64) -> Result<(), MemErr> {
+    let (region, eff) = mem.check_write(addr, offset, 8)?;
+    mem.write_word_raw(region, eff, 8, val);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn slow_load_any(mem: &MemView<'_>, op: LoadOp, addr: u64, offset: u64) -> Result<Reg, MemErr> {
+    let width = op.info().2;
+    let (region, eff) = mem.check_read(addr, offset, width)?;
+    Ok(load_val(mem, region, eff, op))
+}
+
+#[cold]
+#[inline(never)]
+fn slow_store_any(
+    mem: &MemView<'_>,
+    op: StoreOp,
+    addr: u64,
+    offset: u64,
+    val: Reg,
+) -> Result<(), MemErr> {
+    let width = op.info().2;
+    let (region, eff) = mem.check_write(addr, offset, width)?;
+    store_val(mem, region, eff, op, val);
+    Ok(())
+}
+
+/// Zero-`Drop` register-cached hot dispatch loop (`#3247`).
+///
+/// Keeps `(pc, base, f, ops, budget, fast_mem)` in locals across instructions and never
+/// clones/drops `Arc<Code>` or touches `state.frames` on intra-function ops. Returns a `Copy`
+/// [`HotExit`] whenever a cold op, cross-unit transition, safepoint yield, trap, page fault, or
+/// single-step boundary is reached.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_hot<const SINGLE_STEP: bool>(
+    code: &Code,
+    cur_unit_id: u32,
+    fn_table: Option<&BytecodeFnTable>,
+    state: &mut ExecStateInner,
+    mem: &MemView<'_>,
+    fuel: &mut FuelCell,
+    poll_word: &AtomicU64,
+    carrier_tls: &mut i64,
+    quantum: &mut u32,
+    max_call_depth: usize,
+) -> HotExit {
+    let top = *state.frames.last().unwrap();
+    let mut pc: usize = top.pc as usize;
+    let mut base: usize = top.base_reg;
+    let mut f: &CompiledFunc = &code.funcs[top.func as usize];
+    let mut ops: &[BcOp] = &f.ops;
+
+    let poll_mask: u64 = if state.upcall_frames.len() >= MAX_SIG_HANDLER_NEST {
+        !PollFlags::UPCALL
+    } else {
+        u64::MAX
+    };
+    let metered = fuel.metered;
+    let initial_budget: u64 = if metered {
+        fuel.remaining.min(u64::from(*quantum))
+    } else {
+        u64::from(*quantum)
+    };
+    let mut budget = initial_budget;
+
+    let fast_mem =
+        if mem.demand_limit == 0 && mem.page_prots.is_none() && mem.backed_pages.is_none() {
+            match (mem.region, mem.window) {
+                (Some(region), Some(window)) => Some(FastMem {
+                    region,
+                    window,
+                    null_guard: mem.null_guard,
+                    write_fast: mem.readonly_ranges.is_empty(),
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+    let has_tierup = state.tierup.is_some();
+    let has_setjmps = !state.setjmps.is_empty();
+    let has_upcalls = !state.upcall_frames.is_empty();
+    let no_frame_units = state.frame_units.is_empty();
+    let base_unlinked = cur_unit_id == 0 && fn_table.is_none_or(|t| !t.is_linked());
+
+    macro_rules! sync_state {
+        ($save_pc:expr) => {{
+            if let Some(fr) = state.frames.last_mut() {
+                fr.pc = $save_pc as u32;
+            }
+            let spent = initial_budget - budget;
+            *quantum -= spent as u32;
+            if metered {
+                fuel.remaining -= spent;
+            }
+            if has_tierup {
+                if let Some(ref mut tu) = state.tierup {
+                    tu.work = tu.work.wrapping_add(spent);
+                }
+            }
+        }};
+    }
+
+    macro_rules! hot_safepoint {
+        ($op_pc:expr) => {{
+            let p = poll_word.load(Ordering::Relaxed) & poll_mask;
+            if p != 0 || budget == 0 {
+                sync_state!($op_pc);
+                if p != 0 {
+                    return HotExit::Yield(YieldReason::Poll(PollFlags(p)));
+                }
+                if *quantum == 0 {
+                    return HotExit::Yield(YieldReason::Quantum);
+                }
+                return HotExit::Yield(YieldReason::FuelRefill);
+            }
+            budget -= 1;
+        }};
+    }
+
+    macro_rules! r {
+        ($idx:expr) => {
+            state.regs[base + ($idx) as usize]
+        };
+    }
+    macro_rules! w {
+        ($idx:expr, $val:expr) => {
+            state.regs[base + ($idx) as usize] = $val
+        };
+    }
+
+    macro_rules! hot_mem_try {
+        ($expr:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(MemErr::Trap(t)) => {
+                    sync_state!(pc + 1);
+                    return HotExit::Trap(t);
+                }
+                Err(MemErr::PageFault(addr)) => {
+                    sync_state!(pc);
+                    return HotExit::PageFault(addr);
+                }
+            }
+        };
+    }
+
+    loop {
+        match ops[pc] {
+            // ---- Constants & refs ----
+            BcOp::ConstI32 { dst, val } => {
+                w!(dst, Reg::from_i32(val));
+                pc += 1;
+            }
+            BcOp::ConstI64 { dst, val } => {
+                w!(dst, Reg::from_i64(val));
+                pc += 1;
+            }
+            BcOp::ConstF32 { dst, bits } => {
+                w!(dst, Reg::from_f32_bits(bits));
+                pc += 1;
+            }
+            BcOp::ConstF64 { dst, bits } => {
+                w!(dst, Reg::from_f64_bits(bits));
+                pc += 1;
+            }
+            BcOp::RefFunc { dst, func } => {
+                w!(dst, Reg::from_i32(func as i32));
+                pc += 1;
+            }
+
+            // ---- Hot specialized scalar integers ----
+            BcOp::Add32 { dst, a, b } => {
+                w!(dst, Reg::from_i32(r!(a).i32().wrapping_add(r!(b).i32())));
+                pc += 1;
+            }
+            BcOp::Sub32 { dst, a, b } => {
+                w!(dst, Reg::from_i32(r!(a).i32().wrapping_sub(r!(b).i32())));
+                pc += 1;
+            }
+            BcOp::Add64 { dst, a, b } => {
+                w!(dst, Reg::from_i64(r!(a).i64().wrapping_add(r!(b).i64())));
+                pc += 1;
+            }
+            BcOp::Sub64 { dst, a, b } => {
+                w!(dst, Reg::from_i64(r!(a).i64().wrapping_sub(r!(b).i64())));
+                pc += 1;
+            }
+
+            // ---- General scalar integers ----
+            BcOp::IntBin32 { dst, op, a, b } => match bin32(op, r!(a).i32(), r!(b).i32()) {
+                Ok(v) => {
+                    w!(dst, Reg::from_i32(v));
+                    pc += 1;
+                }
+                Err(t) => {
+                    sync_state!(pc + 1);
+                    return HotExit::Trap(t);
+                }
+            },
+            BcOp::IntBin64 { dst, op, a, b } => match bin64(op, r!(a).i64(), r!(b).i64()) {
+                Ok(v) => {
+                    w!(dst, Reg::from_i64(v));
+                    pc += 1;
+                }
+                Err(t) => {
+                    sync_state!(pc + 1);
+                    return HotExit::Trap(t);
+                }
+            },
+            BcOp::IntBinImm32 { dst, op, a, imm } => match bin32(op, r!(a).i32(), imm) {
+                Ok(v) => {
+                    w!(dst, Reg::from_i32(v));
+                    pc += 1;
+                }
+                Err(t) => {
+                    sync_state!(pc + 1);
+                    return HotExit::Trap(t);
+                }
+            },
+            BcOp::IntBinImm64 { dst, op, a, imm } => match bin64(op, r!(a).i64(), imm) {
+                Ok(v) => {
+                    w!(dst, Reg::from_i64(v));
+                    pc += 1;
+                }
+                Err(t) => {
+                    sync_state!(pc + 1);
+                    return HotExit::Trap(t);
+                }
+            },
+            BcOp::IntCmp32 { dst, op, a, b } => {
+                w!(
+                    dst,
+                    Reg::from_i32(i32::from(cmp32(op, r!(a).i32(), r!(b).i32())))
+                );
+                pc += 1;
+            }
+            BcOp::IntCmp64 { dst, op, a, b } => {
+                w!(
+                    dst,
+                    Reg::from_i32(i32::from(cmp64(op, r!(a).i64(), r!(b).i64())))
+                );
+                pc += 1;
+            }
+            BcOp::IntCmpImm32 { dst, op, a, imm } => {
+                w!(dst, Reg::from_i32(i32::from(cmp32(op, r!(a).i32(), imm))));
+                pc += 1;
+            }
+            BcOp::IntCmpImm64 { dst, op, a, imm } => {
+                w!(dst, Reg::from_i32(i32::from(cmp64(op, r!(a).i64(), imm))));
+                pc += 1;
+            }
+            BcOp::IntUn32 { dst, op, a } => {
+                w!(dst, Reg::from_i32(intun32(op, r!(a).i32())));
+                pc += 1;
+            }
+            BcOp::IntUn64 { dst, op, a } => {
+                w!(dst, Reg::from_i64(intun64(op, r!(a).i64())));
+                pc += 1;
+            }
+            BcOp::Eqz32 { dst, a } => {
+                w!(dst, Reg::from_i32(i32::from(r!(a).i32() == 0)));
+                pc += 1;
+            }
+            BcOp::Eqz64 { dst, a } => {
+                w!(dst, Reg::from_i32(i32::from(r!(a).i64() == 0)));
+                pc += 1;
+            }
+            BcOp::Convert { dst, op, a } => {
+                w!(dst, convert(op, r!(a)));
+                pc += 1;
+            }
+            BcOp::Select { dst, cond, a, b } => {
+                let chosen = if r!(cond).i32() != 0 { r!(a) } else { r!(b) };
+                w!(dst, chosen);
+                pc += 1;
+            }
+
+            // ---- Hot specialized linear memory ----
+            BcOp::Load32 { dst, addr, offset } => {
+                let a = r!(addr).u64();
+                let v = if let Some(fm) = fast_mem {
+                    let eff = match fm.window.checked(a, offset, 4) {
+                        Some(e) if e >= fm.null_guard => e,
+                        _ => {
+                            sync_state!(pc + 1);
+                            return HotExit::Trap(Trap::MemoryFault);
+                        }
+                    };
+                    Reg::from_i32(fm.region.read_word(eff, 4) as u32 as i32)
+                } else {
+                    hot_mem_try!(slow_load32(mem, a, offset))
+                };
+                w!(dst, v);
+                pc += 1;
+            }
+            BcOp::Load64 { dst, addr, offset } => {
+                let a = r!(addr).u64();
+                let v = if let Some(fm) = fast_mem {
+                    let eff = match fm.window.checked(a, offset, 8) {
+                        Some(e) if e >= fm.null_guard => e,
+                        _ => {
+                            sync_state!(pc + 1);
+                            return HotExit::Trap(Trap::MemoryFault);
+                        }
+                    };
+                    Reg::from_i64(fm.region.read_word(eff, 8) as i64)
+                } else {
+                    hot_mem_try!(slow_load64(mem, a, offset))
+                };
+                w!(dst, v);
+                pc += 1;
+            }
+            BcOp::Store32 { addr, val, offset } => {
+                let a = r!(addr).u64();
+                let v = r!(val).0 as u64;
+                if let Some(fm) = fast_mem {
+                    if fm.write_fast {
+                        let eff = match fm.window.checked(a, offset, 4) {
+                            Some(e) if e >= fm.null_guard => e,
+                            _ => {
+                                sync_state!(pc + 1);
+                                return HotExit::Trap(Trap::MemoryFault);
+                            }
+                        };
+                        fm.region.write_word(eff, 4, v);
+                    } else {
+                        hot_mem_try!(slow_store32(mem, a, offset, v));
+                    }
+                } else {
+                    hot_mem_try!(slow_store32(mem, a, offset, v));
+                }
+                pc += 1;
+            }
+            BcOp::Store64 { addr, val, offset } => {
+                let a = r!(addr).u64();
+                let v = r!(val).0 as u64;
+                if let Some(fm) = fast_mem {
+                    if fm.write_fast {
+                        let eff = match fm.window.checked(a, offset, 8) {
+                            Some(e) if e >= fm.null_guard => e,
+                            _ => {
+                                sync_state!(pc + 1);
+                                return HotExit::Trap(Trap::MemoryFault);
+                            }
+                        };
+                        fm.region.write_word(eff, 8, v);
+                    } else {
+                        hot_mem_try!(slow_store64(mem, a, offset, v));
+                    }
+                } else {
+                    hot_mem_try!(slow_store64(mem, a, offset, v));
+                }
+                pc += 1;
+            }
+            BcOp::Load {
+                dst,
+                op,
+                addr,
+                offset,
+            } => {
+                let a = r!(addr).u64();
+                let v = hot_mem_try!(slow_load_any(mem, op, a, offset));
+                w!(dst, v);
+                pc += 1;
+            }
+            BcOp::Store {
+                op,
+                addr,
+                val,
+                offset,
+            } => {
+                let a = r!(addr).u64();
+                hot_mem_try!(slow_store_any(mem, op, a, offset, r!(val)));
+                pc += 1;
+            }
+
+            // ---- TLS ----
+            BcOp::VcpuTlsGet { dst } => {
+                w!(dst, Reg::from_i64(*carrier_tls));
+                pc += 1;
+            }
+            BcOp::VcpuTlsSet { val } => {
+                *carrier_tls = r!(val).i64();
+                pc += 1;
+            }
+
+            // ---- Control flow ----
+            BcOp::Br { edge } => {
+                let e = f.edges[edge as usize];
+                if e.is_back_edge {
+                    hot_safepoint!(pc);
+                }
+                state.apply_edge(&f.moves, base, &e);
+                pc = e.target_pc as usize;
+            }
+            BcOp::BrIf {
+                cond,
+                then_edge,
+                else_edge,
+            } => {
+                let edge_idx = if r!(cond).i32() != 0 {
+                    then_edge
+                } else {
+                    else_edge
+                };
+                let e = f.edges[edge_idx as usize];
+                if e.is_back_edge {
+                    hot_safepoint!(pc);
+                }
+                state.apply_edge(&f.moves, base, &e);
+                pc = e.target_pc as usize;
+            }
+            BcOp::BrTable {
+                idx,
+                edges_start,
+                edges_len,
+                default_edge,
+            } => {
+                let raw = r!(idx).i32() as u32;
+                let edge_idx = if raw < edges_len {
+                    edges_start + raw
+                } else {
+                    default_edge
+                };
+                let e = f.edges[edge_idx as usize];
+                if e.is_back_edge {
+                    hot_safepoint!(pc);
+                }
+                state.apply_edge(&f.moves, base, &e);
+                pc = e.target_pc as usize;
+            }
+
+            // ---- Same-unit direct / indirect calls & returns ----
+            BcOp::Call {
+                dst,
+                func,
+                args_start,
+                args_len,
+                ..
+            } => {
+                if !no_frame_units || (has_tierup && base_unlinked) {
+                    sync_state!(pc);
+                    return HotExit::ColdOp;
+                }
+                hot_safepoint!(pc);
+                if state.frames.len() >= max_call_depth {
+                    sync_state!(pc + 1);
+                    return HotExit::Trap(Trap::StackOverflow);
+                }
+                #[cfg(feature = "callprof")]
+                if base_unlinked {
+                    crate::callprof::hit(func);
+                }
+                state.frames.last_mut().unwrap().pc = (pc + 1) as u32;
+                let callee = &code.funcs[func as usize];
+                let new_base = base + f.num_regs as usize;
+                state.ensure_regs(new_base + callee.num_regs as usize);
+                let a_start = args_start as usize;
+                let a_len = args_len as usize;
+                let caller_args = &f.arg_regs;
+                for i in 0..a_len {
+                    let src_reg = caller_args[a_start + i] as usize;
+                    state.regs[new_base + i] = state.regs[base + src_reg];
+                }
+                state.frames.push(Frame {
+                    unit_id: cur_unit_id,
+                    func,
+                    pc: 0,
+                    num_regs: callee.num_regs,
+                    base_reg: new_base,
+                    ret_dst: base + dst as usize,
+                    invoke_flags: 0,
+                });
+                f = callee;
+                ops = &f.ops;
+                base = new_base;
+                pc = 0;
+            }
+            BcOp::CallIndirect {
+                dst,
+                expected_type,
+                idx,
+                args_start,
+                args_len,
+                ..
+            } => {
+                if !no_frame_units || has_tierup {
+                    sync_state!(pc);
+                    return HotExit::ColdOp;
+                }
+                let idx_val = r!(idx).i32();
+                let target = if let Some(tbl) = fn_table {
+                    tbl.resolve_indirect_same_unit(cur_unit_id, code, idx_val, expected_type)
+                } else {
+                    match code.resolve_indirect(idx_val, expected_type) {
+                        Some(func) => IndirectFast::SameUnit(func),
+                        None => IndirectFast::Trap,
+                    }
+                };
+                let func = match target {
+                    IndirectFast::SameUnit(func) => func,
+                    IndirectFast::CrossUnit => {
+                        sync_state!(pc);
+                        return HotExit::ColdOp;
+                    }
+                    IndirectFast::Trap => {
+                        hot_safepoint!(pc);
+                        sync_state!(pc + 1);
+                        return HotExit::Trap(Trap::IndirectCallType);
+                    }
+                };
+                hot_safepoint!(pc);
+                if state.frames.len() >= max_call_depth {
+                    sync_state!(pc + 1);
+                    return HotExit::Trap(Trap::StackOverflow);
+                }
+                #[cfg(feature = "callprof")]
+                if base_unlinked {
+                    crate::callprof::hit(func);
+                }
+                state.frames.last_mut().unwrap().pc = (pc + 1) as u32;
+                let callee = &code.funcs[func as usize];
+                let new_base = base + f.num_regs as usize;
+                state.ensure_regs(new_base + callee.num_regs as usize);
+                let a_start = args_start as usize;
+                let a_len = args_len as usize;
+                let caller_args = &f.arg_regs;
+                for i in 0..a_len {
+                    let src_reg = caller_args[a_start + i] as usize;
+                    state.regs[new_base + i] = state.regs[base + src_reg];
+                }
+                state.frames.push(Frame {
+                    unit_id: cur_unit_id,
+                    func,
+                    pc: 0,
+                    num_regs: callee.num_regs,
+                    base_reg: new_base,
+                    ret_dst: base + dst as usize,
+                    invoke_flags: 0,
+                });
+                f = callee;
+                ops = &f.ops;
+                base = new_base;
+                pc = 0;
+            }
+            BcOp::Return {
+                vals_start,
+                vals_len,
+            } => {
+                if state.frames.len() <= 1
+                    || !no_frame_units
+                    || has_setjmps
+                    || has_upcalls
+                    || has_tierup
+                {
+                    sync_state!(pc);
+                    return HotExit::ColdOp;
+                }
+                let finished = state.frames.pop().unwrap();
+                let v_start = vals_start as usize;
+                let v_len = vals_len as usize;
+                let ret_dst = finished.ret_dst;
+                let callee_args = &f.arg_regs;
+                for i in 0..v_len {
+                    let reg = callee_args[v_start + i] as usize;
+                    state.regs[ret_dst + i] = state.regs[base + reg];
+                }
+                let caller = *state.frames.last().unwrap();
+                f = &code.funcs[caller.func as usize];
+                ops = &f.ops;
+                base = caller.base_reg;
+                pc = caller.pc as usize;
+            }
+            BcOp::ReturnCall {
+                func,
+                args_start,
+                args_len,
+            } => {
+                if !no_frame_units || has_setjmps {
+                    sync_state!(pc);
+                    return HotExit::ColdOp;
+                }
+                hot_safepoint!(pc);
+                let callee = &code.funcs[func as usize];
+                let a_start = args_start as usize;
+                let a_len = args_len as usize;
+                let cur_args = &f.arg_regs;
+                state.scratch_moves.clear();
+                for i in 0..a_len {
+                    let src_reg = cur_args[a_start + i] as usize;
+                    state.scratch_moves.push(state.regs[base + src_reg]);
+                }
+                state.ensure_regs(base + callee.num_regs as usize);
+                for (i, &v) in state.scratch_moves.iter().enumerate() {
+                    state.regs[base + i] = v;
+                }
+                let fr = state.frames.last_mut().unwrap();
+                fr.func = func;
+                fr.pc = 0;
+                fr.num_regs = callee.num_regs;
+                f = callee;
+                ops = &f.ops;
+                pc = 0;
+            }
+
+            // ---- Cold ops: hand off cleanly to `step_inner` ----
+            _ => {
+                sync_state!(pc);
+                return HotExit::ColdOp;
+            }
+        }
+        if SINGLE_STEP {
+            sync_state!(pc);
+            return HotExit::SingleStep;
+        }
+    }
+}
+
+#[inline]
+fn poll_mask_of(state: &ExecStateInner) -> u64 {
+    if state.upcall_frames.len() >= MAX_SIG_HANDLER_NEST {
+        !PollFlags::UPCALL
+    } else {
+        u64::MAX
+    }
+}
+
+#[inline]
+fn charge_safepoint(
+    state: &mut ExecStateInner,
+    fuel: &mut FuelCell,
+    poll_word: &AtomicU64,
+    quantum: &mut u32,
+    restore_pc: u32,
+) -> Option<Step> {
+    let p = poll_word.load(Ordering::Relaxed) & poll_mask_of(state);
+    if p != 0 {
+        if let Some(fr) = state.frames.last_mut() {
+            fr.pc = restore_pc;
+        }
+        return Some(Step::Yield(YieldReason::Poll(PollFlags(p))));
+    }
+    if *quantum == 0 {
+        if let Some(fr) = state.frames.last_mut() {
+            fr.pc = restore_pc;
+        }
+        return Some(Step::Yield(YieldReason::Quantum));
+    }
+    if !fuel.charge_one() {
+        if let Some(fr) = state.frames.last_mut() {
+            fr.pc = restore_pc;
+        }
+        return Some(Step::Yield(YieldReason::FuelRefill));
+    }
+    if let Some(ref mut tu) = state.tierup {
+        tu.work = tu.work.wrapping_add(1);
+    }
+    *quantum -= 1;
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_inner<const SINGLE_STEP: bool>(
     code: &Code,
     fn_table: Option<&BytecodeFnTable>,
-    state: &mut ExecState,
+    state: &mut ExecStateInner,
     mem: &MemView<'_>,
     fuel: &mut FuelCell,
     poll_word: &AtomicU64,
@@ -1720,17 +2660,9 @@ fn step_inner<const SINGLE_STEP: bool>(
 ) -> Step {
     let mut quantum = cfg.quantum.max(1);
 
-    let poll_mask = |state: &ExecState| -> u64 {
-        if state.upcall_frames.len() >= MAX_SIG_HANDLER_NEST {
-            !PollFlags::UPCALL
-        } else {
-            u64::MAX
-        }
-    };
-
     // Charge initial entry safepoint once before running the first instruction.
     if state.entry_pending_safepoint {
-        let p = poll_word.load(Ordering::Relaxed) & poll_mask(state);
+        let p = poll_word.load(Ordering::Relaxed) & poll_mask_of(state);
         if p != 0 {
             return Step::Yield(YieldReason::Poll(PollFlags(p)));
         }
@@ -1740,655 +2672,56 @@ fn step_inner<const SINGLE_STEP: bool>(
         state.entry_pending_safepoint = false;
     }
 
-    macro_rules! safepoint {
-        ($restore_pc:expr) => {{
-            let p = poll_word.load(Ordering::Relaxed) & poll_mask(state);
-            if p != 0 {
-                if let Some(fr) = state.frames.last_mut() {
-                    fr.pc = $restore_pc;
-                }
-                return Step::Yield(YieldReason::Poll(PollFlags(p)));
-            }
-            if quantum == 0 {
-                if let Some(fr) = state.frames.last_mut() {
-                    fr.pc = $restore_pc;
-                }
-                return Step::Yield(YieldReason::Quantum);
-            }
-            if !fuel.charge_one() {
-                if let Some(fr) = state.frames.last_mut() {
-                    fr.pc = $restore_pc;
-                }
-                return Step::Yield(YieldReason::FuelRefill);
-            }
-            if let Some(ref mut tu) = state.tierup {
-                tu.work = tu.work.wrapping_add(1);
-            }
-            #[allow(unused_assignments)]
-            {
-                quantum -= 1;
-            }
-        }};
-    }
-
     loop {
-        let (cur_unit_code, cur_unit_id, func_idx, pc, base) = {
-            let Some(frame) = state.frames.last_mut() else {
-                return Step::Finished(ContextExit::Returned(Vec::new()));
-            };
+        if state.frames.is_empty() {
+            return Step::Finished(ContextExit::Returned(Vec::new()));
+        }
+        if !state.frame_units.is_empty() {
+            if let Some(step) = step_non_base::<SINGLE_STEP>(
+                code,
+                fn_table,
+                state,
+                mem,
+                fuel,
+                poll_word,
+                carrier_tls,
+                &mut quantum,
+                cfg.max_call_depth,
+            ) {
+                return step;
+            }
+            continue;
+        }
+
+        match run_hot::<SINGLE_STEP>(
+            code,
+            0,
+            fn_table,
+            state,
+            mem,
+            fuel,
+            poll_word,
+            carrier_tls,
+            &mut quantum,
+            cfg.max_call_depth,
+        ) {
+            HotExit::ColdOp => {}
+            HotExit::Yield(r) => return Step::Yield(r),
+            HotExit::Trap(t) => return Step::Finished(ContextExit::Trapped(t)),
+            HotExit::PageFault(addr) => return Step::PageFault { addr },
+            HotExit::SingleStep => return Step::Yield(YieldReason::Quantum),
+        }
+
+        let (func_idx, pc, base) = {
+            let frame = state.frames.last_mut().unwrap();
             let func_idx = frame.func as usize;
             let pc = frame.pc;
             let base = frame.base_reg;
             frame.pc = pc + 1;
-            (frame.unit_code.clone(), frame.unit_id, func_idx, pc, base)
+            (func_idx, pc, base)
         };
-
-        let cur_code: &Code = cur_unit_code.as_deref().unwrap_or(code);
-        let f = &cur_code.funcs[func_idx];
-        let op = &f.ops[pc as usize];
-
-        macro_rules! r {
-            ($idx:expr) => {
-                state.regs[base + ($idx) as usize]
-            };
-        }
-        macro_rules! w {
-            ($idx:expr, $val:expr) => {
-                state.regs[base + ($idx) as usize] = $val
-            };
-        }
-
-        macro_rules! mem_try {
-            ($expr:expr) => {
-                match $expr {
-                    Ok(v) => v,
-                    Err(MemErr::Trap(t)) => return Step::Finished(ContextExit::Trapped(t)),
-                    Err(MemErr::PageFault(addr)) => {
-                        if let Some(fr) = state.frames.last_mut() {
-                            fr.pc = pc;
-                        }
-                        return Step::PageFault { addr };
-                    }
-                }
-            };
-        }
-
-        match *op {
-            // ---- Constants & refs ----
-            BcOp::ConstI32 { dst, val } => w!(dst, Reg::from_i32(val)),
-            BcOp::ConstI64 { dst, val } => w!(dst, Reg::from_i64(val)),
-            BcOp::ConstF32 { dst, bits } => w!(dst, Reg::from_f32_bits(bits)),
-            BcOp::ConstF64 { dst, bits } => w!(dst, Reg::from_f64_bits(bits)),
-            BcOp::ConstV128 { dst, bytes } => w!(dst, Reg::from_v128(bytes)),
-            BcOp::RefFunc { dst, func } => w!(dst, Reg::from_i32(func as i32)),
-
-            // ---- Scalar integers ----
-            BcOp::IntBin32 { dst, op, a, b } => match bin32(op, r!(a).i32(), r!(b).i32()) {
-                Ok(v) => w!(dst, Reg::from_i32(v)),
-                Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-            },
-            BcOp::IntBin64 { dst, op, a, b } => match bin64(op, r!(a).i64(), r!(b).i64()) {
-                Ok(v) => w!(dst, Reg::from_i64(v)),
-                Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-            },
-            BcOp::IntBinImm32 { dst, op, a, imm } => match bin32(op, r!(a).i32(), imm) {
-                Ok(v) => w!(dst, Reg::from_i32(v)),
-                Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-            },
-            BcOp::IntBinImm64 { dst, op, a, imm } => match bin64(op, r!(a).i64(), imm) {
-                Ok(v) => w!(dst, Reg::from_i64(v)),
-                Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-            },
-            BcOp::IntCmp32 { dst, op, a, b } => {
-                w!(
-                    dst,
-                    Reg::from_i32(i32::from(cmp32(op, r!(a).i32(), r!(b).i32())))
-                )
-            }
-            BcOp::IntCmp64 { dst, op, a, b } => {
-                w!(
-                    dst,
-                    Reg::from_i32(i32::from(cmp64(op, r!(a).i64(), r!(b).i64())))
-                )
-            }
-            BcOp::IntCmpImm32 { dst, op, a, imm } => {
-                w!(dst, Reg::from_i32(i32::from(cmp32(op, r!(a).i32(), imm))))
-            }
-            BcOp::IntCmpImm64 { dst, op, a, imm } => {
-                w!(dst, Reg::from_i32(i32::from(cmp64(op, r!(a).i64(), imm))))
-            }
-            BcOp::IntUn32 { dst, op, a } => w!(dst, Reg::from_i32(intun32(op, r!(a).i32()))),
-            BcOp::IntUn64 { dst, op, a } => w!(dst, Reg::from_i64(intun64(op, r!(a).i64()))),
-            BcOp::Eqz32 { dst, a } => w!(dst, Reg::from_i32(i32::from(r!(a).i32() == 0))),
-            BcOp::Eqz64 { dst, a } => w!(dst, Reg::from_i32(i32::from(r!(a).i64() == 0))),
-            BcOp::Convert { dst, op, a } => w!(dst, convert(op, r!(a))),
-            BcOp::Select { dst, cond, a, b } => {
-                let chosen = if r!(cond).i32() != 0 { r!(a) } else { r!(b) };
-                w!(dst, chosen);
-            }
-
-            // ---- Scalar floats ----
-            BcOp::FBin32 { dst, op, a, b } => {
-                w!(dst, Reg::from_f32(fbin32(op, r!(a).f32(), r!(b).f32())))
-            }
-            BcOp::FBin64 { dst, op, a, b } => {
-                w!(dst, Reg::from_f64(fbin64(op, r!(a).f64(), r!(b).f64())))
-            }
-            BcOp::FUn32 { dst, op, a } => w!(dst, Reg::from_f32(fun32(op, r!(a).f32()))),
-            BcOp::FUn64 { dst, op, a } => w!(dst, Reg::from_f64(fun64(op, r!(a).f64()))),
-            BcOp::Fma32 { dst, a, b, c } => {
-                w!(
-                    dst,
-                    Reg::from_f32(libm::fmaf(r!(a).f32(), r!(b).f32(), r!(c).f32()))
-                )
-            }
-            BcOp::Fma64 { dst, a, b, c } => {
-                w!(
-                    dst,
-                    Reg::from_f64(libm::fma(r!(a).f64(), r!(b).f64(), r!(c).f64()))
-                )
-            }
-            BcOp::FCmp32 { dst, op, a, b } => {
-                w!(
-                    dst,
-                    Reg::from_i32(i32::from(fcmp32(op, r!(a).f32(), r!(b).f32())))
-                )
-            }
-            BcOp::FCmp64 { dst, op, a, b } => {
-                w!(
-                    dst,
-                    Reg::from_i32(i32::from(fcmp64(op, r!(a).f64(), r!(b).f64())))
-                )
-            }
-            BcOp::FToISat { dst, op, a } => w!(dst, fto_i_sat(op, r!(a))),
-            BcOp::FToITrap { dst, op, a } => match fto_i_trap(op, r!(a)) {
-                Ok(v) => w!(dst, v),
-                Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-            },
-            BcOp::IToF { dst, op, a } => w!(dst, i_to_f(op, r!(a))),
-            BcOp::Cast { dst, op, a } => w!(dst, cast(op, r!(a))),
-
-            // ---- Linear memory ----
-            BcOp::Load {
-                dst,
-                op,
-                addr,
-                offset,
-            } => {
-                let width = op.info().2;
-                let (region, eff) = mem_try!(mem.check_read(r!(addr).u64(), offset, width));
-                w!(dst, load_val(mem, region, eff, op));
-            }
-            BcOp::Store {
-                op,
-                addr,
-                val,
-                offset,
-            } => {
-                let width = op.info().2;
-                let (region, eff) = mem_try!(mem.check_write(r!(addr).u64(), offset, width));
-                store_val(mem, region, eff, op, r!(val));
-            }
-            BcOp::MemCopy {
-                dst_addr,
-                src_addr,
-                len,
-            }
-            | BcOp::MemMove {
-                dst_addr,
-                src_addr,
-                len,
-            } => {
-                let d = r!(dst_addr).u64();
-                let s = r!(src_addr).u64();
-                let n = r!(len).u64();
-                mem_try!(mem.check_span(s, n, false));
-                let region = mem_try!(mem.check_span(d, n, true));
-                if n > 0 {
-                    mem.copy_within_raw(region, d, s, n);
-                }
-            }
-            BcOp::MemFill { dst_addr, val, len } => {
-                let d = r!(dst_addr).u64();
-                let b = r!(val).i32() as u8;
-                let n = r!(len).u64();
-                let region = mem_try!(mem.check_span(d, n, true));
-                if n > 0 {
-                    mem.fill_raw(region, d, n, b);
-                }
-            }
-
-            // ---- Atomics, futex, TLS ----
-            BcOp::AtomicLoad {
-                dst,
-                ty,
-                addr,
-                offset,
-            } => {
-                let width = atomic_width(ty);
-                let a = r!(addr).u64();
-                if a.checked_add(offset)
-                    .is_none_or(|e| e % u64::from(width) != 0)
-                {
-                    return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
-                }
-                let (region, eff) = mem_try!(mem.check_read(a, offset, width));
-                let v = mem.atomic_load_raw(region, eff, width);
-                w!(
-                    dst,
-                    match ty {
-                        IntTy::I32 => Reg::from_i32(v as u32 as i32),
-                        IntTy::I64 => Reg::from_i64(v as i64),
-                    }
-                );
-            }
-            BcOp::AtomicStore {
-                ty,
-                addr,
-                val,
-                offset,
-            } => {
-                let width = atomic_width(ty);
-                let a = r!(addr).u64();
-                if a.checked_add(offset)
-                    .is_none_or(|e| e % u64::from(width) != 0)
-                {
-                    return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
-                }
-                let (region, eff) = mem_try!(mem.check_write(a, offset, width));
-                mem.atomic_store_raw(region, eff, width, r!(val).u64());
-            }
-            BcOp::AtomicRmw {
-                dst,
-                ty,
-                op,
-                addr,
-                val,
-                offset,
-            } => {
-                let width = atomic_width(ty);
-                let a = r!(addr).u64();
-                if a.checked_add(offset)
-                    .is_none_or(|e| e % u64::from(width) != 0)
-                {
-                    return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
-                }
-                let (region, eff) = mem_try!(mem.check_write(a, offset, width));
-                let old = mem.atomic_rmw_raw(region, eff, width, op, r!(val).u64());
-                w!(
-                    dst,
-                    match ty {
-                        IntTy::I32 => Reg::from_i32(old as u32 as i32),
-                        IntTy::I64 => Reg::from_i64(old as i64),
-                    }
-                );
-            }
-            BcOp::AtomicCmpxchg {
-                dst,
-                ty,
-                addr,
-                expected,
-                replacement,
-                offset,
-            } => {
-                let width = atomic_width(ty);
-                let a = r!(addr).u64();
-                if a.checked_add(offset)
-                    .is_none_or(|e| e % u64::from(width) != 0)
-                {
-                    return Step::Finished(ContextExit::Trapped(Trap::MemoryFault));
-                }
-                let (region, eff) = mem_try!(mem.check_write(a, offset, width));
-                let old = mem.atomic_cmpxchg_raw(
-                    region,
-                    eff,
-                    width,
-                    r!(expected).u64(),
-                    r!(replacement).u64(),
-                );
-                w!(
-                    dst,
-                    match ty {
-                        IntTy::I32 => Reg::from_i32(old as u32 as i32),
-                        IntTy::I64 => Reg::from_i64(old as i64),
-                    }
-                );
-            }
-            BcOp::AtomicFence { order } => {
-                let ord = match order {
-                    IrOrdering::Relaxed => None,
-                    IrOrdering::Acquire => Some(Ordering::Acquire),
-                    IrOrdering::Release => Some(Ordering::Release),
-                    IrOrdering::AcqRel => Some(Ordering::AcqRel),
-                    IrOrdering::SeqCst => Some(Ordering::SeqCst),
-                };
-                if let Some(o) = ord {
-                    core::sync::atomic::fence(o);
-                }
-            }
-            BcOp::MemoryWait {
-                dst,
-                ty,
-                addr,
-                expected,
-                timeout,
-            } => {
-                let width = atomic_width(ty);
-                let eff = match mem.check_read(r!(addr).u64(), 0, width) {
-                    Ok((_, eff)) if eff % u64::from(width) == 0 => eff,
-                    _ => return Step::Finished(ContextExit::Trapped(Trap::MemoryFault)),
-                };
-                let exp = match ty {
-                    IntTy::I32 => r!(expected).i32() as u32 as i64,
-                    IntTy::I64 => r!(expected).i64(),
-                };
-                let timeout_ns = r!(timeout).i64();
-                state.pending = Some(PendingResult {
-                    base_reg: base,
-                    dst_reg: dst,
-                    count: 1,
-                    op_pc: pc,
-                });
-                return Step::FutexWait {
-                    addr: eff,
-                    expected: exp,
-                    width64: ty == IntTy::I64,
-                    timeout_ns,
-                };
-            }
-            BcOp::MemoryNotify { dst, addr, count } => {
-                let eff = match mem.confine_for_notify(r!(addr).u64()) {
-                    Ok(eff) => eff,
-                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
-                };
-                let c = r!(count).i32() as u32;
-                state.pending = Some(PendingResult {
-                    base_reg: base,
-                    dst_reg: dst,
-                    count: 1,
-                    op_pc: pc,
-                });
-                return Step::FutexNotify {
-                    addr: eff,
-                    count: c,
-                };
-            }
-            BcOp::VcpuTlsGet { dst } => w!(dst, Reg::from_i64(*carrier_tls)),
-            BcOp::VcpuTlsSet { val } => *carrier_tls = r!(val).i64(),
-
-            // ---- Threads & fibers ----
-            BcOp::ThreadSpawn {
-                dst,
-                func,
-                arg0,
-                arg1,
-            } => {
-                let a0 = r!(arg0).i64();
-                let a1 = r!(arg1).i64();
-                state.pending = Some(PendingResult {
-                    base_reg: base,
-                    dst_reg: dst,
-                    count: 1,
-                    op_pc: pc,
-                });
-                return Step::ThreadSpawn {
-                    unit_id: cur_unit_id,
-                    func_idx: func,
-                    arg0: a0,
-                    arg1: a1,
-                };
-            }
-            BcOp::ThreadJoin { dst, handle } => {
-                let h = r!(handle).i32();
-                state.pending = Some(PendingResult {
-                    base_reg: base,
-                    dst_reg: dst,
-                    count: 2,
-                    op_pc: pc,
-                });
-                return Step::ThreadJoin { handle: h };
-            }
-            BcOp::ContNew { dst, func, arg0 } => {
-                let func_idx = r!(func).i32() as u32;
-                let a0 = r!(arg0).i64();
-                state.pending = Some(PendingResult {
-                    base_reg: base,
-                    dst_reg: dst,
-                    count: 1,
-                    op_pc: pc,
-                });
-                return Step::FiberNew { func_idx, arg0: a0 };
-            }
-            BcOp::ContResume { dst, k, arg, block } => {
-                safepoint!(pc);
-                let handle = r!(k).i64();
-                let val = r!(arg).i64();
-                state.pending = Some(PendingResult {
-                    base_reg: base,
-                    dst_reg: dst,
-                    count: 2,
-                    op_pc: pc,
-                });
-                return Step::FiberResume { handle, val, block };
-            }
-            BcOp::Suspend { dst, val } => {
-                let v = r!(val).i64();
-                state.pending = Some(PendingResult {
-                    base_reg: base,
-                    dst_reg: dst,
-                    count: 1,
-                    op_pc: pc,
-                });
-                return Step::FiberSuspend { val: v };
-            }
-
-            // ---- Intra-Context setjmp/longjmp ----
-            BcOp::SetJmp { dst, buf } => {
-                let (region, eff) = mem_try!(mem.check_write(r!(buf).u64(), 0, 8));
-                let token = state.next_setjmp_token;
-                state.next_setjmp_token = state.next_setjmp_token.wrapping_add(1).max(1);
-                mem.write_word_raw(region, eff, 8, token);
-                let frame_depth = state.frames.len();
-                let saved_regs = state.regs[base..base + f.num_regs as usize].to_vec();
-                state.setjmps.push(SetJmpCheckpoint {
-                    token,
-                    frame_depth,
-                    resume_pc: pc + 1,
-                    dst_reg: base + dst as usize,
-                    saved_regs,
-                });
-                w!(dst, Reg::from_i32(0));
-            }
-            BcOp::LongJmp { buf, val } => {
-                let (region, eff) = mem_try!(mem.check_read(r!(buf).u64(), 0, 8));
-                let token = mem.read_word_raw(region, eff, 8);
-                let jump_val = {
-                    let v = r!(val).i32();
-                    if v == 0 {
-                        1
-                    } else {
-                        v
-                    }
-                };
-                let Some(pos) = state.setjmps.iter().rposition(|c| c.token == token) else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                let cp = state.setjmps[pos].clone();
-                if cp.frame_depth == 0
-                    || cp.frame_depth > state.frames.len()
-                    || state.crosses_jit_invoke(cp.frame_depth)
-                {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                }
-                // Discard any checkpoints deeper than the target frame, keep target reusable.
-                state.setjmps.truncate(pos + 1);
-                let crossed_upcalls = state
-                    .upcall_frames
-                    .iter()
-                    .filter(|&&d| d > cp.frame_depth)
-                    .count() as u32;
-                state.upcall_frames.retain(|&d| d <= cp.frame_depth);
-                if let Some(ref mut tu) = state.tierup {
-                    tu.leave_interp(cp.frame_depth + 1);
-                }
-                state.frames.truncate(cp.frame_depth);
-                let target_frame = state.frames.last_mut().unwrap();
-                let target_base = target_frame.base_reg;
-                target_frame.pc = cp.resume_pc;
-                state.regs.truncate(target_base + cp.saved_regs.len());
-                state.regs[target_base..target_base + cp.saved_regs.len()]
-                    .copy_from_slice(&cp.saved_regs);
-                state.regs[cp.dst_reg] = Reg::from_i32(jump_val);
-                if crossed_upcalls > 0 {
-                    return Step::UpcallFinished(crossed_upcalls);
-                }
-            }
-
-            // ---- Calls & capability dispatch ----
-            BcOp::Call {
-                dst,
-                nresults,
-                func,
-                args_start,
-                args_len,
-            } => {
-                safepoint!(pc);
-                let a_start = args_start as usize;
-                let a_len = args_len as usize;
-                let is_base_unlinked = cur_unit_id == 0 && fn_table.is_none_or(|t| !t.is_linked());
-                if is_base_unlinked {
-                    if let Some(ref tu) = state.tierup {
-                        if tu.should_tierup(func) {
-                            let mut args = Vec::with_capacity(a_len);
-                            for i in 0..a_len {
-                                let src_reg = f.arg_regs[a_start + i] as usize;
-                                args.push(state.regs[base + src_reg].i64());
-                            }
-                            state.pending = Some(PendingResult {
-                                base_reg: base,
-                                dst_reg: dst,
-                                count: nresults,
-                                op_pc: pc,
-                            });
-                            return Step::TierUp {
-                                module: tu.module,
-                                func,
-                                args: args.into_boxed_slice(),
-                            };
-                        }
-                    }
-                }
-                if state.frames.len() >= cfg.max_call_depth {
-                    return Step::Finished(ContextExit::Trapped(Trap::StackOverflow));
-                }
-                #[cfg(feature = "callprof")]
-                if is_base_unlinked {
-                    crate::callprof::hit(func);
-                }
-                let callee = &cur_code.funcs[func as usize];
-                let new_base = state.regs.len();
-                state
-                    .regs
-                    .resize(new_base + callee.num_regs as usize, Reg::default());
-                for i in 0..a_len {
-                    let src_reg = f.arg_regs[a_start + i] as usize;
-                    state.regs[new_base + i] = state.regs[base + src_reg];
-                }
-                state.frames.push(Frame {
-                    unit_code: cur_unit_code.clone(),
-                    unit_id: cur_unit_id,
-                    func,
-                    pc: 0,
-                    base_reg: new_base,
-                    ret_dst: base + dst as usize,
-                    invoke_flags: 0,
-                });
-                if is_base_unlinked {
-                    if let Some(ref mut tu) = state.tierup {
-                        if tu.samples_interp(func) {
-                            tu.enter_interp(state.frames.len(), func);
-                        }
-                    }
-                }
-            }
-            BcOp::CallIndirect {
-                dst,
-                nresults,
-                expected_type,
-                idx,
-                args_start,
-                args_len,
-            } => {
-                safepoint!(pc);
-                let resolved = if let Some(tbl) = fn_table {
-                    tbl.resolve_indirect(r!(idx).i32(), expected_type)
-                } else {
-                    code.resolve_indirect(r!(idx).i32(), expected_type)
-                        .map(|func| (None, 0, func))
-                };
-                let Some((target_unit_code, target_unit_id, func)) = resolved else {
-                    return Step::Finished(ContextExit::Trapped(Trap::IndirectCallType));
-                };
-                let a_start = args_start as usize;
-                let a_len = args_len as usize;
-                let is_base_unlinked =
-                    target_unit_id == 0 && fn_table.is_none_or(|t| !t.is_linked());
-                if is_base_unlinked {
-                    if let Some(ref tu) = state.tierup {
-                        if tu.should_tierup(func) {
-                            let mut args = Vec::with_capacity(a_len);
-                            for i in 0..a_len {
-                                let src_reg = f.arg_regs[a_start + i] as usize;
-                                args.push(state.regs[base + src_reg].i64());
-                            }
-                            state.pending = Some(PendingResult {
-                                base_reg: base,
-                                dst_reg: dst,
-                                count: nresults,
-                                op_pc: pc,
-                            });
-                            return Step::TierUp {
-                                module: tu.module,
-                                func,
-                                args: args.into_boxed_slice(),
-                            };
-                        }
-                    }
-                }
-                if state.frames.len() >= cfg.max_call_depth {
-                    return Step::Finished(ContextExit::Trapped(Trap::StackOverflow));
-                }
-                #[cfg(feature = "callprof")]
-                if is_base_unlinked {
-                    crate::callprof::hit(func);
-                }
-                let target_code: &Code = target_unit_code.as_deref().unwrap_or(code);
-                let callee = &target_code.funcs[func as usize];
-                let new_base = state.regs.len();
-                state
-                    .regs
-                    .resize(new_base + callee.num_regs as usize, Reg::default());
-                for i in 0..a_len {
-                    let src_reg = f.arg_regs[a_start + i] as usize;
-                    state.regs[new_base + i] = state.regs[base + src_reg];
-                }
-                state.frames.push(Frame {
-                    unit_code: target_unit_code,
-                    unit_id: target_unit_id,
-                    func,
-                    pc: 0,
-                    base_reg: new_base,
-                    ret_dst: base + dst as usize,
-                    invoke_flags: 0,
-                });
-                if is_base_unlinked {
-                    if let Some(ref mut tu) = state.tierup {
-                        if tu.samples_interp(func) {
-                            tu.enter_interp(state.frames.len(), func);
-                        }
-                    }
-                }
-            }
+        let f = &code.funcs[func_idx];
+        match f.ops[pc as usize] {
             BcOp::CapCall {
                 dst,
                 nresults,
@@ -2398,15 +2731,18 @@ fn step_inner<const SINGLE_STEP: bool>(
                 args_start,
                 args_len,
             } => {
-                let h = handle.map(|hr| r!(hr).i32()).unwrap_or(0);
-                let mut args = [0i64; MAX_CAP_ARGS];
+                let h = if handle == CAP_NO_HANDLE {
+                    0
+                } else {
+                    state.regs[base + handle as usize].i32()
+                };
                 let a_start = args_start as usize;
                 let a_len = (args_len as usize).min(MAX_CAP_ARGS);
-                for (i, slot) in args.iter_mut().take(a_len).enumerate() {
+                for i in 0..a_len {
                     let src_reg = f.arg_regs[a_start + i] as usize;
-                    *slot = state.regs[base + src_reg].i64();
+                    state.cap_args[i] = state.regs[base + src_reg].i64();
                 }
-                let eff_op = if let Some(got) = fn_table.and_then(|t| t.linked_got(cur_unit_id)) {
+                let eff_op = if let Some(got) = fn_table.and_then(|t| t.linked_got(0)) {
                     remap_pic_cap_op(got, type_id, cap_op)
                 } else {
                     cap_op
@@ -2421,416 +2757,644 @@ fn step_inner<const SINGLE_STEP: bool>(
                     handle: h,
                     type_id,
                     op: eff_op,
-                    args,
                     nargs: a_len as u8,
                     nresults,
                 };
             }
-
-            // ---- Terminators ----
-            BcOp::Br { edge } => {
-                let e = &f.edges[edge as usize];
-                if e.is_back_edge {
-                    safepoint!(pc);
+            BcOp::ContResume { dst, k, arg, block } => {
+                if let Some(y) = charge_safepoint(state, fuel, poll_word, &mut quantum, pc) {
+                    return y;
                 }
-                let target_pc = e.target_pc;
-                state.apply_edge(f, base, e);
-                state.frames.last_mut().unwrap().pc = target_pc;
+                let handle = state.regs[base + k as usize].i64();
+                let val = state.regs[base + arg as usize].i64();
+                state.pending = Some(PendingResult {
+                    base_reg: base,
+                    dst_reg: dst,
+                    count: 2,
+                    op_pc: pc,
+                });
+                return Step::FiberResume { handle, val, block };
             }
-            BcOp::BrIf {
-                cond,
-                then_edge,
-                else_edge,
+            BcOp::Suspend { dst, val } => {
+                let v = state.regs[base + val as usize].i64();
+                state.pending = Some(PendingResult {
+                    base_reg: base,
+                    dst_reg: dst,
+                    count: 1,
+                    op_pc: pc,
+                });
+                return Step::FiberSuspend { val: v };
+            }
+            BcOp::MemoryWait {
+                dst,
+                ty,
+                addr,
+                expected,
+                timeout,
             } => {
-                let edge_idx = if r!(cond).i32() != 0 {
-                    then_edge
-                } else {
-                    else_edge
+                let width = atomic_width(ty);
+                let eff = match mem.check_read(state.regs[base + addr as usize].u64(), 0, width) {
+                    Ok((_, eff)) if eff % u64::from(width) == 0 => eff,
+                    _ => return Step::Finished(ContextExit::Trapped(Trap::MemoryFault)),
                 };
-                let e = &f.edges[edge_idx as usize];
-                if e.is_back_edge {
-                    safepoint!(pc);
-                }
-                let target_pc = e.target_pc;
-                state.apply_edge(f, base, e);
-                state.frames.last_mut().unwrap().pc = target_pc;
-            }
-            BcOp::BrTable {
-                idx,
-                edges_start,
-                edges_len,
-                default_edge,
-            } => {
-                let raw = r!(idx).i32() as u32;
-                let edge_idx = if raw < edges_len {
-                    edges_start + raw
-                } else {
-                    default_edge
+                let exp = match ty {
+                    IntTy::I32 => state.regs[base + expected as usize].i32() as u32 as i64,
+                    IntTy::I64 => state.regs[base + expected as usize].i64(),
                 };
-                let e = &f.edges[edge_idx as usize];
-                if e.is_back_edge {
-                    safepoint!(pc);
-                }
-                let target_pc = e.target_pc;
-                state.apply_edge(f, base, e);
-                state.frames.last_mut().unwrap().pc = target_pc;
+                let timeout_ns = state.regs[base + timeout as usize].i64();
+                state.pending = Some(PendingResult {
+                    base_reg: base,
+                    dst_reg: dst,
+                    count: 1,
+                    op_pc: pc,
+                });
+                return Step::FutexWait {
+                    addr: eff,
+                    expected: exp,
+                    width64: ty == IntTy::I64,
+                    timeout_ns,
+                };
             }
-            BcOp::Return {
-                vals_start,
-                vals_len,
-            } => {
-                let popped_depth = state.frames.len();
-                let finished = state.frames.pop().unwrap();
-                // Prune any setjmp checkpoints created in the returning frame.
-                let new_depth = state.frames.len();
-                state.setjmps.retain(|c| c.frame_depth <= new_depth);
-                if let Some(ref mut tu) = state.tierup {
-                    tu.leave_interp(popped_depth);
+            BcOp::MemoryNotify { dst, addr, count } => {
+                let eff = match mem.confine_for_notify(state.regs[base + addr as usize].u64()) {
+                    Ok(eff) => eff,
+                    Err(t) => return Step::Finished(ContextExit::Trapped(t)),
+                };
+                let c = state.regs[base + count as usize].i32() as u32;
+                state.pending = Some(PendingResult {
+                    base_reg: base,
+                    dst_reg: dst,
+                    count: 1,
+                    op_pc: pc,
+                });
+                return Step::FutexNotify {
+                    addr: eff,
+                    count: c,
+                };
+            }
+            op => {
+                if let Some(step) = step_cold_op(
+                    code,
+                    None,
+                    0,
+                    fn_table,
+                    state,
+                    mem,
+                    fuel,
+                    poll_word,
+                    &mut quantum,
+                    cfg.max_call_depth,
+                    func_idx,
+                    pc,
+                    base,
+                    op,
+                ) {
+                    return step;
                 }
-
-                if state.upcall_frames.last() == Some(&popped_depth) {
-                    state.upcall_frames.pop();
-                    state.regs.truncate(base);
-                    return Step::UpcallFinished(1);
+                if SINGLE_STEP {
+                    return Step::Yield(YieldReason::Quantum);
                 }
+            }
+        }
+    }
+}
 
-                let v_start = vals_start as usize;
-                let v_len = vals_len as usize;
-                if state.frames.is_empty() {
-                    if state.is_fiber {
-                        let val = if v_len > 0 {
-                            let reg = f.arg_regs[v_start] as usize;
-                            state.regs[base + reg].i64()
-                        } else {
-                            0
-                        };
-                        state.regs.clear();
-                        return Step::FiberReturn { val };
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn step_non_base<const SINGLE_STEP: bool>(
+    code: &Code,
+    fn_table: Option<&BytecodeFnTable>,
+    state: &mut ExecStateInner,
+    mem: &MemView<'_>,
+    fuel: &mut FuelCell,
+    poll_word: &AtomicU64,
+    carrier_tls: &mut i64,
+    quantum: &mut u32,
+    max_call_depth: usize,
+) -> Option<Step> {
+    let top_idx = state.frames.len() - 1;
+    let cur_unit_code = state.frame_unit_arc(top_idx);
+    let cur_unit_id = state.frames[top_idx].unit_id;
+    let cur_code: &Code = cur_unit_code.as_deref().unwrap_or(code);
+
+    match run_hot::<SINGLE_STEP>(
+        cur_code,
+        cur_unit_id,
+        fn_table,
+        state,
+        mem,
+        fuel,
+        poll_word,
+        carrier_tls,
+        quantum,
+        max_call_depth,
+    ) {
+        HotExit::ColdOp => {}
+        HotExit::Yield(r) => return Some(Step::Yield(r)),
+        HotExit::Trap(t) => return Some(Step::Finished(ContextExit::Trapped(t))),
+        HotExit::PageFault(addr) => return Some(Step::PageFault { addr }),
+        HotExit::SingleStep => return Some(Step::Yield(YieldReason::Quantum)),
+    }
+
+    let (func_idx, pc, base) = {
+        let frame = state.frames.last_mut().unwrap();
+        let func_idx = frame.func as usize;
+        let pc = frame.pc;
+        let base = frame.base_reg;
+        frame.pc = pc + 1;
+        (func_idx, pc, base)
+    };
+    let op = cur_code.funcs[func_idx].ops[pc as usize];
+    if let Some(step) = step_cold_op(
+        code,
+        cur_unit_code,
+        cur_unit_id,
+        fn_table,
+        state,
+        mem,
+        fuel,
+        poll_word,
+        quantum,
+        max_call_depth,
+        func_idx,
+        pc,
+        base,
+        op,
+    ) {
+        return Some(step);
+    }
+    if SINGLE_STEP {
+        return Some(Step::Yield(YieldReason::Quantum));
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn step_cold_op(
+    code: &Code,
+    cur_unit_code: Option<Arc<Code>>,
+    cur_unit_id: u32,
+    fn_table: Option<&BytecodeFnTable>,
+    state: &mut ExecStateInner,
+    mem: &MemView<'_>,
+    fuel: &mut FuelCell,
+    poll_word: &AtomicU64,
+    quantum: &mut u32,
+    max_call_depth: usize,
+    func_idx: usize,
+    pc: u32,
+    base: usize,
+    op: BcOp,
+) -> Option<Step> {
+    let cur_code: &Code = cur_unit_code.as_deref().unwrap_or(code);
+    let f = &cur_code.funcs[func_idx];
+
+    macro_rules! safepoint {
+        ($restore_pc:expr) => {{
+            if let Some(y) = charge_safepoint(state, fuel, poll_word, quantum, $restore_pc) {
+                return Some(y);
+            }
+        }};
+    }
+
+    macro_rules! r {
+        ($idx:expr) => {
+            state.regs[base + ($idx) as usize]
+        };
+    }
+    macro_rules! w {
+        ($idx:expr, $val:expr) => {
+            state.regs[base + ($idx) as usize] = $val
+        };
+    }
+
+    macro_rules! mem_try {
+        ($expr:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(MemErr::Trap(t)) => return Some(Step::Finished(ContextExit::Trapped(t))),
+                Err(MemErr::PageFault(addr)) => {
+                    if let Some(fr) = state.frames.last_mut() {
+                        fr.pc = pc;
                     }
-                    let mut out = Vec::with_capacity(v_len);
-                    for i in 0..v_len {
-                        let reg = f.arg_regs[v_start + i] as usize;
-                        let raw = state.regs[base + reg];
-                        let val = if f.result_types.get(i) == Some(&ValType::I32) {
-                            i64::from(raw.i32())
-                        } else {
-                            raw.i64()
-                        };
-                        out.push(val);
-                    }
-                    state.regs.clear();
-                    return Step::Finished(ContextExit::Returned(out));
+                    return Some(Step::PageFault { addr });
                 }
-                // Copy return values into caller's destination window, then truncate callee regs.
-                let ret_dst = finished.ret_dst;
-                for i in 0..v_len {
-                    let reg = f.arg_regs[v_start + i] as usize;
-                    let val = state.regs[base + reg];
-                    state.regs[ret_dst + i] = val;
-                }
-                state.regs.truncate(base);
             }
-            BcOp::ReturnCall {
-                func,
-                args_start,
-                args_len,
-            } => {
-                safepoint!(pc);
-                let callee = &cur_code.funcs[func as usize];
-                let a_start = args_start as usize;
-                let a_len = args_len as usize;
-                state.scratch_moves.clear();
-                for i in 0..a_len {
-                    let src_reg = f.arg_regs[a_start + i] as usize;
-                    state.scratch_moves.push(state.regs[base + src_reg]);
-                }
-                // Invalidate setjmps belonging to the replaced frame.
-                let cur_depth = state.frames.len();
-                state.setjmps.retain(|c| c.frame_depth < cur_depth);
-                // Reuse the current frame's register window in O(1) space.
-                state.regs.truncate(base);
-                state
-                    .regs
-                    .resize(base + callee.num_regs as usize, Reg::default());
-                for (i, &v) in state.scratch_moves.iter().enumerate() {
-                    state.regs[base + i] = v;
-                }
-                let fr = state.frames.last_mut().unwrap();
-                fr.func = func;
-                fr.pc = 0;
-            }
-            BcOp::ReturnCallIndirect {
-                expected_type,
-                idx,
-                args_start,
-                args_len,
-            } => {
-                safepoint!(pc);
-                let resolved = if let Some(tbl) = fn_table {
-                    tbl.resolve_indirect(r!(idx).i32(), expected_type)
-                } else {
-                    code.resolve_indirect(r!(idx).i32(), expected_type)
-                        .map(|func| (None, 0, func))
-                };
-                let Some((target_unit_code, target_unit_id, func)) = resolved else {
-                    return Step::Finished(ContextExit::Trapped(Trap::IndirectCallType));
-                };
-                let target_code: &Code = target_unit_code.as_deref().unwrap_or(code);
-                let callee = &target_code.funcs[func as usize];
-                let a_start = args_start as usize;
-                let a_len = args_len as usize;
-                state.scratch_moves.clear();
-                for i in 0..a_len {
-                    let src_reg = f.arg_regs[a_start + i] as usize;
-                    state.scratch_moves.push(state.regs[base + src_reg]);
-                }
-                let cur_depth = state.frames.len();
-                state.setjmps.retain(|c| c.frame_depth < cur_depth);
-                state.regs.truncate(base);
-                state
-                    .regs
-                    .resize(base + callee.num_regs as usize, Reg::default());
-                for (i, &v) in state.scratch_moves.iter().enumerate() {
-                    state.regs[base + i] = v;
-                }
-                let fr = state.frames.last_mut().unwrap();
-                fr.unit_code = target_unit_code;
-                fr.unit_id = target_unit_id;
-                fr.func = func;
-                fr.pc = 0;
-            }
-            BcOp::Unreachable => return Step::Finished(ContextExit::Trapped(Trap::Unreachable)),
+        };
+    }
 
-            // ---- Core SIMD ----
-            BcOp::V128Load { dst, addr, offset } => {
-                let (region, eff) = mem_try!(mem.check_read(r!(addr).u64(), offset, 16));
-                let mut bytes = [0u8; 16];
-                mem.read_bytes_raw(region, eff, &mut bytes);
-                w!(dst, Reg::from_v128(bytes));
+    match op {
+        // ---- Unconditionally handled inside `run_hot` ----
+        BcOp::ConstI32 { .. }
+        | BcOp::ConstI64 { .. }
+        | BcOp::ConstF32 { .. }
+        | BcOp::ConstF64 { .. }
+        | BcOp::RefFunc { .. }
+        | BcOp::Add32 { .. }
+        | BcOp::Sub32 { .. }
+        | BcOp::Add64 { .. }
+        | BcOp::Sub64 { .. }
+        | BcOp::IntBin32 { .. }
+        | BcOp::IntBin64 { .. }
+        | BcOp::IntBinImm32 { .. }
+        | BcOp::IntBinImm64 { .. }
+        | BcOp::IntCmp32 { .. }
+        | BcOp::IntCmp64 { .. }
+        | BcOp::IntCmpImm32 { .. }
+        | BcOp::IntCmpImm64 { .. }
+        | BcOp::IntUn32 { .. }
+        | BcOp::IntUn64 { .. }
+        | BcOp::Eqz32 { .. }
+        | BcOp::Eqz64 { .. }
+        | BcOp::Convert { .. }
+        | BcOp::Select { .. }
+        | BcOp::Load32 { .. }
+        | BcOp::Load64 { .. }
+        | BcOp::Store32 { .. }
+        | BcOp::Store64 { .. }
+        | BcOp::Load { .. }
+        | BcOp::Store { .. }
+        | BcOp::VcpuTlsGet { .. }
+        | BcOp::VcpuTlsSet { .. }
+        | BcOp::Br { .. }
+        | BcOp::BrIf { .. }
+        | BcOp::BrTable { .. } => unreachable!("handled in run_hot"),
+
+        BcOp::ConstV128 { dst, idx } => {
+            w!(dst, Reg::from_v128(f.v128_pool[idx as usize]));
+        }
+
+        // ---- Scalar floats ----
+        BcOp::FBin32 { dst, op, a, b } => {
+            w!(dst, Reg::from_f32(fbin32(op, r!(a).f32(), r!(b).f32())))
+        }
+        BcOp::FBin64 { dst, op, a, b } => {
+            w!(dst, Reg::from_f64(fbin64(op, r!(a).f64(), r!(b).f64())))
+        }
+        BcOp::FUn32 { dst, op, a } => w!(dst, Reg::from_f32(fun32(op, r!(a).f32()))),
+        BcOp::FUn64 { dst, op, a } => w!(dst, Reg::from_f64(fun64(op, r!(a).f64()))),
+        BcOp::Fma32 { dst, a, b, c } => {
+            w!(
+                dst,
+                Reg::from_f32(libm::fmaf(r!(a).f32(), r!(b).f32(), r!(c).f32()))
+            )
+        }
+        BcOp::Fma64 { dst, a, b, c } => {
+            w!(
+                dst,
+                Reg::from_f64(libm::fma(r!(a).f64(), r!(b).f64(), r!(c).f64()))
+            )
+        }
+        BcOp::FCmp32 { dst, op, a, b } => {
+            w!(
+                dst,
+                Reg::from_i32(i32::from(fcmp32(op, r!(a).f32(), r!(b).f32())))
+            )
+        }
+        BcOp::FCmp64 { dst, op, a, b } => {
+            w!(
+                dst,
+                Reg::from_i32(i32::from(fcmp64(op, r!(a).f64(), r!(b).f64())))
+            )
+        }
+        BcOp::FToISat { dst, op, a } => w!(dst, fto_i_sat(op, r!(a))),
+        BcOp::FToITrap { dst, op, a } => match fto_i_trap(op, r!(a)) {
+            Ok(v) => w!(dst, v),
+            Err(t) => return Some(Step::Finished(ContextExit::Trapped(t))),
+        },
+        BcOp::IToF { dst, op, a } => w!(dst, i_to_f(op, r!(a))),
+        BcOp::Cast { dst, op, a } => w!(dst, cast(op, r!(a))),
+
+        // ---- Bulk linear memory ----
+        BcOp::MemCopy {
+            dst_addr,
+            src_addr,
+            len,
+        }
+        | BcOp::MemMove {
+            dst_addr,
+            src_addr,
+            len,
+        } => {
+            let d = r!(dst_addr).u64();
+            let s = r!(src_addr).u64();
+            let n = r!(len).u64();
+            mem_try!(mem.check_span(s, n, false));
+            let region = mem_try!(mem.check_span(d, n, true));
+            if n > 0 {
+                mem.copy_within_raw(region, d, s, n);
             }
-            BcOp::V128Store { addr, val, offset } => {
-                let (region, eff) = mem_try!(mem.check_write(r!(addr).u64(), offset, 16));
-                let bytes = r!(val).v128();
-                mem.write_bytes_raw(region, eff, &bytes);
+        }
+        BcOp::MemFill { dst_addr, val, len } => {
+            let d = r!(dst_addr).u64();
+            let b = r!(val).i32() as u8;
+            let n = r!(len).u64();
+            let region = mem_try!(mem.check_span(d, n, true));
+            if n > 0 {
+                mem.fill_raw(region, d, n, b);
             }
-            BcOp::Splat { dst, shape, a } => w!(dst, splat(shape, r!(a))),
-            BcOp::ExtractLane {
-                dst,
-                shape,
-                lane,
-                signed,
-                a,
-            } => w!(dst, extract_lane(shape, lane, signed, r!(a))),
-            BcOp::ReplaceLane {
-                dst,
-                shape,
-                lane,
-                a,
-                val,
-            } => w!(dst, replace_lane(shape, lane, r!(a), r!(val))),
-            BcOp::VIntBin {
-                dst,
-                shape,
-                op,
-                a,
-                b,
-            } => match vint_bin(shape, op, r!(a), r!(b)) {
-                Some(v) => w!(dst, v),
-                None => return Step::Finished(ContextExit::Trapped(Trap::Malformed)),
-            },
-            BcOp::VFloatBin {
-                dst,
-                shape,
-                op,
-                a,
-                b,
-            } => match vfloat_bin(shape, op, r!(a), r!(b)) {
-                Some(v) => w!(dst, v),
-                None => return Step::Finished(ContextExit::Trapped(Trap::Malformed)),
-            },
-            BcOp::VBitBin { dst, op, a, b } => w!(dst, vbit_bin(op, r!(a), r!(b))),
-            BcOp::VNot { dst, a } => w!(dst, Reg(!r!(a).0)),
-            BcOp::Bitselect { dst, a, b, mask } => {
-                let m = r!(mask).0;
-                w!(dst, Reg((r!(a).0 & m) | (r!(b).0 & !m)));
+        }
+
+        // ---- Atomics & futex ----
+        BcOp::AtomicLoad {
+            dst,
+            ty,
+            addr,
+            offset,
+        } => {
+            let width = atomic_width(ty);
+            let a = r!(addr).u64();
+            if a.checked_add(offset)
+                .is_none_or(|e| e % u64::from(width) != 0)
+            {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::MemoryFault)));
             }
-            BcOp::Shuffle { dst, lanes, a, b } => w!(dst, vshuffle(&lanes, r!(a), r!(b))),
-            BcOp::Swizzle { dst, a, b } => w!(dst, vswizzle(r!(a), r!(b))),
-            // ---- Extended SIMD ----
-            BcOp::VIntCmp {
+            let (region, eff) = mem_try!(mem.check_read(a, offset, width));
+            let v = mem.atomic_load_raw(region, eff, width);
+            w!(
                 dst,
-                shape,
-                op,
-                a,
-                b,
-            } => w!(dst, vint_cmp(shape, op, r!(a), r!(b))),
-            BcOp::VFloatCmp {
-                dst,
-                shape,
-                op,
-                a,
-                b,
-            } => w!(dst, vfloat_cmp(shape, op, r!(a), r!(b))),
-            BcOp::VShift {
-                dst,
-                shape,
-                op,
-                a,
-                amt,
-            } => w!(dst, vshift(shape, op, r!(a), r!(amt).i32() as u32)),
-            BcOp::VIntUn { dst, shape, op, a } => w!(dst, vint_un(shape, op, r!(a))),
-            BcOp::VSatBin {
-                dst,
-                shape,
-                op,
-                a,
-                b,
-            } => w!(dst, vsat_bin(shape, op, r!(a), r!(b))),
-            BcOp::VWiden { dst, shape, op, a } => w!(dst, vwiden(shape, op, r!(a))),
-            BcOp::VNarrow {
-                dst,
-                shape,
-                op,
-                a,
-                b,
-            } => w!(dst, vnarrow(shape, op, r!(a), r!(b))),
-            BcOp::VConvert { dst, op, a } => w!(dst, vconvert(op, r!(a))),
-            BcOp::VPMinMax {
-                dst,
-                shape,
-                op,
-                a,
-                b,
-            } => w!(dst, vpminmax(shape, op, r!(a), r!(b))),
-            BcOp::VPopcnt { dst, a } => w!(dst, vpopcnt(r!(a))),
-            BcOp::VAvgr { dst, shape, a, b } => w!(dst, vavgr(shape, r!(a), r!(b))),
-            BcOp::VDot { dst, a, b } => w!(dst, vdot(r!(a), r!(b))),
-            BcOp::VDotI8 { dst, a, b } => w!(dst, vdot_i8(r!(a), r!(b))),
-            BcOp::VExtMul {
-                dst,
-                shape,
-                op,
-                a,
-                b,
-            } => w!(dst, vextmul(shape, op, r!(a), r!(b))),
-            BcOp::VExtAddPairwise {
-                dst,
-                shape,
-                signed,
-                a,
-            } => w!(dst, vextadd_pairwise(shape, signed, r!(a))),
-            BcOp::VQ15MulrSat { dst, a, b } => w!(dst, vq15mulr_sat(r!(a), r!(b))),
-            BcOp::VFma {
-                dst,
-                shape,
-                neg,
-                a,
-                b,
-                c,
-            } => w!(dst, vfma(shape, neg, r!(a), r!(b), r!(c))),
-            BcOp::VAnyTrue { dst, a } => w!(dst, vany_true(r!(a))),
-            BcOp::VAllTrue { dst, shape, a } => w!(dst, vall_true(shape, r!(a))),
-            BcOp::VBitmask { dst, shape, a } => w!(dst, vbitmask(shape, r!(a))),
-            BcOp::VFloatUn { dst, shape, op, a } => w!(dst, vfloat_un(shape, op, r!(a))),
-            BcOp::DurableShadowBase { dst } => {
-                if dst == u32::MAX {
-                    tick_durable_backedge(code, mem);
-                } else {
-                    w!(dst, Reg::from_i64(state.durable_shadow_base as i64));
+                match ty {
+                    IntTy::I32 => Reg::from_i32(v as u32 as i32),
+                    IntTy::I64 => Reg::from_i64(v as i64),
                 }
+            );
+        }
+        BcOp::AtomicStore {
+            ty,
+            addr,
+            val,
+            offset,
+        } => {
+            let width = atomic_width(ty);
+            let a = r!(addr).u64();
+            if a.checked_add(offset)
+                .is_none_or(|e| e % u64::from(width) != 0)
+            {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::MemoryFault)));
             }
-            BcOp::PicDataSelf { dst, offset, tls } => {
-                let Some(b_addr) = fn_table.and_then(|t| t.pic_data_base(cur_unit_id, tls)) else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                w!(dst, Reg::from_i64(b_addr.wrapping_add(offset) as i64));
+            let (region, eff) = mem_try!(mem.check_write(a, offset, width));
+            mem.atomic_store_raw(region, eff, width, r!(val).u64());
+        }
+        BcOp::AtomicRmw {
+            dst,
+            ty,
+            op,
+            addr,
+            val,
+            offset,
+        } => {
+            let width = atomic_width(ty);
+            let a = r!(addr).u64();
+            if a.checked_add(offset)
+                .is_none_or(|e| e % u64::from(width) != 0)
+            {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::MemoryFault)));
             }
-            BcOp::PicDataSym {
+            let (region, eff) = mem_try!(mem.check_write(a, offset, width));
+            let old = mem.atomic_rmw_raw(region, eff, width, op, r!(val).u64());
+            w!(
                 dst,
-                sym_idx,
-                addend,
-            } => {
-                let Some(sym_addr) = fn_table.and_then(|t| t.pic_data_sym(cur_unit_id, sym_idx))
-                else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                w!(
-                    dst,
-                    Reg::from_i64(sym_addr.wrapping_add(addend as u64) as i64)
-                );
+                match ty {
+                    IntTy::I32 => Reg::from_i32(old as u32 as i32),
+                    IntTy::I64 => Reg::from_i64(old as i64),
+                }
+            );
+        }
+        BcOp::AtomicCmpxchg { idx } => {
+            let cx = f.cmpxchg_ops[idx as usize];
+            let width = atomic_width(cx.ty);
+            let a = r!(cx.addr).u64();
+            if a.checked_add(cx.offset)
+                .is_none_or(|e| e % u64::from(width) != 0)
+            {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::MemoryFault)));
             }
-            BcOp::PicDataTop { dst } => {
-                let Some(data_top) = fn_table.and_then(|t| t.pic_data_top(cur_unit_id)) else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                w!(dst, Reg::from_i64(data_top as i64));
+            let (region, eff) = mem_try!(mem.check_write(a, cx.offset, width));
+            let old = mem.atomic_cmpxchg_raw(
+                region,
+                eff,
+                width,
+                r!(cx.expected).u64(),
+                r!(cx.replacement).u64(),
+            );
+            w!(
+                cx.dst,
+                match cx.ty {
+                    IntTy::I32 => Reg::from_i32(old as u32 as i32),
+                    IntTy::I64 => Reg::from_i64(old as i64),
+                }
+            );
+        }
+        BcOp::AtomicFence { order } => {
+            let ord = match order {
+                IrOrdering::Relaxed => None,
+                IrOrdering::Acquire => Some(Ordering::Acquire),
+                IrOrdering::Release => Some(Ordering::Release),
+                IrOrdering::AcqRel => Some(Ordering::AcqRel),
+                IrOrdering::SeqCst => Some(Ordering::SeqCst),
+            };
+            if let Some(o) = ord {
+                core::sync::atomic::fence(o);
             }
-            BcOp::PicRefFunc { dst, func } => {
-                let Some(ref_base) = fn_table.and_then(|t| t.pic_ref_func_base(cur_unit_id)) else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                w!(dst, Reg::from_i32(ref_base.wrapping_add(func) as i32));
+        }
+        BcOp::MemoryWait {
+            dst,
+            ty,
+            addr,
+            expected,
+            timeout,
+        } => {
+            let width = atomic_width(ty);
+            let eff = match mem.check_read(r!(addr).u64(), 0, width) {
+                Ok((_, eff)) if eff % u64::from(width) == 0 => eff,
+                _ => return Some(Step::Finished(ContextExit::Trapped(Trap::MemoryFault))),
+            };
+            let exp = match ty {
+                IntTy::I32 => r!(expected).i32() as u32 as i64,
+                IntTy::I64 => r!(expected).i64(),
+            };
+            let timeout_ns = r!(timeout).i64();
+            state.pending = Some(PendingResult {
+                base_reg: base,
+                dst_reg: dst,
+                count: 1,
+                op_pc: pc,
+            });
+            return Some(Step::FutexWait {
+                addr: eff,
+                expected: exp,
+                width64: ty == IntTy::I64,
+                timeout_ns,
+            });
+        }
+        BcOp::MemoryNotify { dst, addr, count } => {
+            let eff = match mem.confine_for_notify(r!(addr).u64()) {
+                Ok(eff) => eff,
+                Err(t) => return Some(Step::Finished(ContextExit::Trapped(t))),
+            };
+            let c = r!(count).i32() as u32;
+            state.pending = Some(PendingResult {
+                base_reg: base,
+                dst_reg: dst,
+                count: 1,
+                op_pc: pc,
+            });
+            return Some(Step::FutexNotify {
+                addr: eff,
+                count: c,
+            });
+        }
+
+        // ---- Threads & fibers ----
+        BcOp::ThreadSpawn {
+            dst,
+            func,
+            arg0,
+            arg1,
+        } => {
+            let a0 = r!(arg0).i64();
+            let a1 = r!(arg1).i64();
+            state.pending = Some(PendingResult {
+                base_reg: base,
+                dst_reg: dst,
+                count: 1,
+                op_pc: pc,
+            });
+            return Some(Step::ThreadSpawn {
+                unit_id: cur_unit_id,
+                func_idx: func,
+                arg0: a0,
+                arg1: a1,
+            });
+        }
+        BcOp::ThreadJoin { dst, handle } => {
+            let h = r!(handle).i32();
+            state.pending = Some(PendingResult {
+                base_reg: base,
+                dst_reg: dst,
+                count: 2,
+                op_pc: pc,
+            });
+            return Some(Step::ThreadJoin { handle: h });
+        }
+        BcOp::ContNew { dst, func, arg0 } => {
+            let func_idx = r!(func).i32() as u32;
+            let a0 = r!(arg0).i64();
+            state.pending = Some(PendingResult {
+                base_reg: base,
+                dst_reg: dst,
+                count: 1,
+                op_pc: pc,
+            });
+            return Some(Step::FiberNew { func_idx, arg0: a0 });
+        }
+        BcOp::ContResume { dst, k, arg, block } => {
+            safepoint!(pc);
+            let handle = r!(k).i64();
+            let val = r!(arg).i64();
+            state.pending = Some(PendingResult {
+                base_reg: base,
+                dst_reg: dst,
+                count: 2,
+                op_pc: pc,
+            });
+            return Some(Step::FiberResume { handle, val, block });
+        }
+        BcOp::Suspend { dst, val } => {
+            let v = r!(val).i64();
+            state.pending = Some(PendingResult {
+                base_reg: base,
+                dst_reg: dst,
+                count: 1,
+                op_pc: pc,
+            });
+            return Some(Step::FiberSuspend { val: v });
+        }
+
+        // ---- Intra-Context setjmp/longjmp ----
+        BcOp::SetJmp { dst, buf } => {
+            let (region, eff) = mem_try!(mem.check_write(r!(buf).u64(), 0, 8));
+            let token = state.next_setjmp_token;
+            state.next_setjmp_token = state.next_setjmp_token.wrapping_add(1).max(1);
+            mem.write_word_raw(region, eff, 8, token);
+            let frame_depth = state.frames.len();
+            let saved_regs = state.regs[base..base + f.num_regs as usize].to_vec();
+            state.setjmps.push(SetJmpCheckpoint {
+                token,
+                frame_depth,
+                resume_pc: pc + 1,
+                dst_reg: base + dst as usize,
+                saved_regs,
+            });
+            w!(dst, Reg::from_i32(0));
+        }
+        BcOp::LongJmp { buf, val } => {
+            let (region, eff) = mem_try!(mem.check_read(r!(buf).u64(), 0, 8));
+            let token = mem.read_word_raw(region, eff, 8);
+            let jump_val = {
+                let v = r!(val).i32();
+                if v == 0 {
+                    1
+                } else {
+                    v
+                }
+            };
+            let Some(pos) = state.setjmps.iter().rposition(|c| c.token == token) else {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
+            };
+            let cp = state.setjmps[pos].clone();
+            if cp.frame_depth == 0
+                || cp.frame_depth > state.frames.len()
+                || state.crosses_jit_invoke(cp.frame_depth)
+            {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
             }
-            BcOp::PicRefSym { dst, sym_idx } => {
-                let Some(slot) = fn_table.and_then(|t| t.pic_ref_sym(cur_unit_id, sym_idx)) else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                w!(dst, Reg::from_i32(slot as i32));
+            state.setjmps.truncate(pos + 1);
+            let crossed_upcalls = state
+                .upcall_frames
+                .iter()
+                .filter(|&&d| d > cp.frame_depth)
+                .count() as u32;
+            state.upcall_frames.retain(|&d| d <= cp.frame_depth);
+            if let Some(ref mut tu) = state.tierup {
+                tu.leave_interp(cp.frame_depth + 1);
             }
-            BcOp::PicCallSym {
-                dst,
-                sym_idx,
-                args_start,
-                args_len,
-                nresults,
-            } => {
-                let Some(tbl) = fn_table else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                let Some(target) = tbl.pic_call_sym(cur_unit_id, sym_idx) else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                let a_start = args_start as usize;
-                let a_len = args_len as usize;
-                match target {
-                    BytecodeGotCall::LibFunc { lib_idx, func_idx } => {
-                        safepoint!(pc);
-                        if state.frames.len() >= cfg.max_call_depth {
-                            return Step::Finished(ContextExit::Trapped(Trap::StackOverflow));
-                        }
-                        let Some(target_code) = tbl.pic_call_target_code(lib_idx) else {
-                            return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                        };
-                        let callee = &target_code.funcs[func_idx as usize];
-                        let new_base = state.regs.len();
-                        state
-                            .regs
-                            .resize(new_base + callee.num_regs as usize, Reg::default());
+            state.frames.truncate(cp.frame_depth);
+            state.truncate_frame_units(cp.frame_depth);
+            let target_frame = state.frames.last_mut().unwrap();
+            let target_base = target_frame.base_reg;
+            target_frame.pc = cp.resume_pc;
+            state.ensure_regs(target_base + cp.saved_regs.len());
+            state.regs[target_base..target_base + cp.saved_regs.len()]
+                .copy_from_slice(&cp.saved_regs);
+            state.regs[cp.dst_reg] = Reg::from_i32(jump_val);
+            if crossed_upcalls > 0 {
+                return Some(Step::UpcallFinished(crossed_upcalls));
+            }
+        }
+
+        // ---- Slow-path calls, returns, & capability dispatch ----
+        BcOp::Call {
+            dst,
+            nresults,
+            func,
+            args_start,
+            args_len,
+        } => {
+            safepoint!(pc);
+            let a_start = args_start as usize;
+            let a_len = args_len as usize;
+            let is_base_unlinked = cur_unit_id == 0 && fn_table.is_none_or(|t| !t.is_linked());
+            if is_base_unlinked {
+                if let Some(ref tu) = state.tierup {
+                    if tu.should_tierup(func) {
+                        let mut args = Vec::with_capacity(a_len);
                         for i in 0..a_len {
                             let src_reg = f.arg_regs[a_start + i] as usize;
-                            state.regs[new_base + i] = state.regs[base + src_reg];
-                        }
-                        let frame_code = if !tbl.is_linked() && lib_idx == 0 {
-                            None
-                        } else {
-                            Some(target_code)
-                        };
-                        state.frames.push(Frame {
-                            unit_code: frame_code,
-                            unit_id: lib_idx,
-                            func: func_idx,
-                            pc: 0,
-                            base_reg: new_base,
-                            ret_dst: base + dst as usize,
-                            invoke_flags: 0,
-                        });
-                    }
-                    BytecodeGotCall::Import { domain_import_slot } => {
-                        let mut args = [0i64; MAX_CAP_ARGS];
-                        let n = a_len.min(MAX_CAP_ARGS);
-                        for (i, slot) in args.iter_mut().take(n).enumerate() {
-                            let src_reg = f.arg_regs[a_start + i] as usize;
-                            *slot = state.regs[base + src_reg].i64();
+                            args.push(state.regs[base + src_reg].i64());
                         }
                         state.pending = Some(PendingResult {
                             base_reg: base,
@@ -2838,47 +3402,566 @@ fn step_inner<const SINGLE_STEP: bool>(
                             count: nresults,
                             op_pc: pc,
                         });
-                        return Step::CallCap {
-                            handle: 0,
-                            type_id: temen_ir::CAP_IMPORT_TYPE_ID,
-                            op: domain_import_slot,
-                            args,
-                            nargs: n as u8,
-                            nresults,
-                        };
+                        return Some(Step::TierUp {
+                            module: tu.module,
+                            func,
+                            args: args.into_boxed_slice(),
+                        });
                     }
                 }
             }
-            BcOp::PicThreadSpawn {
-                dst,
+            if state.frames.len() >= max_call_depth {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::StackOverflow)));
+            }
+            #[cfg(feature = "callprof")]
+            if is_base_unlinked {
+                crate::callprof::hit(func);
+            }
+            let callee = &cur_code.funcs[func as usize];
+            let new_base = base + f.num_regs as usize;
+            state.ensure_regs(new_base + callee.num_regs as usize);
+            for i in 0..a_len {
+                let src_reg = f.arg_regs[a_start + i] as usize;
+                state.regs[new_base + i] = state.regs[base + src_reg];
+            }
+            let frame_idx = state.frames.len();
+            state.frames.push(Frame {
+                unit_id: cur_unit_id,
                 func,
-                arg0,
-                arg1,
-            } => {
-                let Some(ref_base) = fn_table.and_then(|t| t.pic_ref_func_base(cur_unit_id)) else {
-                    return Step::Finished(ContextExit::Trapped(Trap::Malformed));
-                };
-                let slot = ref_base.wrapping_add(func);
-                let a0 = r!(arg0).i64();
-                let a1 = r!(arg1).i64();
-                state.pending = Some(PendingResult {
-                    base_reg: base,
-                    dst_reg: dst,
-                    count: 1,
-                    op_pc: pc,
-                });
-                return Step::ThreadSpawn {
-                    unit_id: PIC_SLOT_UNIT_ID,
-                    func_idx: slot,
-                    arg0: a0,
-                    arg1: a1,
-                };
+                pc: 0,
+                num_regs: callee.num_regs,
+                base_reg: new_base,
+                ret_dst: base + dst as usize,
+                invoke_flags: 0,
+            });
+            state.push_frame_unit(frame_idx, cur_unit_code.clone());
+            if is_base_unlinked {
+                if let Some(ref mut tu) = state.tierup {
+                    if tu.samples_interp(func) {
+                        tu.enter_interp(state.frames.len(), func);
+                    }
+                }
             }
         }
-        if SINGLE_STEP {
-            return Step::Yield(YieldReason::Quantum);
+        BcOp::CallIndirect {
+            dst,
+            nresults,
+            expected_type,
+            idx,
+            args_start,
+            args_len,
+        } => {
+            safepoint!(pc);
+            let resolved = if let Some(tbl) = fn_table {
+                tbl.resolve_indirect(r!(idx).i32(), expected_type)
+            } else {
+                code.resolve_indirect(r!(idx).i32(), expected_type)
+                    .map(|func| (None, 0, func))
+            };
+            let Some((target_unit_code, target_unit_id, func)) = resolved else {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::IndirectCallType)));
+            };
+            let a_start = args_start as usize;
+            let a_len = args_len as usize;
+            let is_base_unlinked = target_unit_id == 0 && fn_table.is_none_or(|t| !t.is_linked());
+            if is_base_unlinked {
+                if let Some(ref tu) = state.tierup {
+                    if tu.should_tierup(func) {
+                        let mut args = Vec::with_capacity(a_len);
+                        for i in 0..a_len {
+                            let src_reg = f.arg_regs[a_start + i] as usize;
+                            args.push(state.regs[base + src_reg].i64());
+                        }
+                        state.pending = Some(PendingResult {
+                            base_reg: base,
+                            dst_reg: dst,
+                            count: nresults,
+                            op_pc: pc,
+                        });
+                        return Some(Step::TierUp {
+                            module: tu.module,
+                            func,
+                            args: args.into_boxed_slice(),
+                        });
+                    }
+                }
+            }
+            if state.frames.len() >= max_call_depth {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::StackOverflow)));
+            }
+            #[cfg(feature = "callprof")]
+            if is_base_unlinked {
+                crate::callprof::hit(func);
+            }
+            let target_code: &Code = target_unit_code.as_deref().unwrap_or(code);
+            let callee = &target_code.funcs[func as usize];
+            let new_base = base + f.num_regs as usize;
+            state.ensure_regs(new_base + callee.num_regs as usize);
+            for i in 0..a_len {
+                let src_reg = f.arg_regs[a_start + i] as usize;
+                state.regs[new_base + i] = state.regs[base + src_reg];
+            }
+            let frame_idx = state.frames.len();
+            state.frames.push(Frame {
+                unit_id: target_unit_id,
+                func,
+                pc: 0,
+                num_regs: callee.num_regs,
+                base_reg: new_base,
+                ret_dst: base + dst as usize,
+                invoke_flags: 0,
+            });
+            state.push_frame_unit(frame_idx, target_unit_code);
+            if is_base_unlinked {
+                if let Some(ref mut tu) = state.tierup {
+                    if tu.samples_interp(func) {
+                        tu.enter_interp(state.frames.len(), func);
+                    }
+                }
+            }
+        }
+        BcOp::CapCall {
+            dst,
+            nresults,
+            type_id,
+            op: cap_op,
+            handle,
+            args_start,
+            args_len,
+        } => {
+            let h = if handle == CAP_NO_HANDLE {
+                0
+            } else {
+                r!(handle).i32()
+            };
+            let a_start = args_start as usize;
+            let a_len = (args_len as usize).min(MAX_CAP_ARGS);
+            for i in 0..a_len {
+                let src_reg = f.arg_regs[a_start + i] as usize;
+                state.cap_args[i] = state.regs[base + src_reg].i64();
+            }
+            let eff_op = if let Some(got) = fn_table.and_then(|t| t.linked_got(cur_unit_id)) {
+                remap_pic_cap_op(got, type_id, cap_op)
+            } else {
+                cap_op
+            };
+            state.pending = Some(PendingResult {
+                base_reg: base,
+                dst_reg: dst,
+                count: nresults,
+                op_pc: pc,
+            });
+            return Some(Step::CallCap {
+                handle: h,
+                type_id,
+                op: eff_op,
+                nargs: a_len as u8,
+                nresults,
+            });
+        }
+
+        // ---- Slow-path terminators ----
+        BcOp::Return {
+            vals_start,
+            vals_len,
+        } => {
+            let popped_depth = state.frames.len();
+            let finished = state.frames.pop().unwrap();
+            let new_depth = state.frames.len();
+            state.truncate_frame_units(new_depth);
+            if !state.setjmps.is_empty() {
+                state.setjmps.retain(|c| c.frame_depth <= new_depth);
+            }
+            if let Some(ref mut tu) = state.tierup {
+                tu.leave_interp(popped_depth);
+            }
+
+            if state.upcall_frames.last() == Some(&popped_depth) {
+                state.upcall_frames.pop();
+                return Some(Step::UpcallFinished(1));
+            }
+
+            let v_start = vals_start as usize;
+            let v_len = vals_len as usize;
+            if state.frames.is_empty() {
+                if state.is_fiber {
+                    let val = if v_len > 0 {
+                        let reg = f.arg_regs[v_start] as usize;
+                        state.regs[base + reg].i64()
+                    } else {
+                        0
+                    };
+                    return Some(Step::FiberReturn { val });
+                }
+                let mut out = Vec::with_capacity(v_len);
+                for i in 0..v_len {
+                    let reg = f.arg_regs[v_start + i] as usize;
+                    let raw = state.regs[base + reg];
+                    let val = if f.result_types.get(i) == Some(&ValType::I32) {
+                        i64::from(raw.i32())
+                    } else {
+                        raw.i64()
+                    };
+                    out.push(val);
+                }
+                return Some(Step::Finished(ContextExit::Returned(out)));
+            }
+            let ret_dst = finished.ret_dst;
+            for i in 0..v_len {
+                let reg = f.arg_regs[v_start + i] as usize;
+                let val = state.regs[base + reg];
+                state.regs[ret_dst + i] = val;
+            }
+        }
+        BcOp::ReturnCall {
+            func,
+            args_start,
+            args_len,
+        } => {
+            safepoint!(pc);
+            let callee = &cur_code.funcs[func as usize];
+            let a_start = args_start as usize;
+            let a_len = args_len as usize;
+            state.scratch_moves.clear();
+            for i in 0..a_len {
+                let src_reg = f.arg_regs[a_start + i] as usize;
+                state.scratch_moves.push(state.regs[base + src_reg]);
+            }
+            let cur_depth = state.frames.len();
+            if !state.setjmps.is_empty() {
+                state.setjmps.retain(|c| c.frame_depth < cur_depth);
+            }
+            state.ensure_regs(base + callee.num_regs as usize);
+            for (i, &v) in state.scratch_moves.iter().enumerate() {
+                state.regs[base + i] = v;
+            }
+            let fr = state.frames.last_mut().unwrap();
+            fr.func = func;
+            fr.pc = 0;
+            fr.num_regs = callee.num_regs;
+        }
+        BcOp::ReturnCallIndirect {
+            expected_type,
+            idx,
+            args_start,
+            args_len,
+        } => {
+            safepoint!(pc);
+            let resolved = if let Some(tbl) = fn_table {
+                tbl.resolve_indirect(r!(idx).i32(), expected_type)
+            } else {
+                code.resolve_indirect(r!(idx).i32(), expected_type)
+                    .map(|func| (None, 0, func))
+            };
+            let Some((target_unit_code, target_unit_id, func)) = resolved else {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::IndirectCallType)));
+            };
+            let target_code: &Code = target_unit_code.as_deref().unwrap_or(code);
+            let callee = &target_code.funcs[func as usize];
+            let a_start = args_start as usize;
+            let a_len = args_len as usize;
+            state.scratch_moves.clear();
+            for i in 0..a_len {
+                let src_reg = f.arg_regs[a_start + i] as usize;
+                state.scratch_moves.push(state.regs[base + src_reg]);
+            }
+            let cur_depth = state.frames.len();
+            if !state.setjmps.is_empty() {
+                state.setjmps.retain(|c| c.frame_depth < cur_depth);
+            }
+            state.ensure_regs(base + callee.num_regs as usize);
+            for (i, &v) in state.scratch_moves.iter().enumerate() {
+                state.regs[base + i] = v;
+            }
+            let fr = state.frames.last_mut().unwrap();
+            fr.unit_id = target_unit_id;
+            fr.func = func;
+            fr.pc = 0;
+            fr.num_regs = callee.num_regs;
+            state.set_top_frame_unit(target_unit_code);
+        }
+        BcOp::Unreachable => return Some(Step::Finished(ContextExit::Trapped(Trap::Unreachable))),
+
+        // ---- Core SIMD ----
+        BcOp::V128Load { dst, addr, offset } => {
+            let (region, eff) = mem_try!(mem.check_read(r!(addr).u64(), offset, 16));
+            let mut bytes = [0u8; 16];
+            mem.read_bytes_raw(region, eff, &mut bytes);
+            w!(dst, Reg::from_v128(bytes));
+        }
+        BcOp::V128Store { addr, val, offset } => {
+            let (region, eff) = mem_try!(mem.check_write(r!(addr).u64(), offset, 16));
+            let bytes = r!(val).v128();
+            mem.write_bytes_raw(region, eff, &bytes);
+        }
+        BcOp::Splat { dst, shape, a } => w!(dst, splat(shape, r!(a))),
+        BcOp::ExtractLane {
+            dst,
+            shape,
+            lane,
+            signed,
+            a,
+        } => w!(dst, extract_lane(shape, lane, signed, r!(a))),
+        BcOp::ReplaceLane {
+            dst,
+            shape,
+            lane,
+            a,
+            val,
+        } => w!(dst, replace_lane(shape, lane, r!(a), r!(val))),
+        BcOp::VIntBin {
+            dst,
+            shape,
+            op,
+            a,
+            b,
+        } => match vint_bin(shape, op, r!(a), r!(b)) {
+            Some(v) => w!(dst, v),
+            None => return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed))),
+        },
+        BcOp::VFloatBin {
+            dst,
+            shape,
+            op,
+            a,
+            b,
+        } => match vfloat_bin(shape, op, r!(a), r!(b)) {
+            Some(v) => w!(dst, v),
+            None => return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed))),
+        },
+        BcOp::VBitBin { dst, op, a, b } => w!(dst, vbit_bin(op, r!(a), r!(b))),
+        BcOp::VNot { dst, a } => w!(dst, Reg(!r!(a).0)),
+        BcOp::Bitselect { dst, a, b, mask } => {
+            let m = r!(mask).0;
+            w!(dst, Reg((r!(a).0 & m) | (r!(b).0 & !m)));
+        }
+        BcOp::Shuffle {
+            dst,
+            lanes_idx,
+            a,
+            b,
+        } => {
+            let lanes = &f.v128_pool[lanes_idx as usize];
+            w!(dst, vshuffle(lanes, r!(a), r!(b)));
+        }
+        BcOp::Swizzle { dst, a, b } => w!(dst, vswizzle(r!(a), r!(b))),
+        // ---- Extended SIMD ----
+        BcOp::VIntCmp {
+            dst,
+            shape,
+            op,
+            a,
+            b,
+        } => w!(dst, vint_cmp(shape, op, r!(a), r!(b))),
+        BcOp::VFloatCmp {
+            dst,
+            shape,
+            op,
+            a,
+            b,
+        } => w!(dst, vfloat_cmp(shape, op, r!(a), r!(b))),
+        BcOp::VShift {
+            dst,
+            shape,
+            op,
+            a,
+            amt,
+        } => w!(dst, vshift(shape, op, r!(a), r!(amt).i32() as u32)),
+        BcOp::VIntUn { dst, shape, op, a } => w!(dst, vint_un(shape, op, r!(a))),
+        BcOp::VSatBin {
+            dst,
+            shape,
+            op,
+            a,
+            b,
+        } => w!(dst, vsat_bin(shape, op, r!(a), r!(b))),
+        BcOp::VWiden { dst, shape, op, a } => w!(dst, vwiden(shape, op, r!(a))),
+        BcOp::VNarrow {
+            dst,
+            shape,
+            op,
+            a,
+            b,
+        } => w!(dst, vnarrow(shape, op, r!(a), r!(b))),
+        BcOp::VConvert { dst, op, a } => w!(dst, vconvert(op, r!(a))),
+        BcOp::VPMinMax {
+            dst,
+            shape,
+            op,
+            a,
+            b,
+        } => w!(dst, vpminmax(shape, op, r!(a), r!(b))),
+        BcOp::VPopcnt { dst, a } => w!(dst, vpopcnt(r!(a))),
+        BcOp::VAvgr { dst, shape, a, b } => w!(dst, vavgr(shape, r!(a), r!(b))),
+        BcOp::VDot { dst, a, b } => w!(dst, vdot(r!(a), r!(b))),
+        BcOp::VDotI8 { dst, a, b } => w!(dst, vdot_i8(r!(a), r!(b))),
+        BcOp::VExtMul {
+            dst,
+            shape,
+            op,
+            a,
+            b,
+        } => w!(dst, vextmul(shape, op, r!(a), r!(b))),
+        BcOp::VExtAddPairwise {
+            dst,
+            shape,
+            signed,
+            a,
+        } => w!(dst, vextadd_pairwise(shape, signed, r!(a))),
+        BcOp::VQ15MulrSat { dst, a, b } => w!(dst, vq15mulr_sat(r!(a), r!(b))),
+        BcOp::VFma {
+            dst,
+            shape,
+            neg,
+            a,
+            b,
+            c,
+        } => w!(dst, vfma(shape, neg, r!(a), r!(b), r!(c))),
+        BcOp::VAnyTrue { dst, a } => w!(dst, vany_true(r!(a))),
+        BcOp::VAllTrue { dst, shape, a } => w!(dst, vall_true(shape, r!(a))),
+        BcOp::VBitmask { dst, shape, a } => w!(dst, vbitmask(shape, r!(a))),
+        BcOp::VFloatUn { dst, shape, op, a } => w!(dst, vfloat_un(shape, op, r!(a))),
+        BcOp::DurableShadowBase { dst } => {
+            if dst == u32::MAX {
+                tick_durable_backedge(code, mem);
+            } else {
+                w!(dst, Reg::from_i64(state.durable_shadow_base as i64));
+            }
+        }
+        BcOp::PicDataSelf { dst, offset, tls } => {
+            let Some(b_addr) = fn_table.and_then(|t| t.pic_data_base(cur_unit_id, tls)) else {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
+            };
+            w!(dst, Reg::from_i64(b_addr.wrapping_add(offset) as i64));
+        }
+        BcOp::PicDataSym {
+            dst,
+            sym_idx,
+            addend,
+        } => {
+            let Some(sym_addr) = fn_table.and_then(|t| t.pic_data_sym(cur_unit_id, sym_idx)) else {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
+            };
+            w!(
+                dst,
+                Reg::from_i64(sym_addr.wrapping_add(addend as u64) as i64)
+            );
+        }
+        BcOp::PicDataTop { dst } => {
+            let Some(data_top) = fn_table.and_then(|t| t.pic_data_top(cur_unit_id)) else {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
+            };
+            w!(dst, Reg::from_i64(data_top as i64));
+        }
+        BcOp::PicRefFunc { dst, func } => {
+            let Some(ref_base) = fn_table.and_then(|t| t.pic_ref_func_base(cur_unit_id)) else {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
+            };
+            w!(dst, Reg::from_i32(ref_base.wrapping_add(func) as i32));
+        }
+        BcOp::PicRefSym { dst, sym_idx } => {
+            let Some(slot) = fn_table.and_then(|t| t.pic_ref_sym(cur_unit_id, sym_idx)) else {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
+            };
+            w!(dst, Reg::from_i32(slot as i32));
+        }
+        BcOp::PicCallSym {
+            dst,
+            sym_idx,
+            args_start,
+            args_len,
+            nresults,
+        } => {
+            let Some(tbl) = fn_table else {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
+            };
+            let Some(target) = tbl.pic_call_sym(cur_unit_id, sym_idx) else {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
+            };
+            let a_start = args_start as usize;
+            let a_len = args_len as usize;
+            match target {
+                BytecodeGotCall::LibFunc { lib_idx, func_idx } => {
+                    safepoint!(pc);
+                    if state.frames.len() >= max_call_depth {
+                        return Some(Step::Finished(ContextExit::Trapped(Trap::StackOverflow)));
+                    }
+                    let Some(target_code) = tbl.pic_call_target_code(lib_idx) else {
+                        return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
+                    };
+                    let callee_num_regs = target_code.funcs[func_idx as usize].num_regs;
+                    let new_base = base + f.num_regs as usize;
+                    state.ensure_regs(new_base + callee_num_regs as usize);
+                    for i in 0..a_len {
+                        let src_reg = f.arg_regs[a_start + i] as usize;
+                        state.regs[new_base + i] = state.regs[base + src_reg];
+                    }
+                    let frame_code = if !tbl.is_linked() && lib_idx == 0 {
+                        None
+                    } else {
+                        Some(target_code)
+                    };
+                    let frame_idx = state.frames.len();
+                    state.frames.push(Frame {
+                        unit_id: lib_idx,
+                        func: func_idx,
+                        pc: 0,
+                        num_regs: callee_num_regs,
+                        base_reg: new_base,
+                        ret_dst: base + dst as usize,
+                        invoke_flags: 0,
+                    });
+                    state.push_frame_unit(frame_idx, frame_code);
+                }
+                BytecodeGotCall::Import { domain_import_slot } => {
+                    let n = a_len.min(MAX_CAP_ARGS);
+                    for i in 0..n {
+                        let src_reg = f.arg_regs[a_start + i] as usize;
+                        state.cap_args[i] = state.regs[base + src_reg].i64();
+                    }
+                    state.pending = Some(PendingResult {
+                        base_reg: base,
+                        dst_reg: dst,
+                        count: nresults,
+                        op_pc: pc,
+                    });
+                    return Some(Step::CallCap {
+                        handle: 0,
+                        type_id: temen_ir::CAP_IMPORT_TYPE_ID,
+                        op: domain_import_slot,
+                        nargs: n as u8,
+                        nresults,
+                    });
+                }
+            }
+        }
+        BcOp::PicThreadSpawn {
+            dst,
+            func,
+            arg0,
+            arg1,
+        } => {
+            let Some(ref_base) = fn_table.and_then(|t| t.pic_ref_func_base(cur_unit_id)) else {
+                return Some(Step::Finished(ContextExit::Trapped(Trap::Malformed)));
+            };
+            let slot = ref_base.wrapping_add(func);
+            let a0 = r!(arg0).i64();
+            let a1 = r!(arg1).i64();
+            state.pending = Some(PendingResult {
+                base_reg: base,
+                dst_reg: dst,
+                count: 1,
+                op_pc: pc,
+            });
+            return Some(Step::ThreadSpawn {
+                unit_id: PIC_SLOT_UNIT_ID,
+                func_idx: slot,
+                arg0: a0,
+                arg1: a1,
+            });
         }
     }
+    None
 }
 
 #[cold]

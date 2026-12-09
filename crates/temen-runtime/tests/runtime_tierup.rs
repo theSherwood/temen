@@ -743,7 +743,7 @@ block 0 () {
                 1 => {
                     let ended = Arc::clone(&self.ended);
                     let waitable = self.waitable;
-                    CapResult::SpawnProcess(SpawnProcessPlan {
+                    CapResult::SpawnProcess(Box::new(SpawnProcessPlan {
                         child_pid: Some(2),
                         fork_factory: Box::new(move |_pid, _did, _ctl, waits: Arc<WaitIndex>| {
                             Some(ForkedTwin {
@@ -764,7 +764,7 @@ block 0 () {
                             on_commit: Box::new(|_| {}),
                             on_rollback: None,
                         },
-                    })
+                    }))
                 }
                 2 => {
                     if self.ended.load(Ordering::Acquire) {

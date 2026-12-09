@@ -645,13 +645,16 @@ impl KernelBridge for CraneliftBridge {
                             let mut fibers =
                                 owner_world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(rec) = fibers.get_mut(&ctx) {
-                                rec.parked = Some(FiberParkInfo {
-                                    key,
-                                    slot,
-                                    deadline: None,
-                                    ctx,
-                                    reexec_on_wake: false,
-                                });
+                                owner_world.set_fiber_parked(
+                                    rec,
+                                    FiberParkInfo {
+                                        key,
+                                        slot,
+                                        deadline: None,
+                                        ctx,
+                                        reexec_on_wake: false,
+                                    },
+                                );
                             }
                         }
                         self.release_single_for_park();
@@ -700,13 +703,16 @@ impl KernelBridge for CraneliftBridge {
                             let mut fibers =
                                 owner_world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(rec) = fibers.get_mut(&ctx) {
-                                rec.parked = Some(FiberParkInfo {
-                                    key,
-                                    slot,
-                                    deadline,
-                                    ctx,
-                                    reexec_on_wake: false,
-                                });
+                                owner_world.set_fiber_parked(
+                                    rec,
+                                    FiberParkInfo {
+                                        key,
+                                        slot,
+                                        deadline,
+                                        ctx,
+                                        reexec_on_wake: false,
+                                    },
+                                );
                             }
                         }
                         self.release_single_for_park();
@@ -1017,13 +1023,16 @@ impl KernelBridge for CraneliftBridge {
                                     let mut fibers =
                                         self.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                                     if let Some(rec) = fibers.get_mut(&ctx) {
-                                        rec.parked = Some(FiberParkInfo {
-                                            key,
-                                            slot,
-                                            deadline: None,
-                                            ctx,
-                                            reexec_on_wake: true,
-                                        });
+                                        self.world.set_fiber_parked(
+                                            rec,
+                                            FiberParkInfo {
+                                                key,
+                                                slot,
+                                                deadline: None,
+                                                ctx,
+                                                reexec_on_wake: true,
+                                            },
+                                        );
                                     }
                                 }
                                 self.release_single_for_park();
@@ -1173,7 +1182,10 @@ impl KernelBridge for CraneliftBridge {
                         let Some(rec) = fibers.get_mut(&ctx) else {
                             return Err(Trap::FiberFault);
                         };
-                        let reexec = rec.parked.take().is_some_and(|p| p.reexec_on_wake);
+                        let reexec = self
+                            .world
+                            .take_fiber_parked(rec)
+                            .is_some_and(|p| p.reexec_on_wake);
                         let Some(kf) = rec.kfiber.take() else {
                             return Err(Trap::FiberFault);
                         };
@@ -1425,6 +1437,7 @@ impl KernelBridge for CraneliftBridge {
         let (ctx, kind) = current_ctx_and_kind();
         let carrier_id = current_carrier_id();
         loop {
+            let mem_arc = self.world.guest_mem_arc();
             let cap_res = match dispatch_cap_call(
                 &self.world,
                 carrier_id,
@@ -1438,6 +1451,7 @@ impl KernelBridge for CraneliftBridge {
                 fuel,
                 carrier_tls,
                 true,
+                mem_arc.as_deref(),
             ) {
                 DispatchOutcome::InvokeJitUnit { unit } => {
                     let tramp = unit
@@ -1471,7 +1485,7 @@ impl KernelBridge for CraneliftBridge {
                 DispatchOutcome::Result(res) => res,
             };
             match cap_res {
-                CapResult::ReplaceImage(plan) => match execute_replace_image(&self.world, plan) {
+                CapResult::ReplaceImage(plan) => match execute_replace_image(&self.world, *plan) {
                     Ok((entry_func, entry_args)) => {
                         *self
                             .world
@@ -1504,7 +1518,7 @@ impl KernelBridge for CraneliftBridge {
                                     .world
                                     .pending_fork
                                     .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = Some(plan);
+                                    .unwrap_or_else(|e| e.into_inner()) = Some(*plan);
                                 let _ = crate::durable::write_freeze_state(
                                     kmem.as_ref(),
                                     shadow,
@@ -1522,7 +1536,7 @@ impl KernelBridge for CraneliftBridge {
                     return Ok(BridgeCapOutcome::Ready);
                 }
                 CapResult::SpawnProcess(plan) => {
-                    let pid_or_err = execute_spawn_process(&self.world, plan);
+                    let pid_or_err = execute_spawn_process(&self.world, *plan);
                     results.fill(0);
                     if let Some(dst) = results.first_mut() {
                         *dst = pid_or_err;
@@ -1634,13 +1648,16 @@ impl KernelBridge for CraneliftBridge {
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
                                     if let Some(rec) = fibers.get_mut(&ctx) {
-                                        rec.parked = Some(FiberParkInfo {
-                                            key,
-                                            slot,
-                                            deadline: None,
-                                            ctx,
-                                            reexec_on_wake: true,
-                                        });
+                                        owner_world.set_fiber_parked(
+                                            rec,
+                                            FiberParkInfo {
+                                                key,
+                                                slot,
+                                                deadline: None,
+                                                ctx,
+                                                reexec_on_wake: true,
+                                            },
+                                        );
                                     }
                                 }
                                 self.release_single_for_park();
@@ -1684,13 +1701,16 @@ impl KernelBridge for CraneliftBridge {
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
                                     if let Some(rec) = fibers.get_mut(&ctx) {
-                                        rec.parked = Some(FiberParkInfo {
-                                            key,
-                                            slot,
-                                            deadline,
-                                            ctx,
-                                            reexec_on_wake: true,
-                                        });
+                                        owner_world.set_fiber_parked(
+                                            rec,
+                                            FiberParkInfo {
+                                                key,
+                                                slot,
+                                                deadline,
+                                                ctx,
+                                                reexec_on_wake: true,
+                                            },
+                                        );
                                     }
                                 }
                                 self.release_single_for_park();

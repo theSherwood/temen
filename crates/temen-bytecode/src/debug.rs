@@ -170,6 +170,22 @@ pub fn inspect_mem_event_at(code: &Code, state: &ExecState, pc_back: usize) -> O
     let reg_u64 = |r: u32| state.read_frame_reg(0, r).map(|v| v.i64() as u64);
 
     match *op {
+        BcOp::Load32 { addr, offset, .. } => Some(MemEvent::Load {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: 4,
+        }),
+        BcOp::Load64 { addr, offset, .. } => Some(MemEvent::Load {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: 8,
+        }),
+        BcOp::Store32 { addr, offset, .. } => Some(MemEvent::Store {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: 4,
+        }),
+        BcOp::Store64 { addr, offset, .. } => Some(MemEvent::Store {
+            addr: reg_u64(addr)?.wrapping_add(offset),
+            width: 8,
+        }),
         BcOp::Load {
             op, addr, offset, ..
         } => Some(MemEvent::Load {
@@ -200,12 +216,13 @@ pub fn inspect_mem_event_at(code: &Code, state: &ExecState, pc_back: usize) -> O
             addr: reg_u64(addr)?.wrapping_add(offset),
             width: int_width(ty) as u8,
         }),
-        BcOp::AtomicCmpxchg {
-            ty, addr, offset, ..
-        } => Some(MemEvent::AtomicCmpxchg {
-            addr: reg_u64(addr)?.wrapping_add(offset),
-            width: int_width(ty) as u8,
-        }),
+        BcOp::AtomicCmpxchg { idx } => {
+            let cx = cf.cmpxchg_ops.get(idx as usize)?;
+            Some(MemEvent::AtomicCmpxchg {
+                addr: reg_u64(cx.addr)?.wrapping_add(cx.offset),
+                width: int_width(cx.ty) as u8,
+            })
+        }
         BcOp::V128Load { addr, offset, .. } => Some(MemEvent::Load {
             addr: reg_u64(addr)?.wrapping_add(offset),
             width: 16,

@@ -1767,10 +1767,14 @@ impl RuntimeDebugSession {
                     }
                 }
             }
+            let mut timed_parked = 0usize;
             *d.world.fibers.lock().unwrap_or_else(|e| e.into_inner()) = d
                 .fibers
                 .iter()
                 .map(|(&ctx, rec)| {
+                    if rec.parked.as_ref().is_some_and(|p| p.deadline.is_some()) {
+                        timed_parked += 1;
+                    }
                     let mut cloned = rec.clone_for_bytecode_debug();
                     cloned.mem_charge = Some(crate::driver::FiberMemCharge::from_existing(
                         Arc::clone(&d.world.budgets),
@@ -1779,6 +1783,9 @@ impl RuntimeDebugSession {
                     (ctx, cloned)
                 })
                 .collect();
+            d.world
+                .timed_parked_fibers
+                .store(timed_parked, Ordering::Release);
             let cur_used = d.world.budgets.used_mem(d.world.domain.budget);
             if cur_used > d.used_mem {
                 d.world
@@ -2505,13 +2512,16 @@ impl RuntimeDebugSession {
                                         task.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                                     if let Some(rec) = fibers.get_mut(&active.ctx) {
                                         rec.exec = Some(fiber_exec);
-                                        rec.parked = Some(FiberParkInfo {
-                                            key,
-                                            slot,
-                                            deadline: None,
-                                            ctx: active.ctx,
-                                            reexec_on_wake: false,
-                                        });
+                                        task.world.set_fiber_parked(
+                                            rec,
+                                            FiberParkInfo {
+                                                key,
+                                                slot,
+                                                deadline: None,
+                                                ctx: active.ctx,
+                                                reexec_on_wake: false,
+                                            },
+                                        );
                                     }
                                 }
                                 let _ = task.world.domain.mark_fiber_parked(active.handle, key);
@@ -2546,13 +2556,16 @@ impl RuntimeDebugSession {
                                     task.world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(rec) = fibers.get_mut(&active.ctx) {
                                     rec.exec = Some(fiber_exec);
-                                    rec.parked = Some(FiberParkInfo {
-                                        key,
-                                        slot: Arc::clone(&slot),
-                                        deadline,
-                                        ctx: active.ctx,
-                                        reexec_on_wake: false,
-                                    });
+                                    task.world.set_fiber_parked(
+                                        rec,
+                                        FiberParkInfo {
+                                            key,
+                                            slot: Arc::clone(&slot),
+                                            deadline,
+                                            ctx: active.ctx,
+                                            reexec_on_wake: false,
+                                        },
+                                    );
                                 }
                             }
                             let parked = task.world.domain.mark_fiber_parked(active.handle, key);
@@ -2679,7 +2692,10 @@ impl RuntimeDebugSession {
                                     root_id,
                                 );
                             };
-                            let reexec = rec.parked.take().is_some_and(|p| p.reexec_on_wake);
+                            let reexec = task
+                                .world
+                                .take_fiber_parked(rec)
+                                .is_some_and(|p| p.reexec_on_wake);
                             let Some(exec) = rec.exec.take() else {
                                 drop(fibers);
                                 return self.handle_task_finished(
@@ -2985,7 +3001,6 @@ impl RuntimeDebugSession {
                 handle,
                 type_id,
                 op,
-                args,
                 nargs,
                 nresults,
             } => {
@@ -3006,6 +3021,7 @@ impl RuntimeDebugSession {
                         return DebugStop::Step;
                     }
                 }
+                let mem_arc = task.world.guest_mem_arc();
                 let cap_res = match dispatch_cap_call(
                     &task.world,
                     carrier_id,
@@ -3014,11 +3030,12 @@ impl RuntimeDebugSession {
                     handle,
                     type_id,
                     op,
-                    &args[..nargs as usize],
+                    task.exec.cap_args(nargs),
                     nresults,
                     &mut task.fuel,
                     &mut task.tls,
                     false,
+                    mem_arc.as_deref(),
                 ) {
                     DispatchOutcome::InvokeJitUnit { unit } => {
                         let Some(unit_code) = unit.code.as_bytecode().cloned() else {
@@ -3028,10 +3045,11 @@ impl RuntimeDebugSession {
                                 root_id,
                             );
                         };
+                        let args_copy = task.exec.cap_args_copy();
                         if let Err(t) = task.exec.push_invoke_frame(
                             unit_code,
                             unit.unit_id,
-                            &args[1..nargs as usize],
+                            &args_copy[1..nargs as usize],
                             DEFAULT_MAX_CALL_DEPTH,
                         ) {
                             return self.handle_task_finished(
@@ -3066,7 +3084,7 @@ impl RuntimeDebugSession {
                 match cap_res {
                     CapResult::ReplaceImage(plan) => {
                         self.journal.clear(cur_turn.saturating_add(1));
-                        match execute_replace_image(&task.world, plan) {
+                        match execute_replace_image(&task.world, *plan) {
                             Ok((entry_func, entry_args)) => {
                                 let img = task.world.image();
                                 match ExecState::new_entry(img.code(), entry_func, &entry_args) {
@@ -3102,7 +3120,7 @@ impl RuntimeDebugSession {
                         self.journal.clear(cur_turn.saturating_add(1));
                         // #2554: live `fork()` through `DomainWorld` — never `Declined`!
                         let pid_or_err =
-                            execute_fork_bytecode(&task.world, &task.exec, task.tls, plan);
+                            execute_fork_bytecode(&task.world, &task.exec, task.tls, *plan);
                         if !self.replaying && !self.forward_only {
                             self.cap_tape.record(CapTapeRecord {
                                 turn: cur_turn,
@@ -3119,7 +3137,7 @@ impl RuntimeDebugSession {
                     }
                     CapResult::SpawnProcess(plan) => {
                         self.journal.clear(cur_turn.saturating_add(1));
-                        let pid_or_err = execute_spawn_process(&task.world, plan);
+                        let pid_or_err = execute_spawn_process(&task.world, *plan);
                         if !self.replaying && !self.forward_only {
                             self.cap_tape.record(CapTapeRecord {
                                 turn: cur_turn,

@@ -22,6 +22,25 @@ struct MemState {
     prots: Vec<PageProt>,
     backed: BTreeMap<u64, BackedPage>,
     shadow: Option<ShadowArena>,
+    /// True when every page in `[null_guard, mapped)` is `PageProt::Rw` (so `MemView` can omit
+    /// per-access `page_prots` checks when not demand-paged).
+    all_rw_above_guard: bool,
+}
+
+impl MemState {
+    fn compute_all_rw(prots: &[PageProt], null_guard: u64, mapped: u64, page_size: u64) -> bool {
+        let first_pg = (null_guard / page_size) as usize;
+        let total_pgs = mapped.div_ceil(page_size) as usize;
+        first_pg <= total_pgs
+            && prots.len() >= total_pgs
+            && prots[first_pg..total_pgs]
+                .iter()
+                .all(|&p| p == PageProt::Rw)
+    }
+
+    fn recompute_all_rw(&mut self, null_guard: u64, mapped: u64, page_size: u64) {
+        self.all_rw_above_guard = Self::compute_all_rw(&self.prots, null_guard, mapped, page_size);
+    }
 }
 
 /// Safe linear-memory window backing `Engine::Bytecode` and implementing [`GuestMem`].
@@ -211,6 +230,7 @@ impl BytecodeMem {
             }
         }
 
+        let all_rw_above_guard = MemState::compute_all_rw(&prots, null_guard, mapped_bytes, page);
         Ok(Arc::new(BytecodeMem {
             region,
             page_size: page,
@@ -223,6 +243,7 @@ impl BytecodeMem {
                 prots,
                 backed: BTreeMap::new(),
                 shadow: None,
+                all_rw_above_guard,
             }),
             null_guard,
             demand_limit: AtomicU64::new(0),
@@ -270,6 +291,7 @@ impl BytecodeMem {
                 prots: st.prots.clone(),
                 backed: st.backed.clone(),
                 shadow: st.shadow,
+                all_rw_above_guard: st.all_rw_above_guard,
             }),
             null_guard: self.null_guard,
             demand_limit: AtomicU64::new(self.demand_limit.load(Ordering::Acquire)),
@@ -321,6 +343,7 @@ impl BytecodeMem {
         st.prots = snap_prots;
         st.backed = snap_backed;
         st.shadow = snap_shadow;
+        st.recompute_all_rw(self.null_guard, snap_mapped, page);
         self.map_version.fetch_add(1, Ordering::Release);
     }
 
@@ -555,6 +578,7 @@ impl BytecodeMem {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.prots = prots;
         st.backed.clear();
+        st.recompute_all_rw(self.null_guard, top, page);
         self.mapped.store(top, Ordering::Release);
         self.map_version.fetch_add(1, Ordering::Release);
         true
@@ -575,6 +599,7 @@ impl BytecodeMem {
                 *p = PageProt::None;
             }
         }
+        st.all_rw_above_guard = false;
         self.demand_limit.store(initial_bytes, Ordering::Release);
         self.map_version.fetch_add(1, Ordering::Release);
     }
@@ -608,6 +633,7 @@ impl BytecodeMem {
         }
         self.region.write_from(page_base, bytes);
         st.prots[pg] = PageProt::Rw;
+        st.recompute_all_rw(self.null_guard, self.mapped(), page);
         self.map_version.fetch_add(1, Ordering::Release);
         true
     }
@@ -629,15 +655,21 @@ impl BytecodeMem {
     pub(crate) fn with_mem_view<R>(&self, f: impl FnOnce(&MemView<'_>) -> R) -> R {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mapped = self.mapped();
+        let demand_limit = self.demand_limit();
+        let page_prots = if demand_limit == 0 && st.all_rw_above_guard {
+            None
+        } else {
+            Some(st.prots.as_slice())
+        };
         let view = MemView {
             region: Some(self.region.as_ref()),
             window: Some(Window::with_mapped(self.reserved_log2, mapped)),
             readonly_ranges: &[],
-            page_prots: Some(st.prots.as_slice()),
+            page_prots,
             null_guard: self.null_guard,
             page_size: self.page_size,
             backed_pages: (!st.backed.is_empty()).then_some(&st.backed),
-            demand_limit: self.demand_limit(),
+            demand_limit,
         };
         f(&view)
     }
@@ -810,6 +842,7 @@ impl GuestMem for BytecodeMem {
                 }
             }
         }
+        st.recompute_all_rw(self.null_guard, self.mapped(), page);
         Ok(())
     }
 
@@ -834,6 +867,7 @@ impl GuestMem for BytecodeMem {
         if target_pages > st.prots.len() {
             st.prots.resize(target_pages, PageProt::Rw);
         }
+        st.recompute_all_rw(self.null_guard, rounded, page);
         self.mapped.store(rounded, Ordering::Release);
         Ok(old)
     }
@@ -892,6 +926,7 @@ impl GuestMem for BytecodeMem {
             for pg in first..lim {
                 st.prots[pg as usize] = PageProt::None;
             }
+            st.recompute_all_rw(self.null_guard, self.mapped(), page);
             return Ok(());
         }
         if self.region.can_grow()
@@ -909,9 +944,13 @@ impl GuestMem for BytecodeMem {
             st.prots[pg as usize] = prot;
         }
         let old = self.mapped();
-        if rounded_end > old {
+        let new_mapped = if rounded_end > old {
             self.mapped.store(rounded_end, Ordering::Release);
-        }
+            rounded_end
+        } else {
+            old
+        };
+        st.recompute_all_rw(self.null_guard, new_mapped, page);
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -934,6 +973,7 @@ impl GuestMem for BytecodeMem {
             }
         }
         let _ = rounded_end;
+        st.recompute_all_rw(self.null_guard, self.mapped(), page);
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -1030,6 +1070,7 @@ impl GuestMem for BytecodeMem {
                 }
             }
         }
+        st.recompute_all_rw(self.null_guard, self.mapped(), page);
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -1091,9 +1132,13 @@ impl GuestMem for BytecodeMem {
             );
             st.prots[pg as usize] = prot;
         }
-        if rounded_end > cur_mapped {
+        let new_mapped = if rounded_end > cur_mapped {
             self.mapped.store(rounded_end, Ordering::Release);
-        }
+            rounded_end
+        } else {
+            cur_mapped
+        };
+        st.recompute_all_rw(self.null_guard, new_mapped, page);
         self.map_version.fetch_add(1, Ordering::Release);
         Ok(())
     }

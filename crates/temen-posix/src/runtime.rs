@@ -435,14 +435,14 @@ impl CapHandler for PosixCapHandler {
                     if st.w.procs.len() >= PID_MAX {
                         CapResult::Kernel(CapOutcome::Ready(vec![EAGAIN]))
                     } else {
-                        CapResult::CloneDomain(CloneDomainPlan {
+                        CapResult::CloneDomain(Box::new(CloneDomainPlan {
                             fork_factory: make_rt_fork_factory(
                                 Arc::clone(&self.world),
                                 Arc::clone(&self.proc_),
                                 self.fallback.clone(),
                             ),
                             child_pid: None,
-                        })
+                        }))
                     }
                 }
                 OP_EXECVE => match mem_dyn {
@@ -469,7 +469,7 @@ impl CapHandler for PosixCapHandler {
                                         let proc_for_commit = Arc::clone(&self.proc_);
                                         let proc_for_rb = Arc::clone(&self.proc_);
                                         let keeps = proc_exec_keeps(st.p);
-                                        CapResult::ReplaceImage(ReplaceImagePlan {
+                                        CapResult::ReplaceImage(Box::new(ReplaceImagePlan {
                                             source,
                                             args_blob: Some(args_blob),
                                             keep_handles: Some(keeps),
@@ -491,7 +491,7 @@ impl CapHandler for PosixCapHandler {
                                                 p.pending_exec_heap = None;
                                                 p.recharge_tables();
                                             })),
-                                        })
+                                        }))
                                     }
                                     Err(_) => CapResult::Kernel(CapOutcome::Ready(vec![EINVAL])),
                                 },
@@ -828,7 +828,7 @@ impl PosixCapHandler {
             },
         );
         let minted_for_commit = Arc::clone(&minted_slot);
-        CapResult::SpawnProcess(SpawnProcessPlan {
+        CapResult::SpawnProcess(Box::new(SpawnProcessPlan {
             fork_factory,
             image: ReplaceImagePlan {
                 source,
@@ -847,7 +847,7 @@ impl PosixCapHandler {
                 on_rollback: None,
             },
             child_pid: None,
-        })
+        }))
     }
 }
 

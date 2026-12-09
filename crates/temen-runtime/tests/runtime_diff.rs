@@ -3964,7 +3964,7 @@ block 0 () {{
                 0 => {
                     let rb = Arc::clone(&self.rolled_back);
                     let cm = Arc::clone(&self.committed);
-                    CapResult::ReplaceImage(ReplaceImagePlan {
+                    CapResult::ReplaceImage(Box::new(ReplaceImagePlan {
                         source: ExecImageSource::EncodedBytes(Arc::from(
                             b"not-a-module".as_slice(),
                         )),
@@ -3977,13 +3977,13 @@ block 0 () {{
                         on_rollback: Some(Box::new(move || {
                             rb.store(true, Ordering::Release);
                         })),
-                    })
+                    }))
                 }
                 // op 1: pspawn target_mod with args_blob = [7]
                 1 => {
                     let pctl = self.ctl.lock().unwrap().clone().expect("parent ctl");
                     let cres = Arc::clone(&self.child_result);
-                    CapResult::SpawnProcess(SpawnProcessPlan {
+                    CapResult::SpawnProcess(Box::new(SpawnProcessPlan {
                         fork_factory: Box::new(move |_pid, _dom, _cctl, _waits| {
                             Some(ForkedTwin {
                                 hooks: Arc::new(ChildHooks {
@@ -4003,7 +4003,7 @@ block 0 () {{
                             on_rollback: None,
                         },
                         child_pid: None,
-                    })
+                    }))
                 }
                 // op 2: wait for spawned child
                 2 => {
@@ -4021,7 +4021,7 @@ block 0 () {{
                 // op 3: committing execve into target_mod with args_blob = [23]
                 3 => {
                     let cm = Arc::clone(&self.committed);
-                    CapResult::ReplaceImage(ReplaceImagePlan {
+                    CapResult::ReplaceImage(Box::new(ReplaceImagePlan {
                         source: ExecImageSource::Compiled(self.target.clone()),
                         args_blob: Some(vec![23]),
                         keep_handles: None,
@@ -4030,13 +4030,13 @@ block 0 () {{
                             cm.store(true, Ordering::Release);
                         }),
                         on_rollback: None,
-                    })
+                    }))
                 }
                 // op 4: fork()
                 4 => {
                     let pctl = self.ctl.lock().unwrap().clone().expect("parent ctl");
                     let cres = Arc::clone(&self.child_result);
-                    CapResult::CloneDomain(CloneDomainPlan {
+                    CapResult::CloneDomain(Box::new(CloneDomainPlan {
                         fork_factory: Box::new(move |_pid, _dom, _cctl, _waits| {
                             Some(ForkedTwin {
                                 hooks: Arc::new(ChildHooks {
@@ -4048,7 +4048,7 @@ block 0 () {{
                             })
                         }),
                         child_pid: None,
-                    })
+                    }))
                 }
                 _ => CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)),
             }

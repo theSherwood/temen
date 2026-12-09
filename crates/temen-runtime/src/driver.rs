@@ -735,6 +735,37 @@ impl HeldGate {
     }
 }
 
+/// Fast multiplicative hasher for dense integer IDs (`ContextId`, etc.) on the hot fiber-switch
+/// path, avoiding per-lookup SipHash overhead.
+#[derive(Default)]
+pub(crate) struct FastIdHasher(u64);
+
+impl std::hash::Hasher for FastIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+pub(crate) type FastIdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastIdHasher>>;
+
 /// Live runtime state of one domain (shared across all Carriers executing contexts in it).
 pub struct DomainWorld {
     pub runtime: Arc<Runtime>,
@@ -760,8 +791,13 @@ pub struct DomainWorld {
     pub(crate) cached_kernel_bridge: Mutex<Option<Arc<dyn temen_jit::kernel_engine::KernelBridge>>>,
     pub(crate) mem_space: MemSpaceId,
     pub(crate) caps: Arc<dyn CapHandler>,
+    /// Cached result of `caps.handles_external_powerbox()` (immutable per `DomainWorld`).
+    pub(crate) has_external_powerbox: bool,
     pub(crate) powerbox: Mutex<Powerbox>,
     pub(crate) jit: Mutex<DomainJitState>,
+    /// Lock-free mirror of `jit.bytecode_fn_table.is_some()` so non-JIT/non-PIC bytecode steps
+    /// skip locking `self.jit` on every host boundary.
+    pub(crate) has_bytecode_fn_table: AtomicBool,
     pub(crate) pending_live_calls: Mutex<HashMap<ContextId, PendingLiveCall>>,
     pub(crate) pending_animated: Mutex<HashMap<ContextId, PendingAnimatedCall>>,
     join_waitable: Mutex<Option<WaitableId>>,
@@ -799,7 +835,10 @@ pub struct DomainWorld {
     /// Explicit durable-run mode: `0` = infer from engine/shadow, `1` = false, `2` = true.
     durable_run: std::sync::atomic::AtomicU8,
     pub(crate) next_carrier: AtomicU32,
-    pub(crate) fibers: Mutex<HashMap<ContextId, FiberRecord>>,
+    pub(crate) fibers: Mutex<FastIdMap<ContextId, FiberRecord>>,
+    /// Count of fibers currently parked with a finite deadline (`rec.parked.deadline.is_some()`),
+    /// letting `expire_fiber_if_timed_out` skip locking and scanning `fibers` when zero.
+    pub(crate) timed_parked_fibers: AtomicUsize,
     pub(crate) fiber_exec_pool: Mutex<Vec<ExecState>>,
     pub(crate) threads: Mutex<ThreadTable>,
     pub(crate) backed_mappings: Mutex<Vec<crate::durable::BackedMapping>>,
@@ -1614,6 +1653,8 @@ impl DomainWorld {
             override_types,
         };
 
+        let has_external_powerbox = caps.handles_external_powerbox();
+        let has_bytecode_fn_table = jit_state.bytecode_fn_table.is_some();
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
@@ -1632,8 +1673,10 @@ impl DomainWorld {
             cached_kernel_bridge: Mutex::new(None),
             mem_space,
             caps,
+            has_external_powerbox,
             powerbox: Mutex::new(powerbox),
             jit: Mutex::new(jit_state),
+            has_bytecode_fn_table: AtomicBool::new(has_bytecode_fn_table),
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
@@ -1651,7 +1694,8 @@ impl DomainWorld {
             metered,
             durable_run: std::sync::atomic::AtomicU8::new(0),
             next_carrier: AtomicU32::new(1),
-            fibers: Mutex::new(HashMap::new()),
+            fibers: Mutex::new(FastIdMap::default()),
+            timed_parked_fibers: AtomicUsize::new(0),
             fiber_exec_pool: Mutex::new(Vec::new()),
             threads: Mutex::new(ThreadTable::new()),
             backed_mappings: Mutex::new(Vec::new()),
@@ -1721,6 +1765,8 @@ impl DomainWorld {
         let budgets = Arc::clone(&runtime.budgets);
         let serve = ServeQueue::new(runtime.alloc_waitable());
         let mem_space = runtime.alloc_mem_space();
+        let has_external_powerbox = caps.handles_external_powerbox();
+        let has_bytecode_fn_table = jit_state.bytecode_fn_table.is_some();
         let world = Arc::new(DomainWorld {
             runtime,
             domain,
@@ -1739,8 +1785,10 @@ impl DomainWorld {
             cached_kernel_bridge: Mutex::new(None),
             mem_space,
             caps,
+            has_external_powerbox,
             powerbox: Mutex::new(powerbox),
             jit: Mutex::new(jit_state),
+            has_bytecode_fn_table: AtomicBool::new(has_bytecode_fn_table),
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
             join_waitable: Mutex::new(None),
@@ -1758,7 +1806,8 @@ impl DomainWorld {
             metered,
             durable_run: std::sync::atomic::AtomicU8::new(0),
             next_carrier: AtomicU32::new(1),
-            fibers: Mutex::new(HashMap::new()),
+            fibers: Mutex::new(FastIdMap::default()),
+            timed_parked_fibers: AtomicUsize::new(0),
             fiber_exec_pool: Mutex::new(Vec::new()),
             threads: Mutex::new(ThreadTable::new()),
             backed_mappings: Mutex::new(Vec::new()),
@@ -1931,14 +1980,24 @@ impl DomainWorld {
     }
 
     /// Return this domain's mutable [`BytecodeFnTable`] if §22 Guest-JIT dispatch slots were
-    /// reserved (`table_log2 > 0`).
+    /// reserved (`table_log2 > 0`) or PIC libraries were linked.
     #[inline]
     pub(crate) fn bytecode_fn_table(&self) -> Option<Arc<BytecodeFnTable>> {
+        if !self.has_bytecode_fn_table.load(Ordering::Acquire) {
+            return None;
+        }
         self.jit
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .bytecode_fn_table
             .clone()
+    }
+
+    /// Replace `self.jit` and synchronize the lock-free `has_bytecode_fn_table` mirror.
+    pub(crate) fn replace_jit_state(&self, new_jit: DomainJitState) {
+        let has_tbl = new_jit.bytecode_fn_table.is_some();
+        *self.jit.lock().unwrap_or_else(|e| e.into_inner()) = new_jit;
+        self.has_bytecode_fn_table.store(has_tbl, Ordering::Release);
     }
 
     /// Look up a compiled bytecode §22 unit by `unit_id >= 1`.
@@ -2156,12 +2215,14 @@ impl DomainWorld {
     /// Set per-context `REISSUE = 1` in `slot`'s shadow header when waking a parked context for
     /// freeze so thaw re-issues the abandoned wait (Invariant 7).
     pub(crate) fn mark_reissue(&self, slot: Option<u32>) {
-        if let (Some(shadow), Some(mem)) = (self.domain.shadow_arena(), self.guest_mem_arc()) {
-            let _ = crate::durable::write_reissue_flag(
-                mem.as_ref(),
-                shadow,
-                slot.unwrap_or(0) as usize,
-            );
+        if let Some(shadow) = self.domain.shadow_arena() {
+            if let Some(mem) = self.guest_mem_arc() {
+                let _ = crate::durable::write_reissue_flag(
+                    mem.as_ref(),
+                    shadow,
+                    slot.unwrap_or(0) as usize,
+                );
+            }
         }
     }
 
@@ -3480,7 +3541,7 @@ impl DomainWorld {
             *pb = new_powerbox;
             pb.owned_children = owned;
         }
-        *self.jit.lock().unwrap_or_else(|e| e.into_inner()) = new_jit;
+        self.replace_jit_state(new_jit);
         {
             let mut img = self.image.write().unwrap_or_else(|e| e.into_inner());
             *img = Arc::new(new_image);
@@ -4195,7 +4256,45 @@ impl DomainWorld {
         }
     }
 
+    /// Record `info` as `rec.parked`, keeping `timed_parked_fibers` synchronized with the count of
+    /// fibers currently parked with a finite deadline.
+    #[inline]
+    pub(crate) fn set_fiber_parked(&self, rec: &mut FiberRecord, info: FiberParkInfo) {
+        let had_deadline = rec.parked.as_ref().is_some_and(|p| p.deadline.is_some());
+        let has_deadline = info.deadline.is_some();
+        rec.parked = Some(info);
+        match (had_deadline, has_deadline) {
+            (false, true) => {
+                self.timed_parked_fibers.fetch_add(1, Ordering::Release);
+            }
+            (true, false) => {
+                self.timed_parked_fibers.fetch_sub(1, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+
+    /// Take `rec.parked`, decrementing `timed_parked_fibers` if the cleared park had a deadline.
+    #[inline]
+    pub(crate) fn take_fiber_parked(&self, rec: &mut FiberRecord) -> Option<FiberParkInfo> {
+        let taken = rec.parked.take();
+        if taken.as_ref().is_some_and(|p| p.deadline.is_some()) {
+            self.timed_parked_fibers.fetch_sub(1, Ordering::Release);
+        }
+        taken
+    }
+
+    #[inline]
     pub(crate) fn expire_fiber_if_timed_out(&self, _handle: i64) {
+        if self.timed_parked_fibers.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.expire_fiber_if_timed_out_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expire_fiber_if_timed_out_slow(&self) {
         let info = {
             let fibers = self.fibers.lock().unwrap_or_else(|e| e.into_inner());
             let mut expired = Vec::new();
@@ -5586,47 +5685,49 @@ fn step_carrier_once(
             Step::FiberReturn { val } => {
                 if task.kind == ContextKind::GuestFiber {
                     if let Some(active) = task.fiber_stack.pop() {
-                        if let (Some(sh), Some(fslot), Some(rslot), Some(mem)) = (
-                            world.domain.shadow_arena(),
-                            task.durable_slot,
-                            active.resumer_durable_slot,
-                            world.guest_mem_arc(),
-                        ) {
-                            let phase =
-                                crate::durable::read_thaw_state(mem.as_ref(), sh, fslot as usize);
-                            let _ = crate::durable::write_thaw_state(
-                                mem.as_ref(),
-                                sh,
-                                rslot as usize,
-                                phase,
-                            );
-                        }
-                        if crate::durable::is_window_unwinding(world) {
-                            if let (Some(sh), Some(dslot), Some(mem)) = (
-                                world.domain.shadow_arena(),
+                        if let Some(sh) = world.domain.shadow_arena() {
+                            if let (Some(fslot), Some(rslot), Some(mem)) = (
                                 task.durable_slot,
+                                active.resumer_durable_slot,
                                 world.guest_mem_arc(),
                             ) {
-                                let sp = crate::durable::read_shadow_sp(
+                                let phase = crate::durable::read_thaw_state(
                                     mem.as_ref(),
                                     sh,
-                                    dslot as usize,
+                                    fslot as usize,
                                 );
-                                if !temen_ir::thaw::extent_fits(sh, dslot as usize, sp) {
-                                    let exit = ContextExit::Trapped(Trap::Unreachable);
-                                    world.ctl.end(exit.clone());
-                                    return CarrierPause::Finished(exit);
-                                }
-                                if sp != sh.frame_base(dslot as usize) {
-                                    task.ctx = active.resumer_ctx;
-                                    task.kind = active.resumer_kind;
-                                    task.durable_slot = active.resumer_durable_slot;
-                                    task.exec = active.resumer_exec;
-                                    task.exec.deliver_fiber_resume(
-                                        temen_ir::durable_abi::FIBER_FROZEN,
-                                        0,
+                                let _ = crate::durable::write_thaw_state(
+                                    mem.as_ref(),
+                                    sh,
+                                    rslot as usize,
+                                    phase,
+                                );
+                            }
+                            if crate::durable::is_window_unwinding(world) {
+                                if let (Some(dslot), Some(mem)) =
+                                    (task.durable_slot, world.guest_mem_arc())
+                                {
+                                    let sp = crate::durable::read_shadow_sp(
+                                        mem.as_ref(),
+                                        sh,
+                                        dslot as usize,
                                     );
-                                    continue;
+                                    if !temen_ir::thaw::extent_fits(sh, dslot as usize, sp) {
+                                        let exit = ContextExit::Trapped(Trap::Unreachable);
+                                        world.ctl.end(exit.clone());
+                                        return CarrierPause::Finished(exit);
+                                    }
+                                    if sp != sh.frame_base(dslot as usize) {
+                                        task.ctx = active.resumer_ctx;
+                                        task.kind = active.resumer_kind;
+                                        task.durable_slot = active.resumer_durable_slot;
+                                        task.exec = active.resumer_exec;
+                                        task.exec.deliver_fiber_resume(
+                                            temen_ir::durable_abi::FIBER_FROZEN,
+                                            0,
+                                        );
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -5942,13 +6043,16 @@ fn step_carrier_once(
                                     world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(rec) = fibers.get_mut(&active.ctx) {
                                     rec.exec = Some(fiber_exec);
-                                    rec.parked = Some(FiberParkInfo {
-                                        key,
-                                        slot,
-                                        deadline: None,
-                                        ctx: active.ctx,
-                                        reexec_on_wake: false,
-                                    });
+                                    world.set_fiber_parked(
+                                        rec,
+                                        FiberParkInfo {
+                                            key,
+                                            slot,
+                                            deadline: None,
+                                            ctx: active.ctx,
+                                            reexec_on_wake: false,
+                                        },
+                                    );
                                 }
                             }
                             let _ = world.domain.mark_fiber_parked(active.handle, key);
@@ -5994,13 +6098,16 @@ fn step_carrier_once(
                                     world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(rec) = fibers.get_mut(&active.ctx) {
                                     rec.exec = Some(fiber_exec);
-                                    rec.parked = Some(FiberParkInfo {
-                                        key,
-                                        slot: Arc::clone(&slot),
-                                        deadline,
-                                        ctx: active.ctx,
-                                        reexec_on_wake: false,
-                                    });
+                                    world.set_fiber_parked(
+                                        rec,
+                                        FiberParkInfo {
+                                            key,
+                                            slot: Arc::clone(&slot),
+                                            deadline,
+                                            ctx: active.ctx,
+                                            reexec_on_wake: false,
+                                        },
+                                    );
                                 }
                             }
                             let parked = world.domain.mark_fiber_parked(active.handle, key);
@@ -6177,10 +6284,15 @@ fn step_carrier_once(
             }
 
             Step::FiberResume { handle, val, block } => {
-                crate::durable::tick_fiber_countdown(world);
+                let shadow = world.domain.shadow_arena();
+                if shadow.is_some() {
+                    crate::durable::tick_fiber_countdown(world);
+                }
                 world.expire_fiber_if_timed_out(handle);
                 match world.domain.claim_fiber_resume(handle, carrier_id) {
                     FiberResumeClaim::Claimed { ctx, wake } => {
+                        let unwinding =
+                            shadow.is_some() && crate::durable::is_window_unwinding(world);
                         let (mut fiber_exec, fiber_slot, started, reexec_on_wake, consumed_thaw) = {
                             let mut fibers = world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                             let Some(rec) = fibers.get_mut(&ctx) else {
@@ -6188,7 +6300,9 @@ fn step_carrier_once(
                                 world.ctl.end(exit.clone());
                                 return CarrierPause::Finished(exit);
                             };
-                            let reexec = rec.parked.take().is_some_and(|p| p.reexec_on_wake);
+                            let reexec = world
+                                .take_fiber_parked(rec)
+                                .is_some_and(|p| p.reexec_on_wake);
                             let Some(exec) = rec.exec.take() else {
                                 // Invalid funcref / wrong entry signature checked at first resume.
                                 let exit = ContextExit::Trapped(Trap::FiberFault);
@@ -6202,7 +6316,7 @@ fn step_carrier_once(
                                 rec.consumed = false;
                                 rec.pending_resume_arg = Some(val);
                             } else if was_started {
-                                rec.consumed = crate::durable::is_window_unwinding(world);
+                                rec.consumed = unwinding;
                             }
                             (exec, rec.durable_slot, was_started, reexec, consumed_thaw)
                         };
@@ -6241,24 +6355,25 @@ fn step_carrier_once(
                         } else {
                             fiber_exec.deliver_results(&[val]);
                         }
-                        if let (Some(sh), Some(fslot), Some(mem)) = (
-                            world.domain.shadow_arena(),
-                            fiber_slot,
-                            world.guest_mem_arc(),
-                        ) {
-                            let fiber_sp =
-                                crate::durable::read_shadow_sp(mem.as_ref(), sh, fslot as usize);
-                            let next_phase = if fiber_sp > sh.frame_base(fslot as usize) {
-                                temen_ir::durable_abi::STATE_REWINDING
-                            } else {
-                                temen_ir::durable_abi::STATE_NORMAL
-                            };
-                            let _ = crate::durable::write_thaw_state(
-                                mem.as_ref(),
-                                sh,
-                                fslot as usize,
-                                next_phase,
-                            );
+                        if let Some(sh) = shadow {
+                            if let (Some(fslot), Some(mem)) = (fiber_slot, world.guest_mem_arc()) {
+                                let fiber_sp = crate::durable::read_shadow_sp(
+                                    mem.as_ref(),
+                                    sh,
+                                    fslot as usize,
+                                );
+                                let next_phase = if fiber_sp > sh.frame_base(fslot as usize) {
+                                    temen_ir::durable_abi::STATE_REWINDING
+                                } else {
+                                    temen_ir::durable_abi::STATE_NORMAL
+                                };
+                                let _ = crate::durable::write_thaw_state(
+                                    mem.as_ref(),
+                                    sh,
+                                    fslot as usize,
+                                    next_phase,
+                                );
+                            }
                         }
                         let resumer_exec = std::mem::replace(&mut task.exec, fiber_exec);
                         task.fiber_stack.push(ActiveFiber {
@@ -6275,7 +6390,7 @@ fn step_carrier_once(
                         task.durable_slot = fiber_slot;
                     }
                     FiberResumeClaim::StillParked => {
-                        if crate::durable::is_window_unwinding(world) {
+                        if shadow.is_some() && crate::durable::is_window_unwinding(world) {
                             task.exec
                                 .deliver_fiber_resume(temen_ir::durable_abi::FIBER_FROZEN, 0);
                             continue;
@@ -6336,46 +6451,97 @@ fn step_carrier_once(
                     world.ctl.end(exit.clone());
                     return CarrierPause::Finished(exit);
                 };
-                crate::durable::tick_fiber_countdown(world);
-                let pending_arg = {
+                let shadow = world.domain.shadow_arena();
+                let unwinding = if shadow.is_some() {
+                    crate::durable::tick_fiber_countdown(world);
+                    crate::durable::is_window_unwinding(world)
+                } else {
+                    false
+                };
+                enum SuspendOutcome {
+                    ReplayArg(ActiveFiber, i64),
+                    Suspended {
+                        handle: i64,
+                        resumer_ctx: ContextId,
+                        resumer_kind: ContextKind,
+                        resumer_durable_slot: Option<u32>,
+                    },
+                }
+                let outcome = {
                     let mut fibers = world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(rec) = fibers.get_mut(&active.ctx) {
                         if let Some(arg) = rec.pending_resume_arg.take() {
-                            Some(arg)
+                            SuspendOutcome::ReplayArg(active, arg)
                         } else {
-                            rec.consumed = !crate::durable::is_window_unwinding(world);
-                            None
+                            rec.consumed = !unwinding;
+                            let ActiveFiber {
+                                handle,
+                                resumer_ctx,
+                                resumer_kind,
+                                resumer_durable_slot,
+                                resumer_exec,
+                                ..
+                            } = active;
+                            let fiber_exec = std::mem::replace(&mut task.exec, resumer_exec);
+                            rec.exec = Some(fiber_exec);
+                            SuspendOutcome::Suspended {
+                                handle,
+                                resumer_ctx,
+                                resumer_kind,
+                                resumer_durable_slot,
+                            }
                         }
                     } else {
-                        None
+                        let ActiveFiber {
+                            handle,
+                            resumer_ctx,
+                            resumer_kind,
+                            resumer_durable_slot,
+                            resumer_exec,
+                            ..
+                        } = active;
+                        task.exec = resumer_exec;
+                        SuspendOutcome::Suspended {
+                            handle,
+                            resumer_ctx,
+                            resumer_kind,
+                            resumer_durable_slot,
+                        }
                     }
                 };
-                if let Some(arg) = pending_arg {
-                    task.fiber_stack.push(active);
-                    task.exec.deliver_results(&[arg]);
-                    continue;
-                }
-                if let (Some(sh), Some(fslot), Some(rslot), Some(mem)) = (
-                    world.domain.shadow_arena(),
-                    task.durable_slot,
-                    active.resumer_durable_slot,
-                    world.guest_mem_arc(),
-                ) {
-                    let phase = crate::durable::read_thaw_state(mem.as_ref(), sh, fslot as usize);
-                    let _ =
-                        crate::durable::write_thaw_state(mem.as_ref(), sh, rslot as usize, phase);
-                }
-                let fiber_exec = std::mem::replace(&mut task.exec, active.resumer_exec);
-                {
-                    let mut fibers = world.fibers.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(rec) = fibers.get_mut(&active.ctx) {
-                        rec.exec = Some(fiber_exec);
+                let (handle, resumer_ctx, resumer_kind, resumer_durable_slot) = match outcome {
+                    SuspendOutcome::ReplayArg(active, arg) => {
+                        task.fiber_stack.push(active);
+                        task.exec.deliver_results(&[arg]);
+                        continue;
+                    }
+                    SuspendOutcome::Suspended {
+                        handle,
+                        resumer_ctx,
+                        resumer_kind,
+                        resumer_durable_slot,
+                    } => (handle, resumer_ctx, resumer_kind, resumer_durable_slot),
+                };
+                if let Some(sh) = shadow {
+                    if let (Some(fslot), Some(rslot), Some(mem)) = (
+                        task.durable_slot,
+                        resumer_durable_slot,
+                        world.guest_mem_arc(),
+                    ) {
+                        let phase =
+                            crate::durable::read_thaw_state(mem.as_ref(), sh, fslot as usize);
+                        let _ = crate::durable::write_thaw_state(
+                            mem.as_ref(),
+                            sh,
+                            rslot as usize,
+                            phase,
+                        );
                     }
                 }
-                world.domain.suspend_fiber(active.handle);
-                task.ctx = active.resumer_ctx;
-                task.kind = active.resumer_kind;
-                task.durable_slot = active.resumer_durable_slot;
+                world.domain.suspend_fiber(handle);
+                task.ctx = resumer_ctx;
+                task.kind = resumer_kind;
+                task.durable_slot = resumer_durable_slot;
                 task.exec.deliver_fiber_resume(FIBER_SUSPENDED, val);
             }
 
@@ -6688,13 +6854,16 @@ fn step_carrier_once(
                                             let mut fe = fiber_exec;
                                             fe.rewind_for_reexec();
                                             rec.exec = Some(fe);
-                                            rec.parked = Some(FiberParkInfo {
-                                                key,
-                                                slot: Arc::clone(&slot),
-                                                deadline: None,
-                                                ctx: active.ctx,
-                                                reexec_on_wake: true,
-                                            });
+                                            world.set_fiber_parked(
+                                                rec,
+                                                FiberParkInfo {
+                                                    key,
+                                                    slot: Arc::clone(&slot),
+                                                    deadline: None,
+                                                    ctx: active.ctx,
+                                                    reexec_on_wake: true,
+                                                },
+                                            );
                                         }
                                     }
                                     let parked = world.domain.mark_fiber_parked(active.handle, key);
@@ -6742,7 +6911,6 @@ fn step_carrier_once(
                 handle,
                 type_id,
                 op,
-                args,
                 nargs,
                 nresults,
             } => {
@@ -6753,7 +6921,7 @@ fn step_carrier_once(
                 let mut serve_empty_park: Option<CapResult> = None;
                 if type_id == temen_ir::CAP_SELF_TYPE_ID
                     && op == temen_ir::self_op::SVC_WAIT
-                    && !world.caps.handles_external_powerbox()
+                    && !world.has_external_powerbox
                 {
                     if let Some((req_args, req_results)) = temen_ir::served_contract(type_id, op) {
                         if (nargs as usize) < req_args.len()
@@ -6768,7 +6936,7 @@ fn step_carrier_once(
                         task.exec.deliver_results(&[temen_ir::errno::EINVAL]);
                         continue;
                     }
-                    let timeout_ns = if nargs >= 1 { Some(args[0]) } else { None };
+                    let timeout_ns = task.exec.cap_args(nargs).first().copied();
                     let wait = timeout_ns != Some(0);
                     if wait && task.serve_wait_deadline.is_none() {
                         if let Some(ns) = timeout_ns {
@@ -6819,6 +6987,10 @@ fn step_carrier_once(
                             .deliver_results(&vec![0i64; usize::from(nresults)]);
                         continue;
                     }
+                    let mem = img
+                        .bytecode_mem
+                        .as_ref()
+                        .map(|m| m.as_ref() as &dyn GuestMem);
                     match dispatch_cap_call(
                         world,
                         carrier_id,
@@ -6827,14 +6999,16 @@ fn step_carrier_once(
                         handle,
                         type_id,
                         op,
-                        &args[..nargs as usize],
+                        task.exec.cap_args(nargs),
                         nresults,
                         fuel,
                         &mut task.tls,
                         parallel,
+                        mem,
                     ) {
                         DispatchOutcome::InvokeJitUnit { unit } => {
-                            let invoke_args = &args[1..nargs as usize];
+                            let args_copy = task.exec.cap_args_copy();
+                            let invoke_args = &args_copy[1..nargs as usize];
                             if allow_coop_yields {
                                 if let Some(ref wasm) = unit.wasm {
                                     if invoke_args.len() != unit.entry_params.len()
@@ -6901,7 +7075,7 @@ fn step_carrier_once(
                     }
                 };
                 match cap_res {
-                    CapResult::ReplaceImage(plan) => match execute_replace_image(world, plan) {
+                    CapResult::ReplaceImage(plan) => match execute_replace_image(world, *plan) {
                         Ok((entry_func, entry_args)) => {
                             img = world.image();
                             match ExecState::new_entry(img.code(), entry_func, &entry_args) {
@@ -6935,53 +7109,57 @@ fn step_carrier_once(
                         }
                     },
                     CapResult::CloneDomain(plan) => {
-                        let pid_or_err = execute_fork_bytecode(world, &task.exec, task.tls, plan);
+                        let pid_or_err = execute_fork_bytecode(world, &task.exec, task.tls, *plan);
                         task.exec.deliver_results(&[pid_or_err]);
                     }
                     CapResult::SpawnProcess(plan) => {
-                        let pid_or_err = execute_spawn_process(world, plan);
+                        let pid_or_err = execute_spawn_process(world, *plan);
                         task.exec.deliver_results(&[pid_or_err]);
                     }
                     CapResult::MintSharedRegion { .. } => {
                         unreachable!("MintSharedRegion resolved in powerbox dispatch")
                     }
                     CapResult::ReadyInline(vals, len) => {
-                        world.maybe_activate_pending_freeze();
                         task.exec
                             .deliver_results(&vals[..usize::from(len).min(vals.len())]);
                         let pf = world.domain.poll_flags();
-                        if world.domain.is_paused()
-                            && !crate::durable::is_window_unwinding(world)
-                            && !pf.contains(PollFlags::ENDED)
-                            && !pf.contains(PollFlags::KILL)
-                            && !pf.contains(PollFlags::FREEZE)
-                        {
-                            return CarrierPause::Paused;
-                        }
-                        if pf.contains(PollFlags::UPCALL)
-                            && task.exec.upcall_depth() < temen_kernel::MAX_SIG_HANDLER_NEST
-                        {
-                            if let PollAction::Upcall {
-                                func_idx,
-                                arg,
-                                alt_data_sp,
-                            } = world.domain.evaluate_poll(pf, task.exec.upcall_depth())
+                        if pf.0 != 0 {
+                            if pf.contains(PollFlags::FREEZE) {
+                                world.trigger_window_freeze();
+                            }
+                            if pf.contains(PollFlags::PAUSED)
+                                && !crate::durable::is_window_unwinding(world)
+                                && !pf.contains(PollFlags::ENDED)
+                                && !pf.contains(PollFlags::KILL)
+                                && !pf.contains(PollFlags::FREEZE)
                             {
-                                match task.exec.inject_upcall(
-                                    code,
+                                return CarrierPause::Paused;
+                            }
+                            if pf.contains(PollFlags::UPCALL)
+                                && task.exec.upcall_depth() < temen_kernel::MAX_SIG_HANDLER_NEST
+                            {
+                                if let PollAction::Upcall {
                                     func_idx,
                                     arg,
                                     alt_data_sp,
-                                    cfg.max_call_depth,
-                                ) {
-                                    Ok(true) => {}
-                                    Ok(false) => {
-                                        world.domain.hooks().upcall_finished(world.domain.id);
-                                    }
-                                    Err(t) => {
-                                        let exit = ContextExit::Trapped(t);
-                                        world.ctl.end(exit.clone());
-                                        return CarrierPause::Finished(exit);
+                                } = world.domain.evaluate_poll(pf, task.exec.upcall_depth())
+                                {
+                                    match task.exec.inject_upcall(
+                                        code,
+                                        func_idx,
+                                        arg,
+                                        alt_data_sp,
+                                        cfg.max_call_depth,
+                                    ) {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            world.domain.hooks().upcall_finished(world.domain.id);
+                                        }
+                                        Err(t) => {
+                                            let exit = ContextExit::Trapped(t);
+                                            world.ctl.end(exit.clone());
+                                            return CarrierPause::Finished(exit);
+                                        }
                                     }
                                 }
                             }
@@ -7118,13 +7296,16 @@ fn step_carrier_once(
                                                 .unwrap_or_else(|e| e.into_inner());
                                             if let Some(rec) = fibers.get_mut(&active.ctx) {
                                                 rec.exec = Some(fiber_exec);
-                                                rec.parked = Some(FiberParkInfo {
-                                                    key,
-                                                    slot,
-                                                    deadline: None,
-                                                    ctx: active.ctx,
-                                                    reexec_on_wake: true,
-                                                });
+                                                world.set_fiber_parked(
+                                                    rec,
+                                                    FiberParkInfo {
+                                                        key,
+                                                        slot,
+                                                        deadline: None,
+                                                        ctx: active.ctx,
+                                                        reexec_on_wake: true,
+                                                    },
+                                                );
                                             }
                                         }
                                         let _ = world.domain.mark_fiber_parked(active.handle, key);
@@ -7178,13 +7359,16 @@ fn step_carrier_once(
                                             world.fibers.lock().unwrap_or_else(|e| e.into_inner());
                                         if let Some(rec) = fibers.get_mut(&active.ctx) {
                                             rec.exec = Some(fiber_exec);
-                                            rec.parked = Some(FiberParkInfo {
-                                                key,
-                                                slot: Arc::clone(&slot),
-                                                deadline,
-                                                ctx: active.ctx,
-                                                reexec_on_wake: true,
-                                            });
+                                            world.set_fiber_parked(
+                                                rec,
+                                                FiberParkInfo {
+                                                    key,
+                                                    slot: Arc::clone(&slot),
+                                                    deadline,
+                                                    ctx: active.ctx,
+                                                    reexec_on_wake: true,
+                                                },
+                                            );
                                         }
                                     }
                                     let parked = world.domain.mark_fiber_parked(active.handle, key);
@@ -9200,10 +9384,13 @@ pub(crate) fn resume_inline_bytecode(
                 handle,
                 type_id,
                 op,
-                args,
                 nargs,
                 nresults,
             } => {
+                let mem = img
+                    .bytecode_mem
+                    .as_ref()
+                    .map(|m| m.as_ref() as &dyn GuestMem);
                 let cap_res = match dispatch_cap_call(
                     target_world,
                     carrier_id,
@@ -9212,20 +9399,22 @@ pub(crate) fn resume_inline_bytecode(
                     handle,
                     type_id,
                     op,
-                    &args[..nargs as usize],
+                    exec.cap_args(nargs),
                     nresults,
                     fuel,
                     tls,
                     parallel,
+                    mem,
                 ) {
                     DispatchOutcome::InvokeJitUnit { unit } => {
                         let Some(unit_code) = unit.code.as_bytecode().cloned() else {
                             return InlineOutcome::Trapped(Trap::CapFault);
                         };
+                        let args_copy = exec.cap_args_copy();
                         if let Err(t) = exec.push_invoke_frame(
                             unit_code,
                             unit.unit_id,
-                            &args[1..nargs as usize],
+                            &args_copy[1..nargs as usize],
                             cfg.max_call_depth,
                         ) {
                             return InlineOutcome::Trapped(t);
@@ -10546,7 +10735,7 @@ pub(crate) fn run_thawed_entry(
         cfg.caps,
     );
     if let Some(jit_state) = restored_jit {
-        *world.jit.lock().unwrap_or_else(|e| e.into_inner()) = jit_state;
+        world.replace_jit_state(jit_state);
     }
     if let Some(cb) = cfg.on_domain_created {
         cb(world.domain.id, world.ctl.clone());

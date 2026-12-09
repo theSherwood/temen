@@ -635,7 +635,7 @@ block 2 (vpid: i64) {
             if op == 0 {
                 let child_obs = Arc::clone(&self.child_observed);
                 let waits_slot = Arc::clone(&self.waits);
-                return CapResult::CloneDomain(CloneDomainPlan {
+                return CapResult::CloneDomain(Box::new(CloneDomainPlan {
                     child_pid: Some(7),
                     fork_factory: Box::new(move |_pid, _did, _ctl, waits: Arc<WaitIndex>| {
                         *waits_slot.lock().unwrap() = Some(waits);
@@ -648,7 +648,7 @@ block 2 (vpid: i64) {
                             abandon: None,
                         })
                     }),
-                });
+                }));
             }
             CapResult::Kernel(self.call(domain, ctx, handle, type_id, op, args, mem))
         }
