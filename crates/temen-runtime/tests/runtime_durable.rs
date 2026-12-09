@@ -291,6 +291,7 @@ block 0 () {
         art.regions.push(RegionSnap {
             id: 7,
             bytes: reg_bytes,
+            sealed_write: false,
         });
         art.pages.retain(|p| !(48..64).contains(&p.page_idx));
         for i in 0..16u64 {

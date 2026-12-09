@@ -137,7 +137,9 @@ pub mod cap_id {
     /// `SharedRegion` — host-backed memory object aliased into the window (§13):
     /// op 0 `map(win_off, region_off, len, prot)`, op 1 `unmap(win_off, len)`, op 2 `len() -> i64`,
     /// op 3 `page_size() -> i64`, op 4 `close() -> 0 | -EBUSY`,
-    /// op 5 `post(off, badge) -> post_handle | -errno` (mints a [`POST`] doorbell).
+    /// op 5 `post(off, badge) -> post_handle | -errno` (mints a [`POST`] doorbell),
+    /// op 6 `readonly() -> ro_region_handle | -errno` (attenuates to read-only, `#3272`),
+    /// op 7 `seal_write() -> 0 | -EACCES | -EBUSY` (`F_SEAL_WRITE` semantics, `#3272`).
     pub const SHARED_REGION: u32 = 4;
     /// `Post` — write-only notification doorbell backed by a `(u64 bits, u32 seq)` slot in a
     /// [`SHARED_REGION`] (`#1936`, split into its own interface in `#3263`):

@@ -141,6 +141,7 @@ block 0 (a0: i64, a1: i64) {
     fiber_art.regions.push(RegionSnap {
         id: 1,
         bytes: vec![0x42; 4096],
+        sealed_write: false,
     });
     fiber_art.pipes.push(PipeSnap {
         id: 1,

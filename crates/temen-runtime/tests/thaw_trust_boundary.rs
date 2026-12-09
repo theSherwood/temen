@@ -340,6 +340,7 @@ fn decoder_rejects_non_canonical_and_unbounded_3145() {
         bad_backed.regions.push(RegionSnap {
             id: 1,
             bytes: vec![1; PAGE],
+            sealed_write: false,
         });
         bad_backed.pages.push(PageSnap {
             page_idx: 0,

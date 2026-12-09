@@ -2104,3 +2104,404 @@ block 0 () {
         },
     );
 }
+
+#[test]
+fn shared_region_readonly_attenuation_and_seal_write() {
+    // #3272:
+    // Part 1: RO attenuation (`op 6`), `-EACCES` on RO map(RW) / post / seal_write, anti-escalation
+    //         on `AddressSpace.protect(RW)`, monotonic RO re-grant to §14 child.
+    // Part 2: `seal_write()` (`op 7`, `F_SEAL_WRITE`) returns `-EBUSY` while RW map or live Post
+    //         exists, succeeds once released, is idempotent, and blocks future RW maps & Posts on
+    //         all handles while allowing RO reads.
+    let child_ro = parse(
+        r#"
+memory 20
+data 32768 "ro"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp = i64.const 32768
+  vl = i64.const 2
+  vro = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  vwin = i64.const 131072
+  vz = i64.const 0
+  v64k = i64.const 65536
+  vrw = i32.const 3
+  vro_prot = i32.const 1
+  ; Child must NOT be able to map an attenuated RO handle as RW (-EACCES = -13).
+  vbad = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro (vwin, vz, v64k, vrw)
+  ; Child CAN map it RO and read the published value (4242).
+  vok = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro (vwin, vz, v64k, vro_prot)
+  vval = i64.load vwin
+  ; Return vval * 100 - vbad + vok (expected: 4242 * 100 - (-13) + 0 = 424213)
+  v100 = i64.const 100
+  vm = i64.mul vval v100
+  vd = i64.sub vm vbad
+  vr = i64.add vd vok
+  return vr
+}
+}
+"#,
+    );
+
+    let parent_main = parse(
+        r#"
+memory 20
+data 32768 "addrspace"
+data 32784 "inst"
+data 32800 "child"
+data 32816 "budget"
+data 32832 "ro"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpa = i64.const 32768
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+  vpi = i64.const 32784
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vpc = i64.const 32800
+  vlc = i64.const 5
+  vch_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpc, vlc)
+  vpb = i64.const 32816
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+
+  v64k = i64.const 65536
+  vz = i64.const 0
+  vwin_rw = i64.const 131072
+  vwin_ro = i64.const 196608
+  vrw = i32.const 3
+  vro_p = i32.const 1
+
+  ; Mint region, map RW at win_rw, write 4242.
+  vreg = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vm1 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (vwin_rw, vz, v64k, vrw)
+  v4242 = i64.const 4242
+  i64.store vwin_rw v4242
+
+  ; Attenuate to RO via op 6 (`readonly`).
+  vro64 = call.cap 4 6 () -> (i64) vreg ()
+  vro = i32.wrap_i64 vro64
+
+  ; RO handle refuses map(RW), post, and seal_write with -EACCES (-13).
+  ve_map_rw = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro (vwin_ro, vz, v64k, vrw)
+  v1 = i64.const 1
+  ve_post = call.cap 4 5 (i64, i64) -> (i64) vro (vz, v1)
+  ve_seal = call.cap 4 7 () -> (i64) vro ()
+
+  ; RO handle maps RO at win_ro; AddressSpace.protect(win_ro, 64k, RW) must refuse with -EACCES (-13).
+  vm_ro = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro (vwin_ro, vz, v64k, vro_p)
+  ve_prot = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vwin_ro, v64k, vrw)
+
+  ; Re-grant attenuated RO handle to a child and join it (must return 424213).
+  vg = i64.const 36000
+  vz32 = i32.const 0
+  vn0 = i32.const 32832
+  vl0 = i32.const 2
+  i32.store vg vn0 offset=0
+  i32.store vg vl0 offset=4
+  i32.store vg vro offset=8
+  i32.store vg vz32 offset=12
+
+  vr = i64.const 36864
+  vm1_32 = i32.const -1
+  vg32 = i32.const 36000
+  vgn1 = i32.const 1
+  i32.store vr vz32 offset=0
+  i32.store vr vm1_32 offset=4
+  i32.store vr vch_mod offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vg32 offset=16
+  i32.store vr vz32 offset=20
+  i32.store vr vgn1 offset=24
+  i32.store vr vz32 offset=28
+  i32.store vr vm1_32 offset=48
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  vjst, vch_ret = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
+
+  ; Part 2: `seal_write()` returns -EBUSY (-16) while win_rw is still mapped RW.
+  vbusy_map = call.cap 4 7 () -> (i64) vreg ()
+  ; Unmap win_rw, mint a live Post at off=64 -> `seal_write()` STILL returns -EBUSY (-16).
+  vu_rw = call.cap 4 1 (i64, i64) -> (i64) vreg (vwin_rw, v64k)
+  v64 = i64.const 64
+  vpost64 = call.cap 4 5 (i64, i64) -> (i64) vreg (v64, v1)
+  vpost = i32.wrap_i64 vpost64
+  vbusy_post = call.cap 4 7 () -> (i64) vreg ()
+  ; Close Post -> now `seal_write()` succeeds (0) even while win_ro is still mapped RO!
+  vcls_p = call.cap 5 1 () -> (i64) vpost ()
+  vseal1 = call.cap 4 7 () -> (i64) vreg ()
+  ; Idempotent second seal_write() returns 0.
+  vseal2 = call.cap 4 7 () -> (i64) vreg ()
+  ; Original RW handle can no longer map RW (-13) or mint Post (-13), but CAN map RO and read 4242.
+  vpost_sealed_map = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (vwin_rw, vz, v64k, vrw)
+  vpost_sealed_p = call.cap 4 5 (i64, i64) -> (i64) vreg (v64, v1)
+  vm_ro2 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (vwin_rw, vz, v64k, vro_p)
+  vread2 = i64.load vwin_rw
+
+  ; Verify all error codes exactly:
+  ; sum of errnos = (-13)*6 + (-16)*2 = -78 - 32 = -110
+  ; ok ops = vm1 + vm_ro + vu_rw + vcls_p + vseal1 + vseal2 + vm_ro2 = 0
+  ; final = vch_ret (424213) + vread2 (4242) + sum_errnos (-110) + ok_ops (0) = 428345
+  vs1 = i64.add ve_map_rw ve_post
+  vs2 = i64.add vs1 ve_seal
+  vs3 = i64.add vs2 ve_prot
+  vs4 = i64.add vs3 vbusy_map
+  vs5 = i64.add vs4 vbusy_post
+  vs6 = i64.add vs5 vpost_sealed_map
+  vs7 = i64.add vs6 vpost_sealed_p
+
+  vo1 = i64.add vm1 vm_ro
+  vo2 = i64.add vo1 vu_rw
+  vo3 = i64.add vo2 vcls_p
+  vo4 = i64.add vo3 vseal1
+  vo5 = i64.add vo4 vseal2
+  vo6 = i64.add vo5 vm_ro2
+
+  vt1 = i64.add vch_ret vread2
+  vt2 = i64.add vt1 vs7
+  vt3 = i64.add vt2 vo6
+  return vt3
+}
+}
+"#,
+    );
+
+    run_all_engines(
+        &parent_main,
+        &[],
+        |mode, is_jit| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(compile_for(&child_ro, is_jit)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![428_345]),
+                "{label}: SharedRegion readonly + seal_write checks failed"
+            );
+        },
+    );
+
+    // Part 3: Writing into a read-only SharedRegion mapping traps `Trap::MemoryFault` on all engines.
+    let write_trap_mod = parse(
+        r#"
+memory 20
+data 32768 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpa = i64.const 32768
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+  v64k = i64.const 65536
+  vz = i64.const 0
+  vwin = i64.const 131072
+  vro_p = i32.const 1
+  vreg = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vro64 = call.cap 4 6 () -> (i64) vreg ()
+  vro = i32.wrap_i64 vro64
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro (vwin, vz, v64k, vro_p)
+  v99 = i64.const 99
+  i64.store vwin v99
+  return vm
+}
+}
+"#,
+    );
+    run_all_engines(
+        &write_trap_mod,
+        &[],
+        |mode, _is_jit| RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "addrspace".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(Trap::MemoryFault),
+                "{label}: store to RO SharedRegion mapping must trap MemoryFault"
+            );
+        },
+    );
+
+    // Part 4: Cross-engine durable freeze/thaw preserves both `sealed_write` and RO handle attenuation.
+    let dur_src = parse(
+        r#"
+memory 20 shadow 49152 65536
+type 0 () -> (i64)
+type 1 interface { checkpoint: 0 }
+import 0 interface "host_snap" 1
+data 32768 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpa = i64.const 32768
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+  v64k = i64.const 65536
+  vz = i64.const 0
+  vwin1 = i64.const 131072
+  vwin2 = i64.const 196608
+  vrw = i32.const 3
+  vro_p = i32.const 1
+
+  ; Region A: write 777, unmap RW, seal_write(), remap RO at win1.
+  vreg_a = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vm_a1 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg_a (vwin1, vz, v64k, vrw)
+  v777 = i64.const 777
+  i64.store vwin1 v777
+  vu_a = call.cap 4 1 (i64, i64) -> (i64) vreg_a (vwin1, v64k)
+  vs_a = call.cap 4 7 () -> (i64) vreg_a ()
+  vm_a_ro = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg_a (vwin1, vz, v64k, vro_p)
+
+  ; Region B: keep unsealed, mint attenuated RO handle `vro_b`.
+  vreg_b = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vro_b64 = call.cap 4 6 () -> (i64) vreg_b ()
+  vro_b = i32.wrap_i64 vro_b64
+
+  ; Freeze here!
+  vchk = call.import 0.checkpoint ()
+
+  ; After thaw:
+  ; 1. Region A is STILL sealed: RW map on `vreg_a` returns -EACCES (-13); RO read at win1 is 777.
+  ve_a = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg_a (vwin2, vz, v64k, vrw)
+  vval_a = i64.load vwin1
+  ; 2. `vro_b` is STILL attenuated RO: RW map returns -EACCES (-13), while `vreg_b` RW map succeeds (0)!
+  ve_b_ro = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro_b (vwin2, vz, v64k, vrw)
+  vok_b_rw = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg_b (vwin2, vz, v64k, vrw)
+
+  ; Expected: 777 - (-13) - (-13) + 0 = 803
+  vt1 = i64.sub vval_a ve_a
+  vt2 = i64.sub vt1 ve_b_ro
+  vt3 = i64.add vt2 vok_b_rw
+  return vt3
+}
+}
+"#,
+    );
+    let dur = transform_module_assume_confined(&dur_src).expect("durable transform");
+    temen_verify::verify_module(&dur).expect("verify durable");
+    let digest = module_digest(&dur);
+    let make_freeze_cfg = |mode: RunMode| {
+        let cap = FreezeOnCallCap::new(true);
+        let cap_ctl = Arc::clone(&cap);
+        let mut router = CapRouter::new();
+        router.route_type(100, cap);
+        RunConfig {
+            mode,
+            caps: Arc::new(router),
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap_ctl.ctl.lock().unwrap() = Some(ctl);
+            })),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "host_snap".into(),
+                    kind: GrantKind::Host {
+                        type_id: 100,
+                        inner_handle: 0,
+                    },
+                },
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        }
+    };
+    let make_thaw_cfg = |mode: RunMode| {
+        let mut router = CapRouter::new();
+        router.route_type(100, FreezeOnCallCap::new(false));
+        RunConfig {
+            mode,
+            caps: Arc::new(router),
+            initial_grants: vec![InitialGrant {
+                name: "host_snap".into(),
+                kind: GrantKind::Host {
+                    type_id: 100,
+                    inner_handle: 0,
+                },
+            }],
+            ..RunConfig::default()
+        }
+    };
+
+    let bc_eng = compile_bytecode(&dur).expect("compile bc");
+    let snap_bc = run(
+        bc_eng.clone(),
+        0,
+        &[],
+        make_freeze_cfg(RunMode::Cooperative),
+    )
+    .snapshot
+    .expect("bc freeze snapshot");
+    let thawed_bc = thaw(
+        bc_eng.clone(),
+        digest,
+        0,
+        &snap_bc,
+        make_thaw_cfg(RunMode::Cooperative),
+    )
+    .expect("thaw bc->bc");
+    assert_eq!(thawed_bc.exit, ContextExit::Returned(vec![803]));
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let clif_eng = compile_cranelift(&dur).expect("compile clif");
+        let thawed_clif = thaw(
+            clif_eng.clone(),
+            digest,
+            0,
+            &snap_bc,
+            make_thaw_cfg(RunMode::Parallel),
+        )
+        .expect("thaw bc->clif");
+        assert_eq!(thawed_clif.exit, ContextExit::Returned(vec![803]));
+
+        let snap_clif = run(clif_eng, 0, &[], make_freeze_cfg(RunMode::Parallel))
+            .snapshot
+            .expect("clif freeze snapshot");
+        let thawed_back = thaw(
+            bc_eng,
+            digest,
+            0,
+            &snap_clif,
+            make_thaw_cfg(RunMode::Cooperative),
+        )
+        .expect("thaw clif->bc");
+        assert_eq!(thawed_back.exit, ContextExit::Returned(vec![803]));
+    }
+}
