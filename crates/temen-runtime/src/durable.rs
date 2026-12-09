@@ -595,7 +595,7 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
         if w.serve.has_notifier() {
             return Err(RuntimeSnapshotError::NonDurable("live svc_notify hook"));
         }
-        let pb = w.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+        let pb = w.powerbox.lock_read();
         for (_, entry) in pb.caps.live() {
             match &entry.kind {
                 CapKind::ModuleLoader => {
@@ -713,7 +713,7 @@ pub(crate) fn capture_domain_artifact(
 
     // Snapshot durable powerbox handles, collecting any live `RuntimeSharedRegion`s & `PipeState`s.
     let handles: Vec<DurableHandleSnap> = {
-        let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+        let pb = world.powerbox.lock_read();
         let mut out = Vec::new();
         for (slot, entry) in pb.caps.live() {
             let handle = pb.caps.handle(slot);
@@ -797,7 +797,7 @@ pub(crate) fn capture_domain_artifact(
 
     let (jit_table_log2, jit_tables) = world
         .jit
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .capture_snapshot();
 

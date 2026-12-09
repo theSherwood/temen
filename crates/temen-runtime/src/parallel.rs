@@ -396,14 +396,14 @@ impl<'a> EmittedCall<'a> {
     pub fn table_gen(&self) -> u32 {
         self.world
             .jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .table_gen
     }
 
     /// Installed §22 unit `(domain_id, unit_id)` at dispatch-table `slot`, if any.
     pub fn slot_unit(&self, slot: u32) -> Option<(u32, u32)> {
-        let jit = self.world.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let jit = self.world.jit.read().unwrap_or_else(|e| e.into_inner());
         let (unit_id, func_idx) = jit.slot_unit(slot)?;
         (func_idx == 0).then_some((self.world.domain.id.0, unit_id))
     }
@@ -415,7 +415,7 @@ impl<'a> EmittedCall<'a> {
         }
         self.world
             .jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .unit_wasm(unit_id)
     }
@@ -425,7 +425,7 @@ impl<'a> EmittedCall<'a> {
         if domain_id != self.world.domain.id.0 {
             return None;
         }
-        let jit = self.world.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let jit = self.world.jit.read().unwrap_or_else(|e| e.into_inner());
         let u = jit.get_unit_by_id(unit_id)?;
         Some((u.entry_params.clone(), u.entry_results.clone()))
     }
@@ -612,7 +612,7 @@ impl ParallelRun {
     pub fn jit_table_log2(&self) -> u8 {
         self.root_world
             .jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .table_log2
     }

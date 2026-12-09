@@ -8,7 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
 use std::sync::atomic::AtomicI64;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
@@ -19,7 +19,7 @@ use crate::mem::BytecodeMem;
 use crate::powerbox::{
     dispatch_cap_call, execute_fork_bytecode, execute_replace_image, execute_spawn_process,
     materialize_grant, CapEntry, CapKind, CoopSpawn, DispatchOutcome, PendingAnimatedCall,
-    PendingLiveCall, Powerbox, Runtime, WaitCheck,
+    PendingLiveCall, Powerbox, Runtime, SlowDispatchOutcome, WaitCheck,
 };
 use crate::{CapHandler, CapResult, Engine, RunConfig, RunMode};
 use temen_bytecode::{
@@ -28,9 +28,9 @@ use temen_bytecode::{
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
     BudgetId, BudgetTree, CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, Domain,
-    DomainControl, FiberResumeClaim, FuelCell, GuestMem, LaneGuard, LifecycleHooks, MemSpaceId,
-    ParkDecision, PollAction, PollFlags, ServeQueue, Step, Trap, TypeId, WaitIndex, WaitKey,
-    WaitSlot, WaitableId, WaiterSpec, WakeReason, YieldReason, ERRNO_EBADF, FIBER_PARKED,
+    DomainControl, EpochLock, FiberResumeClaim, FuelCell, GuestMem, LaneGuard, LifecycleHooks,
+    MemSpaceId, ParkDecision, PollAction, PollFlags, ServeQueue, Step, Trap, TypeId, WaitIndex,
+    WaitKey, WaitSlot, WaitableId, WaiterSpec, WakeReason, YieldReason, ERRNO_EBADF, FIBER_PARKED,
     FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL, WAIT_OK, WAIT_TIMED_OUT,
 };
 
@@ -781,6 +781,9 @@ pub struct DomainWorld {
     pub ctl: DomainControl,
     pub serve: Arc<ServeQueue>,
     pub(crate) image: RwLock<Arc<DomainImage>>,
+    /// Monotonic counter bumped on `replace_image` (`execve`) so `CraneliftBridge` caches its
+    /// `KernelMemory` handle without taking `image.read()` or cloning `Arc` on every `call.cap`.
+    pub(crate) image_epoch: AtomicU64,
     pub(crate) active_entry_func: AtomicU32,
     pub(crate) module_digest: Option<[u8; 32]>,
     /// Staged `(entry_func, entry_args)` set when `execve` commits on `Engine::Cranelift` so
@@ -799,8 +802,8 @@ pub struct DomainWorld {
     pub(crate) caps: Arc<dyn CapHandler>,
     /// Cached result of `caps.handles_external_powerbox()` (immutable per `DomainWorld`).
     pub(crate) has_external_powerbox: bool,
-    pub(crate) powerbox: Mutex<Powerbox>,
-    pub(crate) jit: Mutex<DomainJitState>,
+    pub(crate) powerbox: EpochLock<Powerbox>,
+    pub(crate) jit: RwLock<DomainJitState>,
     /// Lock-free mirror of `jit.bytecode_fn_table.is_some()` so non-JIT/non-PIC bytecode steps
     /// skip locking `self.jit` on every host boundary.
     pub(crate) has_bytecode_fn_table: AtomicBool,
@@ -1188,7 +1191,7 @@ impl DomainWorld {
         )?;
         world.set_durable_run(durable_run);
         if cfg.strict_powerbox {
-            let mut pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pb = world.powerbox.lock_mut();
             pb.active = true;
             pb.strict = true;
         }
@@ -1786,6 +1789,7 @@ impl DomainWorld {
             ctl,
             serve,
             image: RwLock::new(Arc::new(image)),
+            image_epoch: AtomicU64::new(0),
             active_entry_func: AtomicU32::new(0),
             module_digest,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -1797,8 +1801,8 @@ impl DomainWorld {
             mem_space,
             caps,
             has_external_powerbox,
-            powerbox: Mutex::new(powerbox),
-            jit: Mutex::new(jit_state),
+            powerbox: EpochLock::new(powerbox),
+            jit: RwLock::new(jit_state),
             has_bytecode_fn_table: AtomicBool::new(has_bytecode_fn_table),
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
@@ -1900,6 +1904,7 @@ impl DomainWorld {
             ctl,
             serve,
             image: RwLock::new(Arc::new(image)),
+            image_epoch: AtomicU64::new(0),
             active_entry_func: AtomicU32::new(0),
             module_digest: None,
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -1911,8 +1916,8 @@ impl DomainWorld {
             mem_space,
             caps,
             has_external_powerbox,
-            powerbox: Mutex::new(powerbox),
-            jit: Mutex::new(jit_state),
+            powerbox: EpochLock::new(powerbox),
+            jit: RwLock::new(jit_state),
             has_bytecode_fn_table: AtomicBool::new(has_bytecode_fn_table),
             pending_live_calls: Mutex::new(HashMap::new()),
             pending_animated: Mutex::new(HashMap::new()),
@@ -2133,7 +2138,7 @@ impl DomainWorld {
     /// Capture the root domain's §22 guest-JIT unit tables and installed slots for [`RunOutput`].
     pub(crate) fn capture_jit_tables(&self) -> Box<[temen_snapshot::runtime::JitTableSnap]> {
         self.jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .capture_snapshot()
             .1
@@ -2182,7 +2187,7 @@ impl DomainWorld {
             return None;
         }
         self.jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .bytecode_fn_table
             .clone()
@@ -2191,13 +2196,14 @@ impl DomainWorld {
     /// Replace `self.jit` and synchronize the lock-free `has_bytecode_fn_table` mirror.
     pub(crate) fn replace_jit_state(&self, new_jit: DomainJitState) {
         let has_tbl = new_jit.bytecode_fn_table.is_some();
-        *self.jit.lock().unwrap_or_else(|e| e.into_inner()) = new_jit;
+        *self.jit.write().unwrap_or_else(|e| e.into_inner()) = new_jit;
+        let _ = self.powerbox.lock_mut();
         self.has_bytecode_fn_table.store(has_tbl, Ordering::Release);
     }
 
     /// Look up a compiled bytecode §22 unit by `unit_id >= 1`.
     pub(crate) fn bytecode_jit_unit(&self, unit_id: u32) -> Option<Arc<Code>> {
-        let jit = self.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let jit = self.jit.read().unwrap_or_else(|e| e.into_inner());
         jit.get_unit_by_id(unit_id)
             .and_then(|u| u.code.as_bytecode().cloned())
     }
@@ -2206,7 +2212,7 @@ impl DomainWorld {
     /// slot for durable thread freeze/thaw (`#3108`).
     pub(crate) fn jit_unit_func_slot(&self, unit_id: u32, func_idx: u32) -> Option<u32> {
         self.jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .unit_func_slot(unit_id, func_idx)
     }
@@ -2217,7 +2223,7 @@ impl DomainWorld {
     #[inline]
     pub(crate) fn kernel_fn_table(&self) -> Option<Arc<temen_jit::kernel_engine::KernelFnTable>> {
         self.jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .kernel_fn_table
             .clone()
@@ -2229,7 +2235,7 @@ impl DomainWorld {
         &self,
         unit_id: u32,
     ) -> Option<Arc<temen_jit::kernel_engine::CompiledKernelModule>> {
-        let jit = self.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let jit = self.jit.read().unwrap_or_else(|e| e.into_inner());
         jit.get_unit_by_id(unit_id)
             .and_then(|u| u.code.as_cranelift().cloned())
     }
@@ -2242,7 +2248,7 @@ impl DomainWorld {
             .guest_mem_arc()
             .map(|m| m.window_size().trailing_zeros() as u8)
             .or_else(|| eng.memory_size_log2());
-        let mut jit = self.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jit = self.jit.write().unwrap_or_else(|e| e.into_inner());
         // Do not lazily allocate a new dispatch table on an already-running domain:
         // Cranelift entries bind `(fn_table_ptr, fn_table_mask)` in `KernelVmCtx` at startup,
         // so creating a late table would diverge between Bytecode and Cranelift (Invariant 9).
@@ -2341,7 +2347,7 @@ impl DomainWorld {
     pub(crate) fn live_child_domains(&self) -> Vec<Arc<DomainWorld>> {
         let mut out: Vec<Arc<DomainWorld>> = Vec::new();
         {
-            let pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let pb = self.powerbox.lock_read();
             for ch in &pb.owned_children {
                 if !out.iter().any(|e| e.domain.id == ch.domain.id) {
                     out.push(Arc::clone(ch));
@@ -2594,7 +2600,7 @@ impl DomainWorld {
     }
 
     pub(crate) fn capture_powerbox_summary(&self) -> PowerboxSummary {
-        let pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+        let pb = self.powerbox.lock_read();
         let slot_generations = pb.caps.generations();
         let mut live_slots = Vec::new();
         let mut shared_regions = Vec::new();
@@ -2924,7 +2930,7 @@ impl DomainWorld {
                 i64::from(lane_cap_raw)
             };
             let names: Vec<(String, i32)> = {
-                let pb = ch.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+                let pb = ch.powerbox.lock_read();
                 let mut v: Vec<(String, i32)> =
                     pb.names.iter().map(|(k, &h)| (k.clone(), h)).collect();
                 for empty in &pb.empty_grants {
@@ -3267,8 +3273,7 @@ fn apply_thaw_seed(world: &Arc<DomainWorld>, seed: ThawSeed) -> Result<(), Trap>
                         .restore_child_domain(slot, gen, Arc::clone(&child_world), join_waitable);
                     world
                         .powerbox
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_mut()
                         .owned_children
                         .push(Arc::clone(&child_world));
                 } else {
@@ -3727,7 +3732,7 @@ impl DomainWorld {
             self.runtime.jit_wasm_emitter(),
         );
         {
-            let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pb = self.powerbox.lock_mut();
             let owned = std::mem::take(&mut pb.owned_children);
             *pb = new_powerbox;
             pb.owned_children = owned;
@@ -3736,6 +3741,7 @@ impl DomainWorld {
         {
             let mut img = self.image.write().unwrap_or_else(|e| e.into_inner());
             *img = Arc::new(new_image);
+            self.image_epoch.fetch_add(1, Ordering::Release);
         }
         self.active_entry_func.store(entry_func, Ordering::Release);
         if let Some(sh) = new_shadow {
@@ -3962,7 +3968,7 @@ impl DomainWorld {
         match retired {
             Some(ChildSlot::Domain(c)) => {
                 {
-                    let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut pb = self.powerbox.lock_mut();
                     pb.owned_children
                         .retain(|ch| ch.domain.id != c.world.domain.id);
                 }
@@ -4059,7 +4065,7 @@ impl DomainWorld {
             }
         }
         let (mut children, _retired_caps): (Vec<Arc<DomainWorld>>, Vec<CapEntry>) = {
-            let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pb = self.powerbox.lock_mut();
             let owned = std::mem::take(&mut pb.owned_children);
             let retire_slots: Vec<usize> = pb
                 .caps
@@ -4212,6 +4218,30 @@ impl DomainWorld {
             .unwrap_or_else(|| self.caps.still_waiting(key))
     }
 
+    /// Current image replacement epoch (bumped on `replace_image`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    #[inline]
+    pub(crate) fn image_epoch(&self) -> u64 {
+        self.image_epoch.load(Ordering::Acquire)
+    }
+
+    /// Snapshot `(image_epoch, kernel_mem)` atomically under `image.read()` so `CraneliftBridge`
+    /// can resolve `GuestMem` on every `call.cap` without locking `image` or cloning `Arc` (`#2954`).
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    pub(crate) fn kernel_mem_with_epoch(
+        &self,
+    ) -> (u64, Option<Arc<temen_jit::kernel_engine::KernelMemory>>) {
+        let guard = self.image.read().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.image_epoch.load(Ordering::Acquire);
+        (
+            epoch,
+            guard
+                .has_guest_mem()
+                .then(|| guard.kernel_mem.clone())
+                .flatten(),
+        )
+    }
+
     /// Clone an owned `Arc<dyn GuestMem>` handle for the domain's memory (`None` if memoryless).
     pub fn guest_mem_arc(&self) -> Option<Arc<dyn GuestMem>> {
         self.image().guest_mem_arc()
@@ -4318,7 +4348,7 @@ impl DomainWorld {
         };
         if let Some((child_world, exit)) = finished_child {
             {
-                let mut pb = self.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pb = self.powerbox.lock_mut();
                 pb.owned_children
                     .retain(|c| c.domain.id != child_world.domain.id);
             }
@@ -7205,6 +7235,13 @@ fn step_carrier_once(
                         .bytecode_mem
                         .as_ref()
                         .map(|m| m.as_ref() as &dyn GuestMem);
+                    let mut fast_out = [0i64; 8];
+                    let nres_usize = usize::from(nresults);
+                    let out_slice = if nres_usize <= fast_out.len() {
+                        &mut fast_out[..nres_usize]
+                    } else {
+                        &mut []
+                    };
                     match dispatch_cap_call(
                         world,
                         carrier_id,
@@ -7215,77 +7252,93 @@ fn step_carrier_once(
                         op,
                         task.exec.cap_args(nargs),
                         nresults,
+                        out_slice,
                         fuel,
                         &mut task.tls,
                         parallel,
                         mem,
                     ) {
-                        DispatchOutcome::InvokeJitUnit { unit } => {
-                            let args_copy = task.exec.cap_args_copy();
-                            let invoke_args = &args_copy[1..nargs as usize];
-                            if allow_coop_yields {
-                                if let Some(ref wasm) = unit.wasm {
-                                    if invoke_args.len() != unit.entry_params.len()
-                                        || nresults as usize != unit.entry_results.len()
-                                    {
-                                        let exit = ContextExit::Trapped(Trap::CapFault);
-                                        world.ctl.end(exit.clone());
-                                        return CarrierPause::Finished(exit);
-                                    }
-                                    if let Some(mapped) = crate::tierup::tierup_extent(
-                                        img.bytecode_mem.as_deref(),
-                                        task.exec.tierup_page_checked(),
-                                    ) {
-                                        return CarrierPause::JitInvoke {
-                                            unit_id: unit.unit_id,
-                                            wasm: Arc::clone(wasm),
-                                            argv: invoke_args.to_vec().into_boxed_slice(),
-                                            params: unit.entry_params.clone(),
-                                            results: unit.entry_results.clone(),
-                                            mapped,
-                                            memory: img
-                                                .bytecode_mem
-                                                .as_ref()
-                                                .and_then(|m| m.foreign_id()),
-                                        };
+                        DispatchOutcome::Ready => {
+                            let pf = world.domain.poll_flags();
+                            if pf.0 == 0 {
+                                task.exec.deliver_results(&fast_out[..nres_usize]);
+                                continue;
+                            }
+                            CapResult::ReadyInline(fast_out, nresults)
+                        }
+                        DispatchOutcome::Trap(t) => CapResult::Kernel(CapOutcome::Trap(t)),
+                        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                        DispatchOutcome::InvokeJitFast { .. } => {
+                            unreachable!("Engine::Bytecode never caches Cranelift trampolines")
+                        }
+                        DispatchOutcome::Slow(slow) => match *slow {
+                            SlowDispatchOutcome::InvokeJitUnit { unit, .. } => {
+                                let args_copy = task.exec.cap_args_copy();
+                                let invoke_args = &args_copy[1..nargs as usize];
+                                if allow_coop_yields {
+                                    if let Some(ref wasm) = unit.wasm {
+                                        if invoke_args.len() != unit.entry_params.len()
+                                            || nresults as usize != unit.entry_results.len()
+                                        {
+                                            let exit = ContextExit::Trapped(Trap::CapFault);
+                                            world.ctl.end(exit.clone());
+                                            return CarrierPause::Finished(exit);
+                                        }
+                                        if let Some(mapped) = crate::tierup::tierup_extent(
+                                            img.bytecode_mem.as_deref(),
+                                            task.exec.tierup_page_checked(),
+                                        ) {
+                                            return CarrierPause::JitInvoke {
+                                                unit_id: unit.unit_id,
+                                                wasm: Arc::clone(wasm),
+                                                argv: invoke_args.to_vec().into_boxed_slice(),
+                                                params: unit.entry_params.clone(),
+                                                results: unit.entry_results.clone(),
+                                                mapped,
+                                                memory: img
+                                                    .bytecode_mem
+                                                    .as_ref()
+                                                    .and_then(|m| m.foreign_id()),
+                                            };
+                                        }
                                     }
                                 }
+                                let Some(unit_code) = unit.code.as_bytecode().cloned() else {
+                                    let exit = ContextExit::Trapped(Trap::CapFault);
+                                    world.ctl.end(exit.clone());
+                                    return CarrierPause::Finished(exit);
+                                };
+                                if let Err(t) = task.exec.push_invoke_frame(
+                                    unit_code,
+                                    unit.unit_id,
+                                    invoke_args,
+                                    cfg.max_call_depth,
+                                ) {
+                                    let exit = ContextExit::Trapped(t);
+                                    world.ctl.end(exit.clone());
+                                    return CarrierPause::Finished(exit);
+                                }
+                                continue;
                             }
-                            let Some(unit_code) = unit.code.as_bytecode().cloned() else {
-                                let exit = ContextExit::Trapped(Trap::CapFault);
-                                world.ctl.end(exit.clone());
-                                return CarrierPause::Finished(exit);
-                            };
-                            if let Err(t) = task.exec.push_invoke_frame(
-                                unit_code,
-                                unit.unit_id,
-                                invoke_args,
-                                cfg.max_call_depth,
-                            ) {
-                                let exit = ContextExit::Trapped(t);
-                                world.ctl.end(exit.clone());
-                                return CarrierPause::Finished(exit);
-                            }
-                            continue;
-                        }
-                        DispatchOutcome::CloneCaller {
-                            server,
-                            twin_domain,
-                            reply_orig,
-                            reply_twin,
-                        } => {
-                            let reply = crate::powerbox::execute_clone_caller_bytecode(
-                                world,
-                                &task.exec,
-                                task.tls,
+                            SlowDispatchOutcome::CloneCaller {
                                 server,
                                 twin_domain,
                                 reply_orig,
                                 reply_twin,
-                            );
-                            CapResult::Kernel(CapOutcome::Ready(vec![reply]))
-                        }
-                        DispatchOutcome::Result(res) => res,
+                            } => {
+                                let reply = crate::powerbox::execute_clone_caller_bytecode(
+                                    world,
+                                    &task.exec,
+                                    task.tls,
+                                    server,
+                                    twin_domain,
+                                    reply_orig,
+                                    reply_twin,
+                                );
+                                CapResult::Kernel(CapOutcome::Ready(vec![reply]))
+                            }
+                            SlowDispatchOutcome::Result(res) => res,
+                        },
                     }
                 };
                 match cap_res {
@@ -7877,7 +7930,7 @@ fn attach_parallel_tierup(
         if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&tier.config.leaf, &prog) {
             let img = world.image();
             let durable = img.engine.is_durable_instrumented();
-            let pb = world.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let pb = world.powerbox.lock_read();
             let offered = crate::tierup::offer_leaf(
                 leaf_emit,
                 &pb,
@@ -9632,6 +9685,13 @@ pub(crate) fn resume_inline_bytecode(
                     .bytecode_mem
                     .as_ref()
                     .map(|m| m.as_ref() as &dyn GuestMem);
+                let mut fast_out = [0i64; 8];
+                let nres_usize = usize::from(nresults);
+                let out_slice = if nres_usize <= fast_out.len() {
+                    &mut fast_out[..nres_usize]
+                } else {
+                    &mut []
+                };
                 let cap_res = match dispatch_cap_call(
                     target_world,
                     carrier_id,
@@ -9642,40 +9702,53 @@ pub(crate) fn resume_inline_bytecode(
                     op,
                     exec.cap_args(nargs),
                     nresults,
+                    out_slice,
                     fuel,
                     tls,
                     parallel,
                     mem,
                 ) {
-                    DispatchOutcome::InvokeJitUnit { unit } => {
-                        let Some(unit_code) = unit.code.as_bytecode().cloned() else {
-                            return InlineOutcome::Trapped(Trap::CapFault);
-                        };
-                        let args_copy = exec.cap_args_copy();
-                        if let Err(t) = exec.push_invoke_frame(
-                            unit_code,
-                            unit.unit_id,
-                            &args_copy[1..nargs as usize],
-                            cfg.max_call_depth,
-                        ) {
-                            return InlineOutcome::Trapped(t);
-                        }
+                    DispatchOutcome::Ready => {
+                        target_world.maybe_activate_pending_freeze();
+                        exec.deliver_results(&fast_out[..nres_usize]);
                         continue;
                     }
-                    DispatchOutcome::CloneCaller {
-                        server,
-                        twin_domain,
-                        reply_orig,
-                        ..
-                    } => {
-                        if let Some(srv) = target_world.runtime.world_of(server) {
-                            srv.abandon_serve_twin(twin_domain.0 as i32);
-                        }
-                        CapResult::Kernel(CapOutcome::Ready(vec![
-                            reply_orig.unwrap_or(temen_ir::errno::EAGAIN)
-                        ]))
+                    DispatchOutcome::Trap(t) => return InlineOutcome::Trapped(t),
+                    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+                    DispatchOutcome::InvokeJitFast { .. } => {
+                        unreachable!("Engine::Bytecode never caches Cranelift trampolines")
                     }
-                    DispatchOutcome::Result(res) => res,
+                    DispatchOutcome::Slow(slow) => match *slow {
+                        SlowDispatchOutcome::InvokeJitUnit { unit, .. } => {
+                            let Some(unit_code) = unit.code.as_bytecode().cloned() else {
+                                return InlineOutcome::Trapped(Trap::CapFault);
+                            };
+                            let args_copy = exec.cap_args_copy();
+                            if let Err(t) = exec.push_invoke_frame(
+                                unit_code,
+                                unit.unit_id,
+                                &args_copy[1..nargs as usize],
+                                cfg.max_call_depth,
+                            ) {
+                                return InlineOutcome::Trapped(t);
+                            }
+                            continue;
+                        }
+                        SlowDispatchOutcome::CloneCaller {
+                            server,
+                            twin_domain,
+                            reply_orig,
+                            ..
+                        } => {
+                            if let Some(srv) = target_world.runtime.world_of(server) {
+                                srv.abandon_serve_twin(twin_domain.0 as i32);
+                            }
+                            CapResult::Kernel(CapOutcome::Ready(vec![
+                                reply_orig.unwrap_or(temen_ir::errno::EAGAIN)
+                            ]))
+                        }
+                        SlowDispatchOutcome::Result(res) => res,
+                    },
                 };
                 match cap_res {
                     CapResult::ReadyInline(vals, len) => {
@@ -11823,7 +11896,7 @@ impl DomainSession {
     pub fn jit_code_bytes(&self) -> usize {
         self.world
             .jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .live_code_bytes()
     }
@@ -11835,11 +11908,7 @@ impl DomainSession {
         let mut live_handles: std::collections::BTreeSet<(usize, u32)> =
             std::collections::BTreeSet::new();
         {
-            let pb = self
-                .world
-                .powerbox
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let pb = self.world.powerbox.lock_read();
             for (_slot, entry) in pb.caps.live() {
                 if let CapKind::Code(crate::powerbox::CodeCap::JitUnit {
                     table_idx,
@@ -11850,11 +11919,16 @@ impl DomainSession {
                 }
             }
         }
-        self.world
+        let reclaimed = self
+            .world
             .jit
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
-            .compact(&live_handles)
+            .compact(&live_handles);
+        if reclaimed > 0 {
+            let _ = self.world.powerbox.lock_mut();
+        }
+        reclaimed
     }
 
     /// Re-arm this session's root fuel ceiling for a fresh quiescent prompt activation (`#2113`),
@@ -12242,11 +12316,7 @@ impl CoopPump {
         if let (Some(ref leaf_emit), Some((mod_id, digest, ref m))) = (&self.tierup.leaf, &prog) {
             let img = entry.world.image();
             let durable = img.engine.is_durable_instrumented();
-            let pb = entry
-                .world
-                .powerbox
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let pb = entry.world.powerbox.lock_read();
             let offered = crate::tierup::offer_leaf(
                 leaf_emit,
                 &pb,
@@ -12461,7 +12531,7 @@ impl CoopPump {
     pub fn jit_table_log2(&self) -> u8 {
         self.active_world()
             .jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .table_log2
     }
@@ -12471,7 +12541,7 @@ impl CoopPump {
     pub fn table_gen(&self) -> u32 {
         self.active_world()
             .jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .table_gen
     }
@@ -12480,7 +12550,7 @@ impl CoopPump {
     /// function, or a non-entry `ref.func` slot).
     pub fn slot_unit(&self, slot: u32) -> Option<(u32, u32)> {
         let w = self.active_world();
-        let jit = w.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let jit = w.jit.read().unwrap_or_else(|e| e.into_inner());
         let (unit_id, func_idx) = jit.slot_unit(slot)?;
         (func_idx == 0).then_some((w.domain.id.0, unit_id))
     }
@@ -12489,7 +12559,7 @@ impl CoopPump {
     pub fn jit_unit_wasm(&self, unit_id: u32) -> Option<Arc<[u8]>> {
         self.active_world()
             .jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .unit_wasm(unit_id)
     }
@@ -12498,7 +12568,7 @@ impl CoopPump {
     pub fn jit_code_wasm(&self, code_handle: i32) -> Option<Arc<[u8]>> {
         let w = self.active_world();
         let (table_idx, unit_idx) = {
-            let pb = w.powerbox.lock().unwrap_or_else(|e| e.into_inner());
+            let pb = w.powerbox.lock_read();
             let slot = match pb.caps.name(code_handle) {
                 temen_ir::handles::Named::Live(slot) => slot,
                 _ => return None,
@@ -12511,7 +12581,7 @@ impl CoopPump {
                 _ => return None,
             }
         };
-        let jit = w.jit.lock().unwrap_or_else(|e| e.into_inner());
+        let jit = w.jit.read().unwrap_or_else(|e| e.into_inner());
         jit.tables
             .get(table_idx as usize)
             .and_then(|t| t.units.get(unit_idx as usize))
@@ -12524,7 +12594,7 @@ impl CoopPump {
         let jit = self
             .active_world()
             .jit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner());
         let u = jit.get_unit_by_id(unit_id)?;
         Some((u.entry_params.clone(), u.entry_results.clone()))
@@ -13465,8 +13535,7 @@ mod tests {
             } else {
                 parent
                     .powerbox
-                    .lock()
-                    .unwrap()
+                    .lock_mut()
                     .owned_children
                     .push(Arc::clone(&child));
             }

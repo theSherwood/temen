@@ -575,7 +575,7 @@ impl CapHandler for PosixCapHandler {
                                 interruptible: true,
                             })
                         }
-                        Ok(val) => CapResult::Kernel(CapOutcome::Ready(vec![val])),
+                        Ok(val) => CapResult::ready1(val),
                         Err(t) => CapResult::Kernel(CapOutcome::Trap(t)),
                     }
                 }
@@ -587,13 +587,13 @@ impl CapHandler for PosixCapHandler {
                             handle,
                             result: val,
                         },
-                        None => CapResult::Kernel(CapOutcome::Ready(vec![val])),
+                        None => CapResult::ready1(val),
                     }
                 }
                 _ => {
                     st.p.rt_term_read_authorized = false;
                     match st.dispatch_common(op, args, mem_dyn) {
-                        Ok(v) => CapResult::Kernel(CapOutcome::Ready(vec![v])),
+                        Ok(v) => CapResult::ready1(v),
                         Err(t) => CapResult::Kernel(CapOutcome::Trap(t)),
                     }
                 }
