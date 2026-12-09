@@ -48,11 +48,36 @@ impl Default for StepConfig {
 }
 
 /// One page of a domain's linear memory window aliased to a §13 `SharedRegion`.
-#[derive(Clone)]
 pub struct BackedPage {
     pub backing: Arc<dyn SharedBacking>,
     pub region_off: u64,
+    /// Current effective writability (may be downgraded to `false` by `protect(RO)`).
     pub writable: bool,
+    /// Maximum writability established at `map_region` time; `protect(RW)` cannot exceed this,
+    /// and while `true` this page holds one active write-mapping lease on `backing` (`#3272`).
+    pub max_writable: bool,
+}
+
+impl Clone for BackedPage {
+    fn clone(&self) -> Self {
+        if self.max_writable {
+            self.backing.retain_write_mapping_pages_unchecked(1);
+        }
+        BackedPage {
+            backing: Arc::clone(&self.backing),
+            region_off: self.region_off,
+            writable: self.writable,
+            max_writable: self.max_writable,
+        }
+    }
+}
+
+impl Drop for BackedPage {
+    fn drop(&mut self) {
+        if self.max_writable {
+            self.backing.release_write_mapping_pages(1);
+        }
+    }
 }
 
 /// Borrowed view of a domain's linear memory window for one VM step.

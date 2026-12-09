@@ -257,6 +257,26 @@ impl RuntimeJitUnit {
             .first()
             .map(|f| f.results.clone().into_boxed_slice())
             .unwrap_or_default();
+        Self::new_pic_from_sig(
+            unit_id,
+            ref_slots,
+            entry_params,
+            entry_results,
+            code,
+            pic_bind,
+        )
+    }
+
+    /// Construct a Stage 4 PIC [`RuntimeJitUnit`] directly from pre-scanned entry signature types
+    /// (`#3273` — linking an already-compiled `CompiledLibrary` handle with zero IR decode).
+    pub fn new_pic_from_sig(
+        unit_id: u32,
+        ref_slots: Option<Vec<u32>>,
+        entry_params: Box<[temen_ir::ValType]>,
+        entry_results: Box<[temen_ir::ValType]>,
+        code: CompiledJitCode,
+        pic_bind: DynamicPicBind,
+    ) -> Self {
         Self {
             unit_id,
             unit_ir: Vec::new(),
@@ -917,14 +937,6 @@ pub(crate) enum PicCompileAttempt {
     Fallback,
 }
 
-fn unit_uses_data_self(funcs: &[Func]) -> bool {
-    funcs.iter().any(|f| {
-        f.blocks
-            .iter()
-            .any(|b| b.insts.iter().any(|i| matches!(i, Inst::DataSelf { .. })))
-    })
-}
-
 fn unit_uses_tls_self(funcs: &[Func]) -> bool {
     funcs.iter().any(|f| {
         f.blocks.iter().any(|b| {
@@ -935,60 +947,76 @@ fn unit_uses_tls_self(funcs: &[Func]) -> bool {
     })
 }
 
-/// Attempt to satisfy guest `Jit.compile_linked` (`dlopen`) through Stage 4's compile-once PIC
-/// [`CodeCache`] (`#3192`), sharing validated compiled machine code / bytecode across domains (and
-/// across multiple instances at different `dbase`s within the same domain) with zero recompilation.
+/// Link an already-compiled Stage 4 PIC [`CompiledLibrary`] into `jit_lock`'s `table_idx` with a
+/// fresh per-domain GOT and own-data relocation (`#3273`), performing **zero** IR parsing,
+/// verification, or code compilation.
+///
+/// Used both by `Jit.link_library` / direct `CompiledLibrary` invocation and by
+/// [`try_compile_linked_pic`] (Invariant 15: one dynamic PIC binding path).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_compile_linked_pic(
+pub(crate) fn link_compiled_library_into_jit(
     jit_lock: &std::sync::Mutex<DomainJitState>,
     table_idx: usize,
     engine: &Engine,
-    code_cache: &CodeCache,
     mem_arc: Option<&dyn GuestMem>,
-    ir: &[u8],
-    sym: &[u8],
+    compiled_lib: &CompiledLibrary,
+    table: &temen_ir::SymbolTable,
+    raw_ir: Vec<u8>,
+    symtab: Vec<u8>,
     mem_log2: Option<u8>,
     hosts_threads: bool,
 ) -> Result<PicCompileAttempt, i64> {
-    if temen_encode::wire::sniff_kind(ir) != Some(temen_encode::wire::KIND_OBJECT) {
-        return Ok(PicCompileAttempt::Fallback);
-    }
-    let Some(table) = temen_encode::decode_symbol_table(sym) else {
-        return Err(errno::EINVAL);
+    // Engine kind must match the running domain (no silent cross-engine execution).
+    let engine_matches = match engine {
+        Engine::Bytecode(_) => compiled_lib.is_bytecode(),
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        Engine::Cranelift(_) => compiled_lib.is_cranelift(),
     };
-    let Ok(m) = temen_encode::decode_unit(ir) else {
-        return Err(errno::EINVAL);
-    };
-    if m.funcs.is_empty() || m.memory.map(|mc| mc.size_log2) > mem_log2 {
+    if !engine_matches {
         return Err(errno::EINVAL);
     }
-    if !hosts_threads && unit_uses_threads(&m.funcs) {
+
+    let Some(view) = compiled_lib.pic_view() else {
+        return Err(errno::EINVAL);
+    };
+    let n_funcs = compiled_lib.func_count();
+    if n_funcs == 0 || view.memory_size_log2 > mem_log2 {
+        return Err(errno::EINVAL);
+    }
+    let flags = view.unit_flags;
+    let uses_threads = (flags & temen_ir::pic_flag::USES_THREADS) != 0;
+    let uses_ref_func = (flags & temen_ir::pic_flag::USES_REF_FUNC) != 0;
+    let uses_data_self = (flags & temen_ir::pic_flag::USES_DATA_SELF) != 0;
+    let uses_tls_self = (flags & temen_ir::pic_flag::USES_TLS_SELF) != 0;
+
+    if !hosts_threads && uses_threads {
         return Err(errno::EINVAL);
     }
     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-    if matches!(engine, Engine::Cranelift(_))
-        && unit_uses_setjmp(&m.funcs)
-        && (unit_uses_fibers(&m.funcs) || unit_uses_threads(&m.funcs))
     {
-        return Err(errno::EINVAL);
+        let uses_fibers = (flags & temen_ir::pic_flag::USES_FIBERS) != 0;
+        let uses_setjmp = (flags & temen_ir::pic_flag::USES_SETJMP) != 0;
+        if matches!(engine, Engine::Cranelift(_)) && uses_setjmp && (uses_fibers || uses_threads) {
+            return Err(errno::EINVAL);
+        }
     }
-    if !m.tls.is_empty() || !m.data_funcrefs.is_empty() || unit_uses_tls_self(&m.funcs) {
-        return Ok(PicCompileAttempt::Fallback);
-    }
-    let layout = PicLayout::from_module(&m);
-    if layout.uses_data_top || layout.data_syms.iter().any(|(_, tls)| *tls) {
+    let layout = view.layout;
+    if !view.raw_tls.is_empty()
+        || !view.data_funcrefs.is_empty()
+        || uses_tls_self
+        || layout.uses_data_top
+        || layout.data_syms.iter().any(|(_, tls)| *tls)
+    {
         return Ok(PicCompileAttempt::Fallback);
     }
 
-    // Check every declared import: must be `ImportShape::Func` bound to `Resolved::Slot(slot)`.
-    // Missing imports fail closed immediately (`-EINVAL`); `Resolved::Cap`, `Resolved::Func`,
-    // `Iface`, or `Rebindable` fall back seamlessly.
-    let mut import_slots: Vec<(u32, TypeId)> = Vec::with_capacity(m.imports.len());
-    for imp in &m.imports {
+    // Resolve declared imports (`ImportShape::Func` -> `Resolved::Slot`).
+    let mut import_slots: Vec<(u32, TypeId)> = Vec::with_capacity(view.imports.len());
+    for imp in view.imports {
         let ImportShape::Func(ty_idx) = imp.shape else {
             return Ok(PicCompileAttempt::Fallback);
         };
-        let Some(TypeEntry::Func(ft)) = m.types.get(ty_idx as usize) else {
+        let Some(TypeEntry::Func(ft)) = view.types.get(ty_idx as usize) else {
             return Err(errno::EINVAL);
         };
         let Some(resolved) = table.funcs.get(&imp.name) else {
@@ -1011,13 +1039,14 @@ pub(crate) fn try_compile_linked_pic(
     }
 
     // Validate own-data placement and `data.sym` addresses.
-    let span = temen_ir::unit_data_span(&m);
+    let span = view.data_span;
     let own_data = span > 0
-        || !m.data_exports.is_empty()
-        || m.data_ptrs
+        || !view.data_exports.is_empty()
+        || view
+            .data_ptrs
             .iter()
             .any(|p| matches!(p.target, DataPtrTarget::SelfOff(_)))
-        || unit_uses_data_self(&m.funcs);
+        || uses_data_self;
     let dbase = match table.place {
         Some(base) => base,
         None if !own_data => 0,
@@ -1034,66 +1063,38 @@ pub(crate) fn try_compile_linked_pic(
         data_sym_addrs.push(addr);
     }
 
-    // Verify under the domain JIT lock that every imported slot is permanently immutable (`< n_own`)
-    // with matching canonical `TypeId`. Mutable/late-filled/mismatched slots fall back seamlessly
-    // to `validate_and_link_unit` so `dynlink_cap.rs` late-fill semantics are 100% preserved.
     let mut call_sym_slots: Vec<u32> = Vec::with_capacity(layout.call_syms.len());
     let mut bc_call_syms: Vec<BytecodeGotCall> = Vec::with_capacity(layout.call_syms.len());
-    {
-        let mut jit = jit_lock.lock().unwrap_or_else(|e| e.into_inner());
-        jit.ensure_fn_table(engine);
-        for &(slot, expected_tid) in &import_slots {
-            if jit.immutable_slot_type_id(slot) != Some(expected_tid) {
-                return Ok(PicCompileAttempt::Fallback);
-            }
-        }
-        for &imp_idx in &layout.call_syms {
-            let Some(&(slot, _)) = import_slots.get(imp_idx as usize) else {
-                return Err(errno::EINVAL);
-            };
-            call_sym_slots.push(slot);
-            if matches!(engine, Engine::Bytecode(_)) {
-                let Some((target_uid, target_fidx)) = jit.resolve_bytecode_slot(slot) else {
-                    return Ok(PicCompileAttempt::Fallback);
-                };
-                bc_call_syms.push(BytecodeGotCall::LibFunc {
-                    lib_idx: target_uid,
-                    func_idx: target_fidx,
-                });
-            }
-        }
-    }
-
-    // Compile once (or hit shared `CodeCache`) OUTSIDE the domain JIT lock!
-    let link_unit = LinkUnit {
-        exports: m.exports.iter().map(|e| (e.name.clone(), e.func)).collect(),
-        data_exports: m.data_exports.clone(),
-        module: m,
-    };
-    let compiled_lib = match engine {
-        Engine::Bytecode(_) => code_cache
-            .get_or_compile_library_bytecode(&link_unit)
-            .map_err(|_| errno::EINVAL)?,
-        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        Engine::Cranelift(_) => code_cache
-            .get_or_compile_library_cranelift(&link_unit)
-            .map_err(|_| errno::EINVAL)?,
-    };
-    let code = match compiled_lib {
-        CompiledLibrary::Bytecode(c) => CompiledJitCode::Bytecode(c),
-        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-        CompiledLibrary::Cranelift(c) => CompiledJitCode::Cranelift(c),
-    };
-
-    let m = &link_unit.module;
-    let needs_ref_slots = unit_uses_ref_func(&m.funcs) || !m.data_funcref_slots.is_empty();
+    let needs_ref_slots = uses_ref_func || !view.data_funcref_slots.is_empty();
 
     let mut jit = jit_lock.lock().unwrap_or_else(|e| e.into_inner());
     if jit.tables.get(table_idx).is_none_or(|t| t.units_left == 0) {
         return Err(errno::ENOMEM);
     }
+    jit.ensure_fn_table(engine);
+    for &(slot, expected_tid) in &import_slots {
+        if jit.immutable_slot_type_id(slot) != Some(expected_tid) {
+            return Ok(PicCompileAttempt::Fallback);
+        }
+    }
+    for &imp_idx in &layout.call_syms {
+        let Some(&(slot, _)) = import_slots.get(imp_idx as usize) else {
+            return Err(errno::EINVAL);
+        };
+        call_sym_slots.push(slot);
+        if matches!(engine, Engine::Bytecode(_)) {
+            let Some((target_uid, target_fidx)) = jit.resolve_bytecode_slot(slot) else {
+                return Ok(PicCompileAttempt::Fallback);
+            };
+            bc_call_syms.push(BytecodeGotCall::LibFunc {
+                lib_idx: target_uid,
+                func_idx: target_fidx,
+            });
+        }
+    }
+
     let ref_slots = if needs_ref_slots {
-        let Some(slots) = jit.reserve_contiguous_ref_slots(m.funcs.len()) else {
+        let Some(slots) = jit.reserve_contiguous_ref_slots(n_funcs) else {
             return Ok(PicCompileAttempt::Fallback);
         };
         Some(slots)
@@ -1109,11 +1110,11 @@ pub(crate) fn try_compile_linked_pic(
         let empty_tls = BTreeMap::new();
         let empty_funcs = BTreeMap::new();
         let relocated = match temen_ir::relocate_pic_data(
-            &m.data,
+            view.raw_data,
             &[],
-            &m.data_ptrs,
+            view.data_ptrs,
             &[],
-            &m.data_funcref_slots,
+            view.data_funcref_slots,
             dbase,
             ref_func_base,
             &table.data,
@@ -1167,22 +1168,150 @@ pub(crate) fn try_compile_linked_pic(
         import_slots: Box::new([]),
     });
 
+    let code = match compiled_lib {
+        CompiledLibrary::Bytecode(c) => CompiledJitCode::Bytecode(Arc::clone(c)),
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        CompiledLibrary::Cranelift(c) => CompiledJitCode::Cranelift(Arc::clone(c)),
+    };
+
     let pic_bind = DynamicPicBind {
         bytecode_got,
         cranelift_got_words: got_words,
         call_sym_slots,
-        raw_ir: ir.to_vec(),
-        symtab: sym.to_vec(),
+        raw_ir,
+        symtab,
         mem_log2,
     };
 
     let unit_id = jit.next_unit_id();
     jit.tables[table_idx].units_left -= 1;
-    let unit = Arc::new(RuntimeJitUnit::new_pic(
-        unit_id, ref_slots, m, code, pic_bind,
+    let unit = Arc::new(RuntimeJitUnit::new_pic_from_sig(
+        unit_id,
+        ref_slots,
+        view.entry_params.to_vec().into_boxed_slice(),
+        view.entry_results.to_vec().into_boxed_slice(),
+        code,
+        pic_bind,
     ));
     let unit_idx = jit.commit_unit(table_idx, unit);
     Ok(PicCompileAttempt::Compiled(unit_idx))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_compile_linked_pic(
+    jit_lock: &std::sync::Mutex<DomainJitState>,
+    table_idx: usize,
+    engine: &Engine,
+    code_cache: &CodeCache,
+    mem_arc: Option<&dyn GuestMem>,
+    ir: &[u8],
+    sym: &[u8],
+    mem_log2: Option<u8>,
+    hosts_threads: bool,
+) -> Result<PicCompileAttempt, i64> {
+    if temen_encode::wire::sniff_kind(ir) != Some(temen_encode::wire::KIND_OBJECT) {
+        return Ok(PicCompileAttempt::Fallback);
+    }
+    let Some(table) = temen_encode::decode_symbol_table(sym) else {
+        return Err(errno::EINVAL);
+    };
+    let Ok(m) = temen_encode::decode_unit(ir) else {
+        return Err(errno::EINVAL);
+    };
+    if m.funcs.is_empty() || m.memory.map(|mc| mc.size_log2) > mem_log2 {
+        return Err(errno::EINVAL);
+    }
+    if !hosts_threads && unit_uses_threads(&m.funcs) {
+        return Err(errno::EINVAL);
+    }
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    if matches!(engine, Engine::Cranelift(_))
+        && unit_uses_setjmp(&m.funcs)
+        && (unit_uses_fibers(&m.funcs) || unit_uses_threads(&m.funcs))
+    {
+        return Err(errno::EINVAL);
+    }
+    if !m.tls.is_empty() || !m.data_funcrefs.is_empty() || unit_uses_tls_self(&m.funcs) {
+        return Ok(PicCompileAttempt::Fallback);
+    }
+    let layout = PicLayout::from_module(&m);
+    if layout.uses_data_top || layout.data_syms.iter().any(|(_, tls)| *tls) {
+        return Ok(PicCompileAttempt::Fallback);
+    }
+
+    // Pre-check that every import and `ref.sym` binds to an immutable `Resolved::Slot` before
+    // compiling a PIC library into `CodeCache` (avoids wasted compiles when falling back).
+    let mut import_slots: Vec<(u32, TypeId)> = Vec::with_capacity(m.imports.len());
+    for imp in &m.imports {
+        let ImportShape::Func(ty_idx) = imp.shape else {
+            return Ok(PicCompileAttempt::Fallback);
+        };
+        let Some(TypeEntry::Func(ft)) = m.types.get(ty_idx as usize) else {
+            return Err(errno::EINVAL);
+        };
+        let Some(resolved) = table.funcs.get(&imp.name) else {
+            return Err(errno::EINVAL);
+        };
+        let Resolved::Slot(slot) = *resolved else {
+            return Ok(PicCompileAttempt::Fallback);
+        };
+        import_slots.push((slot, TypeId::of_func_type(ft)));
+    }
+    for name in &layout.ref_syms {
+        match table.funcs.get(name) {
+            Some(Resolved::Slot(_)) => {}
+            Some(_) => return Ok(PicCompileAttempt::Fallback),
+            None => return Err(errno::EINVAL),
+        }
+    }
+    {
+        let mut jit = jit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        jit.ensure_fn_table(engine);
+        for &(slot, expected_tid) in &import_slots {
+            if jit.immutable_slot_type_id(slot) != Some(expected_tid) {
+                return Ok(PicCompileAttempt::Fallback);
+            }
+        }
+        if matches!(engine, Engine::Bytecode(_)) {
+            for &imp_idx in &layout.call_syms {
+                let Some(&(slot, _)) = import_slots.get(imp_idx as usize) else {
+                    return Err(errno::EINVAL);
+                };
+                if jit.resolve_bytecode_slot(slot).is_none() {
+                    return Ok(PicCompileAttempt::Fallback);
+                }
+            }
+        }
+    }
+
+    // Compile once (or hit shared `CodeCache`) OUTSIDE the domain JIT lock!
+    let link_unit = LinkUnit {
+        exports: m.exports.iter().map(|e| (e.name.clone(), e.func)).collect(),
+        data_exports: m.data_exports.clone(),
+        module: m,
+    };
+    let compiled_lib = match engine {
+        Engine::Bytecode(_) => code_cache
+            .get_or_compile_library_bytecode(&link_unit)
+            .map_err(|_| errno::EINVAL)?,
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        Engine::Cranelift(_) => code_cache
+            .get_or_compile_library_cranelift(&link_unit)
+            .map_err(|_| errno::EINVAL)?,
+    };
+
+    link_compiled_library_into_jit(
+        jit_lock,
+        table_idx,
+        engine,
+        mem_arc,
+        &compiled_lib,
+        &table,
+        ir.to_vec(),
+        sym.to_vec(),
+        mem_log2,
+        hosts_threads,
+    )
 }
 
 /// Whether any function in a §22 unit takes a function address via `Inst::RefFunc` or spawns

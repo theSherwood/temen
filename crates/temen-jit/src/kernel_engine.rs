@@ -958,6 +958,15 @@ struct KernelBackedPage {
     backing: Arc<dyn SharedBacking>,
     region_off: u64,
     writable: bool,
+    max_writable: bool,
+}
+
+impl Drop for KernelBackedPage {
+    fn drop(&mut self) {
+        if self.max_writable {
+            self.backing.release_write_mapping_pages(1);
+        }
+    }
 }
 
 struct KernelMemState {
@@ -1502,6 +1511,19 @@ impl GuestMem for KernelMemory {
         if end > mapped {
             return Err(Trap::MemoryFault);
         }
+        let first = (offset / page) as usize;
+        let last = (end / page) as usize;
+        if prot == PageProt::Rw {
+            for pg in first..last {
+                if st
+                    .backed
+                    .get(&(pg as u64))
+                    .is_some_and(|bp| !bp.max_writable)
+                {
+                    return Err(Trap::MemoryFault);
+                }
+            }
+        }
         let hw = match prot {
             PageProt::None => Prot::None,
             PageProt::Ro => Prot::Ro,
@@ -1514,8 +1536,6 @@ impl GuestMem for KernelMemory {
         } else if !self.window.protect(offset, len, hw) {
             return Err(Trap::MemoryFault);
         }
-        let first = (offset / page) as usize;
-        let last = (end / page) as usize;
         for pg in first..last {
             if let Some(p) = st.prots.get_mut(pg) {
                 *p = prot;
@@ -1739,6 +1759,13 @@ impl GuestMem for KernelMemory {
             st.shadow,
         )?;
         let span_len = (last - first + 1) * page;
+        if prot == PageProt::Rw {
+            for pg in first..=last {
+                if st.backed.get(&pg).is_some_and(|bp| !bp.max_writable) {
+                    return Err(errno::EACCES);
+                }
+            }
+        }
         if prot == PageProt::None {
             let cur_mapped = self.mapped();
             for pg in first..=last {
@@ -1826,15 +1853,24 @@ impl GuestMem for KernelMemory {
             Some(end) if end <= backing.len() => {}
             _ => return Err(errno::EINVAL),
         }
-        let span_len = (last - first + 1) * page;
-        self.window.map_shared(
+        let npages = last - first + 1;
+        let span_len = npages * page;
+        if writable {
+            backing.retain_write_mapping_pages(npages)?;
+        }
+        if let Err(e) = self.window.map_shared(
             win_off,
             span_len,
             region_off,
             writable,
             backing.os_fd(),
             backing.os_section(),
-        )?;
+        ) {
+            if writable {
+                backing.release_write_mapping_pages(npages);
+            }
+            return Err(e);
+        }
         let target_pages = (rounded_end / page) as usize;
         if target_pages > st.prots.len() {
             st.prots.resize(target_pages, PageProt::None);
@@ -1848,6 +1884,7 @@ impl GuestMem for KernelMemory {
                     backing: Arc::clone(&backing),
                     region_off: region_off + rel,
                     writable,
+                    max_writable: writable,
                 },
             );
             st.prots[pg as usize] = prot;
@@ -1994,6 +2031,12 @@ pub struct KernelPicMeta {
     pub data_span: u64,
     /// Byte span of `raw_tls` (`temen_ir::tls_span`).
     pub tls_span: u64,
+    /// Entry function (`funcs[0]`) parameter types for `Jit.invoke` validation.
+    pub entry_params: Box<[temen_ir::ValType]>,
+    /// Entry function (`funcs[0]`) result types for `Jit.invoke` validation.
+    pub entry_results: Box<[temen_ir::ValType]>,
+    /// Pre-scanned [`temen_ir::pic_flag`] summary bits (`#3273`).
+    pub unit_flags: u8,
 }
 
 // SAFETY: `call_sym_cap_thunks` point into immutable finalized JIT memory owned by the enclosing
@@ -5028,6 +5071,17 @@ fn compile_kernel_unit_inner(
             data_funcref_slots: m.data_funcref_slots.clone(),
             data_span: temen_ir::unit_data_span(m),
             tls_span: temen_ir::tls_span(m),
+            entry_params: m
+                .funcs
+                .first()
+                .map(|f| f.params.clone().into_boxed_slice())
+                .unwrap_or_default(),
+            entry_results: m
+                .funcs
+                .first()
+                .map(|f| f.results.clone().into_boxed_slice())
+                .unwrap_or_default(),
+            unit_flags: temen_ir::pic_unit_flags(m),
         })),
         _ => None,
     };

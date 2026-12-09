@@ -821,6 +821,17 @@ impl GuestMem for BytecodeMem {
         }
         let first = (offset / page) as usize;
         let last = (end / page) as usize;
+        if prot == PageProt::Rw {
+            for pg in first..last {
+                if st
+                    .backed
+                    .get(&(pg as u64))
+                    .is_some_and(|bp| !bp.max_writable)
+                {
+                    return Err(Trap::MemoryFault);
+                }
+            }
+        }
         for pg in first..last {
             if let Some(slot) = st.prots.get_mut(pg) {
                 *slot = prot;
@@ -1034,6 +1045,13 @@ impl GuestMem for BytecodeMem {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let (first, last, rounded_end) =
             validate_page_range(offset, len, self.reserved, self.null_guard, page, st.shadow)?;
+        if prot == PageProt::Rw {
+            for pg in first..=last {
+                if st.backed.get(&pg).is_some_and(|bp| !bp.max_writable) {
+                    return Err(errno::EACCES);
+                }
+            }
+        }
         if prot != PageProt::None {
             if self.region.can_grow()
                 && rounded_end > self.region.len()
@@ -1108,6 +1126,10 @@ impl GuestMem for BytecodeMem {
             Some(end) if end <= backing.len() => {}
             _ => return Err(errno::EINVAL),
         }
+        let npages = last - first + 1;
+        if writable {
+            backing.retain_write_mapping_pages(npages)?;
+        }
         let target_pages = (rounded_end / page) as usize;
         if target_pages > st.prots.len() {
             st.prots.resize(target_pages, PageProt::None);
@@ -1128,6 +1150,7 @@ impl GuestMem for BytecodeMem {
                     backing: Arc::clone(&backing),
                     region_off: region_off + rel,
                     writable,
+                    max_writable: writable,
                 },
             );
             st.prots[pg as usize] = prot;

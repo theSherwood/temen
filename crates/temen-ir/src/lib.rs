@@ -105,6 +105,9 @@ pub mod self_op {
     pub const EXEC_MODULE: u32 = 13;
     pub const PIPE: u32 = 14;
     pub const PARALLELISM: u32 = 15;
+    /// `self.svc_notify(post_handle) -> 0 | -errno` (`#3270`): register (or clear with `-1`) a
+    /// `cap_id::POST` doorbell signalled whenever the domain's live-serve inbox becomes ready.
+    pub const SVC_NOTIFY: u32 = 16;
 }
 
 /// Canonical op indices on [`CAP_ATTEST_TYPE_ID`] (`u32::MAX - 1`, `#3263`).
@@ -134,7 +137,9 @@ pub mod cap_id {
     /// `SharedRegion` — host-backed memory object aliased into the window (§13):
     /// op 0 `map(win_off, region_off, len, prot)`, op 1 `unmap(win_off, len)`, op 2 `len() -> i64`,
     /// op 3 `page_size() -> i64`, op 4 `close() -> 0 | -EBUSY`,
-    /// op 5 `post(off, badge) -> post_handle | -errno` (mints a [`POST`] doorbell).
+    /// op 5 `post(off, badge) -> post_handle | -errno` (mints a [`POST`] doorbell),
+    /// op 6 `readonly() -> ro_region_handle | -errno` (attenuates to read-only, `#3272`),
+    /// op 7 `seal_write() -> 0 | -EACCES | -EBUSY` (`F_SEAL_WRITE` semantics, `#3272`).
     pub const SHARED_REGION: u32 = 4;
     /// `Post` — write-only notification doorbell backed by a `(u64 bits, u32 seq)` slot in a
     /// [`SHARED_REGION`] (`#1936`, split into its own interface in `#3263`):
@@ -150,7 +155,7 @@ pub mod cap_id {
     /// op 0 `from_bytes(ptr, len) -> code_handle | -errno`.
     pub const MODULE_LOADER: u32 = 7;
     /// `Code` — unified inert verified code handle (`#1231`, `#3263`, merging `Module` + `JitCode`,
-    /// ready for Stage 4 `CompiledLibrary`):
+    /// plus Stage 4 `CompiledLibrary` `#3273`):
     /// op 0 `window() -> size_log2 | -EINVAL`,
     /// op 1 `unbound(grants_ptr, grants_n, buf, cap) -> len | 0 | -errno`.
     pub const CODE: u32 = 8;
@@ -158,7 +163,8 @@ pub mod cap_id {
     /// op 0 `compile(ptr, len) -> code_handle`, op 1 `invoke(code_handle, args...) -> results...`,
     /// op 2 `release(code_handle) -> 0`, op 3 `install(code_handle) -> slot`,
     /// op 4 `uninstall(slot) -> 0`, op 5 `compile_linked(ir, ir_len, sym, sym_len) -> code_handle`,
-    /// op 6 `unit_info(ir, ir_len, buf, cap) -> len`.
+    /// op 6 `unit_info(ir, ir_len, buf, cap) -> len`,
+    /// op 7 `link_library(code_handle, sym, sym_len) -> code_handle` (`#3273`).
     pub const JIT: u32 = 9;
     /// `Budget` — 3-dimension durable budget tree node + D66 lanes (`0`=fuel, `1`=mem, `2`=tasks,
     /// `3`=lanes; `#3187` decision 7, `#3263`):
@@ -211,6 +217,7 @@ pub const fn is_non_builtin_iface(type_id: u32) -> bool {
 /// | Code | 1 | `unbound` | grants ptr and count, buf, cap | name length, `0`, or `-EFAULT` |
 /// | self | 9..=12, 14 | `svc.wait`, `clone_caller`, `reap`, `fuel.remaining`, `pipe` | | i64 |
 /// | self | 13 | `exec_module` | code, grants ptr and count, entry, size_log2 | `-errno` |
+/// | self | 16 | `svc_notify` | post handle (or `-1` to clear) | `0` or `-errno` |
 #[inline]
 pub fn served_contract(type_id: u32, op: u32) -> Option<(&'static [ValType], &'static [ValType])> {
     use ValType::{I32, I64};
@@ -230,6 +237,7 @@ pub fn served_contract(type_id: u32, op: u32) -> Option<(&'static [ValType], &'s
             | self_op::PIPE,
         ) => Some((&[], &[I64])),
         (CAP_SELF_TYPE_ID, self_op::EXEC_MODULE) => Some((&[I64; 5], &[I64])),
+        (CAP_SELF_TYPE_ID, self_op::SVC_NOTIFY) => Some((&[I32], &[I32])),
         _ => None,
     }
 }
@@ -7390,6 +7398,46 @@ impl PicLayout {
     pub fn call_syms_byte_start(&self) -> u64 {
         ((Self::HEADER_WORDS + self.data_syms.len() + self.ref_syms.len()) as u64) * 8
     }
+}
+
+/// Bitflags summarizing per-unit IR properties carried on Stage 4 PIC metadata so a pre-compiled
+/// `CompiledLibrary` can be linked into any domain's `Jit` table without re-decoding IR (`#3273`).
+pub mod pic_flag {
+    pub const USES_REF_FUNC: u8 = 1 << 0;
+    pub const USES_THREADS: u8 = 1 << 1;
+    pub const USES_FIBERS: u8 = 1 << 2;
+    pub const USES_SETJMP: u8 = 1 << 3;
+    pub const USES_DATA_SELF: u8 = 1 << 4;
+    pub const USES_TLS_SELF: u8 = 1 << 5;
+}
+
+/// Scan `m`'s function bodies once and summarize its [`pic_flag`] properties.
+pub fn pic_unit_flags(m: &Module) -> u8 {
+    let mut flags = 0u8;
+    for f in &m.funcs {
+        for b in &f.blocks {
+            for inst in &b.insts {
+                match inst {
+                    Inst::RefFunc { .. } => flags |= pic_flag::USES_REF_FUNC,
+                    Inst::ThreadSpawn { .. } => {
+                        flags |= pic_flag::USES_REF_FUNC | pic_flag::USES_THREADS;
+                    }
+                    Inst::ContNew { .. } | Inst::ContResume { .. } | Inst::Suspend { .. } => {
+                        flags |= pic_flag::USES_FIBERS;
+                    }
+                    Inst::SetJmp { .. } | Inst::LongJmp { .. } => {
+                        flags |= pic_flag::USES_SETJMP;
+                    }
+                    Inst::DataSelf { tls: true, .. } => {
+                        flags |= pic_flag::USES_DATA_SELF | pic_flag::USES_TLS_SELF;
+                    }
+                    Inst::DataSelf { tls: false, .. } => flags |= pic_flag::USES_DATA_SELF,
+                    _ => {}
+                }
+            }
+        }
+    }
+    flags
 }
 
 /// Relocate one compiled PIC library's initial `data` and `tls` segments for a domain link without

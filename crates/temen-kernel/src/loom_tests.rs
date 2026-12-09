@@ -354,6 +354,95 @@ fn loom_serve_queue_close_never_strands_caller() {
     });
 }
 
+/// Model 5c: `ServeQueue::set_notifier` + futex-backed Post wait racing concurrent `enqueue`
+/// (`#3270`) — proves zero lost wakeups and zero lock-order cycles when a server multiplexes
+/// incoming calls onto a `Post` doorbell (`WaitKey::Futex`).
+#[test]
+fn loom_serve_queue_svc_notify_vs_enqueue_no_lost_wake() {
+    use crate::types::MemSpaceId;
+    use loom::sync::atomic::{AtomicU32, Ordering};
+
+    struct MockPostNotifier {
+        seq: Arc<AtomicU32>,
+        space: MemSpaceId,
+        offset: u64,
+    }
+
+    impl crate::serve::SvcNotifier for MockPostNotifier {
+        fn notify(&self, waits: &WaitIndex) {
+            self.seq.fetch_add(1, Ordering::SeqCst);
+            waits.notify(
+                WaitKey::Futex {
+                    space: self.space,
+                    offset: self.offset,
+                },
+                u32::MAX,
+                WakeReason::Ready,
+            );
+        }
+    }
+
+    loom::model(|| {
+        let waits = Arc::new(WaitIndex::default());
+        let q = crate::serve::ServeQueue::new(crate::types::WaitableId(77));
+        let seq = Arc::new(AtomicU32::new(0));
+        let space = MemSpaceId(99);
+        let offset = 8u64;
+
+        let s_waits = Arc::clone(&waits);
+        let s_q = Arc::clone(&q);
+        let s_seq = Arc::clone(&seq);
+        let server = thread::spawn(move || {
+            let notifier: std::sync::Arc<dyn crate::serve::SvcNotifier> =
+                std::sync::Arc::new(MockPostNotifier {
+                    seq: Arc::clone(&s_seq),
+                    space,
+                    offset,
+                });
+            // Register doorbell, then loop: read seq, try_pop; if empty, wait on post seq futex.
+            s_q.set_notifier(&s_waits, Some(notifier));
+            let req = loop {
+                let observed = s_seq.load(Ordering::SeqCst);
+                if let Some(r) = s_q.try_pop().unwrap() {
+                    break r;
+                }
+                let spec = WaiterSpec {
+                    domain: DomainId(0),
+                    ctx: ContextId(0),
+                    kind: ContextKind::Root,
+                    interruptible: true,
+                };
+                match s_waits.register_futex(WaitKey::Futex { space, offset }, spec, || {
+                    s_seq.load(Ordering::SeqCst) == observed
+                }) {
+                    RegisteredPark::Immediate(_) => {}
+                    RegisteredPark::Parked { slot, .. } => {
+                        assert_eq!(slot.wait_blocking(), WakeReason::Ready);
+                    }
+                    RegisteredPark::Interrupted
+                    | RegisteredPark::Paused
+                    | RegisteredPark::Revoked => unreachable!(),
+                }
+            };
+            assert_eq!(req.args, vec![7]);
+        });
+
+        let c_waits = Arc::clone(&waits);
+        let c_q = Arc::clone(&q);
+        let client = thread::spawn(move || {
+            let reply_w = crate::types::WaitableId(88);
+            let _ = c_q
+                .enqueue(&c_waits, 0, 0, vec![7], reply_w)
+                .expect("queue open");
+        });
+
+        server.join().unwrap();
+        client.join().unwrap();
+        assert!(seq.load(Ordering::SeqCst) >= 1);
+        assert_eq!(waits.total_parked(), 0);
+    });
+}
+
 /// Model 6 (`#3202`): `^C` race — `arm_upcall` + `interrupt_parks` racing `register_object_checked`
 /// with `domain.is_interrupt_pending()` under `WaitIndex`'s lock. Under every interleaving, the
 /// waiter either observes `RegisteredPark::Interrupted` immediately or is woken with

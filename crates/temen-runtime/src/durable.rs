@@ -583,6 +583,9 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
                        pipe_map: &mut BTreeMap<u64, (Arc<crate::region::PipeState>, usize)>,
                        children_out: &mut Vec<Arc<DomainWorld>>|
      -> Result<(), RuntimeSnapshotError> {
+        if w.serve.has_notifier() {
+            return Err(RuntimeSnapshotError::NonDurable("live svc_notify hook"));
+        }
         let pb = w.powerbox.lock().unwrap_or_else(|e| e.into_inner());
         for (_, entry) in pb.caps.live() {
             match &entry.kind {
@@ -598,6 +601,11 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
                 }) => {
                     return Err(RuntimeSnapshotError::NonDurable(
                         "live un-attested Code handle",
+                    ));
+                }
+                CapKind::Code(crate::powerbox::CodeCap::CompiledLibrary(_)) => {
+                    return Err(RuntimeSnapshotError::NonDurable(
+                        "live CompiledLibrary handle",
                     ));
                 }
                 CapKind::PureOffer(_) | CapKind::AnimatedOffer(_) | CapKind::LiveOffer(_) => {
@@ -618,7 +626,7 @@ pub fn validate_durable_cut(world: &DomainWorld) -> Result<(), RuntimeSnapshotEr
                     let e = pipe_map.entry(p.id).or_insert_with(|| (Arc::clone(p), 0));
                     e.1 += 1;
                 }
-                CapKind::SharedRegion(r) | CapKind::RegionPost { region: r, .. } => {
+                CapKind::SharedRegion { region: r, .. } | CapKind::RegionPost { region: r, .. } => {
                     if r.outside_writers() {
                         return Err(RuntimeSnapshotError::NonDurable(
                             "SharedRegion has outside writers",
@@ -705,18 +713,27 @@ pub(crate) fn capture_domain_artifact(
                     base: *base,
                     size: *size,
                 },
-                CapKind::SharedRegion(r) => {
+                CapKind::SharedRegion {
+                    region: r,
+                    writable,
+                } => {
                     let ridx = *region_id_to_idx.entry(r.region_id()).or_insert_with(|| {
                         let idx = regions.len() as u32;
                         regions.push(RegionSnap {
                             id: r.region_id(),
                             bytes: r.snapshot_bytes(),
+                            sealed_write: r.is_write_sealed(),
                         });
                         idx
                     });
-                    DurableHandleKind::SharedRegion { region_idx: ridx }
+                    DurableHandleKind::SharedRegion {
+                        region_idx: ridx,
+                        writable: *writable,
+                    }
                 }
-                CapKind::RegionPost { region, off, badge } => {
+                CapKind::RegionPost {
+                    region, off, badge, ..
+                } => {
                     let ridx = *region_id_to_idx
                         .entry(region.region_id())
                         .or_insert_with(|| {
@@ -724,6 +741,7 @@ pub(crate) fn capture_domain_artifact(
                             regions.push(RegionSnap {
                                 id: region.region_id(),
                                 bytes: region.snapshot_bytes(),
+                                sealed_write: region.is_write_sealed(),
                             });
                             idx
                         });

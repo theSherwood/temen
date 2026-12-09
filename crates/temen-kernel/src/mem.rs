@@ -65,10 +65,24 @@ pub trait SharedBacking: Send + Sync {
     }
 
     /// True if host actors outside the VM (e.g. a host file mapping) may mutate bytes concurrently,
-    /// disqualifying the region from R4 durable co-snapshots.
+    /// disqualifying the region from R4 durable co-snapshots and `seal_write()`.
     fn outside_writers(&self) -> bool {
         false
     }
+
+    /// Atomically check that this backing is not write-sealed and reserve `pages` active writable
+    /// page-mapping leases (`#3272`, `F_SEAL_WRITE`). Returns `Err(errno::EACCES)` if sealed.
+    fn retain_write_mapping_pages(&self, _pages: u64) -> Result<(), i64> {
+        Ok(())
+    }
+
+    /// Increment active writable page-mapping leases when duplicating an already-live writable
+    /// mapping (e.g. fork twin or rollback snapshot).
+    fn retain_write_mapping_pages_unchecked(&self, _pages: u64) {}
+
+    /// Release `pages` active writable page-mapping leases when writable pages are unmapped or
+    /// dropped.
+    fn release_write_mapping_pages(&self, _pages: u64) {}
 
     /// Copy `out.len()` bytes starting at `off` into `out` (out-of-bounds tail reads zero).
     fn read_into(&self, off: u64, out: &mut [u8]);

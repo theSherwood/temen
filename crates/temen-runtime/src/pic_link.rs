@@ -119,6 +119,20 @@ impl CompiledLibrary {
             CompiledLibrary::Cranelift(c) => c.pic_meta.as_deref().map(|p| &p.layout),
         }
     }
+
+    /// Declared window `size_log2` of this compiled library, if any.
+    pub fn memory_size_log2(&self) -> Option<u8> {
+        match self {
+            CompiledLibrary::Bytecode(c) => c.memory_size_log2,
+            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+            CompiledLibrary::Cranelift(c) => c.memory_size_log2,
+        }
+    }
+
+    /// Engine-independent view of this library's PIC metadata (`#3273`).
+    pub(crate) fn pic_view(&self) -> Option<PicLibView<'_>> {
+        PicLibView::from_lib(0, self).ok()
+    }
 }
 
 /// Verify `unit` as an object-dialect link unit and compile it once to a PIC `Engine::Bytecode`
@@ -236,22 +250,25 @@ impl From<LinkError> for LibraryLinkError {
 }
 
 /// Uniform read-only view of one compiled PIC library across engines (Invariant 15: one linker).
-struct PicLibView<'a> {
-    lib: &'a CompiledLibrary,
-    layout: &'a PicLayout,
-    unit_exports: &'a [(String, u32)],
-    data_exports: &'a [DataExport],
-    raw_data: &'a [Data],
-    raw_tls: &'a [Data],
-    data_ptrs: &'a [DataPtr],
-    data_funcrefs: &'a [DataFuncref],
-    data_funcref_slots: &'a [u64],
-    data_span: u64,
-    tls_span: u64,
-    imports: &'a [Import],
-    types: &'a [TypeEntry],
-    impl_exports: &'a [ImplExport],
-    memory_size_log2: Option<u8>,
+pub(crate) struct PicLibView<'a> {
+    pub(crate) lib: &'a CompiledLibrary,
+    pub(crate) layout: &'a PicLayout,
+    pub(crate) unit_exports: &'a [(String, u32)],
+    pub(crate) data_exports: &'a [DataExport],
+    pub(crate) raw_data: &'a [Data],
+    pub(crate) raw_tls: &'a [Data],
+    pub(crate) data_ptrs: &'a [DataPtr],
+    pub(crate) data_funcrefs: &'a [DataFuncref],
+    pub(crate) data_funcref_slots: &'a [u64],
+    pub(crate) data_span: u64,
+    pub(crate) tls_span: u64,
+    pub(crate) imports: &'a [Import],
+    pub(crate) types: &'a [TypeEntry],
+    pub(crate) impl_exports: &'a [ImplExport],
+    pub(crate) memory_size_log2: Option<u8>,
+    pub(crate) entry_params: &'a [temen_ir::ValType],
+    pub(crate) entry_results: &'a [temen_ir::ValType],
+    pub(crate) unit_flags: u8,
 }
 
 impl<'a> PicLibView<'a> {
@@ -278,6 +295,9 @@ impl<'a> PicLibView<'a> {
                     types: &c.types,
                     impl_exports: &c.impl_exports,
                     memory_size_log2: c.memory_size_log2,
+                    entry_params: &pic.entry_params,
+                    entry_results: &pic.entry_results,
+                    unit_flags: pic.unit_flags,
                 })
             }
             #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -302,6 +322,9 @@ impl<'a> PicLibView<'a> {
                     types: &c.types,
                     impl_exports: &c.impl_exports,
                     memory_size_log2: c.memory_size_log2,
+                    entry_params: &pic.entry_params,
+                    entry_results: &pic.entry_results,
+                    unit_flags: pic.unit_flags,
                 })
             }
         }

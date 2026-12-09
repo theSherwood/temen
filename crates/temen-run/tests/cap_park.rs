@@ -1801,3 +1801,167 @@ fn an_unlocked_call_reads_and_writes_its_window_on_every_engine() {
         wrong.join("\n")
     );
 }
+
+#[test]
+fn cap_handler_bind_control_wakes_parked_call_via_run_with_caps() {
+    use std::sync::atomic::AtomicBool;
+    use temen_kernel::{DomainControl, WaitKey, WaitableId, WakeReason};
+    use temen_run::{Backend, HostCap, RunConfig as HostRunConfig};
+    use temen_runtime::OpParks;
+
+    struct EventCap {
+        waitable: WaitableId,
+        fired: AtomicBool,
+        parked: AtomicBool,
+        ctl: Mutex<Option<DomainControl>>,
+    }
+
+    impl EventCap {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                waitable: WaitableId(0x6100_4242),
+                fired: AtomicBool::new(false),
+                parked: AtomicBool::new(false),
+                ctl: Mutex::new(None),
+            })
+        }
+
+        fn fire(&self) {
+            self.fired.store(true, Ordering::SeqCst);
+            if let Some(ctl) = self.ctl.lock().unwrap().clone() {
+                ctl.notify_object_all(self.waitable, WakeReason::Ready);
+            }
+        }
+    }
+
+    impl CapHandler for EventCap {
+        fn call(
+            &self,
+            _d: DomainId,
+            _c: ContextId,
+            _h: i32,
+            _t: u32,
+            _o: u32,
+            _args: &[i64],
+            _m: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            if self.fired.load(Ordering::SeqCst) {
+                self.parked.store(false, Ordering::SeqCst);
+                CapOutcome::Ready(vec![77])
+            } else {
+                self.parked.store(true, Ordering::SeqCst);
+                CapOutcome::Park {
+                    key: WaitKey::Object(self.waitable),
+                    deadline: None,
+                    interruptible: true,
+                }
+            }
+        }
+
+        fn still_waiting(&self, key: WaitKey) -> bool {
+            key == WaitKey::Object(self.waitable) && !self.fired.load(Ordering::SeqCst)
+        }
+
+        fn has_in_flight_for_domain(&self, _domain: DomainId) -> bool {
+            self.parked.load(Ordering::SeqCst) && !self.fired.load(Ordering::SeqCst)
+        }
+
+        fn handler_parks(&self, _handle: i32, _type_id: u32) -> OpParks {
+            OpParks::OnHost
+        }
+
+        fn host_procs_park(&self) -> OpParks {
+            OpParks::OnHost
+        }
+
+        fn bind_control(&self, _domain: DomainId, ctl: DomainControl) {
+            *self.ctl.lock().unwrap() = Some(ctl);
+            if self.fired.load(Ordering::SeqCst) {
+                if let Some(c) = self.ctl.lock().unwrap().clone() {
+                    c.notify_object_all(self.waitable, WakeReason::Ready);
+                }
+            }
+        }
+    }
+
+    // Resolve "bell" via CAP_SELF resolve (op 2) and invoke op 0 returning 77.
+    let src = "memory 16
+data 17700 \"bell\"
+func () -> (i64) {
+block 0 () {
+  vp = i64.const 17700
+  vn = i64.const 4
+  vz = i32.const 0
+  vh = call.cap 4294967295 2 (i64, i64) -> (i32) vz (vp, vn)
+  va = i64.const 0
+  vr = call.cap 268435456 0 (i64, i64, i64, i64) -> (i64) vh (va, va, va, va)
+  return vr
+}
+}";
+    let m = module_of(src);
+    let inst = temen_run::instantiate(m).expect("instantiate");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let ev = EventCap::new();
+        let ev_bg = Arc::clone(&ev);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            ev_bg.fire();
+        });
+        let ev_cap = Arc::clone(&ev);
+        let cap = HostCap::cap_handler(0, move || Arc::clone(&ev_cap) as Arc<dyn CapHandler>);
+        let run = inst
+            .run_with_caps(backend, &HostRunConfig::default(), &[("bell", cap)])
+            .unwrap_or_else(|e| panic!("{backend:?} failed: {e}"));
+        t.join().unwrap();
+        assert_eq!(
+            run.outcome,
+            temen_run::Outcome::Returned(vec![temen_ir::Value::I64(77)]),
+            "{backend:?}"
+        );
+    }
+}
+
+#[test]
+fn run_config_stdin_source_and_stdout_tee_work_on_both_backends() {
+    use temen_run::{Backend, RunConfig as HostRunConfig, StdinSource, StdoutTee};
+
+    // Powerbox guest: read once from stdin (import 0), write what was read to stdout (import 1).
+    let src = "memory 16
+import 0 \"read\" (i64, i64) -> (i64)
+import 1 \"write\" (i64, i64) -> (i64)
+func 0 () -> (i64) {
+block 0 () {
+  vbuf = i64.const 17700
+  vcap = i64.const 32
+  vn = call.import 0 (vbuf, vcap)
+  vw = call.import 1 (vbuf, vn)
+  return vw
+}
+}
+export 0 func \"_start\" 0";
+    let m = module_of(src);
+    let inst = temen_run::instantiate(m).expect("instantiate");
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let chunks = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            Some(b"hello".to_vec()),
+            Some(Vec::new()),
+        ])));
+        let chunks_src = Arc::clone(&chunks);
+        let teed = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let teed_cb = Arc::clone(&teed);
+        let cfg = HostRunConfig {
+            stdin_source: Some(StdinSource::new(move || {
+                chunks_src.lock().unwrap().pop_front().flatten()
+            })),
+            stdout_tee: Some(StdoutTee::new(move |b| {
+                teed_cb.lock().unwrap().extend_from_slice(b);
+            })),
+            ..HostRunConfig::default()
+        };
+        let run = inst
+            .run_with_caps(backend, &cfg, &[])
+            .unwrap_or_else(|e| panic!("{backend:?} failed: {e}"));
+        assert_eq!(run.stdout, b"hello", "{backend:?} captured stdout");
+        assert_eq!(*teed.lock().unwrap(), b"hello", "{backend:?} teed stdout");
+    }
+}

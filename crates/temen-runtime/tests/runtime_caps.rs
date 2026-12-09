@@ -1473,3 +1473,1035 @@ block 0 () {
         },
     );
 }
+
+#[test]
+fn translate_cap_slots_cap_none_regrant_guard_and_atomic_emfile() {
+    // #3269:
+    // 1. `CAP_NONE (-1)` passes through `ValType::Cap` args & results without trapping.
+    // 2. Non-regrantable capabilities (`AddressSpace`, `Instantiator`, `Budget`) fail closed with
+    //    `Trap::CapFault` via `can_regrant_kind` (Invariant 3 / Invariant 15).
+    // 3. Multi-slot translation into a nearly-full powerbox checks capacity atomically and returns
+    //    `-EMFILE` (`-24`) without partial insertions (or traps `CapFault` when first result is
+    //    non-integer, Invariant 8).
+    let server_child = parse(
+        r#"
+memory 18
+type 0 (i64, cap) -> (i64, cap)
+type 1 () -> (i64, cap, cap)
+type 2 () -> (cap)
+type 3 interface { maybe: 0, pair: 1, bare: 2 }
+export 0 interface "vault" 3 { 1, 2, 3 }
+data 32768 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vz = i64.const 0
+  br 1 (vz)
+}
+block 1 (vdone: i64) {
+  vh0 = i32.const 0
+  vn = svc.wait vh0
+  vz0 = i64.const 0
+  vpos = i64.gt_s vn vz0
+  vnext = i64.add vdone vn
+  br_if vpos 1 (vnext) 2 ()
+}
+block 2 () {
+  vz = i64.const 0
+  return vz
+}
+}
+func (i64, cap) -> (i64, cap) {
+block 0 (vcode: i64, vcap: cap) {
+  ; Return `(vcode + (vcap == -1 ? 100 : 200), vcap)` — echoes `-1` or live handle back.
+  vm1 = i32.const -1
+  vis_none = i32.eq vcap vm1
+  v100 = i64.const 100
+  v200 = i64.const 200
+  vdelta = select vis_none v100 v200
+  vout = i64.add vcode vdelta
+  return vout vcap
+}
+}
+func () -> (i64, cap, cap) {
+block 0 () {
+  vh0 = i32.const 0
+  vp = i64.const 32768
+  vl = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  v64k = i64.const 65536
+  vr1 = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vr2 = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vz = i64.const 0
+  return vz vr1 vr2
+}
+}
+func () -> (cap) {
+block 0 () {
+  vh0 = i32.const 0
+  vp = i64.const 32768
+  vl = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  v64k = i64.const 65536
+  vr = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  return vr
+}
+}
+"#,
+    );
+
+    // Case 1: CAP_NONE (-1) passes through both ways; then atomic `-EMFILE` on `pair()` when only
+    // 1 slot remains free in parent's powerbox, leaving that 1 slot still free afterward!
+    let parent_none_and_emfile = parse(
+        r#"
+memory 18
+type 0 (i64, cap) -> (i64, cap)
+type 1 () -> (i64, cap, cap)
+type 2 () -> (cap)
+type 3 interface { maybe: 0, pair: 1, bare: 2 }
+data 32768 "inst"
+data 32784 "srv"
+data 32800 "budget"
+data 32816 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vps = i64.const 32784
+  vls = i64.const 3
+  vsrv = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vps, vls)
+  vpb = i64.const 32800
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+  vpa = i64.const 32816
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vm1 = i32.const -1
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vsrv offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vm1 offset=48
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vr)
+
+  vz64 = i64.const 0
+  voff = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vz64)
+
+  ; 1. Pass CAP_NONE (-1) to `maybe(-2, -1)` -> expect `(-2 + 100 = 98, -1)`
+  vm2 = i64.const -2
+  vr_code, vr_cap = call.import.dyn 3.maybe voff (vm2, vm1)
+  v98 = i64.const 98
+  vok1 = i64.eq vr_code v98
+  vok2 = i32.eq vr_cap vm1
+  vok12 = i32.and vok1 vok2
+  br_if vok12 1 (vas, vinst, vch, voff) 6 ()
+}
+block 1 (vas1: i32, vinst1: i32, vch1: i32, voff1: i32) {
+  ; 2. Allocate 1 SharedRegion, then saturate parent powerbox with Post handles until `-EMFILE`.
+  v64k = i64.const 65536
+  vreg = call.cap 3 4 (i64) -> (i32) vas1 (v64k)
+  vm1_init = i32.const -1
+  br 2 (vreg, vm1_init, vinst1, vch1, voff1)
+}
+block 2 (vreg2: i32, vlast: i32, vinst2: i32, vch2: i32, voff2: i32) {
+  vz = i64.const 0
+  v1 = i64.const 1
+  vp = call.cap 4 5 (i64, i64) -> (i32) vreg2 (vz, v1)
+  vz32 = i32.const 0
+  vok = i32.ge_s vp vz32
+  br_if vok 2 (vreg2, vp, vinst2, vch2, voff2) 3 (vreg2, vlast, vinst2, vch2, voff2)
+}
+block 3 (vreg3: i32, vlast_ok: i32, vinst3: i32, vch3: i32, voff3: i32) {
+  ; Close exactly ONE Post handle so `free_slots == 1`, then call `pair()` needing 2 slots.
+  vcls = call.cap 5 1 () -> (i64) vlast_ok ()
+  vst, vc1, vc2 = call.import.dyn 3.pair voff3 ()
+  ; Expect `-EMFILE` (-24) and atomic zero partial grants: minting 1 Post must still succeed!
+  vemfile = i64.const -24
+  vis_emfile = i64.eq vst vemfile
+  br_if vis_emfile 4 (vreg3, vinst3, vch3) 6 ()
+}
+block 4 (vreg4: i32, vinst4: i32, vch4: i32) {
+  vz = i64.const 0
+  v1 = i64.const 1
+  vp_check = call.cap 4 5 (i64, i64) -> (i32) vreg4 (vz, v1)
+  vz32 = i32.const 0
+  vstill_free = i32.ge_s vp_check vz32
+  br_if vstill_free 5 (vinst4, vch4) 6 ()
+}
+block 5 (vinst5: i32, vch5: i32) {
+  vkill = call.cap 6 4 (i32) -> (i32) vinst5 (vch5)
+  vjst, vjval = call.cap 6 1 (i32) -> (i64, i64) vinst5 (vch5)
+  vok_ret = i64.const 42
+  return vok_ret
+}
+block 6 () {
+  vbad = i64.const -1
+  return vbad
+}
+}
+"#,
+    );
+
+    run_all_engines(
+        &parent_none_and_emfile,
+        &[],
+        |mode, is_jit| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "srv".into(),
+                    kind: GrantKind::Module(compile_for(&server_child, is_jit)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![42]),
+                "{label}: CAP_NONE pass-through + atomic -EMFILE on multi-slot translation must hold"
+            );
+        },
+    );
+
+    // Case 2: Non-regrantable capabilities (`AddressSpace`, `Instantiator`, `Budget`) must trap
+    // `CapFault` when passed across `ValType::Cap` (Invariant 3 / `can_regrant_kind`).
+    for cap_name in ["addrspace", "inst", "budget"] {
+        let cap_len = cap_name.len();
+        let parent_non_regrant = parse(&format!(
+            r#"
+memory 18
+type 0 (i64, cap) -> (i64, cap)
+type 1 () -> (i64, cap, cap)
+type 2 () -> (cap)
+type 3 interface {{ maybe: 0, pair: 1, bare: 2 }}
+data 32768 "inst"
+data 32784 "srv"
+data 32800 "budget"
+data 32816 "{cap_name}"
+func () -> (i64) {{
+block 0 () {{
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vps = i64.const 32784
+  vls = i64.const 3
+  vsrv = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vps, vls)
+  vpb = i64.const 32800
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+  vpt = i64.const 32816
+  vlt = i64.const {cap_len}
+  vtarget = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpt, vlt)
+
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vm1 = i32.const -1
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vsrv offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vm1 offset=48
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vr)
+
+  vz64 = i64.const 0
+  voff = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vz64)
+  vr_code, vr_cap = call.import.dyn 3.maybe voff (vz64, vtarget)
+  return vr_code
+}}
+}}
+"#
+        ));
+        run_all_engines(
+            &parent_non_regrant,
+            &[],
+            |mode, is_jit| RunConfig {
+                mode,
+                initial_grants: vec![
+                    InitialGrant {
+                        name: "inst".into(),
+                        kind: GrantKind::Instantiator,
+                    },
+                    InitialGrant {
+                        name: "srv".into(),
+                        kind: GrantKind::Module(compile_for(&server_child, is_jit)),
+                    },
+                    InitialGrant {
+                        name: "budget".into(),
+                        kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                    },
+                    InitialGrant {
+                        name: "addrspace".into(),
+                        kind: GrantKind::AddressSpace {
+                            base: 0,
+                            size: u64::MAX,
+                        },
+                    },
+                ],
+                ..RunConfig::default()
+            },
+            |label, out| {
+                assert_eq!(
+                    out.exit,
+                    ContextExit::Trapped(Trap::CapFault),
+                    "{label}: non-regrantable cap `{cap_name}` must trap CapFault across ValType::Cap"
+                );
+            },
+        );
+    }
+
+    // Case 3: Table exhaustion on an op with NO integer first result (`bare: () -> (cap)`) traps
+    // `CapFault` per Invariant 8.
+    let parent_bare_emfile = parse(
+        r#"
+memory 18
+type 0 (i64, cap) -> (i64, cap)
+type 1 () -> (i64, cap, cap)
+type 2 () -> (cap)
+type 3 interface { maybe: 0, pair: 1, bare: 2 }
+data 32768 "inst"
+data 32784 "srv"
+data 32800 "budget"
+data 32816 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vps = i64.const 32784
+  vls = i64.const 3
+  vsrv = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vps, vls)
+  vpb = i64.const 32800
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+  vpa = i64.const 32816
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vm1 = i32.const -1
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vsrv offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vm1 offset=48
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  vz64 = i64.const 0
+  voff = call.cap 6 5 (i32, i64) -> (i32) vinst (vch, vz64)
+
+  v64k = i64.const 65536
+  vreg = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  br 1 (vreg, voff)
+}
+block 1 (vreg1: i32, voff1: i32) {
+  vz = i64.const 0
+  v1 = i64.const 1
+  vp = call.cap 4 5 (i64, i64) -> (i32) vreg1 (vz, v1)
+  vz32 = i32.const 0
+  vok = i32.ge_s vp vz32
+  br_if vok 1 (vreg1, voff1) 2 (voff1)
+}
+block 2 (voff2: i32) {
+  ; Powerbox completely full (0 free slots); `bare() -> (cap)` has no int first result -> CapFault.
+  vc = call.import.dyn 3.bare voff2 ()
+  vc64 = i64.extend_i32_s vc
+  return vc64
+}
+}
+"#,
+    );
+    run_all_engines(
+        &parent_bare_emfile,
+        &[],
+        |mode, is_jit| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "srv".into(),
+                    kind: GrantKind::Module(compile_for(&server_child, is_jit)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(Trap::CapFault),
+                "{label}: table exhaustion on non-int-first op must trap CapFault"
+            );
+        },
+    );
+}
+
+#[test]
+fn svc_notify_composes_serve_queue_with_post_doorbell() {
+    // #3270: single-threaded parent registers a `cap_id::POST` doorbell via `self.svc_notify`,
+    // spawns a child granted a live offer to parent's `math` export, and multiplexes incoming
+    // calls via `i32.atomic.wait` on the Post seq word + non-blocking `svc.wait(0)`.
+    let client_child = parse(
+        r#"
+memory 18
+type 0 (i64, i64) -> (i64)
+type 1 interface { add: 0 }
+import 0 interface "math" 1
+func () -> (i64) {
+block 0 () {
+  v10 = i64.const 10
+  v20 = i64.const 20
+  va = call.import 0.add (v10, v20)
+  v12 = i64.const 12
+  vz = i64.const 0
+  vb = call.import 0.add (v12, vz)
+  vr = i64.add va vb
+  return vr
+}
+}
+"#,
+    );
+
+    let parent_server = parse(
+        r#"
+memory 18
+type 0 (i64, i64) -> (i64)
+type 1 interface { add: 0 }
+export 0 interface "math" 1 { 1 }
+data 32768 "inst"
+data 32784 "cli"
+data 32800 "budget"
+data 32816 "addrspace"
+data 32832 "math"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpi = i64.const 32768
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vpc = i64.const 32784
+  vlc = i64.const 3
+  vcli = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpc, vlc)
+  vpb = i64.const 32800
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+  vpa = i64.const 32816
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+
+  ; Create & map SharedRegion at 65536; mint Post at offset 0 with badge 0x10 (16).
+  v64k = i64.const 65536
+  vz64 = i64.const 0
+  vrw = i32.const 3
+  vreg = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (v64k, vz64, v64k, vrw)
+  vbadge = i64.const 16
+  vpost = call.cap 4 5 (i64, i64) -> (i32) vreg (vz64, vbadge)
+
+  ; Register doorbell on ServeQueue: `self.svc_notify(vpost)` (self_op::SVC_NOTIFY = 16).
+  vreg_ok = call.cap 4294967295 16 (i32) -> (i32) vh0 (vpost)
+  vz32 = i32.const 0
+  vok0 = i32.eq vreg_ok vz32
+  br_if vok0 1 (vinst, vcli, vbud, vpost) 8 ()
+}
+block 1 (vinst1: i32, vcli1: i32, vbud1: i32, vpost1: i32) {
+  ; Grant record at 36000: name="math" (32832, len 4), handle = GRANT_SERVE_LIVE_TAG | 0 (0x80000000 = -2147483648)
+  vg = i64.const 36000
+  vmn = i32.const 32832
+  vml = i32.const 4
+  vlive = i32.const -2147483648
+  i32.store vg vmn offset=0
+  i32.store vg vml offset=4
+  i32.store vg vlive offset=8
+
+  ; SpawnRec at 36864: modh=vcli1, budget=vbud1, grants=(36000, 1), region=-1
+  vr = i64.const 36864
+  vz32 = i32.const 0
+  vm1 = i32.const -1
+  vgn = i32.const 1
+  vg32 = i32.const 36000
+  i32.store vr vz32 offset=0
+  i32.store vr vm1 offset=4
+  i32.store vr vcli1 offset=8
+  i32.store vr vbud1 offset=12
+  i32.store vr vg32 offset=16
+  i32.store vr vz32 offset=20
+  i32.store vr vgn offset=24
+  i32.store vr vz32 offset=28
+  i32.store vr vm1 offset=48
+  vch = call.cap 6 0 (i64) -> (i32) vinst1 (vr)
+  vz64 = i64.const 0
+  br 2 (vinst1, vch, vpost1, vz64)
+}
+block 2 (vinst2: i32, vch2: i32, vpost2: i32, vserved: i64) {
+  ; Single-threaded Post + svc.wait(0) event loop until 2 calls are served.
+  v2 = i64.const 2
+  vdone = i64.ge_s vserved v2
+  br_if vdone 5 (vinst2, vch2, vpost2) 3 (vinst2, vch2, vpost2, vserved)
+}
+block 3 (vinst3: i32, vch3: i32, vpost3: i32, vserved3: i64) {
+  vseq_addr = i64.const 65544
+  vseq = i32.atomic.load vseq_addr
+  vh0 = i32.const 0
+  vz64 = i64.const 0
+  vn = svc.wait vh0 (vz64)
+  vnext = i64.add vserved3 vn
+  vgot = i64.gt_s vn vz64
+  br_if vgot 2 (vinst3, vch3, vpost3, vnext) 4 (vinst3, vch3, vpost3, vnext, vseq)
+}
+block 4 (vinst4: i32, vch4: i32, vpost4: i32, vserved4: i64, vseq4: i32) {
+  vseq_addr = i64.const 65544
+  vinf = i64.const -1
+  vw = i32.atomic.wait vseq_addr vseq4 vinf
+  br 2 (vinst4, vch4, vpost4, vserved4)
+}
+block 5 (vinst5: i32, vch5: i32, vpost5: i32) {
+  ; Verify badge 0x10 was stamped in the Post control block, clear notifier (-1), and verify spent Post returns -EBADF.
+  vbits_addr = i64.const 65536
+  vbits = i64.load vbits_addr
+  v16 = i64.const 16
+  vmasked = i64.and vbits v16
+  vhas_badge = i64.eq vmasked v16
+  br_if vhas_badge 6 (vinst5, vch5, vpost5) 8 ()
+}
+block 6 (vinst6: i32, vch6: i32, vpost6: i32) {
+  vh0 = i32.const 0
+  vm1 = i32.const -1
+  vclr = call.cap 4294967295 16 (i32) -> (i32) vh0 (vm1)
+  vcls = call.cap 5 1 () -> (i64) vpost6 ()
+  vspent = call.cap 4294967295 16 (i32) -> (i32) vh0 (vpost6)
+  vebadf = i32.const -9
+  vis_ebadf = i32.eq vspent vebadf
+  br_if vis_ebadf 7 (vinst6, vch6) 8 ()
+}
+block 7 (vinst7: i32, vch7: i32) {
+  vjst, vjval = call.cap 6 1 (i32) -> (i64, i64) vinst7 (vch7)
+  return vjval
+}
+block 8 () {
+  vbad = i64.const -1
+  return vbad
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vr = i64.add va vb
+  return vr
+}
+}
+"#,
+    );
+
+    run_all_engines(
+        &parent_server,
+        &[],
+        |mode, is_jit| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "cli".into(),
+                    kind: GrantKind::Module(compile_for(&client_child, is_jit)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![42]),
+                "{label}: self.svc_notify + Post wait + svc.wait(0) must serve all calls and return 42"
+            );
+        },
+    );
+
+    // Negative check: passing a non-Post live capability (`addrspace`) to `self.svc_notify` traps `CapFault`.
+    let bad_type = parse(
+        r#"
+memory 18
+data 32768 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp = i64.const 32768
+  vl = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  vr = call.cap 4294967295 16 (i32) -> (i32) vh0 (vas)
+  vr64 = i64.extend_i32_s vr
+  return vr64
+}
+}
+"#,
+    );
+    run_all_engines(
+        &bad_type,
+        &[],
+        |mode, _is_jit| RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "addrspace".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(Trap::CapFault),
+                "{label}: self.svc_notify with non-Post handle must trap CapFault"
+            );
+        },
+    );
+}
+
+#[test]
+fn shared_region_readonly_attenuation_and_seal_write() {
+    // #3272:
+    // Part 1: RO attenuation (`op 6`), `-EACCES` on RO map(RW) / post / seal_write, anti-escalation
+    //         on `AddressSpace.protect(RW)`, monotonic RO re-grant to §14 child.
+    // Part 2: `seal_write()` (`op 7`, `F_SEAL_WRITE`) returns `-EBUSY` while RW map or live Post
+    //         exists, succeeds once released, is idempotent, and blocks future RW maps & Posts on
+    //         all handles while allowing RO reads.
+    let child_ro = parse(
+        r#"
+memory 20
+data 32768 "ro"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp = i64.const 32768
+  vl = i64.const 2
+  vro = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  vwin = i64.const 131072
+  vz = i64.const 0
+  v64k = i64.const 65536
+  vrw = i32.const 3
+  vro_prot = i32.const 1
+  ; Child must NOT be able to map an attenuated RO handle as RW (-EACCES = -13).
+  vbad = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro (vwin, vz, v64k, vrw)
+  ; Child CAN map it RO and read the published value (4242).
+  vok = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro (vwin, vz, v64k, vro_prot)
+  vval = i64.load vwin
+  ; Return vval * 100 - vbad + vok (expected: 4242 * 100 - (-13) + 0 = 424213)
+  v100 = i64.const 100
+  vm = i64.mul vval v100
+  vd = i64.sub vm vbad
+  vr = i64.add vd vok
+  return vr
+}
+}
+"#,
+    );
+
+    let parent_main = parse(
+        r#"
+memory 20
+data 32768 "addrspace"
+data 32784 "inst"
+data 32800 "child"
+data 32816 "budget"
+data 32832 "ro"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpa = i64.const 32768
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+  vpi = i64.const 32784
+  vli = i64.const 4
+  vinst = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpi, vli)
+  vpc = i64.const 32800
+  vlc = i64.const 5
+  vch_mod = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpc, vlc)
+  vpb = i64.const 32816
+  vlb = i64.const 6
+  vbud = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpb, vlb)
+
+  v64k = i64.const 65536
+  vz = i64.const 0
+  vwin_rw = i64.const 131072
+  vwin_ro = i64.const 196608
+  vrw = i32.const 3
+  vro_p = i32.const 1
+
+  ; Mint region, map RW at win_rw, write 4242.
+  vreg = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vm1 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (vwin_rw, vz, v64k, vrw)
+  v4242 = i64.const 4242
+  i64.store vwin_rw v4242
+
+  ; Attenuate to RO via op 6 (`readonly`).
+  vro64 = call.cap 4 6 () -> (i64) vreg ()
+  vro = i32.wrap_i64 vro64
+
+  ; RO handle refuses map(RW), post, and seal_write with -EACCES (-13).
+  ve_map_rw = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro (vwin_ro, vz, v64k, vrw)
+  v1 = i64.const 1
+  ve_post = call.cap 4 5 (i64, i64) -> (i64) vro (vz, v1)
+  ve_seal = call.cap 4 7 () -> (i64) vro ()
+
+  ; RO handle maps RO at win_ro; AddressSpace.protect(win_ro, 64k, RW) must refuse with -EACCES (-13).
+  vm_ro = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro (vwin_ro, vz, v64k, vro_p)
+  ve_prot = call.cap 3 2 (i64, i64, i32) -> (i64) vas (vwin_ro, v64k, vrw)
+
+  ; Re-grant attenuated RO handle to a child and join it (must return 424213).
+  vg = i64.const 36000
+  vz32 = i32.const 0
+  vn0 = i32.const 32832
+  vl0 = i32.const 2
+  i32.store vg vn0 offset=0
+  i32.store vg vl0 offset=4
+  i32.store vg vro offset=8
+  i32.store vg vz32 offset=12
+
+  vr = i64.const 36864
+  vm1_32 = i32.const -1
+  vg32 = i32.const 36000
+  vgn1 = i32.const 1
+  i32.store vr vz32 offset=0
+  i32.store vr vm1_32 offset=4
+  i32.store vr vch_mod offset=8
+  i32.store vr vbud offset=12
+  i32.store vr vg32 offset=16
+  i32.store vr vz32 offset=20
+  i32.store vr vgn1 offset=24
+  i32.store vr vz32 offset=28
+  i32.store vr vm1_32 offset=48
+  vch = call.cap 6 0 (i64) -> (i32) vinst (vr)
+  vjst, vch_ret = call.cap 6 1 (i32) -> (i64, i64) vinst (vch)
+
+  ; Part 2: `seal_write()` returns -EBUSY (-16) while win_rw is still mapped RW.
+  vbusy_map = call.cap 4 7 () -> (i64) vreg ()
+  ; Unmap win_rw, mint a live Post at off=64 -> `seal_write()` STILL returns -EBUSY (-16).
+  vu_rw = call.cap 4 1 (i64, i64) -> (i64) vreg (vwin_rw, v64k)
+  v64 = i64.const 64
+  vpost64 = call.cap 4 5 (i64, i64) -> (i64) vreg (v64, v1)
+  vpost = i32.wrap_i64 vpost64
+  vbusy_post = call.cap 4 7 () -> (i64) vreg ()
+  ; Close Post -> now `seal_write()` succeeds (0) even while win_ro is still mapped RO!
+  vcls_p = call.cap 5 1 () -> (i64) vpost ()
+  vseal1 = call.cap 4 7 () -> (i64) vreg ()
+  ; Idempotent second seal_write() returns 0.
+  vseal2 = call.cap 4 7 () -> (i64) vreg ()
+  ; Original RW handle can no longer map RW (-13) or mint Post (-13), but CAN map RO and read 4242.
+  vpost_sealed_map = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (vwin_rw, vz, v64k, vrw)
+  vpost_sealed_p = call.cap 4 5 (i64, i64) -> (i64) vreg (v64, v1)
+  vm_ro2 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg (vwin_rw, vz, v64k, vro_p)
+  vread2 = i64.load vwin_rw
+
+  ; Verify all error codes exactly:
+  ; sum of errnos = (-13)*6 + (-16)*2 = -78 - 32 = -110
+  ; ok ops = vm1 + vm_ro + vu_rw + vcls_p + vseal1 + vseal2 + vm_ro2 = 0
+  ; final = vch_ret (424213) + vread2 (4242) + sum_errnos (-110) + ok_ops (0) = 428345
+  vs1 = i64.add ve_map_rw ve_post
+  vs2 = i64.add vs1 ve_seal
+  vs3 = i64.add vs2 ve_prot
+  vs4 = i64.add vs3 vbusy_map
+  vs5 = i64.add vs4 vbusy_post
+  vs6 = i64.add vs5 vpost_sealed_map
+  vs7 = i64.add vs6 vpost_sealed_p
+
+  vo1 = i64.add vm1 vm_ro
+  vo2 = i64.add vo1 vu_rw
+  vo3 = i64.add vo2 vcls_p
+  vo4 = i64.add vo3 vseal1
+  vo5 = i64.add vo4 vseal2
+  vo6 = i64.add vo5 vm_ro2
+
+  vt1 = i64.add vch_ret vread2
+  vt2 = i64.add vt1 vs7
+  vt3 = i64.add vt2 vo6
+  return vt3
+}
+}
+"#,
+    );
+
+    run_all_engines(
+        &parent_main,
+        &[],
+        |mode, is_jit| RunConfig {
+            mode,
+            initial_grants: vec![
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+                InitialGrant {
+                    name: "inst".into(),
+                    kind: GrantKind::Instantiator,
+                },
+                InitialGrant {
+                    name: "child".into(),
+                    kind: GrantKind::Module(compile_for(&child_ro, is_jit)),
+                },
+                InitialGrant {
+                    name: "budget".into(),
+                    kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+                },
+            ],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![428_345]),
+                "{label}: SharedRegion readonly + seal_write checks failed"
+            );
+        },
+    );
+
+    // Part 3: Writing into a read-only SharedRegion mapping traps `Trap::MemoryFault` on all engines.
+    let write_trap_mod = parse(
+        r#"
+memory 20
+data 32768 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpa = i64.const 32768
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+  v64k = i64.const 65536
+  vz = i64.const 0
+  vwin = i64.const 131072
+  vro_p = i32.const 1
+  vreg = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vro64 = call.cap 4 6 () -> (i64) vreg ()
+  vro = i32.wrap_i64 vro64
+  vm = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro (vwin, vz, v64k, vro_p)
+  v99 = i64.const 99
+  i64.store vwin v99
+  return vm
+}
+}
+"#,
+    );
+    run_all_engines(
+        &write_trap_mod,
+        &[],
+        |mode, _is_jit| RunConfig {
+            mode,
+            initial_grants: vec![InitialGrant {
+                name: "addrspace".into(),
+                kind: GrantKind::AddressSpace {
+                    base: 0,
+                    size: u64::MAX,
+                },
+            }],
+            ..RunConfig::default()
+        },
+        |label, out| {
+            assert_eq!(
+                out.exit,
+                ContextExit::Trapped(Trap::MemoryFault),
+                "{label}: store to RO SharedRegion mapping must trap MemoryFault"
+            );
+        },
+    );
+
+    // Part 4: Cross-engine durable freeze/thaw preserves both `sealed_write` and RO handle attenuation.
+    let dur_src = parse(
+        r#"
+memory 20 shadow 49152 65536
+type 0 () -> (i64)
+type 1 interface { checkpoint: 0 }
+import 0 interface "host_snap" 1
+data 32768 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vpa = i64.const 32768
+  vla = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vpa, vla)
+  v64k = i64.const 65536
+  vz = i64.const 0
+  vwin1 = i64.const 131072
+  vwin2 = i64.const 196608
+  vrw = i32.const 3
+  vro_p = i32.const 1
+
+  ; Region A: write 777, unmap RW, seal_write(), remap RO at win1.
+  vreg_a = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vm_a1 = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg_a (vwin1, vz, v64k, vrw)
+  v777 = i64.const 777
+  i64.store vwin1 v777
+  vu_a = call.cap 4 1 (i64, i64) -> (i64) vreg_a (vwin1, v64k)
+  vs_a = call.cap 4 7 () -> (i64) vreg_a ()
+  vm_a_ro = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg_a (vwin1, vz, v64k, vro_p)
+
+  ; Region B: keep unsealed, mint attenuated RO handle `vro_b`.
+  vreg_b = call.cap 3 4 (i64) -> (i32) vas (v64k)
+  vro_b64 = call.cap 4 6 () -> (i64) vreg_b ()
+  vro_b = i32.wrap_i64 vro_b64
+
+  ; Freeze here!
+  vchk = call.import 0.checkpoint ()
+
+  ; After thaw:
+  ; 1. Region A is STILL sealed: RW map on `vreg_a` returns -EACCES (-13); RO read at win1 is 777.
+  ve_a = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg_a (vwin2, vz, v64k, vrw)
+  vval_a = i64.load vwin1
+  ; 2. `vro_b` is STILL attenuated RO: RW map returns -EACCES (-13), while `vreg_b` RW map succeeds (0)!
+  ve_b_ro = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vro_b (vwin2, vz, v64k, vrw)
+  vok_b_rw = call.cap 4 0 (i64, i64, i64, i32) -> (i64) vreg_b (vwin2, vz, v64k, vrw)
+
+  ; Expected: 777 - (-13) - (-13) + 0 = 803
+  vt1 = i64.sub vval_a ve_a
+  vt2 = i64.sub vt1 ve_b_ro
+  vt3 = i64.add vt2 vok_b_rw
+  return vt3
+}
+}
+"#,
+    );
+    let dur = transform_module_assume_confined(&dur_src).expect("durable transform");
+    temen_verify::verify_module(&dur).expect("verify durable");
+    let digest = module_digest(&dur);
+    let make_freeze_cfg = |mode: RunMode| {
+        let cap = FreezeOnCallCap::new(true);
+        let cap_ctl = Arc::clone(&cap);
+        let mut router = CapRouter::new();
+        router.route_type(100, cap);
+        RunConfig {
+            mode,
+            caps: Arc::new(router),
+            on_domain_created: Some(Arc::new(move |_id, ctl| {
+                *cap_ctl.ctl.lock().unwrap() = Some(ctl);
+            })),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "host_snap".into(),
+                    kind: GrantKind::Host {
+                        type_id: 100,
+                        inner_handle: 0,
+                    },
+                },
+                InitialGrant {
+                    name: "addrspace".into(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: u64::MAX,
+                    },
+                },
+            ],
+            ..RunConfig::default()
+        }
+    };
+    let make_thaw_cfg = |mode: RunMode| {
+        let mut router = CapRouter::new();
+        router.route_type(100, FreezeOnCallCap::new(false));
+        RunConfig {
+            mode,
+            caps: Arc::new(router),
+            initial_grants: vec![InitialGrant {
+                name: "host_snap".into(),
+                kind: GrantKind::Host {
+                    type_id: 100,
+                    inner_handle: 0,
+                },
+            }],
+            ..RunConfig::default()
+        }
+    };
+
+    let bc_eng = compile_bytecode(&dur).expect("compile bc");
+    let snap_bc = run(
+        bc_eng.clone(),
+        0,
+        &[],
+        make_freeze_cfg(RunMode::Cooperative),
+    )
+    .snapshot
+    .expect("bc freeze snapshot");
+    let thawed_bc = thaw(
+        bc_eng.clone(),
+        digest,
+        0,
+        &snap_bc,
+        make_thaw_cfg(RunMode::Cooperative),
+    )
+    .expect("thaw bc->bc");
+    assert_eq!(thawed_bc.exit, ContextExit::Returned(vec![803]));
+
+    #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+    {
+        let clif_eng = compile_cranelift(&dur).expect("compile clif");
+        let thawed_clif = thaw(
+            clif_eng.clone(),
+            digest,
+            0,
+            &snap_bc,
+            make_thaw_cfg(RunMode::Parallel),
+        )
+        .expect("thaw bc->clif");
+        assert_eq!(thawed_clif.exit, ContextExit::Returned(vec![803]));
+
+        let snap_clif = run(clif_eng, 0, &[], make_freeze_cfg(RunMode::Parallel))
+            .snapshot
+            .expect("clif freeze snapshot");
+        let thawed_back = thaw(
+            bc_eng,
+            digest,
+            0,
+            &snap_clif,
+            make_thaw_cfg(RunMode::Cooperative),
+        )
+        .expect("thaw clif->bc");
+        assert_eq!(thawed_back.exit, ContextExit::Returned(vec![803]));
+    }
+}

@@ -215,6 +215,11 @@ impl<T> Table<T> {
         self.slots.iter().all(|s| s.entry.is_none())
     }
 
+    /// Number of free slots available to issue before reaching [`SLOTS`] (`#3269`).
+    pub fn free_slots(&self) -> usize {
+        (SLOTS - self.slots.len()) + self.slots.iter().filter(|s| s.entry.is_none()).count()
+    }
+
     /// Each slot's counter, in slot order up to the last slot that ever issued: the half of the table
     /// its live entries do not carry. A freeze carries it, so after a thaw a spent handle stays spent
     /// rather than reading as a forgery, and the next issue into a slot gives the handle the
@@ -317,5 +322,16 @@ mod tests {
         t.slot_mut(3);
         assert!(t.generations().is_empty());
         assert!(t.is_idle());
+    }
+
+    #[test]
+    fn free_slots_tracks_issues_and_retires() {
+        let mut t = Table::new();
+        assert_eq!(t.free_slots(), SLOTS);
+        let _a = t.issue('a').unwrap();
+        let _b = t.issue('b').unwrap();
+        assert_eq!(t.free_slots(), SLOTS - 2);
+        t.retire(0);
+        assert_eq!(t.free_slots(), SLOTS - 1);
     }
 }

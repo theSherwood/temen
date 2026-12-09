@@ -40,6 +40,31 @@ enum RegionStorage {
     External(Arc<dyn SharedBacking>),
 }
 
+#[derive(Default)]
+struct SealState {
+    sealed: bool,
+    active_write_pages: u64,
+    active_posts: u64,
+}
+
+struct RegionPostLeaseInner {
+    seal: Arc<Mutex<SealState>>,
+}
+
+impl Drop for RegionPostLeaseInner {
+    fn drop(&mut self) {
+        let mut st = self.seal.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_posts = st.active_posts.saturating_sub(1);
+    }
+}
+
+/// RAII lease held by a live `cap_id::POST` doorbell (or armed notifier) so `SharedRegion.seal_write()`
+/// cannot seal a region while any writer doorbell can still mutate it (`#3272`).
+#[derive(Clone)]
+pub struct RegionPostLease {
+    _inner: Arc<RegionPostLeaseInner>,
+}
+
 /// Live §13 `SharedRegion` backing owned by `temen-runtime` (`Arc`-shared across mappings,
 /// `RegionPost`s, detached children, and fork twins).
 pub struct RuntimeSharedRegion {
@@ -47,6 +72,7 @@ pub struct RuntimeSharedRegion {
     region_id: u64,
     mem_space: MemSpaceId,
     outside_writers: bool,
+    seal: Arc<Mutex<SealState>>,
     _refund: Option<BudgetRefund>,
 }
 
@@ -94,6 +120,7 @@ impl RuntimeSharedRegion {
             region_id,
             mem_space,
             outside_writers: false,
+            seal: Arc::new(Mutex::new(SealState::default())),
             _refund: Some(refund),
         }))
     }
@@ -111,6 +138,7 @@ impl RuntimeSharedRegion {
             region_id,
             mem_space,
             outside_writers,
+            seal: Arc::new(Mutex::new(SealState::default())),
             _refund: None,
         }))
     }
@@ -131,6 +159,7 @@ impl RuntimeSharedRegion {
             region_id,
             mem_space,
             outside_writers,
+            seal: Arc::new(Mutex::new(SealState::default())),
             _refund: None,
         }))
     }
@@ -148,6 +177,7 @@ impl RuntimeSharedRegion {
             region_id,
             mem_space,
             outside_writers,
+            seal: Arc::new(Mutex::new(SealState::default())),
             _refund: None,
         })
     }
@@ -163,6 +193,7 @@ impl RuntimeSharedRegion {
             region_id,
             mem_space,
             outside_writers,
+            seal: Arc::new(Mutex::new(SealState::default())),
             _refund: None,
         })
     }
@@ -174,6 +205,49 @@ impl RuntimeSharedRegion {
         off <= u64::from(u32::MAX)
             && off.is_multiple_of(8)
             && off.checked_add(12).is_some_and(|e| e <= self.len())
+    }
+
+    /// True once `seal_write()` (`F_SEAL_WRITE`) has permanently sealed this backing against writes.
+    pub fn is_write_sealed(&self) -> bool {
+        self.seal.lock().unwrap_or_else(|e| e.into_inner()).sealed
+    }
+
+    /// Permanently seal this backing against future writes (`F_SEAL_WRITE` semantics, `#3272`).
+    ///
+    /// Returns `Ok(())` if sealed (or already sealed), or `Err(errno::EBUSY)` if external host
+    /// writers exist or any live writable mapping or `RegionPost` doorbell still references it.
+    pub fn try_seal_write(&self) -> Result<(), i64> {
+        if self.outside_writers {
+            return Err(temen_ir::errno::EBUSY);
+        }
+        let mut st = self.seal.lock().unwrap_or_else(|e| e.into_inner());
+        if st.sealed {
+            return Ok(());
+        }
+        if st.active_write_pages > 0 || st.active_posts > 0 {
+            return Err(temen_ir::errno::EBUSY);
+        }
+        st.sealed = true;
+        Ok(())
+    }
+
+    /// Mark a freshly thawed region as write-sealed before attaching any handles or mappings.
+    pub(crate) fn seal_write_for_restore(&self) {
+        self.seal.lock().unwrap_or_else(|e| e.into_inner()).sealed = true;
+    }
+
+    /// Reserve a live `RegionPost` write lease, refusing with `-EACCES` if the region is sealed.
+    pub(crate) fn acquire_post_lease(&self) -> Result<RegionPostLease, i64> {
+        let mut st = self.seal.lock().unwrap_or_else(|e| e.into_inner());
+        if st.sealed {
+            return Err(temen_ir::errno::EACCES);
+        }
+        st.active_posts += 1;
+        Ok(RegionPostLease {
+            _inner: Arc::new(RegionPostLeaseInner {
+                seal: Arc::clone(&self.seal),
+            }),
+        })
     }
 }
 
@@ -199,6 +273,25 @@ impl SharedBacking for RuntimeSharedRegion {
     #[inline]
     fn outside_writers(&self) -> bool {
         self.outside_writers
+    }
+
+    fn retain_write_mapping_pages(&self, pages: u64) -> Result<(), i64> {
+        let mut st = self.seal.lock().unwrap_or_else(|e| e.into_inner());
+        if st.sealed {
+            return Err(temen_ir::errno::EACCES);
+        }
+        st.active_write_pages += pages;
+        Ok(())
+    }
+
+    fn retain_write_mapping_pages_unchecked(&self, pages: u64) {
+        let mut st = self.seal.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_write_pages += pages;
+    }
+
+    fn release_write_mapping_pages(&self, pages: u64) {
+        let mut st = self.seal.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_write_pages = st.active_write_pages.saturating_sub(pages);
     }
 
     #[inline]

@@ -1220,6 +1220,47 @@ impl Limits {
     }
 }
 
+type StdinSourceFn = dyn FnMut() -> Option<Vec<u8>> + Send;
+type StdoutTeeFn = dyn Fn(&[u8]) + Send + Sync;
+
+/// Lazy stdin refill callback for [`RunConfig::stdin_source`].
+///
+/// Invoked when the buffered stdin runs dry: `Some(bytes)` appends `bytes` (empty = EOF),
+/// `None` returns `-EAGAIN` so a non-blocking reader can park on an external wake capability.
+#[derive(Clone)]
+pub struct StdinSource(pub(crate) Arc<std::sync::Mutex<StdinSourceFn>>);
+
+impl StdinSource {
+    pub fn new(f: impl FnMut() -> Option<Vec<u8>> + Send + 'static) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(f)))
+    }
+}
+
+impl std::fmt::Debug for StdinSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StdinSource(..)")
+    }
+}
+
+/// Live stdout tap callback for [`RunConfig::stdout_tee`].
+///
+/// Invoked with each chunk written to the powerbox stdout stream as it is produced (in addition
+/// to the capture buffer returned in [`Run::stdout`]).
+#[derive(Clone)]
+pub struct StdoutTee(pub(crate) Arc<StdoutTeeFn>);
+
+impl StdoutTee {
+    pub fn new(f: impl Fn(&[u8]) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+}
+
+impl std::fmt::Debug for StdoutTee {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StdoutTee(..)")
+    }
+}
+
 /// How to run a powerbox entry: the resource [`Limits`], the guest's stdin, and an optional override of
 /// the module's declared window size (the "amount of memory available"). `Default` is the easy button —
 /// default limits, empty stdin, the module's own window, direct handoff on.
@@ -1227,6 +1268,10 @@ impl Limits {
 pub struct RunConfig {
     pub limits: Limits,
     pub stdin: Vec<u8>,
+    /// Optional lazy stdin refill source wired to `StdPowerbox::set_stdin_source`.
+    pub stdin_source: Option<StdinSource>,
+    /// Optional live stdout tee wired to `StdPowerbox::set_stdout_tee`.
+    pub stdout_tee: Option<StdoutTee>,
     /// Override the module's linear-memory window `size_log2` for this run (must be ≥ what the program
     /// needs, or the guest faults). `None` ⇒ the module's declared size.
     pub memory_size_log2: Option<u8>,
@@ -1259,6 +1304,8 @@ impl Default for RunConfig {
         Self {
             limits: Limits::default(),
             stdin: Vec::new(),
+            stdin_source: None,
+            stdout_tee: None,
             memory_size_log2: None,
             args: Vec::new(),
             env: Vec::new(),

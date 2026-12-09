@@ -314,7 +314,7 @@ pub enum CapResult {
     /// Mint a host-supplied [`temen_mem::SharedMem`] (e.g. `host_fs_mmap`'s `FS_MAP_REGION`) into
     /// the calling domain's powerbox as a §13 `SharedRegion` and return its handle.
     MintSharedRegion {
-        mem: temen_mem::SharedMem,
+        mem: Box<temen_mem::SharedMem>,
         outside_writers: bool,
     },
 }
@@ -416,6 +416,11 @@ pub trait CapHandler: Send + Sync {
     fn bind_pool(&self, _pool: temen_kernel::CapPool) -> Result<(), i64> {
         Ok(())
     }
+
+    /// Bind this capability handler to the root domain's [`DomainControl`] before execution starts
+    /// (and after thaw), so event-driven handlers returning [`CapOutcome::Park`] can wake parked
+    /// guest contexts via [`DomainControl::notify_object_all`] from external host threads.
+    fn bind_control(&self, _domain: DomainId, _ctl: DomainControl) {}
 }
 
 /// Default capability handler when no capabilities are granted: fails closed with `CapFault`.

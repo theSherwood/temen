@@ -1083,6 +1083,7 @@ pub(crate) fn try_run_instance_native_with_stdio(
             out.flush().ok();
         });
     }
+    apply_stdio_hooks(&setup.outputs.std_pb, config);
     let _pool = match PoolGuard::acquire(module) {
         Ok(p) => p,
         Err(e) => return Some(Err(e)),
@@ -1492,6 +1493,17 @@ enum RuntimeCoopDriver {
     Parallel(Box<ParallelRun>),
 }
 
+fn apply_stdio_hooks(std_pb: &StdPowerbox, config: &RunConfig) {
+    if let Some(ref src) = config.stdin_source {
+        let src = Arc::clone(&src.0);
+        std_pb.set_stdin_source(move || (src.lock().unwrap_or_else(|e| e.into_inner()))());
+    }
+    if let Some(ref tee) = config.stdout_tee {
+        let tee = Arc::clone(&tee.0);
+        std_pb.set_stdout_tee(move |bytes| (tee)(bytes));
+    }
+}
+
 impl RuntimeCoopSession {
     pub(crate) fn open(
         inst: &Instance,
@@ -1515,6 +1527,7 @@ impl RuntimeCoopSession {
             "session uses a legacy HostCap::custom closure not supported on temen-runtime"
                 .to_string()
         })?;
+        apply_stdio_hooks(&setup.outputs.std_pb, config);
         setup.cfg.external_wake = true;
         let hub = setup.cfg.declared_caps.clone();
         let engine = compile_bytecode(module).map_err(|_| {

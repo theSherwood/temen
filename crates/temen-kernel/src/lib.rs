@@ -45,7 +45,7 @@ pub use domain::{
     NoopLifecycleHooks,
 };
 pub use mem::{BackedRun, GuestMem, HostMemCaps, PageProt, PageRun, SharedBacking, SliceGuestMem};
-pub use serve::{ServeQueue, SvcReply, SvcReplySlot, SvcRequest, SVC_QUEUE_CAP};
+pub use serve::{ServeQueue, SvcNotifier, SvcReply, SvcReplySlot, SvcRequest, SVC_QUEUE_CAP};
 pub use temen_ir::Value;
 pub use trust::{
     is_valid_trust_path, TrustLabel, TrustPattern, TrustSet, MAX_TRUST_LIST_BYTES,

@@ -969,7 +969,7 @@ impl CapHandler for HostFsCapHandler {
                 };
                 return match temen_runtime::SharedMem::try_from_file(&o.file, len as usize) {
                     Ok(shm) => temen_runtime::CapResult::MintSharedRegion {
-                        mem: shm.with_guard(held),
+                        mem: Box::new(shm.with_guard(held)),
                         outside_writers: true,
                     },
                     Err(raw) => {
