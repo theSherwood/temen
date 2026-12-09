@@ -141,25 +141,38 @@ impl EmittedCode {
         ids: &[FuncId],
         resolve_import: &dyn Fn(&str) -> Option<cranelift_codegen::ir::Signature>,
         guest: &crate::validate::Guest,
-        callee: &dyn Fn(u32) -> Option<crate::validate::Contract>,
-        sret: &dyn Fn(usize) -> Option<u32>,
+        callee: &(dyn Fn(u32) -> Option<crate::validate::Contract> + Sync),
+        sret: &(dyn Fn(usize) -> Option<u32> + Sync),
     ) -> Result<Option<usize>, JitError> {
         let backend = |e: cranelift_module::ModuleError| JitError::Backend(e.to_string());
         let cc = module.isa().default_call_conv();
-        let mut checked = Vec::with_capacity(self.funcs.len());
-        let mut bytes = 0;
-        for (i, (f, &id)) in self.funcs.iter().zip(ids).enumerate() {
-            let mut relocs = Vec::with_capacity(f.relocs.len());
+        let n = self.funcs.len().min(ids.len());
+        let mut import_ids: std::collections::HashMap<&str, FuncId> =
+            std::collections::HashMap::new();
+        for f in &self.funcs[..n] {
             for r in &f.relocs {
-                let name = match &r.target {
-                    Target::Func(i) => ModuleRelocTarget::user(0, ids[*i as usize].as_u32()),
-                    Target::Import(name) => {
+                if let Target::Import(name) = &r.target {
+                    if !import_ids.contains_key(name.as_str()) {
                         let sig = resolve_import(name).ok_or_else(|| {
                             JitError::Backend(format!("kept code names {name}, which is not bound"))
                         })?;
                         let id = module
                             .declare_function(name, Linkage::Import, &sig)
                             .map_err(backend)?;
+                        import_ids.insert(name.as_str(), id);
+                    }
+                }
+            }
+        }
+        let check_one = |i: usize| -> Result<Option<crate::validate::CheckedCode<'_>>, JitError> {
+            let f = &self.funcs[i];
+            let id = ids[i];
+            let mut relocs = Vec::with_capacity(f.relocs.len());
+            for r in &f.relocs {
+                let name = match &r.target {
+                    Target::Func(idx) => ModuleRelocTarget::user(0, ids[*idx as usize].as_u32()),
+                    Target::Import(name) => {
+                        let id = import_ids[name.as_str()];
                         ModuleRelocTarget::user(0, id.as_u32())
                     }
                     Target::LibCall(name) => {
@@ -182,7 +195,7 @@ impl EmittedCode {
                 stack_args: callee(id.as_u32()).and_then(|c| c.pops),
                 sret_results: sret(i),
             };
-            let Ok(code) = crate::validate::check_bytes(
+            Ok(crate::validate::check_bytes(
                 f.align,
                 &f.bytes,
                 relocs,
@@ -190,14 +203,32 @@ impl EmittedCode {
                 callee,
                 cc,
                 frame,
-            ) else {
-                return Ok(None);
-            };
-            bytes += f.bytes.len();
-            checked.push((id, code));
+            )
+            .ok())
+        };
+
+        enum ReplayErr {
+            Fatal(JitError),
+            Rejected,
         }
-        for (id, code) in &checked {
-            crate::validate::define_checked(module, *id, code)?;
+        let checked = match crate::par_try_map(
+            n,
+            || (),
+            |i, _| match check_one(i) {
+                Ok(Some(code)) => Ok(code),
+                Ok(None) => Err(ReplayErr::Rejected),
+                Err(e) => Err(ReplayErr::Fatal(e)),
+            },
+        ) {
+            Ok(v) => v,
+            Err(ReplayErr::Rejected) => return Ok(None),
+            Err(ReplayErr::Fatal(e)) => return Err(e),
+        };
+
+        let mut bytes = 0;
+        for (i, code) in checked.iter().enumerate() {
+            bytes += self.funcs[i].bytes.len();
+            crate::validate::define_checked(module, ids[i], code)?;
         }
         Ok(Some(bytes))
     }
