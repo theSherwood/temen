@@ -9544,14 +9544,73 @@ pub extern "C" fn temen_durable_freeze(
         set(STATUS_UNSUPPORTED);
         return STATUS_UNSUPPORTED;
     };
-    let pb = temen_runtime::StdPowerbox::new(Vec::new());
-    pb.set_fixed_clock_ns(clock.max(0));
+    struct FreezeOnClock {
+        inner: std::sync::Arc<temen_runtime::StdPowerbox>,
+        ctl: std::sync::Mutex<Option<temen_kernel::DomainControl>>,
+        freeze: core::sync::atomic::AtomicBool,
+    }
+    impl temen_runtime::CapHandler for FreezeOnClock {
+        fn call(
+            &self,
+            domain: temen_kernel::DomainId,
+            ctx: temen_kernel::ContextId,
+            handle: i32,
+            type_id: u32,
+            op: u32,
+            args: &[i64],
+            mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> temen_kernel::CapOutcome {
+            if type_id == temen_ir::cap_id::CLOCK
+                && self
+                    .freeze
+                    .swap(false, core::sync::atomic::Ordering::AcqRel)
+            {
+                if let Some(ref ctl) = *self.ctl.lock().unwrap_or_else(|e| e.into_inner()) {
+                    ctl.trigger_freeze();
+                }
+            }
+            self.inner.call(domain, ctx, handle, type_id, op, args, mem)
+        }
+        fn call_ex(
+            &self,
+            domain: temen_kernel::DomainId,
+            ctx: temen_kernel::ContextId,
+            handle: i32,
+            type_id: u32,
+            op: u32,
+            args: &[i64],
+            mem: Option<&dyn temen_kernel::GuestMem>,
+        ) -> temen_runtime::CapResult {
+            if type_id == temen_ir::cap_id::CLOCK
+                && self
+                    .freeze
+                    .swap(false, core::sync::atomic::Ordering::AcqRel)
+            {
+                if let Some(ref ctl) = *self.ctl.lock().unwrap_or_else(|e| e.into_inner()) {
+                    ctl.trigger_freeze();
+                }
+            }
+            self.inner
+                .call_ex(domain, ctx, handle, type_id, op, args, mem)
+        }
+    }
+    let inner = temen_runtime::StdPowerbox::new(Vec::new());
+    inner.set_fixed_clock_ns(clock.max(0));
+    let pb = std::sync::Arc::new(FreezeOnClock {
+        inner,
+        ctl: std::sync::Mutex::new(None),
+        freeze: core::sync::atomic::AtomicBool::new(true),
+    });
+    let pb_cb = std::sync::Arc::clone(&pb);
     // Slot 0 = Clock (re-supplied by the thaw host), slot 1 = AddressSpace (restored at its pinned
     // slot from the durable snapshot artifact). Pass `(space_h, clk_h)` matching the guest entry.
     let clk_h = temen_ir::handles::pack(0, 1);
     let space_h = temen_ir::handles::pack(1, 1);
     let mut cfg = run_config(50_000_000);
     cfg.caps = pb;
+    cfg.on_domain_created = Some(std::sync::Arc::new(move |_id, ctl| {
+        *pb_cb.ctl.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctl);
+    }));
     cfg.reserved_size_log2 = Some(reserved_log2 as u8);
     cfg.module_digest = Some(temen_runtime::module_digest(&m));
     cfg.initial_grants = vec![

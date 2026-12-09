@@ -36,10 +36,9 @@ const benign = (t) => /Failed to load resource|status of 404/i.test(t);
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => { if (m.type() === 'error' && !benign(m.text())) errors.push(m.text()); });
 
-// The arena the guest declares, and its freeze word: context 0's region header, +16
-// (`ShadowArena::freeze_word`, #2518).
+// The arena the guest declares (`ShadowArena`, #2518); `temen_durable_freeze` triggers the
+// host-authorized freeze on the Clock capability call (#2940).
 const ARENA_BASE = 16448;
-const FREEZE_WORD = ARENA_BASE + 16;
 const GUEST_SRC = `memory 17 shadow ${ARENA_BASE} 65536
 func (i32, i32) -> (i64) {
 block 0 (v0: i32, v1: i32) {
@@ -50,9 +49,6 @@ block 0 (v0: i32, v1: i32) {
   vaddr = i64.const 143367
   vmark = i64.const 77
   i64.store vaddr vmark
-  vsa = i64.const ${FREEZE_WORD}
-  vsu = i32.const 1
-  i32.store vsa vsu
   vz = i32.const 0
   vc = call.cap 2 0 (i32) -> (i64) v1 (vz)
   vld = i64.load vaddr

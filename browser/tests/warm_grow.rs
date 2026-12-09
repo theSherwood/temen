@@ -176,7 +176,6 @@ fn an_eval_leaves_nothing_above_the_brk_for_the_next() {
 fn durable_freeze_thaw_replays_clock_and_grown_page() {
     let _g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let arena_base: u64 = 16448;
-    let freeze_word = arena_base + 16;
     let src = format!(
         r#"memory 17 shadow {arena_base} 65536
 func (i32, i32) -> (i64) {{
@@ -188,9 +187,6 @@ block 0 (v0: i32, v1: i32) {{
   vaddr = i64.const 143367
   vmark = i64.const 77
   i64.store vaddr vmark
-  vsa = i64.const {freeze_word}
-  vsu = i32.const 1
-  i32.store vsa vsu
   vz = i32.const 0
   vc = call.cap 2 0 (i32) -> (i64) v1 (vz)
   vld = i64.load vaddr
