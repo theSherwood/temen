@@ -6,7 +6,7 @@
 //! the `temen-runtime` path.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use temen_ir::cap_id;
@@ -88,11 +88,29 @@ pub struct PosixHooks {
     world: Arc<Mutex<World>>,
     proc_: Arc<Mutex<Proc>>,
     pid: i32,
+    /// The `DomainId` of the POSIX process that owns this [`PosixHooks`]. Detached §14 child
+    /// domains (`Instantiator.spawn`) inherit their parent's `hooks` Arc, so their exits arrive
+    /// here with a different `DomainId` and must be ignored.
+    owner_domain: AtomicU32,
 }
 
 impl PosixHooks {
     fn new(world: Arc<Mutex<World>>, proc_: Arc<Mutex<Proc>>, pid: i32) -> Arc<PosixHooks> {
-        Arc::new(PosixHooks { world, proc_, pid })
+        Self::for_domain(world, proc_, pid, DomainId(0))
+    }
+
+    fn for_domain(
+        world: Arc<Mutex<World>>,
+        proc_: Arc<Mutex<Proc>>,
+        pid: i32,
+        owner: DomainId,
+    ) -> Arc<PosixHooks> {
+        Arc::new(PosixHooks {
+            world,
+            proc_,
+            pid,
+            owner_domain: AtomicU32::new(owner.0),
+        })
     }
 }
 
@@ -154,11 +172,21 @@ impl LifecycleHooks for PosixHooks {
             .restart_ok
     }
 
-    fn on_domain_exit(&self, _domain: DomainId, exit: &ContextExit) {
+    fn on_domain_exit(&self, domain: DomainId, exit: &ContextExit) {
+        if domain.0 != self.owner_domain.load(Ordering::Acquire) {
+            return;
+        }
         let (term_sig, pgid, ppid, dropped_fds, dropped_dirs) = {
             let mut c = self.proc_.lock().unwrap_or_else(|e| e.into_inner());
-            let fds = std::mem::take(&mut c.fds);
-            let dirs = std::mem::take(&mut c.dirs);
+            // Only non-root child processes transitioning `Live -> Zombie` drop their open
+            // descriptors here (`#2885`, `#2894`); the root process (`pid == 1`) keeps `fds`
+            // intact until the embedder drops `Posix` so durable freeze (`Posix::capture_state`)
+            // can snapshot open descriptors after `run()` returns.
+            let (fds, dirs) = if self.pid != 1 {
+                (std::mem::take(&mut c.fds), std::mem::take(&mut c.dirs))
+            } else {
+                (Vec::new(), Vec::new())
+            };
             (c.term_sig, c.pgid, c.ppid, fds, dirs)
         };
         drop(dropped_fds);
@@ -316,7 +344,7 @@ fn make_rt_fork_factory(
     fallback: Option<Arc<dyn CapHandler>>,
 ) -> TwinFactory {
     Box::new(
-        move |pid: i32, _dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
+        move |pid: i32, dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
             let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
             if w.procs.len() >= PID_MAX {
                 return None;
@@ -329,7 +357,8 @@ fn make_rt_fork_factory(
             w.procs.insert(pid, ProcEntry::Live(Arc::clone(&child_arc)));
             drop(w);
 
-            let hooks = PosixHooks::new(Arc::clone(&world), Arc::clone(&child_arc), pid);
+            let hooks =
+                PosixHooks::for_domain(Arc::clone(&world), Arc::clone(&child_arc), pid, dom);
             let posix_caps =
                 PosixCapHandler::with_fallback(Arc::clone(&world), child_arc, fallback.clone());
             let caps = wrap_with_fallback(posix_caps, fallback.clone());
@@ -801,7 +830,7 @@ impl PosixCapHandler {
         let minted_for_factory = Arc::clone(&minted_slot);
         let fallback_for_factory = self.fallback.clone();
         let fork_factory: TwinFactory = Box::new(
-            move |pid: i32, _dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
+            move |pid: i32, dom: DomainId, ctl: DomainControl, _waits: Arc<WaitIndex>| {
                 let mut child = staged_child
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -819,8 +848,12 @@ impl PosixCapHandler {
                 }
                 *minted_for_factory.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Arc::clone(&child_arc));
-                let hooks =
-                    PosixHooks::new(Arc::clone(&world_for_factory), Arc::clone(&child_arc), pid);
+                let hooks = PosixHooks::for_domain(
+                    Arc::clone(&world_for_factory),
+                    Arc::clone(&child_arc),
+                    pid,
+                    dom,
+                );
                 let posix_caps = PosixCapHandler::with_fallback(
                     Arc::clone(&world_for_factory),
                     child_arc,
@@ -947,7 +980,8 @@ impl Posix {
     /// capability (binding `__px_*` imports automatically across root, `execve`, and `pspawn`),
     /// the root domain's [`DomainControl`] wiring, and `external_wake` when a terminal is active.
     pub fn configure_run(&self, cfg: &mut RunConfig) {
-        cfg.hooks = self.runtime_hooks();
+        let root_hooks = self.runtime_hooks();
+        cfg.hooks = Arc::clone(&root_hooks) as Arc<dyn LifecycleHooks>;
         let prev_caps = Arc::clone(&cfg.caps);
         let posix_caps = PosixCapHandler::with_fallback(
             Arc::clone(&self.world),
@@ -992,6 +1026,7 @@ impl Posix {
         let root = Arc::clone(&self.root);
         let prev_cb = cfg.on_domain_created.take();
         cfg.on_domain_created = Some(Arc::new(move |dom_id, ctl| {
+            root_hooks.owner_domain.store(dom_id.0, Ordering::Release);
             {
                 let mut p = root.lock().unwrap_or_else(|e| e.into_inner());
                 p.core_task = true;
