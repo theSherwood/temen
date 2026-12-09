@@ -952,32 +952,32 @@ impl CapHandler for HostFsCapHandler {
 
     fn call_ex(
         &self,
-        domain: DomainId,
-        ctx: ContextId,
-        handle: i32,
-        type_id: u32,
+        _domain: DomainId,
+        _ctx: ContextId,
+        _handle: i32,
+        _type_id: u32,
         op: u32,
         args: &[i64],
         mem: Option<&dyn GuestMem>,
     ) -> temen_runtime::CapResult {
         if op == FS_MAP_REGION {
             if !self.allow_map_region {
-                return temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![EINVAL]));
+                return temen_runtime::CapResult::ready1(EINVAL);
             }
             let a = |i: usize| args.get(i).copied().unwrap_or(0);
             let (fd, foff, len) = (a(0), a(1), a(2));
             if foff != 0 || len <= 0 {
-                return temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![EINVAL]));
+                return temen_runtime::CapResult::ready1(EINVAL);
             }
             let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
             let Some(Some(o)) = st.open.get(fd as usize) else {
-                return temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![EBADF]));
+                return temen_runtime::CapResult::ready1(EBADF);
             };
             #[cfg(unix)]
             {
                 let held = match Descriptor::take() {
                     Ok(d) => d,
-                    Err(e) => return temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![e])),
+                    Err(e) => return temen_runtime::CapResult::ready1(e),
                 };
                 return match temen_runtime::SharedMem::try_from_file(&o.file, len as usize) {
                     Ok(shm) => temen_runtime::CapResult::MintSharedRegion {
@@ -986,17 +986,22 @@ impl CapHandler for HostFsCapHandler {
                     },
                     Err(raw) => {
                         let e = io_errno(&std::io::Error::from_raw_os_error(raw));
-                        temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![e]))
+                        temen_runtime::CapResult::ready1(e)
                     }
                 };
             }
             #[cfg(not(unix))]
             {
                 let _ = (o, len);
-                return temen_runtime::CapResult::Kernel(CapOutcome::Ready(vec![EINVAL]));
+                return temen_runtime::CapResult::ready1(EINVAL);
             }
         }
-        temen_runtime::CapResult::Kernel(self.call(domain, ctx, handle, type_id, op, args, mem))
+        let r = self
+            .st
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle(op, args, mem);
+        temen_runtime::CapResult::ready1(r)
     }
 
     fn bind_pool(&self, pool: CapPool) -> Result<(), i64> {

@@ -16,9 +16,9 @@ use temen_jit::kernel_engine::{
 use temen_kernel::wait::RegisteredPark;
 use temen_kernel::{
     CapOutcome, CarrierId, ContextExit, ContextId, ContextKind, FiberResumeClaim, FuelCell,
-    LaneGuard, ParkDecision, PollAction, PollFlags, Trap, TypeId, WaitKey, WaitSlot, WaiterSpec,
-    WakeReason, ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED, FIBER_SUSPENDED, WAIT_NOT_EQUAL,
-    WAIT_OK, WAIT_TIMED_OUT,
+    GuestMem, LaneGuard, ParkDecision, PollAction, PollFlags, Trap, TypeId, WaitKey, WaitSlot,
+    WaiterSpec, WakeReason, ERRNO_EBADF, FIBER_PARKED, FIBER_RETURNED, FIBER_SUSPENDED,
+    WAIT_NOT_EQUAL, WAIT_OK, WAIT_TIMED_OUT,
 };
 
 use crate::driver::{
@@ -27,7 +27,7 @@ use crate::driver::{
 };
 use crate::powerbox::{
     dispatch_cap_call, execute_fork_cranelift, execute_replace_image, execute_spawn_process,
-    DispatchOutcome,
+    try_fast_cap_call, DispatchOutcome, FastCapOutcome,
 };
 use crate::{CapResult, Engine};
 
@@ -59,6 +59,11 @@ type PendingServePark = (WaitKey, Arc<WaitSlot>, Option<Deadline>, bool);
 
 std::thread_local! {
     static CARRIER: RefCell<Option<CarrierFrame>> = const { RefCell::new(None) };
+    /// `const`-initialized `Copy` mirror of `(carrier_id, top_ctx, top_kind)` so
+    /// `CraneliftBridge::cap_call` reads the active context in 3 instructions with zero `RefCell`
+    /// borrow checks and zero TLS destructor registration (`#2954`).
+    static CURRENT_CTX_FAST: Cell<(CarrierId, ContextId, ContextKind)> =
+        const { Cell::new((CarrierId(0), ContextId(0), ContextKind::Root)) };
     /// `true` while executing an external held-domain activation with a finite caller-lent fuel
     /// budget: fuel refills must trap `OutOfFuel` rather than drawing from `DomainWorld.budgets`,
     /// and Carrier parks must preserve `fuel.remaining` untouched.
@@ -130,23 +135,21 @@ impl Drop for ExternalFuelLoanGuard {
     }
 }
 
+#[inline]
 fn current_carrier_id() -> CarrierId {
-    CARRIER.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map(|f| f.carrier_id)
-            .unwrap_or(CarrierId(0))
-    })
+    CURRENT_CTX_FAST.with(Cell::get).0
 }
 
+#[inline]
 fn current_ctx_and_kind() -> (ContextId, ContextKind) {
-    CARRIER.with(|c| {
-        c.borrow()
-            .as_ref()
-            .and_then(|f| f.ctx_stack.last().copied())
-            .map(|(ctx, kind, _)| (ctx, kind))
-            .unwrap_or((ContextId(0), ContextKind::Root))
-    })
+    let (_, ctx, kind) = CURRENT_CTX_FAST.with(Cell::get);
+    (ctx, kind)
+}
+
+/// Read `(carrier_id, ctx, kind)` from the `const` `Copy` TLS mirror in 3 instructions.
+#[inline]
+fn current_carrier_ctx_and_kind() -> (CarrierId, ContextId, ContextKind) {
+    CURRENT_CTX_FAST.with(Cell::get)
 }
 
 fn current_durable_slot() -> Option<u32> {
@@ -162,6 +165,7 @@ fn push_ctx(ctx: ContextId, kind: ContextKind, durable_slot: Option<u32>) {
     CARRIER.with(|c| {
         if let Some(ref mut f) = *c.borrow_mut() {
             f.ctx_stack.push((ctx, kind, durable_slot));
+            CURRENT_CTX_FAST.with(|fast| fast.set((f.carrier_id, ctx, kind)));
         }
     });
 }
@@ -174,6 +178,12 @@ fn pop_fiber_ctx() {
     CARRIER.with(|c| {
         if let Some(ref mut f) = *c.borrow_mut() {
             let _ = f.ctx_stack.pop();
+            let (ctx, kind) = f
+                .ctx_stack
+                .last()
+                .map(|&(ctx, kind, _)| (ctx, kind))
+                .unwrap_or((ContextId(0), ContextKind::Root));
+            CURRENT_CTX_FAST.with(|fast| fast.set((f.carrier_id, ctx, kind)));
         }
     });
 }
@@ -193,6 +203,7 @@ impl Drop for CarrierGuard {
         CARRIER.with(|c| {
             *c.borrow_mut() = None;
         });
+        CURRENT_CTX_FAST.with(|fast| fast.set((CarrierId(0), ContextId(0), ContextKind::Root)));
     }
 }
 
@@ -212,6 +223,7 @@ fn install_carrier(
             lane,
         });
     });
+    CURRENT_CTX_FAST.with(|fast| fast.set((carrier_id, ctx, kind)));
     CarrierGuard
 }
 
@@ -257,17 +269,40 @@ struct CraneliftBridge {
     held_gate: Option<Arc<HeldGate>>,
     /// Tracks whether this activation currently holds `held_gate.busy`.
     owns_held_busy: Arc<AtomicBool>,
+    /// Cached `(image_epoch, kernel_mem)` snapshotted at construction so `cap_call` passes
+    /// `Option<&dyn GuestMem>` with zero `image.read()` and zero `Arc::clone`/`drop` (`#2954`).
+    cached_image_epoch: u64,
+    cached_kmem: Option<Arc<KernelMemory>>,
 }
 
 impl CraneliftBridge {
     fn new(world: Arc<DomainWorld>) -> CraneliftBridge {
         let fuel_world = Arc::clone(&world);
+        Self::new_with(
+            world,
+            fuel_world,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn new_with(
+        world: Arc<DomainWorld>,
+        fuel_world: Arc<DomainWorld>,
+        single_busy: Option<Arc<AtomicBool>>,
+        held_gate: Option<Arc<HeldGate>>,
+        owns_held_busy: Arc<AtomicBool>,
+    ) -> CraneliftBridge {
+        let (cached_image_epoch, cached_kmem) = world.kernel_mem_with_epoch();
         CraneliftBridge {
             world,
             fuel_world,
-            single_busy: None,
-            held_gate: None,
-            owns_held_busy: Arc::new(AtomicBool::new(false)),
+            single_busy,
+            held_gate,
+            owns_held_busy,
+            cached_image_epoch,
+            cached_kmem,
         }
     }
 
@@ -1451,55 +1486,171 @@ impl KernelBridge for CraneliftBridge {
         fuel: &mut FuelCell,
         carrier_tls: &mut i64,
     ) -> Result<BridgeCapOutcome, Trap> {
-        let (ctx, kind) = current_ctx_and_kind();
-        let carrier_id = current_carrier_id();
-        loop {
-            let mem_arc = self.world.guest_mem_arc();
-            let cap_res = match dispatch_cap_call(
-                &self.world,
-                carrier_id,
-                ctx,
-                kind,
-                handle,
-                type_id,
-                op,
-                args,
-                results.len() as u8,
-                fuel,
-                carrier_tls,
-                true,
-                mem_arc.as_deref(),
-            ) {
-                DispatchOutcome::InvokeJitUnit { unit } => {
-                    let tramp = unit
-                        .code
-                        .as_cranelift()
-                        .map(|c| c.entry_trampoline_addr())
-                        .ok_or(Trap::CapFault)?;
-                    let got = self
-                        .world
-                        .kernel_fn_table()
-                        .map_or(KernelGotHandle::NULL, |t| t.unit_got(unit.unit_id));
+        let (carrier_id, ctx, kind) = current_carrier_ctx_and_kind();
+        let slow_mem;
+        let mem_ref: Option<&dyn GuestMem> = if self.world.image_epoch() == self.cached_image_epoch
+        {
+            self.cached_kmem
+                .as_deref()
+                .filter(|km| km.window_size() > 0)
+                .map(|km| km as &dyn GuestMem)
+        } else {
+            slow_mem = self.world.guest_mem_arc();
+            slow_mem.as_deref()
+        };
+        if let Some(fast) = try_fast_cap_call(
+            &self.world,
+            ctx,
+            handle,
+            type_id,
+            op,
+            args,
+            results,
+            mem_ref,
+        ) {
+            match fast {
+                FastCapOutcome::Ready => {
+                    let pf = self.world.domain.poll_flags();
+                    if pf.0 != 0 {
+                        self.cap_call_post_poll(pf, fuel)?;
+                    }
+                    return Ok(BridgeCapOutcome::Ready);
+                }
+                FastCapOutcome::InvokeUnit { tramp, got } => {
                     return Ok(BridgeCapOutcome::InvokeUnit {
                         tramp,
                         args_offset: 1,
                         got,
                     });
                 }
-                DispatchOutcome::CloneCaller {
-                    server,
-                    twin_domain,
-                    reply_orig,
-                    ..
-                } => {
-                    if let Some(srv) = self.world.runtime.world_of(server) {
-                        srv.abandon_serve_twin(twin_domain.0 as i32);
-                    }
-                    CapResult::Kernel(CapOutcome::Ready(vec![
-                        reply_orig.unwrap_or(temen_ir::errno::ENOSYS)
-                    ]))
+                FastCapOutcome::Trap(t) => return Err(t),
+                FastCapOutcome::Deferred(res) => {
+                    return self.cap_call_slow(
+                        Some(*res),
+                        carrier_id,
+                        ctx,
+                        kind,
+                        handle,
+                        type_id,
+                        op,
+                        args,
+                        results,
+                        upcall_depth,
+                        fuel,
+                        carrier_tls,
+                    );
                 }
-                DispatchOutcome::Result(res) => res,
+            }
+        }
+        self.cap_call_slow(
+            None,
+            carrier_id,
+            ctx,
+            kind,
+            handle,
+            type_id,
+            op,
+            args,
+            results,
+            upcall_depth,
+            fuel,
+            carrier_tls,
+        )
+    }
+
+    fn demand_page_miss(&self, off: u64, len: u64, flags: u64) -> Result<(), Trap> {
+        self.demand_page_miss_impl(off, len, flags)
+    }
+}
+
+impl CraneliftBridge {
+    #[cold]
+    #[inline(never)]
+    fn cap_call_post_poll(&self, pf: PollFlags, fuel: &mut FuelCell) -> Result<(), Trap> {
+        if pf.contains(PollFlags::FREEZE) {
+            self.world.trigger_window_freeze();
+        }
+        if pf.contains(PollFlags::PAUSED) {
+            self.wait_pause_gate(fuel)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn cap_call_slow(
+        &self,
+        mut pending_res: Option<CapResult>,
+        carrier_id: CarrierId,
+        ctx: ContextId,
+        kind: ContextKind,
+        handle: i32,
+        type_id: u32,
+        op: u32,
+        args: &[i64],
+        results: &mut [i64],
+        upcall_depth: u32,
+        fuel: &mut FuelCell,
+        carrier_tls: &mut i64,
+    ) -> Result<BridgeCapOutcome, Trap> {
+        loop {
+            let cap_res = if let Some(res) = pending_res.take() {
+                res
+            } else {
+                let slow_mem;
+                let mem_ref: Option<&dyn GuestMem> =
+                    if self.world.image_epoch() == self.cached_image_epoch {
+                        self.cached_kmem
+                            .as_deref()
+                            .filter(|km| km.window_size() > 0)
+                            .map(|km| km as &dyn GuestMem)
+                    } else {
+                        slow_mem = self.world.guest_mem_arc();
+                        slow_mem.as_deref()
+                    };
+                match dispatch_cap_call(
+                    &self.world,
+                    carrier_id,
+                    ctx,
+                    kind,
+                    handle,
+                    type_id,
+                    op,
+                    args,
+                    results.len() as u8,
+                    fuel,
+                    carrier_tls,
+                    true,
+                    mem_ref,
+                ) {
+                    DispatchOutcome::InvokeJitUnit { unit, got } => {
+                        let tramp = unit
+                            .code
+                            .as_cranelift()
+                            .map(|c| c.entry_trampoline_addr())
+                            .ok_or(Trap::CapFault)?;
+                        return Ok(BridgeCapOutcome::InvokeUnit {
+                            tramp,
+                            args_offset: 1,
+                            got,
+                        });
+                    }
+                    DispatchOutcome::CloneCaller {
+                        server,
+                        twin_domain,
+                        reply_orig,
+                        ..
+                    } => {
+                        if let Some(srv) = self.world.runtime.world_of(server) {
+                            srv.abandon_serve_twin(twin_domain.0 as i32);
+                        }
+                        CapResult::Kernel(CapOutcome::Ready(vec![
+                            reply_orig.unwrap_or(temen_ir::errno::ENOSYS)
+                        ]))
+                    }
+                    DispatchOutcome::Result(res) => res,
+                }
             };
             match cap_res {
                 CapResult::ReplaceImage(plan) => match execute_replace_image(&self.world, *plan) {
@@ -1565,25 +1716,36 @@ impl KernelBridge for CraneliftBridge {
                     unreachable!("powerbox-resolved CapResult escaped dispatch")
                 }
                 CapResult::ReadyInline(vals, len) => {
-                    self.world.maybe_activate_pending_freeze();
-                    results.fill(0);
-                    let n = usize::from(len).min(vals.len());
-                    for (dst, &src) in results.iter_mut().zip(vals[..n].iter()) {
-                        *dst = src;
+                    let n = usize::from(len).min(vals.len()).min(results.len());
+                    results[..n].copy_from_slice(&vals[..n]);
+                    if n < results.len() {
+                        results[n..].fill(0);
                     }
-                    if self.world.domain.is_paused() {
-                        self.wait_pause_gate(fuel)?;
+                    let pf = self.world.domain.poll_flags();
+                    if pf.0 != 0 {
+                        if pf.contains(PollFlags::FREEZE) {
+                            self.world.trigger_window_freeze();
+                        }
+                        if pf.contains(PollFlags::PAUSED) {
+                            self.wait_pause_gate(fuel)?;
+                        }
                     }
                     return Ok(BridgeCapOutcome::Ready);
                 }
                 CapResult::Kernel(CapOutcome::Ready(vals)) => {
-                    self.world.maybe_activate_pending_freeze();
-                    results.fill(0);
-                    for (dst, &src) in results.iter_mut().zip(vals.iter()) {
-                        *dst = src;
+                    let n = vals.len().min(results.len());
+                    results[..n].copy_from_slice(&vals[..n]);
+                    if n < results.len() {
+                        results[n..].fill(0);
                     }
-                    if self.world.domain.is_paused() {
-                        self.wait_pause_gate(fuel)?;
+                    let pf = self.world.domain.poll_flags();
+                    if pf.0 != 0 {
+                        if pf.contains(PollFlags::FREEZE) {
+                            self.world.trigger_window_freeze();
+                        }
+                        if pf.contains(PollFlags::PAUSED) {
+                            self.wait_pause_gate(fuel)?;
+                        }
                     }
                     return Ok(BridgeCapOutcome::Ready);
                 }
@@ -1784,7 +1946,7 @@ impl KernelBridge for CraneliftBridge {
         }
     }
 
-    fn demand_page_miss(&self, off: u64, len: u64, flags: u64) -> Result<(), Trap> {
+    fn demand_page_miss_impl(&self, off: u64, len: u64, flags: u64) -> Result<(), Trap> {
         if len == 0 {
             return Ok(());
         }
@@ -2061,13 +2223,13 @@ pub(crate) fn run_cranelift_inline(
             .as_ref()
             .expect("Engine::Cranelift initializes KernelMemory"),
     );
-    let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge {
-        world: Arc::clone(target_world),
-        fuel_world: Arc::clone(fuel_world),
-        single_busy: single_busy.cloned(),
-        held_gate: None,
-        owns_held_busy: Arc::new(AtomicBool::new(false)),
-    });
+    let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge::new_with(
+        Arc::clone(target_world),
+        Arc::clone(fuel_world),
+        single_busy.cloned(),
+        None,
+        Arc::new(AtomicBool::new(false)),
+    ));
     let pushed_serve = matches!(ctx_kind, ContextKind::ServeHandler(_));
     if pushed_serve {
         let (ctx, _) = current_ctx_and_kind();
@@ -2197,13 +2359,13 @@ pub(crate) fn run_cranelift_held_activation(
         );
         (compiled, kmem)
     };
-    let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge {
-        world: Arc::clone(world),
-        fuel_world: Arc::clone(world),
-        single_busy: None,
-        held_gate: Some(Arc::clone(&gate)),
-        owns_held_busy: Arc::clone(&owns_busy),
-    });
+    let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge::new_with(
+        Arc::clone(world),
+        Arc::clone(world),
+        None,
+        Some(Arc::clone(&gate)),
+        Arc::clone(&owns_busy),
+    ));
     let fn_table = world.kernel_fn_table();
     let res = compiled.run_entry_with_table(
         func_idx,
@@ -2340,17 +2502,17 @@ pub(crate) fn run_cranelift_held_from_guest(
         );
         (compiled, kmem)
     };
-    let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge {
-        world: Arc::clone(target_world),
-        fuel_world: Arc::clone(caller_world),
-        single_busy: None,
-        held_gate: if in_entry {
+    let bridge: Arc<dyn KernelBridge> = Arc::new(CraneliftBridge::new_with(
+        Arc::clone(target_world),
+        Arc::clone(caller_world),
+        None,
+        if in_entry {
             None
         } else {
             Some(Arc::clone(&gate))
         },
-        owns_held_busy: Arc::clone(&owns_busy),
-    });
+        Arc::clone(&owns_busy),
+    ));
     let mut tls = gate.root_tls.load(Ordering::Acquire);
     let fn_table = target_world.kernel_fn_table();
     // #3138: nested held activation's entry prologue is free, matching the tree-walk oracle.

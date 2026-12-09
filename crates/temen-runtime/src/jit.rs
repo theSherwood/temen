@@ -976,7 +976,7 @@ fn unit_uses_tls_self(funcs: &[Func]) -> bool {
 /// [`try_compile_linked_pic`] (Invariant 15: one dynamic PIC binding path).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn link_compiled_library_into_jit(
-    jit_lock: &std::sync::Mutex<DomainJitState>,
+    jit_lock: &std::sync::RwLock<DomainJitState>,
     table_idx: usize,
     engine: &Engine,
     mem_arc: Option<&dyn GuestMem>,
@@ -1088,7 +1088,7 @@ pub(crate) fn link_compiled_library_into_jit(
     let mut bc_call_syms: Vec<BytecodeGotCall> = Vec::with_capacity(layout.call_syms.len());
     let needs_ref_slots = uses_ref_func || !view.data_funcref_slots.is_empty();
 
-    let mut jit = jit_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut jit = jit_lock.write().unwrap_or_else(|e| e.into_inner());
     if jit.tables.get(table_idx).is_none_or(|t| t.units_left == 0) {
         return Err(errno::ENOMEM);
     }
@@ -1220,7 +1220,7 @@ pub(crate) fn link_compiled_library_into_jit(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_compile_linked_pic(
-    jit_lock: &std::sync::Mutex<DomainJitState>,
+    jit_lock: &std::sync::RwLock<DomainJitState>,
     table_idx: usize,
     engine: &Engine,
     code_cache: &CodeCache,
@@ -1286,7 +1286,7 @@ pub(crate) fn try_compile_linked_pic(
         }
     }
     {
-        let mut jit = jit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jit = jit_lock.write().unwrap_or_else(|e| e.into_inner());
         jit.ensure_fn_table(engine);
         for &(slot, expected_tid) in &import_slots {
             if jit.immutable_slot_type_id(slot) != Some(expected_tid) {

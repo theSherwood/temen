@@ -1724,7 +1724,7 @@ impl RuntimeDebugSession {
                 .iter()
                 .map(|(&ctx, rec)| (ctx, rec.clone_for_bytecode_debug()))
                 .collect();
-            let powerbox = w.powerbox.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let powerbox = w.powerbox.lock_read().clone();
             domains.push(DomainCheckpoint {
                 world: w,
                 mem,
@@ -1807,7 +1807,7 @@ impl RuntimeDebugSession {
             d.world.ctl.clear_terminal_for_rewind();
             d.world.domain.restore_table_for_debug(&d.domain_table);
             *d.world.threads.lock().unwrap_or_else(|e| e.into_inner()) = d.threads.clone();
-            *d.world.powerbox.lock().unwrap_or_else(|e| e.into_inner()) = d.powerbox.clone();
+            *d.world.powerbox.lock_mut() = d.powerbox.clone();
         }
         let extra = cp.extra_states.clone();
         self.domain_modules = cp.domain_modules.clone();
@@ -3037,7 +3037,7 @@ impl RuntimeDebugSession {
                     false,
                     mem_arc.as_deref(),
                 ) {
-                    DispatchOutcome::InvokeJitUnit { unit } => {
+                    DispatchOutcome::InvokeJitUnit { unit, .. } => {
                         let Some(unit_code) = unit.code.as_bytecode().cloned() else {
                             return self.handle_task_finished(
                                 task,

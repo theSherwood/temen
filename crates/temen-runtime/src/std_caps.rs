@@ -57,11 +57,19 @@ impl CapRouter {
         self
     }
 
+    #[inline]
     fn resolve(&self, type_id: u32, handle: i32) -> Option<&Arc<dyn CapHandler>> {
-        self.by_type_handle
-            .get(&(type_id, handle))
-            .or_else(|| self.by_type.get(&type_id))
-            .or(self.fallback.as_ref())
+        if !self.by_type_handle.is_empty() {
+            if let Some(h) = self.by_type_handle.get(&(type_id, handle)) {
+                return Some(h);
+            }
+        }
+        if !self.by_type.is_empty() {
+            if let Some(h) = self.by_type.get(&type_id) {
+                return Some(h);
+            }
+        }
+        self.fallback.as_ref()
     }
 }
 
@@ -856,7 +864,7 @@ impl CapHandler for StdPowerbox {
             if op != 0 || handle != STD_HANDLE_CLOCK {
                 return CapResult::Kernel(CapOutcome::Trap(Trap::CapFault));
             }
-            return CapResult::ReadyInline([self.read_clock_ns(), 0, 0, 0, 0, 0, 0, 0], 1);
+            return CapResult::ready1(self.read_clock_ns());
         }
         CapResult::Kernel(self.call(domain, ctx, handle, type_id, op, args, mem))
     }

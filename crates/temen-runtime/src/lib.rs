@@ -325,6 +325,26 @@ pub enum CapResult {
 
 const _: () = assert!(std::mem::size_of::<CapResult>() <= 80);
 
+impl CapResult {
+    /// Zero-allocation empty ready reply (`[]`).
+    #[inline]
+    pub const fn ready0() -> Self {
+        Self::ReadyInline([0; 8], 0)
+    }
+
+    /// Zero-allocation single-scalar ready reply (`[v]`).
+    #[inline]
+    pub const fn ready1(v: i64) -> Self {
+        Self::ReadyInline([v, 0, 0, 0, 0, 0, 0, 0], 1)
+    }
+
+    /// Zero-allocation two-scalar ready reply (`[a, b]`).
+    #[inline]
+    pub const fn ready2(a: i64, b: i64) -> Self {
+        Self::ReadyInline([a, b, 0, 0, 0, 0, 0, 0], 2)
+    }
+}
+
 /// Host capability dispatch hook for `call.cap`.
 ///
 /// Receives the domain's safe [`GuestMem`] handle uniformly across both `Engine::Bytecode` and

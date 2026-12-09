@@ -1406,6 +1406,19 @@ fn temen_call_dispatch(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -
                 .unwrap_or(0)
                 .wrapping_add(1)])
         }
+
+        fn call_ex(
+            &self,
+            _domain: temen_runtime::temen_kernel::DomainId,
+            _ctx: temen_runtime::temen_kernel::ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            args: &[i64],
+            _mem: Option<&dyn temen_runtime::GuestMem>,
+        ) -> temen_runtime::CapResult {
+            temen_runtime::CapResult::ready1(args.first().copied().unwrap_or(0).wrapping_add(1))
+        }
     }
     let handle = dispatch_host_handle();
     assert_eq!(lead, [handle as i64], "a fresh host's first grant");

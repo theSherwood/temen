@@ -625,3 +625,133 @@ fn loom_delayed_interrupt_parks_never_interrupts_subsequent_park() {
         assert_eq!(waits.total_parked(), 0);
     });
 }
+
+/// Model 9 (`#2954`): [`EpochLock`] fast-path reader cache racing a concurrent `retire` under
+/// `lock_mut()`.
+///
+/// Setup: reader warms its local cache `(id, epoch, val=10)` from the lock. Writer then retires
+/// the slot (`val = None`) under `lock_mut()` and publishes a happens-before sync flag (`closed=1`,
+/// Release). Reader checks the fast path once concurrently (must see either `Some(10)` linearized
+/// before retire OR `None` after retire — never an odd epoch cached, never a forged value), and
+/// once synchronized (`closed == 1`, Acquire) MUST miss the cache and observe `None`.
+#[test]
+fn loom_epoch_lock_retire_invalidates_cached_reader() {
+    use crate::sync::EpochLock;
+
+    loom::model(|| {
+        let lock = Arc::new(EpochLock::new_with_id(1, Some(10u32)));
+        let closed = Arc::new(AtomicU64::new(0));
+
+        // Simulate thread-local cache warmed before the race.
+        let mut cached: Option<(u64, u64, u32)> = {
+            let g = lock.lock_read();
+            g.map(|v| (lock.id(), g.epoch(), v))
+        };
+
+        let r_lock = Arc::clone(&lock);
+        let r_closed = Arc::clone(&closed);
+        let reader = thread::spawn(move || {
+            let lookup = |cached: &mut Option<(u64, u64, u32)>| -> Option<u32> {
+                let cur = r_lock.epoch();
+                if let Some((cid, cep, val)) = *cached {
+                    if cid == r_lock.id() && cep == cur {
+                        return Some(val);
+                    }
+                }
+                let g = r_lock.lock_read();
+                let ep = g.epoch();
+                assert_eq!(ep & 1, 0, "lock_read must only observe even epochs");
+                let val = *g;
+                *cached = val.map(|v| (r_lock.id(), ep, v));
+                val
+            };
+
+            // 1. Concurrent lookup racing writer's retire: must be either Some(10) or None.
+            let v1 = lookup(&mut cached);
+            assert!(v1 == Some(10) || v1.is_none());
+
+            // 2. If we observe the writer's post-retire sync flag, the next lookup MUST see None
+            //    (stale cached entry MUST be invalidated by the epoch bump).
+            if r_closed.load(Ordering::Acquire) == 1 {
+                let v2 = lookup(&mut cached);
+                assert_eq!(
+                    v2, None,
+                    "post-retire synchronized read must never hit stale cached entry"
+                );
+            }
+        });
+
+        let w_lock = Arc::clone(&lock);
+        let w_closed = Arc::clone(&closed);
+        let writer = thread::spawn(move || {
+            {
+                let mut g = w_lock.lock_mut();
+                *g = None;
+            }
+            w_closed.store(1, Ordering::Release);
+        });
+
+        reader.join().unwrap();
+        writer.join().unwrap();
+    });
+}
+
+/// Model 10 (`#2954`): [`EpochLock`] cold miss (`lock_read`) racing concurrent `rebind`
+/// (`lock_mut`) must never stamp the pre-rebind value with the post-rebind epoch (or vice versa),
+/// so a subsequent fast-path read after `rebind` completes can never observe the stale target.
+#[test]
+fn loom_epoch_lock_rebind_never_caches_stale_under_new_epoch() {
+    use crate::sync::EpochLock;
+
+    loom::model(|| {
+        let lock = Arc::new(EpochLock::new_with_id(2, 1u32));
+        let rebound = Arc::new(AtomicU64::new(0));
+
+        let r_lock = Arc::clone(&lock);
+        let r_rebound = Arc::clone(&rebound);
+        let reader = thread::spawn(move || {
+            // Cold miss racing writer's `lock_mut` rebind `1 -> 2`.
+            let cached: (u64, u64, u32) = {
+                let g = r_lock.lock_read();
+                let ep = g.epoch();
+                let val = *g;
+                // Invariant: epoch 0 <=> val 1; epoch 2 <=> val 2.
+                if ep == 0 {
+                    assert_eq!(val, 1);
+                } else {
+                    assert_eq!(ep, 2);
+                    assert_eq!(val, 2);
+                }
+                (r_lock.id(), ep, val)
+            };
+
+            // Once writer publishes `rebound == 1`, fast-path read MUST observe `2` (either
+            // because cached already holds `(id, 2, 2)` or because cached `(id, 0, 1)` misses!).
+            if r_rebound.load(Ordering::Acquire) == 1 {
+                let cur = r_lock.epoch();
+                let val = if cached.0 == r_lock.id() && cached.1 == cur {
+                    cached.2
+                } else {
+                    *r_lock.lock_read()
+                };
+                assert_eq!(
+                    val, 2,
+                    "post-rebind synchronized read must observe new binding 2, never stale 1"
+                );
+            }
+        });
+
+        let w_lock = Arc::clone(&lock);
+        let w_rebound = Arc::clone(&rebound);
+        let writer = thread::spawn(move || {
+            {
+                let mut g = w_lock.lock_mut();
+                *g = 2;
+            }
+            w_rebound.store(1, Ordering::Release);
+        });
+
+        reader.join().unwrap();
+        writer.join().unwrap();
+    });
+}

@@ -3713,11 +3713,32 @@ unsafe extern "C" fn krt_cap_call(
     let ctx = &*vmctx;
     let nargs = ((counts as u32) as usize).min(MAX_CAP_ARGS);
     let nresults = (((counts >> 32) as u32) as usize).min(MAX_CAP_ARGS);
-    let mut args_copy = [0i64; MAX_CAP_ARGS];
-    if nargs != 0 {
-        args_copy[..nargs].copy_from_slice(core::slice::from_raw_parts(buf, nargs));
+    let mut args_copy = [core::mem::MaybeUninit::<i64>::uninit(); MAX_CAP_ARGS];
+    match nargs {
+        0 => {}
+        1 => {
+            args_copy[0].write(*buf);
+        }
+        2 => {
+            args_copy[0].write(*buf);
+            args_copy[1].write(*buf.add(1));
+        }
+        3 => {
+            args_copy[0].write(*buf);
+            args_copy[1].write(*buf.add(1));
+            args_copy[2].write(*buf.add(2));
+        }
+        4 => {
+            args_copy[0].write(*buf);
+            args_copy[1].write(*buf.add(1));
+            args_copy[2].write(*buf.add(2));
+            args_copy[3].write(*buf.add(3));
+        }
+        _ => {
+            core::ptr::copy_nonoverlapping(buf, args_copy.as_mut_ptr().cast::<i64>(), nargs);
+        }
     }
-    let args = &args_copy[..nargs];
+    let args = core::slice::from_raw_parts(args_copy.as_ptr().cast::<i64>(), nargs);
     let res = if nresults == 0 {
         &mut []
     } else {
