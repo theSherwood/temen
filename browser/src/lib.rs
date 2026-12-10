@@ -10640,6 +10640,19 @@ pub(crate) fn leaf_emitter(
 
 /// Emit `o` whole from its entry, wasm-driven, or decline it.
 fn emit_leaf(o: &temen_runtime::LeafOffer, shared: bool) -> Option<std::sync::Arc<[u8]>> {
+    // Both JS drivers (`coop-driver.js` and `worker.js`) call leaf entries over the i64-slot
+    // transport (`BigInt` args / `BigInt(res)` results), whereas `compile_jit` emits `f{entry}`
+    // with its native IR signature — decline entries with non-i64 params or non-integer results
+    // so V8 never throws `TypeError`/`RangeError` across the JS↔wasm boundary.
+    let entry_fn = o.image.funcs.get(o.entry as usize)?;
+    if entry_fn.params.iter().any(|&t| t != temen_ir::ValType::I64)
+        || entry_fn
+            .results
+            .iter()
+            .any(|&t| !matches!(t, temen_ir::ValType::I64 | temen_ir::ValType::I32))
+    {
+        return None;
+    }
     EMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let shape = match o.parks {
         true => temen_wasm_jit::Shape::Leaf { entry: o.entry },
