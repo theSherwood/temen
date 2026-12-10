@@ -2151,6 +2151,28 @@ impl Parser {
                 self.pos += 1;
                 (0..num).map(|_| undef()).collect()
             }
+            Some(Token::Word(w)) if w == "splat" => {
+                self.pos += 1; // `splat`
+                self.expect(&Token::LParen)?;
+                let _ety = self.type_()?; // `i32`
+                let elem = match self.peek() {
+                    Some(Token::Word(w)) if w == "undef" || w == "poison" => {
+                        self.pos += 1;
+                        undef()
+                    }
+                    Some(Token::Int(s)) => {
+                        let s = s.clone();
+                        self.pos += 1;
+                        let value = parse_int_literal(&s, 32).ok_or_else(|| {
+                            ParseError::new(self.pos, format!("bad mask index `{s}`"))
+                        })?;
+                        ConstantRef::new(Constant::Int { bits: 32, value })
+                    }
+                    other => return self.err(format!("bad shuffle-mask splat element {other:?}")),
+                };
+                self.expect(&Token::RParen)?;
+                vec![elem; num]
+            }
             Some(Token::Lt) => {
                 self.pos += 1; // `<`
                 let mut v = Vec::new();
