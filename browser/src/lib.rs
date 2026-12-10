@@ -1683,6 +1683,20 @@ pub extern "C" fn temen_x2_deliver_fault_addr(addr: i64) {
     x2_call(|c| c.fault = u64::try_from(addr).ok());
 }
 
+/// #1773 — read the active vCPU's `vcpu.tls` word for the running Executor 2 emitted call.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_tls() -> i64 {
+    x2_call(|c| c.tls).unwrap_or(0)
+}
+
+/// #1773 — write back the active vCPU's `vcpu.tls` word from the env cell (`temen_wasmjit_tls_off`).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[no_mangle]
+pub extern "C" fn temen_x2_set_tls(val: i64) {
+    x2_call(|c| c.tls = val);
+}
+
 /// The `log2` size of the run's dispatch table ([`X2_TABLE_LOG2`]).
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[no_mangle]
@@ -1964,35 +1978,34 @@ pub extern "C" fn temen_x2_open(
     unsafe { *core::ptr::addr_of_mut!(X2_RUN) = None };
     // SAFETY: the host guarantees `[guest_ptr, guest_len)` is a live allocation it just filled.
     let bytes = unsafe { host_slice(guest_ptr, guest_len) };
-    let Ok(m) = temen_encode::decode_module(bytes) else {
-        return PbOutcome::refused(STATUS_DECODE_ERR).report();
+    let prog = match cached_program(bytes) {
+        Ok(p) => p,
+        Err(status) => return PbOutcome::refused(status).report(),
     };
     // Emitted code addresses the window as one flat span masked to `1 << win_log2`, so a run with an
     // emitted tier gets a flat window of exactly that size: the declared size or `win_size`,
     // whichever is larger, rounded up to a power of two.
-    let win_log2 = m
+    let win_log2 = prog
+        .module
         .memory
         .map_or(0, |mc| mc.size_log2)
         .max(win_size.next_power_of_two().trailing_zeros() as u8);
-    // With `tierup`, regions run on the coop driver's emit, which outlines the guest's cap calls into
-    // the module both tiers then run. A paged emit checks each access against its thread's page-state
-    // table, and a spilling one pushes its frames' live words to its thread's spill stack.
-    let emit = (tierup != 0)
-        .then(|| coop_emit_for(&m, true, win_log2, true).ok())
-        .flatten();
-    let (m, regions) = match emit {
-        Some(e) => {
-            // A local-table emit leaves the run's table as it is.
-            let table_log2 = if e.all_shimmable { e.table_log2 } else { 0 };
-            let regions = (
-                std::sync::Arc::clone(&e.wasm),
-                e.program_emit(),
-                table_log2,
-                e.spill,
-            );
-            (std::sync::Arc::clone(&e.m), Some(regions))
-        }
-        None => (std::sync::Arc::new(m), None),
+    // #2589: With `tierup`, outline cap calls once (`prog.outlined()`) so leaf and region tiers
+    // share the same function numbering, but defer region wasm emission to `TierUpConfig::root_fallback`
+    // so a root accepted as a whole leaf never pays for a region emit it will not use.
+    let can_emit_root =
+        tierup != 0 && prog.module.memory.is_some() && onramp_check(&prog.module).is_ok();
+    let (m, eng, digest) = if can_emit_root {
+        let m = prog.outlined();
+        let Some(eng) = prog.outlined_engine() else {
+            return PbOutcome::refused(STATUS_UNSUPPORTED).report();
+        };
+        (m, eng, prog.outlined_digest())
+    } else {
+        let Some(eng) = prog.engine() else {
+            return PbOutcome::refused(STATUS_UNSUPPORTED).report();
+        };
+        (std::sync::Arc::clone(&prog.module), eng, prog.digest)
     };
     let recipe = take_or_clone_par_recipe();
     // A §22 recipe whose units run on emitted wasm: codegen asked for, and a unit to run.
@@ -2057,6 +2070,7 @@ pub extern "C" fn temen_x2_open(
         }
         None => (run_config(DEFAULT_FUEL), Vec::new()),
     };
+    cfg.module_digest = Some(digest);
     if cfg.reserved_size_log2.is_none() {
         cfg.reserved_size_log2 = Some(temen_ir::default_reserved_log2());
     }
@@ -2071,7 +2085,8 @@ pub extern "C" fn temen_x2_open(
     }
     // §22 units run emitted when codegen asks and the run's table can fill every slot their
     // `call.dyn`s may reach, as on the coop driver.
-    let codegen = codegen && all_shimmable(&m);
+    let shimmable = all_shimmable(&m);
+    let codegen = codegen && shimmable;
     // With `tierup`, a detached child tiers up through its granted module's emit, over its own
     // memory, whether or not the run's own program has regions (#1414 ED-2).
     if tierup != 0 || codegen {
@@ -2080,14 +2095,16 @@ pub extern "C" fn temen_x2_open(
             return PbOutcome::refused(STATUS_UNSUPPORTED).report();
         };
         cfg.external_region = Some(std::sync::Arc::new(flat));
-        let (wasm, emit, table_log2, spill) = regions.unwrap_or_else(|| {
-            (
-                std::sync::Arc::from([]),
-                temen_runtime::ProgramEmit::default(),
-                0,
-                false,
-            )
-        });
+        let table_log2 = if can_emit_root && shimmable {
+            let t = tierup_table_log2(m.funcs.len());
+            if t <= temen_ir::MAX_TABLE_LOG2 {
+                t
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let grant_table_log2 = cfg
             .initial_grants
             .iter()
@@ -2107,7 +2124,7 @@ pub extern "C" fn temen_x2_open(
         } else {
             cfg.jit_wasm_emitter = None;
         }
-        *X2_WASM.lock().unwrap_or_else(|e| e.into_inner()) = Some(wasm);
+        *X2_WASM.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::from([]));
         *X2_SIGS.lock().unwrap_or_else(|e| e.into_inner()) = m
             .funcs
             .iter()
@@ -2118,22 +2135,30 @@ pub extern "C" fn temen_x2_open(
         let leaves = (tierup != 0).then(Programs::default);
         *X2_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()) = programs.clone();
         *X2_LEAVES.lock().unwrap_or_else(|e| e.into_inner()) = leaves.clone();
+        // #2589: Emit root regions lazily only if the leaf emitter declines the root.
+        let root_fallback: Option<temen_runtime::ModuleEmitter> = can_emit_root.then(|| {
+            let prog = std::sync::Arc::clone(&prog);
+            std::sync::Arc::new(move |_: &temen_runtime::ModuleOffer<'_>| {
+                let e = coop_emit_for_cached(&prog, true, win_log2, true).ok()?;
+                *X2_WASM.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::sync::Arc::clone(&e.wasm));
+                Some(e.program_emit())
+            }) as temen_runtime::ModuleEmitter
+        });
         cfg.parallel_tier = Some(temen_runtime::ParallelTier {
             config: temen_runtime::TierUpConfig {
-                root: emit,
+                root: temen_runtime::ProgramEmit::default(),
+                root_fallback,
                 // A leaf's thread holds its emitted frames while a call in them waits, so it may
                 // take one that parks (#1414 5c).
                 leaf: leaves.map(|p| leaf_emitter(p, true, true)),
                 modules: programs.map(|p| module_emitter(p, true, true)),
             },
-            // Each thread's spill stack is the size of the coop run's.
-            spill_words: if spill { COOP_SPILL_BYTES / 8 } else { 0 },
+            // Region emits currently keep `spill = false`; reserve 0 spill words.
+            spill_words: 0,
             run: std::sync::Arc::new(x2_run),
         });
     }
-    let Ok(eng) = temen_runtime::compile_bytecode(&m) else {
-        return PbOutcome::refused(STATUS_UNSUPPORTED).report();
-    };
     let ret_ty = m.funcs.first().and_then(|f| f.results.first().copied());
     // The page hears of the run's events only when it has a part in it: answering a declared
     // host-answered call, or feeding stdin later. Otherwise the root runs on this Worker to the end:
@@ -3893,6 +3918,7 @@ fn coop_open_fs(c: &'static ProgramCache, image: &[u8], argv: &[&[u8]], shared: 
     cfg.external_region = Some(back.clone());
     let leaves = Programs::default();
     let tierup = temen_runtime::TierUpConfig {
+        root_fallback: None,
         root: temen_runtime::ProgramEmit::default(),
         leaf: Some(leaf_emitter(leaves.clone(), false, shared)),
         modules: None,
@@ -5259,6 +5285,7 @@ impl OnrampReactor {
         let programs = Programs::default();
         let tierup = match emit {
             Some(shared) => temen_runtime::TierUpConfig {
+                root_fallback: None,
                 root: temen_runtime::ProgramEmit::default(),
                 leaf: Some(leaf_emitter(programs.clone(), false, shared)),
                 modules: None,
@@ -5973,6 +6000,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
     if leaf != COOP_LEAF_OFF && !wc.leaf_declined {
         let leaves = Programs::default();
         let tierup = temen_runtime::TierUpConfig {
+            root_fallback: None,
             root: temen_runtime::ProgramEmit::default(),
             leaf: Some(leaf_emitter(
                 leaves.clone(),
@@ -6040,6 +6068,7 @@ pub extern "C" fn temen_warm_coop_prepare(stdin_ptr: *const u8, stdin_len: usize
         ));
     }
     let tierup = temen_runtime::TierUpConfig {
+        root_fallback: None,
         root: r.program_emit(),
         leaf: None,
         modules: None,
@@ -9126,6 +9155,13 @@ pub extern "C" fn temen_wasmjit_fault_off() -> usize {
     temen_wasm_jit::ENV_FAULT_OFF
 }
 
+/// #1773: byte offset of the env cell's `vcpu.tls` word (`i64`, 8-aligned), synced across
+/// emitted entry, bounces, resumes, and returns/traps.
+#[no_mangle]
+pub extern "C" fn temen_wasmjit_tls_off() -> usize {
+    temen_wasm_jit::ENV_TLS_OFF
+}
+
 /// #1627: byte offset of the env cell's spill cursor (`i32`); the region's end follows at `+ 4`.
 #[no_mangle]
 pub extern "C" fn temen_wasmjit_spill_sp_off() -> usize {
@@ -10751,6 +10787,83 @@ impl CoopEmit {
     }
 }
 
+struct CachedProgram {
+    digest: [u8; 32],
+    len: usize,
+    module: std::sync::Arc<temen_ir::Module>,
+    engine: std::sync::OnceLock<Option<temen_runtime::Engine>>,
+    outlined: std::sync::OnceLock<std::sync::Arc<temen_ir::Module>>,
+    outlined_digest: std::sync::OnceLock<[u8; 32]>,
+    outlined_engine: std::sync::OnceLock<Option<temen_runtime::Engine>>,
+}
+
+impl CachedProgram {
+    fn engine(&self) -> Option<temen_runtime::Engine> {
+        self.engine
+            .get_or_init(|| {
+                PROGRAM_COMPILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                temen_runtime::compile_bytecode(&self.module).ok()
+            })
+            .clone()
+    }
+
+    fn outlined(&self) -> std::sync::Arc<temen_ir::Module> {
+        std::sync::Arc::clone(self.outlined.get_or_init(|| {
+            let mut m = (*self.module).clone();
+            temen_wasm_jit::outline_cap_calls(&mut m);
+            std::sync::Arc::new(m)
+        }))
+    }
+
+    fn outlined_digest(&self) -> [u8; 32] {
+        *self
+            .outlined_digest
+            .get_or_init(|| temen_runtime::module_digest(&self.outlined()))
+    }
+
+    fn outlined_engine(&self) -> Option<temen_runtime::Engine> {
+        self.outlined_engine
+            .get_or_init(|| {
+                let m = self.outlined();
+                PROGRAM_COMPILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                temen_runtime::compile_bytecode(&m).ok()
+            })
+            .clone()
+    }
+}
+
+/// #2508: 1-entry cache of the most recently opened `.temen` program (decoded IR, outlined IR,
+/// bytecode `Engine`, and digests) so repeat Runs skip decode, re-encode, outline, and compile.
+static LAST_PROGRAM: std::sync::Mutex<Option<std::sync::Arc<CachedProgram>>> =
+    std::sync::Mutex::new(None);
+static PROGRAM_DECODES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROGRAM_COMPILES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn cached_program(bytes: &[u8]) -> Result<std::sync::Arc<CachedProgram>, i32> {
+    let digest = temen_encode::digest256(bytes);
+    let len = bytes.len();
+    {
+        let last = LAST_PROGRAM.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = last.as_ref().filter(|p| p.digest == digest && p.len == len) {
+            return Ok(std::sync::Arc::clone(p));
+        }
+    }
+    let m = temen_encode::decode_module(bytes).map_err(|_| STATUS_DECODE_ERR)?;
+    PROGRAM_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let prog = std::sync::Arc::new(CachedProgram {
+        digest,
+        len,
+        module: std::sync::Arc::new(m),
+        engine: std::sync::OnceLock::new(),
+        outlined: std::sync::OnceLock::new(),
+        outlined_digest: std::sync::OnceLock::new(),
+        outlined_engine: std::sync::OnceLock::new(),
+    });
+    let mut last = LAST_PROGRAM.lock().unwrap_or_else(|e| e.into_inner());
+    *last = Some(std::sync::Arc::clone(&prog));
+    Ok(prog)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RegionKey {
     digest: [u8; 32],
@@ -10790,8 +10903,42 @@ fn coop_emit_for(
     win_log2: u8,
     parks: bool,
 ) -> Result<std::sync::Arc<CoopEmit>, i32> {
+    coop_emit_with_digest(
+        temen_runtime::module_digest(m0),
+        m0,
+        None,
+        shared,
+        win_log2,
+        parks,
+    )
+}
+
+fn coop_emit_for_cached(
+    prog: &CachedProgram,
+    shared: bool,
+    win_log2: u8,
+    parks: bool,
+) -> Result<std::sync::Arc<CoopEmit>, i32> {
+    coop_emit_with_digest(
+        prog.digest,
+        &prog.module,
+        Some(prog),
+        shared,
+        win_log2,
+        parks,
+    )
+}
+
+fn coop_emit_with_digest(
+    digest: [u8; 32],
+    m0: &temen_ir::Module,
+    cached: Option<&CachedProgram>,
+    shared: bool,
+    win_log2: u8,
+    parks: bool,
+) -> Result<std::sync::Arc<CoopEmit>, i32> {
     let key = RegionKey {
-        digest: temen_runtime::module_digest(m0),
+        digest,
         shared,
         win_log2,
         parks,
@@ -10803,13 +10950,14 @@ fn coop_emit_for(
     }
     *last = None;
     REGION_EMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let e = emit_regions(m0, shared, win_log2, parks).map(std::sync::Arc::new);
+    let e = emit_regions(m0, cached, shared, win_log2, parks).map(std::sync::Arc::new);
     *last = Some((key, e.clone()));
     e
 }
 
 fn emit_regions(
     m0: &temen_ir::Module,
+    cached: Option<&CachedProgram>,
     shared: bool,
     win_log2: u8,
     parks: bool,
@@ -10817,9 +10965,15 @@ fn emit_regions(
     if onramp_check(m0).is_err() || m0.memory.is_none() {
         return Err(STATUS_UNSUPPORTED);
     }
-    let mut m = m0.clone();
-    temen_wasm_jit::outline_cap_calls(&mut m);
-    let mut emit_m = m.clone();
+    let m = match cached {
+        Some(p) => p.outlined(),
+        None => {
+            let mut m = m0.clone();
+            temen_wasm_jit::outline_cap_calls(&mut m);
+            std::sync::Arc::new(m)
+        }
+    };
+    let mut emit_m = (*m).clone();
     if let Some(mc) = emit_m.memory.as_mut() {
         mc.size_log2 = win_log2;
     }
@@ -10870,7 +11024,7 @@ fn emit_regions(
         return Err(STATUS_UNSUPPORTED);
     }
     Ok(CoopEmit {
-        m: m.into(),
+        m,
         wasm: wasm.into(),
         eligible: eligible.into(),
         paged,
@@ -10989,16 +11143,14 @@ pub extern "C" fn temen_coop_open(
     temen_coop_close();
     // SAFETY: the host guarantees `[mod_ptr, mod_len)` is a live `temen_alloc`ation it just filled.
     let bytes = unsafe { core::slice::from_raw_parts(mod_ptr, mod_len) };
-    let (Ok(m0), Some(caps)) = (
-        temen_encode::decode_module(bytes),
-        host_cap_names(caps_ptr, caps_len),
-    ) else {
+    let (Ok(prog), Some(caps)) = (cached_program(bytes), host_cap_names(caps_ptr, caps_len)) else {
         set(STATUS_DECODE_ERR);
         return -STATUS_DECODE_ERR;
     };
+    let m0 = &prog.module;
     // Emitted code needs a window; an interpreted run does not.
     let emits = m0.memory.is_some();
-    if onramp_check(&m0).is_err() || (regions && !emits) {
+    if onramp_check(m0).is_err() || (regions && !emits) {
         set(STATUS_UNSUPPORTED);
         return -STATUS_UNSUPPORTED;
     }
@@ -11027,8 +11179,10 @@ pub extern "C" fn temen_coop_open(
     let init = onramp_env_init(&run_env());
     let staged = take_staged();
     // `None` once compile or the powerbox refused `m` (#2579), its status set.
-    let rt_for = |m: &temen_ir::Module| -> Option<(temen_runtime::Engine, OnrampRuntime)> {
-        let Ok(eng) = temen_runtime::compile_bytecode(m) else {
+    let rt_for = |m: &temen_ir::Module,
+                  eng: Option<temen_runtime::Engine>|
+     -> Option<(temen_runtime::Engine, OnrampRuntime)> {
+        let Some(eng) = eng else {
             set(STATUS_UNSUPPORTED);
             return None;
         };
@@ -11046,7 +11200,9 @@ pub extern "C" fn temen_coop_open(
     // the reservation is still `-EINVAL`.
     let open_run = |eng: temen_runtime::Engine,
                     mut cfg: temen_runtime::RunConfig,
+                    digest: [u8; 32],
                     tierup: temen_runtime::TierUpConfig| {
+        cfg.module_digest = Some(digest);
         cfg.limits.fuel = u64::MAX;
         cfg.reserved_size_log2 = Some(temen_ir::DEFAULT_RESERVED_LOG2);
         if emits {
@@ -11073,11 +11229,11 @@ pub extern "C" fn temen_coop_open(
     // appended wrappers, which the emitted root reaches by bouncing to the interpreter — the one
     // module both tiers number functions in.
     if leaf != COOP_LEAF_OFF && emits {
-        let mut m = m0.clone();
-        temen_wasm_jit::outline_cap_calls(&mut m);
+        let m = prog.outlined();
         let leaves = Programs::default();
         let tierup = temen_runtime::TierUpConfig {
             root: temen_runtime::ProgramEmit::default(),
+            root_fallback: None,
             leaf: Some(leaf_emitter(
                 leaves.clone(),
                 leaf & COOP_LEAF_SUSPENDS != 0,
@@ -11085,11 +11241,11 @@ pub extern "C" fn temen_coop_open(
             )),
             modules: None,
         };
-        let Some((eng, rt)) = rt_for(&m) else {
+        let Some((eng, rt)) = rt_for(&m, prog.outlined_engine()) else {
             return -STATUS_UNSUPPORTED;
         };
         let entry_ret_ty = m.funcs.first().and_then(|f| f.results.first().copied());
-        match open_run(eng, rt.cfg, tierup) {
+        match open_run(eng, rt.cfg, prog.outlined_digest(), tierup) {
             Ok(run)
                 if leaves
                     .lock()
@@ -11118,11 +11274,16 @@ pub extern "C" fn temen_coop_open(
     }
     // #1954: no regions — the interpreted run, the same `CoopPump` the emitted tier drives.
     if !regions {
-        let Some((eng, rt)) = rt_for(&m0) else {
+        let Some((eng, rt)) = rt_for(m0, prog.engine()) else {
             return -STATUS_UNSUPPORTED;
         };
         let entry_ret_ty = m0.funcs.first().and_then(|f| f.results.first().copied());
-        return match open_run(eng, rt.cfg, temen_runtime::TierUpConfig::default()) {
+        return match open_run(
+            eng,
+            rt.cfg,
+            prog.digest,
+            temen_runtime::TierUpConfig::default(),
+        ) {
             Ok(run) => install(CoopTierupRun {
                 owner: Owner::Own(Some(back.clone())),
                 pb: Some(rt.pb),
@@ -11140,14 +11301,14 @@ pub extern "C" fn temen_coop_open(
             }
         };
     }
-    let e = match coop_emit_for(&m0, shared != 0, win_log2, false) {
+    let e = match coop_emit_for_cached(&prog, shared != 0, win_log2, false) {
         Ok(e) => e,
         Err(status) => {
             set(status);
             return -status;
         }
     };
-    let Some((eng, mut rt)) = rt_for(&e.m) else {
+    let Some((eng, mut rt)) = rt_for(&e.m, prog.outlined_engine()) else {
         return -STATUS_UNSUPPORTED;
     };
     // #926 slice 2f: a B2 main module masks `call.dyn` against `1 << table_log2` (#1009 M1: the
@@ -11169,11 +11330,12 @@ pub extern "C" fn temen_coop_open(
     let programs = Programs::default();
     let tierup = temen_runtime::TierUpConfig {
         root: e.program_emit(),
+        root_fallback: None,
         leaf: None,
         modules: Some(module_emitter(programs.clone(), shared != 0, false)),
     };
     let entry_ret_ty = e.m.funcs.first().and_then(|f| f.results.first().copied());
-    let run = match open_run(eng, rt.cfg, tierup) {
+    let run = match open_run(eng, rt.cfg, prog.outlined_digest(), tierup) {
         Ok(r) => r,
         Err(_) => {
             set(STATUS_TRAP);
@@ -12122,6 +12284,22 @@ pub extern "C" fn temen_coop_deliver_fault_addr(addr: i64) {
     }
 }
 
+/// #1773 — read the active vCPU's `vcpu.tls` word for the pending cooperative emitted call.
+#[no_mangle]
+pub extern "C" fn temen_coop_tls() -> i64 {
+    // SAFETY: single-threaded wasm; read-only access to the session.
+    unsafe { (*core::ptr::addr_of!(COOP_RUN)).as_ref() }.map_or(0, |s| s.run.active_tls())
+}
+
+/// #1773 — write back the active vCPU's `vcpu.tls` word from the env cell (`temen_wasmjit_tls_off`).
+#[no_mangle]
+pub extern "C" fn temen_coop_set_tls(val: i64) {
+    // SAFETY: single-threaded wasm; exclusive access to the session.
+    if let Some(s) = unsafe { (*core::ptr::addr_of_mut!(COOP_RUN)).as_mut() } {
+        s.run.set_active_tls(val);
+    }
+}
+
 /// Deliver a trap from the emitted unit for the pending JIT_INVOKE (a bounce callback's staged trap in
 /// preference, so a callback's `exit` ends the run as `STATUS_EXIT` exactly as interpreted; otherwise
 /// `code` names it — see [`emitted_kernel_trap`]).
@@ -12664,6 +12842,7 @@ int main(void) {
                 .expect("the powerbox binds the program");
         let tierup = leaf
             .map(|leaf| temen_runtime::TierUpConfig {
+                root_fallback: None,
                 root: temen_runtime::ProgramEmit::default(),
                 leaf: Some(leaf),
                 modules: None,
@@ -12740,5 +12919,106 @@ int main(void) {
             (end, stdout, 5, 1, 1),
             "one tier-up at the entry; five parks in it; one resume; the same ending"
         );
+    }
+
+    /// Regression for `#2508`: opening the same `.temen` program on repeat `temen_coop_open` calls
+    /// reuses the cached decode, outline, bytecode `Engine`, and region emit without re-decoding or
+    /// re-compiling, and opening a different program replaces the 1-entry cache.
+    #[test]
+    fn coop_open_caches_decode_outline_and_bytecode_compile() {
+        use std::sync::atomic::Ordering;
+        let m1 = temen_text::parse_module(
+            r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 7
+  return v0
+}
+}
+"#,
+        )
+        .expect("parse m1");
+        let b1 = temen_encode::encode_module(&m1);
+        let m2 = temen_text::parse_module(
+            r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 8
+  return v0
+}
+}
+"#,
+        )
+        .expect("parse m2");
+        let b2 = temen_encode::encode_module(&m2);
+
+        // Warm once with b1 so we measure a clean hit on the second open.
+        assert_eq!(
+            temen_coop_open(
+                b1.as_ptr(),
+                b1.len(),
+                core::ptr::null(),
+                0,
+                0,
+                core::ptr::null(),
+                0,
+                COOP_LEAF_OFF
+            ),
+            0
+        );
+        let d1 = PROGRAM_DECODES.load(Ordering::Relaxed);
+        let c1 = PROGRAM_COMPILES.load(Ordering::Relaxed);
+        let r1 = REGION_EMITS.load(Ordering::Relaxed);
+
+        // Second open of identical bytes: 0 decodes, 0 compiles, 0 region emits.
+        assert_eq!(
+            temen_coop_open(
+                b1.as_ptr(),
+                b1.len(),
+                core::ptr::null(),
+                0,
+                0,
+                core::ptr::null(),
+                0,
+                COOP_LEAF_OFF
+            ),
+            0
+        );
+        assert_eq!(
+            PROGRAM_DECODES.load(Ordering::Relaxed),
+            d1,
+            "repeat open must not re-decode"
+        );
+        assert_eq!(
+            PROGRAM_COMPILES.load(Ordering::Relaxed),
+            c1,
+            "repeat open must not re-compile"
+        );
+        assert_eq!(
+            REGION_EMITS.load(Ordering::Relaxed),
+            r1,
+            "repeat open must not re-emit regions"
+        );
+
+        // Opening a different program misses and replaces the 1-entry cache.
+        assert_eq!(
+            temen_coop_open(
+                b2.as_ptr(),
+                b2.len(),
+                core::ptr::null(),
+                0,
+                0,
+                core::ptr::null(),
+                0,
+                COOP_LEAF_OFF
+            ),
+            0
+        );
+        assert_eq!(PROGRAM_DECODES.load(Ordering::Relaxed), d1 + 1);
+        assert_eq!(PROGRAM_COMPILES.load(Ordering::Relaxed), c1 + 1);
+        assert_eq!(REGION_EMITS.load(Ordering::Relaxed), r1 + 1);
+        temen_coop_close();
     }
 }

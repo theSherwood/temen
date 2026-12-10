@@ -936,6 +936,9 @@ fn block_value_types(
             Inst::Cast { op, .. } => tys.push(op.sig().2),
             // A standalone fence orders accesses without touching memory; no SSA result.
             Inst::AtomicFence { .. } => {}
+            // #1773: per-vCPU TLS word stored in the env cell at `ENV_TLS_OFF`.
+            Inst::VcpuTlsGet => tys.push(ValType::I64),
+            Inst::VcpuTlsSet { .. } => {}
             // `Fma` has no core-wasm scalar opcode (relaxed-SIMD only), so it stays interpreter-tier.
             Inst::Fma { .. } => return Err(Error::Unsupported("scalar fma (no core-wasm op)")),
             Inst::Load { op, .. } => tys.push(load_op(*op)?.2),
@@ -1856,9 +1859,12 @@ pub const ENV_SPILL_END_OFF: usize = ENV_SPILL_SP_OFF + 4;
 /// oracle does (`last_capture_fault_addr`). `-1` when the oracle records none for that fault (a
 /// misaligned atomic). Read only after such a trap.
 pub const ENV_FAULT_OFF: usize = ENV_SPILL_END_OFF + 4;
+/// #1773 — the active vCPU's `vcpu.tls` word (`i64`, 8-aligned): synced from/to the runtime on
+/// entry, around every `env.call_interp` bounce (and post-park resume), and on return/trap.
+pub const ENV_TLS_OFF: usize = ENV_FAULT_OFF + 8;
 /// Bytes the host must allocate for the `env` cell: the `i64` fuel counter + the cross-tier call scratch
-/// + the group-edge scratch + the spill cursor pair + the fault address.
-pub const ENV_CELL_BYTES: usize = ENV_FAULT_OFF + 8;
+/// + the group-edge scratch + the spill cursor pair + the fault address + the vCPU TLS word.
+pub const ENV_CELL_BYTES: usize = ENV_TLS_OFF + 8;
 
 /// Compile every function of a **verified** `m` into one wasm module (whole-module, all-integer).
 /// Exports `f{i}` per Temen function; imports `env.memory` (shared iff `shared_memory`), `env.trap`,
@@ -6506,6 +6512,23 @@ fn emit_block_body(
                 if cx.shared {
                     code.extend_from_slice(&[0xFE, 0x03, 0x00]); // atomic.fence
                 }
+            }
+            // #1773: per-vCPU TLS word in the env cell at `ENV_TLS_OFF` (8-aligned i64).
+            Inst::VcpuTlsGet => {
+                code.push(OP_LOCAL_GET);
+                uleb(code, 1); // env
+                code.push(0x29); // i64.load
+                uleb(code, 3); // align 8
+                uleb(code, ENV_TLS_OFF as u64);
+                set_result(cx, code, k, &mut next_val);
+            }
+            Inst::VcpuTlsSet { val } => {
+                code.push(OP_LOCAL_GET);
+                uleb(code, 1); // env
+                get(code, cx, *val);
+                code.push(0x37); // i64.store
+                uleb(code, 3); // align 8
+                uleb(code, ENV_TLS_OFF as u64);
             }
             Inst::Load {
                 op, addr, offset, ..

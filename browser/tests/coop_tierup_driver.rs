@@ -22,22 +22,22 @@ use temen_browser::{
     temen_coop_open, temen_coop_open_fs, temen_coop_paged, temen_coop_pagestate_len,
     temen_coop_pagestate_ptr, temen_coop_region_emits, temen_coop_reset_hotness, temen_coop_run,
     temen_coop_set_emit_cap, temen_coop_set_emitted_work, temen_coop_set_hotness,
-    temen_coop_shim_ptr, temen_coop_shim_wasm, temen_coop_slot_func, temen_coop_slot_unit,
-    temen_coop_spill_bytes, temen_coop_spill_ptr, temen_coop_table_gen, temen_coop_table_log2,
-    temen_coop_tierup_win_len, temen_coop_tierup_win_ptr, temen_coop_value, temen_coop_wasm_len,
-    temen_coop_wasm_ptr, temen_coop_win_len, temen_coop_win_ptr, temen_framebuffer_height,
-    temen_framebuffer_len, temen_framebuffer_ptr, temen_framebuffer_width,
-    temen_onramp_artifact_ptr, temen_onramp_close, temen_onramp_frame_begin, temen_onramp_freeze,
-    temen_onramp_key, temen_onramp_moment_free, temen_onramp_moment_restore,
-    temen_onramp_moment_take, temen_onramp_open, temen_onramp_open_fs,
+    temen_coop_set_tls, temen_coop_shim_ptr, temen_coop_shim_wasm, temen_coop_slot_func,
+    temen_coop_slot_unit, temen_coop_spill_bytes, temen_coop_spill_ptr, temen_coop_table_gen,
+    temen_coop_table_log2, temen_coop_tierup_win_len, temen_coop_tierup_win_ptr, temen_coop_tls,
+    temen_coop_value, temen_coop_wasm_len, temen_coop_wasm_ptr, temen_coop_win_len,
+    temen_coop_win_ptr, temen_framebuffer_height, temen_framebuffer_len, temen_framebuffer_ptr,
+    temen_framebuffer_width, temen_onramp_artifact_ptr, temen_onramp_close,
+    temen_onramp_frame_begin, temen_onramp_freeze, temen_onramp_key, temen_onramp_moment_free,
+    temen_onramp_moment_restore, temen_onramp_moment_take, temen_onramp_open, temen_onramp_open_fs,
     temen_onramp_set_grant_instantiator, temen_onramp_thaw, temen_onramp_timeline_begin_tick,
     temen_onramp_timeline_close, temen_onramp_timeline_end_tick, temen_onramp_timeline_key,
     temen_onramp_timeline_open, temen_onramp_timeline_seek_begin, temen_onramp_timeline_tick,
     temen_run_onramp_fs, temen_run_value, temen_status, temen_stdout_len, temen_stdout_ptr,
     temen_trap_len, temen_trap_ptr, temen_warm_close, temen_warm_coop_open,
     temen_warm_coop_prepare, temen_warm_eval, temen_warm_open, temen_wasmjit_spill_sp_off,
-    COOP_RUN_DONE, COOP_RUN_JIT_INVOKE, COOP_RUN_TIERUP, COOP_RUN_TRAP, STATUS_OK, STATUS_TRAP,
-    STATUS_UNSUPPORTED,
+    temen_wasmjit_tls_off, COOP_RUN_DONE, COOP_RUN_JIT_INVOKE, COOP_RUN_TIERUP, COOP_RUN_TRAP,
+    STATUS_OK, STATUS_TRAP, STATUS_UNSUPPORTED,
 };
 use temen_browser::{
     stage_child_program, temen_alloc, temen_coop_cap_len, temen_coop_cap_ptr,
@@ -303,6 +303,12 @@ fn mirror_in(mut store: impl AsContextMut<Data = Mirror>, mapped: i64) {
         let global = global.expect("paged emitted module exports the page-state base global");
         global.set(&mut store, Val::I32(base as i32)).unwrap();
     }
+    mem.write(
+        &mut store,
+        ENV_PTR as usize + temen_wasmjit_tls_off(),
+        &temen_coop_tls().to_le_bytes(),
+    )
+    .unwrap();
 }
 
 /// Copy the mirror back into the pending window.
@@ -311,6 +317,14 @@ fn mirror_out(store: impl wasmi::AsContext<Data = Mirror>) {
         store.as_context().data().mem.unwrap(),
         store.as_context().data().len,
     );
+    let mut tls_bytes = [0u8; 8];
+    mem.read(
+        &store,
+        ENV_PTR as usize + temen_wasmjit_tls_off(),
+        &mut tls_bytes,
+    )
+    .unwrap();
+    temen_coop_set_tls(i64::from_le_bytes(tls_bytes));
     let mut buf = vec![0u8; len];
     mem.read(&store, WIN_BASE as usize, &mut buf).unwrap();
     // SAFETY: as in `mirror_in`.
@@ -1056,6 +1070,14 @@ fn call_interp_host(
         unsafe { std::slice::from_raw_parts_mut(temen_coop_spill_ptr() as *mut u8, words.len()) }
             .copy_from_slice(&words);
     }
+    let mut tls_bytes = [0u8; 8];
+    mem.read(
+        &c,
+        ENV_PTR as usize + temen_wasmjit_tls_off(),
+        &mut tls_bytes,
+    )
+    .unwrap();
+    temen_coop_set_tls(i64::from_le_bytes(tls_bytes));
     let rc = temen_coop_call_interp(target as u32, slots.as_mut_ptr(), spill_len);
     if rc == 2 {
         // #1954: the call parked — suspend the leaf's frames (the JS driver's JSPI promise) until
@@ -1072,6 +1094,12 @@ fn call_interp_host(
     let live = unsafe { std::slice::from_raw_parts(win_ptr, win_len) };
     mem.write(&mut c, WIN_BASE as usize, live).unwrap();
     mem.write(&mut c, args_ptr as usize, &slots).unwrap();
+    mem.write(
+        &mut c,
+        ENV_PTR as usize + temen_wasmjit_tls_off(),
+        &temen_coop_tls().to_le_bytes(),
+    )
+    .unwrap();
     // #1233: the callback may have been a `vm_jit_install`/`uninstall` issued from the emitted frame
     // itself (Forth's outer interpreter defining a word) — the slot mirror moved mid-event, and the
     // frame's next `call.dyn` must find the new occupant. Re-sync the table now, before the globals
@@ -1317,6 +1345,13 @@ impl CoopB2Driver {
         cursor.extend_from_slice(&SPILL_END.to_le_bytes());
         let off = ENV_PTR as usize + temen_wasmjit_spill_sp_off();
         self.memory.write(&mut self.store, off, &cursor).unwrap();
+        self.memory
+            .write(
+                &mut self.store,
+                ENV_PTR as usize + temen_wasmjit_tls_off(),
+                &temen_coop_tls().to_le_bytes(),
+            )
+            .unwrap();
         for g in self.store.data().mapped_globals.clone() {
             g.set(&mut self.store, Val::I64(mapped)).unwrap();
         }
@@ -1346,6 +1381,15 @@ impl CoopB2Driver {
 
     /// Mirror the emitted writes back into the live window before the vCPU resumes.
     fn writeback(&mut self) {
+        let mut tls_bytes = [0u8; 8];
+        self.memory
+            .read(
+                &self.store,
+                ENV_PTR as usize + temen_wasmjit_tls_off(),
+                &mut tls_bytes,
+            )
+            .unwrap();
+        temen_coop_set_tls(i64::from_le_bytes(tls_bytes));
         // #1312: re-read — the emitted region's bounces may have grown and relocated the window.
         let (win_ptr, win_len) = live_win();
         ensure_mirror(&mut self.store, self.memory, WIN_BASE as usize + win_len);
@@ -7350,4 +7394,110 @@ fn abandoned_reactor_frame_recovers_on_next_frame() {
         "frame_begin replacing an abandoned frame must succeed"
     );
     temen_onramp_close();
+}
+
+/// #1773: `vcpu.tls.get` and `vcpu.tls.set` compile in `temen-wasm-jit` (`ENV_TLS_OFF`) and stay
+/// synchronized across emitted entry, cross-tier bounces into interpreter functions, return, and
+/// multiple cooperative threads.
+#[test]
+fn emitted_vcpu_tls_roundtrips_across_bounces_and_threads() {
+    let _g = ffi_guard();
+    let m = temen_text::parse_module(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  vr = i64.const 555
+  vcpu.tls.set vr
+  vs1 = i64.const 10
+  vs2 = i64.const 20
+  vz = i64.const 0
+  t1 = thread.spawn 1 vz vs1
+  t2 = thread.spawn 1 vz vs2
+  st1, r1 = thread.join t1
+  st2, r2 = thread.join t2
+  vr2 = vcpu.tls.get
+  s1 = i64.add r1 r2
+  s2 = i64.add s1 vr2
+  return s2
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, vseed: i64) {
+  vcpu.tls.set vseed
+  ve = call 2 ()
+  vt = vcpu.tls.get
+  vr = i64.add ve vt
+  return vr
+}
+}
+func () -> (i64) {
+block 0 () {
+  v0 = vcpu.tls.get
+  v3 = i64.const 3
+  v1 = i64.add v0 v3
+  vcpu.tls.set v1
+  vb = call 3 ()
+  v2 = vcpu.tls.get
+  vk = i64.const 100
+  v4 = i64.add v2 vk
+  vcpu.tls.set v4
+  v5 = i64.add v4 vb
+  return v5
+}
+}
+func () -> (i64) {
+block 0 () {
+  ; Force f3 to stay on the interpreter via thread.join-free? Use a trivial atomic.wait?
+  ; Better: `fma` is interpreter-only in wasm-jit, so f2 (emitted) MUST bounce to f3!
+  v0 = vcpu.tls.get
+  vf1 = f64.const 1.0
+  vf2 = f64.const 2.0
+  vf3 = f64.const 3.0
+  _vf = f64.fma vf1 vf2 vf3
+  v2 = i64.const 2
+  v1 = i64.mul v0 v2
+  vcpu.tls.set v1
+  return v0
+}
+}
+"#,
+    )
+    .expect("parse");
+    temen_verify::verify_module(&m).expect("verify");
+    let bytes = temen_encode::encode_module(&m);
+    let expected = onramp_exec_root(&m, &[]);
+    // t1: seed=10 -> f2 sets 13 -> f3 returns 13 & sets 26 -> f2 sets 126 & returns 139 -> f1 returns 265
+    // t2: seed=20 -> f2 sets 23 -> f3 returns 23 & sets 46 -> f2 sets 146 & returns 169 -> f1 returns 315
+    // root: 265 + 315 + 555 = 1135
+    assert_eq!(expected.status, STATUS_OK);
+    assert_eq!(expected.value, 1135);
+
+    temen_coop_set_hotness(0, 0);
+    let opened = temen_coop_open(
+        bytes.as_ptr(),
+        bytes.len(),
+        core::ptr::null(),
+        0,
+        0,
+        core::ptr::null(),
+        0,
+        COOP_LEAF_OFF,
+    );
+    assert_eq!(opened, 0, "open");
+    let (d, tierups, _invokes) = drive_coop_b2_session_allow_trap_counting(&m);
+    temen_coop_reset_hotness();
+    assert_eq!(temen_status(), STATUS_OK, "emitted status");
+    assert_eq!(
+        temen_coop_value(),
+        1135,
+        "emitted vcpu.tls across bounces and threads must match interpreter oracle"
+    );
+    assert!(tierups >= 2, "both threads must tier up f2, got {tierups}");
+    assert!(
+        d.bounces().contains(&3),
+        "emitted f2 must bounce to interpreter-only f3, got {:?}",
+        d.bounces()
+    );
+    temen_coop_close();
 }

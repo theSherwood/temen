@@ -107,9 +107,122 @@ export async function loadEngine(prev = null, { maxPages: askPages } = {}) {
 // on the engine's locks, so what it gives a run as it goes (answers, input) it leaves in the engine's
 // memory with atomics alone (`temen_x2_answer`, `temen_x2_feed`), and wakes the Worker that pumps the
 // run to take it (`temen_x2_wake`).
+// #2444 — Warm Worker pool per engine `WebAssembly.Memory`. Starting a brand-new Web Worker,
+// fetching its ES module graph, and instantiating the ~5.6 MB engine wasm costs ~20–35 ms per task;
+// keeping clean idle Workers warm lets subsequent threads and subsequent runs on the same engine
+// dispatch in <1 ms without re-allocating a 1 MiB stack + TLS block per task.
+//
+// Invariant on `pool.avail` (a 4-byte SharedArrayBuffer Int32Array shared with every Worker of this
+// engine): at every quiescent point, `avail + in_flight_x2spawn_claims == idle.length + freeStacks.length`.
+// Workers decrement `avail` atomically inside `x2_spawn` to claim an idle Worker or spare stack
+// without touching dlmalloc; `par.js` never evicts or drains `pool.idle` while any run or Worker is
+// active on `pool`, so eviction can never race an in-flight `x2_spawn`.
+const pools = new WeakMap();
+const allIdle = []; // LRU of `{ pool, w }` across engines for bounded global Worker count
+const MAX_IDLE_PER_ENGINE = Math.min(Math.max(globalThis.navigator?.hardwareConcurrency || 4, 2), 8);
+const MAX_IDLE_TOTAL = 8;
+const IDLE_REAP_MS = 10_000;
+
+function poolFor(memory) {
+  let pool = pools.get(memory);
+  if (pool === undefined) {
+    const availSab = new SharedArrayBuffer(4);
+    pool = {
+      idle: [], // warm Workers ready for a `task` message
+      freeStacks: [], // `{ stackTop, tlsBase }` pairs allocated by `x2_spawn` that hit a warm Worker
+      availSab,
+      avail: new Int32Array(availSab),
+      activeRuns: 0,
+      activeWorkers: 0,
+      reapTimer: null,
+      broken: false,
+    };
+    pools.set(memory, pool);
+  }
+  return pool;
+}
+
+function tryClaimAvail(pool) {
+  for (;;) {
+    const n = Atomics.load(pool.avail, 0);
+    if (n <= 0) return false;
+    if (Atomics.compareExchange(pool.avail, 0, n, n - 1) === n) return true;
+  }
+}
+
+function removeFromAllIdle(w) {
+  const idx = allIdle.findIndex((e) => e.w === w);
+  if (idx >= 0) allIdle.splice(idx, 1);
+}
+
+function drainPool(pool) {
+  if (pool.reapTimer !== null) {
+    clearTimeout(pool.reapTimer);
+    pool.reapTimer = null;
+  }
+  while (pool.idle.length) {
+    const w = pool.idle.pop();
+    removeFromAllIdle(w);
+    w.onmessage = null;
+    w.onerror = null;
+    w.terminate();
+  }
+  Atomics.store(pool.avail, 0, pool.freeStacks.length);
+}
+
+function scheduleReap(pool) {
+  if (pool.activeRuns > 0 || pool.activeWorkers > 0 || pool.idle.length === 0) return;
+  if (pool.reapTimer !== null) clearTimeout(pool.reapTimer);
+  pool.reapTimer = setTimeout(() => {
+    pool.reapTimer = null;
+    if (pool.activeRuns === 0 && pool.activeWorkers === 0) drainPool(pool);
+  }, IDLE_REAP_MS);
+}
+
+function evictOldIdle() {
+  while (allIdle.length > MAX_IDLE_TOTAL) {
+    // Prefer evicting an idle Worker belonging to an inactive engine so active engines stay warm.
+    const idx = allIdle.findIndex((e) => e.pool.activeRuns === 0 && e.pool.activeWorkers === 0);
+    if (idx < 0) break;
+    const { pool, w } = allIdle.splice(idx, 1)[0];
+    const pIdx = pool.idle.indexOf(w);
+    if (pIdx >= 0) {
+      pool.idle.splice(pIdx, 1);
+      Atomics.sub(pool.avail, 0, 1);
+    }
+    w.onmessage = null;
+    w.onerror = null;
+    w.terminate();
+  }
+}
+
+function releaseWorker(pool, w) {
+  pool.activeWorkers = Math.max(0, pool.activeWorkers - 1);
+  w.onmessage = null;
+  w.onerror = null;
+  if (pool.broken || pool.idle.length >= MAX_IDLE_PER_ENGINE) {
+    w.terminate();
+  } else {
+    pool.idle.push(w);
+    Atomics.add(pool.avail, 0, 1);
+    allIdle.push({ pool, w });
+    evictOldIdle();
+  }
+  scheduleReap(pool);
+}
+
+function discardWorker(pool, w) {
+  pool.activeWorkers = Math.max(0, pool.activeWorkers - 1);
+  w.onmessage = null;
+  w.onerror = null;
+  w.terminate();
+  scheduleReap(pool);
+}
+
 export function makeRunner({ module, memory, ex }) {
   const u8 = () => new Uint8Array(memory.buffer);
   const tlsSize = ex.__tls_size.value, tlsAlign = ex.__tls_align.value || 1;
+  const pool = poolFor(memory);
 
   // `ctl` gets what the run's caller feeds it with while it goes (`stdinLater`).
   const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null } = {}, ctl) => {
@@ -213,15 +326,14 @@ export function makeRunner({ module, memory, ex }) {
     const counted = tierup || jitCodegen || jitRuntimeCodegen;
     const tierupCell = counted ? ex.temen_par_alloc(4) : 0;
 
-    // A thread's Worker closes itself once its thread is out of the engine, and the page leaves it
-    // be: the thread counts itself out of the run before it is done in the engine (it still drops
-    // what it held). Chromium stops a terminated Worker that is still running about two seconds
-    // later, wherever it is, and one stopped inside the engine's allocator holds its lock for good.
-    // Only a stop that the run outlasts tears these down, as the note on `signal` above says.
+    // #1414 B6-2 / #2444: A Worker that returns cleanly from `temen_x2_run` or `temen_x2_thread` goes
+    // back into `pool.idle` for reuse instead of being terminated mid-engine. Only a stop that the
+    // run outlasts (`tornDown`), a `fail`, or `onerror` tears Workers down.
     let root = null;
     const threads = new Set();
-    // `childMems`: how many threads ran over a detached child's own memory.
-    let started = 0, childMems = 0;
+    // `started`: total tasks dispatched on Workers in this run; `reused`: how many hit a warm pooled
+    // Worker; `childMems`: how many threads ran over a detached child's own memory.
+    let started = 0, reused = 0, childMems = 0;
     // The run's output as its Workers post it, handed on in `seq` order (see `stream_chunk`).
     const output = onOutput && outputInOrder(onOutput);
     // #2579: `onCap` over the calling task's window. A detached child's window is its own memory,
@@ -238,7 +350,76 @@ export function makeRunner({ module, memory, ex }) {
       }
       return jsCap(m.slot, m.op, m.argsPtr, m.nArgs, m.mem);
     };
+    const spawnFreshWorker = (stackTop, tlsBase) => {
+      const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+      w.postMessage({ kind: 'init', module, memory, stackTop, tlsBase, avail: pool.availSab });
+      return w;
+    };
+    const acquireWorker = (cfg) => {
+      let w = null;
+      if (cfg.claimed) {
+        // `x2_spawn` already decremented `pool.avail` by 1, so `idle` or `freeStacks` is non-empty.
+        if (pool.idle.length) {
+          w = pool.idle.pop();
+          removeFromAllIdle(w);
+          reused++;
+        } else {
+          const slot = pool.freeStacks.pop();
+          w = spawnFreshWorker(slot.stackTop, slot.tlsBase);
+        }
+      } else if (cfg.stackTop !== undefined) {
+        // `x2_spawn` allocated a fresh stack+TLS pair; if an idle Worker became available in the
+        // meantime, reuse it and bank the fresh stack+TLS pair in `freeStacks` (net `avail` = 0).
+        if (pool.idle.length && tryClaimAvail(pool)) {
+          if (pool.idle.length) {
+            w = pool.idle.pop();
+            removeFromAllIdle(w);
+            pool.freeStacks.push({ stackTop: cfg.stackTop, tlsBase: cfg.tlsBase });
+            Atomics.add(pool.avail, 0, 1);
+            reused++;
+          } else {
+            Atomics.add(pool.avail, 0, 1);
+            w = spawnFreshWorker(cfg.stackTop, cfg.tlsBase);
+          }
+        } else {
+          w = spawnFreshWorker(cfg.stackTop, cfg.tlsBase);
+        }
+      } else {
+        // Root worker at run start: check idle pool / freeStacks first; otherwise allocate on main
+        // thread (safe when `pool.activeWorkers === 0`, or wait: never block main thread if a
+        // lingering worker is still exiting — `x2root` starts with exclusive main thread).
+        if (pool.idle.length && tryClaimAvail(pool)) {
+          if (pool.idle.length) {
+            w = pool.idle.pop();
+            removeFromAllIdle(w);
+            reused++;
+          } else {
+            Atomics.add(pool.avail, 0, 1);
+          }
+        }
+        if (w === null) {
+          let slot = null;
+          if (pool.freeStacks.length && tryClaimAvail(pool)) {
+            if (pool.freeStacks.length) slot = pool.freeStacks.pop();
+            else Atomics.add(pool.avail, 0, 1);
+          }
+          if (slot === null) {
+            const stackTop = ex.temen_par_alloc(STACK) + STACK;
+            const tlsBase = tlsSize > 0 ? roundUp(ex.temen_par_alloc(tlsSize + tlsAlign), tlsAlign) : 0;
+            slot = { stackTop, tlsBase };
+          }
+          w = spawnFreshWorker(slot.stackTop, slot.tlsBase);
+        }
+      }
+      pool.activeWorkers++;
+      return w;
+    };
     let tornDown = false;
+    if (pool.reapTimer !== null) {
+      clearTimeout(pool.reapTimer);
+      pool.reapTimer = null;
+    }
+    pool.activeRuns++;
     try {
       const { value = null, exit = null } = await new Promise((resolve, reject) => {
         // `failed`: why the page stopped the run, when an `onCapPark` threw.
@@ -269,7 +450,7 @@ export function makeRunner({ module, memory, ex }) {
         };
         const startWorker = (cfg) => {
           started++;
-          const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+          const w = acquireWorker(cfg);
           if (cfg.role === 'x2thread') threads.add(w);
           else root = w;
           w.onmessage = (e) => {
@@ -278,7 +459,10 @@ export function makeRunner({ module, memory, ex }) {
               // A thread of the run: the boxed closure at `start`, on a Worker of its own, with the
               // detached child's memory its window lives in, if any (B6-3c).
               if (m.x2Mem) childMems++;
-              startWorker({ role: 'x2thread', start: m.start, stackTop: m.stackTop, tlsBase: m.tlsBase, x2Mem: m.x2Mem, x2MemId: m.x2MemId });
+              startWorker({ role: 'x2thread', start: m.start, claimed: !!m.claimed, stackTop: m.stackTop, tlsBase: m.tlsBase, x2Mem: m.x2Mem, x2MemId: m.x2MemId });
+            } else if (m.kind === 'x2done') {
+              threads.delete(w);
+              releaseWorker(pool, w);
             } else if (m.kind === 'out') {
               if (output) output.chunk(m.fd, m.seq, m.bytes);
             } else if (m.kind === 'jscap') {
@@ -312,29 +496,68 @@ export function makeRunner({ module, memory, ex }) {
             } else if (m.kind === 'idle') {
               if (onIdle) onIdle();
             } else if (m.kind === 'done') {
+              if (root === w) root = null;
+              releaseWorker(pool, w);
               end(() => resolve({ value: BigInt(m.value) }));
             } else if (m.kind === 'exit') {
+              if (root === w) root = null;
+              releaseWorker(pool, w);
               end(() => resolve({ exit: m.code }));
-            } else if (m.kind === 'trap' || m.kind === 'fail') {
+            } else if (m.kind === 'trap') {
+              if (root === w) root = null;
+              releaseWorker(pool, w);
+              end(() => reject(Object.assign(new Error(m.why || 'guest trap'), { faultAddr: m.faultAddr })));
+            } else if (m.kind === 'fail') {
+              if (root === w) root = null;
+              threads.delete(w);
+              discardWorker(pool, w);
               end(() => reject(Object.assign(new Error(m.why || 'guest trap'), { faultAddr: m.faultAddr })));
             }
           };
-          w.onerror = (e) => reject(new Error(e.message || 'worker error'));
-          w.postMessage({ module, memory, win, winSize, tierup, gptr, glen: guest.length, tierupCell, seedLen, stream: !!onOutput, capModule, ...cfg });
+          w.onerror = (e) => {
+            if (root === w) root = null;
+            threads.delete(w);
+            discardWorker(pool, w);
+            reject(new Error(e.message || 'worker error'));
+          };
+          w.postMessage({
+            kind: 'task',
+            role: cfg.role,
+            win,
+            winSize,
+            tierup,
+            gptr,
+            glen: guest.length,
+            tierupCell,
+            seedLen,
+            stream: !!onOutput,
+            capModule,
+            start: cfg.start,
+            x2Mem: cfg.x2Mem,
+            x2MemId: cfg.x2MemId,
+          });
         };
         // The run starts on a Worker of its own (the page can't Atomics.wait).
-        const stackTop = ex.temen_par_alloc(STACK) + STACK;
-        const tlsBase = tlsSize > 0 ? roundUp(ex.temen_par_alloc(tlsSize + tlsAlign), tlsAlign) : 0;
-        startWorker({ role: 'x2root', stackTop, tlsBase });
+        startWorker({ role: 'x2root' });
       });
       const tierups = counted ? Atomics.load(new Int32Array(memory.buffer), tierupCell >> 2) : 0;
-      return { value, exit, started, tierups, childMems };
+      return { value, exit, started, reused, tierups, childMems };
     } finally {
       finished = true;
       if (unlisten) unlisten();
-      if (root) root.terminate();
-      if (tornDown) for (const w of threads) w.terminate();
+      if (root) {
+        discardWorker(pool, root);
+        root = null;
+      }
+      if (tornDown) {
+        pool.broken = true;
+        for (const w of threads) discardWorker(pool, w);
+        threads.clear();
+        drainPool(pool);
+      }
       for (const id of held) releaseForeign(memory, id);
+      pool.activeRuns = Math.max(0, pool.activeRuns - 1);
+      scheduleReap(pool);
     }
   };
   // The run, which resolves as above, with `feed(bytes)` and `end()` for a run fed later.
@@ -342,13 +565,15 @@ export function makeRunner({ module, memory, ex }) {
     if (!f) throw new Error('`feed` and `end` need a run fed later (`stdinLater`)');
     return f;
   };
-  return function runAcrossWorkers(guest, opts) {
+  const runAcrossWorkers = function runAcrossWorkers(guest, opts) {
     const ctl = {};
     return Object.assign(runOn(guest, opts, ctl), {
       feed: (bytes) => fedLater(ctl.feed)(bytes),
       end: () => fedLater(ctl.end)(),
     });
   };
+  runAcrossWorkers.close = () => drainPool(pool);
+  return runAcrossWorkers;
 }
 
 // How long a stopped run may take to end before its Workers are torn down (`signal` above).
