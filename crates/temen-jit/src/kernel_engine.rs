@@ -717,8 +717,8 @@ pub struct KernelVmCtx {
     pub trap_code: AtomicI64,
     /// Offset 88: pointer to active Carrier's `tls: i64` (`vcpu.tls.get`/`set`).
     pub carrier_tls: *mut i64,
-    /// Offset 96: software stack-overflow low bound (`0` = inert; else traps `StackOverflow`
-    /// when `SP - RED_ZONE < stack_limit`).
+    /// Offset 96: software stack-overflow threshold (`stack_low + RED_ZONE`, or `0` = inert;
+    /// guest prologue traps `StackOverflow` when `SP < stack_limit`, `#3290`).
     pub stack_limit: u64,
     /// Offset 104: pointer to per-Context `KernelSetJmpTable` (`null` on non-`setjmp_rt` builds).
     pub setjmp_table: *mut c_void,
@@ -2884,9 +2884,21 @@ pub enum KernelFiberStep {
     Trapped(Trap),
 }
 
-/// Compute the software stack-overflow low bound for a `run_entry` invocation on the calling stack:
-/// if currently inside a [`KernelFiber`], use that fiber's `stack_low()`, otherwise the OS thread's
-/// `stack_check::thread_limit()`.
+/// Pre-add `RED_ZONE` to a raw stack low bound so guest prologues can compare `sp < stack_limit`
+/// directly in 2 instructions without subtracting `RED_ZONE` on every call (#3290). Keeps `0`
+/// (disabled) as `0`.
+#[inline]
+fn guard_stack_limit(raw_low: u64) -> u64 {
+    if raw_low == 0 {
+        0
+    } else {
+        raw_low.saturating_add(crate::stack_check::RED_ZONE)
+    }
+}
+
+/// Compute the software stack-overflow threshold (`low + RED_ZONE`) for a `run_entry` invocation
+/// on the calling stack: if currently inside a [`KernelFiber`], use that fiber's `stack_low()`,
+/// otherwise the OS thread's `stack_check::thread_limit()`.
 #[inline]
 fn current_stack_limit() -> u64 {
     #[cfg(fiber_rt)]
@@ -2908,10 +2920,10 @@ fn current_stack_limit() -> u64 {
             }
         });
         if let Some(low) = fiber_low {
-            return low;
+            return guard_stack_limit(low);
         }
     }
-    crate::stack_check::thread_limit()
+    guard_stack_limit(crate::stack_check::thread_limit())
 }
 
 /// Pooled per-fiber control state owned behind a stable heap pointer in [`KernelFiber`].
@@ -3206,7 +3218,7 @@ impl KernelFiber {
             // `KernelFiberInner.fiber` (`Drop` releases `fiber` first) and has fresh `fuel` /
             // `carrier_tls` written by the resuming Carrier before each `resume`.
             unsafe {
-                (*vm_ptr).stack_limit = y.stack_low();
+                (*vm_ptr).stack_limit = guard_stack_limit(y.stack_low());
             }
             match unsafe { mod_clone.call_fiber_entry(func_idx, vm_ptr, arg0, first_arg as i64) } {
                 Ok(v) => v as u64,
@@ -3323,7 +3335,7 @@ impl KernelFiber {
             let res_ptr = res_addr as *mut Vec<i64>;
             unsafe {
                 (*s_ptr).yielder.set(y_ptr);
-                (*vm_ptr).stack_limit = y.stack_low();
+                (*vm_ptr).stack_limit = guard_stack_limit(y.stack_low());
                 let f: unsafe extern "C" fn(
                     *const i64,
                     *mut i64,
@@ -5828,6 +5840,143 @@ fn collect_mem_needs(f: &Func) -> (bool, Vec<u64>) {
     (has_mem, needs)
 }
 
+/// Exhaustive check for whether `f` can emit any non-safepoint `call` (guest call, host thunk,
+/// demand-page miss, tail call, or Cranelift float/SIMD libcall). Pure leaf functions whose only
+/// call is the cold `PreserveAll` `krt_safepoint_slow` skip the prologue stack check (#3290).
+fn func_needs_stack_check(f: &Func, demand_pages: u64, has_mem: bool) -> bool {
+    use temen_ir::{FUnOp, VFloatUnOp};
+    if demand_pages > 0 && has_mem {
+        return true;
+    }
+    for blk in &f.blocks {
+        match blk.term {
+            Terminator::ReturnCall { .. } | Terminator::ReturnCallIndirect { .. } => return true,
+            Terminator::Br { .. }
+            | Terminator::BrIf { .. }
+            | Terminator::BrTable { .. }
+            | Terminator::Return(_)
+            | Terminator::Unreachable => {}
+        }
+        for inst in &blk.insts {
+            let calls = match inst {
+                // Pure leaf instructions that never emit a call or Cranelift libcall.
+                Inst::ConstI32(_)
+                | Inst::ConstI64(_)
+                | Inst::ConstF32(_)
+                | Inst::ConstF64(_)
+                | Inst::ConstV128(_)
+                | Inst::RefFunc { .. }
+                | Inst::DataSelf { .. }
+                | Inst::DataSym(_)
+                | Inst::DataTop
+                | Inst::RefSym { .. }
+                | Inst::DurableShadowBase
+                | Inst::VcpuTlsGet
+                | Inst::VcpuTlsSet { .. }
+                | Inst::IntBin { .. }
+                | Inst::IntBinImm { .. }
+                | Inst::IntCmp { .. }
+                | Inst::IntCmpImm { .. }
+                | Inst::IntUn { .. }
+                | Inst::Eqz { .. }
+                | Inst::Convert { .. }
+                | Inst::Select { .. }
+                | Inst::FBin { .. }
+                | Inst::FUn {
+                    op: FUnOp::Abs | FUnOp::Neg | FUnOp::Sqrt,
+                    ..
+                }
+                | Inst::FCmp { .. }
+                | Inst::FToISat { .. }
+                | Inst::FToITrap { .. }
+                | Inst::IToFConv { .. }
+                | Inst::Cast { .. }
+                | Inst::Load { .. }
+                | Inst::Store { .. }
+                | Inst::V128Load { .. }
+                | Inst::V128Store { .. }
+                | Inst::AtomicLoad { .. }
+                | Inst::AtomicStore { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::AtomicCmpxchg { .. }
+                | Inst::AtomicFence { .. }
+                | Inst::Splat { .. }
+                | Inst::ExtractLane { .. }
+                | Inst::ReplaceLane { .. }
+                | Inst::VIntBin { .. }
+                | Inst::VIntCmp { .. }
+                | Inst::VShift { .. }
+                | Inst::VIntUn { .. }
+                | Inst::VPopcnt { .. }
+                | Inst::VAvgr { .. }
+                | Inst::VDot { .. }
+                | Inst::VDotI8 { .. }
+                | Inst::VExtMul { .. }
+                | Inst::VExtAddPairwise { .. }
+                | Inst::VQ15MulrSat { .. }
+                | Inst::VSatBin { .. }
+                | Inst::VWiden { .. }
+                | Inst::VNarrow { .. }
+                | Inst::VConvert { .. }
+                | Inst::VAnyTrue { .. }
+                | Inst::VAllTrue { .. }
+                | Inst::VBitmask { .. }
+                | Inst::VFloatCmp { .. }
+                | Inst::VFloatBin { .. }
+                | Inst::VFloatUn {
+                    op: VFloatUnOp::Abs | VFloatUnOp::Neg | VFloatUnOp::Sqrt,
+                    ..
+                }
+                | Inst::VPMinMax { .. }
+                | Inst::VBitBin { .. }
+                | Inst::VNot { .. }
+                | Inst::Bitselect { .. }
+                | Inst::Shuffle { .. }
+                | Inst::Swizzle { .. } => false,
+                // Guest calls, host thunks, capability/import ops, concurrency, setjmp, and
+                // float/SIMD ops that may lower to a Cranelift libcall on targets without SSE4.1/FMA.
+                Inst::Call { .. }
+                | Inst::CallIndirect(_)
+                | Inst::CapCall(_)
+                | Inst::CallImport(_)
+                | Inst::CallSym(_)
+                | Inst::CallImportDyn(_)
+                | Inst::ExportHandle { .. }
+                | Inst::ImportAttach { .. }
+                | Inst::CapSelfTypeId { .. }
+                | Inst::CapSelfCovers { .. }
+                | Inst::MemCopy { .. }
+                | Inst::MemMove { .. }
+                | Inst::MemFill { .. }
+                | Inst::MemoryWait { .. }
+                | Inst::MemoryNotify { .. }
+                | Inst::ThreadSpawn { .. }
+                | Inst::ThreadJoin { .. }
+                | Inst::ContNew { .. }
+                | Inst::ContResume { .. }
+                | Inst::Suspend { .. }
+                | Inst::SetJmp { .. }
+                | Inst::LongJmp { .. }
+                | Inst::Fma { .. }
+                | Inst::VFma { .. }
+                | Inst::FUn {
+                    op: FUnOp::Ceil | FUnOp::Floor | FUnOp::Trunc | FUnOp::Nearest,
+                    ..
+                }
+                | Inst::VFloatUn {
+                    op:
+                        VFloatUnOp::Ceil | VFloatUnOp::Floor | VFloatUnOp::Trunc | VFloatUnOp::Nearest,
+                    ..
+                } => true,
+            };
+            if calls {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 type SrcLocsMap = std::collections::HashMap<(u32, u32, u32), u32>;
 type VarLabelsMap = std::collections::HashMap<(u32, u32), Vec<(u32, u32)>>;
 
@@ -5917,16 +6066,16 @@ fn lower_func(
     }
     let fuel_in = entry_params[if sret { 2 } else { 1 }];
 
-    // Always-on software stack-overflow check (STACK_GUARD.md): runs before any host call or
-    // safepoint so unbounded recursion traps `Trap::StackOverflow` cleanly on both thread and
-    // fiber stacks.
-    {
+    // Always-on software stack-overflow check (STACK_GUARD.md) for any function that may make a
+    // non-safepoint call. Pure leaf functions skip it (#3290): every caller verified `RED_ZONE`
+    // margin, `validate::x86` enforces `frame <= RED_ZONE`, and cold `PreserveAll`
+    // `krt_safepoint_slow` is I5-exempt. `OFF_STACK_LIMIT` already includes `RED_ZONE`.
+    if func_needs_stack_check(f, demand_pages, has_mem) {
         let limit = b
             .ins()
             .load(I64, MemFlags::trusted(), vmctx_val, OFF_STACK_LIMIT);
         let sp = b.ins().get_stack_pointer(I64);
-        let guard = b.ins().iadd_imm(sp, -(crate::stack_check::RED_ZONE as i64));
-        let ov = b.ins().icmp(IntCC::UnsignedLessThan, guard, limit);
+        let ov = b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
         let stack_ov = b.create_block();
         let stack_ok = b.create_block();
         b.ins().brif(ov, stack_ov, &[], stack_ok, &[]);
@@ -8603,14 +8752,13 @@ fn lower_pic_cap_thunk(
     let arg_start = if sret { 3 } else { 2 };
     let args = &entry_params[arg_start..];
 
-    // Software stack-overflow check (required before any `call`).
+    // Software stack-overflow check (required before any `call`; `stack_limit` includes RED_ZONE).
     {
         let limit = b
             .ins()
             .load(I64, MemFlags::trusted(), vmctx, OFF_STACK_LIMIT);
         let sp = b.ins().get_stack_pointer(I64);
-        let guard = b.ins().iadd_imm(sp, -(crate::stack_check::RED_ZONE as i64));
-        let ov = b.ins().icmp(IntCC::UnsignedLessThan, guard, limit);
+        let ov = b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
         let stack_ov = b.create_block();
         let stack_ok = b.create_block();
         b.ins().brif(ov, stack_ov, &[], stack_ok, &[]);
@@ -9997,6 +10145,71 @@ block 0 (va: i64, vb: i64) {
         assert_eq!(
             fuel_trap.remaining, 90,
             "trapping callee must flush exact remaining fuel without trampoline clobbering it"
+        );
+    }
+
+    #[test]
+    fn leaf_elides_stack_check_and_recursion_traps_stack_overflow() {
+        let src = r#"
+func 0 (i64) -> (i64) {
+block 0 (vx: i64) {
+  vy = call 1 (vx)
+  return vy
+}
+}
+func 1 (i64) -> (i64) {
+block 0 (vx: i64) {
+  v1 = i64.const 1
+  vr = i64.add vx v1
+  return vr
+}
+}
+func 2 (i64) -> (i64) {
+block 0 (vx: i64) {
+  v1 = i64.const 1
+  vn = i64.add vx v1
+  vr = call 2 (vn)
+  vz = i64.add vr v1
+  return vz
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        assert!(!func_needs_stack_check(&m.funcs[1], 0, false));
+        assert!(func_needs_stack_check(&m.funcs[0], 0, false));
+        assert!(func_needs_stack_check(&m.funcs[2], 0, false));
+
+        let compiled = compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile");
+        let mem = KernelMemory::empty();
+        let poll = AtomicU64::new(0);
+        let mut tls = 0i64;
+        let mut fuel = FuelCell::unlimited();
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[41],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::new(StubBridge),
+            ),
+            Ok(vec![42])
+        );
+        // Unbounded recursion must still hit `Trap::StackOverflow` cleanly with pre-added RED_ZONE.
+        let mut fuel_rec = FuelCell::unlimited();
+        assert_eq!(
+            compiled.run_entry(
+                2,
+                &[0],
+                &mem,
+                &poll,
+                &mut fuel_rec,
+                &mut tls,
+                Arc::new(StubBridge),
+            ),
+            Err(Trap::StackOverflow)
         );
     }
 }
