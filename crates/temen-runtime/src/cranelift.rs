@@ -588,6 +588,9 @@ impl KernelBridge for CraneliftBridge {
                     alt_data_sp,
                 } => return Ok(Some((func_idx, arg, alt_data_sp))),
                 PollAction::Pause => {
+                    if crate::durable::is_window_unwinding(&self.world) {
+                        return Ok(None);
+                    }
                     self.wait_pause_gate(fuel)?;
                     pf = self.world.domain.poll_flags();
                     if pf.is_empty() {

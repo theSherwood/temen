@@ -2143,12 +2143,35 @@ pub(crate) mod x86 {
                 preds[ti].push(fi);
             }
         }
-        // A loop header is the target of a back edge. Blocks are sorted by offset and Cranelift lays
-        // a loop out so its back edge comes from a higher offset, so `pred index >= own index`
-        // identifies headers (a rare forward edge from a later block only over-widens — still sound).
-        let is_header: Vec<bool> = (0..nb)
-            .map(|ti| preds[ti].iter().any(|&fi| fi >= ti))
-            .collect();
+        // A loop header is the target of a CFG cycle back-edge (found by DFS from entry).
+        // Using true DFS back-edges instead of `pred >= self` avoids spuriously widening acyclic
+        // cold-block rejoins (e.g. `emit_kernel_page_check`'s `miss -> done` or `emit_safepoint`'s
+        // `slow -> done`, which Cranelift places after `done` in byte order). Every cycle contains
+        // at least one DFS back-edge, and `verify` independently checks the resulting fixpoint.
+        let mut is_header = vec![false; nb];
+        if nb > 0 {
+            let mut color = vec![0u8; nb]; // 0 = unvisited, 1 = on stack, 2 = done
+            let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+            color[0] = 1;
+            while let Some((u, next_si)) = stack.last_mut() {
+                let u = *u;
+                if *next_si < cfg.succs[u].len() {
+                    let v = cfg.succs[u][*next_si];
+                    *next_si += 1;
+                    match color[v] {
+                        0 => {
+                            color[v] = 1;
+                            stack.push((v, 0));
+                        }
+                        1 => is_header[v] = true,
+                        _ => {}
+                    }
+                } else {
+                    color[u] = 2;
+                    stack.pop();
+                }
+            }
+        }
         let mut in_st: Vec<Option<State>> = vec![None; nb];
         let mut out_st: Vec<Option<Out>> = vec![None; nb];
         for _ in 0..nb * 4 + 8 {
@@ -5619,6 +5642,14 @@ pub(crate) mod x86 {
                         alu,
                         src: Opnd::Imm(immv as u64),
                     },
+                    // 32-bit `and r32, imm` zero-extends into the 64-bit register, so it is
+                    // bit-identical to 64-bit `and r64, (imm as u32 as u64)`. Cranelift emits this
+                    // shorter encoding for `i64.and` masks fitting in `u32` (e.g. `and eax, 0x7fff`).
+                    (false, 4, Some(Alu::And), Some(dst)) => Eff::Alu {
+                        dst,
+                        alu: Alu::And,
+                        src: Opnd::Imm(immv as u32 as u64),
+                    },
                     (false, 4, _, Some(dst)) => Eff::Wr32(bit(dst)),
                     (false, ..) => Eff::WrRm, // 64-bit or/adc/sbb/xor, or 16-bit: clobber r/m
                 }
@@ -6041,6 +6072,25 @@ pub(crate) mod x86 {
                 Some(Decoded {
                     imm_len: 4,
                     ..one(c, start, Normal, Eff::Alu { dst: 0, alu, src })
+                })
+            }
+            // 32-bit accumulator `and eax, imm32` zero-extends into `rax`, bit-identical to
+            // 64-bit `and rax, (imm as u32 as u64)`.
+            0x25 if !p.rex_w && p.osz() == 4 => {
+                let imm = read_imm(c, 4)?;
+                let src = Opnd::Imm(imm as u32 as u64);
+                Some(Decoded {
+                    imm_len: 4,
+                    ..one(
+                        c,
+                        start,
+                        Normal,
+                        Eff::Alu {
+                            dst: 0,
+                            alu: Alu::And,
+                            src,
+                        },
+                    )
                 })
             }
             // The 32-bit forms zero-extend, as every 32-bit ALU write does (#2815).

@@ -3646,7 +3646,7 @@ unsafe fn run_poll_flags(vmctx: *mut KernelVmCtx, flags: u64) {
 #[inline]
 unsafe fn finish_thunk_fuel(ctx: &KernelVmCtx, holder: &KernelBridgeHolder, fuel: &mut FuelCell) {
     let flags = (*ctx.domain_poll).load(Ordering::Acquire);
-    if flags != 0 || (fuel.metered && fuel.remaining > SAFEPOINT_POLL_STRIDE) {
+    if flags != 0 || fuel.remaining > SAFEPOINT_POLL_STRIDE {
         holder.clamp_fuel(fuel, flags != 0);
     }
 }
