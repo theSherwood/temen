@@ -973,9 +973,7 @@ fn ir_once(kernel: &str, engine: &str, n: i32) {
                     args: &[i64],
                     _mem: Option<&dyn temen::kernel::GuestMem>,
                 ) -> temen::runtime::CapResult {
-                    let mut out = [0i64; 8];
-                    out[0] = args[0] + 1;
-                    temen::runtime::CapResult::ReadyInline(out, 1)
+                    temen::runtime::CapResult::ready1(args[0] + 1)
                 }
             }
             let (cfg, args): (temen::runtime::RunConfig, Vec<i64>) = if kernel == "hostcall" {

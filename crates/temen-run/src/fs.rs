@@ -1210,9 +1210,8 @@ mod tests {
                 &[fd, 0, 8192],
                 Some(&mem),
             ) {
-                temen_runtime::CapResult::ReadyInline(v, len) => {
-                    assert!(len >= 1, "expected scalar errno");
-                    assert_eq!(v[0], EINVAL, "plain host_fs must refuse FS_MAP_REGION");
+                temen_runtime::CapResult::Ready1(v) => {
+                    assert_eq!(v, EINVAL, "plain host_fs must refuse FS_MAP_REGION");
                 }
                 temen_runtime::CapResult::Kernel(CapOutcome::Ready(v)) => {
                     assert_eq!(v[0], EINVAL, "plain host_fs must refuse FS_MAP_REGION");

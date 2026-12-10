@@ -106,6 +106,21 @@ impl CapHandler for CapRouter {
         }
     }
 
+    fn supports_call_fast(&self) -> bool {
+        self.by_type_handle.values().any(|h| h.supports_call_fast())
+            || self.by_type.values().any(|h| h.supports_call_fast())
+            || self
+                .fallback
+                .as_ref()
+                .is_some_and(|h| h.supports_call_fast())
+    }
+
+    #[inline]
+    fn call_fast(&self, handle: i32, type_id: u32, op: u32, a0: i64, a1: i64) -> Option<i64> {
+        self.resolve(type_id, handle)?
+            .call_fast(handle, type_id, op, a0, a1)
+    }
+
     fn still_waiting(&self, key: WaitKey) -> bool {
         // Any registered handler that tracks `key` keeps it pending; if none explicitly claim
         // completion, check handlers conservatively.
@@ -867,6 +882,19 @@ impl CapHandler for StdPowerbox {
             return CapResult::ready1(self.read_clock_ns());
         }
         CapResult::Kernel(self.call(domain, ctx, handle, type_id, op, args, mem))
+    }
+
+    #[inline]
+    fn supports_call_fast(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn call_fast(&self, handle: i32, type_id: u32, op: u32, _a0: i64, _a1: i64) -> Option<i64> {
+        if type_id == cap_id::CLOCK && op == 0 && handle == STD_HANDLE_CLOCK {
+            return Some(self.read_clock_ns());
+        }
+        None
     }
 
     fn still_waiting(&self, key: WaitKey) -> bool {

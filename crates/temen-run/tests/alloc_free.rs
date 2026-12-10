@@ -193,7 +193,7 @@ block 1 (v0: i64) {
     )
 }
 
-/// Zero-allocation host procedure answering `x + 1` via `CapResult::ReadyInline`.
+/// Zero-allocation host procedure answering `x + 1` via `CapResult::ready1`.
 struct AddOneCap;
 
 impl CapHandler for AddOneCap {
@@ -220,19 +220,7 @@ impl CapHandler for AddOneCap {
         args: &[i64],
         _mem: Option<&dyn GuestMem>,
     ) -> CapResult {
-        CapResult::ReadyInline(
-            [
-                args.first().copied().unwrap_or(0).wrapping_add(1),
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ],
-            1,
-        )
+        CapResult::ready1(args.first().copied().unwrap_or(0).wrapping_add(1))
     }
 }
 

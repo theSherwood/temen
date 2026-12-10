@@ -300,11 +300,15 @@ pub use temen_mem::{host_page_size, host_region_granularity, SharedMem};
 /// Extended capability call outcome supporting `temen-runtime` domain process ops alongside
 /// standard [`CapOutcome`].
 pub enum CapResult {
+    /// Zero-allocation empty ready reply (`[]`).
+    Ready0,
+    /// Zero-allocation single-scalar ready reply (`[v]`) — avoids 64-byte zero-fill and shrinks
+    /// `CapResult` from 80 bytes to `<= 48` bytes (`#3286`).
+    Ready1(i64),
+    /// Zero-allocation two-scalar ready reply (`[a, b]`).
+    Ready2(i64, i64),
     /// Standard kernel outcome (`Ready`, `Park`, `Trap`).
     Kernel(CapOutcome),
-    /// Allocation-free inline ready results (`vals[..len]`, `len <= 8`) for hot host capabilities
-    /// (`Clock`, `HostProc`, etc.; `#2486`).
-    ReadyInline([i64; 8], u8),
     /// Two-phase transactional image replacement (`execve`).
     ReplaceImage(Box<ReplaceImagePlan>),
     /// Clone the calling domain (`fork`): returns `child_pid` in parent, `0` in child.
@@ -323,25 +327,36 @@ pub enum CapResult {
     CloseHandleAndReturn { handle: i32, result: i64 },
 }
 
-const _: () = assert!(std::mem::size_of::<CapResult>() <= 80);
+const _: () = assert!(std::mem::size_of::<CapResult>() <= 48);
 
 impl CapResult {
     /// Zero-allocation empty ready reply (`[]`).
     #[inline]
     pub const fn ready0() -> Self {
-        Self::ReadyInline([0; 8], 0)
+        Self::Ready0
     }
 
     /// Zero-allocation single-scalar ready reply (`[v]`).
     #[inline]
     pub const fn ready1(v: i64) -> Self {
-        Self::ReadyInline([v, 0, 0, 0, 0, 0, 0, 0], 1)
+        Self::Ready1(v)
     }
 
     /// Zero-allocation two-scalar ready reply (`[a, b]`).
     #[inline]
     pub const fn ready2(a: i64, b: i64) -> Self {
-        Self::ReadyInline([a, b, 0, 0, 0, 0, 0, 0], 2)
+        Self::Ready2(a, b)
+    }
+
+    /// Build a ready reply from a slice, staying allocation-free for `<= 2` words.
+    #[inline]
+    pub fn ready_slice(vals: &[i64]) -> Self {
+        match vals {
+            [] => Self::Ready0,
+            [a] => Self::Ready1(*a),
+            [a, b] => Self::Ready2(*a, *b),
+            many => Self::Kernel(CapOutcome::Ready(many.to_vec())),
+        }
     }
 }
 
@@ -376,6 +391,23 @@ pub trait CapHandler: Send + Sync {
         mem: Option<&dyn GuestMem>,
     ) -> CapResult {
         CapResult::Kernel(self.call(domain, ctx, handle, type_id, op, args, mem))
+    }
+
+    /// Whether [`Self::call_fast`] handles hot synchronous scalar calls (`nargs <= 2`,
+    /// `nresults <= 1`, no guest-memory access needed, `#3286`). Queried once per activation so
+    /// handlers that only implement [`Self::call`]/[`Self::call_ex`] pay zero extra dispatch cost.
+    #[inline]
+    fn supports_call_fast(&self) -> bool {
+        false
+    }
+
+    /// Optional register-ABI fast path for synchronous scalar calls (`nargs <= 2 && nresults <= 1`):
+    /// all inputs pass in SysV integer registers (`rdi..r9`) and `Option<i64>` returns in
+    /// `(rax, rdx)` with zero `sret`, zero stack spills, and zero `CapResult` construction.
+    /// Return `Some(val)` on fast hit, or `None` to fall through to [`Self::call_ex`].
+    #[inline]
+    fn call_fast(&self, _handle: i32, _type_id: u32, _op: u32, _a0: i64, _a1: i64) -> Option<i64> {
+        None
     }
 
     /// Re-check whether a [`CapOutcome::Park`] wait on `key` is still unmet. Invoked under the

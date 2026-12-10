@@ -7447,7 +7447,7 @@ fn step_carrier_once_inner(
                                 task.exec.deliver_results(&fast_out[..nres_usize]);
                                 continue;
                             }
-                            CapResult::ReadyInline(fast_out, nresults)
+                            CapResult::ready_slice(&fast_out[..nres_usize])
                         }
                         DispatchOutcome::Trap(t) => CapResult::Kernel(CapOutcome::Trap(t)),
                         #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
@@ -7569,9 +7569,21 @@ fn step_carrier_once_inner(
                     CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
                         unreachable!("powerbox-resolved CapResult escaped dispatch")
                     }
-                    CapResult::ReadyInline(vals, len) => {
-                        task.exec
-                            .deliver_results(&vals[..usize::from(len).min(vals.len())]);
+                    CapResult::Ready0 | CapResult::Ready1(_) | CapResult::Ready2(_, _) => {
+                        let tmp;
+                        let slice: &[i64] = match cap_res {
+                            CapResult::Ready0 => &[],
+                            CapResult::Ready1(v) => {
+                                tmp = [v, 0];
+                                &tmp[..1]
+                            }
+                            CapResult::Ready2(a, b) => {
+                                tmp = [a, b];
+                                &tmp[..2]
+                            }
+                            _ => unreachable!(),
+                        };
+                        task.exec.deliver_results(slice);
                         let pf = world.domain.poll_flags();
                         if pf.0 != 0 {
                             if pf.contains(PollFlags::FREEZE) {
@@ -9972,9 +9984,17 @@ pub(crate) fn resume_inline_bytecode(
                     },
                 };
                 match cap_res {
-                    CapResult::ReadyInline(vals, len) => {
+                    CapResult::Ready0 => {
                         target_world.maybe_activate_pending_freeze();
-                        exec.deliver_results(&vals[..usize::from(len).min(vals.len())]);
+                        exec.deliver_results(&[]);
+                    }
+                    CapResult::Ready1(v) => {
+                        target_world.maybe_activate_pending_freeze();
+                        exec.deliver_results(&[v]);
+                    }
+                    CapResult::Ready2(a, b) => {
+                        target_world.maybe_activate_pending_freeze();
+                        exec.deliver_results(&[a, b]);
                     }
                     CapResult::Kernel(CapOutcome::Ready(vals)) => {
                         target_world.maybe_activate_pending_freeze();

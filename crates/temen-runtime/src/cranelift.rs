@@ -76,6 +76,21 @@ std::thread_local! {
     /// Park metadata handed back by a `ServeHandler` fiber right before calling `park_current_fiber`.
     static PENDING_SERVE_PARK: RefCell<Option<PendingServePark>> =
         const { RefCell::new(None) };
+    /// Non-ready `CapResult` (e.g. `Park`/`ReplaceImage`/`CloneDomain`/`SpawnProcess`) returned
+    /// by `cap_call_fast` so `cap_call` forwards it to `cap_call_slow` without re-invoking the
+    /// underlying host handler (`#3286`).
+    static PENDING_FAST_CAP_RESULT: RefCell<Option<CapResult>> = const { RefCell::new(None) };
+}
+
+#[cold]
+#[inline(never)]
+fn stash_pending_fast_cap_result(res: CapResult) {
+    PENDING_FAST_CAP_RESULT.with(|c| *c.borrow_mut() = Some(res));
+}
+
+#[inline]
+fn take_pending_fast_cap_result() -> Option<CapResult> {
+    PENDING_FAST_CAP_RESULT.with(|c| c.borrow_mut().take())
 }
 
 #[inline]
@@ -273,6 +288,10 @@ pub(crate) struct CraneliftBridge {
     /// `Option<&dyn GuestMem>` with zero `image.read()` and zero `Arc::clone`/`drop` (`#2954`).
     cached_image_epoch: u64,
     cached_kmem: Option<Arc<KernelMemory>>,
+    /// Cached immutable domain powerbox id, domain id, and `caps.supports_call_fast()` (`#3286`).
+    pb_id: u64,
+    domain_id: temen_kernel::DomainId,
+    caps_has_fast: bool,
 }
 
 struct DeferredHandoffFlushGuard<'a>(&'a temen_kernel::WaitIndex);
@@ -303,6 +322,9 @@ impl CraneliftBridge {
         owns_held_busy: Arc<AtomicBool>,
     ) -> CraneliftBridge {
         let (cached_image_epoch, cached_kmem) = world.kernel_mem_with_epoch();
+        let pb_id = world.powerbox.id();
+        let domain_id = world.domain.id;
+        let caps_has_fast = world.caps.supports_call_fast();
         CraneliftBridge {
             world,
             fuel_world,
@@ -311,6 +333,9 @@ impl CraneliftBridge {
             owns_held_busy,
             cached_image_epoch,
             cached_kmem,
+            pb_id,
+            domain_id,
+            caps_has_fast,
         }
     }
 
@@ -1490,6 +1515,22 @@ impl KernelBridge for CraneliftBridge {
         carrier_tls: &mut i64,
     ) -> Result<BridgeCapOutcome, Trap> {
         let (carrier_id, ctx, kind) = current_carrier_ctx_and_kind();
+        if let Some(stashed) = take_pending_fast_cap_result() {
+            return self.cap_call_slow(
+                Some(SlowDispatchOutcome::Result(stashed)),
+                carrier_id,
+                ctx,
+                kind,
+                handle,
+                type_id,
+                op,
+                args,
+                results,
+                upcall_depth,
+                fuel,
+                carrier_tls,
+            );
+        }
         let slow_mem;
         let mem_ref: Option<&dyn GuestMem> = if self.world.image_epoch() == self.cached_image_epoch
         {
@@ -1514,13 +1555,9 @@ impl KernelBridge for CraneliftBridge {
             true,
             mem_ref,
         ) {
-            DispatchOutcome::Ready => {
-                let pf = self.world.domain.poll_flags();
-                if pf.0 != 0 {
-                    self.cap_call_post_poll(pf, fuel)?;
-                }
-                Ok(BridgeCapOutcome::Ready)
-            }
+            // `krt_cap_call_inner` checks `(*ctx.domain_poll).load(Acquire)` right after we return
+            // `Ready` and dispatches `FREEZE`/`PAUSED`/`UPCALL`/`KILL` via `on_poll`.
+            DispatchOutcome::Ready => Ok(BridgeCapOutcome::Ready),
             DispatchOutcome::InvokeJitFast { tramp, got } => Ok(BridgeCapOutcome::InvokeUnit {
                 tramp,
                 args_offset: 1,
@@ -1544,12 +1581,112 @@ impl KernelBridge for CraneliftBridge {
         }
     }
 
+    #[inline]
+    fn cap_call_fast(
+        &self,
+        handle_counts: u64,
+        tid_op: u64,
+        a0: i64,
+        a1: i64,
+        a2: i64,
+    ) -> temen_jit::kernel_engine::FastCapOutcome {
+        use temen_jit::kernel_engine::{
+            unpack_cap_handle_counts, unpack_cap_tid_op, FastCapOutcome,
+        };
+        if self.world.has_external_powerbox || self.world.domain.has_shadow_arena() {
+            return FastCapOutcome::Fallback;
+        }
+        let (handle, nargs, _nresults) = unpack_cap_handle_counts(handle_counts);
+        let (type_id, op) = unpack_cap_tid_op(tid_op);
+        let cur_epoch = self.world.powerbox.epoch();
+        let Some((inner_handle, host_tid, eff_op)) =
+            crate::powerbox::resolve_host_cap_fast(self.pb_id, cur_epoch, handle, type_id, op)
+        else {
+            return FastCapOutcome::Fallback;
+        };
+        if self.caps_has_fast && nargs <= 2 {
+            if let Some(v) = self
+                .world
+                .caps
+                .call_fast(inner_handle, host_tid, eff_op, a0, a1)
+            {
+                return FastCapOutcome::Ready(v);
+            }
+        }
+        self.cap_call_fast_ex(inner_handle, host_tid, eff_op, nargs, a0, a1, a2)
+    }
+
+    #[inline]
+    fn fast_dispatch(&self) -> Option<temen_jit::kernel_engine::FastBridgeDispatch> {
+        Some(temen_jit::kernel_engine::fast_bridge_dispatch(self))
+    }
+
     fn demand_page_miss(&self, off: u64, len: u64, flags: u64) -> Result<(), Trap> {
         self.demand_page_miss_impl(off, len, flags)
     }
 }
 
 impl CraneliftBridge {
+    /// Out-of-line `call_ex` fast path so `cap_fast_tramp_for::<CraneliftBridge>` keeps a tiny
+    /// register frame when `CapHandler::call_fast` handles the call directly (`#3286`).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn cap_call_fast_ex(
+        &self,
+        inner_handle: i32,
+        host_tid: u32,
+        eff_op: u32,
+        nargs: usize,
+        a0: i64,
+        a1: i64,
+        a2: i64,
+    ) -> temen_jit::kernel_engine::FastCapOutcome {
+        use temen_jit::kernel_engine::FastCapOutcome;
+        if self.world.image_epoch() != self.cached_image_epoch {
+            return FastCapOutcome::Fallback;
+        }
+        let (_, ctx, _) = current_carrier_ctx_and_kind();
+        let args_buf = [a0, a1, a2];
+        let args = &args_buf[..nargs.min(3)];
+        let mem_ref = self.cached_kmem.as_deref().map(|km| km as &dyn GuestMem);
+        match self.world.caps.call_ex(
+            self.domain_id,
+            ctx,
+            inner_handle,
+            host_tid,
+            eff_op,
+            args,
+            mem_ref,
+        ) {
+            CapResult::Ready0 => FastCapOutcome::Ready(0),
+            CapResult::Ready1(v) | CapResult::Ready2(v, _) => FastCapOutcome::Ready(v),
+            CapResult::Kernel(CapOutcome::Ready(vals)) => {
+                FastCapOutcome::Ready(vals.first().copied().unwrap_or(0))
+            }
+            CapResult::Kernel(CapOutcome::Trap(t)) => FastCapOutcome::trap(t),
+            other => self.cap_call_fast_cold(other),
+        }
+    }
+    /// Resolve non-scalar/slow `CapResult` returned from `cap_call_fast` without ever invoking the
+    /// underlying host handler a second time.
+    #[cold]
+    #[inline(never)]
+    fn cap_call_fast_cold(&self, res: CapResult) -> temen_jit::kernel_engine::FastCapOutcome {
+        use temen_jit::kernel_engine::FastCapOutcome;
+        match crate::powerbox::finish_host_cap_result(&self.world, res) {
+            CapResult::Ready0 => FastCapOutcome::Ready(0),
+            CapResult::Ready1(v) | CapResult::Ready2(v, _) => FastCapOutcome::Ready(v),
+            CapResult::Kernel(CapOutcome::Ready(vals)) => {
+                FastCapOutcome::Ready(vals.first().copied().unwrap_or(0))
+            }
+            CapResult::Kernel(CapOutcome::Trap(t)) => FastCapOutcome::trap(t),
+            other => {
+                stash_pending_fast_cap_result(other);
+                FastCapOutcome::Fallback
+            }
+        }
+    }
     #[cold]
     #[inline(never)]
     fn cap_call_post_poll(&self, pf: PollFlags, fuel: &mut FuelCell) -> Result<(), Trap> {
@@ -1717,8 +1854,28 @@ impl CraneliftBridge {
                 CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
                     unreachable!("powerbox-resolved CapResult escaped dispatch")
                 }
-                CapResult::ReadyInline(vals, len) => {
-                    let n = usize::from(len).min(vals.len()).min(results.len());
+                CapResult::Ready0 => {
+                    results.fill(0);
+                    let pf = self.world.domain.poll_flags();
+                    if pf.0 != 0 {
+                        self.cap_call_post_poll(pf, fuel)?;
+                    }
+                    return Ok(BridgeCapOutcome::Ready);
+                }
+                CapResult::Ready1(v) => {
+                    if !results.is_empty() {
+                        results[0] = v;
+                        results[1..].fill(0);
+                    }
+                    let pf = self.world.domain.poll_flags();
+                    if pf.0 != 0 {
+                        self.cap_call_post_poll(pf, fuel)?;
+                    }
+                    return Ok(BridgeCapOutcome::Ready);
+                }
+                CapResult::Ready2(a, b) => {
+                    let vals = [a, b];
+                    let n = vals.len().min(results.len());
                     results[..n].copy_from_slice(&vals[..n]);
                     if n < results.len() {
                         results[n..].fill(0);
