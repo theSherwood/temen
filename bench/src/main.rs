@@ -1560,26 +1560,47 @@ fn temen_call_host(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -> i6
     }
 }
 
-/// [`temen_call_host`] through the real capability path (#2319): `temen_runtime::run` over a
-/// fresh host procedure grant (`x -> x+1`), whose handle the kernel takes first (`lead`).
+/// [`temen_call_host`] through the real capability path (#2319 / #3297): `temen_runtime::run`
+/// over a fresh host capability grant supporting both op 0 (`hostproc`: `x -> x + 1` via
+/// `call_fast`) and op 1 (`hostbuf_proc`: 64-byte buffer sum via `GuestMem::read_bytes`).
 fn temen_call_dispatch(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -> i64 {
-    struct IncCap;
-    impl temen_runtime::CapHandler for IncCap {
+    struct DispatchCap;
+    impl DispatchCap {
+        #[inline]
+        fn sum_guest_buf(
+            args: &[i64],
+            mem: Option<&dyn temen_runtime::GuestMem>,
+        ) -> Result<i64, temen_runtime::temen_kernel::Trap> {
+            let ptr = args[0] as u64;
+            let len = (args[1] as usize).min(64);
+            let mut buf = [0u8; 64];
+            let m = mem.ok_or(temen_runtime::temen_kernel::Trap::MemoryFault)?;
+            m.read_bytes(ptr, &mut buf[..len])?;
+            Ok(buf[..len].iter().map(|&b| b as i64).sum())
+        }
+    }
+    impl temen_runtime::CapHandler for DispatchCap {
         fn call(
             &self,
             _domain: temen_runtime::temen_kernel::DomainId,
             _ctx: temen_runtime::temen_kernel::ContextId,
             _handle: i32,
             _type_id: u32,
-            _op: u32,
+            op: u32,
             args: &[i64],
-            _mem: Option<&dyn temen_runtime::GuestMem>,
+            mem: Option<&dyn temen_runtime::GuestMem>,
         ) -> temen_runtime::temen_kernel::CapOutcome {
-            temen_runtime::temen_kernel::CapOutcome::Ready(vec![args
-                .first()
-                .copied()
-                .unwrap_or(0)
-                .wrapping_add(1)])
+            match op {
+                1 => match Self::sum_guest_buf(args, mem) {
+                    Ok(v) => temen_runtime::temen_kernel::CapOutcome::Ready(vec![v]),
+                    Err(t) => temen_runtime::temen_kernel::CapOutcome::Trap(t),
+                },
+                _ => temen_runtime::temen_kernel::CapOutcome::Ready(vec![args
+                    .first()
+                    .copied()
+                    .unwrap_or(0)
+                    .wrapping_add(1)]),
+            }
         }
 
         fn call_ex(
@@ -1588,11 +1609,21 @@ fn temen_call_dispatch(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -
             _ctx: temen_runtime::temen_kernel::ContextId,
             _handle: i32,
             _type_id: u32,
-            _op: u32,
+            op: u32,
             args: &[i64],
-            _mem: Option<&dyn temen_runtime::GuestMem>,
+            mem: Option<&dyn temen_runtime::GuestMem>,
         ) -> temen_runtime::CapResult {
-            temen_runtime::CapResult::ready1(args.first().copied().unwrap_or(0).wrapping_add(1))
+            match op {
+                1 => match Self::sum_guest_buf(args, mem) {
+                    Ok(v) => temen_runtime::CapResult::ready1(v),
+                    Err(t) => temen_runtime::CapResult::Kernel(
+                        temen_runtime::temen_kernel::CapOutcome::Trap(t),
+                    ),
+                },
+                _ => temen_runtime::CapResult::ready1(
+                    args.first().copied().unwrap_or(0).wrapping_add(1),
+                ),
+            }
         }
 
         #[inline]
@@ -1605,20 +1636,24 @@ fn temen_call_dispatch(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -
             &self,
             _handle: i32,
             _type_id: u32,
-            _op: u32,
+            op: u32,
             a0: i64,
             _a1: i64,
         ) -> Option<i64> {
-            Some(a0.wrapping_add(1))
+            if op == 0 {
+                Some(a0.wrapping_add(1))
+            } else {
+                None
+            }
         }
     }
     let handle = dispatch_host_handle();
     assert_eq!(lead, [handle as i64], "a fresh host's first grant");
     let eng = temen_runtime::compile_cranelift(m).expect("temen jit (dispatch) compile");
     let cfg = temen_runtime::RunConfig {
-        caps: std::sync::Arc::new(IncCap),
+        caps: std::sync::Arc::new(DispatchCap),
         initial_grants: vec![temen_runtime::InitialGrant {
-            name: "inc".into(),
+            name: "dispatch".into(),
             kind: temen_runtime::GrantKind::Host {
                 type_id: temen_ir::cap_id::GUEST_IMPL_BASE,
                 inner_handle: 0,
@@ -1713,6 +1748,7 @@ fn resolve_kernels(from_wasm: bool) -> Vec<Resolved> {
     v.push(hostcall_kernel());
     v.push(hostproc_kernel());
     v.push(hostbuf_kernel());
+    v.push(hostbuf_proc_kernel());
 
     if from_wasm {
         // #2319 — a `Dispatch` kernel stays hand-written: it calls the host's granted procedure by
@@ -1923,6 +1959,51 @@ block 3 (v17: i64) {
         .into(),
         wat64: None,
         mode: Mode::HostCall,
+        native: None,
+        wasm32_bytes: None,
+        n_span: None,
+    }
+}
+
+/// Interface benchmark — **buffer crossing through the real `temen-runtime` powerbox + `GuestMem`**
+/// (`#3297`). Same 64-byte buffer sum and Wasmtime import as `hostbuf`, but routed through
+/// `temen-runtime`'s powerbox epoch/handle resolution and `GuestMem::read_bytes` — the honest
+/// real-embedder cost of a buffer-taking host capability.
+fn hostbuf_proc_kernel() -> Resolved {
+    Resolved {
+        name: "hostbuf_proc".into(),
+        ir: "\
+memory 16
+func (i32, i64) -> (i64) {
+block 0 (v0: i32, v1: i64) {
+  v2 = i64.const 0
+  v3 = i64.const 0
+  br 1(v0, v1, v2, v3)
+}
+block 1 (v4: i32, v5: i64, v6: i64, v7: i64) {
+  v8 = i64.ge_s v7 v5
+  br_if v8 3(v6) 2(v4, v5, v6, v7)
+}
+block 2 (v9: i32, v10: i64, v11: i64, v12: i64) {
+  v13 = i64.const 16384
+  v14 = i64.const 64
+  v15 = call.cap 268435456 1 (i64, i64) -> (i64) v9(v13, v14)
+  v16 = i64.add v11 v15
+  v17 = i64.const 1
+  v18 = i64.add v12 v17
+  br 1(v9, v10, v16, v18)
+}
+block 3 (v19: i64) {
+  return v19
+}
+}
+"
+        .into(),
+        entry: 0,
+        lead_args: vec![dispatch_host_handle() as i64],
+        wat32: hostbuf_kernel().wat32,
+        wat64: None,
+        mode: Mode::Dispatch,
         native: None,
         wasm32_bytes: None,
         n_span: None,
