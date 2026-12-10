@@ -7128,11 +7128,7 @@ fn step_carrier_once_inner(
                     let win_id = world.foreign_window_id();
                     if world.domain.id == temen_kernel::DomainId(0) && win_id.is_none() {
                         let tier_info = task.exec.tierup_info().or_else(|| {
-                            world
-                                .runtime
-                                .parallel_tier()
-                                .filter(|t| !t.config.root.is_empty())
-                                .map(|t| (0u32, t.config.root.clone()))
+                            world.runtime.parallel_root_emit().map(|emit| (0u32, emit))
                         });
                         if let Some((module, emit)) = tier_info {
                             if unit_id == 0
@@ -8184,8 +8180,15 @@ fn attach_parallel_tierup(
         }
     }
     if is_root {
-        if !tier.config.root.is_empty() {
-            exec.set_tierup(0, tier.config.root.clone());
+        let emit = if !tier.config.root.is_empty() {
+            Some(tier.config.root.clone())
+        } else if let Some((mod_id, digest, ref m)) = prog {
+            world.runtime.parallel_module_emit(mod_id, digest, m)
+        } else {
+            None
+        };
+        if let Some(emit) = emit.filter(|e| !e.is_empty()) {
+            exec.set_tierup(0, emit);
         }
         return None;
     }
@@ -8359,7 +8362,7 @@ pub(crate) fn run_parallel_bounce(
     kind: ContextKind,
     thread_slot: Option<u32>,
     durable_slot: Option<u32>,
-    tls: i64,
+    tls: &mut i64,
     fuel: &mut FuelCell,
     spill: &mut Vec<u64>,
     target: u32,
@@ -8375,11 +8378,13 @@ pub(crate) fn run_parallel_bounce(
         parked_serves: Vec::new(),
         serve_wait_deadline: None,
         handoff_wait: None,
-        tls,
+        tls: *tls,
         thread_slot: thread_slot.map(|s| s as u16),
         durable_slot,
     };
-    match drive_parallel_loop(world, carrier_id, &mut bounce_task, fuel, spill, None, None) {
+    let exit = drive_parallel_loop(world, carrier_id, &mut bounce_task, fuel, spill, None, None);
+    *tls = bounce_task.tls;
+    match exit {
         ContextExit::Returned(vals) => {
             if vals.len() > io.len() {
                 return Err(Trap::CapFault);
@@ -8502,6 +8507,7 @@ fn drive_parallel_loop(
                     spill,
                 );
                 let res = (tier.run)(&mut call);
+                task.tls = call.tls;
                 if let Some(addr) = call.fault {
                     world.record_fault_addr(addr);
                 }
@@ -8848,6 +8854,7 @@ fn drive_parallel_loop(
                     spill,
                 );
                 let res = (tier.run)(&mut call);
+                task.tls = call.tls;
                 if let Some(addr) = call.fault {
                     world.record_fault_addr(addr);
                 }
@@ -8904,6 +8911,7 @@ fn drive_parallel_loop(
                     spill,
                 );
                 let res = (tier.run)(&mut call);
+                task.tls = call.tls;
                 if let Some(addr) = call.fault {
                     world.record_fault_addr(addr);
                 }
@@ -12470,7 +12478,11 @@ impl CoopPump {
         tierup: crate::tierup::TierUpConfig,
         persistent_root: bool,
     ) -> Result<CoopPump, Trap> {
-        if !tierup.root.is_empty() || tierup.leaf.is_some() || tierup.modules.is_some() {
+        if !tierup.root.is_empty()
+            || tierup.root_fallback.is_some()
+            || tierup.leaf.is_some()
+            || tierup.modules.is_some()
+        {
             // Serve handlers must run through `advance_serve_loop` so hot regions inside a
             // parent's handler surface `PumpStep::TierUp` on the parent's window (#744).
             world.runtime.set_handoff(false);
@@ -12562,6 +12574,7 @@ impl CoopPump {
     ) {
         let prog = self.register_program(&entry.world, is_root);
         if self.tierup.root.is_empty()
+            && self.tierup.root_fallback.is_none()
             && self.tierup.leaf.is_none()
             && self.tierup.modules.is_none()
         {
@@ -12595,15 +12608,48 @@ impl CoopPump {
             }
         }
         if is_root {
-            if !self.tierup.root.is_empty() {
-                entry.task.exec.set_tierup(0, self.tierup.root.clone());
+            let emit = if !self.tierup.root.is_empty() {
+                Some(self.tierup.root.clone())
+            } else if let (Some(ref root_emit), Some((mod_id, digest, ref m))) =
+                (&self.tierup.root_fallback, &prog)
+            {
+                self.programs[0]
+                    .module_emit
+                    .get_or_insert_with(|| {
+                        root_emit(&crate::tierup::ModuleOffer {
+                            module: *mod_id,
+                            image: m,
+                            digest: *digest,
+                        })
+                    })
+                    .clone()
+            } else {
+                None
+            };
+            if let Some(emit) = emit.filter(|e| !e.is_empty()) {
+                entry.task.exec.set_tierup(0, emit);
             }
             return;
         }
         if is_child_spawn || self.tierup.modules.is_some() {
             if let Some((mod_id, digest, ref m)) = prog {
-                let emit = if mod_id == 0 && !self.tierup.root.is_empty() {
-                    Some(self.tierup.root.clone())
+                let emit = if mod_id == 0 {
+                    if !self.tierup.root.is_empty() {
+                        Some(self.tierup.root.clone())
+                    } else if let Some(ref root_emit) = self.tierup.root_fallback {
+                        let slot = &mut self.programs[0];
+                        slot.module_emit
+                            .get_or_insert_with(|| {
+                                root_emit(&crate::tierup::ModuleOffer {
+                                    module: 0,
+                                    image: m,
+                                    digest,
+                                })
+                            })
+                            .clone()
+                    } else {
+                        None
+                    }
                 } else if let Some(ref mod_emit) = self.tierup.modules {
                     let slot = &mut self.programs[mod_id as usize];
                     slot.module_emit
@@ -12901,6 +12947,28 @@ impl CoopPump {
     /// [`Self::deliver_tierup`].
     pub fn set_emitted_work(&mut self, work: u64) {
         self.last_emitted_work = work;
+    }
+
+    /// Active vCPU's `vcpu.tls` word for the pending emitted call (`TierUp`, `JitInvoke`, or
+    /// `Resume`) (`#1773`). Returns `0` when no emitted call is active.
+    pub fn active_tls(&self) -> i64 {
+        if let Some(ref pj) = self.pending_jit {
+            pj.entry.task.tls
+        } else if let Some(ref pt) = self.pending_tierup {
+            pt.entry.task.tls
+        } else {
+            0
+        }
+    }
+
+    /// Update the active vCPU's `vcpu.tls` word for the pending emitted call (`#1773`). Called by
+    /// the host before every `bounce` and when emitted code returns or traps.
+    pub fn set_active_tls(&mut self, tls: i64) {
+        if let Some(ref mut pj) = self.pending_jit {
+            pj.entry.task.tls = tls;
+        } else if let Some(ref mut pt) = self.pending_tierup {
+            pt.entry.task.tls = tls;
+        }
     }
 
     /// Deliver raw i64 result slots from the emitted `TierUp` call and resume the paused task.

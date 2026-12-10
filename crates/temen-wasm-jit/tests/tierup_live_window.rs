@@ -189,6 +189,7 @@ fn tiered_frame(
             page_checked: false,
             ..Default::default()
         },
+        root_fallback: None,
         leaf: None,
         modules: None,
     };

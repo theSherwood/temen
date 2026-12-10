@@ -72,11 +72,14 @@ pub struct LeafOffer<'a> {
     pub parks: bool,
 }
 
-/// Configuration for browser wasm-JIT tier-up on [`crate::CoopPump`].
+/// Configuration for browser wasm-JIT tier-up on [`crate::CoopPump`] and [`crate::ParallelRun`].
 #[derive(Clone, Default)]
 pub struct TierUpConfig {
     /// Root program emit (module 0).
     pub root: ProgramEmit,
+    /// Optional lazy root-region emitter invoked only if `root` is empty and `leaf` declines
+    /// the root (`#2589`).
+    pub root_fallback: Option<ModuleEmitter>,
     /// Optional emitter for whole-process leaf images (`#1896`, `#1954`).
     pub leaf: Option<LeafEmitter>,
     /// Optional emitter for granted §14 child modules (`#2248`).

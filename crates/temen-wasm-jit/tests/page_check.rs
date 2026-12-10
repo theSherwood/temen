@@ -381,6 +381,7 @@ fn paged_tierup(eligible: Vec<bool>) -> TierUpConfig {
             page_checked: true,
             ..Default::default()
         },
+        root_fallback: None,
         leaf: None,
         modules: None,
     }

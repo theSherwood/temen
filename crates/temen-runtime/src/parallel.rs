@@ -275,7 +275,9 @@ pub struct EmittedCall<'a> {
     kind: temen_kernel::ContextKind,
     thread_slot: Option<u32>,
     durable_slot: Option<u32>,
-    tls: i64,
+    /// Active vCPU's `vcpu.tls` word (#1773): seeded from the calling task on entry, synced across
+    /// `bounce`, and written back to the task on return/trap.
+    pub tls: i64,
     fuel: &'a mut FuelCell,
     paged: bool,
     pagestate: Vec<u8>,
@@ -305,13 +307,14 @@ impl<'a> EmittedCall<'a> {
                     .region()
                     .raw_base()
                     .map_or(core::ptr::null(), |p| p as *const u8);
-                let mapped = bm.mapped();
-                let memory = bm.foreign_id();
-                let ps = if paged {
-                    crate::tierup::build_pagestate_table(&bm.map_info(), bm.region().len()).0
+                let (mapped, ps) = if paged {
+                    let (ps, cover) =
+                        crate::tierup::build_pagestate_table(&bm.map_info(), bm.region().len());
+                    (cover, ps)
                 } else {
-                    Vec::new()
+                    (bm.mapped(), Vec::new())
                 };
+                let memory = bm.foreign_id();
                 (win, mapped, memory, ps)
             }
             None => (core::ptr::null(), 0, None, Vec::new()),
@@ -356,29 +359,37 @@ impl<'a> EmittedCall<'a> {
             self.kind,
             self.thread_slot,
             self.durable_slot,
-            self.tls,
+            &mut self.tls,
             self.fuel,
             self.spill,
             target,
             io,
         );
-        self.mapped = self.mapped_now();
         if self.paged {
             if let Some(bm) = self.world.image().bytecode_mem.as_ref() {
-                self.pagestate =
-                    crate::tierup::build_pagestate_table(&bm.map_info(), bm.region().len()).0;
+                let (ps, cover) =
+                    crate::tierup::build_pagestate_table(&bm.map_info(), bm.region().len());
+                self.pagestate = ps;
+                self.mapped = cover;
             }
+        } else {
+            self.mapped = self.mapped_now();
         }
         res
     }
 
-    /// Current committed window extent in bytes (re-queried after bounces that may `vm_map`).
+    /// Current committed window extent in bytes (re-queried after bounces that may `vm_map`),
+    /// or the current page-state table's coverage in bytes when page-checked (`#2591`).
     pub fn mapped_now(&self) -> u64 {
-        self.world
-            .image()
-            .bytecode_mem
-            .as_ref()
-            .map_or(0, |bm| bm.mapped())
+        if self.paged {
+            self.mapped
+        } else {
+            self.world
+                .image()
+                .bytecode_mem
+                .as_ref()
+                .map_or(0, |bm| bm.mapped())
+        }
     }
 
     /// Page-state table `(ptr, len)` if this emitted call is page-checked, else `None`.

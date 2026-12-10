@@ -216,6 +216,7 @@ fn run_guest_argv_bytes(guest_src: &str, tail: &[i64], mode: Mode) -> (Outcome, 
                     page_checked: true,
                     ..Default::default()
                 },
+                root_fallback: None,
                 leaf: None,
                 modules: None,
             };
@@ -232,6 +233,7 @@ fn run_guest_argv_bytes(guest_src: &str, tail: &[i64], mode: Mode) -> (Outcome, 
                 "leaf mode: the guest emits whole from its entry"
             );
             let tierup = TierUpConfig {
+                root_fallback: None,
                 root: ProgramEmit::default(),
                 leaf: Some(Arc::new(|o: &LeafOffer| {
                     assert!(o.paged && !o.parks, "offered paged, and unable to park");

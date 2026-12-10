@@ -485,6 +485,7 @@ fn x2_corpus_fork_join_in_a_call_propagates_tierup_from_bounce() {
     let hits_cb = Arc::clone(&hits);
     let tier = ParallelTier {
         config: TierUpConfig {
+            root_fallback: None,
             root: ProgramEmit {
                 eligible: Arc::from([false, true, true]),
                 page_checked: false,
@@ -534,6 +535,7 @@ fn x2_corpus_tierup_and_jit_codegen_emitted_counts() {
     let make_child_tier = |hits: Arc<AtomicUsize>, want_paged: bool| -> ParallelTier {
         ParallelTier {
             config: TierUpConfig {
+                root_fallback: None,
                 root: ProgramEmit::default(),
                 leaf: None,
                 modules: Some(Arc::new(move |offer| {

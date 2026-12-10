@@ -262,11 +262,20 @@ const res = await page.evaluate(async ({ outputSrc, spinSrc, sleepSrc, fsSrc }) 
     out.oneShot = { streamed: chunks.join(''), chunks: chunks.length, final: stdoutSlot() };
   }
 
-  // x2: the root as a leaf (#1414 5c). A run that fails says why, and fails only its own check.
+  // x2: the root as a leaf (#1414 5c, #2589 no root region emit, #2444 warm Worker reuse).
   try {
+    const beforeEmits = ex.temen_coop_region_emits();
     const r = await run(hello, { onramp: true, tierup: true });
+    const afterEmits = ex.temen_coop_region_emits();
     const leaf = ex.temen_x2_leaf_len(0) > 0;
-    out.x2Leaf = { value: r.value.toString(), tierups: r.tierups, leaf, final: dec(readParStdoutBytes(eng)) };
+    out.x2Leaf = {
+      value: r.value.toString(),
+      tierups: r.tierups,
+      leaf,
+      regionEmits: afterEmits - beforeEmits,
+      reused: r.reused,
+      final: dec(readParStdoutBytes(eng)),
+    };
   } catch (e) {
     out.x2Leaf = { err: e.message };
   }
@@ -347,6 +356,8 @@ const checks = {
   'the pump\'s root leaf streams (#2523)': res.rootLeaf.status === 0 && res.rootLeaf.chunks > 0 && res.rootLeaf.streamed === res.rootLeaf.final,
   'the pump\'s one-shot streams': res.oneShot.chunks > 0 && res.oneShot.streamed === res.oneShot.final,
   'x2 runs the root whole as a leaf, as the pump does': res.x2Leaf.leaf && res.x2Leaf.tierups === 1 && res.x2Leaf.final === res.rootLeaf.final,
+  'x2 leaf root skips root region emit (#2589)': res.x2Leaf.regionEmits === 0,
+  'x2 reuses warm Workers across runs on the same engine (#2444)': res.x2Leaf.reused >= 1,
   'a stop ends a spinning run': res.stopSpin.err === 'stopped' && !res.stopSpin.broken && res.stopSpin.ms < 3000,
   'a stop ends a sleeping run': res.stopSleep.err === 'stopped' && !res.stopSleep.broken && res.stopSleep.ms < 3000,
   'the engine runs on after a stop': outputOk(res.afterStop),

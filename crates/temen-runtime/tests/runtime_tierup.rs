@@ -47,6 +47,7 @@ block 0 (v0: i64) {
     );
     let eng = compile_bytecode(&m).expect("compile");
     let tierup = TierUpConfig {
+        root_fallback: None,
         root: ProgramEmit {
             eligible: Arc::from([false, true]),
             page_checked: false,
@@ -137,6 +138,7 @@ block 3 (vret: i64) {
     );
     let eng = compile_bytecode(&m).expect("compile");
     let tierup = TierUpConfig {
+        root_fallback: None,
         root: ProgramEmit {
             eligible: Arc::from([false, true]),
             page_checked: false,
@@ -201,6 +203,7 @@ block 0 () {
             ..RunConfig::default()
         },
         TierUpConfig {
+            root_fallback: None,
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
                 page_checked: false,
@@ -236,6 +239,7 @@ block 0 () {
             ..RunConfig::default()
         },
         TierUpConfig {
+            root_fallback: None,
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
                 page_checked: true,
@@ -319,6 +323,7 @@ block 0 (v0: i64) {
     let saw_offer = Arc::new(AtomicBool::new(false));
     let saw_offer_cb = Arc::clone(&saw_offer);
     let tierup = TierUpConfig {
+        root_fallback: None,
         root: ProgramEmit::default(),
         leaf: Some(Arc::new(move |offer| {
             assert_eq!(offer.module, 0);
@@ -622,6 +627,7 @@ block 0 () {
         &[],
         RunConfig::default(),
         TierUpConfig {
+            root_fallback: None,
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
                 page_checked: false,
@@ -667,6 +673,7 @@ block 0 (x: i64) {
         &[],
         RunConfig::default(),
         TierUpConfig {
+            root_fallback: None,
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
                 page_checked: false,
@@ -1045,6 +1052,7 @@ block 0 (vx: i64) {
     let started_cb = Arc::clone(&started);
     let tier = temen_runtime::ParallelTier {
         config: TierUpConfig {
+            root_fallback: None,
             root: ProgramEmit {
                 eligible: Arc::from([false, true]),
                 page_checked: false,
@@ -1126,6 +1134,7 @@ block 0 (vx: i64) {
     );
     let tier = temen_runtime::ParallelTier {
         config: TierUpConfig {
+            root_fallback: None,
             root: ProgramEmit {
                 eligible: Arc::from([false, true, false]),
                 page_checked: false,
@@ -1227,6 +1236,7 @@ block 0 () {
     let entered_cb = Arc::clone(&entered);
     let tier = temen_runtime::ParallelTier {
         config: TierUpConfig {
+            root_fallback: None,
             root: ProgramEmit {
                 eligible: Arc::from([false, false, true, false]),
                 page_checked: false,
@@ -1268,4 +1278,239 @@ block 0 () {
         }
         _ => panic!("expected Done"),
     }
+}
+
+/// Regression for `#2591`: a page-checked Executor 2 `EmittedCall` whose bounce maps pages past
+/// entry coverage must refresh both its page-state table and its reported coverage (`call.mapped`
+/// and `call.mapped_now()`).
+#[test]
+fn parallel_run_paged_bounce_updates_pagestate_coverage() {
+    let m = parse(
+        r#"
+memory 16
+data 32768 "addrspace"
+func () -> (i64) {
+block 0 () {
+  vr = call 1 ()
+  return vr
+}
+}
+func () -> (i64) {
+block 0 () {
+  vr = call 2 ()
+  return vr
+}
+}
+func () -> (i64) {
+block 0 () {
+  vh0 = i32.const 0
+  vp = i64.const 32768
+  vl = i64.const 9
+  vas = call.cap 4294967295 2 (i64, i64) -> (i32) vh0 (vp, vl)
+  voff = i64.const 65536
+  vlen = i64.const 65536
+  vrw = i32.const 3
+  vrc = call.cap 3 0 (i64, i64, i32) -> (i64) vas (voff, vlen, vrw)
+  return vrc
+}
+}
+"#,
+    );
+    let tier = temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root_fallback: None,
+            root: ProgramEmit {
+                eligible: Arc::from([false, true, false]),
+                page_checked: true,
+                hot: Hotness {
+                    per_call: 0,
+                    window: 0,
+                },
+            },
+            leaf: None,
+            modules: None,
+        },
+        spill_words: 0,
+        run: Arc::new(|call| {
+            let before_mapped = call.mapped;
+            let before_now = call.mapped_now();
+            assert_eq!(before_mapped, before_now);
+            let (_, before_ps_len) = call.pagestate().expect("paged call has pagestate table");
+            assert!(before_mapped <= 65536);
+
+            let mut io = [0i64; 4];
+            let n = call.bounce(2, &mut io, 0)?;
+            assert_eq!(n, 1);
+            assert_eq!(io[0], 0, "vm_map must succeed");
+
+            let after_mapped = call.mapped;
+            let after_now = call.mapped_now();
+            let (_, after_ps_len) = call.pagestate().expect("paged call has pagestate table");
+            assert_eq!(after_mapped, after_now);
+            assert!(
+                after_now >= 131_072,
+                "post-bounce coverage must include the newly mapped page (before={before_now}, after={after_now})"
+            );
+            assert!(
+                after_ps_len > before_ps_len,
+                "page-state table must grow after vm_map bounce (before={before_ps_len}, after={after_ps_len})"
+            );
+            call.results = vec![after_now as i64];
+            Ok(())
+        }),
+    };
+    let cfg = RunConfig {
+        external_region: Some(flat_region(1 << 18)),
+        reserved_size_log2: Some(18),
+        initial_grants: vec![temen_runtime::InitialGrant {
+            name: "addrspace".to_string(),
+            kind: temen_runtime::GrantKind::AddressSpace {
+                base: 0,
+                size: 1 << 18,
+            },
+        }],
+        parallel_platform: Some(test_parallel_platform()),
+        parallel_tier: Some(tier),
+        ..RunConfig::default()
+    };
+    let mut run =
+        temen_runtime::ParallelRun::new(compile_bytecode(&m).expect("compile"), 0, &[], cfg, false)
+            .expect("ParallelRun");
+    match run.step() {
+        temen_runtime::ParallelStep::Done(out) => match out.exit {
+            ContextExit::Returned(vals) => {
+                assert_eq!(vals.len(), 1);
+                assert!(vals[0] >= 131_072, "unexpected coverage: {:?}", vals);
+            }
+            other => panic!("expected Returned, got {other:?}"),
+        },
+        _ => panic!("expected Done"),
+    }
+}
+
+/// Regression for `#2589`: `TierUpConfig::root_fallback` must NOT be invoked when `leaf` accepts
+/// the root, and MUST be invoked once (and populate root region tier-up) when `leaf` declines.
+#[test]
+fn parallel_run_root_fallback_skipped_when_leaf_accepts_and_runs_when_declined() {
+    let m = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = call 1 ()
+  return v0
+}
+}
+func () -> (i64) {
+block 0 () {
+  v1 = i64.const 99
+  return v1
+}
+}
+"#,
+    );
+    // Case 1: leaf accepts root -> root_fallback must never run.
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let fb1 = Arc::clone(&fallback_calls);
+    let leaf_hits = Arc::new(AtomicUsize::new(0));
+    let lh1 = Arc::clone(&leaf_hits);
+    let tier_leaf = temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root: ProgramEmit::default(),
+            root_fallback: Some(Arc::new(move |_| {
+                fb1.fetch_add(1, Ordering::Relaxed);
+                None
+            })),
+            leaf: Some(Arc::new(|_| true)),
+            modules: None,
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            lh1.fetch_add(1, Ordering::Relaxed);
+            call.results = vec![99];
+            Ok(())
+        }),
+    };
+    let cfg1 = RunConfig {
+        external_region: Some(flat_region(1 << 16)),
+        parallel_platform: Some(test_parallel_platform()),
+        parallel_tier: Some(tier_leaf),
+        ..RunConfig::default()
+    };
+    let mut run1 = temen_runtime::ParallelRun::new(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[],
+        cfg1,
+        false,
+    )
+    .expect("ParallelRun");
+    match run1.step() {
+        temen_runtime::ParallelStep::Done(out) => {
+            assert_eq!(out.exit, ContextExit::Returned(vec![99]));
+        }
+        _ => panic!("expected Done"),
+    }
+    assert_eq!(leaf_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        fallback_calls.load(Ordering::Relaxed),
+        0,
+        "root_fallback must not run when leaf accepts root"
+    );
+
+    // Case 2: leaf declines root -> root_fallback runs once and its ProgramEmit tiers up func 1.
+    let fallback_calls2 = Arc::new(AtomicUsize::new(0));
+    let fb2 = Arc::clone(&fallback_calls2);
+    let region_hits = Arc::new(AtomicUsize::new(0));
+    let rh2 = Arc::clone(&region_hits);
+    let tier_regions = temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root: ProgramEmit::default(),
+            root_fallback: Some(Arc::new(move |_| {
+                fb2.fetch_add(1, Ordering::Relaxed);
+                Some(ProgramEmit {
+                    eligible: Arc::from([false, true]),
+                    page_checked: false,
+                    hot: Hotness {
+                        per_call: 0,
+                        window: 0,
+                    },
+                })
+            })),
+            leaf: Some(Arc::new(|_| false)),
+            modules: None,
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            rh2.fetch_add(1, Ordering::Relaxed);
+            assert!(matches!(
+                call.target,
+                temen_runtime::EmittedTarget::Region { module: 0, func: 1 }
+            ));
+            call.results = vec![99];
+            Ok(())
+        }),
+    };
+    let cfg2 = RunConfig {
+        external_region: Some(flat_region(1 << 16)),
+        parallel_platform: Some(test_parallel_platform()),
+        parallel_tier: Some(tier_regions),
+        ..RunConfig::default()
+    };
+    let mut run2 = temen_runtime::ParallelRun::new(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[],
+        cfg2,
+        false,
+    )
+    .expect("ParallelRun");
+    match run2.step() {
+        temen_runtime::ParallelStep::Done(out) => {
+            assert_eq!(out.exit, ContextExit::Returned(vec![99]));
+        }
+        _ => panic!("expected Done"),
+    }
+    assert_eq!(fallback_calls2.load(Ordering::Relaxed), 1);
+    assert_eq!(region_hits.load(Ordering::Relaxed), 1);
 }

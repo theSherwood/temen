@@ -146,6 +146,7 @@ pub fn nim_open(
         cfg.child_window = Some(Arc::new(|sz| crate::root_window(1u64 << sz)));
     }
     let tierup = TierUpConfig {
+        root_fallback: None,
         root: ProgramEmit::default(),
         leaf,
         modules: None,

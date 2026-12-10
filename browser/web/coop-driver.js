@@ -206,6 +206,13 @@ export function emittedTier(ex, memory, x) {
   const spillBase = spillBytes ? Number(x.spillPtr()) : 0;
   const spillOff = ex.temen_wasmjit_spill_sp_off();
   const faultOff = ex.temen_wasmjit_fault_off();
+  const tlsOff = ex.temen_wasmjit_tls_off();
+  const loadTls = () => {
+    if (x.tls) new DataView(memory.buffer).setBigInt64(envCell + tlsOff, x.tls(), true);
+  };
+  const saveTls = () => {
+    if (x.setTls) x.setTls(new DataView(memory.buffer).getBigInt64(envCell + tlsOff, true));
+  };
   // #1822 — the code the running emitted frames last passed to `env.trap` before aborting (a memory
   // fault, spent fuel, a spill overflow), handed to the trap deliver so the guest sees that trap. Each
   // event's entry resets it (`armEnv`); `0` — no `env.trap` — is a native wasm trap (`nativeTrap`).
@@ -228,8 +235,10 @@ export function emittedTier(ex, memory, x) {
       dv.setUint32(envCell + spillOff, spillBase, true);
       dv.setUint32(envCell + spillOff + 4, spillBase + spillBytes, true);
     }
+    loadTls();
   };
   const bounce = (target, argsPtr) => {
+    saveTls();
     // #1627: a spilling run hands the bounce the words its emitted frames pushed, `[base, cursor)`.
     const spillLen = spillBase
       ? (new DataView(memory.buffer).getUint32(envCell + spillOff, true) - spillBase) / 8
@@ -268,6 +277,7 @@ export function emittedTier(ex, memory, x) {
     // (A window in a memory of its own grows in place: its base is the header's end, always.)
     const base = Number(x.winPtr());
     for (const g of winGlobals) g.value = base;
+    loadTls();
   };
   const callInterp = (target, argsPtr) => {
     const rc = bounce(target, argsPtr);
@@ -438,7 +448,7 @@ export function emittedTier(ex, memory, x) {
     syncedGen = gen;
   };
   return {
-    memory, imports, register, mappedGlobals, fuelGlobals, pagestateGlobals, envCell, armEnv, bounce,
+    memory, imports, register, mappedGlobals, fuelGlobals, pagestateGlobals, envCell, armEnv, saveTls, bounce,
     afterBounce, callInterp, recordTrap, trapOf, unitFor, unitForSync, syncTable, syncTableSync,
     // The region emit's exports, whose `f{i}` fill the table's natural prefix.
     program: () => program,
@@ -640,6 +650,8 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
     mapped: () => ex.temen_coop_mapped(),
     mappedNow: () => ex.temen_coop_mapped_now(),
     deliverFaultAddr: (addr) => ex.temen_coop_deliver_fault_addr(addr),
+    tls: () => ex.temen_coop_tls(),
+    setTls: (v) => ex.temen_coop_set_tls(v),
   };
   let engine = session?.host;
   const engineTier = () => {
@@ -840,8 +852,10 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       suspended.set(task, { run, ...parking });
       parking = null;
     } else if ('trapped' in end) {
+      tier.saveTls();
       ex.temen_coop_deliver_trap(tier.trapOf(end.trapped));
     } else {
+      tier.saveTls();
       deliver(end.ret);
     }
     return false;
@@ -978,6 +992,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
         tier.armEnv();
         try {
           const ret = unit['f0'](winOf(tier), tier.envCell, ...args);
+          tier.saveTls();
           const rets = ret === undefined ? [] : Array.isArray(ret) ? ret : [ret];
           const rn = ex.temen_coop_jit_result_types_len();
           const rtypes = new Uint8Array(memory.buffer, Number(ex.temen_coop_jit_result_types_ptr()), rn);
@@ -987,6 +1002,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
           ex.temen_coop_deliver_jit(rptr, rets.length);
           ex.temen_dealloc(rptr, rlen);
         } catch (e) {
+          tier.saveTls();
           ex.temen_coop_deliver_jit_trap(tier.trapOf(e));
         }
         continue;
@@ -1030,10 +1046,12 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
       const fuel = program.fuel, armed = fuel?.value;
       try {
         const ret = program['f' + func](winOf(tier), tier.envCell, ...args);
+        tier.saveTls();
         // #2474: the work the call did, for the run's tier-up profile.
         if (fuel && armed > fuel.value) ex.temen_coop_set_emitted_work(armed - fuel.value);
         deliver(ret);
       } catch (e) {
+        tier.saveTls();
         ex.temen_coop_deliver_trap(tier.trapOf(e));
       }
     }

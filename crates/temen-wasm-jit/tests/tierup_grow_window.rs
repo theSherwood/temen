@@ -239,6 +239,7 @@ fn reserved_frame(m: &temen_ir::Module, emitted: Option<Emitted>, probe: i64) ->
                 page_checked: false,
                 ..Default::default()
             },
+            root_fallback: None,
             leaf: None,
             modules: None,
         })

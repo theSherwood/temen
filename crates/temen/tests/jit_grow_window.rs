@@ -260,6 +260,7 @@ fn run_guest(guest_src: &str, probe: i64, mode: Mode) -> (Result<Vec<i64>, Trap>
     // A root emit with no function eligible: no tier-ups, but the run's units may surface to the
     // emitted tier.
     let tierup = TierUpConfig {
+        root_fallback: None,
         root: ProgramEmit::default(),
         leaf: None,
         modules: None,

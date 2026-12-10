@@ -926,7 +926,8 @@ impl Runtime {
         Some((id, digest, m))
     }
 
-    /// Query (and cache by program index) the [`crate::ProgramEmit`] for granted module `mod_id`.
+    /// Query (and cache by program index) the [`crate::ProgramEmit`] for module `mod_id`
+    /// (`0` for lazy root region fallback `#2589`, `>= 1` for granted child modules `#2248`).
     pub(crate) fn parallel_module_emit(
         &self,
         mod_id: u32,
@@ -934,8 +935,8 @@ impl Runtime {
         m: &temen_ir::Module,
     ) -> Option<crate::ProgramEmit> {
         let tier = self.parallel_tier()?;
-        if mod_id == 0 {
-            return (!tier.config.root.is_empty()).then(|| tier.config.root.clone());
+        if mod_id == 0 && !tier.config.root.is_empty() {
+            return Some(tier.config.root.clone());
         }
         {
             let tbl = self
@@ -946,7 +947,11 @@ impl Runtime {
                 return cached.clone();
             }
         }
-        let emitter = tier.config.modules.as_ref()?;
+        let emitter = if mod_id == 0 {
+            tier.config.root_fallback.as_ref()?
+        } else {
+            tier.config.modules.as_ref()?
+        };
         let offered = emitter(&crate::ModuleOffer {
             module: mod_id,
             image: m,
@@ -960,6 +965,24 @@ impl Runtime {
             return slot.get_or_insert(offered).clone();
         }
         offered
+    }
+
+    /// Cached root [`crate::ProgramEmit`] (module `0`), whether supplied eagerly in
+    /// `TierUpConfig::root` or populated lazily via `TierUpConfig::root_fallback` (`#2589`).
+    pub(crate) fn parallel_root_emit(&self) -> Option<crate::ProgramEmit> {
+        let tier = self.parallel_tier()?;
+        if !tier.config.root.is_empty() {
+            return Some(tier.config.root.clone());
+        }
+        let tbl = self
+            .parallel_programs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tbl.emits
+            .first()
+            .and_then(|s| s.as_ref())
+            .and_then(|o| o.clone())
+            .filter(|e| !e.is_empty())
     }
 
     pub(crate) fn set_child_window(&self, f: crate::ChildWindowFactory) {
