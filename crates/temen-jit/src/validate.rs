@@ -3286,20 +3286,34 @@ pub(crate) mod x86 {
                         lhs: mk_side(&state, lhs, w),
                         rhs: mk_side(&state, rhs, w),
                     });
-                    // The overflow check compares a stack pointer `RED_ZONE` below the current `rsp`
-                    // (`emit_stack_check`'s `rsp − RED_ZONE`) against `stack_limit`. Match on the
-                    // facts, so `mov r,rsp; add r,-RED_ZONE` and `lea r,[rsp−RED_ZONE]` both qualify.
-                    sc_cmp = if let Fact::Stack(Some(rsp)) = fact(&state, reg::RSP) {
-                        let guard = |o: Opnd| {
-                            matches!(o, Opnd::Reg(r)
-                                if matches!(fact(&state, r), Fact::Stack(Some(s))
-                                    if rsp.checked_sub(s) == Some(RED_ZONE)))
-                        };
-                        let limit = |o: Opnd| matches!(o, Opnd::Reg(r) if fact(&state, r) == Fact::StackLimit);
-                        if guard(lhs) && limit(rhs) {
-                            Some(false)
-                        } else if limit(lhs) && guard(rhs) {
-                            Some(true)
+                    // The overflow check compares the guarded stack pointer against `stack_limit`.
+                    // Under `Abi::Legacy` the guest subtracts `RED_ZONE` (`rsp - RED_ZONE`); under
+                    // `Abi::Kernel` the host pre-adds `RED_ZONE` into `KernelVmCtx.stack_limit`
+                    // (#3290), so direct `cmp rsp, [vmctx + OFF_STACK_LIMIT]` / `cmp rsp, r`
+                    // qualifies as well.
+                    sc_cmp = if w == 8 {
+                        if let Fact::Stack(Some(rsp)) = fact(&state, reg::RSP) {
+                            let is_kernel = matches!(ctx.guest.abi, Abi::Kernel { .. });
+                            let guard = |o: Opnd| {
+                                matches!(o, Opnd::Reg(r)
+                                    if matches!(fact(&state, r), Fact::Stack(Some(s))
+                                        if rsp.checked_sub(s) == Some(RED_ZONE)
+                                            || (is_kernel && s == rsp)))
+                            };
+                            let limit = |o: Opnd| match o {
+                                Opnd::Reg(r) => fact(&state, r) == Fact::StackLimit,
+                                Opnd::Mem => d.operands.mem.is_some_and(|m| {
+                                    load_fact(&state, &m, &ctx.guest) == Fact::StackLimit
+                                }),
+                                Opnd::Imm(_) => false,
+                            };
+                            if guard(lhs) && limit(rhs) {
+                                Some(false)
+                            } else if limit(lhs) && guard(rhs) {
+                                Some(true)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -10539,6 +10553,67 @@ pub(crate) mod x86 {
             assert!(
                 has(&f_sub, "exceeds proven margin"),
                 "DynamicVmCtx CheckedBases with sub-page min_reserved was accepted: {f_sub:?}"
+            );
+        }
+
+        /// `Abi::Kernel` pre-guarded `stack_limit` (#3290): direct 64-bit `cmp rsp, [rdi + OFF_STACK_LIMIT]`
+        /// satisfies I5 dominance under `Abi::Kernel` (both register and folded memory forms), while
+        /// `Abi::Legacy` still requires subtracting `RED_ZONE` and 32-bit compares never qualify.
+        #[cfg(not(loom))]
+        #[test]
+        fn kernel_abi_direct_stack_limit_cmp_i5() {
+            use crate::kernel_engine as ke;
+            let kg = Guest {
+                abi: Abi::Kernel {
+                    dynamic_window: true,
+                },
+                ..G
+            };
+            // `cmp rsp, [rdi + OFF_STACK_LIMIT]; jb trap; call guest; ret; trap: ret`
+            let mem_cmp = [
+                0x48,
+                0x3b,
+                0x67,
+                ke::OFF_STACK_LIMIT as u8, // cmp rsp, [rdi + OFF_STACK_LIMIT]
+                0x72,
+                0x06, // jb +6 (trap)
+                0xe8,
+                0x00,
+                0x00,
+                0x00,
+                0x00, // call rel32 (at +7)
+                0xc3, // ret
+                0xc3, // trap: ret
+            ];
+            let f = check(
+                &mem_cmp,
+                &[call_reloc(7)],
+                Entry::Guest(&kg),
+                Frame::UNKNOWN,
+            );
+            assert!(
+                f.is_empty(),
+                "Abi::Kernel folded cmp rsp, [rdi + OFF_STACK_LIMIT] rejected: {f:?}"
+            );
+            // 32-bit `cmp esp, [rdi + OFF_STACK_LIMIT]` must NOT satisfy I5.
+            let cmp32 = [
+                0x3b,
+                0x67,
+                ke::OFF_STACK_LIMIT as u8, // cmp esp, [rdi + OFF_STACK_LIMIT]
+                0x72,
+                0x06, // jb +6
+                0xe8,
+                0x00,
+                0x00,
+                0x00,
+                0x00, // call rel32 (at +6)
+                0xc3, // ret
+                0xc3, // trap: ret
+            ];
+            let f32 = check(&cmp32, &[call_reloc(6)], Entry::Guest(&kg), Frame::UNKNOWN);
+            assert!(
+                has(&f32, "not dominated by the stack-overflow check"),
+                "32-bit cmp esp satisfied I5: {f32:?}"
             );
         }
 
