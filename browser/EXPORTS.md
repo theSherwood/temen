@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**289 exports** in 36 families — 246 referenced from JS, 43 referenced by nothing, 55 behind a `cfg`.
+**291 exports** in 36 families — 248 referenced from JS, 43 referenced by nothing, 56 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -11,7 +11,7 @@
 | `alloc` | 1 | 1 | 0 |
 | `bash` | 10 | 9 | 0 |
 | `callprof` | 4 | 4 | 4 |
-| `coop` | 69 | 61 | 0 |
+| `coop` | 70 | 62 | 0 |
 | `dap` | 4 | 4 | 0 |
 | `dealloc` | 1 | 1 | 0 |
 | `durable` | 4 | 4 | 0 |
@@ -41,7 +41,7 @@
 | `trap` | 2 | 2 | 0 |
 | `warm` | 5 | 5 | 0 |
 | `wasmjit` | 11 | 11 | 0 |
-| `x2` | 30 | 30 | 30 |
+| `x2` | 31 | 31 | 31 |
 
 ## Exports by family
 
@@ -149,6 +149,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_coop_set_hotness`
 - `temen_coop_shim_ptr`
 - `temen_coop_shim_wasm`
+- `temen_coop_slot_func`
 - `temen_coop_slot_unit`
 - `temen_coop_spill_bytes`
 - `temen_coop_spill_ptr`
@@ -431,6 +432,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 - `temen_x2_program_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_run` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_shim_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_slot_func` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_slot_unit` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_slot_wasm_len` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_spill_bytes` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`

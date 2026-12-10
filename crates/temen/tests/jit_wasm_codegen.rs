@@ -41,7 +41,7 @@ const BLOB_OFF: u64 = 0x4000;
 /// A [`temen_runtime::JitWasmEmitter`]: emit the wasm that runs a validated closed unit's entry as
 /// `f0(win, env, args…)`, or `None` if it is outside the emitter subset (then `invoke` falls back to
 /// the interpreter).
-fn emit_unit(m: &Module) -> Option<Arc<[u8]>> {
+fn emit_unit(m: &Module, _ref_slots: Option<&[u32]>) -> Option<Arc<[u8]>> {
     match temen_wasm_jit::compile_jit(m, temen_wasm_jit::Shape::Batch { entry: 0 }, false) {
         Ok(temen_wasm_jit::Artifact {
             wasm,
@@ -364,8 +364,8 @@ fn compile_stashes_wasm_matching_the_interpreter() {
     ] {
         let unit_m = parse_module(src).unwrap();
         verify_module(&unit_m).expect("verify unit");
-        let wasm =
-            emit_unit(&unit_m).unwrap_or_else(|| panic!("{name}: emitter hook produced no wasm"));
+        let wasm = emit_unit(&unit_m, None)
+            .unwrap_or_else(|| panic!("{name}: emitter hook produced no wasm"));
 
         let want = oracle_unit(&unit_m, &argv);
         let got = run_unit_on_wasm(&unit_m, &wasm, &argv);

@@ -1099,3 +1099,45 @@ fn oracle_fault(guest_src: &str, off: u64, len: u64, probe: i64) -> Option<u64> 
         _ => panic!("expected MemoryFault"),
     }
 }
+
+/// #2302: mask-only [`temen_wasm_jit::compile_jit`] cannot enforce `data ro` page protections,
+/// so any module with a non-empty `readonly` data segment must decline to `InterpOnly` on
+/// `compile_jit` while emitting `WasmDriven` on [`temen_wasm_jit::compile_jit_page_checked`].
+#[test]
+fn mask_only_compile_jit_declines_readonly_data_segments() {
+    let src = r#"memory 16
+data ro 34816 "abcdefgh"
+func () -> (i64) {
+block 0 () {
+  va = i64.const 34816
+  vb = i64.const 42
+  i64.store va vb
+  vx = i64.load va
+  return vx
+  }
+}
+"#;
+    let m = build(src);
+    let unpaged = temen_wasm_jit::compile_jit(&m, temen_wasm_jit::Shape::Batch { entry: 0 }, false)
+        .expect("compile_jit succeeds (declining to InterpDriven)");
+    assert!(
+        matches!(unpaged.drive, temen_wasm_jit::DriveMode::InterpDriven)
+            && unpaged.emitted.iter().all(|&e| !e),
+        "mask-only compile_jit must decline readonly-data module to interp-only, got {:?} emitted={:?}",
+        unpaged.drive,
+        unpaged.emitted
+    );
+    let page_log2 = host_page_size().trailing_zeros() as u8;
+    let paged = temen_wasm_jit::compile_jit_page_checked(
+        &m,
+        temen_wasm_jit::Shape::Batch { entry: 0 },
+        false,
+        page_log2,
+    )
+    .expect("compile_jit_page_checked succeeds");
+    assert!(
+        matches!(paged.drive, temen_wasm_jit::DriveMode::WasmDriven { .. }),
+        "page-checked compile_jit must emit readonly-data module, got {:?}",
+        paged.drive
+    );
+}

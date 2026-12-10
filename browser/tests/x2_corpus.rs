@@ -243,11 +243,18 @@ fn jit_service_cfg(service_src: &str, codegen: bool) -> (RunConfig, Vec<i64>) {
     ];
     cfg.jit_table_log2 = PAR_JIT_TABLE_LOG2;
     if codegen {
-        cfg.jit_wasm_emitter = Some(Arc::new(|m0: &temen_ir::Module| {
-            temen_wasm_jit::compile_module_b2(m0, true, PAR_JIT_TABLE_LOG2 as u32)
+        cfg.jit_wasm_emitter = Some(Arc::new(
+            |m0: &temen_ir::Module, ref_slots: Option<&[u32]>| {
+                temen_wasm_jit::compile_module_b2_with_ref_slots(
+                    m0,
+                    true,
+                    PAR_JIT_TABLE_LOG2 as u32,
+                    ref_slots,
+                )
                 .ok()
                 .map(Arc::from)
-        }));
+            },
+        ));
     }
     (
         cfg,

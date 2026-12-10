@@ -509,7 +509,8 @@ pub type ChildWindowFactory = Arc<dyn Fn(u8) -> Option<Arc<temen_mem::Region>> +
 
 /// Optional browser wasm-JIT emitter invoked whenever a §22 guest-JIT unit is compiled, returning
 /// emitted wasm bytes (`Some`) so `CoopPump` can surface `PumpStep::JitInvoke` on invoke.
-pub type JitWasmEmitter = Arc<dyn Fn(&Module) -> Option<Arc<[u8]>> + Send + Sync>;
+/// Receives the unit IR and its reserved per-function `ref.func` dispatch-table slots (if any).
+pub type JitWasmEmitter = Arc<dyn Fn(&Module, Option<&[u32]>) -> Option<Arc<[u8]>> + Send + Sync>;
 
 /// Configuration for running a compiled [`Engine`] module in a [`DomainWorld`].
 pub struct RunConfig {

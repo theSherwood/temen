@@ -12800,13 +12800,20 @@ impl CoopPump {
             .table_gen
     }
 
-    /// Installed §22 unit `(domain_id, unit_id)` at dispatch-table `slot` (`None` if empty, base
-    /// function, or a non-entry `ref.func` slot).
-    pub fn slot_unit(&self, slot: u32) -> Option<(u32, u32)> {
+    /// Installed or `ref.func`-reserved §22 unit `(domain_id, unit_id, func_idx)` at
+    /// dispatch-table `slot` (`None` if empty or a base-module/library function).
+    pub fn slot_unit_func(&self, slot: u32) -> Option<(u32, u32, u32)> {
         let w = self.active_world();
         let jit = w.jit.read().unwrap_or_else(|e| e.into_inner());
         let (unit_id, func_idx) = jit.slot_unit(slot)?;
-        (func_idx == 0).then_some((w.domain.id.0, unit_id))
+        Some((w.domain.id.0, unit_id, func_idx))
+    }
+
+    /// Installed or `ref.func`-reserved §22 unit `(domain_id, unit_id)` at dispatch-table `slot`
+    /// (`None` if empty or a base-module/library function).
+    pub fn slot_unit(&self, slot: u32) -> Option<(u32, u32)> {
+        let (dom, unit_id, _func_idx) = self.slot_unit_func(slot)?;
+        Some((dom, unit_id))
     }
 
     /// Emitted browser wasm-JIT bytes for §22 unit `unit_id >= 1` on the active domain.
@@ -12845,13 +12852,18 @@ impl CoopPump {
 
     /// Entry signature `(params, results)` for §22 unit `unit_id >= 1` on the active domain.
     pub fn jit_unit_sig(&self, unit_id: u32) -> Option<crate::UnitSig> {
+        self.jit_unit_func_sig(unit_id, 0)
+    }
+
+    /// Signature `(params, results)` for function `func_idx` of §22 unit `unit_id >= 1` on the
+    /// active domain.
+    pub fn jit_unit_func_sig(&self, unit_id: u32, func_idx: u32) -> Option<crate::UnitSig> {
         let jit = self
             .active_world()
             .jit
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let u = jit.get_unit_by_id(unit_id)?;
-        Some((u.entry_params.clone(), u.entry_results.clone()))
+        jit.get_unit_by_id(unit_id)?.func_sig(func_idx)
     }
 
     /// Current process-tree memory footprint (`windows` = live domains with linear memory;
