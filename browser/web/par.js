@@ -224,10 +224,30 @@ export function makeRunner({ module, memory, ex }) {
   const tlsSize = ex.__tls_size.value, tlsAlign = ex.__tls_align.value || 1;
   const pool = poolFor(memory);
 
+  // Pack `{ [name]: Uint8Array }` or `[[name, Uint8Array], ...]` into the `[u32 nameLen][name][u32 dataLen][data]`
+  // blob wire format expected by `parse_shell_cmds` / `blob_entries` in `browser/src/lib.rs`.
+  const packBlob = (entries) => {
+    const list = !entries ? [] : Array.isArray(entries) ? entries : Object.entries(entries);
+    if (!list.length) return new Uint8Array(0);
+    const enc = new TextEncoder();
+    const parts = list.map(([k, v]) => [enc.encode(k), v instanceof Uint8Array ? v : enc.encode(String(v))]);
+    const total = parts.reduce((n, [k, v]) => n + 8 + k.length + v.length, 0);
+    const out = new Uint8Array(total);
+    const dv = new DataView(out.buffer);
+    let off = 0;
+    for (const [k, v] of parts) {
+      dv.setUint32(off, k.length, true); off += 4;
+      out.set(k, off); off += k.length;
+      dv.setUint32(off, v.length, true); off += 4;
+      out.set(v, off); off += v.length;
+    }
+    return out;
+  };
+
   // `ctl` gets what the run's caller feeds it with while it goes (`stdinLater`).
-  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null } = {}, ctl) => {
-    if ((caps.length || stdinLater || onCap || capModule) && !onramp) {
-      throw new Error('`caps`, `onCap`, `capModule` and `stdinLater` need the on-ramp powerbox (`onramp`)');
+  const runOn = async (guest, { jit = false, jitCodegen = false, jitService = 0, inst = false, io = false, onramp = false, warm = false, posix = false, argv = null, bins = null, files = null, stdin = null, env = null, tierup = false, unit = null, minter = 0, winSize = 1 << 16, signal = null, onOutput = null, jitRuntime = false, jitRuntimeCodegen = false, jitBlobs = [], caps = [], onCapPark = null, onCap = null, capModule = null, stdinLater = false, onIdle = null } = {}, ctl) => {
+    if ((caps.length || stdinLater || onCap || capModule) && !onramp && !warm) {
+      throw new Error('`caps`, `onCap`, `capModule` and `stdinLater` need the on-ramp or warm powerbox (`onramp` / `warm`)');
     }
     if (onCap && capModule) throw new Error('JS capabilities are answered by `onCap` or by `capModule`, not both');
     // A stop asked for a run before this one is withdrawn before this one starts, and what the page
@@ -271,21 +291,22 @@ export function makeRunner({ module, memory, ex }) {
       };
       ctl.end = () => give(() => ex.temen_x2_feed_end() === 1);
     }
-    const gptr = ex.temen_par_alloc(guest.length);
-    u8().set(guest, gptr);
+    const guestBytes = guest || new Uint8Array(0);
+    const gptr = guestBytes.length ? ex.temen_par_alloc(guestBytes.length) : 0;
+    if (guestBytes.length) u8().set(guestBytes, gptr);
     // #2251: every thread gets its own Worker, so a guest's `self.parallelism` is the page's core count.
     ex.temen_par_set_workers(globalThis.navigator?.hardwareConcurrency || 1);
-    if (jit && ex.temen_par_powerbox(gptr, guest.length) !== 1) throw new Error('temen_par_powerbox failed');
+    if (jit && ex.temen_par_powerbox(gptr, guestBytes.length) !== 1) throw new Error('temen_par_powerbox failed');
     if (jitCodegen) {
       ex.temen_par_jit_codegen_service(jitService);
-      if (ex.temen_par_powerbox_jit_codegen(gptr, guest.length) !== 1) throw new Error('temen_par_powerbox_jit_codegen failed');
+      if (ex.temen_par_powerbox_jit_codegen(gptr, guestBytes.length) !== 1) throw new Error('temen_par_powerbox_jit_codegen failed');
     }
     if (jitRuntime) {
-      if (ex.temen_par_powerbox_jit_runtime(gptr, guest.length) !== 1) throw new Error('temen_par_powerbox_jit_runtime failed');
+      if (ex.temen_par_powerbox_jit_runtime(gptr, guestBytes.length) !== 1) throw new Error('temen_par_powerbox_jit_runtime failed');
       ex.temen_par_jit_set_codegen(jitRuntimeCodegen ? 1 : 0);
     }
     if (io && ex.temen_par_powerbox_io() !== 1) throw new Error('temen_par_powerbox_io failed');
-    if (onramp) {
+    if (onramp || warm) {
       const sin = stdin || new Uint8Array(0);
       const sptr = sin.length ? ex.temen_par_alloc(sin.length) : 0;
       if (sin.length) u8().set(sin, sptr);
@@ -297,8 +318,34 @@ export function makeRunner({ module, memory, ex }) {
       const names = new TextEncoder().encode(caps.join('\n'));
       const nptr = names.length ? ex.temen_par_alloc(names.length) : 0;
       if (names.length) u8().set(names, nptr);
-      if (ex.temen_par_powerbox_onramp(gptr, guest.length, sptr, sin.length, nptr, names.length, stdinLater ? 1 : 0) !== 1) {
+      if (warm) {
+        if (ex.temen_par_powerbox_warm(sptr, sin.length, nptr, names.length, stdinLater ? 1 : 0) !== 1) {
+          throw new Error('temen_par_powerbox_warm failed (no open warm session, or invalid cap name)');
+        }
+      } else if (ex.temen_par_powerbox_onramp(gptr, guestBytes.length, sptr, sin.length, nptr, names.length, stdinLater ? 1 : 0) !== 1) {
         throw new Error('temen_par_powerbox_onramp failed (not an on-ramp module, or a cap name that is not UTF-8)');
+      }
+    }
+    if (posix) {
+      const enc = new TextEncoder();
+      const argvb = enc.encode((argv || []).map((a) => `${a}\0`).join(''));
+      const aptr = argvb.length ? ex.temen_par_alloc(argvb.length) : 0;
+      if (argvb.length) u8().set(argvb, aptr);
+      const sin = stdin || new Uint8Array(0);
+      const sptr = sin.length ? ex.temen_par_alloc(sin.length) : 0;
+      if (sin.length) u8().set(sin, sptr);
+      const envb = enc.encode((env || []).map((e) => `${e}\0`).join(''));
+      const eptr = envb.length ? ex.temen_par_alloc(envb.length) : 0;
+      if (envb.length) u8().set(envb, eptr);
+      if (ex.temen_set_run_env(eptr, envb.length) !== 0) throw new Error('temen_set_run_env refused the environment (an entry without `=`, or too large)');
+      const binsb = packBlob(bins);
+      const bptr = binsb.length ? ex.temen_par_alloc(binsb.length) : 0;
+      if (binsb.length) u8().set(binsb, bptr);
+      const filesb = packBlob(files);
+      const fptr = filesb.length ? ex.temen_par_alloc(filesb.length) : 0;
+      if (filesb.length) u8().set(filesb, fptr);
+      if (ex.temen_par_powerbox_posix(gptr, guestBytes.length, aptr, argvb.length, sptr, sin.length, bptr, binsb.length, fptr, filesb.length) !== 1) {
+        throw new Error('temen_par_powerbox_posix failed (not a valid POSIX module or missing grant)');
       }
     }
     if (inst) {
@@ -312,7 +359,7 @@ export function makeRunner({ module, memory, ex }) {
         throw new Error('temen_par_powerbox_inst failed');
       }
     }
-    if (!jit && !jitCodegen && !io && !onramp && !inst && !jitRuntime) ex.temen_par_powerbox_none();
+    if (!jit && !jitCodegen && !io && !onramp && !warm && !posix && !inst && !jitRuntime) ex.temen_par_powerbox_none();
     // A runtime-compile guest reads its unit blobs from the window: they are staged here, and the run
     // copies them into its own window (`seedLen` bytes from `win`).
     const seedLen = jitBlobs.reduce((n, b) => Math.max(n, b.off + b.bytes.length), 0);
@@ -527,7 +574,7 @@ export function makeRunner({ module, memory, ex }) {
             winSize,
             tierup,
             gptr,
-            glen: guest.length,
+            glen: guestBytes.length,
             tierupCell,
             seedLen,
             stream: !!onOutput,

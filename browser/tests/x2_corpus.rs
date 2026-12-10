@@ -792,3 +792,533 @@ block 0 () {
         out.notes
     );
 }
+
+/// #1651: With `cont.new`/`cont.resume`/`cont.resume.block` outlined in `outline_cap_calls`,
+/// Executor 2 emits the fiber-hosting scheduler itself (`emitted[1] == true`) even in a module
+/// with threads and futexes, and runs BOTH non-blocking `cont.resume` (observing `FIBER_PARKED`)
+/// and blocking `cont.resume.block` (blocking inside the bounce until a sibling thread notifies).
+/// Inside the fiber, a pure helper tiers up while a futex-waiting helper safely stays interpreted.
+#[test]
+fn x2_outlined_fiber_scheduler_with_futex_park_and_blocking_resume() {
+    let src = r#"
+memory 16
+; func 0: root invokes scheduler func 1
+func () -> (i64) {
+block 0 () {
+  vx = i64.const 10
+  vr = call 1 (vx)
+  return vr
+}
+}
+; func 1: fiber scheduler — spawns waker thread, creates fiber, drives it with both
+; non-blocking `cont.resume` (yields suspended value, then parks on futex -> status 3) and
+; `cont.resume.block` (blocks until waker stores 1 and notifies).
+func (i64) -> (i64) {
+block 0 (varg: i64) {
+  vf = ref.func 2
+  vsp = i64.const 0
+  vk = cont.new vf vsp
+  ; First resume: fiber calls pure helper (func 4) and suspends varg * 3 (= 30).
+  vs1, vv1 = cont.resume vk varg
+  ; Second resume (non-blocking): fiber calls futex-waiting helper (func 5) on addr 16384 (== 0),
+  ; returning (FIBER_PARKED=3, 0).
+  vs2, vv2 = cont.resume vk varg
+  ; Spawn waker thread (func 3) which sets [16384]=1 and atomic.notify's it.
+  vz = i64.const 0
+  vt = thread.spawn 3 vz vz
+  ; Blocking resume: blocks until fiber wakes from futex and returns (status=1, vv3=vv1+7).
+  vs3, vv3 = cont.resume.block vk vv1
+  vj0, vj1 = thread.join vt
+  ; Pack observable proof: vs1(0)*100000 + vs2(3)*10000 + vs3(1)*1000 + vv1(30) + vv3(37) + vj1(5)
+  vk1 = i64.const 100000
+  vk2 = i64.const 10000
+  vk3 = i64.const 1000
+  vs1e = i64.extend_i32_s vs1
+  vs2e = i64.extend_i32_s vs2
+  vs3e = i64.extend_i32_s vs3
+  va = i64.mul vs1e vk1
+  vb = i64.mul vs2e vk2
+  vc = i64.mul vs3e vk3
+  vd = i64.add va vb
+  ve = i64.add vd vc
+  vf2 = i64.add ve vv1
+  vg = i64.add vf2 vv3
+  vh = i64.add vg vj1
+  return vh
+}
+}
+; func 2: suspending fiber body (calls pure helper func 4, suspends, then calls futex helper func 5)
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, varg: i64) {
+  vp = call 4 (varg)
+  vres = suspend vp
+  vw = call 5 ()
+  vk7 = i64.const 7
+  vr = i64.add vres vk7
+  return vr
+}
+}
+; func 3: waker thread — stores 1 to [16384] and notifies 1 waiter, returns 5
+func (i64, i64) -> (i64) {
+block 0 (va: i64, vb: i64) {
+  vaddr = i64.const 16384
+  vone = i32.const 1
+  i32.atomic.store vaddr vone
+  vn = atomic.notify vaddr vone
+  vret = i64.const 5
+  return vret
+}
+}
+; func 4: pure helper called from inside the fiber (safe to tier up inside GuestFiber)
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  vk3 = i64.const 3
+  vr = i64.mul v0 vk3
+  return vr
+}
+}
+; func 5: futex-waiting helper called from inside the fiber (must decline tier-up inside GuestFiber)
+func () -> (i64) {
+block 0 () {
+  vaddr = i64.const 16384
+  vexp = i32.const 0
+  vto = i64.const -1
+  vst = i32.atomic.wait vaddr vexp vto
+  vr = i64.extend_i32_s vst
+  return vr
+}
+}
+"#;
+    let m = temen_text::parse_module(src).expect("parse");
+    temen_verify::verify_module(&m).expect("verify");
+
+    // Oracle (no tier-up).
+    let oracle = run_parallel(&m, &[], base_cfg());
+    assert_eq!(
+        oracle.exit,
+        ContextExit::Returned(vec![31_052]),
+        "oracle: 0*100000 + 3*10000 + 1*1000 + 30 + 17 + 5 = 31052"
+    );
+
+    // Outlined + ParallelTier (`host.parks = true`).
+    let mut om = m.clone();
+    temen_wasm_jit::outline_cap_calls(&mut om);
+    let (_, emitted) = temen_wasm_jit::compile_module_tierup_b2(
+        &om,
+        true,
+        10,
+        temen_wasm_jit::BounceHost {
+            parks: true,
+            ..Default::default()
+        },
+    )
+    .expect("B2 parks emit");
+    assert!(
+        emitted[1],
+        "fiber scheduler (func 1) must emit: {emitted:?}"
+    );
+    assert!(
+        !emitted[2],
+        "suspending fiber (func 2) must stay interpreted"
+    );
+    assert!(emitted[4], "pure helper (func 4) must emit");
+    assert!(
+        emitted[5],
+        "futex helper (func 5) emits for non-fiber callers"
+    );
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+    let page = temen_mem::host_page_size();
+    let mut cfg = base_cfg();
+    cfg.external_region = Some(Arc::new(
+        temen_mem::Region::owned_zeroed(1 << 16, page).unwrap(),
+    ));
+    cfg.parallel_tier = Some(ParallelTier {
+        config: TierUpConfig {
+            root_fallback: None,
+            root: ProgramEmit {
+                eligible: Arc::from(emitted),
+                page_checked: false,
+                hot: temen_runtime::Hotness {
+                    per_call: 0,
+                    window: 0,
+                },
+            },
+            leaf: None,
+            modules: None,
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            hits_cb.fetch_add(1, Ordering::Relaxed);
+            match call.target {
+                temen_runtime::EmittedTarget::Region { func, .. } => {
+                    let mut io = [0i64; temen_wasm_jit::XCALL_MAX_SLOTS];
+                    io[..call.argv.len()].copy_from_slice(call.argv);
+                    let n = call.bounce(func, &mut io, 0)?;
+                    call.results = io[..n].to_vec();
+                    Ok(())
+                }
+                _ => Err(Trap::Malformed),
+            }
+        }),
+    });
+    let out = run_parallel(&om, &[], cfg);
+    assert_eq!(
+        out.exit, oracle.exit,
+        "emitted fiber scheduler matches oracle"
+    );
+    assert!(
+        hits.load(Ordering::Relaxed) >= 2,
+        "scheduler (func 1) + pure helper (func 4) must enter ParallelTier::run"
+    );
+}
+
+/// #2317: Warm sessions on Executor 2 — warmup runs once, captures `[0, live)` + page protections
+/// (including a read-only data page), and back-to-back threaded `eval_run` invocations restore into
+/// fresh flat windows on `ParallelRun` + `ParallelTier` with exact fresh-per-Run isolation and
+/// parity with the cooperative warm oracle.
+#[test]
+fn x2_warm_session_threaded_eval_and_isolation() {
+    // Use 128 KiB window (`memory 17`) with `data ro 40960` and RW scratch at `49152` (distinct
+    // 16 KiB pages so macOS Apple Silicon 16 KiB host pages don't overlap RO + RW!).
+    let src = r#"
+memory 17
+data ro 40960 "\x2a\x00\x00\x00\x00\x00\x00\x00"
+; func 0: warmup(sp) — writes warm state 1000 into RW cell [49152]
+func (i64) -> (i64) {
+block 0 (vsp: i64) {
+  va = i64.const 49152
+  vv = i64.const 1000
+  i64.store va vv
+  vz = i64.const 0
+  return vz
+}
+}
+; func 1: eval_run(sp) — reads RO [40960] (42), mutates [49152] (+= 7), spawns 2 threads that
+; each atomically add 100 to [49152], joins both, returns final [49152] + RO (= 1249).
+func (i64) -> (i64) {
+block 0 (vsp: i64) {
+  va = i64.const 49152
+  vk7 = i64.const 7
+  vcur = i64.load va
+  vnxt = i64.add vcur vk7
+  i64.store va vnxt
+  vz = i64.const 0
+  vt1 = thread.spawn 2 va vz
+  vt2 = thread.spawn 2 va vz
+  vs1, vr1 = thread.join vt1
+  vs2, vr2 = thread.join vt2
+  vfinal = i64.load va
+  vro_addr = i64.const 40960
+  vro = i64.load vro_addr
+  vsum = i64.add vfinal vro
+  return vsum
+}
+}
+; func 2: worker thread — atomically adds 100 to [addr] via helper func 3
+func (i64, i64) -> (i64) {
+block 0 (vaddr: i64, vunused: i64) {
+  vdelta = call 3 ()
+  vold = i64.atomic.rmw.add vaddr vdelta
+  return vold
+}
+}
+; func 3: pure leaf helper (tiers up on ParallelTier)
+func () -> (i64) {
+block 0 () {
+  vk = i64.const 100
+  return vk
+}
+}
+export 0 func "warmup" 0
+export 1 func "eval_run" 0
+"#;
+    let m = temen_text::parse_module(src).expect("parse warm module");
+    temen_verify::verify_module(&m).expect("verify warm module");
+    let eng = compile_bytecode(&m).expect("compile warm");
+    let page = temen_mem::host_page_size();
+    let win = 1u64 << 17;
+
+    // 1. Run `warmup` once on CoopPump and capture warm image + page-state map.
+    let warmup_back = Arc::new(temen_mem::Region::owned_zeroed(win, page).unwrap());
+    let mut wcfg = RunConfig {
+        external_region: Some(Arc::clone(&warmup_back)),
+        external_region_seed: true,
+        reserved_size_log2: Some(17),
+        ..base_cfg()
+    };
+    wcfg.mode = temen_runtime::RunMode::Cooperative;
+    let mut wpump = temen_runtime::CoopPump::new(eng.clone(), 0, &[0], wcfg).expect("warmup open");
+    assert!(matches!(
+        wpump.run_clockless(),
+        temen_runtime::PumpStep::Done(out) if out.exit == ContextExit::Returned(vec![0])
+    ));
+    let prots = wpump.mem_map_info().expect("prots").3;
+    drop(wpump);
+    let mut warm_bytes = vec![0u8; win as usize];
+    warmup_back.read_into(0, &mut warm_bytes);
+
+    // 2. Run `eval_run` twice back-to-back on Executor 2 (`ParallelRun` + `ParallelTier`),
+    // verifying fresh-per-Run isolation (run 1's mutations do NOT leak into run 2).
+    let mut om = m.clone();
+    temen_wasm_jit::outline_cap_calls(&mut om);
+    let oeng = compile_bytecode(&om).expect("compile outlined warm");
+    let (_, emitted) = temen_wasm_jit::compile_module_tierup_b2(
+        &om,
+        true,
+        10,
+        temen_wasm_jit::BounceHost {
+            parks: true,
+            ..Default::default()
+        },
+    )
+    .expect("B2 warm");
+    for run_idx in 0..2 {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let run_back = Arc::new(temen_mem::Region::owned_zeroed(win, page).unwrap());
+        run_back.write_from(0, &warm_bytes);
+        let mut cfg = base_cfg();
+        cfg.external_region = Some(run_back);
+        cfg.external_region_seed = false;
+        cfg.external_region_page_map = Some(prots.clone());
+        cfg.parallel_tier = Some(ParallelTier {
+            config: TierUpConfig {
+                root_fallback: None,
+                root: ProgramEmit {
+                    eligible: Arc::from(emitted.clone()),
+                    page_checked: true,
+                    hot: temen_runtime::Hotness {
+                        per_call: 0,
+                        window: 0,
+                    },
+                },
+                leaf: None,
+                modules: None,
+            },
+            spill_words: 0,
+            run: Arc::new(move |call| {
+                hits_cb.fetch_add(1, Ordering::Relaxed);
+                match call.target {
+                    temen_runtime::EmittedTarget::Region { func, .. } => {
+                        let mut io = [0i64; temen_wasm_jit::XCALL_MAX_SLOTS];
+                        io[..call.argv.len()].copy_from_slice(call.argv);
+                        let n = call.bounce(func, &mut io, 0)?;
+                        call.results = io[..n].to_vec();
+                        Ok(())
+                    }
+                    _ => Err(Trap::Malformed),
+                }
+            }),
+        });
+        let mut run = ParallelRun::new(oeng.clone(), 1, &[0], cfg, false).expect("x2 warm open");
+        let out = match run.step() {
+            ParallelStep::Done(out) => *out,
+            _ => panic!("expected ParallelStep::Done"),
+        };
+        assert_eq!(
+            out.exit,
+            ContextExit::Returned(vec![1249]),
+            "warm x2 run #{run_idx} must see fresh snapshot (1000 + 7 + 2*100 + 42 = 1249)"
+        );
+        assert!(
+            hits.load(Ordering::Relaxed) >= 2,
+            "warm x2 run #{run_idx} must tier up worker calls"
+        );
+    }
+}
+
+/// #2376: POSIX process trees (`pipe` + `fork` + `dup2` + `execve` + `waitpid`) run on Executor 2
+/// (`ParallelRun`) with `ParallelTier` and a `child_window` factory (exercising
+/// `BytecodeMem::clone_snapshot_into` in `fork` and `child_window` in `execve`), matching the
+/// cooperative pump oracle.
+#[test]
+fn x2_posix_fork_execve_pipe_waitpid_with_child_window() {
+    let child_src = r#"
+memory 16
+data ro 49152 "hi-x2\n"
+data ro 49168 "posix"
+func () -> () {
+block 0 () {
+  vp = i64.const 49168
+  vl = i64.const 5
+  vpx = self.resolve vp vl
+  vfd = i64.const 1
+  vbuf = i64.const 49152
+  vlen = i64.const 6
+  vw = call.cap 268435456 0 (i64, i64, i64) -> (i64) vpx (vfd, vbuf, vlen)
+  vcode = i64.const 0
+  call.cap 268435456 4 (i64) -> () vpx (vcode)
+  return
+}
+}
+"#;
+    let parent_src = r#"
+memory 16
+data ro 49152 "/bin/child\x00"
+import 0 "pipe" (i64) -> (i64)
+import 1 "fork" () -> (i64)
+import 2 "dup2" (i64, i64) -> (i64)
+import 3 "close" (i64) -> (i64)
+import 4 "execve" (i64, i64, i64) -> (i64)
+import 5 "read" (i64, i64, i64) -> (i64)
+import 6 "write" (i64, i64, i64) -> (i64)
+import 7 "waitpid" (i64, i64, i64) -> (i64)
+import 8 "_exit" (i64) -> ()
+func () -> () {
+block 0 () {
+  vfds = i64.const 32768
+  vp = call.import 0 (vfds)
+  vpid = call.import 1 ()
+  vz = i64.const 0
+  vis_child = i64.eq vpid vz
+  br_if vis_child 1 () 2 (vpid)
+}
+block 1 () {
+  ; Child: close read end, dup2 write end -> fd 1, close write end, execve("/bin/child")
+  vfds = i64.const 32768
+  vrfd32 = i32.load vfds
+  vwfd32 = i32.load vfds offset=4
+  vrfd = i64.extend_i32_s vrfd32
+  vwfd = i64.extend_i32_s vwfd32
+  vc1 = call.import 3 (vrfd)
+  vone = i64.const 1
+  vd = call.import 2 (vwfd, vone)
+  vc2 = call.import 3 (vwfd)
+  vpath = i64.const 49152
+  vempty = i64.const 40960
+  ve = call.import 4 (vpath, vempty, vempty)
+  vfail = i64.const 99
+  call.import 8 (vfail)
+  return
+}
+block 2 (vpid: i64) {
+  ; Parent: close write end, waitpid for child to write & exit, read pipe, write to stdout, exit 0
+  vfds = i64.const 32768
+  vrfd32 = i32.load vfds
+  vwfd32 = i32.load vfds offset=4
+  vrfd = i64.extend_i32_s vrfd32
+  vwfd = i64.extend_i32_s vwfd32
+  vc = call.import 3 (vwfd)
+  vst = i64.const 40960
+  vz = i64.const 0
+  vwp = call.import 7 (vpid, vst, vz)
+  vbuf = i64.const 36864
+  vcap = i64.const 64
+  vn = call.import 5 (vrfd, vbuf, vcap)
+  vone = i64.const 1
+  vw = call.import 6 (vone, vbuf, vn)
+  vc2 = call.import 3 (vrfd)
+  call.import 8 (vz)
+  return
+}
+}
+"#;
+    let mut child_m = temen_text::parse_module(child_src).expect("parse child");
+    temen_verify::verify_module(&child_m).expect("verify child");
+    temen_wasm_jit::outline_cap_calls(&mut child_m);
+    let child_eng = compile_bytecode(&child_m).expect("compile child");
+
+    let mut parent_m = temen_text::parse_module(parent_src).expect("parse parent");
+    temen_verify::verify_module(&parent_m).expect("verify parent");
+    temen_wasm_jit::outline_cap_calls(&mut parent_m);
+    let parent_eng = compile_bytecode(&parent_m).expect("compile parent");
+
+    let build_posix_cfg = |m: &temen_ir::Module, child_eng: &temen_runtime::Engine| {
+        let win = 1u64 << 16;
+        let posix = temen_posix::Posix::new_runtime(win - 4096, win, Vec::new());
+        let handle = temen_ir::handles::pack(0, 1);
+        posix.register_executable("/bin/child", handle, 16);
+        let rules: Vec<Option<temen_runtime::ImportSlotRule>> = m
+            .imports
+            .iter()
+            .map(|im| {
+                temen_posix::resolve(&im.name).map(|rc| temen_runtime::ImportSlotRule::NamedOp {
+                    grant_name: "posix".to_string(),
+                    op: rc.op,
+                })
+            })
+            .collect();
+        let mut cfg = base_cfg();
+        cfg.initial_grants = vec![InitialGrant {
+            name: String::new(),
+            kind: GrantKind::Module(child_eng.clone()),
+        }];
+        cfg.import_slot_rules = rules;
+        posix.configure_run(&mut cfg);
+        (cfg, posix)
+    };
+
+    // 1. Cooperative oracle.
+    let (mut coop_cfg, coop_posix) = build_posix_cfg(&parent_m, &child_eng);
+    coop_cfg.mode = temen_runtime::RunMode::Cooperative;
+    let mut pump = temen_runtime::CoopPump::new(parent_eng.clone(), 0, &[], coop_cfg).unwrap();
+    let coop_out = match pump.run_clockless() {
+        temen_runtime::PumpStep::Done(out) => out,
+        _ => panic!("expected coop Done"),
+    };
+    assert_eq!(coop_out.exit, ContextExit::Trapped(Trap::Exit(0)));
+    assert_eq!(coop_posix.stdout(), b"hi-x2\n");
+
+    // 2. Executor 2 (`ParallelRun`) + `child_window` factory + `ParallelTier` leaf emitter.
+    let (mut par_cfg, par_posix) = build_posix_cfg(&parent_m, &child_eng);
+    let child_wins = Arc::new(AtomicUsize::new(0));
+    let cw_cb = Arc::clone(&child_wins);
+    let page = temen_mem::host_page_size();
+    par_cfg.child_window = Some(Arc::new(move |sz_log2| {
+        cw_cb.fetch_add(1, Ordering::Relaxed);
+        temen_mem::Region::owned_zeroed(1u64 << sz_log2, page).map(Arc::new)
+    }));
+    par_cfg.external_region = Some(Arc::new(
+        temen_mem::Region::owned_zeroed(1 << 16, page).unwrap(),
+    ));
+    let leaf_hits = Arc::new(AtomicUsize::new(0));
+    let lh_cb = Arc::clone(&leaf_hits);
+    par_cfg.parallel_tier = Some(ParallelTier {
+        config: TierUpConfig {
+            root_fallback: None,
+            root: ProgramEmit::default(),
+            leaf: Some(Arc::new(|_| true)),
+            modules: None,
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            lh_cb.fetch_add(1, Ordering::Relaxed);
+            match call.target {
+                temen_runtime::EmittedTarget::Region { func, .. } => {
+                    let mut io = [0i64; temen_wasm_jit::XCALL_MAX_SLOTS];
+                    io[..call.argv.len()].copy_from_slice(call.argv);
+                    let n = call.bounce(func, &mut io, 0)?;
+                    call.results = io[..n].to_vec();
+                    Ok(())
+                }
+                _ => Err(Trap::Malformed),
+            }
+        }),
+    });
+    let mut prun = ParallelRun::new(parent_eng, 0, &[], par_cfg, false).expect("x2 posix open");
+    let par_out = match prun.step() {
+        ParallelStep::Done(out) => *out,
+        _ => panic!("expected ParallelStep::Done for x2 posix"),
+    };
+    assert_eq!(
+        par_out.exit,
+        ContextExit::Trapped(Trap::Exit(0)),
+        "x2 posix exit 0"
+    );
+    assert_eq!(
+        par_posix.stdout(),
+        coop_posix.stdout(),
+        "x2 posix stdout must match cooperative oracle"
+    );
+    assert!(
+        child_wins.load(Ordering::Relaxed) >= 2,
+        "child_window must mint separate windows for both fork and execve (got {})",
+        child_wins.load(Ordering::Relaxed)
+    );
+    assert!(
+        leaf_hits.load(Ordering::Relaxed) >= 1,
+        "exec'd POSIX leaf process must tier up on ParallelTier"
+    );
+}

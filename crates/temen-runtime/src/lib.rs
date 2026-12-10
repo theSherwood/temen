@@ -455,6 +455,13 @@ pub trait CapHandler: Send + Sync {
         None
     }
 
+    /// Optional per-op parking classification for a direct inline `call.cap` on a non-builtin
+    /// interface (`>= cap_id::GUEST_IMPL_BASE`), returning `None` to fall back to
+    /// [`Self::host_procs_park`].
+    fn cap_op_parks(&self, _type_id: u32, _op: u32) -> Option<OpParks> {
+        None
+    }
+
     /// Conservative parking classification across all non-builtin host capability handlers
     /// reachable via dynamic inline `call.cap` handles (`>= cap_id::GUEST_IMPL_BASE`).
     fn host_procs_park(&self) -> OpParks {

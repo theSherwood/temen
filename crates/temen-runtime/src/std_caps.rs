@@ -222,6 +222,30 @@ impl CapHandler for CapRouter {
             .and_then(|h| h.import_parks(handle, type_id, name))
     }
 
+    fn cap_op_parks(&self, type_id: u32, op: u32) -> Option<crate::OpParks> {
+        let mut acc: Option<crate::OpParks> = None;
+        for (&(tid, _), h) in &self.by_type_handle {
+            if tid == type_id {
+                let p = h
+                    .cap_op_parks(type_id, op)
+                    .unwrap_or_else(|| h.host_procs_park());
+                acc = Some(acc.map_or(p, |a| a.join(p)));
+            }
+        }
+        if let Some(h) = self.by_type.get(&type_id) {
+            let p = h
+                .cap_op_parks(type_id, op)
+                .unwrap_or_else(|| h.host_procs_park());
+            acc = Some(acc.map_or(p, |a| a.join(p)));
+        }
+        if let Some(fb) = &self.fallback {
+            if let Some(p) = fb.cap_op_parks(type_id, op) {
+                acc = Some(acc.map_or(p, |a| a.join(p)));
+            }
+        }
+        acc
+    }
+
     fn host_procs_park(&self) -> crate::OpParks {
         let mut acc = crate::OpParks::Never;
         for (&(tid, _), h) in &self.by_type_handle {

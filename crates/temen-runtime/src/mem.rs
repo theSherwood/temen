@@ -253,7 +253,6 @@ impl BytecodeMem {
     /// Deep-copy anonymous pages and preserve §13 `SharedRegion` aliases for `fork()` (`#3202`).
     /// Zero anonymous pages stay unallocated in the new sparse `Region`.
     pub fn clone_snapshot(&self) -> Arc<BytecodeMem> {
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let page = self.page_size;
         let mapped = self.mapped();
         let new_region = Arc::new(if mapped > (1u64 << 26) {
@@ -261,6 +260,16 @@ impl BytecodeMem {
         } else {
             Region::new(self.reserved, page)
         });
+        self.clone_snapshot_into(new_region)
+    }
+
+    /// Deep-copy anonymous pages and preserve §13 `SharedRegion` aliases into a caller-supplied
+    /// backing `Region` (e.g. a browser detached child `WebAssembly.Memory` from
+    /// `RunConfig::child_window`, `#2376`).
+    pub fn clone_snapshot_into(&self, new_region: Arc<Region>) -> Arc<BytecodeMem> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let page = self.page_size;
+        let mapped = self.mapped();
         let mut buf = vec![0u8; page as usize];
         let mut off = 0u64;
         for (idx, &prot) in st.prots.iter().enumerate() {
