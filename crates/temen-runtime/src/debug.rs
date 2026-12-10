@@ -3045,7 +3045,9 @@ impl RuntimeDebugSession {
                     false,
                     mem_arc.as_deref(),
                 ) {
-                    DispatchOutcome::Ready => CapResult::ReadyInline(fast_out, nresults),
+                    DispatchOutcome::Ready => CapResult::ready_slice(
+                        &fast_out[..usize::from(nresults).min(fast_out.len())],
+                    ),
                     DispatchOutcome::Trap(t) => CapResult::Kernel(CapOutcome::Trap(t)),
                     #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
                     DispatchOutcome::InvokeJitFast { .. } => {
@@ -3171,8 +3173,20 @@ impl RuntimeDebugSession {
                     CapResult::MintSharedRegion { .. } | CapResult::CloseHandleAndReturn { .. } => {
                         unreachable!("powerbox-resolved CapResult escaped dispatch")
                     }
-                    CapResult::ReadyInline(vals, len) => {
-                        let slice = &vals[..usize::from(len).min(vals.len())];
+                    CapResult::Ready0 | CapResult::Ready1(_) | CapResult::Ready2(_, _) => {
+                        let tmp;
+                        let slice: &[i64] = match cap_res {
+                            CapResult::Ready0 => &[],
+                            CapResult::Ready1(v) => {
+                                tmp = [v, 0];
+                                &tmp[..1]
+                            }
+                            CapResult::Ready2(a, b) => {
+                                tmp = [a, b];
+                                &tmp[..2]
+                            }
+                            _ => unreachable!(),
+                        };
                         if !self.replaying && !self.forward_only {
                             self.cap_tape.record(CapTapeRecord {
                                 turn: cur_turn,

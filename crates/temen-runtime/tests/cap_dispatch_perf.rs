@@ -30,7 +30,7 @@ fn push_bytes(m: &mut Module, offset: u32, bytes: &[u8]) {
     });
 }
 
-/// Zero-alloc scalar increment handler (`x -> x + delta`) via `CapResult::ReadyInline`.
+/// Zero-alloc scalar increment handler (`x -> x + delta`) via `CapResult::ready1`.
 struct DeltaCapInline {
     delta: i64,
 }
@@ -63,9 +63,17 @@ impl CapHandler for DeltaCapInline {
         args: &[i64],
         _mem: Option<&dyn GuestMem>,
     ) -> CapResult {
-        let mut out = [0i64; 8];
-        out[0] = args.first().copied().unwrap_or(0).wrapping_add(self.delta);
-        CapResult::ReadyInline(out, 1)
+        CapResult::ready1(args.first().copied().unwrap_or(0).wrapping_add(self.delta))
+    }
+
+    #[inline]
+    fn supports_call_fast(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn call_fast(&self, _handle: i32, _type_id: u32, _op: u32, a0: i64, _a1: i64) -> Option<i64> {
+        Some(a0.wrapping_add(self.delta))
     }
 }
 
@@ -106,13 +114,11 @@ impl CapHandler for MultiHandleCap {
     ) -> CapResult {
         if type_id == cap_id::STREAM && op == 2 {
             self.closes.fetch_add(1, Ordering::Relaxed);
-            return CapResult::ReadyInline([0; 8], 1);
+            return CapResult::ready1(0);
         }
         let x = args.first().copied().unwrap_or(0);
         let delta = if handle == 0 { 1 } else { 100 };
-        let mut out = [0i64; 8];
-        out[0] = x.wrapping_add(delta);
-        CapResult::ReadyInline(out, 1)
+        CapResult::ready1(x.wrapping_add(delta))
     }
 }
 
@@ -825,4 +831,158 @@ block 3 (jit_h: i32, c: i64, i: i64, acc: i64, n: i64) {{
             dt.as_nanos() as f64 / iters as f64
         );
     }
+}
+
+/// Regression test (`#3286`): once the MRU/fast cache is warm, a host handler returning
+/// `CloseHandleAndReturn` or `Trap(Exit(..))` via `call_ex` must execute **exactly once** (never
+/// re-invoked through `Fallback`), and retiring the handle must invalidate the MRU immediately.
+/// Also exercises `StdPowerbox::call_fast` for `Clock.now`.
+#[test]
+fn cap_call_fast_trap_close_and_clock_fast_path() {
+    struct OnceCap {
+        calls: AtomicI64,
+    }
+    impl CapHandler for OnceCap {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            _args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            CapOutcome::Trap(Trap::CapFault)
+        }
+        fn call_ex(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            args: &[i64],
+            _mem: Option<&dyn GuestMem>,
+        ) -> CapResult {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            match op {
+                0 => CapResult::ready1(args[0] + 1),
+                1 => CapResult::CloseHandleAndReturn {
+                    handle: args[0] as i32,
+                    result: 77,
+                },
+                2 => CapResult::Kernel(CapOutcome::Trap(Trap::Exit(42))),
+                _ => CapResult::Kernel(CapOutcome::Trap(Trap::CapFault)),
+            }
+        }
+    }
+
+    let m = parse(
+        r#"
+func (i32, i32) -> (i64, i64) {
+block 0 (h: i32, mode: i32) {
+  a = i64.const 10
+  ; Warm MRU cache on op 0
+  w1 = call.cap 268435456 0 (i64) -> (i64) h (a)
+  w2 = call.cap 268435456 0 (i64) -> (i64) h (w1)
+  z = i32.const 0
+  m0 = i32.eq mode z
+  br_if m0 1(h, w2) 2(h)
+}
+block 1 (h: i32, w2: i64) {
+  ; CloseHandleAndReturn on warm handle, then re-calling the retired handle must miss MRU and
+  ; return EBADF without invoking the host handler again.
+  h64 = i64.extend_i32_u h
+  r = call.cap 268435456 1 (i64) -> (i64) h (h64)
+  bad = call.cap 268435456 0 (i64) -> (i64) h (r)
+  s = i64.add w2 r
+  return s, bad
+}
+block 2 (h: i32) {
+  ; Trap(Exit(42)) on warm handle must execute call_ex once and trap Exit(42).
+  r = call.cap 268435456 2 () -> (i64) h ()
+  return r, r
+}
+}
+"#,
+    );
+    let h = handles::pack(0, 1);
+
+    // Mode 0: CloseHandleAndReturn runs once (calls = 2 warm + 1 close = 3) and retired handle
+    // misses the MRU cache and returns EBADF without invoking `OnceCap::call_ex` again.
+    let cap0 = Arc::new(OnceCap {
+        calls: AtomicI64::new(0),
+    });
+    let cfg0 = RunConfig {
+        caps: Arc::clone(&cap0) as Arc<dyn CapHandler>,
+        initial_grants: vec![InitialGrant {
+            name: "svc".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::GUEST_IMPL_BASE,
+                inner_handle: 0,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let out0 = run(compile_cranelift(&m).expect("jit"), 0, &[h as i64, 0], cfg0);
+    assert_eq!(
+        out0.exit,
+        ContextExit::Returned(vec![89, temen_ir::errno::EBADF])
+    );
+    assert_eq!(cap0.calls.load(Ordering::Relaxed), 3);
+
+    // Mode 1: Trap(Exit(42)) on warm MRU executes call_ex once (calls = 2 warm + 1 exit = 3).
+    let cap1 = Arc::new(OnceCap {
+        calls: AtomicI64::new(0),
+    });
+    let cfg1 = RunConfig {
+        caps: Arc::clone(&cap1) as Arc<dyn CapHandler>,
+        initial_grants: vec![InitialGrant {
+            name: "svc".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::GUEST_IMPL_BASE,
+                inner_handle: 0,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let out1 = run(compile_cranelift(&m).expect("jit"), 0, &[h as i64, 1], cfg1);
+    assert_eq!(out1.exit, ContextExit::Trapped(Trap::Exit(42)));
+    assert_eq!(cap1.calls.load(Ordering::Relaxed), 3);
+
+    // StdPowerbox Clock.now via `call_fast` returns monotonic non-negative ns across calls.
+    let m_clk = parse(
+        r#"
+func (i32) -> (i64) {
+block 0 (ch: i32) {
+  t0 = call.cap 2 0 () -> (i64) ch ()
+  t1 = call.cap 2 0 () -> (i64) ch ()
+  d = i64.sub t1 t0
+  return d
+}
+}
+"#,
+    );
+    let pb = StdPowerbox::new(Vec::new());
+    let cfg_clk = RunConfig {
+        caps: pb,
+        initial_grants: vec![InitialGrant {
+            name: "clock".into(),
+            kind: GrantKind::Host {
+                type_id: cap_id::CLOCK,
+                inner_handle: STD_HANDLE_CLOCK,
+            },
+        }],
+        ..RunConfig::default()
+    };
+    let ch = handles::pack(0, 1);
+    let out_clk = run(
+        compile_cranelift(&m_clk).expect("jit"),
+        0,
+        &[ch as i64],
+        cfg_clk,
+    );
+    let d = exit_values(&out_clk.exit).expect("clock returned")[0];
+    assert!(d >= 0, "monotonic clock went backwards: {d}");
 }

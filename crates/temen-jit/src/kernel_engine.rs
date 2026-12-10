@@ -731,6 +731,35 @@ pub struct KernelVmCtx {
     pub trampolines: *const *const u8,
     /// Number of entries in `trampolines` (`== m.funcs.len()`).
     pub trampolines_len: usize,
+    /// Host-only fast-path `krt_cap_call_r` trampoline (`cap_fast_tramp_for::<B>` or
+    /// `krt_cap_call_r_dyn`) so `krt_cap_call_r` tail-jumps in a single instruction (`#3286`).
+    pub cap_fast_tramp: CapFastTramp,
+    /// Host-only concrete `&B` pointer paired with `cap_fast_tramp` (valid for the lifetime of
+    /// `KernelBridgeHolder.bridge`).
+    pub cap_fast_data: *const c_void,
+}
+
+/// Signature of a host-only `krt_cap_call_r` fast-path trampoline stored in `KernelVmCtx`.
+pub type CapFastTramp = unsafe extern "C" fn(*mut KernelVmCtx, u64, u64, i64, i64, i64) -> i64;
+
+/// Opaque monomorphized dispatch pair for `krt_cap_call_r` (`#3286`), constructible safely from
+/// `#![forbid(unsafe_code)]` crates via [`fast_bridge_dispatch`].
+#[derive(Clone, Copy)]
+pub struct FastBridgeDispatch {
+    tramp: CapFastTramp,
+    data: *const c_void,
+}
+
+/// Bind a concrete `B: KernelBridge` to its monomorphized `krt_cap_call_r` trampoline.
+///
+/// The caller must return this only from `B::fast_dispatch(&self)` so the pointer remains pinned
+/// inside the `Arc<dyn KernelBridge>` held by `KernelBridgeHolder` for the full activation.
+#[inline]
+pub fn fast_bridge_dispatch<B: KernelBridge + 'static>(bridge: &B) -> FastBridgeDispatch {
+    FastBridgeDispatch {
+        tramp: cap_fast_tramp_for::<B>,
+        data: (bridge as *const B).cast::<c_void>(),
+    }
 }
 
 pub(crate) const OFF_DOMAIN_POLL: i32 = 0;
@@ -771,9 +800,15 @@ impl KernelVmCtx {
     /// Record the first software trap on this context (`0` -> `code`).
     #[inline]
     pub fn raise_trap(&self, trap: Trap) {
-        let _ =
-            self.trap_code
-                .compare_exchange(0, trap.code(), Ordering::AcqRel, Ordering::Acquire);
+        self.raise_trap_code(trap.code());
+    }
+
+    /// Record the first raw trap code on this context (`0` -> `code`).
+    #[inline]
+    pub fn raise_trap_code(&self, code: i64) {
+        let _ = self
+            .trap_code
+            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// Record a clean host unwind (`trap_code::HOST_UNWIND`, e.g. committed `execve`).
@@ -839,6 +874,28 @@ pub enum BridgeCapOutcome {
         args_offset: usize,
         got: KernelGotHandle,
     },
+}
+
+/// Outcome of [`KernelBridge::cap_call_fast`] returned directly in two registers `(rax, rdx)`
+/// (`<= 16` bytes, zero `sret`, `#3286`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FastCapOutcome {
+    /// Handled synchronously with single scalar result (no trap, no fuel mutation).
+    Ready(i64),
+    /// Handler raised a trap encoded via `Trap::code()` — do not re-invoke [`KernelBridge::cap_call`].
+    TrapCode(i64),
+    /// Not handled on the fast path — fall back to [`KernelBridge::cap_call`].
+    Fallback,
+}
+
+const _: () = assert!(core::mem::size_of::<FastCapOutcome>() == 16);
+
+impl FastCapOutcome {
+    /// Encode a [`Trap`] into the 16-byte register-returnable [`FastCapOutcome::TrapCode`].
+    #[inline]
+    pub fn trap(t: Trap) -> Self {
+        Self::TrapCode(t.code())
+    }
 }
 
 /// Result of [`CompiledKernelModule::run_entry_ex`], distinguishing normal return, trap, and
@@ -940,6 +997,31 @@ pub trait KernelBridge: Send + Sync {
         carrier_tls: &mut i64,
     ) -> Result<BridgeCapOutcome, Trap>;
 
+    /// Optional fast register-ABI path for synchronous `call.cap` (`nargs <= 3 && nresults <= 1`)
+    /// that completes without parking, invoking guest units, or mutating `fuel` (`#3286`).
+    ///
+    /// Arguments are packed via [`pack_cap_handle_counts`] / [`pack_cap_tid_op`] so all 6 inputs
+    /// pass in SysV integer registers (`rdi..r9`) with zero stack-buffer marshalling.
+    #[inline]
+    fn cap_call_fast(
+        &self,
+        _handle_counts: u64,
+        _tid_op: u64,
+        _a0: i64,
+        _a1: i64,
+        _a2: i64,
+    ) -> FastCapOutcome {
+        FastCapOutcome::Fallback
+    }
+
+    /// Optional monomorphized dispatch handle for `krt_cap_call_r` (`#3286`), constructed safely
+    /// via [`fast_bridge_dispatch`] so `krt_cap_call_r` tail-jumps directly into an inlined
+    /// `Self::cap_call_fast` trampoline with zero vtable call and zero `Arc` alignment math.
+    #[inline]
+    fn fast_dispatch(&self) -> Option<FastBridgeDispatch> {
+        None
+    }
+
     /// §2.2 demand-paged child page-table miss (`off..off+len`, `flags` = `0` read / `1` write /
     /// `2` fatal). Blocks the calling Carrier OS thread in place until the child's pager supplies
     /// every missing page in `[null_guard, demand_limit)` or returns `Err(Trap::MemoryFault)`.
@@ -971,6 +1053,14 @@ impl KernelBridgeHolder {
         Self {
             bridge,
             banked_fuel: core::cell::Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn fast_dispatch_pair(&self) -> (CapFastTramp, *const c_void) {
+        match self.bridge.fast_dispatch() {
+            Some(d) => (d.tramp, d.data),
+            None => (krt_cap_call_r_dyn, core::ptr::null()),
         }
     }
 
@@ -2446,6 +2536,7 @@ impl CompiledKernelModule {
             ),
         };
         let holder = KernelBridgeHolder::new(bridge);
+        let (cap_fast_tramp, cap_fast_data) = holder.fast_dispatch_pair();
         let mut setjmp_table = KernelSetJmpTable::new();
         let mut results = vec![0i64; usize::from(nresults)];
         let mut vmctx = KernelVmCtx {
@@ -2467,6 +2558,8 @@ impl CompiledKernelModule {
             durable_shadow_base,
             trampolines: tramp_ptr,
             trampolines_len: tramp_len,
+            cap_fast_tramp,
+            cap_fast_data,
         };
         let poll_pending = domain_poll.load(Ordering::Acquire) != 0;
         holder.clamp_fuel(fuel, poll_pending);
@@ -2609,6 +2702,7 @@ impl CompiledKernelModule {
             ),
         };
         let holder = KernelBridgeHolder::new(bridge);
+        let (cap_fast_tramp, cap_fast_data) = holder.fast_dispatch_pair();
         let mut setjmp_table = KernelSetJmpTable::new();
         let mut results = vec![0i64; usize::from(nresults)];
         let mut vmctx = KernelVmCtx {
@@ -2630,6 +2724,8 @@ impl CompiledKernelModule {
             durable_shadow_base,
             trampolines: tramp_ptr,
             trampolines_len: tramp_len,
+            cap_fast_tramp,
+            cap_fast_data,
         };
         let poll_pending = domain_poll.load(Ordering::Acquire) != 0;
         holder.clamp_fuel(fuel, poll_pending);
@@ -2971,6 +3067,8 @@ impl KernelFiberInner {
                 durable_shadow_base: 0,
                 trampolines: core::ptr::null(),
                 trampolines_len: 0,
+                cap_fast_tramp: krt_cap_call_r_dyn,
+                cap_fast_data: core::ptr::null(),
             },
             bridge_holder: core::mem::MaybeUninit::uninit(),
             bridge_init: false,
@@ -3167,6 +3265,8 @@ impl KernelFiber {
             (*raw).bridge_holder.write(KernelBridgeHolder::new(bridge));
             (*raw).bridge_init = true;
             (*raw).setjmp_table.reset();
+            let (cap_fast_tramp, cap_fast_data) =
+                (*raw).bridge_holder.assume_init_ref().fast_dispatch_pair();
             let bridge_ptr = (*raw).bridge_holder.as_mut_ptr() as *mut c_void;
             let setjmp_ptr = (&raw mut (*raw).setjmp_table) as *mut c_void;
             (*raw).vmctx = KernelVmCtx {
@@ -3188,6 +3288,8 @@ impl KernelFiber {
                 durable_shadow_base,
                 trampolines: tramp_ptr,
                 trampolines_len: tramp_len,
+                cap_fast_tramp,
+                cap_fast_data,
             };
             (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
             (*raw).yield_slot.yielder.set(core::ptr::null());
@@ -3290,6 +3392,8 @@ impl KernelFiber {
             (*raw).setjmp_table.reset();
             (*raw).serve_results.clear();
             (*raw).serve_results.resize(usize::from(nresults), 0i64);
+            let (cap_fast_tramp, cap_fast_data) =
+                (*raw).bridge_holder.assume_init_ref().fast_dispatch_pair();
             let bridge_ptr = (*raw).bridge_holder.as_mut_ptr() as *mut c_void;
             let setjmp_ptr = (&raw mut (*raw).setjmp_table) as *mut c_void;
             (*raw).vmctx = KernelVmCtx {
@@ -3311,6 +3415,8 @@ impl KernelFiber {
                 durable_shadow_base,
                 trampolines: tramp_ptr,
                 trampolines_len: tramp_len,
+                cap_fast_tramp,
+                cap_fast_data,
             };
             (*raw).yield_slot.kind.set(YIELD_KIND_NONE);
             (*raw).yield_slot.yielder.set(core::ptr::null());
@@ -3917,9 +4023,123 @@ unsafe extern "C" fn krt_fiber_suspend(vmctx: *mut KernelVmCtx, val: i64) -> i64
     }
 }
 
+/// Register-only capability call thunk (`nargs <= 3 && nresults <= 1`, `#3286`): tail-jumps
+/// directly to `vmctx.cap_fast_tramp` (`jmpq *OFF(%rdi)` — zero prolog, zero callee-saved spills)
+/// so concrete bridges inline `cap_call_fast` with zero `Arc` alignment math and zero vtable hop.
+unsafe extern "C" fn krt_cap_call_r(
+    vmctx: *mut KernelVmCtx,
+    handle_counts: u64,
+    tid_op: u64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 {
+    ((*vmctx).cap_fast_tramp)(vmctx, handle_counts, tid_op, a0, a1, a2)
+}
+
+/// Monomorphized fast-path trampoline for a concrete `B: KernelBridge` (`#3286`).
+unsafe extern "C" fn cap_fast_tramp_for<B: KernelBridge + 'static>(
+    vmctx: *mut KernelVmCtx,
+    handle_counts: u64,
+    tid_op: u64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 {
+    let ctx = &*vmctx;
+    let bridge = &*(ctx.cap_fast_data as *const B);
+    match bridge.cap_call_fast(handle_counts, tid_op, a0, a1, a2) {
+        FastCapOutcome::Ready(val) => {
+            // #3121 / #3285: deliver any synchronous self-raised signal, kill, freeze, or pause
+            // armed by this host call before executing the next guest op.
+            let flags = (*ctx.domain_poll).load(Ordering::Acquire);
+            if flags == 0 {
+                return val;
+            }
+            krt_cap_call_post_poll(vmctx, flags);
+            val
+        }
+        FastCapOutcome::TrapCode(code) => {
+            ctx.raise_trap_code(code);
+            0
+        }
+        FastCapOutcome::Fallback => krt_cap_call_r_slow(vmctx, handle_counts, tid_op, a0, a1, a2),
+    }
+}
+
+/// Default dynamic trampoline for bridges that do not opt into [`KernelBridge::fast_dispatch`].
+unsafe extern "C" fn krt_cap_call_r_dyn(
+    vmctx: *mut KernelVmCtx,
+    handle_counts: u64,
+    tid_op: u64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 {
+    let ctx = &*vmctx;
+    let holder = holder_of(ctx);
+    match holder
+        .bridge
+        .cap_call_fast(handle_counts, tid_op, a0, a1, a2)
+    {
+        FastCapOutcome::Ready(val) => {
+            let flags = (*ctx.domain_poll).load(Ordering::Acquire);
+            if flags == 0 {
+                return val;
+            }
+            krt_cap_call_post_poll(vmctx, flags);
+            val
+        }
+        FastCapOutcome::TrapCode(code) => {
+            ctx.raise_trap_code(code);
+            0
+        }
+        FastCapOutcome::Fallback => krt_cap_call_r_slow(vmctx, handle_counts, tid_op, a0, a1, a2),
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn krt_cap_call_post_poll(vmctx: *mut KernelVmCtx, flags: u64) {
+    let ctx = &*vmctx;
+    let holder = holder_of(ctx);
+    run_poll_flags(vmctx, flags);
+    if ctx.trap_code.load(Ordering::Relaxed) == 0 {
+        finish_thunk_fuel(ctx, holder, &mut *ctx.fuel);
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn krt_cap_call_r_slow(
+    vmctx: *mut KernelVmCtx,
+    handle_counts: u64,
+    tid_op: u64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 {
+    let (handle, nargs, nresults) = unpack_cap_handle_counts(handle_counts);
+    let (type_id, op) = unpack_cap_tid_op(tid_op);
+    let args_buf = [a0, a1, a2];
+    let args = &args_buf[..nargs.min(MAX_FAST_CAP_ARGS)];
+    let mut out = [0i64; 1];
+    krt_cap_call_inner(
+        vmctx,
+        handle,
+        type_id,
+        op,
+        args,
+        out.as_mut_ptr(),
+        nresults.min(1),
+    );
+    out[0]
+}
+
 /// Capability call thunk: 6 integer register arguments (`rdi..r9` on SysV) with a single combined
 /// `[i64; MAX_CAP_ARGS]` caller frame slot (`buf`) carrying arguments in and results out, so the
-/// validator verifies `buf` via `ArgTag::StackSlot` (#3212 / #2534).
+/// validator verifies `buf` via `ArgTag::StackSlot` (#3212 / #2534). Used when `nargs > 3` or
+/// `nresults > 1`; smaller calls go through [`krt_cap_call_r`].
 unsafe extern "C" fn krt_cap_call(
     vmctx: *mut KernelVmCtx,
     buf: *mut i64,
@@ -3928,7 +4148,6 @@ unsafe extern "C" fn krt_cap_call(
     op: u32,
     counts: u64,
 ) {
-    let ctx = &*vmctx;
     let nargs = ((counts as u32) as usize).min(MAX_CAP_ARGS);
     let nresults = (((counts >> 32) as u32) as usize).min(MAX_CAP_ARGS);
     let mut args_copy = [core::mem::MaybeUninit::<i64>::uninit(); MAX_CAP_ARGS];
@@ -3957,10 +4176,25 @@ unsafe extern "C" fn krt_cap_call(
         }
     }
     let args = core::slice::from_raw_parts(args_copy.as_ptr().cast::<i64>(), nargs);
+    krt_cap_call_inner(vmctx, handle, type_id, op, args, buf, nresults);
+}
+
+/// Shared capability call driver backing both [`krt_cap_call`] and [`krt_cap_call_r_slow`]
+/// (Invariant 15).
+unsafe fn krt_cap_call_inner(
+    vmctx: *mut KernelVmCtx,
+    handle: i32,
+    type_id: u32,
+    op: u32,
+    args: &[i64],
+    res_ptr: *mut i64,
+    nresults: usize,
+) {
+    let ctx = &*vmctx;
     let res = if nresults == 0 {
         &mut []
     } else {
-        core::slice::from_raw_parts_mut(buf, nresults)
+        core::slice::from_raw_parts_mut(res_ptr, nresults)
     };
     let mut fallback_tls = 0i64;
     let holder = holder_of(ctx);
@@ -4044,7 +4278,7 @@ unsafe extern "C" fn krt_cap_call(
                 ) = core::mem::transmute(tramp);
                 f(
                     unit_args.as_ptr(),
-                    buf,
+                    res_ptr,
                     ctx.mem_base,
                     ctx.fn_table as *const c_void,
                     vmctx as *mut i64,
@@ -4452,6 +4686,7 @@ struct HostThunks {
     fiber_resume: FuncId,
     fiber_suspend: FuncId,
     cap_call: FuncId,
+    cap_call_r: FuncId,
     mem_copy: FuncId,
     mem_fill: FuncId,
     page_miss: FuncId,
@@ -4476,6 +4711,7 @@ struct LocalThunks {
     fiber_resume: FuncRef,
     fiber_suspend: FuncRef,
     cap_call: FuncRef,
+    cap_call_r: FuncRef,
     mem_copy: FuncRef,
     mem_fill: FuncRef,
     page_miss: FuncRef,
@@ -4599,6 +4835,7 @@ fn kernel_thunk_sig(name: &str, c_cc: CallConv) -> Option<Signature> {
         "krt_fiber_resume" => (c_cc, &[I64, I64, I64, I32, I64], &[I32]),
         "krt_fiber_suspend" => (c_cc, &[I64, I64], &[I64]),
         "krt_cap_call" => (c_cc, &[I64, I64, I32, I32, I32, I64], &[]),
+        "krt_cap_call_r" => (c_cc, &[I64, I64, I64, I64, I64, I64], &[I64]),
         "krt_mem_copy" => (c_cc, &[I64, I64, I64, I64], &[]),
         "krt_mem_fill" => (c_cc, &[I64, I64, I32, I64], &[]),
         "krt_page_miss" => (c_cc, &[I64, I64, I64, I64], &[]),
@@ -4764,6 +5001,7 @@ fn compile_kernel_unit_inner(
     builder.symbol("krt_fiber_resume", krt_fiber_resume as *const u8);
     builder.symbol("krt_fiber_suspend", krt_fiber_suspend as *const u8);
     builder.symbol("krt_cap_call", krt_cap_call as *const u8);
+    builder.symbol("krt_cap_call_r", krt_cap_call_r as *const u8);
     builder.symbol("krt_mem_copy", krt_mem_copy as *const u8);
     builder.symbol("krt_mem_fill", krt_mem_fill as *const u8);
     builder.symbol("krt_page_miss", krt_page_miss as *const u8);
@@ -4807,6 +5045,7 @@ fn compile_kernel_unit_inner(
         fiber_resume: decl_host(&mut jit, "krt_fiber_resume")?,
         fiber_suspend: decl_host(&mut jit, "krt_fiber_suspend")?,
         cap_call: decl_host(&mut jit, "krt_cap_call")?,
+        cap_call_r: decl_host(&mut jit, "krt_cap_call_r")?,
         mem_copy: decl_host(&mut jit, "krt_mem_copy")?,
         mem_fill: decl_host(&mut jit, "krt_mem_fill")?,
         page_miss: decl_host(&mut jit, "krt_page_miss")?,
@@ -5054,6 +5293,7 @@ fn compile_kernel_unit_inner(
                         &mut ctx.func,
                     ),
                     cap_call: declare_func_in_func_ro(decls, host.cap_call, &mut ctx.func),
+                    cap_call_r: declare_func_in_func_ro(decls, host.cap_call_r, &mut ctx.func),
                     mem_copy: declare_func_in_func_ro(decls, host.mem_copy, &mut ctx.func),
                     mem_fill: declare_func_in_func_ro(decls, host.mem_fill, &mut ctx.func),
                     page_miss: declare_func_in_func_ro(decls, host.page_miss, &mut ctx.func),
@@ -5339,11 +5579,13 @@ fn compile_kernel_unit_inner(
             let mut ctx = jit.make_context();
             ctx.func.signature = kernel_sig(&ft.params, &ft.results)?;
             let cap_call_ref = jit.declare_func_in_func(host.cap_call, &mut ctx.func);
+            let cap_call_r_ref = jit.declare_func_in_func(host.cap_call_r, &mut ctx.func);
             lower_pic_cap_thunk(
                 &ft.params,
                 &ft.results,
                 pi.layout.import_slot_off(imp_idx),
                 cap_call_ref,
+                cap_call_r_ref,
                 &mut ctx.func,
                 &mut fb_ctx,
             )?;
@@ -5565,7 +5807,9 @@ fn kernel_callee_contracts(module: &JITModule) -> Vec<Option<crate::validate::Co
                     n if n.starts_with("kf_") || n.starts_with("kpic_cap_") => &[ArgTag::Vmctx],
                     "krt_fuel_refill" | "krt_futex_wait" | "krt_futex_notify"
                     | "krt_thread_spawn" | "krt_fiber_new" | "krt_fiber_suspend"
-                    | "krt_mem_copy" | "krt_mem_fill" | "krt_page_miss" => &[ArgTag::Vmctx],
+                    | "krt_cap_call_r" | "krt_mem_copy" | "krt_mem_fill" | "krt_page_miss" => {
+                        &[ArgTag::Vmctx]
+                    }
                     "krt_thread_join" => &[ArgTag::Vmctx, ArgTag::Any, STATUS],
                     "krt_fiber_resume" => {
                         &[ArgTag::Vmctx, ArgTag::Any, ArgTag::Any, ArgTag::Any, STATUS]
@@ -8670,6 +8914,36 @@ fn emit_cap_call(
     emit_cap_call_val(b, lctx, handle, type_id, op, args, param_tys, result_tys)
 }
 
+/// Pack `(handle, nargs, nresults)` into a single 64-bit register argument for `krt_cap_call_r`.
+#[inline]
+pub const fn pack_cap_handle_counts(handle: i32, nargs: usize, nresults: usize) -> u64 {
+    ((handle as u32) as u64) | ((nargs as u64) << 32) | ((nresults as u64) << 40)
+}
+
+/// Unpack `(handle, nargs, nresults)` from `krt_cap_call_r`'s `handle_counts` register.
+#[inline]
+pub const fn unpack_cap_handle_counts(handle_counts: u64) -> (i32, usize, usize) {
+    (
+        (handle_counts as u32) as i32,
+        ((handle_counts >> 32) & 0xff) as usize,
+        ((handle_counts >> 40) & 0xff) as usize,
+    )
+}
+
+/// Pack `(type_id, op)` into a single 64-bit register argument for `krt_cap_call_r`.
+#[inline]
+pub const fn pack_cap_tid_op(type_id: u32, op: u32) -> u64 {
+    (type_id as u64) | ((op as u64) << 32)
+}
+
+/// Unpack `(type_id, op)` from `krt_cap_call_r`'s `tid_op` register.
+#[inline]
+pub const fn unpack_cap_tid_op(tid_op: u64) -> (u32, u32) {
+    (tid_op as u32, (tid_op >> 32) as u32)
+}
+
+const MAX_FAST_CAP_ARGS: usize = 3;
+
 #[allow(clippy::too_many_arguments)]
 fn emit_cap_call_val(
     b: &mut FunctionBuilder,
@@ -8683,6 +8957,44 @@ fn emit_cap_call_val(
 ) -> Result<Vec<Value>, KernelCompileError> {
     let nargs = args.len();
     let nresults = result_tys.len();
+    if nargs <= MAX_FAST_CAP_ARGS && nresults <= 1 {
+        let a0 = if nargs > 0 {
+            widen_to_i64(b, param_tys[0], args[0])
+        } else {
+            b.ins().iconst(I64, 0)
+        };
+        let a1 = if nargs > 1 {
+            widen_to_i64(b, param_tys[1], args[1])
+        } else {
+            b.ins().iconst(I64, 0)
+        };
+        let a2 = if nargs > 2 {
+            widen_to_i64(b, param_tys[2], args[2])
+        } else {
+            b.ins().iconst(I64, 0)
+        };
+        let handle_u64 = b.ins().uextend(I64, handle);
+        let counts_hi = ((nargs as u64) << 32) | ((nresults as u64) << 40);
+        let counts_c = b.ins().iconst(I64, counts_hi as i64);
+        let handle_counts = b.ins().bor(handle_u64, counts_c);
+        let op_u64 = b.ins().uextend(I64, op);
+        let op_hi = b.ins().ishl_imm(op_u64, 32);
+        let tid_c = b.ins().iconst(I64, i64::from(type_id));
+        let tid_op = b.ins().bor(op_hi, tid_c);
+        emit_fuel_flush(b, lctx);
+        let vm = b.use_var(lctx.vmctx);
+        let inst = b.ins().call(
+            lctx.thunks.cap_call_r,
+            &[vm, handle_counts, tid_op, a0, a1, a2],
+        );
+        let ret = b.inst_results(inst)[0];
+        emit_check_trap(b, lctx);
+        emit_fuel_reload(b, lctx);
+        if nresults == 1 {
+            return Ok(vec![narrow_from_i64(b, result_tys[0], ret)?]);
+        }
+        return Ok(Vec::new());
+    }
     let slot = match lctx.cap_buf.get() {
         Some(s) => s,
         None => {
@@ -8723,11 +9035,13 @@ fn emit_cap_call_val(
 /// link time to a retained host capability (`CAP_IMPORT_TYPE_ID`). Runs under the caller's own
 /// `LibraryGot` (`vmctx.got`) to read the remapped domain import slot and passes the full
 /// fail-closed `Entry::Guest(&guest)` validator check.
+#[allow(clippy::too_many_arguments)]
 fn lower_pic_cap_thunk(
     param_tys: &[ValType],
     result_tys: &[ValType],
     import_slot_got_off: i32,
     cap_call_ref: FuncRef,
+    cap_call_r_ref: FuncRef,
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), KernelCompileError> {
@@ -8782,8 +9096,50 @@ fn lower_pic_cap_thunk(
         my_got,
         import_slot_got_off,
     );
-    let op = b.ins().ireduce(I32, slot64);
 
+    if param_tys.len() <= MAX_FAST_CAP_ARGS && result_tys.len() <= 1 {
+        let nargs = param_tys.len();
+        let nresults = result_tys.len();
+        let a0 = if nargs > 0 {
+            widen_to_i64(&mut b, param_tys[0], args[0])
+        } else {
+            b.ins().iconst(I64, 0)
+        };
+        let a1 = if nargs > 1 {
+            widen_to_i64(&mut b, param_tys[1], args[1])
+        } else {
+            b.ins().iconst(I64, 0)
+        };
+        let a2 = if nargs > 2 {
+            widen_to_i64(&mut b, param_tys[2], args[2])
+        } else {
+            b.ins().iconst(I64, 0)
+        };
+        let handle_counts = b
+            .ins()
+            .iconst(I64, pack_cap_handle_counts(0, nargs, nresults) as i64);
+        let op_hi = b.ins().ishl_imm(slot64, 32);
+        let tid_c = b.ins().iconst(I64, i64::from(CAP_IMPORT_TYPE_ID));
+        let tid_op = b.ins().bor(op_hi, tid_c);
+        let fp_in = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_FUEL);
+        b.ins().store(MemFlags::trusted(), fuel_in, fp_in, 0);
+        let inst = b
+            .ins()
+            .call(cap_call_r_ref, &[vmctx, handle_counts, tid_op, a0, a1, a2]);
+        let ret = b.inst_results(inst)[0];
+        let fp_out = b.ins().load(I64, MemFlags::trusted(), vmctx, OFF_FUEL);
+        let fuel_out = b.ins().load(I64, MemFlags::trusted(), fp_out, 0);
+        if nresults == 1 {
+            let val = narrow_from_i64(&mut b, result_tys[0], ret)?;
+            b.ins().return_(&[fuel_out, val]);
+        } else {
+            b.ins().return_(&[fuel_out]);
+        }
+        b.finalize();
+        return Ok(());
+    }
+
+    let op = b.ins().ireduce(I32, slot64);
     let slot = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
         (MAX_CAP_ARGS * 8) as u32,
@@ -10272,5 +10628,314 @@ block 0 (vp: i64) {
             ),
             Err(Trap::MemoryFault)
         );
+    }
+
+    #[test]
+    fn cap_call_r_fast_path_trap_fallback_and_poll_delivery() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let src = r#"
+memory 16
+func (i32, i64, i64, i64) -> (i64) {
+block 0 (vh: i32, a0: i64, a1: i64, a2: i64) {
+  call.cap 9 0 () -> () vh ()
+  r = call.cap 9 1 (i64, i64, i64) -> (i64) vh (a0, a1, a2)
+  return r
+}
+}
+func (i32, i64) -> (i64) {
+block 0 (vh: i32, a0: i64) {
+  r = call.cap 9 2 (i64) -> (i64) vh (a0)
+  return r
+}
+}
+func (i32, i64) -> (i64) {
+block 0 (vh: i32, a0: i64) {
+  r = call.cap 9 3 (i64) -> (i64) vh (a0)
+  return r
+}
+}
+func (i32, i64) -> (i64) {
+block 0 (vh: i32, a0: i64) {
+  r = call.cap 9 4 (i64) -> (i64) vh (a0)
+  return r
+}
+}
+func (i32, i64, i64, i64, i64) -> (i64) {
+block 0 (vh: i32, a0: i64, a1: i64, a2: i64, a3: i64) {
+  r0, r1 = call.cap 9 5 (i64, i64, i64, i64) -> (i64, i64) vh (a0, a1, a2, a3)
+  sum = i64.add r0 r1
+  return sum
+}
+}
+"#;
+        let m = temen_text::parse_module(src).expect("parse");
+        temen_verify::verify_module(&m).expect("verify");
+        let compiled = compile_kernel_module(&m, BoundMode::DynamicVmCtx).expect("compile");
+        let mem = KernelMemory::try_new(16, &[]).expect("mem");
+
+        struct FastCapTestBridge {
+            fast_calls: AtomicUsize,
+            slow_calls: AtomicUsize,
+            polls: AtomicUsize,
+            poll_word: Arc<AtomicU64>,
+            kill_on_poll: AtomicBool,
+            use_fast_dispatch: bool,
+        }
+
+        impl KernelBridge for FastCapTestBridge {
+            fn on_poll(
+                &self,
+                _flags: u64,
+                _upcall_depth: u32,
+                _fuel: &mut FuelCell,
+            ) -> Result<Option<(u32, i64, u64)>, Trap> {
+                self.polls.fetch_add(1, Ordering::Relaxed);
+                self.poll_word.store(0, Ordering::Release);
+                if self.kill_on_poll.load(Ordering::Relaxed) {
+                    Err(Trap::Killed)
+                } else {
+                    Ok(None)
+                }
+            }
+            fn on_fuel_refill(&self, _fuel: &mut FuelCell) -> Result<(), Trap> {
+                Ok(())
+            }
+            fn futex_wait(
+                &self,
+                _: u64,
+                _: i64,
+                _: bool,
+                _: i64,
+                _: &mut FuelCell,
+            ) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn thread_spawn(
+                &self,
+                _: u32,
+                _: u32,
+                _: i64,
+                _: i64,
+                _: &mut FuelCell,
+            ) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
+                Err(Trap::FiberFault)
+            }
+            fn fiber_resume(
+                &self,
+                _: i64,
+                _: i64,
+                _: bool,
+                _: &mut FuelCell,
+                _: &mut i64,
+            ) -> Result<(i32, i64), Trap> {
+                Err(Trap::FiberFault)
+            }
+            fn fiber_suspend(&self, _: i64) -> Result<i64, Trap> {
+                Err(Trap::FiberFault)
+            }
+            fn cap_call(
+                &self,
+                handle: i32,
+                type_id: u32,
+                op: u32,
+                args: &[i64],
+                results: &mut [i64],
+                _upcall_depth: u32,
+                _fuel: &mut FuelCell,
+                _carrier_tls: &mut i64,
+            ) -> Result<BridgeCapOutcome, Trap> {
+                self.slow_calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(type_id, 9);
+                match op {
+                    3 => {
+                        results[0] = args[0] + 777 + handle as i64;
+                        Ok(BridgeCapOutcome::Ready)
+                    }
+                    5 => {
+                        assert_eq!(args.len(), 4);
+                        assert_eq!(results.len(), 2);
+                        results[0] = args[0] + args[1];
+                        results[1] = args[2] + args[3] + handle as i64;
+                        Ok(BridgeCapOutcome::Ready)
+                    }
+                    other => panic!("unexpected slow cap_call op={other}"),
+                }
+            }
+            fn cap_call_fast(
+                &self,
+                handle_counts: u64,
+                tid_op: u64,
+                a0: i64,
+                a1: i64,
+                a2: i64,
+            ) -> FastCapOutcome {
+                self.fast_calls.fetch_add(1, Ordering::Relaxed);
+                let (handle, nargs, nresults) = unpack_cap_handle_counts(handle_counts);
+                let (type_id, op) = unpack_cap_tid_op(tid_op);
+                assert_eq!(type_id, 9);
+                match op {
+                    0 => {
+                        assert_eq!((nargs, nresults), (0, 0));
+                        FastCapOutcome::Ready(0)
+                    }
+                    1 => {
+                        assert_eq!((nargs, nresults), (3, 1));
+                        FastCapOutcome::Ready(a0 + a1 * 10 + a2 * 100 + handle as i64 * 1000)
+                    }
+                    2 => {
+                        if a0 == 42 {
+                            FastCapOutcome::trap(Trap::Exit(42))
+                        } else {
+                            FastCapOutcome::trap(Trap::CapFault)
+                        }
+                    }
+                    3 => FastCapOutcome::Fallback,
+                    4 => {
+                        // Signal a synchronous post-call poll flag (#3121).
+                        self.poll_word.store(1, Ordering::Release);
+                        FastCapOutcome::Ready(a0 + 42)
+                    }
+                    other => panic!("unexpected fast cap_call op={other}"),
+                }
+            }
+            fn fast_dispatch(&self) -> Option<FastBridgeDispatch> {
+                self.use_fast_dispatch.then(|| fast_bridge_dispatch(self))
+            }
+        }
+
+        for use_fast_dispatch in [true, false] {
+            let poll = Arc::new(AtomicU64::new(0));
+            let bridge = Arc::new(FastCapTestBridge {
+                fast_calls: AtomicUsize::new(0),
+                slow_calls: AtomicUsize::new(0),
+                polls: AtomicUsize::new(0),
+                poll_word: Arc::clone(&poll),
+                kill_on_poll: AtomicBool::new(false),
+                use_fast_dispatch,
+            });
+            let mut fuel = FuelCell::unlimited();
+            let mut tls = 0i64;
+
+            // 1. Fast path: 0-arg/0-result + 3-arg/1-result -> zero slow calls.
+            assert_eq!(
+                compiled.run_entry(
+                    0,
+                    &[7, 1, 2, 3],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::clone(&bridge) as Arc<dyn KernelBridge>,
+                ),
+                Ok(vec![7321])
+            );
+            assert_eq!(bridge.fast_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(bridge.slow_calls.load(Ordering::Relaxed), 0);
+
+            // 2. FastCapOutcome::TrapCode traps directly without double-invoking `cap_call`
+            // (covering both plain traps and payload-carrying `Trap::Exit(code)`).
+            assert_eq!(
+                compiled.run_entry(
+                    1,
+                    &[7, 99],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::clone(&bridge) as Arc<dyn KernelBridge>,
+                ),
+                Err(Trap::CapFault)
+            );
+            assert_eq!(
+                compiled.run_entry(
+                    1,
+                    &[7, 42],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::clone(&bridge) as Arc<dyn KernelBridge>,
+                ),
+                Err(Trap::Exit(42))
+            );
+            assert_eq!(bridge.fast_calls.load(Ordering::Relaxed), 4);
+            assert_eq!(bridge.slow_calls.load(Ordering::Relaxed), 0);
+
+            // 3. FastCapOutcome::Fallback hands off cleanly to `cap_call`.
+            assert_eq!(
+                compiled.run_entry(
+                    2,
+                    &[7, 100],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::clone(&bridge) as Arc<dyn KernelBridge>,
+                ),
+                Ok(vec![884])
+            );
+            assert_eq!(bridge.fast_calls.load(Ordering::Relaxed), 5);
+            assert_eq!(bridge.slow_calls.load(Ordering::Relaxed), 1);
+
+            // 4. #3121 synchronous `domain_poll` delivery after `FastCapOutcome::Ready` (non-trapping).
+            assert_eq!(
+                compiled.run_entry(
+                    3,
+                    &[7, 5],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::clone(&bridge) as Arc<dyn KernelBridge>,
+                ),
+                Ok(vec![47])
+            );
+            assert_eq!(bridge.polls.load(Ordering::Relaxed), 1);
+            assert_eq!(bridge.slow_calls.load(Ordering::Relaxed), 1);
+
+            // 5. #3121 synchronous `domain_poll` delivery after `FastCapOutcome::Ready` (trapping).
+            bridge.kill_on_poll.store(true, Ordering::Relaxed);
+            assert_eq!(
+                compiled.run_entry(
+                    3,
+                    &[7, 5],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::clone(&bridge) as Arc<dyn KernelBridge>,
+                ),
+                Err(Trap::Killed)
+            );
+            assert_eq!(bridge.polls.load(Ordering::Relaxed), 2);
+            bridge.kill_on_poll.store(false, Ordering::Relaxed);
+
+            // 6. 4-arg / 2-result call routes directly to buffer `krt_cap_call` (skips `cap_call_fast`).
+            let fast_before = bridge.fast_calls.load(Ordering::Relaxed);
+            assert_eq!(
+                compiled.run_entry(
+                    4,
+                    &[7, 10, 20, 30, 40],
+                    &mem,
+                    &poll,
+                    &mut fuel,
+                    &mut tls,
+                    Arc::clone(&bridge) as Arc<dyn KernelBridge>,
+                ),
+                Ok(vec![107])
+            );
+            assert_eq!(bridge.fast_calls.load(Ordering::Relaxed), fast_before);
+            assert_eq!(bridge.slow_calls.load(Ordering::Relaxed), 2);
+        }
     }
 }

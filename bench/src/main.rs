@@ -1496,6 +1496,43 @@ impl temen_jit::kernel_engine::KernelBridge for BenchBridge {
         }
         Ok(temen_jit::kernel_engine::BridgeCapOutcome::Ready)
     }
+
+    #[inline]
+    fn cap_call_fast(
+        &self,
+        handle_counts: u64,
+        tid_op: u64,
+        a0: i64,
+        a1: i64,
+        _a2: i64,
+    ) -> temen_jit::kernel_engine::FastCapOutcome {
+        let (_, nargs, _) = temen_jit::kernel_engine::unpack_cap_handle_counts(handle_counts);
+        let (type_id, op) = temen_jit::kernel_engine::unpack_cap_tid_op(tid_op);
+        let op = if type_id == temen_ir::CAP_IMPORT_TYPE_ID {
+            if nargs == 2 {
+                1
+            } else {
+                0
+            }
+        } else {
+            op
+        };
+        let r: i64 = match op {
+            1 => {
+                let (ptr, len) = (a0 as usize, a1 as usize);
+                // SAFETY: `HostCall` benchmark passes in-window `(ptr, len)` inside `self.mem`.
+                let buf = unsafe { std::slice::from_raw_parts(self.mem.base().add(ptr), len) };
+                buf.iter().map(|&b| b as i64).sum()
+            }
+            _ => a0.wrapping_add(1),
+        };
+        temen_jit::kernel_engine::FastCapOutcome::Ready(r)
+    }
+
+    #[inline]
+    fn fast_dispatch(&self) -> Option<temen_jit::kernel_engine::FastBridgeDispatch> {
+        Some(temen_jit::kernel_engine::fast_bridge_dispatch(self))
+    }
 }
 
 /// Like [`temen_call`] but drives the kernel `call.cap` bridge ([`BenchBridge`]) — for `HostCall`
@@ -1556,6 +1593,23 @@ fn temen_call_dispatch(m: &temen_ir::Module, entry: u32, lead: &[i64], n: i64) -
             _mem: Option<&dyn temen_runtime::GuestMem>,
         ) -> temen_runtime::CapResult {
             temen_runtime::CapResult::ready1(args.first().copied().unwrap_or(0).wrapping_add(1))
+        }
+
+        #[inline]
+        fn supports_call_fast(&self) -> bool {
+            true
+        }
+
+        #[inline]
+        fn call_fast(
+            &self,
+            _handle: i32,
+            _type_id: u32,
+            _op: u32,
+            a0: i64,
+            _a1: i64,
+        ) -> Option<i64> {
+            Some(a0.wrapping_add(1))
         }
     }
     let handle = dispatch_host_handle();

@@ -2806,11 +2806,139 @@ const fn cap_cache_idx(key0: u64) -> usize {
     x & (CAP_CACHE_LEN - 1)
 }
 
+/// Single-slot split-`Cell` MRU in front of `CAP_FAST_CACHE` (`#3286`): one TLS address lookup
+/// (`mov %fs:0x0`), zero hashing, zero 56-byte `CapCacheSlot` copy on repeat calls to the same
+/// `(pb_id, epoch, handle, type_id)`.
+struct HotCapMru {
+    pb: Cell<u64>,
+    epoch: Cell<u64>,
+    key: Cell<u64>,
+    /// Packed `(inner_handle: i32, host_tid: u32)`.
+    val: Cell<u64>,
+    /// Mapped op for `TAG_HOST_IMPORT` (`type_id == CAP_IMPORT_TYPE_ID`); unused otherwise.
+    op: Cell<u32>,
+}
+
+impl HotCapMru {
+    const fn new() -> Self {
+        Self {
+            pb: Cell::new(0),
+            epoch: Cell::new(0),
+            key: Cell::new(0),
+            val: Cell::new(0),
+            op: Cell::new(0),
+        }
+    }
+}
+
 thread_local! {
     /// Per-carrier `Cell`-based fast cache (zero `RefCell` borrow checks, re-entrant across
     /// nested host/domain invocations, `#![forbid(unsafe_code)]`, wasm32-clean).
     static CAP_FAST_CACHE: [Cell<CapCacheSlot>; CAP_CACHE_LEN] =
         const { [const { Cell::new(CapCacheSlot::EMPTY) }; CAP_CACHE_LEN] };
+    static HOT_CAP_MRU: HotCapMru = const { HotCapMru::new() };
+}
+
+#[inline(always)]
+fn hot_cap_mru_put(pb_id: u64, epoch: u64, mru_key: u64, val0: u64, mapped_op: u32) {
+    HOT_CAP_MRU.with(|m| {
+        m.pb.set(pb_id);
+        m.epoch.set(epoch);
+        m.key.set(mru_key);
+        m.val.set(val0);
+        m.op.set(mapped_op);
+    });
+}
+
+/// Lock-free L1 MRU + L2 64-slot host capability resolution shared by Cranelift's register-ABI
+/// fast path (`CraneliftBridge::cap_call_fast`) and [`dispatch_cap_call`] (`#3286`).
+///
+/// Returns `Some((inner_handle, host_tid, eff_op))` for ready host-handled calls
+/// (`TAG_HOST_HANDLE`, `TAG_FALLTHROUGH`, `TAG_HOST_IMPORT`), excluding `Stream.close` (`op == 2`).
+#[inline(always)]
+pub(crate) fn resolve_host_cap_fast(
+    pb_id: u64,
+    cur_epoch: u64,
+    handle: i32,
+    type_id: u32,
+    op: u32,
+) -> Option<(i32, u32, u32)> {
+    let is_import = type_id == CAP_IMPORT_TYPE_ID;
+    let mru_key = if is_import {
+        pack_i32_u32(op as i32, CAP_IMPORT_TYPE_ID)
+    } else {
+        pack_i32_u32(handle, type_id)
+    };
+    let (val, hit_op) = HOT_CAP_MRU.with(|m| {
+        if m.key.get() == mru_key && m.epoch.get() == cur_epoch && m.pb.get() == pb_id {
+            let val = m.val.get();
+            if is_import {
+                (val, u64::from(m.op.get()) | (1u64 << 32))
+            } else {
+                let host_tid = unpack_u32(val);
+                if !(host_tid == cap_id::STREAM && op == 2) {
+                    (val, u64::from(op) | (1u64 << 32))
+                } else {
+                    (0, 0)
+                }
+            }
+        } else {
+            resolve_host_cap_fast_l2(pb_id, cur_epoch, handle, type_id, op, mru_key)
+        }
+    });
+    if hit_op != 0 {
+        Some((unpack_i32(val), unpack_u32(val), hit_op as u32))
+    } else {
+        None
+    }
+}
+
+/// Cold L2 lookup in the 64-slot `CAP_FAST_CACHE`, returning `(packed_val, eff_op | (1 << 32))`
+/// in `(rax, rdx)` (16 bytes, zero `sret` stack spill) or `(0, 0)` on miss.
+#[cold]
+#[inline(never)]
+fn resolve_host_cap_fast_l2(
+    pb_id: u64,
+    cur_epoch: u64,
+    handle: i32,
+    type_id: u32,
+    op: u32,
+    mru_key: u64,
+) -> (u64, u64) {
+    if type_id == CAP_IMPORT_TYPE_ID {
+        if let Some(hit) = cap_cache_get(pb_id, cur_epoch, u64::from(op)) {
+            if hit.tag == TAG_HOST_IMPORT {
+                hot_cap_mru_put(pb_id, cur_epoch, mru_key, hit.val0, hit.aux_u32);
+                return (hit.val0, u64::from(hit.aux_u32) | (1u64 << 32));
+            }
+        }
+        return (0, 0);
+    }
+    if type_id == CAP_SELF_TYPE_ID
+        || type_id == CAP_ATTEST_TYPE_ID
+        || type_id == CAP_IMPORT_ATTACH_TYPE_ID
+        || type_id == CAP_DYN_TYPE_ID
+    {
+        return (0, 0);
+    }
+    if let Some(hit) = cap_cache_get(pb_id, cur_epoch, mru_key) {
+        match hit.tag {
+            TAG_HOST_HANDLE => {
+                let host_tid = unpack_u32(hit.val0);
+                if !(host_tid == cap_id::STREAM && op == 2) {
+                    hot_cap_mru_put(pb_id, cur_epoch, mru_key, hit.val0, 0);
+                    return (hit.val0, u64::from(op) | (1u64 << 32));
+                }
+            }
+            TAG_FALLTHROUGH => {
+                let val = pack_i32_u32(handle, type_id);
+                hot_cap_mru_put(pb_id, cur_epoch, mru_key, val, 0);
+                return (val, u64::from(op) | (1u64 << 32));
+            }
+            _ => {}
+        }
+    }
+    (0, 0)
 }
 
 #[inline(always)]
@@ -2830,6 +2958,18 @@ fn cap_cache_put(slot: CapCacheSlot) {
     CAP_FAST_CACHE.with(|table| {
         table[cap_cache_idx(slot.key0)].set(slot);
     });
+    match slot.tag {
+        TAG_HOST_HANDLE => hot_cap_mru_put(slot.pb_id, slot.epoch, slot.key0, slot.val0, 0),
+        TAG_FALLTHROUGH => hot_cap_mru_put(slot.pb_id, slot.epoch, slot.key0, slot.key0, 0),
+        TAG_HOST_IMPORT => hot_cap_mru_put(
+            slot.pb_id,
+            slot.epoch,
+            pack_i32_u32(slot.key0 as i32, CAP_IMPORT_TYPE_ID),
+            slot.val0,
+            slot.aux_u32,
+        ),
+        _ => {}
+    }
 }
 
 #[inline(always)]
@@ -2857,8 +2997,23 @@ fn deliver_cap_result(
     let nres = usize::from(nresults);
     if nres <= out.len() {
         match res {
-            CapResult::ReadyInline(vals, len) => {
-                write_ready_out(&vals[..usize::from(len).min(vals.len())], nres, out);
+            CapResult::Ready0 => {
+                if nres > 0 {
+                    out[..nres].fill(0);
+                }
+                return DispatchOutcome::Ready;
+            }
+            CapResult::Ready1(v) => {
+                if nres == 1 {
+                    out[0] = v;
+                } else if nres > 0 {
+                    out[0] = v;
+                    out[1..nres].fill(0);
+                }
+                return DispatchOutcome::Ready;
+            }
+            CapResult::Ready2(a, b) => {
+                write_ready_out(&[a, b], nres, out);
                 return DispatchOutcome::Ready;
             }
             CapResult::Kernel(CapOutcome::Ready(vals)) => {
@@ -2881,8 +3036,18 @@ fn deliver_cap_result_cold(
     out: &mut [i64],
 ) -> DispatchOutcome {
     match finish_host_cap_result(world, res) {
-        CapResult::ReadyInline(vals, len) if nres <= out.len() => {
-            write_ready_out(&vals[..usize::from(len).min(vals.len())], nres, out);
+        CapResult::Ready0 if nres <= out.len() => {
+            if nres > 0 {
+                out[..nres].fill(0);
+            }
+            DispatchOutcome::Ready
+        }
+        CapResult::Ready1(v) if nres <= out.len() => {
+            write_ready_out(&[v], nres, out);
+            DispatchOutcome::Ready
+        }
+        CapResult::Ready2(a, b) if nres <= out.len() => {
+            write_ready_out(&[a, b], nres, out);
             DispatchOutcome::Ready
         }
         CapResult::Kernel(CapOutcome::Ready(vals)) if nres <= out.len() => {
@@ -2925,77 +3090,35 @@ pub(crate) fn dispatch_cap_call(
     {
         let pb_id = world.powerbox.id();
         let cur_epoch = world.powerbox.epoch();
-        if type_id == CAP_IMPORT_TYPE_ID {
-            if let Some(hit) = cap_cache_get(pb_id, cur_epoch, u64::from(op)) {
-                if hit.tag == TAG_HOST_IMPORT {
-                    let res = world.caps.call_ex(
-                        world.domain.id,
-                        ctx,
-                        unpack_i32(hit.val0),
-                        unpack_u32(hit.val0),
-                        hit.aux_u32,
-                        args,
-                        mem,
-                    );
-                    return deliver_cap_result(world, res, nresults, out);
-                }
-            }
-        } else {
-            #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
-            if type_id == cap_id::JIT && op == 1 {
-                if let Some(&raw_code_h) = args.first() {
-                    if args.len() <= usize::from(u16::MAX) {
-                        let key0 = pack_i32_u32(handle, (raw_code_h as i32) as u32);
-                        if let Some(hit) = cap_cache_get(pb_id, cur_epoch, key0) {
-                            if hit.tag == jit_invoke_tag(args.len(), nresults) && hit.val0 != 0 {
-                                return DispatchOutcome::InvokeJitFast {
-                                    tramp: hit.val0 as usize,
-                                    got: hit.got,
-                                };
-                            }
+        #[cfg(all(feature = "cranelift", not(target_family = "wasm")))]
+        if type_id == cap_id::JIT && op == 1 {
+            if let Some(&raw_code_h) = args.first() {
+                if args.len() <= usize::from(u16::MAX) {
+                    let key0 = pack_i32_u32(handle, (raw_code_h as i32) as u32);
+                    if let Some(hit) = cap_cache_get(pb_id, cur_epoch, key0) {
+                        if hit.tag == jit_invoke_tag(args.len(), nresults) && hit.val0 != 0 {
+                            return DispatchOutcome::InvokeJitFast {
+                                tramp: hit.val0 as usize,
+                                got: hit.got,
+                            };
                         }
                     }
                 }
             }
-            if type_id != CAP_SELF_TYPE_ID
-                && type_id != CAP_ATTEST_TYPE_ID
-                && type_id != CAP_IMPORT_ATTACH_TYPE_ID
-                && type_id != CAP_DYN_TYPE_ID
-            {
-                let key0 = pack_i32_u32(handle, type_id);
-                if let Some(hit) = cap_cache_get(pb_id, cur_epoch, key0) {
-                    match hit.tag {
-                        TAG_HOST_HANDLE => {
-                            let host_tid = unpack_u32(hit.val0);
-                            if !(host_tid == cap_id::STREAM && op == 2) {
-                                let res = world.caps.call_ex(
-                                    world.domain.id,
-                                    ctx,
-                                    unpack_i32(hit.val0),
-                                    host_tid,
-                                    op,
-                                    args,
-                                    mem,
-                                );
-                                return deliver_cap_result(world, res, nresults, out);
-                            }
-                        }
-                        TAG_FALLTHROUGH => {
-                            let res = world.caps.call_ex(
-                                world.domain.id,
-                                ctx,
-                                handle,
-                                type_id,
-                                op,
-                                args,
-                                mem,
-                            );
-                            return deliver_cap_result(world, res, nresults, out);
-                        }
-                        _ => {}
-                    }
-                }
-            }
+        }
+        if let Some((inner_handle, host_tid, eff_op)) =
+            resolve_host_cap_fast(pb_id, cur_epoch, handle, type_id, op)
+        {
+            let res = world.caps.call_ex(
+                world.domain.id,
+                ctx,
+                inner_handle,
+                host_tid,
+                eff_op,
+                args,
+                mem,
+            );
+            return deliver_cap_result(world, res, nresults, out);
         }
     }
     dispatch_cap_call_slow(
@@ -3395,8 +3518,9 @@ fn dispatch_host_cap(
     let res = call_host_cap(world, ctx, inner_handle, type_id, op, args, mem);
     if type_id == cap_id::STREAM && op == 2 {
         let closed_ok = match &res {
+            CapResult::Ready0 => true,
+            CapResult::Ready1(v) | CapResult::Ready2(v, _) => *v == 0,
             CapResult::Kernel(CapOutcome::Ready(v)) => v.first().copied().unwrap_or(0) == 0,
-            CapResult::ReadyInline(vals, len) => *len == 0 || vals[0] == 0,
             _ => false,
         };
         if closed_ok {
@@ -3485,7 +3609,7 @@ fn call_host_cap_durable(
 /// Convert host-side capability results that mint or retire a powerbox entry
 /// (`MintSharedRegion`, `CloseHandleAndReturn`) into the return value before reaching the driver.
 #[inline]
-fn finish_host_cap_result(world: &Arc<DomainWorld>, res: CapResult) -> CapResult {
+pub(crate) fn finish_host_cap_result(world: &Arc<DomainWorld>, res: CapResult) -> CapResult {
     match res {
         CapResult::MintSharedRegion {
             mem,

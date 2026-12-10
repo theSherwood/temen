@@ -422,10 +422,10 @@ impl CapHandler for PosixCapHandler {
         mem: Option<&dyn KernelGuestMem>,
     ) -> CapOutcome {
         match self.call_ex(domain, ctx, handle, type_id, op, args, mem) {
+            CapResult::Ready0 => CapOutcome::Ready(Vec::new()),
+            CapResult::Ready1(v) => CapOutcome::Ready(vec![v]),
+            CapResult::Ready2(a, b) => CapOutcome::Ready(vec![a, b]),
             CapResult::Kernel(o) => o,
-            CapResult::ReadyInline(vals, len) => {
-                CapOutcome::Ready(vals[..usize::from(len).min(vals.len())].to_vec())
-            }
             CapResult::CloseHandleAndReturn { result, .. } => CapOutcome::Ready(vec![result]),
             CapResult::ReplaceImage(_)
             | CapResult::CloneDomain(_)
