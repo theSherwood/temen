@@ -7609,7 +7609,7 @@ block 0 () {
   vwp = i64.const 40984
   vwl = i64.const 6
   vw = self.resolve vwp vwl
-  vrec = i64.const 34816
+  vrec = i64.const 49152
   vw0 = i64.const -4294967296
   i64.store vrec vw0
   i32.store vrec vw offset=8
@@ -7718,7 +7718,7 @@ block 0 (vsp: i64) {
   vwp = i64.const 40984
   vwl = i64.const 6
   vw = self.resolve vwp vwl
-  vrec = i64.const 34816
+  vrec = i64.const 49152
   vw0 = i64.const -4294967296
   i64.store vrec vw0
   i32.store vrec vw offset=8

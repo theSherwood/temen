@@ -748,7 +748,7 @@ block 0 () {
   vcp = i64.const 40984
   vcl = i64.const 13
   vc = self.resolve vcp vcl
-  vrec = i64.const 34816
+  vrec = i64.const 49152
   vw0 = i64.const -4294967296
   i64.store vrec vw0
   i32.store vrec vc offset=8
