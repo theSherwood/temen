@@ -2806,6 +2806,10 @@ const fn cap_cache_idx(key0: u64) -> usize {
     x & (CAP_CACHE_LEN - 1)
 }
 
+/// Sentinel stored in [`HotCapMru::op`] for explicit `call.cap` handles (`TAG_HOST_HANDLE` /
+/// `TAG_FALLTHROUGH`), distinguishing them from `TAG_HOST_IMPORT` mapped ops (`< 0x10000`).
+const HOT_CAP_MRU_EXPLICIT_OP: u32 = u32::MAX;
+
 /// Single-slot split-`Cell` MRU in front of `CAP_FAST_CACHE` (`#3286`): one TLS address lookup
 /// (`mov %fs:0x0`), zero hashing, zero 56-byte `CapCacheSlot` copy on repeat calls to the same
 /// `(pb_id, epoch, handle, type_id)`.
@@ -2815,7 +2819,7 @@ struct HotCapMru {
     key: Cell<u64>,
     /// Packed `(inner_handle: i32, host_tid: u32)`.
     val: Cell<u64>,
-    /// Mapped op for `TAG_HOST_IMPORT` (`type_id == CAP_IMPORT_TYPE_ID`); unused otherwise.
+    /// Mapped op for `TAG_HOST_IMPORT` (`< u32::MAX`), or [`HOT_CAP_MRU_EXPLICIT_OP`] otherwise.
     op: Cell<u32>,
 }
 
@@ -2826,7 +2830,7 @@ impl HotCapMru {
             epoch: Cell::new(0),
             key: Cell::new(0),
             val: Cell::new(0),
-            op: Cell::new(0),
+            op: Cell::new(HOT_CAP_MRU_EXPLICIT_OP),
         }
     }
 }
@@ -2850,8 +2854,49 @@ fn hot_cap_mru_put(pb_id: u64, epoch: u64, mru_key: u64, val0: u64, mapped_op: u
     });
 }
 
+#[inline(always)]
+const fn hot_cap_mru_key(handle: i32, type_id: u32, op: u32) -> u64 {
+    let lo = if type_id == CAP_IMPORT_TYPE_ID {
+        op
+    } else {
+        handle as u32
+    };
+    (lo as u64) | ((type_id as u64) << 32)
+}
+
+/// L1-only MRU lookup with zero cold calls inside the inline path (`#3297`).
+///
+/// Using a single bitwise XOR/OR check collapses 3 separate branches and avoids spilling
+/// caller-saved registers across an L2 fallback in `cap_fast_tramp_for::<CraneliftBridge>`.
+#[inline(always)]
+pub(crate) fn resolve_host_cap_mru_only(
+    pb_id: u64,
+    cur_epoch: u64,
+    handle: i32,
+    type_id: u32,
+    op: u32,
+) -> Option<(i32, u32, u32)> {
+    let mru_key = hot_cap_mru_key(handle, type_id, op);
+    HOT_CAP_MRU.with(|m| {
+        if ((m.key.get() ^ mru_key) | (m.epoch.get() ^ cur_epoch) | (m.pb.get() ^ pb_id)) == 0 {
+            let val = m.val.get();
+            let host_tid = unpack_u32(val);
+            let mapped = m.op.get();
+            let eff_op = if mapped == HOT_CAP_MRU_EXPLICIT_OP {
+                op
+            } else {
+                mapped
+            };
+            if host_tid != cap_id::STREAM || eff_op != 2 {
+                return Some((unpack_i32(val), host_tid, eff_op));
+            }
+        }
+        None
+    })
+}
+
 /// Lock-free L1 MRU + L2 64-slot host capability resolution shared by Cranelift's register-ABI
-/// fast path (`CraneliftBridge::cap_call_fast`) and [`dispatch_cap_call`] (`#3286`).
+/// fast path (`CraneliftBridge::cap_call_fast_miss`) and [`dispatch_cap_call`] (`#3286`).
 ///
 /// Returns `Some((inner_handle, host_tid, eff_op))` for ready host-handled calls
 /// (`TAG_HOST_HANDLE`, `TAG_FALLTHROUGH`, `TAG_HOST_IMPORT`), excluding `Stream.close` (`op == 2`).
@@ -2863,29 +2908,11 @@ pub(crate) fn resolve_host_cap_fast(
     type_id: u32,
     op: u32,
 ) -> Option<(i32, u32, u32)> {
-    let is_import = type_id == CAP_IMPORT_TYPE_ID;
-    let mru_key = if is_import {
-        pack_i32_u32(op as i32, CAP_IMPORT_TYPE_ID)
-    } else {
-        pack_i32_u32(handle, type_id)
-    };
-    let (val, hit_op) = HOT_CAP_MRU.with(|m| {
-        if m.key.get() == mru_key && m.epoch.get() == cur_epoch && m.pb.get() == pb_id {
-            let val = m.val.get();
-            if is_import {
-                (val, u64::from(m.op.get()) | (1u64 << 32))
-            } else {
-                let host_tid = unpack_u32(val);
-                if !(host_tid == cap_id::STREAM && op == 2) {
-                    (val, u64::from(op) | (1u64 << 32))
-                } else {
-                    (0, 0)
-                }
-            }
-        } else {
-            resolve_host_cap_fast_l2(pb_id, cur_epoch, handle, type_id, op, mru_key)
-        }
-    });
+    if let Some(hit) = resolve_host_cap_mru_only(pb_id, cur_epoch, handle, type_id, op) {
+        return Some(hit);
+    }
+    let mru_key = hot_cap_mru_key(handle, type_id, op);
+    let (val, hit_op) = resolve_host_cap_fast_l2(pb_id, cur_epoch, handle, type_id, op, mru_key);
     if hit_op != 0 {
         Some((unpack_i32(val), unpack_u32(val), hit_op as u32))
     } else {
@@ -2908,8 +2935,11 @@ fn resolve_host_cap_fast_l2(
     if type_id == CAP_IMPORT_TYPE_ID {
         if let Some(hit) = cap_cache_get(pb_id, cur_epoch, u64::from(op)) {
             if hit.tag == TAG_HOST_IMPORT {
-                hot_cap_mru_put(pb_id, cur_epoch, mru_key, hit.val0, hit.aux_u32);
-                return (hit.val0, u64::from(hit.aux_u32) | (1u64 << 32));
+                let host_tid = unpack_u32(hit.val0);
+                if host_tid != cap_id::STREAM || hit.aux_u32 != 2 {
+                    hot_cap_mru_put(pb_id, cur_epoch, mru_key, hit.val0, hit.aux_u32);
+                    return (hit.val0, u64::from(hit.aux_u32) | (1u64 << 32));
+                }
             }
         }
         return (0, 0);
@@ -2926,13 +2956,13 @@ fn resolve_host_cap_fast_l2(
             TAG_HOST_HANDLE => {
                 let host_tid = unpack_u32(hit.val0);
                 if !(host_tid == cap_id::STREAM && op == 2) {
-                    hot_cap_mru_put(pb_id, cur_epoch, mru_key, hit.val0, 0);
+                    hot_cap_mru_put(pb_id, cur_epoch, mru_key, hit.val0, HOT_CAP_MRU_EXPLICIT_OP);
                     return (hit.val0, u64::from(op) | (1u64 << 32));
                 }
             }
             TAG_FALLTHROUGH => {
                 let val = pack_i32_u32(handle, type_id);
-                hot_cap_mru_put(pb_id, cur_epoch, mru_key, val, 0);
+                hot_cap_mru_put(pb_id, cur_epoch, mru_key, val, HOT_CAP_MRU_EXPLICIT_OP);
                 return (val, u64::from(op) | (1u64 << 32));
             }
             _ => {}
@@ -2959,8 +2989,20 @@ fn cap_cache_put(slot: CapCacheSlot) {
         table[cap_cache_idx(slot.key0)].set(slot);
     });
     match slot.tag {
-        TAG_HOST_HANDLE => hot_cap_mru_put(slot.pb_id, slot.epoch, slot.key0, slot.val0, 0),
-        TAG_FALLTHROUGH => hot_cap_mru_put(slot.pb_id, slot.epoch, slot.key0, slot.key0, 0),
+        TAG_HOST_HANDLE => hot_cap_mru_put(
+            slot.pb_id,
+            slot.epoch,
+            slot.key0,
+            slot.val0,
+            HOT_CAP_MRU_EXPLICIT_OP,
+        ),
+        TAG_FALLTHROUGH => hot_cap_mru_put(
+            slot.pb_id,
+            slot.epoch,
+            slot.key0,
+            slot.key0,
+            HOT_CAP_MRU_EXPLICIT_OP,
+        ),
         TAG_HOST_IMPORT => hot_cap_mru_put(
             slot.pb_id,
             slot.epoch,

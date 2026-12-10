@@ -750,6 +750,19 @@ pub struct FastBridgeDispatch {
     data: *const c_void,
 }
 
+impl FastBridgeDispatch {
+    /// Direct slow-path dispatch (`krt_cap_call_r_slow`): lets a bridge opt out of
+    /// `cap_call_fast` once at activation setup (e.g. durable domains with a shadow arena or
+    /// external powerboxes) with zero per-call branch overhead (`#3297`).
+    #[inline]
+    pub fn slow() -> Self {
+        Self {
+            tramp: krt_cap_call_r_slow,
+            data: core::ptr::null(),
+        }
+    }
+}
+
 /// Bind a concrete `B: KernelBridge` to its monomorphized `krt_cap_call_r` trampoline.
 ///
 /// The caller must return this only from `B::fast_dispatch(&self)` so the pointer remains pinned
@@ -1244,6 +1257,9 @@ impl KernelMemory {
         } else {
             0
         };
+        // Install the process-wide signal/VEH guard once at window creation so `read_bytes` and
+        // `write_bytes` don't repeat `Once::call_once` on every host buffer access (`#3297`).
+        mem::install_guard();
         Some(Arc::new(KernelMemory {
             window,
             reserved: reserved_bytes as u64,
@@ -1603,12 +1619,11 @@ impl GuestMem for KernelMemory {
         let end = offset
             .checked_add(out.len() as u64)
             .ok_or(Trap::MemoryFault)?;
-        if end > mapped || self.window.base().is_null() {
+        if offset < self.null_guard || end > mapped || self.window.base().is_null() {
             return Err(Trap::MemoryFault);
         }
-        mem::install_guard();
         let w = self.access_window();
-        // SAFETY: `offset + out.len() <= mapped <= reserved`; `try_access` catches unmapped/NULL
+        // SAFETY: `offset + out.len() <= mapped <= reserved`; `try_access` catches unmapped
         // page faults cleanly as `false`.
         let ok = unsafe {
             let mut acc = mem::Access::Copy {
@@ -1633,12 +1648,11 @@ impl GuestMem for KernelMemory {
         let end = offset
             .checked_add(src.len() as u64)
             .ok_or(Trap::MemoryFault)?;
-        if end > mapped || self.window.base().is_null() {
+        if offset < self.null_guard || end > mapped || self.window.base().is_null() {
             return Err(Trap::MemoryFault);
         }
-        mem::install_guard();
         let w = self.access_window();
-        // SAFETY: `offset + src.len() <= mapped <= reserved`; `try_access` catches RO/unmapped/NULL
+        // SAFETY: `offset + src.len() <= mapped <= reserved`; `try_access` catches RO/unmapped
         // page faults cleanly as `false`.
         let ok = unsafe {
             let mut acc = mem::Access::Copy {
@@ -4111,7 +4125,7 @@ unsafe fn krt_cap_call_post_poll(vmctx: *mut KernelVmCtx, flags: u64) {
 
 #[cold]
 #[inline(never)]
-unsafe fn krt_cap_call_r_slow(
+unsafe extern "C" fn krt_cap_call_r_slow(
     vmctx: *mut KernelVmCtx,
     handle_counts: u64,
     tid_op: u64,
@@ -10937,5 +10951,112 @@ block 0 (vh: i32, a0: i64, a1: i64, a2: i64, a3: i64) {
             assert_eq!(bridge.fast_calls.load(Ordering::Relaxed), fast_before);
             assert_eq!(bridge.slow_calls.load(Ordering::Relaxed), 2);
         }
+
+        // 7. `FastBridgeDispatch::slow()` bypasses `cap_call_fast` completely and routes directly
+        // to `cap_call` (#3297).
+        struct SlowOnlyBridge {
+            fast_calls: AtomicUsize,
+            slow_calls: AtomicUsize,
+        }
+        impl KernelBridge for SlowOnlyBridge {
+            fn on_poll(
+                &self,
+                _: u64,
+                _: u32,
+                _: &mut FuelCell,
+            ) -> Result<Option<(u32, i64, u64)>, Trap> {
+                Ok(None)
+            }
+            fn on_fuel_refill(&self, _: &mut FuelCell) -> Result<(), Trap> {
+                Ok(())
+            }
+            fn futex_wait(
+                &self,
+                _: u64,
+                _: i64,
+                _: bool,
+                _: i64,
+                _: &mut FuelCell,
+            ) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn futex_notify(&self, _: u64, _: u32) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn thread_spawn(
+                &self,
+                _: u32,
+                _: u32,
+                _: i64,
+                _: i64,
+                _: &mut FuelCell,
+            ) -> Result<i32, Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn thread_join(&self, _: i32, _: &mut FuelCell) -> Result<(i64, i64), Trap> {
+                Err(Trap::ThreadFault)
+            }
+            fn fiber_new(&self, _: u32, _: i64) -> Result<i64, Trap> {
+                Err(Trap::FiberFault)
+            }
+            fn fiber_resume(
+                &self,
+                _: i64,
+                _: i64,
+                _: bool,
+                _: &mut FuelCell,
+                _: &mut i64,
+            ) -> Result<(i32, i64), Trap> {
+                Err(Trap::FiberFault)
+            }
+            fn fiber_suspend(&self, _: i64) -> Result<i64, Trap> {
+                Err(Trap::FiberFault)
+            }
+            fn cap_call(
+                &self,
+                handle: i32,
+                _type_id: u32,
+                op: u32,
+                args: &[i64],
+                results: &mut [i64],
+                _upcall_depth: u32,
+                _fuel: &mut FuelCell,
+                _carrier_tls: &mut i64,
+            ) -> Result<BridgeCapOutcome, Trap> {
+                self.slow_calls.fetch_add(1, Ordering::Relaxed);
+                if op == 1 {
+                    results[0] = args[0] + args[1] * 10 + args[2] * 100 + handle as i64 * 1000;
+                }
+                Ok(BridgeCapOutcome::Ready)
+            }
+            fn cap_call_fast(&self, _: u64, _: u64, _: i64, _: i64, _: i64) -> FastCapOutcome {
+                self.fast_calls.fetch_add(1, Ordering::Relaxed);
+                panic!("FastBridgeDispatch::slow() must never invoke cap_call_fast");
+            }
+            fn fast_dispatch(&self) -> Option<FastBridgeDispatch> {
+                Some(FastBridgeDispatch::slow())
+            }
+        }
+        let poll = AtomicU64::new(0);
+        let slow_bridge = Arc::new(SlowOnlyBridge {
+            fast_calls: AtomicUsize::new(0),
+            slow_calls: AtomicUsize::new(0),
+        });
+        let mut fuel = FuelCell::unlimited();
+        let mut tls = 0i64;
+        assert_eq!(
+            compiled.run_entry(
+                0,
+                &[7, 1, 2, 3],
+                &mem,
+                &poll,
+                &mut fuel,
+                &mut tls,
+                Arc::clone(&slow_bridge) as Arc<dyn KernelBridge>,
+            ),
+            Ok(vec![7321])
+        );
+        assert_eq!(slow_bridge.fast_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(slow_bridge.slow_calls.load(Ordering::Relaxed), 2);
     }
 }
