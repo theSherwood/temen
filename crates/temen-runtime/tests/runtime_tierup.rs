@@ -1514,3 +1514,482 @@ block 0 () {
     assert_eq!(fallback_calls2.load(Ordering::Relaxed), 1);
     assert_eq!(region_hits.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn bounce_slots_reports_exact_param_and_result_counts() {
+    // f0 calls f1 (eligible, 1->1), f2 (0->0), f3 (3->2), verifying both CoopPump::bounce_slots
+    // and EmittedCall::bounce_slots report exact (in_slots, out_slots) (#2688).
+    let m = parse(
+        r#"
+memory 16
+func () -> (i64) {
+block 0 () {
+  v0 = i64.const 7
+  v1 = call 1 (v0)
+  return v1
+}
+}
+func (i64) -> (i64) {
+block 0 (vx: i64) {
+  call 2 ()
+  va, vb = call 3 (vx, vx, vx)
+  vr = i64.add va vb
+  return vr
+}
+}
+func () -> () {
+block 0 () {
+  return
+}
+}
+func (i64, i64, i64) -> (i64, i64) {
+block 0 (a: i64, b: i64, c: i64) {
+  s = i64.add a b
+  return s, c
+}
+}
+"#,
+    );
+
+    // 1. CoopPump::bounce_slots
+    let eng = compile_bytecode(&m).expect("compile");
+    let tierup = TierUpConfig {
+        root_fallback: None,
+        root: ProgramEmit {
+            eligible: Arc::from([false, true, false, false]),
+            page_checked: false,
+            hot: Hotness::default(),
+        },
+        leaf: None,
+        modules: None,
+    };
+    let mut pump = CoopPump::new_with_tierup(
+        eng,
+        0,
+        &[],
+        RunConfig {
+            external_region: Some(flat_region(1 << 16)),
+            ..RunConfig::default()
+        },
+        tierup,
+    )
+    .expect("pump");
+    assert_eq!(pump.bounce_slots(1), None, "no pending tier-up yet");
+    let mut checked_coop = false;
+    loop {
+        match pump.pump() {
+            PumpStep::TierUp { func, argv, .. } => {
+                assert_eq!(func, 1);
+                assert_eq!(pump.bounce_slots(0), Some((0, 1)));
+                assert_eq!(pump.bounce_slots(1), Some((1, 1)));
+                assert_eq!(pump.bounce_slots(2), Some((0, 0)));
+                assert_eq!(pump.bounce_slots(3), Some((3, 2)));
+                let mut io = [argv[0], argv[0], argv[0], 0];
+                let n = pump.bounce(3, &mut io, None).expect("bounce f3");
+                assert_eq!(n, Some(2));
+                pump.deliver_tierup(&[io[0] + io[1]]);
+                checked_coop = true;
+            }
+            PumpStep::Done(out) => {
+                assert_eq!(out.exit, ContextExit::Returned(vec![21]));
+                break;
+            }
+            other => panic!("unexpected step: {:?}", std::mem::discriminant(&other)),
+        }
+    }
+    assert!(checked_coop);
+
+    // 2. EmittedCall::bounce_slots on ParallelRun
+    let checked_par = Arc::new(AtomicBool::new(false));
+    let cp = Arc::clone(&checked_par);
+    let tier = temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root: ProgramEmit {
+                eligible: Arc::from([false, true, false, false]),
+                page_checked: false,
+                hot: Hotness::default(),
+            },
+            root_fallback: None,
+            leaf: None,
+            modules: None,
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            assert_eq!(call.bounce_slots(2), Some((0, 0)));
+            assert_eq!(call.bounce_slots(3), Some((3, 2)));
+            let mut io = [call.argv[0], call.argv[0], call.argv[0]];
+            let n = call.bounce(3, &mut io, 0)?;
+            assert_eq!(n, 2);
+            call.results = vec![io[0] + io[1]];
+            cp.store(true, Ordering::Relaxed);
+            Ok(())
+        }),
+    };
+    let mut par = temen_runtime::ParallelRun::new(
+        compile_bytecode(&m).expect("compile"),
+        0,
+        &[],
+        RunConfig {
+            external_region: Some(flat_region(1 << 16)),
+            parallel_platform: Some(test_parallel_platform()),
+            parallel_tier: Some(tier),
+            ..RunConfig::default()
+        },
+        false,
+    )
+    .expect("ParallelRun");
+    match par.step() {
+        temen_runtime::ParallelStep::Done(out) => {
+            assert_eq!(out.exit, ContextExit::Returned(vec![21]));
+        }
+        _ => panic!("expected Done"),
+    }
+    assert!(checked_par.load(Ordering::Relaxed));
+}
+
+#[test]
+fn parallel_tierup_detached_child_threads_allocate_distinct_context_slots() {
+    use std::collections::HashMap;
+    use std::sync::{Barrier, Mutex, OnceLock};
+
+    // Mock `Region::Foreign` backing store so the test exercises real `foreign_id() == Some(id)`
+    // context-slot allocation on native without requiring wasm32+atomics.
+    static BACKINGS: OnceLock<Mutex<HashMap<u32, Arc<temen_mem::Region>>>> = OnceLock::new();
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+    fn table() -> &'static Mutex<HashMap<u32, Arc<temen_mem::Region>>> {
+        BACKINGS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+    fn with_reg<R>(id: u32, f: impl FnOnce(&temen_mem::Region) -> R) -> R {
+        let reg = Arc::clone(table().lock().unwrap().get(&id).expect("foreign id"));
+        f(&reg)
+    }
+    unsafe extern "C" fn f_read(id: u32, off: u64, dst: *mut u8, len: usize) {
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        with_reg(id, |r| r.read_into(off, out));
+    }
+    unsafe extern "C" fn f_write(id: u32, off: u64, src: *const u8, len: usize) {
+        let data = unsafe { std::slice::from_raw_parts(src, len) };
+        with_reg(id, |r| r.write_from(off, data));
+    }
+    extern "C" fn f_load(id: u32, off: u64, width: u32) -> u64 {
+        with_reg(id, |r| r.read_word(off, width))
+    }
+    extern "C" fn f_store(id: u32, off: u64, width: u32, val: u64) {
+        with_reg(id, |r| r.write_word(off, width, val));
+    }
+    extern "C" fn f_fill(id: u32, off: u64, len: u64, b: u8) {
+        with_reg(id, |r| r.fill(off, len, b));
+    }
+    extern "C" fn f_copy_within(id: u32, dst: u64, src: u64, len: u64) {
+        with_reg(id, |r| r.copy_within(dst, src, len));
+    }
+    extern "C" fn f_atomic(id: u32, kind: u32, off: u64, width: u32, a: u64, b: u64) -> u64 {
+        with_reg(id, |r| match kind {
+            temen_mem::FOREIGN_ATOMIC_LOAD => r.atomic_load(off, width),
+            temen_mem::FOREIGN_ATOMIC_STORE => {
+                r.atomic_store(off, width, a);
+                0
+            }
+            temen_mem::FOREIGN_ATOMIC_CMPXCHG => r.atomic_cmpxchg(off, width, a, b),
+            2 => r.atomic_rmw(off, width, temen_mem::RmwOp::Add, a),
+            3 => r.atomic_rmw(off, width, temen_mem::RmwOp::Sub, a),
+            4 => r.atomic_rmw(off, width, temen_mem::RmwOp::And, a),
+            5 => r.atomic_rmw(off, width, temen_mem::RmwOp::Or, a),
+            6 => r.atomic_rmw(off, width, temen_mem::RmwOp::Xor, a),
+            7 => r.atomic_rmw(off, width, temen_mem::RmwOp::Xchg, a),
+            _ => panic!("unexpected atomic kind {kind}"),
+        })
+    }
+    extern "C" fn f_grow(_id: u32, _len: u64) -> u32 {
+        0
+    }
+    extern "C" fn f_release(id: u32) {
+        table().lock().unwrap().remove(&id);
+    }
+
+    fn mint_foreign(size_log2: u8) -> Option<Arc<temen_mem::Region>> {
+        let len = 1u64 << size_log2;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) as u32;
+        let backing = flat_region(len);
+        table().lock().unwrap().insert(id, backing);
+        let ops = temen_mem::ForeignOps {
+            read: f_read,
+            write: f_write,
+            load: f_load,
+            store: f_store,
+            fill: f_fill,
+            copy_within: f_copy_within,
+            atomic: f_atomic,
+            grow: f_grow,
+            release: f_release,
+        };
+        Some(Arc::new(temen_mem::Region::foreign(id, len, ops)))
+    }
+
+    // Detached child spawns 3 concurrent threads (t1, t2, t3), joins them, then spawns a 4th (t4)
+    // to verify slot reuse after release.
+    let child = parse(
+        r#"
+memory 16
+func (i64) -> (i64) {
+block 0 (varg: i64) {
+  vz = i64.const 0
+  v1 = i64.const 10
+  v2 = i64.const 20
+  v3 = i64.const 30
+  t1 = thread.spawn 1 vz v1
+  t2 = thread.spawn 1 vz v2
+  t3 = thread.spawn 1 vz v3
+  _s1, r1 = thread.join t1
+  _s2, r2 = thread.join t2
+  _s3, r3 = thread.join t3
+  v4 = i64.const 40
+  t4 = thread.spawn 2 vz v4
+  _s4, r4 = thread.join t4
+  a = i64.add r1 r2
+  b = i64.add r3 r4
+  c = i64.add a b
+  return c
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, vx: i64) {
+  vk = i64.const 1
+  vr = i64.add vx vk
+  return vr
+}
+}
+func (i64, i64) -> (i64) {
+block 0 (vsp: i64, vx: i64) {
+  vk = i64.const 2
+  vr = i64.add vx vk
+  return vr
+}
+}
+"#,
+    );
+    let child_eng = compile_bytecode(&child).expect("compile child");
+    let root = parse(
+        r#"
+memory 17
+data ro 40960 "instantiator"
+data ro 40976 "budget"
+data ro 40984 "worker"
+func () -> (i64) {
+block 0 () {
+  vip = i64.const 40960
+  vil = i64.const 12
+  vinst = self.resolve vip vil
+  vbp = i64.const 40976
+  vbl = i64.const 6
+  vb = self.resolve vbp vbl
+  vwp = i64.const 40984
+  vwl = i64.const 6
+  vw = self.resolve vwp vwl
+  vrec = i64.const 49152
+  vw0 = i64.const -4294967296
+  i64.store vrec vw0
+  i32.store vrec vw offset=8
+  i32.store vrec vb offset=12
+  vw6 = i64.const 4294967295
+  i64.store vrec vw6 offset=48
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  _st, vj = call.cap 6 1 (i32) -> (i64, i64) vinst (vh)
+  return vj
+}
+}
+"#,
+    );
+
+    // Case 1: child_window_contexts = 4 (slot 0 for child root, slots 1..4 for 3 concurrent threads).
+    let barrier = Arc::new(Barrier::new(3));
+    let wave1_slots = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let wave2_slots = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let b_cb = Arc::clone(&barrier);
+    let w1 = Arc::clone(&wave1_slots);
+    let w2 = Arc::clone(&wave2_slots);
+
+    let tier = temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root: ProgramEmit::default(),
+            root_fallback: None,
+            leaf: None,
+            modules: Some(Arc::new(|_| {
+                // Child f0 stays interpreted (spawns threads), child f1 and f2 are eligible!
+                Some(ProgramEmit {
+                    eligible: Arc::from([false, true, true]),
+                    page_checked: false,
+                    hot: Hotness {
+                        per_call: 0,
+                        window: 0,
+                    },
+                })
+            })),
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            assert!(
+                call.memory.is_some(),
+                "child thread must observe foreign memory id"
+            );
+            match &call.target {
+                temen_runtime::EmittedTarget::Region { module: 1, func: 1 } => {
+                    assert!(
+                        (1..4).contains(&call.context_slot),
+                        "expected slot in 1..4, got {}",
+                        call.context_slot
+                    );
+                    w1.lock().unwrap().push(call.context_slot);
+                    // Synchronize all 3 threads while alive so all 3 must hold distinct slots!
+                    b_cb.wait();
+                    call.results = vec![call.argv[1] + 1];
+                    Ok(())
+                }
+                temen_runtime::EmittedTarget::Region { module: 1, func: 2 } => {
+                    assert!(
+                        (1..4).contains(&call.context_slot),
+                        "reused slot must be in 1..4, got {}",
+                        call.context_slot
+                    );
+                    w2.lock().unwrap().push(call.context_slot);
+                    call.results = vec![call.argv[1] + 2];
+                    Ok(())
+                }
+                other => panic!(
+                    "unexpected emitted target: {:?}",
+                    std::mem::discriminant(other)
+                ),
+            }
+        }),
+    };
+
+    let cfg = RunConfig {
+        external_region: Some(flat_region(1 << 17)),
+        child_window: Some(Arc::new(mint_foreign)),
+        child_window_contexts: 4,
+        parallel_platform: Some(test_parallel_platform()),
+        parallel_tier: Some(tier),
+        initial_grants: vec![
+            InitialGrant {
+                name: "instantiator".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+            },
+            InitialGrant {
+                name: "worker".into(),
+                kind: GrantKind::Module(child_eng.clone()),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let mut par = temen_runtime::ParallelRun::new(
+        compile_bytecode(&root).expect("compile"),
+        0,
+        &[],
+        cfg,
+        false,
+    )
+    .expect("ParallelRun");
+    match par.step() {
+        temen_runtime::ParallelStep::Done(out) => {
+            // (10+1) + (20+1) + (30+1) + (40+2) = 105
+            assert_eq!(out.exit, ContextExit::Returned(vec![105]));
+        }
+        _ => panic!("expected Done"),
+    }
+    let mut s1 = wave1_slots.lock().unwrap().clone();
+    s1.sort();
+    assert_eq!(
+        s1,
+        vec![1, 2, 3],
+        "all 3 concurrent child threads must claim distinct slots 1, 2, 3"
+    );
+    let s2 = wave2_slots.lock().unwrap().clone();
+    assert_eq!(
+        s2.len(),
+        1,
+        "4th thread after join must reuse a released slot"
+    );
+    assert!((1..4).contains(&s2[0]));
+
+    // Case 2: slot exhaustion (child_window_contexts = 2 -> only slot 1 exists for child threads;
+    // any concurrent overflow thread cleanly falls back to interpreter without trapping).
+    let seen_exhaust = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let se = Arc::clone(&seen_exhaust);
+    let tier2 = temen_runtime::ParallelTier {
+        config: TierUpConfig {
+            root: ProgramEmit::default(),
+            root_fallback: None,
+            leaf: None,
+            modules: Some(Arc::new(|_| {
+                Some(ProgramEmit {
+                    eligible: Arc::from([false, true, true]),
+                    page_checked: false,
+                    hot: Hotness {
+                        per_call: 0,
+                        window: 0,
+                    },
+                })
+            })),
+        },
+        spill_words: 0,
+        run: Arc::new(move |call| {
+            assert_eq!(call.context_slot, 1, "only slot 1 exists when contexts=2");
+            se.lock().unwrap().push(call.context_slot);
+            let delta = match call.target {
+                temen_runtime::EmittedTarget::Region { func: 1, .. } => 1,
+                _ => 2,
+            };
+            call.results = vec![call.argv[1] + delta];
+            Ok(())
+        }),
+    };
+    let cfg2 = RunConfig {
+        external_region: Some(flat_region(1 << 17)),
+        child_window: Some(Arc::new(mint_foreign)),
+        child_window_contexts: 2,
+        parallel_platform: Some(test_parallel_platform()),
+        parallel_tier: Some(tier2),
+        initial_grants: vec![
+            InitialGrant {
+                name: "instantiator".into(),
+                kind: GrantKind::Instantiator,
+            },
+            InitialGrant {
+                name: "budget".into(),
+                kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+            },
+            InitialGrant {
+                name: "worker".into(),
+                kind: GrantKind::Module(child_eng),
+            },
+        ],
+        ..RunConfig::default()
+    };
+    let mut par2 = temen_runtime::ParallelRun::new(
+        compile_bytecode(&root).expect("compile"),
+        0,
+        &[],
+        cfg2,
+        false,
+    )
+    .expect("ParallelRun");
+    match par2.step() {
+        temen_runtime::ParallelStep::Done(out) => {
+            assert_eq!(
+                out.exit,
+                ContextExit::Returned(vec![105]),
+                "overflow threads must fall back to interpreter with exact parity"
+            );
+        }
+        _ => panic!("expected Done"),
+    }
+    assert!(
+        !seen_exhaust.lock().unwrap().is_empty(),
+        "at least one thread must run emitted on slot 1"
+    );
+}

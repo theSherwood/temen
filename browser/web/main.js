@@ -559,9 +559,9 @@ block 0 (v0: i64) {
   // --- 7) §11 **threads inside a granted unit** (CONSOLIDATION.md §11 slice 3; detached, #1865) -------
   // The granted unit's entry thread.spawns its OWN f1 (→7), joins it, and does a mismatching
   // i32.atomic.wait (→1) → 71; 8 detached children → 568, each unit thread on a Worker of its own over
-  // its child's Memory. Under `tierup` the entry runs emitted, its spawn, join and wait each stopping
-  // its task from inside a bounce (#2443). Its threads interpret: a child's memory holds one context,
-  // its root task's. Both runs must agree.
+  // its child's multi-context Memory. Under `tierup` both the entry and its spawned child thread run
+  // emitted (8 child roots + 8 child threads = 16, #2443), with spawn, join and wait bouncing from
+  // emitted frames. Both runs must agree.
   try {
     const guest = await fetchBytes('/corpus/threads_inst_detached.temenc');
     const unit = await fetchBytes('/corpus/threads_inst_threads_unit.temenc');
@@ -570,10 +570,10 @@ block 0 (v0: i64) {
     const interp = await run(guest, opt);
     const emitted = await run(guest, { ...opt, ...emit });
     const ms = (performance.now() - t0).toFixed(0);
-    const ok = interp.value === 568n && emitted.value === 568n && emitted.tierups === 8;
+    const ok = interp.value === 568n && emitted.value === 568n && emitted.tierups === 16;
     set('instthreads', ok ? 'pass' : 'fail',
       `instthreads: ${interp.started} Workers · interp → ${interp.value} · under tierup → ${emitted.value} ` +
-      `(want 568), ${emitted.tierups} entries on emitted wasm (want 8) ${ok ? 'PASS' : 'FAIL'} [${ms}ms]`);
+      `(want 568), ${emitted.tierups} entries on emitted wasm (want 16) ${ok ? 'PASS' : 'FAIL'} [${ms}ms]`);
     log(`instthreads → interp ${interp.value} / under tierup ${emitted.value} across ${interp.started} Workers in ${ms}ms`);
   } catch (e) {
     set('instthreads', 'fail', `instthreads: error ${e}`);

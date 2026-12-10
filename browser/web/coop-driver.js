@@ -477,7 +477,9 @@ export function emittedTier(ex, memory, x) {
 // spilling emit, `spillBytes()` and `spillPtr()`, the engine's spill buffer.
 export function windowTier(ex, memory, windowMemory, x) {
   const h = headerOf(windowMemory);
-  const env = h.context0;
+  const ctx = x.context ?? 0;
+  if (ctx < 0 || ctx >= h.contexts) throw new Error(`context ${ctx} out of range (${h.contexts})`);
+  const env = h.context0 + ctx * h.stride;
   if (ex.temen_wasmjit_env_bytes() > h.tableOff) throw new Error('env cell does not fit the window header');
   const tableAt = env + h.tableOff, spillAt = env + h.spillOff;
   const scratchBytes = ex.temen_wasmjit_call_scratch_bytes();
@@ -497,6 +499,28 @@ export function windowTier(ex, memory, windowMemory, x) {
       };
     }
     return views;
+  };
+  // #2688: cache (inBytes, outBytes) per bounce target so `windowTier` copies only the live
+  // argument/result slots across the foreign-memory boundary instead of all `scratchBytes`.
+  const slotCache = new Map();
+  let slotGen = -1;
+  const bounceBytes = (target) => {
+    if (!x.bounceSlots) return [scratchBytes, scratchBytes];
+    const gen = x.tableGen ? x.tableGen() : 0;
+    if (gen !== slotGen) {
+      slotCache.clear();
+      slotGen = gen;
+    }
+    let pair = slotCache.get(target);
+    if (pair === undefined) {
+      const packed = x.bounceSlots(target) >>> 0;
+      pair = [
+        Math.min((packed >>> 16) * 8, scratchBytes),
+        Math.min((packed & 0xffff) * 8, scratchBytes),
+      ];
+      slotCache.set(target, pair);
+    }
+    return pair;
   };
   let spills = null;
   const spillsFor = (ptr) => {
@@ -527,13 +551,14 @@ export function windowTier(ex, memory, windowMemory, x) {
     callInterp: (target, argsPtr, spillLen) => {
       const scratch = x.scratch();
       const v = viewsFor(argsPtr, scratch);
-      v.eng.set(v.win);
+      const [inB, outB] = bounceBytes(target);
+      if (inB) v.eng.set(v.win.subarray(0, inB));
       if (spillLen) {
         const sp = spillsFor(Number(x.spillPtr()));
         sp.eng.set(sp.win.subarray(0, spillLen * 8));
       }
       const rc = x.callInterp(target, scratch, spillLen);
-      v.win.set(v.eng);
+      if (outB) v.win.set(v.eng.subarray(0, outB));
       return rc;
     },
     pagestatePtr: pagestateAt,
@@ -541,7 +566,15 @@ export function windowTier(ex, memory, windowMemory, x) {
     spillBytes: () => spillBytes,
     spillPtr: () => spillAt,
   });
-  return { ...tier, win: h.base, pagestateAt };
+  const setProgram = (exports) => {
+    slotCache.clear();
+    return tier.setProgram(exports);
+  };
+  const imports = (...a) => {
+    slotCache.clear();
+    return tier.imports(...a);
+  };
+  return { ...tier, setProgram, imports, win: h.base, pagestateAt };
 }
 
 // Free what a driver `session` kept (see `driveCoopTierupRun`): the emitted tiers it made, and with
@@ -646,6 +679,7 @@ export async function driveCoopTierupRun(ex, memory, opts = {}) {
   const run = {
     tableGen: runTable.tableGen,
     callInterp: (target, argsPtr, spillLen) => ex.temen_coop_call_interp(target, argsPtr, spillLen),
+    bounceSlots: ex.temen_coop_bounce_slots ? (target) => ex.temen_coop_bounce_slots(target) : undefined,
     paged: () => ex.temen_coop_paged(),
     mapped: () => ex.temen_coop_mapped(),
     mappedNow: () => ex.temen_coop_mapped_now(),

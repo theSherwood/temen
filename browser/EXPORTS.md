@@ -2,7 +2,7 @@
 
 **Generated — do not edit by hand.** Regenerate with `cargo run --bin genexports` (in `browser/`). Every `#[no_mangle] extern "C"` export of the `temen-browser` cdylib, by driver family, against what the page's JS actually calls by name. `tests/exports_abi.rs` pins that every name the JS touches is exported, and that this file is fresh (#1414).
 
-**296 exports** in 36 families — 254 referenced from JS, 42 referenced by nothing, 58 behind a `cfg`.
+**299 exports** in 36 families — 257 referenced from JS, 42 referenced by nothing, 60 behind a `cfg`.
 
 | family | exports | referenced from JS | `cfg`-gated |
 |---|---:|---:|---:|
@@ -11,7 +11,7 @@
 | `alloc` | 1 | 1 | 0 |
 | `bash` | 10 | 9 | 0 |
 | `callprof` | 4 | 4 | 4 |
-| `coop` | 72 | 65 | 0 |
+| `coop` | 73 | 66 | 0 |
 | `dap` | 4 | 4 | 0 |
 | `dealloc` | 1 | 1 | 0 |
 | `durable` | 4 | 4 | 0 |
@@ -41,7 +41,7 @@
 | `trap` | 2 | 2 | 0 |
 | `warm` | 5 | 5 | 0 |
 | `wasmjit` | 12 | 12 | 0 |
-| `x2` | 33 | 33 | 33 |
+| `x2` | 35 | 35 | 35 |
 
 ## Exports by family
 
@@ -97,6 +97,7 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 
 - `temen_coop_argv_len`
 - `temen_coop_argv_ptr`
+- `temen_coop_bounce_slots`
 - `temen_coop_call_interp`
 - `temen_coop_cap_len`
 - `temen_coop_cap_ptr`
@@ -418,8 +419,10 @@ An export marked *unreferenced* is called by no JS or HTML in `browser/`; one ma
 ### `x2`
 
 - `temen_x2_answer` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_bounce_slots` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_bytes_ptr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_call_interp` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
+- `temen_x2_context_slot` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_deliver_fault_addr` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_feed` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`
 - `temen_x2_feed_cap` — `cfg(all(target_arch = "wasm32", target_feature = "atomics"))`

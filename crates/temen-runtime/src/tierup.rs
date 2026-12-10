@@ -111,6 +111,7 @@ struct ImageCensus {
     futex: bool,
     stream_read: bool,
     stream_write: bool,
+    inst_join: bool,
     page_op: bool,
     ro_data: bool,
 }
@@ -138,6 +139,7 @@ impl ImageCensus {
                 c.host_call |= temen_ir::is_non_builtin_iface(type_id);
                 c.stream_read |= type_id == cap_id::STREAM && op == 0;
                 c.stream_write |= type_id == cap_id::STREAM && op == 1;
+                c.inst_join |= type_id == cap_id::INSTANTIATOR && op == 1;
                 c.page_op |= type_id == cap_id::ADDRESS_SPACE && op <= 2;
             }
         }
@@ -148,6 +150,7 @@ impl ImageCensus {
         match i {
             Inst::CapCall(c) => match c.type_id {
                 cap_id::STREAM => c.op > 2,
+                cap_id::INSTANTIATOR => c.op > 6,
                 cap_id::ADDRESS_SPACE
                 | cap_id::EXIT
                 | cap_id::CLOCK
@@ -273,7 +276,7 @@ fn image_parks(pb: &Powerbox, caps: &dyn CapHandler, m: &Module, census: &ImageC
 
     let inline_streams = (census.stream_read && stream_op_parks(pb, caps, 0))
         || (census.stream_write && stream_op_parks(pb, caps, 1));
-    if has_suspendable || census.futex || import_streams || inline_streams {
+    if has_suspendable || census.futex || census.inst_join || import_streams || inline_streams {
         Parks::Suspendably
     } else {
         Parks::Never

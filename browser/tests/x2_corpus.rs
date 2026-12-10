@@ -620,7 +620,7 @@ fn x2_corpus_tierup_and_jit_codegen_emitted_counts() {
         assert_eq!(hits.load(Ordering::Relaxed), 8, "instpaged tierups");
     }
 
-    // 4. instthreads: 8 detached child entries emit, while their internal spawned threads interpret
+    // 4. instthreads: 8 detached child entries AND their 8 spawned child threads all emit (#2443)
     {
         let hits = Arc::new(AtomicUsize::new(0));
         let det = load_module("threads_inst_detached");
@@ -634,8 +634,8 @@ fn x2_corpus_tierup_and_jit_codegen_emitted_counts() {
         assert_eq!(out.exit, ContextExit::Returned(vec![568]));
         assert_eq!(
             hits.load(Ordering::Relaxed),
-            8,
-            "instthreads must emit 8 child roots, leaving child threads interpreted"
+            16,
+            "instthreads must emit 8 child roots + 8 child threads (#2443)"
         );
     }
 
@@ -711,4 +711,84 @@ fn x2_corpus_tierup_and_jit_codegen_emitted_counts() {
         assert_eq!(out.exit, ContextExit::Returned(vec![1136]));
         assert_eq!(hits.load(Ordering::Relaxed), 8, "jit_invoke f64 unit calls");
     }
+}
+
+/// #2527: `ParallelRun` must surface diagnostic refusal notes in `RunOutput::notes` (which
+/// `temen_x2_run` publishes into the process-wide browser notes slot so the page can read them
+/// via `temen_notes_len`/`temen_notes_ptr`).
+#[test]
+fn x2_parallel_run_captures_refusal_notes() {
+    let child = temen_text::parse_module(
+        r#"
+memory 16
+import 0 "missing_cap" () -> (i64)
+func (i64) -> (i64) {
+block 0 (v0: i64) {
+  v1 = call.import 0 ()
+  return v1
+}
+}
+"#,
+    )
+    .expect("parse child");
+    let root = temen_text::parse_module(
+        r#"
+memory 17
+data ro 40960 "instantiator"
+data ro 40976 "budget"
+data ro 40984 "child_missing"
+func () -> (i64) {
+block 0 () {
+  vip = i64.const 40960
+  vil = i64.const 12
+  vinst = self.resolve vip vil
+  vbp = i64.const 40976
+  vbl = i64.const 6
+  vb = self.resolve vbp vbl
+  vcp = i64.const 40984
+  vcl = i64.const 13
+  vc = self.resolve vcp vcl
+  vrec = i64.const 49152
+  vw0 = i64.const -4294967296
+  i64.store vrec vw0
+  i32.store vrec vc offset=8
+  i32.store vrec vb offset=12
+  vw6 = i64.const 4294967295
+  i64.store vrec vw6 offset=48
+  vh = call.cap 6 0 (i64) -> (i32) vinst (vrec)
+  vr = i64.extend_i32_s vh
+  return vr
+}
+}
+"#,
+    )
+    .expect("parse root");
+    temen_verify::verify_module(&child).expect("verify child");
+    temen_verify::verify_module(&root).expect("verify root");
+    let mut cfg = base_cfg();
+    cfg.initial_grants = vec![
+        InitialGrant {
+            name: "instantiator".into(),
+            kind: GrantKind::Instantiator,
+        },
+        InitialGrant {
+            name: "budget".into(),
+            kind: GrantKind::Budget(temen_kernel::BudgetId::ROOT),
+        },
+        InitialGrant {
+            name: "child_missing".into(),
+            kind: GrantKind::Module(compile_bytecode(&child).expect("compile child")),
+        },
+    ];
+    let out = run_parallel(&root, &[], cfg);
+    assert!(
+        matches!(out.exit, ContextExit::Returned(ref v) if v.len() == 1 && v[0] < 0),
+        "spawn with unsatisfied import must return negative errno, got {:?}",
+        out.exit
+    );
+    assert!(
+        out.notes.iter().any(|n| n.contains("missing_cap")),
+        "ParallelRun must capture refusal note naming `missing_cap`, got {:?}",
+        out.notes
+    );
 }

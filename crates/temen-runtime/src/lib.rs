@@ -545,6 +545,10 @@ pub struct RunConfig {
     /// Optional factory minting a custom [`temen_mem::Region`] for each detached child window
     /// (inherited by all descendant domains in the runtime).
     pub child_window: Option<ChildWindowFactory>,
+    /// Number of emitted-tier execution contexts reserved in each foreign detached child window
+    /// header (`#2443`; slot `0` is the child's root task, slots `1..n` serve concurrent spawned
+    /// child threads; defaults to `1`).
+    pub child_window_contexts: u32,
     /// Optional wall-clock deadline enforced via `DomainControl::kill()` on native targets.
     #[cfg(not(target_family = "wasm"))]
     pub deadline: Option<std::time::Duration>,
@@ -699,6 +703,7 @@ impl Default for RunConfig {
             external_region_seed: true,
             external_region_page_map: None,
             child_window: None,
+            child_window_contexts: 1,
             #[cfg(not(target_family = "wasm"))]
             deadline: None,
             hooks: Arc::new(NoopLifecycleHooks),

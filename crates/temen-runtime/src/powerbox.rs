@@ -696,6 +696,7 @@ pub struct Runtime {
     last_fault_addr: Mutex<Option<u64>>,
     notes: Mutex<Vec<String>>,
     child_window: std::sync::OnceLock<crate::ChildWindowFactory>,
+    child_window_contexts: AtomicU32,
     region_factory: std::sync::OnceLock<crate::RegionFactory>,
     code_cache: std::sync::OnceLock<Arc<crate::CodeCache>>,
     fork_transform: std::sync::OnceLock<crate::ForkTransformFn>,
@@ -826,6 +827,7 @@ impl Runtime {
             last_fault_addr: Mutex::new(None),
             notes: Mutex::new(Vec::new()),
             child_window: std::sync::OnceLock::new(),
+            child_window_contexts: AtomicU32::new(1),
             region_factory: std::sync::OnceLock::new(),
             code_cache: std::sync::OnceLock::new(),
             fork_transform: std::sync::OnceLock::new(),
@@ -991,6 +993,15 @@ impl Runtime {
 
     pub(crate) fn child_window(&self) -> Option<&crate::ChildWindowFactory> {
         self.child_window.get()
+    }
+
+    pub(crate) fn set_child_window_contexts(&self, n: u32) {
+        self.child_window_contexts
+            .store(n.clamp(1, 64), Ordering::Relaxed);
+    }
+
+    pub(crate) fn child_window_contexts(&self) -> u32 {
+        self.child_window_contexts.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set_region_factory(&self, f: crate::RegionFactory) {

@@ -223,6 +223,45 @@ const ex = await instantiateEngine(mod, memory);
 check('node', await runCases({ ex, memory, drive: driveCoopTierupRun, suspends: suspendsLeaves }),
   suspendsLeaves);
 
+// #2663: plain-build regression — instantiateEngine with no imported memory must resolve
+// `ex.memory` for `stream_chunk` instead of throwing on `undefined.buffer`.
+{
+  // Minimal wasm module importing the host's `stream_chunk(i32,i32,i32,i32)`, exporting a 1-page
+  // memory containing "hi" at offset 0, and exporting `emit()` which calls `stream_chunk(1, 7, 0, 2)`.
+  const hostMod = [0x74, 0x65, 0x6d, 0x65, 0x6e, 0x5f, 0x68, 0x6f, 0x73, 0x74];
+  const plainProbe = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    // type: [0]=(i32,i32,i32,i32)->(), [1]=()->()
+    0x01, 0x0b, 0x02, 0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x00, 0x60, 0x00, 0x00,
+    // import: host module `stream_chunk` : func 0
+    0x02, 0x1b, 0x01, hostMod.length, ...hostMod,
+    0x0c, ...[...'stream_chunk'].map((c) => c.charCodeAt(0)), 0x00, 0x00,
+    // function: [1] -> type 1
+    0x03, 0x02, 0x01, 0x01,
+    // memory: 1 page
+    0x05, 0x03, 0x01, 0x00, 0x01,
+    // export: memory (mem 0), emit (func 1)
+    0x07, 0x11, 0x02, 0x06, ...[...'memory'].map((c) => c.charCodeAt(0)), 0x02, 0x00,
+    0x04, ...[...'emit'].map((c) => c.charCodeAt(0)), 0x00, 0x01,
+    // code: emit() -> call 0(1, 7, 0, 2)
+    0x0a, 0x0e, 0x01, 0x0c, 0x00, 0x41, 0x01, 0x41, 0x07, 0x41, 0x00, 0x41, 0x02, 0x10, 0x00, 0x0b,
+    // data: mem 0, offset 0, "hi"
+    0x0b, 0x08, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x02, 0x68, 0x69,
+  ]);
+  const got = [];
+  const prev = globalThis.__temen_stream_chunk;
+  globalThis.__temen_stream_chunk = (fd, seq, bytes) => got.push([fd, seq, new TextDecoder().decode(bytes)]);
+  try {
+    const plainEx = await instantiateEngine(plainProbe, undefined);
+    plainEx.emit();
+  } finally {
+    globalThis.__temen_stream_chunk = prev;
+  }
+  if (JSON.stringify(got) !== JSON.stringify([[1, 7, 'hi']])) {
+    fail(`#2663 plain-build stream_chunk got ${JSON.stringify(got)}, want [[1,7,"hi"]]`);
+  }
+}
+
 async function loadChromium() {
   for (const s of ['playwright', '/opt/node22/lib/node_modules/playwright/index.js']) {
     try { const m = await import(s); return m.chromium ?? m.default?.chromium; } catch {}

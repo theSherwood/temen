@@ -29,9 +29,15 @@ shopt -s nullglob
 # LLVM repo `install-llvm.sh` adds *after* this runs), so none of these can be needed — and each one
 # is a mirror whose bad hour becomes our red matrix.
 scrub() {
-  sudo rm -f /etc/apt/sources.list.d/microsoft* \
+  for f in /etc/apt/sources.list.d/microsoft* \
     /etc/apt/sources.list.d/azure* \
-    /etc/apt/sources.list.d/google-chrome*
+    /etc/apt/sources.list.d/google-chrome*; do
+    # Ubuntu 26.04 (resolute) runners may place the default Ubuntu archive in an `azure*.sources`
+    # file; keep any sources file that configures Ubuntu's own archive.
+    if [ -f "$f" ] && ! grep -q 'archive\.ubuntu\.com\|security\.ubuntu\.com' "$f" 2>/dev/null; then
+      sudo rm -f "$f"
+    fi
+  done
   # The azure mirror also served stale/500s as the *default* archive; point the default at the
   # canonical one. Best-effort: the files differ across image revisions, so a miss is not an error.
   sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
